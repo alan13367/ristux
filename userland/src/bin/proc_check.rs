@@ -36,6 +36,7 @@ const SIGUSR1: u8 = 10;
 const SIGSEGV: u8 = 11;
 const SIGUSR2: u8 = 12;
 const SIGPIPE: u8 = 13;
+const SIGALRM: u8 = 14;
 const SIGTERM: u8 = 15;
 const SIGCHLD: u8 = 17;
 const SIGCONT: u8 = 18;
@@ -166,8 +167,13 @@ fn set_action(signal: u8, handler: usize, mask: u64, restarts: bool) -> isize {
     sys::rt_sigaction_raw(signal.into(), action.as_ptr() as usize)
 }
 
+/// In a set of signals.
+const fn bit(signal: u8) -> u64 {
+    1 << (signal - 1)
+}
+
 fn change_mask(how: i32, signal: u8) -> isize {
-    let set = 1u64 << signal;
+    let set = bit(signal);
     sys::rt_sigprocmask(how, &set, ptr::null_mut(), 8)
 }
 
@@ -499,6 +505,346 @@ fn red_zone_survives() -> bool {
     result == 77 + 78
 }
 
+static ALTERNATE_STACK: AtomicUsize = AtomicUsize::new(0);
+
+/// Tells whether it runs on the alternate stack.
+extern "C" fn note_stack(_signal: usize, frame: usize) -> ! {
+    let start = ALTERNATE_STACK.load(Ordering::SeqCst);
+    let here = ptr::from_ref(&frame) as usize;
+    HANDLED.fetch_add(
+        if (start..start + STACK).contains(&here) {
+            100
+        } else {
+            1
+        },
+        Ordering::SeqCst,
+    );
+    let _ = sys::rt_sigreturn(frame);
+    sys::exit_group(99)
+}
+
+extern "C" fn exit_from_alternate_stack(_signal: usize, frame: usize) -> ! {
+    let start = ALTERNATE_STACK.load(Ordering::SeqCst);
+    let here = ptr::from_ref(&frame) as usize;
+    sys::exit_group(if (start..start + STACK).contains(&here) {
+        5
+    } else {
+        6
+    })
+}
+
+/// Uses the stack until it is full.
+#[allow(unconditional_recursion)]
+fn overflow(depth: usize) -> usize {
+    let data = [depth; 512];
+    let data = core::hint::black_box(&data);
+    overflow(depth + 1) + data[depth % 512]
+}
+
+fn send_later(pid: isize, after: u64, signal: u8) -> isize {
+    spawn(move || {
+        let _ = sleep(after);
+        let _ = sys::kill(pid, signal);
+        0
+    })
+}
+
+fn check_signal_waiting(checks: &mut Checks) {
+    const ONSTACK: usize = 0x0800_0000;
+    const NODEFER: usize = 0x4000_0000;
+    const RESETHAND: usize = 0x8000_0000;
+    const ENOMEM: isize = -12;
+    let act = |signal: u8, handler: usize, flags: usize| {
+        let action = [handler, 0, flags];
+        sys::rt_sigaction_raw(signal.into(), action.as_ptr() as usize)
+    };
+    let handled = || HANDLED.swap(0, Ordering::SeqCst);
+    let pid = sys::getpid();
+    let _ = handled();
+
+    // A program that blocks a signal, checks something, and then waits for it.
+    let _ = act(SIGUSR1, handler(count_signal), 0);
+    let _ = change_mask(BLOCK, SIGUSR1);
+    let _ = sys::kill(pid, SIGUSR1);
+    checks.is("blocked before sigsuspend", handled() as isize, 0);
+    checks.is(
+        "sigsuspend takes a signal that waits",
+        sys::rt_sigsuspend(&0),
+        EINTR,
+    );
+    checks.is("its handler ran", handled() as isize, 1);
+    let mut mask = 0;
+    let _ = sys::rt_sigprocmask(BLOCK, ptr::null(), &mut mask, 8);
+    checks.that("the old mask is back", mask == bit(SIGUSR1));
+    let child = send_later(pid, 30, SIGUSR1);
+    let start = millis();
+    checks.is("sigsuspend waits", sys::rt_sigsuspend(&0), EINTR);
+    checks.takes("until the signal", millis() - start, 30);
+    let _ = wait(child, 0);
+
+    let _ = handled();
+    let time = duration(1000);
+    let child = send_later(pid, 20, SIGUSR1);
+    let mut none = [];
+    checks.is(
+        "ppoll with another mask",
+        sys::ppoll(&mut none, Some(&time), Some(&0)),
+        EINTR,
+    );
+    checks.is("runs the handler", handled() as isize, 1);
+    let _ = wait(child, 0);
+    let _ = sys::kill(pid, SIGUSR1);
+    let time = duration(20);
+    checks.is(
+        "ppoll with the normal mask",
+        sys::ppoll(&mut none, Some(&time), None),
+        0,
+    );
+    checks.is("keeps the signal", handled() as isize, 0);
+
+    // Without a handler
+    let set = bit(SIGUSR1);
+    checks.is(
+        "sigtimedwait",
+        sys::rt_sigtimedwait(&set, Some(&time)),
+        SIGUSR1.into(),
+    );
+    checks.is(
+        "nothing left",
+        sys::rt_sigtimedwait(&set, Some(&time)),
+        EAGAIN,
+    );
+    let child = send_later(pid, 20, SIGUSR1);
+    checks.is(
+        "sigtimedwait waits",
+        sys::rt_sigtimedwait(&set, None),
+        SIGUSR1.into(),
+    );
+    checks.is("no handler ran", handled() as isize, 0);
+    let _ = wait(child, 0);
+    let _ = change_mask(UNBLOCK, SIGUSR1);
+
+    let child = spawn(|| {
+        let _ = sys::pause();
+        7
+    });
+    let _ = sleep(20);
+    checks.is("pause waits", wait(child, NO_HANG).0, 0);
+    let _ = sys::kill(child, SIGTERM);
+    checks.is("until a signal", wait(child, 0).1 as isize, SIGTERM.into());
+
+    // Flags of handlers
+    let _ = act(SIGUSR1, handler(count_signal), RESETHAND);
+    let status = status_of(|| {
+        let _ = sys::kill(sys::getpid(), SIGUSR1);
+        let _ = sys::kill(sys::getpid(), SIGUSR1);
+        0
+    });
+    checks.is("a handler for one time", status as isize, SIGUSR1.into());
+    static DEPTH: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn nested(signal: usize, frame: usize) -> ! {
+        if DEPTH.fetch_add(1, Ordering::SeqCst) < 2 {
+            let _ = sys::kill(sys::getpid(), signal as u8);
+            HANDLED.store(DEPTH.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        let _ = sys::rt_sigreturn(frame);
+        sys::exit_group(99)
+    }
+    let _ = act(SIGUSR1, handler(nested), NODEFER);
+    let _ = sys::kill(pid, SIGUSR1);
+    checks.is("a handler inside itself", handled() as isize, 3);
+
+    // Another stack
+    let stack = sys::mmap(0, STACK, 3, 0x22, -1, 0) as usize;
+    ALTERNATE_STACK.store(stack, Ordering::SeqCst);
+    checks.is(
+        "a small stack",
+        sys::sigaltstack(Some((stack, 0, 100)), None),
+        ENOMEM,
+    );
+    checks.is(
+        "sigaltstack",
+        sys::sigaltstack(Some((stack, 0, STACK)), None),
+        0,
+    );
+    let mut found = (0, 0, 0);
+    let _ = sys::sigaltstack(None, Some(&mut found));
+    checks.that("what sigaltstack has set", found == (stack, 0, STACK));
+    let _ = act(SIGUSR1, handler(note_stack), ONSTACK);
+    let _ = sys::kill(pid, SIGUSR1);
+    checks.is("a handler on the other stack", handled() as isize, 100);
+    let _ = act(SIGUSR1, handler(note_stack), 0);
+    let _ = sys::kill(pid, SIGUSR1);
+    checks.is("a handler on the normal stack", handled() as isize, 1);
+    let status = status_of(|| {
+        let _ = act(SIGSEGV, handler(exit_from_alternate_stack), ONSTACK);
+        overflow(0) as i32
+    });
+    checks.is(
+        "a handler for a full stack",
+        status as isize,
+        exited(5) as isize,
+    );
+    checks.is(
+        "without the stack",
+        sys::sigaltstack(Some((0, 2, 0)), None),
+        0,
+    );
+
+    // Signals for one thread
+    let _ = act(SIGUSR1, handler(count_signal), 0);
+    WORD.store(0, Ordering::SeqCst);
+    let thread = Thread::new(
+        |_| {
+            let _ = change_mask(BLOCK, SIGUSR1);
+            WORD.store(1, Ordering::SeqCst);
+            let mine = sys::rt_sigtimedwait(&bit(SIGUSR1), Some(&duration(1000)));
+            i32::from(mine != SIGUSR1.into())
+        },
+        0,
+    );
+    while WORD.load(Ordering::SeqCst) == 0 {
+        let _ = sleep(1);
+    }
+    checks.is("tgkill", sys::tgkill(pid, thread.id(), SIGUSR1), 0);
+    checks.is("reaches the thread", thread.join() as isize, 0);
+    checks.is("and nobody else", handled() as isize, 0);
+    WORD.store(0, Ordering::SeqCst);
+    checks.is(
+        "tgkill in another process",
+        sys::tgkill(1, pid, SIGUSR1),
+        ESRCH,
+    );
+    checks.is(
+        "tgkill after the end",
+        sys::tgkill(pid, 99_999, SIGUSR1),
+        ESRCH,
+    );
+    let _ = act(SIGUSR1, DEFAULT, 0);
+}
+
+fn check_timers(checks: &mut Checks) {
+    let handled = || HANDLED.swap(0, Ordering::SeqCst);
+    let _ = handled();
+    let _ = set_action(SIGALRM, handler(count_signal), 0, false);
+    let millisecond = 1000;
+    checks.is("no alarm yet", sys::alarm(100), 0);
+    checks.is("alarm returns what is left", sys::alarm(0), 100);
+    let start = millis();
+    checks.is("setitimer", sys::setitimer(0, 30 * millisecond), 0);
+    checks.is("pause until the alarm", sys::pause(), EINTR);
+    checks.takes("alarm", millis() - start, 30);
+    checks.is("its handler ran", handled() as isize, 1);
+
+    let start = millis();
+    let _ = sys::setitimer(20 * millisecond, 20 * millisecond);
+    for _ in 0..5 {
+        let _ = sys::pause();
+    }
+    checks.takes("an alarm that repeats", millis() - start, 100);
+    let (interval, left) = sys::getitimer();
+    checks.that(
+        &format!("getitimer ({interval} and {left} us)"),
+        interval == 20 * millisecond && (1..=interval).contains(&left),
+    );
+    let status = status_of(|| (sys::getitimer() != (0, 0)).into());
+    checks.is("a child has no alarm", status as isize, 0);
+    let _ = sys::setitimer(0, 0);
+    let _ = handled();
+    let _ = sleep(50);
+    checks.is("no alarm after the end", handled() as isize, 0);
+    let status = status_of(|| {
+        let _ = set_action(SIGALRM, DEFAULT, 0, false);
+        let _ = sys::setitimer(0, 20 * millisecond);
+        loop {
+            core::hint::spin_loop();
+        }
+    });
+    checks.is("an alarm ends a program", status as isize, SIGALRM.into());
+    let _ = set_action(SIGALRM, DEFAULT, 0, false);
+
+    let start = millis();
+    checks.is(
+        "relative sleep",
+        sys::clock_nanosleep(1, 0, &duration(30)),
+        0,
+    );
+    checks.takes("relative sleep", millis() - start, 30);
+    checks.is(
+        "sleep until",
+        sys::clock_nanosleep(1, 1, &duration(start + 80)),
+        0,
+    );
+    checks.takes("sleep until", millis() - start, 80);
+    checks.is(
+        "until a past time",
+        sys::clock_nanosleep(1, 1, &duration(1)),
+        0,
+    );
+    checks.is(
+        "with a wrong clock",
+        sys::clock_nanosleep(77, 0, &duration(1)),
+        EINVAL,
+    );
+}
+
+/// Kind of the change, process, and status.
+fn waitid(kind: i32, id: isize, options: i32) -> (isize, [i32; 3]) {
+    let mut info = [0; 32];
+    let result = sys::waitid(kind, id as i32, &mut info, options);
+    (result, [info[2], info[4], info[6]])
+}
+
+fn check_waitid(checks: &mut Checks) {
+    const PID: i32 = 1;
+    const STOPPED: i32 = 2;
+    const EXITED: i32 = 4;
+    const KEEP: i32 = 0x0100_0000;
+    let child = spawn(|| 42);
+    let expected = (0, [1, child as i32, 42]);
+    checks.that(
+        "waitid can keep the child",
+        waitid(PID, child, EXITED | KEEP) == expected,
+    );
+    checks.that("waitid", waitid(PID, child, EXITED) == expected);
+    checks.is("waitid afterwards", waitid(PID, child, EXITED).0, ECHILD);
+    checks.is("waitid for nothing", waitid(PID, child, 0).0, EINVAL);
+    let child = spawn(|| {
+        loop {
+            let _ = sleep(1000);
+        }
+    });
+    let nothing = (0, [0, 0, 0]);
+    checks.that(
+        "nothing yet",
+        waitid(PID, child, EXITED | NO_HANG) == nothing,
+    );
+    let _ = sys::kill(child, SIGSTOP);
+    let expected = (0, [5, child as i32, SIGSTOP.into()]);
+    checks.that("waitid for a stop", waitid(PID, child, STOPPED) == expected);
+    let _ = sys::kill(child, SIGKILL);
+    let expected = (0, [2, child as i32, SIGKILL.into()]);
+    checks.that("waitid for a kill", waitid(PID, child, EXITED) == expected);
+
+    let group = sys::getpgid(0);
+    checks.that(
+        "getpgid",
+        group > 0 && group == sys::getpgid(sys::getpid() as i32),
+    );
+    checks.that("getsid", sys::getsid(0) > 0);
+    checks.is("getpgid of nobody", sys::getpgid(99_999), ESRCH);
+    if sys::getuid() == 0 {
+        let status = status_of(|| {
+            let first = sys::setreuid(-1, 1000) == 0 && sys::geteuid() == 1000;
+            let back = sys::setreuid(-1, 0) == 0 && sys::geteuid() == 0;
+            let last = sys::setreuid(1000, 1000) == 0;
+            let refused = sys::setreuid(0, -1) == EPERM && sys::setreuid(-1, 0) == EPERM;
+            i32::from(!(first && back && last && refused))
+        });
+        checks.is("setreuid", status as isize, 0);
+    }
+}
+
 fn check_stops(checks: &mut Checks) {
     const STOPPED: i32 = (SIGSTOP as i32) << 8 | 0x7f;
     let start = millis();
@@ -601,6 +947,10 @@ impl Thread {
     }
 
     /// Waits until the kernel tells that the thread has ended.
+    fn id(&self) -> isize {
+        self.tid
+    }
+
     fn join(&self) -> i32 {
         loop {
             let tid = self.is_alive.load(Ordering::SeqCst);
@@ -1508,6 +1858,9 @@ fn run_all(is_verbose: bool) -> i32 {
     for check in [
         check_processes,
         check_signals,
+        check_signal_waiting,
+        check_timers,
+        check_waitid,
         check_stops,
         check_threads,
         check_waiting,

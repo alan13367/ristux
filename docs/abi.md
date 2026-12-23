@@ -141,7 +141,7 @@ The current Linux-like syscall surface is:
 | 10 | `mprotect` | No-access/read/read-write page permission changes. |
 | 11 | `munmap` | Unmaps page-aligned mmap ranges. |
 | 12 | `brk` | Sets the heap break. Threads share it, and lowering it unmaps memory, so callers must serialize their calls. |
-| 13 | `rt_sigaction` | Installs one handler pointer per signal; supports `SA_RESTART` and `SA_NOCLDSTOP` for `SIGCHLD`. |
+| 13 | `rt_sigaction` | Handler, mask, and flags, in this order. See [Signals](#signals). |
 | 14 | `rt_sigprocmask` | Reads and updates the signal mask of the thread. |
 | 15 | `rt_sigreturn` | Returns from a delivered signal frame. |
 | 16 | `ioctl` | Terminal requests, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `BLKGETSIZE64`, `BLKSSZGET`, `BLKRRPART`, and `HDIO_GET_IDENTITY` (SATA only) on disks. Others give `ENOTTY`. |
@@ -157,7 +157,11 @@ The current Linux-like syscall surface is:
 | 28 | `madvise` | Checks its arguments and does nothing. |
 | 32 | `dup` | Duplicates a descriptor to the next free slot. |
 | 33 | `dup2` | Duplicates a descriptor to a requested slot. |
+| 34 | `pause` | Waits for a signal. |
 | 35 | `nanosleep` | Timer-backed sleep; signal interruption returns `EINTR` and fills `rem` when supplied. |
+| 36 | `getitimer` | `ITIMER_REAL` only. |
+| 37 | `alarm` | `SIGALRM` after some seconds. |
+| 38 | `setitimer` | `ITIMER_REAL` only. |
 | 39 | `getpid` | Current process id. |
 | 41 | `socket` | `AF_INET` stream/datagram sockets. |
 | 42 | `connect` | TCP/UDP connect path. |
@@ -215,13 +219,20 @@ The current Linux-like syscall surface is:
 | 110 | `getppid` | Parent pid. |
 | 111 | `getpgrp` | Current process group. |
 | 112 | `setsid` | Create a new session/process group when not already a process-group leader. |
+| 113 | `setreuid` | Real and effective uid. |
+| 114 | `setregid` | Real and effective gid. |
 | 115 | `getgroups` | Reads supplementary groups. |
 | 116 | `setgroups` | Root-only group-list update. |
 | 117 | `setresuid` | Real/effective/saved uid update. |
 | 118 | `getresuid` | Reads real/effective/saved uid. |
 | 119 | `setresgid` | Real/effective/saved gid update. |
 | 120 | `getresgid` | Reads real/effective/saved gid. |
+| 121 | `getpgid` | Process group of a process. |
+| 124 | `getsid` | Session of a process. |
 | 127 | `rt_sigpending` | Reads the current pending signal mask. |
+| 128 | `rt_sigtimedwait` | Takes a blocked signal, or waits for it. `siginfo_t` has only the number. |
+| 130 | `rt_sigsuspend` | Waits for a signal with another mask. |
+| 131 | `sigaltstack` | Stack for handlers with `SA_ONSTACK`. |
 | 132 | `utime` | Sets access and modification time from `struct utimbuf`, or to now. |
 | 137 | `statfs` | Reports filesystem block/inode capacity and availability for a path. |
 | 138 | `fstatfs` | Reports filesystem block/inode capacity and availability for a descriptor. |
@@ -242,6 +253,7 @@ The current Linux-like syscall surface is:
 | 169 | `reboot` | Restart, halt, and power off. Power-off uses ACPI and first empties the drive's cache. |
 | 170 | `sethostname` | Root-only host nodename update used by `uname` and `hostname`. |
 | 186 | `gettid` | Current thread id. |
+| 200 | `tkill` | Signal for one thread. |
 | 201 | `time` | Seconds since Unix epoch. |
 | 202 | `futex` | `FUTEX_WAIT` with optional timeout, and `FUTEX_WAKE`. |
 | 203 | `sched_setaffinity` | CPUs that a thread may use. At least one must exist. |
@@ -251,8 +263,11 @@ The current Linux-like syscall surface is:
 | 221 | `fadvise64` | Accepted as a hint without effect. |
 | 228 | `clock_gettime` | Realtime and monotonic clocks, and the time that the process or thread spent on a CPU, to the nanosecond. |
 | 229 | `clock_getres` | Always one nanosecond. Sleeps are timed exactly; on a computer without a usable APIC timer they end on a tick of 10 ms. |
+| 230 | `clock_nanosleep` | Realtime and monotonic clocks, also until an absolute time. |
 | 231 | `exit_group` | Terminates all threads of the process. |
+| 234 | `tgkill` | Signal for one thread of a process. |
 | 235 | `utimes` | Sets access and modification time from `struct timeval[2]`, or to now. |
+| 247 | `waitid` | `P_ALL`, `P_PID`, and `P_PGID`, with `WNOWAIT`. |
 | 257 | `openat` | `open` semantics relative to `AT_FDCWD` or a directory descriptor. |
 | 258 | `mkdirat` | Directory creation relative to `AT_FDCWD` or a directory descriptor. |
 | 260 | `fchownat` | Ownership updates relative to `AT_FDCWD` or a directory descriptor. |
@@ -265,6 +280,8 @@ The current Linux-like syscall surface is:
 | 267 | `readlinkat` | Reads symlink targets relative to `AT_FDCWD` or a directory descriptor. |
 | 268 | `fchmodat` | Mode updates relative to `AT_FDCWD` or a directory descriptor. |
 | 269 | `faccessat` | `access` semantics relative to `AT_FDCWD` or a directory descriptor. |
+| 270 | `pselect6` | `select` with nanoseconds and a signal mask. |
+| 271 | `ppoll` | `poll` with nanoseconds and a signal mask. |
 | 273 | `set_robust_list` | Checks its arguments; robust futexes are not implemented. |
 | 274 | `get_robust_list` | Companion of `set_robust_list`. |
 | 280 | `utimensat` | Sets access and modification time from `struct timespec[2]`; supports `UTIME_NOW`, `UTIME_OMIT`, `AT_SYMLINK_NOFOLLOW`, and `AT_EMPTY_PATH`. |
@@ -428,6 +445,10 @@ When a handler interrupts a call that waits, the call returns `EINTR`. With
 `accept`, `recvfrom`, `connect`, `flock`, and `futex`, unless they have a time
 limit. A signal without a handler, such as a stop and a later `SIGCONT`, is not
 noticed by the program; a call with a time limit keeps the limit.
+
+In a set of signals, signal 1 has the lowest bit, as on Linux. The flags `SA_NOCLDSTOP`,
+`SA_ONSTACK`, `SA_NODEFER`, and `SA_RESETHAND` have the values of Linux. `SA_RESTART` is 2,
+and `SA_SIGINFO` and real-time signals do not exist.
 
 Errors in a program, such as a bad address, always give a signal to the thread that
 caused them, even if it blocks or ignores that signal.

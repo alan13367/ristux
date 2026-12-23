@@ -3,6 +3,7 @@
 //! The table has one spin lock. Code that holds it must not touch the memory of
 //! programs, use a path, or drop a file, because all of that can take other locks.
 
+mod alarms;
 mod files;
 mod identity;
 mod image;
@@ -27,6 +28,7 @@ use crate::{
     sync::spinlock::SpinLock,
 };
 
+pub use alarms::{AlarmTimes, alarm, set_alarm, start_alarms};
 pub use files::*;
 pub use identity::*;
 pub use image::{ExecError, MAX_ARGUMENT_BYTES, Start};
@@ -70,6 +72,12 @@ struct ThreadEntry {
     pending: u64,
     /// Signals that wait until the thread wants them.
     mask: u64,
+    /// The mask before a call such as `sigsuspend`, which uses another one meanwhile.
+    old_mask: Option<u64>,
+    /// Signals for which the thread waits although they are blocked.
+    awaited: u64,
+    /// Where handlers run that ask for it.
+    signal_stack: Option<SignalStack>,
     /// Where to write 0 when the thread ends.
     clear_tid: usize,
     status: i32,
@@ -103,6 +111,7 @@ pub struct Process {
     actions: Actions,
     /// Signals that any thread can take.
     pending: u64,
+    alarm: Option<alarms::Alarm>,
     /// Nanoseconds on a CPU of the threads that have ended.
     ended_runtime: u64,
     /// The same for children that were waited for.
@@ -141,15 +150,28 @@ impl WaitSelector {
     }
 }
 
-/// Which changes of a child a parent wants to hear about, besides its end.
+/// Which changes of a child a parent wants to hear about.
 #[derive(Clone, Copy)]
 pub struct WaitOptions {
+    pub ended: bool,
     pub stopped: bool,
     pub continued: bool,
+    /// Report the same change again the next time.
+    pub keep: bool,
+}
+
+/// What happened to a child.
+#[derive(Clone, Copy, Debug)]
+pub struct ChildChange {
+    pub pid: Pid,
+    pub uid: u32,
+    pub status: WaitStatus,
+    /// Nanoseconds that it and its children spent on a CPU.
+    pub runtime: u64,
 }
 
 pub enum WaitOutcome {
-    Found(Pid, WaitStatus),
+    Found(ChildChange),
     NothingYet,
     NoChildren,
 }
@@ -186,6 +208,9 @@ impl ThreadEntry {
             handle: Some(handle),
             pending: 0,
             mask,
+            old_mask: None,
+            awaited: 0,
+            signal_stack: None,
             clear_tid,
             status: 0,
         }
@@ -350,26 +375,37 @@ impl ProcessTable {
             if process.parent != Some(pid) || !selector.matches(process) {
                 continue;
             }
+            let change = |process: &Process, status| {
+                WaitOutcome::Found(ChildChange {
+                    pid: process.pid,
+                    uid: process.credentials.uid,
+                    status,
+                    runtime: process.total_runtime(),
+                })
+            };
             match process.state {
-                ProcessState::Zombie(reason) => {
+                ProcessState::Zombie(reason) if options.ended => {
                     let status = match reason {
                         ExitReason::Exited(status) => WaitStatus::Exited(status),
                         ExitReason::Signaled(signal) => WaitStatus::Signaled(signal),
                     };
+                    let found = change(process, status);
+                    if options.keep {
+                        return (found, None);
+                    }
                     let process = self.processes.remove(index);
                     if let Some(parent) = self.get_mut(pid) {
                         parent.children_runtime += process.total_runtime();
                     }
-                    return (WaitOutcome::Found(process.pid, status), Some(process));
+                    return (found, Some(process));
                 }
                 ProcessState::Stopped(signal) if options.stopped && !process.is_stop_reported => {
-                    process.is_stop_reported = true;
-                    let status = WaitStatus::Stopped(signal);
-                    return (WaitOutcome::Found(process.pid, status), None);
+                    process.is_stop_reported = !options.keep;
+                    return (change(process, WaitStatus::Stopped(signal)), None);
                 }
                 ProcessState::Alive if options.continued && !process.is_continue_reported => {
-                    process.is_continue_reported = true;
-                    return (WaitOutcome::Found(process.pid, WaitStatus::Continued), None);
+                    process.is_continue_reported = !options.keep;
+                    return (change(process, WaitStatus::Continued), None);
                 }
                 _ => outcome = WaitOutcome::NothingYet,
             }
@@ -382,6 +418,7 @@ impl ProcessTable {
             return None;
         }
         let process = self.get_mut(pid)?;
+        let uid = process.credentials.uid;
         let index = process
             .threads
             .iter()
@@ -390,7 +427,12 @@ impl ProcessTable {
             return Some(WaitOutcome::NothingYet);
         }
         let status = process.threads.remove(index).status;
-        Some(WaitOutcome::Found(tid, WaitStatus::Exited(status)))
+        Some(WaitOutcome::Found(ChildChange {
+            pid: tid,
+            uid,
+            status: WaitStatus::Exited(status),
+            runtime: 0,
+        }))
     }
 }
 
@@ -478,6 +520,7 @@ pub fn start_init(path: &str) -> Result<(), ExecError> {
         sole_thread: None,
         actions: Actions::new(),
         pending: 0,
+        alarm: None,
         ended_runtime: 0,
         children_runtime: 0,
         threads: Vec::from([ThreadEntry::new(Arc::clone(&handle), 0, 0)]),
@@ -544,7 +587,10 @@ pub fn fork(frame: &TrapFrame, fs_base: Option<u64>) -> Result<Pid, ForkError> {
     let mask = signal_mask();
     let mut threads = Vec::new();
     threads.try_reserve(1).map_err(|_| ForkError::OutOfMemory)?;
-    threads.push(ThreadEntry::new(Arc::clone(&handle), mask, 0));
+    threads.push(ThreadEntry {
+        signal_stack: signal_stack(),
+        ..ThreadEntry::new(Arc::clone(&handle), mask, 0)
+    });
     let child = with_current(|process| {
         Some(Process {
             pid,
@@ -568,6 +614,7 @@ pub fn fork(frame: &TrapFrame, fs_base: Option<u64>) -> Result<Pid, ForkError> {
             sole_thread: None,
             actions: process.actions.clone(),
             pending: 0,
+            alarm: None,
             ended_runtime: 0,
             children_runtime: 0,
             threads,
@@ -707,6 +754,7 @@ fn end_other_threads() -> bool {
         process.threads.swap(0, index);
         process.threads[0].tid = pid;
         process.threads[0].clear_tid = 0;
+        process.threads[0].signal_stack = None;
         process.sole_thread = Some(pid);
         process.threads.split_off(1)
     });

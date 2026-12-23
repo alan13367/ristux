@@ -58,7 +58,24 @@ pub const NR_msync: u64 = 26;
 pub const NR_madvise: u64 = 28;
 pub const NR_dup: u64 = 32;
 pub const NR_dup2: u64 = 33;
+pub const NR_pause: u64 = 34;
 pub const NR_nanosleep: u64 = 35;
+pub const NR_getitimer: u64 = 36;
+pub const NR_alarm: u64 = 37;
+pub const NR_setitimer: u64 = 38;
+pub const NR_setreuid: u64 = 113;
+pub const NR_setregid: u64 = 114;
+pub const NR_getpgid: u64 = 121;
+pub const NR_getsid: u64 = 124;
+pub const NR_rt_sigtimedwait: u64 = 128;
+pub const NR_rt_sigsuspend: u64 = 130;
+pub const NR_sigaltstack: u64 = 131;
+pub const NR_tkill: u64 = 200;
+pub const NR_clock_nanosleep: u64 = 230;
+pub const NR_tgkill: u64 = 234;
+pub const NR_waitid: u64 = 247;
+pub const NR_pselect6: u64 = 270;
+pub const NR_ppoll: u64 = 271;
 pub const NR_getpid: u64 = 39;
 pub const NR_socket: u64 = 41;
 pub const NR_connect: u64 = 42;
@@ -178,6 +195,9 @@ pub const NR_getrandom: u64 = 318;
 pub const NR_copy_file_range: u64 = 326;
 pub const NR_statx: u64 = 332;
 pub const NR_ristux_thread_create: u64 = 451;
+
+/// `siginfo_t`.
+const SIGINFO_SIZE: usize = 128;
 
 const ESRCH: i64 = -3;
 const EPERM: i64 = -1;
@@ -468,6 +488,38 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_arch_prctl => linux_arch_prctl(a0 as i32, a1 as usize),
         NR_mount => files::mount(a0 as usize, a1 as usize, a2 as usize),
         NR_kill => signals::kill(a0 as i64, a1),
+        NR_tkill => signals::tgkill(None, a0 as i32, a1),
+        NR_tgkill => signals::tgkill(Some(a0 as i32), a1 as i32, a2),
+        NR_pause => signals::pause(),
+        NR_rt_sigsuspend => signals::rt_sigsuspend(a0 as usize, a1 as usize),
+        NR_rt_sigtimedwait => {
+            signals::rt_sigtimedwait(a0 as usize, a1 as usize, a2 as usize, a3 as usize)
+        }
+        NR_sigaltstack => signals::sigaltstack(frame, a0 as usize, a1 as usize),
+        NR_alarm => waiting::alarm(a0 as u32),
+        NR_getitimer => waiting::getitimer(a0 as i32, a1 as usize),
+        NR_setitimer => waiting::setitimer(a0 as i32, a1 as usize, a2 as usize),
+        NR_ppoll => waiting::ppoll(
+            a0 as usize,
+            a1 as usize,
+            a2 as usize,
+            a3 as usize,
+            a4 as usize,
+        ),
+        NR_pselect6 => waiting::pselect6(
+            a0 as i32,
+            [a1 as usize, a2 as usize, a3 as usize],
+            a4 as usize,
+            a5 as usize,
+        ),
+        NR_clock_nanosleep => {
+            waiting::clock_nanosleep(a0 as i32, a1 as i32, a2 as usize, a3 as usize)
+        }
+        NR_waitid => waiting::waitid(a0 as i32, a1 as i32, a2 as usize, a3 as i32, a4 as usize),
+        NR_getpgid => group_and_session(a0 as i32).map(|(group, _)| group),
+        NR_getsid => group_and_session(a0 as i32).map(|(_, session)| session),
+        NR_setreuid => linux_setreuid(a0, a1),
+        NR_setregid => linux_setregid(a0, a1),
         NR_getuid => Ok(process::current_uid() as u64),
         NR_geteuid => Ok(process::current_euid() as u64),
         NR_getgid => Ok(process::current_gid() as u64),
@@ -1333,6 +1385,11 @@ fn map_setpgid_error(err: process::SetPgidError) -> i64 {
     }
 }
 
+fn group_and_session(pid: i32) -> Result<(u64, u64), i64> {
+    let pid = u64::try_from(pid).map_err(|_| ESRCH)?;
+    process::group_and_session(pid).ok_or(ESRCH)
+}
+
 fn linux_setsid() -> Result<u64, i64> {
     process::setsid_current().ok_or(EPERM)
 }
@@ -1345,6 +1402,18 @@ fn linux_setuid(uid: u64) -> Result<u64, i64> {
 fn linux_setgid(gid: u64) -> Result<u64, i64> {
     let gid = parse_id_arg(gid)?;
     process::set_current_gid(gid).map(|_| 0).map_err(|_| EPERM)
+}
+
+fn linux_setreuid(real: u64, effective: u64) -> Result<u64, i64> {
+    process::set_current_reuid(parse_res_id_arg(real)?, parse_res_id_arg(effective)?)
+        .map(|()| 0)
+        .map_err(|()| EPERM)
+}
+
+fn linux_setregid(real: u64, effective: u64) -> Result<u64, i64> {
+    process::set_current_regid(parse_res_id_arg(real)?, parse_res_id_arg(effective)?)
+        .map(|()| 0)
+        .map_err(|()| EPERM)
 }
 
 fn linux_setresuid(ruid: u64, euid: u64, suid: u64) -> Result<u64, i64> {

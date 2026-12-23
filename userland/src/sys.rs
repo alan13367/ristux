@@ -3,7 +3,7 @@
 //! Uses the `syscall` instruction. All wrappers return `isize` where negative
 //! values are `-errno`.
 
-use core::arch::asm;
+use core::{arch::asm, ptr};
 
 pub const NR_READ: usize = 0;
 pub const NR_WRITE: usize = 1;
@@ -122,6 +122,20 @@ pub const NR_SETUID: usize = 105;
 pub const NR_SETGID: usize = 106;
 pub const NR_GETEUID: usize = 107;
 pub const NR_SETPGID: usize = 109;
+pub const NR_PAUSE: usize = 34;
+pub const NR_GETITIMER: usize = 36;
+pub const NR_ALARM: usize = 37;
+pub const NR_SETITIMER: usize = 38;
+pub const NR_SETREUID: usize = 113;
+pub const NR_GETPGID: usize = 121;
+pub const NR_GETSID: usize = 124;
+pub const NR_RT_SIGTIMEDWAIT: usize = 128;
+pub const NR_RT_SIGSUSPEND: usize = 130;
+pub const NR_SIGALTSTACK: usize = 131;
+pub const NR_CLOCK_NANOSLEEP: usize = 230;
+pub const NR_TGKILL: usize = 234;
+pub const NR_WAITID: usize = 247;
+pub const NR_PPOLL: usize = 271;
 pub const NR_GETPRIORITY: usize = 140;
 pub const NR_SETPRIORITY: usize = 141;
 pub const NR_SCHED_SETSCHEDULER: usize = 144;
@@ -1291,6 +1305,131 @@ pub fn brk(addr: usize) -> isize {
 #[inline]
 pub fn getpid() -> isize {
     unsafe { syscall0(NR_GETPID) }
+}
+
+#[inline]
+pub fn pause() -> isize {
+    unsafe { syscall0(NR_PAUSE) }
+}
+
+/// The address of something that may be missing.
+fn optional<T>(value: Option<&T>) -> usize {
+    value.map_or(0, |value| ptr::from_ref(value) as usize)
+}
+
+/// Waits for a signal while only those in `mask` are blocked.
+#[inline]
+pub fn rt_sigsuspend(mask: &u64) -> isize {
+    unsafe { syscall2(NR_RT_SIGSUSPEND, optional(Some(mask)), 8) }
+}
+
+#[inline]
+pub fn rt_sigtimedwait(set: &u64, timeout: Option<&Timespec>) -> isize {
+    unsafe {
+        syscall4(
+            NR_RT_SIGTIMEDWAIT,
+            optional(Some(set)),
+            0,
+            optional(timeout),
+            8,
+        )
+    }
+}
+
+#[inline]
+pub fn ppoll(fds: &mut [PollFd], timeout: Option<&Timespec>, mask: Option<&u64>) -> isize {
+    // The kernel stores what is left of the time.
+    let mut time = timeout.copied();
+    let time = time.as_mut().map_or(0, |time| ptr::from_mut(time) as usize);
+    let (start, len) = (fds.as_mut_ptr() as usize, fds.len());
+    unsafe { syscall5(NR_PPOLL, start, len, time, optional(mask), 8) }
+}
+
+/// Start, flags, and length of a stack.
+pub type SignalStack = (usize, u32, usize);
+
+pub fn sigaltstack(new: Option<SignalStack>, old: Option<&mut SignalStack>) -> isize {
+    let new = new.map(|(start, flags, len)| [start, flags as usize, len]);
+    let mut found = [0usize; 3];
+    let old_at = match old {
+        Some(_) => found.as_mut_ptr() as usize,
+        None => 0,
+    };
+    let result = unsafe { syscall2(NR_SIGALTSTACK, optional(new.as_ref()), old_at) };
+    if let Some(old) = old {
+        *old = (found[0], found[1] as u32, found[2]);
+    }
+    result
+}
+
+#[inline]
+pub fn tgkill(pid: isize, tid: isize, signal: u8) -> isize {
+    unsafe { syscall3(NR_TGKILL, pid as usize, tid as usize, signal.into()) }
+}
+
+#[inline]
+pub fn alarm(seconds: u32) -> isize {
+    unsafe { syscall1(NR_ALARM, seconds as usize) }
+}
+
+/// Both times are in microseconds.
+pub fn setitimer(interval: u64, first: u64) -> isize {
+    let parts = |micros: u64| [micros / 1_000_000, micros % 1_000_000];
+    let value = [parts(interval), parts(first)];
+    unsafe { syscall3(NR_SETITIMER, 0, value.as_ptr() as usize, 0) }
+}
+
+/// Returns the interval and what is left, in microseconds.
+pub fn getitimer() -> (u64, u64) {
+    let mut value = [[0u64; 2]; 2];
+    let _ = unsafe { syscall2(NR_GETITIMER, 0, value.as_mut_ptr() as usize) };
+    let [interval, left] = value.map(|[seconds, micros]| seconds * 1_000_000 + micros);
+    (interval, left)
+}
+
+#[inline]
+pub fn clock_nanosleep(clock: i32, flags: i32, time: &Timespec) -> isize {
+    unsafe {
+        syscall4(
+            NR_CLOCK_NANOSLEEP,
+            clock as usize,
+            flags as usize,
+            optional(Some(time)),
+            0,
+        )
+    }
+}
+
+/// `info` receives a `siginfo_t`.
+#[inline]
+pub fn waitid(kind: i32, id: i32, info: &mut [i32; 32], options: i32) -> isize {
+    let info = ptr::from_mut(info) as usize;
+    unsafe {
+        syscall5(
+            NR_WAITID,
+            kind as usize,
+            id as usize,
+            info,
+            options as usize,
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn getpgid(pid: i32) -> isize {
+    unsafe { syscall1(NR_GETPGID, pid as usize) }
+}
+
+#[inline]
+pub fn getsid(pid: i32) -> isize {
+    unsafe { syscall1(NR_GETSID, pid as usize) }
+}
+
+/// -1 keeps an id.
+#[inline]
+pub fn setreuid(real: i32, effective: i32) -> isize {
+    unsafe { syscall2(NR_SETREUID, real as u32 as usize, effective as u32 as usize) }
 }
 
 /// Returns 20 minus the nice value, or an error.

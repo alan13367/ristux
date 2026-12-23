@@ -4,7 +4,9 @@ use super::*;
 use crate::{
     fs::PollReady,
     net::socket::{SocketError, SocketTable, with_sockets},
+    process::AlarmTimes,
     sched::{self, Event, WaitError},
+    signal::Signal,
     time::{NANOS, uptime_nanos},
 };
 
@@ -105,7 +107,45 @@ pub(super) fn wait_for_socket<T>(
     .map_err(map_socket_error)
 }
 
+/// When a call ends that may wait for the time at this address, or for ever if it is 0.
+pub(super) fn read_deadline(timeout: usize, parts: u64) -> Result<Option<u64>, i64> {
+    match timeout {
+        0 => Ok(None),
+        _ => Ok(Some(deadline_after(read_duration(timeout, parts)?))),
+    }
+}
+
+/// Stores how much time was left.
+fn write_time_left(timeout: usize, deadline: Option<u64>, parts: u64) -> Result<(), i64> {
+    match deadline {
+        Some(deadline) => write_duration(timeout, deadline.saturating_sub(uptime_nanos()), parts),
+        None => Ok(()),
+    }
+}
+
 pub(super) fn poll(fds: usize, count: usize, timeout_ms: i32) -> Result<u64, i64> {
+    let deadline = u64::try_from(timeout_ms)
+        .ok()
+        .map(|millis| deadline_after(millis * 1_000_000));
+    poll_until(fds, count, deadline)
+}
+
+pub(super) fn ppoll(
+    fds: usize,
+    count: usize,
+    timeout: usize,
+    mask: usize,
+    mask_size: usize,
+) -> Result<u64, i64> {
+    signals::with_mask(mask, mask_size, || {
+        let deadline = read_deadline(timeout, NANOS)?;
+        let result = poll_until(fds, count, deadline);
+        write_time_left(timeout, deadline, NANOS)?;
+        result
+    })
+}
+
+fn poll_until(fds: usize, count: usize, deadline: Option<u64>) -> Result<u64, i64> {
     if count > SELECT_LIMIT {
         return Err(EINVAL);
     }
@@ -114,9 +154,6 @@ pub(super) fn poll(fds: usize, count: usize, timeout_ms: i32) -> Result<u64, i64
     for bytes in bytes.chunks_exact(PollEntry::SIZE) {
         entries.add(PollEntry::from_bytes(bytes));
     }
-    let deadline = u64::try_from(timeout_ms)
-        .ok()
-        .map(|millis| deadline_after(millis * 1_000_000));
     let ready = entries.wait(deadline)?;
     let mut bytes = bytes;
     for (bytes, entry) in bytes
@@ -269,6 +306,32 @@ impl SelectSets {
 }
 
 pub(super) fn select(count: i32, pointers: [usize; 3], timeout: usize) -> Result<u64, i64> {
+    select_with(count, pointers, timeout, 1_000_000)
+}
+
+/// `mask` is the address of a pointer to the mask and of its size.
+pub(super) fn pselect6(
+    count: i32,
+    pointers: [usize; 3],
+    timeout: usize,
+    mask: usize,
+) -> Result<u64, i64> {
+    let (mask, size) = if mask == 0 {
+        (0, 0)
+    } else {
+        let bytes = uaccess::read_array::<16>(mask)?;
+        let word = |index: usize| {
+            let mut word = [0; 8];
+            word.copy_from_slice(&bytes[index * 8..][..8]);
+            usize::from_le_bytes(word)
+        };
+        (word(0), word(1))
+    };
+    signals::with_mask(mask, size, || select_with(count, pointers, timeout, NANOS))
+}
+
+/// `parts` says what the time consists of besides seconds.
+fn select_with(count: i32, pointers: [usize; 3], timeout: usize, parts: u64) -> Result<u64, i64> {
     let count = usize::try_from(count).map_err(|_| EINVAL)?;
     if count > SELECT_LIMIT {
         return Err(EINVAL);
@@ -283,11 +346,7 @@ pub(super) fn select(count: i32, pointers: [usize; 3], timeout: usize) -> Result
             uaccess::read_bytes(pointer, &mut bits[..sets.len])?;
         }
     }
-    let deadline = if timeout == 0 {
-        None
-    } else {
-        Some(deadline_after(read_duration(timeout, 1_000_000)?))
-    };
+    let deadline = read_deadline(timeout, parts)?;
     let is_wanted = |fd: usize| (0..3).any(|set| sets.contains(set, fd));
     let mut entries = PollEntries::new((0..count).filter(|fd| is_wanted(*fd)).count())?;
     for fd in (0..count).filter(|fd| is_wanted(*fd)) {
@@ -300,10 +359,7 @@ pub(super) fn select(count: i32, pointers: [usize; 3], timeout: usize) -> Result
         });
     }
     let result = entries.wait(deadline);
-    if let Some(deadline) = deadline {
-        let left = deadline.saturating_sub(uptime_nanos());
-        write_duration(timeout, left, 1_000_000)?;
-    }
+    write_time_left(timeout, deadline, parts)?;
     result?;
     let mut ready_bits = [[0; SELECT_LIMIT / 8]; 3];
     let mut total = 0;
@@ -360,6 +416,30 @@ fn write_duration(addr: usize, nanos: u64, parts: u64) -> Result<(), i64> {
 
 pub(super) fn nanosleep(request: usize, remaining: usize) -> Result<u64, i64> {
     let deadline = deadline_after(read_duration(request, NANOS)?);
+    sleep(deadline, remaining)
+}
+
+pub(super) fn clock_nanosleep(
+    clock: i32,
+    flags: i32,
+    request: usize,
+    remaining: usize,
+) -> Result<u64, i64> {
+    const TIMER_ABSTIME: i32 = 1;
+    let now = match linux_clock_kind(clock) {
+        Some(LinuxClockKind::Realtime) => crate::time::now_nanos(),
+        Some(LinuxClockKind::Monotonic) => uptime_nanos(),
+        _ => return Err(EINVAL),
+    };
+    if flags & TIMER_ABSTIME == 0 {
+        return nanosleep(request, remaining);
+    }
+    let left = read_duration(request, NANOS)?.saturating_sub(now);
+    // The end is the same if the call starts again.
+    sleep(uptime_nanos().saturating_add(left), 0)
+}
+
+fn sleep(deadline: u64, remaining: usize) -> Result<u64, i64> {
     let result = sched::sleep_until(deadline);
     if result == Err(WaitError::Interrupted) && remaining != 0 {
         let left = deadline.saturating_sub(uptime_nanos());
@@ -394,10 +474,7 @@ pub(super) fn futex(addr: usize, op: i32, value: i32, timeout: usize) -> Result<
             Ok(sched::notify_some(event, limit) as u64)
         }
         FUTEX_WAIT => {
-            let deadline = match timeout {
-                0 => None,
-                _ => Some(deadline_after(read_duration(timeout, NANOS)?)),
-            };
+            let deadline = read_deadline(timeout, NANOS)?;
             let result = sched::wait_to_be_chosen(event, deadline, || match read() {
                 Ok(current) if current == value => None,
                 Ok(_) => Some(EAGAIN),
@@ -425,7 +502,6 @@ pub(super) fn wait4(
     if options & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
         return Err(EINVAL);
     }
-    let caller = process::current_pid().ok_or(ESRCH)?;
     let selector = match pid {
         -1 => process::WaitSelector::Any,
         0 => process::WaitSelector::ProcessGroup(process::current_pgrp().ok_or(ESRCH)?),
@@ -439,25 +515,16 @@ pub(super) fn wait4(
         }
     }
     let wanted = process::WaitOptions {
+        ended: true,
         stopped: options & WUNTRACED != 0,
         continued: options & WCONTINUED != 0,
+        keep: false,
     };
-    let found = sched::wait_for(
-        &[Event::Child(caller)],
-        None,
-        || match process::take_change(selector, wanted) {
-            process::WaitOutcome::Found(pid, status) => Some(Ok(Some((pid, status)))),
-            process::WaitOutcome::NoChildren => Some(Err(ECHILD)),
-            process::WaitOutcome::NothingYet if options & WNOHANG != 0 => Some(Ok(None)),
-            process::WaitOutcome::NothingYet => None,
-        },
-    )
-    .map_err(|err| wait_errno(err, None, EAGAIN))??;
-    let Some((pid, status)) = found else {
+    let Some(child) = wait_for_child(selector, wanted, options & WNOHANG != 0)? else {
         return Ok(0);
     };
     if status_ptr != 0 {
-        let status = match status {
+        let status = match child.status {
             process::WaitStatus::Exited(status) => (status & 0xff) << 8,
             process::WaitStatus::Signaled(signal) => signal.into(),
             process::WaitStatus::Stopped(signal) => i32::from(signal) << 8 | 0x7f,
@@ -466,7 +533,153 @@ pub(super) fn wait4(
         uaccess::write_bytes(status_ptr, &status.to_le_bytes())?;
     }
     if rusage_ptr != 0 {
-        uaccess::write_bytes(rusage_ptr, &[0; RUSAGE_SIZE])?;
+        uaccess::write_bytes(rusage_ptr, &scheduling::usage(child.runtime))?;
     }
-    Ok(pid)
+    Ok(child.pid)
+}
+
+fn wait_for_child(
+    selector: process::WaitSelector,
+    wanted: process::WaitOptions,
+    is_impatient: bool,
+) -> Result<Option<process::ChildChange>, i64> {
+    let caller = process::current_pid().ok_or(ESRCH)?;
+    sched::wait_for(
+        &[Event::Child(caller)],
+        None,
+        || match process::take_change(selector, wanted) {
+            process::WaitOutcome::Found(child) => Some(Ok(Some(child))),
+            process::WaitOutcome::NoChildren => Some(Err(ECHILD)),
+            process::WaitOutcome::NothingYet if is_impatient => Some(Ok(None)),
+            process::WaitOutcome::NothingYet => None,
+        },
+    )
+    .map_err(|err| wait_errno(err, None, EAGAIN))?
+}
+
+pub(super) fn waitid(
+    kind: i32,
+    id: i32,
+    info: usize,
+    options: i32,
+    rusage: usize,
+) -> Result<u64, i64> {
+    const P_ALL: i32 = 0;
+    const P_PID: i32 = 1;
+    const P_PGID: i32 = 2;
+    const WNOHANG: i32 = 1;
+    const WSTOPPED: i32 = 2;
+    const WEXITED: i32 = 4;
+    const WCONTINUED: i32 = 8;
+    const WNOWAIT: i32 = 0x0100_0000;
+    const CHANGES: i32 = WSTOPPED | WEXITED | WCONTINUED;
+
+    if options & !(CHANGES | WNOHANG | WNOWAIT) != 0 || options & CHANGES == 0 {
+        return Err(EINVAL);
+    }
+    let selector = match (kind, id) {
+        (P_ALL, _) => process::WaitSelector::Any,
+        (P_PID, 1..) => process::WaitSelector::Pid(id as u64),
+        (P_PGID, 0) => process::WaitSelector::ProcessGroup(process::current_pgrp().ok_or(ESRCH)?),
+        (P_PGID, 1..) => process::WaitSelector::ProcessGroup(id as u64),
+        _ => return Err(EINVAL),
+    };
+    for (addr, len) in [(info, SIGINFO_SIZE), (rusage, RUSAGE_SIZE)] {
+        if addr != 0 {
+            uaccess::check_write(addr, len)?;
+        }
+    }
+    let wanted = process::WaitOptions {
+        ended: options & WEXITED != 0,
+        stopped: options & WSTOPPED != 0,
+        continued: options & WCONTINUED != 0,
+        keep: options & WNOWAIT != 0,
+    };
+    let child = wait_for_child(selector, wanted, options & WNOHANG != 0)?;
+    if info != 0 {
+        uaccess::write_bytes(info, &child.as_ref().map_or([0; SIGINFO_SIZE], child_info))?;
+    }
+    if let Some(child) = child.filter(|_| rusage != 0) {
+        uaccess::write_bytes(rusage, &scheduling::usage(child.runtime))?;
+    }
+    Ok(0)
+}
+
+/// `siginfo_t` for a child that changed.
+fn child_info(child: &process::ChildChange) -> [u8; SIGINFO_SIZE] {
+    const CLD_EXITED: i32 = 1;
+    const CLD_KILLED: i32 = 2;
+    const CLD_STOPPED: i32 = 5;
+    const CLD_CONTINUED: i32 = 6;
+    let (code, status) = match child.status {
+        process::WaitStatus::Exited(status) => (CLD_EXITED, status & 0xff),
+        process::WaitStatus::Signaled(signal) => (CLD_KILLED, signal.into()),
+        process::WaitStatus::Stopped(signal) => (CLD_STOPPED, signal.into()),
+        process::WaitStatus::Continued => (CLD_CONTINUED, Signal::Cont.number().into()),
+    };
+    let mut bytes = [0; SIGINFO_SIZE];
+    let fields = [
+        (0, Signal::Child.number().into()),
+        (8, code),
+        (16, child.pid as i32),
+        (20, child.uid as i32),
+        (24, status),
+    ];
+    for (offset, value) in fields {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+/// Seconds after which `SIGALRM` comes. Returns how many were left of the old ones.
+pub(super) fn alarm(seconds: u32) -> Result<u64, i64> {
+    let old = process::set_alarm(AlarmTimes {
+        left: u64::from(seconds) * NANOS,
+        interval: 0,
+    });
+    Ok(old.left.div_ceil(NANOS))
+}
+
+/// Interval and rest, each in seconds and microseconds.
+const ITIMER_SIZE: usize = 32;
+const MICROS: u64 = 1_000_000;
+
+pub(super) fn getitimer(which: i32, value: usize) -> Result<u64, i64> {
+    check_timer(which)?;
+    write_alarm(value, process::alarm())?;
+    Ok(0)
+}
+
+pub(super) fn setitimer(which: i32, new: usize, old: usize) -> Result<u64, i64> {
+    check_timer(which)?;
+    if old != 0 {
+        uaccess::check_write(old, ITIMER_SIZE)?;
+    }
+    let new = match new {
+        0 => AlarmTimes::default(),
+        _ => AlarmTimes {
+            interval: read_duration(new, MICROS)?,
+            left: read_duration(new + ITIMER_SIZE / 2, MICROS)?,
+        },
+    };
+    let previous = process::set_alarm(new);
+    if old != 0 {
+        write_alarm(old, previous)?;
+    }
+    Ok(0)
+}
+
+/// Only the timer that measures real time exists.
+fn check_timer(which: i32) -> Result<(), i64> {
+    const ITIMER_REAL: i32 = 0;
+    if which == ITIMER_REAL {
+        Ok(())
+    } else {
+        Err(EINVAL)
+    }
+}
+
+fn write_alarm(addr: usize, times: AlarmTimes) -> Result<(), i64> {
+    write_duration(addr, times.interval, MICROS)?;
+    write_duration(addr + ITIMER_SIZE / 2, times.left, MICROS)
 }

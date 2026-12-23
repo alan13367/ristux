@@ -9,12 +9,19 @@ use super::{
     with_current_thread, with_table,
 };
 use crate::{
-    sched::{self, Event},
+    sched::{self, Event, WaitError},
     signal::{DEFAULT_HANDLER, IGNORE_HANDLER, Signal},
 };
 
 pub const SIGNAL_FLAG_NOCLDSTOP: u32 = 1;
+/// Not as on Linux.
 pub const SIGNAL_FLAG_RESTART: u32 = 2;
+/// Run the handler on the stack of `sigaltstack`.
+pub const SIGNAL_FLAG_ONSTACK: u32 = 0x0800_0000;
+/// Do not block the signal itself while its handler runs.
+pub const SIGNAL_FLAG_NODEFER: u32 = 0x4000_0000;
+/// Run the handler only once.
+pub const SIGNAL_FLAG_RESETHAND: u32 = 0x8000_0000;
 const ACTIONS: usize = 32;
 const STOP_SIGNALS: u64 =
     bit(Signal::Stop) | bit(Signal::Tstp) | bit(Signal::Ttin) | bit(Signal::Ttou);
@@ -73,6 +80,23 @@ impl Actions {
     }
 }
 
+/// Memory on which handlers can run, for example after the normal stack is full.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SignalStack {
+    pub start: usize,
+    pub len: usize,
+}
+
+impl SignalStack {
+    pub fn top(&self) -> usize {
+        self.start + self.len
+    }
+
+    pub fn contains(&self, stack_pointer: usize) -> bool {
+        (self.start + 1..=self.top()).contains(&stack_pointer)
+    }
+}
+
 /// What a thread has to do before it returns to its program.
 pub enum Delivery {
     Nothing,
@@ -101,7 +125,8 @@ impl ThreadEntry {
 impl Process {
     fn interrupt_threads(&self) {
         for thread in &self.threads {
-            if thread.deliverable(self.pending) != 0 {
+            let pending = self.pending | thread.pending;
+            if thread.deliverable(self.pending) != 0 || pending & thread.awaited != 0 {
                 thread.interrupt();
             }
         }
@@ -233,6 +258,9 @@ impl ProcessTable {
             }
             let action = process.actions.get(signal);
             if action.handler != DEFAULT_HANDLER && bit(signal) & UNBLOCKABLE == 0 {
+                if action.flags & SIGNAL_FLAG_RESETHAND != 0 {
+                    process.actions.0[signal.number() as usize] = DEFAULT;
+                }
                 return Delivery::Handler(signal, action);
             }
             if !signal.has_stop_default() {
@@ -287,6 +315,46 @@ pub fn send_signal_to_group(group: Pid, signal: Signal) -> bool {
     with_table(|table| table.post_to_group(group, signal))
 }
 
+/// Gives a signal to one thread. Returns false if there is no such thread.
+pub fn send_signal_to_thread(pid: Pid, tid: Pid, signal: Signal) -> bool {
+    with_table(|table| {
+        let Some(process) = table.get_mut(pid) else {
+            return false;
+        };
+        let mut threads = process.threads.iter().filter(|thread| !thread.has_ended());
+        let Some(thread) = threads.find(|thread| thread.tid == tid) else {
+            return false;
+        };
+        let is_for_all = signal.has_stop_default() || matches!(signal, Signal::Kill | Signal::Cont);
+        if is_for_all {
+            return table.post(pid, signal);
+        }
+        if process.actions.ignore(signal) && thread.mask & bit(signal) == 0 {
+            return true;
+        }
+        for thread in &mut process.threads {
+            if thread.tid == tid {
+                thread.pending |= bit(signal);
+            }
+        }
+        process.interrupt_threads();
+        true
+    })
+}
+
+/// The process to which a thread belongs.
+pub fn process_of_thread(tid: Pid) -> Option<Pid> {
+    with_table(|table| {
+        let has_thread =
+            |process: &&Process| process.threads.iter().any(|thread| thread.tid == tid);
+        table
+            .processes
+            .iter()
+            .find(has_thread)
+            .map(|process| process.pid)
+    })
+}
+
 /// Gives the current thread a signal for something that it did itself. It cannot
 /// avoid those that come from an error in the program.
 pub fn raise(signal: Signal, is_error: bool) {
@@ -339,6 +407,58 @@ pub fn set_signal_mask(mask: u64) -> u64 {
         old
     })
     .unwrap_or(0)
+}
+
+/// Uses another mask until `restore_signal_mask`, or until a handler has run.
+pub fn set_temporary_mask(mask: u64) {
+    let old = set_signal_mask(mask);
+    let _ = with_current_thread(|process, index| process.threads[index].old_mask = Some(old));
+}
+
+/// Returns to the mask before `set_temporary_mask`. Returns whether there was one.
+pub fn restore_signal_mask() -> bool {
+    let old = take_old_mask();
+    if let Some(mask) = old {
+        set_signal_mask(mask);
+    }
+    old.is_some()
+}
+
+pub fn take_old_mask() -> Option<u64> {
+    with_current_thread(|process, index| process.threads[index].old_mask.take()).flatten()
+}
+
+/// Waits until one of these signals arrives, and takes it. The program has blocked them.
+pub fn wait_for_signal(signals: u64, deadline: Option<u64>) -> Result<Signal, WaitError> {
+    let signals = signals & !UNBLOCKABLE;
+    let _ = with_current_thread(|process, index| process.threads[index].awaited = signals);
+    let result = sched::wait_for(&[], deadline, || {
+        with_current_thread(|process, index| {
+            let thread = &mut process.threads[index];
+            let found = (process.pending | thread.pending) & signals;
+            if found == 0 {
+                return None;
+            }
+            let number = found.trailing_zeros();
+            if thread.pending & (1 << number) != 0 {
+                thread.pending &= !(1 << number);
+            } else {
+                process.pending &= !(1 << number);
+            }
+            Signal::from_number(number as u8)
+        })
+        .flatten()
+    });
+    let _ = with_current_thread(|process, index| process.threads[index].awaited = 0);
+    result
+}
+
+pub fn signal_stack() -> Option<SignalStack> {
+    with_current_thread(|process, index| process.threads[index].signal_stack).flatten()
+}
+
+pub fn set_signal_stack(stack: Option<SignalStack>) {
+    let _ = with_current_thread(|process, index| process.threads[index].signal_stack = stack);
 }
 
 pub fn pending_signals() -> u64 {

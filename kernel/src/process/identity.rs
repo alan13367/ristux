@@ -1,6 +1,6 @@
 //! User, groups, and limits of the current process.
 
-use super::{MAX_FDS, with_current, with_current_read};
+use super::{MAX_FDS, Pid, current_pid, with_current, with_current_read, with_table};
 
 pub fn current_uid() -> u32 {
     with_current_read(|p| p.credentials.uid).unwrap_or(0)
@@ -96,6 +96,54 @@ pub fn set_current_resuid(
         Ok(())
     })
     .unwrap_or(Err(()))
+}
+
+/// As the old calls `setreuid` and `setregid` choose the saved id: it follows the
+/// effective one if the program sets the real one, or an effective one that is not real.
+fn set_real_and_effective(
+    ids: (&mut u32, &mut u32, &mut u32),
+    real: Option<u32>,
+    effective: Option<u32>,
+    is_superuser: bool,
+) -> Result<(), ()> {
+    let (old_real, old_effective, old_saved) = (*ids.0, *ids.1, *ids.2);
+    let may_be_real = |id| is_superuser || id == old_real || id == old_effective;
+    let may_be_effective = |id| may_be_real(id) || id == old_saved;
+    if !real.is_none_or(may_be_real) || !effective.is_none_or(may_be_effective) {
+        return Err(());
+    }
+    *ids.0 = real.unwrap_or(old_real);
+    *ids.1 = effective.unwrap_or(old_effective);
+    if real.is_some() || effective.is_some_and(|id| id != old_real) {
+        *ids.2 = *ids.1;
+    }
+    Ok(())
+}
+
+pub fn set_current_reuid(real: Option<u32>, effective: Option<u32>) -> Result<(), ()> {
+    with_current(|process| {
+        let ids = &mut process.credentials;
+        let is_superuser = ids.is_superuser();
+        let all = (&mut ids.uid, &mut ids.euid, &mut ids.suid);
+        set_real_and_effective(all, real, effective, is_superuser)
+    })
+    .unwrap_or(Err(()))
+}
+
+pub fn set_current_regid(real: Option<u32>, effective: Option<u32>) -> Result<(), ()> {
+    with_current(|process| {
+        let ids = &mut process.credentials;
+        let is_superuser = ids.is_superuser();
+        let all = (&mut ids.gid, &mut ids.egid, &mut ids.sgid);
+        set_real_and_effective(all, real, effective, is_superuser)
+    })
+    .unwrap_or(Err(()))
+}
+
+/// Process group and session of a process, or of the current one.
+pub fn group_and_session(pid: Pid) -> Option<(Pid, Pid)> {
+    let pid = if pid == 0 { current_pid()? } else { pid };
+    with_table(|table| table.get(pid).map(|process| (process.pgrp, process.sid)))
 }
 
 pub fn set_current_resgid(

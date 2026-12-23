@@ -188,7 +188,7 @@ pub(super) fn sched_setaffinity(tid: i32, len: usize, mask: usize) -> Result<u64
     Ok(0)
 }
 
-pub(super) fn getrusage(who: i32, usage: usize) -> Result<u64, i64> {
+pub(super) fn getrusage(who: i32, addr: usize) -> Result<u64, i64> {
     const RUSAGE_CHILDREN: i32 = -1;
     const RUSAGE_SELF: i32 = 0;
     const RUSAGE_THREAD: i32 = 1;
@@ -199,11 +199,16 @@ pub(super) fn getrusage(who: i32, usage: usize) -> Result<u64, i64> {
         RUSAGE_THREAD => sched::current().map_or(0, sched::runtime),
         _ => return Err(EINVAL),
     };
+    uaccess::write_bytes(addr, &usage(nanos))?;
+    Ok(0)
+}
+
+/// `struct rusage` for this time on a CPU.
+pub(super) fn usage(nanos: u64) -> [u8; RUSAGE_SIZE] {
     let mut out = [0; RUSAGE_SIZE];
     out[..8].copy_from_slice(&(nanos / NANOS).to_le_bytes());
     out[8..16].copy_from_slice(&(nanos % NANOS / 1000).to_le_bytes());
-    uaccess::write_bytes(usage, &out)?;
-    Ok(0)
+    out
 }
 
 pub(super) fn times(buffer: usize) -> Result<u64, i64> {

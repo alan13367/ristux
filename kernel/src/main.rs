@@ -108,6 +108,7 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     assert!(boot_stack_intact(), "the boot stack overflowed");
 
     drivers::vga::clear_screen();
+    process::start_alarms();
     println!("init: spawning /bin/init");
     if let Err(err) = process::start_init("/bin/init") {
         panic!("cannot run /bin/init: {:?}", err);

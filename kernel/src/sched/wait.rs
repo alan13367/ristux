@@ -33,6 +33,8 @@ pub enum Event {
         root: usize,
         addr: usize,
     },
+    /// The next alarm of a program is a different one.
+    Alarm,
     /// A mutex, by its address, was given back.
     Mutex(usize),
     #[allow(dead_code)]
@@ -52,6 +54,7 @@ impl Event {
             Self::Futex { root, addr } => (7, addr / 4 + root / 4096),
             Self::Test(index) => (8, index),
             Self::Mutex(addr) => (9, addr),
+            Self::Alarm => (10, 0),
         };
         let hash = (value * 16 + kind).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         &WAITERS[hash >> (usize::BITS - BUCKETS.ilog2())]
