@@ -122,6 +122,17 @@ pub const NR_SETUID: usize = 105;
 pub const NR_SETGID: usize = 106;
 pub const NR_GETEUID: usize = 107;
 pub const NR_SETPGID: usize = 109;
+pub const NR_SENDMSG: usize = 46;
+pub const NR_RECVMSG: usize = 47;
+pub const NR_SOCKETPAIR: usize = 53;
+pub const NR_EPOLL_WAIT: usize = 232;
+pub const NR_EPOLL_CTL: usize = 233;
+pub const NR_TIMERFD_CREATE: usize = 283;
+pub const NR_TIMERFD_SETTIME: usize = 286;
+pub const NR_TIMERFD_GETTIME: usize = 287;
+pub const NR_ACCEPT4: usize = 288;
+pub const NR_EVENTFD2: usize = 290;
+pub const NR_EPOLL_CREATE1: usize = 291;
 pub const NR_PAUSE: usize = 34;
 pub const NR_GETITIMER: usize = 36;
 pub const NR_ALARM: usize = 37;
@@ -1305,6 +1316,248 @@ pub fn brk(addr: usize) -> isize {
 #[inline]
 pub fn getpid() -> isize {
     unsafe { syscall0(NR_GETPID) }
+}
+
+/// Two connected UNIX sockets.
+#[inline]
+pub fn socketpair(kind: i32, ends: &mut [i32; 2]) -> isize {
+    let ends = ends.as_mut_ptr() as usize;
+    unsafe { syscall4(NR_SOCKETPAIR, AF_UNIX as usize, kind as usize, 0, ends) }
+}
+
+pub const AF_UNIX: i32 = 1;
+
+/// The bytes of a `sockaddr_un`. A name that starts with a zero byte is not a file.
+pub fn unix_address(name: &[u8]) -> alloc::vec::Vec<u8> {
+    let mut bytes = alloc::vec::Vec::from((AF_UNIX as u16).to_le_bytes());
+    bytes.extend_from_slice(name);
+    if name.first().is_some_and(|byte| *byte != 0) {
+        bytes.push(0);
+    }
+    bytes
+}
+
+/// Calls `bind`, `connect`, or another call that takes an address.
+fn with_address(number: usize, fd: i32, address: &[u8]) -> isize {
+    unsafe {
+        syscall3(
+            number,
+            fd as usize,
+            address.as_ptr() as usize,
+            address.len(),
+        )
+    }
+}
+
+pub fn bind_unix(fd: i32, name: &[u8]) -> isize {
+    with_address(NR_BIND, fd, &unix_address(name))
+}
+
+pub fn connect_unix(fd: i32, name: &[u8]) -> isize {
+    with_address(NR_CONNECT, fd, &unix_address(name))
+}
+
+/// Sends a datagram to a UNIX socket.
+pub fn send_to_unix(fd: i32, data: &[u8], name: &[u8]) -> isize {
+    let address = unix_address(name);
+    let (start, len) = (address.as_ptr() as usize, address.len());
+    unsafe {
+        syscall6(
+            NR_SENDTO,
+            fd as usize,
+            data.as_ptr() as usize,
+            data.len(),
+            0,
+            start,
+            len,
+        )
+    }
+}
+
+/// Fills in an address, and returns its full length or an error. `number` is that of
+/// `getsockname`, `getpeername`, or `accept`.
+pub fn read_address(number: usize, fd: i32, output: &mut [u8]) -> (isize, usize) {
+    let mut len = output.len() as u32;
+    let result = unsafe {
+        syscall3(
+            number,
+            fd as usize,
+            output.as_mut_ptr() as usize,
+            ptr::from_mut(&mut len) as usize,
+        )
+    };
+    (result, len as usize)
+}
+
+/// Receives a datagram with the address of its sender.
+pub fn receive_from(fd: i32, data: &mut [u8], flags: i32, output: &mut [u8]) -> (isize, usize) {
+    let mut len = output.len() as u32;
+    let result = unsafe {
+        syscall6(
+            NR_RECVFROM,
+            fd as usize,
+            data.as_mut_ptr() as usize,
+            data.len(),
+            flags as usize,
+            output.as_mut_ptr() as usize,
+            ptr::from_mut(&mut len) as usize,
+        )
+    };
+    (result, len as usize)
+}
+
+#[inline]
+pub fn accept4(fd: i32, flags: i32) -> isize {
+    unsafe { syscall4(NR_ACCEPT4, fd as usize, 0, 0, flags as usize) }
+}
+
+#[inline]
+pub fn shutdown(fd: i32, how: i32) -> isize {
+    unsafe { syscall2(NR_SHUTDOWN, fd as usize, how as usize) }
+}
+
+/// A message with files, as in `cmsghdr`.
+#[repr(C, align(8))]
+struct Control {
+    len: usize,
+    level: i32,
+    kind: i32,
+    files: [i32; MAX_SENT_FILES],
+}
+
+pub const MAX_SENT_FILES: usize = 16;
+
+fn message(
+    data: usize,
+    len: usize,
+    control: &mut Control,
+    control_len: usize,
+    call: impl FnOnce(usize) -> isize,
+) -> (isize, i32) {
+    let part = [data, len];
+    let mut header = [0usize; 7];
+    header[2] = part.as_ptr() as usize;
+    header[3] = 1;
+    if control_len > 0 {
+        header[4] = ptr::from_mut(control) as usize;
+        header[5] = control_len;
+    }
+    let result = call(header.as_mut_ptr() as usize);
+    control.len = header[5].min(control.len);
+    (result, header[6] as i32)
+}
+
+/// Sends data together with open files.
+pub fn send_files(fd: i32, data: &[u8], files: &[i32], flags: i32) -> isize {
+    let mut control = Control {
+        len: 16 + files.len() * 4,
+        level: 1,
+        kind: 1,
+        files: [-1; MAX_SENT_FILES],
+    };
+    control.files[..files.len()].copy_from_slice(files);
+    let control_len = if files.is_empty() { 0 } else { control.len };
+    message(
+        data.as_ptr() as usize,
+        data.len(),
+        &mut control,
+        control_len,
+        |header| unsafe { syscall3(NR_SENDMSG, fd as usize, header, flags as usize) },
+    )
+    .0
+}
+
+/// Receives data with up to `room` files, and returns the length, the files, and flags.
+pub fn receive_files(
+    fd: i32,
+    data: &mut [u8],
+    room: usize,
+    flags: i32,
+) -> (isize, alloc::vec::Vec<i32>, i32) {
+    let mut control = Control {
+        len: 0,
+        level: 0,
+        kind: 0,
+        files: [-1; MAX_SENT_FILES],
+    };
+    let control_len = if room == 0 { 0 } else { 16 + room * 4 };
+    let (result, flags) = message(
+        data.as_mut_ptr() as usize,
+        data.len(),
+        &mut control,
+        control_len,
+        |header| unsafe { syscall3(NR_RECVMSG, fd as usize, header, flags as usize) },
+    );
+    let count = control.len.saturating_sub(16) / 4;
+    (result, control.files[..count].to_vec(), flags)
+}
+
+#[inline]
+pub fn eventfd(value: u32, flags: i32) -> isize {
+    unsafe { syscall2(NR_EVENTFD2, value as usize, flags as usize) }
+}
+
+#[inline]
+pub fn timerfd_create(clock: i32, flags: i32) -> isize {
+    unsafe { syscall2(NR_TIMERFD_CREATE, clock as usize, flags as usize) }
+}
+
+/// `value` is the interval and the first time.
+#[inline]
+pub fn timerfd_settime(fd: i32, flags: i32, value: &[Timespec; 2]) -> isize {
+    unsafe {
+        syscall4(
+            NR_TIMERFD_SETTIME,
+            fd as usize,
+            flags as usize,
+            optional(Some(value)),
+            0,
+        )
+    }
+}
+
+#[inline]
+pub fn timerfd_gettime(fd: i32, value: &mut [Timespec; 2]) -> isize {
+    unsafe {
+        syscall2(
+            NR_TIMERFD_GETTIME,
+            fd as usize,
+            ptr::from_mut(value) as usize,
+        )
+    }
+}
+
+#[inline]
+pub fn epoll_create(flags: i32) -> isize {
+    unsafe { syscall1(NR_EPOLL_CREATE1, flags as usize) }
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+pub struct EpollEvent {
+    pub events: u32,
+    pub data: u64,
+}
+
+#[inline]
+pub fn epoll_ctl(epoll: i32, operation: i32, fd: i32, events: u32, data: u64) -> isize {
+    let event = EpollEvent { events, data };
+    let event = ptr::from_ref(&event) as usize;
+    unsafe {
+        syscall4(
+            NR_EPOLL_CTL,
+            epoll as usize,
+            operation as usize,
+            fd as usize,
+            event,
+        )
+    }
+}
+
+#[inline]
+pub fn epoll_wait(epoll: i32, output: &mut [EpollEvent], timeout: i32) -> isize {
+    let (start, len) = (output.as_mut_ptr() as usize, output.len());
+    unsafe { syscall4(NR_EPOLL_WAIT, epoll as usize, start, len, timeout as usize) }
 }
 
 #[inline]

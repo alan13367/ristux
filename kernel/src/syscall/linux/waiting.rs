@@ -1,9 +1,11 @@
 //! System calls that wait for files, sockets, other threads, or time.
 
+use alloc::sync::Arc;
+
 use super::*;
 use crate::{
-    fs::PollReady,
-    net::socket::{SocketError, SocketTable, with_sockets},
+    fs::{special::Special, timer::Timer, watch::Watch},
+    net::socket::SocketError,
     process::AlarmTimes,
     sched::{self, Event, WaitError},
     signal::Signal,
@@ -44,12 +46,27 @@ pub(super) fn wait_for_file<T>(
     file: &File,
     mut operation: impl FnMut() -> fs::FsResult<T>,
 ) -> Result<fs::FsResult<T>, i64> {
-    let event = file.event();
-    sched::wait_for(event.as_slice(), None, || match operation() {
+    let mut events = Vec::new();
+    file.add_events(&mut events);
+    sched::wait_for(&events, None, || match operation() {
         Err(VfsError::WouldBlock) => None,
         result => Some(result),
     })
     .map_err(|err| wait_errno(err, None, EAGAIN))
+}
+
+/// Repeats an operation on sockets until it needs no more waiting.
+pub(super) fn wait_for_sockets<T>(
+    events: &[Event],
+    timeout_ms: Option<u64>,
+    mut operation: impl FnMut() -> Result<T, SocketError>,
+) -> Result<Result<T, SocketError>, i64> {
+    let deadline = timeout_ms.map(|millis| deadline_after(millis.saturating_mul(1_000_000)));
+    sched::wait_for(events, deadline, || match operation() {
+        Err(SocketError::WouldBlock) => None,
+        result => Some(result),
+    })
+    .map_err(|err| wait_errno(err, deadline, EAGAIN))
 }
 
 /// Repeats taking a lock on a file until somebody gives it back.
@@ -89,22 +106,6 @@ pub(super) fn read_console(nonblocking: bool, buf: usize, len: usize) -> Result<
             return Err(wait_errno(err, None, EAGAIN));
         }
     }
-}
-
-/// Repeats an operation on a socket until it needs no more waiting.
-pub(super) fn wait_for_socket<T>(
-    timeout_ms: Option<u64>,
-    mut operation: impl FnMut(&mut SocketTable) -> Result<T, SocketError>,
-) -> Result<T, i64> {
-    let deadline = timeout_ms.map(|millis| deadline_after(millis.saturating_mul(1_000_000)));
-    sched::wait_for(&[Event::Network], deadline, || {
-        match with_sockets(&mut operation) {
-            Err(SocketError::WouldBlock) => None,
-            result => Some(result),
-        }
-    })
-    .map_err(|err| wait_errno(err, deadline, EAGAIN))?
-    .map_err(map_socket_error)
 }
 
 /// When a call ends that may wait for the time at this address, or for ever if it is 0.
@@ -166,7 +167,7 @@ fn poll_until(fds: usize, count: usize, deadline: Option<u64>) -> Result<u64, i6
     Ok(ready as u64)
 }
 
-/// A file or socket that a program wants to watch.
+/// A file that a program wants to watch.
 struct PollEntry {
     fd: i32,
     wanted: i16,
@@ -190,7 +191,6 @@ enum Watched {
     Nothing,
     Invalid,
     File(File),
-    Socket(usize),
 }
 
 impl Watched {
@@ -198,38 +198,16 @@ impl Watched {
         let Ok(fd) = usize::try_from(fd) else {
             return Self::Nothing;
         };
-        if fd < SOCKET_FD_BASE {
-            process::file(fd).map_or(Self::Invalid, Self::File)
-        } else {
-            socket_handle(fd).map_or(Self::Invalid, Self::Socket)
-        }
-    }
-
-    fn event(&self) -> Option<Event> {
-        match self {
-            Self::Nothing | Self::Invalid => None,
-            Self::File(file) => file.event(),
-            Self::Socket(_) => Some(Event::Network),
-        }
+        process::file(fd).map_or(Self::Invalid, Self::File)
     }
 
     fn poll(&self, wanted: i16) -> i16 {
         let ready = match self {
             Self::Nothing => return 0,
             Self::Invalid => return POLLNVAL,
-            Self::File(file) => file.poll().ok(),
-            Self::Socket(handle) => {
-                with_sockets(|table| table.poll(*handle))
-                    .ok()
-                    .map(|ready| PollReady {
-                        read: ready.read,
-                        write: ready.write,
-                        error: ready.error,
-                        hangup: ready.hangup,
-                    })
-            }
+            Self::File(file) => file.poll(),
         };
-        let Some(ready) = ready else {
+        let Ok(ready) = ready else {
             return POLLNVAL;
         };
         [
@@ -241,6 +219,18 @@ impl Watched {
         .into_iter()
         .filter(|(is_ready, _)| *is_ready)
         .fold(0, |bits, (_, bit)| bits | bit)
+    }
+}
+
+/// Many sockets wait for the same event.
+fn remove_repeated(events: &mut Vec<Event>) {
+    let mut index = 0;
+    while index < events.len() {
+        if events[..index].contains(&events[index]) {
+            events.swap_remove(index);
+        } else {
+            index += 1;
+        }
     }
 }
 
@@ -267,14 +257,12 @@ impl PollEntries {
     /// is nothing.
     fn wait(&mut self, deadline: Option<u64>) -> Result<usize, i64> {
         let mut events = Vec::new();
-        events
-            .try_reserve_exact(self.watched.len())
-            .map_err(|_| ENOMEM)?;
-        for event in self.watched.iter().filter_map(Watched::event) {
-            if !events.contains(&event) {
-                events.push(event);
+        for watched in &self.watched {
+            if let Watched::File(file) = watched {
+                file.add_events(&mut events);
             }
         }
+        remove_repeated(&mut events);
         let result = sched::wait_for(&events, deadline, || {
             let mut count = 0;
             for (entry, watched) in self.entries.iter_mut().zip(&self.watched) {
@@ -682,4 +670,151 @@ fn check_timer(which: i32) -> Result<(), i64> {
 fn write_alarm(addr: usize, times: AlarmTimes) -> Result<(), i64> {
     write_duration(addr, times.interval, MICROS)?;
     write_duration(addr + ITIMER_SIZE / 2, times.left, MICROS)
+}
+
+// Files that report events
+
+fn epoll(fd: usize) -> Result<Arc<Watch>, i64> {
+    match files::file(fd)?.special() {
+        Some(Special::Watch(watch)) => Ok(Arc::clone(watch)),
+        _ => Err(EINVAL),
+    }
+}
+
+pub(super) fn epoll_create(flags: i32) -> Result<u64, i64> {
+    if flags & !(O_CLOEXEC as i32) != 0 {
+        return Err(EINVAL);
+    }
+    files::add_special(Special::Watch(Arc::new(Watch::new())), flags)
+}
+
+/// Size of `epoll_event`: 4 bytes of bits, and 8 of data right after them.
+const EPOLL_EVENT_SIZE: usize = 12;
+
+pub(super) fn epoll_ctl(epfd: usize, operation: i32, fd: usize, event: usize) -> Result<u64, i64> {
+    const EPOLL_CTL_ADD: i32 = 1;
+    const EPOLL_CTL_DEL: i32 = 2;
+    const EPOLL_CTL_MOD: i32 = 3;
+    let watch = epoll(epfd)?;
+    let file = files::file(fd)?;
+    let number = fd as i32;
+    if operation == EPOLL_CTL_DEL {
+        watch.remove(number, &file).map_err(files::errno)?;
+        return Ok(0);
+    }
+    let bytes = uaccess::read_array::<EPOLL_EVENT_SIZE>(event)?;
+    let (wanted, data) = bytes.split_at(4);
+    let wanted = u32::from_le_bytes(wanted.try_into().map_err(|_| EFAULT)?);
+    let data = u64::from_le_bytes(data.try_into().map_err(|_| EFAULT)?);
+    // Files on a disk are always ready, and Linux refuses them as well.
+    if file.is_seekable() {
+        return Err(EPERM);
+    }
+    match operation {
+        EPOLL_CTL_ADD => watch.add(number, &file, wanted, data),
+        EPOLL_CTL_MOD => watch.change(number, &file, wanted, data),
+        _ => return Err(EINVAL),
+    }
+    .map(|()| 0)
+    .map_err(files::errno)
+}
+
+pub(super) fn epoll_wait(
+    epfd: usize,
+    output: usize,
+    limit: i32,
+    timeout_ms: i32,
+) -> Result<u64, i64> {
+    let watch = epoll(epfd)?;
+    let limit = usize::try_from(limit).unwrap_or(0).min(SELECT_LIMIT);
+    if limit == 0 {
+        return Err(EINVAL);
+    }
+    uaccess::check_write(output, limit * EPOLL_EVENT_SIZE)?;
+    let deadline = u64::try_from(timeout_ms)
+        .ok()
+        .map(|millis| deadline_after(millis * 1_000_000));
+    let reports = loop {
+        // Other files may be added meanwhile, and then their events count, too.
+        let changes = sched::changes(watch.event());
+        let mut events = Vec::new();
+        watch.add_events(&mut events);
+        remove_repeated(&mut events);
+        let result = sched::wait_for(&events, deadline, || match watch.take_ready(limit) {
+            Ok(reports) if !reports.is_empty() => Some(Ok(reports)),
+            Err(err) => Some(Err(files::errno(err))),
+            Ok(none) => (sched::changes(watch.event()) != changes).then_some(Ok(none)),
+        });
+        match result {
+            Ok(Ok(reports)) if reports.is_empty() => {}
+            Ok(result) => break result?,
+            Err(WaitError::Interrupted) => return Err(EINTR),
+            Err(WaitError::TimedOut) => return Ok(0),
+            Err(WaitError::OutOfMemory) => return Err(ENOMEM),
+        }
+    };
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(reports.len() * EPOLL_EVENT_SIZE)
+        .map_err(|_| ENOMEM)?;
+    for (ready, data) in &reports {
+        bytes.extend_from_slice(&ready.to_le_bytes());
+        bytes.extend_from_slice(&data.to_le_bytes());
+    }
+    uaccess::write_bytes(output, &bytes)?;
+    Ok(reports.len() as u64)
+}
+
+fn timer(fd: usize) -> Result<Arc<Timer>, i64> {
+    match files::file(fd)?.special() {
+        Some(Special::Timer(timer)) => Ok(Arc::clone(timer)),
+        _ => Err(EINVAL),
+    }
+}
+
+pub(super) fn timerfd_create(clock: i32, flags: i32) -> Result<u64, i64> {
+    let is_realtime = match linux_clock_kind(clock) {
+        Some(LinuxClockKind::Realtime) => true,
+        Some(LinuxClockKind::Monotonic) => false,
+        _ => return Err(EINVAL),
+    };
+    let timer = Timer::new(is_realtime).map_err(files::errno)?;
+    files::add_special(Special::Timer(timer), flags)
+}
+
+pub(super) fn timerfd_settime(fd: usize, flags: i32, new: usize, old: usize) -> Result<u64, i64> {
+    const TFD_TIMER_ABSTIME: i32 = 1;
+    let timer = timer(fd)?;
+    if flags & !TFD_TIMER_ABSTIME != 0 {
+        return Err(EINVAL);
+    }
+    if old != 0 {
+        uaccess::check_write(old, ITIMER_SIZE)?;
+    }
+    let interval = read_duration(new, NANOS)?;
+    let first = read_duration(new + ITIMER_SIZE / 2, NANOS)?;
+    let now = uptime_nanos();
+    let next = match first {
+        0 => 0,
+        _ if flags & TFD_TIMER_ABSTIME == 0 => now.saturating_add(first),
+        _ if timer.is_realtime => {
+            now.saturating_add(first.saturating_sub(crate::time::now_nanos()))
+        }
+        _ => first,
+    };
+    let previous = timer.set(next, interval);
+    if old != 0 {
+        write_timer(old, previous)?;
+    }
+    Ok(0)
+}
+
+pub(super) fn timerfd_gettime(fd: usize, value: usize) -> Result<u64, i64> {
+    write_timer(value, timer(fd)?.get())?;
+    Ok(0)
+}
+
+fn write_timer(addr: usize, (left, interval): (u64, u64)) -> Result<(), i64> {
+    write_duration(addr, interval, NANOS)?;
+    write_duration(addr + ITIMER_SIZE / 2, left, NANOS)
 }

@@ -5,7 +5,7 @@
 //! missed. An event only means that it is worth checking again.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::{Thread, schedule, wake};
 use crate::{process::Pid, sync::spinlock::SpinLock};
@@ -22,6 +22,8 @@ pub enum Event {
     /// Input from the keyboard or the serial port.
     Terminal,
     Network,
+    /// Something that has a number of its own, from `fs::special::new_id`.
+    Special(usize),
     /// A lock on a file was released.
     FileLock,
     /// A child or a thread of this process ended, stopped, or continued.
@@ -42,7 +44,7 @@ pub enum Event {
 }
 
 impl Event {
-    fn bucket(self) -> &'static SpinLock<Vec<Waiter>> {
+    fn bucket(self) -> usize {
         let (kind, value) = match self {
             Self::Pipe(index) => (0, index),
             Self::Pty(index) => (1, index),
@@ -55,9 +57,14 @@ impl Event {
             Self::Test(index) => (8, index),
             Self::Mutex(addr) => (9, addr),
             Self::Alarm => (10, 0),
+            Self::Special(id) => (11, id),
         };
         let hash = (value * 16 + kind).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        &WAITERS[hash >> (usize::BITS - BUCKETS.ilog2())]
+        hash >> (usize::BITS - BUCKETS.ilog2())
+    }
+
+    fn waiters(self) -> &'static SpinLock<Vec<Waiter>> {
+        &WAITERS[self.bucket()]
     }
 }
 
@@ -69,6 +76,9 @@ struct Waiter {
     /// By `notify_some`, which chooses each thread once.
     was_chosen: bool,
 }
+
+/// How often `notify` was called for each bucket.
+static CHANGES: [AtomicU64; BUCKETS] = [const { AtomicU64::new(0) }; BUCKETS];
 
 static WAITERS: [SpinLock<Vec<Waiter>>; BUCKETS] = [const { SpinLock::new(Vec::new()) }; BUCKETS];
 
@@ -83,7 +93,8 @@ pub enum WaitError {
 /// Wakes everybody who waits for an event. May be called with a lock held, and by
 /// interrupts.
 pub fn notify(event: Event) {
-    for waiter in event.bucket().lock().iter_mut() {
+    CHANGES[event.bucket()].fetch_add(1, Ordering::SeqCst);
+    for waiter in event.waiters().lock().iter_mut() {
         if waiter.event == event {
             waiter.was_notified = true;
             wake(&waiter.thread);
@@ -91,9 +102,14 @@ pub fn notify(event: Event) {
     }
 }
 
+/// A number that grows at least whenever the event is announced to everybody.
+pub fn changes(event: Event) -> u64 {
+    CHANGES[event.bucket()].load(Ordering::SeqCst)
+}
+
 /// Wakes the thread that waits longest and does not yet know about the event.
 pub fn notify_one(event: Event) {
-    let mut waiters = event.bucket().lock();
+    let mut waiters = event.waiters().lock();
     let waiter = waiters
         .iter_mut()
         .find(|waiter| waiter.event == event && !waiter.was_notified);
@@ -106,7 +122,7 @@ pub fn notify_one(event: Event) {
 /// Wakes up to `limit` threads that nobody has chosen yet, those that wait longest
 /// first, and returns how many.
 pub fn notify_some(event: Event, limit: usize) -> usize {
-    let mut waiters = event.bucket().lock();
+    let mut waiters = event.waiters().lock();
     let chosen = waiters
         .iter_mut()
         .filter(|waiter| waiter.event == event && !waiter.was_chosen)
@@ -135,7 +151,7 @@ impl<'a> Registration<'a> {
             events: &[],
         };
         for (index, event) in events.iter().enumerate() {
-            let mut waiters = event.bucket().lock();
+            let mut waiters = event.waiters().lock();
             waiters.try_reserve(1).map_err(|_| WaitError::OutOfMemory)?;
             waiters.push(Waiter {
                 event: *event,
@@ -151,7 +167,7 @@ impl<'a> Registration<'a> {
     fn any(&self, mut f: impl FnMut(&mut Waiter) -> bool) -> bool {
         let mut result = false;
         for event in self.events {
-            for waiter in event.bucket().lock().iter_mut() {
+            for waiter in event.waiters().lock().iter_mut() {
                 if waiter.event == *event && Arc::ptr_eq(&waiter.thread, self.thread) {
                     result |= f(waiter);
                 }
@@ -173,7 +189,7 @@ impl<'a> Registration<'a> {
         let mut was_chosen = false;
         for event in core::mem::take(&mut self.events) {
             let removed = {
-                let mut waiters = event.bucket().lock();
+                let mut waiters = event.waiters().lock();
                 let position = waiters.iter().position(|waiter| {
                     waiter.event == *event && Arc::ptr_eq(&waiter.thread, self.thread)
                 });

@@ -1,0 +1,1064 @@
+//! System calls for sockets, both of the internet and between programs.
+
+use alloc::{string::String, sync::Arc};
+
+use super::*;
+use crate::{
+    fs::{NodeKind, special::Special},
+    net::{
+        Ipv4Addr,
+        socket::{Socket, SocketAddress, SocketError, SocketType, with_sockets},
+        unix,
+    },
+    security::Access,
+};
+
+const AF_UNIX: i32 = 1;
+const AF_INET: i32 = 2;
+const SOCK_STREAM: i32 = 1;
+const SOCK_DGRAM: i32 = 2;
+const SOCK_RAW: i32 = 3;
+const SOCK_SEQPACKET: i32 = 5;
+const SOCK_TYPE_MASK: i32 = 0xf;
+const IPPROTO_ICMP: i32 = 1;
+const IPPROTO_TCP: i32 = 6;
+const IPPROTO_UDP: i32 = 17;
+const TCP_NODELAY: i32 = 1;
+
+const SOL_SOCKET: i32 = 1;
+const SO_REUSEADDR: i32 = 2;
+const SO_TYPE: i32 = 3;
+const SO_ERROR: i32 = 4;
+const SO_BROADCAST: i32 = 6;
+const SO_SNDBUF: i32 = 7;
+const SO_RCVBUF: i32 = 8;
+const SO_KEEPALIVE: i32 = 9;
+const SO_PEERCRED: i32 = 17;
+const SO_RCVTIMEO: i32 = 20;
+const SO_SNDTIMEO: i32 = 21;
+const SO_ACCEPTCONN: i32 = 30;
+const SO_PROTOCOL: i32 = 38;
+const SO_DOMAIN: i32 = 39;
+
+const MSG_PEEK: i32 = 0x2;
+const MSG_CTRUNC: i32 = 0x8;
+const MSG_TRUNC: i32 = 0x20;
+const MSG_DONTWAIT: i32 = 0x40;
+const MSG_WAITALL: i32 = 0x100;
+const MSG_NOSIGNAL: i32 = 0x4000;
+const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
+const SEND_FLAGS: i32 = MSG_DONTWAIT | MSG_NOSIGNAL;
+const RECEIVE_FLAGS: i32 =
+    MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT | MSG_WAITALL | MSG_NOSIGNAL | MSG_CMSG_CLOEXEC;
+
+/// Kind of a control message that contains descriptors.
+const SCM_RIGHTS: i32 = 1;
+/// Most files in one message, as on Linux.
+const MAX_FILES: usize = 253;
+/// Length, level, and kind of a control message.
+const CONTROL_HEADER: usize = 16;
+
+/// Most data that one call moves.
+const MAX_TRANSFER: usize = 256 * 1024;
+/// Largest address, that of a UNIX socket.
+const MAX_ADDRESS: usize = 110;
+const INTERNET_ADDRESS: usize = 16;
+
+enum Address {
+    Internet(SocketAddress),
+    Unix(unix::Address),
+}
+
+/// A buffer of a program: address and length.
+type Part = (usize, usize);
+
+struct Sent {
+    files: Vec<File>,
+    target: Option<Address>,
+    flags: i32,
+}
+
+struct Received {
+    len: usize,
+    full_len: usize,
+    from: Option<Address>,
+    files: Vec<File>,
+}
+
+fn errno(err: SocketError) -> i64 {
+    match err {
+        SocketError::BadFd => EBADF,
+        SocketError::Invalid => EINVAL,
+        SocketError::OutOfMemory => ENOMEM,
+        SocketError::WouldBlock => EAGAIN,
+        SocketError::AddressInUse => EADDRINUSE,
+        SocketError::AlreadyConnected => EISCONN,
+        SocketError::InProgress => EALREADY,
+        SocketError::ConnectionReset => ECONNRESET,
+        SocketError::TimedOut => ETIMEDOUT,
+        SocketError::Refused => ECONNREFUSED,
+        SocketError::NotConnected => ENOTCONN,
+        SocketError::Broken => EPIPE,
+        SocketError::NoDestination => EDESTADDRREQ,
+        SocketError::TooLong => EMSGSIZE,
+        SocketError::NotSupported => EOPNOTSUPP,
+        SocketError::WrongType => EPROTOTYPE,
+        SocketError::NotPermitted => EPERM,
+        SocketError::TooManyReferences => ETOOMANYREFS,
+    }
+}
+
+fn socket_file(fd: usize) -> Result<File, i64> {
+    let file = files::file(fd)?;
+    if file.is_socket() {
+        Ok(file)
+    } else {
+        Err(ENOTSOCK)
+    }
+}
+
+/// Runs one of two actions, for an internet or a UNIX socket.
+macro_rules! on_socket {
+    ($file:expr, $internet:ident => $first:expr, $unix:ident => $second:expr $(,)?) => {
+        match $file.special() {
+            Some(Special::Internet($internet)) => $first,
+            Some(Special::Unix($unix)) => $second,
+            _ => return Err(ENOTSOCK),
+        }
+    };
+}
+
+fn is_nonblocking(file: &File) -> bool {
+    file.status_flags() & O_NONBLOCK != 0
+}
+
+/// Repeats an operation until it needs no more waiting, if it may wait.
+fn repeat<T>(
+    file: &File,
+    is_impatient: bool,
+    timeout_ms: Option<u64>,
+    mut operation: impl FnMut() -> Result<T, SocketError>,
+) -> Result<T, i64> {
+    // Most calls need no wait.
+    let result = match operation() {
+        Err(SocketError::WouldBlock) if !is_impatient => {
+            let mut events = Vec::new();
+            file.add_events(&mut events);
+            waiting::wait_for_sockets(&events, timeout_ms, operation)?
+        }
+        result => result,
+    };
+    result.map_err(errno)
+}
+
+fn caller() -> unix::Peer {
+    let credentials = files::user();
+    unix::Peer {
+        pid: process::current_pid().unwrap_or(0),
+        uid: credentials.euid,
+        gid: credentials.egid,
+    }
+}
+
+// Addresses
+
+fn read_address(ptr: usize, len: usize) -> Result<Address, i64> {
+    if len < 2 || len > MAX_ADDRESS {
+        return Err(EINVAL);
+    }
+    let bytes = uaccess::read_vec(ptr, len)?;
+    let family = i32::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+    match family {
+        AF_INET if len >= INTERNET_ADDRESS => Ok(Address::Internet(SocketAddress {
+            ip: Ipv4Addr([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            port: u16::from_be_bytes([bytes[2], bytes[3]]),
+        })),
+        AF_INET => Err(EINVAL),
+        AF_UNIX => {
+            let name = &bytes[2..];
+            Ok(Address::Unix(match name {
+                [] => unix::Address::Unnamed,
+                [0, rest @ ..] => unix::Address::Abstract(rest.to_vec()),
+                _ => {
+                    let end = name.iter().position(|byte| *byte == 0);
+                    let name = &name[..end.unwrap_or(name.len())];
+                    let name = core::str::from_utf8(name).map_err(|_| EINVAL)?;
+                    unix::Address::Path(String::from(name))
+                }
+            }))
+        }
+        _ => Err(EAFNOSUPPORT),
+    }
+}
+
+fn read_internet_address(ptr: usize, len: usize) -> Result<SocketAddress, i64> {
+    match read_address(ptr, len)? {
+        Address::Internet(address) => Ok(address),
+        Address::Unix(_) => Err(EAFNOSUPPORT),
+    }
+}
+
+fn read_unix_address(ptr: usize, len: usize) -> Result<unix::Address, i64> {
+    match read_address(ptr, len)? {
+        Address::Unix(address) => Ok(address),
+        Address::Internet(_) => Err(EINVAL),
+    }
+}
+
+impl Address {
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        match self {
+            Self::Internet(address) => {
+                bytes.extend_from_slice(&(AF_INET as u16).to_le_bytes());
+                bytes.extend_from_slice(&address.port.to_be_bytes());
+                bytes.extend_from_slice(&address.ip.0);
+                bytes.resize(INTERNET_ADDRESS, 0);
+            }
+            Self::Unix(address) => {
+                bytes.extend_from_slice(&(AF_UNIX as u16).to_le_bytes());
+                match address {
+                    unix::Address::Unnamed => {}
+                    unix::Address::Path(path) => {
+                        bytes.extend_from_slice(path.as_bytes());
+                        bytes.push(0);
+                    }
+                    unix::Address::Abstract(name) => {
+                        bytes.push(0);
+                        bytes.extend_from_slice(name);
+                    }
+                }
+            }
+        }
+        bytes
+    }
+}
+
+/// Where a program wants an address, which it may leave out. Checking this first makes
+/// sure that nothing is lost.
+struct AddressOutput {
+    ptr: usize,
+    len_ptr: usize,
+    room: usize,
+}
+
+impl AddressOutput {
+    fn new(ptr: usize, len_ptr: usize) -> Result<Option<Self>, i64> {
+        if ptr == 0 {
+            return Ok(None);
+        }
+        let room = read_length(len_ptr)?;
+        uaccess::check_write(ptr, room.min(MAX_ADDRESS))?;
+        uaccess::check_write(len_ptr, 4)?;
+        Ok(Some(Self { ptr, len_ptr, room }))
+    }
+
+    /// Stores as much as there is room for, and the full length.
+    fn write(&self, address: Option<&Address>) -> Result<(), i64> {
+        let bytes = address.map(Address::to_bytes).unwrap_or_default();
+        uaccess::write_bytes(self.ptr, &bytes[..bytes.len().min(self.room)])?;
+        uaccess::write_bytes(self.len_ptr, &(bytes.len() as u32).to_le_bytes())?;
+        Ok(())
+    }
+}
+
+fn read_length(ptr: usize) -> Result<usize, i64> {
+    let len = i32::from_le_bytes(uaccess::read_array::<4>(ptr)?);
+    usize::try_from(len).map_err(|_| EINVAL)
+}
+
+/// The socket with a certain name, if the caller may use it.
+fn find_unix(address: &unix::Address) -> Result<Arc<unix::Socket>, i64> {
+    let key = match address {
+        unix::Address::Unnamed => return Err(EINVAL),
+        unix::Address::Abstract(name) => unix::Key::Abstract(name.clone()),
+        unix::Address::Path(path) => {
+            let target = files::Target::relative(path.clone());
+            let stat = fs::stat(target.at(), true, files::user()).map_err(files::errno)?;
+            if stat.info.kind != NodeKind::Socket {
+                return Err(ECONNREFUSED);
+            }
+            fs::check_access(target.at(), &[Access::Write], files::user()).map_err(files::errno)?;
+            unix::Key::Node(stat.device, stat.info.ino)
+        }
+    };
+    unix::Socket::find(&key).ok_or(ECONNREFUSED)
+}
+
+// Creating and connecting
+
+fn unix_kind(kind: i32) -> Result<unix::Kind, i64> {
+    match kind {
+        SOCK_STREAM => Ok(unix::Kind::Stream),
+        SOCK_DGRAM => Ok(unix::Kind::Datagram),
+        SOCK_SEQPACKET => Ok(unix::Kind::Packets),
+        _ => Err(EPROTONOSUPPORT),
+    }
+}
+
+pub(super) fn socket(domain: i32, kind: i32, protocol: i32) -> Result<u64, i64> {
+    let flags = kind & !SOCK_TYPE_MASK;
+    let kind = kind & SOCK_TYPE_MASK;
+    let special = match domain {
+        AF_UNIX if protocol == 0 || protocol == AF_UNIX => {
+            Special::Unix(unix::Socket::new(unix_kind(kind)?))
+        }
+        AF_INET => {
+            let kind = match (kind, protocol) {
+                (SOCK_STREAM, 0 | IPPROTO_TCP) => SocketType::Stream,
+                (SOCK_DGRAM, 0 | IPPROTO_UDP) => SocketType::Datagram,
+                (SOCK_RAW, IPPROTO_ICMP) => SocketType::RawIcmp,
+                _ => return Err(EPROTONOSUPPORT),
+            };
+            Special::Internet(Arc::new(Socket::new(kind).ok_or(ENOMEM)?))
+        }
+        AF_UNIX => return Err(EPROTONOSUPPORT),
+        _ => return Err(EAFNOSUPPORT),
+    };
+    files::add_special(special, flags)
+}
+
+pub(super) fn socketpair(domain: i32, kind: i32, protocol: i32, output: usize) -> Result<u64, i64> {
+    if domain != AF_UNIX {
+        return Err(if domain == AF_INET {
+            EOPNOTSUPP
+        } else {
+            EAFNOSUPPORT
+        });
+    }
+    if protocol != 0 && protocol != AF_UNIX {
+        return Err(EPROTONOSUPPORT);
+    }
+    uaccess::check_write(output, 8)?;
+    let flags = kind & !SOCK_TYPE_MASK;
+    let (first, second) = unix::Socket::pair(unix_kind(kind & SOCK_TYPE_MASK)?, caller());
+    let first = files::add_special(Special::Unix(first), flags)?;
+    let second = files::add_special(Special::Unix(second), flags).inspect_err(|_| {
+        let _ = process::close_file(first as usize);
+    })?;
+    let mut bytes = [0; 8];
+    bytes[..4].copy_from_slice(&(first as u32).to_le_bytes());
+    bytes[4..].copy_from_slice(&(second as u32).to_le_bytes());
+    uaccess::write_bytes(output, &bytes)?;
+    Ok(0)
+}
+
+pub(super) fn bind(fd: usize, addr: usize, len: usize) -> Result<u64, i64> {
+    let file = socket_file(fd)?;
+    on_socket!(file,
+        socket => {
+            let port = read_internet_address(addr, len)?.port;
+            // Other computers trust these ports to belong to the system.
+            if (1..1024).contains(&port) && process::current_euid() != 0 {
+                return Err(EACCES);
+            }
+            with_sockets(|table| table.bind(socket.handle(), port)).map_err(errno)?;
+        },
+        socket => bind_unix(socket, read_unix_address(addr, len)?)?,
+    );
+    Ok(0)
+}
+
+fn bind_unix(socket: &Arc<unix::Socket>, address: unix::Address) -> Result<(), i64> {
+    if socket.has_name() {
+        return Err(EINVAL);
+    }
+    let key = match &address {
+        unix::Address::Unnamed => return Err(EINVAL),
+        unix::Address::Abstract(name) => unix::Key::Abstract(name.clone()),
+        unix::Address::Path(path) => {
+            let target = files::Target::relative(path.clone());
+            let context = process::file_context();
+            let mode = 0o777 & !context.umask;
+            fs::create_socket(target.at(), mode, context.credentials).map_err(|err| match err {
+                VfsError::AlreadyExists => EADDRINUSE,
+                err => files::errno(err),
+            })?;
+            let stat = fs::stat(target.at(), false, context.credentials).map_err(files::errno)?;
+            unix::Key::Node(stat.device, stat.info.ino)
+        }
+    };
+    socket.bind(key, address).map_err(errno)
+}
+
+pub(super) fn listen(fd: usize, backlog: i32) -> Result<u64, i64> {
+    let file = socket_file(fd)?;
+    on_socket!(file,
+        socket => with_sockets(|table| table.listen(socket.handle())),
+        // Negative means as many as possible.
+        socket => socket.listen(usize::try_from(backlog).unwrap_or(usize::MAX), caller()),
+    )
+    .map(|()| 0)
+    .map_err(errno)
+}
+
+pub(super) fn connect(fd: usize, addr: usize, len: usize) -> Result<u64, i64> {
+    let file = socket_file(fd)?;
+    on_socket!(file,
+        socket => {
+            let to = read_internet_address(addr, len)?;
+            let connect =
+                || with_sockets(|table| table.connect(socket.handle(), to.ip, to.port));
+            if !is_nonblocking(&file) {
+                return repeat(&file, false, None, connect).map(|()| 0);
+            }
+            match connect() {
+                Err(SocketError::WouldBlock) => Err(EINPROGRESS),
+                result => result.map(|()| 0).map_err(errno),
+            }
+        },
+        socket => {
+            let target = find_unix(&read_unix_address(addr, len)?)?;
+            let connect = || socket.connect(&target, caller());
+            let result = match connect() {
+                Err(SocketError::WouldBlock) if !is_nonblocking(&file) => {
+                    let timeout = timeouts(&file)?.1;
+                    waiting::wait_for_sockets(&[target.event()], timeout, connect)?
+                }
+                result => result,
+            };
+            result.map(|()| 0).map_err(errno)
+        },
+    )
+}
+
+pub(super) fn accept(fd: usize, addr: usize, len_ptr: usize, flags: i32) -> Result<u64, i64> {
+    let file = socket_file(fd)?;
+    if flags & !((O_NONBLOCK | O_CLOEXEC) as i32) != 0 {
+        return Err(EINVAL);
+    }
+    let output = AddressOutput::new(addr, len_ptr)?;
+    let (is_impatient, timeout) = (is_nonblocking(&file), timeouts(&file)?.0);
+    let (accepted, peer) = on_socket!(file,
+        socket => {
+            let accepted = repeat(&file, is_impatient, timeout, || socket.accept())?;
+            let peer = with_sockets(|table| table.peer_addr(accepted.handle()));
+            let peer = peer.ok().flatten().map(Address::Internet);
+            (Special::Internet(Arc::new(accepted)), peer)
+        },
+        socket => {
+            let accepted = repeat(&file, is_impatient, timeout, || socket.accept())?;
+            let peer = accepted.peer().map(|(address, _)| Address::Unix(address));
+            (Special::Unix(accepted), peer)
+        },
+    );
+    let fd = files::add_special(accepted, flags)?;
+    if let Some(output) = output {
+        output.write(peer.as_ref())?;
+    }
+    Ok(fd)
+}
+
+pub(super) fn shutdown(fd: usize, how: i32) -> Result<u64, i64> {
+    let file = socket_file(fd)?;
+    if !(0..=2).contains(&how) {
+        return Err(EINVAL);
+    }
+    on_socket!(file,
+        socket => with_sockets(|table| table.shutdown(socket.handle(), how)),
+        socket => socket.shut_down(how != 1, how != 0),
+    )
+    .map(|()| 0)
+    .map_err(errno)
+}
+
+pub(super) fn getsockname(fd: usize, addr: usize, len_ptr: usize) -> Result<u64, i64> {
+    let file = socket_file(fd)?;
+    let address = on_socket!(file,
+        socket => with_sockets(|table| table.local_addr(socket.handle()))
+            .map(Address::Internet)
+            .map_err(errno)?,
+        socket => Address::Unix(socket.address()),
+    );
+    let output = AddressOutput::new(addr, len_ptr)?.ok_or(EFAULT)?;
+    output.write(Some(&address))?;
+    Ok(0)
+}
+
+pub(super) fn getpeername(fd: usize, addr: usize, len_ptr: usize) -> Result<u64, i64> {
+    let file = socket_file(fd)?;
+    let address = on_socket!(file,
+        socket => with_sockets(|table| table.peer_addr(socket.handle()))
+            .map_err(errno)?
+            .map(Address::Internet),
+        socket => socket.peer().map(|(address, _)| Address::Unix(address)),
+    );
+    let output = AddressOutput::new(addr, len_ptr)?.ok_or(EFAULT)?;
+    output.write(Some(&address.ok_or(ENOTCONN)?))?;
+    Ok(0)
+}
+
+// Sending
+
+fn gather(parts: &[Part]) -> Result<Vec<u8>, i64> {
+    let mut data = Vec::new();
+    for (start, len) in parts {
+        let part = uaccess::read_vec(*start, (*len).min(MAX_TRANSFER - data.len()))?;
+        if data.is_empty() {
+            data = part;
+        } else {
+            data.try_reserve(part.len()).map_err(|_| ENOMEM)?;
+            data.extend_from_slice(&part);
+        }
+    }
+    Ok(data)
+}
+
+fn total_len(parts: &[Part]) -> Result<usize, i64> {
+    let total = parts
+        .iter()
+        .try_fold(0usize, |total, (_, len)| total.checked_add(*len));
+    total.ok_or(EINVAL)
+}
+
+fn send(file: &File, parts: &[Part], sent: Sent) -> Result<u64, i64> {
+    if sent.flags & !SEND_FLAGS != 0 {
+        return Err(EOPNOTSUPP);
+    }
+    let result = send_all(file, parts, &sent);
+    if result == Err(EPIPE) && sent.flags & MSG_NOSIGNAL == 0 {
+        process::raise(crate::signal::Signal::Pipe, false);
+    }
+    result
+}
+
+fn send_all(file: &File, parts: &[Part], sent: &Sent) -> Result<u64, i64> {
+    let is_impatient = is_nonblocking(file) || sent.flags & MSG_DONTWAIT != 0;
+    let timeout = timeouts(file)?.1;
+    let len = total_len(parts)?;
+    on_socket!(file,
+        socket => {
+            let target = match &sent.target {
+                Some(Address::Internet(address)) => Some(*address),
+                Some(Address::Unix(_)) => return Err(EAFNOSUPPORT),
+                None => None,
+            };
+            if !sent.files.is_empty() {
+                return Err(EINVAL);
+            }
+            let kind = with_sockets(|table| table.kind(socket.handle())).map_err(errno)?;
+            if kind == SocketType::Stream && len == 0 {
+                return Ok(0);
+            }
+            let data = gather(parts)?;
+            repeat(file, is_impatient, timeout, || {
+                with_sockets(|table| table.send_to(socket.handle(), target, &data))
+            })
+            .map(|count| count as u64)
+        },
+        socket => {
+            let target = match &sent.target {
+                Some(Address::Unix(address)) => Some(find_unix(address)?),
+                Some(Address::Internet(_)) => return Err(EINVAL),
+                None => None,
+            };
+            let is_stream = socket.kind() == unix::Kind::Stream;
+            if !is_stream && len > MAX_TRANSFER {
+                return Err(EMSGSIZE);
+            }
+            let mut files = sent.files.clone();
+            let mut total = 0;
+            loop {
+                let data = gather(&skip(parts, total))?;
+                let mut written = 0;
+                while written < data.len() || written == 0 {
+                    let mut operation =
+                        || socket.send(&data[written..], &mut files, target.as_ref());
+                    let result = match (operation(), &target) {
+                        (Err(SocketError::WouldBlock), Some(target)) if !is_impatient => {
+                            let events = [target.event()];
+                            waiting::wait_for_sockets(&events, timeout, operation)
+                                .and_then(|result| result.map_err(errno))
+                        }
+                        (Err(SocketError::WouldBlock), None) => {
+                            repeat(file, is_impatient, timeout, operation)
+                        }
+                        (result, _) => result.map_err(errno),
+                    };
+                    match result {
+                        Ok(count) => written += count,
+                        Err(_) if total + written > 0 => return Ok((total + written) as u64),
+                        Err(err) => return Err(err),
+                    }
+                    if data.is_empty() || !is_stream {
+                        break;
+                    }
+                }
+                total += written;
+                if !is_stream || total >= len || written == 0 {
+                    return Ok(total as u64);
+                }
+            }
+        },
+    )
+}
+
+/// The buffers without the first bytes.
+fn skip(parts: &[Part], mut count: usize) -> Vec<Part> {
+    let mut rest = Vec::new();
+    for (start, len) in parts {
+        let skipped = count.min(*len);
+        count -= skipped;
+        if skipped < *len {
+            rest.push((start + skipped, len - skipped));
+        }
+    }
+    rest
+}
+
+pub(super) fn write(file: &File, parts: &[Part]) -> Result<u64, i64> {
+    let sent = Sent {
+        files: Vec::new(),
+        target: None,
+        flags: 0,
+    };
+    send(file, parts, sent)
+}
+
+pub(super) fn sendto(
+    fd: usize,
+    buf: usize,
+    len: usize,
+    flags: i32,
+    (addr, addr_len): (usize, usize),
+) -> Result<u64, i64> {
+    let file = socket_file(fd)?;
+    let target = match addr {
+        0 => None,
+        _ => Some(read_address(addr, addr_len)?),
+    };
+    let sent = Sent {
+        files: Vec::new(),
+        target,
+        flags,
+    };
+    send(&file, &[(buf, len)], sent)
+}
+
+/// `msghdr` of a program.
+struct Header {
+    name: usize,
+    name_len: usize,
+    parts: Vec<Part>,
+    control: usize,
+    control_len: usize,
+}
+
+impl Header {
+    const SIZE: usize = 56;
+    const NAME_LEN: usize = 8;
+    const CONTROL_LEN: usize = 40;
+    const FLAGS: usize = 48;
+
+    fn read(ptr: usize) -> Result<Self, i64> {
+        let word = |offset: usize| files::read_word(ptr + offset).map(|word| word as usize);
+        Ok(Self {
+            name: word(0)?,
+            name_len: read_length(ptr + Self::NAME_LEN)?,
+            parts: files::read_iovecs(word(16)?, word(24)?)?,
+            control: word(32)?,
+            control_len: word(Self::CONTROL_LEN)?,
+        })
+    }
+}
+
+pub(super) fn sendmsg(fd: usize, message: usize, flags: i32) -> Result<u64, i64> {
+    let file = socket_file(fd)?;
+    let header = Header::read(message)?;
+    let target = match header.name {
+        0 => None,
+        name => Some(read_address(name, header.name_len)?),
+    };
+    let sent = Sent {
+        files: read_control(header.control, header.control_len)?,
+        target,
+        flags,
+    };
+    send(&file, &header.parts, sent)
+}
+
+/// The files that a program sends along.
+fn read_control(ptr: usize, len: usize) -> Result<Vec<File>, i64> {
+    let mut sent = Vec::new();
+    if ptr == 0 || len == 0 {
+        return Ok(sent);
+    }
+    if len > 2 * (CONTROL_HEADER + MAX_FILES * 4) {
+        return Err(EINVAL);
+    }
+    let bytes = uaccess::read_vec(ptr, len)?;
+    let number = |at: usize| {
+        let bytes = bytes[at..].first_chunk::<4>();
+        bytes.map_or(-1, |bytes| i32::from_le_bytes(*bytes))
+    };
+    let mut start = 0;
+    while start + CONTROL_HEADER <= len {
+        let size = files::read_word(ptr + start)? as usize;
+        if size < CONTROL_HEADER || size > len - start {
+            return Err(EINVAL);
+        }
+        if (number(start + 8), number(start + 12)) != (SOL_SOCKET, SCM_RIGHTS) {
+            return Err(EINVAL);
+        }
+        for at in (start + CONTROL_HEADER..start + size - 3).step_by(4) {
+            if sent.len() == MAX_FILES {
+                return Err(EINVAL);
+            }
+            sent.push(files::file(
+                usize::try_from(number(at)).map_err(|_| EBADF)?,
+            )?);
+        }
+        start += size.next_multiple_of(8);
+    }
+    Ok(sent)
+}
+
+// Receiving
+
+/// Stores data in the buffers of a program.
+fn scatter(parts: &[Part], mut data: &[u8]) -> Result<(), i64> {
+    for (start, len) in parts {
+        let (part, rest) = data.split_at(data.len().min(*len));
+        uaccess::write_bytes(*start, part)?;
+        data = rest;
+    }
+    Ok(())
+}
+
+fn receive(file: &File, parts: &[Part], flags: i32) -> Result<Received, i64> {
+    if flags & !RECEIVE_FLAGS != 0 {
+        return Err(EOPNOTSUPP);
+    }
+    let len = total_len(parts)?.min(MAX_TRANSFER);
+    for (start, len) in parts {
+        uaccess::check_write(*start, *len)?;
+    }
+    let is_impatient = is_nonblocking(file) || flags & MSG_DONTWAIT != 0;
+    let timeout = timeouts(file)?.0;
+    let peek = flags & MSG_PEEK != 0;
+    let mut output = uaccess::zeroed(len)?;
+    let mut total = Received {
+        len: 0,
+        full_len: 0,
+        from: None,
+        files: Vec::new(),
+    };
+    let is_stream = on_socket!(file,
+        socket => with_sockets(|table| table.kind(socket.handle())) == Ok(SocketType::Stream),
+        socket => socket.kind() == unix::Kind::Stream,
+    );
+    if is_stream && len == 0 {
+        return Ok(total);
+    }
+    loop {
+        let result = receive_once(file, &mut output[total.len..], peek, is_impatient, timeout);
+        let part = match result {
+            Ok(part) => part,
+            Err(_) if total.len > 0 => break,
+            Err(err) => return Err(err),
+        };
+        let is_over = part.len == 0 || !part.files.is_empty();
+        total.len += part.len;
+        total.full_len += part.full_len;
+        total.from = part.from;
+        total.files.extend(part.files);
+        let waits_for_all = flags & MSG_WAITALL != 0 && is_stream && !peek;
+        if !waits_for_all || is_over || total.len == len {
+            break;
+        }
+    }
+    scatter(parts, &output[..total.len])?;
+    Ok(total)
+}
+
+fn receive_once(
+    file: &File,
+    output: &mut [u8],
+    peek: bool,
+    is_impatient: bool,
+    timeout: Option<u64>,
+) -> Result<Received, i64> {
+    on_socket!(file,
+        socket => repeat(file, is_impatient, timeout, || {
+            with_sockets(|table| table.recv_from(socket.handle(), output, peek))
+        })
+        .map(|received| Received {
+            len: received.len,
+            full_len: received.full_len,
+            from: received.peer.map(Address::Internet),
+            files: Vec::new(),
+        }),
+        socket => repeat(file, is_impatient, timeout, || socket.receive(output, peek))
+            .map(|received| Received {
+                len: received.len,
+                full_len: received.full_len,
+                from: Some(Address::Unix(received.from)),
+                files: received.files,
+            }),
+    )
+}
+
+pub(super) fn read(file: &File, buf: usize, len: usize) -> Result<u64, i64> {
+    read_parts(file, &[(buf, len)])
+}
+
+pub(super) fn read_parts(file: &File, parts: &[Part]) -> Result<u64, i64> {
+    receive(file, parts, 0).map(|received| received.len as u64)
+}
+
+pub(super) fn recvfrom(
+    fd: usize,
+    buf: usize,
+    len: usize,
+    flags: i32,
+    (addr, len_ptr): (usize, usize),
+) -> Result<u64, i64> {
+    let file = socket_file(fd)?;
+    let output = AddressOutput::new(addr, len_ptr)?;
+    let received = receive(&file, &[(buf, len)], flags)?;
+    if let Some(output) = output {
+        output.write(received.from.as_ref())?;
+    }
+    Ok(result_len(&received, flags))
+}
+
+/// With `MSG_TRUNC`, a program wants the length of the message instead of what it got.
+fn result_len(received: &Received, flags: i32) -> u64 {
+    if flags & MSG_TRUNC != 0 {
+        received.full_len as u64
+    } else {
+        received.len as u64
+    }
+}
+
+pub(super) fn recvmsg(fd: usize, message: usize, flags: i32) -> Result<u64, i64> {
+    let file = socket_file(fd)?;
+    let header = Header::read(message)?;
+    uaccess::check_write(message, Header::SIZE)?;
+    if header.control != 0 {
+        uaccess::check_write(header.control, header.control_len)?;
+    }
+    let output = AddressOutput::new(header.name, message + Header::NAME_LEN)?;
+    let mut received = receive(&file, &header.parts, flags)?;
+    if let Some(output) = output {
+        output.write(received.from.as_ref())?;
+    }
+    let mut result_flags = 0;
+    if received.full_len > received.len {
+        result_flags |= MSG_TRUNC;
+    }
+    let files = core::mem::take(&mut received.files);
+    let count = files.len();
+    let room = if header.control == 0 {
+        0
+    } else {
+        header.control_len
+    };
+    let (control_len, stored) = write_control(header.control, room, files, flags)?;
+    if stored < count {
+        result_flags |= MSG_CTRUNC;
+    }
+    write_user_u64(message + Header::CONTROL_LEN, control_len as u64)?;
+    uaccess::write_bytes(message + Header::FLAGS, &result_flags.to_le_bytes())?;
+    Ok(result_len(&received, flags))
+}
+
+/// Gives received files to the program, as many as there is room for. Returns the
+/// length of the control message and their count.
+fn write_control(
+    ptr: usize,
+    room: usize,
+    files: Vec<File>,
+    flags: i32,
+) -> Result<(usize, usize), i64> {
+    let limit = room.saturating_sub(CONTROL_HEADER) / 4;
+    let mut numbers = Vec::new();
+    for file in files.into_iter().take(limit) {
+        match process::add_file(file, flags & MSG_CMSG_CLOEXEC != 0) {
+            Ok(number) => numbers.extend_from_slice(&(number as u32).to_le_bytes()),
+            Err(_) => break,
+        }
+    }
+    if numbers.is_empty() {
+        return Ok((0, 0));
+    }
+    let len = CONTROL_HEADER + numbers.len();
+    let mut bytes = Vec::from((len as u64).to_le_bytes());
+    bytes.extend_from_slice(&SOL_SOCKET.to_le_bytes());
+    bytes.extend_from_slice(&SCM_RIGHTS.to_le_bytes());
+    bytes.extend_from_slice(&numbers);
+    uaccess::write_bytes(ptr, &bytes)?;
+    Ok((len.next_multiple_of(8).min(room), numbers.len() / 4))
+}
+
+// Options
+
+/// Time limits for receiving and sending, in milliseconds.
+fn timeouts(file: &File) -> Result<(Option<u64>, Option<u64>), i64> {
+    Ok(on_socket!(file,
+        socket => with_sockets(|table| {
+            let handle = socket.handle();
+            Ok((table.recv_timeout_ms(handle)?, table.send_timeout_ms(handle)?))
+        })
+        .map_err(errno)?,
+        socket => socket.timeouts(),
+    ))
+}
+
+pub(super) fn setsockopt(
+    fd: usize,
+    level: i32,
+    name: i32,
+    value: usize,
+    len: usize,
+) -> Result<u64, i64> {
+    let file = socket_file(fd)?;
+    if level == SOL_SOCKET && matches!(name, SO_RCVTIMEO | SO_SNDTIMEO) {
+        let timeout = read_timeout(value, len)?;
+        let is_receiving = name == SO_RCVTIMEO;
+        on_socket!(file,
+            socket => with_sockets(|table| {
+                if is_receiving {
+                    table.set_recv_timeout_ms(socket.handle(), timeout)
+                } else {
+                    table.set_send_timeout_ms(socket.handle(), timeout)
+                }
+            })
+            .map_err(errno)?,
+            socket => socket.set_timeout(is_receiving, timeout),
+        );
+        return Ok(0);
+    }
+    if len < 4 {
+        return Err(EINVAL);
+    }
+    let is_on = uaccess::read_array::<4>(value)? != [0; 4];
+    match (level, name) {
+        (SOL_SOCKET, SO_REUSEADDR) => {
+            if let Some(Special::Internet(socket)) = file.special() {
+                with_sockets(|table| table.set_reuse_addr(socket.handle(), is_on))
+                    .map_err(errno)?;
+            }
+        }
+        // The size of buffers is fixed, and the others change nothing yet.
+        (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF | SO_KEEPALIVE | SO_BROADCAST) => {}
+        (IPPROTO_TCP, TCP_NODELAY) => {
+            let Some(Special::Internet(socket)) = file.special() else {
+                return Err(EOPNOTSUPP);
+            };
+            with_sockets(|table| table.set_tcp_nodelay(socket.handle(), is_on)).map_err(errno)?;
+        }
+        _ => return Err(ENOPROTOOPT),
+    }
+    Ok(0)
+}
+
+pub(super) fn getsockopt(
+    fd: usize,
+    level: i32,
+    name: i32,
+    value: usize,
+    len_ptr: usize,
+) -> Result<u64, i64> {
+    const BUFFER_SIZE: i32 = 208 * 1024;
+    let file = socket_file(fd)?;
+    let write = |bytes: &[u8]| {
+        let len = read_length(len_ptr)?.min(bytes.len());
+        uaccess::write_bytes(value, &bytes[..len])?;
+        uaccess::write_bytes(len_ptr, &(len as u32).to_le_bytes())?;
+        Ok(0)
+    };
+    let number = match (level, name) {
+        (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
+            let (receiving, sending) = timeouts(&file)?;
+            let millis = if name == SO_RCVTIMEO {
+                receiving
+            } else {
+                sending
+            };
+            let millis = millis.unwrap_or(0);
+            let mut bytes = [0; 16];
+            bytes[..8].copy_from_slice(&(millis / 1000).to_le_bytes());
+            bytes[8..].copy_from_slice(&(millis % 1000 * 1000).to_le_bytes());
+            return write(&bytes);
+        }
+        (SOL_SOCKET, SO_PEERCRED) => {
+            let Some(Special::Unix(socket)) = file.special() else {
+                return Err(ENOPROTOOPT);
+            };
+            let (_, peer) = socket.peer().ok_or(ENOTCONN)?;
+            let mut bytes = [0; 12];
+            bytes[..4].copy_from_slice(&(peer.pid as u32).to_le_bytes());
+            bytes[4..8].copy_from_slice(&peer.uid.to_le_bytes());
+            bytes[8..].copy_from_slice(&peer.gid.to_le_bytes());
+            return write(&bytes);
+        }
+        (SOL_SOCKET, SO_REUSEADDR) => on_socket!(file,
+            socket => with_sockets(|table| table.reuse_addr(socket.handle()))
+                .map(i32::from)
+                .map_err(errno)?,
+            _socket => 0,
+        ),
+        (SOL_SOCKET, SO_ERROR) => on_socket!(file,
+            socket => with_sockets(|table| table.take_error(socket.handle())).map_err(errno)?,
+            _socket => 0,
+        ),
+        (SOL_SOCKET, SO_TYPE) => on_socket!(file,
+            socket => match with_sockets(|table| table.kind(socket.handle())).map_err(errno)? {
+                SocketType::Stream => SOCK_STREAM,
+                SocketType::Datagram => SOCK_DGRAM,
+                SocketType::RawIcmp => SOCK_RAW,
+            },
+            socket => match socket.kind() {
+                unix::Kind::Stream => SOCK_STREAM,
+                unix::Kind::Datagram => SOCK_DGRAM,
+                unix::Kind::Packets => SOCK_SEQPACKET,
+            },
+        ),
+        (SOL_SOCKET, SO_DOMAIN) => {
+            on_socket!(file, _socket => AF_INET, _socket => AF_UNIX)
+        }
+        (SOL_SOCKET, SO_PROTOCOL) => on_socket!(file,
+            socket => match with_sockets(|table| table.kind(socket.handle())).map_err(errno)? {
+                SocketType::Stream => IPPROTO_TCP,
+                SocketType::Datagram => IPPROTO_UDP,
+                SocketType::RawIcmp => IPPROTO_ICMP,
+            },
+            _socket => 0,
+        ),
+        (SOL_SOCKET, SO_ACCEPTCONN) => on_socket!(file,
+            socket => with_sockets(|table| table.is_listening(socket.handle())),
+            socket => socket.is_listening(),
+        )
+        .into(),
+        (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => BUFFER_SIZE,
+        (SOL_SOCKET, SO_KEEPALIVE | SO_BROADCAST) => 0,
+        (IPPROTO_TCP, TCP_NODELAY) => {
+            let Some(Special::Internet(socket)) = file.special() else {
+                return Err(EOPNOTSUPP);
+            };
+            with_sockets(|table| table.tcp_nodelay(socket.handle()))
+                .map(i32::from)
+                .map_err(errno)?
+        }
+        _ => return Err(ENOPROTOOPT),
+    };
+    write(&number.to_le_bytes())
+}
+
+/// Milliseconds from seconds and microseconds. Nothing means no limit.
+fn read_timeout(ptr: usize, len: usize) -> Result<Option<u64>, i64> {
+    if len < 16 {
+        return Err(EINVAL);
+    }
+    let seconds = u64::try_from(files::read_word(ptr)? as i64).map_err(|_| EINVAL)?;
+    let micros = files::read_word(ptr + 8)?;
+    if micros >= 1_000_000 {
+        return Err(EINVAL);
+    }
+    let millis = seconds
+        .checked_mul(1000)
+        .and_then(|millis| millis.checked_add(micros.div_ceil(1000)))
+        .ok_or(EINVAL)?;
+    Ok((millis > 0).then_some(millis))
+}

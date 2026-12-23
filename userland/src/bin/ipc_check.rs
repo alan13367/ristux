@@ -1,0 +1,920 @@
+//! Checks what programs use to talk to each other against what Linux does: sockets,
+//! counters, timers, and lists of watched files.
+//!
+//! `ipc_check` runs all checks, and `ipc_check verbose` also shows those that pass.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+extern crate ristux_userland;
+
+use alloc::{format, vec, vec::Vec};
+use core::ptr;
+use ristux_userland::{
+    checks::{Checks, close, duration, exited, millis, pipe, sleep, spawn, status_of, wait},
+    installer_support::cstr,
+    sys::{self, EpollEvent, SockAddrIn},
+};
+
+const EPERM: isize = -1;
+const ENOENT: isize = -2;
+const EBADF: isize = -9;
+const EAGAIN: isize = -11;
+const EACCES: isize = -13;
+const EEXIST: isize = -17;
+const EINVAL: isize = -22;
+const EMFILE: isize = -24;
+const ESPIPE: isize = -29;
+const EPIPE: isize = -32;
+const ENOTSOCK: isize = -88;
+const EDESTADDRREQ: isize = -89;
+const EMSGSIZE: isize = -90;
+const EPROTOTYPE: isize = -91;
+const EPROTONOSUPPORT: isize = -93;
+const EOPNOTSUPP: isize = -95;
+const EAFNOSUPPORT: isize = -97;
+const EADDRINUSE: isize = -98;
+const EISCONN: isize = -106;
+const ENOTCONN: isize = -107;
+const ETOOMANYREFS: isize = -109;
+const ECONNREFUSED: isize = -111;
+
+const AF_UNIX: i32 = 1;
+const AF_INET: i32 = 2;
+const STREAM: i32 = 1;
+const DATAGRAM: i32 = 2;
+const PACKETS: i32 = 5;
+const NONBLOCK: i32 = 0o4000;
+const CLOEXEC: i32 = 0o2000000;
+
+const PEEK: i32 = 2;
+const TRUNCATED: i32 = 0x20;
+const CONTROL_TRUNCATED: i32 = 8;
+const DONTWAIT: i32 = 0x40;
+const WAITALL: i32 = 0x100;
+const NOSIGNAL: i32 = 0x4000;
+
+const IN: i16 = 1;
+const OUT: i16 = 4;
+const HUP: i16 = 0x10;
+
+const SIGKILL: u8 = 9;
+const SIGPIPE: i32 = 13;
+
+fn socket(domain: i32, kind: i32) -> i32 {
+    sys::socket(domain, kind, 0) as i32
+}
+
+fn pair(kind: i32) -> [i32; 2] {
+    let mut ends = [-1; 2];
+    let _ = sys::socketpair(kind, &mut ends);
+    ends
+}
+
+fn write(fd: i32, data: &[u8]) -> isize {
+    sys::write(fd, data)
+}
+
+/// Reads up to 64 bytes, and says whether they are as expected.
+fn gets(fd: i32, expected: &[u8]) -> bool {
+    let mut data = [0; 64];
+    let len = sys::read(fd, &mut data);
+    len == expected.len() as isize && data.starts_with(expected)
+}
+
+fn read(fd: i32) -> isize {
+    sys::read(fd, &mut [0; 64])
+}
+
+fn receive(fd: i32, flags: i32) -> isize {
+    sys::recvfrom(fd, &mut [0; 64], flags)
+}
+
+/// What `poll` finds without waiting.
+fn ready(fd: i32) -> i16 {
+    ready_after(fd, 0)
+}
+
+fn ready_after(fd: i32, timeout: i32) -> i16 {
+    let mut poll = sys::PollFd {
+        fd,
+        events: IN | OUT,
+        revents: 0,
+    };
+    let _ = sys::poll(&mut poll, 1, timeout);
+    poll.revents
+}
+
+fn unlink(name: &str) -> isize {
+    sys::unlink(cstr(name.as_bytes()).as_ptr())
+}
+
+fn status_flags(fd: i32) -> isize {
+    sys::fcntl(fd, 3, 0)
+}
+
+fn descriptor_flags(fd: i32) -> isize {
+    sys::fcntl(fd, 1, 0)
+}
+
+/// An address on this computer.
+fn local(port: u16) -> SockAddrIn {
+    SockAddrIn {
+        family: AF_INET as u16,
+        port: port.to_be(),
+        addr: [127, 0, 0, 1],
+        zero: [0; 8],
+    }
+}
+
+fn check_descriptors(checks: &mut Checks) {
+    // All kinds of files take the lowest free number.
+    let first = sys::dup(1) as i32;
+    let _ = sys::close(first);
+    let fds = [
+        socket(AF_INET, STREAM),
+        socket(AF_INET, DATAGRAM),
+        socket(AF_UNIX, STREAM),
+        sys::eventfd(0, 0) as i32,
+        sys::timerfd_create(1, 0) as i32,
+        sys::epoll_create(0) as i32,
+    ];
+    checks.that(
+        "numbers in a row",
+        fds.iter()
+            .zip(first..)
+            .all(|(fd, expected)| *fd == expected),
+    );
+    let _ = sys::close(fds[1]);
+    checks.is("the lowest free number", sys::dup(fds[0]), fds[1] as isize);
+    checks.is(
+        "dup2 onto a socket",
+        sys::dup2(fds[3], fds[0]),
+        fds[0] as isize,
+    );
+    checks.is(
+        "the copy is a counter",
+        write(fds[0], &5u64.to_le_bytes()),
+        8,
+    );
+    checks.that("shared with the first", gets(fds[3], &5u64.to_le_bytes()));
+    for fd in fds {
+        let _ = sys::close(fd);
+    }
+    checks.is("closed", read(fds[2]), EBADF);
+
+    let fd = sys::socket(AF_UNIX, STREAM | NONBLOCK | CLOEXEC, 0) as i32;
+    checks.is("flag of the descriptor", descriptor_flags(fd), 1);
+    checks.is(
+        "flags of the socket",
+        status_flags(fd),
+        (NONBLOCK | 2) as isize,
+    );
+    let copy = sys::fcntl(fd, 0, 20) as i32;
+    checks.is("a copy from 20 on", copy as isize, 20);
+    checks.is("has no flag", descriptor_flags(copy), 0);
+    let _ = sys::fcntl(copy, 4, 0);
+    checks.is("but shares the others", status_flags(fd), 2);
+    let _ = sys::close(copy);
+    checks.is("lseek", sys::lseek(fd, 0, 0), ESPIPE);
+    let mut stat = [0u8; 144];
+    let _ = sys::fstat(fd, stat.as_mut_ptr());
+    let mode = u32::from_le_bytes([stat[24], stat[25], stat[26], stat[27]]);
+    checks.that(
+        "fstat says that it is a socket",
+        mode & 0o170000 == 0o140000,
+    );
+    let _ = sys::close(fd);
+    let ends = pipe();
+    checks.is("a pipe is no socket", receive(ends[0], 0), ENOTSOCK);
+    close(ends);
+
+    // More than fit in the old table
+    let status = status_of(|| {
+        let mut count = 0;
+        let last = loop {
+            match sys::eventfd(0, 0) {
+                fd if fd < 0 => break fd,
+                _ => count += 1,
+            }
+        };
+        i32::from(!(last == EMFILE && count > 1000))
+    });
+    checks.is("a limit for open files", status as isize, 0);
+}
+
+fn check_counters(checks: &mut Checks) {
+    let number = |value: u64| value.to_le_bytes();
+    let fd = sys::eventfd(3, NONBLOCK) as i32;
+    checks.is("a counter is ready", ready(fd).into(), (IN | OUT).into());
+    checks.is("add", write(fd, &number(4)), 8);
+    checks.that("read all", gets(fd, &number(7)));
+    checks.is("nothing left", read(fd), EAGAIN);
+    checks.is("poll", ready(fd).into(), OUT.into());
+    checks.is("add the most", write(fd, &number(u64::MAX - 1)), 8);
+    checks.is("a full counter", write(fd, &number(1)), EAGAIN);
+    checks.is("poll a full one", ready(fd).into(), IN.into());
+    checks.is("too much", write(fd, &number(u64::MAX)), EINVAL);
+    checks.is("too little room", sys::read(fd, &mut [0; 4]), EINVAL);
+    let _ = sys::close(fd);
+
+    let fd = sys::eventfd(2, 1 | NONBLOCK) as i32;
+    checks.that("a semaphore gives 1", gets(fd, &number(1)));
+    checks.that("and 1", gets(fd, &number(1)));
+    checks.is("and nothing", read(fd), EAGAIN);
+    let _ = sys::close(fd);
+
+    let fd = sys::eventfd(0, 0) as i32;
+    let child = spawn(|| {
+        let _ = sleep(30);
+        let _ = write(fd, &number(9));
+        0
+    });
+    let start = millis();
+    checks.that("wait for another program", gets(fd, &number(9)));
+    checks.takes("until it writes", millis() - start, 30);
+    let _ = wait(child, 0);
+    let _ = sys::close(fd);
+}
+
+fn check_timers(checks: &mut Checks) {
+    let count = |value: u64| value.to_le_bytes();
+    let off = duration(0);
+    let fd = sys::timerfd_create(1, 0) as i32;
+    let start = millis();
+    checks.is("set", sys::timerfd_settime(fd, 0, &[off, duration(30)]), 0);
+    checks.is("not yet", ready(fd).into(), 0);
+    checks.is("poll wakes up", ready_after(fd, 1000).into(), IN.into());
+    checks.takes("in time", millis() - start, 30);
+    checks.that("it ran out once", gets(fd, &count(1)));
+    checks.is("and is off", ready(fd).into(), 0);
+
+    let start = millis();
+    let _ = sys::timerfd_settime(fd, 0, &[duration(20), duration(20)]);
+    let _ = sleep(50);
+    checks.that("two times are over", gets(fd, &count(2)));
+    checks.that("the third", gets(fd, &count(1)));
+    checks.takes("comes later", millis() - start, 60);
+    let mut left = [off; 2];
+    let _ = sys::timerfd_gettime(fd, &mut left);
+    checks.that(
+        "timerfd_gettime",
+        left[0].tv_nsec == 20_000_000 && (1..=20_000_000).contains(&left[1].tv_nsec),
+    );
+    let _ = sys::timerfd_settime(fd, 0, &[off; 2]);
+    checks.is("off", ready_after(fd, 40).into(), 0);
+
+    let start = millis();
+    let _ = sys::timerfd_settime(fd, 1, &[off, duration(start + 30)]);
+    checks.that("at a certain time", gets(fd, &count(1)));
+    checks.takes("at a certain time", millis() - start, 30);
+    // Another program sets it while this one waits.
+    let _ = sys::timerfd_settime(fd, 0, &[off, duration(5000)]);
+    let child = spawn(|| {
+        let _ = sleep(20);
+        let _ = sys::timerfd_settime(fd, 0, &[off, duration(20)]);
+        0
+    });
+    let start = millis();
+    checks.that("an earlier time", gets(fd, &count(1)));
+    checks.takes("an earlier time", millis() - start, 40);
+    let _ = wait(child, 0);
+    checks.is("write", write(fd, &count(1)), EINVAL);
+    checks.is("another clock", sys::timerfd_create(77, 0), EINVAL);
+    let _ = sys::close(fd);
+}
+
+const ADD: i32 = 1;
+const DELETE: i32 = 2;
+const MODIFY: i32 = 3;
+const ONCE: u32 = 1 << 30;
+const EDGE: u32 = 1 << 31;
+
+/// Bits and data of what is ready.
+fn reports(epoll: i32, timeout: i32) -> Vec<(u32, u64)> {
+    let mut events = [EpollEvent::default(); 8];
+    let count = sys::epoll_wait(epoll, &mut events, timeout).max(0) as usize;
+    events[..count]
+        .iter()
+        .map(|event| (event.events, event.data))
+        .collect()
+}
+
+fn check_watching(checks: &mut Checks) {
+    let epoll = sys::epoll_create(CLOEXEC) as i32;
+    let input = IN as u32;
+    let [output, end] = pipe();
+    checks.is("add", sys::epoll_ctl(epoll, ADD, output, input, 7), 0);
+    checks.is(
+        "again",
+        sys::epoll_ctl(epoll, ADD, output, input, 7),
+        EEXIST,
+    );
+    checks.that("nothing ready", reports(epoll, 0).is_empty());
+    let start = millis();
+    checks.that("a time limit", reports(epoll, 30).is_empty());
+    checks.takes("a time limit", millis() - start, 30);
+    let _ = write(end, b"ab");
+    checks.that("ready", reports(epoll, -1) == [(input, 7)]);
+    checks.that("still ready", reports(epoll, 0) == [(input, 7)]);
+    checks.is("a list can be polled", ready(epoll).into(), IN.into());
+    checks.is(
+        "change",
+        sys::epoll_ctl(epoll, MODIFY, output, input | EDGE, 8),
+        0,
+    );
+    checks.that("new for the change", reports(epoll, 0) == [(input, 8)]);
+    checks.that("but not twice", reports(epoll, 0).is_empty());
+    let _ = write(end, b"c");
+    checks.that("more data is new", reports(epoll, 0) == [(input, 8)]);
+    let _ = sys::epoll_ctl(epoll, MODIFY, output, input | ONCE, 9);
+    checks.that("once", reports(epoll, 0) == [(input, 9)]);
+    let _ = write(end, b"d");
+    checks.that("and never again", reports(epoll, 0).is_empty());
+    let _ = sys::epoll_ctl(epoll, MODIFY, output, input, 10);
+    checks.that("until it is changed", reports(epoll, 0) == [(input, 10)]);
+    checks.is("remove", sys::epoll_ctl(epoll, DELETE, output, 0, 0), 0);
+    checks.is("again", sys::epoll_ctl(epoll, DELETE, output, 0, 0), ENOENT);
+    checks.that("not watched", reports(epoll, 0).is_empty());
+
+    // A closed file leaves the list.
+    let _ = sys::epoll_ctl(epoll, ADD, output, input, 11);
+    let _ = sys::close(output);
+    checks.that("a closed file", reports(epoll, 0).is_empty());
+    let _ = sys::close(end);
+
+    // Files that are added while somebody waits
+    let ends = pair(STREAM);
+    let counter = sys::eventfd(0, 0) as i32;
+    let _ = sys::epoll_ctl(epoll, ADD, counter, input, 1);
+    let child = spawn(|| {
+        let _ = sleep(20);
+        let _ = sys::epoll_ctl(epoll, ADD, ends[0], input, 2);
+        let _ = sleep(20);
+        let _ = write(ends[1], b"x");
+        0
+    });
+    let start = millis();
+    checks.that("added while waiting", reports(epoll, 2000) == [(input, 2)]);
+    checks.takes("added while waiting", millis() - start, 40);
+    let _ = wait(child, 0);
+    let _ = write(counter, &1u64.to_le_bytes());
+    let mut all = reports(epoll, 0);
+    all.sort_unstable();
+    checks.that("two at once", all == [(input, 1), (input, 2)]);
+    let mut one = [EpollEvent::default()];
+    let first = (sys::epoll_wait(epoll, &mut one, 0), one[0].data);
+    let second = (sys::epoll_wait(epoll, &mut one, 0), one[0].data);
+    checks.that(
+        "one after the other",
+        first.0 == 1 && second.0 == 1 && first.1 != second.1,
+    );
+    let _ = sys::close(ends[1]);
+    let all = reports(epoll, 0);
+    let hangup = all.iter().find(|(_, data)| *data == 2);
+    checks.that(
+        "the other end is closed",
+        hangup.is_some_and(|(bits, _)| bits & 0x10 != 0),
+    );
+    checks.is("no room", sys::epoll_wait(epoll, &mut [], 0), EINVAL);
+    checks.is(
+        "a list in itself",
+        sys::epoll_ctl(epoll, ADD, epoll, input, 0),
+        EINVAL,
+    );
+    checks.is(
+        "a wrong file",
+        sys::epoll_ctl(epoll, ADD, 99, input, 0),
+        EBADF,
+    );
+    checks.is(
+        "no list",
+        sys::epoll_ctl(counter, ADD, ends[0], input, 0),
+        EINVAL,
+    );
+    let file = sys::open(c"/bin/ipc_check".as_ptr().cast(), 0, 0) as i32;
+    checks.is(
+        "a file on the disk",
+        sys::epoll_ctl(epoll, ADD, file, input, 0),
+        EPERM,
+    );
+    for fd in [file, ends[0], counter, epoll] {
+        let _ = sys::close(fd);
+    }
+}
+
+fn check_streams(checks: &mut Checks) {
+    let ends = pair(STREAM);
+    let [a, b] = ends;
+    checks.is("a new socket", ready(a).into(), OUT.into());
+    checks.is("write", write(a, b"hello "), 6);
+    let _ = write(a, b"world");
+    checks.is("poll", ready(b).into(), (IN | OUT).into());
+    let mut data = [0; 64];
+    checks.is("peek", sys::recvfrom(b, &mut data, PEEK), 11);
+    checks.that("a stream has no borders", gets(b, b"hello world"));
+    checks.is("nothing left", receive(b, DONTWAIT), EAGAIN);
+    let _ = write(b, b"back");
+    checks.that("the other direction", gets(a, b"back"));
+
+    let child = spawn(|| {
+        for part in [b"ab", b"cd", b"ef"] {
+            let _ = sleep(10);
+            let _ = write(b, part);
+        }
+        0
+    });
+    let mut data = [0; 6];
+    checks.is("wait for all", sys::recvfrom(a, &mut data, WAITALL), 6);
+    checks.that("wait for all", &data == b"abcdef");
+    let _ = wait(child, 0);
+
+    // More than fits, with a reader that is slower.
+    const SIZE: usize = 1024 * 1024;
+    let child = spawn(|| {
+        let _ = sys::close(a);
+        let mut buffer = vec![0; 10_007];
+        let mut sum = 0usize;
+        loop {
+            match sys::read(b, &mut buffer) {
+                0 => break,
+                len if len < 0 => return 1,
+                len => {
+                    for byte in &buffer[..len as usize] {
+                        if *byte != (sum % 251) as u8 {
+                            return 2;
+                        }
+                        sum += 1;
+                    }
+                }
+            }
+        }
+        i32::from(sum != SIZE) * 3
+    });
+    let data: Vec<u8> = (0..SIZE).map(|index| (index % 251) as u8).collect();
+    checks.is("write a lot", write(a, &data), SIZE as isize);
+    let _ = sys::shutdown(a, 1);
+    checks.is("everything arrives", wait(child, 0).1 as isize, 0);
+    checks.is(
+        "write after shutdown",
+        sys::sendto(a, b"x", NOSIGNAL),
+        EPIPE,
+    );
+    close(ends);
+
+    let ends = pair(STREAM);
+    let [a, b] = ends;
+    let _ = sys::fcntl(a, 4, NONBLOCK as isize);
+    let mut total = 0;
+    let last = loop {
+        match write(a, &data[..60_000]) {
+            count if count < 0 => break count,
+            count => total += count,
+        }
+    };
+    checks.that(
+        &format!("a full socket ({total} bytes, then {last})"),
+        last == EAGAIN && (100_000..300_000).contains(&total),
+    );
+    checks.is("is not ready", ready(a).into(), 0);
+    let _ = write(b, b"last words");
+    let _ = sys::close(b);
+    checks.that("hangup", ready(a) & (IN | HUP) == IN | HUP);
+    checks.that("the last data", gets(a, b"last words"));
+    checks.is("end", read(a), 0);
+    checks.is("nobody reads", sys::sendto(a, b"x", NOSIGNAL), EPIPE);
+    let status = status_of(|| write(a, b"x") as i32);
+    checks.is("a signal", status as isize, SIGPIPE as isize);
+    let _ = sys::close(a);
+
+    let ends = pair(PACKETS);
+    let [a, b] = ends;
+    let _ = write(a, b"one");
+    let _ = write(a, b"");
+    let _ = write(a, b"three");
+    checks.that("packets stay apart", gets(b, b"one"));
+    checks.is("an empty one", read(b), 0);
+    let mut small = [0; 2];
+    checks.is(
+        "the full length",
+        sys::recvfrom(b, &mut small, TRUNCATED),
+        5,
+    );
+    checks.is("the rest is lost", receive(b, DONTWAIT), EAGAIN);
+    checks.is("too long", write(a, &data[..300_000]), EMSGSIZE);
+    close(ends);
+}
+
+const NAME: &str = "/tmp/ipc-check.socket";
+
+fn connected(kind: i32, name: &[u8]) -> (i32, isize) {
+    let fd = socket(AF_UNIX, kind);
+    (fd, sys::connect_unix(fd, name))
+}
+
+fn check_names(checks: &mut Checks) {
+    let name = NAME.as_bytes();
+    let _ = unlink(NAME);
+    let listener = socket(AF_UNIX, STREAM);
+    checks.is("nobody there", sys::connect_unix(listener, name), ENOENT);
+    checks.is("listen without a name", sys::listen(listener, 2), EINVAL);
+    checks.is("bind", sys::bind_unix(listener, name), 0);
+    checks.is(
+        "a second name",
+        sys::bind_unix(listener, b"\0other"),
+        EINVAL,
+    );
+    let (other, refused) = connected(STREAM, name);
+    checks.is("nobody listens", refused, ECONNREFUSED);
+    checks.is("the name is taken", sys::bind_unix(other, name), EADDRINUSE);
+    let _ = sys::close(other);
+    checks.is("accept without listen", sys::accept4(listener, 0), EINVAL);
+    checks.is("listen", sys::listen(listener, 2), 0);
+    checks.is("not ready", ready(listener).into(), 0);
+    checks.is(
+        "write to a listener",
+        sys::sendto(listener, b"x", NOSIGNAL),
+        ENOTCONN,
+    );
+
+    let (client, result) = connected(STREAM, name);
+    checks.is("connect", result, 0);
+    checks.is("again", sys::connect_unix(client, name), EISCONN);
+    checks.is("ready", ready(listener).into(), IN.into());
+    let _ = write(client, b"early");
+    let server = sys::accept4(listener, CLOEXEC | NONBLOCK) as i32;
+    checks.is("flags of accept4", descriptor_flags(server), 1);
+    checks.is(
+        "flags of accept4",
+        status_flags(server),
+        (NONBLOCK | 2) as isize,
+    );
+    checks.that("data from before", gets(server, b"early"));
+    let mut address = [0; 110];
+    let (result, len) = sys::read_address(sys::NR_GETSOCKNAME, server, &mut address);
+    checks.that(
+        "getsockname",
+        result == 0 && address[..len] == sys::unix_address(name)[..],
+    );
+    let (result, len) = sys::read_address(sys::NR_GETPEERNAME, client, &mut address);
+    checks.that("getpeername", result == 0 && len == name.len() + 3);
+    let (result, len) = sys::read_address(sys::NR_GETPEERNAME, server, &mut address);
+    checks.that("a peer without a name", result == 0 && len == 2);
+    checks.is(
+        "of nobody",
+        sys::read_address(sys::NR_GETPEERNAME, listener, &mut address).0,
+        ENOTCONN,
+    );
+    let mut peer = [0i32; 3];
+    let mut len = 12;
+    let _ = sys::getsockopt(server, 1, 17, peer.as_mut_ptr().cast(), &mut len);
+    checks.that(
+        "who connected",
+        peer[0] == sys::getpid() as i32 && peer[1] == sys::getuid() as i32,
+    );
+    let _ = sys::close(server);
+    let _ = sys::close(client);
+
+    // Two may wait. The third gets in when there is room.
+    let waiting = [connected(STREAM, name), connected(STREAM, name)];
+    checks.that(
+        "two may wait",
+        waiting.iter().all(|(_, result)| *result == 0),
+    );
+    let third = sys::socket(AF_UNIX, STREAM | NONBLOCK, 0) as i32;
+    checks.is("not a third", sys::connect_unix(third, name), EAGAIN);
+    let _ = sys::close(third);
+    let child = spawn(|| {
+        let (fd, result) = connected(STREAM, name);
+        i32::from(!(result == 0 && gets(fd, b"hi")))
+    });
+    let _ = sleep(20);
+    for (fd, _) in waiting {
+        let server = sys::accept(listener, ptr::null_mut(), ptr::null_mut()) as i32;
+        let _ = sys::close(server);
+        checks.is("closed at once", read(fd), 0);
+        let _ = sys::close(fd);
+    }
+    let server = sys::accept4(listener, 0) as i32;
+    let _ = write(server, b"hi");
+    checks.is("the third", wait(child, 0).1 as isize, 0);
+    let _ = sys::close(server);
+
+    let (client, _) = connected(STREAM, name);
+    let (packets, result) = connected(PACKETS, name);
+    checks.is("another type", result, EPROTOTYPE);
+    let _ = sys::close(packets);
+    let _ = sys::close(listener);
+    checks.is("the listener has gone", read(client), 0);
+    let _ = sys::close(client);
+    let (client, result) = connected(STREAM, name);
+    checks.is("only its name is left", result, ECONNREFUSED);
+    let _ = sys::close(client);
+    checks.is("unlink", unlink(NAME), 0);
+
+    if sys::getuid() == 0 {
+        let listener = socket(AF_UNIX, STREAM);
+        let _ = sys::bind_unix(listener, name);
+        let _ = sys::listen(listener, 1);
+        let _ = sys::chmod(cstr(name).as_ptr(), 0o600);
+        let status = status_of(|| {
+            let _ = sys::setuid(1000);
+            i32::from(connected(STREAM, name).1 != EACCES)
+        });
+        checks.is("a name for root only", status as isize, 0);
+        let _ = sys::close(listener);
+        let _ = unlink(NAME);
+    }
+
+    // Names outside of the tree
+    let first = socket(AF_UNIX, STREAM);
+    checks.is("an abstract name", sys::bind_unix(first, b"\0ipc-check"), 0);
+    let _ = sys::listen(first, 1);
+    let second = socket(AF_UNIX, STREAM);
+    checks.is("taken", sys::bind_unix(second, b"\0ipc-check"), EADDRINUSE);
+    checks.is("connect", sys::connect_unix(second, b"\0ipc-check"), 0);
+    let _ = sys::close(first);
+    let _ = sys::close(second);
+    let (fd, result) = connected(STREAM, b"\0ipc-check");
+    checks.is("it goes with the socket", result, ECONNREFUSED);
+    let _ = sys::close(fd);
+}
+
+fn check_datagrams(checks: &mut Checks) {
+    let (server, client) = (socket(AF_UNIX, DATAGRAM), socket(AF_UNIX, DATAGRAM));
+    let _ = sys::bind_unix(server, b"\0ipc-server");
+    checks.is("without a target", write(client, b"x"), EDESTADDRREQ);
+    checks.is("listen", sys::listen(server, 1), EOPNOTSUPP);
+    checks.is(
+        "sendto",
+        sys::send_to_unix(client, b"first", b"\0ipc-server"),
+        5,
+    );
+    let _ = sys::bind_unix(client, b"\0ipc-client");
+    checks.is(
+        "an empty one",
+        sys::send_to_unix(client, b"", b"\0ipc-server"),
+        0,
+    );
+    let (mut data, mut address) = ([0; 64], [0; 110]);
+    let (len, from) = sys::receive_from(server, &mut data, 0, &mut address);
+    checks.that(
+        "without a sender",
+        &data[..len as usize] == b"first" && from == 2,
+    );
+    let (len, from) = sys::receive_from(server, &mut data, 0, &mut address);
+    checks.that(
+        "from the client",
+        len == 0 && &address[2..from] == b"\0ipc-client",
+    );
+    checks.is("connect", sys::connect_unix(client, b"\0ipc-server"), 0);
+    checks.is("write", write(client, b"second"), 6);
+    checks.that("read", gets(server, b"second"));
+    let third = socket(AF_UNIX, DATAGRAM);
+    checks.is(
+        "only from the other end",
+        sys::send_to_unix(third, b"x", b"\0ipc-client"),
+        EPERM,
+    );
+    let _ = sys::close(third);
+    let _ = sys::fcntl(client, 4, NONBLOCK as isize);
+    let mut count = 0;
+    while write(client, b"") == 0 && count < 10_000 {
+        count += 1;
+    }
+    checks.that(
+        &format!("a full queue ({count})"),
+        (100..10_000).contains(&count),
+    );
+    checks.is("is not ready", ready(client).into(), 0);
+    let _ = sys::close(server);
+    checks.is("nobody reads", write(client, b"x"), ECONNREFUSED);
+    let _ = sys::close(client);
+}
+
+fn check_passing(checks: &mut Checks) {
+    let [a, b] = pair(STREAM);
+    let [output, input] = pipe();
+    checks.is("send a file", sys::send_files(a, b"take", &[input], 0), 4);
+    let _ = sys::close(input);
+    checks.is("it stays open on the way", receive(output, 0), ENOTSOCK);
+    let mut data = [0; 64];
+    let (len, files, flags) = sys::receive_files(b, &mut data, 4, 0x4000_0000);
+    checks.that("receive it", len == 4 && files.len() == 1 && flags == 0);
+    let received = files.first().copied().unwrap_or(-1);
+    checks.is("close on exec", descriptor_flags(received), 1);
+    let _ = write(received, b"through");
+    checks.that("it is the same pipe", gets(output, b"through"));
+    let _ = sys::close(received);
+    checks.is("and now closed", read(output), 0);
+    let _ = sys::close(output);
+
+    // Data and files in their order
+    let _ = write(a, b"before");
+    let _ = sys::send_files(a, b"with", &[1, 2], 0);
+    let _ = write(a, b"after");
+    let (len, files, _) = sys::receive_files(b, &mut data, 4, 0);
+    checks.that("data from before", len == 6 && files.is_empty());
+    let (len, files, _) = sys::receive_files(b, &mut data, 4, 0);
+    checks.that("two files", len == 4 && files.len() == 2);
+    for file in files {
+        let _ = sys::close(file);
+    }
+    checks.that("data from after", gets(b, b"after"));
+    let _ = sys::send_files(a, b"x", &[1, 2], 0);
+    let (_, files, flags) = sys::receive_files(b, &mut data, 1, 0);
+    checks.that(
+        "too little room",
+        files.len() == 1 && flags & CONTROL_TRUNCATED != 0,
+    );
+    for file in files {
+        let _ = sys::close(file);
+    }
+    checks.is("a wrong file", sys::send_files(a, b"x", &[99], 0), EBADF);
+
+    // Sockets that would keep themselves open
+    checks.is(
+        "a socket in itself",
+        sys::send_files(a, b"x", &[b], 0),
+        ETOOMANYREFS,
+    );
+    let [c, d] = pair(STREAM);
+    checks.is("a socket in another", sys::send_files(a, b"x", &[d], 0), 1);
+    checks.is("and back", sys::send_files(c, b"x", &[b], 0), ETOOMANYREFS);
+    checks.is(
+        "the first end is fine",
+        sys::send_files(c, b"x", &[a], 0),
+        1,
+    );
+    close([a, b]);
+    close([c, d]);
+
+    // Sockets in sockets, all closed at once
+    let status = status_of(|| {
+        let mut last = pair(STREAM);
+        for _ in 0..500 {
+            let next = pair(STREAM);
+            if sys::send_files(next[0], b"x", &last, 0) != 1 {
+                return 1;
+            }
+            close(last);
+            last = next;
+        }
+        close(last);
+        0
+    });
+    checks.is("a long chain", status as isize, 0);
+}
+
+fn check_internet(checks: &mut Checks) {
+    let listeners = [18_201, 18_202].map(|port| {
+        let fd = socket(AF_INET, STREAM);
+        checks.is("bind", sys::bind(fd, &local(port)), 0);
+        checks.is("listen", sys::listen(fd, 4), 0);
+        fd
+    });
+    let clients = [18_202, 18_201].map(|port| {
+        let fd = socket(AF_INET, STREAM);
+        checks.is("connect", sys::connect(fd, &local(port)), 0);
+        fd
+    });
+    let servers = listeners.map(|fd| sys::accept4(fd, 0) as i32);
+    let _ = write(clients[1], b"first");
+    let _ = write(clients[0], b"second");
+    checks.that("each listener gets its own", gets(servers[0], b"first"));
+    checks.that("each listener gets its own", gets(servers[1], b"second"));
+    checks.is("peek", receive(servers[0], PEEK | DONTWAIT), EAGAIN);
+
+    // A socket that a child also has stays open.
+    let status = status_of(|| write(clients[1], b"child") as i32);
+    checks.is("a child writes", status as isize, exited(5) as isize);
+    let copy = sys::dup(clients[1]) as i32;
+    let _ = sys::close(clients[1]);
+    let _ = write(copy, b"+copy");
+    let mut data = [0; 10];
+    checks.is(
+        "both arrive",
+        sys::recvfrom(servers[0], &mut data, WAITALL),
+        10,
+    );
+    checks.that("both arrive", &data == b"child+copy");
+    let _ = sys::close(copy);
+    checks.is("the last one closes it", read(servers[0]), 0);
+    let refused = socket(AF_INET, STREAM);
+    checks.is(
+        "nobody listens",
+        sys::connect(refused, &local(18_203)),
+        ECONNREFUSED,
+    );
+    checks.is(
+        "the error is over",
+        sys::sendto(refused, b"x", NOSIGNAL),
+        EPIPE,
+    );
+    let fresh = socket(AF_INET, STREAM);
+    checks.is("not connected", receive(fresh, 0), ENOTCONN);
+    let _ = sys::close(fresh);
+    for fd in listeners
+        .into_iter()
+        .chain(servers)
+        .chain([clients[0], refused])
+    {
+        let _ = sys::close(fd);
+    }
+    checks.is("another family", sys::socket(77, STREAM, 0), EAFNOSUPPORT);
+    checks.is(
+        "another type",
+        sys::socket(AF_INET, PACKETS, 0),
+        EPROTONOSUPPORT,
+    );
+}
+
+/// Many programs that use sockets at the same time, some of which are killed.
+fn check_load(checks: &mut Checks) {
+    const ROUNDS: usize = 40;
+    let name = b"\0ipc-load";
+    let listener = socket(AF_UNIX, STREAM);
+    let _ = sys::bind_unix(listener, name);
+    let _ = sys::listen(listener, 8);
+    let server = spawn(|| {
+        loop {
+            let fd = sys::accept4(listener, 0) as i32;
+            if fd < 0 {
+                return 1;
+            }
+            // Its child answers.
+            if sys::fork() == 0 {
+                let mut data = [0; 512];
+                loop {
+                    let len = sys::read(fd, &mut data);
+                    if len <= 0 || write(fd, &data[..len as usize]) < 0 {
+                        sys::exit_group(0);
+                    }
+                }
+            }
+            let _ = sys::close(fd);
+            while wait(-1, 1).0 > 0 {}
+        }
+    });
+    let clients: Vec<isize> = (0..6u8)
+        .map(|client| {
+            spawn(move || {
+                for round in 0..ROUNDS {
+                    let (fd, result) = connected(STREAM, name);
+                    if result != 0 {
+                        return 1;
+                    }
+                    let data = [client.wrapping_add(round as u8); 300];
+                    let mut back = [0; 300];
+                    let is_right = write(fd, &data) == 300
+                        && sys::recvfrom(fd, &mut back, WAITALL) == 300
+                        && back == data;
+                    if !is_right {
+                        return 2;
+                    }
+                    let _ = sys::close(fd);
+                }
+                0
+            })
+        })
+        .collect();
+    let victim = spawn(|| {
+        loop {
+            let (fd, _) = connected(STREAM, name);
+            let _ = write(fd, &[1; 100]);
+        }
+    });
+    let results: Vec<i32> = clients.into_iter().map(|pid| wait(pid, 0).1).collect();
+    checks.that(
+        &format!("many programs at once ({results:?})"),
+        results.iter().all(|status| *status == 0),
+    );
+    for pid in [victim, server] {
+        let _ = sys::kill(pid, SIGKILL);
+        let _ = wait(pid, 0);
+    }
+    let _ = sys::close(listener);
+}
+
+fn main(args: &[&[u8]]) -> i32 {
+    let is_verbose = args.get(1) == Some(&b"verbose".as_slice());
+    let mut checks = Checks::new("ipc_check", is_verbose);
+    for check in [
+        check_descriptors,
+        check_counters,
+        check_timers,
+        check_watching,
+        check_streams,
+        check_names,
+        check_datagrams,
+        check_passing,
+        check_internet,
+        check_load,
+    ] {
+        check(&mut checks);
+    }
+    checks.finish()
+}
+
+ristux_userland::program_main!(main);

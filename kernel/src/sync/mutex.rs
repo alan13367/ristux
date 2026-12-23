@@ -18,6 +18,10 @@ use crate::sched::{self, Event};
 #[derive(Clone, Copy, Debug)]
 #[repr(u8)]
 pub enum Rank {
+    /// The files that a program watches, as with `epoll`.
+    Watch,
+    /// Sending files to other programs.
+    Passing,
     FileSystem,
     /// Files that a program has mapped.
     Mappings,

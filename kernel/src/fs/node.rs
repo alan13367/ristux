@@ -84,6 +84,7 @@ pub enum NewContent<'a> {
     Directory,
     Symlink(&'a str),
     Fifo,
+    Socket,
 }
 
 #[derive(Clone, Debug)]

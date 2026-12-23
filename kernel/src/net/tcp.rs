@@ -41,6 +41,10 @@ pub enum TcpError {
     InProgress,
     ConnectionReset,
     TimedOut,
+    /// Nobody listens at the address.
+    Refused,
+    /// This end cannot send any more.
+    Broken,
 }
 
 #[derive(Clone, Debug)]
@@ -206,9 +210,12 @@ impl TcpStack {
         if listener.state != TcpState::Listen {
             return Err(TcpError::InvalidState);
         }
-        let Some(peer) = self.accept_queue.pop() else {
-            return Err(TcpError::WouldBlock);
-        };
+        let port = listener.local_port;
+        let mut waiting = self.accept_queue.iter();
+        let index = waiting
+            .position(|peer| peer.local_port == port)
+            .ok_or(TcpError::WouldBlock)?;
+        let peer = self.accept_queue.remove(index);
         self.sockets.push(peer);
         Ok(self.sockets.len() - 1)
     }
@@ -216,11 +223,14 @@ impl TcpStack {
     pub fn send(&mut self, socket: usize, data: &[u8]) -> Result<usize, TcpError> {
         let (outbound, retransmit) = {
             let socket = self.sockets.get_mut(socket).ok_or(TcpError::InvalidState)?;
-            if let Some(error) = socket.error {
+            // An error is reported once.
+            if let Some(error) = socket.error.take() {
                 return Err(error);
             }
-            if !socket.established() {
-                return Err(TcpError::NotConnected);
+            match socket.state {
+                TcpState::Established | TcpState::CloseWait => {}
+                TcpState::SynSent => return Err(TcpError::WouldBlock),
+                _ => return Err(TcpError::Broken),
             }
             let seq = socket.seq;
             let outbound = build_outbound(socket, TCP_FLAG_ACK | TCP_FLAG_PSH, data);
@@ -233,17 +243,26 @@ impl TcpStack {
         Ok(data.len())
     }
 
-    pub fn recv(&mut self, socket: usize, buf: &mut [u8]) -> Result<usize, TcpError> {
+    /// Takes received data, or only looks at it.
+    pub fn recv(&mut self, socket: usize, buf: &mut [u8], peek: bool) -> Result<usize, TcpError> {
         let socket = self.sockets.get_mut(socket).ok_or(TcpError::InvalidState)?;
-        if let Some(error) = socket.error {
+        if let Some(error) = socket.error.take() {
             return Err(error);
         }
         if socket.rx_buffer.is_empty() {
             return match socket.state {
+                TcpState::Closed if socket.remote_port == 0 => Err(TcpError::NotConnected),
                 TcpState::Established => Err(TcpError::WouldBlock),
                 TcpState::CloseWait | TcpState::TimeWait | TcpState::Closed => Ok(0),
                 _ => Err(TcpError::NotConnected),
             };
+        }
+        if peek {
+            let count = buf.len().min(socket.rx_buffer.len());
+            for (slot, byte) in buf.iter_mut().zip(&socket.rx_buffer) {
+                *slot = *byte;
+            }
+            return Ok(count);
         }
         let half = usize::from(socket.window / 2);
         let was_low = socket.recv_window_available() < half;
@@ -341,8 +360,11 @@ impl TcpStack {
         if packet.flags & TCP_FLAG_RST != 0 {
             let socket = &mut self.sockets[index];
             if socket.state != TcpState::Listen {
+                socket.error = Some(match socket.state {
+                    TcpState::SynSent => TcpError::Refused,
+                    _ => TcpError::ConnectionReset,
+                });
                 socket.state = TcpState::Closed;
-                socket.error = Some(TcpError::ConnectionReset);
                 socket.time_wait_deadline_tick = None;
                 self.remove_retransmits(packet.src_ip, packet.src_port, packet.dst_port);
                 return true;
@@ -496,8 +518,15 @@ impl TcpStack {
         !self.pending_outbound.is_empty()
     }
 
-    pub fn has_pending_accept(&self) -> bool {
-        !self.accept_queue.is_empty()
+    pub fn has_pending_accept(&self, listener: usize) -> bool {
+        let port = self.local_port(listener);
+        let mut waiting = self.accept_queue.iter();
+        waiting.any(|peer| Some(peer.local_port) == port)
+    }
+
+    pub fn is_listening(&self, socket: usize) -> bool {
+        let socket = self.sockets.get(socket);
+        socket.is_some_and(|socket| socket.state == TcpState::Listen)
     }
 
     pub fn established(&self, socket: usize) -> bool {
@@ -923,7 +952,7 @@ pub fn self_test() {
     let mut drain = [0u8; 128];
     while drained < TCP_RECV_WINDOW as usize {
         let read = stack
-            .recv(socket, &mut drain)
+            .recv(socket, &mut drain, false)
             .expect("tcp window drain failed");
         if read == 0 {
             break;
@@ -954,7 +983,7 @@ pub fn self_test() {
         flags: TCP_FLAG_ACK,
         payload: Vec::from(b"xxxxxxnew".as_slice()),
     });
-    if stack.recv(socket, &mut drain) != Ok(3) || &drain[..3] != b"new" {
+    if stack.recv(socket, &mut drain, false) != Ok(3) || &drain[..3] != b"new" {
         panic!("tcp overlapping segment self-test failed");
     }
     let _ = stack.pop_outbound();

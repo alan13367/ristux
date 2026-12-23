@@ -21,7 +21,6 @@ use crate::{
     arch::x86_64::{fpu, idt::TrapFrame},
     fs::{self, File, OpenOptions, Terminal, VfsError},
     memory::{paging::PagingError, uaccess},
-    net::socket,
     sched::{self, Event, Thread},
     security::Credentials,
     signal::Signal,
@@ -45,7 +44,9 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(INIT_PID);
 pub type Pid = u64;
 
 pub const INIT_PID: Pid = 1;
-pub const MAX_FDS: usize = 256;
+/// Most open files of a process, and how many it may have unless it asks for more.
+pub const MAX_FDS: usize = 4096;
+const DEFAULT_FDS: u64 = 1024;
 pub const FD_CLOEXEC: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -98,7 +99,6 @@ pub struct Process {
     rlimit_nofile_cur: u64,
     rlimit_nofile_max: u64,
     files: FileTable,
-    socket_handles: Vec<usize>,
     /// Nothing once it has ended.
     memory: Option<Arc<Memory>>,
     state: ProcessState,
@@ -189,12 +189,6 @@ pub enum ForkError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SocketInstallError {
-    TooManyOpenFiles,
-    OutOfMemory,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MmapError {
     Invalid,
     OutOfMemory,
@@ -225,46 +219,6 @@ impl Process {
     fn fd_limit(&self) -> usize {
         (self.rlimit_nofile_cur as usize).min(MAX_FDS)
     }
-
-    fn add_socket_handle(&mut self, handle: usize) -> Result<(), SocketInstallError> {
-        if self.socket_handles.contains(&handle) {
-            return Ok(());
-        }
-        if self.files.len() + self.socket_handles.len() >= self.fd_limit() {
-            return Err(SocketInstallError::TooManyOpenFiles);
-        }
-        self.socket_handles
-            .try_reserve(1)
-            .map_err(|_| SocketInstallError::OutOfMemory)?;
-        self.socket_handles.push(handle);
-        Ok(())
-    }
-
-    fn remove_socket_handle(&mut self, handle: usize) -> bool {
-        let index = self
-            .socket_handles
-            .iter()
-            .position(|entry| *entry == handle);
-        index
-            .map(|index| self.socket_handles.swap_remove(index))
-            .is_some()
-    }
-}
-
-fn close_sockets(handles: &[usize]) {
-    for handle in handles {
-        let _ = socket::with_sockets(|table| table.close(*handle));
-    }
-}
-
-fn duplicate_sockets(handles: &[usize]) -> Result<(), ForkError> {
-    for (index, handle) in handles.iter().enumerate() {
-        if socket::with_sockets(|table| table.duplicate(*handle)).is_err() {
-            close_sockets(&handles[..index]);
-            return Err(ForkError::OutOfMemory);
-        }
-    }
-    Ok(())
 }
 
 impl ProcessTable {
@@ -508,10 +462,9 @@ pub fn start_init(path: &str) -> Result<(), ExecError> {
         terminal: Some(Terminal::Console),
         credentials: image.credentials,
         umask: 0o022,
-        rlimit_nofile_cur: MAX_FDS as u64,
+        rlimit_nofile_cur: DEFAULT_FDS,
         rlimit_nofile_max: MAX_FDS as u64,
         files,
-        socket_handles: Vec::new(),
         memory: Some(memory),
         state: ProcessState::Alive,
         is_stop_reported: true,
@@ -605,7 +558,6 @@ pub fn fork(frame: &TrapFrame, fs_base: Option<u64>) -> Result<Pid, ForkError> {
             rlimit_nofile_cur: process.rlimit_nofile_cur,
             rlimit_nofile_max: process.rlimit_nofile_max,
             files: process.files.try_clone()?,
-            socket_handles: process.socket_handles.clone(),
             memory: Some(memory),
             state: ProcessState::Alive,
             is_stop_reported: true,
@@ -622,9 +574,7 @@ pub fn fork(frame: &TrapFrame, fs_base: Option<u64>) -> Result<Pid, ForkError> {
     })
     .flatten()
     .ok_or(ForkError::OutOfMemory)?;
-    duplicate_sockets(&child.socket_handles)?;
-    if let Err(child) = with_table(|table| table.add(child)) {
-        close_sockets(&child.socket_handles);
+    if let Err(_child) = with_table(|table| table.add(child)) {
         return Err(ForkError::OutOfMemory);
     }
     sched::start(handle);
@@ -698,19 +648,8 @@ pub fn exec(
             process.files.take_close_on_exec(),
         )
     });
-    close_sockets_for_new_program();
     *frame = start_frame(&start);
     Ok(())
-}
-
-fn close_sockets_for_new_program() {
-    let handles = with_current(|process| process.socket_handles.clone()).unwrap_or_default();
-    for handle in handles {
-        let flags = socket::with_sockets(|table| table.fd_flags(handle));
-        if flags.is_ok_and(|flags| flags & FD_CLOEXEC != 0) {
-            let _ = close_socket(handle);
-        }
-    }
 }
 
 /// Ends all other threads, and makes this one the first. Returns false if this thread
@@ -825,13 +764,9 @@ fn finish_process(pid: Pid) {
             core::mem::take(&mut process.files),
             process.cwd.take(),
             process.memory.take(),
-            core::mem::take(&mut process.socket_handles),
         ))
     });
-    if let Some((files, cwd, memory, sockets)) = resources {
-        drop((files, cwd, memory));
-        close_sockets(&sockets);
-    }
+    drop(resources);
     let forgotten = with_table(|table| table.finish(pid));
     drop(forgotten);
     if pid == INIT_PID {
@@ -900,22 +835,6 @@ pub fn set_pgid(pid: Pid, pgid: Pid) -> Result<(), SetPgidError> {
         table.get_mut(pid).ok_or(SetPgidError::NoSuchProcess)?.pgrp = pgid;
         Ok(())
     })
-}
-
-pub fn install_socket_handle(handle: usize) -> Result<(), SocketInstallError> {
-    with_current(|process| process.add_socket_handle(handle))
-        .unwrap_or(Err(SocketInstallError::OutOfMemory))
-}
-
-pub fn owns_socket_handle(handle: usize) -> bool {
-    with_current_read(|process| process.socket_handles.contains(&handle)).unwrap_or(false)
-}
-
-pub fn close_socket(handle: usize) -> Result<(), ()> {
-    if with_current(|process| process.remove_socket_handle(handle)) != Some(true) {
-        return Err(());
-    }
-    socket::with_sockets(|table| table.close(handle)).map_err(|_| ())
 }
 
 pub struct ProcessStats {

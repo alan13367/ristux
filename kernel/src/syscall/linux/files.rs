@@ -1,10 +1,11 @@
 //! System calls for files, directories, and pipes.
 
-use alloc::string::String;
+use alloc::{string::String, sync::Arc};
 
 use super::*;
 use crate::fs::{
     At, File, LockKind, NewTimes, NodeKind, OpenOptions, SetTimes, Stat, VfsError, VolumeStats,
+    counter::Counter, special::Special,
 };
 use crate::security::Access;
 
@@ -17,14 +18,45 @@ const MAX_COPY: usize = 1024 * 1024;
 const COPY_BUFFER: usize = 64 * 1024;
 const NANOS: i64 = 1_000_000_000;
 
+/// Creates a counter that wakes those who wait for it.
+pub(super) fn eventfd(value: u32, flags: i32) -> Result<u64, i64> {
+    const EFD_SEMAPHORE: i32 = 1;
+    let settings = flags & !EFD_SEMAPHORE;
+    let counter = Counter::new(value, flags & EFD_SEMAPHORE != 0);
+    add_special(Special::Counter(Arc::new(counter)), settings)
+}
+
+/// Adds a file with the flags `O_NONBLOCK` and `O_CLOEXEC`, which the flags of all
+/// calls that create such files are equal to.
+pub(super) fn add_special(special: Special, flags: i32) -> Result<u64, i64> {
+    check_flags(flags, (O_NONBLOCK | O_CLOEXEC) as i32)?;
+    let flags = flags as u32;
+    let status = O_RDWR_ACCESS as u32 | flags & O_NONBLOCK;
+    let file = File::from_special(special, status);
+    process::add_file(file, flags & O_CLOEXEC != 0)
+        .map(|fd| fd as u64)
+        .map_err(errno)
+}
+
 /// A path of a program, together with the directory where it starts.
-struct Target {
+pub(super) struct Target {
     base: Option<File>,
     path: String,
 }
 
 impl Target {
-    fn at(&self) -> At<'_> {
+    /// A path as in a call without a directory.
+    pub(super) fn relative(path: String) -> Self {
+        let is_absolute = path.starts_with('/');
+        let base = if is_absolute {
+            None
+        } else {
+            process::file_context().cwd
+        };
+        Self { base, path }
+    }
+
+    pub(super) fn at(&self) -> At<'_> {
         At {
             base: self.base.as_ref(),
             path: &self.path,
@@ -129,10 +161,10 @@ pub(super) fn read(fd: usize, buf: usize, len: usize) -> Result<u64, i64> {
     }
     let len = len.min(MAX_TRANSFER);
     uaccess::check_write(buf, len)?;
-    if fd >= SOCKET_FD_BASE {
-        return linux_recvfrom(fd, buf, len, 0, 0, 0);
-    }
     let file = file(fd)?;
+    if file.is_socket() {
+        return sockets::read(&file, buf, len);
+    }
     let nonblocking = file.status_flags() & O_NONBLOCK != 0;
     if file.is_console() {
         return waiting::read_console(nonblocking, buf, len);
@@ -161,22 +193,15 @@ pub(super) fn read(fd: usize, buf: usize, len: usize) -> Result<u64, i64> {
 }
 
 fn check_open(fd: usize) -> Result<(), i64> {
-    if fd < SOCKET_FD_BASE {
-        return file(fd).map(|_| ());
-    }
-    let handle = socket_handle(fd)?;
-    crate::net::socket::with_sockets(|table| table.status_flags(handle))
-        .map(|_| ())
-        .map_err(map_socket_error)
+    file(fd).map(|_| ())
 }
 
 pub(super) fn write(fd: usize, buf: usize, len: usize) -> Result<u64, i64> {
     let len = len.min(MAX_TRANSFER);
-    if fd >= SOCKET_FD_BASE {
-        let bytes = uaccess::read_vec(buf, len.min(CHUNK))?;
-        return write_socket(fd, &bytes).map(|written| written as u64);
-    }
     let file = file(fd)?;
+    if file.is_socket() {
+        return sockets::write(&file, &[(buf, len)]);
+    }
     let nonblocking = file.status_flags() & O_NONBLOCK != 0;
     let mut total = 0;
     loop {
@@ -212,14 +237,6 @@ pub(super) fn write(fd: usize, buf: usize, len: usize) -> Result<u64, i64> {
             }
         }
     }
-}
-
-fn write_socket(fd: usize, bytes: &[u8]) -> Result<usize, i64> {
-    if bytes.is_empty() {
-        return check_open(fd).map(|()| 0);
-    }
-    let handle = socket_handle(fd)?;
-    crate::net::socket::with_sockets(|table| table.send(handle, bytes)).map_err(map_socket_error)
 }
 
 pub(super) fn pread(fd: usize, buf: usize, len: usize, offset: i64) -> Result<u64, i64> {
@@ -269,18 +286,11 @@ pub(super) fn writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> Result<u64, i6
     if iovcnt > IOV_MAX {
         return Err(EINVAL);
     }
-    check_open(fd)?;
+    let file = file(fd)?;
     uaccess::check_read(iov_ptr, iovcnt * iovec_size())?;
-    if fd >= SOCKET_FD_BASE {
+    if file.is_socket() {
         // All buffers together are one message.
-        let mut message = Vec::new();
-        for index in 0..iovcnt {
-            let (base, len) = read_iovec(iov_ptr, index)?;
-            let part = uaccess::read_vec(base, len.min(CHUNK - message.len()))?;
-            message.try_reserve(part.len()).map_err(|_| ENOMEM)?;
-            message.extend_from_slice(&part);
-        }
-        return write_socket(fd, &message).map(|written| written as u64);
+        return sockets::write(&file, &read_iovecs(iov_ptr, iovcnt)?);
     }
     let mut total = 0;
     for index in 0..iovcnt {
@@ -306,15 +316,18 @@ pub(super) fn readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> Result<u64, i64
     if iovcnt > IOV_MAX {
         return Err(EINVAL);
     }
-    check_open(fd)?;
+    let file = file(fd)?;
     uaccess::check_read(iov_ptr, iovcnt * iovec_size())?;
+    if file.is_socket() {
+        return sockets::read_parts(&file, &read_iovecs(iov_ptr, iovcnt)?);
+    }
     let mut total = 0;
     for index in 0..iovcnt {
         let (base, len) = read_iovec(iov_ptr, index)?;
         if len == 0 {
             continue;
         }
-        if total > 0 && fd < SOCKET_FD_BASE && !file(fd)?.poll().is_ok_and(|ready| ready.read) {
+        if total > 0 && !file.poll().is_ok_and(|ready| ready.read) {
             // Waiting now would lose what the first buffers got.
             break;
         }
@@ -336,6 +349,19 @@ fn iovec_size() -> usize {
     2 * core::mem::size_of::<usize>()
 }
 
+/// Addresses and lengths of all buffers.
+pub(super) fn read_iovecs(iov_ptr: usize, count: usize) -> Result<Vec<(usize, usize)>, i64> {
+    if count > IOV_MAX {
+        return Err(EINVAL);
+    }
+    let mut parts = Vec::new();
+    parts.try_reserve_exact(count).map_err(|_| ENOMEM)?;
+    for index in 0..count {
+        parts.push(read_iovec(iov_ptr, index)?);
+    }
+    Ok(parts)
+}
+
 fn read_iovec(iov_ptr: usize, index: usize) -> Result<(usize, usize), i64> {
     let ptr = iov_ptr.checked_add(index * iovec_size()).ok_or(EFAULT)?;
     Ok((read_word(ptr)? as usize, read_word(ptr + 8)? as usize))
@@ -347,9 +373,6 @@ pub(super) fn read_word(ptr: usize) -> Result<u64, i64> {
 }
 
 pub(super) fn lseek(fd: usize, offset: i64, whence: u32) -> Result<u64, i64> {
-    if fd >= SOCKET_FD_BASE {
-        return Err(ESPIPE);
-    }
     file(fd)?.seek(offset, whence).map_err(errno)
 }
 
@@ -501,10 +524,6 @@ fn open_options(flags: i32) -> Result<(OpenOptions, bool), i64> {
 }
 
 pub(super) fn close(fd: usize) -> Result<u64, i64> {
-    if fd >= SOCKET_FD_BASE {
-        let handle = raw_socket_handle(fd)?;
-        return process::close_socket(handle).map(|_| 0).map_err(|_| EBADF);
-    }
     done(process::close_file(fd))
 }
 
@@ -557,9 +576,6 @@ pub(super) fn fcntl(fd: usize, cmd: i32, arg: u64) -> Result<u64, i64> {
     const F_SETFL: i32 = 4;
     const F_DUPFD_CLOEXEC: i32 = 1030;
 
-    if fd >= SOCKET_FD_BASE {
-        return linux_socket_fcntl(fd, cmd, arg);
-    }
     let file = file(fd)?;
     match cmd {
         F_DUPFD | F_DUPFD_CLOEXEC => {

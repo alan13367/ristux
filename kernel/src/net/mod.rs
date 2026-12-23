@@ -4,6 +4,7 @@ use core::fmt;
 mod device;
 pub mod socket;
 pub mod tcp;
+pub mod unix;
 
 use crate::sync::spinlock::SpinLock;
 use device::Device;
@@ -98,6 +99,9 @@ struct UdpSocket {
 struct IcmpSocket {
     inbox: Vec<IcmpDatagram>,
 }
+
+/// Datagrams that a socket keeps until its program reads them. More are lost.
+const MAX_INBOX: usize = 256;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UdpDatagram {
@@ -278,18 +282,22 @@ impl NetworkStack {
         self.send_ipv4(dst_ip, IP_PROTO_ICMP, Vec::from(payload))
     }
 
-    fn recv_udp(&mut self, socket: SocketId) -> Option<UdpDatagram> {
+    fn recv_udp(&mut self, socket: SocketId, peek: bool) -> Option<UdpDatagram> {
         let inbox = &mut self.udp_sockets.get_mut(socket.0)?.inbox;
-        if inbox.is_empty() {
+        if peek {
+            inbox.first().cloned()
+        } else if inbox.is_empty() {
             None
         } else {
             Some(inbox.remove(0))
         }
     }
 
-    fn recv_icmp(&mut self, socket: IcmpSocketId) -> Option<IcmpDatagram> {
+    fn recv_icmp(&mut self, socket: IcmpSocketId, peek: bool) -> Option<IcmpDatagram> {
         let inbox = &mut self.icmp_sockets.get_mut(socket.0)?.inbox;
-        if inbox.is_empty() {
+        if peek {
+            inbox.first().cloned()
+        } else if inbox.is_empty() {
             None
         } else {
             Some(inbox.remove(0))
@@ -402,6 +410,9 @@ impl NetworkStack {
             }
             ICMP_ECHO_REPLY => {
                 for socket in &mut self.icmp_sockets {
+                    if socket.inbox.len() >= MAX_INBOX {
+                        continue;
+                    }
                     socket.inbox.push(IcmpDatagram {
                         src: packet.src,
                         payload: packet.payload.clone(),
@@ -424,6 +435,9 @@ impl NetworkStack {
         else {
             return;
         };
+        if socket.inbox.len() >= MAX_INBOX {
+            return;
+        }
         socket.inbox.push(UdpDatagram {
             src: packet.src,
             src_port: datagram.src_port,
@@ -864,11 +878,11 @@ pub(crate) fn udp_socket_send(
     stack.send_udp(socket, dst_ip, dst_port, payload)
 }
 
-pub(crate) fn udp_socket_recv(socket: SocketId) -> Option<UdpDatagram> {
+pub(crate) fn udp_socket_recv(socket: SocketId, peek: bool) -> Option<UdpDatagram> {
     let mut guard = NET_STACK.lock();
     let stack = guard.as_mut()?;
     stack.poll();
-    stack.recv_udp(socket)
+    stack.recv_udp(socket, peek)
 }
 
 pub(crate) fn udp_socket_readable(socket: SocketId) -> bool {
@@ -906,11 +920,11 @@ pub(crate) fn icmp_socket_send(socket: IcmpSocketId, dst_ip: Ipv4Addr, payload: 
     stack.send_icmp(socket, dst_ip, payload)
 }
 
-pub(crate) fn icmp_socket_recv(socket: IcmpSocketId) -> Option<IcmpDatagram> {
+pub(crate) fn icmp_socket_recv(socket: IcmpSocketId, peek: bool) -> Option<IcmpDatagram> {
     let mut guard = NET_STACK.lock();
     let stack = guard.as_mut()?;
     stack.poll();
-    stack.recv_icmp(socket)
+    stack.recv_icmp(socket, peek)
 }
 
 pub(crate) fn icmp_socket_readable(socket: IcmpSocketId) -> bool {
@@ -1383,7 +1397,7 @@ pub(crate) fn run_dhcp_client() -> Option<DhcpReply> {
         {
             break;
         }
-        if let Some(datagram) = udp_socket_recv(socket) {
+        if let Some(datagram) = udp_socket_recv(socket, false) {
             if let Some(mut reply) = parse_dhcp_reply(&datagram.payload, xid) {
                 if reply.message_type == 2 {
                     // DHCPOFFER
@@ -1436,7 +1450,7 @@ pub(crate) fn run_dhcp_client() -> Option<DhcpReply> {
         {
             break;
         }
-        if let Some(datagram) = udp_socket_recv(socket) {
+        if let Some(datagram) = udp_socket_recv(socket, false) {
             if let Some(reply) = parse_dhcp_reply(&datagram.payload, xid) {
                 if reply.message_type == 5 {
                     // DHCPACK
@@ -1591,7 +1605,7 @@ fn self_test() {
     }
 
     let received = stack
-        .recv_udp(socket)
+        .recv_udp(socket, false)
         .expect("UDP socket inbox stayed empty");
     if received.src != peer_ip || received.src_port != 9001 || received.payload != b"udp-reply" {
         panic!("UDP receive self-test failed");
@@ -1602,7 +1616,7 @@ fn self_test() {
         panic!("UDP loopback send failed");
     }
     let loop_datagram = stack
-        .recv_udp(loop_socket)
+        .recv_udp(loop_socket, false)
         .expect("UDP loopback inbox stayed empty");
     if loop_datagram.src != LOOPBACK_IP
         || loop_datagram.src_port != 9100

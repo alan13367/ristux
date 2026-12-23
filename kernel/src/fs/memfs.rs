@@ -48,6 +48,7 @@ enum Content {
     },
     Symlink(String),
     Fifo,
+    Socket,
     Device(DeviceKind),
 }
 
@@ -65,6 +66,7 @@ impl Content {
             Self::Directory { .. } => NodeKind::Directory,
             Self::Symlink(_) => NodeKind::Symlink,
             Self::Fifo => NodeKind::Fifo,
+            Self::Socket => NodeKind::Socket,
             Self::Device(kind) => NodeKind::Device(*kind),
         }
     }
@@ -194,7 +196,7 @@ impl MemFs {
             Content::Boot(bytes) => bytes.len() as u64,
             Content::Symlink(target) => target.len() as u64,
             Content::Device(DeviceKind::Block(device)) => device.len(),
-            Content::Directory { .. } | Content::Fifo | Content::Device(_) => 0,
+            Content::Directory { .. } | Content::Fifo | Content::Socket | Content::Device(_) => 0,
         };
         Ok(NodeInfo {
             ino,
@@ -456,6 +458,7 @@ impl MemFs {
             NewContent::Symlink("") => return Err(VfsError::NotFound),
             NewContent::Symlink(target) => Content::Symlink(String::from(target)),
             NewContent::Fifo => Content::Fifo,
+            NewContent::Socket => Content::Socket,
         };
         let metadata = FileMetadata::new(node.owner, node.group, node.mode & 0o7777);
         self.add(directory, name, metadata, content)

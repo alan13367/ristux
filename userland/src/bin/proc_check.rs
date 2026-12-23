@@ -15,7 +15,13 @@ use core::{
     ptr,
     sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
-use ristux_userland::{installer_support::cstr, sys};
+use ristux_userland::{
+    checks::{
+        Checks, close, duration, exited, micros, millis, pipe, print, sleep, spawn, status_of, wait,
+    },
+    installer_support::cstr,
+    sys,
+};
 
 const EPERM: isize = -1;
 const EINTR: isize = -4;
@@ -64,102 +70,6 @@ const LOCK_EXCLUSIVE: i32 = 2;
 const LOCK_NOW: i32 = 4;
 
 const STACK: usize = 64 * 1024;
-
-struct Checks {
-    is_verbose: bool,
-    passed: usize,
-    failed: usize,
-}
-
-impl Checks {
-    fn that(&mut self, name: &str, ok: bool) {
-        if ok {
-            self.passed += 1;
-            if self.is_verbose {
-                print(&format!("proc_check: ok: {name}\n"));
-            }
-        } else {
-            self.failed += 1;
-            print(&format!("proc_check: FAILED: {name}\n"));
-        }
-    }
-
-    fn is(&mut self, name: &str, found: isize, expected: isize) {
-        self.that(
-            &format!("{name} ({found} instead of {expected})"),
-            found == expected,
-        );
-    }
-
-    /// Checks a time, which may be later than expected by some ticks of the clock.
-    fn takes(&mut self, name: &str, millis: u64, expected: u64) {
-        self.that(
-            &format!("{name} (took {millis} instead of {expected} ms)"),
-            (expected..expected + 60).contains(&millis),
-        );
-    }
-}
-
-fn print(text: &str) {
-    let _ = sys::write(1, text.as_bytes());
-}
-
-fn micros() -> u64 {
-    let mut now = sys::Timespec::default();
-    let _ = sys::clock_gettime(1, &mut now);
-    now.tv_sec as u64 * 1_000_000 + now.tv_nsec as u64 / 1000
-}
-
-fn millis() -> u64 {
-    micros() / 1000
-}
-
-fn duration(millis: u64) -> sys::Timespec {
-    sys::Timespec {
-        tv_sec: (millis / 1000) as i64,
-        tv_nsec: (millis % 1000 * 1_000_000) as i64,
-    }
-}
-
-fn sleep(millis: u64) -> isize {
-    sys::nanosleep(&duration(millis))
-}
-
-/// Runs a function in a new process, which exits with its result.
-fn spawn(f: impl FnOnce() -> i32) -> isize {
-    let pid = sys::fork();
-    if pid == 0 {
-        sys::exit_group(f());
-    }
-    pid
-}
-
-/// Waits for a process, and returns its status or an error.
-fn wait(pid: isize, options: i32) -> (isize, i32) {
-    let mut status = -1;
-    let found = sys::wait4(pid, &mut status, options, 0);
-    (found, status)
-}
-
-fn status_of(f: impl FnOnce() -> i32) -> i32 {
-    wait(spawn(f), 0).1
-}
-
-const fn exited(code: i32) -> i32 {
-    code << 8
-}
-
-fn pipe() -> [i32; 2] {
-    let mut ends = [-1; 2];
-    let _ = sys::pipe(ends.as_mut_ptr());
-    ends
-}
-
-fn close(ends: [i32; 2]) {
-    for end in ends {
-        let _ = sys::close(end);
-    }
-}
 
 fn set_action(signal: u8, handler: usize, mask: u64, restarts: bool) -> isize {
     let flags = if restarts { RESTART } else { 0 };
@@ -1850,11 +1760,7 @@ fn stress(seconds: u64) -> i32 {
 }
 
 fn run_all(is_verbose: bool) -> i32 {
-    let mut checks = Checks {
-        is_verbose,
-        passed: 0,
-        failed: 0,
-    };
+    let mut checks = Checks::new("proc_check", is_verbose);
     for check in [
         check_processes,
         check_signals,
@@ -1871,11 +1777,7 @@ fn run_all(is_verbose: bool) -> i32 {
     ] {
         check(&mut checks);
     }
-    print(&format!(
-        "proc_check: {} passed, {} failed\n",
-        checks.passed, checks.failed
-    ));
-    i32::from(checks.failed > 0)
+    checks.finish()
 }
 
 fn measure() -> i32 {

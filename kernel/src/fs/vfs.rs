@@ -12,9 +12,11 @@ use alloc::{
     boxed::Box,
     format,
     string::{String, ToString},
-    sync::Arc,
+    sync::{Arc, Weak},
     vec::Vec,
 };
+
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::{
     ext2::Ext2Fs,
@@ -26,6 +28,7 @@ use super::{
     pipe::Pipe,
     procfs, pty,
     pty::Pty,
+    special::Special,
 };
 use crate::{
     drivers,
@@ -45,18 +48,46 @@ static VFS: Mutex<Option<Vfs>> = Mutex::new(Rank::FileSystem, None);
 
 /// An open file. Clones share it, with its position, flags, and lock. It closes
 /// when the last one is dropped, so do not drop one inside `with_vfs`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct File(Arc<Handle>);
 
-/// Index in `Vfs::open`.
-#[derive(Debug)]
-struct Handle(usize);
+enum Handle {
+    /// Index in `Vfs::open`.
+    Tree(usize),
+    /// Together with its status flags.
+    Special(Special, AtomicU32),
+}
+
+impl Handle {
+    fn index(&self) -> FsResult<usize> {
+        match self {
+            Self::Tree(index) => Ok(*index),
+            Self::Special(..) => Err(VfsError::Invalid),
+        }
+    }
+}
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        if let Err(err) = with_vfs(|vfs| vfs.close(self.0)) {
+        if let Self::Tree(index) = self
+            && let Err(err) = with_vfs(|vfs| vfs.close(*index))
+        {
             crate::println!("Cannot close a file: {}.", err);
         }
+    }
+}
+
+/// Refers to an open file without keeping it open.
+#[derive(Clone)]
+pub struct WeakFile(Weak<Handle>);
+
+impl WeakFile {
+    pub fn upgrade(&self) -> Option<File> {
+        self.0.upgrade().map(File)
+    }
+
+    pub fn is(&self, file: &File) -> bool {
+        core::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&file.0))
     }
 }
 
@@ -882,14 +913,14 @@ impl Vfs {
 
     fn file(&self, handle: &File) -> FsResult<&OpenFile> {
         self.open
-            .get(handle.0.0)
+            .get(handle.0.index()?)
             .and_then(Option::as_ref)
             .ok_or(VfsError::BadFd)
     }
 
     fn file_mut(&mut self, handle: &File) -> FsResult<&mut OpenFile> {
         self.open
-            .get_mut(handle.0.0)
+            .get_mut(handle.0.index()?)
             .and_then(Option::as_mut)
             .ok_or(VfsError::BadFd)
     }
@@ -1246,8 +1277,6 @@ impl Vfs {
     }
 
     fn stat_open(&self, handle: &File) -> FsResult<Stat> {
-        // What has no filesystem gets a device number of its own.
-        const STREAMS: u64 = 0xff;
         let (ino, kind) = match self.file(handle)?.object {
             Object::Node(node, _) => return self.stat(node),
             Object::Pipe(pipe) => (pipe, NodeKind::Fifo),
@@ -1260,21 +1289,7 @@ impl Vfs {
                 }
             }
         };
-        let now = crate::time::now_nanos();
-        Ok(Stat {
-            device: STREAMS,
-            info: NodeInfo {
-                ino: ino as Ino + 1,
-                kind,
-                metadata: FileMetadata::new(0, 0, 0o600),
-                size: 0,
-                links: 1,
-                sectors: 0,
-                atime: now,
-                mtime: now,
-                ctime: now,
-            },
-        })
+        Ok(stat_stream(ino + 1, kind))
     }
 
     fn poll(&self, handle: &File) -> FsResult<PollReady> {
@@ -1327,9 +1342,10 @@ impl Vfs {
     /// Locks a file for everyone who shares this open file, or unlocks it.
     fn lock(&mut self, handle: &File, wanted: Option<LockKind>) -> FsResult<()> {
         let node = self.open_node(handle)?;
+        let index = handle.0.index()?;
         if let Some(wanted) = wanted {
             let is_taken = self.open.iter().enumerate().any(|(other, file)| {
-                other != handle.0.0
+                other != index
                     && file.as_ref().is_some_and(|file| {
                         matches!(file.object, Object::Node(locked, _) if locked == node)
                             && file.lock.is_some_and(|lock| {
@@ -1437,6 +1453,26 @@ impl OpenFile {
             lock: None,
             entries: None,
         }
+    }
+}
+
+/// What has no filesystem gets a device number of its own.
+fn stat_stream(ino: usize, kind: NodeKind) -> Stat {
+    const STREAMS: u64 = 0xff;
+    let now = crate::time::now_nanos();
+    Stat {
+        device: STREAMS,
+        info: NodeInfo {
+            ino: ino as Ino,
+            kind,
+            metadata: FileMetadata::new(0, 0, 0o600),
+            size: 0,
+            links: 1,
+            sectors: 0,
+            atime: now,
+            mtime: now,
+            ctime: now,
+        },
     }
 }
 
@@ -1729,34 +1765,73 @@ pub fn create_pipe(flags: u32) -> (File, File) {
 }
 
 impl File {
-    /// What to wait for when an operation would block.
-    pub fn event(&self) -> Option<Event> {
-        with_vfs(|vfs| vfs.file(self).ok()?.object.event())
+    fn new(index: usize) -> Self {
+        Self(Arc::new(Handle::Tree(index)))
     }
 
-    fn new(index: usize) -> Self {
-        Self(Arc::new(Handle(index)))
+    pub fn from_special(special: Special, flags: u32) -> Self {
+        Self(Arc::new(Handle::Special(special, AtomicU32::new(flags))))
+    }
+
+    pub fn special(&self) -> Option<&Special> {
+        match &*self.0 {
+            Handle::Tree(_) => None,
+            Handle::Special(special, _) => Some(special),
+        }
+    }
+
+    pub fn downgrade(&self) -> WeakFile {
+        WeakFile(Arc::downgrade(&self.0))
+    }
+
+    /// Adds what to wait for when an operation would block.
+    pub fn add_events(&self, events: &mut Vec<Event>) {
+        match self.special() {
+            Some(special) => special.add_events(events),
+            None => events.extend(with_vfs(|vfs| vfs.file(self).ok()?.object.event())),
+        }
+    }
+
+    pub fn is_socket(&self) -> bool {
+        self.special().is_some_and(Special::is_socket)
     }
 
     pub fn read(&self, output: &mut [u8]) -> FsResult<usize> {
+        if let Some(special) = self.special() {
+            return special.read(output);
+        }
         with_vfs(|vfs| vfs.read(self, None, output))
     }
 
     pub fn read_at(&self, offset: u64, output: &mut [u8]) -> FsResult<usize> {
+        self.check_has_position()?;
         with_vfs(|vfs| vfs.read(self, Some(offset), output))
     }
 
+    /// Only what is in the tree has a position.
+    fn check_has_position(&self) -> FsResult<()> {
+        match self.special() {
+            Some(_) => Err(VfsError::NotSeekable),
+            None => Ok(()),
+        }
+    }
+
     pub fn write(&self, input: &[u8]) -> FsResult<usize> {
+        if let Some(special) = self.special() {
+            return special.write(input);
+        }
         let result = with_vfs(|vfs| vfs.write(self, None, input));
         pty::deliver_signals();
         result
     }
 
     pub fn write_at(&self, offset: u64, input: &[u8]) -> FsResult<usize> {
+        self.check_has_position()?;
         with_vfs(|vfs| vfs.write(self, Some(offset), input))
     }
 
     pub fn seek(&self, offset: i64, whence: u32) -> FsResult<u64> {
+        self.check_has_position()?;
         with_vfs(|vfs| vfs.seek(self, offset, whence))
     }
 
@@ -1785,10 +1860,17 @@ impl File {
     }
 
     pub fn status_flags(&self) -> u32 {
+        if let Handle::Special(_, flags) = &*self.0 {
+            return flags.load(Ordering::Relaxed);
+        }
         with_vfs(|vfs| vfs.file(self).map_or(0, |file| file.flags))
     }
 
     pub fn set_status_flags(&self, flags: u32, append: bool) {
+        if let Handle::Special(_, old) = &*self.0 {
+            old.store(flags, Ordering::Relaxed);
+            return;
+        }
         with_vfs(|vfs| {
             if let Ok(file) = vfs.file_mut(self) {
                 file.flags = flags;
@@ -1798,6 +1880,12 @@ impl File {
     }
 
     pub fn rights(&self) -> FdRights {
+        if self.special().is_some() {
+            return FdRights {
+                read: true,
+                write: true,
+            };
+        }
         with_vfs(|vfs| {
             vfs.file(self).map_or(FdRights::default(), |file| FdRights {
                 read: file.read,
@@ -1807,6 +1895,9 @@ impl File {
     }
 
     pub fn poll(&self) -> FsResult<PollReady> {
+        if let Some(special) = self.special() {
+            return Ok(special.poll());
+        }
         with_vfs(|vfs| vfs.poll(self))
     }
 
@@ -1816,6 +1907,10 @@ impl File {
     }
 
     pub fn stat(&self) -> FsResult<Stat> {
+        if let Some(special) = self.special() {
+            // The address is a number that nothing else has meanwhile.
+            return Ok(stat_stream(Arc::as_ptr(&self.0) as usize, special.kind()));
+        }
         with_vfs(|vfs| vfs.stat_open(self))
     }
 
@@ -1939,6 +2034,16 @@ impl Vfs {
 
 pub fn create_directory(at: At, mode: u16, user: Credentials) -> FsResult<()> {
     with_vfs(|vfs| vfs.create(at, NewContent::Directory, mode, user))
+}
+
+/// Creates the name of a socket.
+pub fn create_socket(at: At, mode: u16, user: Credentials) -> FsResult<()> {
+    with_vfs(|vfs| vfs.create(at, NewContent::Socket, mode, user))
+}
+
+/// Creates the name of a pipe.
+pub fn create_fifo(at: At, mode: u16, user: Credentials) -> FsResult<()> {
+    with_vfs(|vfs| vfs.create(at, NewContent::Fifo, mode, user))
 }
 
 pub fn create_symlink(target: &str, at: At, user: Credentials) -> FsResult<()> {

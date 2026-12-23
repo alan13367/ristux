@@ -9,6 +9,7 @@
 mod files;
 mod scheduling;
 mod signals;
+mod sockets;
 mod waiting;
 
 pub use signals::handle_signals;
@@ -23,7 +24,6 @@ use crate::{
         frame_allocator::FRAME_SIZE,
         uaccess,
     },
-    net::socket::{SocketError, SocketTable, with_sockets},
     process,
     sync::spinlock::SpinLock,
     tty,
@@ -77,6 +77,20 @@ pub const NR_waitid: u64 = 247;
 pub const NR_pselect6: u64 = 270;
 pub const NR_ppoll: u64 = 271;
 pub const NR_getpid: u64 = 39;
+pub const NR_sendmsg: u64 = 46;
+pub const NR_recvmsg: u64 = 47;
+pub const NR_socketpair: u64 = 53;
+pub const NR_epoll_create: u64 = 213;
+pub const NR_epoll_wait: u64 = 232;
+pub const NR_epoll_ctl: u64 = 233;
+pub const NR_epoll_pwait: u64 = 281;
+pub const NR_timerfd_create: u64 = 283;
+pub const NR_eventfd: u64 = 284;
+pub const NR_timerfd_settime: u64 = 286;
+pub const NR_timerfd_gettime: u64 = 287;
+pub const NR_accept4: u64 = 288;
+pub const NR_eventfd2: u64 = 290;
+pub const NR_epoll_create1: u64 = 291;
 pub const NR_socket: u64 = 41;
 pub const NR_connect: u64 = 42;
 pub const NR_accept: u64 = 43;
@@ -235,6 +249,16 @@ const ENOTEMPTY: i64 = -39;
 const ELOOP: i64 = -40;
 const EILSEQ: i64 = -84;
 const ENOTTY: i64 = -25;
+const ENOTSOCK: i64 = -88;
+const EDESTADDRREQ: i64 = -89;
+const EMSGSIZE: i64 = -90;
+const EPROTOTYPE: i64 = -91;
+const ENOPROTOOPT: i64 = -92;
+const EPROTONOSUPPORT: i64 = -93;
+const EOPNOTSUPP: i64 = -95;
+const EAFNOSUPPORT: i64 = -97;
+const ECONNREFUSED: i64 = -111;
+const ETOOMANYREFS: i64 = -109;
 const EADDRINUSE: i64 = -98;
 const EISCONN: i64 = -106;
 const ECONNRESET: i64 = -104;
@@ -257,22 +281,6 @@ const AT_EMPTY_PATH: i32 = 0x1000;
 const ACCESS_R_OK: i32 = 4;
 const ACCESS_W_OK: i32 = 2;
 const ACCESS_X_OK: i32 = 1;
-const SOCKET_FD_BASE: usize = 1000;
-const AF_INET: i32 = 2;
-const SOCK_STREAM: i32 = 1;
-const SOCK_DGRAM: i32 = 2;
-const SOCK_RAW: i32 = 3;
-const SOCK_TYPE_MASK: i32 = 0xf;
-const SOCK_NONBLOCK: i32 = 0o4000;
-const SOCK_CLOEXEC: i32 = 0o2000000;
-const IPPROTO_ICMP: i32 = 1;
-const SOL_SOCKET: i32 = 1;
-const SO_REUSEADDR: i32 = 2;
-const SO_ERROR: i32 = 4;
-const SO_RCVTIMEO: i32 = 20;
-const SO_SNDTIMEO: i32 = 21;
-const IPPROTO_TCP: i32 = 6;
-const TCP_NODELAY: i32 = 1;
 const O_ACCMODE: u32 = 0o3;
 const O_RDONLY_ACCESS: i32 = 0;
 const O_WRONLY_ACCESS: i32 = 1;
@@ -318,8 +326,6 @@ const POLLOUT: i16 = 0x004;
 const POLLERR: i16 = 0x008;
 const POLLHUP: i16 = 0x010;
 const POLLNVAL: i16 = 0x020;
-const MSG_DONTWAIT: i32 = 0x40;
-const SUPPORTED_MSG_FLAGS: i32 = MSG_DONTWAIT;
 const GRND_NONBLOCK: u32 = 0x0001;
 const GRND_RANDOM: u32 = 0x0002;
 const IOV_MAX: usize = 1024;
@@ -387,36 +393,53 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_dup3 => files::dup3(a0 as usize, a1 as usize, a2 as u32),
         NR_nanosleep => waiting::nanosleep(a0 as usize, a1 as usize),
         NR_getpid => Ok(process::current_pid().unwrap_or(0)),
-        NR_socket => linux_socket(a0 as i32, a1 as i32, a2 as i32),
-        NR_connect => linux_connect(a0 as usize, a1 as usize, a2 as usize),
-        NR_accept => linux_accept(a0 as usize, a1 as usize, a2 as usize),
-        NR_sendto => linux_sendto(
+        NR_socket => sockets::socket(a0 as i32, a1 as i32, a2 as i32),
+        NR_socketpair => sockets::socketpair(a0 as i32, a1 as i32, a2 as i32, a3 as usize),
+        NR_connect => sockets::connect(a0 as usize, a1 as usize, a2 as usize),
+        NR_accept => sockets::accept(a0 as usize, a1 as usize, a2 as usize, 0),
+        NR_accept4 => sockets::accept(a0 as usize, a1 as usize, a2 as usize, a3 as i32),
+        NR_sendto => sockets::sendto(
             a0 as usize,
             a1 as usize,
             a2 as usize,
             a3 as i32,
-            a4 as usize,
-            a5 as usize,
+            (a4 as usize, a5 as usize),
         ),
-        NR_recvfrom => linux_recvfrom(
+        NR_recvfrom => sockets::recvfrom(
             a0 as usize,
             a1 as usize,
             a2 as usize,
             a3 as i32,
-            a4 as usize,
-            a5 as usize,
+            (a4 as usize, a5 as usize),
         ),
-        NR_shutdown => linux_shutdown(a0 as usize, a1 as i32),
-        NR_bind => linux_bind(a0 as usize, a1 as usize, a2 as usize),
-        NR_listen => linux_listen(a0 as usize, a1 as i32),
-        NR_getsockname => linux_getsockname(a0 as usize, a1 as usize, a2 as usize),
-        NR_getpeername => linux_getpeername(a0 as usize, a1 as usize, a2 as usize),
+        NR_sendmsg => sockets::sendmsg(a0 as usize, a1 as usize, a2 as i32),
+        NR_recvmsg => sockets::recvmsg(a0 as usize, a1 as usize, a2 as i32),
+        NR_shutdown => sockets::shutdown(a0 as usize, a1 as i32),
+        NR_bind => sockets::bind(a0 as usize, a1 as usize, a2 as usize),
+        NR_listen => sockets::listen(a0 as usize, a1 as i32),
+        NR_getsockname => sockets::getsockname(a0 as usize, a1 as usize, a2 as usize),
+        NR_getpeername => sockets::getpeername(a0 as usize, a1 as usize, a2 as usize),
         NR_setsockopt => {
-            linux_setsockopt(a0 as usize, a1 as i32, a2 as i32, a3 as usize, a4 as usize)
+            sockets::setsockopt(a0 as usize, a1 as i32, a2 as i32, a3 as usize, a4 as usize)
         }
         NR_getsockopt => {
-            linux_getsockopt(a0 as usize, a1 as i32, a2 as i32, a3 as usize, a4 as usize)
+            sockets::getsockopt(a0 as usize, a1 as i32, a2 as i32, a3 as usize, a4 as usize)
         }
+        NR_eventfd => files::eventfd(a0 as u32, 0),
+        NR_eventfd2 => files::eventfd(a0 as u32, a1 as i32),
+        NR_timerfd_create => waiting::timerfd_create(a0 as i32, a1 as i32),
+        NR_timerfd_settime => {
+            waiting::timerfd_settime(a0 as usize, a1 as i32, a2 as usize, a3 as usize)
+        }
+        NR_timerfd_gettime => waiting::timerfd_gettime(a0 as usize, a1 as usize),
+        NR_epoll_create if a0 as i32 <= 0 => Err(EINVAL),
+        NR_epoll_create => waiting::epoll_create(0),
+        NR_epoll_create1 => waiting::epoll_create(a0 as i32),
+        NR_epoll_ctl => waiting::epoll_ctl(a0 as usize, a1 as i32, a2 as usize, a3 as usize),
+        NR_epoll_wait => waiting::epoll_wait(a0 as usize, a1 as usize, a2 as i32, a3 as i32),
+        NR_epoll_pwait => signals::with_mask(a4 as usize, a5 as usize, || {
+            waiting::epoll_wait(a0 as usize, a1 as usize, a2 as i32, a3 as i32)
+        }),
         NR_getppid => linux_getppid(),
         NR_clone => linux_clone(
             frame,
@@ -623,504 +646,6 @@ fn normalize_fd_flags(flags: u64) -> u32 {
     } else {
         0
     }
-}
-
-fn linux_socket_fcntl(fd: usize, cmd: i32, arg: u64) -> Result<u64, i64> {
-    const F_DUPFD: i32 = 0;
-    const F_GETFD: i32 = 1;
-    const F_SETFD: i32 = 2;
-    const F_GETFL: i32 = 3;
-    const F_SETFL: i32 = 4;
-    const F_DUPFD_CLOEXEC: i32 = 1030;
-
-    let handle = socket_handle(fd)?;
-    if cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC {
-        let minimum_fd = usize::try_from(arg).map_err(|_| EINVAL)?;
-        let minimum_handle = minimum_fd.saturating_sub(SOCKET_FD_BASE);
-        if minimum_handle >= process::MAX_FDS {
-            return Err(EINVAL);
-        }
-        let fd_flags = if cmd == F_DUPFD_CLOEXEC {
-            process::FD_CLOEXEC
-        } else {
-            0
-        };
-        let duplicate =
-            with_sockets(|table| table.duplicate_descriptor(handle, minimum_handle, fd_flags))
-                .map_err(map_socket_error)?;
-        if let Err(error) = process::install_socket_handle(duplicate) {
-            let _ = with_sockets(|table| table.close(duplicate));
-            return Err(map_socket_install_error(error));
-        }
-        return Ok((SOCKET_FD_BASE + duplicate) as u64);
-    }
-    with_sockets(|table| match cmd {
-        F_GETFD => table.fd_flags(handle).map(|flags| flags as u64),
-        F_SETFD => table
-            .set_fd_flags(handle, normalize_fd_flags(arg))
-            .map(|_| 0),
-        F_GETFL => table.status_flags(handle).map(|flags| flags as u64),
-        F_SETFL => {
-            let current = table.status_flags(handle)?;
-            let flags = (current & !SETTABLE_STATUS_FLAGS) | ((arg as u32) & SETTABLE_STATUS_FLAGS);
-            table.set_status_flags(handle, flags).map(|_| 0)
-        }
-        _ => Err(SocketError::Invalid),
-    })
-    .map_err(map_socket_error)
-}
-
-fn linux_socket(domain: i32, kind: i32, _protocol: i32) -> Result<u64, i64> {
-    if domain != AF_INET {
-        return Err(EINVAL);
-    }
-    if kind & !(SOCK_TYPE_MASK | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
-        return Err(EINVAL);
-    }
-    let socket_type = match kind & SOCK_TYPE_MASK {
-        SOCK_STREAM => crate::net::socket::SocketType::Stream,
-        SOCK_DGRAM => crate::net::socket::SocketType::Datagram,
-        SOCK_RAW if _protocol == IPPROTO_ICMP => crate::net::socket::SocketType::RawIcmp,
-        _ => return Err(EINVAL),
-    };
-    let status_flags = if kind & SOCK_NONBLOCK != 0 {
-        O_NONBLOCK
-    } else {
-        0
-    };
-    let fd_flags = if kind & SOCK_CLOEXEC != 0 {
-        process::FD_CLOEXEC
-    } else {
-        0
-    };
-    let handle =
-        with_sockets(|table| table.socket(crate::net::socket::SocketDomain::Inet, socket_type))
-            .ok_or(EINVAL)?;
-    let flag_result = with_sockets(|table| {
-        table.set_status_flags(handle, status_flags)?;
-        table.set_fd_flags(handle, fd_flags)?;
-        Ok(())
-    });
-    if let Err(err) = flag_result {
-        let _ = with_sockets(|table| table.close(handle));
-        return Err(map_socket_error(err));
-    }
-    if let Err(err) = process::install_socket_handle(handle) {
-        let _ = with_sockets(|table| table.close(handle));
-        return Err(map_socket_install_error(err));
-    }
-    Ok((SOCKET_FD_BASE + handle) as u64)
-}
-
-fn map_socket_install_error(err: process::SocketInstallError) -> i64 {
-    match err {
-        process::SocketInstallError::TooManyOpenFiles => EMFILE,
-        process::SocketInstallError::OutOfMemory => ENOMEM,
-    }
-}
-
-fn linux_connect(fd: usize, addr: usize, addrlen: usize) -> Result<u64, i64> {
-    let handle = socket_handle(fd)?;
-    let (ip, port) = read_sockaddr_in(addr, addrlen)?;
-    let nonblocking = with_sockets(|table| {
-        table
-            .status_flags(handle)
-            .map(|flags| flags & O_NONBLOCK != 0)
-    })
-    .map_err(map_socket_error)?;
-    let mut connect =
-        |table: &mut SocketTable| table.connect(handle, crate::net::Ipv4Addr(ip), port);
-    if nonblocking {
-        return match with_sockets(&mut connect) {
-            Err(SocketError::WouldBlock) => Err(EINPROGRESS),
-            result => result.map(|()| 0).map_err(map_socket_error),
-        };
-    }
-    waiting::wait_for_socket(None, connect).map(|()| 0)
-}
-
-fn linux_accept(fd: usize, addr: usize, addrlen_ptr: usize) -> Result<u64, i64> {
-    let handle = socket_handle(fd)?;
-    let nonblocking = with_sockets(|table| {
-        table
-            .status_flags(handle)
-            .map(|flags| flags & O_NONBLOCK != 0)
-    })
-    .map_err(map_socket_error)?;
-    let timeout_ms =
-        with_sockets(|table| table.recv_timeout_ms(handle)).map_err(map_socket_error)?;
-    if addr != 0 {
-        validate_sockaddr_out(addr, addrlen_ptr)?;
-    }
-    let (accepted, peer) = wait_for_socket_unless(nonblocking, timeout_ms, |table| {
-        let accepted = table.accept(handle)?;
-        let peer = table.peer_addr(accepted)?;
-        Ok((accepted, peer))
-    })?;
-    if let Err(err) = process::install_socket_handle(accepted) {
-        let _ = with_sockets(|table| table.close(accepted));
-        return Err(map_socket_install_error(err));
-    }
-    if addr != 0 {
-        let peer = peer.unwrap_or(crate::net::socket::SocketAddress {
-            ip: crate::net::Ipv4Addr([0; 4]),
-            port: 0,
-        });
-        write_sockaddr_in(addr, addrlen_ptr, peer.ip.0, peer.port)?;
-    }
-    Ok((SOCKET_FD_BASE + accepted) as u64)
-}
-
-/// Repeats an operation on a socket until it needs no more waiting, if it may wait.
-fn wait_for_socket_unless<T>(
-    nonblocking: bool,
-    timeout_ms: Option<u64>,
-    mut operation: impl FnMut(&mut SocketTable) -> Result<T, SocketError>,
-) -> Result<T, i64> {
-    if nonblocking {
-        return with_sockets(operation).map_err(map_socket_error);
-    }
-    // Most calls need no wait.
-    match with_sockets(&mut operation) {
-        Err(SocketError::WouldBlock) => waiting::wait_for_socket(timeout_ms, operation),
-        result => result.map_err(map_socket_error),
-    }
-}
-
-/// Most data that one call to a socket passes on.
-const MAX_SOCKET_TRANSFER: usize = 256 * 1024;
-
-fn linux_sendto(
-    fd: usize,
-    buf: usize,
-    len: usize,
-    flags: i32,
-    addr: usize,
-    addrlen: usize,
-) -> Result<u64, i64> {
-    validate_msg_flags(flags)?;
-    let handle = socket_handle(fd)?;
-    let target = if addr != 0 {
-        let (ip, port) = read_sockaddr_in(addr, addrlen)?;
-        Some(crate::net::socket::SocketAddress {
-            ip: crate::net::Ipv4Addr(ip),
-            port,
-        })
-    } else {
-        None
-    };
-    let bytes = uaccess::read_vec(buf, len.min(MAX_SOCKET_TRANSFER))?;
-    with_sockets(|table| table.send_to(handle, target, &bytes))
-        .map(|sent| sent as u64)
-        .map_err(map_socket_error)
-}
-
-fn linux_recvfrom(
-    fd: usize,
-    buf: usize,
-    len: usize,
-    flags: i32,
-    addr: usize,
-    addrlen_ptr: usize,
-) -> Result<u64, i64> {
-    validate_msg_flags(flags)?;
-    let handle = socket_handle(fd)?;
-    uaccess::check_write(buf, len)?;
-    let mut output = uaccess::zeroed(len.min(MAX_SOCKET_TRANSFER))?;
-    let nonblocking = with_sockets(|table| {
-        table
-            .status_flags(handle)
-            .map(|flags| flags & O_NONBLOCK != 0)
-    })
-    .map_err(map_socket_error)?;
-    let nonblocking = nonblocking || flags & MSG_DONTWAIT != 0;
-    let timeout_ms =
-        with_sockets(|table| table.recv_timeout_ms(handle)).map_err(map_socket_error)?;
-    if addr != 0 {
-        validate_sockaddr_out(addr, addrlen_ptr)?;
-    }
-    let received = wait_for_socket_unless(nonblocking, timeout_ms, |table| {
-        table.recv_from(handle, &mut output)
-    })?;
-    uaccess::write_bytes(buf, &output[..received.len.min(output.len())])?;
-    if addr != 0 {
-        let peer = received.peer.unwrap_or(crate::net::socket::SocketAddress {
-            ip: crate::net::Ipv4Addr([0; 4]),
-            port: 0,
-        });
-        write_sockaddr_in(addr, addrlen_ptr, peer.ip.0, peer.port)?;
-    }
-    Ok(received.len as u64)
-}
-
-fn validate_msg_flags(flags: i32) -> Result<(), i64> {
-    if flags & !SUPPORTED_MSG_FLAGS != 0 {
-        return Err(EINVAL);
-    }
-    Ok(())
-}
-
-fn linux_bind(fd: usize, addr: usize, addrlen: usize) -> Result<u64, i64> {
-    let handle = socket_handle(fd)?;
-    let (_ip, port) = read_sockaddr_in(addr, addrlen)?;
-    // Other computers trust these ports to belong to the system.
-    if (1..1024).contains(&port) && process::current_euid() != 0 {
-        return Err(EACCES);
-    }
-    with_sockets(|table| table.bind(handle, port))
-        .map(|_| 0)
-        .map_err(map_socket_error)
-}
-
-fn linux_listen(fd: usize, _backlog: i32) -> Result<u64, i64> {
-    let handle = socket_handle(fd)?;
-    with_sockets(|table| table.listen(handle))
-        .map(|_| 0)
-        .map_err(map_socket_error)
-}
-
-fn linux_getsockname(fd: usize, addr: usize, addrlen_ptr: usize) -> Result<u64, i64> {
-    let handle = socket_handle(fd)?;
-    let local = with_sockets(|table| table.local_addr(handle)).map_err(map_socket_error)?;
-    write_sockaddr_in(addr, addrlen_ptr, local.ip.0, local.port)?;
-    Ok(0)
-}
-
-fn linux_getpeername(fd: usize, addr: usize, addrlen_ptr: usize) -> Result<u64, i64> {
-    let handle = socket_handle(fd)?;
-    let peer = with_sockets(|table| table.peer_addr(handle))
-        .map_err(map_socket_error)?
-        .ok_or(ENOTCONN)?;
-    write_sockaddr_in(addr, addrlen_ptr, peer.ip.0, peer.port)?;
-    Ok(0)
-}
-
-fn linux_shutdown(fd: usize, how: i32) -> Result<u64, i64> {
-    let handle = socket_handle(fd)?;
-    with_sockets(|table| table.shutdown(handle, how))
-        .map(|_| 0)
-        .map_err(map_socket_error)?;
-    Ok(0)
-}
-
-fn linux_setsockopt(
-    fd: usize,
-    level: i32,
-    optname: i32,
-    optval: usize,
-    optlen: usize,
-) -> Result<u64, i64> {
-    let handle = socket_handle(fd)?;
-    match (level, optname) {
-        (SOL_SOCKET, SO_REUSEADDR) => {
-            let enabled = read_sockopt_int(optval, optlen)? != 0;
-            with_sockets(|table| table.set_reuse_addr(handle, enabled))
-                .map_err(map_socket_error)?;
-        }
-        (SOL_SOCKET, SO_RCVTIMEO) => {
-            let timeout = read_sockopt_timeval(optval, optlen)?;
-            with_sockets(|table| table.set_recv_timeout_ms(handle, timeout))
-                .map_err(map_socket_error)?;
-        }
-        (SOL_SOCKET, SO_SNDTIMEO) => {
-            let timeout = read_sockopt_timeval(optval, optlen)?;
-            with_sockets(|table| table.set_send_timeout_ms(handle, timeout))
-                .map_err(map_socket_error)?;
-        }
-        (IPPROTO_TCP, TCP_NODELAY) => {
-            let enabled = read_sockopt_int(optval, optlen)? != 0;
-            with_sockets(|table| table.set_tcp_nodelay(handle, enabled))
-                .map_err(map_socket_error)?;
-        }
-        _ => return Err(EINVAL),
-    }
-    Ok(0)
-}
-
-fn linux_getsockopt(
-    fd: usize,
-    level: i32,
-    optname: i32,
-    optval: usize,
-    optlen_ptr: usize,
-) -> Result<u64, i64> {
-    let handle = socket_handle(fd)?;
-    match (level, optname) {
-        (SOL_SOCKET, SO_REUSEADDR) => {
-            validate_sockopt_out(optval, optlen_ptr, 4)?;
-            let enabled =
-                with_sockets(|table| table.reuse_addr(handle)).map_err(map_socket_error)?;
-            write_sockopt_int(optval, optlen_ptr, enabled as i32)?;
-        }
-        (SOL_SOCKET, SO_ERROR) => {
-            validate_sockopt_out(optval, optlen_ptr, 4)?;
-            let error = with_sockets(|table| table.take_error(handle)).map_err(map_socket_error)?;
-            write_sockopt_int(optval, optlen_ptr, error)?;
-        }
-        (SOL_SOCKET, SO_RCVTIMEO) => {
-            validate_sockopt_out(optval, optlen_ptr, 16)?;
-            let timeout =
-                with_sockets(|table| table.recv_timeout_ms(handle)).map_err(map_socket_error)?;
-            write_sockopt_timeval(optval, optlen_ptr, timeout)?;
-        }
-        (SOL_SOCKET, SO_SNDTIMEO) => {
-            validate_sockopt_out(optval, optlen_ptr, 16)?;
-            let timeout =
-                with_sockets(|table| table.send_timeout_ms(handle)).map_err(map_socket_error)?;
-            write_sockopt_timeval(optval, optlen_ptr, timeout)?;
-        }
-        (IPPROTO_TCP, TCP_NODELAY) => {
-            validate_sockopt_out(optval, optlen_ptr, 4)?;
-            let enabled =
-                with_sockets(|table| table.tcp_nodelay(handle)).map_err(map_socket_error)?;
-            write_sockopt_int(optval, optlen_ptr, enabled as i32)?;
-        }
-        _ => return Err(EINVAL),
-    }
-    Ok(0)
-}
-
-fn read_sockopt_int(ptr: usize, len: usize) -> Result<i32, i64> {
-    if ptr == 0 || len < 4 {
-        return Err(EINVAL);
-    }
-    let bytes = uaccess::read_array::<4>(ptr)?;
-    Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
-
-fn read_sockopt_timeval(ptr: usize, len: usize) -> Result<Option<u64>, i64> {
-    if ptr == 0 || len < 16 {
-        return Err(EINVAL);
-    }
-    let bytes = uaccess::read_array::<16>(ptr)?;
-    let sec = i64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]);
-    let usec = i64::from_le_bytes([
-        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-    ]);
-    if sec < 0 || usec < 0 || usec >= 1_000_000 {
-        return Err(EINVAL);
-    }
-    if sec == 0 && usec == 0 {
-        return Ok(None);
-    }
-    let millis = (sec as u64)
-        .checked_mul(1000)
-        .and_then(|ms| ms.checked_add(((usec as u64) + 999) / 1000))
-        .ok_or(EINVAL)?;
-    Ok(Some(millis))
-}
-
-fn validate_sockopt_out(ptr: usize, len_ptr: usize, required_len: u32) -> Result<(), i64> {
-    let len = read_socklen(len_ptr)?;
-    if ptr == 0 || len < required_len {
-        return Err(EINVAL);
-    }
-    uaccess::check_write(ptr, required_len as usize)?;
-    uaccess::check_write(len_ptr, 4)?;
-    Ok(())
-}
-
-fn write_sockopt_int(ptr: usize, len_ptr: usize, value: i32) -> Result<(), i64> {
-    validate_sockopt_out(ptr, len_ptr, 4)?;
-    uaccess::write_bytes(ptr, &value.to_le_bytes())?;
-    write_socklen(len_ptr, 4)
-}
-
-fn write_sockopt_timeval(ptr: usize, len_ptr: usize, timeout_ms: Option<u64>) -> Result<(), i64> {
-    validate_sockopt_out(ptr, len_ptr, 16)?;
-    let millis = timeout_ms.unwrap_or(0);
-    let sec = (millis / 1000) as i64;
-    let usec = ((millis % 1000) * 1000) as i64;
-    let mut out = [0u8; 16];
-    out[0..8].copy_from_slice(&sec.to_le_bytes());
-    out[8..16].copy_from_slice(&usec.to_le_bytes());
-    uaccess::write_bytes(ptr, &out)?;
-    write_socklen(len_ptr, 16)
-}
-
-fn read_socklen(ptr: usize) -> Result<u32, i64> {
-    if ptr == 0 {
-        return Err(EFAULT);
-    }
-    let bytes = uaccess::read_array::<4>(ptr)?;
-    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
-
-fn write_socklen(ptr: usize, len: u32) -> Result<(), i64> {
-    if ptr == 0 {
-        return Err(EFAULT);
-    }
-    uaccess::write_bytes(ptr, &len.to_le_bytes())?;
-    Ok(())
-}
-
-fn socket_handle(fd: usize) -> Result<usize, i64> {
-    let handle = raw_socket_handle(fd)?;
-    if !process::owns_socket_handle(handle) {
-        return Err(EBADF);
-    }
-    Ok(handle)
-}
-
-fn raw_socket_handle(fd: usize) -> Result<usize, i64> {
-    if fd < SOCKET_FD_BASE {
-        return Err(EBADF);
-    }
-    Ok(fd - SOCKET_FD_BASE)
-}
-
-fn map_socket_error(err: SocketError) -> i64 {
-    match err {
-        SocketError::BadFd => EBADF,
-        SocketError::Invalid => EINVAL,
-        SocketError::RefcountOverflow => EMFILE,
-        SocketError::WouldBlock => EAGAIN,
-        SocketError::AddressInUse => EADDRINUSE,
-        SocketError::AlreadyConnected => EISCONN,
-        SocketError::InProgress => EALREADY,
-        SocketError::ConnectionReset => ECONNRESET,
-        SocketError::TimedOut => ETIMEDOUT,
-    }
-}
-
-fn read_sockaddr_in(ptr: usize, len: usize) -> Result<([u8; 4], u16), i64> {
-    if ptr == 0 || len < 16 {
-        return Err(EINVAL);
-    }
-    let bytes = uaccess::read_array::<16>(ptr)?;
-    let family = u16::from_le_bytes([bytes[0], bytes[1]]) as i32;
-    if family != AF_INET {
-        return Err(EINVAL);
-    }
-    let port = u16::from_be_bytes([bytes[2], bytes[3]]);
-    let ip = [bytes[4], bytes[5], bytes[6], bytes[7]];
-    Ok((ip, port))
-}
-
-fn validate_sockaddr_out(ptr: usize, len_ptr: usize) -> Result<(), i64> {
-    if ptr == 0 || len_ptr == 0 {
-        return Err(EFAULT);
-    }
-    let len = read_socklen(len_ptr)?;
-    if len < 16 {
-        return Err(EINVAL);
-    }
-    uaccess::check_write(ptr, 16)?;
-    uaccess::check_write(len_ptr, 4)?;
-    Ok(())
-}
-
-fn write_sockaddr_in(ptr: usize, len_ptr: usize, ip: [u8; 4], port: u16) -> Result<(), i64> {
-    validate_sockaddr_out(ptr, len_ptr)?;
-    let mut out = [0u8; 16];
-    out[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
-    out[2..4].copy_from_slice(&port.to_be_bytes());
-    out[4..8].copy_from_slice(&ip);
-    uaccess::write_bytes(ptr, &out)?;
-    uaccess::write_bytes(len_ptr, &(16u32).to_le_bytes())?;
-    Ok(())
 }
 
 fn linux_getppid() -> Result<u64, i64> {
@@ -1941,10 +1466,6 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
     const RISTUX_SET_KEYMAP: u64 = 0x5281;
     const KEYMAP_NAME_SIZE: usize = 16;
 
-    if fd >= SOCKET_FD_BASE {
-        return linux_socket_ioctl(fd, request, argp);
-    }
-
     let file = files::file(fd)?;
     let is_pty = file.pty_number().is_some();
     let is_tty = is_pty || file.is_console();
@@ -2113,41 +1634,6 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
                     .map_err(not_a_tty)?;
             }
             Ok(0)
-        }
-        _ => Err(ENOTTY),
-    }
-}
-
-fn linux_socket_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
-    const FIONCLEX: u64 = 0x5450;
-    const FIOCLEX: u64 = 0x5451;
-    const FIONBIO: u64 = 0x5421;
-
-    let handle = socket_handle(fd)?;
-    match request {
-        FIOCLEX => with_sockets(|table| {
-            let flags = table.fd_flags(handle)? | process::FD_CLOEXEC;
-            table.set_fd_flags(handle, flags).map(|_| 0)
-        })
-        .map_err(map_socket_error),
-        FIONCLEX => with_sockets(|table| {
-            let flags = table.fd_flags(handle)? & !process::FD_CLOEXEC;
-            table.set_fd_flags(handle, flags).map(|_| 0)
-        })
-        .map_err(map_socket_error),
-        FIONBIO => {
-            let input = uaccess::read_array::<4>(argp)?;
-            let enabled = i32::from_le_bytes([input[0], input[1], input[2], input[3]]) != 0;
-            with_sockets(|table| {
-                let current = table.status_flags(handle)?;
-                let flags = if enabled {
-                    current | O_NONBLOCK
-                } else {
-                    current & !O_NONBLOCK
-                };
-                table.set_status_flags(handle, flags).map(|_| 0)
-            })
-            .map_err(map_socket_error)
         }
         _ => Err(ENOTTY),
     }

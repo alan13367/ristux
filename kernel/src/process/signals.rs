@@ -124,6 +124,8 @@ impl ThreadEntry {
 
 impl Process {
     fn interrupt_threads(&self) {
+        // Those of a stopped process wait for this, and could be about to sleep.
+        sched::notify(Event::Continue(self.pid));
         for thread in &self.threads {
             let pending = self.pending | thread.pending;
             if thread.deliverable(self.pending) != 0 || pending & thread.awaited != 0 {

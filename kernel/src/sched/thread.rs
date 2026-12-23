@@ -85,6 +85,9 @@ pub struct Thread {
     pub(super) cpu: AtomicUsize,
     /// Whether it is in a run queue or running. Belongs to the lock of the queue.
     pub(super) is_queued: AtomicBool,
+    /// Whether it was taken out of one queue and will be in another at once. Belongs to
+    /// the lock of the new one.
+    pub(super) is_moving: AtomicBool,
     /// While it is not in a queue. The lock comes after that of the queue.
     pub(super) entity: SpinLock<Entity>,
     /// The CPUs that it may use, as bits.
@@ -130,6 +133,7 @@ impl Thread {
             state: AtomicU8::new(RUNNABLE),
             cpu: AtomicUsize::new(0),
             is_queued: AtomicBool::new(false),
+            is_moving: AtomicBool::new(false),
             entity: SpinLock::new(Entity::new(Parameters::DEFAULT)),
             allowed_cpus: AtomicU64::new(u64::MAX),
             runtime: AtomicU64::new(0),

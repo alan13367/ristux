@@ -145,6 +145,7 @@ impl Inode {
             NewContent::Directory => S_IFDIR,
             NewContent::Symlink(_) => S_IFLNK,
             NewContent::Fifo => S_IFIFO,
+            NewContent::Socket => S_IFSOCK,
         };
         Self {
             mode: kind | (node.mode & 0o7777),
@@ -1064,7 +1065,7 @@ impl Ext2Fs {
         content: NewContent,
     ) -> FsResult<()> {
         match content {
-            NewContent::File | NewContent::Fifo => {}
+            NewContent::File | NewContent::Fifo | NewContent::Socket => {}
             NewContent::Directory => {
                 let mut data = buffer(self.block_size)?;
                 let kind = self.entry_kind(inode);

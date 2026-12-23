@@ -1,4 +1,5 @@
-//! Alarms of programs. A thread of the kernel sends their signals.
+//! Alarms of programs. A thread of the kernel sends their signals, and wakes those who
+//! wait for a timer.
 
 use super::{Pid, Process, ProcessState, ProcessTable, with_current, with_table};
 use crate::{
@@ -91,13 +92,18 @@ pub fn start_alarms() {
 
 extern "C" fn watch(_: usize) {
     loop {
-        let next = with_table(|table| {
-            table.send_alarms(uptime_nanos());
+        let changes = sched::changes(Event::Alarm);
+        let now = uptime_nanos();
+        let alarm = with_table(|table| {
+            table.send_alarms(now);
             table.next_alarm()
         });
+        let next = alarm
+            .into_iter()
+            .chain(crate::fs::timer::announce(now))
+            .min();
         let result = sched::wait_for(&[Event::Alarm], next, || {
-            let has_changed = with_table(|table| table.next_alarm()) != next;
-            has_changed.then_some(())
+            (sched::changes(Event::Alarm) != changes).then_some(())
         });
         if result == Err(WaitError::OutOfMemory) {
             sched::yield_now();

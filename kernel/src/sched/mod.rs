@@ -27,8 +27,8 @@ use core::{
 pub use queue::{Parameters, Policy, ROUND_ROBIN_SLICE, SLICE};
 pub use thread::Thread;
 pub use wait::{
-    Event, WaitError, notify, notify_one, notify_some, sleep_until, wait_for, wait_to_be_chosen,
-    wait_without_signals,
+    Event, WaitError, changes, notify, notify_one, notify_some, sleep_until, wait_for,
+    wait_to_be_chosen, wait_without_signals,
 };
 
 use queue::{Entity, RunQueue};
@@ -403,7 +403,10 @@ fn add(cpu: &Cpu, queue: &mut RunQueue, thread: Arc<Thread>) {
     queue.count_time(crate::time::uptime_nanos());
     let entity = *thread.entity.lock();
     let allowed = thread.allowed_cpus.load(Ordering::Relaxed);
-    thread.is_queued.store(true, Ordering::Relaxed);
+    thread.is_moving.store(false, Ordering::Relaxed);
+    // Otherwise two CPUs would use its stack.
+    let was_queued = thread.is_queued.swap(true, Ordering::Relaxed);
+    assert!(!was_queued, "a thread would be in two queues");
     let is_urgent = queue.add(entity, thread);
     cpu.publish(queue);
     // Alone, the thread that runs had no turn that could end.
@@ -425,7 +428,7 @@ fn lock_queue_of(thread: &Thread) -> (&'static Cpu, SpinLockGuard<'static, RunQu
     loop {
         let index = thread.cpu.load(Ordering::Relaxed);
         let queue = CPUS[index].queue.lock();
-        if thread.cpu.load(Ordering::Relaxed) == index {
+        if thread.cpu.load(Ordering::Acquire) == index {
             return (&CPUS[index], queue);
         }
     }
@@ -434,8 +437,12 @@ fn lock_queue_of(thread: &Thread) -> (&'static Cpu, SpinLockGuard<'static, RunQu
 /// Ends the sleep of a thread. Does nothing if it does not sleep.
 pub fn wake(thread: &Arc<Thread>) {
     let (home, mut queue) = lock_queue_of(thread);
-    // A thread that is on its way to sleep is still in the queue, and stays there.
-    if !thread.end_sleep() || thread.is_queued.load(Ordering::Relaxed) {
+    // A thread that is on its way to sleep is still in the queue, and stays there. If
+    // it was interrupted there, it can even be moving to another CPU.
+    if !thread.end_sleep()
+        || thread.is_queued.load(Ordering::Relaxed)
+        || thread.is_moving.load(Ordering::Relaxed)
+    {
         return;
     }
     // Until its old CPU has left its stack, no other one may run it.
@@ -488,8 +495,10 @@ fn pull(from: &Cpu, to: &Cpu, can_take: impl Fn(u64) -> bool) -> bool {
 /// goes.
 fn leave(thread: &Thread, entity: Entity, to: &Cpu) {
     *thread.entity.lock() = entity;
+    thread.is_moving.store(true, Ordering::Relaxed);
     thread.is_queued.store(false, Ordering::Relaxed);
-    thread.cpu.store(to.index(), Ordering::Relaxed);
+    // Whoever sees the new CPU also has to see the rest.
+    thread.cpu.store(to.index(), Ordering::Release);
 }
 
 /// Takes a thread from another CPU if there is one that waits.
