@@ -46,15 +46,13 @@ if [[ "$TOOLCHAIN_ONLY" == "1" && "$TOOLCHAIN_COMMAND" =~ ^tcgs?$ ]]; then
   cp rootfs/testdata/ssh-smoke-id_ed25519 /tmp/ristux-smoke-sshd-host-key
   cp rootfs/testdata/ssh-smoke-id_ed25519.pub /tmp/ristux-smoke-sshd-host-key.pub
   chmod 600 /tmp/ristux-smoke-sshd-host-key
-  git --git-dir="$PWD/build/testdata/cargo-git-dependency" config pack.compression 0
-  git --git-dir="$PWD/build/testdata/cargo-git-dependency" config pack.reuseObjects false
-  git --git-dir="$PWD/build/testdata/cargo-git-dependency" config pack.reuseDeltas false
-  git --git-dir="$PWD/build/testdata/cargo-git-dependency" config pack.window 0
   ln -sfn "$PWD/build/testdata/cargo-git-dependency" /tmp/ristux-ssh-repo
+  # The key accepted here is public in this repository, so listen only on this
+  # computer. QEMU's 10.0.2.2 reaches it.
   "$sshd_bin" -D -e -f /dev/null \
     -h /tmp/ristux-smoke-sshd-host-key \
     -p "$SSHD_PORT" \
-    -o ListenAddress=0.0.0.0 \
+    -o ListenAddress=127.0.0.1 \
     -o "AuthorizedKeysFile=$PWD/rootfs/testdata/ssh-smoke-id_ed25519.pub" \
     -o StrictModes=no \
     -o PasswordAuthentication=no \
@@ -102,6 +100,29 @@ wait_for_serial() {
     ((elapsed += 1))
   done
   echo "smoke_test: timed out waiting for serial pattern: $pattern" >&2
+  return 1
+}
+
+# Waits for the toolchain script, and stops early if it ended without finishing:
+# then the log ends with the shell prompt.
+wait_for_toolchain() {
+  local deadline=$((SECONDS + ${RISTUX_SMOKE_CARGO_WORKSPACE_WAIT:-3600}))
+  local at_prompt=0
+  while (( SECONDS < deadline )); do
+    grep -q 'toolchain-smoke: done' "$SERIAL_LOG" && return 0
+    if [[ "$(tail -c 2 "$SERIAL_LOG")" == '$ ' ]]; then
+      ((at_prompt += 1))
+    else
+      at_prompt=0
+    fi
+    if (( at_prompt >= 5 )); then
+      echo "smoke_test: the toolchain script failed in the guest; end of its output:" >&2
+      grep -av 'keyboard scancode' "$SERIAL_LOG" | tail -20 >&2
+      return 1
+    fi
+    command sleep 1
+  done
+  echo "smoke_test: timed out waiting for the toolchain script" >&2
   return 1
 }
 
@@ -161,7 +182,7 @@ set +e
     send_text "$toolchain_line"
     sleep 1
     printf 'sendkey ret\n'
-    wait_for_serial 'toolchain-smoke: done' "${RISTUX_SMOKE_CARGO_WORKSPACE_WAIT:-3600}"
+    wait_for_toolchain
     printf 'quit\n'
     trap - EXIT
     exit 0
@@ -461,7 +482,7 @@ set +e
   send_text "tc"
   sleep 1
   printf 'sendkey ret\n'
-  wait_for_serial 'toolchain-smoke: done' "${RISTUX_SMOKE_CARGO_WORKSPACE_WAIT:-3600}"
+  wait_for_toolchain
   printf 'quit\n'
   trap - EXIT
 ) | "$QEMU_BIN" "${QEMU_ARGS[@]}" -display none -no-reboot \
@@ -495,6 +516,8 @@ fi
 set +e
 (
   set -e
+  # In this subshell, wait for output of the second boot.
+  SERIAL_LOG="$REBOOT_SERIAL_LOG"
   trap 'printf "quit\\n"' EXIT
   wait_for_serial 'login: ' "${RISTUX_SMOKE_BOOT_WAIT:-180}"
   sleep 2
@@ -618,7 +641,7 @@ grep -Eq 'Creating binary .*`cargo-smoke` package' "$SERIAL_LOG"
 grep -q '^edition = "2024"$' "$SERIAL_LOG"
 grep -q "^/usr/lib/rustlib/x86_64-unknown-ristux/lib/libristux_panic.rlib$" "$SERIAL_LOG"
 grep -q "Compiling cargo-smoke v0.1.0" "$SERIAL_LOG"
-grep -q "Finished debug profile" "$SERIAL_LOG"
+grep -q "Finished \`dev\` profile" "$SERIAL_LOG"
 grep -q 'Running `target/debug/cargo-smoke`' "$SERIAL_LOG"
 grep -q "^cargo-smoke-ok$" "$SERIAL_LOG"
 grep -q "^ssh-client-ok$" "$SERIAL_LOG"

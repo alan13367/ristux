@@ -1,9 +1,6 @@
 use std::{io, io::BufRead};
 
-#[cfg(not(target_os = "ristux"))]
 use flate2::{Decompress, FlushDecompress, Status};
-#[cfg(target_os = "ristux")]
-use crate::zlib::{Decompress, FlushDecompress, Status};
 
 pub fn read(rd: &mut impl BufRead, state: &mut Decompress, mut dst: &mut [u8]) -> io::Result<usize> {
     let mut total_written = 0;

@@ -1,5 +1,8 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
-use core::{cmp, ptr, slice};
+use core::{
+    cmp, ptr, slice,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use crate::{
     arch::x86_64::fpu,
@@ -16,6 +19,8 @@ use crate::{
 };
 
 static PROCESS_TABLE: SpinLock<Option<ProcessTable>> = SpinLock::new(None);
+/// Set when I/O waiters must be woken but the process table was in use.
+static IO_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static CURRENT_PID: SpinLock<Option<Pid>> = SpinLock::new(None);
 
 pub type Pid = u64;
@@ -1333,6 +1338,26 @@ impl Process {
 }
 
 impl ProcessTable {
+    /// Makes one process that waits for I/O ready to run. With a time, only one
+    /// whose deadline has passed.
+    fn take_io_waiter(&mut self, now_ms: Option<u64>) -> Option<Pid> {
+        for process in &mut self.processes {
+            let should_wake = match (process.state, now_ms) {
+                (ProcessState::Blocked(BlockReason::WaitIo), None)
+                | (ProcessState::Blocked(BlockReason::WaitIoUntil(_)), None) => true,
+                (ProcessState::Blocked(BlockReason::WaitIoUntil(deadline_ms)), Some(now_ms)) => {
+                    now_ms >= deadline_ms
+                }
+                _ => false,
+            };
+            if should_wake {
+                process.state = ProcessState::Ready;
+                return Some(process.pid);
+            }
+        }
+        None
+    }
+
     fn new() -> Self {
         Self {
             processes: Vec::new(),
@@ -1522,6 +1547,10 @@ impl ProcessTable {
     }
 
     fn exit_group(&mut self, pid: Pid, status: i32) -> WakeList {
+        self.exit_group_with_reason(pid, ExitReason::Exited(status))
+    }
+
+    fn exit_group_with_reason(&mut self, pid: Pid, reason: ExitReason) -> WakeList {
         let mut wake = WakeList::new();
         let Some(address_space) = self
             .get(pid)
@@ -1555,7 +1584,7 @@ impl ProcessTable {
             members.push(current);
         }
         for member in members {
-            wake.extend(self.exit(member, status));
+            wake.extend(self.exit_with_reason(member, reason));
         }
         for member in internal_members {
             if self
@@ -1568,8 +1597,9 @@ impl ProcessTable {
         wake
     }
 
+    /// A fatal signal ends the whole program, not only the thread that got it.
     fn exit_signaled(&mut self, pid: Pid, signal: u8) -> WakeList {
-        self.exit_with_reason(pid, ExitReason::Signaled(signal))
+        self.exit_group_with_reason(pid, ExitReason::Signaled(signal))
     }
 
     fn exit_with_reason(&mut self, pid: Pid, reason: ExitReason) -> WakeList {
@@ -1688,12 +1718,20 @@ impl ProcessTable {
 
     /// Wakes threads of `parent`'s group blocked waiting for `child`; any of
     /// them may reap it (see `may_wait`).
-    fn wake_thread_group_waiters_for_child(&mut self, parent: Pid, child: Pid, wake: &mut WakeList) {
+    fn wake_thread_group_waiters_for_child(
+        &mut self,
+        parent: Pid,
+        child: Pid,
+        wake: &mut WakeList,
+    ) {
         let leader = self.thread_group_leader(parent);
         let mut waiters = Vec::new();
         for process in &self.processes {
             if process.pid != parent
-                && matches!(process.state, ProcessState::Blocked(BlockReason::WaitChild(_)))
+                && matches!(
+                    process.state,
+                    ProcessState::Blocked(BlockReason::WaitChild(_))
+                )
                 && self.thread_group_leader(process.pid) == leader
                 && waiters.try_reserve_exact(1).is_ok()
             {
@@ -3626,9 +3664,29 @@ pub fn handle_page_fault(fault_addr: usize, error_code: u64) -> bool {
     .unwrap_or(false)
 }
 
+/// Wakes every process that waits for I/O.
+///
+/// This may be called while the process table is locked: closing the sockets of
+/// a process that exits can deliver network data. The wake-up then happens when
+/// the table is released, or at the next timer tick.
 pub fn wake_io_waiters() {
-    while let Some(pid) = wake_next_io_waiter(None) {
-        crate::sched::wake_blocked(pid);
+    IO_WAKE_PENDING.store(true, Ordering::Release);
+    wake_pending_io_waiters();
+}
+
+fn wake_pending_io_waiters() {
+    while IO_WAKE_PENDING.swap(false, Ordering::AcqRel) {
+        let Some(mut guard) = PROCESS_TABLE.try_lock() else {
+            IO_WAKE_PENDING.store(true, Ordering::Release);
+            return;
+        };
+        let woken = guard.as_mut().and_then(|table| table.take_io_waiter(None));
+        drop(guard);
+        if let Some(pid) = woken {
+            // There may be more.
+            IO_WAKE_PENDING.store(true, Ordering::Release);
+            crate::sched::wake_blocked(pid);
+        }
     }
 }
 
@@ -3667,29 +3725,17 @@ fn wake_next_timed_waiter(key: u64) -> Option<Pid> {
 }
 
 pub fn wake_expired_io_waiters(now_ms: u64) {
-    while let Some(pid) = wake_next_io_waiter(Some(now_ms)) {
+    wake_pending_io_waiters();
+    loop {
+        let expired = PROCESS_TABLE
+            .lock()
+            .as_mut()
+            .and_then(|table| table.take_io_waiter(Some(now_ms)));
+        let Some(pid) = expired else {
+            return;
+        };
         crate::sched::wake_blocked(pid);
     }
-}
-
-fn wake_next_io_waiter(now_ms: Option<u64>) -> Option<Pid> {
-    let mut guard = PROCESS_TABLE.lock();
-    let table = guard.as_mut()?;
-    for process in &mut table.processes {
-        let should_wake = match (process.state, now_ms) {
-            (ProcessState::Blocked(BlockReason::WaitIo), None)
-            | (ProcessState::Blocked(BlockReason::WaitIoUntil(_)), None) => true,
-            (ProcessState::Blocked(BlockReason::WaitIoUntil(deadline_ms)), Some(now_ms)) => {
-                now_ms >= deadline_ms
-            }
-            _ => false,
-        };
-        if should_wake {
-            process.state = ProcessState::Ready;
-            return Some(process.pid);
-        }
-    }
-    None
 }
 
 pub fn wake_io_waiters_for(pid: Pid) {
@@ -3908,6 +3954,12 @@ fn map_elf_segment(
 }
 
 fn self_test() {
+    // Must not wait for the table that this very code has locked.
+    with_table(|_| wake_io_waiters());
+    if IO_WAKE_PENDING.load(Ordering::Acquire) {
+        panic!("process I/O wake-up self-test failed");
+    }
+
     let parent = 1;
     if fs::read_file("/bin/echo").is_some() {
         let child = fork(parent).expect("fork self-test failed");
@@ -3921,6 +3973,17 @@ fn self_test() {
         }
     } else {
         crate::println!("Process exec self-test deferred until mounted root is available.");
+    }
+
+    let child = fork(parent).expect("thread signal self-test fork failed");
+    let thread = clone_thread(child, 0, 0, 0, 0, 0).expect("thread signal self-test clone failed");
+    exit_signaled(thread, crate::signal::Signal::Pipe.number());
+    if get_parent(thread).is_some() {
+        panic!("thread signal self-test left the thread behind");
+    }
+    let expected = ExitReason::Signaled(crate::signal::Signal::Pipe.number()).legacy_status();
+    if wait(parent, child) != Some(expected) {
+        panic!("thread signal self-test did not end the whole program");
     }
 
     let child = fork(parent).expect("reparent self-test child fork failed");
@@ -3954,8 +4017,10 @@ fn assert_thread_group_join_semantics(init: Pid) {
     // POSIX threads belong to the process: a thread outlives the thread that
     // created it, and any thread of the group may join it.
     let leader = fork(init).expect("thread group self-test leader fork failed");
-    let creator = clone_thread(leader, 0, 0, 0, 0, 0).expect("thread group self-test creator failed");
-    let worker = clone_thread(creator, 0, 0, 0, 0, 0).expect("thread group self-test worker failed");
+    let creator =
+        clone_thread(leader, 0, 0, 0, 0, 0).expect("thread group self-test creator failed");
+    let worker =
+        clone_thread(creator, 0, 0, 0, 0, 0).expect("thread group self-test worker failed");
     if get_parent(worker) != Some(leader) {
         panic!("thread group self-test did not parent a nested thread to its leader");
     }
@@ -3963,8 +4028,11 @@ fn assert_thread_group_join_semantics(init: Pid) {
     if wait(leader, creator) != Some(0) {
         panic!("thread group self-test leader could not reap its thread");
     }
-    if with_table(|table| table.get(worker).map(|p| matches!(p.state, ProcessState::Zombie(_))))
-        != Some(false)
+    if with_table(|table| {
+        table
+            .get(worker)
+            .map(|p| matches!(p.state, ProcessState::Zombie(_)))
+    }) != Some(false)
     {
         panic!("thread group self-test killed a thread when its creator exited");
     }
@@ -3988,7 +4056,10 @@ pub fn with_table<T>(f: impl FnOnce(&mut ProcessTable) -> T) -> T {
     let table = guard
         .as_mut()
         .expect("process table used before initialization");
-    f(table)
+    let result = f(table);
+    drop(guard);
+    wake_pending_io_waiters();
+    result
 }
 
 #[derive(Clone, Copy)]
@@ -4289,10 +4360,9 @@ pub fn peek_wait_any(
             }
         }
 
-        let zombie = table
-            .processes
-            .iter()
-            .find(|p| selector.matches(table, parent, p) && matches!(p.state, ProcessState::Zombie(_)));
+        let zombie = table.processes.iter().find(|p| {
+            selector.matches(table, parent, p) && matches!(p.state, ProcessState::Zombie(_))
+        });
         if let Some(process) = zombie {
             let status = match process.state {
                 ProcessState::Zombie(reason) => match reason {

@@ -188,11 +188,24 @@ replace(
     std / "sys/pal/unix/mod.rs",
     '#[cfg(not(target_os = "espidf"))]\n',
     """#[cfg(target_os = "ristux")]
-pub unsafe fn init(argc: isize, argv: *const *const u8, _sigpipe: u8) {
+pub unsafe fn init(argc: isize, argv: *const *const u8, sigpipe: u8) {
     unsafe extern "C" {
         static mut environ: *const *const libc::c_char;
     }
+    // As on other Unix systems, writing to a closed pipe is an error, not the
+    // end of the program. The values are those of `reset_sigpipe` below.
+    let handler = match sigpipe {
+        1 => None,
+        3 => Some(libc::SIG_DFL),
+        _ => Some(libc::SIG_IGN),
+    };
+    if sigpipe != 0 {
+        ON_BROKEN_PIPE_USED.store(true, crate::sync::atomic::Ordering::Relaxed);
+    }
     unsafe {
+        if let Some(handler) = handler {
+            rtassert!(signal(libc::SIGPIPE, handler) != libc::SIG_ERR);
+        }
         environ = argv.add(argc as usize + 1) as *const *const libc::c_char;
         crate::sys::args::init(argc, argv);
     }

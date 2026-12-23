@@ -137,7 +137,7 @@ The current Linux-like syscall surface is:
 | 59 | `execve` | Replaces image, preserves descriptors, and supports `#!` interpreter scripts. |
 | 60 | `exit` | Terminates the current process. |
 | 61 | `wait4` | Waits for a child; status encodes exit status in bits 8..15 and stopped children as `WIFSTOPPED` when `WUNTRACED` is set. |
-| 62 | `kill` | Sends process signals, including `SIGCONT` to resume stopped jobs. |
+| 62 | `kill` | Sends process signals, including `SIGCONT` to resume stopped jobs. A signal whose default action is to terminate ends all threads of the program. |
 | 63 | `uname` | Writes Linux-compatible fixed-width system identity fields. |
 | 72 | `fcntl` | `F_GETFL`, `F_SETFL`, `F_GETFD`, and `F_SETFD`. |
 | 73 | `flock` | Always succeeds and does not lock anything. |

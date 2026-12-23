@@ -33,8 +33,7 @@ fn run_installer() -> bool {
     }
     let mut status: i32 = 0;
     let _ = sys::wait4(pid, &mut status as *mut i32, 0, 0);
-    let exit_code = (status >> 8) & 0xff;
-    if exit_code == 0 {
+    if sys::exit_code(status) == 0 {
         let _ = sys::write(1, b"init: installer completed; spawning /bin/login\n");
         true
     } else {

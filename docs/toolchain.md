@@ -83,8 +83,7 @@ rest is Phase 5.
    `eventfd2`, `timerfd`, `accept4`, `sendmsg`, `recvmsg`, `socketpair`, and
    `sigaltstack`.
 7. **No HTTPS.** Cargo cannot reach crates.io. This needs TLS in Rust and an
-   HTTP backend behind the curl stub. Git packs must also be uncompressed,
-   because the inflate overlay only reads stored blocks.
+   HTTP backend behind the curl stub.
 8. **Builds use one CPU** until user programs can run on all of them.
 
 ## Bumping Rust

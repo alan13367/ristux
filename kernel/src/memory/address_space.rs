@@ -1,5 +1,5 @@
 use alloc::vec::Vec;
-use core::ptr;
+use core::{ops::Range, ptr};
 
 use super::{
     frame_allocator::{self, FRAME_SIZE, Frame},
@@ -11,8 +11,8 @@ unsafe impl Send for AddressSpace {}
 pub struct AddressSpace {
     p4_frame: Frame,
     pub p4: *mut PageTable,
-    pub user_mappings: Vec<(usize, Frame)>,
-    user_protections: Vec<(usize, UserProtection)>,
+    /// Mapped pages, sorted by address.
+    pages: Vec<UserPage>,
     lazy_mappings: Vec<LazyMapping>,
     pub heap_break: usize,
     pub stack_bottom: usize,
@@ -24,6 +24,13 @@ pub const USER_MMAP_START: usize = 0x5000_0000;
 pub const USER_MMAP_END: usize = 0x7000_0000;
 const USER_MAPPING_START: usize = 0x4000_0000;
 const USER_MAPPING_END: usize = paging::USER_STACK_TOP;
+
+#[derive(Clone, Copy)]
+struct UserPage {
+    virt: usize,
+    frame: Frame,
+    protection: UserProtection,
+}
 
 #[derive(Clone, Copy)]
 struct LazyMapping {
@@ -95,8 +102,7 @@ impl AddressSpace {
         Ok(Self {
             p4_frame,
             p4: paging::phys_to_virt(p4_frame.start) as *mut PageTable,
-            user_mappings: Vec::new(),
-            user_protections: Vec::new(),
+            pages: Vec::new(),
             lazy_mappings: Vec::new(),
             heap_break: paging::USER_HEAP_START,
             stack_bottom: paging::USER_STACK_GUARD,
@@ -128,12 +134,30 @@ impl AddressSpace {
     }
 
     fn reserve_user_mapping_entries(&mut self, additional: usize) -> Result<(), PagingError> {
-        self.user_mappings
-            .try_reserve_exact(additional)
-            .map_err(|_| PagingError::OutOfFrames)?;
-        self.user_protections
-            .try_reserve_exact(additional)
+        // Not `try_reserve_exact`: growing by one page at a time would copy the
+        // whole list for every page.
+        self.pages
+            .try_reserve(additional)
             .map_err(|_| PagingError::OutOfFrames)
+    }
+
+    fn find_page(&self, virt: usize) -> Option<usize> {
+        self.pages
+            .binary_search_by_key(&virt, |page| page.virt)
+            .ok()
+    }
+
+    /// Indexes of the mapped pages in `start..end`.
+    fn page_range(&self, start: usize, end: usize) -> Range<usize> {
+        let first = self.pages.partition_point(|page| page.virt < start);
+        let count = self.pages[first..].partition_point(|page| page.virt < end);
+        first..first + count
+    }
+
+    /// Records a page that is not in the list. The caller reserved the space.
+    fn record_page(&mut self, page: UserPage) {
+        let index = self.pages.partition_point(|other| other.virt < page.virt);
+        self.pages.insert(index, page);
     }
 
     pub unsafe fn map_owned_user_page(
@@ -145,8 +169,11 @@ impl AddressSpace {
         validate_user_mapping_page(virt)?;
         self.reserve_user_mapping_entries(1)?;
         unsafe { self.map_user_page(virt, frame.start, protection.page_flags())? };
-        self.user_mappings.push((virt, frame));
-        self.user_protections.push((virt, protection));
+        self.record_page(UserPage {
+            virt,
+            frame,
+            protection,
+        });
         Ok(())
     }
 
@@ -177,41 +204,44 @@ impl AddressSpace {
                 return Err(err);
             }
         }
-        self.user_mappings.push((virt, frame));
-        self.user_protections.push((virt, protection));
+        self.record_page(UserPage {
+            virt,
+            frame,
+            protection,
+        });
         Ok(())
     }
 
     pub fn unmap_user_page(&mut self, virt: usize) -> Result<(), PagingError> {
         let phys = unsafe { paging::unmap_page_at(self.p4, virt)? };
-        if let Some(index) = self.user_protections.iter().position(|(v, _)| *v == virt) {
-            self.user_protections.swap_remove(index);
-        }
         // The PTE is gone and the local TLB has been flushed. Wait for remote
         // CPUs to drop stale user translations before releasing the final
         // frame reference so the frame cannot be reused under an old TLB entry.
         crate::smp::send_tlb_shootdown();
-        if let Some(index) = self.user_mappings.iter().position(|(v, _)| *v == virt) {
-            let (_, frame) = self.user_mappings.remove(index);
-            if frame.start != phys {
-                panic!("address space unmap frame mismatch");
-            }
-            if super::refcount::decrement(frame.start) == 0 {
-                frame_allocator::free_frame(frame);
-            }
-        } else {
-            if super::refcount::decrement(phys) == 0 {
-                frame_allocator::free_frame(Frame { start: phys });
-            }
+        let frame = match self.find_page(virt) {
+            Some(index) => self.pages.remove(index).frame,
+            None => Frame { start: phys },
+        };
+        if frame.start != phys {
+            panic!("address space unmap frame mismatch");
         }
+        release_frame(frame);
         Ok(())
     }
 
     pub fn clear_user_pages(&mut self) {
-        while let Some((virt, _)) = self.user_mappings.first().copied() {
-            let _ = self.unmap_user_page(virt);
+        let pages = core::mem::take(&mut self.pages);
+        for page in &pages {
+            match unsafe { paging::unmap_page_at(self.p4, page.virt) } {
+                Ok(phys) if phys == page.frame.start => {}
+                _ => panic!("address space unmap frame mismatch"),
+            }
         }
-        self.user_protections.clear();
+        // One shootdown for all pages, before any frame can be reused.
+        crate::smp::send_tlb_shootdown();
+        for page in pages {
+            release_frame(page.frame);
+        }
         self.lazy_mappings.clear();
         self.heap_break = paging::USER_HEAP_START;
         self.stack_bottom = paging::USER_STACK_GUARD;
@@ -228,7 +258,7 @@ impl AddressSpace {
     }
 
     pub fn mapping_count(&self) -> usize {
-        self.user_mappings.len()
+        self.pages.len()
     }
 
     pub fn allows_user(&self, addr: usize, len: usize, access: UserAccess) -> bool {
@@ -259,12 +289,9 @@ impl AddressSpace {
         let mut page = paging::align_down(addr, FRAME_SIZE);
         let end_page = paging::checked_align_up(end, FRAME_SIZE).ok_or(PagingError::NotMapped)?;
         let page_count = (end_page - page) / FRAME_SIZE;
-        let writable_pages = self
-            .user_protections
+        let writable_pages = self.pages[self.page_range(page, end_page)]
             .iter()
-            .filter(|(virt, protection)| {
-                *virt >= page && *virt < end_page && *protection == UserProtection::ReadWrite
-            })
+            .filter(|page| page.protection == UserProtection::ReadWrite)
             .count();
         if writable_pages != page_count {
             return Err(PagingError::NotMapped);
@@ -287,7 +314,7 @@ impl AddressSpace {
 
     pub fn clone_full_copy(&self) -> Result<Self, PagingError> {
         let mut clone = Self::new_kernel_clone()?;
-        if let Err(err) = clone.reserve_user_mapping_entries(self.user_mappings.len()) {
+        if let Err(err) = clone.reserve_user_mapping_entries(self.pages.len()) {
             clone.destroy();
             return Err(err);
         }
@@ -301,23 +328,14 @@ impl AddressSpace {
         }
         let mut parent_cow_pages = Vec::new();
         if parent_cow_pages
-            .try_reserve_exact(self.user_mappings.len())
+            .try_reserve_exact(self.pages.len())
             .is_err()
         {
             clone.destroy();
             return Err(PagingError::OutOfFrames);
         }
-        for &(virt, frame) in &self.user_mappings {
-            let protection = match self.protection_for_page(virt) {
-                Some(protection) => protection,
-                None => {
-                    return self.abort_clone_with_rollback(
-                        clone,
-                        &parent_cow_pages,
-                        PagingError::NotMapped,
-                    );
-                }
-            };
+        for &page in &self.pages {
+            let UserPage { virt, frame, .. } = page;
             unsafe {
                 let Some(pte) = paging::get_pte_mut(self.p4, virt) else {
                     return self.abort_clone_with_rollback(
@@ -345,15 +363,18 @@ impl AddressSpace {
                     let _ = super::refcount::decrement(frame.start);
                     return self.abort_clone_with_rollback(clone, &parent_cow_pages, err);
                 }
-                clone.user_mappings.push((virt, frame));
-                clone.user_protections.push((virt, protection));
+                clone.pages.push(page);
                 if clone_flags != flags {
                     *pte = (*pte & paging::ADDR_MASK) | clone_flags;
                     parent_cow_pages.push((virt, flags));
                     paging::flush(virt);
-                    crate::smp::send_tlb_shootdown();
                 }
             }
+        }
+        // The child cannot run before this function returns, so one shootdown
+        // for all pages is enough.
+        if !parent_cow_pages.is_empty() {
+            crate::smp::send_tlb_shootdown();
         }
         clone.heap_break = self.heap_break;
         clone.stack_bottom = self.stack_bottom;
@@ -509,8 +530,11 @@ impl AddressSpace {
                 }
                 return Err(err);
             }
-            self.user_mappings.push((page, frame));
-            self.user_protections.push((page, protection));
+            self.record_page(UserPage {
+                virt: page,
+                frame,
+                protection,
+            });
             mapped.push(page);
         }
         self.mmap_next = end.min(USER_MMAP_END);
@@ -529,12 +553,10 @@ impl AddressSpace {
         }
 
         let mut unmapped_any = false;
-        for (virt, frame) in self.user_mappings.iter().copied() {
-            if virt < start || virt >= end {
-                continue;
-            }
-            let phys = unsafe { paging::unmap_page_at(self.p4, virt)? };
-            if frame.start != phys {
+        let removed = self.page_range(start, end);
+        for page in &self.pages[removed.clone()] {
+            let phys = unsafe { paging::unmap_page_at(self.p4, page.virt)? };
+            if page.frame.start != phys {
                 panic!("address space unmap frame mismatch");
             }
             unmapped_any = true;
@@ -559,27 +581,8 @@ impl AddressSpace {
 
         self.remove_lazy_range(start, end)?;
 
-        let mut index = 0;
-        while index < self.user_mappings.len() {
-            let (virt, frame) = self.user_mappings[index];
-            if virt >= start && virt < end {
-                self.user_mappings.swap_remove(index);
-                if super::refcount::decrement(frame.start) == 0 {
-                    frame_allocator::free_frame(frame);
-                }
-            } else {
-                index += 1;
-            }
-        }
-
-        index = 0;
-        while index < self.user_protections.len() {
-            let (virt, _) = self.user_protections[index];
-            if virt >= start && virt < end {
-                self.user_protections.swap_remove(index);
-            } else {
-                index += 1;
-            }
+        for page in self.pages.drain(removed) {
+            release_frame(page.frame);
         }
         Ok(())
     }
@@ -611,13 +614,8 @@ impl AddressSpace {
             }
             page += FRAME_SIZE;
         }
-        if protected_pages
-            != self
-                .user_protections
-                .iter()
-                .filter(|(virt, _)| *virt >= start && *virt < end)
-                .count()
-        {
+        let affected = self.page_range(start, end);
+        if protected_pages != affected.len() {
             return Err(PagingError::NotMapped);
         }
         page = start;
@@ -631,10 +629,8 @@ impl AddressSpace {
             }
             page += FRAME_SIZE;
         }
-        for (virt, page_protection) in &mut self.user_protections {
-            if *virt >= start && *virt < end {
-                *page_protection = protection;
-            }
+        for page in &mut self.pages[affected] {
+            page.protection = protection;
         }
         self.protect_lazy_range(start, end, protection)?;
         crate::smp::send_tlb_shootdown();
@@ -768,10 +764,10 @@ impl AddressSpace {
     fn find_free_range(&self, start: usize, end: usize, len: usize) -> Option<usize> {
         let mut candidate = paging::align_up(start, FRAME_SIZE);
         while candidate.checked_add(len)? <= end {
-            if self.range_available(candidate, len) {
-                return Some(candidate);
+            match self.last_conflict_end(candidate, candidate + len) {
+                Some(conflict_end) => candidate = conflict_end,
+                None => return Some(candidate),
             }
-            candidate += FRAME_SIZE;
         }
         None
     }
@@ -783,21 +779,25 @@ impl AddressSpace {
         if start < USER_MMAP_START || end > USER_MMAP_END || start >= end {
             return false;
         }
-        if self.lazy_range_overlaps(start, end) {
-            return false;
-        }
-        let mut page = start;
-        while page < end {
-            if self.is_user_mapped(page) {
-                return false;
-            }
-            page += FRAME_SIZE;
-        }
-        true
+        self.last_conflict_end(start, end).is_none()
+    }
+
+    /// Where the last mapping that overlaps `start..end` ends, if there is one.
+    fn last_conflict_end(&self, start: usize, end: usize) -> Option<usize> {
+        let page_end = self.pages[self.page_range(start, end)]
+            .last()
+            .map(|page| page.virt + FRAME_SIZE);
+        let lazy_end = self
+            .lazy_mappings
+            .iter()
+            .filter(|mapping| start < mapping.end && end > mapping.start)
+            .map(|mapping| mapping.end)
+            .max();
+        page_end.max(lazy_end)
     }
 
     pub fn is_user_mapped(&self, page: usize) -> bool {
-        self.user_mappings.iter().any(|(virt, _)| *virt == page)
+        self.find_page(page).is_some()
     }
 
     unsafe fn protect_user_page(
@@ -874,11 +874,7 @@ impl AddressSpace {
     fn break_cow_page(&mut self, page: usize) -> Result<(), PagingError> {
         let pte = unsafe { paging::get_pte_mut(self.p4, page).ok_or(PagingError::NotMapped)? };
         let old_frame_phys = (*pte & paging::ADDR_MASK) as usize;
-        let mapping_pos = self
-            .user_mappings
-            .iter()
-            .position(|(virt, _)| *virt == page)
-            .ok_or(PagingError::NotMapped)?;
+        let index = self.find_page(page).ok_or(PagingError::NotMapped)?;
         let ref_count = super::refcount::get(old_frame_phys);
         let mut flags = *pte & !paging::ADDR_MASK;
         flags |= paging::WRITABLE_FLAG;
@@ -908,15 +904,13 @@ impl AddressSpace {
         }
         crate::smp::send_tlb_shootdown();
 
-        self.user_mappings[mapping_pos] = (page, new_frame);
+        self.pages[index].frame = new_frame;
         Ok(())
     }
 
     fn protection_for_page(&self, page: usize) -> Option<UserProtection> {
-        self.user_protections
-            .iter()
-            .find(|(virt, _)| *virt == page)
-            .map(|(_, protection)| *protection)
+        self.find_page(page)
+            .map(|index| self.pages[index].protection)
     }
 
     fn lazy_protection_for_page(&self, page: usize) -> Option<UserProtection> {
@@ -924,12 +918,6 @@ impl AddressSpace {
             .iter()
             .find(|mapping| page >= mapping.start && page < mapping.end)
             .map(|mapping| mapping.protection)
-    }
-
-    fn lazy_range_overlaps(&self, start: usize, end: usize) -> bool {
-        self.lazy_mappings
-            .iter()
-            .any(|mapping| start < mapping.end && end > mapping.start)
     }
 
     fn remove_lazy_range(&mut self, start: usize, end: usize) -> Result<(), PagingError> {
@@ -1044,6 +1032,13 @@ impl AddressSpace {
     }
 }
 
+/// Drops one reference to a frame and frees it with the last one.
+fn release_frame(frame: Frame) {
+    if super::refcount::decrement(frame.start) == 0 {
+        frame_allocator::free_frame(frame);
+    }
+}
+
 fn map_refcount_error(err: super::refcount::RefcountError) -> PagingError {
     match err {
         super::refcount::RefcountError::OutOfMemory
@@ -1098,6 +1093,7 @@ pub fn self_test() {
     assert_parent_cow_restore(&space_a, VIRT);
     assert_mprotect_metadata_failure_is_atomic(&mut space_a);
     assert_mprotect_allows_no_access_mappings(&mut space_a);
+    assert_page_list_stays_sorted(&mut space_a);
 
     space_b.activate();
     let value_b = unsafe { ptr::read_volatile(VIRT as *mut u64) };
@@ -1154,10 +1150,8 @@ fn assert_native_toolchain_mmap_capacity(space: &mut AddressSpace) {
 
 fn assert_cow_refcount_overflow_is_atomic(space: &AddressSpace, page: usize) {
     let frame = space
-        .user_mappings
-        .iter()
-        .find(|(virt, _)| *virt == page)
-        .map(|(_, frame)| *frame)
+        .find_page(page)
+        .map(|index| space.pages[index].frame)
         .unwrap_or_else(|| panic!("address space COW overflow self-test missing page"));
     let pte = unsafe { paging::get_pte_mut(space.p4, page) }
         .unwrap_or_else(|| panic!("address space COW overflow self-test missing PTE"));
@@ -1199,14 +1193,10 @@ fn assert_mprotect_metadata_failure_is_atomic(space: &mut AddressSpace) {
         .map_zero_page(second)
         .expect("address space mprotect atomic test second map failed");
 
-    let Some(index) = space
-        .user_protections
-        .iter()
-        .position(|(virt, _)| *virt == second)
-    else {
+    let Some(index) = space.find_page(second) else {
         panic!("address space mprotect atomic test missing metadata");
     };
-    space.user_protections.swap_remove(index);
+    let removed = space.pages.remove(index);
 
     if space
         .protect_user_range(BASE, FRAME_SIZE * 2, UserProtection::ReadOnly)
@@ -1219,6 +1209,45 @@ fn assert_mprotect_metadata_failure_is_atomic(space: &mut AddressSpace) {
     }
     assert_user_page_writable(space, BASE, true, "mprotect atomic first page");
     assert_user_page_writable(space, second, true, "mprotect atomic second page");
+    space.record_page(removed);
+}
+
+fn assert_page_list_stays_sorted(space: &mut AddressSpace) {
+    const BASE: usize = 0x4030_0000;
+    let before = space.pages.len();
+    for index in [5, 1, 3, 0, 4] {
+        space
+            .map_zero_page(BASE + index * FRAME_SIZE)
+            .expect("address space page list self-test map failed");
+    }
+    space
+        .unmap_user_page(BASE + 3 * FRAME_SIZE)
+        .expect("address space page list self-test unmap failed");
+    let mapped = |index: usize| space.is_user_mapped(BASE + index * FRAME_SIZE);
+    if !space.pages.is_sorted_by_key(|page| page.virt)
+        || space.pages.len() != before + 4
+        || [0, 1, 4, 5].into_iter().any(|index| !mapped(index))
+        || mapped(2)
+        || mapped(3)
+        || space
+            .page_range(BASE + FRAME_SIZE, BASE + 5 * FRAME_SIZE)
+            .len()
+            != 2
+    {
+        panic!("address space page list self-test failed");
+    }
+
+    // A new mapping goes after everything that is in its way.
+    let taken = space
+        .map_anonymous(USER_MMAP_START, 4 * FRAME_SIZE, UserProtection::ReadWrite)
+        .expect("address space free range self-test map failed");
+    let free = space.find_free_range(taken, USER_MMAP_END, FRAME_SIZE);
+    if free != Some(taken + 4 * FRAME_SIZE) {
+        panic!("address space free range self-test failed");
+    }
+    space
+        .unmap_user_range(taken, 4 * FRAME_SIZE)
+        .expect("address space free range self-test unmap failed");
 }
 
 fn assert_mprotect_allows_no_access_mappings(space: &mut AddressSpace) {

@@ -1363,6 +1363,18 @@ chmod 755 "$HOST_RISTUX_LD_DIR/ristux-as"
 "$HOST_RISTUX_LD_DIR/ristux-ld" --self-test >/dev/null
 "$HOST_RISTUX_LD_DIR/ristux-ld" --self-test-archive >/dev/null
 
+# Cargo never rebuilds a vendored crate whose files changed, so drop the
+# compiled in-OS tools when the patches applied to them change.
+tool_inputs_stamp="$PROBE_DIR/tool-inputs.sha256"
+tool_inputs_hash="$(
+  find scripts/probe_rust_bootstrap_stage2.sh scripts/lib toolchain/rust-version toolchain/rust-overlay \
+    -type f -print0 | sort -z | xargs -0 shasum -a 256 | shasum -a 256 | awk '{print $1}'
+)"
+if [[ "$tool_inputs_hash" != "$(cat "$tool_inputs_stamp" 2>/dev/null || true)" ]]; then
+  rm -rf "$PROBE_DIR"/bootstrap-build/*/stage2-tools/x86_64-unknown-ristux
+  printf '%s\n' "$tool_inputs_hash" >"$tool_inputs_stamp"
+fi
+
 if [[ "${RISTUX_RUST_BOOTSTRAP_CARGO_ONLY:-0}" == "1" ]]; then
   mkdir -p "$(dirname "$LOG")"
   set +e

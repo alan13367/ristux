@@ -877,6 +877,15 @@ pub fn execve(path: *const u8, argv: *const *const u8, envp: *const *const u8) -
     unsafe { syscall3(NR_EXECVE, path as usize, argv as usize, envp as usize) }
 }
 
+/// The exit code of a program that ended, from its `wait4` status. Like other
+/// shells, 128 plus the signal number for a program that a signal ended.
+pub fn exit_code(status: i32) -> i32 {
+    match status & 0x7f {
+        0 => (status >> 8) & 0xff,
+        signal => 128 + signal,
+    }
+}
+
 #[inline]
 pub fn wait4(pid: isize, status: *mut i32, options: i32, rusage: usize) -> isize {
     unsafe {

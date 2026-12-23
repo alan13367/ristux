@@ -808,6 +808,14 @@ impl Vfs {
             || path.starts_with("/initrd/"))
     }
 
+    fn is_root_ext2_file(&self, path: &str) -> bool {
+        Self::use_root_ext2(path)
+            && self
+                .root_ext2()
+                .and_then(|fs| fs.metadata(path).ok())
+                .is_some_and(|meta| meta.kind == ext2::Ext2NodeKind::File)
+    }
+
     fn statfs(&self, path: &str) -> Result<FsStat, VfsError> {
         const EXT2_SUPER_MAGIC: u64 = 0xef53;
         const TMPFS_MAGIC: u64 = 0x0102_1994;
@@ -1074,7 +1082,13 @@ impl Vfs {
     ) -> Result<usize, VfsError> {
         let resolved = self.resolve_symlink_path(path)?;
         let path = resolved.as_str();
-        let node = if let Some(index) = self.nodes.iter().position(|node| node.path == path) {
+        // A file on the root disk hides the boot files' copy, as in `stat`.
+        let boot_node = self
+            .nodes
+            .iter()
+            .position(|node| node.path == path)
+            .filter(|_| !self.is_root_ext2_file(path));
+        let node = if let Some(index) = boot_node {
             index
         } else if let Some(kind) = proc_virtual_kind(path) {
             self.reserve_open_handle_slots(1)?;

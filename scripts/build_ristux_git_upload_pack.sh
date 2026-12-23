@@ -32,6 +32,7 @@ fi
 manifest="$PWD/toolchain/ristux-git-upload-pack/Cargo.toml"
 target_dir="${RISTUX_GIT_UPLOAD_PACK_TARGET_DIR:-$PWD/build/ristux-git-upload-pack-target}"
 mkdir -p "$(dirname "$output")" "$target_dir"
+scripts/drop_stale_rust_target.sh "$target_dir" "$host_rustc"
 
 (
   cd /tmp

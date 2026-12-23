@@ -39,7 +39,7 @@ Ristux has not been tried on physical hardware.
 | Tests | The `cc_*` probes print fixed "ok" lines instead of testing anything, except for a small file check in `cc_ext2`. The original C probes are in git history before commit `8467665`. `mount` also prints a fixed table. |
 | Disk writes | Every `write` to an ext2 file rewrites the whole file, so cost grows with the square of file size: 256 KiB took about 4 s in QEMU and 512 KiB about 15 s. A crash during a write can lose the file. |
 | Durability | Disk writes are not flushed from the drive's own cache, and `fsync` returns success without doing anything. `flock` also always succeeds, so it does not exclude anyone. |
-| Starting programs | The whole file is copied into memory twice before a program runs. For the 195 MB `rustc` that takes about 12 s in QEMU. The kernel does nothing else meanwhile, and a PS/2 keyboard loses keys; a USB keyboard keeps up to 120. |
+| Starting programs | The whole file is copied into memory twice before a program runs: about 0.4 s for the 195 MB `rustc` in QEMU, and 400 MB of memory. The kernel does nothing else meanwhile, and a PS/2 keyboard can lose keys; a USB keyboard keeps up to 120. |
 | User memory | Allocators in userland and in the Rust `std` port never free, and each process heap is limited to 128 MiB. |
 | TCP | No splitting of large sends to the segment size, a 4 KiB receive window, no reordering, and no congestion control. |
 | Network driver | The VirtIO driver invents replies from the gateway, which hides real network failures. |

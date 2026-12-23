@@ -4,10 +4,26 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
-pub struct Error;
+pub struct Error(String);
 impl Error {
-    pub fn from_str(_: &str) -> Self {
-        Self
+    pub fn from_str(message: &str) -> Self {
+        Self(message.to_owned())
+    }
+    /// Keeps the text of the error and of its causes.
+    fn wrap(error: impl std::error::Error) -> Self {
+        let mut message = error.to_string();
+        let mut source = error.source();
+        while let Some(cause) = source {
+            message = format!("{message}: {cause}");
+            source = cause.source();
+        }
+        Self(message)
+    }
+    /// For the parts of libgit2 that Cargo on Ristux does not have.
+    #[track_caller]
+    fn unsupported() -> Self {
+        let line = std::panic::Location::caller().line();
+        Self(format!("Git operation not supported on Ristux (git2:{line})"))
     }
     pub fn class(&self) -> ErrorClass {
         ErrorClass::Callback
@@ -16,12 +32,12 @@ impl Error {
         ErrorCode::NotFound
     }
     pub fn message(&self) -> &str {
-        "Ristux offline Git unavailable"
+        &self.0
     }
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Ristux offline Git unavailable")
+        f.write_str(&self.0)
     }
 }
 impl std::error::Error for Error {}
@@ -46,7 +62,7 @@ impl Odb<'_> {
         if self.repo.inner.has_object(id) {
             Ok(Oid::from_gix(id))
         } else {
-            Err(Error)
+            Err(Error::unsupported())
         }
     }
 }
@@ -152,7 +168,7 @@ impl fmt::Display for Oid {
 impl std::str::FromStr for Oid {
     type Err = Error;
     fn from_str(value: &str) -> Result<Self, Error> {
-        let id: gix::ObjectId = value.parse().map_err(|_| Error)?;
+        let id: gix::ObjectId = value.parse().map_err(Error::wrap)?;
         Ok(Self::from_gix(id))
     }
 }
@@ -188,10 +204,10 @@ impl Config {
         Ok(Self)
     }
     pub fn get_string(&self, _: &str) -> Result<String, Error> {
-        Err(Error)
+        Err(Error::unsupported())
     }
     pub fn get_path(&self, _: &str) -> Result<std::path::PathBuf, Error> {
-        Err(Error)
+        Err(Error::unsupported())
     }
     pub fn set_bool(&mut self, _: &str, _: bool) -> Result<(), Error> {
         Ok(())
@@ -287,7 +303,7 @@ impl Statuses {
 }
 impl StatusEntry {
     pub fn path(&self) -> Result<&str, Error> {
-        Err(Error)
+        Err(Error::unsupported())
     }
     pub fn status(&self) -> Status {
         Status::CURRENT
@@ -339,7 +355,7 @@ impl Reference {
         self.target
     }
     pub fn peel(&self, _: ObjectType) -> Result<Object<'static>, Error> {
-        Err(Error)
+        Err(Error::unsupported())
     }
 }
 impl Commit<'_> {
@@ -351,10 +367,10 @@ impl Commit<'_> {
             .repo
             .inner
             .find_object(self.id.into_gix())
-            .map_err(|_| Error)?
+            .map_err(Error::wrap)?
             .peel_to_commit()
-            .map_err(|_| Error)?;
-        let tree = commit.tree().map_err(|_| Error)?;
+            .map_err(Error::wrap)?;
+        let tree = commit.tree().map_err(Error::wrap)?;
         Ok(Tree {
             repo: self.repo,
             id: Oid::from_gix(tree.id),
@@ -375,9 +391,9 @@ impl Object<'_> {
             .repo
             .inner
             .find_object(self.id.into_gix())
-            .map_err(|_| Error)?
+            .map_err(Error::wrap)?
             .peel_to_commit()
-            .map_err(|_| Error)?;
+            .map_err(Error::wrap)?;
         Ok(Object {
             repo: self.repo,
             id: Oid::from_gix(commit.id),
@@ -400,13 +416,13 @@ impl Tree<'_> {
             .repo
             .inner
             .find_object(self.id.into_gix())
-            .map_err(|_| Error)?
+            .map_err(Error::wrap)?
             .peel_to_tree()
-            .map_err(|_| Error)?;
+            .map_err(Error::wrap)?;
         let entry = tree
             .lookup_entry_by_path(path)
-            .map_err(|_| Error)?
-            .ok_or(Error)?;
+            .map_err(Error::wrap)?
+            .ok_or_else(Error::unsupported)?;
         Ok(TreeEntry {
             id: Oid::from_gix(entry.id().detach()),
         })
@@ -427,7 +443,7 @@ impl Blob {
 }
 
 fn object_from_oid(repo: &Repository, id: Oid) -> Result<Object<'_>, Error> {
-    let object = repo.inner.find_object(id.into_gix()).map_err(|_| Error)?;
+    let object = repo.inner.find_object(id.into_gix()).map_err(Error::wrap)?;
     let blob = object
         .try_into_blob()
         .ok()
@@ -436,17 +452,17 @@ fn object_from_oid(repo: &Repository, id: Oid) -> Result<Object<'_>, Error> {
 }
 
 fn clear_workdir(path: &Path) -> Result<(), Error> {
-    for entry in std::fs::read_dir(path).map_err(|_| Error)? {
-        let entry = entry.map_err(|_| Error)?;
+    for entry in std::fs::read_dir(path).map_err(Error::wrap)? {
+        let entry = entry.map_err(Error::wrap)?;
         if entry.file_name() == ".git" {
             continue;
         }
         let path = entry.path();
-        let metadata = std::fs::symlink_metadata(&path).map_err(|_| Error)?;
+        let metadata = std::fs::symlink_metadata(&path).map_err(Error::wrap)?;
         if metadata.is_dir() && !metadata.file_type().is_symlink() {
-            std::fs::remove_dir_all(path).map_err(|_| Error)?;
+            std::fs::remove_dir_all(path).map_err(Error::wrap)?;
         } else {
-            std::fs::remove_file(path).map_err(|_| Error)?;
+            std::fs::remove_file(path).map_err(Error::wrap)?;
         }
     }
     Ok(())
@@ -459,70 +475,70 @@ fn checkout_tree(repo: &Repository, id: Oid) -> Result<(), Error> {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
-    let workdir = repo.workdir().ok_or(Error)?;
+    let workdir = repo.workdir().ok_or_else(Error::unsupported)?;
     clear_workdir(workdir)?;
     let tree_id = repo
         .inner
         .find_object(id.into_gix())
-        .map_err(|_| Error)?
+        .map_err(Error::wrap)?
         .peel_to_commit()
-        .map_err(|_| Error)?
+        .map_err(Error::wrap)?
         .tree_id()
-        .map_err(|_| Error)?
+        .map_err(Error::wrap)?
         .detach();
     let tree = repo
         .inner
         .find_object(tree_id)
-        .map_err(|_| Error)?
+        .map_err(Error::wrap)?
         .peel_to_tree()
-        .map_err(|_| Error)?;
-    for entry in tree.traverse().breadthfirst.files().map_err(|_| Error)? {
+        .map_err(Error::wrap)?;
+    for entry in tree.traverse().breadthfirst.files().map_err(Error::wrap)? {
         let relative = gix::path::from_bstr(&entry.filepath).to_path_buf();
         let destination = workdir.join(relative);
         if let Some(parent) = destination.parent() {
-            std::fs::create_dir_all(parent).map_err(|_| Error)?;
+            std::fs::create_dir_all(parent).map_err(Error::wrap)?;
         }
         match entry.mode.kind() {
             EntryKind::Blob | EntryKind::BlobExecutable => {
                 let blob = repo
                     .inner
                     .find_object(entry.oid)
-                    .map_err(|_| Error)?
+                    .map_err(Error::wrap)?
                     .try_into_blob()
-                    .map_err(|_| Error)?;
-                let mut file = std::fs::File::create(&destination).map_err(|_| Error)?;
-                file.write_all(&blob.data).map_err(|_| Error)?;
+                    .map_err(Error::wrap)?;
+                let mut file = std::fs::File::create(&destination).map_err(Error::wrap)?;
+                file.write_all(&blob.data).map_err(Error::wrap)?;
                 #[cfg(unix)]
                 if entry.mode.kind() == EntryKind::BlobExecutable {
                     std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o755))
-                        .map_err(|_| Error)?;
+                        .map_err(Error::wrap)?;
                 }
             }
             EntryKind::Link => {
                 let blob = repo
                     .inner
                     .find_object(entry.oid)
-                    .map_err(|_| Error)?
+                    .map_err(Error::wrap)?
                     .try_into_blob()
-                    .map_err(|_| Error)?;
+                    .map_err(Error::wrap)?;
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&blob.data), &destination)
-                    .map_err(|_| Error)?;
+                    .map_err(Error::wrap)?;
                 #[cfg(not(unix))]
-                std::fs::write(&destination, &blob.data).map_err(|_| Error)?;
+                std::fs::write(&destination, &blob.data).map_err(Error::wrap)?;
             }
-            EntryKind::Tree => std::fs::create_dir_all(&destination).map_err(|_| Error)?,
+            EntryKind::Tree => std::fs::create_dir_all(&destination).map_err(Error::wrap)?,
             EntryKind::Commit => {}
         }
     }
-    std::fs::write(repo.git_dir.join("HEAD"), format!("{}\n", id)).map_err(|_| Error)?;
+    std::fs::write(repo.git_dir.join("HEAD"), format!("{}\n", id)).map_err(Error::wrap)?;
     Ok(())
 }
 
 impl Repository {
     pub fn ristux_import_local(&mut self, remote_url: &str) -> Result<(), Error> {
         eprintln!("ristux-git: copying local objects");
-        let source = remote_url.strip_prefix("file://").ok_or(Error)?;
+        let source = remote_url.strip_prefix("file://").ok_or_else(Error::unsupported)?;
         let source = Path::new(source);
         copy_tree(&source.join("objects"), &self.git_dir.join("objects"))?;
 
@@ -531,20 +547,20 @@ impl Repository {
         copy_tree(&source_heads, &remote_heads)?;
         copy_tree(&source.join("refs/tags"), &self.git_dir.join("refs/tags"))?;
 
-        let head = fs::read_to_string(source.join("HEAD")).map_err(|_| Error)?;
+        let head = fs::read_to_string(source.join("HEAD")).map_err(Error::wrap)?;
         let head = head.trim();
         let oid = if let Some(reference) = head.strip_prefix("ref: ") {
-            fs::read_to_string(source.join(reference)).map_err(|_| Error)?
+            fs::read_to_string(source.join(reference)).map_err(Error::wrap)?
         } else {
             head.to_owned()
         };
-        fs::create_dir_all(&remote_heads).map_err(|_| Error)?;
-        fs::write(remote_heads.join("HEAD"), format!("{}\n", oid.trim())).map_err(|_| Error)?;
+        fs::create_dir_all(&remote_heads).map_err(Error::wrap)?;
+        fs::write(remote_heads.join("HEAD"), format!("{}\n", oid.trim())).map_err(Error::wrap)?;
         fs::write(
             self.git_dir.join("FETCH_HEAD"),
             format!("{}\t\t{}\n", oid.trim(), remote_url),
         )
-        .map_err(|_| Error)?;
+        .map_err(Error::wrap)?;
         eprintln!("ristux-git: local refs installed");
         Ok(())
     }
@@ -560,12 +576,12 @@ impl Repository {
     }
 
     pub fn discover<P: AsRef<std::path::Path>>(path: P) -> Result<Self, Error> {
-        gix::discover(path).map(Self::from_gix).map_err(|_| Error)
+        gix::discover(path).map(Self::from_gix).map_err(Error::wrap)
     }
     pub fn open<P: AsRef<std::path::Path>>(path: P) -> Result<Self, Error> {
         gix::open(path.as_ref().to_path_buf())
             .map(Self::from_gix)
-            .map_err(|_| Error)
+            .map_err(Error::wrap)
     }
     pub fn init<P: AsRef<std::path::Path>>(path: P) -> Result<Self, Error> {
         Self::init_opts(path, &RepositoryInitOptions { bare: false })
@@ -580,21 +596,21 @@ impl Repository {
         } else {
             worktree.join(".git")
         };
-        fs::create_dir_all(git_dir.join("objects/info")).map_err(|_| Error)?;
-        fs::create_dir_all(git_dir.join("objects/pack")).map_err(|_| Error)?;
-        fs::create_dir_all(git_dir.join("refs/heads")).map_err(|_| Error)?;
-        fs::create_dir_all(git_dir.join("refs/tags")).map_err(|_| Error)?;
-        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/master\n").map_err(|_| Error)?;
+        fs::create_dir_all(git_dir.join("objects/info")).map_err(Error::wrap)?;
+        fs::create_dir_all(git_dir.join("objects/pack")).map_err(Error::wrap)?;
+        fs::create_dir_all(git_dir.join("refs/heads")).map_err(Error::wrap)?;
+        fs::create_dir_all(git_dir.join("refs/tags")).map_err(Error::wrap)?;
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/master\n").map_err(Error::wrap)?;
         let config = if opts.bare {
             b"[core]\n\trepositoryformatversion = 0\n\tbare = true\n".as_slice()
         } else {
             b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n".as_slice()
         };
-        fs::write(git_dir.join("config"), config).map_err(|_| Error)?;
+        fs::write(git_dir.join("config"), config).map_err(Error::wrap)?;
         gix::open(worktree.to_path_buf())
             .or_else(|_| gix::open(git_dir))
             .map(Self::from_gix)
-            .map_err(|_| Error)
+            .map_err(Error::wrap)
     }
     pub fn statuses(&self, _: Option<&mut StatusOptions>) -> Result<Statuses, Error> {
         Ok(Statuses)
@@ -623,18 +639,18 @@ impl Repository {
     pub fn find_commit(&self, id: Oid) -> Result<Commit<'_>, Error> {
         self.inner
             .find_object(id.into_gix())
-            .map_err(|_| Error)?
+            .map_err(Error::wrap)?
             .peel_to_commit()
-            .map_err(|_| Error)?;
+            .map_err(Error::wrap)?;
         Ok(Commit { repo: self, id })
     }
     pub fn revparse_single(&self, spec: &str) -> Result<Object<'_>, Error> {
         let id = self
             .inner
             .rev_parse_single(spec)
-            .map_err(|_| Error)?
+            .map_err(Error::wrap)?
             .detach();
-        let object = self.inner.find_object(id).map_err(|_| Error)?;
+        let object = self.inner.find_object(id).map_err(Error::wrap)?;
         let id = object
             .peel_to_commit()
             .map(|commit| commit.id)
@@ -642,8 +658,8 @@ impl Repository {
         object_from_oid(self, Oid::from_gix(id))
     }
     pub fn refname_to_id(&self, name: &str) -> Result<Oid, Error> {
-        let mut reference = self.inner.find_reference(name).map_err(|_| Error)?;
-        let id = reference.peel_to_id().map_err(|_| Error)?.detach();
+        let mut reference = self.inner.find_reference(name).map_err(Error::wrap)?;
+        let id = reference.peel_to_id().map_err(Error::wrap)?.detach();
         Ok(Oid::from_gix(id))
     }
     pub fn find_branch(&self, name: &str, _: BranchType) -> Result<Branch, Error> {
@@ -654,7 +670,7 @@ impl Repository {
         Ok(Vec::new())
     }
     pub fn head(&self) -> Result<Reference, Error> {
-        let target = self.inner.head_id().map_err(|_| Error)?.detach();
+        let target = self.inner.head_id().map_err(Error::wrap)?.detach();
         Ok(Reference {
             target: Some(Oid::from_gix(target)),
         })
@@ -668,7 +684,7 @@ impl Repository {
         checkout_tree(self, object.id)
     }
     pub fn remote_anonymous(&self, _: &str) -> Result<Remote<'_>, Error> {
-        Err(Error)
+        Err(Error::unsupported())
     }
 }
 
@@ -676,15 +692,15 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<(), Error> {
     if !source.is_dir() {
         return Ok(());
     }
-    fs::create_dir_all(destination).map_err(|_| Error)?;
-    for entry in fs::read_dir(source).map_err(|_| Error)? {
-        let entry = entry.map_err(|_| Error)?;
+    fs::create_dir_all(destination).map_err(Error::wrap)?;
+    for entry in fs::read_dir(source).map_err(Error::wrap)? {
+        let entry = entry.map_err(Error::wrap)?;
         let source_path = entry.path();
         let destination_path = destination.join(entry.file_name());
         if source_path.is_dir() {
             copy_tree(&source_path, &destination_path)?;
         } else if source_path.is_file() {
-            fs::copy(source_path, destination_path).map_err(|_| Error)?;
+            fs::copy(source_path, destination_path).map_err(Error::wrap)?;
         }
     }
     Ok(())
@@ -698,13 +714,13 @@ impl Remote<'_> {
         _: Option<&mut FetchOptions<'_>>,
         _: Option<&str>,
     ) -> Result<(), Error> {
-        Err(Error)
+        Err(Error::unsupported())
     }
 }
 
 impl Submodule<'_> {
     pub fn init(&mut self, _: bool) -> Result<(), Error> {
-        Err(Error)
+        Err(Error::unsupported())
     }
     pub fn url(&self) -> Result<Option<&str>, Error> {
         Ok(None)
@@ -722,7 +738,7 @@ impl Submodule<'_> {
         None
     }
     pub fn open(&self) -> Result<Repository, Error> {
-        Err(Error)
+        Err(Error::unsupported())
     }
 }
 
@@ -739,16 +755,16 @@ impl CredentialHelper {
 }
 impl Cred {
     pub fn ssh_key_from_agent(_: &str) -> Result<Self, Error> {
-        Err(Error)
+        Err(Error::unsupported())
     }
     pub fn credential_helper(_: &Config, _: &str, _: Option<&str>) -> Result<Self, Error> {
-        Err(Error)
+        Err(Error::unsupported())
     }
     pub fn default() -> Result<Self, Error> {
-        Err(Error)
+        Err(Error::unsupported())
     }
     pub fn username(_: &str) -> Result<Self, Error> {
-        Err(Error)
+        Err(Error::unsupported())
     }
 }
 
@@ -794,10 +810,10 @@ pub mod build {
             path: P,
         ) -> Result<crate::Repository, crate::Error> {
             let parsed =
-                gix::url::parse(gix::bstr::BStr::new(url.as_bytes())).map_err(|_| crate::Error)?;
+                gix::url::parse(gix::bstr::BStr::new(url.as_bytes())).map_err(crate::Error::wrap)?;
             if parsed.scheme == gix::url::Scheme::File {
                 let source = gix::path::from_bstr(&parsed.path);
-                let repo = gix::init(path.as_ref()).map_err(|_| crate::Error)?;
+                let repo = gix::init(path.as_ref()).map_err(crate::Error::wrap)?;
                 let alternates = repo.path().join("objects/info/alternates");
                 // Cargo passes an absolute file URL for its local database.
                 // Avoid canonicalize here: it adds no value for this path and
@@ -805,12 +821,12 @@ pub mod build {
                 // available on early Ristux libc overlays.
                 let objects = source.join("objects");
                 std::fs::write(alternates, format!("{}\n", objects.display()))
-                    .map_err(|_| crate::Error)?;
+                    .map_err(crate::Error::wrap)?;
                 return Ok(crate::Repository::from_gix(repo));
             }
             // Cargo only clones from its local Git database (`clone_local`);
             // remote fetches go through gix directly in `sources/git/utils.rs`.
-            Err(crate::Error)
+            Err(crate::Error::unsupported())
         }
     }
 }

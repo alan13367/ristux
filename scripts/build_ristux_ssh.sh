@@ -32,6 +32,7 @@ fi
 manifest="$PWD/toolchain/ristux-ssh/Cargo.toml"
 target_dir="${RISTUX_SSH_TARGET_DIR:-$PWD/build/ristux-ssh-target}"
 mkdir -p "$(dirname "$output")" "$target_dir"
+scripts/drop_stale_rust_target.sh "$target_dir" "$host_rustc"
 
 # Cargo discovers configuration from its current directory. Build from /tmp so
 # the kernel's no-std root configuration cannot override this hosted target.

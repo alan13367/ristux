@@ -1429,7 +1429,7 @@ fn wait_foreground(pid: isize) -> ForegroundResult {
         if (status & 0xff) == STOPPED_STATUS {
             ForegroundResult::Stopped(((status >> 8) & 0xff) as u8)
         } else {
-            ForegroundResult::Exited((status >> 8) & 0xff)
+            ForegroundResult::Exited(sys::exit_code(status))
         }
     } else {
         ForegroundResult::Exited(1)

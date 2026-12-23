@@ -45,6 +45,30 @@ impl<T> SpinLock<T> {
             restore_interrupts: irq_enabled,
         }
     }
+
+    /// Takes the lock only if nobody holds it, not even the caller.
+    pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
+        let irq_enabled = instructions::interrupts_enabled();
+        if irq_enabled {
+            instructions::disable_interrupts();
+        }
+
+        if self
+            .locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            if irq_enabled {
+                instructions::enable_interrupts();
+            }
+            return None;
+        }
+
+        Some(SpinLockGuard {
+            lock: self,
+            restore_interrupts: irq_enabled,
+        })
+    }
 }
 
 pub struct SpinLockGuard<'a, T> {
@@ -86,6 +110,12 @@ pub fn self_test() {
         if *guard != 42 {
             panic!("spinlock self-test failed");
         }
+        if LOCK.try_lock().is_some() {
+            panic!("spinlock self-test took a held lock");
+        }
+    }
+    if LOCK.try_lock().is_none() || LOCK.try_lock().is_none() {
+        panic!("spinlock self-test could not take a free lock");
     }
     crate::println!("Interrupt-safe spinlock self-test passed.");
 }
