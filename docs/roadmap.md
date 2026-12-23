@@ -45,7 +45,7 @@ Ristux has not been tried on physical hardware.
 | Network driver | The VirtIO driver invents replies from the gateway, which hides real network failures. The Realtek driver does not. |
 | Names | Nothing looks up host names yet, so programs need IP addresses. `/etc/resolv.conf` is fixed to QEMU's gateway. |
 | Network changes | The address is requested once, at boot. A cable plugged in later is not noticed, and leases are not renewed. |
-| CPU use | At most eight CPUs. A system call that does not wait is not interrupted by other threads, and time is measured out in ticks of 10 ms, also on idle CPUs. The TCP/IP code is run by the first CPU. |
+| CPU use | At most eight CPUs. The first one looks after the network and USB devices every 10 ms, also when nothing happens. The process table and the file system have one lock each. |
 | UNIX interfaces | No timers (`alarm`, `setitimer`, `timerfd`), local sockets, named pipes, record locks, `epoll`, `sigaltstack`, `sigsuspend`, or `chroot`. |
 | Security | Addresses are not randomized. Group passwords (`/etc/gshadow`), ACLs, and capabilities do not exist: a process is root or it is not. |
 | Kernel image | The 512 MiB kernel heap is part of the image and must fit in one free range of low memory. |
@@ -151,13 +151,16 @@ an error instead of a crash. SMEP, SMAP, and UMIP make the CPU stop any other ac
    work from a busy one, and `sched_setaffinity` pins a thread to CPUs.
 5. **Real-time classes** `SCHED_FIFO` and `SCHED_RR`. Done, for root only. They leave
    5% of the time to others.
-6. **A preemptible kernel**, and no timer interrupts on idle CPUs.
+6. **A preemptible kernel**, and no timer interrupts on idle CPUs. Done. Each CPU sets
+   its timer for the next thing that it has to do. Only the first one still wakes up
+   every 10 ms for the network and USB, until these devices raise interrupts.
 
 *Check:* four busy programs on four CPUs finish in about the time of one; threads
 with equal weight on one CPU get equal time within 5%; `nice` gives the ratios of
 Linux; a key press reaches a waiting program within 10 ms while all CPUs are busy;
 and a mix of `fork`, pipes, signals, and file work runs for an hour on 1, 2, 4,
-and 8 CPUs without a hang or panic.
+and 8 CPUs without a hang or panic. `proc_check` checks the first four, and
+`proc_check stress 3600` does the last.
 
 ### Phase 2: Boot on a real PC to a visible shell
 

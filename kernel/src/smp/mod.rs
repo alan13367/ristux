@@ -285,7 +285,7 @@ extern "C" fn run_ap(cpu_id: usize) -> ! {
     crate::arch::x86_64::gdt::init_ap(cpu_id);
     sched::init_cpu(cpu_id);
     crate::arch::x86_64::idt::init_cpu();
-    apic::start_timer_again(interrupts::TIMER_VECTOR);
+    apic::init_timer(interrupts::TIMER_VECTOR);
     crate::println!("AP {} entering scheduler idle loop.", cpu_id);
     sched::go_online();
     sched::idle();

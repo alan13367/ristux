@@ -1000,16 +1000,63 @@ fn compete(prepare: &[&dyn Fn()]) -> Vec<u64> {
             })
         })
         .collect();
-    let mut used = vec![0; prepare.len()];
-    for _ in prepare {
-        let mut result = [0; 16];
-        let _ = sys::read(ends[0], &mut result);
-        used[usize::from(result[0])] = u64::from_le_bytes(result[8..].try_into().unwrap_or([0; 8]));
-    }
+    let used = results(ends, prepare.len());
     for child in children {
         let _ = wait(child, 0);
     }
     close(ends);
+    used
+}
+
+fn nanos() -> u64 {
+    let mut time = sys::Timespec::default();
+    let _ = sys::clock_gettime(1, &mut time);
+    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+}
+
+/// How many milliseconds too late a program wakes up at most, when it sleeps for 20 ms
+/// again and again.
+fn latest_wake_up(rounds: usize) -> u64 {
+    (0..rounds)
+        .map(|_| {
+            let start = millis();
+            let _ = sleep(20);
+            (millis() - start).saturating_sub(20)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Runs these at the same time, and returns how long each one used a CPU.
+fn race(programs: &[&dyn Fn()]) -> Vec<u64> {
+    let ends = pipe();
+    let children: Vec<isize> = programs
+        .iter()
+        .enumerate()
+        .map(|(index, program)| {
+            spawn(|| {
+                program();
+                let result = [index as u64, cpu_millis()].map(u64::to_le_bytes);
+                let _ = sys::write(ends[1], result.as_flattened());
+                0
+            })
+        })
+        .collect();
+    let used = results(ends, programs.len());
+    for child in children {
+        let _ = wait(child, 0);
+    }
+    close(ends);
+    used
+}
+
+fn results(ends: [i32; 2], count: usize) -> Vec<u64> {
+    let mut used = vec![0; count];
+    for _ in 0..count {
+        let mut result = [0; 16];
+        let _ = sys::read(ends[0], &mut result);
+        used[usize::from(result[0])] = u64::from_le_bytes(result[8..].try_into().unwrap_or([0; 8]));
+    }
     used
 }
 
@@ -1057,6 +1104,33 @@ fn check_scheduling(checks: &mut Checks) {
         &format!("nice 5 gets a third of nice 0 ({used:?} ms)"),
         used[1].abs_diff(1000 * 335 / (1024 + 335)) <= 25,
     );
+    let sleepy = || {
+        pin();
+        // Stays ahead of its share as much as it can, and then sleeps shortly.
+        let end = millis() + 900;
+        while millis() < end {
+            let start = nanos();
+            while nanos() - start < 3_000_000 {
+                core::hint::spin_loop();
+            }
+            let _ = sys::nanosleep(&sys::Timespec {
+                tv_sec: 0,
+                tv_nsec: 200_000,
+            });
+        }
+    };
+    let steady = || {
+        pin();
+        let end = millis() + 900;
+        while millis() < end {
+            core::hint::spin_loop();
+        }
+    };
+    let used = race(&[&steady, &sleepy]);
+    checks.that(
+        &format!("short sleeps are no advantage ({used:?} ms)"),
+        used[1] <= used[0] + 40,
+    );
     let idle = || {
         pin();
         let _ = sys::sched_setscheduler(0, 5, 0);
@@ -1089,15 +1163,7 @@ fn check_scheduling(checks: &mut Checks) {
     );
     let busy: Vec<&dyn Fn()> = (0..count * 2).map(|_| &nothing as &dyn Fn()).collect();
     // Meanwhile others still get their turn soon.
-    let child = spawn(|| {
-        let mut latest = 0;
-        for _ in 0..40 {
-            let start = millis();
-            let _ = sleep(20);
-            latest = latest.max(millis() - start - 20);
-        }
-        latest as i32
-    });
+    let child = spawn(|| latest_wake_up(40) as i32);
     let used = compete(&busy);
     checks.that(
         &format!("two busy programs for each CPU ({used:?} ms)"),
@@ -1106,7 +1172,51 @@ fn check_scheduling(checks: &mut Checks) {
     let latest = wait(child, 0).1 >> 8;
     checks.that(
         &format!("a sleeper wakes up in time ({latest} ms late)"),
-        latest <= 25,
+        latest <= 10,
+    );
+
+    // The same while all CPUs are busy inside the kernel.
+    let children: Vec<isize> = (0..count * 2)
+        .map(|index| {
+            spawn(move || {
+                let path = format!("/tmp/proc_check_{index}");
+                let path = cstr(path.as_bytes());
+                let data = vec![5; 4_000_000];
+                let end = millis() + 1000;
+                let mut ok = true;
+                while millis() < end {
+                    let fd = sys::open(path.as_ptr(), 0o1102, 0o600) as i32;
+                    ok &= sys::write(fd, &data) == data.len() as isize;
+                    let _ = sys::close(fd);
+                }
+                let _ = sys::unlink(path.as_ptr());
+                i32::from(!ok)
+            })
+        })
+        .collect();
+    let latest = latest_wake_up(40);
+    let ok = children.iter().all(|child| wait(*child, 0).1 == 0);
+    checks.that("large files at the same time", ok);
+    checks.that(
+        &format!("a sleeper interrupts the kernel ({latest} ms late)"),
+        latest <= 10,
+    );
+
+    let mut times: Vec<u64> = (0..21)
+        .map(|_| {
+            let start = nanos();
+            let _ = sys::nanosleep(&sys::Timespec {
+                tv_sec: 0,
+                tv_nsec: 1_000_000,
+            });
+            nanos() - start
+        })
+        .collect();
+    times.sort_unstable();
+    let micros = times[10] / 1000;
+    checks.that(
+        &format!("1 ms of sleep takes {micros} us"),
+        (1000..2000).contains(&micros),
     );
 }
 
@@ -1219,72 +1329,174 @@ fn check_shared_memory(checks: &mut Checks) {
     checks.is("memory that changes under threads", status as isize, 0);
 }
 
+/// Does things of all kinds until `end`. Returns 0, or the number of what failed.
+fn work(index: i32, end: u64) -> i32 {
+    const KINDS: i32 = 9;
+    let mut round = index;
+    while millis() < end {
+        round += 1;
+        let ok = match round % KINDS {
+            0 => status_of(move || round & 0x7f) == exited(round & 0x7f),
+            1 => work_with_signals(),
+            2 => work_with_pipe(),
+            3 => {
+                let threads: Vec<Thread> = (0..3)
+                    .map(|value| Thread::new(|value| value as i32, value))
+                    .collect();
+                let results = threads.iter().map(Thread::join);
+                results
+                    .zip(0..)
+                    .all(|(found, value)| found == exited(value))
+            }
+            4 => work_with_file(index),
+            5 => {
+                let status = status_of(|| {
+                    let args = [c"true".as_ptr().cast(), ptr::null()];
+                    let _ = sys::execve(c"/bin/true".as_ptr().cast(), args.as_ptr(), &ptr::null());
+                    1
+                });
+                status == 0
+            }
+            6 => work_with_memory(),
+            7 => {
+                let all = cpus();
+                let one = 1 << (round as u32 % all.count_ones());
+                let ok = sys::sched_setaffinity(0, one) == 0 && cpus() == one;
+                ok && sys::sched_setaffinity(0, all) == 0
+            }
+            _ => {
+                let start = millis();
+                let _ = sleep(3);
+                millis() >= start + 3
+            }
+        };
+        if !ok {
+            return 1 + round % KINDS;
+        }
+    }
+    0
+}
+
+fn work_with_signals() -> bool {
+    let child = spawn(|| {
+        loop {
+            core::hint::spin_loop();
+        }
+    });
+    let _ = sys::kill(child, SIGSTOP);
+    let _ = sys::kill(child, SIGCONT);
+    let _ = sys::kill(child, SIGKILL);
+    wait(child, 0) == (child, SIGKILL.into())
+}
+
+fn work_with_pipe() -> bool {
+    const LEN: usize = 5000;
+    let ends = pipe();
+    let child = spawn(|| sys::write(ends[1], &[7; LEN]) as i32 / 100);
+    let mut data = [0; LEN];
+    let mut len = 0;
+    while len < LEN {
+        match sys::read(ends[0], &mut data[len..]) {
+            count @ 1.. => len += count as usize,
+            _ => break,
+        }
+    }
+    close(ends);
+    wait(child, 0).1 == exited(50) && data == [7; LEN]
+}
+
+fn work_with_file(index: i32) -> bool {
+    const LEN: usize = 9000;
+    let path = format!("/root/proc_check_{index}");
+    let path = cstr(path.as_bytes());
+    let mut data = [0; LEN];
+    let value = index as u8 + 1;
+    let fd = sys::open(path.as_ptr(), 0o1102, 0o600) as i32;
+    let ok = sys::write(fd, &[value; LEN]) == LEN as isize
+        && sys::lseek(fd, 0, 0) == 0
+        && sys::read(fd, &mut data) == LEN as isize
+        && data == [value; LEN];
+    let _ = sys::close(fd);
+    ok && sys::unlink(path.as_ptr()) == 0
+}
+
+/// A child and its parent write to the same pages, which each of them then copies.
+fn work_with_memory() -> bool {
+    const LEN: usize = 64 * 4096;
+    let area = sys::mmap(0, LEN, 3, 0x22, -1, 0);
+    if area < 0 {
+        return false;
+    }
+    let fill = |value: u8| {
+        for place in (area as usize..area as usize + LEN).step_by(512) {
+            // SAFETY: just mapped, and used only here.
+            unsafe { (place as *mut u8).write_volatile(value) };
+        }
+    };
+    let has_only = |value: u8| {
+        (area as usize..area as usize + LEN)
+            .step_by(512)
+            // SAFETY: as above.
+            .all(|place| unsafe { (place as *const u8).read_volatile() } == value)
+    };
+    fill(1);
+    let child = spawn(|| {
+        fill(2);
+        i32::from(!has_only(2))
+    });
+    fill(3);
+    let ok = has_only(3) && wait(child, 0).1 == 0;
+    sys::munmap(area as usize, LEN) == 0 && ok
+}
+
 /// Everything at once, on all CPUs.
 fn check_stress(checks: &mut Checks) {
+    let end = millis() + 1500;
     let children: Vec<isize> = (0..6)
-        .map(|index| {
-            spawn(move || {
-                let end = millis() + 1500;
-                let mut round = index;
-                while millis() < end {
-                    round += 1;
-                    let ok = match round % 5 {
-                        0 => status_of(move || round & 0x7f) == exited(round & 0x7f),
-                        1 => {
-                            let child = spawn(|| {
-                                loop {
-                                    core::hint::spin_loop();
-                                }
-                            });
-                            let _ = sys::kill(child, SIGSTOP);
-                            let _ = sys::kill(child, SIGCONT);
-                            let _ = sys::kill(child, SIGKILL);
-                            wait(child, 0) == (child, SIGKILL.into())
-                        }
-                        2 => {
-                            let ends = pipe();
-                            let child = spawn(|| sys::write(ends[1], &[7; 5000]) as i32 / 100);
-                            let mut data = vec![0; 5000];
-                            let mut len = 0;
-                            while len < data.len() {
-                                match sys::read(ends[0], &mut data[len..]) {
-                                    count @ 1.. => len += count as usize,
-                                    _ => break,
-                                }
-                            }
-                            close(ends);
-                            wait(child, 0).1 == exited(50) && data.iter().all(|byte| *byte == 7)
-                        }
-                        3 => {
-                            let threads: Vec<Thread> = (0..3)
-                                .map(|value| Thread::new(|value| value as i32, value))
-                                .collect();
-                            let mut results = threads.iter().map(Thread::join);
-                            results
-                                .by_ref()
-                                .zip(0..)
-                                .all(|(found, value)| found == exited(value))
-                        }
-                        _ => {
-                            let path = format!("/tmp/proc_check_{index}");
-                            let path = cstr(path.as_bytes());
-                            let fd = sys::open(path.as_ptr(), 0o1102, 0o600) as i32;
-                            let ok = sys::write(fd, &[3; 9000]) == 9000;
-                            let _ = sys::close(fd);
-                            ok && sys::unlink(path.as_ptr()) == 0
-                        }
-                    };
-                    if !ok {
-                        return 1 + round % 5;
-                    }
-                }
-                0
-            })
-        })
+        .map(|index| spawn(move || work(index, end)))
         .collect();
     for child in children {
-        checks.is("everything at once", wait(child, 0).1 as isize, 0);
+        let status = wait(child, 0).1 as isize;
+        checks.is("everything at once", status, 0);
     }
+}
+
+fn free_memory() -> u64 {
+    let mut info = sys::SysInfo::default();
+    let _ = sys::sysinfo(&mut info);
+    u64::from_le_bytes(info.bytes[40..48].try_into().unwrap_or([0; 8]))
+}
+
+/// The same for a long time. New programs start every ten seconds, and what the system
+/// has lost since the first ones is shown.
+fn stress(seconds: u64) -> i32 {
+    let count = cpus().count_ones() as i32 * 3;
+    let start = millis();
+    let mut first = None;
+    let mut latest = 0;
+    while millis() < start + seconds * 1000 {
+        let end = millis() + 10_000;
+        let children: Vec<isize> = (0..count)
+            .map(|index| spawn(move || work(index, end)))
+            .collect();
+        latest = latest.max(latest_wake_up(400));
+        for child in children {
+            let status = wait(child, 0).1;
+            if status != 0 {
+                print(&format!("proc_check: stress FAILED: status {status:#x}\n"));
+                return 1;
+            }
+        }
+        let free = free_memory();
+        let first = *first.get_or_insert(free);
+        print(&format!(
+            "proc_check: {} s, {} KiB lost, {latest} ms late at most\n",
+            (millis() - start) / 1000,
+            first as i64 / 1024 - free as i64 / 1024,
+        ));
+    }
+    print("proc_check: stress passed\n");
+    0
 }
 
 fn run_all(is_verbose: bool) -> i32 {
@@ -1368,10 +1580,14 @@ fn main(args: &[&[u8]]) -> i32 {
         None => run_all(false),
         Some(b"verbose") => run_all(true),
         Some(b"speed") => measure(),
+        Some(b"stress") => {
+            let seconds = args.get(2).and_then(|text| str::from_utf8(text).ok());
+            stress(seconds.and_then(|text| text.parse().ok()).unwrap_or(60))
+        }
         // Used by the checks themselves.
         Some(b"pid") => (sys::getpid() & 0x7f) as i32,
         Some(_) => {
-            print("usage: proc_check [speed|verbose]\n");
+            print("usage: proc_check [speed|verbose|stress <seconds>]\n");
             2
         }
     }

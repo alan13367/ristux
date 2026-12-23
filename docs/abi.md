@@ -250,7 +250,7 @@ The current Linux-like syscall surface is:
 | 218 | `set_tid_address` | Sets the address cleared when the thread exits. |
 | 221 | `fadvise64` | Accepted as a hint without effect. |
 | 228 | `clock_gettime` | Realtime and monotonic clocks, and the time that the process or thread spent on a CPU, to the nanosecond. |
-| 229 | `clock_getres` | Always one nanosecond. Sleeps end on a timer tick of 10 ms. |
+| 229 | `clock_getres` | Always one nanosecond. Sleeps are timed exactly; on a computer without a usable APIC timer they end on a tick of 10 ms. |
 | 231 | `exit_group` | Terminates all threads of the process. |
 | 235 | `utimes` | Sets access and modification time from `struct timeval[2]`, or to now. |
 | 257 | `openat` | `open` semantics relative to `AT_FDCWD` or a directory descriptor. |

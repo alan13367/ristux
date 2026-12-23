@@ -2,7 +2,7 @@
 
 use core::{
     ptr,
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 use super::tsc;
@@ -31,7 +31,6 @@ const TIMER_DIVIDE: usize = 0x3e0;
 const SOFTWARE_ENABLE: u32 = 1 << 8;
 pub const SPURIOUS_VECTOR: u8 = 0xff;
 const MASKED: u32 = 1 << 16;
-const TIMER_PERIODIC: u32 = 1 << 17;
 const DIVIDE_BY_16: u32 = 0b0011;
 
 const MADT_IO_APIC: u8 = 1;
@@ -137,37 +136,35 @@ fn send(apic_id: u32, command: u32) {
     write(ICR_LOW, command);
 }
 
-/// What `start_timer` found out, which is the same for all CPUs.
-static TIMER_COUNT: AtomicU32 = AtomicU32::new(0);
+/// How fast the timers count, in Hz. It is the same for all CPUs.
+static TIMER_RATE: AtomicU64 = AtomicU64::new(0);
 
-/// Starts periodic interrupts on another CPU, as fast as on the first one.
-pub fn start_timer_again(vector: u8) {
-    write(TIMER_DIVIDE, DIVIDE_BY_16);
-    write(LVT_TIMER, TIMER_PERIODIC | u32::from(vector));
-    write(TIMER_INITIAL, TIMER_COUNT.load(Ordering::Relaxed));
-}
-
-/// Starts periodic interrupts on this CPU. Needs a running TSC clock.
-pub fn start_timer(vector: u8, hz: u32) -> bool {
+/// Measures how fast the timer counts. Needs a running TSC clock.
+pub fn measure_timer() -> bool {
     write(TIMER_DIVIDE, DIVIDE_BY_16);
     write(LVT_TIMER, MASKED);
     write(TIMER_INITIAL, u32::MAX);
     tsc::delay_us(10_000);
-    let per_second = u64::from(u32::MAX - read(TIMER_CURRENT)) * 100;
+    let rate = u64::from(u32::MAX - read(TIMER_CURRENT)) * 100;
     write(TIMER_INITIAL, 0);
-    let count = per_second / u64::from(hz);
-    if count == 0 || count > u64::from(u32::MAX) {
-        return false;
-    }
-    write(LVT_TIMER, TIMER_PERIODIC | u32::from(vector));
-    write(TIMER_INITIAL, count as u32);
-    TIMER_COUNT.store(count as u32, Ordering::Relaxed);
-    crate::println!(
-        "Local APIC timer: {} kHz, {} interrupts/s.",
-        per_second / 1000,
-        hz
-    );
-    true
+    TIMER_RATE.store(rate, Ordering::Relaxed);
+    crate::println!("Local APIC timer: {} kHz.", rate / 1000);
+    rate >= 100_000
+}
+
+/// Prepares the timer of this CPU for `set_timer`.
+pub fn init_timer(vector: u8) {
+    write(TIMER_DIVIDE, DIVIDE_BY_16);
+    write(LVT_TIMER, u32::from(vector));
+}
+
+/// Interrupts this CPU once, after so many nanoseconds or somewhat earlier if that is
+/// long. Replaces what was set before.
+pub fn set_timer(nanos: u64) {
+    const LONGEST: u64 = 1_000_000_000;
+    let rate = TIMER_RATE.load(Ordering::Relaxed);
+    let count = nanos.min(LONGEST) * rate / LONGEST + 1;
+    write(TIMER_INITIAL, count.min(u32::MAX.into()) as u32);
 }
 
 /// Sends a legacy ISA interrupt to this CPU through the I/O APIC.

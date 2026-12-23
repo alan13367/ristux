@@ -106,9 +106,10 @@ pub struct Entity {
     deadline: i64,
     /// How much the thread got too little when it left its last queue.
     lag: i64,
+    /// When that was.
+    left_at: u64,
     /// What is left for a thread with `RoundRobin`.
     turn: u64,
-    is_new: bool,
     /// Lets others go first once.
     gives_way: bool,
 }
@@ -120,8 +121,8 @@ impl Entity {
             vruntime: 0,
             deadline: 0,
             lag: 0,
+            left_at: 0,
             turn: ROUND_ROBIN_SLICE,
-            is_new: true,
             gives_way: false,
         }
     }
@@ -253,14 +254,14 @@ impl<T> RunQueue<T> {
         if entity.is_fair() {
             self.place(&mut entity);
         }
-        entity.is_new = false;
         self.waiting.push(Waiting { entity, thread });
         self.update_average();
         self.is_preempted_by(&entity)
     }
 
     /// Gives a thread the virtual time with which it is as far ahead or behind as it
-    /// was in its last queue.
+    /// was in its last queue. Those who were ahead when they went to sleep are so by
+    /// less, because the others went on.
     fn place(&self, entity: &mut Entity) {
         let own = i128::from(entity.parameters.weight());
         let others: i128 = self
@@ -272,13 +273,14 @@ impl<T> RunQueue<T> {
         if others > 0 {
             // The thread also moves the average.
             lag = lag * (others + own) / others;
+            if lag < 0 {
+                let asleep = i128::from(self.counted.saturating_sub(entity.left_at));
+                lag = (lag + asleep * i128::from(NORMAL_WEIGHT) / others).min(0);
+            }
         }
         entity.vruntime = self.average - lag as i64;
-        entity.deadline = entity.next_deadline();
-        if entity.is_new {
-            // A new thread should start soon, but not get more for that.
-            entity.deadline -= entity.parameters.virtual_time(SLICE) / 2;
-        }
+        // A short first turn, so that it starts soon. It does not get more for that.
+        entity.deadline = entity.vruntime + entity.parameters.virtual_time(SLICE / 4);
     }
 
     fn is_preempted_by(&self, new: &Entity) -> bool {
@@ -326,6 +328,28 @@ impl<T> RunQueue<T> {
             current.gives_way = true;
         }
         self.next() != Next::Current
+    }
+
+    /// Nanoseconds until `is_turn_over` can be true, if nothing else happens.
+    pub fn time_left(&self) -> Option<u64> {
+        let current = self.current.as_ref()?;
+        if self.waiting.is_empty() {
+            return None;
+        }
+        let others = || self.waiting.iter().map(|waiting| &waiting.entity);
+        if current.is_fair() {
+            let left = (current.deadline - current.vruntime).max(0) as u64;
+            let turn = left.saturating_mul(current.parameters.weight()) / NORMAL_WEIGHT;
+            // Real-time threads wait only until their next period.
+            let period = (self.period_start + REAL_TIME_PERIOD).saturating_sub(self.counted);
+            let has_urgent = others().any(|entity| !entity.is_fair());
+            return Some(if has_urgent { turn.min(period) } else { turn });
+        }
+        let share = REAL_TIME_SHARE.saturating_sub(self.real_time_used);
+        let is_shared = others().any(Entity::is_fair);
+        let takes_turns = current.parameters.policy == Policy::RoundRobin;
+        let turn = takes_turns.then_some(current.turn);
+        turn.into_iter().chain(is_shared.then_some(share)).min()
     }
 
     /// The thread that runs lets others go first, if there are any.
@@ -430,6 +454,7 @@ impl<T> RunQueue<T> {
         } else {
             0
         };
+        entity.left_at = self.counted;
         entity
     }
 

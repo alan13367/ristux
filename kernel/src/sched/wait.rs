@@ -5,6 +5,7 @@
 //! missed. An event only means that it is worth checking again.
 
 use alloc::{sync::Arc, vec::Vec};
+use core::sync::atomic::Ordering;
 
 use super::{Thread, schedule, wake};
 use crate::{process::Pid, sync::spinlock::SpinLock};
@@ -252,7 +253,11 @@ fn wait<T>(
     let thread = registration.thread;
     let _timer = deadline.map(|deadline| super::timer::start(thread, deadline));
     let is_interrupted = || stops_for_signals && thread.is_interrupted();
-    let is_late = || deadline.is_some_and(|deadline| crate::time::uptime_nanos() >= deadline);
+    let is_late = || {
+        deadline.is_some_and(|deadline| {
+            thread.is_late.load(Ordering::SeqCst) || crate::time::uptime_nanos() >= deadline
+        })
+    };
     loop {
         registration.take_notified();
         if let Some(value) = check() {

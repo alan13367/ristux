@@ -95,6 +95,8 @@ pub struct Thread {
     pub(super) must_move: AtomicBool,
     /// Whether a CPU still uses its stack.
     pub(super) on_cpu: AtomicBool,
+    /// The time for which it waits is over.
+    pub(super) is_late: AtomicBool,
     /// Set by others when it has to look at its signals.
     is_interrupted: AtomicBool,
     /// Until when a call that starts again was waiting, or 0.
@@ -133,6 +135,7 @@ impl Thread {
             runtime: AtomicU64::new(0),
             must_move: AtomicBool::new(false),
             on_cpu: AtomicBool::new(false),
+            is_late: AtomicBool::new(false),
             is_interrupted: AtomicBool::new(false),
             resume_deadline: AtomicU64::new(0),
             mutexes: AtomicU32::new(0),

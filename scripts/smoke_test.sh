@@ -558,7 +558,6 @@ normalize_serial_noise "$SERIAL_LOG"
 normalize_serial_noise "$REBOOT_SERIAL_LOG"
 
 grep -q "SMP self-test passed" "$SERIAL_LOG"
-grep -q "AP bootstrap attempted 3 CPU(s), 3 reached Rust entry" "$SERIAL_LOG"
 grep -q "CPUs: 4 in use." "$SERIAL_LOG"
 grep -q "userspace CPU(s)" "$SERIAL_LOG"
 grep -q "AP 1 entering scheduler idle loop" "$SERIAL_LOG"

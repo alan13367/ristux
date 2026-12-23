@@ -34,7 +34,7 @@ pub use wait::{
 use queue::{Entity, RunQueue};
 
 use crate::{
-    arch::x86_64::{apic, fpu, gdt, instructions},
+    arch::x86_64::{apic, fpu, gdt, instructions, interrupts},
     memory::paging,
     process::{Memory, Pid},
     sync::spinlock::{SpinLock, SpinLockGuard},
@@ -46,11 +46,15 @@ pub const FLUSH_VECTOR: u8 = 0xf0;
 pub const RESCHEDULE_VECTOR: u8 = 0xf1;
 pub const HALT_VECTOR: u8 = 0xf2;
 
-/// After how many ticks a busy CPU compares itself with the others.
-const BALANCE_TICKS: u64 = 5;
-/// After how many ticks it also takes a thread if that only changes whose turn it is to
-/// share a CPU.
-const ROTATE_TICKS: u64 = 20;
+/// How often a busy CPU compares itself with the others, in nanoseconds.
+const BALANCE_TIME: u64 = 50_000_000;
+/// After how many comparisons it also takes a thread if that only changes whose turn it
+/// is to share a CPU.
+const ROTATE_ROUNDS: u64 = 4;
+/// How often the first CPU looks after devices.
+const DEVICE_TIME: u64 = 10_000_000;
+/// Timer interrupts do not follow each other faster than this.
+const SHORTEST_TIMER: u64 = 20_000;
 
 const IA32_FS_BASE: u32 = 0xc000_0100;
 const IA32_GS_BASE: u32 = 0xc000_0101;
@@ -75,7 +79,11 @@ struct Cpu {
     locks: AtomicUsize,
     needs_schedule: AtomicBool,
     switches: AtomicU64,
-    ticks: AtomicU64,
+    /// For when the timer of this CPU is set.
+    timer: AtomicU64,
+    /// When it looks at the other CPUs again, and how often it has done so.
+    balance_at: AtomicU64,
+    balance_rounds: AtomicU64,
     /// The page tables in use, as in `Thread::root`.
     root: AtomicUsize,
     /// How often others asked this CPU to forget addresses, and up to which of these
@@ -106,7 +114,9 @@ impl Cpu {
             locks: AtomicUsize::new(0),
             needs_schedule: AtomicBool::new(false),
             switches: AtomicU64::new(0),
-            ticks: AtomicU64::new(0),
+            timer: AtomicU64::new(u64::MAX),
+            balance_at: AtomicU64::new(0),
+            balance_rounds: AtomicU64::new(0),
             root: AtomicUsize::new(0),
             flushes_wanted: AtomicU64::new(0),
             flushes_done: AtomicU64::new(0),
@@ -252,7 +262,7 @@ pub fn current_cpu() -> usize {
     if !is_ready() {
         return 0;
     }
-    this_cpu().index.load(Ordering::Relaxed)
+    instructions::without_interrupts(|| this_cpu().index())
 }
 
 /// The thread that runs this code. It exists for as long as the code runs.
@@ -299,17 +309,22 @@ pub fn count_lock(is_taken: bool) {
     locks.store(new, Ordering::Relaxed);
 }
 
+fn has_locks() -> bool {
+    is_ready() && instructions::without_interrupts(|| this_cpu().locks.load(Ordering::Relaxed) != 0)
+}
+
 /// Panics where a thread must not sleep. This finds mistakes even if there is no reason
 /// to sleep at the moment.
 pub fn assert_can_sleep() {
-    // The CPU cannot change while a spin lock is held, and otherwise this is 0.
-    let has_lock = is_ready() && this_cpu().locks.load(Ordering::Relaxed) != 0;
-    assert!(!has_lock, "sleeping with a spin lock, or in an interrupt");
+    assert!(
+        !has_locks(),
+        "sleeping with a spin lock, or in an interrupt"
+    );
 }
 
 /// Only the thread of a program always has something to go on with afterwards.
 fn can_sleep() -> bool {
-    current().is_some_and(Thread::is_program) && this_cpu().locks.load(Ordering::Relaxed) == 0
+    current().is_some_and(Thread::is_program) && !has_locks()
 }
 
 /// Runs the handler of a device, which must not sleep.
@@ -391,7 +406,8 @@ fn add(cpu: &Cpu, queue: &mut RunQueue, thread: Arc<Thread>) {
     thread.is_queued.store(true, Ordering::Relaxed);
     let is_urgent = queue.add(entity, thread);
     cpu.publish(queue);
-    if is_urgent {
+    // Alone, the thread that runs had no turn that could end.
+    if is_urgent || queue.waiting() == 1 || entity.parameters.is_real_time() {
         cpu.kick();
     }
     // Somebody has to wait here. A free CPU takes a thread when it is woken.
@@ -554,31 +570,53 @@ pub fn allowed_cpus(thread: &Thread) -> u64 {
 pub fn schedule() {
     let had_interrupts = instructions::interrupts_enabled();
     instructions::disable_interrupts();
-    let cpu = this_cpu();
     assert!(
-        cpu.locks.load(Ordering::Relaxed) == 0,
+        this_cpu().locks.load(Ordering::Relaxed) == 0,
         "a thread would sleep with a spin lock"
     );
-    cpu.needs_schedule.store(false, Ordering::Relaxed);
-    if let Some(next) = choose_next(cpu) {
-        switch_to(cpu, next);
-    }
+    switch(false);
     if had_interrupts {
         instructions::enable_interrupts();
     }
 }
 
+/// Lets a more urgent thread run in the middle of the kernel. An interrupt calls this
+/// before it returns. Normally no spin lock is held then, because they turn interrupts
+/// off.
+pub fn preempt() {
+    // The idle thread calls `schedule` anyway.
+    if is_ready() && needs_schedule() && !this_cpu().is_idle() && !has_locks() {
+        switch(true);
+    }
+}
+
+/// Interrupts are off.
+fn switch(is_preempted: bool) {
+    let cpu = this_cpu();
+    cpu.needs_schedule.store(false, Ordering::Relaxed);
+    if let Some(next) = choose_next(cpu, is_preempted) {
+        switch_to(cpu, next);
+    }
+}
+
 /// Returns nothing if the current thread goes on.
-fn choose_next(cpu: &Cpu) -> Option<Arc<Thread>> {
+fn choose_next(cpu: &Cpu, is_preempted: bool) -> Option<Arc<Thread>> {
     let current = cpu.current();
     let was_idle = cpu.is_idle();
     let mut queue = cpu.queue.lock();
-    queue.count_time(crate::time::uptime_nanos());
+    let now = crate::time::uptime_nanos();
+    queue.count_time(now);
     current
         .runtime
         .fetch_add(queue.take_used(), Ordering::Relaxed);
     let is_runnable = current.is_runnable();
-    let stays = !was_idle && is_runnable && current.may_use(cpu.index());
+    let is_allowed = current.may_use(cpu.index());
+    // A thread that was interrupted while it prepared to sleep has not checked yet
+    // whether it still has to, so it must go on. It may also not move now.
+    let stays = !was_idle && (is_preempted || is_runnable && is_allowed);
+    if stays && !is_allowed {
+        cpu.needs_schedule.store(true, Ordering::Relaxed);
+    }
     if !was_idle && !stays {
         if let Some(entity) = queue.remove_current() {
             *current.entity.lock() = entity;
@@ -621,6 +659,12 @@ fn choose_next(cpu: &Cpu) -> Option<Arc<Thread>> {
         }
     };
     cpu.publish(&queue);
+    if let Some(left) = queue.time_left() {
+        set_timer(now + left);
+    }
+    if queue.current().is_some() {
+        set_timer(cpu.balance_at.load(Ordering::Relaxed).max(now));
+    }
     next
 }
 
@@ -760,21 +804,61 @@ fn run_or_halt() {
     }
 }
 
-/// Called by the timer interrupt of each CPU.
-pub fn tick() {
-    let now = crate::time::uptime_nanos();
-    let cpu = this_cpu();
-    if cpu.index() == 0 {
-        timer::wake_expired(now);
-    }
-    let ticks = cpu.ticks.fetch_add(1, Ordering::Relaxed) + 1;
-    if cpu.is_idle() {
-        // Looks for threads that wait elsewhere.
-        if online().any(|other| other.waiting.load(Ordering::Relaxed) > 0) {
-            cpu.needs_schedule.store(true, Ordering::Relaxed);
-        }
+/// Makes the timer of this CPU interrupt at this time, unless it does so earlier.
+/// Interrupts are off.
+fn set_timer(at: u64) {
+    if !is_ready() {
         return;
     }
+    let cpu = this_cpu();
+    if at < cpu.timer.load(Ordering::Relaxed) {
+        cpu.timer.store(at, Ordering::Relaxed);
+        let left = at.saturating_sub(crate::time::uptime_nanos());
+        interrupts::set_timer(left.max(SHORTEST_TIMER));
+    }
+}
+
+/// Called by the timer interrupt of each CPU. The first one also calls `drive_devices`
+/// regularly.
+pub fn handle_timer(drive_devices: impl FnOnce()) {
+    static DEVICES_AT: AtomicU64 = AtomicU64::new(0);
+
+    if !is_ready() {
+        drive_devices();
+        interrupts::set_timer(DEVICE_TIME);
+        return;
+    }
+    let now = crate::time::uptime_nanos();
+    let cpu = this_cpu();
+    cpu.timer.store(u64::MAX, Ordering::Relaxed);
+    timer::wake_expired(now);
+    if cpu.index() == 0 {
+        // The old timer comes regularly by itself.
+        if now >= DEVICES_AT.load(Ordering::Relaxed) || !interrupts::uses_apic() {
+            DEVICES_AT.store(now + DEVICE_TIME, Ordering::Relaxed);
+            drive_devices();
+        }
+        set_timer(DEVICES_AT.load(Ordering::Relaxed));
+    }
+    if !cpu.is_idle() {
+        check_turn(cpu, now);
+        if now >= cpu.balance_at.load(Ordering::Relaxed) {
+            // Not all CPUs at the same time.
+            let offset = cpu.index() as u64 * BALANCE_TIME / MAX_CPUS as u64;
+            let next = (now / BALANCE_TIME + 1) * BALANCE_TIME + offset;
+            cpu.balance_at.store(next, Ordering::Relaxed);
+            let round = cpu.balance_rounds.fetch_add(1, Ordering::Relaxed);
+            balance(cpu, round.is_multiple_of(ROTATE_ROUNDS));
+        }
+        set_timer(cpu.balance_at.load(Ordering::Relaxed));
+    }
+    if let Some(at) = timer::next(cpu.index()) {
+        set_timer(at);
+    }
+}
+
+/// Looks whether another thread should run on this CPU, or one from here elsewhere.
+fn check_turn(cpu: &Cpu, now: u64) {
     let mut queue = cpu.queue.lock();
     queue.count_time(now);
     let used = queue.take_used();
@@ -782,24 +866,23 @@ pub fn tick() {
     if queue.is_turn_over() {
         cpu.needs_schedule.store(true, Ordering::Relaxed);
     }
-    drop(queue);
-    // Not all CPUs at the same time.
-    let turn = ticks + cpu.index() as u64;
-    if turn.is_multiple_of(BALANCE_TICKS) {
-        balance(cpu, turn.is_multiple_of(ROTATE_TICKS));
+    if let Some(left) = queue.time_left() {
+        set_timer(now + left);
+    }
+    if queue.waiting() > 0
+        && let Some(free) = online().find(|other| other.is_free())
+    {
+        free.kick();
     }
 }
 
 /// Nanoseconds that a thread has spent on a CPU.
 pub fn runtime(thread: &Thread) -> u64 {
-    if current().is_some_and(|current| ptr::eq(current, thread)) {
-        instructions::without_interrupts(|| {
-            let mut queue = this_cpu().queue.lock();
-            queue.count_time(crate::time::uptime_nanos());
-            thread
-                .runtime
-                .fetch_add(queue.take_used(), Ordering::Relaxed);
-        });
+    let (cpu, mut queue) = lock_queue_of(thread);
+    if ptr::eq(cpu.current.load(Ordering::Relaxed), thread) {
+        queue.count_time(crate::time::uptime_nanos());
+        let used = queue.take_used();
+        thread.runtime.fetch_add(used, Ordering::Relaxed);
     }
     thread.runtime.load(Ordering::Relaxed)
 }
@@ -860,7 +943,7 @@ pub fn halt_others() {
 
 /// Whether the current thread should let others run before it returns to its program.
 pub fn needs_schedule() -> bool {
-    this_cpu().needs_schedule.load(Ordering::SeqCst)
+    instructions::without_interrupts(|| this_cpu().needs_schedule.load(Ordering::SeqCst))
 }
 
 pub fn current_process() -> Option<Pid> {

@@ -33,11 +33,9 @@ pub fn init() {
     }
     let clock = tsc::init();
     let local_apic = apic::init_local();
-    if clock
-        && local_apic
-        && apic::route_isa_irq(1, KEYBOARD_VECTOR)
-        && apic::start_timer(TIMER_VECTOR, config::PIT_TARGET_HZ)
-    {
+    if clock && local_apic && apic::route_isa_irq(1, KEYBOARD_VECTOR) && apic::measure_timer() {
+        apic::init_timer(TIMER_VECTOR);
+        apic::set_timer(0);
         USING_APIC.store(true, Ordering::Release);
         apic::route_isa_irq(4, SERIAL_VECTOR);
         crate::println!("Interrupts: APIC timer and keyboard enabled.");
@@ -60,11 +58,16 @@ pub fn uses_apic() -> bool {
     USING_APIC.load(Ordering::Acquire)
 }
 
-pub fn timer_tick() {
-    crate::sched::tick();
-    if crate::sched::current_cpu() == 0 {
-        drive_devices();
+/// Interrupts this CPU after so many nanoseconds. The old timer cannot do that, and
+/// interrupts all the time instead.
+pub fn set_timer(nanos: u64) {
+    if uses_apic() {
+        apic::set_timer(nanos);
     }
+}
+
+pub fn timer_interrupt() {
+    crate::sched::handle_timer(drive_devices);
     end_of_interrupt(0);
 }
 

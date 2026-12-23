@@ -538,6 +538,7 @@ extern "C" fn page_fault_dispatch(frame: &mut TrapFrame) {
 #[unsafe(no_mangle)]
 extern "C" fn before_return_to_user(frame: &mut TrapFrame) {
     loop {
+        super::instructions::disable_interrupts();
         if crate::sched::needs_schedule() {
             crate::sched::schedule();
         } else if crate::sched::current().is_some_and(|thread| thread.is_interrupted()) {
@@ -548,19 +549,30 @@ extern "C" fn before_return_to_user(frame: &mut TrapFrame) {
     }
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn timer_interrupt_dispatch(_frame: &mut TrapFrame) {
-    crate::sched::in_interrupt(super::interrupts::timer_tick);
+/// Lets a more urgent thread run although the kernel was interrupted, and not a program.
+/// That one is taken care of on the way back to it.
+fn switch_if_needed(frame: &TrapFrame) {
+    if !frame.is_user() {
+        crate::sched::preempt();
+    }
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn keyboard_interrupt_dispatch(_frame: &mut TrapFrame) {
+extern "C" fn timer_interrupt_dispatch(frame: &mut TrapFrame) {
+    crate::sched::in_interrupt(super::interrupts::timer_interrupt);
+    switch_if_needed(frame);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn keyboard_interrupt_dispatch(frame: &mut TrapFrame) {
     crate::sched::in_interrupt(super::interrupts::keyboard_interrupt);
+    switch_if_needed(frame);
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn serial_interrupt_dispatch(_frame: &mut TrapFrame) {
+extern "C" fn serial_interrupt_dispatch(frame: &mut TrapFrame) {
     crate::sched::in_interrupt(super::interrupts::serial_interrupt);
+    switch_if_needed(frame);
 }
 
 /// Another CPU has changed page tables that this one uses.
@@ -573,8 +585,9 @@ extern "C" fn flush_interrupt_dispatch(_frame: &mut TrapFrame) {
 /// Another CPU wants this one to enter the kernel. What it should do there is noted
 /// elsewhere, and found on the way back to the program.
 #[unsafe(no_mangle)]
-extern "C" fn reschedule_interrupt_dispatch(_frame: &mut TrapFrame) {
+extern "C" fn reschedule_interrupt_dispatch(frame: &mut TrapFrame) {
     super::apic::end_of_interrupt();
+    switch_if_needed(frame);
 }
 
 #[unsafe(no_mangle)]
