@@ -18,12 +18,17 @@ const FILES: [&str; 7] = [
 ];
 /// A process has its directory at `pid * 16`, and its files after it.
 const PROCESS_SPACE: Ino = 16;
+/// The directory about the network, and its files after it.
+const NETWORK: Ino = 12;
+const NETWORK_FILES: [&str; 2] = ["pnp", "sockets"];
 const PROCESS_FILES: [&str; 2] = ["status", "cmdline"];
 
 enum Node {
     Root,
     /// A link to the process that asks.
     Current,
+    Network,
+    NetworkFile(&'static str),
     File(&'static str),
     Process(process::Pid),
     ProcessFile(process::Pid, &'static str),
@@ -45,7 +50,11 @@ fn node(ino: Ino) -> FsResult<Node> {
     match ino {
         ROOT => Some(Node::Root),
         SELF => Some(Node::Current),
-        FIRST_FILE..PROCESS_SPACE => FILES
+        NETWORK => Some(Node::Network),
+        NETWORK..PROCESS_SPACE => NETWORK_FILES
+            .get((ino - NETWORK) as usize - 1)
+            .map(|name| Node::NetworkFile(name)),
+        FIRST_FILE..NETWORK => FILES
             .get((ino - FIRST_FILE) as usize)
             .map(|name| Node::File(name)),
         _ => of_process(ino),
@@ -71,9 +80,9 @@ pub fn stats() -> VolumeStats {
 pub fn info(ino: Ino) -> FsResult<NodeInfo> {
     let mut owner = (0, 0);
     let (kind, mode) = match node(ino)? {
-        Node::Root => (NodeKind::Directory, 0o555),
+        Node::Root | Node::Network => (NodeKind::Directory, 0o555),
         Node::Current => (NodeKind::Symlink, 0o777),
-        Node::File(_) => (NodeKind::File, 0o444),
+        Node::File(_) | Node::NetworkFile(_) => (NodeKind::File, 0o444),
         Node::Process(pid) => {
             owner = process::owner(pid).ok_or(VfsError::NotFound)?;
             (NodeKind::Directory, 0o555)
@@ -104,6 +113,7 @@ pub fn lookup(directory: Ino, name: &str) -> FsResult<Option<Ino>> {
         Node::Root => Ok(match name {
             "." | ".." => Some(ROOT),
             "self" => Some(SELF),
+            "net" => Some(NETWORK),
             _ => match index(&FILES) {
                 Some(index) => Some(FIRST_FILE + index as Ino),
                 None => name
@@ -113,6 +123,11 @@ pub fn lookup(directory: Ino, name: &str) -> FsResult<Option<Ino>> {
                     .filter(|pid| process::process_exists(*pid))
                     .map(|pid| pid * PROCESS_SPACE),
             },
+        }),
+        Node::Network => Ok(match name {
+            "." => Some(directory),
+            ".." => Some(ROOT),
+            _ => index(&NETWORK_FILES).map(|index| directory + 1 + index as Ino),
         }),
         Node::Process(_) => Ok(match name {
             "." => Some(directory),
@@ -133,6 +148,7 @@ pub fn list(directory: Ino) -> FsResult<Vec<DirectoryEntry>> {
     match node(directory)? {
         Node::Root => {
             entries.push(entry("self", SELF, NodeKind::Symlink));
+            entries.push(entry("net", NETWORK, NodeKind::Directory));
             for (index, name) in FILES.iter().enumerate() {
                 entries.push(entry(name, FIRST_FILE + index as Ino, NodeKind::File));
             }
@@ -144,6 +160,11 @@ pub fn list(directory: Ino) -> FsResult<Vec<DirectoryEntry>> {
                     pid * PROCESS_SPACE,
                     NodeKind::Directory,
                 ));
+            }
+        }
+        Node::Network => {
+            for (index, name) in NETWORK_FILES.iter().enumerate() {
+                entries.push(entry(name, directory + 1 + index as Ino, NodeKind::File));
             }
         }
         Node::Process(_) => {
@@ -173,9 +194,11 @@ pub fn is_mounts(ino: Ino) -> bool {
 pub fn text(ino: Ino) -> FsResult<String> {
     match node(ino)? {
         Node::File(name) => Ok(file_text(name)),
+        Node::NetworkFile("pnp") => Ok(crate::net::resolver_text()),
+        Node::NetworkFile(_) => Ok(crate::net::sockets_text()),
         Node::ProcessFile(pid, name) => process_text(pid, name).ok_or(VfsError::NotFound),
         Node::Current => Err(VfsError::Invalid),
-        Node::Root | Node::Process(_) => Err(VfsError::IsDirectory),
+        Node::Root | Node::Network | Node::Process(_) => Err(VfsError::IsDirectory),
     }
 }
 
@@ -206,7 +229,7 @@ fn file_text(name: &str) -> String {
             let millis = crate::time::uptime_millis();
             format!("{}.{:02} 0.00\n", millis / 1000, millis % 1000 / 10)
         }
-        "netinfo" => network_text(),
+        "netinfo" => crate::net::describe(),
         "version" => String::from("ristux 0.1\n"),
         _ => String::new(),
     }
@@ -227,53 +250,4 @@ fn process_text(pid: process::Pid, name: &str) -> Option<String> {
         or_dash(info.exit_status.map(|status| status.to_string())),
         info.threads
     ))
-}
-
-fn network_text() -> String {
-    let ip = crate::net::local_ip();
-    let mac = crate::net::local_mac();
-    let stats = crate::net::stats();
-    let dhcp = crate::net::dhcp_status();
-
-    let subnet = crate::net::subnet_mask()
-        .map(|m| format!("{}.{}.{}.{}", m.0[0], m.0[1], m.0[2], m.0[3]))
-        .unwrap_or_else(|| String::from("none"));
-
-    let gateway = crate::net::gateway()
-        .map(|g| format!("{}.{}.{}.{}", g.0[0], g.0[1], g.0[2], g.0[3]))
-        .unwrap_or_else(|| String::from("none"));
-
-    let dns = crate::net::dns_server()
-        .map(|d| format!("{}.{}.{}.{}", d.0[0], d.0[1], d.0[2], d.0[3]))
-        .unwrap_or_else(|| String::from("none"));
-
-    format!(
-        "Interface: eth0\n\
-         MAC Address: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\n\
-         IP Address: {}.{}.{}.{}\n\
-         Subnet Mask: {}\n\
-         Default Gateway: {}\n\
-         DNS Server: {}\n\
-         DHCP Status: {}\n\
-         Rx Frames: {}\n\
-         Tx Frames: {}\n\
-         Arp Cache Entries: {}\n",
-        mac.0[0],
-        mac.0[1],
-        mac.0[2],
-        mac.0[3],
-        mac.0[4],
-        mac.0[5],
-        ip.0[0],
-        ip.0[1],
-        ip.0[2],
-        ip.0[3],
-        subnet,
-        gateway,
-        dns,
-        dhcp,
-        stats.rx_frames,
-        stats.tx_frames,
-        stats.arp_entries
-    )
 }

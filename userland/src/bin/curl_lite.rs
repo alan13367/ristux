@@ -5,57 +5,31 @@ extern crate alloc;
 extern crate ristux_userland;
 
 use alloc::vec::Vec;
-use ristux_userland::{io, sys};
+use ristux_userland::{io, net, sys};
 
-/// Address, host name and path.
-fn parse_target(arg: &[u8]) -> Option<([u8; 4], &[u8], &[u8])> {
-    let rest = arg.strip_prefix(b"http://").unwrap_or(arg);
-    let slash = rest
-        .iter()
-        .position(|byte| *byte == b'/')
-        .unwrap_or(rest.len());
-    let host = &rest[..slash];
-    let path = if slash < rest.len() {
-        &rest[slash..]
-    } else {
-        b"/"
+/// The host with its port as it is written, the host, the port, and the path.
+fn parse_target(target: &[u8]) -> Option<(&[u8], &[u8], u16, &[u8])> {
+    let rest = target.strip_prefix(b"http://").unwrap_or(target);
+    let slash = rest.iter().position(|byte| *byte == b'/');
+    let (site, path) = rest.split_at(slash.unwrap_or(rest.len()));
+    let path = if path.is_empty() { b"/" } else { path };
+    let (host, port) = match site.iter().position(|byte| *byte == b':') {
+        Some(colon) => (&site[..colon], net::parse_port(&site[colon + 1..])?),
+        None => (site, 80),
     };
-    Some((parse_ipv4(host)?, host, path))
-}
-
-fn parse_ipv4(host: &[u8]) -> Option<[u8; 4]> {
-    let mut out = [0u8; 4];
-    let mut part = 0usize;
-    let mut value = 0u16;
-    let mut saw_digit = false;
-    for &byte in host {
-        if byte == b'.' {
-            if !saw_digit || part >= 4 || value > 255 {
-                return None;
-            }
-            out[part] = value as u8;
-            part += 1;
-            value = 0;
-            saw_digit = false;
-            continue;
-        }
-        if !byte.is_ascii_digit() {
-            return None;
-        }
-        value = value * 10 + u16::from(byte - b'0');
-        saw_digit = true;
-    }
-    if !saw_digit || part != 3 || value > 255 {
-        return None;
-    }
-    out[part] = value as u8;
-    Some(out)
+    Some((site, host, port, path))
 }
 
 fn main(args: &[&[u8]]) -> i32 {
-    let target = args.get(1).copied().unwrap_or(b"http://10.0.2.2/");
-    let Some((ip, host, path)) = parse_target(target) else {
+    let [_, target] = *args else {
+        let _ = sys::write(2, b"usage: curl_lite [http://]HOST[:PORT][/PATH]\n");
+        return 2;
+    };
+    let Some((site, host, port, path)) = parse_target(target) else {
         let _ = sys::write(2, b"curl_lite: bad URL\n");
+        return 1;
+    };
+    let Some(ip) = net::lookup_or_say("curl_lite", host) else {
         return 1;
     };
 
@@ -64,7 +38,7 @@ fn main(args: &[&[u8]]) -> i32 {
         let _ = sys::write(2, b"curl_lite: socket failed\n");
         return 1;
     }
-    let addr = sys::SockAddrIn::new(ip, 80);
+    let addr = sys::SockAddrIn::new(ip, port);
     if sys::connect(fd as i32, &addr) < 0 {
         let _ = sys::write(2, b"curl_lite: connect failed\n");
         return 1;
@@ -74,7 +48,7 @@ fn main(args: &[&[u8]]) -> i32 {
     request.extend_from_slice(b"GET ");
     request.extend_from_slice(path);
     request.extend_from_slice(b" HTTP/1.0\r\nHost: ");
-    request.extend_from_slice(host);
+    request.extend_from_slice(site);
     request.extend_from_slice(b"\r\n\r\n");
     if sys::sendto(fd as i32, &request, 0) < 0 {
         let _ = sys::write(2, b"curl_lite: send failed\n");

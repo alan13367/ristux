@@ -260,6 +260,23 @@ case "$SCENARIO" in
     COMMANDS=("ipc_check" "__expect ipc_check: " "__prompt")
     EXPECTS=("^ipc_check: [0-9]* passed, 0 failed$")
     ;;
+  network)
+    # QEMU starts `cat` for every connection to port 7, which sends everything back.
+    QEMU_NETWORK="user,model=virtio-net-pci,guestfwd=tcp:10.0.2.100:7-cmd:cat"
+    COMMANDS=(
+      "ping 10.0.2.2"
+      "net_check"
+      "__expect net_check: "
+      "net_check outside 10.0.2.100 7"
+      "__expect net_check outside: "
+      "__prompt"
+    )
+    EXPECTS=(
+      "^64 bytes from 10.0.2.2"
+      "^net_check: [0-9]* passed, 0 failed$"
+      "^net_check outside: [0-9]* passed, 0 failed$"
+    )
+    ;;
   terminals)
     # A program that stays after its session must not read what the next user types.
     COMMANDS=(
@@ -764,15 +781,12 @@ case "$SCENARIO" in
   udp)
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
     COMMANDS=(
-      "udp"
-      "udp 10.0.2.2 9001 ristux"
+      "udp 127.0.0.1 9000 ristux"
       "pkg info udp"
     )
     EXPECTS=(
-      "TTY canonical line ready: udp"
-      "^udp recv: udp-reply$"
-      "TTY canonical line ready: udp 10.0.2.2 9001 ristux"
-      "^udp recv: udp-reply$"
+      "TTY canonical line ready: udp 127.0.0.1 9000 ristux"
+      "^udp recv: ristux$"
       "^name: udp$"
       "^  /bin/udp$"
     )
@@ -2979,10 +2993,9 @@ case "$SCENARIO" in
     )
     ;;
   loopback)
-    COMMANDS=("ping 127.0.0.1" "ping 10.0.2.2" "loopback_check")
+    COMMANDS=("ping 127.0.0.1" "loopback_check")
     EXPECTS=(
       "^64 bytes from 127.0.0.1"
-      "^64 bytes from 10.0.2.2"
       "^1 packets transmitted, 1 received$"
       "loopback_check: server received"
       "loopback_check: client received"
@@ -3168,6 +3181,9 @@ QEMU_ARGS+=(
   -drive "file=$DISK_IMAGE,if=none,id=hd0,format=raw"
   -device "virtio-blk-pci,drive=hd0"
 )
+if [[ -n "${QEMU_NETWORK:-}" ]]; then
+  QEMU_ARGS+=(-nic "$QEMU_NETWORK")
+fi
 
 if [[ "$SCENARIO" == "poweroff" || "$SCENARIO" == "poweroff-delay" ]]; then
   (

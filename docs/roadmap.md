@@ -44,10 +44,8 @@ Ristux has not been tried on physical hardware.
 | Power cuts | Everything that `fsync` confirmed survives. Without a journal, a cut in the middle of other work can leave lost blocks, which only `e2fsck` on another system repairs. |
 | Starting programs | The whole file is copied into memory twice before a program runs: about 0.4 s for the 195 MB `rustc` in QEMU, and 400 MB of memory. The kernel does nothing else meanwhile, and a PS/2 keyboard can lose keys; a USB keyboard keeps up to 120. |
 | User memory | Allocators in userland and in the Rust `std` port never free, and each process heap is limited to 128 MiB. |
-| TCP | No splitting of large sends to the segment size, a receive window of 64 KiB at most, no reordering, and no congestion control. |
-| Network driver | The VirtIO driver invents replies from the gateway, which hides real network failures. The Realtek driver does not. |
-| Names | Nothing looks up host names yet, so programs need IP addresses. `/etc/resolv.conf` is fixed to QEMU's gateway. |
-| Network changes | The address is requested once, at boot. A cable plugged in later is not noticed, and leases are not renewed. |
+| Network | No IPv6. Cards are polled every 10 ms, which limits the speed and delays answers. With several cards, the one that has a cable at the start is used. Split packets are ignored, and TCP has no selective acknowledgments or keep-alive. |
+| Names | The tools of Ristux look up host names, but programs that use the Rust `std` port, such as Cargo, cannot yet. |
 | CPU use | At most eight CPUs. The first one looks after the network and USB devices every 10 ms, also when nothing happens. The process table and the file system have one lock each. |
 | UNIX interfaces | No `inotify` or detailed signal information (`SA_SIGINFO`). |
 | Vector instructions | Programs can use SSE but not AVX, because the kernel does not save those registers. |
@@ -133,9 +131,14 @@ steps are in order, because each one relies on those before it.
    its own tests; this one covers what is left.
    *Check:* breaking a system call on purpose makes the suite fail.
 
-The network needs the same care, but nothing above depends on it: remove the
-invented gateway replies, and add TCP segmentation, reordering, and a larger
-window.
+The network got the same care. Done: TCP was written again, with segments, reordering,
+windows, retransmission, and congestion control (RFC 9293, 5681, 6298, 6582). It
+frees closed connections and refuses those that nobody accepts. DHCP runs in the
+background, notices the cable, and renews the address. The drivers no longer invent
+answers. Tools find computers by name, with the server that DHCP says. At every start
+the kernel tests this with two simulated computers and a bad wire between them, and
+`net_check` tests what programs see. Next: names in the Rust `std` port, interrupts
+instead of polling, then IPv6.
 
 #### Scheduler
 

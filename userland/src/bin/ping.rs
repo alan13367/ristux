@@ -4,41 +4,12 @@
 extern crate alloc;
 extern crate ristux_userland;
 
-use ristux_userland::sys;
+use ristux_userland::{net, sys};
 
 const SOCK_RAW: i32 = 3;
 const IPPROTO_ICMP: i32 = 1;
 const ICMP_ECHO_REPLY: u8 = 0;
 const ICMP_ECHO_REQUEST: u8 = 8;
-
-fn parse_ipv4(input: &[u8]) -> Option<[u8; 4]> {
-    let mut out = [0u8; 4];
-    let mut part = 0usize;
-    let mut value = 0u16;
-    let mut saw_digit = false;
-    for &byte in input {
-        if byte == b'.' {
-            if !saw_digit || part >= 3 || value > 255 {
-                return None;
-            }
-            out[part] = value as u8;
-            part += 1;
-            value = 0;
-            saw_digit = false;
-            continue;
-        }
-        if !byte.is_ascii_digit() {
-            return None;
-        }
-        value = value.saturating_mul(10) + u16::from(byte - b'0');
-        saw_digit = true;
-    }
-    if !saw_digit || part != 3 || value > 255 {
-        return None;
-    }
-    out[part] = value as u8;
-    Some(out)
-}
 
 fn checksum(bytes: &[u8]) -> u16 {
     let mut sum = 0u32;
@@ -116,9 +87,11 @@ fn write_all(bytes: &[u8]) {
 }
 
 fn main(args: &[&[u8]]) -> i32 {
-    let target = args.get(1).copied().unwrap_or(b"10.0.2.2");
-    let Some(ip) = parse_ipv4(target) else {
-        let _ = sys::write(2, b"ping: IPv4 address required\n");
+    let [_, target] = *args else {
+        let _ = sys::write(2, b"usage: ping HOST\n");
+        return 2;
+    };
+    let Some(ip) = net::lookup_or_say("ping", target) else {
         return 1;
     };
 

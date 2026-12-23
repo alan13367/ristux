@@ -8,7 +8,6 @@ pub mod serial;
 pub mod usb;
 pub mod vga;
 pub mod virtio_blk;
-pub mod virtio_mmio;
 pub mod virtio_net;
 
 pub struct DriverInfo {

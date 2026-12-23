@@ -213,11 +213,15 @@ impl Nic {
         }
     }
 
-    /// Queues a frame. Returns false if it is too long or the queue is full.
+    /// Queues a frame. Returns false if the queue is full. A frame that is too long is
+    /// lost.
     pub fn transmit(&mut self, frame: &EthernetFrame) -> bool {
         let length = HEADER + frame.payload.len();
         let index = self.next_tx;
-        if length > MAX_FRAME || self.tx_status(index) & OWNED_BY_CARD != 0 {
+        if length > MAX_FRAME {
+            return true;
+        }
+        if self.tx_status(index) & OWNED_BY_CARD != 0 {
             return false;
         }
         let data = &mut self.memory.tx_data[index];
@@ -254,7 +258,7 @@ impl Nic {
             let complete = status & FIRST_AND_LAST == FIRST_AND_LAST && status & RX_ERROR == 0;
             let valid = complete && (HEADER + CHECKSUM..=BUFFER_SIZE).contains(&length);
             let frame = valid
-                .then(|| parse_frame(&self.memory.rx_data[index][..length - CHECKSUM]))
+                .then(|| EthernetFrame::parse(&self.memory.rx_data[index][..length - CHECKSUM]))
                 .flatten();
             self.give_rx_buffer(index);
             self.next_rx = (index + 1) % RX_BUFFERS;
@@ -475,18 +479,6 @@ impl Drop for Nic {
         self.write8(COMMAND, RESET);
         wait_ms(100, || self.read8(COMMAND) & RESET == 0);
     }
-}
-
-fn parse_frame(data: &[u8]) -> Option<EthernetFrame> {
-    let mut payload = Vec::new();
-    payload.try_reserve_exact(data.len() - HEADER).ok()?;
-    payload.extend_from_slice(&data[HEADER..]);
-    Some(EthernetFrame {
-        dst: MacAddr(data[..6].try_into().ok()?),
-        src: MacAddr(data[6..12].try_into().ok()?),
-        ethertype: u16::from_be_bytes([data[12], data[13]]),
-        payload,
-    })
 }
 
 const fn end_of_ring(index: usize, count: usize) -> u32 {

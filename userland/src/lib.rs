@@ -8,6 +8,7 @@ pub mod checks;
 pub mod disk_install;
 pub mod installer_support;
 pub mod io;
+pub mod net;
 pub mod password;
 pub mod prelude;
 pub mod probe_output;

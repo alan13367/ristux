@@ -1,0 +1,2 @@
+# Names of computers that are known without asking the network
+127.0.0.1 localhost

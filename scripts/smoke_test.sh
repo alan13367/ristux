@@ -84,7 +84,8 @@ QEMU_ARGS+=($QEMU_FLAGS)
 QEMU_ARGS+=(
   -drive "file=$DISK_IMAGE,if=none,id=hd0,format=raw"
   -device "virtio-blk-pci,drive=hd0"
-  -netdev "user,id=net0"
+  # Port 7 sends everything back, and port 80 gives a fixed answer.
+  -netdev "user,id=net0,guestfwd=tcp:10.0.2.100:7-cmd:cat,guestfwd=tcp:10.0.2.100:80-cmd:cat rootfs/testdata/http-answer.txt"
   -device "virtio-net-pci,netdev=net0"
 )
 
@@ -359,7 +360,7 @@ set +e
   sleep 1
   printf 'sendkey ret\n'
   sleep 3
-  send_text "curl_lite http://10.0.2.2/"
+  send_text "curl_lite http://10.0.2.100/"
   sleep 1
   printf 'sendkey ret\n'
   sleep 3
@@ -473,6 +474,12 @@ set +e
     printf 'sendkey ret\n'
     sleep 15
   done
+  for check in "net_check" "net_check outside 10.0.2.100 7"; do
+    send_text "$check"
+    sleep 1
+    printf 'sendkey ret\n'
+    sleep 20
+  done
   for check in proc_check ipc_check; do
     send_text "$check"
     sleep 1
@@ -569,8 +576,7 @@ grep -q "userspace CPU(s)" "$SERIAL_LOG"
 grep -q "AP 1 entering scheduler idle loop" "$SERIAL_LOG"
 grep -q "Linux syscall ABI ready" "$SERIAL_LOG"
 grep -Eq "Ext2 mounted (from [^[:space:]]+ )?as / with devfs, procfs, and tmpfs overlays\\." "$SERIAL_LOG"
-grep -q "TCP MVP self-test passed" "$SERIAL_LOG"
-grep -q "Socket layer self-test passed" "$SERIAL_LOG"
+grep -q "Networking self-test passed: DHCP, ARP, ICMP, UDP, TCP with losses." "$SERIAL_LOG"
 grep -Eq "Framebuffer console self-test passed|No linear framebuffer; the console uses VGA text mode" "$SERIAL_LOG"
 grep -q "VGA ANSI terminal self-test passed" "$SERIAL_LOG"
 grep -q "Kernel self-test harness passed" "$SERIAL_LOG"
@@ -711,7 +717,7 @@ grep -q "TTY canonical line ready: ping 10.0.2.2" "$SERIAL_LOG"
 grep -q "1 packets transmitted, 1 received" "$SERIAL_LOG"
 grep -q "TTY canonical line ready: ping 127.0.0.1" "$SERIAL_LOG"
 grep -q "64 bytes from 127.0.0.1" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: curl_lite http://10.0.2.2/" "$SERIAL_LOG"
+grep -q "TTY canonical line ready: curl_lite http://10.0.2.100/" "$SERIAL_LOG"
 grep -q "ristux tcp ok" "$SERIAL_LOG"
 grep -q "TTY canonical line ready: loopback_check" "$SERIAL_LOG"
 grep -q "loopback_check: server received" "$SERIAL_LOG"
@@ -920,6 +926,8 @@ grep -Eq "^perm_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^proc_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^ipc_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^tty_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
+grep -Eq "^net_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
+grep -Eq "^net_check outside: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -q "TTY canonical line ready: cc_ext2" "$SERIAL_LOG"
 grep -q "cc_ext2: ops ok" "$SERIAL_LOG"
 grep -q "cc_ext2: persist setup ok" "$SERIAL_LOG"

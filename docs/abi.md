@@ -349,7 +349,9 @@ The rest of the interface that user programs rely on:
 - Procfs currently exposes `/proc/version`, `/proc/mounts`, `/proc/meminfo`,
   `/proc/uptime`, `/proc/stat`, `/proc/cmdline`, `/proc/netinfo`,
   `/proc/self/status`, and
-  `/proc/<pid>/status`.
+  `/proc/<pid>/status`. `/proc/net/pnp` says who looks up names, in the format of
+  `/etc/resolv.conf`, which is a link to it. `/proc/net/sockets` lists all TCP
+  sockets.
 - Time: `time`, `gettimeofday`, `clock_gettime`, `nanosleep`, `utime`,
   `utimes`, `futimesat`, `utimensat`, and `futimens`.
 - Entropy: `getrandom`; `/dev/random` and `/dev/urandom` are backed by the
@@ -412,18 +414,28 @@ The rest of the interface that user programs rely on:
   buffer, supports normal/insert/command modes, and accepts commands such as
   `:w`, `:q`, `:q!`, and `:wq` on the bottom command line.
 - Build tools: see [toolchain.md](toolchain.md).
-- Internet sockets: IPv4 with TCP and UDP, over the network card and over
-  `127.0.0.1` inside the kernel. A failed connection is reported once, by the next
-  call or by `SO_ERROR`; after that, sending gives `EPIPE`. Nothing in userland
-  looks up host names yet.
+- Internet sockets: IPv4 with TCP and UDP, over the network card and within the
+  computer. A failed connection is reported once, by the next call or by
+  `SO_ERROR`; after that, sending gives `EPIPE`.
+- Names: the kernel does not look up names. `ristux_userland::net::lookup` does it
+  for the tools here, with `/etc/hosts` and the servers in `/etc/resolv.conf`.
+  `getaddrinfo` of the Rust `std` port still finds nothing.
+- TCP: up to 256 KiB wait on each side. A closed connection finishes in the
+  background, and is remembered for a minute. As on Linux, `bind` gives
+  `EADDRINUSE` during that time, unless the program sets `SO_REUSEADDR`. When the
+  queue of a listener is full, further requests wait for `accept`. A computer that
+  does not answer gives `EHOSTUNREACH` after three seconds if it is in the same
+  network, and `ETIMEDOUT` after about two minutes otherwise.
+- UDP: one message has up to 65507 bytes within the computer, and 1472 bytes over
+  the network (`EMSGSIZE`), because packets are neither split nor put together.
 - UNIX sockets: names are files in the tree or abstract. Connecting needs write
   permission for the file. A message can carry up to 253 open files.
   `SO_PEERCRED` says who is at the other end. The credentials of single messages
   (`SCM_CREDENTIALS`) do not exist.
 - All sockets: the flags `MSG_PEEK`, `MSG_TRUNC`, `MSG_DONTWAIT`, `MSG_WAITALL`, and
   `MSG_NOSIGNAL`, and the options `SO_ERROR`, `SO_TYPE`, `SO_DOMAIN`, `SO_PROTOCOL`,
-  `SO_ACCEPTCONN`, `SO_REUSEADDR`, `SO_RCVTIMEO`, and `SO_SNDTIMEO`. `SO_KEEPALIVE`,
-  `SO_BROADCAST`, `SO_RCVBUF`, `SO_SNDBUF`, and `TCP_NODELAY` are accepted, and
+  `SO_ACCEPTCONN`, `SO_REUSEADDR`, `SO_RCVTIMEO`, `SO_SNDTIMEO`, and `TCP_NODELAY`.
+  `SO_KEEPALIVE`, `SO_BROADCAST`, `SO_RCVBUF`, and `SO_SNDBUF` are accepted, and
   change nothing.
 - Waiting: a list made by `epoll_create1` cannot contain another such list
   (`EINVAL`).
@@ -497,6 +509,6 @@ These are explicit non-guarantees of the current ABI:
   on unmap.
 - There is no dynamic linking at program start.
 - `fcntl` has no record locks (`F_SETLK`). `flock` works.
-- TCP does not put segments in order, split large sends, or free the state of closed
-  connections. See the roadmap.
+- TCP has no selective acknowledgments, timestamps, or keep-alive, and there is no
+  IPv6.
 - Shared anonymous memory (`MAP_SHARED | MAP_ANONYMOUS`) is not shared after `fork`.

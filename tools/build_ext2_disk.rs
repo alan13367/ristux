@@ -57,6 +57,8 @@ fn group_metadata_blocks(group: u32) -> (u32, u32, u32) {
 enum EntryKind {
     File,
     Directory,
+    /// A symbolic link. Its data is the path that it stands for.
+    Link,
 }
 
 struct Entry {
@@ -85,6 +87,14 @@ impl Entry {
             indirect_block: None,
             double_indirect_block: None,
             triple_indirect_block: None,
+        }
+    }
+
+    fn link(target: &str) -> Self {
+        assert!(target.len() < 60, "the target of a link is too long: {target}");
+        Self {
+            kind: EntryKind::Link,
+            ..Self::file(target.as_bytes().to_vec(), 0o777, 0, 0)
         }
     }
 
@@ -188,6 +198,11 @@ impl Builder {
             .insert(String::from(path), Entry::file(data, mode, uid, gid));
     }
 
+    fn add_link(&mut self, path: &str, target: &str) {
+        self.ensure_dir(&parent_path(path), 0o755, 0, 0);
+        self.entries.insert(String::from(path), Entry::link(target));
+    }
+
     fn assign_inodes(&mut self) {
         if let Some(root) = self.entries.get_mut("/") {
             root.inode = ROOT_INODE;
@@ -228,6 +243,10 @@ impl Builder {
         let paths = self.entries.keys().cloned().collect::<Vec<_>>();
         for path in paths {
             let kind = self.entries[&path].kind;
+            // The target of a link is in the inode.
+            if kind == EntryKind::Link {
+                continue;
+            }
             let mut directory_data = Vec::new();
             let mut blocks = if kind == EntryKind::Directory {
                 directory_data = self.directory_payload(&path);
@@ -398,6 +417,7 @@ impl Builder {
             data.push(match kind {
                 EntryKind::File => 1,
                 EntryKind::Directory => 2,
+                EntryKind::Link => 7,
             });
             data.extend_from_slice(name.as_bytes());
             while data.len() % 4 != 0 {
@@ -560,10 +580,11 @@ impl Builder {
             let type_bits = match entry.kind {
                 EntryKind::File => 0o100000,
                 EntryKind::Directory => 0o040000,
+                EntryKind::Link => 0o120000,
             };
             let size = entry.data.len() as u32;
             let links = match entry.kind {
-                EntryKind::File => 1,
+                EntryKind::File | EntryKind::Link => 1,
                 EntryKind::Directory => 2 + self.immediate_subdir_count(path) as u16,
             };
             let sectors = ((entry.data_blocks.len() + metadata_block_count(entry))
@@ -572,6 +593,7 @@ impl Builder {
             let uid = entry.uid;
             let gid = entry.gid;
             let data_blocks = entry.data_blocks.clone();
+            let is_link = entry.kind == EntryKind::Link;
             let indirect_block = entry.indirect_block;
             let double_indirect_block = entry.double_indirect_block;
             let triple_indirect_block = entry.triple_indirect_block;
@@ -599,6 +621,9 @@ impl Builder {
             }
             if let Some(triple_indirect) = triple_indirect_block {
                 put_u32(inode, 40 + 14 * 4, triple_indirect);
+            }
+            if is_link {
+                inode[40..40 + entry.data.len()].copy_from_slice(&entry.data);
             }
         }
     }
@@ -680,6 +705,9 @@ fn main() {
                     init_data = Some(data.clone());
                 }
                 add_manifest_file(&mut builder, &mut installed_file_checksums, path, data);
+            }
+            ["link", path, target] => {
+                builder.add_link(path, target);
             }
             ["package", name, version, path, options @ ..] => {
                 let (dependencies, post_install) = parse_package_options(options);

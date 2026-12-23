@@ -1,0 +1,923 @@
+//! Checks internet sockets against what Linux does.
+//!
+//! `net_check` runs all checks within this computer, and `net_check verbose` also shows
+//! those that pass. `net_check outside HOST PORT [verbose]` sends a lot through the network card to
+//! a server that sends everything back.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+extern crate ristux_userland;
+
+use alloc::{format, string::String, vec, vec::Vec};
+use ristux_userland::{
+    checks::{Checks, micros, millis, print, sleep, spawn, status_of, wait},
+    net,
+    sys::{self, EpollEvent, SockAddrIn},
+};
+
+const EINTR: isize = -4;
+const EAGAIN: isize = -11;
+const EACCES: isize = -13;
+const EINVAL: isize = -22;
+const EPIPE: isize = -32;
+const EDESTADDRREQ: isize = -89;
+const EMSGSIZE: isize = -90;
+const EADDRINUSE: isize = -98;
+const EADDRNOTAVAIL: isize = -99;
+const ECONNRESET: isize = -104;
+const EISCONN: isize = -106;
+const ENOTCONN: isize = -107;
+const ECONNREFUSED: isize = -111;
+const EALREADY: isize = -114;
+const EINPROGRESS: isize = -115;
+
+const INET: i32 = 2;
+const STREAM: i32 = 1;
+const DATAGRAM: i32 = 2;
+const NONBLOCK: i32 = 0o4000;
+
+const PEEK: i32 = 2;
+const TRUNCATED: i32 = 0x20;
+const DONTWAIT: i32 = 0x40;
+const WAITALL: i32 = 0x100;
+const NOSIGNAL: i32 = 0x4000;
+
+const SOCKET: i32 = 1;
+const REUSE: i32 = 2;
+const ERROR: i32 = 4;
+const RECEIVE_TIMEOUT: i32 = 20;
+const TCP: i32 = 6;
+const NODELAY: i32 = 1;
+
+const IN: i16 = 1;
+const OUT: i16 = 4;
+const ERR: i16 = 8;
+const HUP: i16 = 0x10;
+const EDGE: u32 = 1 << 31;
+
+const SIGKILL: u8 = 9;
+
+const HERE: [u8; 4] = [127, 0, 0, 1];
+const EVERYWHERE: [u8; 4] = [0; 4];
+
+fn socket(kind: i32) -> i32 {
+    sys::socket(INET, kind, 0) as i32
+}
+
+fn at(ip: [u8; 4], port: u16) -> SockAddrIn {
+    SockAddrIn::new(ip, port)
+}
+
+fn close(fds: impl IntoIterator<Item = i32>) {
+    for fd in fds {
+        let _ = sys::close(fd);
+    }
+}
+
+fn bound(kind: i32, ip: [u8; 4], port: u16) -> (i32, isize) {
+    let fd = socket(kind);
+    (fd, sys::bind(fd, &at(ip, port)))
+}
+
+/// A listener on a free port of this computer, and the port.
+fn listener(backlog: i32) -> (i32, u16) {
+    let (fd, _) = bound(STREAM, HERE, 0);
+    let _ = sys::listen(fd, backlog);
+    (fd, port_of(fd))
+}
+
+fn port_of(fd: i32) -> u16 {
+    own_address(fd).1
+}
+
+fn own_address(fd: i32) -> ([u8; 4], u16) {
+    let mut address = at(EVERYWHERE, 0);
+    let mut len = 16;
+    let _ = sys::getsockname(fd, &mut address, &mut len);
+    (address.addr, u16::from_be(address.port))
+}
+
+fn connected(port: u16) -> i32 {
+    let fd = socket(STREAM);
+    let _ = sys::connect(fd, &at(HERE, port));
+    fd
+}
+
+/// Both ends of a connection within this computer.
+fn pair() -> [i32; 2] {
+    let (listener, port) = listener(1);
+    let client = connected(port);
+    let server = sys::accept4(listener, 0) as i32;
+    close([listener]);
+    [client, server]
+}
+
+fn set_option(fd: i32, level: i32, name: i32, value: i32) -> isize {
+    sys::setsockopt(fd, level, name, value.to_le_bytes().as_ptr(), 4)
+}
+
+fn error_of(fd: i32) -> i32 {
+    let mut value = [0; 4];
+    let _ = sys::getsockopt(fd, SOCKET, ERROR, value.as_mut_ptr(), &mut 4);
+    i32::from_le_bytes(value)
+}
+
+fn ready(fd: i32, timeout: i32) -> i16 {
+    let mut poll = sys::PollFd {
+        fd,
+        events: IN | OUT,
+        revents: 0,
+    };
+    let _ = sys::poll(&mut poll, 1, timeout);
+    poll.revents
+}
+
+fn gets(fd: i32, expected: &[u8]) -> bool {
+    let mut data = [0; 64];
+    let len = sys::recvfrom(fd, &mut data, 0);
+    len == expected.len() as isize && data.starts_with(expected)
+}
+
+fn receive(fd: i32, flags: i32) -> isize {
+    sys::recvfrom(fd, &mut [0; 64], flags)
+}
+
+fn send_to(fd: i32, data: &[u8], to: &SockAddrIn) -> isize {
+    let to = core::ptr::from_ref(to) as usize;
+    // SAFETY: the pointers and lengths belong to live values.
+    unsafe {
+        let data_ptr = data.as_ptr() as usize;
+        sys::syscall6(sys::NR_SENDTO, fd as usize, data_ptr, data.len(), 0, to, 16)
+    }
+}
+
+fn receive_from(fd: i32, buffer: &mut [u8], from: &mut SockAddrIn) -> isize {
+    let mut from_len = 16u32;
+    let from = core::ptr::from_mut(from) as usize;
+    // SAFETY: the pointers and lengths belong to live values.
+    unsafe {
+        let from_len = &raw mut from_len as usize;
+        let data = buffer.as_mut_ptr() as usize;
+        let len = buffer.len();
+        sys::syscall6(sys::NR_RECVFROM, fd as usize, data, len, 0, from, from_len)
+    }
+}
+
+/// The states of all TCP sockets with these ports, as the kernel lists them.
+fn states(ports: &[u16]) -> Vec<String> {
+    let fd = sys::open(c"/proc/net/sockets".as_ptr().cast(), 0, 0) as i32;
+    let mut text = Vec::new();
+    let mut buffer = vec![0; 65536];
+    while let Ok(len @ 1..) = usize::try_from(sys::read(fd, &mut buffer)) {
+        text.extend_from_slice(&buffer[..len]);
+    }
+    close([fd]);
+    let endings: Vec<String> = ports.iter().map(|port| format!(":{port}")).collect();
+    String::from_utf8_lossy(&text)
+        .lines()
+        .filter(|line| {
+            endings
+                .iter()
+                .all(|ending| line.split(' ').take(2).any(|end| end.ends_with(ending)))
+        })
+        .filter_map(|line| line.split(' ').nth(2).map(String::from))
+        .collect()
+}
+
+fn check_addresses(checks: &mut Checks) {
+    let (fd, result) = bound(STREAM, HERE, 0);
+    checks.is("any port", result, 0);
+    let port = port_of(fd);
+    checks.that("a high one", port >= 1024);
+    checks.is("only once", sys::bind(fd, &at(HERE, 0)), EINVAL);
+    for (name, ip) in [("the same address", HERE), ("all addresses", EVERYWHERE)] {
+        let (other, result) = bound(STREAM, ip, port);
+        checks.is(name, result, EADDRINUSE);
+        close([other]);
+    }
+    let (other, result) = bound(STREAM, [127, 0, 0, 2], port);
+    checks.is("another address", result, 0);
+    let (datagram, result) = bound(DATAGRAM, HERE, port);
+    checks.is("another protocol", result, 0);
+    let (foreign, result) = bound(STREAM, [8, 8, 8, 8], 0);
+    checks.is("a foreign address", result, EADDRNOTAVAIL);
+    close([fd, other, datagram, foreign]);
+    let (again, result) = bound(STREAM, HERE, port);
+    checks.is("free after closing", result, 0);
+    close([again]);
+    let status = status_of(|| {
+        let _ = sys::setuid(1000);
+        i32::from(bound(STREAM, HERE, 80).1 != EACCES)
+    });
+    checks.is("a system port", status as isize, 0);
+
+    // A listener for one address must not answer for the others.
+    let (narrow, port) = listener(1);
+    let wrong = socket(STREAM);
+    checks.is(
+        "a listener for another address",
+        sys::connect(wrong, &at([127, 0, 0, 2], port)),
+        ECONNREFUSED,
+    );
+    close([narrow, wrong]);
+
+    let (wide, _) = bound(STREAM, EVERYWHERE, 0);
+    let port = port_of(wide);
+    let _ = sys::listen(wide, 2);
+    let client = socket(STREAM);
+    checks.is(
+        "connect to 0.0.0.0",
+        sys::connect(client, &at(EVERYWHERE, port)),
+        0,
+    );
+    let mut peer = at(EVERYWHERE, 0);
+    let server = sys::accept(wide, &mut peer, &mut 16) as i32;
+    checks.that(
+        "accept tells who it is",
+        (peer.addr, u16::from_be(peer.port)) == own_address(client),
+    );
+    checks.that("the address in use", own_address(server) == (HERE, port));
+
+    // While a connection is left, only a program that asks for it gets the port.
+    close([wide, server]);
+    let _ = receive(client, 0);
+    let (other, result) = bound(STREAM, HERE, port);
+    checks.is("a port with an old connection", result, EADDRINUSE);
+    let _ = set_option(other, SOCKET, REUSE, 1);
+    checks.is(
+        "and with SO_REUSEADDR",
+        sys::bind(other, &at(HERE, port)),
+        0,
+    );
+    checks.is("it can listen", sys::listen(other, 1), 0);
+    close([other, client]);
+}
+
+fn check_connecting(checks: &mut Checks) {
+    let (listener, port) = listener(8);
+    let client = socket(STREAM);
+    checks.is("not connected", receive(client, 0), ENOTCONN);
+    checks.is("connect", sys::connect(client, &at(HERE, port)), 0);
+    checks.is("again", sys::connect(client, &at(HERE, port)), EISCONN);
+    checks.is("listen on it", sys::listen(client, 1), EINVAL);
+    checks.is("a listener cannot read", receive(listener, 0), ENOTCONN);
+    let server = sys::accept4(listener, NONBLOCK) as i32;
+    checks.is("nothing to read yet", receive(server, 0), EAGAIN);
+    let _ = sys::fcntl(listener, 4, NONBLOCK as isize);
+    checks.is("nobody else", sys::accept4(listener, 0), EAGAIN);
+    close([client, server]);
+
+    // Without waiting
+    let fd = sys::socket(INET, STREAM | NONBLOCK, 0) as i32;
+    let result = sys::connect(fd, &at(HERE, port));
+    checks.that(
+        "connect at once or later",
+        [0, EINPROGRESS].contains(&result),
+    );
+    checks.is("then it can write", ready(fd, 1000).into(), OUT.into());
+    checks.is("no error", error_of(fd) as isize, 0);
+    close([fd]);
+
+    let fd = sys::socket(INET, STREAM | NONBLOCK, 0) as i32;
+    let result = sys::connect(fd, &at(HERE, 1));
+    checks.that(
+        "nobody listens",
+        [ECONNREFUSED, EINPROGRESS].contains(&result),
+    );
+    if result == EINPROGRESS {
+        checks.that("poll shows it", ready(fd, 1000) & ERR != 0);
+        checks.is("SO_ERROR", error_of(fd) as isize, -ECONNREFUSED);
+    }
+    checks.is("only once", error_of(fd) as isize, 0);
+    let _ = sys::fcntl(fd, 4, 0);
+    checks.is("another attempt", sys::connect(fd, &at(HERE, port)), 0);
+    close([fd]);
+
+    // Nobody answers at this address, which belongs to no network.
+    let fd = sys::socket(INET, STREAM | NONBLOCK, 0) as i32;
+    let silent = at([192, 0, 2, 1], 80);
+    if sys::connect(fd, &silent) == EINPROGRESS {
+        checks.is("still trying", sys::connect(fd, &silent), EALREADY);
+        checks.is("not writable", ready(fd, 0).into(), 0);
+    }
+    close([fd]);
+
+    // Connecting to itself is odd, but allowed.
+    let (own, _) = bound(STREAM, HERE, 0);
+    let address = at(HERE, port_of(own));
+    checks.is("to itself", sys::connect(own, &address), 0);
+    let _ = sys::write(own, b"echo");
+    checks.that("and gets it", gets(own, b"echo"));
+    close([own]);
+
+    // When a listener goes, those who wait there learn it.
+    let waiting = connected(port);
+    checks.is("before accept", sys::write(waiting, b"hello"), 5);
+    close([listener]);
+    checks.is("the listener is gone", receive(waiting, 0), ECONNRESET);
+    checks.is("the error is over", receive(waiting, 0), 0);
+    checks.is(
+        "and it cannot write",
+        sys::sendto(waiting, b"x", NOSIGNAL),
+        EPIPE,
+    );
+    close([waiting]);
+}
+
+fn check_backlog(checks: &mut Checks) {
+    let (listener, port) = listener(2);
+    let clients: Vec<i32> = (0..5)
+        .map(|_| {
+            let fd = sys::socket(INET, STREAM | NONBLOCK, 0) as i32;
+            let _ = sys::connect(fd, &at(HERE, port));
+            fd
+        })
+        .collect();
+    let count = clients.iter().filter(|fd| ready(**fd, 0) == OUT).count();
+    checks.is("only some fit", count as isize, 2);
+    // The others get through when there is room, because they ask again.
+    let servers: Vec<i32> = (0..5).map(|_| sys::accept4(listener, 0) as i32).collect();
+    checks.that("all get through", servers.iter().all(|fd| *fd >= 0));
+    checks.that(
+        "all are connected",
+        clients.iter().all(|fd| ready(*fd, 1000) == OUT),
+    );
+    close(servers.into_iter().chain(clients).chain([listener]));
+}
+
+fn check_ending(checks: &mut Checks) {
+    let [client, server] = pair();
+    let _ = sys::write(client, b"question");
+    checks.is("shut down one direction", sys::shutdown(client, 1), 0);
+    checks.is(
+        "no more writing",
+        sys::sendto(client, b"x", NOSIGNAL),
+        EPIPE,
+    );
+    checks.that("the data comes first", gets(server, b"question"));
+    checks.is("then the end", receive(server, 0), 0);
+    checks.is("again", receive(server, 0), 0);
+    checks.is(
+        "the other direction works",
+        sys::write(server, b"answer"),
+        6,
+    );
+    checks.that("and arrives", gets(client, b"answer"));
+    checks.is("poll before the end", ready(client, 0).into(), 0);
+    close([server]);
+    checks.that(
+        "poll after the end",
+        ready(client, 0) & (IN | HUP) == IN | HUP,
+    );
+    checks.is("the end", receive(client, 0), 0);
+    close([client]);
+
+    let [client, server] = pair();
+    let _ = sys::shutdown(client, 0);
+    checks.is("reading is shut", receive(client, 0), 0);
+    checks.is("writing is not", sys::write(client, b"still"), 5);
+    checks.that("and arrives", gets(server, b"still"));
+    close([client, server]);
+
+    // Closing with data that nobody has read tells the other end about the loss.
+    let [client, server] = pair();
+    let _ = sys::write(client, b"unread");
+    close([server]);
+    checks.is("a reset", receive(client, 0), ECONNRESET);
+    close([client]);
+
+    // It does not take away what came before.
+    let [client, server] = pair();
+    let _ = sys::write(client, b"unread");
+    let _ = sys::write(server, b"answer");
+    close([server]);
+    checks.that("the data before a reset", gets(client, b"answer"));
+    checks.is("then the reset", receive(client, 0), ECONNRESET);
+    checks.is("then the end", receive(client, 0), 0);
+    close([client]);
+
+    // Writing to somebody who is gone
+    let [client, server] = pair();
+    close([server]);
+    checks.is("the first write", sys::write(client, b"x"), 1);
+    let status = status_of(|| {
+        let _ = error_of(client);
+        let _ = sys::write(client, b"x");
+        0
+    });
+    checks.is("then a signal", status as isize, 13);
+    close([client]);
+
+    // A read ends when the other end does.
+    let [client, server] = pair();
+    let start = millis();
+    let child = spawn(|| {
+        let _ = sleep(30);
+        0
+    });
+    close([client]);
+    checks.is("the last copy is closed", receive(server, 0), 0);
+    checks.takes("when the child ends", millis() - start, 30);
+    let _ = wait(child, 0);
+    close([server]);
+
+    let [client, server] = pair();
+    let limit = [0i64, 50_000];
+    let _ = sys::setsockopt(client, SOCKET, RECEIVE_TIMEOUT, limit.as_ptr().cast(), 16);
+    let start = millis();
+    checks.is("a time limit", receive(client, 0), EAGAIN);
+    checks.takes("a time limit", millis() - start, 50);
+    close([client, server]);
+    let fresh = socket(STREAM);
+    checks.is(
+        "shut down without a connection",
+        sys::shutdown(fresh, 2),
+        ENOTCONN,
+    );
+    close([fresh]);
+}
+
+fn pattern(position: usize) -> u8 {
+    (position * 7 + position / 251) as u8
+}
+
+/// Sends so many bytes in uneven pieces.
+fn send_pattern(fd: i32, amount: usize) -> bool {
+    let data: Vec<u8> = (0..amount.min(251 * 256 * 4)).map(pattern).collect();
+    let mut sent = 0;
+    let mut size = 1;
+    while sent < amount {
+        size = size * 5 % 99_991 + 1;
+        // The pattern repeats after this many bytes.
+        let start = sent % data.len();
+        let end = data.len().min(start + size).min(start + amount - sent);
+        let Ok(count @ 1..) = usize::try_from(sys::write(fd, &data[start..end])) else {
+            return false;
+        };
+        sent += count;
+    }
+    true
+}
+
+/// Reads until the end or the amount, and says whether all of it is right.
+fn check_pattern(fd: i32, amount: usize) -> bool {
+    let expected: Vec<u8> = (0..amount.min(251 * 256 * 4)).map(pattern).collect();
+    let mut buffer = vec![0; 70_001];
+    let mut read = 0;
+    while read < amount {
+        let len = buffer.len().min(amount - read);
+        let Ok(count @ 1..) = usize::try_from(sys::read(fd, &mut buffer[..len])) else {
+            return false;
+        };
+        let mut bytes = &buffer[..count];
+        while !bytes.is_empty() {
+            let start = read % expected.len();
+            let len = bytes.len().min(expected.len() - start);
+            if bytes[..len] != expected[start..start + len] {
+                return false;
+            }
+            read += len;
+            bytes = &bytes[len..];
+        }
+    }
+    true
+}
+
+/// Sends a lot from the first to the second, which may be the same. Returns MiB/s.
+fn transfer(from: i32, to: i32, amount: usize) -> Option<u64> {
+    let start = micros();
+    let child = spawn(|| i32::from(!send_pattern(from, amount)));
+    let is_right = check_pattern(to, amount);
+    let time = (micros() - start).max(1);
+    let has_sent = wait(child, 0).1 == 0;
+    (is_right && has_sent).then_some(amount as u64 * 1_000_000 / time >> 20)
+}
+
+fn check_amounts(checks: &mut Checks) {
+    let [client, server] = pair();
+    let speed = transfer(client, server, 40 << 20);
+    checks.that(
+        &format!("40 MiB ({} MiB/s)", speed.unwrap_or(0)),
+        speed.is_some(),
+    );
+    // Both directions at once
+    let other = spawn(|| i32::from(transfer(server, client, 8 << 20).is_none()));
+    checks.that("one way", transfer(client, server, 8 << 20).is_some());
+    checks.is("the other way", wait(other, 0).1 as isize, 0);
+
+    // One call takes everything, however much it is.
+    let child = spawn(|| {
+        let data: Vec<u8> = (0..3 << 20).map(pattern).collect();
+        i32::from(sys::write(client, &data) != data.len() as isize)
+    });
+    let _ = sleep(20);
+    let mut data = vec![0; 3 << 20];
+    checks.is(
+        "MSG_WAITALL",
+        sys::recvfrom(server, &mut data[..200_000], WAITALL),
+        200_000,
+    );
+    let mut read = 200_000;
+    while read < data.len() {
+        read += sys::read(server, &mut data[read..]).max(0) as usize;
+    }
+    checks.that(
+        "a big write",
+        data.iter().zip(0..).all(|(byte, at)| *byte == pattern(at)),
+    );
+    checks.is("a big write", wait(child, 0).1 as isize, 0);
+
+    // Without a reader there is room for some, and then none.
+    let _ = sys::fcntl(client, 4, NONBLOCK as isize);
+    let data = vec![7; 100_000];
+    let mut total = 0;
+    let result = loop {
+        let result = sys::write(client, &data);
+        if result <= 0 {
+            break result;
+        }
+        total += result as usize;
+    };
+    checks.is("full", result, EAGAIN);
+    checks.that(
+        &format!("a sensible amount ({total})"),
+        (100_000..2_000_000).contains(&total),
+    );
+    checks.is("not writable", ready(client, 0).into(), 0);
+    let child = spawn(|| {
+        let _ = sleep(30);
+        let mut left = total;
+        let mut buffer = vec![0; 50_000];
+        while left > 0 {
+            left -= sys::read(server, &mut buffer).max(1) as usize;
+        }
+        0
+    });
+    checks.is("writable later", ready(client, 3000).into(), OUT.into());
+    checks.is("everything arrives", wait(child, 0).1 as isize, 0);
+    close([client, server]);
+}
+
+fn check_latency(checks: &mut Checks) {
+    const ROUNDS: u64 = 5000;
+    let [client, server] = pair();
+    let echo = spawn(|| {
+        close([client]);
+        let mut byte = [0; 1];
+        while sys::read(server, &mut byte) == 1 {
+            let _ = sys::write(server, &byte);
+        }
+        0
+    });
+    let start = micros();
+    let is_right = (0..ROUNDS).all(|round| {
+        let mut byte = [0; 1];
+        sys::write(client, &[round as u8]) == 1
+            && sys::read(client, &mut byte) == 1
+            && byte[0] == round as u8
+    });
+    let time = (micros() - start) / ROUNDS;
+    checks.that(
+        &format!("questions and answers ({time} us each)"),
+        is_right && time < 2000,
+    );
+
+    // Two small writes: the second must not wait long for an answer to the first.
+    let mut worst = 0;
+    for fd in [client, server] {
+        let _ = set_option(fd, TCP, NODELAY, 1);
+    }
+    for _ in 0..50 {
+        let start = millis();
+        let _ = sys::write(client, b"a");
+        let _ = sys::write(client, b"b");
+        let _ = sys::recvfrom(client, &mut [0; 2], WAITALL);
+        worst = worst.max(millis() - start);
+    }
+    checks.that(&format!("TCP_NODELAY (at most {worst} ms)"), worst < 30);
+    close([client, server]);
+    let _ = wait(echo, 0);
+}
+
+fn check_readiness(checks: &mut Checks) {
+    let epoll = sys::epoll_create(0) as i32;
+    let [client, server] = pair();
+    let [other, noise] = pair();
+    let _ = sys::epoll_ctl(epoll, 1, server, IN as u32 | EDGE, 1);
+    let mut events = [EpollEvent::default(); 4];
+    let mut count = |timeout| sys::epoll_wait(epoll, &mut events, timeout);
+    checks.is("nothing yet", count(0), 0);
+    let _ = sys::write(client, b"one");
+    checks.is("new data", count(1000), 1);
+    checks.is("only once", count(0), 0);
+    let _ = sys::write(other, b"for somebody else");
+    checks.is("not for another socket", count(0), 0);
+    let _ = sys::write(client, b"two");
+    checks.is("more data", count(1000), 1);
+    close([client]);
+    checks.is("the end", count(1000), 1);
+    checks.that("all of it is there", gets(server, b"onetwo"));
+    close([server, other, noise, epoll]);
+
+    let (listener, port) = listener(4);
+    checks.is("a listener without anybody", ready(listener, 0).into(), 0);
+    let client = connected(port);
+    checks.is("somebody", ready(listener, 0).into(), IN.into());
+    close([client, listener]);
+}
+
+fn check_datagrams(checks: &mut Checks) {
+    let (server, _) = bound(DATAGRAM, HERE, 0);
+    let to = at(HERE, port_of(server));
+    let client = socket(DATAGRAM);
+    checks.is("without a target", sys::write(client, b"x"), EDESTADDRREQ);
+    for text in [b"first".as_slice(), b"", b"third"] {
+        checks.is("send", send_to(client, text, &to), text.len() as isize);
+    }
+    checks.that("it has a port now", port_of(client) != 0);
+    checks.is("peek", receive(server, PEEK), 5);
+    checks.that("one by one", gets(server, b"first"));
+    checks.is("an empty one", receive(server, 0), 0);
+    let mut start = [0; 2];
+    checks.is(
+        "a part, with the length of all",
+        sys::recvfrom(server, &mut start, TRUNCATED),
+        5,
+    );
+    checks.that("the rest is lost", &start == b"th");
+    checks.is("nothing left", receive(server, DONTWAIT), EAGAIN);
+
+    let big = vec![9; 65_507];
+    checks.is("the biggest", send_to(client, &big, &to), 65_507);
+    let mut data = vec![0; 65_536];
+    checks.is("the biggest", sys::recvfrom(server, &mut data, 0), 65_507);
+    checks.is("too big", send_to(client, &vec![0; 65_508], &to), EMSGSIZE);
+
+    // A connected one only hears its partner.
+    let stranger = socket(DATAGRAM);
+    checks.is("connect", sys::connect(client, &to), 0);
+    let client_address = at(HERE, port_of(client));
+    let _ = send_to(stranger, b"spam", &client_address);
+    let _ = send_to(server, b"reply", &client_address);
+    checks.that("only the partner", gets(client, b"reply"));
+    checks.is("nothing else", receive(client, DONTWAIT), EAGAIN);
+    checks.is("without an address", sys::write(client, b"direct"), 6);
+    checks.that("arrives", gets(server, b"direct"));
+
+    // A flood is lost at some point, but does no harm.
+    let mut arrived = 0;
+    for _ in 0..5000 {
+        let _ = sys::write(client, &[1; 1000]);
+    }
+    while receive(server, DONTWAIT) > 0 {
+        arrived += 1;
+    }
+    checks.that(
+        &format!("a flood ({arrived} of 5000)"),
+        (50..5000).contains(&arrived),
+    );
+    checks.is("a wait with a signal", interrupted_read(server), EINTR);
+    close([server, client, stranger]);
+}
+
+/// Reads until a signal with a handler comes.
+fn interrupted_read(fd: i32) -> isize {
+    extern "C" fn handle(_signal: usize, frame: usize) -> ! {
+        let _ = sys::rt_sigreturn(frame);
+        sys::exit_group(99)
+    }
+    let _ = sys::rt_sigaction(14, handle as *const () as usize);
+    let _ = sys::alarm(1);
+    receive(fd, 0)
+}
+
+fn check_leaks(checks: &mut Checks) {
+    const COUNT: usize = 1500;
+    let (listener, port) = listener(8);
+    let server = spawn(|| {
+        for _ in 0..COUNT {
+            let fd = sys::accept4(listener, 0) as i32;
+            // The client closes first, so that it keeps the memory of the connection.
+            while receive(fd, 0) > 0 {}
+            close([fd]);
+        }
+        0
+    });
+    let start = micros();
+    let is_right = (0..COUNT).all(|_| {
+        let fd = connected(port);
+        let is_right = sys::write(fd, b"hi") == 2;
+        close([fd]);
+        is_right
+    });
+    let time = (micros() - start) / COUNT as u64;
+    checks.that(
+        &format!("many connections ({time} us each)"),
+        is_right && wait(server, 0).1 == 0,
+    );
+    let _ = sleep(50);
+    let states = states(&[port]);
+    let others: Vec<_> = states
+        .iter()
+        .filter(|state| !["time-wait", "listen"].contains(&state.as_str()))
+        .collect();
+    checks.that(
+        &format!("only the memory of them is left ({others:?})"),
+        others.is_empty() && states.len() <= COUNT + 1,
+    );
+    close([listener]);
+    // An aborted connection leaves nothing at all.
+    let [client, server] = pair();
+    // Older connections may have one of the ports, but not both.
+    let ports = [port_of(client), port_of(server)];
+    let _ = sys::write(client, b"unread");
+    close([server, client]);
+    checks.that("nothing after a reset", self::states(&ports).is_empty());
+}
+
+fn check_names(checks: &mut Checks) {
+    let result = net::self_check();
+    checks.that(
+        &format!("questions and answers ({result:?})"),
+        result.is_ok(),
+    );
+    checks.that("an address", net::lookup(b"10.1.2.3") == Ok([10, 1, 2, 3]));
+    checks.that("localhost", net::lookup(b"LocalHost") == Ok(HERE));
+    checks.that(
+        "a wrong name",
+        net::lookup(b"a b") == Err(net::LookupError::Invalid),
+    );
+
+    // A server that knows one name, and first sends an answer to somebody else
+    let (server, _) = bound(DATAGRAM, HERE, 0);
+    let address = at(HERE, port_of(server));
+    let child = spawn(|| {
+        for _ in 0..2 {
+            let mut message = vec![0; 512];
+            let mut from = at(EVERYWHERE, 0);
+            let len = receive_from(server, &mut message, &mut from);
+            message.truncate(len.max(0) as usize);
+            let is_known = message.windows(7).any(|part| part == b"\x05known\x04");
+            message[2..4].copy_from_slice(&[0x81, if is_known { 0x80 } else { 0x83 }]);
+            if is_known {
+                message[7] = 1;
+                message.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 10, 9, 8, 7]);
+            }
+            for change in [1, 1] {
+                message[0] ^= change;
+                let _ = send_to(server, &message, &from);
+            }
+        }
+        0
+    });
+    let ask = |host: &[u8]| net::ask_servers(core::slice::from_ref(&address), host);
+    checks.that("a server knows it", ask(b"known.home") == Ok([10, 9, 8, 7]));
+    checks.that(
+        "or not",
+        ask(b"other.home") == Err(net::LookupError::Unknown),
+    );
+    let _ = wait(child, 0);
+    close([server]);
+}
+
+/// Many programs that talk to one server at once, while others disappear.
+fn check_load(checks: &mut Checks) {
+    const CLIENTS: usize = 6;
+    const ROUNDS: usize = 25;
+    let (listener, port) = listener(64);
+    let server = spawn(|| {
+        loop {
+            let fd = sys::accept4(listener, 0) as i32;
+            if fd < 0 {
+                return 1;
+            }
+            if sys::fork() == 0 {
+                close([listener]);
+                let mut buffer = vec![0; 30_000];
+                while let Ok(len @ 1..) = usize::try_from(sys::read(fd, &mut buffer)) {
+                    if sys::sendto(fd, &buffer[..len], NOSIGNAL) != len as isize {
+                        break;
+                    }
+                }
+                sys::exit_group(0);
+            }
+            close([fd]);
+            while wait(-1, 1).0 > 0 {}
+        }
+    });
+    let clients: Vec<isize> = (0..CLIENTS)
+        .map(|_| {
+            spawn(|| {
+                for _ in 0..ROUNDS {
+                    let fd = connected(port);
+                    let is_right = transfer(fd, fd, 200_000).is_some();
+                    close([fd]);
+                    if !is_right {
+                        return 1;
+                    }
+                }
+                0
+            })
+        })
+        .collect();
+    let victims: Vec<isize> = (0..20)
+        .map(|_| {
+            let victim = spawn(|| {
+                let fd = connected(port);
+                let _ = transfer(fd, fd, 100 << 20);
+                0
+            });
+            let _ = sleep(20);
+            let _ = sys::kill(victim, SIGKILL);
+            victim
+        })
+        .collect();
+    let results: Vec<i32> = clients.into_iter().map(|pid| wait(pid, 0).1).collect();
+    checks.that(
+        &format!("many programs at once ({results:?})"),
+        results.iter().all(|status| *status == 0),
+    );
+    for pid in victims {
+        let _ = wait(pid, 0);
+    }
+    let _ = sys::kill(server, SIGKILL);
+    let _ = wait(server, 0);
+    close([listener]);
+}
+
+/// Talks through the network card to a server that sends everything back.
+fn check_outside(checks: &mut Checks, host: [u8; 4], port: u16) {
+    const AMOUNT: usize = 20 << 20;
+    let to = at(host, port);
+    let fd = socket(STREAM);
+    checks.is("connect", sys::connect(fd, &to), 0);
+    let start = micros();
+    checks.that(
+        "a short text",
+        sys::write(fd, b"hello") == 5 && gets(fd, b"hello"),
+    );
+    let time = (micros() - start) / 1000;
+    let speed = transfer(fd, fd, AMOUNT);
+    checks.that(
+        &format!(
+            "20 MiB there and back ({} MiB/s, {time} ms for an answer)",
+            speed.unwrap_or(0)
+        ),
+        speed.is_some(),
+    );
+    let _ = sys::shutdown(fd, 1);
+    checks.is("the end", receive(fd, 0), 0);
+    close([fd]);
+    let clients: Vec<isize> = (0..4)
+        .map(|_| {
+            spawn(|| {
+                let fd = socket(STREAM);
+                let is_open = sys::connect(fd, &to) == 0;
+                i32::from(!is_open || transfer(fd, fd, 3 << 20).is_none())
+            })
+        })
+        .collect();
+    let results: Vec<i32> = clients.into_iter().map(|pid| wait(pid, 0).1).collect();
+    checks.that(
+        &format!("four at once ({results:?})"),
+        results.iter().all(|status| *status == 0),
+    );
+}
+
+fn main(args: &[&[u8]]) -> i32 {
+    if args.get(1) == Some(&b"outside".as_slice()) {
+        let host = args
+            .get(2)
+            .and_then(|host| net::lookup_or_say("net_check", host));
+        let port = args.get(3).and_then(|port| net::parse_port(port));
+        let (Some(host), Some(port)) = (host, port) else {
+            print("usage: net_check [verbose | outside HOST PORT [verbose]]\n");
+            return 2;
+        };
+        let mut checks = Checks::new("net_check outside", args.get(4).is_some());
+        check_outside(&mut checks, host, port);
+        return checks.finish();
+    }
+    let is_verbose = args.get(1) == Some(&b"verbose".as_slice());
+    let mut checks = Checks::new("net_check", is_verbose);
+    for check in [
+        check_addresses,
+        check_connecting,
+        check_backlog,
+        check_ending,
+        check_amounts,
+        check_latency,
+        check_readiness,
+        check_datagrams,
+        check_names,
+        check_leaks,
+        check_load,
+    ] {
+        check(&mut checks);
+    }
+    checks.finish()
+}
+
+ristux_userland::program_main!(main);

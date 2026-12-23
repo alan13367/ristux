@@ -43,11 +43,6 @@ fn run() {
     let storage = storage::stats();
     ensure(storage.files >= 1, "storage layer did not persist files");
     let net = net::stats();
-    ensure(net.tx_frames >= 3, "network stack did not transmit frames");
-    ensure(
-        net.udp_sockets >= 1,
-        "network stack did not bind UDP socket",
-    );
     let time = time::stats();
     ensure(
         time.boot_unix_time > 0,
@@ -110,11 +105,12 @@ fn run() {
         storage.files
     );
     crate::println!(
-        "Network stats: {} rx, {} tx, {} ARP entrie(s), {} UDP socket(s)",
+        "Network stats: {} rx, {} tx, {} ARP entrie(s), {} TCP and {} other socket(s)",
         net.rx_frames,
         net.tx_frames,
         net.arp_entries,
-        net.udp_sockets
+        net.tcp_sockets,
+        net.datagram_sockets
     );
     crate::println!(
         "Time stats: boot unix {}, uptime {} ms",

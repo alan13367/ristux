@@ -87,6 +87,8 @@ fn process_manifest(
                     }),
                 );
             }
+            // The small image in memory has only files. The disk image also has links.
+            ["link", _, _] => {}
             ["package", name, version, path, options @ ..] => {
                 let (dependencies, post_install) = parse_package_options(options);
                 packages.push(PackageEntry {

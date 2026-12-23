@@ -60,7 +60,7 @@ impl Special {
     /// Adds the events that can change the result of `poll`.
     pub fn add_events(&self, events: &mut Vec<Event>) {
         match self {
-            Self::Internet(_) => events.push(Event::Network),
+            Self::Internet(socket) => events.push(socket.event()),
             Self::Unix(socket) => socket.add_events(events),
             Self::Counter(counter) => events.push(Event::Special(counter.id)),
             Self::Timer(timer) => events.push(Event::Special(timer.id)),

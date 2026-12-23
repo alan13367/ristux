@@ -1,0 +1,345 @@
+//! Tests of the network that run at every start, before the real card is in use. Two
+//! networks exchange frames over a wire that loses, repeats, and delays them, with a
+//! clock of its own.
+
+use alloc::{collections::VecDeque, vec::Vec};
+
+use super::{
+    EthernetFrame, Ipv4Addr, MacAddr, Network, SocketAddress, datagram,
+    device::Device,
+    dhcp,
+    interface::{Content, Packet, Settings},
+    socket::SocketError,
+    tcp::segment,
+};
+
+const STEP: u64 = 10;
+/// Data for each direction of the big transfers.
+const AMOUNT: usize = 600_000;
+
+/// A card that is only memory.
+pub struct TestCard {
+    pub mac: MacAddr,
+    pub incoming: VecDeque<EthernetFrame>,
+    sent: VecDeque<EthernetFrame>,
+}
+
+impl TestCard {
+    fn new(number: u8) -> Self {
+        Self {
+            mac: MacAddr([2, 0, 0, 0, 0, number]),
+            incoming: VecDeque::new(),
+            sent: VecDeque::new(),
+        }
+    }
+
+    /// Like a real card, it has room for a limited number of frames.
+    pub fn transmit(&mut self, frame: &EthernetFrame) -> bool {
+        let has_room = self.sent.len() < 64;
+        if has_room {
+            self.sent.push_back(frame.clone());
+        }
+        has_room
+    }
+}
+
+fn address(number: u8) -> Ipv4Addr {
+    Ipv4Addr([10, 0, 2, number])
+}
+
+fn network(number: u8) -> Network {
+    let mut network = Network::new(Device::Test(TestCard::new(number)));
+    network.interface.configure(Some(Settings {
+        ip: address(number),
+        mask: Ipv4Addr([255, 255, 255, 0]),
+        gateway: None,
+        names: None,
+    }));
+    network
+}
+
+fn card(network: &mut Network) -> &mut TestCard {
+    match network.interface.device() {
+        Device::Test(card) => card,
+        _ => panic!("network test without its card"),
+    }
+}
+
+/// What the wire does to one of so many frames, or nothing at 0.
+#[derive(Clone, Copy, Default)]
+struct Trouble {
+    lost: u32,
+    repeated: u32,
+    delayed: u32,
+}
+
+struct Wire {
+    ends: [Network; 2],
+    trouble: Trouble,
+    late: Vec<(usize, EthernetFrame)>,
+    random: u32,
+    now: u64,
+}
+
+impl Wire {
+    fn new(trouble: Trouble) -> Self {
+        Self {
+            ends: [network(1), network(2)],
+            trouble,
+            late: Vec::new(),
+            random: 0x2545_f491,
+            now: 1000,
+        }
+    }
+
+    /// Always the same numbers, so that a failure can be repeated.
+    fn happens(&mut self, one_of: u32) -> bool {
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 17;
+        self.random ^= self.random << 5;
+        one_of > 0 && self.random % one_of == 0
+    }
+
+    fn step(&mut self) {
+        self.now += STEP;
+        for (to, frame) in core::mem::take(&mut self.late) {
+            card(&mut self.ends[to]).incoming.push_back(frame);
+        }
+        for from in [0, 1] {
+            let to = 1 - from;
+            for frame in core::mem::take(&mut card(&mut self.ends[from]).sent) {
+                if self.happens(self.trouble.lost) {
+                    continue;
+                }
+                if self.happens(self.trouble.repeated) {
+                    self.late.push((to, frame.clone()));
+                }
+                if self.happens(self.trouble.delayed) {
+                    self.late.push((to, frame));
+                } else {
+                    card(&mut self.ends[to]).incoming.push_back(frame);
+                }
+            }
+        }
+        for end in &mut self.ends {
+            end.interface.check_time(self.now);
+            end.tcp.check_time(self.now);
+            end.run(self.now);
+        }
+    }
+
+    /// Steps until something happens, up to a time limit in seconds.
+    fn wait(&mut self, seconds: u64, mut is_done: impl FnMut(&mut Self) -> bool) -> bool {
+        let end = self.now + seconds * 1000;
+        while !is_done(self) {
+            if self.now >= end {
+                return false;
+            }
+            self.step();
+        }
+        true
+    }
+
+    /// Connects the first end to a port of the second. Returns the sockets of both.
+    fn connect(&mut self, port: u16) -> Option<(usize, usize)> {
+        let listener = self.ends[1].tcp.open().ok()?;
+        let everywhere = SocketAddress {
+            ip: Ipv4Addr::NONE,
+            port,
+        };
+        self.ends[1].tcp.bind(listener, everywhere).ok()?;
+        self.ends[1].tcp.listen(listener, 1).ok()?;
+        let client = self.ends[0].tcp.open().ok()?;
+        let to = SocketAddress {
+            ip: address(2),
+            port,
+        };
+        self.ends[0].tcp.connect(client, address(1), to).ok()?;
+        let mut server = None;
+        self.wait(60, |wire| {
+            server = server.or(wire.ends[1].tcp.accept(listener).ok());
+            server.is_some() && wire.ends[0].tcp.connected(client).is_ok()
+        });
+        self.ends[1].tcp.close(listener, self.now);
+        Some((client, server?))
+    }
+}
+
+fn pattern(position: usize) -> u8 {
+    (position * 7 + position / 251) as u8
+}
+
+/// Sends a lot in both directions at once, and checks all of it.
+fn transfer(trouble: Trouble) -> bool {
+    let mut wire = Wire::new(trouble);
+    let Some((client, server)) = wire.connect(80) else {
+        return false;
+    };
+    let ids = [client, server];
+    let mut written = [0; 2];
+    let mut read = [0; 2];
+    let mut has_ended = [false; 2];
+    let mut is_right = true;
+    let is_complete = wire.wait(1200, |wire| {
+        for side in [0, 1] {
+            let tcp = &mut wire.ends[side].tcp;
+            let id = ids[side];
+            let len = (AMOUNT - written[side]).min(50_000);
+            if len > 0 {
+                let data: Vec<u8> = (written[side]..written[side] + len).map(pattern).collect();
+                written[side] += tcp.write(id, &data).unwrap_or(0);
+                if written[side] == AMOUNT {
+                    is_right &= tcp.finish(id).is_ok();
+                }
+            }
+            let mut buffer = [0; 4096];
+            // One end reads slowly, so that the other one has to wait for it.
+            for _ in 0..if side == 0 { 40 } else { 5 } {
+                match tcp.read(id, &mut buffer, false) {
+                    Ok(0) => {
+                        has_ended[side] = true;
+                        break;
+                    }
+                    Ok(count) => {
+                        let mut bytes = buffer[..count].iter().zip(read[side]..);
+                        is_right &= bytes.all(|(byte, position)| *byte == pattern(position));
+                        read[side] += count;
+                    }
+                    Err(SocketError::WouldBlock) => break,
+                    Err(_) => return true,
+                }
+            }
+        }
+        has_ended == [true; 2]
+    });
+    for side in [0, 1] {
+        wire.ends[side].tcp.close(ids[side], wire.now);
+    }
+    // After a while nothing is left of the connection.
+    let is_forgotten = wire.wait(1200, |wire| {
+        wire.ends.iter().all(|end| end.tcp.count() == 0)
+    });
+    is_right && is_complete && read == [AMOUNT; 2] && is_forgotten
+}
+
+/// Attempts to connect that cannot work.
+fn refusals() -> bool {
+    let mut wire = Wire::new(Trouble::default());
+    let mut result = |to: SocketAddress| {
+        let id = wire.ends[0].tcp.open().ok()?;
+        wire.ends[0].tcp.connect(id, address(1), to).ok()?;
+        let mut result = Err(SocketError::WouldBlock);
+        wire.wait(200, |wire| {
+            result = wire.ends[0].tcp.connected(id);
+            result != Err(SocketError::WouldBlock)
+        });
+        wire.ends[0].tcp.close(id, wire.now);
+        Some((result, wire.now))
+    };
+    let start = 1000;
+    let closed = result(SocketAddress {
+        ip: address(2),
+        port: 81,
+    });
+    let nobody = result(SocketAddress {
+        ip: address(3),
+        port: 80,
+    });
+    let is_quick = |time: u64| time < start + 10_000;
+    matches!(closed, Some((Err(SocketError::Refused), time)) if is_quick(time))
+        && matches!(nobody, Some((Err(SocketError::Unreachable), time)) if is_quick(time))
+}
+
+/// The other end disappears in the middle of a connection.
+fn silence() -> bool {
+    let mut wire = Wire::new(Trouble::default());
+    let Some((client, _)) = wire.connect(80) else {
+        return false;
+    };
+    wire.trouble.lost = 1;
+    let has_written = wire.ends[0].tcp.write(client, b"anybody there?") == Ok(14);
+    let mut result = Ok(0);
+    wire.wait(3600, |wire| {
+        result = wire.ends[0].tcp.read(client, &mut [0; 8], false);
+        result != Err(SocketError::WouldBlock)
+    });
+    has_written && result == Err(SocketError::TimedOut)
+}
+
+/// A computer that asks for an address, answers `ping`, and ignores what is not for it.
+fn packets() -> bool {
+    let mut wire = Wire::new(Trouble::default());
+    let ends = &mut wire.ends;
+    let Ok(ping) = ends[0].datagrams.open(datagram::Kind::Icmp) else {
+        return false;
+    };
+    let mut request = Vec::from([8, 0, 0, 0, 0, 7, 0, 1]);
+    let sum = super::interface::checksum(&[&request]);
+    request[2..4].copy_from_slice(&sum.to_be_bytes());
+    let packet = |from, content| Packet {
+        from,
+        to: address(2),
+        content,
+    };
+    ends[0]
+        .interface
+        .send(packet(address(1), Content::Icmp(request)), 1000);
+    let has_answer = wire.wait(1, |wire| {
+        let answer =
+            |message: &datagram::Message| message.from.ip == address(2) && message.payload[0] == 0;
+        wire.ends[0].datagrams.read(ping, false, answer) == Ok(true)
+    });
+    // One knows the address from the answer, and the other one from the request.
+    let have_learned = wire
+        .ends
+        .iter()
+        .all(|end| end.interface.neighbor_count() == 1);
+
+    let local = SocketAddress {
+        ip: Ipv4Addr::NONE,
+        port: 53,
+    };
+    let Ok(server) = wire.ends[1].datagrams.open(datagram::Kind::Udp) else {
+        return false;
+    };
+    let has_port = wire.ends[1].datagrams.bind(server, local).is_ok();
+    // Nobody outside can pretend to be this computer itself.
+    let mut arrives = |from| {
+        let content = Content::Udp {
+            from: 1,
+            to: 53,
+            payload: Vec::from(*b"name?"),
+        };
+        wire.ends[0].interface.send(packet(from, content), 1000);
+        wire.wait(1, |wire| {
+            let text = wire.ends[1]
+                .datagrams
+                .read(server, false, |message| message.payload == b"name?");
+            text == Ok(true)
+        })
+    };
+    let is_careful = arrives(address(1)) && !arrives(Ipv4Addr::LOOPBACK) && !arrives(address(2));
+    has_answer && have_learned && has_port && is_careful
+}
+
+pub fn run() {
+    let perfect = Trouble::default();
+    let bad = Trouble {
+        lost: 25,
+        repeated: 40,
+        delayed: 10,
+    };
+    let checks: [(&str, fn() -> bool); 5] = [
+        ("segments", segment::self_test),
+        ("DHCP", dhcp::self_test),
+        ("packets", packets),
+        ("refused connections", refusals),
+        ("a silent end", silence),
+    ];
+    for (name, check) in checks {
+        assert!(check(), "network test failed: {name}");
+    }
+    assert!(transfer(perfect), "network test failed: a transfer");
+    assert!(transfer(bad), "network test failed: a transfer with losses");
+    crate::println!("Networking self-test passed: DHCP, ARP, ICMP, UDP, TCP with losses.");
+}

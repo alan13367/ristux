@@ -6,8 +6,8 @@ use super::*;
 use crate::{
     fs::{NodeKind, special::Special},
     net::{
-        Ipv4Addr,
-        socket::{Socket, SocketAddress, SocketError, SocketType, with_sockets},
+        Ipv4Addr, SocketAddress,
+        socket::{Socket, SocketError, SocketType},
         unix,
     },
     security::Access,
@@ -88,16 +88,18 @@ struct Received {
 
 fn errno(err: SocketError) -> i64 {
     match err {
-        SocketError::BadFd => EBADF,
         SocketError::Invalid => EINVAL,
         SocketError::OutOfMemory => ENOMEM,
         SocketError::WouldBlock => EAGAIN,
         SocketError::AddressInUse => EADDRINUSE,
+        SocketError::NotOwnAddress => EADDRNOTAVAIL,
         SocketError::AlreadyConnected => EISCONN,
         SocketError::InProgress => EALREADY,
         SocketError::ConnectionReset => ECONNRESET,
         SocketError::TimedOut => ETIMEDOUT,
         SocketError::Refused => ECONNREFUSED,
+        SocketError::Unreachable => EHOSTUNREACH,
+        SocketError::NoNetwork => ENETUNREACH,
         SocketError::NotConnected => ENOTCONN,
         SocketError::Broken => EPIPE,
         SocketError::NoDestination => EDESTADDRREQ,
@@ -311,7 +313,7 @@ pub(super) fn socket(domain: i32, kind: i32, protocol: i32) -> Result<u64, i64> 
                 (SOCK_RAW, IPPROTO_ICMP) => SocketType::RawIcmp,
                 _ => return Err(EPROTONOSUPPORT),
             };
-            Special::Internet(Arc::new(Socket::new(kind).ok_or(ENOMEM)?))
+            Special::Internet(Arc::new(Socket::new(kind).map_err(errno)?))
         }
         AF_UNIX => return Err(EPROTONOSUPPORT),
         _ => return Err(EAFNOSUPPORT),
@@ -348,12 +350,12 @@ pub(super) fn bind(fd: usize, addr: usize, len: usize) -> Result<u64, i64> {
     let file = socket_file(fd)?;
     on_socket!(file,
         socket => {
-            let port = read_internet_address(addr, len)?.port;
+            let address = read_internet_address(addr, len)?;
             // Other computers trust these ports to belong to the system.
-            if (1..1024).contains(&port) && process::current_euid() != 0 {
+            if (1..1024).contains(&address.port) && process::current_euid() != 0 {
                 return Err(EACCES);
             }
-            with_sockets(|table| table.bind(socket.handle(), port)).map_err(errno)?;
+            socket.bind(address).map_err(errno)?;
         },
         socket => bind_unix(socket, read_unix_address(addr, len)?)?,
     );
@@ -390,10 +392,11 @@ fn bind_unix(socket: &Arc<unix::Socket>, address: unix::Address) -> Result<(), i
 
 pub(super) fn listen(fd: usize, backlog: i32) -> Result<u64, i64> {
     let file = socket_file(fd)?;
+    // Negative means as many as possible.
+    let backlog = usize::try_from(backlog).unwrap_or(usize::MAX);
     on_socket!(file,
-        socket => with_sockets(|table| table.listen(socket.handle())),
-        // Negative means as many as possible.
-        socket => socket.listen(usize::try_from(backlog).unwrap_or(usize::MAX), caller()),
+        socket => socket.listen(backlog),
+        socket => socket.listen(backlog, caller()),
     )
     .map(|()| 0)
     .map_err(errno)
@@ -404,12 +407,16 @@ pub(super) fn connect(fd: usize, addr: usize, len: usize) -> Result<u64, i64> {
     on_socket!(file,
         socket => {
             let to = read_internet_address(addr, len)?;
-            let connect =
-                || with_sockets(|table| table.connect(socket.handle(), to.ip, to.port));
             if !is_nonblocking(&file) {
-                return repeat(&file, false, None, connect).map(|()| 0);
+                let timeout = timeouts(&file)?.1;
+                let connect = || match socket.connect(to) {
+                    // Somebody else may have started it, or a signal ended the last wait.
+                    Err(SocketError::InProgress) => Err(SocketError::WouldBlock),
+                    result => result,
+                };
+                return repeat(&file, false, timeout, connect).map(|()| 0);
             }
-            match connect() {
+            match socket.connect(to) {
                 Err(SocketError::WouldBlock) => Err(EINPROGRESS),
                 result => result.map(|()| 0).map_err(errno),
             }
@@ -439,8 +446,7 @@ pub(super) fn accept(fd: usize, addr: usize, len_ptr: usize, flags: i32) -> Resu
     let (accepted, peer) = on_socket!(file,
         socket => {
             let accepted = repeat(&file, is_impatient, timeout, || socket.accept())?;
-            let peer = with_sockets(|table| table.peer_addr(accepted.handle()));
-            let peer = peer.ok().flatten().map(Address::Internet);
+            let peer = accepted.peer().map(Address::Internet);
             (Special::Internet(Arc::new(accepted)), peer)
         },
         socket => {
@@ -462,7 +468,7 @@ pub(super) fn shutdown(fd: usize, how: i32) -> Result<u64, i64> {
         return Err(EINVAL);
     }
     on_socket!(file,
-        socket => with_sockets(|table| table.shutdown(socket.handle(), how)),
+        socket => socket.shut_down(how != 1, how != 0),
         socket => socket.shut_down(how != 1, how != 0),
     )
     .map(|()| 0)
@@ -472,9 +478,7 @@ pub(super) fn shutdown(fd: usize, how: i32) -> Result<u64, i64> {
 pub(super) fn getsockname(fd: usize, addr: usize, len_ptr: usize) -> Result<u64, i64> {
     let file = socket_file(fd)?;
     let address = on_socket!(file,
-        socket => with_sockets(|table| table.local_addr(socket.handle()))
-            .map(Address::Internet)
-            .map_err(errno)?,
+        socket => Address::Internet(socket.local()),
         socket => Address::Unix(socket.address()),
     );
     let output = AddressOutput::new(addr, len_ptr)?.ok_or(EFAULT)?;
@@ -485,9 +489,7 @@ pub(super) fn getsockname(fd: usize, addr: usize, len_ptr: usize) -> Result<u64,
 pub(super) fn getpeername(fd: usize, addr: usize, len_ptr: usize) -> Result<u64, i64> {
     let file = socket_file(fd)?;
     let address = on_socket!(file,
-        socket => with_sockets(|table| table.peer_addr(socket.handle()))
-            .map_err(errno)?
-            .map(Address::Internet),
+        socket => socket.peer().map(Address::Internet),
         socket => socket.peer().map(|(address, _)| Address::Unix(address)),
     );
     let output = AddressOutput::new(addr, len_ptr)?.ok_or(EFAULT)?;
@@ -575,15 +577,17 @@ fn send_all(file: &File, source: Data, sent: &Sent) -> Result<u64, i64> {
             if !sent.files.is_empty() {
                 return Err(EINVAL);
             }
-            let kind = with_sockets(|table| table.kind(socket.handle())).map_err(errno)?;
-            if kind == SocketType::Stream && len == 0 {
-                return Ok(0);
+            if socket.kind() == SocketType::Stream {
+                return send_stream(source, |data| {
+                    repeat(file, is_impatient, timeout, || socket.send(target, data))
+                });
+            }
+            if len > MAX_TRANSFER {
+                return Err(EMSGSIZE);
             }
             let data = source.read(0)?;
-            repeat(file, is_impatient, timeout, || {
-                with_sockets(|table| table.send_to(socket.handle(), target, &data))
-            })
-            .map(|count| count as u64)
+            let send = || socket.send(target, &data);
+            repeat(file, is_impatient, timeout, send).map(|count| count as u64)
         },
         socket => {
             let target = match &sent.target {
@@ -591,45 +595,64 @@ fn send_all(file: &File, source: Data, sent: &Sent) -> Result<u64, i64> {
                 Some(Address::Internet(_)) => return Err(EINVAL),
                 None => None,
             };
-            let is_stream = socket.kind() == unix::Kind::Stream;
-            if !is_stream && len > MAX_TRANSFER {
+            let mut files = sent.files.clone();
+            let mut send = |data: &[u8]| {
+                let mut operation = || socket.send(data, &mut files, target.as_ref());
+                match (operation(), &target) {
+                    (Err(SocketError::WouldBlock), Some(target)) if !is_impatient => {
+                        let events = [target.event()];
+                        waiting::wait_for_sockets(&events, timeout, operation)
+                            .and_then(|result| result.map_err(errno))
+                    }
+                    (Err(SocketError::WouldBlock), None) => {
+                        repeat(file, is_impatient, timeout, operation)
+                    }
+                    (result, _) => result.map_err(errno),
+                }
+            };
+            if socket.kind() == unix::Kind::Stream {
+                return send_stream(source, send);
+            }
+            if len > MAX_TRANSFER {
                 return Err(EMSGSIZE);
             }
-            let mut files = sent.files.clone();
-            let mut total = 0;
-            loop {
-                let data = source.read(total)?;
-                let mut written = 0;
-                while written < data.len() || written == 0 {
-                    let mut operation =
-                        || socket.send(&data[written..], &mut files, target.as_ref());
-                    let result = match (operation(), &target) {
-                        (Err(SocketError::WouldBlock), Some(target)) if !is_impatient => {
-                            let events = [target.event()];
-                            waiting::wait_for_sockets(&events, timeout, operation)
-                                .and_then(|result| result.map_err(errno))
-                        }
-                        (Err(SocketError::WouldBlock), None) => {
-                            repeat(file, is_impatient, timeout, operation)
-                        }
-                        (result, _) => result.map_err(errno),
-                    };
-                    match result {
-                        Ok(count) => written += count,
-                        Err(_) if total + written > 0 => return Ok((total + written) as u64),
-                        Err(err) => return Err(err),
-                    }
-                    if data.is_empty() || !is_stream {
-                        break;
-                    }
-                }
-                total += written;
-                if !is_stream || total >= len || written == 0 {
-                    return Ok(total as u64);
-                }
-            }
+            send(&source.read(0)?).map(|count| count as u64)
         },
     )
+}
+
+/// Sends everything through a stream, in as many parts as it takes. If that fails after
+/// some of them, the result is how much was sent.
+fn send_stream(
+    source: Data,
+    mut send: impl FnMut(&[u8]) -> Result<usize, i64>,
+) -> Result<u64, i64> {
+    let len = source.len()?;
+    let mut total = 0;
+    while total < len {
+        let result = source.read(total).and_then(|data| {
+            let mut written = 0;
+            while written < data.len() {
+                match send(&data[written..]) {
+                    Ok(count) => written += count,
+                    Err(_) if written > 0 => return Ok((written, true)),
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok((written, false))
+        });
+        match result {
+            Ok((written, is_over)) => {
+                total += written;
+                if is_over {
+                    break;
+                }
+            }
+            Err(_) if total > 0 => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total as u64)
 }
 
 /// The buffers without the first bytes.
@@ -783,7 +806,7 @@ fn receive(file: &File, parts: &[Part], flags: i32) -> Result<Received, i64> {
         files: Vec::new(),
     };
     let is_stream = on_socket!(file,
-        socket => with_sockets(|table| table.kind(socket.handle())) == Ok(SocketType::Stream),
+        socket => socket.kind() == SocketType::Stream,
         socket => socket.kind() == unix::Kind::Stream,
     );
     if is_stream && len == 0 {
@@ -819,7 +842,7 @@ fn receive_once(
 ) -> Result<Received, i64> {
     on_socket!(file,
         socket => repeat(file, is_impatient, timeout, || {
-            with_sockets(|table| table.recv_from(socket.handle(), output, peek))
+            socket.receive(output, peek)
         })
         .map(|received| Received {
             len: received.len,
@@ -935,11 +958,7 @@ fn write_control(
 /// Time limits for receiving and sending, in milliseconds.
 fn timeouts(file: &File) -> Result<(Option<u64>, Option<u64>), i64> {
     Ok(on_socket!(file,
-        socket => with_sockets(|table| {
-            let handle = socket.handle();
-            Ok((table.recv_timeout_ms(handle)?, table.send_timeout_ms(handle)?))
-        })
-        .map_err(errno)?,
+        socket => socket.timeouts(),
         socket => socket.timeouts(),
     ))
 }
@@ -956,14 +975,7 @@ pub(super) fn setsockopt(
         let timeout = read_timeout(value, len)?;
         let is_receiving = name == SO_RCVTIMEO;
         on_socket!(file,
-            socket => with_sockets(|table| {
-                if is_receiving {
-                    table.set_recv_timeout_ms(socket.handle(), timeout)
-                } else {
-                    table.set_send_timeout_ms(socket.handle(), timeout)
-                }
-            })
-            .map_err(errno)?,
+            socket => socket.set_timeout(is_receiving, timeout),
             socket => socket.set_timeout(is_receiving, timeout),
         );
         return Ok(0);
@@ -975,8 +987,7 @@ pub(super) fn setsockopt(
     match (level, name) {
         (SOL_SOCKET, SO_REUSEADDR) => {
             if let Some(Special::Internet(socket)) = file.special() {
-                with_sockets(|table| table.set_reuse_addr(socket.handle(), is_on))
-                    .map_err(errno)?;
+                socket.set_shared(is_on).map_err(errno)?;
             }
         }
         // The size of buffers is fixed, and the others change nothing yet.
@@ -985,7 +996,7 @@ pub(super) fn setsockopt(
             let Some(Special::Internet(socket)) = file.special() else {
                 return Err(EOPNOTSUPP);
             };
-            with_sockets(|table| table.set_tcp_nodelay(socket.handle(), is_on)).map_err(errno)?;
+            socket.set_prompt(is_on).map_err(errno)?;
         }
         _ => return Err(ENOPROTOOPT),
     }
@@ -1033,17 +1044,15 @@ pub(super) fn getsockopt(
             return write(&bytes);
         }
         (SOL_SOCKET, SO_REUSEADDR) => on_socket!(file,
-            socket => with_sockets(|table| table.reuse_addr(socket.handle()))
-                .map(i32::from)
-                .map_err(errno)?,
+            socket => socket.is_shared().map(i32::from).map_err(errno)?,
             _socket => 0,
         ),
         (SOL_SOCKET, SO_ERROR) => on_socket!(file,
-            socket => with_sockets(|table| table.take_error(socket.handle())).map_err(errno)?,
+            socket => socket.take_error().map_or(0, |err| -errno(err) as i32),
             _socket => 0,
         ),
         (SOL_SOCKET, SO_TYPE) => on_socket!(file,
-            socket => match with_sockets(|table| table.kind(socket.handle())).map_err(errno)? {
+            socket => match socket.kind() {
                 SocketType::Stream => SOCK_STREAM,
                 SocketType::Datagram => SOCK_DGRAM,
                 SocketType::RawIcmp => SOCK_RAW,
@@ -1058,7 +1067,7 @@ pub(super) fn getsockopt(
             on_socket!(file, _socket => AF_INET, _socket => AF_UNIX)
         }
         (SOL_SOCKET, SO_PROTOCOL) => on_socket!(file,
-            socket => match with_sockets(|table| table.kind(socket.handle())).map_err(errno)? {
+            socket => match socket.kind() {
                 SocketType::Stream => IPPROTO_TCP,
                 SocketType::Datagram => IPPROTO_UDP,
                 SocketType::RawIcmp => IPPROTO_ICMP,
@@ -1066,7 +1075,7 @@ pub(super) fn getsockopt(
             _socket => 0,
         ),
         (SOL_SOCKET, SO_ACCEPTCONN) => on_socket!(file,
-            socket => with_sockets(|table| table.is_listening(socket.handle())),
+            socket => socket.is_listening(),
             socket => socket.is_listening(),
         )
         .into(),
@@ -1076,9 +1085,7 @@ pub(super) fn getsockopt(
             let Some(Special::Internet(socket)) = file.special() else {
                 return Err(EOPNOTSUPP);
             };
-            with_sockets(|table| table.tcp_nodelay(socket.handle()))
-                .map(i32::from)
-                .map_err(errno)?
+            socket.is_prompt().map(i32::from).map_err(errno)?
         }
         _ => return Err(ENOPROTOOPT),
     };

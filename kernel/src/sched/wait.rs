@@ -21,7 +21,6 @@ pub enum Event {
     Pty(usize),
     /// Input from the keyboard or the serial port.
     Terminal,
-    Network,
     /// Something that has a number of its own, from `fs::special::new_id`.
     Special(usize),
     /// A lock on a file was released.
@@ -51,7 +50,6 @@ impl Event {
             Self::Pipe(index) => (0, index),
             Self::Pty(index) => (1, index),
             Self::Terminal => (2, 0),
-            Self::Network => (3, 0),
             Self::FileLock => (4, 0),
             Self::Child(pid) => (5, pid as usize),
             Self::Continue(pid) => (6, pid as usize),
