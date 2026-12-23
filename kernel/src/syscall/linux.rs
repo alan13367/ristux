@@ -2036,7 +2036,7 @@ fn linux_close(fd: usize) -> Result<u64, i64> {
 fn linux_access(path_ptr: usize, mode: i32) -> Result<u64, i64> {
     validate_access_mode(mode)?;
     let path = read_user_cstr_errno(path_ptr)?;
-    linux_access_path(&path, mode)
+    linux_access_path(&path, mode, false)
 }
 
 fn linux_faccessat(dirfd: i32, path_ptr: usize, mode: i32, flags: i32) -> Result<u64, i64> {
@@ -2045,7 +2045,7 @@ fn linux_faccessat(dirfd: i32, path_ptr: usize, mode: i32, flags: i32) -> Result
     }
     validate_access_mode(mode)?;
     let path = resolve_at_path(dirfd, path_ptr, flags)?;
-    linux_access_path(&path, mode)
+    linux_access_path(&path, mode, flags & AT_EACCESS != 0)
 }
 
 fn validate_access_mode(mode: i32) -> Result<(), i64> {
@@ -2055,13 +2055,14 @@ fn validate_access_mode(mode: i32) -> Result<(), i64> {
     Ok(())
 }
 
-fn linux_access_path(path: &str, mode: i32) -> Result<u64, i64> {
+fn linux_access_path(path: &str, mode: i32, effective: bool) -> Result<u64, i64> {
     validate_access_mode(mode)?;
     process::user_access(
         path,
         mode & ACCESS_R_OK != 0,
         mode & ACCESS_W_OK != 0,
         mode & ACCESS_X_OK != 0,
+        effective,
     )
     .map(|_| 0)
     .map_err(map_vfs_error)
@@ -2370,6 +2371,10 @@ fn validate_msg_flags(flags: i32) -> Result<(), i64> {
 fn linux_bind(fd: usize, addr: usize, addrlen: usize) -> Result<u64, i64> {
     let handle = socket_handle(fd)?;
     let (_ip, port) = read_sockaddr_in(addr, addrlen)?;
+    // Other computers trust these ports to belong to the system.
+    if (1..1024).contains(&port) && process::current_euid() != 0 {
+        return Err(EACCES);
+    }
     crate::net::socket::with_sockets(|table| table.bind(handle, port))
         .map(|_| 0)
         .map_err(map_socket_error)
@@ -2682,6 +2687,9 @@ fn linux_sethostname(name_ptr: usize, len: usize) -> Result<u64, i64> {
 }
 
 fn linux_reboot(magic1: u32, magic2: u32, cmd: u32) -> Result<u64, i64> {
+    if process::current_euid() != 0 {
+        return Err(EPERM);
+    }
     crate::power::reboot_syscall(magic1, magic2, cmd)
         .map(|_| 0)
         .map_err(|_| EINVAL)
@@ -3088,12 +3096,12 @@ fn linux_setsid() -> Result<u64, i64> {
 
 fn linux_setuid(uid: u64) -> Result<u64, i64> {
     let uid = parse_id_arg(uid)?;
-    process::set_current_uid(uid).map(|_| 0).map_err(|_| EACCES)
+    process::set_current_uid(uid).map(|_| 0).map_err(|_| EPERM)
 }
 
 fn linux_setgid(gid: u64) -> Result<u64, i64> {
     let gid = parse_id_arg(gid)?;
-    process::set_current_gid(gid).map(|_| 0).map_err(|_| EACCES)
+    process::set_current_gid(gid).map(|_| 0).map_err(|_| EPERM)
 }
 
 fn linux_setresuid(ruid: u64, euid: u64, suid: u64) -> Result<u64, i64> {
@@ -3102,7 +3110,7 @@ fn linux_setresuid(ruid: u64, euid: u64, suid: u64) -> Result<u64, i64> {
     let suid = parse_res_id_arg(suid)?;
     process::set_current_resuid(ruid, euid, suid)
         .map(|_| 0)
-        .map_err(|_| EACCES)
+        .map_err(|_| EPERM)
 }
 
 fn linux_getresuid(ruid_ptr: usize, euid_ptr: usize, suid_ptr: usize) -> Result<u64, i64> {
@@ -3122,7 +3130,7 @@ fn linux_setresgid(rgid: u64, egid: u64, sgid: u64) -> Result<u64, i64> {
     let sgid = parse_res_id_arg(sgid)?;
     process::set_current_resgid(rgid, egid, sgid)
         .map(|_| 0)
-        .map_err(|_| EACCES)
+        .map_err(|_| EPERM)
 }
 
 fn parse_id_arg(id: u64) -> Result<u32, i64> {
@@ -3178,10 +3186,10 @@ fn write_user_i64(ptr: usize, value: i64) -> Result<(), i64> {
 }
 
 fn linux_setgroups(size: usize, list_ptr: usize) -> Result<u64, i64> {
-    if size > 8 {
+    if size > crate::security::MAX_GROUPS {
         return Err(EINVAL);
     }
-    let mut groups = [0u32; 8];
+    let mut groups = [0u32; crate::security::MAX_GROUPS];
     if size > 0 {
         let bytes = process::read_user(list_ptr, size * 4).ok_or(EFAULT)?;
         for (index, chunk) in bytes.chunks_exact(4).enumerate() {
@@ -3190,7 +3198,7 @@ fn linux_setgroups(size: usize, list_ptr: usize) -> Result<u64, i64> {
     }
     process::set_current_groups(&groups[..size])
         .map(|_| 0)
-        .map_err(|_| EACCES)
+        .map_err(|_| EPERM)
 }
 
 fn linux_getgroups(size: usize, list_ptr: usize) -> Result<u64, i64> {
@@ -3463,8 +3471,7 @@ fn linux_chmod(path_ptr: usize, mode: u16) -> Result<u64, i64> {
 }
 
 fn linux_fchmod(fd: usize, mode: u16) -> Result<u64, i64> {
-    let path = fs::fd_path(process::user_vfs_fd(fd).ok_or(EBADF)?).map_err(map_vfs_error)?;
-    process::user_chmod(&path, mode)
+    process::user_fchmod(fd, mode)
         .map(|_| 0)
         .map_err(map_vfs_error)
 }
@@ -3488,8 +3495,7 @@ fn linux_chown(path_ptr: usize, uid: u64, gid: u64) -> Result<u64, i64> {
 fn linux_fchown(fd: usize, uid: u64, gid: u64) -> Result<u64, i64> {
     let uid = parse_chown_id_arg(uid)?;
     let gid = parse_chown_id_arg(gid)?;
-    let path = fs::fd_path(process::user_vfs_fd(fd).ok_or(EBADF)?).map_err(map_vfs_error)?;
-    process::user_chown(&path, uid, gid)
+    process::user_fchown(fd, uid, gid)
         .map(|_| 0)
         .map_err(map_vfs_error)
 }
@@ -3586,6 +3592,7 @@ fn linux_readlink(path_ptr: usize, buf: usize, len: usize) -> Result<u64, i64> {
 fn linux_readlinkat(dirfd: i32, path_ptr: usize, buf: usize, len: usize) -> Result<u64, i64> {
     validate_readlink_len(len)?;
     let path = resolve_at_path(dirfd, path_ptr, 0)?;
+    let path = process::resolve_current_path(&path).map_err(map_vfs_error)?;
     linux_readlink_path(&path, buf, len)
 }
 
@@ -4349,7 +4356,7 @@ fn linux_getdents64(fd: usize, dirp: usize, count: usize) -> Result<u64, i64> {
 
 fn linux_stat(path_ptr: usize, buf_ptr: usize) -> Result<u64, i64> {
     let path = read_user_cstr_errno(path_ptr)?;
-    let path = process::resolve_current_path(&path).map_err(|_| ENOENT)?;
+    let path = process::resolve_followed_path(&path).map_err(map_vfs_error)?;
     let meta = fs::stat(&path).map_err(|_| ENOENT)?;
     write_linux_stat(
         buf_ptr,
@@ -4364,7 +4371,7 @@ fn linux_stat(path_ptr: usize, buf_ptr: usize) -> Result<u64, i64> {
 
 fn linux_lstat(path_ptr: usize, buf_ptr: usize) -> Result<u64, i64> {
     let path = read_user_cstr_errno(path_ptr)?;
-    let path = process::resolve_current_path(&path).map_err(|_| ENOENT)?;
+    let path = process::resolve_current_path(&path).map_err(map_vfs_error)?;
     let meta = fs::lstat(&path).map_err(|_| ENOENT)?;
     write_linux_stat(
         buf_ptr,
@@ -4382,6 +4389,12 @@ fn linux_newfstatat(dirfd: i32, path_ptr: usize, buf_ptr: usize, flags: i32) -> 
         return Err(EINVAL);
     }
     let path = resolve_at_path(dirfd, path_ptr, flags)?;
+    let path = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        process::resolve_current_path(&path)
+    } else {
+        process::resolve_followed_path(&path)
+    }
+    .map_err(map_vfs_error)?;
     let meta = if flags & AT_SYMLINK_NOFOLLOW != 0 {
         fs::lstat(&path)
     } else {
@@ -4412,6 +4425,12 @@ fn linux_statx(
         return Err(EINVAL);
     }
     let path = resolve_at_path(dirfd, path_ptr, flags)?;
+    let path = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        process::resolve_current_path(&path)
+    } else {
+        process::resolve_followed_path(&path)
+    }
+    .map_err(map_vfs_error)?;
     let meta = if flags & AT_SYMLINK_NOFOLLOW != 0 {
         fs::lstat(&path)
     } else {
@@ -4525,7 +4544,7 @@ fn write_statx_timestamp(out: &mut [u8], offset: usize, sec: u64) {
 
 fn linux_statfs(path_ptr: usize, buf_ptr: usize) -> Result<u64, i64> {
     let path = read_user_cstr_errno(path_ptr)?;
-    let path = process::resolve_current_path(&path).map_err(|_| ENOENT)?;
+    let path = process::resolve_followed_path(&path).map_err(map_vfs_error)?;
     let stats = fs::statfs(&path).map_err(map_vfs_error)?;
     write_linux_statfs(buf_ptr, stats)
 }
@@ -4866,6 +4885,7 @@ fn join_at_path(base: &str, path: &str) -> Result<alloc::string::String, i64> {
 fn map_vfs_error(err: fs::vfs::VfsError) -> i64 {
     match err {
         fs::vfs::VfsError::PermissionDenied => EACCES,
+        fs::vfs::VfsError::NotOwner => EPERM,
         fs::vfs::VfsError::NotFound => ENOENT,
         fs::vfs::VfsError::AlreadyExists => EEXIST,
         fs::vfs::VfsError::BadFd => EBADF,

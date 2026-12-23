@@ -4,29 +4,25 @@
 extern crate alloc;
 extern crate ristux_userland;
 
-use core::ptr;
-use ristux_userland::{accounts, sys};
+use ristux_userland::{accounts, installer_support as support, sys};
 
-fn main(_args: &[&[u8]]) -> i32 {
+fn main(args: &[&[u8]]) -> i32 {
+    if !accounts::standard_files_open() {
+        return 1;
+    }
+    let name = args.get(1).copied().unwrap_or(b"root");
+    let passwd = support::read_file(accounts::PASSWD).unwrap_or_default();
+    let Some(account) = accounts::find_account(&passwd, name) else {
+        support::eprint(b"su: unknown user\n");
+        return 1;
+    };
     // The effective user is always root here, because the file has the setuid bit.
-    if sys::getuid() != 0 && !accounts::authenticate(b"root") {
-        let _ = sys::write(2, b"su: authentication failed\n");
+    if sys::getuid() != 0 && accounts::authenticate(&account.name).is_none() {
+        support::eprint(b"su: authentication failed\n");
         return 1;
     }
-    let groups = [0u32];
-    let _ = sys::setgroups(&groups);
-    if sys::setgid(0) < 0 || sys::setuid(0) < 0 {
-        let _ = sys::write(2, b"su: EACCES\n");
-        return 1;
-    }
-    let root = b"/root\0";
-    let _ = sys::chdir(root.as_ptr());
-
-    let shell = b"/bin/sh\0";
-    let argv: [*const u8; 2] = [shell.as_ptr(), ptr::null()];
-    let envp: [*const u8; 1] = [ptr::null()];
-    let _ = sys::execve(shell.as_ptr(), argv.as_ptr(), envp.as_ptr());
-    let _ = sys::write(2, b"su: exec failed\n");
+    accounts::run_shell(&account, false);
+    support::eprint(b"su: cannot start the shell\n");
     127
 }
 

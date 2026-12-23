@@ -14,6 +14,7 @@ QEMU_DISPLAY ?= $(shell if $(QEMU) -display help 2>/dev/null | grep -qx cocoa; t
 QEMU_KEYMAP ?= es
 QEMU_WINDOW_BOUNDS ?= 80,80,1360,820
 QEMU_WINDOW_TITLE ?= Ristux
+INSTALLED_DISK ?= build/installed/ristux.raw
 
 TARGET := x86_64-unknown-none
 KERNEL_NAME := ristux-kernel
@@ -51,7 +52,7 @@ USERLAND_RS_SRC := \
 	$(wildcard userland/src/bin/*.rs) \
 	$(wildcard userland/src/bin/probes/*.rs) \
 	targets/x86_64-unknown-ristux.json
-USERLAND_RS_BINS := init sh cat echo true false touch mount login ristux_install fdisk id su sleep shutdown ping ip curl_lite loopback_check ssh_banner pty_shell_check sig_demo edit ansi_demo tar pkg ar pkgconf make toolchain rustc cargo rustdoc ristux_ld rust_host_probe rustc_metadata_probe stty cp mv ls mkdir rm chmod kill pwd udp grep printf test ln readlink wc head tail tee sort uniq basename dirname install env cut find xargs sed uname hostname tr date which cmp dd df seq expr yes diff awk patch gzip xz stat chown uptime free ps cc_hello cc_cred cc_passwd cc_session cc_dev cc_dns cc_http cc_fcntl cc_file_sync cc_futex cc_cow cc_mmap cc_path cc_poll cc_select cc_socket cc_tcp cc_uio cc_stack cc_tty cc_pty cc_fs cc_signal cc_links cc_libc_compat cc_ext2 cc_proc cc_procfs cc_statfs cc_sse cc_libc_hosted
+USERLAND_RS_BINS := init sh cat echo true false touch mount login ristux_install fdisk id perm_check su sudo passwd users sleep shutdown ping ip curl_lite loopback_check ssh_banner pty_shell_check sig_demo edit ansi_demo tar pkg ar pkgconf make toolchain rustc cargo rustdoc ristux_ld rust_host_probe rustc_metadata_probe stty cp mv ls mkdir rm chmod kill pwd udp grep printf test ln readlink wc head tail tee sort uniq basename dirname install env cut find xargs sed uname hostname tr date which cmp dd df seq expr yes diff awk patch gzip xz stat chown uptime free ps cc_hello cc_cred cc_passwd cc_session cc_dev cc_dns cc_http cc_fcntl cc_file_sync cc_futex cc_cow cc_mmap cc_path cc_poll cc_select cc_socket cc_tcp cc_uio cc_stack cc_tty cc_pty cc_fs cc_signal cc_links cc_libc_compat cc_ext2 cc_proc cc_procfs cc_statfs cc_sse cc_libc_hosted
 USERLAND_RS_STAMP := build/userland/.rust-stamp
 USER_INIT_ELF := build/userland/init.elf
 USER_SH_ELF := build/userland/sh.elf
@@ -170,7 +171,7 @@ RUST_SSH_INPUTS := $(shell find toolchain/ristux-ssh -type f 2>/dev/null)
 RUST_GIT_UPLOAD_PACK_INPUTS := $(shell find toolchain/ristux-git-upload-pack -type f 2>/dev/null)
 ROOTFS_INPUTS := $(ROOTFS_MANIFEST) rootfs/etc/os-release rootfs/etc/resolv.conf rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO) $(RUST_OFFICIAL_SSH) $(RUST_OFFICIAL_GIT_UPLOAD_PACK) $(RUST_STD_PROBE_ELF) $(RUST_STD_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS)
 
-.PHONY: all build check-rust-version rootfs disk check-multiboot iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-headless run-ssh smoke quick quick-% rust-std-probe rust-std-probe-current rust-std-probe-current-blocker rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-ssh rust-official-git-upload-pack rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 rust-official-std-probe debug test clean
+.PHONY: all build check-rust-version rootfs disk check-multiboot iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-installed run-headless run-ssh smoke quick quick-% rust-std-probe rust-std-probe-current rust-std-probe-current-blocker rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-ssh rust-official-git-upload-pack rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 rust-official-std-probe debug test clean
 
 all: build
 
@@ -450,6 +451,10 @@ vm-qcow2: $(VM_IMAGE)
 
 run: iso disk
 	QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" QEMU_DISPLAY="$(QEMU_DISPLAY)" QEMU_KEYMAP="$(QEMU_KEYMAP)" QEMU_WINDOW_BOUNDS="$(QEMU_WINDOW_BOUNDS)" QEMU_WINDOW_TITLE="$(QEMU_WINDOW_TITLE)" ISO_IMAGE="$(ISO_IMAGE)" DISK_IMAGE="$(DISK_IMAGE)" scripts/run_qemu_display.sh
+
+# Starts a disk that the installer wrote. Changes to it stay.
+run-installed:
+	QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" QEMU_DISPLAY="$(QEMU_DISPLAY)" QEMU_KEYMAP="$(QEMU_KEYMAP)" QEMU_WINDOW_BOUNDS="$(QEMU_WINDOW_BOUNDS)" QEMU_WINDOW_TITLE="$(QEMU_WINDOW_TITLE)" ISO_IMAGE= DISK_IMAGE="$(INSTALLED_DISK)" scripts/run_qemu_display.sh
 
 run-headless: iso
 	scripts/run_qemu.sh --headless

@@ -104,6 +104,26 @@ pub fn set_mtime_as(path: &str, mtime: u64, creds: Credentials) -> Result<(), vf
     vfs::set_mtime_as(path, mtime, creds)
 }
 
+pub fn chmod_fd(fd: usize, mode: u16, creds: Credentials) -> Result<(), vfs::VfsError> {
+    vfs::chmod_fd(fd, mode, creds)
+}
+
+pub fn chown_fd(fd: usize, uid: u32, gid: u32, creds: Credentials) -> Result<(), vfs::VfsError> {
+    vfs::chown_fd(fd, uid, gid, creds)
+}
+
+pub fn check_search(
+    path: &str,
+    follow_final_symlink: bool,
+    creds: Credentials,
+) -> Result<(), vfs::VfsError> {
+    vfs::check_search(path, follow_final_symlink, creds)
+}
+
+pub fn limit_rights(fd: usize, read: bool, write: bool) {
+    vfs::limit_rights(fd, read, write)
+}
+
 pub fn can_access(path: &str, creds: Credentials, access: Access) -> Result<bool, vfs::VfsError> {
     vfs::can_access(path, creds, access)
 }

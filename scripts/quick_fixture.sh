@@ -247,6 +247,10 @@ case "$SCENARIO" in
       "^  /home/pkg_reboot_payload$"
     )
     ;;
+  permissions)
+    COMMANDS=("perm_check")
+    EXPECTS=("^perm_check: [0-9]* passed, 0 failed$")
+    ;;
   cred)
     COMMANDS=("cc_cred")
     EXPECTS=(

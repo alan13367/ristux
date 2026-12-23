@@ -289,29 +289,6 @@ pub fn mount_root(device: &[u8]) -> bool {
     sys::mount(source.as_ptr(), target.as_ptr(), fstype.as_ptr()) >= 0
 }
 
-pub fn shadow_hash(password: &[u8], salt_seed: &[u8]) -> Vec<u8> {
-    let mut salt = [0u8; 8];
-    if fill_random(&mut salt) {
-        for (index, byte) in salt_seed.iter().enumerate() {
-            salt[index % salt.len()] ^= *byte;
-        }
-    } else {
-        for (index, byte) in salt_seed.iter().enumerate() {
-            salt[index % salt.len()] = salt[index % salt.len()]
-                .wrapping_mul(31)
-                .wrapping_add(*byte)
-                .wrapping_add(index as u8);
-        }
-    }
-    let hash = password_hash(&salt, password);
-    let mut out = Vec::new();
-    out.extend_from_slice(b"ristux1$");
-    append_hex_bytes(&mut out, &salt);
-    out.push(b'$');
-    append_hex_u64(&mut out, hash);
-    out
-}
-
 pub fn valid_username(bytes: &[u8]) -> bool {
     if bytes.is_empty() || bytes.len() > 31 || bytes[0] == b'-' {
         return false;
@@ -366,34 +343,4 @@ pub fn fill_random(buf: &mut [u8]) -> bool {
     }
     let _ = sys::close(fd as i32);
     true
-}
-
-pub fn password_hash(salt: &[u8], password: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &byte in salt {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x100_0000_01b3);
-    }
-    hash ^= b':' as u64;
-    hash = hash.wrapping_mul(0x100_0000_01b3);
-    for &byte in password {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x100_0000_01b3);
-    }
-    hash
-}
-
-fn append_hex_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    for &byte in bytes {
-        let digits = b"0123456789abcdef";
-        out.push(digits[(byte >> 4) as usize]);
-        out.push(digits[(byte & 0xf) as usize]);
-    }
-}
-
-fn append_hex_u64(out: &mut Vec<u8>, value: u64) {
-    for shift in (0..16).rev() {
-        let nibble = ((value >> (shift * 4)) & 0xf) as usize;
-        out.push(b"0123456789abcdef"[nibble]);
-    }
 }

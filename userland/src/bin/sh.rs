@@ -4,6 +4,7 @@
 extern crate alloc;
 extern crate ristux_userland;
 
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -34,9 +35,10 @@ const S_IFDIR: u32 = 0o040000;
 const SERIAL_LOG_PATH: &[u8] = b"/dev/serial";
 const HISTORY_LIMIT: usize = 64;
 
-const BUILTIN_NAMES: [&[u8]; 16] = [
+const BUILTIN_NAMES: [&[u8]; 17] = [
     b"exit", b"cd", b".", b"source", b"return", b"unset", b"export", b"read", b"shift", b"set",
     b"jobs", b"fg", b"bg", b"command", b":", b"type",
+    b"umask",
 ];
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1503,6 +1505,7 @@ fn is_builtin_name(name: &[u8]) -> bool {
             | b"command"
             | b":"
             | b"type"
+            | b"umask"
     )
 }
 
@@ -2421,6 +2424,24 @@ fn builtin_command(
                 }
             }
             status
+        }
+        b"umask" => {
+            let Some(text) = stage.argv.get(1) else {
+                let mask = sys::umask(0) as u32;
+                let _ = sys::umask(mask);
+                let _ = write_all(1, format!("{mask:04o}\n").as_bytes());
+                return 0;
+            };
+            let mask = core::str::from_utf8(text)
+                .ok()
+                .and_then(|text| u32::from_str_radix(text, 8).ok())
+                .filter(|mask| *mask <= 0o777);
+            let Some(mask) = mask else {
+                let _ = sys::write(FD_STDERR, b"umask: invalid mask\n");
+                return 1;
+            };
+            let _ = sys::umask(mask);
+            0
         }
         b"type" => {
             if stage.argv.len() == 1 {

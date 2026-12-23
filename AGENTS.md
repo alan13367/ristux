@@ -28,6 +28,7 @@ known problems are in `docs/roadmap.md`.
 | Build installed VM raw/qcow2 image | `make vm-image` / `make vm-qcow2` |
 | Verify Multiboot2 | `make check-multiboot` |
 | Run in QEMU (with display) | `make run` |
+| Start a disk that the installer wrote | `make run-installed INSTALLED_DISK=path` |
 | Run headless with serial log | `make run-headless` or `scripts/run_qemu.sh --headless` |
 | Run with SSH/network profile | `make run-ssh` |
 | Smoke test (QEMU + log assertions) | `scripts/smoke_test.sh` |
@@ -56,6 +57,8 @@ known problems are in `docs/roadmap.md`.
 
 ## Gotchas
 
+- Check file access through the helpers in `security/mod.rs` and `check_search` in the VFS, and refer to an open ext2 file by its inode, never by its path. Run `scripts/quick_fixture.sh permissions` after changing any of this.
+- A file needs an execute bit to run, also for root. Images give it to everything below a `bin` or `sbin` directory.
 - Do not add std-dependent crates to the kernel; it is `#![no_std]`.
 - Rust userland is built by Cargo using the custom user target. Do not add C userland, libc/CRT, TinyCC, Newlib, or Dropbear artifacts back to the default rootfs.
 - `make iso` depends on `check-multiboot`, the initrd, and the disk image. If userland/rootfs sources change, `make iso` will rebuild them.

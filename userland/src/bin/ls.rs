@@ -5,7 +5,11 @@ extern crate alloc;
 extern crate ristux_userland;
 
 use alloc::vec::Vec;
-use ristux_userland::sys;
+use ristux_userland::{
+    accounts::{GROUP, PASSWD, name_of},
+    installer_support::read_file,
+    sys,
+};
 
 const O_RDONLY: i32 = 0;
 const S_IFMT: u32 = 0o170000;
@@ -32,6 +36,9 @@ struct Options {
     all: bool,
     directory: bool,
     long: bool,
+    /// Contents of the account files, or nothing to show numbers.
+    users: Vec<u8>,
+    groups: Vec<u8>,
     paths_start: usize,
 }
 
@@ -154,14 +161,19 @@ fn type_char(meta: &Metadata) -> u8 {
 
 fn push_mode(out: &mut Vec<u8>, meta: &Metadata) {
     out.push(type_char(meta));
-    for (read, write, exec) in [
-        (0o400, 0o200, 0o100),
-        (0o040, 0o020, 0o010),
-        (0o004, 0o002, 0o001),
+    for (read, write, exec, special, letter) in [
+        (0o400, 0o200, 0o100, 0o4000, b's'),
+        (0o040, 0o020, 0o010, 0o2000, b's'),
+        (0o004, 0o002, 0o001, 0o1000, b't'),
     ] {
         out.push(if meta.mode & read != 0 { b'r' } else { b'-' });
         out.push(if meta.mode & write != 0 { b'w' } else { b'-' });
-        out.push(if meta.mode & exec != 0 { b'x' } else { b'-' });
+        out.push(match (meta.mode & special != 0, meta.mode & exec != 0) {
+            (true, true) => letter,
+            (true, false) => letter.to_ascii_uppercase(),
+            (false, true) => b'x',
+            (false, false) => b'-',
+        });
     }
 }
 
@@ -217,15 +229,23 @@ fn print_name(name: &[u8]) -> bool {
     write_all(1, name) && write_all(1, b"\n")
 }
 
-fn print_long(entry: &Entry) -> bool {
+/// The name from the account file, or the number if it has none.
+fn push_owner(out: &mut Vec<u8>, names: &[u8], id: u32) {
+    match name_of(names, id) {
+        Some(name) => out.extend_from_slice(name),
+        None => push_unsigned(out, id as u64, 0),
+    }
+}
+
+fn print_long(entry: &Entry, options: &Options) -> bool {
     let mut out = Vec::new();
     push_mode(&mut out, &entry.meta);
     out.push(b' ');
     push_unsigned(&mut out, entry.meta.nlink, 2);
     out.push(b' ');
-    push_unsigned(&mut out, entry.meta.uid as u64, 0);
+    push_owner(&mut out, &options.users, entry.meta.uid);
     out.push(b' ');
-    push_unsigned(&mut out, entry.meta.gid as u64, 0);
+    push_owner(&mut out, &options.groups, entry.meta.gid);
     out.push(b' ');
     push_signed(&mut out, entry.meta.size, 6);
     out.push(b' ');
@@ -238,7 +258,7 @@ fn print_entries(entries: &[Entry], options: &Options) -> i32 {
     let mut status = 0;
     for entry in entries {
         let ok = if options.long {
-            print_long(entry)
+            print_long(entry, options)
         } else {
             print_name(&entry.name)
         };
@@ -285,8 +305,11 @@ fn parse_options(args: &[&[u8]]) -> Option<Options> {
         all: false,
         directory: false,
         long: false,
+        users: Vec::new(),
+        groups: Vec::new(),
         paths_start: 1,
     };
+    let mut numbers = false;
     let mut index = 1usize;
     while let Some(arg) = args.get(index) {
         if *arg == b"--" {
@@ -302,10 +325,15 @@ fn parse_options(args: &[&[u8]]) -> Option<Options> {
                 b'a' => options.all = true,
                 b'd' => options.directory = true,
                 b'l' => options.long = true,
+                b'n' => (options.long, numbers) = (true, true),
                 _ => return None,
             }
         }
         index += 1;
+    }
+    if options.long && !numbers {
+        options.users = read_file(PASSWD).unwrap_or_default();
+        options.groups = read_file(GROUP).unwrap_or_default();
     }
     options.paths_start = index;
     Some(options)

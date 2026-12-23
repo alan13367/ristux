@@ -40,6 +40,7 @@ pub const SYS_SIGRETURN: u64 = 27;
 const EAGAIN: i64 = -11;
 
 const EACCES: i64 = -13;
+const EPERM: i64 = -1;
 const EBADF: i64 = -9;
 const EFAULT: i64 = -14;
 const EEXIST: i64 = -17;
@@ -679,6 +680,7 @@ fn map_vfs_error(err: VfsError) -> SyscallError {
         VfsError::NotFile | VfsError::Utf8 => SyscallError(EFAULT),
         VfsError::AlreadyExists => SyscallError(EEXIST),
         VfsError::PermissionDenied => SyscallError(EACCES),
+        VfsError::NotOwner => SyscallError(EPERM),
         VfsError::WouldBlock => SyscallError(EAGAIN),
         VfsError::TooManyOpenFiles => SyscallError(EMFILE),
         VfsError::TooManyLinks => SyscallError(EMLINK),

@@ -1,7 +1,7 @@
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 
 use crate::{
-    security::{FileMetadata, FileMode},
+    security::{Access, Credentials, FileMetadata, FileMode},
     storage::block,
 };
 
@@ -25,6 +25,7 @@ const EXT2_FT_SYMLINK: u8 = 7;
 pub enum Ext2Error {
     InvalidSuperblock,
     NotFound,
+    PermissionDenied,
     NotDirectory,
     NotFile,
     AlreadyExists,
@@ -53,6 +54,9 @@ pub struct Ext2Fs {
     /// First and last group whose counts differ from the disk.
     changed_groups: Option<(usize, usize)>,
     root_ino: u32,
+    /// How often each file or directory is open. One that is deleted while open
+    /// keeps its contents until it is closed.
+    open: BTreeMap<u32, usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -265,41 +269,108 @@ impl Ext2Fs {
             first_free_group: 0,
             changed_groups: None,
             root_ino: EXT2_ROOT_INO,
+            open: BTreeMap::new(),
         })
     }
 
+    /// Finds a file or directory and keeps it until `release`. An open file must
+    /// be used by its number: another file may take its path.
+    pub fn open(&mut self, path: &str) -> Result<u32, Ext2Error> {
+        let (ino, _) = self.lookup_path(path)?;
+        self.retain(ino);
+        Ok(ino)
+    }
+
+    pub fn retain(&mut self, ino: u32) {
+        *self.open.entry(ino).or_insert(0) += 1;
+    }
+
+    pub fn release(&mut self, ino: u32) -> Result<(), Ext2Error> {
+        let Some(count) = self.open.get_mut(&ino) else {
+            return Ok(());
+        };
+        *count -= 1;
+        if *count > 0 {
+            return Ok(());
+        }
+        self.open.remove(&ino);
+        let inode = self.read_inode(ino)?;
+        if inode.links == 0 {
+            self.remove_inode(ino, inode)?;
+        }
+        Ok(())
+    }
+
+    /// Deletes a file or directory that has no name any more, or leaves that to
+    /// `release` if it is open.
+    fn remove_inode(&mut self, ino: u32, mut inode: Inode) -> Result<(), Ext2Error> {
+        if self.open.contains_key(&ino) {
+            inode.links = 0;
+            return self.write_inode(ino, &inode);
+        }
+        self.free_inode_blocks(&inode)?;
+        self.free_inode(ino, inode.is_dir())
+    }
+
     pub fn read_file(&self, path: &str) -> Result<Vec<u8>, Ext2Error> {
-        let (_ino, inode) = self.lookup_path(path)?;
+        self.read_open_file(self.lookup_path(path)?.0)
+    }
+
+    pub fn read_open_file(&self, ino: u32) -> Result<Vec<u8>, Ext2Error> {
+        let inode = self.read_inode(ino)?;
         if !inode.is_file() {
             return Err(Ext2Error::NotFile);
         }
         self.read_inode_data(&inode)
     }
 
-    pub fn read_file_range(
+    pub fn read_open_file_range(
         &self,
-        path: &str,
+        ino: u32,
         offset: usize,
         output: &mut [u8],
     ) -> Result<usize, Ext2Error> {
-        let (_ino, inode) = self.lookup_path(path)?;
+        let inode = self.read_inode(ino)?;
         if !inode.is_file() {
             return Err(Ext2Error::NotFile);
         }
         self.read_inode_range(&inode, offset, output)
     }
 
+    pub fn write_open_file(&mut self, ino: u32, data: &[u8]) -> Result<(), Ext2Error> {
+        let mut inode = self.read_inode(ino)?;
+        if !inode.is_file() {
+            return Err(Ext2Error::NotFile);
+        }
+        self.write_inode_data(ino, &mut inode, data)?;
+        self.write_inode(ino, &inode)
+    }
+
     pub fn list_dir(&self, path: &str) -> Result<Vec<String>, Ext2Error> {
-        let (_ino, inode) = self.lookup_path(path)?;
+        self.list_open_dir(self.lookup_path(path)?.0)
+    }
+
+    pub fn list_open_dir(&self, ino: u32) -> Result<Vec<String>, Ext2Error> {
+        let names = self.open_dir_entries(ino)?.into_iter();
+        Ok(names.map(|entry| entry.name).collect())
+    }
+
+    /// Names in a directory, and what they are.
+    pub fn list_open_dir_kinds(&self, ino: u32) -> Result<Vec<(String, Ext2NodeKind)>, Ext2Error> {
+        self.open_dir_entries(ino)?
+            .into_iter()
+            .map(|entry| Ok((entry.name, self.open_metadata(entry.ino)?.kind)))
+            .collect()
+    }
+
+    fn open_dir_entries(&self, ino: u32) -> Result<Vec<DirEntry>, Ext2Error> {
+        let inode = self.read_inode(ino)?;
         if !inode.is_dir() {
             return Err(Ext2Error::NotDirectory);
         }
-        Ok(self
-            .read_dir_entries(&inode)?
-            .into_iter()
-            .filter(|entry| entry.name != "." && entry.name != "..")
-            .map(|entry| entry.name)
-            .collect())
+        let mut entries = self.read_dir_entries(&inode)?;
+        entries.retain(|entry| entry.name != "." && entry.name != "..");
+        Ok(entries)
     }
 
     pub fn metadata(&self, path: &str) -> Result<Ext2Metadata, Ext2Error> {
@@ -316,6 +387,14 @@ impl Ext2Fs {
         } else {
             self.lookup_path_no_follow(path)?
         };
+        Self::describe(&inode)
+    }
+
+    pub fn open_metadata(&self, ino: u32) -> Result<Ext2Metadata, Ext2Error> {
+        Self::describe(&self.read_inode(ino)?)
+    }
+
+    fn describe(inode: &Inode) -> Result<Ext2Metadata, Ext2Error> {
         let kind = if inode.is_dir() {
             Ext2NodeKind::Directory
         } else if inode.is_file() {
@@ -327,11 +406,7 @@ impl Ext2Fs {
         };
         Ok(Ext2Metadata {
             kind,
-            metadata: FileMetadata {
-                owner: inode.uid,
-                group: inode.gid,
-                mode: FileMode::new(inode.mode & 0o7777),
-            },
+            metadata: inode.metadata(),
             size: inode.size,
             links: inode.links,
             mtime: u64::from(inode.mtime),
@@ -489,8 +564,7 @@ impl Ext2Fs {
             inode.ctime = current_ext2_time();
             self.write_inode(removed_ino, &inode)
         } else {
-            self.free_inode_blocks(&inode)?;
-            self.free_inode(removed_ino, false)
+            self.remove_inode(removed_ino, inode)
         }
     }
 
@@ -514,8 +588,7 @@ impl Ext2Fs {
         if removed_ino != ino {
             return Err(Ext2Error::IoError);
         }
-        self.free_inode_blocks(&inode)?;
-        self.free_inode(ino, true)?;
+        self.remove_inode(ino, inode)?;
         parent.links = parent.links.saturating_sub(1).max(2);
         self.write_inode(parent_ino, &parent)
     }
@@ -572,19 +645,30 @@ impl Ext2Fs {
     }
 
     pub fn chmod(&mut self, path: &str, mode: u16) -> Result<(), Ext2Error> {
-        let (ino, mut inode) = self.lookup_path(path)?;
+        self.chmod_open(self.lookup_path(path)?.0, mode)
+    }
+
+    pub fn chmod_open(&mut self, ino: u32, mode: u16) -> Result<(), Ext2Error> {
+        let mut inode = self.read_inode(ino)?;
         inode.mode = (inode.mode & EXT2_S_IFMT) | (mode & 0o7777);
         inode.ctime = current_ext2_time();
         self.write_inode(ino, &inode)
     }
 
     pub fn chown(&mut self, path: &str, uid: u32, gid: u32) -> Result<(), Ext2Error> {
-        let (ino, mut inode) = self.lookup_path(path)?;
+        self.chown_open(self.lookup_path(path)?.0, uid, gid)
+    }
+
+    pub fn chown_open(&mut self, ino: u32, uid: u32, gid: u32) -> Result<(), Ext2Error> {
+        let mut inode = self.read_inode(ino)?;
         if uid != u32::MAX {
             inode.uid = uid;
         }
         if gid != u32::MAX {
             inode.gid = gid;
+        }
+        if inode.is_file() {
+            inode.mode = inode.mode & EXT2_S_IFMT | inode.metadata().without_privileges();
         }
         inode.ctime = current_ext2_time();
         self.write_inode(ino, &inode)
@@ -598,12 +682,7 @@ impl Ext2Fs {
     }
 
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), Ext2Error> {
-        let (ino, mut inode) = self.lookup_path(path)?;
-        if !inode.is_file() {
-            return Err(Ext2Error::NotFile);
-        }
-        self.write_inode_data(ino, &mut inode, data)?;
-        self.write_inode(ino, &inode)
+        self.write_open_file(self.lookup_path(path)?.0, data)
     }
 
     fn write_inode_data(
@@ -723,17 +802,32 @@ impl Ext2Fs {
     }
 
     fn lookup_path(&self, path: &str) -> Result<(u32, Inode), Ext2Error> {
-        self.lookup_path_inner(path, true, 0)
+        self.lookup_path_inner(path, true, None, 0)
+    }
+
+    /// Whether a user may pass through all directories that lead to a path. A
+    /// path that does not exist is not an error here.
+    pub fn check_search(
+        &self,
+        path: &str,
+        follow_final_symlink: bool,
+        user: Credentials,
+    ) -> Result<(), Ext2Error> {
+        match self.lookup_path_inner(path, follow_final_symlink, Some(user), 0) {
+            Err(Ext2Error::PermissionDenied) => Err(Ext2Error::PermissionDenied),
+            _ => Ok(()),
+        }
     }
 
     fn lookup_path_no_follow(&self, path: &str) -> Result<(u32, Inode), Ext2Error> {
-        self.lookup_path_inner(path, false, 0)
+        self.lookup_path_inner(path, false, None, 0)
     }
 
     fn lookup_path_inner(
         &self,
         path: &str,
         follow_final_symlink: bool,
+        searcher: Option<Credentials>,
         depth: usize,
     ) -> Result<(u32, Inode), Ext2Error> {
         if depth >= 8 {
@@ -756,6 +850,9 @@ impl Ext2Fs {
             if !inode.is_dir() {
                 return Err(Ext2Error::NotDirectory);
             }
+            if searcher.is_some_and(|user| !inode.metadata().can_access(user, Access::Execute)) {
+                return Err(Ext2Error::PermissionDenied);
+            }
             let entries = self.read_dir_entries(&inode)?;
             let next = entries
                 .iter()
@@ -777,7 +874,12 @@ impl Ext2Fs {
                     next_path = join_ext2_path(&next_path, remaining.trim_start_matches('/'));
                 }
                 let next_path = normalize_ext2_path(&next_path)?;
-                return self.lookup_path_inner(&next_path, follow_final_symlink, depth + 1);
+                return self.lookup_path_inner(
+                    &next_path,
+                    follow_final_symlink,
+                    searcher,
+                    depth + 1,
+                );
             }
             walked.push(*component);
         }
@@ -1549,6 +1651,14 @@ impl Ext2Fs {
 }
 
 impl Inode {
+    fn metadata(&self) -> FileMetadata {
+        FileMetadata {
+            owner: self.uid,
+            group: self.gid,
+            mode: FileMode::new(self.mode & 0o7777),
+        }
+    }
+
     fn is_file(&self) -> bool {
         self.mode & EXT2_S_IFMT == EXT2_S_IFREG
     }

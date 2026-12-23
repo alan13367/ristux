@@ -119,7 +119,18 @@ file /bin/[ ../build/userland/test.elf
 file /bin/tail ../build/userland/tail.elf
 file /bin/tee ../build/userland/tee.elf
 file /bin/touch ../build/userland/touch.elf
+file /bin/perm_check ../build/userland/perm_check.elf
 file /bin/su ../build/userland/su.elf
+file /bin/sudo ../build/userland/sudo.elf
+file /bin/passwd ../build/userland/passwd.elf
+file /bin/useradd ../build/userland/users.elf
+file /bin/userdel ../build/userland/users.elf
+file /bin/usermod ../build/userland/users.elf
+file /bin/groupadd ../build/userland/users.elf
+file /bin/groupdel ../build/userland/users.elf
+file /bin/chgrp ../build/userland/chown.elf
+file /bin/whoami ../build/userland/id.elf
+file /bin/groups ../build/userland/id.elf
 file /bin/sleep ../build/userland/sleep.elf
 file /bin/ssh_banner ../build/userland/ssh_banner.elf
 file /bin/tar ../build/userland/tar.elf
@@ -270,7 +281,18 @@ package sig_demo 0.1.0 /bin/sig_demo
 package stty 0.1.0 /bin/stty
 package test 0.1.0 /bin/test
 package test 0.1.0 /bin/[
+package perm_check 0.1.0 /bin/perm_check
 package su 0.1.0 /bin/su
+package sudo 0.1.0 /bin/sudo
+package passwd 0.1.0 /bin/passwd
+package users 0.1.0 /bin/useradd
+package users 0.1.0 /bin/userdel
+package users 0.1.0 /bin/usermod
+package users 0.1.0 /bin/groupadd
+package users 0.1.0 /bin/groupdel
+package chown 0.1.0 /bin/chgrp
+package id 0.1.0 /bin/whoami
+package id 0.1.0 /bin/groups
 package sleep 0.1.0 /bin/sleep
 package sort 0.1.0 /bin/sort
 package stat 0.1.0 /bin/stat

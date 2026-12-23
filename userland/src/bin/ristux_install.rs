@@ -8,6 +8,7 @@ extern crate ristux_userland;
 
 use alloc::vec::Vec;
 use ristux_userland::{
+    accounts::{self, Shadow},
     disk_install::{self, Source},
     installer_support as inst, sys,
 };
@@ -265,8 +266,12 @@ fn write_boot_menu() -> bool {
 }
 
 fn write_onboarding(config: &Config) -> bool {
-    let root_hash = inst::shadow_hash(&config.root_password, b"root");
-    let user_hash = inst::shadow_hash(&config.user_password, &config.username);
+    let (Some(root_hash), Some(user_hash)) = (
+        accounts::hash_password(&config.root_password),
+        accounts::hash_password(&config.user_password),
+    ) else {
+        return false;
+    };
 
     let mut hostname = config.hostname.clone();
     hostname.push(b'\n');
@@ -291,26 +296,30 @@ fn write_onboarding(config: &Config) -> bool {
     group.extend_from_slice(b"root:x:0:\n");
     group.extend_from_slice(&config.username);
     group.extend_from_slice(b":x:1000:\n");
+    group.extend_from_slice(b"shadow:x:42:\n");
+    // The first user may use `sudo`.
+    group.extend_from_slice(b"sudo:x:27:");
+    group.extend_from_slice(&config.username);
+    group.push(b'\n');
     if !inst::write_file(b"/etc/group", &group, 0o644) {
         return false;
     }
 
     let mut shadow = Vec::new();
-    shadow.extend_from_slice(b"root:");
-    shadow.extend_from_slice(&root_hash);
-    shadow.extend_from_slice(b":0:0:99999:7:::\n");
-    shadow.extend_from_slice(&config.username);
-    shadow.push(b':');
-    shadow.extend_from_slice(&user_hash);
-    shadow.extend_from_slice(b":0:0:99999:7:::\n");
-    if !inst::write_file(b"/etc/shadow", &shadow, 0o600) {
+    for (name, hash) in [(&b"root"[..], root_hash), (&config.username, user_hash)] {
+        shadow.extend_from_slice(&Shadow::new(name, hash).line());
+        shadow.push(b'\n');
+    }
+    if !accounts::write_account_file(accounts::SHADOW, &shadow) {
         return false;
     }
-    let _ = inst::chmod(b"/etc/shadow", 0o600);
 
+    // The sample user of the live system does not exist here.
+    let _ = sys::unlink(b"/home/alice/.profile\0".as_ptr());
+    let _ = sys::rmdir(b"/home/alice\0".as_ptr());
     let _ = inst::mkdir(b"/home", 0o755);
     let home = inst::path_with_name(b"/home", &config.username);
-    let _ = inst::mkdir(&home, 0o755);
+    let _ = inst::mkdir(&home, 0o750);
     let _ = inst::chown(&home, 1000, 1000);
     let profile = inst::path_with_name(&home, b".profile");
     let mut profile_data = Vec::new();

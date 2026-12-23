@@ -4,7 +4,7 @@ use core::{fmt, str};
 use crate::{
     drivers,
     initrd::Initrd,
-    security::{Access, Credentials, FileMetadata},
+    security::{Access, Credentials, FileMetadata, FileMode},
     sync::spinlock::SpinLock,
 };
 
@@ -58,6 +58,8 @@ pub enum VfsError {
     Utf8,
     AlreadyExists,
     PermissionDenied,
+    /// Only the owner or root may do this, whatever the mode says.
+    NotOwner,
     WouldBlock,
     TooManyOpenFiles,
     TooManyLinks,
@@ -75,6 +77,7 @@ impl fmt::Display for VfsError {
             Self::Utf8 => f.write_str("invalid utf-8"),
             Self::AlreadyExists => f.write_str("already exists"),
             Self::PermissionDenied => f.write_str("permission denied"),
+            Self::NotOwner => f.write_str("not the owner"),
             Self::WouldBlock => f.write_str("would block"),
             Self::TooManyOpenFiles => f.write_str("too many open files"),
             Self::TooManyLinks => f.write_str("too many links"),
@@ -172,13 +175,16 @@ enum OpenHandle {
         pty: usize,
         rights: OpenRights,
     },
+    /// The path is only for `fd_path`: another file may have taken it.
     Ext2File {
         path: String,
+        ino: u32,
         offset: usize,
         rights: OpenRights,
     },
     Ext2Dir {
         path: String,
+        ino: u32,
         offset: usize,
     },
 }
@@ -661,7 +667,7 @@ impl Vfs {
         vfs.add_directory("/pkg");
         vfs.add_directory("/proc");
         vfs.add_directory("/tmp");
-        vfs.chmod("/tmp", 0o777)
+        vfs.chmod("/tmp", 0o1777)
             .expect("failed to make /tmp writable");
         vfs.add_device("/dev/null", DeviceKind::Null);
         vfs.add_device("/dev/zero", DeviceKind::Zero);
@@ -738,7 +744,7 @@ impl Vfs {
     fn upsert_device(&mut self, path: &str, kind: DeviceKind) {
         if let Some(node) = self.nodes.iter_mut().find(|node| node.path == path) {
             node.kind = NodeKind::Device(kind);
-            node.metadata = FileMetadata::new(0, 0, 0o666);
+            node.metadata = FileMetadata::new(0, 0, device_mode(kind));
             return;
         }
         self.add_device(path, kind);
@@ -886,7 +892,7 @@ impl Vfs {
         let now = crate::time::filesystem_timestamp();
         if let Some(node) = self.nodes.iter_mut().find(|node| node.path == path) {
             node.kind = NodeKind::File;
-            node.metadata = FileMetadata::new(0, 0, 0o644);
+            node.metadata = FileMetadata::new(0, 0, boot_file_mode(path));
             node.timestamps.modified_at = now;
             node.data = FileData::from_slice(data);
             node.link_target = None;
@@ -896,7 +902,7 @@ impl Vfs {
         self.nodes.push(Node {
             path: String::from(path),
             kind: NodeKind::File,
-            metadata: FileMetadata::new(0, 0, 0o644),
+            metadata: FileMetadata::new(0, 0, boot_file_mode(path)),
             timestamps: FileTimestamps {
                 created_at: now,
                 modified_at: now,
@@ -910,7 +916,7 @@ impl Vfs {
         let now = crate::time::filesystem_timestamp();
         if let Some(node) = self.nodes.iter_mut().find(|node| node.path == path) {
             node.kind = NodeKind::File;
-            node.metadata = FileMetadata::new(0, 0, 0o644);
+            node.metadata = FileMetadata::new(0, 0, boot_file_mode(path));
             node.timestamps.modified_at = now;
             node.data = FileData::from_static(data);
             node.link_target = None;
@@ -920,7 +926,7 @@ impl Vfs {
         self.nodes.push(Node {
             path: String::from(path),
             kind: NodeKind::File,
-            metadata: FileMetadata::new(0, 0, 0o644),
+            metadata: FileMetadata::new(0, 0, boot_file_mode(path)),
             timestamps: FileTimestamps {
                 created_at: now,
                 modified_at: now,
@@ -965,23 +971,20 @@ impl Vfs {
                         if parent.kind != ext2::Ext2NodeKind::Directory {
                             return Err(VfsError::NotFile);
                         }
-                        if !parent.metadata.can_access(creds, Access::Write) {
+                        if !parent.metadata.can_change_directory(creds) {
                             return Err(VfsError::PermissionDenied);
                         }
-                        fs.create_file(path, creds.euid, creds.egid, mode)
+                        let (group, mode) = parent.metadata.for_new(creds, mode, false);
+                        fs.create_file(path, creds.euid, group, mode)
                             .map_err(map_ext2_error)?;
                     }
                     Err(err) => return Err(map_ext2_error(err)),
                 }
-                return self.push_open_handle(OpenHandle::Ext2File {
-                    path: try_string_from(path)?,
-                    offset: 0,
-                    rights: OpenRights::read_write(),
-                });
+                return self.open_ext2(path, Some(OpenRights::read_write()));
             }
         }
 
-        self.ensure_parent_directory(path, Some((creds, Access::Write)))?;
+        let parent = self.parent_directory(path)?;
         if let Some(node) = self.nodes.iter().position(|node| node.path == path) {
             let target = canonical_node_index(&self.nodes, node);
             if self.nodes[target].kind != NodeKind::File {
@@ -999,12 +1002,16 @@ impl Vfs {
             });
         }
 
+        if !parent.can_change_directory(creds) {
+            return Err(VfsError::PermissionDenied);
+        }
+        let (group, mode) = parent.for_new(creds, mode, false);
         let now = crate::time::filesystem_timestamp();
         self.reserve_open_handle_slots(1)?;
         let node = self.push_node(Node {
             path: try_string_from(path)?,
             kind: NodeKind::File,
-            metadata: FileMetadata::new(creds.euid, creds.egid, mode),
+            metadata: FileMetadata::new(creds.euid, group, mode),
             timestamps: FileTimestamps {
                 created_at: now,
                 modified_at: now,
@@ -1024,7 +1031,7 @@ impl Vfs {
         self.nodes.push(Node {
             path: String::from(path),
             kind: NodeKind::Device(kind),
-            metadata: FileMetadata::new(0, 0, 0o666),
+            metadata: FileMetadata::new(0, 0, device_mode(kind)),
             timestamps: FileTimestamps {
                 created_at: now,
                 modified_at: now,
@@ -1053,6 +1060,7 @@ impl Vfs {
         creds: Credentials,
         rights: OpenRights,
     ) -> Result<usize, VfsError> {
+        self.check_search(path, true, creds)?;
         let resolved = self.resolve_symlink_path(path)?;
         let path = resolved.as_str();
         // A file on the root disk hides the boot files' copy, as in `stat`.
@@ -1094,10 +1102,7 @@ impl Vfs {
                     if rights.read && !meta.metadata.can_access(creds, Access::Read) {
                         return Err(VfsError::PermissionDenied);
                     }
-                    return self.push_open_handle(OpenHandle::Ext2Dir {
-                        path: try_string_from(path)?,
-                        offset: 0,
-                    });
+                    return self.open_ext2(path, None);
                 }
                 if rights.read && !meta.metadata.can_access(creds, Access::Read) {
                     return Err(VfsError::PermissionDenied);
@@ -1105,11 +1110,15 @@ impl Vfs {
                 if rights.write && !meta.metadata.can_access(creds, Access::Write) {
                     return Err(VfsError::PermissionDenied);
                 }
-                return self.push_open_handle(OpenHandle::Ext2File {
-                    path: try_string_from(path)?,
-                    offset: 0,
-                    rights,
-                });
+                // Nobody may change a program and keep the rights of its owner.
+                let safe_mode = meta.metadata.without_privileges();
+                if rights.write && !creds.is_superuser() && safe_mode != meta.metadata.mode.0 {
+                    self.root_ext2_mut()
+                        .ok_or(VfsError::NotFound)?
+                        .chmod(path, safe_mode)
+                        .map_err(map_ext2_error)?;
+                }
+                return self.open_ext2(path, Some(rights));
             }
             return Err(VfsError::NotFound);
         } else {
@@ -1145,7 +1154,7 @@ impl Vfs {
         }
 
         match self.nodes[node].kind {
-            NodeKind::Device(DeviceKind::Ptmx) => return self.open_pty_master(rights),
+            NodeKind::Device(DeviceKind::Ptmx) => return self.open_pty_master(rights, creds),
             NodeKind::Device(DeviceKind::PtySlave(pty)) => return self.open_pty_slave(pty, rights),
             _ => {}
         }
@@ -1154,6 +1163,30 @@ impl Vfs {
             node,
             offset: 0,
             rights,
+        })
+    }
+
+    /// Opens a file on the root disk, or a directory if there are no rights.
+    fn open_ext2(&mut self, path: &str, rights: Option<OpenRights>) -> Result<usize, VfsError> {
+        self.reserve_open_handle_slots(1)?;
+        let name = try_string_from(path)?;
+        let ino = self
+            .root_ext2_mut()
+            .ok_or(VfsError::NotFound)?
+            .open(path)
+            .map_err(map_ext2_error)?;
+        self.push_open_handle(match rights {
+            Some(rights) => OpenHandle::Ext2File {
+                path: name,
+                ino,
+                offset: 0,
+                rights,
+            },
+            None => OpenHandle::Ext2Dir {
+                path: name,
+                ino,
+                offset: 0,
+            },
         })
     }
 
@@ -1192,14 +1225,18 @@ impl Vfs {
         Ok((read_fd, write_fd))
     }
 
-    fn open_pty_master(&mut self, rights: OpenRights) -> Result<usize, VfsError> {
+    fn open_pty_master(
+        &mut self,
+        rights: OpenRights,
+        owner: Credentials,
+    ) -> Result<usize, VfsError> {
         self.reserve_open_handle_slots(1)?;
         self.ptys
             .try_reserve_exact(1)
             .map_err(|_| VfsError::OutOfMemory)?;
         let pty = self.ptys.len();
         self.ptys.push(PtyState::new(4096));
-        if let Err(err) = self.ensure_pty_slave_node(pty) {
+        if let Err(err) = self.ensure_pty_slave_node(pty, owner) {
             self.ptys.pop();
             return Err(err);
         }
@@ -1218,7 +1255,7 @@ impl Vfs {
         self.push_open_handle(OpenHandle::PtySlave { pty, rights })
     }
 
-    fn ensure_pty_slave_node(&mut self, pty: usize) -> Result<(), VfsError> {
+    fn ensure_pty_slave_node(&mut self, pty: usize, owner: Credentials) -> Result<(), VfsError> {
         let path = try_pty_slave_path(pty)?;
         if self.nodes.iter().any(|node| node.path == path) {
             return Ok(());
@@ -1230,7 +1267,7 @@ impl Vfs {
         self.nodes.push(Node {
             path,
             kind: NodeKind::Device(DeviceKind::PtySlave(pty)),
-            metadata: FileMetadata::new(0, 0, 0o666),
+            metadata: FileMetadata::new(owner.euid, owner.egid, 0o620),
             timestamps: FileTimestamps {
                 created_at: now,
                 modified_at: now,
@@ -1278,25 +1315,28 @@ impl Vfs {
                 if parent.kind != ext2::Ext2NodeKind::Directory {
                     return Err(VfsError::NotFile);
                 }
-                if !parent.metadata.can_access(creds, Access::Write)
-                    || !parent.metadata.can_access(creds, Access::Execute)
-                {
+                if !parent.metadata.can_change_directory(creds) {
                     return Err(VfsError::PermissionDenied);
                 }
+                let (group, mode) = parent.metadata.for_new(creds, mode, true);
                 return fs
-                    .create_dir(path, creds.euid, creds.egid, mode)
+                    .create_dir(path, creds.euid, group, mode)
                     .map_err(map_ext2_error);
             }
         }
         if self.nodes.iter().any(|node| node.path == path) {
             return Err(VfsError::AlreadyExists);
         }
-        self.ensure_parent_directory(path, Some((creds, Access::Write)))?;
+        let parent = self.parent_directory(path)?;
+        if !parent.can_change_directory(creds) {
+            return Err(VfsError::PermissionDenied);
+        }
+        let (group, mode) = parent.for_new(creds, mode & 0o7777, true);
         let now = crate::time::filesystem_timestamp();
         self.push_node(Node {
             path: try_string_from(path)?,
             kind: NodeKind::Directory,
-            metadata: FileMetadata::new(creds.euid, creds.egid, mode & 0o7777),
+            metadata: FileMetadata::new(creds.euid, group, mode),
             timestamps: FileTimestamps {
                 created_at: now,
                 modified_at: now,
@@ -1320,15 +1360,12 @@ impl Vfs {
                 if parent.kind != ext2::Ext2NodeKind::Directory {
                     return Err(VfsError::NotFile);
                 }
-                if !parent.metadata.can_access(creds, Access::Write)
-                    || !parent.metadata.can_access(creds, Access::Execute)
-                {
-                    return Err(VfsError::PermissionDenied);
-                }
+                let file = fs.lstat_metadata(path).map_err(map_ext2_error)?;
+                check_removal(&parent.metadata, Some(&file.metadata), creds)?;
                 return fs.rmdir(path).map_err(map_ext2_error);
             }
         }
-        self.ensure_parent_directory(path, Some((creds, Access::Write)))?;
+        self.check_remove(path, creds)?;
         for node in &self.nodes {
             if node.path.is_empty() || node.path == path {
                 continue;
@@ -1365,15 +1402,12 @@ impl Vfs {
                 if parent.kind != ext2::Ext2NodeKind::Directory {
                     return Err(VfsError::NotFile);
                 }
-                if !parent.metadata.can_access(creds, Access::Write)
-                    || !parent.metadata.can_access(creds, Access::Execute)
-                {
-                    return Err(VfsError::PermissionDenied);
-                }
+                let file = fs.lstat_metadata(path).map_err(map_ext2_error)?;
+                check_removal(&parent.metadata, Some(&file.metadata), creds)?;
                 return fs.unlink(path).map_err(map_ext2_error);
             }
         }
-        self.ensure_parent_directory(path, Some((creds, Access::Write)))?;
+        self.check_remove(path, creds)?;
         let node = self
             .nodes
             .iter_mut()
@@ -1413,18 +1447,16 @@ impl Vfs {
                 {
                     return Err(VfsError::NotFile);
                 }
-                if !old_parent.metadata.can_access(creds, Access::Write)
-                    || !old_parent.metadata.can_access(creds, Access::Execute)
-                    || !new_parent.metadata.can_access(creds, Access::Write)
-                    || !new_parent.metadata.can_access(creds, Access::Execute)
-                {
-                    return Err(VfsError::PermissionDenied);
-                }
+                let old = fs.lstat_metadata(old_path).map_err(map_ext2_error)?;
+                let replaced = fs.lstat_metadata(new_path).ok();
+                check_removal(&old_parent.metadata, Some(&old.metadata), creds)?;
+                let replaced = replaced.as_ref().map(|file| &file.metadata);
+                check_removal(&new_parent.metadata, replaced, creds)?;
                 return fs.rename(old_path, new_path).map_err(map_ext2_error);
             }
         }
-        self.ensure_parent_directory(old_path, Some((creds, Access::Write)))?;
-        self.ensure_parent_directory(new_path, Some((creds, Access::Write)))?;
+        self.check_remove(old_path, creds)?;
+        self.check_remove(new_path, creds)?;
         let old_index = self
             .nodes
             .iter()
@@ -1479,20 +1511,19 @@ impl Vfs {
                 if parent.kind != ext2::Ext2NodeKind::Directory {
                     return Err(VfsError::NotFile);
                 }
-                if !parent.metadata.can_access(creds, Access::Write)
-                    || !parent.metadata.can_access(creds, Access::Execute)
-                {
+                if !parent.metadata.can_change_directory(creds) {
                     return Err(VfsError::PermissionDenied);
                 }
+                let (group, _) = parent.metadata.for_new(creds, 0o777, false);
                 return fs
-                    .symlink(target, link_path, creds.euid, creds.egid)
+                    .symlink(target, link_path, creds.euid, group)
                     .map_err(map_ext2_error);
             }
         }
         if self.nodes.iter().any(|node| node.path == link_path) {
             return Err(VfsError::AlreadyExists);
         }
-        self.ensure_parent_directory(link_path, Some((creds, Access::Write)))?;
+        self.check_remove(link_path, creds)?;
         let now = crate::time::filesystem_timestamp();
         self.push_node(Node {
             path: try_string_from(link_path)?,
@@ -1529,7 +1560,7 @@ impl Vfs {
             if parent.kind != ext2::Ext2NodeKind::Directory {
                 return Err(VfsError::NotFile);
             }
-            if !parent.metadata.can_access(creds, Access::Write) {
+            if !parent.metadata.can_change_directory(creds) {
                 return Err(VfsError::PermissionDenied);
             }
             return fs.link(old_path, new_path).map_err(map_ext2_error);
@@ -1538,7 +1569,7 @@ impl Vfs {
         if self.nodes.iter().any(|node| node.path == new_path) {
             return Err(VfsError::AlreadyExists);
         }
-        self.ensure_parent_directory(new_path, Some((creds, Access::Write)))?;
+        self.check_remove(new_path, creds)?;
         let source = self
             .nodes
             .iter()
@@ -1597,25 +1628,31 @@ impl Vfs {
         let path = normalized.as_str();
         if Self::use_root_ext2(path) {
             if let Some(fs) = self.root_ext2_mut() {
-                if !creds.is_superuser() {
-                    return Err(VfsError::PermissionDenied);
+                let meta = fs.metadata(path).map_err(map_ext2_error)?;
+                if !meta.metadata.can_chown(creds, uid, gid) {
+                    return Err(VfsError::NotOwner);
                 }
                 return fs.chown(path, uid, gid).map_err(map_ext2_error);
             }
         }
         let node = self
             .nodes
-            .iter_mut()
-            .find(|node| node.path == path)
+            .iter()
+            .position(|node| node.path == path)
             .ok_or(VfsError::NotFound)?;
-        if !creds.is_superuser() {
-            return Err(VfsError::PermissionDenied);
+        let node = canonical_node_index(&self.nodes, node);
+        let node = &mut self.nodes[node];
+        if !node.metadata.can_chown(creds, uid, gid) {
+            return Err(VfsError::NotOwner);
         }
         if uid != u32::MAX {
             node.metadata.owner = uid;
         }
         if gid != u32::MAX {
             node.metadata.group = gid;
+        }
+        if node.kind == NodeKind::File {
+            node.metadata.mode = FileMode::new(node.metadata.without_privileges());
         }
         Ok(())
     }
@@ -1625,9 +1662,10 @@ impl Vfs {
         if Self::use_root_ext2(resolved.as_str()) {
             if let Some(fs) = self.root_ext2_mut() {
                 let meta = fs.metadata(resolved.as_str()).map_err(map_ext2_error)?;
-                if !creds.is_superuser() && creds.euid != meta.metadata.owner {
-                    return Err(VfsError::PermissionDenied);
-                }
+                let mode = meta
+                    .metadata
+                    .after_chmod(creds, mode)
+                    .ok_or(VfsError::NotOwner)?;
                 return fs.chmod(resolved.as_str(), mode).map_err(map_ext2_error);
             }
         }
@@ -1638,24 +1676,59 @@ impl Vfs {
             .ok_or(VfsError::NotFound)?;
         let node = canonical_node_index(&self.nodes, node);
         let node = &mut self.nodes[node];
-        if !creds.is_superuser() && creds.euid != node.metadata.owner {
-            return Err(VfsError::PermissionDenied);
-        }
-        node.metadata.mode = crate::security::FileMode::new(mode);
+        let mode = node
+            .metadata
+            .after_chmod(creds, mode & 0o7777)
+            .ok_or(VfsError::NotOwner)?;
+        node.metadata.mode = FileMode::new(mode);
         Ok(())
     }
 
-    fn ensure_parent_directory(
-        &self,
-        path: &str,
-        required: Option<(Credentials, Access)>,
+    /// Number of an open file or directory on the root disk.
+    fn open_ino(&self, fd: usize) -> Option<u32> {
+        match self.open_files.get(fd)?.as_ref()? {
+            OpenHandle::Ext2File { ino, .. } | OpenHandle::Ext2Dir { ino, .. } => Some(*ino),
+            _ => None,
+        }
+    }
+
+    fn chmod_fd(&mut self, fd: usize, mode: u16, creds: Credentials) -> Result<(), VfsError> {
+        let Some(ino) = self.open_ino(fd) else {
+            return self.chmod_as(&self.fd_path(fd)?, mode, creds);
+        };
+        let fs = self.root_ext2_mut().ok_or(VfsError::BadFd)?;
+        let file = fs.open_metadata(ino).map_err(map_ext2_error)?;
+        let mode = file
+            .metadata
+            .after_chmod(creds, mode)
+            .ok_or(VfsError::NotOwner)?;
+        fs.chmod_open(ino, mode).map_err(map_ext2_error)
+    }
+
+    fn chown_fd(
+        &mut self,
+        fd: usize,
+        uid: u32,
+        gid: u32,
+        creds: Credentials,
     ) -> Result<(), VfsError> {
-        if !path.starts_with('/') || path == "/" {
+        let Some(ino) = self.open_ino(fd) else {
+            return self.chown_as(&self.fd_path(fd)?, uid, gid, creds);
+        };
+        let fs = self.root_ext2_mut().ok_or(VfsError::BadFd)?;
+        let file = fs.open_metadata(ino).map_err(map_ext2_error)?;
+        if !file.metadata.can_chown(creds, uid, gid) {
+            return Err(VfsError::NotOwner);
+        }
+        fs.chown_open(ino, uid, gid).map_err(map_ext2_error)
+    }
+
+    /// Owner and mode of the directory that contains a path.
+    fn parent_directory(&self, path: &str) -> Result<FileMetadata, VfsError> {
+        if path == "/" {
             return Err(VfsError::NotFound);
         }
-
-        let slash = path.rfind('/').ok_or(VfsError::NotFound)?;
-        let parent = if slash == 0 { "/" } else { &path[..slash] };
+        let parent = parent_path(path)?;
         let parent = self
             .nodes
             .iter()
@@ -1664,25 +1737,66 @@ impl Vfs {
         if parent.kind != NodeKind::Directory {
             return Err(VfsError::NotFile);
         }
-        if let Some((creds, access)) = required {
-            if !parent.metadata.can_access(creds, access) {
-                return Err(VfsError::PermissionDenied);
-            }
+        Ok(parent.metadata)
+    }
+
+    /// Whether a name may be removed from its directory, or added if it does not
+    /// exist.
+    fn check_remove(&self, path: &str, creds: Credentials) -> Result<(), VfsError> {
+        let parent = self.parent_directory(path)?;
+        let file = self.nodes.iter().find(|node| node.path == path);
+        check_removal(&parent, file.map(|file| &file.metadata), creds)
+    }
+
+    /// Whether a user may pass through all directories that lead to a path.
+    fn check_search(
+        &self,
+        path: &str,
+        follow_final_symlink: bool,
+        creds: Credentials,
+    ) -> Result<(), VfsError> {
+        if creds.is_superuser() {
+            return Ok(());
         }
-        Ok(())
+        let path = if follow_final_symlink {
+            self.resolve_symlink_path(path)?
+        } else {
+            normalize_path(path)?
+        };
+        if Self::use_root_ext2(&path)
+            && let Some(fs) = self.root_ext2()
+        {
+            return fs
+                .check_search(&path, follow_final_symlink, creds)
+                .map_err(map_ext2_error);
+        }
+        let closed = self.nodes.iter().any(|node| {
+            node.kind == NodeKind::Directory
+                && path
+                    .strip_prefix(node.path.as_str())
+                    .is_some_and(|rest| node.path == "/" || rest.starts_with('/'))
+                && path != node.path
+                && !node.metadata.can_access(creds, Access::Execute)
+        });
+        if closed {
+            Err(VfsError::PermissionDenied)
+        } else {
+            Ok(())
+        }
     }
 
     fn read(&mut self, fd: usize, output: &mut [u8]) -> Result<usize, VfsError> {
-        if let Some((path, offset, rights)) = self
+        if let Some((ino, offset, rights)) = self
             .open_files
             .get(fd)
             .and_then(|slot| slot.as_ref())
             .and_then(|handle| match handle {
                 OpenHandle::Ext2File {
-                    path,
+                    ino,
                     offset,
                     rights,
-                } => Some((path.clone(), *offset, *rights)),
+                    ..
+                } => Some((*ino, *offset, *rights)),
                 _ => None,
             })
         {
@@ -1692,7 +1806,7 @@ impl Vfs {
             let count = self
                 .root_ext2()
                 .ok_or(VfsError::NotFound)?
-                .read_file_range(&path, offset, output)
+                .read_open_file_range(ino, offset, output)
                 .map_err(map_ext2_error)?;
             if let Some(Some(OpenHandle::Ext2File { offset: cursor, .. })) =
                 self.open_files.get_mut(fd)
@@ -1811,16 +1925,17 @@ impl Vfs {
     }
 
     fn write(&mut self, fd: usize, input: &[u8]) -> Result<usize, VfsError> {
-        if let Some((path, offset, rights)) = self
+        if let Some((ino, offset, rights)) = self
             .open_files
             .get(fd)
             .and_then(|slot| slot.as_ref())
             .and_then(|handle| match handle {
                 OpenHandle::Ext2File {
-                    path,
+                    ino,
                     offset,
                     rights,
-                } => Some((path.clone(), *offset, *rights)),
+                    ..
+                } => Some((*ino, *offset, *rights)),
                 _ => None,
             })
         {
@@ -1830,7 +1945,7 @@ impl Vfs {
             let mut data = self
                 .root_ext2()
                 .ok_or(VfsError::NotFound)?
-                .read_file(&path)
+                .read_open_file(ino)
                 .map_err(map_ext2_error)?;
             if offset > data.len() {
                 resize_file_buffer(&mut data, offset)?;
@@ -1842,7 +1957,7 @@ impl Vfs {
             data[offset..end].copy_from_slice(input);
             self.root_ext2_mut()
                 .ok_or(VfsError::NotFound)?
-                .write_file(&path, &data)
+                .write_open_file(ino, &data)
                 .map_err(map_ext2_error)?;
             if let Some(Some(OpenHandle::Ext2File { offset: cursor, .. })) =
                 self.open_files.get_mut(fd)
@@ -1961,12 +2076,12 @@ impl Vfs {
     }
 
     fn truncate_fd(&mut self, fd: usize, len: usize) -> Result<(), VfsError> {
-        if let Some((path, rights)) = self
+        if let Some((ino, rights)) = self
             .open_files
             .get(fd)
             .and_then(|slot| slot.as_ref())
             .and_then(|handle| match handle {
-                OpenHandle::Ext2File { path, rights, .. } => Some((path.clone(), *rights)),
+                OpenHandle::Ext2File { ino, rights, .. } => Some((*ino, *rights)),
                 _ => None,
             })
         {
@@ -1976,12 +2091,12 @@ impl Vfs {
             let mut data = self
                 .root_ext2()
                 .ok_or(VfsError::NotFound)?
-                .read_file(&path)
+                .read_open_file(ino)
                 .map_err(map_ext2_error)?;
             resize_file_buffer(&mut data, len)?;
             self.root_ext2_mut()
                 .ok_or(VfsError::NotFound)?
-                .write_file(&path, &data)
+                .write_open_file(ino, &data)
                 .map_err(map_ext2_error)?;
             return Ok(());
         }
@@ -2031,7 +2146,10 @@ impl Vfs {
             OpenHandle::PtySlave { pty, .. } => {
                 self.ptys.get_mut(*pty).ok_or(VfsError::BadFd)?.add_slave()
             }
-            OpenHandle::Node { .. } | OpenHandle::Ext2File { .. } | OpenHandle::Ext2Dir { .. } => {}
+            OpenHandle::Ext2File { ino, .. } | OpenHandle::Ext2Dir { ino, .. } => {
+                self.root_ext2_mut().ok_or(VfsError::BadFd)?.retain(*ino);
+            }
+            OpenHandle::Node { .. } => {}
         }
         Ok(())
     }
@@ -2058,24 +2176,29 @@ impl Vfs {
                 .get_mut(*pty)
                 .ok_or(VfsError::BadFd)?
                 .close_slave(),
-            OpenHandle::Node { .. } | OpenHandle::Ext2File { .. } | OpenHandle::Ext2Dir { .. } => {}
+            OpenHandle::Ext2File { ino, .. } | OpenHandle::Ext2Dir { ino, .. } => self
+                .root_ext2_mut()
+                .ok_or(VfsError::BadFd)?
+                .release(*ino)
+                .map_err(map_ext2_error)?,
+            OpenHandle::Node { .. } => {}
         }
         Ok(())
     }
 
     fn lseek(&mut self, fd: usize, offset: isize, whence: u32) -> Result<usize, VfsError> {
-        if let Some((path, cursor)) = self
+        if let Some((ino, cursor)) = self
             .open_files
             .get(fd)
             .and_then(|slot| slot.as_ref())
             .and_then(|handle| match handle {
-                OpenHandle::Ext2File { path, offset, .. } => Some((path.clone(), *offset)),
+                OpenHandle::Ext2File { ino, offset, .. } => Some((*ino, *offset)),
                 _ => None,
             })
         {
             let size = self
                 .root_ext2()
-                .and_then(|fs| fs.metadata(&path).ok())
+                .and_then(|fs| fs.open_metadata(ino).ok())
                 .map(|meta| meta.size as usize)
                 .ok_or(VfsError::NotFound)?;
             let new_offset = seek_target(cursor, size, offset, whence)?;
@@ -2087,19 +2210,19 @@ impl Vfs {
             return Ok(new_offset);
         }
 
-        if let Some((path, cursor)) = self
+        if let Some((ino, cursor)) = self
             .open_files
             .get(fd)
             .and_then(|slot| slot.as_ref())
             .and_then(|handle| match handle {
-                OpenHandle::Ext2Dir { path, offset } => Some((path.clone(), *offset)),
+                OpenHandle::Ext2Dir { ino, offset, .. } => Some((*ino, *offset)),
                 _ => None,
             })
         {
             let size = self
                 .root_ext2()
                 .ok_or(VfsError::NotFound)?
-                .list_dir(&path)
+                .list_open_dir(ino)
                 .map_err(map_ext2_error)?
                 .len();
             let new_offset = seek_target(cursor, size, offset, whence)?;
@@ -2177,27 +2300,11 @@ impl Vfs {
                     mtime: node.timestamps.modified_at,
                 })
             }
-            OpenHandle::Ext2File { path, .. } => {
+            OpenHandle::Ext2File { ino, .. } | OpenHandle::Ext2Dir { ino, .. } => {
                 let meta = self
                     .root_ext2()
                     .ok_or(VfsError::NotFound)?
-                    .metadata(path)
-                    .map_err(map_ext2_error)?;
-                Ok(Stat {
-                    kind: stat_kind_from_ext2(meta.kind),
-                    owner: meta.metadata.owner,
-                    group: meta.metadata.group,
-                    mode: meta.metadata.mode.0,
-                    size: meta.size,
-                    nlink: u64::from(meta.links),
-                    mtime: meta.mtime,
-                })
-            }
-            OpenHandle::Ext2Dir { path, .. } => {
-                let meta = self
-                    .root_ext2()
-                    .ok_or(VfsError::NotFound)?
-                    .metadata(path)
+                    .open_metadata(*ino)
                     .map_err(map_ext2_error)?;
                 Ok(Stat {
                     kind: stat_kind_from_ext2(meta.kind),
@@ -2664,7 +2771,7 @@ impl Vfs {
             if let Some(fs) = self.root_ext2_mut() {
                 let meta = fs.metadata(resolved.as_str()).map_err(map_ext2_error)?;
                 if !creds.is_superuser() && creds.euid != meta.metadata.owner {
-                    return Err(VfsError::PermissionDenied);
+                    return Err(VfsError::NotOwner);
                 }
                 return fs
                     .set_mtime(resolved.as_str(), mtime)
@@ -2679,7 +2786,7 @@ impl Vfs {
         let node = canonical_node_index(&self.nodes, node);
         let node = &mut self.nodes[node];
         if !creds.is_superuser() && creds.euid != node.metadata.owner {
-            return Err(VfsError::PermissionDenied);
+            return Err(VfsError::NotOwner);
         }
         node.timestamps.modified_at = mtime;
         Ok(())
@@ -2699,8 +2806,8 @@ impl Vfs {
                 }
                 Ok((self.node_directory_entries(&node.path)?, *offset))
             }
-            OpenHandle::Ext2Dir { path, offset } => {
-                Ok((self.ext2_directory_entries(path)?, *offset))
+            OpenHandle::Ext2Dir { ino, offset, .. } => {
+                Ok((self.ext2_directory_entries(*ino)?, *offset))
             }
             _ => Err(VfsError::NotFile),
         }
@@ -2762,12 +2869,11 @@ impl Vfs {
         Ok(entries)
     }
 
-    fn ext2_directory_entries(&self, path: &str) -> Result<Vec<DirectoryEntry>, VfsError> {
+    fn ext2_directory_entries(&self, ino: u32) -> Result<Vec<DirectoryEntry>, VfsError> {
         let fs = self.root_ext2().ok_or(VfsError::NotFound)?;
         let mut entries = Vec::new();
-        for name in fs.list_dir(path).map_err(map_ext2_error)? {
-            let full = join_path(path, &name)?;
-            let kind = match fs.lstat_metadata(&full).map_err(map_ext2_error)?.kind {
+        for (name, kind) in fs.list_open_dir_kinds(ino).map_err(map_ext2_error)? {
+            let kind = match kind {
                 ext2::Ext2NodeKind::File => NodeKind::File,
                 ext2::Ext2NodeKind::Directory => NodeKind::Directory,
                 ext2::Ext2NodeKind::Symlink => NodeKind::Symlink,
@@ -3101,6 +3207,37 @@ pub fn set_mtime_as(path: &str, mtime: u64, creds: Credentials) -> Result<(), Vf
     with_vfs(|vfs| vfs.set_mtime_as(path, mtime, creds))
 }
 
+pub fn chmod_fd(fd: usize, mode: u16, creds: Credentials) -> Result<(), VfsError> {
+    with_vfs(|vfs| vfs.chmod_fd(fd, mode, creds))
+}
+
+pub fn chown_fd(fd: usize, uid: u32, gid: u32, creds: Credentials) -> Result<(), VfsError> {
+    with_vfs(|vfs| vfs.chown_fd(fd, uid, gid, creds))
+}
+
+/// Fails if a directory on the way to a path is closed to the user.
+pub fn check_search(
+    path: &str,
+    follow_final_symlink: bool,
+    creds: Credentials,
+) -> Result<(), VfsError> {
+    let guard = VFS.lock();
+    let vfs = guard.as_ref().expect("VFS used before initialization");
+    vfs.check_search(path, follow_final_symlink, creds)
+}
+
+/// Limits what an open file can be used for.
+pub fn limit_rights(fd: usize, read: bool, write: bool) {
+    with_vfs(|vfs| {
+        if let Some(Some(OpenHandle::Node { rights, .. } | OpenHandle::Ext2File { rights, .. })) =
+            vfs.open_files.get_mut(fd)
+        {
+            rights.read &= read;
+            rights.write &= write;
+        }
+    });
+}
+
 pub fn can_access(path: &str, creds: Credentials, access: Access) -> Result<bool, VfsError> {
     let guard = VFS.lock();
     let vfs = guard.as_ref().expect("VFS used before initialization");
@@ -3140,6 +3277,7 @@ pub fn list_paths(prefix: &str) -> Vec<String> {
 fn map_ext2_error(err: ext2::Ext2Error) -> VfsError {
     match err {
         ext2::Ext2Error::NotFound => VfsError::NotFound,
+        ext2::Ext2Error::PermissionDenied => VfsError::PermissionDenied,
         ext2::Ext2Error::NotDirectory | ext2::Ext2Error::NotFile => VfsError::NotFile,
         ext2::Ext2Error::AlreadyExists => VfsError::AlreadyExists,
         ext2::Ext2Error::TooManyLinks => VfsError::TooManyLinks,
@@ -3148,6 +3286,44 @@ fn map_ext2_error(err: ext2::Ext2Error) -> VfsError {
         ext2::Ext2Error::InvalidSuperblock
         | ext2::Ext2Error::IoError
         | ext2::Ext2Error::Unsupported => VfsError::BadFd,
+    }
+}
+
+/// Whether a file may be removed from a directory, or one with a new name added.
+fn check_removal(
+    directory: &FileMetadata,
+    file: Option<&FileMetadata>,
+    creds: Credentials,
+) -> Result<(), VfsError> {
+    if !directory.can_change_directory(creds) {
+        Err(VfsError::PermissionDenied)
+    } else if file.is_some_and(|file| !directory.can_remove(file, creds)) {
+        Err(VfsError::NotOwner)
+    } else {
+        Ok(())
+    }
+}
+
+/// Mode of a file from the boot image, which does not store any.
+fn boot_file_mode(path: &str) -> u16 {
+    if path.contains("/bin/") || path.contains("/sbin/") {
+        0o755
+    } else {
+        0o644
+    }
+}
+
+/// Who may use a device. Raw disks, keys and the screen would show other users'
+/// data.
+fn device_mode(kind: DeviceKind) -> u16 {
+    match kind {
+        DeviceKind::Block(_)
+        | DeviceKind::Console
+        | DeviceKind::Keyboard
+        | DeviceKind::Framebuffer => 0o600,
+        // A log that everyone may add to.
+        DeviceKind::Serial => 0o622,
+        _ => 0o666,
     }
 }
 

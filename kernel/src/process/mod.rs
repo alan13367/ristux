@@ -2554,18 +2554,20 @@ fn exec_for_user_inner(
     if depth > MAX_SHEBANG_DEPTH {
         return Err(ExecError::InvalidImage);
     }
-    let metadata = fs::stat(path).map_err(|_| ExecError::NotFound)?;
-    let data = fs::read_file(path).ok_or(ExecError::NotFound)?;
     let index = table
         .processes
         .iter()
         .position(|p| p.pid == pid)
         .ok_or(ExecError::NotFound)?;
     let credentials = table.processes[index].credentials;
+    fs::check_search(path, true, credentials).map_err(|_| ExecError::PermissionDenied)?;
+    let metadata = fs::stat(path).map_err(|_| ExecError::NotFound)?;
     let file = FileMetadata::new(metadata.owner, metadata.group, metadata.mode);
-    if !file.can_access(credentials, Access::Execute) {
+    // Without any execute bit, not even root can run a file.
+    if !file.can_access(credentials, Access::Execute) || metadata.mode & 0o111 == 0 {
         return Err(ExecError::PermissionDenied);
     }
+    let data = fs::read_file(path).ok_or(ExecError::NotFound)?;
 
     if let Some((interpreter, script_args)) = parse_shebang(path, &data, args)? {
         let interpreter = if interpreter.starts_with('/') {
@@ -2600,6 +2602,9 @@ fn exec_for_user_inner(
     if metadata.mode & 0o2000 != 0 {
         table.processes[index].credentials.egid = metadata.group;
     }
+    let credentials = &mut table.processes[index].credentials;
+    credentials.suid = credentials.euid;
+    credentials.sgid = credentials.egid;
     table.processes[index].state = ProcessState::Running;
     let p = &table.processes[index];
     Ok(ExecInfo {
@@ -3174,7 +3179,15 @@ fn normalize_process_path(path: &str) -> Result<String, fs::vfs::VfsError> {
     Ok(normalized)
 }
 
+/// Makes a path absolute, and checks that the user may pass through its
+/// directories. Whoever follows a symbolic link at its end checks the rest.
 fn resolve_process_path(process: &Process, path: &str) -> Result<String, fs::vfs::VfsError> {
+    let path = absolute_path(process, path)?;
+    fs::check_search(&path, false, process.credentials)?;
+    Ok(path)
+}
+
+fn absolute_path(process: &Process, path: &str) -> Result<String, fs::vfs::VfsError> {
     if path.is_empty() {
         return Err(fs::vfs::VfsError::NotFound);
     }
@@ -3268,6 +3281,16 @@ pub fn resolve_current_path(path: &str) -> Result<String, fs::vfs::VfsError> {
     with_current_read(|p| resolve_process_path(p, path)).unwrap_or(Err(fs::vfs::VfsError::BadFd))
 }
 
+/// Like `resolve_current_path`, for uses that follow a symbolic link at the end.
+pub fn resolve_followed_path(path: &str) -> Result<String, fs::vfs::VfsError> {
+    with_current_read(|p| {
+        let path = resolve_process_path(p, path)?;
+        fs::check_search(&path, true, p.credentials)?;
+        Ok(path)
+    })
+    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
+}
+
 pub fn user_open(path: &str) -> Result<usize, fs::vfs::VfsError> {
     with_current(|p| {
         let path = resolve_open_path(p, path)?;
@@ -3281,6 +3304,11 @@ pub fn user_open(path: &str) -> Result<usize, fs::vfs::VfsError> {
         }
     })
     .unwrap_or(Err(fs::vfs::VfsError::BadFd))
+}
+
+/// Emptying a device or a terminal has no effect, and is not an error.
+fn is_regular_file(vfs_fd: usize) -> bool {
+    fs::fstat(vfs_fd).is_ok_and(|file| file.kind == fs::vfs::StatKind::File)
 }
 
 pub fn user_open_options(
@@ -3303,7 +3331,7 @@ pub fn user_open_options(
                     let _ = fs::close(fd);
                     return Err(fs::vfs::VfsError::AlreadyExists);
                 }
-                Ok(fd) if !truncate => fd,
+                Ok(fd) if !truncate || !is_regular_file(fd) => fd,
                 Ok(fd) => {
                     let _ = fs::close(fd);
                     fs::create_file_with_mode_as(&path, p.credentials, create_mode)?
@@ -3315,11 +3343,16 @@ pub fn user_open_options(
             }
         } else if truncate {
             let fd = fs::open_with_rights_as(&path, p.credentials, read, write)?;
-            let _ = fs::close(fd);
-            fs::create_file_as(&path, p.credentials)?
+            if is_regular_file(fd) {
+                let _ = fs::close(fd);
+                fs::create_file_as(&path, p.credentials)?
+            } else {
+                fd
+            }
         } else {
             fs::open_with_rights_as(&path, p.credentials, read, write)?
         };
+        fs::limit_rights(vfs_fd, read, write);
         if append {
             let _ = fs::lseek(vfs_fd, 0, 2);
         }
@@ -3563,6 +3596,7 @@ pub fn user_link(old_path: &str, new_path: &str) -> Result<(), fs::vfs::VfsError
     with_current(|p| {
         let old_path = resolve_process_path(p, old_path)?;
         let new_path = resolve_process_path(p, new_path)?;
+        fs::check_search(&old_path, true, p.credentials)?;
         fs::link_as(&old_path, &new_path, p.credentials)
     })
     .unwrap_or(Err(fs::vfs::VfsError::BadFd))
@@ -3571,6 +3605,7 @@ pub fn user_link(old_path: &str, new_path: &str) -> Result<(), fs::vfs::VfsError
 pub fn user_chown(path: &str, uid: u32, gid: u32) -> Result<(), fs::vfs::VfsError> {
     with_current(|p| {
         let path = resolve_process_path(p, path)?;
+        fs::check_search(&path, true, p.credentials)?;
         fs::chown_as(&path, uid, gid, p.credentials)
     })
     .unwrap_or(Err(fs::vfs::VfsError::BadFd))
@@ -3579,7 +3614,24 @@ pub fn user_chown(path: &str, uid: u32, gid: u32) -> Result<(), fs::vfs::VfsErro
 pub fn user_chmod(path: &str, mode: u16) -> Result<(), fs::vfs::VfsError> {
     with_current(|p| {
         let path = resolve_process_path(p, path)?;
+        fs::check_search(&path, true, p.credentials)?;
         fs::chmod_as(&path, mode, p.credentials)
+    })
+    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
+}
+
+pub fn user_fchmod(user_fd: usize, mode: u16) -> Result<(), fs::vfs::VfsError> {
+    with_current(|p| {
+        let vfs_fd = p.lookup_fd(user_fd).ok_or(fs::vfs::VfsError::BadFd)?;
+        fs::chmod_fd(vfs_fd, mode, p.credentials)
+    })
+    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
+}
+
+pub fn user_fchown(user_fd: usize, uid: u32, gid: u32) -> Result<(), fs::vfs::VfsError> {
+    with_current(|p| {
+        let vfs_fd = p.lookup_fd(user_fd).ok_or(fs::vfs::VfsError::BadFd)?;
+        fs::chown_fd(vfs_fd, uid, gid, p.credentials)
     })
     .unwrap_or(Err(fs::vfs::VfsError::BadFd))
 }
@@ -3587,6 +3639,7 @@ pub fn user_chmod(path: &str, mode: u16) -> Result<(), fs::vfs::VfsError> {
 pub fn user_set_mtime(path: &str, mtime: u64) -> Result<(), fs::vfs::VfsError> {
     with_current(|p| {
         let path = resolve_process_path(p, path)?;
+        fs::check_search(&path, true, p.credentials)?;
         fs::set_mtime_as(&path, mtime, p.credentials)
     })
     .unwrap_or(Err(fs::vfs::VfsError::BadFd))
@@ -3597,17 +3650,25 @@ pub fn user_access(
     read: bool,
     write: bool,
     execute: bool,
+    effective: bool,
 ) -> Result<(), fs::vfs::VfsError> {
     with_current_read(|p| {
-        let path = resolve_process_path(p, path)?;
+        // Setuid programs ask what the user who started them may do.
+        let user = if effective {
+            p.credentials
+        } else {
+            p.credentials.real()
+        };
+        let path = absolute_path(p, path)?;
+        fs::check_search(&path, true, user)?;
         fs::stat(&path)?;
-        if read && !fs::can_access(&path, p.credentials, Access::Read)? {
+        if read && !fs::can_access(&path, user, Access::Read)? {
             return Err(fs::vfs::VfsError::PermissionDenied);
         }
-        if write && !fs::can_access(&path, p.credentials, Access::Write)? {
+        if write && !fs::can_access(&path, user, Access::Write)? {
             return Err(fs::vfs::VfsError::PermissionDenied);
         }
-        if execute && !fs::can_access(&path, p.credentials, Access::Execute)? {
+        if execute && !fs::can_access(&path, user, Access::Execute)? {
             return Err(fs::vfs::VfsError::PermissionDenied);
         }
         Ok(())
@@ -4159,8 +4220,6 @@ pub fn set_current_gid(gid: u32) -> Result<(), ()> {
             p.credentials.gid = gid;
             p.credentials.egid = gid;
             p.credentials.sgid = gid;
-            p.credentials.groups[0] = gid;
-            p.credentials.group_count = 1;
             return Ok(());
         }
         if gid == p.credentials.gid || gid == p.credentials.sgid {
@@ -4253,7 +4312,7 @@ pub fn set_current_groups(groups: &[u32]) -> Result<(), ()> {
         if !p.credentials.is_superuser() || groups.len() > p.credentials.groups.len() {
             return Err(());
         }
-        p.credentials.groups = [0; 8];
+        p.credentials.groups = [0; crate::security::MAX_GROUPS];
         for (index, group) in groups.iter().copied().enumerate() {
             p.credentials.groups[index] = group;
         }
@@ -4263,7 +4322,7 @@ pub fn set_current_groups(groups: &[u32]) -> Result<(), ()> {
     .unwrap_or(Err(()))
 }
 
-pub fn current_groups_snapshot() -> Option<([u32; 8], usize)> {
+pub fn current_groups_snapshot() -> Option<([u32; crate::security::MAX_GROUPS], usize)> {
     with_current_read(|p| {
         (
             p.credentials.groups,
@@ -4304,11 +4363,13 @@ pub fn user_cwd() -> Result<String, fs::vfs::VfsError> {
 pub fn user_chdir(path: &str) -> Result<(), fs::vfs::VfsError> {
     with_current(|p| {
         let resolved = resolve_process_path(p, path)?;
-        let fd = fs::open_read_as(&resolved, p.credentials)?;
-        let is_directory = fs::directory_entries(fd).is_ok();
-        let _ = fs::close(fd);
-        if !is_directory {
+        fs::check_search(&resolved, true, p.credentials)?;
+        if fs::stat(&resolved)?.kind != fs::vfs::StatKind::Directory {
             return Err(fs::vfs::VfsError::NotFile);
+        }
+        // Entering a directory needs the execute bit, listing it the read bit.
+        if !fs::can_access(&resolved, p.credentials, Access::Execute)? {
+            return Err(fs::vfs::VfsError::PermissionDenied);
         }
         p.cwd = resolved;
         Ok(())

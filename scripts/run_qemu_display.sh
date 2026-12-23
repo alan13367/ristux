@@ -4,7 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 QEMU_BIN="${QEMU:-qemu-system-x86_64}"
-ISO_IMAGE="${ISO_IMAGE:-build/ristux.iso}"
+# Without an ISO image, the VM starts from the disk, which has Ristux installed.
+ISO_IMAGE="${ISO_IMAGE-build/ristux.iso}"
 DISK_IMAGE="${DISK_IMAGE:-build/disk.img}"
 QEMU_FLAGS="${QEMU_FLAGS:-"-m 2048M -smp 4"}"
 QEMU_DISPLAY="${QEMU_DISPLAY:-}"
@@ -35,13 +36,18 @@ if [[ -n "$QEMU_KEYMAP" ]]; then
   qemu_keymap_args=(-k "$QEMU_KEYMAP")
 fi
 
+if [[ -n "$ISO_IMAGE" ]]; then
+  # Keep the window after a crash, so that its message can be read.
+  boot_args=(-cdrom "$ISO_IMAGE" -no-reboot -no-shutdown)
+else
+  boot_args=(-nic user,model=virtio-net-pci)
+fi
+
 exec "$QEMU_BIN" \
   -name "$QEMU_WINDOW_TITLE" \
-  -cdrom "$ISO_IMAGE" \
+  "${boot_args[@]}" \
   "${qemu_flag_args[@]}" \
   "${qemu_display_args[@]}" \
   "${qemu_keymap_args[@]}" \
   -drive "file=$DISK_IMAGE,if=none,id=hd0,format=raw" \
-  -device virtio-blk-pci,drive=hd0 \
-  -no-reboot \
-  -no-shutdown
+  -device virtio-blk-pci,drive=hd0

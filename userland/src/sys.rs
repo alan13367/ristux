@@ -121,6 +121,7 @@ pub const NR_GETEUID: usize = 107;
 pub const NR_SETPGID: usize = 109;
 pub const NR_GETPPID: usize = 110;
 pub const NR_SETSID: usize = 112;
+pub const NR_GETGROUPS: usize = 115;
 pub const NR_SETGROUPS: usize = 116;
 pub const NR_SETRESUID: usize = 117;
 pub const NR_SETHOSTNAME: usize = 170;
@@ -1317,6 +1318,14 @@ pub fn setresuid(ruid: u32, euid: u32, suid: u32) -> isize {
 }
 
 #[inline]
+/// The additional groups of this process.
+pub fn getgroups() -> alloc::vec::Vec<u32> {
+    let mut groups = alloc::vec![0u32; 64];
+    let count = unsafe { syscall2(NR_GETGROUPS, groups.len(), groups.as_mut_ptr() as usize) };
+    groups.truncate(count.max(0) as usize);
+    groups
+}
+
 pub fn setgroups(groups: &[u32]) -> isize {
     unsafe { syscall2(NR_SETGROUPS, groups.len(), groups.as_ptr() as usize) }
 }

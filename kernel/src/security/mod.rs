@@ -4,6 +4,8 @@ pub type GroupId = u32;
 pub const ROOT_UID: UserId = 0;
 pub const ROOT_GID: GroupId = 0;
 
+pub const MAX_GROUPS: usize = 32;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Credentials {
     pub uid: UserId,
@@ -12,9 +14,15 @@ pub struct Credentials {
     pub egid: GroupId,
     pub suid: UserId,
     pub sgid: GroupId,
-    pub groups: [GroupId; 8],
+    pub groups: [GroupId; MAX_GROUPS],
     pub group_count: usize,
 }
+
+pub const SETUID: u16 = 0o4000;
+/// On a directory: new files belong to the directory's group.
+pub const SETGID: u16 = 0o2000;
+/// On a directory: only the owner of a file may remove or rename it.
+pub const STICKY: u16 = 0o1000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileMode(pub u16);
@@ -42,7 +50,7 @@ impl Credentials {
             egid: ROOT_GID,
             suid: ROOT_UID,
             sgid: ROOT_GID,
-            groups: [ROOT_GID, 0, 0, 0, 0, 0, 0, 0],
+            groups: [ROOT_GID; MAX_GROUPS],
             group_count: 1,
         }
     }
@@ -55,13 +63,21 @@ impl Credentials {
             egid: gid,
             suid: uid,
             sgid: gid,
-            groups: [gid, 0, 0, 0, 0, 0, 0, 0],
+            groups: [gid; MAX_GROUPS],
             group_count: 1,
         }
     }
 
     pub const fn is_superuser(&self) -> bool {
         self.euid == ROOT_UID
+    }
+
+    /// The user who started the program, without the rights that a setuid file
+    /// adds.
+    pub fn real(mut self) -> Self {
+        self.euid = self.uid;
+        self.egid = self.gid;
+        self
     }
 
     pub fn in_group(&self, group: GroupId) -> bool {
@@ -113,6 +129,64 @@ impl FileMetadata {
 
         self.mode.bit(access, 0)
     }
+
+    /// Whether names may be added to and removed from this directory.
+    pub fn can_change_directory(&self, creds: Credentials) -> bool {
+        self.can_access(creds, Access::Write) && self.can_access(creds, Access::Execute)
+    }
+
+    /// Whether a file in this directory may be removed or renamed.
+    pub fn can_remove(&self, file: &FileMetadata, creds: Credentials) -> bool {
+        self.can_change_directory(creds)
+            && (self.mode.0 & STICKY == 0
+                || creds.is_superuser()
+                || creds.euid == file.owner
+                || creds.euid == self.owner)
+    }
+
+    /// Group and mode of something new in this directory.
+    pub fn for_new(&self, creds: Credentials, mode: u16, is_dir: bool) -> (GroupId, u16) {
+        if self.mode.0 & SETGID == 0 {
+            (creds.egid, mode)
+        } else if is_dir {
+            (self.group, mode | SETGID)
+        } else {
+            (self.group, mode)
+        }
+    }
+
+    /// The mode that `chmod` sets, or nothing if it is not allowed.
+    pub fn after_chmod(&self, creds: Credentials, mode: u16) -> Option<u16> {
+        if creds.is_superuser() {
+            Some(mode)
+        } else if creds.euid != self.owner {
+            None
+        } else if creds.in_group(self.group) {
+            Some(mode)
+        } else {
+            Some(mode & !SETGID)
+        }
+    }
+
+    /// Whether `chown` is allowed: the owner may only pass the file to another of
+    /// their own groups.
+    pub fn can_chown(&self, creds: Credentials, uid: UserId, gid: GroupId) -> bool {
+        creds.is_superuser()
+            || (creds.euid == self.owner
+                && (uid == u32::MAX || uid == self.owner)
+                && (gid == u32::MAX || gid == self.group || creds.in_group(gid)))
+    }
+
+    /// The mode after a change of owner or contents: the file no longer runs with
+    /// the rights of its owner.
+    pub fn without_privileges(&self) -> u16 {
+        let mode = self.mode.0;
+        if mode & 0o010 != 0 {
+            mode & !(SETUID | SETGID)
+        } else {
+            mode & !SETUID
+        }
+    }
 }
 
 pub fn init() {
@@ -133,6 +207,23 @@ pub fn self_test() {
     if !executable.can_access(user, Access::Execute) {
         panic!("permission self-test denied executable bit");
     }
+
+    let other = Credentials::user(1001, 1001);
+    let shared = FileMetadata::new(ROOT_UID, 50, 0o3777);
+    let program = FileMetadata::new(1000, 1000, 0o6755);
+    assert!(
+        shared.can_remove(&executable, user)
+            && !shared.can_remove(&executable, other)
+            && shared.for_new(user, 0o644, false) == (50, 0o644)
+            && shared.for_new(user, 0o755, true) == (50, 0o2755)
+            && executable.after_chmod(other, 0o777).is_none()
+            && executable.after_chmod(user, 0o4755) == Some(0o4755)
+            && !executable.can_chown(user, 1001, u32::MAX)
+            && !executable.can_chown(user, u32::MAX, 1001)
+            && executable.can_chown(user, 1000, 1000)
+            && program.without_privileges() == 0o755,
+        "permission self-test failed for shared directories or ownership"
+    );
 
     crate::println!("Permissions self-test passed.");
 }

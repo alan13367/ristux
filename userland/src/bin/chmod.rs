@@ -192,16 +192,21 @@ fn symbolic_mode(spec: &[u8], current: u32) -> Option<u32> {
         }
         index += 1;
         let mut perms = 0u32;
+        let mut special = 0u32;
         while index < clause.len() {
             match clause[index] {
                 b'r' => perms |= 0o4,
                 b'w' => perms |= 0o2,
                 b'x' => perms |= 0o1,
+                b's' if classes & 0b011 != 0 => {
+                    special |= u32::from(classes & 0b001) << 11 | u32::from(classes & 0b010) << 9;
+                }
+                b't' => special |= 0o1000,
                 _ => return None,
             }
             index += 1;
         }
-        let mask = class_mask(classes, perms);
+        let mask = class_mask(classes, perms) | special;
         let class_all = class_mask(classes, 0o7);
         match op {
             b'+' => mode |= mask,
@@ -271,7 +276,8 @@ fn parse_options(args: &[&[u8]]) -> Option<Options> {
             index += 1;
             break;
         }
-        if *arg == b"-" || !arg.starts_with(b"-") {
+        // A mode such as `-x` is not an option.
+        if *arg == b"-" || !arg.starts_with(b"-") || b"rwxst".contains(&arg[1]) {
             break;
         }
         for flag in &arg[1..] {

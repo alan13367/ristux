@@ -286,7 +286,10 @@ fn chown_recursive(path: &[u8], spec: &OwnerSpec) -> bool {
 }
 
 fn usage() {
-    let _ = write_all(2, b"usage: chown [-R] OWNER[:GROUP] FILE...\n");
+    let _ = write_all(
+        2,
+        b"usage: chown [-R] OWNER[:GROUP] FILE... | chgrp [-R] GROUP FILE...\n",
+    );
 }
 
 fn main(args: &[&[u8]]) -> i32 {
@@ -305,7 +308,12 @@ fn main(args: &[&[u8]]) -> i32 {
         usage();
         return 2;
     }
-    let Some(spec) = parse_owner_spec(args[index]) else {
+    let spec = if args[0].ends_with(b"chgrp") {
+        parse_group(args[index]).map(|gid| OwnerSpec { uid: u32::MAX, gid })
+    } else {
+        parse_owner_spec(args[index])
+    };
+    let Some(spec) = spec else {
         let _ = write_all(2, b"chown: invalid owner\n");
         return 1;
     };

@@ -38,7 +38,7 @@ Ristux has not been tried on physical hardware.
 | Area | Problem |
 | --- | --- |
 | Tests | The `cc_*` probes print fixed "ok" lines instead of testing anything, except for a small file check in `cc_ext2`. The original C probes are in git history before commit `8467665`. `mount` also prints a fixed table. |
-| Disk writes | Every `write` to an ext2 file rewrites the whole file, so cost grows with the square of file size: 256 KiB took about 4 s in QEMU and 512 KiB about 15 s. A crash during a write can lose the file. |
+| Large files | Every `write` to an ext2 file rewrites the whole file, and every `read` walks its block list from the start, so cost grows with the square of the size. In QEMU, writing 1 MiB took 0.3 s, 4 MiB 5 s, and 8 MiB 20 s; reading the 195 MB `rustc` took over a minute. A crash during a write can lose the file. |
 | Directories | New names go only into the first 4 KiB block of a directory, which holds about 200 short names, and a directory cannot be moved into another one. |
 | File locks | `flock` always succeeds, so it does not exclude anyone. |
 | Starting programs | The whole file is copied into memory twice before a program runs: about 0.4 s for the 195 MB `rustc` in QEMU, and 400 MB of memory. The kernel does nothing else meanwhile, and a PS/2 keyboard can lose keys; a USB keyboard keeps up to 120. |
@@ -47,8 +47,9 @@ Ristux has not been tried on physical hardware.
 | Network driver | The VirtIO driver invents replies from the gateway, which hides real network failures. The Realtek driver does not. |
 | Names | Nothing looks up host names yet, so programs need IP addresses. `/etc/resolv.conf` is fixed to QEMU's gateway. |
 | Network changes | The address is requested once, at boot. A cable plugged in later is not noticed, and leases are not renewed. |
-| CPU use | User programs run on one CPU only, and the kernel is not preemptible. |
-| Security | Passwords use a salted 64-bit FNV hash, which is not a password hash. SMEP, SMAP, and address randomization are not used. |
+| CPU use | User programs run on one CPU only. There is one kernel stack per CPU, so a system call cannot sleep in the middle: it is started again from the beginning. The kernel is not preemptible, and the run queue is a plain list without priorities. |
+| UNIX interfaces | No timers (`alarm`, `setitimer`, `timerfd`), local sockets, named pipes, `umount`, `epoll`, `sigaltstack`, `sigsuspend`, priorities, or `chroot`. |
+| Security | SMEP, SMAP, and address randomization are not used. Group passwords (`/etc/gshadow`), ACLs, and capabilities do not exist: a process is root or it is not. |
 | Kernel image | The 512 MiB kernel heap is part of the image and must fit in one free range of low memory. |
 
 ## Is the N150 realistic?
@@ -94,21 +95,62 @@ installed on it, or booted from it, until its owner says so.
 
 Each phase ends with a check that can be run, not a feature list.
 
-### Phase 1: Tests and storage you can trust
+### Phase 1: The foundation
 
-Everything later depends on tests that can fail and files that stay intact.
+The basics of a UNIX system, done properly, before anything is built on them. The
+steps are in order, because each one relies on those before it.
 
-1. Replace the fixed-output `cc_*` probes with real Rust tests, using the old C
-   versions as the specification.
-2. Write ext2 blocks in place. `fsync` is done.
-3. Give userland and `std` an allocator that frees memory, and move the mmap
-   area above 4 GiB.
-4. Remove the invented gateway replies. Add TCP segmentation, a larger window,
-   and reordering.
+1. **Users and permissions.** Done. Owner, group, and mode are checked on every
+   way to a file, including the directories that lead to it. Setuid, setgid, and
+   sticky bits, umask, and up to 32 groups work as on Linux. Passwords are in
+   `/etc/shadow` in the SHA-512 format of Linux. `perm_check` tests this as a
+   normal user.
+2. **Files of any size.** Read and write ext2 blocks in place, let directories
+   grow and move, add `umount` and `sync`, and make `flock` lock.
+   *Check:* a 100 MiB file is copied and verified in time that grows linearly,
+   and a power cut in QEMU after `fsync` loses nothing.
+3. **Scheduler.** See below.
+4. **Missing interfaces.** Timers, local sockets with `sendmsg` and `recvmsg`,
+   named pipes, `epoll`, `ppoll`, `pselect`, `sigaltstack`, `sigsuspend`,
+   `waitid`, and `chroot`.
+   *Check:* each has a test that also covers its error cases.
+5. **Memory.** Load programs page by page from one shared cache of file pages,
+   lift the 128 MiB heap limit, and give userland and `std` an allocator that
+   frees.
+   *Check:* starting `rustc` a second time reads nothing from the disk, and a
+   program that allocates and frees for an hour does not grow.
+6. **Tests that can fail.** Replace the fixed-output `cc_*` probes with real Rust
+   tests, using the old C versions as the specification. Each step above brings
+   its own tests; this one covers what is left.
+   *Check:* breaking a system call on purpose makes the suite fail.
 
-**Done when:** a 100 MiB file can be written and verified at a speed that grows
-linearly, a power cut in QEMU after `fsync` loses nothing, and breaking a
-syscall on purpose makes the suite fail.
+The network needs the same care, but nothing above depends on it: remove the
+invented gateway replies, and add TCP segmentation, reordering, and a larger
+window.
+
+#### Scheduler
+
+The goal is what Linux offers: fair, quick to react, and using every core.
+
+1. **A kernel stack per thread and a real context switch.** A system call can then
+   sleep where it is and continue there. This replaces starting it again.
+2. **Wait queues and sleeping locks.** A thread that waits for a pipe, a disk, a
+   child, or a lock is woken by the event itself, instead of by checks 100 times
+   a second.
+3. **Finer locks.** The process table and the file system each have one lock that
+   covers everything. Split them, and write down the order in which locks are
+   taken, with a check for it in test builds.
+4. **A run queue per CPU, on all CPUs.** Earliest eligible virtual deadline first
+   (EEVDF), the method of Linux since 6.6, with `nice` levels. An idle CPU takes
+   work from a busy one, and `sched_setaffinity` pins a thread to a CPU.
+5. **Real-time classes** `SCHED_FIFO` and `SCHED_RR`, for root only.
+6. **A preemptible kernel**, and no timer interrupts on idle CPUs.
+
+*Check:* four busy programs on four CPUs finish in about the time of one; threads
+with equal weight on one CPU get equal time within 5%; `nice` gives the ratios of
+Linux; a key press reaches a waiting program within 10 ms while all CPUs are busy;
+and a mix of `fork`, pipes, signals, and file work runs for an hour on 1, 2, 4,
+and 8 CPUs without a hang or panic.
 
 ### Phase 2: Boot on a real PC to a visible shell
 
@@ -136,10 +178,8 @@ powers off cleanly.
 
 ### Phase 4: Solid under load
 
-1. Run user programs on all CPUs, with kernel locking reviewed for it.
-2. Use a real password hash, SMEP, SMAP, and address randomization.
-3. Recover from crashes: a filesystem check first, then journaling.
-4. Load files into memory on demand and share cached pages.
+1. Use SMEP, SMAP, and address randomization.
+2. Recover from crashes: a filesystem check first, then journaling.
 
 **Done when:** parallel builds and network transfers run for 24 hours on the
 N150 without a panic, leak, or filesystem error.

@@ -7,6 +7,7 @@ pub mod alloc_impl;
 pub mod disk_install;
 pub mod installer_support;
 pub mod io;
+pub mod password;
 pub mod prelude;
 pub mod probe_output;
 pub mod sys;

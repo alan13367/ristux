@@ -750,17 +750,17 @@ fn main() {
     );
     builder.add_file(
         "/etc/group",
-        b"root:x:0:\nalice:x:1000:\n".to_vec(),
+        b"root:x:0:\nsudo:x:27:alice\nshadow:x:42:\nalice:x:1000:\n".to_vec(),
         0o644,
         0,
         0,
     );
     builder.add_file(
         "/etc/shadow",
-        b"root::0:0:99999:7:::\nalice::0:0:99999:7:::\n".to_vec(),
-        0o600,
+        b"root:::0:99999:7:::\nalice:::0:99999:7:::\n".to_vec(),
+        0o640,
         0,
-        0,
+        42,
     );
     builder.add_file("/etc/hostname", b"ristux\n".to_vec(), 0o644, 0, 0);
     builder.add_file(
@@ -823,10 +823,10 @@ fn add_manifest_file(
 }
 
 fn manifest_file_mode(path: &str) -> u16 {
-    if path == "/bin/su" {
+    if ["/bin/su", "/bin/sudo", "/bin/passwd"].contains(&path) {
         0o4755
-    } else if path.starts_with("/bin/")
-        || path.starts_with("/sbin/")
+    } else if path.contains("/bin/")
+        || path.contains("/sbin/")
         || (path.starts_with("/lib/") && path.ends_with(".so"))
     {
         0o755

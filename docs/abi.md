@@ -53,6 +53,34 @@ calls.
 File descriptors `0`, `1`, and `2` are initialized for interactive processes.
 Descriptors are inherited across `fork` and preserved across `execve`.
 
+## Users and Permissions
+
+The rules are those of Linux without ACLs and capabilities. User 0 passes all
+checks, except that a file needs at least one execute bit before anyone can run
+it.
+
+- Every directory on the way to a file needs the execute bit, also after
+  following symbolic links. Listing a directory needs the read bit, and adding or
+  removing names needs write and execute.
+- In a directory with the sticky bit, such as `/tmp`, only the owner of a file, the
+  owner of the directory, or root may remove or rename it.
+- A new file belongs to the effective user and group. In a directory with the
+  setgid bit it gets the group of the directory, and a new directory also the bit.
+- Setuid and setgid programs run with the rights of their owner or group. Writing
+  to such a file as a normal user, or changing its owner, removes the bits.
+- Only the owner or root may change the mode. The owner may give a file to another
+  of their own groups; only root may change the owner.
+- An open file stays the same file when its name is removed or reused, and its
+  contents stay until it is closed.
+- Only root may use disks, the raw keyboard, and the framebuffer, bind to ports
+  below 1024, mount, set the host name, or turn the computer off.
+- `EACCES` means that the mode forbids it, and `EPERM` that only the owner or root
+  may do it. A process has at most 32 additional groups.
+
+`/etc/passwd`, `/etc/group`, and `/etc/shadow` have the formats of Linux. Hashes
+are SHA-512 crypt (`$6$`), so an entry can be copied from or to a Linux system.
+yescrypt (`$y$`), the default of some distributions, is not supported.
+
 ## Scheduling and Threads
 
 User processes are preempted by timer interrupts and may also yield explicitly
