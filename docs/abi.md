@@ -440,8 +440,9 @@ The rest of the interface that user programs rely on:
 - Waiting: a list made by `epoll_create1` cannot contain another such list
   (`EINVAL`).
 - Memory/string/io: `mmap`, `munmap`, `mprotect`, `msync`, and `brk` are kernel
-  interfaces. The in-tree tools and the Rust `std` port both use `brk`
-  allocators that never free memory.
+  interfaces. The tools here take small blocks from the `brk` heap and use them
+  again, and give large ones a mapping of their own (`userland/src/alloc_impl.rs`).
+  The allocator of the Rust `std` port never frees memory.
 
 ## Structure Layouts
 

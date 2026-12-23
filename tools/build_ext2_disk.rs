@@ -91,7 +91,10 @@ impl Entry {
     }
 
     fn link(target: &str) -> Self {
-        assert!(target.len() < 60, "the target of a link is too long: {target}");
+        assert!(
+            target.len() < 60,
+            "the target of a link is too long: {target}"
+        );
         Self {
             kind: EntryKind::Link,
             ..Self::file(target.as_bytes().to_vec(), 0o777, 0, 0)

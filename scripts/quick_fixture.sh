@@ -304,6 +304,10 @@ case "$SCENARIO" in
     COMMANDS=("fs_check big" "__expect fs_check: " "__prompt")
     EXPECTS=("^fs_check: big files are correct$")
     ;;
+  memory)
+    COMMANDS=("mem_check" "__expect mem_check: " "__prompt")
+    EXPECTS=("^mem_check: [0-9]* passed, 0 failed$")
+    ;;
   permissions)
     COMMANDS=("perm_check" "__expect perm_check: " "__prompt")
     EXPECTS=("^perm_check: [0-9]* passed, 0 failed$")

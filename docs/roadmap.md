@@ -43,7 +43,7 @@ Ristux has not been tried on physical hardware.
 | Tests | The `cc_*` probes print fixed "ok" lines instead of testing anything, except for a small file check in `cc_ext2`. The original C probes are in git history before commit `8467665`. |
 | Power cuts | Everything that `fsync` confirmed survives. Without a journal, a cut in the middle of other work can leave lost blocks, which only `e2fsck` on another system repairs. |
 | Starting programs | The whole file is copied into memory twice before a program runs: about 0.4 s for the 195 MB `rustc` in QEMU, and 400 MB of memory. The kernel does nothing else meanwhile, and a PS/2 keyboard can lose keys; a USB keyboard keeps up to 120. |
-| User memory | Allocators in userland and in the Rust `std` port never free, and each process heap is limited to 128 MiB. |
+| User memory | The allocator of the Rust `std` port never frees, and each process heap is limited to 128 MiB. The tools of Ristux do free memory. |
 | Network | No IPv6. Cards are polled every 10 ms, which limits the speed and delays answers. With several cards, the one that has a cable at the start is used. Split packets are ignored, and TCP has no selective acknowledgments or keep-alive. |
 | Names | The tools of Ristux look up host names, but programs that use the Rust `std` port, such as Cargo, cannot yet. |
 | CPU use | At most eight CPUs. The first one looks after the network and USB devices every 10 ms, also when nothing happens. The process table and the file system have one lock each. |
@@ -139,6 +139,27 @@ answers. Tools find computers by name, with the server that DHCP says. At every 
 the kernel tests this with two simulated computers and a bad wire between them, and
 `net_check` tests what programs see. Next: names in the Rust `std` port, interrupts
 instead of polling, then IPv6.
+
+#### Memory
+
+The kernel keeps a list of every page of a program, and copies files into memory
+whole. This is what replaces it, in stages that each leave a working system:
+
+1. **An allocator that frees**, for the tools of Ristux. Done; `mem_check` tests it.
+2. **Regions.** An address space is a sorted set of regions, each with its rights and
+   what is behind it: nothing yet, a file, or shared memory. The page tables alone say
+   which pages exist. Programs get most of the 47-bit address space. Existing
+   programs keep their link addresses, and the heap ends where the next region starts. Shared anonymous memory is an object that parent and child both have.
+3. **One cache of file pages**, found by volume, file, and position. `read`, `write`,
+   private and shared mappings all use the same pages, so they always agree. Pages that
+   nobody uses go when memory gets short, changed ones after they are written.
+4. **Programs from the cache.** `execve` reads only the headers and maps the rest. A page
+   arrives when it is first used, and all processes share the pages they do not change.
+5. **The allocator in `std`**, together with the other additions to the toolchain, because
+   each of them needs a rebuild of `rustc`.
+
+Reading a page can take long, so a page fault that needs the disk waits without the lock
+of the address space, and looks again afterwards.
 
 #### Scheduler
 
