@@ -26,6 +26,9 @@ struct Descriptor {
 
 /// What decides which file a path means and what may be done with it.
 pub struct FileContext {
+    /// If `/` is not the root of the whole tree.
+    pub root: Option<File>,
+    /// None at the root of the whole tree.
     pub cwd: Option<File>,
     pub credentials: Credentials,
     pub umask: u16,
@@ -142,12 +145,14 @@ fn change<T>(f: impl FnOnce(&mut Process) -> FsResult<T>) -> FsResult<T> {
 
 pub fn file_context() -> FileContext {
     with_current_read(|process| FileContext {
+        root: process.root.clone(),
         cwd: process.cwd.clone(),
         credentials: process.credentials,
         umask: process.umask,
         terminal: process.terminal,
     })
     .unwrap_or(FileContext {
+        root: None,
         cwd: None,
         credentials: Credentials::root(),
         umask: 0o022,
@@ -157,6 +162,10 @@ pub fn file_context() -> FileContext {
 
 pub fn current_credentials() -> Credentials {
     file_context().credentials
+}
+
+pub fn set_root(directory: File) {
+    let _old = with_current(|process| process.root.replace(directory));
 }
 
 pub fn set_cwd(directory: File) {

@@ -49,7 +49,7 @@ Ristux has not been tried on physical hardware.
 | Names | Nothing looks up host names yet, so programs need IP addresses. `/etc/resolv.conf` is fixed to QEMU's gateway. |
 | Network changes | The address is requested once, at boot. A cable plugged in later is not noticed, and leases are not renewed. |
 | CPU use | At most eight CPUs. The first one looks after the network and USB devices every 10 ms, also when nothing happens. The process table and the file system have one lock each. |
-| UNIX interfaces | No `sendfile`, `chroot`, `inotify`, or detailed signal information (`SA_SIGINFO`). |
+| UNIX interfaces | No `inotify` or detailed signal information (`SA_SIGINFO`). |
 | Vector instructions | Programs can use SSE but not AVX, because the kernel does not save those registers. |
 | Security | Addresses are not randomized. Group passwords (`/etc/gshadow`), ACLs, and capabilities do not exist: a process is root or it is not. |
 | Kernel image | The 512 MiB kernel heap is part of the image and must fit in one free range of low memory. |
@@ -117,8 +117,9 @@ steps are in order, because each one relies on those before it.
 4. **Missing interfaces.** Done: timers, `timerfd`, `eventfd`, `epoll`, `ppoll`,
    `pselect`, `sigaltstack`, `sigsuspend`, `waitid`, named pipes, record locks,
    UNIX sockets that can pass open files, and sessions that own a terminal, with the
-   rules for the background and for hanging up. `ipc_check`, `proc_check`, and
-   `tty_check` test them. Missing: `sendfile`, `fallocate`, and `chroot`.
+   rules for the background and for hanging up, `sendfile`, `fallocate`, `chroot`, and
+   `vfork`. `ipc_check`, `proc_check`, `tty_check`, `fs_check`, and `perm_check` test
+   them. `inotify` and `SA_SIGINFO` come later, when a program needs them.
    *Check:* each has a test that also covers its error cases.
 5. **Memory.** Load programs page by page from one shared cache of file pages,
    lift the 128 MiB heap limit, and give userland and `std` an allocator that

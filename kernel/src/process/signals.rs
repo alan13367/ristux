@@ -141,7 +141,7 @@ impl Process {
         }
     }
 
-    fn must_end(&self) -> bool {
+    pub(super) fn must_end(&self) -> bool {
         self.ending.is_some()
             || self.pending & bit(Signal::Kill) != 0
             || self

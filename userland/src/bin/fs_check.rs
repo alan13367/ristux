@@ -28,8 +28,11 @@ const EBUSY: isize = -16;
 const EEXIST: isize = -17;
 const EXDEV: isize = -18;
 const ENOTDIR: isize = -20;
+const ENODEV: isize = -19;
 const EISDIR: isize = -21;
 const EINVAL: isize = -22;
+const EFBIG: isize = -27;
+const ENOSPC: isize = -28;
 const ENOTTY: isize = -25;
 const ESPIPE: isize = -29;
 const EROFS: isize = -30;
@@ -37,6 +40,7 @@ const EPIPE: isize = -32;
 const ENAMETOOLONG: isize = -36;
 const ENOTEMPTY: isize = -39;
 const ELOOP: isize = -40;
+const EOPNOTSUPP: isize = -95;
 
 const RDONLY: i32 = 0;
 const WRONLY: i32 = 1;
@@ -682,6 +686,157 @@ fn mappings(checks: &mut Checks) {
     let _ = (sys::close(fd), one(sys::unlink, "map"));
 }
 
+/// Space that is reserved, and holes.
+fn space(checks: &mut Checks) {
+    const KEEP_SIZE: i32 = 1;
+    const HOLE: i32 = 2 | KEEP_SIZE;
+    const LEN: usize = 14 * CHUNK;
+    let sectors = |bytes: usize| bytes as u64 / 512;
+    let free = free_blocks(".");
+    let fd = open("space", RDWR | CREATE | TRUNCATE);
+    checks.is("reserve space", sys::fallocate(fd, 0, 0, LEN as i64), 0);
+    let found = fstat(fd);
+    checks.that("the file grows", found.size == LEN as u64);
+    checks.that("and has the space", found.sectors >= sectors(LEN));
+    checks.that("which is empty", read_all("space") == vec![0; LEN]);
+    checks.that("fill it", write_pattern("space", LEN));
+    checks.is("reserve it again", sys::fallocate(fd, 0, 100, 5000), 0);
+    checks.that("keeps what is there", has_pattern("space", LEN));
+    checks.is(
+        "without growing",
+        sys::fallocate(fd, KEEP_SIZE, 0, LEN as i64),
+        0,
+    );
+    checks.is(
+        "behind the end",
+        sys::fallocate(fd, KEEP_SIZE, 0, LEN as i64 + 1),
+        EOPNOTSUPP,
+    );
+
+    let mut expected = read_all("space");
+    // Within a block, over the borders of blocks, and through the pointer blocks.
+    for (start, end) in [(100, 200), (3000, 9000), (5000, 700_000), (899_000, LEN)] {
+        let result = sys::fallocate(fd, HOLE, start as i64, (end - start) as i64);
+        checks.is("make a hole", result, 0);
+        expected[start..end].fill(0);
+        checks.that("only there are zeros", read_all("space") == expected);
+    }
+    let found = fstat(fd);
+    checks.that("the size stays", found.size == LEN as u64);
+    checks.that("the space is free", found.sectors < sectors(LEN - 600_000));
+    let far = sys::fallocate(fd, HOLE, LEN as i64 - 10, 1 << 40);
+    checks.is("a hole behind the end", far, 0);
+    checks.is("fill the holes", sys::fallocate(fd, 0, 0, LEN as i64), 0);
+    expected[LEN - 10..].fill(0);
+    checks.that("with zeros", read_all("space") == expected);
+    checks.that("they have space", fstat(fd).sectors >= sectors(LEN));
+
+    checks.is("no length", sys::fallocate(fd, 0, 0, 0), EINVAL);
+    checks.is("a negative offset", sys::fallocate(fd, 0, -1, 1), EINVAL);
+    checks.is("a hole that grows", sys::fallocate(fd, 2, 0, 1), EOPNOTSUPP);
+    checks.is("too far", sys::fallocate(fd, 0, i64::MAX, 2), EFBIG);
+    let before = free_blocks(".");
+    let result = sys::fallocate(fd, 0, 0, 1 << 36);
+    checks.that("too much", matches!(result, ENOSPC | EFBIG));
+    checks.that("uses nothing", free_blocks(".") == before);
+    let _ = sys::close(fd);
+    let fd = open("space", RDONLY);
+    checks.is("only reading", sys::fallocate(fd, 0, 0, 1), EBADF);
+    let _ = sys::close(fd);
+    let _ = one(sys::unlink, "space");
+    checks.that("everything is free again", free_blocks(".") == free);
+}
+
+fn sending(checks: &mut Checks) {
+    const LEN: usize = 5 * CHUNK;
+    checks.that("write the source", write_pattern("from", LEN));
+    let data = read_all("from");
+    let (input, output) = (open("from", RDONLY), open("to", RDWR | CREATE | TRUNCATE));
+    checks.is(
+        "send a file",
+        sys::sendfile(output, input, None, LEN + 1000),
+        LEN as isize,
+    );
+    checks.that("the copy", has_pattern("to", LEN));
+    checks.is("moves the position", seek(input, 0, CURRENT), LEN as isize);
+    checks.is("at the end", sys::sendfile(output, input, None, 10), 0);
+    let mut offset = 1000;
+    let _ = seek(output, 0, SET);
+    let result = sys::sendfile(output, input, Some(&mut offset), 500);
+    checks.is("from an offset", result, 500);
+    checks.that("which moves", offset == 1500);
+    checks.is("alone", seek(input, 0, CURRENT), LEN as isize);
+    checks.that("the right part", read_all("to")[..500] == data[1000..1500]);
+    offset = -1;
+    let result = sys::sendfile(output, input, Some(&mut offset), 1);
+    checks.is("a negative offset", result, EINVAL);
+
+    for is_socket in [false, true] {
+        let mut ends = [-1; 2];
+        let _ = if is_socket {
+            sys::socketpair(1, &mut ends)
+        } else {
+            sys::pipe(ends.as_mut_ptr())
+        };
+        let sender = sys::fork();
+        if sender == 0 {
+            let _ = sys::close(ends[0]);
+            let mut offset = 0;
+            while offset < LEN as i64 {
+                let left = LEN - offset as usize;
+                if sys::sendfile(ends[1], input, Some(&mut offset), left) <= 0 {
+                    sys::exit(1);
+                }
+            }
+            sys::exit(0);
+        }
+        let _ = sys::close(ends[1]);
+        let mut found = Vec::new();
+        let mut buffer = [0; 5000];
+        while let count @ 1.. = sys::read(ends[0], &mut buffer) {
+            found.extend_from_slice(&buffer[..count as usize]);
+        }
+        checks.that("through a stream", found == data);
+        checks.is("to its end", wait(sender) as isize, 0);
+        let _ = sys::close(ends[0]);
+    }
+
+    let mut ends = [-1; 2];
+    let _ = sys::pipe2(ends.as_mut_ptr(), NONBLOCK);
+    offset = 0;
+    let result = sys::sendfile(ends[1], input, Some(&mut offset), LEN);
+    checks.that(
+        "a pipe takes a part",
+        (4096..LEN as isize).contains(&result),
+    );
+    checks.that("and no more", offset == result as i64);
+    let result = sys::sendfile(ends[1], input, Some(&mut offset), LEN);
+    checks.is("a full pipe", result, EAGAIN);
+    checks.is(
+        "from a pipe",
+        sys::sendfile(output, ends[0], None, 1),
+        EINVAL,
+    );
+    let _ = seek(output, 0, SET);
+    checks.is("only reading", sys::sendfile(input, output, None, 1), EBADF);
+    checks.is("a closed file", sys::sendfile(output, 99, None, 1), EBADF);
+    let append = open("to", WRONLY | APPEND);
+    checks.is("appending", sys::sendfile(append, input, None, 1), EINVAL);
+    checks.is(
+        "no space in a pipe",
+        sys::fallocate(ends[1], 0, 0, 1),
+        ESPIPE,
+    );
+    let null = open("/dev/null", WRONLY);
+    checks.is("nor in a device", sys::fallocate(null, 0, 0, 1), ENODEV);
+    for fd in [input, output, append, null, ends[0], ends[1]] {
+        let _ = sys::close(fd);
+    }
+    for name in ["from", "to"] {
+        let _ = one(sys::unlink, name);
+    }
+}
+
 fn pipes(checks: &mut Checks) {
     const SIGPIPE: usize = 13;
     const IGNORE: usize = 1;
@@ -817,6 +972,8 @@ fn run_all() -> i32 {
             times,
             locks,
             mappings,
+            space,
+            sending,
         ] {
             group(&mut checks);
         }
@@ -892,6 +1049,28 @@ fn verify() -> i32 {
     i32::from(!ok)
 }
 
+/// Leaves files with holes and reserved space on the disk, for `e2fsck` on another system.
+fn leave_holes() -> i32 {
+    const HOLE: i32 = 3;
+    let mut ok = true;
+    for (index, start) in [0, 5000, 64 * 1024, 700_000].into_iter().enumerate() {
+        let path = format!("/root/holes{index}");
+        ok &= write_pattern(&path, 4 * MIB);
+        let fd = open(&path, RDWR);
+        ok &= sys::fallocate(fd, HOLE, start, 3 * MIB as i64 - 777) == 0;
+        ok &= sys::fallocate(fd, 0, 2 * MIB as i64, 3 * MIB as i64) == 0;
+        ok &= sys::fsync(fd) == 0;
+        let _ = sys::close(fd);
+    }
+    let _ = sys::sync();
+    print(if ok {
+        "fs_check: left files with holes\n"
+    } else {
+        "fs_check: FAILED: holes\n"
+    });
+    i32::from(!ok)
+}
+
 fn main(args: &[&[u8]]) -> i32 {
     if sys::getuid() != 0 {
         print("fs_check: run this as root\n");
@@ -900,10 +1079,11 @@ fn main(args: &[&[u8]]) -> i32 {
     match args.get(1).copied() {
         None => run_all(),
         Some(b"big") => measure(),
+        Some(b"holes") => leave_holes(),
         Some(b"save") => save(),
         Some(b"verify") => verify(),
         Some(_) => {
-            print("usage: fs_check [big|save|verify]\n");
+            print("usage: fs_check [big|holes|save|verify]\n");
             2
         }
     }

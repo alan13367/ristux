@@ -165,6 +165,7 @@ The current Linux-like syscall surface is:
 | 37 | `alarm` | `SIGALRM` after some seconds. |
 | 38 | `setitimer` | `ITIMER_REAL` only. |
 | 39 | `getpid` | Current process id. |
+| 40 | `sendfile` | Copies from a file or disk to anything that can be written, except with `O_APPEND`. |
 | 41 | `socket` | `AF_INET` streams and datagrams, and `AF_UNIX` streams, datagrams, and packets. `SOCK_NONBLOCK` and `SOCK_CLOEXEC`. |
 | 42 | `connect` | Connects a socket. |
 | 43 | `accept` | Takes the next connection. |
@@ -180,8 +181,9 @@ The current Linux-like syscall surface is:
 | 53 | `socketpair` | Two connected UNIX sockets. |
 | 54 | `setsockopt` | Supports the options listed under Networking. |
 | 55 | `getsockopt` | Supports the options listed under Networking. |
-| 56 | `clone` | Process-style children only; see above. |
+| 56 | `clone` | Process-style children only; see above. `CLONE_VM` only together with `CLONE_VFORK`. |
 | 57 | `fork` | Copy-on-write user address-space clone. |
+| 58 | `vfork` | The child has the memory of its parent, which waits until the child runs a program or ends. |
 | 59 | `execve` | Replaces image, preserves descriptors, and supports `#!` interpreter scripts. |
 | 60 | `exit` | Terminates the current process. |
 | 61 | `wait4` | Waits for a child; status encodes exit status in bits 8..15 and stopped children as `WIFSTOPPED` when `WUNTRACED` is set. |
@@ -253,6 +255,7 @@ The current Linux-like syscall surface is:
 | 148 | `sched_rr_get_interval` | 100 ms for `SCHED_RR`, 3 ms for normal threads. |
 | 158 | `arch_prctl` | `ARCH_SET_FS`, `ARCH_GET_FS`, `ARCH_SET_GS`, and `ARCH_GET_GS`. |
 | 160 | `setrlimit` | Updates supported per-process resource limits. |
+| 161 | `chroot` | Only root. As on Linux, it does not confine root: files that were open before still lead out. |
 | 162 | `sync` | `fsync` for all filesystems and disks. |
 | 165 | `mount` | Root only. `ext2` from a disk or partition, and `tmpfs`. The flags and options are ignored. |
 | 166 | `umount2` | Root only, without flags. `EBUSY` while a file on it is open or a program works in it. |
@@ -298,6 +301,7 @@ The current Linux-like syscall surface is:
 | 281 | `epoll_pwait` | `epoll_wait` with a signal mask. |
 | 283 | `timerfd_create` | A timer as a descriptor. |
 | 284 | `eventfd` | See `eventfd2`. |
+| 285 | `fallocate` | Reserves space, or makes a hole with `FALLOC_FL_PUNCH_HOLE`. Space after the end of a file cannot be reserved without making it longer (`EOPNOTSUPP`), because ext2 has no way to note it. |
 | 286 | `timerfd_settime` | Also with `TFD_TIMER_ABSTIME`. |
 | 287 | `timerfd_gettime` | Time that is left, and the interval. |
 | 288 | `accept4` | `accept` with `SOCK_NONBLOCK` and `SOCK_CLOEXEC`. |

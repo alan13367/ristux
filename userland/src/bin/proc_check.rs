@@ -914,6 +914,114 @@ impl Lock {
     }
 }
 
+/// Starts a child that has the memory of this process, and runs `child` in it. Returns
+/// when the child has ended or runs another program.
+fn start_borrowing(call: usize, flags: usize, child: extern "C" fn(usize) -> !) -> isize {
+    let pid;
+    // SAFETY: the child uses the stack below that of the parent, which waits meanwhile
+    // and then gets its registers back from the kernel.
+    unsafe {
+        asm!(
+            "xor esi, esi",
+            "xor edx, edx",
+            "xor r10d, r10d",
+            "xor r8d, r8d",
+            "syscall",
+            "test rax, rax",
+            "jnz 2f",
+            "and rsp, -16",
+            "call r12",
+            "2:",
+            in("r12") child,
+            inout("rax") call as isize => pid,
+            in("rdi") flags,
+            clobber_abi("C"),
+        );
+    }
+    pid
+}
+
+fn check_borrowed_memory(checks: &mut Checks) {
+    const VFORK: usize = 58;
+    const CLONE: usize = 56;
+    const SHARE: usize = 0x100;
+    const WAIT: usize = 0x4000;
+    const SIGCHLD: usize = 17;
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+
+    extern "C" fn write_and_exit(_: usize) -> ! {
+        let _ = sleep(50);
+        SEEN.fetch_add(1, Ordering::SeqCst);
+        sys::exit_group(7)
+    }
+    extern "C" fn run_program(_: usize) -> ! {
+        let _ = sleep(50);
+        SEEN.fetch_add(1, Ordering::SeqCst);
+        let args = [b"sleep\0".as_ptr(), b"1\0".as_ptr(), ptr::null()];
+        let _ = sys::execve(
+            b"/bin/sleep\0".as_ptr(),
+            args.as_ptr(),
+            [ptr::null()].as_ptr(),
+        );
+        sys::exit_group(127)
+    }
+    extern "C" fn sleep_long(_: usize) -> ! {
+        let _ = sleep(1000);
+        sys::exit_group(0)
+    }
+
+    for (name, call, flags) in [
+        ("vfork", VFORK, 0),
+        ("clone that lends", CLONE, SHARE | WAIT | SIGCHLD),
+    ] {
+        let _ = SEEN.swap(0, Ordering::SeqCst);
+        let start = millis();
+        let pid = start_borrowing(call, flags, write_and_exit);
+        checks.takes(name, millis() - start, 50);
+        checks.is(
+            "the memory is the same",
+            SEEN.load(Ordering::SeqCst) as isize,
+            1,
+        );
+        checks.that("its child ends", wait(pid, 0) == (pid, exited(7)));
+    }
+    let start = millis();
+    let pid = start_borrowing(VFORK, 0, run_program);
+    checks.takes("until the child runs a program", millis() - start, 50);
+    checks.is("which still runs", wait(pid, NO_HANG).0, 0);
+    checks.is(
+        "the memory is intact",
+        SEEN.load(Ordering::SeqCst) as isize,
+        2,
+    );
+    checks.that("the program ends", wait(pid, 0) == (pid, exited(0)));
+
+    let _ = SEEN.swap(0, Ordering::SeqCst);
+    let pid = start_borrowing(CLONE, WAIT | SIGCHLD, write_and_exit);
+    checks.is("waiting alone", SEEN.load(Ordering::SeqCst) as isize, 0);
+    let _ = wait(pid, 0);
+    checks.is(
+        "sharing without waiting",
+        start_borrowing(CLONE, SHARE | SIGCHLD, write_and_exit),
+        -22,
+    );
+
+    // A parent that waits can still be killed, and the child goes on.
+    let parent = spawn(|| {
+        let _ = start_borrowing(VFORK, 0, sleep_long);
+        0
+    });
+    let _ = sleep(50);
+    let start = millis();
+    let _ = sys::kill(parent, SIGKILL);
+    checks.is(
+        "kill a waiting parent",
+        wait(parent, 0).1 as isize,
+        SIGKILL.into(),
+    );
+    checks.that("at once", millis() - start < 500);
+}
+
 fn check_threads(checks: &mut Checks) {
     let pid = sys::getpid();
     checks.is("tid of the first thread", sys::gettid(), pid);
@@ -1769,6 +1877,7 @@ fn run_all(is_verbose: bool) -> i32 {
         check_waitid,
         check_stops,
         check_threads,
+        check_borrowed_memory,
         check_waiting,
         check_settings,
         check_shared_memory,

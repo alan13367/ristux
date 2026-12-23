@@ -105,6 +105,7 @@ pub const NR_setsockopt: u64 = 54;
 pub const NR_getsockopt: u64 = 55;
 pub const NR_clone: u64 = 56;
 pub const NR_fork: u64 = 57;
+pub const NR_vfork: u64 = 58;
 pub const NR_execve: u64 = 59;
 pub const NR_exit: u64 = 60;
 pub const NR_wait4: u64 = 61;
@@ -209,6 +210,9 @@ pub const NR_getcpu: u64 = 309;
 pub const NR_renameat2: u64 = 316;
 pub const NR_getrandom: u64 = 318;
 pub const NR_copy_file_range: u64 = 326;
+pub const NR_sendfile: u64 = 40;
+pub const NR_chroot: u64 = 161;
+pub const NR_fallocate: u64 = 285;
 pub const NR_statx: u64 = 332;
 pub const NR_ristux_thread_create: u64 = 451;
 
@@ -318,9 +322,9 @@ const CLONE_THREAD: u64 = 0x0001_0000;
 const CLONE_SETTLS: u64 = 0x0008_0000;
 const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
-const SUPPORTED_CLONE_FLAGS: u64 = CLONE_SETTLS;
-const UNSUPPORTED_SHARED_CLONE_FLAGS: u64 =
-    CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+const CLONE_VFORK: u64 = 0x0000_4000;
+const SUPPORTED_CLONE_FLAGS: u64 = CLONE_SETTLS | CLONE_VM | CLONE_VFORK;
+const UNSUPPORTED_SHARED_CLONE_FLAGS: u64 = CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
 const UNSUPPORTED_TID_CLONE_FLAGS: u64 =
     CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
 const MS_ASYNC: i32 = 0x1;
@@ -461,7 +465,8 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
             a3 as usize,
             a4 as usize,
         ),
-        NR_fork => linux_fork(frame),
+        NR_fork => clone_fork_child(frame, frame.rsp, None, false, false),
+        NR_vfork => clone_fork_child(frame, frame.rsp, None, true, true),
         NR_execve => linux_execve(frame, a0 as usize, a1 as usize, a2 as usize),
         NR_exit => process::exit_thread(a0 as i32),
         NR_exit_group => process::exit_group(process::ExitReason::Exited(a0 as i32)),
@@ -479,6 +484,9 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_getgroups => linux_getgroups(a0 as usize, a1 as usize),
         NR_chdir => files::chdir(a0 as usize),
         NR_getcwd => files::getcwd(a0 as usize, a1 as usize),
+        NR_chroot => files::chroot(a0 as usize),
+        NR_sendfile => files::sendfile(a0 as usize, a1 as usize, a2 as usize, a3 as usize),
+        NR_fallocate => files::fallocate(a0 as usize, a1 as i32, a2 as i64, a3 as i64),
         NR_rename => files::rename(AT_FDCWD, a0 as usize, AT_FDCWD, a1 as usize, 0),
         NR_mkdir => files::mkdir(AT_FDCWD, a0 as usize, a1 as u32),
         NR_rmdir => files::unlink(AT_FDCWD, a0 as usize, AT_REMOVEDIR),
@@ -791,7 +799,10 @@ fn linux_clone(
     let sigchld = crate::signal::Signal::Child.number() as u64;
     let exit_signal = flags & CLONE_SIGNAL_MASK;
     let option_flags = flags & !CLONE_SIGNAL_MASK;
+    // Only a parent that waits can lend its memory.
+    let shares_alone = flags & (CLONE_VM | CLONE_VFORK) == CLONE_VM;
     if exit_signal != sigchld
+        || shares_alone
         || option_flags & (UNSUPPORTED_SHARED_CLONE_FLAGS | UNSUPPORTED_TID_CLONE_FLAGS) != 0
         || option_flags & !SUPPORTED_CLONE_FLAGS != 0
         || parent_tid != 0
@@ -807,11 +818,13 @@ fn linux_clone(
     } else {
         None
     };
-    clone_fork_child(frame, child_rsp, child_fs_base)
-}
-
-fn linux_fork(frame: &TrapFrame) -> Result<u64, i64> {
-    clone_fork_child(frame, frame.rsp, None)
+    clone_fork_child(
+        frame,
+        child_rsp,
+        child_fs_base,
+        flags & CLONE_VM != 0,
+        flags & CLONE_VFORK != 0,
+    )
 }
 
 fn validate_clone_child_stack(parent_rsp: u64, child_stack: usize) -> Result<u64, i64> {
@@ -841,6 +854,8 @@ fn clone_fork_child(
     frame: &TrapFrame,
     child_rsp: u64,
     child_fs_base: Option<u64>,
+    lends_memory: bool,
+    waits: bool,
 ) -> Result<u64, i64> {
     // The child continues after the call, with 0 as its result.
     let child = TrapFrame {
@@ -848,7 +863,11 @@ fn clone_fork_child(
         rsp: child_rsp,
         ..*frame
     };
-    process::fork(&child, child_fs_base).map_err(map_fork_error)
+    let pid = process::fork(&child, child_fs_base, lends_memory).map_err(map_fork_error)?;
+    if waits {
+        process::wait_for_memory(pid);
+    }
+    Ok(pid)
 }
 
 fn linux_ristux_thread_create(
@@ -887,8 +906,8 @@ fn linux_execve(
     let mut budget = process::MAX_ARGUMENT_BYTES;
     let args = read_user_strings(argv_ptr, &mut budget).map_err(map_user_vector_error)?;
     let env = read_user_strings(envp_ptr, &mut budget).map_err(map_user_vector_error)?;
-    let (base, path) = files::program(path_ptr, &env)?;
-    process::exec(frame, base.as_ref(), path, args, &env).map_err(map_exec_error)?;
+    let program = files::program(path_ptr, &env)?;
+    process::exec(frame, program.at(), args, &env).map_err(map_exec_error)?;
     Ok(0)
 }
 

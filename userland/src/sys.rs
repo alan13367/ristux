@@ -114,6 +114,9 @@ pub const NR_GETCPU: usize = 309;
 pub const NR_RENAMEAT2: usize = 316;
 pub const NR_GETRANDOM: usize = 318;
 pub const NR_COPY_FILE_RANGE: usize = 326;
+pub const NR_SENDFILE: usize = 40;
+pub const NR_CHROOT: usize = 161;
+pub const NR_FALLOCATE: usize = 285;
 pub const NR_STATX: usize = 332;
 pub const NR_RISTUX_THREAD_CREATE: usize = 451;
 pub const NR_GETUID: usize = 102;
@@ -599,6 +602,29 @@ pub fn pwrite64(fd: i32, buf: &[u8], offset: i64) -> isize {
             offset as usize,
         )
     }
+}
+
+/// Copies from a file to anything that can be written. `offset` is where to begin
+/// instead of at the position of the file.
+pub fn sendfile(output: i32, input: i32, offset: Option<&mut i64>, len: usize) -> isize {
+    let offset = offset.map_or(0, |offset| core::ptr::from_mut(offset) as usize);
+    unsafe { syscall4(NR_SENDFILE, output as usize, input as usize, offset, len) }
+}
+
+pub fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> isize {
+    unsafe {
+        syscall4(
+            NR_FALLOCATE,
+            fd as usize,
+            mode as usize,
+            offset as usize,
+            len as usize,
+        )
+    }
+}
+
+pub fn chroot(path: *const u8) -> isize {
+    unsafe { syscall1(NR_CHROOT, path as usize) }
 }
 
 #[inline]

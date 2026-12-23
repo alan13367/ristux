@@ -555,7 +555,7 @@ impl Ext2Fs {
         let is_new = run.first == 0;
         if is_new {
             let goal = self.goal(ino, inode, index)?;
-            run = self.allocate(goal, run.count)?;
+            run = self.allocate_run(goal, run.count)?;
         }
         let data = &mut scratch[..run.count * self.block_size];
         let count = input.len().min(data.len() - skip);
@@ -632,6 +632,89 @@ impl Ext2Fs {
         inode.touch();
         self.write_inode(ino, &inode)?;
         self.free(unused)
+    }
+
+    /// Gives blocks to the gaps in a part of a file. Returns where it stopped.
+    pub fn allocate(&mut self, ino: Ino, start: u64, end: u64) -> FsResult<u64> {
+        let ino = ino as u32;
+        let mut inode = self.read_inode(ino)?;
+        if !inode.is_file() {
+            return Err(VfsError::Invalid);
+        }
+        if end > MAX_FILE {
+            return Err(VfsError::TooLarge);
+        }
+        let block_size = self.block_size as u64;
+        let index = start / block_size;
+        let missing = end.div_ceil(block_size) - index;
+        // Do not fill the disk with something that cannot fit.
+        let used = u64::from(inode.sectors / self.sectors_per_block());
+        if missing > u64::from(self.free_blocks()) + used {
+            return Err(VfsError::NoSpace);
+        }
+        let limit = (MAX_TRANSFER / self.block_size).min(missing as usize);
+        let mut run = self.find_run(&inode, index, limit)?;
+        if run.first == 0 {
+            let goal = self.goal(ino, &inode, index)?;
+            run = self.allocate_run(goal, run.count)?;
+            let empty = buffer(run.count * self.block_size)?;
+            let result = self
+                .write_blocks(run.first, &empty)
+                .and_then(|()| self.link_run(&mut inode, index, run));
+            if let Err(err) = result {
+                let _ = self.free((0..run.count as u32).map(|i| run.first + i).collect());
+                self.write_inode(ino, &inode)?;
+                return Err(err);
+            }
+        }
+        let stop = end.min((index + run.count as u64) * block_size);
+        inode.size = inode.size.max(stop);
+        inode.touch();
+        self.write_inode(ino, &inode)?;
+        Ok(stop)
+    }
+
+    /// Takes the blocks away from a part of a file. Returns where it stopped.
+    pub fn punch(&mut self, ino: Ino, start: u64, end: u64) -> FsResult<u64> {
+        let ino = ino as u32;
+        let mut inode = self.read_inode(ino)?;
+        if !inode.is_file() {
+            return Err(VfsError::Invalid);
+        }
+        // The end of the last block is already empty.
+        let block_size = self.block_size as u64;
+        let last = end.min(inode.size.next_multiple_of(block_size));
+        if start >= last {
+            return Ok(end);
+        }
+        let index = start / block_size;
+        let skip = (start % block_size) as usize;
+        let blocks = last / block_size - index;
+        if skip > 0 || blocks == 0 {
+            let stop = last.min((index + 1) * block_size);
+            let run = self.find_run(&inode, index, 1)?;
+            if run.first != 0 {
+                let mut data = buffer(self.block_size)?;
+                self.read_block(run.first, &mut data)?;
+                data[skip..skip + (stop - start) as usize].fill(0);
+                self.write_blocks(run.first, &data)?;
+            }
+            inode.touch();
+            self.write_inode(ino, &inode)?;
+            return Ok(if stop == last { end } else { stop });
+        }
+        let limit = usize::try_from(blocks).unwrap_or(usize::MAX);
+        let run = self.find_run(&inode, index, limit)?;
+        if run.first != 0 {
+            self.unlink_run(&mut inode, index, run.count)?;
+        }
+        inode.touch();
+        self.write_inode(ino, &inode)?;
+        if run.first != 0 {
+            self.free((0..run.count as u32).map(|i| run.first + i).collect())?;
+        }
+        let stop = (index + run.count as u64) * block_size;
+        Ok(if stop == last { end } else { stop })
     }
 
     // Where the blocks of a file are
@@ -744,8 +827,30 @@ impl Ext2Fs {
         Ok(())
     }
 
+    /// Makes a gap of blocks that `find_run` found. The caller frees them.
+    fn unlink_run(&mut self, inode: &mut Inode, index: u64, count: usize) -> FsResult<()> {
+        let position = self.position(index)?;
+        if position.depth == 0 {
+            inode.blocks[position.slot..position.slot + count].fill(0);
+        } else {
+            let mut block = inode.blocks[position.slot];
+            let mut table = buffer(self.block_size)?;
+            for offset in &position.offsets[..position.depth - 1] {
+                self.read_block(block, &mut table)?;
+                block = le_u32(&table, offset * 4);
+            }
+            self.read_block(block, &mut table)?;
+            let leaf = position.offsets[position.depth - 1];
+            table[leaf * 4..(leaf + count) * 4].fill(0);
+            self.write_blocks(block, &table)?;
+        }
+        let sectors = count as u32 * self.sectors_per_block();
+        inode.sectors = inode.sectors.saturating_sub(sectors);
+        Ok(())
+    }
+
     fn allocate_pointers(&mut self, goal: u32) -> FsResult<u32> {
-        let run = self.allocate(goal, 1)?;
+        let run = self.allocate_run(goal, 1)?;
         let empty = buffer(self.block_size)?;
         if let Err(err) = self.write_blocks(run.first, &empty) {
             let _ = self.free(Vec::from([run.first]));
@@ -1401,7 +1506,7 @@ impl Ext2Fs {
     // Free space
 
     /// Takes up to `wanted` free blocks that follow each other, near `goal`.
-    fn allocate(&mut self, goal: u32, wanted: usize) -> FsResult<Run> {
+    fn allocate_run(&mut self, goal: u32, wanted: usize) -> FsResult<Run> {
         let goal = goal - self.first_block;
         let start = (goal / self.blocks_per_group) as usize;
         let count = self.groups.len();

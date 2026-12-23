@@ -20,7 +20,7 @@ use core::{
 
 use crate::{
     arch::x86_64::{fpu, idt::TrapFrame},
-    fs::{self, File, OpenOptions, Terminal, VfsError},
+    fs::{self, At, File, OpenOptions, Terminal, VfsError},
     memory::{paging::PagingError, uaccess},
     sched::{self, Event, Thread},
     security::Credentials,
@@ -91,7 +91,10 @@ pub struct Process {
     parent: Option<Pid>,
     name: String,
     /// The root if there is none.
+    root: Option<File>,
     cwd: Option<File>,
+    /// The parent of a `vfork` waits until its memory is no longer used.
+    borrows_memory: bool,
     pgrp: Pid,
     sid: Pid,
     /// The terminal that `/dev/tty` means.
@@ -440,7 +443,7 @@ fn next_id() -> Pid {
 pub fn start_init(path: &str) -> Result<(), ExecError> {
     let name = String::from(path);
     let args = Vec::from([name.clone()]);
-    let image = image::load(None, name, args, &[], Credentials::root())?;
+    let image = image::load(path.into(), args, &[], Credentials::root())?;
     let files = init_files();
     let memory = Memory::new(image.address_space);
     let pid = next_id();
@@ -458,7 +461,9 @@ pub fn start_init(path: &str) -> Result<(), ExecError> {
         pid,
         parent: None,
         name: image.name,
+        root: None,
         cwd: None,
+        borrows_memory: false,
         pgrp: pid,
         sid: pid,
         // Sessions begin with a login.
@@ -516,20 +521,23 @@ fn start_frame(start: &Start) -> TrapFrame {
 }
 
 /// Creates a copy of the current process that goes on with the given registers.
-pub fn fork(frame: &TrapFrame, fs_base: Option<u64>) -> Result<Pid, ForkError> {
+/// Starts a copy of the current process with the given registers. With `lends_memory` it
+/// has the same memory, and the caller must then call `wait_for_memory`.
+pub fn fork(frame: &TrapFrame, fs_base: Option<u64>, lends_memory: bool) -> Result<Pid, ForkError> {
     let thread = sched::current().ok_or(ForkError::NoSuchProcess)?;
     let parent = current_pid().ok_or(ForkError::NoSuchProcess)?;
     let pid = next_id();
-    let memory = thread
-        .memory()
-        .ok_or(ForkError::NoSuchProcess)?
-        .copy()
-        .map_err(|err| match err {
+    let memory = thread.memory().ok_or(ForkError::NoSuchProcess)?;
+    let memory = if lends_memory {
+        memory
+    } else {
+        memory.copy().map_err(|err| match err {
             PagingError::OutOfFrames
             | PagingError::RefcountOverflow
             | PagingError::RefcountUnavailable => ForkError::OutOfMemory,
             _ => ForkError::NoSuchProcess,
-        })?;
+        })?
+    };
     let mut registers = fpu::initial_state();
     fpu::save(&mut registers);
     let fs_base = fs_base.unwrap_or(thread.fs_base());
@@ -547,7 +555,9 @@ pub fn fork(frame: &TrapFrame, fs_base: Option<u64>) -> Result<Pid, ForkError> {
             pid,
             parent: Some(parent),
             name: process.name.clone(),
+            root: process.root.clone(),
             cwd: process.cwd.clone(),
+            borrows_memory: lends_memory,
             pgrp: process.pgrp,
             sid: process.sid,
             terminal: process.terminal,
@@ -577,6 +587,34 @@ pub fn fork(frame: &TrapFrame, fs_base: Option<u64>) -> Result<Pid, ForkError> {
     }
     sched::start(handle);
     Ok(pid)
+}
+
+/// Waits until the child of a `vfork` runs another program or ends, or until this
+/// process has to end.
+pub fn wait_for_memory(child: Pid) {
+    let Some(pid) = current_pid() else {
+        return;
+    };
+    let events = [Event::Memory(child), Event::Continue(pid)];
+    let is_over = || {
+        with_table(|table| {
+            let is_back = table.get(child).is_none_or(|child| !child.borrows_memory);
+            (is_back || table.get(pid).is_none_or(Process::must_end)).then_some(())
+        })
+    };
+    while sched::wait_without_signals(&events, is_over).is_err() {
+        sched::yield_now();
+    }
+}
+
+/// Tells the parent of a `vfork` that it may go on.
+fn return_memory() {
+    let borrowed = with_current(|process| core::mem::take(&mut process.borrows_memory));
+    if borrowed == Some(true)
+        && let Some(pid) = current_pid()
+    {
+        sched::notify(Event::Memory(pid));
+    }
 }
 
 /// Starts another thread of the current process with the given registers.
@@ -618,12 +656,11 @@ pub fn set_clear_tid(addr: usize) {
 /// are marked to be closed.
 pub fn exec(
     frame: &mut TrapFrame,
-    base: Option<&File>,
-    path: String,
+    program: At,
     args: Vec<String>,
     env: &[String],
 ) -> Result<(), ExecError> {
-    let image = image::load(base, path, args, env, current_credentials())?;
+    let image = image::load(program, args, env, current_credentials())?;
     let start = image.start;
     let memory = Memory::new(image.address_space);
     if !end_other_threads() {
@@ -649,6 +686,7 @@ pub fn exec(
     if let Some((_, _, closed)) = &removed {
         closed.iter().for_each(files::release_records);
     }
+    return_memory();
     *frame = start_frame(&start);
     Ok(())
 }
@@ -764,11 +802,13 @@ fn finish_process(pid: Pid) {
         let process = table.get_mut(pid)?;
         Some((
             core::mem::take(&mut process.files),
+            process.root.take(),
             process.cwd.take(),
             process.memory.take(),
         ))
     });
     drop(resources);
+    return_memory();
     crate::fs::release_records(pid, None);
     let forgotten = with_table(|table| table.finish(pid));
     drop(forgotten);

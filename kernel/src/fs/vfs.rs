@@ -98,13 +98,19 @@ impl WeakFile {
 /// always starts at the root. An empty one means the open file itself.
 #[derive(Clone, Copy)]
 pub struct At<'a> {
+    /// What `/` means, and where `..` ends, if it is not the root of the tree.
+    pub root: Option<&'a File>,
     pub base: Option<&'a File>,
     pub path: &'a str,
 }
 
 impl<'a> From<&'a str> for At<'a> {
     fn from(path: &'a str) -> Self {
-        Self { base: None, path }
+        Self {
+            root: None,
+            base: None,
+            path,
+        }
     }
 }
 
@@ -321,6 +327,14 @@ impl Volume {
         volume!(self, fs => fs.set_size(ino, size), Err(VfsError::ReadOnly))
     }
 
+    fn allocate(&mut self, ino: Ino, start: u64, end: u64) -> FsResult<u64> {
+        volume!(self, fs => fs.allocate(ino, start, end), Err(VfsError::ReadOnly))
+    }
+
+    fn punch(&mut self, ino: Ino, start: u64, end: u64) -> FsResult<u64> {
+        volume!(self, fs => fs.punch(ino, start, end), Err(VfsError::ReadOnly))
+    }
+
     fn create(&mut self, directory: Ino, name: &str, node: &NewNode) -> FsResult<Ino> {
         volume!(self, fs => fs.create(directory, name, node), Err(VfsError::ReadOnly))
     }
@@ -480,7 +494,7 @@ impl Vfs {
         if node == self.root {
             return Err(VfsError::Busy);
         }
-        mount.path = self.directory_path(node)?;
+        mount.path = self.directory_path(node, self.root)?;
         mount.covers = Some(node);
         self.add_mount(mount);
         Ok(())
@@ -544,9 +558,14 @@ impl Vfs {
         if at.path.len() >= PATH_MAX {
             return Err(VfsError::NameTooLong);
         }
+        let root = match at.root {
+            Some(root) => self.open_node(root)?,
+            None => self.root,
+        };
         let mut here = match at.base {
-            Some(base) if !at.path.starts_with('/') => self.open_node(base)?,
-            _ => self.root,
+            _ if at.path.starts_with('/') => root,
+            Some(base) => self.open_node(base)?,
+            None => self.root,
         };
         let mut rest = Vec::new();
         push_names(&mut rest, at.path)?;
@@ -561,7 +580,9 @@ impl Vfs {
                 return Err(VfsError::PermissionDenied);
             }
             if name == ".." {
-                here = self.parent(here)?;
+                if here != root {
+                    here = self.parent(here)?;
+                }
                 continue;
             }
             if name.len() > NAME_MAX {
@@ -589,7 +610,7 @@ impl Vfs {
                     return Err(VfsError::NotFound);
                 }
                 if target.starts_with('/') {
-                    here = self.root;
+                    here = root;
                 }
                 wants_dir |= is_last && must_be_directory(target);
                 push_names(&mut rest, target)?;
@@ -636,10 +657,13 @@ impl Vfs {
         self.walk(at, follow, user)?.node.ok_or(VfsError::NotFound)
     }
 
-    /// The present path of a directory, even if it was renamed.
-    fn directory_path(&self, mut node: NodeRef) -> FsResult<String> {
+    /// The present path of a directory below `root`, even if it was renamed.
+    fn directory_path(&self, mut node: NodeRef, root: NodeRef) -> FsResult<String> {
         let mut names = Vec::new();
-        while node != self.root {
+        while node != root {
+            if node == self.root {
+                return Err(VfsError::NotFound);
+            }
             let mut inner = node;
             while self.is_mount_root(inner) {
                 inner = self
@@ -1359,6 +1383,26 @@ impl Vfs {
                 self.volume_mut(node)?.set_size(node.ino, size)
             }
             _ => Err(VfsError::Invalid),
+        }
+    }
+
+    /// Reserves space for a part of a file, or gives it back with `is_hole`. Does as much
+    /// as is good at a time, and returns where it stopped.
+    fn reserve(&mut self, handle: &File, start: u64, end: u64, is_hole: bool) -> FsResult<u64> {
+        let file = self.file(handle)?;
+        if !file.write {
+            return Err(VfsError::BadFd);
+        }
+        match file.object {
+            Object::Node(node, NodeKind::File) if is_hole => {
+                self.volume_mut(node)?.punch(node.ino, start, end)
+            }
+            Object::Node(node, NodeKind::File) => {
+                self.volume_mut(node)?.allocate(node.ino, start, end)
+            }
+            Object::Node(_, NodeKind::Directory) => Err(VfsError::IsDirectory),
+            Object::Node(..) => Err(VfsError::NoDevice),
+            _ => Err(VfsError::NotSeekable),
         }
     }
 
@@ -2113,8 +2157,13 @@ impl File {
     }
 
     /// Path of an open directory, even if somebody has renamed it.
-    pub fn directory_path(&self) -> FsResult<String> {
-        with_vfs(|vfs| vfs.directory_path(vfs.open_node(self)?))
+    /// The path of this directory for a program with this root. It has none if it is
+    /// not below the root.
+    pub fn directory_path(&self, root: Option<&File>) -> FsResult<String> {
+        with_vfs(|vfs| {
+            let root = root.map_or(Ok(vfs.root), |root| vfs.open_node(root))?;
+            vfs.directory_path(vfs.open_node(self)?, root)
+        })
     }
 
     pub fn stat(&self) -> FsResult<Stat> {
@@ -2147,6 +2196,18 @@ impl File {
                 )
             })
         })
+    }
+
+    /// Reserves space for a part of a file, which grows if it ends before that. With
+    /// `is_hole`, gives the space back instead, and the part reads as zeros.
+    pub fn reserve(&self, start: u64, end: u64, is_hole: bool) -> FsResult<()> {
+        self.check_has_position()?;
+        let mut position = start;
+        while position < end {
+            // Others can use the files in between.
+            position = with_vfs(|vfs| vfs.reserve(self, position, end, is_hole))?;
+        }
+        Ok(())
     }
 
     /// The terminal that this is an end of.
@@ -2454,8 +2515,10 @@ fn test() -> FsResult<()> {
     assert_eq!(output.read(&mut bytes)?, 0);
 
     let tmp = enter_directory("/tmp".into(), user)?;
-    assert_eq!(tmp.directory_path()?, "/tmp");
+    assert_eq!(tmp.directory_path(None)?, "/tmp");
+    assert_eq!(tmp.directory_path(Some(&tmp))?, "/");
     let up = At {
+        root: None,
         base: Some(&tmp),
         path: "../dev/./null",
     };

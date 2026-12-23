@@ -72,6 +72,7 @@ enum Address {
 /// A buffer of a program: address and length.
 type Part = (usize, usize);
 
+#[derive(Default)]
 struct Sent {
     files: Vec<File>,
     target: Option<Address>,
@@ -496,6 +497,38 @@ pub(super) fn getpeername(fd: usize, addr: usize, len_ptr: usize) -> Result<u64,
 
 // Sending
 
+/// Data to send.
+#[derive(Clone, Copy)]
+enum Data<'a> {
+    /// In the memory of the program.
+    Parts(&'a [Part]),
+    Bytes(&'a [u8]),
+}
+
+impl Data<'_> {
+    fn len(self) -> Result<usize, i64> {
+        match self {
+            Self::Parts(parts) => total_len(parts),
+            Self::Bytes(bytes) => Ok(bytes.len()),
+        }
+    }
+
+    /// Up to `MAX_TRANSFER` bytes after the first `start`.
+    fn read(self, start: usize) -> Result<Vec<u8>, i64> {
+        match self {
+            Self::Parts(parts) => gather(&skip(parts, start)),
+            Self::Bytes(bytes) => {
+                let bytes = &bytes[start..];
+                let mut data = Vec::new();
+                let len = bytes.len().min(MAX_TRANSFER);
+                data.try_reserve_exact(len).map_err(|_| ENOMEM)?;
+                data.extend_from_slice(&bytes[..len]);
+                Ok(data)
+            }
+        }
+    }
+}
+
 fn gather(parts: &[Part]) -> Result<Vec<u8>, i64> {
     let mut data = Vec::new();
     for (start, len) in parts {
@@ -517,21 +550,21 @@ fn total_len(parts: &[Part]) -> Result<usize, i64> {
     total.ok_or(EINVAL)
 }
 
-fn send(file: &File, parts: &[Part], sent: Sent) -> Result<u64, i64> {
+fn send(file: &File, data: Data, sent: Sent) -> Result<u64, i64> {
     if sent.flags & !SEND_FLAGS != 0 {
         return Err(EOPNOTSUPP);
     }
-    let result = send_all(file, parts, &sent);
+    let result = send_all(file, data, &sent);
     if result == Err(EPIPE) && sent.flags & MSG_NOSIGNAL == 0 {
         process::raise(crate::signal::Signal::Pipe, false);
     }
     result
 }
 
-fn send_all(file: &File, parts: &[Part], sent: &Sent) -> Result<u64, i64> {
+fn send_all(file: &File, source: Data, sent: &Sent) -> Result<u64, i64> {
     let is_impatient = is_nonblocking(file) || sent.flags & MSG_DONTWAIT != 0;
     let timeout = timeouts(file)?.1;
-    let len = total_len(parts)?;
+    let len = source.len()?;
     on_socket!(file,
         socket => {
             let target = match &sent.target {
@@ -546,7 +579,7 @@ fn send_all(file: &File, parts: &[Part], sent: &Sent) -> Result<u64, i64> {
             if kind == SocketType::Stream && len == 0 {
                 return Ok(0);
             }
-            let data = gather(parts)?;
+            let data = source.read(0)?;
             repeat(file, is_impatient, timeout, || {
                 with_sockets(|table| table.send_to(socket.handle(), target, &data))
             })
@@ -565,7 +598,7 @@ fn send_all(file: &File, parts: &[Part], sent: &Sent) -> Result<u64, i64> {
             let mut files = sent.files.clone();
             let mut total = 0;
             loop {
-                let data = gather(&skip(parts, total))?;
+                let data = source.read(total)?;
                 let mut written = 0;
                 while written < data.len() || written == 0 {
                     let mut operation =
@@ -613,12 +646,12 @@ fn skip(parts: &[Part], mut count: usize) -> Vec<Part> {
 }
 
 pub(super) fn write(file: &File, parts: &[Part]) -> Result<u64, i64> {
-    let sent = Sent {
-        files: Vec::new(),
-        target: None,
-        flags: 0,
-    };
-    send(file, parts, sent)
+    send(file, Data::Parts(parts), Sent::default())
+}
+
+/// Sends something that the kernel has.
+pub(super) fn write_bytes(file: &File, bytes: &[u8]) -> Result<usize, i64> {
+    send(file, Data::Bytes(bytes), Sent::default()).map(|count| count as usize)
 }
 
 pub(super) fn sendto(
@@ -638,7 +671,7 @@ pub(super) fn sendto(
         target,
         flags,
     };
-    send(&file, &[(buf, len)], sent)
+    send(&file, Data::Parts(&[(buf, len)]), sent)
 }
 
 /// `msghdr` of a program.
@@ -680,7 +713,7 @@ pub(super) fn sendmsg(fd: usize, message: usize, flags: i32) -> Result<u64, i64>
         target,
         flags,
     };
-    send(&file, &header.parts, sent)
+    send(&file, Data::Parts(&header.parts), sent)
 }
 
 /// The files that a program sends along.

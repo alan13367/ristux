@@ -14,6 +14,8 @@ use super::node::{
 use crate::security::{FileMetadata, FileMode};
 
 const PAGE: usize = 4096;
+/// Most pages to reserve at a time.
+const STEP_PAGES: u64 = 256;
 const ROOT: Ino = 1;
 
 pub struct MemFs {
@@ -339,6 +341,72 @@ impl MemFs {
         node.touch();
         self.pages_used -= removed;
         Ok(())
+    }
+
+    /// Reserves the pages of a part of a file. Returns where it stopped.
+    pub fn allocate(&mut self, ino: Ino, start: u64, end: u64) -> FsResult<u64> {
+        if end > i64::MAX as u64 {
+            return Err(VfsError::TooLarge);
+        }
+        self.make_writable(ino)?;
+        let free = self.pages_limit.saturating_sub(self.pages_used);
+        let node = self.node_mut(ino)?;
+        let Content::File { size, pages } = &mut node.content else {
+            return Err(VfsError::Invalid);
+        };
+        let first = page_of(start).0;
+        let last = page_of(end - 1).0;
+        // More than there can be would only take time.
+        if last - first >= (free + pages.len()) as u64 {
+            return Err(VfsError::NoSpace);
+        }
+        let stop = last.min(first + STEP_PAGES - 1);
+        let mut added = 0;
+        let mut result = Ok(end.min((stop + 1) * PAGE as u64));
+        for index in first..=stop {
+            if let Entry::Vacant(place) = pages.entry(index) {
+                let Some(page) = (added < free).then(empty_page).flatten() else {
+                    result = Err(VfsError::NoSpace);
+                    break;
+                };
+                place.insert(page);
+                added += 1;
+            }
+        }
+        if let Ok(stop) = result {
+            *size = (*size).max(stop);
+        }
+        node.touch();
+        self.pages_used += added;
+        result
+    }
+
+    /// Gives back the pages of a part of a file. Returns where it stopped.
+    pub fn punch(&mut self, ino: Ino, start: u64, end: u64) -> FsResult<u64> {
+        self.make_writable(ino)?;
+        let node = self.node_mut(ino)?;
+        let Content::File { pages, .. } = &mut node.content else {
+            return Err(VfsError::Invalid);
+        };
+        let ((first, skip), (last, rest)) = (page_of(start), page_of(end));
+        let mut clear = |index: u64, from: usize, to: usize| {
+            if let Some(page) = pages.get_mut(&index) {
+                page[from..to].fill(0);
+            }
+        };
+        if first == last {
+            clear(first, skip, rest);
+            node.touch();
+            return Ok(end);
+        }
+        clear(first, skip, if skip > 0 { PAGE } else { 0 });
+        clear(last, 0, rest);
+        let mut after = pages.split_off(&(first + u64::from(skip > 0)));
+        let mut kept = after.split_off(&last);
+        pages.append(&mut kept);
+        node.touch();
+        self.pages_used -= after.len();
+        Ok(end)
     }
 
     /// Copies a file from the boot image before its first change.

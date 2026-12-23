@@ -384,6 +384,49 @@ fn as_member(checks: &mut Checks) {
     checks.is("enter with the group", one(sys::chdir, "/home/pcm"), 0);
 }
 
+/// What a process sees whose root is a directory. Returns the number of what is wrong.
+fn confined() -> i32 {
+    const ENOENT: isize = -2;
+    const ENOTDIR: isize = -20;
+    let cwd = || {
+        let mut path = [0; 64];
+        let len = sys::getcwd(path.as_mut_ptr(), path.len());
+        (len, path)
+    };
+    let pid = sys::fork();
+    if pid == 0 {
+        let outside = open("/home", RDONLY) as i32;
+        let steps = [
+            one(sys::chroot, "/home/pcg/file") == ENOTDIR,
+            one(sys::chroot, "/home/missing") == ENOENT,
+            two(sys::symlink, "/", "/home/pcs/link") == 0,
+            one(sys::chdir, "/home/pcs") == 0,
+            one(sys::chroot, "/home/pcs") == 0,
+            try_open("/root", RDONLY) == 0, // The file of `prepare`.
+            try_open("/bin/sh", RDONLY) == ENOENT,
+            // Neither `..` nor a link leads out of it.
+            try_open("/../../home/pcs/root", RDONLY) == ENOENT,
+            try_open("../root", RDONLY) == 0,
+            try_open("link/root", RDONLY) == 0,
+            cwd().1.starts_with(b"/\0"),
+            run("/bin/true") == 99,
+            // Those that were open before still are, as on Linux.
+            sys::fchdir(outside) == 0,
+            try_open("pcs/root", RDONLY) == 0,
+            cwd().0 == ENOENT,
+            one(sys::chdir, "/") == 0,
+            sys::setresuid(USER, USER, USER) == 0,
+            one(sys::chroot, "/") == EPERM,
+        ];
+        let wrong = steps.iter().position(|ok| !ok);
+        sys::exit(wrong.map_or(0, |index| index as i32 + 1));
+    }
+    let mut status = -1;
+    let _ = sys::wait4(pid, &mut status, 0, 0);
+    let _ = one(sys::unlink, "/home/pcs/link");
+    sys::exit_code(status)
+}
+
 fn copy(from: &str, to: &str) -> bool {
     let (input, output) = (open(from, RDONLY), open(to, WRONLY | CREATE | TRUNCATE));
     let mut buffer = [0u8; 16384];
@@ -476,6 +519,7 @@ fn main(args: &[&[u8]]) -> i32 {
     as_user(&mut checks, USER, &[USER, SHARED_GROUP], as_owner);
     as_user(&mut checks, OTHER, &[OTHER], as_other);
     as_user(&mut checks, OTHER, &[OTHER, SHARED_GROUP], as_member);
+    checks.is("chroot", confined() as isize, 0);
     // Root needs one execute bit to run a file, and no other permission.
     checks.is("root runs without x", run("/home/pcs/root") as isize, 99);
     checks.is(

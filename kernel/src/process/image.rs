@@ -4,7 +4,7 @@ use alloc::{string::String, vec::Vec};
 use core::{cmp, ptr};
 
 use crate::{
-    fs::{self, At, File, VfsError},
+    fs::{self, At, VfsError},
     memory::{
         address_space::{AddressSpace, USER_MMAP_START, UserAccess, UserProtection},
         frame_allocator::{self, FRAME_SIZE},
@@ -95,16 +95,19 @@ pub struct Image {
 
 /// Loads a program with the rights of a user, which setuid and setgid can change.
 pub fn load(
-    base: Option<&File>,
-    mut path: String,
+    program: At,
     mut args: Vec<String>,
     env: &[String],
     mut credentials: Credentials,
 ) -> Result<Image, ExecError> {
     // Scripts name the program that runs them, which can be a script again.
+    let mut path = String::from(program.path);
     let mut depth = 0;
     let (file, data) = loop {
-        let at = At { base, path: &path };
+        let at = At {
+            path: &path,
+            ..program
+        };
         let (file, data) = fs::load_program(at, credentials).map_err(ExecError::File)?;
         let Some((interpreter, script_args)) = parse_shebang(&path, &data, &args)? else {
             break (file, data);

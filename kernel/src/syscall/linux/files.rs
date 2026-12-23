@@ -40,6 +40,7 @@ pub(super) fn add_special(special: Special, flags: i32) -> Result<u64, i64> {
 
 /// A path of a program, together with the directory where it starts.
 pub(super) struct Target {
+    root: Option<File>,
     base: Option<File>,
     path: String,
 }
@@ -47,17 +48,17 @@ pub(super) struct Target {
 impl Target {
     /// A path as in a call without a directory.
     pub(super) fn relative(path: String) -> Self {
-        let is_absolute = path.starts_with('/');
-        let base = if is_absolute {
-            None
-        } else {
-            process::file_context().cwd
-        };
-        Self { base, path }
+        let context = process::file_context();
+        Self {
+            root: context.root,
+            base: context.cwd,
+            path,
+        }
     }
 
     pub(super) fn at(&self) -> At<'_> {
         At {
+            root: self.root.as_ref(),
             base: self.base.as_ref(),
             path: &self.path,
         }
@@ -71,24 +72,19 @@ fn target(dirfd: i32, path_ptr: usize, flags: i32) -> Result<Target, i64> {
     if path.is_empty() && flags & AT_EMPTY_PATH == 0 {
         return Err(ENOENT);
     }
-    let base = if path.starts_with('/') {
-        None
-    } else if dirfd == AT_FDCWD {
-        process::file_context().cwd
-    } else {
-        Some(file(usize::try_from(dirfd).map_err(|_| EBADF)?)?)
-    };
-    if base.is_none() && path.is_empty() {
-        return Ok(Target {
-            base,
-            path: String::from("/"),
-        });
+    let mut target = Target::relative(path);
+    if dirfd != AT_FDCWD && !target.path.starts_with('/') {
+        target.base = Some(file(usize::try_from(dirfd).map_err(|_| EBADF)?)?);
     }
-    Ok(Target { base, path })
+    if target.base.is_none() && target.path.is_empty() {
+        target.path.push('.');
+    }
+    Ok(target)
 }
 
 fn target_of_file(fd: usize) -> Result<Target, i64> {
     Ok(Target {
+        root: None,
         base: Some(file(fd)?),
         path: String::new(),
     })
@@ -206,7 +202,6 @@ pub(super) fn write(fd: usize, buf: usize, len: usize) -> Result<u64, i64> {
     if file.is_socket() {
         return sockets::write(&file, &[(buf, len)]);
     }
-    let nonblocking = file.status_flags() & O_NONBLOCK != 0;
     let mut total = 0;
     loop {
         let start = buf.checked_add(total).ok_or(EFAULT)?;
@@ -215,30 +210,42 @@ pub(super) fn write(fd: usize, buf: usize, len: usize) -> Result<u64, i64> {
             Err(_) if total > 0 => return Ok(total as u64),
             Err(err) => return Err(err.into()),
         };
-        let mut written = 0;
-        loop {
-            let mut result = file.write(&data[written..]);
-            if matches!(result, Err(VfsError::WouldBlock)) && !nonblocking {
-                result = match waiting::wait_for_file(&file, || file.write(&data[written..])) {
-                    Ok(result) => result,
-                    Err(_) if total > 0 => return Ok(total as u64),
-                    Err(err) => return Err(err),
-                };
-            }
-            match result {
-                Ok(count) => {
-                    written += count;
-                    total += count;
-                    if total == len || count == 0 {
-                        return Ok(total as u64);
-                    }
-                    if written == data.len() {
-                        break;
-                    }
+        match write_bytes(&file, &data) {
+            Ok(count) => {
+                total += count;
+                if count < data.len() || total == len {
+                    return Ok(total as u64);
                 }
-                Err(_) if total > 0 => return Ok(total as u64),
-                Err(err) => return Err(write_errno(err)),
             }
+            Err(_) if total > 0 => return Ok(total as u64),
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Writes something that the kernel has. Fewer bytes than that mean that something went
+/// wrong after them.
+fn write_bytes(file: &File, data: &[u8]) -> Result<usize, i64> {
+    if file.is_socket() {
+        return sockets::write_bytes(file, data);
+    }
+    let is_nonblocking = file.status_flags() & O_NONBLOCK != 0;
+    let mut written = 0;
+    loop {
+        let write = || file.write(&data[written..]);
+        let result = match write() {
+            Err(VfsError::WouldBlock) if !is_nonblocking => waiting::wait_for_file(file, write),
+            result => Ok(result),
+        };
+        match result.and_then(|result| result.map_err(write_errno)) {
+            Ok(count) => {
+                written += count;
+                if written == data.len() || count == 0 {
+                    return Ok(written);
+                }
+            }
+            Err(_) if written > 0 => return Ok(written),
+            Err(err) => return Err(err),
         }
     }
 }
@@ -392,15 +399,8 @@ pub(super) fn copy_file_range(
         return Err(EINVAL);
     }
     let (input, output) = (file(fd_in)?, file(fd_out)?);
-    let start = |file: &File, ptr: usize| match ptr {
-        0 => file.seek(0, 1).map_err(errno),
-        ptr => {
-            uaccess::check_write(ptr, 8)?;
-            u64::try_from(read_word(ptr)? as i64).map_err(|_| EINVAL)
-        }
-    };
-    let from = start(&input, off_in_ptr)?;
-    let to = start(&output, off_out_ptr)?;
+    let from = position(&input, off_in_ptr)?;
+    let to = position(&output, off_out_ptr)?;
     let len = len.min(MAX_COPY);
     let (in_stat, out_stat) = (input.stat().map_err(errno)?, output.stat().map_err(errno)?);
     if in_stat.info.kind != NodeKind::File || out_stat.info.kind != NodeKind::File {
@@ -425,13 +425,94 @@ pub(super) fn copy_file_range(
             Err(err) => return Err(errno(err)),
         }
     }
-    let finish = |file: &File, ptr: usize, position: u64| match ptr {
-        0 => file.seek(position as i64, 0).map(|_| ()).map_err(errno),
-        ptr => write_user_u64(ptr, position),
-    };
-    finish(&input, off_in_ptr, from + copied as u64)?;
-    finish(&output, off_out_ptr, to + copied as u64)?;
+    set_position(&input, off_in_ptr, from + copied as u64)?;
+    set_position(&output, off_out_ptr, to + copied as u64)?;
     Ok(copied as u64)
+}
+
+/// The position at this address, or that of the file if there is no address.
+fn position(file: &File, ptr: usize) -> Result<u64, i64> {
+    if ptr == 0 {
+        return file.seek(0, 1).map_err(errno);
+    }
+    uaccess::check_write(ptr, 8)?;
+    u64::try_from(read_word(ptr)? as i64).map_err(|_| EINVAL)
+}
+
+fn set_position(file: &File, ptr: usize, position: u64) -> Result<(), i64> {
+    if ptr == 0 {
+        return file.seek(position as i64, 0).map(|_| ()).map_err(errno);
+    }
+    write_user_u64(ptr, position)
+}
+
+/// Copies from a file to anything that can be written.
+pub(super) fn sendfile(
+    fd_out: usize,
+    fd_in: usize,
+    offset_ptr: usize,
+    len: usize,
+) -> Result<u64, i64> {
+    let (output, input) = (file(fd_out)?, file(fd_in)?);
+    if !input.is_seekable() || output.status_flags() & O_APPEND != 0 {
+        return Err(EINVAL);
+    }
+    let from = position(&input, offset_ptr)?;
+    let len = len.min(MAX_TRANSFER);
+    let mut buffer = fs::node::buffer(len.min(COPY_BUFFER)).map_err(errno)?;
+    let mut sent = 0;
+    while sent < len {
+        let wanted = (len - sent).min(buffer.len());
+        let read = input.read_at(from + sent as u64, &mut buffer[..wanted]);
+        let result = match read.map_err(errno) {
+            Ok(0) => break,
+            Ok(count) => write_bytes(&output, &buffer[..count]).map(|sent| (sent, count)),
+            Err(err) => Err(err),
+        };
+        match result {
+            Ok((written, count)) => {
+                sent += written;
+                if written < count {
+                    break;
+                }
+            }
+            Err(_) if sent > 0 => break,
+            Err(err) => return Err(err),
+        }
+    }
+    set_position(&input, offset_ptr, from + sent as u64)?;
+    Ok(sent as u64)
+}
+
+/// Reserves space for a part of a file, or gives it back.
+pub(super) fn fallocate(fd: usize, mode: i32, offset: i64, len: i64) -> Result<u64, i64> {
+    const KEEP_SIZE: i32 = 1;
+    const PUNCH_HOLE: i32 = 2;
+    let file = file(fd)?;
+    let start = u64::try_from(offset).map_err(|_| EINVAL)?;
+    let len = u64::try_from(len)
+        .ok()
+        .filter(|len| *len > 0)
+        .ok_or(EINVAL)?;
+    let end = start
+        .checked_add(len)
+        .filter(|end| *end <= i64::MAX as u64)
+        .ok_or(EFBIG)?;
+    let is_hole = match mode {
+        0 => false,
+        // The disk format cannot tell that space after the end of a file is meant to be
+        // there, so that a check of the disk would report it as damage.
+        KEEP_SIZE if end > file.stat().map_err(errno)?.info.size => return Err(EOPNOTSUPP),
+        KEEP_SIZE => false,
+        _ if mode == PUNCH_HOLE | KEEP_SIZE => true,
+        _ => return Err(EOPNOTSUPP),
+    };
+    file.reserve(start, end, is_hole)
+        .map(|()| 0)
+        .map_err(|err| match err {
+            VfsError::NoDevice => ENODEV,
+            err => errno(err),
+        })
 }
 
 pub(super) fn truncate(path_ptr: usize, len: i64) -> Result<u64, i64> {
@@ -807,10 +888,24 @@ fn enter(target: Target) -> Result<u64, i64> {
     Ok(0)
 }
 
+/// Changes what `/` means for this process and those that it starts.
+pub(super) fn chroot(path_ptr: usize) -> Result<u64, i64> {
+    let target = target(AT_FDCWD, path_ptr, 0)?;
+    let root = fs::enter_directory(target.at(), user()).map_err(errno)?;
+    if !user().is_superuser() {
+        return Err(EPERM);
+    }
+    process::set_root(root);
+    Ok(0)
+}
+
 pub(super) fn getcwd(buf: usize, size: usize) -> Result<u64, i64> {
-    let path = match process::file_context().cwd {
-        Some(directory) => directory.directory_path().map_err(errno)?,
-        None => String::from("/"),
+    let context = process::file_context();
+    let path = match (context.cwd, context.root) {
+        (Some(directory), root) => directory.directory_path(root.as_ref()).map_err(errno)?,
+        (None, None) => String::from("/"),
+        // It still is in the old root.
+        (None, Some(_)) => return Err(ENOENT),
     };
     if path.len() + 1 > size {
         return Err(ERANGE);
@@ -1259,10 +1354,10 @@ pub(super) fn umount(target_ptr: usize, flags: i32) -> Result<u64, i64> {
 
 /// Finds the program for `execve`. Unlike Linux, a name without `/` is searched
 /// in the directories of `PATH`.
-pub(super) fn program(path_ptr: usize, env: &[String]) -> Result<(Option<File>, String), i64> {
+pub(super) fn program(path_ptr: usize, env: &[String]) -> Result<Target, i64> {
     let name = target(AT_FDCWD, path_ptr, 0)?;
     if name.path.contains('/') {
-        return Ok((name.base, name.path));
+        return Ok(name);
     }
     let directories = env
         .iter()
@@ -1274,11 +1369,11 @@ pub(super) fn program(path_ptr: usize, env: &[String]) -> Result<(Option<File>, 
             directory => alloc::format!("{directory}/{}", name.path),
         };
         let at = At {
-            base: name.base.as_ref(),
             path: &path,
+            ..name.at()
         };
         if fs::stat(at, true, user()).is_ok_and(|stat| !stat.info.is_dir()) {
-            return Ok((name.base, path));
+            return Ok(Target { path, ..name });
         }
     }
     Err(ENOENT)
