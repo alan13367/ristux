@@ -115,9 +115,10 @@ steps are in order, because each one relies on those before it.
    writes lost, the file saved with `fsync` was always intact.
 3. **Scheduler.** See below.
 4. **Missing interfaces.** Done: timers, `timerfd`, `eventfd`, `epoll`, `ppoll`,
-   `pselect`, `sigaltstack`, `sigsuspend`, `waitid`, named pipes, record locks, and
-   UNIX sockets that can pass open files. `ipc_check` and `proc_check` test them.
-   Missing: `sendfile`, `fallocate`, `chroot`, and the rules for terminals that hang up.
+   `pselect`, `sigaltstack`, `sigsuspend`, `waitid`, named pipes, record locks,
+   UNIX sockets that can pass open files, and sessions that own a terminal, with the
+   rules for the background and for hanging up. `ipc_check`, `proc_check`, and
+   `tty_check` test them. Missing: `sendfile`, `fallocate`, and `chroot`.
    *Check:* each has a test that also covers its error cases.
 5. **Memory.** Load programs page by page from one shared cache of file pages,
    lift the 128 MiB heap limit, and give userland and `std` an allocator that

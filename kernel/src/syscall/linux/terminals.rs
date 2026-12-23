@@ -1,0 +1,177 @@
+//! `ioctl` for terminals.
+
+use super::*;
+use crate::{
+    fs::{FsResult, Terminal},
+    process::{ForegroundError, Pid, TerminalUse},
+    signal::Signal,
+    tty::{Discipline, TERMIOS_SIZE, WINDOW_SIZE},
+};
+
+const TCGETS: u64 = 0x5401;
+const TCSETS: u64 = 0x5402;
+const TCSETSW: u64 = 0x5403;
+const TCSETSF: u64 = 0x5404;
+const TCSBRK: u64 = 0x5409;
+const TCFLSH: u64 = 0x540b;
+const TIOCSCTTY: u64 = 0x540e;
+const TIOCGPGRP: u64 = 0x540f;
+const TIOCSPGRP: u64 = 0x5410;
+const TIOCOUTQ: u64 = 0x5411;
+const TIOCGWINSZ: u64 = 0x5413;
+const TIOCSWINSZ: u64 = 0x5414;
+const FIONREAD: u64 = 0x541b;
+const TIOCNOTTY: u64 = 0x5422;
+const TIOCGSID: u64 = 0x5429;
+const TIOCGPTN: u64 = 0x8004_5430;
+const TIOCSPTLCK: u64 = 0x4004_5431;
+
+/// Handles a request if it is one for terminals.
+pub(super) fn ioctl(file: &File, request: u64, argp: usize) -> Option<Result<u64, i64>> {
+    let terminal = file.terminal()?;
+    let result = match request {
+        TCGETS => with(file, |terminal| terminal.termios())
+            .and_then(|termios| write_bytes(argp, &termios)),
+        TCSETS | TCSETSW | TCSETSF => set_settings(file, terminal, argp, request == TCSETSF),
+        // Output never waits here, so there is nothing to finish.
+        TCSBRK => with(file, |_| 0),
+        TCFLSH => flush(file, terminal, argp),
+        TIOCSCTTY => match file.adopt_terminal() {
+            Ok(true) => Ok(0),
+            Ok(false) => Err(EPERM),
+            Err(err) => Err(files::errno(err)),
+        },
+        TIOCNOTTY if process::is_own_terminal(terminal) => {
+            process::leave_terminal();
+            Ok(0)
+        }
+        TIOCNOTTY => Err(ENOTTY),
+        TIOCGPGRP => owner(file, terminal, |terminal| terminal.foreground)
+            .and_then(|group| write_number(argp, group.unwrap_or(0))),
+        TIOCGSID => owner(file, terminal, |terminal| terminal.session)
+            .and_then(|session| write_number(argp, session.ok_or(ENOTTY)?)),
+        TIOCSPGRP => set_foreground(file, terminal, argp),
+        TIOCGWINSZ => {
+            with(file, |terminal| terminal.window).and_then(|window| write_bytes(argp, &window))
+        }
+        TIOCSWINSZ => set_window(file, argp),
+        FIONREAD => file
+            .readable_bytes()
+            .map_err(files::errno)
+            .and_then(|count| write_bytes(argp, &(count as u32).to_le_bytes())),
+        TIOCOUTQ => write_bytes(argp, &[0; 4]),
+        TIOCGPTN => match terminal {
+            Terminal::Pty(number) if file.is_pty_master() => {
+                write_bytes(argp, &(number as u32).to_le_bytes())
+            }
+            _ => Err(ENOTTY),
+        },
+        TIOCSPTLCK => uaccess::read_array::<4>(argp)
+            .map_err(i64::from)
+            .and_then(|locked| {
+                file.set_pty_lock(locked != [0; 4])
+                    .map(|()| 0)
+                    .map_err(files::errno)
+            }),
+        _ => return None,
+    };
+    Some(result)
+}
+
+fn with<T>(file: &File, f: impl FnOnce(&mut Discipline) -> T) -> Result<T, i64> {
+    file.with_terminal(f).map_err(files::errno)
+}
+
+fn write_bytes(argp: usize, bytes: &[u8]) -> Result<u64, i64> {
+    uaccess::write_bytes(argp, bytes)?;
+    Ok(0)
+}
+
+fn write_number(argp: usize, number: Pid) -> Result<u64, i64> {
+    write_bytes(argp, &(number as u32).to_le_bytes())
+}
+
+/// Changes a terminal, unless the process is in the background and has to stop.
+fn change<T>(
+    file: &File,
+    terminal: Terminal,
+    f: impl FnOnce(&mut Discipline) -> T,
+) -> Result<T, i64> {
+    let result: FsResult<FsResult<T>> = file.with_terminal(|discipline| {
+        process::check_foreground(terminal, discipline.foreground, TerminalUse::Change)?;
+        Ok(f(discipline))
+    });
+    result.and_then(|result| result).map_err(files::errno)
+}
+
+fn set_settings(
+    file: &File,
+    terminal: Terminal,
+    argp: usize,
+    forgets_input: bool,
+) -> Result<u64, i64> {
+    let termios = uaccess::read_array::<TERMIOS_SIZE>(argp)?;
+    change(file, terminal, |terminal| {
+        if forgets_input {
+            terminal.flush();
+        }
+        terminal.set_termios(&termios);
+        0
+    })
+}
+
+fn flush(file: &File, terminal: Terminal, queue: usize) -> Result<u64, i64> {
+    const INPUT: usize = 0;
+    const OUTPUT: usize = 1;
+    const BOTH: usize = 2;
+    match queue {
+        INPUT | BOTH => change(file, terminal, |terminal| {
+            terminal.flush();
+            0
+        }),
+        OUTPUT => Ok(0),
+        _ => Err(EINVAL),
+    }
+}
+
+/// Programs may only ask about their own terminal, but the master about its slave.
+fn owner(
+    file: &File,
+    terminal: Terminal,
+    f: impl FnOnce(&Discipline) -> Option<Pid>,
+) -> Result<Option<Pid>, i64> {
+    if !file.is_pty_master() && !process::is_own_terminal(terminal) {
+        return Err(ENOTTY);
+    }
+    with(file, |terminal| f(terminal))
+}
+
+fn set_foreground(file: &File, terminal: Terminal, argp: usize) -> Result<u64, i64> {
+    let group = i32::from_le_bytes(uaccess::read_array::<4>(argp)?);
+    if !process::is_own_terminal(terminal) {
+        return Err(ENOTTY);
+    }
+    let group = Pid::try_from(group).map_err(|_| EINVAL)?;
+    change(file, terminal, |discipline| {
+        process::set_foreground(terminal, discipline, group)
+    })?
+    .map(|()| 0)
+    .map_err(|err| match err {
+        ForegroundError::NotOwnTerminal => ENOTTY,
+        ForegroundError::NoSuchGroup => ESRCH,
+        ForegroundError::OtherSession => EPERM,
+    })
+}
+
+/// Tells the programs in the foreground if the size is a different one.
+fn set_window(file: &File, argp: usize) -> Result<u64, i64> {
+    let window = uaccess::read_array::<WINDOW_SIZE>(argp)?;
+    let group = with(file, |terminal| {
+        let old = core::mem::replace(&mut terminal.window, window);
+        terminal.foreground.filter(|_| old != window)
+    })?;
+    if let Some(group) = group {
+        process::send_signal_to_group(group, Signal::Winch);
+    }
+    Ok(0)
+}

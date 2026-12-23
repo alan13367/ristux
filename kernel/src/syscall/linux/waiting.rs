@@ -10,6 +10,7 @@ use crate::{
     sched::{self, Event, WaitError},
     signal::Signal,
     time::{NANOS, uptime_nanos},
+    tty::ReadOutcome,
 };
 
 /// Most descriptors that one call can watch.
@@ -80,30 +81,40 @@ pub(super) fn wait_for_lock<T>(
     .map_err(|err| wait_errno(err, None, EAGAIN))
 }
 
-pub(super) fn read_console(nonblocking: bool, buf: usize, len: usize) -> Result<u64, i64> {
-    let mut has_expired = false;
+/// Reads what somebody typed.
+pub(super) fn read_terminal(
+    file: &File,
+    is_nonblocking: bool,
+    buf: usize,
+    len: usize,
+) -> Result<u64, i64> {
+    let start = crate::time::uptime_millis();
+    let mut events = Vec::new();
+    file.add_events(&mut events);
+    let mut waits = ReadOutcome::WouldBlock;
     loop {
-        let deadline = match tty::try_read(len, has_expired) {
-            tty::ReadOutcome::Ready(data) => {
+        let deadline = match waits {
+            ReadOutcome::WaitUntil(millis) => Some(millis.saturating_mul(1_000_000)),
+            _ => None,
+        };
+        let result = sched::wait_for(&events, deadline, || {
+            match file.read_terminal(len, start, is_nonblocking) {
+                // Any key can start or move the time limit.
+                Ok(outcome) if outcome == waits && !is_nonblocking => None,
+                result => Some(result),
+            }
+        });
+        match result {
+            Ok(Ok(ReadOutcome::Ready(data))) => {
                 uaccess::write_bytes(buf, &data)?;
                 return Ok(data.len() as u64);
             }
-            tty::ReadOutcome::WouldBlock => None,
-            tty::ReadOutcome::WaitUntil(millis) => Some(millis.saturating_mul(1_000_000)),
-        };
-        if nonblocking {
-            return Err(EAGAIN);
-        }
-        let result = sched::wait_for(&[Event::Terminal], deadline, || {
-            // The first byte can start a time limit for the next ones.
-            let has_limit = deadline.is_none() && tty::has_incomplete_input();
-            (tty::has_data() || has_limit).then_some(())
-        });
-        has_expired = result == Err(WaitError::TimedOut);
-        if let Err(err) = result
-            && !has_expired
-        {
-            return Err(wait_errno(err, None, EAGAIN));
+            Ok(Ok(_)) if is_nonblocking => return Err(EAGAIN),
+            Ok(Ok(outcome)) => waits = outcome,
+            Ok(Err(err)) => return Err(files::errno(err)),
+            // Now it returns what there is.
+            Err(WaitError::TimedOut) => {}
+            Err(err) => return Err(wait_errno(err, None, EAGAIN)),
         }
     }
 }

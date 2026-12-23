@@ -10,6 +10,7 @@ mod files;
 mod scheduling;
 mod signals;
 mod sockets;
+mod terminals;
 mod waiting;
 
 pub use signals::handle_signals;
@@ -26,7 +27,6 @@ use crate::{
     },
     process,
     sync::spinlock::SpinLock,
-    tty,
 };
 
 pub const NR_read: u64 = 0;
@@ -290,6 +290,7 @@ const O_RDONLY_ACCESS: i32 = 0;
 const O_WRONLY_ACCESS: i32 = 1;
 const O_RDWR_ACCESS: i32 = 2;
 const O_APPEND: u32 = 0o2000;
+const O_NOCTTY: i32 = 0o400;
 const O_NONBLOCK: u32 = 0o4000;
 const O_CREAT: i32 = 0o100;
 const O_EXCL: i32 = 0o200;
@@ -1448,21 +1449,9 @@ fn linux_getrandom(buf: usize, len: usize, flags: u32) -> Result<u64, i64> {
 }
 
 fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
-    const TCGETS: u64 = 0x5401;
-    const TCSETS: u64 = 0x5402;
-    const TCSETSW: u64 = 0x5403;
-    const TCSETSF: u64 = 0x5404;
-    const TIOCSCTTY: u64 = 0x540e;
-    const TIOCGPGRP: u64 = 0x540f;
-    const TIOCSPGRP: u64 = 0x5410;
-    const TIOCNOTTY: u64 = 0x5422;
     const FIONCLEX: u64 = 0x5450;
     const FIOCLEX: u64 = 0x5451;
     const FIONBIO: u64 = 0x5421;
-    const TIOCGWINSZ: u64 = 0x5413;
-    const TIOCSWINSZ: u64 = 0x5414;
-    const TIOCGPTN: u64 = 0x8004_5430;
-    const TIOCSPTLCK: u64 = 0x4004_5431;
     const HDIO_GET_IDENTITY: u64 = 0x030d;
     const BLKRRPART: u64 = 0x125f;
     const BLKSSZGET: u64 = 0x1268;
@@ -1473,9 +1462,10 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
     const KEYMAP_NAME_SIZE: usize = 16;
 
     let file = files::file(fd)?;
-    let is_pty = file.pty_number().is_some();
-    let is_tty = is_pty || file.is_console();
-    let not_a_tty = |_: VfsError| ENOTTY;
+    if let Some(result) = terminals::ioctl(&file, request, argp) {
+        return result;
+    }
+    let is_console = file.terminal() == Some(fs::Terminal::Console);
     match request {
         FIOCLEX | FIONCLEX => process::set_close_on_exec(fd, request == FIOCLEX)
             .map(|()| 0)
@@ -1491,14 +1481,14 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
             file.set_status_flags(flags, flags & O_APPEND != 0);
             Ok(0)
         }
-        RISTUX_GET_KEYMAP if file.is_console() => {
+        RISTUX_GET_KEYMAP if is_console => {
             let mut out = [0u8; KEYMAP_NAME_SIZE];
             let name = crate::tty::Layout::current().name().as_bytes();
             out[..name.len()].copy_from_slice(name);
             uaccess::write_bytes(argp, &out)?;
             Ok(0)
         }
-        RISTUX_SET_KEYMAP if file.is_console() => {
+        RISTUX_SET_KEYMAP if is_console => {
             if !files::user().is_superuser() {
                 return Err(EPERM);
             }
@@ -1509,18 +1499,6 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
                 .and_then(crate::tty::Layout::from_name)
                 .ok_or(EINVAL)?
                 .select();
-            Ok(0)
-        }
-        TIOCGPTN => {
-            let number = file.pty_number().ok_or(ENOTTY)?;
-            uaccess::write_bytes(argp, &(number as u32).to_le_bytes())?;
-            Ok(0)
-        }
-        TIOCSPTLCK => {
-            let input = uaccess::read_array::<4>(argp)?;
-            let locked = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) != 0;
-            file.with_pty(|pty| pty.locked = locked)
-                .map_err(not_a_tty)?;
             Ok(0)
         }
         BLKRRPART => {
@@ -1541,104 +1519,6 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
         BLKGETSIZE64 => {
             let bytes = file.block_device_size().ok_or(ENOTTY)?;
             uaccess::write_bytes(argp, &bytes.to_le_bytes())?;
-            Ok(0)
-        }
-        TIOCSCTTY => {
-            let number = file.pty_number().ok_or(ENOTTY)?;
-            if !process::set_current_controlling_pty(number) {
-                return Err(ESRCH);
-            }
-            if let Some(pgrp) = process::current_pgrp() {
-                file.with_pty(|pty| pty.foreground = pgrp)
-                    .map_err(not_a_tty)?;
-            }
-            Ok(0)
-        }
-        TIOCNOTTY => {
-            if !is_tty {
-                return Err(ENOTTY);
-            }
-            if !process::detach_current_controlling_tty() {
-                return Err(ESRCH);
-            }
-            Ok(0)
-        }
-        TIOCGPGRP => {
-            if !is_tty {
-                return Err(ENOTTY);
-            }
-            let mut out = [0u8; 4];
-            let pgrp = if is_pty {
-                file.with_pty(|pty| pty.foreground).map_err(not_a_tty)?
-            } else {
-                tty::foreground_pgrp()
-            };
-            out.copy_from_slice(&(pgrp as u32).to_le_bytes());
-            uaccess::write_bytes(argp, &out)?;
-            Ok(0)
-        }
-        TIOCSPGRP => {
-            if !is_tty {
-                return Err(ENOTTY);
-            }
-            let input = uaccess::read_array::<4>(argp)?;
-            let pgrp = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) as u64;
-            if is_pty {
-                file.with_pty(|pty| pty.foreground = pgrp)
-                    .map_err(not_a_tty)?;
-            } else {
-                tty::set_foreground_pgrp(pgrp);
-            }
-            Ok(0)
-        }
-        TCGETS => {
-            if !is_tty {
-                return Err(ENOTTY);
-            }
-            let termios = if is_pty {
-                file.with_pty(|pty| pty.termios).map_err(not_a_tty)?
-            } else {
-                tty::termios_bytes()
-            };
-            uaccess::write_bytes(argp, &termios)?;
-            Ok(0)
-        }
-        TCSETS | TCSETSW | TCSETSF => {
-            if !is_tty {
-                return Err(ENOTTY);
-            }
-            let input = uaccess::read_array::<{ tty::TERMIOS_SIZE }>(argp)?;
-            if is_pty {
-                file.with_pty(|pty| pty.termios.copy_from_slice(&input))
-                    .map_err(not_a_tty)?;
-            } else {
-                tty::set_termios_bytes(&input).map_err(|_| EINVAL)?;
-            }
-            Ok(0)
-        }
-        TIOCGWINSZ => {
-            if !is_tty {
-                return Err(ENOTTY);
-            }
-            let mut out = [0u8; 8];
-            if is_pty {
-                out.copy_from_slice(&file.with_pty(|pty| pty.winsize).map_err(not_a_tty)?);
-            } else {
-                out[0..2].copy_from_slice(&24u16.to_le_bytes());
-                out[2..4].copy_from_slice(&80u16.to_le_bytes());
-            }
-            uaccess::write_bytes(argp, &out)?;
-            Ok(0)
-        }
-        TIOCSWINSZ => {
-            if !is_tty {
-                return Err(ENOTTY);
-            }
-            let input = uaccess::read_array::<8>(argp)?;
-            if is_pty {
-                file.with_pty(|pty| pty.winsize.copy_from_slice(&input))
-                    .map_err(not_a_tty)?;
-            }
             Ok(0)
         }
         _ => Err(ENOTTY),

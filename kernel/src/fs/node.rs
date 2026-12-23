@@ -142,6 +142,9 @@ pub enum VfsError {
     /// Waiting would never end.
     Deadlock,
     NoDevice,
+    NotTerminal,
+    /// The process has to stop, because its terminal is in use by another group.
+    Background,
     Io,
 }
 
@@ -149,6 +152,8 @@ impl fmt::Display for VfsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::NotFound => "not found",
+            Self::NotTerminal => "not a terminal",
+            Self::Background => "in the background",
             Self::NotDirectory => "not a directory",
             Self::IsDirectory => "is a directory",
             Self::NotEmpty => "directory not empty",

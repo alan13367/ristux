@@ -26,7 +26,7 @@ use super::{
         NewTimes, NodeInfo, NodeKind, VfsError, VolumeStats, buffer,
     },
     pipe::Pipe,
-    procfs, pty,
+    procfs,
     pty::Pty,
     records::{self, ByteRange, LockOwner, Record, Records},
     special::Special,
@@ -34,11 +34,12 @@ use super::{
 use crate::{
     drivers,
     initrd::Initrd,
-    process::Pid,
+    process::{self, Pid, TerminalUse},
     sched::{self, Event},
     security,
     security::{Access, Credentials, FileMetadata},
     sync::mutex::{Mutex, Rank},
+    tty::{self, Discipline, ReadOutcome},
 };
 
 const MAX_SYMLINKS: usize = 40;
@@ -154,6 +155,15 @@ struct OpenFile {
     /// if others are removed meanwhile.
     entries: Option<Vec<DirectoryEntry>>,
     fifo: Option<Fifo>,
+    /// For the console, how many sessions had ended on it.
+    hangups: u32,
+}
+
+impl OpenFile {
+    /// Whether this is the console, but was opened in a session that has ended.
+    fn is_hung_up(&self) -> bool {
+        self.object.terminal() == Some(Terminal::Console) && self.hangups != tty::hangups()
+    }
 }
 
 /// What an open named pipe has besides the pipe.
@@ -179,10 +189,22 @@ impl Object {
         match self {
             Self::Pipe(index) => Some(Event::Pipe(index)),
             Self::PtyMaster(index) | Self::PtySlave(index) => Some(Event::Pty(index)),
-            Self::Node(_, NodeKind::Device(DeviceKind::Tty | DeviceKind::Keyboard)) => {
-                Some(Event::Terminal)
-            }
+            Self::Node(_, NodeKind::Device(kind)) => matches!(
+                kind,
+                DeviceKind::Console | DeviceKind::Tty | DeviceKind::Keyboard
+            )
+            .then_some(Event::Terminal),
             Self::Node(..) => None,
+        }
+    }
+
+    fn terminal(self) -> Option<Terminal> {
+        match self {
+            Self::PtyMaster(index) | Self::PtySlave(index) => Some(Terminal::Pty(index)),
+            Self::Node(_, NodeKind::Device(DeviceKind::Console | DeviceKind::Tty)) => {
+                Some(Terminal::Console)
+            }
+            Self::Node(..) | Self::Pipe(_) => None,
         }
     }
 }
@@ -194,7 +216,7 @@ pub enum LockKind {
 }
 
 /// Terminal that `/dev/tty` means for a process.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Terminal {
     Console,
     Pty(usize),
@@ -1034,6 +1056,12 @@ impl Vfs {
             Object::PtyMaster(index) => {
                 if let Some(pty) = self.ptys[index].as_mut() {
                     pty.masters -= 1;
+                    if pty.masters == 0
+                        && let Some(session) = pty.terminal.session
+                    {
+                        let foreground = pty.terminal.end_session();
+                        process::hang_up(session, foreground);
+                    }
                 }
                 self.remove_pty_if_unused(index)?;
             }
@@ -1085,7 +1113,7 @@ impl Vfs {
         if pty.locked {
             return Err(VfsError::Io);
         }
-        pty.slaves += 1;
+        pty.add_slave();
         Ok(Object::PtySlave(index))
     }
 
@@ -1149,7 +1177,8 @@ impl Vfs {
             _ if at.is_some() => return Err(VfsError::NotSeekable),
             Object::Pipe(pipe) => self.pipe_mut(pipe)?.read(output)?,
             Object::PtyMaster(pty) => self.pty_mut(pty)?.read_master(output)?,
-            Object::PtySlave(pty) => self.pty_mut(pty)?.read_slave(output)?,
+            // `read_terminal` is for these.
+            Object::PtySlave(_) => return Err(VfsError::Invalid),
         };
         let file = self.file_mut(handle)?;
         if matches!(file.object, Object::Node(..)) {
@@ -1206,9 +1235,9 @@ impl Vfs {
                 }
                 Ok(count)
             }
-            DeviceKind::Tty => Ok(crate::tty::read(output)),
+            // `read_terminal` is for these.
+            DeviceKind::Console | DeviceKind::Tty => Err(VfsError::Invalid),
             DeviceKind::Null
-            | DeviceKind::Console
             | DeviceKind::Serial
             | DeviceKind::Framebuffer
             | DeviceKind::Ptmx
@@ -1223,6 +1252,21 @@ impl Vfs {
             return Err(VfsError::BadFd);
         }
         let object = file.object;
+        if file.is_hung_up() {
+            return Err(VfsError::Io);
+        }
+        let output_foreground =
+            |terminal: &Discipline| terminal.stops_output().then_some(terminal.foreground);
+        let checked = match object {
+            Object::PtySlave(pty) => output_foreground(&self.pty(pty)?.terminal),
+            Object::Node(..) if object.terminal().is_some() => {
+                tty::with_console(|console| output_foreground(console))
+            }
+            _ => None,
+        };
+        if let (Some(terminal), Some(foreground)) = (object.terminal(), checked) {
+            process::check_foreground(terminal, foreground, TerminalUse::Change)?;
+        }
         let offset = match (at, object) {
             (Some(at), _) => at,
             (None, Object::Node(node, NodeKind::File)) if file.append => self.info(node)?.size,
@@ -1284,10 +1328,10 @@ impl Vfs {
 
     fn seek(&mut self, handle: &File, offset: i64, whence: u32) -> FsResult<u64> {
         let file = self.file(handle)?;
-        let Object::Node(node, kind) = file.object else {
+        let Object::Node(node, _) = file.object else {
             return Err(VfsError::NotSeekable);
         };
-        if kind == NodeKind::Device(DeviceKind::Tty) {
+        if file.object.terminal().is_some() {
             return Err(VfsError::NotSeekable);
         }
         let base = match whence {
@@ -1382,9 +1426,17 @@ impl Vfs {
     fn poll(&self, handle: &File) -> FsResult<PollReady> {
         let file = self.file(handle)?;
         let ready = match file.object {
+            Object::Node(..) if file.is_hung_up() => PollReady {
+                read: true,
+                write: true,
+                error: true,
+                hangup: true,
+            },
             Object::Node(_, kind) => PollReady {
                 read: match kind {
-                    NodeKind::Device(DeviceKind::Tty) => crate::tty::has_data(),
+                    NodeKind::Device(DeviceKind::Console | DeviceKind::Tty) => {
+                        tty::with_console(|console| console.has_input())
+                    }
                     NodeKind::Device(DeviceKind::Keyboard) => false,
                     _ => true,
                 },
@@ -1407,8 +1459,8 @@ impl Vfs {
                 PollReady {
                     read: pty.can_read_master(),
                     write: pty.can_write_master(),
-                    error: pty.slaves == 0,
-                    hangup: pty.slaves == 0 && !pty.has_output(),
+                    error: pty.is_deserted(),
+                    hangup: pty.is_deserted() && !pty.has_output(),
                 }
             }
             Object::PtySlave(index) => {
@@ -1561,6 +1613,7 @@ impl OpenFile {
             lock: None,
             entries: None,
             fifo: None,
+            hangups: tty::hangups(),
         }
     }
 }
@@ -1934,9 +1987,7 @@ impl File {
         if let Some(special) = self.special() {
             return special.write(input);
         }
-        let result = with_vfs(|vfs| vfs.write(self, None, input));
-        pty::deliver_signals();
-        result
+        with_vfs(|vfs| vfs.write(self, None, input))
     }
 
     pub fn write_at(&self, offset: u64, input: &[u8]) -> FsResult<usize> {
@@ -2098,32 +2149,121 @@ impl File {
         })
     }
 
-    /// Whether this is the terminal of the computer's own screen.
-    pub fn is_console(&self) -> bool {
+    /// The terminal that this is an end of.
+    pub fn terminal(&self) -> Option<Terminal> {
+        with_vfs(|vfs| vfs.file(self).ok()?.object.terminal())
+    }
+
+    /// Whether this is a terminal as programs see it, not the master of one.
+    pub fn is_terminal(&self) -> bool {
+        self.terminal().is_some() && !self.is_pty_master()
+    }
+
+    pub fn is_pty_master(&self) -> bool {
         with_vfs(|vfs| {
-            vfs.file(self).is_ok_and(|file| {
-                matches!(
-                    file.object,
-                    Object::Node(_, NodeKind::Device(DeviceKind::Tty))
-                )
-            })
+            vfs.file(self)
+                .is_ok_and(|file| matches!(file.object, Object::PtyMaster(_)))
         })
     }
 
-    pub fn pty_number(&self) -> Option<usize> {
-        with_vfs(|vfs| match vfs.file(self).ok()?.object {
-            Object::PtyMaster(pty) | Object::PtySlave(pty) => Some(pty),
-            _ => None,
+    /// How many bytes a program can read from this end of a terminal without waiting.
+    pub fn readable_bytes(&self) -> FsResult<usize> {
+        let waiting = with_vfs(|vfs| match vfs.file(self)?.object {
+            Object::PtyMaster(pty) => Ok(Some(vfs.pty(pty)?.output_len())),
+            _ => Ok(None),
+        })?;
+        waiting.map_or_else(|| self.with_terminal(|terminal| terminal.available()), Ok)
+    }
+
+    /// Lets nobody open the slave, or everyone who has the permission.
+    pub fn set_pty_lock(&self, is_locked: bool) -> FsResult<()> {
+        with_vfs(|vfs| match vfs.file(self)?.object {
+            Object::PtyMaster(pty) => {
+                vfs.pty_mut(pty)?.locked = is_locked;
+                Ok(())
+            }
+            _ => Err(VfsError::NotTerminal),
         })
     }
 
-    /// Reads or changes the settings of a pseudoterminal.
-    pub fn with_pty<T>(&self, f: impl FnOnce(&mut Pty) -> T) -> FsResult<T> {
-        let number = self.pty_number().ok_or(VfsError::Invalid)?;
-        let result = with_vfs(|vfs| vfs.pty_mut(number).map(f));
+    /// Uses the settings of a terminal, from either end. `f` must be quick.
+    pub fn with_terminal<T>(&self, f: impl FnOnce(&mut Discipline) -> T) -> FsResult<T> {
+        let (event, result) = with_vfs(|vfs| {
+            let file = vfs.file(self)?;
+            if file.is_hung_up() {
+                return Err(VfsError::Io);
+            }
+            let event = file.object.event();
+            let result = match file.object.terminal().ok_or(VfsError::NotTerminal)? {
+                Terminal::Console => tty::with_console(f),
+                Terminal::Pty(pty) => f(&mut vfs.pty_mut(pty)?.terminal),
+            };
+            Ok((event, result))
+        })?;
         // Other settings can make input available.
-        sched::notify(Event::Pty(number));
-        result
+        event.map(sched::notify);
+        Ok(result)
+    }
+
+    /// Makes this the terminal of the session that the current process leads. Returns
+    /// false if either of them has another one.
+    pub fn adopt_terminal(&self) -> FsResult<bool> {
+        let terminal = self.terminal().ok_or(VfsError::NotTerminal)?;
+        self.with_terminal(|discipline| process::adopt_terminal(terminal, discipline))
+    }
+
+    /// Reads what somebody typed, for a call that began at `start`, in milliseconds.
+    pub fn read_terminal(
+        &self,
+        len: usize,
+        start: u64,
+        is_nonblocking: bool,
+    ) -> FsResult<ReadOutcome> {
+        with_vfs(|vfs| {
+            let file = vfs.file(self)?;
+            if !file.read {
+                return Err(VfsError::BadFd);
+            }
+            if file.is_hung_up() {
+                return Ok(ReadOutcome::Ready(Vec::new()));
+            }
+            let object = file.object;
+            let terminal = object.terminal().ok_or(VfsError::NotTerminal)?;
+            let read = |discipline: &mut Discipline| {
+                process::check_foreground(terminal, discipline.foreground, TerminalUse::Read)?;
+                let outcome = discipline.read(len, start, crate::time::uptime_millis());
+                if is_nonblocking && !matches!(outcome, ReadOutcome::Ready(_)) {
+                    let rest = discipline.read_now(len);
+                    if !rest.is_empty() {
+                        return Ok(ReadOutcome::Ready(rest));
+                    }
+                }
+                Ok(outcome)
+            };
+            let Terminal::Pty(pty) = terminal else {
+                return tty::with_console(read);
+            };
+            let pty = vfs.pty_mut(pty)?;
+            let outcome = read(&mut pty.terminal)?;
+            if matches!(outcome, ReadOutcome::Ready(_)) {
+                // There may be room for more now.
+                object.event().map(sched::notify);
+            } else if pty.masters == 0 {
+                return Ok(ReadOutcome::Ready(Vec::new()));
+            }
+            Ok(outcome)
+        })
+    }
+}
+
+/// Ends the use of a terminal by a session. Returns the group in the foreground.
+pub fn disconnect_terminal(terminal: Terminal, session: Pid) -> Option<Pid> {
+    match terminal {
+        Terminal::Console => tty::disconnect(session),
+        Terminal::Pty(pty) => with_vfs(|vfs| {
+            let discipline = &mut vfs.pty_mut(pty).ok()?.terminal;
+            (discipline.session == Some(session)).then(|| discipline.end_session())?
+        }),
     }
 }
 

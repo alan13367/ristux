@@ -10,6 +10,7 @@ mod image;
 mod memory;
 mod scheduling;
 mod signals;
+mod terminals;
 
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::{
@@ -34,6 +35,7 @@ pub use image::{ExecError, MAX_ARGUMENT_BYTES, Start};
 pub use memory::*;
 pub use scheduling::*;
 pub use signals::*;
+pub use terminals::*;
 
 static PROCESS_TABLE: SpinLock<ProcessTable> = SpinLock::new(ProcessTable {
     processes: Vec::new(),
@@ -459,7 +461,8 @@ pub fn start_init(path: &str) -> Result<(), ExecError> {
         cwd: None,
         pgrp: pid,
         sid: pid,
-        terminal: Some(Terminal::Console),
+        // Sessions begin with a login.
+        terminal: None,
         credentials: image.credentials,
         umask: 0o022,
         rlimit_nofile_cur: DEFAULT_FDS,
@@ -488,21 +491,16 @@ pub fn start_init(path: &str) -> Result<(), ExecError> {
 /// Standard input, output, and errors of the first program.
 fn init_files() -> FileTable {
     let mut files = FileTable::default();
-    for (path, write) in [
-        ("/dev/tty", false),
-        ("/dev/console", true),
-        ("/dev/console", true),
-    ] {
-        let options = OpenOptions {
-            read: !write,
-            write,
-            terminal: Some(Terminal::Console),
-            ..OpenOptions::default()
-        };
-        let result = fs::open(path.into(), options, Credentials::root())
+    let options = OpenOptions {
+        read: true,
+        write: true,
+        ..OpenOptions::default()
+    };
+    for _ in 0..3 {
+        let result = fs::open("/dev/console".into(), options, Credentials::root())
             .and_then(|file| files.add(file, false, 0, MAX_FDS));
         if let Err(err) = result {
-            crate::println!("Cannot open {}: {}.", path, err);
+            crate::println!("Cannot open the console: {}.", err);
         }
     }
     files
@@ -756,6 +754,7 @@ pub fn exit_thread(status: i32) -> ! {
 
 /// Gives back everything that a process had. Its last thread does this.
 fn finish_process(pid: Pid) {
+    leave_terminal();
     if let Some(memory) = sched::current().and_then(Thread::memory) {
         memory.flush_all();
     }
@@ -808,14 +807,6 @@ pub fn setsid_current() -> Option<Pid> {
         process.terminal = None;
         Some(pid)
     })
-}
-
-pub fn detach_current_controlling_tty() -> bool {
-    with_current(|process| process.terminal = None).is_some()
-}
-
-pub fn set_current_controlling_pty(pty: usize) -> bool {
-    with_current(|process| process.terminal = Some(Terminal::Pty(pty))).is_some()
 }
 
 pub fn set_pgid(pid: Pid, pgid: Pid) -> Result<(), SetPgidError> {

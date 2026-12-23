@@ -260,6 +260,29 @@ case "$SCENARIO" in
     COMMANDS=("ipc_check" "__expect ipc_check: " "__prompt")
     EXPECTS=("^ipc_check: [0-9]* passed, 0 failed$")
     ;;
+  terminals)
+    # A program that stays after its session must not read what the next user types.
+    COMMANDS=(
+      "tty_check"
+      "__expect tty_check: "
+      "__prompt"
+      "sleep 100"
+      "__wait 1"
+      "__sendkey ctrl-c"
+      "tty_check stay"
+      "exit"
+      "__wait 2"
+      "root"
+      "__wait 3"
+      "cat /tmp/old-console"
+    )
+    EXPECTS=(
+      "^tty_check: [0-9]* passed, 0 failed$"
+      "TTY delivered signal 2"
+      "init: /bin/login exited; respawning"
+      "^dead$"
+    )
+    ;;
   big-files)
     COMMANDS=("fs_check big" "__expect fs_check: " "__prompt")
     EXPECTS=("^fs_check: big files are correct$")

@@ -5,7 +5,7 @@ use alloc::{string::String, sync::Arc};
 use super::*;
 use crate::fs::{
     At, ByteRange, File, LockKind, LockOwner, NewContent, NewTimes, NodeKind, OpenOptions, Record,
-    SetTimes, Stat, VfsError, VolumeStats, counter::Counter, special::Special,
+    SetTimes, Stat, Terminal, VfsError, VolumeStats, counter::Counter, special::Special,
 };
 use crate::security::Access;
 
@@ -141,6 +141,9 @@ pub(super) fn errno(err: VfsError) -> i64 {
         VfsError::Busy => EBUSY,
         VfsError::Deadlock => EDEADLK,
         VfsError::NoDevice => ENXIO,
+        VfsError::NotTerminal => ENOTTY,
+        // The signal stops it first.
+        VfsError::Background => RESTART,
         VfsError::Io => EIO,
     }
 }
@@ -167,8 +170,8 @@ pub(super) fn read(fd: usize, buf: usize, len: usize) -> Result<u64, i64> {
         return sockets::read(&file, buf, len);
     }
     let nonblocking = file.status_flags() & O_NONBLOCK != 0;
-    if file.is_console() {
-        return waiting::read_console(nonblocking, buf, len);
+    if file.is_terminal() {
+        return waiting::read_terminal(&file, nonblocking, buf, len);
     }
     let mut buffer = uaccess::zeroed(len.min(CHUNK))?;
     let mut total = 0;
@@ -480,6 +483,10 @@ pub(super) fn open(dirfd: i32, path_ptr: usize, flags: i32, mode: u32) -> Result
             }
         })?
         .map_err(errno)?;
+    }
+    if flags & O_NOCTTY == 0 && matches!(file.terminal(), Some(Terminal::Pty(_))) {
+        // The first terminal that the leader of a session opens becomes that of the session.
+        let _ = file.is_terminal() && file.adopt_terminal().unwrap_or(false);
     }
     process::add_file(file, close_on_exec)
         .map(|fd| fd as u64)

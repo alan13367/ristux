@@ -353,12 +353,23 @@ The rest of the interface that user programs rely on:
   interrupt timing.
 - Signals: `signal`, `raise`, `sigprocmask`, `sigpending`, kernel-backed
   handler delivery, and `rt_sigreturn`.
-- Terminal ioctl: `ioctl` with `TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF`,
-  `TIOCGPGRP`, `TIOCSPGRP`, `TIOCGWINSZ`, `TIOCGPTN`, and `TIOCSPTLCK`.
+- Terminal ioctl: `ioctl` with `TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF`, `TCSBRK`,
+  `TCFLSH`, `TIOCSCTTY`, `TIOCNOTTY`, `TIOCGSID`, `TIOCGPGRP`, `TIOCSPGRP`,
+  `TIOCGWINSZ`, `TIOCSWINSZ`, `FIONREAD`, `TIOCOUTQ`, `TIOCGPTN`, and `TIOCSPTLCK`.
+- Sessions: a terminal belongs to one session. Its leader gets it with `TIOCSCTTY`, or
+  by opening the slave of a pseudoterminal without `O_NOCTTY`. A group in the
+  background gets `SIGTTIN` when it reads, and `SIGTTOU` when it changes the terminal or,
+  with `TOSTOP`, writes. A group that nobody could continue gets `EIO` instead. When
+  the master closes, the leader and the group in the foreground get `SIGHUP` and
+  `SIGCONT`. When the leader ends, the foreground gets them.
+- When a session on the console ends, all files of the console that were open are dead:
+  reading returns 0 and writing gives `EIO`. `init` opens it again for the next login.
 - Program arguments: the arguments and the environment of a program together may take
   2 MiB, and one string 128 KiB; more fails with `E2BIG`. Paths can have 4095 bytes.
-- Termios: canonical and raw reads honor `ICANON`, `ISIG`, `VMIN`, `VTIME`,
-  and the standard control characters used by the in-tree Rust `stty` utility.
+- Termios: the console and pseudoterminals share the same rules. They honor `ICANON`,
+  `ISIG`, `IEXTEN`, `NOFLSH`, `TOSTOP`, the flags for echo, `ICRNL`, `INLCR`, `IGNCR`,
+  `ONLCR`, `VMIN`, `VTIME`, and the keys to end input, erase, and send signals. A line
+  has up to 4096 bytes. Flow control with Ctrl-S and Ctrl-Q is missing.
 - Keyboard: the layouts are `es` (Spanish, the default), `es-mac` (the same, for
   Apple keyboards that report the `º` and `<` keys the other way around), and
   `us`. The kernel option `kbd=` or `keyboard=` chooses the first one; root can

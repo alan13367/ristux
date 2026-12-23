@@ -25,7 +25,7 @@ pub const SIGNAL_FLAG_RESETHAND: u32 = 0x8000_0000;
 const ACTIONS: usize = 32;
 const STOP_SIGNALS: u64 =
     bit(Signal::Stop) | bit(Signal::Tstp) | bit(Signal::Ttin) | bit(Signal::Ttou);
-const UNBLOCKABLE: u64 = bit(Signal::Kill) | bit(Signal::Stop);
+pub(super) const UNBLOCKABLE: u64 = bit(Signal::Kill) | bit(Signal::Stop);
 
 const fn bit(signal: Signal) -> u64 {
     1 << signal.number()
@@ -72,7 +72,7 @@ impl Actions {
         self.get(Signal::Child).handler == IGNORE_HANDLER
     }
 
-    fn ignore(&self, signal: Signal) -> bool {
+    pub(super) fn ignore(&self, signal: Signal) -> bool {
         let handler = self.get(signal).handler;
         bit(signal) & UNBLOCKABLE == 0
             && (handler == IGNORE_HANDLER

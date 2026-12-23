@@ -8,13 +8,17 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::ptr;
+use core::{
+    ptr,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use ristux_userland::sys;
 
 const PS1: &[u8] = b"$ ";
 const FD_STDIN: i32 = 0;
 const FD_STDOUT: i32 = 1;
 const FD_STDERR: i32 = 2;
+const TIOCGPGRP: usize = 0x540f;
 const TIOCSPGRP: usize = 0x5410;
 const TCGETS: usize = 0x5401;
 const TCSETS: usize = 0x5402;
@@ -32,6 +36,17 @@ const WNOHANG: i32 = 1;
 const WUNTRACED: i32 = 2;
 const STOPPED_STATUS: i32 = 0x7f;
 const SIGCONT: u8 = 18;
+const SIGTTIN: u8 = 21;
+/// Keys and job control send these, and a shell at a terminal outlives them.
+const TERMINAL_SIGNALS: [usize; 5] = [2, 3, 20, 21, 22];
+/// The first two of them, which background commands of a script do not get either.
+const KEY_SIGNALS: [usize; 2] = [2, 3];
+const DEFAULT_ACTION: usize = 0;
+const IGNORE: usize = 1;
+
+/// Whether each job is a group of its own that can have the terminal. Scripts leave
+/// their commands in the group of the script instead.
+static HAS_JOB_CONTROL: AtomicBool = AtomicBool::new(false);
 const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
 const SERIAL_LOG_PATH: &[u8] = b"/dev/serial";
@@ -869,6 +884,7 @@ fn run_command_substitution(command: &[u8], env: &ShellEnv, last_status: i32) ->
     }
     let pid = sys::fork();
     if pid == 0 {
+        end_job_control();
         sys::close(fds[0]);
         sys::dup2(fds[1], FD_STDOUT);
         sys::close(fds[1]);
@@ -1414,9 +1430,48 @@ fn write_number(fd: i32, value: isize) {
     let _ = sys::write(fd, text.as_bytes());
 }
 
+fn has_job_control() -> bool {
+    HAS_JOB_CONTROL.load(Ordering::Relaxed)
+}
+
 fn set_tty_foreground(pgrp: isize) {
-    let raw = pgrp as u32;
-    let _ = sys::ioctl(FD_STDIN, TIOCSPGRP, &raw as *const u32 as usize);
+    if has_job_control() {
+        let raw = pgrp as u32;
+        let _ = sys::ioctl(FD_STDIN, TIOCSPGRP, &raw as *const u32 as usize);
+    }
+}
+
+fn set_actions(signals: &[usize], action: usize) {
+    for signal in signals {
+        let _ = sys::rt_sigaction(*signal, action);
+    }
+}
+
+/// Takes the terminal for a shell that somebody types to.
+fn start_job_control() {
+    // One that was started in the background stops here until it may use the terminal.
+    const ATTEMPTS: usize = 10;
+    for _ in 0..ATTEMPTS {
+        let mut foreground = 0u32;
+        if sys::ioctl(FD_STDIN, TIOCGPGRP, &raw mut foreground as usize) < 0 {
+            return;
+        }
+        if foreground as isize == sys::getpgrp() {
+            break;
+        }
+        let _ = sys::kill(0, SIGTTIN);
+    }
+    set_actions(&TERMINAL_SIGNALS, IGNORE);
+    let _ = sys::setpgid(0, 0);
+    HAS_JOB_CONTROL.store(true, Ordering::Relaxed);
+    set_tty_foreground(sys::getpgrp());
+}
+
+/// For a process that the shell started, which has to obey the terminal again.
+fn end_job_control() {
+    if HAS_JOB_CONTROL.swap(false, Ordering::Relaxed) {
+        set_actions(&TERMINAL_SIGNALS, DEFAULT_ACTION);
+    }
 }
 
 /// Collects the processes of a job that ended, and waits for the others unless
@@ -1450,10 +1505,19 @@ fn run_in_foreground(mut job: Job, jobs: &mut Vec<Job>) -> i32 {
         continue_job(&job);
         job.state = JobState::Running;
     }
-    let result = wait_job(&mut job, WUNTRACED);
+    // Without job control, a script stops together with its commands.
+    let flags = if has_job_control() { WUNTRACED } else { 0 };
+    let result = wait_job(&mut job, flags);
     set_tty_foreground(shell_group);
     match result {
-        ForegroundResult::Exited(status) => status,
+        ForegroundResult::Exited(status) => {
+            const ENDED_BY_CTRL_C: i32 = 128 + 2;
+            if status == ENDED_BY_CTRL_C && has_job_control() {
+                // The terminal has shown only `^C`.
+                let _ = sys::write(FD_STDOUT, b"\n");
+            }
+            status
+        }
         ForegroundResult::Stopped(signal) => {
             print_job(&job);
             jobs.push(job);
@@ -2862,17 +2926,34 @@ fn spawn_stage(
     stdout_fd: i32,
     pipes: &[[i32; 2]],
     group: Option<isize>,
+    is_background: bool,
     env: &ShellEnv,
 ) -> isize {
     let pid = sys::fork();
+    let has_own_group = has_job_control();
     // Both do this, because either may be the first to run.
     if pid != 0 {
-        if pid > 0 {
+        if pid > 0 && has_own_group {
             let _ = sys::setpgid(pid as usize, group.unwrap_or(pid) as usize);
         }
         return pid;
     }
-    let _ = sys::setpgid(0, group.unwrap_or(0) as usize);
+    if has_own_group {
+        let _ = sys::setpgid(0, group.unwrap_or(0) as usize);
+        if !is_background {
+            // Before the program can read, which would stop it in the background.
+            set_tty_foreground(sys::getpgrp());
+        }
+        end_job_control();
+    } else if is_background {
+        // The keys are not for it.
+        set_actions(&KEY_SIGNALS, IGNORE);
+        let nothing = sys::open(b"/dev/null\0".as_ptr(), O_RDONLY, 0);
+        if nothing > 0 {
+            sys::dup2(nothing as i32, FD_STDIN);
+            sys::close(nothing as i32);
+        }
+    }
 
     if stdin_fd != FD_STDIN {
         sys::dup2(stdin_fd, FD_STDIN);
@@ -2985,6 +3066,7 @@ fn run_pipeline(
             stdout_fd,
             &pipes,
             pids.first().copied(),
+            background,
             env,
         );
         if pid < 0 {
@@ -2999,8 +3081,13 @@ fn run_pipeline(
         sys::close(fds[1]);
     }
 
-    let Some(group) = pids.first().copied() else {
+    let Some(first) = pids.first().copied() else {
         return 0;
+    };
+    let group = if has_job_control() {
+        first
+    } else {
+        sys::getpgrp()
     };
     let job = Job {
         id: *next_job_id,
@@ -3767,9 +3854,6 @@ fn run_login_profiles(
 }
 
 fn main(args: &[&[u8]], inherited_env: &[Vec<u8>]) -> i32 {
-    let _ = sys::setpgid(0, 0);
-    let shell_pgrp = sys::getpgrp();
-    set_tty_foreground(shell_pgrp);
     let mut jobs: Vec<Job> = Vec::new();
     let mut next_job_id = 1usize;
     let mut history: Vec<Vec<u8>> = Vec::new();
@@ -3825,6 +3909,7 @@ fn main(args: &[&[u8]], inherited_env: &[Vec<u8>]) -> i32 {
         }
         return last_status;
     }
+    start_job_control();
     loop {
         report_ended_jobs(&mut jobs);
         let prompt = env.get(b"PS1").unwrap_or(PS1).to_vec();

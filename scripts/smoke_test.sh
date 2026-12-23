@@ -467,7 +467,7 @@ set +e
   sleep 1
   printf 'sendkey ret\n'
   sleep 3
-  for check in fs_check perm_check; do
+  for check in fs_check perm_check tty_check; do
     send_text "$check"
     sleep 1
     printf 'sendkey ret\n'
@@ -919,6 +919,7 @@ grep -Eq "^fs_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^perm_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^proc_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^ipc_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
+grep -Eq "^tty_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -q "TTY canonical line ready: cc_ext2" "$SERIAL_LOG"
 grep -q "cc_ext2: ops ok" "$SERIAL_LOG"
 grep -q "cc_ext2: persist setup ok" "$SERIAL_LOG"
