@@ -521,16 +521,18 @@ extern "C" fn page_fault_dispatch(frame: &mut TrapFrame) {
     restore_interrupts(frame);
     // The kernel touches memory of programs only in one place.
     let is_copy = uaccess::is_copy(frame.rip);
-    if (frame.is_user() || is_copy)
-        && crate::process::handle_page_fault(fault_addr as usize, frame.error_code)
-    {
-        return;
+    let mut signal = Signal::Segv;
+    if frame.is_user() || is_copy {
+        match crate::process::handle_page_fault(fault_addr as usize, frame.error_code) {
+            Ok(()) => return,
+            Err(reason) => signal = reason.signal(),
+        }
     }
     if is_copy {
         frame.rip = uaccess::after_fault();
         return;
     }
-    raise_or_panic(frame, "page fault", Signal::Segv, fault_addr);
+    raise_or_panic(frame, "page fault", signal, fault_addr);
 }
 
 /// Lets others run and handles signals, until there is no reason left to stay in the

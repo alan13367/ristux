@@ -206,10 +206,17 @@ fn file_text(name: &str) -> String {
     match name {
         "meminfo" => {
             let stats = crate::memory::stats();
+            let kib = |pages: usize| pages * 4;
+            // Files in memory make room when somebody needs it.
+            let available = stats.frames.free_frames + stats.cache.pages - stats.cache.dirty;
             format!(
-                "MemTotal: {} kB\nMemFree: {} kB\nHeapUsed: {} bytes\nHeapFree: {} bytes\n",
-                stats.frames.total_frames * 4,
-                stats.frames.free_frames * 4,
+                "MemTotal: {} kB\nMemFree: {} kB\nMemAvailable: {} kB\nCached: {} kB\n\
+                 Dirty: {} kB\nHeapUsed: {} bytes\nHeapFree: {} bytes\n",
+                kib(stats.frames.total_frames),
+                kib(stats.frames.free_frames),
+                kib(available),
+                kib(stats.cache.pages),
+                kib(stats.cache.dirty),
                 stats.heap.used_bytes,
                 stats.heap.free_bytes
             )

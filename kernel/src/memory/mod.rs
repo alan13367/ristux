@@ -1,6 +1,8 @@
 pub mod address_space;
 pub mod frame_allocator;
 pub mod heap;
+pub mod page;
+pub mod page_cache;
 pub mod paging;
 pub mod refcount;
 pub mod uaccess;
@@ -11,6 +13,7 @@ use crate::multiboot::BootInfo;
 pub struct MemoryStats {
     pub frames: frame_allocator::Stats,
     pub heap: heap::HeapStats,
+    pub cache: page_cache::Stats,
 }
 
 pub fn init(boot_info: &BootInfo) {
@@ -23,6 +26,7 @@ pub fn init(boot_info: &BootInfo) {
     refcount::self_test();
     heap::self_test();
     crate::sync::spinlock::self_test();
+    page_cache::self_test();
     address_space::self_test();
 }
 
@@ -30,5 +34,6 @@ pub fn stats() -> MemoryStats {
     MemoryStats {
         frames: frame_allocator::stats(),
         heap: heap::stats(),
+        cache: page_cache::stats(),
     }
 }

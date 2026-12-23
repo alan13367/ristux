@@ -145,6 +145,8 @@ pub enum VfsError {
     NotTerminal,
     /// The process has to stop, because its terminal is in use by another group.
     Background,
+    /// The file is a program that runs, or somebody writes to it.
+    TextBusy,
     Io,
 }
 
@@ -178,6 +180,7 @@ impl fmt::Display for VfsError {
             Self::Busy => "in use",
             Self::Deadlock => "would wait forever",
             Self::NoDevice => "no such device",
+            Self::TextBusy => "program is in use",
             Self::Io => "input/output error",
         })
     }

@@ -74,6 +74,8 @@ pub struct Ext2Fs {
     /// How often each file or directory is open. One that is deleted while open
     /// keeps its contents until it is closed.
     open: BTreeMap<u32, usize>,
+    /// Files that are gone, for `Vfs` to forget them, too.
+    pub deleted: Vec<Ino>,
 }
 
 #[derive(Clone, Copy)]
@@ -268,6 +270,7 @@ impl Ext2Fs {
             groups: Vec::new(),
             changed_groups: None,
             open: BTreeMap::new(),
+            deleted: Vec::new(),
         };
         fs.read_groups()?;
         if !fs.read_inode(ROOT as u32)?.is_dir() {
@@ -1360,6 +1363,7 @@ impl Ext2Fs {
     }
 
     fn destroy(&mut self, ino: u32, mut inode: Inode) -> FsResult<()> {
+        self.deleted.push(ino.into());
         let blocks = self.cut(&mut inode, 0);
         // Checking tools take an inode with links for a lost file.
         self.clear_inode(ino)?;

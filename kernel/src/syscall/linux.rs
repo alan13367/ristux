@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 
 use crate::{
     arch::x86_64::idt::TrapFrame,
-    fs::{self, DeviceKind, File, VfsError},
+    fs::{self, DeviceKind, File, NodeKind, VfsError},
     memory::{
         address_space::{USER_END, UserProtection},
         frame_allocator::FRAME_SIZE,
@@ -248,6 +248,7 @@ const ENXIO: i64 = -6;
 const EDEADLK: i64 = -35;
 const EOVERFLOW: i64 = -75;
 const EBUSY: i64 = -16;
+const ETXTBSY: i64 = -26;
 const EXDEV: i64 = -18;
 const ENODEV: i64 = -19;
 const EFBIG: i64 = -27;
@@ -1197,34 +1198,6 @@ fn linux_mmap(
         return Err(ENOMEM);
     }
 
-    let anonymous = flags & MAP_ANONYMOUS != 0;
-    let file_mapping = if anonymous {
-        None
-    } else {
-        if fd < 0 || offset < 0 || offset as usize % FRAME_SIZE != 0 {
-            return Err(EINVAL);
-        }
-        let file_offset = offset as usize;
-        validate_mmap_file_range(file_offset, length)?;
-        let file = files::file(fd as usize)?;
-        let rights = file.rights();
-        if !rights.read {
-            return Err(EACCES);
-        }
-        if shared && prot & PROT_WRITE != 0 && !rights.write {
-            return Err(EACCES);
-        }
-        // Fails now, before anything is mapped, if this is not a file.
-        file.read_at(file_offset as u64, &mut [0])
-            .map_err(files::errno)?;
-        Some((file, file_offset))
-    };
-
-    let initial_protection = if file_mapping.is_some() {
-        UserProtection::ReadWrite
-    } else {
-        protection
-    };
     let place = if mmap_has_fixed(flags) {
         if addr == 0 || addr % FRAME_SIZE != 0 {
             return Err(EINVAL);
@@ -1233,27 +1206,36 @@ fn linux_mmap(
     } else {
         Place::Near(addr)
     };
-    let mapped = process::mmap(place, length, initial_protection, shared).map_err(map_mmap_error)?;
-    if let Some((file, file_offset)) = file_mapping {
-        if let Err(err) = copy_file_to_mapping(&file, mapped, length, file_offset) {
-            let _ = process::munmap(mapped, length);
-            return Err(err);
+    let file = if flags & MAP_ANONYMOUS != 0 {
+        None
+    } else {
+        let offset = usize::try_from(offset).map_err(|_| EINVAL)?;
+        let is_valid = offset % FRAME_SIZE == 0
+            && offset
+                .checked_add(length)
+                .is_some_and(|end| end <= isize::MAX as usize);
+        if fd < 0 || !is_valid {
+            return Err(EINVAL);
         }
-        if shared {
-            let writable = prot & PROT_WRITE != 0;
-            if let Err(err) = process::map_shared(mapped, length, file, file_offset, writable) {
-                let _ = process::munmap(mapped, length);
-                return Err(map_mmap_error(err));
-            }
+        let file = files::file(fd as usize)?;
+        let rights = file.rights();
+        if !rights.read || shared && protection.allows_write() && !rights.write {
+            return Err(EACCES);
         }
-    }
-    if initial_protection != protection {
-        if let Err(err) = process::mprotect(mapped, length, protection) {
-            let _ = process::munmap(mapped, length);
-            return Err(map_mmap_error(err));
+        match file.stat().map_err(files::errno)?.info.kind {
+            // This is the same as no file.
+            NodeKind::Device(DeviceKind::Zero) => None,
+            NodeKind::File => match fs::map_file(&file) {
+                Ok(file) => Some((file, offset)),
+                Err(VfsError::NoDevice) => return Err(ENODEV),
+                Err(err) => return Err(files::errno(err)),
+            },
+            _ => return Err(ENODEV),
         }
-    }
-    Ok(mapped as u64)
+    };
+    process::mmap(place, length, protection, shared, file)
+        .map(|addr| addr as u64)
+        .map_err(map_mmap_error)
 }
 
 fn linux_mprotect(addr: usize, len: usize, prot: i32) -> Result<u64, i64> {
@@ -1302,8 +1284,7 @@ fn linux_madvise(addr: usize, len: usize, advice: i32) -> Result<u64, i64> {
     if addr >= USER_ADDRESS_TOP || end > USER_ADDRESS_TOP {
         return Err(ENOMEM);
     }
-    // Ristux has no page-cache or swapping policy for user mappings yet.
-    // Valid advice is accepted as a no-op so hosted runtimes can probe it.
+    // The advice would only make things faster, so it is fine to ignore it.
     Ok(0)
 }
 
@@ -1349,33 +1330,6 @@ fn page_aligned_len(len: usize) -> Result<usize, i64> {
     len.checked_add(FRAME_SIZE - 1)
         .map(|value| value & !(FRAME_SIZE - 1))
         .ok_or(ENOMEM)
-}
-
-fn validate_mmap_file_range(offset: usize, len: usize) -> Result<(), i64> {
-    let end = offset.checked_add(len).ok_or(EINVAL)?;
-    if end > isize::MAX as usize {
-        return Err(EINVAL);
-    }
-    Ok(())
-}
-
-fn copy_file_to_mapping(file: &File, mapped: usize, len: usize, offset: usize) -> Result<(), i64> {
-    const CHUNK: usize = 256 * 1024;
-    let mut buffer = uaccess::zeroed(len.min(CHUNK))?;
-    let mut copied = 0;
-    while copied < len {
-        let wanted = (len - copied).min(CHUNK);
-        match file.read_at((offset + copied) as u64, &mut buffer[..wanted]) {
-            // The rest of the last page stays zero.
-            Ok(0) => break,
-            Ok(count) => {
-                uaccess::write_bytes(mapped + copied, &buffer[..count])?;
-                copied += count;
-            }
-            Err(err) => return Err(files::errno(err)),
-        }
-    }
-    Ok(())
 }
 
 fn linux_time(tloc: usize) -> Result<u64, i64> {

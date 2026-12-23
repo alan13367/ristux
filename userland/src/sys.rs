@@ -17,6 +17,7 @@ pub const NR_LSEEK: usize = 8;
 pub const NR_MMAP: usize = 9;
 pub const NR_MPROTECT: usize = 10;
 pub const NR_MUNMAP: usize = 11;
+pub const NR_MSYNC: usize = 26;
 pub const NR_BRK: usize = 12;
 pub const NR_RT_SIGACTION: usize = 13;
 pub const NR_RT_SIGPROCMASK: usize = 14;
@@ -727,6 +728,11 @@ pub fn posix_fadvise(fd: i32, offset: i64, len: usize, advice: i32) -> isize {
             advice as usize,
         )
     }
+}
+
+#[inline]
+pub fn msync(addr: usize, len: usize, flags: i32) -> isize {
+    unsafe { syscall3(NR_MSYNC, addr, len, flags as usize) }
 }
 
 #[inline]

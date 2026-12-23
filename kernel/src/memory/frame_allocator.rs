@@ -1,3 +1,4 @@
+use super::page_cache;
 use crate::{multiboot::BootInfo, sync::spinlock::SpinLock};
 
 pub const FRAME_SIZE: usize = 4096;
@@ -207,8 +208,16 @@ pub fn init(boot_info: &BootInfo) {
     );
 }
 
+/// Allocates a frame. If none is left, files in memory that nobody uses make room.
 pub fn allocate_frame() -> Option<Frame> {
-    let frame = FRAME_ALLOCATOR.lock().allocate();
+    const RECLAIMED: usize = 64;
+
+    let allocate = || FRAME_ALLOCATOR.lock().allocate();
+    let mut frame = allocate();
+    // Another CPU can take what was freed.
+    while frame.is_none() && page_cache::reclaim(RECLAIMED) > 0 {
+        frame = allocate();
+    }
     if let Some(ref f) = frame {
         super::refcount::set(f.start, 1);
     }

@@ -1,19 +1,21 @@
 //! Turns the file of a program into memory that is ready to run.
 
-use alloc::{string::String, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
+use core::ops::Range;
 
+use super::{Memory, Unusable};
 use crate::{
-    fs::{self, At, VfsError},
+    fs::{self, At, MappedFile, VfsError},
     memory::{
         address_space::{
-            AddressSpace, USER_HEAP_START, USER_STACK_BOTTOM, USER_STACK_TOP, UserAccess,
+            AddressSpace, Backing, USER_HEAP_START, USER_STACK_BOTTOM, USER_STACK_TOP, UserAccess,
             UserProtection,
         },
         frame_allocator::FRAME_SIZE,
         paging::{self, PagingError},
     },
     security::{self, Credentials},
-    userspace::elf,
+    userspace::elf::{self, InvalidElf, Segment},
 };
 
 /// Most memory that the arguments and the environment of a program can take, as
@@ -59,27 +61,31 @@ pub enum ExecError {
     OutOfMemory,
 }
 
-impl From<PagingError> for ExecError {
-    fn from(err: PagingError) -> Self {
+impl From<Unusable> for ExecError {
+    fn from(err: Unusable) -> Self {
         match err {
-            PagingError::OutOfFrames
-            | PagingError::RefcountOverflow
-            | PagingError::RefcountUnavailable => Self::OutOfMemory,
-            PagingError::AlreadyMapped | PagingError::NotMapped | PagingError::HugePage => {
-                Self::InvalidImage
-            }
+            Unusable::OutOfMemory => Self::OutOfMemory,
+            Unusable::Forbidden => Self::InvalidImage,
+            Unusable::NoContents => Self::File(VfsError::Io),
         }
     }
 }
 
-impl From<elf::ElfError> for ExecError {
-    fn from(err: elf::ElfError) -> Self {
-        match err {
-            elf::ElfError::TooSmall | elf::ElfError::BadMagic | elf::ElfError::OutOfBounds => {
-                Self::InvalidImage
-            }
-            elf::ElfError::Unsupported => Self::InvalidImage,
-        }
+impl From<PagingError> for ExecError {
+    fn from(err: PagingError) -> Self {
+        Unusable::from(err).into()
+    }
+}
+
+impl From<InvalidElf> for ExecError {
+    fn from(_: InvalidElf) -> Self {
+        Self::InvalidImage
+    }
+}
+
+impl From<VfsError> for ExecError {
+    fn from(err: VfsError) -> Self {
+        Self::File(err)
     }
 }
 
@@ -103,7 +109,7 @@ struct StackSetup {
 /// A program that is ready to run.
 pub struct Image {
     pub name: String,
-    pub address_space: AddressSpace,
+    pub memory: Arc<Memory>,
     pub start: Start,
     pub credentials: Credentials,
 }
@@ -118,14 +124,16 @@ pub fn load(
     // Scripts name the program that runs them, which can be a script again.
     let mut path = String::from(program.path);
     let mut depth = 0;
-    let (file, data) = loop {
+    let mut start = [0; SCRIPT_LINE_MAX];
+    let (metadata, file) = loop {
         let at = At {
             path: &path,
             ..program
         };
-        let (file, data) = fs::load_program(at, credentials).map_err(ExecError::File)?;
-        let Some((interpreter, script_args)) = parse_shebang(&path, &data, &args)? else {
-            break (file, data);
+        let (metadata, file) = fs::open_program(at, credentials)?;
+        let len = file.read_at(0, &mut start)?;
+        let Some((interpreter, script_args)) = parse_shebang(&path, &start[..len], &args)? else {
+            break (metadata, file);
         };
         depth += 1;
         if depth > MAX_SHEBANG_DEPTH {
@@ -134,57 +142,49 @@ pub fn load(
         path = interpreter;
         args = script_args;
     };
-    if !data.starts_with(b"\x7fELF") {
-        return Err(ExecError::InvalidImage);
+    if metadata.mode.0 & security::SETUID != 0 {
+        credentials.euid = metadata.owner;
     }
-    if file.mode.0 & security::SETUID != 0 {
-        credentials.euid = file.owner;
-    }
-    if file.mode.0 & security::SETGID != 0 {
-        credentials.egid = file.group;
+    if metadata.mode.0 & security::SETGID != 0 {
+        credentials.egid = metadata.group;
     }
     credentials.suid = credentials.euid;
     credentials.sgid = credentials.egid;
 
-    let mut address_space = AddressSpace::new().map_err(|_| ExecError::OutOfMemory)?;
-    match fill(&mut address_space, &data, &args, env) {
-        Ok(start) => Ok(Image {
-            name: path,
-            address_space,
-            start,
-            credentials,
-        }),
-        Err(err) => {
-            address_space.destroy();
-            Err(err)
-        }
-    }
+    let memory = Memory::new(AddressSpace::new().map_err(|_| ExecError::OutOfMemory)?);
+    let start = fill(&memory, &file, &args, env)?;
+    Ok(Image {
+        name: path,
+        memory,
+        start,
+        credentials,
+    })
 }
 
 fn fill(
-    address_space: &mut AddressSpace,
-    data: &[u8],
+    memory: &Memory,
+    file: &Arc<MappedFile>,
     args: &[String],
     env: &[String],
 ) -> Result<Start, ExecError> {
-    let mut result = Ok(());
-    let mut segments = 0;
-    let entry = elf::for_each_load_segment(data, |segment| {
-        if result.is_ok() {
-            result = map_elf_segment(address_space, segment);
-            segments += 1;
-        }
-    })?;
-    result?;
-    if segments == 0 {
-        return Err(ExecError::InvalidImage);
+    let mut header = [0; elf::HEADER_LEN];
+    read_exactly(file, 0, &mut header)?;
+    let header = elf::Header::parse(&header)?;
+    let mut table = Vec::new();
+    table
+        .try_reserve_exact(header.table_len)
+        .map_err(|_| ExecError::OutOfMemory)?;
+    table.resize(header.table_len, 0);
+    read_exactly(file, header.table_offset, &mut table)?;
+    for segment in header.segments(&table) {
+        map_segment(memory, file, &segment?)?;
     }
-    map_syscall_trampoline(address_space)?;
-    let entry_address = usize::try_from(entry).map_err(|_| ExecError::InvalidImage)?;
-    address_space.prepare(entry_address, 1, UserAccess::Execute)?;
-    let stack = set_up_stack(address_space, args, env)?;
+    map_syscall_trampoline(memory)?;
+    // Without any segment, there is nothing at this address either.
+    memory.prepare(header.entry, 1, UserAccess::Execute)?;
+    let stack = set_up_stack(memory, args, env)?;
     Ok(Start {
-        entry,
+        entry: header.entry as u64,
         stack_top: stack.stack_top,
         argc: stack.argc,
         argv_ptr: stack.argv_ptr,
@@ -192,7 +192,18 @@ fn fill(
     })
 }
 
+/// A file that ends too early is no program.
+fn read_exactly(file: &MappedFile, offset: u64, output: &mut [u8]) -> Result<(), ExecError> {
+    if file.read_at(offset, output)? == output.len() {
+        Ok(())
+    } else {
+        Err(ExecError::InvalidImage)
+    }
+}
+
 const MAX_SHEBANG_DEPTH: usize = 4;
+/// The first line of a script counts up to here, as on Linux.
+const SCRIPT_LINE_MAX: usize = 256;
 
 fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
     while bytes
@@ -276,17 +287,16 @@ fn parse_shebang(
     Ok(Some((try_exec_string(interpreter)?, script_args)))
 }
 
-fn set_up_stack(
-    address_space: &mut AddressSpace,
-    args: &[String],
-    env: &[String],
-) -> Result<StackSetup, ExecError> {
+fn set_up_stack(memory: &Memory, args: &[String], env: &[String]) -> Result<StackSetup, ExecError> {
     let texts = args.iter().chain(env);
     let bytes: usize = texts.map(|text| text.len() + 1 + size_of::<usize>()).sum();
     if bytes > MAX_ARGUMENT_BYTES {
         return Err(ExecError::TooManyArguments);
     }
-    address_space.map_new(USER_STACK_BOTTOM..USER_STACK_TOP, UserProtection::ReadWrite)?;
+    memory.change(|space| {
+        let range = USER_STACK_BOTTOM..USER_STACK_TOP;
+        space.map_new(range, UserProtection::ReadWrite, Backing::Private)
+    })?;
 
     let mut sp = USER_STACK_TOP;
     let mut push_all = |texts: &[String]| {
@@ -295,15 +305,15 @@ fn set_up_stack(
             .try_reserve_exact(texts.len())
             .map_err(|_| ExecError::OutOfMemory)?;
         for text in texts {
-            pointers.push(push_stack_string(address_space, &mut sp, text)?);
+            pointers.push(push_stack_string(memory, &mut sp, text)?);
         }
         Ok::<_, ExecError>(pointers)
     };
     let arg_ptrs = push_all(args)?;
     let env_ptrs = push_all(env)?;
     sp &= !0xf;
-    let envp_ptr = push_stack_pointers(address_space, &mut sp, &env_ptrs)?;
-    let argv_ptr = push_stack_pointers(address_space, &mut sp, &arg_ptrs)?;
+    let envp_ptr = push_stack_pointers(memory, &mut sp, &env_ptrs)?;
+    let argv_ptr = push_stack_pointers(memory, &mut sp, &arg_ptrs)?;
 
     sp = (sp & !0xf).checked_sub(8).ok_or(ExecError::OutOfMemory)?;
     Ok(StackSetup {
@@ -316,7 +326,7 @@ fn set_up_stack(
 
 /// Puts a list that ends with a null pointer on the stack.
 fn push_stack_pointers(
-    address_space: &mut AddressSpace,
+    memory: &Memory,
     sp: &mut usize,
     pointers: &[usize],
 ) -> Result<usize, ExecError> {
@@ -328,25 +338,21 @@ fn push_stack_pointers(
     for pointer in pointers.iter().chain(&[0]) {
         list.extend_from_slice(&pointer.to_le_bytes());
     }
-    address_space.write(*sp, &list)?;
+    memory.write(*sp, &list)?;
     Ok(*sp)
 }
 
-fn push_stack_string(
-    address_space: &mut AddressSpace,
-    sp: &mut usize,
-    text: &str,
-) -> Result<usize, ExecError> {
+fn push_stack_string(memory: &Memory, sp: &mut usize, text: &str) -> Result<usize, ExecError> {
     let bytes = text.as_bytes();
     *sp = sp
         .checked_sub(bytes.len().checked_add(1).ok_or(ExecError::OutOfMemory)?)
         .ok_or(ExecError::OutOfMemory)?;
     // The byte after it is already zero, because the stack is new.
-    address_space.write(*sp, bytes)?;
+    memory.write(*sp, bytes)?;
     Ok(*sp)
 }
 
-fn map_syscall_trampoline(address_space: &mut AddressSpace) -> Result<(), ExecError> {
+fn map_syscall_trampoline(memory: &Memory) -> Result<(), ExecError> {
     let mut code = [0xcc; SYSCALL_TRAMPOLINE_STUBS.len() * SYSCALL_TRAMPOLINE_STRIDE];
     for (place, stub) in code
         .chunks_exact_mut(SYSCALL_TRAMPOLINE_STRIDE)
@@ -354,47 +360,89 @@ fn map_syscall_trampoline(address_space: &mut AddressSpace) -> Result<(), ExecEr
     {
         place[..stub.len()].copy_from_slice(stub);
     }
-    let range = SYSCALL_TRAMPOLINE_BASE..SYSCALL_TRAMPOLINE_BASE + FRAME_SIZE;
-    address_space.map_new(range, UserProtection::ReadWrite)?;
-    address_space.write(SYSCALL_TRAMPOLINE_BASE, &code)?;
-    address_space.protect(
-        SYSCALL_TRAMPOLINE_BASE,
-        FRAME_SIZE,
-        UserProtection::ReadExecute,
-    )?;
+    let start = SYSCALL_TRAMPOLINE_BASE;
+    memory.change(|space| {
+        let range = start..start + FRAME_SIZE;
+        space.map_new(range, UserProtection::ReadWrite, Backing::Private)
+    })?;
+    memory.write(start, &code)?;
+    memory.change(|space| space.protect(start, FRAME_SIZE, UserProtection::ReadExecute))?;
     Ok(())
 }
 
-fn map_elf_segment(
-    address_space: &mut AddressSpace,
-    segment: elf::SegmentView<'_>,
+/// Puts a segment into memory. Its pages come from the file when they are first used.
+fn map_segment(
+    memory: &Memory,
+    file: &Arc<MappedFile>,
+    segment: &Segment,
 ) -> Result<(), ExecError> {
-    const PF_X: u32 = 0x1;
-    const PF_W: u32 = 0x2;
-
-    if segment.mem_size == 0 {
+    if segment.mem_len == 0 {
         return Ok(());
     }
-    let end = segment
-        .vaddr
-        .checked_add(segment.mem_size)
-        .and_then(|end| paging::checked_align_up(end, FRAME_SIZE))
-        .filter(|end| *end <= USER_HEAP_START)
-        .ok_or(ExecError::InvalidImage)?;
-    if segment.file_bytes.len() > segment.mem_size {
-        return Err(ExecError::InvalidImage);
-    }
-    let protection = match (segment.flags & PF_W != 0, segment.flags & PF_X != 0) {
+    let protection = match (segment.is_writable, segment.is_executable) {
         (true, true) => return Err(ExecError::InvalidImage),
         (true, false) => UserProtection::ReadWrite,
         (false, true) => UserProtection::ReadExecute,
         (false, false) => UserProtection::ReadOnly,
     };
-    let start = paging::align_down(segment.vaddr, FRAME_SIZE);
-    address_space.map_new(start..end, UserProtection::ReadWrite)?;
-    address_space.write(segment.vaddr, segment.file_bytes)?;
-    if protection != UserProtection::ReadWrite {
-        address_space.protect(start, end - start, protection)?;
+    let start = paging::align_down(segment.addr, FRAME_SIZE);
+    let skip = segment.addr - start;
+    let file_end = segment.addr + segment.file_len;
+    let zeros_start = paging::align_up(file_end, FRAME_SIZE);
+    let end = paging::checked_align_up(segment.addr + segment.mem_len, FRAME_SIZE)
+        .filter(|end| *end <= USER_HEAP_START)
+        .ok_or(ExecError::InvalidImage)?;
+    // Only whole pages of the file can be mapped, and what follows in the last one must be
+    // overwritten with zeros.
+    let has_zeros = segment.mem_len > segment.file_len;
+    if segment.file_offset % FRAME_SIZE != skip || has_zeros && !segment.is_writable {
+        return copy_segment(memory, file, segment, start..end, protection);
     }
+    memory.change(|space| {
+        if segment.file_len > 0 {
+            let backing = Backing::File {
+                file: Arc::clone(file),
+                offset: segment.file_offset - skip,
+                is_shared: false,
+            };
+            space.map_new(start..zeros_start, protection, backing)?;
+        }
+        let zeros_start = if segment.file_len > 0 {
+            zeros_start
+        } else {
+            start
+        };
+        if zeros_start < end {
+            space.map_new(zeros_start..end, protection, Backing::Private)?;
+        }
+        Ok::<_, PagingError>(())
+    })?;
+    if has_zeros && segment.file_len > 0 && file_end < zeros_start {
+        memory.write(file_end, &[0; FRAME_SIZE][..zeros_start - file_end])?;
+    }
+    Ok(())
+}
+
+/// Loads a segment whose place in the file does not fit to its address.
+fn copy_segment(
+    memory: &Memory,
+    file: &MappedFile,
+    segment: &Segment,
+    range: Range<usize>,
+    protection: UserProtection,
+) -> Result<(), ExecError> {
+    memory.change(|space| {
+        space.map_new(range.clone(), UserProtection::ReadWrite, Backing::Private)
+    })?;
+    let mut buffer = [0; 512];
+    let mut done = 0;
+    while done < segment.file_len {
+        let count = buffer.len().min(segment.file_len - done);
+        let offset = (segment.file_offset + done) as u64;
+        read_exactly(file, offset, &mut buffer[..count])?;
+        memory.write(segment.addr + done, &buffer[..count])?;
+        done += count;
+    }
+    memory.change(|space| space.protect(range.start, range.len(), protection))?;
     Ok(())
 }

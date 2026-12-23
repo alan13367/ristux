@@ -10,6 +10,8 @@ const PATIENCE: i32 = 20_000;
 /// Counts what is right and what is not.
 pub struct Checks {
     program: &'static str,
+    /// Where the files are that are checked now, for the names of the checks.
+    pub place: &'static str,
     /// Where the watcher of the program learns which check has ended.
     progress: i32,
     is_verbose: bool,
@@ -21,6 +23,7 @@ impl Checks {
     pub fn new(program: &'static str, is_verbose: bool) -> Self {
         Self {
             program,
+            place: "",
             progress: watch(program),
             is_verbose,
             passed: 0,
@@ -42,6 +45,10 @@ impl Checks {
     }
 
     pub fn that(&mut self, name: &str, ok: bool) {
+        let name = match self.place {
+            "" => String::from(name),
+            place => format!("{place}: {name}"),
+        };
         let _ = sys::write(self.progress, format!("{name}\n").as_bytes());
         if ok {
             self.passed += 1;
@@ -188,4 +195,22 @@ fn watch_until_end(program: &str, output: i32, end: impl Fn()) {
             last.push_str(name);
         }
     }
+}
+
+/// Memory of the computer in KiB that programs could still get.
+pub fn free_memory() -> usize {
+    memory_info("MemAvailable:")
+}
+
+/// A number in KiB from `/proc/meminfo`.
+pub fn memory_info(name: &str) -> usize {
+    let fd = sys::open(c"/proc/meminfo".as_ptr().cast(), 0, 0) as i32;
+    let mut data = [0; 1024];
+    let len = sys::read(fd, &mut data).max(0) as usize;
+    let _ = sys::close(fd);
+    let text = core::str::from_utf8(&data[..len]).unwrap_or_default();
+    text.lines()
+        .find_map(|line| line.strip_prefix(name)?.split_whitespace().next())
+        .and_then(|number| number.parse().ok())
+        .unwrap_or(0)
 }

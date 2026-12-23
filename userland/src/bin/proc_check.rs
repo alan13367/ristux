@@ -17,7 +17,8 @@ use core::{
 };
 use ristux_userland::{
     checks::{
-        Checks, close, duration, exited, micros, millis, pipe, print, sleep, spawn, status_of, wait,
+        Checks, close, duration, exited, free_memory, micros, millis, pipe, print, sleep, spawn,
+        status_of, wait,
     },
     installer_support::cstr,
     sys,
@@ -1829,12 +1830,6 @@ fn check_stress(checks: &mut Checks) {
     }
 }
 
-fn free_memory() -> u64 {
-    let mut info = sys::SysInfo::default();
-    let _ = sys::sysinfo(&mut info);
-    u64::from_le_bytes(info.bytes[40..48].try_into().unwrap_or([0; 8]))
-}
-
 /// The same for a long time. New programs start every ten seconds, and what the system
 /// has lost since the first ones is shown.
 fn stress(seconds: u64) -> i32 {
@@ -1860,7 +1855,7 @@ fn stress(seconds: u64) -> i32 {
         print(&format!(
             "proc_check: {} s, {} KiB lost, {latest} ms late at most\n",
             (millis() - start) / 1000,
-            first as i64 / 1024 - free as i64 / 1024,
+            first as i64 - free as i64,
         ));
     }
     print("proc_check: stress passed\n");

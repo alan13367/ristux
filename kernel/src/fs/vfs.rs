@@ -10,11 +10,14 @@
 
 use alloc::{
     boxed::Box,
+    collections::BTreeMap,
     format,
     string::{String, ToString},
     sync::{Arc, Weak},
     vec::Vec,
 };
+
+mod contents;
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -34,6 +37,7 @@ use super::{
 use crate::{
     drivers,
     initrd::Initrd,
+    memory::page_cache,
     process::{self, Pid, TerminalUse},
     sched::{self, Event},
     security,
@@ -41,6 +45,8 @@ use crate::{
     sync::mutex::{Mutex, Rank},
     tty::{self, Discipline, ReadOutcome},
 };
+
+pub use contents::{MappedFile, map_file, open_program, write_changes};
 
 const MAX_SYMLINKS: usize = 40;
 const PATH_MAX: usize = 4096;
@@ -115,13 +121,15 @@ impl<'a> From<&'a str> for At<'a> {
 }
 
 /// A file or directory somewhere in the tree.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct NodeRef {
     mount: usize,
     ino: Ino,
 }
 
 struct Mount {
+    /// Tells it apart from all other mounts, also earlier ones. `add_mount` sets it.
+    id: u32,
     volume: Volume,
     /// The directory that this mount hides, except for the root.
     covers: Option<NodeRef>,
@@ -283,6 +291,11 @@ pub struct Vfs {
     fifos: Vec<(NodeRef, usize)>,
     ptys: Vec<Option<Pty>>,
     records: Records<NodeRef>,
+    /// The files that are mapped into the memory of programs.
+    uses: BTreeMap<NodeRef, contents::Uses>,
+    next_mount_id: u32,
+    /// What must be dropped after the lock is free again.
+    unused: Vec<Arc<process::Memory>>,
 }
 
 /// Calls a method of the filesystem, or returns `$proc` for `/proc`.
@@ -387,6 +400,11 @@ impl Volume {
         volume!(self, fs => fs.stats(), procfs::stats())
     }
 
+    /// The files that were deleted since the last call.
+    fn take_deleted(&mut self) -> Vec<Ino> {
+        volume!(self, fs => core::mem::take(&mut fs.deleted), Vec::new())
+    }
+
     fn sync(&mut self, clean: bool) -> FsResult<()> {
         match self {
             Self::Ext2(fs) => fs.sync(clean),
@@ -404,6 +422,9 @@ impl Vfs {
             pipes: Vec::new(),
             fifos: Vec::new(),
             records: Records::new(),
+            uses: BTreeMap::new(),
+            next_mount_id: 0,
+            unused: Vec::new(),
             ptys: Vec::new(),
         };
         vfs.root = vfs.add_mount(memory_mount("rootfs", 0o755));
@@ -435,7 +456,9 @@ impl Vfs {
         self.volume(node)?.info(node.ino)
     }
 
-    fn add_mount(&mut self, mount: Mount) -> NodeRef {
+    fn add_mount(&mut self, mut mount: Mount) -> NodeRef {
+        mount.id = self.next_mount_id;
+        self.next_mount_id += 1;
         let ino = mount.volume.root();
         let index = put(&mut self.mounts, mount);
         NodeRef { mount: index, ino }
@@ -485,7 +508,7 @@ impl Vfs {
             }
         }
         if old != self.root && self.volume(old).is_ok_and(|volume| !volume.is_in_use()) {
-            self.mounts[old.mount] = None;
+            self.remove_mount(old.mount);
         }
     }
 
@@ -525,13 +548,20 @@ impl Vfs {
         if node == self.root || contains_mount || self.volume(node)?.is_in_use() {
             return Err(VfsError::Busy);
         }
+        self.write_back_all(Some(node.mount))?;
         self.volume_mut(node)?.sync(true)?;
-        self.mounts[node.mount] = None;
+        self.remove_mount(node.mount);
         Ok(())
     }
 
+    fn remove_mount(&mut self, index: usize) {
+        if let Some(mount) = self.mounts[index].take() {
+            page_cache::remove_volume(mount.id);
+        }
+    }
+
     fn sync(&mut self, clean: bool) -> FsResult<()> {
-        let mut result = Ok(());
+        let mut result = self.write_back_all(None);
         for mount in self.mounts.iter_mut().flatten() {
             result = result.and(mount.volume.sync(clean));
         }
@@ -941,6 +971,9 @@ impl Vfs {
         {
             return Err(VfsError::PermissionDenied);
         }
+        if changes && self.is_running(node) {
+            return Err(VfsError::TextBusy);
+        }
         if info.kind == NodeKind::File && !is_new {
             // Nobody may change a program and keep the rights of its owner.
             let safe_mode = file.without_privileges();
@@ -948,7 +981,7 @@ impl Vfs {
                 self.volume_mut(node)?.set_mode(node.ino, safe_mode)?;
             }
             if options.truncate && info.size > 0 {
-                self.volume_mut(node)?.set_size(node.ino, 0)?;
+                self.set_file_size(node, 0)?;
             }
         }
         if info.kind == NodeKind::Fifo {
@@ -1227,6 +1260,9 @@ impl Vfs {
             if matches!(volume, Volume::Proc) && procfs::is_mounts(node.ino) {
                 return read_text(&self.mounts_text(), offset, output);
             }
+            if kind == NodeKind::File && !matches!(volume, Volume::Proc) {
+                return self.read_file(node, offset, output);
+            }
             return volume.read(node.ino, offset, output);
         };
         match device {
@@ -1300,7 +1336,7 @@ impl Vfs {
             Object::Node(_, NodeKind::Device(device)) => {
                 self.write_device(device, offset, input)?
             }
-            Object::Node(node, _) => self.volume_mut(node)?.write(node.ino, offset, input)?,
+            Object::Node(node, _) => self.write_file(node, offset, input)?,
             _ if at.is_some() => return Err(VfsError::NotSeekable),
             Object::Pipe(pipe) => self.pipe_mut(pipe)?.write(input)?,
             Object::PtyMaster(pty) => self.pty_mut(pty)?.write_master(input)?,
@@ -1379,9 +1415,7 @@ impl Vfs {
     fn truncate(&mut self, handle: &File, size: u64) -> FsResult<()> {
         let file = self.file(handle)?;
         match file.object {
-            Object::Node(node, NodeKind::File) if file.write => {
-                self.volume_mut(node)?.set_size(node.ino, size)
-            }
+            Object::Node(node, NodeKind::File) if file.write => self.set_file_size(node, size),
             _ => Err(VfsError::Invalid),
         }
     }
@@ -1394,12 +1428,8 @@ impl Vfs {
             return Err(VfsError::BadFd);
         }
         match file.object {
-            Object::Node(node, NodeKind::File) if is_hole => {
-                self.volume_mut(node)?.punch(node.ino, start, end)
-            }
-            Object::Node(node, NodeKind::File) => {
-                self.volume_mut(node)?.allocate(node.ino, start, end)
-            }
+            Object::Node(node, NodeKind::File) if is_hole => self.punch_file(node, start, end),
+            Object::Node(node, NodeKind::File) => self.allocate_file(node, start, end),
             Object::Node(_, NodeKind::Directory) => Err(VfsError::IsDirectory),
             Object::Node(..) => Err(VfsError::NoDevice),
             _ => Err(VfsError::NotSeekable),
@@ -1773,6 +1803,7 @@ fn memory_mount(source: &str, mode: u16) -> Mount {
     let heap = crate::memory::stats().heap;
     let limit = (heap.used_bytes + heap.free_bytes) / MEMORY_SHARE;
     Mount {
+        id: 0,
         volume: Volume::Memory(MemFs::new(root, limit)),
         covers: None,
         path: String::from("/"),
@@ -1791,7 +1822,12 @@ fn memory_mount(source: &str, mode: u16) -> Mount {
 fn with_vfs<T>(f: impl FnOnce(&mut Vfs) -> T) -> T {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().expect("VFS used before initialization");
-    f(vfs)
+    let result = f(vfs);
+    vfs.forget_deleted();
+    let unused = core::mem::take(&mut vfs.unused);
+    drop(guard);
+    drop(unused);
+    result
 }
 
 pub fn init(initrd: &Initrd) {
@@ -1812,6 +1848,7 @@ fn set_up(vfs: &mut Vfs, initrd: &Initrd) -> FsResult<()> {
     vfs.mount("/dev".into(), memory_mount("devtmpfs", 0o755))?;
     vfs.mount("/tmp".into(), memory_mount("tmpfs", 0o1777))?;
     let proc = Mount {
+        id: 0,
         volume: Volume::Proc,
         covers: None,
         path: String::new(),
@@ -1890,6 +1927,7 @@ fn ext2_mount(vfs: &Vfs, source: &str) -> FsResult<Mount> {
     vfs.check_device_unused(device)?;
     let fs = Ext2Fs::mount(device.start_sector, device.sector_count)?;
     Ok(Mount {
+        id: 0,
         volume: Volume::Ext2(Box::new(fs)),
         covers: None,
         path: String::from("/"),
@@ -2055,6 +2093,7 @@ impl File {
             if matches!(vfs.info(node)?.kind, NodeKind::Device(DeviceKind::Block(_))) {
                 return flush_disk();
             }
+            vfs.write_back(node, 0..u64::MAX)?;
             vfs.volume_mut(node)?.sync(false)
         })
     }
@@ -2230,7 +2269,7 @@ impl File {
     /// How many bytes a program can read from this end of a terminal without waiting.
     pub fn readable_bytes(&self) -> FsResult<usize> {
         let waiting = with_vfs(|vfs| match vfs.file(self)?.object {
-            Object::PtyMaster(pty) => Ok(Some(vfs.pty(pty)?.output_len())),
+            Object::PtyMaster(pty) => Ok::<_, VfsError>(Some(vfs.pty(pty)?.output_len())),
             _ => Ok(None),
         })?;
         waiting.map_or_else(|| self.with_terminal(|terminal| terminal.available()), Ok)
@@ -2362,18 +2401,6 @@ fn is_program(info: &NodeInfo) -> bool {
     info.kind == NodeKind::File && info.metadata.mode.0 & 0o111 != 0
 }
 
-/// Reads a program that the user may run.
-pub fn load_program(at: At, user: Credentials) -> FsResult<(FileMetadata, Vec<u8>)> {
-    with_vfs(|vfs| {
-        let node = vfs.find(at, true, user)?;
-        let info = vfs.info(node)?;
-        if !is_program(&info) || !info.metadata.can_access(user, Access::Execute) {
-            return Err(VfsError::PermissionDenied);
-        }
-        Ok((info.metadata, vfs.read_all(node, &info)?))
-    })
-}
-
 /// Reads a whole file for the kernel itself.
 pub fn read_file(path: &str) -> FsResult<Vec<u8>> {
     with_vfs(|vfs| {
@@ -2381,16 +2408,6 @@ pub fn read_file(path: &str) -> FsResult<Vec<u8>> {
         let info = vfs.info(node)?;
         vfs.read_all(node, &info)
     })
-}
-
-impl Vfs {
-    fn read_all(&self, node: NodeRef, info: &NodeInfo) -> FsResult<Vec<u8>> {
-        let size = usize::try_from(info.size).map_err(|_| VfsError::OutOfMemory)?;
-        let mut data = buffer(size)?;
-        let count = self.volume(node)?.read(node.ino, 0, &mut data)?;
-        data.truncate(count);
-        Ok(data)
-    }
 }
 
 pub fn create_directory(at: At, mode: u16, user: Credentials) -> FsResult<()> {

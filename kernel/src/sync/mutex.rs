@@ -22,9 +22,9 @@ pub enum Rank {
     Watch,
     /// Sending files to other programs.
     Passing,
+    /// Making room when memory is short.
+    Shortage,
     FileSystem,
-    /// Files that a program has mapped.
-    Mappings,
     AddressSpace,
     DiskCache,
     DiskDriver,

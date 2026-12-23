@@ -59,6 +59,7 @@ known problems are in `docs/roadmap.md`. The special strength is to be coding ag
 ## Gotchas
 
 - All paths go through `Vfs::walk`, which also checks the permissions on the way. Open files are `fs::File` values tied to an inode, or to a `Special` such as a socket or timer; never keep a path to refer to a file. Run `scripts/quick_fixture.sh permissions` and `scripts/quick_fixture.sh files` after changing any of this.
+- The contents of a file go through `fs/vfs/contents.rs`, which keeps the page cache, the volume, and all mappings in step. Never call `read`, `write`, or `set_size` of a volume from elsewhere. Unlocking comes first when something can close a file: `with_vfs` and `Memory::change` drop such things after the lock.
 - The kernel reads and writes the memory of programs only through `memory::uaccess`, and never while it holds a lock.
 - The file system lock may be taken before the process table lock, never after it. Do not use a path or drop a `File` while holding either.
 - Two kinds of locks: `sync::spinlock::SpinLock` for short work, with interrupts off, and `sync::mutex::Mutex`, which sleeps and has a `Rank`. Take mutexes in the order of their ranks, and never with a spin lock held or in an interrupt; the kernel panics then.

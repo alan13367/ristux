@@ -149,7 +149,7 @@ The current Linux-like syscall surface is:
 | 8 | `lseek` | `SEEK_SET`, `SEEK_CUR`, and `SEEK_END`. Descriptors made by `dup` and `fork` share the position. `ESPIPE` for pipes and terminals. |
 | 9 | `mmap` | Anonymous and file-backed mappings, private or shared. Children have the same shared memory. |
 | 10 | `mprotect` | No-access/read/read-write page permission changes. |
-| 11 | `munmap` | Unmaps page-aligned mmap ranges. |
+| 11 | `munmap` | Unmaps page-aligned mmap ranges, and writes changes of shared files. |
 | 12 | `brk` | Sets the heap break. Threads share it, and lowering it unmaps memory, so callers must serialize their calls. |
 | 13 | `rt_sigaction` | Handler, mask, and flags, in this order. See [Signals](#signals). |
 | 14 | `rt_sigprocmask` | Reads and updates the signal mask of the thread. |
@@ -513,12 +513,13 @@ caused them, even if it blocks or ignores that signal.
 These are explicit non-guarantees of the current ABI:
 
 - User stacks start small and grow downward on page faults, up to 16 MiB.
-- Anonymous `mmap` memory is allocated on first access. File mappings are copied
-  in full when they are created, and shared ones are written back by `msync` or
-  on unmap.
+- Memory is allocated on first access, and files are read then. All mappings of a file,
+  `read`, and `write` see the same contents at once. Changes through a shared mapping
+  reach the disk with `msync`, `fsync`, `sync`, or on unmap. As on Linux, using a page
+  after the end of the file gives `SIGBUS`, also when the file was cut off later, and
+  only regular files and `/dev/zero` can be mapped.
+- A program that runs cannot be opened for writing, and a file that is open for writing
+  cannot be run. Both give `ETXTBSY`. Replacing the file under its name works.
 - There is no dynamic linking at program start.
-- `fcntl` has no record locks (`F_SETLK`). `flock` works.
 - TCP has no selective acknowledgments, timestamps, or keep-alive, and there is no
   IPv6.
-- Programs that map the same file on their own do not share the memory yet. Only a
-  parent and its children do.

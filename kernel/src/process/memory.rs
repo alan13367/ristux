@@ -1,41 +1,35 @@
-//! Memory of a program: its address space, and the files that are mapped into it.
+//! Memory of a program: its address space, with the files that are mapped into it.
 
-use alloc::{sync::Arc, vec::Vec};
-use core::mem::ManuallyDrop;
+use alloc::sync::Arc;
+use core::{
+    mem::ManuallyDrop,
+    ops::Range,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use super::MmapError;
 use crate::{
-    fs::{File, VfsError},
+    fs::{self, MappedFile, VfsError},
     memory::{
-        address_space::{AddressSpace, Backing, SharedMemory, UserAccess, UserProtection},
+        address_space::{
+            AddressSpace, Backing, FilePart, SharedMemory, UserAccess, UserProtection,
+        },
+        frame_allocator,
+        page::Page,
+        page_cache::{self, FileKey},
         paging::PagingError,
     },
     sched::{self, Event},
+    signal::Signal,
     sync::mutex::{Mutex, Rank},
 };
 
-/// Part of a file in memory. Changes are written back by `msync`, and when the
-/// mapping ends.
-#[derive(Clone)]
-struct SharedMapping {
-    addr: usize,
-    len: usize,
-    file_offset: usize,
-    file: File,
-    writable: bool,
-}
-
-impl SharedMapping {
-    fn overlaps(&self, start: usize, end: usize) -> bool {
-        start.max(self.addr) < end.min(self.addr + self.len)
-    }
-}
-
-/// All threads of a program share it. The lock of `shared` is taken first.
+/// All threads of a program share it, and the child of a `vfork` borrows it.
 pub struct Memory {
     root: usize,
     space: Mutex<ManuallyDrop<AddressSpace>>,
-    shared: Mutex<Vec<SharedMapping>>,
+    /// How many processes run in it.
+    processes: AtomicUsize,
 }
 
 impl Drop for Memory {
@@ -45,16 +39,54 @@ impl Drop for Memory {
     }
 }
 
+/// Why memory cannot be used.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unusable {
+    /// Nothing is there, or the program may not use it in this way.
+    Forbidden,
+    OutOfMemory,
+    /// The file ends before it, or cannot be read.
+    NoContents,
+}
+
+impl Unusable {
+    /// What a program gets that tried it.
+    pub fn signal(self) -> Signal {
+        match self {
+            Self::Forbidden | Self::OutOfMemory => Signal::Segv,
+            Self::NoContents => Signal::Bus,
+        }
+    }
+}
+
+impl From<PagingError> for Unusable {
+    fn from(err: PagingError) -> Self {
+        match err {
+            PagingError::OutOfFrames
+            | PagingError::RefcountOverflow
+            | PagingError::RefcountUnavailable => Self::OutOfMemory,
+            PagingError::AlreadyMapped | PagingError::NotMapped | PagingError::HugePage => {
+                Self::Forbidden
+            }
+        }
+    }
+}
+
+impl From<VfsError> for Unusable {
+    fn from(err: VfsError) -> Self {
+        match err {
+            VfsError::OutOfMemory => Self::OutOfMemory,
+            _ => Self::NoContents,
+        }
+    }
+}
+
 impl Memory {
     pub fn new(space: AddressSpace) -> Arc<Self> {
-        Self::with_shared(space, Vec::new())
-    }
-
-    fn with_shared(space: AddressSpace, shared: Vec<SharedMapping>) -> Arc<Self> {
         Arc::new(Self {
             root: space.p4_phys(),
             space: Mutex::new(Rank::AddressSpace, ManuallyDrop::new(space)),
-            shared: Mutex::new(Rank::Mappings, shared),
+            processes: AtomicUsize::new(1),
         })
     }
 
@@ -65,140 +97,178 @@ impl Memory {
 
     /// A copy for a new process.
     pub fn copy(&self) -> Result<Arc<Self>, PagingError> {
-        let shared = self.shared.lock().clone();
-        let space = self.space.lock().copy()?;
-        Ok(Self::with_shared(space, shared))
+        let mut patience = Patience::default();
+        loop {
+            let copy = self.space.lock().copy();
+            match copy {
+                Ok(space) => return Ok(Self::new(space)),
+                Err(PagingError::OutOfFrames) if patience.try_again() => {}
+                Err(err) => return Err(err),
+            }
+        }
     }
 
-    /// Makes memory usable in one way, if the program may use it so.
-    pub fn prepare(&self, addr: usize, len: usize, access: UserAccess) -> Result<(), PagingError> {
-        self.space.lock().prepare(addr, len, access)
+    /// Changes the regions. Files that are no longer mapped are closed afterwards.
+    pub fn change<T>(&self, f: impl FnOnce(&mut AddressSpace) -> T) -> T {
+        let mut space = self.space.lock();
+        let result = f(&mut space);
+        let removed = space.take_removed();
+        drop(space);
+        drop(removed);
+        result
+    }
+
+    /// Makes memory usable in one way, if the program may use it so. This can read files,
+    /// so the caller must not hold any lock.
+    pub fn prepare(&self, addr: usize, len: usize, access: UserAccess) -> Result<(), Unusable> {
+        let end = addr.checked_add(len).ok_or(Unusable::Forbidden)?;
+        let mut start = addr;
+        // Keeps the page that was read last from going again before it is used.
+        let mut _loaded: Option<Page> = None;
+        let mut patience = Patience::default();
+        loop {
+            let result = self.space.lock().prepare(start, end - start, access);
+            let result = match result {
+                Ok(None) => return Ok(()),
+                Ok(Some(needed)) => {
+                    if needed.addr > start {
+                        start = needed.addr;
+                        patience = Patience::default();
+                    }
+                    needed.file.load(needed.index).map_err(Unusable::from)
+                }
+                Err(err) => Err(err.into()),
+            };
+            match result {
+                Ok(Some(page)) => _loaded = Some(page),
+                Ok(None) => return Err(Unusable::NoContents),
+                Err(Unusable::OutOfMemory) if patience.try_again() => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Writes to this memory, also when the program of the current thread has another.
+    pub fn write(&self, addr: usize, bytes: &[u8]) -> Result<(), Unusable> {
+        self.prepare(addr, bytes.len(), UserAccess::Write)?;
+        Ok(self.space.lock().write(addr, bytes)?)
     }
 
     /// What tells the futex at an address apart from all others. Programs that share the
     /// memory get the same.
     pub fn futex(&self, addr: usize) -> Event {
-        match self.space.lock().shared_address(addr) {
-            Some(addr) => Event::Futex { root: 0, addr },
-            None => Event::Futex {
-                root: self.root,
-                addr,
-            },
+        let position = self.space.lock().shared_position(addr);
+        let (root, addr) = position.unwrap_or((self.root, addr));
+        Event::Futex { root, addr }
+    }
+
+    /// See `AddressSpace::restrict_file`. The file system calls this with its lock held.
+    pub fn restrict_file(&self, file: FileKey, pages: &Range<u64>, is_gone: bool) {
+        self.space.lock().restrict_file(file, pages, is_gone);
+    }
+
+    /// One more process runs in this memory, and calls `leave` later.
+    pub fn lend(&self) {
+        self.processes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A process has ended or runs another program. The last one removes everything, so
+    /// that this does not happen wherever the last reference is dropped.
+    pub fn leave(&self) {
+        if self.processes.fetch_sub(1, Ordering::AcqRel) > 1 {
+            return;
+        }
+        let regions = self.space.lock().remove_all();
+        for file in regions.iter().filter_map(|region| region.shared_file()) {
+            save(&file);
         }
     }
 
-    /// Writes the changes in a range back to the files.
-    pub fn flush(&self, addr: usize, len: usize) -> Result<(), VfsError> {
-        let end = addr.saturating_add(len);
-        // Writing takes the lock of the file system, and can take long.
-        let mut mappings = self.shared.lock().clone();
-        mappings.retain(|mapping| mapping.writable && mapping.overlaps(addr, end));
-        for mapping in &mappings {
-            self.flush_mapping(mapping, addr, end)?;
-        }
-        Ok(())
-    }
-
-    fn flush_mapping(
-        &self,
-        mapping: &SharedMapping,
-        addr: usize,
-        end: usize,
-    ) -> Result<(), VfsError> {
-        const CHUNK: usize = 64 * 1024;
-        // The last page can go on after the end of the file. That part stays in memory.
-        let size = usize::try_from(mapping.file.stat()?.info.size).unwrap_or(usize::MAX);
-        let used = size.saturating_sub(mapping.file_offset).min(mapping.len);
-        let end = end.min(mapping.addr + used);
-        let mut position = addr.max(mapping.addr);
-        let mut buffer = Vec::new();
-        buffer
-            .try_reserve_exact(CHUNK)
-            .map_err(|_| VfsError::OutOfMemory)?;
-        while position < end {
-            buffer.resize((end - position).min(CHUNK), 0);
-            let read = self.space.lock().read(position, &mut buffer);
-            read.map_err(|_| VfsError::Invalid)?;
-            let mut rest = &buffer[..];
-            while !rest.is_empty() {
-                let offset = mapping.file_offset + (position - mapping.addr);
-                let count = mapping.file.write_at(offset as u64, rest)?;
-                if count == 0 {
-                    return Err(VfsError::Io);
-                }
-                rest = &rest[count..];
-                position += count;
-            }
-        }
-        Ok(())
-    }
-
-    /// Writes all changes back when the program ends. Nobody can hear about errors.
-    pub fn flush_all(&self) {
-        let mappings = core::mem::take(&mut *self.shared.lock());
-        for mapping in mappings.iter().filter(|mapping| mapping.writable) {
-            let _ = self.flush_mapping(mapping, mapping.addr, mapping.addr + mapping.len);
-        }
-    }
-
-    /// Changes a range with `f`, after which no file is mapped there.
+    /// Changes a range with `f`, after which no file is mapped there that was before.
     fn replace_range(
         &self,
         addr: usize,
         len: usize,
         f: impl FnOnce(&mut AddressSpace) -> Result<(), PagingError>,
     ) -> Result<(), MmapError> {
-        let end = addr.checked_add(len).ok_or(MmapError::Invalid)?;
-        self.flush(addr, len).map_err(MmapError::Vfs)?;
-        let old = {
-            let mut shared = self.shared.lock();
-            let kept = mappings_outside(&shared, addr, end)?;
-            f(&mut self.space.lock())?;
-            core::mem::replace(&mut *shared, kept)
-        };
-        // Closing the files takes the lock of the file system.
-        drop(old);
+        let files = self.change(|space| {
+            let files = space.shared_files(addr, len)?;
+            f(space).map(|()| files)
+        })?;
+        files.iter().for_each(save);
         Ok(())
     }
 }
 
-/// The mappings that stay when a range is removed. A mapping that surrounds the range
-/// becomes two.
-fn mappings_outside(
-    mappings: &[SharedMapping],
-    addr: usize,
-    end: usize,
-) -> Result<Vec<SharedMapping>, MmapError> {
-    let mut kept = Vec::new();
-    kept.try_reserve_exact(mappings.len() + 1)
-        .map_err(|_| MmapError::OutOfMemory)?;
-    for mapping in mappings {
-        let mapping_end = mapping.addr + mapping.len;
-        for (start, end) in [
-            (mapping.addr, mapping_end.min(addr)),
-            (mapping.addr.max(end), mapping_end),
-        ] {
-            if start < end {
-                kept.push(SharedMapping {
-                    addr: start,
-                    len: end - start,
-                    file_offset: mapping.file_offset + (start - mapping.addr),
-                    file: mapping.file.clone(),
-                    writable: mapping.writable,
-                });
-            }
+/// How often a thread tries to get memory before the program is told that there is none.
+const MAX_TRIES: usize = 16;
+/// How often it waits when nothing could be freed. Others can be about to free some.
+const MAX_WAITS: usize = 4;
+const WAIT_NANOS: u64 = 10_000_000;
+
+/// Tries to get memory for a thread again and again when it is short.
+#[derive(Default)]
+struct Patience {
+    tries: usize,
+    waits: usize,
+}
+
+impl Patience {
+    /// Makes room. Returns false when it is time to give up. Needs no lock to be held.
+    fn try_again(&mut self) -> bool {
+        self.tries += 1;
+        if self.tries > MAX_TRIES {
+            return false;
         }
+        if make_room() {
+            return true;
+        }
+        self.waits += 1;
+        if self.waits <= MAX_WAITS {
+            let end = crate::time::uptime_nanos() + WAIT_NANOS;
+            let _ = sched::sleep_until(end);
+        }
+        self.waits <= MAX_WAITS
     }
-    Ok(kept)
+}
+
+/// Frees memory when nothing is left that can simply go: programs lose the pages of files,
+/// and what they changed is written. Returns whether there is memory now.
+fn make_room() -> bool {
+    const WANTED: usize = 256;
+    static LOCK: Mutex<()> = Mutex::new(Rank::Shortage, ());
+
+    let release = || {
+        for memory in super::memories() {
+            memory.space.lock().release_files();
+        }
+        page_cache::reclaim(WANTED)
+    };
+    // Whoever had the lock before has often freed enough for all.
+    let _guard = LOCK.lock();
+    if frame_allocator::stats().free_frames >= WANTED / 2 {
+        return true;
+    }
+    // With only a few pages, the programs would lose at once what they need next.
+    if release() < WANTED && page_cache::stats().dirty > 0 && fs::write_changes().is_ok() {
+        release();
+    }
+    frame_allocator::stats().free_frames > 0
+}
+
+/// Writes the changes of a part of a file that is no longer mapped. Nobody waits for the
+/// result. After an error, the pages stay in memory for the next `fsync`.
+fn save((file, pages): &FilePart) {
+    if let Err(err) = file.write_back(pages.clone()) {
+        crate::println!("Cannot save changes of a mapped file: {}.", err);
+    }
 }
 
 impl From<PagingError> for MmapError {
     fn from(err: PagingError) -> Self {
-        match err {
-            PagingError::OutOfFrames
-            | PagingError::RefcountOverflow
-            | PagingError::RefcountUnavailable => Self::OutOfMemory,
-            _ => Self::Invalid,
+        match Unusable::from(err) {
+            Unusable::OutOfMemory => Self::OutOfMemory,
+            Unusable::Forbidden | Unusable::NoContents => Self::Invalid,
         }
     }
 }
@@ -210,8 +280,7 @@ fn current() -> Result<Arc<Memory>, MmapError> {
 }
 
 /// Provides the page at which the current program, or the kernel for it, faulted.
-/// Returns false if the program may not use it in this way.
-pub fn handle_page_fault(fault_addr: usize, error_code: u64) -> bool {
+pub fn handle_page_fault(fault_addr: usize, error_code: u64) -> Result<(), Unusable> {
     let access = if error_code & 0x2 != 0 {
         UserAccess::Write
     } else if error_code & 0x10 != 0 {
@@ -219,7 +288,8 @@ pub fn handle_page_fault(fault_addr: usize, error_code: u64) -> bool {
     } else {
         UserAccess::Read
     };
-    current().is_ok_and(|memory| memory.prepare(fault_addr, 1, access).is_ok())
+    let memory = current().map_err(|_| Unusable::Forbidden)?;
+    memory.prepare(fault_addr, 1, access)
 }
 
 pub fn current_heap_break() -> usize {
@@ -227,10 +297,10 @@ pub fn current_heap_break() -> usize {
 }
 
 pub fn brk(new_break: usize) -> Result<usize, MmapError> {
-    let memory = current()?;
-    let mut space = memory.space.lock();
-    space.set_heap_break(new_break)?;
-    Ok(space.heap_break)
+    Ok(current()?.change(|space| {
+        space.set_heap_break(new_break)?;
+        Ok::<_, PagingError>(space.heap_break)
+    })?)
 }
 
 /// Where a program wants a mapping.
@@ -242,21 +312,28 @@ pub enum Place {
     Exactly(usize),
 }
 
-/// Adds memory full of zeros. If it is shared, the children of the program have the same.
+/// Adds memory: a file from a position on, or zeros. Changes are visible to others if it
+/// is shared.
 pub fn mmap(
     place: Place,
     len: usize,
     protection: UserProtection,
     is_shared: bool,
+    file: Option<(Arc<MappedFile>, usize)>,
 ) -> Result<usize, MmapError> {
     let memory = current()?;
-    let backing = if is_shared {
-        Backing::Shared(SharedMemory::new(len)?, 0)
-    } else {
-        Backing::Private
+    let backing = match &file {
+        // `file` is dropped last, so that an error does not close it under the lock.
+        Some((file, offset)) => Backing::File {
+            file: Arc::clone(file),
+            offset: *offset,
+            is_shared,
+        },
+        None if is_shared => Backing::Shared(SharedMemory::new(len)?, 0),
+        None => Backing::Private,
     };
     match place {
-        Place::Near(hint) => Ok(memory.space.lock().map(hint, len, protection, backing)?),
+        Place::Near(hint) => Ok(memory.change(|space| space.map(hint, len, protection, backing))?),
         Place::Exactly(addr) => {
             memory.replace_range(addr, len, |space| {
                 space.map_fixed(addr, len, protection, backing)
@@ -270,63 +347,27 @@ pub fn munmap(addr: usize, len: usize) -> Result<(), MmapError> {
     current()?.replace_range(addr, len, |space| space.unmap(addr, len))
 }
 
-pub fn map_shared(
-    addr: usize,
-    len: usize,
-    file: File,
-    file_offset: usize,
-    writable: bool,
-) -> Result<(), MmapError> {
-    let end = file_offset.checked_add(len).ok_or(MmapError::Invalid)?;
-    if len == 0 || end > isize::MAX as usize {
-        return Err(MmapError::Invalid);
-    }
-    let memory = current()?;
-    let mapping = SharedMapping {
-        addr,
-        len,
-        file_offset,
-        file,
-        writable,
-    };
-    let mut shared = memory.shared.lock();
-    let has_room = shared.try_reserve(1).is_ok();
-    if has_room {
-        shared.push(mapping);
-        return Ok(());
-    }
-    drop(shared);
-    Err(MmapError::OutOfMemory)
-}
-
+/// Writes changes in a range to the files.
 pub fn msync(addr: usize, len: usize) -> Result<(), MmapError> {
-    current()?.flush(addr, len).map_err(MmapError::Vfs)
+    let files = current()?.space.lock().shared_files(addr, len);
+    for (file, pages) in files? {
+        file.write_back(pages).map_err(MmapError::Vfs)?;
+    }
+    Ok(())
 }
 
 pub fn mprotect(addr: usize, len: usize, protection: UserProtection) -> Result<(), MmapError> {
     let memory = current()?;
-    let end = addr.checked_add(len).ok_or(MmapError::Invalid)?;
-    let becomes_writable =
-        |mapping: &SharedMapping| !mapping.writable && mapping.overlaps(addr, end);
     if protection.allows_write() {
         // Asking a file for its rights takes the lock of the file system.
-        let mut mappings = memory.shared.lock().clone();
-        mappings.retain(becomes_writable);
-        if mappings.iter().any(|mapping| !mapping.file.rights().write) {
+        let files = memory.space.lock().shared_files(addr, len);
+        let files = files.map_err(|_| MmapError::OutOfMemory)?;
+        if files.iter().any(|(file, _)| !file.can_write()) {
             return Err(MmapError::Vfs(VfsError::PermissionDenied));
         }
     }
-    let mut shared = memory.shared.lock();
-    let result = memory.space.lock().protect(addr, len, protection);
     // As on Linux, a hole in the range counts as missing memory.
-    result.map_err(|_| MmapError::OutOfMemory)?;
-    if protection.allows_write() {
-        for mapping in shared
-            .iter_mut()
-            .filter(|mapping| becomes_writable(mapping))
-        {
-            mapping.writable = true;
-        }
-    }
-    Ok(())
+    memory
+        .change(|space| space.protect(addr, len, protection))
+        .map_err(|_| MmapError::OutOfMemory)
 }

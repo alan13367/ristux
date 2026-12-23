@@ -8,10 +8,12 @@ use core::{mem, ops::Range, ptr};
 
 use super::{
     frame_allocator::{self, FRAME_SIZE, Frame},
+    page::{Page, kernel_pointer},
+    page_cache::{self, FileKey},
     paging::{self, PageFlags, PageTable, PagingError},
     refcount,
 };
-use crate::sync::spinlock::SpinLock;
+use crate::{fs::MappedFile, sync::spinlock::SpinLock};
 
 /// Programs can use the addresses from here to `USER_END`.
 const USER_START: usize = 0x4000_0000;
@@ -33,6 +35,9 @@ const STACK_GAP: usize = 1024 * 1024;
 const MAX_REGIONS: usize = 65530;
 /// So many pages are removed before the other CPUs are told.
 const BATCH: usize = 64;
+/// When a page of a file is used, those around it that are in memory are added as well,
+/// because programs usually need them next.
+const NEIGHBORS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UserProtection {
@@ -75,8 +80,8 @@ pub enum UserAccess {
 
 /// Memory that several programs can use at the same time.
 pub struct SharedMemory {
-    /// Physical addresses. 0 stands for a page that nobody has used yet.
-    pages: SpinLock<Vec<usize>>,
+    /// `None` stands for a page that nobody has used yet.
+    pages: SpinLock<Vec<Option<Page>>>,
 }
 
 impl SharedMemory {
@@ -86,46 +91,26 @@ impl SharedMemory {
         pages
             .try_reserve_exact(count)
             .map_err(|_| PagingError::OutOfFrames)?;
-        pages.resize(count, 0);
+        pages.resize_with(count, || None);
         Ok(Arc::new(Self {
             pages: SpinLock::new(pages),
         }))
     }
 
-    /// A page for one more user, who has to release it.
-    fn page(&self, index: usize) -> Result<Frame, PagingError> {
-        let mut spare = None;
-        loop {
-            {
-                let mut pages = self.pages.lock();
-                let page = pages.get_mut(index).ok_or(PagingError::NotMapped)?;
-                if *page == 0
-                    && let Some(Frame { start }) = spare.take()
-                {
-                    *page = start;
-                }
-                if *page != 0 {
-                    let frame = Frame { start: *page };
-                    share_frame(frame)?;
-                    drop(pages);
-                    // Somebody else was faster.
-                    if let Some(spare) = spare {
-                        release_frame(spare);
-                    }
-                    return Ok(frame);
-                }
+    /// A page for one more user.
+    fn page(&self, index: usize) -> Result<Page, PagingError> {
+        let find = |new: Option<Page>| {
+            let mut pages = self.pages.lock();
+            let page = pages.get_mut(index).ok_or(PagingError::NotMapped)?;
+            // Somebody else can have been faster.
+            if page.is_none() {
+                *page = new;
             }
-            spare = Some(new_frame()?);
-        }
-    }
-}
-
-impl Drop for SharedMemory {
-    fn drop(&mut self) {
-        for start in mem::take(&mut *self.pages.lock()) {
-            if start != 0 {
-                release_frame(Frame { start });
-            }
+            page.as_ref().map(Page::share).transpose()
+        };
+        match find(None)? {
+            Some(page) => Ok(page),
+            None => find(Some(Page::new()?))?.ok_or(PagingError::OutOfFrames),
         }
     }
 }
@@ -138,19 +123,47 @@ pub enum Backing {
     Private,
     /// A part of memory that other programs can have too, from this position on.
     Shared(Arc<SharedMemory>, usize),
+    /// A part of a file, from this position on. The program changes the file itself, or
+    /// gets its own copy of a page when it writes.
+    File {
+        file: Arc<MappedFile>,
+        offset: usize,
+        is_shared: bool,
+    },
 }
 
 impl Backing {
     /// What is behind an address that is `distance` further.
     fn after(&self, distance: usize) -> Self {
-        match self {
-            Self::Private => Self::Private,
-            Self::Shared(memory, offset) => Self::Shared(memory.clone(), offset + distance),
+        let mut after = self.clone();
+        match &mut after {
+            Self::Private => {}
+            Self::Shared(_, offset) | Self::File { offset, .. } => *offset += distance,
         }
+        after
     }
 
     fn is_shared(&self) -> bool {
-        matches!(self, Self::Shared(..))
+        matches!(
+            self,
+            Self::Shared(..)
+                | Self::File {
+                    is_shared: true,
+                    ..
+                }
+        )
+    }
+
+    /// Whether a page may be writable from the start. The first write to a page of a
+    /// shared file must be noticed.
+    fn is_own(&self, frame: Frame) -> bool {
+        match self {
+            Self::Shared(..) => true,
+            Self::File {
+                is_shared: true, ..
+            } => false,
+            Self::Private | Self::File { .. } => refcount::get(frame.start) <= 1,
+        }
     }
 
     /// Whether `next` continues this one after `len` bytes.
@@ -160,13 +173,41 @@ impl Backing {
             (Self::Shared(memory, offset), Self::Shared(next, next_offset)) => {
                 Arc::ptr_eq(memory, next) && offset + len == *next_offset
             }
+            (
+                Self::File {
+                    file,
+                    offset,
+                    is_shared,
+                },
+                Self::File {
+                    file: next,
+                    offset: next_offset,
+                    is_shared: next_is_shared,
+                },
+            ) => {
+                Arc::ptr_eq(file, next)
+                    && offset + len == *next_offset
+                    && is_shared == next_is_shared
+            }
             _ => false,
         }
     }
 }
 
+/// A page of a file that is not in memory. Reading it can take long, so whoever has
+/// locked the address space must unlock it, load the page, and try again.
+pub struct Needed {
+    /// Everything before this address is ready.
+    pub addr: usize,
+    pub file: Arc<MappedFile>,
+    pub index: u64,
+}
+
+/// A part of a file in pages, and the file.
+pub type FilePart = (Arc<MappedFile>, Range<u64>);
+
 #[derive(Clone)]
-struct Region {
+pub struct Region {
     start: usize,
     end: usize,
     protection: UserProtection,
@@ -179,6 +220,42 @@ impl Region {
             && self.protection == next.protection
             && self.backing.goes_on(self.end - self.start, &next.backing)
     }
+
+    /// The file behind a part of this region, and which of its pages.
+    fn file_part(&self, range: &Range<usize>) -> Option<FilePart> {
+        let Backing::File { file, offset, .. } = &self.backing else {
+            return None;
+        };
+        let index = |addr: usize| ((offset + addr - self.start) / FRAME_SIZE) as u64;
+        let (start, end) = (range.start.max(self.start), range.end.min(self.end));
+        (start < end).then(|| (Arc::clone(file), index(start)..index(end)))
+    }
+
+    /// The file, if changes of this region belong to it, and which of its pages.
+    pub fn shared_file(&self) -> Option<FilePart> {
+        let range = self.start..self.end;
+        self.backing
+            .is_shared()
+            .then(|| self.file_part(&range))
+            .flatten()
+    }
+
+    /// The addresses where some pages of a file are.
+    fn place_of(&self, pages: &Range<u64>) -> Range<usize> {
+        let Backing::File { offset, .. } = self.backing else {
+            return self.start..self.start;
+        };
+        let place = |index: u64| {
+            let position = usize::try_from(index)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(FRAME_SIZE);
+            position
+                .saturating_sub(offset)
+                .saturating_add(self.start)
+                .min(self.end)
+        };
+        place(pages.start)..place(pages.end)
+    }
 }
 
 pub struct AddressSpace {
@@ -187,6 +264,9 @@ pub struct AddressSpace {
     /// Sorted by address. They do not overlap.
     regions: Vec<Region>,
     pub heap_break: usize,
+    /// What was behind regions that are gone. Closing a file takes the lock of the file
+    /// system, so the owner drops this when the address space is unlocked again.
+    removed: Vec<Backing>,
 }
 
 // SAFETY: the pointer leads to page tables that belong to this address space alone.
@@ -216,6 +296,7 @@ impl AddressSpace {
             p4: paging::phys_to_virt(p4_frame.start) as *mut PageTable,
             regions: Vec::new(),
             heap_break: USER_HEAP_START,
+            removed: Vec::new(),
         })
     }
 
@@ -223,11 +304,16 @@ impl AddressSpace {
         self.p4_frame.start
     }
 
-    /// Frees everything. It must not be in use on any CPU.
-    pub fn destroy(mut self) {
+    /// Removes all regions, for the end of the program.
+    pub fn remove_all(&mut self) -> Vec<Region> {
         self.clear(USER_START..USER_END);
-        // The last users of shared memory free it here.
-        self.regions = Vec::new();
+        mem::take(&mut self.regions)
+    }
+
+    /// Frees everything. It must not be in use on any CPU, nor any lock be held.
+    pub fn destroy(mut self) {
+        // The last users of files close them here.
+        drop(self.remove_all());
         // SAFETY: nobody uses the tables, and `clear` has emptied them.
         unsafe { paging::free_user_page_tables(self.p4) };
         frame_allocator::free_frame(self.p4_frame);
@@ -258,6 +344,18 @@ impl AddressSpace {
         }
         self.regions
             .try_reserve(count)
+            .map_err(|_| PagingError::OutOfFrames)
+    }
+
+    pub fn take_removed(&mut self) -> Vec<Backing> {
+        mem::take(&mut self.removed)
+    }
+
+    /// Makes room for removing a range, which can split two regions.
+    fn reserve_removal(&mut self, added: usize) -> Result<(), PagingError> {
+        self.reserve_regions(2 + added)?;
+        self.removed
+            .try_reserve(self.regions.len() + 2)
             .map_err(|_| PagingError::OutOfFrames)
     }
 
@@ -377,7 +475,7 @@ impl AddressSpace {
         }
         let range = pages(addr, len)?;
         Self::check_amount(len, protection, &backing)?;
-        self.reserve_regions(3)?;
+        self.reserve_removal(1)?;
         self.remove(range.clone());
         self.insert(range, protection, backing);
         Ok(())
@@ -388,31 +486,52 @@ impl AddressSpace {
         &mut self,
         range: Range<usize>,
         protection: UserProtection,
+        backing: Backing,
     ) -> Result<(), PagingError> {
         let range = pages(range.start, range.len())?;
         if !self.is_free(&range) {
             return Err(PagingError::AlreadyMapped);
         }
         self.reserve_regions(1)?;
-        self.insert(range, protection, Backing::Private);
+        self.insert(range, protection, backing);
         Ok(())
     }
 
     pub fn unmap(&mut self, addr: usize, len: usize) -> Result<(), PagingError> {
         let range = pages(addr, len)?;
-        self.reserve_regions(2)?;
+        self.reserve_removal(0)?;
         self.remove(range);
         Ok(())
     }
 
-    /// The caller has reserved room for two regions.
+    /// The caller has called `reserve_removal`.
     fn remove(&mut self, range: Range<usize>) {
         let removed = self.isolate(&range);
         if removed.is_empty() {
             return;
         }
         self.clear(range);
-        self.regions.drain(removed);
+        let files = self.regions.drain(removed).map(|region| region.backing);
+        self.removed
+            .extend(files.filter(|backing| matches!(backing, Backing::File { .. })));
+    }
+
+    /// The shared files in a range, which its changes belong to.
+    pub fn shared_files(&self, addr: usize, len: usize) -> Result<Vec<FilePart>, PagingError> {
+        let range = pages(addr, len)?;
+        let regions = &self.regions[self.first_after(range.start)..];
+        let mut files = Vec::new();
+        for region in regions
+            .iter()
+            .take_while(|region| region.start < range.end)
+            .filter(|region| region.backing.is_shared())
+        {
+            if let Some(part) = region.file_part(&range) {
+                files.try_reserve(1).map_err(|_| PagingError::OutOfFrames)?;
+                files.push(part);
+            }
+        }
+        Ok(files)
     }
 
     pub fn protect(
@@ -430,13 +549,12 @@ impl AddressSpace {
         for index in changed.clone() {
             let region = &mut self.regions[index];
             region.protection = protection;
-            let is_shared = region.backing.is_shared();
+            let backing = &region.backing;
             // SAFETY: the tables belong to this address space.
             unsafe {
                 paging::for_each_page(self.p4, region.start..region.end, |virt, entry| {
                     let frame = paging::frame_of(*entry);
-                    let is_own = is_shared || refcount::get(frame.start) <= 1;
-                    *entry = protection.page_flags(is_own).entry(frame);
+                    *entry = protection.page_flags(backing.is_own(frame)).entry(frame);
                     paging::flush(virt);
                     true
                 });
@@ -466,7 +584,7 @@ impl AddressSpace {
         }
         let old_end = paging::align_up(self.heap_break, FRAME_SIZE);
         let new_end = paging::align_up(new_break, FRAME_SIZE);
-        self.reserve_regions(2)?;
+        self.reserve_removal(0)?;
         if new_end < old_end {
             self.remove(new_end..old_end);
         } else if new_end > old_end {
@@ -490,6 +608,27 @@ impl AddressSpace {
 
     /// Removes all pages of a range.
     fn clear(&mut self, range: Range<usize>) {
+        self.clear_if(range, |_, _| true);
+    }
+
+    /// Removes the pages of files that are in the cache as well, so that they can leave
+    /// the memory. The program gets them back when it uses them.
+    pub fn release_files(&mut self) {
+        for index in 0..self.regions.len() {
+            let region = &self.regions[index];
+            let Backing::File { file, offset, .. } = &region.backing else {
+                continue;
+            };
+            let (start, offset, key) = (region.start, *offset, file.key());
+            self.clear_if(start..region.end, |addr, frame| {
+                let index = (offset + addr - start) / FRAME_SIZE;
+                page_cache::has_frame(key, index as u64, frame)
+            });
+        }
+    }
+
+    /// Removes the pages of a range that `is_unwanted` picks.
+    fn clear_if(&mut self, range: Range<usize>, is_unwanted: impl Fn(usize, Frame) -> bool) {
         let mut position = range.start;
         while position < range.end {
             let mut frames = [Frame { start: 0 }; BATCH];
@@ -497,7 +636,12 @@ impl AddressSpace {
             // SAFETY: the tables belong to this address space.
             position = unsafe {
                 paging::for_each_page(self.p4, position..range.end, |virt, entry| {
-                    frames[count] = paging::frame_of(mem::take(entry));
+                    let frame = paging::frame_of(*entry);
+                    if !is_unwanted(virt, frame) {
+                        return true;
+                    }
+                    *entry = 0;
+                    frames[count] = frame;
                     count += 1;
                     paging::flush(virt);
                     count < BATCH
@@ -508,7 +652,8 @@ impl AddressSpace {
                 self.flush_others();
             }
             for frame in &frames[..count] {
-                release_frame(*frame);
+                // SAFETY: the page table had this reference, and no CPU uses it any more.
+                drop(unsafe { Page::from_frame(*frame) });
             }
         }
     }
@@ -519,71 +664,203 @@ impl AddressSpace {
         unsafe { paging::get_pte_mut(self.p4, page) }.filter(|entry| paging::is_present(**entry))
     }
 
-    /// Adds a page that does not exist yet.
-    fn add_page(&mut self, page: usize) -> Result<(), PagingError> {
-        let region = self.region_at(page).ok_or(PagingError::NotMapped)?;
-        let frame = match &region.backing {
-            Backing::Private => new_frame()?,
-            Backing::Shared(memory, offset) => {
-                memory.page((offset + page - region.start) / FRAME_SIZE)?
+    /// Puts a page where none is yet.
+    fn put(&mut self, addr: usize, page: Page, flags: PageFlags) -> Result<(), PagingError> {
+        // SAFETY: the address is unused, and the page table gets the reference below.
+        unsafe { paging::map_page_at(self.p4, addr, page.frame().start, flags)? };
+        page.into_frame();
+        Ok(())
+    }
+
+    /// Adds a page that does not exist yet. Returns false if it has to be read first.
+    fn add_page(&mut self, addr: usize, access: UserAccess) -> Result<bool, PagingError> {
+        let region = self.region_at(addr).ok_or(PagingError::NotMapped)?;
+        let flags = region.protection.page_flags(true);
+        let distance = addr - region.start;
+        let page = match &region.backing {
+            Backing::Private => Page::new()?,
+            Backing::Shared(memory, offset) => memory.page((offset + distance) / FRAME_SIZE)?,
+            Backing::File {
+                file,
+                offset,
+                is_shared,
+            } => {
+                let key = file.key();
+                let index = ((offset + distance) / FRAME_SIZE) as u64;
+                let Some(page) = page_cache::get(key, index)? else {
+                    return Ok(false);
+                };
+                if access != UserAccess::Write {
+                    let flags = region.protection.page_flags(false);
+                    self.put(addr, page, flags)?;
+                    self.add_neighbors(addr);
+                    return Ok(true);
+                }
+                if !is_shared {
+                    page.copy()?
+                } else if page_cache::mark_dirty(key, index) {
+                    page
+                } else {
+                    return Ok(false);
+                }
             }
         };
-        let flags = region.protection.page_flags(true);
-        // SAFETY: the frame belongs to this address space now, and the page is unused.
-        let result = unsafe { paging::map_page_at(self.p4, page, frame.start, flags) };
-        if result.is_err() {
-            release_frame(frame);
+        self.put(addr, page, flags)?;
+        Ok(true)
+    }
+
+    /// Adds the pages of a file around an address that are in memory already.
+    fn add_neighbors(&mut self, addr: usize) {
+        const WINDOW: usize = NEIGHBORS * FRAME_SIZE;
+        let Some(region) = self.region_at(addr) else {
+            return;
+        };
+        let Backing::File { file, offset, .. } = &region.backing else {
+            return;
+        };
+        let start = paging::align_down(addr, WINDOW);
+        let range = start.max(region.start)..(start + WINDOW).min(region.end);
+        let first = ((offset + range.start - region.start) / FRAME_SIZE) as u64;
+        let flags = region.protection.page_flags(false);
+        let mut pages = [const { None }; NEIGHBORS];
+        let count = range.len() / FRAME_SIZE;
+        page_cache::get_many(file.key(), first, &mut pages[..count]);
+        for (addr, page) in range.step_by(FRAME_SIZE).zip(pages) {
+            if let Some(page) = page
+                && self.entry(addr).is_none()
+                && self.put(addr, page, flags).is_err()
+            {
+                return;
+            }
         }
-        result
+    }
+
+    /// Makes an existing page writable. Returns false if it has to be read again.
+    fn make_writable(&mut self, addr: usize) -> Result<bool, PagingError> {
+        let region = self.region_at(addr).ok_or(PagingError::NotMapped)?;
+        if let Backing::File {
+            file,
+            offset,
+            is_shared: true,
+        } = &region.backing
+        {
+            let index = (offset + addr - region.start) / FRAME_SIZE;
+            if !page_cache::mark_dirty(file.key(), index as u64) {
+                return Ok(false);
+            }
+            let entry = self.entry(addr).ok_or(PagingError::NotMapped)?;
+            let flags = UserProtection::ReadWrite.page_flags(true);
+            *entry = flags.entry(paging::frame_of(*entry));
+            // CPUs that still know the old entry only fault once more.
+            paging::flush(addr);
+            return Ok(true);
+        }
+        self.make_own(addr)?;
+        Ok(true)
     }
 
     /// Gives this program its own copy of a page, if it does not have the only one.
-    fn make_own(&mut self, page: usize) -> Result<(), PagingError> {
-        let entry = self.entry(page).ok_or(PagingError::NotMapped)?;
-        let old = paging::frame_of(*entry);
+    fn make_own(&mut self, addr: usize) -> Result<(), PagingError> {
+        let entry = self.entry(addr).ok_or(PagingError::NotMapped)?;
         let flags = UserProtection::ReadWrite.page_flags(true);
-        if refcount::get(old.start) <= 1 {
-            *entry = flags.entry(old);
-            paging::flush(page);
+        // SAFETY: the entry has this reference. It gets it back, or a new one.
+        let old = unsafe { Page::from_frame(paging::frame_of(*entry)) };
+        if old.is_only_one() {
+            *entry = flags.entry(old.into_frame());
+            paging::flush(addr);
             self.flush_others();
             return Ok(());
         }
-        let new = frame_allocator::allocate_frame().ok_or(PagingError::OutOfFrames)?;
-        // SAFETY: both are whole frames, and nobody else knows the new one.
-        unsafe {
-            ptr::copy_nonoverlapping(kernel_pointer(old), kernel_pointer(new), FRAME_SIZE);
-        }
-        *entry = flags.entry(new);
-        paging::flush(page);
+        let new = match old.copy() {
+            Ok(new) => new,
+            Err(err) => {
+                old.into_frame();
+                return Err(err);
+            }
+        };
+        *entry = flags.entry(new.into_frame());
+        paging::flush(addr);
         self.flush_others();
         // Only now can no thread read the old page any more, which its other user may
         // write from here on. If that one copies it at the same time, nobody needs it.
-        release_frame(old);
+        drop(old);
         Ok(())
     }
 
     /// Makes memory usable in one way: adds pages that were not used yet, and gives
-    /// this program its own copy of a page before it is written.
+    /// this program its own copy of a page before it is written. Stops at a page that has
+    /// to be read from a file first.
     pub fn prepare(
         &mut self,
         addr: usize,
         len: usize,
         access: UserAccess,
-    ) -> Result<(), PagingError> {
+    ) -> Result<Option<Needed>, PagingError> {
         for page in pages(addr, len)?.step_by(FRAME_SIZE) {
             let region = self.region_at(page).ok_or(PagingError::NotMapped)?;
             if !region.protection.allows(access) {
                 return Err(PagingError::NotMapped);
             }
-            match self.entry(page) {
-                None => self.add_page(page)?,
+            let is_ready = match self.entry(page) {
+                None => self.add_page(page, access)?,
                 Some(entry) if access == UserAccess::Write && !paging::is_writable(*entry) => {
-                    self.make_own(page)?;
+                    self.make_writable(page)?
                 }
-                Some(_) => {}
+                Some(_) => true,
+            };
+            if !is_ready {
+                let region = self.region_at(page).ok_or(PagingError::NotMapped)?;
+                let (file, indexes) = region
+                    .file_part(&(page..page + FRAME_SIZE))
+                    .ok_or(PagingError::NotMapped)?;
+                return Ok(Some(Needed {
+                    addr: page.max(addr),
+                    file,
+                    index: indexes.start,
+                }));
             }
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// Makes sure that this program faults when it next writes to these pages of a file,
+    /// or uses them at all if they are no longer part of the file.
+    pub fn restrict_file(&mut self, file: FileKey, pages: &Range<u64>, is_gone: bool) {
+        let is_affected = |region: &Region| match &region.backing {
+            Backing::File {
+                file: mapped,
+                is_shared,
+                ..
+            } => mapped.key() == file && (is_gone || *is_shared),
+            _ => false,
+        };
+        let mut index = 0;
+        while let Some(found) = self.regions[index..].iter().position(is_affected) {
+            index += found;
+            let region = &self.regions[index];
+            let range = region.place_of(pages);
+            let flags = region.protection.page_flags(false);
+            index += 1;
+            if is_gone {
+                self.clear(range);
+                continue;
+            }
+            let mut has_changed = false;
+            // SAFETY: the tables belong to this address space.
+            unsafe {
+                paging::for_each_page(self.p4, range, |virt, entry| {
+                    if paging::is_writable(*entry) {
+                        *entry = flags.entry(paging::frame_of(*entry));
+                        paging::flush(virt);
+                        has_changed = true;
+                    }
+                    true
+                });
+            }
+            if has_changed {
+                self.flush_others();
+            }
+        }
     }
 
     /// A copy for a new process. Both use the same pages until one of them writes.
@@ -608,24 +885,32 @@ impl AddressSpace {
         for region in &self.regions {
             copy.regions.push(region.clone());
             let is_shared = region.backing.is_shared();
+            if is_shared && matches!(region.backing, Backing::File { .. }) {
+                // The copy finds these pages in the cache.
+                continue;
+            }
             let mut result = Ok(());
             // SAFETY: the tables belong to these two address spaces.
             unsafe {
                 paging::for_each_page(self.p4, region.start..region.end, |virt, entry| {
                     let frame = paging::frame_of(*entry);
-                    result = share_frame(frame);
-                    if result.is_err() {
-                        return false;
-                    }
+                    // The entry keeps its reference.
+                    let own = Page::from_frame(frame);
+                    let page = own.share();
+                    own.into_frame();
+                    let page = match page {
+                        Ok(page) => page,
+                        Err(err) => {
+                            result = Err(err);
+                            return false;
+                        }
+                    };
                     let flags = region.protection.page_flags(is_shared);
                     if !is_shared && paging::is_writable(*entry) {
                         *entry = flags.entry(frame);
                         paging::flush(virt);
                     }
-                    result = paging::map_page_at(copy.p4, virt, frame.start, flags);
-                    if result.is_err() {
-                        release_frame(frame);
-                    }
+                    result = copy.put(virt, page, flags);
                     result.is_ok()
                 });
             }
@@ -634,9 +919,15 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Writes to this address space, also when another one is active.
+    /// Writes to this address space, also when another one is active. Fails if a page has
+    /// to be read from a file first.
     pub fn write(&mut self, addr: usize, bytes: &[u8]) -> Result<(), PagingError> {
-        self.prepare(addr, bytes.len(), UserAccess::Write)?;
+        if self
+            .prepare(addr, bytes.len(), UserAccess::Write)?
+            .is_some()
+        {
+            return Err(PagingError::NotMapped);
+        }
         let mut done = 0;
         while done < bytes.len() {
             let (target, len) = self.kernel_address(addr + done)?;
@@ -648,9 +939,14 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Reads from this address space, also when another one is active.
-    pub fn read(&mut self, addr: usize, output: &mut [u8]) -> Result<(), PagingError> {
-        self.prepare(addr, output.len(), UserAccess::Read)?;
+    /// Reads from this address space, as `write` writes.
+    fn read(&mut self, addr: usize, output: &mut [u8]) -> Result<(), PagingError> {
+        if self
+            .prepare(addr, output.len(), UserAccess::Read)?
+            .is_some()
+        {
+            return Err(PagingError::NotMapped);
+        }
         let mut done = 0;
         while done < output.len() {
             let (source, len) = self.kernel_address(addr + done)?;
@@ -671,12 +967,28 @@ impl AddressSpace {
         Ok((page.wrapping_add(offset), FRAME_SIZE - offset))
     }
 
-    /// The physical address, if other programs can have the same memory.
-    pub fn shared_address(&self, addr: usize) -> Option<usize> {
+    /// What this address means to all programs that share the memory: a number for the
+    /// memory, and the position in it. `None` if no other program can have it.
+    ///
+    /// The number is never that of a page table, which is a multiple of the page size.
+    pub fn shared_position(&self, addr: usize) -> Option<(usize, usize)> {
         let region = self.region_at(addr)?;
-        let offset = addr % FRAME_SIZE;
-        let entry = self.entry(addr - offset)?;
-        (region.backing.is_shared()).then(|| paging::frame_of(*entry).start + offset)
+        let distance = addr - region.start;
+        match &region.backing {
+            Backing::Shared(memory, offset) => {
+                Some((Arc::as_ptr(memory) as usize | 1, offset + distance))
+            }
+            Backing::File {
+                file,
+                offset,
+                is_shared: true,
+            } => {
+                let FileKey { volume, ino } = file.key();
+                let number = (volume as usize) << 40 ^ (ino as usize) << 1 | 1;
+                Some((number, offset + distance))
+            }
+            Backing::Private | Backing::File { .. } => None,
+        }
     }
 }
 
@@ -686,34 +998,6 @@ fn checked_len(len: usize) -> Result<usize, PagingError> {
         return Err(PagingError::NotMapped);
     }
     paging::checked_align_up(len, FRAME_SIZE).ok_or(PagingError::OutOfFrames)
-}
-
-fn kernel_pointer(frame: Frame) -> *mut u8 {
-    paging::phys_to_virt(frame.start) as *mut u8
-}
-
-/// A frame full of zeros.
-fn new_frame() -> Result<Frame, PagingError> {
-    let frame = frame_allocator::allocate_frame().ok_or(PagingError::OutOfFrames)?;
-    // SAFETY: nobody else knows this frame.
-    unsafe { kernel_pointer(frame).write_bytes(0, FRAME_SIZE) };
-    Ok(frame)
-}
-
-fn share_frame(frame: Frame) -> Result<(), PagingError> {
-    refcount::try_increment(frame.start).map_err(|err| match err {
-        refcount::RefcountError::Overflow => PagingError::RefcountOverflow,
-        refcount::RefcountError::OutOfMemory | refcount::RefcountError::UntrackedFrame => {
-            PagingError::RefcountUnavailable
-        }
-    })
-}
-
-/// Drops one reference to a frame and frees it with the last one.
-fn release_frame(frame: Frame) {
-    if refcount::decrement(frame.start) == 0 {
-        frame_allocator::free_frame(frame);
-    }
 }
 
 pub fn self_test() {
@@ -886,8 +1170,8 @@ fn test_copies() {
     assert_eq!(read_number(&mut first, own), Ok(1), "not a copy");
     assert_eq!(read_number(&mut first, shared), Ok(2), "not shared");
     assert_eq!(read_number(&mut first, shared + FRAME_SIZE), Ok(2));
-    assert!(first.shared_address(own).is_none());
-    assert!(first.shared_address(shared + 4) == second.shared_address(shared + 4));
+    assert!(first.shared_position(own).is_none());
+    assert!(first.shared_position(shared + 4) == second.shared_position(shared + 4));
     first.destroy();
     assert_eq!(read_number(&mut second, own), Ok(2));
     assert_eq!(read_number(&mut second, shared), Ok(2));

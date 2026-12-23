@@ -23,6 +23,8 @@ pub struct MemFs {
     nodes: Vec<Option<Node>>,
     pages_used: usize,
     pages_limit: usize,
+    /// Files that are gone, for `Vfs` to forget them, too.
+    pub deleted: Vec<Ino>,
 }
 
 struct Node {
@@ -120,6 +122,7 @@ impl MemFs {
             nodes: Vec::from([Some(node)]),
             pages_used: 0,
             pages_limit: limit / PAGE,
+            deleted: Vec::new(),
         }
     }
 
@@ -188,6 +191,7 @@ impl MemFs {
         {
             self.pages_used -= node.content.pages();
             self.nodes[ino as usize - 1] = None;
+            self.deleted.push(ino);
         }
     }
 

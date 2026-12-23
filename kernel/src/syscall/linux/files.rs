@@ -135,6 +135,7 @@ pub(super) fn errno(err: VfsError) -> i64 {
         VfsError::CrossDevice => EXDEV,
         VfsError::ReadOnly => EROFS,
         VfsError::Busy => EBUSY,
+        VfsError::TextBusy => ETXTBSY,
         VfsError::Deadlock => EDEADLK,
         VfsError::NoDevice => ENXIO,
         VfsError::NotTerminal => ENOTTY,

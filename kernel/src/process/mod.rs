@@ -403,6 +403,16 @@ fn with_table<T>(f: impl FnOnce(&mut ProcessTable) -> T) -> T {
     f(&mut PROCESS_TABLE.lock())
 }
 
+/// The memory of all programs.
+pub fn memories() -> Vec<Arc<Memory>> {
+    with_table(|table| {
+        let processes = table.processes.iter();
+        processes
+            .filter_map(|process| process.memory.clone())
+            .collect()
+    })
+}
+
 pub fn current_pid() -> Option<Pid> {
     sched::current_process()
 }
@@ -445,7 +455,7 @@ pub fn start_init(path: &str) -> Result<(), ExecError> {
     let args = Vec::from([name.clone()]);
     let image = image::load(path.into(), args, &[], Credentials::root())?;
     let files = init_files();
-    let memory = Memory::new(image.address_space);
+    let memory = image.memory;
     let pid = next_id();
     let frame = start_frame(&image.start);
     let handle = Thread::for_program(
@@ -582,7 +592,13 @@ pub fn fork(frame: &TrapFrame, fs_base: Option<u64>, lends_memory: bool) -> Resu
     })
     .flatten()
     .ok_or(ForkError::OutOfMemory)?;
-    if let Err(_child) = with_table(|table| table.add(child)) {
+    if lends_memory && let Some(memory) = &child.memory {
+        memory.lend();
+    }
+    if let Err(child) = with_table(|table| table.add(child)) {
+        if let Some(memory) = &child.memory {
+            memory.leave();
+        }
         return Err(ForkError::OutOfMemory);
     }
     sched::start(handle);
@@ -662,14 +678,12 @@ pub fn exec(
 ) -> Result<(), ExecError> {
     let image = image::load(program, args, env, current_credentials())?;
     let start = image.start;
-    let memory = Memory::new(image.address_space);
+    let memory = image.memory;
     if !end_other_threads() {
         // The program ends anyway, or another thread replaces it.
         return Err(ExecError::OutOfMemory);
     }
-    if let Some(old) = sched::current().and_then(Thread::memory) {
-        old.flush_all();
-    }
+    let old = sched::current().and_then(Thread::memory);
     sched::replace_memory(Some(Arc::clone(&memory)));
     sched::reset_registers();
     // What is removed is dropped after the table is free again.
@@ -685,6 +699,9 @@ pub fn exec(
     });
     if let Some((_, _, closed)) = &removed {
         closed.iter().for_each(files::release_records);
+    }
+    if let Some(old) = old {
+        old.leave();
     }
     return_memory();
     *frame = start_frame(&start);
@@ -792,11 +809,11 @@ pub fn exit_thread(status: i32) -> ! {
 /// Gives back everything that a process had. Its last thread does this.
 fn finish_process(pid: Pid) {
     leave_terminal();
-    if let Some(memory) = sched::current().and_then(Thread::memory) {
-        memory.flush_all();
-    }
-    // Leaves the memory before it goes.
+    let memory = sched::current().and_then(Thread::memory);
     sched::replace_memory(None);
+    if let Some(memory) = memory {
+        memory.leave();
+    }
     let resources = with_table(|table| {
         let process = table.get_mut(pid)?;
         Some((

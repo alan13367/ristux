@@ -17,7 +17,7 @@ use alloc::{
 };
 use ristux_userland::{
     alloc_impl,
-    checks::{Checks, micros, spawn, status_of, wait},
+    checks::{Checks, exited, free_memory, memory_info, micros, sleep, spawn, status_of, wait},
     sys,
 };
 
@@ -35,19 +35,6 @@ impl Numbers {
 
 fn heap_end() -> usize {
     sys::brk(0) as usize
-}
-
-/// Free memory of the computer in KiB.
-fn free_memory() -> usize {
-    let fd = sys::open(c"/proc/meminfo".as_ptr().cast(), 0, 0) as i32;
-    let mut data = [0; 1024];
-    let len = sys::read(fd, &mut data).max(0) as usize;
-    let _ = sys::close(fd);
-    let text = core::str::from_utf8(&data[..len]).unwrap_or_default();
-    text.lines()
-        .find_map(|line| line.strip_prefix("MemFree:")?.split_whitespace().next())
-        .and_then(|number| number.parse().ok())
-        .unwrap_or(0)
 }
 
 /// A block filled with a byte, which shows when somebody else writes to it.
@@ -444,7 +431,454 @@ fn check_sharing(checks: &mut Checks) {
     let _ = sys::munmap(shared, 3 * PAGE);
 }
 
+const READ_WRITE: i32 = 2;
+const CREATE: i32 = 0o100;
+const TRUNCATE: i32 = 0o1000;
+const SIGBUS: i32 = 7;
+const HOLE: i32 = 3;
+const ETXTBSY: isize = -26;
+const FILE_STEP: usize = 97;
+
+fn with_path<T>(path: &str, f: impl FnOnce(*const u8) -> T) -> T {
+    f(format!("{path}\0").as_ptr())
+}
+
+fn open(path: &str, flags: i32) -> i32 {
+    with_path(path, |path| sys::open(path, flags, 0o755)) as i32
+}
+
+fn unlink(path: &str) {
+    let _ = with_path(path, sys::unlink);
+}
+
+fn write_at(fd: i32, data: &[u8], offset: usize) -> bool {
+    let mut done = 0;
+    while done < data.len() {
+        let count = sys::pwrite64(fd, &data[done..], (offset + done) as i64);
+        if count <= 0 {
+            return false;
+        }
+        done += count as usize;
+    }
+    true
+}
+
+fn read_at(fd: i32, offset: usize, len: usize) -> Vec<u8> {
+    let mut data = vec![0; len];
+    let mut done = 0;
+    while done < len {
+        let count = sys::pread64(fd, &mut data[done..], (offset + done) as i64);
+        if count <= 0 {
+            break;
+        }
+        done += count as usize;
+    }
+    data.truncate(done);
+    data
+}
+
+fn map_file(fd: i32, len: usize, rights: i32, flags: i32) -> usize {
+    sys::mmap(0, len, rights, flags, fd, 0) as usize
+}
+
+/// A copy of mapped memory.
+fn bytes(addr: usize, len: usize) -> Vec<u8> {
+    (addr..addr + len).map(get).collect()
+}
+
+fn check_files(checks: &mut Checks) {
+    for place in ["/root", "/tmp"] {
+        checks.place = place;
+        let path = format!("{place}/mem_check.data");
+        check_file(checks, &path);
+        check_random_changes(checks, &path);
+        check_file_futex(checks, &path);
+        check_writers(checks, &path);
+        check_programs(checks, place);
+    }
+    checks.place = "";
+    check_shortage(checks, "/root/mem_check.data");
+}
+
+fn check_file(checks: &mut Checks, path: &str) {
+    let fd = open(path, READ_WRITE | CREATE | TRUNCATE);
+    let content: Vec<u8> = (0..3 * PAGE + 100).map(|index| (index / 7) as u8).collect();
+    checks.that("write a file", write_at(fd, &content, 0));
+    let shared = map_file(fd, 6 * PAGE, READ | WRITE, SHARED);
+    let private = map_file(fd, 6 * PAGE, READ | WRITE, PRIVATE);
+    let is_same = |addr| bytes(addr, content.len()) == content;
+    checks.that("map it", is_same(shared) && is_same(private));
+    checks.is("zeros after the end", get(shared + content.len()).into(), 0);
+    let status = use_address(shared + 4 * PAGE, false);
+    checks.is("a page after the end", status as isize, SIGBUS as isize);
+
+    let _ = write_at(fd, b"written", 5000);
+    checks.that("write to it", bytes(shared + 5000, 7) == b"written");
+    put(shared + 9000, 201);
+    checks.that("change the memory", read_at(fd, 9000, 1) == [201]);
+    put(private + 9001, 202);
+    let kept = content[9001];
+    checks.that("change a copy", read_at(fd, 9001, 1) == [kept]);
+    checks.that("that has both", get(private + 9000) == 201);
+    // Another program that opens the file itself
+    let status = status_of(|| {
+        let fd = open(path, READ_WRITE);
+        let own = map_file(fd, PAGE, READ | WRITE, SHARED);
+        put(own + 1, 99);
+        i32::from(own == shared)
+    });
+    checks.that(
+        "another program",
+        status == exited(0) && get(shared + 1) == 99,
+    );
+    let status = status_of(|| {
+        put(shared + 2, 98);
+        put(private + 2, 97);
+        0
+    });
+    checks.that("a child", status == 0 && get(shared + 2) == 98);
+    checks.that("has its own copy", get(private + 2) == 98);
+    checks.is("save it", sys::fsync(fd), 0);
+    put(shared + 3, 96);
+    checks.that("and go on", read_at(fd, 3, 1) == [96]);
+
+    // Less, and more again
+    put(private + 2 * PAGE + 1, 1);
+    put(shared + 3 * PAGE + 200, 55);
+    let _ = sys::ftruncate(fd, (PAGE + 10) as i64);
+    checks.that("the last page is cut", get(shared + PAGE + 10) == 0);
+    let gone = |addr: usize| use_address(addr + 2 * PAGE + 1, false);
+    checks.is("the rest is gone", gone(shared) as isize, SIGBUS as isize);
+    checks.is("also copies", gone(private) as isize, SIGBUS as isize);
+    let _ = sys::ftruncate(fd, 5 * PAGE as i64);
+    let is_zero = |addr| {
+        bytes(addr + PAGE + 10, 4 * PAGE - 10)
+            .iter()
+            .all(|byte| *byte == 0)
+    };
+    checks.that("zeros when it grows", is_zero(shared) && is_zero(private));
+    put(shared + 4 * PAGE, 9);
+    checks.that("that can be used", read_at(fd, 4 * PAGE, 1) == [9]);
+    let _ = sys::fallocate(fd, HOLE, 3, 5000);
+    let is_hole = (3..5003).all(|index| get(shared + index) == 0);
+    checks.that("a hole", is_hole && get(shared + 2) == 98);
+
+    // Without a name and without a descriptor, it is still there.
+    unlink(path);
+    let _ = sys::close(fd);
+    put(shared + 2 * PAGE, 77);
+    checks.that("a deleted file", get(shared) == content[0]);
+    let _ = sys::munmap(shared, 6 * PAGE);
+    let _ = sys::munmap(private, 6 * PAGE);
+    let fd = open(path, READ_WRITE | CREATE | TRUNCATE);
+    let _ = sys::ftruncate(fd, 5 * PAGE as i64);
+    let is_empty = read_at(fd, 0, 5 * PAGE).iter().all(|byte| *byte == 0);
+    checks.that("a new one is empty", is_empty);
+
+    let read_only = open(path, 0);
+    let denied = sys::mmap(0, PAGE, READ | WRITE, SHARED, read_only, 0);
+    checks.is("without the right to write", denied, -13);
+    let addr = map_file(read_only, PAGE, READ, SHARED);
+    checks.is("nor later", sys::mprotect(addr, PAGE, READ | WRITE), -13);
+    let _ = (sys::munmap(addr, PAGE), sys::close(read_only));
+    let directory = open("/root", 0);
+    let denied = sys::mmap(0, PAGE, READ, PRIVATE, directory, 0);
+    checks.is("a directory", denied, -19);
+    let _ = (sys::close(directory), sys::close(fd));
+    unlink(path);
+}
+
+/// Changes a file in all ways at random, and compares it with a simple list of bytes.
+fn check_random_changes(checks: &mut Checks, path: &str) {
+    const PAGES: usize = 40;
+    const LIMIT: usize = PAGES * PAGE;
+    let fd = open(path, READ_WRITE | CREATE | TRUNCATE);
+    let shared = map_file(fd, LIMIT, READ | WRITE, SHARED);
+    let mut model: Vec<u8> = Vec::new();
+    let mut numbers = Numbers(0xf11e);
+    let mut wrong = None;
+    for round in 0..3000 {
+        let kind = numbers.next(20);
+        let start = numbers.next(LIMIT - 1);
+        let most = 1 << (1 + numbers.next(16));
+        let len = 1 + numbers.next(most.min(LIMIT - start));
+        let mark = 1 + numbers.next(255) as u8;
+        let end = (start + len).min(model.len());
+        let is_right = match kind {
+            0..4 => {
+                model.resize(model.len().max(start + len), 0);
+                model[start..start + len].fill(mark);
+                write_at(fd, &vec![mark; len], start)
+            }
+            4..8 if start < end => {
+                (start..end).for_each(|index| put(shared + index, mark));
+                model[start..end].fill(mark);
+                true
+            }
+            8..12 => read_at(fd, start, len) == model.get(start..end).unwrap_or_default(),
+            12..16 if start < end => bytes(shared + start, end - start) == model[start..end],
+            16 => {
+                model.resize(start, 0);
+                sys::ftruncate(fd, start as i64) == 0
+            }
+            17 if start < end => {
+                model[start..end].fill(0);
+                sys::fallocate(fd, HOLE, start as i64, len as i64) == 0
+            }
+            18 => sys::fsync(fd) == 0,
+            // Behind the end, but still in the last page: nobody may ever see it.
+            19 if model.len() % PAGE != 0 => {
+                put(shared + model.len(), mark);
+                true
+            }
+            _ => true,
+        };
+        if !is_right {
+            wrong = Some((round, kind));
+            break;
+        }
+    }
+    checks.that(
+        &format!("3000 random changes {wrong:?}"),
+        wrong.is_none() && read_at(fd, 0, LIMIT) == model,
+    );
+    let _ = sys::munmap(shared, LIMIT);
+    let _ = sys::fsync(fd);
+    checks.that("the same afterwards", read_at(fd, 0, LIMIT) == model);
+    let _ = sys::close(fd);
+    unlink(path);
+}
+
+/// Two programs wait for each other in a file that each of them has mapped itself.
+fn check_file_futex(checks: &mut Checks, path: &str) {
+    let fd = open(path, READ_WRITE | CREATE | TRUNCATE);
+    let _ = sys::ftruncate(fd, 2 * PAGE as i64);
+    let take_turns = |own: u32| {
+        let area = map_file(fd, 2 * PAGE, READ | WRITE, SHARED);
+        // SAFETY: the mapping stays, and is only used through atomics.
+        let turn = unsafe { AtomicU32::from_ptr((area + PAGE) as *mut u32) };
+        for _ in 0..500 {
+            while turn.load(Ordering::SeqCst) != own {
+                let _ = sys::futex(turn.as_ptr(), 0, 1 - own as i32, core::ptr::null());
+            }
+            turn.store(1 - own, Ordering::SeqCst);
+            let _ = sys::futex(turn.as_ptr(), 1, 1, core::ptr::null());
+        }
+        0
+    };
+    let child = spawn(|| take_turns(1));
+    let is_right = take_turns(0) == 0 && wait(child, 0).1 == 0;
+    checks.that("taking turns", is_right);
+    let _ = sys::close(fd);
+    unlink(path);
+}
+
+/// Several programs change their own parts of the same pages, while they are saved.
+fn check_writers(checks: &mut Checks, path: &str) {
+    const PAGES: usize = 16;
+    const ROUNDS: usize = 150;
+    let fd = open(path, READ_WRITE | CREATE | TRUNCATE);
+    let _ = sys::ftruncate(fd, (PAGES * PAGE) as i64);
+    let run = |own: usize| {
+        let area = map_file(fd, PAGES * PAGE, READ | WRITE, SHARED);
+        let mut is_right = true;
+        for round in 1..=ROUNDS {
+            for page in 0..PAGES {
+                let position = page * PAGE + own * 100;
+                is_right &= get(area + position) == (round - 1) as u8;
+                if round % 2 == 0 {
+                    put(area + position, round as u8);
+                } else {
+                    is_right &= write_at(fd, &[round as u8], position);
+                }
+            }
+            if round % 10 == own {
+                is_right &= sys::fsync(fd) == 0;
+            }
+        }
+        i32::from(!is_right)
+    };
+    let children: Vec<isize> = (0..4).map(|own| spawn(|| run(own))).collect();
+    let is_right = children
+        .into_iter()
+        .fold(true, |is_right, child| wait(child, 0).1 == 0 && is_right);
+    let data = read_at(fd, 0, PAGES * PAGE);
+    let is_complete =
+        (0..PAGES * 4).all(|index| data[index / 4 * PAGE + index % 4 * 100] == ROUNDS as u8);
+    checks.that("four programs at once", is_right && is_complete);
+    let _ = sys::close(fd);
+    unlink(path);
+}
+
+/// Runs a program with one argument.
+fn run(path: &str, argument: &str) -> i32 {
+    let (path, argument) = (format!("{path}\0"), format!("{argument}\0"));
+    status_of(|| {
+        let args = [path.as_ptr(), argument.as_ptr(), core::ptr::null()];
+        let env = [core::ptr::null()];
+        exited(0) - sys::execve(path.as_ptr(), args.as_ptr(), env.as_ptr()) as i32
+    })
+}
+
+fn check_programs(checks: &mut Checks, place: &str) {
+    let path = format!("{place}/mem_check.program");
+    let source = open("/bin/mem_check", 0);
+    let program = read_at(source, 0, 1 << 20);
+    let _ = sys::close(source);
+    let fd = open(&path, READ_WRITE | CREATE | TRUNCATE);
+    let _ = write_at(fd, &program, 0);
+    let busy = exited(-ETXTBSY as i32);
+    checks.is(
+        "run what is open",
+        run(&path, "wait") as isize,
+        busy as isize,
+    );
+    let _ = sys::close(fd);
+    checks.is("run it", run(&path, "quit") as isize, exited(42) as isize);
+
+    let child = spawn(|| run(&path, "wait") >> 8);
+    let _ = sleep(100);
+    checks.is(
+        "change what runs",
+        open(&path, READ_WRITE) as isize,
+        ETXTBSY,
+    );
+    let cut = open(&path, TRUNCATE) as isize;
+    checks.is("cut it off", cut, ETXTBSY);
+    // Another file with the same name is fine.
+    unlink(&path);
+    let fd = open(&path, READ_WRITE | CREATE | TRUNCATE);
+    checks.that("replace it", write_at(fd, &[0; 10_000], 0));
+    let _ = sys::close(fd);
+    checks.is("it runs on", wait(child, 0).1 as isize, exited(42) as isize);
+    checks.is(
+        "no program",
+        run(&path, "wait") as isize,
+        exited(8) as isize,
+    );
+    unlink(&path);
+
+    let start = micros();
+    let is_right = (0..100).all(|_| run("/bin/mem_check", "quit") == exited(42));
+    let time = (micros() - start) / 100;
+    checks.that(&format!("100 programs ({time} us each)"), is_right);
+}
+
+/// Two programs change all of a file and save it bit by bit, while there is no room for all
+/// of it in memory. Writes the same as `check_shortage` in the end.
+fn check_saving(checks: &mut Checks, fd: i32, len: usize) {
+    const STEP: usize = 64 * PAGE;
+    let save = |half: usize| {
+        let area = map_file(fd, len, READ | WRITE, SHARED);
+        for start in (half * len / 2..(half + 1) * len / 2).step_by(STEP) {
+            for change in [1, 0] {
+                (start..start + STEP).step_by(PAGE).for_each(|page| {
+                    let old = get(area + page);
+                    put(area + page, old ^ 0x55);
+                    put(area + page + 1, change);
+                });
+                if sys::msync(area + start, STEP, 4) != 0 {
+                    return 1;
+                }
+            }
+        }
+        0
+    };
+    let children = [0, 1].map(|half| spawn(|| save(half)));
+    let is_saved = children.map(|child| wait(child, 0).1 == 0) == [true; 2];
+    checks.that("save without room for all of it", is_saved);
+    let area = map_file(fd, len, READ | WRITE, SHARED);
+    let is_right = (0..len).step_by(PAGE).all(|page| {
+        let is_zero = get(area + page + 1) == 0;
+        put(area + page + 1, file_byte(page + 1));
+        is_zero && get(area + page) == file_byte(page)
+    });
+    checks.that("nothing of it is lost", is_right);
+    let _ = sys::munmap(area, len);
+}
+
+/// What the file of `check_shortage` has at a position: only some bytes are not zero.
+fn file_byte(index: usize) -> u8 {
+    if index % FILE_STEP == 0 {
+        (index / PAGE * 31 + index % 251) as u8
+    } else {
+        0
+    }
+}
+
+/// Files in memory make room for programs, and come back from the disk.
+fn check_shortage(checks: &mut Checks, path: &str) {
+    const LEN: usize = 24 << 20;
+    // More would only take time.
+    const MOST: usize = 4 << 20;
+    /// What stays for the page tables and for other programs, in KiB.
+    const LEFT: usize = 10 << 10;
+    let fd = open(path, READ_WRITE | CREATE | TRUNCATE);
+    let _ = sys::ftruncate(fd, LEN as i64);
+    let area = map_file(fd, LEN, READ | WRITE, SHARED);
+    if (area as isize) < 0 {
+        checks.is("map a big file", area as isize, 0);
+        return;
+    }
+    (0..LEN)
+        .step_by(FILE_STEP)
+        .for_each(|index| put(area + index, file_byte(index)));
+    let _ = sys::munmap(area, LEN);
+    checks.is("nothing is dirty", memory_info("Dirty:") as isize, 0);
+    let cached = memory_info("Cached:");
+    checks.that("it is in memory", cached >= LEN / 1024);
+
+    let available = free_memory();
+    if available > MOST {
+        checks.that("too much memory for the rest", true);
+    } else {
+        let len = (available - LEFT) << 10;
+        let block = map_private(len);
+        (0..len)
+            .step_by(PAGE)
+            .for_each(|index| put(block + index, 1));
+        let left = memory_info("Cached:");
+        checks.that(
+            &format!(
+                "use {} MiB (cache: {} to {} MiB)",
+                len >> 20,
+                cached >> 10,
+                left >> 10
+            ),
+            left <= LEFT,
+        );
+        let is_kept = (0..len).step_by(PAGE).all(|index| get(block + index) == 1);
+        checks.that("all of it is usable", is_kept);
+        check_saving(checks, fd, LEN);
+        let _ = sys::munmap(block, len);
+    }
+    let start = micros();
+    let area = map_file(fd, LEN, READ, PRIVATE);
+    let is_same = (0..LEN)
+        .step_by(FILE_STEP)
+        .all(|index| get(area + index) == file_byte(index));
+    let time = (micros() - start) / 1000;
+    checks.that(&format!("it comes back ({time} ms)"), is_same);
+    let _ = sys::munmap(area, LEN);
+    let _ = sys::close(fd);
+    let before = memory_info("Cached:");
+    unlink(path);
+    checks.that(
+        "deleted files leave memory",
+        memory_info("Cached:") + LEN / 1024 <= before,
+    );
+}
+
 fn main(args: &[&[u8]]) -> i32 {
+    // What `check_programs` starts
+    match args.get(1).copied() {
+        Some(b"quit") => return 42,
+        Some(b"wait") => {
+            let _ = sleep(400);
+            return 42;
+        }
+        _ => {}
+    }
     let is_verbose = args.get(1) == Some(&b"verbose".as_slice());
     let mut checks = Checks::new("mem_check", is_verbose);
     for check in [
@@ -452,6 +886,7 @@ fn main(args: &[&[u8]]) -> i32 {
         check_mappings,
         check_amounts,
         check_sharing,
+        check_files,
     ] {
         check(&mut checks);
     }
