@@ -17,3 +17,6 @@ multiboot2_header:
     .short 0
     .long 8
 multiboot2_header_end:
+
+// Other assembly can follow in the same object, and must not end up in this section.
+.text

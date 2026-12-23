@@ -24,6 +24,7 @@ const DEAD: u8 = 2;
 
 global_asm!(
     r#"
+.text
 // Saves the registers that a function must keep, and continues where the other
 // stack was left. rdi: where to store this stack pointer, rsi: the other one.
 .global switch_stacks

@@ -48,6 +48,11 @@ SECTIONS
 
     __kernel_end = .;
 
+    /* The low addresses go away once programs run, so only the boot code can be there. */
+    ASSERT(page_fault_stub > __kernel_start, "interrupt handlers are at a low address")
+    ASSERT(switch_stacks > __kernel_start, "switch_stacks is at a low address")
+    ASSERT(uaccess_copy > __kernel_start, "uaccess_copy is at a low address")
+
     /DISCARD/ :
     {
         *(.eh_frame_hdr)

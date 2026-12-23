@@ -271,3 +271,6 @@ __ap_trampoline_end:
 .set AP_GDT_DESCRIPTOR_OFFSET, ap_gdt_descriptor - __ap_trampoline_start
 
 .code64
+
+// Other assembly can follow in the same object, and must not end up in this section.
+.text

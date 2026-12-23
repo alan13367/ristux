@@ -15,6 +15,7 @@ const SYSCALL_CLEARED_FLAGS: u64 = 0x4_7700;
 
 global_asm!(
     r#"
+.text
 .macro push_registers
     push r15
     push r14

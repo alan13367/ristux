@@ -23,6 +23,7 @@ static HAS_SMAP: AtomicBool = AtomicBool::new(false);
 
 global_asm!(
     r#"
+.text
 .global uaccess_copy
 .global uaccess_copy_access
 .global uaccess_copy_fault
