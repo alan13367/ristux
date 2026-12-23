@@ -78,6 +78,7 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     boot_config::init(boot_info.command_line());
     tty::configure_keyboard_layout(boot_info.command_line());
     acpi::init(boot_info.acpi_rsdp());
+    power::init();
     time::init();
     entropy::init();
     drivers::framebuffer::init(boot_info.framebuffer());

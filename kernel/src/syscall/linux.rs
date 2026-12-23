@@ -75,6 +75,8 @@ pub const NR_kill: u64 = 62;
 pub const NR_uname: u64 = 63;
 pub const NR_fcntl: u64 = 72;
 pub const NR_fsync: u64 = 74;
+pub const NR_fdatasync: u64 = 75;
+pub const NR_sync: u64 = 162;
 pub const NR_truncate: u64 = 76;
 pub const NR_ftruncate: u64 = 77;
 pub const NR_getdents: u64 = 78;
@@ -162,6 +164,7 @@ pub const NR_ristux_thread_create: u64 = 451;
 const ESRCH: i64 = -3;
 const EPERM: i64 = -1;
 const EINTR: i64 = -4;
+const EIO: i64 = -5;
 const EBADF: i64 = -9;
 const ECHILD: i64 = -10;
 const E2BIG: i64 = -7;
@@ -437,7 +440,11 @@ pub extern "C" fn linux_syscall_dispatch_frame(frame: &mut SyscallInterruptFrame
         NR_wait4 => linux_wait4(frame, a0 as i64, a1 as usize, a2 as i32, a3 as usize),
         NR_uname => linux_uname(a0 as usize),
         NR_fcntl => linux_fcntl(a0 as usize, a1 as i32, a2 as u64),
-        NR_fsync => linux_fsync(a0 as usize),
+        NR_fsync | NR_fdatasync => linux_fsync(a0 as usize),
+        NR_sync => {
+            let _ = crate::storage::block::flush();
+            Ok(0)
+        }
         NR_truncate => linux_truncate(a0 as usize, a1 as i64),
         NR_ftruncate => linux_ftruncate(a0 as usize, a1 as i64),
         NR_getdents | NR_getdents64 => linux_getdents64(a0 as usize, a1 as usize, a2 as usize),
@@ -1378,10 +1385,9 @@ fn linux_flock(fd: usize, operation: i32) -> Result<u64, i64> {
 }
 
 fn linux_fsync(fd: usize) -> Result<u64, i64> {
-    if process::user_vfs_fd(fd).is_some() {
-        return Ok(0);
-    }
-    Err(EBADF)
+    process::user_vfs_fd(fd).ok_or(EBADF)?;
+    crate::storage::block::flush().map_err(|_| EIO)?;
+    Ok(0)
 }
 
 fn linux_truncate(path_ptr: usize, len: i64) -> Result<u64, i64> {

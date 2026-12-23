@@ -129,6 +129,16 @@ pub fn write_sectors(sector: u64, count: u32, buf: &[u8]) -> Result<(), BlockErr
     }
 }
 
+/// Returns once all earlier writes would survive a power cut.
+pub fn flush() -> Result<(), BlockError> {
+    match &*DISK.lock() {
+        Disk::Sata => ahci::flush(),
+        // The VirtIO driver does not accept the feature for a write cache, so
+        // the host has to save each write before it reports it as done.
+        Disk::None | Disk::VirtIo | Disk::Memory(_) => Ok(()),
+    }
+}
+
 fn read_cached(
     sector: u64,
     count: u32,

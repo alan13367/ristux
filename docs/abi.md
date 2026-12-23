@@ -141,7 +141,8 @@ The current Linux-like syscall surface is:
 | 63 | `uname` | Writes Linux-compatible fixed-width system identity fields. |
 | 72 | `fcntl` | `F_GETFL`, `F_SETFL`, `F_GETFD`, and `F_SETFD`. |
 | 73 | `flock` | Always succeeds and does not lock anything. |
-| 74 | `fsync` | Always succeeds and does not flush anything. |
+| 74 | `fsync` | Writes are never held back in memory, so this only makes the drive empty its own cache. `EIO` if that fails. |
+| 75 | `fdatasync` | Same as `fsync`. |
 | 76 | `truncate` | Path-based file resize with write-permission checks. |
 | 77 | `ftruncate` | Descriptor-based file resize. |
 | 78 | `getdents` | Alias of the `getdents64` implementation. |
@@ -186,8 +187,9 @@ The current Linux-like syscall surface is:
 | 138 | `fstatfs` | Reports filesystem block/inode capacity and availability for a descriptor. |
 | 158 | `arch_prctl` | `ARCH_SET_FS` and `ARCH_GET_FS` for thread-local storage. |
 | 160 | `setrlimit` | Updates supported per-process resource limits. |
+| 162 | `sync` | Makes the drive empty its own cache. |
 | 165 | `mount` | Root only; accepts only an ext2 filesystem on `/`. |
-| 169 | `reboot` | Restart, halt, and power off. Power-off works only in virtual machines. |
+| 169 | `reboot` | Restart, halt, and power off. Power-off uses ACPI and first empties the drive's cache. |
 | 170 | `sethostname` | Root-only host nodename update used by `uname` and `hostname`. |
 | 186 | `gettid` | Current thread id. |
 | 201 | `time` | Seconds since Unix epoch. |
@@ -363,8 +365,8 @@ These are explicit non-guarantees of the current ABI:
   in full when they are created, and shared ones are written back by `msync` or
   on unmap.
 - There is no dynamic linking at program start.
-- `fsync` and `flock` succeed without doing anything, so programs cannot rely on
-  them for durability or locking.
+- `flock` succeeds without doing anything, so programs cannot rely on it for
+  locking.
 - User programs run on one CPU, whatever the number of CPUs started.
 - Socket coverage is enough for the current TCP/UDP fixtures, not a complete
   POSIX networking ABI.

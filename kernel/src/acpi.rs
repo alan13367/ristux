@@ -47,23 +47,38 @@ fn find_root(rsdp: AcpiRsdp) -> Option<RootTable> {
 }
 
 /// Returns the first table with this signature, header included.
-pub fn table(signature: &[u8; 4]) -> Option<&'static [u8]> {
-    let root = (*ROOT.lock())?;
-    let kind = if root.entry_size == 8 {
-        b"XSDT"
-    } else {
-        b"RSDT"
-    };
-    load(root.address, kind)?[HEADER_SIZE..]
-        .chunks_exact(root.entry_size)
-        .find_map(|entry| {
-            let address = if root.entry_size == 8 {
+pub fn table(signature: &'static [u8; 4]) -> Option<&'static [u8]> {
+    tables(signature).next()
+}
+
+fn tables(signature: &'static [u8; 4]) -> impl Iterator<Item = &'static [u8]> {
+    let root = *ROOT.lock();
+    let entry_size = root.map_or(8, |root| root.entry_size);
+    let kind = if entry_size == 8 { b"XSDT" } else { b"RSDT" };
+    root.and_then(|root| load(root.address, kind))
+        .map_or(&[][..], |table| &table[HEADER_SIZE..])
+        .chunks_exact(entry_size)
+        .filter_map(move |entry| {
+            let address = if entry_size == 8 {
                 read_u64(entry, 0)? as usize
             } else {
                 read_u32(entry, 0)? as usize
             };
             load(address, signature)
         })
+}
+
+/// The bytecode of the DSDT and all SSDTs, without their headers.
+pub fn definition_blocks() -> impl Iterator<Item = &'static [u8]> {
+    // The DSDT is not in the root table. The power table points to it, in newer
+    // versions with 64 bits.
+    let main = table(b"FACP").and_then(|fadt| {
+        let newer = read_u64(fadt, 140).and_then(|address| load(address as usize, b"DSDT"));
+        newer.or_else(|| load(read_u32(fadt, 40)? as usize, b"DSDT"))
+    });
+    main.into_iter()
+        .chain(tables(b"SSDT"))
+        .map(|table| &table[HEADER_SIZE..])
 }
 
 fn load(address: usize, signature: &[u8; 4]) -> Option<&'static [u8]> {

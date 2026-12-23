@@ -50,7 +50,9 @@ const SIGNATURE_DISK: u32 = 0x0000_0101;
 const ATA_IDENTIFY: u8 = 0xec;
 const ATA_READ: u8 = 0x25;
 const ATA_WRITE: u8 = 0x35;
-const COMMAND_TIMEOUT_MS: u64 = 10_000;
+const ATA_FLUSH_CACHE: u8 = 0xea;
+/// Saving a full cache can take the longest.
+const COMMAND_TIMEOUT_MS: u64 = 30_000;
 
 /// Memory shared with the controller. Zeroed heap memory is physically
 /// contiguous and lies below 4 GiB, which every controller can address.
@@ -121,6 +123,13 @@ pub fn write_sectors(sector: u64, count: u32, input: &[u8]) -> Result<(), BlockE
         disk.command(ATA_WRITE, first, chunk.len(), true)?;
     }
     Ok(())
+}
+
+/// Makes the disk save the writes that it still keeps in its own memory.
+pub fn flush() -> Result<(), BlockError> {
+    let mut guard = DISK.lock();
+    let disk = guard.as_mut().ok_or(BlockError::NotReady)?;
+    disk.command(ATA_FLUSH_CACHE, 0, 0, false)
 }
 
 fn probe(device: &pci::PciDevice) -> Option<Disk> {
@@ -247,10 +256,11 @@ impl Disk {
         fis[12..14].copy_from_slice(&sectors.to_le_bytes());
 
         let data = virt_to_phys(self.memory.data.as_ptr() as usize);
-        self.memory.table.region = [data as u32, (data >> 32) as u32, 0, bytes as u32 - 1];
+        let last_byte = (bytes as u32).saturating_sub(1);
+        self.memory.table.region = [data as u32, (data >> 32) as u32, 0, last_byte];
         let table = virt_to_phys(&raw const self.memory.table as usize);
-        // Command FIS length in 32-bit words, direction, and one region.
-        let options = 5 | u32::from(to_disk) << 6 | 1 << 16;
+        // Command FIS length in 32-bit words, direction, and number of regions.
+        let options = 5 | u32::from(to_disk) << 6 | u32::from(bytes != 0) << 16;
         self.memory.command_list[..4].copy_from_slice(&[
             options,
             0,

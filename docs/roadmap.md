@@ -38,7 +38,7 @@ Ristux has not been tried on physical hardware.
 | --- | --- |
 | Tests | The `cc_*` probes print fixed "ok" lines instead of testing anything, except for a small file check in `cc_ext2`. The original C probes are in git history before commit `8467665`. `mount` also prints a fixed table. |
 | Disk writes | Every `write` to an ext2 file rewrites the whole file, so cost grows with the square of file size: 256 KiB took about 4 s in QEMU and 512 KiB about 15 s. A crash during a write can lose the file. |
-| Durability | Disk writes are not flushed from the drive's own cache, and `fsync` returns success without doing anything. `flock` also always succeeds, so it does not exclude anyone. |
+| File locks | `flock` always succeeds, so it does not exclude anyone. |
 | Starting programs | The whole file is copied into memory twice before a program runs: about 0.4 s for the 195 MB `rustc` in QEMU, and 400 MB of memory. The kernel does nothing else meanwhile, and a PS/2 keyboard can lose keys; a USB keyboard keeps up to 120. |
 | User memory | Allocators in userland and in the Rust `std` port never free, and each process heap is limited to 128 MiB. |
 | TCP | No splitting of large sends to the segment size, a receive window of 64 KiB at most, no reordering, and no congestion control. |
@@ -65,7 +65,7 @@ and platform code:
 | SATA storage through AHCI (other models use NVMe or eMMC) | Done, polled; no GPT partitions |
 | USB keyboard through xHCI | Done, also behind hubs; polled |
 | Realtek RTL8111/8168 wired network (other models use Intel i226) | Done for the RTL8168H, polled; tried on the target PC through a virtual machine |
-| ACPI power-off | Power-off ports that only exist in virtual machines |
+| ACPI power-off | Done in virtual machines; the firmware's `_PTS` method is not run |
 
 Out of scope for now: Wi-Fi, Bluetooth, GPU acceleration, audio, and suspend.
 Secure Boot has to be turned off.
@@ -98,7 +98,7 @@ Everything later depends on tests that can fail and files that stay intact.
 
 1. Replace the fixed-output `cc_*` probes with real Rust tests, using the old C
    versions as the specification.
-2. Write ext2 blocks in place, and make `fsync` real.
+2. Write ext2 blocks in place. `fsync` is done.
 3. Give userland and `std` an allocator that frees memory, and move the mmap
    area above 4 GiB.
 4. Remove the invented gateway replies. Add TCP segmentation, a larger window,
@@ -122,7 +122,7 @@ and reports all cores and RAM. This needs the owner's permission.
 1. Realtek RTL8111/8168 network. Done: DHCP, ping, and TCP work on the chip at
    100 Mbit/s. Gigabit is untested, because the cable used did not carry it.
 2. GPT partitions, then NVMe for other PCs.
-3. ACPI power-off.
+3. ACPI power-off. Done in virtual machines; untested on a physical PC.
 4. MSI/MSI-X interrupts.
 5. An installer for GPT, an EFI system partition, and SATA or NVMe disks.
 

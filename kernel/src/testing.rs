@@ -30,6 +30,10 @@ fn run() {
         "USB keyboard report self-test failed",
     );
     ensure(
+        crate::power::self_test(),
+        "ACPI power table self-test failed",
+    );
+    ensure(
         !drivers::registered_drivers().is_empty(),
         "no kernel drivers registered",
     );
