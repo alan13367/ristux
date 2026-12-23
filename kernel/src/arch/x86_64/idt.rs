@@ -67,7 +67,9 @@ syscall_interrupt_stub:
     push rbx
     push rax
     mov rdi, rsp
+    sub rsp, 8
     call \dispatch
+    add rsp, 8
     pop rax
     pop rbx
     pop rcx
@@ -109,6 +111,34 @@ general_protection_fault_stub:
 .global page_fault_stub
 page_fault_stub:
     cpu_exception_stub page_fault_dispatch
+
+.global breakpoint_stub
+breakpoint_stub:
+    push 0
+    cpu_exception_stub breakpoint_dispatch
+
+.global double_fault_stub
+double_fault_stub:
+    cpu_exception_stub double_fault_dispatch
+
+.global stack_segment_fault_stub
+stack_segment_fault_stub:
+    cpu_exception_stub stack_segment_fault_dispatch
+
+.global keyboard_interrupt_stub
+keyboard_interrupt_stub:
+    push 0
+    cpu_exception_stub keyboard_interrupt_dispatch
+
+.global tlb_shootdown_interrupt_stub
+tlb_shootdown_interrupt_stub:
+    push 0
+    cpu_exception_stub tlb_shootdown_interrupt_dispatch
+
+.global reschedule_interrupt_stub
+reschedule_interrupt_stub:
+    push 0
+    cpu_exception_stub reschedule_interrupt_dispatch
 "#
 );
 
@@ -119,6 +149,12 @@ unsafe extern "C" {
     fn invalid_opcode_stub();
     fn general_protection_fault_stub();
     fn page_fault_stub();
+    fn breakpoint_stub();
+    fn double_fault_stub();
+    fn stack_segment_fault_stub();
+    fn keyboard_interrupt_stub();
+    fn tlb_shootdown_interrupt_stub();
+    fn reschedule_interrupt_stub();
 }
 
 #[repr(C)]
@@ -191,15 +227,6 @@ impl InterruptDescriptorTable {
 struct DescriptorTablePointer {
     limit: u16,
     base: u64,
-}
-
-#[repr(C)]
-pub struct InterruptStackFrame {
-    instruction_pointer: u64,
-    code_segment: u64,
-    cpu_flags: u64,
-    stack_pointer: u64,
-    stack_segment: u64,
 }
 
 #[repr(C)]
@@ -287,14 +314,14 @@ pub fn init() {
     unsafe {
         let idt = ptr::addr_of_mut!(IDT);
         (*idt).set_handler(0, divide_error_stub as *const () as u64);
-        (*idt).set_handler(3, breakpoint_handler as *const () as u64);
+        (*idt).set_handler(3, breakpoint_stub as *const () as u64);
         (*idt).set_handler(6, invalid_opcode_stub as *const () as u64);
         (*idt).set_handler_with_ist(
             8,
-            double_fault_handler as *const () as u64,
+            double_fault_stub as *const () as u64,
             gdt::double_fault_ist(),
         );
-        (*idt).set_handler(12, stack_segment_fault_handler as *const () as u64);
+        (*idt).set_handler(12, stack_segment_fault_stub as *const () as u64);
         (*idt).set_handler(13, general_protection_fault_stub as *const () as u64);
         (*idt).set_handler(14, page_fault_stub as *const () as u64);
         (*idt).set_handler(
@@ -303,12 +330,12 @@ pub fn init() {
         );
         (*idt).set_handler(
             super::interrupts::KEYBOARD_VECTOR as usize,
-            keyboard_interrupt_handler as *const () as u64,
+            keyboard_interrupt_stub as *const () as u64,
         );
-        (*idt).set_handler(0xf0, tlb_shootdown_interrupt_handler as *const () as u64);
+        (*idt).set_handler(0xf0, tlb_shootdown_interrupt_stub as *const () as u64);
         (*idt).set_handler(
             crate::sched::reschedule_ipi_vector() as usize,
-            reschedule_interrupt_handler as *const () as u64,
+            reschedule_interrupt_stub as *const () as u64,
         );
 
         load_idt();
@@ -352,24 +379,24 @@ pub fn install_syscall_gate() {
     );
 }
 
-extern "x86-interrupt" fn breakpoint_handler(_stack_frame: InterruptStackFrame) {
+#[unsafe(no_mangle)]
+pub extern "C" fn breakpoint_dispatch(_frame: &mut CpuExceptionInterruptFrame) {
     crate::println!("breakpoint exception");
 }
 
-extern "x86-interrupt" fn double_fault_handler(
-    _stack_frame: InterruptStackFrame,
-    error_code: u64,
-) -> ! {
-    panic!("double fault exception, error code {:#x}", error_code);
+#[unsafe(no_mangle)]
+pub extern "C" fn double_fault_dispatch(frame: &mut CpuExceptionInterruptFrame) -> ! {
+    panic!(
+        "double fault exception, error code {:#x}, rip {:#x}",
+        frame.error_code, frame.rip
+    );
 }
 
-extern "x86-interrupt" fn stack_segment_fault_handler(
-    _stack_frame: InterruptStackFrame,
-    error_code: u64,
-) {
+#[unsafe(no_mangle)]
+pub extern "C" fn stack_segment_fault_dispatch(frame: &mut CpuExceptionInterruptFrame) {
     panic!(
-        "stack segment fault exception, error code {:#x}",
-        error_code
+        "stack segment fault exception, error code {:#x}, rip {:#x}",
+        frame.error_code, frame.rip
     );
 }
 
@@ -486,11 +513,13 @@ fn terminate_user_exception(
     true
 }
 
-extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStackFrame) {
+#[unsafe(no_mangle)]
+pub extern "C" fn keyboard_interrupt_dispatch(_frame: &mut CpuExceptionInterruptFrame) {
     super::interrupts::keyboard_interrupt();
 }
 
-extern "x86-interrupt" fn tlb_shootdown_interrupt_handler(_stack_frame: InterruptStackFrame) {
+#[unsafe(no_mangle)]
+pub extern "C" fn tlb_shootdown_interrupt_dispatch(_frame: &mut CpuExceptionInterruptFrame) {
     unsafe {
         let cr3: usize;
         asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
@@ -500,7 +529,8 @@ extern "x86-interrupt" fn tlb_shootdown_interrupt_handler(_stack_frame: Interrup
     }
 }
 
-extern "x86-interrupt" fn reschedule_interrupt_handler(_stack_frame: InterruptStackFrame) {
+#[unsafe(no_mangle)]
+pub extern "C" fn reschedule_interrupt_dispatch(_frame: &mut CpuExceptionInterruptFrame) {
     crate::sched::handle_reschedule_ipi();
     crate::smp::signal_eoi();
 }

@@ -2,6 +2,8 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+RUST_VERSION="${RISTUX_RUST_VERSION:-$(cat toolchain/rust-version)}"
+RUST_VERSION_RE="${RUST_VERSION//./\\.}"
 QEMU_BIN="${QEMU:-qemu-system-x86_64}"
 ISO_IMAGE="${ISO_IMAGE:-build/ristux.iso}"
 DISK_IMAGE="${DISK_IMAGE:-build/disk.img}"
@@ -10,6 +12,7 @@ REBOOT_SERIAL_LOG="${RISTUX_REBOOT_SERIAL_LOG:-/tmp/ristux-smoke-reboot-serial.l
 QEMU_FLAGS="${QEMU_FLAGS:-}"
 REBUILD="${RISTUX_SMOKE_REBUILD:-1}"
 TOOLCHAIN_ONLY="${RISTUX_SMOKE_TOOLCHAIN_ONLY:-0}"
+TOOLCHAIN_COMMAND="${RISTUX_SMOKE_TOOLCHAIN_COMMAND:-tcp}"
 SLEEP_SCALE="${RISTUX_SMOKE_SLEEP_SCALE:-1}"
 SSHD_PORT="${RISTUX_SMOKE_SSHD_PORT:-22422}"
 SSHD_PID=""
@@ -32,7 +35,7 @@ if [[ "$REBUILD" != "0" ]]; then
   make iso
 fi
 
-if [[ "$TOOLCHAIN_ONLY" == "1" ]]; then
+if [[ "$TOOLCHAIN_ONLY" == "1" && "$TOOLCHAIN_COMMAND" =~ ^tcgs?$ ]]; then
   sshd_bin="${SSHD:-/usr/sbin/sshd}"
   sshd_user="${RISTUX_SMOKE_SSHD_USER:-$(id -un)}"
   [[ "$sshd_user" =~ ^[a-z0-9._-]+$ ]] || {
@@ -40,7 +43,13 @@ if [[ "$TOOLCHAIN_ONLY" == "1" ]]; then
     exit 1
   }
   test -x "$sshd_bin"
-  ssh-keygen -q -t ed25519 -N '' -f /tmp/ristux-smoke-sshd-host-key
+  cp rootfs/testdata/ssh-smoke-id_ed25519 /tmp/ristux-smoke-sshd-host-key
+  cp rootfs/testdata/ssh-smoke-id_ed25519.pub /tmp/ristux-smoke-sshd-host-key.pub
+  chmod 600 /tmp/ristux-smoke-sshd-host-key
+  git --git-dir="$PWD/build/testdata/cargo-git-dependency" config pack.compression 0
+  git --git-dir="$PWD/build/testdata/cargo-git-dependency" config pack.reuseObjects false
+  git --git-dir="$PWD/build/testdata/cargo-git-dependency" config pack.reuseDeltas false
+  git --git-dir="$PWD/build/testdata/cargo-git-dependency" config pack.window 0
   ln -sfn "$PWD/build/testdata/cargo-git-dependency" /tmp/ristux-ssh-repo
   "$sshd_bin" -D -e -f /dev/null \
     -h /tmp/ristux-smoke-sshd-host-key \
@@ -51,6 +60,7 @@ if [[ "$TOOLCHAIN_ONLY" == "1" ]]; then
     -o PasswordAuthentication=no \
     -o KbdInteractiveAuthentication=no \
     -o UsePAM=no \
+    -o AcceptEnv=GIT_PROTOCOL \
     -o PidFile=/tmp/ristux-smoke-sshd.pid \
     -o LogLevel=VERBOSE \
     >/tmp/ristux-smoke-sshd.log 2>&1 &
@@ -143,17 +153,15 @@ set +e
   printf 'sendkey ret\n'
   sleep 3
   if [[ "$TOOLCHAIN_ONLY" == "1" ]]; then
-    send_text "tcf"
+    case "$TOOLCHAIN_COMMAND" in
+      tcp) toolchain_line="tcp" ;;
+      tcg|tcgs) toolchain_line="$TOOLCHAIN_COMMAND $sshd_user $SSHD_PORT" ;;
+      *) toolchain_line="$TOOLCHAIN_COMMAND" ;;
+    esac
+    send_text "$toolchain_line"
     sleep 1
     printf 'sendkey ret\n'
     wait_for_serial 'toolchain-smoke: done' "${RISTUX_SMOKE_CARGO_WORKSPACE_WAIT:-3600}"
-    send_text "ssh -v -p $SSHD_PORT -l $sshd_user -i /usr/share/testdata/ssh-smoke-id_ed25519 -o stricthostkeychecking=no 10.0.2.2 \"git-upload-pack '/tmp/ristux-ssh-repo' || echo ssh-git-auth-ok\" < /dev/null" "${RISTUX_SMOKE_SSH_KEY_DELAY:-0.005}"
-    sleep 1
-    printf 'sendkey ret\n'
-    wait_for_serial 'ssh: authenticated as' "${RISTUX_SMOKE_SSH_WAIT:-180}"
-    wait_for_serial 'ssh: remote command started' "${RISTUX_SMOKE_SSH_WAIT:-180}"
-    wait_for_serial 'fatal: the remote end hung up unexpectedly' "${RISTUX_SMOKE_SSH_WAIT:-180}"
-    wait_for_serial 'ssh-git-auth-ok' "${RISTUX_SMOKE_SSH_WAIT:-180}"
     printf 'quit\n'
     trap - EXIT
     exit 0
@@ -466,11 +474,18 @@ fi
 
 if [[ "$TOOLCHAIN_ONLY" == "1" ]]; then
   normalize_serial_noise "$SERIAL_LOG"
-  grep -q "TTY canonical line ready: tc" "$SERIAL_LOG"
-  grep -Eq "cargo 1\.96\.0 \([0-9a-f]+ 2026-05-25\)" "$SERIAL_LOG"
-  grep -q "ssh-client-ok" "$SERIAL_LOG"
-  grep -q "cargo-local-git-helper-ok" "$SERIAL_LOG"
-  grep -q "ssh-git-auth-ok" "$SERIAL_LOG"
+  grep -q "TTY canonical line ready: $TOOLCHAIN_COMMAND" "$SERIAL_LOG"
+  grep -Eq "cargo $RUST_VERSION_RE \([0-9a-f]+ [0-9]{4}-[0-9]{2}-[0-9]{2}\)" "$SERIAL_LOG"
+  if [[ "$TOOLCHAIN_COMMAND" == "tcp" ]]; then
+    grep -q "ssh-client-ok" "$SERIAL_LOG"
+    grep -q "Compiling identity-macro v0.1.0" "$SERIAL_LOG"
+    grep -q "^proc-macro-ok$" "$SERIAL_LOG"
+  elif [[ "$TOOLCHAIN_COMMAND" =~ ^tcgs?$ ]]; then
+    if [[ "$TOOLCHAIN_COMMAND" == "tcg" ]]; then
+      grep -q "^cargo-local-git-ok$" "$SERIAL_LOG"
+    fi
+    grep -q "^cargo-ssh-git-ok$" "$SERIAL_LOG"
+  fi
   grep -q "toolchain-smoke: done" "$SERIAL_LOG"
   ! grep -q "kernel panic" "$SERIAL_LOG"
   echo "Ristux toolchain smoke test passed"
@@ -564,12 +579,13 @@ grep -q "ristux package archive path online" "$SERIAL_LOG"
 grep -q "TTY canonical line ready: cat /pkg/packages.txt" "$SERIAL_LOG"
 grep -q "base-files 0.1.0 /etc/motd" "$SERIAL_LOG"
 grep -q "TTY canonical line ready: tc" "$SERIAL_LOG"
-grep -q "rustc 1.96.0" "$SERIAL_LOG"
+grep -q "rustc $RUST_VERSION" "$SERIAL_LOG"
 grep -q "^x86_64-unknown-ristux$" "$SERIAL_LOG"
-grep -Eq "cargo 1\.96\.0 \([0-9a-f]+ 2026-05-25\)" "$SERIAL_LOG"
-grep -q "rustdoc 1.96.0 (ristux official-bootstrap stage0)" "$SERIAL_LOG"
+grep -Eq "cargo $RUST_VERSION_RE \([0-9a-f]+ [0-9]{4}-[0-9]{2}-[0-9]{2}\)" "$SERIAL_LOG"
+grep -q "rustdoc $RUST_VERSION (ristux official-bootstrap stage0)" "$SERIAL_LOG"
 grep -q "ristux-ld: self-test linked static ELF64 ET_EXEC" "$SERIAL_LOG"
 grep -q "ristux-ld: self-test linked archive/rlib input" "$SERIAL_LOG"
+grep -q "ristux-ld: self-test linked relocatable ELF64 ET_DYN" "$SERIAL_LOG"
 grep -q "rust_host_probe: toolchain files ok" "$SERIAL_LOG"
 grep -q "rust_host_probe: manifest ok" "$SERIAL_LOG"
 grep -q "rust_host_probe: target spec ok" "$SERIAL_LOG"
@@ -608,10 +624,12 @@ grep -q "^cargo-smoke-ok$" "$SERIAL_LOG"
 grep -q "^ssh-client-ok$" "$SERIAL_LOG"
 grep -q "Compiling workspace-app v0.1.0" "$SERIAL_LOG"
 grep -q "workspace-build-script: build-script-ok" "$SERIAL_LOG"
+grep -q "Compiling identity-macro v0.1.0" "$SERIAL_LOG"
+grep -q "^proc-macro-ok$" "$SERIAL_LOG"
 grep -q "name: rustc" "$SERIAL_LOG"
 grep -q "  ristux-ld" "$SERIAL_LOG"
 grep -q "  /bin/rustc" "$SERIAL_LOG"
-grep -q "  /usr/lib/rustlib/rust-1.96.0-manifest.toml" "$SERIAL_LOG"
+grep -q "  /usr/lib/rustlib/ristux-rust-manifest.toml" "$SERIAL_LOG"
 grep -q "name: cargo" "$SERIAL_LOG"
 grep -q "  /bin/cargo" "$SERIAL_LOG"
 grep -q "name: rustdoc" "$SERIAL_LOG"

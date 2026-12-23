@@ -9,11 +9,12 @@ if [[ $# -ne 1 ]]; then
 fi
 
 output="$1"
+rust_version="${RISTUX_RUST_VERSION:-$(cat toolchain/rust-version)}"
 target="x86_64-unknown-ristux"
 probe_dir="${RISTUX_RUST_BOOTSTRAP_STAGE2_DIR:-${RISTUX_RUST_TARGET_PROBE_DIR:-/tmp/ristux-rust-bootstrap-stage2}}"
 host_rustc="$(find "$probe_dir/bootstrap-build" -type f -path '*/stage1/bin/rustc' -print 2>/dev/null | sort | tail -n 1)"
 host_linker_dir="$probe_dir/host-tools"
-host_objcopy="$(find "$HOME/.rustup/toolchains/1.96.0-"* -path '*/lib/rustlib/*/bin/rust-objcopy' -print 2>/dev/null | head -n 1)"
+host_objcopy="$(find "$HOME/.rustup/toolchains/$rust_version-"* -path '*/lib/rustlib/*/bin/rust-objcopy' -print 2>/dev/null | head -n 1)"
 
 if [[ -z "$host_rustc" || ! -x "$host_rustc" ]]; then
   echo "official stable stage1 host rustc not found under $probe_dir" >&2
@@ -24,7 +25,7 @@ if [[ ! -x "$host_linker_dir/ristux-ld" ]]; then
   exit 1
 fi
 if [[ -z "$host_objcopy" ]]; then
-  echo "Rust 1.96 host rust-objcopy was not found" >&2
+  echo "Rust $rust_version host rust-objcopy was not found; install it with: rustup component add llvm-tools --toolchain $rust_version" >&2
   exit 1
 fi
 
@@ -37,7 +38,7 @@ mkdir -p "$(dirname "$output")" "$target_dir"
   PATH="$host_linker_dir:$(dirname "$host_objcopy"):$PATH" \
     RUSTC="$host_rustc" \
     CARGO_TARGET_DIR="$target_dir" \
-    cargo +1.96.0 build \
+    cargo "+$rust_version" build \
       --locked \
       --manifest-path "$manifest" \
       --target "$target" \

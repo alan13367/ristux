@@ -1,6 +1,8 @@
 CARGO ?= cargo
 RUSTC ?= rustc
 HOST_TOOL_RUSTFLAGS ?= -O
+RUST_VERSION := $(shell cat toolchain/rust-version)
+export RISTUX_RUST_VERSION := $(RUST_VERSION)
 GRUB_FILE ?= $(shell command -v grub-file 2>/dev/null || command -v i686-elf-grub-file 2>/dev/null || command -v x86_64-elf-grub-file 2>/dev/null || printf grub-file)
 GRUB_MKRESCUE ?= $(shell command -v grub-mkrescue 2>/dev/null || command -v i686-elf-grub-mkrescue 2>/dev/null || command -v x86_64-elf-grub-mkrescue 2>/dev/null || printf grub-mkrescue)
 GRUB_MKIMAGE ?= $(shell command -v grub-mkimage 2>/dev/null || command -v i686-elf-grub-mkimage 2>/dev/null || command -v x86_64-elf-grub-mkimage 2>/dev/null || printf grub-mkimage)
@@ -13,7 +15,7 @@ QEMU_KEYMAP ?= es
 QEMU_WINDOW_BOUNDS ?= 80,80,1360,820
 QEMU_WINDOW_TITLE ?= Ristux
 
-TARGET := x86_64-ristux-kernel
+TARGET := x86_64-unknown-none
 KERNEL_NAME := ristux-kernel
 KERNEL_ELF := target/$(TARGET)/release/$(KERNEL_NAME)
 ISO_DIR := iso
@@ -34,7 +36,7 @@ VM_DISK_SIZE ?= 4294967296
 VM_BLANK_IMAGE := build/ristux-blank.raw
 VM_IMAGE := build/ristux-vm.raw
 VM_QCOW2_IMAGE := build/ristux-vm.qcow2
-USERLAND_RS_TARGET := x86_64-unknown-ristux
+USERLAND_RS_TARGET := x86_64-unknown-none
 USERLAND_RS_OUT := userland/target/$(USERLAND_RS_TARGET)/release
 USERLAND_RS_SRC := \
 	Makefile \
@@ -157,29 +159,40 @@ RUST_OFFICIAL_SSH := build/official-rust/bin/ssh
 RUST_OFFICIAL_GIT_UPLOAD_PACK := build/official-rust/bin/git-upload-pack
 RUST_OFFICIAL_SYSROOT_TREE := build/official-rust/rustlib
 RUST_OFFICIAL_SYSROOT_STAMP := build/official-rust/rustlib.stamp
-RUST_OVERLAY_TREE := toolchain/rust-overlays/rust-1.96.0
+RUST_OVERLAY_TREE := toolchain/rust-overlay
+RUST_MANIFEST_TEMPLATE := rootfs/usr/lib/rustlib/ristux-rust-manifest.toml.in
+RUST_MANIFEST := build/ristux-rust-manifest.toml
 RUST_OVERLAY_INPUTS := $(shell find $(RUST_OVERLAY_TREE) -type f 2>/dev/null)
 RUST_SSH_INPUTS := $(shell find toolchain/ristux-ssh -type f 2>/dev/null)
 RUST_GIT_UPLOAD_PACK_INPUTS := $(shell find toolchain/ristux-git-upload-pack -type f 2>/dev/null)
-ROOTFS_INPUTS := $(ROOTFS_MANIFEST) rootfs/etc/os-release rootfs/etc/resolv.conf rootfs/usr/lib/pkgconfig/ristux.pc rootfs/usr/lib/rustlib/rust-1.96.0-manifest.toml $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO) $(RUST_OFFICIAL_SSH) $(RUST_OFFICIAL_GIT_UPLOAD_PACK) $(RUST_STD_PROBE_ELF) $(RUST_STD_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS)
+ROOTFS_INPUTS := $(ROOTFS_MANIFEST) rootfs/etc/os-release rootfs/etc/resolv.conf rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO) $(RUST_OFFICIAL_SSH) $(RUST_OFFICIAL_GIT_UPLOAD_PACK) $(RUST_STD_PROBE_ELF) $(RUST_STD_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS)
 
-.PHONY: all build rootfs disk check-multiboot iso installer-iso vm-blank vm-image vm-qcow2 run run-headless run-ssh smoke quick quick-% rust-std-probe rust-std-probe-current rust-std-probe-current-blocker rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-ssh rust-official-git-upload-pack rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 rust-official-std-probe debug test clean
+.PHONY: all build check-rust-version rootfs disk check-multiboot iso installer-iso vm-blank vm-image vm-qcow2 run run-headless run-ssh smoke quick quick-% rust-std-probe rust-std-probe-current rust-std-probe-current-blocker rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-ssh rust-official-git-upload-pack rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 rust-official-std-probe debug test clean
 
 all: build
 
-build:
+# The host toolchain and the in-OS compiler must be the same stable release.
+check-rust-version:
+	@grep -qx 'channel = "$(RUST_VERSION)"' rust-toolchain.toml || { \
+		echo "rust-toolchain.toml does not pin toolchain/rust-version ($(RUST_VERSION))" >&2; exit 1; }
+
+build: check-rust-version
 	$(CARGO) build --release
 
 $(ISO_KERNEL): build
 	cp $(KERNEL_ELF) $(ISO_KERNEL)
 
-$(USERLAND_RS_STAMP): $(USERLAND_RS_SRC)
+$(USERLAND_RS_STAMP): $(USERLAND_RS_SRC) toolchain/rust-version
 	mkdir -p build/userland
 	cd userland && $(CARGO) build --release
 	@for bin in $(USERLAND_RS_BINS); do \
 		cp $(USERLAND_RS_OUT)/$$bin build/userland/$$bin.elf; \
 	done
 	touch $@
+
+$(RUST_MANIFEST): $(RUST_MANIFEST_TEMPLATE) toolchain/rust-version
+	mkdir -p $(dir $@)
+	sed 's/@RUST_VERSION@/$(RUST_VERSION)/g' $< > $@
 
 $(RUST_OFFICIAL_SYSROOT_STAMP): $(RUST_OFFICIAL_RUSTC) scripts/package_official_rust_sysroot.sh
 	RISTUX_RUSTC_OUTPUT=$(RUST_OFFICIAL_RUSTC) scripts/package_official_rust_sysroot.sh $(RUST_OFFICIAL_SYSROOT_TREE) full
@@ -198,12 +211,12 @@ $(RUST_STD_SYSROOT_STAMP): scripts/build_official_rust_std_probe.sh scripts/pack
 $(RUST_STD_PROBE_ELF): $(RUST_STD_SYSROOT_STAMP)
 	@test -f $@
 
-$(RUST_OFFICIAL_RUSTC): scripts/probe_rust_bootstrap_stage2.sh scripts/probe_rust_target.sh userland/src/bin/ristux_ld.rs $(RUST_OVERLAY_INPUTS)
+$(RUST_OFFICIAL_RUSTC): scripts/probe_rust_bootstrap_stage2.sh scripts/probe_rust_target.sh scripts/lib/ristux_std_patch.py toolchain/rust-version userland/src/bin/ristux_ld.rs $(RUST_OVERLAY_INPUTS)
 	RISTUX_RUSTC_OUTPUT=$@ scripts/probe_rust_bootstrap_stage2.sh
 
 rust-official-rustc: $(RUST_OFFICIAL_RUSTC)
 
-$(RUST_OFFICIAL_CARGO): scripts/probe_rust_bootstrap_stage2.sh scripts/probe_rust_target.sh userland/src/bin/ristux_ld.rs $(RUST_OVERLAY_INPUTS)
+$(RUST_OFFICIAL_CARGO): scripts/probe_rust_bootstrap_stage2.sh scripts/probe_rust_target.sh scripts/lib/ristux_std_patch.py toolchain/rust-version userland/src/bin/ristux_ld.rs $(RUST_OVERLAY_INPUTS)
 	RISTUX_RUSTC_OUTPUT=$(RUST_OFFICIAL_RUSTC) RISTUX_CARGO_OUTPUT=$@ scripts/probe_rust_bootstrap_stage2.sh
 
 rust-official-cargo: $(RUST_OFFICIAL_CARGO)
@@ -292,11 +305,11 @@ $(USER_GZIP_ELF): $(USERLAND_RS_STAMP)
 $(USER_XZ_ELF): $(USERLAND_RS_STAMP)
 $(USER_STAT_ELF): $(USERLAND_RS_STAMP)
 
-$(ROOTFS_BUILDER): tools/build_rootfs.rs tools/package_archive.rs Makefile
+$(ROOTFS_BUILDER): tools/build_rootfs.rs tools/package_archive.rs tools/manifest_vars.rs Makefile
 	mkdir -p build
 	$(RUSTC) $(HOST_TOOL_RUSTFLAGS) $< -o $@
 
-$(EXT2_DISK_BUILDER): tools/build_ext2_disk.rs tools/package_archive.rs Makefile
+$(EXT2_DISK_BUILDER): tools/build_ext2_disk.rs tools/package_archive.rs tools/manifest_vars.rs Makefile
 	mkdir -p build
 	$(RUSTC) $(HOST_TOOL_RUSTFLAGS) $< -o $@
 

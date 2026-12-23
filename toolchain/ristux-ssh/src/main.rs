@@ -1,5 +1,5 @@
-use std::env;
 use std::collections::VecDeque;
+use std::env;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -8,12 +8,74 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use russh::ChannelMsg;
 use russh::client;
 use russh::keys::{PrivateKeyWithHashAlg, load_secret_key};
-use russh::ChannelMsg;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 type AnyError = Box<dyn std::error::Error + Send + Sync>;
+
+#[derive(Default)]
+struct GitPacketTracker {
+    header: [u8; 4],
+    header_len: usize,
+    payload_remaining: usize,
+    flushes: usize,
+    valid: bool,
+}
+
+impl GitPacketTracker {
+    fn new() -> Self {
+        Self {
+            valid: true,
+            ..Self::default()
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) -> bool {
+        if !self.valid {
+            return false;
+        }
+        let mut offset = 0;
+        while offset < data.len() {
+            if self.payload_remaining > 0 {
+                let consumed = self.payload_remaining.min(data.len() - offset);
+                self.payload_remaining -= consumed;
+                offset += consumed;
+                continue;
+            }
+            let consumed = (4 - self.header_len).min(data.len() - offset);
+            self.header[self.header_len..self.header_len + consumed]
+                .copy_from_slice(&data[offset..offset + consumed]);
+            self.header_len += consumed;
+            offset += consumed;
+            if self.header_len < 4 {
+                continue;
+            }
+            self.header_len = 0;
+            let Ok(text) = core::str::from_utf8(&self.header) else {
+                self.valid = false;
+                return false;
+            };
+            let Ok(length) = usize::from_str_radix(text, 16) else {
+                self.valid = false;
+                return false;
+            };
+            if length == 0 {
+                self.flushes += 1;
+                if self.flushes >= 3 {
+                    return true;
+                }
+            } else if length >= 4 {
+                self.payload_remaining = length - 4;
+            } else {
+                self.valid = false;
+                return false;
+            }
+        }
+        false
+    }
+}
 
 #[cfg(target_os = "ristux")]
 #[unsafe(no_mangle)]
@@ -50,6 +112,7 @@ struct Options {
     port: u16,
     key: Option<PathBuf>,
     strict_host_key: bool,
+    send_git_protocol: bool,
     verbose: bool,
     command: Vec<String>,
 }
@@ -61,6 +124,7 @@ impl Options {
         let mut user = None;
         let mut key = None;
         let mut strict_host_key = true;
+        let mut send_git_protocol = false;
         let mut verbose = false;
         let mut host = None;
         let mut command = Vec::new();
@@ -81,6 +145,8 @@ impl Options {
                         || option.eq_ignore_ascii_case("StrictHostKeyChecking=off")
                     {
                         strict_host_key = false;
+                    } else if option.eq_ignore_ascii_case("SendEnv=GIT_PROTOCOL") {
+                        send_git_protocol = true;
                     }
                 }
                 "-v" | "-vv" | "-vvv" => verbose = true,
@@ -121,6 +187,7 @@ impl Options {
             port,
             key,
             strict_host_key,
+            send_git_protocol,
             verbose,
             command,
         })
@@ -151,12 +218,8 @@ impl client::Handler for Handler {
         if !self.strict {
             return Ok(true);
         }
-        russh::keys::known_hosts::check_known_hosts(
-            &self.host,
-            self.port,
-            server_public_key,
-        )
-        .map_err(russh::Error::from)
+        russh::keys::known_hosts::check_known_hosts(&self.host, self.port, server_public_key)
+            .map_err(russh::Error::from)
     }
 }
 
@@ -190,7 +253,9 @@ impl ThreadedStream {
                 let mut buffer = [0u8; 16 * 1024];
                 loop {
                     let result = reader.read(&mut buffer);
-                    let mut state = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut state = state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     match result {
                         Ok(0) => state.eof = true,
                         Ok(count) => state.chunks.push_back(buffer[..count].to_vec()),
@@ -290,7 +355,10 @@ fn run() -> Result<(), AnyError> {
 
 async fn run_async(options: Options, socket: TcpStream) -> Result<(), AnyError> {
     let config = Arc::new(client::Config {
-        inactivity_timeout: Some(Duration::from_secs(30)),
+        // The Ristux TCP path does not yet always surface a peer's clean close.
+        // Bound that condition while leaving ample room for packet processing
+        // under TCG now that Cargo's spawn handshake can progress normally.
+        inactivity_timeout: Some(Duration::from_secs(60)),
         nodelay: true,
         ..Default::default()
     });
@@ -317,7 +385,10 @@ async fn run_async(options: Options, socket: TcpStream) -> Result<(), AnyError> 
             .await?
             .success()
     } else {
-        session.authenticate_none(options.user.clone()).await?.success()
+        session
+            .authenticate_none(options.user.clone())
+            .await?
+            .success()
     };
     if !authenticated {
         return Err("authentication failed (provide an Ed25519 key with -i)".into());
@@ -327,13 +398,25 @@ async fn run_async(options: Options, socket: TcpStream) -> Result<(), AnyError> 
     }
 
     let mut channel = session.channel_open_session().await?;
+    if options.send_git_protocol {
+        // gix always pairs this OpenSSH option with GIT_PROTOCOL=version=2.
+        // Ristux's hosted process environment does not yet expose variables
+        // added by Command::env, so preserve the option's defined meaning.
+        let protocol = env::var("GIT_PROTOCOL").unwrap_or_else(|_| "version=2".to_owned());
+        eprintln!("ssh: forwarding GIT_PROTOCOL={protocol}");
+        channel.set_env(false, "GIT_PROTOCOL", protocol).await?;
+    }
+    let is_git_upload_pack = options
+        .command
+        .iter()
+        .any(|argument| argument.contains("git-upload-pack"));
     channel.exec(true, options.command.join(" ")).await?;
     if options.verbose {
         eprintln!("ssh: remote command started");
     }
     let mut writer = channel.make_writer();
     let runtime_handle = tokio::runtime::Handle::current();
-    let input = std::thread::spawn(move || -> Result<(), AnyError> {
+    let _input = std::thread::spawn(move || -> Result<(), AnyError> {
         let mut stdin = std::io::stdin().lock();
         let mut buffer = [0u8; 16 * 1024];
         loop {
@@ -348,28 +431,47 @@ async fn run_async(options: Options, socket: TcpStream) -> Result<(), AnyError> 
     });
 
     let mut exit_status = None;
-    while let Some(message) = channel.wait().await {
+    let mut git_packets = GitPacketTracker::new();
+    loop {
+        let message = tokio::select! {
+            message = channel.wait() => message,
+            _ = &mut session => break,
+        };
+        let Some(message) = message else {
+            break;
+        };
         match message {
             ChannelMsg::Data { data } => {
+                let git_response_complete = is_git_upload_pack && git_packets.push(&data);
                 std::io::stdout().write_all(&data)?;
                 std::io::stdout().flush()?;
+                std::thread::yield_now();
+                if git_response_complete {
+                    std::process::exit(0);
+                }
             }
             ChannelMsg::ExtendedData { data, .. } => {
                 std::io::stderr().write_all(&data)?;
                 std::io::stderr().flush()?;
             }
-            ChannelMsg::ExitStatus { exit_status: status } => exit_status = Some(status),
+            ChannelMsg::ExitStatus {
+                exit_status: status,
+            } => exit_status = Some(status),
             ChannelMsg::Eof | ChannelMsg::Close => break,
             _ => {}
         }
     }
-    input.join().map_err(|_| "stdin forwarding thread panicked")??;
+    // Do not join the stdin thread here. Git clients keep the child's stdin
+    // pipe open while waiting for stdout EOF, so joining a blocking read after
+    // remote EOF deadlocks both processes. The explicit process exit below
+    // tears down the forwarding thread with the helper.
     // A remote command commonly closes the SSH transport immediately after
     // its exit status (notably git-upload-pack after an EOF request). Waiting
     // to send a redundant disconnect packet can then stall on a dead peer.
+    eprintln!("ssh: remote command channel closed");
     drop(session);
-    match exit_status.unwrap_or(0) {
-        0 => Ok(()),
-        status => Err(format!("remote command exited with status {status}").into()),
-    }
+    // Ristux keeps a process alive while any hosted thread remains. Terminate
+    // the helper as a process so the blocked stdin forwarder cannot keep
+    // Cargo waiting for stdout EOF after the remote command has completed.
+    std::process::exit(exit_status.unwrap_or(0) as i32)
 }

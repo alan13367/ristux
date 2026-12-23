@@ -24,6 +24,7 @@ const EI_CLASS_64: u8 = 2;
 const EI_DATA_LE: u8 = 1;
 const ET_REL: u16 = 1;
 const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 0x3e;
 const PT_LOAD: u32 = 1;
 
@@ -55,7 +56,10 @@ const PF_W: u32 = 2;
 const PF_R: u32 = 4;
 
 const BASE: u64 = 0x4010_0000;
+const DYN_BASE: u64 = 0x1000;
 const PAGE: u64 = 0x1000;
+const DYN_META_MAGIC: &[u8; 8] = b"RISTDYN1";
+const DYN_FOOTER_MAGIC: &[u8; 8] = b"RISTEND1";
 const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
 const AR_HEADER_SIZE: usize = 60;
 
@@ -68,6 +72,7 @@ enum SegmentKind {
 
 #[derive(Clone, Copy)]
 struct Section {
+    name_offset: u32,
     typ: u32,
     flags: u64,
     offset: u64,
@@ -91,6 +96,7 @@ struct Symbol {
 struct Object {
     bytes: Vec<u8>,
     sections: Vec<Section>,
+    shstrtab: Vec<u8>,
     symbols: Vec<Symbol>,
 }
 
@@ -106,6 +112,18 @@ struct Segment {
     offset: u64,
     flags: u32,
     bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum LinkMode {
+    Executable,
+    Shared,
+}
+
+struct LinkOptions<'a> {
+    mode: LinkMode,
+    entry: &'a [u8],
+    export_roots: Vec<Vec<u8>>,
 }
 
 struct ArchiveMember {
@@ -162,7 +180,8 @@ fn read_file(path: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::new();
-    let mut buf = [0u8; 1024];
+    let mut buf = Vec::new();
+    buf.resize(64 * 1024, 0);
     loop {
         let n = sys::read(fd as i32, &mut buf);
         if n < 0 {
@@ -362,6 +381,7 @@ fn parse_object(bytes: Vec<u8>) -> Result<Object, &'static str> {
     let shoff = read_u64(&bytes, 40)? as usize;
     let shentsize = read_u16(&bytes, 58)? as usize;
     let shnum = read_u16(&bytes, 60)? as usize;
+    let shstrndx = read_u16(&bytes, 62)? as usize;
     if shentsize < 64 {
         return Err("ristux-ld: invalid section header size");
     }
@@ -375,6 +395,7 @@ fn parse_object(bytes: Vec<u8>) -> Result<Object, &'static str> {
             return Err("ristux-ld: section header outside input");
         }
         sections.push(Section {
+            name_offset: read_u32(&bytes, off)?,
             typ: read_u32(&bytes, off + 4)?,
             flags: read_u64(&bytes, off + 8)?,
             offset: read_u64(&bytes, off + 24)?,
@@ -389,9 +410,25 @@ fn parse_object(bytes: Vec<u8>) -> Result<Object, &'static str> {
         });
     }
 
+    let shstrtab_section = sections
+        .get(shstrndx)
+        .ok_or("ristux-ld: section-name string table missing")?;
+    if shstrtab_section.typ != SHT_STRTAB {
+        return Err("ristux-ld: section-name table is not SHT_STRTAB");
+    }
+    let shstrtab_start = shstrtab_section.offset as usize;
+    let shstrtab_end = shstrtab_start
+        .checked_add(shstrtab_section.size as usize)
+        .ok_or("ristux-ld: section-name table overflow")?;
+    let shstrtab = bytes
+        .get(shstrtab_start..shstrtab_end)
+        .ok_or("ristux-ld: section-name table outside input")?
+        .to_vec();
+
     let mut object = Object {
         bytes,
         sections,
+        shstrtab,
         symbols: Vec::new(),
     };
     for index in 0..object.sections.len() {
@@ -400,6 +437,22 @@ fn parse_object(bytes: Vec<u8>) -> Result<Object, &'static str> {
         }
     }
     Ok(object)
+}
+
+fn collect_rustc_metadata(objects: &[Object]) -> Result<Vec<u8>, &'static str> {
+    let mut metadata = Vec::new();
+    for object in objects {
+        for section in &object.sections {
+            if strtab_get(&object.shstrtab, section.name_offset) != b".rustc" {
+                continue;
+            }
+            if !metadata.is_empty() {
+                return Err("ristux-ld: multiple .rustc metadata sections");
+            }
+            metadata.extend_from_slice(section_bytes(object, section)?);
+        }
+    }
+    Ok(metadata)
 }
 
 fn strtab_get(bytes: &[u8], offset: u32) -> Vec<u8> {
@@ -448,8 +501,8 @@ fn parse_symbols(object: &mut Object, symtab_index: usize) -> Result<(), &'stati
     Ok(())
 }
 
-fn layout_sections(objects: &mut [Object]) {
-    let mut cursor = BASE;
+fn layout_sections(objects: &mut [Object], base: u64) {
+    let mut cursor = base;
     cursor = layout_kind(objects, SegmentKind::Text, cursor);
     cursor = align(cursor, PAGE);
     cursor = layout_kind(objects, SegmentKind::Rodata, cursor);
@@ -502,6 +555,10 @@ fn symbol_value(object: &Object, symbol: &Symbol, globals: &[Global]) -> Result<
     }
     print_err_with_bytes(b"ristux-ld: undefined symbol: ", &symbol.name);
     Err("ristux-ld: undefined symbol")
+}
+
+fn symbol_needs_load_bias(symbol: &Symbol) -> bool {
+    symbol.shndx != SHN_ABS && !(symbol.shndx == SHN_UNDEF && symbol.info >> 4 == STB_WEAK)
 }
 
 fn collect_globals(objects: &[Object]) -> Result<Vec<Global>, &'static str> {
@@ -743,10 +800,12 @@ fn mark_relocation_target(
     Ok(())
 }
 
-fn mark_live_sections(objects: &mut [Object], entry_name: &[u8]) -> Result<(), &'static str> {
+fn mark_live_sections(objects: &mut [Object], roots: &[Vec<u8>]) -> Result<(), &'static str> {
     let defined_sections = collect_defined_symbol_sections(objects);
     let mut work = Vec::new();
-    mark_symbol_by_name(objects, &defined_sections, entry_name, &mut work);
+    for root in roots {
+        mark_symbol_by_name(objects, &defined_sections, root, &mut work);
+    }
     while let Some((object_index, live_section_index)) = work.pop() {
         let mut symbol_indices = Vec::new();
         {
@@ -888,14 +947,14 @@ fn segment_mut(segments: &mut [Segment], kind: SegmentKind) -> Option<&mut Segme
     segments.iter_mut().find(|segment| segment.kind == kind)
 }
 
-fn ensure_data_segment(segments: &mut Vec<Segment>) -> usize {
+fn ensure_data_segment(segments: &mut Vec<Segment>, base: u64) -> usize {
     if let Some(index) = segments
         .iter()
         .position(|segment| segment.kind == SegmentKind::Data)
     {
         return index;
     }
-    let mut vaddr = BASE;
+    let mut vaddr = base;
     for segment in segments.iter() {
         vaddr = vaddr.max(segment.vaddr.saturating_add(segment.bytes.len() as u64));
     }
@@ -909,21 +968,24 @@ fn ensure_data_segment(segments: &mut Vec<Segment>) -> usize {
     segments.len() - 1
 }
 
-fn append_static_got_entry(segments: &mut Vec<Segment>, value: u64) -> u64 {
-    let index = ensure_data_segment(segments);
+fn append_static_got_entry(segments: &mut Vec<Segment>, value: u64, base: u64) -> (u64, u64) {
+    let index = ensure_data_segment(segments, base);
     let segment = &mut segments[index];
     let aligned_len = align(segment.bytes.len() as u64, 8) as usize;
     segment.bytes.resize(aligned_len, 0);
     let addr = segment.vaddr.saturating_add(segment.bytes.len() as u64);
     segment.bytes.extend_from_slice(&value.to_le_bytes());
-    addr
+    (addr, addr)
 }
 
 fn apply_relocations(
     objects: &[Object],
     globals: &[Global],
     segments: &mut Vec<Segment>,
-) -> Result<(), &'static str> {
+    mode: LinkMode,
+    base: u64,
+) -> Result<Vec<u64>, &'static str> {
+    let mut runtime_relocations = Vec::new();
     for object in objects {
         for section in &object.sections {
             if section.typ != SHT_RELA {
@@ -962,7 +1024,11 @@ fn apply_relocations(
                     .ok_or("ristux-ld: relocation symbol index outside symtab")?;
                 let s = symbol_value(object, symbol, globals)?;
                 let reloc_base = if reloc_type == R_X86_64_GOTPCREL {
-                    append_static_got_entry(segments, s)
+                    let (got_addr, got_relocation) = append_static_got_entry(segments, s, base);
+                    if mode == LinkMode::Shared && symbol_needs_load_bias(symbol) {
+                        runtime_relocations.push(got_relocation);
+                    }
+                    got_addr
                 } else {
                     s
                 } as i128;
@@ -974,6 +1040,12 @@ fn apply_relocations(
                     R_X86_64_32 | R_X86_64_32S => reloc_base + a,
                     _ => return Err("ristux-ld: unsupported relocation type"),
                 };
+                if mode == LinkMode::Shared
+                    && matches!(reloc_type, R_X86_64_32 | R_X86_64_32S)
+                    && symbol_needs_load_bias(symbol)
+                {
+                    return Err("ristux-ld: absolute 32-bit relocation in shared object");
+                }
                 let segment = segment_mut(segments, target_segment_kind)
                     .ok_or("ristux-ld: relocation output segment missing")?;
                 let patch = (target.out_addr - segment.vaddr + r_offset) as usize;
@@ -984,6 +1056,9 @@ fn apply_relocations(
                             .get_mut(patch..patch + 8)
                             .ok_or("ristux-ld: relocation patch outside segment")?;
                         bytes.copy_from_slice(&(value as i64 as u64).to_le_bytes());
+                        if mode == LinkMode::Shared && symbol_needs_load_bias(symbol) {
+                            runtime_relocations.push(target.out_addr.saturating_add(r_offset));
+                        }
                     }
                     R_X86_64_PC32 | R_X86_64_PLT32 | R_X86_64_GOTPCREL | R_X86_64_32
                     | R_X86_64_32S => {
@@ -998,10 +1073,36 @@ fn apply_relocations(
             }
         }
     }
-    Ok(())
+    runtime_relocations.sort_unstable();
+    runtime_relocations.dedup();
+    Ok(runtime_relocations)
 }
 
-fn write_elf(segments: &mut [Segment], entry: u64) -> Vec<u8> {
+fn append_dynamic_metadata(out: &mut Vec<u8>, relocations: &[u64], globals: &[Global]) {
+    let metadata_offset = out.len() as u64;
+    out.extend_from_slice(DYN_META_MAGIC);
+    push_u64(out, relocations.len() as u64);
+    push_u64(out, globals.len() as u64);
+    for relocation in relocations {
+        push_u64(out, *relocation);
+    }
+    for global in globals {
+        push_u64(out, global.value);
+        push_u32(out, global.name.len() as u32);
+        out.extend_from_slice(&global.name);
+    }
+    push_u64(out, metadata_offset);
+    out.extend_from_slice(DYN_FOOTER_MAGIC);
+}
+
+fn write_elf(
+    segments: &mut [Segment],
+    entry: u64,
+    mode: LinkMode,
+    relocations: &[u64],
+    globals: &[Global],
+    rustc_metadata: &[u8],
+) -> Vec<u8> {
     let phnum = segments.len();
     let mut offset = align(64 + (phnum as u64) * 56, PAGE);
     for segment in segments.iter_mut() {
@@ -1017,7 +1118,11 @@ fn write_elf(segments: &mut [Segment], entry: u64) -> Vec<u8> {
     out[5] = EI_DATA_LE;
     out[6] = 1;
     out[7] = 0;
-    put_u16(&mut out, 16, ET_EXEC);
+    put_u16(
+        &mut out,
+        16,
+        if mode == LinkMode::Shared { ET_DYN } else { ET_EXEC },
+    );
     put_u16(&mut out, 18, EM_X86_64);
     put_u32(&mut out, 20, 1);
     put_u64(&mut out, 24, entry);
@@ -1044,6 +1149,51 @@ fn write_elf(segments: &mut [Segment], entry: u64) -> Vec<u8> {
         let start = segment.offset as usize;
         let end = start + segment.bytes.len();
         out[start..end].copy_from_slice(&segment.bytes);
+    }
+    if mode == LinkMode::Shared && !rustc_metadata.is_empty() {
+        let rustc_offset = align(out.len() as u64, 8) as usize;
+        out.resize(rustc_offset, 0);
+        out.extend_from_slice(rustc_metadata);
+        let shstrtab = b"\0.rustc\0.shstrtab\0";
+        let shstrtab_offset = out.len();
+        out.extend_from_slice(shstrtab);
+        let shoff = align(out.len() as u64, 8);
+        out.resize(shoff as usize + 3 * 64, 0);
+        put_u64(&mut out, 40, shoff);
+        put_u16(&mut out, 58, 64);
+        put_u16(&mut out, 60, 3);
+        put_u16(&mut out, 62, 2);
+        write_shdr(
+            &mut out,
+            shoff,
+            1,
+            1,
+            SHT_PROGBITS,
+            0,
+            rustc_offset as u64,
+            rustc_metadata.len() as u64,
+            0,
+            0,
+            8,
+            0,
+        );
+        write_shdr(
+            &mut out,
+            shoff,
+            2,
+            8,
+            SHT_STRTAB,
+            0,
+            shstrtab_offset as u64,
+            shstrtab.len() as u64,
+            0,
+            0,
+            1,
+            0,
+        );
+    }
+    if mode == LinkMode::Shared {
+        append_dynamic_metadata(&mut out, relocations, globals);
     }
     out
 }
@@ -1101,8 +1251,8 @@ fn parse_archive_members(bytes: &[u8], out: &mut Vec<ArchiveMember>) -> Result<(
 
 fn select_link_objects(
     inputs: Vec<Vec<u8>>,
-    entry_name: &[u8],
-) -> Result<Vec<Object>, &'static str> {
+    requested_roots: &[Vec<u8>],
+) -> Result<(Vec<Object>, Vec<Vec<u8>>), &'static str> {
     let mut objects = Vec::new();
     let mut archive_members = Vec::new();
     for input in inputs {
@@ -1117,9 +1267,11 @@ fn select_link_objects(
     }
 
     let mut roots = BTreeSet::new();
-    insert_name(&mut roots, entry_name);
-    if entry_name == b"_start" {
-        insert_name(&mut roots, b"main");
+    for root in requested_roots {
+        insert_name(&mut roots, root);
+    }
+    if roots.is_empty() {
+        roots = collect_defined_names(&objects);
     }
 
     loop {
@@ -1143,28 +1295,66 @@ fn select_link_objects(
     if objects.is_empty() {
         return Err("ristux-ld: no linkable object inputs");
     }
-    Ok(objects)
+    Ok((objects, roots.into_iter().collect()))
 }
 
-fn link_objects(inputs: Vec<Vec<u8>>, entry_name: &[u8]) -> Result<Vec<u8>, &'static str> {
-    let mut objects = select_link_objects(inputs, entry_name)?;
-    if entry_name == b"_start"
+fn link_objects(inputs: Vec<Vec<u8>>, options: &LinkOptions<'_>) -> Result<Vec<u8>, &'static str> {
+    let mut requested_roots = options.export_roots.clone();
+    if options.mode == LinkMode::Executable {
+        requested_roots.push(options.entry.to_vec());
+        if options.entry == b"_start" {
+            requested_roots.push(b"main".to_vec());
+        }
+    }
+    let (mut objects, roots) = select_link_objects(inputs, &requested_roots)?;
+    if options.mode == LinkMode::Executable
+        && options.entry == b"_start"
         && !has_defined_symbol(&objects, b"_start")
         && has_defined_symbol(&objects, b"main")
     {
         objects.push(parse_object(make_crt0_object())?);
     }
-    mark_live_sections(&mut objects, entry_name)?;
-    layout_sections(&mut objects);
+    mark_live_sections(&mut objects, &roots)?;
+    let base = if options.mode == LinkMode::Shared {
+        DYN_BASE
+    } else {
+        BASE
+    };
+    layout_sections(&mut objects, base);
     let globals = collect_globals(&objects)?;
-    let entry = find_entry(&globals, entry_name)?;
+    let entry = if options.mode == LinkMode::Shared {
+        0
+    } else {
+        find_entry(&globals, options.entry)?
+    };
     let mut segments = build_segments(&objects)?;
+    let rustc_metadata = collect_rustc_metadata(&objects)?;
     report_undefined_symbols(&objects, &globals)?;
-    apply_relocations(&objects, &globals, &mut segments)?;
+    let relocations = apply_relocations(&objects, &globals, &mut segments, options.mode, base)?;
     if segments.is_empty() {
         return Err("ristux-ld: no loadable sections");
     }
-    Ok(write_elf(&mut segments, entry))
+    let exported_globals = if options.mode == LinkMode::Shared {
+        globals
+            .iter()
+            .filter(|global| roots.iter().any(|root| root == &global.name))
+            .map(|global| Global {
+                name: global.name.clone(),
+                value: global.value,
+                weak: global.weak,
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    Ok(write_elf(
+        &mut segments,
+        entry,
+        options.mode,
+        &relocations,
+        &exported_globals,
+        &rustc_metadata,
+    ))
 }
 
 fn is_ignored_flag(arg: &[u8]) -> bool {
@@ -1181,6 +1371,44 @@ fn is_ignored_flag(arg: &[u8]) -> bool {
             | b"-static"
             | b"--no-dynamic-linker"
     ) || arg.starts_with(b"-O")
+        || arg.starts_with(b"-soname=")
+}
+
+fn parse_version_script_exports(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut exports = Vec::new();
+    let Some(global_start) = bytes
+        .windows(b"global:".len())
+        .position(|window| window == b"global:")
+        .map(|offset| offset + b"global:".len())
+    else {
+        return exports;
+    };
+    let tail = &bytes[global_start..];
+    let end = tail
+        .windows(b"local:".len())
+        .position(|window| window == b"local:")
+        .unwrap_or(tail.len());
+    let globals = &tail[..end];
+    let mut cursor = 0usize;
+    while cursor < globals.len() {
+        while cursor < globals.len()
+            && !(globals[cursor].is_ascii_alphanumeric()
+                || matches!(globals[cursor], b'_' | b'$' | b'.'))
+        {
+            cursor += 1;
+        }
+        let start = cursor;
+        while cursor < globals.len()
+            && (globals[cursor].is_ascii_alphanumeric()
+                || matches!(globals[cursor], b'_' | b'$' | b'.'))
+        {
+            cursor += 1;
+        }
+        if cursor > start {
+            exports.push(globals[start..cursor].to_vec());
+        }
+    }
+    exports
 }
 
 fn is_ignored_wl_flag(arg: &[u8]) -> bool {
@@ -1221,10 +1449,22 @@ fn option_value_name(arg: &[u8]) -> Option<&'static str> {
 
 fn parse_args<'a>(
     args: &'a [&'a [u8]],
-) -> Result<(Vec<&'a [u8]>, &'a [u8], &'a [u8], bool), &'static str> {
+) -> Result<
+    (
+        Vec<&'a [u8]>,
+        &'a [u8],
+        &'a [u8],
+        bool,
+        bool,
+        Option<&'a [u8]>,
+    ),
+    &'static str,
+> {
     let mut output = b"a.out".as_slice();
     let mut entry = b"_start".as_slice();
     let mut include_crt0 = false;
+    let mut shared = false;
+    let mut version_script = None;
     let mut inputs = Vec::new();
     let mut index = 1usize;
     while index < args.len() {
@@ -1241,6 +1481,19 @@ fn parse_args<'a>(
                 .ok_or("ristux-ld: missing entry symbol after -e")?;
         } else if is_ristux_crt0_flag(arg) {
             include_crt0 = true;
+        } else if arg == b"-shared" || arg == b"--shared" {
+            shared = true;
+        } else if arg == b"--version-script" {
+            index += 1;
+            version_script = Some(
+                *args
+                    .get(index)
+                    .ok_or("ristux-ld: missing file after --version-script")?,
+            );
+        } else if let Some(path) = arg.strip_prefix(b"--version-script=") {
+            version_script = Some(path);
+        } else if arg == b"--no-undefined-version" {
+            // The Ristux linker validates requested exports itself.
         } else if is_ignored_flag(arg) || is_ignored_wl_flag(arg) {
             // rustc emits GNU linker mode flags even for our static-only
             // linker. They do not change the current Ristux output model.
@@ -1263,17 +1516,25 @@ fn parse_args<'a>(
     if inputs.is_empty() {
         return Err("ristux-ld: no input objects");
     }
-    Ok((inputs, output, entry, include_crt0))
+    Ok((
+        inputs,
+        output,
+        entry,
+        include_crt0,
+        shared,
+        version_script,
+    ))
 }
 
 fn run_link(args: &[&[u8]]) -> i32 {
-    let (input_paths, output_path, entry, include_crt0) = match parse_args(args) {
+    let (input_paths, output_path, entry, include_crt0, shared, version_script) =
+        match parse_args(args) {
         Ok(parsed) => parsed,
         Err(err) => {
             print_err(err.as_bytes());
             return 2;
         }
-    };
+        };
     let mut inputs = Vec::new();
     for path in input_paths {
         let Some(bytes) = read_file(path) else {
@@ -1285,7 +1546,25 @@ fn run_link(args: &[&[u8]]) -> i32 {
     if include_crt0 {
         inputs.insert(0, make_crt0_object());
     }
-    let image = match link_objects(inputs, entry) {
+    let export_roots = if let Some(path) = version_script {
+        let Some(bytes) = read_file(path) else {
+            print_err(b"ristux-ld: cannot read version script");
+            return 1;
+        };
+        parse_version_script_exports(&bytes)
+    } else {
+        Vec::new()
+    };
+    let options = LinkOptions {
+        mode: if shared {
+            LinkMode::Shared
+        } else {
+            LinkMode::Executable
+        },
+        entry,
+        export_roots,
+    };
+    let image = match link_objects(inputs, &options) {
         Ok(image) => image,
         Err(err) => {
             print_err(err.as_bytes());
@@ -1553,7 +1832,12 @@ fn self_test() -> i32 {
     let object = make_selftest_object();
     let mut objects = Vec::new();
     objects.push(object);
-    let image = match link_objects(objects, b"_start") {
+    let options = LinkOptions {
+        mode: LinkMode::Executable,
+        entry: b"_start",
+        export_roots: Vec::new(),
+    };
+    let image = match link_objects(objects, &options) {
         Ok(image) => image,
         Err(err) => {
             print_err(err.as_bytes());
@@ -1576,7 +1860,12 @@ fn archive_self_test() -> i32 {
     let archive = make_selftest_archive();
     let mut inputs = Vec::new();
     inputs.push(archive);
-    let image = match link_objects(inputs, b"_start") {
+    let options = LinkOptions {
+        mode: LinkMode::Executable,
+        entry: b"_start",
+        export_roots: Vec::new(),
+    };
+    let image = match link_objects(inputs, &options) {
         Ok(image) => image,
         Err(err) => {
             print_err(err.as_bytes());
@@ -1595,6 +1884,36 @@ fn archive_self_test() -> i32 {
     0
 }
 
+fn shared_self_test() -> i32 {
+    let mut export_roots = Vec::new();
+    export_roots.push(b"_start".to_vec());
+    let options = LinkOptions {
+        mode: LinkMode::Shared,
+        entry: b"",
+        export_roots,
+    };
+    let mut inputs = Vec::new();
+    inputs.push(make_selftest_object());
+    let image = match link_objects(inputs, &options) {
+        Ok(image) => image,
+        Err(err) => {
+            print_err(err.as_bytes());
+            return 1;
+        }
+    };
+    let footer = image.len().saturating_sub(8);
+    if image.get(0..4) != Some(b"\x7fELF")
+        || read_u16(&image, 16).ok() != Some(ET_DYN)
+        || read_u64(&image, 24).ok() != Some(0)
+        || image.get(footer..) != Some(DYN_FOOTER_MAGIC)
+    {
+        print_err(b"ristux-ld: shared self-test output is not a Ristux shared ELF");
+        return 1;
+    }
+    let _ = write_all(1, b"ristux-ld: self-test linked relocatable ELF64 ET_DYN\n");
+    0
+}
+
 fn main_inner(args: &[&[u8]]) -> i32 {
     if args.iter().any(|arg| *arg == b"--version" || *arg == b"-v") {
         let _ = write_all(1, b"ristux-ld 0.3.0-bootstrap\n");
@@ -1607,7 +1926,7 @@ fn main_inner(args: &[&[u8]]) -> i32 {
         );
         let _ = write_all(
             1,
-            b"links ELF64 x86_64 ET_REL objects and archive/rlib members into static Ristux ET_EXEC images\n",
+            b"links ELF64 x86_64 objects and archives into Ristux ET_EXEC or relocatable ET_DYN images\n",
         );
         return 0;
     }
@@ -1616,6 +1935,9 @@ fn main_inner(args: &[&[u8]]) -> i32 {
     }
     if args.iter().any(|arg| *arg == b"--self-test-archive") {
         return archive_self_test();
+    }
+    if args.iter().any(|arg| *arg == b"--self-test-shared") {
+        return shared_self_test();
     }
     run_link(args)
 }

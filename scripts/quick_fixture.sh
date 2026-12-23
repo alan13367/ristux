@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# In UTF-8 locales [a-z] also matches capitals, which breaks send_text.
+export LC_ALL=C
 
 cd "$(dirname "$0")/.."
+RUST_VERSION="${RISTUX_RUST_VERSION:-$(cat toolchain/rust-version)}"
+RUST_VERSION_RE="${RUST_VERSION//./\\.}"
 
 SCENARIO="${1:-boot}"
 QEMU_BIN="${QEMU:-qemu-system-x86_64}"
@@ -568,7 +572,7 @@ case "$SCENARIO" in
     EXPECTS=(
       "TTY canonical line ready: vi /tmp/hello.rs"
       "^fn main() {$"
-      '^    println!\("hello from rust"\);$'
+      '^    println!("hello from rust");$'
       "^}$"
     )
     ;;
@@ -894,43 +898,60 @@ case "$SCENARIO" in
     )
     ;;
   toolchain)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-2}"
+    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
+    TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-1200}"
     COMMANDS=(
       "rustc --version"
-      "__wait 75"
-      "rustc --print target-list"
-      "__wait 75"
-      "rustc --print sysroot"
-      "__wait 75"
-      "rustc --print target-libdir"
-      "__wait 75"
-      "rustc --print target-spec-json"
-      "__wait 75"
+      "__prompt"
+      "__expect rustc $RUST_VERSION ("
+      # One run prints all three; the last target in the list marks its end.
+      "rustc --print sysroot --print target-libdir --print target-list"
+      "__prompt"
+      "__expect xtensa-esp32s3-none-elf"
+      "grep linker /usr/lib/rustlib/x86_64-unknown-ristux/target.json"
+      "__prompt"
+      "grep family /usr/lib/rustlib/x86_64-unknown-ristux/target.json"
+      "__prompt"
       "cargo --version"
+      "__prompt"
+      "__expect cargo $RUST_VERSION ("
       "rustdoc --version"
+      "__prompt"
       "ristux-ld --version"
+      "__prompt"
       "ristux-ld --self-test"
+      "__prompt"
       "ristux-ld --self-test-archive"
+      "__prompt"
       "rust_host_probe"
-      "__wait 75"
+      "__prompt"
+      "__expect rust_host_probe: done"
       "pkg info rustc"
+      "__prompt"
       "pkg info cargo"
+      "__prompt"
       "pkg info rustdoc"
+      "__prompt"
       "pkg info ristux-ld"
+      "__prompt"
       "pkg info rust-host-probe"
+      "__prompt"
       "pkg info rust-core-libs"
+      "__prompt"
       "pkg info rust-std-libs"
+      "__prompt"
       "pkg info rust-ristux-overlays"
+      "__prompt"
     )
     EXPECTS=(
-      "^rustc 1\\.96\\.0"
+      "^rustc $RUST_VERSION_RE"
       "^x86_64-unknown-ristux$"
       "^/usr$"
       "^/usr/lib/rustlib/x86_64-unknown-ristux/lib$"
       "^  \"linker\": \"ristux-ld\",$"
       "^  \"target-family\": \"unix\",$"
-      "^cargo 1\\.96\\.0 (ristux native-local)$"
-      "^rustdoc 1\\.96\\.0 (ristux official-bootstrap stage0)$"
+      "^cargo $RUST_VERSION_RE "
+      "^rustdoc $RUST_VERSION_RE (ristux official-bootstrap stage0)$"
       "^ristux-ld 0\\.3\\.0-bootstrap$"
       "^ristux-ld: self-test linked static ELF64 ET_EXEC$"
       "^ristux-ld: self-test linked archive/rlib input$"
@@ -959,7 +980,7 @@ case "$SCENARIO" in
       "^name: rustc$"
       "^  ristux-ld$"
       "^  /bin/rustc$"
-      "^  /usr/lib/rustlib/rust-1\\.96\\.0-manifest\\.toml$"
+      "^  /usr/lib/rustlib/ristux-rust-manifest\\.toml$"
       "^  /usr/lib/rustlib/x86_64-unknown-ristux/target\\.json$"
       "^name: cargo$"
       "^  rustc$"
@@ -976,12 +997,12 @@ case "$SCENARIO" in
       "^  rustdoc$"
       "^  /bin/rust_host_probe$"
       "^name: rust-core-libs$"
-      "^version: 1\\.96\\.0$"
+      "^version: $RUST_VERSION_RE$"
       "^  /usr/lib/rustlib/x86_64-unknown-ristux/lib/libcore-.*\\.rlib$"
       "^  /usr/lib/rustlib/x86_64-unknown-ristux/lib/liballoc-.*\\.rlib$"
       "^  /usr/lib/rustlib/x86_64-unknown-ristux/lib/libcompiler_builtins-.*\\.rlib$"
       "^name: rust-std-libs$"
-      "^version: 1\\.96\\.0$"
+      "^version: $RUST_VERSION_RE$"
       "^  /usr/lib/rustlib/x86_64-unknown-ristux/lib/libstd-.*\\.rlib$"
       "^  /usr/lib/rustlib/x86_64-unknown-ristux/lib/libstd-.*\\.rmeta$"
       "^  /usr/lib/rustlib/x86_64-unknown-ristux/lib/libpanic_abort-.*\\.rlib$"
@@ -990,36 +1011,37 @@ case "$SCENARIO" in
       "^  ristux-ld$"
       "^  rust-ristux-overlays$"
       "^name: rust-ristux-overlays$"
-      "^version: 1\\.96\\.0$"
+      "^version: $RUST_VERSION_RE$"
       "^  /usr/lib/rustlib/src/ristux-overlays/README\\.md$"
       "^  /usr/lib/rustlib/src/ristux-overlays/libc/src/unix/ristux_syscalls\\.rs$"
       "^  /usr/lib/rustlib/src/ristux-overlays/probe/restricted_main\\.rs$"
-      "^  /usr/lib/rustlib/src/ristux-overlays/rust-src/library/std/src/sys/alloc/unix\\.rs$"
-      "^  /usr/lib/rustlib/src/ristux-overlays/rust-src/library/std/src/sys/pal/unix/futex\\.rs$"
+      "^  /usr/lib/rustlib/src/ristux-overlays/rust-src/library/std/src/sys/alloc/ristux\\.rs$"
+      "^  /usr/lib/rustlib/src/ristux-overlays/rust-src/library/std/src/sys/sync/futex/ristux\\.rs$"
       "^  rustc$"
       "^  ristux-ld$"
     )
     ;;
   cargo-local)
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-2}"
+    TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-2200}"
+    EXPECT_TIMEOUT="${RISTUX_QUICK_EXPECT_TIMEOUT:-1900}"
     COMMANDS=(
-      "cargo new /tmp/cargo-local"
+      'cargo new /tmp/cargo-local'
+      '__expect Creating binary (application) `cargo-local` package'
+      '__wait 5'
       "grep 'edition = \"2024\"' /tmp/cargo-local/Cargo.toml"
-      "grep 'extern crate ristux_panic' /tmp/cargo-local/src/main.rs"
-      "pkg files rust-std-libs"
-      "cargo run --manifest-path /tmp/cargo-local/Cargo.toml"
-      "__wait 240"
-      "echo cargo-local-ok"
+      'cargo run --manifest-path /tmp/cargo-local/Cargo.toml'
+      '__expect Hello, world!'
+      'echo cargo-local-ok'
     )
     EXPECTS=(
-      '^     Created binary package `cargo-local`$'
+      '^    Creating binary (application) `cargo-local` package$'
       '^edition = "2024"$'
-      "^extern crate ristux_panic;$"
-      "^/usr/lib/rustlib/x86_64-unknown-ristux/lib/libristux_panic\\.rlib$"
-      "^   Compiling cargo-local v0\\.1\\.0$"
-      "^    Finished debug profile$"
-      '^     Running `/tmp/cargo-local/target/debug/cargo-local`$'
-      "^cargo-local-ok$"
+      '^   Compiling cargo-local v0\.1\.0 (/tmp/cargo-local)$'
+      '^    Finished `dev` profile .* target(s) in .*$'
+      '^     Running `/*tmp/cargo-local/target/debug/cargo-local`$'
+      '^Hello, world!$'
+      '^cargo-local-ok$'
     )
     ;;
   rust-native-std)
@@ -1057,16 +1079,18 @@ case "$SCENARIO" in
     TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-2200}"
     EXPECT_TIMEOUT="${RISTUX_QUICK_EXPECT_TIMEOUT:-1900}"
     COMMANDS=(
-      "cargo new --std /tmp/cargo-std"
-      "cargo run --manifest-path /tmp/cargo-std/Cargo.toml"
-      "__expect Hello, world!"
+      'cargo new /tmp/cargo-std'
+      '__expect Creating binary (application) `cargo-std` package'
+      '__wait 5'
+      'cargo run --manifest-path /tmp/cargo-std/Cargo.toml'
+      '__expect Hello, world!'
     )
     EXPECTS=(
-      '^     Created binary package `cargo-std`$'
-      "^   Compiling cargo-std v0\.1\.0$"
-      "^    Finished debug profile$"
-      '^     Running `/tmp/cargo-std/target/debug/cargo-std`$'
-      "^Hello, world!$"
+      '^    Creating binary (application) `cargo-std` package$'
+      '^   Compiling cargo-std v0\.1\.0 (/tmp/cargo-std)$'
+      '^    Finished `dev` profile .* target(s) in .*$'
+      '^     Running `/*tmp/cargo-std/target/debug/cargo-std`$'
+      '^Hello, world!$'
     )
     ;;
   cargo-path)
@@ -1074,20 +1098,25 @@ case "$SCENARIO" in
     TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-4000}"
     EXPECT_TIMEOUT="${RISTUX_QUICK_EXPECT_TIMEOUT:-3600}"
     COMMANDS=(
-      "cargo new --lib /tmp/path-lib"
-      "cargo new /tmp/path-app"
+      'cargo new --lib /tmp/path-lib'
+      '__expect Creating library `path-lib` package'
+      '__wait 5'
+      'cargo new /tmp/path-app'
+      '__expect Creating binary (application) `path-app` package'
+      '__wait 5'
       "echo 'path-lib = { path = \"../path-lib\" }' >> /tmp/path-app/Cargo.toml"
-      "cargo run --manifest-path /tmp/path-app/Cargo.toml"
-      '__expect Running `/tmp/path-app/target/debug/path-app`'
-      "echo cargo-path-ok"
+      'cargo run --manifest-path /tmp/path-app/Cargo.toml'
+      '__expect Hello, world!'
+      'echo cargo-path-ok'
     )
     EXPECTS=(
-      '^     Created library package `path-lib`$'
-      '^     Created binary package `path-app`$'
-      '^   Compiling path-lib v0\.1\.0$'
-      '^   Compiling path-app v0\.1\.0$'
-      '^    Finished debug profile$'
-      '^     Running `/tmp/path-app/target/debug/path-app`$'
+      '^    Creating library `path-lib` package$'
+      '^    Creating binary (application) `path-app` package$'
+      '^   Compiling path-lib v0\.1\.0 (/tmp/path-lib)$'
+      '^   Compiling path-app v0\.1\.0 (/tmp/path-app)$'
+      '^    Finished `dev` profile .* target(s) in .*$'
+      '^     Running `/*tmp/path-app/target/debug/path-app`$'
+      '^Hello, world!$'
       '^cargo-path-ok$'
     )
     ;;
@@ -1096,23 +1125,30 @@ case "$SCENARIO" in
     TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-4000}"
     EXPECT_TIMEOUT="${RISTUX_QUICK_EXPECT_TIMEOUT:-3600}"
     COMMANDS=(
-      "mkdir -p /tmp/cargo-workspace"
-      "cargo new --lib /tmp/cargo-workspace/shared"
-      "cargo new /tmp/cargo-workspace/app"
+      'mkdir -p /tmp/cargo-workspace'
+      'cargo new --lib /tmp/cargo-workspace/shared'
+      '__expect Creating library `shared` package'
+      '__wait 5'
+      'cargo new /tmp/cargo-workspace/app'
+      '__expect Creating binary (application) `app` package'
+      '__wait 5'
       "echo '[workspace]' > /tmp/cargo-workspace/Cargo.toml"
+      "echo 'resolver = \"3\"' >> /tmp/cargo-workspace/Cargo.toml"
       "echo 'members = [\"shared\", \"app\"]' >> /tmp/cargo-workspace/Cargo.toml"
-      "cargo build --workspace --manifest-path /tmp/cargo-workspace/Cargo.toml"
-      "__expect Finished workspace debug profile"
-      "/tmp/cargo-workspace/app/target/debug/app"
-      "echo cargo-workspace-ok"
+      'cargo build --workspace --manifest-path /tmp/cargo-workspace/Cargo.toml'
+      '__expect Finished `dev` profile'
+      '__wait 5'
+      '/tmp/cargo-workspace/target/debug/app'
+      '__expect Hello, world!'
+      'echo cargo-workspace-ok'
     )
     EXPECTS=(
-      '^     Created library package `shared`$'
-      '^     Created binary package `app`$'
-      '^   Compiling shared v0\.1\.0$'
-      '^   Compiling app v0\.1\.0$'
-      '^    Finished workspace debug profile$'
-      '^TTY canonical line ready: /tmp/cargo-workspace/app/target/debug/app$'
+      '^    Creating library `shared` package$'
+      '^    Creating binary (application) `app` package$'
+      '^   Compiling shared v0\.1\.0 (/tmp/cargo-workspace/shared)$'
+      '^   Compiling app v0\.1\.0 (/tmp/cargo-workspace/app)$'
+      '^    Finished `dev` profile .* target(s) in .*$'
+      '^Hello, world!$'
       '^cargo-workspace-ok$'
     )
     ;;
@@ -1132,7 +1168,7 @@ case "$SCENARIO" in
       "^  ristux-ld$"
       "^  /bin/rust_std_probe$"
       "^name: rust-ristux-overlays$"
-      "^version: 1\\.96\\.0$"
+      "^version: $RUST_VERSION_RE$"
       "^  /usr/lib/rustlib/src/ristux-overlays/README\\.md$"
       "^  /usr/lib/rustlib/src/ristux-overlays/probe/restricted_main\\.rs$"
     )
@@ -2949,7 +2985,7 @@ send_text() {
       '&') printf 'sendkey shift-6\n' ;;
       '$') printf 'sendkey shift-4\n' ;;
       '%') printf 'sendkey shift-5\n' ;;
-      '*') printf 'sendkey shift-bracketright\n' ;;
+      '*') printf 'sendkey shift-bracket_right\n' ;;
       '(') printf 'sendkey shift-8\n' ;;
       ')') printf 'sendkey shift-9\n' ;;
       '[') printf 'sendkey alt-8\n' ;;
@@ -2963,7 +2999,7 @@ send_text() {
       ':') printf 'sendkey shift-dot\n' ;;
       "'") printf 'sendkey minus\n' ;;
       '"') printf 'sendkey shift-2\n' ;;
-      '`') printf 'sendkey bracketleft\n' ;;
+      '`') printf 'sendkey bracket_left\n' ;;
       '#') printf 'sendkey shift-3\n' ;;
       '!') printf 'sendkey shift-1\n' ;;
       '.') printf 'sendkey dot\n' ;;
@@ -2971,7 +3007,7 @@ send_text() {
       '-') printf 'sendkey slash\n' ;;
       '_') printf 'sendkey shift-slash\n' ;;
       '=') printf 'sendkey shift-0\n' ;;
-      '+') printf 'sendkey bracketright\n' ;;
+      '+') printf 'sendkey bracket_right\n' ;;
       '@') printf 'sendkey alt-2\n' ;;
       '>') printf 'sendkey shift-less\n' ;;
       '<') printf 'sendkey less\n' ;;
@@ -3001,9 +3037,30 @@ wait_for_serial() {
   return 1
 }
 
+# Waits for the shell to print a new prompt. Typing earlier loses keys: the guest
+# does not read the keyboard during long system calls, and its buffer is small.
+wait_for_prompt() {
+  local elapsed=0
+  while (( elapsed < EXPECT_TIMEOUT * 10 )); do
+    # Key releases can be logged after the prompt.
+    if tail -c 400 "$SERIAL_LOG" 2>/dev/null |
+      perl -0ne 's/keyboard scancode 0x[0-9a-f]+\r?\n//g; exit !/\$ \z/'; then
+      return 0
+    fi
+    sleep 0.1
+    ((elapsed += 1))
+  done
+  echo "quick_fixture: timed out waiting for the shell prompt" >&2
+  return 1
+}
+
 send_command() {
   local command="$1"
   case "$command" in
+    "__prompt")
+      wait_for_prompt
+      return
+      ;;
     "__text "*)
       send_text "${command#__text }"
       ;;

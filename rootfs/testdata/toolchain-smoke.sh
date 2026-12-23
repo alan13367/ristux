@@ -28,22 +28,26 @@ HOME=/root cargo --version || exit 1
 rustdoc --version || exit 1
 ristux-ld --self-test || exit 1
 ristux-ld --self-test-archive || exit 1
+ristux-ld --self-test-shared || exit 1
 HOME=/root rust_host_probe || exit 1
 HOME=/root cargo new /tmp/cargo-smoke || exit 1
 cat /tmp/cargo-smoke/Cargo.toml
 pkg files rust-std-libs
 check_ssh
-check_local_git
 cd /tmp/cargo-smoke
 HOME=/root CARGO_INCREMENTAL=0 cargo run || exit 1
 echo cargo-smoke-ok
 cp -r /usr/share/testdata/cargo-workspace /tmp/cargo-workspace
 cd /tmp/cargo-workspace
 HOME=/root CARGO_INCREMENTAL=0 cargo run -p workspace-app || exit 1
+cp -r /usr/share/testdata/cargo-proc-macro /tmp/cargo-proc-macro
+cd /tmp/cargo-proc-macro
+HOME=/root CARGO_INCREMENTAL=0 cargo run -p proc-macro-app || exit 1
 if [ "$1" = q ]; then
     echo toolchain-smoke: done
     exit 0
 fi
+check_local_git
 HOME=/root rustc_metadata_probe --direct || exit 1
 HOME=/root rustc_metadata_probe --hosted || exit 1
 pkg info rustc

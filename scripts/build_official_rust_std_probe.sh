@@ -43,7 +43,7 @@ PATH="$host_linker_dir:$PATH" "$host_rustc" \
   --edition 2024 \
   --target "$target" \
   --sysroot "$host_sysroot" \
-  toolchain/rust-overlays/rust-1.96.0/probe/main.rs \
+  toolchain/rust-overlay/probe/main.rs \
   -o "$output"
 chmod 755 "$output"
 

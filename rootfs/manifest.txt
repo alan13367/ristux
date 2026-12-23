@@ -16,6 +16,9 @@ file /bin/git-upload-pack ../build/official-rust/bin/git-upload-pack
 file /bin/ssh ../build/official-rust/bin/ssh
 file /bin/tc testdata/toolchain-smoke.sh
 file /bin/tcf testdata/toolchain-fast-smoke.sh
+file /bin/tcp testdata/proc-macro-smoke.sh
+file /bin/tcg testdata/cargo-git-smoke.sh
+file /bin/tcgs testdata/cargo-ssh-git-smoke.sh
 file /bin/cut ../build/userland/cut.elf
 file /bin/cc_cred ../build/userland/cc_cred.elf
 file /bin/cc_cow ../build/userland/cc_cow.elf
@@ -135,11 +138,11 @@ file /bin/yes ../build/userland/yes.elf
 file /etc/os-release etc/os-release
 file /etc/resolv.conf etc/resolv.conf
 file /usr/lib/pkgconfig/ristux.pc usr/lib/pkgconfig/ristux.pc
-file /usr/lib/rustlib/rust-1.96.0-manifest.toml usr/lib/rustlib/rust-1.96.0-manifest.toml
+file /usr/lib/rustlib/ristux-rust-manifest.toml ../build/ristux-rust-manifest.toml
 file /usr/lib/rustlib/x86_64-unknown-ristux/target.json ../targets/x86_64-unknown-ristux.json
-package-tree rust-core-libs 1.96.0 ../build/rustlib /usr/lib/rustlib deps=rustc
-package-tree rust-std-libs 1.96.0 ../build/rust-std-sysroot /usr/lib/rustlib deps=rustc,ristux-ld,rust-ristux-overlays
-package-tree rust-ristux-overlays 1.96.0 ../toolchain/rust-overlays/rust-1.96.0 /usr/lib/rustlib/src/ristux-overlays deps=rustc,ristux-ld
+package-tree rust-core-libs @RUST_VERSION@ ../build/rustlib /usr/lib/rustlib deps=rustc
+package-tree rust-std-libs @RUST_VERSION@ ../build/rust-std-sysroot /usr/lib/rustlib deps=rustc,ristux-ld,rust-ristux-overlays
+package-tree rust-ristux-overlays @RUST_VERSION@ ../toolchain/rust-overlay /usr/lib/rustlib/src/ristux-overlays deps=rustc,ristux-ld
 file /usr/share/testdata/gzip-dynamic.txt.gz ../build/testdata/gzip-dynamic.txt.gz
 file /usr/share/testdata/ristuxpkg-0.1.tar.gz ../build/testdata/ristuxpkg-0.1.tar.gz
 file /usr/share/testdata/ristuxpkg.patch testdata/ristuxpkg.patch
@@ -147,6 +150,11 @@ file /usr/share/testdata/cargo-workspace/Cargo.toml testdata/cargo-workspace/Car
 file /usr/share/testdata/cargo-workspace/app/Cargo.toml testdata/cargo-workspace/app/Cargo.toml
 file /usr/share/testdata/cargo-workspace/app/build.rs testdata/cargo-workspace/app/build.rs
 file /usr/share/testdata/cargo-workspace/app/src/main.rs testdata/cargo-workspace/app/src/main.rs
+file /usr/share/testdata/cargo-proc-macro/Cargo.toml testdata/cargo-proc-macro/Cargo.toml
+file /usr/share/testdata/cargo-proc-macro/app/Cargo.toml testdata/cargo-proc-macro/app/Cargo.toml
+file /usr/share/testdata/cargo-proc-macro/app/src/main.rs testdata/cargo-proc-macro/app/src/main.rs
+file /usr/share/testdata/cargo-proc-macro/identity-macro/Cargo.toml testdata/cargo-proc-macro/identity-macro/Cargo.toml
+file /usr/share/testdata/cargo-proc-macro/identity-macro/src/lib.rs testdata/cargo-proc-macro/identity-macro/src/lib.rs
 file /usr/share/testdata/cargo-git-dependency.tar.gz ../build/testdata/cargo-git-dependency.tar.gz
 file /usr/share/testdata/cargo-git-consumer/Cargo.toml testdata/cargo-git-consumer/Cargo.toml
 file /usr/share/testdata/cargo-git-consumer/src/main.rs testdata/cargo-git-consumer/src/main.rs
@@ -157,7 +165,7 @@ package ansi_demo 0.1.0 /bin/ansi_demo
 package ar 0.1.0 /bin/ar
 package awk 0.1.0 /bin/awk
 package basename 0.1.0 /bin/basename
-package cargo 1.96.0 /bin/cargo deps=rustc,rust-std-libs
+package cargo @RUST_VERSION@ /bin/cargo deps=rustc,rust-std-libs
 package git-upload-pack 0.1.0 /bin/git-upload-pack
 package ssh 0.1.0 /bin/ssh
 package cat 0.1.0 /bin/cat
@@ -251,10 +259,10 @@ package rm 0.1.0 /bin/rm
 package rust-host-probe 0.1.0 /bin/rust_host_probe deps=rustc,cargo,rustdoc,ristux-ld
 package rustc-metadata-probe 0.1.0 /bin/rustc_metadata_probe deps=rustc,ristux-ld
 package rust-std-probe 0.1.0 /bin/rust_std_probe deps=rustc,ristux-ld
-package rustc 1.96.0 /bin/rustc deps=ristux-ld
-package rustc 1.96.0 /usr/lib/rustlib/rust-1.96.0-manifest.toml deps=ristux-ld
-package rustc 1.96.0 /usr/lib/rustlib/x86_64-unknown-ristux/target.json deps=ristux-ld
-package rustdoc 1.96.0 /bin/rustdoc deps=rustc
+package rustc @RUST_VERSION@ /bin/rustc deps=ristux-ld
+package rustc @RUST_VERSION@ /usr/lib/rustlib/ristux-rust-manifest.toml deps=ristux-ld
+package rustc @RUST_VERSION@ /usr/lib/rustlib/x86_64-unknown-ristux/target.json deps=ristux-ld
+package rustdoc @RUST_VERSION@ /bin/rustdoc deps=rustc
 package sed 0.1.0 /bin/sed
 package seq 0.1.0 /bin/seq
 package sh 0.1.0 /bin/sh

@@ -9,9 +9,9 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: rust-src
+      # rust-toolchain.toml pins the stable release, components, and target.
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
       - name: Install boot tools
         run: brew install i686-elf-grub xorriso mtools qemu e2fsprogs
       - name: Build kernel

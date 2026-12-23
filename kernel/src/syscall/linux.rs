@@ -825,8 +825,7 @@ fn linux_write(
                             Err(EAGAIN)
                         };
                     }
-                    process::block_current(process::BlockReason::WaitIo);
-                    yield_blocked_or_interrupted(frame)?;
+                    block_for_vfs_io(frame, vfs_fd, true)?;
                 }
                 Err(err) => {
                     let mapped = map_write_vfs_error(err);
@@ -1175,8 +1174,7 @@ fn linux_read(
                 if nonblocking {
                     return Err(EAGAIN);
                 }
-                process::block_current(process::BlockReason::WaitIo);
-                yield_blocked_or_interrupted(frame)?;
+                block_for_vfs_io(frame, vfs_fd, false)?;
             }
             Err(err) => return Err(map_read_vfs_error(err)),
         }
@@ -1332,7 +1330,7 @@ fn linux_fcntl(fd: usize, cmd: i32, arg: u64) -> Result<u64, i64> {
             .map(|flags| flags as u64)
             .map_err(|_| EBADF),
         F_SETFD => {
-            let flags = (arg as u32) & process::FD_CLOEXEC;
+            let flags = normalize_fd_flags(arg);
             process::user_set_fd_flags(fd, flags)
                 .map(|_| 0)
                 .map_err(|_| EBADF)
@@ -1348,6 +1346,17 @@ fn linux_fcntl(fd: usize, cmd: i32, arg: u64) -> Result<u64, i64> {
                 .map_err(|_| EBADF)
         }
         _ => Err(EINVAL),
+    }
+}
+
+fn normalize_fd_flags(flags: u64) -> u32 {
+    // The hosted Rust libc currently inherits Redox's public FD_CLOEXEC
+    // value, while the kernel stores the Linux ABI bit internally.
+    const REDOX_FD_CLOEXEC: u64 = 0x0100_0000;
+    if flags & (process::FD_CLOEXEC as u64 | REDOX_FD_CLOEXEC) != 0 {
+        process::FD_CLOEXEC
+    } else {
+        0
     }
 }
 
@@ -1430,7 +1439,7 @@ fn linux_socket_fcntl(fd: usize, cmd: i32, arg: u64) -> Result<u64, i64> {
     crate::net::socket::with_sockets(|table| match cmd {
         F_GETFD => table.fd_flags(handle).map(|flags| flags as u64),
         F_SETFD => table
-            .set_fd_flags(handle, (arg as u32) & process::FD_CLOEXEC)
+            .set_fd_flags(handle, normalize_fd_flags(arg))
             .map(|_| 0),
         F_GETFL => table.status_flags(handle).map(|flags| flags as u64),
         F_SETFL => {
@@ -1602,6 +1611,22 @@ fn block_for_io(frame: &mut SyscallInterruptFrame, deadline_ms: Option<u64>) -> 
     }
     yield_blocked_or_interrupted(frame)?;
     Ok(())
+}
+
+fn block_for_vfs_io(
+    frame: &mut SyscallInterruptFrame,
+    vfs_fd: usize,
+    wait_for_write: bool,
+) -> Result<(), i64> {
+    process::block_current(process::BlockReason::WaitIo);
+    let ready = fs::poll(vfs_fd)
+        .map(|ready| if wait_for_write { ready.write } else { ready.read })
+        .unwrap_or(true);
+    if ready {
+        process::cancel_current_block();
+        return Ok(());
+    }
+    yield_blocked_or_interrupted(frame)
 }
 
 fn yield_blocked_or_interrupted(frame: &mut SyscallInterruptFrame) -> Result<(), i64> {
@@ -4060,6 +4085,8 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
     const TIOCGPGRP: u64 = 0x540f;
     const TIOCSPGRP: u64 = 0x5410;
     const TIOCNOTTY: u64 = 0x5422;
+    const FIONCLEX: u64 = 0x5450;
+    const FIOCLEX: u64 = 0x5451;
     const TIOCGWINSZ: u64 = 0x5413;
     const TIOCSWINSZ: u64 = 0x5414;
     const TIOCGPTN: u64 = 0x8004_5430;
@@ -4076,6 +4103,18 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
     let is_tty = fs::is_tty_fd(vfs_fd);
     let is_pty = fs::pty_number(vfs_fd).is_some();
     match request {
+        FIOCLEX => {
+            let flags = process::user_fd_flags(fd).map_err(|_| EBADF)? | process::FD_CLOEXEC;
+            process::user_set_fd_flags(fd, flags)
+                .map(|_| 0)
+                .map_err(|_| EBADF)
+        }
+        FIONCLEX => {
+            let flags = process::user_fd_flags(fd).map_err(|_| EBADF)? & !process::FD_CLOEXEC;
+            process::user_set_fd_flags(fd, flags)
+                .map(|_| 0)
+                .map_err(|_| EBADF)
+        }
         TIOCGPTN => {
             let number = fs::pty_number(vfs_fd).ok_or(ENOTTY)?;
             let out = process::write_user_buffer(argp, 4).ok_or(EFAULT)?;

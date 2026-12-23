@@ -290,15 +290,6 @@ pub struct HeapStats {
     pub free_bytes: usize,
 }
 
-#[alloc_error_handler]
-fn alloc_error(layout: Layout) -> ! {
-    panic!(
-        "kernel heap allocation failed: {} bytes aligned to {}",
-        layout.size(),
-        layout.align()
-    );
-}
-
 const fn align_up(value: usize, align: usize) -> usize {
     (value + align - 1) & !(align - 1)
 }

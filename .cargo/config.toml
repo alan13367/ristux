@@ -1,16 +1,7 @@
+# userland/ inherits this file (Cargo merges configs from parent directories), so
+# only flags shared by both live here. Linker arguments are in each build.rs.
 [build]
-target = "targets/x86_64-ristux-kernel.json"
+target = "x86_64-unknown-none"
 
-[target.x86_64-ristux-kernel]
-rustflags = [
-    "-C", "relocation-model=static",
-    "-C", "link-arg=-Tkernel/linker.ld",
-    "-C", "link-arg=--nmagic",
-    "-C", "link-arg=-z",
-    "-C", "link-arg=max-page-size=0x1000",
-]
-
-[unstable]
-build-std = ["core", "alloc", "compiler_builtins"]
-build-std-features = ["compiler-builtins-mem"]
-json-target-spec = true
+[target.x86_64-unknown-none]
+rustflags = ["-C", "relocation-model=static"]

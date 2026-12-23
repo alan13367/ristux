@@ -6,7 +6,7 @@ extern crate alloc;
 
 use ristux_userland::sys;
 
-const VERSION: &[u8] = b"rustc 1.96.0 (ristux official-bootstrap stage0)\n";
+const VERSION: &[u8] = concat!("rustc ", env!("RISTUX_RUST_VERSION"), " (ristux official-bootstrap stage0)\n").as_bytes();
 const TARGET: &[u8] = b"x86_64-unknown-ristux\n";
 const SYSROOT: &[u8] = b"/usr\n";
 const TARGET_LIBDIR: &[u8] = b"/usr/lib/rustlib/x86_64-unknown-ristux/lib\n";
@@ -58,11 +58,11 @@ fn main(args: &[&[u8]]) -> i32 {
     if has_arg(args, b"--help") || has_arg(args, b"-h") {
         write_all(1, b"usage: rustc [--version] [--print KIND] INPUT\n");
         write_all(1, b"supported --print KIND values: target-list, sysroot, target-libdir, cfg, target-spec-json\n");
-        write_all(1, b"Ristux packages the Rust 1.96.0 official-toolchain contract; native code generation is pending the upstream rustc_driver and Ristux std port.\n");
+        write_all(1, concat!("Ristux packages the Rust ", env!("RISTUX_RUST_VERSION"), " official-toolchain contract; native code generation is pending the upstream rustc_driver and Ristux std port.\n").as_bytes());
         return 0;
     }
-    write_all(2, b"rustc 1.96.0: native compilation is not available yet on this Ristux image\n");
-    write_all(2, b"rustc 1.96.0: pending upstream rustc_driver host port and Ristux std support\n");
+    write_all(2, concat!("rustc ", env!("RISTUX_RUST_VERSION"), ": native compilation is not available yet on this Ristux image\n").as_bytes());
+    write_all(2, concat!("rustc ", env!("RISTUX_RUST_VERSION"), ": pending upstream rustc_driver host port and Ristux std support\n").as_bytes());
     1
 }
 

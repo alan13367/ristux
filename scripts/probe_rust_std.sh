@@ -14,7 +14,6 @@ WITH_RESTRICTED_STD=0
 WITH_HOST_RISTUX_LD=0
 HOST_RISTUX_LD_DIR=""
 RUST_SOURCE_MODE="${RISTUX_RUST_SOURCE_MODE:-rustup}"
-WITH_COMPILER_BUILTINS_NO_ASM=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -87,19 +86,22 @@ LOG="${RISTUX_STD_PROBE_LOG:-$PROBE_DIR/build.log}"
 LINKED_OUTPUT="${RISTUX_STD_PROBE_OUTPUT:-}"
 SYSROOT_OUTPUT="${RISTUX_STD_SYSROOT_OUTPUT:-}"
 TARGET_SPEC="$PWD/targets/x86_64-unknown-ristux.json"
-CARGO_NIGHTLY="${CARGO_NIGHTLY:-cargo +nightly}"
-IFS=' ' read -r -a CARGO_CMD <<< "$CARGO_NIGHTLY"
-RUSTC_NIGHTLY="${RUSTC_NIGHTLY:-rustc +nightly}"
-IFS=' ' read -r -a RUSTC_CMD <<< "$RUSTC_NIGHTLY"
+RUST_VERSION="${RISTUX_RUST_VERSION:-$(cat toolchain/rust-version)}"
+HOST_CARGO="${RISTUX_HOST_CARGO:-cargo +$RUST_VERSION}"
+IFS=' ' read -r -a CARGO_CMD <<< "$HOST_CARGO"
+HOST_RUSTC="${RISTUX_HOST_RUSTC:-rustc +$RUST_VERSION}"
+IFS=' ' read -r -a RUSTC_CMD <<< "$HOST_RUSTC"
+# This probe compiles std itself with -Zbuild-std, which stable Cargo only
+# accepts with RUSTC_BOOTSTRAP. Nothing that ships in Ristux is built this way.
+export RUSTC_BOOTSTRAP=1
 LIBC_SOURCE_DIR="${RISTUX_LIBC_SOURCE_DIR:-}"
 LIBC_VERSION="${RISTUX_LIBC_VERSION:-}"
 RUST_SOURCE_DIR="${RISTUX_RUST_SOURCE_DIR:-}"
-RUST_VERSION="${RISTUX_RUST_VERSION:-1.96.0}"
 RUST_SOURCE_CACHE="${RISTUX_RUST_SOURCE_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/ristux/rust-src}"
 RUST_SOURCE_URL="${RISTUX_RUST_SOURCE_URL:-https://static.rust-lang.org/dist/rustc-${RUST_VERSION}-src.tar.xz}"
 RUST_SOURCE_SHA256_URL="${RISTUX_RUST_SOURCE_SHA256_URL:-${RUST_SOURCE_URL}.sha256}"
 RUST_SRC_OVERLAY=""
-RUST_OVERLAY_DIR="${RISTUX_RUST_OVERLAY_DIR:-$PWD/toolchain/rust-overlays/rust-1.96.0}"
+RUST_OVERLAY_DIR="${RISTUX_RUST_OVERLAY_DIR:-$PWD/toolchain/rust-overlay}"
 
 if [[ -z "$LIBC_VERSION" ]]; then
   if [[ "$RUST_SOURCE_MODE" == "official" ]]; then
@@ -250,7 +252,7 @@ find_rust_source() {
   fi
 
   echo "rust-src component was not found at $source_dir" >&2
-  echo "install it with: rustup component add rust-src --toolchain nightly" >&2
+  echo "install it with: rustup component add rust-src --toolchain $RUST_VERSION" >&2
   return 1
 }
 
@@ -290,7 +292,7 @@ ensure_official_rust_source() {
 }
 
 prepare_ristux_std_overlay() {
-  local source_dir overlay_dir std_dir ristux_os_dir
+  local source_dir overlay_dir
 
   source_dir="$(find_rust_source)"
   overlay_dir="$PROBE_DIR/rust-src-overlay"
@@ -298,88 +300,7 @@ prepare_ristux_std_overlay() {
   cp -R "$source_dir" "$overlay_dir"
   chmod -R u+w "$overlay_dir"
 
-  std_dir="$overlay_dir/library/std/src"
-  ristux_os_dir="$std_dir/os/ristux"
-  rm -rf "$ristux_os_dir"
-  mkdir -p "$ristux_os_dir"
-  cp "$std_dir/os/linux/fs.rs" "$ristux_os_dir/fs.rs"
-  cp "$std_dir/os/linux/raw.rs" "$ristux_os_dir/raw.rs"
-  perl -0pi -e 's/crate::os::linux/crate::os::ristux/g; s/std::os::linux/std::os::ristux/g; s/target_os = "linux"/target_os = "ristux"/g; s/Linux-specific/Ristux-specific/g; s/Linux /Ristux /g' "$ristux_os_dir/fs.rs" "$ristux_os_dir/raw.rs"
-  cp "$(overlay_file rust-src/library/std/src/os/ristux/mod.rs)" "$ristux_os_dir/mod.rs"
-
-  perl -0pi -e 's/#\[cfg\(any\(target_os = "linux", doc\)\)\]\npub mod linux;/#[cfg(any(target_os = "linux", doc))]\npub mod linux;\n#[cfg(target_os = "ristux")]\npub mod ristux;/' "$std_dir/os/mod.rs"
-  perl -0pi -e 's/    #\[cfg\(target_os = "linux"\)\]\n    pub use crate::os::linux::\*;/    #[cfg(target_os = "linux")]\n    pub use crate::os::linux::*;\n    #[cfg(target_os = "ristux")]\n    pub use crate::os::ristux::*;/' "$std_dir/os/unix/mod.rs"
-  perl -0pi -e 's/    any\(target_arch = "x86", target_arch = "x86_64"\) => \{/    all(any(target_arch = "x86", target_arch = "x86_64"), not(target_os = "ristux")) => {/' "$overlay_dir/library/std_detect/src/detect/mod.rs"
-  perl -0pi -e 's/    target_os = "linux",\n    target_os = "android",/    target_os = "linux",\n    target_os = "ristux",\n    target_os = "android",/' "$std_dir/sys/args/unix.rs"
-  perl -0pi -e 's/    target_os = "linux",\n    target_os = "cygwin",/    target_os = "linux",\n    target_os = "ristux",\n    target_os = "cygwin",/' "$std_dir/sys/paths/unix.rs"
-  perl -0pi -e 's/        target_os = "nto",\n    \) => \{/        target_os = "nto",\n        target_os = "ristux",\n    ) => {/' "$std_dir/sys/random/mod.rs"
-  perl -0pi -e 's/            target_os = "redox",\n            target_os = "hurd",/            target_os = "redox",\n            target_os = "ristux",\n            target_os = "hurd",/g' "$std_dir/sys/thread/mod.rs"
-  perl -0pi -e 's/    target_os = "redox",\n    target_os = "solaris",/    target_os = "redox",\n    target_os = "ristux",\n    target_os = "solaris",/g; s/    target_os = "redox",\n    target_os = "rtems",/    target_os = "redox",\n    target_os = "ristux",\n    target_os = "rtems",/g; s/        target_os = "redox",\n        target_os = "solaris",/        target_os = "redox",\n        target_os = "ristux",\n        target_os = "solaris",/g; s/        target_os = "redox",\n        target_os = "rtems",/        target_os = "redox",\n        target_os = "ristux",\n        target_os = "rtems",/g; s/        target_os = "redox",\n        target_os = "aix",/        target_os = "redox",\n        target_os = "ristux",\n        target_os = "aix",/g' "$std_dir/sys/fs/unix.rs"
-  perl -0pi -e 's/        target_os = "linux",\n        target_os = "android",/        target_os = "linux",\n        target_os = "ristux",\n        target_os = "android",/' "$std_dir/sys/sync/mutex/mod.rs" "$std_dir/sys/sync/condvar/mod.rs" "$std_dir/sys/sync/once/mod.rs" "$std_dir/sys/sync/thread_parking/mod.rs" "$std_dir/sys/sync/rwlock/mod.rs"
-  mv "$std_dir/sys/pal/unix/futex.rs" "$std_dir/sys/pal/unix/futex_upstream.rs"
-  perl -0pi -e 's/^#!\[cfg\(any\(\n    target_os = "linux",\n    target_os = "android",\n    all\(target_os = "emscripten", target_feature = "atomics"\),\n    target_os = "freebsd",\n    target_os = "openbsd",\n    target_os = "dragonfly",\n    target_os = "fuchsia",\n\)\)\]\n\n//' "$std_dir/sys/pal/unix/futex_upstream.rs"
-  cp "$(overlay_file rust-src/library/std/src/sys/pal/unix/futex.rs)" "$std_dir/sys/pal/unix/futex.rs"
-  mv "$std_dir/sys/alloc/unix.rs" "$std_dir/sys/alloc/unix_upstream.rs"
-  cp "$(overlay_file rust-src/library/std/src/sys/alloc/unix.rs)" "$std_dir/sys/alloc/unix.rs"
-  if grep -q '^no-asm = \[\]' "$overlay_dir/library/compiler-builtins/compiler-builtins/Cargo.toml"; then
-    WITH_COMPILER_BUILTINS_NO_ASM=1
-    perl -0pi -e 's/compiler-builtins-c = \["compiler_builtins\/c"\]/compiler-builtins-c = ["compiler_builtins\/c"]\ncompiler-builtins-no-asm = ["compiler_builtins\/no-asm"]/' "$overlay_dir/library/alloc/Cargo.toml"
-    perl -0pi -e 's/compiler-builtins-mem = \["alloc\/compiler-builtins-mem"\]/compiler-builtins-mem = ["alloc\/compiler-builtins-mem"]\ncompiler-builtins-no-asm = ["alloc\/compiler-builtins-no-asm"]/' "$overlay_dir/library/std/Cargo.toml"
-    perl -0pi -e 's/compiler-builtins-mem = \["std\/compiler-builtins-mem"\]/compiler-builtins-mem = ["std\/compiler-builtins-mem"]\ncompiler-builtins-no-asm = ["std\/compiler-builtins-no-asm"]/' "$overlay_dir/library/sysroot/Cargo.toml"
-  fi
-  perl -0pi -e 's/#\[cfg\(not\(target_os = "espidf"\)\)\]\n/#[cfg(target_os = "ristux")]\npub unsafe fn init(argc: isize, argv: *const *const u8, _sigpipe: u8) {\n    crate::sys::args::init(argc, argv);\n}\n\n#[cfg(not(any(target_os = "espidf", target_os = "ristux")))]\n/' "$std_dir/sys/pal/unix/mod.rs"
-  perl -0pi -e 's/pub unsafe fn cleanup\(\) \{\n    stack_overflow::cleanup\(\);\n\}/#[cfg(target_os = "ristux")]\npub unsafe fn cleanup() {}\n\n#[cfg(not(target_os = "ristux"))]\npub unsafe fn cleanup() {\n    stack_overflow::cleanup();\n}/' "$std_dir/sys/pal/unix/mod.rs"
-
-  grep -q 'pub mod ristux' "$std_dir/os/mod.rs" || {
-    echo "failed to register std::os::ristux module" >&2
-    exit 1
-  }
-  grep -q 'pub use crate::os::ristux::\*' "$std_dir/os/unix/mod.rs" || {
-    echo "failed to make std::os::unix use the Ristux platform module" >&2
-    exit 1
-  }
-  grep -q 'target_os = "ristux"' "$std_dir/sys/args/unix.rs" || {
-    echo "failed to add Ristux args support gate" >&2
-    exit 1
-  }
-  grep -q 'not(target_os = "ristux")' "$overlay_dir/library/std_detect/src/detect/mod.rs" || {
-    echo "failed to disable std_detect x86 runtime asm for Ristux" >&2
-    exit 1
-  }
-  grep -q 'target_os = "ristux"' "$std_dir/sys/fs/unix.rs" || {
-    echo "failed to add Ristux fs support gates" >&2
-    exit 1
-  }
-  if grep -A8 'target_os = "trusty"' "$std_dir/sys/thread_local/mod.rs" | grep -q 'target_os = "ristux"'; then
-    echo "failed to keep Ristux on OS-key TLS for Ristux std probe" >&2
-    exit 1
-  fi
-  grep -q 'target_os = "ristux"' "$std_dir/sys/sync/condvar/mod.rs" || {
-    echo "failed to select futex-backed std sync for Ristux" >&2
-    exit 1
-  }
-  grep -q 'NR_FUTEX: usize = 202' "$std_dir/sys/pal/unix/futex.rs" || {
-    echo "failed to add Ristux pure Rust futex PAL" >&2
-    exit 1
-  }
-  grep -q 'NR_BRK: usize = 12' "$std_dir/sys/alloc/unix.rs" || {
-    echo "failed to add Ristux pure Rust std allocator" >&2
-    exit 1
-  }
-  grep -q 'pub unsafe fn init(argc: isize' "$std_dir/sys/pal/unix/mod.rs" || {
-    echo "failed to add Ristux libc-free std runtime init" >&2
-    exit 1
-  }
-  if [[ $WITH_COMPILER_BUILTINS_NO_ASM -eq 1 ]]; then
-    grep -q 'compiler-builtins-no-asm = \["compiler_builtins/no-asm"\]' "$overlay_dir/library/alloc/Cargo.toml" || {
-      echo "failed to expose compiler_builtins/no-asm through alloc" >&2
-      exit 1
-    }
-    grep -q 'compiler-builtins-no-asm = \["std/compiler-builtins-no-asm"\]' "$overlay_dir/library/sysroot/Cargo.toml" || {
-      echo "failed to expose compiler_builtins/no-asm through sysroot" >&2
-      exit 1
-    }
-  fi
+  python3 scripts/lib/ristux_std_patch.py "$overlay_dir" "$RUST_OVERLAY_DIR"
 
   RUST_SRC_OVERLAY="$overlay_dir"
   echo "prepared Ristux rust-src overlay from $source_dir at $overlay_dir"
@@ -428,9 +349,6 @@ set +e
 (
   cd "$PROBE_DIR"
   build_std_features="compiler-builtins-mem"
-  if [[ $WITH_COMPILER_BUILTINS_NO_ASM -eq 1 ]]; then
-    build_std_features="$build_std_features,compiler-builtins-no-asm"
-  fi
   if [[ -n "$RUST_SRC_OVERLAY" ]]; then
     export __CARGO_TESTS_ONLY_SRC_ROOT="$RUST_SRC_OVERLAY/library/sysroot"
   fi

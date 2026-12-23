@@ -363,7 +363,7 @@ fn check_toolchain_files() -> bool {
         || !exists(b"/bin/rustdoc")
         || !exists(b"/bin/ristux-ld")
         || !exists(b"/usr/lib/rustlib/x86_64-unknown-ristux/bin/ristux-ld")
-        || !exists(b"/usr/lib/rustlib/rust-1.96.0-manifest.toml")
+        || !exists(b"/usr/lib/rustlib/ristux-rust-manifest.toml")
         || !exists(b"/usr/lib/rustlib/src/ristux-overlays/README.md")
         || !exists(b"/usr/lib/rustlib/x86_64-unknown-ristux/target.json")
     {
@@ -374,10 +374,10 @@ fn check_toolchain_files() -> bool {
 }
 
 fn check_manifest() -> bool {
-    let Some(manifest) = read_file(b"/usr/lib/rustlib/rust-1.96.0-manifest.toml") else {
+    let Some(manifest) = read_file(b"/usr/lib/rustlib/ristux-rust-manifest.toml") else {
         return fail(b"manifest");
     };
-    if !contains(&manifest, b"version = \"1.96.0\"")
+    if !contains(&manifest, concat!("version = \"", env!("RISTUX_RUST_VERSION"), "\"").as_bytes())
         || !contains(&manifest, b"host = \"x86_64-unknown-ristux\"")
         || !contains(
             &manifest,
@@ -445,10 +445,16 @@ fn check_package_index() -> bool {
     let Some(index) = read_file(b"/pkg/packages.txt") else {
         return fail(b"package index");
     };
-    if !contains(&index, b"rustc 1.96.0 /bin/rustc")
-        || !contains(&index, b"cargo 1.96.0 /bin/cargo")
-        || !contains(&index, b"rustdoc 1.96.0 /bin/rustdoc")
-        || !contains(&index, b"ristux-ld 0.3.0-bootstrap /bin/ristux-ld")
+    if !contains(
+        &index,
+        concat!("rustc ", env!("RISTUX_RUST_VERSION"), " /bin/rustc").as_bytes(),
+    ) || !contains(
+        &index,
+        concat!("cargo ", env!("RISTUX_RUST_VERSION"), " /bin/cargo").as_bytes(),
+    ) || !contains(
+        &index,
+        concat!("rustdoc ", env!("RISTUX_RUST_VERSION"), " /bin/rustdoc").as_bytes(),
+    ) || !contains(&index, b"ristux-ld 0.3.0-bootstrap /bin/ristux-ld")
         || !contains(
             &index,
             b"ristux-ld 0.3.0-bootstrap /usr/lib/rustlib/x86_64-unknown-ristux/bin/ristux-ld",
@@ -460,27 +466,57 @@ fn check_package_index() -> bool {
         )
         || !contains(
             &index,
-            b"rust-ristux-overlays 1.96.0 /usr/lib/rustlib/src/ristux-overlays/",
+            concat!(
+                "rust-ristux-overlays ",
+                env!("RISTUX_RUST_VERSION"),
+                " /usr/lib/rustlib/src/ristux-overlays/"
+            )
+            .as_bytes(),
         )
         || !contains(
             &index,
-            b"rust-core-libs 1.96.0 /usr/lib/rustlib/x86_64-unknown-ristux/lib/libcore-",
+            concat!(
+                "rust-core-libs ",
+                env!("RISTUX_RUST_VERSION"),
+                " /usr/lib/rustlib/x86_64-unknown-ristux/lib/libcore-"
+            )
+            .as_bytes(),
         )
         || !contains(
             &index,
-            b"rust-core-libs 1.96.0 /usr/lib/rustlib/x86_64-unknown-ristux/lib/liballoc-",
+            concat!(
+                "rust-core-libs ",
+                env!("RISTUX_RUST_VERSION"),
+                " /usr/lib/rustlib/x86_64-unknown-ristux/lib/liballoc-"
+            )
+            .as_bytes(),
         )
         || !contains(
             &index,
-            b"rust-core-libs 1.96.0 /usr/lib/rustlib/x86_64-unknown-ristux/lib/libcompiler_builtins-",
+            concat!(
+                "rust-core-libs ",
+                env!("RISTUX_RUST_VERSION"),
+                " /usr/lib/rustlib/x86_64-unknown-ristux/lib/libcompiler_builtins-"
+            )
+            .as_bytes(),
         )
         || !contains(
             &index,
-            b"rust-std-libs 1.96.0 /usr/lib/rustlib/x86_64-unknown-ristux/lib/libstd-",
+            concat!(
+                "rust-std-libs ",
+                env!("RISTUX_RUST_VERSION"),
+                " /usr/lib/rustlib/x86_64-unknown-ristux/lib/libstd-"
+            )
+            .as_bytes(),
         )
         || !contains(
             &index,
-            b"rust-std-libs 1.96.0 /usr/lib/rustlib/x86_64-unknown-ristux/lib/libpanic_abort-",
+            concat!(
+                "rust-std-libs ",
+                env!("RISTUX_RUST_VERSION"),
+                " /usr/lib/rustlib/x86_64-unknown-ristux/lib/libpanic_abort-"
+            )
+            .as_bytes(),
         )
     {
         return fail(b"package index");
@@ -1119,7 +1155,7 @@ fn check_host_platform_syscalls() -> bool {
 }
 
 fn check_dir_traversal() -> bool {
-    if !dir_contains(b"/usr/lib/rustlib", b"rust-1.96.0-manifest.toml")
+    if !dir_contains(b"/usr/lib/rustlib", b"ristux-rust-manifest.toml")
         || !dir_contains(b"/usr/lib/rustlib", b"x86_64-unknown-ristux")
     {
         return fail(b"dir traversal");
@@ -1164,12 +1200,12 @@ fn check_overlay_sources() -> bool {
         return fail(b"overlay sources");
     };
     let Some(futex) = read_file(
-        b"/usr/lib/rustlib/src/ristux-overlays/rust-src/library/std/src/sys/pal/unix/futex.rs",
+        b"/usr/lib/rustlib/src/ristux-overlays/rust-src/library/std/src/sys/sync/futex/ristux.rs",
     ) else {
         return fail(b"overlay sources");
     };
     let Some(alloc) = read_file(
-        b"/usr/lib/rustlib/src/ristux-overlays/rust-src/library/std/src/sys/alloc/unix.rs",
+        b"/usr/lib/rustlib/src/ristux-overlays/rust-src/library/std/src/sys/alloc/ristux.rs",
     ) else {
         return fail(b"overlay sources");
     };
@@ -1180,7 +1216,7 @@ fn check_overlay_sources() -> bool {
     };
 
     if !dir_contains(base, b"README.md")
-        || !contains(&readme, b"Ristux Rust 1.96.0 Overlays")
+        || !contains(&readme, b"Ristux Rust Overlays")
         || !contains(&probe, b"hello from Ristux std")
         || !contains(&libc, b"pub unsafe extern \"C\" fn write")
         || !contains(&futex, b"NR_FUTEX: usize = 202")
@@ -1207,10 +1243,16 @@ fn check_process_capture(envp: *const *const u8) -> bool {
     let Some(linker) = spawn_capture(b"/bin/ristux-ld", b"ristux-ld", &[b"--version"], envp) else {
         return fail(b"process capture");
     };
-    if !contains(&rustc, b"rustc 1.96.0")
-        || !contains(&cargo, b"cargo 1.96.0")
-        || !contains(&rustdoc, b"rustdoc 1.96.0")
-        || !contains(&linker, b"ristux-ld 0.3.0-bootstrap")
+    if !contains(
+        &rustc,
+        concat!("rustc ", env!("RISTUX_RUST_VERSION")).as_bytes(),
+    ) || !contains(
+        &cargo,
+        concat!("cargo ", env!("RISTUX_RUST_VERSION")).as_bytes(),
+    ) || !contains(
+        &rustdoc,
+        concat!("rustdoc ", env!("RISTUX_RUST_VERSION")).as_bytes(),
+    ) || !contains(&linker, b"ristux-ld 0.3.0-bootstrap")
     {
         return fail(b"process capture");
     }

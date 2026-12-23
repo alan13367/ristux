@@ -670,7 +670,15 @@ fn usage() {
 
 fn main(args: &[&[u8]]) -> i32 {
     if args.iter().any(|arg| *arg == b"--version" || *arg == b"-V") {
-        let _ = write_all(1, b"cargo 1.96.0 (ristux native-local)\n");
+        let _ = write_all(
+            1,
+            concat!(
+                "cargo ",
+                env!("RISTUX_RUST_VERSION"),
+                " (ristux native-local)\n"
+            )
+            .as_bytes(),
+        );
         return 0;
     }
     if args.len() < 2 || args.iter().any(|arg| *arg == b"--help" || *arg == b"-h") {

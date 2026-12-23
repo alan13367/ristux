@@ -1,0 +1,3 @@
+[workspace]
+members = ["app", "identity-macro"]
+resolver = "3"

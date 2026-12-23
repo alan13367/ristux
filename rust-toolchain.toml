@@ -1,3 +1,7 @@
+# Keep in step with toolchain/rust-version: the host toolchain and the compiler
+# shipped inside Ristux are the same stable release (`make check-rust-version`).
 [toolchain]
-channel = "nightly"
-components = ["rust-src"]
+channel = "1.100.1"
+profile = "minimal"
+components = ["llvm-tools", "rust-src"]
+targets = ["x86_64-unknown-none"]

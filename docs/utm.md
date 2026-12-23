@@ -1,6 +1,9 @@
-# Installing ristux in UTM
+# Installing Ristux in UTM
 
-ristux v1 VM install media targets BIOS GRUB, MBR, one ext2 root partition, and VirtIO block on x86_64.
+This guide is for virtual machines. The current installer supports BIOS boot,
+MBR partitions, one ext2 root partition, and a VirtIO disk, so it cannot install
+on a physical PC. Support for UEFI, GPT, and NVMe is planned in
+[roadmap.md](roadmap.md).
 
 ## Build Media
 
@@ -19,7 +22,7 @@ Artifacts:
 
 - `build/ristux-installer.iso`: bootable installer ISO.
 - `build/ristux-blank.raw`: blank 4 GiB raw disk for the installer.
-- `build/ristux-vm.raw`: preinstalled raw disk image containing the default rootfs and official Rust 1.96.0 `/bin/rustc`.
+- `build/ristux-vm.raw`: preinstalled raw disk image containing the default rootfs and official Rust `/bin/rustc` (version pinned in `toolchain/rust-version`).
 - `build/ristux-vm.qcow2`: optional converted image when `qemu-img` is available.
 
 The installer ISO keeps a compact installer initrd and embeds the installed
@@ -40,7 +43,7 @@ and mount `/dev/vda1` as `/`.
 10. Boot again from the VirtIO disk.
 11. Log in and run `rustc --version` to confirm the installed compiler.
 
-## v1 Limits
+## Limits
 
 - BIOS only.
 - MBR primary partitions only.

@@ -21,7 +21,7 @@ pub struct AddressSpace {
 }
 
 pub const USER_MMAP_START: usize = 0x5000_0000;
-pub const USER_MMAP_END: usize = 0x5800_0000;
+pub const USER_MMAP_END: usize = 0x7000_0000;
 const USER_MAPPING_START: usize = 0x4000_0000;
 const USER_MAPPING_END: usize = paging::USER_STACK_TOP;
 
@@ -1094,6 +1094,7 @@ pub fn self_test() {
     assert_user_page_nx(&space_a, VIRT, true, "restored writable page");
     assert_cow_refcount_overflow_is_atomic(&space_a, VIRT);
     assert_user_mapping_bounds(&mut space_a);
+    assert_native_toolchain_mmap_capacity(&mut space_a);
     assert_parent_cow_restore(&space_a, VIRT);
     assert_mprotect_metadata_failure_is_atomic(&mut space_a);
     assert_mprotect_allows_no_access_mappings(&mut space_a);
@@ -1135,6 +1136,20 @@ fn assert_user_mapping_bounds(space: &mut AddressSpace) {
     if space.map_zero_page(USER_MAPPING_END).is_ok() {
         panic!("address space user mapping upper bound self-test failed");
     }
+}
+
+fn assert_native_toolchain_mmap_capacity(space: &mut AddressSpace) {
+    // Native rustc maps substantially more than the old 128 MiB arena while
+    // loading metadata and growing recursive compiler stacks. Keep this test
+    // above that former ceiling so the hosted toolchain cannot regress to an
+    // address-space ENOMEM before physical memory is exhausted.
+    const NATIVE_TOOLCHAIN_RESERVATION: usize = 256 * 1024 * 1024;
+    let base = space
+        .map_anonymous(0, NATIVE_TOOLCHAIN_RESERVATION, UserProtection::ReadWrite)
+        .expect("address space native toolchain mmap capacity test failed");
+    space
+        .unmap_user_range(base, NATIVE_TOOLCHAIN_RESERVATION)
+        .expect("address space native toolchain mmap capacity cleanup failed");
 }
 
 fn assert_cow_refcount_overflow_is_atomic(space: &AddressSpace, page: usize) {

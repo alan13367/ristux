@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-RUST_VERSION="${RISTUX_RUST_VERSION:-1.96.0}"
+RUST_VERSION="${RISTUX_RUST_VERSION:-$(cat toolchain/rust-version)}"
 PROBE_DIR="${RISTUX_RUST_BOOTSTRAP_STAGE2_DIR:-${RISTUX_RUST_TARGET_PROBE_DIR:-/tmp/ristux-rust-bootstrap-stage2}}"
 LOG="${RISTUX_RUST_BOOTSTRAP_STAGE2_LOG:-$PROBE_DIR/bootstrap-stage2-build.log}"
 RUSTC_LOG="${RISTUX_RUST_BOOTSTRAP_STAGE2_RUSTC_LOG:-$PROBE_DIR/bootstrap-stage2-rustc-build.log}"
@@ -11,8 +11,8 @@ STAGE1_CODEGEN_LOG="${RISTUX_RUST_BOOTSTRAP_STAGE2_CODEGEN_LOG:-$PROBE_DIR/boots
 RUSTC_OUTPUT="${RISTUX_RUSTC_OUTPUT:-}"
 CARGO_OUTPUT="${RISTUX_CARGO_OUTPUT:-}"
 HOST_RISTUX_LD_DIR="$PROBE_DIR/host-tools"
-RUSTC_HOST="${RISTUX_HOST_RUSTC:-rustc +nightly}"
-CARGO_STAGE0="${RISTUX_STAGE0_CARGO:-cargo +1.96.0}"
+RUSTC_HOST="${RISTUX_HOST_RUSTC:-rustc +$RUST_VERSION}"
+CARGO_STAGE0="${RISTUX_STAGE0_CARGO:-cargo +$RUST_VERSION}"
 IFS=' ' read -r -a RUSTC_HOST_CMD <<< "$RUSTC_HOST"
 IFS=' ' read -r -a CARGO_STAGE0_CMD <<< "$CARGO_STAGE0"
 
@@ -20,16 +20,44 @@ export RISTUX_RUST_TARGET_PROBE_DIR="$PROBE_DIR"
 
 source_dir="$PROBE_DIR/rustc-${RUST_VERSION}-src"
 config="$PROBE_DIR/bootstrap.ristux.toml"
+prepare_inputs_stamp="$PROBE_DIR/target-prepare-inputs.sha256"
 
-if [[ "${RISTUX_RUST_BOOTSTRAP_PATCH_ONLY:-0}" != "1" \
-      && "${RISTUX_RUST_BOOTSTRAP_CARGO_ONLY:-0}" != "1" \
-      || ! -f "$source_dir/.ristux-patched" \
-      || ! -f "$config" ]]; then
+target_prepare_inputs_hash() {
+  {
+    printf 'rust-version %s\n' "$RUST_VERSION"
+    find scripts/probe_rust_target.sh scripts/lib toolchain/rust-overlay/rust-src toolchain/rust-overlay/libc \
+      -type f -print0 | sort -z | xargs -0 shasum -a 256
+  } | shasum -a 256 | awk '{print $1}'
+}
+
+prepare_inputs_hash="$(target_prepare_inputs_hash)"
+# The stage1 std prebuild needs the unpatched compiler (Cranelift as a dylib
+# backend), so a tree left patched by an earlier run must be re-prepared.
+stage1_runs_on_prepared_tree=1
+if [[ "${RISTUX_RUST_BOOTSTRAP_SKIP_STAGE1:-0}" == "1" \
+      || "${RISTUX_RUST_BOOTSTRAP_PATCH_ONLY:-0}" == "1" \
+      || "${RISTUX_RUST_BOOTSTRAP_CARGO_ONLY:-0}" == "1" ]]; then
+  stage1_runs_on_prepared_tree=0
+fi
+prepared_inputs_hash="$(cat "$prepare_inputs_stamp" 2>/dev/null || true)"
+
+if [[ "${RISTUX_RUST_BOOTSTRAP_REUSE_PREPARED:-0}" != "1" ]] && \
+   [[ "${RISTUX_RUST_BOOTSTRAP_FORCE_PREPARE:-0}" == "1" \
+      || ! -f "$source_dir/x.py" \
+      || ! -f "$source_dir/.ristux-target-prepared" \
+      || ! -f "$config" \
+      || "$prepare_inputs_hash" != "$prepared_inputs_hash" \
+      || ( -f "$source_dir/.ristux-patched" && "$stage1_runs_on_prepared_tree" == "1" ) ]]; then
   scripts/probe_rust_target.sh --prepare-only
+  printf '%s\n' "$prepare_inputs_hash" >"$prepare_inputs_stamp"
 fi
 
 if [[ ! -f "$source_dir/x.py" ]]; then
   echo "prepared official Rust source is missing x.py: $source_dir" >&2
+  exit 1
+fi
+if [[ ! -f "$source_dir/.ristux-target-prepared" ]]; then
+  echo "prepared official Rust source is missing its Ristux target stamp; rerun without RISTUX_RUST_BOOTSTRAP_REUSE_PREPARED=1" >&2
   exit 1
 fi
 if [[ ! -f "$config" ]]; then
@@ -42,6 +70,7 @@ patch_static_cranelift_compiler() {
 
   python3 - "$source_dir" <<'PY'
 import pathlib
+import re
 import sys
 import hashlib
 import json
@@ -65,6 +94,16 @@ def insert_before(path, marker, addition, desc):
     if marker not in text:
         raise SystemExit(f"failed to patch {desc}: marker not found in {path}")
     path.write_text(text.replace(marker, addition + marker, 1))
+
+def cargo_vendor_dir(name):
+    lock = (root / "src/tools/cargo/Cargo.lock").read_text()
+    versions = re.findall(rf'\[\[package\]\]\nname = "{re.escape(name)}"\nversion = "([^"]+)"', lock)
+    if len(versions) != 1:
+        raise SystemExit(f"expected one {name} version in Cargo's Cargo.lock, found {versions}")
+    crate_dir = root / "vendor" / f"{name}-{versions[0]}"
+    if not crate_dir.is_dir():
+        raise SystemExit(f"Cargo's {name} {versions[0]} is not vendored at {crate_dir}")
+    return crate_dir
 
 def refresh_vendor_checksum(crate_dir, *relative_paths):
     checksum_path = crate_dir / ".cargo-checksum.json"
@@ -156,9 +195,11 @@ replace(
     'crate-type = ["rlib"]',
     "Cranelift rlib crate type",
 )
+if "\n[patch.crates-io]\n" in cg_toml.read_text():
+    raise SystemExit("unexpected active [patch.crates-io] in Cranelift Cargo.toml; dependency insertion would land in it")
 insert_before(
     cg_toml,
-    "\n[patch.crates-io]\n",
+    "\n[features]\n",
     """
 rustc_abi = { path = "../rustc_abi" }
 rustc_ast = { path = "../rustc_ast" }
@@ -189,38 +230,21 @@ replace(
     "preinterned x87 symbol",
 )
 
+# Ristux is a soft-float target, where rustc rejects SSE2 functions
+# (x86_softfloat_sse), so use the generic newline scanner.
+replace(
+    root / "compiler/rustc_span/src/analyze_source_file.rs",
+    '    any(target_arch = "x86", target_arch = "x86_64") => {\n',
+    '    all(any(target_arch = "x86", target_arch = "x86_64"), not(target_os = "ristux")) => {\n',
+    "rustc_span generic source analysis",
+)
+
 cg_lib = root / "compiler/rustc_codegen_cranelift/src/lib.rs"
-replace(cg_lib, "use rustc_span::{Symbol, sym};", "use rustc_span::sym;", "Cranelift sym import")
 replace(
     cg_lib,
     'vec![sym::fxsr, sym::sse, sym::sse2, Symbol::intern("x87")]',
     "vec![sym::fxsr, sym::sse, sym::sse2, sym::x87]",
     "Cranelift x87 target feature symbol",
-)
-
-aot_rs = root / "compiler/rustc_codegen_cranelift/src/driver/aot.rs"
-replace(
-    aot_rs,
-    '''    rustc_codegen_ssa::assert_module_sources::assert_module_sources(tcx, &|cgu_reuse_tracker| {
-        for (i, cgu) in cgus.iter().enumerate() {
-            let cgu_reuse = cgu_reuse[i];
-            cgu_reuse_tracker.set_actual_reuse(cgu.name().as_str(), cgu_reuse);
-        }
-    });
-''',
-    '''    if tcx.sess.opts.incremental.is_some() {
-        rustc_codegen_ssa::assert_module_sources::assert_module_sources(
-            tcx,
-            &|cgu_reuse_tracker| {
-                for (i, cgu) in cgus.iter().enumerate() {
-                    let cgu_reuse = cgu_reuse[i];
-                    cgu_reuse_tracker.set_actual_reuse(cgu.name().as_str(), cgu_reuse);
-                }
-            },
-        );
-    }
-''',
-    "Cranelift non-incremental module-source assertion",
 )
 
 compile_rs = root / "src/bootstrap/src/core/build_steps/compile.rs"
@@ -240,17 +264,19 @@ replace(
 )
 
 driver_impl = root / "compiler/rustc_driver_impl/src/lib.rs"
+# `rustc -vV` asks the dynamic codegen backend for its version; the Ristux
+# compiler links Cranelift statically and has no codegen-backends directory.
 replace(
     driver_impl,
     "pub fn version_at_macro_invocation(\n    early_dcx: &EarlyDiagCtxt,\n",
     "pub fn version_at_macro_invocation(\n    _early_dcx: &EarlyDiagCtxt,\n",
-    "rustc -vV static backend diagnostics parameter",
+    "rustc -vV static backend version parameter",
 )
 replace(
     driver_impl,
     "        get_backend_from_raw_matches(early_dcx, matches).print_version();",
     '        safe_println!("Cranelift version: statically linked");',
-    "rustc -vV static backend diagnostics",
+    "rustc -vV static backend version",
 )
 
 cargo_toml = root / "src/tools/cargo/Cargo.toml"
@@ -678,6 +704,8 @@ for crate_dir in sorted((root / "vendor").glob("ctrlc-*")):
     if not unix_rs.exists():
         continue
     text = unix_rs.read_text()
+    if 'target_os = "ristux"' in text:
+        continue
     new_text = text.replace(
         '#[cfg(not(target_vendor = "apple"))]\n#[allow(static_mut_refs)] // rust-version = "1.69.0"\nmod implementation {',
         '#[cfg(not(any(target_vendor = "apple", target_os = "ristux")))]\n#[allow(static_mut_refs)] // rust-version = "1.69.0"\nmod implementation {',
@@ -864,7 +892,7 @@ for crate_dir in sorted((root / "vendor").glob("getrandom-*")):
 if patched_getrandom == 0 and not was_previously_patched:
     raise SystemExit("failed to patch vendored getrandom crates for Ristux file backend")
 
-gix_protocol = root / "vendor/gix-0.81.0/src/config/tree/sections/protocol.rs"
+gix_protocol = cargo_vendor_dir("gix") / "src/config/tree/sections/protocol.rs"
 replace(
     gix_protocol,
     "                None => return Ok(gix_protocol::transport::Protocol::V2),",
@@ -953,7 +981,190 @@ if patched_zmij == 0 and not was_previously_patched:
     raise SystemExit("failed to select vendored zmij portable paths for Ristux")
 
 cargo_root = root / "src/tools/cargo"
-stub_root = pathlib.Path.cwd() / "toolchain/rust-overlays/rust-1.96.0/cargo-offline-stubs"
+gix_transport_root = cargo_vendor_dir("gix-transport")
+gix_transport_file = gix_transport_root / "src/client/blocking_io/file.rs"
+replace(
+    gix_transport_file,
+    '''                Ok(n) => {
+                    // TODO: fix this
+                    // When parsing refs this seems to happen legitimately
+                    // (even though we read packet lines only and should always know exactly how much to read)
+                    // Maybe this still happens in `read_exact()` as sometimes we just don't get enough bytes
+                    // despite knowing how many.
+                    // To prevent deadlock, we have to set a timeout which slows down legitimate parts of the protocol.
+                    // This code was specifically written to make the `cargo` test-suite pass, and we can reduce
+                    // the timeouts even more once there is a native ssh transport that is used by `cargo`, it will
+                    // be able to handle these properly.
+                    // Alternatively, one could implement something like `read2` to avoid blocking on stderr entirely.
+                    self.recv
+                        .recv_timeout(std::time::Duration::from_millis(5))
+                        .ok()
+                        .map_or(Ok(n), Err)
+                }''',
+    '''                Ok(n) => {
+                    #[cfg(target_os = "ristux")]
+                    {
+                        // Ristux's SSH helper can legitimately return partial
+                        // packet lines. Its hosted timed channel wait does not
+                        // yet provide the short timeout this diagnostic path
+                        // relies on, so retain the pre-read error check and
+                        // return the available transport bytes immediately.
+                        Ok(n)
+                    }
+                    #[cfg(not(target_os = "ristux"))]
+                    {
+                        self.recv
+                            .recv_timeout(std::time::Duration::from_millis(5))
+                            .ok()
+                            .map_or(Ok(n), Err)
+                    }
+                }''',
+    "gix SSH partial-read timeout bypass",
+)
+replace(
+    gix_transport_file,
+    '''            Some((command, kind)) => (
+                kind.prepare_invocation(command, &self.url, self.desired_version, self.ssh_disallow_shell)
+                    .map_err(client::Error::SshInvocation)?
+                    .stderr(Stdio::piped()),
+                Some(*kind),
+                Cow::Owned(command.to_owned()),
+            ),''',
+    '''            Some((command, kind)) => {
+                let command_name = command.to_owned();
+                let command = kind
+                    .prepare_invocation(command, &self.url, self.desired_version, self.ssh_disallow_shell)
+                    .map_err(client::Error::SshInvocation)?;
+                #[cfg(target_os = "ristux")]
+                let command = command.stderr(Stdio::inherit());
+                #[cfg(not(target_os = "ristux"))]
+                let command = command.stderr(Stdio::piped());
+                (command, Some(*kind), Cow::Owned(command_name))
+            },''',
+    "gix Ristux inherited SSH stderr",
+)
+replace(
+    gix_transport_file,
+    '''            Some((command, kind)) => {
+                let command_name = command.to_owned();
+                let mut command = kind
+                    .prepare_invocation(command, &self.url, self.desired_version, self.ssh_disallow_shell)
+                    .map_err(client::Error::SshInvocation)?;
+                #[cfg(target_os = "ristux")]
+                command.stderr(Stdio::inherit());
+                #[cfg(not(target_os = "ristux"))]
+                command.stderr(Stdio::piped());
+                (command, Some(*kind), Cow::Owned(command_name))
+            },''',
+    '''            Some((command, kind)) => {
+                let command_name = command.to_owned();
+                let command = kind
+                    .prepare_invocation(command, &self.url, self.desired_version, self.ssh_disallow_shell)
+                    .map_err(client::Error::SshInvocation)?;
+                #[cfg(target_os = "ristux")]
+                let command = command.stderr(Stdio::inherit());
+                #[cfg(not(target_os = "ristux"))]
+                let command = command.stderr(Stdio::piped());
+                (command, Some(*kind), Cow::Owned(command_name))
+            },''',
+    "gix owned stderr command builder",
+)
+replace(
+    gix_transport_file,
+    '''            Some(ssh_kind) => Box::new(supervise_stderr(
+                ssh_kind,
+                child.stderr.take().expect("configured beforehand"),
+                child.stdout.take().expect("configured"),
+            )),''',
+    '''            Some(ssh_kind) => {
+                #[cfg(target_os = "ristux")]
+                {
+                    let _ = ssh_kind;
+                    Box::new(child.stdout.take().expect("configured"))
+                }
+                #[cfg(not(target_os = "ristux"))]
+                {
+                    Box::new(supervise_stderr(
+                        ssh_kind,
+                        child.stderr.take().expect("configured beforehand"),
+                        child.stdout.take().expect("configured"),
+                    ))
+                }
+            },''',
+    "gix Ristux SSH stderr supervisor bypass",
+)
+refresh_vendor_checksum(gix_transport_root, "src/client/blocking_io/file.rs")
+gix_pack_root = cargo_vendor_dir("gix-pack")
+gix_pack_entries_file = gix_pack_root / "src/data/input/bytes_to_entries.rs"
+# gix-features is switched to its flate2 zlib backend below, whose
+# decompressor constructor takes the zlib-header flag.
+text = gix_pack_entries_file.read_text()
+if "decompressor: Decompress::new(true)," not in text:
+    replace(
+        gix_pack_entries_file,
+        "            decompressor: Decompress::new(),",
+        "            decompressor: Decompress::new(true),",
+        "gix flate2 decompressor construction",
+    )
+replace(
+    gix_pack_entries_file,
+    '        self.decompressor.reset();',
+    '        self.decompressor.reset(true);',
+    "gix flate2 decompressor reset",
+)
+refresh_vendor_checksum(gix_pack_root, "src/data/input/bytes_to_entries.rs")
+gix_features_root = cargo_vendor_dir("gix-features")
+gix_features_legacy_root = root / "vendor/gix-features-0.40.0"
+gix_features_toml = gix_features_root / "Cargo.toml"
+replace(
+    gix_features_toml,
+    '''zlib = [
+    "dep:zlib-rs",
+    "dep:thiserror",
+]''',
+    '''zlib = [
+    "dep:flate2",
+    "dep:thiserror",
+]''',
+    "gix flate2 feature selection",
+)
+replace(
+    gix_features_toml,
+    '''[dependencies.zlib-rs]
+version = "0.6.2"
+optional = true''',
+    '''[dependencies.flate2]
+version = "1.1.9"
+optional = true
+default-features = false
+features = ["rust_backend"]''',
+    "gix flate2 dependency",
+)
+gix_features_toml_orig = gix_features_root / "Cargo.toml.orig"
+replace(
+    gix_features_toml_orig,
+    'zlib = ["dep:zlib-rs", "dep:thiserror"]',
+    'zlib = ["dep:flate2", "dep:thiserror"]',
+    "gix original flate2 feature selection",
+)
+replace(
+    gix_features_toml_orig,
+    'zlib-rs = { version = "0.6.2", optional = true }',
+    'flate2 = { version = "1.1.9", optional = true, default-features = false, features = ["rust_backend"] }',
+    "gix original flate2 dependency",
+)
+shutil.rmtree(gix_features_root / "src/zlib")
+shutil.copytree(gix_features_legacy_root / "src/zlib", gix_features_root / "src/zlib")
+gix_overlay_root = pathlib.Path.cwd() / "toolchain/rust-overlay/cargo-offline-overlays"
+shutil.copy2(gix_overlay_root / "gix_features_zlib_ristux.rs", gix_features_root / "src/zlib/mod.rs")
+shutil.copy2(
+    gix_overlay_root / "gix_features_inflate_ristux.rs",
+    gix_features_root / "src/zlib/stream/inflate.rs",
+)
+gix_zlib_files = [str(path.relative_to(gix_features_root)) for path in (gix_features_root / "src/zlib").rglob("*.rs")]
+refresh_vendor_checksum(gix_features_root, "Cargo.toml", "Cargo.toml.orig", *gix_zlib_files)
+
+stub_root = pathlib.Path.cwd() / "toolchain/rust-overlay/cargo-offline-stubs"
 for name in ("curl", "curl-sys", "git2", "git2-curl", "libgit2-sys"):
     source = stub_root / name
     destination = cargo_root / "crates" / f"ristux-stub-{name}"
@@ -961,16 +1172,16 @@ for name in ("curl", "curl-sys", "git2", "git2-curl", "libgit2-sys"):
         raise SystemExit(f"missing Ristux Cargo offline stub: {source}")
     shutil.copytree(source, destination, dirs_exist_ok=True)
 
-offline_overlay_root = pathlib.Path.cwd() / "toolchain/rust-overlays/rust-1.96.0/cargo-offline-overlays"
+offline_overlay_root = pathlib.Path.cwd() / "toolchain/rust-overlay/cargo-offline-overlays"
 cache_tracker_overlay = offline_overlay_root / "global_cache_tracker_ristux.rs"
 if not cache_tracker_overlay.is_file():
     raise SystemExit(f"missing Ristux Cargo cache tracker overlay: {cache_tracker_overlay}")
 shutil.copy2(
     cache_tracker_overlay,
-    cargo_root / "src/cargo/core/global_cache_tracker_ristux.rs",
+    cargo_root / "src/workspace/global_cache_tracker_ristux.rs",
 )
 
-core_mod = cargo_root / "src/cargo/core/mod.rs"
+core_mod = cargo_root / "src/workspace/mod.rs"
 replace(
     core_mod,
     "pub mod global_cache_tracker;",
@@ -978,7 +1189,7 @@ replace(
     "Cargo Ristux no-SQLite cache tracker",
 )
 
-util_mod = cargo_root / "src/cargo/util/mod.rs"
+util_mod = cargo_root / "src/util/mod.rs"
 replace(
     util_mod,
     "pub mod sqlite;",
@@ -986,7 +1197,7 @@ replace(
     "Cargo Ristux SQLite utility gating",
 )
 
-cargo_new = cargo_root / "src/cargo/ops/cargo_new.rs"
+cargo_new = cargo_root / "src/ops/cargo_new.rs"
 replace(
     cargo_new,
     "            (None, false) => VersionControl::Git,",
@@ -1000,27 +1211,37 @@ replace(
     "Cargo Ristux offline default VCS",
 )
 
-cargo_features = cargo_root / "src/cargo/core/features.rs"
+cargo_git_utils = cargo_root / "src/sources/git/utils.rs"
+replace(
+    cargo_git_utils,
+    '''          url_for_authentication: &mut dyn FnMut(&gix::bstr::BStr)| {
+            // The `fetch` operation here may fail spuriously due to a corrupt''',
+    '''          url_for_authentication: &mut dyn FnMut(&gix::bstr::BStr)| {
+            #[cfg(target_os = "ristux")]
+            let mut progress = gix::progress::Discard;
+            // The `fetch` operation here may fail spuriously due to a corrupt''',
+    "Cargo Ristux discard Git progress",
+)
+
+cargo_features = cargo_root / "src/workspace/features.rs"
 replace(
     cargo_features,
-    'fn cargo_use_gitoxide_instead_of_git2() -> bool {\n'
-    '    std::env::var_os("__CARGO_USE_GITOXIDE_INSTEAD_OF_GIT2").map_or(false, |value| value == "1")\n'
-    '}',
-    'fn cargo_use_gitoxide_instead_of_git2() -> bool {\n'
-    '    cfg!(target_os = "ristux")\n'
-    '        || std::env::var_os("__CARGO_USE_GITOXIDE_INSTEAD_OF_GIT2")\n'
-    '            .map_or(false, |value| value == "1")\n'
-    '}',
+    '    fn implicitly_enable_features_if_needed(&mut self) {\n',
+    '    fn implicitly_enable_features_if_needed(&mut self) {\n'
+    '        // Ristux has no libgit2, so gix is the only Git backend.\n'
+    '        if cfg!(feature = "ristux-offline") && self.gitoxide.is_none() {\n'
+    '            self.gitoxide = Some(GitoxideFeatures::all());\n'
+    '        }\n',
     "Cargo Ristux pure-Rust Git backend default",
 )
 
-cargo_git_utils = cargo_root / "src/cargo/sources/git/utils.rs"
+cargo_git_utils = cargo_root / "src/sources/git/utils.rs"
 replace(
     cargo_git_utils,
     '    debug!("doing a fetch for {remote_url}");\n'
     '    let result = if let Some(true) = gctx.net_config()?.git_fetch_with_cli {',
     '    debug!("doing a fetch for {remote_url}");\n'
-    '    #[cfg(target_os = "ristux")]\n'
+    '    #[cfg(feature = "ristux-offline")]\n'
     '    if remote_url.starts_with("file://") {\n'
     '        eprintln!("ristux-cargo: local Git import start");\n'
     '        repo.ristux_import_local(remote_url)?;\n'
@@ -1033,7 +1254,7 @@ replace(
 replace(
     cargo_git_utils,
     '    } else if gctx.cli_unstable().gitoxide.map_or(false, |git| git.fetch) {',
-    '    } else if cfg!(target_os = "ristux")\n'
+    '    } else if cfg!(feature = "ristux-offline")\n'
     '        || std::env::var_os("__CARGO_USE_GITOXIDE_INSTEAD_OF_GIT2")\n'
     '            .map_or(false, |value| value == "1")\n'
     '        || gctx.cli_unstable().gitoxide.map_or(false, |git| git.fetch)\n'
@@ -1041,37 +1262,7 @@ replace(
     "Cargo Ristux gix fetch selection",
 )
 
-cargo_git_source = cargo_root / "src/cargo/sources/git/source.rs"
-replace(
-    cargo_git_source,
-    '    fn update(&self) -> CargoResult<()> {\n'
-    '        if self.path_source.borrow().is_some() {',
-    '    fn update(&self) -> CargoResult<()> {\n'
-    '        #[cfg(target_os = "ristux")]\n'
-    '        eprintln!("ristux-cargo: GitSource update start");\n'
-    '        if self.path_source.borrow().is_some() {',
-    "Cargo Ristux Git source update diagnostics",
-)
-replace(
-    cargo_git_source,
-    '        let (db, actual_rev) = self.fetch_db(false)?;',
-    '        #[cfg(target_os = "ristux")]\n'
-    '        eprintln!("ristux-cargo: GitSource fetch database");\n'
-    '        let (db, actual_rev) = self.fetch_db(false)?;\n'
-    '        #[cfg(target_os = "ristux")]\n'
-    '        eprintln!("ristux-cargo: GitSource database ready");',
-    "Cargo Ristux Git database diagnostics",
-)
-replace(
-    cargo_git_source,
-    '        db.copy_to(actual_rev, &checkout_path, self.gctx, self.quiet)?;',
-    '        #[cfg(target_os = "ristux")]\n'
-    '        eprintln!("ristux-cargo: GitSource checkout start");\n'
-    '        db.copy_to(actual_rev, &checkout_path, self.gctx, self.quiet)?;\n'
-    '        #[cfg(target_os = "ristux")]\n'
-    '        eprintln!("ristux-cargo: GitSource checkout done");',
-    "Cargo Ristux Git checkout diagnostics",
-)
+cargo_git_source = cargo_root / "src/sources/git/source.rs"
 
 cargo_util_paths = cargo_root / "crates/cargo-util/src/paths.rs"
 text = cargo_util_paths.read_text()
@@ -1114,12 +1305,17 @@ if ristux_sqlite_dependency not in text:
     if dependency not in text:
         raise SystemExit("failed to locate Cargo rusqlite dependency")
     text = text.replace(dependency, "", 1)
-    marker = "[target.'cfg(target_has_atomic = \"64\")'.dependencies]\n"
+    marker = "[target.'cfg(unix)'.dependencies]\n"
     if marker not in text:
         raise SystemExit("failed to locate Cargo target dependency section")
     text = text.replace(marker, ristux_sqlite_dependency + marker, 1)
 cargo_toml.write_text(text)
 PY
+
+  # All source transformations are complete at this point. Persist the stamp
+  # before validation so a failed Cargo check can be retried without treating
+  # already-patched vendored sources as an incomplete first pass.
+  touch "$source_dir/.ristux-patched"
 
   (
     cd "$source_dir"
@@ -1203,30 +1399,33 @@ if [[ "${RISTUX_RUST_BOOTSTRAP_CARGO_ONLY:-0}" == "1" ]]; then
   exit 0
 fi
 
-mkdir -p "$(dirname "$STAGE1_CODEGEN_LOG")"
-set +e
-(
-  cd "$source_dir"
-  PATH="$HOST_RISTUX_LD_DIR:$PATH" \
-    CG_CLIF_FORCE_GNU_AS=1 \
-    BOOTSTRAP_SKIP_TARGET_SANITY=1 \
-    python3 x.py \
-      --config "$config" \
-      build \
-      --stage 1 \
-      --target x86_64-unknown-ristux \
-      library/std
-) > "$STAGE1_CODEGEN_LOG" 2>&1
-stage1_status=$?
-set -e
+if [[ "${RISTUX_RUST_BOOTSTRAP_SKIP_STAGE1:-0}" != "1" ]]; then
+  mkdir -p "$(dirname "$STAGE1_CODEGEN_LOG")"
+  set +e
+  (
+    cd "$source_dir"
+    PATH="$HOST_RISTUX_LD_DIR:$PATH" \
+      CG_CLIF_FORCE_GNU_AS=1 \
+      BOOTSTRAP_SKIP_TARGET_SANITY=1 \
+      python3 x.py \
+        --config "$config" \
+        build \
+        --stage 1 \
+        --target x86_64-unknown-ristux \
+        library/std
+  ) > "$STAGE1_CODEGEN_LOG" 2>&1
+  stage1_status=$?
+  set -e
 
-if [[ $stage1_status -ne 0 ]]; then
-  echo "official Rust $RUST_VERSION stage1 Ristux std/bootstrap prebuild failed; tail of $STAGE1_CODEGEN_LOG:" >&2
-  tail -120 "$STAGE1_CODEGEN_LOG" >&2
-  exit "$stage1_status"
+  if [[ $stage1_status -ne 0 ]]; then
+    echo "official Rust $RUST_VERSION stage1 Ristux std/bootstrap prebuild failed; tail of $STAGE1_CODEGEN_LOG:" >&2
+    tail -120 "$STAGE1_CODEGEN_LOG" >&2
+    exit "$stage1_status"
+  fi
 fi
 
 patch_static_cranelift_compiler "$source_dir"
+touch "$source_dir/.ristux-patched"
 
 mkdir -p "$(dirname "$RUSTC_LOG")"
 set +e

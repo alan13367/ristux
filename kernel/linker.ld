@@ -37,6 +37,7 @@ SECTIONS
     .data ALIGN(4K) : AT(ADDR(.data) - 0xffffffff80000000)
     {
         *(.data .data.*)
+        *(.got .got.*)
     }
 
     .bss ALIGN(4K) : AT(ADDR(.bss) - 0xffffffff80000000)

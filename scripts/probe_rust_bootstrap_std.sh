@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-RUST_VERSION="${RISTUX_RUST_VERSION:-1.96.0}"
+RUST_VERSION="${RISTUX_RUST_VERSION:-$(cat toolchain/rust-version)}"
 PROBE_DIR="${RISTUX_RUST_BOOTSTRAP_STD_DIR:-${RISTUX_RUST_TARGET_PROBE_DIR:-/tmp/ristux-rust-bootstrap-std}}"
 LOG="${RISTUX_RUST_BOOTSTRAP_STD_LOG:-$PROBE_DIR/bootstrap-std-build.log}"
 

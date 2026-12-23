@@ -316,8 +316,8 @@ enum SigchldEvent {
 }
 
 impl WaitSelector {
-    fn matches(self, parent: Pid, process: &Process) -> bool {
-        if process.parent != Some(parent) {
+    fn matches(self, table: &ProcessTable, waiter: Pid, process: &Process) -> bool {
+        if !table.may_wait(waiter, process) {
             return false;
         }
         match self {
@@ -1357,6 +1357,36 @@ impl ProcessTable {
         self.processes.iter().find(|p| p.pid == pid)
     }
 
+    /// Ristux runtime threads are process-table entries sharing one address
+    /// space. The thread-group leader is the oldest ancestor that still shares
+    /// `pid`'s address space; it stands for the whole process.
+    fn thread_group_leader(&self, pid: Pid) -> Pid {
+        let mut leader = pid;
+        for _ in 0..self.processes.len() {
+            let Some(process) = self.get(leader) else {
+                break;
+            };
+            let Some(parent) = process.parent.and_then(|parent| self.get(parent)) else {
+                break;
+            };
+            if !Arc::ptr_eq(&process.address_space, &parent.address_space) {
+                break;
+            }
+            leader = parent.pid;
+        }
+        leader
+    }
+
+    /// Children belong to the whole thread group, as in POSIX: any thread may
+    /// wait for (and so join) a child created by another thread of its group.
+    fn may_wait(&self, waiter: Pid, process: &Process) -> bool {
+        match process.parent {
+            Some(parent) if parent == waiter => true,
+            Some(parent) => self.thread_group_leader(parent) == self.thread_group_leader(waiter),
+            None => false,
+        }
+    }
+
     fn fork(&mut self, parent: Pid) -> Result<Pid, ForkError> {
         self.processes
             .try_reserve_exact(1)
@@ -1400,7 +1430,7 @@ impl ProcessTable {
         }
         let pid = self.next_pid;
         child.pid = pid;
-        child.parent = Some(parent);
+        child.parent = Some(self.thread_group_leader(parent));
         child.waiters.clear();
         child.exit_status = None;
         child.stop_reported = false;
@@ -1546,6 +1576,7 @@ impl ProcessTable {
         let was_current = current_pid() == Some(pid);
         let mut wake = WakeList::new();
         let parent_pid = self.get(pid).and_then(|p| p.parent);
+        let group_leader = self.thread_group_leader(pid);
         let address_space = self.get(pid).map(|p| Arc::clone(&p.address_space));
         let current_address_space = if was_current {
             None
@@ -1620,15 +1651,58 @@ impl ProcessTable {
         if let Some(address_space) = address_space {
             self.exit_and_reap_same_space_children(pid, &address_space, reason, &mut wake);
         }
-        self.reparent_children_to_init(pid, &mut wake);
+        if group_leader != pid {
+            // A non-leader thread's children belong to its process.
+            self.reparent_children_to_leader(pid, group_leader, &mut wake);
+        } else {
+            self.reparent_children_to_init(pid, &mut wake);
+        }
         for waiter in waiters {
             self.wake_waiter_for_child(waiter, pid, &mut wake);
         }
         if let Some(parent) = parent_pid {
             self.queue_sigchld(parent, SigchldEvent::Exited);
             self.wake_waiter_for_child(parent, pid, &mut wake);
+            self.wake_thread_group_waiters_for_child(parent, pid, &mut wake);
         }
         wake
+    }
+
+    fn reparent_children_to_leader(&mut self, old_parent: Pid, leader: Pid, wake: &mut WakeList) {
+        let mut adopted_exited = Vec::new();
+        for process in &mut self.processes {
+            if process.parent == Some(old_parent) {
+                process.parent = Some(leader);
+                if matches!(process.state, ProcessState::Zombie(_))
+                    && adopted_exited.try_reserve_exact(1).is_ok()
+                {
+                    adopted_exited.push(process.pid);
+                }
+            }
+        }
+        for child in adopted_exited {
+            self.wake_waiter_for_child(leader, child, wake);
+            self.wake_thread_group_waiters_for_child(leader, child, wake);
+        }
+    }
+
+    /// Wakes threads of `parent`'s group blocked waiting for `child`; any of
+    /// them may reap it (see `may_wait`).
+    fn wake_thread_group_waiters_for_child(&mut self, parent: Pid, child: Pid, wake: &mut WakeList) {
+        let leader = self.thread_group_leader(parent);
+        let mut waiters = Vec::new();
+        for process in &self.processes {
+            if process.pid != parent
+                && matches!(process.state, ProcessState::Blocked(BlockReason::WaitChild(_)))
+                && self.thread_group_leader(process.pid) == leader
+                && waiters.try_reserve_exact(1).is_ok()
+            {
+                waiters.push(process.pid);
+            }
+        }
+        for waiter in waiters {
+            self.wake_waiter_for_child(waiter, child, wake);
+        }
     }
 
     fn exit_and_reap_same_space_children(
@@ -1877,7 +1951,7 @@ impl ProcessTable {
 
     fn wait(&mut self, parent: Pid, child: Pid) -> Option<i32> {
         let process = self.get(child)?;
-        if process.parent != Some(parent) {
+        if !self.may_wait(parent, process) {
             return None;
         }
         let state = process.state;
@@ -3653,6 +3727,18 @@ pub fn block_current(reason: BlockReason) {
     }
 }
 
+pub fn cancel_current_block() {
+    if let Some(pid) = current_pid() {
+        with_table(|table| {
+            if let Some(process) = table.get_mut(pid) {
+                if matches!(process.state, ProcessState::Blocked(_)) {
+                    process.state = ProcessState::Running;
+                }
+            }
+        });
+    }
+}
+
 pub fn save_syscall_frame(pid: Pid, frame: &SavedSyscallFrame) {
     with_table(|table| {
         if let Some(process) = table.get_mut(pid) {
@@ -3851,6 +3937,8 @@ fn self_test() {
         panic!("init reaping self-test failed");
     }
 
+    assert_thread_group_join_semantics(parent);
+
     if fork(u64::MAX) != Err(ForkError::NoSuchProcess) {
         panic!("fork missing parent self-test failed");
     }
@@ -3860,6 +3948,39 @@ fn self_test() {
     }
     clear_current();
     crate::println!("Process model self-test passed: fork exec wait reparent.");
+}
+
+fn assert_thread_group_join_semantics(init: Pid) {
+    // POSIX threads belong to the process: a thread outlives the thread that
+    // created it, and any thread of the group may join it.
+    let leader = fork(init).expect("thread group self-test leader fork failed");
+    let creator = clone_thread(leader, 0, 0, 0, 0, 0).expect("thread group self-test creator failed");
+    let worker = clone_thread(creator, 0, 0, 0, 0, 0).expect("thread group self-test worker failed");
+    if get_parent(worker) != Some(leader) {
+        panic!("thread group self-test did not parent a nested thread to its leader");
+    }
+    exit(creator, 0);
+    if wait(leader, creator) != Some(0) {
+        panic!("thread group self-test leader could not reap its thread");
+    }
+    if with_table(|table| table.get(worker).map(|p| matches!(p.state, ProcessState::Zombie(_))))
+        != Some(false)
+    {
+        panic!("thread group self-test killed a thread when its creator exited");
+    }
+    let joiner = clone_thread(leader, 0, 0, 0, 0, 0).expect("thread group self-test joiner failed");
+    exit(worker, 3);
+    if wait(joiner, worker) != Some(3) {
+        panic!("thread group self-test sibling thread could not join");
+    }
+    exit(joiner, 0);
+    if wait(leader, joiner) != Some(0) {
+        panic!("thread group self-test leader could not reap the joiner");
+    }
+    exit(leader, 0);
+    if wait(init, leader) != Some(0) {
+        panic!("thread group self-test init could not reap the leader");
+    }
 }
 
 pub fn with_table<T>(f: impl FnOnce(&mut ProcessTable) -> T) -> T {
@@ -4143,7 +4264,7 @@ pub fn peek_wait_any(
                 .processes
                 .iter()
                 .find(|p| {
-                    selector.matches(parent, p)
+                    selector.matches(table, parent, p)
                         && !p.stop_reported
                         && matches!(p.state, ProcessState::Stopped(_))
                 })
@@ -4162,7 +4283,7 @@ pub fn peek_wait_any(
             if let Some(process) = table
                 .processes
                 .iter()
-                .find(|p| selector.matches(parent, p) && p.continued_report_pending)
+                .find(|p| selector.matches(table, parent, p) && p.continued_report_pending)
             {
                 return Some((process.pid, WaitStatus::Continued));
             }
@@ -4171,7 +4292,7 @@ pub fn peek_wait_any(
         let zombie = table
             .processes
             .iter()
-            .find(|p| selector.matches(parent, p) && matches!(p.state, ProcessState::Zombie(_)));
+            .find(|p| selector.matches(table, parent, p) && matches!(p.state, ProcessState::Zombie(_)));
         if let Some(process) = zombie {
             let status = match process.state {
                 ProcessState::Zombie(reason) => match reason {
@@ -4188,12 +4309,15 @@ pub fn peek_wait_any(
 
 pub fn mark_waited_stopped(parent: Pid, child: Pid) -> bool {
     with_table(|table| {
+        let Some(process) = table.get(child) else {
+            return false;
+        };
+        if !table.may_wait(parent, process) || !matches!(process.state, ProcessState::Stopped(_)) {
+            return false;
+        }
         let Some(process) = table.get_mut(child) else {
             return false;
         };
-        if process.parent != Some(parent) || !matches!(process.state, ProcessState::Stopped(_)) {
-            return false;
-        }
         process.stop_reported = true;
         true
     })
@@ -4201,12 +4325,15 @@ pub fn mark_waited_stopped(parent: Pid, child: Pid) -> bool {
 
 pub fn mark_waited_continued(parent: Pid, child: Pid) -> bool {
     with_table(|table| {
+        let Some(process) = table.get(child) else {
+            return false;
+        };
+        if !table.may_wait(parent, process) || !process.continued_report_pending {
+            return false;
+        }
         let Some(process) = table.get_mut(child) else {
             return false;
         };
-        if process.parent != Some(parent) || !process.continued_report_pending {
-            return false;
-        }
         process.continued_report_pending = false;
         true
     })
@@ -4217,7 +4344,7 @@ pub fn reap_waited_zombie(parent: Pid, child: Pid) -> bool {
         let Some(process) = table.get(child) else {
             return false;
         };
-        if process.parent != Some(parent) || !matches!(process.state, ProcessState::Zombie(_)) {
+        if !table.may_wait(parent, process) || !matches!(process.state, ProcessState::Zombie(_)) {
             return false;
         }
         table.reap(child);
@@ -4230,7 +4357,7 @@ pub fn has_wait_child(parent: Pid, selector: WaitSelector) -> bool {
         table
             .processes
             .iter()
-            .any(|process| selector.matches(parent, process))
+            .any(|process| selector.matches(table, parent, process))
     })
 }
 

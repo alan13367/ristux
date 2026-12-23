@@ -635,7 +635,10 @@ fn main(args: &[&[u8]]) -> i32 {
     let Some(version) = spawn_capture(b"/bin/rustc", b"rustc", &[b"--version"]) else {
         return fail(b"rustc version");
     };
-    if !contains(&version, b"rustc 1.96.0") {
+    if !contains(
+        &version,
+        concat!("rustc ", env!("RISTUX_RUST_VERSION")).as_bytes(),
+    ) {
         return fail(b"rustc version");
     }
     line(b"rustc_metadata_probe: version ok");

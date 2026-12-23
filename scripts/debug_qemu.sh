@@ -11,6 +11,6 @@ fi
 
 make iso
 echo "QEMU is waiting for GDB on localhost:1234"
-echo "In another terminal: rust-gdb target/x86_64-ristux-kernel/release/ristux-kernel"
+echo "In another terminal: rust-gdb target/x86_64-unknown-none/release/ristux-kernel"
 exec "$QEMU_BIN" -cdrom "$ISO_IMAGE" $QEMU_FLAGS -display none -no-reboot \
   -serial "file:${RISTUX_SERIAL_LOG:-/tmp/ristux-debug-serial.log}" -s -S

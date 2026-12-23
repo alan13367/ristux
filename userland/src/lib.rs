@@ -1,5 +1,4 @@
 #![no_std]
-#![feature(alloc_error_handler)]
 
 extern crate alloc;
 
@@ -67,11 +66,5 @@ fn on_panic(info: &PanicInfo) -> ! {
         let _ = sys::write(2, b"<panic>");
     }
     let _ = sys::write(2, b"\n");
-    sys::exit(127);
-}
-
-#[alloc_error_handler]
-fn on_alloc_error(_layout: core::alloc::Layout) -> ! {
-    let _ = sys::write(2, b"userland alloc error\n");
     sys::exit(127);
 }

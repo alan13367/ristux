@@ -1,6 +1,6 @@
 # Minimal installer initrd manifest.
 # The installed system image at /install/root.img contains the full default
-# Ristux rootfs, including the official Rust 1.96.0 /bin/rustc package.
+# Ristux rootfs, including the official Rust /bin/rustc package.
 file /bin/init ../build/userland/init.elf
 file /bin/sh ../build/userland/sh.elf
 file /bin/ristux-install ../build/userland/ristux_install.elf

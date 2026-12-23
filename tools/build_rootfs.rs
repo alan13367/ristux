@@ -3,6 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod manifest_vars;
 mod package_archive;
 
 const MAGIC: &[u8; 8] = b"RITRD001";
@@ -68,6 +69,7 @@ fn process_manifest(
             continue;
         }
 
+        let line = manifest_vars::expand_manifest_line(line);
         let parts: Vec<&str> = line.split_whitespace().collect();
         match parts.as_slice() {
             ["include", include_path] => {

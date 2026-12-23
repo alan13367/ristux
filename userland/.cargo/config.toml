@@ -1,18 +1,4 @@
-[build]
-target = "../targets/x86_64-unknown-ristux.json"
-
-[target.x86_64-unknown-ristux]
-linker = "rust-lld"
-rustflags = [
-    "-C", "relocation-model=static",
-    "-C", "link-arg=-T../userland/linker.ld",
-    "-C", "link-arg=-nostdlib",
-    "-C", "link-arg=--no-dynamic-linker",
-    "-C", "link-arg=-static",
-    "-C", "link-arg=-z",
-    "-C", "link-arg=max-page-size=0x1000",
-]
-
-[unstable]
-build-std = ["core", "alloc", "compiler_builtins"]
-build-std-features = ["compiler-builtins-mem"]
+# x86_64-unknown-none defaults to the kernel code model; userland is linked in
+# the low 2 GiB. The other flags come from ../.cargo/config.toml.
+[target.x86_64-unknown-none]
+rustflags = ["-C", "code-model=small"]

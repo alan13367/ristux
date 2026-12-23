@@ -462,7 +462,7 @@ pub fn checked_align_up(addr: usize, align: usize) -> Option<usize> {
         .map(|value| value & !(align - 1))
 }
 
-pub const USER_STACK_TOP: usize = 0x7010_0000;
-pub const USER_STACK_GUARD: usize = 0x7000_0000;
-pub const USER_HEAP_START: usize = 0x6000_0000;
-pub const USER_HEAP_END: usize = 0x6800_0000;
+pub const USER_HEAP_START: usize = 0x7000_0000;
+pub const USER_HEAP_END: usize = 0x7800_0000;
+pub const USER_STACK_GUARD: usize = 0x7e00_0000;
+pub const USER_STACK_TOP: usize = 0x7f00_0000;

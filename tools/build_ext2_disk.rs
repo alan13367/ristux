@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod manifest_vars;
 mod package_archive;
 
 const BLOCK_SIZE: usize = 1024;
@@ -644,6 +645,7 @@ fn main() {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        let line = manifest_vars::expand_manifest_line(line);
         let parts = line.split_whitespace().collect::<Vec<_>>();
         match parts.as_slice() {
             ["file", path, source] => {
