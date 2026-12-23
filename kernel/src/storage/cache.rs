@@ -62,7 +62,11 @@ impl Cache {
                     let count = LINE_SECTORS.min(disk_sectors - first) as u32;
                     // The slot stays empty if the disk fails.
                     self.lines[slot].number = EMPTY;
-                    fill(first, count, &mut self.data[slot * LINE_BYTES..][..LINE_BYTES])?;
+                    fill(
+                        first,
+                        count,
+                        &mut self.data[slot * LINE_BYTES..][..LINE_BYTES],
+                    )?;
                     self.lines[slot].number = number;
                     slot
                 }

@@ -1,8 +1,6 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::{
-    drivers, dynamic_linker, memory, net, process, smp, storage, task, time, userspace,
-};
+use crate::{drivers, dynamic_linker, memory, net, process, smp, storage, task, time, userspace};
 
 static FAILURES: AtomicUsize = AtomicUsize::new(0);
 
@@ -27,6 +25,10 @@ fn run() {
         "frame allocator reported no free frames",
     );
     ensure(stats.heap.used_bytes > 0, "heap self-test did not allocate");
+    ensure(
+        crate::drivers::usb::self_test(),
+        "USB keyboard report self-test failed",
+    );
     ensure(
         !drivers::registered_drivers().is_empty(),
         "no kernel drivers registered",

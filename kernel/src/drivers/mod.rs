@@ -4,6 +4,7 @@ pub mod framebuffer;
 pub mod keyboard;
 pub mod pci;
 pub mod serial;
+pub mod usb;
 pub mod vga;
 pub mod virtio_blk;
 pub mod virtio_mmio;
@@ -26,6 +27,10 @@ const REGISTERED_DRIVERS: &[DriverInfo] = &[
     },
     DriverInfo {
         name: "ps2-keyboard",
+        kind: "input",
+    },
+    DriverInfo {
+        name: "usb-keyboard",
         kind: "input",
     },
     DriverInfo {

@@ -2061,40 +2061,34 @@ fn complete_line(line: &mut Vec<u8>, cursor: &mut usize, prompt: &[u8], env: &Sh
     }
 }
 
-fn read_prompt_byte_once(pending: &mut Vec<u8>) -> Option<Option<u8>> {
-    if !pending.is_empty() {
-        return Some(Some(pending.remove(0)));
-    }
-
-    let mut bytes = [0u8; 16];
-    let n = sys::read(FD_STDIN, &mut bytes);
-    if n < 0 {
-        None
-    } else if n == 0 {
-        Some(None)
-    } else {
-        pending.extend_from_slice(&bytes[1..n as usize]);
-        Some(Some(bytes[0]))
+/// Reads a single byte: the rest may be input for the command that this line
+/// starts.
+fn read_prompt_byte_once() -> Option<Option<u8>> {
+    let mut byte = [0u8; 1];
+    match sys::read(FD_STDIN, &mut byte) {
+        n if n < 0 => None,
+        0 => Some(None),
+        _ => Some(Some(byte[0])),
     }
 }
 
-fn read_prompt_byte_blocking(pending: &mut Vec<u8>) -> Option<u8> {
+fn read_prompt_byte_blocking() -> Option<u8> {
     loop {
-        match read_prompt_byte_once(pending)? {
+        match read_prompt_byte_once()? {
             Some(byte) => return Some(byte),
             None => {}
         }
     }
 }
 
-fn read_escape_key(pending: &mut Vec<u8>) -> Option<PromptKey> {
-    let Some(second) = read_prompt_byte_once(pending)? else {
+fn read_escape_key() -> Option<PromptKey> {
+    let Some(second) = read_prompt_byte_once()? else {
         return None;
     };
     if second != b'[' {
         return None;
     }
-    let Some(third) = read_prompt_byte_once(pending)? else {
+    let Some(third) = read_prompt_byte_once()? else {
         return None;
     };
     match third {
@@ -2104,7 +2098,7 @@ fn read_escape_key(pending: &mut Vec<u8>) -> Option<PromptKey> {
         b'D' => Some(PromptKey::Left),
         b'F' => Some(PromptKey::End),
         b'H' => Some(PromptKey::Home),
-        b'3' => match read_prompt_byte_once(pending)? {
+        b'3' => match read_prompt_byte_once()? {
             Some(b'~') => Some(PromptKey::Delete),
             _ => None,
         },
@@ -2112,13 +2106,13 @@ fn read_escape_key(pending: &mut Vec<u8>) -> Option<PromptKey> {
     }
 }
 
-fn read_prompt_key(pending: &mut Vec<u8>) -> Option<PromptKey> {
-    let byte = read_prompt_byte_blocking(pending)?;
+fn read_prompt_key() -> Option<PromptKey> {
+    let byte = read_prompt_byte_blocking()?;
     match byte {
         b'\n' | b'\r' => Some(PromptKey::Enter),
         b'\t' => Some(PromptKey::Tab),
         0x08 | 0x7f => Some(PromptKey::Backspace),
-        0x1b => read_escape_key(pending),
+        0x1b => read_escape_key(),
         byte if byte >= 0x20 || byte == 0x03 || byte == 0x04 => Some(PromptKey::Byte(byte)),
         _ => None,
     }
@@ -2143,9 +2137,8 @@ fn read_interactive_line(
     let mut cursor = 0usize;
     let mut history_index = history.len();
     let mut draft = Vec::new();
-    let mut pending = Vec::new();
     loop {
-        let Some(key) = read_prompt_key(&mut pending) else {
+        let Some(key) = read_prompt_key() else {
             continue;
         };
         match key {

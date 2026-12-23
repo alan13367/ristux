@@ -61,6 +61,7 @@ pub fn timer_tick() {
     crate::process::wake_expired_io_waiters(crate::time::uptime_millis());
     crate::tty::poll_key_repeats();
     crate::net::poll_devices();
+    crate::drivers::usb::poll();
     let count = TIMER_INTERRUPTS.fetch_add(1, Ordering::Relaxed) + 1;
     if count == 1
         || (config::LOG_TIMER_EVERY_TICKS != 0 && count % config::LOG_TIMER_EVERY_TICKS == 0)
@@ -72,11 +73,7 @@ pub fn timer_tick() {
 
 pub fn keyboard_interrupt() {
     let scancode = unsafe { port::inb(0x60) };
-    crate::entropy::mix_interrupt_sample(scancode as u64);
-    crate::drivers::keyboard::push_scancode(scancode);
-    crate::tty::input_scancode(scancode);
-    crate::process::wake_io_waiters();
-    crate::serial_println!("keyboard scancode {:#04x}", scancode);
+    crate::drivers::keyboard::receive(scancode);
     end_of_interrupt(1);
 }
 

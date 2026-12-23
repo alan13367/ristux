@@ -104,6 +104,7 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     );
 
     smp::init();
+    drivers::usb::init();
     testing::run_kernel_self_tests();
     assert!(boot_stack_intact(), "the boot stack overflowed");
 

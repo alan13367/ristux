@@ -341,7 +341,20 @@ impl Tty {
     }
 
     fn set_termios(&mut self, termios: Termios) {
+        let was_canonical = self.canonical_enabled();
         self.termios = termios;
+        // Input that arrived before the switch stays readable after it.
+        if was_canonical && !self.canonical_enabled() {
+            let mut typed = self.ready.concat();
+            self.ready.clear();
+            typed.append(&mut self.line);
+            self.line = typed;
+        } else if !was_canonical && self.canonical_enabled() {
+            while let Some(end) = self.line.iter().position(|byte| *byte == b'\n') {
+                let line = drain_prefix(&mut self.line, end + 1);
+                self.ready.push(line);
+            }
+        }
         if self.canonical_enabled() || self.line.is_empty() {
             self.raw_first_byte_ms = None;
         } else if self.raw_first_byte_ms.is_none() {
@@ -733,6 +746,9 @@ fn translate_set1(scancode: u8) -> Option<KeyInput> {
             0x4f => Some(KeyInput::Bytes(b"\x1b[F")),
             0x50 => Some(KeyInput::Bytes(b"\x1b[B")),
             0x53 => Some(KeyInput::Bytes(b"\x1b[3~")),
+            // Enter and slash on the keypad.
+            0x1c => Some(KeyInput::Byte(b'\n')),
+            0x35 => Some(KeyInput::Byte(b'/')),
             _ => None,
         };
     }
@@ -969,6 +985,21 @@ fn self_test() {
     {
         panic!("tty partial canonical read self-test failed");
     }
+    let canonical = tty.termios();
+    let mut raw = canonical;
+    raw.lflag &= !LFLAG_ICANON;
+    b"one\ntwo".iter().for_each(|byte| {
+        tty.input(*byte);
+    });
+    tty.set_termios(raw);
+    if tty.read_available_limited(2) != Some(b"on".to_vec()) {
+        panic!("tty type-ahead self-test failed");
+    }
+    tty.set_termios(canonical);
+    if tty.read_available() != Some(b"e\n".to_vec()) || tty.read_available().is_some() {
+        panic!("tty type-ahead self-test failed");
+    }
+    tty.line.clear();
     if tty.input(0x03) != Some(Signal::Int) {
         panic!("tty ctrl-c self-test failed");
     }

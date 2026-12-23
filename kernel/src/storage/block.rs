@@ -37,7 +37,9 @@ struct MemoryDisk {
 
 impl MemoryDisk {
     fn address(&self, sector: u64, count: u32, buffer: usize) -> Result<usize, BlockError> {
-        let end = sector.checked_add(count.into()).ok_or(BlockError::IoError)?;
+        let end = sector
+            .checked_add(count.into())
+            .ok_or(BlockError::IoError)?;
         if end > self.sectors || buffer < count as usize * SECTOR {
             return Err(BlockError::IoError);
         }
@@ -69,11 +71,7 @@ pub fn init(boot_info: &BootInfo) {
     }
     *DISK.lock() = disk;
     match name() {
-        Some(name) => crate::println!(
-            "System disk: /dev/{}, {} MiB.",
-            name,
-            sector_count() / 2048
-        ),
+        Some(name) => crate::println!("System disk: /dev/{}, {} MiB.", name, sector_count() / 2048),
         None => crate::println!("No system disk found."),
     }
 }

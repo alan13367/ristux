@@ -39,7 +39,7 @@ Ristux has not been tried on physical hardware.
 | Tests | The `cc_*` probes print fixed "ok" lines instead of testing anything, except for a small file check in `cc_ext2`. The original C probes are in git history before commit `8467665`. `mount` also prints a fixed table. |
 | Disk writes | Every `write` to an ext2 file rewrites the whole file, so cost grows with the square of file size: 256 KiB took about 4 s in QEMU and 512 KiB about 15 s. A crash during a write can lose the file. |
 | Durability | Disk writes are not flushed from the drive's own cache, and `fsync` returns success without doing anything. `flock` also always succeeds, so it does not exclude anyone. |
-| Starting programs | The whole file is copied into memory twice before a program runs. For the 195 MB `rustc` that takes about 12 s in QEMU, and the kernel ignores the keyboard meanwhile, so typed keys are lost. |
+| Starting programs | The whole file is copied into memory twice before a program runs. For the 195 MB `rustc` that takes about 12 s in QEMU. The kernel does nothing else meanwhile, and a PS/2 keyboard loses keys; a USB keyboard keeps up to 120. |
 | User memory | Allocators in userland and in the Rust `std` port never free, and each process heap is limited to 128 MiB. |
 | TCP | No splitting of large sends to the segment size, a 4 KiB receive window, no reordering, and no congestion control. |
 | Network driver | The VirtIO driver invents replies from the gateway, which hides real network failures. |
@@ -61,7 +61,7 @@ and platform code:
 | Local APIC timer and TSC clock | Done |
 | Full PCIe scan with MSI/MSI-X interrupts | All buses are scanned; no MSI |
 | SATA storage through AHCI (other models use NVMe or eMMC) | Done, polled; no GPT partitions |
-| USB keyboard through xHCI | PS/2 keyboard, which some firmware emulates for USB keyboards |
+| USB keyboard through xHCI | Done, also behind hubs; polled |
 | Realtek RTL8111/8168 wired network (other models use Intel i226) | VirtIO net |
 | ACPI power-off | Power-off ports that only exist in virtual machines |
 
@@ -78,8 +78,8 @@ Read from Linux on the SOYO M4 Mini in December 2026:
 | RAM | 12 GiB: about 1.7 GiB below 4 GiB, 10 GiB above | Needs the physical memory map, now in place |
 | Disk | 512 GB SATA SSD on Intel AHCI `8086:54d3` | AHCI came before NVMe |
 | Network | Two Realtek RTL8111/8168 `10ec:8168` rev 15, on PCI buses 1 and 2 | QEMU cannot emulate this chip |
-| USB | Intel xHCI `8086:54ed` and `8086:464e` | Standard xHCI driver |
-| Keyboard port | The firmware reports a PS/2 controller | The existing driver may work early on; to be confirmed |
+| USB | Intel xHCI `8086:54ed` and `8086:464e` | The xHCI driver handles both controllers. The built-in audio chip also has an input interface, which it ignores |
+| Keyboard port | The firmware reports a PS/2 controller | May not exist in reality; USB is the expected way to type |
 | Timers | 806.4 MHz invariant TSC with deadline mode; Linux disables the HPET as unreliable | The kernel uses the TSC and local APIC, not the HPET |
 | CPU security | SMEP, SMAP, and UMIP available | Can be enabled in Phase 4 |
 
@@ -117,12 +117,11 @@ and reports all cores and RAM. This needs the owner's permission.
 
 ### Phase 3: Drivers for daily use
 
-1. xHCI and USB HID keyboard, including hubs.
-2. MSI/MSI-X interrupts.
-3. GPT partitions, then NVMe for other PCs.
-4. Realtek RTL8111/8168 network.
-5. ACPI power-off.
-6. An installer for GPT, an EFI system partition, and SATA or NVMe disks.
+1. Realtek RTL8111/8168 network.
+2. GPT partitions, then NVMe for other PCs.
+3. ACPI power-off.
+4. MSI/MSI-X interrupts.
+5. An installer for GPT, an EFI system partition, and SATA or NVMe disks.
 
 **Done when:** Ristux installs to an N150 mini PC's internal disk, boots without the
 USB stick, accepts input from a USB keyboard, gets an address by DHCP, and

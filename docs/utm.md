@@ -23,7 +23,7 @@ make usb-image
 4. Boot, and log in as `root`.
 
 The same image is meant for a USB stick. Ristux has not been tried on a physical
-PC yet, and has no USB keyboard driver.
+PC yet.
 
 ## Build Installer Media
 

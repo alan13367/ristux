@@ -49,7 +49,11 @@ fn find_root(rsdp: AcpiRsdp) -> Option<RootTable> {
 /// Returns the first table with this signature, header included.
 pub fn table(signature: &[u8; 4]) -> Option<&'static [u8]> {
     let root = (*ROOT.lock())?;
-    let kind = if root.entry_size == 8 { b"XSDT" } else { b"RSDT" };
+    let kind = if root.entry_size == 8 {
+        b"XSDT"
+    } else {
+        b"RSDT"
+    };
     load(root.address, kind)?[HEADER_SIZE..]
         .chunks_exact(root.entry_size)
         .find_map(|entry| {
@@ -85,20 +89,28 @@ fn checksum_ok(bytes: &[u8]) -> bool {
 }
 
 pub fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(bytes.get(offset..offset + 2)?.try_into().ok()?))
+    Some(u16::from_le_bytes(
+        bytes.get(offset..offset + 2)?.try_into().ok()?,
+    ))
 }
 
 pub fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?))
+    Some(u32::from_le_bytes(
+        bytes.get(offset..offset + 4)?.try_into().ok()?,
+    ))
 }
 
 pub fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(bytes.get(offset..offset + 8)?.try_into().ok()?))
+    Some(u64::from_le_bytes(
+        bytes.get(offset..offset + 8)?.try_into().ok()?,
+    ))
 }
 
 /// The interrupt controller entries of the MADT as `(type, entry)`.
 pub fn madt_entries() -> impl Iterator<Item = (u8, &'static [u8])> {
-    let mut rest = table(b"APIC").and_then(|madt| madt.get(44..)).unwrap_or(&[]);
+    let mut rest = table(b"APIC")
+        .and_then(|madt| madt.get(44..))
+        .unwrap_or(&[]);
     core::iter::from_fn(move || {
         let length = usize::from(*rest.get(1)?);
         if length < 2 || length > rest.len() {

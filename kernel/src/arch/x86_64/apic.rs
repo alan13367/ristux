@@ -122,7 +122,11 @@ pub fn start_timer(vector: u8, hz: u32) -> bool {
     }
     write(LVT_TIMER, TIMER_PERIODIC | u32::from(vector));
     write(TIMER_INITIAL, count as u32);
-    crate::println!("Local APIC timer: {} kHz, {} interrupts/s.", per_second / 1000, hz);
+    crate::println!(
+        "Local APIC timer: {} kHz, {} interrupts/s.",
+        per_second / 1000,
+        hz
+    );
     true
 }
 

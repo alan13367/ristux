@@ -88,9 +88,13 @@ impl Surface {
             || width == 0
             || height == 0
             || pitch < width * bytes_per_pixel
-            || [info.red_field_position, info.green_field_position, info.blue_field_position]
-                .iter()
-                .any(|shift| *shift >= 32)
+            || [
+                info.red_field_position,
+                info.green_field_position,
+                info.blue_field_position,
+            ]
+            .iter()
+            .any(|shift| *shift >= 32)
         {
             return None;
         }
@@ -214,11 +218,14 @@ impl Surface {
         );
         let glyph = font::GLYPHS[(b'#' - font::FIRST) as usize];
         let white = self.pack(0xffffff);
-        let mask = if self.bytes_per_pixel == 4 { u32::MAX } else { 0x00ff_ffff };
+        let mask = if self.bytes_per_pixel == 4 {
+            u32::MAX
+        } else {
+            0x00ff_ffff
+        };
         (0..GLYPH_WIDTH).all(|x| {
             let expected = if glyph[0] & (1 << x) != 0 { white } else { 0 };
-            self.read_pixel(self.left + x * self.scale, self.top)
-                == Some(expected & mask)
+            self.read_pixel(self.left + x * self.scale, self.top) == Some(expected & mask)
         })
     }
 }

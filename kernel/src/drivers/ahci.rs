@@ -130,7 +130,10 @@ fn probe(device: &pci::PciDevice) -> Option<Disk> {
     take_from_firmware(base);
     // Interrupts stay off because commands are polled.
     let control = read(base + GLOBAL_CONTROL);
-    write(base + GLOBAL_CONTROL, (control | AHCI_ENABLE) & !INTERRUPT_ENABLE);
+    write(
+        base + GLOBAL_CONTROL,
+        (control | AHCI_ENABLE) & !INTERRUPT_ENABLE,
+    );
 
     let ports = read(base + PORTS_IMPLEMENTED);
     (0..32)
@@ -167,8 +170,14 @@ impl Disk {
             return None;
         }
         write(port + PORT_INTERRUPT_ENABLE, 0);
-        write_address(port + COMMAND_LIST, &raw const disk.memory.command_list as usize);
-        write_address(port + RECEIVED_FIS, &raw const disk.memory.received_fis as usize);
+        write_address(
+            port + COMMAND_LIST,
+            &raw const disk.memory.command_list as usize,
+        );
+        write_address(
+            port + RECEIVED_FIS,
+            &raw const disk.memory.received_fis as usize,
+        );
         disk.start();
         let identified = disk.identify();
         if identified.is_none() {

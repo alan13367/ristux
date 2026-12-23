@@ -64,6 +64,15 @@ pub fn push_scancode(scancode: u8) {
     SCANCODES.lock().push(scancode);
 }
 
+/// Handles a scancode from any keyboard.
+pub fn receive(scancode: u8) {
+    crate::entropy::mix_interrupt_sample(scancode.into());
+    push_scancode(scancode);
+    crate::tty::input_scancode(scancode);
+    crate::process::wake_io_waiters();
+    crate::serial_println!("keyboard scancode {:#04x}", scancode);
+}
+
 #[allow(dead_code)]
 pub fn pop_scancode() -> Option<u8> {
     SCANCODES.lock().pop()
