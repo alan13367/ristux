@@ -5,10 +5,10 @@ command-line tools, and an in-OS Rust compiler. The goal is a system you can
 install and use on an ordinary modern x86-64 PC, starting with an Intel N150
 mini PC.
 
-**Today it runs only in virtual machines.** It has no drivers for the storage,
-USB keyboard, or network hardware of a real PC yet. [The
-roadmap](docs/roadmap.md) lists what works, what is missing, and the order of
-work.
+**So far it has only run in virtual machines.** Drivers for SATA disks, USB
+keyboards, and Realtek network cards exist, but none has been tried on a real PC
+yet. [The roadmap](docs/roadmap.md) lists what works, what is missing, and the
+order of work.
 
 | Document | Contents |
 | --- | --- |

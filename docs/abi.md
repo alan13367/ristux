@@ -295,7 +295,7 @@ The rest of the interface that user programs rely on:
   buffer, supports normal/insert/command modes, and accepts commands such as
   `:w`, `:q`, `:q!`, and `:wq` on the bottom command line.
 - Build tools: see [toolchain.md](toolchain.md).
-- Networking: IPv4 sockets work over the VirtIO network device and
+- Networking: IPv4 sockets work over the network card and
   over in-kernel loopback on `127.0.0.1`; TCP loopback can connect a local
   client and listener through the normal `socket`/`bind`/`listen`/`connect`/
   `accept`/`sendto`/`recvfrom` path, with `getsockname`, `getpeername`, and
@@ -307,8 +307,8 @@ The rest of the interface that user programs rely on:
   safe ACK-dropping for out-of-order payloads. UDP datagram sockets support
   `bind`/`connect`/`sendto`/`recvfrom`, `poll`, `O_NONBLOCK`, `close`, and the
   compatibility options `SO_REUSEADDR`, `SO_ERROR`, `SO_RCVTIMEO`,
-  `SO_SNDTIMEO`, and `TCP_NODELAY` (currently a no-op). The Rust userland
-  resolver reads `/etc/resolv.conf` for lightweight network probes.
+  `SO_SNDTIMEO`, and `TCP_NODELAY` (currently a no-op). Nothing in
+  userland looks up host names yet.
 - Memory/string/io: `mmap`, `munmap`, `mprotect`, `msync`, and `brk` are kernel
   interfaces. The in-tree tools and the Rust `std` port both use `brk`
   allocators that never free memory.

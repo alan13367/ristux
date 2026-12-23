@@ -215,7 +215,10 @@ impl VirtioNetDriver {
                 Transport::Software => {}
             }
         }
-        self.tx_queue.push(frame);
+        // Only the self-tests read this queue, and they use no card.
+        if !self.hardware {
+            self.tx_queue.push(frame);
+        }
     }
 
     pub fn poll_rx(&mut self) -> Option<EthernetFrame> {

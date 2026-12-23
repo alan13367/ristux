@@ -42,7 +42,9 @@ Ristux has not been tried on physical hardware.
 | Starting programs | The whole file is copied into memory twice before a program runs: about 0.4 s for the 195 MB `rustc` in QEMU, and 400 MB of memory. The kernel does nothing else meanwhile, and a PS/2 keyboard can lose keys; a USB keyboard keeps up to 120. |
 | User memory | Allocators in userland and in the Rust `std` port never free, and each process heap is limited to 128 MiB. |
 | TCP | No splitting of large sends to the segment size, a 4 KiB receive window, no reordering, and no congestion control. |
-| Network driver | The VirtIO driver invents replies from the gateway, which hides real network failures. |
+| Network driver | The VirtIO driver invents replies from the gateway, which hides real network failures. The Realtek driver does not. |
+| Names | Nothing looks up host names yet, so programs need IP addresses. `/etc/resolv.conf` is fixed to QEMU's gateway. |
+| Network changes | The address is requested once, at boot. A cable plugged in later is not noticed, and leases are not renewed. |
 | CPU use | User programs run on one CPU only, and the kernel is not preemptible. |
 | Security | Passwords use a salted 64-bit FNV hash, which is not a password hash. SMEP, SMAP, and address randomization are not used. |
 | Kernel image | The 512 MiB kernel heap is part of the image and must fit in one free range of low memory. |
@@ -62,7 +64,7 @@ and platform code:
 | Full PCIe scan with MSI/MSI-X interrupts | All buses are scanned; no MSI |
 | SATA storage through AHCI (other models use NVMe or eMMC) | Done, polled; no GPT partitions |
 | USB keyboard through xHCI | Done, also behind hubs; polled |
-| Realtek RTL8111/8168 wired network (other models use Intel i226) | VirtIO net |
+| Realtek RTL8111/8168 wired network (other models use Intel i226) | Written for the RTL8168H, polled; **never run on the chip** |
 | ACPI power-off | Power-off ports that only exist in virtual machines |
 
 Out of scope for now: Wi-Fi, Bluetooth, GPU acceleration, audio, and suspend.
@@ -117,7 +119,8 @@ and reports all cores and RAM. This needs the owner's permission.
 
 ### Phase 3: Drivers for daily use
 
-1. Realtek RTL8111/8168 network.
+1. Realtek RTL8111/8168 network: the driver is written, and has to be tried on
+   the chip.
 2. GPT partitions, then NVMe for other PCs.
 3. ACPI power-off.
 4. MSI/MSI-X interrupts.
@@ -154,7 +157,8 @@ QEMU can emulate most of the target, so drivers can be written before touching
 the real machine: `-machine q35,i8042=off` with OVMF firmware, its
 built-in AHCI controller, `-device nvme`, and `-device qemu-xhci -device
 usb-kbd`. UTM can run the same UEFI setup. QEMU does not emulate the Realtek
-RTL8168, so that driver needs the physical PC.
+RTL8168, so that driver needs the physical PC. Linux can lend an unused port to a
+virtual machine there (`vfio-pci`), without installing Ristux.
 
 On a development machine that is not x86-64, QEMU emulates the CPU in software
 and in-guest compiler tests are slow. An x86-64 Linux host with KVM is much

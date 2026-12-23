@@ -3,6 +3,7 @@ pub mod font;
 pub mod framebuffer;
 pub mod keyboard;
 pub mod pci;
+pub mod rtl8168;
 pub mod serial;
 pub mod usb;
 pub mod vga;
@@ -39,6 +40,10 @@ const REGISTERED_DRIVERS: &[DriverInfo] = &[
     },
     DriverInfo {
         name: "virtio-net",
+        kind: "network",
+    },
+    DriverInfo {
+        name: "rtl8168",
         kind: "network",
     },
     DriverInfo {

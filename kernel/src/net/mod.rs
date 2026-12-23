@@ -1,9 +1,12 @@
 use alloc::vec::Vec;
+use core::fmt;
 
+mod device;
 pub mod socket;
 pub mod tcp;
 
-use crate::{drivers::virtio_net::VirtioNetDriver, sync::spinlock::SpinLock};
+use crate::sync::spinlock::SpinLock;
+use device::Device;
 
 const ETHERTYPE_IPV4: u16 = 0x0800;
 const ETHERTYPE_ARP: u16 = 0x0806;
@@ -23,6 +26,13 @@ static NET_STACK: SpinLock<Option<NetworkStack>> = SpinLock::new(None);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MacAddr(pub [u8; 6]);
+
+impl fmt::Display for MacAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [a, b, c, d, e, g] = self.0;
+        write!(f, "{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{g:02x}")
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ipv4Addr(pub [u8; 4]);
@@ -108,7 +118,7 @@ struct NetworkStack {
     subnet_mask: Option<Ipv4Addr>,
     gateway: Option<Ipv4Addr>,
     dns_server: Option<Ipv4Addr>,
-    device: VirtioNetDriver,
+    device: Device,
     arp_cache: Vec<ArpEntry>,
     udp_sockets: Vec<UdpSocket>,
     icmp_sockets: Vec<IcmpSocket>,
@@ -119,7 +129,7 @@ struct NetworkStack {
 }
 
 impl NetworkStack {
-    fn new(device: VirtioNetDriver, ip: Ipv4Addr) -> Self {
+    fn new(device: Device, ip: Ipv4Addr) -> Self {
         let mac = device.mac();
         Self {
             mac,
@@ -346,7 +356,10 @@ impl NetworkStack {
         let Some(packet) = parse_ipv4(&frame.payload) else {
             return;
         };
-        self.cache_arp(packet.src, frame.src);
+        // Packets from outside the subnet carry the router's address.
+        if self.is_same_subnet(packet.src) {
+            self.cache_arp(packet.src, frame.src);
+        }
         let accepts_dst = packet.dst == self.ip
             || packet.dst.is_loopback()
             || packet.dst.is_broadcast()
@@ -550,7 +563,18 @@ struct UdpPacket {
 
 pub fn init() {
     socket::init();
-    *NET_STACK.lock() = Some(runtime_stack());
+    // The socket test talks to a gateway that only the software device has.
+    *NET_STACK.lock() = Some(emulated_stack(Device::software()));
+    socket::self_test();
+
+    let device = Device::probe();
+    let physical = device.is_physical();
+    let link = device.has_link();
+    *NET_STACK.lock() = Some(if physical {
+        NetworkStack::new(device, Ipv4Addr([0; 4]))
+    } else {
+        emulated_stack(device)
+    });
 
     let use_dhcp = {
         let has_hw = NET_STACK
@@ -558,7 +582,10 @@ pub fn init() {
             .as_ref()
             .map(|stack| stack.device.is_hardware())
             .unwrap_or(false);
-        if has_hw {
+        if physical {
+            // The static address belongs to QEMU's built-in network.
+            true
+        } else if has_hw {
             !crate::boot_config::contains("ip=static")
                 && crate::boot_config::value("ip")
                     .map(|val| val != "static")
@@ -571,12 +598,16 @@ pub fn init() {
         }
     };
 
-    if use_dhcp {
+    if physical && !link {
+        crate::println!("Network: no cable, so no address was requested.");
+    } else if use_dhcp {
         crate::println!("DHCP: Initializing dynamic IP configuration...");
         if let Some(stack) = NET_STACK.lock().as_mut() {
             stack.dhcp_status = "in_progress";
         }
-        if let Some(reply) = run_dhcp_client() {
+        // Switches and routers can take seconds to answer a new computer.
+        let attempts = if physical { 5 } else { 1 };
+        if let Some(reply) = (0..attempts).find_map(|_| run_dhcp_client()) {
             set_local_ip(reply.yiaddr);
             if let Some(stack) = NET_STACK.lock().as_mut() {
                 stack.subnet_mask = reply.subnet_mask;
@@ -627,6 +658,11 @@ pub fn init() {
                     dns.0[3]
                 );
             }
+        } else if physical {
+            crate::println!("DHCP: No address. The network is not available.");
+            if let Some(stack) = NET_STACK.lock().as_mut() {
+                stack.dhcp_status = "failed";
+            }
         } else {
             crate::println!(
                 "DHCP: Dynamic configuration failed. Falling back to static IP {}.{}.{}.{}",
@@ -653,7 +689,6 @@ pub fn init() {
         );
     }
 
-    socket::self_test();
     self_test();
     tcp::self_test();
 }
@@ -932,8 +967,8 @@ pub fn drive_tcp(tcp_stack: &mut tcp::TcpStack) -> bool {
     made_progress
 }
 
-fn runtime_stack() -> NetworkStack {
-    let device = VirtioNetDriver::probe().unwrap_or_else(VirtioNetDriver::software_fallback);
+/// A stack with the addresses of QEMU's built-in network.
+fn emulated_stack(device: Device) -> NetworkStack {
     let peer_ip = Ipv4Addr([10, 0, 2, 2]);
     let peer_mac = MacAddr([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
     let mut stack = NetworkStack::new(device, LOCAL_IP);
@@ -1494,7 +1529,7 @@ fn probe_ipv4_conflict(ip: Ipv4Addr) -> Option<MacAddr> {
 fn self_test() {
     let peer_mac = MacAddr([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
     let peer_ip = Ipv4Addr([10, 0, 2, 2]);
-    let mut stack = NetworkStack::new(VirtioNetDriver::software_fallback(), LOCAL_IP);
+    let mut stack = NetworkStack::new(Device::software(), LOCAL_IP);
     let local_mac = stack.mac;
 
     stack.inject_rx(EthernetFrame {
