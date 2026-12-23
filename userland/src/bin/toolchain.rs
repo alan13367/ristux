@@ -25,30 +25,6 @@ fn cstr(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn envp_slice(envp: *const *const u8) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    if envp.is_null() {
-        return out;
-    }
-    for index in 0..128usize {
-        unsafe {
-            let p = *envp.add(index);
-            if p.is_null() {
-                break;
-            }
-            let mut len = 0usize;
-            while *p.add(len) != 0 {
-                len += 1;
-                if len > 4096 {
-                    break;
-                }
-            }
-            out.push(core::slice::from_raw_parts(p, len).to_vec());
-        }
-    }
-    out
-}
-
 fn basename(path: &[u8]) -> &[u8] {
     match path.iter().rposition(|byte| *byte == b'/') {
         Some(index) => &path[index + 1..],
@@ -78,7 +54,10 @@ fn run_frontend(args: &[&[u8]], inherited_env: &[Vec<u8>]) -> i32 {
         .unwrap_or(b"toolchain");
     let mut owned_args = Vec::new();
     if !append_frontend_args(&mut owned_args, mode, args.get(1..).unwrap_or(&[])) {
-        write_all(2, b"toolchain: C frontends removed; use rustc, cargo, rustdoc, or ristux-ld\n");
+        write_all(
+            2,
+            b"toolchain: C frontends removed; use rustc, cargo, rustdoc, or ristux-ld\n",
+        );
         return 2;
     }
 
@@ -110,7 +89,10 @@ pub unsafe extern "C" fn _start(argc: i64, argv: *const *const u8, envp: *const 
     let argc = if argc < 0 { 0 } else { argc as usize };
     let args = ristux_userland::argv_slice(argc, argv);
     let arg_refs: Vec<&[u8]> = args.iter().map(|arg| *arg).collect();
-    let inherited_env = envp_slice(envp);
+    let inherited_env: Vec<Vec<u8>> = ristux_userland::envp_slice(envp)
+        .into_iter()
+        .map(Vec::from)
+        .collect();
     let status = run_frontend(&arg_refs, &inherited_env);
     sys::exit(status);
 }

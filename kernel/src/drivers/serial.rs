@@ -13,6 +13,8 @@ const TRANSMIT_POLLS: usize = 100_000;
 pub struct SerialPort {
     base: u16,
     present: bool,
+    /// Sends a carriage return before each newline, as terminals need it.
+    is_terminal: bool,
 }
 
 impl SerialPort {
@@ -20,6 +22,7 @@ impl SerialPort {
         Self {
             base,
             present: false,
+            is_terminal: false,
         }
     }
 
@@ -73,6 +76,9 @@ impl SerialPort {
 impl Write for SerialPort {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for byte in s.bytes() {
+            if byte == b'\n' && self.is_terminal {
+                self.write_byte(b'\r');
+            }
             self.write_byte(byte);
         }
         Ok(())
@@ -81,6 +87,37 @@ impl Write for SerialPort {
 
 pub fn init() {
     SERIAL1.lock().init();
+}
+
+/// Lets somebody use the port as a terminal. Tests only read it, as plain text.
+pub fn start_terminal() {
+    let mut port = SERIAL1.lock();
+    port.is_terminal = !crate::tty::logs_input();
+    if port.present {
+        unsafe {
+            port::outb(port.base + 1, 0x01);
+        }
+    }
+}
+
+/// Takes what arrived, and returns how much of the buffer it fills.
+pub fn receive(buffer: &mut [u8]) -> usize {
+    let port = SERIAL1.lock();
+    if !port.present {
+        return 0;
+    }
+    let mut count = 0;
+    while count < buffer.len() {
+        // SAFETY: these are the status and data registers of the port.
+        unsafe {
+            if port::inb(port.base + 5) & 0x01 == 0 {
+                break;
+            }
+            buffer[count] = port::inb(port.base);
+        }
+        count += 1;
+    }
+    count
 }
 
 pub fn is_present() -> bool {

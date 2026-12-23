@@ -1,3 +1,5 @@
+mod files;
+
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::{
     cmp, ptr, slice,
@@ -6,17 +8,19 @@ use core::{
 
 use crate::{
     arch::x86_64::fpu,
-    fs,
+    fs::{self, At, File, Terminal, VfsError},
     memory::{
         address_space::{AddressSpace, USER_MMAP_START, UserAccess, UserProtection},
         frame_allocator::{self, FRAME_SIZE},
         paging,
     },
-    security::{Access, Credentials, FileMetadata},
+    security::{self, Credentials},
     sync::spinlock::SpinLock,
     task::scheduler,
     userspace::elf,
 };
+
+pub use files::*;
 
 static PROCESS_TABLE: SpinLock<Option<ProcessTable>> = SpinLock::new(None);
 /// Set when I/O waiters must be woken but the process table was in use.
@@ -26,10 +30,11 @@ static CURRENT_PID: SpinLock<Option<Pid>> = SpinLock::new(None);
 pub type Pid = u64;
 type AddressSpaceHandle = Arc<SpinLock<AddressSpace>>;
 
-const INIT_PID: Pid = 1;
+pub const INIT_PID: Pid = 1;
 pub const MAX_FDS: usize = 256;
-pub const MAX_USER_ARGS: usize = 64;
-pub const MAX_USER_ENVS: usize = 64;
+/// Most memory that the arguments and the environment of a program can take, as
+/// on Linux: a part of the stack.
+pub const MAX_ARGUMENT_BYTES: usize = 2 * 1024 * 1024;
 pub const FD_CLOEXEC: u32 = 1;
 pub const SIGNAL_FLAG_NOCLDSTOP: u32 = 1;
 pub const SIGNAL_FLAG_RESTART: u32 = 2;
@@ -84,14 +89,6 @@ pub enum BlockReason {
 }
 
 #[derive(Clone, Copy)]
-struct FdEntry {
-    user_fd: usize,
-    vfs_fd: usize,
-    status_flags: u32,
-    fd_flags: u32,
-}
-
-#[derive(Clone, Copy)]
 struct TimedWait {
     key: u64,
     deadline_ms: u64,
@@ -104,28 +101,13 @@ pub enum TimedWaitError {
     DeadlineOverflow,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct SharedMapping {
     addr: usize,
     len: usize,
     file_offset: usize,
-    vfs_fd: usize,
+    file: File,
     writable: bool,
-}
-
-struct SharedMappingDiscard {
-    addr: usize,
-    range_end: usize,
-    fragments: Vec<SharedMapping>,
-    replacement: Vec<SharedMapping>,
-}
-
-impl SharedMappingDiscard {
-    fn close_fragments(&self) {
-        for fragment in &self.fragments {
-            let _ = fs::close(fragment.vfs_fd);
-        }
-    }
 }
 
 fn shared_mapping_overlaps(mapping: &SharedMapping, addr: usize, range_end: usize) -> bool {
@@ -224,10 +206,12 @@ pub struct Process {
     pub pid: Pid,
     pub parent: Option<Pid>,
     pub name: String,
-    pub cwd: String,
+    /// The root if there is none.
+    cwd: Option<File>,
     pub pgrp: Pid,
     pub sid: Pid,
-    controlling_tty: Option<ControllingTty>,
+    /// The terminal that `/dev/tty` means.
+    terminal: Option<Terminal>,
     pub pending_signals: u64,
     pending_signal_status: Option<i32>,
     pub signal_mask: u64,
@@ -240,11 +224,10 @@ pub struct Process {
     pub umask: u16,
     rlimit_nofile_cur: u64,
     rlimit_nofile_max: u64,
-    fds: Vec<FdEntry>,
+    files: FileTable,
     socket_handles: Vec<usize>,
     shared_mappings: Vec<SharedMapping>,
     timed_wait: Option<TimedWait>,
-    next_fd: usize,
     pub entry: u64,
     pub stack_top: usize,
     pub argc: usize,
@@ -260,12 +243,6 @@ pub struct Process {
     user_fs_base: u64,
     clear_child_tid: usize,
     fpu_state: fpu::FpuState,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ControllingTty {
-    Console,
-    Pty(usize),
 }
 
 /// Saved register frame for resuming a blocked syscall (mirrors SyscallInterruptFrame).
@@ -483,8 +460,8 @@ fn queue_signal(process: &mut Process, status: i32) {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExecError {
-    NotFound,
-    PermissionDenied,
+    NoSuchProcess,
+    File(VfsError),
     InvalidImage,
     TooManyArguments,
     OutOfMemory,
@@ -539,10 +516,10 @@ impl Process {
             pid,
             parent,
             name: String::from(name),
-            cwd: String::from("/"),
+            cwd: None,
             pgrp: pid,
             sid: parent.unwrap_or(pid),
-            controlling_tty: Some(ControllingTty::Console),
+            terminal: Some(Terminal::Console),
             pending_signals: 0,
             pending_signal_status: None,
             signal_mask: 0,
@@ -555,11 +532,10 @@ impl Process {
             umask: 0o022,
             rlimit_nofile_cur: MAX_FDS as u64,
             rlimit_nofile_max: MAX_FDS as u64,
-            fds: Vec::new(),
+            files: FileTable::default(),
             socket_handles: Vec::new(),
             shared_mappings: Vec::new(),
             timed_wait: None,
-            next_fd: 3,
             entry: 0,
             stack_top: paging::USER_STACK_TOP,
             argc: 0,
@@ -578,166 +554,8 @@ impl Process {
         }
     }
 
-    fn init_stdio(&mut self) {
-        let tty = fs::open("/dev/tty").unwrap_or(0);
-        let console = fs::open("/dev/console").unwrap_or(1);
-        self.set_fd(0, tty);
-        self.set_fd(1, console);
-        self.set_fd(2, console);
-    }
-
-    fn set_fd(&mut self, user_fd: usize, vfs_fd: usize) {
-        let _ = self.set_fd_with_flags(user_fd, vfs_fd, 0, 0);
-    }
-
-    fn set_fd_with_flags(
-        &mut self,
-        user_fd: usize,
-        vfs_fd: usize,
-        status_flags: u32,
-        fd_flags: u32,
-    ) -> Result<(), FdTableError> {
-        if user_fd >= self.fd_limit() {
-            return Err(FdTableError::TooManyOpenFiles);
-        }
-        if let Some(entry) = self.fds.iter_mut().find(|e| e.user_fd == user_fd) {
-            entry.vfs_fd = vfs_fd;
-            entry.status_flags = status_flags;
-            entry.fd_flags = fd_flags;
-            return Ok(());
-        }
-        if self.fds.len() >= MAX_FDS {
-            return Err(FdTableError::TooManyOpenFiles);
-        }
-        self.fds
-            .try_reserve_exact(1)
-            .map_err(|_| FdTableError::OutOfMemory)?;
-        self.fds.push(FdEntry {
-            user_fd,
-            vfs_fd,
-            status_flags,
-            fd_flags,
-        });
-        if user_fd >= self.next_fd {
-            self.next_fd = user_fd + 1;
-        }
-        Ok(())
-    }
-
-    fn lookup_fd(&self, user_fd: usize) -> Option<usize> {
-        self.fds
-            .iter()
-            .find(|e| e.user_fd == user_fd)
-            .map(|e| e.vfs_fd)
-    }
-
-    fn push_fd(&mut self, vfs_fd: usize) -> Result<usize, FdTableError> {
-        self.push_fd_with_flags(vfs_fd, 0)
-    }
-
-    fn push_fd_with_flags(
-        &mut self,
-        vfs_fd: usize,
-        status_flags: u32,
-    ) -> Result<usize, FdTableError> {
-        self.push_fd_with_all_flags(vfs_fd, status_flags, 0)
-    }
-
-    fn push_fd_with_all_flags(
-        &mut self,
-        vfs_fd: usize,
-        status_flags: u32,
-        fd_flags: u32,
-    ) -> Result<usize, FdTableError> {
-        let user_fd = self
-            .lowest_available_fd()
-            .ok_or(FdTableError::TooManyOpenFiles)?;
-        self.set_fd_with_flags(user_fd, vfs_fd, status_flags, fd_flags)?;
-        Ok(user_fd)
-    }
-
-    fn lowest_available_fd(&self) -> Option<usize> {
-        let limit = self.fd_limit();
-        let mut candidate = 0;
-        while candidate < limit {
-            if self.fds.iter().all(|entry| entry.user_fd != candidate) {
-                return Some(candidate);
-            }
-            candidate += 1;
-        }
-        None
-    }
-
     fn fd_limit(&self) -> usize {
         (self.rlimit_nofile_cur as usize).min(MAX_FDS)
-    }
-
-    fn remove_fd(&mut self, user_fd: usize) -> Option<usize> {
-        let index = self.fds.iter().position(|e| e.user_fd == user_fd)?;
-        Some(self.fds.swap_remove(index).vfs_fd)
-    }
-
-    fn replace_fd_with_flags(
-        &mut self,
-        user_fd: usize,
-        vfs_fd: usize,
-        status_flags: u32,
-        fd_flags: u32,
-    ) -> Result<Option<usize>, FdTableError> {
-        if user_fd >= self.fd_limit() {
-            return Err(FdTableError::TooManyOpenFiles);
-        }
-        if let Some(entry) = self.fds.iter_mut().find(|e| e.user_fd == user_fd) {
-            let old = entry.vfs_fd;
-            entry.vfs_fd = vfs_fd;
-            entry.status_flags = status_flags;
-            entry.fd_flags = fd_flags;
-            return Ok(Some(old));
-        }
-        self.set_fd_with_flags(user_fd, vfs_fd, status_flags, fd_flags)?;
-        Ok(None)
-    }
-
-    fn status_flags(&self, user_fd: usize) -> Option<u32> {
-        self.fds
-            .iter()
-            .find(|e| e.user_fd == user_fd)
-            .map(|e| e.status_flags)
-    }
-
-    fn set_status_flags(&mut self, user_fd: usize, flags: u32) -> bool {
-        if let Some(entry) = self.fds.iter_mut().find(|e| e.user_fd == user_fd) {
-            entry.status_flags = flags;
-            return true;
-        }
-        false
-    }
-
-    fn fd_flags(&self, user_fd: usize) -> Option<u32> {
-        self.fds
-            .iter()
-            .find(|e| e.user_fd == user_fd)
-            .map(|e| e.fd_flags)
-    }
-
-    fn set_fd_flags(&mut self, user_fd: usize, flags: u32) -> bool {
-        if let Some(entry) = self.fds.iter_mut().find(|e| e.user_fd == user_fd) {
-            entry.fd_flags = flags;
-            return true;
-        }
-        false
-    }
-
-    fn close_on_exec_fds(&mut self) {
-        let mut index = 0;
-        while index < self.fds.len() {
-            if self.fds[index].fd_flags & FD_CLOEXEC != 0 {
-                let entry = self.fds.swap_remove(index);
-                let _ = fs::close(entry.vfs_fd);
-            } else {
-                index += 1;
-            }
-        }
     }
 
     fn close_on_exec_socket_handles(&mut self) {
@@ -761,7 +579,7 @@ impl Process {
 
     fn add_socket_handle(&mut self, handle: usize) -> Result<(), SocketInstallError> {
         if !self.socket_handles.contains(&handle) {
-            let open_count = self.fds.len().saturating_add(self.socket_handles.len());
+            let open_count = self.files.len().saturating_add(self.socket_handles.len());
             if open_count >= self.fd_limit() {
                 return Err(SocketInstallError::TooManyOpenFiles);
             }
@@ -869,8 +687,8 @@ impl Process {
     fn prepare_exec(
         &self,
         data: &[u8],
-        args: &[&str],
-        env: &[&str],
+        args: &[String],
+        env: &[String],
     ) -> Result<PreparedExec, ExecError> {
         let mut checked_segments = 0;
         let checked_entry = elf::for_each_load_segment(data, |_| {
@@ -980,13 +798,12 @@ impl Process {
 
     fn setup_stack_in_space(
         address_space: &mut AddressSpace,
-        args: &[&str],
-        env: &[&str],
+        args: &[String],
+        env: &[String],
     ) -> Result<StackSetup, ExecError> {
-        if args.len() > MAX_USER_ARGS {
-            return Err(ExecError::TooManyArguments);
-        }
-        if env.len() > MAX_USER_ENVS {
+        let texts = args.iter().chain(env);
+        let bytes: usize = texts.map(|text| text.len() + 1 + size_of::<usize>()).sum();
+        if bytes > MAX_ARGUMENT_BYTES {
             return Err(ExecError::TooManyArguments);
         }
         let stack_top = paging::USER_STACK_TOP;
@@ -998,37 +815,21 @@ impl Process {
         address_space.stack_top = stack_top;
 
         let mut sp = stack_top;
-        let mut arg_ptrs = [0usize; MAX_USER_ARGS];
-        for (index, arg) in args.iter().enumerate() {
-            arg_ptrs[index] = Self::push_stack_string(address_space, &mut sp, arg)?;
-        }
-        let mut env_ptrs = [0usize; MAX_USER_ENVS];
-        for (index, entry) in env.iter().enumerate() {
-            env_ptrs[index] = Self::push_stack_string(address_space, &mut sp, entry)?;
-        }
-
+        let mut push_all = |texts: &[String]| {
+            let mut pointers = Vec::new();
+            pointers
+                .try_reserve_exact(texts.len())
+                .map_err(|_| ExecError::OutOfMemory)?;
+            for text in texts {
+                pointers.push(Self::push_stack_string(address_space, &mut sp, text)?);
+            }
+            Ok::<_, ExecError>(pointers)
+        };
+        let arg_ptrs = push_all(args)?;
+        let env_ptrs = push_all(env)?;
         sp &= !0xf;
-        let env_bytes = (env.len() + 1) * 8;
-        sp = sp.checked_sub(env_bytes).ok_or(ExecError::OutOfMemory)?;
-        Self::ensure_stack_mapping(address_space, sp, env_bytes)?;
-        let envp_ptr = sp;
-        unsafe {
-            for index in 0..env.len() {
-                *(envp_ptr as *mut u64).add(index) = env_ptrs[index] as u64;
-            }
-            *(envp_ptr as *mut u64).add(env.len()) = 0;
-        }
-
-        let argv_bytes = (args.len() + 1) * 8;
-        sp = sp.checked_sub(argv_bytes).ok_or(ExecError::OutOfMemory)?;
-        Self::ensure_stack_mapping(address_space, sp, argv_bytes)?;
-        let argv_ptr = sp;
-        unsafe {
-            for index in 0..args.len() {
-                *(argv_ptr as *mut u64).add(index) = arg_ptrs[index] as u64;
-            }
-            *(argv_ptr as *mut u64).add(args.len()) = 0;
-        }
+        let envp_ptr = Self::push_stack_pointers(address_space, &mut sp, &env_ptrs)?;
+        let argv_ptr = Self::push_stack_pointers(address_space, &mut sp, &arg_ptrs)?;
 
         sp = (sp & !0xf).checked_sub(8).ok_or(ExecError::OutOfMemory)?;
         Self::ensure_stack_mapping(address_space, sp, 8)?;
@@ -1040,6 +841,22 @@ impl Process {
         })
     }
 
+    /// Puts a list that ends with a null pointer on the stack.
+    fn push_stack_pointers(
+        address_space: &mut AddressSpace,
+        sp: &mut usize,
+        pointers: &[usize],
+    ) -> Result<usize, ExecError> {
+        let bytes = (pointers.len() + 1) * size_of::<usize>();
+        *sp = sp.checked_sub(bytes).ok_or(ExecError::OutOfMemory)?;
+        Self::ensure_stack_mapping(address_space, *sp, bytes)?;
+        // SAFETY: this part of the stack was just mapped, and is aligned.
+        let list = unsafe { slice::from_raw_parts_mut(*sp as *mut usize, pointers.len() + 1) };
+        list[..pointers.len()].copy_from_slice(pointers);
+        list[pointers.len()] = 0;
+        Ok(*sp)
+    }
+
     fn push_stack_string(
         address_space: &mut AddressSpace,
         sp: &mut usize,
@@ -1049,7 +866,6 @@ impl Process {
         *sp = sp
             .checked_sub(bytes.len().checked_add(1).ok_or(ExecError::OutOfMemory)?)
             .ok_or(ExecError::OutOfMemory)?;
-        *sp &= !0xf;
         Self::ensure_stack_mapping(address_space, *sp, bytes.len() + 1)?;
         unsafe {
             ptr::copy_nonoverlapping(bytes.as_ptr(), *sp as *mut u8, bytes.len());
@@ -1084,17 +900,11 @@ impl Process {
         Ok(())
     }
 
-    fn flush_shared_mappings_range(
-        &mut self,
-        addr: usize,
-        len: usize,
-    ) -> Result<(), fs::vfs::VfsError> {
+    fn flush_shared_mappings_range(&self, addr: usize, len: usize) -> Result<(), VfsError> {
         if len == 0 || current_pid() != Some(self.pid) {
             return Ok(());
         }
-        let Some(range_end) = addr.checked_add(len) else {
-            return Err(fs::vfs::VfsError::BadFd);
-        };
+        let range_end = addr.checked_add(len).ok_or(VfsError::Invalid)?;
         for mapping in &self.shared_mappings {
             self.flush_shared_mapping_range(mapping, addr, range_end)?;
         }
@@ -1106,29 +916,30 @@ impl Process {
         mapping: &SharedMapping,
         addr: usize,
         range_end: usize,
-    ) -> Result<(), fs::vfs::VfsError> {
+    ) -> Result<(), VfsError> {
         if !mapping.writable {
             return Ok(());
         }
-        let mapping_end = mapping.addr.saturating_add(mapping.len);
-        let start = cmp::max(addr, mapping.addr);
-        let end = cmp::min(range_end, mapping_end);
+        // The last page can go on after the end of the file. That part stays in memory.
+        let size = usize::try_from(mapping.file.stat()?.info.size).unwrap_or(usize::MAX);
+        let used = size.saturating_sub(mapping.file_offset).min(mapping.len);
+        let start = addr.max(mapping.addr);
+        let end = range_end.min(mapping.addr + used);
         if start >= end {
             return Ok(());
         }
         if !self.allows_user_read(start, end - start) {
-            return Err(fs::vfs::VfsError::BadFd);
+            return Err(VfsError::Invalid);
         }
-        let file_offset = mapping.file_offset + (start - mapping.addr);
-        fs::lseek(mapping.vfs_fd, file_offset as isize, 0)?;
-        let bytes = unsafe { slice::from_raw_parts(start as *const u8, end - start) };
-        let mut written = 0usize;
-        while written < bytes.len() {
-            let count = fs::write(mapping.vfs_fd, &bytes[written..])?;
+        let mut offset = (mapping.file_offset + (start - mapping.addr)) as u64;
+        let mut bytes = unsafe { slice::from_raw_parts(start as *const u8, end - start) };
+        while !bytes.is_empty() {
+            let count = mapping.file.write_at(offset, bytes)?;
             if count == 0 {
-                return Err(fs::vfs::VfsError::BadFd);
+                return Err(VfsError::Io);
             }
-            written += count;
+            offset += count as u64;
+            bytes = &bytes[count..];
         }
         Ok(())
     }
@@ -1145,9 +956,8 @@ impl Process {
             if !shared_mapping_overlaps(mapping, addr, range_end) || mapping.writable {
                 continue;
             }
-            let rights = fs::fd_rights(mapping.vfs_fd).map_err(SharedMappingError::Vfs)?;
-            if !rights.write {
-                return Err(SharedMappingError::Vfs(fs::vfs::VfsError::PermissionDenied));
+            if !mapping.file.rights().write {
+                return Err(SharedMappingError::Vfs(VfsError::PermissionDenied));
             }
         }
         Ok(())
@@ -1164,128 +974,44 @@ impl Process {
         }
     }
 
-    fn prepare_shared_mappings_discard(
+    /// The shared mappings that stay when a range is removed. A mapping that
+    /// surrounds the range becomes two.
+    fn shared_mappings_outside(
         &self,
         addr: usize,
         len: usize,
-    ) -> Result<SharedMappingDiscard, SharedMappingError> {
+    ) -> Result<Vec<SharedMapping>, SharedMappingError> {
         let range_end = addr
             .checked_add(len)
-            .ok_or(SharedMappingError::Vfs(fs::vfs::VfsError::BadFd))?;
-        let mut fragment_count = 0usize;
-        let mut replacement_count = 0usize;
-        for mapping in &self.shared_mappings {
-            let mapping_end = mapping.addr.saturating_add(mapping.len);
-            let start = cmp::max(addr, mapping.addr);
-            let end = cmp::min(range_end, mapping_end);
-            if start >= end {
-                replacement_count = replacement_count
-                    .checked_add(1)
-                    .ok_or(SharedMappingError::OutOfMemory)?;
-                continue;
-            }
-            if mapping.addr < start {
-                fragment_count = fragment_count
-                    .checked_add(1)
-                    .ok_or(SharedMappingError::OutOfMemory)?;
-                replacement_count = replacement_count
-                    .checked_add(1)
-                    .ok_or(SharedMappingError::OutOfMemory)?;
-            }
-            if end < mapping_end {
-                fragment_count = fragment_count
-                    .checked_add(1)
-                    .ok_or(SharedMappingError::OutOfMemory)?;
-                replacement_count = replacement_count
-                    .checked_add(1)
-                    .ok_or(SharedMappingError::OutOfMemory)?;
-            }
-        }
-
-        let mut discard = SharedMappingDiscard {
-            addr,
-            range_end,
-            fragments: Vec::new(),
-            replacement: Vec::new(),
-        };
-        discard
-            .fragments
-            .try_reserve_exact(fragment_count)
+            .ok_or(SharedMappingError::InvalidRange)?;
+        let mut kept = Vec::new();
+        kept.try_reserve_exact(self.shared_mappings.len() + 1)
             .map_err(|_| SharedMappingError::OutOfMemory)?;
-        discard
-            .replacement
-            .try_reserve_exact(replacement_count)
-            .map_err(|_| SharedMappingError::OutOfMemory)?;
-
         for mapping in &self.shared_mappings {
-            let mapping_end = mapping.addr.saturating_add(mapping.len);
-            let start = cmp::max(addr, mapping.addr);
-            let end = cmp::min(range_end, mapping_end);
-            if start >= end {
-                continue;
-            }
-            if mapping.addr < start {
-                match fs::duplicate_fd(mapping.vfs_fd) {
-                    Ok(dup) => discard.fragments.push(SharedMapping {
-                        addr: mapping.addr,
-                        len: start - mapping.addr,
-                        file_offset: mapping.file_offset,
-                        vfs_fd: dup,
+            let mapping_end = mapping.addr + mapping.len;
+            for (start, end) in [
+                (mapping.addr, mapping_end.min(addr)),
+                (mapping.addr.max(range_end), mapping_end),
+            ] {
+                if start < end {
+                    kept.push(SharedMapping {
+                        addr: start,
+                        len: end - start,
+                        file_offset: mapping.file_offset + (start - mapping.addr),
+                        file: mapping.file.clone(),
                         writable: mapping.writable,
-                    }),
-                    Err(err) => {
-                        discard.close_fragments();
-                        return Err(SharedMappingError::Vfs(err));
-                    }
-                }
-            }
-            if end < mapping_end {
-                match fs::duplicate_fd(mapping.vfs_fd) {
-                    Ok(dup) => discard.fragments.push(SharedMapping {
-                        addr: end,
-                        len: mapping_end - end,
-                        file_offset: mapping.file_offset + (end - mapping.addr),
-                        vfs_fd: dup,
-                        writable: mapping.writable,
-                    }),
-                    Err(err) => {
-                        discard.close_fragments();
-                        return Err(SharedMappingError::Vfs(err));
-                    }
+                    });
                 }
             }
         }
-        Ok(discard)
-    }
-
-    fn commit_shared_mappings_discard(&mut self, mut discard: SharedMappingDiscard) {
-        let mut fragment_index = 0usize;
-        for mapping in &self.shared_mappings {
-            let mapping_end = mapping.addr.saturating_add(mapping.len);
-            let start = cmp::max(discard.addr, mapping.addr);
-            let end = cmp::min(discard.range_end, mapping_end);
-            if start >= end {
-                discard.replacement.push(*mapping);
-                continue;
-            }
-            if mapping.addr < start {
-                discard.replacement.push(discard.fragments[fragment_index]);
-                fragment_index += 1;
-            }
-            if end < mapping_end {
-                discard.replacement.push(discard.fragments[fragment_index]);
-                fragment_index += 1;
-            }
-            let _ = fs::close(mapping.vfs_fd);
-        }
-        self.shared_mappings = discard.replacement;
+        Ok(kept)
     }
 
     fn register_shared_mapping(
         &mut self,
         addr: usize,
         len: usize,
-        vfs_fd: usize,
+        file: File,
         file_offset: usize,
         writable: bool,
     ) -> Result<(), SharedMappingError> {
@@ -1301,12 +1027,11 @@ impl Process {
         self.shared_mappings
             .try_reserve_exact(1)
             .map_err(|_| SharedMappingError::OutOfMemory)?;
-        let dup = fs::duplicate_fd(vfs_fd).map_err(SharedMappingError::Vfs)?;
         self.shared_mappings.push(SharedMapping {
             addr,
             len,
             file_offset,
-            vfs_fd: dup,
+            file,
             writable,
         });
         Ok(())
@@ -1321,17 +1046,12 @@ impl Process {
                 }
             }
         }
-        for mapping in mappings {
-            let _ = fs::close(mapping.vfs_fd);
-        }
     }
 
     fn destroy(mut self) {
         self.flush_and_close_shared_mappings();
-        for entry in &self.fds {
-            let _ = fs::close(entry.vfs_fd);
-        }
-        self.fds.clear();
+        self.files = FileTable::default();
+        self.cwd = None;
         self.close_socket_handles();
         destroy_address_space_handle(self.address_space);
     }
@@ -1368,9 +1088,8 @@ impl ProcessTable {
     fn spawn_init(&mut self) -> Pid {
         let pid = self.next_pid;
         self.next_pid += 1;
-        let mut process = Process::new_user(pid, None, "init", Credentials::root());
-        process.init_stdio();
-        self.processes.push(process);
+        self.processes
+            .push(Process::new_user(pid, None, "init", Credentials::root()));
         pid
     }
 
@@ -1510,38 +1229,6 @@ impl ProcessTable {
         Ok(pid)
     }
 
-    fn exec(&mut self, pid: Pid, path: &str, args: &[&str]) -> bool {
-        let Some(data) = fs::read_file(path) else {
-            return false;
-        };
-        let index = match self.processes.iter().position(|p| p.pid == pid) {
-            Some(i) => i,
-            None => return false,
-        };
-        let prepared = match self.processes[index].prepare_exec(&data, args, &[]) {
-            Ok(prepared) => prepared,
-            Err(_) => return false,
-        };
-        let name = match try_exec_string(path) {
-            Ok(name) => name,
-            Err(_) => return false,
-        };
-        {
-            let process = &mut self.processes[index];
-            for entry in &process.fds {
-                let _ = fs::close(entry.vfs_fd);
-            }
-            process.fds.clear();
-            process.next_fd = 3;
-        }
-        let process = &mut self.processes[index];
-        process.init_stdio();
-        process.commit_exec(name, prepared);
-        process.state = ProcessState::Ready;
-        clear_current();
-        true
-    }
-
     fn exit(&mut self, pid: Pid, status: i32) -> WakeList {
         self.exit_with_reason(pid, ExitReason::Exited(status))
     }
@@ -1665,10 +1352,8 @@ impl ProcessTable {
             }
             let last_address_space_owner = Arc::strong_count(&process.address_space) == 1;
             process.flush_and_close_shared_mappings();
-            for entry in &process.fds {
-                let _ = fs::close(entry.vfs_fd);
-            }
-            process.fds.clear();
+            process.files = FileTable::default();
+            process.cwd = None;
             process.close_socket_handles();
             if last_address_space_owner {
                 process.address_space.lock().clear_user_pages();
@@ -2049,30 +1734,6 @@ impl ProcessTable {
 }
 
 impl Process {
-    fn duplicate_fd_entries(entries: &[FdEntry]) -> Result<Vec<FdEntry>, ForkError> {
-        let mut duplicated = Vec::new();
-        duplicated
-            .try_reserve_exact(entries.len())
-            .map_err(|_| ForkError::OutOfMemory)?;
-        for entry in entries {
-            let vfs_fd = match fs::duplicate_fd(entry.vfs_fd) {
-                Ok(vfs_fd) => vfs_fd,
-                Err(err) => {
-                    Self::close_fd_entries(&duplicated);
-                    return Err(map_fork_vfs_error(err));
-                }
-            };
-            duplicated.push(FdEntry { vfs_fd, ..*entry });
-        }
-        Ok(duplicated)
-    }
-
-    fn close_fd_entries(entries: &[FdEntry]) {
-        for entry in entries {
-            let _ = fs::close(entry.vfs_fd);
-        }
-    }
-
     fn duplicate_socket_handles(handles: &[usize]) -> Result<Vec<usize>, ForkError> {
         let mut duplicated = Vec::new();
         duplicated
@@ -2094,32 +1755,6 @@ impl Process {
         }
     }
 
-    fn duplicate_shared_mappings(
-        mappings: &[SharedMapping],
-    ) -> Result<Vec<SharedMapping>, ForkError> {
-        let mut duplicated = Vec::new();
-        duplicated
-            .try_reserve_exact(mappings.len())
-            .map_err(|_| ForkError::OutOfMemory)?;
-        for mapping in mappings {
-            let vfs_fd = match fs::duplicate_fd(mapping.vfs_fd) {
-                Ok(vfs_fd) => vfs_fd,
-                Err(err) => {
-                    Self::close_shared_mapping_fds(&duplicated);
-                    return Err(map_fork_vfs_error(err));
-                }
-            };
-            duplicated.push(SharedMapping { vfs_fd, ..*mapping });
-        }
-        Ok(duplicated)
-    }
-
-    fn close_shared_mapping_fds(mappings: &[SharedMapping]) {
-        for mapping in mappings {
-            let _ = fs::close(mapping.vfs_fd);
-        }
-    }
-
     fn clone_string(value: &String) -> Result<String, ForkError> {
         let mut cloned = String::new();
         cloned
@@ -2131,32 +1766,18 @@ impl Process {
 
     fn clone_process(&self) -> Result<Self, ForkError> {
         let name = Self::clone_string(&self.name)?;
-        let cwd = Self::clone_string(&self.cwd)?;
         let address_space = self
             .address_space
             .lock()
             .clone_full_copy()
             .map_err(map_fork_paging_error)?;
-        let fds = match Self::duplicate_fd_entries(&self.fds) {
-            Ok(fds) => fds,
-            Err(err) => {
-                address_space.destroy();
-                return Err(err);
-            }
+        let Some(files) = self.files.try_clone() else {
+            address_space.destroy();
+            return Err(ForkError::OutOfMemory);
         };
         let socket_handles = match Self::duplicate_socket_handles(&self.socket_handles) {
             Ok(socket_handles) => socket_handles,
             Err(err) => {
-                Self::close_fd_entries(&fds);
-                address_space.destroy();
-                return Err(err);
-            }
-        };
-        let shared_mappings = match Self::duplicate_shared_mappings(&self.shared_mappings) {
-            Ok(shared_mappings) => shared_mappings,
-            Err(err) => {
-                Self::close_socket_handle_list(&socket_handles);
-                Self::close_fd_entries(&fds);
                 address_space.destroy();
                 return Err(err);
             }
@@ -2165,10 +1786,10 @@ impl Process {
             pid: self.pid,
             parent: self.parent,
             name,
-            cwd,
+            cwd: self.cwd.clone(),
             pgrp: self.pgrp,
             sid: self.sid,
-            controlling_tty: self.controlling_tty,
+            terminal: self.terminal,
             pending_signals: self.pending_signals,
             pending_signal_status: None,
             signal_mask: self.signal_mask,
@@ -2181,11 +1802,10 @@ impl Process {
             umask: self.umask,
             rlimit_nofile_cur: self.rlimit_nofile_cur,
             rlimit_nofile_max: self.rlimit_nofile_max,
-            fds,
+            files,
             socket_handles,
-            shared_mappings,
+            shared_mappings: self.shared_mappings.clone(),
             timed_wait: None,
-            next_fd: self.next_fd,
             entry: self.entry,
             stack_top: self.stack_top,
             argc: self.argc,
@@ -2206,17 +1826,16 @@ impl Process {
 
     fn clone_thread_snapshot(&self) -> Result<Self, ForkError> {
         let name = Self::clone_string(&self.name)?;
-        let cwd = Self::clone_string(&self.cwd)?;
-        let fds = Self::copy_fd_entries(&self.fds)?;
+        let files = self.files.try_clone().ok_or(ForkError::OutOfMemory)?;
         let socket_handles = Self::copy_socket_handles(&self.socket_handles)?;
         Ok(Self {
             pid: self.pid,
             parent: Some(self.pid),
             name,
-            cwd,
+            cwd: self.cwd.clone(),
             pgrp: self.pgrp,
             sid: self.sid,
-            controlling_tty: self.controlling_tty,
+            terminal: self.terminal,
             pending_signals: 0,
             pending_signal_status: None,
             signal_mask: self.signal_mask,
@@ -2229,11 +1848,10 @@ impl Process {
             umask: self.umask,
             rlimit_nofile_cur: self.rlimit_nofile_cur,
             rlimit_nofile_max: self.rlimit_nofile_max,
-            fds,
+            files,
             socket_handles,
             shared_mappings: Vec::new(),
             timed_wait: None,
-            next_fd: self.next_fd,
             entry: self.entry,
             stack_top: self.stack_top,
             argc: self.argc,
@@ -2252,15 +1870,6 @@ impl Process {
         })
     }
 
-    fn copy_fd_entries(entries: &[FdEntry]) -> Result<Vec<FdEntry>, ForkError> {
-        let mut copied = Vec::new();
-        copied
-            .try_reserve_exact(entries.len())
-            .map_err(|_| ForkError::OutOfMemory)?;
-        copied.extend_from_slice(entries);
-        Ok(copied)
-    }
-
     fn copy_socket_handles(handles: &[usize]) -> Result<Vec<usize>, ForkError> {
         let mut copied = Vec::new();
         copied
@@ -2271,33 +1880,13 @@ impl Process {
     }
 
     fn acquire_thread_resources(&mut self) -> Result<(), ForkError> {
-        let fds = Self::duplicate_fd_entries(&self.fds)?;
-        let socket_handles = match Self::duplicate_socket_handles(&self.socket_handles) {
-            Ok(handles) => handles,
-            Err(err) => {
-                Self::close_fd_entries(&fds);
-                return Err(err);
-            }
-        };
-        self.fds = fds;
-        self.socket_handles = socket_handles;
+        self.socket_handles = Self::duplicate_socket_handles(&self.socket_handles)?;
         Ok(())
     }
 
     fn release_thread_resources(&mut self) {
-        Self::close_fd_entries(&self.fds);
         Self::close_socket_handle_list(&self.socket_handles);
-        self.fds.clear();
         self.socket_handles.clear();
-    }
-}
-
-fn map_fork_vfs_error(err: fs::vfs::VfsError) -> ForkError {
-    match err {
-        fs::vfs::VfsError::OutOfMemory | fs::vfs::VfsError::TooManyOpenFiles => {
-            ForkError::OutOfMemory
-        }
-        _ => ForkError::InvalidProcessState,
     }
 }
 
@@ -2382,33 +1971,12 @@ pub fn set_current_clear_child_tid(addr: usize) -> Option<Pid> {
     })
 }
 
-pub fn exec(pid: Pid, path: &str) -> bool {
-    exec_with_args(pid, path, &[path])
-}
-
-pub fn exec_with_args(pid: Pid, path: &str, args: &[&str]) -> bool {
-    with_table(|table| table.exec(pid, path, args))
-}
-
 pub struct ExecInfo {
     pub entry: u64,
     pub stack_top: usize,
     pub argc: usize,
     pub argv_ptr: usize,
     pub envp_ptr: usize,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FdTableError {
-    TooManyOpenFiles,
-    OutOfMemory,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FdInstallError {
-    Fault,
-    TooManyOpenFiles,
-    OutOfMemory,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2421,38 +1989,17 @@ pub enum SocketInstallError {
 pub enum SharedMappingError {
     InvalidRange,
     OutOfMemory,
-    Vfs(fs::vfs::VfsError),
+    Vfs(VfsError),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MmapError {
     Invalid,
     OutOfMemory,
-    Vfs(fs::vfs::VfsError),
+    Vfs(VfsError),
 }
 
 const MAX_SHEBANG_DEPTH: usize = 4;
-
-fn map_fd_table_vfs_error(err: FdTableError) -> fs::vfs::VfsError {
-    match err {
-        FdTableError::TooManyOpenFiles => fs::vfs::VfsError::TooManyOpenFiles,
-        FdTableError::OutOfMemory => fs::vfs::VfsError::OutOfMemory,
-    }
-}
-
-fn map_dup_target_error(err: FdTableError) -> fs::vfs::VfsError {
-    match err {
-        FdTableError::TooManyOpenFiles => fs::vfs::VfsError::BadFd,
-        FdTableError::OutOfMemory => fs::vfs::VfsError::OutOfMemory,
-    }
-}
-
-fn map_fd_install_error(err: FdTableError) -> FdInstallError {
-    match err {
-        FdTableError::TooManyOpenFiles => FdInstallError::TooManyOpenFiles,
-        FdTableError::OutOfMemory => FdInstallError::OutOfMemory,
-    }
-}
 
 fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
     while bytes
@@ -2482,7 +2029,7 @@ fn try_exec_string(value: &str) -> Result<String, ExecError> {
 fn parse_shebang(
     path: &str,
     data: &[u8],
-    args: &[&str],
+    args: &[String],
 ) -> Result<Option<(String, Vec<String>)>, ExecError> {
     if !data.starts_with(b"#!") {
         return Ok(None);
@@ -2521,16 +2068,9 @@ fn parse_shebang(
     } else {
         None
     };
-    let arg_count = 2usize
-        .checked_add(usize::from(optional.is_some()))
-        .and_then(|count| count.checked_add(args.len().saturating_sub(1)))
-        .ok_or(ExecError::TooManyArguments)?;
-    if arg_count > MAX_USER_ARGS {
-        return Err(ExecError::TooManyArguments);
-    }
     let mut script_args = Vec::new();
     script_args
-        .try_reserve_exact(arg_count)
+        .try_reserve_exact(args.len() + 2)
         .map_err(|_| ExecError::OutOfMemory)?;
     script_args.push(try_exec_string(interpreter)?);
     if let Some(optional) = optional {
@@ -2543,142 +2083,65 @@ fn parse_shebang(
     Ok(Some((try_exec_string(interpreter)?, script_args)))
 }
 
-fn exec_for_user_inner(
-    table: &mut ProcessTable,
+/// Replaces the program of a process. Its files stay open, except those that are
+/// marked to be closed.
+pub fn exec(
     pid: Pid,
-    path: &str,
-    args: &[&str],
-    env: &[&str],
-    depth: usize,
+    base: Option<&File>,
+    mut path: String,
+    mut args: Vec<String>,
+    env: &[String],
 ) -> Result<ExecInfo, ExecError> {
-    if depth > MAX_SHEBANG_DEPTH {
-        return Err(ExecError::InvalidImage);
-    }
-    let index = table
-        .processes
-        .iter()
-        .position(|p| p.pid == pid)
-        .ok_or(ExecError::NotFound)?;
-    let credentials = table.processes[index].credentials;
-    fs::check_search(path, true, credentials).map_err(|_| ExecError::PermissionDenied)?;
-    let metadata = fs::stat(path).map_err(|_| ExecError::NotFound)?;
-    let file = FileMetadata::new(metadata.owner, metadata.group, metadata.mode);
-    // Without any execute bit, not even root can run a file.
-    if !file.can_access(credentials, Access::Execute) || metadata.mode & 0o111 == 0 {
-        return Err(ExecError::PermissionDenied);
-    }
-    let data = fs::read_file(path).ok_or(ExecError::NotFound)?;
-
-    if let Some((interpreter, script_args)) = parse_shebang(path, &data, args)? {
-        let interpreter = if interpreter.starts_with('/') {
-            interpreter
-        } else {
-            resolve_process_path(&table.processes[index], &interpreter)
-                .map_err(|_| ExecError::NotFound)?
+    let mut credentials = with_table(|table| table.get(pid).map(|process| process.credentials))
+        .ok_or(ExecError::NoSuchProcess)?;
+    // Scripts name the program that runs them, which can be a script again.
+    let mut depth = 0;
+    let (file, data) = loop {
+        let at = At { base, path: &path };
+        let (file, data) = fs::load_program(at, credentials).map_err(ExecError::File)?;
+        let Some((interpreter, script_args)) = parse_shebang(&path, &data, &args)? else {
+            break (file, data);
         };
-        let mut script_arg_refs = Vec::new();
-        script_arg_refs
-            .try_reserve_exact(script_args.len())
-            .map_err(|_| ExecError::OutOfMemory)?;
-        for arg in &script_args {
-            script_arg_refs.push(arg.as_str());
+        depth += 1;
+        if depth > MAX_SHEBANG_DEPTH {
+            return Err(ExecError::InvalidImage);
         }
-        return exec_for_user_inner(table, pid, &interpreter, &script_arg_refs, env, depth + 1);
-    }
-
-    if data.get(0..4) != Some(b"\x7fELF") {
+        path = interpreter;
+        args = script_args;
+    };
+    if !data.starts_with(b"\x7fELF") {
         return Err(ExecError::InvalidImage);
     }
-
-    let prepared = table.processes[index].prepare_exec(&data, args, env)?;
-    let name = try_exec_string(path)?;
-    table.processes[index].commit_exec(name, prepared);
-    table.processes[index].close_on_exec_fds();
-    table.processes[index].close_on_exec_socket_handles();
-    // Preserve fds across exec except descriptors marked FD_CLOEXEC.
-    if metadata.mode & 0o4000 != 0 {
-        table.processes[index].credentials.euid = metadata.owner;
+    if file.mode.0 & security::SETUID != 0 {
+        credentials.euid = file.owner;
     }
-    if metadata.mode & 0o2000 != 0 {
-        table.processes[index].credentials.egid = metadata.group;
+    if file.mode.0 & security::SETGID != 0 {
+        credentials.egid = file.group;
     }
-    let credentials = &mut table.processes[index].credentials;
     credentials.suid = credentials.euid;
     credentials.sgid = credentials.egid;
-    table.processes[index].state = ProcessState::Running;
-    let p = &table.processes[index];
-    Ok(ExecInfo {
-        entry: p.entry,
-        stack_top: p.stack_top,
-        argc: p.argc,
-        argv_ptr: p.argv_ptr,
-        envp_ptr: p.envp_ptr,
-    })
-}
 
-/// Execve invoked from a running user process. Replaces the address space of
-/// `pid` with the program at `path`, preserves the existing file descriptors,
-/// and returns the entry/stack info so the syscall dispatcher can patch the
-/// outgoing iretq frame.
-pub fn exec_for_user(
-    pid: Pid,
-    path: &str,
-    args: &[&str],
-    env: &[&str],
-) -> Result<ExecInfo, ExecError> {
-    with_table(|table| exec_for_user_inner(table, pid, path, args, env, 0))
+    let (info, _closed) = with_table(|table| -> Result<_, ExecError> {
+        let process = table.get_mut(pid).ok_or(ExecError::NoSuchProcess)?;
+        let prepared = process.prepare_exec(&data, &args, env)?;
+        process.commit_exec(path, prepared);
+        process.close_on_exec_socket_handles();
+        process.credentials = credentials;
+        process.state = ProcessState::Running;
+        let info = ExecInfo {
+            entry: process.entry,
+            stack_top: process.stack_top,
+            argc: process.argc,
+            argv_ptr: process.argv_ptr,
+            envp_ptr: process.envp_ptr,
+        };
+        Ok((info, process.files.take_close_on_exec()))
+    })?;
+    Ok(info)
 }
 
 pub fn get_parent(pid: Pid) -> Option<Pid> {
     with_table(|table| table.get(pid).and_then(|p| p.parent))
-}
-
-pub fn install_pipe_fds_with_flags(
-    pipefd: usize,
-    read_vfs: usize,
-    write_vfs: usize,
-    status_flags: u32,
-    fd_flags: u32,
-) -> Result<(), FdInstallError> {
-    let Some(parent) = current_pid() else {
-        let _ = fs::close(read_vfs);
-        let _ = fs::close(write_vfs);
-        return Err(FdInstallError::Fault);
-    };
-    let (user_read, user_write) = with_table(|table| {
-        let Some(process) = table.get_mut(parent) else {
-            let _ = fs::close(read_vfs);
-            let _ = fs::close(write_vfs);
-            return Err(FdInstallError::Fault);
-        };
-        let user_read = match process.push_fd_with_all_flags(read_vfs, status_flags, fd_flags) {
-            Ok(fd) => fd,
-            Err(err) => {
-                let _ = fs::close(read_vfs);
-                let _ = fs::close(write_vfs);
-                return Err(map_fd_install_error(err));
-            }
-        };
-        let user_write = match process.push_fd_with_all_flags(write_vfs, status_flags, fd_flags) {
-            Ok(fd) => fd,
-            Err(err) => {
-                if let Some(vfs_fd) = process.remove_fd(user_read) {
-                    let _ = fs::close(vfs_fd);
-                }
-                let _ = fs::close(write_vfs);
-                return Err(map_fd_install_error(err));
-            }
-        };
-        Ok((user_read, user_write))
-    })?;
-    let Some(out) = write_user_buffer(pipefd, 8) else {
-        let _ = user_close(user_read);
-        let _ = user_close(user_write);
-        return Err(FdInstallError::Fault);
-    };
-    out[0..4].copy_from_slice(&(user_read as u32).to_le_bytes());
-    out[4..8].copy_from_slice(&(user_write as u32).to_le_bytes());
-    Ok(())
 }
 
 pub fn exit(pid: Pid, status: i32) {
@@ -2893,14 +2356,14 @@ pub fn setsid_current() -> Option<Pid> {
         }
         process.sid = process.pid;
         process.pgrp = process.pid;
-        process.controlling_tty = None;
+        process.terminal = None;
         Some(process.sid)
     })
 }
 
 pub fn detach_current_controlling_tty() -> bool {
     with_current(|process| {
-        process.controlling_tty = None;
+        process.terminal = None;
         true
     })
     .unwrap_or(false)
@@ -2908,7 +2371,7 @@ pub fn detach_current_controlling_tty() -> bool {
 
 pub fn set_current_controlling_pty(pty: usize) -> bool {
     with_current(|process| {
-        process.controlling_tty = Some(ControllingTty::Pty(pty));
+        process.terminal = Some(Terminal::Pty(pty));
         true
     })
     .unwrap_or(false)
@@ -3137,265 +2600,6 @@ pub fn write_user_buffer(addr: usize, len: usize) -> Option<&'static mut [u8]> {
     })?
 }
 
-fn normalize_process_path(path: &str) -> Result<String, fs::vfs::VfsError> {
-    if !path.starts_with('/') {
-        return Err(fs::vfs::VfsError::NotFound);
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                let _ = parts.pop();
-            }
-            _ => {
-                parts
-                    .try_reserve_exact(1)
-                    .map_err(|_| fs::vfs::VfsError::OutOfMemory)?;
-                parts.push(part);
-            }
-        }
-    }
-
-    if parts.is_empty() {
-        return try_string_from("/");
-    }
-
-    let mut len = 0usize;
-    for part in &parts {
-        len = len
-            .checked_add(1)
-            .and_then(|len| len.checked_add(part.len()))
-            .ok_or(fs::vfs::VfsError::OutOfMemory)?;
-    }
-    let mut normalized = String::new();
-    normalized
-        .try_reserve_exact(len)
-        .map_err(|_| fs::vfs::VfsError::OutOfMemory)?;
-    for part in parts {
-        normalized.push('/');
-        normalized.push_str(part);
-    }
-    Ok(normalized)
-}
-
-/// Makes a path absolute, and checks that the user may pass through its
-/// directories. Whoever follows a symbolic link at its end checks the rest.
-fn resolve_process_path(process: &Process, path: &str) -> Result<String, fs::vfs::VfsError> {
-    let path = absolute_path(process, path)?;
-    fs::check_search(&path, false, process.credentials)?;
-    Ok(path)
-}
-
-fn absolute_path(process: &Process, path: &str) -> Result<String, fs::vfs::VfsError> {
-    if path.is_empty() {
-        return Err(fs::vfs::VfsError::NotFound);
-    }
-    if path.starts_with('/') {
-        return normalize_process_path(path);
-    }
-    let cwd = if process.cwd.is_empty() {
-        "/"
-    } else {
-        process.cwd.as_str()
-    };
-    let needs_slash = !cwd.ends_with('/');
-    let len = cwd
-        .len()
-        .checked_add(if needs_slash { 1 } else { 0 })
-        .and_then(|len| len.checked_add(path.len()))
-        .ok_or(fs::vfs::VfsError::OutOfMemory)?;
-    let mut combined = String::new();
-    combined
-        .try_reserve_exact(len)
-        .map_err(|_| fs::vfs::VfsError::OutOfMemory)?;
-    combined.push_str(cwd);
-    if needs_slash {
-        combined.push('/');
-    }
-    combined.push_str(path);
-    normalize_process_path(&combined)
-}
-
-fn resolve_open_path(process: &Process, path: &str) -> Result<String, fs::vfs::VfsError> {
-    let path = resolve_process_path(process, path)?;
-    if path != "/dev/tty" {
-        return Ok(path);
-    }
-    match process.controlling_tty {
-        Some(ControllingTty::Console) => Ok(path),
-        Some(ControllingTty::Pty(pty)) => try_pts_path(pty),
-        None => Err(fs::vfs::VfsError::NotFound),
-    }
-}
-
-fn try_string_from(value: &str) -> Result<String, fs::vfs::VfsError> {
-    let mut out = String::new();
-    out.try_reserve_exact(value.len())
-        .map_err(|_| fs::vfs::VfsError::OutOfMemory)?;
-    out.push_str(value);
-    Ok(out)
-}
-
-fn decimal_len(mut value: usize) -> usize {
-    let mut len = 1;
-    while value >= 10 {
-        value /= 10;
-        len += 1;
-    }
-    len
-}
-
-fn push_usize_decimal(out: &mut String, mut value: usize) {
-    let mut digits = [0u8; 39];
-    let mut index = digits.len();
-    loop {
-        index -= 1;
-        digits[index] = b'0' + (value % 10) as u8;
-        value /= 10;
-        if value == 0 {
-            break;
-        }
-    }
-    for digit in &digits[index..] {
-        out.push(*digit as char);
-    }
-}
-
-fn try_pts_path(pty: usize) -> Result<String, fs::vfs::VfsError> {
-    const PREFIX: &str = "/dev/pts/";
-
-    let len = PREFIX
-        .len()
-        .checked_add(decimal_len(pty))
-        .ok_or(fs::vfs::VfsError::OutOfMemory)?;
-    let mut out = String::new();
-    out.try_reserve_exact(len)
-        .map_err(|_| fs::vfs::VfsError::OutOfMemory)?;
-    out.push_str(PREFIX);
-    push_usize_decimal(&mut out, pty);
-    Ok(out)
-}
-
-pub fn resolve_current_path(path: &str) -> Result<String, fs::vfs::VfsError> {
-    with_current_read(|p| resolve_process_path(p, path)).unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-/// Like `resolve_current_path`, for uses that follow a symbolic link at the end.
-pub fn resolve_followed_path(path: &str) -> Result<String, fs::vfs::VfsError> {
-    with_current_read(|p| {
-        let path = resolve_process_path(p, path)?;
-        fs::check_search(&path, true, p.credentials)?;
-        Ok(path)
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_open(path: &str) -> Result<usize, fs::vfs::VfsError> {
-    with_current(|p| {
-        let path = resolve_open_path(p, path)?;
-        let vfs_fd = fs::open_read_as(&path, p.credentials)?;
-        match p.push_fd(vfs_fd) {
-            Ok(fd) => Ok(fd),
-            Err(err) => {
-                let _ = fs::close(vfs_fd);
-                Err(map_fd_table_vfs_error(err))
-            }
-        }
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-/// Emptying a device or a terminal has no effect, and is not an error.
-fn is_regular_file(vfs_fd: usize) -> bool {
-    fs::fstat(vfs_fd).is_ok_and(|file| file.kind == fs::vfs::StatKind::File)
-}
-
-pub fn user_open_options(
-    path: &str,
-    read: bool,
-    write: bool,
-    create: bool,
-    exclusive: bool,
-    truncate: bool,
-    append: bool,
-    status_flags: u32,
-    create_mode: u16,
-) -> Result<usize, fs::vfs::VfsError> {
-    with_current(|p| {
-        let path = resolve_open_path(p, path)?;
-        let create_mode = create_mode & !p.umask & 0o7777;
-        let vfs_fd = if create {
-            match fs::open_with_rights_as(&path, p.credentials, read, write) {
-                Ok(fd) if exclusive => {
-                    let _ = fs::close(fd);
-                    return Err(fs::vfs::VfsError::AlreadyExists);
-                }
-                Ok(fd) if !truncate || !is_regular_file(fd) => fd,
-                Ok(fd) => {
-                    let _ = fs::close(fd);
-                    fs::create_file_with_mode_as(&path, p.credentials, create_mode)?
-                }
-                Err(fs::vfs::VfsError::NotFound) => {
-                    fs::create_file_with_mode_as(&path, p.credentials, create_mode)?
-                }
-                Err(err) => return Err(err),
-            }
-        } else if truncate {
-            let fd = fs::open_with_rights_as(&path, p.credentials, read, write)?;
-            if is_regular_file(fd) {
-                let _ = fs::close(fd);
-                fs::create_file_as(&path, p.credentials)?
-            } else {
-                fd
-            }
-        } else {
-            fs::open_with_rights_as(&path, p.credentials, read, write)?
-        };
-        fs::limit_rights(vfs_fd, read, write);
-        if append {
-            let _ = fs::lseek(vfs_fd, 0, 2);
-        }
-        match p.push_fd_with_flags(vfs_fd, status_flags) {
-            Ok(fd) => Ok(fd),
-            Err(err) => {
-                let _ = fs::close(vfs_fd);
-                Err(map_fd_table_vfs_error(err))
-            }
-        }
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_create(path: &str) -> Result<usize, fs::vfs::VfsError> {
-    with_current(|p| {
-        let path = resolve_process_path(p, path)?;
-        let mode = 0o644 & !p.umask;
-        let vfs_fd = fs::create_file_with_mode_as(&path, p.credentials, mode)?;
-        match p.push_fd(vfs_fd) {
-            Ok(fd) => Ok(fd),
-            Err(err) => {
-                let _ = fs::close(vfs_fd);
-                Err(map_fd_table_vfs_error(err))
-            }
-        }
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_vfs_fd(user_fd: usize) -> Option<usize> {
-    with_current_read(|p| p.lookup_fd(user_fd)).flatten()
-}
-
-pub fn user_close(user_fd: usize) -> Result<(), fs::vfs::VfsError> {
-    let vfs_fd = with_current(|p| p.remove_fd(user_fd))
-        .flatten()
-        .ok_or(fs::vfs::VfsError::BadFd)?;
-    let result = fs::close(vfs_fd);
-    wake_io_waiters();
-    result
-}
-
 pub fn install_socket_handle(handle: usize) -> Result<(), SocketInstallError> {
     with_current(|p| p.add_socket_handle(handle)).unwrap_or(Err(SocketInstallError::OutOfMemory))
 }
@@ -3443,237 +2647,6 @@ pub fn has_timed_wait(key: u64) -> bool {
 
 pub fn take_timed_wait_wake(key: u64) -> bool {
     with_current(|p| p.take_timed_wait_wake(key)).unwrap_or(false)
-}
-
-pub fn user_dup(user_fd: usize) -> Result<usize, fs::vfs::VfsError> {
-    with_current(|p| {
-        let status_flags = p.status_flags(user_fd).ok_or(fs::vfs::VfsError::BadFd)?;
-        let vfs_fd = p.lookup_fd(user_fd).ok_or(fs::vfs::VfsError::BadFd)?;
-        let dup = fs::duplicate_fd(vfs_fd)?;
-        match p.push_fd_with_flags(dup, status_flags) {
-            Ok(fd) => Ok(fd),
-            Err(err) => {
-                let _ = fs::close(dup);
-                Err(map_fd_table_vfs_error(err))
-            }
-        }
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_dup2(user_fd: usize, target_fd: usize) -> Result<usize, fs::vfs::VfsError> {
-    with_current(|p| {
-        if user_fd == target_fd {
-            if p.lookup_fd(user_fd).is_some() {
-                return Ok(target_fd);
-            }
-            return Err(fs::vfs::VfsError::BadFd);
-        }
-        let status_flags = p.status_flags(user_fd).ok_or(fs::vfs::VfsError::BadFd)?;
-        let vfs_fd = p.lookup_fd(user_fd).ok_or(fs::vfs::VfsError::BadFd)?;
-        let dup = fs::duplicate_fd(vfs_fd)?;
-        let old = match p.replace_fd_with_flags(target_fd, dup, status_flags, 0) {
-            Ok(old) => old,
-            Err(err) => {
-                let _ = fs::close(dup);
-                return Err(map_dup_target_error(err));
-            }
-        };
-        if let Some(old) = old {
-            fs::close(old)?;
-        }
-        Ok(target_fd)
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_dup3(
-    user_fd: usize,
-    target_fd: usize,
-    fd_flags: u32,
-) -> Result<usize, fs::vfs::VfsError> {
-    with_current(|p| {
-        if user_fd == target_fd {
-            return Err(fs::vfs::VfsError::BadFd);
-        }
-        let status_flags = p.status_flags(user_fd).ok_or(fs::vfs::VfsError::BadFd)?;
-        let vfs_fd = p.lookup_fd(user_fd).ok_or(fs::vfs::VfsError::BadFd)?;
-        let dup = fs::duplicate_fd(vfs_fd)?;
-        let old = match p.replace_fd_with_flags(target_fd, dup, status_flags, fd_flags) {
-            Ok(old) => old,
-            Err(err) => {
-                let _ = fs::close(dup);
-                return Err(map_dup_target_error(err));
-            }
-        };
-        if let Some(old) = old {
-            fs::close(old)?;
-        }
-        Ok(target_fd)
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_fd_status_flags(user_fd: usize) -> Result<u32, fs::vfs::VfsError> {
-    with_current_read(|p| p.status_flags(user_fd).ok_or(fs::vfs::VfsError::BadFd))
-        .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_set_fd_status_flags(user_fd: usize, flags: u32) -> Result<(), fs::vfs::VfsError> {
-    with_current(|p| {
-        if p.set_status_flags(user_fd, flags) {
-            Ok(())
-        } else {
-            Err(fs::vfs::VfsError::BadFd)
-        }
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_fd_flags(user_fd: usize) -> Result<u32, fs::vfs::VfsError> {
-    with_current_read(|p| p.fd_flags(user_fd).ok_or(fs::vfs::VfsError::BadFd))
-        .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_set_fd_flags(user_fd: usize, flags: u32) -> Result<(), fs::vfs::VfsError> {
-    with_current(|p| {
-        if p.set_fd_flags(user_fd, flags) {
-            Ok(())
-        } else {
-            Err(fs::vfs::VfsError::BadFd)
-        }
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_mkdir(path: &str) -> Result<(), fs::vfs::VfsError> {
-    user_mkdir_mode(path, 0o755)
-}
-
-pub fn user_mkdir_mode(path: &str, mode: u16) -> Result<(), fs::vfs::VfsError> {
-    with_current(|p| {
-        let path = resolve_process_path(p, path)?;
-        let mode = mode & !p.umask & 0o7777;
-        fs::mkdir_with_mode_as(&path, p.credentials, mode)
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_rmdir(path: &str) -> Result<(), fs::vfs::VfsError> {
-    with_current(|p| {
-        let path = resolve_process_path(p, path)?;
-        fs::rmdir_as(&path, p.credentials)
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_unlink(path: &str) -> Result<(), fs::vfs::VfsError> {
-    with_current(|p| {
-        let path = resolve_process_path(p, path)?;
-        fs::unlink_as(&path, p.credentials)
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_rename(old_path: &str, new_path: &str) -> Result<(), fs::vfs::VfsError> {
-    with_current(|p| {
-        let old_path = resolve_process_path(p, old_path)?;
-        let new_path = resolve_process_path(p, new_path)?;
-        fs::rename_as(&old_path, &new_path, p.credentials)
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_symlink(target: &str, link_path: &str) -> Result<(), fs::vfs::VfsError> {
-    with_current(|p| {
-        let link_path = resolve_process_path(p, link_path)?;
-        fs::symlink_as(target, &link_path, p.credentials)
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_link(old_path: &str, new_path: &str) -> Result<(), fs::vfs::VfsError> {
-    with_current(|p| {
-        let old_path = resolve_process_path(p, old_path)?;
-        let new_path = resolve_process_path(p, new_path)?;
-        fs::check_search(&old_path, true, p.credentials)?;
-        fs::link_as(&old_path, &new_path, p.credentials)
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_chown(path: &str, uid: u32, gid: u32) -> Result<(), fs::vfs::VfsError> {
-    with_current(|p| {
-        let path = resolve_process_path(p, path)?;
-        fs::check_search(&path, true, p.credentials)?;
-        fs::chown_as(&path, uid, gid, p.credentials)
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_chmod(path: &str, mode: u16) -> Result<(), fs::vfs::VfsError> {
-    with_current(|p| {
-        let path = resolve_process_path(p, path)?;
-        fs::check_search(&path, true, p.credentials)?;
-        fs::chmod_as(&path, mode, p.credentials)
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_fchmod(user_fd: usize, mode: u16) -> Result<(), fs::vfs::VfsError> {
-    with_current(|p| {
-        let vfs_fd = p.lookup_fd(user_fd).ok_or(fs::vfs::VfsError::BadFd)?;
-        fs::chmod_fd(vfs_fd, mode, p.credentials)
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_fchown(user_fd: usize, uid: u32, gid: u32) -> Result<(), fs::vfs::VfsError> {
-    with_current(|p| {
-        let vfs_fd = p.lookup_fd(user_fd).ok_or(fs::vfs::VfsError::BadFd)?;
-        fs::chown_fd(vfs_fd, uid, gid, p.credentials)
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_set_mtime(path: &str, mtime: u64) -> Result<(), fs::vfs::VfsError> {
-    with_current(|p| {
-        let path = resolve_process_path(p, path)?;
-        fs::check_search(&path, true, p.credentials)?;
-        fs::set_mtime_as(&path, mtime, p.credentials)
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_access(
-    path: &str,
-    read: bool,
-    write: bool,
-    execute: bool,
-    effective: bool,
-) -> Result<(), fs::vfs::VfsError> {
-    with_current_read(|p| {
-        // Setuid programs ask what the user who started them may do.
-        let user = if effective {
-            p.credentials
-        } else {
-            p.credentials.real()
-        };
-        let path = absolute_path(p, path)?;
-        fs::check_search(&path, true, user)?;
-        fs::stat(&path)?;
-        if read && !fs::can_access(&path, user, Access::Read)? {
-            return Err(fs::vfs::VfsError::PermissionDenied);
-        }
-        if write && !fs::can_access(&path, user, Access::Write)? {
-            return Err(fs::vfs::VfsError::PermissionDenied);
-        }
-        if execute && !fs::can_access(&path, user, Access::Execute)? {
-            return Err(fs::vfs::VfsError::PermissionDenied);
-        }
-        Ok(())
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
 }
 
 pub fn handle_page_fault(fault_addr: usize, error_code: u64) -> bool {
@@ -3887,12 +2860,12 @@ pub fn kill_current(status: i32) {
 pub fn stats() -> ProcessStats {
     with_table(|table| ProcessStats {
         process_count: table.processes.len(),
-        fd_count: table.processes.iter().map(|p| p.fds.len()).sum(),
-        cwd_count: table.processes.iter().filter(|p| !p.cwd.is_empty()).count(),
+        fd_count: table.processes.iter().map(|p| p.files.len()).sum(),
+        cwd_count: table.processes.iter().filter(|p| p.cwd.is_some()).count(),
         fd_path_checksum: table
             .processes
             .iter()
-            .map(|p| p.fds.len() + p.pid as usize)
+            .map(|p| p.files.len() + p.pid as usize)
             .sum(),
     })
 }
@@ -4022,11 +2995,10 @@ fn self_test() {
     }
 
     let parent = 1;
-    if fs::read_file("/bin/echo").is_some() {
+    if fs::stat("/bin/echo".into(), true, Credentials::root()).is_ok() {
         let child = fork(parent).expect("fork self-test failed");
-        if !exec(child, "/bin/echo") {
-            panic!("exec self-test failed");
-        }
+        let path = String::from("/bin/echo");
+        exec(child, None, path.clone(), Vec::from([path]), &[]).expect("exec self-test failed");
         clear_current();
         exit(child, 0);
         if wait(parent, child) != Some(0) {
@@ -4129,48 +3101,6 @@ pub struct ProcessStats {
     pub fd_count: usize,
     pub cwd_count: usize,
     pub fd_path_checksum: usize,
-}
-
-// Re-export for userspace integration
-pub fn prepare_user_run(
-    pid: Pid,
-    path: &str,
-    args: &[&str],
-    stdin_vfs_fd: Option<usize>,
-    stdout_vfs_fd: Option<usize>,
-    credentials: Credentials,
-) -> Option<(u64, usize, usize, usize)> {
-    with_table(|table| {
-        if !table.exec(pid, path, args) {
-            return None;
-        }
-        let process = table.get_mut(pid)?;
-        process.credentials = credentials;
-        if let Some(fd) = stdin_vfs_fd {
-            process.set_fd(0, fd);
-        }
-        if let Some(fd) = stdout_vfs_fd {
-            process.set_fd(1, fd);
-            process.set_fd(2, fd);
-        }
-        Some((
-            process.entry,
-            process.stack_top,
-            process.argc,
-            process.argv_ptr,
-        ))
-    })
-}
-
-pub fn finish_user_run(pid: Pid) -> (i32, usize) {
-    let unmapped = with_table(|table| {
-        table
-            .get(pid)
-            .map(|p| p.address_space.lock().mapping_count())
-            .unwrap_or(0)
-    });
-    clear_current();
-    (0, unmapped)
 }
 
 pub fn current_uid() -> u32 {
@@ -4356,27 +3286,6 @@ pub fn set_current_nofile_limit(cur: u64, max: u64) -> Result<(), ()> {
     .unwrap_or(Err(()))
 }
 
-pub fn user_cwd() -> Result<String, fs::vfs::VfsError> {
-    with_current_read(|p| try_string_from(&p.cwd)).unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
-pub fn user_chdir(path: &str) -> Result<(), fs::vfs::VfsError> {
-    with_current(|p| {
-        let resolved = resolve_process_path(p, path)?;
-        fs::check_search(&resolved, true, p.credentials)?;
-        if fs::stat(&resolved)?.kind != fs::vfs::StatKind::Directory {
-            return Err(fs::vfs::VfsError::NotFile);
-        }
-        // Entering a directory needs the execute bit, listing it the read bit.
-        if !fs::can_access(&resolved, p.credentials, Access::Execute)? {
-            return Err(fs::vfs::VfsError::PermissionDenied);
-        }
-        p.cwd = resolved;
-        Ok(())
-    })
-    .unwrap_or(Err(fs::vfs::VfsError::BadFd))
-}
-
 pub fn current_heap_break() -> usize {
     with_current_read(|p| p.address_space.lock().heap_break).unwrap_or(0)
 }
@@ -4492,15 +3401,6 @@ pub fn has_wait_child(parent: Pid, selector: WaitSelector) -> bool {
     })
 }
 
-pub fn has_child(parent: Pid, child: Pid) -> bool {
-    let selector = if child == 0 {
-        WaitSelector::Any
-    } else {
-        WaitSelector::Pid(child)
-    };
-    has_wait_child(parent, selector)
-}
-
 pub fn brk(new_break: usize) -> Result<usize, MmapError> {
     with_current(|p| {
         let mut address_space = p.address_space.lock();
@@ -4562,14 +3462,14 @@ pub fn mmap_fixed(addr: usize, len: usize, protection: UserProtection) -> Result
     with_current(|p| {
         p.flush_shared_mappings_range(addr, len)
             .map_err(MmapError::Vfs)?;
-        let discard = p
-            .prepare_shared_mappings_discard(addr, len)
+        let kept = p
+            .shared_mappings_outside(addr, len)
             .map_err(map_shared_mapping_mmap_error)?;
-        if let Err(err) = p.address_space.lock().map_fixed(addr, len, protection) {
-            discard.close_fragments();
-            return Err(map_paging_mmap_error(err));
-        }
-        p.commit_shared_mappings_discard(discard);
+        p.address_space
+            .lock()
+            .map_fixed(addr, len, protection)
+            .map_err(map_paging_mmap_error)?;
+        p.shared_mappings = kept;
         Ok(addr)
     })
     .ok_or(MmapError::Invalid)?
@@ -4579,14 +3479,14 @@ pub fn munmap(addr: usize, len: usize) -> Result<(), MmapError> {
     with_current(|p| {
         p.flush_shared_mappings_range(addr, len)
             .map_err(MmapError::Vfs)?;
-        let discard = p
-            .prepare_shared_mappings_discard(addr, len)
+        let kept = p
+            .shared_mappings_outside(addr, len)
             .map_err(map_shared_mapping_mmap_error)?;
-        if let Err(err) = p.address_space.lock().unmap_user_range(addr, len) {
-            discard.close_fragments();
-            return Err(map_paging_mmap_error(err));
-        }
-        p.commit_shared_mappings_discard(discard);
+        p.address_space
+            .lock()
+            .unmap_user_range(addr, len)
+            .map_err(map_paging_mmap_error)?;
+        p.shared_mappings = kept;
         Ok(())
     })
     .ok_or(MmapError::Invalid)?
@@ -4595,12 +3495,12 @@ pub fn munmap(addr: usize, len: usize) -> Result<(), MmapError> {
 pub fn register_shared_mapping(
     addr: usize,
     len: usize,
-    vfs_fd: usize,
+    file: File,
     file_offset: usize,
     writable: bool,
 ) -> Result<(), SharedMappingError> {
-    with_current(|p| p.register_shared_mapping(addr, len, vfs_fd, file_offset, writable))
-        .ok_or(SharedMappingError::Vfs(fs::vfs::VfsError::BadFd))?
+    with_current(|p| p.register_shared_mapping(addr, len, file, file_offset, writable))
+        .ok_or(SharedMappingError::Vfs(VfsError::BadFd))?
 }
 
 pub fn msync(addr: usize, len: usize) -> Result<(), MmapError> {
@@ -4633,6 +3533,14 @@ pub fn get_process_info(pid: Pid) -> Option<(String, ProcessState, Option<Pid>, 
     with_table(|table| {
         let p = table.get(pid)?;
         Some((p.name.clone(), p.state, p.parent, p.exit_status))
+    })
+}
+
+/// User and group with whose rights a process runs.
+pub fn owner(pid: Pid) -> Option<(u32, u32)> {
+    with_table(|table| {
+        let credentials = table.get(pid)?.credentials;
+        Some((credentials.euid, credentials.egid))
     })
 }
 

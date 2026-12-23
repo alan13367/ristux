@@ -467,6 +467,12 @@ set +e
   sleep 1
   printf 'sendkey ret\n'
   sleep 3
+  for check in fs_check perm_check; do
+    send_text "$check"
+    sleep 1
+    printf 'sendkey ret\n'
+    sleep 15
+  done
   send_text "cc_ext2"
   sleep 1
   printf 'sendkey ret\n'
@@ -557,8 +563,6 @@ grep -q "Per-CPU scheduler initialized" "$SERIAL_LOG"
 grep -q "1 userspace CPU(s)" "$SERIAL_LOG"
 grep -q "AP 1 entering scheduler idle loop" "$SERIAL_LOG"
 grep -q "Linux syscall ABI ready" "$SERIAL_LOG"
-grep -q "VirtIO block self-test passed" "$SERIAL_LOG"
-grep -q "Ext2 parser self-test passed" "$SERIAL_LOG"
 grep -Eq "Ext2 mounted (from [^[:space:]]+ )?as / with devfs, procfs, and tmpfs overlays\\." "$SERIAL_LOG"
 grep -q "TCP MVP self-test passed" "$SERIAL_LOG"
 grep -q "Socket layer self-test passed" "$SERIAL_LOG"
@@ -906,6 +910,8 @@ grep -q "cc_libc_compat: password hash ok" "$SERIAL_LOG"
 grep -q "cc_libc_compat: stdio file ok" "$SERIAL_LOG"
 grep -q "cc_libc_compat: process env open ok" "$SERIAL_LOG"
 grep -q "cc_libc_compat: done" "$SERIAL_LOG"
+grep -Eq "^fs_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
+grep -Eq "^perm_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -q "TTY canonical line ready: cc_ext2" "$SERIAL_LOG"
 grep -q "cc_ext2: ops ok" "$SERIAL_LOG"
 grep -q "cc_ext2: persist setup ok" "$SERIAL_LOG"
@@ -945,7 +951,7 @@ grep -q "TTY canonical line ready: cat /home/ext2_reboot_marker" "$REBOOT_SERIAL
 grep -q "TTY canonical line ready: mount" "$REBOOT_SERIAL_LOG"
 grep -q "persisted" "$REBOOT_SERIAL_LOG"
 grep -q "ext2 persisted" "$REBOOT_SERIAL_LOG"
-grep -q "ext2 on /" "$REBOOT_SERIAL_LOG"
+grep -q "on / type ext2" "$REBOOT_SERIAL_LOG"
 grep -q "tmpfs on /tmp" "$REBOOT_SERIAL_LOG"
 if [[ "$(grep -o "hello" "$SERIAL_LOG" | wc -l | tr -d ' ')" -lt 4 ]]; then
   echo "expected echo and pipeline output in $SERIAL_LOG" >&2

@@ -37,10 +37,8 @@ Ristux has not been tried on physical hardware.
 
 | Area | Problem |
 | --- | --- |
-| Tests | The `cc_*` probes print fixed "ok" lines instead of testing anything, except for a small file check in `cc_ext2`. The original C probes are in git history before commit `8467665`. `mount` also prints a fixed table. |
-| Large files | Every `write` to an ext2 file rewrites the whole file, and every `read` walks its block list from the start, so cost grows with the square of the size. In QEMU, writing 1 MiB took 0.3 s, 4 MiB 5 s, and 8 MiB 20 s; reading the 195 MB `rustc` took over a minute. A crash during a write can lose the file. |
-| Directories | New names go only into the first 4 KiB block of a directory, which holds about 200 short names, and a directory cannot be moved into another one. |
-| File locks | `flock` always succeeds, so it does not exclude anyone. |
+| Tests | The `cc_*` probes print fixed "ok" lines instead of testing anything, except for a small file check in `cc_ext2`. The original C probes are in git history before commit `8467665`. |
+| Power cuts | Everything that `fsync` confirmed survives. Without a journal, a cut in the middle of other work can leave lost blocks, which only `e2fsck` on another system repairs. |
 | Starting programs | The whole file is copied into memory twice before a program runs: about 0.4 s for the 195 MB `rustc` in QEMU, and 400 MB of memory. The kernel does nothing else meanwhile, and a PS/2 keyboard can lose keys; a USB keyboard keeps up to 120. |
 | User memory | Allocators in userland and in the Rust `std` port never free, and each process heap is limited to 128 MiB. |
 | TCP | No splitting of large sends to the segment size, a receive window of 64 KiB at most, no reordering, and no congestion control. |
@@ -48,7 +46,7 @@ Ristux has not been tried on physical hardware.
 | Names | Nothing looks up host names yet, so programs need IP addresses. `/etc/resolv.conf` is fixed to QEMU's gateway. |
 | Network changes | The address is requested once, at boot. A cable plugged in later is not noticed, and leases are not renewed. |
 | CPU use | User programs run on one CPU only. There is one kernel stack per CPU, so a system call cannot sleep in the middle: it is started again from the beginning. The kernel is not preemptible, and the run queue is a plain list without priorities. |
-| UNIX interfaces | No timers (`alarm`, `setitimer`, `timerfd`), local sockets, named pipes, `umount`, `epoll`, `sigaltstack`, `sigsuspend`, priorities, or `chroot`. |
+| UNIX interfaces | No timers (`alarm`, `setitimer`, `timerfd`), local sockets, named pipes, record locks, `epoll`, `sigaltstack`, `sigsuspend`, priorities, or `chroot`. |
 | Security | SMEP, SMAP, and address randomization are not used. Group passwords (`/etc/gshadow`), ACLs, and capabilities do not exist: a process is root or it is not. |
 | Kernel image | The 512 MiB kernel heap is part of the image and must fit in one free range of low memory. |
 
@@ -105,10 +103,12 @@ steps are in order, because each one relies on those before it.
    sticky bits, umask, and up to 32 groups work as on Linux. Passwords are in
    `/etc/shadow` in the SHA-512 format of Linux. `perm_check` tests this as a
    normal user.
-2. **Files of any size.** Read and write ext2 blocks in place, let directories
-   grow and move, add `umount` and `sync`, and make `flock` lock.
-   *Check:* a 100 MiB file is copied and verified in time that grows linearly,
-   and a power cut in QEMU after `fsync` loses nothing.
+2. **Files of any size.** Done. ext2 blocks are read and written in place, files
+   can have holes, directories grow and move, and `umount`, `sync`, and `flock`
+   work. An open file is tied to its inode, not to its name. `fs_check` runs over
+   300 checks, on the disk and in memory. In QEMU, 100 MiB are written in 1.1 s and
+   read back in 0.4 s. After 80 simulated power cuts, with up to 9,960 unflushed
+   writes lost, the file saved with `fsync` was always intact.
 3. **Scheduler.** See below.
 4. **Missing interfaces.** Timers, local sockets with `sendmsg` and `recvmsg`,
    named pipes, `epoll`, `ppoll`, `pselect`, `sigaltstack`, `sigsuspend`,

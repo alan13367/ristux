@@ -175,15 +175,29 @@ fn replace_file(path: &[u8], data: &[u8], group: u32, mode: u32) -> bool {
         && chown(&new, 0, group)
         && write_file(&new, data, 0o600)
         && chmod(&new, mode)
+        && save(&new)
         && sys::rename(cstr(&new).as_ptr(), cstr(path).as_ptr()) >= 0
+}
+
+/// Waits until a file is on the disk, so that a power cut leaves the old or the
+/// new version, and never an empty one.
+fn save(path: &[u8]) -> bool {
+    let fd = sys::open(cstr(path).as_ptr(), 0, 0) as i32;
+    let saved = sys::fsync(fd) >= 0;
+    let _ = sys::close(fd);
+    saved
 }
 
 /// Writes `/etc/passwd`, `/etc/group` or `/etc/shadow`.
 pub fn write_account_file(path: &[u8], data: &[u8]) -> bool {
-    if path != SHADOW {
+    // Without the first slash, this is about the system in the current directory,
+    // which is being installed.
+    let is_relative = !path.starts_with(b"/");
+    let here = |path: &'static [u8]| if is_relative { &path[1..] } else { path };
+    if path != here(SHADOW) {
         return replace_file(path, data, 0, 0o644);
     }
-    let groups = read_file(GROUP).unwrap_or_default();
+    let groups = read_file(here(GROUP)).unwrap_or_default();
     let group = find_group(&groups, SHADOW_GROUP).unwrap_or(0);
     replace_file(path, data, group, SHADOW_MODE)
 }

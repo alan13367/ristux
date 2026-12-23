@@ -1,0 +1,1085 @@
+//! System calls for files, directories, and pipes.
+
+use alloc::string::String;
+
+use super::*;
+use crate::fs::{
+    At, File, LockKind, NewTimes, NodeKind, OpenOptions, SetTimes, Stat, VfsError, VolumeStats,
+};
+use crate::security::Access;
+
+/// Largest amount that one call moves, as on Linux.
+const MAX_TRANSFER: usize = 0x7fff_f000;
+/// Largest amount that one call copies between files.
+const MAX_COPY: usize = 1024 * 1024;
+const COPY_BUFFER: usize = 64 * 1024;
+const NANOS: i64 = 1_000_000_000;
+
+/// A path of a program, together with the directory where it starts.
+struct Target {
+    base: Option<File>,
+    path: String,
+}
+
+impl Target {
+    fn at(&self) -> At<'_> {
+        At {
+            base: self.base.as_ref(),
+            path: &self.path,
+        }
+    }
+}
+
+/// Reads the path of an `...at` call. Only with `AT_EMPTY_PATH` may it be empty,
+/// and then means the open file itself.
+fn target(dirfd: i32, path_ptr: usize, flags: i32) -> Result<Target, i64> {
+    let path = read_user_cstr_errno(path_ptr)?;
+    if path.is_empty() && flags & AT_EMPTY_PATH == 0 {
+        return Err(ENOENT);
+    }
+    let base = if path.starts_with('/') {
+        None
+    } else if dirfd == AT_FDCWD {
+        process::file_context().cwd
+    } else {
+        Some(file(usize::try_from(dirfd).map_err(|_| EBADF)?)?)
+    };
+    if base.is_none() && path.is_empty() {
+        return Ok(Target {
+            base,
+            path: String::from("/"),
+        });
+    }
+    Ok(Target { base, path })
+}
+
+fn target_of_file(fd: usize) -> Result<Target, i64> {
+    Ok(Target {
+        base: Some(file(fd)?),
+        path: String::new(),
+    })
+}
+
+pub(super) fn file(fd: usize) -> Result<File, i64> {
+    process::file(fd).map_err(errno)
+}
+
+pub(super) fn user() -> crate::security::Credentials {
+    process::current_credentials()
+}
+
+fn check_flags(flags: i32, allowed: i32) -> Result<(), i64> {
+    if flags & !allowed == 0 {
+        Ok(())
+    } else {
+        Err(EINVAL)
+    }
+}
+
+fn done(result: Result<(), VfsError>) -> Result<u64, i64> {
+    result.map(|()| 0).map_err(errno)
+}
+
+pub(super) fn errno(err: VfsError) -> i64 {
+    match err {
+        VfsError::NotFound => ENOENT,
+        VfsError::NotDirectory => ENOTDIR,
+        VfsError::IsDirectory => EISDIR,
+        VfsError::NotEmpty => ENOTEMPTY,
+        VfsError::BadFd => EBADF,
+        VfsError::Utf8 => EILSEQ,
+        VfsError::Invalid => EINVAL,
+        VfsError::AlreadyExists => EEXIST,
+        VfsError::PermissionDenied => EACCES,
+        VfsError::NotOwner => EPERM,
+        VfsError::WouldBlock => EAGAIN,
+        VfsError::TooManyOpenFiles => EMFILE,
+        VfsError::TooManyLinks => EMLINK,
+        VfsError::TooManySymlinks => ELOOP,
+        VfsError::NameTooLong => ENAMETOOLONG,
+        VfsError::NoSpace => ENOSPC,
+        VfsError::TooLarge => EFBIG,
+        VfsError::OutOfMemory => ENOMEM,
+        VfsError::BrokenPipe => EPIPE,
+        VfsError::NotSeekable => ESPIPE,
+        VfsError::CrossDevice => EXDEV,
+        VfsError::ReadOnly => EROFS,
+        VfsError::Busy => EBUSY,
+        VfsError::NoDevice => ENXIO,
+        VfsError::Io => EIO,
+    }
+}
+
+/// Writing to a pipe that nobody reads also sends a signal.
+fn write_errno(err: VfsError) -> i64 {
+    if err == VfsError::BrokenPipe
+        && let Some(pid) = process::current_pid()
+    {
+        let _ = crate::signal::send(pid, crate::signal::Signal::Pipe);
+    }
+    errno(err)
+}
+
+// Reading and writing
+
+pub(super) fn read(
+    frame: &mut SyscallInterruptFrame,
+    fd: usize,
+    buf: usize,
+    len: usize,
+) -> Result<u64, i64> {
+    if len == 0 {
+        check_open(fd)?;
+        return Ok(0);
+    }
+    let len = len.min(MAX_TRANSFER);
+    process::write_user_buffer(buf, len).ok_or(EFAULT)?;
+    if fd >= SOCKET_FD_BASE {
+        return linux_recvfrom(frame, fd, buf, len, 0, 0, 0);
+    }
+    let file = file(fd)?;
+    let nonblocking = file.status_flags() & O_NONBLOCK != 0;
+    if file.is_console() {
+        return read_console(frame, nonblocking, buf, len);
+    }
+    loop {
+        // The memory can change while the process waits.
+        let buffer = process::write_user_buffer(buf, len).ok_or(EFAULT)?;
+        match file.read(buffer) {
+            Ok(count) => return Ok(count as u64),
+            Err(VfsError::WouldBlock) if !nonblocking => {
+                block_for_file(frame, &file, false)?;
+            }
+            Err(err) => return Err(errno(err)),
+        }
+    }
+}
+
+fn read_console(
+    frame: &mut SyscallInterruptFrame,
+    nonblocking: bool,
+    buf: usize,
+    len: usize,
+) -> Result<u64, i64> {
+    loop {
+        let deadline = match tty::try_read_for_current(len) {
+            tty::ReadOutcome::Ready(data) => {
+                let out = process::write_user_buffer(buf, len).ok_or(EFAULT)?;
+                out[..data.len()].copy_from_slice(&data);
+                return Ok(data.len() as u64);
+            }
+            tty::ReadOutcome::WouldBlock => None,
+            tty::ReadOutcome::WaitUntil(deadline_ms) => Some(deadline_ms),
+        };
+        if nonblocking {
+            return Err(EAGAIN);
+        }
+        match deadline {
+            Some(_) => tty::park_current_until(deadline),
+            None => tty::park_current(),
+        }
+        yield_blocked_or_interrupted(frame)?;
+    }
+}
+
+fn check_open(fd: usize) -> Result<(), i64> {
+    if fd < SOCKET_FD_BASE {
+        return file(fd).map(|_| ());
+    }
+    let handle = socket_handle(fd)?;
+    crate::net::socket::with_sockets(|table| table.status_flags(handle))
+        .map(|_| ())
+        .map_err(map_socket_error)
+}
+
+pub(super) fn write(
+    frame: &mut SyscallInterruptFrame,
+    fd: usize,
+    buf: usize,
+    len: usize,
+) -> Result<u64, i64> {
+    let len = len.min(MAX_TRANSFER);
+    if fd >= SOCKET_FD_BASE {
+        let bytes = process::read_user(buf, len).ok_or(EFAULT)?;
+        return write_some(fd, bytes).map(|written| written as u64);
+    }
+    let file = file(fd)?;
+    let nonblocking = file.status_flags() & O_NONBLOCK != 0;
+    let mut total = 0;
+    loop {
+        let start = buf.checked_add(total).ok_or(EFAULT)?;
+        let bytes = process::read_user(start, len - total).ok_or(EFAULT)?;
+        let result = file.write(bytes);
+        match result {
+            Ok(count) => {
+                total += count;
+                if total == len || count == 0 {
+                    return Ok(total as u64);
+                }
+            }
+            Err(_) if total > 0 => return Ok(total as u64),
+            Err(VfsError::WouldBlock) if !nonblocking => block_for_file(frame, &file, true)?,
+            Err(err) => return Err(write_errno(err)),
+        }
+    }
+}
+
+/// Writes what fits without waiting.
+fn write_some(fd: usize, bytes: &[u8]) -> Result<usize, i64> {
+    if fd < SOCKET_FD_BASE {
+        return file(fd)?.write(bytes).map_err(write_errno);
+    }
+    if bytes.is_empty() {
+        return check_open(fd).map(|()| 0);
+    }
+    let handle = socket_handle(fd)?;
+    crate::net::socket::with_sockets(|table| table.send(handle, bytes)).map_err(map_socket_error)
+}
+
+pub(super) fn pread(fd: usize, buf: usize, len: usize, offset: i64) -> Result<u64, i64> {
+    let offset = u64::try_from(offset).map_err(|_| EINVAL)?;
+    let file = file(fd)?;
+    let buffer = process::write_user_buffer(buf, len.min(MAX_TRANSFER)).ok_or(EFAULT)?;
+    file.read_at(offset, buffer)
+        .map(|count| count as u64)
+        .map_err(errno)
+}
+
+pub(super) fn pwrite(fd: usize, buf: usize, len: usize, offset: i64) -> Result<u64, i64> {
+    let offset = u64::try_from(offset).map_err(|_| EINVAL)?;
+    let file = file(fd)?;
+    let bytes = process::read_user(buf, len.min(MAX_TRANSFER)).ok_or(EFAULT)?;
+    file.write_at(offset, bytes)
+        .map(|count| count as u64)
+        .map_err(write_errno)
+}
+
+pub(super) fn writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> Result<u64, i64> {
+    if iovcnt > IOV_MAX {
+        return Err(EINVAL);
+    }
+    check_open(fd)?;
+    process::read_user(iov_ptr, iovcnt * iovec_size()).ok_or(EFAULT)?;
+    let mut total = 0;
+    for index in 0..iovcnt {
+        let (base, len) = read_iovec(iov_ptr, index)?;
+        if len == 0 {
+            continue;
+        }
+        let result = process::read_user(base, len)
+            .ok_or(EFAULT)
+            .and_then(|bytes| write_some(fd, bytes));
+        match result {
+            Ok(written) => {
+                total += written;
+                if written < len {
+                    break;
+                }
+            }
+            Err(_) if total > 0 => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total as u64)
+}
+
+pub(super) fn readv(
+    frame: &mut SyscallInterruptFrame,
+    fd: usize,
+    iov_ptr: usize,
+    iovcnt: usize,
+) -> Result<u64, i64> {
+    if iovcnt > IOV_MAX {
+        return Err(EINVAL);
+    }
+    check_open(fd)?;
+    process::read_user(iov_ptr, iovcnt * iovec_size()).ok_or(EFAULT)?;
+    let mut total = 0;
+    for index in 0..iovcnt {
+        let (base, len) = read_iovec(iov_ptr, index)?;
+        if len == 0 {
+            continue;
+        }
+        if total > 0 && fd < SOCKET_FD_BASE && !file(fd)?.poll().is_ok_and(|ready| ready.read) {
+            // Waiting now would lose what the first buffers got.
+            break;
+        }
+        match read(frame, fd, base, len) {
+            Ok(count) => {
+                total += count;
+                if count < len as u64 {
+                    break;
+                }
+            }
+            Err(_) if total > 0 => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total)
+}
+
+fn iovec_size() -> usize {
+    2 * core::mem::size_of::<usize>()
+}
+
+fn read_iovec(iov_ptr: usize, index: usize) -> Result<(usize, usize), i64> {
+    let ptr = iov_ptr.checked_add(index * iovec_size()).ok_or(EFAULT)?;
+    Ok((read_word(ptr)? as usize, read_word(ptr + 8)? as usize))
+}
+
+pub(super) fn read_word(ptr: usize) -> Result<u64, i64> {
+    let bytes = process::read_user(ptr, 8).ok_or(EFAULT)?;
+    Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| EFAULT)?))
+}
+
+pub(super) fn lseek(fd: usize, offset: i64, whence: u32) -> Result<u64, i64> {
+    if fd >= SOCKET_FD_BASE {
+        return Err(ESPIPE);
+    }
+    file(fd)?.seek(offset, whence).map_err(errno)
+}
+
+pub(super) fn copy_file_range(
+    fd_in: usize,
+    off_in_ptr: usize,
+    fd_out: usize,
+    off_out_ptr: usize,
+    len: usize,
+    flags: u32,
+) -> Result<u64, i64> {
+    if flags != 0 {
+        return Err(EINVAL);
+    }
+    let (input, output) = (file(fd_in)?, file(fd_out)?);
+    let start = |file: &File, ptr: usize| match ptr {
+        0 => file.seek(0, 1).map_err(errno),
+        ptr => {
+            process::write_user_buffer(ptr, 8).ok_or(EFAULT)?;
+            u64::try_from(read_word(ptr)? as i64).map_err(|_| EINVAL)
+        }
+    };
+    let from = start(&input, off_in_ptr)?;
+    let to = start(&output, off_out_ptr)?;
+    let len = len.min(MAX_COPY);
+    let (in_stat, out_stat) = (input.stat().map_err(errno)?, output.stat().map_err(errno)?);
+    if in_stat.info.kind != NodeKind::File || out_stat.info.kind != NodeKind::File {
+        return Err(EINVAL);
+    }
+    let is_same = (in_stat.device, in_stat.info.ino) == (out_stat.device, out_stat.info.ino);
+    if is_same && from.abs_diff(to) < len as u64 {
+        return Err(EINVAL);
+    }
+
+    let mut buffer = fs::node::buffer(len.min(COPY_BUFFER)).map_err(errno)?;
+    let mut copied = 0;
+    while copied < len {
+        let wanted = (len - copied).min(buffer.len());
+        let result = input
+            .read_at(from + copied as u64, &mut buffer[..wanted])
+            .and_then(|count| output.write_at(to + copied as u64, &buffer[..count]));
+        match result {
+            Ok(0) => break,
+            Ok(count) => copied += count,
+            Err(_) if copied > 0 => break,
+            Err(err) => return Err(errno(err)),
+        }
+    }
+    let finish = |file: &File, ptr: usize, position: u64| match ptr {
+        0 => file.seek(position as i64, 0).map(|_| ()).map_err(errno),
+        ptr => write_user_u64(ptr, position),
+    };
+    finish(&input, off_in_ptr, from + copied as u64)?;
+    finish(&output, off_out_ptr, to + copied as u64)?;
+    Ok(copied as u64)
+}
+
+pub(super) fn truncate(path_ptr: usize, len: i64) -> Result<u64, i64> {
+    let len = u64::try_from(len).map_err(|_| EINVAL)?;
+    let target = target(AT_FDCWD, path_ptr, 0)?;
+    let options = OpenOptions {
+        write: true,
+        ..OpenOptions::default()
+    };
+    let file = fs::open(target.at(), options, user()).map_err(errno)?;
+    done(file.truncate(len))
+}
+
+pub(super) fn ftruncate(fd: usize, len: i64) -> Result<u64, i64> {
+    let len = u64::try_from(len).map_err(|_| EINVAL)?;
+    done(file(fd)?.truncate(len))
+}
+
+pub(super) fn fsync(fd: usize) -> Result<u64, i64> {
+    done(file(fd)?.sync())
+}
+
+pub(super) fn sync() -> Result<u64, i64> {
+    done(fs::sync())
+}
+
+pub(super) fn fadvise(fd: usize, offset: i64, advice: i32) -> Result<u64, i64> {
+    if !(0..=5).contains(&advice) || offset < 0 {
+        return Err(EINVAL);
+    }
+    file(fd).map(|_| 0)
+}
+
+// Descriptors
+
+pub(super) fn open(dirfd: i32, path_ptr: usize, flags: i32, mode: u32) -> Result<u64, i64> {
+    let (mut options, close_on_exec) = open_options(flags)?;
+    let target = target(dirfd, path_ptr, 0)?;
+    let context = process::file_context();
+    options.mode = mode as u16 & 0o7777 & !context.umask;
+    options.terminal = context.terminal;
+    let file = fs::open(target.at(), options, context.credentials).map_err(errno)?;
+    process::add_file(file, close_on_exec)
+        .map(|fd| fd as u64)
+        .map_err(errno)
+}
+
+/// Understands the flags of Linux, and those of Redox, which the Rust standard
+/// library uses here. Redox always sets one of the bits in `REDOX_ACCESS`. For
+/// Linux, these mean `O_DIRECTORY` and `O_NOFOLLOW`, so those have no effect.
+fn open_options(flags: i32) -> Result<(OpenOptions, bool), i64> {
+    const REDOX_READ: i32 = 0x0001_0000;
+    const REDOX_WRITE: i32 = 0x0002_0000;
+    const REDOX_ACCESS: i32 = REDOX_READ | REDOX_WRITE;
+
+    let has = |flag: i32| flags & flag != 0;
+    let is_redox = has(REDOX_ACCESS);
+    let has_either = |linux: i32, redox: i32| has(if is_redox { redox } else { linux });
+    let (read, write) = match (flags & REDOX_ACCESS, flags & O_ACCMODE as i32) {
+        (REDOX_WRITE, _) => (false, true),
+        (REDOX_ACCESS, 0) => (true, true),
+        (_, O_RDONLY_ACCESS) => (true, false),
+        (_, O_WRONLY_ACCESS) => (false, true),
+        (_, O_RDWR_ACCESS) => (true, true),
+        _ => return Err(EINVAL),
+    };
+    let append = has_either(O_APPEND as i32, 0x0008_0000);
+    let nonblocking = has_either(O_NONBLOCK as i32, 0x0004_0000);
+    let access = match (read, write) {
+        (true, true) => O_RDWR_ACCESS,
+        (false, true) => O_WRONLY_ACCESS,
+        _ => O_RDONLY_ACCESS,
+    };
+    let mut status = access as u32;
+    if append {
+        status |= O_APPEND;
+    }
+    if nonblocking {
+        status |= O_NONBLOCK;
+    }
+    let options = OpenOptions {
+        read,
+        write,
+        create: has_either(O_CREAT, 0x0200_0000),
+        exclusive: has_either(O_EXCL, 0x0800_0000),
+        truncate: has_either(O_TRUNC, 0x0400_0000),
+        append,
+        directory: is_redox && has(0x1000_0000),
+        no_follow: is_redox && has(i32::MIN),
+        flags: status,
+        ..OpenOptions::default()
+    };
+    Ok((options, has_either(O_CLOEXEC as i32, 0x0100_0000)))
+}
+
+pub(super) fn close(fd: usize) -> Result<u64, i64> {
+    if fd >= SOCKET_FD_BASE {
+        let handle = raw_socket_handle(fd)?;
+        return process::user_close_socket_handle(handle)
+            .map(|_| 0)
+            .map_err(|_| EBADF);
+    }
+    done(process::close_file(fd))
+}
+
+pub(super) fn pipe(pipefd: usize, flags: u32) -> Result<u64, i64> {
+    if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
+        return Err(EINVAL);
+    }
+    process::write_user_buffer(pipefd, 8).ok_or(EFAULT)?;
+    let close_on_exec = flags & O_CLOEXEC != 0;
+    let (output, input) = fs::create_pipe(flags & O_NONBLOCK);
+    let read_fd = process::add_file(output, close_on_exec).map_err(errno)?;
+    let write_fd = process::add_file(input, close_on_exec).map_err(|err| {
+        let _ = process::close_file(read_fd);
+        errno(err)
+    })?;
+    let out = process::write_user_buffer(pipefd, 8).ok_or(EFAULT)?;
+    out[0..4].copy_from_slice(&(read_fd as u32).to_le_bytes());
+    out[4..8].copy_from_slice(&(write_fd as u32).to_le_bytes());
+    Ok(0)
+}
+
+pub(super) fn dup(fd: usize) -> Result<u64, i64> {
+    process::add_file(file(fd)?, false)
+        .map(|fd| fd as u64)
+        .map_err(errno)
+}
+
+pub(super) fn dup2(old: usize, new: usize) -> Result<u64, i64> {
+    let file = file(old)?;
+    if old != new {
+        process::replace_file(new, file, false).map_err(errno)?;
+    }
+    Ok(new as u64)
+}
+
+pub(super) fn dup3(old: usize, new: usize, flags: u32) -> Result<u64, i64> {
+    if flags & !O_CLOEXEC != 0 || old == new {
+        return Err(EINVAL);
+    }
+    process::replace_file(new, file(old)?, flags & O_CLOEXEC != 0).map_err(errno)?;
+    Ok(new as u64)
+}
+
+pub(super) fn fcntl(fd: usize, cmd: i32, arg: u64) -> Result<u64, i64> {
+    const F_DUPFD: i32 = 0;
+    const F_GETFD: i32 = 1;
+    const F_SETFD: i32 = 2;
+    const F_GETFL: i32 = 3;
+    const F_SETFL: i32 = 4;
+    const F_DUPFD_CLOEXEC: i32 = 1030;
+
+    if fd >= SOCKET_FD_BASE {
+        return linux_socket_fcntl(fd, cmd, arg);
+    }
+    let file = file(fd)?;
+    match cmd {
+        F_DUPFD | F_DUPFD_CLOEXEC => {
+            let minimum = usize::try_from(arg).map_err(|_| EINVAL)?;
+            if minimum >= process::MAX_FDS {
+                return Err(EINVAL);
+            }
+            process::add_file_from(minimum, file, cmd == F_DUPFD_CLOEXEC)
+                .map(|fd| fd as u64)
+                .map_err(errno)
+        }
+        F_GETFD => process::close_on_exec(fd).map(u64::from).map_err(errno),
+        F_SETFD => done(process::set_close_on_exec(fd, normalize_fd_flags(arg) != 0)),
+        F_GETFL => Ok(u64::from(file.status_flags())),
+        F_SETFL => {
+            let kept = file.status_flags() & !SETTABLE_STATUS_FLAGS;
+            let flags = kept | arg as u32 & SETTABLE_STATUS_FLAGS;
+            file.set_status_flags(flags, flags & O_APPEND != 0);
+            Ok(0)
+        }
+        _ => Err(EINVAL),
+    }
+}
+
+pub(super) fn flock(
+    frame: &mut SyscallInterruptFrame,
+    fd: usize,
+    operation: i32,
+) -> Result<u64, i64> {
+    const LOCK_NB: i32 = 4;
+    let kind = match operation & !LOCK_NB {
+        1 => Some(LockKind::Shared),
+        2 => Some(LockKind::Exclusive),
+        8 => None,
+        _ => return Err(EINVAL),
+    };
+    let file = file(fd)?;
+    loop {
+        match file.lock(kind) {
+            Err(VfsError::WouldBlock) if operation & LOCK_NB == 0 => block_for_io(frame, None)?,
+            result => return done(result),
+        }
+    }
+}
+
+// Directories and names
+
+pub(super) fn chdir(path_ptr: usize) -> Result<u64, i64> {
+    enter(target(AT_FDCWD, path_ptr, 0)?)
+}
+
+pub(super) fn fchdir(fd: usize) -> Result<u64, i64> {
+    enter(target_of_file(fd)?)
+}
+
+fn enter(target: Target) -> Result<u64, i64> {
+    let directory = fs::enter_directory(target.at(), user()).map_err(errno)?;
+    process::set_cwd(directory);
+    Ok(0)
+}
+
+pub(super) fn getcwd(buf: usize, size: usize) -> Result<u64, i64> {
+    let path = match process::file_context().cwd {
+        Some(directory) => directory.directory_path().map_err(errno)?,
+        None => String::from("/"),
+    };
+    if path.len() + 1 > size {
+        return Err(ERANGE);
+    }
+    let out = process::write_user_buffer(buf, path.len() + 1).ok_or(EFAULT)?;
+    out[..path.len()].copy_from_slice(path.as_bytes());
+    out[path.len()] = 0;
+    Ok(buf as u64)
+}
+
+pub(super) fn mkdir(dirfd: i32, path_ptr: usize, mode: u32) -> Result<u64, i64> {
+    let target = target(dirfd, path_ptr, 0)?;
+    let context = process::file_context();
+    let mode = mode as u16 & 0o1777 & !context.umask;
+    done(fs::create_directory(target.at(), mode, context.credentials))
+}
+
+pub(super) fn unlink(dirfd: i32, path_ptr: usize, flags: i32) -> Result<u64, i64> {
+    check_flags(flags, AT_REMOVEDIR)?;
+    let target = target(dirfd, path_ptr, 0)?;
+    done(if flags & AT_REMOVEDIR != 0 {
+        fs::remove_directory(target.at(), user())
+    } else {
+        fs::unlink(target.at(), user())
+    })
+}
+
+pub(super) fn rename(
+    old_dirfd: i32,
+    old_ptr: usize,
+    new_dirfd: i32,
+    new_ptr: usize,
+    flags: u32,
+) -> Result<u64, i64> {
+    if flags & !RENAME_NOREPLACE != 0 {
+        return Err(EINVAL);
+    }
+    let old = target(old_dirfd, old_ptr, 0)?;
+    let new = target(new_dirfd, new_ptr, 0)?;
+    done(fs::rename(old.at(), new.at(), flags == 0, user()))
+}
+
+pub(super) fn link(
+    old_dirfd: i32,
+    old_ptr: usize,
+    new_dirfd: i32,
+    new_ptr: usize,
+    flags: i32,
+) -> Result<u64, i64> {
+    check_flags(flags, AT_SYMLINK_FOLLOW)?;
+    let old = target(old_dirfd, old_ptr, 0)?;
+    let new = target(new_dirfd, new_ptr, 0)?;
+    let follow = flags & AT_SYMLINK_FOLLOW != 0;
+    done(fs::link(old.at(), new.at(), follow, user()))
+}
+
+pub(super) fn symlink(target_ptr: usize, dirfd: i32, link_ptr: usize) -> Result<u64, i64> {
+    let content = read_user_cstr_errno(target_ptr)?;
+    if content.is_empty() {
+        return Err(ENOENT);
+    }
+    let link = target(dirfd, link_ptr, 0)?;
+    done(fs::create_symlink(&content, link.at(), user()))
+}
+
+pub(super) fn readlink(dirfd: i32, path_ptr: usize, buf: usize, len: usize) -> Result<u64, i64> {
+    if len == 0 {
+        return Err(EINVAL);
+    }
+    let link = target(dirfd, path_ptr, 0)?;
+    let content = fs::read_link(link.at(), user()).map_err(errno)?;
+    let count = content.len().min(len);
+    let out = process::write_user_buffer(buf, count).ok_or(EFAULT)?;
+    out.copy_from_slice(&content[..count]);
+    Ok(count as u64)
+}
+
+pub(super) fn getdents64(fd: usize, dirp: usize, count: usize) -> Result<u64, i64> {
+    const HEADER: usize = 19;
+
+    let file = file(fd)?;
+    let out = process::write_user_buffer(dirp, count.min(MAX_TRANSFER)).ok_or(EFAULT)?;
+    let mut written = 0;
+    let mut is_too_small = false;
+    file.read_directory(|entry, next| {
+        let name = entry.name.as_bytes();
+        let len = align8(HEADER + name.len() + 1);
+        let Some(slot) = out.get_mut(written..written + len) else {
+            is_too_small = written == 0;
+            return false;
+        };
+        slot.fill(0);
+        slot[0..8].copy_from_slice(&entry.ino.to_le_bytes());
+        slot[8..16].copy_from_slice(&next.to_le_bytes());
+        slot[16..18].copy_from_slice(&(len as u16).to_le_bytes());
+        // The type is the same number as in the mode, without the permissions.
+        slot[18] = (file_type(entry.kind) >> 12) as u8;
+        slot[HEADER..HEADER + name.len()].copy_from_slice(name);
+        written += len;
+        true
+    })
+    .map_err(errno)?;
+    if is_too_small {
+        return Err(EINVAL);
+    }
+    Ok(written as u64)
+}
+
+// Permissions, owners, and times
+
+pub(super) fn access(dirfd: i32, path_ptr: usize, mode: i32, flags: i32) -> Result<u64, i64> {
+    check_flags(flags, AT_SYMLINK_NOFOLLOW | AT_EACCESS | AT_EMPTY_PATH)?;
+    check_flags(mode, ACCESS_R_OK | ACCESS_W_OK | ACCESS_X_OK)?;
+    let target = target(dirfd, path_ptr, flags)?;
+    // Setuid programs ask what the user who started them may do.
+    let user = if flags & AT_EACCESS != 0 {
+        user()
+    } else {
+        user().real()
+    };
+    let all = [
+        (ACCESS_R_OK, Access::Read),
+        (ACCESS_W_OK, Access::Write),
+        (ACCESS_X_OK, Access::Execute),
+    ];
+    let wanted: Vec<Access> = all
+        .into_iter()
+        .filter(|(bit, _)| mode & bit != 0)
+        .map(|(_, access)| access)
+        .collect();
+    done(fs::check_access(target.at(), &wanted, user))
+}
+
+pub(super) fn chmod(dirfd: i32, path_ptr: usize, mode: u32) -> Result<u64, i64> {
+    let target = target(dirfd, path_ptr, 0)?;
+    done(fs::set_mode(target.at(), mode as u16, user()))
+}
+
+pub(super) fn fchmod(fd: usize, mode: u32) -> Result<u64, i64> {
+    done(fs::set_mode(target_of_file(fd)?.at(), mode as u16, user()))
+}
+
+pub(super) fn chown(
+    dirfd: i32,
+    path_ptr: usize,
+    uid: u64,
+    gid: u64,
+    flags: i32,
+) -> Result<u64, i64> {
+    check_flags(flags, AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)?;
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    change_owner(target(dirfd, path_ptr, flags)?, follow, uid, gid)
+}
+
+pub(super) fn fchown(fd: usize, uid: u64, gid: u64) -> Result<u64, i64> {
+    change_owner(target_of_file(fd)?, true, uid, gid)
+}
+
+fn change_owner(target: Target, follow: bool, uid: u64, gid: u64) -> Result<u64, i64> {
+    // -1 keeps an owner or a group.
+    let id = |id: u64| match id {
+        u64::MAX => Ok(u32::MAX),
+        id => parse_id_arg(id),
+    };
+    let (uid, gid) = (id(uid)?, id(gid)?);
+    done(fs::set_owner(target.at(), follow, uid, gid, user()))
+}
+
+pub(super) fn utime(path_ptr: usize, times_ptr: usize) -> Result<u64, i64> {
+    let times = if times_ptr == 0 {
+        SetTimes::Now
+    } else {
+        let seconds = |ptr| nanoseconds(read_word(ptr)? as i64, 0);
+        SetTimes::To(NewTimes {
+            atime: Some(seconds(times_ptr)?),
+            mtime: Some(seconds(times_ptr + 8)?),
+        })
+    };
+    let target = target(AT_FDCWD, path_ptr, 0)?;
+    done(fs::set_times(target.at(), true, times, user()))
+}
+
+pub(super) fn utimes(dirfd: i32, path_ptr: usize, times_ptr: usize) -> Result<u64, i64> {
+    let times = if times_ptr == 0 {
+        SetTimes::Now
+    } else {
+        let time = |ptr| {
+            let micros = read_word(ptr + 8)? as i64;
+            if !(0..1_000_000).contains(&micros) {
+                return Err(EINVAL);
+            }
+            nanoseconds(read_word(ptr)? as i64, micros * 1000)
+        };
+        SetTimes::To(NewTimes {
+            atime: Some(time(times_ptr)?),
+            mtime: Some(time(times_ptr + 16)?),
+        })
+    };
+    let target = target(dirfd, path_ptr, 0)?;
+    done(fs::set_times(target.at(), true, times, user()))
+}
+
+pub(super) fn utimensat(
+    dirfd: i32,
+    path_ptr: usize,
+    times_ptr: usize,
+    flags: i32,
+) -> Result<u64, i64> {
+    const UTIME_NOW: i64 = 0x3fff_ffff;
+    const UTIME_OMIT: i64 = 0x3fff_fffe;
+
+    check_flags(flags, AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)?;
+    // Without a path, this is `futimens`.
+    let target = if path_ptr == 0 {
+        target_of_file(usize::try_from(dirfd).map_err(|_| EFAULT)?)?
+    } else {
+        target(dirfd, path_ptr, flags)?
+    };
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    let times = if times_ptr == 0 {
+        SetTimes::Now
+    } else {
+        let read = |ptr| -> Result<(i64, i64), i64> {
+            Ok((read_word(ptr)? as i64, read_word(ptr + 8)? as i64))
+        };
+        match (read(times_ptr)?, read(times_ptr + 16)?) {
+            ((_, UTIME_NOW), (_, UTIME_NOW)) => SetTimes::Now,
+            ((_, UTIME_OMIT), (_, UTIME_OMIT)) => {
+                return fs::stat(target.at(), follow, user())
+                    .map(|_| 0)
+                    .map_err(errno);
+            }
+            (atime, mtime) => {
+                let time = |(seconds, nanos)| match nanos {
+                    UTIME_NOW => Ok(Some(crate::time::now_nanos())),
+                    UTIME_OMIT => Ok(None),
+                    nanos => nanoseconds(seconds, nanos).map(Some),
+                };
+                SetTimes::To(NewTimes {
+                    atime: time(atime)?,
+                    mtime: time(mtime)?,
+                })
+            }
+        }
+    };
+    done(fs::set_times(target.at(), follow, times, user()))
+}
+
+fn nanoseconds(seconds: i64, nanos: i64) -> Result<u64, i64> {
+    if !(0..NANOS).contains(&nanos) {
+        return Err(EINVAL);
+    }
+    seconds
+        .checked_mul(NANOS)
+        .and_then(|time| time.checked_add(nanos))
+        .and_then(|time| u64::try_from(time).ok())
+        .ok_or(EINVAL)
+}
+
+// Information
+
+pub(super) fn stat(dirfd: i32, path_ptr: usize, buf: usize, flags: i32) -> Result<u64, i64> {
+    check_flags(flags, AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_NO_AUTOMOUNT)?;
+    let target = target(dirfd, path_ptr, flags)?;
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    let stat = fs::stat(target.at(), follow, user()).map_err(errno)?;
+    write_stat(buf, &stat)
+}
+
+pub(super) fn fstat(fd: usize, buf: usize) -> Result<u64, i64> {
+    write_stat(buf, &file(fd)?.stat().map_err(errno)?)
+}
+
+pub(super) fn statx(dirfd: i32, path_ptr: usize, flags: i32, buf: usize) -> Result<u64, i64> {
+    const AT_STATX_SYNC_TYPE: i32 = 0x6000;
+    check_flags(
+        flags,
+        AT_SYMLINK_NOFOLLOW
+            | AT_SYMLINK_FOLLOW
+            | AT_EMPTY_PATH
+            | AT_NO_AUTOMOUNT
+            | AT_STATX_SYNC_TYPE,
+    )?;
+    let target = target(dirfd, path_ptr, flags)?;
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    let stat = fs::stat(target.at(), follow, user()).map_err(errno)?;
+    write_statx(buf, &stat)
+}
+
+/// Type of a file as in its mode.
+fn file_type(kind: NodeKind) -> u32 {
+    match kind {
+        NodeKind::Fifo => 0o010000,
+        NodeKind::Device(DeviceKind::Block(_)) => 0o060000,
+        NodeKind::Device(_) => 0o020000,
+        NodeKind::Directory => 0o040000,
+        NodeKind::File => 0o100000,
+        NodeKind::Symlink => 0o120000,
+        NodeKind::Socket => 0o140000,
+    }
+}
+
+fn mode_bits(stat: &Stat) -> u32 {
+    file_type(stat.info.kind) | u32::from(stat.info.metadata.mode.0 & 0o7777)
+}
+
+/// Major and minor number of a device, as on Linux where it has the same one.
+fn device_number(kind: NodeKind) -> (u32, u32) {
+    let NodeKind::Device(device) = kind else {
+        return (0, 0);
+    };
+    match device {
+        DeviceKind::Null => (1, 3),
+        DeviceKind::Zero => (1, 5),
+        DeviceKind::Random => (1, 8),
+        DeviceKind::URandom => (1, 9),
+        DeviceKind::Serial => (4, 64),
+        DeviceKind::Tty => (5, 0),
+        DeviceKind::Console => (5, 1),
+        DeviceKind::Ptmx => (5, 2),
+        // The start tells the disk (0) and its partitions apart.
+        DeviceKind::Block(device) => (8, (device.start_sector / 8) as u32 & 0xf_ffff),
+        DeviceKind::Keyboard => (13, 0),
+        DeviceKind::Framebuffer => (29, 0),
+        DeviceKind::PtySlave(number) => (136, number as u32),
+    }
+}
+
+/// Packs a device number into 64 bits as the C library expects it.
+fn make_device((major, minor): (u32, u32)) -> u64 {
+    u64::from(minor & 0xff)
+        | u64::from(major & 0xfff) << 8
+        | u64::from(minor & !0xff) << 12
+        | u64::from(major & !0xfff) << 32
+}
+
+fn write_stat(buf: usize, stat: &Stat) -> Result<u64, i64> {
+    let info = &stat.info;
+    let out = process::write_user_buffer(buf, 144).ok_or(EFAULT)?;
+    out.fill(0);
+    let mut put = |offset: usize, bytes: &[u8]| {
+        out[offset..offset + bytes.len()].copy_from_slice(bytes);
+    };
+    put(0, &make_device((0, stat.device as u32)).to_le_bytes());
+    put(8, &info.ino.to_le_bytes());
+    put(16, &u64::from(info.links).to_le_bytes());
+    put(24, &mode_bits(stat).to_le_bytes());
+    put(28, &info.metadata.owner.to_le_bytes());
+    put(32, &info.metadata.group.to_le_bytes());
+    put(40, &make_device(device_number(info.kind)).to_le_bytes());
+    put(48, &info.size.to_le_bytes());
+    put(56, &(FRAME_SIZE as u64).to_le_bytes());
+    put(64, &info.sectors.to_le_bytes());
+    for (offset, time) in [(72, info.atime), (88, info.mtime), (104, info.ctime)] {
+        put(offset, &(time / NANOS as u64).to_le_bytes());
+        put(offset + 8, &(time % NANOS as u64).to_le_bytes());
+    }
+    Ok(0)
+}
+
+fn write_statx(buf: usize, stat: &Stat) -> Result<u64, i64> {
+    const BASIC_STATS: u32 = 0x7ff;
+    let info = &stat.info;
+    let out = process::write_user_buffer(buf, 256).ok_or(EFAULT)?;
+    out.fill(0);
+    let mut put = |offset: usize, bytes: &[u8]| {
+        out[offset..offset + bytes.len()].copy_from_slice(bytes);
+    };
+    put(0, &BASIC_STATS.to_le_bytes());
+    put(4, &(FRAME_SIZE as u32).to_le_bytes());
+    put(16, &info.links.to_le_bytes());
+    put(20, &info.metadata.owner.to_le_bytes());
+    put(24, &info.metadata.group.to_le_bytes());
+    put(28, &(mode_bits(stat) as u16).to_le_bytes());
+    put(32, &info.ino.to_le_bytes());
+    put(40, &info.size.to_le_bytes());
+    put(48, &info.sectors.to_le_bytes());
+    for (offset, time) in [(64, info.atime), (96, info.ctime), (112, info.mtime)] {
+        put(offset, &(time / NANOS as u64).to_le_bytes());
+        put(offset + 8, &((time % NANOS as u64) as u32).to_le_bytes());
+    }
+    let (major, minor) = device_number(info.kind);
+    put(128, &major.to_le_bytes());
+    put(132, &minor.to_le_bytes());
+    put(140, &(stat.device as u32).to_le_bytes());
+    Ok(0)
+}
+
+pub(super) fn statfs(path_ptr: usize, buf: usize) -> Result<u64, i64> {
+    let target = target(AT_FDCWD, path_ptr, 0)?;
+    write_statfs(buf, &fs::volume_stats(target.at(), user()).map_err(errno)?)
+}
+
+pub(super) fn fstatfs(fd: usize, buf: usize) -> Result<u64, i64> {
+    write_statfs(buf, &file(fd)?.volume_stats().map_err(errno)?)
+}
+
+fn write_statfs(buf: usize, stats: &VolumeStats) -> Result<u64, i64> {
+    let out = process::write_user_buffer(buf, 120).ok_or(EFAULT)?;
+    out.fill(0);
+    let fields = [
+        stats.magic,
+        stats.block_size,
+        stats.blocks,
+        stats.blocks_free,
+        stats.blocks_free,
+        stats.files,
+        stats.files_free,
+        0,
+        fs::node::NAME_MAX as u64,
+        stats.block_size,
+    ];
+    for (slot, field) in out.chunks_exact_mut(8).zip(fields) {
+        slot.copy_from_slice(&field.to_le_bytes());
+    }
+    Ok(0)
+}
+
+// Mounts
+
+pub(super) fn mount(source_ptr: usize, target_ptr: usize, kind_ptr: usize) -> Result<u64, i64> {
+    if !user().is_superuser() {
+        return Err(EPERM);
+    }
+    let source = read_user_cstr_errno(source_ptr)?;
+    let kind = read_user_cstr_errno(kind_ptr)?;
+    let target = target(AT_FDCWD, target_ptr, 0)?;
+    fs::mount(&source, target.at(), &kind)
+        .map(|()| 0)
+        .map_err(|err| match err {
+            VfsError::NoDevice => ENODEV,
+            err => errno(err),
+        })
+}
+
+pub(super) fn umount(target_ptr: usize, flags: i32) -> Result<u64, i64> {
+    if !user().is_superuser() {
+        return Err(EPERM);
+    }
+    check_flags(flags, 0)?;
+    done(fs::unmount(target(AT_FDCWD, target_ptr, 0)?.at()))
+}
+
+// Programs
+
+/// Finds the program for `execve`. Unlike Linux, a name without `/` is searched
+/// in the directories of `PATH`.
+pub(super) fn program(path_ptr: usize, env: &[String]) -> Result<(Option<File>, String), i64> {
+    let name = target(AT_FDCWD, path_ptr, 0)?;
+    if name.path.contains('/') {
+        return Ok((name.base, name.path));
+    }
+    let directories = env
+        .iter()
+        .find_map(|entry| entry.strip_prefix("PATH="))
+        .unwrap_or("/bin");
+    for directory in directories.split(':') {
+        let path = match directory {
+            "" => name.path.clone(),
+            directory => alloc::format!("{directory}/{}", name.path),
+        };
+        let at = At {
+            base: name.base.as_ref(),
+            path: &path,
+        };
+        if fs::stat(at, true, user()).is_ok_and(|stat| !stat.info.is_dir()) {
+            return Ok((name.base, path));
+        }
+    }
+    Err(ENOENT)
+}

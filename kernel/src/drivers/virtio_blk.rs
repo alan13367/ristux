@@ -488,46 +488,6 @@ const fn build_software_disk() -> [u8; 4096] {
     disk
 }
 
-pub fn self_test() -> bool {
-    let mut buf = [0u8; 512];
-    if read_sectors(2, 1, &mut buf).is_err() || buf[56] != 0x53 || buf[57] != 0xEF {
-        return false;
-    }
-    let hardware = BLOCK_DRIVER
-        .lock()
-        .as_ref()
-        .map(|driver| driver.hardware)
-        .unwrap_or(false);
-    if hardware && !write_roundtrip_self_test() {
-        return false;
-    }
-    true
-}
-
-fn write_roundtrip_self_test() -> bool {
-    let scratch_sector = sector_count().saturating_sub(1);
-    if scratch_sector == 0 {
-        return false;
-    }
-
-    let mut original = [0u8; 512];
-    let mut verify = [0u8; 512];
-    let mut pattern = [0u8; 512];
-    for (index, byte) in pattern.iter_mut().enumerate() {
-        *byte = (index as u8).wrapping_mul(17).wrapping_add(0x5a);
-    }
-
-    if read_sectors(scratch_sector, 1, &mut original).is_err() {
-        return false;
-    }
-    if write_sectors(scratch_sector, 1, &pattern).is_err() {
-        return false;
-    }
-    let ok = read_sectors(scratch_sector, 1, &mut verify).is_ok() && verify == pattern;
-    let restored = write_sectors(scratch_sector, 1, &original).is_ok();
-    ok && restored
-}
-
 #[repr(C, align(4096))]
 struct LegacyQueueMem {
     bytes: [u8; LEGACY_QUEUE_BYTES],

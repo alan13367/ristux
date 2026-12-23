@@ -18,6 +18,9 @@ const USAGE: &[u8] = b"usage: ristux-install [--erase=DISK] [--hostname=NAME] [-
 Asks for everything that is not given. --erase=sda erases that disk without asking.
 ";
 
+/// Where the new system is mounted during the installation.
+const TARGET: &[u8] = b"/mnt";
+
 #[derive(Default)]
 struct Options<'a> {
     erase: Option<&'a [u8]>,
@@ -71,11 +74,14 @@ fn run(options: &Options) -> Result<(), &'static str> {
         return Err("the new partitions were not found");
     }
     let root = inst::partition_path(path, disk_install::ROOT_PARTITION);
-    if !inst::mount_root(&root) {
+    if !inst::enter_filesystem(&root, TARGET) {
         return Err("the new root filesystem does not work");
     }
     if !write_onboarding(&config) || !write_boot_menu() {
         return Err("the settings could not be saved");
+    }
+    if !inst::leave_filesystem(TARGET) {
+        return Err("the new root filesystem could not be saved");
     }
     if sys::fsync(disk) < 0 {
         return Err("the disk did not confirm that it saved everything");
@@ -262,9 +268,10 @@ fn write_boot_menu() -> bool {
     menu.extend_from_slice(b"    multiboot2 /boot/ristux.elf root=PARTUUID=$ristux_root");
     menu.extend_from_slice(&options);
     menu.extend_from_slice(b"\n    module2 /boot/initrd.bin initrd\n}\n");
-    options.is_empty() || inst::write_file(b"/boot/grub/grub.cfg", &menu, 0o644)
+    options.is_empty() || inst::write_file(b"boot/grub/grub.cfg", &menu, 0o644)
 }
 
+/// Writes the settings into the new system, which is the current directory.
 fn write_onboarding(config: &Config) -> bool {
     let (Some(root_hash), Some(user_hash)) = (
         accounts::hash_password(&config.root_password),
@@ -275,7 +282,7 @@ fn write_onboarding(config: &Config) -> bool {
 
     let mut hostname = config.hostname.clone();
     hostname.push(b'\n');
-    if !inst::write_file(b"/etc/hostname", &hostname, 0o644) {
+    if !inst::write_file(b"etc/hostname", &hostname, 0o644) {
         return false;
     }
     let _ = sys::sethostname(config.hostname.as_ptr(), config.hostname.len());
@@ -288,7 +295,7 @@ fn write_onboarding(config: &Config) -> bool {
     passwd.extend_from_slice(b":/home/");
     passwd.extend_from_slice(&config.username);
     passwd.extend_from_slice(b":/bin/sh\n");
-    if !inst::write_file(b"/etc/passwd", &passwd, 0o644) {
+    if !inst::write_file(b"etc/passwd", &passwd, 0o644) {
         return false;
     }
 
@@ -301,7 +308,7 @@ fn write_onboarding(config: &Config) -> bool {
     group.extend_from_slice(b"sudo:x:27:");
     group.extend_from_slice(&config.username);
     group.push(b'\n');
-    if !inst::write_file(b"/etc/group", &group, 0o644) {
+    if !inst::write_file(b"etc/group", &group, 0o644) {
         return false;
     }
 
@@ -310,15 +317,15 @@ fn write_onboarding(config: &Config) -> bool {
         shadow.extend_from_slice(&Shadow::new(name, hash).line());
         shadow.push(b'\n');
     }
-    if !accounts::write_account_file(accounts::SHADOW, &shadow) {
+    if !accounts::write_account_file(b"etc/shadow", &shadow) {
         return false;
     }
 
     // The sample user of the live system does not exist here.
-    let _ = sys::unlink(b"/home/alice/.profile\0".as_ptr());
-    let _ = sys::rmdir(b"/home/alice\0".as_ptr());
-    let _ = inst::mkdir(b"/home", 0o755);
-    let home = inst::path_with_name(b"/home", &config.username);
+    let _ = sys::unlink(b"home/alice/.profile\0".as_ptr());
+    let _ = sys::rmdir(b"home/alice\0".as_ptr());
+    let _ = inst::mkdir(b"home", 0o755);
+    let home = inst::path_with_name(b"home", &config.username);
     let _ = inst::mkdir(&home, 0o750);
     let _ = inst::chown(&home, 1000, 1000);
     let profile = inst::path_with_name(&home, b".profile");

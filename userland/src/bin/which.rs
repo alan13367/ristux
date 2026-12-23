@@ -7,8 +7,6 @@ extern crate ristux_userland;
 use alloc::vec::Vec;
 use ristux_userland::sys;
 
-const O_RDONLY: i32 = 0;
-
 fn write_all(fd: i32, mut bytes: &[u8]) -> bool {
     while !bytes.is_empty() {
         let n = sys::write(fd, bytes);
@@ -24,30 +22,6 @@ fn cstr(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len() + 1);
     out.extend_from_slice(bytes);
     out.push(0);
-    out
-}
-
-fn envp_slice(envp: *const *const u8) -> Vec<&'static [u8]> {
-    let mut out = Vec::new();
-    if envp.is_null() {
-        return out;
-    }
-    for index in 0..128usize {
-        unsafe {
-            let p = *envp.add(index);
-            if p.is_null() {
-                break;
-            }
-            let mut len = 0usize;
-            while *p.add(len) != 0 {
-                len += 1;
-                if len > 4096 {
-                    break;
-                }
-            }
-            out.push(core::slice::from_raw_parts(p, len));
-        }
-    }
     out
 }
 
@@ -99,20 +73,9 @@ fn stat_mode(path: &[u8]) -> Option<u32> {
     ]))
 }
 
-fn is_dir(path: &[u8]) -> bool {
-    let path = cstr(path);
-    let fd = sys::open(path.as_ptr(), O_RDONLY, 0);
-    if fd < 0 {
-        return false;
-    }
-    let mut buf = [0u8; 128];
-    let rc = sys::getdents64(fd as i32, &mut buf);
-    let _ = sys::close(fd as i32);
-    rc >= 0
-}
-
 fn is_command(path: &[u8]) -> bool {
-    stat_mode(path).is_some() && !is_dir(path)
+    const REGULAR: u32 = 0o100000;
+    stat_mode(path).is_some_and(|mode| mode & 0o170000 == REGULAR && mode & 0o111 != 0)
 }
 
 fn print_path(path: &[u8]) -> bool {
@@ -192,7 +155,7 @@ pub unsafe extern "C" fn _start(argc: i64, argv: *const *const u8, envp: *const 
     let argc = if argc < 0 { 0 } else { argc as usize };
     let args = ristux_userland::argv_slice(argc, argv);
     let arg_refs: Vec<&[u8]> = args.iter().map(|arg| *arg).collect();
-    let env = envp_slice(envp);
+    let env = ristux_userland::envp_slice(envp);
     let status = main(&arg_refs, &env);
     sys::exit(status);
 }

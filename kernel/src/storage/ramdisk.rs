@@ -136,7 +136,6 @@ impl RamDiskFs {
 
 pub fn init() {
     *STORAGE.lock() = Some(RamDiskFs::new());
-    crate::fs::vfs::mkdir("/disk").expect("failed to mount /disk directory");
     crate::println!("RAM disk initialized: {} bytes.", RAMDISK_SIZE);
 }
 
@@ -151,7 +150,6 @@ pub fn self_test() {
     if data != b"survived remount\n" {
         panic!("ramdisk persistence self-test read wrong data");
     }
-    crate::fs::vfs::write_file("/disk/persist.txt", data);
     *fs = remounted;
     crate::println!("RAM disk persistence self-test passed.");
 }

@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::{drivers, dynamic_linker, memory, net, process, smp, storage, task, time, userspace};
+use crate::{drivers, dynamic_linker, memory, net, process, smp, storage, task, time};
 
 static FAILURES: AtomicUsize = AtomicUsize::new(0);
 
@@ -42,11 +42,6 @@ fn run() {
         scheduler.task_count >= 4,
         "scheduler did not create kernel tasks",
     );
-    let userspace = userspace::stats();
-    ensure(userspace.processes_loaded >= 1, "no user process loaded");
-    // Phase A: /bin/init now runs as a real ring-3 process and is expected to
-    // stay alive for the lifetime of the kernel, so we no longer require an
-    // exit status from it during self-tests.
     let processes = process::stats();
     ensure(
         processes.process_count >= 1,
@@ -95,22 +90,6 @@ fn run() {
         storage::partitions::self_test(),
         "partition table self-test failed",
     );
-    if storage::block::name().is_none() {
-        crate::println!("No system disk: skipping disk self-tests.");
-    } else if crate::boot_config::is_installer()
-        || !crate::fs::vfs::root_is_whole_disk()
-    {
-        crate::println!("Partitioned disk mode: skipping whole-disk ext2 self-tests.");
-    } else {
-        ensure(
-            !drivers::virtio_blk::is_present() || drivers::virtio_blk::self_test(),
-            "VirtIO block layer self-test failed",
-        );
-        ensure(
-            crate::fs::ext2::self_test().is_ok(),
-            "ext2 read-only parser self-test failed",
-        );
-    }
     ensure(
         crate::drivers::virtio_queue::self_test(),
         "VirtIO virtqueue layer self-test failed",
@@ -156,13 +135,6 @@ fn run() {
         scheduler.preemption_count
     );
     crate::println!(
-        "Userspace stats: {} process(es), {} syscall(s), init exit {:?}, last exit {:?}",
-        userspace.processes_loaded,
-        userspace.syscalls_handled,
-        userspace.init_exit_status,
-        userspace.last_exit_status
-    );
-    crate::println!(
         "Process table stats: {} process(es)",
         processes.process_count
     );
@@ -185,10 +157,9 @@ fn run() {
         net.udp_sockets
     );
     crate::println!(
-        "Time stats: boot unix {}, uptime {} ms, file timestamp counter {}",
+        "Time stats: boot unix {}, uptime {} ms",
         time.boot_unix_time,
-        time.uptime_millis,
-        time.file_timestamp_counter
+        time.uptime_millis
     );
     crate::println!(
         "Dynamic linker stats: {} librar(y/ies), {} symbol(s), {} relocation(s)",

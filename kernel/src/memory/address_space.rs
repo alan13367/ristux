@@ -257,10 +257,6 @@ impl AddressSpace {
         frame_allocator::free_frame(self.p4_frame);
     }
 
-    pub fn mapping_count(&self) -> usize {
-        self.pages.len()
-    }
-
     pub fn allows_user(&self, addr: usize, len: usize, access: UserAccess) -> bool {
         if len == 0 {
             return true;

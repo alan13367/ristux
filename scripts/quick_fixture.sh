@@ -247,6 +247,14 @@ case "$SCENARIO" in
       "^  /home/pkg_reboot_payload$"
     )
     ;;
+  files)
+    COMMANDS=("fs_check")
+    EXPECTS=("^fs_check: [0-9]* passed, 0 failed$")
+    ;;
+  big-files)
+    COMMANDS=("fs_check big")
+    EXPECTS=("^fs_check: big files are correct$")
+    ;;
   permissions)
     COMMANDS=("perm_check")
     EXPECTS=("^perm_check: [0-9]* passed, 0 failed$")
@@ -495,7 +503,7 @@ case "$SCENARIO" in
       "isig icanon echo iexten"
       "min 1 time 0"
       "intr = \\^C;"
-      "erase = \\^H;"
+      "erase = \\^\\?;"
       "eof = \\^D;"
       "susp = \\^Z;"
     )
@@ -1479,7 +1487,7 @@ case "$SCENARIO" in
       "^script-done$"
       "TTY canonical line ready: ./exec\\.sh alpha beta"
       "^shebang-alpha-beta$"
-      "^shell-/tmp/shscript/exec\\.sh$"
+      "^shell-\\./exec\\.sh$"
       "TTY canonical line ready: ./envexec\\.sh ok"
       "^envshebang-ok$"
     )
@@ -2583,7 +2591,7 @@ case "$SCENARIO" in
     EXPECTS=(
       "TTY canonical line ready: df"
       "^Filesystem    1K-blocks       Used   Available Use% Mounted on$"
-      "^ext2[ ][ ]*[0-9][0-9]*[ ][ ]*[0-9][0-9]*[ ][ ]*[0-9][0-9]*[ ][ ]*[0-9][0-9]*% /$"
+      "^/dev/vda[ ][ ]*[0-9][0-9]*[ ][ ]*[0-9][0-9]*[ ][ ]*[0-9][0-9]*[ ][ ]*[0-9][0-9]*% /$"
       "TTY canonical line ready: df /"
       "^/[ ][ ]*[0-9][0-9]*[ ][ ]*[0-9][0-9]*[ ][ ]*[0-9][0-9]*[ ][ ]*[0-9][0-9]*% /$"
       "^cc_statfs: root ok$"
@@ -3003,8 +3011,8 @@ send_text() {
       ':') printf 'sendkey shift-dot\n' ;;
       "'") printf 'sendkey minus\n' ;;
       '"') printf 'sendkey shift-2\n' ;;
-      '`') printf 'sendkey bracket_left\n' ;;
-      '#') printf 'sendkey shift-3\n' ;;
+      '`') printf 'sendkey bracket_left\nsendkey spc\n' ;;
+      '#') printf 'sendkey alt-3\n' ;;
       '!') printf 'sendkey shift-1\n' ;;
       '.') printf 'sendkey dot\n' ;;
       ',') printf 'sendkey comma\n' ;;
@@ -3243,7 +3251,7 @@ if [[ "$SCENARIO" == "ext2-reboot" ]]; then
     "^cc_ext2: reboot persistence ok$" \
     "^cc_ext2: verify done$" \
     "TTY canonical line ready: mount" \
-    "ext2 on /" \
+    "/dev/vda on / type ext2" \
     "tmpfs on /tmp"
   echo "ristux quick fixture '$SCENARIO' passed: $SERIAL_LOG $REBOOT_SERIAL_LOG"
   exit 0

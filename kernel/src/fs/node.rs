@@ -1,0 +1,185 @@
+//! What every filesystem has in common.
+
+use alloc::string::String;
+use core::fmt;
+
+use crate::security::{FileMetadata, GroupId, UserId};
+
+/// Number of a file within its filesystem.
+pub type Ino = u64;
+
+pub const NAME_MAX: usize = 255;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NodeKind {
+    File,
+    Directory,
+    Symlink,
+    Fifo,
+    Socket,
+    Device(DeviceKind),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceKind {
+    Null,
+    Zero,
+    Random,
+    URandom,
+    Console,
+    Serial,
+    Block(BlockDevice),
+    Keyboard,
+    Tty,
+    Ptmx,
+    PtySlave(usize),
+    Framebuffer,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlockDevice {
+    pub start_sector: u64,
+    pub sector_count: u64,
+}
+
+impl BlockDevice {
+    pub fn len(&self) -> u64 {
+        self.sector_count.saturating_mul(512)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NodeInfo {
+    pub ino: Ino,
+    pub kind: NodeKind,
+    pub metadata: FileMetadata,
+    pub size: u64,
+    pub links: u32,
+    /// Space on the disk, in units of 512 bytes.
+    pub sectors: u64,
+    /// Nanoseconds since 1970, like the others.
+    pub atime: u64,
+    pub mtime: u64,
+    pub ctime: u64,
+}
+
+impl NodeInfo {
+    pub fn is_dir(&self) -> bool {
+        self.kind == NodeKind::Directory
+    }
+}
+
+/// Something new in a directory. The caller has already decided who owns it.
+#[derive(Clone, Copy)]
+pub struct NewNode<'a> {
+    pub content: NewContent<'a>,
+    pub owner: UserId,
+    pub group: GroupId,
+    pub mode: u16,
+}
+
+#[derive(Clone, Copy)]
+pub enum NewContent<'a> {
+    File,
+    Directory,
+    Symlink(&'a str),
+    Fifo,
+}
+
+#[derive(Clone, Debug)]
+pub struct DirectoryEntry {
+    pub name: String,
+    pub ino: Ino,
+    pub kind: NodeKind,
+}
+
+/// A change of the times of a file, in nanoseconds since 1970. `None` keeps a time.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NewTimes {
+    pub atime: Option<u64>,
+    pub mtime: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct VolumeStats {
+    pub magic: u64,
+    pub block_size: u64,
+    pub blocks: u64,
+    pub blocks_free: u64,
+    pub files: u64,
+    pub files_free: u64,
+}
+
+pub type FsResult<T> = Result<T, VfsError>;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum VfsError {
+    NotFound,
+    NotDirectory,
+    IsDirectory,
+    NotEmpty,
+    BadFd,
+    Utf8,
+    Invalid,
+    AlreadyExists,
+    PermissionDenied,
+    /// Only the owner or root may do this, whatever the mode says.
+    NotOwner,
+    WouldBlock,
+    TooManyOpenFiles,
+    TooManyLinks,
+    TooManySymlinks,
+    NameTooLong,
+    NoSpace,
+    TooLarge,
+    OutOfMemory,
+    BrokenPipe,
+    NotSeekable,
+    CrossDevice,
+    ReadOnly,
+    Busy,
+    NoDevice,
+    Io,
+}
+
+impl fmt::Display for VfsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotFound => "not found",
+            Self::NotDirectory => "not a directory",
+            Self::IsDirectory => "is a directory",
+            Self::NotEmpty => "directory not empty",
+            Self::BadFd => "bad file descriptor",
+            Self::Utf8 => "invalid utf-8",
+            Self::Invalid => "invalid argument",
+            Self::AlreadyExists => "already exists",
+            Self::PermissionDenied => "permission denied",
+            Self::NotOwner => "not the owner",
+            Self::WouldBlock => "would block",
+            Self::TooManyOpenFiles => "too many open files",
+            Self::TooManyLinks => "too many links",
+            Self::TooManySymlinks => "too many levels of symbolic links",
+            Self::NameTooLong => "file name too long",
+            Self::NoSpace => "no space left on device",
+            Self::TooLarge => "file too large",
+            Self::OutOfMemory => "out of memory",
+            Self::BrokenPipe => "broken pipe",
+            Self::NotSeekable => "illegal seek",
+            Self::CrossDevice => "not on the same filesystem",
+            Self::ReadOnly => "read-only filesystem",
+            Self::Busy => "in use",
+            Self::NoDevice => "no such device",
+            Self::Io => "input/output error",
+        })
+    }
+}
+
+/// A zeroed buffer, or an error if there is no memory for it.
+pub fn buffer(len: usize) -> FsResult<alloc::vec::Vec<u8>> {
+    let mut bytes = alloc::vec::Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| VfsError::OutOfMemory)?;
+    bytes.resize(len, 0);
+    Ok(bytes)
+}

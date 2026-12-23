@@ -8,6 +8,7 @@ const BLOCK: usize = 4096;
 const BLOCKS_PER_GROUP: u32 = 32768;
 const DESCRIPTOR: usize = 32;
 const DESCRIPTORS_PER_BLOCK: u32 = (BLOCK / DESCRIPTOR) as u32;
+const INODE_SIZE: u16 = 256;
 const SUPERBLOCK: usize = 1024;
 /// Blocks copied at a time.
 const CHUNK: u32 = 256;
@@ -40,7 +41,7 @@ impl Image {
         if get_u16(&superblock, 56) != 0xef53
             || get_u32(&superblock, 24) != 2
             || get_u32(&superblock, 32) != BLOCKS_PER_GROUP
-            || get_u16(&superblock, 88) != 128
+            || get_u16(&superblock, 88) != INODE_SIZE
             // Features: file types in directories, and few superblock copies.
             || [92, 96, 100].map(|offset| get_u32(&superblock, offset)) != [0, 2, 1]
             || inodes_per_group > CHUNK * 16
@@ -68,7 +69,7 @@ impl Image {
             .min(max_blocks)
             .min(u64::from(u32::MAX)) as u32;
 
-        let inode_table_blocks = inodes_per_group * 128 / BLOCK as u32;
+        let inode_table_blocks = inodes_per_group * u32::from(INODE_SIZE) / BLOCK as u32;
         let rest = blocks % BLOCKS_PER_GROUP;
         let table_blocks = blocks
             .div_ceil(BLOCKS_PER_GROUP)

@@ -17,28 +17,26 @@ pub mod sys;
 /// `argv` is a pointer to an array of `*const u8` C-strings, terminated by a
 /// NULL pointer. `argc` is the count (excluding the trailing NULL).
 pub fn argv_slice(argc: usize, argv: *const *const u8) -> alloc::vec::Vec<&'static [u8]> {
-    use alloc::vec::Vec;
-    let mut out = Vec::with_capacity(argc);
-    if argv.is_null() {
-        return out;
+    let mut arguments = envp_slice(argv);
+    arguments.truncate(argc);
+    arguments
+}
+
+/// The strings of a list that ends with a null pointer, such as the environment
+/// that a program gets when it starts.
+pub fn envp_slice(list: *const *const u8) -> alloc::vec::Vec<&'static [u8]> {
+    let mut strings = alloc::vec::Vec::new();
+    if list.is_null() {
+        return strings;
     }
-    for i in 0..argc {
-        unsafe {
-            let p = *argv.add(i);
-            if p.is_null() {
-                break;
-            }
-            let mut len = 0usize;
-            while *p.add(len) != 0 {
-                len += 1;
-                if len > 4096 {
-                    break;
-                }
-            }
-            out.push(core::slice::from_raw_parts(p, len));
+    // SAFETY: the kernel ends the list with a null pointer and each string with a
+    // zero byte, and both stay on the stack as long as the program runs.
+    unsafe {
+        while let Some(string) = (*list.add(strings.len())).as_ref() {
+            strings.push(core::ffi::CStr::from_ptr(core::ptr::from_ref(string).cast()).to_bytes());
         }
     }
-    out
+    strings
 }
 
 /// Defines `_start` for a binary, wiring it to a user-provided `main` returning

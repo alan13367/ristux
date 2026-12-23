@@ -821,16 +821,6 @@ pub fn poll_devices() {
     }
 }
 
-pub fn udp_bind(local_port: u16) -> Option<usize> {
-    let socket = udp_socket_open(local_port)?;
-    crate::println!(
-        "UDP socket {} bound to local port {}.",
-        socket.0,
-        udp_socket_local_port(socket).unwrap_or(local_port)
-    );
-    Some(socket.0)
-}
-
 pub(crate) fn udp_socket_open(local_port: u16) -> Option<SocketId> {
     let mut guard = NET_STACK.lock();
     let stack = guard.as_mut()?;
@@ -938,43 +928,6 @@ pub(crate) fn icmp_socket_readable(socket: IcmpSocketId) -> bool {
         .get(socket.0)
         .map(|socket| !socket.inbox.is_empty())
         .unwrap_or(false)
-}
-
-pub fn udp_send(socket: usize, dst_ip: [u8; 4], dst_port: u16, payload: &[u8]) -> bool {
-    let socket = SocketId(socket);
-    let dst_ip = Ipv4Addr(dst_ip);
-    if !udp_socket_send(socket, dst_ip, dst_port, payload) {
-        return false;
-    }
-
-    crate::println!(
-        "UDP socket {} sent {} byte(s) to {}.{}.{}.{}:{}.",
-        socket.0,
-        payload.len(),
-        dst_ip.0[0],
-        dst_ip.0[1],
-        dst_ip.0[2],
-        dst_ip.0[3],
-        dst_port
-    );
-    true
-}
-
-pub fn udp_recv(socket: usize, output: &mut [u8]) -> Option<usize> {
-    let datagram = udp_socket_recv(SocketId(socket))?;
-    let count = datagram.payload.len().min(output.len());
-    output[..count].copy_from_slice(&datagram.payload[..count]);
-    crate::println!(
-        "UDP socket {} received {} byte(s) from {}.{}.{}.{}:{}.",
-        socket,
-        count,
-        datagram.src.0[0],
-        datagram.src.0[1],
-        datagram.src.0[2],
-        datagram.src.0[3],
-        datagram.src_port
-    );
-    Some(count)
 }
 
 pub fn drive_tcp(tcp_stack: &mut tcp::TcpStack) -> bool {

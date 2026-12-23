@@ -1,10 +1,12 @@
 use alloc::vec::Vec;
 
 use crate::{
-    arch::x86_64::{interrupts, port},
+    arch::x86_64::{interrupts, port, tsc},
     config,
     sync::spinlock::SpinLock,
 };
+
+pub const NANOS: u64 = 1_000_000_000;
 
 static TIMEKEEPER: SpinLock<Timekeeper> = SpinLock::new(Timekeeper::empty());
 
@@ -22,7 +24,6 @@ pub struct RtcTime {
 pub struct TimeStats {
     pub boot_unix_time: u64,
     pub uptime_millis: u64,
-    pub file_timestamp_counter: u64,
 }
 
 pub struct TimerQueue {
@@ -39,7 +40,8 @@ struct Timekeeper {
     boot_rtc: RtcTime,
     boot_unix_time: u64,
     boot_tick: u64,
-    file_timestamp_counter: u64,
+    /// Time since 1970 when the CPU clock was at 0.
+    clock_start: u64,
 }
 
 impl RtcTime {
@@ -61,7 +63,7 @@ impl Timekeeper {
             boot_rtc: RtcTime::zero(),
             boot_unix_time: 0,
             boot_tick: 0,
-            file_timestamp_counter: 0,
+            clock_start: 0,
         }
     }
 }
@@ -103,7 +105,7 @@ pub fn init() {
         boot_rtc: rtc,
         boot_unix_time,
         boot_tick,
-        file_timestamp_counter: boot_unix_time,
+        clock_start: boot_unix_time * NANOS - clock_nanos(),
     };
     crate::println!(
         "RTC wall clock: {:04}-{:02}-{:02} {:02}:{:02}:{:02}",
@@ -122,10 +124,7 @@ pub fn wall_clock() -> RtcTime {
 }
 
 pub fn unix_time() -> u64 {
-    let state = *TIMEKEEPER.lock();
-    state
-        .boot_unix_time
-        .saturating_add(ticks_since_boot(state) / config::PIT_TARGET_HZ as u64)
+    now_nanos() / NANOS
 }
 
 pub fn monotonic_ticks() -> u64 {
@@ -138,21 +137,22 @@ pub fn uptime_ticks() -> u64 {
 }
 
 pub fn uptime_millis() -> u64 {
-    let state = *TIMEKEEPER.lock();
-    ticks_since_boot(state).saturating_mul(1000) / config::PIT_TARGET_HZ as u64
+    uptime_nanos() / 1_000_000
 }
 
-pub fn filesystem_timestamp() -> u64 {
-    let mut state = TIMEKEEPER.lock();
-    let now = state
-        .boot_unix_time
-        .saturating_add(ticks_since_boot(*state) / config::PIT_TARGET_HZ as u64);
-    if now > state.file_timestamp_counter {
-        state.file_timestamp_counter = now;
-    } else {
-        state.file_timestamp_counter = state.file_timestamp_counter.saturating_add(1);
-    }
-    state.file_timestamp_counter
+/// Nanoseconds since the start, which setting the clock does not change.
+pub fn uptime_nanos() -> u64 {
+    clock_nanos()
+}
+
+/// Nanoseconds since 1970.
+pub fn now_nanos() -> u64 {
+    TIMEKEEPER.lock().clock_start + clock_nanos()
+}
+
+fn clock_nanos() -> u64 {
+    tsc::elapsed(NANOS)
+        .unwrap_or_else(|| monotonic_ticks() * (NANOS / config::PIT_TARGET_HZ as u64))
 }
 
 pub fn stats() -> TimeStats {
@@ -160,7 +160,6 @@ pub fn stats() -> TimeStats {
     TimeStats {
         boot_unix_time: state.boot_unix_time,
         uptime_millis: uptime_millis(),
-        file_timestamp_counter: state.file_timestamp_counter,
     }
 }
 
@@ -239,11 +238,10 @@ fn self_test() {
         panic!("time() syscall source is before 2020");
     }
 
-    let first_stamp = filesystem_timestamp();
-    let second_stamp = filesystem_timestamp();
-    if second_stamp <= first_stamp {
-        panic!("filesystem timestamp self-test failed");
+    let first = now_nanos();
+    if now_nanos() < first || first / NANOS != unix_time() && first / NANOS + 1 != unix_time() {
+        panic!("clock self-test failed");
     }
 
-    crate::println!("Timekeeping self-test passed: monotonic timers, time(), file timestamps.");
+    crate::println!("Timekeeping self-test passed: monotonic timers, time().");
 }

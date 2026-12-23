@@ -80,6 +80,9 @@ pub const NR_FSTATFS: usize = 138;
 pub const NR_ARCH_PRCTL: usize = 158;
 pub const NR_SETRLIMIT: usize = 160;
 pub const NR_MOUNT: usize = 165;
+pub const NR_UMOUNT2: usize = 166;
+pub const NR_FLOCK: usize = 73;
+pub const NR_FCHDIR: usize = 81;
 pub const NR_REBOOT: usize = 169;
 pub const NR_TIME: usize = 201;
 pub const NR_FUTEX: usize = 202;
@@ -1233,6 +1236,21 @@ pub fn mount(source: *const u8, target: *const u8, fstype: *const u8) -> isize {
 }
 
 #[inline]
+pub fn umount(target: *const u8) -> isize {
+    unsafe { syscall2(NR_UMOUNT2, target as usize, 0) }
+}
+
+#[inline]
+pub fn flock(fd: i32, operation: i32) -> isize {
+    unsafe { syscall2(NR_FLOCK, fd as usize, operation as usize) }
+}
+
+#[inline]
+pub fn fchdir(fd: i32) -> isize {
+    unsafe { syscall1(NR_FCHDIR, fd as usize) }
+}
+
+#[inline]
 pub fn uname(buf: *mut UtsName) -> isize {
     unsafe { syscall1(NR_UNAME, buf as usize) }
 }
@@ -1344,14 +1362,9 @@ pub fn getrandom(buf: &mut [u8], flags: u32) -> isize {
 
 #[inline]
 pub fn rt_sigaction(signum: usize, handler: usize) -> isize {
-    unsafe {
-        syscall3(
-            NR_RT_SIGACTION,
-            signum,
-            &handler as *const usize as usize,
-            0,
-        )
-    }
+    // The handler, the signals to block meanwhile, and the flags.
+    let action = [handler, 0, 0];
+    unsafe { syscall3(NR_RT_SIGACTION, signum, action.as_ptr() as usize, 0) }
 }
 
 #[inline]

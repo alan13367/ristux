@@ -18,6 +18,7 @@ const FD_STDERR: i32 = 2;
 const TIOCSPGRP: usize = 0x5410;
 const TCGETS: usize = 0x5401;
 const TCSETS: usize = 0x5402;
+const TIOCGWINSZ: usize = 0x5413;
 const TERMIOS_SIZE: usize = 60;
 const TERMIOS_LFLAG: usize = 12;
 const TERMIOS_CC: usize = 17;
@@ -27,6 +28,7 @@ const ISIG: u32 = 0x0001;
 const ICANON: u32 = 0x0002;
 const ECHO: u32 = 0x0008;
 const IEXTEN: u32 = 0x8000;
+const WNOHANG: i32 = 1;
 const WUNTRACED: i32 = 2;
 const STOPPED_STATUS: i32 = 0x7f;
 const SIGCONT: u8 = 18;
@@ -37,8 +39,7 @@ const HISTORY_LIMIT: usize = 64;
 
 const BUILTIN_NAMES: [&[u8]; 17] = [
     b"exit", b"cd", b".", b"source", b"return", b"unset", b"export", b"read", b"shift", b"set",
-    b"jobs", b"fg", b"bg", b"command", b":", b"type",
-    b"umask",
+    b"jobs", b"fg", b"bg", b"command", b":", b"type", b"umask",
 ];
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -49,7 +50,12 @@ enum JobState {
 
 struct Job {
     id: usize,
-    pid: isize,
+    /// Process group of the whole pipeline, so that keys like Ctrl-C reach all of it.
+    group: isize,
+    /// Those that have not ended, in the order of the pipeline.
+    pids: Vec<isize>,
+    /// Exit status of the last command of the pipeline, once it ended.
+    status: i32,
     command: Vec<u8>,
     state: JobState,
 }
@@ -91,6 +97,8 @@ struct Stage {
 struct LexToken {
     bytes: Vec<u8>,
     has_unquoted_glob: bool,
+    /// A number directly before `<` or `>`, which names a descriptor.
+    names_fd: bool,
 }
 
 #[derive(Clone)]
@@ -397,30 +405,6 @@ fn cstr(s: &[u8]) -> Vec<u8> {
     v.extend_from_slice(s);
     v.push(0);
     v
-}
-
-fn envp_slice(envp: *const *const u8) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    if envp.is_null() {
-        return out;
-    }
-    for index in 0..128usize {
-        unsafe {
-            let p = *envp.add(index);
-            if p.is_null() {
-                break;
-            }
-            let mut len = 0usize;
-            while *p.add(len) != 0 {
-                len += 1;
-                if len > 4096 {
-                    break;
-                }
-            }
-            out.push(core::slice::from_raw_parts(p, len).to_vec());
-        }
-    }
-    out
 }
 
 fn parse_status(bytes: &[u8]) -> Option<i32> {
@@ -1270,6 +1254,7 @@ fn push_token(tokens: &mut Vec<LexToken>, cur: &mut Vec<u8>, has_unquoted_glob: 
         tokens.push(LexToken {
             bytes: core::mem::take(cur),
             has_unquoted_glob: *has_unquoted_glob,
+            names_fd: false,
         });
         *has_unquoted_glob = false;
     }
@@ -1312,17 +1297,23 @@ fn lex_segment(segment: &[u8], env: &ShellEnv, last_status: i32) -> Vec<LexToken
                 push_token(&mut tokens, &mut cur, &mut has_unquoted_glob);
             }
             b'<' | b'>' if quote == 0 => {
+                let is_adjacent = !cur.is_empty();
                 push_token(&mut tokens, &mut cur, &mut has_unquoted_glob);
+                if let Some(before) = tokens.last_mut() {
+                    before.names_fd = is_adjacent;
+                }
                 if b == b'>' && i + 1 < segment.len() && segment[i + 1] == b'>' {
                     tokens.push(LexToken {
                         bytes: b">>".to_vec(),
                         has_unquoted_glob: false,
+                        names_fd: false,
                     });
                     i += 1;
                 } else {
                     tokens.push(LexToken {
                         bytes: vec![b],
                         has_unquoted_glob: false,
+                        names_fd: false,
                     });
                 }
             }
@@ -1331,6 +1322,7 @@ fn lex_segment(segment: &[u8], env: &ShellEnv, last_status: i32) -> Vec<LexToken
                 tokens.push(LexToken {
                     bytes: vec![b],
                     has_unquoted_glob: false,
+                    names_fd: false,
                 });
             }
             b'*' | b'?' if quote == 0 => {
@@ -1360,7 +1352,9 @@ fn parse_stage(segment: &[u8], env: &mut ShellEnv, last_status: i32) -> (Stage, 
         }
         let mut redir_fd = None;
         let mut redir_op_index = i;
-        if let Some(fd) = parse_redirect_fd(tokens[i].bytes.as_slice()) {
+        if let Some(fd) =
+            parse_redirect_fd(tokens[i].bytes.as_slice()).filter(|_| tokens[i].names_fd)
+        {
             if i + 1 < tokens.len() && matches!(tokens[i + 1].bytes.as_slice(), b"<" | b">" | b">>")
             {
                 redir_fd = Some(fd);
@@ -1402,6 +1396,7 @@ fn parse_stage(segment: &[u8], env: &mut ShellEnv, last_status: i32) -> (Stage, 
         let token = LexToken {
             bytes: core::mem::take(&mut tokens[i].bytes),
             has_unquoted_glob: tokens[i].has_unquoted_glob,
+            names_fd: false,
         };
         for tok in expand_argv_token(token, env) {
             if !tok.is_empty() {
@@ -1424,18 +1419,62 @@ fn set_tty_foreground(pgrp: isize) {
     let _ = sys::ioctl(FD_STDIN, TIOCSPGRP, &raw as *const u32 as usize);
 }
 
-fn wait_foreground(pid: isize) -> ForegroundResult {
-    let mut status: i32 = 0;
-    let r = sys::wait4(pid, &mut status as *mut i32, WUNTRACED, 0);
-    if r >= 0 {
-        if (status & 0xff) == STOPPED_STATUS {
-            ForegroundResult::Stopped(((status >> 8) & 0xff) as u8)
-        } else {
-            ForegroundResult::Exited(sys::exit_code(status))
+/// Collects the processes of a job that ended, and waits for the others unless
+/// `flags` say otherwise.
+fn wait_job(job: &mut Job, flags: i32) -> ForegroundResult {
+    while let Some(pid) = job.pids.first().copied() {
+        let mut status: i32 = 0;
+        let waited = sys::wait4(pid, &raw mut status, flags, 0);
+        if waited == 0 {
+            break;
         }
-    } else {
-        ForegroundResult::Exited(1)
+        if waited > 0 && (status & 0xff) == STOPPED_STATUS {
+            job.state = JobState::Stopped;
+            return ForegroundResult::Stopped(((status >> 8) & 0xff) as u8);
+        }
+        job.status = if waited > 0 {
+            sys::exit_code(status)
+        } else {
+            1
+        };
+        job.pids.remove(0);
     }
+    ForegroundResult::Exited(job.status)
+}
+
+/// Lets a job have the terminal until it ends or stops.
+fn run_in_foreground(mut job: Job, jobs: &mut Vec<Job>) -> i32 {
+    let shell_group = sys::getpgrp();
+    set_tty_foreground(job.group);
+    if job.state == JobState::Stopped {
+        continue_job(&job);
+        job.state = JobState::Running;
+    }
+    let result = wait_job(&mut job, WUNTRACED);
+    set_tty_foreground(shell_group);
+    match result {
+        ForegroundResult::Exited(status) => status,
+        ForegroundResult::Stopped(signal) => {
+            print_job(&job);
+            jobs.push(job);
+            stopped_status(signal)
+        }
+    }
+}
+
+/// Reports the background jobs that ended.
+fn report_ended_jobs(jobs: &mut Vec<Job>) {
+    jobs.retain_mut(|job| {
+        if job.state == JobState::Running {
+            let _ = wait_job(job, WUNTRACED | WNOHANG);
+        }
+        if job.pids.is_empty() {
+            let id = job.id.to_string();
+            let line = [b"[", id.as_bytes(), b"] Done ", &job.command, b"\n"].concat();
+            let _ = write_all(FD_STDOUT, &line);
+        }
+        !job.pids.is_empty()
+    });
 }
 
 fn print_job(job: &Job) {
@@ -1455,9 +1494,7 @@ fn stopped_status(signal: u8) -> i32 {
 }
 
 fn continue_job(job: &Job) {
-    if job.pid > 0 {
-        let _ = sys::kill(-job.pid, SIGCONT);
-    }
+    let _ = sys::kill(-job.group, SIGCONT);
 }
 
 fn assign_read_fields(env: &mut ShellEnv, names: &[Vec<u8>], line: &[u8]) {
@@ -1585,7 +1622,11 @@ struct PromptTerminal {
 enum PromptKey {
     Byte(u8),
     Backspace,
+    Clear,
     Delete,
+    DeleteToEnd,
+    DeleteToStart,
+    DeleteWord,
     Down,
     End,
     Enter,
@@ -1645,8 +1686,14 @@ fn write_all(fd: i32, mut bytes: &[u8]) -> bool {
     true
 }
 
+/// Copies a command to the serial log, for tests that started the kernel with
+/// `log=input`.
 fn log_interactive_line(line: &[u8]) {
-    if line.is_empty() {
+    let options = read_file(b"/proc/cmdline").unwrap_or_default();
+    let is_wanted = options
+        .split(|byte| byte.is_ascii_whitespace())
+        .any(|option| option == b"log=input");
+    if line.is_empty() || !is_wanted {
         return;
     }
     let path = cstr(SERIAL_LOG_PATH);
@@ -1998,20 +2045,129 @@ fn common_replacement(candidates: &[CompletionCandidate]) -> Vec<u8> {
     first.replacement[..len].to_vec()
 }
 
-fn redraw_prompt(prompt: &[u8], line: &[u8], cursor: usize) {
-    let _ = write_all(FD_STDOUT, b"\r");
-    let _ = write_all(FD_STDOUT, prompt);
-    let _ = write_all(FD_STDOUT, line);
-    let _ = write_all(FD_STDOUT, b"\x1b[K");
-    let back = line.len().saturating_sub(cursor);
-    if back > 0 {
-        let seq = alloc::format!("\x1b[{}D", back);
-        let _ = write_all(FD_STDOUT, seq.as_bytes());
+/// The line being typed, as it is on the screen. It may cover several rows.
+struct LineView<'a> {
+    prompt: &'a [u8],
+    columns: usize,
+    /// Row of the cursor, counted from the one with the prompt.
+    row: usize,
+}
+
+impl<'a> LineView<'a> {
+    fn new(prompt: &'a [u8]) -> Self {
+        let mut size = [0u8; 8];
+        let known = sys::ioctl(FD_STDOUT, TIOCGWINSZ, size.as_mut_ptr() as usize) >= 0;
+        let columns = usize::from(u16::from_le_bytes([size[2], size[3]]));
+        Self {
+            prompt,
+            columns: if known && columns > 0 { columns } else { 80 },
+            row: 0,
+        }
+    }
+
+    /// Row and column after some text of the line.
+    fn position(&self, text: &[u8]) -> (usize, usize) {
+        let cells = display_width(self.prompt) + display_width(text);
+        (cells / self.columns, cells % self.columns)
+    }
+
+    /// Terminals move to the next row only with the next character.
+    fn wrap(&self, output: &mut Vec<u8>, text: &[u8]) {
+        if self.position(text).1 == 0 && !text.is_empty() {
+            output.extend_from_slice(b" \r");
+        }
+    }
+
+    fn redraw(&mut self, line: &[u8], cursor: usize) {
+        let mut output = Vec::new();
+        move_cursor(&mut output, self.row, b'A');
+        output.push(b'\r');
+        output.extend_from_slice(self.prompt);
+        output.extend_from_slice(line);
+        self.wrap(&mut output, line);
+        output.extend_from_slice(b"\x1b[J");
+        let (row, column) = self.position(&line[..cursor]);
+        if cursor < line.len() {
+            move_cursor(&mut output, self.position(line).0 - row, b'A');
+            output.push(b'\r');
+            move_cursor(&mut output, column, b'C');
+        }
+        self.row = row;
+        let _ = write_all(FD_STDOUT, &output);
+    }
+
+    /// Shows a byte that was added at the end of the line.
+    fn append(&mut self, line: &[u8]) {
+        let mut output = line[line.len() - 1..].to_vec();
+        self.wrap(&mut output, line);
+        self.row = self.position(line).0;
+        let _ = write_all(FD_STDOUT, &output);
+    }
+
+    /// Goes below the line, for other output.
+    fn leave(&mut self, line: &[u8], cursor: usize) {
+        if cursor < line.len() {
+            self.redraw(line, line.len());
+        }
+        let _ = write_all(FD_STDOUT, b"\n");
+        self.row = 0;
     }
 }
 
+fn move_cursor(output: &mut Vec<u8>, count: usize, direction: u8) {
+    if count > 0 {
+        output.extend_from_slice(alloc::format!("\x1b[{count}").as_bytes());
+        output.push(direction);
+    }
+}
+
+/// Whether a byte belongs to the character before it, in UTF-8.
+fn is_continuation(byte: u8) -> bool {
+    byte & 0xc0 == 0x80
+}
+
+/// Cells that text takes on the last line that it covers.
+fn display_width(text: &[u8]) -> usize {
+    let start = text.iter().rposition(|byte| *byte == b'\n');
+    let mut rest = &text[start.map_or(0, |newline| newline + 1)..];
+    let mut width = 0;
+    while let Some((byte, after)) = rest.split_first() {
+        rest = after;
+        if *byte == 0x1b && rest.first() == Some(&b'[') {
+            // Colors take no space.
+            let end = rest[1..]
+                .iter()
+                .position(|byte| (0x40..=0x7e).contains(byte));
+            rest = end.map_or(&[], |end| &rest[end + 2..]);
+        } else if *byte >= b' ' && !is_continuation(*byte) {
+            width += 1;
+        }
+    }
+    width
+}
+
+fn previous_char(line: &[u8], cursor: usize) -> usize {
+    line[..cursor]
+        .iter()
+        .rposition(|byte| !is_continuation(*byte))
+        .unwrap_or(0)
+}
+
+fn next_char(line: &[u8], cursor: usize) -> usize {
+    let rest = line.get(cursor + 1..).unwrap_or_default();
+    let more = rest.iter().take_while(|byte| is_continuation(**byte));
+    (cursor + 1 + more.count()).min(line.len())
+}
+
+/// Where the word before the cursor begins.
+fn previous_word(line: &[u8], cursor: usize) -> usize {
+    let end = line[..cursor].iter().rposition(|byte| *byte != b' ');
+    end.and_then(|end| line[..end].iter().rposition(|byte| *byte == b' '))
+        .map_or(0, |space| space + 1)
+}
+
 fn replace_current_token(
-    prompt: &[u8],
+    view: &mut LineView,
     line: &mut Vec<u8>,
     cursor: &mut usize,
     token_start: usize,
@@ -2022,16 +2178,16 @@ fn replace_current_token(
         line.insert(token_start + offset, byte);
     }
     *cursor = token_start + replacement.len();
-    redraw_prompt(prompt, line, *cursor);
+    view.redraw(line, *cursor);
 }
 
 fn print_completion_candidates(
-    prompt: &[u8],
+    view: &mut LineView,
     line: &[u8],
     cursor: usize,
     candidates: &[CompletionCandidate],
 ) {
-    let _ = write_all(FD_STDOUT, b"\n");
+    view.leave(line, cursor);
     for (index, candidate) in candidates.iter().enumerate() {
         if index != 0 {
             let _ = write_all(FD_STDOUT, b"  ");
@@ -2039,10 +2195,10 @@ fn print_completion_candidates(
         let _ = write_all(FD_STDOUT, &candidate.display);
     }
     let _ = write_all(FD_STDOUT, b"\n");
-    redraw_prompt(prompt, line, cursor);
+    view.redraw(line, cursor);
 }
 
-fn complete_line(line: &mut Vec<u8>, cursor: &mut usize, prompt: &[u8], env: &ShellEnv) {
+fn complete_line(line: &mut Vec<u8>, cursor: &mut usize, view: &mut LineView, env: &ShellEnv) {
     let ctx = completion_context(&line[..*cursor]);
     let candidates = completion_candidates(&ctx, env);
     if candidates.is_empty() {
@@ -2052,15 +2208,15 @@ fn complete_line(line: &mut Vec<u8>, cursor: &mut usize, prompt: &[u8], env: &Sh
         let candidate = &candidates[0];
         let mut replacement = candidate.replacement.clone();
         replacement.push(if candidate.is_dir { b'/' } else { b' ' });
-        replace_current_token(prompt, line, cursor, ctx.token_start, &replacement);
+        replace_current_token(view, line, cursor, ctx.token_start, &replacement);
         return;
     }
 
     let common = common_replacement(&candidates);
     if common.len() > ctx.token.len() {
-        replace_current_token(prompt, line, cursor, ctx.token_start, &common);
+        replace_current_token(view, line, cursor, ctx.token_start, &common);
     } else {
-        print_completion_candidates(prompt, line, *cursor, &candidates);
+        print_completion_candidates(view, line, *cursor, &candidates);
     }
 }
 
@@ -2084,28 +2240,34 @@ fn read_prompt_byte_blocking() -> Option<u8> {
     }
 }
 
+/// Reads the rest of a key that sends more than one byte. Unknown ones are
+/// read to their end and ignored.
 fn read_escape_key() -> Option<PromptKey> {
-    let Some(second) = read_prompt_byte_once()? else {
-        return None;
-    };
-    if second != b'[' {
+    let introducer = read_prompt_byte_once()??;
+    if introducer != b'[' && introducer != b'O' {
         return None;
     }
-    let Some(third) = read_prompt_byte_once()? else {
-        return None;
-    };
-    match third {
-        b'A' => Some(PromptKey::Up),
-        b'B' => Some(PromptKey::Down),
-        b'C' => Some(PromptKey::Right),
-        b'D' => Some(PromptKey::Left),
-        b'F' => Some(PromptKey::End),
-        b'H' => Some(PromptKey::Home),
-        b'3' => match read_prompt_byte_once()? {
-            Some(b'~') => Some(PromptKey::Delete),
+    let mut number = 0usize;
+    loop {
+        let byte = read_prompt_byte_once()??;
+        return match (byte, number) {
+            (b'0'..=b'9', _) => {
+                number = number.saturating_mul(10) + usize::from(byte - b'0');
+                continue;
+            }
+            (b';', _) => {
+                number = 0;
+                continue;
+            }
+            (b'A', _) => Some(PromptKey::Up),
+            (b'B', _) => Some(PromptKey::Down),
+            (b'C', _) => Some(PromptKey::Right),
+            (b'D', _) => Some(PromptKey::Left),
+            (b'F', _) | (b'~', 4) => Some(PromptKey::End),
+            (b'H', _) | (b'~', 1) => Some(PromptKey::Home),
+            (b'~', 3) => Some(PromptKey::Delete),
             _ => None,
-        },
-        _ => None,
+        };
     }
 }
 
@@ -2116,9 +2278,25 @@ fn read_prompt_key() -> Option<PromptKey> {
         b'\t' => Some(PromptKey::Tab),
         0x08 | 0x7f => Some(PromptKey::Backspace),
         0x1b => read_escape_key(),
+        0x01 => Some(PromptKey::Home),
+        0x05 => Some(PromptKey::End),
+        0x0b => Some(PromptKey::DeleteToEnd),
+        0x0c => Some(PromptKey::Clear),
+        0x15 => Some(PromptKey::DeleteToStart),
+        0x17 => Some(PromptKey::DeleteWord),
         byte if byte >= 0x20 || byte == 0x03 || byte == 0x04 => Some(PromptKey::Byte(byte)),
         _ => None,
     }
+}
+
+/// Whether more was typed or pasted already, so that showing this can wait.
+fn input_is_waiting() -> bool {
+    let mut stdin = sys::PollFd {
+        fd: FD_STDIN,
+        events: sys::POLLIN,
+        revents: 0,
+    };
+    sys::poll(&raw mut stdin, 1, 0) > 0
 }
 
 fn mark_history_edit(history_index: &mut usize, history_len: usize) {
@@ -2136,6 +2314,7 @@ fn read_interactive_line(
     };
 
     let _ = write_all(FD_STDOUT, prompt);
+    let mut view = LineView::new(prompt);
     let mut line = Vec::new();
     let mut cursor = 0usize;
     let mut history_index = history.len();
@@ -2146,47 +2325,56 @@ fn read_interactive_line(
         };
         match key {
             PromptKey::Enter => {
-                let _ = write_all(FD_STDOUT, b"\n");
+                view.leave(&line, cursor);
                 return Some((line, true));
             }
             PromptKey::Tab => {
-                complete_line(&mut line, &mut cursor, prompt, env);
+                complete_line(&mut line, &mut cursor, &mut view, env);
                 mark_history_edit(&mut history_index, history.len());
             }
-            PromptKey::Backspace => {
-                if cursor > 0 {
-                    cursor -= 1;
-                    line.remove(cursor);
+            PromptKey::Backspace
+            | PromptKey::Delete
+            | PromptKey::DeleteToEnd
+            | PromptKey::DeleteToStart
+            | PromptKey::DeleteWord => {
+                let range = match key {
+                    PromptKey::Backspace => previous_char(&line, cursor)..cursor,
+                    PromptKey::Delete => cursor..next_char(&line, cursor),
+                    PromptKey::DeleteToEnd => cursor..line.len(),
+                    PromptKey::DeleteToStart => 0..cursor,
+                    _ => previous_word(&line, cursor)..cursor,
+                };
+                if !range.is_empty() {
+                    cursor = range.start;
+                    line.drain(range);
                     mark_history_edit(&mut history_index, history.len());
-                    redraw_prompt(prompt, &line, cursor);
+                    view.redraw(&line, cursor);
                 }
             }
-            PromptKey::Delete => {
-                if cursor < line.len() {
-                    line.remove(cursor);
-                    mark_history_edit(&mut history_index, history.len());
-                    redraw_prompt(prompt, &line, cursor);
-                }
+            PromptKey::Clear => {
+                let _ = write_all(FD_STDOUT, b"\x1b[H\x1b[2J");
+                view.row = 0;
+                view.redraw(&line, cursor);
             }
             PromptKey::Left => {
                 if cursor > 0 {
-                    cursor -= 1;
-                    let _ = write_all(FD_STDOUT, b"\x1b[D");
+                    cursor = previous_char(&line, cursor);
+                    view.redraw(&line, cursor);
                 }
             }
             PromptKey::Right => {
                 if cursor < line.len() {
-                    cursor += 1;
-                    let _ = write_all(FD_STDOUT, b"\x1b[C");
+                    cursor = next_char(&line, cursor);
+                    view.redraw(&line, cursor);
                 }
             }
             PromptKey::Home => {
                 cursor = 0;
-                redraw_prompt(prompt, &line, cursor);
+                view.redraw(&line, cursor);
             }
             PromptKey::End => {
                 cursor = line.len();
-                redraw_prompt(prompt, &line, cursor);
+                view.redraw(&line, cursor);
             }
             PromptKey::Up => {
                 if history.is_empty() || history_index == 0 {
@@ -2198,7 +2386,7 @@ fn read_interactive_line(
                 history_index -= 1;
                 line = history[history_index].clone();
                 cursor = line.len();
-                redraw_prompt(prompt, &line, cursor);
+                view.redraw(&line, cursor);
             }
             PromptKey::Down => {
                 if history_index >= history.len() {
@@ -2211,10 +2399,11 @@ fn read_interactive_line(
                     line = history[history_index].clone();
                 }
                 cursor = line.len();
-                redraw_prompt(prompt, &line, cursor);
+                view.redraw(&line, cursor);
             }
             PromptKey::Byte(0x03) => {
-                let _ = write_all(FD_STDOUT, b"^C\n");
+                let _ = write_all(FD_STDOUT, b"^C");
+                view.leave(&line, cursor);
                 return Some((Vec::new(), true));
             }
             PromptKey::Byte(0x04) => {
@@ -2226,7 +2415,11 @@ fn read_interactive_line(
                 line.insert(cursor, byte);
                 cursor += 1;
                 mark_history_edit(&mut history_index, history.len());
-                redraw_prompt(prompt, &line, cursor);
+                if cursor == line.len() {
+                    view.append(&line);
+                } else if !input_is_waiting() {
+                    view.redraw(&line, cursor);
+                }
             }
         }
     }
@@ -2600,29 +2793,11 @@ fn builtin_command(
             0
         }
         b"fg" => {
-            let Some(mut job) = jobs.pop() else {
+            let Some(job) = jobs.pop() else {
                 let _ = sys::write(FD_STDERR, b"fg: no current job\n");
                 return 1;
             };
-            let shell_pgrp = sys::getpgrp();
-            set_tty_foreground(job.pid);
-            if job.state == JobState::Stopped {
-                continue_job(&job);
-            }
-            let result = wait_foreground(job.pid);
-            set_tty_foreground(shell_pgrp);
-            let status = match result {
-                ForegroundResult::Exited(status) => status,
-                ForegroundResult::Stopped(signal) => {
-                    job.state = JobState::Stopped;
-                    jobs.push(job);
-                    if let Some(job) = jobs.last() {
-                        print_job(job);
-                    }
-                    stopped_status(signal)
-                }
-            };
-            status
+            run_in_foreground(job, jobs)
         }
         b"bg" => {
             if let Some(job) = jobs.last_mut() {
@@ -2686,16 +2861,18 @@ fn spawn_stage(
     stdin_fd: i32,
     stdout_fd: i32,
     pipes: &[[i32; 2]],
+    group: Option<isize>,
     env: &ShellEnv,
 ) -> isize {
     let pid = sys::fork();
+    // Both do this, because either may be the first to run.
     if pid != 0 {
         if pid > 0 {
-            let _ = sys::setpgid(pid as usize, pid as usize);
+            let _ = sys::setpgid(pid as usize, group.unwrap_or(pid) as usize);
         }
         return pid;
     }
-    let _ = sys::setpgid(0, 0);
+    let _ = sys::setpgid(0, group.unwrap_or(0) as usize);
 
     if stdin_fd != FD_STDIN {
         sys::dup2(stdin_fd, FD_STDIN);
@@ -2802,7 +2979,14 @@ fn run_pipeline(
         }
         let stdin_fd = if i == 0 { FD_STDIN } else { pipes[i - 1][0] };
         let stdout_fd = if i + 1 == n { FD_STDOUT } else { pipes[i][1] };
-        let pid = spawn_stage(stage, stdin_fd, stdout_fd, &pipes, env);
+        let pid = spawn_stage(
+            stage,
+            stdin_fd,
+            stdout_fd,
+            &pipes,
+            pids.first().copied(),
+            env,
+        );
         if pid < 0 {
             let _ = sys::write(FD_STDERR, b"sh: fork failed\n");
             return 1;
@@ -2815,55 +2999,29 @@ fn run_pipeline(
         sys::close(fds[1]);
     }
 
-    if background {
-        if let Some(pid) = pids.last().copied() {
-            jobs.push(Job {
-                id: *next_job_id,
-                pid,
-                command: line.to_vec(),
-                state: JobState::Running,
-            });
-            *next_job_id += 1;
-            if let Some(job) = jobs.last() {
-                print_job(job);
-            }
-        }
+    let Some(group) = pids.first().copied() else {
         return 0;
+    };
+    let job = Job {
+        id: *next_job_id,
+        group,
+        pids,
+        status: 0,
+        command: line.to_vec(),
+        state: JobState::Running,
+    };
+    let known_jobs = jobs.len();
+    let status = if background {
+        print_job(&job);
+        jobs.push(job);
+        0
+    } else {
+        run_in_foreground(job, jobs)
+    };
+    if jobs.len() > known_jobs {
+        *next_job_id += 1;
     }
-
-    let mut last_status: i32 = 0;
-    let shell_pgrp = sys::getpgrp();
-    if let Some(pid) = pids.last().copied() {
-        set_tty_foreground(pid);
-    }
-    let mut stopped_signal: Option<u8> = None;
-    for pid in pids.iter() {
-        match wait_foreground(*pid) {
-            ForegroundResult::Exited(status) => last_status = status,
-            ForegroundResult::Stopped(signal) => {
-                stopped_signal = Some(signal);
-                last_status = stopped_status(signal);
-                break;
-            }
-        }
-    }
-    set_tty_foreground(shell_pgrp);
-    if let Some(signal) = stopped_signal {
-        if let Some(pid) = pids.last().copied() {
-            jobs.push(Job {
-                id: *next_job_id,
-                pid,
-                command: line.to_vec(),
-                state: JobState::Stopped,
-            });
-            *next_job_id += 1;
-            if let Some(job) = jobs.last() {
-                print_job(job);
-            }
-        }
-        return stopped_status(signal);
-    }
-    last_status
+    status
 }
 
 fn run_line(
@@ -3668,6 +3826,7 @@ fn main(args: &[&[u8]], inherited_env: &[Vec<u8>]) -> i32 {
         return last_status;
     }
     loop {
+        report_ended_jobs(&mut jobs);
         let prompt = env.get(b"PS1").unwrap_or(PS1).to_vec();
         match read_interactive_line(&prompt, &mut env, &history) {
             Some((line, raw_mode)) => {
@@ -3706,7 +3865,10 @@ pub unsafe extern "C" fn _start(argc: i64, argv: *const *const u8, envp: *const 
     let argc = if argc < 0 { 0 } else { argc as usize };
     let args = ristux_userland::argv_slice(argc, argv);
     let arg_refs: Vec<&[u8]> = args.iter().map(|arg| *arg).collect();
-    let inherited_env = envp_slice(envp);
+    let inherited_env: Vec<Vec<u8>> = ristux_userland::envp_slice(envp)
+        .into_iter()
+        .map(Vec::from)
+        .collect();
     let status = main(&arg_refs, &inherited_env);
     sys::exit(status);
 }

@@ -48,8 +48,11 @@ To build only the kernel, use `cargo build` (debug) or `make build` (release).
 described by `rootfs/manifest.txt`.
 
 `make run` uses a Spanish keyboard layout by default. For a US
-keyboard, set `QEMU_KEYMAP=en-us` and add `kbd=us` to the kernel command line in
-`iso/boot/grub/grub.cfg`.
+keyboard, set `QEMU_KEYMAP=en-us` and run `loadkeys us` as root in Ristux. If the
+`<` and `º` keys of an Apple keyboard are swapped, run `loadkeys es-mac`.
+
+`make run` and `make run-installed` also connect the terminal they were started in
+to Ristux. Paste text there: the window of QEMU cannot receive it.
 
 ## Test
 

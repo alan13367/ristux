@@ -7,6 +7,7 @@ use super::{apic, instructions, port, tsc};
 pub const PIC_1_OFFSET: u8 = 32;
 pub const TIMER_VECTOR: u8 = PIC_1_OFFSET;
 pub const KEYBOARD_VECTOR: u8 = PIC_1_OFFSET + 1;
+pub const SERIAL_VECTOR: u8 = PIC_1_OFFSET + 4;
 
 const PIC_1_COMMAND: u16 = 0x20;
 const PIC_1_DATA: u16 = 0x21;
@@ -38,16 +39,19 @@ pub fn init() {
         && apic::start_timer(TIMER_VECTOR, config::PIT_TARGET_HZ)
     {
         USING_APIC.store(true, Ordering::Release);
+        apic::route_isa_irq(4, SERIAL_VECTOR);
         crate::println!("Interrupts: APIC timer and keyboard enabled.");
     } else {
         unsafe {
             init_pit(config::PIT_TARGET_HZ);
             unmask_irq(0);
             unmask_irq(1);
+            unmask_irq(4);
         }
         crate::println!("PIC remapped; PIT and keyboard interrupts enabled.");
     }
     crate::drivers::keyboard::init_controller();
+    crate::drivers::serial::start_terminal();
     instructions::enable_interrupts();
 }
 
@@ -75,6 +79,20 @@ pub fn keyboard_interrupt() {
     let scancode = unsafe { port::inb(0x60) };
     crate::drivers::keyboard::receive(scancode);
     end_of_interrupt(1);
+}
+
+pub fn serial_interrupt() {
+    let mut buffer = [0; 64];
+    // The interrupt comes back only if nothing is left.
+    loop {
+        let count = crate::drivers::serial::receive(&mut buffer);
+        if count == 0 {
+            break;
+        }
+        crate::tty::input_serial(&buffer[..count]);
+    }
+    crate::process::wake_io_waiters();
+    end_of_interrupt(4);
 }
 
 pub fn timer_ticks() -> u64 {

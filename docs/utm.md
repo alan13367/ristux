@@ -59,7 +59,11 @@ To check the result, log in and run `df` and `rustc --version`.
 
 The keyboard layout is Spanish by default. For a US keyboard, press `e` on the
 entry in the boot menu and add `kbd=us` to the end of the `multiboot2` line before
-starting it. The installed system keeps that choice.
+starting it. The installed system keeps that choice. Later, change it with
+`loadkeys us` as root; there are also `es` and `es-mac`.
+
+To paste text, add a serial device to the virtual machine and paste in its window:
+it is connected to the same shell as the screen.
 
 If the computer does not start from the disk, choose the disk in the firmware's
 boot menu. The installer does not add an entry to that menu; it uses the standard

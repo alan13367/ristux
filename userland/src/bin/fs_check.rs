@@ -1,0 +1,912 @@
+//! Checks files, directories, pipes, and mounts against what Linux does.
+//!
+//! `fs_check` runs all checks on the disk and in memory. `fs_check big` measures
+//! large files, and `fs_check save` and `fs_check verify` test a power cut.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+extern crate ristux_userland;
+
+use alloc::{
+    collections::BTreeSet,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+use core::ptr;
+use ristux_userland::{installer_support::cstr, sys};
+
+const EPERM: isize = -1;
+const ENOENT: isize = -2;
+const EBADF: isize = -9;
+const EAGAIN: isize = -11;
+const EACCES: isize = -13;
+const EBUSY: isize = -16;
+const EEXIST: isize = -17;
+const EXDEV: isize = -18;
+const ENOTDIR: isize = -20;
+const EISDIR: isize = -21;
+const EINVAL: isize = -22;
+const ENOTTY: isize = -25;
+const ESPIPE: isize = -29;
+const EROFS: isize = -30;
+const EPIPE: isize = -32;
+const ENAMETOOLONG: isize = -36;
+const ENOTEMPTY: isize = -39;
+const ELOOP: isize = -40;
+
+const RDONLY: i32 = 0;
+const WRONLY: i32 = 1;
+const RDWR: i32 = 2;
+const CREATE: i32 = 0o100;
+const EXCLUSIVE: i32 = 0o200;
+const TRUNCATE: i32 = 0o1000;
+const APPEND: i32 = 0o2000;
+const NONBLOCK: i32 = 0o4000;
+const CLOEXEC: i32 = 0o2000000;
+
+const SET: usize = 0;
+const CURRENT: usize = 1;
+const END: usize = 2;
+
+const LOCK_SHARED: i32 = 1;
+const LOCK_EXCLUSIVE: i32 = 2;
+const LOCK_NOW: i32 = 4;
+const UNLOCK: i32 = 8;
+
+const MIB: usize = 1024 * 1024;
+const CHUNK: usize = 64 * 1024;
+
+struct Checks {
+    /// Where the present checks run.
+    place: String,
+    passed: usize,
+    failed: usize,
+}
+
+impl Checks {
+    fn that(&mut self, name: &str, ok: bool) {
+        if ok {
+            self.passed += 1;
+        } else {
+            self.failed += 1;
+            print(&format!("fs_check: FAILED in {}: {name}\n", self.place));
+        }
+    }
+
+    fn is(&mut self, name: &str, found: isize, expected: isize) {
+        self.that(
+            &format!("{name} ({found} instead of {expected})"),
+            found == expected,
+        );
+    }
+}
+
+fn print(text: &str) {
+    let _ = sys::write(1, text.as_bytes());
+}
+
+fn one(call: fn(*const u8) -> isize, path: &str) -> isize {
+    call(cstr(path.as_bytes()).as_ptr())
+}
+
+fn two(call: fn(*const u8, *const u8) -> isize, from: &str, to: &str) -> isize {
+    call(cstr(from.as_bytes()).as_ptr(), cstr(to.as_bytes()).as_ptr())
+}
+
+fn mkdir(path: &str) -> isize {
+    sys::mkdir(cstr(path.as_bytes()).as_ptr(), 0o755)
+}
+
+fn open(path: &str, flags: i32) -> i32 {
+    sys::open(cstr(path.as_bytes()).as_ptr(), flags, 0o644) as i32
+}
+
+/// Opens and closes a file, and returns 0 or the error.
+fn try_open(path: &str, flags: i32) -> isize {
+    let fd = open(path, flags);
+    if fd < 0 { fd as isize } else { sys::close(fd) }
+}
+
+fn seek(fd: i32, offset: i64, from: usize) -> isize {
+    sys::lseek(fd, offset as usize, from)
+}
+
+fn write_all(fd: i32, mut bytes: &[u8]) -> bool {
+    while !bytes.is_empty() {
+        match sys::write(fd, bytes) {
+            count if count > 0 => bytes = &bytes[count as usize..],
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn read_all(path: &str) -> Vec<u8> {
+    let fd = open(path, RDONLY);
+    let mut data = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        match sys::read(fd, &mut buffer) {
+            count if count > 0 => data.extend_from_slice(&buffer[..count as usize]),
+            _ => break,
+        }
+    }
+    let _ = sys::close(fd);
+    data
+}
+
+fn create(path: &str, text: &[u8]) -> bool {
+    let fd = open(path, WRONLY | CREATE | TRUNCATE);
+    let ok = fd >= 0 && write_all(fd, text);
+    sys::close(fd) == 0 && ok
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Stat {
+    ino: u64,
+    links: u64,
+    mode: u32,
+    size: u64,
+    sectors: u64,
+    atime: (u64, u64),
+    mtime: (u64, u64),
+}
+
+fn parse_stat(result: isize, data: &[u8; 144]) -> Stat {
+    if result < 0 {
+        return Stat::default();
+    }
+    let field = |at: usize| {
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&data[at..at + 8]);
+        u64::from_le_bytes(bytes)
+    };
+    Stat {
+        ino: field(8),
+        links: field(16),
+        mode: field(24) as u32,
+        size: field(48),
+        sectors: field(64),
+        atime: (field(72), field(80)),
+        mtime: (field(88), field(96)),
+    }
+}
+
+fn stat(path: &str) -> Stat {
+    let mut data = [0; 144];
+    let result = sys::stat(cstr(path.as_bytes()).as_ptr(), data.as_mut_ptr());
+    parse_stat(result, &data)
+}
+
+fn lstat(path: &str) -> Stat {
+    let mut data = [0; 144];
+    let result = sys::lstat(cstr(path.as_bytes()).as_ptr(), data.as_mut_ptr());
+    parse_stat(result, &data)
+}
+
+fn fstat(fd: i32) -> Stat {
+    let mut data = [0; 144];
+    parse_stat(sys::fstat(fd, data.as_mut_ptr()), &data)
+}
+
+fn free_blocks(path: &str) -> u64 {
+    // SAFETY: all fields are numbers.
+    let mut stats: sys::StatFs = unsafe { core::mem::zeroed() };
+    let _ = sys::statfs(cstr(path.as_bytes()).as_ptr(), &raw mut stats);
+    stats.f_bfree
+}
+
+/// Names and file numbers in a directory.
+fn list(path: &str) -> Vec<(String, u64)> {
+    let fd = open(path, RDONLY);
+    let mut entries = Vec::new();
+    let mut buffer = [0; 1000];
+    loop {
+        let count = sys::getdents64(fd, &mut buffer);
+        if count <= 0 {
+            break;
+        }
+        let mut rest = &buffer[..count as usize];
+        while rest.len() > 19 {
+            let len = usize::from(rest[16]) | usize::from(rest[17]) << 8;
+            let name = rest[19..len].split(|byte| *byte == 0).next();
+            let mut ino = [0; 8];
+            ino.copy_from_slice(&rest[..8]);
+            entries.push((
+                String::from_utf8_lossy(name.unwrap_or_default()).into_owned(),
+                u64::from_le_bytes(ino),
+            ));
+            rest = &rest[len..];
+        }
+    }
+    let _ = sys::close(fd);
+    entries
+}
+
+fn cwd() -> String {
+    let mut buffer = [0; 4096];
+    if sys::getcwd(buffer.as_mut_ptr(), buffer.len()) < 0 {
+        return String::new();
+    }
+    let name = buffer.split(|byte| *byte == 0).next().unwrap_or_default();
+    String::from_utf8_lossy(name).into_owned()
+}
+
+fn now() -> (u64, u64) {
+    let mut time = sys::Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let _ = sys::clock_gettime(0, &raw mut time);
+    (time.tv_sec as u64, time.tv_nsec as u64)
+}
+
+fn millis() -> u64 {
+    let mut time = sys::Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let _ = sys::clock_gettime(1, &raw mut time);
+    time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000
+}
+
+/// Runs something in a child process, and returns what it returns.
+fn in_child(run: impl FnOnce() -> i32) -> i32 {
+    let pid = sys::fork();
+    if pid == 0 {
+        sys::exit(run());
+    }
+    wait(pid)
+}
+
+fn wait(pid: isize) -> i32 {
+    let mut status = 0;
+    let _ = sys::wait4(pid, &raw mut status, 0, 0);
+    sys::exit_code(status)
+}
+
+/// Bytes that show where in the file they belong.
+fn fill(buffer: &mut [u8], offset: usize) {
+    for (index, bytes) in buffer.chunks_exact_mut(8).enumerate() {
+        let word = ((offset / 8 + index) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        bytes.copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+fn write_pattern(path: &str, size: usize) -> bool {
+    let fd = open(path, WRONLY | CREATE | TRUNCATE);
+    let mut buffer = vec![0; CHUNK];
+    let ok = (0..size).step_by(CHUNK).all(|offset| {
+        fill(&mut buffer, offset);
+        write_all(fd, &buffer)
+    });
+    let ok = ok && sys::fsync(fd) == 0;
+    sys::close(fd) == 0 && ok
+}
+
+fn has_pattern(path: &str, size: usize) -> bool {
+    let fd = open(path, RDONLY);
+    let mut expected = vec![0; CHUNK];
+    let mut buffer = vec![0; CHUNK];
+    let ok = (0..size).step_by(CHUNK).all(|offset| {
+        fill(&mut expected, offset);
+        sys::read(fd, &mut buffer) == CHUNK as isize && buffer == expected
+    });
+    let ok = ok && sys::read(fd, &mut buffer) == 0;
+    let _ = sys::close(fd);
+    ok
+}
+
+fn contents(checks: &mut Checks) {
+    let free = free_blocks(".");
+    checks.that("write 8 MiB", write_pattern("big", 8 * MIB));
+    checks.that("read 8 MiB", has_pattern("big", 8 * MIB));
+    let big = stat("big");
+    checks.is("size", big.size as isize, 8 * MIB as isize);
+    checks.that("space", big.sectors >= 16384 && big.sectors < 16500);
+    checks.that("less free space", free_blocks(".") <= free - 2048);
+
+    let input = open("big", RDONLY);
+    let output = open("copy", RDWR | CREATE);
+    let mut copied = 0;
+    loop {
+        match sys::copy_file_range(input, ptr::null_mut(), output, ptr::null_mut(), 8 * MIB, 0) {
+            count if count > 0 => copied += count as usize,
+            _ => break,
+        }
+    }
+    checks.that("copy", copied == 8 * MIB && has_pattern("copy", 8 * MIB));
+    let _ = sys::close(input);
+    let _ = sys::close(output);
+    checks.is("delete the copy", one(sys::unlink, "copy"), 0);
+    checks.is("empty", try_open("big", WRONLY | TRUNCATE), 0);
+    checks.that(
+        "empty size",
+        stat("big").size == 0 && stat("big").sectors == 0,
+    );
+    checks.is("delete", one(sys::unlink, "big"), 0);
+    checks.is("free space", free_blocks(".") as isize, free as isize);
+
+    // Holes take no space, and read as zeros.
+    let fd = open("sparse", RDWR | CREATE);
+    let far = 5 * 1024 * MIB as i64;
+    checks.is("write far away", sys::pwrite64(fd, b"end", far), 3);
+    checks.is("position stays", seek(fd, 0, CURRENT), 0);
+    let sparse = fstat(fd);
+    checks.is("sparse size", sparse.size as isize, far as isize + 3);
+    checks.that("sparse space", sparse.sectors < 64);
+    let mut bytes = [1; 8];
+    checks.is("read a hole", sys::pread64(fd, &mut bytes, far - 5), 8);
+    checks.that("a hole is zero", &bytes == b"\0\0\0\0\0end");
+    checks.is("write a start", sys::write(fd, b"0123456789"), 10);
+    checks.is("shrink", sys::ftruncate(fd, 4), 0);
+    checks.is("grow", sys::ftruncate(fd, 8), 0);
+    checks.is("read after growing", sys::pread64(fd, &mut bytes, 0), 8);
+    checks.that("the new part is zero", &bytes == b"0123\0\0\0\0");
+    checks.is("read at the end", sys::pread64(fd, &mut bytes, 8), 0);
+    checks.is("negative size", sys::ftruncate(fd, -1), EINVAL);
+    checks.is("negative position", seek(fd, -1, SET), EINVAL);
+    checks.is("seek from the end", seek(fd, -3, END), 5);
+    let _ = sys::close(fd);
+    let _ = one(sys::unlink, "sparse");
+    checks.is("free space again", free_blocks(".") as isize, free as isize);
+}
+
+fn descriptors(checks: &mut Checks) {
+    // Two programs that append must not overwrite each other.
+    let first = open("log", WRONLY | CREATE | APPEND);
+    let second = open("log", WRONLY | APPEND);
+    for _ in 0..3 {
+        let _ = sys::write(first, b"ab");
+        let _ = sys::write(second, b"cd");
+    }
+    checks.that("append", read_all("log") == b"abcdabcdabcd");
+    let _ = sys::close(second);
+
+    let fd = open("log", RDWR);
+    let copy = sys::dup(fd) as i32;
+    let mut two = [0; 2];
+    let _ = sys::read(fd, &mut two);
+    checks.is("dup shares the position", seek(copy, 0, CURRENT), 2);
+    let child = in_child(|| {
+        seek(fd, 7, SET);
+        0
+    });
+    checks.is("child", child as isize, 0);
+    checks.is("fork shares the position", seek(fd, 0, CURRENT), 7);
+    let _ = sys::fcntl(fd, 4, APPEND as isize);
+    let flags = sys::fcntl(copy, 3, 0);
+    checks.that("dup shares the flags", flags & APPEND as isize != 0);
+    checks.is("close the original", sys::close(fd), 0);
+    checks.is("the copy stays open", seek(copy, 0, CURRENT), 7);
+    checks.is("closed", sys::write(fd, b"x"), EBADF);
+    checks.is("dup from 20", sys::fcntl(copy, 0, 20), 20);
+    checks.is("dup from 20 again", sys::fcntl(copy, 1030, 20), 21);
+    checks.is("close on exec", sys::fcntl(21, 1, 0), 1);
+    checks.is("not on exec", sys::fcntl(20, 1, 0), 0);
+    let _ = (sys::close(20), sys::close(21), sys::close(copy));
+
+    let fd = open("log", RDONLY | CLOEXEC);
+    checks.is("O_CLOEXEC", sys::fcntl(fd, 1, 0), 1);
+    checks.is("write without the right", sys::write(fd, b"x"), EBADF);
+    checks.is("truncate without the right", sys::ftruncate(fd, 0), EINVAL);
+    let _ = sys::close(fd);
+    checks.is("read without the right", sys::read(first, &mut two), EBADF);
+    checks.is("not a terminal", sys::ioctl(first, 0x5401, 0), ENOTTY);
+    let _ = sys::close(first);
+
+    // A deleted file lives until it is closed.
+    let free = free_blocks(".");
+    let fd = open("gone", RDWR | CREATE);
+    let _ = write_all(fd, &vec![7; 100_000]);
+    checks.is("delete an open file", one(sys::unlink, "gone"), 0);
+    checks.is("it has no name", try_open("gone", RDONLY), ENOENT);
+    checks.is("no links", fstat(fd).links as isize, 0);
+    let mut bytes = [0; 4];
+    let _ = sys::pread64(fd, &mut bytes, 99_990);
+    checks.that("it still has data", bytes == [7; 4]);
+    checks.that("a new file is another", create("gone", b"new"));
+    let _ = sys::pread64(fd, &mut bytes, 0);
+    checks.that("the old one did not change", bytes == [7; 4]);
+    let _ = sys::close(fd);
+    let _ = one(sys::unlink, "gone");
+    checks.is(
+        "its space is free",
+        free_blocks(".") as isize,
+        free as isize,
+    );
+    let _ = one(sys::unlink, "log");
+}
+
+fn directories(checks: &mut Checks) {
+    const COUNT: usize = 500;
+    let free = free_blocks(".");
+    checks.is("mkdir", mkdir("many"), 0);
+    let name = |index: usize| format!("many/{index:0100}");
+    let made = (0..COUNT).filter(|index| try_open(&name(*index), WRONLY | CREATE) == 0);
+    checks.is("create many files", made.count() as isize, COUNT as isize);
+    let entries = list("many");
+    let names: BTreeSet<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+    checks.is("list", entries.len() as isize, COUNT as isize + 2);
+    checks.is("all names differ", names.len() as isize, COUNT as isize + 2);
+    checks.that("dot", names.contains(".") && names.contains(".."));
+    let same = entries
+        .iter()
+        .filter(|(name, _)| name != "..")
+        .all(|(name, ino)| stat(&format!("many/{name}")).ino == *ino);
+    checks.that("file numbers", same);
+    checks.is("not empty", one(sys::rmdir, "many"), ENOTEMPTY);
+    let deleted = (0..COUNT).filter(|index| one(sys::unlink, &name(*index)) == 0);
+    checks.is("delete them", deleted.count() as isize, COUNT as isize);
+    checks.is("two entries", list("many").len() as isize, 2);
+    checks.is("rmdir", one(sys::rmdir, "many"), 0);
+    checks.is("free space", free_blocks(".") as isize, free as isize);
+
+    let before = stat(".").links;
+    let _ = (mkdir("a"), mkdir("b"), mkdir("a/sub"), mkdir("b/full"));
+    let _ = create("a/sub/file", b"text");
+    let _ = create("b/full/x", b"");
+    checks.is(
+        "links to parent",
+        stat(".").links as isize,
+        before as isize + 2,
+    );
+    let sub = stat("a/sub").ino;
+    checks.is("into itself", two(sys::rename, "a", "a/sub/a"), EINVAL);
+    checks.is(
+        "onto a full one",
+        two(sys::rename, "a/sub", "b/full"),
+        ENOTEMPTY,
+    );
+    checks.is(
+        "onto a file",
+        two(sys::rename, "a/sub", "b/full/x"),
+        ENOTDIR,
+    );
+    checks.is(
+        "file onto it",
+        two(sys::rename, "b/full/x", "a/sub"),
+        EISDIR,
+    );
+    checks.is("move", two(sys::rename, "a/sub", "b/moved"), 0);
+    checks.that("the same one", stat("b/moved").ino == sub);
+    checks.that("its parent", stat("b/moved/..").ino == stat("b").ino);
+    checks.that("its file", read_all("b/moved/file") == b"text");
+    checks.that("links", stat("a").links == 2 && stat("b").links == 4);
+    let _ = mkdir("b/empty");
+    checks.is(
+        "replace an empty one",
+        two(sys::rename, "b/moved", "b/empty"),
+        0,
+    );
+    checks.that("links again", stat("b").links == 4);
+
+    // A program that works in a directory stays there when it is renamed.
+    let start = cwd();
+    let _ = one(sys::chdir, "b/empty");
+    checks.is("rename it", two(sys::rename, "../empty", "../renamed"), 0);
+    checks.that("the path follows", cwd() == format!("{start}/b/renamed"));
+    checks.that("relative paths", read_all("file") == b"text");
+    let _ = one(sys::unlink, "file");
+    checks.is("delete it", one(sys::rmdir, "../renamed"), 0);
+    checks.that("no path", cwd().is_empty());
+    checks.is("no new files", try_open("new", WRONLY | CREATE), ENOENT);
+    checks.is("go back", one(sys::chdir, &start), 0);
+    let fd = open("b", RDONLY);
+    checks.is("fchdir", sys::fchdir(fd), 0);
+    checks.that("in b", cwd() == format!("{start}/b"));
+    let _ = (sys::close(fd), one(sys::chdir, ".."));
+    checks.that("back", cwd() == start);
+
+    checks.is("rmdir of a file", one(sys::rmdir, "b/full/x"), ENOTDIR);
+    checks.is("unlink a directory", one(sys::unlink, "b/full"), EISDIR);
+    checks.is("rmdir .", one(sys::rmdir, "a/."), EINVAL);
+    let _ = one(sys::unlink, "b/full/x");
+    for directory in ["b/full", "b", "a"] {
+        checks.is("clean up", one(sys::rmdir, directory), 0);
+    }
+    checks.is("links as before", stat(".").links as isize, before as isize);
+}
+
+fn names(checks: &mut Checks) {
+    let _ = create("file", b"one");
+    let _ = create("other", b"two");
+    checks.is("link", two(sys::link, "file", "same"), 0);
+    checks.that(
+        "one file",
+        stat("file") == stat("same") && stat("file").links == 2,
+    );
+    // By the rules of POSIX, this does nothing.
+    checks.is("rename to itself", two(sys::rename, "file", "same"), 0);
+    checks.that(
+        "both stay",
+        stat("file").links == 2 && stat("same").links == 2,
+    );
+    checks.is("replace", two(sys::rename, "other", "same"), 0);
+    checks.that(
+        "replaced",
+        read_all("same") == b"two" && stat("file").links == 1,
+    );
+    checks.is("the old name", try_open("other", RDONLY), ENOENT);
+    checks.is(
+        "link to a name in use",
+        two(sys::link, "file", "same"),
+        EEXIST,
+    );
+    checks.is(
+        "exclusive",
+        try_open("file", WRONLY | CREATE | EXCLUSIVE),
+        EEXIST,
+    );
+    checks.is("link a directory", two(sys::link, ".", "dir"), EPERM);
+
+    let long = "n".repeat(255);
+    checks.is("longest name", try_open(&long, WRONLY | CREATE), 0);
+    checks.is("delete it", one(sys::unlink, &long), 0);
+    let too_long = "n".repeat(256);
+    checks.is(
+        "too long",
+        try_open(&too_long, WRONLY | CREATE),
+        ENAMETOOLONG,
+    );
+    checks.is("through a file", try_open("file/x", RDONLY), ENOTDIR);
+    checks.is("a file with /", try_open("file/", RDONLY), ENOTDIR);
+    checks.is(
+        "a new file with /",
+        try_open("new/", WRONLY | CREATE),
+        EISDIR,
+    );
+    checks.is("write to a directory", try_open(".", WRONLY), EISDIR);
+    checks.is(
+        "missing directory",
+        try_open("no/x", WRONLY | CREATE),
+        ENOENT,
+    );
+    checks.is("empty path", try_open("", RDONLY), ENOENT);
+
+    checks.is("symlink", two(sys::symlink, "file", "short"), 0);
+    checks.that("follow", read_all("short") == b"one");
+    let kind = |mode: u32| mode & 0o170000;
+    checks.that("lstat", kind(lstat("short").mode) == 0o120000);
+    checks.that("stat", kind(stat("short").mode) == 0o100000);
+    let path = format!("{}file", "./".repeat(600));
+    checks.is("long symlink", two(sys::symlink, &path, "long"), 0);
+    let mut target = vec![0; 2000];
+    let count = sys::readlink(b"long\0".as_ptr(), &mut target).max(0) as usize;
+    checks.that("read it", &target[..count] == path.as_bytes());
+    checks.that("follow it", read_all("long") == b"one");
+    checks.is("dangling", two(sys::symlink, "later", "early"), 0);
+    checks.is("it leads nowhere", try_open("early", RDONLY), ENOENT);
+    checks.that(
+        "create through it",
+        create("early", b"now") && read_all("later") == b"now",
+    );
+    checks.is(
+        "not exclusively",
+        try_open("early", CREATE | EXCLUSIVE),
+        EEXIST,
+    );
+    let _ = (two(sys::symlink, "y", "x"), two(sys::symlink, "x", "y"));
+    checks.is("loop", try_open("x", RDONLY), ELOOP);
+    checks.is("delete the symlink", one(sys::unlink, "short"), 0);
+    checks.that("not the file", read_all("file") == b"one");
+    for name in ["file", "same", "long", "early", "later", "x", "y"] {
+        checks.is(name, one(sys::unlink, name), 0);
+    }
+}
+
+fn times(checks: &mut Checks) {
+    let start = now();
+    let _ = create("file", b"x");
+    let created = stat("file").mtime;
+    checks.that(
+        "a new file has the time of now",
+        start <= created && created <= now(),
+    );
+    let set = [
+        sys::Timespec {
+            tv_sec: 1_000_000_000,
+            tv_nsec: 123_456_789,
+        },
+        sys::Timespec {
+            tv_sec: 5_000_000_000,
+            tv_nsec: 7,
+        },
+    ];
+    let result = sys::utimensat(-100, b"file\0".as_ptr(), set.as_ptr(), 0);
+    checks.is("set times", result, 0);
+    let file = stat("file");
+    checks.that("atime", file.atime == (1_000_000_000, 123_456_789));
+    checks.that("mtime after 2038", file.mtime == (5_000_000_000, 7));
+    let before = now();
+    let fd = open("file", WRONLY);
+    for _ in 0..50 {
+        let _ = sys::write(fd, b"x");
+    }
+    let _ = sys::close(fd);
+    let written = stat("file").mtime;
+    checks.that("writing sets it", before <= written && written <= now());
+    let _ = one(sys::unlink, "file");
+}
+
+fn locks(checks: &mut Checks) {
+    let _ = create("lock", b"");
+    let first = open("lock", RDONLY);
+    let second = open("lock", RDONLY);
+    checks.is("lock", sys::flock(first, LOCK_EXCLUSIVE), 0);
+    checks.is("taken", sys::flock(second, LOCK_SHARED | LOCK_NOW), EAGAIN);
+    checks.is("share it", sys::flock(first, LOCK_SHARED), 0);
+    checks.is("shared", sys::flock(second, LOCK_SHARED | LOCK_NOW), 0);
+    checks.is(
+        "not alone",
+        sys::flock(second, LOCK_EXCLUSIVE | LOCK_NOW),
+        EAGAIN,
+    );
+    checks.is("unlock", sys::flock(second, UNLOCK), 0);
+    let _ = sys::flock(first, LOCK_EXCLUSIVE);
+    let pid = sys::fork();
+    if pid == 0 {
+        // The parent holds the lock until it closes the file.
+        let own = open("lock", RDONLY);
+        let _ = sys::close(first);
+        sys::exit(i32::from(sys::flock(own, LOCK_EXCLUSIVE) != 0));
+    }
+    let _ = sys::nanosleep(&sys::Timespec {
+        tv_sec: 0,
+        tv_nsec: 50_000_000,
+    });
+    let _ = sys::close(first);
+    checks.is("wait for a lock", wait(pid) as isize, 0);
+    let _ = (sys::close(second), one(sys::unlink, "lock"));
+}
+
+fn mappings(checks: &mut Checks) {
+    const SHARED: i32 = 1;
+    let _ = create("map", b"0123456789");
+    let fd = open("map", RDWR);
+    let address = sys::mmap(0, 4096, 3, SHARED, fd, 0);
+    checks.that("map", address > 0);
+    if address > 0 {
+        // SAFETY: the page was just mapped for reading and writing.
+        unsafe {
+            *(address as *mut u8) = b'X';
+            *(address as *mut u8).add(100) = b'Y';
+        }
+        checks.is("unmap", sys::munmap(address as usize, 4096), 0);
+    }
+    checks.that("only the file changes", read_all("map") == b"X123456789");
+    let _ = (sys::close(fd), one(sys::unlink, "map"));
+}
+
+fn pipes(checks: &mut Checks) {
+    const SIGPIPE: usize = 13;
+    const IGNORE: usize = 1;
+    let mut ends = [0; 2];
+    checks.is("pipe", sys::pipe2(ends.as_mut_ptr(), NONBLOCK), 0);
+    let [output, input] = ends;
+    checks.is("empty", sys::read(output, &mut [0; 4]), EAGAIN);
+    let mut total = 0;
+    loop {
+        match sys::write(input, &[1; 4096]) {
+            count if count > 0 => total += count,
+            _ => break,
+        }
+    }
+    checks.is("room", total, 65536);
+    checks.is("seek", seek(output, 0, SET), ESPIPE);
+    let mut left = total;
+    let mut buffer = [0; 10_000];
+    let _ = sys::close(input);
+    loop {
+        match sys::read(output, &mut buffer) {
+            count if count > 0 => left -= count,
+            _ => break,
+        }
+    }
+    checks.is("all came out", left, 0);
+    checks.is("then it ends", sys::read(output, &mut buffer), 0);
+    let _ = sys::close(output);
+
+    let _ = sys::rt_sigaction(SIGPIPE, IGNORE);
+    let _ = sys::pipe(ends.as_mut_ptr());
+    let _ = sys::close(ends[0]);
+    checks.is("nobody reads", sys::write(ends[1], b"x"), EPIPE);
+    let _ = sys::close(ends[1]);
+
+    // More than fits, so that both sides must wait.
+    let _ = sys::pipe(ends.as_mut_ptr());
+    let pid = sys::fork();
+    if pid == 0 {
+        let _ = sys::close(ends[0]);
+        let mut data = vec![0; 300 * 1024];
+        fill(&mut data, 0);
+        sys::exit(i32::from(!write_all(ends[1], &data)));
+    }
+    let _ = sys::close(ends[1]);
+    let mut expected = vec![0; 300 * 1024];
+    fill(&mut expected, 0);
+    let mut data = Vec::new();
+    loop {
+        match sys::read(ends[0], &mut buffer) {
+            count if count > 0 => data.extend_from_slice(&buffer[..count as usize]),
+            _ => break,
+        }
+    }
+    let _ = sys::close(ends[0]);
+    checks.is("the writer finished", wait(pid) as isize, 0);
+    checks.that("everything arrived in order", data == expected);
+}
+
+fn system(checks: &mut Checks, disk: &str) {
+    let _ = create("/tmp/fs_check/x", b"");
+    let moved = two(sys::rename, "/tmp/fs_check/x", &format!("{disk}/x"));
+    checks.is("move to another filesystem", moved, EXDEV);
+    let _ = one(sys::unlink, "/tmp/fs_check/x");
+
+    let point = "/tmp/fs_check/mnt";
+    let _ = mkdir(point);
+    let mount = |kind: &[u8]| {
+        let target = cstr(point.as_bytes());
+        sys::mount(b"none\0".as_ptr(), target.as_ptr(), kind.as_ptr())
+    };
+    let _ = create("/tmp/fs_check/mnt/hidden", b"");
+    checks.is("mount", mount(b"tmpfs\0"), 0);
+    checks.is("the old file is hidden", list(point).len() as isize, 2);
+    let inside = format!("{point}/file");
+    checks.that("write", create(&inside, b"in the mount"));
+    checks.that(
+        "parent",
+        stat(&format!("{point}/..")).ino == stat("/tmp/fs_check").ino,
+    );
+    let _ = one(sys::chdir, point);
+    checks.that("path", cwd() == point);
+    checks.is("in use", one(sys::umount, point), EBUSY);
+    let _ = one(sys::chdir, "/");
+    checks.is("remove", one(sys::rmdir, point), EBUSY);
+    let mounts = read_all("/proc/mounts");
+    let has_mount = |mounts: &[u8]| String::from_utf8_lossy(mounts).contains(point);
+    checks.that("/proc/mounts", has_mount(&mounts));
+    checks.is("unmount", one(sys::umount, point), 0);
+    checks.that("it is gone", !has_mount(&read_all("/proc/mounts")));
+    checks.that("the old file", stat(&format!("{point}/hidden")).links == 1);
+    checks.is("not mounted", one(sys::umount, point), EINVAL);
+    let _ = one(sys::unlink, &format!("{point}/hidden"));
+    let _ = one(sys::rmdir, point);
+
+    let me = sys::getpid().to_string();
+    let mut target = [0; 32];
+    let count = sys::readlink(b"/proc/self\0".as_ptr(), &mut target).max(0) as usize;
+    checks.that("/proc/self", &target[..count] == me.as_bytes());
+    let status = read_all("/proc/self/status");
+    let has_pid = String::from_utf8_lossy(&status).contains(&format!("pid: {me}\n"));
+    checks.that("/proc/self/status", has_pid);
+    checks.that("listed", list("/proc").iter().any(|(name, _)| *name == me));
+    checks.is("no such process", try_open("/proc/999999", RDONLY), ENOENT);
+    checks.is(
+        "/proc is fixed",
+        try_open("/proc/new", WRONLY | CREATE),
+        EROFS,
+    );
+    // This once stopped the whole kernel.
+    let path = cstr(b"/proc/self/status");
+    let none = [ptr::null()];
+    let ran = sys::execve(path.as_ptr(), none.as_ptr(), none.as_ptr());
+    checks.is("run a file of /proc", ran, EACCES);
+}
+
+fn run_all() -> i32 {
+    let mut checks = Checks {
+        place: String::new(),
+        passed: 0,
+        failed: 0,
+    };
+    let disk = "/root/fs_check";
+    for place in [disk, "/tmp/fs_check"] {
+        checks.place = String::from(place);
+        checks.is("make the directory", mkdir(place), 0);
+        checks.is("enter it", one(sys::chdir, place), 0);
+        for group in [
+            contents,
+            descriptors,
+            directories,
+            names,
+            times,
+            locks,
+            mappings,
+        ] {
+            group(&mut checks);
+        }
+        checks.is("nothing is left", list(".").len() as isize, 2);
+        let _ = one(sys::chdir, "/");
+    }
+    checks.place = String::from("the system");
+    pipes(&mut checks);
+    system(&mut checks, disk);
+    for place in [disk, "/tmp/fs_check"] {
+        checks.is("remove the directory", one(sys::rmdir, place), 0);
+    }
+    print(&format!(
+        "fs_check: {} passed, {} failed\n",
+        checks.passed, checks.failed
+    ));
+    i32::from(checks.failed != 0)
+}
+
+/// The time must grow with the size, not faster.
+fn measure() -> i32 {
+    let mut ok = true;
+    for size in [25, 50, 100] {
+        let start = millis();
+        ok &= write_pattern("/root/fs_big", size * MIB);
+        let written = millis();
+        ok &= has_pattern("/root/fs_big", size * MIB);
+        print(&format!(
+            "fs_check: {size} MiB written in {} ms, read in {} ms\n",
+            written - start,
+            millis() - written
+        ));
+    }
+    let start = millis();
+    ok &= one(sys::unlink, "/root/fs_big") == 0;
+    print(&format!("fs_check: deleted in {} ms\n", millis() - start));
+    print(if ok {
+        "fs_check: big files are correct\n"
+    } else {
+        "fs_check: FAILED: big files\n"
+    });
+    i32::from(!ok)
+}
+
+/// Saves files, and then keeps writing others until the power goes.
+fn save() -> i32 {
+    let _ = mkdir("/root/fs_power");
+    let ok = write_pattern("/root/fs_power/saved", 4 * MIB);
+    print(if ok {
+        "fs_check: saved, cut the power now\n"
+    } else {
+        "fs_check: FAILED: save\n"
+    });
+    for round in 0.. {
+        for index in 0..20 {
+            let name = format!("/root/fs_power/{index}");
+            let _ = create(&name, &vec![round as u8; 5000 * index]);
+            if (index + round) % 3 == 0 {
+                let _ = one(sys::unlink, &name);
+            }
+        }
+    }
+    i32::from(!ok)
+}
+
+fn verify() -> i32 {
+    let ok = has_pattern("/root/fs_power/saved", 4 * MIB) && create("/root/fs_power/new", b"x");
+    print(if ok {
+        "fs_check: the saved file survived\n"
+    } else {
+        "fs_check: FAILED: the saved file is damaged\n"
+    });
+    i32::from(!ok)
+}
+
+fn main(args: &[&[u8]]) -> i32 {
+    if sys::getuid() != 0 {
+        print("fs_check: run this as root\n");
+        return 2;
+    }
+    match args.get(1).copied() {
+        None => run_all(),
+        Some(b"big") => measure(),
+        Some(b"save") => save(),
+        Some(b"verify") => verify(),
+        Some(_) => {
+            print("usage: fs_check [big|save|verify]\n");
+            2
+        }
+    }
+}
+
+ristux_userland::program_main!(main);

@@ -70,7 +70,9 @@ pub fn receive(scancode: u8) {
     push_scancode(scancode);
     crate::tty::input_scancode(scancode);
     crate::process::wake_io_waiters();
-    crate::serial_println!("keyboard scancode {:#04x}", scancode);
+    if crate::tty::logs_input() {
+        crate::serial_println!("keyboard scancode {:#04x}", scancode);
+    }
 }
 
 #[allow(dead_code)]

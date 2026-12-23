@@ -7,7 +7,6 @@ extern crate ristux_userland;
 use alloc::vec::Vec;
 use ristux_userland::sys;
 
-const O_RDONLY: i32 = 0;
 const S_IFMT: u32 = 0o170000;
 const S_IFREG: u32 = 0o100000;
 const S_IFDIR: u32 = 0o040000;
@@ -84,18 +83,6 @@ fn stat_path(path: &[u8]) -> Option<Metadata> {
     })
 }
 
-fn path_is_dir(path: &[u8]) -> bool {
-    let path_c = cstr(path);
-    let fd = sys::open(path_c.as_ptr(), O_RDONLY, 0);
-    if fd < 0 {
-        return false;
-    }
-    let mut buf = [0u8; 128];
-    let rc = sys::getdents64(fd as i32, &mut buf);
-    let _ = sys::close(fd as i32);
-    rc >= 0
-}
-
 fn push_unsigned(out: &mut Vec<u8>, mut value: u64, base: u64, min_width: usize) {
     let mut digits = [0u8; 32];
     let mut len = 0usize;
@@ -131,21 +118,27 @@ fn push_signed(out: &mut Vec<u8>, value: i64) {
     }
 }
 
-fn type_name(path: &[u8], mode: u32) -> &'static [u8] {
+fn type_name(mode: u32) -> &'static [u8] {
     match mode & S_IFMT {
         S_IFREG => b"regular file",
         S_IFDIR => b"directory",
         S_IFCHR => b"character special file",
-        _ if path_is_dir(path) => b"directory",
-        _ => b"regular file",
+        0o060000 => b"block special file",
+        0o120000 => b"symbolic link",
+        0o010000 => b"fifo",
+        0o140000 => b"socket",
+        _ => b"unknown",
     }
 }
 
-fn type_char(path: &[u8], mode: u32) -> u8 {
+fn type_char(mode: u32) -> u8 {
     match mode & S_IFMT {
         S_IFDIR => b'd',
         S_IFCHR => b'c',
-        _ if path_is_dir(path) => b'd',
+        0o060000 => b'b',
+        0o120000 => b'l',
+        0o010000 => b'p',
+        0o140000 => b's',
         _ => b'-',
     }
 }
@@ -181,9 +174,9 @@ fn push_format(out: &mut Vec<u8>, format: &[u8], path: &[u8], meta: &Metadata) -
             }
             b's' => push_signed(out, meta.size),
             b'a' => push_unsigned(out, (meta.mode & 0o777) as u64, 8, 3),
-            b'A' => push_mode_string(out, path, meta.mode),
+            b'A' => push_mode_string(out, meta.mode),
             b'f' => push_unsigned(out, meta.mode as u64, 16, 0),
-            b'F' => out.extend_from_slice(type_name(path, meta.mode)),
+            b'F' => out.extend_from_slice(type_name(meta.mode)),
             b'u' => push_unsigned(out, meta.uid as u64, 10, 0),
             b'g' => push_unsigned(out, meta.gid as u64, 10, 0),
             b'h' => push_unsigned(out, meta.nlink, 10, 0),
@@ -194,8 +187,8 @@ fn push_format(out: &mut Vec<u8>, format: &[u8], path: &[u8], meta: &Metadata) -
     true
 }
 
-fn push_mode_string(out: &mut Vec<u8>, path: &[u8], mode: u32) {
-    out.push(type_char(path, mode));
+fn push_mode_string(out: &mut Vec<u8>, mode: u32) {
+    out.push(type_char(mode));
     for (read, write, exec) in [
         (0o400, 0o200, 0o100),
         (0o040, 0o020, 0o010),
@@ -214,11 +207,11 @@ fn print_default(path: &[u8], meta: &Metadata) -> bool {
     out.extend_from_slice(b"\n  Size: ");
     push_signed(&mut out, meta.size);
     out.extend_from_slice(b"\n  Type: ");
-    out.extend_from_slice(type_name(path, meta.mode));
+    out.extend_from_slice(type_name(meta.mode));
     out.extend_from_slice(b"\n  Mode: ");
     push_unsigned(&mut out, (meta.mode & 0o777) as u64, 8, 4);
     out.extend_from_slice(b" (");
-    push_mode_string(&mut out, path, meta.mode);
+    push_mode_string(&mut out, meta.mode);
     out.extend_from_slice(b")\n  Links: ");
     push_unsigned(&mut out, meta.nlink, 10, 0);
     out.push(b'\n');

@@ -117,15 +117,15 @@ The current Linux-like syscall surface is:
 
 | Number | Name | Notes |
 | --- | --- | --- |
-| 0 | `read` | Blocks for TTY and pipe readiness. |
-| 1 | `write` | Supports files, TTY, pipes, and sockets. |
-| 2 | `open` | Path-based VFS open with create/truncate flags. |
+| 0 | `read` | Blocks for terminals, pipes, and sockets. |
+| 1 | `write` | Files, terminals, pipes, and sockets. Up to 4096 bytes go into a pipe in one piece. |
+| 2 | `open` | `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_APPEND`, `O_NONBLOCK`, and `O_CLOEXEC`. |
 | 3 | `close` | Closes process-local descriptors. |
 | 4 | `stat` | Writes the Ristux Linux-compatible stat layout below. |
 | 5 | `fstat` | Descriptor metadata. |
 | 6 | `lstat` | Symlink metadata without final-target traversal. |
 | 7 | `poll` | Readiness for regular files, TTY, pipes, and sockets. |
-| 8 | `lseek` | Regular file offsets. |
+| 8 | `lseek` | `SEEK_SET`, `SEEK_CUR`, and `SEEK_END`. Descriptors made by `dup` and `fork` share the position. `ESPIPE` for pipes and terminals. |
 | 9 | `mmap` | Anonymous, private file-backed, and shared file-backed mappings. |
 | 10 | `mprotect` | No-access/read/read-write page permission changes. |
 | 11 | `munmap` | Unmaps page-aligned mmap ranges. |
@@ -133,7 +133,7 @@ The current Linux-like syscall surface is:
 | 13 | `rt_sigaction` | Installs one handler pointer per signal; supports `SA_RESTART` and `SA_NOCLDSTOP` for `SIGCHLD`. |
 | 14 | `rt_sigprocmask` | Reads and updates the current process signal mask. |
 | 15 | `rt_sigreturn` | Returns from a delivered signal frame. |
-| 16 | `ioctl` | Terminal requests, and `BLKGETSIZE64`, `BLKSSZGET`, `BLKRRPART`, and `HDIO_GET_IDENTITY` (SATA only) on disks. |
+| 16 | `ioctl` | Terminal requests, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `BLKGETSIZE64`, `BLKSSZGET`, `BLKRRPART`, and `HDIO_GET_IDENTITY` (SATA only) on disks. Others give `ENOTTY`. |
 | 17 | `pread64` | Positioned file read without changing descriptor offset. |
 | 18 | `pwrite64` | Positioned file write without changing descriptor offset. |
 | 19 | `readv` | Scatter read over regular descriptors and sockets. |
@@ -167,20 +167,21 @@ The current Linux-like syscall surface is:
 | 61 | `wait4` | Waits for a child; status encodes exit status in bits 8..15 and stopped children as `WIFSTOPPED` when `WUNTRACED` is set. |
 | 62 | `kill` | Sends process signals, including `SIGCONT` to resume stopped jobs. A signal whose default action is to terminate ends all threads of the program. |
 | 63 | `uname` | Writes Linux-compatible fixed-width system identity fields. |
-| 72 | `fcntl` | `F_GETFL`, `F_SETFL`, `F_GETFD`, and `F_SETFD`. |
-| 73 | `flock` | Always succeeds and does not lock anything. |
-| 74 | `fsync` | Writes are never held back in memory, so this only makes the drive empty its own cache. `EIO` if that fails. |
+| 72 | `fcntl` | `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFL`, `F_SETFL`, `F_GETFD`, and `F_SETFD`. |
+| 73 | `flock` | Shared and exclusive locks that belong to the open file, as on Linux. `LOCK_NB` gives `EAGAIN`. |
+| 74 | `fsync` | Saves the file and all that leads to it, and makes the drive empty its own cache. `EIO` if that fails. |
 | 75 | `fdatasync` | Same as `fsync`. |
 | 76 | `truncate` | Path-based file resize with write-permission checks. |
-| 77 | `ftruncate` | Descriptor-based file resize. |
+| 77 | `ftruncate` | Descriptor-based file resize. The new part reads as zeros and takes no space. |
 | 78 | `getdents` | Alias of the `getdents64` implementation. |
 | 79 | `getcwd` | Copies the current working directory. |
 | 80 | `chdir` | Changes current working directory. |
-| 82 | `rename` | Same-filesystem VFS rename. |
+| 81 | `fchdir` | `chdir` to an open directory. |
+| 82 | `rename` | Replaces the target in one step; directories can move to another parent. `EXDEV` between filesystems. |
 | 83 | `mkdir` | Creates directories. |
 | 84 | `rmdir` | Removes empty directories. |
-| 86 | `link` | Creates hard links within the same VFS backend. |
-| 87 | `unlink` | Removes directory entries for files/symlinks. |
+| 86 | `link` | Hard links within one filesystem. |
+| 87 | `unlink` | Removes a name. The file stays until nothing has it open. |
 | 88 | `symlink` | Creates symbolic links. |
 | 89 | `readlink` | Reads symlink target bytes. |
 | 90 | `chmod` | Updates mode bits. |
@@ -188,7 +189,7 @@ The current Linux-like syscall surface is:
 | 92 | `chown` | Updates owner and group. |
 | 93 | `fchown` | Updates owner and group through an open descriptor. |
 | 95 | `umask` | Sets the process mask and returns the previous mask. |
-| 96 | `gettimeofday` | Wall-clock seconds and microseconds. |
+| 96 | `gettimeofday` | Wall-clock time to the microsecond. |
 | 97 | `getrlimit` | Reports kernel process limits for `RLIMIT_CORE` and `RLIMIT_NOFILE`. |
 | 98 | `getrusage` | Reports self/thread user time from kernel uptime ticks and zeroed child usage counters. |
 | 99 | `sysinfo` | Uptime and memory totals. |
@@ -210,13 +211,14 @@ The current Linux-like syscall surface is:
 | 119 | `setresgid` | Real/effective/saved gid update. |
 | 120 | `getresgid` | Reads real/effective/saved gid. |
 | 127 | `rt_sigpending` | Reads the current pending signal mask. |
-| 132 | `utime` | Updates file modification time from `struct utimbuf`, or current time for null times. |
+| 132 | `utime` | Sets access and modification time from `struct utimbuf`, or to now. |
 | 137 | `statfs` | Reports filesystem block/inode capacity and availability for a path. |
 | 138 | `fstatfs` | Reports filesystem block/inode capacity and availability for a descriptor. |
 | 158 | `arch_prctl` | `ARCH_SET_FS` and `ARCH_GET_FS` for thread-local storage. |
 | 160 | `setrlimit` | Updates supported per-process resource limits. |
-| 162 | `sync` | Makes the drive empty its own cache. |
-| 165 | `mount` | Root only; accepts only an ext2 filesystem on `/`. |
+| 162 | `sync` | `fsync` for all filesystems and disks. |
+| 165 | `mount` | Root only. `ext2` from a disk or partition, and `tmpfs`. The flags and options are ignored. |
+| 166 | `umount2` | Root only, without flags. `EBUSY` while a file on it is open or a program works in it. |
 | 169 | `reboot` | Restart, halt, and power off. Power-off uses ACPI and first empties the drive's cache. |
 | 170 | `sethostname` | Root-only host nodename update used by `uname` and `hostname`. |
 | 186 | `gettid` | Current thread id. |
@@ -226,14 +228,14 @@ The current Linux-like syscall surface is:
 | 217 | `getdents64` | Directory iteration. |
 | 218 | `set_tid_address` | Sets the address cleared when the thread exits. |
 | 221 | `fadvise64` | Accepted as a hint without effect. |
-| 228 | `clock_gettime` | Realtime and monotonic clocks. |
-| 229 | `clock_getres` | Clock resolution. |
+| 228 | `clock_gettime` | Realtime and monotonic clocks, to the nanosecond. |
+| 229 | `clock_getres` | Always one nanosecond. Sleeps end on a timer tick of 10 ms. |
 | 231 | `exit_group` | Terminates all threads of the process. |
-| 235 | `utimes` | Updates file modification time from `struct timeval[2]`, or current time for null times. |
+| 235 | `utimes` | Sets access and modification time from `struct timeval[2]`, or to now. |
 | 257 | `openat` | `open` semantics relative to `AT_FDCWD` or a directory descriptor. |
 | 258 | `mkdirat` | Directory creation relative to `AT_FDCWD` or a directory descriptor. |
 | 260 | `fchownat` | Ownership updates relative to `AT_FDCWD` or a directory descriptor. |
-| 261 | `futimesat` | Updates file modification time relative to a directory descriptor. |
+| 261 | `futimesat` | `utimes` relative to a directory descriptor. |
 | 262 | `newfstatat` | `stat`/`lstat` semantics with `AT_SYMLINK_NOFOLLOW` and directory descriptors. |
 | 263 | `unlinkat` | Removes files or directories with `AT_REMOVEDIR`. |
 | 264 | `renameat` | Rename between `AT_FDCWD` or directory descriptor namespaces. |
@@ -244,7 +246,7 @@ The current Linux-like syscall surface is:
 | 269 | `faccessat` | `access` semantics relative to `AT_FDCWD` or a directory descriptor. |
 | 273 | `set_robust_list` | Checks its arguments; robust futexes are not implemented. |
 | 274 | `get_robust_list` | Companion of `set_robust_list`. |
-| 280 | `utimensat` | Updates file modification time from `struct timespec[2]`; supports `UTIME_NOW`, `UTIME_OMIT`, and `AT_EMPTY_PATH`. |
+| 280 | `utimensat` | Sets access and modification time from `struct timespec[2]`; supports `UTIME_NOW`, `UTIME_OMIT`, `AT_SYMLINK_NOFOLLOW`, and `AT_EMPTY_PATH`. |
 | 292 | `dup3` | Duplicates a descriptor with optional `O_CLOEXEC`. |
 | 293 | `pipe2` | Creates a pipe with optional `O_NONBLOCK` and `O_CLOEXEC`. |
 | 302 | `prlimit64` | Reads and updates the supported resource limits. |
@@ -276,8 +278,11 @@ The rest of the interface that user programs rely on:
   `faccessat`, `chmod`, `fchmod`, `fchmodat`, `chown`, `fchown`, `fchownat`, `umask`,
   `getdents64`, `link`, `linkat`, `symlink`, `symlinkat`, `readlink`,
   `readlinkat`, `chdir`, `getcwd`, `statfs`, and `fstatfs`.
-- Paths are absolute and normalized by the VFS for repeated slashes, `.`, and
-  `..`; symlink expansion is capped at eight hops.
+- A path is followed one name at a time, as on Linux, so `..` after a symbolic link
+  leads to the parent of the link's target. At most 40 links are followed. Names
+  have up to 255 bytes and paths up to 4095.
+- Files have times to the nanosecond on disks with 256-byte inodes. Access times
+  are kept only when a program sets them.
 - Devices currently include `/dev/null`, `/dev/zero`, `/dev/random`,
   `/dev/urandom`, `/dev/tty`, `/dev/console`, `/dev/keyboard`, `/dev/ptmx`,
   `/dev/pts/N`, `/dev/fb0`, `/dev/serial`, and `/dev/vda`.
@@ -294,15 +299,26 @@ The rest of the interface that user programs rely on:
   handler delivery, and `rt_sigreturn`.
 - Terminal ioctl: `ioctl` with `TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF`,
   `TIOCGPGRP`, `TIOCSPGRP`, `TIOCGWINSZ`, `TIOCGPTN`, and `TIOCSPTLCK`.
+- Program arguments: the arguments and the environment of a program together may take
+  2 MiB, and one string 128 KiB; more fails with `E2BIG`. Paths can have 4095 bytes.
 - Termios: canonical and raw reads honor `ICANON`, `ISIG`, `VMIN`, `VTIME`,
   and the standard control characters used by the in-tree Rust `stty` utility.
-- Keyboard: the PS/2 set-1 translator defaults to a Spanish Mac-oriented
-  layout, including `Shift-.` for `:`, the ISO `<`/`>` key, and Option/AltGr
-  variants for `[`, `]`, `{`, and `}`. The graphical `make run` path passes
-  QEMU `-k es` by default so macOS Spanish keyboard input reaches the guest as
-  Spanish-style scancodes; override with `QEMU_KEYMAP=` if needed. Kernel
-  command-line options `kbd=us`/`keyboard=us` and
-  `kbd=es-mac`/`keyboard=es-mac` select the available layouts.
+- Keyboard: the layouts are `es` (Spanish, the default), `es-mac` (the same, for
+  Apple keyboards that report the `º` and `<` keys the other way around), and
+  `us`. The kernel option `kbd=` or `keyboard=` chooses the first one; root can
+  change it with `loadkeys`, which also saves it as `KEYMAP=` in
+  `/etc/vconsole.conf` for the next start. Accents are dead keys: press the accent
+  and then the letter, or space for the accent itself. AltGr types the third
+  symbol of a key, and so does the left Alt where there is one; elsewhere the left
+  Alt sends Escape first, as on Linux. Backspace sends `0x7f` and Enter sends a
+  carriage return, which `ICRNL` turns into a newline.
+- Keyboard layout ioctls on the console, only in Ristux: `0x5280` reads and
+  `0x5281` (root only) sets the name of the layout, in a buffer of 16 bytes.
+- Console text is UTF-8. The screen shows Latin-1 and the euro sign; other
+  characters appear as a block.
+- Serial console: input on the first serial port goes to the same terminal as the
+  keyboard. With the kernel option `log=input`, which only the test ISO uses, the
+  lines that are typed are also written to the serial log, except while echo is off.
 - Console ANSI: the VGA text console handles common `ESC [` CSI sequences for
   cursor movement, line/screen clear, SGR foreground/background colors, saved
   cursor state, and private alternate-screen toggles such as `?1049h`/`?1049l`.
@@ -393,8 +409,7 @@ These are explicit non-guarantees of the current ABI:
   in full when they are created, and shared ones are written back by `msync` or
   on unmap.
 - There is no dynamic linking at program start.
-- `flock` succeeds without doing anything, so programs cannot rely on it for
-  locking.
+- `fcntl` has no record locks (`F_SETLK`). `flock` works.
 - User programs run on one CPU, whatever the number of CPUs started.
 - Socket coverage is enough for the current TCP/UDP fixtures, not a complete
   POSIX networking ABI.

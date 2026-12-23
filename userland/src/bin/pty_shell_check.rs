@@ -14,6 +14,7 @@ const SIGKILL: u8 = 9;
 const TIOCGPTN: usize = 0x8004_5430;
 const TIOCSPTLCK: usize = 0x4004_5431;
 const TIOCSCTTY: usize = 0x540e;
+const TIOCGPGRP: usize = 0x540f;
 
 fn pts_path(number: u32) -> Vec<u8> {
     let mut path = Vec::new();
@@ -69,11 +70,11 @@ fn path_exists(path: &[u8]) -> bool {
 }
 
 fn wait_path_exists(path: &[u8]) -> bool {
-    for _ in 0..50 {
+    for _ in 0..1000 {
         if path_exists(path) {
             return true;
         }
-        let _ = sys::sched_yield();
+        let _ = sys::poll(core::ptr::null_mut(), 0, 10);
     }
     false
 }
@@ -113,27 +114,27 @@ fn read_until(master: i32, child: isize, output: &mut Vec<u8>, needle: &[u8]) ->
     false
 }
 
-fn drain_master(master: i32, child: isize, output: &mut Vec<u8>, polls: usize) -> bool {
-    let mut buf = [0u8; 128];
-    for _ in 0..polls {
-        let mut pollfd = sys::PollFd {
-            fd: master,
-            events: sys::POLLIN,
-            revents: 0,
-        };
-        let ready = sys::poll(&mut pollfd as *mut sys::PollFd, 1, 50);
-        if ready > 0 && pollfd.revents & sys::POLLIN != 0 {
-            let n = sys::read(master, &mut buf);
-            if n > 0 {
-                output.extend_from_slice(&buf[..n as usize]);
-            }
-        }
-        let mut status = 0i32;
-        if sys::wait4(child, &mut status as *mut i32, WNOHANG, 0) == child {
+/// Waits until the shell has the terminal, or until one of its jobs has it. Keys
+/// like Ctrl-C go to whoever has it.
+fn wait_terminal(master: i32, shell: isize, wants_shell: bool) -> bool {
+    for _ in 0..1000 {
+        let mut group = 0u32;
+        if sys::ioctl(master, TIOCGPGRP, &raw mut group as usize) < 0 {
             return false;
         }
+        if group != 0 && (group as isize == shell) == wants_shell {
+            return true;
+        }
+        let _ = sys::poll(core::ptr::null_mut(), 0, 10);
     }
-    true
+    false
+}
+
+/// Types a command once the shell can take it, and waits until it runs.
+fn start_job(master: i32, shell: isize, command: &[u8]) -> bool {
+    wait_terminal(master, shell, true)
+        && write_master(master, command, shell)
+        && wait_terminal(master, shell, false)
 }
 
 fn drive_shell(master: i32, child: isize) -> i32 {
@@ -147,9 +148,7 @@ fn drive_shell(master: i32, child: isize) -> i32 {
     }
     let _ = sys::write(1, b"pty_shell_check: shell output ok\n");
 
-    if !write_master(master, b"sleep 60\n", child)
-        || !read_until(master, child, &mut output, b"sleep 60")
-        || !drain_master(master, child, &mut output, 10)
+    if !start_job(master, child, b"sleep 60 | sleep 60\n")
         || !write_master(master, &[0x03], child)
         || !write_master(master, b"touch /tmp/pty-ctrl-c-ok\n", child)
         || !read_until(master, child, &mut output, b"touch /tmp/pty-ctrl-c-ok")
@@ -162,15 +161,12 @@ fn drive_shell(master: i32, child: isize) -> i32 {
     let _ = sys::write(1, b"pty_shell_check: ctrl-c ok\n");
 
     output.clear();
-    if !write_master(master, b"sleep 60\n", child)
-        || !read_until(master, child, &mut output, b"sleep 60")
-        || !drain_master(master, child, &mut output, 10)
+    if !start_job(master, child, b"sleep 60 | sleep 60\n")
         || !write_master(master, &[0x1a], child)
-        || !read_until(master, child, &mut output, b"] Stopped sleep 60")
+        || !read_until(master, child, &mut output, b"] Stopped sleep 60 | sleep 60")
         || !write_master(master, b"jobs\n", child)
-        || !read_until(master, child, &mut output, b"] Stopped sleep 60")
-        || !write_master(master, b"fg\n", child)
-        || !drain_master(master, child, &mut output, 10)
+        || !read_until(master, child, &mut output, b"] Stopped sleep 60 | sleep 60")
+        || !start_job(master, child, b"fg\n")
         || !write_master(master, &[0x03], child)
         || !write_master(master, b"touch /tmp/pty-ctrl-z-ok\n", child)
         || !read_until(master, child, &mut output, b"touch /tmp/pty-ctrl-z-ok")

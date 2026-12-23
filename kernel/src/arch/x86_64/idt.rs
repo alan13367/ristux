@@ -7,48 +7,11 @@ use super::gdt;
 
 const IDT_ENTRIES: usize = 256;
 const INTERRUPT_GATE: u16 = 0x8e00;
-const USER_INTERRUPT_GATE: u16 = 0xee00;
-const SYSCALL_VECTOR: usize = 0x80;
+/// Trap, interrupt, direction, I/O privilege, nested task, and alignment check.
+const SYSCALL_CLEARED_FLAGS: u64 = 0x4_7700;
 
 global_asm!(
     r#"
-.global syscall_interrupt_stub
-syscall_interrupt_stub:
-    cld
-    push r15
-    push r14
-    push r13
-    push r12
-    push r11
-    push r10
-    push r9
-    push r8
-    push rbp
-    push rdi
-    push rsi
-    push rdx
-    push rcx
-    push rbx
-    push rax
-    mov rdi, rsp
-    call syscall_interrupt_dispatch
-    pop rax
-    pop rbx
-    pop rcx
-    pop rdx
-    pop rsi
-    pop rdi
-    pop rbp
-    pop r8
-    pop r9
-    pop r10
-    pop r11
-    pop r12
-    pop r13
-    pop r14
-    pop r15
-    iretq
-
 .macro cpu_exception_stub dispatch
     cld
     push r15
@@ -135,6 +98,11 @@ keyboard_interrupt_stub:
     push 0
     cpu_exception_stub keyboard_interrupt_dispatch
 
+.global serial_interrupt_stub
+serial_interrupt_stub:
+    push 0
+    cpu_exception_stub serial_interrupt_dispatch
+
 .global tlb_shootdown_interrupt_stub
 tlb_shootdown_interrupt_stub:
     push 0
@@ -148,7 +116,6 @@ reschedule_interrupt_stub:
 );
 
 unsafe extern "C" {
-    fn syscall_interrupt_stub();
     fn timer_interrupt_stub();
     fn spurious_interrupt_stub();
     fn divide_error_stub();
@@ -159,6 +126,7 @@ unsafe extern "C" {
     fn double_fault_stub();
     fn stack_segment_fault_stub();
     fn keyboard_interrupt_stub();
+    fn serial_interrupt_stub();
     fn tlb_shootdown_interrupt_stub();
     fn reschedule_interrupt_stub();
 }
@@ -190,10 +158,6 @@ impl IdtEntry {
         self.set_handler_addr_with_options(addr, ist, INTERRUPT_GATE);
     }
 
-    fn set_user_handler_addr(&mut self, addr: u64) {
-        self.set_handler_addr_with_options(addr, 0, USER_INTERRUPT_GATE);
-    }
-
     fn set_handler_addr_with_options(&mut self, addr: u64, ist: u16, options: u16) {
         self.offset_low = addr as u16;
         self.selector = gdt::kernel_code_selector();
@@ -222,10 +186,6 @@ impl InterruptDescriptorTable {
 
     fn set_handler_with_ist(&mut self, index: usize, addr: u64, ist: u16) {
         self.entries[index].set_handler_addr(addr, ist);
-    }
-
-    fn set_user_handler(&mut self, index: usize, addr: u64) {
-        self.entries[index].set_user_handler_addr(addr);
     }
 }
 
@@ -338,6 +298,10 @@ pub fn init() {
             super::interrupts::KEYBOARD_VECTOR as usize,
             keyboard_interrupt_stub as *const () as u64,
         );
+        (*idt).set_handler(
+            super::interrupts::SERIAL_VECTOR as usize,
+            serial_interrupt_stub as *const () as u64,
+        );
         // PIC lines 7 and 15, and the local APIC, can report interrupts that
         // went away before they were handled.
         for vector in [
@@ -381,17 +345,6 @@ pub fn trigger_breakpoint() {
     unsafe {
         asm!("int3", options(nomem, nostack));
     }
-}
-
-pub fn install_syscall_gate() {
-    unsafe {
-        let idt = ptr::addr_of_mut!(IDT);
-        (*idt).set_user_handler(SYSCALL_VECTOR, syscall_interrupt_stub as *const () as u64);
-    }
-    crate::println!(
-        "IDT syscall gate installed at vector {:#x}.",
-        SYSCALL_VECTOR
-    );
 }
 
 #[unsafe(no_mangle)]
@@ -534,6 +487,11 @@ pub extern "C" fn keyboard_interrupt_dispatch(_frame: &mut CpuExceptionInterrupt
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn serial_interrupt_dispatch(_frame: &mut CpuExceptionInterruptFrame) {
+    super::interrupts::serial_interrupt();
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tlb_shootdown_interrupt_dispatch(_frame: &mut CpuExceptionInterruptFrame) {
     unsafe {
         let cr3: usize;
@@ -563,13 +521,13 @@ linux_syscall_entry:
     mov gs:[8], rsp                  // save user rsp
     mov rsp, gs:[16]                 // switch to per-cpu kernel stack
     // Build SyscallInterruptFrame on kernel stack so we return via iretq, just
-    // like the int 0x80 path. CPU-frame portion first (high addresses):
+    // like an interrupt. CPU-frame portion first (high addresses):
     push 0x2B                        // ss = USER_DATA_SELECTOR (0x28 | 3)
     push qword ptr gs:[8]            // rsp = saved user rsp
     push r11                         // rflags = saved by syscall in r11
     push 0x33                        // cs = USER_CODE_SELECTOR (0x30 | 3)
     push rcx                         // rip = saved by syscall in rcx
-    // General-purpose register portion (matches int 0x80 stub layout):
+    // General-purpose register portion (matches `SyscallInterruptFrame`):
     push r15
     push r14
     push r13
@@ -622,7 +580,8 @@ pub fn install_linux_syscall() {
             ((gdt::kernel_code_selector() as u64) << 32) | 0x0013_0008,
         );
         write_msr(IA32_LSTAR, entry);
-        write_msr(IA32_FMASK, 0x200);
+        // Interrupts and all flags that change how the kernel would run.
+        write_msr(IA32_FMASK, SYSCALL_CLEARED_FLAGS);
         // Enable SYSCALL/SYSRET (set IA32_EFER.SCE).
         const IA32_EFER: u32 = 0xc000_0080;
         let mut efer_lo: u32;

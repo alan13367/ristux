@@ -43,7 +43,10 @@ else
   boot_args=(-nic user,model=virtio-net-pci)
 fi
 
+# What is typed or pasted in this terminal goes to the same shell as the window.
+echo "Ristux also uses this terminal: paste here. Ctrl-A X stops the computer."
 exec "$QEMU_BIN" \
+  -serial mon:stdio \
   -name "$QEMU_WINDOW_TITLE" \
   "${boot_args[@]}" \
   "${qemu_flag_args[@]}" \

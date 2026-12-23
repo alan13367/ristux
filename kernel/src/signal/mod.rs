@@ -165,7 +165,6 @@ pub fn send_pgrp(pgrp: process::Pid, signal: Signal) -> bool {
 fn self_test() {
     let parent = 1;
     let child = process::fork(parent).expect("signal self-test fork failed");
-    process::exec(child, "/bin/true");
     if !send(child, Signal::Term) {
         panic!("signal self-test send failed");
     }

@@ -282,11 +282,64 @@ pub fn refresh_partitions(fd: i32) -> bool {
     sys::ioctl(fd, BLKRRPART, 0) >= 0
 }
 
-pub fn mount_root(device: &[u8]) -> bool {
-    let source = cstr(device);
-    let target = cstr(b"/");
-    let fstype = cstr(b"ext2");
-    sys::mount(source.as_ptr(), target.as_ptr(), fstype.as_ptr()) >= 0
+/// Holds `KEYMAP=` and a layout, as on Linux.
+pub const CONSOLE_SETTINGS: &[u8] = b"/etc/vconsole.conf";
+const KEYMAP_NAME_SIZE: usize = 16;
+const GET_KEYMAP: usize = 0x5280;
+const SET_KEYMAP: usize = 0x5281;
+
+/// The keyboard layout of the console.
+pub fn keymap() -> Option<Vec<u8>> {
+    let mut name = [0; KEYMAP_NAME_SIZE];
+    if keymap_request(GET_KEYMAP, &mut name) < 0 {
+        return None;
+    }
+    name.split(|byte| *byte == 0).next().map(Vec::from)
+}
+
+/// Returns an error number if the layout does not exist or may not be changed.
+pub fn set_keymap(name: &[u8]) -> isize {
+    let mut buffer = [0; KEYMAP_NAME_SIZE];
+    let len = name.len().min(KEYMAP_NAME_SIZE);
+    buffer[..len].copy_from_slice(&name[..len]);
+    keymap_request(SET_KEYMAP, &mut buffer)
+}
+
+fn keymap_request(request: usize, name: &mut [u8; KEYMAP_NAME_SIZE]) -> isize {
+    let console = sys::open(c"/dev/tty".as_ptr().cast(), O_RDONLY, 0);
+    if console < 0 {
+        return console;
+    }
+    let result = sys::ioctl(console as i32, request, name.as_mut_ptr() as usize);
+    let _ = sys::close(console as i32);
+    result
+}
+
+/// Chooses the keyboard layout that was saved.
+pub fn load_console_settings() {
+    let settings = read_file(CONSOLE_SETTINGS).unwrap_or_default();
+    for line in settings.split(|byte| *byte == b'\n') {
+        if let Some(name) = line.strip_prefix(b"KEYMAP=") {
+            let _ = set_keymap(name.trim_ascii());
+        }
+    }
+}
+
+/// Mounts a filesystem on a directory, and works in it.
+pub fn enter_filesystem(device: &[u8], directory: &[u8]) -> bool {
+    let directory = cstr(directory);
+    let _ = sys::mkdir(directory.as_ptr(), 0o755);
+    sys::mount(
+        cstr(device).as_ptr(),
+        directory.as_ptr(),
+        c"ext2".as_ptr().cast(),
+    ) >= 0
+        && sys::chdir(directory.as_ptr()) >= 0
+}
+
+/// Leaves a filesystem, and saves all of it.
+pub fn leave_filesystem(directory: &[u8]) -> bool {
+    sys::chdir(c"/".as_ptr().cast()) >= 0 && sys::umount(cstr(directory).as_ptr()) >= 0
 }
 
 pub fn valid_username(bytes: &[u8]) -> bool {

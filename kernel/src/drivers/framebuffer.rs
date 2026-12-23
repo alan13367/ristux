@@ -175,10 +175,7 @@ impl Surface {
     }
 
     fn draw_cell(&self, index: usize, cell: Cell) {
-        let glyph = match cell.ascii {
-            ascii @ font::FIRST..=font::LAST => font::GLYPHS[(ascii - font::FIRST) as usize],
-            _ => [0, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0x3c, 0],
-        };
+        let glyph = font::glyph(cell.ascii);
         let foreground = self.pack(PALETTE[usize::from(cell.color & 0x0f)]);
         let background = self.pack(PALETTE[usize::from(cell.color >> 4)]);
         let left = self.left + index % COLUMNS * GLYPH_WIDTH * self.scale;
@@ -216,7 +213,7 @@ impl Surface {
                 color: 0x0f,
             },
         );
-        let glyph = font::GLYPHS[(b'#' - font::FIRST) as usize];
+        let glyph = font::glyph(b'#');
         let white = self.pack(0xffffff);
         let mask = if self.bytes_per_pixel == 4 {
             u32::MAX

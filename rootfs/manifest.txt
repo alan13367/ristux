@@ -84,6 +84,8 @@ file /bin/loopback_check ../build/userland/loopback_check.elf
 file /bin/ls ../build/userland/ls.elf
 file /bin/make ../build/userland/make.elf
 file /bin/mount ../build/userland/mount.elf
+file /bin/umount ../build/userland/umount.elf
+file /bin/loadkeys ../build/userland/loadkeys.elf
 file /bin/mkdir ../build/userland/mkdir.elf
 file /bin/mv ../build/userland/mv.elf
 file /bin/patch ../build/userland/patch.elf
@@ -119,6 +121,7 @@ file /bin/[ ../build/userland/test.elf
 file /bin/tail ../build/userland/tail.elf
 file /bin/tee ../build/userland/tee.elf
 file /bin/touch ../build/userland/touch.elf
+file /bin/fs_check ../build/userland/fs_check.elf
 file /bin/perm_check ../build/userland/perm_check.elf
 file /bin/su ../build/userland/su.elf
 file /bin/sudo ../build/userland/sudo.elf
@@ -248,6 +251,8 @@ package loopback_check 0.1.0 /bin/loopback_check
 package ls 0.1.0 /bin/ls
 package make 0.1.0 /bin/make
 package mount 0.1.0 /bin/mount
+package umount 0.1.0 /bin/umount
+package loadkeys 0.1.0 /bin/loadkeys
 package mkdir 0.1.0 /bin/mkdir
 package mv 0.1.0 /bin/mv
 package patch 0.1.0 /bin/patch
@@ -281,6 +286,7 @@ package sig_demo 0.1.0 /bin/sig_demo
 package stty 0.1.0 /bin/stty
 package test 0.1.0 /bin/test
 package test 0.1.0 /bin/[
+package fs_check 0.1.0 /bin/fs_check
 package perm_check 0.1.0 /bin/perm_check
 package su 0.1.0 /bin/su
 package sudo 0.1.0 /bin/sudo

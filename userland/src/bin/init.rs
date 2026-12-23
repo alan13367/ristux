@@ -71,6 +71,7 @@ fn main(_args: &[&[u8]]) -> i32 {
         rescue_shell_loop();
     }
 
+    inst::load_console_settings();
     if let Some(name) = inst::read_file(b"/etc/hostname") {
         let name = name.trim_ascii();
         let _ = sys::sethostname(name.as_ptr(), name.len());

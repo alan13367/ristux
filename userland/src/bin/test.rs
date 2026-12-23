@@ -7,9 +7,8 @@ extern crate ristux_userland;
 use alloc::vec::Vec;
 use ristux_userland::sys;
 
-const O_RDONLY: i32 = 0;
-
 struct Metadata {
+    mode: u32,
     size: i64,
 }
 
@@ -54,19 +53,22 @@ fn stat(path: &[u8]) -> Option<Metadata> {
         stat_buf[54],
         stat_buf[55],
     ]);
-    Some(Metadata { size })
+    let mode = u32::from_le_bytes([stat_buf[24], stat_buf[25], stat_buf[26], stat_buf[27]]);
+    Some(Metadata { mode, size })
 }
 
-fn is_dir(path: &[u8]) -> bool {
-    let path_c = cstr(path);
-    let fd = sys::open(path_c.as_ptr(), O_RDONLY, 0);
-    if fd < 0 {
-        return false;
-    }
-    let mut buf = [0u8; 128];
-    let rc = sys::getdents64(fd as i32, &mut buf);
-    let _ = sys::close(fd as i32);
-    rc >= 0
+/// Whether a file exists and is of a kind.
+fn is_kind(path: &[u8], kind: u32) -> bool {
+    stat(path).is_some_and(|meta| meta.mode & 0o170000 == kind)
+}
+
+fn is_symlink(path: &[u8]) -> bool {
+    let mut data = [0u8; 144];
+    sys::lstat(cstr(path).as_ptr(), data.as_mut_ptr()) >= 0 && data[25] & 0xf0 == 0xa0
+}
+
+fn can_access(path: &[u8], right: i32) -> bool {
+    sys::access(cstr(path).as_ptr(), right) == 0
 }
 
 fn parse_int(bytes: &[u8]) -> Option<i64> {
@@ -99,8 +101,15 @@ fn eval_unary(op: &[u8], value: &[u8]) -> Option<bool> {
         b"-n" => Some(!value.is_empty()),
         b"-z" => Some(value.is_empty()),
         b"-e" => Some(stat(value).is_some()),
-        b"-f" => Some(stat(value).is_some() && !is_dir(value)),
-        b"-d" => Some(is_dir(value)),
+        b"-f" => Some(is_kind(value, 0o100000)),
+        b"-d" => Some(is_kind(value, 0o040000)),
+        b"-b" => Some(is_kind(value, 0o060000)),
+        b"-c" => Some(is_kind(value, 0o020000)),
+        b"-p" => Some(is_kind(value, 0o010000)),
+        b"-h" | b"-L" => Some(is_symlink(value)),
+        b"-r" => Some(can_access(value, 4)),
+        b"-w" => Some(can_access(value, 2)),
+        b"-x" => Some(can_access(value, 1)),
         b"-s" => Some(stat(value).is_some_and(|meta| meta.size > 0)),
         _ => None,
     }

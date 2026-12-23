@@ -1,22 +1,21 @@
+mod keymap;
+
 use alloc::vec::Vec;
 use core::str;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+pub use keymap::Layout;
+use keymap::{Keyboard, Typed};
 
 use crate::{process::Pid, signal::Signal, sync::spinlock::SpinLock};
 
 static TTY: SpinLock<Option<Tty>> = SpinLock::new(None);
-static LEFT_SHIFT: AtomicBool = AtomicBool::new(false);
-static RIGHT_SHIFT: AtomicBool = AtomicBool::new(false);
-static CTRL: AtomicBool = AtomicBool::new(false);
-static ALT: AtomicBool = AtomicBool::new(false);
-static EXTENDED_SCANCODE: AtomicBool = AtomicBool::new(false);
-static KEYBOARD_LAYOUT: AtomicU8 = AtomicU8::new(KEYBOARD_LAYOUT_SPANISH_MAC);
+static KEYBOARD: SpinLock<Keyboard> = SpinLock::new(Keyboard::new());
 static ARROW_REPEAT: SpinLock<ArrowRepeat> = SpinLock::new(ArrowRepeat::new());
 
-const KEYBOARD_LAYOUT_US: u8 = 0;
-const KEYBOARD_LAYOUT_SPANISH_MAC: u8 = 1;
-const EXTENDED_LEFT_ARROW: u8 = 0x4b;
-const EXTENDED_RIGHT_ARROW: u8 = 0x4d;
+const LEFT_ARROW: &[u8] = b"\x1b[D";
+const RIGHT_ARROW: &[u8] = b"\x1b[C";
+/// Set in a scancode when the key was released.
+const RELEASED: u8 = 0x80;
 const ARROW_REPEAT_INITIAL_DELAY_MS: u64 = 180;
 const ARROW_REPEAT_INTERVAL_MS: u64 = 45;
 
@@ -24,11 +23,15 @@ pub const TERMIOS_SIZE: usize = 60;
 const NCCS: usize = 32;
 const VINTR: usize = 0;
 const VERASE: usize = 2;
+const VKILL: usize = 3;
 const VEOF: usize = 4;
 const VTIME: usize = 5;
 const VMIN: usize = 6;
 const VSUSP: usize = 10;
+const VWERASE: usize = 14;
 const ASCII_BS: u8 = 0x08;
+const CTRL_U: u8 = 0x15;
+const CTRL_W: u8 = 0x17;
 const ASCII_DEL: u8 = 0x7f;
 
 const IFLAG_ICRNL: u32 = 0x100;
@@ -56,15 +59,9 @@ pub enum ReadOutcome {
 }
 
 enum TtyEcho {
-    Text(&'static str),
-    Byte(u8),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum KeyInput {
-    Byte(u8),
-    Bytes(&'static [u8]),
-    RepeatedBytes { bytes: &'static [u8], repeat: usize },
+    Bytes([u8; 2], usize),
+    /// Removes characters from the end of the line on the screen.
+    Erase(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -73,10 +70,11 @@ struct TtyWaiter {
     deadline_ms: Option<u64>,
 }
 
+/// An arrow key that is held, which repeats faster and faster.
 struct ArrowRepeat {
+    /// Scancode of the key, or 0 for none.
     scancode: u8,
-    bytes: &'static [u8],
-    held: bool,
+    typed: Option<Typed>,
     repeats: u8,
     next_ms: u64,
 }
@@ -85,8 +83,7 @@ impl ArrowRepeat {
     const fn new() -> Self {
         Self {
             scancode: 0,
-            bytes: b"",
-            held: false,
+            typed: None,
             repeats: 0,
             next_ms: 0,
         }
@@ -109,7 +106,9 @@ impl Termios {
     const fn default() -> Self {
         let mut cc = [0u8; NCCS];
         cc[VINTR] = 0x03;
-        cc[VERASE] = ASCII_BS;
+        cc[VERASE] = ASCII_DEL;
+        cc[VKILL] = CTRL_U;
+        cc[VWERASE] = CTRL_W;
         cc[VEOF] = 0x04;
         cc[VMIN] = 1;
         cc[VTIME] = 0;
@@ -205,7 +204,42 @@ impl Tty {
         }
     }
 
+    /// How many bytes a control character removes from the end of the line.
+    fn erased_len(&self, byte: u8) -> Option<usize> {
+        if !self.canonical_enabled() {
+            return None;
+        }
+        let line = &self.line;
+        let kept = if self.is_erase_byte(byte) {
+            start_of_last_char(line)
+        } else if self.control_char(VKILL) == Some(byte) {
+            0
+        } else if self.control_char(VWERASE) == Some(byte) {
+            let is_space = |byte: &u8| *byte == b' ' || *byte == b'\t';
+            let word_end = line.iter().rposition(|byte| !is_space(byte));
+            word_end.map_or(0, |end| {
+                line[..end]
+                    .iter()
+                    .rposition(is_space)
+                    .map_or(0, |space| space + 1)
+            })
+        } else {
+            return None;
+        };
+        Some(line.len() - kept)
+    }
+
+    /// Enter arrives as a carriage return, and programs expect a newline.
+    fn translate(&self, byte: u8) -> u8 {
+        if byte == b'\r' && self.termios.iflag & IFLAG_ICRNL != 0 {
+            b'\n'
+        } else {
+            byte
+        }
+    }
+
     pub fn input(&mut self, byte: u8) -> Option<Signal> {
+        let byte = self.translate(byte);
         if self.signal_chars_enabled() {
             if self.control_char(VINTR) == Some(byte) {
                 return Some(Signal::Int);
@@ -221,13 +255,13 @@ impl Tty {
             self.line.push(byte);
             return None;
         }
+        if let Some(erased) = self.erased_len(byte) {
+            self.line.truncate(self.line.len() - erased);
+            return None;
+        }
         match byte {
             byte if self.control_char(VEOF) == Some(byte) => {
                 self.eof = true;
-                None
-            }
-            byte if self.is_erase_byte(byte) => {
-                self.line.pop();
                 None
             }
             b'\n' => {
@@ -446,11 +480,25 @@ pub fn init() {
 }
 
 pub fn input_scancode(scancode: u8) {
-    let Some(input) = translate_set1(scancode) else {
+    let layout = Layout::current();
+    let typed = KEYBOARD.lock().scancode(scancode, layout);
+    if scancode & RELEASED != 0 {
+        let mut repeat = ARROW_REPEAT.lock();
+        if repeat.scancode == scancode & !RELEASED {
+            *repeat = ArrowRepeat::new();
+        }
+    }
+    let Some(typed) = typed else {
         return;
     };
+    if start_repeat(scancode, typed, crate::time::uptime_millis()) {
+        input_bytes(typed.as_bytes());
+    }
+}
 
-    dispatch_key_input(input);
+/// Input from a terminal on the serial port.
+pub fn input_serial(bytes: &[u8]) {
+    input_bytes(bytes);
 }
 
 pub fn poll_key_repeats() {
@@ -461,21 +509,11 @@ pub fn poll_key_repeats() {
             .map(|tty| !tty.canonical_enabled())
             .unwrap_or(false)
     };
-    let Some(input) = arrow_repeat_due(crate::time::uptime_millis(), raw_mode) else {
+    let Some((typed, repeat)) = arrow_repeat_due(crate::time::uptime_millis(), raw_mode) else {
         return;
     };
-    dispatch_key_input(input);
-}
-
-fn dispatch_key_input(input: KeyInput) {
-    match input {
-        KeyInput::Byte(byte) => input_byte(byte),
-        KeyInput::Bytes(bytes) => input_bytes(bytes),
-        KeyInput::RepeatedBytes { bytes, repeat } => {
-            for _ in 0..repeat {
-                input_bytes(bytes);
-            }
-        }
+    for _ in 0..repeat {
+        input_bytes(typed.as_bytes());
     }
 }
 
@@ -493,7 +531,9 @@ fn input_byte(byte: u8) {
         if let Some(signal) = tty.input(byte) {
             (Vec::new(), Some((tty.foreground_pgrp(), signal)), None)
         } else {
-            if byte == b'\n' && tty.canonical_enabled() {
+            let ends_line = tty.translate(byte) == b'\n' && tty.canonical_enabled();
+            // What is typed without an echo is secret.
+            if ends_line && tty.echo_enabled() && logs_input() {
                 let line = tty.pending_line().unwrap_or(&[]);
                 let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
                 match str::from_utf8(trimmed) {
@@ -512,11 +552,10 @@ fn input_byte(byte: u8) {
     };
 
     match echo {
-        Some(TtyEcho::Text(text)) => crate::log::write_str(text),
-        Some(TtyEcho::Byte(byte)) => {
-            let bytes = [byte];
-            if let Ok(text) = str::from_utf8(&bytes) {
-                crate::log::write_str(text);
+        Some(TtyEcho::Bytes(bytes, len)) => crate::log::write_bytes(&bytes[..len]),
+        Some(TtyEcho::Erase(count)) => {
+            for _ in 0..count {
+                crate::log::write_str("\x08 \x08");
             }
         }
         None => {}
@@ -537,28 +576,45 @@ fn input_byte(byte: u8) {
     }
 }
 
+/// Where the last character of a line begins.
+fn start_of_last_char(line: &[u8]) -> usize {
+    line.iter()
+        .rposition(|byte| !is_continuation(*byte))
+        .unwrap_or(0)
+}
+
+/// Whether a byte belongs to the character before it, in UTF-8.
+fn is_continuation(byte: u8) -> bool {
+    byte & 0xc0 == 0x80
+}
+
+/// Whether to copy all input to the serial log, for tests that need to see it.
+pub fn logs_input() -> bool {
+    crate::boot_config::value("log") == Some("input")
+}
+
 fn tty_echo_for_input(tty: &Tty, byte: u8) -> Option<TtyEcho> {
     if !tty.echo_enabled() {
         return None;
     }
+    let byte = tty.translate(byte);
     if tty.signal_chars_enabled()
         && (tty.control_char(VINTR) == Some(byte) || tty.control_char(VSUSP) == Some(byte))
     {
+        return Some(TtyEcho::Bytes([b'^', byte ^ 0x40], 2));
+    }
+    if tty.canonical_enabled() && tty.control_char(VEOF) == Some(byte) {
         return None;
     }
-    if tty.canonical_enabled() {
-        if tty.control_char(VEOF) == Some(byte) {
-            return None;
-        }
-        if tty.is_erase_byte(byte) {
-            return (tty.erase_echo_enabled() && !tty.line.is_empty())
-                .then_some(TtyEcho::Text("\x08 \x08"));
-        }
+    if let Some(erased) = tty.erased_len(byte) {
+        let erased = &tty.line[tty.line.len() - erased..];
+        let count = erased.iter().filter(|byte| !is_continuation(**byte));
+        return tty
+            .erase_echo_enabled()
+            .then_some(TtyEcho::Erase(count.count()));
     }
     match byte {
-        b'\n' => Some(TtyEcho::Text("\n")),
-        b'\t' => Some(TtyEcho::Text("\t")),
-        0x20..=0x7e => Some(TtyEcho::Byte(byte)),
+        b'\n' | b'\t' | 0x20..=0x7e | 0x80.. => Some(TtyEcho::Bytes([byte, 0], 1)),
         _ => None,
     }
 }
@@ -658,137 +714,43 @@ pub fn set_foreground_pgrp(pgrp: Pid) {
     tty.set_foreground_pgrp(pgrp);
 }
 
-pub fn configure_keyboard_layout(cmdline: Option<&str>) {
-    let layout = match cmdline {
-        Some(cmdline) if cmdline.contains("kbd=us") || cmdline.contains("keyboard=us") => {
-            KEYBOARD_LAYOUT_US
-        }
-        Some(cmdline)
-            if cmdline.contains("kbd=es")
-                || cmdline.contains("kbd=es-mac")
-                || cmdline.contains("keyboard=es")
-                || cmdline.contains("keyboard=es-mac") =>
-        {
-            KEYBOARD_LAYOUT_SPANISH_MAC
-        }
-        _ => KEYBOARD_LAYOUT_SPANISH_MAC,
-    };
-    KEYBOARD_LAYOUT.store(layout, Ordering::Relaxed);
-    crate::println!("Keyboard layout: {}.", keyboard_layout_name(layout));
+/// `kbd=` or `keyboard=` on the kernel command line choose the first layout.
+pub fn configure_keyboard_layout() {
+    let name = crate::boot_config::value("kbd").or_else(|| crate::boot_config::value("keyboard"));
+    match name.map(|name| (name, Layout::from_name(name))) {
+        Some((_, Some(layout))) => layout.select(),
+        Some((name, None)) => crate::println!("WARNING: unknown keyboard layout {}.", name),
+        None => {}
+    }
+    crate::println!("Keyboard layout: {}.", Layout::current().name());
 }
 
-fn keyboard_layout_name(layout: u8) -> &'static str {
-    match layout {
-        KEYBOARD_LAYOUT_US => "us",
-        KEYBOARD_LAYOUT_SPANISH_MAC => "es-mac",
-        _ => "unknown",
-    }
-}
-
-fn translate_set1(scancode: u8) -> Option<KeyInput> {
-    if scancode == 0xe0 {
-        EXTENDED_SCANCODE.store(true, Ordering::Relaxed);
-        return None;
-    }
-    let extended = EXTENDED_SCANCODE.swap(false, Ordering::Relaxed);
-    match scancode {
-        0x2a => {
-            LEFT_SHIFT.store(true, Ordering::Relaxed);
-            return None;
-        }
-        0x36 => {
-            RIGHT_SHIFT.store(true, Ordering::Relaxed);
-            return None;
-        }
-        0x1d => {
-            CTRL.store(true, Ordering::Relaxed);
-            return None;
-        }
-        0x38 => {
-            ALT.store(true, Ordering::Relaxed);
-            return None;
-        }
-        0xaa => {
-            LEFT_SHIFT.store(false, Ordering::Relaxed);
-            return None;
-        }
-        0xb6 => {
-            RIGHT_SHIFT.store(false, Ordering::Relaxed);
-            return None;
-        }
-        0x9d => {
-            CTRL.store(false, Ordering::Relaxed);
-            return None;
-        }
-        0xb8 => {
-            ALT.store(false, Ordering::Relaxed);
-            return None;
-        }
-        _ => {}
-    }
-
-    if scancode & 0x80 != 0 {
-        if extended {
-            match scancode & 0x7f {
-                EXTENDED_LEFT_ARROW | EXTENDED_RIGHT_ARROW => reset_arrow_repeat(scancode & 0x7f),
-                _ => {}
-            }
-        }
-        return None;
-    }
-
-    if extended {
-        return match scancode {
-            0x47 => Some(KeyInput::Bytes(b"\x1b[H")),
-            0x48 => Some(KeyInput::Bytes(b"\x1b[A")),
-            EXTENDED_LEFT_ARROW => begin_arrow_repeat(scancode, b"\x1b[D"),
-            EXTENDED_RIGHT_ARROW => begin_arrow_repeat(scancode, b"\x1b[C"),
-            0x4f => Some(KeyInput::Bytes(b"\x1b[F")),
-            0x50 => Some(KeyInput::Bytes(b"\x1b[B")),
-            0x53 => Some(KeyInput::Bytes(b"\x1b[3~")),
-            // Enter and slash on the keypad.
-            0x1c => Some(KeyInput::Byte(b'\n')),
-            0x35 => Some(KeyInput::Byte(b'/')),
-            _ => None,
-        };
-    }
-
-    reset_arrow_repeat(0);
-
-    let shifted = LEFT_SHIFT.load(Ordering::Relaxed) || RIGHT_SHIFT.load(Ordering::Relaxed);
-    let alt = ALT.load(Ordering::Relaxed);
-    let byte = match KEYBOARD_LAYOUT.load(Ordering::Relaxed) {
-        KEYBOARD_LAYOUT_SPANISH_MAC => translate_spanish_mac(scancode, shifted, alt),
-        _ => translate_us(scancode, shifted),
-    }?;
-    if CTRL.load(Ordering::Relaxed) && byte.is_ascii_alphabetic() {
-        return Some(KeyInput::Byte(byte.to_ascii_lowercase() & 0x1f));
-    }
-    Some(KeyInput::Byte(byte))
-}
-
-fn begin_arrow_repeat(scancode: u8, bytes: &'static [u8]) -> Option<KeyInput> {
-    let now_ms = crate::time::uptime_millis();
+/// Remembers an arrow key to repeat it. Returns false if it is held already, so
+/// that the repetition of the keyboard itself is not added.
+fn start_repeat(scancode: u8, typed: Typed, now_ms: u64) -> bool {
     let mut state = ARROW_REPEAT.lock();
-    if state.held && state.scancode == scancode {
-        return None;
+    if !matches!(typed.as_bytes(), LEFT_ARROW | RIGHT_ARROW) {
+        *state = ArrowRepeat::new();
+        return true;
     }
-    state.scancode = scancode;
-    state.bytes = bytes;
-    state.held = true;
-    state.repeats = 0;
-    state.next_ms = now_ms.saturating_add(ARROW_REPEAT_INITIAL_DELAY_MS);
-    Some(KeyInput::Bytes(bytes))
+    if state.typed == Some(typed) {
+        return false;
+    }
+    *state = ArrowRepeat {
+        scancode,
+        typed: Some(typed),
+        repeats: 0,
+        next_ms: now_ms.saturating_add(ARROW_REPEAT_INITIAL_DELAY_MS),
+    };
+    true
 }
 
-fn arrow_repeat_due(now_ms: u64, raw_mode: bool) -> Option<KeyInput> {
+fn arrow_repeat_due(now_ms: u64, raw_mode: bool) -> Option<(Typed, usize)> {
     if !raw_mode {
         return None;
     }
     let mut state = ARROW_REPEAT.lock();
-    if !state.held || now_ms < state.next_ms {
-        return None;
-    }
+    let typed = state.typed.filter(|_| now_ms >= state.next_ms)?;
     state.repeats = state.repeats.saturating_add(1).min(20);
     state.next_ms = now_ms.saturating_add(ARROW_REPEAT_INTERVAL_MS);
     let repeat = match state.repeats {
@@ -797,170 +759,12 @@ fn arrow_repeat_due(now_ms: u64, raw_mode: bool) -> Option<KeyInput> {
         6..=9 => 3,
         _ => 4,
     };
-    Some(KeyInput::RepeatedBytes {
-        bytes: state.bytes,
-        repeat,
-    })
-}
-
-fn reset_arrow_repeat(scancode: u8) {
-    let mut state = ARROW_REPEAT.lock();
-    if scancode == 0 || state.scancode == scancode {
-        *state = ArrowRepeat::new();
-    }
-}
-
-fn translated_byte(scancode: u8) -> Option<u8> {
-    match translate_set1(scancode)? {
-        KeyInput::Byte(byte) => Some(byte),
-        KeyInput::Bytes(_) | KeyInput::RepeatedBytes { .. } => None,
-    }
-}
-
-fn translate_us(scancode: u8, shifted: bool) -> Option<u8> {
-    match scancode {
-        0x01 => Some(0x1b),
-        0x02 => Some(if shifted { b'!' } else { b'1' }),
-        0x03 => Some(if shifted { b'@' } else { b'2' }),
-        0x04 => Some(if shifted { b'#' } else { b'3' }),
-        0x05 => Some(if shifted { b'$' } else { b'4' }),
-        0x06 => Some(if shifted { b'%' } else { b'5' }),
-        0x07 => Some(if shifted { b'^' } else { b'6' }),
-        0x08 => Some(if shifted { b'&' } else { b'7' }),
-        0x09 => Some(if shifted { b'*' } else { b'8' }),
-        0x0a => Some(if shifted { b'(' } else { b'9' }),
-        0x0b => Some(if shifted { b')' } else { b'0' }),
-        0x0c => Some(if shifted { b'_' } else { b'-' }),
-        0x0d => Some(if shifted { b'+' } else { b'=' }),
-        0x0e => Some(ASCII_BS),
-        0x0f => Some(b'\t'),
-        0x10 => Some(if shifted { b'Q' } else { b'q' }),
-        0x11 => Some(if shifted { b'W' } else { b'w' }),
-        0x12 => Some(if shifted { b'E' } else { b'e' }),
-        0x13 => Some(if shifted { b'R' } else { b'r' }),
-        0x14 => Some(if shifted { b'T' } else { b't' }),
-        0x15 => Some(if shifted { b'Y' } else { b'y' }),
-        0x16 => Some(if shifted { b'U' } else { b'u' }),
-        0x17 => Some(if shifted { b'I' } else { b'i' }),
-        0x18 => Some(if shifted { b'O' } else { b'o' }),
-        0x19 => Some(if shifted { b'P' } else { b'p' }),
-        0x1a => Some(if shifted { b'{' } else { b'[' }),
-        0x1b => Some(if shifted { b'}' } else { b']' }),
-        0x1c => Some(b'\n'),
-        0x1e => Some(if shifted { b'A' } else { b'a' }),
-        0x1f => Some(if shifted { b'S' } else { b's' }),
-        0x20 => Some(if shifted { b'D' } else { b'd' }),
-        0x21 => Some(if shifted { b'F' } else { b'f' }),
-        0x22 => Some(if shifted { b'G' } else { b'g' }),
-        0x23 => Some(if shifted { b'H' } else { b'h' }),
-        0x24 => Some(if shifted { b'J' } else { b'j' }),
-        0x25 => Some(if shifted { b'K' } else { b'k' }),
-        0x26 => Some(if shifted { b'L' } else { b'l' }),
-        0x27 => Some(if shifted { b':' } else { b';' }),
-        0x28 => Some(if shifted { b'"' } else { b'\'' }),
-        0x29 => Some(if shifted { b'~' } else { b'`' }),
-        0x2b => Some(if shifted { b'|' } else { b'\\' }),
-        0x2c => Some(if shifted { b'Z' } else { b'z' }),
-        0x2d => Some(if shifted { b'X' } else { b'x' }),
-        0x2e => Some(if shifted { b'C' } else { b'c' }),
-        0x2f => Some(if shifted { b'V' } else { b'v' }),
-        0x30 => Some(if shifted { b'B' } else { b'b' }),
-        0x31 => Some(if shifted { b'N' } else { b'n' }),
-        0x32 => Some(if shifted { b'M' } else { b'm' }),
-        0x33 => Some(if shifted { b'<' } else { b',' }),
-        0x34 => Some(if shifted { b'>' } else { b'.' }),
-        0x35 => Some(if shifted { b'?' } else { b'/' }),
-        0x39 => Some(b' '),
-        _ => None,
-    }
-}
-
-fn translate_spanish_mac(scancode: u8, shifted: bool, alt: bool) -> Option<u8> {
-    if alt {
-        match (scancode, shifted) {
-            (0x02, false) => return Some(b'|'),
-            (0x03, false) => return Some(b'@'),
-            (0x04, false) => return Some(b'#'),
-            (0x08, false) => return Some(b'{'),
-            (0x08, true) => return Some(b'\\'),
-            (0x09, false) => return Some(b'['),
-            (0x0a, false) => return Some(b']'),
-            (0x0b, false) => return Some(b'}'),
-            (0x0c, false) => return Some(b'\\'),
-            (0x1a, false) => return Some(b'['),
-            (0x1a, true) => return Some(b'{'),
-            (0x1b, false) => return Some(b']'),
-            (0x1b, true) => return Some(b'}'),
-            (0x28, false) => return Some(b'{'),
-            (0x29, false) => return Some(b'\\'),
-            (0x2b, false) => return Some(b'}'),
-            (0x31, false) => return Some(b'~'),
-            (0x56, false) => return Some(b'|'),
-            _ => {}
-        }
-    }
-
-    match scancode {
-        0x01 => Some(0x1b),
-        0x02 => Some(if shifted { b'!' } else { b'1' }),
-        0x03 => Some(if shifted { b'"' } else { b'2' }),
-        0x04 => Some(if shifted { b'#' } else { b'3' }),
-        0x05 => Some(if shifted { b'$' } else { b'4' }),
-        0x06 => Some(if shifted { b'%' } else { b'5' }),
-        0x07 => Some(if shifted { b'&' } else { b'6' }),
-        0x08 => Some(if shifted { b'/' } else { b'7' }),
-        0x09 => Some(if shifted { b'(' } else { b'8' }),
-        0x0a => Some(if shifted { b')' } else { b'9' }),
-        0x0b => Some(if shifted { b'=' } else { b'0' }),
-        0x0c => Some(if shifted { b'?' } else { b'\'' }),
-        0x0d => Some(if shifted { b'+' } else { b'=' }),
-        0x0e => Some(ASCII_BS),
-        0x0f => Some(b'\t'),
-        0x10 => Some(if shifted { b'Q' } else { b'q' }),
-        0x11 => Some(if shifted { b'W' } else { b'w' }),
-        0x12 => Some(if shifted { b'E' } else { b'e' }),
-        0x13 => Some(if shifted { b'R' } else { b'r' }),
-        0x14 => Some(if shifted { b'T' } else { b't' }),
-        0x15 => Some(if shifted { b'Y' } else { b'y' }),
-        0x16 => Some(if shifted { b'U' } else { b'u' }),
-        0x17 => Some(if shifted { b'I' } else { b'i' }),
-        0x18 => Some(if shifted { b'O' } else { b'o' }),
-        0x19 => Some(if shifted { b'P' } else { b'p' }),
-        0x1a => Some(if shifted { b'^' } else { b'`' }),
-        0x1b => Some(if shifted { b'*' } else { b'+' }),
-        0x1c => Some(b'\n'),
-        0x1e => Some(if shifted { b'A' } else { b'a' }),
-        0x1f => Some(if shifted { b'S' } else { b's' }),
-        0x20 => Some(if shifted { b'D' } else { b'd' }),
-        0x21 => Some(if shifted { b'F' } else { b'f' }),
-        0x22 => Some(if shifted { b'G' } else { b'g' }),
-        0x23 => Some(if shifted { b'H' } else { b'h' }),
-        0x24 => Some(if shifted { b'J' } else { b'j' }),
-        0x25 => Some(if shifted { b'K' } else { b'k' }),
-        0x26 => Some(if shifted { b'L' } else { b'l' }),
-        0x27 => Some(if shifted { b':' } else { b';' }),
-        0x28 => Some(if shifted { b'"' } else { b'\'' }),
-        0x29 => Some(if shifted { b'~' } else { b'`' }),
-        0x2b => Some(if shifted { b'|' } else { b'\\' }),
-        0x2c => Some(if shifted { b'Z' } else { b'z' }),
-        0x2d => Some(if shifted { b'X' } else { b'x' }),
-        0x2e => Some(if shifted { b'C' } else { b'c' }),
-        0x2f => Some(if shifted { b'V' } else { b'v' }),
-        0x30 => Some(if shifted { b'B' } else { b'b' }),
-        0x31 => Some(if shifted { b'N' } else { b'n' }),
-        0x32 => Some(if shifted { b'M' } else { b'm' }),
-        0x33 => Some(if shifted { b';' } else { b',' }),
-        0x34 => Some(if shifted { b':' } else { b'.' }),
-        0x35 => Some(if shifted { b'_' } else { b'-' }),
-        0x39 => Some(b' '),
-        0x56 => Some(if shifted { b'>' } else { b'<' }),
-        _ => None,
-    }
+    Some((typed, repeat))
 }
 
 fn self_test() {
     let mut tty = Tty::new();
-    if tty.termios.cc[VERASE] != ASCII_BS {
+    if tty.termios.cc[VERASE] != ASCII_DEL {
         panic!("tty erase default self-test failed");
     }
     tty.input(b'a');
@@ -1003,71 +807,39 @@ fn self_test() {
     if tty.input(0x03) != Some(Signal::Int) {
         panic!("tty ctrl-c self-test failed");
     }
-    let layout = KEYBOARD_LAYOUT.load(Ordering::Relaxed);
-    if translated_byte(0x01) != Some(0x1b)
-        || translated_byte(0x1e) != Some(b'a')
-        || translated_byte(0x9e).is_some()
-    {
-        panic!("tty scancode translation self-test failed");
+    "un café año".bytes().for_each(|byte| {
+        tty.input(byte);
+    });
+    [
+        ASCII_DEL, ASCII_DEL, CTRL_W, ASCII_DEL, ASCII_DEL, b'e', b'\r',
+    ]
+    .iter()
+    .for_each(|byte| {
+        tty.input(*byte);
+    });
+    if tty.read_available() != Some(b"un cafe\n".to_vec()) {
+        panic!("tty UTF-8 editing self-test failed");
     }
-    translate_set1(0x2a);
-    let shifted_punctuation = if layout == KEYBOARD_LAYOUT_SPANISH_MAC {
-        translated_byte(0x34) == Some(b':')
-    } else {
-        translated_byte(0x2b) == Some(b'|')
+    if !keymap::self_test() {
+        panic!("tty keymap self-test failed");
+    }
+    let mut keyboard = Keyboard::new();
+    keyboard.scancode(0xe0, Layout::Us);
+    let arrow = keyboard.scancode(0x4b, Layout::Us);
+    let Some(arrow) = arrow.filter(|arrow| start_repeat(0x4b, *arrow, 1000)) else {
+        panic!("tty arrow self-test failed");
     };
-    if !shifted_punctuation {
-        panic!("tty shifted punctuation self-test failed");
+    let due = 1000 + ARROW_REPEAT_INITIAL_DELAY_MS;
+    let is_steady = !start_repeat(0x4b, arrow, 1001)
+        && arrow_repeat_due(due - 1, true).is_none()
+        && arrow_repeat_due(due, true) == Some((arrow, 1));
+    let faster = (1..6).filter_map(|count| {
+        arrow_repeat_due(due + count * ARROW_REPEAT_INTERVAL_MS, true).map(|due| due.1)
+    });
+    if !is_steady || faster.max() < Some(2) {
+        panic!("tty arrow repeat self-test failed");
     }
-    translate_set1(0xaa);
-    if layout == KEYBOARD_LAYOUT_SPANISH_MAC {
-        if translated_byte(0x56) != Some(b'<') {
-            panic!("tty spanish angle bracket self-test failed");
-        }
-        translate_set1(0x2a);
-        if translated_byte(0x56) != Some(b'>') {
-            panic!("tty spanish shifted angle bracket self-test failed");
-        }
-        translate_set1(0xaa);
-        translate_set1(0x38);
-        let mac_symbols = translated_byte(0x1a) == Some(b'[')
-            && translated_byte(0x1b) == Some(b']')
-            && translated_byte(0x28) == Some(b'{')
-            && translated_byte(0x2b) == Some(b'}');
-        let pc_symbols = translated_byte(0x09) == Some(b'[')
-            && translated_byte(0x0a) == Some(b']')
-            && translated_byte(0x08) == Some(b'{')
-            && translated_byte(0x0b) == Some(b'}');
-        if !mac_symbols || !pc_symbols {
-            panic!("tty spanish bracket self-test failed");
-        }
-        translate_set1(0xb8);
-    }
-    reset_arrow_repeat(0);
-    translate_set1(0xe0);
-    if translate_set1(EXTENDED_LEFT_ARROW) != Some(KeyInput::Bytes(b"\x1b[D")) {
-        panic!("tty left arrow translation self-test failed");
-    }
-    let due_ms = crate::time::uptime_millis().saturating_add(ARROW_REPEAT_INITIAL_DELAY_MS);
-    if arrow_repeat_due(due_ms.saturating_sub(1), true).is_some() {
-        panic!("tty left arrow repeated too early");
-    }
-    match arrow_repeat_due(due_ms, true) {
-        Some(KeyInput::RepeatedBytes { bytes, repeat }) if bytes == b"\x1b[D" && repeat == 1 => {}
-        _ => panic!("tty left arrow repeat self-test failed"),
-    }
-    let mut repeat_ms = due_ms;
-    for _ in 0..3 {
-        repeat_ms = repeat_ms.saturating_add(ARROW_REPEAT_INTERVAL_MS);
-        let _ = arrow_repeat_due(repeat_ms, true);
-    }
-    repeat_ms = repeat_ms.saturating_add(ARROW_REPEAT_INTERVAL_MS);
-    match arrow_repeat_due(repeat_ms, true) {
-        Some(KeyInput::RepeatedBytes { bytes, repeat }) if bytes == b"\x1b[D" && repeat >= 2 => {}
-        _ => panic!("tty left arrow acceleration self-test failed"),
-    }
-    translate_set1(0xe0);
-    let _ = translate_set1(EXTENDED_LEFT_ARROW | 0x80);
+    *ARROW_REPEAT.lock() = ArrowRepeat::new();
     tty.input(0x04);
     if tty.read_available() != Some(Vec::new()) {
         panic!("tty ctrl-d self-test failed");

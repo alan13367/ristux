@@ -4,7 +4,7 @@
 extern crate alloc;
 extern crate ristux_userland;
 
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 use ristux_userland::sys;
 
 const O_RDONLY: i32 = 0;
@@ -180,7 +180,7 @@ fn copy_file(src: &[u8], dest: &[u8]) -> i32 {
     }
 
     let mut status = 0;
-    let mut buf = [0u8; 1024];
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = sys::read(input as i32, &mut buf);
         if n < 0 {

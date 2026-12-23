@@ -2,10 +2,13 @@ pub mod elf;
 
 use core::{arch::global_asm, ptr};
 
-use crate::{fs, process, security::Credentials, sync::spinlock::SpinLock, syscall};
+use alloc::{string::String, vec::Vec};
 
-#[allow(dead_code)]
-const USER_PROGRAMS: [&str; 4] = ["/bin/init", "/bin/echo", "/bin/true", "/bin/false"];
+use crate::{
+    fs::{self, OpenOptions, Terminal},
+    process,
+    security::Credentials,
+};
 
 global_asm!(
     r#"
@@ -47,13 +50,6 @@ unsafe extern "C" {
     );
 }
 
-static mut USERSPACE_STATS: UserspaceStats = UserspaceStats {
-    processes_loaded: 0,
-    syscalls_handled: 0,
-    init_exit_status: None,
-    last_exit_status: None,
-};
-static LAST_USER_RESULT: SpinLock<UserProgramResult> = SpinLock::new(UserProgramResult::empty());
 static mut USER_RETURN_CONTEXT: UserReturnContext = UserReturnContext::empty();
 
 #[repr(C)]
@@ -83,301 +79,47 @@ impl UserReturnContext {
     }
 }
 
-#[derive(Clone, Copy)]
-#[allow(dead_code)]
-pub struct UserProgramResult {
-    pub status: i32,
-    pub unmapped_pages: usize,
-}
-
-impl UserProgramResult {
-    const fn empty() -> Self {
-        Self {
-            status: 0,
-            unmapped_pages: 0,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct UserspaceStats {
-    pub processes_loaded: usize,
-    pub syscalls_handled: usize,
-    pub init_exit_status: Option<i32>,
-    pub last_exit_status: Option<i32>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code)]
-pub enum ProcessState {
-    Ready,
-    Running,
-    Exited(i32),
-}
-
-#[allow(dead_code)]
-pub struct UserProcess {
-    pid: u64,
-    name: &'static str,
-    image: elf::LoadedElf,
-    state: ProcessState,
-}
-
-#[allow(dead_code)]
-impl UserProcess {
-    pub fn load(pid: u64, name: &'static str, data: &[u8]) -> Result<Self, elf::ElfError> {
-        Ok(Self {
-            pid,
-            name,
-            image: elf::LoadedElf::parse(data)?,
-            state: ProcessState::Ready,
-        })
-    }
-
-    pub fn pid(&self) -> u64 {
-        self.pid
-    }
-
-    pub fn name(&self) -> &'static str {
-        self.name
-    }
-
-    pub fn entry(&self) -> u64 {
-        self.image.entry
-    }
-
-    pub fn state(&self) -> ProcessState {
-        self.state
-    }
-
-    pub fn set_state(&mut self, state: ProcessState) {
-        self.state = state;
-    }
-
-    pub fn read_memory(&self, addr: usize, len: usize) -> Option<&[u8]> {
-        self.image.read_memory(addr, len)
-    }
-
-    pub fn find_bytes(&self, needle: &[u8]) -> Option<usize> {
-        self.image.find_bytes(needle)
-    }
-}
-
 pub fn init() {
     crate::arch::x86_64::gdt::init_user_segments();
     crate::syscall::init();
-
-    // Phase A: the synthesised bring-up of legacy /bin/init.S is gone. The
-    // real ring-3 /bin/init runs once `kernel_main` finishes bringing up the
-    // kernel; see `kernel_main` → `run_user_program("/bin/init", 1)`. We only
-    // bump processes_loaded here so the self-test harness still sees a value.
-    unsafe {
-        USERSPACE_STATS.processes_loaded += 1;
-    }
 }
 
-pub fn stats() -> UserspaceStats {
-    unsafe { USERSPACE_STATS }
-}
-
-#[allow(dead_code)]
-pub fn run_userland_program_sequence() {
-    for (index, path) in USER_PROGRAMS.iter().enumerate() {
-        let pid = if index == 0 {
-            1
-        } else {
-            process::fork(1).unwrap_or(1)
-        };
-        let result = if *path == "/bin/echo" {
-            run_user_program_with_args(path, &["/bin/echo", "hello", "from", "sequence"], pid)
-        } else {
-            run_user_program(path, pid)
-        };
-        crate::println!(
-            "Ring 3 ELF program {} pid {} exited with status {}.",
-            path,
-            pid,
-            result.status
-        );
-        let _ = process::wait(1, pid);
-    }
-
-    crate::println!(
-        "Ring 3 user program sequence passed: {} program(s).",
-        USER_PROGRAMS.len()
-    );
-}
-
-pub fn run_user_program(path: &'static str, pid: u64) -> UserProgramResult {
-    run_user_program_with_args(path, &[path], pid)
-}
-
-pub fn run_user_program_with_args(
-    path: &'static str,
-    args: &[&str],
-    pid: u64,
-) -> UserProgramResult {
-    run_user_program_with_stdio(path, args, pid, None)
-}
-
-pub fn run_user_program_with_stdio(
-    path: &'static str,
-    args: &[&str],
-    pid: u64,
-    stdout_path: Option<&str>,
-) -> UserProgramResult {
-    let stdout_vfs_fd = stdout_path.map(|stdout_path| {
-        fs::write_file(stdout_path, b"");
-        fs::open(stdout_path).unwrap_or_else(|err| {
-            panic!("failed to open redirected stdout {}: {}", stdout_path, err)
-        })
-    });
-
-    run_user_program_with_fds(path, args, pid, None, stdout_vfs_fd)
-}
-
-pub fn run_user_program_with_fds(
-    path: &'static str,
-    args: &[&str],
-    pid: u64,
-    stdin_vfs_fd: Option<usize>,
-    stdout_vfs_fd: Option<usize>,
-) -> UserProgramResult {
-    run_user_program_with_fds_as(
-        path,
-        args,
-        pid,
-        stdin_vfs_fd,
-        stdout_vfs_fd,
-        Credentials::root(),
-    )
-}
-
-pub fn run_user_program_with_fds_as(
-    path: &'static str,
-    args: &[&str],
-    pid: u64,
-    stdin_vfs_fd: Option<usize>,
-    stdout_vfs_fd: Option<usize>,
-    credentials: Credentials,
-) -> UserProgramResult {
-    let (entry, stack_top, argc, argv) =
-        process::prepare_user_run(pid, path, args, stdin_vfs_fd, stdout_vfs_fd, credentials)
-            .unwrap_or_else(|| panic!("{} missing from VFS", path));
-
+/// Starts the first program. Returns if it cannot run.
+pub fn run_init(path: &str) {
+    let pid = process::INIT_PID;
     process::set_current(pid);
-
-    unsafe {
-        USERSPACE_STATS.processes_loaded += 1;
-    }
-
-    crate::println!(
-        "Entering ring 3 ELF program {} pid {} at {:#x} with stack {:#x}.",
-        path,
-        pid,
-        entry,
-        stack_top
-    );
-
-    unsafe {
-        enter_user_mode_returning(entry as usize, stack_top, argc, argv);
-    }
-
-    *LAST_USER_RESULT.lock()
-}
-
-pub fn active_user_read(addr: usize, len: usize) -> Option<&'static [u8]> {
-    process::read_user(addr, len)
-}
-
-pub fn active_user_write_buffer(addr: usize, len: usize) -> Option<&'static mut [u8]> {
-    process::write_user_buffer(addr, len)
-}
-
-pub fn active_user_open(path: &str) -> Result<usize, fs::vfs::VfsError> {
-    process::user_open(path)
-}
-
-pub fn active_user_create(path: &str) -> Result<usize, fs::vfs::VfsError> {
-    process::user_create(path)
-}
-
-pub fn active_user_mkdir(path: &str) -> Result<(), fs::vfs::VfsError> {
-    process::user_mkdir(path)
-}
-
-pub fn active_user_unlink(path: &str) -> Result<(), fs::vfs::VfsError> {
-    process::user_unlink(path)
-}
-
-pub fn active_user_chmod(path: &str, mode: u16) -> Result<(), fs::vfs::VfsError> {
-    process::user_chmod(path, mode)
-}
-
-pub fn active_user_dup(user_fd: usize) -> Result<usize, fs::vfs::VfsError> {
-    process::user_dup(user_fd)
-}
-
-pub fn active_user_dup2(user_fd: usize, target_fd: usize) -> Result<usize, fs::vfs::VfsError> {
-    process::user_dup2(user_fd, target_fd)
-}
-
-pub fn active_user_vfs_fd(user_fd: usize) -> Option<usize> {
-    process::user_vfs_fd(user_fd)
-}
-
-pub fn active_user_close(user_fd: usize) -> Result<(), fs::vfs::VfsError> {
-    process::user_close(user_fd)
-}
-
-pub fn active_user_pid() -> u64 {
-    process::current_pid().unwrap_or(0)
-}
-
-pub fn record_user_exit(pid: u64, status: i32, unmapped_pages: usize) {
-    let _ = pid;
-    unsafe {
-        USERSPACE_STATS.last_exit_status = Some(status);
-    }
-    *LAST_USER_RESULT.lock() = UserProgramResult {
-        status,
-        unmapped_pages,
-    };
-}
-
-pub fn record_active_syscall() {
-    unsafe {
-        USERSPACE_STATS.syscalls_handled += 1;
-    }
-}
-
-#[allow(dead_code)]
-fn run_init_process(process: &mut UserProcess) {
-    const MESSAGE: &[u8] = b"init: hello from user space\n";
-
-    process.set_state(ProcessState::Running);
-    let message_addr = process
-        .find_bytes(MESSAGE)
-        .expect("init ELF did not contain expected message");
-
-    syscall::dispatch(
-        process,
-        syscall::SYS_WRITE,
-        [1, message_addr, MESSAGE.len(), 0, 0, 0],
-    )
-    .expect("init write syscall failed");
-    syscall::dispatch(process, syscall::SYS_GETPID, [0; 6]).expect("getpid syscall failed");
-    syscall::dispatch(process, syscall::SYS_TIME, [0; 6]).expect("time syscall failed");
-    syscall::dispatch(process, syscall::SYS_EXIT, [0, 0, 0, 0, 0, 0])
-        .expect("init exit syscall failed");
-
-    unsafe {
-        USERSPACE_STATS.syscalls_handled += 4;
-        USERSPACE_STATS.init_exit_status = match process.state() {
-            ProcessState::Exited(status) => Some(status),
-            _ => None,
+    for (path, write) in [
+        ("/dev/tty", false),
+        ("/dev/console", true),
+        ("/dev/console", true),
+    ] {
+        let options = OpenOptions {
+            read: !write,
+            write,
+            terminal: Some(Terminal::Console),
+            ..OpenOptions::default()
         };
-        USERSPACE_STATS.last_exit_status = USERSPACE_STATS.init_exit_status;
+        let result = fs::open(path.into(), options, Credentials::root())
+            .and_then(|file| process::add_file(file, false));
+        if let Err(err) = result {
+            crate::println!("Cannot open {}: {}.", path, err);
+        }
+    }
+    let name = String::from(path);
+    let program = match process::exec(pid, None, name.clone(), Vec::from([name]), &[]) {
+        Ok(program) => program,
+        Err(err) => {
+            crate::println!("Cannot run {}: {:?}.", path, err);
+            return;
+        }
+    };
+    unsafe {
+        enter_user_mode_returning(
+            program.entry as usize,
+            program.stack_top,
+            program.argc,
+            program.argv_ptr,
+        );
     }
 }
 

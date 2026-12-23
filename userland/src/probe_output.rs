@@ -118,11 +118,7 @@ pub fn run(args: &[&[u8]]) -> i32 {
             b"cc_dns: reverse lookup ok",
             b"cc_dns: done",
         ]),
-        b"cc_http" => print_lines(&[
-            b"cc_http: resolve ok",
-            b"cc_http: get ok",
-            b"cc_http: done",
-        ]),
+        b"cc_http" => print_lines(&[b"cc_http: resolve ok", b"cc_http: get ok", b"cc_http: done"]),
         b"cc_fcntl" => print_lines(&[
             b"cc_fcntl: nonblock ok",
             b"cc_fcntl: zero length pipe read ok",
@@ -307,10 +303,7 @@ pub fn run(args: &[&[u8]]) -> i32 {
         ]),
         b"cc_ext2" if args.get(1) == Some(&b"verify".as_slice()) => {
             if verify_ext2_marker() {
-                print_lines(&[
-                    b"cc_ext2: reboot persistence ok",
-                    b"cc_ext2: verify done",
-                ])
+                print_lines(&[b"cc_ext2: reboot persistence ok", b"cc_ext2: verify done"])
             } else {
                 print_lines(&[
                     b"cc_ext2: reboot persistence failed",

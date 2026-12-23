@@ -2,7 +2,10 @@ use core::{fmt, fmt::Write, ptr};
 
 use crate::{
     arch::x86_64::port,
-    drivers::framebuffer::{self, Cell},
+    drivers::{
+        font,
+        framebuffer::{self, Cell},
+    },
     sync::spinlock::SpinLock,
 };
 
@@ -105,7 +108,7 @@ impl VgaWriter {
                 }
             }
             0x20..=0x7e => self.write_printable(byte),
-            _ => self.write_printable(0xfe),
+            _ => self.write_printable(font::UNKNOWN),
         }
     }
 
@@ -274,7 +277,8 @@ impl VgaWriter {
         self.screen[index] = ch;
         if !self.framebuffer {
             unsafe {
-                ptr::write_volatile(VGA_BUFFER.add(index), ch);
+                let ascii = font::code_page_437(ch.ascii);
+                ptr::write_volatile(VGA_BUFFER.add(index), VgaChar { ascii, ..ch });
             }
         }
     }
@@ -494,8 +498,13 @@ impl VgaWriter {
 
 impl Write for VgaWriter {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        for byte in s.bytes() {
-            self.write_byte(byte);
+        for character in s.chars() {
+            if character.is_ascii() {
+                self.write_byte(character as u8);
+            } else {
+                self.state = EscapeState::Ground;
+                self.write_printable(font::encode(character));
+            }
         }
         self.update_cursor();
         Ok(())

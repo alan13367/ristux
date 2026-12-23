@@ -57,7 +57,8 @@ known problems are in `docs/roadmap.md`.
 
 ## Gotchas
 
-- Check file access through the helpers in `security/mod.rs` and `check_search` in the VFS, and refer to an open ext2 file by its inode, never by its path. Run `scripts/quick_fixture.sh permissions` after changing any of this.
+- All paths go through `Vfs::walk`, which also checks the permissions on the way. Open files are `fs::File` values tied to an inode; never keep a path to refer to a file. Run `scripts/quick_fixture.sh permissions` and `scripts/quick_fixture.sh files` after changing any of this.
+- The file system lock may be taken before the process table lock, never after it. Do not use a path or drop a `File` while holding either.
 - A file needs an execute bit to run, also for root. Images give it to everything below a `bin` or `sbin` directory.
 - Do not add std-dependent crates to the kernel; it is `#![no_std]`.
 - Rust userland is built by Cargo using the custom user target. Do not add C userland, libc/CRT, TinyCC, Newlib, or Dropbear artifacts back to the default rootfs.

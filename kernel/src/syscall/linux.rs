@@ -1,18 +1,19 @@
 //! Linux x86_64 syscall numbers and dispatch.
 //!
 //! Entry from `linux_syscall_entry` (assembly) constructs a
-//! [`SyscallInterruptFrame`] on the kernel stack — identical to the int 0x80
-//! path — and tail-calls [`linux_syscall_dispatch_frame`]. On return the entry
-//! assembly issues `iretq`, unifying the resume mechanism with the Ristux ABI
-//! so blocked Linux syscalls can be parked/woken via
+//! [`SyscallInterruptFrame`] on the kernel stack and tail-calls
+//! [`linux_syscall_dispatch_frame`]. On return the entry assembly issues `iretq`,
+//! so blocked syscalls can be parked and woken via
 //! [`crate::sched::yield_from_syscall`].
 
 #![allow(non_upper_case_globals)]
 
+mod files;
+
 use alloc::vec::Vec;
 
 use crate::{
-    fs,
+    fs::{self, DeviceKind, File, VfsError},
     memory::{
         address_space::{USER_MMAP_END, USER_MMAP_START, UserProtection},
         frame_allocator::FRAME_SIZE,
@@ -82,6 +83,7 @@ pub const NR_ftruncate: u64 = 77;
 pub const NR_getdents: u64 = 78;
 pub const NR_getcwd: u64 = 79;
 pub const NR_chdir: u64 = 80;
+pub const NR_fchdir: u64 = 81;
 pub const NR_rename: u64 = 82;
 pub const NR_mkdir: u64 = 83;
 pub const NR_rmdir: u64 = 84;
@@ -123,6 +125,7 @@ pub const NR_fstatfs: u64 = 138;
 pub const NR_arch_prctl: u64 = 158;
 pub const NR_setrlimit: u64 = 160;
 pub const NR_mount: u64 = 165;
+pub const NR_umount2: u64 = 166;
 pub const NR_reboot: u64 = 169;
 pub const NR_sethostname: u64 = 170;
 pub const NR_gettid: u64 = 186;
@@ -185,6 +188,17 @@ const ERANGE: i64 = -34;
 const ENAMETOOLONG: i64 = -36;
 const ENOSYS: i64 = -38;
 const EINVAL: i64 = -22;
+const NANOS: u64 = 1_000_000_000;
+const ENXIO: i64 = -6;
+const EBUSY: i64 = -16;
+const EXDEV: i64 = -18;
+const ENODEV: i64 = -19;
+const EFBIG: i64 = -27;
+const ESPIPE: i64 = -29;
+const EROFS: i64 = -30;
+const ENOTEMPTY: i64 = -39;
+const ELOOP: i64 = -40;
+const EILSEQ: i64 = -84;
 const ENOTTY: i64 = -25;
 const EADDRINUSE: i64 = -98;
 const EISCONN: i64 = -106;
@@ -337,19 +351,19 @@ pub extern "C" fn linux_syscall_dispatch_frame(frame: &mut SyscallInterruptFrame
     }
 
     let result: Result<u64, i64> = match nr {
-        NR_write => linux_write(frame, a0 as usize, a1 as usize, a2 as usize),
-        NR_read => linux_read(frame, a0 as usize, a1 as usize, a2 as usize),
-        NR_pread64 => linux_pread64(frame, a0 as usize, a1 as usize, a2 as usize, a3 as i64),
-        NR_pwrite64 => linux_pwrite64(frame, a0 as usize, a1 as usize, a2 as usize, a3 as i64),
-        NR_readv => linux_readv(frame, a0 as usize, a1 as usize, a2 as usize),
-        NR_writev => linux_writev(a0 as usize, a1 as usize, a2 as usize),
-        NR_open => linux_open(a0 as usize, a1 as i32, a2 as u32),
-        NR_close => linux_close(a0 as usize),
+        NR_write => files::write(frame, a0 as usize, a1 as usize, a2 as usize),
+        NR_read => files::read(frame, a0 as usize, a1 as usize, a2 as usize),
+        NR_pread64 => files::pread(a0 as usize, a1 as usize, a2 as usize, a3 as i64),
+        NR_pwrite64 => files::pwrite(a0 as usize, a1 as usize, a2 as usize, a3 as i64),
+        NR_readv => files::readv(frame, a0 as usize, a1 as usize, a2 as usize),
+        NR_writev => files::writev(a0 as usize, a1 as usize, a2 as usize),
+        NR_open => files::open(AT_FDCWD, a0 as usize, a1 as i32, a2 as u32),
+        NR_close => files::close(a0 as usize),
         NR_poll => linux_poll(frame, a0 as usize, a1 as usize, a2 as i32),
-        NR_access => linux_access(a0 as usize, a1 as i32),
-        NR_pipe => linux_pipe(a0 as usize),
-        NR_pipe2 => linux_pipe2(a0 as usize, a1 as u32),
-        NR_flock => linux_flock(a0 as usize, a1 as i32),
+        NR_access => files::access(AT_FDCWD, a0 as usize, a1 as i32, 0),
+        NR_pipe => files::pipe(a0 as usize, 0),
+        NR_pipe2 => files::pipe(a0 as usize, a1 as u32),
+        NR_flock => files::flock(frame, a0 as usize, a1 as i32),
         NR_select => linux_select(
             frame,
             a0 as i32,
@@ -361,9 +375,9 @@ pub extern "C" fn linux_syscall_dispatch_frame(frame: &mut SyscallInterruptFrame
         NR_sched_yield => linux_sched_yield(frame),
         NR_msync => linux_msync(a0 as usize, a1 as usize, a2 as i32),
         NR_madvise => linux_madvise(a0 as usize, a1 as usize, a2 as i32),
-        NR_dup => linux_dup(a0 as usize),
-        NR_dup2 => linux_dup2(a0 as usize, a1 as usize),
-        NR_dup3 => linux_dup3(a0 as usize, a1 as usize, a2 as u32),
+        NR_dup => files::dup(a0 as usize),
+        NR_dup2 => files::dup2(a0 as usize, a1 as usize),
+        NR_dup3 => files::dup3(a0 as usize, a1 as usize, a2 as u32),
         NR_nanosleep => linux_nanosleep(frame, a0 as usize, a1 as usize),
         NR_getpid => Ok(process::current_pid().unwrap_or(0)),
         NR_socket => linux_socket(a0 as i32, a1 as i32, a2 as i32),
@@ -439,32 +453,29 @@ pub extern "C" fn linux_syscall_dispatch_frame(frame: &mut SyscallInterruptFrame
         }
         NR_wait4 => linux_wait4(frame, a0 as i64, a1 as usize, a2 as i32, a3 as usize),
         NR_uname => linux_uname(a0 as usize),
-        NR_fcntl => linux_fcntl(a0 as usize, a1 as i32, a2 as u64),
-        NR_fsync | NR_fdatasync => linux_fsync(a0 as usize),
-        NR_sync => {
-            let _ = crate::storage::block::flush();
-            Ok(0)
-        }
-        NR_truncate => linux_truncate(a0 as usize, a1 as i64),
-        NR_ftruncate => linux_ftruncate(a0 as usize, a1 as i64),
-        NR_getdents | NR_getdents64 => linux_getdents64(a0 as usize, a1 as usize, a2 as usize),
+        NR_fcntl => files::fcntl(a0 as usize, a1 as i32, a2),
+        NR_fsync | NR_fdatasync => files::fsync(a0 as usize),
+        NR_sync => files::sync(),
+        NR_truncate => files::truncate(a0 as usize, a1 as i64),
+        NR_ftruncate => files::ftruncate(a0 as usize, a1 as i64),
+        NR_getdents | NR_getdents64 => files::getdents64(a0 as usize, a1 as usize, a2 as usize),
         NR_setpgid => linux_setpgid(a0 as i64, a1 as i64),
         NR_getpgrp => Ok(process::current_pgrp().unwrap_or(0)),
         NR_setsid => linux_setsid(),
         NR_getgroups => linux_getgroups(a0 as usize, a1 as usize),
-        NR_chdir => linux_chdir(a0 as usize),
-        NR_getcwd => linux_getcwd(a0 as usize, a1 as usize),
-        NR_rename => linux_rename(a0 as usize, a1 as usize),
-        NR_mkdir => linux_mkdir(a0 as usize, a1 as u16),
-        NR_rmdir => linux_rmdir(a0 as usize),
-        NR_link => linux_link(a0 as usize, a1 as usize),
-        NR_unlink => linux_unlink(a0 as usize),
-        NR_symlink => linux_symlink(a0 as usize, a1 as usize),
-        NR_readlink => linux_readlink(a0 as usize, a1 as usize, a2 as usize),
-        NR_chmod => linux_chmod(a0 as usize, a1 as u16),
-        NR_fchmod => linux_fchmod(a0 as usize, a1 as u16),
-        NR_chown => linux_chown(a0 as usize, a1, a2),
-        NR_fchown => linux_fchown(a0 as usize, a1, a2),
+        NR_chdir => files::chdir(a0 as usize),
+        NR_getcwd => files::getcwd(a0 as usize, a1 as usize),
+        NR_rename => files::rename(AT_FDCWD, a0 as usize, AT_FDCWD, a1 as usize, 0),
+        NR_mkdir => files::mkdir(AT_FDCWD, a0 as usize, a1 as u32),
+        NR_rmdir => files::unlink(AT_FDCWD, a0 as usize, AT_REMOVEDIR),
+        NR_link => files::link(AT_FDCWD, a0 as usize, AT_FDCWD, a1 as usize, 0),
+        NR_unlink => files::unlink(AT_FDCWD, a0 as usize, 0),
+        NR_symlink => files::symlink(a0 as usize, AT_FDCWD, a1 as usize),
+        NR_readlink => files::readlink(AT_FDCWD, a0 as usize, a1 as usize, a2 as usize),
+        NR_chmod => files::chmod(AT_FDCWD, a0 as usize, a1 as u32),
+        NR_fchmod => files::fchmod(a0 as usize, a1 as u32),
+        NR_chown => files::chown(AT_FDCWD, a0 as usize, a1, a2, 0),
+        NR_fchown => files::fchown(a0 as usize, a1, a2),
         NR_umask => Ok(process::set_current_umask(a0 as u16) as u64),
         NR_getrlimit => linux_getrlimit(a0 as i32, a1 as usize),
         NR_getrusage => linux_getrusage(a0 as i32, a1 as usize),
@@ -472,7 +483,7 @@ pub extern "C" fn linux_syscall_dispatch_frame(frame: &mut SyscallInterruptFrame
         NR_times => linux_times(a0 as usize),
         NR_brk => linux_brk(a0 as usize),
         NR_ioctl => linux_ioctl(a0 as usize, a1 as u64, a2 as usize),
-        NR_lseek => linux_lseek(a0 as usize, a1 as i64, a2 as u32),
+        NR_lseek => files::lseek(a0 as usize, a1 as i64, a2 as u32),
         NR_mmap => linux_mmap(
             a0 as usize,
             a1 as usize,
@@ -483,13 +494,13 @@ pub extern "C" fn linux_syscall_dispatch_frame(frame: &mut SyscallInterruptFrame
         ),
         NR_mprotect => linux_mprotect(a0 as usize, a1 as usize, a2 as i32),
         NR_munmap => linux_munmap(a0 as usize, a1 as usize),
-        NR_stat => linux_stat(a0 as usize, a1 as usize),
-        NR_fstat => linux_fstat(a0 as usize, a1 as usize),
-        NR_lstat => linux_lstat(a0 as usize, a1 as usize),
-        NR_statfs => linux_statfs(a0 as usize, a1 as usize),
-        NR_fstatfs => linux_fstatfs(a0 as usize, a1 as usize),
+        NR_stat => files::stat(AT_FDCWD, a0 as usize, a1 as usize, 0),
+        NR_fstat => files::fstat(a0 as usize, a1 as usize),
+        NR_lstat => files::stat(AT_FDCWD, a0 as usize, a1 as usize, AT_SYMLINK_NOFOLLOW),
+        NR_statfs => files::statfs(a0 as usize, a1 as usize),
+        NR_fstatfs => files::fstatfs(a0 as usize, a1 as usize),
         NR_arch_prctl => linux_arch_prctl(a0 as i32, a1 as usize),
-        NR_mount => linux_mount(a0 as usize, a1 as usize, a2 as usize),
+        NR_mount => files::mount(a0 as usize, a1 as usize, a2 as usize),
         NR_kill => linux_kill(a0 as i64, a1),
         NR_getuid => Ok(process::current_uid() as u64),
         NR_geteuid => Ok(process::current_euid() as u64),
@@ -499,23 +510,23 @@ pub extern "C" fn linux_syscall_dispatch_frame(frame: &mut SyscallInterruptFrame
         NR_gettimeofday => linux_gettimeofday(a0 as usize, a1 as usize),
         NR_clock_gettime => linux_clock_gettime(a0 as i32, a1 as usize),
         NR_clock_getres => linux_clock_getres(a0 as i32, a1 as usize),
-        NR_utimes => linux_utimes(a0 as usize, a1 as usize),
+        NR_utimes => files::utimes(AT_FDCWD, a0 as usize, a1 as usize),
         NR_getrandom => linux_getrandom(a0 as usize, a1 as usize, a2 as u32),
-        NR_openat => linux_openat(a0 as i32, a1 as usize, a2 as i32, a3 as u32),
-        NR_mkdirat => linux_mkdirat(a0 as i32, a1 as usize, a2 as u16),
-        NR_fchownat => linux_fchownat(a0 as i32, a1 as usize, a2, a3, a4 as i32),
-        NR_futimesat => linux_futimesat(a0 as i32, a1 as usize, a2 as usize),
-        NR_newfstatat => linux_newfstatat(a0 as i32, a1 as usize, a2 as usize, a3 as i32),
-        NR_statx => linux_statx(a0 as i32, a1 as usize, a2 as i32, a3 as u32, a4 as usize),
-        NR_unlinkat => linux_unlinkat(a0 as i32, a1 as usize, a2 as i32),
-        NR_renameat => linux_renameat(a0 as i32, a1 as usize, a2 as i32, a3 as usize),
-        NR_renameat2 => linux_renameat2(a0 as i32, a1 as usize, a2 as i32, a3 as usize, a4 as u32),
-        NR_linkat => linux_linkat(a0 as i32, a1 as usize, a2 as i32, a3 as usize, a4 as i32),
-        NR_symlinkat => linux_symlinkat(a0 as usize, a1 as i32, a2 as usize),
-        NR_readlinkat => linux_readlinkat(a0 as i32, a1 as usize, a2 as usize, a3 as usize),
-        NR_fchmodat => linux_fchmodat(a0 as i32, a1 as usize, a2 as u16),
-        NR_faccessat => linux_faccessat(a0 as i32, a1 as usize, a2 as i32, a3 as i32),
-        NR_utimensat => linux_utimensat(a0 as i32, a1 as usize, a2 as usize, a3 as i32),
+        NR_openat => files::open(a0 as i32, a1 as usize, a2 as i32, a3 as u32),
+        NR_mkdirat => files::mkdir(a0 as i32, a1 as usize, a2 as u32),
+        NR_fchownat => files::chown(a0 as i32, a1 as usize, a2, a3, a4 as i32),
+        NR_futimesat => files::utimes(a0 as i32, a1 as usize, a2 as usize),
+        NR_newfstatat => files::stat(a0 as i32, a1 as usize, a2 as usize, a3 as i32),
+        NR_statx => files::statx(a0 as i32, a1 as usize, a2 as i32, a4 as usize),
+        NR_unlinkat => files::unlink(a0 as i32, a1 as usize, a2 as i32),
+        NR_renameat => files::rename(a0 as i32, a1 as usize, a2 as i32, a3 as usize, 0),
+        NR_renameat2 => files::rename(a0 as i32, a1 as usize, a2 as i32, a3 as usize, a4 as u32),
+        NR_linkat => files::link(a0 as i32, a1 as usize, a2 as i32, a3 as usize, a4 as i32),
+        NR_symlinkat => files::symlink(a0 as usize, a1 as i32, a2 as usize),
+        NR_readlinkat => files::readlink(a0 as i32, a1 as usize, a2 as usize, a3 as usize),
+        NR_fchmodat => files::chmod(a0 as i32, a1 as usize, a2 as u32),
+        NR_faccessat => files::access(a0 as i32, a1 as usize, a2 as i32, a3 as i32),
+        NR_utimensat => files::utimensat(a0 as i32, a1 as usize, a2 as usize, a3 as i32),
         NR_setuid => linux_setuid(a0),
         NR_setgid => linux_setgid(a0),
         NR_setresuid => linux_setresuid(a0, a1, a2),
@@ -526,17 +537,17 @@ pub extern "C" fn linux_syscall_dispatch_frame(frame: &mut SyscallInterruptFrame
         NR_rt_sigaction => linux_rt_sigaction(a0 as usize, a1 as usize, a2 as usize),
         NR_rt_sigprocmask => linux_rt_sigprocmask(a0 as i32, a1 as usize, a2 as usize, a3 as usize),
         NR_rt_sigpending => linux_rt_sigpending(a0 as usize, a1 as usize),
-        NR_utime => linux_utime(a0 as usize, a1 as usize),
+        NR_utime => files::utime(a0 as usize, a1 as usize),
         NR_rt_sigreturn => linux_rt_sigreturn(frame, a0 as usize),
         NR_setrlimit => linux_setrlimit(a0 as i32, a1 as usize),
         NR_sched_getaffinity => linux_sched_getaffinity(a0 as i64, a1 as usize, a2 as usize),
         NR_set_tid_address => linux_set_tid_address(a0 as usize),
-        NR_fadvise64 => linux_fadvise64(a0 as usize, a1 as i64, a2 as usize, a3 as i32),
+        NR_fadvise64 => files::fadvise(a0 as usize, a1 as i64, a3 as i32),
         NR_set_robust_list => linux_set_robust_list(a0 as usize, a1 as usize),
         NR_get_robust_list => linux_get_robust_list(a0 as i64, a1 as usize, a2 as usize),
         NR_prlimit64 => linux_prlimit64(a0 as i64, a1 as i32, a2 as usize, a3 as usize),
         NR_getcpu => linux_getcpu(a0 as usize, a1 as usize),
-        NR_copy_file_range => linux_copy_file_range(
+        NR_copy_file_range => files::copy_file_range(
             a0 as usize,
             a1 as usize,
             a2 as usize,
@@ -548,6 +559,8 @@ pub extern "C" fn linux_syscall_dispatch_frame(frame: &mut SyscallInterruptFrame
         NR_sethostname => linux_sethostname(a0 as usize, a1 as usize),
         NR_gettid => Ok(process::current_pid().unwrap_or(0)),
         NR_futex => linux_futex(frame, a0 as usize, a1 as i32, a2 as i32, a3 as usize),
+        NR_fchdir => files::fchdir(a0 as usize),
+        NR_umount2 => files::umount(a0 as usize, a1 as i32),
         _ => {
             crate::println!("Unhandled Linux syscall {} (rip {:#x})", nr, frame.rip);
             Err(ENOSYS)
@@ -803,559 +816,6 @@ fn apply_linux_saved_frame(frame: &mut SyscallInterruptFrame, saved: &process::S
     frame.ss = saved.ss;
 }
 
-fn linux_write(
-    frame: &mut SyscallInterruptFrame,
-    fd: usize,
-    buf: usize,
-    len: usize,
-) -> Result<u64, i64> {
-    if let Some(vfs_fd) = process::user_vfs_fd(fd) {
-        let nonblocking = process::user_fd_status_flags(fd)
-            .map(|flags| flags & O_NONBLOCK != 0)
-            .unwrap_or(false);
-        let mut total = 0usize;
-        loop {
-            let ptr = buf.checked_add(total).ok_or(EFAULT)?;
-            let bytes = process::read_user(ptr, len - total).ok_or(EFAULT)?;
-            match fs::write(vfs_fd, bytes) {
-                Ok(n) => {
-                    total += n;
-                    if total == len || n == 0 {
-                        return Ok(total as u64);
-                    }
-                }
-                Err(fs::vfs::VfsError::WouldBlock) => {
-                    if nonblocking || total > 0 {
-                        return if total > 0 {
-                            Ok(total as u64)
-                        } else {
-                            Err(EAGAIN)
-                        };
-                    }
-                    block_for_vfs_io(frame, vfs_fd, true)?;
-                }
-                Err(err) => {
-                    let mapped = map_write_vfs_error(err);
-                    return if total > 0 {
-                        Ok(total as u64)
-                    } else {
-                        Err(mapped)
-                    };
-                }
-            }
-        }
-    }
-
-    let bytes = process::read_user(buf, len).ok_or(EFAULT)?;
-    linux_write_bytes(fd, bytes).map(|written| written as u64)
-}
-
-fn linux_pwrite64(
-    frame: &mut SyscallInterruptFrame,
-    fd: usize,
-    buf: usize,
-    len: usize,
-    offset: i64,
-) -> Result<u64, i64> {
-    if offset < 0 {
-        return Err(EINVAL);
-    }
-    let vfs_fd = process::user_vfs_fd(fd).ok_or(EBADF)?;
-    let original = fs::lseek(vfs_fd, 0, 1).map_err(map_vfs_error)?;
-    fs::lseek(vfs_fd, offset as isize, 0).map_err(map_vfs_error)?;
-    let result = linux_write(frame, fd, buf, len);
-    let _ = fs::lseek(vfs_fd, original as isize, 0);
-    result
-}
-
-fn linux_copy_file_range(
-    fd_in: usize,
-    off_in_ptr: usize,
-    fd_out: usize,
-    off_out_ptr: usize,
-    len: usize,
-    flags: u32,
-) -> Result<u64, i64> {
-    if flags != 0 {
-        return Err(EINVAL);
-    }
-    let in_vfs = process::user_vfs_fd(fd_in).ok_or(EBADF)?;
-    let out_vfs = process::user_vfs_fd(fd_out).ok_or(EBADF)?;
-    if len == 0 {
-        return Ok(0);
-    }
-
-    let explicit_in = off_in_ptr != 0;
-    let explicit_out = off_out_ptr != 0;
-    let mut in_offset = if explicit_in {
-        read_user_i64(off_in_ptr)?
-    } else {
-        i64::try_from(fs::lseek(in_vfs, 0, 1).map_err(map_vfs_error)?).map_err(|_| EINVAL)?
-    };
-    let mut out_offset = if explicit_out {
-        read_user_i64(off_out_ptr)?
-    } else {
-        i64::try_from(fs::lseek(out_vfs, 0, 1).map_err(map_vfs_error)?).map_err(|_| EINVAL)?
-    };
-    let saved_in = if explicit_in {
-        Some(fs::lseek(in_vfs, 0, 1).map_err(map_vfs_error)?)
-    } else {
-        None
-    };
-    let saved_out = if explicit_out {
-        Some(fs::lseek(out_vfs, 0, 1).map_err(map_vfs_error)?)
-    } else {
-        None
-    };
-
-    let result = copy_file_range_inner(
-        in_vfs,
-        &mut in_offset,
-        explicit_in,
-        out_vfs,
-        &mut out_offset,
-        explicit_out,
-        len,
-    );
-
-    if let Some(pos) = saved_in {
-        let _ = fs::lseek(in_vfs, pos as isize, 0);
-    }
-    if let Some(pos) = saved_out {
-        let _ = fs::lseek(out_vfs, pos as isize, 0);
-    }
-
-    let copied = result?;
-    if explicit_in {
-        write_user_i64(off_in_ptr, in_offset)?;
-    }
-    if explicit_out {
-        write_user_i64(off_out_ptr, out_offset)?;
-    }
-    Ok(copied)
-}
-
-fn copy_file_range_inner(
-    in_vfs: usize,
-    in_offset: &mut i64,
-    explicit_in: bool,
-    out_vfs: usize,
-    out_offset: &mut i64,
-    explicit_out: bool,
-    len: usize,
-) -> Result<u64, i64> {
-    if *in_offset < 0 || *out_offset < 0 {
-        return Err(EINVAL);
-    }
-    let mut buffer = [0u8; FRAME_SIZE];
-    let mut copied = 0usize;
-    while copied < len {
-        let chunk_len = (len - copied).min(buffer.len());
-        fs::lseek(in_vfs, seek_from_i64(*in_offset)?, 0).map_err(map_vfs_error)?;
-        let read = match fs::read(in_vfs, &mut buffer[..chunk_len]) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(fs::vfs::VfsError::WouldBlock) if copied > 0 => break,
-            Err(err) => return Err(map_read_vfs_error(err)),
-        };
-
-        fs::lseek(out_vfs, seek_from_i64(*out_offset)?, 0).map_err(map_vfs_error)?;
-        let mut written = 0usize;
-        while written < read {
-            match fs::write(out_vfs, &buffer[written..read]) {
-                Ok(0) => break,
-                Ok(n) => {
-                    written += n;
-                    *in_offset = in_offset.checked_add(n as i64).ok_or(EINVAL)?;
-                    *out_offset = out_offset.checked_add(n as i64).ok_or(EINVAL)?;
-                    copied = copied.checked_add(n).ok_or(EINVAL)?;
-                }
-                Err(fs::vfs::VfsError::WouldBlock) if copied > 0 => break,
-                Err(err) => return Err(map_write_vfs_error(err)),
-            }
-        }
-        if written < read {
-            break;
-        }
-    }
-    if explicit_in {
-        fs::lseek(in_vfs, seek_from_i64(*in_offset)?, 0).map_err(map_vfs_error)?;
-    }
-    if explicit_out {
-        fs::lseek(out_vfs, seek_from_i64(*out_offset)?, 0).map_err(map_vfs_error)?;
-    }
-    Ok(copied as u64)
-}
-
-fn seek_from_i64(offset: i64) -> Result<isize, i64> {
-    if offset < 0 {
-        return Err(EINVAL);
-    }
-    isize::try_from(offset).map_err(|_| EINVAL)
-}
-
-fn linux_write_bytes(fd: usize, bytes: &[u8]) -> Result<usize, i64> {
-    if let Some(vfs_fd) = process::user_vfs_fd(fd) {
-        return match fs::write(vfs_fd, bytes) {
-            Ok(n) => Ok(n),
-            Err(fs::vfs::VfsError::WouldBlock) => Err(EAGAIN),
-            Err(err) => Err(map_write_vfs_error(err)),
-        };
-    }
-    if fd >= SOCKET_FD_BASE {
-        let handle = socket_handle(fd)?;
-        if bytes.is_empty() {
-            crate::net::socket::with_sockets(|table| table.status_flags(handle))
-                .map_err(map_socket_error)?;
-            return Ok(0);
-        }
-        return crate::net::socket::with_sockets(|table| table.send(handle, bytes))
-            .map_err(map_socket_error);
-    }
-    if fd == 1 || fd == 2 {
-        write_console(bytes);
-        return Ok(bytes.len());
-    }
-    Err(EBADF)
-}
-
-fn linux_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> Result<u64, i64> {
-    if iovcnt > IOV_MAX {
-        return Err(EINVAL);
-    }
-    if iovcnt == 0 {
-        linux_write_bytes(fd, &[])?;
-        return Ok(0);
-    }
-    let iov_bytes = iovcnt.checked_mul(iovec_size()).ok_or(EINVAL)?;
-    process::read_user(iov_ptr, iov_bytes).ok_or(EFAULT)?;
-
-    let mut total = 0usize;
-    for index in 0..iovcnt {
-        let (base, len) = read_iovec(iov_ptr, index)?;
-        if len == 0 {
-            continue;
-        }
-        let bytes = match process::read_user(base, len) {
-            Some(bytes) => bytes,
-            None if total > 0 => return Ok(total as u64),
-            None => return Err(EFAULT),
-        };
-        match linux_write_bytes(fd, bytes) {
-            Ok(written) => {
-                total = total.checked_add(written).ok_or(EINVAL)?;
-                if written < len {
-                    return Ok(total as u64);
-                }
-            }
-            Err(_) if total > 0 => return Ok(total as u64),
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(total as u64)
-}
-
-fn linux_readv(
-    frame: &mut SyscallInterruptFrame,
-    fd: usize,
-    iov_ptr: usize,
-    iovcnt: usize,
-) -> Result<u64, i64> {
-    if iovcnt > IOV_MAX {
-        return Err(EINVAL);
-    }
-    if iovcnt == 0 {
-        validate_zero_length_read_fd(fd)?;
-        return Ok(0);
-    }
-    let iov_bytes = iovcnt.checked_mul(iovec_size()).ok_or(EINVAL)?;
-    process::read_user(iov_ptr, iov_bytes).ok_or(EFAULT)?;
-
-    let mut total = 0usize;
-    for index in 0..iovcnt {
-        let (base, len) = read_iovec(iov_ptr, index)?;
-        if len == 0 {
-            continue;
-        }
-        process::write_user_buffer(base, len).ok_or(EFAULT)?;
-        match linux_read(frame, fd, base, len) {
-            Ok(read) => {
-                total = total.checked_add(read as usize).ok_or(EINVAL)?;
-                if read == 0 || read < len as u64 {
-                    return Ok(total as u64);
-                }
-            }
-            Err(CONTEXT_SWITCHED) if total > 0 => return Ok(total as u64),
-            Err(_) if total > 0 => return Ok(total as u64),
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(total as u64)
-}
-
-fn iovec_size() -> usize {
-    core::mem::size_of::<usize>() * 2
-}
-
-fn read_iovec(iov_ptr: usize, index: usize) -> Result<(usize, usize), i64> {
-    let word = core::mem::size_of::<usize>();
-    let offset = index
-        .checked_mul(iovec_size())
-        .and_then(|offset| iov_ptr.checked_add(offset))
-        .ok_or(EINVAL)?;
-    let bytes = process::read_user(offset, iovec_size()).ok_or(EFAULT)?;
-    let mut base = [0u8; core::mem::size_of::<usize>()];
-    let mut len = [0u8; core::mem::size_of::<usize>()];
-    base.copy_from_slice(&bytes[..word]);
-    len.copy_from_slice(&bytes[word..word * 2]);
-    Ok((usize::from_le_bytes(base), usize::from_le_bytes(len)))
-}
-
-fn write_console(bytes: &[u8]) {
-    if let Ok(text) = core::str::from_utf8(bytes) {
-        crate::log::write_str(text);
-    } else {
-        for byte in bytes {
-            crate::print!("{:02x}", byte);
-        }
-    }
-}
-
-fn linux_read(
-    frame: &mut SyscallInterruptFrame,
-    fd: usize,
-    buf: usize,
-    len: usize,
-) -> Result<u64, i64> {
-    if len == 0 {
-        validate_zero_length_read_fd(fd)?;
-        return Ok(0);
-    }
-    // Validate the user buffer up front; we'll re-acquire each iteration to
-    // avoid holding the slice across yield points.
-    {
-        let _ = process::write_user_buffer(buf, len).ok_or(EFAULT)?;
-    }
-    let vfs_fd = match process::user_vfs_fd(fd) {
-        Some(v) => v,
-        None if fd >= SOCKET_FD_BASE => {
-            return linux_recvfrom(frame, fd, buf, len, 0, 0, 0);
-        }
-        None => return Err(EBADF),
-    };
-    let nonblocking = process::user_fd_status_flags(fd)
-        .map(|flags| flags & O_NONBLOCK != 0)
-        .unwrap_or(false);
-
-    if fs::is_kernel_tty_fd(vfs_fd) {
-        loop {
-            match tty::try_read_for_current(len) {
-                tty::ReadOutcome::Ready(data) => {
-                    let out = process::write_user_buffer(buf, len).ok_or(EFAULT)?;
-                    out[..data.len()].copy_from_slice(&data);
-                    return Ok(data.len() as u64);
-                }
-                tty::ReadOutcome::WouldBlock => {}
-                tty::ReadOutcome::WaitUntil(deadline_ms) => {
-                    if nonblocking {
-                        return Err(EAGAIN);
-                    }
-                    tty::park_current_until(Some(deadline_ms));
-                    yield_blocked_or_interrupted(frame)?;
-                    continue;
-                }
-            }
-            if nonblocking {
-                return Err(EAGAIN);
-            }
-            tty::park_current();
-            yield_blocked_or_interrupted(frame)?;
-        }
-    }
-
-    loop {
-        let buffer = process::write_user_buffer(buf, len).ok_or(EFAULT)?;
-        match fs::read(vfs_fd, buffer) {
-            Ok(n) => return Ok(n as u64),
-            Err(fs::vfs::VfsError::WouldBlock) => {
-                if nonblocking {
-                    return Err(EAGAIN);
-                }
-                block_for_vfs_io(frame, vfs_fd, false)?;
-            }
-            Err(err) => return Err(map_read_vfs_error(err)),
-        }
-    }
-}
-
-fn validate_zero_length_read_fd(fd: usize) -> Result<(), i64> {
-    if process::user_vfs_fd(fd).is_some() {
-        return Ok(());
-    }
-    if fd >= SOCKET_FD_BASE {
-        let handle = socket_handle(fd)?;
-        crate::net::socket::with_sockets(|table| table.status_flags(handle))
-            .map(|_| ())
-            .map_err(map_socket_error)?;
-        return Ok(());
-    }
-    Err(EBADF)
-}
-
-fn linux_pread64(
-    frame: &mut SyscallInterruptFrame,
-    fd: usize,
-    buf: usize,
-    len: usize,
-    offset: i64,
-) -> Result<u64, i64> {
-    if offset < 0 {
-        return Err(EINVAL);
-    }
-    let vfs_fd = process::user_vfs_fd(fd).ok_or(EBADF)?;
-    let original = fs::lseek(vfs_fd, 0, 1).map_err(map_vfs_error)?;
-    fs::lseek(vfs_fd, offset as isize, 0).map_err(map_vfs_error)?;
-    let result = linux_read(frame, fd, buf, len);
-    let _ = fs::lseek(vfs_fd, original as isize, 0);
-    result
-}
-
-fn linux_open(path_ptr: usize, flags: i32, mode: u32) -> Result<u64, i64> {
-    let flags = normalize_open_flags(flags);
-    validate_open_access_mode(flags)?;
-    let path = read_user_cstr_errno(path_ptr)?;
-    linux_open_path(&path, flags, mode)
-}
-
-fn linux_openat(dirfd: i32, path_ptr: usize, flags: i32, mode: u32) -> Result<u64, i64> {
-    let flags = normalize_open_flags(flags);
-    validate_open_access_mode(flags)?;
-    let path = resolve_at_path(dirfd, path_ptr, 0)?;
-    linux_open_path(&path, flags, mode)
-}
-
-fn linux_open_path(path: &str, flags: i32, mode: u32) -> Result<u64, i64> {
-    let flags = normalize_open_flags(flags);
-    validate_open_access_mode(flags)?;
-    let access = flags & (O_ACCMODE as i32);
-    let write = access == O_WRONLY_ACCESS || access == O_RDWR_ACCESS;
-    let read = access != O_WRONLY_ACCESS;
-    let create = flags & O_CREAT != 0;
-    let exclusive = flags & O_EXCL != 0;
-    let truncate = flags & O_TRUNC != 0;
-    let status_flags = (flags as u32) & (O_ACCMODE | SETTABLE_STATUS_FLAGS);
-    let append = status_flags & O_APPEND != 0;
-    process::user_open_options(
-        &path,
-        read,
-        write,
-        create,
-        exclusive,
-        truncate,
-        append,
-        status_flags,
-        mode as u16,
-    )
-    .map(|fd| fd as u64)
-    .map_err(map_open_vfs_error)
-}
-
-fn normalize_open_flags(flags: i32) -> i32 {
-    const REDOX_O_ACCMODE: i32 = 0x0003_0000;
-    const REDOX_O_RDONLY: i32 = 0x0001_0000;
-    const REDOX_O_WRONLY: i32 = 0x0002_0000;
-    const REDOX_O_RDWR: i32 = 0x0003_0000;
-    const REDOX_O_NONBLOCK: i32 = 0x0004_0000;
-    const REDOX_O_APPEND: i32 = 0x0008_0000;
-    const REDOX_O_CLOEXEC: i32 = 0x0100_0000;
-    const REDOX_O_CREAT: i32 = 0x0200_0000;
-    const REDOX_O_TRUNC: i32 = 0x0400_0000;
-    const REDOX_O_EXCL: i32 = 0x0800_0000;
-    const REDOX_O_DIRECTORY: i32 = 0x1000_0000;
-    const REDOX_O_NOFOLLOW: i32 = i32::MIN;
-    const REDOX_KNOWN_FLAGS: i32 = REDOX_O_ACCMODE
-        | REDOX_O_NONBLOCK
-        | REDOX_O_APPEND
-        | REDOX_O_CLOEXEC
-        | REDOX_O_CREAT
-        | REDOX_O_TRUNC
-        | REDOX_O_EXCL
-        | REDOX_O_DIRECTORY
-        | REDOX_O_NOFOLLOW;
-
-    if flags & REDOX_O_ACCMODE == 0 {
-        return flags;
-    }
-
-    let mut normalized = flags & !REDOX_KNOWN_FLAGS & !(O_ACCMODE as i32);
-    normalized |= match flags & REDOX_O_ACCMODE {
-        REDOX_O_WRONLY => O_WRONLY_ACCESS,
-        REDOX_O_RDWR => O_RDWR_ACCESS,
-        REDOX_O_RDONLY => O_RDONLY_ACCESS,
-        _ => flags & (O_ACCMODE as i32),
-    };
-    if flags & REDOX_O_NONBLOCK != 0 {
-        normalized |= O_NONBLOCK as i32;
-    }
-    if flags & REDOX_O_APPEND != 0 {
-        normalized |= O_APPEND as i32;
-    }
-    if flags & REDOX_O_CREAT != 0 {
-        normalized |= O_CREAT;
-    }
-    if flags & REDOX_O_TRUNC != 0 {
-        normalized |= O_TRUNC;
-    }
-    if flags & REDOX_O_EXCL != 0 {
-        normalized |= O_EXCL;
-    }
-    if flags & REDOX_O_CLOEXEC != 0 {
-        normalized |= O_CLOEXEC as i32;
-    }
-    normalized
-}
-
-fn validate_open_access_mode(flags: i32) -> Result<(), i64> {
-    match flags & (O_ACCMODE as i32) {
-        O_RDONLY_ACCESS | O_WRONLY_ACCESS | O_RDWR_ACCESS => Ok(()),
-        _ => Err(EINVAL),
-    }
-}
-
-fn linux_fcntl(fd: usize, cmd: i32, arg: u64) -> Result<u64, i64> {
-    const F_GETFD: i32 = 1;
-    const F_SETFD: i32 = 2;
-    const F_GETFL: i32 = 3;
-    const F_SETFL: i32 = 4;
-
-    if fd >= SOCKET_FD_BASE {
-        return linux_socket_fcntl(fd, cmd, arg);
-    }
-
-    match cmd {
-        F_GETFD => process::user_fd_flags(fd)
-            .map(|flags| flags as u64)
-            .map_err(|_| EBADF),
-        F_SETFD => {
-            let flags = normalize_fd_flags(arg);
-            process::user_set_fd_flags(fd, flags)
-                .map(|_| 0)
-                .map_err(|_| EBADF)
-        }
-        F_GETFL => process::user_fd_status_flags(fd)
-            .map(|flags| flags as u64)
-            .map_err(|_| EBADF),
-        F_SETFL => {
-            let current = process::user_fd_status_flags(fd).map_err(|_| EBADF)?;
-            let flags = (current & !SETTABLE_STATUS_FLAGS) | ((arg as u32) & SETTABLE_STATUS_FLAGS);
-            process::user_set_fd_status_flags(fd, flags)
-                .map(|_| 0)
-                .map_err(|_| EBADF)
-        }
-        _ => Err(EINVAL),
-    }
-}
-
 fn normalize_fd_flags(flags: u64) -> u32 {
     // The hosted Rust libc currently inherits Redox's public FD_CLOEXEC
     // value, while the kernel stores the Linux ABI bit internally.
@@ -1365,51 +825,6 @@ fn normalize_fd_flags(flags: u64) -> u32 {
     } else {
         0
     }
-}
-
-fn linux_flock(fd: usize, operation: i32) -> Result<u64, i64> {
-    const LOCK_SH: i32 = 1;
-    const LOCK_EX: i32 = 2;
-    const LOCK_NB: i32 = 4;
-    const LOCK_UN: i32 = 8;
-    if operation & !(LOCK_SH | LOCK_EX | LOCK_NB | LOCK_UN) != 0
-        || operation & (LOCK_SH | LOCK_EX | LOCK_UN) == 0
-    {
-        return Err(EINVAL);
-    }
-    process::user_vfs_fd(fd).ok_or(EBADF)?;
-    // Ristux currently has a single system-wide VFS instance. Accept advisory
-    // locks so Rust/Cargo can coordinate their lock files; mandatory locking
-    // and cross-machine semantics are intentionally out of scope.
-    Ok(0)
-}
-
-fn linux_fsync(fd: usize) -> Result<u64, i64> {
-    process::user_vfs_fd(fd).ok_or(EBADF)?;
-    crate::storage::block::flush().map_err(|_| EIO)?;
-    Ok(0)
-}
-
-fn linux_truncate(path_ptr: usize, len: i64) -> Result<u64, i64> {
-    if len < 0 {
-        return Err(EINVAL);
-    }
-    let path = read_user_cstr_errno(path_ptr)?;
-    let fd = process::user_open_options(&path, false, true, false, false, false, false, 0, 0)
-        .map_err(map_vfs_error)?;
-    let result = linux_ftruncate(fd, len);
-    let _ = process::user_close(fd);
-    result
-}
-
-fn linux_ftruncate(fd: usize, len: i64) -> Result<u64, i64> {
-    if len < 0 {
-        return Err(EINVAL);
-    }
-    let vfs_fd = process::user_vfs_fd(fd).ok_or(EBADF)?;
-    fs::truncate_fd(vfs_fd, len as usize)
-        .map(|_| 0)
-        .map_err(map_vfs_error)
 }
 
 fn linux_socket_fcntl(fd: usize, cmd: i32, arg: u64) -> Result<u64, i64> {
@@ -1537,7 +952,7 @@ fn poll_revents(fd: usize, events: i16) -> i16 {
             return POLLNVAL;
         };
         match crate::net::socket::with_sockets(|table| table.poll(handle)) {
-            Ok(ready) => PollSnapshot {
+            Ok(ready) => fs::PollReady {
                 read: ready.read,
                 write: ready.write,
                 error: ready.error,
@@ -1548,19 +963,9 @@ fn poll_revents(fd: usize, events: i16) -> i16 {
             }
         }
     } else {
-        let Some(vfs_fd) = process::user_vfs_fd(fd) else {
-            return POLLNVAL;
-        };
-        match fs::poll(vfs_fd) {
-            Ok(ready) => PollSnapshot {
-                read: ready.read,
-                write: ready.write,
-                error: ready.error,
-                hangup: ready.hangup,
-            },
-            Err(_) => {
-                return POLLNVAL;
-            }
+        match process::file(fd).and_then(|file| file.poll()) {
+            Ok(ready) => ready,
+            Err(_) => return POLLNVAL,
         }
     };
 
@@ -1578,13 +983,6 @@ fn poll_revents(fd: usize, events: i16) -> i16 {
         revents |= POLLHUP;
     }
     revents
-}
-
-struct PollSnapshot {
-    read: bool,
-    write: bool,
-    error: bool,
-    hangup: bool,
 }
 
 fn timed_wait_key(nr: u64, a0: usize, a1: usize, a2: usize) -> u64 {
@@ -1619,16 +1017,21 @@ fn block_for_io(frame: &mut SyscallInterruptFrame, deadline_ms: Option<u64>) -> 
     Ok(())
 }
 
-fn block_for_vfs_io(
+/// Waits until a file can be read or written.
+fn block_for_file(
     frame: &mut SyscallInterruptFrame,
-    vfs_fd: usize,
+    file: &File,
     wait_for_write: bool,
 ) -> Result<(), i64> {
     process::block_current(process::BlockReason::WaitIo);
-    let ready = fs::poll(vfs_fd)
-        .map(|ready| if wait_for_write { ready.write } else { ready.read })
-        .unwrap_or(true);
-    if ready {
+    let is_ready = file.poll().map_or(true, |ready| {
+        if wait_for_write {
+            ready.write
+        } else {
+            ready.read
+        }
+    });
+    if is_ready {
         process::cancel_current_block();
         return Ok(());
     }
@@ -2023,108 +1426,12 @@ fn fdset_set(bits: &mut [u8; SELECT_FDSET_BYTES], fd: usize) {
     bits[fd / 8] |= 1u8 << (fd % 8);
 }
 
-fn linux_close(fd: usize) -> Result<u64, i64> {
-    if fd >= SOCKET_FD_BASE {
-        let handle = raw_socket_handle(fd)?;
-        return process::user_close_socket_handle(handle)
-            .map(|_| 0)
-            .map_err(|_| EBADF);
-    }
-    process::user_close(fd).map(|_| 0).map_err(|_| EBADF)
-}
-
-fn linux_access(path_ptr: usize, mode: i32) -> Result<u64, i64> {
-    validate_access_mode(mode)?;
-    let path = read_user_cstr_errno(path_ptr)?;
-    linux_access_path(&path, mode, false)
-}
-
-fn linux_faccessat(dirfd: i32, path_ptr: usize, mode: i32, flags: i32) -> Result<u64, i64> {
-    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EACCESS | AT_EMPTY_PATH) != 0 {
-        return Err(EINVAL);
-    }
-    validate_access_mode(mode)?;
-    let path = resolve_at_path(dirfd, path_ptr, flags)?;
-    linux_access_path(&path, mode, flags & AT_EACCESS != 0)
-}
-
-fn validate_access_mode(mode: i32) -> Result<(), i64> {
-    if mode & !(ACCESS_R_OK | ACCESS_W_OK | ACCESS_X_OK) != 0 {
-        return Err(EINVAL);
-    }
-    Ok(())
-}
-
-fn linux_access_path(path: &str, mode: i32, effective: bool) -> Result<u64, i64> {
-    validate_access_mode(mode)?;
-    process::user_access(
-        path,
-        mode & ACCESS_R_OK != 0,
-        mode & ACCESS_W_OK != 0,
-        mode & ACCESS_X_OK != 0,
-        effective,
-    )
-    .map(|_| 0)
-    .map_err(map_vfs_error)
-}
-
-fn linux_pipe(pipefd: usize) -> Result<u64, i64> {
-    linux_pipe2(pipefd, 0)
-}
-
-fn linux_pipe2(pipefd: usize, flags: u32) -> Result<u64, i64> {
-    if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
-        return Err(EINVAL);
-    }
-    process::write_user_buffer(pipefd, 8).ok_or(EFAULT)?;
-    let (read_fd, write_fd) = fs::create_pipe(4096).map_err(|_| ENOMEM)?;
-    let status_flags = flags & O_NONBLOCK;
-    let fd_flags = if flags & O_CLOEXEC != 0 {
-        process::FD_CLOEXEC
-    } else {
-        0
-    };
-    process::install_pipe_fds_with_flags(pipefd, read_fd, write_fd, status_flags, fd_flags)
-        .map(|_| 0)
-        .map_err(|err| match err {
-            process::FdInstallError::Fault => EFAULT,
-            process::FdInstallError::TooManyOpenFiles => EMFILE,
-            process::FdInstallError::OutOfMemory => ENOMEM,
-        })
-}
-
 fn linux_sched_yield(frame: &mut SyscallInterruptFrame) -> Result<u64, i64> {
     frame.rax = 0;
     if !crate::syscall::yield_current_process(frame) {
         return Err(CONTEXT_SWITCHED);
     }
     Ok(0)
-}
-
-fn linux_dup2(oldfd: usize, newfd: usize) -> Result<u64, i64> {
-    process::user_dup2(oldfd, newfd)
-        .map(|fd| fd as u64)
-        .map_err(map_vfs_error)
-}
-
-fn linux_dup3(oldfd: usize, newfd: usize, flags: u32) -> Result<u64, i64> {
-    if flags & !O_CLOEXEC != 0 || oldfd == newfd {
-        return Err(EINVAL);
-    }
-    let fd_flags = if flags & O_CLOEXEC != 0 {
-        process::FD_CLOEXEC
-    } else {
-        0
-    };
-    process::user_dup3(oldfd, newfd, fd_flags)
-        .map(|fd| fd as u64)
-        .map_err(map_vfs_error)
-}
-
-fn linux_dup(fd: usize) -> Result<u64, i64> {
-    process::user_dup(fd)
-        .map(|fd| fd as u64)
-        .map_err(map_vfs_error)
 }
 
 fn linux_socket(domain: i32, kind: i32, _protocol: i32) -> Result<u64, i64> {
@@ -2904,14 +2211,13 @@ fn linux_execve(
     argv_ptr: usize,
     envp_ptr: usize,
 ) -> Result<u64, i64> {
-    let path = read_user_cstr_errno(path_ptr)?;
-    let args = read_user_argv(argv_ptr).map_err(map_user_vector_error)?;
-    let env = read_user_envp(envp_ptr).map_err(map_user_vector_error)?;
+    let mut budget = process::MAX_ARGUMENT_BYTES;
+    let args = read_user_strings(argv_ptr, &mut budget).map_err(map_user_vector_error)?;
+    let env = read_user_strings(envp_ptr, &mut budget).map_err(map_user_vector_error)?;
     let pid = process::current_pid().ok_or(ESRCH)?;
-    let path = resolve_exec_path(&path, &env)?;
-    let arg_refs = string_refs(&args)?;
-    let env_refs = string_refs(&env)?;
-    let info = process::exec_for_user(pid, &path, &arg_refs, &env_refs).map_err(map_exec_error)?;
+    let (base, path) = files::program(path_ptr, &env)?;
+    let info =
+        process::exec(pid, base.as_ref(), path, args, &env).map_err(map_exec_error)?;
     // Patch the syscall frame so the imminent iretq lands at the new entry
     // point with the freshly built user stack. argc → rdi, argv → rsi (SysV
     // calling convention used by our _start glue).
@@ -2928,57 +2234,10 @@ fn linux_execve(
     Ok(0)
 }
 
-fn resolve_exec_path(
-    path: &str,
-    env: &[alloc::string::String],
-) -> Result<alloc::string::String, i64> {
-    use alloc::string::String;
-
-    if path.contains('/') {
-        return process::resolve_current_path(path).map_err(map_vfs_error);
-    }
-
-    let search_path = env
-        .iter()
-        .find_map(|entry| entry.strip_prefix("PATH="))
-        .unwrap_or("/bin");
-    for directory in search_path.split(':') {
-        let candidate_len = directory
-            .len()
-            .checked_add(usize::from(!directory.is_empty()))
-            .and_then(|len| len.checked_add(path.len()))
-            .ok_or(ENOMEM)?;
-        let mut candidate = String::new();
-        candidate
-            .try_reserve_exact(candidate_len)
-            .map_err(|_| ENOMEM)?;
-        if !directory.is_empty() {
-            candidate.push_str(directory);
-            candidate.push('/');
-        }
-        candidate.push_str(path);
-
-        let resolved = process::resolve_current_path(&candidate).map_err(map_vfs_error)?;
-        if fs::stat(&resolved).is_ok() {
-            return Ok(resolved);
-        }
-    }
-    Err(ENOENT)
-}
-
-fn string_refs(strings: &[alloc::string::String]) -> Result<Vec<&str>, i64> {
-    let mut refs = Vec::new();
-    refs.try_reserve_exact(strings.len()).map_err(|_| ENOMEM)?;
-    for string in strings {
-        refs.push(string.as_str());
-    }
-    Ok(refs)
-}
-
 fn map_exec_error(err: process::ExecError) -> i64 {
     match err {
-        process::ExecError::NotFound => ENOENT,
-        process::ExecError::PermissionDenied => EACCES,
+        process::ExecError::NoSuchProcess => ESRCH,
+        process::ExecError::File(err) => files::errno(err),
         process::ExecError::InvalidImage => ENOEXEC,
         process::ExecError::TooManyArguments => E2BIG,
         process::ExecError::OutOfMemory => ENOMEM,
@@ -3174,17 +2433,6 @@ fn write_user_u64(ptr: usize, value: u64) -> Result<(), i64> {
     Ok(())
 }
 
-fn read_user_i64(ptr: usize) -> Result<i64, i64> {
-    let input = process::read_user(ptr, core::mem::size_of::<i64>()).ok_or(EFAULT)?;
-    Ok(i64::from_le_bytes(input.try_into().map_err(|_| EFAULT)?))
-}
-
-fn write_user_i64(ptr: usize, value: i64) -> Result<(), i64> {
-    let out = process::write_user_buffer(ptr, core::mem::size_of::<i64>()).ok_or(EFAULT)?;
-    out.copy_from_slice(&value.to_le_bytes());
-    Ok(())
-}
-
 fn linux_setgroups(size: usize, list_ptr: usize) -> Result<u64, i64> {
     if size > crate::security::MAX_GROUPS {
         return Err(EINVAL);
@@ -3274,17 +2522,6 @@ fn linux_getcpu(cpu_ptr: usize, node_ptr: usize) -> Result<u64, i64> {
     if node_ptr != 0 {
         write_user_u32(node_ptr, 0)?;
     }
-    Ok(0)
-}
-
-fn linux_fadvise64(fd: usize, offset: i64, _len: usize, advice: i32) -> Result<u64, i64> {
-    const POSIX_FADV_NORMAL: i32 = 0;
-    const POSIX_FADV_NOREUSE: i32 = 5;
-
-    if !(POSIX_FADV_NORMAL..=POSIX_FADV_NOREUSE).contains(&advice) || offset < 0 {
-        return Err(EINVAL);
-    }
-    process::user_vfs_fd(fd).ok_or(EBADF)?;
     Ok(0)
 }
 
@@ -3381,233 +2618,6 @@ fn write_rlimit(rlim_ptr: usize, cur: u64, max: u64) -> Result<(), i64> {
     Ok(())
 }
 
-fn linux_chdir(path_ptr: usize) -> Result<u64, i64> {
-    let path = read_user_cstr_errno(path_ptr)?;
-    process::user_chdir(&path)
-        .map(|_| 0)
-        .map_err(map_chdir_error)
-}
-
-fn linux_getcwd(buf: usize, size: usize) -> Result<u64, i64> {
-    let cwd = process::user_cwd().map_err(map_cwd_error)?;
-    let needed = cwd.len().checked_add(1).ok_or(ENOMEM)?;
-    if needed > size {
-        return Err(ERANGE);
-    }
-    let out = process::write_user_buffer(buf, needed).ok_or(EFAULT)?;
-    out[..cwd.len()].copy_from_slice(cwd.as_bytes());
-    out[cwd.len()] = 0;
-    Ok(buf as u64)
-}
-
-fn linux_mkdir(path_ptr: usize, mode: u16) -> Result<u64, i64> {
-    let path = read_user_cstr_errno(path_ptr)?;
-    process::user_mkdir_mode(&path, mode)
-        .map(|_| 0)
-        .map_err(map_vfs_error)
-}
-
-fn linux_mkdirat(dirfd: i32, path_ptr: usize, mode: u16) -> Result<u64, i64> {
-    let path = resolve_at_path(dirfd, path_ptr, 0)?;
-    process::user_mkdir_mode(&path, mode)
-        .map(|_| 0)
-        .map_err(map_vfs_error)
-}
-
-fn linux_rmdir(path_ptr: usize) -> Result<u64, i64> {
-    let path = read_user_cstr_errno(path_ptr)?;
-    process::user_rmdir(&path).map(|_| 0).map_err(map_vfs_error)
-}
-
-fn linux_rename(old_ptr: usize, new_ptr: usize) -> Result<u64, i64> {
-    let old_path = read_user_cstr_errno(old_ptr)?;
-    let new_path = read_user_cstr_errno(new_ptr)?;
-    process::user_rename(&old_path, &new_path)
-        .map(|_| 0)
-        .map_err(map_vfs_error)
-}
-
-fn linux_renameat(
-    old_dirfd: i32,
-    old_ptr: usize,
-    new_dirfd: i32,
-    new_ptr: usize,
-) -> Result<u64, i64> {
-    let old_path = resolve_at_path(old_dirfd, old_ptr, 0)?;
-    let new_path = resolve_at_path(new_dirfd, new_ptr, 0)?;
-    process::user_rename(&old_path, &new_path)
-        .map(|_| 0)
-        .map_err(map_vfs_error)
-}
-
-fn linux_renameat2(
-    old_dirfd: i32,
-    old_ptr: usize,
-    new_dirfd: i32,
-    new_ptr: usize,
-    flags: u32,
-) -> Result<u64, i64> {
-    if flags == 0 {
-        return linux_renameat(old_dirfd, old_ptr, new_dirfd, new_ptr);
-    }
-    if flags != RENAME_NOREPLACE {
-        return Err(EINVAL);
-    }
-    let old_path = resolve_at_path(old_dirfd, old_ptr, 0)?;
-    let new_path = resolve_at_path(new_dirfd, new_ptr, 0)?;
-    if fs::stat(&new_path).is_ok() || fs::lstat(&new_path).is_ok() {
-        return Err(EEXIST);
-    }
-    process::user_rename(&old_path, &new_path)
-        .map(|_| 0)
-        .map_err(map_vfs_error)
-}
-
-fn linux_chmod(path_ptr: usize, mode: u16) -> Result<u64, i64> {
-    let path = read_user_cstr_errno(path_ptr)?;
-    process::user_chmod(&path, mode)
-        .map(|_| 0)
-        .map_err(map_vfs_error)
-}
-
-fn linux_fchmod(fd: usize, mode: u16) -> Result<u64, i64> {
-    process::user_fchmod(fd, mode)
-        .map(|_| 0)
-        .map_err(map_vfs_error)
-}
-
-fn linux_fchmodat(dirfd: i32, path_ptr: usize, mode: u16) -> Result<u64, i64> {
-    let path = resolve_at_path(dirfd, path_ptr, 0)?;
-    process::user_chmod(&path, mode)
-        .map(|_| 0)
-        .map_err(map_vfs_error)
-}
-
-fn linux_chown(path_ptr: usize, uid: u64, gid: u64) -> Result<u64, i64> {
-    let uid = parse_chown_id_arg(uid)?;
-    let gid = parse_chown_id_arg(gid)?;
-    let path = read_user_cstr_errno(path_ptr)?;
-    process::user_chown(&path, uid, gid)
-        .map(|_| 0)
-        .map_err(map_vfs_error)
-}
-
-fn linux_fchown(fd: usize, uid: u64, gid: u64) -> Result<u64, i64> {
-    let uid = parse_chown_id_arg(uid)?;
-    let gid = parse_chown_id_arg(gid)?;
-    process::user_fchown(fd, uid, gid)
-        .map(|_| 0)
-        .map_err(map_vfs_error)
-}
-
-fn linux_fchownat(dirfd: i32, path_ptr: usize, uid: u64, gid: u64, flags: i32) -> Result<u64, i64> {
-    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
-        return Err(EINVAL);
-    }
-    let uid = parse_chown_id_arg(uid)?;
-    let gid = parse_chown_id_arg(gid)?;
-    let path = resolve_at_path(dirfd, path_ptr, flags)?;
-    process::user_chown(&path, uid, gid)
-        .map(|_| 0)
-        .map_err(map_vfs_error)
-}
-
-fn parse_chown_id_arg(id: u64) -> Result<u32, i64> {
-    if id == u64::MAX {
-        Ok(u32::MAX)
-    } else {
-        parse_id_arg(id)
-    }
-}
-
-fn linux_unlink(path_ptr: usize) -> Result<u64, i64> {
-    let path = read_user_cstr_errno(path_ptr)?;
-    process::user_unlink(&path)
-        .map(|_| 0)
-        .map_err(map_vfs_error)
-}
-
-fn linux_unlinkat(dirfd: i32, path_ptr: usize, flags: i32) -> Result<u64, i64> {
-    if flags & !AT_REMOVEDIR != 0 {
-        return Err(EINVAL);
-    }
-    let path = resolve_at_path(dirfd, path_ptr, 0)?;
-    if flags & AT_REMOVEDIR != 0 {
-        process::user_rmdir(&path)
-    } else {
-        process::user_unlink(&path)
-    }
-    .map(|_| 0)
-    .map_err(map_vfs_error)
-}
-
-fn linux_link(old_ptr: usize, new_ptr: usize) -> Result<u64, i64> {
-    let old_path = read_user_cstr_errno(old_ptr)?;
-    let new_path = read_user_cstr_errno(new_ptr)?;
-    process::user_link(&old_path, &new_path)
-        .map(|_| 0)
-        .map_err(map_vfs_error)
-}
-
-fn linux_linkat(
-    old_dirfd: i32,
-    old_ptr: usize,
-    new_dirfd: i32,
-    new_ptr: usize,
-    flags: i32,
-) -> Result<u64, i64> {
-    if flags & !AT_SYMLINK_FOLLOW != 0 {
-        return Err(EINVAL);
-    }
-    let old_path = resolve_at_path(old_dirfd, old_ptr, 0)?;
-    let new_path = resolve_at_path(new_dirfd, new_ptr, 0)?;
-    process::user_link(&old_path, &new_path)
-        .map(|_| 0)
-        .map_err(map_vfs_error)
-}
-
-fn linux_symlink(target_ptr: usize, link_ptr: usize) -> Result<u64, i64> {
-    let target = read_user_cstr_errno(target_ptr)?;
-    let link_path = read_user_cstr_errno(link_ptr)?;
-    process::user_symlink(&target, &link_path)
-        .map(|_| 0)
-        .map_err(map_vfs_error)
-}
-
-fn linux_symlinkat(target_ptr: usize, dirfd: i32, link_ptr: usize) -> Result<u64, i64> {
-    let target = read_user_cstr_errno(target_ptr)?;
-    let link_path = resolve_at_path(dirfd, link_ptr, 0)?;
-    process::user_symlink(&target, &link_path)
-        .map(|_| 0)
-        .map_err(map_vfs_error)
-}
-
-fn linux_readlink(path_ptr: usize, buf: usize, len: usize) -> Result<u64, i64> {
-    validate_readlink_len(len)?;
-    let path = read_user_cstr_errno(path_ptr)?;
-    let path = process::resolve_current_path(&path).map_err(map_vfs_error)?;
-    linux_readlink_path(&path, buf, len)
-}
-
-fn linux_readlinkat(dirfd: i32, path_ptr: usize, buf: usize, len: usize) -> Result<u64, i64> {
-    validate_readlink_len(len)?;
-    let path = resolve_at_path(dirfd, path_ptr, 0)?;
-    let path = process::resolve_current_path(&path).map_err(map_vfs_error)?;
-    linux_readlink_path(&path, buf, len)
-}
-
-fn validate_readlink_len(len: usize) -> Result<(), i64> {
-    if len == 0 { Err(EINVAL) } else { Ok(()) }
-}
-
-fn linux_readlink_path(path: &str, buf: usize, len: usize) -> Result<u64, i64> {
-    let target = fs::readlink(path).map_err(map_vfs_error)?;
-    let count = target.len().min(len);
-    let out = process::write_user_buffer(buf, count).ok_or(EFAULT)?;
-    out.copy_from_slice(&target[..count]);
-    Ok(count as u64)
-}
-
 fn linux_brk(new_break: usize) -> Result<u64, i64> {
     if new_break == 0 {
         return Ok(process::current_heap_break() as u64);
@@ -3649,19 +2659,19 @@ fn linux_mmap(
         }
         let file_offset = offset as usize;
         validate_mmap_file_range(file_offset, length)?;
-        let vfs_fd = process::user_vfs_fd(fd as usize).ok_or(EBADF)?;
-        let rights = fs::fd_rights(vfs_fd).map_err(map_vfs_error)?;
+        let file = files::file(fd as usize)?;
+        let rights = file.rights();
         if !rights.read {
             return Err(EACCES);
         }
         if shared && prot & PROT_WRITE != 0 && !rights.write {
             return Err(EACCES);
         }
-        Some((vfs_fd, file_offset))
+        // Fails now, before anything is mapped, if this is not a file.
+        file.read_at(file_offset as u64, &mut [0])
+            .map_err(files::errno)?;
+        Some((file, file_offset))
     };
-    if let Some((vfs_fd, file_offset)) = file_mapping {
-        preflight_mmap_file_from_vfs(vfs_fd, file_offset)?;
-    }
 
     let initial_protection = if file_mapping.is_some() {
         UserProtection::ReadWrite
@@ -3678,15 +2688,15 @@ fn linux_mmap(
     } else {
         process::mmap_anonymous(addr, length, initial_protection).map_err(map_mmap_error)?
     };
-    if let Some((vfs_fd, file_offset)) = file_mapping {
-        if let Err(err) = copy_mmap_file_from_vfs_dup(vfs_fd, mapped, length, file_offset) {
+    if let Some((file, file_offset)) = file_mapping {
+        if let Err(err) = copy_file_to_mapping(&file, mapped, length, file_offset) {
             let _ = process::munmap(mapped, length);
             return Err(err);
         }
         if shared {
             let writable = prot & PROT_WRITE != 0;
             if let Err(err) =
-                process::register_shared_mapping(mapped, length, vfs_fd, file_offset, writable)
+                process::register_shared_mapping(mapped, length, file, file_offset, writable)
             {
                 let _ = process::munmap(mapped, length);
                 return Err(map_shared_mapping_error(err));
@@ -3700,18 +2710,6 @@ fn linux_mmap(
         }
     }
     Ok(mapped as u64)
-}
-
-fn preflight_mmap_file_from_vfs(vfs_fd: usize, offset: usize) -> Result<(), i64> {
-    let dup = fs::duplicate_fd(vfs_fd).map_err(map_vfs_error)?;
-    let result = (|| {
-        let offset = isize::try_from(offset).map_err(|_| EINVAL)?;
-        fs::lseek(dup, offset, 0).map_err(map_vfs_error)?;
-        let mut byte = [0u8; 1];
-        fs::read(dup, &mut byte).map(|_| ()).map_err(map_vfs_error)
-    })();
-    let _ = fs::close(dup);
-    result
 }
 
 fn linux_mprotect(addr: usize, len: usize, prot: i32) -> Result<u64, i64> {
@@ -3817,42 +2815,22 @@ fn validate_mmap_file_range(offset: usize, len: usize) -> Result<(), i64> {
     Ok(())
 }
 
-fn copy_mmap_file_from_vfs_dup(
-    vfs_fd: usize,
+fn copy_file_to_mapping(
+    file: &File,
     mapped: usize,
     len: usize,
     offset: usize,
 ) -> Result<(), i64> {
-    let dup = fs::duplicate_fd(vfs_fd).map_err(map_vfs_error)?;
-    let result = copy_mmap_file_from_vfs(dup, mapped, len, offset);
-    let _ = fs::close(dup);
-    result
-}
-
-fn copy_mmap_file_from_vfs(
-    vfs_fd: usize,
-    mapped: usize,
-    len: usize,
-    offset: usize,
-) -> Result<(), i64> {
-    validate_mmap_file_range(offset, len)?;
-    let offset = isize::try_from(offset).map_err(|_| EINVAL)?;
-    fs::lseek(vfs_fd, offset, 0).map_err(map_vfs_error)?;
-    let mut copied = 0usize;
-    let mut buffer = Vec::new();
-    let chunk_len = len.min(64 * 1024);
-    buffer.try_reserve_exact(chunk_len).map_err(|_| ENOMEM)?;
-    buffer.resize(chunk_len, 0);
+    const CHUNK: usize = 256 * 1024;
+    let mut copied = 0;
     while copied < len {
-        let want = (len - copied).min(buffer.len());
-        match fs::read(vfs_fd, &mut buffer[..want]) {
-            Ok(0) | Err(fs::vfs::VfsError::WouldBlock) => return Ok(()),
-            Ok(n) => {
-                let out = process::write_user_buffer(mapped + copied, n).ok_or(EFAULT)?;
-                out.copy_from_slice(&buffer[..n]);
-                copied += n;
-            }
-            Err(err) => return Err(map_vfs_error(err)),
+        let wanted = (len - copied).min(CHUNK);
+        let out = process::write_user_buffer(mapped + copied, wanted).ok_or(EFAULT)?;
+        match file.read_at((offset + copied) as u64, out) {
+            // The rest of the last page stays zero.
+            Ok(0) => break,
+            Ok(count) => copied += count,
+            Err(err) => return Err(files::errno(err)),
         }
     }
     Ok(())
@@ -3868,23 +2846,22 @@ fn linux_time(tloc: usize) -> Result<u64, i64> {
 }
 
 fn linux_gettimeofday(tv: usize, tz: usize) -> Result<u64, i64> {
-    let now = crate::time::unix_time() as i64;
-    if tv != 0 {
-        process::write_user_buffer(tv, 16).ok_or(EFAULT)?;
-    }
+    let now = crate::time::now_nanos();
     if tz != 0 {
-        process::write_user_buffer(tz, 8).ok_or(EFAULT)?;
+        process::write_user_buffer(tz, 8).ok_or(EFAULT)?.fill(0);
     }
     if tv != 0 {
-        let out = process::write_user_buffer(tv, 16).ok_or(EFAULT)?;
-        out[0..8].copy_from_slice(&now.to_le_bytes());
-        out[8..16].copy_from_slice(&0i64.to_le_bytes());
-    }
-    if tz != 0 {
-        let out = process::write_user_buffer(tz, 8).ok_or(EFAULT)?;
-        out.fill(0);
+        write_seconds_and_rest(tv, now / NANOS, now % NANOS / 1000)?;
     }
     Ok(0)
+}
+
+/// Writes a `timespec` or `timeval`.
+fn write_seconds_and_rest(ptr: usize, seconds: u64, rest: u64) -> Result<(), i64> {
+    let out = process::write_user_buffer(ptr, 16).ok_or(EFAULT)?;
+    out[..8].copy_from_slice(&seconds.to_le_bytes());
+    out[8..].copy_from_slice(&rest.to_le_bytes());
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -3916,125 +2893,20 @@ fn linux_clock_kind(clock_id: i32) -> Option<LinuxClockKind> {
 }
 
 fn linux_clock_gettime(clock_id: i32, tp: usize) -> Result<u64, i64> {
-    let hz = crate::config::PIT_TARGET_HZ as u64;
-    let (sec, nsec) = match linux_clock_kind(clock_id).ok_or(EINVAL)? {
-        LinuxClockKind::Realtime => {
-            let ticks = crate::time::monotonic_ticks();
-            let sec = crate::time::unix_time();
-            let nsec = (ticks % hz).saturating_mul(1_000_000_000) / hz;
-            (sec, nsec)
-        }
-        LinuxClockKind::Monotonic => {
-            let millis = crate::time::uptime_millis();
-            (millis / 1000, (millis % 1000) * 1_000_000)
-        }
+    let nanos = match linux_clock_kind(clock_id).ok_or(EINVAL)? {
+        LinuxClockKind::Realtime => crate::time::now_nanos(),
+        LinuxClockKind::Monotonic => crate::time::uptime_nanos(),
     };
-    let out = process::write_user_buffer(tp, 16).ok_or(EFAULT)?;
-    out[0..8].copy_from_slice(&(sec as i64).to_le_bytes());
-    out[8..16].copy_from_slice(&(nsec as i64).to_le_bytes());
+    write_seconds_and_rest(tp, nanos / NANOS, nanos % NANOS)?;
     Ok(0)
 }
 
 fn linux_clock_getres(clock_id: i32, tp: usize) -> Result<u64, i64> {
     linux_clock_kind(clock_id).ok_or(EINVAL)?;
     if tp != 0 {
-        let hz = crate::config::PIT_TARGET_HZ as u64;
-        let nsec = 1_000_000_000u64 / hz.max(1);
-        let out = process::write_user_buffer(tp, 16).ok_or(EFAULT)?;
-        out[0..8].copy_from_slice(&0i64.to_le_bytes());
-        out[8..16].copy_from_slice(&(nsec as i64).to_le_bytes());
+        write_seconds_and_rest(tp, 0, 1)?;
     }
     Ok(0)
-}
-
-fn linux_utime(path_ptr: usize, times_ptr: usize) -> Result<u64, i64> {
-    let path = read_user_cstr_errno(path_ptr)?;
-    let mtime = if times_ptr == 0 {
-        crate::time::filesystem_timestamp()
-    } else {
-        let bytes = process::read_user(times_ptr, 16).ok_or(EFAULT)?;
-        let modtime = i64::from_le_bytes(bytes[8..16].try_into().map_err(|_| EFAULT)?);
-        if modtime < 0 {
-            return Err(EINVAL);
-        }
-        modtime as u64
-    };
-    process::user_set_mtime(&path, mtime)
-        .map(|_| 0)
-        .map_err(map_vfs_error)
-}
-
-fn linux_utimes(path_ptr: usize, times_ptr: usize) -> Result<u64, i64> {
-    let path = read_user_cstr_errno(path_ptr)?;
-    let mtime = read_timeval_mtime(times_ptr)?;
-    process::user_set_mtime(&path, mtime)
-        .map(|_| 0)
-        .map_err(map_vfs_error)
-}
-
-fn linux_futimesat(dirfd: i32, path_ptr: usize, times_ptr: usize) -> Result<u64, i64> {
-    let path = resolve_at_path(dirfd, path_ptr, 0)?;
-    let mtime = read_timeval_mtime(times_ptr)?;
-    process::user_set_mtime(&path, mtime)
-        .map(|_| 0)
-        .map_err(map_vfs_error)
-}
-
-fn linux_utimensat(dirfd: i32, path_ptr: usize, times_ptr: usize, flags: i32) -> Result<u64, i64> {
-    const UTIME_NOW: i64 = 0x3fffffff;
-    const UTIME_OMIT: i64 = 0x3ffffffe;
-
-    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
-        return Err(EINVAL);
-    }
-    let path = resolve_at_path(dirfd, path_ptr, flags)?;
-    let mtime = if times_ptr == 0 {
-        Some(crate::time::filesystem_timestamp())
-    } else {
-        let bytes = process::read_user(times_ptr, 32).ok_or(EFAULT)?;
-        let atime_nsec = i64::from_le_bytes(bytes[8..16].try_into().map_err(|_| EFAULT)?);
-        validate_timespec_nsec(atime_nsec, UTIME_NOW, UTIME_OMIT)?;
-        let mtime_sec = i64::from_le_bytes(bytes[16..24].try_into().map_err(|_| EFAULT)?);
-        let mtime_nsec = i64::from_le_bytes(bytes[24..32].try_into().map_err(|_| EFAULT)?);
-        validate_timespec_nsec(mtime_nsec, UTIME_NOW, UTIME_OMIT)?;
-        if mtime_nsec == UTIME_OMIT {
-            None
-        } else if mtime_nsec == UTIME_NOW {
-            Some(crate::time::filesystem_timestamp())
-        } else {
-            if mtime_sec < 0 {
-                return Err(EINVAL);
-            }
-            Some(mtime_sec as u64)
-        }
-    };
-    if let Some(mtime) = mtime {
-        process::user_set_mtime(&path, mtime).map_err(map_vfs_error)?;
-    } else {
-        fs::stat(&path).map_err(map_vfs_error)?;
-    }
-    Ok(0)
-}
-
-fn read_timeval_mtime(times_ptr: usize) -> Result<u64, i64> {
-    if times_ptr == 0 {
-        return Ok(crate::time::filesystem_timestamp());
-    }
-    let bytes = process::read_user(times_ptr, 32).ok_or(EFAULT)?;
-    let mtime_sec = i64::from_le_bytes(bytes[16..24].try_into().map_err(|_| EFAULT)?);
-    let mtime_usec = i64::from_le_bytes(bytes[24..32].try_into().map_err(|_| EFAULT)?);
-    if mtime_sec < 0 || !(0..1_000_000).contains(&mtime_usec) {
-        return Err(EINVAL);
-    }
-    Ok(mtime_sec as u64)
-}
-
-fn validate_timespec_nsec(nsec: i64, utime_now: i64, utime_omit: i64) -> Result<(), i64> {
-    if nsec == utime_now || nsec == utime_omit || (0..1_000_000_000).contains(&nsec) {
-        Ok(())
-    } else {
-        Err(EINVAL)
-    }
 }
 
 fn linux_getrandom(buf: usize, len: usize, flags: u32) -> Result<u64, i64> {
@@ -4100,6 +2972,7 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
     const TIOCNOTTY: u64 = 0x5422;
     const FIONCLEX: u64 = 0x5450;
     const FIOCLEX: u64 = 0x5451;
+    const FIONBIO: u64 = 0x5421;
     const TIOCGWINSZ: u64 = 0x5413;
     const TIOCSWINSZ: u64 = 0x5414;
     const TIOCGPTN: u64 = 0x8004_5430;
@@ -4108,40 +2981,65 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
     const BLKRRPART: u64 = 0x125f;
     const BLKSSZGET: u64 = 0x1268;
     const BLKGETSIZE64: u64 = 0x8008_1272;
+    // Only on Ristux: reads or sets the name of the keyboard layout, in 16 bytes.
+    const RISTUX_GET_KEYMAP: u64 = 0x5280;
+    const RISTUX_SET_KEYMAP: u64 = 0x5281;
+    const KEYMAP_NAME_SIZE: usize = 16;
 
     if fd >= SOCKET_FD_BASE {
         return linux_socket_ioctl(fd, request, argp);
     }
 
-    let vfs_fd = process::user_vfs_fd(fd).ok_or(EBADF)?;
-    let is_tty = fs::is_tty_fd(vfs_fd);
-    let is_pty = fs::pty_number(vfs_fd).is_some();
+    let file = files::file(fd)?;
+    let is_pty = file.pty_number().is_some();
+    let is_tty = is_pty || file.is_console();
+    let not_a_tty = |_: VfsError| ENOTTY;
     match request {
-        FIOCLEX => {
-            let flags = process::user_fd_flags(fd).map_err(|_| EBADF)? | process::FD_CLOEXEC;
-            process::user_set_fd_flags(fd, flags)
-                .map(|_| 0)
-                .map_err(|_| EBADF)
+        FIOCLEX | FIONCLEX => process::set_close_on_exec(fd, request == FIOCLEX)
+            .map(|()| 0)
+            .map_err(files::errno),
+        FIONBIO => {
+            let input = process::read_user(argp, 4).ok_or(EFAULT)?;
+            let kept = file.status_flags() & !O_NONBLOCK;
+            let flags = if input == [0; 4] {
+                kept
+            } else {
+                kept | O_NONBLOCK
+            };
+            file.set_status_flags(flags, flags & O_APPEND != 0);
+            Ok(0)
         }
-        FIONCLEX => {
-            let flags = process::user_fd_flags(fd).map_err(|_| EBADF)? & !process::FD_CLOEXEC;
-            process::user_set_fd_flags(fd, flags)
-                .map(|_| 0)
-                .map_err(|_| EBADF)
+        RISTUX_GET_KEYMAP if file.is_console() => {
+            let out = process::write_user_buffer(argp, KEYMAP_NAME_SIZE).ok_or(EFAULT)?;
+            let name = crate::tty::Layout::current().name().as_bytes();
+            out.fill(0);
+            out[..name.len()].copy_from_slice(name);
+            Ok(0)
+        }
+        RISTUX_SET_KEYMAP if file.is_console() => {
+            if !files::user().is_superuser() {
+                return Err(EPERM);
+            }
+            let input = process::read_user(argp, KEYMAP_NAME_SIZE).ok_or(EFAULT)?;
+            let name = input.split(|byte| *byte == 0).next().unwrap_or_default();
+            core::str::from_utf8(name)
+                .ok()
+                .and_then(crate::tty::Layout::from_name)
+                .ok_or(EINVAL)?
+                .select();
+            Ok(0)
         }
         TIOCGPTN => {
-            let number = fs::pty_number(vfs_fd).ok_or(ENOTTY)?;
+            let number = file.pty_number().ok_or(ENOTTY)?;
             let out = process::write_user_buffer(argp, 4).ok_or(EFAULT)?;
             out.copy_from_slice(&(number as u32).to_le_bytes());
             Ok(0)
         }
         TIOCSPTLCK => {
-            if fs::pty_number(vfs_fd).is_none() {
-                return Err(ENOTTY);
-            }
             let input = process::read_user(argp, 4).ok_or(EFAULT)?;
             let locked = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) != 0;
-            fs::set_pty_locked(vfs_fd, locked).map_err(|_| ENOTTY)?;
+            file.with_pty(|pty| pty.locked = locked)
+                .map_err(not_a_tty)?;
             Ok(0)
         }
         BLKRRPART => {
@@ -4149,7 +3047,7 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
             Ok(0)
         }
         HDIO_GET_IDENTITY => {
-            fs::block_device_size(vfs_fd).ok_or(ENOTTY)?;
+            file.block_device_size().ok_or(ENOTTY)?;
             let identity = crate::storage::block::identity().ok_or(ENOTTY)?;
             process::write_user_buffer(argp, identity.len())
                 .ok_or(EFAULT)?
@@ -4157,24 +3055,25 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
             Ok(0)
         }
         BLKSSZGET => {
-            fs::block_device_size(vfs_fd).ok_or(ENOTTY)?;
+            file.block_device_size().ok_or(ENOTTY)?;
             let out = process::write_user_buffer(argp, 4).ok_or(EFAULT)?;
             out.copy_from_slice(&512u32.to_le_bytes());
             Ok(0)
         }
         BLKGETSIZE64 => {
-            let bytes = fs::block_device_size(vfs_fd).ok_or(ENOTTY)?;
+            let bytes = file.block_device_size().ok_or(ENOTTY)?;
             let out = process::write_user_buffer(argp, 8).ok_or(EFAULT)?;
             out.copy_from_slice(&bytes.to_le_bytes());
             Ok(0)
         }
         TIOCSCTTY => {
-            let number = fs::pty_number(vfs_fd).ok_or(ENOTTY)?;
+            let number = file.pty_number().ok_or(ENOTTY)?;
             if !process::set_current_controlling_pty(number) {
                 return Err(ESRCH);
             }
             if let Some(pgrp) = process::current_pgrp() {
-                fs::set_pty_foreground_pgrp(vfs_fd, pgrp).map_err(|_| ENOTTY)?;
+                file.with_pty(|pty| pty.foreground = pgrp)
+                    .map_err(not_a_tty)?;
             }
             Ok(0)
         }
@@ -4193,7 +3092,7 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
             }
             let out = process::write_user_buffer(argp, 4).ok_or(EFAULT)?;
             let pgrp = if is_pty {
-                fs::pty_foreground_pgrp(vfs_fd).map_err(|_| ENOTTY)?
+                file.with_pty(|pty| pty.foreground).map_err(not_a_tty)?
             } else {
                 tty::foreground_pgrp()
             };
@@ -4207,7 +3106,8 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
             let input = process::read_user(argp, 4).ok_or(EFAULT)?;
             let pgrp = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) as u64;
             if is_pty {
-                fs::set_pty_foreground_pgrp(vfs_fd, pgrp).map_err(|_| ENOTTY)?;
+                file.with_pty(|pty| pty.foreground = pgrp)
+                    .map_err(not_a_tty)?;
             } else {
                 tty::set_foreground_pgrp(pgrp);
             }
@@ -4218,7 +3118,7 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
                 return Err(ENOTTY);
             }
             let termios = if is_pty {
-                fs::pty_termios_bytes(vfs_fd).map_err(|_| ENOTTY)?
+                file.with_pty(|pty| pty.termios).map_err(not_a_tty)?
             } else {
                 tty::termios_bytes()
             };
@@ -4232,7 +3132,8 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
             }
             let input = process::read_user(argp, tty::TERMIOS_SIZE).ok_or(EFAULT)?;
             if is_pty {
-                fs::set_pty_termios_bytes(vfs_fd, input).map_err(|_| ENOTTY)?;
+                file.with_pty(|pty| pty.termios.copy_from_slice(input))
+                    .map_err(not_a_tty)?;
             } else {
                 tty::set_termios_bytes(input).map_err(|_| EINVAL)?;
             }
@@ -4244,7 +3145,7 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
             }
             let out = process::write_user_buffer(argp, 8).ok_or(EFAULT)?;
             if is_pty {
-                out.copy_from_slice(&fs::pty_winsize(vfs_fd).map_err(|_| ENOTTY)?);
+                out.copy_from_slice(&file.with_pty(|pty| pty.winsize).map_err(not_a_tty)?);
             } else {
                 out[0..2].copy_from_slice(&24u16.to_le_bytes());
                 out[2..4].copy_from_slice(&80u16.to_le_bytes());
@@ -4258,11 +3159,12 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
             }
             let input = process::read_user(argp, 8).ok_or(EFAULT)?;
             if is_pty {
-                fs::set_pty_winsize(vfs_fd, input).map_err(|_| ENOTTY)?;
+                file.with_pty(|pty| pty.winsize.copy_from_slice(input))
+                    .map_err(not_a_tty)?;
             }
             Ok(0)
         }
-        _ => Ok(0),
+        _ => Err(ENOTTY),
     }
 }
 
@@ -4299,294 +3201,6 @@ fn linux_socket_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> 
         }
         _ => Err(ENOTTY),
     }
-}
-
-fn linux_lseek(fd: usize, offset: i64, whence: u32) -> Result<u64, i64> {
-    let vfs_fd = process::user_vfs_fd(fd).ok_or(EBADF)?;
-    match fs::lseek(vfs_fd, offset as isize, whence) {
-        Ok(pos) => Ok(pos as u64),
-        Err(_) => Err(EINVAL),
-    }
-}
-
-fn linux_getdents64(fd: usize, dirp: usize, count: usize) -> Result<u64, i64> {
-    const DT_CHR: u8 = 2;
-    const DT_DIR: u8 = 4;
-    const DT_REG: u8 = 8;
-    const DT_LNK: u8 = 10;
-    const DIRENT64_HEADER: usize = 19;
-
-    let vfs_fd = process::user_vfs_fd(fd).ok_or(EBADF)?;
-    let (entries, mut index) = fs::directory_entries(vfs_fd).map_err(map_vfs_error)?;
-    let out = process::write_user_buffer(dirp, count).ok_or(EFAULT)?;
-    let mut written = 0usize;
-    while index < entries.len() {
-        let entry = &entries[index];
-        let reclen = align8(DIRENT64_HEADER + entry.name.len() + 1);
-        if reclen > count {
-            if written == 0 {
-                return Err(EINVAL);
-            }
-            break;
-        }
-        if written + reclen > count {
-            break;
-        }
-        let slot = &mut out[written..written + reclen];
-        slot.fill(0);
-        let ino = (index as u64) + 1;
-        let next_off = (index as i64) + 1;
-        slot[0..8].copy_from_slice(&ino.to_le_bytes());
-        slot[8..16].copy_from_slice(&next_off.to_le_bytes());
-        slot[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
-        slot[18] = match entry.kind {
-            fs::vfs::NodeKind::Directory => DT_DIR,
-            fs::vfs::NodeKind::File => DT_REG,
-            fs::vfs::NodeKind::Symlink => DT_LNK,
-            fs::vfs::NodeKind::Device(_) => DT_CHR,
-        };
-        let name = entry.name.as_bytes();
-        slot[DIRENT64_HEADER..DIRENT64_HEADER + name.len()].copy_from_slice(name);
-        written += reclen;
-        index += 1;
-    }
-    fs::set_directory_offset(vfs_fd, index).map_err(map_vfs_error)?;
-    Ok(written as u64)
-}
-
-fn linux_stat(path_ptr: usize, buf_ptr: usize) -> Result<u64, i64> {
-    let path = read_user_cstr_errno(path_ptr)?;
-    let path = process::resolve_followed_path(&path).map_err(map_vfs_error)?;
-    let meta = fs::stat(&path).map_err(|_| ENOENT)?;
-    write_linux_stat(
-        buf_ptr,
-        meta.owner,
-        meta.group,
-        meta.size,
-        linux_stat_mode(meta.kind, meta.mode),
-        meta.nlink,
-        meta.mtime,
-    )
-}
-
-fn linux_lstat(path_ptr: usize, buf_ptr: usize) -> Result<u64, i64> {
-    let path = read_user_cstr_errno(path_ptr)?;
-    let path = process::resolve_current_path(&path).map_err(map_vfs_error)?;
-    let meta = fs::lstat(&path).map_err(|_| ENOENT)?;
-    write_linux_stat(
-        buf_ptr,
-        meta.owner,
-        meta.group,
-        meta.size,
-        linux_stat_mode(meta.kind, meta.mode),
-        meta.nlink,
-        meta.mtime,
-    )
-}
-
-fn linux_newfstatat(dirfd: i32, path_ptr: usize, buf_ptr: usize, flags: i32) -> Result<u64, i64> {
-    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
-        return Err(EINVAL);
-    }
-    let path = resolve_at_path(dirfd, path_ptr, flags)?;
-    let path = if flags & AT_SYMLINK_NOFOLLOW != 0 {
-        process::resolve_current_path(&path)
-    } else {
-        process::resolve_followed_path(&path)
-    }
-    .map_err(map_vfs_error)?;
-    let meta = if flags & AT_SYMLINK_NOFOLLOW != 0 {
-        fs::lstat(&path)
-    } else {
-        fs::stat(&path)
-    }
-    .map_err(map_vfs_error)?;
-    write_linux_stat(
-        buf_ptr,
-        meta.owner,
-        meta.group,
-        meta.size,
-        linux_stat_mode(meta.kind, meta.mode),
-        meta.nlink,
-        meta.mtime,
-    )
-}
-
-fn linux_statx(
-    dirfd: i32,
-    path_ptr: usize,
-    flags: i32,
-    _mask: u32,
-    buf_ptr: usize,
-) -> Result<u64, i64> {
-    if flags & !(AT_SYMLINK_NOFOLLOW | AT_SYMLINK_FOLLOW | AT_EMPTY_PATH | AT_NO_AUTOMOUNT) != 0
-        || flags & AT_SYMLINK_NOFOLLOW != 0 && flags & AT_SYMLINK_FOLLOW != 0
-    {
-        return Err(EINVAL);
-    }
-    let path = resolve_at_path(dirfd, path_ptr, flags)?;
-    let path = if flags & AT_SYMLINK_NOFOLLOW != 0 {
-        process::resolve_current_path(&path)
-    } else {
-        process::resolve_followed_path(&path)
-    }
-    .map_err(map_vfs_error)?;
-    let meta = if flags & AT_SYMLINK_NOFOLLOW != 0 {
-        fs::lstat(&path)
-    } else {
-        fs::stat(&path)
-    }
-    .map_err(map_vfs_error)?;
-    write_linux_statx(
-        buf_ptr,
-        meta.owner,
-        meta.group,
-        meta.size,
-        linux_stat_mode(meta.kind, meta.mode),
-        meta.nlink,
-        meta.mtime,
-    )
-}
-
-fn linux_fstat(fd: usize, buf_ptr: usize) -> Result<u64, i64> {
-    let vfs_fd = process::user_vfs_fd(fd).ok_or(EBADF)?;
-    let meta = fs::fstat(vfs_fd).map_err(|_| EBADF)?;
-    write_linux_stat(
-        buf_ptr,
-        meta.owner,
-        meta.group,
-        meta.size,
-        linux_stat_mode(meta.kind, meta.mode),
-        meta.nlink,
-        meta.mtime,
-    )
-}
-
-fn linux_stat_mode(kind: fs::vfs::StatKind, mode: u16) -> u32 {
-    const S_IFREG: u32 = 0o100000;
-    const S_IFDIR: u32 = 0o040000;
-    const S_IFCHR: u32 = 0o020000;
-    const S_IFIFO: u32 = 0o010000;
-    const S_IFLNK: u32 = 0o120000;
-
-    let file_type = match kind {
-        fs::vfs::StatKind::File => S_IFREG,
-        fs::vfs::StatKind::Directory => S_IFDIR,
-        fs::vfs::StatKind::Symlink => S_IFLNK,
-        fs::vfs::StatKind::CharDevice => S_IFCHR,
-        fs::vfs::StatKind::Fifo => S_IFIFO,
-    };
-    file_type | u32::from(mode & 0o7777)
-}
-
-fn write_linux_stat(
-    buf_ptr: usize,
-    owner: u32,
-    group: u32,
-    size: u64,
-    mode: u32,
-    nlink: u64,
-    mtime: u64,
-) -> Result<u64, i64> {
-    // struct stat is ~144 bytes on x86_64; we only fill the fields userland
-    // typically reads (size, mode), zeroing the rest.
-    const STAT_SIZE: usize = 144;
-    let out = process::write_user_buffer(buf_ptr, STAT_SIZE).ok_or(EFAULT)?;
-    for byte in out.iter_mut() {
-        *byte = 0;
-    }
-    out[16..24].copy_from_slice(&nlink.to_le_bytes()); // st_nlink
-    out[24..28].copy_from_slice(&mode.to_le_bytes()); // st_mode
-    out[28..32].copy_from_slice(&owner.to_le_bytes()); // st_uid
-    out[32..36].copy_from_slice(&group.to_le_bytes()); // st_gid
-    out[48..56].copy_from_slice(&size.to_le_bytes()); // st_size
-    out[72..80].copy_from_slice(&mtime.to_le_bytes()); // st_atime
-    out[88..96].copy_from_slice(&mtime.to_le_bytes()); // st_mtime
-    out[104..112].copy_from_slice(&mtime.to_le_bytes()); // st_ctime
-    Ok(0)
-}
-
-fn write_linux_statx(
-    buf_ptr: usize,
-    owner: u32,
-    group: u32,
-    size: u64,
-    mode: u32,
-    nlink: u64,
-    mtime: u64,
-) -> Result<u64, i64> {
-    const STATX_SIZE: usize = 256;
-    const STATX_BASIC_STATS: u32 = 0x0000_07ff;
-    const STATX_BLOCK_SIZE: u32 = 512;
-
-    let out = process::write_user_buffer(buf_ptr, STATX_SIZE).ok_or(EFAULT)?;
-    out.fill(0);
-    out[0..4].copy_from_slice(&STATX_BASIC_STATS.to_le_bytes()); // stx_mask
-    out[4..8].copy_from_slice(&STATX_BLOCK_SIZE.to_le_bytes()); // stx_blksize
-    out[16..20].copy_from_slice(&(nlink as u32).to_le_bytes()); // stx_nlink
-    out[20..24].copy_from_slice(&owner.to_le_bytes()); // stx_uid
-    out[24..28].copy_from_slice(&group.to_le_bytes()); // stx_gid
-    out[28..30].copy_from_slice(&(mode as u16).to_le_bytes()); // stx_mode
-    out[32..40].copy_from_slice(&1u64.to_le_bytes()); // stx_ino
-    out[40..48].copy_from_slice(&size.to_le_bytes()); // stx_size
-    let blocks = size.saturating_add(511) / 512;
-    out[48..56].copy_from_slice(&blocks.to_le_bytes()); // stx_blocks
-    write_statx_timestamp(out, 64, mtime); // stx_atime
-    write_statx_timestamp(out, 96, mtime); // stx_ctime
-    write_statx_timestamp(out, 112, mtime); // stx_mtime
-    Ok(0)
-}
-
-fn write_statx_timestamp(out: &mut [u8], offset: usize, sec: u64) {
-    out[offset..offset + 8].copy_from_slice(&(sec as i64).to_le_bytes());
-    out[offset + 8..offset + 12].copy_from_slice(&0u32.to_le_bytes());
-}
-
-fn linux_statfs(path_ptr: usize, buf_ptr: usize) -> Result<u64, i64> {
-    let path = read_user_cstr_errno(path_ptr)?;
-    let path = process::resolve_followed_path(&path).map_err(map_vfs_error)?;
-    let stats = fs::statfs(&path).map_err(map_vfs_error)?;
-    write_linux_statfs(buf_ptr, stats)
-}
-
-fn linux_fstatfs(fd: usize, buf_ptr: usize) -> Result<u64, i64> {
-    let vfs_fd = process::user_vfs_fd(fd).ok_or(EBADF)?;
-    let path = fs::fd_path(vfs_fd).map_err(map_vfs_error)?;
-    let stats = fs::statfs(&path).map_err(map_vfs_error)?;
-    write_linux_statfs(buf_ptr, stats)
-}
-
-fn write_linux_statfs(buf_ptr: usize, stats: fs::FsStat) -> Result<u64, i64> {
-    const STATFS_SIZE: usize = 120;
-    let out = process::write_user_buffer(buf_ptr, STATFS_SIZE).ok_or(EFAULT)?;
-    for byte in out.iter_mut() {
-        *byte = 0;
-    }
-    out[0..8].copy_from_slice(&stats.fs_type.to_le_bytes());
-    out[8..16].copy_from_slice(&stats.block_size.to_le_bytes());
-    out[16..24].copy_from_slice(&stats.blocks.to_le_bytes());
-    out[24..32].copy_from_slice(&stats.blocks_free.to_le_bytes());
-    out[32..40].copy_from_slice(&stats.blocks_available.to_le_bytes());
-    out[40..48].copy_from_slice(&stats.files.to_le_bytes());
-    out[48..56].copy_from_slice(&stats.files_free.to_le_bytes());
-    out[64..72].copy_from_slice(&stats.name_max.to_le_bytes());
-    out[72..80].copy_from_slice(&stats.block_size.to_le_bytes());
-    Ok(0)
-}
-
-fn linux_mount(source_ptr: usize, target_ptr: usize, fstype_ptr: usize) -> Result<u64, i64> {
-    if process::current_euid() != 0 {
-        return Err(EPERM);
-    }
-    let source = read_user_cstr_errno(source_ptr)?;
-    let target = read_user_cstr_errno(target_ptr)?;
-    let fstype = read_user_cstr_errno(fstype_ptr)?;
-    if target != "/" || fstype != "ext2" {
-        return Err(EINVAL);
-    }
-    fs::mount(&source, &target, &fstype)
-        .map(|_| 0)
-        .map_err(map_vfs_error)
 }
 
 fn linux_kill(pid: i64, sig: u64) -> Result<u64, i64> {
@@ -4794,6 +3408,7 @@ enum UserStringError {
     BadAddress,
     OutOfMemory,
     TooLong,
+    NotText,
 }
 
 fn map_user_string_error(err: UserStringError) -> i64 {
@@ -4801,6 +3416,7 @@ fn map_user_string_error(err: UserStringError) -> i64 {
         UserStringError::BadAddress => EFAULT,
         UserStringError::OutOfMemory => ENOMEM,
         UserStringError::TooLong => ENAMETOOLONG,
+        UserStringError::NotText => EILSEQ,
     }
 }
 
@@ -4809,138 +3425,38 @@ fn read_user_cstr_errno(addr: usize) -> Result<alloc::string::String, i64> {
 }
 
 fn read_user_cstr(addr: usize) -> Result<alloc::string::String, UserStringError> {
+    const PATH_MAX: usize = 4096;
+    read_user_text(addr, PATH_MAX)
+}
+
+/// Reads text that ends with a zero byte within `limit` bytes.
+fn read_user_text(addr: usize, limit: usize) -> Result<alloc::string::String, UserStringError> {
     use alloc::string::String;
     let mut buf: Vec<u8> = Vec::new();
-    let mut offset = 0usize;
-    while offset < 4096 {
+    while buf.len() < limit {
         let ptr = addr
-            .checked_add(offset)
+            .checked_add(buf.len())
             .ok_or(UserStringError::BadAddress)?;
-        let slice = process::read_user(ptr, 1).ok_or(UserStringError::BadAddress)?;
-        if slice[0] == 0 {
-            return String::from_utf8(buf).map_err(|_| UserStringError::BadAddress);
-        }
-        buf.try_reserve(1)
+        // The next page need not exist.
+        let len = (FRAME_SIZE - ptr % FRAME_SIZE).min(limit - buf.len());
+        let bytes = process::read_user(ptr, len).ok_or(UserStringError::BadAddress)?;
+        let end = bytes.iter().position(|byte| *byte == 0);
+        let part = &bytes[..end.unwrap_or(len)];
+        buf.try_reserve(part.len())
             .map_err(|_| UserStringError::OutOfMemory)?;
-        buf.push(slice[0]);
-        offset += 1;
+        buf.extend_from_slice(part);
+        if end.is_some() {
+            return String::from_utf8(buf).map_err(|_| UserStringError::NotText);
+        }
     }
     Err(UserStringError::TooLong)
-}
-
-fn resolve_at_path(dirfd: i32, path_ptr: usize, flags: i32) -> Result<alloc::string::String, i64> {
-    let path = read_user_cstr_errno(path_ptr)?;
-    if path.is_empty() {
-        if flags & AT_EMPTY_PATH == 0 {
-            return Err(ENOENT);
-        }
-        if dirfd == AT_FDCWD {
-            return process::user_cwd().map_err(|err| match err {
-                fs::vfs::VfsError::OutOfMemory => ENOMEM,
-                _ => ENOENT,
-            });
-        }
-        let vfs_fd = process::user_vfs_fd(dirfd as usize).ok_or(EBADF)?;
-        return fs::fd_path(vfs_fd).map_err(map_vfs_error);
-    }
-    if path.starts_with('/') || dirfd == AT_FDCWD {
-        return Ok(path);
-    }
-    if dirfd < 0 {
-        return Err(EBADF);
-    }
-    let vfs_fd = process::user_vfs_fd(dirfd as usize).ok_or(EBADF)?;
-    fs::directory_entries(vfs_fd).map_err(|err| match err {
-        fs::vfs::VfsError::NotFile => ENOTDIR,
-        other => map_vfs_error(other),
-    })?;
-    let base = fs::fd_path(vfs_fd).map_err(map_vfs_error)?;
-    join_at_path(&base, &path)
-}
-
-fn join_at_path(base: &str, path: &str) -> Result<alloc::string::String, i64> {
-    use alloc::string::String;
-
-    let base = base.trim_end_matches('/');
-    let len = if base.is_empty() {
-        1usize.checked_add(path.len()).ok_or(ENOMEM)?
-    } else {
-        base.len()
-            .checked_add(1)
-            .and_then(|len| len.checked_add(path.len()))
-            .ok_or(ENOMEM)?
-    };
-    let mut joined = String::new();
-    joined.try_reserve_exact(len).map_err(|_| ENOMEM)?;
-    if base.is_empty() {
-        joined.push('/');
-    } else {
-        joined.push_str(base);
-        joined.push('/');
-    }
-    joined.push_str(path);
-    Ok(joined)
-}
-
-fn map_vfs_error(err: fs::vfs::VfsError) -> i64 {
-    match err {
-        fs::vfs::VfsError::PermissionDenied => EACCES,
-        fs::vfs::VfsError::NotOwner => EPERM,
-        fs::vfs::VfsError::NotFound => ENOENT,
-        fs::vfs::VfsError::AlreadyExists => EEXIST,
-        fs::vfs::VfsError::BadFd => EBADF,
-        fs::vfs::VfsError::BrokenPipe => EPIPE,
-        fs::vfs::VfsError::TooManyOpenFiles => EMFILE,
-        fs::vfs::VfsError::TooManyLinks => EMLINK,
-        fs::vfs::VfsError::NoSpace => ENOSPC,
-        fs::vfs::VfsError::OutOfMemory => ENOMEM,
-        _ => EINVAL,
-    }
-}
-
-fn map_write_vfs_error(err: fs::vfs::VfsError) -> i64 {
-    if err == fs::vfs::VfsError::BrokenPipe {
-        if let Some(pid) = process::current_pid() {
-            let _ = crate::signal::send(pid, crate::signal::Signal::Pipe);
-        }
-    }
-    map_vfs_error(err)
-}
-
-fn map_read_vfs_error(err: fs::vfs::VfsError) -> i64 {
-    match err {
-        fs::vfs::VfsError::NotFile => EISDIR,
-        other => map_vfs_error(other),
-    }
-}
-
-fn map_open_vfs_error(err: fs::vfs::VfsError) -> i64 {
-    match err {
-        fs::vfs::VfsError::NotFile => EISDIR,
-        other => map_vfs_error(other),
-    }
-}
-
-fn map_cwd_error(err: fs::vfs::VfsError) -> i64 {
-    match err {
-        fs::vfs::VfsError::OutOfMemory => ENOMEM,
-        fs::vfs::VfsError::BadFd => ESRCH,
-        other => map_vfs_error(other),
-    }
-}
-
-fn map_chdir_error(err: fs::vfs::VfsError) -> i64 {
-    match err {
-        fs::vfs::VfsError::NotFile => ENOTDIR,
-        other => map_vfs_error(other),
-    }
 }
 
 fn map_shared_mapping_error(err: process::SharedMappingError) -> i64 {
     match err {
         process::SharedMappingError::InvalidRange => EINVAL,
         process::SharedMappingError::OutOfMemory => ENOMEM,
-        process::SharedMappingError::Vfs(err) => map_vfs_error(err),
+        process::SharedMappingError::Vfs(err) => files::errno(err),
     }
 }
 
@@ -4948,7 +3464,7 @@ fn map_mmap_error(err: process::MmapError) -> i64 {
     match err {
         process::MmapError::Invalid => EINVAL,
         process::MmapError::OutOfMemory => ENOMEM,
-        process::MmapError::Vfs(err) => map_vfs_error(err),
+        process::MmapError::Vfs(err) => files::errno(err),
     }
 }
 
@@ -4974,69 +3490,40 @@ fn map_user_vector_error(err: UserVectorError) -> i64 {
 
 fn map_user_string_to_vector_error(err: UserStringError) -> UserVectorError {
     match err {
-        UserStringError::BadAddress => UserVectorError::BadAddress,
+        UserStringError::BadAddress | UserStringError::NotText => UserVectorError::BadAddress,
         UserStringError::OutOfMemory => UserVectorError::OutOfMemory,
         UserStringError::TooLong => UserVectorError::StringTooLong,
     }
 }
 
-fn read_user_argv(argv_ptr: usize) -> Result<Vec<alloc::string::String>, UserVectorError> {
-    let mut args = Vec::new();
-    let mut index = 0usize;
+/// Reads a list of strings that ends with a null pointer. All lists of a program
+/// together may take the bytes that are left in `budget`.
+fn read_user_strings(
+    list: usize,
+    budget: &mut usize,
+) -> Result<Vec<alloc::string::String>, UserVectorError> {
+    const MAX_STRING: usize = 128 * 1024;
+    let mut strings = Vec::new();
+    if list == 0 {
+        return Ok(strings);
+    }
     loop {
-        let offset = index.checked_mul(8).ok_or(UserVectorError::BadAddress)?;
-        let ptr_addr = argv_ptr
-            .checked_add(offset)
+        let entry = list
+            .checked_add(strings.len() * 8)
             .ok_or(UserVectorError::BadAddress)?;
-        let ptr_bytes = process::read_user(ptr_addr, 8).ok_or(UserVectorError::BadAddress)?;
-        let arg_ptr = u64::from_le_bytes(
-            ptr_bytes
-                .try_into()
-                .map_err(|_| UserVectorError::BadAddress)?,
-        ) as usize;
-        if arg_ptr == 0 {
-            break;
+        let ptr = files::read_word(entry).map_err(|_| UserVectorError::BadAddress)? as usize;
+        if ptr == 0 {
+            return Ok(strings);
         }
-        if index >= process::MAX_USER_ARGS {
-            return Err(UserVectorError::TooManyEntries);
-        }
-        args.try_reserve(1)
+        let string = read_user_text(ptr, MAX_STRING).map_err(map_user_string_to_vector_error)?;
+        *budget = budget
+            .checked_sub(string.len() + 1 + 8)
+            .ok_or(UserVectorError::TooManyEntries)?;
+        strings
+            .try_reserve(1)
             .map_err(|_| UserVectorError::OutOfMemory)?;
-        args.push(read_user_cstr(arg_ptr).map_err(map_user_string_to_vector_error)?);
-        index += 1;
+        strings.push(string);
     }
-    Ok(args)
-}
-
-fn read_user_envp(envp_ptr: usize) -> Result<Vec<alloc::string::String>, UserVectorError> {
-    let mut env = Vec::new();
-    if envp_ptr == 0 {
-        return Ok(env);
-    }
-    let mut index = 0usize;
-    loop {
-        let offset = index.checked_mul(8).ok_or(UserVectorError::BadAddress)?;
-        let ptr_addr = envp_ptr
-            .checked_add(offset)
-            .ok_or(UserVectorError::BadAddress)?;
-        let ptr_bytes = process::read_user(ptr_addr, 8).ok_or(UserVectorError::BadAddress)?;
-        let entry_ptr = u64::from_le_bytes(
-            ptr_bytes
-                .try_into()
-                .map_err(|_| UserVectorError::BadAddress)?,
-        ) as usize;
-        if entry_ptr == 0 {
-            break;
-        }
-        if index >= process::MAX_USER_ENVS {
-            return Err(UserVectorError::TooManyEntries);
-        }
-        env.try_reserve(1)
-            .map_err(|_| UserVectorError::OutOfMemory)?;
-        env.push(read_user_cstr(entry_ptr).map_err(map_user_string_to_vector_error)?);
-        index += 1;
-    }
-    Ok(env)
 }
 
 pub fn self_test() {

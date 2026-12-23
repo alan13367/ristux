@@ -1,0 +1,203 @@
+//! Open files and the working directory of a process.
+//!
+//! Dropping the last handle of a file closes it, which takes the lock of the
+//! file layer. So files leave the process table before they are dropped.
+
+use alloc::vec::Vec;
+
+use super::{Process, with_current, with_current_read};
+use crate::{
+    fs::{File, FsResult, Terminal, VfsError},
+    security::Credentials,
+};
+
+/// The files that a process has open, sorted by descriptor number.
+#[derive(Clone, Default)]
+pub struct FileTable {
+    descriptors: Vec<Descriptor>,
+}
+
+#[derive(Clone)]
+struct Descriptor {
+    number: usize,
+    file: File,
+    close_on_exec: bool,
+}
+
+/// What decides which file a path means and what may be done with it.
+pub struct FileContext {
+    pub cwd: Option<File>,
+    pub credentials: Credentials,
+    pub umask: u16,
+    pub terminal: Option<Terminal>,
+}
+
+impl FileTable {
+    pub fn len(&self) -> usize {
+        self.descriptors.len()
+    }
+
+    pub fn try_clone(&self) -> Option<Self> {
+        let mut descriptors = Vec::new();
+        descriptors.try_reserve_exact(self.len()).ok()?;
+        descriptors.extend(self.descriptors.iter().cloned());
+        Some(Self { descriptors })
+    }
+
+    /// Where a number is, or where it belongs.
+    fn position(&self, number: usize) -> Result<usize, usize> {
+        self.descriptors
+            .binary_search_by_key(&number, |descriptor| descriptor.number)
+    }
+
+    fn get(&self, number: usize) -> FsResult<&Descriptor> {
+        let index = self.position(number).map_err(|_| VfsError::BadFd)?;
+        Ok(&self.descriptors[index])
+    }
+
+    fn get_mut(&mut self, number: usize) -> FsResult<&mut Descriptor> {
+        let index = self.position(number).map_err(|_| VfsError::BadFd)?;
+        Ok(&mut self.descriptors[index])
+    }
+
+    /// Adds a file with the lowest free number from `minimum` to `limit`.
+    pub fn add(
+        &mut self,
+        file: File,
+        close_on_exec: bool,
+        minimum: usize,
+        limit: usize,
+    ) -> FsResult<usize> {
+        let mut number = minimum;
+        let mut index = self.position(minimum).unwrap_or_else(|index| index);
+        while self
+            .descriptors
+            .get(index)
+            .is_some_and(|descriptor| descriptor.number == number)
+        {
+            number += 1;
+            index += 1;
+        }
+        if number >= limit {
+            return Err(VfsError::TooManyOpenFiles);
+        }
+        self.descriptors
+            .try_reserve(1)
+            .map_err(|_| VfsError::OutOfMemory)?;
+        self.descriptors.insert(
+            index,
+            Descriptor {
+                number,
+                file,
+                close_on_exec,
+            },
+        );
+        Ok(number)
+    }
+
+    /// Gives a file a certain number, and returns the file that had it.
+    fn replace(
+        &mut self,
+        number: usize,
+        file: File,
+        close_on_exec: bool,
+        limit: usize,
+    ) -> FsResult<Option<File>> {
+        if let Ok(old) = self.get_mut(number) {
+            old.close_on_exec = close_on_exec;
+            return Ok(Some(core::mem::replace(&mut old.file, file)));
+        }
+        if number >= limit {
+            return Err(VfsError::BadFd);
+        }
+        self.add(file, close_on_exec, number, limit)?;
+        Ok(None)
+    }
+
+    fn remove(&mut self, number: usize) -> FsResult<File> {
+        let index = self.position(number).map_err(|_| VfsError::BadFd)?;
+        Ok(self.descriptors.remove(index).file)
+    }
+
+    /// Removes the files that a new program must not get.
+    pub fn take_close_on_exec(&mut self) -> Self {
+        let descriptors = core::mem::take(&mut self.descriptors);
+        let (closed, kept) = descriptors
+            .into_iter()
+            .partition(|descriptor| descriptor.close_on_exec);
+        self.descriptors = kept;
+        Self {
+            descriptors: closed,
+        }
+    }
+}
+
+fn change<T>(f: impl FnOnce(&mut Process) -> FsResult<T>) -> FsResult<T> {
+    with_current(f).unwrap_or(Err(VfsError::BadFd))
+}
+
+pub fn file_context() -> FileContext {
+    with_current_read(|process| FileContext {
+        cwd: process.cwd.clone(),
+        credentials: process.credentials,
+        umask: process.umask,
+        terminal: process.terminal,
+    })
+    .unwrap_or(FileContext {
+        cwd: None,
+        credentials: Credentials::root(),
+        umask: 0o022,
+        terminal: None,
+    })
+}
+
+pub fn current_credentials() -> Credentials {
+    file_context().credentials
+}
+
+pub fn set_cwd(directory: File) {
+    let _old = with_current(|process| process.cwd.replace(directory));
+}
+
+pub fn file(number: usize) -> FsResult<File> {
+    with_current_read(|process| Ok(process.files.get(number)?.file.clone()))
+        .unwrap_or(Err(VfsError::BadFd))
+}
+
+pub fn add_file(file: File, close_on_exec: bool) -> FsResult<usize> {
+    add_file_from(0, file, close_on_exec)
+}
+
+pub fn add_file_from(minimum: usize, file: File, close_on_exec: bool) -> FsResult<usize> {
+    let shared = file.clone();
+    change(|process| {
+        let limit = process.fd_limit();
+        process.files.add(shared, close_on_exec, minimum, limit)
+    })
+}
+
+/// Gives a file a certain number, and closes the file that had it.
+pub fn replace_file(number: usize, file: File, close_on_exec: bool) -> FsResult<()> {
+    let shared = file.clone();
+    let _old = change(|process| {
+        let limit = process.fd_limit();
+        process.files.replace(number, shared, close_on_exec, limit)
+    })?;
+    Ok(())
+}
+
+pub fn close_file(number: usize) -> FsResult<()> {
+    let _closed = change(|process| process.files.remove(number))?;
+    Ok(())
+}
+
+pub fn close_on_exec(number: usize) -> FsResult<bool> {
+    change(|process| Ok(process.files.get(number)?.close_on_exec))
+}
+
+pub fn set_close_on_exec(number: usize, close_on_exec: bool) -> FsResult<()> {
+    change(|process| {
+        process.files.get_mut(number)?.close_on_exec = close_on_exec;
+        Ok(())
+    })
+}

@@ -41,6 +41,8 @@ enum Mode {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Key {
     Byte(u8),
+    /// A character outside ASCII.
+    Char(char),
     Esc,
     Backspace,
     Enter,
@@ -89,7 +91,7 @@ impl Drop for Terminal {
 
 struct Editor {
     path: Vec<u8>,
-    lines: Vec<Vec<u8>>,
+    lines: Vec<Vec<char>>,
     cx: usize,
     cy: usize,
     desired_col: usize,
@@ -105,7 +107,7 @@ struct Editor {
 }
 
 impl Editor {
-    fn new(path: &[u8], lines: Vec<Vec<u8>>) -> Self {
+    fn new(path: &[u8], lines: Vec<Vec<char>>) -> Self {
         let mut editor = Self {
             path: path.to_vec(),
             lines,
@@ -132,7 +134,10 @@ impl Editor {
     fn run(&mut self) -> i32 {
         let mut input = Input::new();
         while self.running {
-            self.refresh_screen();
+            // While text is being pasted, only the end result is drawn.
+            if !input.is_waiting() {
+                self.refresh_screen();
+            }
             let key = input.read_key();
             self.handle_key(key);
         }
@@ -249,10 +254,11 @@ impl Editor {
             }
             Key::Byte(byte) if byte == b'\t' => {
                 for _ in 0..4 {
-                    self.insert_byte(b' ');
+                    self.insert_char(' ');
                 }
             }
-            Key::Byte(byte) if (0x20..=0x7e).contains(&byte) => self.insert_byte(byte),
+            Key::Byte(byte) if (0x20..=0x7e).contains(&byte) => self.insert_char(byte.into()),
+            Key::Char(character) => self.insert_char(character),
             _ => {}
         }
     }
@@ -325,10 +331,10 @@ impl Editor {
         }
     }
 
-    fn insert_byte(&mut self, byte: u8) {
+    fn insert_char(&mut self, character: char) {
         self.ensure_current_line();
         let line = &mut self.lines[self.cy];
-        line.insert(self.cx.min(line.len()), byte);
+        line.insert(self.cx.min(line.len()), character);
         self.cx += 1;
         self.desired_col = self.cx;
         self.dirty = true;
@@ -473,7 +479,7 @@ impl Editor {
             let _ = write_all(1, b"\x1b[2K");
             let file_row = self.row_offset + screen_row;
             if file_row < self.lines.len() {
-                write_display_line(&self.lines[file_row], self.cols);
+                write_characters(&self.lines[file_row], self.cols);
             } else {
                 let _ = write_all(1, b"\x1b[34m~\x1b[0m");
             }
@@ -570,6 +576,16 @@ impl Input {
         }
     }
 
+    fn is_waiting(&mut self) -> bool {
+        match self.read_byte_if_ready(0) {
+            Some(byte) => {
+                self.pending.insert(0, byte);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn read_key(&mut self) -> Key {
         let byte = self.read_byte_blocking();
         self.decode_key(byte)
@@ -608,7 +624,7 @@ impl Input {
     }
 
     fn read_more(&mut self) {
-        let mut buf = [0u8; 8];
+        let mut buf = [0u8; 256];
         let n = sys::read(0, &mut buf);
         if n > 0 {
             self.pending.extend_from_slice(&buf[..n as usize]);
@@ -628,7 +644,26 @@ impl Input {
             0x1b => self.decode_escape_key(),
             0x08 | 0x7f => Key::Backspace,
             b'\n' | b'\r' => Key::Enter,
+            0x80.. => self.decode_character(byte),
             byte => Key::Byte(byte),
+        }
+    }
+
+    /// Reads the rest of a UTF-8 character.
+    fn decode_character(&mut self, first: u8) -> Key {
+        let mut bytes = Vec::from([first]);
+        loop {
+            match core::str::from_utf8(&bytes) {
+                Ok(text) => return text.chars().next().map_or(Key::Esc, Key::Char),
+                Err(err) if err.error_len().is_some() => {
+                    return Key::Char(char::REPLACEMENT_CHARACTER);
+                }
+                Err(_) => {}
+            }
+            match self.read_byte_if_ready(ESCAPE_TIMEOUT_MS) {
+                Some(byte) => bytes.push(byte),
+                None => return Key::Char(char::REPLACEMENT_CHARACTER),
+            }
         }
     }
 
@@ -688,7 +723,7 @@ fn decode_csi_tilde_key(seq: &[u8]) -> Key {
     }
 }
 
-fn load_file(path: &[u8]) -> Vec<Vec<u8>> {
+fn load_file(path: &[u8]) -> Vec<Vec<char>> {
     let fd = sys::open(cstr(path).as_ptr(), O_RDONLY, 0);
     if fd < 0 {
         return Vec::new();
@@ -705,68 +740,81 @@ fn load_file(path: &[u8]) -> Vec<Vec<u8>> {
     }
     let _ = sys::close(fd as i32);
 
-    let mut lines = Vec::new();
-    let mut line = Vec::new();
-    for byte in data {
-        if byte == b'\n' {
-            lines.push(core::mem::take(&mut line));
-        } else {
-            line.push(byte);
-        }
+    let text = data.strip_suffix(b"\n").unwrap_or(&data);
+    if data.is_empty() {
+        return Vec::new();
     }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    lines
+    text.split(|byte| *byte == b'\n').map(decode).collect()
 }
 
-fn save_file(path: &[u8], lines: &[Vec<u8>]) -> bool {
-    let fd = sys::open(cstr(path).as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o644);
+/// First of 256 characters without a meaning, which stand for the bytes of a file
+/// that are not UTF-8. This way they are saved again as they were.
+const RAW_BYTES: u32 = 0xf700;
+
+fn decode(bytes: &[u8]) -> Vec<char> {
+    let mut characters = Vec::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        characters.extend(chunk.valid().chars());
+        let raw = chunk.invalid().iter();
+        characters.extend(raw.filter_map(|byte| char::from_u32(RAW_BYTES + u32::from(*byte))));
+    }
+    characters
+}
+
+fn encode(line: &[char], output: &mut Vec<u8>) {
+    for character in line {
+        match u32::from(*character).checked_sub(RAW_BYTES) {
+            Some(byte @ 0x80..=0xff) => output.push(byte as u8),
+            _ => output.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+}
+
+fn save_file(path: &[u8], lines: &[Vec<char>]) -> bool {
+    let mut data = Vec::new();
+    for line in lines {
+        encode(line, &mut data);
+        data.push(b'\n');
+    }
+    let fd = sys::open(cstr(path).as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o644) as i32;
     if fd < 0 {
         return false;
     }
-    for line in lines {
-        if !write_all(fd as i32, line) || !write_all(fd as i32, b"\n") {
-            let _ = sys::close(fd as i32);
-            return false;
-        }
-    }
-    let _ = sys::close(fd as i32);
-    true
+    let saved = write_all(fd, &data) && sys::fsync(fd) >= 0;
+    sys::close(fd) >= 0 && saved
 }
 
 fn write_display_line(line: &[u8], width: usize) {
+    write_characters(&decode(line), width);
+}
+
+fn write_characters(line: &[char], width: usize) {
+    let mut output = Vec::new();
     let mut written = 0usize;
-    for &byte in line {
-        if written >= width {
+    for character in line {
+        let mut shown = [*character, '\0'];
+        let count = match *character {
+            '\t' => {
+                let spaces = (4 - written % 4).min(width - written);
+                output.resize(output.len() + spaces, b' ');
+                written += spaces;
+                continue;
+            }
+            control if control.is_ascii_control() => {
+                shown = ['^', char::from(control as u8 ^ 0x40)];
+                2
+            }
+            _ => 1,
+        };
+        if written + count > width {
             break;
         }
-        match byte {
-            b'\t' => {
-                let spaces = 4 - (written % 4);
-                for _ in 0..spaces {
-                    if written >= width {
-                        break;
-                    }
-                    let _ = write_all(1, b" ");
-                    written += 1;
-                }
-            }
-            0x20..=0x7e => {
-                let _ = write_all(1, &[byte]);
-                written += 1;
-            }
-            _ => {
-                if written + 2 > width {
-                    break;
-                }
-                let _ = write_all(1, b"^");
-                let printable = [byte ^ 0x40];
-                let _ = write_all(1, &printable);
-                written += 2;
-            }
+        for character in &shown[..count] {
+            output.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
         }
+        written += count;
     }
+    let _ = write_all(1, &output);
 }
 
 fn move_cursor(row: usize, col: usize) {

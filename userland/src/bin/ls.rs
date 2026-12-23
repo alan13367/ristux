@@ -155,6 +155,9 @@ fn type_char(meta: &Metadata) -> u8 {
         S_IFDIR => b'd',
         S_IFCHR => b'c',
         S_IFLNK => b'l',
+        0o060000 => b'b',
+        0o010000 => b'p',
+        0o140000 => b's',
         _ => b'-',
     }
 }

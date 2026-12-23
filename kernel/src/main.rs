@@ -76,7 +76,7 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     memory::init(&boot_info);
     let boot_info = boot_info.through_physical_map();
     boot_config::init(boot_info.command_line());
-    tty::configure_keyboard_layout(boot_info.command_line());
+    tty::configure_keyboard_layout();
     acpi::init(boot_info.acpi_rsdp());
     power::init();
     time::init();
@@ -114,7 +114,7 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     // only runs again via syscalls and interrupts.
     drivers::vga::clear_screen();
     println!("init: spawning /bin/init");
-    let _ = userspace::run_user_program("/bin/init", 1);
+    userspace::run_init("/bin/init");
 
     // /bin/init should never exit. If it does, fall back to halt to surface
     // the failure on serial.

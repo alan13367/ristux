@@ -3,7 +3,6 @@
 use crate::{
     acpi,
     arch::x86_64::{instructions, port, tsc},
-    storage,
     sync::spinlock::SpinLock,
 };
 
@@ -138,9 +137,7 @@ fn restart() -> ! {
 }
 
 fn save_disk() {
-    if storage::block::flush().is_err() {
-        crate::println!("The disk did not confirm that it saved everything.");
-    }
+    crate::fs::shut_down();
 }
 
 /// Returns only if the computer stays on.

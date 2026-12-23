@@ -13,7 +13,7 @@ const DISK_SIZE: usize = 768 * 1024 * 1024;
 const BLOCKS_COUNT: u32 = (DISK_SIZE / BLOCK_SIZE) as u32;
 const BLOCKS_PER_GROUP: u32 = 32768;
 const INODES_PER_GROUP: u32 = 2048;
-const INODE_SIZE: usize = 128;
+const INODE_SIZE: usize = 256;
 const GROUP_COUNT: u32 = BLOCKS_COUNT / BLOCKS_PER_GROUP;
 const INODES_COUNT: u32 = GROUP_COUNT * INODES_PER_GROUP;
 const INODE_TABLE_BLOCKS: u32 = (INODES_PER_GROUP * INODE_SIZE as u32) / BLOCK_SIZE as u32;
@@ -586,6 +586,8 @@ impl Builder {
             put_u16(inode, 24, gid);
             put_u16(inode, 26, links);
             put_u32(inode, 28, sectors);
+            // Room for nanoseconds.
+            put_u16(inode, 128, 32);
             for (i, block) in data_blocks.iter().take(12).enumerate() {
                 put_u32(inode, 40 + i * 4, *block);
             }
