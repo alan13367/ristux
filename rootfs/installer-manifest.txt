@@ -1,6 +1,6 @@
 # Minimal installer initrd manifest.
-# The installed system image at /install/root.img contains the full default
-# Ristux rootfs, including the official Rust /bin/rustc package.
+# The system to install, with the full default Ristux rootfs, is a separate boot
+# module. The kernel shows it as /install/root.img.
 file /bin/init ../build/userland/init.elf
 file /bin/sh ../build/userland/sh.elf
 file /bin/ristux-install ../build/userland/ristux_install.elf
@@ -10,11 +10,12 @@ file /bin/ls ../build/userland/ls.elf
 file /bin/pwd ../build/userland/pwd.elf
 file /bin/mount ../build/userland/mount.elf
 file /bin/fdisk ../build/userland/fdisk.elf
-file /bin/mkfs.ext2 ../build/userland/mkfs_ext2.elf
+file /bin/poweroff ../build/userland/shutdown.elf
+file /bin/reboot ../build/userland/shutdown.elf
 file /etc/os-release etc/os-release
-file /install/root.img ../build/disk.img
 file /install/grub-boot.img ../build/grub/boot.img
 file /install/grub-core.img ../build/grub/core.img
+file /install/esp.img ../build/grub/esp.img
 package init 0.1.0 /bin/init
 package sh 0.1.0 /bin/sh
 package ristux-install 0.1.0 /bin/ristux-install
@@ -24,7 +25,8 @@ package ls 0.1.0 /bin/ls
 package pwd 0.1.0 /bin/pwd
 package mount 0.1.0 /bin/mount
 package fdisk 0.1.0 /bin/fdisk
-package mkfs.ext2 0.1.0 /bin/mkfs.ext2
-package installer-root 0.1.0 /install/root.img
+package shutdown 0.1.0 /bin/poweroff
+package shutdown 0.1.0 /bin/reboot
 package grub 2.12 /install/grub-boot.img
 package grub 2.12 /install/grub-core.img
+package grub 2.12 /install/esp.img

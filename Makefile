@@ -1,6 +1,6 @@
 CARGO ?= cargo
 RUSTC ?= rustc
-HOST_TOOL_RUSTFLAGS ?= -O
+HOST_TOOL_RUSTFLAGS ?= -O --edition 2024
 RUST_VERSION := $(shell cat toolchain/rust-version)
 export RISTUX_RUST_VERSION := $(RUST_VERSION)
 GRUB_FILE ?= $(shell command -v grub-file 2>/dev/null || command -v i686-elf-grub-file 2>/dev/null || command -v x86_64-elf-grub-file 2>/dev/null || printf grub-file)
@@ -32,6 +32,7 @@ INSTALLER_GRUB_CFG := build/installer/grub.cfg
 GRUB_BOOT_IMG := build/grub/boot.img
 GRUB_CORE_IMG := build/grub/core.img
 GRUB_EMBEDDED_CFG := build/grub/embedded.cfg
+ESP_IMAGE := build/grub/esp.img
 # UEFI modules of GRUB; Homebrew has them in x86_64-elf-grub.
 GRUB_EFI_DIR ?= $(shell for d in /usr/lib/grub/x86_64-efi /usr/local/lib/grub/x86_64-efi $$(find /opt/homebrew/Cellar /usr/local/Cellar -path '*/grub/x86_64-efi' -type d 2>/dev/null | sort -r); do if test -f "$$d/multiboot2.mod"; then printf '%s' "$$d"; break; fi; done)
 USB_IMAGE := build/ristux-usb.img
@@ -50,7 +51,7 @@ USERLAND_RS_SRC := \
 	$(wildcard userland/src/bin/*.rs) \
 	$(wildcard userland/src/bin/probes/*.rs) \
 	targets/x86_64-unknown-ristux.json
-USERLAND_RS_BINS := init sh cat echo true false touch mount login ristux_install fdisk mkfs_ext2 id su sleep shutdown ping ip curl_lite loopback_check ssh_banner pty_shell_check sig_demo edit ansi_demo tar pkg ar pkgconf make toolchain rustc cargo rustdoc ristux_ld rust_host_probe rustc_metadata_probe stty cp mv ls mkdir rm chmod kill pwd udp grep printf test ln readlink wc head tail tee sort uniq basename dirname install env cut find xargs sed uname hostname tr date which cmp dd df seq expr yes diff awk patch gzip xz stat chown uptime free ps cc_hello cc_cred cc_passwd cc_session cc_dev cc_dns cc_http cc_fcntl cc_file_sync cc_futex cc_cow cc_mmap cc_path cc_poll cc_select cc_socket cc_tcp cc_uio cc_stack cc_tty cc_pty cc_fs cc_signal cc_links cc_libc_compat cc_ext2 cc_proc cc_procfs cc_statfs cc_sse cc_libc_hosted
+USERLAND_RS_BINS := init sh cat echo true false touch mount login ristux_install fdisk id su sleep shutdown ping ip curl_lite loopback_check ssh_banner pty_shell_check sig_demo edit ansi_demo tar pkg ar pkgconf make toolchain rustc cargo rustdoc ristux_ld rust_host_probe rustc_metadata_probe stty cp mv ls mkdir rm chmod kill pwd udp grep printf test ln readlink wc head tail tee sort uniq basename dirname install env cut find xargs sed uname hostname tr date which cmp dd df seq expr yes diff awk patch gzip xz stat chown uptime free ps cc_hello cc_cred cc_passwd cc_session cc_dev cc_dns cc_http cc_fcntl cc_file_sync cc_futex cc_cow cc_mmap cc_path cc_poll cc_select cc_socket cc_tcp cc_uio cc_stack cc_tty cc_pty cc_fs cc_signal cc_links cc_libc_compat cc_ext2 cc_proc cc_procfs cc_statfs cc_sse cc_libc_hosted
 USERLAND_RS_STAMP := build/userland/.rust-stamp
 USER_INIT_ELF := build/userland/init.elf
 USER_SH_ELF := build/userland/sh.elf
@@ -63,7 +64,6 @@ USER_MOUNT_ELF := build/userland/mount.elf
 USER_LOGIN_ELF := build/userland/login.elf
 USER_RISTUX_INSTALL_ELF := build/userland/ristux_install.elf
 USER_FDISK_ELF := build/userland/fdisk.elf
-USER_MKFS_EXT2_ELF := build/userland/mkfs_ext2.elf
 USER_ID_ELF := build/userland/id.elf
 USER_SU_ELF := build/userland/su.elf
 USER_SLEEP_ELF := build/userland/sleep.elf
@@ -245,7 +245,6 @@ $(USER_MOUNT_ELF): $(USERLAND_RS_STAMP)
 $(USER_LOGIN_ELF): $(USERLAND_RS_STAMP)
 $(USER_RISTUX_INSTALL_ELF): $(USERLAND_RS_STAMP)
 $(USER_FDISK_ELF): $(USERLAND_RS_STAMP)
-$(USER_MKFS_EXT2_ELF): $(USERLAND_RS_STAMP)
 $(USER_ID_ELF): $(USERLAND_RS_STAMP)
 $(USER_SU_ELF): $(USERLAND_RS_STAMP)
 $(USER_SLEEP_ELF): $(USERLAND_RS_STAMP)
@@ -316,7 +315,7 @@ $(EXT2_DISK_BUILDER): tools/build_ext2_disk.rs tools/package_archive.rs tools/ma
 	mkdir -p build
 	$(RUSTC) $(HOST_TOOL_RUSTFLAGS) $< -o $@
 
-$(VM_DISK_BUILDER): tools/build_vm_disk.rs Makefile
+$(VM_DISK_BUILDER): tools/build_vm_disk.rs $(wildcard userland/src/disk_install/*.rs) Makefile
 	mkdir -p build
 	$(RUSTC) $(HOST_TOOL_RUSTFLAGS) $< -o $@
 
@@ -358,17 +357,14 @@ $(ISO_INITRD): $(USERLAND_RS_STAMP) $(RUST_SYSROOT_STAMP) $(ROOTFS_BUILDER) $(RO
 
 rootfs: $(ISO_INITRD)
 
-$(INSTALLED_GRUB_CFG):
+$(INSTALLED_GRUB_CFG): Makefile
 	mkdir -p $(@D)
 	printf '%s\n' \
 	  'set timeout=0' \
-	  'set default=0' \
-	  'terminal_output console' \
 	  '' \
-	  'menuentry "ristux" {' \
-	  '    multiboot2 /boot/ristux.elf root=/dev/vda1' \
+	  'menuentry "Ristux" {' \
+	  '    multiboot2 /boot/ristux.elf root=PARTUUID=$$ristux_root' \
 	  '    module2 /boot/initrd.bin initrd' \
-	  '    boot' \
 	  '}' > $@
 
 $(INSTALLED_BOOT_INITRD): $(ROOTFS_BUILDER) $(INSTALLED_BOOT_INITRD_MANIFEST)
@@ -385,24 +381,29 @@ $(GRUB_BOOT_IMG):
 	mkdir -p $(@D)
 	cp "$(GRUB_BIOS_DIR)/boot.img" $@
 
-$(GRUB_EMBEDDED_CFG):
+# GRUB on an installed disk: finds the root partition, the third of the disk that
+# GRUB itself came from, and reads the menu there.
+$(GRUB_EMBEDDED_CFG): Makefile
 	mkdir -p $(@D)
 	printf '%s\n' \
-	  'set root=(hd0,msdos1)' \
-	  'set prefix=(hd0,msdos1)/boot/grub' \
-	  'multiboot2 /boot/ristux.elf root=/dev/vda1' \
-	  'module2 /boot/initrd.bin initrd' \
-	  'boot' > $@
+	  "regexp --set=1:boot_disk '^([^,]*)' \$$root" \
+	  'set root=$$boot_disk,gpt3' \
+	  'probe --set=ristux_root --part-uuid $$root' \
+	  'export ristux_root' \
+	  'configfile /boot/grub/grub.cfg' > $@
 
 $(GRUB_CORE_IMG): $(GRUB_EMBEDDED_CFG)
 	mkdir -p $(@D)
-	$(GRUB_MKIMAGE) -O i386-pc -o $@ -p /boot/grub -c $(GRUB_EMBEDDED_CFG) biosdisk part_msdos ext2 multiboot2
+	$(GRUB_MKIMAGE) -O i386-pc -o $@ -p /boot/grub -c $(GRUB_EMBEDDED_CFG) biosdisk part_gpt ext2 regexp probe multiboot2 normal configfile echo test
 
-$(INSTALLER_INITRD): $(ROOTFS_BUILDER) $(INSTALLER_ROOTFS_MANIFEST) $(USERLAND_RS_STAMP) $(DISK_IMAGE) $(GRUB_BOOT_IMG) $(GRUB_CORE_IMG)
+$(ESP_IMAGE): scripts/build_esp_image.sh $(GRUB_EMBEDDED_CFG)
+	GRUB_MKIMAGE="$(GRUB_MKIMAGE)" GRUB_EFI_DIR="$(GRUB_EFI_DIR)" scripts/build_esp_image.sh $@ $(GRUB_EMBEDDED_CFG)
+
+$(INSTALLER_INITRD): $(ROOTFS_BUILDER) $(INSTALLER_ROOTFS_MANIFEST) $(USERLAND_RS_STAMP) $(GRUB_BOOT_IMG) $(GRUB_CORE_IMG) $(ESP_IMAGE)
 	mkdir -p $(@D)
 	$(ROOTFS_BUILDER) $@ $(INSTALLER_ROOTFS_MANIFEST)
 
-$(INSTALLER_GRUB_CFG):
+$(INSTALLER_GRUB_CFG): Makefile
 	mkdir -p $(@D)
 	printf '%s\n' \
 	  'set timeout=0' \
@@ -413,7 +414,7 @@ $(INSTALLER_GRUB_CFG):
 	  'menuentry "Install ristux" {' \
 	  '    multiboot2 /boot/ristux.elf ristux.mode=install' \
 	  '    module2 /boot/initrd.bin initrd' \
-	  '    boot' \
+	  '    module2 /boot/root.img rootimage' \
 	  '}' > $@
 
 check-multiboot: $(ISO_KERNEL)
@@ -423,23 +424,24 @@ iso: check-multiboot $(ISO_INITRD) $(DISK_IMAGE)
 	mkdir -p build
 	$(GRUB_MKRESCUE) -o $(ISO_IMAGE) $(ISO_DIR)
 
-installer-iso: check-multiboot $(INSTALLER_INITRD) $(INSTALLER_GRUB_CFG)
+installer-iso: check-multiboot $(INSTALLER_INITRD) $(INSTALLER_GRUB_CFG) $(DISK_IMAGE)
 	rm -rf $(INSTALLER_ISO_DIR)
 	mkdir -p $(INSTALLER_ISO_DIR)/boot/grub
 	cp $(ISO_KERNEL) $(INSTALLER_ISO_DIR)/boot/ristux.elf
 	cp $(INSTALLER_INITRD) $(INSTALLER_ISO_DIR)/boot/initrd.bin
+	cp $(DISK_IMAGE) $(INSTALLER_ISO_DIR)/boot/root.img
 	cp $(INSTALLER_GRUB_CFG) $(INSTALLER_ISO_DIR)/boot/grub/grub.cfg
 	$(GRUB_MKRESCUE) -o $(INSTALLER_ISO_IMAGE) $(INSTALLER_ISO_DIR)
 
-usb-image: check-multiboot $(INSTALLED_BOOT_INITRD) $(DISK_IMAGE)
-	GRUB_MKIMAGE="$(GRUB_MKIMAGE)" GRUB_EFI_DIR="$(GRUB_EFI_DIR)" scripts/build_usb_image.sh $(USB_IMAGE) $(ISO_KERNEL) $(INSTALLED_BOOT_INITRD) $(DISK_IMAGE)
+usb-image: check-multiboot $(INSTALLED_BOOT_INITRD) $(INSTALLER_INITRD) $(DISK_IMAGE)
+	GRUB_MKIMAGE="$(GRUB_MKIMAGE)" GRUB_EFI_DIR="$(GRUB_EFI_DIR)" scripts/build_usb_image.sh $(USB_IMAGE) $(ISO_KERNEL) $(INSTALLED_BOOT_INITRD) $(INSTALLER_INITRD) $(DISK_IMAGE)
 
 vm-blank:
 	mkdir -p build
 	dd if=/dev/zero of=$(VM_BLANK_IMAGE) bs=1m count=0 seek=$$(($(VM_DISK_SIZE) / 1048576))
 
-$(VM_IMAGE): $(VM_DISK_BUILDER) $(GRUB_BOOT_IMG) $(GRUB_CORE_IMG) $(DISK_IMAGE)
-	$(VM_DISK_BUILDER) $@ $(VM_DISK_SIZE) $(GRUB_BOOT_IMG) $(GRUB_CORE_IMG) $(DISK_IMAGE)
+$(VM_IMAGE): $(VM_DISK_BUILDER) $(GRUB_BOOT_IMG) $(GRUB_CORE_IMG) $(ESP_IMAGE) $(DISK_IMAGE)
+	$(VM_DISK_BUILDER) $@ $(VM_DISK_SIZE) $(GRUB_BOOT_IMG) $(GRUB_CORE_IMG) $(ESP_IMAGE) $(DISK_IMAGE)
 
 vm-image: $(VM_IMAGE)
 

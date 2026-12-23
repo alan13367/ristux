@@ -8,11 +8,11 @@ use std::{
 mod manifest_vars;
 mod package_archive;
 
-const BLOCK_SIZE: usize = 1024;
+const BLOCK_SIZE: usize = 4096;
 const DISK_SIZE: usize = 768 * 1024 * 1024;
 const BLOCKS_COUNT: u32 = (DISK_SIZE / BLOCK_SIZE) as u32;
-const BLOCKS_PER_GROUP: u32 = 8192;
-const INODES_PER_GROUP: u32 = 512;
+const BLOCKS_PER_GROUP: u32 = 32768;
+const INODES_PER_GROUP: u32 = 2048;
 const INODE_SIZE: usize = 128;
 const GROUP_COUNT: u32 = BLOCKS_COUNT / BLOCKS_PER_GROUP;
 const INODES_COUNT: u32 = GROUP_COUNT * INODES_PER_GROUP;
@@ -22,18 +22,35 @@ const FIRST_NORMAL_INODE: u32 = 11;
 const POINTERS_PER_BLOCK: usize = BLOCK_SIZE / 4;
 const POINTERS_PER_DOUBLE: usize = POINTERS_PER_BLOCK * POINTERS_PER_BLOCK;
 
+/// Free blocks after each copy of the group table. The table can grow into them
+/// when the installer extends the filesystem to a larger partition: each block
+/// describes 16 GiB.
+const GROUP_TABLE_ROOM: u32 = 255;
+
 fn group_descriptor_blocks() -> u32 {
     ((GROUP_COUNT as usize * 32).div_ceil(BLOCK_SIZE)) as u32
 }
 
+/// Whether a group starts with a copy of the superblock and the group table, by
+/// the rule of the `sparse_super` feature: groups 0, 1, and powers of 3, 5 and 7.
+fn has_superblock(group: u32) -> bool {
+    let is_power = |base: u32| {
+        let mut power = base;
+        while power < group {
+            power *= base;
+        }
+        power == group
+    };
+    group <= 1 || is_power(3) || is_power(5) || is_power(7)
+}
+
+/// Block bitmap, inode bitmap and start of the inode table.
 fn group_metadata_blocks(group: u32) -> (u32, u32, u32) {
-    if group == 0 {
-        let block_bitmap = 2 + group_descriptor_blocks();
-        (block_bitmap, block_bitmap + 1, block_bitmap + 2)
-    } else {
-        let first = group * BLOCKS_PER_GROUP;
-        (first, first + 1, first + 2)
+    let mut first = group * BLOCKS_PER_GROUP;
+    if has_superblock(group) {
+        first += 1 + group_descriptor_blocks() + GROUP_TABLE_ROOM;
     }
+    (first, first + 1, first + 2)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -125,29 +142,24 @@ impl Builder {
     }
 
     fn reserve_metadata(&mut self) {
-        self.mark_block(0);
-        let desc_blocks = group_descriptor_blocks();
         for group in 0..GROUP_COUNT {
-            if group == 0 {
-                self.mark_block(1);
-                for block in 2..2 + desc_blocks {
-                    self.mark_block(block);
-                }
-                let (block_bitmap, inode_bitmap, inode_table) = group_metadata_blocks(group);
-                self.mark_block(block_bitmap);
-                self.mark_block(inode_bitmap);
-                for block in inode_table..inode_table + INODE_TABLE_BLOCKS {
-                    self.mark_block(block);
-                }
-            } else {
-                let (block_bitmap, inode_bitmap, inode_table) = group_metadata_blocks(group);
-                self.mark_block(block_bitmap);
-                self.mark_block(inode_bitmap);
-                for block in inode_table..inode_table + INODE_TABLE_BLOCKS {
+            let (block_bitmap, _, inode_table) = group_metadata_blocks(group);
+            for block in block_bitmap..inode_table + INODE_TABLE_BLOCKS {
+                self.mark_block(block);
+            }
+            if has_superblock(group) {
+                let first = group * BLOCKS_PER_GROUP;
+                for block in first..=first + group_descriptor_blocks() {
                     self.mark_block(block);
                 }
             }
         }
+    }
+
+    /// Data stays out of the room for the group table, which remains free.
+    fn is_group_table_room(block: usize) -> bool {
+        let group = block as u32 / BLOCKS_PER_GROUP;
+        has_superblock(group) && (block as u32) < group_metadata_blocks(group).0
     }
 
     fn mark_block(&mut self, block: u32) {
@@ -405,7 +417,9 @@ impl Builder {
     }
 
     fn alloc_block(&mut self) -> u32 {
-        while self.next_free_block < self.block_used.len() && self.block_used[self.next_free_block]
+        while self.next_free_block < self.block_used.len()
+            && (self.block_used[self.next_free_block]
+                || Self::is_group_table_room(self.next_free_block))
         {
             self.next_free_block += 1;
         }
@@ -429,14 +443,14 @@ impl Builder {
     }
 
     fn write_metadata(&mut self) {
-        self.write_superblock();
+        self.write_superblocks();
         self.write_group_descriptors();
         self.write_bitmaps();
         self.write_inodes();
     }
 
-    fn write_superblock(&mut self) {
-        let mut sb = [0u8; BLOCK_SIZE];
+    fn write_superblocks(&mut self) {
+        let mut sb = [0u8; 1024];
         let free_blocks = self.block_used.iter().filter(|used| !**used).count() as u32;
         let free_inodes = self.inode_used.iter().filter(|used| !**used).count() as u32;
 
@@ -445,9 +459,9 @@ impl Builder {
         put_u32(&mut sb, 8, 0);
         put_u32(&mut sb, 12, free_blocks);
         put_u32(&mut sb, 16, free_inodes);
-        put_u32(&mut sb, 20, 1);
-        put_u32(&mut sb, 24, 0);
-        put_u32(&mut sb, 28, 0);
+        put_u32(&mut sb, 20, 0);
+        put_u32(&mut sb, 24, BLOCK_SIZE.ilog2() - 10);
+        put_u32(&mut sb, 28, BLOCK_SIZE.ilog2() - 10);
         put_u32(&mut sb, 32, BLOCKS_PER_GROUP);
         put_u32(&mut sb, 36, BLOCKS_PER_GROUP);
         put_u32(&mut sb, 40, INODES_PER_GROUP);
@@ -460,9 +474,15 @@ impl Builder {
         put_u32(&mut sb, 84, FIRST_NORMAL_INODE);
         put_u16(&mut sb, 88, INODE_SIZE as u16);
         put_u32(&mut sb, 96, 0x2);
-        put_u32(&mut sb, 100, 0);
-        put_u32(&mut sb, 104, 0);
-        self.write_block(1, &sb);
+        put_u32(&mut sb, 100, 0x1);
+        for group in (0..GROUP_COUNT).filter(|group| has_superblock(*group)) {
+            // The number of the group that holds the copy.
+            put_u16(&mut sb, 90, group as u16);
+            let start = group as usize * BLOCKS_PER_GROUP as usize * BLOCK_SIZE;
+            // Block 0 starts with room for a boot sector.
+            let start = if group == 0 { 1024 } else { start };
+            self.image[start..start + sb.len()].copy_from_slice(&sb);
+        }
     }
 
     fn write_group_descriptors(&mut self) {
@@ -500,10 +520,8 @@ impl Builder {
             put_u16(&mut gdt, desc + 14, free_inodes);
             put_u16(&mut gdt, desc + 16, used_dirs);
         }
-        for (index, chunk) in gdt.chunks(BLOCK_SIZE).enumerate() {
-            let mut block = [0u8; BLOCK_SIZE];
-            block[..chunk.len()].copy_from_slice(chunk);
-            self.write_block(2 + index as u32, &block);
+        for group in (0..GROUP_COUNT).filter(|group| has_superblock(*group)) {
+            self.write_block_prefix(group * BLOCKS_PER_GROUP + 1, &gdt);
         }
     }
 
@@ -520,7 +538,9 @@ impl Builder {
             }
             self.write_block(block_bitmap, &blocks);
 
-            let mut inodes = [0u8; BLOCK_SIZE];
+            // Bits beyond the last inode are set, as if in use.
+            let mut inodes = [0xffu8; BLOCK_SIZE];
+            inodes[..INODES_PER_GROUP as usize / 8].fill(0);
             let inode_start = (group * INODES_PER_GROUP) as usize;
             for index in 0..INODES_PER_GROUP as usize {
                 if self.inode_used[inode_start + index] {
@@ -546,7 +566,8 @@ impl Builder {
                 EntryKind::File => 1,
                 EntryKind::Directory => 2 + self.immediate_subdir_count(path) as u16,
             };
-            let sectors = ((entry.data_blocks.len() + metadata_block_count(entry)) * 2) as u32;
+            let sectors = ((entry.data_blocks.len() + metadata_block_count(entry))
+                * (BLOCK_SIZE / 512)) as u32;
             let mode = type_bits | entry.mode;
             let uid = entry.uid;
             let gid = entry.gid;
@@ -668,7 +689,14 @@ fn main() {
                     post_install,
                 });
             }
-            ["package-archive", name, version, source, prefix, options @ ..] => {
+            [
+                "package-archive",
+                name,
+                version,
+                source,
+                prefix,
+                options @ ..,
+            ] => {
                 let (dependencies, post_install) = parse_package_options(options);
                 let source = manifest_dir.join(source);
                 for file in package_archive::extract_package_archive(&source, prefix) {

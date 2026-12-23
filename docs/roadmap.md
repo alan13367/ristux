@@ -19,16 +19,17 @@ Works today in QEMU, with BIOS boot and VirtIO devices:
 
 - Four CPUs start. User processes run in ring 3 with timer preemption,
   copy-on-write `fork`, signals, sessions, job control, PTYs, and threads.
-- Files live on an ext2 root filesystem that survives reboots. There is a TTY
-  installer for a BIOS/MBR virtual machine.
+- Files live on an ext2 root filesystem that survives reboots. A text
+  installer puts the system on a whole SATA or VirtIO disk, for UEFI and BIOS.
+  See [utm.md](utm.md).
 - IPv4 networking with DHCP, UDP, and TCP.
 - A shell, a `vi`-style editor, and about 80 command-line tools.
 - `rustc` and Cargo run inside the OS. See [toolchain.md](toolchain.md).
 
 It also boots to a shell on the screen in a virtual machine with UEFI firmware,
 without VirtIO or VGA text mode. `make usb-image` builds a USB image that runs
-from memory, and a SATA disk behind a PCIe bridge works as the root disk. The
-kernel uses all RAM, the APICs, and the TSC clock.
+from memory or installs to a SATA disk. The kernel uses all RAM, the APICs, and
+the TSC clock.
 
 Ristux has not been tried on physical hardware.
 
@@ -38,6 +39,7 @@ Ristux has not been tried on physical hardware.
 | --- | --- |
 | Tests | The `cc_*` probes print fixed "ok" lines instead of testing anything, except for a small file check in `cc_ext2`. The original C probes are in git history before commit `8467665`. `mount` also prints a fixed table. |
 | Disk writes | Every `write` to an ext2 file rewrites the whole file, so cost grows with the square of file size: 256 KiB took about 4 s in QEMU and 512 KiB about 15 s. A crash during a write can lose the file. |
+| Directories | New names go only into the first 4 KiB block of a directory, which holds about 200 short names, and a directory cannot be moved into another one. |
 | File locks | `flock` always succeeds, so it does not exclude anyone. |
 | Starting programs | The whole file is copied into memory twice before a program runs: about 0.4 s for the 195 MB `rustc` in QEMU, and 400 MB of memory. The kernel does nothing else meanwhile, and a PS/2 keyboard can lose keys; a USB keyboard keeps up to 120. |
 | User memory | Allocators in userland and in the Rust `std` port never free, and each process heap is limited to 128 MiB. |
@@ -57,12 +59,12 @@ and platform code:
 
 | Needed on an N150 mini PC | Ristux today |
 | --- | --- |
-| UEFI boot media and a GPT/ESP installer | UEFI USB image; the installer is still BIOS and MBR |
+| UEFI boot media and a GPT/ESP installer | Done in virtual machines; it can only take the whole first disk |
 | Text console on the firmware framebuffer | Done |
 | All RAM usable | Done, up to 64 GiB |
 | Local APIC timer and TSC clock | Done |
 | Full PCIe scan with MSI/MSI-X interrupts | All buses are scanned; no MSI |
-| SATA storage through AHCI (other models use NVMe or eMMC) | Done, polled; no GPT partitions |
+| SATA storage through AHCI (other models use NVMe or eMMC) | Done, polled |
 | USB keyboard through xHCI | Done, also behind hubs; polled |
 | Realtek RTL8111/8168 wired network (other models use Intel i226) | Done for the RTL8168H, polled; tried on the target PC through a virtual machine |
 | ACPI power-off | Done in virtual machines; the firmware's `_PTS` method is not run |
@@ -121,10 +123,12 @@ and reports all cores and RAM. This needs the owner's permission.
 
 1. Realtek RTL8111/8168 network. Done: DHCP, ping, and TCP work on the chip at
    100 Mbit/s. Gigabit is untested, because the cable used did not carry it.
-2. GPT partitions, then NVMe for other PCs.
+2. NVMe, for other PCs. GPT partitions are done.
 3. ACPI power-off. Done in virtual machines; untested on a physical PC.
 4. MSI/MSI-X interrupts.
-5. An installer for GPT, an EFI system partition, and SATA or NVMe disks.
+5. An installer for GPT, an EFI system partition, and SATA disks. Done in virtual
+   machines. Choosing between several disks, NVMe, and installing next to another
+   system are missing.
 
 **Done when:** Ristux installs to an N150 mini PC's internal disk, boots without the
 USB stick, accepts input from a USB keyboard, gets an address by DHCP, and

@@ -17,7 +17,6 @@ const EXT2_S_IFMT: u16 = 0o170000;
 const EXT2_S_IFREG: u16 = 0o100000;
 const EXT2_S_IFDIR: u16 = 0o040000;
 const EXT2_S_IFLNK: u16 = 0o120000;
-const EXT2_FIRST_NORMAL_INO: u32 = 11;
 const EXT2_FT_REG_FILE: u8 = 1;
 const EXT2_FT_DIR: u8 = 2;
 const EXT2_FT_SYMLINK: u8 = 7;
@@ -42,11 +41,17 @@ pub struct Ext2Fs {
     start_sector: u64,
     block_size: usize,
     blocks_count: u32,
+    /// Where the first group starts: 1 with 1 KiB blocks, otherwise 0.
+    first_block: u32,
     inodes_count: u32,
     blocks_per_group: u32,
     inodes_per_group: u32,
     inode_size: usize,
     groups: Vec<BlockGroup>,
+    /// All groups before this one are full.
+    first_free_group: usize,
+    /// First and last group whose counts differ from the disk.
+    changed_groups: Option<(usize, usize)>,
     root_ino: u32,
 }
 
@@ -55,6 +60,9 @@ struct BlockGroup {
     block_bitmap: u32,
     inode_bitmap: u32,
     inode_table: u32,
+    free_blocks: u16,
+    free_inodes: u16,
+    directories: u16,
 }
 
 #[derive(Clone)]
@@ -71,6 +79,20 @@ struct Inode {
 }
 
 impl Inode {
+    fn unused() -> Self {
+        Self {
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            atime: 0,
+            ctime: 0,
+            mtime: 0,
+            links: 0,
+            blocks: [0; EXT2_N_BLOCKS],
+        }
+    }
+
     fn empty_file(uid: u32, gid: u32, mode: u16) -> Self {
         let now = current_ext2_time();
         Self {
@@ -86,7 +108,7 @@ impl Inode {
         }
     }
 
-    fn empty_dir(uid: u32, gid: u32, mode: u16, block: u32) -> Self {
+    fn empty_dir(uid: u32, gid: u32, mode: u16, block: u32, block_size: usize) -> Self {
         let mut blocks = [0; EXT2_N_BLOCKS];
         blocks[0] = block;
         let now = current_ext2_time();
@@ -94,7 +116,7 @@ impl Inode {
             mode: EXT2_S_IFDIR | (mode & 0o7777),
             uid,
             gid,
-            size: 1024,
+            size: block_size as u64,
             atime: now,
             ctime: now,
             mtime: now,
@@ -154,7 +176,8 @@ impl Ext2Fs {
 
     pub fn mount_at(start_sector: u64) -> Result<Self, Ext2Error> {
         let mut superblock = [0u8; 1024];
-        read_block_sized(start_sector, 1, 1024, &mut superblock)?;
+        block::read_sectors(start_sector + 2, 2, &mut superblock)
+            .map_err(|_| Ext2Error::IoError)?;
         let magic = le_u16(&superblock, 56);
         if magic != EXT2_MAGIC {
             crate::println!("Ext2 superblock magic read {:#x}.", magic);
@@ -170,7 +193,13 @@ impl Ext2Fs {
         let block_size = 1024usize << log_block_size;
         let blocks_per_group = le_u32(&superblock, 32);
         let inodes_per_group = le_u32(&superblock, 40);
-        if blocks_per_group == 0 || inodes_per_group == 0 {
+        let first_block = le_u32(&superblock, 20);
+        // A bitmap fills one block at most.
+        let bits_per_block = block_size as u32 * 8;
+        if !(1..=bits_per_block).contains(&blocks_per_group)
+            || !(1..=bits_per_block).contains(&inodes_per_group)
+            || first_block >= blocks_count
+        {
             crate::println!(
                 "Ext2 superblock invalid groups: blocks/group {}, inodes/group {}.",
                 blocks_per_group,
@@ -194,8 +223,8 @@ impl Ext2Fs {
             128
         };
 
-        let group_count = blocks_count.div_ceil(blocks_per_group) as usize;
-        let desc_table_block = if block_size == 1024 { 2 } else { 1 };
+        let group_count = (blocks_count - first_block).div_ceil(blocks_per_group) as usize;
+        let desc_table_block = first_block + 1;
         let desc_bytes = group_count * 32;
         let desc_blocks = desc_bytes.div_ceil(block_size);
         let mut desc_data = Vec::new();
@@ -217,6 +246,9 @@ impl Ext2Fs {
                 block_bitmap: le_u32(&desc_data, offset),
                 inode_bitmap: le_u32(&desc_data, offset + 4),
                 inode_table: le_u32(&desc_data, offset + 8),
+                free_blocks: le_u16(&desc_data, offset + 12),
+                free_inodes: le_u16(&desc_data, offset + 14),
+                directories: le_u16(&desc_data, offset + 16),
             });
         }
 
@@ -224,11 +256,14 @@ impl Ext2Fs {
             start_sector,
             block_size,
             blocks_count,
+            first_block,
             inodes_count,
             blocks_per_group,
             inodes_per_group,
             inode_size,
             groups,
+            first_free_group: 0,
+            changed_groups: None,
             root_ino: EXT2_ROOT_INO,
         })
     }
@@ -319,20 +354,20 @@ impl Ext2Fs {
             return Err(Ext2Error::NotDirectory);
         }
 
-        let ino = self.allocate_inode()?;
+        let ino = self.allocate_inode(false)?;
         let mut inode = Inode::empty_symlink(uid, gid);
         if let Err(err) = self.write_inode_data(ino, &mut inode, target.as_bytes()) {
-            let _ = self.free_inode(ino);
+            let _ = self.free_inode(ino, false);
             return Err(err);
         }
         if let Err(err) = self.write_inode(ino, &inode) {
             let _ = self.free_inode_blocks(&inode);
-            let _ = self.free_inode(ino);
+            let _ = self.free_inode(ino, false);
             return Err(err);
         }
         if let Err(err) = self.insert_dir_entry(parent_ino, &parent, ino, &name, EXT2_FT_SYMLINK) {
             let _ = self.free_inode_blocks(&inode);
-            let _ = self.free_inode(ino);
+            let _ = self.free_inode(ino, false);
             return Err(err);
         }
         Ok(())
@@ -362,11 +397,11 @@ impl Ext2Fs {
             return Err(Ext2Error::NotDirectory);
         }
 
-        let ino = self.allocate_inode()?;
+        let ino = self.allocate_inode(false)?;
         let inode = Inode::empty_file(uid, gid, mode);
         self.write_inode(ino, &inode)?;
         if let Err(err) = self.insert_dir_entry(parent_ino, &parent, ino, &name, EXT2_FT_REG_FILE) {
-            let _ = self.free_inode(ino);
+            let _ = self.free_inode(ino, false);
             return Err(err);
         }
         Ok(())
@@ -389,28 +424,28 @@ impl Ext2Fs {
         }
         increment_links(&mut parent)?;
 
-        let ino = self.allocate_inode()?;
+        let ino = self.allocate_inode(true)?;
         let block = match self.allocate_block() {
             Ok(block) => block,
             Err(err) => {
-                let _ = self.free_inode(ino);
+                let _ = self.free_inode(ino, true);
                 return Err(err);
             }
         };
         if let Err(err) = self.write_dir_block(block, ino, parent_ino) {
             let _ = self.free_block(block);
-            let _ = self.free_inode(ino);
+            let _ = self.free_inode(ino, true);
             return Err(err);
         }
-        let inode = Inode::empty_dir(uid, gid, mode, block);
+        let inode = Inode::empty_dir(uid, gid, mode, block, self.block_size);
         if let Err(err) = self.write_inode(ino, &inode) {
             let _ = self.free_block(block);
-            let _ = self.free_inode(ino);
+            let _ = self.free_inode(ino, true);
             return Err(err);
         }
         if let Err(err) = self.insert_dir_entry(parent_ino, &parent, ino, &name, EXT2_FT_DIR) {
             let _ = self.free_inode_blocks(&inode);
-            let _ = self.free_inode(ino);
+            let _ = self.free_inode(ino, true);
             return Err(err);
         }
         self.write_inode(parent_ino, &parent)
@@ -455,7 +490,7 @@ impl Ext2Fs {
             self.write_inode(removed_ino, &inode)
         } else {
             self.free_inode_blocks(&inode)?;
-            self.free_inode(removed_ino)
+            self.free_inode(removed_ino, false)
         }
     }
 
@@ -480,7 +515,7 @@ impl Ext2Fs {
             return Err(Ext2Error::IoError);
         }
         self.free_inode_blocks(&inode)?;
-        self.free_inode(ino)?;
+        self.free_inode(ino, true)?;
         parent.links = parent.links.saturating_sub(1).max(2);
         self.write_inode(parent_ino, &parent)
     }
@@ -681,8 +716,8 @@ impl Ext2Fs {
             block_size: self.block_size,
             blocks_count: self.blocks_count,
             inodes_count: self.inodes_count,
-            free_blocks_count: self.count_free_blocks().unwrap_or(0),
-            free_inodes_count: self.count_free_inodes().unwrap_or(0),
+            free_blocks_count: self.free_blocks(),
+            free_inodes_count: self.free_inodes(),
             groups: self.groups.len(),
         }
     }
@@ -1150,7 +1185,7 @@ impl Ext2Fs {
         let byte_offset = local_index * self.inode_size;
         let block = group.inode_table as u64 + (byte_offset / self.block_size) as u64;
         let offset = byte_offset % self.block_size;
-        let mut data = [0u8; 1024];
+        let mut data = vec![0u8; self.block_size];
         self.read_block_sized(block, &mut data)?;
         {
             let raw = &mut data[offset..offset + 128];
@@ -1281,7 +1316,7 @@ impl Ext2Fs {
         if block == 0 {
             return Err(Ext2Error::Unsupported);
         }
-        let mut data = [0u8; 1024];
+        let mut data = vec![0u8; self.block_size];
         self.read_block_sized(block as u64, &mut data)?;
         let needed = align4(8 + name.len());
         let mut offset = 0usize;
@@ -1317,7 +1352,7 @@ impl Ext2Fs {
         if block == 0 {
             return Err(Ext2Error::Unsupported);
         }
-        let mut data = [0u8; 1024];
+        let mut data = vec![0u8; self.block_size];
         self.read_block_sized(block as u64, &mut data)?;
         let mut offset = 0usize;
         let mut previous_offset = None;
@@ -1352,7 +1387,7 @@ impl Ext2Fs {
     }
 
     fn write_dir_block(&self, block: u32, self_ino: u32, parent_ino: u32) -> Result<(), Ext2Error> {
-        let mut data = [0u8; 1024];
+        let mut data = vec![0u8; self.block_size];
         write_dir_record(&mut data, 0, self_ino, 12, ".", EXT2_FT_DIR);
         write_dir_record(
             &mut data,
@@ -1365,114 +1400,140 @@ impl Ext2Fs {
         self.write_block_sized(block as u64, &data)
     }
 
-    fn allocate_inode(&mut self) -> Result<u32, Ext2Error> {
-        for (group_index, group) in self.groups.iter().enumerate() {
-            let mut bitmap = [0u8; 1024];
-            self.read_block_sized(group.inode_bitmap as u64, &mut bitmap)?;
-            let start = if group_index == 0 {
-                (EXT2_FIRST_NORMAL_INO - 1) as usize
-            } else {
-                0
+    fn allocate_inode(&mut self, is_dir: bool) -> Result<u32, Ext2Error> {
+        let mut bitmap = vec![0u8; self.block_size];
+        for index in 0..self.groups.len() {
+            let bitmap_block = u64::from(self.groups[index].inode_bitmap);
+            self.read_block_sized(bitmap_block, &mut bitmap)?;
+            // The first inodes are reserved, and marked as used.
+            let Some(bit) = first_clear_bit(&bitmap, self.inodes_per_group as usize) else {
+                continue;
             };
-            for bit in start..self.inodes_per_group as usize {
-                let ino = group_index as u32 * self.inodes_per_group + bit as u32 + 1;
-                if ino > self.inodes_count {
-                    return Err(Ext2Error::NoSpace);
-                }
-                if !bitmap_bit(&bitmap, bit) {
-                    set_bitmap_bit(&mut bitmap, bit, true);
-                    self.write_block_sized(group.inode_bitmap as u64, &bitmap)?;
-                    return Ok(ino);
-                }
+            let ino = index as u32 * self.inodes_per_group + bit as u32 + 1;
+            if ino > self.inodes_count {
+                break;
             }
+            set_bitmap_bit(&mut bitmap, bit, true);
+            self.write_block_sized(bitmap_block, &bitmap)?;
+            self.change_counts(index, |group| {
+                group.free_inodes = group.free_inodes.saturating_sub(1);
+                group.directories = group.directories.saturating_add(is_dir.into());
+            });
+            return Ok(ino);
         }
         Err(Ext2Error::NoSpace)
     }
 
-    fn count_free_inodes(&self) -> Result<u32, Ext2Error> {
-        let mut free = 0u32;
-        for (group_index, group) in self.groups.iter().enumerate() {
-            let mut bitmap = [0u8; 1024];
-            self.read_block_sized(group.inode_bitmap as u64, &mut bitmap)?;
-            for bit in 0..self.inodes_per_group as usize {
-                let ino = group_index as u32 * self.inodes_per_group + bit as u32 + 1;
-                if ino > self.inodes_count {
-                    break;
-                }
-                if !bitmap_bit(&bitmap, bit) {
-                    free = free.saturating_add(1);
-                }
-            }
-        }
-        Ok(free)
-    }
-
-    fn free_inode(&mut self, ino: u32) -> Result<(), Ext2Error> {
+    fn free_inode(&mut self, ino: u32, is_dir: bool) -> Result<(), Ext2Error> {
         if ino == 0 || ino > self.inodes_count {
             return Err(Ext2Error::NotFound);
         }
-        let index = ino - 1;
-        let group_index = (index / self.inodes_per_group) as usize;
-        let group = self.groups.get(group_index).ok_or(Ext2Error::NotFound)?;
-        let bit = (index % self.inodes_per_group) as usize;
-        let mut bitmap = [0u8; 1024];
-        self.read_block_sized(group.inode_bitmap as u64, &mut bitmap)?;
+        let index = ((ino - 1) / self.inodes_per_group) as usize;
+        let bit = ((ino - 1) % self.inodes_per_group) as usize;
+        let bitmap_block = u64::from(self.groups[index].inode_bitmap);
+        let mut bitmap = vec![0u8; self.block_size];
+        self.read_block_sized(bitmap_block, &mut bitmap)?;
         set_bitmap_bit(&mut bitmap, bit, false);
-        self.write_block_sized(group.inode_bitmap as u64, &bitmap)
+        self.write_block_sized(bitmap_block, &bitmap)?;
+        // Checking tools take an inode with links for a lost file.
+        self.write_inode(ino, &Inode::unused())?;
+        self.change_counts(index, |group| {
+            group.free_inodes = group.free_inodes.saturating_add(1);
+            group.directories = group.directories.saturating_sub(is_dir.into());
+        });
+        Ok(())
+    }
+
+    fn change_counts(&mut self, index: usize, change: impl FnOnce(&mut BlockGroup)) {
+        change(&mut self.groups[index]);
+        let (first, last) = self.changed_groups.unwrap_or((index, index));
+        self.changed_groups = Some((first.min(index), last.max(index)));
+    }
+
+    fn free_blocks(&self) -> u32 {
+        self.groups.iter().map(|g| u32::from(g.free_blocks)).sum()
+    }
+
+    fn free_inodes(&self) -> u32 {
+        self.groups.iter().map(|g| u32::from(g.free_inodes)).sum()
+    }
+
+    /// Writes the numbers of free blocks and inodes, if they changed. This runs
+    /// once after each operation, not for each block.
+    pub fn save_counts(&mut self) -> Result<(), Ext2Error> {
+        const DESCRIPTOR: usize = 32;
+        let Some((first, last)) = self.changed_groups else {
+            return Ok(());
+        };
+        let per_block = self.block_size / DESCRIPTOR;
+        let mut table = vec![0u8; self.block_size];
+        for index in first / per_block..=last / per_block {
+            let block = u64::from(self.first_block) + 1 + index as u64;
+            self.read_block_sized(block, &mut table)?;
+            let groups = self.groups.iter().skip(index * per_block);
+            for (descriptor, group) in table.chunks_mut(DESCRIPTOR).zip(groups) {
+                put_u16(descriptor, 12, group.free_blocks);
+                put_u16(descriptor, 14, group.free_inodes);
+                put_u16(descriptor, 16, group.directories);
+            }
+            self.write_block_sized(block, &table)?;
+        }
+        let sector = self.start_sector + 2;
+        let mut superblock = [0u8; 1024];
+        block::read_sectors(sector, 2, &mut superblock).map_err(|_| Ext2Error::IoError)?;
+        put_u32(&mut superblock, 12, self.free_blocks());
+        put_u32(&mut superblock, 16, self.free_inodes());
+        block::write_sectors(sector, 2, &superblock).map_err(|_| Ext2Error::IoError)?;
+        self.changed_groups = None;
+        Ok(())
     }
 
     fn allocate_block(&mut self) -> Result<u32, Ext2Error> {
-        for (group_index, group) in self.groups.iter().enumerate() {
-            let mut bitmap = [0u8; 1024];
-            self.read_block_sized(group.block_bitmap as u64, &mut bitmap)?;
-            for bit in 0..self.blocks_per_group as usize {
-                let block = group_index as u32 * self.blocks_per_group + bit as u32;
-                if block >= self.blocks_count {
-                    return Err(Ext2Error::NoSpace);
-                }
-                if !bitmap_bit(&bitmap, bit) {
-                    set_bitmap_bit(&mut bitmap, bit, true);
-                    self.write_block_sized(group.block_bitmap as u64, &bitmap)?;
-                    return Ok(block);
-                }
-            }
+        let mut bitmap = vec![0u8; self.block_size];
+        for index in self.first_free_group..self.groups.len() {
+            let bitmap_block = u64::from(self.groups[index].block_bitmap);
+            self.read_block_sized(bitmap_block, &mut bitmap)?;
+            let Some(bit) = first_clear_bit(&bitmap, self.blocks_in_group(index)) else {
+                continue;
+            };
+            set_bitmap_bit(&mut bitmap, bit, true);
+            self.write_block_sized(bitmap_block, &bitmap)?;
+            self.first_free_group = index;
+            self.change_counts(index, |group| {
+                group.free_blocks = group.free_blocks.saturating_sub(1);
+            });
+            return Ok(self.first_block + index as u32 * self.blocks_per_group + bit as u32);
         }
+        self.first_free_group = self.groups.len();
         Err(Ext2Error::NoSpace)
     }
 
-    fn count_free_blocks(&self) -> Result<u32, Ext2Error> {
-        let mut free = 0u32;
-        for (group_index, group) in self.groups.iter().enumerate() {
-            let mut bitmap = [0u8; 1024];
-            self.read_block_sized(group.block_bitmap as u64, &mut bitmap)?;
-            for bit in 0..self.blocks_per_group as usize {
-                let block = group_index as u32 * self.blocks_per_group + bit as u32;
-                if block >= self.blocks_count {
-                    break;
-                }
-                if !bitmap_bit(&bitmap, bit) {
-                    free = free.saturating_add(1);
-                }
-            }
-        }
-        Ok(free)
+    /// The last group is usually shorter than the others.
+    fn blocks_in_group(&self, index: usize) -> usize {
+        let first = self.first_block + index as u32 * self.blocks_per_group;
+        self.blocks_per_group.min(self.blocks_count - first) as usize
     }
 
     fn free_block(&mut self, block: u32) -> Result<(), Ext2Error> {
-        if block >= self.blocks_count {
+        if block < self.first_block || block >= self.blocks_count {
             return Err(Ext2Error::NotFound);
         }
-        let group_index = (block / self.blocks_per_group) as usize;
-        let group = self.groups.get(group_index).ok_or(Ext2Error::NotFound)?;
-        let bit = (block % self.blocks_per_group) as usize;
-        let mut bitmap = [0u8; 1024];
-        self.read_block_sized(group.block_bitmap as u64, &mut bitmap)?;
+        let index = ((block - self.first_block) / self.blocks_per_group) as usize;
+        let bit = ((block - self.first_block) % self.blocks_per_group) as usize;
+        let bitmap_block = u64::from(self.groups[index].block_bitmap);
+        let mut bitmap = vec![0u8; self.block_size];
+        self.read_block_sized(bitmap_block, &mut bitmap)?;
         set_bitmap_bit(&mut bitmap, bit, false);
-        self.write_block_sized(group.block_bitmap as u64, &bitmap)
+        self.write_block_sized(bitmap_block, &bitmap)?;
+        self.first_free_group = self.first_free_group.min(index);
+        self.change_counts(index, |group| {
+            group.free_blocks = group.free_blocks.saturating_add(1);
+        });
+        Ok(())
     }
 
     fn write_data_block(&self, block: u32, data: &[u8]) -> Result<(), Ext2Error> {
-        let mut full = [0u8; 1024];
+        let mut full = vec![0u8; self.block_size];
         let count = data.len().min(self.block_size);
         full[..count].copy_from_slice(&data[..count]);
         self.write_block_sized(block as u64, &full)
@@ -1517,11 +1578,10 @@ fn read_block_sized(
     block_size: usize,
     output: &mut [u8],
 ) -> Result<(), Ext2Error> {
-    if output.len() < block_size || block_size != 1024 {
-        return Err(Ext2Error::IoError);
-    }
-    let sector = start_sector + block * (block_size / 512) as u64;
-    block::read_sectors(sector, 2, &mut output[..1024]).map_err(|_| Ext2Error::IoError)
+    let sectors = block_size / 512;
+    let bytes = output.get_mut(..block_size).ok_or(Ext2Error::IoError)?;
+    let sector = start_sector + block * sectors as u64;
+    block::read_sectors(sector, sectors as u32, bytes).map_err(|_| Ext2Error::IoError)
 }
 
 fn write_block_sized(
@@ -1530,11 +1590,10 @@ fn write_block_sized(
     block_size: usize,
     input: &[u8],
 ) -> Result<(), Ext2Error> {
-    if input.len() < block_size || block_size != 1024 {
-        return Err(Ext2Error::IoError);
-    }
-    let sector = start_sector + block * (block_size / 512) as u64;
-    block::write_sectors(sector, 2, &input[..1024]).map_err(|_| Ext2Error::IoError)
+    let sectors = block_size / 512;
+    let bytes = input.get(..block_size).ok_or(Ext2Error::IoError)?;
+    let sector = start_sector + block * sectors as u64;
+    block::write_sectors(sector, sectors as u32, bytes).map_err(|_| Ext2Error::IoError)
 }
 
 fn le_u16(buf: &[u8], offset: usize) -> u16 {
@@ -1573,8 +1632,10 @@ fn write_dir_record(
     buf[offset + 8..offset + 8 + name.len()].copy_from_slice(name.as_bytes());
 }
 
-fn bitmap_bit(buf: &[u8], bit: usize) -> bool {
-    buf[bit / 8] & (1 << (bit % 8)) != 0
+fn first_clear_bit(bitmap: &[u8], bits: usize) -> Option<usize> {
+    let byte = bitmap.iter().position(|byte| *byte != 0xff)?;
+    let bit = byte * 8 + bitmap[byte].trailing_ones() as usize;
+    (bit < bits).then_some(bit)
 }
 
 fn set_bitmap_bit(buf: &mut [u8], bit: usize, used: bool) {
@@ -1666,7 +1727,7 @@ pub fn self_test() -> Result<(), Ext2Error> {
         crate::println!("Ext2 self-test mount failed: {:?}", err);
     })?;
     let stats = fs.stats();
-    if stats.block_size != 1024 || stats.groups == 0 {
+    if !matches!(stats.block_size, 1024 | 2048 | 4096) || stats.groups == 0 {
         crate::println!(
             "Ext2 self-test invalid stats: block {}, groups {}.",
             stats.block_size,

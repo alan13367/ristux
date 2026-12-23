@@ -15,7 +15,7 @@ order of work.
 | [docs/roadmap.md](docs/roadmap.md) | Current state, hardware target, and plan |
 | [docs/abi.md](docs/abi.md) | System calls and the interface for user programs |
 | [docs/toolchain.md](docs/toolchain.md) | The Rust compiler inside Ristux and how to update it |
-| [docs/utm.md](docs/utm.md) | Installing in a UTM virtual machine |
+| [docs/utm.md](docs/utm.md) | Running and installing Ristux, for example in UTM |
 
 ## Requirements
 

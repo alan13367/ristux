@@ -5,9 +5,14 @@ extern crate alloc;
 extern crate ristux_userland;
 
 use core::ptr;
-use ristux_userland::sys;
+use ristux_userland::{accounts, sys};
 
 fn main(_args: &[&[u8]]) -> i32 {
+    // The effective user is always root here, because the file has the setuid bit.
+    if sys::getuid() != 0 && !accounts::authenticate(b"root") {
+        let _ = sys::write(2, b"su: authentication failed\n");
+        return 1;
+    }
     let groups = [0u32];
     let _ = sys::setgroups(&groups);
     if sys::setgid(0) < 0 || sys::setuid(0) < 0 {

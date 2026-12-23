@@ -23,8 +23,8 @@ known problems are in `docs/roadmap.md`.
 | Build manifest-driven initrd | `make rootfs` |
 | Full ISO (`build/ristux.iso`) | `make iso` |
 | Build ext2 disk image | `make disk` |
-| Build installer ISO | `make installer-iso` |
-| Build UEFI USB image that runs from memory | `make usb-image` (needs GRUB's `x86_64-efi` modules) |
+| Build installer ISO for BIOS | `make installer-iso` (needs GRUB's `x86_64-efi` modules) |
+| Build UEFI USB image that runs from memory or installs | `make usb-image` (needs GRUB's `x86_64-efi` modules) |
 | Build installed VM raw/qcow2 image | `make vm-image` / `make vm-qcow2` |
 | Verify Multiboot2 | `make check-multiboot` |
 | Run in QEMU (with display) | `make run` |
@@ -44,8 +44,8 @@ known problems are in `docs/roadmap.md`.
 - **Userspace ABI:** Linux-like x86_64 `syscall` ABI documented in `docs/abi.md`; statically linked ELF64 ET_EXEC is the supported baseline.
 - **Userland:** Rust programs in `userland/src/bin/`; built by the Makefile for `x86_64-unknown-none`.
 - **In-OS toolchain:** the rootfs ships `rustc` and Cargo built from the official source at the release in `toolchain/rust-version`, plus the Rust linker `ristux-ld` and Rust `ssh` and `git-upload-pack`. `/bin/rustdoc` is a stub. HTTPS and crates.io access do not work yet. See `docs/toolchain.md`.
-- **Rootfs:** `tools/build_rootfs.rs` consumes `rootfs/manifest.txt` to produce `iso/boot/initrd.bin`; package metadata is also manifest-driven. The installer initrd is intentionally minimal and embeds the installed root image at `/install/root.img`; installed systems boot with a tiny `/boot/initrd.bin` and mount `/dev/vda1` as `/`.
-- **Persistent storage:** ext2 image tooling lives in `tools/build_ext2_disk.rs`; VM disk/install image tooling lives in `tools/build_vm_disk.rs`.
+- **Rootfs:** `tools/build_rootfs.rs` consumes `rootfs/manifest.txt` to produce `iso/boot/initrd.bin`; package metadata is also manifest-driven. The installer has its own small initrd, and gets the root image as the boot module `rootimage`. Installed systems boot with a tiny `/boot/initrd.bin` and mount the partition named by `root=PARTUUID=`.
+- **Persistent storage:** ext2 image tooling lives in `tools/build_ext2_disk.rs`. `userland/src/disk_install/` lays out an installed disk (GPT, GRUB for BIOS and UEFI, ext2 grown to the partition); the installer and `tools/build_vm_disk.rs` share it. Check images with `e2fsck -fn`.
 - **No `cargo test`:** verification is done via the QEMU smoke test and the kernel’s built-in self-test harness.
 
 ## Testing & Verification
@@ -60,7 +60,7 @@ known problems are in `docs/roadmap.md`.
 - Rust userland is built by Cargo using the custom user target. Do not add C userland, libc/CRT, TinyCC, Newlib, or Dropbear artifacts back to the default rootfs.
 - `make iso` depends on `check-multiboot`, the initrd, and the disk image. If userland/rootfs sources change, `make iso` will rebuild them.
 - Ristux boots in QEMU with BIOS and VirtIO, and with UEFI from memory or a SATA (AHCI) disk. Physical hardware is the target but is untested; see `docs/roadmap.md` for the missing drivers.
-- A disk image passed as the boot module `rootdisk` is always used instead of the computer's disks. Keep it that way: a live system must not write to them.
+- A disk image passed as the boot module `rootdisk` is always used instead of the computer's disks. Keep it that way: a live system must not write to them. The installer writes nothing until the user types the name of the disk; keep that too.
 - The `cc_*` userland probes print fixed output (except a small file check in `cc_ext2`). Do not treat them as evidence that a feature works.
 - Keep `docs/roadmap.md`, `docs/toolchain.md`, and `docs/abi.md` in step with the code. Add a syscall to the table in `docs/abi.md` when you implement it.
 - QEMU defaults: `-m 2048M -smp 4 -no-reboot` to leave room for the shipped Rust toolchain artifacts. `make run` also passes `-no-shutdown`.

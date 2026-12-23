@@ -2,7 +2,9 @@
 
 extern crate alloc;
 
+pub mod accounts;
 pub mod alloc_impl;
+pub mod disk_install;
 pub mod installer_support;
 pub mod io;
 pub mod prelude;

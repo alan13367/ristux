@@ -78,6 +78,7 @@ pub struct Disk {
     port: usize,
     memory: Box<PortMemory>,
     sectors: u64,
+    identity: [u8; SECTOR],
 }
 
 static DISK: SpinLock<Option<Disk>> = SpinLock::new(None);
@@ -97,6 +98,10 @@ pub fn is_present() -> bool {
 
 pub fn sector_count() -> u64 {
     DISK.lock().as_ref().map_or(0, |disk| disk.sectors)
+}
+
+pub fn identity() -> Option<[u8; SECTOR]> {
+    DISK.lock().as_ref().map(|disk| disk.identity)
 }
 
 pub fn read_sectors(sector: u64, count: u32, output: &mut [u8]) -> Result<(), BlockError> {
@@ -172,6 +177,7 @@ impl Disk {
             port,
             memory: unsafe { Box::<PortMemory>::new_zeroed().assume_init() },
             sectors: 0,
+            identity: [0; SECTOR],
         };
         if !disk.stop() {
             crate::println!("AHCI port {}: does not stop.", number);
@@ -224,6 +230,7 @@ impl Disk {
             .filter(|c| c.is_ascii_graphic() || *c == ' ')
             .collect();
         self.sectors = sectors;
+        self.identity.copy_from_slice(&self.memory.data[..SECTOR]);
         (sectors != 0).then(|| String::from(model.trim()))
     }
 

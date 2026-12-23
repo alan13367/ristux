@@ -1,4 +1,4 @@
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 
 use crate::sys;
 
@@ -8,31 +8,16 @@ pub const O_RDWR: i32 = 2;
 pub const O_CREAT: i32 = 0o100;
 pub const O_TRUNC: i32 = 0o1000;
 pub const SEEK_SET: usize = 0;
-pub const SECTOR_SIZE: u64 = 512;
-pub const ROOT_START_SECTOR: u32 = 2048;
-pub const LINUX_PARTITION_TYPE: u8 = 0x83;
+pub const SEEK_END: usize = 2;
 pub const BLKRRPART: usize = 0x125f;
 pub const BLKGETSIZE64: usize = 0x8008_1272;
+const HDIO_GET_IDENTITY: usize = 0x030d;
 
 const TCGETS: usize = 0x5401;
 const TCSETS: usize = 0x5402;
 const TERMIOS_SIZE: usize = 60;
 const TERMIOS_LFLAG: usize = 12;
 const ECHO: u32 = 0x0008;
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Partition {
-    pub bootable: bool,
-    pub part_type: u8,
-    pub start: u32,
-    pub sectors: u32,
-}
-
-impl Partition {
-    pub fn is_empty(self) -> bool {
-        self.part_type == 0 || self.start == 0 || self.sectors == 0
-    }
-}
 
 pub struct EchoGuard {
     original: [u8; TERMIOS_SIZE],
@@ -106,15 +91,6 @@ pub fn print_dec(mut value: u64) {
     print(&buf[index..]);
 }
 
-pub fn print_hex2(value: u8) {
-    let digits = b"0123456789abcdef";
-    let bytes = [
-        digits[(value >> 4) as usize],
-        digits[(value & 0xf) as usize],
-    ];
-    print(&bytes);
-}
-
 pub fn cstr(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len() + 1);
     out.extend_from_slice(bytes);
@@ -177,34 +153,6 @@ pub fn prompt_password(prompt: &[u8]) -> Vec<u8> {
     }
 }
 
-pub fn parse_u32(bytes: &[u8]) -> Option<u32> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut value = 0u32;
-    for &byte in bytes {
-        if !byte.is_ascii_digit() {
-            return None;
-        }
-        value = value.checked_mul(10)?.checked_add((byte - b'0') as u32)?;
-    }
-    Some(value)
-}
-
-pub fn parse_u64(bytes: &[u8]) -> Option<u64> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut value = 0u64;
-    for &byte in bytes {
-        if !byte.is_ascii_digit() {
-            return None;
-        }
-        value = value.checked_mul(10)?.checked_add((byte - b'0') as u64)?;
-    }
-    Some(value)
-}
-
 pub fn read_file(path: &[u8]) -> Option<Vec<u8>> {
     let path = cstr(path);
     let fd = sys::open(path.as_ptr(), O_RDONLY, 0);
@@ -254,153 +202,84 @@ pub fn chown(path: &[u8], uid: u32, gid: u32) -> bool {
     sys::chown(path.as_ptr(), uid, gid) >= 0
 }
 
-pub fn open_disk() -> Option<i32> {
-    let path = cstr(b"/dev/vda");
-    let fd = sys::open(path.as_ptr(), O_RDWR, 0);
-    if fd < 0 { None } else { Some(fd as i32) }
+/// Names of disks that the kernel can use as the system disk. A disk image in
+/// memory is not one of them.
+const DISKS: [&[u8]; 2] = [b"/dev/vda", b"/dev/sda"];
+
+/// Opens the computer's disk, and returns its path as well.
+pub fn open_disk(flags: i32) -> Option<(&'static [u8], i32)> {
+    DISKS
+        .into_iter()
+        .find_map(|path| Some((path, open(path, flags)?)))
+}
+
+pub fn open(path: &[u8], flags: i32) -> Option<i32> {
+    let fd = sys::open(cstr(path).as_ptr(), flags, 0);
+    (fd >= 0).then_some(fd as i32)
+}
+
+/// Prints the disk and its partitions, with their sizes.
+pub fn print_disk(path: &[u8], fd: i32) {
+    print(path);
+    print(b": ");
+    print_dec(block_size_bytes(fd).unwrap_or(0) >> 20);
+    print(b" MiB");
+    if let Some(model) = disk_model(fd) {
+        print(b", ");
+        print(&model);
+    }
+    print(b"\n");
+    for number in 1..=128 {
+        let partition = partition_path(path, number);
+        let Some(fd) = open(&partition, O_RDONLY) else {
+            continue;
+        };
+        print(b"  ");
+        print(&partition);
+        print(b": ");
+        print_dec(block_size_bytes(fd).unwrap_or(0) >> 20);
+        print(b" MiB\n");
+        let _ = sys::close(fd);
+    }
+}
+
+pub fn partition_path(disk: &[u8], number: u32) -> Vec<u8> {
+    let mut path = Vec::from(disk);
+    if number >= 100 {
+        path.push(b'0' + (number / 100) as u8);
+    }
+    if number >= 10 {
+        path.push(b'0' + (number / 10 % 10) as u8);
+    }
+    path.push(b'0' + (number % 10) as u8);
+    path
+}
+
+/// The name that a SATA disk gives itself.
+fn disk_model(fd: i32) -> Option<Vec<u8>> {
+    let mut identity = [0u8; 512];
+    if sys::ioctl(fd, HDIO_GET_IDENTITY, identity.as_mut_ptr() as usize) < 0 {
+        return None;
+    }
+    // Each pair of letters is swapped.
+    let model: Vec<u8> = identity[54..94]
+        .chunks(2)
+        .flat_map(|pair| [pair[1], pair[0]])
+        .collect();
+    let model = model.trim_ascii();
+    model
+        .iter()
+        .all(|letter| letter.is_ascii_graphic() || *letter == b' ')
+        .then(|| Vec::from(model))
 }
 
 pub fn block_size_bytes(fd: i32) -> Option<u64> {
     let mut size = 0u64;
-    if sys::ioctl(fd, BLKGETSIZE64, &mut size as *mut u64 as usize) < 0 {
-        None
-    } else {
-        Some(size)
-    }
+    (sys::ioctl(fd, BLKGETSIZE64, &raw mut size as usize) >= 0).then_some(size)
 }
 
 pub fn refresh_partitions(fd: i32) -> bool {
     sys::ioctl(fd, BLKRRPART, 0) >= 0
-}
-
-pub fn read_mbr(fd: i32) -> Option<[u8; 512]> {
-    let mut mbr = [0u8; 512];
-    if sys::lseek(fd, 0, SEEK_SET) < 0 {
-        return None;
-    }
-    let mut offset = 0usize;
-    while offset < mbr.len() {
-        let n = sys::read(fd, &mut mbr[offset..]);
-        if n <= 0 {
-            return None;
-        }
-        offset += n as usize;
-    }
-    Some(mbr)
-}
-
-pub fn read_partitions(fd: i32) -> Option<[Partition; 4]> {
-    let mbr = read_mbr(fd)?;
-    let mut parts = [Partition::default(); 4];
-    if mbr[510] != 0x55 || mbr[511] != 0xaa {
-        return Some(parts);
-    }
-    for (index, part) in parts.iter_mut().enumerate() {
-        let offset = 446 + index * 16;
-        part.bootable = mbr[offset] == 0x80;
-        part.part_type = mbr[offset + 4];
-        part.start = u32::from_le_bytes([
-            mbr[offset + 8],
-            mbr[offset + 9],
-            mbr[offset + 10],
-            mbr[offset + 11],
-        ]);
-        part.sectors = u32::from_le_bytes([
-            mbr[offset + 12],
-            mbr[offset + 13],
-            mbr[offset + 14],
-            mbr[offset + 15],
-        ]);
-    }
-    Some(parts)
-}
-
-pub fn write_partitions_with_grub(fd: i32, parts: &[Partition; 4]) -> bool {
-    let Some(boot_img) = read_file(b"/install/grub-boot.img") else {
-        eprint(b"installer: missing /install/grub-boot.img\n");
-        return false;
-    };
-    let Some(core_img) = read_file(b"/install/grub-core.img") else {
-        eprint(b"installer: missing /install/grub-core.img\n");
-        return false;
-    };
-    if core_img.len() as u64 > (ROOT_START_SECTOR as u64 - 1) * SECTOR_SIZE {
-        eprint(b"installer: GRUB core image does not fit before the first partition\n");
-        return false;
-    }
-
-    let mut mbr = [0u8; 512];
-    let boot_len = boot_img.len().min(440);
-    mbr[..boot_len].copy_from_slice(&boot_img[..boot_len]);
-    for (index, part) in parts.iter().enumerate() {
-        write_partition_entry(&mut mbr[446 + index * 16..462 + index * 16], *part);
-    }
-    mbr[510] = 0x55;
-    mbr[511] = 0xaa;
-
-    if sys::lseek(fd, 0, SEEK_SET) < 0 || !write_all(fd, &mbr) {
-        return false;
-    }
-    if sys::lseek(fd, SECTOR_SIZE as usize, SEEK_SET) < 0 || !write_all(fd, &core_img) {
-        return false;
-    }
-    refresh_partitions(fd)
-}
-
-pub fn auto_partition(fd: i32, disk_bytes: u64) -> bool {
-    if disk_bytes < 96 * 1024 * 1024 || disk_bytes / SECTOR_SIZE > u32::MAX as u64 {
-        eprint(b"installer: disk must be between 96 MiB and 2 TiB for MBR v1\n");
-        return false;
-    }
-    let sectors = (disk_bytes / SECTOR_SIZE) as u32;
-    let mut parts = [Partition::default(); 4];
-    parts[0] = Partition {
-        bootable: true,
-        part_type: LINUX_PARTITION_TYPE,
-        start: ROOT_START_SECTOR,
-        sectors: sectors.saturating_sub(ROOT_START_SECTOR),
-    };
-    write_partitions_with_grub(fd, &parts)
-}
-
-pub fn copy_root_image_to_partition(device: &[u8]) -> bool {
-    let source = cstr(b"/install/root.img");
-    let input = sys::open(source.as_ptr(), O_RDONLY, 0);
-    if input < 0 {
-        eprint(b"installer: missing /install/root.img\n");
-        return false;
-    }
-    let path = cstr(device);
-    let output = sys::open(path.as_ptr(), O_RDWR, 0);
-    if output < 0 {
-        let _ = sys::close(input as i32);
-        eprint(b"installer: cannot open target root partition\n");
-        return false;
-    }
-    if sys::lseek(output as i32, 0, SEEK_SET) < 0 {
-        let _ = sys::close(input as i32);
-        let _ = sys::close(output as i32);
-        return false;
-    }
-    let mut ok = true;
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = sys::read(input as i32, &mut buf);
-        if n < 0 {
-            ok = false;
-            break;
-        }
-        if n == 0 {
-            break;
-        }
-        if !write_all(output as i32, &buf[..n as usize]) {
-            ok = false;
-            break;
-        }
-    }
-    let _ = sys::close(input as i32);
-    let _ = sys::close(output as i32);
-    ok
 }
 
 pub fn mount_root(device: &[u8]) -> bool {
@@ -461,10 +340,6 @@ pub fn path_with_name(prefix: &[u8], name: &[u8]) -> Vec<u8> {
     out
 }
 
-pub fn bytes_to_string(bytes: &[u8]) -> String {
-    String::from_utf8(bytes.to_vec()).unwrap_or_else(|_| String::from(""))
-}
-
 fn read_u32(buf: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([
         buf[offset],
@@ -474,24 +349,7 @@ fn read_u32(buf: &[u8], offset: usize) -> u32 {
     ])
 }
 
-fn write_partition_entry(entry: &mut [u8], part: Partition) {
-    entry.fill(0);
-    if part.is_empty() {
-        return;
-    }
-    entry[0] = if part.bootable { 0x80 } else { 0x00 };
-    entry[1] = 0x01;
-    entry[2] = 0x01;
-    entry[3] = 0x00;
-    entry[4] = part.part_type;
-    entry[5] = 0xfe;
-    entry[6] = 0xff;
-    entry[7] = 0xff;
-    entry[8..12].copy_from_slice(&part.start.to_le_bytes());
-    entry[12..16].copy_from_slice(&part.sectors.to_le_bytes());
-}
-
-fn fill_random(buf: &mut [u8]) -> bool {
+pub fn fill_random(buf: &mut [u8]) -> bool {
     let path = cstr(b"/dev/urandom");
     let fd = sys::open(path.as_ptr(), O_RDONLY, 0);
     if fd < 0 {
@@ -510,7 +368,7 @@ fn fill_random(buf: &mut [u8]) -> bool {
     true
 }
 
-fn password_hash(salt: &[u8], password: &[u8]) -> u64 {
+pub fn password_hash(salt: &[u8], password: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for &byte in salt {
         hash ^= byte as u64;

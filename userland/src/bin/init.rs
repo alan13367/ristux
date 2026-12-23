@@ -71,6 +71,11 @@ fn main(_args: &[&[u8]]) -> i32 {
         rescue_shell_loop();
     }
 
+    if let Some(name) = inst::read_file(b"/etc/hostname") {
+        let name = name.trim_ascii();
+        let _ = sys::sethostname(name.as_ptr(), name.len());
+    }
+
     let _ = sys::write(1, b"init: spawning /bin/login\n");
 
     loop {

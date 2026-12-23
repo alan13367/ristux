@@ -91,9 +91,13 @@ fn run() {
         sched.non_bootstrap_dispatches == 0,
         "userspace scheduler dispatched on an application processor",
     );
+    ensure(
+        storage::partitions::self_test(),
+        "partition table self-test failed",
+    );
     if storage::block::name().is_none() {
         crate::println!("No system disk: skipping disk self-tests.");
-    } else if crate::boot_config::contains("ristux.mode=install")
+    } else if crate::boot_config::is_installer()
         || !crate::fs::vfs::root_is_whole_disk()
     {
         crate::println!("Partitioned disk mode: skipping whole-disk ext2 self-tests.");

@@ -1,5 +1,6 @@
 //! The system disk: one interface for whichever block device was found.
 
+use alloc::vec;
 use core::ptr;
 
 use super::cache::Cache;
@@ -14,6 +15,8 @@ use crate::{
 };
 
 const SECTOR: usize = 512;
+/// Bytes written to the disk at a time by `write_bytes`.
+const MAX_TRANSFER: usize = 64 * 1024;
 
 static DISK: SpinLock<Disk> = SpinLock::new(Disk::None);
 /// Held for a whole transfer, so that it always matches the disk.
@@ -83,6 +86,15 @@ pub fn name() -> Option<&'static str> {
         Disk::VirtIo => Some("vda"),
         Disk::Sata => Some("sda"),
         Disk::Memory(_) => Some("ram0"),
+    }
+}
+
+/// What the disk says about itself, in the format of the ATA command IDENTIFY
+/// DEVICE.
+pub fn identity() -> Option<[u8; SECTOR]> {
+    match *DISK.lock() {
+        Disk::Sata => ahci::identity(),
+        Disk::None | Disk::VirtIo | Disk::Memory(_) => None,
     }
 }
 
@@ -173,51 +185,56 @@ fn write_cached(
     result
 }
 
+/// Reads up to the end of the disk, and returns the number of bytes.
 pub fn read_bytes(offset: u64, output: &mut [u8]) -> Result<usize, BlockError> {
-    if output.is_empty() {
-        return Ok(0);
-    }
-    let disk_bytes = sector_count().saturating_mul(512);
-    if offset >= disk_bytes {
-        return Ok(0);
-    }
-    let count = output.len().min((disk_bytes - offset) as usize);
-    let mut done = 0usize;
+    let count = bytes_until_end(offset, output.len());
+    let mut done = 0;
     while done < count {
-        let absolute = offset + done as u64;
-        let sector = absolute / 512;
-        let sector_offset = (absolute % 512) as usize;
-        let chunk = (512 - sector_offset).min(count - done);
-        let mut bounce = [0u8; 512];
-        read_sectors(sector, 1, &mut bounce)?;
-        output[done..done + chunk].copy_from_slice(&bounce[sector_offset..sector_offset + chunk]);
-        done += chunk;
+        let (sector, skip) = split(offset + done as u64);
+        let rest = &mut output[done..count];
+        if skip == 0 && rest.len() >= SECTOR {
+            let sectors = rest.len() / SECTOR;
+            read_sectors(sector, sectors as u32, rest)?;
+            done += sectors * SECTOR;
+        } else {
+            let mut bounce = [0; SECTOR];
+            read_sectors(sector, 1, &mut bounce)?;
+            let part = rest.len().min(SECTOR - skip);
+            rest[..part].copy_from_slice(&bounce[skip..skip + part]);
+            done += part;
+        }
     }
-    Ok(done)
+    Ok(count)
 }
 
+/// Writes up to the end of the disk, and returns the number of bytes.
 pub fn write_bytes(offset: u64, input: &[u8]) -> Result<usize, BlockError> {
-    if input.is_empty() {
-        return Ok(0);
-    }
-    let disk_bytes = sector_count().saturating_mul(512);
-    if offset >= disk_bytes {
-        return Ok(0);
-    }
-    let count = input.len().min((disk_bytes - offset) as usize);
-    let mut done = 0usize;
+    let count = bytes_until_end(offset, input.len());
+    // `input` may be user memory, which a disk controller cannot find.
+    let mut bounce = vec![0; count.next_multiple_of(SECTOR).min(MAX_TRANSFER)];
+    let mut done = 0;
     while done < count {
-        let absolute = offset + done as u64;
-        let sector = absolute / 512;
-        let sector_offset = (absolute % 512) as usize;
-        let chunk = (512 - sector_offset).min(count - done);
-        let mut bounce = [0u8; 512];
-        if sector_offset != 0 || chunk != 512 {
+        let (sector, skip) = split(offset + done as u64);
+        let rest = &input[done..count];
+        let part = if skip == 0 && rest.len() >= SECTOR {
+            (rest.len() / SECTOR * SECTOR).min(bounce.len())
+        } else {
             read_sectors(sector, 1, &mut bounce)?;
-        }
-        bounce[sector_offset..sector_offset + chunk].copy_from_slice(&input[done..done + chunk]);
-        write_sectors(sector, 1, &bounce)?;
-        done += chunk;
+            rest.len().min(SECTOR - skip)
+        };
+        bounce[skip..skip + part].copy_from_slice(&rest[..part]);
+        write_sectors(sector, (skip + part).div_ceil(SECTOR) as u32, &bounce)?;
+        done += part;
     }
-    Ok(done)
+    Ok(count)
+}
+
+fn bytes_until_end(offset: u64, wanted: usize) -> usize {
+    let left = (sector_count() * SECTOR as u64).saturating_sub(offset);
+    usize::try_from(left).map_or(wanted, |left| left.min(wanted))
+}
+
+/// Splits a byte offset into a sector and the position in it.
+fn split(offset: u64) -> (u64, usize) {
+    (offset / SECTOR as u64, (offset % SECTOR as u64) as usize)
 }

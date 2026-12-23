@@ -694,7 +694,7 @@ impl Vfs {
             let start_sector = self
                 .block_device_for_name(device)
                 .map(|device| device.start_sector)
-                .unwrap_or(0);
+                .ok_or(VfsError::NotFound)?;
             let fs = ext2::Ext2Fs::mount_at(start_sector).map_err(|_| VfsError::NotFound)?;
             self.mounts.push(MountPoint {
                 mountpoint: String::from(mountpoint),
@@ -718,39 +718,18 @@ impl Vfs {
                 sector_count: sectors,
             }),
         );
-        for index in 1..=4 {
-            self.remove_node_path(&format!("/dev/{disk}{index}"));
-        }
-        let mut mbr = [0u8; 512];
-        if sectors == 0 || crate::storage::block::read_sectors(0, 1, &mut mbr).is_err() {
-            return;
-        }
-        if mbr[510] != 0x55 || mbr[511] != 0xaa {
-            return;
-        }
-        for index in 0..4 {
-            let offset = 446 + index * 16;
-            let part_type = mbr[offset + 4];
-            let start = u32::from_le_bytes([
-                mbr[offset + 8],
-                mbr[offset + 9],
-                mbr[offset + 10],
-                mbr[offset + 11],
-            ]) as u64;
-            let count = u32::from_le_bytes([
-                mbr[offset + 12],
-                mbr[offset + 13],
-                mbr[offset + 14],
-                mbr[offset + 15],
-            ]) as u64;
-            if part_type == 0 || start == 0 || count == 0 {
-                continue;
-            }
-            self.upsert_device(
-                &format!("/dev/{disk}{}", index + 1),
+        let prefix = format!("/dev/{disk}");
+        self.nodes.retain(|node| {
+            node.path
+                .strip_prefix(&prefix)
+                .is_none_or(|number| number.parse::<u32>().is_err())
+        });
+        for partition in crate::storage::partitions::read() {
+            self.add_device(
+                &format!("{prefix}{}", partition.number),
                 DeviceKind::Block(BlockDevice {
-                    start_sector: start,
-                    sector_count: count,
+                    start_sector: partition.start,
+                    sector_count: partition.sectors,
                 }),
             );
         }
@@ -763,12 +742,6 @@ impl Vfs {
             return;
         }
         self.add_device(path, kind);
-    }
-
-    fn remove_node_path(&mut self, path: &str) {
-        if let Some(index) = self.nodes.iter().position(|node| node.path == path) {
-            self.nodes.remove(index);
-        }
     }
 
     fn block_device_for_name(&self, name: &str) -> Option<BlockDevice> {
@@ -2818,15 +2791,28 @@ pub fn init(initrd: &Initrd) {
     *VFS.lock() = Some(vfs);
 }
 
+/// Adds a file whose contents stay where the boot loader put them.
+pub fn add_boot_file(path: &str, data: &'static [u8]) {
+    with_vfs(|vfs| vfs.add_static_file(path, data));
+}
+
 pub fn mount(device: &str, mountpoint: &str, fstype: &str) -> Result<(), VfsError> {
     with_vfs(|vfs| vfs.mount(device, mountpoint, fstype))
 }
 
 /// The root device: `root=` on the kernel command line, or the whole system disk.
+/// `root=PARTUUID=` names a partition whatever the kind of disk it is on.
 pub fn root_device() -> Option<String> {
-    crate::boot_config::value("root")
-        .map(String::from)
-        .or_else(whole_disk)
+    let Some(root) = crate::boot_config::value("root") else {
+        return whole_disk();
+    };
+    match root.strip_prefix("PARTUUID=") {
+        Some(guid) => {
+            let partition = crate::storage::partitions::find(guid)?;
+            Some(format!("{}{}", whole_disk()?, partition.number))
+        }
+        None => Some(String::from(root)),
+    }
 }
 
 fn whole_disk() -> Option<String> {
@@ -3696,5 +3682,11 @@ pub fn self_test() {
 fn with_vfs<T>(f: impl FnOnce(&mut Vfs) -> T) -> T {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().expect("VFS used before initialization");
-    f(vfs)
+    let result = f(vfs);
+    if let Some(fs) = vfs.root_ext2_mut()
+        && fs.save_counts().is_err()
+    {
+        crate::println!("Ext2: cannot save the numbers of free blocks and files.");
+    }
+    result
 }

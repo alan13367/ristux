@@ -4097,6 +4097,7 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
     const TIOCSWINSZ: u64 = 0x5414;
     const TIOCGPTN: u64 = 0x8004_5430;
     const TIOCSPTLCK: u64 = 0x4004_5431;
+    const HDIO_GET_IDENTITY: u64 = 0x030d;
     const BLKRRPART: u64 = 0x125f;
     const BLKSSZGET: u64 = 0x1268;
     const BLKGETSIZE64: u64 = 0x8008_1272;
@@ -4138,6 +4139,14 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
         }
         BLKRRPART => {
             fs::refresh_block_devices();
+            Ok(0)
+        }
+        HDIO_GET_IDENTITY => {
+            fs::block_device_size(vfs_fd).ok_or(ENOTTY)?;
+            let identity = crate::storage::block::identity().ok_or(ENOTTY)?;
+            process::write_user_buffer(argp, identity.len())
+                .ok_or(EFAULT)?
+                .copy_from_slice(&identity);
             Ok(0)
         }
         BLKSSZGET => {

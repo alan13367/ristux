@@ -1,3 +1,5 @@
+//! Installs Ristux on the computer's disk, and erases what was there.
+
 #![no_std]
 #![no_main]
 
@@ -5,17 +7,19 @@ extern crate alloc;
 extern crate ristux_userland;
 
 use alloc::vec::Vec;
-use ristux_userland::{installer_support as inst, sys};
+use ristux_userland::{
+    disk_install::{self, Source},
+    installer_support as inst, sys,
+};
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Mode {
-    Auto,
-    Manual,
-}
+const USAGE: &[u8] = b"usage: ristux-install [--erase=DISK] [--hostname=NAME] [--user=NAME]
+       [--root-password=TEXT] [--user-password=TEXT]
+Asks for everything that is not given. --erase=sda erases that disk without asking.
+";
 
+#[derive(Default)]
 struct Options<'a> {
-    mode: Option<Mode>,
-    yes: bool,
+    erase: Option<&'a [u8]>,
     hostname: Option<&'a [u8]>,
     username: Option<&'a [u8]>,
     root_password: Option<&'a [u8]>,
@@ -30,88 +34,88 @@ struct Config {
 }
 
 fn main(args: &[&[u8]]) -> i32 {
-    let options = parse_options(args);
-    inst::print(b"ristux installer\n");
-    inst::print(b"Target: BIOS + MBR + ext2 root on /dev/vda1\n\n");
-
-    let Some(disk_fd) = inst::open_disk() else {
-        inst::eprint(b"ristux-install: /dev/vda not found\n");
-        return 1;
+    let Some(options) = parse_options(&args[1..]) else {
+        inst::eprint(USAGE);
+        return 2;
     };
-    let Some(disk_bytes) = inst::block_size_bytes(disk_fd) else {
-        inst::eprint(b"ristux-install: cannot determine /dev/vda size\n");
-        let _ = sys::close(disk_fd);
-        return 1;
-    };
-    inst::print(b"Disk /dev/vda: ");
-    inst::print_dec(disk_bytes / 1024 / 1024);
-    inst::print(b" MiB\n");
-
-    let mode = options.mode.unwrap_or_else(prompt_mode);
-    let config = collect_config(&options);
-    let ok = match mode {
-        Mode::Auto => run_auto(disk_fd, disk_bytes, options.yes, &config),
-        Mode::Manual => run_manual(disk_fd, disk_bytes, &config),
-    };
-    let _ = sys::close(disk_fd);
-    if ok {
-        inst::print(
-            b"\nInstallation complete. Remove the installer ISO and reboot from /dev/vda.\n",
-        );
-        0
-    } else {
-        inst::eprint(b"\nInstallation failed.\n");
-        1
-    }
-}
-
-fn parse_options<'a>(args: &'a [&'a [u8]]) -> Options<'a> {
-    let mut options = Options {
-        mode: None,
-        yes: false,
-        hostname: None,
-        username: None,
-        root_password: None,
-        user_password: None,
-    };
-    for arg in &args[1..] {
-        match *arg {
-            b"--auto" => options.mode = Some(Mode::Auto),
-            b"--manual" => options.mode = Some(Mode::Manual),
-            b"--yes" | b"-y" => options.yes = true,
-            _ => {
-                if let Some(value) = option_value(arg, b"--hostname=") {
-                    options.hostname = Some(value);
-                } else if let Some(value) = option_value(arg, b"--user=") {
-                    options.username = Some(value);
-                } else if let Some(value) = option_value(arg, b"--root-password=") {
-                    options.root_password = Some(value);
-                } else if let Some(value) = option_value(arg, b"--user-password=") {
-                    options.user_password = Some(value);
-                }
-            }
-        }
-    }
-    options
-}
-
-fn option_value<'a>(arg: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
-    arg.starts_with(prefix).then_some(&arg[prefix.len()..])
-}
-
-fn prompt_mode() -> Mode {
-    loop {
-        inst::print(b"Install mode: [a]uto erase disk, [m]anual partitioning: ");
-        let line = inst::read_line().unwrap_or_default();
-        match line.as_slice() {
-            b"" | b"a" | b"A" | b"auto" => return Mode::Auto,
-            b"m" | b"M" | b"manual" => return Mode::Manual,
-            _ => inst::print(b"Choose auto or manual.\n"),
+    match run(&options) {
+        Ok(()) => 0,
+        Err(message) => {
+            inst::eprint(b"\nristux-install: ");
+            inst::eprint(message.as_bytes());
+            inst::eprint(b"\n");
+            1
         }
     }
 }
 
-fn collect_config(options: &Options<'_>) -> Config {
+fn run(options: &Options) -> Result<(), &'static str> {
+    // A running system would destroy itself.
+    if !boot_parameters().any(|part| part == b"ristux.mode=install") {
+        return Err("start the computer from the installer to install Ristux");
+    }
+    let (path, disk) = inst::open_disk(inst::O_RDWR).ok_or("no SATA or VirtIO disk was found")?;
+    let name = path.strip_prefix(b"/dev/").unwrap_or(path);
+
+    inst::print(b"\nRistux installer\n\nDisk of this computer:\n");
+    inst::print_disk(path, disk);
+    inst::print(
+        b"\nRistux will use the whole disk. Nothing is written before the last question.\n\n",
+    );
+    let config = collect_config(options);
+    confirm_erase(name, options)?;
+
+    write_system(disk)?;
+    if !inst::refresh_partitions(disk) {
+        return Err("the new partitions were not found");
+    }
+    let root = inst::partition_path(path, disk_install::ROOT_PARTITION);
+    if !inst::mount_root(&root) {
+        return Err("the new root filesystem does not work");
+    }
+    if !write_onboarding(&config) || !write_boot_menu() {
+        return Err("the settings could not be saved");
+    }
+    if sys::fsync(disk) < 0 {
+        return Err("the disk did not confirm that it saved everything");
+    }
+    let _ = sys::close(disk);
+
+    inst::print(b"\nInstallation complete. Remove the installer and press Enter to restart.\n");
+    if options.erase.is_none() {
+        let _ = inst::read_line();
+        let _ = sys::reboot(sys::LINUX_REBOOT_CMD_RESTART);
+    }
+    Ok(())
+}
+
+fn parse_options<'a>(args: &[&'a [u8]]) -> Option<Options<'a>> {
+    let mut options = Options::default();
+    for arg in args {
+        let split = arg.iter().position(|byte| *byte == b'=')?;
+        let value = Some(&arg[split + 1..]);
+        match &arg[..split] {
+            b"--erase" => options.erase = value,
+            b"--hostname" => options.hostname = value,
+            b"--user" => options.username = value,
+            b"--root-password" => options.root_password = value,
+            b"--user-password" => options.user_password = value,
+            _ => return None,
+        }
+    }
+    Some(options)
+}
+
+/// The words of the kernel command line.
+fn boot_parameters() -> impl Iterator<Item = Vec<u8>> {
+    let line = inst::read_file(b"/proc/cmdline").unwrap_or_default();
+    line.split(|byte| byte.is_ascii_whitespace())
+        .map(Vec::from)
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+fn collect_config(options: &Options) -> Config {
     let hostname = match options.hostname {
         Some(hostname) if inst::valid_hostname(hostname) => hostname.to_vec(),
         _ => loop {
@@ -148,173 +152,116 @@ fn collect_config(options: &Options<'_>) -> Config {
     }
 }
 
-fn run_auto(disk_fd: i32, disk_bytes: u64, yes: bool, config: &Config) -> bool {
-    if !yes && !confirm_auto_erase() {
-        return false;
+/// Asks for the name of the disk, which nobody types by accident.
+fn confirm_erase(name: &[u8], options: &Options) -> Result<(), &'static str> {
+    const CANCELLED: &str = "cancelled; nothing was changed";
+    if let Some(erase) = options.erase {
+        return if erase == name {
+            Ok(())
+        } else {
+            Err(CANCELLED)
+        };
     }
-    inst::print(b"Writing MBR partition table and GRUB BIOS image...\n");
-    if !inst::auto_partition(disk_fd, disk_bytes) {
-        return false;
-    }
-    install_root(config)
-}
-
-fn confirm_auto_erase() -> bool {
-    loop {
-        inst::print(b"\nAuto mode will erase /dev/vda. Type 'yes' to continue or 'no' to cancel: ");
-        let line = inst::read_line().unwrap_or_default();
-        match line.as_slice() {
-            b"yes" => return true,
-            b"no" | b"n" | b"q" | b"quit" | b"cancel" => {
-                inst::print(b"Cancelled.\n");
-                return false;
-            }
-            b"" => inst::print(b"Nothing erased. Please type 'yes' to continue or 'no' to cancel.\n"),
-            _ => inst::print(b"Please type exactly 'yes' to continue or 'no' to cancel.\n"),
-        }
-    }
-}
-
-fn run_manual(disk_fd: i32, disk_bytes: u64, config: &Config) -> bool {
-    let disk_sectors = (disk_bytes / inst::SECTOR_SIZE).min(u32::MAX as u64) as u32;
-    let mut parts = inst::read_partitions(disk_fd).unwrap_or_default();
-    loop {
-        list_partitions(&parts);
-        inst::print(b"\nCommands: c=create d=delete b=bootable w=write/install q=quit\n");
-        inst::print(b"fdisk> ");
-        let command = inst::read_line().unwrap_or_default();
-        match command.as_slice() {
-            b"c" | b"C" => create_partition(&mut parts, disk_sectors),
-            b"d" | b"D" => delete_partition(&mut parts),
-            b"b" | b"B" => mark_bootable(&mut parts),
-            b"w" | b"W" => {
-                if parts[0].is_empty() {
-                    inst::print(b"/dev/vda1 must be the ext2 root partition in v1.\n");
-                    continue;
-                }
-                parts[0].bootable = true;
-                if !inst::write_partitions_with_grub(disk_fd, &parts) {
-                    return false;
-                }
-                return install_root(config);
-            }
-            b"q" | b"Q" => return false,
-            _ => inst::print(b"Unknown command.\n"),
-        }
-    }
-}
-
-fn list_partitions(parts: &[inst::Partition; 4]) {
-    inst::print(b"\nDevice     Boot Type Start    Sectors  SizeMiB\n");
-    for (index, part) in parts.iter().enumerate() {
-        inst::print(b"/dev/vda");
-        inst::print_dec((index + 1) as u64);
-        inst::print(b" ");
-        inst::print(if part.bootable { b"*" } else { b" " });
-        inst::print(b"    0x");
-        inst::print_hex2(part.part_type);
-        inst::print(b" ");
-        inst::print_dec(part.start as u64);
-        inst::print(b" ");
-        inst::print_dec(part.sectors as u64);
-        inst::print(b" ");
-        inst::print_dec(part.sectors as u64 * inst::SECTOR_SIZE / 1024 / 1024);
-        inst::print(b"\n");
-    }
-}
-
-fn prompt_partition_number() -> Option<usize> {
-    let line = inst::prompt_line(b"Partition number", b"1");
-    let number = inst::parse_u32(&line)?;
-    if (1..=4).contains(&number) {
-        Some(number as usize - 1)
+    inst::print(b"\nThis erases EVERYTHING on ");
+    inst::print(name);
+    inst::print(b", including other systems.\nType ");
+    inst::print(name);
+    inst::print(b" to erase it, or anything else to cancel: ");
+    if inst::read_line().is_some_and(|line| line == name) {
+        Ok(())
     } else {
-        None
+        Err(CANCELLED)
     }
 }
 
-fn create_partition(parts: &mut [inst::Partition; 4], disk_sectors: u32) {
-    let Some(index) = prompt_partition_number() else {
-        inst::print(b"Invalid partition number.\n");
-        return;
-    };
-    let default_start = next_free_start(parts);
-    let default_start_bytes = decimal_bytes(default_start as u64);
-    let start_line = inst::prompt_line(b"Start sector", &default_start_bytes);
-    let Some(start) = inst::parse_u32(&start_line) else {
-        inst::print(b"Invalid start sector.\n");
-        return;
-    };
-    if start < inst::ROOT_START_SECTOR || start >= disk_sectors {
-        inst::print(b"Start sector is outside the installable range.\n");
-        return;
-    }
-    let max_mib = (disk_sectors - start) as u64 * inst::SECTOR_SIZE / 1024 / 1024;
-    let default_size = decimal_bytes(max_mib);
-    let size_line = inst::prompt_line(b"Size MiB", &default_size);
-    let Some(size_mib) = inst::parse_u64(&size_line) else {
-        inst::print(b"Invalid size.\n");
-        return;
-    };
-    let sectors = (size_mib * 1024 * 1024 / inst::SECTOR_SIZE).min(u32::MAX as u64) as u32;
-    if sectors == 0 || start.saturating_add(sectors) > disk_sectors {
-        inst::print(b"Partition does not fit on disk.\n");
-        return;
-    }
-    parts[index] = inst::Partition {
-        bootable: index == 0,
-        part_type: inst::LINUX_PARTITION_TYPE,
-        start,
-        sectors,
-    };
+struct Files {
+    disk: i32,
+    esp: i32,
+    root: i32,
+    percent: u64,
 }
 
-fn delete_partition(parts: &mut [inst::Partition; 4]) {
-    let Some(index) = prompt_partition_number() else {
-        inst::print(b"Invalid partition number.\n");
-        return;
+impl disk_install::Disk for Files {
+    fn write(&mut self, offset: u64, data: &[u8]) -> Result<(), &'static str> {
+        if sys::lseek(self.disk, offset as usize, inst::SEEK_SET) < 0
+            || !inst::write_all(self.disk, data)
+        {
+            return Err("the disk reported an error while writing");
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, from: Source, offset: u64, buffer: &mut [u8]) -> Result<(), &'static str> {
+        const FAILED: &str = "the installer files are incomplete";
+        let fd = match from {
+            Source::Esp => self.esp,
+            Source::Root => self.root,
+        };
+        if sys::lseek(fd, offset as usize, inst::SEEK_SET) < 0 {
+            return Err(FAILED);
+        }
+        let mut done = 0;
+        while done < buffer.len() {
+            let count = sys::read(fd, &mut buffer[done..]);
+            if count <= 0 {
+                return Err(FAILED);
+            }
+            done += count as usize;
+        }
+        Ok(())
+    }
+
+    fn progress(&mut self, done: u64, total: u64) {
+        let percent = done * 100 / total.max(1);
+        if percent != self.percent {
+            self.percent = percent;
+            inst::print(b"\rCopying the system: ");
+            inst::print_dec(percent);
+            inst::print(b"%");
+        }
+    }
+}
+
+fn write_system(disk: i32) -> Result<(), &'static str> {
+    const MISSING: &str = "this installer has no system to install";
+    let mut files = Files {
+        disk,
+        esp: inst::open(b"/install/esp.img", inst::O_RDONLY).ok_or(MISSING)?,
+        root: inst::open(b"/install/root.img", inst::O_RDONLY).ok_or(MISSING)?,
+        percent: u64::MAX,
     };
-    parts[index] = inst::Partition::default();
-}
-
-fn mark_bootable(parts: &mut [inst::Partition; 4]) {
-    let Some(index) = prompt_partition_number() else {
-        inst::print(b"Invalid partition number.\n");
-        return;
+    let esp_bytes = sys::lseek(files.esp, 0, inst::SEEK_END);
+    let images = disk_install::BootImages {
+        bios_boot_sector: &inst::read_file(b"/install/grub-boot.img").ok_or(MISSING)?,
+        bios_core: &inst::read_file(b"/install/grub-core.img").ok_or(MISSING)?,
+        esp_bytes: u64::try_from(esp_bytes).map_err(|_| MISSING)?,
     };
-    for part in parts.iter_mut() {
-        part.bootable = false;
+    let mut random = [0; disk_install::RANDOM_BYTES];
+    if !inst::fill_random(&mut random) {
+        return Err("no random numbers are available");
     }
-    parts[index].bootable = true;
+    let disk_bytes = inst::block_size_bytes(disk).ok_or("the size of the disk is unknown")?;
+    inst::print(b"\n");
+    let result = disk_install::install(&mut files, disk_bytes, &images, &random);
+    inst::print(b"\n");
+    result
 }
 
-fn next_free_start(parts: &[inst::Partition; 4]) -> u32 {
-    parts
-        .iter()
-        .filter(|part| !part.is_empty())
-        .map(|part| part.start.saturating_add(part.sectors))
-        .max()
-        .unwrap_or(inst::ROOT_START_SECTOR)
-        .max(inst::ROOT_START_SECTOR)
-}
-
-fn install_root(config: &Config) -> bool {
-    inst::print(b"Refreshing partition devices...\n");
-    if let Some(fd) = inst::open_disk() {
-        let _ = inst::refresh_partitions(fd);
-        let _ = sys::close(fd);
+/// Keeps the keyboard layout that the passwords were typed with.
+fn write_boot_menu() -> bool {
+    let mut options = Vec::new();
+    for part in boot_parameters() {
+        if part.starts_with(b"kbd=") || part.starts_with(b"keyboard=") {
+            options.push(b' ');
+            options.extend_from_slice(&part);
+        }
     }
-    inst::print(b"Formatting ext2 root from installer image...\n");
-    if !inst::copy_root_image_to_partition(b"/dev/vda1") {
-        return false;
-    }
-    inst::print(b"Mounting installed root...\n");
-    if !inst::mount_root(b"/dev/vda1") {
-        inst::eprint(b"ristux-install: cannot mount /dev/vda1 as ext2\n");
-        return false;
-    }
-    inst::print(b"Writing onboarding files...\n");
-    write_onboarding(config)
+    let mut menu = Vec::new();
+    menu.extend_from_slice(b"set timeout=0\n\nmenuentry \"Ristux\" {\n");
+    menu.extend_from_slice(b"    multiboot2 /boot/ristux.elf root=PARTUUID=$ristux_root");
+    menu.extend_from_slice(&options);
+    menu.extend_from_slice(b"\n    module2 /boot/initrd.bin initrd\n}\n");
+    options.is_empty() || inst::write_file(b"/boot/grub/grub.cfg", &menu, 0o644)
 }
 
 fn write_onboarding(config: &Config) -> bool {
@@ -375,20 +322,6 @@ fn write_onboarding(config: &Config) -> bool {
     }
     let _ = inst::chown(&profile, 1000, 1000);
     true
-}
-
-fn decimal_bytes(mut value: u64) -> Vec<u8> {
-    if value == 0 {
-        return b"0".to_vec();
-    }
-    let mut tmp = [0u8; 20];
-    let mut index = tmp.len();
-    while value > 0 {
-        index -= 1;
-        tmp[index] = b'0' + (value % 10) as u8;
-        value /= 10;
-    }
-    tmp[index..].to_vec()
 }
 
 ristux_userland::program_main!(main);
