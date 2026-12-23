@@ -10,15 +10,7 @@ pub const MMIO_QUEUE_SEL: usize = 0x030;
 pub const MMIO_QUEUE_NUM: usize = 0x034;
 pub const MMIO_QUEUE_READY: usize = 0x044;
 pub const MMIO_QUEUE_NOTIFY: usize = 0x050;
-pub const MMIO_INTERRUPT_STATUS: usize = 0x060;
-pub const MMIO_INTERRUPT_ACK: usize = 0x064;
 pub const MMIO_STATUS: usize = 0x070;
-pub const MMIO_QUEUE_DESC_LOW: usize = 0x080;
-pub const MMIO_QUEUE_DESC_HIGH: usize = 0x084;
-pub const MMIO_QUEUE_DRIVER_LOW: usize = 0x090;
-pub const MMIO_QUEUE_DRIVER_HIGH: usize = 0x094;
-pub const MMIO_QUEUE_DEVICE_LOW: usize = 0x0a0;
-pub const MMIO_QUEUE_DEVICE_HIGH: usize = 0x0a4;
 
 pub const STATUS_ACK: u32 = 1;
 pub const STATUS_DRIVER: u32 = 2;
@@ -62,37 +54,6 @@ pub fn init_device(mmio: *mut u8, queue_count: u32) {
             MMIO_STATUS,
             STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
         );
-    }
-}
-
-pub fn setup_queue(
-    mmio: *mut u8,
-    queue_index: u32,
-    desc: u64,
-    driver: u64,
-    device: u64,
-    size: u32,
-) {
-    unsafe {
-        write32(mmio, MMIO_QUEUE_SEL, queue_index);
-        write32(mmio, MMIO_QUEUE_NUM, size);
-        write32(mmio, MMIO_QUEUE_DESC_LOW, desc as u32);
-        write32(mmio, MMIO_QUEUE_DESC_HIGH, (desc >> 32) as u32);
-        write32(mmio, MMIO_QUEUE_DRIVER_LOW, driver as u32);
-        write32(mmio, MMIO_QUEUE_DRIVER_HIGH, (driver >> 32) as u32);
-        write32(mmio, MMIO_QUEUE_DEVICE_LOW, device as u32);
-        write32(mmio, MMIO_QUEUE_DEVICE_HIGH, (device >> 32) as u32);
-        write32(mmio, MMIO_QUEUE_READY, 1);
-    }
-}
-
-pub fn interrupt_status(mmio: *mut u8) -> u32 {
-    unsafe { read32(mmio, MMIO_INTERRUPT_STATUS) }
-}
-
-pub fn ack_interrupt(mmio: *mut u8, value: u32) {
-    unsafe {
-        write32(mmio, MMIO_INTERRUPT_ACK, value);
     }
 }
 

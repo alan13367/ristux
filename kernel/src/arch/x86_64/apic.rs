@@ -2,7 +2,7 @@
 
 use core::{
     ptr,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
 
 use super::tsc;
@@ -17,7 +17,6 @@ const X2APIC_ENABLE: u64 = 1 << 10;
 const APIC_BASE_MASK: u64 = 0x000f_ffff_ffff_f000;
 
 const ID: usize = 0x20;
-pub const VERSION: usize = 0x30;
 const TASK_PRIORITY: usize = 0x80;
 const END_OF_INTERRUPT: usize = 0xb0;
 const SPURIOUS: usize = 0xf0;
@@ -108,6 +107,46 @@ fn enable() -> usize {
     (value & APIC_BASE_MASK) as usize
 }
 
+const DELIVERY_PENDING: u32 = 1 << 12;
+const LEVEL_ASSERT: u32 = 1 << 14;
+const TRIGGER_LEVEL: u32 = 1 << 15;
+const DELIVERY_INIT: u32 = 0b101 << 8;
+const DELIVERY_STARTUP: u32 = 0b110 << 8;
+
+/// Interrupts another CPU. Interrupts must be off here, because sending takes two steps.
+pub fn send_interrupt(apic_id: u32, vector: u8) {
+    send(apic_id, LEVEL_ASSERT | u32::from(vector));
+}
+
+/// Resets another CPU.
+pub fn send_init(apic_id: u32) {
+    send(apic_id, DELIVERY_INIT | LEVEL_ASSERT | TRIGGER_LEVEL);
+}
+
+/// Lets a CPU that was reset run the code in this page of memory.
+pub fn send_startup(apic_id: u32, page: u8) {
+    send(apic_id, DELIVERY_STARTUP | u32::from(page));
+}
+
+fn send(apic_id: u32, command: u32) {
+    // The previous one could still be on its way.
+    while read(ICR_LOW) & DELIVERY_PENDING != 0 {
+        core::hint::spin_loop();
+    }
+    write(ICR_HIGH, apic_id << 24);
+    write(ICR_LOW, command);
+}
+
+/// What `start_timer` found out, which is the same for all CPUs.
+static TIMER_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Starts periodic interrupts on another CPU, as fast as on the first one.
+pub fn start_timer_again(vector: u8) {
+    write(TIMER_DIVIDE, DIVIDE_BY_16);
+    write(LVT_TIMER, TIMER_PERIODIC | u32::from(vector));
+    write(TIMER_INITIAL, TIMER_COUNT.load(Ordering::Relaxed));
+}
+
 /// Starts periodic interrupts on this CPU. Needs a running TSC clock.
 pub fn start_timer(vector: u8, hz: u32) -> bool {
     write(TIMER_DIVIDE, DIVIDE_BY_16);
@@ -122,6 +161,7 @@ pub fn start_timer(vector: u8, hz: u32) -> bool {
     }
     write(LVT_TIMER, TIMER_PERIODIC | u32::from(vector));
     write(TIMER_INITIAL, count as u32);
+    TIMER_COUNT.store(count as u32, Ordering::Relaxed);
     crate::println!(
         "Local APIC timer: {} kHz, {} interrupts/s.",
         per_second / 1000,

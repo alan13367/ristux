@@ -114,22 +114,15 @@ pub(super) fn errno(err: VfsError) -> i64 {
 
 /// Writing to a pipe that nobody reads also sends a signal.
 fn write_errno(err: VfsError) -> i64 {
-    if err == VfsError::BrokenPipe
-        && let Some(pid) = process::current_pid()
-    {
-        let _ = crate::signal::send(pid, crate::signal::Signal::Pipe);
+    if err == VfsError::BrokenPipe {
+        process::raise(crate::signal::Signal::Pipe, false);
     }
     errno(err)
 }
 
 // Reading and writing
 
-pub(super) fn read(
-    frame: &mut SyscallInterruptFrame,
-    fd: usize,
-    buf: usize,
-    len: usize,
-) -> Result<u64, i64> {
+pub(super) fn read(fd: usize, buf: usize, len: usize) -> Result<u64, i64> {
     if len == 0 {
         check_open(fd)?;
         return Ok(0);
@@ -137,18 +130,22 @@ pub(super) fn read(
     let len = len.min(MAX_TRANSFER);
     uaccess::check_write(buf, len)?;
     if fd >= SOCKET_FD_BASE {
-        return linux_recvfrom(frame, fd, buf, len, 0, 0, 0);
+        return linux_recvfrom(fd, buf, len, 0, 0, 0);
     }
     let file = file(fd)?;
     let nonblocking = file.status_flags() & O_NONBLOCK != 0;
     if file.is_console() {
-        return read_console(frame, nonblocking, buf, len);
+        return waiting::read_console(nonblocking, buf, len);
     }
     let mut buffer = uaccess::zeroed(len.min(CHUNK))?;
     let mut total = 0;
     loop {
         let wanted = (len - total).min(CHUNK);
-        match file.read(&mut buffer[..wanted]) {
+        let mut result = file.read(&mut buffer[..wanted]);
+        if matches!(result, Err(VfsError::WouldBlock)) && total == 0 && !nonblocking {
+            result = waiting::wait_for_file(&file, || file.read(&mut buffer[..wanted]))?;
+        }
+        match result {
             Ok(count) => {
                 uaccess::write_bytes(buf + total, &buffer[..count])?;
                 total += count;
@@ -158,37 +155,8 @@ pub(super) fn read(
                 }
             }
             Err(_) if total > 0 => return Ok(total as u64),
-            Err(VfsError::WouldBlock) if !nonblocking => {
-                block_for_file(frame, &file, false)?;
-            }
             Err(err) => return Err(errno(err)),
         }
-    }
-}
-
-fn read_console(
-    frame: &mut SyscallInterruptFrame,
-    nonblocking: bool,
-    buf: usize,
-    len: usize,
-) -> Result<u64, i64> {
-    loop {
-        let deadline = match tty::try_read_for_current(len) {
-            tty::ReadOutcome::Ready(data) => {
-                uaccess::write_bytes(buf, &data)?;
-                return Ok(data.len() as u64);
-            }
-            tty::ReadOutcome::WouldBlock => None,
-            tty::ReadOutcome::WaitUntil(deadline_ms) => Some(deadline_ms),
-        };
-        if nonblocking {
-            return Err(EAGAIN);
-        }
-        match deadline {
-            Some(_) => tty::park_current_until(deadline),
-            None => tty::park_current(),
-        }
-        yield_blocked_or_interrupted(frame)?;
     }
 }
 
@@ -202,16 +170,11 @@ fn check_open(fd: usize) -> Result<(), i64> {
         .map_err(map_socket_error)
 }
 
-pub(super) fn write(
-    frame: &mut SyscallInterruptFrame,
-    fd: usize,
-    buf: usize,
-    len: usize,
-) -> Result<u64, i64> {
+pub(super) fn write(fd: usize, buf: usize, len: usize) -> Result<u64, i64> {
     let len = len.min(MAX_TRANSFER);
     if fd >= SOCKET_FD_BASE {
         let bytes = uaccess::read_vec(buf, len.min(CHUNK))?;
-        return write_some(fd, &bytes).map(|written| written as u64);
+        return write_socket(fd, &bytes).map(|written| written as u64);
     }
     let file = file(fd)?;
     let nonblocking = file.status_flags() & O_NONBLOCK != 0;
@@ -225,7 +188,15 @@ pub(super) fn write(
         };
         let mut written = 0;
         loop {
-            match file.write(&data[written..]) {
+            let mut result = file.write(&data[written..]);
+            if matches!(result, Err(VfsError::WouldBlock)) && !nonblocking {
+                result = match waiting::wait_for_file(&file, || file.write(&data[written..])) {
+                    Ok(result) => result,
+                    Err(_) if total > 0 => return Ok(total as u64),
+                    Err(err) => return Err(err),
+                };
+            }
+            match result {
                 Ok(count) => {
                     written += count;
                     total += count;
@@ -237,36 +208,13 @@ pub(super) fn write(
                     }
                 }
                 Err(_) if total > 0 => return Ok(total as u64),
-                Err(VfsError::WouldBlock) if !nonblocking => block_for_file(frame, &file, true)?,
                 Err(err) => return Err(write_errno(err)),
             }
         }
     }
 }
 
-fn write_without_waiting(fd: usize, buf: usize, len: usize) -> Result<usize, i64> {
-    let mut total = 0;
-    while total < len {
-        let data = uaccess::read_vec(buf + total, (len - total).min(CHUNK))?;
-        match write_some(fd, &data) {
-            Ok(count) => {
-                total += count;
-                if count < data.len() {
-                    break;
-                }
-            }
-            Err(_) if total > 0 => break,
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(total)
-}
-
-/// Writes what fits without waiting.
-fn write_some(fd: usize, bytes: &[u8]) -> Result<usize, i64> {
-    if fd < SOCKET_FD_BASE {
-        return file(fd)?.write(bytes).map_err(write_errno);
-    }
+fn write_socket(fd: usize, bytes: &[u8]) -> Result<usize, i64> {
     if bytes.is_empty() {
         return check_open(fd).map(|()| 0);
     }
@@ -323,17 +271,27 @@ pub(super) fn writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> Result<u64, i6
     }
     check_open(fd)?;
     uaccess::check_read(iov_ptr, iovcnt * iovec_size())?;
+    if fd >= SOCKET_FD_BASE {
+        // All buffers together are one message.
+        let mut message = Vec::new();
+        for index in 0..iovcnt {
+            let (base, len) = read_iovec(iov_ptr, index)?;
+            let part = uaccess::read_vec(base, len.min(CHUNK - message.len()))?;
+            message.try_reserve(part.len()).map_err(|_| ENOMEM)?;
+            message.extend_from_slice(&part);
+        }
+        return write_socket(fd, &message).map(|written| written as u64);
+    }
     let mut total = 0;
     for index in 0..iovcnt {
         let (base, len) = read_iovec(iov_ptr, index)?;
         if len == 0 {
             continue;
         }
-        let result = write_without_waiting(fd, base, len);
-        match result {
+        match write(fd, base, len) {
             Ok(written) => {
                 total += written;
-                if written < len {
+                if written < len as u64 {
                     break;
                 }
             }
@@ -341,15 +299,10 @@ pub(super) fn writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> Result<u64, i6
             Err(err) => return Err(err),
         }
     }
-    Ok(total as u64)
+    Ok(total)
 }
 
-pub(super) fn readv(
-    frame: &mut SyscallInterruptFrame,
-    fd: usize,
-    iov_ptr: usize,
-    iovcnt: usize,
-) -> Result<u64, i64> {
+pub(super) fn readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> Result<u64, i64> {
     if iovcnt > IOV_MAX {
         return Err(EINVAL);
     }
@@ -365,7 +318,7 @@ pub(super) fn readv(
             // Waiting now would lose what the first buffers got.
             break;
         }
-        match read(frame, fd, base, len) {
+        match read(fd, base, len) {
             Ok(count) => {
                 total += count;
                 if count < len as u64 {
@@ -550,9 +503,7 @@ fn open_options(flags: i32) -> Result<(OpenOptions, bool), i64> {
 pub(super) fn close(fd: usize) -> Result<u64, i64> {
     if fd >= SOCKET_FD_BASE {
         let handle = raw_socket_handle(fd)?;
-        return process::user_close_socket_handle(handle)
-            .map(|_| 0)
-            .map_err(|_| EBADF);
+        return process::close_socket(handle).map(|_| 0).map_err(|_| EBADF);
     }
     done(process::close_file(fd))
 }
@@ -633,11 +584,7 @@ pub(super) fn fcntl(fd: usize, cmd: i32, arg: u64) -> Result<u64, i64> {
     }
 }
 
-pub(super) fn flock(
-    frame: &mut SyscallInterruptFrame,
-    fd: usize,
-    operation: i32,
-) -> Result<u64, i64> {
+pub(super) fn flock(fd: usize, operation: i32) -> Result<u64, i64> {
     const LOCK_NB: i32 = 4;
     let kind = match operation & !LOCK_NB {
         1 => Some(LockKind::Shared),
@@ -646,12 +593,10 @@ pub(super) fn flock(
         _ => return Err(EINVAL),
     };
     let file = file(fd)?;
-    loop {
-        match file.lock(kind) {
-            Err(VfsError::WouldBlock) if operation & LOCK_NB == 0 => block_for_io(frame, None)?,
-            result => return done(result),
-        }
+    if operation & LOCK_NB != 0 {
+        return done(file.lock(kind));
     }
+    done(waiting::wait_for_lock(|| file.lock(kind))?)
 }
 
 // Directories and names

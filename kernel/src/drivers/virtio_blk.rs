@@ -1,46 +1,55 @@
-use super::{
-    pci, virtio_mmio,
-    virtio_queue::{self, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE, VirtQueue},
-};
-use crate::{arch::x86_64::port, sync::spinlock::SpinLock};
+//! Disk of a virtual machine: VirtIO block device with the legacy PCI interface.
+
+use alloc::boxed::Box;
 use core::{
     ptr,
-    sync::atomic::{Ordering, compiler_fence},
+    sync::atomic::{Ordering, fence},
 };
 
-const VIRTIO_VENDOR: u16 = 0x1af4;
-const VIRTIO_BLK_LEGACY: u16 = 0x1001;
-const VIRTIO_BLK_MODERN: u16 = 0x1042;
-const MMIO_DEVICE_ID_BLOCK: u32 = 0x02;
+use super::pci;
+use crate::{
+    arch::x86_64::port,
+    memory::paging::virt_to_phys,
+    sched,
+    sync::mutex::{Mutex, Rank},
+};
 
-const VIRTIO_BLK_T_IN: u32 = 0;
-const VIRTIO_BLK_T_OUT: u32 = 1;
-const VIRTIO_BLK_S_OK: u8 = 0;
+const VENDOR: u16 = 0x1af4;
+const LEGACY_DEVICE: u16 = 0x1001;
 
-const VIRTIO_STATUS_ACKNOWLEDGE: u8 = 1;
-const VIRTIO_STATUS_DRIVER: u8 = 2;
-const VIRTIO_STATUS_DRIVER_OK: u8 = 4;
-const VIRTIO_STATUS_FAILED: u8 = 0x80;
+const READ: u32 = 0;
+const WRITE: u32 = 1;
+const STATUS_OK: u8 = 0;
 
-const LEGACY_DEVICE_FEATURES: u16 = 0x00;
-const LEGACY_GUEST_FEATURES: u16 = 0x04;
-const LEGACY_QUEUE_PFN: u16 = 0x08;
-const LEGACY_QUEUE_SIZE_REG: u16 = 0x0c;
-const LEGACY_QUEUE_SELECT: u16 = 0x0e;
-const LEGACY_QUEUE_NOTIFY: u16 = 0x10;
-const LEGACY_DEVICE_STATUS: u16 = 0x12;
-const LEGACY_ISR_STATUS: u16 = 0x13;
-const LEGACY_CONFIG_CAPACITY: u16 = 0x14;
+const ACKNOWLEDGE: u8 = 1;
+const DRIVER: u8 = 2;
+const DRIVER_OK: u8 = 4;
 
-const LEGACY_QUEUE_CAPACITY: usize = 256;
-const LEGACY_QUEUE_BYTES: usize = 12 * 1024;
+// Registers.
+const DRIVER_FEATURES: u16 = 0x04;
+const QUEUE_ADDRESS: u16 = 0x08;
+const QUEUE_SIZE: u16 = 0x0c;
+const QUEUE_SELECT: u16 = 0x0e;
+const QUEUE_NOTIFY: u16 = 0x10;
+const DEVICE_STATUS: u16 = 0x12;
+const CAPACITY: u16 = 0x14;
 
-#[repr(C)]
-struct VirtioBlkReq {
-    type_: u32,
-    reserved: u32,
-    sector: u64,
-}
+const HAS_NEXT: u16 = 1;
+/// The device writes to this buffer, and the driver reads it.
+const DEVICE_WRITES: u16 = 2;
+/// The driver looks at the queue itself.
+const NO_INTERRUPT: u16 = 1;
+
+const PAGE: usize = 4096;
+const SECTOR: usize = 512;
+/// Sectors that one request moves at most.
+const MAX_SECTORS: usize = 128;
+/// The largest queue has 256 entries. Its parts are at most 4 KiB of descriptors, two
+/// pages with the ring of the driver, and one with that of the device.
+const MAX_QUEUE: u16 = 256;
+const QUEUE_BYTES: usize = 4 * PAGE;
+/// Far longer than a working disk needs.
+const TIMEOUT_MS: u64 = 30_000;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum BlockError {
@@ -48,583 +57,219 @@ pub enum BlockError {
     IoError,
 }
 
-pub struct VirtioBlockDriver {
-    mmio: *mut u8,
-    io_base: u16,
-    queue: VirtQueue,
-    legacy_queue: LegacyVirtQueue,
-    sector_count: u64,
-    hardware: bool,
-    transport: Transport,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Transport {
-    LegacyIo,
-    Mmio,
-    Software,
-}
-
+/// Everything that the device reads or writes. The kernel heap, where this is, is
+/// contiguous in physical memory.
 #[repr(C, align(4096))]
-struct BlkRequestBuffers {
-    header: VirtioBlkReq,
+struct Shared {
+    queue: [u8; QUEUE_BYTES],
+    data: [u8; MAX_SECTORS * SECTOR],
+    request: Request,
     status: u8,
-    _pad: [u8; 4095],
 }
 
-static BLK_REQ: SpinLock<BlkRequestBuffers> = SpinLock::new(BlkRequestBuffers {
-    header: VirtioBlkReq {
-        type_: 0,
-        reserved: 0,
-        sector: 0,
-    },
-    status: 0xff,
-    _pad: [0; 4095],
-});
-
-static BLOCK_DRIVER: SpinLock<Option<VirtioBlockDriver>> = SpinLock::new(None);
-
-unsafe impl Send for VirtioBlockDriver {}
-
-impl VirtioBlockDriver {
-    pub fn probe() -> Option<Self> {
-        if let Some(driver) = Self::probe_legacy_io() {
-            return Some(driver);
-        }
-        Self::probe_mmio()
-    }
-
-    fn probe_legacy_io() -> Option<Self> {
-        let device = pci::find_device(VIRTIO_VENDOR, VIRTIO_BLK_LEGACY)?;
-        if device.bar0 & 0x1 == 0 {
-            return None;
-        }
-        pci::enable_bus_master(&device);
-        let io_base = (device.bar0 & !0x3) as u16;
-
-        unsafe {
-            legacy_write8(io_base, LEGACY_DEVICE_STATUS, 0);
-            legacy_write8(io_base, LEGACY_DEVICE_STATUS, VIRTIO_STATUS_ACKNOWLEDGE);
-            legacy_write8(
-                io_base,
-                LEGACY_DEVICE_STATUS,
-                VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER,
-            );
-            let _device_features = legacy_read32(io_base, LEGACY_DEVICE_FEATURES);
-            legacy_write32(io_base, LEGACY_GUEST_FEATURES, 0);
-            legacy_write16(io_base, LEGACY_QUEUE_SELECT, 0);
-        }
-
-        let queue_size = unsafe { legacy_read16(io_base, LEGACY_QUEUE_SIZE_REG) };
-        if queue_size == 0 || queue_size as usize > LEGACY_QUEUE_CAPACITY {
-            unsafe {
-                legacy_write8(io_base, LEGACY_DEVICE_STATUS, VIRTIO_STATUS_FAILED);
-            }
-            return None;
-        }
-
-        let legacy_queue = LegacyVirtQueue::new(queue_size);
-        unsafe {
-            legacy_write32(io_base, LEGACY_QUEUE_PFN, legacy_queue.pfn());
-            legacy_write8(
-                io_base,
-                LEGACY_DEVICE_STATUS,
-                VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_DRIVER_OK,
-            );
-        }
-        let sector_count = unsafe {
-            u64::from(legacy_read32(io_base, LEGACY_CONFIG_CAPACITY))
-                | (u64::from(legacy_read32(io_base, LEGACY_CONFIG_CAPACITY + 4)) << 32)
-        };
-
-        let mut driver = Self {
-            mmio: core::ptr::null_mut(),
-            io_base,
-            queue: VirtQueue::new(0, virtio_queue::queue_memory()),
-            legacy_queue,
-            sector_count,
-            hardware: true,
-            transport: Transport::LegacyIo,
-        };
-        if driver.hardware_read_sectors(0, 1, &mut [0u8; 512]).is_err() {
-            unsafe {
-                legacy_write8(io_base, LEGACY_DEVICE_STATUS, VIRTIO_STATUS_FAILED);
-            }
-            return None;
-        }
-
-        crate::println!(
-            "VirtIO legacy block driver initialized at I/O {:#x}, queue {}, {} sector(s).",
-            io_base,
-            queue_size,
-            sector_count
-        );
-        Some(driver)
-    }
-
-    fn probe_mmio() -> Option<Self> {
-        let device = pci::find_device(VIRTIO_VENDOR, VIRTIO_BLK_LEGACY)
-            .or_else(|| pci::find_device(VIRTIO_VENDOR, VIRTIO_BLK_MODERN))?;
-        pci::enable_bus_master(&device);
-        let mmio = virtio_mmio::map_bar0(device.bar0)?;
-        if !virtio_mmio::validate(mmio, MMIO_DEVICE_ID_BLOCK) {
-            return None;
-        }
-        virtio_mmio::init_device(mmio, 1);
-        let mem = virtio_queue::queue_memory();
-        let queue = VirtQueue::new(0, mem);
-        virtio_mmio::setup_queue(
-            mmio,
-            0,
-            queue.desc_phys(),
-            queue.avail_phys(),
-            queue.used_phys(),
-            queue.size as u32,
-        );
-        let mut driver = Self {
-            mmio,
-            io_base: 0,
-            queue,
-            legacy_queue: LegacyVirtQueue::new(0),
-            sector_count: 1024,
-            hardware: true,
-            transport: Transport::Mmio,
-        };
-        if driver.hardware_read_sectors(0, 1, &mut [0u8; 512]).is_err() {
-            driver.hardware = false;
-            driver.transport = Transport::Software;
-        }
-        crate::println!(
-            "VirtIO block driver initialized at {:#x}, {} sector(s), hardware {}.",
-            mmio as usize,
-            driver.sector_count,
-            driver.hardware
-        );
-        Some(driver)
-    }
-
-    pub fn software_fallback() -> Self {
-        Self {
-            mmio: core::ptr::null_mut(),
-            io_base: 0,
-            queue: VirtQueue::new(0, virtio_queue::queue_memory()),
-            legacy_queue: LegacyVirtQueue::new(0),
-            sector_count: 2048,
-            hardware: false,
-            transport: Transport::Software,
-        }
-    }
-
-    pub fn read_sectors(
-        &mut self,
-        sector: u64,
-        count: u32,
-        buf: &mut [u8],
-    ) -> Result<(), BlockError> {
-        if buf.len() < count as usize * 512 {
-            return Err(BlockError::IoError);
-        }
-        if self.hardware {
-            match self.hardware_read_sectors(sector, count, buf) {
-                Ok(()) => return Ok(()),
-                Err(()) => {
-                    crate::println!(
-                        "VirtIO block hardware read failed at sector {}, count {}; using fallback.",
-                        sector,
-                        count
-                    );
-                    self.hardware = false;
-                    self.transport = Transport::Software;
-                }
-            }
-        }
-        software_read(sector, count, buf)
-    }
-
-    pub fn write_sectors(&mut self, sector: u64, count: u32, buf: &[u8]) -> Result<(), BlockError> {
-        if buf.len() < count as usize * 512 {
-            return Err(BlockError::IoError);
-        }
-        if self.hardware && self.hardware_write_sectors(sector, count, buf).is_ok() {
-            return Ok(());
-        }
-        self.hardware = false;
-        self.transport = Transport::Software;
-        Err(BlockError::IoError)
-    }
-
-    pub fn sector_count(&self) -> u64 {
-        self.sector_count
-    }
-
-    fn hardware_read_sectors(&mut self, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
-        match self.transport {
-            Transport::LegacyIo => {
-                return self.legacy_transfer(
-                    VIRTIO_BLK_T_IN,
-                    sector,
-                    count,
-                    buf.as_mut_ptr(),
-                    count as usize * 512,
-                    true,
-                );
-            }
-            Transport::Mmio => {}
-            Transport::Software => return Err(()),
-        }
-
-        let byte_len = count as usize * 512;
-        let mut req = BLK_REQ.lock();
-        req.header.type_ = VIRTIO_BLK_T_IN;
-        req.header.reserved = 0;
-        req.header.sector = sector;
-        req.status = 0xff;
-
-        let header_phys = virt_to_phys(core::ptr::addr_of!(req.header) as usize);
-        let data_phys = virt_to_phys(buf.as_ptr() as usize);
-        let status_phys = virt_to_phys(core::ptr::addr_of!(req.status) as usize);
-
-        self.queue.reset();
-        self.queue
-            .set_desc(0, header_phys, 16, VIRTQ_DESC_F_NEXT, 1);
-        self.queue.set_desc(
-            1,
-            data_phys,
-            byte_len as u32,
-            VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE,
-            2,
-        );
-        self.queue
-            .set_desc(2, status_phys, 1, VIRTQ_DESC_F_WRITE, 0);
-        self.queue.submit_chain(0)?;
-        virtio_mmio::kick_queue(self.mmio, 0);
-
-        if virtio_mmio::interrupt_status(self.mmio) != 0 {
-            virtio_mmio::ack_interrupt(self.mmio, virtio_mmio::interrupt_status(self.mmio));
-        }
-
-        self.queue.wait_used(0)?;
-        drop(req);
-
-        if BLK_REQ.lock().status != VIRTIO_BLK_S_OK {
-            return Err(());
-        }
-        Ok(())
-    }
-
-    fn hardware_write_sectors(&mut self, sector: u64, count: u32, buf: &[u8]) -> Result<(), ()> {
-        match self.transport {
-            Transport::LegacyIo => {
-                return self.legacy_transfer(
-                    VIRTIO_BLK_T_OUT,
-                    sector,
-                    count,
-                    buf.as_ptr() as *mut u8,
-                    count as usize * 512,
-                    false,
-                );
-            }
-            Transport::Mmio => {}
-            Transport::Software => return Err(()),
-        }
-
-        let byte_len = count as usize * 512;
-        let mut req = BLK_REQ.lock();
-        req.header.type_ = VIRTIO_BLK_T_OUT;
-        req.header.reserved = 0;
-        req.header.sector = sector;
-        req.status = 0xff;
-
-        let header_phys = virt_to_phys(core::ptr::addr_of!(req.header) as usize);
-        let data_phys = virt_to_phys(buf.as_ptr() as usize);
-        let status_phys = virt_to_phys(core::ptr::addr_of!(req.status) as usize);
-
-        self.queue.reset();
-        self.queue
-            .set_desc(0, header_phys, 16, VIRTQ_DESC_F_NEXT, 1);
-        self.queue
-            .set_desc(1, data_phys, byte_len as u32, VIRTQ_DESC_F_NEXT, 2);
-        self.queue
-            .set_desc(2, status_phys, 1, VIRTQ_DESC_F_WRITE, 0);
-        self.queue.submit_chain(0)?;
-        virtio_mmio::kick_queue(self.mmio, 0);
-
-        if virtio_mmio::interrupt_status(self.mmio) != 0 {
-            virtio_mmio::ack_interrupt(self.mmio, virtio_mmio::interrupt_status(self.mmio));
-        }
-
-        self.queue.wait_used(0)?;
-        drop(req);
-
-        if BLK_REQ.lock().status != VIRTIO_BLK_S_OK {
-            return Err(());
-        }
-        Ok(())
-    }
-
-    fn legacy_transfer(
-        &mut self,
-        request_type: u32,
-        sector: u64,
-        count: u32,
-        data: *mut u8,
-        byte_len: usize,
-        device_writes_data: bool,
-    ) -> Result<(), ()> {
-        if byte_len < count as usize * 512 {
-            return Err(());
-        }
-        let mut req = BLK_REQ.lock();
-        req.header.type_ = request_type;
-        req.header.reserved = 0;
-        req.header.sector = sector;
-        req.status = 0xff;
-
-        let data_flags = if device_writes_data {
-            VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE
-        } else {
-            VIRTQ_DESC_F_NEXT
-        };
-        self.legacy_queue.set_desc(
-            0,
-            virt_to_phys(core::ptr::addr_of!(req.header) as usize),
-            16,
-            VIRTQ_DESC_F_NEXT,
-            1,
-        );
-        self.legacy_queue.set_desc(
-            1,
-            virt_to_phys(data as usize),
-            byte_len as u32,
-            data_flags,
-            2,
-        );
-        self.legacy_queue.set_desc(
-            2,
-            virt_to_phys(core::ptr::addr_of!(req.status) as usize),
-            1,
-            VIRTQ_DESC_F_WRITE,
-            0,
-        );
-        self.legacy_queue.submit_chain(0)?;
-        unsafe {
-            legacy_write16(self.io_base, LEGACY_QUEUE_NOTIFY, 0);
-        }
-        let _ = self.legacy_queue.wait_used(0)?;
-        unsafe {
-            let isr = legacy_read8(self.io_base, LEGACY_ISR_STATUS);
-            let _ = isr;
-        }
-        if req.status != VIRTIO_BLK_S_OK {
-            return Err(());
-        }
-        Ok(())
-    }
+#[repr(C)]
+struct Request {
+    kind: u32,
+    reserved: u32,
+    sector: u64,
 }
+
+struct Disk {
+    io: u16,
+    queue_size: u16,
+    /// How many requests the device has answered, modulo 2^16.
+    answered: u16,
+    sectors: u64,
+    shared: Box<Shared>,
+    /// The device did not answer. It could still change the shared memory at any time.
+    is_lost: bool,
+}
+
+static DISK: Mutex<Option<Disk>> = Mutex::new(Rank::DiskDriver, None);
 
 pub fn init() {
-    let driver = VirtioBlockDriver::probe().unwrap_or_else(VirtioBlockDriver::software_fallback);
-    *BLOCK_DRIVER.lock() = Some(driver);
-    crate::println!("Block layer initialized (VirtIO block + software fallback).");
+    let disk = Disk::probe();
+    if let Some(disk) = &disk {
+        crate::println!(
+            "VirtIO disk at I/O port {:#x}: {} MiB.",
+            disk.io,
+            disk.sectors / 2048
+        );
+    }
+    *DISK.lock() = disk;
 }
 
-pub fn read_sectors(sector: u64, count: u32, buf: &mut [u8]) -> Result<(), BlockError> {
-    BLOCK_DRIVER
-        .lock()
-        .as_mut()
-        .ok_or(BlockError::NotReady)?
-        .read_sectors(sector, count, buf)
-}
-
-pub fn write_sectors(sector: u64, count: u32, buf: &[u8]) -> Result<(), BlockError> {
-    BLOCK_DRIVER
-        .lock()
-        .as_mut()
-        .ok_or(BlockError::NotReady)?
-        .write_sectors(sector, count, buf)
-}
-
-/// Whether a real VirtIO disk was found, rather than the software fallback.
 pub fn is_present() -> bool {
-    BLOCK_DRIVER
-        .lock()
-        .as_ref()
-        .is_some_and(|driver| driver.hardware)
+    DISK.lock().is_some()
 }
 
 pub fn sector_count() -> u64 {
-    BLOCK_DRIVER
-        .lock()
-        .as_ref()
-        .map(VirtioBlockDriver::sector_count)
-        .unwrap_or(0)
+    DISK.lock().as_ref().map_or(0, |disk| disk.sectors)
 }
 
-fn software_read(sector: u64, count: u32, buf: &mut [u8]) -> Result<(), BlockError> {
-    let image = software_disk_image();
-    let start = sector as usize * 512;
-    let end = start + count as usize * 512;
-    if end > image.len() {
-        return Err(BlockError::IoError);
+pub fn read_sectors(sector: u64, count: u32, output: &mut [u8]) -> Result<(), BlockError> {
+    let mut guard = DISK.lock();
+    let disk = guard.as_mut().ok_or(BlockError::NotReady)?;
+    disk.check(sector, count, output.len())?;
+    let output = &mut output[..count as usize * SECTOR];
+    for (index, chunk) in output.chunks_mut(MAX_SECTORS * SECTOR).enumerate() {
+        disk.request(READ, sector + (index * MAX_SECTORS) as u64, chunk.len())?;
+        chunk.copy_from_slice(&disk.shared.data[..chunk.len()]);
     }
-    buf[..count as usize * 512].copy_from_slice(&image[start..end]);
     Ok(())
 }
 
-fn software_disk_image() -> &'static [u8] {
-    static DISK: [u8; 4096] = build_software_disk();
-    &DISK
+pub fn write_sectors(sector: u64, count: u32, input: &[u8]) -> Result<(), BlockError> {
+    let mut guard = DISK.lock();
+    let disk = guard.as_mut().ok_or(BlockError::NotReady)?;
+    disk.check(sector, count, input.len())?;
+    let input = &input[..count as usize * SECTOR];
+    for (index, chunk) in input.chunks(MAX_SECTORS * SECTOR).enumerate() {
+        disk.shared.data[..chunk.len()].copy_from_slice(chunk);
+        disk.request(WRITE, sector + (index * MAX_SECTORS) as u64, chunk.len())?;
+    }
+    Ok(())
 }
 
-const fn build_software_disk() -> [u8; 4096] {
-    let mut disk = [0u8; 4096];
-    disk[1024 + 56] = 0x53;
-    disk[1024 + 57] = 0xEF;
-    disk[1024 + 24] = 0x00;
-    disk[2048] = b'/';
-    disk[2049] = b'm';
-    disk[2050] = b'n';
-    disk[2051] = b't';
-    disk
-}
-
-#[repr(C, align(4096))]
-struct LegacyQueueMem {
-    bytes: [u8; LEGACY_QUEUE_BYTES],
-}
-
-static mut LEGACY_QUEUE_MEM: LegacyQueueMem = LegacyQueueMem {
-    bytes: [0; LEGACY_QUEUE_BYTES],
-};
-
-struct LegacyVirtQueue {
-    mem: *mut u8,
-    size: u16,
-    last_used_idx: u16,
-}
-
-impl LegacyVirtQueue {
-    fn new(size: u16) -> Self {
-        let mem = core::ptr::addr_of_mut!(LEGACY_QUEUE_MEM) as *mut u8;
-        let mut queue = Self {
-            mem,
-            size,
-            last_used_idx: 0,
+impl Disk {
+    fn probe() -> Option<Self> {
+        let device = pci::find_device(VENDOR, LEGACY_DEVICE)?;
+        if device.bar0 & 1 == 0 {
+            return None;
+        }
+        pci::enable_bus_master(&device);
+        let io = (device.bar0 & !0x3) as u16;
+        // SAFETY: the ports belong to this device.
+        let (queue_size, sectors) = unsafe {
+            port::outb(io + DEVICE_STATUS, 0);
+            port::outb(io + DEVICE_STATUS, ACKNOWLEDGE);
+            port::outb(io + DEVICE_STATUS, ACKNOWLEDGE | DRIVER);
+            port::outl(io + DRIVER_FEATURES, 0);
+            port::outw(io + QUEUE_SELECT, 0);
+            let sectors =
+                u64::from(port::inl(io + CAPACITY)) | u64::from(port::inl(io + CAPACITY + 4)) << 32;
+            (port::inw(io + QUEUE_SIZE), sectors)
         };
-        queue.reset();
-        queue
-    }
-
-    fn pfn(&self) -> u32 {
-        (virt_to_phys(self.mem as usize) >> 12) as u32
-    }
-
-    fn reset(&mut self) {
-        unsafe {
-            ptr::write_bytes(self.mem, 0, LEGACY_QUEUE_BYTES);
+        if !(3..=MAX_QUEUE).contains(&queue_size) || !queue_size.is_power_of_two() {
+            crate::println!("VirtIO disk: queue size {} not supported.", queue_size);
+            return None;
         }
-        self.last_used_idx = 0;
+        // SAFETY: zeros are valid for all its fields.
+        let shared = unsafe { Box::<Shared>::new_zeroed().assume_init() };
+        let mut disk = Self {
+            io,
+            queue_size,
+            answered: 0,
+            sectors,
+            shared,
+            is_lost: false,
+        };
+        disk.put(disk.driver_ring(), NO_INTERRUPT);
+        let queue = virt_to_phys(disk.shared.queue.as_ptr() as usize);
+        // SAFETY: the queue stays where it is, because the disk is never dropped after
+        // this, or the device is reset before.
+        unsafe {
+            port::outl(io + QUEUE_ADDRESS, (queue / PAGE) as u32);
+            port::outb(io + DEVICE_STATUS, ACKNOWLEDGE | DRIVER | DRIVER_OK);
+        }
+        if disk.request(READ, 0, SECTOR).is_err() {
+            crate::println!("VirtIO disk: the first read failed.");
+            // SAFETY: as above. This makes the device forget the queue.
+            unsafe { port::outb(io + DEVICE_STATUS, 0) };
+            return None;
+        }
+        Some(disk)
     }
 
-    fn set_desc(&mut self, index: u16, addr: u64, len: u32, flags: u16, next: u16) {
-        let offset = index as usize * 16;
-        unsafe {
-            ptr::write_volatile(self.mem.add(offset) as *mut u64, addr);
-            ptr::write_volatile(self.mem.add(offset + 8) as *mut u32, len);
-            ptr::write_volatile(self.mem.add(offset + 12) as *mut u16, flags);
-            ptr::write_volatile(self.mem.add(offset + 14) as *mut u16, next);
-        }
-    }
-
-    fn submit_chain(&mut self, head: u16) -> Result<(), ()> {
-        if self.size == 0 {
-            return Err(());
-        }
-        let avail = self.avail_offset();
-        unsafe {
-            let idx_ptr = self.mem.add(avail + 2) as *mut u16;
-            let idx = ptr::read_volatile(idx_ptr);
-            let slot = idx % self.size;
-            ptr::write_volatile(
-                self.mem.add(avail + 4 + slot as usize * 2) as *mut u16,
-                head,
-            );
-            compiler_fence(Ordering::SeqCst);
-            ptr::write_volatile(idx_ptr, idx.wrapping_add(1));
+    fn check(&self, sector: u64, count: u32, buffer: usize) -> Result<(), BlockError> {
+        let end = sector.checked_add(count.into());
+        if buffer < count as usize * SECTOR || end.is_none_or(|end| end > self.sectors) {
+            return Err(BlockError::IoError);
         }
         Ok(())
     }
 
-    fn wait_used(&mut self, head: u16) -> Result<u32, ()> {
-        if self.size == 0 {
-            return Err(());
+    /// Moves `bytes` between the disk and `shared.data`.
+    fn request(&mut self, kind: u32, sector: u64, bytes: usize) -> Result<(), BlockError> {
+        if self.is_lost {
+            return Err(BlockError::IoError);
         }
-        let used = self.used_offset();
-        for _ in 0..5_000_000 {
-            unsafe {
-                compiler_fence(Ordering::SeqCst);
-                let idx = ptr::read_volatile(self.mem.add(used + 2) as *const u16);
-                if idx != self.last_used_idx {
-                    let slot = self.last_used_idx % self.size;
-                    let elem = used + 4 + slot as usize * 8;
-                    let id = ptr::read_volatile(self.mem.add(elem) as *const u32);
-                    let len = ptr::read_volatile(self.mem.add(elem + 4) as *const u32);
-                    self.last_used_idx = self.last_used_idx.wrapping_add(1);
-                    if id as u16 == head {
-                        return Ok(len);
-                    }
-                }
-            }
-            core::hint::spin_loop();
+        self.shared.request = Request {
+            kind,
+            reserved: 0,
+            sector,
+        };
+        // SAFETY: a valid place for one byte.
+        unsafe { (&raw mut self.shared.status).write_volatile(!STATUS_OK) };
+        let address = |field: *const u8| virt_to_phys(field as usize) as u64;
+        let request = address((&raw const self.shared.request).cast());
+        let data = address((&raw const self.shared.data).cast());
+        let status = address(&raw const self.shared.status);
+        let data_flags = if kind == READ {
+            HAS_NEXT | DEVICE_WRITES
+        } else {
+            HAS_NEXT
+        };
+        self.describe(0, request, size_of::<Request>(), HAS_NEXT);
+        self.describe(1, data, bytes, data_flags);
+        self.describe(2, status, 1, DEVICE_WRITES);
+
+        // The ring of the driver: flags, how many requests there were, and the first
+        // descriptor of each.
+        let ring = self.driver_ring();
+        let slot = usize::from(self.answered % self.queue_size);
+        self.put(ring + 4 + slot * 2, 0u16);
+        // The device may look at the request as soon as it sees the new count.
+        fence(Ordering::SeqCst);
+        self.put(ring + 2, self.answered.wrapping_add(1));
+        fence(Ordering::SeqCst);
+        // SAFETY: the port belongs to this device.
+        unsafe { port::outw(self.io + QUEUE_NOTIFY, 0) };
+
+        let answers = self.device_ring() + 2;
+        if !sched::poll_until(TIMEOUT_MS, || self.get::<u16>(answers) != self.answered) {
+            crate::println!("VirtIO disk: no answer for sector {}.", sector);
+            self.is_lost = true;
+            return Err(BlockError::IoError);
         }
-        Err(())
+        fence(Ordering::SeqCst);
+        self.answered = self.answered.wrapping_add(1);
+        // SAFETY: a valid place, which the device has written.
+        let status = unsafe { (&raw const self.shared.status).read_volatile() };
+        if status != STATUS_OK {
+            crate::println!("VirtIO disk: error {} at sector {}.", status, sector);
+            return Err(BlockError::IoError);
+        }
+        Ok(())
     }
 
-    fn avail_offset(&self) -> usize {
-        self.size as usize * 16
+    /// Fills descriptor `index`. The next one follows, if there is one.
+    fn describe(&mut self, index: usize, address: u64, bytes: usize, flags: u16) {
+        let at = index * 16;
+        self.put(at, address);
+        self.put(at + 8, bytes as u32);
+        self.put(at + 12, flags);
+        self.put(at + 14, index as u16 + 1);
     }
 
-    fn used_offset(&self) -> usize {
-        align_up(self.avail_offset() + 6 + self.size as usize * 2, 4096)
+    fn driver_ring(&self) -> usize {
+        usize::from(self.queue_size) * 16
     }
-}
 
-unsafe impl Send for LegacyVirtQueue {}
-
-fn virt_to_phys(addr: usize) -> u64 {
-    crate::memory::paging::virt_to_phys(addr) as u64
-}
-
-fn align_up(value: usize, align: usize) -> usize {
-    (value + align - 1) & !(align - 1)
-}
-
-unsafe fn legacy_read8(base: u16, offset: u16) -> u8 {
-    unsafe { port::inb(base + offset) }
-}
-
-unsafe fn legacy_read16(base: u16, offset: u16) -> u16 {
-    unsafe { port::inw(base + offset) }
-}
-
-unsafe fn legacy_read32(base: u16, offset: u16) -> u32 {
-    unsafe { port::inl(base + offset) }
-}
-
-unsafe fn legacy_write8(base: u16, offset: u16, value: u8) {
-    unsafe {
-        port::outb(base + offset, value);
+    fn device_ring(&self) -> usize {
+        (self.driver_ring() + 6 + usize::from(self.queue_size) * 2).next_multiple_of(PAGE)
     }
-}
 
-unsafe fn legacy_write16(base: u16, offset: u16, value: u16) {
-    unsafe {
-        port::outw(base + offset, value);
+    fn put<T: Copy>(&mut self, at: usize, value: T) {
+        let place = self.shared.queue[at..at + size_of::<T>()].as_mut_ptr();
+        // SAFETY: the range was checked, and `at` is a multiple of the size.
+        unsafe { ptr::write_volatile(place.cast(), value) };
     }
-}
 
-unsafe fn legacy_write32(base: u16, offset: u16, value: u32) {
-    unsafe {
-        port::outl(base + offset, value);
+    fn get<T: Copy>(&self, at: usize) -> T {
+        let place = self.shared.queue[at..at + size_of::<T>()].as_ptr();
+        // SAFETY: the range was checked, and `at` is a multiple of the size. Only used
+        // for integers.
+        unsafe { ptr::read_volatile(place.cast()) }
     }
 }

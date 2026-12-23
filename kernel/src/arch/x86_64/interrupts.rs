@@ -55,14 +55,26 @@ pub fn init() {
     instructions::enable_interrupts();
 }
 
+/// Whether interrupts come through the APICs, so that CPUs can interrupt each other.
+pub fn uses_apic() -> bool {
+    USING_APIC.load(Ordering::Acquire)
+}
+
 pub fn timer_tick() {
+    crate::sched::tick();
+    if crate::sched::current_cpu() == 0 {
+        drive_devices();
+    }
+    end_of_interrupt(0);
+}
+
+/// What the first CPU does regularly for the whole system.
+fn drive_devices() {
     // The TSC clock stays correct when interrupts are delayed or lost.
-    let tick = match tsc::elapsed(config::PIT_TARGET_HZ.into()) {
-        Some(now) => TIMER_TICKS.fetch_max(now, Ordering::Relaxed).max(now),
-        None => TIMER_TICKS.fetch_add(1, Ordering::Relaxed) + 1,
+    match tsc::elapsed(config::PIT_TARGET_HZ.into()) {
+        Some(now) => TIMER_TICKS.fetch_max(now, Ordering::Relaxed),
+        None => TIMER_TICKS.fetch_add(1, Ordering::Relaxed),
     };
-    crate::task::on_timer_tick(tick);
-    crate::process::wake_expired_io_waiters(crate::time::uptime_millis());
     crate::tty::poll_key_repeats();
     crate::net::poll_devices();
     crate::drivers::usb::poll();
@@ -72,7 +84,6 @@ pub fn timer_tick() {
     {
         crate::serial_println!("timer tick {}", count);
     }
-    end_of_interrupt(0);
 }
 
 pub fn keyboard_interrupt() {
@@ -91,7 +102,6 @@ pub fn serial_interrupt() {
         }
         crate::tty::input_serial(&buffer[..count]);
     }
-    crate::process::wake_io_waiters();
     end_of_interrupt(4);
 }
 

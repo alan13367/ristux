@@ -69,7 +69,7 @@ pub fn receive(scancode: u8) {
     crate::entropy::mix_interrupt_sample(scancode.into());
     push_scancode(scancode);
     crate::tty::input_scancode(scancode);
-    crate::process::wake_io_waiters();
+    crate::sched::notify(crate::sched::Event::Terminal);
     if crate::tty::logs_input() {
         crate::serial_println!("keyboard scancode {:#04x}", scancode);
     }

@@ -7,7 +7,6 @@ const USER_DATA_SELECTOR: u16 = 0x28 | 3;
 const USER_CODE_SELECTOR: u16 = 0x30 | 3;
 const DOUBLE_FAULT_IST_INDEX: usize = 0;
 const DOUBLE_FAULT_STACK_SIZE: usize = 4096 * 5;
-const RING0_STACK_SIZE: usize = 4096 * 5;
 const MAX_CPUS: usize = 8;
 
 #[repr(C, packed)]
@@ -44,12 +43,9 @@ impl TaskStateSegment {
 #[repr(C, align(16))]
 struct Stack([u8; DOUBLE_FAULT_STACK_SIZE]);
 
-#[repr(C, align(16))]
-struct Ring0Stack([u8; RING0_STACK_SIZE]);
-
-static DOUBLE_FAULT_STACK: Stack = Stack([0; DOUBLE_FAULT_STACK_SIZE]);
-static mut CPU_RING0_STACKS: [Ring0Stack; MAX_CPUS] =
-    [const { Ring0Stack([0; RING0_STACK_SIZE]) }; MAX_CPUS];
+/// Used when the kernel stack itself cannot be.
+static mut DOUBLE_FAULT_STACKS: [Stack; MAX_CPUS] =
+    [const { Stack([0; DOUBLE_FAULT_STACK_SIZE]) }; MAX_CPUS];
 static mut CPU_TSS: [TaskStateSegment; MAX_CPUS] = [const { TaskStateSegment::new() }; MAX_CPUS];
 static mut CPU_GDT: [[u64; 7]; MAX_CPUS] = [[0; 7]; MAX_CPUS];
 
@@ -69,9 +65,7 @@ fn init_cpu(cpu_id: usize) {
     unsafe {
         let tss = ptr::addr_of_mut!(CPU_TSS[cpu_id]);
         (*tss).interrupt_stack_table[DOUBLE_FAULT_IST_INDEX] =
-            ptr::addr_of!(DOUBLE_FAULT_STACK.0) as u64 + DOUBLE_FAULT_STACK_SIZE as u64;
-        (*tss).privilege_stack_table[0] =
-            ptr::addr_of!(CPU_RING0_STACKS[cpu_id].0) as u64 + RING0_STACK_SIZE as u64;
+            ptr::addr_of!(DOUBLE_FAULT_STACKS[cpu_id].0) as u64 + DOUBLE_FAULT_STACK_SIZE as u64;
 
         let gdt = ptr::addr_of_mut!(CPU_GDT[cpu_id]);
         (*gdt)[0] = 0;
@@ -99,6 +93,18 @@ fn init_cpu(cpu_id: usize) {
             in("ax") KERNEL_DATA_SELECTOR,
             options(nostack, preserves_flags)
         );
+        // Interrupts return to the code segment that was in use, and other CPUs start
+        // with one that means something else in this table.
+        asm!(
+            "push {selector}",
+            "lea {address}, [rip + 2f]",
+            "push {address}",
+            "retfq",
+            "2:",
+            selector = in(reg) u64::from(KERNEL_CODE_SELECTOR),
+            address = lateout(reg) _,
+            options(preserves_flags)
+        );
         asm!("ltr ax", in("ax") TSS_SELECTOR, options(nostack, preserves_flags));
     }
     super::fpu::init_cpu();
@@ -122,16 +128,19 @@ pub const fn user_code_selector() -> u16 {
 
 pub fn init_user_segments() {
     crate::println!(
-        "User mode segments configured: code {:#x}, data {:#x}, rsp0 {:#x}",
+        "User mode segments configured: code {:#x}, data {:#x}",
         user_code_selector(),
-        user_data_selector(),
-        kernel_stack_top(0)
+        user_data_selector()
     );
 }
 
-pub fn kernel_stack_top(cpu_id: usize) -> u64 {
-    let id = cpu_id.min(MAX_CPUS - 1);
-    unsafe { ptr::addr_of!(CPU_RING0_STACKS[id].0) as u64 + RING0_STACK_SIZE as u64 }
+/// Sets the stack that interrupts of programs use from now on.
+pub fn set_kernel_stack(cpu_id: usize, top: usize) {
+    // SAFETY: only the CPU itself changes its entry, while it runs in the kernel.
+    unsafe {
+        let tss = ptr::addr_of_mut!(CPU_TSS[cpu_id]);
+        (*tss).privilege_stack_table[0] = top as u64;
+    }
 }
 
 fn tss_descriptor(base: u64) -> (u64, u64) {

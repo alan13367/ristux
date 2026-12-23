@@ -30,9 +30,10 @@ use super::{
 use crate::{
     drivers,
     initrd::Initrd,
-    process, security,
+    sched::{self, Event},
+    security,
     security::{Access, Credentials, FileMetadata},
-    sync::spinlock::SpinLock,
+    sync::mutex::{Mutex, Rank},
 };
 
 const MAX_SYMLINKS: usize = 40;
@@ -40,7 +41,7 @@ const PATH_MAX: usize = 4096;
 /// Files in memory may use this part of the kernel's heap.
 const MEMORY_SHARE: usize = 3;
 
-static VFS: SpinLock<Option<Vfs>> = SpinLock::new(None);
+static VFS: Mutex<Option<Vfs>> = Mutex::new(Rank::FileSystem, None);
 
 /// An open file. Clones share it, with its position, flags, and lock. It closes
 /// when the last one is dropped, so do not drop one inside `with_vfs`.
@@ -129,6 +130,20 @@ enum Object {
     PtySlave(usize),
 }
 
+impl Object {
+    /// What to wait for when an operation on it would block.
+    fn event(self) -> Option<Event> {
+        match self {
+            Self::Pipe(index) => Some(Event::Pipe(index)),
+            Self::PtyMaster(index) | Self::PtySlave(index) => Some(Event::Pty(index)),
+            Self::Node(_, NodeKind::Device(DeviceKind::Tty | DeviceKind::Keyboard)) => {
+                Some(Event::Terminal)
+            }
+            Self::Node(..) => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LockKind {
     Shared,
@@ -192,8 +207,6 @@ pub struct Vfs {
     open: Vec<Option<OpenFile>>,
     pipes: Vec<Option<Pipe>>,
     ptys: Vec<Option<Pty>>,
-    /// Whether somebody may wait for what just changed.
-    wakes: bool,
 }
 
 /// Calls a method of the filesystem, or returns `$proc` for `/proc`.
@@ -306,7 +319,6 @@ impl Vfs {
             open: Vec::new(),
             pipes: Vec::new(),
             ptys: Vec::new(),
-            wakes: false,
         };
         vfs.root = vfs.add_mount(memory_mount("rootfs", 0o755));
         vfs
@@ -892,7 +904,10 @@ impl Vfs {
 
     fn close(&mut self, index: usize) -> FsResult<()> {
         let file = self.open[index].take().ok_or(VfsError::BadFd)?;
-        self.wakes |= file.lock.is_some();
+        if file.lock.is_some() {
+            sched::notify(Event::FileLock);
+        }
+        let event = file.object.event();
         match file.object {
             Object::Node(node, _) => return self.volume_mut(node)?.release(node.ino),
             Object::Pipe(index) => {
@@ -917,7 +932,7 @@ impl Vfs {
                 self.remove_pty_if_unused(index)?;
             }
         }
-        self.wakes = true;
+        event.map(sched::notify);
         Ok(())
     }
 
@@ -1027,8 +1042,8 @@ impl Vfs {
             if at.is_none() {
                 file.offset = offset + count as u64;
             }
-        } else {
-            self.wakes |= count > 0;
+        } else if count > 0 {
+            file.object.event().map(sched::notify);
         }
         Ok(count)
     }
@@ -1114,8 +1129,8 @@ impl Vfs {
             if at.is_none() {
                 file.offset = offset + count as u64;
             }
-        } else {
-            self.wakes |= count > 0;
+        } else if count > 0 {
+            file.object.event().map(sched::notify);
         }
         Ok(count)
     }
@@ -1329,7 +1344,9 @@ impl Vfs {
         let file = self.file_mut(handle)?;
         let had_lock = file.lock.is_some();
         file.lock = wanted;
-        self.wakes |= had_lock;
+        if had_lock {
+            sched::notify(Event::FileLock);
+        }
         Ok(())
     }
 
@@ -1532,13 +1549,7 @@ fn memory_mount(source: &str, mode: u16) -> Mount {
 fn with_vfs<T>(f: impl FnOnce(&mut Vfs) -> T) -> T {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().expect("VFS used before initialization");
-    let result = f(vfs);
-    let wakes = core::mem::take(&mut vfs.wakes);
-    drop(guard);
-    if wakes {
-        process::wake_io_waiters();
-    }
-    result
+    f(vfs)
 }
 
 pub fn init(initrd: &Initrd) {
@@ -1718,6 +1729,11 @@ pub fn create_pipe(flags: u32) -> (File, File) {
 }
 
 impl File {
+    /// What to wait for when an operation would block.
+    pub fn event(&self) -> Option<Event> {
+        with_vfs(|vfs| vfs.file(self).ok()?.object.event())
+    }
+
     fn new(index: usize) -> Self {
         Self(Arc::new(Handle(index)))
     }
@@ -1821,10 +1837,7 @@ impl File {
             vfs.file(self).is_ok_and(|file| {
                 matches!(
                     file.object,
-                    Object::Node(
-                        _,
-                        NodeKind::File | NodeKind::Device(DeviceKind::Block(_))
-                    )
+                    Object::Node(_, NodeKind::File | NodeKind::Device(DeviceKind::Block(_)))
                 )
             })
         })
@@ -1852,7 +1865,10 @@ impl File {
     /// Reads or changes the settings of a pseudoterminal.
     pub fn with_pty<T>(&self, f: impl FnOnce(&mut Pty) -> T) -> FsResult<T> {
         let number = self.pty_number().ok_or(VfsError::Invalid)?;
-        with_vfs(|vfs| vfs.pty_mut(number).map(f))
+        let result = with_vfs(|vfs| vfs.pty_mut(number).map(f));
+        // Other settings can make input available.
+        sched::notify(Event::Pty(number));
+        result
     }
 }
 

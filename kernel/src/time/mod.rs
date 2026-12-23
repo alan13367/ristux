@@ -39,7 +39,6 @@ struct SleepTimer {
 struct Timekeeper {
     boot_rtc: RtcTime,
     boot_unix_time: u64,
-    boot_tick: u64,
     /// Time since 1970 when the CPU clock was at 0.
     clock_start: u64,
 }
@@ -62,7 +61,6 @@ impl Timekeeper {
         Self {
             boot_rtc: RtcTime::zero(),
             boot_unix_time: 0,
-            boot_tick: 0,
             clock_start: 0,
         }
     }
@@ -99,12 +97,10 @@ impl TimerQueue {
 
 pub fn init() {
     let rtc = read_cmos_rtc();
-    let boot_tick = monotonic_ticks();
     let boot_unix_time = unix_seconds_from_rtc(rtc);
     *TIMEKEEPER.lock() = Timekeeper {
         boot_rtc: rtc,
         boot_unix_time,
-        boot_tick,
         clock_start: boot_unix_time * NANOS - clock_nanos(),
     };
     crate::println!(
@@ -129,11 +125,6 @@ pub fn unix_time() -> u64 {
 
 pub fn monotonic_ticks() -> u64 {
     interrupts::timer_ticks()
-}
-
-pub fn uptime_ticks() -> u64 {
-    let state = *TIMEKEEPER.lock();
-    ticks_since_boot(state)
 }
 
 pub fn uptime_millis() -> u64 {
@@ -161,10 +152,6 @@ pub fn stats() -> TimeStats {
         boot_unix_time: state.boot_unix_time,
         uptime_millis: uptime_millis(),
     }
-}
-
-fn ticks_since_boot(state: Timekeeper) -> u64 {
-    monotonic_ticks().saturating_sub(state.boot_tick)
 }
 
 fn read_cmos_rtc() -> RtcTime {

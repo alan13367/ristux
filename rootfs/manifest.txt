@@ -122,6 +122,8 @@ file /bin/tail ../build/userland/tail.elf
 file /bin/tee ../build/userland/tee.elf
 file /bin/touch ../build/userland/touch.elf
 file /bin/fs_check ../build/userland/fs_check.elf
+file /bin/proc_check ../build/userland/proc_check.elf
+file /bin/sync ../build/userland/sync.elf
 file /bin/perm_check ../build/userland/perm_check.elf
 file /bin/su ../build/userland/su.elf
 file /bin/sudo ../build/userland/sudo.elf
@@ -287,6 +289,8 @@ package stty 0.1.0 /bin/stty
 package test 0.1.0 /bin/test
 package test 0.1.0 /bin/[
 package fs_check 0.1.0 /bin/fs_check
+package proc_check 0.1.0 /bin/proc_check
+package sync 0.1.0 /bin/sync
 package perm_check 0.1.0 /bin/perm_check
 package su 0.1.0 /bin/su
 package sudo 0.1.0 /bin/sudo

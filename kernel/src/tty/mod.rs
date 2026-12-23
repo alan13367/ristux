@@ -6,7 +6,12 @@ use core::str;
 pub use keymap::Layout;
 use keymap::{Keyboard, Typed};
 
-use crate::{process::Pid, signal::Signal, sync::spinlock::SpinLock};
+use crate::{
+    process::Pid,
+    sched::{self, Event},
+    signal::Signal,
+    sync::spinlock::SpinLock,
+};
 
 static TTY: SpinLock<Option<Tty>> = SpinLock::new(None);
 static KEYBOARD: SpinLock<Keyboard> = SpinLock::new(Keyboard::new());
@@ -62,12 +67,6 @@ enum TtyEcho {
     Bytes([u8; 2], usize),
     /// Removes characters from the end of the line on the screen.
     Erase(usize),
-}
-
-#[derive(Clone, Copy)]
-struct TtyWaiter {
-    pid: Pid,
-    deadline_ms: Option<u64>,
 }
 
 /// An arrow key that is held, which repeats faster and faster.
@@ -169,7 +168,6 @@ pub struct Tty {
     ready: Vec<Vec<u8>>,
     eof: bool,
     /// Processes parked inside `read()` waiting for input.
-    waiters: Vec<TtyWaiter>,
     raw_first_byte_ms: Option<u64>,
     foreground_pgrp: Pid,
 }
@@ -181,7 +179,6 @@ impl Tty {
             line: Vec::new(),
             ready: Vec::new(),
             eof: false,
-            waiters: Vec::new(),
             raw_first_byte_ms: None,
             foreground_pgrp: 1,
         }
@@ -396,40 +393,6 @@ impl Tty {
         }
     }
 
-    fn park(&mut self, pid: Pid, deadline_ms: Option<u64>) {
-        if let Some(waiter) = self.waiters.iter_mut().find(|waiter| waiter.pid == pid) {
-            waiter.deadline_ms = deadline_ms;
-        } else {
-            self.waiters.push(TtyWaiter { pid, deadline_ms });
-        }
-    }
-
-    fn drain_waiters(&mut self) -> Vec<Pid> {
-        core::mem::take(&mut self.waiters)
-            .into_iter()
-            .map(|waiter| waiter.pid)
-            .collect()
-    }
-
-    fn expired_waiter(&mut self, pid: Pid, now_ms: u64) -> bool {
-        let Some(index) = self.waiters.iter().position(|waiter| {
-            waiter.pid == pid
-                && waiter
-                    .deadline_ms
-                    .is_some_and(|deadline| now_ms >= deadline)
-        }) else {
-            return false;
-        };
-        self.waiters.swap_remove(index);
-        true
-    }
-
-    fn clear_waiter(&mut self, pid: Pid) {
-        if let Some(index) = self.waiters.iter().position(|waiter| waiter.pid == pid) {
-            self.waiters.swap_remove(index);
-        }
-    }
-
     fn read_deadline_ms(&self, now_ms: u64) -> Option<u64> {
         if self.canonical_enabled() {
             return None;
@@ -449,6 +412,11 @@ impl Tty {
                 .map(|first| first.saturating_add(timeout_ms));
         }
         None
+    }
+
+    /// Whether some input waits for more, but only for a limited time.
+    fn has_incomplete_input(&self) -> bool {
+        !self.canonical_enabled() && !self.line.is_empty() && self.termios.cc[VTIME] != 0
     }
 
     fn has_data(&self) -> bool {
@@ -524,12 +492,12 @@ fn input_bytes(bytes: &[u8]) {
 }
 
 fn input_byte(byte: u8) {
-    let (waiters, signal_target, echo) = {
+    let (signal_target, echo) = {
         let mut guard = TTY.lock();
         let tty = guard.as_mut().expect("TTY used before initialization");
         let echo = tty_echo_for_input(tty, byte);
         if let Some(signal) = tty.input(byte) {
-            (Vec::new(), Some((tty.foreground_pgrp(), signal)), None)
+            (Some((tty.foreground_pgrp(), signal)), None)
         } else {
             let ends_line = tty.translate(byte) == b'\n' && tty.canonical_enabled();
             // What is typed without an echo is secret.
@@ -541,13 +509,7 @@ fn input_byte(byte: u8) {
                     Err(_) => crate::serial_println!("TTY canonical line ready: <binary>"),
                 }
             }
-
-            let waiters = if tty.has_data() {
-                tty.drain_waiters()
-            } else {
-                Vec::new()
-            };
-            (waiters, None, echo)
+            (None, echo)
         }
     };
 
@@ -567,13 +529,11 @@ fn input_byte(byte: u8) {
             signal.number(),
             pgrp
         );
-        crate::process::signal_pgrp(pgrp, signal.default_status());
+        crate::process::send_signal_to_group(pgrp, signal);
         return;
     }
 
-    for pid in waiters {
-        crate::process::wake_io_waiters_for(pid);
-    }
+    sched::notify(Event::Terminal);
 }
 
 /// Where the last character of a line begins.
@@ -619,9 +579,7 @@ fn tty_echo_for_input(tty: &Tty, byte: u8) -> Option<TtyEcho> {
     }
 }
 
-/// Compatibility shim for callers that read bytes synchronously. Returns 0 when
-/// no full line is ready (callers should fall back to parking via
-/// [`park_current`] + the syscall yield mechanism).
+/// Reads what is there, without waiting.
 pub fn read(output: &mut [u8]) -> usize {
     let line = {
         let mut guard = TTY.lock();
@@ -635,18 +593,13 @@ pub fn read(output: &mut [u8]) -> usize {
     line.len()
 }
 
-pub fn try_read_for_current(max_len: usize) -> ReadOutcome {
+/// Reads what is there. `has_expired` tells that the time limit of the terminal
+/// settings, which an earlier call returned, is over.
+pub fn try_read(max_len: usize, has_expired: bool) -> ReadOutcome {
     let now_ms = crate::time::uptime_millis();
-    let pid = crate::process::current_pid();
     let mut guard = TTY.lock();
     let tty = guard.as_mut().expect("TTY used before initialization");
-    let timeout_expired = pid
-        .map(|pid| tty.expired_waiter(pid, now_ms))
-        .unwrap_or(false);
-    if let Some(line) = tty.read_available_at(now_ms, timeout_expired, max_len) {
-        if let Some(pid) = pid {
-            tty.clear_waiter(pid);
-        }
+    if let Some(line) = tty.read_available_at(now_ms, has_expired, max_len) {
         return ReadOutcome::Ready(line);
     }
     match tty.read_deadline_ms(now_ms) {
@@ -673,6 +626,9 @@ pub fn set_termios_bytes(bytes: &[u8]) -> Result<(), ()> {
     let mut guard = TTY.lock();
     let tty = guard.as_mut().expect("TTY used before initialization");
     tty.set_termios(termios);
+    drop(guard);
+    // Other settings can make input available.
+    sched::notify(Event::Terminal);
     Ok(())
 }
 
@@ -681,26 +637,9 @@ pub fn has_data() -> bool {
     guard.as_ref().map(|tty| tty.has_data()).unwrap_or(false)
 }
 
-/// Park the current process on the TTY wait-queue.
-pub fn park_current() {
-    park_current_until(None);
-}
-
-pub fn park_current_until(deadline_ms: Option<u64>) {
-    let Some(pid) = crate::process::current_pid() else {
-        return;
-    };
-    {
-        let mut guard = TTY.lock();
-        let tty = guard.as_mut().expect("TTY used before initialization");
-        tty.park(pid, deadline_ms);
-    }
-    match deadline_ms {
-        Some(deadline_ms) => {
-            crate::process::block_current(crate::process::BlockReason::WaitIoUntil(deadline_ms))
-        }
-        None => crate::process::block_current(crate::process::BlockReason::WaitIo),
-    }
+pub fn has_incomplete_input() -> bool {
+    let guard = TTY.lock();
+    guard.as_ref().is_some_and(Tty::has_incomplete_input)
 }
 
 pub fn foreground_pgrp() -> Pid {

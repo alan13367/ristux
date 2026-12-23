@@ -1063,7 +1063,7 @@ fn check_host_runtime_syscalls() -> bool {
 
     let mut cpu = u32::MAX;
     let mut node = u32::MAX;
-    if sys::getcpu(&mut cpu as *mut u32, &mut node as *mut u32) < 0 || cpu != 0 || node != 0 {
+    if sys::getcpu(&mut cpu as *mut u32, &mut node as *mut u32) < 0 || cpu >= 64 || node != 0 {
         return fail(b"host runtime syscalls");
     }
 

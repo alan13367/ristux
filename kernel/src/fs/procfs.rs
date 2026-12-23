@@ -137,7 +137,7 @@ pub fn list(directory: Ino) -> FsResult<Vec<DirectoryEntry>> {
                 entries.push(entry(name, FIRST_FILE + index as Ino, NodeKind::File));
             }
             let mut pid = 0;
-            while let Some(next) = process::next_process_pid_after(pid) {
+            while let Some(next) = process::next_process_after(pid) {
                 pid = next;
                 entries.push(entry(
                     &pid.to_string(),
@@ -213,25 +213,19 @@ fn file_text(name: &str) -> String {
 }
 
 fn process_text(pid: process::Pid, name: &str) -> Option<String> {
-    let (program, state, parent, exit_status) = process::get_process_info(pid)?;
+    let info = process::info(pid)?;
     if name == "cmdline" {
-        return Some(format!("{program}\0"));
+        return Some(format!("{}\0", info.name));
     }
-    let state = match state {
-        process::ProcessState::Ready => "ready",
-        process::ProcessState::Running => "running",
-        process::ProcessState::Blocked(_) => "blocked",
-        process::ProcessState::Stopped(_) => "stopped",
-        process::ProcessState::Zombie(_) => "zombie",
-    };
     let or_dash = |value: Option<String>| value.unwrap_or_else(|| String::from("-"));
     Some(format!(
-        "pid: {}\nname: {}\nstate: {}\nparent: {}\nexit: {}\n",
+        "pid: {}\nname: {}\nstate: {}\nparent: {}\nexit: {}\nthreads: {}\n",
         pid,
-        program,
-        state,
-        or_dash(parent.map(|parent| parent.to_string())),
-        or_dash(exit_status.map(|status| status.to_string()))
+        info.name,
+        info.state,
+        or_dash(info.parent.map(|parent| parent.to_string())),
+        or_dash(info.exit_status.map(|status| status.to_string())),
+        info.threads
     ))
 }
 

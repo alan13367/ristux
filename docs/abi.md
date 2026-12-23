@@ -83,11 +83,20 @@ yescrypt (`$y$`), the default of some distributions, is not supported.
 
 ## Scheduling and Threads
 
-User processes are preempted by timer interrupts and may also yield explicitly
-with `sched_yield`. For now, userspace dispatch is intentionally constrained to
-the bootstrap CPU; application processors run kernel idle/IPI paths only. Kernel
-self-tests assert this contract by requiring one userspace CPU and zero
-non-bootstrap userspace dispatches.
+Programs run on all CPUs, up to eight. The boot option `maxcpus=<n>` uses fewer.
+They are preempted by timer interrupts and may also yield with `sched_yield`.
+
+Threads share a CPU by weight, which follows from the `nice` value as on Linux: 0 gets
+three times as much as 5. `SCHED_BATCH` and `SCHED_IDLE` work as well. `SCHED_FIFO` and
+`SCHED_RR` come before all of these and need root. If others wait, they leave them 10 ms
+of every 200 ms. Children and new threads inherit the policy, the `nice` value, and the
+allowed CPUs, unless `SCHED_RESET_ON_FORK` is set.
+
+The threads of a process share its memory, files, working directory, umask, user,
+and signal handlers. Each thread has its own signal mask, FS base, and GS base.
+`getpid` returns the same number in all of them, and `gettid` a different one,
+except in the first thread. A program ends when its first thread ends, or when any
+thread calls `exit_group`. `execve` ends the other threads.
 
 `clone` creates processes, not threads. It accepts `SIGCHLD` with an optional
 `CLONE_SETTLS`, which sets the child's FS base. Flags that share state, such as
@@ -95,7 +104,9 @@ non-bootstrap userspace dispatches.
 
 Threads are created with the Ristux-specific `ristux_thread_create` call. Its
 arguments are the entry point, one argument for it, the stack top, the FS base,
-and an address that the kernel clears and wakes when the thread exits. The
+and an address where the kernel stores the id of the thread, and which it clears
+and wakes when the thread exits. `wait4` with that id then returns the exit status
+once; `wait4` for any child ignores threads. The
 `pthread_create` and `pthread_join` functions in the `libc` overlay, and so
 `std::thread`, are built on it.
 
@@ -124,14 +135,14 @@ The current Linux-like syscall surface is:
 | 4 | `stat` | Writes the Ristux Linux-compatible stat layout below. |
 | 5 | `fstat` | Descriptor metadata. |
 | 6 | `lstat` | Symlink metadata without final-target traversal. |
-| 7 | `poll` | Readiness for regular files, TTY, pipes, and sockets. |
+| 7 | `poll` | Readiness for regular files, TTY, pipes, and sockets, up to 4096 descriptors. |
 | 8 | `lseek` | `SEEK_SET`, `SEEK_CUR`, and `SEEK_END`. Descriptors made by `dup` and `fork` share the position. `ESPIPE` for pipes and terminals. |
 | 9 | `mmap` | Anonymous, private file-backed, and shared file-backed mappings. |
 | 10 | `mprotect` | No-access/read/read-write page permission changes. |
 | 11 | `munmap` | Unmaps page-aligned mmap ranges. |
 | 12 | `brk` | Sets the heap break. Threads share it, and lowering it unmaps memory, so callers must serialize their calls. |
 | 13 | `rt_sigaction` | Installs one handler pointer per signal; supports `SA_RESTART` and `SA_NOCLDSTOP` for `SIGCHLD`. |
-| 14 | `rt_sigprocmask` | Reads and updates the current process signal mask. |
+| 14 | `rt_sigprocmask` | Reads and updates the signal mask of the thread. |
 | 15 | `rt_sigreturn` | Returns from a delivered signal frame. |
 | 16 | `ioctl` | Terminal requests, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `BLKGETSIZE64`, `BLKSSZGET`, `BLKRRPART`, and `HDIO_GET_IDENTITY` (SATA only) on disks. Others give `ENOTTY`. |
 | 17 | `pread64` | Positioned file read without changing descriptor offset. |
@@ -191,9 +202,9 @@ The current Linux-like syscall surface is:
 | 95 | `umask` | Sets the process mask and returns the previous mask. |
 | 96 | `gettimeofday` | Wall-clock time to the microsecond. |
 | 97 | `getrlimit` | Reports kernel process limits for `RLIMIT_CORE` and `RLIMIT_NOFILE`. |
-| 98 | `getrusage` | Reports self/thread user time from kernel uptime ticks and zeroed child usage counters. |
+| 98 | `getrusage` | Time on a CPU, all counted as user time, for the process, its children, or the thread. The other fields are 0. |
 | 99 | `sysinfo` | Uptime and memory totals. |
-| 100 | `times` | Returns boot-relative process-accounting ticks at `_SC_CLK_TCK` frequency. |
+| 100 | `times` | Time on a CPU of the process and its children, all counted as user time, in units of 10 ms. |
 | 102 | `getuid` | Real uid. |
 | 104 | `getgid` | Real gid. |
 | 105 | `setuid` | Credential update with permission checks. |
@@ -214,7 +225,16 @@ The current Linux-like syscall surface is:
 | 132 | `utime` | Sets access and modification time from `struct utimbuf`, or to now. |
 | 137 | `statfs` | Reports filesystem block/inode capacity and availability for a path. |
 | 138 | `fstatfs` | Reports filesystem block/inode capacity and availability for a descriptor. |
-| 158 | `arch_prctl` | `ARCH_SET_FS` and `ARCH_GET_FS` for thread-local storage. |
+| 140 | `getpriority` | Threads, process groups, and users. Returns 20 minus the `nice` value. |
+| 141 | `setpriority` | Lowering the value needs root. |
+| 142 | `sched_setparam` | Real-time priority. |
+| 143 | `sched_getparam` | Real-time priority. |
+| 144 | `sched_setscheduler` | `SCHED_OTHER`, `SCHED_BATCH`, `SCHED_IDLE`, `SCHED_FIFO`, and `SCHED_RR`, with `SCHED_RESET_ON_FORK`. |
+| 145 | `sched_getscheduler` | The policy of a thread. |
+| 146 | `sched_get_priority_max` | 99 for the real-time policies, otherwise 0. |
+| 147 | `sched_get_priority_min` | 1 for the real-time policies, otherwise 0. |
+| 148 | `sched_rr_get_interval` | 100 ms for `SCHED_RR`, 3 ms for normal threads. |
+| 158 | `arch_prctl` | `ARCH_SET_FS`, `ARCH_GET_FS`, `ARCH_SET_GS`, and `ARCH_GET_GS`. |
 | 160 | `setrlimit` | Updates supported per-process resource limits. |
 | 162 | `sync` | `fsync` for all filesystems and disks. |
 | 165 | `mount` | Root only. `ext2` from a disk or partition, and `tmpfs`. The flags and options are ignored. |
@@ -224,11 +244,12 @@ The current Linux-like syscall surface is:
 | 186 | `gettid` | Current thread id. |
 | 201 | `time` | Seconds since Unix epoch. |
 | 202 | `futex` | `FUTEX_WAIT` with optional timeout, and `FUTEX_WAKE`. |
-| 204 | `sched_getaffinity` | Current process only; reports the CPUs that run user programs. |
+| 203 | `sched_setaffinity` | CPUs that a thread may use. At least one must exist. |
+| 204 | `sched_getaffinity` | CPUs that a thread may use and that exist. |
 | 217 | `getdents64` | Directory iteration. |
 | 218 | `set_tid_address` | Sets the address cleared when the thread exits. |
 | 221 | `fadvise64` | Accepted as a hint without effect. |
-| 228 | `clock_gettime` | Realtime and monotonic clocks, to the nanosecond. |
+| 228 | `clock_gettime` | Realtime and monotonic clocks, and the time that the process or thread spent on a CPU, to the nanosecond. |
 | 229 | `clock_getres` | Always one nanosecond. Sleeps end on a timer tick of 10 ms. |
 | 231 | `exit_group` | Terminates all threads of the process. |
 | 235 | `utimes` | Sets access and modification time from `struct timeval[2]`, or to now. |
@@ -250,7 +271,7 @@ The current Linux-like syscall surface is:
 | 292 | `dup3` | Duplicates a descriptor with optional `O_CLOEXEC`. |
 | 293 | `pipe2` | Creates a pipe with optional `O_NONBLOCK` and `O_CLOEXEC`. |
 | 302 | `prlimit64` | Reads and updates the supported resource limits. |
-| 309 | `getcpu` | Always reports CPU 0. |
+| 309 | `getcpu` | The CPU that runs the caller. The node is always 0. |
 | 316 | `renameat2` | Supports no flags or `RENAME_NOREPLACE`. |
 | 318 | `getrandom` | Kernel entropy bytes. |
 | 326 | `copy_file_range` | Copies between regular files; flags must be 0. |
@@ -394,11 +415,22 @@ Records are padded to 8-byte alignment. `d_off` is the next directory offset.
 
 ## Signals
 
-Signals are delivered on the interrupted user stack. The kernel builds a small
-saved frame and jumps to the installed handler trampoline. Rust probes install
-raw handler entry points and call `rt_sigreturn` with the saved frame pointer.
-Signal masks are tracked in the process model, but only the current handler
-path is guaranteed.
+A signal for a process goes to any thread that does not block it. The thread
+handles it before it returns from the kernel to the program.
+
+A handler runs on the stack of the program, 128 bytes below the stack pointer. It
+gets the signal number and a pointer to a frame with the registers, the signal
+mask, and the FPU state, and must end with `rt_sigreturn` and that pointer. This
+differs from Linux, which has a restorer function and another frame.
+
+When a handler interrupts a call that waits, the call returns `EINTR`. With
+`SA_RESTART`, these start again instead: `read`, `write`, `readv`, `wait4`,
+`accept`, `recvfrom`, `connect`, `flock`, and `futex`, unless they have a time
+limit. A signal without a handler, such as a stop and a later `SIGCONT`, is not
+noticed by the program; a call with a time limit keeps the limit.
+
+Errors in a program, such as a bad address, always give a signal to the thread that
+caused them, even if it blocks or ignores that signal.
 
 ## Current Limits
 
@@ -410,6 +442,5 @@ These are explicit non-guarantees of the current ABI:
   on unmap.
 - There is no dynamic linking at program start.
 - `fcntl` has no record locks (`F_SETLK`). `flock` works.
-- User programs run on one CPU, whatever the number of CPUs started.
 - Socket coverage is enough for the current TCP/UDP fixtures, not a complete
   POSIX networking ABI.

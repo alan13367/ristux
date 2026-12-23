@@ -5,9 +5,9 @@ use core::ptr;
 
 use super::{pci, virtio_blk::BlockError};
 use crate::{
-    arch::x86_64::tsc,
     memory::paging::{self, DeviceMemory, virt_to_phys},
-    sync::spinlock::SpinLock,
+    sched,
+    sync::mutex::{Mutex, Rank},
 };
 
 const CLASS_AHCI: u32 = 0x01_06_01;
@@ -81,7 +81,7 @@ pub struct Disk {
     identity: [u8; SECTOR],
 }
 
-static DISK: SpinLock<Option<Disk>> = SpinLock::new(None);
+static DISK: Mutex<Option<Disk>> = Mutex::new(Rank::DiskDriver, None);
 
 /// Uses the first SATA disk.
 pub fn init() {
@@ -161,7 +161,7 @@ fn take_from_firmware(base: usize) {
         return;
     }
     write(base + HANDOFF, read(base + HANDOFF) | HANDOFF_SYSTEM_OWNS);
-    if !wait_ms(2_000, || read(base + HANDOFF) & HANDOFF_FIRMWARE_OWNS == 0) {
+    if !sched::poll_until(2_000, || read(base + HANDOFF) & HANDOFF_FIRMWARE_OWNS == 0) {
         crate::println!("AHCI: firmware did not release the controller.");
     }
 }
@@ -275,7 +275,7 @@ impl Disk {
             (table >> 32) as u32,
         ]);
 
-        if !wait_ms(1_000, || read(self.port + TASK_FILE) & BUSY_OR_REQUEST == 0) {
+        if !sched::poll_until(1_000, || read(self.port + TASK_FILE) & BUSY_OR_REQUEST == 0) {
             self.restart();
             return Err(BlockError::IoError);
         }
@@ -284,7 +284,7 @@ impl Disk {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         write(self.port + COMMAND_ISSUE, 1);
         let failed = || read(self.port + INTERRUPT_STATUS) & ANY_ERROR != 0;
-        let finished = wait_ms(COMMAND_TIMEOUT_MS, || {
+        let finished = sched::poll_until(COMMAND_TIMEOUT_MS, || {
             read(self.port + COMMAND_ISSUE) & 1 == 0 || failed()
         });
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -305,9 +305,9 @@ impl Disk {
     fn stop(&self) -> bool {
         let command = self.port + COMMAND;
         write(command, read(command) & !START);
-        let list_stopped = wait_ms(500, || read(command) & LIST_RUNNING == 0);
+        let list_stopped = sched::poll_until(500, || read(command) & LIST_RUNNING == 0);
         write(command, read(command) & !FIS_RECEIVE);
-        list_stopped && wait_ms(500, || read(command) & FIS_RUNNING == 0)
+        list_stopped && sched::poll_until(500, || read(command) & FIS_RUNNING == 0)
     }
 
     fn start(&self) {
@@ -315,7 +315,7 @@ impl Disk {
         write(self.port + SATA_ERROR, u32::MAX);
         write(self.port + INTERRUPT_STATUS, u32::MAX);
         write(command, read(command) | FIS_RECEIVE);
-        wait_ms(1_000, || read(self.port + TASK_FILE) & BUSY_OR_REQUEST == 0);
+        sched::poll_until(1_000, || read(self.port + TASK_FILE) & BUSY_OR_REQUEST == 0);
         write(command, read(command) | START);
     }
 
@@ -323,16 +323,6 @@ impl Disk {
         self.stop();
         self.start();
     }
-}
-
-fn wait_ms(limit: u64, mut done: impl FnMut() -> bool) -> bool {
-    for _ in 0..limit * 100 {
-        if done() {
-            return true;
-        }
-        tsc::delay_us(10);
-    }
-    done()
 }
 
 fn read(address: usize) -> u32 {

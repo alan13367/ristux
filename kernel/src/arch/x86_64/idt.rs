@@ -4,17 +4,18 @@ use core::{
 };
 
 use super::gdt;
-use crate::memory::uaccess;
+use crate::{memory::uaccess, signal::Signal};
 
 const IDT_ENTRIES: usize = 256;
 const INTERRUPT_GATE: u16 = 0x8e00;
+/// Programs may use this one with an instruction.
+const USER_INTERRUPT_GATE: u16 = 0xee00;
 /// Trap, interrupt, direction, I/O privilege, nested task, and alignment check.
 const SYSCALL_CLEARED_FLAGS: u64 = 0x4_7700;
 
 global_asm!(
     r#"
-.macro cpu_exception_stub dispatch
-    cld
+.macro push_registers
     push r15
     push r14
     push r13
@@ -30,10 +31,9 @@ global_asm!(
     push rcx
     push rbx
     push rax
-    mov rdi, rsp
-    sub rsp, 8
-    call \dispatch
-    add rsp, 8
+.endm
+
+.macro pop_registers
     pop rax
     pop rbx
     pop rcx
@@ -49,14 +49,61 @@ global_asm!(
     pop r13
     pop r14
     pop r15
-    add rsp, 8
-    iretq
+    add rsp, 8                       // the error code
 .endm
 
-.global timer_interrupt_stub
-timer_interrupt_stub:
-    push 0
-    cpu_exception_stub timer_interrupt_dispatch
+// The stack already holds an error code. The registers on it form a `TrapFrame`.
+.macro enter_kernel dispatch
+    test byte ptr [rsp + 16], 3      // cs: did this interrupt a program?
+    jz 1f
+    swapgs
+1:
+    push_registers
+    pushfq                           // clears the direction and alignment flags;
+    and dword ptr [rsp], ~0x40400    // the latter would allow access to programs
+    popfq
+    mov rdi, rsp
+    sub rsp, 8
+    call \dispatch
+    add rsp, 8
+    jmp return_from_interrupt
+.endm
+
+return_from_interrupt:
+    test byte ptr [rsp + 136], 3
+    jnz return_to_user
+    pop_registers
+    iretq
+
+// The only way back to a program, also for new threads. rsp: a `TrapFrame`.
+.global return_to_user
+return_to_user:
+    cli
+    mov rdi, rsp
+    sub rsp, 8
+    call before_return_to_user
+    add rsp, 8
+    pop_registers
+    swapgs
+    iretq
+
+.global linux_syscall_entry
+linux_syscall_entry:
+    swapgs
+    mov gs:[8], rsp                  // see `sched::Cpu`
+    mov rsp, gs:[16]
+    push 0x2b                        // ss
+    push qword ptr gs:[8]            // rsp
+    push r11                         // rflags
+    push 0x33                        // cs
+    push rcx                         // rip
+    push 0                           // error code
+    push_registers
+    mov rdi, rsp
+    sub rsp, 8
+    call linux_syscall_dispatch_frame
+    add rsp, 8
+    jmp return_to_user
 
 /* A spurious interrupt must not be acknowledged. */
 .global spurious_interrupt_stub
@@ -66,70 +113,105 @@ spurious_interrupt_stub:
 .global divide_error_stub
 divide_error_stub:
     push 0
-    cpu_exception_stub divide_error_dispatch
+    enter_kernel divide_error_dispatch
 
-.global invalid_opcode_stub
-invalid_opcode_stub:
+.global debug_stub
+debug_stub:
     push 0
-    cpu_exception_stub invalid_opcode_dispatch
-
-.global general_protection_fault_stub
-general_protection_fault_stub:
-    cpu_exception_stub general_protection_fault_dispatch
-
-.global page_fault_stub
-page_fault_stub:
-    cpu_exception_stub page_fault_dispatch
+    enter_kernel debug_dispatch
 
 .global breakpoint_stub
 breakpoint_stub:
     push 0
-    cpu_exception_stub breakpoint_dispatch
+    enter_kernel breakpoint_dispatch
+
+.global invalid_opcode_stub
+invalid_opcode_stub:
+    push 0
+    enter_kernel invalid_opcode_dispatch
 
 .global double_fault_stub
 double_fault_stub:
-    cpu_exception_stub double_fault_dispatch
+    enter_kernel double_fault_dispatch
 
 .global stack_segment_fault_stub
 stack_segment_fault_stub:
-    cpu_exception_stub stack_segment_fault_dispatch
+    enter_kernel stack_segment_fault_dispatch
+
+.global general_protection_fault_stub
+general_protection_fault_stub:
+    enter_kernel general_protection_fault_dispatch
+
+.global page_fault_stub
+page_fault_stub:
+    enter_kernel page_fault_dispatch
+
+.global fpu_error_stub
+fpu_error_stub:
+    push 0
+    enter_kernel fpu_error_dispatch
+
+.global alignment_check_stub
+alignment_check_stub:
+    enter_kernel alignment_check_dispatch
+
+.global simd_error_stub
+simd_error_stub:
+    push 0
+    enter_kernel simd_error_dispatch
+
+.global timer_interrupt_stub
+timer_interrupt_stub:
+    push 0
+    enter_kernel timer_interrupt_dispatch
 
 .global keyboard_interrupt_stub
 keyboard_interrupt_stub:
     push 0
-    cpu_exception_stub keyboard_interrupt_dispatch
+    enter_kernel keyboard_interrupt_dispatch
 
 .global serial_interrupt_stub
 serial_interrupt_stub:
     push 0
-    cpu_exception_stub serial_interrupt_dispatch
+    enter_kernel serial_interrupt_dispatch
 
-.global tlb_shootdown_interrupt_stub
-tlb_shootdown_interrupt_stub:
+.global flush_interrupt_stub
+flush_interrupt_stub:
     push 0
-    cpu_exception_stub tlb_shootdown_interrupt_dispatch
+    enter_kernel flush_interrupt_dispatch
 
 .global reschedule_interrupt_stub
 reschedule_interrupt_stub:
     push 0
-    cpu_exception_stub reschedule_interrupt_dispatch
+    enter_kernel reschedule_interrupt_dispatch
+
+.global halt_interrupt_stub
+halt_interrupt_stub:
+    push 0
+    enter_kernel halt_interrupt_dispatch
 "#
 );
 
 unsafe extern "C" {
-    fn timer_interrupt_stub();
+    fn linux_syscall_entry();
     fn spurious_interrupt_stub();
     fn divide_error_stub();
-    fn invalid_opcode_stub();
-    fn general_protection_fault_stub();
-    fn page_fault_stub();
+    fn debug_stub();
     fn breakpoint_stub();
+    fn invalid_opcode_stub();
     fn double_fault_stub();
     fn stack_segment_fault_stub();
+    fn general_protection_fault_stub();
+    fn page_fault_stub();
+    fn fpu_error_stub();
+    fn alignment_check_stub();
+    fn simd_error_stub();
+    fn timer_interrupt_stub();
     fn keyboard_interrupt_stub();
     fn serial_interrupt_stub();
-    fn tlb_shootdown_interrupt_stub();
+    fn flush_interrupt_stub();
     fn reschedule_interrupt_stub();
+    fn halt_interrupt_stub();
 }
 
 #[repr(C)]
@@ -196,82 +278,65 @@ struct DescriptorTablePointer {
     base: u64,
 }
 
+/// All registers of whatever was interrupted. The entry code builds it on the stack.
 #[repr(C)]
-pub struct CpuExceptionInterruptFrame {
-    rax: u64,
-    rbx: u64,
-    rcx: u64,
-    rdx: u64,
-    rsi: u64,
-    rdi: u64,
-    rbp: u64,
-    r8: u64,
-    r9: u64,
-    r10: u64,
-    r11: u64,
-    r12: u64,
-    r13: u64,
-    r14: u64,
-    r15: u64,
-    error_code: u64,
-    rip: u64,
-    cs: u64,
-    rflags: u64,
-    rsp: u64,
-    ss: u64,
+#[derive(Clone, Copy)]
+pub struct TrapFrame {
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub error_code: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
 }
 
-impl CpuExceptionInterruptFrame {
-    fn is_user(&self) -> bool {
-        self.cs & 3 == 3
-    }
-
-    fn saved(&self) -> crate::process::SavedSyscallFrame {
-        crate::process::SavedSyscallFrame {
-            rax: self.rax,
-            rbx: self.rbx,
-            rcx: self.rcx,
-            rdx: self.rdx,
-            rsi: self.rsi,
-            rdi: self.rdi,
-            rbp: self.rbp,
-            r8: self.r8,
-            r9: self.r9,
-            r10: self.r10,
-            r11: self.r11,
-            r12: self.r12,
-            r13: self.r13,
-            r14: self.r14,
-            r15: self.r15,
-            rip: self.rip,
-            cs: self.cs,
-            rflags: self.rflags,
-            rsp: self.rsp,
-            ss: self.ss,
+impl TrapFrame {
+    /// Registers with which a program starts.
+    pub fn for_program(rip: u64, rsp: u64) -> Self {
+        /// Interrupts are on, and one bit is always set.
+        const RFLAGS: u64 = 0x202;
+        Self {
+            rax: 0,
+            rbx: 0,
+            rcx: 0,
+            rdx: 0,
+            rsi: 0,
+            rdi: 0,
+            rbp: 0,
+            r8: 0,
+            r9: 0,
+            r10: 0,
+            r11: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            error_code: 0,
+            rip,
+            cs: gdt::user_code_selector().into(),
+            rflags: RFLAGS,
+            rsp,
+            ss: gdt::user_data_selector().into(),
         }
     }
 
-    fn apply_saved(&mut self, saved: crate::process::SavedSyscallFrame) {
-        self.rax = saved.rax;
-        self.rbx = saved.rbx;
-        self.rcx = saved.rcx;
-        self.rdx = saved.rdx;
-        self.rsi = saved.rsi;
-        self.rdi = saved.rdi;
-        self.rbp = saved.rbp;
-        self.r8 = saved.r8;
-        self.r9 = saved.r9;
-        self.r10 = saved.r10;
-        self.r11 = saved.r11;
-        self.r12 = saved.r12;
-        self.r13 = saved.r13;
-        self.r14 = saved.r14;
-        self.r15 = saved.r15;
-        self.rip = saved.rip;
-        self.cs = saved.cs;
-        self.rflags = saved.rflags;
-        self.rsp = saved.rsp;
-        self.ss = saved.ss;
+    pub fn is_user(&self) -> bool {
+        self.cs & 3 == 3
     }
 }
 
@@ -281,7 +346,12 @@ pub fn init() {
     unsafe {
         let idt = ptr::addr_of_mut!(IDT);
         (*idt).set_handler(0, divide_error_stub as *const () as u64);
-        (*idt).set_handler(3, breakpoint_stub as *const () as u64);
+        (*idt).set_handler(1, debug_stub as *const () as u64);
+        (*idt).entries[3].set_handler_addr_with_options(
+            breakpoint_stub as *const () as u64,
+            0,
+            USER_INTERRUPT_GATE,
+        );
         (*idt).set_handler(6, invalid_opcode_stub as *const () as u64);
         (*idt).set_handler_with_ist(
             8,
@@ -291,6 +361,9 @@ pub fn init() {
         (*idt).set_handler(12, stack_segment_fault_stub as *const () as u64);
         (*idt).set_handler(13, general_protection_fault_stub as *const () as u64);
         (*idt).set_handler(14, page_fault_stub as *const () as u64);
+        (*idt).set_handler(16, fpu_error_stub as *const () as u64);
+        (*idt).set_handler(17, alignment_check_stub as *const () as u64);
+        (*idt).set_handler(19, simd_error_stub as *const () as u64);
         (*idt).set_handler(
             super::interrupts::TIMER_VECTOR as usize,
             timer_interrupt_stub as *const () as u64,
@@ -312,9 +385,16 @@ pub fn init() {
         ] {
             (*idt).set_handler(vector as usize, spurious_interrupt_stub as *const () as u64);
         }
-        (*idt).set_handler(0xf0, tlb_shootdown_interrupt_stub as *const () as u64);
         (*idt).set_handler(
-            crate::sched::reschedule_ipi_vector() as usize,
+            crate::sched::FLUSH_VECTOR.into(),
+            flush_interrupt_stub as *const () as u64,
+        );
+        (*idt).set_handler(
+            crate::sched::HALT_VECTOR.into(),
+            halt_interrupt_stub as *const () as u64,
+        );
+        (*idt).set_handler(
+            crate::sched::RESCHEDULE_VECTOR.into(),
             reschedule_interrupt_stub as *const () as u64,
         );
 
@@ -324,10 +404,12 @@ pub fn init() {
     crate::println!("IDT initialized.");
 }
 
-pub fn load() {
+/// Prepares another CPU. The first one has filled the table.
+pub fn init_cpu() {
     unsafe {
         load_idt();
     }
+    install_linux_syscall();
 }
 
 unsafe fn load_idt() {
@@ -349,78 +431,96 @@ pub fn trigger_breakpoint() {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn breakpoint_dispatch(_frame: &mut CpuExceptionInterruptFrame) {
-    crate::println!("breakpoint exception");
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn double_fault_dispatch(frame: &mut CpuExceptionInterruptFrame) -> ! {
-    panic!(
-        "double fault exception, error code {:#x}, rip {:#x}",
-        frame.error_code, frame.rip
-    );
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn stack_segment_fault_dispatch(frame: &mut CpuExceptionInterruptFrame) {
-    panic!(
-        "stack segment fault exception, error code {:#x}, rip {:#x}",
-        frame.error_code, frame.rip
-    );
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn divide_error_dispatch(frame: &mut CpuExceptionInterruptFrame) {
-    if terminate_user_exception(
-        frame,
-        crate::signal::Signal::Fpe.number(),
-        "SIGFPE",
-        frame.rip,
-    ) {
-        return;
+extern "C" fn breakpoint_dispatch(frame: &mut TrapFrame) {
+    if frame.is_user() {
+        crate::process::raise(Signal::Trap, true);
+    } else {
+        crate::println!("breakpoint exception");
     }
-    panic!("divide error exception at rip {:#x}", frame.rip);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn invalid_opcode_dispatch(frame: &mut CpuExceptionInterruptFrame) {
-    if terminate_user_exception(
-        frame,
-        crate::signal::Signal::Ill.number(),
-        "SIGILL",
-        frame.rip,
-    ) {
-        return;
+extern "C" fn double_fault_dispatch(frame: &mut TrapFrame) -> ! {
+    panic!("double fault, rip {:#x}, rsp {:#x}", frame.rip, frame.rsp);
+}
+
+/// Allows interrupts again, unless the interrupted code did not.
+fn restore_interrupts(frame: &TrapFrame) {
+    const INTERRUPTS: u64 = 1 << 9;
+    if frame.rflags & INTERRUPTS != 0 {
+        super::instructions::enable_interrupts();
     }
-    panic!("invalid opcode exception at rip {:#x}", frame.rip);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn general_protection_fault_dispatch(frame: &mut CpuExceptionInterruptFrame) {
-    if terminate_user_exception(
-        frame,
-        crate::signal::Signal::Segv.number(),
-        "SIGSEGV",
-        frame.rip,
-    ) {
-        return;
+/// Gives a program a signal for an exception. The kernel itself must not cause any.
+fn raise_or_panic(frame: &TrapFrame, exception: &str, signal: Signal, addr: u64) {
+    if !frame.is_user() {
+        panic!(
+            "{} at {:#x}, error code {:#x}, rip {:#x}",
+            exception, addr, frame.error_code, frame.rip
+        );
     }
-    panic!(
-        "general protection fault exception, error code {:#x}, rip {:#x}",
-        frame.error_code, frame.rip
-    );
+    crate::process::raise(signal, true);
+    if crate::process::signal_action(signal).handler == crate::signal::DEFAULT_HANDLER {
+        crate::println!(
+            "Process pid {} terminated by {} at {:#x}, error code {:#x}",
+            crate::process::current_pid().unwrap_or(0),
+            signal.name(),
+            addr,
+            frame.error_code
+        );
+    }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn page_fault_dispatch(frame: &mut CpuExceptionInterruptFrame) {
+extern "C" fn divide_error_dispatch(frame: &mut TrapFrame) {
+    raise_or_panic(frame, "divide error", Signal::Fpe, frame.rip);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn debug_dispatch(frame: &mut TrapFrame) {
+    raise_or_panic(frame, "debug exception", Signal::Trap, frame.rip);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn invalid_opcode_dispatch(frame: &mut TrapFrame) {
+    raise_or_panic(frame, "invalid opcode", Signal::Ill, frame.rip);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn stack_segment_fault_dispatch(frame: &mut TrapFrame) {
+    raise_or_panic(frame, "stack segment fault", Signal::Bus, frame.rip);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn general_protection_fault_dispatch(frame: &mut TrapFrame) {
+    raise_or_panic(frame, "general protection fault", Signal::Segv, frame.rip);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fpu_error_dispatch(frame: &mut TrapFrame) {
+    raise_or_panic(frame, "x87 error", Signal::Fpe, frame.rip);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn alignment_check_dispatch(frame: &mut TrapFrame) {
+    raise_or_panic(frame, "alignment check", Signal::Bus, frame.rip);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn simd_error_dispatch(frame: &mut TrapFrame) {
+    raise_or_panic(frame, "SIMD error", Signal::Fpe, frame.rip);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn page_fault_dispatch(frame: &mut TrapFrame) {
     let fault_addr: u64;
     unsafe {
         asm!("mov {}, cr2", out(reg) fault_addr, options(nomem, nostack, preserves_flags));
     }
-
+    restore_interrupts(frame);
     // The kernel touches memory of programs only in one place.
     let is_copy = uaccess::is_copy(frame.rip);
-    uaccess::forbid();
     if (frame.is_user() || is_copy)
         && crate::process::handle_page_fault(fault_addr as usize, frame.error_code)
     {
@@ -430,154 +530,64 @@ pub extern "C" fn page_fault_dispatch(frame: &mut CpuExceptionInterruptFrame) {
         frame.rip = uaccess::after_fault();
         return;
     }
-
-    if terminate_user_exception(
-        frame,
-        crate::signal::Signal::Segv.number(),
-        "SIGSEGV",
-        fault_addr,
-    ) {
-        return;
-    }
-
-    panic!(
-        "page fault exception at {:#x}, error code {:#x}, rip {:#x}",
-        fault_addr, frame.error_code, frame.rip
-    );
+    raise_or_panic(frame, "page fault", Signal::Segv, fault_addr);
 }
 
+/// Lets others run and handles signals, until there is no reason left to stay in the
+/// kernel. Interrupts are off, so that nothing is missed.
 #[unsafe(no_mangle)]
-pub extern "C" fn timer_interrupt_dispatch(frame: &mut CpuExceptionInterruptFrame) {
-    super::interrupts::timer_tick();
-    if !frame.is_user() {
-        return;
-    }
-
-    crate::process::save_current_fpu();
-    let mut saved = frame.saved();
-    if crate::sched::preempt_current_user_frame(&mut saved) {
-        frame.apply_saved(saved);
-    }
-    crate::process::restore_current_fpu();
-}
-
-fn terminate_user_exception(
-    frame: &mut CpuExceptionInterruptFrame,
-    signal: u8,
-    signal_name: &str,
-    fault_addr: u64,
-) -> bool {
-    if !frame.is_user() {
-        return false;
-    }
-    let Some(pid) = crate::process::current_pid() else {
-        panic!(
-            "user exception {} at {:#x}, error code {:#x}, without a current process",
-            signal_name, fault_addr, frame.error_code
-        );
-    };
-
-    crate::process::kill_current(128 + signal as i32);
-    crate::println!(
-        "Process pid {} terminated by {} at {:#x}, error code {:#x}",
-        pid,
-        signal_name,
-        fault_addr,
-        frame.error_code
-    );
-    let mut saved = frame.saved();
-    let _ = crate::sched::yield_to_runnable_frame(&mut saved);
-    frame.apply_saved(saved);
-    true
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn keyboard_interrupt_dispatch(_frame: &mut CpuExceptionInterruptFrame) {
-    super::interrupts::keyboard_interrupt();
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn serial_interrupt_dispatch(_frame: &mut CpuExceptionInterruptFrame) {
-    super::interrupts::serial_interrupt();
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn tlb_shootdown_interrupt_dispatch(_frame: &mut CpuExceptionInterruptFrame) {
-    unsafe {
-        let cr3: usize;
-        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
-        asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
-        crate::smp::acknowledge_tlb_shootdown();
-        super::apic::end_of_interrupt();
+extern "C" fn before_return_to_user(frame: &mut TrapFrame) {
+    loop {
+        if crate::sched::needs_schedule() {
+            crate::sched::schedule();
+        } else if crate::sched::current().is_some_and(|thread| thread.is_interrupted()) {
+            crate::syscall::linux::handle_signals(frame, None);
+        } else {
+            return;
+        }
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn reschedule_interrupt_dispatch(_frame: &mut CpuExceptionInterruptFrame) {
-    crate::sched::handle_reschedule_ipi();
+extern "C" fn timer_interrupt_dispatch(_frame: &mut TrapFrame) {
+    crate::sched::in_interrupt(super::interrupts::timer_tick);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn keyboard_interrupt_dispatch(_frame: &mut TrapFrame) {
+    crate::sched::in_interrupt(super::interrupts::keyboard_interrupt);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn serial_interrupt_dispatch(_frame: &mut TrapFrame) {
+    crate::sched::in_interrupt(super::interrupts::serial_interrupt);
+}
+
+/// Another CPU has changed page tables that this one uses.
+#[unsafe(no_mangle)]
+extern "C" fn flush_interrupt_dispatch(_frame: &mut TrapFrame) {
+    crate::sched::flush_if_wanted();
     super::apic::end_of_interrupt();
+}
+
+/// Another CPU wants this one to enter the kernel. What it should do there is noted
+/// elsewhere, and found on the way back to the program.
+#[unsafe(no_mangle)]
+extern "C" fn reschedule_interrupt_dispatch(_frame: &mut TrapFrame) {
+    super::apic::end_of_interrupt();
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn halt_interrupt_dispatch(_frame: &mut TrapFrame) -> ! {
+    super::instructions::disable_interrupts();
+    loop {
+        super::instructions::halt();
+    }
 }
 
 const IA32_STAR: u32 = 0xc000_0081;
 const IA32_LSTAR: u32 = 0xc000_0082;
 const IA32_FMASK: u32 = 0xc000_0084;
-
-global_asm!(
-    r#"
-.global linux_syscall_entry
-linux_syscall_entry:
-    cld
-    swapgs
-    mov gs:[8], rsp                  // save user rsp
-    mov rsp, gs:[16]                 // switch to per-cpu kernel stack
-    // Build SyscallInterruptFrame on kernel stack so we return via iretq, just
-    // like an interrupt. CPU-frame portion first (high addresses):
-    push 0x2B                        // ss = USER_DATA_SELECTOR (0x28 | 3)
-    push qword ptr gs:[8]            // rsp = saved user rsp
-    push r11                         // rflags = saved by syscall in r11
-    push 0x33                        // cs = USER_CODE_SELECTOR (0x30 | 3)
-    push rcx                         // rip = saved by syscall in rcx
-    // General-purpose register portion (matches `SyscallInterruptFrame`):
-    push r15
-    push r14
-    push r13
-    push r12
-    push r11
-    push r10
-    push r9
-    push r8
-    push rbp
-    push rdi
-    push rsi
-    push rdx
-    push rcx
-    push rbx
-    push rax
-    mov rdi, rsp
-    call linux_syscall_dispatch_frame
-    pop rax
-    pop rbx
-    pop rcx
-    pop rdx
-    pop rsi
-    pop rdi
-    pop rbp
-    pop r8
-    pop r9
-    pop r10
-    pop r11
-    pop r12
-    pop r13
-    pop r14
-    pop r15
-    swapgs
-    iretq
-"#
-);
-
-unsafe extern "C" {
-    fn linux_syscall_entry();
-}
 
 pub fn install_linux_syscall() {
     unsafe {

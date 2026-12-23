@@ -31,7 +31,7 @@ case "$SCENARIO" in
     COMMANDS=("true")
     EXPECTS=(
       "Kernel self-test harness passed"
-      "1 userspace CPU(s)"
+      "userspace CPU(s)"
       "TTY canonical line ready: true"
     )
     ;;
@@ -219,13 +219,14 @@ case "$SCENARIO" in
     ;;
   ext2-reboot)
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-2}"
-    COMMANDS=("cc_ext2")
+    COMMANDS=("cc_ext2" "sync && echo everything is saved")
     EXPECTS=(
       "TTY canonical line ready: cc_ext2"
       "^cc_ext2: ops ok$"
       "^cc_ext2: persist setup ok$"
       "^cc_ext2: marker ok$"
       "^cc_ext2: done$"
+      "^everything is saved$"
     )
     ;;
   pkg-reboot)
@@ -250,6 +251,10 @@ case "$SCENARIO" in
   files)
     COMMANDS=("fs_check")
     EXPECTS=("^fs_check: [0-9]* passed, 0 failed$")
+    ;;
+  processes)
+    COMMANDS=("proc_check" "__expect proc_check: " "__prompt")
+    EXPECTS=("^proc_check: [0-9]* passed, 0 failed$")
     ;;
   big-files)
     COMMANDS=("fs_check big")

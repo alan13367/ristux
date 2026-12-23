@@ -5,7 +5,17 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use crate::arch::x86_64::instructions;
+use crate::{arch::x86_64::instructions, sched};
+
+/// Set when the kernel gives up. Only the CPU that reports it goes on.
+static IS_PANICKING: AtomicBool = AtomicBool::new(false);
+const PANIC_PATIENCE: usize = 1_000_000;
+
+/// Allows the report of a panic to use the console, whoever holds its locks. Returns
+/// false if somebody already reports one.
+pub fn start_panic() -> bool {
+    !IS_PANICKING.swap(true, Ordering::SeqCst)
+}
 
 pub struct SpinLock<T> {
     locked: AtomicBool,
@@ -22,10 +32,6 @@ impl<T> SpinLock<T> {
         }
     }
 
-    pub fn into_inner(self) -> T {
-        self.value.into_inner()
-    }
-
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
         let irq_enabled = instructions::interrupts_enabled();
         if irq_enabled {
@@ -37,8 +43,18 @@ impl<T> SpinLock<T> {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            spin_loop();
+            // Only reading does not disturb the owner.
+            let mut patience = 0;
+            while self.locked.load(Ordering::Relaxed) {
+                spin_loop();
+                patience += 1;
+                if patience > PANIC_PATIENCE && IS_PANICKING.load(Ordering::Relaxed) {
+                    // The owner has stopped for good.
+                    self.locked.store(false, Ordering::Relaxed);
+                }
+            }
         }
+        sched::count_lock(true);
 
         SpinLockGuard {
             lock: self,
@@ -63,6 +79,7 @@ impl<T> SpinLock<T> {
             }
             return None;
         }
+        sched::count_lock(true);
 
         Some(SpinLockGuard {
             lock: self,
@@ -93,6 +110,7 @@ impl<T> DerefMut for SpinLockGuard<'_, T> {
 impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
+        sched::count_lock(false);
         if self.restore_interrupts {
             instructions::enable_interrupts();
         }

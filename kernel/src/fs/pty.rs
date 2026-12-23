@@ -250,6 +250,6 @@ impl Pty {
 pub fn deliver_signals() {
     let signals = core::mem::take(&mut *SIGNALS.lock());
     for (group, signal) in signals {
-        let _ = crate::signal::send_pgrp(group, signal);
+        let _ = crate::process::send_signal_to_group(group, signal);
     }
 }

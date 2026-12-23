@@ -1,5 +1,3 @@
-use crate::process;
-
 pub const DEFAULT_HANDLER: usize = 0;
 pub const IGNORE_HANDLER: usize = 1;
 
@@ -109,8 +107,15 @@ impl Signal {
         }
     }
 
-    pub const fn default_status(self) -> i32 {
-        128 + self.number() as i32
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Trap => "SIGTRAP",
+            Self::Ill => "SIGILL",
+            Self::Fpe => "SIGFPE",
+            Self::Bus => "SIGBUS",
+            Self::Segv => "SIGSEGV",
+            _ => "a signal",
+        }
     }
 
     pub const fn has_stop_default(self) -> bool {
@@ -126,57 +131,4 @@ impl Signal {
             _ => false,
         }
     }
-}
-
-pub fn init() {
-    self_test();
-}
-
-pub fn send(pid: process::Pid, signal: Signal) -> bool {
-    let delivered = match signal {
-        Signal::Cont => {
-            let continued = process::continue_process(pid);
-            let signaled = process::signal(pid, signal.default_status());
-            continued || signaled
-        }
-        _ => process::signal(pid, signal.default_status()),
-    };
-    if delivered && process::current_pid() != Some(pid) {
-        crate::println!(
-            "Signal {} delivered to pid {} with default status {}.",
-            signal.number(),
-            pid,
-            signal.default_status()
-        );
-    }
-    delivered
-}
-
-pub fn send_pgrp(pgrp: process::Pid, signal: Signal) -> bool {
-    let mut delivered = false;
-    let mut cursor = 0;
-    while let Some(pid) = process::next_pid_in_pgrp_after(pgrp, cursor) {
-        cursor = pid;
-        delivered |= send(pid, signal);
-    }
-    delivered
-}
-
-fn self_test() {
-    let parent = 1;
-    let child = process::fork(parent).expect("signal self-test fork failed");
-    if !send(child, Signal::Term) {
-        panic!("signal self-test send failed");
-    }
-    if process::wait(parent, child) != Some(Signal::Term.default_status()) {
-        panic!("signal self-test wait status failed");
-    }
-    let _ = Signal::Kill.default_status();
-    let _ = Signal::Stop.default_status();
-    let _ = Signal::Child.number();
-    let _ = Signal::Pipe.number();
-    let _ = Signal::Alarm.number();
-    let _ = Signal::Winch.number();
-    let _ = Signal::Ttin.number();
-    crate::println!("Signals self-test passed.");
 }

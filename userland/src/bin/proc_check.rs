@@ -1,0 +1,1380 @@
+//! Checks processes, threads, signals, and waiting against what Linux does.
+//!
+//! `proc_check` runs all checks, `proc_check verbose` also shows those that pass, and
+//! `proc_check speed` measures the scheduler.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+extern crate ristux_userland;
+
+use alloc::{format, vec, vec::Vec};
+use core::{
+    arch::{asm, global_asm},
+    ptr,
+    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+};
+use ristux_userland::{installer_support::cstr, sys};
+
+const EPERM: isize = -1;
+const EINTR: isize = -4;
+const EBADF: isize = -9;
+const ECHILD: isize = -10;
+const EAGAIN: isize = -11;
+const EACCES: isize = -13;
+const EINVAL: isize = -22;
+const ESRCH: isize = -3;
+const EPIPE: isize = -32;
+const ETIMEDOUT: isize = -110;
+
+const SIGINT: u8 = 2;
+const SIGTRAP: u8 = 5;
+const SIGFPE: u8 = 8;
+const SIGKILL: u8 = 9;
+const SIGUSR1: u8 = 10;
+const SIGSEGV: u8 = 11;
+const SIGUSR2: u8 = 12;
+const SIGPIPE: u8 = 13;
+const SIGTERM: u8 = 15;
+const SIGCHLD: u8 = 17;
+const SIGCONT: u8 = 18;
+const SIGSTOP: u8 = 19;
+
+const DEFAULT: usize = 0;
+const IGNORE: usize = 1;
+/// Flag of an action: interrupted calls start again.
+const RESTART: usize = 2;
+
+const BLOCK: i32 = 0;
+const UNBLOCK: i32 = 1;
+
+const NO_HANG: i32 = 1;
+const UNTRACED: i32 = 2;
+const CONTINUED: i32 = 8;
+
+const FUTEX_WAIT: i32 = 0x80;
+const FUTEX_WAKE: i32 = 0x81;
+
+const POLLIN: i16 = 1;
+const POLLNVAL: i16 = 0x20;
+
+const LOCK_EXCLUSIVE: i32 = 2;
+const LOCK_NOW: i32 = 4;
+
+const STACK: usize = 64 * 1024;
+
+struct Checks {
+    is_verbose: bool,
+    passed: usize,
+    failed: usize,
+}
+
+impl Checks {
+    fn that(&mut self, name: &str, ok: bool) {
+        if ok {
+            self.passed += 1;
+            if self.is_verbose {
+                print(&format!("proc_check: ok: {name}\n"));
+            }
+        } else {
+            self.failed += 1;
+            print(&format!("proc_check: FAILED: {name}\n"));
+        }
+    }
+
+    fn is(&mut self, name: &str, found: isize, expected: isize) {
+        self.that(
+            &format!("{name} ({found} instead of {expected})"),
+            found == expected,
+        );
+    }
+
+    /// Checks a time, which may be later than expected by some ticks of the clock.
+    fn takes(&mut self, name: &str, millis: u64, expected: u64) {
+        self.that(
+            &format!("{name} (took {millis} instead of {expected} ms)"),
+            (expected..expected + 60).contains(&millis),
+        );
+    }
+}
+
+fn print(text: &str) {
+    let _ = sys::write(1, text.as_bytes());
+}
+
+fn micros() -> u64 {
+    let mut now = sys::Timespec::default();
+    let _ = sys::clock_gettime(1, &mut now);
+    now.tv_sec as u64 * 1_000_000 + now.tv_nsec as u64 / 1000
+}
+
+fn millis() -> u64 {
+    micros() / 1000
+}
+
+fn duration(millis: u64) -> sys::Timespec {
+    sys::Timespec {
+        tv_sec: (millis / 1000) as i64,
+        tv_nsec: (millis % 1000 * 1_000_000) as i64,
+    }
+}
+
+fn sleep(millis: u64) -> isize {
+    sys::nanosleep(&duration(millis))
+}
+
+/// Runs a function in a new process, which exits with its result.
+fn spawn(f: impl FnOnce() -> i32) -> isize {
+    let pid = sys::fork();
+    if pid == 0 {
+        sys::exit_group(f());
+    }
+    pid
+}
+
+/// Waits for a process, and returns its status or an error.
+fn wait(pid: isize, options: i32) -> (isize, i32) {
+    let mut status = -1;
+    let found = sys::wait4(pid, &mut status, options, 0);
+    (found, status)
+}
+
+fn status_of(f: impl FnOnce() -> i32) -> i32 {
+    wait(spawn(f), 0).1
+}
+
+const fn exited(code: i32) -> i32 {
+    code << 8
+}
+
+fn pipe() -> [i32; 2] {
+    let mut ends = [-1; 2];
+    let _ = sys::pipe(ends.as_mut_ptr());
+    ends
+}
+
+fn close(ends: [i32; 2]) {
+    for end in ends {
+        let _ = sys::close(end);
+    }
+}
+
+fn set_action(signal: u8, handler: usize, mask: u64, restarts: bool) -> isize {
+    let flags = if restarts { RESTART } else { 0 };
+    let action = [handler, mask as usize, flags];
+    sys::rt_sigaction_raw(signal.into(), action.as_ptr() as usize)
+}
+
+fn change_mask(how: i32, signal: u8) -> isize {
+    let set = 1u64 << signal;
+    sys::rt_sigprocmask(how, &set, ptr::null_mut(), 8)
+}
+
+static HANDLED: AtomicU32 = AtomicU32::new(0);
+static LAST_SIGNAL: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn count_signal(signal: usize, frame: usize) -> ! {
+    HANDLED.fetch_add(1, Ordering::SeqCst);
+    LAST_SIGNAL.store(signal as u32, Ordering::SeqCst);
+    fill_fpu(0xdead_beef);
+    let _ = sys::rt_sigreturn(frame);
+    sys::exit_group(99)
+}
+
+extern "C" fn exit_with_signal(signal: usize, _frame: usize) -> ! {
+    sys::exit_group(signal as i32)
+}
+
+fn handler(f: extern "C" fn(usize, usize) -> !) -> usize {
+    f as *const () as usize
+}
+
+/// Puts a value into all SSE registers. The compiler uses none of them.
+fn fill_fpu(value: u64) {
+    let pair = [value, !value];
+    // SAFETY: the pointer is valid, and nothing else uses the registers.
+    unsafe {
+        asm!(
+            "movups xmm0, [{0}]", "movups xmm1, [{0}]", "movups xmm2, [{0}]",
+            "movups xmm3, [{0}]", "movups xmm4, [{0}]", "movups xmm5, [{0}]",
+            "movups xmm6, [{0}]", "movups xmm7, [{0}]", "movups xmm8, [{0}]",
+            "movups xmm9, [{0}]", "movups xmm10, [{0}]", "movups xmm11, [{0}]",
+            "movups xmm12, [{0}]", "movups xmm13, [{0}]", "movups xmm14, [{0}]",
+            "movups xmm15, [{0}]",
+            in(reg) pair.as_ptr(),
+            options(nostack)
+        );
+    }
+}
+
+fn has_fpu(value: u64) -> bool {
+    let mut found = [[0u64; 2]; 3];
+    // SAFETY: the pointer is valid for three registers.
+    unsafe {
+        asm!(
+            "movups [{0}], xmm0", "movups [{0} + 16], xmm7", "movups [{0} + 32], xmm15",
+            in(reg) found.as_mut_ptr(),
+            options(nostack)
+        );
+    }
+    found.iter().all(|pair| *pair == [value, !value])
+}
+
+fn check_processes(checks: &mut Checks) {
+    checks.is("exit status", status_of(|| 7) as isize, exited(7) as isize);
+    checks.is(
+        "only 8 bits of the status remain",
+        status_of(|| 0x1ff) as isize,
+        exited(0xff) as isize,
+    );
+    checks.is("wait without children", wait(-1, 0).0, ECHILD);
+    checks.is("wait for a stranger", wait(1, 0).0, ECHILD);
+
+    let ends = pipe();
+    let child = spawn(|| {
+        let mut byte = [0];
+        let _ = sys::read(ends[0], &mut byte);
+        i32::from(byte[0])
+    });
+    checks.is("wait without hanging", wait(child, NO_HANG).0, 0);
+    let _ = sys::write(ends[1], &[42]);
+    let (pid, status) = wait(-1, 0);
+    checks.that("wait for any child", pid == child && status == exited(42));
+    checks.is("a child is reported once", wait(child, 0).0, ECHILD);
+    close(ends);
+
+    // The grandchild belongs to init once its parent has ended.
+    let ends = pipe();
+    let child = spawn(|| {
+        let _ = spawn(|| {
+            let start = millis();
+            while sys::getppid() != 1 && millis() < start + 2000 {
+                let _ = sleep(1);
+            }
+            let _ = sys::write(ends[1], &[sys::getppid() as u8]);
+            0
+        });
+        0
+    });
+    let _ = wait(child, 0);
+    let mut byte = [0];
+    let _ = sys::read(ends[0], &mut byte);
+    checks.is("init adopts orphans", byte[0].into(), 1);
+    close(ends);
+
+    let mut ok = true;
+    for round in 0..150 {
+        ok &= status_of(|| round) == exited(round);
+    }
+    checks.that("150 processes one after the other", ok);
+    let children: Vec<isize> = (0..60)
+        .map(|index| {
+            spawn(move || {
+                let _ = sleep(20);
+                index
+            })
+        })
+        .collect();
+    let ok = children
+        .iter()
+        .enumerate()
+        .all(|(index, child)| wait(*child, 0) == (*child, exited(index as i32)));
+    checks.that("60 processes at the same time", ok);
+
+    // Memory of parent and child is separate, though they share pages at first.
+    let mut data = vec![1u8; 300_000];
+    let child = spawn(|| {
+        data.fill(2);
+        i32::from(data.iter().any(|byte| *byte != 2))
+    });
+    data[5] = 3;
+    let status = wait(child, 0).1;
+    let intact = data
+        .iter()
+        .enumerate()
+        .all(|(index, byte)| *byte == if index == 5 { 3 } else { 1 });
+    checks.that("memory after a fork", status == 0 && intact);
+
+    let _ = set_action(SIGCHLD, IGNORE, 0, false);
+    let child = spawn(|| 0);
+    checks.is("ignored children leave nothing", wait(child, 0).0, ECHILD);
+    let _ = set_action(SIGCHLD, DEFAULT, 0, false);
+}
+
+fn check_signals(checks: &mut Checks) {
+    let pause = || {
+        let _ = sleep(10_000);
+        0
+    };
+    for signal in [SIGTERM, SIGKILL, SIGINT, SIGUSR1] {
+        let child = spawn(pause);
+        let _ = sleep(5);
+        checks.is("kill", sys::kill(child, signal), 0);
+        checks.is(
+            "a signal ends a process that sleeps",
+            wait(child, 0).1 as isize,
+            signal.into(),
+        );
+    }
+    let child = spawn(|| {
+        loop {
+            core::hint::spin_loop();
+        }
+    });
+    let _ = sleep(5);
+    let _ = sys::kill(child, SIGTERM);
+    checks.is(
+        "a signal ends a busy process",
+        wait(child, 0).1 as isize,
+        SIGTERM.into(),
+    );
+    checks.is("kill after the end", sys::kill(child, SIGTERM), ESRCH);
+
+    // Handlers
+    let handled = || HANDLED.swap(0, Ordering::SeqCst);
+    let _ = set_action(SIGUSR1, handler(count_signal), 0, false);
+    let _ = handled();
+    let pid = sys::getpid();
+    fill_fpu(0x1234_5678_9abc);
+    let sent = sys::kill(pid, SIGUSR1);
+    let kept = has_fpu(0x1234_5678_9abc);
+    checks.that("the handler runs before kill returns", handled() == 1);
+    checks.is("the result of kill survives the handler", sent, 0);
+    checks.that("a handler does not change FPU registers", kept);
+    checks.that(
+        "a handler does not change the red zone",
+        red_zone_survives(),
+    );
+    let _ = handled();
+
+    // Blocked signals wait, and only one of each kind.
+    let _ = change_mask(BLOCK, SIGUSR1);
+    let _ = sys::kill(pid, SIGUSR1);
+    let _ = sys::kill(pid, SIGUSR1);
+    checks.is("a blocked signal waits", handled() as isize, 0);
+    let _ = change_mask(UNBLOCK, SIGUSR1);
+    checks.is("and arrives once afterwards", handled() as isize, 1);
+
+    // A handler ends a sleep early.
+    let interrupt = |after: u64, signal: u8| {
+        spawn(move || {
+            let _ = sleep(after);
+            let _ = sys::kill(pid, signal);
+            0
+        })
+    };
+    let child = interrupt(50, SIGUSR1);
+    let start = millis();
+    let mut left = sys::Timespec::default();
+    let request = duration(400);
+    checks.is(
+        "a handler interrupts a sleep",
+        sys::nanosleep_with_rest(&request, &mut left),
+        EINTR,
+    );
+    checks.takes("until the interruption", millis() - start, 50);
+    let left = left.tv_nsec as u64 / 1_000_000;
+    checks.that(
+        &format!("the rest of the sleep ({left} ms)"),
+        (280..=350).contains(&left),
+    );
+    let _ = wait(child, 0);
+
+    // Whether a read starts again depends on the handler.
+    for (restarts, expected) in [(false, EINTR), (true, 1)] {
+        let _ = set_action(SIGUSR1, handler(count_signal), 0, restarts);
+        let ends = pipe();
+        let first = interrupt(30, SIGUSR1);
+        let second = spawn(|| {
+            let _ = sleep(80);
+            sys::write(ends[1], b"x") as i32
+        });
+        let mut byte = [0];
+        checks.is(
+            "read with a handler",
+            sys::read(ends[0], &mut byte),
+            expected,
+        );
+        let _ = wait(first, 0);
+        let _ = wait(second, 0);
+        close(ends);
+    }
+    let _ = handled();
+
+    // Errors of the program itself
+    for (name, signal, cause) in [
+        ("bad address", SIGSEGV, read_null as fn()),
+        ("division by zero", SIGFPE, divide_by_zero),
+        ("breakpoint", SIGTRAP, breakpoint),
+        ("privileged instruction", SIGSEGV, halt),
+    ] {
+        let status = status_of(|| {
+            cause();
+            0
+        });
+        checks.is(name, status as isize, signal.into());
+        let status = status_of(|| {
+            let _ = set_action(signal, handler(exit_with_signal), 0, false);
+            cause();
+            0
+        });
+        checks.is(name, status as isize, exited(signal.into()) as isize);
+    }
+    let status = status_of(|| {
+        // Such an error cannot be ignored.
+        let _ = set_action(SIGSEGV, IGNORE, 0, false);
+        read_null();
+        0
+    });
+    checks.is("an ignored error", status as isize, SIGSEGV.into());
+
+    let status = status_of(|| {
+        let ends = pipe();
+        let _ = sys::close(ends[0]);
+        let _ = sys::write(ends[1], b"x");
+        0
+    });
+    checks.is("a broken pipe", status as isize, SIGPIPE.into());
+    let _ = set_action(SIGPIPE, IGNORE, 0, false);
+    let ends = pipe();
+    let _ = sys::close(ends[0]);
+    checks.is("an ignored broken pipe", sys::write(ends[1], b"x"), EPIPE);
+    let _ = sys::close(ends[1]);
+    let _ = set_action(SIGPIPE, DEFAULT, 0, false);
+
+    // The frame of a handler could contain anything.
+    let status = status_of(|| {
+        let frame = [u64::MAX; 100];
+        i32::from(sys::rt_sigreturn(frame.as_ptr() as usize) != EINVAL)
+    });
+    checks.is("a wrong signal frame", status as isize, 0);
+    checks.is(
+        "a handler for SIGKILL",
+        set_action(SIGKILL, handler(count_signal), 0, false),
+        EINVAL,
+    );
+    let _ = set_action(SIGUSR1, DEFAULT, 0, false);
+}
+
+fn read_null() {
+    // SAFETY: none, this is meant to fail.
+    unsafe { asm!("mov {0}, [{0}]", inout(reg) 16usize => _) };
+}
+
+fn divide_by_zero() {
+    // SAFETY: none, this is meant to fail.
+    unsafe { asm!("div {0:e}", in(reg) 0, inout("eax") 1 => _, inout("edx") 0 => _) };
+}
+
+fn breakpoint() {
+    // SAFETY: the instruction changes nothing.
+    unsafe { asm!("int3") };
+}
+
+fn halt() {
+    // SAFETY: none, this is meant to fail.
+    unsafe { asm!("hlt") };
+}
+
+/// Sends SIGUSR1 to itself while there is data below the stack pointer.
+fn red_zone_survives() -> bool {
+    let result: u64;
+    // SAFETY: programs may use 128 bytes below the stack pointer.
+    unsafe {
+        asm!(
+            "mov qword ptr [rsp - 8], 77",
+            "mov qword ptr [rsp - 128], 78",
+            "mov eax, 62",
+            "syscall",
+            "mov rax, [rsp - 8]",
+            "add rax, [rsp - 128]",
+            in("rdi") sys::getpid(),
+            in("rsi") u64::from(SIGUSR1),
+            out("rax") result,
+            out("rcx") _,
+            out("r11") _,
+        );
+    }
+    result == 77 + 78
+}
+
+fn check_stops(checks: &mut Checks) {
+    const STOPPED: i32 = (SIGSTOP as i32) << 8 | 0x7f;
+    let start = millis();
+    let child = spawn(|| {
+        let _ = sleep(300);
+        3
+    });
+    let _ = sleep(20);
+    let _ = sys::kill(child, SIGSTOP);
+    checks.that("stop", wait(child, UNTRACED) == (child, STOPPED));
+    checks.is("reported once", wait(child, UNTRACED | NO_HANG).0, 0);
+    let _ = sys::kill(child, SIGUSR2);
+    let _ = sleep(30);
+    checks.is(
+        "a stopped process does not see signals",
+        wait(child, NO_HANG).0,
+        0,
+    );
+    let _ = sys::kill(child, SIGCONT);
+    checks.that(
+        "a signal from before arrives when it continues",
+        wait(child, 0) == (child, SIGUSR2.into()),
+    );
+
+    let child = spawn(|| {
+        let _ = sleep(200);
+        3
+    });
+    let _ = sleep(20);
+    let _ = sys::kill(child, SIGSTOP);
+    let _ = wait(child, UNTRACED);
+    let _ = sys::kill(child, SIGCONT);
+    checks.that("continue", wait(child, CONTINUED) == (child, 0xffff));
+    let restarted = millis();
+    checks.that(
+        "a sleep goes on after a stop",
+        wait(child, 0) == (child, exited(3)) && millis() - restarted < 220,
+    );
+
+    let child = spawn(|| {
+        loop {
+            core::hint::spin_loop();
+        }
+    });
+    let _ = sys::kill(child, SIGSTOP);
+    let _ = wait(child, UNTRACED);
+    let _ = sys::kill(child, SIGKILL);
+    checks.that(
+        "SIGKILL ends a stopped process",
+        wait(child, 0) == (child, SIGKILL.into()),
+    );
+    checks.that("stops do not wait for anything", millis() - start < 1500);
+}
+
+// Threads
+
+global_asm!(
+    r#"
+.global proc_check_thread_start
+proc_check_thread_start:
+    call proc_check_run_thread
+    ud2
+"#
+);
+
+unsafe extern "C" {
+    fn proc_check_thread_start();
+}
+
+struct Start {
+    run: fn(usize) -> i32,
+    argument: usize,
+}
+
+struct Thread {
+    tid: isize,
+    is_alive: &'static AtomicU32,
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn proc_check_run_thread(start: &Start) -> ! {
+    sys::exit((start.run)(start.argument))
+}
+
+impl Thread {
+    /// Nothing is freed, because the thread could still use it.
+    fn new(run: fn(usize) -> i32, argument: usize) -> Self {
+        let stack = vec![0u8; STACK].leak();
+        let top = (stack.as_ptr() as usize + STACK) & !0xf;
+        let start = alloc::boxed::Box::leak(alloc::boxed::Box::new(Start { run, argument }));
+        let is_alive = alloc::boxed::Box::leak(alloc::boxed::Box::new(AtomicU32::new(1)));
+        let tid = sys::ristux_thread_create(
+            proc_check_thread_start as *const () as usize,
+            ptr::from_ref(start) as usize,
+            top,
+            0,
+            is_alive.as_ptr(),
+        );
+        Self { tid, is_alive }
+    }
+
+    /// Waits until the kernel tells that the thread has ended.
+    fn join(&self) -> i32 {
+        loop {
+            let tid = self.is_alive.load(Ordering::SeqCst);
+            if tid == 0 {
+                break;
+            }
+            let _ = futex_wait(self.is_alive, tid, None);
+        }
+        let (found, status) = wait(self.tid, 0);
+        if found == self.tid { status } else { -1 }
+    }
+}
+
+fn futex_wait(word: &AtomicU32, value: u32, millis: Option<u64>) -> isize {
+    let timeout = millis.map(duration);
+    let timeout = timeout.as_ref().map_or(ptr::null(), ptr::from_ref);
+    sys::futex(word.as_ptr(), FUTEX_WAIT, value as i32, timeout)
+}
+
+fn futex_wake(word: &AtomicU32, count: i32) -> isize {
+    sys::futex(word.as_ptr(), FUTEX_WAKE, count, ptr::null())
+}
+
+static WORD: AtomicU32 = AtomicU32::new(0);
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+static SEEN: AtomicUsize = AtomicUsize::new(0);
+
+/// A lock as programs build it with futexes.
+struct Lock(AtomicU32);
+
+static LOCK: Lock = Lock(AtomicU32::new(0));
+
+impl Lock {
+    fn take(&self) {
+        if self
+            .0
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return;
+        }
+        while self.0.swap(2, Ordering::Acquire) != 0 {
+            let _ = futex_wait(&self.0, 2, None);
+        }
+    }
+
+    fn release(&self) {
+        if self.0.swap(0, Ordering::Release) == 2 {
+            let _ = futex_wake(&self.0, 1);
+        }
+    }
+}
+
+fn check_threads(checks: &mut Checks) {
+    let pid = sys::getpid();
+    checks.is("tid of the first thread", sys::gettid(), pid);
+    let thread = Thread::new(
+        |_| {
+            SEEN.store(sys::getpid() as usize, Ordering::SeqCst);
+            sys::gettid() as i32
+        },
+        0,
+    );
+    let status = thread.join();
+    checks.is(
+        "threads have the same pid",
+        SEEN.load(Ordering::SeqCst) as isize,
+        pid,
+    );
+    checks.is(
+        "a thread knows its tid",
+        (status >> 8 & 0xff) as isize,
+        thread.tid & 0xff,
+    );
+    checks.is("a thread is joined once", wait(thread.tid, 0).0, ECHILD);
+    checks.is("threads are no children", wait(-1, NO_HANG).0, ECHILD);
+
+    // Files and the directory belong to all threads.
+    let thread = Thread::new(
+        |_| {
+            let _ = sys::chdir(cstr(b"/tmp").as_ptr());
+            pipe()[1]
+        },
+        0,
+    );
+    let fd = thread.join() >> 8;
+    checks.is("a file that a thread opened", sys::write(fd, b"abc"), 3);
+    let mut path = [0; 16];
+    let _ = sys::getcwd(path.as_mut_ptr(), path.len());
+    checks.that(
+        "a directory that a thread chose",
+        path.starts_with(b"/tmp\0"),
+    );
+    close([fd - 1, fd]);
+    let _ = sys::chdir(cstr(b"/").as_ptr());
+
+    let threads: Vec<Thread> = (0..8)
+        .map(|_| {
+            Thread::new(
+                |_| {
+                    for _ in 0..2000 {
+                        LOCK.take();
+                        let value = COUNTER.load(Ordering::Relaxed);
+                        if value % 64 == 0 {
+                            let _ = sys::sched_yield();
+                        }
+                        COUNTER.store(value + 1, Ordering::Relaxed);
+                        LOCK.release();
+                    }
+                    0
+                },
+                0,
+            )
+        })
+        .collect();
+    let ok = threads.iter().all(|thread| thread.join() == 0);
+    let count = COUNTER.load(Ordering::SeqCst);
+    checks.that(
+        &format!("8 threads with a lock count to 16000 ({count})"),
+        ok && count == 16_000,
+    );
+
+    // Futexes
+    checks.is(
+        "futex with another value",
+        futex_wait(&WORD, 1, None),
+        EAGAIN,
+    );
+    let start = millis();
+    checks.is("futex timeout", futex_wait(&WORD, 0, Some(50)), ETIMEDOUT);
+    checks.takes("futex timeout", millis() - start, 50);
+    checks.is("futex without waiters", futex_wake(&WORD, 1), 0);
+    let threads: Vec<Thread> = (0..5)
+        .map(|_| Thread::new(|_| futex_wait(&WORD, 0, None) as i32, 0))
+        .collect();
+    let _ = sleep(30);
+    checks.is("futex wakes as many as asked", futex_wake(&WORD, 2), 2);
+    checks.is("futex wakes the others", futex_wake(&WORD, 100), 3);
+    checks.that(
+        "futex waiters return 0",
+        threads.iter().all(|thread| thread.join() == 0),
+    );
+
+    // Signals block per thread.
+    let _ = change_mask(BLOCK, SIGUSR1);
+    let _ = set_action(SIGUSR1, handler(count_signal), 0, false);
+    HANDLED.store(0, Ordering::SeqCst);
+    let thread = Thread::new(
+        |_| {
+            let _ = change_mask(UNBLOCK, SIGUSR1);
+            i32::from(sleep(2000) == EINTR)
+        },
+        0,
+    );
+    let _ = sleep(20);
+    let _ = sys::kill(pid, SIGUSR1);
+    checks.is(
+        "a signal goes to a thread that wants it",
+        thread.join() as isize,
+        exited(1) as isize,
+    );
+    checks.is("only once", HANDLED.load(Ordering::SeqCst) as isize, 1);
+    let _ = change_mask(UNBLOCK, SIGUSR1);
+    let _ = set_action(SIGUSR1, DEFAULT, 0, false);
+
+    // The end of a program ends all threads.
+    let wait_forever = |_| futex_wait(&WORD, 0, None) as i32;
+    let status = status_of(|| {
+        let _ = Thread::new(wait_forever, 0);
+        let _ = Thread::new(
+            |_| {
+                let _ = sleep(20);
+                sys::exit_group(5)
+            },
+            0,
+        );
+        let _ = futex_wait(&WORD, 0, None);
+        1
+    });
+    checks.is(
+        "a thread ends the program",
+        status as isize,
+        exited(5) as isize,
+    );
+    let status = status_of(|| {
+        let _ = Thread::new(
+            |_| loop {
+                core::hint::spin_loop();
+            },
+            0,
+        );
+        let _ = Thread::new(wait_forever, 0);
+        let _ = sleep(20);
+        6
+    });
+    checks.is(
+        "the program ends busy threads",
+        status as isize,
+        exited(6) as isize,
+    );
+    let child = spawn(|| {
+        for _ in 0..4 {
+            let _ = Thread::new(wait_forever, 0);
+        }
+        wait_forever(0)
+    });
+    let _ = sleep(20);
+    let _ = sys::kill(child, SIGSTOP);
+    let _ = wait(child, UNTRACED);
+    let _ = sys::kill(child, SIGTERM);
+    let _ = sys::kill(child, SIGCONT);
+    checks.is(
+        "a signal ends all threads",
+        wait(child, 0).1 as isize,
+        SIGTERM.into(),
+    );
+
+    // Another program replaces all threads and keeps the number of the process.
+    let child = spawn(|| {
+        let _ = Thread::new(
+            |_| {
+                let _ = sleep(20);
+                let path = cstr(b"/bin/proc_check");
+                let mode = cstr(b"pid");
+                let args = [path.as_ptr(), mode.as_ptr(), ptr::null()];
+                let _ = sys::execve(path.as_ptr(), args.as_ptr(), [ptr::null()].as_ptr());
+                sys::exit_group(98)
+            },
+            0,
+        );
+        wait_forever(0)
+    });
+    checks.is(
+        "a thread starts another program",
+        wait(child, 0).1 as isize,
+        exited((child & 0x7f) as i32) as isize,
+    );
+
+    let mut ok = true;
+    for _ in 0..200 {
+        ok &= Thread::new(|value| value as i32, 9).join() == exited(9);
+    }
+    checks.that("200 threads one after the other", ok);
+}
+
+fn check_waiting(checks: &mut Checks) {
+    for time in [1, 10, 35, 100] {
+        let start = millis();
+        checks.is("sleep", sleep(time), 0);
+        checks.takes("sleep", millis() - start, time);
+    }
+    let wrong = sys::Timespec {
+        tv_sec: 0,
+        tv_nsec: 1_000_000_000,
+    };
+    checks.is("a wrong duration", sys::nanosleep(&wrong), EINVAL);
+
+    // Poll with more descriptors than there were once allowed.
+    let pipes: Vec<[i32; 2]> = (0..80).map(|_| pipe()).collect();
+    let mut fds: Vec<sys::PollFd> = pipes
+        .iter()
+        .map(|ends| sys::PollFd {
+            fd: ends[0],
+            events: POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let mut poll = |timeout: i32| {
+        let ready = sys::poll(fds.as_mut_ptr(), fds.len(), timeout);
+        let first = fds.iter().position(|fd| fd.revents & POLLIN != 0);
+        (ready, first)
+    };
+    checks.that("poll returns at once", poll(0) == (0, None));
+    let start = millis();
+    checks.that("poll without events", poll(50) == (0, None));
+    checks.takes("poll timeout", millis() - start, 50);
+    let child = spawn(|| {
+        let _ = sleep(30);
+        sys::write(pipes[70][1], b"x") as i32
+    });
+    let start = millis();
+    checks.that("poll finds the right pipe", poll(5000) == (1, Some(70)));
+    checks.takes("poll wakes up", millis() - start, 30);
+    let _ = wait(child, 0);
+    for ends in pipes {
+        close(ends);
+    }
+    let mut closed = sys::PollFd {
+        fd: 200,
+        events: POLLIN,
+        revents: 0,
+    };
+    let ready = sys::poll(&mut closed, 1, -1);
+    checks.that(
+        "poll with a closed descriptor",
+        ready == 1 && closed.revents == POLLNVAL,
+    );
+    checks.is(
+        "read from a closed descriptor",
+        sys::read(200, &mut [0]),
+        EBADF,
+    );
+
+    // A full pipe
+    let ends = pipe();
+    let child = spawn(|| {
+        let _ = sys::close(ends[1]);
+        let mut buffer = vec![0; 10_000];
+        let mut sum = 0u32;
+        loop {
+            match sys::read(ends[0], &mut buffer) {
+                1.. => {}
+                _ => break,
+            }
+            sum += 1;
+            if sum % 8 == 0 {
+                let _ = sleep(1);
+            }
+        }
+        i32::from(sum < 100)
+    });
+    let _ = sys::close(ends[0]);
+    let data = vec![7u8; 1024 * 1024];
+    checks.is(
+        "a large write waits for the reader",
+        sys::write(ends[1], &data),
+        data.len() as isize,
+    );
+    let parts = [&data[..100_000], &data[..200_000]].map(|part| sys::Iovec {
+        base: part.as_ptr().cast_mut(),
+        len: part.len(),
+    });
+    checks.is(
+        "a large write from several buffers waits too",
+        sys::writev(ends[1], &parts),
+        300_000,
+    );
+    let _ = sys::close(ends[1]);
+    checks.is("the reader got everything", wait(child, 0).1 as isize, 0);
+
+    // Locks on files
+    let path = cstr(b"/tmp/proc_check_lock");
+    let open = || sys::open(path.as_ptr(), 0o102, 0o600) as i32;
+    let fd = open();
+    let _ = sys::flock(fd, LOCK_EXCLUSIVE);
+    let child = spawn(|| {
+        // Otherwise the lock stays for as long as this process.
+        let _ = sys::close(fd);
+        let fd = open();
+        let is_taken = sys::flock(fd, LOCK_EXCLUSIVE | LOCK_NOW) == EAGAIN;
+        i32::from(!is_taken || sys::flock(fd, LOCK_EXCLUSIVE) != 0)
+    });
+    let _ = sleep(30);
+    checks.is("a lock is held", wait(child, NO_HANG).0, 0);
+    let _ = sys::close(fd);
+    checks.is("closing the file releases it", wait(child, 0).1 as isize, 0);
+    let _ = sys::unlink(path.as_ptr());
+}
+
+fn cpus() -> u64 {
+    let mut mask = [0; 8];
+    let _ = sys::sched_getaffinity(0, &mut mask);
+    u64::from_le_bytes(mask)
+}
+
+fn current_cpu() -> u32 {
+    let mut cpu = u32::MAX;
+    let _ = sys::getcpu(&mut cpu, ptr::null_mut());
+    cpu
+}
+
+fn cpu_millis() -> u64 {
+    let mut time = sys::Timespec::default();
+    let _ = sys::clock_gettime(2, &mut time);
+    (time.tv_sec * 1000 + time.tv_nsec / 1_000_000) as u64
+}
+
+/// Starts programs that want a CPU for the same second, after `prepare`, and returns how
+/// many milliseconds of it each one got.
+fn compete(prepare: &[&dyn Fn()]) -> Vec<u64> {
+    let ends = pipe();
+    let begin = millis() + 40;
+    let children: Vec<isize> = prepare
+        .iter()
+        .enumerate()
+        .map(|(index, prepare)| {
+            spawn(|| {
+                prepare();
+                let _ = sleep(begin.saturating_sub(millis()));
+                let used = cpu_millis();
+                while millis() < begin + 1000 {
+                    core::hint::spin_loop();
+                }
+                let result = [index as u64, cpu_millis() - used].map(u64::to_le_bytes);
+                let _ = sys::write(ends[1], result.as_flattened());
+                0
+            })
+        })
+        .collect();
+    let mut used = vec![0; prepare.len()];
+    for _ in prepare {
+        let mut result = [0; 16];
+        let _ = sys::read(ends[0], &mut result);
+        used[usize::from(result[0])] = u64::from_le_bytes(result[8..].try_into().unwrap_or([0; 8]));
+    }
+    for child in children {
+        let _ = wait(child, 0);
+    }
+    close(ends);
+    used
+}
+
+fn check_scheduling(checks: &mut Checks) {
+    // The timer switches between these while they use the FPU.
+    let children: Vec<isize> = (1..=8u64)
+        .map(|value| {
+            spawn(move || {
+                let end = millis() + 300;
+                while millis() < end {
+                    fill_fpu(value);
+                    for _ in 0..20_000 {
+                        core::hint::spin_loop();
+                    }
+                    if !has_fpu(value) {
+                        return 1;
+                    }
+                }
+                0
+            })
+        })
+        .collect();
+    let ok = children.iter().all(|child| wait(*child, 0).1 == 0);
+    checks.that("each program has its own FPU registers", ok);
+
+    // On one CPU
+    let all = cpus();
+    let one = 1u64 << all.trailing_zeros();
+    let pin = || {
+        let _ = sys::sched_setaffinity(0, one);
+    };
+    let used = compete(&[&pin, &pin, &pin]);
+    checks.that(
+        &format!("equal programs share a CPU ({used:?} ms)"),
+        used.iter().all(|used| used.abs_diff(333) <= 17),
+    );
+    let nice = |nice| {
+        move || {
+            pin();
+            let _ = sys::setpriority(0, 0, nice);
+        }
+    };
+    let used = compete(&[&nice(0), &nice(5)]);
+    checks.that(
+        &format!("nice 5 gets a third of nice 0 ({used:?} ms)"),
+        used[1].abs_diff(1000 * 335 / (1024 + 335)) <= 25,
+    );
+    let idle = || {
+        pin();
+        let _ = sys::sched_setscheduler(0, 5, 0);
+    };
+    let used = compete(&[&pin, &idle]);
+    checks.that(
+        &format!("an idle program does not disturb ({used:?} ms)"),
+        used[1] <= 25,
+    );
+    if sys::getuid() == 0 {
+        let urgent = || {
+            pin();
+            let _ = sys::sched_setscheduler(0, 1, 10);
+        };
+        let used = compete(&[&pin, &urgent]);
+        checks.that(
+            &format!("a real-time program goes first, but not for ever ({used:?} ms)"),
+            used[1] >= 850 && used[0] >= 10,
+        );
+    }
+
+    // On all
+    let count = all.count_ones() as usize;
+    let nothing = || {};
+    let busy: Vec<&dyn Fn()> = (0..count).map(|_| &nothing as &dyn Fn()).collect();
+    let used = compete(&busy);
+    checks.that(
+        &format!("one busy program for each CPU ({used:?} ms)"),
+        used.iter().all(|used| *used >= 900),
+    );
+    let busy: Vec<&dyn Fn()> = (0..count * 2).map(|_| &nothing as &dyn Fn()).collect();
+    // Meanwhile others still get their turn soon.
+    let child = spawn(|| {
+        let mut latest = 0;
+        for _ in 0..40 {
+            let start = millis();
+            let _ = sleep(20);
+            latest = latest.max(millis() - start - 20);
+        }
+        latest as i32
+    });
+    let used = compete(&busy);
+    checks.that(
+        &format!("two busy programs for each CPU ({used:?} ms)"),
+        used.iter().all(|used| used.abs_diff(500) <= 100),
+    );
+    let latest = wait(child, 0).1 >> 8;
+    checks.that(
+        &format!("a sleeper wakes up in time ({latest} ms late)"),
+        latest <= 25,
+    );
+}
+
+fn check_settings(checks: &mut Checks) {
+    let all = cpus();
+    checks.that("there is a CPU", all != 0);
+    let mut ok = true;
+    for cpu in (0..64).filter(|cpu| all & 1 << cpu != 0) {
+        ok &= sys::sched_setaffinity(0, 1 << cpu) == 0;
+        ok &= current_cpu() == cpu && cpus() == 1 << cpu;
+    }
+    checks.that("a thread moves to the CPU that it wants", ok);
+    let inherited = status_of(|| cpus().count_ones() as i32);
+    checks.is(
+        "a child stays there too",
+        inherited as isize,
+        exited(1) as isize,
+    );
+    let _ = sys::sched_setaffinity(0, all);
+    checks.is("no CPU at all", sys::sched_setaffinity(0, 0), EINVAL);
+    checks.is(
+        "a thread that does not exist",
+        sys::sched_setaffinity(99_999, 1),
+        ESRCH,
+    );
+
+    checks.is("nice value", sys::getpriority(0, 0), 20);
+    let status = status_of(|| {
+        let _ = sys::setpriority(0, 0, 100);
+        let highest = sys::getpriority(0, 0);
+        let inherited = status_of(|| sys::getpriority(0, 0) as i32);
+        i32::from(highest != 1 || inherited != exited(1))
+    });
+    checks.is(
+        "the nice value has a limit and is inherited",
+        status as isize,
+        0,
+    );
+    checks.is("wrong kind of priority", sys::getpriority(3, 0), EINVAL);
+    checks.is("policy", sys::sched_getscheduler(0), 0);
+    checks.is("wrong policy", sys::sched_setscheduler(0, 9, 0), EINVAL);
+    checks.is("wrong priority", sys::sched_setscheduler(0, 0, 1), EINVAL);
+    if sys::getuid() == 0 {
+        let status = status_of(|| {
+            let user = sys::setuid(1000) == 0;
+            let real_time = sys::sched_setscheduler(0, 2, 1) == EPERM;
+            let faster = sys::setpriority(0, 0, -1) == EACCES;
+            let slower = sys::setpriority(0, 0, 3) == 0;
+            let others = sys::setpriority(0, 1, 5) == EPERM;
+            i32::from(!(user && real_time && faster && slower && others))
+        });
+        checks.is("what normal users may change", status as isize, 0);
+    }
+}
+
+static SHARED: AtomicUsize = AtomicUsize::new(0);
+
+/// Threads on all CPUs use memory while another one takes it away and gives back new
+/// memory. Nobody may see a page that already belongs to somebody else.
+fn check_shared_memory(checks: &mut Checks) {
+    const PAGE: usize = 4096;
+    const PAGES: usize = 16;
+    let status = status_of(|| {
+        let area = sys::mmap(0, PAGES * PAGE, 3, 0x22, -1, 0);
+        if area < 0 {
+            return 1;
+        }
+        SHARED.store(area as usize, Ordering::SeqCst);
+        let threads: Vec<Thread> = (0..4)
+            .map(|index| {
+                Thread::new(
+                    |index| {
+                        let area = SHARED.load(Ordering::SeqCst);
+                        let mut wrong = 0;
+                        while WORD.load(Ordering::SeqCst) == 0 {
+                            for page in 0..PAGES {
+                                let place = (area + page * PAGE + index * 8) as *mut u64;
+                                // SAFETY: always mapped, though the page changes.
+                                let value = unsafe {
+                                    let value = place.read_volatile();
+                                    place.write_volatile(index as u64 + 1);
+                                    value
+                                };
+                                wrong |= i32::from(value != 0 && value != index as u64 + 1);
+                            }
+                        }
+                        wrong
+                    },
+                    index,
+                )
+            })
+            .collect();
+        let end = millis() + 700;
+        let mut failed = false;
+        while millis() < end {
+            // Other programs would get the freed pages, and fill them.
+            for page in 0..PAGES {
+                let addr = area as usize + page * PAGE;
+                failed |= sys::mmap(addr, PAGE, 3, 0x32, -1, 0) != addr as isize;
+            }
+            let _ = status_of(|| {
+                let data = vec![0xffu8; 200_000];
+                i32::from(data[1000] != 0xff)
+            });
+        }
+        WORD.store(1, Ordering::SeqCst);
+        let ok = threads.iter().all(|thread| thread.join() == 0);
+        i32::from(failed || !ok)
+    });
+    checks.is("memory that changes under threads", status as isize, 0);
+}
+
+/// Everything at once, on all CPUs.
+fn check_stress(checks: &mut Checks) {
+    let children: Vec<isize> = (0..6)
+        .map(|index| {
+            spawn(move || {
+                let end = millis() + 1500;
+                let mut round = index;
+                while millis() < end {
+                    round += 1;
+                    let ok = match round % 5 {
+                        0 => status_of(move || round & 0x7f) == exited(round & 0x7f),
+                        1 => {
+                            let child = spawn(|| {
+                                loop {
+                                    core::hint::spin_loop();
+                                }
+                            });
+                            let _ = sys::kill(child, SIGSTOP);
+                            let _ = sys::kill(child, SIGCONT);
+                            let _ = sys::kill(child, SIGKILL);
+                            wait(child, 0) == (child, SIGKILL.into())
+                        }
+                        2 => {
+                            let ends = pipe();
+                            let child = spawn(|| sys::write(ends[1], &[7; 5000]) as i32 / 100);
+                            let mut data = vec![0; 5000];
+                            let mut len = 0;
+                            while len < data.len() {
+                                match sys::read(ends[0], &mut data[len..]) {
+                                    count @ 1.. => len += count as usize,
+                                    _ => break,
+                                }
+                            }
+                            close(ends);
+                            wait(child, 0).1 == exited(50) && data.iter().all(|byte| *byte == 7)
+                        }
+                        3 => {
+                            let threads: Vec<Thread> = (0..3)
+                                .map(|value| Thread::new(|value| value as i32, value))
+                                .collect();
+                            let mut results = threads.iter().map(Thread::join);
+                            results
+                                .by_ref()
+                                .zip(0..)
+                                .all(|(found, value)| found == exited(value))
+                        }
+                        _ => {
+                            let path = format!("/tmp/proc_check_{index}");
+                            let path = cstr(path.as_bytes());
+                            let fd = sys::open(path.as_ptr(), 0o1102, 0o600) as i32;
+                            let ok = sys::write(fd, &[3; 9000]) == 9000;
+                            let _ = sys::close(fd);
+                            ok && sys::unlink(path.as_ptr()) == 0
+                        }
+                    };
+                    if !ok {
+                        return 1 + round % 5;
+                    }
+                }
+                0
+            })
+        })
+        .collect();
+    for child in children {
+        checks.is("everything at once", wait(child, 0).1 as isize, 0);
+    }
+}
+
+fn run_all(is_verbose: bool) -> i32 {
+    let mut checks = Checks {
+        is_verbose,
+        passed: 0,
+        failed: 0,
+    };
+    for check in [
+        check_processes,
+        check_signals,
+        check_stops,
+        check_threads,
+        check_waiting,
+        check_settings,
+        check_shared_memory,
+        check_stress,
+        check_scheduling,
+    ] {
+        check(&mut checks);
+    }
+    print(&format!(
+        "proc_check: {} passed, {} failed\n",
+        checks.passed, checks.failed
+    ));
+    i32::from(checks.failed > 0)
+}
+
+fn measure() -> i32 {
+    const ROUNDS: u64 = 20_000;
+    let rate = |start: u64, rounds: u64| (micros() - start) * 1000 / rounds;
+
+    let start = micros();
+    for _ in 0..ROUNDS {
+        let _ = sys::getppid();
+    }
+    print(&format!(
+        "proc_check: system call {} ns\n",
+        rate(start, ROUNDS)
+    ));
+
+    let (there, back) = (pipe(), pipe());
+    let child = spawn(|| {
+        let mut byte = [0];
+        for _ in 0..ROUNDS {
+            let _ = sys::read(there[0], &mut byte);
+            let _ = sys::write(back[1], &byte);
+        }
+        0
+    });
+    let start = micros();
+    let mut byte = [0];
+    for _ in 0..ROUNDS {
+        let _ = sys::write(there[1], &byte);
+        let _ = sys::read(back[0], &mut byte);
+    }
+    print(&format!(
+        "proc_check: message to another process and back {} ns\n",
+        rate(start, ROUNDS)
+    ));
+    let _ = wait(child, 0);
+
+    let start = micros();
+    for _ in 0..300 {
+        let _ = status_of(|| 0);
+    }
+    print(&format!(
+        "proc_check: fork, exit, and wait {} ns\n",
+        rate(start, 300)
+    ));
+    let start = micros();
+    for _ in 0..1000 {
+        let _ = Thread::new(|_| 0, 0).join();
+    }
+    print(&format!("proc_check: thread {} ns\n", rate(start, 1000)));
+    0
+}
+
+fn main(args: &[&[u8]]) -> i32 {
+    match args.get(1).copied() {
+        None => run_all(false),
+        Some(b"verbose") => run_all(true),
+        Some(b"speed") => measure(),
+        // Used by the checks themselves.
+        Some(b"pid") => (sys::getpid() & 0x7f) as i32,
+        Some(_) => {
+            print("usage: proc_check [speed|verbose]\n");
+            2
+        }
+    }
+}
+
+ristux_userland::program_main!(main);

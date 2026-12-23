@@ -1,0 +1,92 @@
+//! Finding threads for the scheduler's system calls, and the time on a CPU.
+
+use alloc::{sync::Arc, vec::Vec};
+
+use super::{Pid, Process, current_pid, with_current, with_table};
+use crate::{
+    sched::{self, Thread},
+    security::Credentials,
+};
+
+/// Which threads `setpriority` means.
+#[derive(Clone, Copy)]
+pub enum ThreadSelector {
+    Thread(Pid),
+    ProcessGroup(Pid),
+    User(u32),
+}
+
+/// A thread that a program wants to look at or change.
+pub struct FoundThread {
+    pub handle: Arc<Thread>,
+    /// Whether the caller belongs to the same user, or is root.
+    pub is_own: bool,
+}
+
+/// Time on a CPU in nanoseconds.
+#[derive(Clone, Copy, Default)]
+pub struct CpuTimes {
+    pub own: u64,
+    /// Of children that have ended and were waited for.
+    pub children: u64,
+}
+
+impl Process {
+    fn runtime(&self) -> u64 {
+        let running: u64 = self
+            .threads
+            .iter()
+            .filter_map(|thread| thread.handle.as_deref())
+            .map(sched::runtime)
+            .sum();
+        self.ended_runtime + running
+    }
+
+    /// What the parent adds to its own numbers.
+    pub(super) fn total_runtime(&self) -> u64 {
+        self.runtime() + self.children_runtime
+    }
+}
+
+/// The threads that exist and match. Nothing if there is no memory for the list.
+pub fn find_threads(selector: ThreadSelector) -> Option<Vec<FoundThread>> {
+    let caller: Credentials = with_current(|process| process.credentials.clone())?;
+    let is_own = |process: &Process| {
+        let owner = &process.credentials;
+        caller.is_superuser() || [owner.uid, owner.euid].contains(&caller.euid)
+    };
+    with_table(|table| {
+        let mut found = Vec::new();
+        for process in &table.processes {
+            for thread in &process.threads {
+                let matches = match selector {
+                    ThreadSelector::Thread(tid) => thread.tid == tid,
+                    ThreadSelector::ProcessGroup(pgrp) => process.pgrp == pgrp,
+                    ThreadSelector::User(uid) => process.credentials.uid == uid,
+                };
+                if let Some(handle) = thread.handle.as_ref().filter(|_| matches) {
+                    found.try_reserve(1).ok()?;
+                    found.push(FoundThread {
+                        handle: Arc::clone(handle),
+                        is_own: is_own(process),
+                    });
+                }
+            }
+        }
+        Some(found)
+    })
+}
+
+/// Of the current process.
+pub fn cpu_times() -> CpuTimes {
+    with_current(|process| CpuTimes {
+        own: process.runtime(),
+        children: process.children_runtime,
+    })
+    .unwrap_or_default()
+}
+
+pub fn current_group() -> Option<Pid> {
+    current_pid()?;
+    with_current(|process| process.pgrp)
+}

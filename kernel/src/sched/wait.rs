@@ -1,0 +1,274 @@
+//! Waiting until something happens.
+//!
+//! A thread that waits says for which events, and then checks its condition. Whoever
+//! changes the condition announces the event afterwards. In this order no change is
+//! missed. An event only means that it is worth checking again.
+
+use alloc::{sync::Arc, vec::Vec};
+
+use super::{Thread, schedule, wake};
+use crate::{process::Pid, sync::spinlock::SpinLock};
+
+const BUCKETS: usize = 64;
+
+/// What threads wait for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Event {
+    /// Data or room in a pipe, or a closed end.
+    Pipe(usize),
+    /// The same for a pseudoterminal.
+    Pty(usize),
+    /// Input from the keyboard or the serial port.
+    Terminal,
+    Network,
+    /// A lock on a file was released.
+    FileLock,
+    /// A child or a thread of this process ended, stopped, or continued.
+    Child(Pid),
+    /// This process may go on after a stop.
+    Continue(Pid),
+    /// An address of a program, in the page tables at `root`.
+    Futex {
+        root: usize,
+        addr: usize,
+    },
+    /// A mutex, by its address, was given back.
+    Mutex(usize),
+    #[allow(dead_code)]
+    Test(usize),
+}
+
+impl Event {
+    fn bucket(self) -> &'static SpinLock<Vec<Waiter>> {
+        let (kind, value) = match self {
+            Self::Pipe(index) => (0, index),
+            Self::Pty(index) => (1, index),
+            Self::Terminal => (2, 0),
+            Self::Network => (3, 0),
+            Self::FileLock => (4, 0),
+            Self::Child(pid) => (5, pid as usize),
+            Self::Continue(pid) => (6, pid as usize),
+            Self::Futex { root, addr } => (7, addr / 4 + root / 4096),
+            Self::Test(index) => (8, index),
+            Self::Mutex(addr) => (9, addr),
+        };
+        let hash = (value * 16 + kind).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        &WAITERS[hash >> (usize::BITS - BUCKETS.ilog2())]
+    }
+}
+
+struct Waiter {
+    event: Event,
+    thread: Arc<Thread>,
+    /// Since the thread last checked its condition.
+    was_notified: bool,
+    /// By `notify_some`, which chooses each thread once.
+    was_chosen: bool,
+}
+
+static WAITERS: [SpinLock<Vec<Waiter>>; BUCKETS] = [const { SpinLock::new(Vec::new()) }; BUCKETS];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WaitError {
+    /// The thread got a signal.
+    Interrupted,
+    TimedOut,
+    OutOfMemory,
+}
+
+/// Wakes everybody who waits for an event. May be called with a lock held, and by
+/// interrupts.
+pub fn notify(event: Event) {
+    for waiter in event.bucket().lock().iter_mut() {
+        if waiter.event == event {
+            waiter.was_notified = true;
+            wake(&waiter.thread);
+        }
+    }
+}
+
+/// Wakes the thread that waits longest and does not yet know about the event.
+pub fn notify_one(event: Event) {
+    let mut waiters = event.bucket().lock();
+    let waiter = waiters
+        .iter_mut()
+        .find(|waiter| waiter.event == event && !waiter.was_notified);
+    if let Some(waiter) = waiter {
+        waiter.was_notified = true;
+        wake(&waiter.thread);
+    }
+}
+
+/// Wakes up to `limit` threads that nobody has chosen yet, those that wait longest
+/// first, and returns how many.
+pub fn notify_some(event: Event, limit: usize) -> usize {
+    let mut waiters = event.bucket().lock();
+    let chosen = waiters
+        .iter_mut()
+        .filter(|waiter| waiter.event == event && !waiter.was_chosen)
+        .take(limit);
+    let mut count = 0;
+    for waiter in chosen {
+        waiter.was_notified = true;
+        waiter.was_chosen = true;
+        wake(&waiter.thread);
+        count += 1;
+    }
+    count
+}
+
+/// The current thread in the lists of those who wait.
+struct Registration<'a> {
+    thread: &'a Arc<Thread>,
+    events: &'a [Event],
+}
+
+impl<'a> Registration<'a> {
+    fn new(events: &'a [Event], thread: &'a Arc<Thread>) -> Result<Self, WaitError> {
+        // Dropping it removes what was added so far.
+        let mut registration = Self {
+            thread,
+            events: &[],
+        };
+        for (index, event) in events.iter().enumerate() {
+            let mut waiters = event.bucket().lock();
+            waiters.try_reserve(1).map_err(|_| WaitError::OutOfMemory)?;
+            waiters.push(Waiter {
+                event: *event,
+                thread: Arc::clone(thread),
+                was_notified: false,
+                was_chosen: false,
+            });
+            registration.events = &events[..index + 1];
+        }
+        Ok(registration)
+    }
+
+    fn any(&self, mut f: impl FnMut(&mut Waiter) -> bool) -> bool {
+        let mut result = false;
+        for event in self.events {
+            for waiter in event.bucket().lock().iter_mut() {
+                if waiter.event == *event && Arc::ptr_eq(&waiter.thread, self.thread) {
+                    result |= f(waiter);
+                }
+            }
+        }
+        result
+    }
+
+    fn take_notified(&self) -> bool {
+        self.any(|waiter| core::mem::take(&mut waiter.was_notified))
+    }
+
+    fn was_chosen(&self) -> bool {
+        self.any(|waiter| waiter.was_chosen)
+    }
+
+    /// Leaves the lists. Returns whether `notify_some` had chosen this thread.
+    fn end(&mut self) -> bool {
+        let mut was_chosen = false;
+        for event in core::mem::take(&mut self.events) {
+            let removed = {
+                let mut waiters = event.bucket().lock();
+                let position = waiters.iter().position(|waiter| {
+                    waiter.event == *event && Arc::ptr_eq(&waiter.thread, self.thread)
+                });
+                position.map(|index| waiters.remove(index))
+            };
+            was_chosen |= removed.is_some_and(|waiter| waiter.was_chosen);
+        }
+        was_chosen
+    }
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+fn current_thread() -> Arc<Thread> {
+    super::current_arc().expect("waiting before the scheduler runs")
+}
+
+/// Sleeps until `check` returns something, a signal arrives, or the time is over.
+/// `deadline` is in nanoseconds since the start of the computer.
+pub fn wait_for<T>(
+    events: &[Event],
+    deadline: Option<u64>,
+    check: impl FnMut() -> Option<T>,
+) -> Result<T, WaitError> {
+    let thread = current_thread();
+    let registration = Registration::new(events, &thread)?;
+    wait(&registration, deadline, true, check)
+}
+
+/// Like `wait_for`, but signals do not end it.
+pub fn wait_without_signals<T>(
+    events: &[Event],
+    check: impl FnMut() -> Option<T>,
+) -> Result<T, WaitError> {
+    let thread = current_thread();
+    let registration = Registration::new(events, &thread)?;
+    wait(&registration, None, false, check)
+}
+
+/// Sleeps until `notify_some` chooses this thread. `check` runs once before that, and
+/// can prevent the sleep.
+pub fn wait_to_be_chosen<T>(
+    event: Event,
+    deadline: Option<u64>,
+    check: impl FnOnce() -> Option<T>,
+) -> Result<Option<T>, WaitError> {
+    let thread = current_thread();
+    let events = [event];
+    let mut registration = Registration::new(&events, &thread)?;
+    let result = match check() {
+        Some(value) => Ok(Some(value)),
+        None => wait(&registration, deadline, true, || {
+            registration.was_chosen().then_some(None)
+        }),
+    };
+    // Whoever chose this thread at the last moment must not have done so in vain.
+    if registration.end() { Ok(None) } else { result }
+}
+
+/// Sleeps for a while. Returns early if a signal arrives.
+pub fn sleep_until(deadline: u64) -> Result<(), WaitError> {
+    match wait_for(&[], Some(deadline), || None::<()>) {
+        Err(WaitError::TimedOut) => Ok(()),
+        Err(err) => Err(err),
+        Ok(()) => Ok(()),
+    }
+}
+
+/// `check` may itself wait for something else.
+fn wait<T>(
+    registration: &Registration<'_>,
+    deadline: Option<u64>,
+    stops_for_signals: bool,
+    mut check: impl FnMut() -> Option<T>,
+) -> Result<T, WaitError> {
+    let thread = registration.thread;
+    let _timer = deadline.map(|deadline| super::timer::start(thread, deadline));
+    let is_interrupted = || stops_for_signals && thread.is_interrupted();
+    let is_late = || deadline.is_some_and(|deadline| crate::time::uptime_nanos() >= deadline);
+    loop {
+        registration.take_notified();
+        if let Some(value) = check() {
+            return Ok(value);
+        }
+        if is_interrupted() {
+            return Err(WaitError::Interrupted);
+        }
+        if is_late() {
+            return Err(WaitError::TimedOut);
+        }
+        thread.prepare_to_sleep();
+        if registration.take_notified() || is_interrupted() || is_late() {
+            thread.stay_awake();
+        } else {
+            schedule();
+        }
+    }
+}

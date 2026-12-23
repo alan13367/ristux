@@ -407,7 +407,7 @@ impl NetworkStack {
                         payload: packet.payload.clone(),
                     });
                 }
-                crate::process::wake_io_waiters();
+                crate::sched::notify(crate::sched::Event::Network);
             }
             _ => {}
         }
@@ -429,7 +429,7 @@ impl NetworkStack {
             src_port: datagram.src_port,
             payload: datagram.payload,
         });
-        crate::process::wake_io_waiters();
+        crate::sched::notify(crate::sched::Event::Network);
     }
 
     fn handle_tcp(&mut self, packet: Ipv4Packet) {
@@ -438,7 +438,7 @@ impl NetworkStack {
             return;
         };
         self.tcp_inbox.push(tcp_packet);
-        crate::process::wake_io_waiters();
+        crate::sched::notify(crate::sched::Event::Network);
     }
 
     fn transmit_ipv4(&mut self, dst_mac: MacAddr, dst_ip: Ipv4Addr, protocol: u8, body: &[u8]) {
@@ -801,24 +801,20 @@ pub fn stats() -> NetStats {
     *NET_STATS.lock()
 }
 
+/// Handles what has arrived, and sends again what was lost.
 pub fn poll_devices() {
-    let received = {
+    {
         let mut guard = NET_STACK.lock();
         let Some(stack) = guard.as_mut() else {
             return;
         };
         let before = stack.rx_frames;
         stack.poll();
-        let received = stack.rx_frames != before;
-        if received {
+        if stack.rx_frames != before {
             *NET_STATS.lock() = stack.stats();
         }
-        received
-    };
-    if received {
-        socket::drive_tcp();
-        crate::process::wake_io_waiters();
     }
+    socket::drive_tcp();
 }
 
 pub(crate) fn udp_socket_open(local_port: u16) -> Option<SocketId> {
@@ -968,6 +964,9 @@ pub fn drive_tcp(tcp_stack: &mut tcp::TcpStack) -> bool {
         if !sent_outbound || rounds >= 4 {
             break;
         }
+    }
+    if made_progress {
+        crate::sched::notify(crate::sched::Event::Network);
     }
     made_progress
 }

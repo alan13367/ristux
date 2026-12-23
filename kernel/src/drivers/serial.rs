@@ -128,7 +128,13 @@ pub fn write_fmt(args: fmt::Arguments<'_>) -> fmt::Result {
     SERIAL1.lock().write_fmt(args)
 }
 
+/// For messages that must get out in any state of the kernel. They can mix with others.
+pub fn write_without_lock(args: fmt::Arguments<'_>) {
+    let mut port = SerialPort::new(COM1);
+    port.present = true;
+    let _ = port.write_fmt(args);
+}
+
 pub fn write_str(s: &str) -> fmt::Result {
-    use core::fmt::Write;
     SERIAL1.lock().write_str(s)
 }

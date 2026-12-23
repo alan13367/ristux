@@ -123,12 +123,6 @@ impl AddressSpace {
         self.p4_frame.start
     }
 
-    pub fn activate(&self) {
-        unsafe {
-            paging::switch_cr3(self.p4_phys());
-        }
-    }
-
     pub unsafe fn map_user_page(
         &mut self,
         virt: usize,
@@ -220,12 +214,17 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Makes the other CPUs that run this program forget what has changed.
+    fn flush_others(&self) {
+        crate::sched::flush_others(self.p4_phys());
+    }
+
     pub fn unmap_user_page(&mut self, virt: usize) -> Result<(), PagingError> {
         let phys = unsafe { paging::unmap_page_at(self.p4, virt)? };
         // The PTE is gone and the local TLB has been flushed. Wait for remote
         // CPUs to drop stale user translations before releasing the final
         // frame reference so the frame cannot be reused under an old TLB entry.
-        crate::smp::send_tlb_shootdown();
+        self.flush_others();
         let frame = match self.find_page(virt) {
             Some(index) => self.pages.remove(index).frame,
             None => Frame { start: phys },
@@ -246,7 +245,7 @@ impl AddressSpace {
             }
         }
         // One shootdown for all pages, before any frame can be reused.
-        crate::smp::send_tlb_shootdown();
+        self.flush_others();
         for page in pages {
             release_frame(page.frame);
         }
@@ -378,7 +377,7 @@ impl AddressSpace {
         // The child cannot run before this function returns, so one shootdown
         // for all pages is enough.
         if !parent_cow_pages.is_empty() {
-            crate::smp::send_tlb_shootdown();
+            self.flush_others();
         }
         clone.heap_break = self.heap_break;
         clone.stack_bottom = self.stack_bottom;
@@ -413,7 +412,7 @@ impl AddressSpace {
             }
         }
         if restored {
-            crate::smp::send_tlb_shootdown();
+            self.flush_others();
         }
     }
 
@@ -580,7 +579,7 @@ impl AddressSpace {
         }
 
         if unmapped_any {
-            crate::smp::send_tlb_shootdown();
+            self.flush_others();
         }
 
         self.remove_lazy_range(start, end)?;
@@ -637,7 +636,7 @@ impl AddressSpace {
             page.protection = protection;
         }
         self.protect_lazy_range(start, end, protection)?;
-        crate::smp::send_tlb_shootdown();
+        self.flush_others();
         Ok(())
     }
 
@@ -958,7 +957,7 @@ impl AddressSpace {
             unsafe {
                 paging::flush(page);
             }
-            crate::smp::send_tlb_shootdown();
+            self.flush_others();
             return Ok(());
         }
 
@@ -974,12 +973,10 @@ impl AddressSpace {
         unsafe {
             paging::flush(page);
         }
-        crate::smp::send_tlb_shootdown();
+        self.flush_others();
         // Only now can no thread read the old page any more, which its other user may
-        // write from here on.
-        super::refcount::decrement(old_frame_phys);
-
-        self.pages[index].frame = new_frame;
+        // write from here on. If that one copies it at the same time, nobody needs it.
+        release_frame(core::mem::replace(&mut self.pages[index].frame, new_frame));
         Ok(())
     }
 

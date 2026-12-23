@@ -10,7 +10,6 @@ pub mod vga;
 pub mod virtio_blk;
 pub mod virtio_mmio;
 pub mod virtio_net;
-pub mod virtio_queue;
 
 pub struct DriverInfo {
     pub name: &'static str,

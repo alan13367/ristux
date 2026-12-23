@@ -17,6 +17,41 @@ pub struct FpuState {
 }
 
 impl FpuState {
+    pub const SIZE: usize = 512;
+
+    /// The registers of the program that runs, which the kernel itself never uses.
+    pub fn of_program() -> Self {
+        let mut state = Self::synthetic_initial();
+        save(&mut state);
+        state
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Takes a state from the memory of a program, which could contain anything.
+    pub fn from_program(bytes: &[u8]) -> Option<Self> {
+        const MXCSR: usize = 24;
+        const MXCSR_MASK: usize = 28;
+        let mut state = Self {
+            bytes: bytes.try_into().ok()?,
+        };
+        let initial = initial_state();
+        let supported = match read_u32(&initial.bytes, MXCSR_MASK) {
+            0 => 0xffbf,
+            mask => mask,
+        };
+        // Loading unsupported bits is an error of the kernel.
+        let mxcsr = read_u32(&state.bytes, MXCSR) & supported;
+        state.bytes[MXCSR..MXCSR + 4].copy_from_slice(&mxcsr.to_le_bytes());
+        Some(state)
+    }
+
+    pub fn load(&self) {
+        restore(self);
+    }
+
     const fn synthetic_initial() -> Self {
         let mut bytes = [0u8; 512];
         bytes[0] = (X87_CONTROL_WORD_DEFAULT & 0xff) as u8;
@@ -27,6 +62,11 @@ impl FpuState {
         bytes[29] = ((MXCSR_MASK_DEFAULT >> 8) & 0xff) as u8;
         Self { bytes }
     }
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> u32 {
+    let [a, b, c, d] = [0, 1, 2, 3].map(|index| bytes[offset + index]);
+    u32::from_le_bytes([a, b, c, d])
 }
 
 static mut INITIAL_STATE: FpuState = FpuState::synthetic_initial();

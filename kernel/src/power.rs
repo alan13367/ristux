@@ -103,6 +103,7 @@ fn poweroff() -> ! {
     crate::println!("Powering off.");
     save_disk();
     instructions::disable_interrupts();
+    crate::sched::halt_others();
     let power = *POWER.lock();
     if let Some(power) = power
         && let Some(off) = power.off
@@ -117,6 +118,7 @@ fn restart() -> ! {
     crate::println!("Restarting.");
     save_disk();
     instructions::disable_interrupts();
+    crate::sched::halt_others();
     let power = *POWER.lock();
     if let Some(reset) = power.and_then(|power| power.reset) {
         // SAFETY: the firmware says that this write restarts the computer.

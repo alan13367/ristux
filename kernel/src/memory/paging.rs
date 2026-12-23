@@ -20,6 +20,8 @@ pub const KERNEL_HIGH_BASE: usize = 0xffff_ffff_8000_0000;
 
 /// All physical memory is mapped here, so the kernel can reach any frame.
 pub const PHYSMAP_BASE: usize = 0xffff_8000_0000_0000;
+/// Where the kernel stacks of threads are mapped.
+pub const KERNEL_STACKS: usize = 0xffff_a000_0000_0000;
 /// Device registers and the framebuffer are mapped from here on.
 const MMIO_BASE: usize = 0xffff_9000_0000_0000;
 const MMIO_END: usize = MMIO_BASE + (1 << 39);
@@ -272,7 +274,14 @@ pub const fn phys_to_virt(phys: usize) -> usize {
 /// Physical address of kernel memory: the kernel image (which includes the
 /// heap), the physical map, or the low identity map. Not for user or device
 /// mappings.
+///
+/// Panics for kernel stacks. Their pages are anywhere in physical memory, so a device
+/// must never get a buffer on a stack.
 pub const fn virt_to_phys(virt: usize) -> usize {
+    assert!(
+        virt < KERNEL_STACKS || virt >= KERNEL_HIGH_BASE,
+        "no fixed physical address"
+    );
     if virt >= KERNEL_HIGH_BASE {
         virt - KERNEL_HIGH_BASE
     } else if virt >= PHYSMAP_BASE {
@@ -285,6 +294,22 @@ pub const fn virt_to_phys(virt: usize) -> usize {
 pub unsafe fn switch_cr3(p4_phys: usize) {
     unsafe {
         core::arch::asm!("mov cr3, {}", in(reg) p4_phys, options(nostack, preserves_flags));
+    }
+}
+
+/// Uses other page tables, unless they are in use already. 0 stands for those of the
+/// kernel alone.
+pub unsafe fn load_root(root: usize) {
+    let root = match root {
+        0 => virt_to_phys(boot_root_table() as usize),
+        root => root,
+    };
+    let current: usize;
+    unsafe {
+        core::arch::asm!("mov {}, cr3", out(reg) current, options(nomem, nostack, preserves_flags));
+        if current != root {
+            switch_cr3(root);
+        }
     }
 }
 
@@ -579,6 +604,19 @@ unsafe fn next_table(_p4: *mut PageTable, entry: &mut u64) -> Result<*mut PageTa
     }
 
     Ok(phys_to_virt((*entry & ADDR_MASK) as usize) as *mut PageTable)
+}
+
+/// Makes this CPU forget all addresses of programs.
+pub fn flush_all() {
+    // SAFETY: the same page tables stay in use.
+    unsafe {
+        core::arch::asm!(
+            "mov {0}, cr3",
+            "mov cr3, {0}",
+            out(reg) _,
+            options(nostack, preserves_flags)
+        );
+    }
 }
 
 pub unsafe fn flush(virt: usize) {

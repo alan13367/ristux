@@ -17,7 +17,7 @@ Two rules hold throughout:
 
 Works today in QEMU, with BIOS boot and VirtIO devices:
 
-- Four CPUs start. User processes run in ring 3 with timer preemption,
+- Programs run on up to eight CPUs, with a fair scheduler, timer preemption,
   copy-on-write `fork`, signals, sessions, job control, PTYs, and threads.
 - Files live on an ext2 root filesystem that survives reboots. A text
   installer puts the system on a whole SATA or VirtIO disk, for UEFI and BIOS.
@@ -45,8 +45,8 @@ Ristux has not been tried on physical hardware.
 | Network driver | The VirtIO driver invents replies from the gateway, which hides real network failures. The Realtek driver does not. |
 | Names | Nothing looks up host names yet, so programs need IP addresses. `/etc/resolv.conf` is fixed to QEMU's gateway. |
 | Network changes | The address is requested once, at boot. A cable plugged in later is not noticed, and leases are not renewed. |
-| CPU use | User programs run on one CPU only. There is one kernel stack per CPU, so a system call cannot sleep in the middle: it is started again from the beginning. The kernel is not preemptible, and the run queue is a plain list without priorities. |
-| UNIX interfaces | No timers (`alarm`, `setitimer`, `timerfd`), local sockets, named pipes, record locks, `epoll`, `sigaltstack`, `sigsuspend`, priorities, or `chroot`. |
+| CPU use | At most eight CPUs. A system call that does not wait is not interrupted by other threads, and time is measured out in ticks of 10 ms, also on idle CPUs. The TCP/IP code is run by the first CPU. |
+| UNIX interfaces | No timers (`alarm`, `setitimer`, `timerfd`), local sockets, named pipes, record locks, `epoll`, `sigaltstack`, `sigsuspend`, or `chroot`. |
 | Security | Addresses are not randomized. Group passwords (`/etc/gshadow`), ACLs, and capabilities do not exist: a process is root or it is not. |
 | Kernel image | The 512 MiB kernel heap is part of the image and must fit in one free range of low memory. |
 
@@ -136,18 +136,21 @@ Done first, because programs on several CPUs need it: the kernel copies data fro
 and to programs in one place, where a thread that unmaps the memory meanwhile gives
 an error instead of a crash. SMEP, SMAP, and UMIP make the CPU stop any other access.
 
-1. **A kernel stack per thread and a real context switch.** A system call can then
-   sleep where it is and continue there. This replaces starting it again.
-2. **Wait queues and sleeping locks.** A thread that waits for a pipe, a disk, a
-   child, or a lock is woken by the event itself, instead of by checks 100 times
-   a second.
+1. **A kernel stack per thread and a real context switch.** Done. A system call
+   sleeps where it is and continues there. `proc_check` tests processes, threads,
+   signals, and waiting with over 120 checks.
+2. **Wait queues and sleeping locks.** Done. A thread that waits for a pipe, a
+   terminal, the network, a child, or a futex is woken by the event itself. The file
+   system, the memory of programs, and the disks have locks that sleep, so that
+   interrupts stay on during system calls. The kernel checks the order of these locks
+   each time one is taken.
 3. **Finer locks.** The process table and the file system each have one lock that
-   covers everything. Split them, and write down the order in which locks are
-   taken, with a check for it in test builds.
-4. **A run queue per CPU, on all CPUs.** Earliest eligible virtual deadline first
-   (EEVDF), the method of Linux since 6.6, with `nice` levels. An idle CPU takes
-   work from a busy one, and `sched_setaffinity` pins a thread to a CPU.
-5. **Real-time classes** `SCHED_FIFO` and `SCHED_RR`, for root only.
+   covers everything. Split them where measurements show that CPUs wait.
+4. **A run queue per CPU, on all CPUs.** Done. Earliest eligible virtual deadline
+   first (EEVDF), the method of Linux since 6.6, with `nice` levels. An idle CPU takes
+   work from a busy one, and `sched_setaffinity` pins a thread to CPUs.
+5. **Real-time classes** `SCHED_FIFO` and `SCHED_RR`. Done, for root only. They leave
+   5% of the time to others.
 6. **A preemptible kernel**, and no timer interrupts on idle CPUs.
 
 *Check:* four busy programs on four CPUs finish in about the time of one; threads

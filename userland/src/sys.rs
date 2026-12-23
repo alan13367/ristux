@@ -122,6 +122,12 @@ pub const NR_SETUID: usize = 105;
 pub const NR_SETGID: usize = 106;
 pub const NR_GETEUID: usize = 107;
 pub const NR_SETPGID: usize = 109;
+pub const NR_GETPRIORITY: usize = 140;
+pub const NR_SETPRIORITY: usize = 141;
+pub const NR_SCHED_SETSCHEDULER: usize = 144;
+pub const NR_SCHED_GETSCHEDULER: usize = 145;
+pub const NR_SCHED_SETAFFINITY: usize = 203;
+pub const NR_SYNC: usize = 162;
 pub const NR_GETPPID: usize = 110;
 pub const NR_SETSID: usize = 112;
 pub const NR_GETGROUPS: usize = 115;
@@ -209,7 +215,7 @@ pub struct PollFd {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Timespec {
     pub tv_sec: i64,
     pub tv_nsec: i64,
@@ -866,6 +872,13 @@ pub fn nanosleep(req: &Timespec) -> isize {
     unsafe { syscall2(NR_NANOSLEEP, req as *const Timespec as usize, 0) }
 }
 
+/// Also stores how much was left when a signal arrived.
+#[inline]
+pub fn nanosleep_with_rest(req: &Timespec, rest: &mut Timespec) -> isize {
+    let req = core::ptr::from_ref(req) as usize;
+    unsafe { syscall2(NR_NANOSLEEP, req, core::ptr::from_mut(rest) as usize) }
+}
+
 #[inline]
 pub fn dup2(oldfd: i32, newfd: i32) -> isize {
     unsafe { syscall2(NR_DUP2, oldfd as usize, newfd as usize) }
@@ -906,6 +919,11 @@ pub fn wait4(pid: isize, status: *mut i32, options: i32, rusage: usize) -> isize
 #[inline]
 pub fn fcntl(fd: i32, cmd: i32, arg: isize) -> isize {
     unsafe { syscall3(NR_FCNTL, fd as usize, cmd as usize, arg as usize) }
+}
+
+#[inline]
+pub fn sync() -> isize {
+    unsafe { syscall0(NR_SYNC) }
 }
 
 #[inline]
@@ -1275,6 +1293,40 @@ pub fn getpid() -> isize {
     unsafe { syscall0(NR_GETPID) }
 }
 
+/// Returns 20 minus the nice value, or an error.
+#[inline]
+pub fn getpriority(which: i32, who: i32) -> isize {
+    unsafe { syscall2(NR_GETPRIORITY, which as usize, who as usize) }
+}
+
+#[inline]
+pub fn setpriority(which: i32, who: i32, nice: i32) -> isize {
+    unsafe { syscall3(NR_SETPRIORITY, which as usize, who as usize, nice as usize) }
+}
+
+#[inline]
+pub fn sched_setscheduler(tid: i32, policy: i32, priority: i32) -> isize {
+    let param = core::ptr::from_ref(&priority) as usize;
+    unsafe { syscall3(NR_SCHED_SETSCHEDULER, tid as usize, policy as usize, param) }
+}
+
+#[inline]
+pub fn sched_getscheduler(tid: i32) -> isize {
+    unsafe { syscall1(NR_SCHED_GETSCHEDULER, tid as usize) }
+}
+
+/// `cpus` has one bit for each CPU.
+#[inline]
+pub fn sched_setaffinity(tid: i32, cpus: u64) -> isize {
+    let mask = core::ptr::from_ref(&cpus) as usize;
+    unsafe { syscall3(NR_SCHED_SETAFFINITY, tid as usize, 8, mask) }
+}
+
+#[inline]
+pub fn getppid() -> isize {
+    unsafe { syscall0(NR_GETPPID) }
+}
+
 #[inline]
 pub fn gettid() -> isize {
     unsafe { syscall0(NR_GETTID) }
@@ -1365,6 +1417,12 @@ pub fn rt_sigaction(signum: usize, handler: usize) -> isize {
     // The handler, the signals to block meanwhile, and the flags.
     let action = [handler, 0, 0];
     unsafe { syscall3(NR_RT_SIGACTION, signum, action.as_ptr() as usize, 0) }
+}
+
+/// `action` points to the handler, the signals to block meanwhile, and the flags.
+#[inline]
+pub fn rt_sigaction_raw(signum: usize, action: usize) -> isize {
+    unsafe { syscall3(NR_RT_SIGACTION, signum, action, 0) }
 }
 
 #[inline]

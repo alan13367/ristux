@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::{drivers, dynamic_linker, memory, net, process, smp, storage, task, time};
+use crate::{drivers, dynamic_linker, memory, net, process, smp, storage, time};
 
 static FAILURES: AtomicUsize = AtomicUsize::new(0);
 
@@ -37,16 +37,9 @@ fn run() {
         !drivers::registered_drivers().is_empty(),
         "no kernel drivers registered",
     );
-    let scheduler = task::scheduler::stats();
-    ensure(
-        scheduler.task_count >= 4,
-        "scheduler did not create kernel tasks",
-    );
+    ensure(crate::sched::self_test(), "scheduler self-test failed");
+    ensure(crate::sync::mutex::self_test(), "mutex self-test failed");
     let processes = process::stats();
-    ensure(
-        processes.process_count >= 1,
-        "process table did not initialize init process",
-    );
     let storage = storage::stats();
     ensure(storage.files >= 1, "storage layer did not persist files");
     let net = net::stats();
@@ -65,34 +58,12 @@ fn run() {
         linker.libraries_loaded >= 1 && linker.relocations_applied >= 4,
         "dynamic linker did not resolve the Rust runtime shim",
     );
-    let smp = smp::stats();
-    ensure(smp.started_cpus >= 1, "SMP did not start bootstrap CPU");
-    ensure(
-        smp.acpi_table_detected && smp.local_apic_mapped,
-        "SMP firmware/APIC discovery did not complete",
-    );
-    ensure(smp.shared_lock_audit_passed, "SMP lock audit did not pass");
-    ensure(
-        smp.tlb_shootdown_timeouts == 0,
-        "SMP TLB shootdown acknowledgement timed out",
-    );
+    ensure(smp::self_test(), "SMP self-test failed");
     let sched = crate::sched::stats();
-    ensure(sched.cpu_count >= 1, "per-CPU scheduler did not initialize");
-    ensure(
-        sched.user_cpu_count == 1,
-        "userspace scheduler is not constrained to one CPU",
-    );
-    ensure(
-        sched.non_bootstrap_dispatches == 0,
-        "userspace scheduler dispatched on an application processor",
-    );
+    ensure(sched.cpus >= 1, "per-CPU scheduler did not initialize");
     ensure(
         storage::partitions::self_test(),
         "partition table self-test failed",
-    );
-    ensure(
-        crate::drivers::virtio_queue::self_test(),
-        "VirtIO virtqueue layer self-test failed",
     );
     ensure(
         crate::drivers::vga::self_test(),
@@ -129,21 +100,10 @@ fn run() {
     }
 
     crate::println!(
-        "Scheduler stats: {} tasks, {} ready, {} timer dispatches",
-        scheduler.task_count,
-        scheduler.ready_count,
-        scheduler.preemption_count
-    );
-    crate::println!(
         "Process table stats: {} process(es)",
         processes.process_count
     );
-    crate::println!(
-        "Process fd stats: {} descriptor(s), {} cwd(s), checksum {}",
-        processes.fd_count,
-        processes.cwd_count,
-        processes.fd_path_checksum
-    );
+    crate::println!("Process fd stats: {} descriptor(s)", processes.fd_count);
     crate::println!(
         "Storage stats: {} byte RAM disk, {} persistent file(s)",
         storage.bytes,
@@ -168,30 +128,14 @@ fn run() {
         linker.relocations_applied
     );
     crate::println!(
-        "SMP stats: {} CPU(s), {} firmware, {} started, LAPIC {:#x}, APIC version {:#x}, mapped {}, AP boots {}/{}, trampoline {}, {} IPI(s), {} dispatch(es), {} TLB broadcast(s), {} ack(s), {} timeout(s)",
-        smp.cpu_count,
-        smp.firmware_cpu_count,
-        smp.started_cpus,
-        smp.local_apic_addr,
-        smp.apic_version,
-        smp.local_apic_mapped,
-        smp.booted_aps,
-        smp.ap_start_attempts,
-        smp.trampoline_installed,
-        smp.ipis_sent,
-        smp.scheduled_tasks,
-        smp.tlb_shootdown_broadcasts,
-        smp.tlb_shootdown_acks,
-        smp.tlb_shootdown_timeouts
-    );
-    crate::println!(
-        "Scheduler stats: {} CPU(s), {} userspace CPU(s), {} queued, {} dispatch(es), {} AP dispatch(es), {} idle loop(s)",
-        sched.cpu_count,
-        sched.user_cpu_count,
-        sched.queued,
-        sched.dispatches,
-        sched.non_bootstrap_dispatches,
-        sched.idle_loops
+        "Scheduler stats: {} userspace CPU(s), {} thread(s), {} switch(es), {} flush(es), {} kernel stack(s), {} in use, {} byte(s) deep",
+        sched.cpus,
+        sched.threads,
+        sched.switches,
+        sched.flushes,
+        sched.stacks.created,
+        sched.stacks.in_use,
+        sched.stacks.deepest
     );
 }
 

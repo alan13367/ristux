@@ -11,7 +11,10 @@ use crate::{
     },
     memory::paging::phys_to_virt,
     multiboot::BootInfo,
-    sync::spinlock::SpinLock,
+    sync::{
+        mutex::{Mutex, Rank},
+        spinlock::SpinLock,
+    },
 };
 
 const SECTOR: usize = 512;
@@ -20,7 +23,7 @@ const MAX_TRANSFER: usize = 64 * 1024;
 
 static DISK: SpinLock<Disk> = SpinLock::new(Disk::None);
 /// Held for a whole transfer, so that it always matches the disk.
-static CACHE: SpinLock<Option<Cache>> = SpinLock::new(None);
+static CACHE: Mutex<Option<Cache>> = Mutex::new(Rank::DiskCache, None);
 
 #[derive(Clone, Copy)]
 enum Disk {
@@ -79,9 +82,13 @@ pub fn init(boot_info: &BootInfo) {
     }
 }
 
+fn disk() -> Disk {
+    *DISK.lock()
+}
+
 /// Device name without `/dev/`, for example `vda`.
 pub fn name() -> Option<&'static str> {
-    match *DISK.lock() {
+    match disk() {
         Disk::None => None,
         Disk::VirtIo => Some("vda"),
         Disk::Sata => Some("sda"),
@@ -92,14 +99,14 @@ pub fn name() -> Option<&'static str> {
 /// What the disk says about itself, in the format of the ATA command IDENTIFY
 /// DEVICE.
 pub fn identity() -> Option<[u8; SECTOR]> {
-    match *DISK.lock() {
+    match disk() {
         Disk::Sata => ahci::identity(),
         Disk::None | Disk::VirtIo | Disk::Memory(_) => None,
     }
 }
 
 pub fn sector_count() -> u64 {
-    match *DISK.lock() {
+    match disk() {
         Disk::None => 0,
         Disk::VirtIo => virtio_blk::sector_count(),
         Disk::Sata => ahci::sector_count(),
@@ -108,7 +115,7 @@ pub fn sector_count() -> u64 {
 }
 
 pub fn read_sectors(sector: u64, count: u32, buf: &mut [u8]) -> Result<(), BlockError> {
-    match &*DISK.lock() {
+    match disk() {
         Disk::None => Err(BlockError::NotReady),
         Disk::VirtIo => read_cached(
             sector,
@@ -119,6 +126,7 @@ pub fn read_sectors(sector: u64, count: u32, buf: &mut [u8]) -> Result<(), Block
         ),
         Disk::Sata => read_cached(sector, count, buf, ahci::sector_count(), ahci::read_sectors),
         Disk::Memory(disk) => {
+            let _guard = CACHE.lock();
             let source = disk.address(sector, count, buf.len())?;
             let bytes = count as usize * SECTOR;
             unsafe { ptr::copy_nonoverlapping(source as *const u8, buf.as_mut_ptr(), bytes) };
@@ -128,11 +136,12 @@ pub fn read_sectors(sector: u64, count: u32, buf: &mut [u8]) -> Result<(), Block
 }
 
 pub fn write_sectors(sector: u64, count: u32, buf: &[u8]) -> Result<(), BlockError> {
-    match &*DISK.lock() {
+    match disk() {
         Disk::None => Err(BlockError::NotReady),
         Disk::VirtIo => write_cached(sector, count, buf, virtio_blk::write_sectors),
         Disk::Sata => write_cached(sector, count, buf, ahci::write_sectors),
         Disk::Memory(disk) => {
+            let _guard = CACHE.lock();
             let target = disk.address(sector, count, buf.len())?;
             let bytes = count as usize * SECTOR;
             unsafe { ptr::copy_nonoverlapping(buf.as_ptr(), target as *mut u8, bytes) };
@@ -143,7 +152,7 @@ pub fn write_sectors(sector: u64, count: u32, buf: &[u8]) -> Result<(), BlockErr
 
 /// Returns once all earlier writes would survive a power cut.
 pub fn flush() -> Result<(), BlockError> {
-    match &*DISK.lock() {
+    match disk() {
         Disk::Sata => ahci::flush(),
         // The VirtIO driver does not accept the feature for a write cache, so
         // the host has to save each write before it reports it as done.

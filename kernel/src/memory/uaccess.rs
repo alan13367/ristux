@@ -13,7 +13,7 @@ use core::{
 };
 
 use super::address_space::{self, UserAccess};
-use crate::process;
+use crate::sched;
 
 const CR4_UMIP: u64 = 1 << 11;
 const CR4_SMEP: u64 = 1 << 20;
@@ -138,9 +138,12 @@ fn check(addr: usize, len: usize, access: UserAccess) -> UserResult<()> {
     if !address_space::is_user_range(addr, len) {
         return Err(UserError::Fault);
     }
-    let space = process::current_address_space().ok_or(UserError::Fault)?;
-    let result = space.lock().prepare(addr, len, access);
-    result.map_err(|_| UserError::Fault)
+    let memory = sched::current()
+        .and_then(|thread| thread.memory())
+        .ok_or(UserError::Fault)?;
+    memory
+        .prepare(addr, len, access)
+        .map_err(|_| UserError::Fault)
 }
 
 /// Whether the program can read this memory now.

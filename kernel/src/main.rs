@@ -33,7 +33,6 @@ mod smp;
 mod storage;
 mod sync;
 mod syscall;
-mod task;
 mod testing;
 mod time;
 mod tty;
@@ -74,6 +73,7 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     };
     boot_info.print_summary();
     memory::init(&boot_info);
+    sched::init();
     let boot_info = boot_info.through_physical_map();
     boot_config::init(boot_info.command_line());
     tty::configure_keyboard_layout();
@@ -91,12 +91,10 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     process::init();
     ipc::init();
     security::init();
-    signal::init();
     tty::init();
     net::init();
     storage::init(&boot_info);
     shell::init();
-    task::init();
 
     arch::x86_64::interrupts::init();
     println!(
@@ -109,17 +107,13 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     testing::run_kernel_self_tests();
     assert!(boot_stack_intact(), "the boot stack overflowed");
 
-    // Phase A: hand control to ring 3. /bin/init is responsible for spawning
-    // /bin/sh and reaping zombies forever; once we enter user mode the kernel
-    // only runs again via syscalls and interrupts.
     drivers::vga::clear_screen();
     println!("init: spawning /bin/init");
-    userspace::run_init("/bin/init");
-
-    // /bin/init should never exit. If it does, fall back to halt to surface
-    // the failure on serial.
-    println!("init exited unexpectedly; halting.");
-    crate::halt_loop();
+    if let Err(err) = process::start_init("/bin/init") {
+        panic!("cannot run /bin/init: {:?}", err);
+    }
+    // From here on this is what the CPU does when no program wants it.
+    sched::idle();
 }
 
 #[inline(always)]

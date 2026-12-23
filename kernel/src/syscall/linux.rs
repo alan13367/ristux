@@ -1,27 +1,31 @@
 //! Linux x86_64 syscall numbers and dispatch.
 //!
-//! Entry from `linux_syscall_entry` (assembly) constructs a
-//! [`SyscallInterruptFrame`] on the kernel stack and tail-calls
-//! [`linux_syscall_dispatch_frame`]. On return the entry assembly issues `iretq`,
-//! so blocked syscalls can be parked and woken via
-//! [`crate::sched::yield_from_syscall`].
+//! The entry code stores the registers of the program in a [`TrapFrame`] and calls
+//! [`linux_syscall_dispatch_frame`]. A call that has to wait simply does so, because
+//! each thread has its own kernel stack.
 
 #![allow(non_upper_case_globals)]
 
 mod files;
+mod scheduling;
+mod signals;
+mod waiting;
+
+pub use signals::handle_signals;
 
 use alloc::vec::Vec;
 
 use crate::{
+    arch::x86_64::idt::TrapFrame,
     fs::{self, DeviceKind, File, VfsError},
     memory::{
         address_space::{USER_MMAP_END, USER_MMAP_START, UserProtection},
         frame_allocator::FRAME_SIZE,
         uaccess,
     },
+    net::socket::{SocketError, SocketTable, with_sockets},
     process,
     sync::spinlock::SpinLock,
-    syscall::SyscallInterruptFrame,
     tty,
 };
 
@@ -132,6 +136,16 @@ pub const NR_sethostname: u64 = 170;
 pub const NR_gettid: u64 = 186;
 pub const NR_time: u64 = 201;
 pub const NR_futex: u64 = 202;
+pub const NR_getpriority: u64 = 140;
+pub const NR_setpriority: u64 = 141;
+pub const NR_sched_setparam: u64 = 142;
+pub const NR_sched_getparam: u64 = 143;
+pub const NR_sched_setscheduler: u64 = 144;
+pub const NR_sched_getscheduler: u64 = 145;
+pub const NR_sched_get_priority_max: u64 = 146;
+pub const NR_sched_get_priority_min: u64 = 147;
+pub const NR_sched_rr_get_interval: u64 = 148;
+pub const NR_sched_setaffinity: u64 = 203;
 pub const NR_sched_getaffinity: u64 = 204;
 pub const NR_getdents64: u64 = 217;
 pub const NR_set_tid_address: u64 = 218;
@@ -208,7 +222,9 @@ const ENOTCONN: i64 = -107;
 const ETIMEDOUT: i64 = -110;
 const EALREADY: i64 = -114;
 const EINPROGRESS: i64 = -115;
-const CONTEXT_SWITCHED: i64 = i64::MIN;
+/// The call waited and got a signal. Programs never see these two.
+const RESTART: i64 = -512;
+const RESTART_WITHOUT_HANDLER: i64 = -514;
 const RLIMIT_CORE: i32 = 4;
 const RLIMIT_NOFILE: i32 = 7;
 const AT_FDCWD: i32 = -100;
@@ -287,10 +303,6 @@ const SUPPORTED_MSG_FLAGS: i32 = MSG_DONTWAIT;
 const GRND_NONBLOCK: u32 = 0x0001;
 const GRND_RANDOM: u32 = 0x0002;
 const IOV_MAX: usize = 1024;
-const FUTEX_WAIT: i32 = 0;
-const FUTEX_WAKE: i32 = 1;
-const FUTEX_CMD_MASK: i32 = 0x7f;
-const FUTEX_PRIVATE_FLAG: i32 = 0x80;
 const HOSTNAME_MAX: usize = 64;
 const RUSAGE_SIZE: usize = 144;
 const SYSINFO_SIZE: usize = 112;
@@ -311,11 +323,12 @@ static HOSTNAME: SpinLock<HostnameState> = SpinLock::new(HostnameState {
     bytes: [0; HOSTNAME_MAX],
     len: 0,
 });
-/// Entry from `linux_syscall_entry` assembly. The frame holds saved user
-/// registers and the SYSV-style return state for `iretq`.
+
+/// Runs a system call. The entry code calls this with the registers of the program.
 #[unsafe(no_mangle)]
-pub extern "C" fn linux_syscall_dispatch_frame(frame: &mut SyscallInterruptFrame) {
-    process::save_current_fpu();
+extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
+    // The registers of the program are safe now.
+    crate::arch::x86_64::instructions::enable_interrupts();
     let nr = frame.rax;
     let a0 = frame.rdi;
     let a1 = frame.rsi;
@@ -324,67 +337,39 @@ pub extern "C" fn linux_syscall_dispatch_frame(frame: &mut SyscallInterruptFrame
     let a4 = frame.r8;
     let a5 = frame.r9;
 
-    if process::take_interrupted_syscall_current() {
-        let mut interrupted_errno = EINTR;
-        let timed_wait_deadline = process::take_current_timed_wait_deadline();
-        if interrupted_syscall_can_restart(nr, timed_wait_deadline.is_some())
-            && deliverable_signal_requests_restart()
-            && deliver_pending_signal(frame, SignalResume::RestartSyscall)
-        {
-            process::restore_current_fpu();
-            return;
-        }
-        if nr == NR_nanosleep {
-            if let Some(deadline_ms) = timed_wait_deadline {
-                if let Err(err) = write_nanosleep_remaining(a1 as usize, deadline_ms) {
-                    interrupted_errno = err;
-                }
-            }
-        }
-        frame.rax = interrupted_errno as u64;
-        let _ = deliver_pending_signal(frame, SignalResume::Current);
-        process::restore_current_fpu();
-        return;
-    }
-
-    if deliver_pending_signal(frame, SignalResume::RestartSyscall) {
-        process::restore_current_fpu();
-        return;
-    }
-
     let result: Result<u64, i64> = match nr {
-        NR_write => files::write(frame, a0 as usize, a1 as usize, a2 as usize),
-        NR_read => files::read(frame, a0 as usize, a1 as usize, a2 as usize),
+        NR_write => files::write(a0 as usize, a1 as usize, a2 as usize),
+        NR_read => files::read(a0 as usize, a1 as usize, a2 as usize),
         NR_pread64 => files::pread(a0 as usize, a1 as usize, a2 as usize, a3 as i64),
         NR_pwrite64 => files::pwrite(a0 as usize, a1 as usize, a2 as usize, a3 as i64),
-        NR_readv => files::readv(frame, a0 as usize, a1 as usize, a2 as usize),
+        NR_readv => files::readv(a0 as usize, a1 as usize, a2 as usize),
         NR_writev => files::writev(a0 as usize, a1 as usize, a2 as usize),
         NR_open => files::open(AT_FDCWD, a0 as usize, a1 as i32, a2 as u32),
         NR_close => files::close(a0 as usize),
-        NR_poll => linux_poll(frame, a0 as usize, a1 as usize, a2 as i32),
+        NR_poll => waiting::poll(a0 as usize, a1 as usize, a2 as i32),
         NR_access => files::access(AT_FDCWD, a0 as usize, a1 as i32, 0),
         NR_pipe => files::pipe(a0 as usize, 0),
         NR_pipe2 => files::pipe(a0 as usize, a1 as u32),
-        NR_flock => files::flock(frame, a0 as usize, a1 as i32),
-        NR_select => linux_select(
-            frame,
+        NR_flock => files::flock(a0 as usize, a1 as i32),
+        NR_select => waiting::select(
             a0 as i32,
-            a1 as usize,
-            a2 as usize,
-            a3 as usize,
+            [a1 as usize, a2 as usize, a3 as usize],
             a4 as usize,
         ),
-        NR_sched_yield => linux_sched_yield(frame),
+        NR_sched_yield => {
+            crate::sched::yield_now();
+            Ok(0)
+        }
         NR_msync => linux_msync(a0 as usize, a1 as usize, a2 as i32),
         NR_madvise => linux_madvise(a0 as usize, a1 as usize, a2 as i32),
         NR_dup => files::dup(a0 as usize),
         NR_dup2 => files::dup2(a0 as usize, a1 as usize),
         NR_dup3 => files::dup3(a0 as usize, a1 as usize, a2 as u32),
-        NR_nanosleep => linux_nanosleep(frame, a0 as usize, a1 as usize),
+        NR_nanosleep => waiting::nanosleep(a0 as usize, a1 as usize),
         NR_getpid => Ok(process::current_pid().unwrap_or(0)),
         NR_socket => linux_socket(a0 as i32, a1 as i32, a2 as i32),
-        NR_connect => linux_connect(frame, a0 as usize, a1 as usize, a2 as usize),
-        NR_accept => linux_accept(frame, a0 as usize, a1 as usize, a2 as usize),
+        NR_connect => linux_connect(a0 as usize, a1 as usize, a2 as usize),
+        NR_accept => linux_accept(a0 as usize, a1 as usize, a2 as usize),
         NR_sendto => linux_sendto(
             a0 as usize,
             a1 as usize,
@@ -394,7 +379,6 @@ pub extern "C" fn linux_syscall_dispatch_frame(frame: &mut SyscallInterruptFrame
             a5 as usize,
         ),
         NR_recvfrom => linux_recvfrom(
-            frame,
             a0 as usize,
             a1 as usize,
             a2 as usize,
@@ -431,29 +415,9 @@ pub extern "C" fn linux_syscall_dispatch_frame(frame: &mut SyscallInterruptFrame
         ),
         NR_fork => linux_fork(frame),
         NR_execve => linux_execve(frame, a0 as usize, a1 as usize, a2 as usize),
-        NR_exit => {
-            let status = a0 as i32;
-            if let Some(pid) = process::current_pid() {
-                process::exit(pid, status);
-            }
-            // exit removes us from the run-queue; finish this syscall by
-            // looping into yield until somebody else runs.
-            if !crate::syscall::yield_until_runnable(frame) {
-                return;
-            }
-            Ok(0)
-        }
-        NR_exit_group => {
-            let status = a0 as i32;
-            if let Some(pid) = process::current_pid() {
-                process::exit_group(pid, status);
-            }
-            if !crate::syscall::yield_until_runnable(frame) {
-                return;
-            }
-            Ok(0)
-        }
-        NR_wait4 => linux_wait4(frame, a0 as i64, a1 as usize, a2 as i32, a3 as usize),
+        NR_exit => process::exit_thread(a0 as i32),
+        NR_exit_group => process::exit_group(process::ExitReason::Exited(a0 as i32)),
+        NR_wait4 => waiting::wait4(a0 as i64, a1 as usize, a2 as i32, a3 as usize),
         NR_uname => linux_uname(a0 as usize),
         NR_fcntl => files::fcntl(a0 as usize, a1 as i32, a2),
         NR_fsync | NR_fdatasync => files::fsync(a0 as usize),
@@ -480,9 +444,9 @@ pub extern "C" fn linux_syscall_dispatch_frame(frame: &mut SyscallInterruptFrame
         NR_fchown => files::fchown(a0 as usize, a1, a2),
         NR_umask => Ok(process::set_current_umask(a0 as u16) as u64),
         NR_getrlimit => linux_getrlimit(a0 as i32, a1 as usize),
-        NR_getrusage => linux_getrusage(a0 as i32, a1 as usize),
+        NR_getrusage => scheduling::getrusage(a0 as i32, a1 as usize),
         NR_sysinfo => linux_sysinfo(a0 as usize),
-        NR_times => linux_times(a0 as usize),
+        NR_times => scheduling::times(a0 as usize),
         NR_brk => linux_brk(a0 as usize),
         NR_ioctl => linux_ioctl(a0 as usize, a1 as u64, a2 as usize),
         NR_lseek => files::lseek(a0 as usize, a1 as i64, a2 as u32),
@@ -503,7 +467,7 @@ pub extern "C" fn linux_syscall_dispatch_frame(frame: &mut SyscallInterruptFrame
         NR_fstatfs => files::fstatfs(a0 as usize, a1 as usize),
         NR_arch_prctl => linux_arch_prctl(a0 as i32, a1 as usize),
         NR_mount => files::mount(a0 as usize, a1 as usize, a2 as usize),
-        NR_kill => linux_kill(a0 as i64, a1),
+        NR_kill => signals::kill(a0 as i64, a1),
         NR_getuid => Ok(process::current_uid() as u64),
         NR_geteuid => Ok(process::current_euid() as u64),
         NR_getgid => Ok(process::current_gid() as u64),
@@ -536,13 +500,27 @@ pub extern "C" fn linux_syscall_dispatch_frame(frame: &mut SyscallInterruptFrame
         NR_setresgid => linux_setresgid(a0, a1, a2),
         NR_getresgid => linux_getresgid(a0 as usize, a1 as usize, a2 as usize),
         NR_setgroups => linux_setgroups(a0 as usize, a1 as usize),
-        NR_rt_sigaction => linux_rt_sigaction(a0 as usize, a1 as usize, a2 as usize),
-        NR_rt_sigprocmask => linux_rt_sigprocmask(a0 as i32, a1 as usize, a2 as usize, a3 as usize),
-        NR_rt_sigpending => linux_rt_sigpending(a0 as usize, a1 as usize),
+        NR_rt_sigaction => signals::rt_sigaction(a0 as usize, a1 as usize, a2 as usize),
+        NR_rt_sigprocmask => {
+            signals::rt_sigprocmask(a0 as i32, a1 as usize, a2 as usize, a3 as usize)
+        }
+        NR_rt_sigpending => signals::rt_sigpending(a0 as usize, a1 as usize),
         NR_utime => files::utime(a0 as usize, a1 as usize),
-        NR_rt_sigreturn => linux_rt_sigreturn(frame, a0 as usize),
+        NR_rt_sigreturn => signals::rt_sigreturn(frame, a0 as usize),
         NR_setrlimit => linux_setrlimit(a0 as i32, a1 as usize),
-        NR_sched_getaffinity => linux_sched_getaffinity(a0 as i64, a1 as usize, a2 as usize),
+        NR_getpriority => scheduling::getpriority(a0 as i32, a1 as i32),
+        NR_setpriority => scheduling::setpriority(a0 as i32, a1 as i32, a2 as i32),
+        NR_sched_setparam => scheduling::sched_setscheduler(a0 as i32, None, a1 as usize),
+        NR_sched_getparam => scheduling::sched_getparam(a0 as i32, a1 as usize),
+        NR_sched_setscheduler => {
+            scheduling::sched_setscheduler(a0 as i32, Some(a1 as i32), a2 as usize)
+        }
+        NR_sched_getscheduler => scheduling::sched_getscheduler(a0 as i32),
+        NR_sched_get_priority_max => scheduling::priority_limit(a0 as i32, true),
+        NR_sched_get_priority_min => scheduling::priority_limit(a0 as i32, false),
+        NR_sched_rr_get_interval => scheduling::sched_rr_get_interval(a0 as i32, a1 as usize),
+        NR_sched_setaffinity => scheduling::sched_setaffinity(a0 as i32, a1 as usize, a2 as usize),
+        NR_sched_getaffinity => scheduling::sched_getaffinity(a0 as i32, a1 as usize, a2 as usize),
         NR_set_tid_address => linux_set_tid_address(a0 as usize),
         NR_fadvise64 => files::fadvise(a0 as usize, a1 as i64, a3 as i32),
         NR_set_robust_list => linux_set_robust_list(a0 as usize, a1 as usize),
@@ -559,8 +537,8 @@ pub extern "C" fn linux_syscall_dispatch_frame(frame: &mut SyscallInterruptFrame
         ),
         NR_reboot => linux_reboot(a0 as u32, a1 as u32, a2 as u32),
         NR_sethostname => linux_sethostname(a0 as usize, a1 as usize),
-        NR_gettid => Ok(process::current_pid().unwrap_or(0)),
-        NR_futex => linux_futex(frame, a0 as usize, a1 as i32, a2 as i32, a3 as usize),
+        NR_gettid => Ok(process::current_tid().unwrap_or(0)),
+        NR_futex => waiting::futex(a0 as usize, a1 as i32, a2 as i32, a3 as usize),
         NR_fchdir => files::fchdir(a0 as usize),
         NR_umount2 => files::umount(a0 as usize, a1 as i32),
         _ => {
@@ -569,246 +547,19 @@ pub extern "C" fn linux_syscall_dispatch_frame(frame: &mut SyscallInterruptFrame
         }
     };
 
-    frame.rax = match result {
-        Ok(v) => v,
-        Err(CONTEXT_SWITCHED) => {
-            process::restore_current_fpu();
+    let restart = match result {
+        Ok(value) => {
+            frame.rax = value;
             return;
         }
-        Err(e) => e as u64,
-    };
-
-    let _ = deliver_pending_signal(frame, SignalResume::Current);
-    process::restore_current_fpu();
-}
-
-#[derive(Clone, Copy)]
-enum SignalResume {
-    Current,
-    RestartSyscall,
-    CompleteRestartedSyscall,
-}
-
-fn deliver_pending_signal(frame: &mut SyscallInterruptFrame, resume: SignalResume) -> bool {
-    let Some((pid, signum, status)) = process::take_pending_signal_current() else {
-        return false;
-    };
-    if signum != 0 {
-        let uncatchable = signum == crate::signal::Signal::Kill.number() as usize
-            || signum == crate::signal::Signal::Stop.number() as usize;
-        if !uncatchable {
-            let (handler, action_mask, _) = process::signal_action(pid, signum).unwrap_or((
-                crate::signal::DEFAULT_HANDLER,
-                0,
-                0,
-            ));
-            if handler == crate::signal::IGNORE_HANDLER {
-                return false;
-            }
-            if handler != crate::signal::DEFAULT_HANDLER
-                && deliver_signal_handler(frame, signum, handler, action_mask, resume).is_ok()
-            {
-                return true;
-            }
+        Err(RESTART) => signals::Restart::IfAsked,
+        Err(RESTART_WITHOUT_HANDLER) => signals::Restart::WithoutHandler,
+        Err(errno) => {
+            frame.rax = errno as u64;
+            return;
         }
-        if u8::try_from(signum)
-            .ok()
-            .and_then(crate::signal::Signal::from_number)
-            .is_some_and(|signal| signal.has_stop_default())
-        {
-            let saved = saved_from_linux_frame_for_resume(frame, resume);
-            process::save_syscall_frame(pid, &saved);
-            process::stop_current_signal(pid, signum as u8);
-            let _ = crate::syscall::yield_until_runnable(frame);
-            return true;
-        }
-    }
-    if signum != 0 {
-        process::exit_signaled(pid, signum as u8);
-    } else {
-        process::exit(pid, status);
-    }
-    let _ = crate::syscall::yield_until_runnable(frame);
-    true
-}
-
-fn deliver_signal_handler(
-    frame: &mut SyscallInterruptFrame,
-    signum: usize,
-    handler: usize,
-    action_mask: u64,
-    resume: SignalResume,
-) -> Result<(), i64> {
-    uaccess::check_execute(handler)?;
-    let saved = saved_from_linux_frame_for_resume(frame, resume);
-    let saved_size = core::mem::size_of::<process::SavedSyscallFrame>();
-    let frame_size = saved_size + core::mem::size_of::<u64>();
-    let rsp = usize::try_from(frame.rsp).map_err(|_| EFAULT)?;
-    let new_rsp = rsp.checked_sub(frame_size).ok_or(EFAULT)? & !0xfusize;
-    let old_mask = process::current_signal_mask().ok_or(ESRCH)?;
-    // SAFETY: the structure has only numbers and no padding.
-    let bytes = unsafe { core::slice::from_raw_parts((&raw const saved).cast::<u8>(), saved_size) };
-    uaccess::write_bytes(new_rsp, bytes)?;
-    uaccess::write_bytes(new_rsp + saved_size, &old_mask.to_le_bytes())?;
-    let delivered_bit = if signum < 64 { 1u64 << signum } else { 0 };
-    process::set_current_signal_mask(old_mask | action_mask | delivered_bit).ok_or(ESRCH)?;
-    frame.rip = handler as u64;
-    frame.rsp = new_rsp as u64;
-    frame.rdi = signum as u64;
-    frame.rsi = new_rsp as u64;
-    Ok(())
-}
-
-fn linux_rt_sigreturn(frame: &mut SyscallInterruptFrame, saved_ptr: usize) -> Result<u64, i64> {
-    let frame_size = core::mem::size_of::<process::SavedSyscallFrame>();
-    let bytes =
-        uaccess::read_array::<{ core::mem::size_of::<process::SavedSyscallFrame>() }>(saved_ptr)?;
-    let mask_ptr = saved_ptr.checked_add(frame_size).ok_or(EFAULT)?;
-    let mask_bytes = uaccess::read_array::<8>(mask_ptr)?;
-    let mut saved = process::SavedSyscallFrame {
-        rax: 0,
-        rbx: 0,
-        rcx: 0,
-        rdx: 0,
-        rsi: 0,
-        rdi: 0,
-        rbp: 0,
-        r8: 0,
-        r9: 0,
-        r10: 0,
-        r11: 0,
-        r12: 0,
-        r13: 0,
-        r14: 0,
-        r15: 0,
-        rip: 0,
-        cs: 0,
-        rflags: 0,
-        rsp: 0,
-        ss: 0,
     };
-    let out = unsafe {
-        core::slice::from_raw_parts_mut(
-            &mut saved as *mut process::SavedSyscallFrame as *mut u8,
-            frame_size,
-        )
-    };
-    out.copy_from_slice(&bytes);
-    sanitize_linux_saved_frame(&mut saved)?;
-    let mut raw_mask = [0u8; core::mem::size_of::<u64>()];
-    raw_mask.copy_from_slice(&mask_bytes);
-    process::set_current_signal_mask(u64::from_le_bytes(raw_mask)).ok_or(ESRCH)?;
-    apply_linux_saved_frame(frame, &saved);
-    Err(CONTEXT_SWITCHED)
-}
-
-fn sanitize_linux_saved_frame(saved: &mut process::SavedSyscallFrame) -> Result<(), i64> {
-    const USER_CODE: u64 = 0x33;
-    const USER_DATA: u64 = 0x2b;
-    const RFLAGS_CF: u64 = 1 << 0;
-    const RFLAGS_FIXED: u64 = 1 << 1;
-    const RFLAGS_PF: u64 = 1 << 2;
-    const RFLAGS_AF: u64 = 1 << 4;
-    const RFLAGS_ZF: u64 = 1 << 6;
-    const RFLAGS_SF: u64 = 1 << 7;
-    const RFLAGS_TF: u64 = 1 << 8;
-    const RFLAGS_IF: u64 = 1 << 9;
-    const RFLAGS_DF: u64 = 1 << 10;
-    const RFLAGS_OF: u64 = 1 << 11;
-    const RFLAGS_AC: u64 = 1 << 18;
-    const USER_RFLAGS_MASK: u64 = RFLAGS_CF
-        | RFLAGS_PF
-        | RFLAGS_AF
-        | RFLAGS_ZF
-        | RFLAGS_SF
-        | RFLAGS_TF
-        | RFLAGS_DF
-        | RFLAGS_OF
-        | RFLAGS_AC;
-
-    if saved.cs != USER_CODE || saved.ss != USER_DATA {
-        return Err(EINVAL);
-    }
-    if saved.rip == 0
-        || saved.rip >= USER_ADDRESS_TOP as u64
-        || saved.rsp == 0
-        || saved.rsp >= USER_ADDRESS_TOP as u64
-    {
-        return Err(EINVAL);
-    }
-    if uaccess::check_execute(saved.rip as usize).is_err() {
-        return Err(EFAULT);
-    }
-    if uaccess::check_read(saved.rsp as usize, 1).is_err() {
-        return Err(EFAULT);
-    }
-    saved.rflags = (saved.rflags & USER_RFLAGS_MASK) | RFLAGS_FIXED | RFLAGS_IF;
-    Ok(())
-}
-
-fn saved_from_linux_frame(frame: &SyscallInterruptFrame) -> process::SavedSyscallFrame {
-    process::SavedSyscallFrame {
-        rax: frame.rax,
-        rbx: frame.rbx,
-        rcx: frame.rcx,
-        rdx: frame.rdx,
-        rsi: frame.rsi,
-        rdi: frame.rdi,
-        rbp: frame.rbp,
-        r8: frame.r8,
-        r9: frame.r9,
-        r10: frame.r10,
-        r11: frame.r11,
-        r12: frame.r12,
-        r13: frame.r13,
-        r14: frame.r14,
-        r15: frame.r15,
-        rip: frame.rip,
-        cs: frame.cs,
-        rflags: frame.rflags,
-        rsp: frame.rsp,
-        ss: frame.ss,
-    }
-}
-
-fn saved_from_linux_frame_for_resume(
-    frame: &SyscallInterruptFrame,
-    resume: SignalResume,
-) -> process::SavedSyscallFrame {
-    let mut saved = saved_from_linux_frame(frame);
-    match resume {
-        SignalResume::Current => {}
-        SignalResume::RestartSyscall => {
-            saved.rip = saved.rip.saturating_sub(2);
-        }
-        SignalResume::CompleteRestartedSyscall => {
-            saved.rip = saved.rip.saturating_add(2);
-        }
-    }
-    saved
-}
-
-fn apply_linux_saved_frame(frame: &mut SyscallInterruptFrame, saved: &process::SavedSyscallFrame) {
-    frame.rax = saved.rax;
-    frame.rbx = saved.rbx;
-    frame.rcx = saved.rcx;
-    frame.rdx = saved.rdx;
-    frame.rsi = saved.rsi;
-    frame.rdi = saved.rdi;
-    frame.rbp = saved.rbp;
-    frame.r8 = saved.r8;
-    frame.r9 = saved.r9;
-    frame.r10 = saved.r10;
-    frame.r11 = saved.r11;
-    frame.r12 = saved.r12;
-    frame.r13 = saved.r13;
-    frame.r14 = saved.r14;
-    frame.r15 = saved.r15;
-    frame.rip = saved.rip;
-    frame.cs = saved.cs;
-    frame.rflags = saved.rflags;
-    frame.rsp = saved.rsp;
-    frame.ss = saved.ss;
+    handle_signals(frame, Some(restart));
 }
 
 fn normalize_fd_flags(flags: u64) -> u32 {
@@ -842,17 +593,16 @@ fn linux_socket_fcntl(fd: usize, cmd: i32, arg: u64) -> Result<u64, i64> {
         } else {
             0
         };
-        let duplicate = crate::net::socket::with_sockets(|table| {
-            table.duplicate_descriptor(handle, minimum_handle, fd_flags)
-        })
-        .map_err(map_socket_error)?;
+        let duplicate =
+            with_sockets(|table| table.duplicate_descriptor(handle, minimum_handle, fd_flags))
+                .map_err(map_socket_error)?;
         if let Err(error) = process::install_socket_handle(duplicate) {
-            let _ = crate::net::socket::with_sockets(|table| table.close(duplicate));
+            let _ = with_sockets(|table| table.close(duplicate));
             return Err(map_socket_install_error(error));
         }
         return Ok((SOCKET_FD_BASE + duplicate) as u64);
     }
-    crate::net::socket::with_sockets(|table| match cmd {
+    with_sockets(|table| match cmd {
         F_GETFD => table.fd_flags(handle).map(|flags| flags as u64),
         F_SETFD => table
             .set_fd_flags(handle, normalize_fd_flags(arg))
@@ -863,568 +613,9 @@ fn linux_socket_fcntl(fd: usize, cmd: i32, arg: u64) -> Result<u64, i64> {
             let flags = (current & !SETTABLE_STATUS_FLAGS) | ((arg as u32) & SETTABLE_STATUS_FLAGS);
             table.set_status_flags(handle, flags).map(|_| 0)
         }
-        _ => Err(crate::net::socket::SocketError::Invalid),
+        _ => Err(SocketError::Invalid),
     })
     .map_err(map_socket_error)
-}
-
-fn linux_poll(
-    frame: &mut SyscallInterruptFrame,
-    fds_ptr: usize,
-    nfds: usize,
-    timeout_ms: i32,
-) -> Result<u64, i64> {
-    const POLLFD_SIZE: usize = 8;
-    const MAX_POLL_FDS: usize = 64;
-
-    if nfds > MAX_POLL_FDS {
-        return Err(EINVAL);
-    }
-    let fds_len = nfds.checked_mul(POLLFD_SIZE).ok_or(EINVAL)?;
-    if nfds > 0 {
-        uaccess::check_read(fds_ptr, fds_len)?;
-        uaccess::check_write(fds_ptr, fds_len)?;
-    }
-
-    let wait_key = if timeout_ms > 0 {
-        Some(timed_wait_key(NR_poll, fds_ptr, nfds, timeout_ms as usize))
-    } else {
-        None
-    };
-    let deadline_ms = if let Some(key) = wait_key {
-        let now_ms = crate::time::uptime_millis();
-        Some(timed_wait_deadline_errno(key, timeout_ms as u64, now_ms)?)
-    } else {
-        None
-    };
-    loop {
-        let ready = linux_poll_once(fds_ptr, nfds)?;
-        if ready > 0 {
-            if let Some(key) = wait_key {
-                process::clear_timed_wait(key);
-            }
-            return Ok(ready as u64);
-        }
-        if timeout_ms == 0
-            || deadline_ms.is_some_and(|deadline| crate::time::uptime_millis() >= deadline)
-        {
-            if let Some(key) = wait_key {
-                process::clear_timed_wait(key);
-            }
-            return Ok(0);
-        }
-        block_for_io(frame, deadline_ms)?;
-    }
-}
-
-fn linux_poll_once(fds_ptr: usize, nfds: usize) -> Result<usize, i64> {
-    const POLLFD_SIZE: usize = 8;
-    let mut ready_count = 0usize;
-    for index in 0..nfds {
-        let offset = index.checked_mul(POLLFD_SIZE).ok_or(EFAULT)?;
-        let entry = fds_ptr.checked_add(offset).ok_or(EFAULT)?;
-        let bytes = uaccess::read_array::<{ POLLFD_SIZE }>(entry)?;
-        let fd = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let events = i16::from_le_bytes([bytes[4], bytes[5]]);
-        let revents = if fd < 0 {
-            0
-        } else {
-            poll_revents(fd as usize, events)
-        };
-        let revents_ptr = entry.checked_add(6).ok_or(EFAULT)?;
-        uaccess::write_bytes(revents_ptr, &revents.to_le_bytes())?;
-        if revents != 0 {
-            ready_count += 1;
-        }
-    }
-    Ok(ready_count)
-}
-
-fn poll_revents(fd: usize, events: i16) -> i16 {
-    let ready = if fd >= SOCKET_FD_BASE {
-        let Ok(handle) = socket_handle(fd) else {
-            return POLLNVAL;
-        };
-        match crate::net::socket::with_sockets(|table| table.poll(handle)) {
-            Ok(ready) => fs::PollReady {
-                read: ready.read,
-                write: ready.write,
-                error: ready.error,
-                hangup: ready.hangup,
-            },
-            Err(_) => {
-                return POLLNVAL;
-            }
-        }
-    } else {
-        match process::file(fd).and_then(|file| file.poll()) {
-            Ok(ready) => ready,
-            Err(_) => return POLLNVAL,
-        }
-    };
-
-    let mut revents = 0;
-    if ready.read && events & POLLIN != 0 {
-        revents |= POLLIN;
-    }
-    if ready.write && events & POLLOUT != 0 {
-        revents |= POLLOUT;
-    }
-    if ready.error {
-        revents |= POLLERR;
-    }
-    if ready.hangup {
-        revents |= POLLHUP;
-    }
-    revents
-}
-
-fn timed_wait_key(nr: u64, a0: usize, a1: usize, a2: usize) -> u64 {
-    process::timed_wait_key(nr, a0, a1, a2)
-}
-
-fn futex_wait_key(uaddr: usize, private: bool) -> u64 {
-    let owner = if private {
-        process::current_address_space_key().unwrap_or(0)
-    } else {
-        0
-    };
-    timed_wait_key(NR_futex, uaddr, owner, 0)
-}
-
-fn timed_wait_deadline_errno(key: u64, timeout_ms: u64, now_ms: u64) -> Result<u64, i64> {
-    process::timed_wait_deadline(key, timeout_ms, now_ms).map_err(|err| match err {
-        process::TimedWaitError::NoCurrentProcess => ESRCH,
-        process::TimedWaitError::DeadlineOverflow => EINVAL,
-    })
-}
-
-fn block_for_io(frame: &mut SyscallInterruptFrame, deadline_ms: Option<u64>) -> Result<(), i64> {
-    match deadline_ms {
-        Some(deadline_ms) => process::block_current(process::BlockReason::WaitIoUntil(deadline_ms)),
-        None => {
-            let poll_deadline = crate::time::uptime_millis().saturating_add(25);
-            process::block_current(process::BlockReason::WaitIoUntil(poll_deadline));
-        }
-    }
-    yield_blocked_or_interrupted(frame)?;
-    Ok(())
-}
-
-/// Waits until a file can be read or written.
-fn block_for_file(
-    frame: &mut SyscallInterruptFrame,
-    file: &File,
-    wait_for_write: bool,
-) -> Result<(), i64> {
-    process::block_current(process::BlockReason::WaitIo);
-    let is_ready = file.poll().map_or(true, |ready| {
-        if wait_for_write {
-            ready.write
-        } else {
-            ready.read
-        }
-    });
-    if is_ready {
-        process::cancel_current_block();
-        return Ok(());
-    }
-    yield_blocked_or_interrupted(frame)
-}
-
-fn yield_blocked_or_interrupted(frame: &mut SyscallInterruptFrame) -> Result<(), i64> {
-    if process::has_deliverable_signal_current() {
-        return handle_blocked_signal(frame, SignalResume::RestartSyscall, SignalResume::Current);
-    }
-    if !crate::syscall::yield_blocked(frame) {
-        return Err(CONTEXT_SWITCHED);
-    }
-    if process::has_deliverable_signal_current() {
-        return handle_blocked_signal(
-            frame,
-            SignalResume::Current,
-            SignalResume::CompleteRestartedSyscall,
-        );
-    }
-    Ok(())
-}
-
-fn handle_blocked_signal(
-    frame: &mut SyscallInterruptFrame,
-    restart_resume: SignalResume,
-    interrupt_resume: SignalResume,
-) -> Result<(), i64> {
-    let restartable = deliverable_signal_requests_restart();
-    let _ = process::take_interrupted_syscall_current();
-    if let Some(pid) = process::current_pid() {
-        let _ = process::mark_ready(pid);
-    }
-    if restartable {
-        if deliver_pending_signal(frame, restart_resume) {
-            return Err(CONTEXT_SWITCHED);
-        }
-    } else {
-        frame.rax = EINTR as u64;
-        if deliver_pending_signal(frame, interrupt_resume) {
-            return Err(CONTEXT_SWITCHED);
-        }
-    }
-    Err(EINTR)
-}
-
-fn deliverable_signal_requests_restart() -> bool {
-    process::deliverable_signal_action_current().is_some_and(|(_, handler, flags)| {
-        handler != crate::signal::DEFAULT_HANDLER
-            && handler != crate::signal::IGNORE_HANDLER
-            && flags & process::SIGNAL_FLAG_RESTART != 0
-    })
-}
-
-fn interrupted_syscall_can_restart(nr: u64, had_timed_wait: bool) -> bool {
-    if had_timed_wait {
-        return false;
-    }
-    matches!(
-        nr,
-        NR_read | NR_write | NR_readv | NR_wait4 | NR_accept | NR_recvfrom
-    )
-}
-
-fn linux_futex(
-    frame: &mut SyscallInterruptFrame,
-    uaddr: usize,
-    op: i32,
-    val: i32,
-    timeout: usize,
-) -> Result<u64, i64> {
-    if uaddr & 0x3 != 0 {
-        return Err(EINVAL);
-    }
-    if op & !(FUTEX_CMD_MASK | FUTEX_PRIVATE_FLAG) != 0 {
-        return Err(EINVAL);
-    }
-    let private = op & FUTEX_PRIVATE_FLAG != 0;
-    match op & FUTEX_CMD_MASK {
-        FUTEX_WAIT => linux_futex_wait(frame, uaddr, val as u32, timeout, private),
-        FUTEX_WAKE => {
-            if val < 0 {
-                return Err(EINVAL);
-            }
-            let _ = read_user_u32(uaddr)?;
-            let key = futex_wait_key(uaddr, private);
-            Ok(process::wake_timed_waiters(key, val as usize) as u64)
-        }
-        _ => Err(ENOSYS),
-    }
-}
-
-fn linux_futex_wait(
-    frame: &mut SyscallInterruptFrame,
-    uaddr: usize,
-    expected: u32,
-    timeout: usize,
-    private: bool,
-) -> Result<u64, i64> {
-    let key = futex_wait_key(uaddr, private);
-    loop {
-        if process::take_timed_wait_wake(key) {
-            return Ok(0);
-        }
-        let queued = process::has_timed_wait(key);
-        let current = match read_user_u32(uaddr) {
-            Ok(current) => current,
-            Err(err) => {
-                if queued {
-                    process::clear_timed_wait(key);
-                }
-                return Err(err);
-            }
-        };
-        if current != expected {
-            if queued {
-                process::clear_timed_wait(key);
-            }
-            return Err(EAGAIN);
-        }
-
-        let now_ms = crate::time::uptime_millis();
-        let deadline_ms = if timeout == 0 {
-            let _ = timed_wait_deadline_errno(key, u64::MAX / 4, now_ms)?;
-            None
-        } else {
-            let timeout_ms = match read_timespec_millis(timeout) {
-                Ok(timeout_ms) => timeout_ms,
-                Err(err) => {
-                    if queued {
-                        process::clear_timed_wait(key);
-                    }
-                    return Err(err);
-                }
-            };
-            Some(timed_wait_deadline_errno(key, timeout_ms, now_ms)?)
-        };
-        if deadline_ms.is_some_and(|deadline| crate::time::uptime_millis() >= deadline) {
-            process::clear_timed_wait(key);
-            return Err(ETIMEDOUT);
-        }
-        if process::take_timed_wait_wake(key) {
-            return Ok(0);
-        }
-        block_for_io(frame, deadline_ms)?;
-    }
-}
-
-fn read_user_u32(addr: usize) -> Result<u32, i64> {
-    let bytes = uaccess::read_array::<4>(addr)?;
-    Ok(u32::from_le_bytes(
-        bytes[0..4].try_into().map_err(|_| EFAULT)?,
-    ))
-}
-
-fn read_timespec_millis(addr: usize) -> Result<u64, i64> {
-    let bytes = uaccess::read_array::<16>(addr)?;
-    let sec = i64::from_le_bytes(bytes[0..8].try_into().map_err(|_| EFAULT)?);
-    let nsec = i64::from_le_bytes(bytes[8..16].try_into().map_err(|_| EFAULT)?);
-    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
-        return Err(EINVAL);
-    }
-    let sec_ms = (sec as u64).checked_mul(1000).ok_or(EINVAL)?;
-    let nsec_ms = ((nsec as u64) + 999_999) / 1_000_000;
-    sec_ms.checked_add(nsec_ms).ok_or(EINVAL)
-}
-
-const SELECT_FD_SETSIZE: usize = 4096;
-const SELECT_FDSET_BYTES: usize = SELECT_FD_SETSIZE / 8;
-
-#[derive(Clone, Copy)]
-struct SelectTimeout {
-    ptr: usize,
-    millis: u64,
-}
-
-struct SelectInterest {
-    read_ptr: usize,
-    write_ptr: usize,
-    except_ptr: usize,
-    bytes: usize,
-    read: [u8; SELECT_FDSET_BYTES],
-    write: [u8; SELECT_FDSET_BYTES],
-    except: [u8; SELECT_FDSET_BYTES],
-}
-
-struct SelectResult {
-    count: usize,
-    read: [u8; SELECT_FDSET_BYTES],
-    write: [u8; SELECT_FDSET_BYTES],
-    except: [u8; SELECT_FDSET_BYTES],
-}
-
-fn linux_select(
-    frame: &mut SyscallInterruptFrame,
-    nfds: i32,
-    readfds: usize,
-    writefds: usize,
-    exceptfds: usize,
-    timeout: usize,
-) -> Result<u64, i64> {
-    if nfds < 0 || nfds as usize > SELECT_FD_SETSIZE {
-        return Err(EINVAL);
-    }
-    let nfds = nfds as usize;
-    let interest = read_select_interest(nfds, readfds, writefds, exceptfds)?;
-    let select_timeout = read_select_timeout(timeout)?;
-    let timeout_ms = select_timeout.map(|timeout| timeout.millis);
-    let wait_key = match timeout_ms {
-        Some(timeout_ms) if timeout_ms > 0 => {
-            Some(timed_wait_key(NR_select, nfds, readfds, writefds))
-        }
-        _ => None,
-    };
-    let deadline_ms = if let (Some(key), Some(timeout_ms)) = (wait_key, timeout_ms) {
-        let now_ms = crate::time::uptime_millis();
-        Some(timed_wait_deadline_errno(key, timeout_ms, now_ms)?)
-    } else {
-        None
-    };
-    loop {
-        let result = linux_select_once(nfds, &interest)?;
-        if result.count > 0 || timeout_ms == Some(0) {
-            if let Some(key) = wait_key {
-                process::clear_timed_wait(key);
-            }
-            write_select_timeout_remaining(select_timeout, deadline_ms)?;
-            write_select_result(&interest, &result)?;
-            return Ok(result.count as u64);
-        }
-        if deadline_ms.is_some_and(|deadline| crate::time::uptime_millis() >= deadline) {
-            if let Some(key) = wait_key {
-                process::clear_timed_wait(key);
-            }
-            write_select_timeout_remaining(select_timeout, deadline_ms)?;
-            write_select_result(&interest, &result)?;
-            return Ok(0);
-        }
-        if let Err(err) = block_for_io(frame, deadline_ms) {
-            if err == EINTR {
-                if let Some(key) = wait_key {
-                    process::clear_timed_wait(key);
-                }
-                write_select_timeout_remaining(select_timeout, deadline_ms)?;
-            }
-            return Err(err);
-        }
-    }
-}
-
-fn read_select_interest(
-    nfds: usize,
-    readfds: usize,
-    writefds: usize,
-    exceptfds: usize,
-) -> Result<SelectInterest, i64> {
-    let bytes = select_fdset_bytes(nfds);
-    Ok(SelectInterest {
-        read_ptr: readfds,
-        write_ptr: writefds,
-        except_ptr: exceptfds,
-        bytes,
-        read: read_fdset(readfds, bytes)?,
-        write: read_fdset(writefds, bytes)?,
-        except: read_fdset(exceptfds, bytes)?,
-    })
-}
-
-fn read_fdset(ptr: usize, bytes: usize) -> Result<[u8; SELECT_FDSET_BYTES], i64> {
-    let mut bits = [0u8; SELECT_FDSET_BYTES];
-    if ptr == 0 || bytes == 0 {
-        return Ok(bits);
-    }
-    uaccess::read_bytes(ptr, &mut bits[..bytes])?;
-    uaccess::check_write(ptr, bytes)?;
-    Ok(bits)
-}
-
-fn read_select_timeout(timeout: usize) -> Result<Option<SelectTimeout>, i64> {
-    if timeout == 0 {
-        return Ok(None);
-    }
-    let bytes = uaccess::read_array::<16>(timeout)?;
-    let sec = i64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]);
-    let usec = i64::from_le_bytes([
-        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-    ]);
-    if sec < 0 || usec < 0 || usec >= 1_000_000 {
-        return Err(EINVAL);
-    }
-    let millis = (sec as u64)
-        .checked_mul(1000)
-        .and_then(|ms| ms.checked_add(((usec as u64) + 999) / 1000))
-        .ok_or(EINVAL)?;
-    uaccess::check_write(timeout, 16)?;
-    Ok(Some(SelectTimeout {
-        ptr: timeout,
-        millis,
-    }))
-}
-
-fn write_select_timeout_remaining(
-    timeout: Option<SelectTimeout>,
-    deadline_ms: Option<u64>,
-) -> Result<(), i64> {
-    let Some(timeout) = timeout else {
-        return Ok(());
-    };
-    let remaining_ms = deadline_ms
-        .map(|deadline| deadline.saturating_sub(crate::time::uptime_millis()))
-        .unwrap_or(0);
-    write_timeval_millis(timeout.ptr, remaining_ms)
-}
-
-fn write_timeval_millis(addr: usize, millis: u64) -> Result<(), i64> {
-    let sec = i64::try_from(millis / 1000).map_err(|_| EINVAL)?;
-    let usec = i64::try_from((millis % 1000) * 1000).map_err(|_| EINVAL)?;
-    let mut out = [0u8; 16];
-    out[0..8].copy_from_slice(&sec.to_le_bytes());
-    out[8..16].copy_from_slice(&usec.to_le_bytes());
-    uaccess::write_bytes(addr, &out)?;
-    Ok(())
-}
-
-fn linux_select_once(nfds: usize, interest: &SelectInterest) -> Result<SelectResult, i64> {
-    let mut result = SelectResult {
-        count: 0,
-        read: [0u8; SELECT_FDSET_BYTES],
-        write: [0u8; SELECT_FDSET_BYTES],
-        except: [0u8; SELECT_FDSET_BYTES],
-    };
-    for fd in 0..nfds {
-        let want_read = fdset_isset(&interest.read, fd);
-        let want_write = fdset_isset(&interest.write, fd);
-        let want_except = fdset_isset(&interest.except, fd);
-        if !want_read && !want_write && !want_except {
-            continue;
-        }
-        let mut events = 0;
-        if want_read {
-            events |= POLLIN;
-        }
-        if want_write {
-            events |= POLLOUT;
-        }
-        let revents = poll_revents(fd, events);
-        if revents & POLLNVAL != 0 {
-            return Err(EBADF);
-        }
-        if want_read && revents & (POLLIN | POLLERR | POLLHUP) != 0 {
-            fdset_set(&mut result.read, fd);
-            result.count += 1;
-        }
-        if want_write && revents & (POLLOUT | POLLERR | POLLHUP) != 0 {
-            fdset_set(&mut result.write, fd);
-            result.count += 1;
-        }
-        if want_except && revents & (POLLERR | POLLHUP) != 0 {
-            fdset_set(&mut result.except, fd);
-            result.count += 1;
-        }
-    }
-    Ok(result)
-}
-
-fn write_select_result(interest: &SelectInterest, result: &SelectResult) -> Result<(), i64> {
-    write_fdset(interest.read_ptr, interest.bytes, &result.read)?;
-    write_fdset(interest.write_ptr, interest.bytes, &result.write)?;
-    write_fdset(interest.except_ptr, interest.bytes, &result.except)
-}
-
-fn write_fdset(ptr: usize, bytes: usize, bits: &[u8; SELECT_FDSET_BYTES]) -> Result<(), i64> {
-    if ptr == 0 || bytes == 0 {
-        return Ok(());
-    }
-    uaccess::write_bytes(ptr, &bits[..bytes])?;
-    Ok(())
-}
-
-fn select_fdset_bytes(nfds: usize) -> usize {
-    (nfds + 7) / 8
-}
-
-fn fdset_isset(bits: &[u8; SELECT_FDSET_BYTES], fd: usize) -> bool {
-    bits[fd / 8] & (1u8 << (fd % 8)) != 0
-}
-
-fn fdset_set(bits: &mut [u8; SELECT_FDSET_BYTES], fd: usize) {
-    bits[fd / 8] |= 1u8 << (fd % 8);
-}
-
-fn linux_sched_yield(frame: &mut SyscallInterruptFrame) -> Result<u64, i64> {
-    frame.rax = 0;
-    if !crate::syscall::yield_current_process(frame) {
-        return Err(CONTEXT_SWITCHED);
-    }
-    Ok(0)
 }
 
 fn linux_socket(domain: i32, kind: i32, _protocol: i32) -> Result<u64, i64> {
@@ -1450,21 +641,20 @@ fn linux_socket(domain: i32, kind: i32, _protocol: i32) -> Result<u64, i64> {
     } else {
         0
     };
-    let handle = crate::net::socket::with_sockets(|table| {
-        table.socket(crate::net::socket::SocketDomain::Inet, socket_type)
-    })
-    .ok_or(EINVAL)?;
-    let flag_result = crate::net::socket::with_sockets(|table| {
+    let handle =
+        with_sockets(|table| table.socket(crate::net::socket::SocketDomain::Inet, socket_type))
+            .ok_or(EINVAL)?;
+    let flag_result = with_sockets(|table| {
         table.set_status_flags(handle, status_flags)?;
         table.set_fd_flags(handle, fd_flags)?;
         Ok(())
     });
     if let Err(err) = flag_result {
-        let _ = crate::net::socket::with_sockets(|table| table.close(handle));
+        let _ = with_sockets(|table| table.close(handle));
         return Err(map_socket_error(err));
     }
     if let Err(err) = process::install_socket_handle(handle) {
-        let _ = crate::net::socket::with_sockets(|table| table.close(handle));
+        let _ = with_sockets(|table| table.close(handle));
         return Err(map_socket_install_error(err));
     }
     Ok((SOCKET_FD_BASE + handle) as u64)
@@ -1477,97 +667,71 @@ fn map_socket_install_error(err: process::SocketInstallError) -> i64 {
     }
 }
 
-fn linux_connect(
-    frame: &mut SyscallInterruptFrame,
-    fd: usize,
-    addr: usize,
-    addrlen: usize,
-) -> Result<u64, i64> {
+fn linux_connect(fd: usize, addr: usize, addrlen: usize) -> Result<u64, i64> {
     let handle = socket_handle(fd)?;
     let (ip, port) = read_sockaddr_in(addr, addrlen)?;
-    let nonblocking = crate::net::socket::with_sockets(|table| {
+    let nonblocking = with_sockets(|table| {
         table
             .status_flags(handle)
             .map(|flags| flags & O_NONBLOCK != 0)
     })
     .map_err(map_socket_error)?;
-    loop {
-        match crate::net::socket::with_sockets(|table| {
-            table.connect(handle, crate::net::Ipv4Addr(ip), port)
-        }) {
-            Ok(()) => return Ok(0),
-            Err(crate::net::socket::SocketError::WouldBlock) if nonblocking => {
-                return Err(EINPROGRESS);
-            }
-            Err(crate::net::socket::SocketError::WouldBlock) => block_for_io(frame, None)?,
-            Err(err) => return Err(map_socket_error(err)),
-        }
+    let mut connect =
+        |table: &mut SocketTable| table.connect(handle, crate::net::Ipv4Addr(ip), port);
+    if nonblocking {
+        return match with_sockets(&mut connect) {
+            Err(SocketError::WouldBlock) => Err(EINPROGRESS),
+            result => result.map(|()| 0).map_err(map_socket_error),
+        };
     }
+    waiting::wait_for_socket(None, connect).map(|()| 0)
 }
 
-fn linux_accept(
-    frame: &mut SyscallInterruptFrame,
-    fd: usize,
-    addr: usize,
-    addrlen_ptr: usize,
-) -> Result<u64, i64> {
+fn linux_accept(fd: usize, addr: usize, addrlen_ptr: usize) -> Result<u64, i64> {
     let handle = socket_handle(fd)?;
-    let nonblocking = crate::net::socket::with_sockets(|table| {
+    let nonblocking = with_sockets(|table| {
         table
             .status_flags(handle)
             .map(|flags| flags & O_NONBLOCK != 0)
     })
     .map_err(map_socket_error)?;
-    let timeout_ms = crate::net::socket::with_sockets(|table| table.recv_timeout_ms(handle))
-        .map_err(map_socket_error)?;
+    let timeout_ms =
+        with_sockets(|table| table.recv_timeout_ms(handle)).map_err(map_socket_error)?;
     if addr != 0 {
         validate_sockaddr_out(addr, addrlen_ptr)?;
     }
-    let wait_key =
-        timeout_ms.map(|timeout_ms| timed_wait_key(NR_accept, fd, handle, timeout_ms as usize));
-    let deadline_ms = if let (Some(key), Some(timeout_ms)) = (wait_key, timeout_ms) {
-        let now_ms = crate::time::uptime_millis();
-        Some(timed_wait_deadline_errno(key, timeout_ms, now_ms)?)
-    } else {
-        None
-    };
-    loop {
-        match crate::net::socket::with_sockets(|table| {
-            let accepted = table.accept(handle)?;
-            let peer = table.peer_addr(accepted)?;
-            Ok((accepted, peer))
-        }) {
-            Ok((accepted, peer)) => {
-                if let Some(key) = wait_key {
-                    process::clear_timed_wait(key);
-                }
-                if let Err(err) = process::install_socket_handle(accepted) {
-                    let _ = crate::net::socket::with_sockets(|table| table.close(accepted));
-                    return Err(map_socket_install_error(err));
-                }
-                if addr != 0 {
-                    let peer = peer.unwrap_or(crate::net::socket::SocketAddress {
-                        ip: crate::net::Ipv4Addr([10, 0, 2, 2]),
-                        port: 8080,
-                    });
-                    write_sockaddr_in(addr, addrlen_ptr, peer.ip.0, peer.port)?;
-                }
-                return Ok((SOCKET_FD_BASE + accepted) as u64);
-            }
-            Err(crate::net::socket::SocketError::WouldBlock) => {
-                if nonblocking {
-                    return Err(EAGAIN);
-                }
-                if deadline_ms.is_some_and(|deadline| crate::time::uptime_millis() >= deadline) {
-                    if let Some(key) = wait_key {
-                        process::clear_timed_wait(key);
-                    }
-                    return Err(EAGAIN);
-                }
-                block_for_io(frame, deadline_ms)?;
-            }
-            Err(err) => return Err(map_socket_error(err)),
-        }
+    let (accepted, peer) = wait_for_socket_unless(nonblocking, timeout_ms, |table| {
+        let accepted = table.accept(handle)?;
+        let peer = table.peer_addr(accepted)?;
+        Ok((accepted, peer))
+    })?;
+    if let Err(err) = process::install_socket_handle(accepted) {
+        let _ = with_sockets(|table| table.close(accepted));
+        return Err(map_socket_install_error(err));
+    }
+    if addr != 0 {
+        let peer = peer.unwrap_or(crate::net::socket::SocketAddress {
+            ip: crate::net::Ipv4Addr([0; 4]),
+            port: 0,
+        });
+        write_sockaddr_in(addr, addrlen_ptr, peer.ip.0, peer.port)?;
+    }
+    Ok((SOCKET_FD_BASE + accepted) as u64)
+}
+
+/// Repeats an operation on a socket until it needs no more waiting, if it may wait.
+fn wait_for_socket_unless<T>(
+    nonblocking: bool,
+    timeout_ms: Option<u64>,
+    mut operation: impl FnMut(&mut SocketTable) -> Result<T, SocketError>,
+) -> Result<T, i64> {
+    if nonblocking {
+        return with_sockets(operation).map_err(map_socket_error);
+    }
+    // Most calls need no wait.
+    match with_sockets(&mut operation) {
+        Err(SocketError::WouldBlock) => waiting::wait_for_socket(timeout_ms, operation),
+        result => result.map_err(map_socket_error),
     }
 }
 
@@ -1594,13 +758,12 @@ fn linux_sendto(
         None
     };
     let bytes = uaccess::read_vec(buf, len.min(MAX_SOCKET_TRANSFER))?;
-    crate::net::socket::with_sockets(|table| table.send_to(handle, target, &bytes))
+    with_sockets(|table| table.send_to(handle, target, &bytes))
         .map(|sent| sent as u64)
         .map_err(map_socket_error)
 }
 
 fn linux_recvfrom(
-    frame: &mut SyscallInterruptFrame,
     fd: usize,
     buf: usize,
     len: usize,
@@ -1612,57 +775,30 @@ fn linux_recvfrom(
     let handle = socket_handle(fd)?;
     uaccess::check_write(buf, len)?;
     let mut output = uaccess::zeroed(len.min(MAX_SOCKET_TRANSFER))?;
-    let nonblocking = crate::net::socket::with_sockets(|table| {
+    let nonblocking = with_sockets(|table| {
         table
             .status_flags(handle)
             .map(|flags| flags & O_NONBLOCK != 0)
     })
     .map_err(map_socket_error)?;
     let nonblocking = nonblocking || flags & MSG_DONTWAIT != 0;
-    let timeout_ms = crate::net::socket::with_sockets(|table| table.recv_timeout_ms(handle))
-        .map_err(map_socket_error)?;
+    let timeout_ms =
+        with_sockets(|table| table.recv_timeout_ms(handle)).map_err(map_socket_error)?;
     if addr != 0 {
         validate_sockaddr_out(addr, addrlen_ptr)?;
     }
-    let wait_key =
-        timeout_ms.map(|timeout_ms| timed_wait_key(NR_recvfrom, fd, handle, timeout_ms as usize));
-    let deadline_ms = if let (Some(key), Some(timeout_ms)) = (wait_key, timeout_ms) {
-        let now_ms = crate::time::uptime_millis();
-        Some(timed_wait_deadline_errno(key, timeout_ms, now_ms)?)
-    } else {
-        None
-    };
-    loop {
-        match crate::net::socket::with_sockets(|table| table.recv_from(handle, &mut output)) {
-            Ok(recv) => {
-                uaccess::write_bytes(buf, &output[..recv.len.min(output.len())])?;
-                if let Some(key) = wait_key {
-                    process::clear_timed_wait(key);
-                }
-                if addr != 0 {
-                    let peer = recv.peer.unwrap_or(crate::net::socket::SocketAddress {
-                        ip: crate::net::Ipv4Addr([10, 0, 2, 2]),
-                        port: 80,
-                    });
-                    write_sockaddr_in(addr, addrlen_ptr, peer.ip.0, peer.port)?;
-                }
-                return Ok(recv.len as u64);
-            }
-            Err(crate::net::socket::SocketError::WouldBlock) => {
-                if nonblocking {
-                    return Err(EAGAIN);
-                }
-                if deadline_ms.is_some_and(|deadline| crate::time::uptime_millis() >= deadline) {
-                    if let Some(key) = wait_key {
-                        process::clear_timed_wait(key);
-                    }
-                    return Err(EAGAIN);
-                }
-                block_for_io(frame, deadline_ms)?;
-            }
-            Err(err) => return Err(map_socket_error(err)),
-        }
+    let received = wait_for_socket_unless(nonblocking, timeout_ms, |table| {
+        table.recv_from(handle, &mut output)
+    })?;
+    uaccess::write_bytes(buf, &output[..received.len.min(output.len())])?;
+    if addr != 0 {
+        let peer = received.peer.unwrap_or(crate::net::socket::SocketAddress {
+            ip: crate::net::Ipv4Addr([0; 4]),
+            port: 0,
+        });
+        write_sockaddr_in(addr, addrlen_ptr, peer.ip.0, peer.port)?;
     }
+    Ok(received.len as u64)
 }
 
 fn validate_msg_flags(flags: i32) -> Result<(), i64> {
@@ -1679,29 +815,28 @@ fn linux_bind(fd: usize, addr: usize, addrlen: usize) -> Result<u64, i64> {
     if (1..1024).contains(&port) && process::current_euid() != 0 {
         return Err(EACCES);
     }
-    crate::net::socket::with_sockets(|table| table.bind(handle, port))
+    with_sockets(|table| table.bind(handle, port))
         .map(|_| 0)
         .map_err(map_socket_error)
 }
 
 fn linux_listen(fd: usize, _backlog: i32) -> Result<u64, i64> {
     let handle = socket_handle(fd)?;
-    crate::net::socket::with_sockets(|table| table.listen(handle))
+    with_sockets(|table| table.listen(handle))
         .map(|_| 0)
         .map_err(map_socket_error)
 }
 
 fn linux_getsockname(fd: usize, addr: usize, addrlen_ptr: usize) -> Result<u64, i64> {
     let handle = socket_handle(fd)?;
-    let local = crate::net::socket::with_sockets(|table| table.local_addr(handle))
-        .map_err(map_socket_error)?;
+    let local = with_sockets(|table| table.local_addr(handle)).map_err(map_socket_error)?;
     write_sockaddr_in(addr, addrlen_ptr, local.ip.0, local.port)?;
     Ok(0)
 }
 
 fn linux_getpeername(fd: usize, addr: usize, addrlen_ptr: usize) -> Result<u64, i64> {
     let handle = socket_handle(fd)?;
-    let peer = crate::net::socket::with_sockets(|table| table.peer_addr(handle))
+    let peer = with_sockets(|table| table.peer_addr(handle))
         .map_err(map_socket_error)?
         .ok_or(ENOTCONN)?;
     write_sockaddr_in(addr, addrlen_ptr, peer.ip.0, peer.port)?;
@@ -1710,7 +845,7 @@ fn linux_getpeername(fd: usize, addr: usize, addrlen_ptr: usize) -> Result<u64, 
 
 fn linux_shutdown(fd: usize, how: i32) -> Result<u64, i64> {
     let handle = socket_handle(fd)?;
-    crate::net::socket::with_sockets(|table| table.shutdown(handle, how))
+    with_sockets(|table| table.shutdown(handle, how))
         .map(|_| 0)
         .map_err(map_socket_error)?;
     Ok(0)
@@ -1727,22 +862,22 @@ fn linux_setsockopt(
     match (level, optname) {
         (SOL_SOCKET, SO_REUSEADDR) => {
             let enabled = read_sockopt_int(optval, optlen)? != 0;
-            crate::net::socket::with_sockets(|table| table.set_reuse_addr(handle, enabled))
+            with_sockets(|table| table.set_reuse_addr(handle, enabled))
                 .map_err(map_socket_error)?;
         }
         (SOL_SOCKET, SO_RCVTIMEO) => {
             let timeout = read_sockopt_timeval(optval, optlen)?;
-            crate::net::socket::with_sockets(|table| table.set_recv_timeout_ms(handle, timeout))
+            with_sockets(|table| table.set_recv_timeout_ms(handle, timeout))
                 .map_err(map_socket_error)?;
         }
         (SOL_SOCKET, SO_SNDTIMEO) => {
             let timeout = read_sockopt_timeval(optval, optlen)?;
-            crate::net::socket::with_sockets(|table| table.set_send_timeout_ms(handle, timeout))
+            with_sockets(|table| table.set_send_timeout_ms(handle, timeout))
                 .map_err(map_socket_error)?;
         }
         (IPPROTO_TCP, TCP_NODELAY) => {
             let enabled = read_sockopt_int(optval, optlen)? != 0;
-            crate::net::socket::with_sockets(|table| table.set_tcp_nodelay(handle, enabled))
+            with_sockets(|table| table.set_tcp_nodelay(handle, enabled))
                 .map_err(map_socket_error)?;
         }
         _ => return Err(EINVAL),
@@ -1761,32 +896,31 @@ fn linux_getsockopt(
     match (level, optname) {
         (SOL_SOCKET, SO_REUSEADDR) => {
             validate_sockopt_out(optval, optlen_ptr, 4)?;
-            let enabled = crate::net::socket::with_sockets(|table| table.reuse_addr(handle))
-                .map_err(map_socket_error)?;
+            let enabled =
+                with_sockets(|table| table.reuse_addr(handle)).map_err(map_socket_error)?;
             write_sockopt_int(optval, optlen_ptr, enabled as i32)?;
         }
         (SOL_SOCKET, SO_ERROR) => {
             validate_sockopt_out(optval, optlen_ptr, 4)?;
-            let error = crate::net::socket::with_sockets(|table| table.take_error(handle))
-                .map_err(map_socket_error)?;
+            let error = with_sockets(|table| table.take_error(handle)).map_err(map_socket_error)?;
             write_sockopt_int(optval, optlen_ptr, error)?;
         }
         (SOL_SOCKET, SO_RCVTIMEO) => {
             validate_sockopt_out(optval, optlen_ptr, 16)?;
-            let timeout = crate::net::socket::with_sockets(|table| table.recv_timeout_ms(handle))
-                .map_err(map_socket_error)?;
+            let timeout =
+                with_sockets(|table| table.recv_timeout_ms(handle)).map_err(map_socket_error)?;
             write_sockopt_timeval(optval, optlen_ptr, timeout)?;
         }
         (SOL_SOCKET, SO_SNDTIMEO) => {
             validate_sockopt_out(optval, optlen_ptr, 16)?;
-            let timeout = crate::net::socket::with_sockets(|table| table.send_timeout_ms(handle))
-                .map_err(map_socket_error)?;
+            let timeout =
+                with_sockets(|table| table.send_timeout_ms(handle)).map_err(map_socket_error)?;
             write_sockopt_timeval(optval, optlen_ptr, timeout)?;
         }
         (IPPROTO_TCP, TCP_NODELAY) => {
             validate_sockopt_out(optval, optlen_ptr, 4)?;
-            let enabled = crate::net::socket::with_sockets(|table| table.tcp_nodelay(handle))
-                .map_err(map_socket_error)?;
+            let enabled =
+                with_sockets(|table| table.tcp_nodelay(handle)).map_err(map_socket_error)?;
             write_sockopt_int(optval, optlen_ptr, enabled as i32)?;
         }
         _ => return Err(EINVAL),
@@ -1885,17 +1019,17 @@ fn raw_socket_handle(fd: usize) -> Result<usize, i64> {
     Ok(fd - SOCKET_FD_BASE)
 }
 
-fn map_socket_error(err: crate::net::socket::SocketError) -> i64 {
+fn map_socket_error(err: SocketError) -> i64 {
     match err {
-        crate::net::socket::SocketError::BadFd => EBADF,
-        crate::net::socket::SocketError::Invalid => EINVAL,
-        crate::net::socket::SocketError::RefcountOverflow => EMFILE,
-        crate::net::socket::SocketError::WouldBlock => EAGAIN,
-        crate::net::socket::SocketError::AddressInUse => EADDRINUSE,
-        crate::net::socket::SocketError::AlreadyConnected => EISCONN,
-        crate::net::socket::SocketError::InProgress => EALREADY,
-        crate::net::socket::SocketError::ConnectionReset => ECONNRESET,
-        crate::net::socket::SocketError::TimedOut => ETIMEDOUT,
+        SocketError::BadFd => EBADF,
+        SocketError::Invalid => EINVAL,
+        SocketError::RefcountOverflow => EMFILE,
+        SocketError::WouldBlock => EAGAIN,
+        SocketError::AddressInUse => EADDRINUSE,
+        SocketError::AlreadyConnected => EISCONN,
+        SocketError::InProgress => EALREADY,
+        SocketError::ConnectionReset => ECONNRESET,
+        SocketError::TimedOut => ETIMEDOUT,
     }
 }
 
@@ -1938,10 +1072,8 @@ fn write_sockaddr_in(ptr: usize, len_ptr: usize, ip: [u8; 4], port: u16) -> Resu
 }
 
 fn linux_getppid() -> Result<u64, i64> {
-    let pid = process::current_pid().ok_or(ESRCH)?;
-    process::get_parent(pid)
-        .map(|ppid| ppid as u64)
-        .ok_or(ESRCH)
+    // The first program has none.
+    Ok(process::parent().unwrap_or(0))
 }
 
 fn linux_uname(buf_ptr: usize) -> Result<u64, i64> {
@@ -2001,23 +1133,24 @@ fn linux_arch_prctl(code: i32, addr: usize) -> Result<u64, i64> {
     match code {
         ARCH_SET_FS => {
             validate_fs_base(addr)?;
-            let pid = process::current_pid().ok_or(ESRCH)?;
-            if !process::set_user_fs_base(pid, addr as u64) {
-                return Err(ESRCH);
-            }
-            crate::arch::x86_64::set_user_fs_base(addr as u64);
+            crate::sched::set_fs_base(addr as u64);
             Ok(0)
         }
         ARCH_GET_FS => {
-            let base = process::current_user_fs_base().ok_or(ESRCH)?;
-            write_user_u64(addr, base)?;
+            let thread = crate::sched::current().ok_or(ESRCH)?;
+            write_user_u64(addr, thread.fs_base())?;
             Ok(0)
         }
         ARCH_GET_GS => {
-            write_user_u64(addr, 0)?;
+            let thread = crate::sched::current().ok_or(ESRCH)?;
+            write_user_u64(addr, thread.gs_base())?;
             Ok(0)
         }
-        ARCH_SET_GS => Err(EINVAL),
+        ARCH_SET_GS => {
+            validate_fs_base(addr)?;
+            crate::sched::set_gs_base(addr as u64);
+            Ok(0)
+        }
         _ => Err(EINVAL),
     }
 }
@@ -2037,7 +1170,8 @@ fn linux_set_tid_address(tidptr: usize) -> Result<u64, i64> {
     if tidptr != 0 {
         uaccess::check_write(tidptr, 4)?;
     }
-    process::set_current_clear_child_tid(tidptr).ok_or(ESRCH)
+    process::set_clear_tid(tidptr);
+    process::current_tid().ok_or(ESRCH)
 }
 
 fn linux_set_robust_list(head: usize, len: usize) -> Result<u64, i64> {
@@ -2063,7 +1197,7 @@ fn linux_get_robust_list(pid: i64, head_ptr: usize, len_ptr: usize) -> Result<u6
 }
 
 fn linux_clone(
-    frame: &mut SyscallInterruptFrame,
+    frame: &TrapFrame,
     flags: u64,
     child_stack: usize,
     parent_tid: usize,
@@ -2092,7 +1226,7 @@ fn linux_clone(
     clone_fork_child(frame, child_rsp, child_fs_base)
 }
 
-fn linux_fork(frame: &mut SyscallInterruptFrame) -> Result<u64, i64> {
+fn linux_fork(frame: &TrapFrame) -> Result<u64, i64> {
     clone_fork_child(frame, frame.rsp, None)
 }
 
@@ -2120,42 +1254,17 @@ fn validate_clone_tls_base(tls: usize) -> Result<u64, i64> {
 }
 
 fn clone_fork_child(
-    frame: &mut SyscallInterruptFrame,
+    frame: &TrapFrame,
     child_rsp: u64,
     child_fs_base: Option<u64>,
 ) -> Result<u64, i64> {
-    let parent = process::current_pid().ok_or(ESRCH)?;
-    let child = process::fork(parent).map_err(map_fork_error)?;
-    if let Some(fs_base) = child_fs_base {
-        let _ = process::set_user_fs_base(child, fs_base);
-    }
-    // Seed the child's resumable syscall frame so the scheduler can iretq into
-    // it. The child wakes up at the user instruction immediately after the
-    // syscall (frame.rip is already past it), with rax = 0.
-    let child_frame = crate::process::SavedSyscallFrame {
+    // The child continues after the call, with 0 as its result.
+    let child = TrapFrame {
         rax: 0,
-        rbx: frame.rbx,
-        rcx: frame.rcx,
-        rdx: frame.rdx,
-        rsi: frame.rsi,
-        rdi: frame.rdi,
-        rbp: frame.rbp,
-        r8: frame.r8,
-        r9: frame.r9,
-        r10: frame.r10,
-        r11: frame.r11,
-        r12: frame.r12,
-        r13: frame.r13,
-        r14: frame.r14,
-        r15: frame.r15,
-        rip: frame.rip,
-        cs: frame.cs,
-        rflags: frame.rflags,
         rsp: child_rsp,
-        ss: frame.ss,
+        ..*frame
     };
-    process::save_syscall_frame(child, &child_frame);
-    Ok(child as u64)
+    process::fork(&child, child_fs_base).map_err(map_fork_error)
 }
 
 fn linux_ristux_thread_create(
@@ -2171,29 +1280,22 @@ fn linux_ristux_thread_create(
     if clear_child_tid != 0 {
         uaccess::check_write(clear_child_tid, 4)?;
     }
-    let parent = process::current_pid().ok_or(ESRCH)?;
-    let child = process::clone_thread(
-        parent,
-        entry as u64,
-        arg as u64,
-        child_rsp,
-        child_fs_base,
-        clear_child_tid,
-    )
-    .map_err(map_fork_error)?;
-    Ok(child as u64)
+    let frame = TrapFrame {
+        rdi: arg as u64,
+        ..TrapFrame::for_program(entry as u64, child_rsp)
+    };
+    process::create_thread(&frame, child_fs_base, clear_child_tid).map_err(map_fork_error)
 }
 
 fn map_fork_error(err: process::ForkError) -> i64 {
     match err {
         process::ForkError::NoSuchProcess => ESRCH,
         process::ForkError::OutOfMemory => ENOMEM,
-        process::ForkError::InvalidProcessState => EINVAL,
     }
 }
 
 fn linux_execve(
-    frame: &mut SyscallInterruptFrame,
+    frame: &mut TrapFrame,
     path_ptr: usize,
     argv_ptr: usize,
     envp_ptr: usize,
@@ -2201,118 +1303,17 @@ fn linux_execve(
     let mut budget = process::MAX_ARGUMENT_BYTES;
     let args = read_user_strings(argv_ptr, &mut budget).map_err(map_user_vector_error)?;
     let env = read_user_strings(envp_ptr, &mut budget).map_err(map_user_vector_error)?;
-    let pid = process::current_pid().ok_or(ESRCH)?;
     let (base, path) = files::program(path_ptr, &env)?;
-    let info = process::exec(pid, base.as_ref(), path, args, &env).map_err(map_exec_error)?;
-    // Patch the syscall frame so the imminent iretq lands at the new entry
-    // point with the freshly built user stack. argc → rdi, argv → rsi (SysV
-    // calling convention used by our _start glue).
-    frame.rip = info.entry;
-    frame.rsp = info.stack_top as u64;
-    frame.rdi = info.argc as u64;
-    frame.rsi = info.argv_ptr as u64;
-    frame.rdx = info.envp_ptr as u64;
-    frame.cs = 0x33; // USER_CODE
-    frame.ss = 0x2B; // USER_DATA
-    frame.rflags = 0x202;
-    // rax (return value) will be overwritten by the iretq epilogue; set it
-    // so user code that mistakenly inspects rax after execve sees 0.
+    process::exec(frame, base.as_ref(), path, args, &env).map_err(map_exec_error)?;
     Ok(0)
 }
 
 fn map_exec_error(err: process::ExecError) -> i64 {
     match err {
-        process::ExecError::NoSuchProcess => ESRCH,
         process::ExecError::File(err) => files::errno(err),
         process::ExecError::InvalidImage => ENOEXEC,
         process::ExecError::TooManyArguments => E2BIG,
         process::ExecError::OutOfMemory => ENOMEM,
-    }
-}
-
-fn linux_wait4(
-    frame: &mut SyscallInterruptFrame,
-    pid: i64,
-    status_ptr: usize,
-    options: i32,
-    rusage_ptr: usize,
-) -> Result<u64, i64> {
-    const WNOHANG: i32 = 1;
-    const WUNTRACED: i32 = 2;
-    const WCONTINUED: i32 = 8;
-    if options & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
-        return Err(EINVAL);
-    }
-    let parent = process::current_pid().ok_or(ESRCH)?;
-    let selector = wait_selector(pid)?;
-    let include_stopped = options & WUNTRACED != 0;
-    let include_continued = options & WCONTINUED != 0;
-
-    loop {
-        match process::peek_wait_any(parent, selector, include_stopped, include_continued) {
-            Some((waited_pid, status)) => {
-                let encoded = match status {
-                    process::WaitStatus::Exited(status) => (status & 0xff) << 8,
-                    process::WaitStatus::Signaled(signal) => signal as i32,
-                    process::WaitStatus::Stopped(signal) => ((signal as i32) << 8) | 0x7f,
-                    process::WaitStatus::Continued => 0xffff,
-                };
-                if status_ptr != 0 {
-                    uaccess::check_write(status_ptr, 4)?;
-                }
-                if rusage_ptr != 0 {
-                    uaccess::check_write(rusage_ptr, RUSAGE_SIZE)?;
-                }
-                if status_ptr != 0 {
-                    uaccess::write_bytes(status_ptr, &(encoded as u32).to_le_bytes())?;
-                }
-                if rusage_ptr != 0 {
-                    uaccess::write_bytes(rusage_ptr, &[0; RUSAGE_SIZE])?;
-                }
-                match status {
-                    process::WaitStatus::Stopped(_) => {
-                        if !process::mark_waited_stopped(parent, waited_pid) {
-                            return Err(ECHILD);
-                        }
-                    }
-                    process::WaitStatus::Continued => {
-                        if !process::mark_waited_continued(parent, waited_pid) {
-                            return Err(ECHILD);
-                        }
-                    }
-                    _ => {
-                        if !process::reap_waited_zombie(parent, waited_pid) {
-                            return Err(ECHILD);
-                        }
-                    }
-                }
-                return Ok(waited_pid as u64);
-            }
-            None => {
-                if !process::has_wait_child(parent, selector) {
-                    return Err(ECHILD);
-                }
-                if options & WNOHANG != 0 {
-                    return Ok(0);
-                }
-                process::block_current(process::BlockReason::WaitChild(0));
-                yield_blocked_or_interrupted(frame)?;
-            }
-        }
-    }
-}
-
-fn wait_selector(pid: i64) -> Result<process::WaitSelector, i64> {
-    if pid == -1 {
-        Ok(process::WaitSelector::Any)
-    } else if pid == 0 {
-        let pgrp = process::current_pgrp().ok_or(ESRCH)?;
-        Ok(process::WaitSelector::ProcessGroup(pgrp))
-    } else if pid < -1 {
-        let pgrp = pid.checked_neg().ok_or(EINVAL)? as process::Pid;
-        Ok(process::WaitSelector::ProcessGroup(pgrp))
-    } else {
-        Ok(process::WaitSelector::Pid(pid as process::Pid))
     }
 }
 
@@ -2327,7 +1328,6 @@ fn linux_setpgid(pid: i64, pgid: i64) -> Result<u64, i64> {
 
 fn map_setpgid_error(err: process::SetPgidError) -> i64 {
     match err {
-        process::SetPgidError::Invalid => EINVAL,
         process::SetPgidError::NoSuchProcess => ESRCH,
         process::SetPgidError::PermissionDenied => EPERM,
     }
@@ -2472,31 +1472,9 @@ fn linux_prlimit64(
     Ok(0)
 }
 
-fn linux_sched_getaffinity(pid: i64, cpusetsize: usize, mask_ptr: usize) -> Result<u64, i64> {
-    const CPUSET_BYTES: usize = core::mem::size_of::<u64>();
-
-    if pid < 0 || cpusetsize < CPUSET_BYTES {
-        return Err(EINVAL);
-    }
-    if pid != 0 && Some(pid as u64) != process::current_pid() {
-        return Err(ESRCH);
-    }
-
-    let mut out = [0u8; CPUSET_BYTES];
-    let cpu_count = crate::sched::user_scheduler_cpu_count().clamp(1, 64);
-    let mask = if cpu_count == 64 {
-        u64::MAX
-    } else {
-        (1u64 << cpu_count) - 1
-    };
-    out.copy_from_slice(&mask.to_le_bytes());
-    uaccess::write_bytes(mask_ptr, &out)?;
-    Ok(CPUSET_BYTES as u64)
-}
-
 fn linux_getcpu(cpu_ptr: usize, node_ptr: usize) -> Result<u64, i64> {
     if cpu_ptr != 0 {
-        write_user_u32(cpu_ptr, 0)?;
+        write_user_u32(cpu_ptr, crate::sched::current_cpu() as u32)?;
     }
     if node_ptr != 0 {
         write_user_u32(node_ptr, 0)?;
@@ -2519,41 +1497,6 @@ fn linux_sysinfo(info_ptr: usize) -> Result<u64, i64> {
     out[104..108].copy_from_slice(&1u32.to_le_bytes());
     uaccess::write_bytes(info_ptr, &out)?;
     Ok(0)
-}
-
-fn linux_getrusage(who: i32, usage_ptr: usize) -> Result<u64, i64> {
-    const RUSAGE_SELF: i32 = 0;
-    const RUSAGE_CHILDREN: i32 = -1;
-    const RUSAGE_THREAD: i32 = 1;
-
-    if !matches!(who, RUSAGE_SELF | RUSAGE_CHILDREN | RUSAGE_THREAD) {
-        return Err(EINVAL);
-    }
-
-    let mut out = [0u8; RUSAGE_SIZE];
-    if who != RUSAGE_CHILDREN {
-        let ticks = crate::time::uptime_ticks();
-        let hz = crate::config::PIT_TARGET_HZ as u64;
-        let sec = ticks / hz;
-        let usec = ticks % hz * 1_000_000 / hz;
-        out[0..8].copy_from_slice(&(sec as i64).to_le_bytes());
-        out[8..16].copy_from_slice(&(usec as i64).to_le_bytes());
-    }
-    uaccess::write_bytes(usage_ptr, &out)?;
-    Ok(0)
-}
-
-fn linux_times(buf_ptr: usize) -> Result<u64, i64> {
-    let ticks = crate::time::uptime_ticks();
-    if buf_ptr != 0 {
-        let mut out = [0u8; 32];
-        out[0..8].copy_from_slice(&(ticks as i64).to_le_bytes());
-        out[8..16].copy_from_slice(&0i64.to_le_bytes());
-        out[16..24].copy_from_slice(&0i64.to_le_bytes());
-        out[24..32].copy_from_slice(&0i64.to_le_bytes());
-        uaccess::write_bytes(buf_ptr, &out)?;
-    }
-    Ok(ticks)
 }
 
 fn linux_setrlimit(resource: i32, rlim_ptr: usize) -> Result<u64, i64> {
@@ -2676,11 +1619,9 @@ fn linux_mmap(
         }
         if shared {
             let writable = prot & PROT_WRITE != 0;
-            if let Err(err) =
-                process::register_shared_mapping(mapped, length, file, file_offset, writable)
-            {
+            if let Err(err) = process::map_shared(mapped, length, file, file_offset, writable) {
                 let _ = process::munmap(mapped, length);
-                return Err(map_shared_mapping_error(err));
+                return Err(map_mmap_error(err));
             }
         }
     }
@@ -2847,6 +1788,9 @@ fn write_seconds_and_rest(ptr: usize, seconds: u64, rest: u64) -> Result<(), i64
 enum LinuxClockKind {
     Realtime,
     Monotonic,
+    /// Time on a CPU.
+    Process,
+    Thread,
 }
 
 fn linux_clock_kind(clock_id: i32) -> Option<LinuxClockKind> {
@@ -2861,12 +1805,11 @@ fn linux_clock_kind(clock_id: i32) -> Option<LinuxClockKind> {
 
     match clock_id {
         CLOCK_REALTIME | CLOCK_REALTIME_COARSE => Some(LinuxClockKind::Realtime),
-        CLOCK_MONOTONIC
-        | CLOCK_PROCESS_CPUTIME_ID
-        | CLOCK_THREAD_CPUTIME_ID
-        | CLOCK_MONOTONIC_RAW
-        | CLOCK_MONOTONIC_COARSE
-        | CLOCK_BOOTTIME => Some(LinuxClockKind::Monotonic),
+        CLOCK_PROCESS_CPUTIME_ID => Some(LinuxClockKind::Process),
+        CLOCK_THREAD_CPUTIME_ID => Some(LinuxClockKind::Thread),
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
+            Some(LinuxClockKind::Monotonic)
+        }
         _ => None,
     }
 }
@@ -2875,6 +1818,8 @@ fn linux_clock_gettime(clock_id: i32, tp: usize) -> Result<u64, i64> {
     let nanos = match linux_clock_kind(clock_id).ok_or(EINVAL)? {
         LinuxClockKind::Realtime => crate::time::now_nanos(),
         LinuxClockKind::Monotonic => crate::time::uptime_nanos(),
+        LinuxClockKind::Process => process::cpu_times().own,
+        LinuxClockKind::Thread => crate::sched::current().map_or(0, crate::sched::runtime),
     };
     write_seconds_and_rest(tp, nanos / NANOS, nanos % NANOS)?;
     Ok(0)
@@ -2900,50 +1845,6 @@ fn linux_getrandom(buf: usize, len: usize, flags: u32) -> Result<u64, i64> {
         uaccess::write_bytes(buf + offset, part)?;
     }
     Ok(len as u64)
-}
-
-fn linux_nanosleep(frame: &mut SyscallInterruptFrame, req: usize, rem: usize) -> Result<u64, i64> {
-    let timeout_ms = read_timespec_millis(req)?;
-    if timeout_ms != 0 {
-        let key = timed_wait_key(NR_nanosleep, req, rem, timeout_ms as usize);
-        loop {
-            let now_ms = crate::time::uptime_millis();
-            let deadline_ms = timed_wait_deadline_errno(key, timeout_ms, now_ms)?;
-            if now_ms >= deadline_ms {
-                process::clear_timed_wait(key);
-                break;
-            }
-            if let Err(err) = block_for_io(frame, Some(deadline_ms)) {
-                if err == EINTR {
-                    process::clear_timed_wait(key);
-                    write_nanosleep_remaining(rem, deadline_ms)?;
-                }
-                return Err(err);
-            }
-        }
-    }
-    if rem != 0 {
-        write_timespec_millis(rem, 0)?;
-    }
-    Ok(0)
-}
-
-fn write_nanosleep_remaining(rem: usize, deadline_ms: u64) -> Result<(), i64> {
-    if rem == 0 {
-        return Ok(());
-    }
-    let remaining_ms = deadline_ms.saturating_sub(crate::time::uptime_millis());
-    write_timespec_millis(rem, remaining_ms)
-}
-
-fn write_timespec_millis(addr: usize, millis: u64) -> Result<(), i64> {
-    let sec = i64::try_from(millis / 1000).map_err(|_| EINVAL)?;
-    let nsec = i64::try_from((millis % 1000) * 1_000_000).map_err(|_| EINVAL)?;
-    let mut out = [0u8; 16];
-    out[0..8].copy_from_slice(&sec.to_le_bytes());
-    out[8..16].copy_from_slice(&nsec.to_le_bytes());
-    uaccess::write_bytes(addr, &out)?;
-    Ok(())
 }
 
 fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
@@ -3155,12 +2056,12 @@ fn linux_socket_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> 
 
     let handle = socket_handle(fd)?;
     match request {
-        FIOCLEX => crate::net::socket::with_sockets(|table| {
+        FIOCLEX => with_sockets(|table| {
             let flags = table.fd_flags(handle)? | process::FD_CLOEXEC;
             table.set_fd_flags(handle, flags).map(|_| 0)
         })
         .map_err(map_socket_error),
-        FIONCLEX => crate::net::socket::with_sockets(|table| {
+        FIONCLEX => with_sockets(|table| {
             let flags = table.fd_flags(handle)? & !process::FD_CLOEXEC;
             table.set_fd_flags(handle, flags).map(|_| 0)
         })
@@ -3168,7 +2069,7 @@ fn linux_socket_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> 
         FIONBIO => {
             let input = uaccess::read_array::<4>(argp)?;
             let enabled = i32::from_le_bytes([input[0], input[1], input[2], input[3]]) != 0;
-            crate::net::socket::with_sockets(|table| {
+            with_sockets(|table| {
                 let current = table.status_flags(handle)?;
                 let flags = if enabled {
                     current | O_NONBLOCK
@@ -3181,203 +2082,6 @@ fn linux_socket_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> 
         }
         _ => Err(ENOTTY),
     }
-}
-
-fn linux_kill(pid: i64, sig: u64) -> Result<u64, i64> {
-    let signal = if sig == 0 {
-        None
-    } else {
-        let sig = u8::try_from(sig).map_err(|_| EINVAL)?;
-        Some(crate::signal::Signal::from_number(sig).ok_or(EINVAL)?)
-    };
-    let mut delivery = KillDelivery::default();
-    if pid < -1 {
-        let pgrp = pid.checked_neg().ok_or(EINVAL)? as process::Pid;
-        deliver_kill_pgrp(pgrp, signal, &mut delivery);
-    } else if pid == -1 {
-        let caller = process::current_pid().ok_or(ESRCH)?;
-        deliver_kill_all(caller, signal, &mut delivery);
-    } else if pid == 0 {
-        let pgrp = process::current_pgrp().ok_or(ESRCH)?;
-        deliver_kill_pgrp(pgrp, signal, &mut delivery);
-    } else {
-        let target = pid as process::Pid;
-        if process::process_exists(target) {
-            deliver_kill_target(target, signal, &mut delivery);
-        }
-    }
-
-    if !delivery.found {
-        return Err(ESRCH);
-    }
-    if !delivery.permitted {
-        return Err(EPERM);
-    }
-    if signal.is_some() && !delivery.delivered {
-        return Err(ESRCH);
-    }
-    Ok(0)
-}
-
-#[derive(Default)]
-struct KillDelivery {
-    found: bool,
-    permitted: bool,
-    delivered: bool,
-}
-
-fn deliver_kill_target(
-    target: process::Pid,
-    signal: Option<crate::signal::Signal>,
-    delivery: &mut KillDelivery,
-) {
-    delivery.found = true;
-    if !process::can_signal_current(target, signal.map(|signal| signal.number())).unwrap_or(false) {
-        return;
-    }
-    delivery.permitted = true;
-    if let Some(signal) = signal {
-        delivery.delivered |= crate::signal::send(target, signal);
-    }
-}
-
-fn deliver_kill_pgrp(
-    pgrp: process::Pid,
-    signal: Option<crate::signal::Signal>,
-    delivery: &mut KillDelivery,
-) {
-    let mut cursor = 0;
-    while let Some(target) = process::next_pid_in_pgrp_after(pgrp, cursor) {
-        cursor = target;
-        deliver_kill_target(target, signal, delivery);
-    }
-}
-
-fn deliver_kill_all(
-    caller: process::Pid,
-    signal: Option<crate::signal::Signal>,
-    delivery: &mut KillDelivery,
-) {
-    let mut cursor = 0;
-    while let Some(target) = process::next_process_pid_after(cursor) {
-        cursor = target;
-        if target == caller || target == 1 {
-            continue;
-        }
-        deliver_kill_target(target, signal, delivery);
-    }
-}
-
-fn linux_rt_sigaction(signum: usize, act: usize, oldact: usize) -> Result<u64, i64> {
-    const SIGACTION_SIZE: usize = 24;
-    const SIGACTION_MASK_OFFSET: usize = 8;
-    const SIGACTION_FLAGS_OFFSET: usize = 16;
-    const SUPPORTED_FLAGS: u32 = process::SIGNAL_FLAG_NOCLDSTOP | process::SIGNAL_FLAG_RESTART;
-
-    if signum == 0 || signum >= 32 {
-        return Err(EINVAL);
-    }
-    if act != 0
-        && (signum == crate::signal::Signal::Kill.number() as usize
-            || signum == crate::signal::Signal::Stop.number() as usize)
-    {
-        return Err(EINVAL);
-    }
-    let pid = process::current_pid().ok_or(ESRCH)?;
-    let new_action = if act == 0 {
-        None
-    } else {
-        let bytes = uaccess::read_array::<{ SIGACTION_SIZE }>(act)?;
-        let mut raw_handler = [0u8; core::mem::size_of::<usize>()];
-        raw_handler.copy_from_slice(&bytes[0..core::mem::size_of::<usize>()]);
-        let mut raw_mask = [0u8; core::mem::size_of::<u64>()];
-        raw_mask.copy_from_slice(
-            &bytes[SIGACTION_MASK_OFFSET..SIGACTION_MASK_OFFSET + core::mem::size_of::<u64>()],
-        );
-        let mut raw_flags = [0u8; core::mem::size_of::<u32>()];
-        raw_flags.copy_from_slice(
-            &bytes[SIGACTION_FLAGS_OFFSET..SIGACTION_FLAGS_OFFSET + core::mem::size_of::<u32>()],
-        );
-        let flags = u32::from_le_bytes(raw_flags);
-        if flags & !SUPPORTED_FLAGS != 0 {
-            return Err(EINVAL);
-        }
-        Some((
-            usize::from_le_bytes(raw_handler),
-            u64::from_le_bytes(raw_mask),
-            flags,
-        ))
-    };
-    if oldact != 0 {
-        uaccess::check_write(oldact, SIGACTION_SIZE)?;
-    }
-    let (old_handler, old_mask, old_flags) = if let Some((handler, mask, flags)) = new_action {
-        process::set_signal_action(pid, signum, handler, mask, flags).ok_or(EINVAL)?
-    } else {
-        process::get_signal_action(pid, signum).ok_or(EINVAL)?
-    };
-    if oldact != 0 {
-        let mut out = [0u8; SIGACTION_SIZE];
-        out[0..core::mem::size_of::<usize>()].copy_from_slice(&old_handler.to_le_bytes());
-        out[SIGACTION_MASK_OFFSET..SIGACTION_MASK_OFFSET + core::mem::size_of::<u64>()]
-            .copy_from_slice(&old_mask.to_le_bytes());
-        out[SIGACTION_FLAGS_OFFSET..SIGACTION_FLAGS_OFFSET + core::mem::size_of::<u32>()]
-            .copy_from_slice(&old_flags.to_le_bytes());
-        uaccess::write_bytes(oldact, &out)?;
-    }
-    Ok(0)
-}
-
-fn linux_rt_sigprocmask(
-    how: i32,
-    set_ptr: usize,
-    oldset_ptr: usize,
-    sigset_size: usize,
-) -> Result<u64, i64> {
-    const SIG_BLOCK: i32 = 0;
-    const SIG_UNBLOCK: i32 = 1;
-    const SIG_SETMASK: i32 = 2;
-
-    if sigset_size != core::mem::size_of::<u64>() {
-        return Err(EINVAL);
-    }
-    if set_ptr != 0 && !matches!(how, SIG_BLOCK | SIG_UNBLOCK | SIG_SETMASK) {
-        return Err(EINVAL);
-    }
-    let old = process::current_signal_mask().ok_or(ESRCH)?;
-    let new_mask = if set_ptr == 0 {
-        None
-    } else {
-        let bytes = uaccess::read_array::<8>(set_ptr)?;
-        let mut raw = [0u8; core::mem::size_of::<u64>()];
-        raw.copy_from_slice(&bytes);
-        let set = u64::from_le_bytes(raw);
-        Some(match how {
-            SIG_BLOCK => old | set,
-            SIG_UNBLOCK => old & !set,
-            SIG_SETMASK => set,
-            _ => return Err(EINVAL),
-        })
-    };
-    if oldset_ptr != 0 {
-        uaccess::check_write(oldset_ptr, 8)?;
-    }
-    if let Some(new_mask) = new_mask {
-        process::set_current_signal_mask(new_mask).ok_or(ESRCH)?;
-    }
-    if oldset_ptr != 0 {
-        uaccess::write_bytes(oldset_ptr, &old.to_le_bytes())?;
-    }
-    Ok(0)
-}
-
-fn linux_rt_sigpending(set_ptr: usize, sigset_size: usize) -> Result<u64, i64> {
-    if sigset_size != core::mem::size_of::<u64>() {
-        return Err(EINVAL);
-    }
-    let pending = process::current_pending_signals().ok_or(ESRCH)?;
-    uaccess::write_bytes(set_ptr, &pending.to_le_bytes())?;
-    Ok(0)
 }
 
 #[derive(Clone, Copy)]
@@ -3430,14 +2134,6 @@ fn read_user_text(addr: usize, limit: usize) -> Result<alloc::string::String, Us
         }
     }
     Err(UserStringError::TooLong)
-}
-
-fn map_shared_mapping_error(err: process::SharedMappingError) -> i64 {
-    match err {
-        process::SharedMappingError::InvalidRange => EINVAL,
-        process::SharedMappingError::OutOfMemory => ENOMEM,
-        process::SharedMappingError::Vfs(err) => files::errno(err),
-    }
 }
 
 fn map_mmap_error(err: process::MmapError) -> i64 {
