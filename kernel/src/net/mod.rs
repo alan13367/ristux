@@ -112,6 +112,19 @@ pub(crate) struct IcmpDatagram {
     pub payload: Vec<u8>,
 }
 
+/// A packet that waits for the hardware address of its next hop.
+struct WaitingPacket {
+    next_hop: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    protocol: u8,
+    body: Vec<u8>,
+    deadline_tick: u64,
+}
+
+const MAX_WAITING_PACKETS: usize = 32;
+/// Three seconds, after which the host counts as unreachable.
+const WAITING_PACKET_TICKS: u64 = 300;
+
 struct NetworkStack {
     mac: MacAddr,
     ip: Ipv4Addr,
@@ -120,6 +133,7 @@ struct NetworkStack {
     dns_server: Option<Ipv4Addr>,
     device: Device,
     arp_cache: Vec<ArpEntry>,
+    waiting: Vec<WaitingPacket>,
     udp_sockets: Vec<UdpSocket>,
     icmp_sockets: Vec<IcmpSocket>,
     tcp_inbox: Vec<tcp::TcpPacket>,
@@ -139,6 +153,7 @@ impl NetworkStack {
             dns_server: None,
             device,
             arp_cache: Vec::new(),
+            waiting: Vec::new(),
             udp_sockets: Vec::new(),
             icmp_sockets: Vec::new(),
             tcp_inbox: Vec::new(),
@@ -192,7 +207,11 @@ impl NetworkStack {
         if local_port != 0 {
             return local_port;
         }
-        49152u16.wrapping_add(self.udp_sockets.len() as u16)
+        unused_port(|port| {
+            self.udp_sockets
+                .iter()
+                .any(|socket| socket.local_port == port)
+        })
     }
 
     fn inject_rx(&mut self, frame: EthernetFrame) {
@@ -244,11 +263,7 @@ impl NetworkStack {
             return true;
         }
 
-        let Some(dst_mac) = self.resolve_route_mac(dst_ip) else {
-            return false;
-        };
-        self.transmit_ipv4(dst_mac, dst_ip, IP_PROTO_UDP, &body);
-        true
+        self.send_ipv4(dst_ip, IP_PROTO_UDP, body)
     }
 
     fn send_icmp(&mut self, socket: IcmpSocketId, dst_ip: Ipv4Addr, payload: &[u8]) -> bool {
@@ -260,11 +275,7 @@ impl NetworkStack {
             return true;
         }
 
-        let Some(dst_mac) = self.resolve_route_mac(dst_ip) else {
-            return false;
-        };
-        self.transmit_ipv4(dst_mac, dst_ip, IP_PROTO_ICMP, payload);
-        true
+        self.send_ipv4(dst_ip, IP_PROTO_ICMP, Vec::from(payload))
     }
 
     fn recv_udp(&mut self, socket: SocketId) -> Option<UdpDatagram> {
@@ -304,11 +315,7 @@ impl NetworkStack {
             return true;
         }
 
-        let Some(dst_mac) = self.resolve_route_mac(outbound.dst_ip) else {
-            return false;
-        };
-        self.transmit_ipv4(dst_mac, outbound.dst_ip, IP_PROTO_TCP, &outbound.segment);
-        true
+        self.send_ipv4(outbound.dst_ip, IP_PROTO_TCP, outbound.segment)
     }
 
     fn pop_tcp_inbound(&mut self) -> Option<tcp::TcpPacket> {
@@ -468,9 +475,18 @@ impl NetworkStack {
     fn cache_arp(&mut self, ip: Ipv4Addr, mac: MacAddr) {
         if let Some(entry) = self.arp_cache.iter_mut().find(|entry| entry.ip == ip) {
             entry.mac = mac;
-            return;
+        } else {
+            self.arp_cache.push(ArpEntry { ip, mac });
         }
-        self.arp_cache.push(ArpEntry { ip, mac });
+
+        // Taken out first, because sending can receive and come back here.
+        let mut ready = Vec::new();
+        while let Some(index) = self.waiting.iter().position(|packet| packet.next_hop == ip) {
+            ready.push(self.waiting.remove(index));
+        }
+        for packet in ready {
+            self.transmit_ipv4(mac, packet.dst_ip, packet.protocol, &packet.body);
+        }
     }
 
     fn resolve_mac(&self, ip: Ipv4Addr) -> Option<MacAddr> {
@@ -483,14 +499,32 @@ impl NetworkStack {
             .map(|entry| entry.mac)
     }
 
-    fn resolve_route_mac(&mut self, dst_ip: Ipv4Addr) -> Option<MacAddr> {
+    /// Sends a packet, or keeps it until the next hop has told its hardware
+    /// address. Returns false if this computer has no address itself.
+    fn send_ipv4(&mut self, dst_ip: Ipv4Addr, protocol: u8, body: Vec<u8>) -> bool {
+        if self.ip.is_unspecified() && !dst_ip.is_broadcast() {
+            return false;
+        }
         let next_hop = self.next_hop_ip(dst_ip);
         if let Some(mac) = self.resolve_mac(next_hop) {
-            return Some(mac);
+            self.transmit_ipv4(mac, dst_ip, protocol, &body);
+            return true;
         }
 
+        let now = crate::time::monotonic_ticks();
+        self.waiting.retain(|packet| packet.deadline_tick > now);
+        if self.waiting.len() == MAX_WAITING_PACKETS {
+            self.waiting.remove(0);
+        }
+        self.waiting.push(WaitingPacket {
+            next_hop,
+            dst_ip,
+            protocol,
+            body,
+            deadline_tick: now + WAITING_PACKET_TICKS,
+        });
         self.send_arp_request(next_hop);
-        self.resolve_mac(next_hop)
+        true
     }
 
     fn next_hop_ip(&self, dst_ip: Ipv4Addr) -> Ipv4Addr {
@@ -539,6 +573,24 @@ impl NetworkStack {
             udp_sockets: self.udp_sockets.len(),
         }
     }
+}
+
+fn random_u32() -> u32 {
+    let mut bytes = [0; 4];
+    crate::entropy::fill_random(&mut bytes);
+    u32::from_ne_bytes(bytes)
+}
+
+/// A random port from the range for clients that is not in use, or any port of
+/// that range if all are.
+fn unused_port(in_use: impl Fn(u16) -> bool) -> u16 {
+    const FIRST: u16 = 49152;
+    const COUNT: u16 = 16384;
+    let start = (random_u32() % u32::from(COUNT)) as u16;
+    (0..COUNT)
+        .map(|offset| FIRST + (start + offset) % COUNT)
+        .find(|port| !in_use(*port))
+        .unwrap_or(FIRST + start)
 }
 
 struct ArpPacket {
@@ -1605,6 +1657,28 @@ fn self_test() {
         || loop_datagram.payload != b"loopback"
     {
         panic!("UDP loopback self-test failed");
+    }
+
+    // A packet to an unknown host waits for the reply to an ARP request.
+    let new_ip = Ipv4Addr([10, 0, 2, 77]);
+    let new_mac = MacAddr([0x52, 0x54, 0x00, 0x00, 0x00, 0x77]);
+    if !stack.send_udp(socket, new_ip, 9001, b"first") {
+        panic!("UDP send to a new host failed");
+    }
+    let request = stack.pop_tx().expect("no ARP request for a new host");
+    if request.ethertype != ETHERTYPE_ARP || stack.pop_tx().is_some() {
+        panic!("packet to a new host was sent too early");
+    }
+    stack.inject_rx(EthernetFrame {
+        dst: local_mac,
+        src: new_mac,
+        ethertype: ETHERTYPE_ARP,
+        payload: build_arp(ARP_REPLY, new_mac, new_ip, local_mac, LOCAL_IP),
+    });
+    stack.poll();
+    let first = stack.pop_tx().expect("packet to a new host was lost");
+    if first.dst != new_mac || first.ethertype != ETHERTYPE_IPV4 || stack.pop_tx().is_some() {
+        panic!("packet to a new host went wrong");
     }
 
     *NET_STATS.lock() = stack.stats();

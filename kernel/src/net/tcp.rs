@@ -14,7 +14,8 @@ pub const TCP_FLAG_ACK: u8 = 0x10;
 
 const TCP_RETRANSMIT_TICKS: u64 = 25;
 const TCP_MAX_RETRANSMITS: u8 = 3;
-const TCP_RECV_WINDOW: u16 = 4096;
+/// The most that can be announced without the window scale option.
+const TCP_RECV_WINDOW: u16 = u16::MAX;
 const TCP_TIME_WAIT_TICKS: u64 = 100;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,7 +92,9 @@ impl TcpSocket {
             remote_ip: Ipv4Addr([0, 0, 0, 0]),
             remote_port: 0,
             state: TcpState::Closed,
-            seq: 1,
+            // Random, so that other computers can neither guess it nor take
+            // the connection for one from before a restart.
+            seq: super::random_u32(),
             ack: 0,
             window: TCP_RECV_WINDOW,
             rx_buffer: VecDeque::new(),
@@ -107,6 +110,14 @@ impl TcpSocket {
 
     fn established(&self) -> bool {
         self.state == TcpState::Established
+    }
+
+    /// Whether the peer can still send data.
+    fn can_receive(&self) -> bool {
+        matches!(
+            self.state,
+            TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2
+        )
     }
 
     fn recv_window_available(&self) -> usize {
@@ -142,7 +153,8 @@ impl TcpStack {
     }
 
     pub fn open(&mut self) -> usize {
-        let local_port = 49152u16.wrapping_add(self.sockets.len() as u16);
+        let local_port =
+            super::unused_port(|port| self.sockets.iter().any(|socket| socket.local_port == port));
         self.sockets.push(TcpSocket::new(local_port));
         self.sockets.len() - 1
     }
@@ -233,6 +245,8 @@ impl TcpStack {
                 _ => Err(TcpError::NotConnected),
             };
         }
+        let half = usize::from(socket.window / 2);
+        let was_low = socket.recv_window_available() < half;
         let mut read = 0;
         for slot in buf.iter_mut() {
             let Some(byte) = socket.rx_buffer.pop_front() else {
@@ -240,6 +254,11 @@ impl TcpStack {
             };
             *slot = byte;
             read += 1;
+        }
+        // The peer stops when the window is full, and only this tells it to go on.
+        if was_low && socket.recv_window_available() >= half && socket.can_receive() {
+            let update = build_outbound(socket, TCP_FLAG_ACK, &[]);
+            self.pending_outbound.push_back(update);
         }
         Ok(read)
     }
@@ -306,6 +325,19 @@ impl TcpStack {
     }
 
     fn handle_socket_packet(&mut self, index: usize, packet: TcpPacket) -> bool {
+        // The peer may still have a connection with the same ports from before
+        // a restart. A reset ends it, and the next SYN gets through.
+        let stale = self.sockets[index].state == TcpState::SynSent
+            && packet.flags & TCP_FLAG_ACK != 0
+            && packet.ack != self.sockets[index].seq;
+        if stale {
+            if packet.flags & TCP_FLAG_RST == 0 {
+                self.pending_outbound
+                    .push_back(build_reset_for_unmatched(&packet));
+            }
+            return true;
+        }
+
         if packet.flags & TCP_FLAG_RST != 0 {
             let socket = &mut self.sockets[index];
             if socket.state != TcpState::Listen {
@@ -343,7 +375,6 @@ impl TcpStack {
                     peer.remote_ip = packet.src_ip;
                     peer.remote_port = packet.src_port;
                     peer.state = TcpState::Established;
-                    peer.seq = 1;
                     peer.ack = packet.seq.wrapping_add(1);
                     outbound = Some(build_outbound(&peer, TCP_FLAG_SYN | TCP_FLAG_ACK, &[]));
                     peer.seq = peer.seq.wrapping_add(1);
@@ -461,6 +492,10 @@ impl TcpStack {
         self.pending_outbound.pop_front()
     }
 
+    pub fn has_outbound(&self) -> bool {
+        !self.pending_outbound.is_empty()
+    }
+
     pub fn has_pending_accept(&self) -> bool {
         !self.accept_queue.is_empty()
     }
@@ -509,7 +544,7 @@ impl TcpStack {
             let matches = entry.dst_ip == remote_ip
                 && entry.remote_port == remote_port
                 && entry.local_port == local_port;
-            if matches && entry.end_seq <= ack {
+            if matches && seq_at_or_after(ack, entry.end_seq) {
                 continue;
             }
             pending.push(entry);
@@ -563,19 +598,7 @@ fn handle_established_like(
     packet: &TcpPacket,
     fin_state: TcpState,
 ) -> Option<TcpOutbound> {
-    let mut ack_needed = false;
-    if !packet.payload.is_empty() {
-        if packet.seq == socket.ack {
-            let accepted = packet.payload.len().min(socket.recv_window_available());
-            if accepted > 0 {
-                socket.ack = packet.seq.wrapping_add(accepted as u32);
-                socket
-                    .rx_buffer
-                    .extend(packet.payload[..accepted].iter().copied());
-            }
-        }
-        ack_needed = true;
-    }
+    let mut ack_needed = accept_in_order_payload(socket, packet);
     if packet.flags & TCP_FLAG_FIN != 0 {
         let fin_seq = packet.seq.wrapping_add(packet.payload.len() as u32);
         if fin_seq == socket.ack {
@@ -639,14 +662,12 @@ fn accept_in_order_payload(socket: &mut TcpSocket, packet: &TcpPacket) -> bool {
     if packet.payload.is_empty() {
         return false;
     }
-    if packet.seq == socket.ack {
-        let accepted = packet.payload.len().min(socket.recv_window_available());
-        if accepted > 0 {
-            socket.ack = packet.seq.wrapping_add(accepted as u32);
-            socket
-                .rx_buffer
-                .extend(packet.payload[..accepted].iter().copied());
-        }
+    // A repeated segment can start with data that has already been accepted.
+    let known = socket.ack.wrapping_sub(packet.seq) as usize;
+    if let Some(new) = packet.payload.get(known..) {
+        let accepted = new.len().min(socket.recv_window_available());
+        socket.ack = socket.ack.wrapping_add(accepted as u32);
+        socket.rx_buffer.extend(&new[..accepted]);
     }
     true
 }
@@ -839,13 +860,33 @@ pub fn self_test() {
     if retry_packet.seq != syn_packet.seq || retry_packet.flags & TCP_FLAG_SYN == 0 {
         panic!("tcp SYN retransmit self-test failed");
     }
+    let stale_ack = syn_packet.seq.wrapping_add(5000);
+    stack.handle_packet(TcpPacket {
+        src_ip: Ipv4Addr([10, 0, 2, 2]),
+        dst_ip: Ipv4Addr([10, 0, 2, 15]),
+        src_port: 80,
+        dst_port: syn_packet.src_port,
+        seq: 7000,
+        ack: stale_ack,
+        flags: TCP_FLAG_ACK,
+        payload: Vec::new(),
+    });
+    let reset = stack
+        .pop_outbound()
+        .expect("tcp reset missing for a stale connection");
+    if reset.segment[13] != TCP_FLAG_RST
+        || reset.segment[4..8] != stale_ack.to_be_bytes()
+        || stack.retransmits.is_empty()
+    {
+        panic!("tcp stale connection self-test failed");
+    }
     stack.handle_packet(TcpPacket {
         src_ip: Ipv4Addr([10, 0, 2, 2]),
         dst_ip: Ipv4Addr([10, 0, 2, 15]),
         src_port: 80,
         dst_port: syn_packet.src_port,
         seq: 1000,
-        ack: syn_packet.seq + 1,
+        ack: syn_packet.seq.wrapping_add(1),
         flags: TCP_FLAG_SYN | TCP_FLAG_ACK,
         payload: Vec::new(),
     });
@@ -862,7 +903,7 @@ pub fn self_test() {
         src_port: 80,
         dst_port: syn_packet.src_port,
         seq: 1001,
-        ack: syn_packet.seq + 1,
+        ack: syn_packet.seq.wrapping_add(1),
         flags: TCP_FLAG_ACK | TCP_FLAG_PSH,
         payload: oversized,
     });
@@ -894,6 +935,29 @@ pub fn self_test() {
     {
         panic!("tcp receive window reopen self-test failed");
     }
+    let update = stack
+        .pop_outbound()
+        .expect("tcp window update missing after a full window");
+    let window = u16::from_be_bytes([update.segment[14], update.segment[15]]);
+    if window < TCP_RECV_WINDOW / 2 || stack.pop_outbound().is_some() {
+        panic!("tcp window update self-test failed");
+    }
+    // Six known bytes followed by three new ones.
+    let next = 1001 + u32::from(TCP_RECV_WINDOW);
+    stack.handle_packet(TcpPacket {
+        src_ip: Ipv4Addr([10, 0, 2, 2]),
+        dst_ip: Ipv4Addr([10, 0, 2, 15]),
+        src_port: 80,
+        dst_port: syn_packet.src_port,
+        seq: next - 6,
+        ack: syn_packet.seq.wrapping_add(1),
+        flags: TCP_FLAG_ACK,
+        payload: Vec::from(b"xxxxxxnew".as_slice()),
+    });
+    if stack.recv(socket, &mut drain) != Ok(3) || &drain[..3] != b"new" {
+        panic!("tcp overlapping segment self-test failed");
+    }
+    let _ = stack.pop_outbound();
     let _ = stack.send(socket, b"GET / HTTP/1.0\r\n\r\n");
 
     let mut close_stack = TcpStack::new();

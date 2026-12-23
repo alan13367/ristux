@@ -492,7 +492,7 @@ impl VirtioNetDriver {
             self.inject_tcp_reply(
                 frame,
                 &packet,
-                tcp::TCP_FLAG_PSH | tcp::TCP_FLAG_ACK,
+                tcp::TCP_FLAG_PSH | tcp::TCP_FLAG_ACK | tcp::TCP_FLAG_FIN,
                 1001,
                 b"HTTP/1.0 200 OK\r\nContent-Length: 14\r\n\r\nristux tcp ok\n",
             );

@@ -6,8 +6,8 @@ install and use on an ordinary modern x86-64 PC, starting with an Intel N150
 mini PC.
 
 **So far it has only run in virtual machines.** Drivers for SATA disks, USB
-keyboards, and Realtek network cards exist, but none has been tried on a real PC
-yet. [The roadmap](docs/roadmap.md) lists what works, what is missing, and the
+keyboards, and Realtek network cards exist. Only the network driver has been
+tried on a real device: a virtual machine used a port of the target PC. [The roadmap](docs/roadmap.md) lists what works, what is missing, and the
 order of work.
 
 | Document | Contents |

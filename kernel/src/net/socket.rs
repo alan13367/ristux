@@ -411,6 +411,9 @@ impl SocketTable {
                         return Err(err);
                     }
                 };
+                if self.tcp.has_outbound() {
+                    super::drive_tcp(&mut self.tcp);
+                }
                 let peer = self
                     .tcp
                     .peer_addr(socket)

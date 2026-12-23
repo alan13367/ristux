@@ -5,9 +5,10 @@ extern crate alloc;
 extern crate ristux_userland;
 
 use alloc::vec::Vec;
-use ristux_userland::sys;
+use ristux_userland::{io, sys};
 
-fn parse_target(arg: &[u8]) -> Option<([u8; 4], &[u8])> {
+/// Address, host name and path.
+fn parse_target(arg: &[u8]) -> Option<([u8; 4], &[u8], &[u8])> {
     let rest = arg.strip_prefix(b"http://").unwrap_or(arg);
     let slash = rest
         .iter()
@@ -19,7 +20,7 @@ fn parse_target(arg: &[u8]) -> Option<([u8; 4], &[u8])> {
     } else {
         b"/"
     };
-    Some((parse_ipv4(host)?, path))
+    Some((parse_ipv4(host)?, host, path))
 }
 
 fn parse_ipv4(host: &[u8]) -> Option<[u8; 4]> {
@@ -53,7 +54,7 @@ fn parse_ipv4(host: &[u8]) -> Option<[u8; 4]> {
 
 fn main(args: &[&[u8]]) -> i32 {
     let target = args.get(1).copied().unwrap_or(b"http://10.0.2.2/");
-    let Some((ip, path)) = parse_target(target) else {
+    let Some((ip, host, path)) = parse_target(target) else {
         let _ = sys::write(2, b"curl_lite: bad URL\n");
         return 1;
     };
@@ -73,21 +74,28 @@ fn main(args: &[&[u8]]) -> i32 {
     request.extend_from_slice(b"GET ");
     request.extend_from_slice(path);
     request.extend_from_slice(b" HTTP/1.0\r\nHost: ");
-    request.extend_from_slice(target);
+    request.extend_from_slice(host);
     request.extend_from_slice(b"\r\n\r\n");
     if sys::sendto(fd as i32, &request, 0) < 0 {
         let _ = sys::write(2, b"curl_lite: send failed\n");
         return 1;
     }
 
-    let mut buffer = [0u8; 256];
-    let n = sys::recvfrom(fd as i32, &mut buffer, 0);
-    if n < 0 {
-        let _ = sys::write(2, b"curl_lite: recv failed\n");
-        return 1;
+    // The server closes the connection after an HTTP/1.0 response.
+    let mut buffer = [0u8; 4096];
+    loop {
+        let n = sys::recvfrom(fd as i32, &mut buffer, 0);
+        if n < 0 {
+            let _ = sys::write(2, b"curl_lite: recv failed\n");
+            return 1;
+        }
+        if n == 0 {
+            return 0;
+        }
+        if io::write_all(1, &buffer[..n as usize]) < 0 {
+            return 1;
+        }
     }
-    let _ = sys::write(1, &buffer[..n as usize]);
-    0
 }
 
 ristux_userland::program_main!(main);

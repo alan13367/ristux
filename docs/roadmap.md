@@ -41,7 +41,7 @@ Ristux has not been tried on physical hardware.
 | Durability | Disk writes are not flushed from the drive's own cache, and `fsync` returns success without doing anything. `flock` also always succeeds, so it does not exclude anyone. |
 | Starting programs | The whole file is copied into memory twice before a program runs: about 0.4 s for the 195 MB `rustc` in QEMU, and 400 MB of memory. The kernel does nothing else meanwhile, and a PS/2 keyboard can lose keys; a USB keyboard keeps up to 120. |
 | User memory | Allocators in userland and in the Rust `std` port never free, and each process heap is limited to 128 MiB. |
-| TCP | No splitting of large sends to the segment size, a 4 KiB receive window, no reordering, and no congestion control. |
+| TCP | No splitting of large sends to the segment size, a receive window of 64 KiB at most, no reordering, and no congestion control. |
 | Network driver | The VirtIO driver invents replies from the gateway, which hides real network failures. The Realtek driver does not. |
 | Names | Nothing looks up host names yet, so programs need IP addresses. `/etc/resolv.conf` is fixed to QEMU's gateway. |
 | Network changes | The address is requested once, at boot. A cable plugged in later is not noticed, and leases are not renewed. |
@@ -64,7 +64,7 @@ and platform code:
 | Full PCIe scan with MSI/MSI-X interrupts | All buses are scanned; no MSI |
 | SATA storage through AHCI (other models use NVMe or eMMC) | Done, polled; no GPT partitions |
 | USB keyboard through xHCI | Done, also behind hubs; polled |
-| Realtek RTL8111/8168 wired network (other models use Intel i226) | Written for the RTL8168H, polled; **never run on the chip** |
+| Realtek RTL8111/8168 wired network (other models use Intel i226) | Done for the RTL8168H, polled; tried on the target PC through a virtual machine |
 | ACPI power-off | Power-off ports that only exist in virtual machines |
 
 Out of scope for now: Wi-Fi, Bluetooth, GPU acceleration, audio, and suspend.
@@ -119,8 +119,8 @@ and reports all cores and RAM. This needs the owner's permission.
 
 ### Phase 3: Drivers for daily use
 
-1. Realtek RTL8111/8168 network: the driver is written, and has to be tried on
-   the chip.
+1. Realtek RTL8111/8168 network. Done: DHCP, ping, and TCP work on the chip at
+   100 Mbit/s. Gigabit is untested, because the cable used did not carry it.
 2. GPT partitions, then NVMe for other PCs.
 3. ACPI power-off.
 4. MSI/MSI-X interrupts.

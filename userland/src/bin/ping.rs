@@ -85,6 +85,32 @@ fn recvfrom_addr(fd: i32, buf: &mut [u8], addr: &mut sys::SockAddrIn) -> isize {
     }
 }
 
+fn now_us() -> i64 {
+    let mut time = sys::Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let _ = sys::clock_gettime(sys::CLOCK_MONOTONIC, &mut time);
+    time.tv_sec * 1_000_000 + time.tv_nsec / 1_000
+}
+
+/// Prints microseconds as milliseconds with one decimal.
+fn write_ms(us: i64) {
+    let mut digits = [0u8; 24];
+    let mut value = us.max(0) / 100;
+    let mut start = digits.len();
+    while value > 0 || start > digits.len() - 2 {
+        if start == digits.len() - 1 {
+            start -= 1;
+            digits[start] = b'.';
+        }
+        start -= 1;
+        digits[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    write_all(&digits[start..]);
+}
+
 fn write_all(bytes: &[u8]) {
     let _ = sys::write(1, bytes);
 }
@@ -129,6 +155,7 @@ fn main(args: &[&[u8]]) -> i32 {
     packet[2..4].copy_from_slice(&check);
 
     let addr = sys::SockAddrIn::new(ip, 0);
+    let sent = now_us();
     if sendto_addr(fd as i32, &packet, &addr) != packet.len() as isize {
         let _ = sys::write(2, b"ping: send failed\n");
         let _ = sys::close(fd as i32);
@@ -151,7 +178,9 @@ fn main(args: &[&[u8]]) -> i32 {
         {
             write_all(b"64 bytes from ");
             write_all(target);
-            write_all(b": icmp_seq=1 ttl=64 time=1 ms\n");
+            write_all(b": icmp_seq=1 time=");
+            write_ms(now_us() - sent);
+            write_all(b" ms\n");
             write_all(b"1 packets transmitted, 1 received\n");
             let _ = sys::close(fd as i32);
             return 0;
