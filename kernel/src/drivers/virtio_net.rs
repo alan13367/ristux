@@ -25,7 +25,6 @@ const VIRTIO_STATUS_ACKNOWLEDGE: u8 = 1;
 const VIRTIO_STATUS_DRIVER: u8 = 2;
 const VIRTIO_STATUS_DRIVER_OK: u8 = 4;
 const VIRTIO_STATUS_FAILED: u8 = 0x80;
-const KERNEL_HIGH_BASE: usize = 0xffff_ffff_8000_0000;
 const LEGACY_NET_QUEUE_CAPACITY: usize = 16;
 const LEGACY_NET_QUEUE_MAX_SIZE: usize = 256;
 const LEGACY_NET_QUEUE_BYTES: usize = 12 * 1024;
@@ -912,11 +911,7 @@ fn virtio_queue_write_flag() -> u16 {
 }
 
 fn virt_to_phys(addr: usize) -> u64 {
-    if addr >= KERNEL_HIGH_BASE {
-        (addr - KERNEL_HIGH_BASE) as u64
-    } else {
-        addr as u64
-    }
+    crate::memory::paging::virt_to_phys(addr) as u64
 }
 
 fn align_up(value: usize, align: usize) -> usize {

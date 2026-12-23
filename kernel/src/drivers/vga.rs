@@ -1,6 +1,10 @@
 use core::{fmt, fmt::Write, ptr};
 
-use crate::{arch::x86_64::port, sync::spinlock::SpinLock};
+use crate::{
+    arch::x86_64::port,
+    drivers::framebuffer::{self, Cell},
+    sync::spinlock::SpinLock,
+};
 
 const BUFFER_HEIGHT: usize = 25;
 const BUFFER_WIDTH: usize = 80;
@@ -35,7 +39,10 @@ enum EscapeState {
 
 static WRITER: SpinLock<VgaWriter> = SpinLock::new(VgaWriter::new());
 
+/// Terminal emulator state and its screen contents. The contents are shown
+/// through VGA text memory, or drawn on the framebuffer once there is one.
 pub struct VgaWriter {
+    framebuffer: bool,
     column: usize,
     row: usize,
     color: u8,
@@ -57,6 +64,7 @@ pub struct VgaWriter {
 impl VgaWriter {
     pub const fn new() -> Self {
         Self {
+            framebuffer: false,
             column: 0,
             row: 0,
             color: DEFAULT_COLOR,
@@ -210,7 +218,17 @@ impl VgaWriter {
         self.update_cursor();
     }
 
+    /// Shows pending changes and the cursor.
     fn update_cursor(&self) {
+        if self.framebuffer {
+            let cells = self.screen.iter().map(|ch| Cell {
+                ascii: ch.ascii,
+                color: ch.color,
+            });
+            let column = self.column.min(BUFFER_WIDTH - 1);
+            framebuffer::present(cells, Some(self.row * BUFFER_WIDTH + column));
+            return;
+        }
         let pos = (self.row * BUFFER_WIDTH + self.column.min(BUFFER_WIDTH - 1)) as u16;
         unsafe {
             port::outb(VGA_CRTC_INDEX, 0x0f);
@@ -241,11 +259,7 @@ impl VgaWriter {
     }
 
     fn write_char_at(&mut self, row: usize, column: usize, ch: VgaChar) {
-        let index = row * BUFFER_WIDTH + column;
-        self.screen[index] = ch;
-        unsafe {
-            ptr::write_volatile(VGA_BUFFER.add(index), ch);
-        }
+        self.write_index(row * BUFFER_WIDTH + column, ch);
     }
 
     fn read_at(&self, row: usize, column: usize) -> VgaChar {
@@ -258,8 +272,10 @@ impl VgaWriter {
 
     fn write_index(&mut self, index: usize, ch: VgaChar) {
         self.screen[index] = ch;
-        unsafe {
-            ptr::write_volatile(VGA_BUFFER.add(index), ch);
+        if !self.framebuffer {
+            unsafe {
+                ptr::write_volatile(VGA_BUFFER.add(index), ch);
+            }
         }
     }
 
@@ -490,6 +506,13 @@ pub fn init_cursor() {
     WRITER.lock().init_cursor();
 }
 
+/// Moves the console, including what it already shows, to the framebuffer.
+pub fn use_framebuffer() {
+    let mut writer = WRITER.lock();
+    writer.framebuffer = true;
+    writer.update_cursor();
+}
+
 pub fn clear_screen() {
     let mut writer = WRITER.lock();
     writer.clear();
@@ -548,6 +571,7 @@ pub fn self_test() -> bool {
     writer.alternate_saved_column = saved_alternate_column;
     writer.screen = saved_shadow_screen;
     writer.alternate_screen = saved_alternate_screen;
+    writer.update_cursor();
 
     let ok = cursor_move_ok && color_ok && clear_ok && alternate_ok && bottom_margin_ok;
     if !ok {

@@ -14,6 +14,7 @@ pub struct MemoryStats {
 
 pub fn init(boot_info: &BootInfo) {
     frame_allocator::init(boot_info);
+    paging::init_physmap(frame_allocator::physical_limit());
     frame_allocator::self_test();
     paging::init();
     heap::init();

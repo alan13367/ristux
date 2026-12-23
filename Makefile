@@ -32,6 +32,9 @@ INSTALLER_GRUB_CFG := build/installer/grub.cfg
 GRUB_BOOT_IMG := build/grub/boot.img
 GRUB_CORE_IMG := build/grub/core.img
 GRUB_EMBEDDED_CFG := build/grub/embedded.cfg
+# UEFI modules of GRUB; Homebrew has them in x86_64-elf-grub.
+GRUB_EFI_DIR ?= $(shell for d in /usr/lib/grub/x86_64-efi /usr/local/lib/grub/x86_64-efi $$(find /opt/homebrew/Cellar /usr/local/Cellar -path '*/grub/x86_64-efi' -type d 2>/dev/null | sort -r); do if test -f "$$d/multiboot2.mod"; then printf '%s' "$$d"; break; fi; done)
+USB_IMAGE := build/ristux-usb.img
 VM_DISK_SIZE ?= 4294967296
 VM_BLANK_IMAGE := build/ristux-blank.raw
 VM_IMAGE := build/ristux-vm.raw
@@ -167,7 +170,7 @@ RUST_SSH_INPUTS := $(shell find toolchain/ristux-ssh -type f 2>/dev/null)
 RUST_GIT_UPLOAD_PACK_INPUTS := $(shell find toolchain/ristux-git-upload-pack -type f 2>/dev/null)
 ROOTFS_INPUTS := $(ROOTFS_MANIFEST) rootfs/etc/os-release rootfs/etc/resolv.conf rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO) $(RUST_OFFICIAL_SSH) $(RUST_OFFICIAL_GIT_UPLOAD_PACK) $(RUST_STD_PROBE_ELF) $(RUST_STD_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS)
 
-.PHONY: all build check-rust-version rootfs disk check-multiboot iso installer-iso vm-blank vm-image vm-qcow2 run run-headless run-ssh smoke quick quick-% rust-std-probe rust-std-probe-current rust-std-probe-current-blocker rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-ssh rust-official-git-upload-pack rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 rust-official-std-probe debug test clean
+.PHONY: all build check-rust-version rootfs disk check-multiboot iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-headless run-ssh smoke quick quick-% rust-std-probe rust-std-probe-current rust-std-probe-current-blocker rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-ssh rust-official-git-upload-pack rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 rust-official-std-probe debug test clean
 
 all: build
 
@@ -427,6 +430,9 @@ installer-iso: check-multiboot $(INSTALLER_INITRD) $(INSTALLER_GRUB_CFG)
 	cp $(INSTALLER_INITRD) $(INSTALLER_ISO_DIR)/boot/initrd.bin
 	cp $(INSTALLER_GRUB_CFG) $(INSTALLER_ISO_DIR)/boot/grub/grub.cfg
 	$(GRUB_MKRESCUE) -o $(INSTALLER_ISO_IMAGE) $(INSTALLER_ISO_DIR)
+
+usb-image: check-multiboot $(INSTALLED_BOOT_INITRD) $(DISK_IMAGE)
+	GRUB_MKIMAGE="$(GRUB_MKIMAGE)" GRUB_EFI_DIR="$(GRUB_EFI_DIR)" scripts/build_usb_image.sh $(USB_IMAGE) $(ISO_KERNEL) $(INSTALLED_BOOT_INITRD) $(DISK_IMAGE)
 
 vm-blank:
 	mkdir -p build

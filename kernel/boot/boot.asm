@@ -36,6 +36,14 @@ setup_page_tables:
     or eax, 0x3
     mov dword ptr [p3_table + 1 * 8], eax
 
+    mov eax, offset p2_table_2g
+    or eax, 0x3
+    mov dword ptr [p3_table + 2 * 8], eax
+
+    mov eax, offset p2_table_3g
+    or eax, 0x3
+    mov dword ptr [p3_table + 3 * 8], eax
+
     mov eax, offset p2_kernel_table_1g
     or eax, 0x3
     mov dword ptr [p3_kernel_table + 511 * 8], eax
@@ -69,6 +77,20 @@ setup_page_tables:
     inc ecx
     cmp ecx, 512
     jne .map_p2_table_1g
+
+    /* 2-4 GiB: firmware tables, boot modules, and device registers. */
+    mov ecx, 0
+
+.map_p2_table_2g:
+    mov eax, 0x200000
+    mul ecx
+    add eax, 0x80000000
+    or eax, 0x83
+    mov dword ptr [p2_table_2g + ecx * 8], eax
+
+    inc ecx
+    cmp ecx, 1024
+    jne .map_p2_table_2g
 
     ret
 
@@ -139,6 +161,11 @@ p2_table_1g:
     .skip 4096
 p2_kernel_table_1g:
     .skip 4096
+/* p2_table_3g must directly follow p2_table_2g: one loop fills both. */
+p2_table_2g:
+    .skip 4096
+p2_table_3g:
+    .skip 4096
 
 .align 16
 multiboot_magic:
@@ -147,8 +174,9 @@ multiboot_info_addr:
     .skip 4
 
 .align 16
+.global boot_stack_bottom
 boot_stack_bottom:
-    .skip 16384
+    .skip 65536
 boot_stack_top:
 
 .section .ap_trampoline, "a"

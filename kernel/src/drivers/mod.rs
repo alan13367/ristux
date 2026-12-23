@@ -1,3 +1,5 @@
+pub mod ahci;
+pub mod font;
 pub mod framebuffer;
 pub mod keyboard;
 pub mod pci;
@@ -33,6 +35,10 @@ const REGISTERED_DRIVERS: &[DriverInfo] = &[
     DriverInfo {
         name: "virtio-net",
         kind: "network",
+    },
+    DriverInfo {
+        name: "ahci",
+        kind: "block",
     },
     DriverInfo {
         name: "virtio-blk",

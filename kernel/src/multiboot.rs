@@ -1,5 +1,7 @@
 use core::{marker::PhantomData, slice, str};
 
+use crate::memory::paging::phys_to_virt;
+
 const TAG_END: u32 = 0;
 const TAG_CMDLINE: u32 = 1;
 const TAG_BOOTLOADER_NAME: u32 = 2;
@@ -29,6 +31,15 @@ impl BootInfo {
         }
 
         Ok(Self { addr, total_size })
+    }
+
+    /// The same information read through the physical map, which stays valid
+    /// while a user address space is active. Needs `memory::init`.
+    pub fn through_physical_map(&self) -> Self {
+        Self {
+            addr: phys_to_virt(self.addr),
+            total_size: self.total_size,
+        }
     }
 
     pub fn total_size(&self) -> u32 {
@@ -310,7 +321,7 @@ impl Module {
     }
 
     pub fn bytes(&self) -> &'static [u8] {
-        unsafe { slice::from_raw_parts(self.start as *const u8, self.size()) }
+        unsafe { slice::from_raw_parts(phys_to_virt(self.start as usize) as *const u8, self.size()) }
     }
 }
 

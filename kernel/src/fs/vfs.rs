@@ -669,13 +669,6 @@ impl Vfs {
         vfs.add_device("/dev/urandom", DeviceKind::URandom);
         vfs.add_device("/dev/console", DeviceKind::Console);
         vfs.add_device("/dev/serial", DeviceKind::Serial);
-        vfs.add_device(
-            "/dev/vda",
-            DeviceKind::Block(BlockDevice {
-                start_sector: 0,
-                sector_count: 0,
-            }),
-        );
         vfs.add_device("/dev/keyboard", DeviceKind::Keyboard);
         vfs.add_device("/dev/tty", DeviceKind::Tty);
         vfs.add_device("/dev/ptmx", DeviceKind::Ptmx);
@@ -714,19 +707,22 @@ impl Vfs {
     }
 
     fn refresh_block_devices(&mut self) {
-        let sectors = drivers::virtio_blk::sector_count();
+        let Some(disk) = crate::storage::block::name() else {
+            return;
+        };
+        let sectors = crate::storage::block::sector_count();
         self.upsert_device(
-            "/dev/vda",
+            &format!("/dev/{disk}"),
             DeviceKind::Block(BlockDevice {
                 start_sector: 0,
                 sector_count: sectors,
             }),
         );
         for index in 1..=4 {
-            self.remove_node_path(&format!("/dev/vda{}", index));
+            self.remove_node_path(&format!("/dev/{disk}{index}"));
         }
         let mut mbr = [0u8; 512];
-        if sectors == 0 || drivers::virtio_blk::read_sectors(0, 1, &mut mbr).is_err() {
+        if sectors == 0 || crate::storage::block::read_sectors(0, 1, &mut mbr).is_err() {
             return;
         }
         if mbr[510] != 0x55 || mbr[511] != 0xaa {
@@ -751,7 +747,7 @@ impl Vfs {
                 continue;
             }
             self.upsert_device(
-                &format!("/dev/vda{}", index + 1),
+                &format!("/dev/{disk}{}", index + 1),
                 DeviceKind::Block(BlockDevice {
                     start_sector: start,
                     sector_count: count,
@@ -2812,16 +2808,34 @@ pub fn mount(device: &str, mountpoint: &str, fstype: &str) -> Result<(), VfsErro
     with_vfs(|vfs| vfs.mount(device, mountpoint, fstype))
 }
 
+/// The root device: `root=` on the kernel command line, or the whole system disk.
+pub fn root_device() -> Option<String> {
+    crate::boot_config::value("root")
+        .map(String::from)
+        .or_else(whole_disk)
+}
+
+fn whole_disk() -> Option<String> {
+    crate::storage::block::name().map(|name| format!("/dev/{name}"))
+}
+
+/// Whether the root filesystem fills the system disk, without partitions.
+pub fn root_is_whole_disk() -> bool {
+    root_device().is_some() && root_device() == whole_disk()
+}
+
 pub fn mount_hybrid_ext2() {
-    let root_device = crate::boot_config::value("root").unwrap_or("/dev/vda");
-    if mount(root_device, "/", "ext2").is_ok() {
-        crate::println!(
-            "Ext2 mounted from {} as / with devfs, procfs, and tmpfs overlays.",
-            root_device
-        );
-    } else if root_device != "/dev/vda" && mount("/dev/vda", "/", "ext2").is_ok() {
-        crate::println!("Ext2 mounted from /dev/vda as / with devfs, procfs, and tmpfs overlays.");
+    // `root=` may name a disk that this machine does not have.
+    for device in [root_device(), whole_disk()].into_iter().flatten() {
+        if mount(&device, "/", "ext2").is_ok() {
+            crate::println!(
+                "Ext2 mounted from {} as / with devfs, procfs, and tmpfs overlays.",
+                device
+            );
+            return;
+        }
     }
+    crate::println!("WARNING: no root filesystem found; only boot files are available.");
 }
 
 pub fn refresh_block_devices() {
@@ -3245,7 +3259,7 @@ fn fill_random(output: &mut [u8]) {
 
 fn block_device_len(device: BlockDevice) -> u64 {
     let sectors = if device.sector_count == 0 {
-        drivers::virtio_blk::sector_count().saturating_sub(device.start_sector)
+        crate::storage::block::sector_count().saturating_sub(device.start_sector)
     } else {
         device.sector_count
     };
@@ -3266,7 +3280,7 @@ fn block_device_read(
         .start_sector
         .saturating_mul(512)
         .saturating_add(offset);
-    drivers::virtio_blk::read_bytes(absolute, &mut output[..count]).map_err(|_| VfsError::BadFd)
+    crate::storage::block::read_bytes(absolute, &mut output[..count]).map_err(|_| VfsError::BadFd)
 }
 
 fn block_device_write(device: BlockDevice, offset: u64, input: &[u8]) -> Result<usize, VfsError> {
@@ -3279,7 +3293,7 @@ fn block_device_write(device: BlockDevice, offset: u64, input: &[u8]) -> Result<
         .start_sector
         .saturating_mul(512)
         .saturating_add(offset);
-    drivers::virtio_blk::write_bytes(absolute, &input[..count]).map_err(|_| VfsError::BadFd)
+    crate::storage::block::write_bytes(absolute, &input[..count]).map_err(|_| VfsError::BadFd)
 }
 
 fn normalize_path(path: &str) -> Result<String, VfsError> {
@@ -3637,21 +3651,6 @@ pub fn self_test() {
 
     if read_file("/pkg/packages.txt").is_none() || read_file("/tmp/message.txt").is_none() {
         panic!("VFS path resolution self-test failed");
-    }
-    let root_device = crate::boot_config::value("root").unwrap_or("/dev/vda");
-    let full_initrd_root =
-        root_device == "/dev/vda" && !crate::boot_config::contains("ristux.mode=install");
-    if full_initrd_root {
-        if read_file("/bin/init").is_none()
-            || read_file("/bin/rustc").is_none()
-            || read_file("/bin/cargo").is_none()
-            || read_file("/bin/rustdoc").is_none()
-            || read_file("/usr/lib/rustlib/ristux-rust-manifest.toml").is_none()
-            || read_file("/usr/lib/rustlib/x86_64-unknown-ristux/target.json").is_none()
-            || read_file("/etc/os-release").is_none()
-        {
-            panic!("VFS full initrd path resolution self-test failed");
-        }
     }
     if list_paths("/dev").len() < 5 {
         panic!("devfs mount self-test failed");

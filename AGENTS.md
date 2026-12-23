@@ -24,6 +24,7 @@ known problems are in `docs/roadmap.md`.
 | Full ISO (`build/ristux.iso`) | `make iso` |
 | Build ext2 disk image | `make disk` |
 | Build installer ISO | `make installer-iso` |
+| Build UEFI USB image that runs from memory | `make usb-image` (needs GRUB's `x86_64-efi` modules) |
 | Build installed VM raw/qcow2 image | `make vm-image` / `make vm-qcow2` |
 | Verify Multiboot2 | `make check-multiboot` |
 | Run in QEMU (with display) | `make run` |
@@ -58,7 +59,8 @@ known problems are in `docs/roadmap.md`.
 - Do not add std-dependent crates to the kernel; it is `#![no_std]`.
 - Rust userland is built by Cargo using the custom user target. Do not add C userland, libc/CRT, TinyCC, Newlib, or Dropbear artifacts back to the default rootfs.
 - `make iso` depends on `check-multiboot`, the initrd, and the disk image. If userland/rootfs sources change, `make iso` will rebuild them.
-- Only QEMU + BIOS GRUB + VirtIO works today. Physical hardware is the target but is untested; see `docs/roadmap.md` for the missing drivers.
+- Ristux boots in QEMU with BIOS and VirtIO, and with UEFI from memory or a SATA (AHCI) disk. Physical hardware is the target but is untested; see `docs/roadmap.md` for the missing drivers.
+- A disk image passed as the boot module `rootdisk` is always used instead of the computer's disks. Keep it that way: a live system must not write to them.
 - The `cc_*` userland probes print fixed output (except a small file check in `cc_ext2`). Do not treat them as evidence that a feature works.
 - Keep `docs/roadmap.md`, `docs/toolchain.md`, and `docs/abi.md` in step with the code. Add a syscall to the table in `docs/abi.md` when you implement it.
 - QEMU defaults: `-m 2048M -smp 4 -no-reboot` to leave room for the shipped Rust toolchain artifacts. `make run` also passes `-no-shutdown`.

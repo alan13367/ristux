@@ -1,7 +1,11 @@
+pub mod block;
+mod cache;
 pub mod ramdisk;
 
-pub fn init() {
+pub fn init(boot_info: &crate::multiboot::BootInfo) {
     crate::drivers::virtio_blk::init();
+    crate::drivers::ahci::init();
+    block::init(boot_info);
     crate::fs::refresh_block_devices();
     ramdisk::init();
     ramdisk::self_test();

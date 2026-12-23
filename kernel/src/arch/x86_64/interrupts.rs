@@ -1,8 +1,8 @@
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::config;
 
-use super::{instructions, port};
+use super::{apic, instructions, port, tsc};
 
 pub const PIC_1_OFFSET: u8 = 32;
 pub const TIMER_VECTOR: u8 = PIC_1_OFFSET;
@@ -19,34 +19,55 @@ const PIT_CHANNEL_0: u16 = 0x40;
 const PIT_BASE_FREQUENCY: u32 = 1_193_182;
 
 static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
+static TIMER_INTERRUPTS: AtomicU64 = AtomicU64::new(0);
+/// Whether interrupts come through the APICs rather than the old PICs.
+static USING_APIC: AtomicBool = AtomicBool::new(false);
 
 pub fn init() {
     instructions::disable_interrupts();
+    // Move the PICs away from the CPU exception vectors even if they are not
+    // used, because they can still raise spurious interrupts.
     unsafe {
         remap_pic();
-        init_pit(config::PIT_TARGET_HZ);
-        unmask_irq(0);
-        unmask_irq(1);
     }
-
+    let clock = tsc::init();
+    let local_apic = apic::init_local();
+    if clock
+        && local_apic
+        && apic::route_isa_irq(1, KEYBOARD_VECTOR)
+        && apic::start_timer(TIMER_VECTOR, config::PIT_TARGET_HZ)
+    {
+        USING_APIC.store(true, Ordering::Release);
+        crate::println!("Interrupts: APIC timer and keyboard enabled.");
+    } else {
+        unsafe {
+            init_pit(config::PIT_TARGET_HZ);
+            unmask_irq(0);
+            unmask_irq(1);
+        }
+        crate::println!("PIC remapped; PIT and keyboard interrupts enabled.");
+    }
+    crate::drivers::keyboard::init_controller();
     instructions::enable_interrupts();
-    crate::println!("PIC remapped; PIT and keyboard interrupts enabled.");
 }
 
 pub fn timer_tick() {
-    let tick = TIMER_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    // The TSC clock stays correct when interrupts are delayed or lost.
+    let tick = match tsc::elapsed(config::PIT_TARGET_HZ.into()) {
+        Some(now) => TIMER_TICKS.fetch_max(now, Ordering::Relaxed).max(now),
+        None => TIMER_TICKS.fetch_add(1, Ordering::Relaxed) + 1,
+    };
     crate::task::on_timer_tick(tick);
     crate::process::wake_expired_io_waiters(crate::time::uptime_millis());
     crate::tty::poll_key_repeats();
     crate::net::poll_devices();
-    if tick == 1
-        || (config::LOG_TIMER_EVERY_TICKS != 0 && tick % config::LOG_TIMER_EVERY_TICKS == 0)
+    let count = TIMER_INTERRUPTS.fetch_add(1, Ordering::Relaxed) + 1;
+    if count == 1
+        || (config::LOG_TIMER_EVERY_TICKS != 0 && count % config::LOG_TIMER_EVERY_TICKS == 0)
     {
-        crate::serial_println!("timer tick {}", tick);
+        crate::serial_println!("timer tick {}", count);
     }
-    unsafe {
-        end_of_interrupt(0);
-    }
+    end_of_interrupt(0);
 }
 
 pub fn keyboard_interrupt() {
@@ -56,9 +77,7 @@ pub fn keyboard_interrupt() {
     crate::tty::input_scancode(scancode);
     crate::process::wake_io_waiters();
     crate::serial_println!("keyboard scancode {:#04x}", scancode);
-    unsafe {
-        end_of_interrupt(1);
-    }
+    end_of_interrupt(1);
 }
 
 pub fn timer_ticks() -> u64 {
@@ -66,9 +85,6 @@ pub fn timer_ticks() -> u64 {
 }
 
 unsafe fn remap_pic() {
-    let pic1_mask = unsafe { port::inb(PIC_1_DATA) };
-    let pic2_mask = unsafe { port::inb(PIC_2_DATA) };
-
     unsafe {
         port::outb(PIC_1_COMMAND, 0x11);
         io_wait();
@@ -90,8 +106,9 @@ unsafe fn remap_pic() {
         port::outb(PIC_2_DATA, 0x01);
         io_wait();
 
-        port::outb(PIC_1_DATA, pic1_mask);
-        port::outb(PIC_2_DATA, pic2_mask);
+        // Everything stays masked until a line is needed.
+        port::outb(PIC_1_DATA, 0xff);
+        port::outb(PIC_2_DATA, 0xff);
     }
 }
 
@@ -113,7 +130,11 @@ unsafe fn unmask_irq(irq: u8) {
     }
 }
 
-unsafe fn end_of_interrupt(irq: u8) {
+fn end_of_interrupt(irq: u8) {
+    if USING_APIC.load(Ordering::Acquire) {
+        apic::end_of_interrupt();
+        return;
+    }
     unsafe {
         if irq >= 8 {
             port::outb(PIC_2_COMMAND, PIC_EOI);

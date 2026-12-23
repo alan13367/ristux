@@ -1,7 +1,7 @@
 use crate::{multiboot::BootInfo, sync::spinlock::SpinLock};
 
 pub const FRAME_SIZE: usize = 4096;
-pub(crate) const MAX_PHYSICAL_MEMORY: usize = 16 * 1024 * 1024 * 1024;
+pub(crate) const MAX_PHYSICAL_MEMORY: usize = 64 * 1024 * 1024 * 1024;
 const MAX_FRAMES: usize = MAX_PHYSICAL_MEMORY / FRAME_SIZE;
 const BITMAP_WORDS: usize = MAX_FRAMES / 64;
 
@@ -28,16 +28,20 @@ struct FrameAllocator {
     max_frame: usize,
     total_frames: usize,
     free_frames: usize,
+    /// No free frame exists in a word before this one.
+    first_free_word: usize,
     initialized: bool,
 }
 
 impl FrameAllocator {
     const fn new() -> Self {
         Self {
-            bitmap: [u64::MAX; BITMAP_WORDS],
+            // Zero keeps the bitmap out of the kernel file; `init` fills it.
+            bitmap: [0; BITMAP_WORDS],
             max_frame: 0,
             total_frames: 0,
             free_frames: 0,
+            first_free_word: 0,
             initialized: false,
         }
     }
@@ -54,7 +58,8 @@ impl FrameAllocator {
                 let end = start.saturating_add(entry.length as usize);
 
                 if entry.is_available() {
-                    self.max_frame = self.max_frame.max(frame_index(align_down(end, FRAME_SIZE)));
+                    let last = frame_index(align_down(end, FRAME_SIZE)).min(MAX_FRAMES);
+                    self.max_frame = self.max_frame.max(last);
                     self.mark_range(start, end, false);
                 }
             }
@@ -93,10 +98,11 @@ impl FrameAllocator {
         }
 
         let max_word = words_for_frames(self.max_frame).min(BITMAP_WORDS);
-        for word_index in 0..max_word {
+        for word_index in self.first_free_word..max_word {
             if self.bitmap[word_index] == u64::MAX {
                 continue;
             }
+            self.first_free_word = word_index;
 
             let bit = (!self.bitmap[word_index]).trailing_zeros() as usize;
             let index = word_index * 64 + bit;
@@ -111,6 +117,16 @@ impl FrameAllocator {
         }
 
         None
+    }
+
+    fn allocate_highest(&mut self) -> Option<Frame> {
+        let index = (0..self.max_frame)
+            .rev()
+            .find(|index| self.bitmap[index / 64] & (1 << (index % 64)) == 0)?;
+        self.set_used(index);
+        Some(Frame {
+            start: index * FRAME_SIZE,
+        })
     }
 
     fn free(&mut self, frame: Frame) {
@@ -161,6 +177,7 @@ impl FrameAllocator {
         let mask = 1u64 << bit;
         if word < BITMAP_WORDS && self.bitmap[word] & mask != 0 {
             self.bitmap[word] &= !mask;
+            self.first_free_word = self.first_free_word.min(word);
             self.total_frames += 1;
             self.free_frames += 1;
         }
@@ -172,6 +189,7 @@ impl FrameAllocator {
         let mask = 1u64 << bit;
         if word < BITMAP_WORDS && self.bitmap[word] & mask != 0 {
             self.bitmap[word] &= !mask;
+            self.first_free_word = self.first_free_word.min(word);
             self.free_frames += 1;
         }
     }
@@ -195,6 +213,18 @@ pub fn allocate_frame() -> Option<Frame> {
         super::refcount::set(f.start, 1);
     }
     frame
+}
+
+/// Allocates the free frame with the highest address.
+pub fn allocate_highest_frame() -> Option<Frame> {
+    let frame = FRAME_ALLOCATOR.lock().allocate_highest()?;
+    super::refcount::set(frame.start, 1);
+    Some(frame)
+}
+
+/// End of the highest usable physical memory.
+pub fn physical_limit() -> usize {
+    FRAME_ALLOCATOR.lock().max_frame * FRAME_SIZE
 }
 
 pub fn free_frame(frame: Frame) {

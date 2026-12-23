@@ -1,11 +1,31 @@
 # Installing Ristux in UTM
 
-This guide is for virtual machines. The current installer supports BIOS boot,
-MBR partitions, one ext2 root partition, and a VirtIO disk, so it cannot install
-on a physical PC. Support for UEFI, GPT, and NVMe is planned in
-[roadmap.md](roadmap.md).
+This guide is for virtual machines. There are two ways to run Ristux:
 
-## Build Media
+- **From memory with UEFI**, like on a modern PC. Nothing is installed and
+  changes are lost at power-off. See the next section.
+- **Installed on a virtual disk.** The installer supports BIOS boot, MBR
+  partitions, one ext2 root partition, and a VirtIO disk, so it cannot install on
+  a physical PC. An installer for UEFI and GPT is planned in
+  [roadmap.md](roadmap.md).
+
+## Run from Memory with UEFI
+
+```sh
+brew install x86_64-elf-grub   # once, for GRUB's UEFI modules
+make usb-image
+```
+
+1. Create a new VM with **Emulate** and **x86_64** architecture, system **Q35**,
+   and at least 4 GiB of memory.
+2. Keep **UEFI Boot** on.
+3. Add a USB drive and import `build/ristux-usb.img`. Remove other drives.
+4. Boot, and log in as `root`.
+
+The same image is meant for a USB stick. Ristux has not been tried on a physical
+PC yet, and has no USB keyboard driver.
+
+## Build Installer Media
 
 ```sh
 make installer-iso
@@ -45,7 +65,6 @@ and mount `/dev/vda1` as `/`.
 
 ## Limits
 
-- BIOS only.
-- MBR primary partitions only.
+- The installer supports BIOS and MBR primary partitions only.
 - `/dev/vda1` is the installed ext2 root partition.
-- No UEFI, GPT, swap, encryption, or graphical installer yet.
+- No GPT, swap, encryption, or graphical installer yet.

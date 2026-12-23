@@ -7,32 +7,20 @@ use core::{
 };
 
 use crate::{
-    memory::{
-        frame_allocator::FRAME_SIZE,
-        paging::{self, PageFlags, PagingError},
-    },
-    multiboot::AcpiRsdp,
+    acpi,
+    arch::x86_64::{apic, tsc},
+    memory::{frame_allocator::FRAME_SIZE, paging},
     sync::spinlock::SpinLock,
 };
 
 static SMP: SpinLock<Option<SmpSystem>> = SpinLock::new(None);
 static AP_STARTED_COUNT: AtomicUsize = AtomicUsize::new(0);
-static LOCAL_APIC_ADDR: AtomicUsize = AtomicUsize::new(0);
 static TLB_SHOOTDOWN_ACKS: AtomicUsize = AtomicUsize::new(0);
 static TLB_SHOOTDOWN_BROADCASTS: AtomicUsize = AtomicUsize::new(0);
 static TLB_SHOOTDOWN_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
 
-const IA32_APIC_BASE_MSR: u32 = 0x1b;
-const APIC_BASE_ENABLE: u64 = 1 << 11;
-const APIC_BASE_MASK: u64 = 0x000f_ffff_ffff_f000;
 const AP_TRAMPOLINE_BASE: usize = 0x8000;
 const AP_TRAMPOLINE_VECTOR: u32 = (AP_TRAMPOLINE_BASE >> 12) as u32;
-const APIC_VERSION: usize = 0x30;
-const APIC_ICR_LOW: usize = 0x300;
-const APIC_ICR_HIGH: usize = 0x310;
-const APIC_SPURIOUS_VECTOR: usize = 0xf0;
-const APIC_SOFTWARE_ENABLE: u32 = 1 << 8;
-const APIC_SPURIOUS_IRQ_VECTOR: u32 = 0xff;
 const APIC_ICR_DELIVERY_STATUS: u32 = 1 << 12;
 const APIC_DELIVERY_INIT: u32 = 0b101 << 8;
 const APIC_DELIVERY_STARTUP: u32 = 0b110 << 8;
@@ -131,9 +119,8 @@ pub struct SmpStats {
 }
 
 impl SmpSystem {
-    fn discover(rsdp: Option<AcpiRsdp>) -> Self {
-        let discovery = rsdp
-            .and_then(discover_acpi_madt)
+    fn discover() -> Self {
+        let discovery = discover_acpi_madt()
             .or_else(discover_mp_table)
             .unwrap_or_else(|| CpuDiscovery {
                 source: "fallback topology",
@@ -143,7 +130,8 @@ impl SmpSystem {
                 apic_ids: vec![0],
             });
         let firmware_cpu_count = discovery.firmware_cpu_count;
-        let (local_apic_mapped, apic_version) = map_local_apic(discovery.local_apic_addr);
+        let local_apic_mapped = apic::is_mapped();
+        let apic_version = apic::read(apic::VERSION);
         let trampoline_installed = install_ap_trampoline();
         let mut cpus = Vec::new();
         for (index, apic_id) in discovery.apic_ids.iter().copied().enumerate() {
@@ -228,7 +216,7 @@ impl SmpSystem {
         for apic_id in target_apics {
             let before = AP_STARTED_COUNT.load(Ordering::Acquire);
             self.ap_start_attempts += 1;
-            send_init_sipi(self.local_apic_addr as usize, apic_id);
+            send_init_sipi(apic_id);
             if wait_for_ap_started(before + 1) {
                 self.booted_aps += 1;
                 if let Some(cpu) = self.cpus.iter_mut().find(|cpu| cpu.apic_id == apic_id) {
@@ -268,8 +256,8 @@ impl SmpSystem {
     }
 }
 
-pub fn init(rsdp: Option<AcpiRsdp>) {
-    let mut system = SmpSystem::discover(rsdp);
+pub fn init() {
+    let mut system = SmpSystem::discover();
     crate::println!(
         "SMP CPU discovery initialized from {}: {} firmware CPU(s), {} scheduler CPU(s), boot APIC {}, LAPIC {:#x}, APIC version {:#x}.",
         system.discovery_source,
@@ -279,7 +267,6 @@ pub fn init(rsdp: Option<AcpiRsdp>) {
         system.local_apic_addr,
         system.apic_version
     );
-    LOCAL_APIC_ADDR.store(system.local_apic_addr as usize, Ordering::Release);
 
     for cpu in system.cpus.iter().skip(1) {
         crate::println!(
@@ -359,7 +346,7 @@ fn self_test(system: &mut SmpSystem) {
     // dispatched on CPU0. Only CPUs that can hold user TLB entries need remote
     // acknowledgement before user frames are reused.
     let tlb_targets = crate::sched::user_scheduler_cpu_count().saturating_sub(1);
-    if !send_tlb_shootdown_to(system.local_apic_addr as usize, tlb_targets) {
+    if !send_tlb_shootdown_to(tlb_targets) {
         panic!("SMP TLB shootdown self-test timed out");
     }
 
@@ -417,123 +404,27 @@ struct CpuDiscovery {
     apic_ids: Vec<u32>,
 }
 
-fn discover_acpi_madt(rsdp: AcpiRsdp) -> Option<CpuDiscovery> {
-    if read_bytes(rsdp.addr, 8) != *b"RSD PTR " || !checksum_ok(rsdp.addr, 20) {
-        return None;
-    }
-
-    let revision = read_u8(rsdp.addr + 15);
-    let xsdt_addr = if revision >= 2 && rsdp.length >= 36 && checksum_ok(rsdp.addr, rsdp.length) {
-        read_u64(rsdp.addr + 24) as usize
-    } else {
-        0
-    };
-    let rsdt_addr = read_u32(rsdp.addr + 16) as usize;
-    let madt_addr = if xsdt_addr != 0 {
-        find_acpi_table(xsdt_addr, *b"XSDT", 8, *b"APIC")
-    } else {
-        None
-    }
-    .or_else(|| find_acpi_table(rsdt_addr, *b"RSDT", 4, *b"APIC"))?;
-
-    parse_madt(madt_addr)
-}
-
-fn find_acpi_table(
-    root_addr: usize,
-    expected: [u8; 4],
-    entry_size: usize,
-    needle: [u8; 4],
-) -> Option<usize> {
-    if root_addr == 0 {
-        return None;
-    }
-    map_physical_range(root_addr, 36)?;
-    if read_bytes(root_addr, 4) != expected {
-        return None;
-    }
-
-    let length = read_u32(root_addr + 4) as usize;
-    if length < 36 {
-        return None;
-    }
-    map_physical_range(root_addr, length)?;
-    if !checksum_ok(root_addr, length) {
-        return None;
-    }
-
-    let mut entry = root_addr + 36;
-    let end = root_addr + length;
-    while entry + entry_size <= end {
-        let table_addr = if entry_size == 8 {
-            read_u64(entry) as usize
-        } else {
-            read_u32(entry) as usize
-        };
-        map_physical_range(table_addr, 36)?;
-        if read_bytes(table_addr, 4) == needle {
-            return Some(table_addr);
-        }
-        entry += entry_size;
-    }
-
-    None
-}
-
-fn parse_madt(addr: usize) -> Option<CpuDiscovery> {
-    map_physical_range(addr, 44)?;
-    if read_bytes(addr, 4) != *b"APIC" {
-        return None;
-    }
-
-    let length = read_u32(addr + 4) as usize;
-    if length < 44 {
-        return None;
-    }
-    map_physical_range(addr, length)?;
-    if !checksum_ok(addr, length) {
-        return None;
-    }
-
-    let mut local_apic_addr = read_u32(addr + 36);
-    let mut entry = addr + 44;
-    let end = addr + length;
+fn discover_acpi_madt() -> Option<CpuDiscovery> {
+    let mut local_apic_addr = acpi::read_u32(acpi::table(b"APIC")?, 36)?;
     let mut apic_ids = Vec::new();
-
-    while entry + 2 <= end {
-        let typ = read_u8(entry);
-        let len = read_u8(entry + 1) as usize;
-        if len < 2 || entry + len > end {
-            return None;
+    for (kind, entry) in acpi::madt_entries() {
+        let (id, flags) = match kind {
+            0 if entry.len() >= 8 => (u32::from(entry[3]), acpi::read_u32(entry, 4)?),
+            5 if entry.len() >= 12 => {
+                local_apic_addr = acpi::read_u64(entry, 4)? as u32;
+                continue;
+            }
+            9 if entry.len() >= 16 => (acpi::read_u32(entry, 4)?, acpi::read_u32(entry, 8)?),
+            _ => continue,
+        };
+        // Firmware may list a CPU as both a local APIC and an x2APIC.
+        if flags & 0x01 != 0 && !apic_ids.contains(&id) {
+            apic_ids.push(id);
         }
-
-        match typ {
-            0 if len >= 8 => {
-                let apic_id = read_u8(entry + 3) as u32;
-                let flags = read_u32(entry + 4);
-                if flags & 0x01 != 0 {
-                    apic_ids.push(apic_id);
-                }
-            }
-            5 if len >= 12 => {
-                local_apic_addr = read_u64(entry + 4) as u32;
-            }
-            9 if len >= 16 => {
-                let x2apic_id = read_u32(entry + 4);
-                let flags = read_u32(entry + 8);
-                if flags & 0x01 != 0 {
-                    apic_ids.push(x2apic_id);
-                }
-            }
-            _ => {}
-        }
-
-        entry += len;
     }
-
-    if apic_ids.is_empty() {
-        return None;
-    }
+    // The CPU that is running this comes first; firmware may list it later.
+    let boot = apic_ids.iter().position(|id| *id == apic::id())?;
+    apic_ids.swap(0, boot);
 
     Some(CpuDiscovery {
         source: "ACPI MADT",
@@ -638,102 +529,58 @@ fn install_ap_trampoline() -> bool {
     true
 }
 
-fn map_local_apic(addr: u32) -> (bool, u32) {
-    let msr_base = enable_local_apic();
-    let base = if addr == 0 { msr_base as u32 } else { addr };
-    if base == 0 {
-        return (false, 0);
-    }
-    let Some(()) = map_physical_range(base as usize, FRAME_SIZE) else {
-        return (false, 0);
-    };
-
-    let spurious = read_u32(base as usize + APIC_SPURIOUS_VECTOR);
-    write_u32(
-        base as usize + APIC_SPURIOUS_VECTOR,
-        spurious | APIC_SOFTWARE_ENABLE | APIC_SPURIOUS_IRQ_VECTOR,
-    );
-    let version = read_u32(base as usize + APIC_VERSION);
-    (true, version)
-}
-
-fn send_init_sipi(local_apic: usize, apic_id: u32) {
-    apic_write_icr(
-        local_apic,
+/// Starts another CPU with the INIT and startup sequence and delays that Intel
+/// documents.
+fn send_init_sipi(apic_id: u32) {
+    send_ipi_to(
         apic_id,
         APIC_DELIVERY_INIT | APIC_LEVEL_ASSERT | APIC_TRIGGER_LEVEL,
     );
-    delay(100_000);
-    apic_write_icr(
-        local_apic,
-        apic_id,
-        APIC_DELIVERY_STARTUP | AP_TRAMPOLINE_VECTOR,
-    );
-    delay(20_000);
-    apic_write_icr(
-        local_apic,
-        apic_id,
-        APIC_DELIVERY_STARTUP | AP_TRAMPOLINE_VECTOR,
-    );
-    delay(20_000);
+    tsc::delay_us(10_000);
+    for _ in 0..2 {
+        send_ipi_to(apic_id, APIC_DELIVERY_STARTUP | AP_TRAMPOLINE_VECTOR);
+        tsc::delay_us(200);
+    }
 }
 
-fn apic_write_icr(local_apic: usize, apic_id: u32, low: u32) {
-    wait_icr_idle(local_apic);
-    write_u32(local_apic + APIC_ICR_HIGH, apic_id << 24);
-    write_u32(local_apic + APIC_ICR_LOW, low);
-    wait_icr_idle(local_apic);
+fn send_ipi_to(apic_id: u32, low: u32) {
+    wait_icr_idle();
+    apic::write(apic::ICR_HIGH, apic_id << 24);
+    apic::write(apic::ICR_LOW, low);
+    wait_icr_idle();
 }
 
 pub fn send_reschedule_ipi(cpu_index: usize) {
-    let info = {
-        let guard = SMP.lock();
-        guard.as_ref().map(|s| {
-            (
-                s.local_apic_addr as usize,
-                s.cpus.get(cpu_index).map(|c| c.apic_id),
-            )
-        })
-    };
-    if let Some((local_apic, Some(apic_id))) = info {
-        apic_write_icr(
-            local_apic,
-            apic_id,
-            0x000c_0000 | crate::sched::reschedule_ipi_vector(),
-        );
+    let apic_id = SMP
+        .lock()
+        .as_ref()
+        .and_then(|system| system.cpus.get(cpu_index).map(|cpu| cpu.apic_id));
+    if let Some(apic_id) = apic_id {
+        send_ipi_to(apic_id, crate::sched::reschedule_ipi_vector());
     }
 }
 
 pub fn send_tlb_shootdown() {
-    let info = {
-        let guard = SMP.lock();
-        guard.as_ref().map(|s| {
-            (
-                s.local_apic_addr as usize,
-                // See the SMP self-test: APs are not remote user-TLB targets
-                // until the userspace scheduler contract expands past CPU0.
-                crate::sched::user_scheduler_cpu_count().saturating_sub(1),
-            )
-        })
-    };
-    if let Some((local_apic, target_count)) = info {
-        let _ = send_tlb_shootdown_to(local_apic, target_count);
+    if SMP.lock().is_some() {
+        // See the SMP self-test: APs are not remote user-TLB targets until the
+        // userspace scheduler contract expands past CPU0.
+        let _ = send_tlb_shootdown_to(crate::sched::user_scheduler_cpu_count().saturating_sub(1));
     }
 }
 
-fn send_tlb_shootdown_to(local_apic: usize, target_count: usize) -> bool {
+fn send_tlb_shootdown_to(target_count: usize) -> bool {
     if target_count == 0 {
         return true;
     }
-    if local_apic == 0 {
+    if !apic::is_mapped() {
         TLB_SHOOTDOWN_TIMEOUTS.fetch_add(1, Ordering::AcqRel);
         return false;
     }
     TLB_SHOOTDOWN_ACKS.store(0, Ordering::Release);
     TLB_SHOOTDOWN_BROADCASTS.fetch_add(1, Ordering::AcqRel);
-    wait_icr_idle(local_apic);
-    write_u32(local_apic + APIC_ICR_LOW, 0x000c_00f0);
-    wait_icr_idle(local_apic);
+    wait_icr_idle();
+    apic::write(apic::ICR_LOW, 0x000c_00f0);
+    wait_icr_idle();
     if wait_tlb_shootdown_acks(target_count) {
         true
     } else {
@@ -756,66 +603,24 @@ pub fn acknowledge_tlb_shootdown() {
     TLB_SHOOTDOWN_ACKS.fetch_add(1, Ordering::AcqRel);
 }
 
-pub fn signal_eoi() {
-    let addr = {
-        let guard = SMP.lock();
-        guard
-            .as_ref()
-            .map(|s| s.local_apic_addr as usize)
-            .unwrap_or_else(|| LOCAL_APIC_ADDR.load(Ordering::Acquire))
-    };
-    if addr != 0 {
-        let local_apic = addr;
-        write_u32(local_apic + 0xb0, 0);
-    }
-}
-
-fn wait_icr_idle(local_apic: usize) {
+fn wait_icr_idle() {
     for _ in 0..100_000 {
-        if read_u32(local_apic + APIC_ICR_LOW) & APIC_ICR_DELIVERY_STATUS == 0 {
+        if apic::read(apic::ICR_LOW) & APIC_ICR_DELIVERY_STATUS == 0 {
             return;
         }
         spin_loop();
     }
 }
 
+/// Waits up to 100 ms for a started CPU to reach `smp_ap_start`.
 fn wait_for_ap_started(target: usize) -> bool {
-    for _ in 0..1_000_000 {
+    for _ in 0..1000 {
         if AP_STARTED_COUNT.load(Ordering::Acquire) >= target {
             return true;
         }
-        spin_loop();
+        tsc::delay_us(100);
     }
     false
-}
-
-fn delay(iterations: usize) {
-    for _ in 0..iterations {
-        spin_loop();
-    }
-}
-
-fn map_physical_range(addr: usize, size: usize) -> Option<()> {
-    if size == 0 {
-        return Some(());
-    }
-    if addr < 0x4000_0000 && addr.saturating_add(size) <= 0x4000_0000 {
-        return Some(());
-    }
-
-    let start = addr & !(FRAME_SIZE - 1);
-    let end = align_up(addr.checked_add(size)?, FRAME_SIZE);
-    let mut page = start;
-    while page < end {
-        let result = unsafe { paging::map_page(page, page, PageFlags::WRITABLE) };
-        match result {
-            Ok(()) | Err(PagingError::AlreadyMapped) => {}
-            Err(_) => return None,
-        }
-        page = page.checked_add(FRAME_SIZE)?;
-    }
-
-    Some(())
 }
 
 fn checksum_ok(addr: usize, len: usize) -> bool {
@@ -852,63 +657,6 @@ fn read_u32(addr: usize) -> u32 {
     ])
 }
 
-fn write_u32(addr: usize, value: u32) {
-    unsafe {
-        ptr::write_volatile(addr as *mut u32, value);
-    }
-}
-
-fn read_u64(addr: usize) -> u64 {
-    u64::from_le_bytes([
-        read_u8(addr),
-        read_u8(addr + 1),
-        read_u8(addr + 2),
-        read_u8(addr + 3),
-        read_u8(addr + 4),
-        read_u8(addr + 5),
-        read_u8(addr + 6),
-        read_u8(addr + 7),
-    ])
-}
-
-const fn align_up(value: usize, align: usize) -> usize {
-    (value + align - 1) & !(align - 1)
-}
-
-fn enable_local_apic() -> usize {
-    let mut value = read_msr(IA32_APIC_BASE_MSR);
-    value |= APIC_BASE_ENABLE;
-    write_msr(IA32_APIC_BASE_MSR, value);
-    (value & APIC_BASE_MASK) as usize
-}
-
-fn read_msr(msr: u32) -> u64 {
-    let low: u32;
-    let high: u32;
-    unsafe {
-        asm!(
-            "rdmsr",
-            in("ecx") msr,
-            out("eax") low,
-            out("edx") high,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    ((high as u64) << 32) | low as u64
-}
-
-fn write_msr(msr: u32, value: u64) {
-    unsafe {
-        asm!(
-            "wrmsr",
-            in("ecx") msr,
-            in("eax") value as u32,
-            in("edx") (value >> 32) as u32,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn smp_ap_start() -> ! {
     let cpu_id = AP_STARTED_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
@@ -923,6 +671,8 @@ pub extern "C" fn smp_ap_start() -> ! {
         let stack_top = AP_KERNEL_STACKS[cpu_id].0.as_ptr() as u64 + 4096;
         asm!("mov rsp, {}", in(reg) stack_top, options(nomem, nostack));
     }
+    paging::init_cpu();
+    apic::init_ap();
     crate::arch::x86_64::gdt::init_ap(cpu_id);
     crate::arch::x86_64::idt::load();
     crate::sched::init_ap(cpu_id);

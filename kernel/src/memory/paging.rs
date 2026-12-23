@@ -1,6 +1,6 @@
 use core::{
     fmt, ptr,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use super::frame_allocator::{self, FRAME_SIZE, Frame};
@@ -9,12 +9,33 @@ const ENTRY_COUNT: usize = 512;
 const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
 const USER: u64 = 1 << 2;
+const WRITE_THROUGH: u64 = 1 << 3;
+const CACHE_DISABLE: u64 = 1 << 4;
 const HUGE_PAGE: u64 = 1 << 7;
 const NX: u64 = 1 << 63;
 pub const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
 const IA32_EFER: u32 = 0xc000_0080;
 const EFER_NXE: u64 = 1 << 11;
 pub const KERNEL_HIGH_BASE: usize = 0xffff_ffff_8000_0000;
+
+/// All physical memory is mapped here, so the kernel can reach any frame.
+pub const PHYSMAP_BASE: usize = 0xffff_8000_0000_0000;
+/// Device registers and the framebuffer are mapped from here on.
+const MMIO_BASE: usize = 0xffff_9000_0000_0000;
+const MMIO_END: usize = MMIO_BASE + (1 << 39);
+/// First level-4 slot shared by every address space.
+const KERNEL_P4_START: usize = 256;
+const GIB: usize = 1 << 30;
+/// The boot tables identity-map this much, so page tables built before the
+/// physical map exists must come from below it.
+const BOOT_IDENTITY_LIMIT: usize = 4 * GIB;
+
+const IA32_PAT: u32 = 0x277;
+/// The power-on layout, except that entry 1 (`WRITE_THROUGH` alone) is
+/// write-combining instead of write-through.
+const PAT_LAYOUT: u64 = 0x0007_0406_0007_0106;
+
+static NEXT_MMIO: AtomicUsize = AtomicUsize::new(MMIO_BASE);
 
 static NX_ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -79,8 +100,98 @@ impl fmt::Display for PagingError {
     }
 }
 
+/// How the CPU may cache a device mapping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceMemory {
+    /// Registers: every access reaches the device, in order.
+    #[allow(dead_code)]
+    Uncached,
+    /// Framebuffers: writes may be batched, reads are slow.
+    WriteCombining,
+}
+
+/// Maps physical memory up to `limit` at [`PHYSMAP_BASE`]. Must run before any
+/// other use of [`phys_to_virt`].
+pub fn init_physmap(limit: usize) {
+    let end = align_up(limit.max(BOOT_IDENTITY_LIMIT), GIB);
+    let gigabyte_pages = cpu_supports_gigabyte_pages();
+    unsafe {
+        let p4 = boot_root_table();
+        let p3 = boot_table_frame();
+        for (index, phys) in (0..end).step_by(GIB).enumerate() {
+            (*p3).entries[index] = if gigabyte_pages {
+                phys as u64 | PRESENT | WRITABLE | HUGE_PAGE
+            } else {
+                let p2 = boot_table_frame();
+                for (slot, entry) in (*p2).entries.iter_mut().enumerate() {
+                    *entry = (phys + slot * (2 << 20)) as u64 | PRESENT | WRITABLE | HUGE_PAGE;
+                }
+                p2 as u64 | PRESENT | WRITABLE
+            };
+        }
+        (*p4).entries[p4_index(PHYSMAP_BASE)] = p3 as u64 | PRESENT | WRITABLE;
+        // Create the device slot now, because address spaces copy the top-level
+        // entries once, when they are created.
+        (*p4).entries[p4_index(MMIO_BASE)] = boot_table_frame() as u64 | PRESENT | WRITABLE;
+    }
+    crate::println!(
+        "Physical memory map: {} GiB at {:#x} using {} pages.",
+        end / GIB,
+        PHYSMAP_BASE,
+        if gigabyte_pages { "1 GiB" } else { "2 MiB" }
+    );
+}
+
+/// Allocates a zeroed page table that is reachable through the boot identity map.
+unsafe fn boot_table_frame() -> *mut PageTable {
+    let frame = frame_allocator::allocate_frame().expect("no memory for the physical map");
+    assert!(
+        frame.start < BOOT_IDENTITY_LIMIT,
+        "physical map table is above the boot identity map"
+    );
+    let table = frame.start as *mut PageTable;
+    unsafe { ptr::write_bytes(table as *mut u8, 0, FRAME_SIZE) };
+    table
+}
+
+/// Maps `len` bytes of device memory at `phys` and returns its virtual address.
+/// Mappings are permanent and visible in every address space.
+pub fn map_device(phys: usize, len: usize, kind: DeviceMemory) -> Result<usize, PagingError> {
+    let offset = phys % FRAME_SIZE;
+    let size = checked_align_up(offset + len, FRAME_SIZE).ok_or(PagingError::NotMapped)?;
+    // Leave an unmapped page between mappings to catch overruns.
+    let base = NEXT_MMIO.fetch_add(size + FRAME_SIZE, Ordering::Relaxed);
+    if base + size > MMIO_END {
+        return Err(PagingError::OutOfFrames);
+    }
+    let cache = match kind {
+        DeviceMemory::Uncached => WRITE_THROUGH | CACHE_DISABLE,
+        DeviceMemory::WriteCombining => WRITE_THROUGH,
+    };
+    let flags = PageFlags(PRESENT | WRITABLE | cache | nx_bit(false));
+    for page in (0..size).step_by(FRAME_SIZE) {
+        unsafe { map_page(base + page, phys - offset + page, flags)? };
+    }
+    Ok(base + offset)
+}
+
+/// Per-CPU paging features. Every CPU must agree on these before it uses the
+/// shared page tables.
+pub fn init_cpu() {
+    enable_nx_if_supported();
+    if core::arch::x86_64::__cpuid(1).edx & (1 << 16) != 0 {
+        write_msr(IA32_PAT, PAT_LAYOUT);
+    }
+}
+
+fn cpu_supports_gigabyte_pages() -> bool {
+    core::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0001
+        && core::arch::x86_64::__cpuid(0x8000_0001).edx & (1 << 26) != 0
+}
+
 pub fn init() {
-    let nx_enabled = enable_nx_if_supported();
+    init_cpu();
+    let nx_enabled = nx_enabled();
     crate::println!(
         "Active level-4 page table: {:#x}; NX {}.",
         boot_root_table() as usize,
@@ -122,7 +233,7 @@ fn cpu_supports_nx() -> bool {
     false
 }
 
-fn read_msr(msr: u32) -> u64 {
+pub fn read_msr(msr: u32) -> u64 {
     let low: u32;
     let high: u32;
     unsafe {
@@ -137,7 +248,7 @@ fn read_msr(msr: u32) -> u64 {
     ((high as u64) << 32) | low as u64
 }
 
-fn write_msr(msr: u32, value: u64) {
+pub fn write_msr(msr: u32, value: u64) {
     unsafe {
         core::arch::asm!(
             "wrmsr",
@@ -154,7 +265,20 @@ pub fn boot_root_table() -> *mut PageTable {
 }
 
 pub const fn phys_to_virt(phys: usize) -> usize {
-    phys + KERNEL_HIGH_BASE
+    phys + PHYSMAP_BASE
+}
+
+/// Physical address of kernel memory: the kernel image (which includes the
+/// heap), the physical map, or the low identity map. Not for user or device
+/// mappings.
+pub const fn virt_to_phys(virt: usize) -> usize {
+    if virt >= KERNEL_HIGH_BASE {
+        virt - KERNEL_HIGH_BASE
+    } else if virt >= PHYSMAP_BASE {
+        virt - PHYSMAP_BASE
+    } else {
+        virt
+    }
 }
 
 pub unsafe fn switch_cr3(p4_phys: usize) {
@@ -273,8 +397,10 @@ pub unsafe fn create_p4_table() -> Result<Frame, PagingError> {
         ptr::write_bytes(p4 as *mut u8, 0, FRAME_SIZE);
 
         let boot = boot_root_table();
-        // Share kernel mapping at index 511
-        (*p4).entries[511] = (*boot).entries[511];
+        // Share the kernel image, physical map, and device mappings.
+        for index in KERNEL_P4_START..ENTRY_COUNT {
+            (*p4).entries[index] = (*boot).entries[index];
+        }
 
         // Create private P3 table for index 0 to separate userspace
         let p3_frame = frame_allocator::allocate_frame().ok_or(PagingError::OutOfFrames)?;
@@ -368,7 +494,31 @@ fn self_test() {
         }
     }
     frame_allocator::free_frame(user_frame);
+    physmap_self_test();
     crate::println!("Paging map/unmap self-test passed.");
+}
+
+/// Checks that the highest usable frame can be reached and is not an alias of
+/// low memory.
+fn physmap_self_test() {
+    let Some(frame) = frame_allocator::allocate_highest_frame() else {
+        panic!("physical map self-test found no free frame");
+    };
+    let low = frame_allocator::allocate_frame().expect("physical map self-test frame");
+    unsafe {
+        let high_ptr = phys_to_virt(frame.start) as *mut u64;
+        let low_ptr = phys_to_virt(low.start) as *mut u64;
+        ptr::write_volatile(high_ptr, 0x1111_2222_3333_4444);
+        ptr::write_volatile(low_ptr, 0x5555_6666_7777_8888);
+        if ptr::read_volatile(high_ptr) != 0x1111_2222_3333_4444
+            || ptr::read_volatile(low_ptr) != 0x5555_6666_7777_8888
+        {
+            panic!("physical map self-test failed at {:#x}", frame.start);
+        }
+    }
+    crate::println!("Physical memory reachable up to {:#x}.", frame.start + FRAME_SIZE);
+    frame_allocator::free_frame(low);
+    frame_allocator::free_frame(frame);
 }
 
 unsafe fn split_p2_huge_page(entry: &mut u64, flags: PageFlags) -> Result<(), PagingError> {

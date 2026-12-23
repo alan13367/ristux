@@ -1,10 +1,14 @@
 use alloc::{format, string::String, vec, vec::Vec};
 
 use crate::{
-    drivers::virtio_blk,
     security::{FileMetadata, FileMode},
+    storage::block,
 };
 
+/// File types in directory entries.
+const SUPPORTED_INCOMPAT: u32 = 0x2;
+/// Superblock copies in only some groups, and files over 2 GiB.
+const SUPPORTED_RO_COMPAT: u32 = 0x1 | 0x2;
 const EXT2_MAGIC: u16 = 0xEF53;
 const EXT2_ROOT_INO: u32 = 2;
 const EXT2_N_BLOCKS: usize = 15;
@@ -175,6 +179,15 @@ impl Ext2Fs {
             return Err(Ext2Error::InvalidSuperblock);
         }
         let rev_level = le_u32(&superblock, 76);
+        // Writing to a filesystem with unknown features, such as ext4, would
+        // damage it.
+        if rev_level >= 1
+            && (le_u32(&superblock, 96) & !SUPPORTED_INCOMPAT != 0
+                || le_u32(&superblock, 100) & !SUPPORTED_RO_COMPAT != 0)
+        {
+            crate::println!("Ext2: the filesystem uses unsupported features; not mounted.");
+            return Err(Ext2Error::Unsupported);
+        }
         let inode_size = if rev_level >= 1 {
             le_u16(&superblock, 88).max(128) as usize
         } else {
@@ -1508,10 +1521,7 @@ fn read_block_sized(
         return Err(Ext2Error::IoError);
     }
     let sector = start_sector + block * (block_size / 512) as u64;
-    virtio_blk::read_sectors(sector, 1, &mut output[..512]).map_err(|_| Ext2Error::IoError)?;
-    virtio_blk::read_sectors(sector + 1, 1, &mut output[512..1024])
-        .map_err(|_| Ext2Error::IoError)?;
-    Ok(())
+    block::read_sectors(sector, 2, &mut output[..1024]).map_err(|_| Ext2Error::IoError)
 }
 
 fn write_block_sized(
@@ -1524,9 +1534,7 @@ fn write_block_sized(
         return Err(Ext2Error::IoError);
     }
     let sector = start_sector + block * (block_size / 512) as u64;
-    virtio_blk::write_sectors(sector, 1, &input[..512]).map_err(|_| Ext2Error::IoError)?;
-    virtio_blk::write_sectors(sector + 1, 1, &input[512..1024]).map_err(|_| Ext2Error::IoError)?;
-    Ok(())
+    block::write_sectors(sector, 2, &input[..1024]).map_err(|_| Ext2Error::IoError)
 }
 
 fn le_u16(buf: &[u8], offset: usize) -> u16 {

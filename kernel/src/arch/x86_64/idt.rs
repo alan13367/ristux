@@ -94,6 +94,11 @@ timer_interrupt_stub:
     push 0
     cpu_exception_stub timer_interrupt_dispatch
 
+/* A spurious interrupt must not be acknowledged. */
+.global spurious_interrupt_stub
+spurious_interrupt_stub:
+    iretq
+
 .global divide_error_stub
 divide_error_stub:
     push 0
@@ -145,6 +150,7 @@ reschedule_interrupt_stub:
 unsafe extern "C" {
     fn syscall_interrupt_stub();
     fn timer_interrupt_stub();
+    fn spurious_interrupt_stub();
     fn divide_error_stub();
     fn invalid_opcode_stub();
     fn general_protection_fault_stub();
@@ -332,6 +338,15 @@ pub fn init() {
             super::interrupts::KEYBOARD_VECTOR as usize,
             keyboard_interrupt_stub as *const () as u64,
         );
+        // PIC lines 7 and 15, and the local APIC, can report interrupts that
+        // went away before they were handled.
+        for vector in [
+            super::interrupts::PIC_1_OFFSET + 7,
+            super::interrupts::PIC_1_OFFSET + 15,
+            super::apic::SPURIOUS_VECTOR,
+        ] {
+            (*idt).set_handler(vector as usize, spurious_interrupt_stub as *const () as u64);
+        }
         (*idt).set_handler(0xf0, tlb_shootdown_interrupt_stub as *const () as u64);
         (*idt).set_handler(
             crate::sched::reschedule_ipi_vector() as usize,
@@ -525,14 +540,14 @@ pub extern "C" fn tlb_shootdown_interrupt_dispatch(_frame: &mut CpuExceptionInte
         asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
         asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
         crate::smp::acknowledge_tlb_shootdown();
-        crate::smp::signal_eoi();
+        super::apic::end_of_interrupt();
     }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn reschedule_interrupt_dispatch(_frame: &mut CpuExceptionInterruptFrame) {
     crate::sched::handle_reschedule_ipi();
-    crate::smp::signal_eoi();
+    super::apic::end_of_interrupt();
 }
 
 const IA32_STAR: u32 = 0xc000_0081;

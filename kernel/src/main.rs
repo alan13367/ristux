@@ -8,13 +8,13 @@ use core::arch::global_asm;
 global_asm!(include_str!("../boot/multiboot2_header.asm"));
 global_asm!(include_str!("../boot/boot.asm"));
 
+mod acpi;
 mod arch;
 mod boot_config;
 mod config;
 mod drivers;
 mod dynamic_linker;
 mod entropy;
-mod error;
 mod fs;
 mod initrd;
 mod ipc;
@@ -39,8 +39,21 @@ mod time;
 mod tty;
 mod userspace;
 
+unsafe extern "C" {
+    static mut boot_stack_bottom: u64;
+}
+
+/// Marks the end of the boot stack. The boot page tables lie below it, so an
+/// overflow would otherwise corrupt memory mappings unnoticed.
+const BOOT_STACK_CANARY: u64 = 0x5afe_57ac_b007_c0de;
+
+fn boot_stack_intact() -> bool {
+    unsafe { core::ptr::read_volatile(&raw const boot_stack_bottom) == BOOT_STACK_CANARY }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) -> ! {
+    unsafe { core::ptr::write_volatile(&raw mut boot_stack_bottom, BOOT_STACK_CANARY) };
     log::init();
 
     println!("{}", config::KERNEL_HELLO);
@@ -60,9 +73,11 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
             .unwrap_or_else(|message| panic!("{}", message))
     };
     boot_info.print_summary();
+    memory::init(&boot_info);
+    let boot_info = boot_info.through_physical_map();
     boot_config::init(boot_info.command_line());
     tty::configure_keyboard_layout(boot_info.command_line());
-    memory::init(&boot_info);
+    acpi::init(boot_info.acpi_rsdp());
     time::init();
     entropy::init();
     drivers::framebuffer::init(boot_info.framebuffer());
@@ -78,7 +93,7 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     signal::init();
     tty::init();
     net::init();
-    storage::init();
+    storage::init(&boot_info);
     shell::init();
     task::init();
 
@@ -88,8 +103,9 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
         arch::x86_64::interrupts::timer_ticks()
     );
 
-    smp::init(boot_info.acpi_rsdp());
+    smp::init();
     testing::run_kernel_self_tests();
+    assert!(boot_stack_intact(), "the boot stack overflowed");
 
     // Phase A: hand control to ring 3. /bin/init is responsible for spawning
     // /bin/sh and reaping zombies forever; once we enter user mode the kernel
