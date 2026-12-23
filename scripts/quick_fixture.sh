@@ -21,7 +21,7 @@ EXPECT_TIMEOUT="${RISTUX_QUICK_EXPECT_TIMEOUT:-900}"
 REBUILD="${RISTUX_QUICK_REBUILD:-1}"
 
 if [[ -z "$QEMU_FLAGS" ]]; then
-  QEMU_FLAGS="-m 2048M -smp 4"
+  QEMU_FLAGS="-m 2048M -smp 4 -cpu qemu64,+smep,+smap,+umip"
 fi
 
 COMMANDS=()

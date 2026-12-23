@@ -17,7 +17,7 @@ SLEEP_SCALE="${RISTUX_SMOKE_SLEEP_SCALE:-1}"
 SSHD_PORT="${RISTUX_SMOKE_SSHD_PORT:-22422}"
 SSHD_PID=""
 if [[ -z "$QEMU_FLAGS" ]]; then
-  QEMU_FLAGS="-m 2048M -smp 4"
+  QEMU_FLAGS="-m 2048M -smp 4 -cpu qemu64,+smep,+smap,+umip"
 fi
 
 cleanup_smoke_sshd() {

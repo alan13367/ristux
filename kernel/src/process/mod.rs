@@ -2,7 +2,7 @@ mod files;
 
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::{
-    cmp, ptr, slice,
+    cmp, ptr,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -10,7 +10,7 @@ use crate::{
     arch::x86_64::fpu,
     fs::{self, At, File, Terminal, VfsError},
     memory::{
-        address_space::{AddressSpace, USER_MMAP_START, UserAccess, UserProtection},
+        address_space::{AddressSpace, USER_MMAP_START, UserAccess, UserProtection, is_user_range},
         frame_allocator::{self, FRAME_SIZE},
         paging,
     },
@@ -28,7 +28,7 @@ static IO_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static CURRENT_PID: SpinLock<Option<Pid>> = SpinLock::new(None);
 
 pub type Pid = u64;
-type AddressSpaceHandle = Arc<SpinLock<AddressSpace>>;
+pub type AddressSpaceHandle = Arc<SpinLock<AddressSpace>>;
 
 pub const INIT_PID: Pid = 1;
 pub const MAX_FDS: usize = 256;
@@ -656,34 +656,6 @@ impl Process {
             .allows_user(addr, len, UserAccess::Read)
     }
 
-    fn allows_user_execute(&self, addr: usize, len: usize) -> bool {
-        self.address_space
-            .lock()
-            .allows_user(addr, len, UserAccess::Execute)
-    }
-
-    fn prepare_user_read(&mut self, addr: usize, len: usize) -> bool {
-        let mut address_space = self.address_space.lock();
-        if address_space
-            .materialize_lazy_range(addr, len, UserAccess::Read)
-            .is_err()
-        {
-            return false;
-        }
-        address_space.allows_user(addr, len, UserAccess::Read)
-    }
-
-    fn prepare_user_write(&mut self, addr: usize, len: usize) -> bool {
-        let mut address_space = self.address_space.lock();
-        if address_space
-            .materialize_lazy_range(addr, len, UserAccess::Write)
-            .is_err()
-        {
-            return false;
-        }
-        address_space.ensure_user_writable(addr, len).is_ok()
-    }
-
     fn prepare_exec(
         &self,
         data: &[u8],
@@ -700,7 +672,6 @@ impl Process {
         }
 
         let mut new_space = AddressSpace::new_kernel_clone().map_err(|_| ExecError::OutOfMemory)?;
-        new_space.activate();
         let mut segments = 0;
         let mut load_error = None;
         let map_result = elf::for_each_load_segment(data, |segment| {
@@ -713,32 +684,26 @@ impl Process {
             }
         });
         if let Err(err) = map_result {
-            self.address_space.lock().activate();
             new_space.destroy();
             return Err(ExecError::from(err));
         }
         if let Some(err) = load_error {
-            self.address_space.lock().activate();
             new_space.destroy();
             return Err(err);
         }
         if segments != checked_segments || segments == 0 {
-            self.address_space.lock().activate();
             new_space.destroy();
             return Err(ExecError::OutOfMemory);
         }
         if let Err(err) = map_syscall_trampoline(&mut new_space) {
-            self.address_space.lock().activate();
             new_space.destroy();
             return Err(err);
         }
         let Ok(entry) = usize::try_from(checked_entry) else {
-            self.address_space.lock().activate();
             new_space.destroy();
             return Err(ExecError::InvalidImage);
         };
         if !new_space.allows_user(entry, 1, UserAccess::Execute) {
-            self.address_space.lock().activate();
             new_space.destroy();
             return Err(ExecError::InvalidImage);
         }
@@ -746,13 +711,11 @@ impl Process {
         let stack = match Self::setup_stack_in_space(&mut new_space, args, env) {
             Ok(stack) => stack,
             Err(err) => {
-                self.address_space.lock().activate();
                 new_space.destroy();
                 return Err(err);
             }
         };
 
-        self.address_space.lock().activate();
         Ok(PreparedExec {
             address_space: new_space,
             entry: checked_entry,
@@ -849,11 +812,13 @@ impl Process {
     ) -> Result<usize, ExecError> {
         let bytes = (pointers.len() + 1) * size_of::<usize>();
         *sp = sp.checked_sub(bytes).ok_or(ExecError::OutOfMemory)?;
-        Self::ensure_stack_mapping(address_space, *sp, bytes)?;
-        // SAFETY: this part of the stack was just mapped, and is aligned.
-        let list = unsafe { slice::from_raw_parts_mut(*sp as *mut usize, pointers.len() + 1) };
-        list[..pointers.len()].copy_from_slice(pointers);
-        list[pointers.len()] = 0;
+        let mut list = Vec::new();
+        list.try_reserve_exact(bytes)
+            .map_err(|_| ExecError::OutOfMemory)?;
+        for pointer in pointers.iter().chain(&[0]) {
+            list.extend_from_slice(&pointer.to_le_bytes());
+        }
+        Self::write_stack(address_space, *sp, &list)?;
         Ok(*sp)
     }
 
@@ -866,12 +831,21 @@ impl Process {
         *sp = sp
             .checked_sub(bytes.len().checked_add(1).ok_or(ExecError::OutOfMemory)?)
             .ok_or(ExecError::OutOfMemory)?;
+        // The byte after it is already zero, because the stack is new.
         Self::ensure_stack_mapping(address_space, *sp, bytes.len() + 1)?;
-        unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), *sp as *mut u8, bytes.len());
-            *(*sp as *mut u8).add(bytes.len()) = 0;
-        }
+        Self::write_stack(address_space, *sp, bytes)?;
         Ok(*sp)
+    }
+
+    fn write_stack(
+        address_space: &mut AddressSpace,
+        addr: usize,
+        bytes: &[u8],
+    ) -> Result<(), ExecError> {
+        Self::ensure_stack_mapping(address_space, addr, bytes.len())?;
+        address_space
+            .write(addr, bytes)
+            .map_err(|_| ExecError::OutOfMemory)
     }
 
     fn ensure_stack_mapping(
@@ -901,7 +875,7 @@ impl Process {
     }
 
     fn flush_shared_mappings_range(&self, addr: usize, len: usize) -> Result<(), VfsError> {
-        if len == 0 || current_pid() != Some(self.pid) {
+        if len == 0 {
             return Ok(());
         }
         let range_end = addr.checked_add(len).ok_or(VfsError::Invalid)?;
@@ -931,15 +905,28 @@ impl Process {
         if !self.allows_user_read(start, end - start) {
             return Err(VfsError::Invalid);
         }
-        let mut offset = (mapping.file_offset + (start - mapping.addr)) as u64;
-        let mut bytes = unsafe { slice::from_raw_parts(start as *const u8, end - start) };
-        while !bytes.is_empty() {
-            let count = mapping.file.write_at(offset, bytes)?;
-            if count == 0 {
-                return Err(VfsError::Io);
+        const CHUNK: usize = 64 * 1024;
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(CHUNK)
+            .map_err(|_| VfsError::OutOfMemory)?;
+        let mut position = start;
+        while position < end {
+            buffer.resize((end - position).min(CHUNK), 0);
+            let mut address_space = self.address_space.lock();
+            let read = address_space.read(position, &mut buffer);
+            drop(address_space);
+            read.map_err(|_| VfsError::Invalid)?;
+            let mut rest = &buffer[..];
+            while !rest.is_empty() {
+                let offset = mapping.file_offset + (position - mapping.addr);
+                let count = mapping.file.write_at(offset as u64, rest)?;
+                if count == 0 {
+                    return Err(VfsError::Io);
+                }
+                rest = &rest[count..];
+                position += count;
             }
-            offset += count as u64;
-            bytes = &bytes[count..];
         }
         Ok(())
     }
@@ -1184,20 +1171,10 @@ impl ProcessTable {
         child.user_fs_base = tls;
         child.clear_child_tid = clear_child_tid;
         if clear_child_tid != 0 {
-            let mut address_space = child.address_space.lock();
-            if !address_space.allows_user(
-                clear_child_tid,
-                core::mem::size_of::<u32>(),
-                UserAccess::Write,
-            ) || address_space
-                .ensure_user_writable(clear_child_tid, core::mem::size_of::<u32>())
-                .is_err()
-            {
-                drop(address_space);
+            let tid = (pid as u32).to_le_bytes();
+            let written = child.address_space.lock().write(clear_child_tid, &tid);
+            if written.is_err() {
                 return Err((ForkError::InvalidProcessState, child));
-            }
-            unsafe {
-                *(clear_child_tid as *mut u32) = pid as u32;
             }
         }
         child.state = ProcessState::Ready;
@@ -1295,12 +1272,6 @@ impl ProcessTable {
         let parent_pid = self.get(pid).and_then(|p| p.parent);
         let group_leader = self.thread_group_leader(pid);
         let address_space = self.get(pid).map(|p| Arc::clone(&p.address_space));
-        let current_address_space = if was_current {
-            None
-        } else {
-            current_pid()
-                .and_then(|current| self.get(current).map(|p| Arc::clone(&p.address_space)))
-        };
         let waiters = {
             let process = match self.get_mut(pid) {
                 Some(p) => p,
@@ -1308,46 +1279,15 @@ impl ProcessTable {
             };
             process.state = ProcessState::Zombie(reason);
             process.exit_status = Some(reason.legacy_status());
-            if was_current {
-                process.address_space.lock().activate();
-            }
             if process.clear_child_tid != 0 {
                 let clear_tid = process.clear_child_tid;
-                let private_key = {
-                    let mut address_space = process.address_space.lock();
-                    if !address_space.allows_user(
-                        clear_tid,
-                        core::mem::size_of::<u32>(),
-                        UserAccess::Write,
-                    ) || address_space
-                        .ensure_user_writable(clear_tid, core::mem::size_of::<u32>())
-                        .is_err()
-                    {
-                        None
-                    } else {
-                        if !was_current {
-                            address_space.activate();
-                        }
-                        let private_key =
-                            clear_child_tid_wait_key(clear_tid, address_space.p4_phys());
-                        Some(private_key)
-                    }
-                };
-                if let Some(private_key) = private_key {
-                    unsafe {
-                        *(clear_tid as *mut u32) = 0;
-                    }
-                    if !was_current {
-                        if let Some(current_address_space) = &current_address_space {
-                            current_address_space.lock().activate();
-                        }
-                    }
+                let mut address_space = process.address_space.lock();
+                if address_space.write(clear_tid, &[0; 4]).is_ok() {
+                    let private_key = clear_child_tid_wait_key(clear_tid, address_space.p4_phys());
                     wake.push_timed_wait_key(private_key, usize::MAX);
-                    let shared_key = clear_child_tid_wait_key(clear_tid, 0);
-                    if shared_key != private_key {
-                        wake.push_timed_wait_key(shared_key, usize::MAX);
-                    }
+                    wake.push_timed_wait_key(clear_child_tid_wait_key(clear_tid, 0), usize::MAX);
                 }
+                drop(address_space);
                 process.clear_child_tid = 0;
             }
             let last_address_space_owner = Arc::strong_count(&process.address_space) == 1;
@@ -2562,42 +2502,9 @@ pub fn with_current_read<T>(f: impl FnOnce(&Process) -> T) -> Option<T> {
     })
 }
 
-pub fn read_user(addr: usize, len: usize) -> Option<&'static [u8]> {
-    if len == 0 {
-        return Some(&[]);
-    }
-    with_current(|p| {
-        if !p.prepare_user_read(addr, len) {
-            return None;
-        }
-        Some(unsafe { slice::from_raw_parts(addr as *const u8, len) })
-    })?
-}
-
-pub fn is_user_executable(addr: usize, len: usize) -> bool {
-    if len == 0 {
-        return true;
-    }
-    with_current_read(|p| p.allows_user_execute(addr, len)).unwrap_or(false)
-}
-
-pub fn is_user_readable(addr: usize, len: usize) -> bool {
-    if len == 0 {
-        return true;
-    }
-    with_current_read(|p| p.allows_user_read(addr, len)).unwrap_or(false)
-}
-
-pub fn write_user_buffer(addr: usize, len: usize) -> Option<&'static mut [u8]> {
-    if len == 0 {
-        return Some(&mut []);
-    }
-    with_current(|p| {
-        if !p.prepare_user_write(addr, len) {
-            return None;
-        }
-        Some(unsafe { slice::from_raw_parts_mut(addr as *mut u8, len) })
-    })?
+/// Memory of the program that called the kernel.
+pub fn current_address_space() -> Option<AddressSpaceHandle> {
+    with_current_read(|process| Arc::clone(&process.address_space))
 }
 
 pub fn install_socket_handle(handle: usize) -> Result<(), SocketInstallError> {
@@ -2649,53 +2556,19 @@ pub fn take_timed_wait_wake(key: u64) -> bool {
     with_current(|p| p.take_timed_wait_wake(key)).unwrap_or(false)
 }
 
+/// Provides the page at which the current program, or the kernel for it, faulted.
+/// Returns false if the program may not use it in this way.
 pub fn handle_page_fault(fault_addr: usize, error_code: u64) -> bool {
-    let user_fault = error_code & 0x4 != 0;
-    let present = error_code & 0x1 != 0;
-    let write_fault = error_code & 0x2 != 0;
-
-    // Handle Copy-on-Write faults first, but only when the mapping is still
-    // logically writable. Read-only and PROT_NONE mappings must fault.
-    if present && write_fault && fault_addr < 0x8000_0000 {
-        let cow_handled = with_current(|process| {
-            process
-                .address_space
-                .lock()
-                .ensure_user_writable(fault_addr, 1)
-                .is_ok()
-        })
-        .unwrap_or(false);
-
-        if cow_handled {
-            return true;
-        }
-    }
-
-    if !user_fault {
-        return false;
-    }
-
-    with_current(|process| {
-        if present {
-            return false;
-        }
-        let mut address_space = process.address_space.lock();
-        if address_space.can_grow_stack(fault_addr) {
-            address_space.grow_stack(fault_addr).is_ok()
-        } else {
-            let access = if write_fault {
-                UserAccess::Write
-            } else if error_code & 0x10 != 0 {
-                UserAccess::Execute
-            } else {
-                UserAccess::Read
-            };
-            address_space
-                .materialize_lazy_range(fault_addr, 1, access)
-                .is_ok()
-        }
-    })
-    .unwrap_or(false)
+    let access = if error_code & 0x2 != 0 {
+        UserAccess::Write
+    } else if error_code & 0x10 != 0 {
+        UserAccess::Execute
+    } else {
+        UserAccess::Read
+    };
+    is_user_range(fault_addr, 1)
+        && current_address_space()
+            .is_some_and(|space| space.lock().prepare(fault_addr, 1, access).is_ok())
 }
 
 /// Wakes every process that waits for I/O.
@@ -2911,7 +2784,6 @@ fn map_elf_segment(
     const PF_X: u32 = 0x1;
     const PF_W: u32 = 0x2;
 
-    address_space.activate();
     let segment_start = segment.vaddr;
     let segment_end = segment_start
         .checked_add(segment.mem_size)

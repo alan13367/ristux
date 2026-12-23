@@ -182,6 +182,7 @@ pub fn init_cpu() {
     if core::arch::x86_64::__cpuid(1).edx & (1 << 16) != 0 {
         write_msr(IA32_PAT, PAT_LAYOUT);
     }
+    super::uaccess::init_cpu();
 }
 
 fn cpu_supports_gigabyte_pages() -> bool {
@@ -516,7 +517,10 @@ fn physmap_self_test() {
             panic!("physical map self-test failed at {:#x}", frame.start);
         }
     }
-    crate::println!("Physical memory reachable up to {:#x}.", frame.start + FRAME_SIZE);
+    crate::println!(
+        "Physical memory reachable up to {:#x}.",
+        frame.start + FRAME_SIZE
+    );
     frame_allocator::free_frame(low);
     frame_allocator::free_frame(frame);
 }

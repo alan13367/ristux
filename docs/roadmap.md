@@ -47,7 +47,7 @@ Ristux has not been tried on physical hardware.
 | Network changes | The address is requested once, at boot. A cable plugged in later is not noticed, and leases are not renewed. |
 | CPU use | User programs run on one CPU only. There is one kernel stack per CPU, so a system call cannot sleep in the middle: it is started again from the beginning. The kernel is not preemptible, and the run queue is a plain list without priorities. |
 | UNIX interfaces | No timers (`alarm`, `setitimer`, `timerfd`), local sockets, named pipes, record locks, `epoll`, `sigaltstack`, `sigsuspend`, priorities, or `chroot`. |
-| Security | SMEP, SMAP, and address randomization are not used. Group passwords (`/etc/gshadow`), ACLs, and capabilities do not exist: a process is root or it is not. |
+| Security | Addresses are not randomized. Group passwords (`/etc/gshadow`), ACLs, and capabilities do not exist: a process is root or it is not. |
 | Kernel image | The 512 MiB kernel heap is part of the image and must fit in one free range of low memory. |
 
 ## Is the N150 realistic?
@@ -84,7 +84,7 @@ Read from Linux on the SOYO M4 Mini in December 2026:
 | USB | Intel xHCI `8086:54ed` and `8086:464e` | The xHCI driver handles both controllers. The built-in audio chip also has an input interface, which it ignores |
 | Keyboard port | The firmware reports a PS/2 controller | May not exist in reality; USB is the expected way to type |
 | Timers | 806.4 MHz invariant TSC with deadline mode; Linux disables the HPET as unreliable | The kernel uses the TSC and local APIC, not the HPET |
-| CPU security | SMEP, SMAP, and UMIP available | Can be enabled in Phase 4 |
+| CPU security | SMEP, SMAP, and UMIP available | Used |
 
 This machine currently runs Linux and other services. Ristux is not to be
 installed on it, or booted from it, until its owner says so.
@@ -132,6 +132,10 @@ window.
 
 The goal is what Linux offers: fair, quick to react, and using every core.
 
+Done first, because programs on several CPUs need it: the kernel copies data from
+and to programs in one place, where a thread that unmaps the memory meanwhile gives
+an error instead of a crash. SMEP, SMAP, and UMIP make the CPU stop any other access.
+
 1. **A kernel stack per thread and a real context switch.** A system call can then
    sleep where it is and continue there. This replaces starting it again.
 2. **Wait queues and sleeping locks.** A thread that waits for a pipe, a disk, a
@@ -178,7 +182,7 @@ powers off cleanly.
 
 ### Phase 4: Solid under load
 
-1. Use SMEP, SMAP, and address randomization.
+1. Randomize addresses.
 2. Recover from crashes: a filesystem check first, then journaling.
 
 **Done when:** parallel builds and network transfers run for 24 hours on the

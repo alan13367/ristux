@@ -85,6 +85,14 @@ pub enum UserAccess {
     Execute,
 }
 
+/// Whether all of a range is in the part of the address space that programs use.
+pub fn is_user_range(addr: usize, len: usize) -> bool {
+    addr >= USER_MAPPING_START
+        && addr
+            .checked_add(len)
+            .is_some_and(|end| end <= USER_MAPPING_END)
+}
+
 fn validate_user_mapping_page(virt: usize) -> Result<(), PagingError> {
     if virt % FRAME_SIZE != 0 {
         return Err(PagingError::NotMapped);
@@ -677,6 +685,75 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Makes memory usable in one way: adds pages that were not used yet, and gives
+    /// this program its own copy of a shared page before it is written.
+    pub fn prepare(
+        &mut self,
+        addr: usize,
+        len: usize,
+        access: UserAccess,
+    ) -> Result<(), PagingError> {
+        let end = addr.checked_add(len).ok_or(PagingError::NotMapped)?;
+        for page in (paging::align_down(addr, FRAME_SIZE)..end).step_by(FRAME_SIZE) {
+            let is_present = unsafe { paging::get_pte_mut(self.p4, page) }
+                .is_some_and(|pte| *pte & paging::PRESENT_FLAG != 0);
+            if is_present {
+                continue;
+            }
+            if self.can_grow_stack(page) {
+                self.grow_stack(page)?;
+            } else {
+                self.materialize_lazy_range(page, FRAME_SIZE, access)?;
+            }
+        }
+        if access == UserAccess::Write {
+            self.ensure_user_writable(addr, len)
+        } else if self.allows_user(addr, len, access) {
+            Ok(())
+        } else {
+            Err(PagingError::NotMapped)
+        }
+    }
+
+    /// Writes to this address space, also when another one is active.
+    pub fn write(&mut self, addr: usize, bytes: &[u8]) -> Result<(), PagingError> {
+        self.prepare(addr, bytes.len(), UserAccess::Write)?;
+        let mut done = 0;
+        while done < bytes.len() {
+            let (target, len) = self.kernel_address(addr + done)?;
+            let len = len.min(bytes.len() - done);
+            // SAFETY: the frame belongs to this address space, and `len` ends in it.
+            unsafe { ptr::copy_nonoverlapping(bytes[done..].as_ptr(), target, len) };
+            done += len;
+        }
+        Ok(())
+    }
+
+    /// Reads from this address space, also when another one is active.
+    pub fn read(&mut self, addr: usize, output: &mut [u8]) -> Result<(), PagingError> {
+        self.prepare(addr, output.len(), UserAccess::Read)?;
+        let mut done = 0;
+        while done < output.len() {
+            let (source, len) = self.kernel_address(addr + done)?;
+            let len = len.min(output.len() - done);
+            // SAFETY: as in `write`.
+            unsafe { ptr::copy_nonoverlapping(source, output[done..].as_mut_ptr(), len) };
+            done += len;
+        }
+        Ok(())
+    }
+
+    /// Where the kernel finds an address of this program, and how many bytes follow
+    /// in the same page.
+    fn kernel_address(&self, addr: usize) -> Result<(*mut u8, usize), PagingError> {
+        let offset = addr % FRAME_SIZE;
+        let index = self
+            .find_page(addr - offset)
+            .ok_or(PagingError::NotMapped)?;
+        let base = paging::phys_to_virt(self.pages[index].frame.start);
+        Ok(((base + offset) as *mut u8, FRAME_SIZE - offset))
+    }
+
     pub fn can_grow_stack(&self, fault_addr: usize) -> bool {
         let page = paging::align_down(fault_addr, FRAME_SIZE);
         let Some(page_end) = page.checked_add(FRAME_SIZE) else {
@@ -888,17 +965,19 @@ impl AddressSpace {
         let new_frame = frame_allocator::allocate_frame().ok_or(PagingError::OutOfFrames)?;
         unsafe {
             ptr::copy_nonoverlapping(
-                page as *const u8,
+                paging::phys_to_virt(old_frame_phys) as *const u8,
                 paging::phys_to_virt(new_frame.start) as *mut u8,
                 FRAME_SIZE,
             );
         }
-        super::refcount::decrement(old_frame_phys);
         *pte = new_frame.start as u64 | flags;
         unsafe {
             paging::flush(page);
         }
         crate::smp::send_tlb_shootdown();
+        // Only now can no thread read the old page any more, which its other user may
+        // write from here on.
+        super::refcount::decrement(old_frame_phys);
 
         self.pages[index].frame = new_frame;
         Ok(())
@@ -1055,21 +1134,13 @@ pub fn self_test() {
         .map_zero_page(VIRT)
         .expect("address space B map failed");
 
-    space_a.activate();
-    unsafe {
-        ptr::write_volatile(VIRT as *mut u64, 0xaaa1);
-    }
-
-    space_b.activate();
-    unsafe {
-        ptr::write_volatile(VIRT as *mut u64, 0xbbb2);
-    }
-
-    space_a.activate();
-    let value_a = unsafe { ptr::read_volatile(VIRT as *mut u64) };
-    if value_a != 0xaaa1 {
-        panic!("address space isolation failed: A read {:#x}", value_a);
-    }
+    space_a
+        .write(VIRT, &0xaaa1_u64.to_le_bytes())
+        .expect("address space A write failed");
+    space_b
+        .write(VIRT, &0xbbb2_u64.to_le_bytes())
+        .expect("address space B write failed");
+    assert_user_value(&mut space_a, VIRT, 0xaaa1);
     assert_user_page_nx(&space_a, VIRT, true, "writable page");
     space_a
         .protect_user_range(VIRT, FRAME_SIZE, UserProtection::ReadOnly)
@@ -1091,19 +1162,25 @@ pub fn self_test() {
     assert_mprotect_allows_no_access_mappings(&mut space_a);
     assert_page_list_stays_sorted(&mut space_a);
 
-    space_b.activate();
-    let value_b = unsafe { ptr::read_volatile(VIRT as *mut u64) };
-    if value_b != 0xbbb2 {
-        panic!("address space isolation failed: B read {:#x}", value_b);
-    }
-
-    unsafe {
-        paging::switch_cr3(paging::boot_root_table() as usize);
-    }
+    assert_user_value(&mut space_b, VIRT, 0xbbb2);
 
     space_a.destroy();
     space_b.destroy();
     crate::println!("Address space isolation self-test passed.");
+}
+
+fn assert_user_value(space: &mut AddressSpace, addr: usize, expected: u64) {
+    let mut bytes = [0; 8];
+    space
+        .read(addr, &mut bytes)
+        .expect("address space read failed");
+    let value = u64::from_le_bytes(bytes);
+    if value != expected {
+        panic!(
+            "address space isolation failed: {:#x} instead of {:#x}",
+            value, expected
+        );
+    }
 }
 
 fn assert_user_page_nx(space: &AddressSpace, page: usize, expected: bool, label: &str) {

@@ -9,7 +9,7 @@ GRUB_MKIMAGE ?= $(shell command -v grub-mkimage 2>/dev/null || command -v i686-e
 GRUB_BIOS_DIR ?= $(shell for d in /usr/lib/grub/i386-pc /usr/local/lib/grub/i386-pc /opt/homebrew/lib/grub/i386-pc $$(find /opt/homebrew/Cellar -path '*/lib/*/grub/i386-pc' -type d 2>/dev/null | sort -r); do if test -f "$$d/boot.img"; then printf '%s' "$$d"; break; fi; done)
 QEMU_IMG ?= qemu-img
 QEMU ?= qemu-system-x86_64
-QEMU_FLAGS ?= -m 2048M -smp 4
+QEMU_FLAGS ?= -m 2048M -smp 4 -cpu qemu64,+smep,+smap,+umip
 QEMU_DISPLAY ?= $(shell if $(QEMU) -display help 2>/dev/null | grep -qx cocoa; then printf '%s' '-display cocoa,zoom-to-fit=on'; fi)
 QEMU_KEYMAP ?= es
 QEMU_WINDOW_BOUNDS ?= 80,80,1360,820

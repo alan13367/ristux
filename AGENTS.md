@@ -58,6 +58,7 @@ known problems are in `docs/roadmap.md`.
 ## Gotchas
 
 - All paths go through `Vfs::walk`, which also checks the permissions on the way. Open files are `fs::File` values tied to an inode; never keep a path to refer to a file. Run `scripts/quick_fixture.sh permissions` and `scripts/quick_fixture.sh files` after changing any of this.
+- The kernel reads and writes the memory of programs only through `memory::uaccess`, and never while it holds a lock.
 - The file system lock may be taken before the process table lock, never after it. Do not use a path or drop a `File` while holding either.
 - A file needs an execute bit to run, also for root. Images give it to everything below a `bin` or `sbin` directory.
 - Do not add std-dependent crates to the kernel; it is `#![no_std]`.
@@ -67,5 +68,5 @@ known problems are in `docs/roadmap.md`.
 - A disk image passed as the boot module `rootdisk` is always used instead of the computer's disks. Keep it that way: a live system must not write to them. The installer writes nothing until the user types the name of the disk; keep that too.
 - The `cc_*` userland probes print fixed output (except a small file check in `cc_ext2`). Do not treat them as evidence that a feature works.
 - Keep `docs/roadmap.md`, `docs/toolchain.md`, and `docs/abi.md` in step with the code. Add a syscall to the table in `docs/abi.md` when you implement it.
-- QEMU defaults: `-m 2048M -smp 4 -no-reboot` to leave room for the shipped Rust toolchain artifacts. `make run` also passes `-no-shutdown`.
+- QEMU defaults: `-m 2048M -smp 4 -no-reboot` to leave room for the shipped Rust toolchain artifacts, and a CPU with SMEP, SMAP, and UMIP, because any direct use of program memory then faults. `make run` also passes `-no-shutdown`.
 - `scripts/debug_qemu.sh` pauses QEMU (`-s -S`) until GDB connects.

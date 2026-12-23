@@ -4,6 +4,7 @@ use core::{
 };
 
 use super::gdt;
+use crate::memory::uaccess;
 
 const IDT_ENTRIES: usize = 256;
 const INTERRUPT_GATE: u16 = 0x8e00;
@@ -417,7 +418,16 @@ pub extern "C" fn page_fault_dispatch(frame: &mut CpuExceptionInterruptFrame) {
         asm!("mov {}, cr2", out(reg) fault_addr, options(nomem, nostack, preserves_flags));
     }
 
-    if crate::process::handle_page_fault(fault_addr as usize, frame.error_code) {
+    // The kernel touches memory of programs only in one place.
+    let is_copy = uaccess::is_copy(frame.rip);
+    uaccess::forbid();
+    if (frame.is_user() || is_copy)
+        && crate::process::handle_page_fault(fault_addr as usize, frame.error_code)
+    {
+        return;
+    }
+    if is_copy {
+        frame.rip = uaccess::after_fault();
         return;
     }
 

@@ -3,6 +3,7 @@ pub mod frame_allocator;
 pub mod heap;
 pub mod paging;
 pub mod refcount;
+pub mod uaccess;
 
 use crate::multiboot::BootInfo;
 

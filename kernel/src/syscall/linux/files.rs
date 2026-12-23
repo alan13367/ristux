@@ -10,6 +10,8 @@ use crate::security::Access;
 
 /// Largest amount that one call moves, as on Linux.
 const MAX_TRANSFER: usize = 0x7fff_f000;
+/// Data is copied in parts of this size between programs and files.
+const CHUNK: usize = 256 * 1024;
 /// Largest amount that one call copies between files.
 const MAX_COPY: usize = 1024 * 1024;
 const COPY_BUFFER: usize = 64 * 1024;
@@ -133,7 +135,7 @@ pub(super) fn read(
         return Ok(0);
     }
     let len = len.min(MAX_TRANSFER);
-    process::write_user_buffer(buf, len).ok_or(EFAULT)?;
+    uaccess::check_write(buf, len)?;
     if fd >= SOCKET_FD_BASE {
         return linux_recvfrom(frame, fd, buf, len, 0, 0, 0);
     }
@@ -142,11 +144,20 @@ pub(super) fn read(
     if file.is_console() {
         return read_console(frame, nonblocking, buf, len);
     }
+    let mut buffer = uaccess::zeroed(len.min(CHUNK))?;
+    let mut total = 0;
     loop {
-        // The memory can change while the process waits.
-        let buffer = process::write_user_buffer(buf, len).ok_or(EFAULT)?;
-        match file.read(buffer) {
-            Ok(count) => return Ok(count as u64),
+        let wanted = (len - total).min(CHUNK);
+        match file.read(&mut buffer[..wanted]) {
+            Ok(count) => {
+                uaccess::write_bytes(buf + total, &buffer[..count])?;
+                total += count;
+                // Pipes and terminals may have less than was asked for.
+                if count < wanted || total == len || !file.is_seekable() {
+                    return Ok(total as u64);
+                }
+            }
+            Err(_) if total > 0 => return Ok(total as u64),
             Err(VfsError::WouldBlock) if !nonblocking => {
                 block_for_file(frame, &file, false)?;
             }
@@ -164,8 +175,7 @@ fn read_console(
     loop {
         let deadline = match tty::try_read_for_current(len) {
             tty::ReadOutcome::Ready(data) => {
-                let out = process::write_user_buffer(buf, len).ok_or(EFAULT)?;
-                out[..data.len()].copy_from_slice(&data);
+                uaccess::write_bytes(buf, &data)?;
                 return Ok(data.len() as u64);
             }
             tty::ReadOutcome::WouldBlock => None,
@@ -200,28 +210,56 @@ pub(super) fn write(
 ) -> Result<u64, i64> {
     let len = len.min(MAX_TRANSFER);
     if fd >= SOCKET_FD_BASE {
-        let bytes = process::read_user(buf, len).ok_or(EFAULT)?;
-        return write_some(fd, bytes).map(|written| written as u64);
+        let bytes = uaccess::read_vec(buf, len.min(CHUNK))?;
+        return write_some(fd, &bytes).map(|written| written as u64);
     }
     let file = file(fd)?;
     let nonblocking = file.status_flags() & O_NONBLOCK != 0;
     let mut total = 0;
     loop {
         let start = buf.checked_add(total).ok_or(EFAULT)?;
-        let bytes = process::read_user(start, len - total).ok_or(EFAULT)?;
-        let result = file.write(bytes);
-        match result {
-            Ok(count) => {
-                total += count;
-                if total == len || count == 0 {
-                    return Ok(total as u64);
-                }
-            }
+        let data = match uaccess::read_vec(start, (len - total).min(CHUNK)) {
+            Ok(data) => data,
             Err(_) if total > 0 => return Ok(total as u64),
-            Err(VfsError::WouldBlock) if !nonblocking => block_for_file(frame, &file, true)?,
-            Err(err) => return Err(write_errno(err)),
+            Err(err) => return Err(err.into()),
+        };
+        let mut written = 0;
+        loop {
+            match file.write(&data[written..]) {
+                Ok(count) => {
+                    written += count;
+                    total += count;
+                    if total == len || count == 0 {
+                        return Ok(total as u64);
+                    }
+                    if written == data.len() {
+                        break;
+                    }
+                }
+                Err(_) if total > 0 => return Ok(total as u64),
+                Err(VfsError::WouldBlock) if !nonblocking => block_for_file(frame, &file, true)?,
+                Err(err) => return Err(write_errno(err)),
+            }
         }
     }
+}
+
+fn write_without_waiting(fd: usize, buf: usize, len: usize) -> Result<usize, i64> {
+    let mut total = 0;
+    while total < len {
+        let data = uaccess::read_vec(buf + total, (len - total).min(CHUNK))?;
+        match write_some(fd, &data) {
+            Ok(count) => {
+                total += count;
+                if count < data.len() {
+                    break;
+                }
+            }
+            Err(_) if total > 0 => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total)
 }
 
 /// Writes what fits without waiting.
@@ -239,19 +277,44 @@ fn write_some(fd: usize, bytes: &[u8]) -> Result<usize, i64> {
 pub(super) fn pread(fd: usize, buf: usize, len: usize, offset: i64) -> Result<u64, i64> {
     let offset = u64::try_from(offset).map_err(|_| EINVAL)?;
     let file = file(fd)?;
-    let buffer = process::write_user_buffer(buf, len.min(MAX_TRANSFER)).ok_or(EFAULT)?;
-    file.read_at(offset, buffer)
-        .map(|count| count as u64)
-        .map_err(errno)
+    let len = len.min(MAX_TRANSFER);
+    uaccess::check_write(buf, len)?;
+    let mut buffer = uaccess::zeroed(len.min(CHUNK))?;
+    let mut total = 0;
+    loop {
+        let wanted = (len - total).min(CHUNK);
+        match file.read_at(offset + total as u64, &mut buffer[..wanted]) {
+            Ok(count) => {
+                uaccess::write_bytes(buf + total, &buffer[..count])?;
+                total += count;
+                if count < wanted || total == len {
+                    return Ok(total as u64);
+                }
+            }
+            Err(_) if total > 0 => return Ok(total as u64),
+            Err(err) => return Err(errno(err)),
+        }
+    }
 }
 
 pub(super) fn pwrite(fd: usize, buf: usize, len: usize, offset: i64) -> Result<u64, i64> {
     let offset = u64::try_from(offset).map_err(|_| EINVAL)?;
     let file = file(fd)?;
-    let bytes = process::read_user(buf, len.min(MAX_TRANSFER)).ok_or(EFAULT)?;
-    file.write_at(offset, bytes)
-        .map(|count| count as u64)
-        .map_err(write_errno)
+    let len = len.min(MAX_TRANSFER);
+    let mut total = 0;
+    loop {
+        let data = uaccess::read_vec(buf + total, (len - total).min(CHUNK))?;
+        match file.write_at(offset + total as u64, &data) {
+            Ok(count) => {
+                total += count;
+                if count < data.len() || total == len {
+                    return Ok(total as u64);
+                }
+            }
+            Err(_) if total > 0 => return Ok(total as u64),
+            Err(err) => return Err(write_errno(err)),
+        }
+    }
 }
 
 pub(super) fn writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> Result<u64, i64> {
@@ -259,16 +322,14 @@ pub(super) fn writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> Result<u64, i6
         return Err(EINVAL);
     }
     check_open(fd)?;
-    process::read_user(iov_ptr, iovcnt * iovec_size()).ok_or(EFAULT)?;
+    uaccess::check_read(iov_ptr, iovcnt * iovec_size())?;
     let mut total = 0;
     for index in 0..iovcnt {
         let (base, len) = read_iovec(iov_ptr, index)?;
         if len == 0 {
             continue;
         }
-        let result = process::read_user(base, len)
-            .ok_or(EFAULT)
-            .and_then(|bytes| write_some(fd, bytes));
+        let result = write_without_waiting(fd, base, len);
         match result {
             Ok(written) => {
                 total += written;
@@ -293,7 +354,7 @@ pub(super) fn readv(
         return Err(EINVAL);
     }
     check_open(fd)?;
-    process::read_user(iov_ptr, iovcnt * iovec_size()).ok_or(EFAULT)?;
+    uaccess::check_read(iov_ptr, iovcnt * iovec_size())?;
     let mut total = 0;
     for index in 0..iovcnt {
         let (base, len) = read_iovec(iov_ptr, index)?;
@@ -328,7 +389,7 @@ fn read_iovec(iov_ptr: usize, index: usize) -> Result<(usize, usize), i64> {
 }
 
 pub(super) fn read_word(ptr: usize) -> Result<u64, i64> {
-    let bytes = process::read_user(ptr, 8).ok_or(EFAULT)?;
+    let bytes = uaccess::read_array::<8>(ptr)?;
     Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| EFAULT)?))
 }
 
@@ -354,7 +415,7 @@ pub(super) fn copy_file_range(
     let start = |file: &File, ptr: usize| match ptr {
         0 => file.seek(0, 1).map_err(errno),
         ptr => {
-            process::write_user_buffer(ptr, 8).ok_or(EFAULT)?;
+            uaccess::check_write(ptr, 8)?;
             u64::try_from(read_word(ptr)? as i64).map_err(|_| EINVAL)
         }
     };
@@ -500,7 +561,7 @@ pub(super) fn pipe(pipefd: usize, flags: u32) -> Result<u64, i64> {
     if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
         return Err(EINVAL);
     }
-    process::write_user_buffer(pipefd, 8).ok_or(EFAULT)?;
+    uaccess::check_write(pipefd, 8)?;
     let close_on_exec = flags & O_CLOEXEC != 0;
     let (output, input) = fs::create_pipe(flags & O_NONBLOCK);
     let read_fd = process::add_file(output, close_on_exec).map_err(errno)?;
@@ -508,9 +569,10 @@ pub(super) fn pipe(pipefd: usize, flags: u32) -> Result<u64, i64> {
         let _ = process::close_file(read_fd);
         errno(err)
     })?;
-    let out = process::write_user_buffer(pipefd, 8).ok_or(EFAULT)?;
+    let mut out = [0u8; 8];
     out[0..4].copy_from_slice(&(read_fd as u32).to_le_bytes());
     out[4..8].copy_from_slice(&(write_fd as u32).to_le_bytes());
+    uaccess::write_bytes(pipefd, &out)?;
     Ok(0)
 }
 
@@ -616,9 +678,9 @@ pub(super) fn getcwd(buf: usize, size: usize) -> Result<u64, i64> {
     if path.len() + 1 > size {
         return Err(ERANGE);
     }
-    let out = process::write_user_buffer(buf, path.len() + 1).ok_or(EFAULT)?;
-    out[..path.len()].copy_from_slice(path.as_bytes());
-    out[path.len()] = 0;
+    let mut text = path.into_bytes();
+    text.push(0);
+    uaccess::write_bytes(buf, &text)?;
     Ok(buf as u64)
 }
 
@@ -684,8 +746,7 @@ pub(super) fn readlink(dirfd: i32, path_ptr: usize, buf: usize, len: usize) -> R
     let link = target(dirfd, path_ptr, 0)?;
     let content = fs::read_link(link.at(), user()).map_err(errno)?;
     let count = content.len().min(len);
-    let out = process::write_user_buffer(buf, count).ok_or(EFAULT)?;
-    out.copy_from_slice(&content[..count]);
+    uaccess::write_bytes(buf, &content[..count])?;
     Ok(count as u64)
 }
 
@@ -693,7 +754,8 @@ pub(super) fn getdents64(fd: usize, dirp: usize, count: usize) -> Result<u64, i6
     const HEADER: usize = 19;
 
     let file = file(fd)?;
-    let out = process::write_user_buffer(dirp, count.min(MAX_TRANSFER)).ok_or(EFAULT)?;
+    uaccess::check_write(dirp, count.min(MAX_TRANSFER))?;
+    let mut out = uaccess::zeroed(count.min(CHUNK))?;
     let mut written = 0;
     let mut is_too_small = false;
     file.read_directory(|entry, next| {
@@ -717,6 +779,7 @@ pub(super) fn getdents64(fd: usize, dirp: usize, count: usize) -> Result<u64, i6
     if is_too_small {
         return Err(EINVAL);
     }
+    uaccess::write_bytes(dirp, &out[..written])?;
     Ok(written as u64)
 }
 
@@ -950,8 +1013,7 @@ fn make_device((major, minor): (u32, u32)) -> u64 {
 
 fn write_stat(buf: usize, stat: &Stat) -> Result<u64, i64> {
     let info = &stat.info;
-    let out = process::write_user_buffer(buf, 144).ok_or(EFAULT)?;
-    out.fill(0);
+    let mut out = [0u8; 144];
     let mut put = |offset: usize, bytes: &[u8]| {
         out[offset..offset + bytes.len()].copy_from_slice(bytes);
     };
@@ -969,14 +1031,14 @@ fn write_stat(buf: usize, stat: &Stat) -> Result<u64, i64> {
         put(offset, &(time / NANOS as u64).to_le_bytes());
         put(offset + 8, &(time % NANOS as u64).to_le_bytes());
     }
+    uaccess::write_bytes(buf, &out)?;
     Ok(0)
 }
 
 fn write_statx(buf: usize, stat: &Stat) -> Result<u64, i64> {
     const BASIC_STATS: u32 = 0x7ff;
     let info = &stat.info;
-    let out = process::write_user_buffer(buf, 256).ok_or(EFAULT)?;
-    out.fill(0);
+    let mut out = [0u8; 256];
     let mut put = |offset: usize, bytes: &[u8]| {
         out[offset..offset + bytes.len()].copy_from_slice(bytes);
     };
@@ -997,6 +1059,7 @@ fn write_statx(buf: usize, stat: &Stat) -> Result<u64, i64> {
     put(128, &major.to_le_bytes());
     put(132, &minor.to_le_bytes());
     put(140, &(stat.device as u32).to_le_bytes());
+    uaccess::write_bytes(buf, &out)?;
     Ok(0)
 }
 
@@ -1010,8 +1073,7 @@ pub(super) fn fstatfs(fd: usize, buf: usize) -> Result<u64, i64> {
 }
 
 fn write_statfs(buf: usize, stats: &VolumeStats) -> Result<u64, i64> {
-    let out = process::write_user_buffer(buf, 120).ok_or(EFAULT)?;
-    out.fill(0);
+    let mut out = [0u8; 120];
     let fields = [
         stats.magic,
         stats.block_size,
@@ -1027,6 +1089,7 @@ fn write_statfs(buf: usize, stats: &VolumeStats) -> Result<u64, i64> {
     for (slot, field) in out.chunks_exact_mut(8).zip(fields) {
         slot.copy_from_slice(&field.to_le_bytes());
     }
+    uaccess::write_bytes(buf, &out)?;
     Ok(0)
 }
 

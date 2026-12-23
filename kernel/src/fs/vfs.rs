@@ -1815,6 +1815,21 @@ impl File {
         })
     }
 
+    /// Whether it has a position that moves when it is read.
+    pub fn is_seekable(&self) -> bool {
+        with_vfs(|vfs| {
+            vfs.file(self).is_ok_and(|file| {
+                matches!(
+                    file.object,
+                    Object::Node(
+                        _,
+                        NodeKind::File | NodeKind::Device(DeviceKind::Block(_))
+                    )
+                )
+            })
+        })
+    }
+
     /// Whether this is the terminal of the computer's own screen.
     pub fn is_console(&self) -> bool {
         with_vfs(|vfs| {

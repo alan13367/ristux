@@ -6,7 +6,7 @@ QEMU_BIN="${QEMU:-qemu-system-x86_64}"
 ISO_IMAGE="${ISO_IMAGE:-build/ristux.iso}"
 QEMU_FLAGS="${QEMU_FLAGS:-}"
 if [[ -z "$QEMU_FLAGS" ]]; then
-  QEMU_FLAGS="-m 2048M -smp 4"
+  QEMU_FLAGS="-m 2048M -smp 4 -cpu qemu64,+smep,+smap,+umip"
 fi
 
 make iso

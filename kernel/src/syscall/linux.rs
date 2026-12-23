@@ -17,6 +17,7 @@ use crate::{
     memory::{
         address_space::{USER_MMAP_END, USER_MMAP_START, UserProtection},
         frame_allocator::FRAME_SIZE,
+        uaccess,
     },
     process,
     sync::spinlock::SpinLock,
@@ -300,6 +301,7 @@ const ARCH_GET_GS: i32 = 0x1004;
 const RENAME_NOREPLACE: u32 = 1;
 const ROBUST_LIST_HEAD_SIZE: usize = 24;
 
+#[derive(Clone)]
 struct HostnameState {
     bytes: [u8; HOSTNAME_MAX],
     len: usize,
@@ -637,25 +639,17 @@ fn deliver_signal_handler(
     action_mask: u64,
     resume: SignalResume,
 ) -> Result<(), i64> {
-    if !process::is_user_executable(handler, 1) {
-        return Err(EFAULT);
-    }
+    uaccess::check_execute(handler)?;
     let saved = saved_from_linux_frame_for_resume(frame, resume);
     let saved_size = core::mem::size_of::<process::SavedSyscallFrame>();
     let frame_size = saved_size + core::mem::size_of::<u64>();
     let rsp = usize::try_from(frame.rsp).map_err(|_| EFAULT)?;
     let new_rsp = rsp.checked_sub(frame_size).ok_or(EFAULT)? & !0xfusize;
-    let out = process::write_user_buffer(new_rsp, frame_size).ok_or(EFAULT)?;
-    let bytes = unsafe {
-        core::slice::from_raw_parts(
-            &saved as *const process::SavedSyscallFrame as *const u8,
-            saved_size,
-        )
-    };
-    out[0..saved_size].copy_from_slice(bytes);
     let old_mask = process::current_signal_mask().ok_or(ESRCH)?;
-    out[saved_size..saved_size + core::mem::size_of::<u64>()]
-        .copy_from_slice(&old_mask.to_le_bytes());
+    // SAFETY: the structure has only numbers and no padding.
+    let bytes = unsafe { core::slice::from_raw_parts((&raw const saved).cast::<u8>(), saved_size) };
+    uaccess::write_bytes(new_rsp, bytes)?;
+    uaccess::write_bytes(new_rsp + saved_size, &old_mask.to_le_bytes())?;
     let delivered_bit = if signum < 64 { 1u64 << signum } else { 0 };
     process::set_current_signal_mask(old_mask | action_mask | delivered_bit).ok_or(ESRCH)?;
     frame.rip = handler as u64;
@@ -667,9 +661,10 @@ fn deliver_signal_handler(
 
 fn linux_rt_sigreturn(frame: &mut SyscallInterruptFrame, saved_ptr: usize) -> Result<u64, i64> {
     let frame_size = core::mem::size_of::<process::SavedSyscallFrame>();
-    let bytes = process::read_user(saved_ptr, frame_size).ok_or(EFAULT)?;
+    let bytes =
+        uaccess::read_array::<{ core::mem::size_of::<process::SavedSyscallFrame>() }>(saved_ptr)?;
     let mask_ptr = saved_ptr.checked_add(frame_size).ok_or(EFAULT)?;
-    let mask_bytes = process::read_user(mask_ptr, core::mem::size_of::<u64>()).ok_or(EFAULT)?;
+    let mask_bytes = uaccess::read_array::<8>(mask_ptr)?;
     let mut saved = process::SavedSyscallFrame {
         rax: 0,
         rbx: 0,
@@ -698,10 +693,10 @@ fn linux_rt_sigreturn(frame: &mut SyscallInterruptFrame, saved_ptr: usize) -> Re
             frame_size,
         )
     };
-    out.copy_from_slice(bytes);
+    out.copy_from_slice(&bytes);
     sanitize_linux_saved_frame(&mut saved)?;
     let mut raw_mask = [0u8; core::mem::size_of::<u64>()];
-    raw_mask.copy_from_slice(mask_bytes);
+    raw_mask.copy_from_slice(&mask_bytes);
     process::set_current_signal_mask(u64::from_le_bytes(raw_mask)).ok_or(ESRCH)?;
     apply_linux_saved_frame(frame, &saved);
     Err(CONTEXT_SWITCHED)
@@ -741,10 +736,10 @@ fn sanitize_linux_saved_frame(saved: &mut process::SavedSyscallFrame) -> Result<
     {
         return Err(EINVAL);
     }
-    if !process::is_user_executable(saved.rip as usize, 1) {
+    if uaccess::check_execute(saved.rip as usize).is_err() {
         return Err(EFAULT);
     }
-    if !process::is_user_readable(saved.rsp as usize, 1) {
+    if uaccess::check_read(saved.rsp as usize, 1).is_err() {
         return Err(EFAULT);
     }
     saved.rflags = (saved.rflags & USER_RFLAGS_MASK) | RFLAGS_FIXED | RFLAGS_IF;
@@ -887,8 +882,8 @@ fn linux_poll(
     }
     let fds_len = nfds.checked_mul(POLLFD_SIZE).ok_or(EINVAL)?;
     if nfds > 0 {
-        process::read_user(fds_ptr, fds_len).ok_or(EFAULT)?;
-        process::write_user_buffer(fds_ptr, fds_len).ok_or(EFAULT)?;
+        uaccess::check_read(fds_ptr, fds_len)?;
+        uaccess::check_write(fds_ptr, fds_len)?;
     }
 
     let wait_key = if timeout_ms > 0 {
@@ -928,7 +923,7 @@ fn linux_poll_once(fds_ptr: usize, nfds: usize) -> Result<usize, i64> {
     for index in 0..nfds {
         let offset = index.checked_mul(POLLFD_SIZE).ok_or(EFAULT)?;
         let entry = fds_ptr.checked_add(offset).ok_or(EFAULT)?;
-        let bytes = process::read_user(entry, POLLFD_SIZE).ok_or(EFAULT)?;
+        let bytes = uaccess::read_array::<{ POLLFD_SIZE }>(entry)?;
         let fd = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let events = i16::from_le_bytes([bytes[4], bytes[5]]);
         let revents = if fd < 0 {
@@ -937,8 +932,7 @@ fn linux_poll_once(fds_ptr: usize, nfds: usize) -> Result<usize, i64> {
             poll_revents(fd as usize, events)
         };
         let revents_ptr = entry.checked_add(6).ok_or(EFAULT)?;
-        let out = process::write_user_buffer(revents_ptr, 2).ok_or(EFAULT)?;
-        out.copy_from_slice(&revents.to_le_bytes());
+        uaccess::write_bytes(revents_ptr, &revents.to_le_bytes())?;
         if revents != 0 {
             ready_count += 1;
         }
@@ -1181,14 +1175,14 @@ fn linux_futex_wait(
 }
 
 fn read_user_u32(addr: usize) -> Result<u32, i64> {
-    let bytes = process::read_user(addr, 4).ok_or(EFAULT)?;
+    let bytes = uaccess::read_array::<4>(addr)?;
     Ok(u32::from_le_bytes(
         bytes[0..4].try_into().map_err(|_| EFAULT)?,
     ))
 }
 
 fn read_timespec_millis(addr: usize) -> Result<u64, i64> {
-    let bytes = process::read_user(addr, 16).ok_or(EFAULT)?;
+    let bytes = uaccess::read_array::<16>(addr)?;
     let sec = i64::from_le_bytes(bytes[0..8].try_into().map_err(|_| EFAULT)?);
     let nsec = i64::from_le_bytes(bytes[8..16].try_into().map_err(|_| EFAULT)?);
     if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
@@ -1305,9 +1299,8 @@ fn read_fdset(ptr: usize, bytes: usize) -> Result<[u8; SELECT_FDSET_BYTES], i64>
     if ptr == 0 || bytes == 0 {
         return Ok(bits);
     }
-    let source = process::read_user(ptr, bytes).ok_or(EFAULT)?;
-    process::write_user_buffer(ptr, bytes).ok_or(EFAULT)?;
-    bits[..bytes].copy_from_slice(&source);
+    uaccess::read_bytes(ptr, &mut bits[..bytes])?;
+    uaccess::check_write(ptr, bytes)?;
     Ok(bits)
 }
 
@@ -1315,7 +1308,7 @@ fn read_select_timeout(timeout: usize) -> Result<Option<SelectTimeout>, i64> {
     if timeout == 0 {
         return Ok(None);
     }
-    let bytes = process::read_user(timeout, 16).ok_or(EFAULT)?;
+    let bytes = uaccess::read_array::<16>(timeout)?;
     let sec = i64::from_le_bytes([
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
     ]);
@@ -1329,7 +1322,7 @@ fn read_select_timeout(timeout: usize) -> Result<Option<SelectTimeout>, i64> {
         .checked_mul(1000)
         .and_then(|ms| ms.checked_add(((usec as u64) + 999) / 1000))
         .ok_or(EINVAL)?;
-    process::write_user_buffer(timeout, 16).ok_or(EFAULT)?;
+    uaccess::check_write(timeout, 16)?;
     Ok(Some(SelectTimeout {
         ptr: timeout,
         millis,
@@ -1352,9 +1345,10 @@ fn write_select_timeout_remaining(
 fn write_timeval_millis(addr: usize, millis: u64) -> Result<(), i64> {
     let sec = i64::try_from(millis / 1000).map_err(|_| EINVAL)?;
     let usec = i64::try_from((millis % 1000) * 1000).map_err(|_| EINVAL)?;
-    let out = process::write_user_buffer(addr, 16).ok_or(EFAULT)?;
+    let mut out = [0u8; 16];
     out[0..8].copy_from_slice(&sec.to_le_bytes());
     out[8..16].copy_from_slice(&usec.to_le_bytes());
+    uaccess::write_bytes(addr, &out)?;
     Ok(())
 }
 
@@ -1409,8 +1403,7 @@ fn write_fdset(ptr: usize, bytes: usize, bits: &[u8; SELECT_FDSET_BYTES]) -> Res
     if ptr == 0 || bytes == 0 {
         return Ok(());
     }
-    let out = process::write_user_buffer(ptr, bytes).ok_or(EFAULT)?;
-    out.copy_from_slice(&bits[..bytes]);
+    uaccess::write_bytes(ptr, &bits[..bytes])?;
     Ok(())
 }
 
@@ -1578,6 +1571,9 @@ fn linux_accept(
     }
 }
 
+/// Most data that one call to a socket passes on.
+const MAX_SOCKET_TRANSFER: usize = 256 * 1024;
+
 fn linux_sendto(
     fd: usize,
     buf: usize,
@@ -1597,8 +1593,8 @@ fn linux_sendto(
     } else {
         None
     };
-    let bytes = process::read_user(buf, len).ok_or(EFAULT)?;
-    crate::net::socket::with_sockets(|table| table.send_to(handle, target, bytes))
+    let bytes = uaccess::read_vec(buf, len.min(MAX_SOCKET_TRANSFER))?;
+    crate::net::socket::with_sockets(|table| table.send_to(handle, target, &bytes))
         .map(|sent| sent as u64)
         .map_err(map_socket_error)
 }
@@ -1614,7 +1610,8 @@ fn linux_recvfrom(
 ) -> Result<u64, i64> {
     validate_msg_flags(flags)?;
     let handle = socket_handle(fd)?;
-    process::write_user_buffer(buf, len).ok_or(EFAULT)?;
+    uaccess::check_write(buf, len)?;
+    let mut output = uaccess::zeroed(len.min(MAX_SOCKET_TRANSFER))?;
     let nonblocking = crate::net::socket::with_sockets(|table| {
         table
             .status_flags(handle)
@@ -1636,9 +1633,9 @@ fn linux_recvfrom(
         None
     };
     loop {
-        let output = process::write_user_buffer(buf, len).ok_or(EFAULT)?;
-        match crate::net::socket::with_sockets(|table| table.recv_from(handle, output)) {
+        match crate::net::socket::with_sockets(|table| table.recv_from(handle, &mut output)) {
             Ok(recv) => {
+                uaccess::write_bytes(buf, &output[..recv.len.min(output.len())])?;
                 if let Some(key) = wait_key {
                     process::clear_timed_wait(key);
                 }
@@ -1801,7 +1798,7 @@ fn read_sockopt_int(ptr: usize, len: usize) -> Result<i32, i64> {
     if ptr == 0 || len < 4 {
         return Err(EINVAL);
     }
-    let bytes = process::read_user(ptr, 4).ok_or(EFAULT)?;
+    let bytes = uaccess::read_array::<4>(ptr)?;
     Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
@@ -1809,7 +1806,7 @@ fn read_sockopt_timeval(ptr: usize, len: usize) -> Result<Option<u64>, i64> {
     if ptr == 0 || len < 16 {
         return Err(EINVAL);
     }
-    let bytes = process::read_user(ptr, 16).ok_or(EFAULT)?;
+    let bytes = uaccess::read_array::<16>(ptr)?;
     let sec = i64::from_le_bytes([
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
     ]);
@@ -1834,15 +1831,14 @@ fn validate_sockopt_out(ptr: usize, len_ptr: usize, required_len: u32) -> Result
     if ptr == 0 || len < required_len {
         return Err(EINVAL);
     }
-    process::write_user_buffer(ptr, required_len as usize).ok_or(EFAULT)?;
-    process::write_user_buffer(len_ptr, 4).ok_or(EFAULT)?;
+    uaccess::check_write(ptr, required_len as usize)?;
+    uaccess::check_write(len_ptr, 4)?;
     Ok(())
 }
 
 fn write_sockopt_int(ptr: usize, len_ptr: usize, value: i32) -> Result<(), i64> {
     validate_sockopt_out(ptr, len_ptr, 4)?;
-    let out = process::write_user_buffer(ptr, 4).ok_or(EFAULT)?;
-    out.copy_from_slice(&value.to_le_bytes());
+    uaccess::write_bytes(ptr, &value.to_le_bytes())?;
     write_socklen(len_ptr, 4)
 }
 
@@ -1851,9 +1847,10 @@ fn write_sockopt_timeval(ptr: usize, len_ptr: usize, timeout_ms: Option<u64>) ->
     let millis = timeout_ms.unwrap_or(0);
     let sec = (millis / 1000) as i64;
     let usec = ((millis % 1000) * 1000) as i64;
-    let out = process::write_user_buffer(ptr, 16).ok_or(EFAULT)?;
+    let mut out = [0u8; 16];
     out[0..8].copy_from_slice(&sec.to_le_bytes());
     out[8..16].copy_from_slice(&usec.to_le_bytes());
+    uaccess::write_bytes(ptr, &out)?;
     write_socklen(len_ptr, 16)
 }
 
@@ -1861,7 +1858,7 @@ fn read_socklen(ptr: usize) -> Result<u32, i64> {
     if ptr == 0 {
         return Err(EFAULT);
     }
-    let bytes = process::read_user(ptr, 4).ok_or(EFAULT)?;
+    let bytes = uaccess::read_array::<4>(ptr)?;
     Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
@@ -1869,8 +1866,7 @@ fn write_socklen(ptr: usize, len: u32) -> Result<(), i64> {
     if ptr == 0 {
         return Err(EFAULT);
     }
-    let out = process::write_user_buffer(ptr, 4).ok_or(EFAULT)?;
-    out.copy_from_slice(&len.to_le_bytes());
+    uaccess::write_bytes(ptr, &len.to_le_bytes())?;
     Ok(())
 }
 
@@ -1907,7 +1903,7 @@ fn read_sockaddr_in(ptr: usize, len: usize) -> Result<([u8; 4], u16), i64> {
     if ptr == 0 || len < 16 {
         return Err(EINVAL);
     }
-    let bytes = process::read_user(ptr, 16).ok_or(EFAULT)?;
+    let bytes = uaccess::read_array::<16>(ptr)?;
     let family = u16::from_le_bytes([bytes[0], bytes[1]]) as i32;
     if family != AF_INET {
         return Err(EINVAL);
@@ -1925,22 +1921,19 @@ fn validate_sockaddr_out(ptr: usize, len_ptr: usize) -> Result<(), i64> {
     if len < 16 {
         return Err(EINVAL);
     }
-    process::write_user_buffer(ptr, 16).ok_or(EFAULT)?;
-    process::write_user_buffer(len_ptr, 4).ok_or(EFAULT)?;
+    uaccess::check_write(ptr, 16)?;
+    uaccess::check_write(len_ptr, 4)?;
     Ok(())
 }
 
 fn write_sockaddr_in(ptr: usize, len_ptr: usize, ip: [u8; 4], port: u16) -> Result<(), i64> {
     validate_sockaddr_out(ptr, len_ptr)?;
-    let out = process::write_user_buffer(ptr, 16).ok_or(EFAULT)?;
-    for byte in out.iter_mut() {
-        *byte = 0;
-    }
+    let mut out = [0u8; 16];
     out[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
     out[2..4].copy_from_slice(&port.to_be_bytes());
     out[4..8].copy_from_slice(&ip);
-    let len_out = process::write_user_buffer(len_ptr, 4).ok_or(EFAULT)?;
-    len_out.copy_from_slice(&(16u32).to_le_bytes());
+    uaccess::write_bytes(ptr, &out)?;
+    uaccess::write_bytes(len_ptr, &(16u32).to_le_bytes())?;
     Ok(())
 }
 
@@ -1962,19 +1955,20 @@ fn linux_uname(buf_ptr: usize) -> Result<u64, i64> {
         out[start..start + len].copy_from_slice(&value[..len]);
     }
 
-    let hostname = HOSTNAME.lock();
+    let hostname = HOSTNAME.lock().clone();
     let nodename = if hostname.len == 0 {
         &b"ristux"[..]
     } else {
         &hostname.bytes[..hostname.len]
     };
-    let out = process::write_user_buffer(buf_ptr, FIELD_LEN * FIELD_COUNT).ok_or(EFAULT)?;
-    write_field(out, 0, b"Ristux");
-    write_field(out, 1, nodename);
-    write_field(out, 2, b"0.1.0");
-    write_field(out, 3, b"Ristux kernel");
-    write_field(out, 4, b"x86_64");
-    write_field(out, 5, b"localdomain");
+    let mut out = [0u8; FIELD_LEN * FIELD_COUNT];
+    write_field(&mut out, 0, b"Ristux");
+    write_field(&mut out, 1, nodename);
+    write_field(&mut out, 2, b"0.1.0");
+    write_field(&mut out, 3, b"Ristux kernel");
+    write_field(&mut out, 4, b"x86_64");
+    write_field(&mut out, 5, b"localdomain");
+    uaccess::write_bytes(buf_ptr, &out)?;
     Ok(0)
 }
 
@@ -1985,10 +1979,11 @@ fn linux_sethostname(name_ptr: usize, len: usize) -> Result<u64, i64> {
     if len == 0 || len > HOSTNAME_MAX {
         return Err(EINVAL);
     }
-    let name = process::read_user(name_ptr, len).ok_or(EFAULT)?;
+    let mut name = [0; HOSTNAME_MAX];
+    uaccess::read_bytes(name_ptr, &mut name[..len])?;
     let mut hostname = HOSTNAME.lock();
     hostname.bytes.fill(0);
-    hostname.bytes[..len].copy_from_slice(name);
+    hostname.bytes[..len].copy_from_slice(&name[..len]);
     hostname.len = len;
     Ok(0)
 }
@@ -2034,15 +2029,13 @@ fn validate_fs_base(base: usize) -> Result<(), i64> {
     if base >= USER_ADDRESS_TOP {
         return Err(EINVAL);
     }
-    if process::read_user(base, 1).is_none() {
-        return Err(EFAULT);
-    }
+    uaccess::check_read(base, 1)?;
     Ok(())
 }
 
 fn linux_set_tid_address(tidptr: usize) -> Result<u64, i64> {
     if tidptr != 0 {
-        process::write_user_buffer(tidptr, core::mem::size_of::<u32>()).ok_or(EFAULT)?;
+        uaccess::check_write(tidptr, 4)?;
     }
     process::set_current_clear_child_tid(tidptr).ok_or(ESRCH)
 }
@@ -2052,7 +2045,7 @@ fn linux_set_robust_list(head: usize, len: usize) -> Result<u64, i64> {
         return Err(EINVAL);
     }
     if head != 0 {
-        process::read_user(head, 1).ok_or(EFAULT)?;
+        uaccess::check_read(head, 1)?;
     }
     Ok(0)
 }
@@ -2111,9 +2104,7 @@ fn validate_clone_child_stack(parent_rsp: u64, child_stack: usize) -> Result<u64
         return Err(EINVAL);
     }
     let probe = child_stack.checked_sub(1).ok_or(EINVAL)?;
-    if process::write_user_buffer(probe, 1).is_none() {
-        return Err(EFAULT);
-    }
+    uaccess::check_write(probe, 1)?;
     Ok(child_stack as u64)
 }
 
@@ -2124,9 +2115,7 @@ fn validate_clone_tls_base(tls: usize) -> Result<u64, i64> {
     if tls >= USER_ADDRESS_TOP {
         return Err(EINVAL);
     }
-    if process::read_user(tls, 1).is_none() {
-        return Err(EFAULT);
-    }
+    uaccess::check_read(tls, 1)?;
     Ok(tls as u64)
 }
 
@@ -2176,13 +2165,11 @@ fn linux_ristux_thread_create(
     tls: usize,
     clear_child_tid: usize,
 ) -> Result<u64, i64> {
-    if !process::is_user_executable(entry, 1) {
-        return Err(EFAULT);
-    }
+    uaccess::check_execute(entry)?;
     let child_rsp = validate_clone_child_stack(0, child_stack)?;
     let child_fs_base = validate_clone_tls_base(tls)?;
     if clear_child_tid != 0 {
-        process::write_user_buffer(clear_child_tid, core::mem::size_of::<u32>()).ok_or(EFAULT)?;
+        uaccess::check_write(clear_child_tid, 4)?;
     }
     let parent = process::current_pid().ok_or(ESRCH)?;
     let child = process::clone_thread(
@@ -2216,8 +2203,7 @@ fn linux_execve(
     let env = read_user_strings(envp_ptr, &mut budget).map_err(map_user_vector_error)?;
     let pid = process::current_pid().ok_or(ESRCH)?;
     let (base, path) = files::program(path_ptr, &env)?;
-    let info =
-        process::exec(pid, base.as_ref(), path, args, &env).map_err(map_exec_error)?;
+    let info = process::exec(pid, base.as_ref(), path, args, &env).map_err(map_exec_error)?;
     // Patch the syscall frame so the imminent iretq lands at the new entry
     // point with the freshly built user stack. argc → rdi, argv → rsi (SysV
     // calling convention used by our _start glue).
@@ -2272,18 +2258,16 @@ fn linux_wait4(
                     process::WaitStatus::Continued => 0xffff,
                 };
                 if status_ptr != 0 {
-                    process::write_user_buffer(status_ptr, 4).ok_or(EFAULT)?;
+                    uaccess::check_write(status_ptr, 4)?;
                 }
                 if rusage_ptr != 0 {
-                    process::write_user_buffer(rusage_ptr, RUSAGE_SIZE).ok_or(EFAULT)?;
+                    uaccess::check_write(rusage_ptr, RUSAGE_SIZE)?;
                 }
                 if status_ptr != 0 {
-                    let out = process::write_user_buffer(status_ptr, 4).ok_or(EFAULT)?;
-                    out.copy_from_slice(&(encoded as u32).to_le_bytes());
+                    uaccess::write_bytes(status_ptr, &(encoded as u32).to_le_bytes())?;
                 }
                 if rusage_ptr != 0 {
-                    let out = process::write_user_buffer(rusage_ptr, RUSAGE_SIZE).ok_or(EFAULT)?;
-                    out.fill(0);
+                    uaccess::write_bytes(rusage_ptr, &[0; RUSAGE_SIZE])?;
                 }
                 match status {
                     process::WaitStatus::Stopped(_) => {
@@ -2416,20 +2400,16 @@ fn linux_getresgid(rgid_ptr: usize, egid_ptr: usize, sgid_ptr: usize) -> Result<
 }
 
 fn validate_user_u32_out(ptr: usize) -> Result<(), i64> {
-    process::write_user_buffer(ptr, core::mem::size_of::<u32>())
-        .map(|_| ())
-        .ok_or(EFAULT)
+    Ok(uaccess::check_write(ptr, 4)?)
 }
 
 fn write_user_u32(ptr: usize, value: u32) -> Result<(), i64> {
-    let out = process::write_user_buffer(ptr, core::mem::size_of::<u32>()).ok_or(EFAULT)?;
-    out.copy_from_slice(&value.to_le_bytes());
+    uaccess::write_bytes(ptr, &value.to_le_bytes())?;
     Ok(())
 }
 
 fn write_user_u64(ptr: usize, value: u64) -> Result<(), i64> {
-    let out = process::write_user_buffer(ptr, core::mem::size_of::<u64>()).ok_or(EFAULT)?;
-    out.copy_from_slice(&value.to_le_bytes());
+    uaccess::write_bytes(ptr, &value.to_le_bytes())?;
     Ok(())
 }
 
@@ -2439,7 +2419,7 @@ fn linux_setgroups(size: usize, list_ptr: usize) -> Result<u64, i64> {
     }
     let mut groups = [0u32; crate::security::MAX_GROUPS];
     if size > 0 {
-        let bytes = process::read_user(list_ptr, size * 4).ok_or(EFAULT)?;
+        let bytes = uaccess::read_vec(list_ptr, size * 4)?;
         for (index, chunk) in bytes.chunks_exact(4).enumerate() {
             groups[index] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
@@ -2457,9 +2437,8 @@ fn linux_getgroups(size: usize, list_ptr: usize) -> Result<u64, i64> {
     if size < group_count {
         return Err(EINVAL);
     }
-    let out = process::write_user_buffer(list_ptr, group_count * 4).ok_or(EFAULT)?;
-    for (index, group) in groups[..group_count].iter().copied().enumerate() {
-        out[index * 4..index * 4 + 4].copy_from_slice(&group.to_le_bytes());
+    for (index, group) in groups[..group_count].iter().enumerate() {
+        write_user_u32(list_ptr + index * 4, *group)?;
     }
     Ok(group_count as u64)
 }
@@ -2503,8 +2482,7 @@ fn linux_sched_getaffinity(pid: i64, cpusetsize: usize, mask_ptr: usize) -> Resu
         return Err(ESRCH);
     }
 
-    let out = process::write_user_buffer(mask_ptr, CPUSET_BYTES).ok_or(EFAULT)?;
-    out.fill(0);
+    let mut out = [0u8; CPUSET_BYTES];
     let cpu_count = crate::sched::user_scheduler_cpu_count().clamp(1, 64);
     let mask = if cpu_count == 64 {
         u64::MAX
@@ -2512,6 +2490,7 @@ fn linux_sched_getaffinity(pid: i64, cpusetsize: usize, mask_ptr: usize) -> Resu
         (1u64 << cpu_count) - 1
     };
     out.copy_from_slice(&mask.to_le_bytes());
+    uaccess::write_bytes(mask_ptr, &out)?;
     Ok(CPUSET_BYTES as u64)
 }
 
@@ -2526,8 +2505,7 @@ fn linux_getcpu(cpu_ptr: usize, node_ptr: usize) -> Result<u64, i64> {
 }
 
 fn linux_sysinfo(info_ptr: usize) -> Result<u64, i64> {
-    let out = process::write_user_buffer(info_ptr, SYSINFO_SIZE).ok_or(EFAULT)?;
-    out.fill(0);
+    let mut out = [0u8; SYSINFO_SIZE];
 
     let memory = crate::memory::stats();
     let total_ram = memory.frames.total_frames.saturating_mul(FRAME_SIZE);
@@ -2539,6 +2517,7 @@ fn linux_sysinfo(info_ptr: usize) -> Result<u64, i64> {
     out[40..48].copy_from_slice(&(free_ram as u64).to_le_bytes());
     out[80..82].copy_from_slice(&1u16.to_le_bytes());
     out[104..108].copy_from_slice(&1u32.to_le_bytes());
+    uaccess::write_bytes(info_ptr, &out)?;
     Ok(0)
 }
 
@@ -2551,8 +2530,7 @@ fn linux_getrusage(who: i32, usage_ptr: usize) -> Result<u64, i64> {
         return Err(EINVAL);
     }
 
-    let out = process::write_user_buffer(usage_ptr, RUSAGE_SIZE).ok_or(EFAULT)?;
-    out.fill(0);
+    let mut out = [0u8; RUSAGE_SIZE];
     if who != RUSAGE_CHILDREN {
         let ticks = crate::time::uptime_ticks();
         let hz = crate::config::PIT_TARGET_HZ as u64;
@@ -2561,17 +2539,19 @@ fn linux_getrusage(who: i32, usage_ptr: usize) -> Result<u64, i64> {
         out[0..8].copy_from_slice(&(sec as i64).to_le_bytes());
         out[8..16].copy_from_slice(&(usec as i64).to_le_bytes());
     }
+    uaccess::write_bytes(usage_ptr, &out)?;
     Ok(0)
 }
 
 fn linux_times(buf_ptr: usize) -> Result<u64, i64> {
     let ticks = crate::time::uptime_ticks();
     if buf_ptr != 0 {
-        let out = process::write_user_buffer(buf_ptr, 32).ok_or(EFAULT)?;
+        let mut out = [0u8; 32];
         out[0..8].copy_from_slice(&(ticks as i64).to_le_bytes());
         out[8..16].copy_from_slice(&0i64.to_le_bytes());
         out[16..24].copy_from_slice(&0i64.to_le_bytes());
         out[24..32].copy_from_slice(&0i64.to_le_bytes());
+        uaccess::write_bytes(buf_ptr, &out)?;
     }
     Ok(ticks)
 }
@@ -2601,7 +2581,7 @@ fn set_rlimit_value(resource: i32, cur: u64, max: u64) -> Result<u64, i64> {
 }
 
 fn read_rlimit(rlim_ptr: usize) -> Result<(u64, u64), i64> {
-    let bytes = process::read_user(rlim_ptr, 16).ok_or(EFAULT)?;
+    let bytes = uaccess::read_array::<16>(rlim_ptr)?;
     let cur = u64::from_le_bytes([
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
     ]);
@@ -2612,9 +2592,10 @@ fn read_rlimit(rlim_ptr: usize) -> Result<(u64, u64), i64> {
 }
 
 fn write_rlimit(rlim_ptr: usize, cur: u64, max: u64) -> Result<(), i64> {
-    let out = process::write_user_buffer(rlim_ptr, 16).ok_or(EFAULT)?;
+    let mut out = [0u8; 16];
     out[0..8].copy_from_slice(&cur.to_le_bytes());
     out[8..16].copy_from_slice(&max.to_le_bytes());
+    uaccess::write_bytes(rlim_ptr, &out)?;
     Ok(())
 }
 
@@ -2815,21 +2796,19 @@ fn validate_mmap_file_range(offset: usize, len: usize) -> Result<(), i64> {
     Ok(())
 }
 
-fn copy_file_to_mapping(
-    file: &File,
-    mapped: usize,
-    len: usize,
-    offset: usize,
-) -> Result<(), i64> {
+fn copy_file_to_mapping(file: &File, mapped: usize, len: usize, offset: usize) -> Result<(), i64> {
     const CHUNK: usize = 256 * 1024;
+    let mut buffer = uaccess::zeroed(len.min(CHUNK))?;
     let mut copied = 0;
     while copied < len {
         let wanted = (len - copied).min(CHUNK);
-        let out = process::write_user_buffer(mapped + copied, wanted).ok_or(EFAULT)?;
-        match file.read_at((offset + copied) as u64, out) {
+        match file.read_at((offset + copied) as u64, &mut buffer[..wanted]) {
             // The rest of the last page stays zero.
             Ok(0) => break,
-            Ok(count) => copied += count,
+            Ok(count) => {
+                uaccess::write_bytes(mapped + copied, &buffer[..count])?;
+                copied += count;
+            }
             Err(err) => return Err(files::errno(err)),
         }
     }
@@ -2839,8 +2818,7 @@ fn copy_file_to_mapping(
 fn linux_time(tloc: usize) -> Result<u64, i64> {
     let now = crate::time::unix_time();
     if tloc != 0 {
-        let out = process::write_user_buffer(tloc, 8).ok_or(EFAULT)?;
-        out.copy_from_slice(&(now as i64).to_le_bytes());
+        uaccess::write_bytes(tloc, &(now as i64).to_le_bytes())?;
     }
     Ok(now)
 }
@@ -2848,7 +2826,7 @@ fn linux_time(tloc: usize) -> Result<u64, i64> {
 fn linux_gettimeofday(tv: usize, tz: usize) -> Result<u64, i64> {
     let now = crate::time::now_nanos();
     if tz != 0 {
-        process::write_user_buffer(tz, 8).ok_or(EFAULT)?.fill(0);
+        uaccess::write_bytes(tz, &[0; 8])?;
     }
     if tv != 0 {
         write_seconds_and_rest(tv, now / NANOS, now % NANOS / 1000)?;
@@ -2858,9 +2836,10 @@ fn linux_gettimeofday(tv: usize, tz: usize) -> Result<u64, i64> {
 
 /// Writes a `timespec` or `timeval`.
 fn write_seconds_and_rest(ptr: usize, seconds: u64, rest: u64) -> Result<(), i64> {
-    let out = process::write_user_buffer(ptr, 16).ok_or(EFAULT)?;
+    let mut out = [0u8; 16];
     out[..8].copy_from_slice(&seconds.to_le_bytes());
     out[8..].copy_from_slice(&rest.to_le_bytes());
+    uaccess::write_bytes(ptr, &out)?;
     Ok(())
 }
 
@@ -2913,8 +2892,13 @@ fn linux_getrandom(buf: usize, len: usize, flags: u32) -> Result<u64, i64> {
     if flags & !(GRND_NONBLOCK | GRND_RANDOM) != 0 {
         return Err(EINVAL);
     }
-    let output = process::write_user_buffer(buf, len).ok_or(EFAULT)?;
-    crate::entropy::fill_random(output);
+    uaccess::check_write(buf, len)?;
+    let mut chunk = [0; 256];
+    for offset in (0..len).step_by(chunk.len()) {
+        let part = &mut chunk[..(len - offset).min(256)];
+        crate::entropy::fill_random(part);
+        uaccess::write_bytes(buf + offset, part)?;
+    }
     Ok(len as u64)
 }
 
@@ -2955,9 +2939,10 @@ fn write_nanosleep_remaining(rem: usize, deadline_ms: u64) -> Result<(), i64> {
 fn write_timespec_millis(addr: usize, millis: u64) -> Result<(), i64> {
     let sec = i64::try_from(millis / 1000).map_err(|_| EINVAL)?;
     let nsec = i64::try_from((millis % 1000) * 1_000_000).map_err(|_| EINVAL)?;
-    let out = process::write_user_buffer(addr, 16).ok_or(EFAULT)?;
+    let mut out = [0u8; 16];
     out[0..8].copy_from_slice(&sec.to_le_bytes());
     out[8..16].copy_from_slice(&nsec.to_le_bytes());
+    uaccess::write_bytes(addr, &out)?;
     Ok(())
 }
 
@@ -2999,7 +2984,7 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
             .map(|()| 0)
             .map_err(files::errno),
         FIONBIO => {
-            let input = process::read_user(argp, 4).ok_or(EFAULT)?;
+            let input = uaccess::read_array::<4>(argp)?;
             let kept = file.status_flags() & !O_NONBLOCK;
             let flags = if input == [0; 4] {
                 kept
@@ -3010,17 +2995,17 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
             Ok(0)
         }
         RISTUX_GET_KEYMAP if file.is_console() => {
-            let out = process::write_user_buffer(argp, KEYMAP_NAME_SIZE).ok_or(EFAULT)?;
+            let mut out = [0u8; KEYMAP_NAME_SIZE];
             let name = crate::tty::Layout::current().name().as_bytes();
-            out.fill(0);
             out[..name.len()].copy_from_slice(name);
+            uaccess::write_bytes(argp, &out)?;
             Ok(0)
         }
         RISTUX_SET_KEYMAP if file.is_console() => {
             if !files::user().is_superuser() {
                 return Err(EPERM);
             }
-            let input = process::read_user(argp, KEYMAP_NAME_SIZE).ok_or(EFAULT)?;
+            let input = uaccess::read_array::<{ KEYMAP_NAME_SIZE }>(argp)?;
             let name = input.split(|byte| *byte == 0).next().unwrap_or_default();
             core::str::from_utf8(name)
                 .ok()
@@ -3031,12 +3016,11 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
         }
         TIOCGPTN => {
             let number = file.pty_number().ok_or(ENOTTY)?;
-            let out = process::write_user_buffer(argp, 4).ok_or(EFAULT)?;
-            out.copy_from_slice(&(number as u32).to_le_bytes());
+            uaccess::write_bytes(argp, &(number as u32).to_le_bytes())?;
             Ok(0)
         }
         TIOCSPTLCK => {
-            let input = process::read_user(argp, 4).ok_or(EFAULT)?;
+            let input = uaccess::read_array::<4>(argp)?;
             let locked = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) != 0;
             file.with_pty(|pty| pty.locked = locked)
                 .map_err(not_a_tty)?;
@@ -3049,21 +3033,17 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
         HDIO_GET_IDENTITY => {
             file.block_device_size().ok_or(ENOTTY)?;
             let identity = crate::storage::block::identity().ok_or(ENOTTY)?;
-            process::write_user_buffer(argp, identity.len())
-                .ok_or(EFAULT)?
-                .copy_from_slice(&identity);
+            uaccess::write_bytes(argp, &identity)?;
             Ok(0)
         }
         BLKSSZGET => {
             file.block_device_size().ok_or(ENOTTY)?;
-            let out = process::write_user_buffer(argp, 4).ok_or(EFAULT)?;
-            out.copy_from_slice(&512u32.to_le_bytes());
+            uaccess::write_bytes(argp, &512u32.to_le_bytes())?;
             Ok(0)
         }
         BLKGETSIZE64 => {
             let bytes = file.block_device_size().ok_or(ENOTTY)?;
-            let out = process::write_user_buffer(argp, 8).ok_or(EFAULT)?;
-            out.copy_from_slice(&bytes.to_le_bytes());
+            uaccess::write_bytes(argp, &bytes.to_le_bytes())?;
             Ok(0)
         }
         TIOCSCTTY => {
@@ -3090,20 +3070,21 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
             if !is_tty {
                 return Err(ENOTTY);
             }
-            let out = process::write_user_buffer(argp, 4).ok_or(EFAULT)?;
+            let mut out = [0u8; 4];
             let pgrp = if is_pty {
                 file.with_pty(|pty| pty.foreground).map_err(not_a_tty)?
             } else {
                 tty::foreground_pgrp()
             };
             out.copy_from_slice(&(pgrp as u32).to_le_bytes());
+            uaccess::write_bytes(argp, &out)?;
             Ok(0)
         }
         TIOCSPGRP => {
             if !is_tty {
                 return Err(ENOTTY);
             }
-            let input = process::read_user(argp, 4).ok_or(EFAULT)?;
+            let input = uaccess::read_array::<4>(argp)?;
             let pgrp = u32::from_le_bytes([input[0], input[1], input[2], input[3]]) as u64;
             if is_pty {
                 file.with_pty(|pty| pty.foreground = pgrp)
@@ -3122,20 +3103,19 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
             } else {
                 tty::termios_bytes()
             };
-            let out = process::write_user_buffer(argp, tty::TERMIOS_SIZE).ok_or(EFAULT)?;
-            out.copy_from_slice(&termios);
+            uaccess::write_bytes(argp, &termios)?;
             Ok(0)
         }
         TCSETS | TCSETSW | TCSETSF => {
             if !is_tty {
                 return Err(ENOTTY);
             }
-            let input = process::read_user(argp, tty::TERMIOS_SIZE).ok_or(EFAULT)?;
+            let input = uaccess::read_array::<{ tty::TERMIOS_SIZE }>(argp)?;
             if is_pty {
-                file.with_pty(|pty| pty.termios.copy_from_slice(input))
+                file.with_pty(|pty| pty.termios.copy_from_slice(&input))
                     .map_err(not_a_tty)?;
             } else {
-                tty::set_termios_bytes(input).map_err(|_| EINVAL)?;
+                tty::set_termios_bytes(&input).map_err(|_| EINVAL)?;
             }
             Ok(0)
         }
@@ -3143,23 +3123,23 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
             if !is_tty {
                 return Err(ENOTTY);
             }
-            let out = process::write_user_buffer(argp, 8).ok_or(EFAULT)?;
+            let mut out = [0u8; 8];
             if is_pty {
                 out.copy_from_slice(&file.with_pty(|pty| pty.winsize).map_err(not_a_tty)?);
             } else {
                 out[0..2].copy_from_slice(&24u16.to_le_bytes());
                 out[2..4].copy_from_slice(&80u16.to_le_bytes());
-                out[4..8].fill(0);
             }
+            uaccess::write_bytes(argp, &out)?;
             Ok(0)
         }
         TIOCSWINSZ => {
             if !is_tty {
                 return Err(ENOTTY);
             }
-            let input = process::read_user(argp, 8).ok_or(EFAULT)?;
+            let input = uaccess::read_array::<8>(argp)?;
             if is_pty {
-                file.with_pty(|pty| pty.winsize.copy_from_slice(input))
+                file.with_pty(|pty| pty.winsize.copy_from_slice(&input))
                     .map_err(not_a_tty)?;
             }
             Ok(0)
@@ -3186,7 +3166,7 @@ fn linux_socket_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> 
         })
         .map_err(map_socket_error),
         FIONBIO => {
-            let input = process::read_user(argp, 4).ok_or(EFAULT)?;
+            let input = uaccess::read_array::<4>(argp)?;
             let enabled = i32::from_le_bytes([input[0], input[1], input[2], input[3]]) != 0;
             crate::net::socket::with_sockets(|table| {
                 let current = table.status_flags(handle)?;
@@ -3307,7 +3287,7 @@ fn linux_rt_sigaction(signum: usize, act: usize, oldact: usize) -> Result<u64, i
     let new_action = if act == 0 {
         None
     } else {
-        let bytes = process::read_user(act, SIGACTION_SIZE).ok_or(EFAULT)?;
+        let bytes = uaccess::read_array::<{ SIGACTION_SIZE }>(act)?;
         let mut raw_handler = [0u8; core::mem::size_of::<usize>()];
         raw_handler.copy_from_slice(&bytes[0..core::mem::size_of::<usize>()]);
         let mut raw_mask = [0u8; core::mem::size_of::<u64>()];
@@ -3329,7 +3309,7 @@ fn linux_rt_sigaction(signum: usize, act: usize, oldact: usize) -> Result<u64, i
         ))
     };
     if oldact != 0 {
-        process::write_user_buffer(oldact, SIGACTION_SIZE).ok_or(EFAULT)?;
+        uaccess::check_write(oldact, SIGACTION_SIZE)?;
     }
     let (old_handler, old_mask, old_flags) = if let Some((handler, mask, flags)) = new_action {
         process::set_signal_action(pid, signum, handler, mask, flags).ok_or(EINVAL)?
@@ -3337,13 +3317,13 @@ fn linux_rt_sigaction(signum: usize, act: usize, oldact: usize) -> Result<u64, i
         process::get_signal_action(pid, signum).ok_or(EINVAL)?
     };
     if oldact != 0 {
-        let out = process::write_user_buffer(oldact, SIGACTION_SIZE).ok_or(EFAULT)?;
-        out.fill(0);
+        let mut out = [0u8; SIGACTION_SIZE];
         out[0..core::mem::size_of::<usize>()].copy_from_slice(&old_handler.to_le_bytes());
         out[SIGACTION_MASK_OFFSET..SIGACTION_MASK_OFFSET + core::mem::size_of::<u64>()]
             .copy_from_slice(&old_mask.to_le_bytes());
         out[SIGACTION_FLAGS_OFFSET..SIGACTION_FLAGS_OFFSET + core::mem::size_of::<u32>()]
             .copy_from_slice(&old_flags.to_le_bytes());
+        uaccess::write_bytes(oldact, &out)?;
     }
     Ok(0)
 }
@@ -3368,9 +3348,9 @@ fn linux_rt_sigprocmask(
     let new_mask = if set_ptr == 0 {
         None
     } else {
-        let bytes = process::read_user(set_ptr, core::mem::size_of::<u64>()).ok_or(EFAULT)?;
+        let bytes = uaccess::read_array::<8>(set_ptr)?;
         let mut raw = [0u8; core::mem::size_of::<u64>()];
-        raw.copy_from_slice(bytes);
+        raw.copy_from_slice(&bytes);
         let set = u64::from_le_bytes(raw);
         Some(match how {
             SIG_BLOCK => old | set,
@@ -3380,15 +3360,13 @@ fn linux_rt_sigprocmask(
         })
     };
     if oldset_ptr != 0 {
-        process::write_user_buffer(oldset_ptr, core::mem::size_of::<u64>()).ok_or(EFAULT)?;
+        uaccess::check_write(oldset_ptr, 8)?;
     }
     if let Some(new_mask) = new_mask {
         process::set_current_signal_mask(new_mask).ok_or(ESRCH)?;
     }
     if oldset_ptr != 0 {
-        let out =
-            process::write_user_buffer(oldset_ptr, core::mem::size_of::<u64>()).ok_or(EFAULT)?;
-        out.copy_from_slice(&old.to_le_bytes());
+        uaccess::write_bytes(oldset_ptr, &old.to_le_bytes())?;
     }
     Ok(0)
 }
@@ -3398,8 +3376,7 @@ fn linux_rt_sigpending(set_ptr: usize, sigset_size: usize) -> Result<u64, i64> {
         return Err(EINVAL);
     }
     let pending = process::current_pending_signals().ok_or(ESRCH)?;
-    let out = process::write_user_buffer(set_ptr, core::mem::size_of::<u64>()).ok_or(EFAULT)?;
-    out.copy_from_slice(&pending.to_le_bytes());
+    uaccess::write_bytes(set_ptr, &pending.to_le_bytes())?;
     Ok(0)
 }
 
@@ -3432,14 +3409,17 @@ fn read_user_cstr(addr: usize) -> Result<alloc::string::String, UserStringError>
 /// Reads text that ends with a zero byte within `limit` bytes.
 fn read_user_text(addr: usize, limit: usize) -> Result<alloc::string::String, UserStringError> {
     use alloc::string::String;
+    let mut chunk = [0; 256];
     let mut buf: Vec<u8> = Vec::new();
     while buf.len() < limit {
         let ptr = addr
             .checked_add(buf.len())
             .ok_or(UserStringError::BadAddress)?;
         // The next page need not exist.
-        let len = (FRAME_SIZE - ptr % FRAME_SIZE).min(limit - buf.len());
-        let bytes = process::read_user(ptr, len).ok_or(UserStringError::BadAddress)?;
+        let page_end = FRAME_SIZE - ptr % FRAME_SIZE;
+        let len = page_end.min(limit - buf.len()).min(chunk.len());
+        let bytes = &mut chunk[..len];
+        uaccess::read_bytes(ptr, bytes).map_err(|_| UserStringError::BadAddress)?;
         let end = bytes.iter().position(|byte| *byte == 0);
         let part = &bytes[..end.unwrap_or(len)];
         buf.try_reserve(part.len())
