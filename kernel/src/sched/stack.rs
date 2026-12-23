@@ -78,20 +78,14 @@ unsafe fn fill(bottom: usize) {
 fn map(page: usize) -> bool {
     let root = paging::boot_root_table();
     // SAFETY: the table is valid, and only this function changes this region.
-    if unsafe { paging::get_pte_mut(root, page) }
-        .is_some_and(|entry| *entry & paging::PRESENT_FLAG != 0)
-    {
+    if unsafe { paging::get_pte_mut(root, page) }.is_some_and(|entry| paging::is_present(*entry)) {
         return true;
     }
     let Some(frame) = frame_allocator::allocate_frame() else {
         return false;
     };
-    let mut flags = paging::PRESENT_FLAG | paging::WRITABLE_FLAG;
-    if paging::nx_enabled() {
-        flags |= paging::NX_FLAG;
-    }
     // SAFETY: the frame is new, and nothing else uses this address.
-    let mapped = unsafe { paging::map_page(page, frame.start, PageFlags::from_raw(flags)) };
+    let mapped = unsafe { paging::map_page(page, frame.start, PageFlags::kernel_data()) };
     if mapped.is_err() {
         frame_allocator::free_frame(frame);
     }

@@ -32,9 +32,17 @@ Two Rust targets produce Ristux programs:
 | --- | --- |
 | `0x40000000` | Syscall trampoline used by the Rust `std` and `libc` ports |
 | `0x40100000` | Program image of in-tree tools |
-| `0x50000000`–`0x70000000` | `mmap` area (512 MiB) |
-| `0x70000000`–`0x78000000` | `brk` heap (128 MiB) |
-| `0x7e000000`–`0x7f000000` | Stack (16 MiB, lowest page unmapped) |
+| up to `0x70000000` | Program images, wherever they are linked to |
+| from `0x70000000` | `brk` heap, which ends at the next mapping |
+| from `0x100000000000` | Mappings for which the program does not choose the address |
+| the last 16 MiB before `0x7ffffffff000` | Stack |
+
+A program can map anything between `0x40000000` and `0x7ffffffff000`. Lower addresses,
+such as 0, always give a page fault.
+
+Memory is given out when it is first used, so a program may ask for more than it needs.
+A single request for writable memory that is larger than all memory of the computer
+gives `ENOMEM`. When memory runs out later, the program gets `SIGSEGV`.
 
 ## Process Startup
 
@@ -139,7 +147,7 @@ The current Linux-like syscall surface is:
 | 6 | `lstat` | Symlink metadata without final-target traversal. |
 | 7 | `poll` | Readiness for regular files, TTY, pipes, and sockets, up to 4096 descriptors. |
 | 8 | `lseek` | `SEEK_SET`, `SEEK_CUR`, and `SEEK_END`. Descriptors made by `dup` and `fork` share the position. `ESPIPE` for pipes and terminals. |
-| 9 | `mmap` | Anonymous, private file-backed, and shared file-backed mappings. |
+| 9 | `mmap` | Anonymous and file-backed mappings, private or shared. Children have the same shared memory. |
 | 10 | `mprotect` | No-access/read/read-write page permission changes. |
 | 11 | `munmap` | Unmaps page-aligned mmap ranges. |
 | 12 | `brk` | Sets the heap break. Threads share it, and lowering it unmaps memory, so callers must serialize their calls. |
@@ -264,7 +272,7 @@ The current Linux-like syscall surface is:
 | 186 | `gettid` | Current thread id. |
 | 200 | `tkill` | Signal for one thread. |
 | 201 | `time` | Seconds since Unix epoch. |
-| 202 | `futex` | `FUTEX_WAIT` with optional timeout, and `FUTEX_WAKE`. |
+| 202 | `futex` | `FUTEX_WAIT` with optional timeout, and `FUTEX_WAKE`. Works between processes that share the memory. |
 | 203 | `sched_setaffinity` | CPUs that a thread may use. At least one must exist. |
 | 204 | `sched_getaffinity` | CPUs that a thread may use and that exist. |
 | 213 | `epoll_create` | See `epoll_create1`. The size must be positive, and has no effect. |
@@ -512,4 +520,5 @@ These are explicit non-guarantees of the current ABI:
 - `fcntl` has no record locks (`F_SETLK`). `flock` works.
 - TCP has no selective acknowledgments, timestamps, or keep-alive, and there is no
   IPv6.
-- Shared anonymous memory (`MAP_SHARED | MAP_ANONYMOUS`) is not shared after `fork`.
+- Programs that map the same file on their own do not share the memory yet. Only a
+  parent and its children do.

@@ -12,7 +12,10 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use super::address_space::{self, UserAccess};
+use super::{
+    address_space::{self, UserAccess},
+    paging::PagingError,
+};
 use crate::sched;
 
 const CR4_UMIP: u64 = 1 << 11;
@@ -141,9 +144,10 @@ fn check(addr: usize, len: usize, access: UserAccess) -> UserResult<()> {
     let memory = sched::current()
         .and_then(|thread| thread.memory())
         .ok_or(UserError::Fault)?;
-    memory
-        .prepare(addr, len, access)
-        .map_err(|_| UserError::Fault)
+    memory.prepare(addr, len, access).map_err(|err| match err {
+        PagingError::OutOfFrames => UserError::OutOfMemory,
+        _ => UserError::Fault,
+    })
 }
 
 /// Whether the program can read this memory now.

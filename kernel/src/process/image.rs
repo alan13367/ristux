@@ -1,14 +1,16 @@
 //! Turns the file of a program into memory that is ready to run.
 
 use alloc::{string::String, vec::Vec};
-use core::{cmp, ptr};
 
 use crate::{
     fs::{self, At, VfsError},
     memory::{
-        address_space::{AddressSpace, USER_MMAP_START, UserAccess, UserProtection},
-        frame_allocator::{self, FRAME_SIZE},
-        paging,
+        address_space::{
+            AddressSpace, USER_HEAP_START, USER_STACK_BOTTOM, USER_STACK_TOP, UserAccess,
+            UserProtection,
+        },
+        frame_allocator::FRAME_SIZE,
+        paging::{self, PagingError},
     },
     security::{self, Credentials},
     userspace::elf,
@@ -55,6 +57,19 @@ pub enum ExecError {
     InvalidImage,
     TooManyArguments,
     OutOfMemory,
+}
+
+impl From<PagingError> for ExecError {
+    fn from(err: PagingError) -> Self {
+        match err {
+            PagingError::OutOfFrames
+            | PagingError::RefcountOverflow
+            | PagingError::RefcountUnavailable => Self::OutOfMemory,
+            PagingError::AlreadyMapped | PagingError::NotMapped | PagingError::HugePage => {
+                Self::InvalidImage
+            }
+        }
+    }
 }
 
 impl From<elf::ElfError> for ExecError {
@@ -131,7 +146,7 @@ pub fn load(
     credentials.suid = credentials.euid;
     credentials.sgid = credentials.egid;
 
-    let mut address_space = AddressSpace::new_kernel_clone().map_err(|_| ExecError::OutOfMemory)?;
+    let mut address_space = AddressSpace::new().map_err(|_| ExecError::OutOfMemory)?;
     match fill(&mut address_space, &data, &args, env) {
         Ok(start) => Ok(Image {
             name: path,
@@ -166,9 +181,7 @@ fn fill(
     }
     map_syscall_trampoline(address_space)?;
     let entry_address = usize::try_from(entry).map_err(|_| ExecError::InvalidImage)?;
-    if !address_space.allows_user(entry_address, 1, UserAccess::Execute) {
-        return Err(ExecError::InvalidImage);
-    }
+    address_space.prepare(entry_address, 1, UserAccess::Execute)?;
     let stack = set_up_stack(address_space, args, env)?;
     Ok(Start {
         entry,
@@ -273,15 +286,9 @@ fn set_up_stack(
     if bytes > MAX_ARGUMENT_BYTES {
         return Err(ExecError::TooManyArguments);
     }
-    let stack_top = paging::USER_STACK_TOP;
-    let stack_bottom = stack_top - FRAME_SIZE;
-    address_space
-        .map_zero_page(stack_bottom)
-        .map_err(|_| ExecError::OutOfMemory)?;
-    address_space.stack_bottom = stack_bottom;
-    address_space.stack_top = stack_top;
+    address_space.map_new(USER_STACK_BOTTOM..USER_STACK_TOP, UserProtection::ReadWrite)?;
 
-    let mut sp = stack_top;
+    let mut sp = USER_STACK_TOP;
     let mut push_all = |texts: &[String]| {
         let mut pointers = Vec::new();
         pointers
@@ -299,7 +306,6 @@ fn set_up_stack(
     let argv_ptr = push_stack_pointers(address_space, &mut sp, &arg_ptrs)?;
 
     sp = (sp & !0xf).checked_sub(8).ok_or(ExecError::OutOfMemory)?;
-    ensure_stack_mapping(address_space, sp, 8)?;
     Ok(StackSetup {
         stack_top: sp,
         argc: args.len(),
@@ -322,7 +328,7 @@ fn push_stack_pointers(
     for pointer in pointers.iter().chain(&[0]) {
         list.extend_from_slice(&pointer.to_le_bytes());
     }
-    write_stack(address_space, *sp, &list)?;
+    address_space.write(*sp, &list)?;
     Ok(*sp)
 }
 
@@ -336,79 +342,26 @@ fn push_stack_string(
         .checked_sub(bytes.len().checked_add(1).ok_or(ExecError::OutOfMemory)?)
         .ok_or(ExecError::OutOfMemory)?;
     // The byte after it is already zero, because the stack is new.
-    ensure_stack_mapping(address_space, *sp, bytes.len() + 1)?;
-    write_stack(address_space, *sp, bytes)?;
+    address_space.write(*sp, bytes)?;
     Ok(*sp)
 }
 
-fn write_stack(
-    address_space: &mut AddressSpace,
-    addr: usize,
-    bytes: &[u8],
-) -> Result<(), ExecError> {
-    ensure_stack_mapping(address_space, addr, bytes.len())?;
-    address_space
-        .write(addr, bytes)
-        .map_err(|_| ExecError::OutOfMemory)
-}
-
-fn ensure_stack_mapping(
-    address_space: &mut AddressSpace,
-    addr: usize,
-    len: usize,
-) -> Result<(), ExecError> {
-    let end = addr.checked_add(len.max(1)).ok_or(ExecError::OutOfMemory)?;
-    let mut page = paging::align_down(addr, FRAME_SIZE);
-    let page_end = paging::checked_align_up(end, FRAME_SIZE).ok_or(ExecError::OutOfMemory)?;
-    while page < page_end {
-        let page_limit = page.checked_add(FRAME_SIZE).ok_or(ExecError::OutOfMemory)?;
-        if page <= paging::USER_STACK_GUARD || page_limit > paging::USER_STACK_TOP {
-            return Err(ExecError::OutOfMemory);
-        }
-        if !address_space.is_user_mapped(page) {
-            address_space
-                .map_zero_page(page)
-                .map_err(|_| ExecError::OutOfMemory)?;
-        }
-        if page < address_space.stack_bottom {
-            address_space.stack_bottom = page;
-        }
-        page += FRAME_SIZE;
-    }
-    Ok(())
-}
-
 fn map_syscall_trampoline(address_space: &mut AddressSpace) -> Result<(), ExecError> {
-    if address_space.is_user_mapped(SYSCALL_TRAMPOLINE_BASE) {
-        return Err(ExecError::InvalidImage);
+    let mut code = [0xcc; SYSCALL_TRAMPOLINE_STUBS.len() * SYSCALL_TRAMPOLINE_STRIDE];
+    for (place, stub) in code
+        .chunks_exact_mut(SYSCALL_TRAMPOLINE_STRIDE)
+        .zip(SYSCALL_TRAMPOLINE_STUBS)
+    {
+        place[..stub.len()].copy_from_slice(stub);
     }
-
-    let frame = frame_allocator::allocate_frame().ok_or(ExecError::OutOfMemory)?;
-    unsafe {
-        let frame_ptr = paging::phys_to_virt(frame.start) as *mut u8;
-        ptr::write_bytes(frame_ptr, 0xcc, FRAME_SIZE);
-        for (index, stub) in SYSCALL_TRAMPOLINE_STUBS.iter().enumerate() {
-            let offset = index * SYSCALL_TRAMPOLINE_STRIDE;
-            if offset + stub.len() > FRAME_SIZE {
-                frame_allocator::free_frame(frame);
-                return Err(ExecError::InvalidImage);
-            }
-            ptr::copy_nonoverlapping(stub.as_ptr(), frame_ptr.add(offset), stub.len());
-        }
-        if let Err(err) = address_space.map_owned_user_page(
-            SYSCALL_TRAMPOLINE_BASE,
-            frame,
-            UserProtection::ReadExecute,
-        ) {
-            frame_allocator::free_frame(frame);
-            return match err {
-                paging::PagingError::OutOfFrames
-                | paging::PagingError::RefcountOverflow
-                | paging::PagingError::RefcountUnavailable => Err(ExecError::OutOfMemory),
-                _ => Err(ExecError::InvalidImage),
-            };
-        }
-    }
+    let range = SYSCALL_TRAMPOLINE_BASE..SYSCALL_TRAMPOLINE_BASE + FRAME_SIZE;
+    address_space.map_new(range, UserProtection::ReadWrite)?;
+    address_space.write(SYSCALL_TRAMPOLINE_BASE, &code)?;
+    address_space.protect(
+        SYSCALL_TRAMPOLINE_BASE,
+        FRAME_SIZE,
+        UserProtection::ReadExecute,
+    )?;
     Ok(())
 }
 
@@ -419,77 +372,29 @@ fn map_elf_segment(
     const PF_X: u32 = 0x1;
     const PF_W: u32 = 0x2;
 
-    let segment_start = segment.vaddr;
-    let segment_end = segment_start
-        .checked_add(segment.mem_size)
-        .ok_or(ExecError::InvalidImage)?;
-    if segment_start == segment_end {
+    if segment.mem_size == 0 {
         return Ok(());
     }
-
-    let file_end = segment_start
-        .checked_add(segment.file_bytes.len())
+    let end = segment
+        .vaddr
+        .checked_add(segment.mem_size)
+        .and_then(|end| paging::checked_align_up(end, FRAME_SIZE))
+        .filter(|end| *end <= USER_HEAP_START)
         .ok_or(ExecError::InvalidImage)?;
-    let map_start = paging::align_down(segment_start, FRAME_SIZE);
-    let map_end =
-        paging::checked_align_up(segment_end, FRAME_SIZE).ok_or(ExecError::InvalidImage)?;
-    if map_end > USER_MMAP_START {
+    if segment.file_bytes.len() > segment.mem_size {
         return Err(ExecError::InvalidImage);
     }
-    let writable = segment.flags & PF_W != 0;
-    let executable = segment.flags & PF_X != 0;
-    if writable && executable {
-        return Err(ExecError::InvalidImage);
-    }
-    let protection = if writable {
-        UserProtection::ReadWrite
-    } else if executable {
-        UserProtection::ReadExecute
-    } else {
-        UserProtection::ReadOnly
+    let protection = match (segment.flags & PF_W != 0, segment.flags & PF_X != 0) {
+        (true, true) => return Err(ExecError::InvalidImage),
+        (true, false) => UserProtection::ReadWrite,
+        (false, true) => UserProtection::ReadExecute,
+        (false, false) => UserProtection::ReadOnly,
     };
-    let mut mapped = Vec::new();
-    mapped
-        .try_reserve_exact((map_end - map_start) / FRAME_SIZE)
-        .map_err(|_| ExecError::OutOfMemory)?;
-
-    for page in (map_start..map_end).step_by(FRAME_SIZE) {
-        if address_space.is_user_mapped(page) {
-            for mapped_page in mapped {
-                let _ = address_space.unmap_user_page(mapped_page);
-            }
-            return Err(ExecError::InvalidImage);
-        }
-        let frame = frame_allocator::allocate_frame().ok_or(ExecError::OutOfMemory)?;
-        unsafe {
-            let frame_ptr = paging::phys_to_virt(frame.start) as *mut u8;
-            ptr::write_bytes(frame_ptr, 0, FRAME_SIZE);
-            let page_end = page + FRAME_SIZE;
-            let copy_start = cmp::max(page, segment_start);
-            let copy_end = cmp::min(page_end, file_end);
-            if copy_start < copy_end {
-                let source_offset = copy_start - segment_start;
-                let target_offset = copy_start - page;
-                ptr::copy_nonoverlapping(
-                    segment.file_bytes.as_ptr().add(source_offset),
-                    frame_ptr.add(target_offset),
-                    copy_end - copy_start,
-                );
-            }
-            if let Err(err) = address_space.map_owned_user_page(page, frame, protection) {
-                frame_allocator::free_frame(frame);
-                for mapped_page in mapped {
-                    let _ = address_space.unmap_user_page(mapped_page);
-                }
-                return match err {
-                    paging::PagingError::OutOfFrames
-                    | paging::PagingError::RefcountOverflow
-                    | paging::PagingError::RefcountUnavailable => Err(ExecError::OutOfMemory),
-                    _ => Err(ExecError::InvalidImage),
-                };
-            }
-        }
-        mapped.push(page);
+    let start = paging::align_down(segment.vaddr, FRAME_SIZE);
+    address_space.map_new(start..end, UserProtection::ReadWrite)?;
+    address_space.write(segment.vaddr, segment.file_bytes)?;
+    if protection != UserProtection::ReadWrite {
+        address_space.protect(start, end - start, protection)?;
     }
     Ok(())
 }

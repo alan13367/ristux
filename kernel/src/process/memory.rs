@@ -7,10 +7,10 @@ use super::MmapError;
 use crate::{
     fs::{File, VfsError},
     memory::{
-        address_space::{AddressSpace, UserAccess, UserProtection, is_user_range},
+        address_space::{AddressSpace, Backing, SharedMemory, UserAccess, UserProtection},
         paging::PagingError,
     },
-    sched,
+    sched::{self, Event},
     sync::mutex::{Mutex, Rank},
 };
 
@@ -66,13 +66,25 @@ impl Memory {
     /// A copy for a new process.
     pub fn copy(&self) -> Result<Arc<Self>, PagingError> {
         let shared = self.shared.lock().clone();
-        let space = self.space.lock().clone_full_copy()?;
+        let space = self.space.lock().copy()?;
         Ok(Self::with_shared(space, shared))
     }
 
     /// Makes memory usable in one way, if the program may use it so.
     pub fn prepare(&self, addr: usize, len: usize, access: UserAccess) -> Result<(), PagingError> {
         self.space.lock().prepare(addr, len, access)
+    }
+
+    /// What tells the futex at an address apart from all others. Programs that share the
+    /// memory get the same.
+    pub fn futex(&self, addr: usize) -> Event {
+        match self.space.lock().shared_address(addr) {
+            Some(addr) => Event::Futex { root: 0, addr },
+            None => Event::Futex {
+                root: self.root,
+                addr,
+            },
+        }
     }
 
     /// Writes the changes in a range back to the files.
@@ -207,8 +219,7 @@ pub fn handle_page_fault(fault_addr: usize, error_code: u64) -> bool {
     } else {
         UserAccess::Read
     };
-    is_user_range(fault_addr, 1)
-        && current().is_ok_and(|memory| memory.prepare(fault_addr, 1, access).is_ok())
+    current().is_ok_and(|memory| memory.prepare(fault_addr, 1, access).is_ok())
 }
 
 pub fn current_heap_break() -> usize {
@@ -218,42 +229,45 @@ pub fn current_heap_break() -> usize {
 pub fn brk(new_break: usize) -> Result<usize, MmapError> {
     let memory = current()?;
     let mut space = memory.space.lock();
-    space.grow_heap(new_break)?;
+    space.set_heap_break(new_break)?;
     Ok(space.heap_break)
 }
 
-pub fn mmap_anonymous(
-    hint: usize,
-    len: usize,
-    protection: UserProtection,
-) -> Result<usize, MmapError> {
-    let memory = current()?;
-    let addr = memory.space.lock().map_anonymous(hint, len, protection)?;
-    Ok(addr)
+/// Where a program wants a mapping.
+#[derive(Clone, Copy)]
+pub enum Place {
+    /// There if it is free, and anywhere else if not.
+    Near(usize),
+    /// Exactly there, in place of what is there now.
+    Exactly(usize),
 }
 
-pub fn mmap_anonymous_eager(
-    hint: usize,
+/// Adds memory full of zeros. If it is shared, the children of the program have the same.
+pub fn mmap(
+    place: Place,
     len: usize,
     protection: UserProtection,
+    is_shared: bool,
 ) -> Result<usize, MmapError> {
     let memory = current()?;
-    let addr = memory
-        .space
-        .lock()
-        .map_anonymous_eager(hint, len, protection)?;
-    Ok(addr)
-}
-
-pub fn mmap_fixed(addr: usize, len: usize, protection: UserProtection) -> Result<usize, MmapError> {
-    current()?.replace_range(addr, len, |space| {
-        space.map_fixed(addr, len, protection).map(|_| ())
-    })?;
-    Ok(addr)
+    let backing = if is_shared {
+        Backing::Shared(SharedMemory::new(len)?, 0)
+    } else {
+        Backing::Private
+    };
+    match place {
+        Place::Near(hint) => Ok(memory.space.lock().map(hint, len, protection, backing)?),
+        Place::Exactly(addr) => {
+            memory.replace_range(addr, len, |space| {
+                space.map_fixed(addr, len, protection, backing)
+            })?;
+            Ok(addr)
+        }
+    }
 }
 
 pub fn munmap(addr: usize, len: usize) -> Result<(), MmapError> {
-    current()?.replace_range(addr, len, |space| space.unmap_user_range(addr, len))
+    current()?.replace_range(addr, len, |space| space.unmap(addr, len))
 }
 
 pub fn map_shared(
@@ -303,10 +317,9 @@ pub fn mprotect(addr: usize, len: usize, protection: UserProtection) -> Result<(
         }
     }
     let mut shared = memory.shared.lock();
-    memory
-        .space
-        .lock()
-        .protect_user_range(addr, len, protection)?;
+    let result = memory.space.lock().protect(addr, len, protection);
+    // As on Linux, a hole in the range counts as missing memory.
+    result.map_err(|_| MmapError::OutOfMemory)?;
     if protection.allows_write() {
         for mapping in shared
             .iter_mut()

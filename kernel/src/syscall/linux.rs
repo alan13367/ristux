@@ -21,11 +21,11 @@ use crate::{
     arch::x86_64::idt::TrapFrame,
     fs::{self, DeviceKind, File, VfsError},
     memory::{
-        address_space::{USER_MMAP_END, USER_MMAP_START, UserProtection},
+        address_space::{USER_END, UserProtection},
         frame_allocator::FRAME_SIZE,
         uaccess,
     },
-    process,
+    process::{self, Place},
     sync::spinlock::SpinLock,
 };
 
@@ -314,7 +314,7 @@ const MAP_PRIVATE: i32 = 0x02;
 const MAP_FIXED: i32 = 0x10;
 const RISTUX_MAP_FIXED: i32 = 0x04;
 const MAP_ANONYMOUS: i32 = 0x20;
-const USER_ADDRESS_TOP: usize = 0x8000_0000;
+const USER_ADDRESS_TOP: usize = USER_END;
 const CLONE_SIGNAL_MASK: u64 = 0xff;
 const CLONE_VM: u64 = 0x0000_0100;
 const CLONE_FS: u64 = 0x0000_0200;
@@ -1193,7 +1193,7 @@ fn linux_mmap(
         return Err(EINVAL);
     }
     let length = page_aligned_len(len)?;
-    if length > USER_MMAP_END - USER_MMAP_START {
+    if length > USER_END {
         return Err(ENOMEM);
     }
 
@@ -1225,16 +1225,15 @@ fn linux_mmap(
     } else {
         protection
     };
-    let mapped = if mmap_has_fixed(flags) {
+    let place = if mmap_has_fixed(flags) {
         if addr == 0 || addr % FRAME_SIZE != 0 {
             return Err(EINVAL);
         }
-        process::mmap_fixed(addr, length, initial_protection).map_err(map_mmap_error)?
-    } else if file_mapping.is_some() {
-        process::mmap_anonymous_eager(addr, length, initial_protection).map_err(map_mmap_error)?
+        Place::Exactly(addr)
     } else {
-        process::mmap_anonymous(addr, length, initial_protection).map_err(map_mmap_error)?
+        Place::Near(addr)
     };
+    let mapped = process::mmap(place, length, initial_protection, shared).map_err(map_mmap_error)?;
     if let Some((file, file_offset)) = file_mapping {
         if let Err(err) = copy_file_to_mapping(&file, mapped, length, file_offset) {
             let _ = process::munmap(mapped, length);

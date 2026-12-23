@@ -122,7 +122,10 @@ long_mode_start:
     mov gs, ax
     mov ss, ax
 
+    /* The low addresses belong to the programs later, but this stack stays in use. */
     mov rsp, offset boot_stack_top
+    movabs rax, 0xffffffff80000000
+    add rsp, rax
     xor rbp, rbp
 
     mov edi, dword ptr [multiboot_magic]

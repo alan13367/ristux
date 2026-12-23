@@ -1,5 +1,6 @@
 use core::{fmt, fmt::Write, ptr};
 
+use crate::memory::paging::KERNEL_HIGH_BASE;
 use crate::{
     arch::x86_64::port,
     drivers::{
@@ -13,7 +14,8 @@ const BUFFER_HEIGHT: usize = 25;
 const BUFFER_WIDTH: usize = 80;
 const BUFFER_CELLS: usize = BUFFER_HEIGHT * BUFFER_WIDTH;
 const TEXT_HEIGHT: usize = BUFFER_HEIGHT - 1;
-const VGA_BUFFER: *mut VgaChar = 0xb8000 as *mut VgaChar;
+/// The low address itself is only visible until the first program runs.
+const VGA_BUFFER: *mut VgaChar = (KERNEL_HIGH_BASE + 0xb8000) as *mut VgaChar;
 const VGA_CRTC_INDEX: u16 = 0x3d4;
 const VGA_CRTC_DATA: u16 = 0x3d5;
 const DEFAULT_COLOR: u8 = 0x0f;

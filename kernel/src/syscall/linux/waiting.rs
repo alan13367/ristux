@@ -452,7 +452,7 @@ fn sleep(deadline: u64, remaining: usize) -> Result<u64, i64> {
 pub(super) fn futex(addr: usize, op: i32, value: i32, timeout: usize) -> Result<u64, i64> {
     const FUTEX_WAIT: i32 = 0;
     const FUTEX_WAKE: i32 = 1;
-    /// Memory that several programs share has no futexes yet, so it changes nothing.
+    /// The kernel finds out itself whether other programs have the same memory.
     const FUTEX_PRIVATE_FLAG: i32 = 0x80;
 
     if addr % 4 != 0 {
@@ -462,14 +462,12 @@ pub(super) fn futex(addr: usize, op: i32, value: i32, timeout: usize) -> Result<
     let memory = sched::current()
         .and_then(|thread| thread.memory())
         .ok_or(EFAULT)?;
-    let event = Event::Futex {
-        root: memory.root(),
-        addr,
-    };
+    // This also makes sure that the page exists.
+    read()?;
+    let event = memory.futex(addr);
     match op & !FUTEX_PRIVATE_FLAG {
         FUTEX_WAKE => {
             let limit = usize::try_from(value).map_err(|_| EINVAL)?;
-            read()?;
             Ok(sched::notify_some(event, limit) as u64)
         }
         FUTEX_WAIT => {

@@ -768,8 +768,7 @@ pub fn exit_thread(status: i32) -> ! {
         && uaccess::write_bytes(addr, &[0; 4]).is_ok()
         && let Some(memory) = sched::current().and_then(Thread::memory)
     {
-        let root = memory.root();
-        sched::notify_some(Event::Futex { root, addr }, usize::MAX);
+        sched::notify_some(memory.futex(addr), usize::MAX);
     }
     let ended = with_current_thread(|process, index| {
         let thread = &mut process.threads[index];
