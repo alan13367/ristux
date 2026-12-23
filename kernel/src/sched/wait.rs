@@ -107,6 +107,24 @@ pub fn changes(event: Event) -> u64 {
     CHANGES[event.bucket()].load(Ordering::SeqCst)
 }
 
+/// Shows who waits for what, to find out why something does not go on.
+pub fn report() {
+    for bucket in &WAITERS {
+        for waiter in bucket.lock().iter() {
+            crate::println!(
+                "  waits for {:?}{}: {}",
+                waiter.event,
+                if waiter.was_notified {
+                    " (notified)"
+                } else {
+                    ""
+                },
+                waiter.thread
+            );
+        }
+    }
+}
+
 /// Wakes the thread that waits longest and does not yet know about the event.
 pub fn notify_one(event: Event) {
     let mut waiters = event.waiters().lock();

@@ -1635,6 +1635,28 @@ pub fn alarm(seconds: u32) -> isize {
 }
 
 /// Both times are in microseconds.
+/// A lock for a part of a file, as `fcntl` knows it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Flock {
+    pub kind: i16,
+    pub whence: i16,
+    pub start: i64,
+    pub len: i64,
+    pub pid: i32,
+}
+
+pub fn fcntl_lock(fd: i32, command: i32, lock: &mut Flock) -> isize {
+    unsafe {
+        syscall3(
+            NR_FCNTL,
+            fd as usize,
+            command as usize,
+            core::ptr::from_mut(lock) as usize,
+        )
+    }
+}
+
 pub fn setitimer(interval: u64, first: u64) -> isize {
     let parts = |micros: u64| [micros / 1_000_000, micros % 1_000_000];
     let value = [parts(interval), parts(first)];

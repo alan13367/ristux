@@ -4,6 +4,7 @@ use alloc::sync::Arc;
 use core::{
     arch::global_asm,
     cell::UnsafeCell,
+    fmt,
     sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
@@ -113,6 +114,31 @@ pub struct Thread {
     pub(super) gs_base: AtomicU64,
     pub(super) stack: Option<KernelStack>,
     pub(super) context: UnsafeCell<Context>,
+}
+
+impl fmt::Display for Thread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let flag = |flag: &AtomicBool, name| {
+            if flag.load(Ordering::Relaxed) {
+                name
+            } else {
+                ""
+            }
+        };
+        write!(
+            f,
+            "thread {} of process {}, state {}, CPU {}{}{}{}{}, mutexes {:#x}",
+            self.id.load(Ordering::Relaxed),
+            self.process,
+            self.state.load(Ordering::Relaxed),
+            self.cpu.load(Ordering::Relaxed),
+            flag(&self.is_queued, ", queued"),
+            flag(&self.is_moving, ", moving"),
+            flag(&self.on_cpu, ", on CPU"),
+            flag(&self.is_interrupted, ", interrupted"),
+            self.mutexes.load(Ordering::Relaxed),
+        )
+    }
 }
 
 // SAFETY: only `context` has no lock, and only one CPU at a time uses it.

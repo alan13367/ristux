@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use super::{Process, with_current, with_current_read};
 use crate::{
-    fs::{File, FsResult, Terminal, VfsError},
+    fs::{self, File, FsResult, Terminal, VfsError},
     security::Credentials,
 };
 
@@ -119,6 +119,10 @@ impl FileTable {
         Ok(self.descriptors.remove(index).file)
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = &File> {
+        self.descriptors.iter().map(|descriptor| &descriptor.file)
+    }
+
     /// Removes the files that a new program must not get.
     pub fn take_close_on_exec(&mut self) -> Self {
         let descriptors = core::mem::take(&mut self.descriptors);
@@ -179,16 +183,28 @@ pub fn add_file_from(minimum: usize, file: File, close_on_exec: bool) -> FsResul
 /// Gives a file a certain number, and closes the file that had it.
 pub fn replace_file(number: usize, file: File, close_on_exec: bool) -> FsResult<()> {
     let shared = file.clone();
-    let _old = change(|process| {
+    let old = change(|process| {
         let limit = process.fd_limit();
         process.files.replace(number, shared, close_on_exec, limit)
     })?;
+    old.iter().for_each(release_records);
     Ok(())
 }
 
 pub fn close_file(number: usize) -> FsResult<()> {
-    let _closed = change(|process| process.files.remove(number))?;
+    let closed = change(|process| process.files.remove(number))?;
+    release_records(&closed);
     Ok(())
+}
+
+/// A process loses its locks in parts of a file with any descriptor that it closes, even
+/// if it has others.
+pub(super) fn release_records(closed: &File) {
+    if let Some(pid) = super::current_pid()
+        && closed.special().is_none()
+    {
+        fs::release_records(pid, Some(closed));
+    }
 }
 
 pub fn close_on_exec(number: usize) -> FsResult<bool> {

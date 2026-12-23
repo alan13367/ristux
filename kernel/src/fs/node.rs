@@ -139,6 +139,8 @@ pub enum VfsError {
     CrossDevice,
     ReadOnly,
     Busy,
+    /// Waiting would never end.
+    Deadlock,
     NoDevice,
     Io,
 }
@@ -169,6 +171,7 @@ impl fmt::Display for VfsError {
             Self::CrossDevice => "not on the same filesystem",
             Self::ReadOnly => "read-only filesystem",
             Self::Busy => "in use",
+            Self::Deadlock => "would wait forever",
             Self::NoDevice => "no such device",
             Self::Io => "input/output error",
         })

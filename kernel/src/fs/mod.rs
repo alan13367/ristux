@@ -5,10 +5,12 @@ pub mod node;
 pub mod pipe;
 pub mod procfs;
 pub mod pty;
+pub mod records;
 pub mod special;
 pub mod timer;
 pub mod vfs;
 pub mod watch;
 
 pub use node::{DeviceKind, FsResult, NewContent, NewTimes, NodeKind, VfsError, VolumeStats};
+pub use records::{ByteRange, LockOwner, Record};
 pub use vfs::*;

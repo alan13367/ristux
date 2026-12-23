@@ -4,8 +4,8 @@ use alloc::{string::String, sync::Arc};
 
 use super::*;
 use crate::fs::{
-    At, File, LockKind, NewContent, NewTimes, NodeKind, OpenOptions, SetTimes, Stat, VfsError,
-    VolumeStats, counter::Counter, special::Special,
+    At, ByteRange, File, LockKind, LockOwner, NewContent, NewTimes, NodeKind, OpenOptions, Record,
+    SetTimes, Stat, VfsError, VolumeStats, counter::Counter, special::Special,
 };
 use crate::security::Access;
 
@@ -139,6 +139,7 @@ pub(super) fn errno(err: VfsError) -> i64 {
         VfsError::CrossDevice => EXDEV,
         VfsError::ReadOnly => EROFS,
         VfsError::Busy => EBUSY,
+        VfsError::Deadlock => EDEADLK,
         VfsError::NoDevice => ENXIO,
         VfsError::Io => EIO,
     }
@@ -607,10 +608,21 @@ pub(super) fn fcntl(fd: usize, cmd: i32, arg: u64) -> Result<u64, i64> {
     const F_SETFD: i32 = 2;
     const F_GETFL: i32 = 3;
     const F_SETFL: i32 = 4;
+    const F_GETLK: i32 = 5;
+    const F_SETLK: i32 = 6;
+    const F_SETLKW: i32 = 7;
+    const F_OFD_GETLK: i32 = 36;
+    const F_OFD_SETLK: i32 = 37;
+    const F_OFD_SETLKW: i32 = 38;
     const F_DUPFD_CLOEXEC: i32 = 1030;
 
     let file = file(fd)?;
     match cmd {
+        F_GETLK | F_OFD_GETLK => find_record(&file, arg as usize, cmd == F_OFD_GETLK),
+        F_SETLK | F_SETLKW => set_record(fd, &file, arg as usize, cmd == F_SETLKW, false),
+        F_OFD_SETLK | F_OFD_SETLKW => {
+            set_record(fd, &file, arg as usize, cmd == F_OFD_SETLKW, true)
+        }
         F_DUPFD | F_DUPFD_CLOEXEC => {
             let minimum = usize::try_from(arg).map_err(|_| EINVAL)?;
             if minimum >= process::MAX_FDS {
@@ -631,6 +643,130 @@ pub(super) fn fcntl(fd: usize, cmd: i32, arg: u64) -> Result<u64, i64> {
         }
         _ => Err(EINVAL),
     }
+}
+
+/// Size of `struct flock`, and the kinds of locks in it.
+const FLOCK_SIZE: usize = 32;
+const F_RDLCK: i16 = 0;
+const F_WRLCK: i16 = 1;
+const F_UNLCK: i16 = 2;
+
+/// Reads a `struct flock`: the lock, with no kind for one that is given back.
+fn read_record(
+    file: &File,
+    address: usize,
+    is_shared: bool,
+) -> Result<(LockOwner, ByteRange, Option<LockKind>), i64> {
+    const SEEK_SET: i16 = 0;
+    const SEEK_CUR: i16 = 1;
+    const SEEK_END: i16 = 2;
+    let bytes = uaccess::read_array::<FLOCK_SIZE>(address)?;
+    let short = |at: usize| i16::from_le_bytes([bytes[at], bytes[at + 1]]);
+    let long = |at: usize| {
+        let mut value = [0; 8];
+        value.copy_from_slice(&bytes[at..at + 8]);
+        i64::from_le_bytes(value)
+    };
+    let kind = match short(0) {
+        F_RDLCK => Some(LockKind::Shared),
+        F_WRLCK => Some(LockKind::Exclusive),
+        F_UNLCK => None,
+        _ => return Err(EINVAL),
+    };
+    let base = match short(2) {
+        SEEK_SET => 0,
+        SEEK_CUR => file.seek(0, 1).map_err(errno)? as i64,
+        SEEK_END => file.stat().map_err(errno)?.info.size as i64,
+        _ => return Err(EINVAL),
+    };
+    let (offset, len) = (long(8), long(16));
+    let start = base.checked_add(offset).ok_or(EOVERFLOW)?;
+    let (start, end) = match len {
+        0 => (start, None),
+        1.. => (start, Some(start.checked_add(len).ok_or(EOVERFLOW)?)),
+        // A negative length means the bytes before.
+        _ => (start.checked_add(len).ok_or(EINVAL)?, Some(start)),
+    };
+    let start = u64::try_from(start).map_err(|_| EINVAL)?;
+    let range = ByteRange {
+        start,
+        end: end.map_or(u64::MAX, |end| end as u64),
+    };
+    let owner = if is_shared {
+        // Such a lock belongs to no process.
+        if bytes[24..28] != [0; 4] {
+            return Err(EINVAL);
+        }
+        file.as_lock_owner().map_err(errno)?
+    } else {
+        LockOwner::Process(process::current_pid().ok_or(ESRCH)?)
+    };
+    Ok((owner, range, kind))
+}
+
+/// Tells which lock is in the way of another one.
+fn find_record(file: &File, address: usize, is_shared: bool) -> Result<u64, i64> {
+    let (owner, range, kind) = read_record(file, address, is_shared)?;
+    let kind = kind.ok_or(EINVAL)?;
+    let wanted = Record { owner, range, kind };
+    let Some(held) = file.find_record(&wanted).map_err(errno)? else {
+        uaccess::write_bytes(address, &F_UNLCK.to_le_bytes())?;
+        return Ok(0);
+    };
+    let kind = match held.kind {
+        LockKind::Shared => F_RDLCK,
+        LockKind::Exclusive => F_WRLCK,
+    };
+    let len = match held.range.end {
+        u64::MAX => 0,
+        end => end - held.range.start,
+    };
+    let pid = match held.owner {
+        LockOwner::Process(pid) => pid as i32,
+        LockOwner::OpenFile(_) => -1,
+    };
+    let mut bytes = [0; FLOCK_SIZE];
+    bytes[..2].copy_from_slice(&kind.to_le_bytes());
+    bytes[8..16].copy_from_slice(&held.range.start.to_le_bytes());
+    bytes[16..24].copy_from_slice(&len.to_le_bytes());
+    bytes[24..28].copy_from_slice(&pid.to_le_bytes());
+    uaccess::write_bytes(address, &bytes)?;
+    Ok(0)
+}
+
+fn set_record(
+    fd: usize,
+    file: &File,
+    address: usize,
+    waits: bool,
+    is_shared: bool,
+) -> Result<u64, i64> {
+    let (owner, range, kind) = read_record(file, address, is_shared)?;
+    let Some(kind) = kind else {
+        return done(file.remove_record(owner, range));
+    };
+    let wanted = Record { owner, range, kind };
+    if waits {
+        let tid = process::current_tid().ok_or(ESRCH)?;
+        let waiter = match owner {
+            LockOwner::Process(pid) => Some((pid, tid)),
+            LockOwner::OpenFile(_) => None,
+        };
+        let result = waiting::wait_for_lock(|| file.add_record(wanted, waiter));
+        if waiter.is_some() {
+            fs::end_record_wait(tid);
+        }
+        result?.map_err(errno)?;
+    } else {
+        file.add_record(wanted, None).map_err(errno)?;
+    }
+    // Another thread may have closed the descriptor meanwhile, before there was a lock to
+    // release. Then nothing would ever release it.
+    if !is_shared && !process::file(fd).is_ok_and(|now| now.is_same(file)) {
+        file.remove_record(owner, range).map_err(errno)?;
+        return Err(EBADF);
+    }
+    Ok(0)
 }
 
 pub(super) fn flock(fd: usize, operation: i32) -> Result<u64, i64> {

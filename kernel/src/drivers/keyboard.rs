@@ -1,3 +1,5 @@
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use crate::{arch::x86_64::port, sync::spinlock::SpinLock};
 
 const BUFFER_LEN: usize = 64;
@@ -64,8 +66,24 @@ pub fn push_scancode(scancode: u8) {
     SCANCODES.lock().push(scancode);
 }
 
+/// Ctrl and Scroll Lock show what all threads do, as on Linux, also if nothing else
+/// reacts any more.
+fn look_for_report(scancode: u8) {
+    const CTRL: u8 = 0x1d;
+    const SCROLL_LOCK: u8 = 0x46;
+    const RELEASED: u8 = 0x80;
+    static HAS_CTRL: AtomicBool = AtomicBool::new(false);
+    match scancode {
+        CTRL => HAS_CTRL.store(true, Ordering::Relaxed),
+        scancode if scancode == CTRL | RELEASED => HAS_CTRL.store(false, Ordering::Relaxed),
+        SCROLL_LOCK if HAS_CTRL.load(Ordering::Relaxed) => crate::sched::report(),
+        _ => {}
+    }
+}
+
 /// Handles a scancode from any keyboard.
 pub fn receive(scancode: u8) {
+    look_for_report(scancode);
     crate::entropy::mix_interrupt_sample(scancode.into());
     push_scancode(scancode);
     crate::tty::input_scancode(scancode);

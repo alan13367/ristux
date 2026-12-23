@@ -984,6 +984,27 @@ pub fn stats() -> SchedStats {
     }
 }
 
+/// Shows on the console what the CPUs do and what threads wait for. An interrupt calls
+/// this when the user asks for it.
+pub fn report() {
+    let now = crate::time::uptime_nanos();
+    crate::println!("Threads after {} ms:", now / 1_000_000);
+    for cpu in online() {
+        let queue = cpu.queue.lock();
+        // SAFETY: with the lock of its queue, the CPU cannot give up this thread.
+        let current = unsafe { &*cpu.current.load(Ordering::SeqCst) };
+        crate::println!(
+            "  CPU {}: {}, {} waiting, needs choice {}, timer in {} us",
+            cpu.index(),
+            current,
+            queue.waiting(),
+            cpu.needs_schedule.load(Ordering::Relaxed),
+            cpu.timer.load(Ordering::Relaxed).saturating_sub(now) / 1000
+        );
+    }
+    wait::report();
+}
+
 /// Two threads of the kernel take turns, and one of them also sleeps for a while.
 pub fn self_test() -> bool {
     const ROUNDS: usize = 100;

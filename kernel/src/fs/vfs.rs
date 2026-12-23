@@ -28,11 +28,13 @@ use super::{
     pipe::Pipe,
     procfs, pty,
     pty::Pty,
+    records::{self, ByteRange, LockOwner, Record, Records},
     special::Special,
 };
 use crate::{
     drivers,
     initrd::Initrd,
+    process::Pid,
     sched::{self, Event},
     security,
     security::{Access, Credentials, FileMetadata},
@@ -252,6 +254,7 @@ pub struct Vfs {
     /// The pipes that have a name and are open.
     fifos: Vec<(NodeRef, usize)>,
     ptys: Vec<Option<Pty>>,
+    records: Records<NodeRef>,
 }
 
 /// Calls a method of the filesystem, or returns `$proc` for `/proc`.
@@ -364,6 +367,7 @@ impl Vfs {
             open: Vec::new(),
             pipes: Vec::new(),
             fifos: Vec::new(),
+            records: Records::new(),
             ptys: Vec::new(),
         };
         vfs.root = vfs.add_mount(memory_mount("rootfs", 0o755));
@@ -1007,7 +1011,9 @@ impl Vfs {
 
     fn close(&mut self, index: usize) -> FsResult<()> {
         let file = self.open[index].take().ok_or(VfsError::BadFd)?;
-        if file.lock.is_some() {
+        let had_records =
+            !self.records.is_empty() && self.records.release(LockOwner::OpenFile(index), None);
+        if file.lock.is_some() || had_records {
             sched::notify(Event::FileLock);
         }
         let event = file.object.event();
@@ -1453,6 +1459,21 @@ impl Vfs {
         Ok(())
     }
 
+    /// The file that has locks for its parts, and what a lock of this kind needs.
+    fn record_node(&self, handle: &File, kind: Option<LockKind>) -> FsResult<NodeRef> {
+        let file = self.file(handle)?;
+        let is_allowed = match kind {
+            Some(LockKind::Shared) => file.read,
+            Some(LockKind::Exclusive) => file.write,
+            None => true,
+        };
+        match file.object {
+            Object::Node(node, NodeKind::File) if is_allowed => Ok(node),
+            Object::Node(_, NodeKind::File) => Err(VfsError::BadFd),
+            _ => Err(VfsError::Invalid),
+        }
+    }
+
     // Files that the kernel adds
 
     /// Creates a directory and those that lead to it, unless they exist.
@@ -1868,6 +1889,11 @@ impl File {
         }
     }
 
+    /// Whether both are the same open file.
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn downgrade(&self) -> WeakFile {
         WeakFile(Arc::downgrade(&self.0))
     }
@@ -1941,6 +1967,46 @@ impl File {
     /// Takes a lock, or gives it back.
     pub fn lock(&self, kind: Option<LockKind>) -> FsResult<()> {
         with_vfs(|vfs| vfs.lock(self, kind))
+    }
+
+    /// The owner of locks that belong to everyone who shares this open file.
+    pub fn as_lock_owner(&self) -> FsResult<LockOwner> {
+        self.0.index().map(LockOwner::OpenFile)
+    }
+
+    /// The lock that prevents this one, if any.
+    pub fn find_record(&self, wanted: &Record) -> FsResult<Option<Record>> {
+        with_vfs(|vfs| {
+            let node = vfs.record_node(self, None)?;
+            Ok(vfs.records.conflict(node, wanted))
+        })
+    }
+
+    /// Locks a part of the file. Returns `WouldBlock` if somebody else has a lock there;
+    /// with a `waiter`, a process and its thread, it notes that this one waits for them.
+    pub fn add_record(&self, wanted: Record, waiter: Option<(Pid, Pid)>) -> FsResult<()> {
+        with_vfs(|vfs| {
+            let node = vfs.record_node(self, Some(wanted.kind))?;
+            if let Some((process, thread)) = waiter
+                && let Some(holder) = vfs.records.conflict(node, &wanted)
+            {
+                vfs.records.wait(thread, process, holder.owner)?;
+                return Err(VfsError::WouldBlock);
+            }
+            vfs.records.add(node, wanted)?;
+            // A lock that only allows reading can have replaced a stricter one.
+            sched::notify(Event::FileLock);
+            Ok(())
+        })
+    }
+
+    pub fn remove_record(&self, owner: LockOwner, range: ByteRange) -> FsResult<()> {
+        with_vfs(|vfs| {
+            let node = vfs.record_node(self, None)?;
+            vfs.records.remove(node, owner, range)?;
+            sched::notify(Event::FileLock);
+            Ok(())
+        })
     }
 
     pub fn read_directory(&self, visit: impl FnMut(&DirectoryEntry, u64) -> bool) -> FsResult<()> {
@@ -2131,6 +2197,30 @@ pub fn create_directory(at: At, mode: u16, user: Credentials) -> FsResult<()> {
 }
 
 /// Creates the name of a socket.
+/// Forgets that a thread waits for a lock.
+pub fn end_record_wait(thread: Pid) {
+    with_vfs(|vfs| vfs.records.end_wait(thread));
+}
+
+/// Releases the locks that a process has in parts of a file, or of all files.
+pub fn release_records(process: Pid, file: Option<&File>) {
+    with_vfs(|vfs| {
+        if vfs.records.is_empty() {
+            return;
+        }
+        let node = match file {
+            Some(file) => match vfs.record_node(file, None) {
+                Ok(node) => Some(node),
+                Err(_) => return,
+            },
+            None => None,
+        };
+        if vfs.records.release(LockOwner::Process(process), node) {
+            sched::notify(Event::FileLock);
+        }
+    });
+}
+
 /// Creates something without contents.
 pub fn create_node(at: At, content: NewContent, mode: u16, user: Credentials) -> FsResult<()> {
     with_vfs(|vfs| vfs.create(at, content, mode, user))
@@ -2177,6 +2267,7 @@ pub fn set_times(at: At, follow: bool, times: SetTimes, user: Credentials) -> Fs
 
 fn self_test() {
     test().expect("VFS self-test failed");
+    assert!(records::self_test(), "locks for parts of files are wrong");
     crate::println!("VFS self-test passed.");
 }
 

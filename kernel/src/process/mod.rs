@@ -638,7 +638,7 @@ pub fn exec(
     sched::replace_memory(Some(Arc::clone(&memory)));
     sched::reset_registers();
     // What is removed is dropped after the table is free again.
-    let _removed = with_current(|process| {
+    let removed = with_current(|process| {
         process.credentials = image.credentials;
         process.actions.reset_for_new_program();
         process.sole_thread = None;
@@ -648,6 +648,9 @@ pub fn exec(
             process.files.take_close_on_exec(),
         )
     });
+    if let Some((_, _, closed)) = &removed {
+        closed.iter().for_each(files::release_records);
+    }
     *frame = start_frame(&start);
     Ok(())
 }
@@ -767,6 +770,7 @@ fn finish_process(pid: Pid) {
         ))
     });
     drop(resources);
+    crate::fs::release_records(pid, None);
     let forgotten = with_table(|table| table.finish(pid));
     drop(forgotten);
     if pid == INIT_PID {

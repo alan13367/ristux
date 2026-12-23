@@ -187,7 +187,7 @@ The current Linux-like syscall surface is:
 | 61 | `wait4` | Waits for a child; status encodes exit status in bits 8..15 and stopped children as `WIFSTOPPED` when `WUNTRACED` is set. |
 | 62 | `kill` | Sends process signals, including `SIGCONT` to resume stopped jobs. A signal whose default action is to terminate ends all threads of the program. |
 | 63 | `uname` | Writes Linux-compatible fixed-width system identity fields. |
-| 72 | `fcntl` | `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFL`, `F_SETFL`, `F_GETFD`, and `F_SETFD`. |
+| 72 | `fcntl` | `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL`, and record locks: `F_GETLK`, `F_SETLK`, `F_SETLKW` for a process, and the same with `F_OFD_` for an open file. `EDEADLK` when processes with one thread would wait for each other. |
 | 73 | `flock` | Shared and exclusive locks that belong to the open file, as on Linux. `LOCK_NB` gives `EAGAIN`. |
 | 74 | `fsync` | Saves the file and all that leads to it, and makes the drive empty its own cache. `EIO` if that fails. |
 | 75 | `fdatasync` | Same as `fsync`. |

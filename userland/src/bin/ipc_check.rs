@@ -24,11 +24,13 @@ const ENXIO: isize = -6;
 const EBADF: isize = -9;
 const EAGAIN: isize = -11;
 const EACCES: isize = -13;
+const EFAULT: isize = -14;
 const EEXIST: isize = -17;
 const EINVAL: isize = -22;
 const EMFILE: isize = -24;
 const ESPIPE: isize = -29;
 const EPIPE: isize = -32;
+const EDEADLK: isize = -35;
 const ENOTSOCK: isize = -88;
 const EDESTADDRREQ: isize = -89;
 const EMSGSIZE: isize = -90;
@@ -537,6 +539,220 @@ fn check_named_pipe(checks: &mut Checks, name: &str) {
     let _ = unlink(name);
 }
 
+const TRY_LOCK: i32 = 6;
+const WAIT_LOCK: i32 = 7;
+const TRY_SHARED_LOCK: i32 = 37;
+const READ_LOCK: i16 = 0;
+const WRITE_LOCK: i16 = 1;
+const UNLOCK: i16 = 2;
+
+fn lock(fd: i32, command: i32, kind: i16, start: i64, len: i64) -> isize {
+    let mut lock = sys::Flock {
+        kind,
+        start,
+        len,
+        ..Default::default()
+    };
+    sys::fcntl_lock(fd, command, &mut lock)
+}
+
+/// What another process finds when it looks for a lock that is in the way of writing.
+fn other_finds(fd: i32, start: i64, len: i64) -> (i16, i64, i64, bool) {
+    const GET_LOCK: i32 = 5;
+    let own = sys::getpid() as i32;
+    let ends = pipe();
+    let child = spawn(|| {
+        let mut lock = sys::Flock {
+            kind: WRITE_LOCK,
+            start,
+            len,
+            ..Default::default()
+        };
+        let _ = sys::fcntl_lock(fd, GET_LOCK, &mut lock);
+        for value in [
+            i64::from(lock.kind),
+            lock.start,
+            lock.len,
+            i64::from(lock.pid == own),
+        ] {
+            let _ = write(ends[1], &value.to_le_bytes());
+        }
+        0
+    });
+    let values = [(); 4].map(|()| {
+        let mut value = [0; 8];
+        let _ = sys::read(ends[0], &mut value);
+        i64::from_le_bytes(value)
+    });
+    let _ = wait(child, 0);
+    close(ends);
+    (values[0] as i16, values[1], values[2], values[3] == 1)
+}
+
+fn check_record_locks(checks: &mut Checks) {
+    const CREATE_BOTH: i32 = 0o102;
+    let name = "/root/ipc-locks";
+    let file = open(name, CREATE_BOTH) as i32;
+    let _ = write(file, &[0; 100]);
+    // The result of a try in another process, as its exit code.
+    let other = |command, kind, start, len| {
+        let status = status_of(|| -lock(file, command, kind, start, len) as i32);
+        -((status >> 8) as isize)
+    };
+
+    checks.is("lock", lock(file, TRY_LOCK, WRITE_LOCK, 10, 20), 0);
+    checks.is("again", lock(file, TRY_LOCK, WRITE_LOCK, 10, 20), 0);
+    checks.is("taken", other(TRY_LOCK, WRITE_LOCK, 0, 100), EAGAIN);
+    checks.is("before it", other(TRY_LOCK, WRITE_LOCK, 0, 10), 0);
+    checks.is("after it", other(TRY_LOCK, WRITE_LOCK, 30, 0), 0);
+    checks.is("its last byte", other(TRY_LOCK, READ_LOCK, 29, 1), EAGAIN);
+    checks.that(
+        "who has it",
+        other_finds(file, 0, 0) == (WRITE_LOCK, 10, 20, true),
+    );
+    checks.is("a hole in it", lock(file, TRY_LOCK, UNLOCK, 15, 5), 0);
+    checks.is("the hole", other(TRY_LOCK, WRITE_LOCK, 15, 5), 0);
+    checks.that(
+        "the rest",
+        other_finds(file, 16, 0) == (WRITE_LOCK, 20, 10, true),
+    );
+    checks.is("for reading", lock(file, TRY_LOCK, READ_LOCK, 0, 0), 0);
+    checks.is("read together", other(TRY_LOCK, READ_LOCK, 0, 0), 0);
+    checks.is("not write", other(TRY_LOCK, WRITE_LOCK, 99, 1), EAGAIN);
+    checks.that(
+        "the whole file",
+        other_finds(file, 50, 1) == (READ_LOCK, 0, 0, true),
+    );
+
+    // Closing any descriptor of the file gives up all locks in it.
+    let second = open(name, 0) as i32;
+    let _ = sys::close(second);
+    checks.is("closing another one", other(TRY_LOCK, WRITE_LOCK, 0, 0), 0);
+    let _ = lock(file, TRY_LOCK, WRITE_LOCK, 0, 0);
+    let copy = sys::dup(file) as i32;
+    let _ = sys::dup2(0, copy);
+    checks.is("replacing one", other(TRY_LOCK, WRITE_LOCK, 0, 0), 0);
+    let _ = sys::close(copy);
+
+    // Positions from the end, and errors
+    let mut end = sys::Flock {
+        kind: WRITE_LOCK,
+        whence: 2,
+        start: -10,
+        len: -5,
+        pid: 0,
+    };
+    checks.is(
+        "before the end",
+        sys::fcntl_lock(file, TRY_LOCK, &mut end),
+        0,
+    );
+    checks.that(
+        "a negative length",
+        other_finds(file, 0, 0) == (WRITE_LOCK, 85, 5, true),
+    );
+    checks.is("before 0", lock(file, TRY_LOCK, READ_LOCK, -1, 1), EINVAL);
+    checks.is("a wrong kind", lock(file, TRY_LOCK, 7, 0, 1), EINVAL);
+    checks.is("a wrong address", sys::fcntl(file, TRY_LOCK, 8), EFAULT);
+    let reader = open(name, 0) as i32;
+    checks.is(
+        "only to read",
+        lock(reader, TRY_LOCK, WRITE_LOCK, 0, 1),
+        EBADF,
+    );
+    let _ = sys::close(reader);
+
+    // Waiting
+    let _ = lock(file, TRY_LOCK, WRITE_LOCK, 0, 1);
+    let child = spawn(|| {
+        let start = millis();
+        let result = lock(file, WAIT_LOCK, WRITE_LOCK, 0, 1);
+        i32::from(result != 0 || millis() - start < 25)
+    });
+    let _ = sleep(40);
+    let _ = lock(file, TRY_LOCK, UNLOCK, 0, 0);
+    checks.is("wait for a lock", wait(child, 0).1 as isize, 0);
+    checks.is(
+        "freed by the end",
+        lock(file, TRY_LOCK, WRITE_LOCK, 0, 1),
+        0,
+    );
+
+    // Each has what the other one wants.
+    let child = spawn(|| {
+        let _ = lock(file, WAIT_LOCK, WRITE_LOCK, 1, 1);
+        i32::from(lock(file, WAIT_LOCK, WRITE_LOCK, 0, 1) != 0)
+    });
+    let _ = sleep(30);
+    checks.is(
+        "waiting for each other",
+        lock(file, WAIT_LOCK, WRITE_LOCK, 1, 1),
+        EDEADLK,
+    );
+    let _ = lock(file, TRY_LOCK, UNLOCK, 0, 0);
+    checks.is("the other goes on", wait(child, 0).1 as isize, 0);
+
+    // Locks of an open file, which `fork` shares
+    let first = open(name, 2) as i32;
+    let second = open(name, 2) as i32;
+    checks.is("shared", lock(first, TRY_SHARED_LOCK, WRITE_LOCK, 0, 0), 0);
+    checks.is(
+        "another open file",
+        lock(second, TRY_SHARED_LOCK, WRITE_LOCK, 0, 0),
+        EAGAIN,
+    );
+    let status = status_of(|| {
+        let result = lock(first, TRY_SHARED_LOCK, WRITE_LOCK, 0, 0);
+        let _ = sys::close(first);
+        i32::from(result != 0)
+    });
+    checks.is("the same in a child", status as isize, 0);
+    checks.is(
+        "it stays",
+        lock(second, TRY_SHARED_LOCK, WRITE_LOCK, 0, 0),
+        EAGAIN,
+    );
+    let _ = sys::close(first);
+    checks.is(
+        "until the last one closes it",
+        lock(second, TRY_SHARED_LOCK, WRITE_LOCK, 0, 0),
+        0,
+    );
+    let _ = sys::close(second);
+
+    // Many processes count in one file, each in several places.
+    const PROCESSES: usize = 4;
+    const ROUNDS: usize = 100;
+    let _ = sys::pwrite64(file, &[0; 16], 0);
+    let children = [(); PROCESSES].map(|()| {
+        spawn(|| {
+            for round in 0..ROUNDS {
+                let at = (round % 2 * 8) as i64;
+                if lock(file, WAIT_LOCK, WRITE_LOCK, at, 8) != 0 {
+                    return 1;
+                }
+                let mut value = [0; 8];
+                let _ = sys::pread64(file, &mut value, at);
+                let value = u64::from_le_bytes(value) + 1;
+                let _ = sys::sched_yield();
+                let _ = sys::pwrite64(file, &value.to_le_bytes(), at);
+                let _ = lock(file, WAIT_LOCK, UNLOCK, at, 8);
+            }
+            0
+        })
+    });
+    let is_ok = children.map(|child| wait(child, 0).1) == [0; PROCESSES];
+    let mut values = [0; 16];
+    let _ = sys::pread64(file, &mut values, 0);
+    let half = (PROCESSES * ROUNDS / 2) as u64;
+    checks.that(
+        "no count is lost",
+        is_ok && values[..8] == half.to_le_bytes() && values[8..] == half.to_le_bytes(),
+    );
+    let _ = sys::close(file);
+    let _ = unlink(name);
+}
+
 fn check_streams(checks: &mut Checks) {
     let ends = pair(STREAM);
     let [a, b] = ends;
@@ -1039,6 +1255,7 @@ fn main(args: &[&[u8]]) -> i32 {
         check_timers,
         check_watching,
         check_named_pipes,
+        check_record_locks,
         check_streams,
         check_names,
         check_datagrams,
