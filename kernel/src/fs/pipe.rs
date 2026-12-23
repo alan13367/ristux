@@ -12,16 +12,35 @@ pub struct Pipe {
     buffer: VecDeque<u8>,
     pub readers: usize,
     pub writers: usize,
+    /// How often each end was ever opened, for named pipes.
+    pub reader_count: u64,
+    pub writer_count: u64,
 }
 
 impl Pipe {
-    /// With one open end for reading and one for writing.
+    /// Without open ends.
     pub fn new() -> Self {
         Self {
             buffer: VecDeque::new(),
-            readers: 1,
-            writers: 1,
+            readers: 0,
+            writers: 0,
+            reader_count: 0,
+            writer_count: 0,
         }
+    }
+
+    pub fn open(&mut self, read: bool, write: bool) {
+        self.readers += usize::from(read);
+        self.writers += usize::from(write);
+        self.reader_count += u64::from(read);
+        self.writer_count += u64::from(write);
+    }
+
+    /// Returns whether nobody uses it any more.
+    pub fn close(&mut self, read: bool, write: bool) -> bool {
+        self.readers -= usize::from(read);
+        self.writers -= usize::from(write);
+        self.readers + self.writers == 0
     }
 
     pub fn read(&mut self, output: &mut [u8]) -> FsResult<usize> {

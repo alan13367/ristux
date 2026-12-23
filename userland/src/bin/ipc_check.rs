@@ -19,6 +19,8 @@ use ristux_userland::{
 
 const EPERM: isize = -1;
 const ENOENT: isize = -2;
+const EINTR: isize = -4;
+const ENXIO: isize = -6;
 const EBADF: isize = -9;
 const EAGAIN: isize = -11;
 const EACCES: isize = -13;
@@ -402,6 +404,137 @@ fn check_watching(checks: &mut Checks) {
     for fd in [file, ends[0], counter, epoll] {
         let _ = sys::close(fd);
     }
+}
+
+fn open(name: &str, flags: i32) -> isize {
+    sys::open(cstr(name.as_bytes()).as_ptr(), flags, 0o600)
+}
+
+fn check_named_pipes(checks: &mut Checks) {
+    // On the disk, and in memory.
+    for name in ["/root/ipc-pipe", "/tmp/ipc-pipe"] {
+        check_named_pipe(checks, name);
+    }
+}
+
+fn check_named_pipe(checks: &mut Checks, name: &str) {
+    const READ: i32 = 0;
+    const WRITE: i32 = 1;
+    const BOTH: i32 = 2;
+    const SIGALRM: usize = 14;
+    const DEVICE: u32 = 0o020000;
+    let path = cstr(name.as_bytes());
+    let make = |mode| sys::mknod(path.as_ptr(), mode);
+    let _ = unlink(name);
+
+    checks.is("mknod", make(sys::S_IFIFO | 0o600), 0);
+    checks.is("the name is taken", make(sys::S_IFIFO | 0o600), EEXIST);
+    checks.is("no devices", make(DEVICE | 0o600), EPERM);
+    let mut stat = [0u8; 144];
+    let _ = sys::stat(path.as_ptr(), stat.as_mut_ptr());
+    let mode = u32::from_le_bytes([24, 25, 26, 27].map(|index| stat[index]));
+    checks.is("its kind and mode", mode as isize, 0o010600);
+
+    checks.is("no reader yet", open(name, WRITE | NONBLOCK), ENXIO);
+    let reader = open(name, READ | NONBLOCK) as i32;
+    checks.that("a reader does not have to wait", reader >= 0);
+    checks.is("read without a writer", read(reader), 0);
+    checks.is("nothing has ended", ready(reader).into(), 0);
+    let writer = open(name, WRITE | NONBLOCK) as i32;
+    checks.that("a writer", writer >= 0);
+    checks.is("read before the data", read(reader), EAGAIN);
+    let _ = write(writer, b"hello");
+    checks.is("poll", ready(reader).into(), IN.into());
+    checks.that("the data", gets(reader, b"hello"));
+    let _ = sys::close(writer);
+    checks.is(
+        "the writer is gone",
+        (ready(reader) & HUP).into(),
+        HUP.into(),
+    );
+    checks.is("the end", read(reader), 0);
+    let writer = open(name, WRITE) as i32;
+    checks.is("another writer", read(reader), EAGAIN);
+    let _ = sys::close(reader);
+    let status = status_of(|| {
+        let _ = write(writer, b"x");
+        0
+    });
+    checks.is("no reader any more", status as isize, SIGPIPE as isize);
+    let _ = sys::close(writer);
+
+    // Each end waits for the other one.
+    for (own, other) in [(READ, WRITE), (WRITE, READ)] {
+        let child = spawn(|| {
+            let _ = sleep(30);
+            let end = open(name, other) as i32;
+            // The other side is awake even if this one is closed at once.
+            let _ = sys::close(end);
+            0
+        });
+        let start = millis();
+        let end = open(name, own) as i32;
+        checks.that("open waits and succeeds", end >= 0);
+        checks.takes("open waits", millis() - start, 30);
+        let _ = sys::close(end);
+        let _ = wait(child, 0);
+    }
+
+    // A signal ends the wait, and leaves nothing behind.
+    extern "C" fn ignore(_signal: usize, frame: usize) -> ! {
+        let _ = sys::rt_sigreturn(frame);
+        sys::exit_group(99)
+    }
+    let status = status_of(|| {
+        let _ = sys::rt_sigaction(SIGALRM, ignore as *const () as usize);
+        let _ = sys::setitimer(0, 20_000);
+        i32::from(open(name, READ) != EINTR)
+    });
+    checks.is("a signal ends the wait", status as isize, 0);
+    checks.is("no reader is left", open(name, WRITE | NONBLOCK), ENXIO);
+
+    let both = open(name, BOTH) as i32;
+    let _ = write(both, b"self");
+    checks.that("open for both", gets(both, b"self"));
+
+    // The pipe stays when its name is gone, and a new one is another pipe.
+    let _ = write(both, b"old");
+    checks.is("remove the name", unlink(name), 0);
+    let _ = make(sys::S_IFIFO | 0o600);
+    checks.is("a new pipe", open(name, WRITE | NONBLOCK), ENXIO);
+    checks.that("the old pipe", gets(both, b"old"));
+    let _ = sys::close(both);
+
+    // Nobody without permission.
+    let status = status_of(|| {
+        let _ = sys::setuid(1000);
+        i32::from(open(name, READ | NONBLOCK) != EACCES)
+    });
+    checks.is("permissions", status as isize, 0);
+
+    // Many writers that come and go, faster than the reader looks.
+    const ROUNDS: i32 = 200;
+    let child = spawn(|| {
+        for round in 0..ROUNDS {
+            let end = open(name, WRITE) as i32;
+            let _ = write(end, &round.to_le_bytes());
+            let _ = sys::close(end);
+        }
+        0
+    });
+    let mut bytes = 0;
+    let end = open(name, READ) as i32;
+    while bytes < ROUNDS as isize * 4 {
+        match read(end) {
+            0 => drop(sys::sched_yield()),
+            count if count < 0 => break,
+            count => bytes += count,
+        }
+    }
+    let _ = sys::close(end);
+    checks.is("all data arrives", bytes, ROUNDS as isize * 4);
+    let _ = wait(child, 0);
+    let _ = unlink(name);
 }
 
 fn check_streams(checks: &mut Checks) {
@@ -905,6 +1038,7 @@ fn main(args: &[&[u8]]) -> i32 {
         check_counters,
         check_timers,
         check_watching,
+        check_named_pipes,
         check_streams,
         check_names,
         check_datagrams,

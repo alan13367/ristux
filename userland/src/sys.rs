@@ -1069,6 +1069,15 @@ pub fn mkdirat(dirfd: i32, path: *const u8, mode: u32) -> isize {
     unsafe { syscall3(NR_MKDIRAT, dirfd as usize, path as usize, mode as usize) }
 }
 
+pub const S_IFIFO: u32 = 0o010000;
+
+/// Creates a file, named pipe, or socket name.
+#[inline]
+pub fn mknod(path: *const u8, mode: u32) -> isize {
+    const NR_MKNOD: usize = 133;
+    unsafe { syscall3(NR_MKNOD, path as usize, mode as usize, 0) }
+}
+
 #[inline]
 pub fn rmdir(path: *const u8) -> isize {
     unsafe { syscall1(NR_RMDIR, path as usize) }

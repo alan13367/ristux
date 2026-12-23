@@ -4,7 +4,7 @@ Ristux is a general-purpose system whose special strength is coding, by people a
 by the agents that work for them. This document says what that means for the
 operating system. The order of work is in [roadmap.md](roadmap.md#the-agent-track).
 
-**Nothing described here exists yet.** It is a design to discuss and change.
+**Nothing described here exists yet.** This is the design.
 
 ## The idea
 
@@ -75,14 +75,14 @@ What it needs from Ristux:
 | `std` and `libc` for its calls | Mostly there; its list has to be checked one by one |
 | Memory that is freed, for sessions that last hours | Missing (Phase 1, step 5) |
 | A `git` command | Missing. Only the parts that Cargo uses exist, built on gix |
-| `mkfifo` | Missing (Phase 1, step 4) |
+| `mkfifo` | The kernel has named pipes; the `libc` overlay does not offer them yet |
 | TCP that survives long streams and lost packets | Missing |
 | HTTPS and host names, for providers on the internet | Missing |
 | A console with box-drawing characters and more colours | The font has Latin letters only |
 
 `ring`, which does its cryptography, contains C and generated assembly. That breaks
-the rule that the default system has no C code. Options are another provider for
-`rustls`, or an exception to the rule.
+the rule that the default system has no C code, so Yawl needs another provider for
+`rustls`.
 
 The first version does not need HTTPS: Yawl can use a model on another computer in
 the same network over plain HTTP.
@@ -159,12 +159,15 @@ disks. It does so with the same commands as a person, not through a second inter
 - A new protocol for agents, where HTTP, JSON, or MCP will do.
 - Training, and GPU drivers.
 
-## Open questions
+## Decisions
 
-1. One sandbox object of our own, as proposed here, or the interfaces of Linux, so that
-   existing tools work? Ours is simpler and needs no root, but other harnesses have to
-   learn it.
-2. Should every Yawl command run in a sandbox by default, with a layer for its changes,
-   or only when asked?
-3. `ring`: replace it in Yawl, or allow this one exception?
-4. After logging in: a shell as now, or the choice of starting in Yawl?
+1. **One sandbox object of our own**, not the interfaces of Linux. It is simpler, needs no
+   root, and has one set of rules to get right. Harnesses use it through the `sandbox`
+   command, so they only have to put it in front of what they run.
+2. **Yawl runs its commands in a sandbox by default.** They can write to the project and to
+   temporary files, and changes to the project apply at once. A layer that is looked at
+   first is used when asked for.
+3. **No exception for `ring`.** Yawl gets a cryptography provider without C code before it
+   ships with Ristux.
+4. **Logging in opens a shell.** Yawl is a command, and a user can choose it as their login
+   program in `/etc/passwd`, like any other shell.

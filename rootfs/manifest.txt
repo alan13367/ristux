@@ -87,6 +87,7 @@ file /bin/mount ../build/userland/mount.elf
 file /bin/umount ../build/userland/umount.elf
 file /bin/loadkeys ../build/userland/loadkeys.elf
 file /bin/mkdir ../build/userland/mkdir.elf
+file /bin/mkfifo ../build/userland/mkfifo.elf
 file /bin/mv ../build/userland/mv.elf
 file /bin/patch ../build/userland/patch.elf
 file /bin/ping ../build/userland/ping.elf
@@ -257,6 +258,7 @@ package mount 0.1.0 /bin/mount
 package umount 0.1.0 /bin/umount
 package loadkeys 0.1.0 /bin/loadkeys
 package mkdir 0.1.0 /bin/mkdir
+package mkfifo 0.1.0 /bin/mkfifo
 package mv 0.1.0 /bin/mv
 package patch 0.1.0 /bin/patch
 package ping 0.1.0 /bin/ping

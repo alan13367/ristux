@@ -242,6 +242,7 @@ The current Linux-like syscall surface is:
 | 137 | `statfs` | Reports filesystem block/inode capacity and availability for a path. |
 | 138 | `fstatfs` | Reports filesystem block/inode capacity and availability for a descriptor. |
 | 140 | `getpriority` | Threads, process groups, and users. Returns 20 minus the `nice` value. |
+| 133 | `mknod` | Files, named pipes, and names of sockets. `EPERM` for devices, which only the kernel creates. |
 | 141 | `setpriority` | Lowering the value needs root. |
 | 142 | `sched_setparam` | Real-time priority. |
 | 143 | `sched_getparam` | Real-time priority. |
@@ -278,6 +279,7 @@ The current Linux-like syscall surface is:
 | 247 | `waitid` | `P_ALL`, `P_PID`, and `P_PGID`, with `WNOWAIT`. |
 | 257 | `openat` | `open` semantics relative to `AT_FDCWD` or a directory descriptor. |
 | 258 | `mkdirat` | Directory creation relative to `AT_FDCWD` or a directory descriptor. |
+| 259 | `mknodat` | `mknod` relative to `AT_FDCWD` or a directory descriptor. |
 | 260 | `fchownat` | Ownership updates relative to `AT_FDCWD` or a directory descriptor. |
 | 261 | `futimesat` | `utimes` relative to a directory descriptor. |
 | 262 | `newfstatat` | `stat`/`lstat` semantics with `AT_SYMLINK_NOFOLLOW` and directory descriptors. |

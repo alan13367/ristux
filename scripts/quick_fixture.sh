@@ -249,7 +249,7 @@ case "$SCENARIO" in
     )
     ;;
   files)
-    COMMANDS=("fs_check")
+    COMMANDS=("fs_check" "__expect fs_check: " "__prompt")
     EXPECTS=("^fs_check: [0-9]* passed, 0 failed$")
     ;;
   processes)
@@ -261,11 +261,11 @@ case "$SCENARIO" in
     EXPECTS=("^ipc_check: [0-9]* passed, 0 failed$")
     ;;
   big-files)
-    COMMANDS=("fs_check big")
+    COMMANDS=("fs_check big" "__expect fs_check: " "__prompt")
     EXPECTS=("^fs_check: big files are correct$")
     ;;
   permissions)
-    COMMANDS=("perm_check")
+    COMMANDS=("perm_check" "__expect perm_check: " "__prompt")
     EXPECTS=("^perm_check: [0-9]* passed, 0 failed$")
     ;;
   cred)

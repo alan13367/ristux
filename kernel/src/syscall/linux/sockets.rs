@@ -370,7 +370,13 @@ fn bind_unix(socket: &Arc<unix::Socket>, address: unix::Address) -> Result<(), i
             let target = files::Target::relative(path.clone());
             let context = process::file_context();
             let mode = 0o777 & !context.umask;
-            fs::create_socket(target.at(), mode, context.credentials).map_err(|err| match err {
+            fs::create_node(
+                target.at(),
+                fs::NewContent::Socket,
+                mode,
+                context.credentials,
+            )
+            .map_err(|err| match err {
                 VfsError::AlreadyExists => EADDRINUSE,
                 err => files::errno(err),
             })?;

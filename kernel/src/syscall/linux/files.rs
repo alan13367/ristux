@@ -4,8 +4,8 @@ use alloc::{string::String, sync::Arc};
 
 use super::*;
 use crate::fs::{
-    At, File, LockKind, NewTimes, NodeKind, OpenOptions, SetTimes, Stat, VfsError, VolumeStats,
-    counter::Counter, special::Special,
+    At, File, LockKind, NewContent, NewTimes, NodeKind, OpenOptions, SetTimes, Stat, VfsError,
+    VolumeStats, counter::Counter, special::Special,
 };
 use crate::security::Access;
 
@@ -470,9 +470,41 @@ pub(super) fn open(dirfd: i32, path_ptr: usize, flags: i32, mode: u32) -> Result
     options.mode = mode as u16 & 0o7777 & !context.umask;
     options.terminal = context.terminal;
     let file = fs::open(target.at(), options, context.credentials).map_err(errno)?;
+    if !options.is_nonblocking && !file.has_peer() {
+        waiting::wait_for_file(&file, || {
+            if file.has_peer() {
+                Ok(())
+            } else {
+                Err(VfsError::WouldBlock)
+            }
+        })?
+        .map_err(errno)?;
+    }
     process::add_file(file, close_on_exec)
         .map(|fd| fd as u64)
         .map_err(errno)
+}
+
+/// Creates an empty file, a named pipe, or the name of a socket.
+pub(super) fn mknod(dirfd: i32, path_ptr: usize, mode: u32) -> Result<u64, i64> {
+    const KIND: u32 = 0o170000;
+    let target = target(dirfd, path_ptr, 0)?;
+    let context = process::file_context();
+    let permissions = mode as u16 & 0o7777 & !context.umask;
+    let content = match mode & KIND {
+        0 | 0o100000 => NewContent::File,
+        0o010000 => NewContent::Fifo,
+        0o140000 => NewContent::Socket,
+        // Devices exist only in `/dev`, where the kernel creates them.
+        0o020000 | 0o060000 => return Err(EPERM),
+        _ => return Err(EINVAL),
+    };
+    done(fs::create_node(
+        target.at(),
+        content,
+        permissions,
+        context.credentials,
+    ))
 }
 
 /// Understands the flags of Linux, and those of Redox, which the Rust standard
@@ -518,6 +550,7 @@ fn open_options(flags: i32) -> Result<(OpenOptions, bool), i64> {
         directory: is_redox && has(0x1000_0000),
         no_follow: is_redox && has(i32::MIN),
         flags: status,
+        is_nonblocking: nonblocking,
         ..OpenOptions::default()
     };
     Ok((options, has_either(O_CLOEXEC as i32, 0x0100_0000)))

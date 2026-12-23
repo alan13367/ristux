@@ -151,6 +151,16 @@ struct OpenFile {
     /// Contents of a directory when reading it began, so that no name is skipped
     /// if others are removed meanwhile.
     entries: Option<Vec<DirectoryEntry>>,
+    fifo: Option<Fifo>,
+}
+
+/// What an open named pipe has besides the pipe.
+#[derive(Clone, Copy)]
+struct Fifo {
+    node: NodeRef,
+    /// If the other end was not open, how often it had been until then. When this
+    /// changes, somebody has come.
+    waits_since: Option<u64>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -202,6 +212,8 @@ pub struct OpenOptions {
     pub flags: u32,
     pub mode: u16,
     pub terminal: Option<Terminal>,
+    /// Do not wait for the other end of a named pipe.
+    pub is_nonblocking: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -237,6 +249,8 @@ pub struct Vfs {
     root: NodeRef,
     open: Vec<Option<OpenFile>>,
     pipes: Vec<Option<Pipe>>,
+    /// The pipes that have a name and are open.
+    fifos: Vec<(NodeRef, usize)>,
     ptys: Vec<Option<Pty>>,
 }
 
@@ -349,6 +363,7 @@ impl Vfs {
             root: NodeRef { mount: 0, ino: 0 },
             open: Vec::new(),
             pipes: Vec::new(),
+            fifos: Vec::new(),
             ptys: Vec::new(),
         };
         vfs.root = vfs.add_mount(memory_mount("rootfs", 0o755));
@@ -865,8 +880,8 @@ impl Vfs {
             NodeKind::Directory => {}
             _ if options.directory => return Err(VfsError::NotDirectory),
             NodeKind::Symlink => return Err(VfsError::TooManySymlinks),
-            NodeKind::Fifo | NodeKind::Socket => return Err(VfsError::NoDevice),
-            NodeKind::File | NodeKind::Device(_) => {}
+            NodeKind::Socket => return Err(VfsError::NoDevice),
+            NodeKind::Fifo | NodeKind::File | NodeKind::Device(_) => {}
         }
         let changes = options.write || options.truncate;
         let file = info.metadata;
@@ -885,6 +900,9 @@ impl Vfs {
             if options.truncate && info.size > 0 {
                 self.volume_mut(node)?.set_size(node.ino, 0)?;
             }
+        }
+        if info.kind == NodeKind::Fifo {
+            return self.open_fifo(node, options);
         }
         let object = match info.kind {
             NodeKind::Device(DeviceKind::Ptmx) => Object::PtyMaster(self.add_pty(user)?),
@@ -907,6 +925,59 @@ impl Vfs {
         }))
     }
 
+    /// Opens a named pipe. `File::has_peer` says when the other end is open too.
+    fn open_fifo(&mut self, node: NodeRef, options: OpenOptions) -> FsResult<usize> {
+        let OpenOptions { read, write, .. } = options;
+        let known = self.fifos.iter().find(|(other, _)| *other == node);
+        let index = match known {
+            Some((_, index)) => *index,
+            // With nobody there, writing could only fail.
+            None if options.is_nonblocking && !read => return Err(VfsError::NoDevice),
+            None => {
+                self.volume_mut(node)?.retain(node.ino);
+                let index = put(&mut self.pipes, Pipe::new());
+                self.fifos.push((node, index));
+                index
+            }
+        };
+        let pipe = self.pipe_mut(index)?;
+        if options.is_nonblocking && !read && pipe.readers == 0 {
+            return Err(VfsError::NoDevice);
+        }
+        pipe.open(read, write);
+        let waits_since = match (read, write) {
+            (true, false) => (pipe.writers == 0).then_some(pipe.writer_count),
+            (false, true) => (pipe.readers == 0).then_some(pipe.reader_count),
+            _ => None,
+        };
+        sched::notify(Event::Pipe(index));
+        Ok(self.add_open(OpenFile {
+            read,
+            write,
+            flags: options.flags,
+            fifo: Some(Fifo { node, waits_since }),
+            ..OpenFile::new(Object::Pipe(index), false)
+        }))
+    }
+
+    /// Whether the other end of a named pipe is open, or was since this one is. True
+    /// for all other files.
+    fn has_peer(&self, file: &OpenFile) -> bool {
+        let (Object::Pipe(index), Some(since)) =
+            (file.object, file.fifo.and_then(|fifo| fifo.waits_since))
+        else {
+            return true;
+        };
+        self.pipes[index].as_ref().is_none_or(|pipe| {
+            let count = if file.read {
+                pipe.writer_count
+            } else {
+                pipe.reader_count
+            };
+            count != since
+        })
+    }
+
     fn add_open(&mut self, file: OpenFile) -> usize {
         put(&mut self.open, file)
     }
@@ -927,8 +998,9 @@ impl Vfs {
 
     /// The file or directory that is open, if it is one.
     fn open_node(&self, handle: &File) -> FsResult<NodeRef> {
-        match self.file(handle)?.object {
-            Object::Node(node, _) => Ok(node),
+        let file = self.file(handle)?;
+        match (file.object, file.fifo) {
+            (Object::Node(node, _), _) | (_, Some(Fifo { node, .. })) => Ok(node),
             _ => Err(VfsError::Invalid),
         }
     }
@@ -942,11 +1014,14 @@ impl Vfs {
         match file.object {
             Object::Node(node, _) => return self.volume_mut(node)?.release(node.ino),
             Object::Pipe(index) => {
-                if let Some(pipe) = self.pipes[index].as_mut() {
-                    pipe.readers -= usize::from(file.read);
-                    pipe.writers -= usize::from(file.write);
-                    if pipe.readers + pipe.writers == 0 {
-                        self.pipes[index] = None;
+                let is_unused = self.pipes[index]
+                    .as_mut()
+                    .is_some_and(|pipe| pipe.close(file.read, file.write));
+                if is_unused {
+                    self.pipes[index] = None;
+                    if let Some(Fifo { node, .. }) = file.fifo {
+                        self.fifos.retain(|(other, _)| *other != node);
+                        self.volume_mut(node)?.release(node.ino)?;
                     }
                 }
             }
@@ -968,7 +1043,9 @@ impl Vfs {
     }
 
     fn create_pipe(&mut self, flags: u32) -> (usize, usize) {
-        let pipe = put(&mut self.pipes, Pipe::new());
+        let mut pipe = Pipe::new();
+        pipe.open(true, true);
+        let pipe = put(&mut self.pipes, pipe);
         let ends = [true, false].map(|read| {
             self.add_open(OpenFile {
                 read,
@@ -1277,7 +1354,11 @@ impl Vfs {
     }
 
     fn stat_open(&self, handle: &File) -> FsResult<Stat> {
-        let (ino, kind) = match self.file(handle)?.object {
+        let file = self.file(handle)?;
+        if let Some(fifo) = file.fifo {
+            return self.stat(fifo.node);
+        }
+        let (ino, kind) = match file.object {
             Object::Node(node, _) => return self.stat(node),
             Object::Pipe(pipe) => (pipe, NodeKind::Fifo),
             Object::PtyMaster(pty) => (pty, NodeKind::Device(DeviceKind::Ptmx)),
@@ -1306,11 +1387,13 @@ impl Vfs {
             },
             Object::Pipe(index) => {
                 let pipe = self.pipes[index].as_ref().ok_or(VfsError::BadFd)?;
+                // Before the first writer of a named pipe, nothing has ended.
+                let has_ended = pipe.writers == 0 && self.has_peer(file);
                 PollReady {
-                    read: !pipe.is_empty() || pipe.writers == 0,
+                    read: !pipe.is_empty() || has_ended,
                     write: pipe.has_space() && pipe.readers > 0,
                     error: file.write && pipe.readers == 0,
-                    hangup: file.read && pipe.writers == 0,
+                    hangup: file.read && has_ended,
                 }
             }
             Object::PtyMaster(index) => {
@@ -1347,7 +1430,11 @@ impl Vfs {
             let is_taken = self.open.iter().enumerate().any(|(other, file)| {
                 other != index
                     && file.as_ref().is_some_and(|file| {
-                        matches!(file.object, Object::Node(locked, _) if locked == node)
+                        let locked = match (file.object, file.fifo) {
+                            (Object::Node(node, _), _) | (_, Some(Fifo { node, .. })) => node,
+                            _ => return false,
+                        };
+                        locked == node
                             && file.lock.is_some_and(|lock| {
                                 wanted == LockKind::Exclusive || lock == LockKind::Exclusive
                             })
@@ -1452,6 +1539,7 @@ impl OpenFile {
             offset: 0,
             lock: None,
             entries: None,
+            fifo: None,
         }
     }
 }
@@ -1894,6 +1982,12 @@ impl File {
         })
     }
 
+    /// Whether the other end of a named pipe has been opened. Always true for others.
+    pub fn has_peer(&self) -> bool {
+        self.special().is_some()
+            || with_vfs(|vfs| vfs.file(self).map_or(true, |file| vfs.has_peer(file)))
+    }
+
     pub fn poll(&self) -> FsResult<PollReady> {
         if let Some(special) = self.special() {
             return Ok(special.poll());
@@ -2037,13 +2131,9 @@ pub fn create_directory(at: At, mode: u16, user: Credentials) -> FsResult<()> {
 }
 
 /// Creates the name of a socket.
-pub fn create_socket(at: At, mode: u16, user: Credentials) -> FsResult<()> {
-    with_vfs(|vfs| vfs.create(at, NewContent::Socket, mode, user))
-}
-
-/// Creates the name of a pipe.
-pub fn create_fifo(at: At, mode: u16, user: Credentials) -> FsResult<()> {
-    with_vfs(|vfs| vfs.create(at, NewContent::Fifo, mode, user))
+/// Creates something without contents.
+pub fn create_node(at: At, content: NewContent, mode: u16, user: Credentials) -> FsResult<()> {
+    with_vfs(|vfs| vfs.create(at, content, mode, user))
 }
 
 pub fn create_symlink(target: &str, at: At, user: Credentials) -> FsResult<()> {
