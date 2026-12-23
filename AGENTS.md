@@ -6,7 +6,8 @@ Unix-like operating system in Rust for x86_64, booted by GRUB via Multiboot2.
 hardware target is a SOYO M4 Mini with an Intel N150 (UEFI, SATA/AHCI disk,
 xHCI USB keyboard, Realtek RTL8168 network). QEMU is the development environment, not the product, so do not
 add new dependencies on QEMU-only devices, addresses, or ports. The plan and
-known problems are in `docs/roadmap.md`.
+known problems are in `docs/roadmap.md`. The special strength is to be coding agents;
+`docs/agents.md` has that design, of which nothing is built yet.
 
 ## Build
 
@@ -57,13 +58,13 @@ known problems are in `docs/roadmap.md`.
 
 ## Gotchas
 
-- All paths go through `Vfs::walk`, which also checks the permissions on the way. Open files are `fs::File` values tied to an inode; never keep a path to refer to a file. Run `scripts/quick_fixture.sh permissions` and `scripts/quick_fixture.sh files` after changing any of this.
+- All paths go through `Vfs::walk`, which also checks the permissions on the way. Open files are `fs::File` values tied to an inode, or to a `Special` such as a socket or timer; never keep a path to refer to a file. Run `scripts/quick_fixture.sh permissions` and `scripts/quick_fixture.sh files` after changing any of this.
 - The kernel reads and writes the memory of programs only through `memory::uaccess`, and never while it holds a lock.
 - The file system lock may be taken before the process table lock, never after it. Do not use a path or drop a `File` while holding either.
 - Two kinds of locks: `sync::spinlock::SpinLock` for short work, with interrupts off, and `sync::mutex::Mutex`, which sleeps and has a `Rank`. Take mutexes in the order of their ranks, and never with a spin lock held or in an interrupt; the kernel panics then.
 - Several CPUs run the kernel at the same time. Turning interrupts off protects only against the own CPU, so shared data needs a lock. After removing or restricting pages of a program, call `flush_others` before the memory is used again.
 - Kernel stacks are in virtual memory of their own. Never give a device the address of a buffer on the stack; `virt_to_phys` panics then.
-- Code that waits calls `sched::wait_for` with the events that can end the wait; whoever changes the condition calls `sched::notify` afterwards. Never wait while holding a spin lock; the kernel panics then. Kernel code can be interrupted by another thread, and go on on another CPU, wherever interrupts are on. Run `scripts/quick_fixture.sh processes` after changing processes, signals, or the scheduler.
+- Code that waits calls `sched::wait_for` with the events that can end the wait; whoever changes the condition calls `sched::notify` afterwards. Never wait while holding a spin lock; the kernel panics then. Kernel code can be interrupted by another thread, and go on on another CPU, wherever interrupts are on. Run `scripts/quick_fixture.sh processes` after changing processes, signals, or the scheduler, and `scripts/quick_fixture.sh ipc` after changing sockets, `epoll`, timers, or counters. Both name the last check when they get stuck.
 - A file needs an execute bit to run, also for root. Images give it to everything below a `bin` or `sbin` directory.
 - Do not add std-dependent crates to the kernel; it is `#![no_std]`.
 - Rust userland is built by Cargo using the custom user target. Do not add C userland, libc/CRT, TinyCC, Newlib, or Dropbear artifacts back to the default rootfs.

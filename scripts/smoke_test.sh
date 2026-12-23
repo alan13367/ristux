@@ -473,6 +473,12 @@ set +e
     printf 'sendkey ret\n'
     sleep 15
   done
+  for check in proc_check ipc_check; do
+    send_text "$check"
+    sleep 1
+    printf 'sendkey ret\n'
+    sleep 45
+  done
   send_text "cc_ext2"
   sleep 1
   printf 'sendkey ret\n'
@@ -911,6 +917,8 @@ grep -q "cc_libc_compat: process env open ok" "$SERIAL_LOG"
 grep -q "cc_libc_compat: done" "$SERIAL_LOG"
 grep -Eq "^fs_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^perm_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
+grep -Eq "^proc_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
+grep -Eq "^ipc_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -q "TTY canonical line ready: cc_ext2" "$SERIAL_LOG"
 grep -q "cc_ext2: ops ok" "$SERIAL_LOG"
 grep -q "cc_ext2: persist setup ok" "$SERIAL_LOG"

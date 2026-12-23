@@ -1,0 +1,170 @@
+# Ristux for coding agents
+
+Ristux is a general-purpose system whose special strength is coding, by people and
+by the agents that work for them. This document says what that means for the
+operating system. The order of work is in [roadmap.md](roadmap.md#the-agent-track).
+
+**Nothing described here exists yet.** It is a design to discuss and change.
+
+## The idea
+
+A coding agent on a normal system runs with all the rights of its user. It can
+delete the home directory, read every key, and leave processes behind. The harness
+can only ask it not to: once a shell command has started, the harness does not see
+what it touches. The kernel does. So the part that belongs in the operating system
+is not the model, but what lets an agent work alone without doing damage:
+
+1. **Contain it.** It reaches only what its task needs.
+2. **Undo it.** Everything that it changed can be looked at, kept, or thrown away.
+3. **See it.** What ran, what changed, and where it connected is recorded by the
+   system, not told by the model.
+4. **Inform it.** Commands, errors, and documentation are as easy to read for a
+   program as for a person.
+
+Three rules follow:
+
+- The kernel knows nothing about models. It offers general tools that are also useful
+  for builds, tests, and programs that nobody trusts.
+- A model never has rights of its own. It acts through ordinary programs, inside a
+  sandbox that a person or their harness has set up.
+- Text that a model reads, such as a web page or a README, may try to give it
+  orders. Limits therefore hold whatever the model decides.
+
+## Parts
+
+### 1. Sandboxes
+
+One kernel object, instead of the separate cgroups, namespaces, Landlock, and
+overlayfs of Linux. A sandbox holds a process and everything that it starts:
+
+| Part | What it does |
+| --- | --- |
+| Members | No process can leave. Ending the sandbox ends all of them, also those that called `setsid`. |
+| Limits | Memory, share of the CPUs, number of processes, disk space, and time. |
+| Files | Which directories can be read, written, or run. Everything else does not exist for it. |
+| Network | None, only certain addresses and ports, or everything. |
+| Changes | Writes go to a layer above the real files. The owner lists them, applies them, or drops them. |
+| Record | Programs with their arguments and exit status, changed files, and connections. |
+
+Any user can create one without root. Rights can only shrink, and a sandbox can
+contain others, which suits subagents. A program holds it as a file descriptor, so
+that `poll` and `epoll` report its end. On the command line it could look like this:
+
+```sh
+sandbox run --write . --net none --memory 4G --time 10m -- cargo test
+sandbox run --layer try1 --write . -- sh ./risky.sh
+sandbox changes try1        # what would change, as a list or a diff
+sandbox apply try1          # or: sandbox drop try1
+```
+
+Several agents can then work on the same project at the same time, each in a layer
+of its own, without copying it.
+
+### 2. Yawl, built in
+
+[Yawl](https://github.com/alan13367/yawl) is the harness that ships with Ristux. It
+is written in Rust, uses blocking I/O, and calls about 20 functions of `libc`, so
+porting it is realistic. It has no permission layer, and says so. Here the system
+supplies one: Yawl starts all commands in one place, which can put them into a
+sandbox.
+
+What it needs from Ristux:
+
+| Need | Today |
+| --- | --- |
+| `std` and `libc` for its calls | Mostly there; its list has to be checked one by one |
+| Memory that is freed, for sessions that last hours | Missing (Phase 1, step 5) |
+| A `git` command | Missing. Only the parts that Cargo uses exist, built on gix |
+| `mkfifo` | Missing (Phase 1, step 4) |
+| TCP that survives long streams and lost packets | Missing |
+| HTTPS and host names, for providers on the internet | Missing |
+| A console with box-drawing characters and more colours | The font has Latin letters only |
+
+`ring`, which does its cryptography, contains C and generated assembly. That breaks
+the rule that the default system has no C code. Options are another provider for
+`rustls`, or an exception to the rule.
+
+The first version does not need HTTPS: Yawl can use a model on another computer in
+the same network over plain HTTP.
+
+### 3. A model service
+
+One service per computer answers at a local socket with the API that harnesses
+already speak (OpenAI-compatible HTTP). Behind it are models on this computer, on
+another one in the network, or at a provider.
+
+- **Keys stay in the service.** Agents and what they run never see them, so a
+  command cannot leak them.
+- **Budgets.** Tokens and money per user or per sandbox.
+- **One place to choose models**, for Yawl and every other program.
+- A sandbox without network can still reach the model.
+
+[nibble-rs](https://github.com/alan13367/nibble-rs) fits as the local engine: Rust,
+no dependencies, and it already has such a server. It needs from Ristux:
+
+- **More addresses.** A program has 512 MiB for `mmap` today, which is less than
+  most models. This belongs to the memory step of Phase 1.
+- **AVX2.** The kernel saves only the SSE registers of a thread, so AVX is off. It
+  has to use `xsave`, with a size that depends on the CPU.
+- Model files that are mapped and shared, so that they are loaded once, and large
+  pages for them.
+
+Expectations for the N150 have to be modest. It has four small cores, and each token
+of a dense model reads the whole model from memory. With an estimated 25 to 40 GB/s,
+a 4 GB model cannot exceed about 6 to 10 tokens per second, and will be slower in
+practice. That is enough for small jobs, such as naming a commit, not for coding.
+Real coding work on this computer uses a model elsewhere.
+
+### 4. Control of the system
+
+An agent should be able to manage the computer: network, users, packages, services,
+disks. It does so with the same commands as a person, not through a second interface.
+
+- System commands get `--json`, with stable field names, and exit codes that mean
+  something. `ps`, `ip`, `df`, `stat`, `mount`, and `pkg` come first.
+- One list describes these commands for harnesses, with their parameters. Yawl's
+  custom tools already have a format for this, and an MCP server can be made from
+  the same list for others.
+- What needs root goes through a small service. It asks the user, shows exactly what
+  will be done, and does only that. The question appears where the agent can neither
+  see nor answer it, on another virtual console, for example.
+- Every such change is recorded, with a way back where there is one.
+
+### 5. Text that both can read
+
+- **Markdown is the format for documentation.** `md` shows it in the terminal, with
+  tables and coloured code, and `help TOPIC` opens the documentation of the installed
+  version, offline. Yawl has a renderer that could become a small shared crate.
+- **`/etc/AGENTS.md`** describes the system for agents: what is different from Linux,
+  what is missing, and where to look. An agent otherwise assumes Linux, and guesses.
+- **Errors that say what to do.** A program that crashes leaves a text report with the
+  reason, the registers, and a backtrace with function names. A command that is missing
+  here says what to use instead.
+
+### 6. Work that goes on without you
+
+- **Virtual consoles**, so that an agent works on one and the user on another.
+- **Terminals that stay.** Sessions survive logging out, and can be watched and taken
+  over, also through SSH.
+- **A terminal as text.** A program can start another one in a terminal of a given
+  size, read the screen as text, and press keys. Agents can then test programs with a
+  full-screen interface.
+- **Watching files** (`inotify`), so that nobody has to read everything again.
+
+## Not planned
+
+- A model in the kernel, or one that every program depends on. Without a model, Ristux
+  is a complete system.
+- A shell that guesses commands from sentences. That is what Yawl is for.
+- A new protocol for agents, where HTTP, JSON, or MCP will do.
+- Training, and GPU drivers.
+
+## Open questions
+
+1. One sandbox object of our own, as proposed here, or the interfaces of Linux, so that
+   existing tools work? Ours is simpler and needs no root, but other harnesses have to
+   learn it.
+2. Should every Yawl command run in a sandbox by default, with a layer for its changes,
+   or only when asked?
+3. `ring`: replace it in Yawl, or allow this one exception?
+4. After logging in: a shell as now, or the choice of starting in Yawl?

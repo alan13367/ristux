@@ -256,6 +256,10 @@ case "$SCENARIO" in
     COMMANDS=("proc_check" "__expect proc_check: " "__prompt")
     EXPECTS=("^proc_check: [0-9]* passed, 0 failed$")
     ;;
+  ipc)
+    COMMANDS=("ipc_check" "__expect ipc_check: " "__prompt")
+    EXPECTS=("^ipc_check: [0-9]* passed, 0 failed$")
+    ;;
   big-files)
     COMMANDS=("fs_check big")
     EXPECTS=("^fs_check: big files are correct$")

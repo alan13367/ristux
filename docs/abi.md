@@ -51,7 +51,9 @@ read these directly from `_start` and may preserve `envp` for child `execve`
 calls.
 
 File descriptors `0`, `1`, and `2` are initialized for interactive processes.
-Descriptors are inherited across `fork` and preserved across `execve`.
+Descriptors are inherited across `fork` and preserved across `execve`. Files,
+pipes, sockets, timers, and counters all use the same table, with 1024 entries at
+first and 4096 at most (`RLIMIT_NOFILE`).
 
 ## Users and Permissions
 
@@ -163,16 +165,19 @@ The current Linux-like syscall surface is:
 | 37 | `alarm` | `SIGALRM` after some seconds. |
 | 38 | `setitimer` | `ITIMER_REAL` only. |
 | 39 | `getpid` | Current process id. |
-| 41 | `socket` | `AF_INET` stream/datagram sockets. |
-| 42 | `connect` | TCP/UDP connect path. |
-| 43 | `accept` | TCP accept path. |
+| 41 | `socket` | `AF_INET` streams and datagrams, and `AF_UNIX` streams, datagrams, and packets. `SOCK_NONBLOCK` and `SOCK_CLOEXEC`. |
+| 42 | `connect` | Connects a socket. |
+| 43 | `accept` | Takes the next connection. |
 | 44 | `sendto` | Socket send. |
 | 45 | `recvfrom` | Socket receive. |
-| 48 | `shutdown` | TCP half/full shutdown. |
+| 46 | `sendmsg` | Several buffers in one message, and open files with `SCM_RIGHTS`. |
+| 47 | `recvmsg` | The other side of `sendmsg`, with `MSG_CMSG_CLOEXEC`. |
+| 48 | `shutdown` | Ends one or both directions of a connection. |
 | 49 | `bind` | Socket bind. |
-| 50 | `listen` | TCP listen. |
+| 50 | `listen` | Waits for connections to TCP and UNIX sockets. |
 | 51 | `getsockname` | Socket local address. |
 | 52 | `getpeername` | Socket peer address. |
+| 53 | `socketpair` | Two connected UNIX sockets. |
 | 54 | `setsockopt` | Supports the options listed under Networking. |
 | 55 | `getsockopt` | Supports the options listed under Networking. |
 | 56 | `clone` | Process-style children only; see above. |
@@ -258,6 +263,7 @@ The current Linux-like syscall surface is:
 | 202 | `futex` | `FUTEX_WAIT` with optional timeout, and `FUTEX_WAKE`. |
 | 203 | `sched_setaffinity` | CPUs that a thread may use. At least one must exist. |
 | 204 | `sched_getaffinity` | CPUs that a thread may use and that exist. |
+| 213 | `epoll_create` | See `epoll_create1`. The size must be positive, and has no effect. |
 | 217 | `getdents64` | Directory iteration. |
 | 218 | `set_tid_address` | Sets the address cleared when the thread exits. |
 | 221 | `fadvise64` | Accepted as a hint without effect. |
@@ -265,6 +271,8 @@ The current Linux-like syscall surface is:
 | 229 | `clock_getres` | Always one nanosecond. Sleeps are timed exactly; on a computer without a usable APIC timer they end on a tick of 10 ms. |
 | 230 | `clock_nanosleep` | Realtime and monotonic clocks, also until an absolute time. |
 | 231 | `exit_group` | Terminates all threads of the process. |
+| 232 | `epoll_wait` | Files that are ready, with a limit in milliseconds. |
+| 233 | `epoll_ctl` | Adds, changes, and removes files, with `EPOLLET` and `EPOLLONESHOT`. |
 | 234 | `tgkill` | Signal for one thread of a process. |
 | 235 | `utimes` | Sets access and modification time from `struct timeval[2]`, or to now. |
 | 247 | `waitid` | `P_ALL`, `P_PID`, and `P_PGID`, with `WNOWAIT`. |
@@ -285,6 +293,14 @@ The current Linux-like syscall surface is:
 | 273 | `set_robust_list` | Checks its arguments; robust futexes are not implemented. |
 | 274 | `get_robust_list` | Companion of `set_robust_list`. |
 | 280 | `utimensat` | Sets access and modification time from `struct timespec[2]`; supports `UTIME_NOW`, `UTIME_OMIT`, `AT_SYMLINK_NOFOLLOW`, and `AT_EMPTY_PATH`. |
+| 281 | `epoll_pwait` | `epoll_wait` with a signal mask. |
+| 283 | `timerfd_create` | A timer as a descriptor. |
+| 284 | `eventfd` | See `eventfd2`. |
+| 286 | `timerfd_settime` | Also with `TFD_TIMER_ABSTIME`. |
+| 287 | `timerfd_gettime` | Time that is left, and the interval. |
+| 288 | `accept4` | `accept` with `SOCK_NONBLOCK` and `SOCK_CLOEXEC`. |
+| 290 | `eventfd2` | A counter as a descriptor, with `EFD_SEMAPHORE`, `EFD_NONBLOCK`, and `EFD_CLOEXEC`. |
+| 291 | `epoll_create1` | A list of watched files, with `EPOLL_CLOEXEC`. |
 | 292 | `dup3` | Duplicates a descriptor with optional `O_CLOEXEC`. |
 | 293 | `pipe2` | Creates a pipe with optional `O_NONBLOCK` and `O_CLOEXEC`. |
 | 302 | `prlimit64` | Reads and updates the supported resource limits. |
@@ -379,20 +395,21 @@ The rest of the interface that user programs rely on:
   buffer, supports normal/insert/command modes, and accepts commands such as
   `:w`, `:q`, `:q!`, and `:wq` on the bottom command line.
 - Build tools: see [toolchain.md](toolchain.md).
-- Networking: IPv4 sockets work over the network card and
-  over in-kernel loopback on `127.0.0.1`; TCP loopback can connect a local
-  client and listener through the normal `socket`/`bind`/`listen`/`connect`/
-  `accept`/`sendto`/`recvfrom` path, with `getsockname`, `getpeername`, and
-  `shutdown` for daemon-style session management. TCP handles FIN EOF, local
-  active close, RST on unopened ports, active duplicate-bind rejection with
-  `EADDRINUSE`, nonblocking connect progress with `EINPROGRESS`/`EALREADY`,
-  established reconnect rejection with `EISCONN`, `ECONNRESET`/`ETIMEDOUT`
-  reporting through `errno` and `SO_ERROR`, retransmit backoff/expiry, and
-  safe ACK-dropping for out-of-order payloads. UDP datagram sockets support
-  `bind`/`connect`/`sendto`/`recvfrom`, `poll`, `O_NONBLOCK`, `close`, and the
-  compatibility options `SO_REUSEADDR`, `SO_ERROR`, `SO_RCVTIMEO`,
-  `SO_SNDTIMEO`, and `TCP_NODELAY` (currently a no-op). Nothing in
-  userland looks up host names yet.
+- Internet sockets: IPv4 with TCP and UDP, over the network card and over
+  `127.0.0.1` inside the kernel. A failed connection is reported once, by the next
+  call or by `SO_ERROR`; after that, sending gives `EPIPE`. Nothing in userland
+  looks up host names yet.
+- UNIX sockets: names are files in the tree or abstract. Connecting needs write
+  permission for the file. A message can carry up to 253 open files.
+  `SO_PEERCRED` says who is at the other end. The credentials of single messages
+  (`SCM_CREDENTIALS`) do not exist.
+- All sockets: the flags `MSG_PEEK`, `MSG_TRUNC`, `MSG_DONTWAIT`, `MSG_WAITALL`, and
+  `MSG_NOSIGNAL`, and the options `SO_ERROR`, `SO_TYPE`, `SO_DOMAIN`, `SO_PROTOCOL`,
+  `SO_ACCEPTCONN`, `SO_REUSEADDR`, `SO_RCVTIMEO`, and `SO_SNDTIMEO`. `SO_KEEPALIVE`,
+  `SO_BROADCAST`, `SO_RCVBUF`, `SO_SNDBUF`, and `TCP_NODELAY` are accepted, and
+  change nothing.
+- Waiting: a list made by `epoll_create1` cannot contain another such list
+  (`EINVAL`).
 - Memory/string/io: `mmap`, `munmap`, `mprotect`, `msync`, and `brk` are kernel
   interfaces. The in-tree tools and the Rust `std` port both use `brk`
   allocators that never free memory.
@@ -463,5 +480,6 @@ These are explicit non-guarantees of the current ABI:
   on unmap.
 - There is no dynamic linking at program start.
 - `fcntl` has no record locks (`F_SETLK`). `flock` works.
-- Socket coverage is enough for the current TCP/UDP fixtures, not a complete
-  POSIX networking ABI.
+- TCP does not put segments in order, split large sends, or free the state of closed
+  connections. See the roadmap.
+- Shared anonymous memory (`MAP_SHARED | MAP_ANONYMOUS`) is not shared after `fork`.

@@ -7,6 +7,9 @@ can install and use on an ordinary modern x86-64 PC. The first hardware target
 is a **SOYO M4 Mini** with an Intel N150. QEMU is the development and test
 environment, not the product.
 
+It is a general-purpose system with one special strength: coding, by people and by
+the agents that work for them. [agents.md](agents.md) describes what that means.
+
 Two rules hold throughout:
 
 - The kernel and userland build with stable Rust, and the compiler shipped in
@@ -46,7 +49,8 @@ Ristux has not been tried on physical hardware.
 | Names | Nothing looks up host names yet, so programs need IP addresses. `/etc/resolv.conf` is fixed to QEMU's gateway. |
 | Network changes | The address is requested once, at boot. A cable plugged in later is not noticed, and leases are not renewed. |
 | CPU use | At most eight CPUs. The first one looks after the network and USB devices every 10 ms, also when nothing happens. The process table and the file system have one lock each. |
-| UNIX interfaces | No timers (`alarm`, `setitimer`, `timerfd`), local sockets, named pipes, record locks, `epoll`, `sigaltstack`, `sigsuspend`, or `chroot`. |
+| UNIX interfaces | No named pipes, record locks, `sendfile`, `chroot`, `inotify`, or detailed signal information (`SA_SIGINFO`). |
+| Vector instructions | Programs can use SSE but not AVX, because the kernel does not save those registers. |
 | Security | Addresses are not randomized. Group passwords (`/etc/gshadow`), ACLs, and capabilities do not exist: a process is root or it is not. |
 | Kernel image | The 512 MiB kernel heap is part of the image and must fit in one free range of low memory. |
 
@@ -110,13 +114,16 @@ steps are in order, because each one relies on those before it.
    read back in 0.4 s. After 80 simulated power cuts, with up to 9,960 unflushed
    writes lost, the file saved with `fsync` was always intact.
 3. **Scheduler.** See below.
-4. **Missing interfaces.** Timers, local sockets with `sendmsg` and `recvmsg`,
-   named pipes, `epoll`, `ppoll`, `pselect`, `sigaltstack`, `sigsuspend`,
-   `waitid`, and `chroot`.
+4. **Missing interfaces.** Done: timers, `timerfd`, `eventfd`, `epoll`, `ppoll`,
+   `pselect`, `sigaltstack`, `sigsuspend`, `waitid`, and UNIX sockets that can pass
+   open files. `ipc_check` and `proc_check` test them. Missing: named pipes, record
+   locks, `sendfile`, `fallocate`, `chroot`, and the rules for terminals that hang up.
    *Check:* each has a test that also covers its error cases.
 5. **Memory.** Load programs page by page from one shared cache of file pages,
    lift the 128 MiB heap limit, and give userland and `std` an allocator that
-   frees.
+   frees. Give programs most of the 47-bit address space instead of the lowest
+   2 GiB, so that files of many gigabytes can be mapped, and make shared anonymous
+   memory really shared after `fork`.
    *Check:* starting `rustc` a second time reads nothing from the disk, and a
    program that allocates and frees for an hour does not grow.
 6. **Tests that can fail.** Replace the fixed-output `cc_*` probes with real Rust
@@ -204,6 +211,41 @@ N150 without a panic, leak, or filesystem error.
 
 **Done when:** Ristux can fetch, build, and run a project from crates.io, and
 can be updated without reinstalling.
+
+### The agent track
+
+What makes Ristux a good place for coding agents. The design and the reasons are in
+[agents.md](agents.md). It starts when Phase 1 is done, and does not wait for the
+other phases except where noted. Each step is useful without the next one.
+
+1. **Yawl runs on Ristux**, with a model on another computer in the network. Needs a
+   `git` command, the rewritten TCP, an allocator that frees, and a console font with
+   box-drawing characters.
+   *Check:* inside Ristux, Yawl finds and fixes a planted bug in a small Cargo project,
+   and the project's tests pass afterwards.
+2. **Sandboxes: members, limits, files, and network.** Yawl uses them for its commands.
+   *Check:* a program that tries to escape, by `setsid`, setuid programs, symbolic
+   links, open descriptors, or using up memory and processes, reaches nothing outside,
+   and nothing of it is left after the end.
+3. **Sandboxes: changes and record.**
+   *Check:* two agents change the same project at the same time. Applying one and
+   dropping the other gives exactly the files of the first. The recorded list of
+   changes is the same as that of a comparison of all files.
+4. **Text for both.** `md` and `help`, `/etc/AGENTS.md`, `--json` for the system
+   commands, and crash reports. Small pieces that can be done at any time.
+   *Check:* an agent that knows only `/etc/AGENTS.md` answers a fixed list of questions
+   about the running system correctly.
+5. **Model service**, with keys, budgets, and nibble-rs as the local engine. Needs AVX2
+   support in the kernel, and HTTPS from Phase 5 for providers on the internet.
+   *Check:* Yawl works with a local model in a sandbox without network, and the key of
+   a provider cannot be found from inside a sandbox.
+6. **Control of the system**, with approval by the user on another virtual console.
+   *Check:* an agent changes the network settings after the user agreed, and cannot do
+   so, or answer the question itself, without that.
+7. **Unattended work.** Terminals that stay and can be read as text, `inotify`, and
+   sessions that continue after logging out. Remote use needs the SSH server of Phase 5.
+   *Check:* a task started over SSH is finished, with its record, after the connection
+   was cut.
 
 ## How to test hardware work
 

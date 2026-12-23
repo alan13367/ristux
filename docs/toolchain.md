@@ -79,9 +79,9 @@ rest is Phase 5.
 5. **Third-party crates.** `libc`, `getrandom`, `rustix`, `socket2`, and `mio`
    do not know `target_os = "ristux"`. Ship patched copies first, then propose
    the target upstream.
-6. **Missing system calls** for async and networking crates: `epoll`,
-   `eventfd2`, `timerfd`, `accept4`, `sendmsg`, `recvmsg`, `socketpair`, and
-   `sigaltstack`.
+6. **New system calls are not used yet.** The kernel has `epoll`, `eventfd2`,
+   `timerfd`, `accept4`, `sendmsg`, `recvmsg`, `socketpair`, and `sigaltstack`, but
+   the `std` and `libc` overlays do not offer them to async and networking crates.
 7. **No HTTPS.** Cargo cannot reach crates.io. This needs TLS in Rust and an
    HTTP backend behind the curl stub.
 8. **Builds use one CPU** until user programs can run on all of them.

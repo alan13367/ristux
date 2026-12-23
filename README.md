@@ -3,7 +3,8 @@
 Ristux is a Unix-like operating system written in Rust, with its own kernel,
 command-line tools, and an in-OS Rust compiler. The goal is a system you can
 install and use on an ordinary modern x86-64 PC, starting with an Intel N150
-mini PC.
+mini PC. It is meant for general use, with a focus on coding and on
+[coding agents](docs/agents.md).
 
 **So far it has only run in virtual machines.** Drivers for SATA disks, USB
 keyboards, and Realtek network cards exist. Only the network driver has been
@@ -13,6 +14,7 @@ order of work.
 | Document | Contents |
 | --- | --- |
 | [docs/roadmap.md](docs/roadmap.md) | Current state, hardware target, and plan |
+| [docs/agents.md](docs/agents.md) | Design for running coding agents safely; not built yet |
 | [docs/abi.md](docs/abi.md) | System calls and the interface for user programs |
 | [docs/toolchain.md](docs/toolchain.md) | The Rust compiler inside Ristux and how to update it |
 | [docs/utm.md](docs/utm.md) | Running and installing Ristux, for example in UTM |
