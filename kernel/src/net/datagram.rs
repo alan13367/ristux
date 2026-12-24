@@ -97,6 +97,16 @@ impl Datagrams {
         }
     }
 
+    /// The number and both ends of every UDP socket that has a port.
+    pub fn list(&self) -> Vec<(usize, SocketAddress, Option<SocketAddress>)> {
+        let sockets = self.sockets.iter().enumerate();
+        sockets
+            .filter_map(|(id, socket)| Some((id, socket.as_ref()?)))
+            .filter(|(_, socket)| matches!(socket.kind, Kind::Udp) && socket.local.port != 0)
+            .map(|(id, socket)| (id, socket.local, socket.remote))
+            .collect()
+    }
+
     pub fn count(&self) -> usize {
         self.sockets.iter().flatten().count()
     }

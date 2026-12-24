@@ -3,7 +3,9 @@
 
 use alloc::{collections::VecDeque, vec::Vec};
 
-use super::{EthernetFrame, Ipv4Addr, MacAddr, device::Device, random_u32, tcp::segment::Segment};
+use super::{
+    EthernetFrame, Ipv4Addr, MacAddr, Traffic, device::Device, random_u32, tcp::segment::Segment,
+};
 
 const ETHERTYPE_IPV4: u16 = 0x0800;
 const ETHERTYPE_ARP: u16 = 0x0806;
@@ -85,8 +87,8 @@ pub struct Interface {
     /// An address that may belong to somebody else, and whether it does.
     probe: Option<(Ipv4Addr, bool)>,
     next_id: u16,
-    pub received: usize,
-    pub sent: usize,
+    pub received: Traffic,
+    pub sent: Traffic,
 }
 
 impl Interface {
@@ -100,9 +102,20 @@ impl Interface {
             unreachable: Vec::new(),
             probe: None,
             next_id: 0,
-            received: 0,
-            sent: 0,
+            received: Traffic::NONE,
+            sent: Traffic::NONE,
         }
+    }
+
+    /// Those that have answered.
+    pub fn known_neighbors(&self) -> Vec<(Ipv4Addr, MacAddr)> {
+        let neighbors = self.neighbors.iter();
+        neighbors
+            .filter_map(|neighbor| match neighbor.state {
+                Reach::Known { mac, .. } => Some((neighbor.ip, mac)),
+                Reach::Asking { .. } => None,
+            })
+            .collect()
     }
 
     pub fn mac(&self) -> Option<MacAddr> {
@@ -350,7 +363,7 @@ impl Interface {
 
     fn transmit(&mut self, frame: EthernetFrame) {
         if self.outgoing.is_empty() && self.device.transmit(&frame) {
-            self.sent += 1;
+            self.sent.count(frame.len());
         } else if self.outgoing.len() < MAX_OUTGOING {
             self.outgoing.push_back(frame);
         }
@@ -362,7 +375,7 @@ impl Interface {
             if !self.device.transmit(frame) {
                 return;
             }
-            self.sent += 1;
+            self.sent.count(frame.len());
             self.outgoing.pop_front();
         }
     }
@@ -375,7 +388,7 @@ impl Interface {
             return Some(packet);
         }
         while let Some(frame) = self.device.receive() {
-            self.received += 1;
+            self.received.count(frame.len());
             let is_own = Some(frame.dst) == self.mac();
             if !is_own && frame.dst != MacAddr::BROADCAST {
                 continue;

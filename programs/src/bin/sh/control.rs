@@ -132,7 +132,11 @@ pub fn source(shell: &mut Shell, words: &[Vec<u8>], _: &[Item<'_>]) -> Run {
         Ok(text) => text,
         Err(err) => {
             let message = ristux_programs::describe(&err);
-            return Ok(shell.error(name, &message));
+            let status = shell.error(name, &message);
+            return match shell.is(Setting::Posix) && !shell.is_interactive {
+                true => Err(Flow::Exit(status)),
+                false => Ok(status),
+            };
         }
     };
     let arguments = &words[options.len + 1..];
@@ -539,6 +543,11 @@ pub fn trap(shell: &mut Shell, words: &[Vec<u8>], _: &[Item<'_>]) -> Run {
             true => &shell.traps.commands,
             false => &shell.traps.inherited,
         };
+        let mut commands = commands.clone();
+        // Those that nobody can change any more.
+        for signal in &shell.traps.ignored {
+            commands.insert(*signal, Rc::from(&b""[..]));
+        }
         let mut text = Vec::new();
         for (event, command) in commands
             .iter()
@@ -569,6 +578,14 @@ pub fn trap(shell: &mut Shell, words: &[Vec<u8>], _: &[Item<'_>]) -> Run {
     Ok(status)
 }
 
+/// Such as `RTMIN+3`, and only `RTMIN` for the first one.
+fn real_time_name(start: &str, number: i32) -> String {
+    match number {
+        0 => start[..start.len() - 1].into(),
+        number => format!("{start}{number}"),
+    }
+}
+
 fn list_signals(shell: &mut Shell, words: &[Vec<u8>]) -> Run {
     let mut text = String::new();
     for word in words {
@@ -590,15 +607,17 @@ fn list_signals(shell: &mut Shell, words: &[Vec<u8>]) -> Run {
         };
     }
     if words.is_empty() {
-        let mut all: Vec<_> = SIGNALS.iter().map(|entry| (entry.0, entry.1)).collect();
+        let mut all: Vec<_> = SIGNALS
+            .iter()
+            .map(|entry| (entry.0, entry.1.into()))
+            .collect();
+        all.extend((0..=15).map(|number| (34 + number, real_time_name("RTMIN+", number))));
+        all.extend((0..=14).map(|number| (64 - number, real_time_name("RTMAX-", number))));
         all.sort_unstable();
         for (index, (number, name)) in all.iter().enumerate() {
             let is_end = index % 5 == 4 || index + 1 == all.len();
-            text += &format!(
-                "{number:2}) {:<11}{}",
-                format!("SIG{name}"),
-                if is_end { "\n" } else { " " }
-            );
+            let end = if is_end { "\n" } else { "\t" };
+            text += &format!("{number:2}) SIG{name}{end}");
         }
     }
     Ok(shell.print(text.as_bytes()))
@@ -689,6 +708,18 @@ pub fn kill(shell: &mut Shell, words: &[Vec<u8>], _: &[Item<'_>]) -> Run {
 pub fn jobs(shell: &mut Shell, words: &[Vec<u8>], _: &[Item<'_>]) -> Run {
     let options = shell.options(words, "lpnrsx")?;
     shell.jobs.collect_all();
+    if options.has('x') {
+        // Runs a command with the numbers of processes instead of those of jobs.
+        let words = words[options.len..].iter().map(|word| {
+            let place = word.starts_with(b"%").then(|| shell.jobs.find(&show(word)));
+            match place.flatten() {
+                Some(place) => shell.jobs.all[place].group.to_string().into_bytes(),
+                None => word.clone(),
+            }
+        });
+        let words: Vec<Vec<u8>> = words.map(|word| variables::quote(&word)).collect();
+        return shell.run_text(&words.join(&b' '), "jobs");
+    }
     if shell.jobs.all.is_empty() {
         shell.jobs.all = std::mem::take(&mut shell.jobs.inherited);
     }
@@ -843,8 +874,13 @@ pub fn wait(shell: &mut Shell, words: &[Vec<u8>], _: &[Item<'_>]) -> Run {
             if !is_running {
                 let codes = job.codes();
                 let code = index.map_or(codes.last().copied(), |index| codes.get(index).copied());
+                let signal = job.killed_by();
+                let quiet = [libc::SIGINT, libc::SIGPIPE, libc::SIGTERM];
+                if signal.is_some_and(|signal| !quiet.contains(&signal)) && !shell.is_interactive {
+                    shell.complain(&job.end_line());
+                }
                 if job.is_ended() {
-                    shell.jobs.all.remove(place);
+                    shell.forget_job(place);
                 }
                 break code.unwrap_or(0);
             }

@@ -121,6 +121,10 @@ impl Limits {
         (now.min(highest) != UNLIMITED).then_some(0)
     }
 
+    pub(super) fn all(&self) -> impl Iterator<Item = (Resource, Limit)> {
+        Resource::ALL.into_iter().zip(self.0)
+    }
+
     /// The limits for its address space.
     pub(super) fn memory(&self) -> MemoryLimits {
         let bytes = |resource| usize::try_from(self.get(resource).now).unwrap_or(usize::MAX);

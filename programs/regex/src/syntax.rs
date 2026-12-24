@@ -2,7 +2,7 @@
 
 use std::{iter::Peekable, str::Chars};
 
-use super::Options;
+use super::{Options, has_only_bytes};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Syntax {
@@ -105,6 +105,8 @@ struct Parser<'a> {
     choices: usize,
     /// Whether `.` in Perl means line ends too.
     dot_all: bool,
+    /// Whether spaces and comments are left out, as with `(?x)`.
+    is_spaced: bool,
 }
 
 /// What the next characters are, after backslashes were looked at.
@@ -128,6 +130,7 @@ pub(super) fn parse(text: &str, options: Options) -> Result<Parsed> {
         needs_backtracking: false,
         choices: 0,
         dot_all: false,
+        is_spaced: false,
     };
     let node = parser.alternatives()?;
     if parser.rest.peek().is_some() {
@@ -177,7 +180,9 @@ impl Parser<'_> {
             (None, _) => true,
             (Some('|'), false) => true,
             // Without a group it is an ordinary character in extended syntax.
-            (Some(')'), false) => self.depth > 0 || self.syntax == Syntax::Perl,
+            (Some(')'), false) => {
+                self.depth > 0 || self.syntax == Syntax::Perl || self.options.is_strict
+            }
             (Some('\\'), true) => matches!(ahead.next(), Some('|' | ')')),
             _ => false,
         }
@@ -204,7 +209,18 @@ impl Parser<'_> {
         }
     }
 
+    fn skip_spaces(&mut self) {
+        while self.is_spaced {
+            if self.rest.next_if_eq(&'#').is_some() {
+                while !matches!(self.rest.next(), None | Some('\n')) {}
+            } else if self.rest.next_if(char::is_ascii_whitespace).is_none() {
+                break;
+            }
+        }
+    }
+
     fn sequence(&mut self) -> Result<Node> {
+        self.skip_spaces();
         let mut parts: Vec<Node> = Vec::new();
         // Nothing that could be repeated yet. A `*` is an ordinary character then.
         let mut is_start = true;
@@ -214,6 +230,7 @@ impl Parser<'_> {
             if let Token::Special(sign @ ('*' | '+' | '?' | '{')) = token {
                 if is_start {
                     match (self.syntax, sign) {
+                        (Syntax::Extended, _) if self.options.is_strict => return fail(REPEAT),
                         (Syntax::Perl, '{') => {}
                         (Syntax::Perl, _) => return fail("Nothing to repeat"),
                         (Syntax::Basic, '{') => return fail(REPEAT),
@@ -243,11 +260,13 @@ impl Parser<'_> {
                     continue;
                 };
                 self.repeat(&mut parts, min, max);
+                self.skip_spaces();
                 continue;
             }
             let node = self.atom(token, parts.is_empty())?;
             is_start = matches!(node, Node::Look(Look::Start)) && self.syntax != Syntax::Perl;
             parts.push(node);
+            self.skip_spaces();
         }
         Ok(match parts.len() {
             0 => Node::Empty,
@@ -301,7 +320,8 @@ impl Parser<'_> {
             true => self.rest.next_if_eq(&'\\').is_some() && self.rest.next_if_eq(&'}').is_some(),
             false => self.rest.next_if_eq(&'}').is_some(),
         };
-        let is_number = min.is_some() || has_comma && self.syntax != Syntax::Perl;
+        let is_number =
+            min.is_some() || has_comma && (max.is_some() || self.syntax != Syntax::Perl);
         if !has_end || !is_number {
             return match is_basic {
                 true if self.rest.peek().is_none() => fail(r"Unmatched \{"),
@@ -402,6 +422,22 @@ impl Parser<'_> {
     fn perl_group(&mut self, is_first: bool) -> Result<Node> {
         match self.rest.next() {
             Some(':') => self.inside(),
+            Some('|') => {
+                // Each alternative counts its groups from the same number.
+                self.needs_backtracking = true;
+                let (start, mut most) = (self.groups, self.groups);
+                let mut parts = vec![self.sequence()?];
+                while self.takes_special('|') {
+                    most = most.max(self.groups);
+                    self.groups = start;
+                    parts.push(self.sequence()?);
+                }
+                self.groups = most.max(self.groups);
+                match self.takes_special(')') {
+                    true => Ok(Node::Alternatives(parts)),
+                    false => fail(GROUP),
+                }
+            }
             Some('=') => self.around(false, false),
             Some('!') => self.around(false, true),
             Some('P') if self.rest.next_if_eq(&'<').is_some() => self.named_group('>'),
@@ -426,14 +462,17 @@ impl Parser<'_> {
             Some(first) => {
                 let mut flags = String::new();
                 let mut next = Some(first);
-                while let Some(flag @ ('i' | 'm' | 's' | '-')) = next {
+                while let Some(flag @ ('i' | 'm' | 's' | 'x' | '-')) = next {
                     flags.push(flag);
                     next = self.rest.next();
                 }
-                let before = self.dot_all;
+                let before = (self.dot_all, self.is_spaced);
                 let on = flags.split('-').next().unwrap_or_default();
                 if flags.contains('s') {
                     self.dot_all = on.contains('s');
+                }
+                if flags.contains('x') {
+                    self.is_spaced = on.contains('x');
                 }
                 let node = match next {
                     Some(':') => self.inside()?,
@@ -447,11 +486,22 @@ impl Parser<'_> {
                     }
                     _ => return fail("Unrecognized character after (? or (?-"),
                 };
-                self.dot_all = before;
+                (self.dot_all, self.is_spaced) = before;
+                // Spaces are gone already.
+                let flags = flags.replace('x', "");
+                if matches!(&*flags, "" | "-") {
+                    return Ok(node);
+                }
                 Ok(Node::Flags(flags, Box::new(node)))
             }
             None => fail(GROUP),
         }
+    }
+
+    fn named_reference(&mut self, name: &str) -> Result<Node> {
+        let found = self.names.iter().find(|(other, _)| other == name);
+        let number = found.map(|(_, number)| *number);
+        self.reference(number.ok_or(REFERENCE)?)
     }
 
     fn reference(&mut self, number: usize) -> Result<Node> {
@@ -484,6 +534,10 @@ impl Parser<'_> {
             'v' => '\x0b',
             'a' => '\x07',
             'e' if self.syntax == Syntax::Perl => '\x1b',
+            'c' if self.syntax == Syntax::Perl => {
+                let next = self.rest.next().filter(char::is_ascii)?;
+                char::from(next.to_ascii_uppercase() as u8 ^ 0x40)
+            }
             'x' if self.syntax == Syntax::Perl && self.rest.next_if_eq(&'{').is_some() => {
                 let code = self.code(16, 8)?;
                 self.rest.next_if_eq(&'}')?;
@@ -499,10 +553,69 @@ impl Parser<'_> {
 
     fn escape(&mut self, letter: char) -> Result<Node> {
         let is_perl = self.syntax == Syntax::Perl;
-        if let Some(number @ 1..=9) = letter.to_digit(10) {
-            return self.reference(number as usize);
+        if let Some(first @ 1..=9) = letter.to_digit(10) {
+            let before = self.rest.clone();
+            let more = match is_perl {
+                true => self.number(),
+                false => None,
+            };
+            let Some(more) = more else {
+                return self.reference(first as usize);
+            };
+            let number = format!("{first}{more}").parse().unwrap_or(usize::MAX);
+            if self.ended.contains(&number) {
+                return self.reference(number);
+            }
+            // Numbers without such a group are those of characters.
+            self.rest = before;
+            let rest = self.code(8, 2).filter(|_| first < 8).ok_or(REFERENCE)?;
+            let digits = if rest as u32 > 7 { 64 } else { 8 };
+            let char = char::from_u32(first * digits + rest as u32).ok_or(REFERENCE)?;
+            return Ok(Node::Char(char));
         }
         let node = match letter {
+            // Those of Perl know only English letters, unless asked for others.
+            'w' if is_perl => Node::Set(String::from("[0-9A-Za-z_]")),
+            'W' if is_perl => Node::Set(String::from("[^0-9A-Za-z_]")),
+            's' if is_perl => Node::Set(String::from(r"[\t-\r ]")),
+            'S' if is_perl => Node::Set(String::from(r"[^\t-\r ]")),
+            'd' if is_perl => Node::Set(String::from("[0-9]")),
+            'D' if is_perl => Node::Set(String::from("[^0-9]")),
+            'v' if is_perl => Node::Set(String::from(r"[\n-\r\x{85}\x{2028}\x{2029}]")),
+            'V' if is_perl => Node::Set(String::from(r"[^\n-\r\x{85}\x{2028}\x{2029}]")),
+            'b' | 'B' if is_perl => {
+                let look = match letter {
+                    'b' => Look::WordEdge,
+                    _ => Look::NoWordEdge,
+                };
+                Node::Flags(String::from("-u"), Box::new(Node::Look(look)))
+            }
+            'X' if is_perl => Node::Concat(vec![
+                Node::Any,
+                Node::Repeat {
+                    node: Box::new(Node::Set(String::from(r"\p{M}"))),
+                    min: 0,
+                    max: None,
+                    kind: Repeat::Greedy,
+                },
+            ]),
+            'g' if is_perl => {
+                let is_named = self.rest.next_if_eq(&'{').is_some();
+                let is_back = self.rest.next_if_eq(&'-').is_some();
+                let number = match self.number() {
+                    Some(number) if is_back => (self.groups + 1).checked_sub(number as usize),
+                    Some(number) => Some(number as usize),
+                    None if is_named => {
+                        let name = self.name('}')?;
+                        return self.named_reference(&name);
+                    }
+                    None => None,
+                };
+                if is_named && self.rest.next_if_eq(&'}').is_none() {
+                    return fail(REFERENCE);
+                }
+                return self.reference(number.ok_or(REFERENCE)?);
+            }
             'w' | 'W' | 's' | 'S' => Node::Set(format!("\\{letter}")),
             'b' => Node::Look(Look::WordEdge),
             'B' => Node::Look(Look::NoWordEdge),
@@ -510,7 +623,6 @@ impl Parser<'_> {
             '>' => Node::Look(Look::WordEnd),
             '`' => Node::Look(Look::TextStart),
             '\'' => Node::Look(Look::TextEnd),
-            'd' | 'D' if is_perl => Node::Set(format!("\\{letter}")),
             'h' if is_perl => Node::Set(String::from(r"[ \t]")),
             'H' if is_perl => Node::Set(String::from(r"[^ \t]")),
             'N' if is_perl => Node::AnyInLine,
@@ -533,9 +645,7 @@ impl Parser<'_> {
                     _ => return fail(REFERENCE),
                 };
                 let name = self.name(end)?;
-                let found = self.names.iter().find(|(other, _)| *other == name);
-                let number = found.map(|(_, number)| *number);
-                return self.reference(number.ok_or(REFERENCE)?);
+                return self.named_reference(&name);
             }
             'p' | 'P' if is_perl => {
                 let mut set = format!("\\{letter}");
@@ -583,7 +693,14 @@ impl Parser<'_> {
         };
         if is_perl && matches!(next, 'd' | 'D' | 'w' | 'W' | 's' | 'S') {
             self.rest.next();
-            return Ok(SetPart::Class(format!("\\{next}")));
+            return Ok(SetPart::Class(String::from(match next {
+                'd' => "0-9",
+                'D' => "[^0-9]",
+                'w' => "0-9A-Za-z_",
+                'W' => "[^0-9A-Za-z_]",
+                's' => r"\t-\r ",
+                _ => r"[^\t-\r ]",
+            })));
         }
         if is_perl && next == 'h' {
             self.rest.next();
@@ -626,6 +743,35 @@ impl Parser<'_> {
             };
         }
         let ignore_case = self.options.ignore_case;
+        let is_perl = self.syntax == Syntax::Perl;
+        if is_perl || has_only_bytes() {
+            let (is_negated, name) = match name.strip_prefix('^') {
+                Some(name) if is_perl => (true, name),
+                _ => (false, name.as_str()),
+            };
+            let class = match name {
+                "alpha" => "A-Za-z",
+                "digit" => "0-9",
+                "alnum" => "0-9A-Za-z",
+                "upper" | "lower" if ignore_case => "A-Za-z",
+                "upper" => "A-Z",
+                "lower" => "a-z",
+                "space" => r"\t-\r ",
+                "blank" => r"\t ",
+                "punct" => r"!-/:-@\[-`{-~",
+                "xdigit" => "0-9A-Fa-f",
+                "cntrl" => r"\x00-\x1f\x7f",
+                "print" => " -~",
+                "graph" => "!-~",
+                "word" if is_perl => "0-9A-Za-z_",
+                "ascii" if is_perl => r"\x00-\x7f",
+                _ => return fail("Invalid character class name"),
+            };
+            return Ok(SetPart::Class(match is_negated {
+                true => format!("[^{class}]"),
+                false => String::from(class),
+            }));
+        }
         let class = match name.as_str() {
             "alpha" => r"\p{Alphabetic}",
             "digit" => "0-9",
@@ -640,7 +786,6 @@ impl Parser<'_> {
             "cntrl" => r"\p{Cc}",
             "print" => r"[^\p{Cc}]",
             "graph" => r"[^\p{Cc}\s]",
-            "word" if self.syntax == Syntax::Perl => r"\w",
             _ => return fail("Invalid character class name"),
         };
         Ok(SetPart::Class(String::from(class)))
@@ -715,6 +860,8 @@ enum SetPart {
 fn push_escaped(source: &mut String, char: char) {
     if char.is_ascii() && !char.is_ascii_alphanumeric() {
         *source += &format!("\\x{:02x}", char as u32);
+    } else if !char.is_ascii() && has_only_bytes() {
+        *source += &format!("\\x{:02x}", char as u32 & 0xff);
     } else {
         source.push(char);
     }
@@ -723,17 +870,25 @@ fn push_escaped(source: &mut String, char: char) {
 impl Parsed {
     /// Applies those options that change the meaning of the whole pattern.
     pub fn apply(&mut self, options: Options) {
-        let mut surround = |before, after| {
-            let node = std::mem::replace(&mut self.node, Node::Empty);
-            self.node = Node::Concat(vec![Node::Look(before), node, Node::Look(after)]);
+        let surround = |node: &mut Node, before, after| {
+            let inside = std::mem::replace(node, Node::Empty);
+            *node = Node::Concat(vec![Node::Look(before), inside, Node::Look(after)]);
         };
         if options.word {
-            surround(Look::NoWordBefore, Look::NoWordAfter);
+            surround(&mut self.node, Look::NoWordBefore, Look::NoWordAfter);
+            if options.syntax == Syntax::Perl
+                && let Node::Concat(parts) = &mut self.node
+            {
+                for part in parts.iter_mut().step_by(2) {
+                    let look = std::mem::replace(part, Node::Empty);
+                    *part = Node::Flags(String::from("-u"), Box::new(look));
+                }
+            }
             // A shorter match can be a word where the first one is not.
             self.is_ambiguous = true;
         }
         if options.whole {
-            surround(Look::Start, Look::End);
+            surround(&mut self.node, Look::Start, Look::End);
         }
         if options.in_lines {
             self.node.stay_in_line();

@@ -137,8 +137,11 @@ fn read_proc_status(pid_name: &[u8]) -> Option<Vec<u8>> {
 
 fn count_processes_named(name: &[u8]) -> Option<usize> {
     let mut needle = Vec::new();
-    needle.extend_from_slice(b"name: ");
-    needle.extend_from_slice(name);
+    needle.extend_from_slice(b"Name:\t");
+    // Only the last part of the path, and no more than 15 letters of it.
+    let start = name.iter().rposition(|byte| *byte == b'/');
+    let name = &name[start.map_or(0, |start| start + 1)..];
+    needle.extend_from_slice(&name[..name.len().min(15)]);
     needle.push(b'\n');
 
     let proc_path = cstr(b"/proc");

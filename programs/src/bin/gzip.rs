@@ -104,6 +104,8 @@ struct Program {
     status: u8,
     /// Sums of what `-l` shows.
     total: (u64, u64, u32),
+    /// What the header of the last listed file took.
+    overhead: u64,
 }
 
 /// What a file was packed with, if it was with `gzip`.
@@ -136,6 +138,33 @@ fn header(start: &[u8]) -> Header {
         header.name = Some(name).filter(|name| !name.is_empty() && name != b"." && name != b"..");
     }
     header
+}
+
+/// How many bytes `gzip` needs for itself, which its ratios leave out.
+fn overhead(start: &[u8]) -> u64 {
+    if start.len() < 18 || !start.starts_with(&[0x1f, 0x8b]) {
+        return 0;
+    }
+    let flags = start[3];
+    let mut len = 10;
+    if flags & 4 != 0 {
+        len += 2 + usize::from(start[10]) + usize::from(start[11]) * 256;
+    }
+    for flag in [8, 16] {
+        if flags & flag != 0 {
+            let rest = start.get(len..).unwrap_or_default();
+            len += 1 + rest.iter().position(|byte| *byte == 0).unwrap_or(0);
+        }
+    }
+    len += if flags & 2 != 0 { 2 } else { 0 };
+    // The checksum and the size follow after the data.
+    len as u64 + 8
+}
+
+fn file_overhead(name: &std::path::Path) -> u64 {
+    let mut start = Vec::new();
+    let read = File::open(name).and_then(|file| file.take(1 << 12).read_to_end(&mut start));
+    read.map_or(0, |_| overhead(&start))
 }
 
 /// Counts what goes through.
@@ -200,6 +229,7 @@ fn main() -> ExitCode {
         suffix: None,
         status: 0,
         total: (0, 0, 0),
+        overhead: 0,
     };
     let found = match KNOWN.parse(args::all()) {
         Ok(found) => found,
@@ -249,7 +279,7 @@ fn main() -> ExitCode {
     }
     if program.action == Action::List && program.total.2 > 1 {
         let (packed, size, _) = program.total;
-        program.line(packed, size, "(totals)");
+        program.line(packed, size, program.overhead, "(totals)");
     }
     ExitCode::from(program.status)
 }
@@ -481,7 +511,10 @@ impl Program {
                     eprintln!("{shown}:\t OK")
                 }
                 Ok((from, to)) if self.is_verbose => {
-                    eprintln!("{shown}:\t{}", self.ratio(from, to))
+                    eprintln!(
+                        "{shown}:\t{}",
+                        self.ratio(from, to, file_overhead(&path(&name)))
+                    )
                 }
                 Ok(_) => {}
                 Err(message) => self.fail(&format!("{shown}: {message}")),
@@ -556,7 +589,14 @@ impl Program {
                     };
                     eprintln!(
                         "{shown}:\t{} -- {verb} {shown_target}",
-                        self.ratio(from, to)
+                        self.ratio(
+                            from,
+                            to,
+                            file_overhead(&path(match self.action {
+                                Action::Pack => &target,
+                                _ => &name,
+                            }))
+                        )
                     );
                 }
                 if !self.keeps
@@ -589,7 +629,7 @@ impl Program {
     }
 
     /// How much smaller the packed side is.
-    fn ratio(&self, from: u64, to: u64) -> String {
+    fn ratio(&self, from: u64, to: u64, overhead: u64) -> String {
         let (packed, size) = if self.action == Action::Pack {
             (to, from)
         } else {
@@ -598,19 +638,26 @@ impl Program {
         let saved = if size == 0 {
             0.0
         } else {
-            100.0 - 100.0 * packed as f64 / size as f64
+            100.0 - 100.0 * packed.saturating_sub(overhead) as f64 / size as f64
         };
         format!("{saved:5.1}%")
     }
 
-    fn line(&self, packed: u64, size: u64, name: &str) {
+    fn line(&self, packed: u64, size: u64, overhead: u64, name: &str) {
         println!(
             "{packed:>19} {size:>19} {} {name}",
-            self.ratio(packed, size)
+            self.ratio(packed, size, overhead)
         );
     }
 
-    fn list(&mut self, input: impl Read, name: &str) {
+    fn list(&mut self, mut input: impl Read, name: &str) {
+        let mut start = Vec::new();
+        let read = input.by_ref().take(1 << 12).read_to_end(&mut start);
+        if let Err(err) = read {
+            return self.fail(&format!("{name}: {}", describe(&err)));
+        }
+        self.overhead = overhead(&start);
+        let input = start.chain(input);
         let action = std::mem::replace(&mut self.action, Action::Test);
         let result = self.convert(input, Original::default(), io::sink());
         self.action = action;
@@ -624,6 +671,11 @@ impl Program {
         self.total = (self.total.0 + packed, self.total.1 + size, self.total.2 + 1);
         let bytes = name.as_bytes();
         let unpacked = self.unpacked_name(bytes).unwrap_or_else(|| bytes.to_vec());
-        self.line(packed, size, &String::from_utf8_lossy(&unpacked));
+        self.line(
+            packed,
+            size,
+            self.overhead,
+            &String::from_utf8_lossy(&unpacked),
+        );
     }
 }

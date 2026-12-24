@@ -56,7 +56,7 @@ case "$SCENARIO" in
     EXPECTS=(
       "^autocomplete-command-ok$"
       "^auto-data$"
-      "^NAME=ristux$"
+      "^NAME=.Ristux.$"
     )
     ;;
   line-edit)
@@ -439,7 +439,7 @@ case "$SCENARIO" in
     )
     EXPECTS=(
       "^/bin/uname$"
-      "^Ristux$"
+      "^Linux$"
       "^hook-status-0$"
     )
     ;;
@@ -773,17 +773,17 @@ case "$SCENARIO" in
       "pkg info free"
     )
     EXPECTS=(
-      "^up [0-9][0-9]* min, load average: [0-9]*\\.[0-9][0-9], [0-9]*\\.[0-9][0-9], [0-9]*\\.[0-9][0-9]$"
+      "^ [0-9:]* up [0-9][0-9]* min,  1 user,  load average: [0-9]*\\.[0-9][0-9], [0-9]*\\.[0-9][0-9], [0-9]*\\.[0-9][0-9]$"
       "^[0-9]*\\.[0-9][0-9] [0-9]*\\.[0-9][0-9] [0-9]*\\.[0-9][0-9] [0-9]*/[0-9]* [0-9]*$"
       "^1024$"
       "^2048 /tmp/limited$"
       "^status 153$"
       "^status 152$"
       "^50$"
-      "^              total        used        free       cache   available$"
+      "^               total        used        free      shared  buff/cache   available$"
       "^Mem:   "
-      "^Heap:  "
-      "^[0-9][0-9]*\\.[0-9][0-9] 0\\.00$"
+      "^Swap:  *0  *0  *0$"
+      "^[0-9][0-9]*\\.[0-9][0-9] [0-9][0-9]*\\.[0-9][0-9]$"
       "^MemTotal:"
       "^MemFree:"
       "^MemAvailable:"
@@ -799,20 +799,28 @@ case "$SCENARIO" in
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
     COMMANDS=(
       "ps"
+      "ps aux"
+      "ps -ef | head -3"
       "ls /proc | cat"
       "cat /proc/self/status"
-      "pkg info ps"
+      "sleep 100 & sleep 1; pgrep -a sleep; pkill -e sleep"
+      "pkg info pgrep"
     )
     EXPECTS=(
-      "^  PID  PPID STATE    COMMAND$"
-      "running  /bin/ps"
+      "^    PID TTY          TIME CMD$"
+      "^ *[0-9]* console  00:00:00 ps$"
+      "^USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND$"
+      "^root *[0-9]* .* console  R+ *[0-9:]*   0:00 ps aux$"
+      "^UID          PID    PPID  C STIME TTY          TIME CMD$"
+      "^root           1       0  0 [0-9:]* .* 00:00:0[0-9] /bin/init$"
       "^self$"
-      "^pid: [0-9][0-9]*$"
-      "^name: "
-      "^state: "
-      "^parent: "
-      "^name: ps$"
-      "^  /bin/ps$"
+      "^Pid:.[0-9][0-9]*$"
+      "^Name:.cat$"
+      "^State:.R (running)$"
+      "^[0-9]* sleep 100$"
+      "^sleep killed (pid [0-9]*)$"
+      "^name: pgrep$"
+      "^  /bin/pgrep$"
     )
     ;;
   df)

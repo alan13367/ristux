@@ -1,0 +1,200 @@
+# Details in which our commands once differed from those of Linux.
+
+$ awk 'BEGIN { for (i = 0; i < 50000; i++) s = s "x"; print length(s) }'
+  50000
+$ awk 'BEGIN { print "a\.b", -0, "+inf" + 0 }' 2>/dev/null
+  a.b 0 +inf
+$ awk 'BEGINFILE { print "in", FILENAME, ARGIND } ENDFILE { print FNR }' fruits.txt numbers.txt
+  in fruits.txt 1
+  7
+  in numbers.txt 2
+  9
+$ awk 'BEGIN { FIELDWIDTHS = "2 1:3 *" } { print $1 "|" $2 "|" $3 }' fruits.txt
+  ap|le|
+  ba|ana|
+  ch|rry|
+  da|e|
+  el|erb|erry
+  fi||
+  gr|pe|
+$ awk 'BEGIN { x[1]; print isarray(x), typeof(x), typeof(1), typeof("a") }'
+  1 array number string
+$ awk 'function up(i1, v1, i2, v2) { return v1 - v2 } BEGIN { a["x"] = 3; a["y"] = 1; a["z"] = 2; PROCINFO["sorted_in"] = "up"; for (k in a) printf "%s ", k; print "" }'
+  y z x 
+$ awk 'BEGIN { ENVIRON["NEW"] = "seen"; system("echo $NEW") }'
+  seen
+$ awk 'BEGIN { printf "%x %c%c\n", -1, 65, "BC" }'
+  ffffffffffffffff AB
+$ awk '{ print }' missing.txt 2>/dev/null
+= 2
+$ cp fruits.txt f; awk -i inplace -v inplace::suffix=.bak 'NR < 3 { print toupper($0) }' f; cat f; wc -l < f.bak
+  APPLE
+  BANANA
+  7
+$ grep -A0 -e apple -e fig fruits.txt
+  apple
+  --
+  fig
+$ grep -C1 --group-separator='==' -e apple -e fig fruits.txt
+  apple
+  banana
+  ==
+  elderberry
+  fig
+  grape
+$ grep -C1 --no-group-separator -e apple -e fig fruits.txt
+  apple
+  banana
+  elderberry
+  fig
+  grape
+$ grep -c . binary; printf 'a\0b\n' | grep -c '^b'
+  2
+  1
+$ (grep -m1 a >/dev/null; cat) < fruits.txt
+  banana
+  cherry
+  date
+  elderberry
+  fig
+  grape
+$ grep a fruits.txt >> fruits.txt
+= 2
+$ GREP_COLORS='mt=32' grep --color=always a fruits.txt | head -2
+  [32m[Ka[m[Kpple
+  b[32m[Ka[m[Kn[32m[Ka[m[Kn[32m[Ka[m[K
+$ grep -E -P a fruits.txt
+= 2
+$ grep -P -e a -e b fruits.txt
+= 2
+$ grep -oP '(?x) a \s b  # spaces' <<< 'a b'; grep -oP '(a)\g{1}' <<< 'aa'; grep -oP '\x41|[[:^digit:]]' <<< 'A1b'
+  a b
+  aa
+  A
+  b
+$ LC_ALL=C grep -o . utf8.txt | wc -l; LC_ALL=C sed 's/./x/g' utf8.txt
+  34
+  xxxxxxxxxxxxx
+  xxxxxxxxxxxx
+  xxxxxxxxx
+$ (sed 2q >/dev/null; cat) < fruits.txt
+  cherry
+  date
+  elderberry
+  fig
+  grape
+$ sed -E 's/+/x/' fruits.txt 2>/dev/null
+= 1
+$ sed -E 's/a)/x/' fruits.txt 2>/dev/null
+= 1
+$ sed -n '2!!p' fruits.txt
+= 1
+$ sed '1,2q' fruits.txt
+= 1
+$ sed -i p
+= 4
+$ sed 'ba' fruits.txt
+= 4
+$ sed --posix N fruits.txt | tail -2
+  elderberry
+  fig
+$ sed --sandbox 'w out' fruits.txt 2>/dev/null
+= 1
+$ ln -s fruits.txt l; sed -i --follow-symlinks 's/a/X/' l; test -L l && head -2 fruits.txt
+  Xpple
+  bXnana
+$ diff -e old.txt new.txt
+  7a
+  new line
+  .
+  2c
+  2
+  .
+= 1
+$ diff -n old.txt new.txt
+  d2 1
+  a2 1
+  2
+  a7 1
+  new line
+= 1
+$ diff -D NEW old.txt new.txt
+  one
+  #ifndef NEW
+  two
+  #else /* NEW */
+  2
+  #endif /* NEW */
+  three
+  four
+  five
+  six
+  seven
+  #ifdef NEW
+  new line
+  #endif /* NEW */
+  eight
+= 1
+$ diff --unchanged-line-format= --old-line-format='-%dn %L' --new-line-format='+%L' old.txt new.txt
+  -2 two
+  +2
+  +new line
+= 1
+$ cmp -l old.txt new.txt | head -3
+   5 164  62
+   6 167  12
+   7 157 164
+$ diff -u <(echo a) <(echo b) | head -2 | cut -f1
+  --- /dev/fd/63
+  +++ /dev/fd/62
+$ printf -- '--- fruits.txt\r\n+++ fruits.txt\r\n@@ -1,2 +1 @@\r\n-apple\r\n banana\r\n' | patch; head -1 fruits.txt
+  (Stripping trailing CRs from patch; use --binary to disable.)
+  patching file fruits.txt
+  banana
+$ tar -cf a.tar fruits.txt numbers.txt; tar --delete -f a.tar fruits.txt; tar -tf a.tar
+  numbers.txt
+$ tar -cf a.tar fruits.txt; tar -cf b.tar numbers.txt; tar -Af a.tar b.tar; tar -tf a.tar
+  fruits.txt
+  numbers.txt
+$ tar -cf a.tar fruits.txt; tar -df a.tar; echo x >> fruits.txt; tar -df a.tar | grep Size
+  fruits.txt: Size differs
+$ tar -cf a.tar --mode='go-rwx' fruits.txt; tar -tvf a.tar | cut -c1-10
+  -rw-------
+$ tar -cf a.tar --owner=0 --group=0 fruits.txt; tar -tvf a.tar | awk '{ print $2 }'
+  root/root
+$ tar -cf a.tar project; tar -tf a.tar project/src/ | sort
+  project/src/
+  project/src/main.rs
+  project/src/util/
+  project/src/util/mod.rs
+$ tar --nope 2>/dev/null
+= 64
+$ gzip -k fruits.txt; gzip -l fruits.txt.gz
+           compressed        uncompressed  ratio uncompressed_name
+                   72                  46   6.5% fruits.txt
+$ xxd -cols 8 -len 8 fruits.txt
+  00000000: 6170 706c 650a 6261  apple.ba
+$ column -t -s, -O 3,1,2 people.csv
+  city      name   age
+  London    Ada    36
+  Helsinki  Linus  28
+  New York  Grace  85
+  London    Ken    41
+$ echo 'ibase=8; ibase=A; 10' | bc
+  10
+$ shopt -s expand_aliases
+> alias say='echo ' word='hello'
+> say word
+  hello
+$ x=; echo ${x:}
+= 1
+$ trap 'echo bye' EXIT; kill -TERM $$
+  bye
+= 143
+$ sleep 5 & kill $!; wait $!
+= 143
+$ printf '%q %Q\n' 'a b' 'c d' 2>/dev/null; printf "%'d\n" 1234567
+  a\ b c\ d
+  1234567
+$ PATH=/nowhere ls 2>/dev/null
+= 127

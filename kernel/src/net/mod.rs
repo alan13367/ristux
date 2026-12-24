@@ -9,6 +9,7 @@ mod datagram;
 mod device;
 mod dhcp;
 mod interface;
+pub mod report;
 pub mod socket;
 mod tcp;
 mod test;
@@ -117,6 +118,11 @@ pub struct EthernetFrame {
 }
 
 impl EthernetFrame {
+    /// Its length on the wire, without the checksum.
+    fn len(&self) -> usize {
+        14 + self.payload.len()
+    }
+
     /// Reads a frame without its checksum.
     pub fn parse(bytes: &[u8]) -> Option<Self> {
         let (header, payload) = bytes.split_first_chunk::<14>()?;
@@ -408,6 +414,25 @@ extern "C" fn serve(_: usize) {
     }
 }
 
+/// What went one way through the card.
+#[derive(Clone, Copy, Default)]
+pub struct Traffic {
+    pub packets: usize,
+    pub bytes: usize,
+}
+
+impl Traffic {
+    const NONE: Self = Self {
+        packets: 0,
+        bytes: 0,
+    };
+
+    fn count(&mut self, bytes: usize) {
+        self.packets += 1;
+        self.bytes += bytes;
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct NetStats {
     pub rx_frames: usize,
@@ -420,8 +445,8 @@ pub struct NetStats {
 pub fn stats() -> NetStats {
     let network = NETWORK.lock();
     NetStats {
-        rx_frames: network.interface.received,
-        tx_frames: network.interface.sent,
+        rx_frames: network.interface.received.packets,
+        tx_frames: network.interface.sent.packets,
         arp_entries: network.interface.neighbor_count(),
         tcp_sockets: network.tcp.count(),
         datagram_sockets: network.datagrams.count(),
@@ -466,25 +491,5 @@ pub fn describe() -> String {
     line("Rx Frames", Some(&stats.rx_frames));
     line("Tx Frames", Some(&stats.tx_frames));
     line("Arp Cache Entries", Some(&stats.arp_entries));
-    text
-}
-
-/// The text of `/proc/net/pnp`, which `/etc/resolv.conf` points to: who looks up names.
-pub fn resolver_text() -> String {
-    let settings = NETWORK.lock().interface.settings();
-    let mut text = String::from("# From the network, by DHCP.\n");
-    if let Some(names) = settings.and_then(|settings| settings.names) {
-        let _ = writeln!(text, "nameserver {names}");
-    }
-    text
-}
-
-/// The text of `/proc/net/sockets`: both ends and the state of every TCP socket.
-pub fn sockets_text() -> String {
-    let sockets = NETWORK.lock().tcp.list();
-    let mut text = String::from("local remote state\n");
-    for (route, state) in sockets {
-        let _ = writeln!(text, "{} {} {state}", route.local, route.remote);
-    }
     text
 }

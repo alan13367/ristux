@@ -5,6 +5,7 @@ pub mod dates;
 pub mod format;
 pub mod glob;
 pub mod pack;
+pub mod processes;
 pub use ristux_regex as regex;
 
 use std::{io, path::PathBuf};

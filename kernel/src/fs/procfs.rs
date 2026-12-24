@@ -1,45 +1,53 @@
-//! `/proc`: what the kernel knows about itself and its processes, as text.
+//! `/proc`: what the kernel knows about itself and its processes, as text. The names and
+//! the formats are those of Linux, because programs read them.
 
 use alloc::{
-    format,
     string::{String, ToString},
     vec::Vec,
 };
 
+mod process_files;
+mod system_files;
+
 use super::node::{DirectoryEntry, FsResult, Ino, NodeInfo, NodeKind, VfsError, VolumeStats};
-use crate::{process, security::FileMetadata};
+use crate::{
+    process::{self, OpenPlace, Pid},
+    security::FileMetadata,
+};
+use process_files::ProcessFile;
+use system_files::{ENTRIES, Entry};
 
 const ROOT: Ino = 1;
 const SELF: Ino = 2;
-const MOUNTS: Ino = 3;
-const FIRST_FILE: Ino = 3;
-const FILES: [&str; 8] = [
-    "mounts", "cmdline", "meminfo", "netinfo", "stat", "uptime", "version", "loadavg",
-];
-/// A process has its directory at `pid * 16`, and its files after it.
-const PROCESS_SPACE: Ino = 16;
-/// The directory about the network, and its files after it.
-const NETWORK: Ino = 12;
-const NETWORK_FILES: [&str; 2] = ["pnp", "sockets"];
-const PROCESS_FILES: [&str; 4] = ["status", "cmdline", "mounts", "mountinfo"];
+/// Then come those in `ENTRIES`.
+const FIRST_ENTRY: Ino = 3;
+/// A process has its directory at `pid * PROCESS_SPACE`, and its files after it.
+const PROCESS_SPACE: Ino = 128;
 /// The place of the directory `fd` after the process.
-const DESCRIPTORS: Ino = 15;
+const DESCRIPTORS: Ino = PROCESS_SPACE - 1;
 /// The links in it have the numbers `FIRST_DESCRIPTOR + pid * MOST_DESCRIPTORS + number`.
 const FIRST_DESCRIPTOR: Ino = 1 << 60;
 const MOST_DESCRIPTORS: Ino = 1 << 24;
+
+const _: () = assert!(FIRST_ENTRY as usize + ENTRIES.len() <= PROCESS_SPACE as usize);
+
+/// What a file or directory outside those of the processes contains.
+enum Content {
+    Directory,
+    Text(fn() -> String),
+    Mounts,
+}
 
 enum Node {
     Root,
     /// A link to the process that asks.
     Current,
-    Network,
-    NetworkFile(&'static str),
-    File(&'static str),
-    Process(process::Pid),
-    ProcessFile(process::Pid, &'static str),
+    Entry(&'static Entry),
+    Process(Pid),
+    ProcessFile(Pid, &'static ProcessFile),
     /// The directory with the open files of a process.
-    Descriptors(process::Pid),
-    Descriptor(process::Pid, usize),
+    Descriptors(Pid),
+    Descriptor(Pid, usize),
 }
 
 fn node(ino: Ino) -> FsResult<Node> {
@@ -51,21 +59,15 @@ fn node(ino: Ino) -> FsResult<Node> {
         match ino % PROCESS_SPACE {
             0 => Some(Node::Process(pid)),
             DESCRIPTORS => Some(Node::Descriptors(pid)),
-            index => PROCESS_FILES
+            index => process_files::FILES
                 .get(index as usize - 1)
-                .map(|name| Node::ProcessFile(pid, name)),
+                .map(|file| Node::ProcessFile(pid, file)),
         }
     };
     match ino {
         ROOT => Some(Node::Root),
         SELF => Some(Node::Current),
-        NETWORK => Some(Node::Network),
-        NETWORK..PROCESS_SPACE => NETWORK_FILES
-            .get((ino - NETWORK) as usize - 1)
-            .map(|name| Node::NetworkFile(name)),
-        FIRST_FILE..NETWORK => FILES
-            .get((ino - FIRST_FILE) as usize)
-            .map(|name| Node::File(name)),
+        FIRST_ENTRY..PROCESS_SPACE => ENTRIES.get((ino - FIRST_ENTRY) as usize).map(Node::Entry),
         FIRST_DESCRIPTOR.. => {
             let pid = (ino - FIRST_DESCRIPTOR) / MOST_DESCRIPTORS;
             let number = (ino % MOST_DESCRIPTORS) as usize;
@@ -92,81 +94,85 @@ pub fn stats() -> VolumeStats {
 }
 
 pub fn info(ino: Ino) -> FsResult<NodeInfo> {
-    let mut owner = (0, 0);
-    let (kind, mode) = match node(ino)? {
-        Node::Root | Node::Network => (NodeKind::Directory, 0o555),
-        Node::Current => (NodeKind::Symlink, 0o777),
-        Node::File(_) | Node::NetworkFile(_) => (NodeKind::File, 0o444),
-        Node::Process(pid) => {
-            owner = process::owner(pid).ok_or(VfsError::NotFound)?;
-            (NodeKind::Directory, 0o555)
-        }
-        Node::ProcessFile(pid, _) => {
-            owner = process::owner(pid).ok_or(VfsError::NotFound)?;
-            (NodeKind::File, 0o444)
-        }
-        Node::Descriptors(pid) => {
-            owner = process::owner(pid).ok_or(VfsError::NotFound)?;
-            (NodeKind::Directory, 0o500)
-        }
-        Node::Descriptor(pid, _) => {
-            owner = process::owner(pid).ok_or(VfsError::NotFound)?;
-            (NodeKind::Symlink, 0o700)
-        }
+    let (kind, mode, pid) = match node(ino)? {
+        Node::Root => (NodeKind::Directory, 0o555, None),
+        Node::Current => (NodeKind::Symlink, 0o777, None),
+        Node::Entry(entry) => match entry.content {
+            Content::Directory => (NodeKind::Directory, 0o555, None),
+            _ => (NodeKind::File, 0o444, None),
+        },
+        Node::Process(pid) => (NodeKind::Directory, 0o555, Some(pid)),
+        Node::ProcessFile(pid, file) => (file.kind(), file.mode, Some(pid)),
+        Node::Descriptors(pid) => (NodeKind::Directory, 0o500, Some(pid)),
+        Node::Descriptor(pid, _) => (NodeKind::Symlink, 0o700, Some(pid)),
     };
-    let now = crate::time::now_nanos();
+    let (owner, group) = match pid {
+        Some(pid) => process::owner(pid).ok_or(VfsError::NotFound)?,
+        None => (0, 0),
+    };
+    // When the process or the system began. Programs would wonder about a time that comes
+    // after the one that they asked for before.
+    let started = pid.and_then(process::started).unwrap_or(0);
+    let time = (crate::time::now_nanos() - crate::time::uptime_nanos()).saturating_add(started);
     Ok(NodeInfo {
         ino,
         kind,
-        metadata: FileMetadata::new(owner.0, owner.1, mode),
+        metadata: FileMetadata::new(owner, group, mode),
         // As on Linux: nobody knows it before the text is read.
         size: 0,
         links: if kind == NodeKind::Directory { 2 } else { 1 },
         sectors: 0,
-        atime: now,
-        mtime: now,
-        ctime: now,
+        atime: time,
+        mtime: time,
+        ctime: time,
     })
 }
 
+/// The entries of a directory outside those of the processes.
+fn entries_in(directory: Ino) -> impl Iterator<Item = (Ino, &'static Entry)> {
+    let entries = (FIRST_ENTRY..).zip(ENTRIES);
+    entries.filter(move |(_, entry)| entry.directory() == directory)
+}
+
+/// The number that a name stands for, if it is written as usual.
+fn number<T: core::str::FromStr + ToString>(name: &str) -> Option<T> {
+    name.parse()
+        .ok()
+        .filter(|number: &T| number.to_string() == name)
+}
+
 pub fn lookup(directory: Ino, name: &str) -> FsResult<Option<Ino>> {
-    let index = |names: &[&str]| names.iter().position(|other| *other == name);
-    match node(directory)? {
-        Node::Root => Ok(match name {
-            "." | ".." => Some(ROOT),
-            "self" => Some(SELF),
-            "net" => Some(NETWORK),
-            _ => match index(&FILES) {
-                Some(index) => Some(FIRST_FILE + index as Ino),
-                None => name
-                    .parse()
-                    .ok()
-                    .filter(|pid: &process::Pid| pid.to_string() == name)
-                    .filter(|pid| process::process_exists(*pid))
-                    .map(|pid| pid * PROCESS_SPACE),
-            },
-        }),
-        Node::Network => Ok(match name {
+    let entry = || {
+        entries_in(directory)
+            .find(|(_, entry)| entry.name == name)
+            .map(|(ino, _)| ino)
+    };
+    match (node(directory)?, name) {
+        (Node::Root, "." | "..") => Ok(Some(ROOT)),
+        (Node::Root, "self") => Ok(Some(SELF)),
+        (Node::Root, _) => Ok(entry().or_else(|| {
+            number(name)
+                .filter(|pid| process::process_exists(*pid))
+                .map(|pid: Pid| pid * PROCESS_SPACE)
+        })),
+        (Node::Entry(own), _) if matches!(own.content, Content::Directory) => Ok(match name {
             "." => Some(directory),
-            ".." => Some(ROOT),
-            _ => index(&NETWORK_FILES).map(|index| directory + 1 + index as Ino),
+            ".." => Some(own.directory()),
+            _ => entry(),
         }),
-        Node::Process(_) => Ok(match name {
-            "." => Some(directory),
-            ".." => Some(ROOT),
-            "fd" => Some(directory + DESCRIPTORS),
-            _ => index(&PROCESS_FILES).map(|index| directory + 1 + index as Ino),
-        }),
-        Node::Descriptors(pid) => Ok(match name {
-            "." => Some(directory),
-            ".." => Some(pid * PROCESS_SPACE),
-            _ => name
-                .parse()
-                .ok()
-                .filter(|number: &usize| number.to_string() == name)
-                .filter(|number| process::has_file(pid, *number))
-                .map(|number| descriptor(pid, number)),
-        }),
+        (Node::Process(_) | Node::Descriptors(_), ".") => Ok(Some(directory)),
+        (Node::Process(_), "..") => Ok(Some(ROOT)),
+        (Node::Process(_), "fd") => Ok(Some(directory + DESCRIPTORS)),
+        (Node::Process(_), _) => {
+            let index = process_files::FILES
+                .iter()
+                .position(|file| file.name == name);
+            Ok(index.map(|index| directory + 1 + index as Ino))
+        }
+        (Node::Descriptors(pid), "..") => Ok(Some(pid * PROCESS_SPACE)),
+        (Node::Descriptors(pid), _) => Ok(number(name)
+            .filter(|number| process::has_file(pid, *number))
+            .map(|number| descriptor(pid, number))),
         _ => Err(VfsError::NotDirectory),
     }
 }
@@ -177,68 +183,70 @@ pub fn list(directory: Ino) -> FsResult<Vec<DirectoryEntry>> {
         ino,
         kind,
     };
-    let mut entries = Vec::new();
+    let mut found = Vec::new();
+    for (ino, own) in entries_in(directory) {
+        let kind = match own.content {
+            Content::Directory => NodeKind::Directory,
+            _ => NodeKind::File,
+        };
+        found.push(entry(own.name, ino, kind));
+    }
     match node(directory)? {
         Node::Root => {
-            entries.push(entry("self", SELF, NodeKind::Symlink));
-            entries.push(entry("net", NETWORK, NodeKind::Directory));
-            for (index, name) in FILES.iter().enumerate() {
-                entries.push(entry(name, FIRST_FILE + index as Ino, NodeKind::File));
-            }
+            found.push(entry("self", SELF, NodeKind::Symlink));
             let mut pid = 0;
             while let Some(next) = process::next_process_after(pid) {
                 pid = next;
-                entries.push(entry(
-                    &pid.to_string(),
-                    pid * PROCESS_SPACE,
-                    NodeKind::Directory,
-                ));
+                let ino = pid * PROCESS_SPACE;
+                found.push(entry(&pid.to_string(), ino, NodeKind::Directory));
             }
         }
-        Node::Network => {
-            for (index, name) in NETWORK_FILES.iter().enumerate() {
-                entries.push(entry(name, directory + 1 + index as Ino, NodeKind::File));
-            }
-        }
+        Node::Entry(own) if matches!(own.content, Content::Directory) => {}
         Node::Process(_) => {
-            entries.push(entry("fd", directory + DESCRIPTORS, NodeKind::Directory));
-            for (index, name) in PROCESS_FILES.iter().enumerate() {
-                entries.push(entry(name, directory + 1 + index as Ino, NodeKind::File));
+            found.push(entry("fd", directory + DESCRIPTORS, NodeKind::Directory));
+            for (ino, file) in (directory + 1..).zip(process_files::FILES) {
+                found.push(entry(file.name, ino, file.kind()));
             }
         }
         Node::Descriptors(pid) => {
             for number in process::file_numbers(pid) {
                 let ino = descriptor(pid, number);
-                entries.push(entry(&number.to_string(), ino, NodeKind::Symlink));
+                found.push(entry(&number.to_string(), ino, NodeKind::Symlink));
             }
         }
         _ => return Err(VfsError::NotDirectory),
     }
-    Ok(entries)
+    Ok(found)
 }
 
+/// Links that lead to a path. For others, see `open_place`.
 pub fn read_link(ino: Ino) -> FsResult<Vec<u8>> {
     match node(ino)? {
         Node::Current => process::current_pid()
             .map(|pid| pid.to_string().into_bytes())
             .ok_or(VfsError::NotFound),
+        Node::ProcessFile(pid, file) if file.is_program() => {
+            if !process::may_examine(pid) {
+                return Err(VfsError::PermissionDenied);
+            }
+            let path = process::program_path(pid).ok_or(VfsError::NotFound)?;
+            Ok(path.as_bytes().to_vec())
+        }
         _ => Err(VfsError::Invalid),
     }
 }
 
-fn descriptor(pid: process::Pid, number: usize) -> Ino {
+fn descriptor(pid: Pid, number: usize) -> Ino {
     FIRST_DESCRIPTOR + pid * MOST_DESCRIPTORS + number as Ino
 }
 
-/// If this is a link in `/proc/self/fd`, the number of the open file. It leads to the file
-/// itself, which need not have a name. Nobody can use the files of others.
-pub fn open_file(ino: Ino) -> FsResult<Option<usize>> {
-    if ino < FIRST_DESCRIPTOR {
-        return Ok(None);
-    }
+/// If this is a link to something that a process has open, what it is. That need not have
+/// a name.
+pub fn open_place(ino: Ino) -> FsResult<Option<OpenPlace>> {
     match node(ino)? {
-        Node::Descriptor(pid, number) if Some(pid) == process::current_pid() => Ok(Some(number)),
-        _ => Err(VfsError::PermissionDenied),
+        Node::Descriptor(pid, number) => Ok(Some(OpenPlace::Descriptor(pid, number))),
+        Node::ProcessFile(pid, file) => Ok(file.open_place(pid)),
+        _ => Ok(None),
     }
 }
 
@@ -253,93 +261,23 @@ pub enum MountList {
 
 /// How a file lists the mounts, if it does.
 pub fn mount_list(ino: Ino) -> Option<MountList> {
-    if ino == MOUNTS {
-        return Some(MountList::Short);
-    }
     match node(ino).ok()? {
-        Node::ProcessFile(_, "mounts") => Some(MountList::Short),
-        Node::ProcessFile(_, "mountinfo") => Some(MountList::Full),
+        Node::Entry(entry) => matches!(entry.content, Content::Mounts).then_some(MountList::Short),
+        Node::ProcessFile(_, file) => file.mount_list(),
         _ => None,
     }
 }
 
-pub fn text(ino: Ino) -> FsResult<String> {
+/// The contents of a file. The caller must not hold the lock of the file system.
+pub fn text(ino: Ino) -> FsResult<Vec<u8>> {
     match node(ino)? {
-        Node::File(name) => Ok(file_text(name)),
-        Node::NetworkFile("pnp") => Ok(crate::net::resolver_text()),
-        Node::NetworkFile(_) => Ok(crate::net::sockets_text()),
-        Node::ProcessFile(pid, name) => process_text(pid, name).ok_or(VfsError::NotFound),
+        Node::Entry(entry) => match entry.content {
+            Content::Text(text) => Ok(text().into_bytes()),
+            Content::Directory => Err(VfsError::IsDirectory),
+            Content::Mounts => Err(VfsError::Invalid),
+        },
+        Node::ProcessFile(pid, file) => file.text(pid),
         Node::Current | Node::Descriptor(..) => Err(VfsError::Invalid),
-        Node::Root | Node::Network | Node::Process(_) | Node::Descriptors(_) => {
-            Err(VfsError::IsDirectory)
-        }
+        Node::Root | Node::Process(_) | Node::Descriptors(_) => Err(VfsError::IsDirectory),
     }
-}
-
-fn file_text(name: &str) -> String {
-    match name {
-        "meminfo" => {
-            let stats = crate::memory::stats();
-            let kib = |pages: usize| pages * 4;
-            // Files in memory make room when somebody needs it.
-            let available = stats.frames.free_frames + stats.cache.pages - stats.cache.dirty;
-            format!(
-                "MemTotal: {} kB\nMemFree: {} kB\nMemAvailable: {} kB\nCached: {} kB\n\
-                 Dirty: {} kB\nHeapUsed: {} bytes\nHeapFree: {} bytes\n",
-                kib(stats.frames.total_frames),
-                kib(stats.frames.free_frames),
-                kib(available),
-                kib(stats.cache.pages),
-                kib(stats.cache.dirty),
-                stats.heap.used_bytes,
-                stats.heap.free_bytes
-            )
-        }
-        "cmdline" => format!("{}\n", crate::boot_config::command_line().unwrap_or("")),
-        "stat" => {
-            let stats = process::stats();
-            format!(
-                "cpu  0 0 0 {}\nprocesses {}\nprocs_running {}\nfd_count {}\n",
-                crate::time::monotonic_ticks(),
-                stats.process_count,
-                stats.process_count,
-                stats.fd_count
-            )
-        }
-        "uptime" => {
-            let millis = crate::time::uptime_millis();
-            format!("{}.{:02} 0.00\n", millis / 1000, millis % 1000 / 10)
-        }
-        "loadavg" => {
-            let [short, medium, long] =
-                crate::sched::loads().map(|load| format!("{}.{:02}", load / 100, load % 100));
-            let threads = process::stats().thread_count;
-            let last = process::last_id();
-            format!(
-                "{short} {medium} {long} {}/{threads} {last}\n",
-                crate::sched::running()
-            )
-        }
-        "netinfo" => crate::net::describe(),
-        "version" => String::from("ristux 0.1\n"),
-        _ => String::new(),
-    }
-}
-
-fn process_text(pid: process::Pid, name: &str) -> Option<String> {
-    let info = process::info(pid)?;
-    if name == "cmdline" {
-        return Some(format!("{}\0", info.name));
-    }
-    let or_dash = |value: Option<String>| value.unwrap_or_else(|| String::from("-"));
-    Some(format!(
-        "pid: {}\nname: {}\nstate: {}\nparent: {}\nexit: {}\nthreads: {}\nmemory: {} kB\n",
-        pid,
-        info.name,
-        info.state,
-        or_dash(info.parent.map(|parent| parent.to_string())),
-        or_dash(info.exit_status.map(|status| status.to_string())),
-        info.threads,
-        process::resident_pages(pid) * 4
-    ))
 }

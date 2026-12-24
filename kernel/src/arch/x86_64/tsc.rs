@@ -49,6 +49,11 @@ pub fn elapsed(rate: u64) -> Option<u64> {
 }
 
 /// Waits without interrupts. Falls back to a rough loop before `init`.
+/// How fast it counts, if that is known.
+pub fn hz() -> Option<u64> {
+    Some(HZ.load(Ordering::Acquire)).filter(|hz| *hz != 0)
+}
+
 pub fn delay_us(us: u64) {
     let hz = match HZ.load(Ordering::Acquire) {
         0 => 1_000_000_000,

@@ -30,11 +30,12 @@ Show data as numbers. `hd` is the same as `hexdump -C`.
 ";
 
 const KNOWN: Known = Known {
-    short: "bcCde:f:hn:os:vVx",
+    short: "bcCde:f:hL::n:os:vVxX",
     long: &[
         ("one-byte-octal", 'b'),
         ("one-byte-char", 'c'),
         ("canonical", 'C'),
+        ("color=?", 'L'),
         ("two-bytes-decimal", 'd'),
         ("two-bytes-octal", 'o'),
         ("two-bytes-hex", 'x'),

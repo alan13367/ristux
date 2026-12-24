@@ -103,6 +103,7 @@ struct Parser<'a> {
     text: &'a [u8],
     at: usize,
     syntax: Syntax,
+    is_sandboxed: bool,
     files: Vec<Vec<u8>>,
 }
 
@@ -113,11 +114,16 @@ fn fail<T>(message: &str) -> Result<T> {
 }
 
 /// Reads a script. Errors come with the place where they were found.
-pub fn parse(text: &[u8], syntax: Syntax) -> std::result::Result<Script, (usize, String)> {
+pub fn parse(
+    text: &[u8],
+    syntax: Syntax,
+    is_sandboxed: bool,
+) -> std::result::Result<Script, (Option<usize>, String)> {
     let mut parser = Parser {
         text,
         at: 0,
         syntax,
+        is_sandboxed,
         files: Vec::new(),
     };
     match parser.commands() {
@@ -126,7 +132,11 @@ pub fn parse(text: &[u8], syntax: Syntax) -> std::result::Result<Script, (usize,
             files: parser.files,
             is_quiet: text.starts_with(b"#n\n") || text == b"#n",
         }),
-        Err(err) => Err((parser.at, err)),
+        // Those that are only found at the end belong to no place.
+        Err(err) if err.starts_with("can't find label") || err.starts_with("character class") => {
+            Err((None, err))
+        }
+        Err(err) => Err((Some(parser.at), err)),
     }
 }
 
@@ -265,6 +275,7 @@ impl Parser<'_> {
             ignore_case,
             is_multi_line: lines,
             has_escapes: true,
+            is_strict: true,
             ..Options::default()
         };
         Regex::new(pattern, options).map(|regex| Some(Rc::new(regex)))
@@ -503,7 +514,7 @@ impl Parser<'_> {
                 Some(b'm' | b'M') => lines = true,
                 Some(b'g') => found.all = true,
                 Some(b'p') => found.prints = true,
-                Some(b'e') => found.runs = true,
+                Some(b'e') if !self.is_sandboxed => found.runs = true,
                 Some(b'0'..=b'9') => {
                     has_number = true;
                     found.number = self.number().unwrap_or(1) as usize;
@@ -511,6 +522,10 @@ impl Parser<'_> {
                         return fail("number option to `s' command may not be zero");
                     }
                     continue;
+                }
+                Some(b'w' | b'e') if self.is_sandboxed => {
+                    self.at += 1;
+                    return fail("e/r/w commands disabled in sandbox mode");
                 }
                 Some(b'w') => {
                     self.at += 1;
@@ -590,12 +605,21 @@ impl Parser<'_> {
             }
             let mut is_negated = false;
             while self.takes(b'!') {
+                if is_negated {
+                    return fail("multiple `!'s");
+                }
                 is_negated = true;
                 self.skip_blanks();
             }
             let Some(name) = self.next() else {
                 return fail("missing command");
             };
+            if self.is_sandboxed && matches!(name, b'e' | b'r' | b'w' | b'W' | b'R') {
+                return fail("e/r/w commands disabled in sandbox mode");
+            }
+            if end.is_some() && matches!(name, b'q' | b'Q') {
+                return fail("command only uses one address");
+            }
             let action = match name {
                 b'#' if start.is_some() => return fail("comments don't accept any addresses"),
                 b'#' => {

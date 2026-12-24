@@ -24,6 +24,7 @@ Put lines into columns.
   -d, --table-noheadings     do not show the names
   -R, --table-right=COLUMNS  columns that line up on the right
   -H, --table-hide=COLUMNS   columns that are not shown
+  -O, --table-order=COLUMNS  the order of the columns
   -l, --table-columns-limit=NUM  the last of NUM columns takes the rest
   -J, --json                 write JSON, with the names of -N
   -n, --table-name=NAME      the name of the table for -J
@@ -36,7 +37,7 @@ without a name.
 ";
 
 const KNOWN: Known = Known {
-    short: "c:dhH:Jl:Ln:N:o:R:s:tVxE:eT:W:",
+    short: "c:dhH:Jl:Ln:N:o:O:R:s:tVxE:eT:W:",
     long: &[
         ("table", 't'),
         ("separator=", 's'),
@@ -45,6 +46,7 @@ const KNOWN: Known = Known {
         ("table-noheadings", 'd'),
         ("table-right=", 'R'),
         ("table-hide=", 'H'),
+        ("table-order=", 'O'),
         ("table-columns-limit=", 'l'),
         ("json", 'J'),
         ("table-name=", 'n'),
@@ -64,6 +66,7 @@ struct Options {
     between: String,
     names: Vec<String>,
     hides_names: bool,
+    order: Vec<String>,
     right: Vec<String>,
     hidden: Vec<String>,
     limit: Option<usize>,
@@ -130,6 +133,7 @@ fn run() -> Result<bool, String> {
             'd' => options.hides_names = true,
             'R' => options.right.extend(list()),
             'H' => options.hidden.extend(list()),
+            'O' => options.order = list(),
             'l' => options.limit = Some(number("columns limit argument")?),
             'J' => options.is_json = true,
             'n' => options.table_name = text,
@@ -257,9 +261,16 @@ fn table(out: &mut impl Write, lines: &[&str], options: &Options) -> io::Result<
             *item == number || Some(item) == name || item == "-" && name.is_none() || item == "0"
         })
     };
-    let columns: Vec<usize> = (0..count)
+    let mut columns: Vec<usize> = (0..count)
         .filter(|column| !is_among(&options.hidden, *column))
         .collect();
+    // Columns that the order does not name follow after the others.
+    columns.sort_by_key(|column| {
+        let mut items = options.order.iter();
+        items
+            .position(|item| is_among(std::slice::from_ref(item), *column))
+            .unwrap_or(usize::MAX)
+    });
     let width = |column: usize| {
         rows.iter()
             .filter_map(|row| row.get(column))

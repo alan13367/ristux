@@ -196,7 +196,7 @@ impl Num {
             }
             int
         };
-        if base == 10 {
+        if base == 10 && !is_alone {
             let digits: Vec<u8> = whole
                 .bytes()
                 .chain(part.bytes())

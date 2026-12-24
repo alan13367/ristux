@@ -18,9 +18,9 @@ pub struct FileTable {
 }
 
 #[derive(Clone)]
-struct Descriptor {
+pub(super) struct Descriptor {
     number: usize,
-    file: File,
+    pub(super) file: File,
     close_on_exec: bool,
 }
 
@@ -53,9 +53,18 @@ impl FileTable {
             .binary_search_by_key(&number, |descriptor| descriptor.number)
     }
 
-    fn get(&self, number: usize) -> FsResult<&Descriptor> {
+    pub(super) fn get(&self, number: usize) -> FsResult<&Descriptor> {
         let index = self.position(number).map_err(|_| VfsError::BadFd)?;
         Ok(&self.descriptors[index])
+    }
+
+    /// The numbers up to here can be in use, as a multiple of 64.
+    pub(super) fn slots(&self) -> usize {
+        let last = self
+            .descriptors
+            .last()
+            .map_or(0, |descriptor| descriptor.number);
+        (last + 1).next_multiple_of(64)
     }
 
     fn get_mut(&mut self, number: usize) -> FsResult<&mut Descriptor> {

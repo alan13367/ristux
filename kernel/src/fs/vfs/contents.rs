@@ -5,7 +5,7 @@
 //! `write` changes both at once. A program that changes a page through a mapping changes
 //! only the cache, until the page is written back.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::ops::Range;
 
 use super::{
@@ -57,6 +57,15 @@ impl MappedFile {
             key,
             is_program,
         })
+    }
+
+    /// The numbers of the file system and of the file.
+    pub fn place(&self) -> FsResult<(u64, u64)> {
+        self.file.stat().map(|stat| (stat.device, stat.info.ino))
+    }
+
+    pub fn path(&self) -> FsResult<String> {
+        self.file.path()
     }
 
     /// Where the page cache has it.

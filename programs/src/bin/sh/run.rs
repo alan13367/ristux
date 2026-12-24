@@ -872,7 +872,9 @@ impl Shell {
         }
         line.extend(text);
         line.push(b'\n');
-        write_to(2, &line);
+        let file = self.variables.text("BASH_XTRACEFD");
+        let file = file.and_then(|text| show(text).parse().ok()).unwrap_or(2);
+        write_to(file, &line);
     }
 
     /// Finds what a command name stands for.
@@ -1005,10 +1007,26 @@ impl Shell {
             self.complain(": command not found");
             return Ok(127);
         }
+        // A new `PATH` for a command also says where it is.
+        let is_path = |assignment: &&Assignment| &*assignment.name == "PATH";
+        let new_path = match simple.assignments.iter().rfind(is_path) {
+            Some(assignment) if !name.contains(&b'/') => match &assignment.value {
+                AssignedValue::Text(word) => Some(self.text(word)?),
+                _ => None,
+            },
+            _ => None,
+        };
+        let old_path = new_path.map(|new| {
+            let path = self.variables.exact_mut("PATH");
+            std::mem::replace(&mut path.value, Value::Text(new))
+        });
         let found = match only_builtins {
             true => builtins::find(name).map_or(Found::Nothing, Found::Builtin),
             false => self.find_command(name, with_functions),
         };
+        if let Some(old) = old_path {
+            self.variables.exact_mut("PATH").value = old;
+        }
         match found {
             Found::Function(body, source) => {
                 let mut saved = Saved::default();

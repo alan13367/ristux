@@ -360,8 +360,12 @@ fn main() {
     shell.is_interactive =
         start.is_interactive || command.is_none() && script.is_none() && is_typed();
     shell.is_command = command.is_some();
-    if shell.is_command {
+    if let Some(command) = &command {
         shell.source = "environment".into();
+        let _ = shell.set_text("BASH_EXECUTION_STRING", command);
+    }
+    if shell.is(Setting::Posix) && shell.variables.text("POSIXLY_CORRECT").is_none() {
+        let _ = shell.set_text("POSIXLY_CORRECT", b"y");
     }
     shell.is_login = start.is_login;
     shell.set_extra(Extra::LoginShell, start.is_login);

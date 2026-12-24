@@ -34,6 +34,14 @@ Output:
   -u, -U NUM, --unified[=NUM]   with NUM lines around (3), which `patch` prefers
   -c, -C NUM, --context[=NUM]   the same, with both files one after the other
   -y, --side-by-side            in two columns
+  -e, --ed                      as commands for `ed`
+  -n, --rcs                     in the format of RCS
+  -D, --ifdef=NAME              one file with `#ifdef NAME` around differences
+      --line-format=FORMAT      write lines like this, also with --old-, --new-,
+                                and --unchanged-line-format, such as '%5dn %L'
+      --changed-group-format=FORMAT
+                                write groups like this, also with --old-group-,
+                                --new-group-, and --unchanged-group-format
   -W, --width=NUM               for -y: use NUM columns (130)
       --left-column             for -y: show common lines only on the left
       --suppress-common-lines   for -y: do not show common lines
@@ -75,8 +83,21 @@ The exit status is 0 if nothing differs, 1 if something does, and 2 for errors.
 ";
 
 const KNOWN: Known = Known {
-    short: "0::1::2::3::4::5::6::7::8::9::abBcC:dEF:hiI:L:NpqrsS:tTuU:vwW:x:X:yZ",
+    short: "0::1::2::3::4::5::6::7::8::9::abBcC:dD:eEF:HhiI:L:NnpqrsS:tTuU:vwW:x:X:yZ",
     long: &[
+        ("ed", 'e'),
+        ("rcs", 'n'),
+        ("ifdef=", 'D'),
+        ("horizon-lines=", '\u{e}'),
+        ("line-format=", '\u{10}'),
+        ("old-line-format=", '\u{11}'),
+        ("new-line-format=", '\u{12}'),
+        ("unchanged-line-format=", '\u{13}'),
+        ("old-group-format=", '\u{14}'),
+        ("new-group-format=", '\u{15}'),
+        ("unchanged-group-format=", '\u{16}'),
+        ("changed-group-format=", '\u{17}'),
+        ("palette=", '\u{e}'),
         ("normal", '\u{1}'),
         ("unified=?", '\u{2}'),
         ("context=?", '\u{3}'),
@@ -192,6 +213,8 @@ fn main() -> ExitCode {
     };
     let mut program = Program {
         format: Format {
+            lines: [b"%L".to_vec(), b"%L".to_vec(), b"%L".to_vec()],
+            groups: [None, None, None, None],
             style: Style::Normal,
             width: 130,
             tab_size: 8,
@@ -373,6 +396,30 @@ impl Program {
                 'U' | '\u{2}' => self.choose(Style::Unified(number("context length")?))?,
                 'C' | '\u{3}' => self.choose(Style::Context(number("context length")?))?,
                 'y' => self.choose(Style::SideBySide)?,
+                'e' => self.choose(Style::Ed)?,
+                'n' => self.choose(Style::Rcs)?,
+                'D' => {
+                    self.choose(Style::Own)?;
+                    let groups = [
+                        format!("#ifndef {shown}\n%<#endif /* ! {shown} */\n"),
+                        format!("#ifdef {shown}\n%>#endif /* {shown} */\n"),
+                        String::from("%="),
+                        format!("#ifndef {shown}\n%<#else /* {shown} */\n%>#endif /* {shown} */\n"),
+                    ];
+                    self.format.groups = groups.map(|group| Some(group.into_bytes()));
+                }
+                '\u{10}' => {
+                    self.choose(Style::Own)?;
+                    self.format.lines = [text.clone(), text.clone(), text];
+                }
+                '\u{11}'..='\u{13}' => {
+                    self.choose(Style::Own)?;
+                    self.format.lines[letter as usize - 0x11] = text;
+                }
+                '\u{14}'..='\u{17}' => {
+                    self.choose(Style::Own)?;
+                    self.format.groups[letter as usize - 0x14] = Some(text);
+                }
                 'W' => match number("width")? {
                     0 => return Err(format!("invalid width '{shown}'")),
                     width => self.format.width = width,
@@ -383,6 +430,9 @@ impl Program {
                 's' => self.says_identical = true,
                 'p' => self.format.heading = Some(regex(b"^[[:alpha:]$_]")?),
                 'F' => self.format.heading = Some(regex(&text)?),
+                'L' if self.labels.len() >= 2 => {
+                    return Err(String::from("too many file label options"));
+                }
                 'L' => self.labels.push(text),
                 't' => self.format.expands_tabs = true,
                 'T' => self.format.initial_tab = true,
@@ -434,7 +484,10 @@ impl Program {
                     return Ok(false);
                 }
                 'v' => {
-                    println!("diff (ristux) {}", env!("CARGO_PKG_VERSION"));
+                    println!(
+                        "diff (ristux) {}, compatible with GNU diffutils 3.10",
+                        env!("CARGO_PKG_VERSION")
+                    );
                     return Ok(false);
                 }
                 _ => {}
@@ -757,7 +810,7 @@ impl Program {
         let end = pairs.take_while(|(old, new)| old == new).count();
         let context = match self.format.style {
             Style::Unified(context) | Style::Context(context) => context,
-            Style::Normal | Style::SideBySide => 0,
+            _ => 0,
         };
         let (start, end) = (start.saturating_sub(context), end.saturating_sub(context));
         let mut changes = compare::changes(

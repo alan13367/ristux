@@ -39,7 +39,7 @@ use crate::{
     drivers,
     initrd::Initrd,
     memory::page_cache,
-    process::{self, Pid, TerminalUse},
+    process::{self, OpenPlace, Pid, TerminalUse},
     sched::{self, Event},
     security,
     security::{Access, Credentials, FileMetadata},
@@ -350,7 +350,8 @@ impl Volume {
 
     fn read(&self, ino: Ino, offset: u64, output: &mut [u8]) -> FsResult<usize> {
         volume!(self, fs => fs.read(ino, offset, output), {
-            read_text(&procfs::text(ino)?, offset, output)
+            let _ = (offset, output);
+            Err(VfsError::IsText(ino))
         })
     }
 
@@ -378,9 +379,9 @@ impl Volume {
         volume!(self, fs => fs.read_link(ino), procfs::read_link(ino))
     }
 
-    fn open_file(&self, ino: Ino) -> FsResult<Option<usize>> {
+    fn open_place(&self, ino: Ino) -> FsResult<Option<OpenPlace>> {
         match self {
-            Self::Proc => procfs::open_file(ino),
+            Self::Proc => procfs::open_place(ino),
             _ => Ok(None),
         }
     }
@@ -685,11 +686,14 @@ impl Vfs {
                 if links > MAX_SYMLINKS {
                     return Err(VfsError::TooManySymlinks);
                 }
-                if let Some(number) = self.volume(node)?.open_file(node.ino)? {
-                    return Err(match is_last {
-                        true => VfsError::IsDescriptor(number),
-                        false => VfsError::NotDirectory,
-                    });
+                if let Some(place) = self.volume(node)?.open_place(node.ino)? {
+                    if is_last && matches!(place, OpenPlace::Descriptor(..)) {
+                        return Err(VfsError::IsOpen(place));
+                    }
+                    here = place.with_file(|file| {
+                        file.map_or(Ok(self.root), |file| self.open_node(file))
+                    })??;
+                    continue;
                 }
                 let target = self.volume(node)?.read_link(node.ino)?;
                 let target = str::from_utf8(&target).map_err(|_| VfsError::Utf8)?;
@@ -1366,7 +1370,7 @@ impl Vfs {
             if matches!(volume, Volume::Proc)
                 && let Some(list) = procfs::mount_list(node.ino)
             {
-                return read_text(&self.mounts_text(list), offset, output);
+                return read_text(self.mounts_text(list).as_bytes(), offset, output);
             }
             if kind == NodeKind::File && !matches!(volume, Volume::Proc) {
                 return self.read_file(node, offset, output);
@@ -1885,8 +1889,7 @@ fn must_be_directory(path: &str) -> bool {
     path.ends_with('/') || ends_with_dot(path)
 }
 
-fn read_text(text: &str, offset: u64, output: &mut [u8]) -> FsResult<usize> {
-    let bytes = text.as_bytes();
+fn read_text(bytes: &[u8], offset: u64, output: &mut [u8]) -> FsResult<usize> {
     let start = bytes
         .len()
         .min(usize::try_from(offset).unwrap_or(usize::MAX));
@@ -2127,14 +2130,21 @@ pub fn refresh_block_devices() {
 
 pub fn open(at: At, options: OpenOptions, user: Credentials) -> FsResult<File> {
     match with_vfs(|vfs| vfs.open(at, options, user)) {
-        Err(VfsError::IsDescriptor(number)) => open_again(number, options),
+        Err(VfsError::IsOpen(place)) => open_again(place, options),
         result => result.map(File::new),
     }
 }
 
 /// Opens `/dev/stdin` and the like. As on BSD, this gives the same open file once more, and
 /// not a new one as on Linux: a position in it is shared.
-fn open_again(number: usize, options: OpenOptions) -> FsResult<File> {
+fn open_again(place: OpenPlace, options: OpenOptions) -> FsResult<File> {
+    let OpenPlace::Descriptor(pid, number) = place else {
+        return Err(VfsError::Invalid);
+    };
+    // Nobody can use the files of others.
+    if process::current_pid() != Some(pid) {
+        return Err(VfsError::PermissionDenied);
+    }
     let file = process::file(number)?;
     let rights = file.rights();
     if options.create && options.exclusive {
@@ -2168,12 +2178,12 @@ pub fn enter_directory(at: At, user: Credentials) -> FsResult<File> {
         }))
     });
     match result {
-        Err(VfsError::IsDescriptor(number)) => {
+        Err(VfsError::IsOpen(place)) => {
             let options = OpenOptions {
                 directory: true,
                 ..OpenOptions::default()
             };
-            open_again(number, options)
+            open_again(place, options)
         }
         result => result.map(File::new),
     }
@@ -2255,12 +2265,44 @@ impl File {
         if let Some(special) = self.special() {
             return special.read(output);
         }
-        with_vfs(|vfs| vfs.read(self, None, output))
+        match with_vfs(|vfs| vfs.read(self, None, output)) {
+            Err(VfsError::IsText(ino)) => self.read_made_text(ino, None, output),
+            result => result,
+        }
+    }
+
+    /// Reads a file in `/proc`. Making its text can need any lock, so none is held.
+    fn read_made_text(&self, ino: Ino, at: Option<u64>, output: &mut [u8]) -> FsResult<usize> {
+        let text = procfs::text(ino)?;
+        with_vfs(|vfs| {
+            let file = vfs.file_mut(self)?;
+            let offset = at.unwrap_or(file.offset);
+            let count = read_text(&text, offset, output)?;
+            if at.is_none() {
+                file.offset = offset + count as u64;
+            }
+            Ok(count)
+        })
+    }
+
+    /// The number that `stat` gives for what is not in the tree.
+    pub fn number(&self) -> Option<u64> {
+        self.special().map(|_| Arc::as_ptr(&self.0) as usize as u64)
+    }
+
+    pub fn internet_socket(&self) -> Option<Arc<crate::net::socket::Socket>> {
+        match self.special()? {
+            Special::Internet(socket) => Some(Arc::clone(socket)),
+            _ => None,
+        }
     }
 
     pub fn read_at(&self, offset: u64, output: &mut [u8]) -> FsResult<usize> {
         self.check_has_position()?;
-        with_vfs(|vfs| vfs.read(self, Some(offset), output))
+        match with_vfs(|vfs| vfs.read(self, Some(offset), output)) {
+            Err(VfsError::IsText(ino)) => self.read_made_text(ino, Some(offset), output),
+            result => result,
+        }
     }
 
     /// Only what is in the tree has a position.
@@ -2628,7 +2670,7 @@ pub fn stat(at: At, follow: bool, user: Credentials) -> FsResult<Stat> {
         _ => vfs.stat(vfs.find(at, follow, user)?),
     });
     match result {
-        Err(VfsError::IsDescriptor(number)) => process::file(number)?.stat(),
+        Err(VfsError::IsOpen(place)) => place.file()?.ok_or(VfsError::NotFound)?.stat(),
         result => result,
     }
 }
@@ -2710,13 +2752,16 @@ pub fn read_link(at: At, user: Credentials) -> FsResult<Vec<u8>> {
     let result = with_vfs(|vfs| {
         let node = vfs.find(at, false, user)?;
         let volume = vfs.volume(node)?;
-        match volume.open_file(node.ino)? {
-            Some(number) => Err(VfsError::IsDescriptor(number)),
+        match volume.open_place(node.ino)? {
+            Some(place) => Err(VfsError::IsOpen(place)),
             None => volume.read_link(node.ino),
         }
     });
     match result {
-        Err(VfsError::IsDescriptor(number)) => Ok(describe(&process::file(number)?)?.into_bytes()),
+        Err(VfsError::IsOpen(place)) => Ok(match place.file()? {
+            Some(file) => describe(&file)?.into_bytes(),
+            None => b"/".to_vec(),
+        }),
         result => result,
     }
 }
@@ -2867,4 +2912,12 @@ fn test() -> FsResult<()> {
         NodeKind::Device(DeviceKind::Null)
     );
     Ok(())
+}
+
+/// The group that a terminal has in the foreground.
+pub fn foreground_group(terminal: Terminal) -> Option<Pid> {
+    match terminal {
+        Terminal::Console => tty::with_console(|console| console.foreground),
+        Terminal::Pty(number) => with_vfs(|vfs| vfs.pty_mut(number).ok()?.terminal.foreground),
+    }
 }

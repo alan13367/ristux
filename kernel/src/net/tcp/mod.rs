@@ -699,16 +699,16 @@ impl TcpStack {
         self.all().count()
     }
 
-    /// Both ends and the state of every socket, for `/proc`.
-    pub fn list(&self) -> Vec<(Route, &'static str)> {
+    /// The number, both ends, and the state of every socket, for `/proc`.
+    pub fn list(&self) -> Vec<(usize, Route, &'static str)> {
         self.all()
-            .map(|(_, socket)| {
+            .map(|(id, socket)| {
                 let state = match &socket.role {
                     Role::Idle => "idle",
                     Role::Listener(_) => "listen",
                     Role::Connection(connection) => connection.state().name(),
                 };
-                (socket.route(), state)
+                (id, socket.route(), state)
             })
             .collect()
     }

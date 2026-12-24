@@ -88,7 +88,7 @@ Output:
 ";
 
 const KNOWN: Known = Known {
-    short: "AcdrtuxC:f:zjJaI:T:X:hPkmpovOwSb:B",
+    short: "AcdrtuxC:f:zjJaI:T:X:hPkmpovOwSb:BWGisRnUlMK:g:N:H:V:",
     long: &[
         ("create", 'c'),
         ("append", 'r'),
@@ -156,7 +156,65 @@ const KNOWN: Known = Known {
         ("no-anchored", '\u{19}'),
         ("one-file-system", '\u{19}'),
         ("force-local", '\u{19}'),
-        ("ignore-failed-read", '\u{19}'),
+        ("ignore-failed-read", '\u{1c}'),
+        ("catenate", 'A'),
+        ("concatenate", 'A'),
+        ("diff", 'd'),
+        ("compare", 'd'),
+        ("delete", 'D'),
+        ("ignore-zeros", 'i'),
+        ("starting-file=", 'K'),
+        ("newer=", 'N'),
+        ("after-date=", 'N'),
+        ("newer-mtime=", 'N'),
+        ("label=", '\u{1a}'),
+        ("level=", '\u{1a}'),
+        ("listed-incremental=", '\u{1a}'),
+        ("record-size=", '\u{1a}'),
+        ("quoting-style=", '\u{1a}'),
+        ("xattrs-include=", '\u{1a}'),
+        ("xattrs-exclude=", '\u{1a}'),
+        ("pax-option=", '\u{1a}'),
+        ("exclude-backups", '\u{1d}'),
+        ("exclude-caches", '\u{19}'),
+        ("exclude-vcs-ignores", '\u{19}'),
+        ("show-transformed-names", '\u{1e}'),
+        ("show-stored-names", '\u{1e}'),
+        ("utc", '\u{19}'),
+        ("check-links", '\u{19}'),
+        ("xattrs", '\u{19}'),
+        ("acls", '\u{19}'),
+        ("selinux", '\u{19}'),
+        ("show-omitted-dirs", '\u{19}'),
+        ("check-device", '\u{19}'),
+        ("no-check-device", '\u{19}'),
+        ("preserve-order", '\u{19}'),
+        ("same-order", '\u{19}'),
+        ("no-auto-compress", '\u{19}'),
+        ("seek", '\u{19}'),
+        ("no-seek", '\u{19}'),
+        ("ignore-command-error", '\u{19}'),
+        ("no-ignore-command-error", '\u{19}'),
+        ("recursive-unlink", '\u{19}'),
+        ("keep-directory-symlink", '\u{19}'),
+        ("no-delay-directory-restore", '\u{19}'),
+        ("delay-directory-restore", '\u{19}'),
+        ("no-quote-chars=", '\u{1a}'),
+        ("posix", '\u{19}'),
+        ("old-archive", '\u{19}'),
+        ("portability", '\u{19}'),
+        ("ignore-case", '\u{19}'),
+        ("no-ignore-case", '\u{19}'),
+        ("no-wildcards-match-slash", '\u{19}'),
+        ("wildcards-match-slash", '\u{19}'),
+        ("read-full-records", '\u{19}'),
+        ("verify", '\u{19}'),
+        ("incremental", '\u{19}'),
+        ("clamp-mtime", '\u{19}'),
+        ("no-unquote", '\u{19}'),
+        ("unquote", '\u{19}'),
+        ("verbatim-files-from", '\u{19}'),
+        ("no-verbatim-files-from", '\u{19}'),
         ("no-xattrs", '\u{19}'),
         ("no-acls", '\u{19}'),
         ("no-selinux", '\u{19}'),
@@ -172,6 +230,12 @@ pub enum Action {
     List,
     Update,
     Extract,
+    /// Tells how the files here differ from those in the archive.
+    Compare,
+    /// Takes files out of the archive itself.
+    Delete,
+    /// Adds the files of other archives.
+    Join,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -203,7 +267,15 @@ pub struct Options {
     pub group: Option<(Vec<u8>, Option<u32>)>,
     pub is_numeric: bool,
     pub time: Option<i64>,
-    pub mode: Option<u32>,
+    pub mode: Option<Vec<ModeChange>>,
+    pub ignores_unreadable: bool,
+    pub ignores_zeros: bool,
+    /// Files before this one are left out.
+    pub first: Option<Vec<u8>>,
+    /// Only files that changed after this time are wanted.
+    pub newer: Option<i64>,
+    /// Whether changed names are shown, and not those of the archive.
+    pub shows_changed: bool,
     pub keeps_permissions: bool,
     pub keeps_owner: bool,
     pub touches: bool,
@@ -216,6 +288,88 @@ pub struct Options {
     pub top: Option<Vec<u8>>,
 }
 
+/// What `+`, `-`, or `=` does with these bits, of which `X` asks for one that is there.
+#[derive(Clone, Copy)]
+pub struct ModeChange {
+    who: u32,
+    sign: u8,
+    bits: u32,
+    has_big_x: bool,
+}
+
+/// Reads a mode such as `644`, or `u=rwX,go-w`.
+fn mode(text: &str) -> Option<Vec<ModeChange>> {
+    if let Ok(bits) = u32::from_str_radix(text, 8) {
+        let change = ModeChange {
+            who: 0o7777,
+            sign: b'=',
+            bits,
+            has_big_x: false,
+        };
+        return (bits <= 0o7777).then(|| vec![change]);
+    }
+    let mut changes = Vec::new();
+    for part in text.split(',') {
+        let start = part.find(['+', '-', '='])?;
+        let mut who = 0;
+        for letter in part[..start].chars() {
+            who |= match letter {
+                'u' => 0o4700,
+                'g' => 0o2070,
+                'o' => 0o1007,
+                'a' => 0o7777,
+                _ => return None,
+            };
+        }
+        if who == 0 {
+            who = 0o7777;
+        }
+        let mut rest = &part[start..];
+        while let Some(sign @ ('+' | '-' | '=')) = rest.chars().next() {
+            let end = rest[1..]
+                .find(['+', '-', '='])
+                .map_or(rest.len(), |at| at + 1);
+            let (mut bits, mut has_big_x) = (0, false);
+            for letter in rest[1..end].chars() {
+                bits |= match letter {
+                    'r' => 0o444,
+                    'w' => 0o222,
+                    'x' => 0o111,
+                    's' => 0o6000,
+                    't' => 0o1000,
+                    'X' => {
+                        has_big_x = true;
+                        0
+                    }
+                    _ => return None,
+                };
+            }
+            changes.push(ModeChange {
+                who,
+                sign: sign as u8,
+                bits,
+                has_big_x,
+            });
+            rest = &rest[end..];
+        }
+    }
+    Some(changes)
+}
+
+impl ModeChange {
+    pub fn apply(&self, mode: u32, is_directory: bool) -> u32 {
+        let mut bits = self.bits;
+        if self.has_big_x && (is_directory || mode & 0o111 != 0) {
+            bits |= 0o111;
+        }
+        match self.sign {
+            b'+' => mode | bits & self.who,
+            b'-' => mode & !(bits & self.who),
+            _ => mode & !self.who | bits & self.who,
+        }
+    }
+}
+
 /// A change of names, such as `s/a/b/`.
 pub struct Transform {
     regex: Regex,
@@ -226,6 +380,8 @@ pub struct Transform {
 pub struct Program {
     pub options: Options,
     pub is_fine: bool,
+    /// Whether files are not what the archive says.
+    pub differs: bool,
     /// Whether the user has been told about names that lose their start.
     has_told: Vec<Vec<u8>>,
     /// The width of owner and size in lists, which grows when it has to.
@@ -240,7 +396,14 @@ pub type Result<T = (), E = String> = std::result::Result<T, E>;
 
 fn main() -> ExitCode {
     end_with_reader();
-    match run() {
+    let found = match KNOWN.parse_in_order(with_dash(args::all())) {
+        Ok(found) => found,
+        Err(message) => {
+            eprintln!("tar: {}", hint(message));
+            return ExitCode::from(64);
+        }
+    };
+    match run(found) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => {
             eprintln!("tar: Exiting with failure status due to previous errors");
@@ -393,8 +556,7 @@ impl Transform {
     }
 }
 
-fn run() -> Result<bool> {
-    let found = KNOWN.parse_in_order(with_dash(args::all())).map_err(hint)?;
+fn run(found: Vec<(char, Option<Vec<u8>>)>) -> Result<bool> {
     // SAFETY: This only asks for a number.
     let is_root = unsafe { libc::geteuid() } == 0;
     let mut options = Options {
@@ -420,13 +582,15 @@ fn run() -> Result<bool> {
             _ => Ok(()),
         };
         // An owner is a name, a number, or both.
-        let owner = |find: fn(&[u8]) -> Option<u32>| match shown.split_once(':') {
+        let owner = |find: fn(&[u8]) -> Option<u32>, name_of: fn(u32) -> Vec<u8>| match shown
+            .split_once(':')
+        {
             Some((name, id)) => id
                 .parse()
                 .ok()
                 .map(|id| (name.as_bytes().to_vec(), Some(id))),
             None => match shown.parse() {
-                Ok(id) => Some((Vec::new(), Some(id))),
+                Ok(id) => Some((name_of(id), Some(id))),
                 Err(_) => Some((text.clone(), find(&text))),
             },
         };
@@ -437,7 +601,24 @@ fn run() -> Result<bool> {
             't' => choose(Action::List)?,
             'u' => choose(Action::Update)?,
             'x' => choose(Action::Extract)?,
-            'A' | 'd' | 'w' => return Err(hint(format!("option -- '{letter}' is not supported"))),
+            'A' => choose(Action::Join)?,
+            'd' => choose(Action::Compare)?,
+            'D' => choose(Action::Delete)?,
+            'i' => options.ignores_zeros = true,
+            'K' => options.first = Some(text),
+            'N' => {
+                let time = date(&shown).ok_or_else(|| hint(format!("Invalid date '{shown}'")))?;
+                options.newer = Some(time);
+            }
+            '\u{1c}' => options.ignores_unreadable = true,
+            '\u{1d}' => {
+                let names = [".#*", "*~", "#*#"];
+                options
+                    .excluded
+                    .extend(names.map(|name| name.as_bytes().to_vec()));
+            }
+            '\u{1e}' => options.shows_changed = true,
+            'w' => return Err(hint(format!("option -- '{letter}' is not supported"))),
             'f' => file = Some(text),
             'z' => format = Some(Format::Gzip),
             'j' => format = Some(Format::Bzip2),
@@ -503,12 +684,12 @@ fn run() -> Result<bool> {
             '\u{a}' => options.has_patterns = false,
             '\u{b}' => options.removes = true,
             '\u{c}' => {
-                let owner = owner(create::user_id)
+                let owner = owner(create::user_id, create::user_name)
                     .ok_or_else(|| fatal(format!("{shown}: Invalid owner")))?;
                 options.owner = Some(owner);
             }
             '\u{d}' => {
-                let group = owner(create::group_id)
+                let group = owner(create::group_id, create::group_name)
                     .ok_or_else(|| fatal(format!("{shown}: Invalid group")))?;
                 options.group = Some(group);
             }
@@ -524,8 +705,8 @@ fn run() -> Result<bool> {
                 options.time = Some(time);
             }
             '\u{10}' => {
-                let mode = u32::from_str_radix(&shown, 8);
-                options.mode = Some(mode.map_err(|_| hint("Invalid mode given on option"))?);
+                let mode = mode(&shown).ok_or_else(|| hint("Invalid mode given on option"))?;
+                options.mode = Some(mode);
             }
             'p' => options.keeps_permissions = true,
             '\u{11}' => options.keeps_permissions = false,
@@ -544,7 +725,10 @@ fn run() -> Result<bool> {
                 return Ok(true);
             }
             '\u{18}' => {
-                println!("tar (ristux) {}", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "tar (ristux) {}, compatible with GNU tar 1.35",
+                    env!("CARGO_PKG_VERSION")
+                );
                 return Ok(true);
             }
             '\u{1b}' => {
@@ -587,6 +771,7 @@ fn run() -> Result<bool> {
         shows_on_error: file.is_none() && action == Action::Create || options.to_output,
         options,
         is_fine: true,
+        differs: false,
         has_told: Vec::new(),
         width: 19,
         users: HashMap::new(),
@@ -640,7 +825,16 @@ fn run() -> Result<bool> {
             }
             program.append(file, &items, action == Action::Update)?;
         }
-        Action::List | Action::Extract => {
+        Action::Join | Action::Delete => {
+            let Some(file) = &file else {
+                return Err(hint("Options '-Aru' are incompatible with '-f -'"));
+            };
+            if format.is_some() || command.is_some() {
+                return Err(hint("Cannot update compressed archives"));
+            }
+            program.rewrite(file, &items, action == Action::Join)?;
+        }
+        Action::List | Action::Extract | Action::Compare => {
             let input: File = match &file {
                 Some(name) => File::open(path(name)).map_err(cannot)?,
                 None if io::stdin().is_terminal() => {
@@ -664,6 +858,11 @@ fn run() -> Result<bool> {
             let input = pack::unpack_any(input)
                 .map_err(|err| fatal(format!("{name}: Cannot read: {}", describe(&err))))?;
             program.read(input, &items, action)?;
+            // Differences are no failure of the program.
+            if action == Action::Compare && program.differs && program.is_fine {
+                let _ = io::stdout().flush();
+                std::process::exit(1);
+            }
         }
     }
     io::stdout()

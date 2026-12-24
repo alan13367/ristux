@@ -4,9 +4,12 @@ use std::{
     collections::VecDeque,
     env, fs,
     io::{self, BufWriter, IsTerminal, Read, StdoutLock, Write},
-    os::unix::{
-        ffi::{OsStrExt, OsStringExt},
-        fs::{FileTypeExt, MetadataExt},
+    os::{
+        fd::AsFd,
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::{FileTypeExt, MetadataExt},
+        },
     },
     process::ExitCode,
 };
@@ -58,6 +61,8 @@ Output:
   -B, --before-context=NUM  print NUM lines before each selected one
   -C, -NUM, --context=NUM   print NUM lines before and after
       --color[=WHEN]        show matches in color: always, never, or auto
+      --group-separator=SEP  print SEP between parts that are apart, not --
+      --no-group-separator  print nothing between them
       --line-buffered       write after every line
 
 Files:
@@ -86,7 +91,6 @@ const KNOWN: Known = Known {
         ("regexp=", 'e'),
         ("file=", 'f'),
         ("ignore-case", 'i'),
-        ("no-ignore-case", 'j'),
         ("word-regexp", 'w'),
         ("line-regexp", 'x'),
         ("invert-match", 'v'),
@@ -109,6 +113,10 @@ const KNOWN: Known = Known {
         ("after-context=", 'A'),
         ("before-context=", 'B'),
         ("context=", 'C'),
+        ("group-separator=", 'S'),
+        ("no-group-separator", 'O'),
+        ("no-ignore-case", 'j'),
+        ("unix-byte-offsets", 'u'),
         ("color=?", 'K'),
         ("colour=?", 'K'),
         ("line-buffered", 'g'),
@@ -174,7 +182,12 @@ struct Config {
     before: usize,
     after: usize,
     has_context: bool,
+    /// What is printed between parts that are apart.
+    group_separator: Option<Vec<u8>>,
     color: bool,
+    colors: Colors,
+    /// The device and the number of the file that the output goes to.
+    output_file: Option<(u64, u64)>,
     line_buffered: bool,
     follow: bool,
     binary: Binary,
@@ -183,6 +196,69 @@ struct Config {
     /// Patterns for names, and whether they include.
     names: Vec<(Vec<u8>, bool)>,
     exclude_dirs: Vec<Vec<u8>>,
+}
+
+/// The colors of `GREP_COLORS`.
+struct Colors {
+    selected: String,
+    context: String,
+    name: String,
+    line: String,
+    offset: String,
+    separator: String,
+    /// Whether the rest of the line is not cleared.
+    keeps_line: bool,
+}
+
+impl Default for Colors {
+    fn default() -> Self {
+        Self {
+            selected: String::from("01;31"),
+            context: String::from("01;31"),
+            name: String::from("35"),
+            line: String::from("32"),
+            offset: String::from("32"),
+            separator: String::from("36"),
+            keeps_line: false,
+        }
+    }
+}
+
+impl Colors {
+    fn from_environment() -> Self {
+        let mut colors = Self::default();
+        if let Ok(color) = env::var("GREP_COLOR")
+            && !color.is_empty()
+        {
+            eprintln!(
+                "grep: warning: GREP_COLOR='{color}' is deprecated; use GREP_COLORS='mt={color}'"
+            );
+            (colors.selected, colors.context) = (color.clone(), color);
+        }
+        let all = env::var("GREP_COLORS").unwrap_or_default();
+        for part in all.split(':') {
+            let (name, color) = part.split_once('=').unwrap_or((part, ""));
+            let place = match name {
+                "mt" => {
+                    colors.selected = color.into();
+                    &mut colors.context
+                }
+                "ms" => &mut colors.selected,
+                "mc" => &mut colors.context,
+                "fn" => &mut colors.name,
+                "ln" => &mut colors.line,
+                "bn" => &mut colors.offset,
+                "se" => &mut colors.separator,
+                "ne" => {
+                    colors.keeps_line = true;
+                    continue;
+                }
+                _ => continue,
+            };
+            *place = color.into();
+        }
+        colors
+    }
 }
 
 struct Matcher {
@@ -282,6 +358,8 @@ struct Progress {
     /// Whether only the context of the last line is still wanted.
     is_last: bool,
     is_done: bool,
+    /// Where the last line that is searched ends in the file.
+    last_end: u64,
 }
 
 impl Grep {
@@ -293,21 +371,26 @@ impl Grep {
         }
     }
 
-    fn color(&mut self, color: &str, text: &[u8]) -> io::Result<()> {
-        if !self.config.color || text.is_empty() {
+    fn color(&mut self, color: fn(&Colors) -> &String, text: &[u8]) -> io::Result<()> {
+        let color = color(&self.config.colors);
+        if !self.config.color || text.is_empty() || color.is_empty() {
             return self.output.write_all(text);
         }
-        write!(self.output, "\x1b[{color}m\x1b[K")?;
+        let clear = match self.config.colors.keeps_line {
+            true => "",
+            false => "\x1b[K",
+        };
+        write!(self.output, "\x1b[{color}m{clear}")?;
         self.output.write_all(text)?;
-        self.output.write_all(b"\x1b[m\x1b[K")
+        write!(self.output, "\x1b[m{clear}")
     }
 
     fn print_name(&mut self, name: &[u8], after: u8) -> io::Result<()> {
-        self.color("35", name)?;
+        self.color(|colors| &colors.name, name)?;
         match (self.config.null_after_name, after) {
             (true, _) => self.output.write_all(b"\0"),
             (false, b'\n') => self.output.write_all(b"\n"),
-            (false, _) => self.color("36", &[after]),
+            (false, _) => self.color(|colors| &colors.separator, &[after]),
         }
     }
 
@@ -330,14 +413,14 @@ impl Grep {
             }
             let width = if self.config.initial_tab { 2 } else { 0 };
             let number = format!("{:width$}", progress.line);
-            self.color("32", number.as_bytes())?;
-            self.color("36", &[separator])?;
+            self.color(|colors| &colors.line, number.as_bytes())?;
+            self.color(|colors| &colors.separator, &[separator])?;
         }
         if self.config.byte_offset {
             let width = if self.config.initial_tab { 2 } else { 0 };
             let offset = format!("{:width$}", piece.offset + at as u64);
-            self.color("32", offset.as_bytes())?;
-            self.color("36", &[separator])?;
+            self.color(|colors| &colors.offset, offset.as_bytes())?;
+            self.color(|colors| &colors.separator, &[separator])?;
         }
         let has_head = self.config.with_name || self.config.line_number || self.config.byte_offset;
         if self.config.initial_tab && has_head {
@@ -372,7 +455,7 @@ impl Grep {
                 }
                 at = to;
                 self.print_head(piece, start + from, progress, separator)?;
-                self.color("01;31", &line[from..to])?;
+                self.color(|colors| &colors.selected, &line[from..to])?;
                 self.output.write_all(&[self.config.end])?;
             }
         } else {
@@ -392,7 +475,11 @@ impl Grep {
                     continue;
                 }
                 self.output.write_all(&line[at..from])?;
-                self.color("01;31", &line[from..to])?;
+                let color: fn(&Colors) -> &String = match is_selected {
+                    true => |colors| &colors.selected,
+                    false => |colors| &colors.context,
+                };
+                self.color(color, &line[from..to])?;
                 at = to;
             }
             self.output.write_all(&line[at..])?;
@@ -458,8 +545,12 @@ impl Grep {
                 .map_or(progress.printed, |at| progress.printed + at + 1);
         }
         let is_apart = from > progress.printed || progress.has_gap || !progress.has_shown;
-        if self.config.has_context && is_apart && self.has_printed {
-            self.color("36", b"--")?;
+        if self.config.has_context
+            && is_apart
+            && self.has_printed
+            && let Some(separator) = self.config.group_separator.clone()
+        {
+            self.color(|colors| &colors.separator, &separator)?;
             self.output.write_all(b"\n")?;
         }
         while from < start {
@@ -550,6 +641,7 @@ impl Grep {
                 .is_some_and(|max| progress.selected >= max)
             {
                 progress.is_last = true;
+                progress.last_end = piece.offset + at as u64;
                 break;
             }
             if !self.config.invert {
@@ -579,6 +671,7 @@ impl Grep {
             has_gap: false,
             is_last: self.config.max_count == Some(0),
             is_done: self.config.max_count == Some(0),
+            last_end: 0,
         };
         while !progress.is_done {
             if !is_file {
@@ -604,6 +697,14 @@ impl Grep {
                 progress.is_binary = memchr(0, &buffer[before..]).is_some();
                 if progress.is_binary && self.config.binary == Binary::Skip {
                     return Ok(());
+                }
+            }
+            // Zero bytes end lines, too, where lines are not printed.
+            if progress.is_binary && self.config.binary == Binary::Binary {
+                for byte in &mut buffer[before..] {
+                    if *byte == 0 {
+                        *byte = b'\n';
+                    }
                 }
             }
             let is_end = len == 0;
@@ -650,6 +751,12 @@ impl Grep {
             progress.counted = progress.counted.saturating_sub(gone);
             progress.has_gap |= gone > progress.printed;
             progress.printed = progress.printed.saturating_sub(gone);
+        }
+        // Others may want to read what follows.
+        let unread = (offset + buffer.len() as u64).saturating_sub(progress.last_end);
+        if name == self.input_name() && progress.is_last && unread > 0 {
+            // SAFETY: The call only moves the place where the input is read.
+            unsafe { libc::lseek(0, -(unread as i64), libc::SEEK_CUR) };
         }
         if progress.has_hidden && self.config.binary == Binary::Binary {
             self.output.flush()?;
@@ -705,9 +812,31 @@ impl Grep {
         }
     }
 
+    fn input_name(&self) -> &[u8] {
+        let label = self.config.label.as_deref();
+        label.unwrap_or(b"(standard input)")
+    }
+
+    /// Whether lines would be added to the file that is read, without an end.
+    fn is_output(&mut self, name: &[u8], info: &fs::Metadata) -> bool {
+        let is_same = self.config.output_file == Some((info.dev(), info.ino()))
+            && self.config.show == Show::Lines
+            && self.config.max_count.is_none_or(|max| max > 1);
+        if is_same {
+            self.complain(name, "input file is also the output");
+        }
+        is_same
+    }
+
     fn search_input(&mut self) -> io::Result<()> {
-        let label = self.config.label.clone();
-        let name = label.unwrap_or_else(|| b"(standard input)".to_vec());
+        let name = self.input_name().to_vec();
+        if self.config.output_file.is_some()
+            && let Ok(input) = io::stdin().as_fd().try_clone_to_owned()
+            && let Ok(info) = fs::File::from(input).metadata()
+            && self.is_output(&name, &info)
+        {
+            return Ok(());
+        }
         self.search(&name, &mut io::stdin().lock(), false)
     }
 
@@ -745,6 +874,9 @@ impl Grep {
         let is_device =
             kind.is_char_device() || kind.is_block_device() || kind.is_fifo() || kind.is_socket();
         if kind.is_symlink() || is_device && self.config.skip_devices.unwrap_or(!is_given) {
+            return Ok(());
+        }
+        if self.is_output(name, &info) {
             return Ok(());
         }
         let mut file = match fs::File::open(&place) {
@@ -879,14 +1011,19 @@ fn run() -> Result<ExitCode, String> {
         ..Config::default()
     };
     let mut options = Options::default();
+    let mut kinds = Vec::new();
     let mut with_name = None;
     let (mut before, mut after, mut context) = (None, None, None);
+    let mut separator = Some(b"--".to_vec());
     let mut digits: Option<usize> = None;
     let mut is_recursive = false;
     for (letter, value) in found.options {
         let value = value.unwrap_or_default();
         if !letter.is_ascii_digit() {
             digits = None;
+        }
+        if matches!(letter, 'E' | 'F' | 'G' | 'P') {
+            kinds.push(letter);
         }
         match letter {
             'E' => (syntax, fixed) = (Syntax::Extended, false),
@@ -923,6 +1060,8 @@ fn run() -> Result<ExitCode, String> {
             'A' => after = Some(number(&value, "context length argument")?),
             'B' => before = Some(number(&value, "context length argument")?),
             'C' => context = Some(number(&value, "context length argument")?),
+            'S' => separator = Some(value),
+            'O' => separator = None,
             '0'..='9' => {
                 let digit = letter as usize - '0' as usize;
                 let so_far = digits.unwrap_or(0).saturating_mul(10).saturating_add(digit);
@@ -986,7 +1125,10 @@ fn run() -> Result<ExitCode, String> {
                 return Ok(ExitCode::SUCCESS);
             }
             'V' => {
-                println!("grep (ristux) {}", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "grep (ristux) {}, compatible with GNU grep 3.11",
+                    env!("CARGO_PKG_VERSION")
+                );
                 return Ok(ExitCode::SUCCESS);
             }
             _ => {}
@@ -1008,7 +1150,35 @@ fn run() -> Result<ExitCode, String> {
     };
     config.before = before.or(context).unwrap_or(0);
     config.after = after.or(context).unwrap_or(0);
-    config.has_context = config.before > 0 || config.after > 0;
+    config.has_context = before.or(after).or(context).is_some();
+    config.group_separator = separator;
+    // The last one counts, except for expressions of Perl.
+    if kinds.contains(&'P') && kinds.iter().any(|kind| *kind != 'P') {
+        return Err(String::from("conflicting matchers specified"));
+    }
+    if syntax == Syntax::Perl && patterns.len() > 1 {
+        return Err(String::from("the -P option only supports a single pattern"));
+    }
+    if config.color {
+        config.colors = Colors::from_environment();
+    }
+    if let Ok(output) = io::stdout().as_fd().try_clone_to_owned()
+        && let Ok(info) = fs::File::from(output).metadata()
+        && info.is_file()
+    {
+        config.output_file = Some((info.dev(), info.ino()));
+    }
+    if syntax == Syntax::Extended && !fixed {
+        for pattern in &patterns {
+            let sign = pattern.iter().find(|byte| **byte != b'(' && **byte != b'^');
+            if let Some(sign @ (b'*' | b'+' | b'?')) = sign {
+                eprintln!(
+                    "grep: warning: {} at start of expression",
+                    char::from(*sign)
+                );
+            }
+        }
+    }
     // Directories turn it on, too.
     config.with_name = with_name.unwrap_or(files.len() > 1);
     config.never_name = with_name == Some(false);
@@ -1065,6 +1235,7 @@ fn run() -> Result<ExitCode, String> {
 
 fn main() -> ExitCode {
     end_with_reader();
+    regex::use_locale();
     run().unwrap_or_else(|err| {
         eprintln!("grep: {err}");
         ExitCode::from(2)

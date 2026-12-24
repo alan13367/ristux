@@ -7,7 +7,10 @@
 mod backtrack;
 mod syntax;
 
-use std::sync::OnceLock;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 use regex_automata::{
     Anchored, Input, MatchKind, hybrid,
@@ -33,6 +36,8 @@ pub struct Options {
     pub word: bool,
     /// The text has several lines, and no match goes beyond one. Needs `is_multi_line`.
     pub in_lines: bool,
+    /// Signs such as `*` and `)` are errors where they have no meaning, as in `sed`.
+    pub is_strict: bool,
 }
 
 type LongestCache = Pool<hybrid::dfa::Cache, Box<dyn Fn() -> hybrid::dfa::Cache + Send + Sync>>;
@@ -72,6 +77,7 @@ pub fn gave_up() -> bool {
 fn syntax_config(ignore_case: bool, is_multi_line: bool) -> Config {
     Config::new()
         .utf8(false)
+        .unicode(!has_only_bytes())
         .case_insensitive(ignore_case)
         .multi_line(is_multi_line)
         .dot_matches_new_line(true)
@@ -124,7 +130,10 @@ impl Longest {
 
 impl Regex {
     pub fn new(pattern: &[u8], options: Options) -> Result<Self, String> {
-        let text = String::from_utf8_lossy(pattern);
+        let text = match has_only_bytes() {
+            true => pattern.iter().map(|byte| char::from(*byte)).collect(),
+            false => String::from_utf8_lossy(pattern),
+        };
         let mut parsed = syntax::parse(&text, options)?;
         parsed.apply(options);
         Self::from_parsed(parsed, options)
@@ -256,8 +265,32 @@ impl Regex {
     }
 }
 
+static HAS_ONLY_BYTES: AtomicBool = AtomicBool::new(false);
+
+/// From now on, each byte is a character of its own.
+pub fn use_bytes() {
+    HAS_ONLY_BYTES.store(true, Ordering::Relaxed);
+}
+
+pub fn has_only_bytes() -> bool {
+    HAS_ONLY_BYTES.load(Ordering::Relaxed)
+}
+
+/// Does what the environment says about characters. Without anything they are those of
+/// UTF-8, also for users who never chose a language.
+pub fn use_locale() {
+    let set = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let locale = ["LC_ALL", "LC_CTYPE", "LANG"].into_iter().find_map(set);
+    if locale.is_some_and(|locale| locale == "C" || locale == "POSIX") {
+        use_bytes();
+    }
+}
+
 /// The length of the character at a place, for steps over it.
 pub fn char_len(text: &[u8], at: usize) -> usize {
+    if has_only_bytes() {
+        return 1;
+    }
     let len = match text.get(at) {
         Some(0xc2..=0xdf) => 2,
         Some(0xe0..=0xef) => 3,

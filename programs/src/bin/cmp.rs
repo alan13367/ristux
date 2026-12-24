@@ -43,19 +43,31 @@ const KNOWN: Known = Known {
 
 struct Input {
     name: String,
+    /// The size, if that is known before.
+    size: Option<u64>,
     file: BufReader<Box<dyn Read>>,
 }
 
 fn open(name: &[u8], skip: u64) -> Result<Input, String> {
     let shown = String::from_utf8_lossy(name).into_owned();
     let fail = |err: io::Error| format!("{shown}: {}", describe(&err));
+    let mut size = None;
     let file: Box<dyn Read> = match name {
         b"-" => Box::new(io::stdin()),
-        _ => Box::new(File::open(path(name)).map_err(fail)?),
+        _ => {
+            let file = File::open(path(name)).map_err(fail)?;
+            let info = file.metadata().map_err(fail)?;
+            size = info.is_file().then_some(info.len());
+            Box::new(file)
+        }
     };
     let mut file = BufReader::with_capacity(1 << 16, file);
     io::copy(&mut file.by_ref().take(skip), &mut io::sink()).map_err(fail)?;
-    Ok(Input { name: shown, file })
+    Ok(Input {
+        name: shown,
+        size,
+        file,
+    })
 }
 
 fn number(text: &str) -> Option<u64> {
@@ -128,7 +140,10 @@ fn run() -> Result<bool, String> {
                 return Ok(true);
             }
             _ => {
-                println!("cmp (ristux) {}", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "cmp (ristux) {}, compatible with GNU diffutils 3.10",
+                    env!("CARGO_PKG_VERSION")
+                );
                 return Ok(true);
             }
         }
@@ -148,16 +163,21 @@ fn run() -> Result<bool, String> {
         skips[at] = number(&text)
             .ok_or_else(|| hint(format!("invalid --ignore-initial value '{text}'")))?;
     }
+    if is_verbose && is_silent {
+        return Err(hint(String::from("options -l and -s are incompatible")));
+    }
     let second = rest.get(1).map_or(b"-".as_slice(), Vec::as_slice);
     // The status is enough for those who want to hear nothing.
     let quiet = |message: String| if is_silent { String::new() } else { message };
     let mut left = open(&rest[0], skips[0]).map_err(quiet)?;
     let mut right = open(second, skips[1]).map_err(quiet)?;
+    let sizes = [&left, &right].map(|input| input.size.unwrap_or(i64::MAX as u64));
+    let width = sizes[0].min(sizes[1]).min(limit).to_string().len();
     let mut out = BufWriter::new(io::stdout().lock());
     let is_same = compare(
         &mut left,
         &mut right,
-        limit,
+        (limit, width),
         (shows_bytes, is_verbose, is_silent),
         &mut out,
     )?;
@@ -169,7 +189,7 @@ fn run() -> Result<bool, String> {
 fn compare(
     left: &mut Input,
     right: &mut Input,
-    limit: u64,
+    (limit, width): (u64, usize),
     (shows_bytes, is_verbose, is_silent): (bool, bool, bool),
     out: &mut impl Write,
 ) -> Result<bool, String> {
@@ -210,11 +230,11 @@ fn compare(
                         match shows_bytes {
                             true => writeln!(
                                 out,
-                                "{place} {first:3o} {:4} {second:3o} {}",
+                                "{place:width$} {first:3o} {:4} {second:3o} {}",
                                 visible(*first),
                                 visible(*second)
                             ),
-                            false => writeln!(out, "{place} {first:3o} {second:3o}"),
+                            false => writeln!(out, "{place:width$} {first:3o} {second:3o}"),
                         }
                         .map_err(write)?;
                     } else {

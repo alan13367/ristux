@@ -15,7 +15,7 @@ mod waiting;
 
 pub use signals::{handle_signals, signal_record};
 
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
@@ -767,6 +767,14 @@ fn linux_getppid() -> Result<u64, i64> {
     Ok(process::parent().unwrap_or(0))
 }
 
+pub fn host_name() -> String {
+    let hostname = HOSTNAME.lock().clone();
+    match hostname.len {
+        0 => String::from("ristux"),
+        len => String::from_utf8_lossy(&hostname.bytes[..len]).into_owned(),
+    }
+}
+
 fn linux_uname(buf_ptr: usize) -> Result<u64, i64> {
     const FIELD_LEN: usize = 65;
     const FIELD_COUNT: usize = 6;
@@ -778,19 +786,13 @@ fn linux_uname(buf_ptr: usize) -> Result<u64, i64> {
         out[start..start + len].copy_from_slice(&value[..len]);
     }
 
-    let hostname = HOSTNAME.lock().clone();
-    let nodename = if hostname.len == 0 {
-        &b"ristux"[..]
-    } else {
-        &hostname.bytes[..hostname.len]
-    };
     let mut out = [0u8; FIELD_LEN * FIELD_COUNT];
-    write_field(&mut out, 0, b"Ristux");
-    write_field(&mut out, 1, nodename);
-    write_field(&mut out, 2, b"0.1.0");
-    write_field(&mut out, 3, b"Ristux kernel");
+    write_field(&mut out, 0, crate::config::SYSTEM_NAME.as_bytes());
+    write_field(&mut out, 1, host_name().as_bytes());
+    write_field(&mut out, 2, crate::config::RELEASE.as_bytes());
+    write_field(&mut out, 3, crate::config::VERSION.as_bytes());
     write_field(&mut out, 4, b"x86_64");
-    write_field(&mut out, 5, b"localdomain");
+    write_field(&mut out, 5, b"(none)");
     uaccess::write_bytes(buf_ptr, &out)?;
     Ok(0)
 }
@@ -873,6 +875,10 @@ fn report_unknown_call(number: u64, rip: u64) {
 fn linux_prctl(what: i32, value: u64) -> Result<u64, i64> {
     const PR_SET_PDEATHSIG: i32 = 1;
     const PR_GET_PDEATHSIG: i32 = 2;
+    const PR_SET_NAME: i32 = 15;
+    const PR_GET_NAME: i32 = 16;
+    /// With the zero at the end.
+    const NAME_LEN: usize = 16;
     match what {
         PR_SET_PDEATHSIG => {
             let signal = u8::try_from(value).map_err(|_| EINVAL)?;
@@ -887,6 +893,27 @@ fn linux_prctl(what: i32, value: u64) -> Result<u64, i64> {
             let signal = process::parent_death_signal().map_or(0, |signal| signal.number().into());
             let signal: i32 = signal;
             uaccess::write_bytes(value as usize, &signal.to_le_bytes())?;
+            Ok(0)
+        }
+        PR_SET_NAME => {
+            let mut name = Vec::new();
+            while name.len() < NAME_LEN - 1 {
+                let mut byte = [0];
+                uaccess::read_bytes(value as usize + name.len(), &mut byte)?;
+                if byte == [0] {
+                    break;
+                }
+                name.push(byte[0]);
+            }
+            process::set_name(&String::from_utf8_lossy(&name));
+            Ok(0)
+        }
+        PR_GET_NAME => {
+            let name = process::name().unwrap_or_default();
+            let mut bytes = [0; NAME_LEN];
+            let len = name.len().min(NAME_LEN - 1);
+            bytes[..len].copy_from_slice(&name.as_bytes()[..len]);
+            uaccess::write_bytes(value as usize, &bytes)?;
             Ok(0)
         }
         _ => Err(EINVAL),

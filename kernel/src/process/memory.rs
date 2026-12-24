@@ -1,6 +1,9 @@
 //! Memory of a program: its address space, with the files that are mapped into it.
 
-use alloc::sync::{Arc, Weak};
+use alloc::{
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{
     mem::ManuallyDrop,
     ops::Range,
@@ -12,8 +15,8 @@ use crate::{
     fs::{self, MappedFile, VfsError},
     memory::{
         address_space::{
-            AddressSpace, Backing, FilePart, RemapError, SharedMemory, Target, UserAccess,
-            UserProtection,
+            AddressSpace, Backing, FilePart, Mapping, RemapError, SharedMemory, Sizes, Target,
+            UserAccess, UserProtection,
         },
         frame_allocator,
         page::Page,
@@ -95,6 +98,14 @@ impl Memory {
     /// Physical address of the page tables. It also tells programs apart.
     pub fn root(&self) -> usize {
         self.root
+    }
+
+    pub fn sizes(&self) -> Sizes {
+        self.space.lock().sizes()
+    }
+
+    pub fn mappings(&self) -> Vec<Mapping> {
+        self.space.lock().mappings()
     }
 
     /// How many pages of memory it takes now.

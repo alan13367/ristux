@@ -239,7 +239,7 @@ fn whole_number(text: &[u8]) -> (i128, bool) {
 fn printf(shell: &mut Shell, words: &[Vec<u8>], _: &[Item<'_>]) -> Run {
     let options = shell.options(words, "v:")?;
     let Some(format) = words.get(options.len) else {
-        shell.error(b"printf", "usage: printf [-v var] format [arguments]");
+        write_to(2, b"printf: usage: printf [-v var] format [arguments]\n");
         return Ok(2);
     };
     let mut output = Vec::new();
@@ -253,10 +253,30 @@ fn printf(shell: &mut Shell, words: &[Vec<u8>], _: &[Item<'_>]) -> Run {
         }
     }
     match options.value('v') {
+        Some(name) if !is_name(name.split(|byte| *byte == b'[').next().unwrap_or(name)) => {
+            shell.error(
+                b"printf",
+                &format!("`{}': not a valid identifier", show(name)),
+            );
+            return Ok(2);
+        }
         Some(name) => shell.assign_target(name, output)?,
         None => status = status.max(shell.print(&output)),
     }
     Ok(status)
+}
+
+/// Widths count bytes here, unlike those of `awk`.
+fn fill_bytes(spec: &Spec, text: &[u8]) -> Vec<u8> {
+    let shown = spec.text(text);
+    let own = String::from_utf8_lossy(&shown);
+    let more = own
+        .chars()
+        .filter(|letter| !letter.is_ascii())
+        .map(|letter| letter.len_utf8() - 1);
+    let fewer: usize = more.sum();
+    let width = spec.width.saturating_sub(fewer);
+    Spec { width, ..*spec }.text(text)
 }
 
 /// Writes the arguments with the format once. Gives whether the output ends there.
@@ -284,7 +304,11 @@ fn print_once(
         }
         let start = at - 1;
         let mut spec = Spec::default();
-        while format.get(at).is_some_and(|flag| spec.set_flag(*flag)) {
+        // Digits have no groups in the usual locale.
+        while format
+            .get(at)
+            .is_some_and(|flag| *flag == b'\'' || spec.set_flag(*flag))
+        {
             at += 1;
         }
         let mut number = |shell: &mut Shell, at: &mut usize| -> Option<i128> {
@@ -340,11 +364,9 @@ fn print_once(
         };
         let text = argument.map_or(&b""[..], Vec::as_slice);
         match letter {
-            b's' => output.extend(spec.text(text)),
-            b'c' => {
-                let len = ristux_programs::regex::char_len(text, 0).min(text.len());
-                output.extend(spec.text(&text[..len]));
-            }
+            b's' => output.extend(fill_bytes(&spec, text)),
+            // Without an argument it is the end of an empty text.
+            b'c' => output.extend(spec.text(&text.first().copied().unwrap_or(0).to_ne_bytes())),
             b'b' => {
                 let (text, is_ended) = unescape(&with_octal(text), true);
                 output.extend(spec.text(&text));
@@ -352,11 +374,32 @@ fn print_once(
                     return true;
                 }
             }
-            b'q' => output.extend(spec.text(&variables::quote(text))),
+            b'q' => output.extend(fill_bytes(&spec, &variables::quote(text))),
+            b'Q' => {
+                let len = spec
+                    .precision
+                    .map_or(text.len(), |most| most.min(text.len()));
+                let whole = Spec {
+                    precision: None,
+                    ..spec
+                };
+                output.extend(fill_bytes(&whole, &variables::quote(&text[..len])));
+            }
             b'd' | b'i' | b'u' | b'o' | b'x' | b'X' => {
                 let (value, is_whole) = whole_number(text);
                 if !is_whole {
                     *status = shell.error(b"printf", &format!("{}: invalid number", show(text)));
+                }
+                let most = if matches!(letter, b'd' | b'i') {
+                    i64::MAX.into()
+                } else {
+                    u64::MAX.into()
+                };
+                if value > most || value < i64::MIN.into() {
+                    shell.error(
+                        b"printf",
+                        &format!("warning: {}: Numerical result out of range", show(text)),
+                    );
                 }
                 // As in C, negative numbers wrap around where only others can be shown.
                 let value = match letter {
@@ -781,6 +824,7 @@ fn mapfile(shell: &mut Shell, words: &[Vec<u8>], _: &[Item<'_>]) -> Run {
     let skipped = number('s', 0)?;
     let first = number('O', 0)?;
     let file = number('u', 0)? as i32;
+    let every = number('c', 5000)?.max(1);
     let end = match options.value('d') {
         None => b'\n',
         Some(text) => text.first().copied().unwrap_or(0),
@@ -840,6 +884,19 @@ fn mapfile(shell: &mut Shell, words: &[Vec<u8>], _: &[Item<'_>]) -> Run {
         shell.set_list(&name, Vec::new())?;
     }
     for (index, line) in lines.into_iter().enumerate() {
+        if let Some(command) = options.value('C')
+            && (index + 1) % every == 0
+        {
+            let place = (first + index).to_string();
+            let words = [
+                command,
+                b" ",
+                place.as_bytes(),
+                b" ",
+                &variables::quote(&line),
+            ];
+            shell.run_text(&words.concat(), "mapfile")?;
+        }
         let key = crate::state::Key::Number((first + index) as i64);
         shell
             .assign(&name, Some(&key), line, false)
@@ -879,6 +936,14 @@ fn alias(shell: &mut Shell, words: &[Vec<u8>], _: &[Item<'_>]) -> Run {
             .position(|byte| *byte == b'=')
             .filter(|at| *at > 0)
         {
+            Some(at)
+                if word[..at]
+                    .iter()
+                    .any(|byte| b" \t\n/$`'\"\\|&;()<>".contains(byte)) =>
+            {
+                let message = format!("`{}': invalid alias name", show(&word[..at]));
+                status = shell.error(b"alias", &message);
+            }
             Some(at) => {
                 Rc::make_mut(&mut shell.aliases)
                     .insert(word[..at].to_vec(), word[at + 1..].to_vec());

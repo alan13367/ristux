@@ -227,6 +227,8 @@ pub struct Reader<R> {
     pub place: u64,
     /// Values that count for all files that follow.
     all: Extra,
+    /// Whether files can follow after the end of an archive.
+    pub ignores_zeros: bool,
 }
 
 impl<R: Read> Reader<R> {
@@ -235,6 +237,7 @@ impl<R: Read> Reader<R> {
             input,
             place: 0,
             all: Extra::default(),
+            ignores_zeros: false,
         }
     }
 
@@ -288,6 +291,9 @@ impl<R: Read> Reader<R> {
                 return Ok(None);
             };
             if block.iter().all(|byte| *byte == 0) {
+                if self.ignores_zeros {
+                    continue;
+                }
                 return Ok(None);
             }
             let sum = number(&block[148..156]);

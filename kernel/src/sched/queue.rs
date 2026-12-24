@@ -58,6 +58,19 @@ pub struct Parameters {
     pub resets_on_fork: bool,
 }
 
+impl Policy {
+    /// The number that it has on Linux.
+    pub fn number(self) -> i32 {
+        match self {
+            Self::Normal => 0,
+            Self::Fifo => 1,
+            Self::RoundRobin => 2,
+            Self::Batch => 3,
+            Self::Idle => 5,
+        }
+    }
+}
+
 impl Parameters {
     pub const DEFAULT: Self = Self {
         policy: Policy::Normal,

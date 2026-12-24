@@ -7,7 +7,7 @@ use std::{
 };
 
 use super::{
-    Options, Span, char_len,
+    Options, Span, char_len, has_only_bytes,
     syntax::{Look, Node, Parsed, Repeat, Syntax},
 };
 
@@ -35,7 +35,8 @@ enum Step {
     Save(usize),
     /// Goes elsewhere if nothing was read since the place in the slot.
     Progress(usize, usize),
-    Look(Look, bool),
+    /// Whether each line counts, and whether only English letters do.
+    Look(Look, bool, bool),
     Same(usize, bool),
     Around {
         steps: Vec<Step>,
@@ -60,6 +61,7 @@ pub(super) struct Program {
 struct Flags {
     ignore_case: bool,
     is_multi_line: bool,
+    is_ascii: bool,
 }
 
 struct Compiler {
@@ -111,6 +113,8 @@ impl Compiler {
         node.write(&mut source);
         let set = regex_syntax::ParserBuilder::new()
             .case_insensitive(flags.ignore_case)
+            .unicode(!has_only_bytes())
+            .utf8(!has_only_bytes())
             .build()
             .parse(&source)
             .map_err(|_| String::from("Invalid regular expression"))?;
@@ -122,6 +126,11 @@ impl Compiler {
             regex_syntax::hir::HirKind::Class(regex_syntax::hir::Class::Bytes(class)) => class
                 .iter()
                 .map(|range| (char::from(range.start()), char::from(range.end())))
+                .collect(),
+            regex_syntax::hir::HirKind::Literal(literal) if has_only_bytes() => literal
+                .0
+                .iter()
+                .map(|byte| (char::from(*byte), char::from(*byte)))
                 .collect(),
             regex_syntax::hir::HirKind::Literal(literal) => String::from_utf8_lossy(&literal.0)
                 .chars()
@@ -147,7 +156,10 @@ impl Compiler {
                 self.push(steps, set)?;
             }
             Node::Look(look) => {
-                self.push(steps, Step::Look(*look, flags.is_multi_line))?;
+                self.push(
+                    steps,
+                    Step::Look(*look, flags.is_multi_line, flags.is_ascii),
+                )?;
             }
             Node::Group(number, node) => {
                 self.push(steps, Step::Save(number * 2))?;
@@ -161,6 +173,7 @@ impl Compiler {
                         '-' => is_on = false,
                         'i' => flags.ignore_case = is_on,
                         'm' => flags.is_multi_line = is_on,
+                        'u' => flags.is_ascii = !is_on,
                         _ => {}
                     }
                 }
@@ -286,27 +299,34 @@ impl Compiler {
 }
 
 fn char_at(text: &[u8], at: usize) -> Option<(char, usize)> {
+    if has_only_bytes() {
+        return text.get(at).map(|byte| (char::from(*byte), 1));
+    }
     let len = char_len(text, at);
     let bytes = text.get(at..at + len)?;
     let char = std::str::from_utf8(bytes).ok()?.chars().next()?;
     Some((char, len))
 }
 
-fn is_word(char: char) -> bool {
-    char.is_alphanumeric() || char == '_'
+fn is_word(char: char, is_ascii: bool) -> bool {
+    let is_letter = match is_ascii || has_only_bytes() {
+        true => char.is_ascii_alphanumeric(),
+        false => char.is_alphanumeric(),
+    };
+    is_letter || char == '_'
 }
 
-fn is_word_before(text: &[u8], at: usize) -> bool {
+fn is_word_before(text: &[u8], at: usize, is_ascii: bool) -> bool {
     let start = (at.saturating_sub(4)..at)
         .rev()
         .find(|start| text[*start] & 0xc0 != 0x80);
     let char = start.and_then(|start| char_at(text, start));
-    char.is_some_and(|(char, _)| is_word(char))
+    char.is_some_and(|(char, _)| is_word(char, is_ascii))
 }
 
-fn holds(look: Look, is_multi_line: bool, text: &[u8], at: usize) -> bool {
-    let before = || is_word_before(text, at);
-    let after = || char_at(text, at).is_some_and(|(char, _)| is_word(char));
+fn holds(look: Look, (is_multi_line, is_ascii): (bool, bool), text: &[u8], at: usize) -> bool {
+    let before = || is_word_before(text, at, is_ascii);
+    let after = || char_at(text, at).is_some_and(|(char, _)| is_word(char, is_ascii));
     match look {
         Look::Start => at == 0 || is_multi_line && text[at - 1] == b'\n',
         Look::End => at == text.len() || is_multi_line && text[at] == b'\n',
@@ -392,8 +412,8 @@ impl Search<'_> {
                         next = Some((*end, at));
                     }
                 }
-                Step::Look(look, is_multi_line) => {
-                    if !holds(*look, *is_multi_line, self.text, at) {
+                Step::Look(look, is_multi_line, is_ascii) => {
+                    if !holds(*look, (*is_multi_line, *is_ascii), self.text, at) {
                         next = None;
                     }
                 }
@@ -488,6 +508,7 @@ impl Program {
             size: 0,
         };
         let flags = Flags {
+            is_ascii: false,
             ignore_case: options.ignore_case,
             is_multi_line: options.is_multi_line,
         };

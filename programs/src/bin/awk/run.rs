@@ -5,13 +5,15 @@ use std::{
     cell::RefCell,
     cmp::Ordering,
     collections::HashMap,
+    ffi::OsStr,
     mem,
+    os::unix::ffi::OsStrExt,
     rc::Rc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use ristux_programs::{
-    dates, describe,
+    dates, describe, path,
     regex::{self, Regex},
 };
 
@@ -19,8 +21,8 @@ use crate::{
     lex, parse,
     streams::{self, Reader, Separator, Writer},
     tree::{
-        ArrayName, Comparison, Expression, Operator, Pattern, Place, Program, Redirect, Rule,
-        Source, Statement, Target,
+        ArrayName, Comparison, Expression, Function, Operator, Pattern, Place, Program, Redirect,
+        Rule, Source, Statement, Target,
     },
     value::{Array, Cell, Value, number_text, printf},
 };
@@ -48,6 +50,8 @@ pub const NAMES: &[&str] = &[
     "FPAT",
     "PROCINFO",
     "ERRNO",
+    "ARGIND",
+    "FIELDWIDTHS",
 ];
 
 const NF: usize = 0;
@@ -71,6 +75,8 @@ const RT: usize = 17;
 const FPAT: usize = 18;
 const PROCINFO: usize = 19;
 const ERRNO: usize = 20;
+const ARGIND: usize = 21;
+const FIELDWIDTHS: usize = 22;
 
 /// What ends more than the current statement.
 pub enum Stop {
@@ -118,6 +124,12 @@ pub struct Awk {
     random: u64,
     seed: f64,
     pub status: u8,
+    /// Whether to put the output for a file in its place, and what to add to the name of
+    /// the old one.
+    pub edits: Option<Vec<u8>>,
+    /// The file that the output is for now, and where it goes until all is there.
+    edited: Option<(Vec<u8>, Vec<u8>)>,
+    pub is_sandboxed: bool,
 }
 
 fn char_count(text: &[u8]) -> usize {
@@ -192,7 +204,7 @@ impl Awk {
         ] {
             globals[place] = Cell::Value(Value::text_of(value));
         }
-        for place in [NF, NR, FNR, RSTART, ARGC, IGNORECASE] {
+        for place in [NF, NR, FNR, RSTART, ARGC, IGNORECASE, ARGIND] {
             globals[place] = Cell::Value(Value::Number(0.0));
         }
         globals[RLENGTH] = Cell::Value(Value::Number(-1.0));
@@ -218,6 +230,9 @@ impl Awk {
             random: 0,
             seed: 0.0,
             status: 0,
+            edits: None,
+            edited: None,
+            is_sandboxed: false,
         }
     }
 
@@ -236,6 +251,35 @@ impl Awk {
         self.fill(
             ARGV,
             numbered.map(|(index, text)| (index.to_string().into_bytes(), text)),
+        );
+    }
+
+    /// Tells about this process and version.
+    pub fn set_information(&mut self) {
+        // SAFETY: These calls have no conditions.
+        let numbers = unsafe {
+            [
+                ("pid", libc::getpid() as u32),
+                ("ppid", libc::getppid() as u32),
+                ("pgrpid", libc::getpgrp() as u32),
+                ("uid", libc::getuid()),
+                ("euid", libc::geteuid()),
+                ("gid", libc::getgid()),
+                ("egid", libc::getegid()),
+            ]
+        };
+        let numbers = numbers.map(|(name, number)| (name, number.to_string()));
+        let texts = [
+            ("version", "5.2.1"),
+            ("platform", "posix"),
+            ("FS", "FS"),
+            ("strftime", "%a %b %e %H:%M:%S %Z %Y"),
+        ];
+        let texts = texts.map(|(name, text)| (name, String::from(text)));
+        let all = numbers.into_iter().chain(texts);
+        self.fill(
+            PROCINFO,
+            all.map(|(name, text)| (name.into(), text.into_bytes())),
         );
     }
 
@@ -306,8 +350,13 @@ impl Awk {
 
     fn set_place(&mut self, place: Place, value: Value) -> Result<()> {
         // They only matter for the next line.
-        if matches!(place, Place::Global(FS | FPAT)) {
+        if matches!(place, Place::Global(FS | FPAT | FIELDWIDTHS)) {
             self.split_line()?;
+            // The last one that was set counts.
+            let others = [FPAT, FIELDWIDTHS].into_iter();
+            for other in others.filter(|other| place != Place::Global(*other)) {
+                self.globals[other] = Cell::default();
+            }
         }
         if place == Place::Global(NF) {
             self.split_line()?;
@@ -488,7 +537,12 @@ impl Awk {
             return Ok(());
         }
         let line = Rc::clone(&self.line);
-        if let Cell::Value(pattern @ (Value::Text(_) | Value::Input(_))) = &self.globals[FPAT] {
+        if let Cell::Value(widths @ (Value::Text(_) | Value::Input(_))) = &self.globals[FIELDWIDTHS]
+        {
+            self.fields = split_widths(&line, &widths.bytes(b""));
+        } else if let Cell::Value(pattern @ (Value::Text(_) | Value::Input(_))) =
+            &self.globals[FPAT]
+        {
             let pattern = pattern.text(b"");
             let regex = self.regex(&pattern)?;
             let spans = regex.matches(&line).filter_map(|groups| *groups.first()?);
@@ -679,6 +733,27 @@ impl Awk {
                 self.set(target, value.clone())?;
                 value
             }
+            Expression::Extend(place, parts) => {
+                let mut added: Vec<u8> = Vec::new();
+                for part in parts {
+                    let value = self.evaluate(part)?;
+                    added.extend(&*self.text(&value));
+                }
+                let mut value = match self.cell_mut(*place) {
+                    Cell::Value(value) => mem::take(value),
+                    Cell::Array(_) => self.get_place(*place)?,
+                };
+                match &mut value {
+                    Value::Grown(text) => Rc::make_mut(text).extend(added),
+                    value => {
+                        let mut text = self.text(value).to_vec();
+                        text.extend(added);
+                        *value = Value::Grown(Rc::new(text));
+                    }
+                }
+                self.set_place(*place, value.clone())?;
+                value
+            }
             Expression::Change(target, operator, value) => {
                 let right = self.evaluate(value)?.number();
                 let (_, new) = self.change(target, |old| Self::calculate(*operator, old, right))?;
@@ -757,10 +832,10 @@ impl Awk {
         let program = Rc::clone(&self.program);
         let function = &program.functions[function];
         if arguments.len() > function.parameters {
-            return error(format!(
-                "function `{}' called with more arguments than declared",
+            eprintln!(
+                "awk: warning: function `{}' called with more arguments than declared",
                 function.name
-            ));
+            );
         }
         if self.depth >= 20_000 {
             return error(format!(
@@ -787,6 +862,7 @@ impl Awk {
             });
         }
         cells.resize(function.parameters, Cell::default());
+        open.retain(|(index, _)| *index < function.parameters);
         let base = mem::replace(&mut self.base, self.locals.len());
         self.locals.append(&mut cells);
         self.depth += 1;
@@ -1015,10 +1091,32 @@ impl Awk {
                     false => lex::number(digits, true).0,
                 })
             }
+            "isarray" | "typeof" => {
+                let kind = match &arguments[0] {
+                    Expression::Regex(..) => "regexp",
+                    Expression::Get(Target::Variable(place)) => match self.cell(*place) {
+                        Cell::Array(_) => "array",
+                        Cell::Value(Value::Empty) => "untyped",
+                        Cell::Value(value) => kind_of(value),
+                    },
+                    argument => match self.evaluate(argument)? {
+                        Value::Empty => "unassigned",
+                        value => kind_of(&value),
+                    },
+                };
+                match name {
+                    "isarray" => Ok(Value::of(kind == "array")),
+                    _ => Ok(Value::text_of(kind.as_bytes())),
+                }
+            }
             "asort" | "asorti" => self.sort(name == "asorti", arguments),
             "system" => {
                 let command = self.argument_text(arguments, 0)?;
+                if self.is_sandboxed {
+                    return error("'system' function not allowed in sandbox mode");
+                }
                 self.flush()?;
+                self.export();
                 number(streams::system(&command).unwrap_or(-1.0))
             }
             "close" => {
@@ -1213,6 +1311,87 @@ impl Awk {
         }
     }
 
+    /// The same, where the way can also be the name of a function of the program.
+    fn order_by(&mut self, entries: &mut [(Rc<[u8]>, Value)], how: &[u8]) -> Result<()> {
+        if how.is_empty() || how.starts_with(b"@") {
+            Self::order(entries, how);
+            return Ok(());
+        }
+        let program = Rc::clone(&self.program);
+        let name = String::from_utf8_lossy(how);
+        let is_wanted = |function: &Function| *function.name == *name;
+        let Some(function) = program.functions.iter().position(is_wanted) else {
+            return error(format!("sort comparison function `{name}' is not defined"));
+        };
+        let mut failure = None;
+        // An order that makes no sense must not end the program.
+        let mut sorted: Vec<(Rc<[u8]>, Value)> = Vec::with_capacity(entries.len());
+        for entry in entries.iter() {
+            let (mut low, mut high) = (0, sorted.len());
+            while low < high && failure.is_none() {
+                let middle = usize::midpoint(low, high);
+                let other = &sorted[middle];
+                let cells = [
+                    Value::Input(Rc::clone(&other.0)),
+                    other.1.clone(),
+                    Value::Input(Rc::clone(&entry.0)),
+                    entry.1.clone(),
+                ];
+                let result = self.call_with(&program.functions[function], cells.map(Cell::Value));
+                match result {
+                    Ok(value) if value.number() > 0.0 => high = middle,
+                    Ok(_) => low = middle + 1,
+                    Err(stop) => failure = Some(stop),
+                }
+            }
+            sorted.insert(low, entry.clone());
+        }
+        entries.clone_from_slice(&sorted);
+        failure.map_or(Ok(()), Err)
+    }
+
+    fn call_with(&mut self, function: &Function, cells: [Cell; 4]) -> Result<Value> {
+        let mut cells = cells.map(|cell| match cell {
+            Cell::Value(Value::Array(array)) => Cell::Array(array),
+            cell => cell,
+        });
+        let base = mem::replace(&mut self.base, self.locals.len());
+        for index in 0..function.parameters {
+            self.locals
+                .push(cells.get_mut(index).map(mem::take).unwrap_or_default());
+        }
+        let result = self.run_all(&function.body);
+        self.locals.truncate(self.base);
+        self.base = base;
+        Ok(match result? {
+            Flow::Return(value) => value,
+            _ => Value::Empty,
+        })
+    }
+
+    /// Lets commands see what the program changed in `ENVIRON`.
+    fn export(&mut self) {
+        let Cell::Array(variables) = &self.globals[ENVIRON] else {
+            return;
+        };
+        for (name, value) in variables.borrow().iter() {
+            let name = OsStr::from_bytes(name);
+            let value = value.text(b"%.6g");
+            let value = OsStr::from_bytes(&value);
+            let is_possible = |text: &OsStr| !text.as_bytes().contains(&0);
+            if name.is_empty() || name.as_bytes().contains(&b'=') {
+                continue;
+            }
+            if is_possible(name)
+                && is_possible(value)
+                && std::env::var_os(name).as_deref() != Some(value)
+            {
+                // SAFETY: The first thread only waits for this one.
+                unsafe { std::env::set_var(name, value) };
+            }
+        }
+    }
+
     fn sort(&mut self, by_key: bool, arguments: &[Expression]) -> Result<Value> {
         let Some(source) = self.argument_array(arguments, 0)? else {
             return Ok(Value::Number(0.0));
@@ -1224,7 +1403,7 @@ impl Awk {
         } else {
             &how
         };
-        Self::order(&mut entries, how);
+        self.order_by(&mut entries, how)?;
         let target = self.argument_array(arguments, 1)?.unwrap_or(source);
         let mut target = target.borrow_mut();
         target.clear();
@@ -1250,8 +1429,7 @@ impl Awk {
     }
 
     fn flush(&mut self) -> Result<()> {
-        let failed = |err| Stop::Error(format!("write failed: {}", describe(&err)));
-        self.output.flush().map_err(failed)?;
+        self.output.flush().map_err(stop_quietly)?;
         for writer in self.writers.values_mut() {
             // A command may have ended already, which is its own business.
             let _ = writer.flush();
@@ -1278,6 +1456,7 @@ impl Awk {
                     return Ok(false);
                 }
                 self.input = Some(Reader::open(b"-").map_err(|err| Stop::Error(describe(&err)))?);
+                self.globals[FILENAME] = Cell::Value(Value::Text(Rc::from(&b"-"[..])));
                 break;
             }
             self.next_argument += 1;
@@ -1295,6 +1474,7 @@ impl Awk {
             }
             self.has_opened = true;
             self.globals[FILENAME] = Cell::Value(Value::Input(Rc::clone(&argument)));
+            self.globals[ARGIND] = Cell::Value(Value::Number(index as f64));
             match Reader::open(&argument) {
                 Ok(reader) => {
                     self.input = Some(reader);
@@ -1307,18 +1487,34 @@ impl Awk {
                         eprintln!(
                             "awk: warning: command line argument `{name}' is a directory: skipped"
                         );
-                    } else {
-                        eprintln!(
-                            "awk: warning: command line argument `{name}': cannot open file for reading: {}",
+                    } else if self.program.begin_file.is_empty() {
+                        return error(format!(
+                            "cannot open file `{name}' for reading: {}",
                             describe(&err)
-                        );
-                        self.status = 2;
+                        ));
+                    } else {
+                        // `BEGINFILE` can look at `ERRNO`, and has to go on to the next file.
+                        self.globals[ERRNO] =
+                            Cell::Value(Value::text_of(describe(&err).as_bytes()));
+                        let program = Rc::clone(&self.program);
+                        match self.run_all(&program.begin_file) {
+                            Err(Stop::NextFile) => {}
+                            Err(stop) => return Err(stop),
+                            Ok(_) => {
+                                return error(format!(
+                                    "cannot open file `{name}' for reading: {}",
+                                    describe(&err)
+                                ));
+                            }
+                        }
                     }
                 }
             }
         }
         self.globals[FNR] = Cell::Value(Value::Number(0.0));
+        self.globals[ERRNO] = Cell::Value(Value::text_of(b""));
         self.set_line(Rc::from([]));
+        self.start_edit()?;
         let program = Rc::clone(&self.program);
         match self.run_all(&program.begin_file) {
             Err(Stop::NextFile) => {
@@ -1333,8 +1529,61 @@ impl Awk {
         if self.input.take().is_some() {
             let program = Rc::clone(&self.program);
             self.run_all(&program.end_file)?;
+            self.end_edit()?;
         }
         Ok(())
+    }
+
+    /// With `-i inplace`, sends the output to a new file, next to the one that is read.
+    fn start_edit(&mut self) -> Result<()> {
+        let name = self.global_text(FILENAME);
+        if self.edits.is_none() || *name == *b"-" {
+            return Ok(());
+        }
+        let failed = |err: std::io::Error| {
+            let name = String::from_utf8_lossy(&name);
+            Stop::Error(format!("inplace: cannot edit `{name}': {}", describe(&err)))
+        };
+        self.flush()?;
+        let new = [&name[..], format!(".awk{}", std::process::id()).as_bytes()].concat();
+        let mode = std::fs::metadata(path(&name))
+            .map_err(failed)?
+            .permissions();
+        self.output = Writer::open(&new, &streams::Target::File).map_err(failed)?;
+        std::fs::set_permissions(path(&new), mode).map_err(failed)?;
+        self.edited = Some((name.to_vec(), new));
+        Ok(())
+    }
+
+    fn end_edit(&mut self) -> Result<()> {
+        let Some((name, new)) = self.edited.take() else {
+            return Ok(());
+        };
+        self.flush()?;
+        self.output = Writer::standard();
+        let place = [&b"inplace::suffix"[..], b"INPLACE_SUFFIX"]
+            .into_iter()
+            .find_map(|name| {
+                let mut globals = self.program.globals.iter();
+                globals.position(|global| global.as_bytes() == name)
+            });
+        let mut suffix = self.edits.clone().unwrap_or_default();
+        if let Some(place) = place {
+            suffix = self.global_text(place).to_vec();
+        }
+        let move_all = || {
+            if !suffix.is_empty() {
+                std::fs::rename(path(&name), path(&[&name[..], &suffix].concat()))?;
+            }
+            std::fs::rename(path(&new), path(&name))
+        };
+        move_all().map_err(|err| {
+            let name = String::from_utf8_lossy(&name);
+            Stop::Error(format!(
+                "inplace: cannot replace `{name}': {}",
+                describe(&err)
+            ))
+        })
     }
 
     /// The next record of the files that the arguments name.
@@ -1391,7 +1640,11 @@ impl Awk {
         };
         let name = self.evaluate(name)?;
         let name = self.text(&name).to_vec();
+        if self.is_sandboxed {
+            return error("redirection not allowed in sandbox mode");
+        }
         if !self.readers.contains_key(&name) {
+            self.export();
             if is_command {
                 self.flush()?;
             }
@@ -1434,7 +1687,7 @@ impl Awk {
     fn write(&mut self, text: &[u8], redirect: Option<&Redirect>) -> Result<()> {
         let failed = |err: std::io::Error| Stop::Error(format!("write failed: {}", describe(&err)));
         let (name, kind) = match redirect {
-            None => return self.output.write(text).map_err(failed),
+            None => return self.output.write(text).map_err(stop_quietly),
             Some(Redirect::File(name)) => (name, streams::Target::File),
             Some(Redirect::Append(name)) => (name, streams::Target::Append),
             Some(Redirect::Pipe(name)) => (name, streams::Target::Command),
@@ -1442,13 +1695,17 @@ impl Awk {
         let name = self.evaluate(name)?;
         let name = self.text(&name).to_vec();
         if matches!(&*name, b"/dev/stdout" | b"-") {
-            return self.output.write(text).map_err(failed);
+            return self.output.write(text).map_err(stop_quietly);
+        }
+        if self.is_sandboxed {
+            return error("redirection not allowed in sandbox mode");
         }
         if !self.writers.contains_key(&name) {
             if name.is_empty() {
                 return error("expression for redirection has null string value");
             }
             self.flush()?;
+            self.export();
             let writer = Writer::open(&name, &kind).map_err(|err| {
                 let name = String::from_utf8_lossy(&name);
                 Stop::Error(format!("cannot redirect to `{name}': {}", describe(&err)))
@@ -1457,8 +1714,13 @@ impl Awk {
         }
         if let Some(writer) = self.writers.get_mut(&name) {
             let result = writer.write(text).and_then(|()| writer.end_print());
-            if !matches!(kind, streams::Target::Command) {
-                result.map_err(failed)?;
+            if let Err(err) = result {
+                if kind != streams::Target::Command {
+                    return Err(failed(err));
+                }
+                let name = String::from_utf8_lossy(&name);
+                let message = format!("print to \"{name}\" failed: {}", describe(&err));
+                return Err(Stop::Error(message));
             }
         }
         Ok(())
@@ -1566,10 +1828,12 @@ impl Awk {
             Statement::ForIn(key, array, body) => {
                 let array = self.array(array)?;
                 let mut entries: Vec<_> = array.borrow().iter().cloned().collect();
-                if let Cell::Array(info) = &self.globals[PROCINFO]
-                    && let Some(how) = info.borrow().get(b"sorted_in")
-                {
-                    Self::order(&mut entries, &how.bytes(b""));
+                let how = match &self.globals[PROCINFO] {
+                    Cell::Array(info) => info.borrow().get(b"sorted_in").map(|how| how.text(b"")),
+                    Cell::Value(_) => None,
+                };
+                if let Some(how) = how {
+                    self.order_by(&mut entries, &how)?;
                 }
                 for (text, _) in entries {
                     if !array.borrow().contains(&text) {
@@ -1689,7 +1953,10 @@ impl Awk {
 
     fn run_program(&mut self, program: &Program) -> Result<()> {
         let result = self.run_all(&program.begin).and_then(|_| {
-            let needs_input = !program.rules.is_empty() || !program.end.is_empty();
+            let needs_input = !program.rules.is_empty()
+                || !program.end.is_empty()
+                || !program.begin_file.is_empty()
+                || !program.end_file.is_empty();
             if needs_input {
                 self.run_rules(program)
             } else {
@@ -1717,7 +1984,19 @@ impl Awk {
                 Err(Stop::Next | Stop::NextFile) => "`next' used in BEGIN or END action".into(),
                 _ => continue,
             };
-            eprintln!("awk: fatal: {message}");
+            let number = |place| match &self.globals[place] {
+                Cell::Value(value) => value.number(),
+                Cell::Array(_) => 0.0,
+            };
+            let place = match number(FNR) > 0.0 {
+                true => format!(
+                    " (FILENAME={} FNR={})",
+                    String::from_utf8_lossy(&self.global_text(FILENAME)),
+                    number(FNR)
+                ),
+                false => String::new(),
+            };
+            eprintln!("awk: cmd. line:1:{place} fatal: {message}");
             self.status = 2;
         }
         for (_, reader) in self.readers.drain() {
@@ -1740,6 +2019,56 @@ fn element_array(array: &RefCell<Array>, key: &[u8]) -> Result<Rc<RefCell<Array>
         }
         _ => error("attempt to use a scalar value as array"),
     }
+}
+
+/// Ends like a program that knows nothing about closed pipes, or gives the message.
+fn stop_quietly(err: std::io::Error) -> Stop {
+    if err.kind() == std::io::ErrorKind::BrokenPipe {
+        ristux_programs::end_with_reader();
+        // SAFETY: These calls have no conditions.
+        unsafe {
+            libc::raise(libc::SIGPIPE);
+        }
+    }
+    Stop::Error(format!("write failed: {}", describe(&err)))
+}
+
+fn kind_of(value: &Value) -> &'static str {
+    match value {
+        Value::Empty => "unassigned",
+        Value::Number(_) => "number",
+        Value::Text(_) | Value::Grown(_) => "string",
+        Value::Input(_) if value.is_number() => "strnum",
+        Value::Input(_) => "string",
+        Value::Array(_) => "array",
+    }
+}
+
+/// Fields of fixed widths, such as `2 3:4 *`, where a number before `:` is skipped.
+fn split_widths(line: &[u8], widths: &[u8]) -> Vec<Value> {
+    let mut fields = Vec::new();
+    let mut at = 0;
+    let number = |text: &[u8]| String::from_utf8_lossy(text).parse::<usize>().unwrap_or(0);
+    for width in widths
+        .split(u8::is_ascii_whitespace)
+        .filter(|width| !width.is_empty())
+    {
+        let (skipped, width) = match width.iter().position(|byte| *byte == b':') {
+            Some(colon) => (number(&width[..colon]), &width[colon + 1..]),
+            None => (0, width),
+        };
+        at += char_start(&line[at..], skipped);
+        if at >= line.len() {
+            break;
+        }
+        let len = match width {
+            b"*" => line.len() - at,
+            width => char_start(&line[at..], number(width)),
+        };
+        fields.push(Value::Input(line[at..at + len].into()));
+        at += len;
+    }
+    fields
 }
 
 fn now() -> f64 {

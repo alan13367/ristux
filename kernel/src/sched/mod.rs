@@ -80,6 +80,8 @@ struct Cpu {
     locks: AtomicUsize,
     needs_schedule: AtomicBool,
     switches: AtomicU64,
+    /// Nanoseconds in which it ran threads.
+    busy: AtomicU64,
     /// For when the timer of this CPU is set.
     timer: AtomicU64,
     /// When it looks at the other CPUs again, and how often it has done so.
@@ -115,6 +117,7 @@ impl Cpu {
             locks: AtomicUsize::new(0),
             needs_schedule: AtomicBool::new(false),
             switches: AtomicU64::new(0),
+            busy: AtomicU64::new(0),
             timer: AtomicU64::new(u64::MAX),
             balance_at: AtomicU64::new(0),
             balance_rounds: AtomicU64::new(0),
@@ -153,6 +156,13 @@ impl Cpu {
     fn publish(&self, queue: &RunQueue) {
         self.load.store(queue.load(), Ordering::Relaxed);
         self.waiting.store(queue.waiting(), Ordering::Relaxed);
+    }
+
+    /// Notes the time that the current thread has used since the last call.
+    fn count_used(&self, current: &Thread, queue: &mut RunQueue) {
+        let used = queue.take_used();
+        current.runtime.fetch_add(used, Ordering::Relaxed);
+        self.busy.fetch_add(used, Ordering::Relaxed);
     }
 
     /// Makes the CPU choose again who runs.
@@ -227,6 +237,22 @@ fn online() -> impl Iterator<Item = &'static Cpu> {
 /// The CPUs that run programs, as bits.
 pub fn online_cpus() -> u64 {
     online().fold(0, |bits, cpu| bits | 1 << cpu.index())
+}
+
+/// What a CPU has done since the start of the system.
+pub struct CpuUse {
+    pub index: usize,
+    /// Nanoseconds in which it ran threads.
+    pub busy: u64,
+    pub switches: u64,
+}
+
+pub fn cpu_use() -> impl Iterator<Item = CpuUse> {
+    online().map(|cpu| CpuUse {
+        index: cpu.index(),
+        busy: cpu.busy.load(Ordering::Relaxed),
+        switches: cpu.switches.load(Ordering::Relaxed),
+    })
 }
 
 pub fn cpu_count() -> usize {
@@ -676,9 +702,7 @@ fn choose_next(cpu: &Cpu, is_preempted: bool) -> Option<Arc<Thread>> {
     let mut queue = cpu.queue.lock();
     let now = crate::time::uptime_nanos();
     queue.count_time(now);
-    current
-        .runtime
-        .fetch_add(queue.take_used(), Ordering::Relaxed);
+    cpu.count_used(current, &mut queue);
     let is_runnable = current.is_runnable();
     let is_allowed = current.may_use(cpu.index());
     // A thread that was interrupted while it prepared to sleep has not checked yet
@@ -921,8 +945,7 @@ pub fn handle_timer() {
 fn check_turn(cpu: &Cpu, now: u64) {
     let mut queue = cpu.queue.lock();
     queue.count_time(now);
-    let used = queue.take_used();
-    cpu.current().runtime.fetch_add(used, Ordering::Relaxed);
+    cpu.count_used(cpu.current(), &mut queue);
     if queue.is_turn_over() {
         cpu.needs_schedule.store(true, Ordering::Relaxed);
     }
@@ -941,8 +964,7 @@ pub fn runtime(thread: &Thread) -> u64 {
     let (cpu, mut queue) = lock_queue_of(thread);
     if ptr::eq(cpu.current.load(Ordering::Relaxed), thread) {
         queue.count_time(crate::time::uptime_nanos());
-        let used = queue.take_used();
-        thread.runtime.fetch_add(used, Ordering::Relaxed);
+        cpu.count_used(thread, &mut queue);
     }
     thread.runtime.load(Ordering::Relaxed)
 }

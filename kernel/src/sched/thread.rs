@@ -251,6 +251,10 @@ impl Thread {
         self.stack.is_none()
     }
 
+    pub fn last_cpu(&self) -> usize {
+        self.cpu.load(Ordering::Relaxed)
+    }
+
     pub fn is_program(&self) -> bool {
         self.process != 0
     }

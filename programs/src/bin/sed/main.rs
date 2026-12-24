@@ -36,6 +36,9 @@ Usage: sed [OPTION]... {script-only-if-no-other-script} [input-file]...
   -l N, --line-length=N      where `l' breaks lines
   -u, --unbuffered           write after every line
   -z, --null-data            lines end with a zero byte, not a line end
+      --follow-symlinks      with -i, change the files that links lead to
+      --posix                leave out what only GNU sed has
+      --sandbox              refuse the commands e, r, and w
       --help                 print this text
       --version              print the version
 
@@ -54,6 +57,9 @@ const KNOWN: Known = Known {
         ("quiet", 'n'),
         ("silent", 'n'),
         ("posix", 'p'),
+        ("debug", 'd'),
+        ("sandbox", 'S'),
+        ("follow-symlinks", 'L'),
         ("separate", 's'),
         ("unbuffered", 'u'),
         ("expression=", 'e'),
@@ -73,6 +79,8 @@ struct Config {
     /// What lines end with.
     end: u8,
     is_unbuffered: bool,
+    is_posix: bool,
+    follows_links: bool,
 }
 
 /// A place to write to, which knows whether the last line has no end yet.
@@ -117,6 +125,7 @@ struct Input {
     /// The exit status after the errors so far.
     status: u8,
     is_unbuffered: bool,
+    follows_links: bool,
 }
 
 /// What has to be printed at the end of the cycle.
@@ -204,6 +213,15 @@ impl Input {
                 return true;
             }
             let place = path(&name);
+            let mut name = name;
+            if self.follows_links
+                && let Ok(real) = fs::canonicalize(&place)
+                && fs::symlink_metadata(&place).is_ok_and(|info| info.is_symlink())
+            {
+                let target = fs::read_link(&place).unwrap_or(real);
+                let folder = place.parent().map(PathBuf::from).unwrap_or_default();
+                name = folder.join(target).into_os_string().into_encoded_bytes();
+            }
             let shown = String::from_utf8_lossy(&name).into_owned();
             match File::open(&place) {
                 Ok(_) if place.is_dir() => {
@@ -223,6 +241,25 @@ impl Input {
         }
         self.current = None;
         false
+    }
+
+    /// Gives back what was read of the standard input beyond the line that ended the
+    /// script, because others may want to read it.
+    fn give_back(&mut self) {
+        if self.name != b"-" {
+            return;
+        }
+        let mut unread = match &self.ahead {
+            Some((line, has_end)) => line.len() + usize::from(*has_end),
+            None => 0,
+        };
+        if let Some(reader) = &mut self.current {
+            unread += reader.fill_buf().map_or(0, <[u8]>::len);
+        }
+        if unread > 0 {
+            // SAFETY: The call only moves the place where the input is read.
+            unsafe { libc::lseek(0, -(unread as i64), libc::SEEK_CUR) };
+        }
     }
 
     /// Makes sure that the next line is there, if there is one.
@@ -444,7 +481,9 @@ impl Sed {
 
     fn list(&mut self, width: Option<usize>) -> io::Result<()> {
         let width = match width.unwrap_or(self.config.width) {
-            0 | 1 => usize::MAX,
+            0 => usize::MAX,
+            1 if width.is_none() => usize::MAX,
+            1 => 1,
             width => width - 1,
         };
         let mut text = Vec::new();
@@ -462,7 +501,7 @@ impl Sed {
                 b' '..=b'~' => String::from(char::from(*byte)),
                 _ => format!("\\{byte:03o}"),
             };
-            if column + shown.len() > width {
+            if column + shown.len() > width && (column > 0 || width == 1) {
                 text.extend(b"\\\n");
                 column = 0;
             }
@@ -638,7 +677,8 @@ impl Sed {
                 }
                 Action::AppendNext => {
                     if self.is_last() {
-                        return Ok(Flow::Quit(0, true));
+                        // Only GNU `sed` prints what it has so far.
+                        return Ok(Flow::Quit(0, !self.config.is_posix));
                     }
                     self.finish_cycle().map_err(error)?;
                     let mut line = std::mem::take(&mut self.line);
@@ -715,7 +755,10 @@ impl Sed {
             match flow {
                 Flow::Next | Flow::Skip => {}
                 Flow::Again => is_again = true,
-                Flow::Quit(status, _) => return Ok(Some(status)),
+                Flow::Quit(status, _) => {
+                    self.input.give_back();
+                    return Ok(Some(status));
+                }
             }
         }
         Ok(None)
@@ -801,15 +844,24 @@ fn run() -> Result<ExitCode, String> {
         width: 70,
         end: b'\n',
         is_unbuffered: false,
+        is_posix: std::env::var_os("POSIXLY_CORRECT").is_some(),
+        follows_links: false,
     };
+    let mut is_sandboxed = false;
     let mut syntax = Syntax::Basic;
     let mut text: Option<Vec<u8>> = None;
-    let mut add = |more: Vec<u8>| match &mut text {
-        Some(text) => {
-            text.push(b'\n');
-            text.extend(more);
-        }
-        None => text = Some(more),
+    // Where each part of the script begins, and the name of its file.
+    let mut parts: Vec<(usize, Option<String>)> = Vec::new();
+    let mut add = |more: Vec<u8>, name: Option<String>| {
+        let text = match &mut text {
+            Some(text) => {
+                text.push(b'\n');
+                text
+            }
+            None => text.insert(Vec::new()),
+        };
+        parts.push((text.len(), name));
+        text.extend(more);
     };
     for (letter, value) in found.options {
         let value = value.unwrap_or_default();
@@ -823,11 +875,16 @@ fn run() -> Result<ExitCode, String> {
             }
             'z' => config.end = 0,
             'u' => config.is_unbuffered = true,
+            'p' => config.is_posix = true,
+            'L' => config.follows_links = true,
+            'S' => is_sandboxed = true,
             'l' => {
                 let number = String::from_utf8_lossy(&value).parse();
                 config.width = number.map_err(|_| usage("invalid line length"))?;
             }
-            'e' => add(value),
+            'e' => {
+                add(value, None);
+            }
             'f' => {
                 let mut script = Vec::new();
                 let result = match value.as_slice() {
@@ -836,21 +893,25 @@ fn run() -> Result<ExitCode, String> {
                         File::open(path(&value)).and_then(|mut file| file.read_to_end(&mut script))
                     }
                 };
-                result.map_err(|err| {
-                    let name = String::from_utf8_lossy(&value);
-                    format!("couldn't open file {name}: {}", describe(&err))
-                })?;
+                let name = String::from_utf8_lossy(&value).into_owned();
+                if let Err(err) = result {
+                    eprintln!("sed: couldn't open file {name}: {}", describe(&err));
+                    return Ok(ExitCode::from(4));
+                }
                 if script.last() == Some(&b'\n') {
                     script.pop();
                 }
-                add(script);
+                add(script, Some(name));
             }
             'h' => {
                 print!("{HELP}");
                 return Ok(ExitCode::SUCCESS);
             }
             'v' => {
-                println!("sed (ristux) {}", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "sed (ristux) {}, compatible with GNU sed 4.9",
+                    env!("CARGO_PKG_VERSION")
+                );
                 return Ok(ExitCode::SUCCESS);
             }
             _ => {}
@@ -862,8 +923,40 @@ fn run() -> Result<ExitCode, String> {
         None if files.is_empty() => return Err(usage("no script given")),
         None => files.remove(0),
     };
-    let script = script::parse(&text, syntax)
-        .map_err(|(at, err)| format!("-e expression #1, char {}: {err}", at.min(text.len())))?;
+    let script = match script::parse(&text, syntax, is_sandboxed) {
+        Ok(script) => script,
+        Err((None, err)) => {
+            eprintln!("sed: {err}");
+            let is_late = err.starts_with("character class") || err.starts_with("can't find");
+            return Ok(ExitCode::from(if is_late { 4 } else { 1 }));
+        }
+        Err((Some(at), err)) => {
+            let part = parts.iter().rposition(|(start, _)| *start <= at);
+            let (start, name) = match part {
+                Some(part) => parts[part].clone(),
+                None => (0, None),
+            };
+            let at = at.min(text.len());
+            let place = match name {
+                Some(name) => {
+                    let lines = text[start..at].iter().filter(|byte| **byte == b'\n');
+                    format!("file {name} line {}", lines.count() + 1)
+                }
+                None => {
+                    let number = parts[..part.unwrap_or(0)]
+                        .iter()
+                        .filter(|(_, name)| name.is_none())
+                        .count();
+                    format!("-e expression #{}, char {}", number + 1, at - start)
+                }
+            };
+            return Err(format!("{place}: {err}"));
+        }
+    };
+    if files.is_empty() && config.in_place.is_some() {
+        eprintln!("sed: no input files");
+        return Ok(ExitCode::from(4));
+    }
     config.is_quiet |= script.is_quiet;
     let mut outputs = Vec::new();
     for name in &script.files {
@@ -871,16 +964,14 @@ fn run() -> Result<ExitCode, String> {
             b"/dev/stdout" if config.in_place.is_none() => None,
             b"/dev/stdout" => Some(Output::new(io::stdout())),
             b"/dev/stderr" => Some(Output::new(io::stderr())),
-            _ => {
-                let file = File::create(path(name)).map_err(|err| {
-                    format!(
-                        "couldn't open file {}: {}",
-                        String::from_utf8_lossy(name),
-                        describe(&err)
-                    )
-                })?;
-                Some(Output::new(file))
-            }
+            _ => match File::create(path(name)) {
+                Ok(file) => Some(Output::new(file)),
+                Err(err) => {
+                    let name = String::from_utf8_lossy(name);
+                    eprintln!("sed: couldn't open file {name}: {}", describe(&err));
+                    return Ok(ExitCode::from(4));
+                }
+            },
         });
     }
     if files.is_empty() {
@@ -896,6 +987,7 @@ fn run() -> Result<ExitCode, String> {
             end: config.end,
             status: 0,
             is_unbuffered: config.is_unbuffered,
+            follows_links: config.follows_links,
         },
         output: Output::new(io::stdout()),
         files: outputs,
@@ -918,7 +1010,12 @@ fn run() -> Result<ExitCode, String> {
             sed.number = 0;
             sed.ranges.fill(Range::Before);
             status = match &in_place {
-                Some(suffix) if sed.input.name != b"-" => sed.run_in_place(suffix)?,
+                Some(_) if sed.input.name == b"-" => {
+                    eprintln!("sed: can't read -: No such file or directory");
+                    sed.input.status = sed.input.status.max(2);
+                    None
+                }
+                Some(suffix) => sed.run_in_place(suffix)?,
                 _ => sed.run_lines()?,
             };
         }
@@ -942,6 +1039,7 @@ fn run() -> Result<ExitCode, String> {
 
 fn main() -> ExitCode {
     end_with_reader();
+    regex::use_locale();
     run().unwrap_or_else(|err| {
         eprintln!("sed: {err}");
         ExitCode::FAILURE

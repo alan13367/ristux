@@ -430,12 +430,21 @@ The rest of the interface that user programs rely on:
 - Devices currently include `/dev/null`, `/dev/zero`, `/dev/random`,
   `/dev/urandom`, `/dev/tty`, `/dev/console`, `/dev/keyboard`, `/dev/ptmx`,
   `/dev/pts/N`, `/dev/fb0`, `/dev/serial`, `/dev/fd`, and `/dev/vda`.
-- Procfs currently exposes `/proc/version`, `/proc/mounts`, `/proc/meminfo`,
-  `/proc/uptime`, `/proc/stat`, `/proc/cmdline`, `/proc/netinfo`,
-  `/proc/loadavg`, `/proc/self/status`, and `/proc/<pid>/status`, whose line `memory`
-  says how much memory only this program uses. `/proc/<pid>/mounts`
-  has the same contents as `/proc/mounts`, and `/proc/<pid>/mountinfo` the longer format.
-  `/proc/<pid>/fd` lists the open files. A program can open and examine only its own
+- `/proc` has the names and formats of Linux, so that programs which read it work:
+  - about the system `cmdline`, `cpuinfo`, `filesystems`, `loadavg`, `meminfo`, `mounts`,
+    `partitions`, `stat`, `swaps`, `uptime`, and `version`; about the network `net/arp`,
+    `net/dev`, `net/route`, `net/tcp`, and `net/udp`; and some of `sys/fs`, `sys/kernel`,
+    `sys/net`, and `sys/vm`, which can only be read;
+  - about each process `cgroup`, `cmdline`, `comm`, `environ`, `limits`, `maps`, `mountinfo`,
+    `mounts`, `oom_score_adj`, `stat`, `statm`, and `status`, and the links `cwd`, `exe`, and
+    `root`. `environ`, `maps`, and the links are only for the user of the process and root.
+    There is no `task`, so threads do not show up one by one.
+  - Fields that Ristux knows nothing about, such as page faults, are 0.
+  - Its own are `/proc/netinfo`, for `ip`, and `/proc/net/sockets`.
+- `uname` answers `Linux`, a version such as `6.12.0-ristux`, and `Ristux` in the text after
+  it, because scripts and build tools choose by the first name what they do, and the calls
+  here are those of Linux. `/etc/os-release` has `ID=ristux`.
+- `/proc/<pid>/fd` lists the open files. A program can open and examine only its own
   there, also as `/dev/fd/N`, `/dev/stdin`, `/dev/stdout`, and `/dev/stderr`. That gives
   the same open file again, with the same position, as on BSD. The links show the path of
   the file, with ` (deleted)` if it has no name any more, or what it is, such as a pipe. `/proc/net/pnp` says who

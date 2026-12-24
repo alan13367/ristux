@@ -33,7 +33,7 @@ Show data as hexadecimal digits, or with -r make data of them.
 ";
 
 const KNOWN: Known = Known {
-    short: "abc:deEg:hil:n:o:prs:uvC",
+    short: "abc:deEg:hil:n:o:prR:s:uvC",
     long: &[
         ("help", 'h'),
         ("version", 'v'),
@@ -105,9 +105,19 @@ fn run() -> Result<(), (u8, String)> {
         b"-revert" => b"-r".to_vec(),
         b"-bits" => b"-b".to_vec(),
         b"-cols" => b"-c".to_vec(),
-        b"-len" => b"-l".to_vec(),
-        b"-seek" => b"-s".to_vec(),
+        b"-groupsize" => b"-g".to_vec(),
+        b"-len" | b"-length" => b"-l".to_vec(),
+        b"-seek" | b"-skip" => b"-s".to_vec(),
+        b"-offset" => b"-o".to_vec(),
         b"-include" => b"-i".to_vec(),
+        b"-name" => b"-n".to_vec(),
+        b"-uppercase" => b"-u".to_vec(),
+        b"-capitalize" => b"-C".to_vec(),
+        b"-decimal" => b"-d".to_vec(),
+        b"-little-endian" => b"-e".to_vec(),
+        b"-autoskip" => b"-a".to_vec(),
+        b"-version" => b"-v".to_vec(),
+        b"-help" => b"-h".to_vec(),
         _ => arg,
     });
     let found = KNOWN.parse(args).map_err(wrong)?;
@@ -138,6 +148,8 @@ fn run() -> Result<(), (u8, String)> {
                 options.from_end = options.start < 0;
             }
             'u' => options.is_upper = true,
+            // There are no colors.
+            'R' => {}
             'h' => {
                 print!("{HELP}");
                 return Ok(());

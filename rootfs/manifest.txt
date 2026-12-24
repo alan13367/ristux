@@ -13,7 +13,6 @@ file /bin/tcg testdata/cargo-git-smoke.sh
 file /bin/tcgs testdata/cargo-ssh-git-smoke.sh
 file /bin/edit ../build/userland/edit.elf
 file /bin/vi ../build/userland/edit.elf
-file /bin/free ../build/userland/free.elf
 file /bin/login ../build/userland/login.elf
 file /bin/fdisk ../build/userland/fdisk.elf
 file /bin/loopback_check ../build/userland/loopback_check.elf
@@ -25,7 +24,6 @@ file /bin/ping ../build/userland/ping.elf
 file /bin/ip ../build/userland/ip.elf
 file /bin/pkg ../build/userland/pkg.elf
 file /bin/pkgconf ../build/userland/pkgconf.elf
-file /bin/ps ../build/userland/ps.elf
 file /bin/pty_shell_check ../build/userland/pty_shell_check.elf
 file /bin/ristux-ld ../build/userland/ristux_ld.elf
 file /usr/lib/rustlib/x86_64-unknown-ristux/bin/ristux-ld ../build/userland/ristux_ld.elf
@@ -59,7 +57,6 @@ file /bin/groupadd ../build/userland/users.elf
 file /bin/groupdel ../build/userland/users.elf
 file /bin/ssh_banner ../build/userland/ssh_banner.elf
 file /bin/udp ../build/userland/udp.elf
-file /bin/uptime ../build/userland/uptime.elf
 
 # Written for Ristux, with the standard library, in `programs/`.
 file /bin/sh ../build/programs/out/sh
@@ -83,11 +80,16 @@ link /bin/bzcat gzip
 link /bin/xz gzip
 link /bin/unxz gzip
 link /bin/xzcat gzip
+file /bin/free ../build/programs/out/free
 file /bin/hexdump ../build/programs/out/hexdump
 link /bin/hd hexdump
 file /bin/less ../build/programs/out/less
 link /bin/more less
 file /bin/patch ../build/programs/out/patch
+file /bin/pgrep ../build/programs/out/pgrep
+link /bin/pkill pgrep
+link /bin/pidof pgrep
+file /bin/ps ../build/programs/out/ps
 file /bin/rev ../build/programs/out/rev
 file /bin/sed ../build/programs/out/sed
 file /bin/tar ../build/programs/out/tar
@@ -95,6 +97,7 @@ file /bin/time ../build/programs/out/time
 file /bin/tput ../build/programs/out/tput
 link /bin/clear tput
 link /bin/reset tput
+file /bin/uptime ../build/programs/out/uptime
 file /bin/which ../build/programs/out/which
 file /bin/xxd ../build/programs/out/xxd
 file /bin/command_check ../build/programs/out/command_check
@@ -242,6 +245,7 @@ file /usr/share/testdata/cargo-git-dependency.tar.gz ../build/testdata/cargo-git
 file /usr/share/testdata/cargo-git-consumer/Cargo.toml testdata/cargo-git-consumer/Cargo.toml
 file /usr/share/testdata/cargo-git-consumer/src/main.rs testdata/cargo-git-consumer/src/main.rs
 file /usr/share/testdata/commands/agents.txt testdata/commands/agents.txt
+file /usr/share/testdata/commands/details.txt testdata/commands/details.txt
 file /usr/share/testdata/commands/editing.txt testdata/commands/editing.txt
 file /usr/share/testdata/commands/files.txt testdata/commands/files.txt
 file /usr/share/testdata/commands/search.txt testdata/commands/search.txt
@@ -321,6 +325,7 @@ package gzip 0.1.0 /bin/gzip
 package hexdump 0.1.0 /bin/hexdump
 package less 0.1.0 /bin/less
 package patch 0.1.0 /bin/patch
+package pgrep 0.1.0 /bin/pgrep
 package rev 0.1.0 /bin/rev
 package sed 0.1.0 /bin/sed
 package tar 0.1.0 /bin/tar

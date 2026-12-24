@@ -114,6 +114,11 @@ impl Pending {
         }
     }
 
+    /// As bits, of which the first is for signal 1.
+    pub(super) fn set(&self) -> u64 {
+        self.signals >> 1
+    }
+
     pub(super) fn contains(&self, signal: Signal) -> bool {
         self.signals & bit(signal) != 0
     }
@@ -139,6 +144,19 @@ impl Actions {
 
     fn get(&self, signal: Signal) -> Action {
         self.0[signal.number() as usize]
+    }
+
+    /// The signals that are ignored, and those with a function, as bits of which the first
+    /// is for signal 1.
+    pub(super) fn sets(&self) -> (u64, u64) {
+        let set = |matches: fn(usize) -> bool| {
+            let actions = self.0.iter().enumerate().skip(1);
+            actions
+                .filter(|(_, action)| matches(action.handler))
+                .fold(0, |set, (number, _)| set | 1 << (number - 1))
+        };
+        let caught = set(|handler| handler != IGNORE_HANDLER && handler != DEFAULT_HANDLER);
+        (set(|handler| handler == IGNORE_HANDLER), caught)
     }
 
     /// The functions of the old program are gone.

@@ -68,7 +68,7 @@ const KNOWN: Known = Known {
         ("normal", 'n'),
         ("backup-if-mismatch", '\u{2}'),
         ("no-backup-if-mismatch", '\u{3}'),
-        ("binary", '\u{4}'),
+        ("binary", '\u{7f}'),
         ("verbose", '\u{4}'),
         ("posix", '\u{4}'),
         ("set-time", 'T'),
@@ -90,6 +90,8 @@ struct Program {
     keeps_if_different: bool,
     suffix: Vec<u8>,
     fuzz: usize,
+    /// Whether returns before line ends stay in the patch.
+    is_binary: bool,
     ignores_blanks: bool,
     removes_empty: bool,
     only_tries: bool,
@@ -136,6 +138,7 @@ fn run() -> Result<bool, String> {
     let found = KNOWN.parse(args::all()).map_err(hint)?;
     let mut program = Program {
         fuzz: 2,
+        is_binary: false,
         suffix: b".orig".to_vec(),
         is_fine: true,
         keeps_if_different: true,
@@ -152,6 +155,7 @@ fn run() -> Result<bool, String> {
         };
         match letter {
             'p' => program.strip = Some(number("strip count")?),
+            '\u{7f}' => program.is_binary = true,
             'F' => program.fuzz = number("fuzz factor")?,
             'R' => program.is_reversed = true,
             'N' => program.is_forward = true,
@@ -201,7 +205,7 @@ fn run() -> Result<bool, String> {
             )
         })?;
     }
-    let text = match input {
+    let mut text = match input {
         Some(name) if name != b"-" => fs::read(path(&name)).map_err(|err| {
             format!(
                 "**** Can't open patch file {} : {}",
@@ -218,6 +222,21 @@ fn run() -> Result<bool, String> {
             text
         }
     };
+    // Mail and some editors add returns to all lines, also to those of the patch itself.
+    let has_returns = text
+        .split(|byte| *byte == b'\n')
+        .any(|line| line.starts_with(b"--- ") && line.ends_with(b"\r"));
+    if has_returns && !program.is_binary {
+        if !program.is_quiet {
+            println!("(Stripping trailing CRs from patch; use --binary to disable.)");
+        }
+        let lines = text.split_inclusive(|byte| *byte == b'\n');
+        let lines = lines.flat_map(|line| match line.strip_suffix(b"\r\n") {
+            Some(line) => [line, b"\n"],
+            None => [line, b""],
+        });
+        text = lines.collect::<Vec<_>>().concat();
+    }
     let mut reader = Reader::new(&text);
     let mut has_any = false;
     loop {
@@ -499,7 +518,8 @@ impl Program {
                 patch.new_mode = None;
             }
         }
-        let creates_again = is_new(&patch) && !lines.is_empty();
+        let was_missing = patch.is_created || patch.old.as_ref().is_none_or(|name| name.is_missing);
+        let creates_again = was_missing && is_new(&patch) && !lines.is_empty();
         let verb = if self.only_tries {
             "checking"
         } else {
@@ -523,10 +543,13 @@ impl Program {
         if let Some(first) = patch.hunks.first() {
             let mut turned = first.clone();
             turned.turn();
-            let fits = |hunk: &Hunk, fuzz: usize| {
-                (0..=fuzz).any(|fuzz| self.find(hunk, &lines, 0, 0, fuzz).is_some())
+            // How much has to differ until the change fits.
+            let fits = |hunk: &Hunk| {
+                (0..=self.fuzz)
+                    .find(|fuzz| self.find(hunk, &lines, 0, 0, *fuzz).is_some())
+                    .unwrap_or(usize::MAX)
             };
-            if creates_again || !fits(first, self.fuzz) && fits(&turned, 0) {
+            if creates_again || fits(&turned) < fits(first) {
                 let text = match (creates_again, self.is_reversed) {
                     (true, _) => format!(
                         "The next patch would create the file {name},\nwhich already exists!"

@@ -1003,7 +1003,7 @@ fn system(checks: &mut Checks, disk: &str) {
     let count = sys::readlink(b"/proc/self\0".as_ptr(), &mut target).max(0) as usize;
     checks.that("/proc/self", &target[..count] == me.as_bytes());
     let status = read_all("/proc/self/status");
-    let has_pid = String::from_utf8_lossy(&status).contains(&format!("pid: {me}\n"));
+    let has_pid = String::from_utf8_lossy(&status).contains(&format!("\nPid:\t{me}\n"));
     checks.that("/proc/self/status", has_pid);
     checks.that("listed", list("/proc").iter().any(|(name, _)| *name == me));
     checks.is("no such process", try_open("/proc/999999", RDONLY), ENOENT);

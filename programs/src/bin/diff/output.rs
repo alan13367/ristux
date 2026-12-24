@@ -12,9 +12,18 @@ pub enum Style {
     Unified(usize),
     Context(usize),
     SideBySide,
+    /// Commands for `ed`, from the last change to the first.
+    Ed,
+    Rcs,
+    /// What the user described with formats.
+    Own,
 }
 
 pub struct Format {
+    /// How to write old, new, and unchanged lines.
+    pub lines: [Vec<u8>; 3],
+    /// The same for groups of lines, and for those that were changed.
+    pub groups: [Option<Vec<u8>>; 4],
     pub style: Style,
     pub width: usize,
     pub tab_size: usize,
@@ -55,6 +64,28 @@ impl<W: Write> Printer<'_, W> {
                 .filter(|(_, is_ignored)| !is_ignored)
                 .try_for_each(|(change, _)| self.normal(change)),
             Style::SideBySide => self.side_by_side(changes),
+            Style::Ed => {
+                let wanted = changes.iter().rev().filter(|(_, is_ignored)| !is_ignored);
+                wanted
+                    .into_iter()
+                    .try_for_each(|(change, _)| self.ed(change))
+            }
+            Style::Rcs => {
+                for (change, _) in changes.iter().filter(|(_, is_ignored)| !is_ignored) {
+                    if change.removed > 0 {
+                        writeln!(self.out, "d{} {}", change.old + 1, change.removed)?;
+                    }
+                    if change.added > 0 {
+                        let after = change.old + change.removed;
+                        writeln!(self.out, "a{after} {}", change.added)?;
+                        for line in &self.new.lines[change.new..change.new + change.added] {
+                            self.out.write_all(line)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Style::Own => self.own(changes),
             Style::Unified(context) | Style::Context(context) => {
                 let is_unified = matches!(self.format.style, Style::Unified(_));
                 let (old, new) = match is_unified {
@@ -129,6 +160,196 @@ impl<W: Write> Printer<'_, W> {
             true => b"\n".as_slice(),
             false => b"\n\\ No newline at end of file\n",
         })
+    }
+
+    fn ed(&mut self, change: &Change) -> io::Result<()> {
+        let last = change.old + change.removed;
+        let range = match change.removed {
+            0 | 1 => last.to_string(),
+            _ => format!("{},{last}", change.old + 1),
+        };
+        let letter = match (change.removed, change.added) {
+            (0, _) => 'a',
+            (_, 0) => 'd',
+            _ => 'c',
+        };
+        writeln!(self.out, "{range}{letter}")?;
+        let mut is_open = change.added > 0;
+        for line in &self.new.lines[change.new..change.new + change.added] {
+            if !is_open {
+                writeln!(self.out, "a")?;
+                is_open = true;
+            }
+            let text = line.strip_suffix(b"\n").unwrap_or(line);
+            // A dot alone would end the text.
+            if text == b"." {
+                self.out.write_all(b"..\n.\ns/.//\n")?;
+                is_open = false;
+                continue;
+            }
+            self.out.write_all(text)?;
+            self.out.write_all(b"\n")?;
+        }
+        if is_open {
+            writeln!(self.out, ".")?;
+        }
+        Ok(())
+    }
+
+    fn own(&mut self, changes: &[(Change, bool)]) -> io::Result<()> {
+        let (mut old, mut new) = (0, 0);
+        for (change, _) in changes {
+            let common = change.old - old;
+            self.group(2, (old, common), (new, common))?;
+            let kind = match (change.removed, change.added) {
+                (_, 0) => 0,
+                (0, _) => 1,
+                _ => 3,
+            };
+            self.group(
+                kind,
+                (change.old, change.removed),
+                (change.new, change.added),
+            )?;
+            (old, new) = (change.old + change.removed, change.new + change.added);
+        }
+        let (old_len, new_len) = (self.old.lines.len() - old, self.new.lines.len() - new);
+        self.group(2, (old, old_len), (new, new_len))
+    }
+
+    /// Writes one group, whose lines are given by their start and their number.
+    fn group(&mut self, kind: usize, old: (usize, usize), new: (usize, usize)) -> io::Result<()> {
+        if old.1 == 0 && new.1 == 0 {
+            return Ok(());
+        }
+        let format = self.format;
+        let usual = |kind| -> &[u8] {
+            match (&format.groups[kind], kind) {
+                (Some(group), _) => group,
+                (None, 0) => b"%<",
+                (None, 1) => b"%>",
+                (None, _) => b"%=",
+            }
+        };
+        let group = match (kind, &format.groups[3]) {
+            (3, None) => [usual(0), usual(1)].concat(),
+            _ => usual(kind).to_vec(),
+        };
+        let mut rest = group.as_slice();
+        while let Some((byte, after)) = rest.split_first() {
+            rest = after;
+            if *byte != b'%' {
+                self.out.write_all(&[*byte])?;
+                continue;
+            }
+            let (kind, start, len) = match rest.first() {
+                Some(b'<') => (0, old.0, old.1),
+                Some(b'>') => (1, new.0, new.1),
+                Some(b'=') => (2, old.0, old.1),
+                _ => {
+                    let number = |letter: u8| {
+                        let (start, len) = match letter.is_ascii_uppercase() {
+                            true => new,
+                            false => old,
+                        };
+                        Some(match letter.to_ascii_lowercase() {
+                            b'e' => start,
+                            b'f' => start + 1,
+                            b'l' => start + len,
+                            b'm' => start + len + 1,
+                            b'n' => len,
+                            _ => return None,
+                        })
+                    };
+                    rest = self.directive(rest, number)?;
+                    continue;
+                }
+            };
+            rest = &rest[1..];
+            let lines = match kind {
+                1 => &self.new.lines,
+                _ => &self.old.lines,
+            };
+            for (index, line) in lines[start..start + len].iter().enumerate() {
+                let text = line.strip_suffix(b"\n").unwrap_or(line);
+                let mut rest = format.lines[kind].as_slice();
+                while let Some((byte, after)) = rest.split_first() {
+                    rest = after;
+                    match (byte, rest.first()) {
+                        (b'%', Some(b'l')) => self.out.write_all(text)?,
+                        (b'%', Some(b'L')) => self.out.write_all(line)?,
+                        (b'%', _) => {
+                            let number = |letter| (letter == b'n').then_some(start + index + 1);
+                            rest = self.directive(rest, number)?;
+                            continue;
+                        }
+                        _ => {
+                            self.out.write_all(&[*byte])?;
+                            continue;
+                        }
+                    }
+                    rest = &rest[1..];
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes what `%%`, `%c'x'`, or a number such as `%5dn` stands for. Gives the rest.
+    fn directive<'f>(
+        &mut self,
+        text: &'f [u8],
+        number: impl Fn(u8) -> Option<usize>,
+    ) -> io::Result<&'f [u8]> {
+        match text {
+            [b'%', rest @ ..] => {
+                self.out.write_all(b"%")?;
+                return Ok(rest);
+            }
+            [b'c', b'\'', b'\\', rest @ ..] => {
+                let end = rest.iter().position(|byte| *byte == b'\'').unwrap_or(0);
+                let digits = String::from_utf8_lossy(&rest[..end]);
+                let byte = u8::from_str_radix(&digits, 8).unwrap_or(b'\\');
+                self.out.write_all(&[byte])?;
+                return Ok(rest.get(end + 1..).unwrap_or_default());
+            }
+            [b'c', b'\'', byte, b'\'', rest @ ..] => {
+                self.out.write_all(&[*byte])?;
+                return Ok(rest);
+            }
+            _ => {}
+        }
+        let is_left = text.starts_with(b"-");
+        let has_zeros = text.starts_with(b"0");
+        let digits = text
+            .iter()
+            .position(|byte| !b"-'0123456789".contains(byte))
+            .unwrap_or(text.len());
+        let width: usize = String::from_utf8_lossy(&text[usize::from(is_left)..digits])
+            .parse()
+            .unwrap_or(0);
+        let found = match &text[digits..] {
+            [base @ (b'd' | b'o' | b'x' | b'X'), letter, rest @ ..] => {
+                number(*letter).map(|number| (*base, number, rest))
+            }
+            _ => None,
+        };
+        let Some((base, number, rest)) = found else {
+            self.out.write_all(b"%")?;
+            return Ok(text);
+        };
+        let number = match base {
+            b'o' => format!("{number:o}"),
+            b'x' => format!("{number:x}"),
+            b'X' => format!("{number:X}"),
+            _ => number.to_string(),
+        };
+        match (is_left, has_zeros) {
+            (true, _) => write!(self.out, "{number:<width$}")?,
+            (_, true) => write!(self.out, "{number:0>width$}")?,
+            _ => write!(self.out, "{number:>width$}")?,
+        }
+        Ok(rest)
     }
 
     fn normal(&mut self, change: &Change) -> io::Result<()> {

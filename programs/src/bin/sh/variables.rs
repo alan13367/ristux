@@ -76,11 +76,11 @@ impl Variable {
             (matches!(self.value, Value::List(_)), 'a'),
             (matches!(self.value, Value::Map(_)), 'A'),
             (self.is_integer, 'i'),
-            (self.is_lower, 'l'),
             (self.is_reference, 'n'),
             (self.is_readonly, 'r'),
-            (self.is_upper, 'u'),
             (self.is_exported, 'x'),
+            (self.is_lower, 'l'),
+            (self.is_upper, 'u'),
         ];
         flags
             .into_iter()

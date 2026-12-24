@@ -300,6 +300,27 @@ impl MemoryLimits {
     };
 }
 
+/// Sizes in pages.
+#[derive(Clone, Copy, Default)]
+pub struct Sizes {
+    pub all: usize,
+    pub resident: usize,
+    pub code: usize,
+    pub data: usize,
+    pub stack: usize,
+}
+
+/// A region, for `/proc`. Closing the file takes the lock of the file system.
+pub struct Mapping {
+    pub range: Range<usize>,
+    pub protection: UserProtection,
+    pub offset: usize,
+    pub is_shared: bool,
+    pub file: Option<Arc<MappedFile>>,
+    pub is_heap: bool,
+    pub is_stack: bool,
+}
+
 pub struct AddressSpace {
     p4_frame: Frame,
     p4: *mut PageTable,
@@ -358,6 +379,50 @@ impl AddressSpace {
 
     pub fn resident_pages(&self) -> usize {
         self.resident
+    }
+
+    /// What `/proc` says about the memory.
+    pub fn sizes(&self) -> Sizes {
+        let mut sizes = Sizes {
+            resident: self.resident,
+            ..Sizes::default()
+        };
+        for region in &self.regions {
+            let pages = (region.end - region.start) / FRAME_SIZE;
+            sizes.all += pages;
+            if region.end > self.stack_start {
+                sizes.stack += pages;
+            } else if region.protection.allows(UserAccess::Execute) {
+                sizes.code += pages;
+            } else if region.protection.allows_write() {
+                sizes.data += pages;
+            }
+        }
+        sizes
+    }
+
+    pub fn mappings(&self) -> Vec<Mapping> {
+        let mapping = |region: &Region| {
+            let (file, offset, is_shared) = match &region.backing {
+                Backing::Private => (None, 0, false),
+                Backing::Shared(_, offset) => (None, *offset, true),
+                Backing::File {
+                    file,
+                    offset,
+                    is_shared,
+                } => (Some(Arc::clone(file)), *offset, *is_shared),
+            };
+            Mapping {
+                range: region.start..region.end,
+                protection: region.protection,
+                offset,
+                is_shared,
+                file,
+                is_heap: region.start == self.heap_start,
+                is_stack: region.end > self.stack_start,
+            }
+        };
+        self.regions.iter().map(mapping).collect()
     }
 
     /// Removes all regions, for the end of the program.

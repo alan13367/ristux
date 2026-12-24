@@ -20,6 +20,8 @@ pub enum Value {
     Empty,
     Number(f64),
     Text(Rc<[u8]>),
+    /// A text that something was added to, and maybe will be again.
+    Grown(Rc<Vec<u8>>),
     /// From outside. It counts as a number if it looks like one.
     Input(Rc<[u8]>),
     /// Only as an element of another array.
@@ -29,6 +31,12 @@ pub enum Value {
 /// The number at the start of a text.
 pub fn number_in(text: &[u8]) -> f64 {
     let start = text.iter().position(|byte| !byte.is_ascii_whitespace());
+    match &text[start.unwrap_or(text.len())..] {
+        b"+inf" => return f64::INFINITY,
+        b"-inf" => return f64::NEG_INFINITY,
+        b"+nan" | b"-nan" => return f64::NAN,
+        _ => {}
+    }
     lex::number(&text[start.unwrap_or(text.len())..], false).0
 }
 
@@ -69,9 +77,6 @@ pub fn number_text(value: f64, format: &[u8]) -> Vec<u8> {
     }
     if value == value.trunc() {
         if value.abs() < 1e18 {
-            if value == 0.0 && value.is_sign_negative() {
-                return b"-0".to_vec();
-            }
             return (value as i64).to_string().into_bytes();
         }
         return format!("{value:.0}").into_bytes();
@@ -96,6 +101,7 @@ impl Value {
             Self::Empty => 0.0,
             Self::Number(value) => *value,
             Self::Text(text) | Self::Input(text) => number_in(text),
+            Self::Grown(text) => number_in(text),
             Self::Array(_) => 0.0,
         }
     }
@@ -106,6 +112,7 @@ impl Value {
             Self::Empty => Rc::from([]),
             Self::Number(value) => number_text(*value, format).into(),
             Self::Text(text) | Self::Input(text) => Rc::clone(text),
+            Self::Grown(text) => text.as_slice().into(),
             Self::Array(_) => Rc::from([]),
         }
     }
@@ -115,6 +122,7 @@ impl Value {
             Self::Empty => Cow::Borrowed(&[]),
             Self::Number(value) => Cow::Owned(number_text(*value, format)),
             Self::Text(text) | Self::Input(text) => Cow::Borrowed(text),
+            Self::Grown(text) => Cow::Borrowed(text),
             Self::Array(_) => Cow::Borrowed(&[]),
         }
     }
@@ -124,6 +132,7 @@ impl Value {
             Self::Empty => false,
             Self::Number(value) => *value != 0.0,
             Self::Text(text) => !text.is_empty(),
+            Self::Grown(text) => !text.is_empty(),
             Self::Array(_) => true,
             Self::Input(text) => whole_number(text).map_or(!text.is_empty(), |value| value != 0.0),
         }
@@ -134,7 +143,7 @@ impl Value {
         match self {
             Self::Empty => Some(0.0),
             Self::Number(value) => Some(*value),
-            Self::Text(_) | Self::Array(_) => None,
+            Self::Text(_) | Self::Grown(_) | Self::Array(_) => None,
             Self::Input(text) => whole_number(text),
         }
     }
@@ -280,7 +289,11 @@ pub fn printf(
             position = Some(number_in(&format[at..at + digits]) as usize);
             at += digits + 1;
         }
-        while format.get(at).is_some_and(|flag| spec.set_flag(*flag)) {
+        // Digits have no groups in the usual locale.
+        while format
+            .get(at)
+            .is_some_and(|flag| *flag == b'\'' || spec.set_flag(*flag))
+        {
             at += 1;
         }
         let mut size = |at: &mut usize| -> Result<Option<i64>, String> {
@@ -342,6 +355,9 @@ pub fn printf(
                     let whole = number.trunc() as i128;
                     match letter {
                         b'd' | b'i' => spec.integer(b'd', whole),
+                        _ if whole < 0 && whole >= i64::MIN.into() => {
+                            spec.integer(*letter, i128::from(whole as i64 as u64))
+                        }
                         _ if whole < 0 => spec.integer(b'd', whole),
                         _ => spec.integer(*letter, whole),
                     }

@@ -550,6 +550,18 @@ impl Shell {
             libc::close(other);
             libc::fcntl(own, libc::F_SETFD, 0);
         }
+        // Scripts see these names, which count down from 63 elsewhere.
+        // SAFETY: Only a number without a file is taken.
+        let own = unsafe {
+            let is_free = |file: &i32| libc::fcntl(*file, libc::F_GETFD) < 0;
+            match (10..64).rev().find(is_free) {
+                Some(better) if libc::dup2(own, better) >= 0 => {
+                    libc::close(own);
+                    better
+                }
+                _ => own,
+            }
+        };
         self.substitutions.push(own);
         Ok(format!("/dev/fd/{own}").into_bytes())
     }

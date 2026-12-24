@@ -102,6 +102,11 @@ impl Socket {
         })
     }
 
+    /// Its number among those of the same protocol.
+    pub fn id(&self) -> usize {
+        self.id
+    }
+
     pub fn kind(&self) -> SocketType {
         self.kind
     }

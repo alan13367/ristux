@@ -30,6 +30,7 @@ pub const SIGNALS: &[(i32, &str, &str)] = &[
     (libc::SIGPIPE, "PIPE", "Broken pipe"),
     (libc::SIGALRM, "ALRM", "Alarm clock"),
     (libc::SIGTERM, "TERM", "Terminated"),
+    (16, "STKFLT", "Stack fault"),
     (libc::SIGCHLD, "CHLD", "Child exited"),
     (libc::SIGCONT, "CONT", "Continued"),
     (libc::SIGSTOP, "STOP", "Stopped (signal)"),
@@ -43,6 +44,7 @@ pub const SIGNALS: &[(i32, &str, &str)] = &[
     (libc::SIGPROF, "PROF", "Profiling timer expired"),
     (libc::SIGWINCH, "WINCH", "Window changed"),
     (libc::SIGIO, "IO", "I/O possible"),
+    (30, "PWR", "Power failure"),
     (libc::SIGSYS, "SYS", "Bad system call"),
 ];
 
@@ -97,6 +99,9 @@ extern "C" fn arrive(signal: i32) {
 
 extern "C" fn ignore_child(_: i32) {}
 
+/// Signals that end the shell, but only after the command for `EXIT`.
+const ENDING_SIGNALS: [i32; 3] = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM];
+
 /// Sets what a signal does. Calls of the system are interrupted by it if the flag is set.
 fn set_action(signal: i32, action: libc::sighandler_t, interrupts: bool) {
     // SAFETY: The structure is filled in, and the function has the right type for one.
@@ -125,7 +130,7 @@ pub struct Traps {
     /// Those of the shell that this one came from, which `trap` still shows.
     pub inherited: BTreeMap<i32, Rc<[u8]>>,
     /// Signals that were ignored when the shell started, and stay so.
-    ignored: Vec<i32>,
+    pub ignored: Vec<i32>,
     /// The signals and events whose commands run now.
     running: Vec<i32>,
     /// Whether `DEBUG` has already seen the next simple command.
@@ -228,6 +233,17 @@ impl Job {
     }
 
     /// How `jobs` describes the state.
+    /// Says how the last process ended, with its number and the command.
+    pub fn end_line(&self) -> String {
+        let id = self.processes.last().map_or(0, |process| process.id);
+        format!("{id:5} {:<23} {}", self.state_text(), self.text)
+    }
+
+    /// The signal that ended the last process, if one did.
+    pub fn killed_by(&self) -> Option<i32> {
+        Some(self.last_status() & 0x7f).filter(|signal| self.is_ended() && *signal != 0)
+    }
+
     fn state_text(&self) -> String {
         if let Some(signal) = self.stopped_by() {
             return match signal {
@@ -419,7 +435,7 @@ impl Jobs {
 
     /// The status of a process that ended and was forgotten.
     pub fn take_ended(&mut self, id: i32) -> Option<i32> {
-        self.ended.remove(&id).map(exit_code)
+        self.ended.get(&id).copied().map(exit_code)
     }
 
     /// Lets a group of processes use the terminal.
@@ -439,6 +455,12 @@ impl Shell {
                 && !matches!(*signal, libc::SIGPIPE | libc::SIGKILL | libc::SIGSTOP)
             {
                 self.traps.ignored.push(*signal);
+            }
+        }
+        // The standard library handles these to notice when the stack is full.
+        for signal in [libc::SIGSEGV, libc::SIGBUS] {
+            if !is_ignored(signal) {
+                set_action(signal, libc::SIG_DFL, false);
             }
         }
         // `wait` needs one, to be able to wait for a signal or a process.
@@ -573,6 +595,7 @@ impl Shell {
                 set_action(signal, libc::SIG_IGN, false);
             }
         }
+        self.watch_ending_signals(false);
         let commands = std::mem::take(&mut self.traps.commands);
         for (signal, command) in &commands {
             if *signal > 0 && *signal < SIGNAL_COUNT as i32 && !command.is_empty() {
@@ -628,6 +651,49 @@ impl Shell {
         unsafe { libc::_exit(status & 0xff) }
     }
 
+    /// Lets signals that end the shell wait for the command of `EXIT`, or not.
+    fn watch_ending_signals(&mut self, are_watched: bool) {
+        for signal in ENDING_SIGNALS {
+            if self.is_interactive
+                || self.traps.commands.contains_key(&signal)
+                || self.traps.ignored.contains(&signal)
+                || is_ignored(signal)
+            {
+                continue;
+            }
+            match are_watched {
+                true => set_action(signal, arrive as *const () as libc::sighandler_t, true),
+                false => set_action(signal, libc::SIG_DFL, false),
+            }
+        }
+    }
+
+    /// Ends the shell if a signal arrived that does so, after the command for `EXIT`.
+    fn end_if_killed(&mut self) {
+        if self.is_interactive || !self.traps.commands.contains_key(&EXIT) {
+            return;
+        }
+        for signal in ENDING_SIGNALS {
+            if self.traps.commands.contains_key(&signal)
+                || !ARRIVED[signal as usize].load(Ordering::Relaxed)
+            {
+                continue;
+            }
+            if let Some(command) = self.traps.commands.remove(&EXIT) {
+                self.status = 128 + signal;
+                ARRIVED[signal as usize].store(false, Ordering::Relaxed);
+                self.traps.running.push(EXIT);
+                let _ = self.run_text(&command, "exit trap");
+            }
+            set_action(signal, libc::SIG_DFL, false);
+            // SAFETY: These calls have no conditions.
+            unsafe {
+                libc::raise(signal);
+                libc::_exit(128 + signal);
+            }
+        }
+    }
+
     /// Sets what happens at a signal or an event. Nothing means the usual.
     pub fn set_trap(&mut self, event: i32, command: Option<Rc<[u8]>>) {
         self.traps.inherited.clear();
@@ -659,6 +725,11 @@ impl Shell {
             Some(command) => self.traps.commands.insert(event, command),
             None => self.traps.commands.remove(&event),
         };
+        if event == EXIT || is_signal {
+            let command = self.traps.commands.get(&EXIT);
+            let are_watched = command.is_some_and(|command| !command.is_empty());
+            self.watch_ending_signals(are_watched);
+        }
     }
 
     /// Runs the commands of `trap` for signals that arrived.
@@ -668,6 +739,7 @@ impl Shell {
         {
             return Ok(());
         }
+        self.end_if_killed();
         ANY_ARRIVED.store(false, Ordering::Relaxed);
         for (signal, arrived) in ARRIVED.iter().enumerate() {
             if !arrived.swap(false, Ordering::Relaxed) {
@@ -675,7 +747,7 @@ impl Shell {
             }
             match self.traps.commands.get(&(signal as i32)).cloned() {
                 Some(command) => self.run_trap(signal as i32, &command)?,
-                None if signal as i32 == libc::SIGINT => {
+                None if signal as i32 == libc::SIGINT && self.is_interactive => {
                     write_to(2, b"\n");
                     return Err(Flow::Discard(130));
                 }
@@ -718,7 +790,7 @@ impl Shell {
         while self.jobs.all[place].is_running() {
             match self.jobs.collect(true) {
                 Ok(_) => {}
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => self.end_if_killed(),
                 Err(_) => {
                     // Somebody else has collected them.
                     for process in &mut self.jobs.all[place].processes {
@@ -760,6 +832,7 @@ impl Shell {
         }
         let signal = job.last_status() & 0x7f;
         let state = job.state_text();
+        let line = job.end_line();
         self.jobs.all.remove(place);
         self.keep_terminal(signal != 0);
         match signal {
@@ -774,7 +847,11 @@ impl Shell {
             _ if self.is_interactive => {
                 write_to(2, format!("{state}\n").as_bytes());
             }
-            _ => self.complain(&state),
+            // As short as this in every shell.
+            libc::SIGTERM => {
+                write_to(2, b"Terminated\n");
+            }
+            _ => self.complain(&line),
         }
         Ok(status)
     }
@@ -817,6 +894,15 @@ impl Shell {
     }
 
     /// Forgets jobs that ended. Their status stays for `wait`.
+    /// Forgets one that ended, except for its status, which can be asked for again.
+    pub fn forget_job(&mut self, place: usize) {
+        for process in self.jobs.all.remove(place).processes {
+            if let State::Ended(status) = process.state {
+                self.jobs.ended.insert(process.id, status);
+            }
+        }
+    }
+
     pub fn forget_ended(&mut self) {
         for job in self.jobs.all.extract_if(.., |job| job.is_ended()) {
             for process in job.processes {

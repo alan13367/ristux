@@ -1,6 +1,10 @@
 //! Writes dates in the way of `strftime`.
 
-use std::{ffi::CStr, mem};
+use std::{
+    ffi::CStr,
+    mem,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 const DAYS: [&str; 7] = [
     "Sunday",
@@ -25,6 +29,12 @@ const MONTHS: [&str; 12] = [
     "November",
     "December",
 ];
+
+/// The time in seconds after 1970.
+pub fn now() -> i64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |since| since.as_secs() as i64)
+}
 
 /// The parts of a time, in the local time zone or in UTC.
 pub fn parts(time: i64, in_utc: bool) -> libc::tm {

@@ -564,7 +564,9 @@ impl Shell {
         self.complain(message);
         match self.is_interactive {
             true => Flow::Discard(1),
-            false if self.is_command && self.subshells == 0 => Flow::Exit(127),
+            false if self.is_command && self.subshells == 0 && !self.is(Setting::ErrExit) => {
+                Flow::Exit(127)
+            }
             false => Flow::Exit(1),
         }
     }

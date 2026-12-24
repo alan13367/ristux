@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStringExt;
 use crate::{
     builtins::{Item, failed},
     expand::shorten_home,
-    state::{Run, Setting, Shell, c_string, last_error, show},
+    state::{Extra, Run, Setting, Shell, c_string, last_error, show},
 };
 
 /// Takes `.` and `..` out of a path that begins with `/`.
@@ -97,6 +97,16 @@ pub fn cd(shell: &mut Shell, words: &[Vec<u8>], _: &[Item<'_>]) -> Run {
         }
     }
     if !go_to(shell, &target, is_physical) {
+        // The name of a variable with the directory.
+        let named = shell
+            .has(Extra::CdableVars)
+            .then(|| shell.text_of(&show(&target)));
+        if let Some(named) = named.filter(|named| !named.is_empty())
+            && go_to(shell, &named, is_physical)
+        {
+            let line = [&shell.directory, &b"\n"[..]].concat();
+            return Ok(shell.print(&line));
+        }
         return Ok(failed(shell, b"cd", &target));
     }
     if prints {
@@ -119,7 +129,10 @@ pub fn pwd(shell: &mut Shell, words: &[Vec<u8>], _: &[Item<'_>]) -> Run {
 }
 
 pub fn dirs(shell: &mut Shell, words: &[Vec<u8>], _: &[Item<'_>]) -> Run {
-    let options = shell.options(words, "clpv")?;
+    let number = words.iter().position(|word| place(shell, word).is_some());
+    let mut words = words.to_vec();
+    let number = number.map(|at| words.remove(at));
+    let options = shell.options(&words, "clpv")?;
     if options.has('c') {
         shell.directories.clear();
         return Ok(0);
@@ -132,6 +145,20 @@ pub fn dirs(shell: &mut Shell, words: &[Vec<u8>], _: &[Item<'_>]) -> Run {
     let all: Vec<_> = all
         .map(|directory| shorten_home(directory, &home))
         .collect();
+    if let Some(number) = number {
+        return Ok(
+            match place(shell, &number).and_then(|place| all.get(place)) {
+                Some(directory) => {
+                    let line = [directory, &b"\n"[..]].concat();
+                    shell.print(&line)
+                }
+                None => shell.error(
+                    b"dirs",
+                    &format!("{}: directory stack index out of range", show(&number[1..])),
+                ),
+            },
+        );
+    }
     let mut text = Vec::new();
     for (index, directory) in all.iter().enumerate() {
         if options.has('v') {
@@ -415,7 +442,7 @@ pub fn ulimit(shell: &mut Shell, words: &[Vec<u8>], _: &[Item<'_>]) -> Run {
             value => (value as u64 / size(*letter, *unit)).to_string(),
         };
         output += &match has_names {
-            true => format!("{name:<28}{unit_name:>20} {value}\n"),
+            true => format!("{name:<20}{unit_name:>20} {value}\n"),
             false => format!("{value}\n"),
         };
     }

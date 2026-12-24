@@ -119,9 +119,44 @@ struct StackSetup {
     envp_ptr: usize,
 }
 
+/// What `/proc` says about the program that a process runs.
+#[derive(Clone)]
+pub struct Program {
+    pub path: Arc<str>,
+    /// Each with a zero at the end.
+    pub arguments: Arc<[u8]>,
+    pub environment: Arc<[u8]>,
+}
+
+/// The last part of a path, as short as the name of a process can be.
+fn short_name(path: &str) -> String {
+    const MOST: usize = 15;
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let end = (0..=MOST.min(name.len()))
+        .rev()
+        .find(|end| name.is_char_boundary(*end));
+    String::from(&name[..end.unwrap_or(0)])
+}
+
+fn joined(texts: &[String]) -> Arc<[u8]> {
+    /// Only a part of very many arguments is kept.
+    const MOST: usize = 128 * 1024;
+    let mut all = Vec::new();
+    for text in texts {
+        let left = MOST - all.len();
+        if text.len() >= left {
+            break;
+        }
+        all.extend_from_slice(text.as_bytes());
+        all.push(0);
+    }
+    all.into()
+}
+
 /// A program that is ready to run.
 pub struct Image {
     pub name: String,
+    pub program: Program,
     pub memory: Arc<Memory>,
     pub start: Start,
     pub credentials: Credentials,
@@ -169,7 +204,13 @@ pub fn load(
     memory.change(|space| space.limits = limits.memory());
     let start = fill(&memory, &file, &args, env, limits.stack_len())?;
     Ok(Image {
-        name: path,
+        // A script has its own name, and not that of the program that runs it.
+        name: short_name(program.path),
+        program: Program {
+            path: file.path().unwrap_or(path).into(),
+            arguments: joined(&args),
+            environment: joined(env),
+        },
         memory,
         start,
         credentials,

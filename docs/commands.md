@@ -17,8 +17,8 @@ when it does not.
 | [ripgrep](https://github.com/BurntSushi/ripgrep) | `rg` |
 | [fd](https://github.com/sharkdp/fd) | `fd` |
 | [jaq](https://github.com/01mf02/jaq) | `jaq`, also as `jq` |
-| `programs/` in this repository, with the standard library | `bash` and `sh`, `grep`, `sed`, `awk`, `diff`, `cmp`, `patch`, `tar`, `gzip`, `bzip2`, `xz`, `curl`, `less`, `bc`, `file`, `xxd`, `hexdump`, `column`, `rev`, `tput`, `time`, `which` |
-| `userland/` in this repository, without it | What belongs to this system, such as `ps`, `mount`, `ip`, `ping`, `login`, `pkg`, and `make` |
+| `programs/` in this repository, with the standard library | `bash` and `sh`, `grep`, `sed`, `awk`, `diff`, `cmp`, `patch`, `tar`, `gzip`, `bzip2`, `xz`, `curl`, `less`, `bc`, `file`, `free`, `ps`, `pgrep`, `pkill`, `pidof`, `uptime`, `xxd`, `hexdump`, `column`, `rev`, `tput`, `time`, `which` |
+| `userland/` in this repository, without it | What belongs to this system, such as `mount`, `ip`, `ping`, `login`, `pkg`, and `make` |
 
 `userland/` also has a small `sh`, `ls`, `cat`, `echo`, and `pwd`. They are only in the
 installer, where there is little room.
@@ -102,9 +102,19 @@ The shell itself only builds on Linux and Ristux.
   makes columns of another width.
 - `stat --format=%N` shows the name without quotes.
 - `tar` stores the files of a directory sorted by name.
+- `tar` can read archives packed with `zstd`, but not write them, and has no incremental
+  archives (`-g`).
+- `awk` has no `|&`, `@include`, `@load`, or `SYMTAB`, and `for (key in array)` visits the
+  elements in the order in which they were added.
+- `grep -P` has no conditions `(?(1)...)`, no recursion `(?R)`, and no verbs like `(*SKIP)`.
+- `sed --debug` is accepted, but prints nothing about the script.
+- Text is UTF-8, unless `LC_ALL`, `LC_CTYPE`, or `LANG` asks for `C` or `POSIX`. This is so
+  also without any of them, where Linux would treat text as bytes.
 - `curl` speaks HTTP/1.1, HTTP/1.0, and `file:`. It has no HTTP/2, no proxies, no patterns
   in addresses, and does not read `~/.curlrc`.
 - `jq` is `jaq`, which [describes its own differences](https://github.com/01mf02/jaq#differences-between-jq-and-jaq).
-- `ps`, `free`, `uptime`, `ip`, `ping`, and `make` have only a few options so far.
-- There is no `git`, `zstd`, `dc`, `who`, `top`, or `man`.
+- `ip`, `ping`, and `make` have only a few options so far.
+- `ps`, `pgrep`, and the like show no single threads, and `ps -l` never says what a process
+  waits for.
+- There is no `git`, `zstd`, `dc`, `zgrep`, `who`, `top`, or `man`.
 - Local time is UTC.

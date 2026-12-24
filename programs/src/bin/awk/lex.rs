@@ -47,9 +47,9 @@ const WORDS: &[&str] = &[
 
 const BUILTINS: &[&str] = &[
     "and", "asort", "asorti", "atan2", "close", "compl", "cos", "exp", "fflush", "gensub", "gsub",
-    "index", "int", "length", "log", "lshift", "match", "mktime", "or", "patsplit", "rand",
-    "rshift", "sin", "split", "sprintf", "sqrt", "srand", "strftime", "strtonum", "sub", "substr",
-    "system", "systime", "tolower", "toupper", "xor",
+    "index", "int", "isarray", "length", "log", "lshift", "match", "mktime", "or", "patsplit",
+    "rand", "rshift", "sin", "split", "sprintf", "sqrt", "srand", "strftime", "strtonum", "sub",
+    "substr", "system", "systime", "tolower", "toupper", "typeof", "xor",
 ];
 
 /// Longer signs come before their beginnings.
@@ -112,8 +112,13 @@ pub fn unescape(text: &[u8], end: Option<u8>) -> Option<(Vec<u8>, usize)> {
                 result.push(value as u8);
                 at += len;
             }
-            // Others keep the backslash, which matters in regular expressions.
-            _ => result.extend([b'\\', *next]),
+            _ => {
+                let shown = char::from(*next);
+                eprintln!(
+                    "awk: cmd. line:1: warning: escape sequence `\\{shown}' treated as plain `{shown}'"
+                );
+                result.push(*next);
+            }
         }
     }
 }

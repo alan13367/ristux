@@ -56,6 +56,8 @@ pub enum Expression {
     Regex(Rc<Regex>, Rc<[u8]>),
     Get(Target),
     Set(Box<Target>, Box<Self>),
+    /// Adds text to the end of a variable, which must not copy all of it each time.
+    Extend(Place, Vec<Self>),
     Change(Box<Target>, Operator, Box<Self>),
     /// Adds a number, and gives the new value or the old one.
     Step(Box<Target>, f64, bool),

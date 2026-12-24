@@ -11,15 +11,13 @@ mod identity;
 mod image;
 mod limits;
 mod memory;
+mod report;
 mod scheduling;
 mod signals;
 mod terminals;
 
 use alloc::{string::String, sync::Arc, vec::Vec};
-use core::{
-    ptr,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
     arch::x86_64::{fpu, idt::TrapFrame},
@@ -39,10 +37,12 @@ pub use alarms::{
 pub use broken::{BREAK_CALL, break_call, is_broken};
 pub use files::*;
 pub use identity::*;
+use image::Program;
 pub use image::{ExecError, MAX_ARGUMENT_BYTES, NO_THREAD_DATA, SIGNAL_RESTORER, Start};
 use limits::Limits;
-pub use limits::{Limit, LimitError, Resource, file_size_limit, limit, set_limit};
+pub use limits::{Limit, LimitError, Resource, UNLIMITED, file_size_limit, limit, set_limit};
 pub use memory::*;
+pub use report::*;
 pub use scheduling::*;
 use signals::Pending;
 pub use signals::*;
@@ -98,7 +98,11 @@ struct ThreadEntry {
 pub struct Process {
     pid: Pid,
     parent: Option<Pid>,
+    /// Of the program, or what it chose itself. Up to 15 bytes.
     name: String,
+    program: Program,
+    /// When it began, in nanoseconds after the start of the system.
+    started: u64,
     /// The root if there is none.
     root: Option<File>,
     cwd: Option<File>,
@@ -437,7 +441,7 @@ fn end_for_memory(memory: &Arc<Memory>, pages: usize) {
         };
         let users = table.processes.iter().filter(has_it);
         let users: Vec<_> = users
-            .map(|process| (process.pid, process.name.clone()))
+            .map(|process| (process.pid, Arc::clone(&process.program.path)))
             .collect();
         for (pid, _) in &users {
             table.post(*pid, Signal::Kill);
@@ -523,6 +527,8 @@ pub fn start_init(path: &str) -> Result<(), ExecError> {
         pid,
         parent: None,
         name: image.name,
+        program: image.program,
+        started: crate::time::uptime_nanos(),
         root: None,
         cwd: None,
         borrows_memory: false,
@@ -629,6 +635,8 @@ pub fn fork(frame: &TrapFrame, fs_base: Option<u64>, lends_memory: bool) -> Resu
             pid,
             parent: Some(parent),
             name: process.name.clone(),
+            program: process.program.clone(),
+            started: crate::time::uptime_nanos(),
             root: process.root.clone(),
             cwd: process.cwd.clone(),
             borrows_memory: lends_memory,
@@ -782,12 +790,13 @@ pub fn exec(
         process.broken.start_program();
         (
             core::mem::replace(&mut process.name, image.name),
+            core::mem::replace(&mut process.program, image.program),
             process.memory.replace(Arc::clone(&memory)),
             process.files.take_close_on_exec(),
             process.limits.memory(),
         )
     });
-    if let Some((_, _, closed, limits)) = &removed {
+    if let Some((.., closed, limits)) = &removed {
         closed.iter().for_each(files::release_records);
         // Somebody may have changed them while the program was loaded.
         memory.change(|space| space.limits = *limits);
@@ -998,50 +1007,6 @@ pub fn stats() -> ProcessStats {
             .map(|process| process.files.len())
             .sum(),
     })
-}
-
-pub struct ProcessInfo {
-    pub name: String,
-    pub state: &'static str,
-    pub parent: Option<Pid>,
-    pub exit_status: Option<i32>,
-    pub threads: usize,
-}
-
-pub fn info(pid: Pid) -> Option<ProcessInfo> {
-    let current = sched::current().map(ptr::from_ref);
-    with_table(|table| {
-        let process = table.get(pid)?;
-        let threads = || {
-            process
-                .threads
-                .iter()
-                .filter_map(|thread| thread.handle.as_ref())
-        };
-        let (state, exit_status) = match process.state {
-            ProcessState::Zombie(ExitReason::Exited(status)) => ("zombie", Some(status)),
-            ProcessState::Zombie(ExitReason::Signaled(signal)) => {
-                ("zombie", Some(128 + i32::from(signal)))
-            }
-            ProcessState::Stopped(_) => ("stopped", None),
-            _ if threads().any(|thread| Some(Arc::as_ptr(thread)) == current) => ("running", None),
-            _ if threads().all(|thread| thread.is_asleep()) => ("blocked", None),
-            _ => ("ready", None),
-        };
-        Some(ProcessInfo {
-            name: process.name.clone(),
-            state,
-            parent: process.parent,
-            exit_status,
-            threads: threads().count(),
-        })
-    })
-}
-
-/// How many pages of memory a process takes now, with those that others use too.
-pub fn resident_pages(pid: Pid) -> usize {
-    let memory = with_table(|table| table.get(pid)?.memory.clone());
-    memory.map_or(0, |memory| memory.resident_pages())
 }
 
 /// User and group with whose rights a process runs.

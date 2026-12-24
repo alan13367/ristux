@@ -34,7 +34,7 @@ pub fn group_id(name: &[u8]) -> Option<u32> {
     unsafe { libc::getgrnam(name.as_ptr()).as_ref() }.map(|group| group.gr_gid)
 }
 
-fn user_name(id: u32) -> Vec<u8> {
+pub fn user_name(id: u32) -> Vec<u8> {
     // SAFETY: Only this thread uses the result, whose name ends with a zero byte.
     let user = unsafe { libc::getpwuid(id).as_ref() };
     user.map_or_else(Vec::new, |user| {
@@ -42,7 +42,7 @@ fn user_name(id: u32) -> Vec<u8> {
     })
 }
 
-fn group_name(id: u32) -> Vec<u8> {
+pub fn group_name(id: u32) -> Vec<u8> {
     // SAFETY: Only this thread uses the result, whose name ends with a zero byte.
     let group = unsafe { libc::getgrgid(id).as_ref() };
     group.map_or_else(Vec::new, |group| {
@@ -152,6 +152,10 @@ impl Program {
                 eprintln!("tar: {shown}: File removed before we read it");
                 return Ok(());
             }
+            Err(err) if self.options.ignores_unreadable => {
+                eprintln!("tar: {shown}: Warning: Cannot stat: {}", describe(&err));
+                return Ok(());
+            }
             Err(err) => {
                 self.complain(&format!("{shown}: Cannot stat: {}", describe(&err)));
                 return Ok(());
@@ -170,7 +174,14 @@ impl Program {
         }
         let mut entry = Entry {
             name: self.safe_name(name, "member names"),
-            mode: self.options.mode.unwrap_or(meta.mode() & 0o7777),
+            mode: self
+                .options
+                .mode
+                .iter()
+                .flatten()
+                .fold(meta.mode() & 0o7777, |mode, change| {
+                    change.apply(mode, meta.is_dir())
+                }),
             uid: meta.uid(),
             gid: meta.gid(),
             time: self.options.time.unwrap_or(meta.mtime()),
@@ -194,6 +205,10 @@ impl Program {
         }
         if let Some((name, id)) = &self.options.group {
             (entry.group, entry.gid) = (name.clone(), id.unwrap_or(entry.gid));
+        }
+        if self.options.is_numeric {
+            entry.user.clear();
+            entry.group.clear();
         }
         if meta.is_dir() {
             entry.kind = Kind::Directory;
@@ -227,7 +242,9 @@ impl Program {
                 .get(&entry.name)
                 .is_some_and(|time| *time >= entry.time)
         };
-        let is_up_to_date = writer.known.as_ref().is_some_and(is_known);
+        let is_old = |time: i64| !meta.is_dir() && meta.mtime() < time;
+        let is_up_to_date =
+            writer.known.as_ref().is_some_and(is_known) || self.options.newer.is_some_and(is_old);
         if !is_up_to_date && !self.write(writer, &mut entry, &meta, &place)? {
             return Ok(());
         }
@@ -280,6 +297,10 @@ impl Program {
         if entry.kind == Kind::File {
             match File::open(place) {
                 Ok(opened) => file = Some(opened),
+                Err(err) if self.options.ignores_unreadable => {
+                    eprintln!("tar: {shown}: Warning: Cannot open: {}", describe(&err));
+                    return Ok(false);
+                }
                 Err(err) => {
                     self.complain(&format!("{shown}: Cannot open: {}", describe(&err)));
                     return Ok(false);
@@ -325,6 +346,69 @@ impl Program {
         header::pad(&mut writer.out, entry.size).map_err(fail)?;
         writer.written += entry.size.next_multiple_of(BLOCK as u64);
         Ok(true)
+    }
+
+    /// Copies an archive over itself, without some files, or with those of others.
+    pub fn rewrite(&mut self, name: &[u8], items: &[Item], joins: bool) -> Result {
+        let shown = String::from_utf8_lossy(name).into_owned();
+        let read = |name: &[u8]| {
+            fs::read(path(name)).map_err(|err| {
+                let name = String::from_utf8_lossy(name);
+                fatal(format!("{name}: Cannot open: {}", describe(&err)))
+            })
+        };
+        let names: Vec<&[u8]> = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::File(name) => Some(name.strip_suffix(b"/").unwrap_or(name)),
+                Item::Directory(_) => None,
+            })
+            .collect();
+        let mut sources = vec![read(name)?];
+        if joins {
+            for name in &names {
+                sources.push(read(name)?);
+            }
+        }
+        let mut result = Vec::new();
+        let mut found = vec![false; names.len()];
+        for source in &sources {
+            if pack::detect(source).is_some() {
+                return Err(fatal("Cannot update compressed archives"));
+            }
+            let mut reader = Reader::new(source.as_slice());
+            let mut start = 0;
+            loop {
+                let entry = match reader.next() {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => break,
+                    Err(_) => return Err(fatal("This does not look like a tar archive")),
+                };
+                let skipped = reader.copy(entry.size, &mut io::sink());
+                skipped.map_err(|_| fatal("Unexpected EOF in archive"))?;
+                let end = reader.place as usize;
+                let own = entry.name.strip_suffix(b"/").unwrap_or(&entry.name);
+                let is_inside = |name: &&[u8]| {
+                    own.strip_prefix(*name)
+                        .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+                };
+                match names.iter().position(|name| is_inside(&name)) {
+                    Some(at) if !joins => found[at] = true,
+                    _ => result.extend(&source[start..end]),
+                }
+                start = end;
+            }
+        }
+        if !joins {
+            for (name, _) in names.iter().zip(&found).filter(|(_, is_found)| !**is_found) {
+                let name = String::from_utf8_lossy(name).into_owned();
+                self.complain(&format!("{name}: Not found in archive"));
+            }
+        }
+        let len = (result.len() + 2 * BLOCK).next_multiple_of(RECORD as usize);
+        result.resize(len, 0);
+        fs::write(path(name), result)
+            .map_err(|err| fatal(format!("{shown}: Cannot write: {}", describe(&err))))
     }
 
     /// Adds files at the end of an archive, or only those that have changed.

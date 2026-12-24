@@ -6,6 +6,7 @@ use ristux_programs::regex::{Options, Regex, Syntax};
 
 use crate::{
     lex::{self, Token},
+    run::NAMES,
     tree::{
         ArrayName, Comparison, Expression, Function, Operator, Pattern, Place, Program, Redirect,
         Rule, Source, Statement, Target,
@@ -651,7 +652,17 @@ impl Parser {
         let target = Box::new(target);
         let assignment = match operator {
             Some(operator) => Expression::Change(target, operator, value),
-            None => Expression::Set(target, value),
+            None => match (*target, *value) {
+                (Target::Variable(place), Expression::Join(mut parts))
+                    if is_own(place)
+                        && matches!(&parts[0], Expression::Get(Target::Variable(first)) if *first == place)
+                        && parts.iter().all(is_plain) =>
+                {
+                    parts.remove(0);
+                    Expression::Extend(place, parts)
+                }
+                (target, value) => Expression::Set(Box::new(target), Box::new(value)),
+            },
         };
         Ok(match rebuild {
             Some(rebuild) => rebuild(assignment),
@@ -963,6 +974,7 @@ impl Parser {
             "close" => (1, 2),
             "mktime" => (1, 2),
             "asort" | "asorti" => (1, 3),
+            "isarray" | "typeof" => (1, 1),
             "atan2" | "index" | "lshift" | "rshift" => (2, 2),
             "match" | "substr" | "sub" | "gsub" => (2, 3),
             "split" | "patsplit" => (2, 4),
@@ -993,6 +1005,38 @@ impl Parser {
             true => Ok(()),
             false => Err(format!("{name}: an argument is not a variable")),
         }
+    }
+}
+
+/// Whether awk itself does nothing with a variable.
+fn is_own(place: Place) -> bool {
+    matches!(place, Place::Local(_))
+        || matches!(place, Place::Global(place) if place >= NAMES.len())
+}
+
+/// Whether an expression changes no variables.
+fn is_plain(expression: &Expression) -> bool {
+    match expression {
+        Expression::Number(_) | Expression::Text(_) => true,
+        Expression::Get(Target::Variable(_)) => true,
+        Expression::Get(Target::Field(number)) => is_plain(number),
+        Expression::Get(Target::Element(array, index)) => {
+            array.path.iter().flatten().chain(index).all(is_plain)
+        }
+        Expression::Group(inside) | Expression::Negate(inside) | Expression::ToNumber(inside) => {
+            is_plain(inside)
+        }
+        Expression::Calculate(_, left, right) => is_plain(left) && is_plain(right),
+        Expression::Condition(condition, yes, no) => {
+            is_plain(condition) && is_plain(yes) && is_plain(no)
+        }
+        Expression::Compare(_, left, right) => is_plain(left) && is_plain(right),
+        Expression::Join(parts) => parts.iter().all(is_plain),
+        Expression::Builtin(
+            "substr" | "sprintf" | "length" | "index" | "toupper" | "tolower" | "int",
+            arguments,
+        ) => arguments.iter().all(is_plain),
+        _ => false,
     }
 }
 

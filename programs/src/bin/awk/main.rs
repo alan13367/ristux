@@ -11,7 +11,7 @@ use std::{env, fs, io::Read, os::unix::ffi::OsStringExt, process::ExitCode, thre
 
 use ristux_programs::{
     args::{self, Known},
-    describe, end_with_reader, path, regex,
+    describe, path, regex,
 };
 use run::{Awk, NAMES, Stop};
 
@@ -35,11 +35,28 @@ in which they were added.
 ";
 
 const KNOWN: Known = Known {
-    short: "F:v:f:e:VhbOPrSW:",
+    short: "F:v:f:e:E:i:l:VhbcOPrSW:MnNtsCgIo::d::p::D::L::",
     long: &[
         ("field-separator=", 'F'),
         ("assign=", 'v'),
         ("file=", 'f'),
+        ("exec=", 'E'),
+        ("include=", 'i'),
+        ("load=", 'l'),
+        ("bignum", 'M'),
+        ("non-decimal-data", 'n'),
+        ("use-lc-numeric", 'N'),
+        ("lint-old", 't'),
+        ("no-optimize", 's'),
+        ("optimize", 'O'),
+        ("copyright", 'C'),
+        ("gen-pot", 'g'),
+        ("trace", 'I'),
+        ("pretty-print=?", 'o'),
+        ("dump-variables=?", 'd'),
+        ("profile=?", 'p'),
+        ("debug=?", 'D'),
+        ("lint=?", 'L'),
         ("source=", 'e'),
         ("version", 'V'),
         ("help", 'h'),
@@ -77,15 +94,19 @@ fn run() -> Result<u8, (String, u8)> {
     let mut program: Option<Vec<u8>> = None;
     let mut separator = None;
     let mut assignments = Vec::new();
+    let (mut edits, mut is_sandboxed) = (false, false);
     for (letter, value) in found.options {
         let value = value.unwrap_or_default();
         match letter {
-            // As in other versions, this letter means a tab.
-            'F' if value == b"t" => separator = Some(b"\\t".to_vec()),
             'F' => separator = Some(value),
             'v' => assignments.push(value),
-            'f' | 'e' => {
-                let text = if letter == 'f' {
+            'i' if value == b"inplace" => edits = true,
+            'l' if value == b"inplace" => edits = true,
+            'l' => {}
+            'b' => regex::use_bytes(),
+            'S' => is_sandboxed = true,
+            'f' | 'e' | 'E' | 'i' => {
+                let text = if letter != 'e' {
                     read(&value).map_err(|err| (err, 2))?
                 } else {
                     value
@@ -99,7 +120,10 @@ fn run() -> Result<u8, (String, u8)> {
                 return Ok(0);
             }
             'V' => {
-                println!("awk (ristux) {}", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "awk (ristux) {}, compatible with GNU Awk 5.2.1",
+                    env!("CARGO_PKG_VERSION")
+                );
                 return Ok(0);
             }
             _ => {}
@@ -113,8 +137,10 @@ fn run() -> Result<u8, (String, u8)> {
     };
     let program = parse::parse(&program, NAMES).map_err(|err| (err, 1))?;
     let mut awk = Awk::new(program);
+    awk.is_sandboxed = is_sandboxed;
     arguments.insert(0, b"awk".to_vec());
     awk.set_arguments(arguments);
+    awk.set_information();
     awk.set_environment(env::vars_os().map(|(name, value)| (name.into_vec(), value.into_vec())));
     let message = |stop| match stop {
         Stop::Error(message) => (format!("fatal: {message}"), 2),
@@ -123,11 +149,21 @@ fn run() -> Result<u8, (String, u8)> {
     if let Some(separator) = separator {
         awk.assign(b"FS", &separator).map_err(message)?;
     }
+    if edits {
+        let suffix = [&b"inplace::suffix="[..], b"INPLACE_SUFFIX="];
+        let suffix = assignments
+            .iter()
+            .find_map(|text| suffix.iter().find_map(|start| text.strip_prefix(*start)));
+        awk.edits = Some(suffix.unwrap_or_default().to_vec());
+    }
     for assignment in assignments {
+        if assignment.starts_with(b"inplace::") {
+            continue;
+        }
         let Some((name, value)) = Awk::assignment(&assignment) else {
             let shown = String::from_utf8_lossy(&assignment);
             let message = format!("fatal: `{shown}' argument to `-v' not in `var=value' form");
-            return Err((message, 2));
+            return Err((message, 1));
         };
         awk.assign(name, value).map_err(message)?;
     }
@@ -140,7 +176,7 @@ fn run() -> Result<u8, (String, u8)> {
 }
 
 fn main() -> ExitCode {
-    end_with_reader();
+    regex::use_locale();
     // Functions that call themselves need more room than the first thread has.
     let result = thread::Builder::new().stack_size(256 << 20).spawn(run);
     let result = result

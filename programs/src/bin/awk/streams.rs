@@ -165,6 +165,7 @@ pub struct Writer {
     is_direct: bool,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Target {
     File,
     Append,

@@ -1064,7 +1064,7 @@ fn about_the_system(checks: &mut Checks) {
         [0, 1, 2, 3, 4].map(text)
     };
     let [system, name, release, version, machine] = names();
-    checks.that("the name of the system", system == "Ristux");
+    checks.that("the name of the system", system == "Linux");
     checks.that("the machine", machine == "x86_64");
     checks.that("the release", release.contains('.') && !version.is_empty());
 
@@ -2125,20 +2125,89 @@ fn process_files(checks: &mut Checks) {
     };
     let own = sys::getpid();
     let number = |path: &str, name: &str| field(path, name).and_then(|text| text.parse().ok());
-    checks.that("self", number("/proc/self/status", "pid:") == Some(own));
+    checks.that("self", number("/proc/self/status", "Pid:") == Some(own));
     let status = format!("/proc/{own}/status");
     checks.that(
         "the parent",
-        number(&status, "parent:") == Some(sys::getppid()),
+        number(&status, "PPid:") == Some(sys::getppid()),
     );
-    checks.that("one thread", number(&status, "threads:") == Some(1));
+    checks.that("one thread", number(&status, "Threads:") == Some(1));
     let name = text("/proc/self/cmdline");
-    checks.that("the command", name.starts_with("/bin/sys_check"));
+    checks.that(
+        "the command",
+        name.ends_with("sys_check\0") || name.contains("sys_check\0"),
+    );
+    checks.that("its name", text("/proc/self/comm") == "sys_check\n");
+    let _ = call_with(157, &[15, c"another name, which is long".as_ptr() as usize]);
+    checks.that(
+        "another name",
+        text("/proc/self/comm") == "another name, w\n",
+    );
+    let mut name = [0u8; 16];
+    let _ = call_with(157, &[16, name.as_mut_ptr() as usize]);
+    checks.that("asked for it", &name == b"another name, w\0");
+    let _ = call_with(157, &[15, c"sys_check".as_ptr() as usize]);
+    let link = |path: &str| {
+        let mut target = [0u8; 256];
+        let len = sys::readlink(cstr(path.as_bytes()).as_ptr(), &mut target).max(0) as usize;
+        String::from_utf8_lossy(&target[..len]).into_owned()
+    };
+    checks.that("the program", link("/proc/self/exe") == "/bin/sys_check");
+    checks.that("the root", link("/proc/self/root") == "/");
+    let _ = sys::mkdir(c"/tmp/of proc".as_ptr().cast(), 0o755);
+    let _ = sys::chdir(c"/tmp/of proc".as_ptr().cast());
+    checks.that("the directory", link("/proc/self/cwd") == "/tmp/of proc");
+    let _ = sys::close(open("here", READ_WRITE | CREATE));
+    checks.that(
+        "a file below it",
+        open(&format!("/proc/{own}/cwd/here"), 0) > 2,
+    );
+    checks.that(
+        "over the root",
+        open("/proc/self/root/bin/sys_check", 0) > 2,
+    );
+    let _ = sys::unlink(c"here".as_ptr().cast());
+    let _ = sys::chdir(c"/".as_ptr().cast());
+    let _ = sys::rmdir(c"/tmp/of proc".as_ptr().cast());
+    let stat = text("/proc/self/stat");
+    let fields: Vec<&str> = stat.split(' ').collect();
+    checks.is("the fields of stat", fields.len() as isize, 52);
+    checks.that(
+        "the first ones",
+        stat.starts_with(&format!("{own} (sys_check) R {} ", sys::getppid())),
+    );
+    let numbers = fields[3..]
+        .iter()
+        .all(|field| field.trim().parse::<i128>().is_ok());
+    checks.that("they are numbers", numbers);
+    let resident = fields[23].parse::<usize>().unwrap_or(0);
+    checks.that("its memory", (10..100_000).contains(&resident));
+    let maps = text("/proc/self/maps");
+    checks.that(
+        "its code",
+        maps.lines()
+            .any(|line| line.contains(" r-xp ") && line.ends_with("/bin/sys_check")),
+    );
+    checks.that(
+        "its stack",
+        maps.lines().any(|line| line.ends_with("[stack]")),
+    );
+    let is_other = status_of(|| {
+        let _ = sys::setgid(1);
+        let _ = sys::setuid(1);
+        let is_hidden = ["cwd", "exe"]
+            .iter()
+            .all(|name| link(&format!("/proc/1/{name}")).is_empty())
+            && read_file("/proc/1/environ").is_empty()
+            && read_file("/proc/1/maps").is_empty();
+        i32::from(!is_hidden || read_file("/proc/1/stat").is_empty())
+    });
+    checks.is("the ones of others", is_other as isize, 0);
 
     let child = spawn(|| 3);
     sleep(100);
     let status = format!("/proc/{child}/status");
-    let state = field(&status, "state:").unwrap_or_default();
+    let state = field(&status, "State:").unwrap_or_default();
     checks.that("a child that ended", state.contains("zombie"));
     let _ = wait(child, 0);
     checks.is("is gone", open(&status, 0) as isize, ENOENT);
@@ -2152,11 +2221,39 @@ fn process_files(checks: &mut Checks) {
         "uptime",
         "version",
         "loadavg",
+        "cpuinfo",
+        "filesystems",
+        "partitions",
+        "swaps",
+        "net/arp",
+        "net/dev",
+        "net/route",
+        "net/tcp",
+        "net/udp",
+        "sys/kernel/hostname",
+        "sys/kernel/osrelease",
+        "sys/kernel/random/uuid",
+        "sys/fs/inotify/max_user_watches",
         "net/pnp",
         "net/sockets",
     ] {
         checks.that(name, !read_file(&format!("/proc/{name}")).is_empty());
     }
+    let uuids = [(); 2].map(|()| text("/proc/sys/kernel/random/uuid"));
+    checks.that(
+        "random numbers",
+        uuids[0] != uuids[1] && uuids[0].len() == 37,
+    );
+    let boots = [(); 2].map(|()| text("/proc/sys/kernel/random/boot_id"));
+    checks.that(
+        "the same number",
+        boots[0] == boots[1] && boots[0].len() == 37,
+    );
+    let names = text("/proc/cpuinfo");
+    checks.that(
+        "a processor",
+        names.contains("model name\t: ") && names.contains(" sse2 "),
+    );
     checks.that("mounts", text("/proc/mounts").contains(" /proc proc "));
     let file = open("/proc/uptime", READ_WRITE);
     checks.that("cannot be changed", sys::write(file, b"1") < 0);

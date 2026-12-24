@@ -416,33 +416,38 @@ impl Parser {
         let Some(aliases) = self.aliases.clone() else {
             return;
         };
+        // Where the next word begins, if that one can be an alias, too.
+        let mut next = None;
         loop {
             let at = self.at;
             self.expanded.retain(|(end, _)| *end > at);
             let word = self.plain_word().to_vec();
             if word.is_empty() || self.expanded.iter().any(|(_, name)| *name == word) {
-                return;
+                break;
             }
             let Some(value) = aliases.get(&word) else {
-                return;
+                break;
             };
             self.text.splice(at..at + word.len(), value.iter().copied());
             for (end, _) in &mut self.expanded {
                 *end = *end + value.len() - word.len();
             }
+            let old_len = word.len();
             self.expanded.push((at + value.len(), word));
-            // After a blank at its end, the next word can be one, too.
-            if value
-                .last()
-                .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
-            {
-                let end = at + value.len();
-                self.at = end;
-                self.skip_blanks();
-                self.expand_alias();
-                self.at = at;
-            }
+            next = match value.last() {
+                Some(b' ' | b'\t') => Some(at + value.len()),
+                _ => next.map(|end: usize| end + value.len() - old_len),
+            };
             self.skip_blanks();
+        }
+        if let Some(end) = next {
+            let at = std::mem::replace(&mut self.at, end);
+            // This must not forget what the word before came from.
+            let outer = self.expanded.clone();
+            self.skip_blanks();
+            self.expand_alias();
+            self.expanded.extend(outer);
+            self.at = at;
         }
     }
 
@@ -1381,11 +1386,6 @@ impl Parser {
                     if next == b'\n' {
                         continue;
                     }
-                    // The regular expression has its own escapes, such as `\w`.
-                    if until == Until::BlankInRegex && next.is_ascii_alphanumeric() {
-                        plain.extend([b'\\', next]);
-                        continue;
-                    }
                     let has_meaning = match until {
                         Until::Quote => matches!(next, b'$' | b'`' | b'"' | b'\\'),
                         Until::End => matches!(next, b'$' | b'`' | b'\\'),
@@ -1835,6 +1835,7 @@ impl Parser {
                 self.at += 1;
                 Operation::Default(sign, true, self.operand(b"}", is_quoted)?)
             }
+            b':' if self.peek() == Some(b'}') => return Err(bad(self)),
             b':' => {
                 let offset = self.slice_part()?;
                 let len = match self.takes(b":") {

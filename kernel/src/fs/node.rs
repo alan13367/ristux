@@ -3,7 +3,10 @@
 use alloc::string::String;
 use core::fmt;
 
-use crate::security::{FileMetadata, GroupId, UserId};
+use crate::{
+    process::OpenPlace,
+    security::{FileMetadata, GroupId, UserId},
+};
 
 /// Number of a file within its filesystem.
 pub type Ino = u64;
@@ -43,6 +46,11 @@ pub struct BlockDevice {
 }
 
 impl BlockDevice {
+    /// Major and minor number. The start tells the disk (0) and its partitions apart.
+    pub fn number(&self) -> (u32, u32) {
+        (8, (self.start_sector / 8) as u32 & 0xf_ffff)
+    }
+
     pub fn len(&self) -> u64 {
         self.sector_count.saturating_mul(512)
     }
@@ -144,7 +152,9 @@ pub enum VfsError {
     /// Waiting would never end.
     Deadlock,
     /// The path ends at the descriptor with this number, in `/proc/self/fd`.
-    IsDescriptor(usize),
+    IsOpen(OpenPlace),
+    /// The kernel makes the text of this file, without the lock of the file system.
+    IsText(Ino),
     NoDevice,
     NotTerminal,
     /// The process has to stop, because its terminal is in use by another group.
@@ -183,7 +193,8 @@ impl fmt::Display for VfsError {
             Self::ReadOnly => "read-only filesystem",
             Self::Busy => "in use",
             Self::Deadlock => "would wait forever",
-            Self::IsDescriptor(_) => "is an open file",
+            Self::IsOpen(_) => "is an open file",
+            Self::IsText(_) => "is made by the kernel",
             Self::NoDevice => "no such device",
             Self::TextBusy => "program is in use",
             Self::Io => "input/output error",

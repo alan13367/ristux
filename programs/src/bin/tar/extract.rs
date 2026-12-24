@@ -70,7 +70,8 @@ impl Program {
                     }
                 }
                 Item::File(name) => {
-                    let name = name.strip_suffix(b"/").unwrap_or(name).to_vec();
+                    let end = name.iter().rposition(|byte| *byte != b'/');
+                    let name = name[..end.map_or(name.len(), |end| end + 1)].to_vec();
                     wanted.push(Wanted {
                         name,
                         directory: directory.clone(),
@@ -80,11 +81,19 @@ impl Program {
             }
         }
         let mut reader = Reader::new(input);
+        reader.ignores_zeros = self.options.ignores_zeros;
+        let mut has_started = self.options.first.is_none();
         let mut later = Later::default();
         let mut is_first = true;
         loop {
             let entry = match reader.next() {
                 Ok(Some(entry)) => entry,
+                Ok(None) if is_first && reader.place == 0 => {
+                    let _ = io::stdout().flush();
+                    eprintln!("tar: This does not look like a tar archive");
+                    self.is_fine = false;
+                    break;
+                }
                 Ok(None) => break,
                 Err(Error::Read(err)) => {
                     return Err(fatal(format!("Cannot read: {}", describe(&err))));
@@ -115,14 +124,18 @@ impl Program {
                 reader: &mut reader,
                 left: Some(entry.size),
             };
-            self.entry(
-                entry,
-                &mut data,
-                &mut wanted,
-                &directory,
-                action,
-                &mut later,
-            )?;
+            has_started |= self.options.first.as_ref() == Some(&entry.name);
+            let is_new = self.options.newer.is_none_or(|time| entry.time >= time);
+            if has_started && is_new {
+                self.entry(
+                    entry,
+                    &mut data,
+                    &mut wanted,
+                    &directory,
+                    action,
+                    &mut later,
+                )?;
+            }
             data.finish()?;
         }
         self.finish_later(later);
@@ -206,7 +219,18 @@ impl Program {
                 entry.name = [top, entry.name].join(&b'/');
             }
         }
+        if action == Action::Compare {
+            if self.options.verbose > 0 {
+                self.show(&shown, self.options.verbose > 1);
+            }
+            return self.compare(&entry, &directory.join(path(&entry.name)), data);
+        }
         if self.options.verbose > 0 {
+            let shown = if self.options.shows_changed {
+                entry.clone()
+            } else {
+                shown
+            };
             self.show(&shown, self.options.verbose > 1);
         }
         if self.options.to_output {
@@ -369,6 +393,70 @@ impl Program {
         let user = find(&entry.user, entry.uid, user_id);
         let group = find(&entry.group, entry.gid, group_id);
         std::os::unix::fs::lchown(place, Some(user), Some(group))
+    }
+
+    /// Tells how a file is different from what the archive says.
+    fn compare<R: Read>(
+        &mut self,
+        entry: &Entry,
+        place: &Path,
+        data: &mut Contents<'_, R>,
+    ) -> Result {
+        let name = String::from_utf8_lossy(&entry.name).into_owned();
+        let meta = match fs::symlink_metadata(place) {
+            Ok(meta) => meta,
+            Err(err) => {
+                let _ = io::stdout().flush();
+                eprintln!("tar: {name}: Warning: Cannot stat: {}", describe(&err));
+                self.differs = true;
+                return Ok(());
+            }
+        };
+        let mut found = Vec::new();
+        let kind = meta.file_type();
+        let is_same_kind = match entry.kind {
+            Kind::File | Kind::HardLink => kind.is_file(),
+            Kind::Directory => kind.is_dir(),
+            Kind::Symlink => kind.is_symlink(),
+            _ => !kind.is_file() && !kind.is_dir() && !kind.is_symlink(),
+        };
+        if !is_same_kind {
+            found.push("File type differs");
+        } else if entry.kind == Kind::Symlink {
+            let target = fs::read_link(place).unwrap_or_default();
+            if target != path(&entry.target) {
+                found.push("Symlink differs");
+            }
+        } else {
+            if meta.mode() & 0o7777 != entry.mode {
+                found.push("Mode differs");
+            }
+            if meta.uid() != entry.uid {
+                found.push("Uid differs");
+            }
+            if meta.gid() != entry.gid {
+                found.push("Gid differs");
+            }
+            if entry.kind == Kind::File {
+                if meta.mtime() != entry.time {
+                    found.push("Mod time differs");
+                }
+                if meta.len() != entry.size {
+                    found.push("Size differs");
+                } else {
+                    let mut stored = Vec::new();
+                    data.copy(&mut stored)?;
+                    if fs::read(place).is_ok_and(|here| here != stored) {
+                        found.push("Contents differ");
+                    }
+                }
+            }
+        }
+        for difference in found {
+            println!("{name}: {difference}");
+            self.differs = true;
+        }
+        Ok(())
     }
 
     fn set_mode(&self, entry: &Entry, place: &Path) -> io::Result<()> {
