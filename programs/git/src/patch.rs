@@ -1265,6 +1265,10 @@ fn write_stat(numbers: &[Numbers], shape: &Shape, indent: usize, out: &mut Vec<u
 }
 
 fn write_total(numbers: &[Numbers], _: &Shape, out: &mut Vec<u8>) -> Result {
+    // Changes that do not count leave nothing to say.
+    if numbers.is_empty() {
+        return Ok(());
+    }
     let files = numbers.iter().filter(|file| !file.is_unmerged).count();
     let text = || numbers.iter().filter(|file| !file.is_binary);
     let added: usize = text().map(|file| file.added).sum();

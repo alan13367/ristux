@@ -105,7 +105,7 @@ FOR_RISTUX_INPUTS := scripts/build_for_ristux.sh userland/src/bin/ristux_ld.rs s
 CA_CERTIFICATES := build/ca-certificates.crt
 # How Cargo talks to other computers with Git.
 TRANSPORTS_STAMP := build/transports.stamp
-TRANSPORTS_INPUTS := $(shell find toolchain/ristux-ssh toolchain/ristux-git-upload-pack -type f 2>/dev/null)
+TRANSPORTS_INPUTS := $(shell find toolchain/ristux-ssh -type f 2>/dev/null)
 ROOTFS_INPUTS := $(ROOTFS_MANIFEST) rootfs/etc/os-release rootfs/etc/hosts rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO) $(RUST_STD_PROBE_ELF) $(RUST_STD_CHECK_ELF) $(RUST_STD_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS) $(PROGRAMS_STAMP) $(PORTS_STAMP) $(TRANSPORTS_STAMP) $(CA_CERTIFICATES)
 
 .PHONY: all programs ports update-port build check-rust-version rootfs disk check-multiboot iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-installed run-headless run-ssh smoke quick quick-% rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 debug test clean
@@ -173,7 +173,7 @@ $(RISTUX_STD_STAMP): scripts/build_ristux_std.sh targets/x86_64-unknown-ristux.j
 	touch $@
 
 $(PROGRAMS_STAMP): $(PROGRAMS_INPUTS) $(FOR_RISTUX_INPUTS) $(RISTUX_STD_STAMP)
-	scripts/build_for_ristux.sh programs build/programs/target build/programs/out --bins
+	scripts/build_for_ristux.sh programs build/programs/target build/programs/out --workspace --bins
 	touch $@
 
 programs: $(PROGRAMS_STAMP)
@@ -193,7 +193,6 @@ update-port:
 
 $(TRANSPORTS_STAMP): $(TRANSPORTS_INPUTS) $(FOR_RISTUX_INPUTS) $(RISTUX_STD_STAMP)
 	scripts/build_for_ristux.sh toolchain/ristux-ssh build/transports/ssh build/transports/out
-	scripts/build_for_ristux.sh toolchain/ristux-git-upload-pack build/transports/git-upload-pack build/transports/out
 	touch $@
 
 $(CA_CERTIFICATES): programs/examples/ca_certificates.rs programs/Cargo.lock

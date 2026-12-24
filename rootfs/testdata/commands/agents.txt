@@ -85,7 +85,7 @@ $ tries=0; until [ $tries -ge 3 ]; do tries=$((tries + 1)); [ $tries -eq 2 ] && 
   tries: 2
 $ cat project/src/*.rs project/src/**/*.rs 2>/dev/null | grep -c '' ; git --version >/dev/null 2>&1; echo $?
   19
-  127
+  0
 $ tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && sort -u numbers.txt > "$tmp" && wc -l < "$tmp"
   8
 $ jq -r 'to_entries[] | "\(.key)=\(.value | tojson)"' data.json; jq '.version += 1 | .tags |= map(ascii_upcase)' -c data.json; jq -e '.nothing' data.json > /dev/null; echo $?

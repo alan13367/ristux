@@ -18,7 +18,7 @@ when it does not.
 | [fd](https://github.com/sharkdp/fd) | `fd` |
 | [jaq](https://github.com/01mf02/jaq) | `jaq`, also as `jq` |
 | [Yawl](https://github.com/alan13367/yawl) | `yawl`, the harness for coding agents; see [agents.md](agents.md) |
-| `programs/` in this repository, with the standard library | `bash` and `sh`, `grep`, `sed`, `awk`, `diff`, `cmp`, `patch`, `tar`, `gzip`, `bzip2`, `xz`, `curl`, `less`, `bc`, `file`, `free`, `ps`, `pgrep`, `pkill`, `pidof`, `uptime`, `xxd`, `hexdump`, `column`, `rev`, `tput`, `time`, `which`, and one program for the small ones: `flock`, `getent`, `getopt`, `killall`, `lscpu`, `mountpoint`, `nc`, `pstree`, `setsid`, `ss`, `strings`, `top`, `tree`, `watch` |
+| `programs/` in this repository, with the standard library | `bash` and `sh`, `git`, `grep`, `sed`, `awk`, `diff`, `cmp`, `patch`, `tar`, `gzip`, `bzip2`, `xz`, `curl`, `less`, `bc`, `file`, `free`, `ps`, `pgrep`, `pkill`, `pidof`, `uptime`, `xxd`, `hexdump`, `column`, `rev`, `tput`, `time`, `which`, and one program for the small ones: `flock`, `getent`, `getopt`, `killall`, `lscpu`, `mountpoint`, `nc`, `pstree`, `setsid`, `ss`, `strings`, `top`, `tree`, `watch` |
 | `userland/` in this repository, without it | What belongs to this system, such as `mount`, `ip`, `ping`, `login`, `pkg`, and `make` |
 
 `userland/` also has a small `sh`, `ls`, `cat`, `echo`, and `pwd`. They are only in the
@@ -32,11 +32,11 @@ Reasons for some choices:
 - **`grep`, `sed`, and `awk` are our own**, on one library for regular expressions
   (`programs/regex`), which has the rules of POSIX and the extensions of GNU. The
   versions of uutils lacked too much when they were compared.
-- **`git` will be our own, on [gix](https://github.com/GitoxideLabs/gitoxide)**, because the
+- **`git` is our own (`programs/git`), on [gix](https://github.com/GitoxideLabs/gitoxide)**, because the
   one of Linux is written in C. gix has the difficult parts, is maintained, and is what
   Cargo uses. In the 5608 changed files of the history of ripgrep, it finds the same
-  changed lines as Git in every one. What it lacks, mostly sending a push and replaying
-  commits, is written here. [Grit](https://github.com/gitbutlerapp/grit) is a complete
+  changed lines as Git in every one. What it lacks is written here: the index and the
+  working tree, merges and rebases, servers and pushes, and all of what the user sees. [Grit](https://github.com/gitbutlerapp/grit) is a complete
   copy of Git in Rust, but it was turned down after trying it: its command is no longer
   maintained, and it was written to pass the tests of Git. On an ordinary repository it
   printed wrong numbers in `diff --stat`, left shallow clones incomplete, sent a push for
@@ -99,6 +99,8 @@ $ false
 - Two spaces begin a line of its standard output. `\` says that the output ends
   without a line end.
 - `= ` is the exit status, if it is not 0.
+- `% ` is a line for the shell that runs before each of the commands below it, and whose
+  output is dropped. `git.txt` makes its repository with these.
 
 Each command runs in a new directory with the same files, which are listed in
 `programs/src/bin/command_check.rs`. To add a command, write only its `$ ` line, and run
@@ -135,5 +137,17 @@ The shell itself only builds on Linux and Ristux.
 - `ip`, `ping`, and `make` have only a few options so far.
 - `ps`, `pgrep`, and the like show no single threads, and `ps -l` never says what a process
   waits for.
-- There is no `git`, `zstd`, `dc`, `zgrep`, `who`, `top`, or `man`.
+- `git` has the commands and options that people and agents use every day, and says the same
+  as Git 2.47. It has no
+  - choosing of parts: `add -p`, `commit -p`, `stash -p`, `clean -i`;
+  - `range-diff`, `rerere`, `sparse-checkout`, `fast-export`, `fast-import`, `show-branch`,
+    `filter-branch`, `maintenance`, `difftool`, and `mergetool`;
+  - signatures, `rebase --rebase-merges`, `blame --reverse`, `format-patch --range-diff`,
+    `archive --remote`, `diff --dirstat`, and merging of notes by hand;
+  - warnings about changed line ends when a file is added.
+
+  `blame` ignores `-M` and `-C`, renamed directories are not recognized in merges, and
+  output never goes to a pager by itself. `apply -N` keeps the other entries of the index,
+  and `apply -R` restores the mode of a deleted program, which Git does not.
+- There is no `zstd`, `dc`, `zgrep`, `who`, `top`, or `man`.
 - Local time is UTC.

@@ -11,7 +11,7 @@ the `x86_64-unknown-ristux` target. The project-wide plan is in
 | `/bin/rustc` | Official stage2 compiler with the Cranelift backend, no LLVM or LLD |
 | `/bin/cargo` | Upstream Cargo with the Ristux patches below |
 | `/bin/ristux-ld` | Ristux's own linker, in Rust (`userland/src/bin/ristux_ld.rs`) |
-| `/bin/ssh`, `/bin/git-upload-pack` | Rust Git transports used by Cargo |
+| `/bin/ssh`, `/bin/git-upload-pack` | How Cargo reaches Git repositories; the second is a link to our `git` |
 | `/bin/rustdoc` | A stub that only reports its version |
 
 The sysroot is in `/usr/lib/rustlib/x86_64-unknown-ristux`, and the Ristux
@@ -32,7 +32,7 @@ of `std`, and the same linker, `ristux-ld`.
 
 - `scripts/build_ristux_std.sh` builds `std` with LLVM into `build/ristux-std`.
 - `scripts/build_for_ristux.sh` builds a package against it. `make programs`,
-  `make ports`, and the build of `ssh` and `git-upload-pack` use it.
+  `make ports`, and the build of `ssh` use it.
 
 These scripts set `RUSTC_BOOTSTRAP=1` for two things that stable Rust does not offer:
 building `std` itself, and describing a target in a JSON file. The programs use only

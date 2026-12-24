@@ -4,7 +4,6 @@ file /bin/init ../build/userland/init.elf
 file /bin/ansi_demo ../build/userland/ansi_demo.elf
 file /bin/ar ../build/userland/ar.elf
 file /bin/cargo ../build/official-rust/bin/cargo
-file /bin/git-upload-pack ../build/transports/out/git-upload-pack
 file /bin/ssh ../build/transports/out/ssh
 file /bin/tc testdata/toolchain-smoke.sh
 file /bin/tcf testdata/toolchain-fast-smoke.sh
@@ -72,6 +71,9 @@ file /bin/grep ../build/programs/out/grep
 link /bin/egrep grep
 link /bin/fgrep grep
 file /bin/gzip ../build/programs/out/gzip
+file /bin/git ../build/programs/out/git
+link /bin/git-receive-pack git
+link /bin/git-upload-pack git
 link /bin/gunzip gzip
 link /bin/zcat gzip
 link /bin/bzip2 gzip
@@ -265,6 +267,7 @@ file /usr/share/testdata/commands/agents.txt testdata/commands/agents.txt
 file /usr/share/testdata/commands/details.txt testdata/commands/details.txt
 file /usr/share/testdata/commands/editing.txt testdata/commands/editing.txt
 file /usr/share/testdata/commands/files.txt testdata/commands/files.txt
+file /usr/share/testdata/commands/git.txt testdata/commands/git.txt
 file /usr/share/testdata/commands/search.txt testdata/commands/search.txt
 file /usr/share/testdata/commands/shell.txt testdata/commands/shell.txt
 file /usr/share/testdata/commands/small.txt testdata/commands/small.txt
@@ -275,7 +278,7 @@ package-archive base-files 0.1.0 ../build/packages/base-files.tar.gz /
 package ansi_demo 0.1.0 /bin/ansi_demo
 package ar 0.1.0 /bin/ar
 package cargo @RUST_VERSION@ /bin/cargo deps=rustc,rust-std-libs
-package git-upload-pack 0.1.0 /bin/git-upload-pack
+package git 0.1.0 /bin/git
 package ssh 0.1.0 /bin/ssh
 package edit 0.1.0 /bin/edit
 package vi 0.1.0 /bin/vi deps=edit

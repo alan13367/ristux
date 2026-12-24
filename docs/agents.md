@@ -74,7 +74,7 @@ What it needs from Ristux:
 | --- | --- |
 | `std` and `libc` for its calls | Done; `getifaddrs` was the last one that was missing |
 | Memory that is freed, for sessions that last hours | Done |
-| A `git` command | Being written on gix, which Cargo already uses here; see [commands.md](commands.md) |
+| A `git` command | Done: our own, on gix, which Cargo uses too; see [commands.md](commands.md) |
 | `mkfifo` | Done |
 | TCP that survives long streams and lost packets | Done |
 | HTTPS and host names, for providers on the internet | Done, with the same crates as in `curl` |

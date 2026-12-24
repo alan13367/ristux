@@ -655,10 +655,55 @@ fn run(words: Vec<String>) -> Result {
     start(&command, words, &mut Vec::new())
 }
 
+/// The commands that also work without a repository.
+const ANYWHERE: [&str; 25] = [
+    "apply",
+    "archive",
+    "bundle",
+    "check-ref-format",
+    "clone",
+    "config",
+    "diff",
+    "get-tar-commit-id",
+    "grep",
+    "hash-object",
+    "index-pack",
+    "init",
+    "interpret-trailers",
+    "ls-remote",
+    "mailinfo",
+    "mailsplit",
+    "merge-file",
+    "patch-id",
+    "receive-pack",
+    "rev-parse",
+    "shortlog",
+    "stripspace",
+    "submodule",
+    "upload-pack",
+    "var",
+];
+
+/// Looks for a repository, without reading it.
+fn may_have_repository() -> bool {
+    let is_one = |place: &std::path::Path| {
+        place.join(".git").exists() || place.join("HEAD").exists() && place.join("objects").exists()
+    };
+    env::var_os("GIT_DIR").is_some()
+        || env::current_dir().is_ok_and(|here| here.ancestors().any(is_one))
+}
+
 /// Runs a command by its name, which can also be one that the settings define.
 fn start(command: &str, words: Vec<String>, seen: &mut Vec<String>) -> Result {
     match COMMANDS.iter().find(|(name, ..)| *name == command) {
-        Some((_, run, _)) => run(&words),
+        Some((_, run, _)) => {
+            // Without a repository, that matters more than wrong options.
+            let asks = matches!(words.first().map(String::as_str), Some("-h" | "--help"));
+            if !asks && !ANYWHERE.contains(&command) && !may_have_repository() {
+                repository::Git::open()?;
+            }
+            run(&words)
+        }
         None => {
             if let Some(text) = alias(command) {
                 return start_alias(command, &text, words, seen);

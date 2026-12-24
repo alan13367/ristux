@@ -904,7 +904,7 @@ pub fn merge(
         }
         if merged.conflicts.is_empty() {
             if !is_quiet {
-                println!("Automatic merge went well; stopped before committing as requested");
+                eprintln!("Automatic merge went well; stopped before committing as requested");
             }
         }
         if is_squash && !is_quiet {

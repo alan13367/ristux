@@ -25,6 +25,8 @@ const TIME_LIMIT: Duration = Duration::from_secs(60);
 struct Case {
     /// Comments and empty lines before it.
     before: String,
+    /// What the shell runs first, without showing anything.
+    first: String,
     command: String,
     output: Vec<u8>,
     status: i32,
@@ -105,7 +107,7 @@ const FILES: [(&str, &str); 26] = [
 
 fn parse(text: &[u8]) -> Vec<Case> {
     let mut cases: Vec<Case> = Vec::new();
-    let mut before = String::new();
+    let (mut before, mut first) = (String::new(), String::new());
     for line in text.split_inclusive(|byte| *byte == b'\n') {
         let line = line.strip_suffix(b"\n").unwrap_or(line);
         let (mark, rest) = line.split_at(line.len().min(2));
@@ -113,6 +115,7 @@ fn parse(text: &[u8]) -> Vec<Case> {
         match (mark, cases.last_mut()) {
             (b"$ ", _) => cases.push(Case {
                 before: std::mem::take(&mut before),
+                first: first.clone(),
                 command: rest_text(),
                 ..Case::default()
             }),
@@ -128,6 +131,10 @@ fn parse(text: &[u8]) -> Vec<Case> {
             (b"\\", Some(case)) => drop(case.output.pop()),
             (b"= ", Some(case)) => case.status = rest_text().parse().unwrap_or(-1),
             _ => {
+                if mark == b"% " {
+                    first.push_str(&rest_text());
+                    first.push('\n');
+                }
                 before.push_str(&String::from_utf8_lossy(line));
                 before.push('\n');
             }
@@ -204,9 +211,13 @@ fn set_up(root: &Path) -> io::Result<()> {
 
 fn run(case: &Case, root: &Path) -> io::Result<(Vec<u8>, i32)> {
     set_up(root)?;
+    let script = match case.first.is_empty() {
+        true => case.command.clone(),
+        false => format!("{{\n{}}} > /dev/null 2>&1\n{}", case.first, case.command),
+    };
     let mut command = Command::new("bash");
     command
-        .args(["-c", &case.command])
+        .args(["-c", &script])
         .current_dir(root)
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())

@@ -1,0 +1,825 @@
+# Git, as people and coding agents use it. Lines with `%` run before each command.
+% export GIT_AUTHOR_NAME=Ann GIT_AUTHOR_EMAIL=ann@example.com GIT_CONFIG_NOSYSTEM=1
+% export GIT_COMMITTER_NAME=Ann GIT_COMMITTER_EMAIL=ann@example.com
+% at() { export GIT_AUTHOR_DATE="2026-01-02T03:0$1:00Z" GIT_COMMITTER_DATE="2026-01-02T03:0$1:00Z"; }
+% at 1; git init -q -b main w; cd w; seq 20 > n.txt; mkdir src
+% printf 'fn main() {\n    println!("hi");\n}\n' > src/main.rs; printf '*.log\n/target\n' > .gitignore
+% git add .; git commit -qm 'Start'; at 2; git switch -qc topic; sed -i 's/^10$/ten/' n.txt
+% git commit -qam 'Spell ten' -m 'It reads better.'; at 3; git switch -q main; echo note > note.txt
+% git add note.txt; git commit -qm 'Add a note'; git tag v1; at 4
+
+# Looking around
+$ git status
+  On branch main
+  nothing to commit, working tree clean
+$ git status --short --branch
+  ## main
+$ echo x > new.txt; echo y >> note.txt; git rm -q n.txt; git status
+  On branch main
+  Changes to be committed:
+    (use "git restore --staged <file>..." to unstage)
+  	deleted:    n.txt
+  
+  Changes not staged for commit:
+    (use "git add <file>..." to update what will be committed)
+    (use "git restore <file>..." to discard changes in working directory)
+  	modified:   note.txt
+  
+  Untracked files:
+    (use "git add <file>..." to include in what will be committed)
+  	new.txt
+  
+$ echo x > new.txt; echo y >> note.txt; git rm -q n.txt; git status -s
+  D  n.txt
+   M note.txt
+  ?? new.txt
+$ echo x > new.txt; echo y >> note.txt; git mv n.txt m.txt; git status --porcelain=v2 --branch
+  # branch.oid cf1cbeeafc2caa7ad5e4e1bc84de700c945ce85e
+  # branch.head main
+  2 R. N... 100644 100644 100644 0ff3bbb9c8bba2291654cd64067fa417ff54c508 0ff3bbb9c8bba2291654cd64067fa417ff54c508 R100 m.txt	n.txt
+  1 .M N... 100644 100644 100644 519dd581e50e5b45d3b3c76c3172e9c3ec293488 519dd581e50e5b45d3b3c76c3172e9c3ec293488 note.txt
+  ? new.txt
+$ mkdir target; touch target/a a.log; git status --porcelain; git status --porcelain --ignored
+  !! a.log
+  !! target/
+$ git log
+  commit cf1cbeeafc2caa7ad5e4e1bc84de700c945ce85e
+  Author: Ann <ann@example.com>
+  Date:   Fri Jan 2 03:03:00 2026 +0000
+  
+      Add a note
+  
+  commit 87358fdcb291f217135ac6cf60855cc98d0bcda0
+  Author: Ann <ann@example.com>
+  Date:   Fri Jan 2 03:01:00 2026 +0000
+  
+      Start
+$ git log --oneline --graph --all --decorate
+  * cf1cbee (HEAD -> main, tag: v1) Add a note
+  | * f955fbb (topic) Spell ten
+  |/  
+  * 87358fd Start
+$ git log --format='%h %an %ad %s' --date=short -n 2
+  cf1cbee Ann 2026-01-02 Add a note
+  87358fd Ann 2026-01-02 Start
+$ git log --stat --all
+  commit cf1cbeeafc2caa7ad5e4e1bc84de700c945ce85e
+  Author: Ann <ann@example.com>
+  Date:   Fri Jan 2 03:03:00 2026 +0000
+  
+      Add a note
+  
+   note.txt | 1 +
+   1 file changed, 1 insertion(+)
+  
+  commit f955fbb92d543fadcd18dbd0851596e53b512db2
+  Author: Ann <ann@example.com>
+  Date:   Fri Jan 2 03:02:00 2026 +0000
+  
+      Spell ten
+      
+      It reads better.
+  
+   n.txt | 2 +-
+   1 file changed, 1 insertion(+), 1 deletion(-)
+  
+  commit 87358fdcb291f217135ac6cf60855cc98d0bcda0
+  Author: Ann <ann@example.com>
+  Date:   Fri Jan 2 03:01:00 2026 +0000
+  
+      Start
+  
+   .gitignore  |  2 ++
+   n.txt       | 20 ++++++++++++++++++++
+   src/main.rs |  3 +++
+   3 files changed, 25 insertions(+)
+$ git log -p topic -1 -- n.txt
+  commit f955fbb92d543fadcd18dbd0851596e53b512db2
+  Author: Ann <ann@example.com>
+  Date:   Fri Jan 2 03:02:00 2026 +0000
+  
+      Spell ten
+      
+      It reads better.
+  
+  diff --git a/n.txt b/n.txt
+  index 0ff3bbb..6c69c71 100644
+  --- a/n.txt
+  +++ b/n.txt
+  @@ -7,7 +7,7 @@
+   7
+   8
+   9
+  -10
+  +ten
+   11
+   12
+   13
+$ git log main..topic --oneline; git log topic..main --oneline; git rev-list --count --all
+  f955fbb Spell ten
+  cf1cbee Add a note
+  3
+$ git log --grep=ten --all --format=%s%n%b; git log -S'ten' --all --oneline; git log --author=Bob
+  Spell ten
+  It reads better.
+  
+  f955fbb Spell ten
+$ git show topic; git show --stat HEAD; git show v1:note.txt
+  commit f955fbb92d543fadcd18dbd0851596e53b512db2
+  Author: Ann <ann@example.com>
+  Date:   Fri Jan 2 03:02:00 2026 +0000
+  
+      Spell ten
+      
+      It reads better.
+  
+  diff --git a/n.txt b/n.txt
+  index 0ff3bbb..6c69c71 100644
+  --- a/n.txt
+  +++ b/n.txt
+  @@ -7,7 +7,7 @@
+   7
+   8
+   9
+  -10
+  +ten
+   11
+   12
+   13
+  commit cf1cbeeafc2caa7ad5e4e1bc84de700c945ce85e
+  Author: Ann <ann@example.com>
+  Date:   Fri Jan 2 03:03:00 2026 +0000
+  
+      Add a note
+  
+   note.txt | 1 +
+   1 file changed, 1 insertion(+)
+  note
+$ git show --name-only --format= HEAD; git show --name-status --oneline topic
+  note.txt
+  f955fbb Spell ten
+  M	n.txt
+$ git shortlog -sn --all HEAD; git describe --tags --always topic
+       3	Ann
+  f955fbb
+$ git blame -s src/main.rs; git blame -L 9,11 --porcelain topic -- n.txt | head -12
+  ^87358fd 1) fn main() {
+  ^87358fd 2)     println!("hi");
+  ^87358fd 3) }
+  87358fdcb291f217135ac6cf60855cc98d0bcda0 9 9 1
+  author Ann
+  author-mail <ann@example.com>
+  author-time 1767322860
+  author-tz +0000
+  committer Ann
+  committer-mail <ann@example.com>
+  committer-time 1767322860
+  committer-tz +0000
+  summary Start
+  boundary
+  filename n.txt
+$ git grep -n 'println' ; git grep -c 1 topic; git grep -l nothing
+  src/main.rs:2:    println!("hi");
+  topic:n.txt:10
+= 1
+$ git ls-files; git ls-files -s src; git ls-tree -r HEAD --name-only; git ls-tree HEAD
+  .gitignore
+  n.txt
+  note.txt
+  src/main.rs
+  100644 1b7c1e7d7369c0f9472f22e1378605d8a590ddf8 0	src/main.rs
+  .gitignore
+  n.txt
+  note.txt
+  src/main.rs
+  100644 blob 176aab5aa2f100129b5bcc9c9e9b9a0c922d3eef	.gitignore
+  100644 blob 0ff3bbb9c8bba2291654cd64067fa417ff54c508	n.txt
+  100644 blob 519dd581e50e5b45d3b3c76c3172e9c3ec293488	note.txt
+  040000 tree b06664e8f5ef9c1a62c25fbae4b2cebad700d251	src
+$ git branch -vv; git branch -a --contains topic; git branch --show-current; git tag -n
+  * main  cf1cbee Add a note
+    topic f955fbb Spell ten
+    topic
+  main
+  v1              Add a note
+$ git rev-parse HEAD --abbrev-ref HEAD; git rev-parse --show-toplevel | sed 's/.*\///'; cd src; git rev-parse --show-prefix --show-cdup --is-inside-work-tree
+  cf1cbeeafc2caa7ad5e4e1bc84de700c945ce85e
+  main
+  w
+  src/
+  ../
+  true
+$ git cat-file -p HEAD; git cat-file -t v1; git cat-file -s HEAD:n.txt
+  tree 804ea02839a498d3f31d9c0818e7dbe4059fa19d
+  parent 87358fdcb291f217135ac6cf60855cc98d0bcda0
+  author Ann <ann@example.com> 1767322980 +0000
+  committer Ann <ann@example.com> 1767322980 +0000
+  
+  Add a note
+  commit
+  51
+$ git merge-base main topic; git merge-base --is-ancestor main topic; echo $?
+  87358fdcb291f217135ac6cf60855cc98d0bcda0
+  1
+$ git reflog; git reflog show topic
+  cf1cbee HEAD@{0}: commit: Add a note
+  87358fd HEAD@{1}: checkout: moving from topic to main
+  f955fbb HEAD@{2}: commit: Spell ten
+  87358fd HEAD@{3}: checkout: moving from main to topic
+  87358fd HEAD@{4}: commit (initial): Start
+  f955fbb topic@{0}: commit: Spell ten
+  87358fd topic@{1}: branch: Created from HEAD
+
+# Differences
+$ sed -i '3d;$a more' n.txt; git diff
+  diff --git a/n.txt b/n.txt
+  index 0ff3bbb..6aa8e5b 100644
+  --- a/n.txt
+  +++ b/n.txt
+  @@ -1,6 +1,5 @@
+   1
+   2
+  -3
+   4
+   5
+   6
+  @@ -18,3 +17,4 @@
+   18
+   19
+   20
+  +more
+$ sed -i '3d;$a more' n.txt; git diff --stat; git diff --numstat; git diff --shortstat; git diff --name-status
+   n.txt | 2 +-
+   1 file changed, 1 insertion(+), 1 deletion(-)
+  1	1	n.txt
+   1 file changed, 1 insertion(+), 1 deletion(-)
+  M	n.txt
+$ sed -i 's/hi/hello there/' src/main.rs; git diff -U0; git diff --word-diff; git diff --color
+  diff --git a/src/main.rs b/src/main.rs
+  index 1b7c1e7..5a048f7 100644
+  --- a/src/main.rs
+  +++ b/src/main.rs
+  @@ -2 +2 @@ fn main() {
+  -    println!("hi");
+  +    println!("hello there");
+  diff --git a/src/main.rs b/src/main.rs
+  index 1b7c1e7..5a048f7 100644
+  --- a/src/main.rs
+  +++ b/src/main.rs
+  @@ -1,3 +1,3 @@
+  fn main() {
+      [-println!("hi");-]{+println!("hello there");+}
+  }
+  [1mdiff --git a/src/main.rs b/src/main.rs[m
+  [1mindex 1b7c1e7..5a048f7 100644[m
+  [1m--- a/src/main.rs[m
+  [1m+++ b/src/main.rs[m
+  [36m@@ -1,3 +1,3 @@[m
+   fn main() {[m
+  [31m-    println!("hi");[m
+  [32m+[m[32m    println!("hello there");[m
+   }[m
+$ git diff main topic; git diff main...topic --stat; git diff topic main -- note.txt
+  diff --git a/n.txt b/n.txt
+  index 0ff3bbb..6c69c71 100644
+  --- a/n.txt
+  +++ b/n.txt
+  @@ -7,7 +7,7 @@
+   7
+   8
+   9
+  -10
+  +ten
+   11
+   12
+   13
+  diff --git a/note.txt b/note.txt
+  deleted file mode 100644
+  index 519dd58..0000000
+  --- a/note.txt
+  +++ /dev/null
+  @@ -1 +0,0 @@
+  -note
+   n.txt | 2 +-
+   1 file changed, 1 insertion(+), 1 deletion(-)
+  diff --git a/note.txt b/note.txt
+  new file mode 100644
+  index 0000000..519dd58
+  --- /dev/null
+  +++ b/note.txt
+  @@ -0,0 +1 @@
+  +note
+$ git mv note.txt src/note.md; git diff --cached; git diff --cached --stat -M; git diff --cached --no-renames --name-status
+  diff --git a/note.txt b/src/note.md
+  similarity index 100%
+  rename from note.txt
+  rename to src/note.md
+   note.txt => src/note.md | 0
+   1 file changed, 0 insertions(+), 0 deletions(-)
+  D	note.txt
+  A	src/note.md
+$ chmod +x note.txt; printf 'a\0b' > bin; git add bin; git diff HEAD; git diff --exit-code; echo $?
+  diff --git a/bin b/bin
+  new file mode 100644
+  index 0000000..20b5be9
+  Binary files /dev/null and b/bin differ
+  diff --git a/note.txt b/note.txt
+  old mode 100644
+  new mode 100755
+  diff --git a/note.txt b/note.txt
+  old mode 100644
+  new mode 100755
+  1
+$ sed -i 's/1/  1/' n.txt; git diff -w --stat; git diff --ignore-all-space; git diff --quiet; echo $?
+  1
+$ printf 'one\n' > ../gd1; printf 'two\n' > ../gd2; git diff --no-index ../gd1 ../gd2; echo $?; rm ../gd1 ../gd2
+  diff --git a/../gd1 b/../gd2
+  index 5626abf..f719efd 100644
+  --- a/../gd1
+  +++ b/../gd2
+  @@ -1 +1 @@
+  -one
+  +two
+  1
+$ echo 'trailing ' >> note.txt; git diff --check; echo $?
+  note.txt:2: trailing whitespace.
+  +trailing 
+  2
+
+# Changing things
+$ echo x > new.txt; git add new.txt; git commit -m 'Add new'; git log -1 --format='%H %P'
+  [main 1673dd3] Add new
+   1 file changed, 1 insertion(+)
+   create mode 100644 new.txt
+  1673dd3631ef381d52fff8929ce00afcbc31ed09 cf1cbeeafc2caa7ad5e4e1bc84de700c945ce85e
+$ echo y >> note.txt; git commit -am 'Change the note'; git commit -m nothing; echo $?
+  [main 188b05b] Change the note
+   1 file changed, 1 insertion(+)
+  On branch main
+  nothing to commit, working tree clean
+  1
+$ git commit --allow-empty -m 'Nothing' -m 'Really.'; git commit --amend -m 'Something'; git log -1 --format=%B
+  [main bbf97db] Nothing
+  On branch main
+  No changes
+  Nothing
+  
+  Really.
+  
+$ echo y >> note.txt; git commit -qa --amend --no-edit; git show --stat --format=%s
+  Add a note
+  
+   note.txt | 2 ++
+   1 file changed, 2 insertions(+)
+$ echo y > y; echo z > z; git add -A; git reset -q z; git status -s; git restore --staged y; git status -s
+  A  y
+  ?? z
+  ?? y
+  ?? z
+$ echo y >> note.txt; git add .; git restore note.txt; cat note.txt; git restore --staged --worktree note.txt; cat note.txt
+  note
+  y
+  note
+$ echo y >> note.txt; git checkout -- note.txt; cat note.txt; git checkout topic -- n.txt; git status -s
+  note
+  M  n.txt
+$ git reset --hard topic; git log --oneline; git reset --soft HEAD~1; git status -s; git reset; git status -s
+  HEAD is now at f955fbb Spell ten
+  f955fbb Spell ten
+  87358fd Start
+  M  n.txt
+  Unstaged changes after reset:
+  M	n.txt
+   M n.txt
+$ rm note.txt; git status -s; git add -u; git status -s; git commit -qm gone; ls
+   D note.txt
+  D  note.txt
+  n.txt
+  src
+$ git rm -r src; git rm --cached note.txt; git status -s; ls
+  rm 'src/main.rs'
+  rm 'note.txt'
+  D  note.txt
+  D  src/main.rs
+  ?? note.txt
+  n.txt
+  note.txt
+$ touch a b; mkdir d; touch d/c x.log; git clean -n; git clean -nd; git clean -fdx; git status -s
+  Would remove a
+  Would remove b
+  Would remove a
+  Would remove b
+  Would remove d/
+  Removing a
+  Removing b
+  Removing d/
+  Removing x.log
+$ echo y >> note.txt; git stash; git stash list; git status -s; git stash pop; git stash list
+  Saved working directory and index state WIP on main: cf1cbee Add a note
+  stash@{0}: WIP on main: cf1cbee Add a note
+  On branch main
+  Changes not staged for commit:
+    (use "git add <file>..." to update what will be committed)
+    (use "git restore <file>..." to discard changes in working directory)
+  	modified:   note.txt
+  
+  no changes added to commit (use "git add" and/or "git commit -a")
+  Dropped refs/stash@{0} (5cf0649bae938703af829b04bce0740b0f6cda8c)
+$ echo y >> note.txt; echo n > n; git stash push -u -m work; git stash show -p; git stash apply -q; git status -s; git stash drop
+  Saved working directory and index state On main: work
+  diff --git a/note.txt b/note.txt
+  index 519dd58..4164ef4 100644
+  --- a/note.txt
+  +++ b/note.txt
+  @@ -1 +1,2 @@
+   note
+  +y
+   M note.txt
+  ?? n
+  Dropped refs/stash@{0} (648382f6c06e89d0189937489956ac9538f67746)
+$ git revert --no-edit HEAD; git log --oneline; git show --stat --format=%B HEAD
+  [main 2ce8299] Revert "Add a note"
+   Date: Fri Jan 2 03:04:00 2026 +0000
+   1 file changed, 1 deletion(-)
+   delete mode 100644 note.txt
+  2ce8299 Revert "Add a note"
+  cf1cbee Add a note
+  87358fd Start
+  Revert "Add a note"
+  
+  This reverts commit cf1cbeeafc2caa7ad5e4e1bc84de700c945ce85e.
+  
+  
+   note.txt | 1 -
+   1 file changed, 1 deletion(-)
+$ git cherry-pick topic; git log --oneline -2; git log -1 --format='%an %ad | %cn %cd'
+  [main b56f916] Spell ten
+   Date: Fri Jan 2 03:02:00 2026 +0000
+   1 file changed, 1 insertion(+), 1 deletion(-)
+  b56f916 Spell ten
+  cf1cbee Add a note
+  Ann Fri Jan 2 03:02:00 2026 +0000 | Ann Fri Jan 2 03:04:00 2026 +0000
+$ git tag -a v2 -m 'Version 2'; git tag; git show v2; git tag -d v1; git describe; git tag -l 'v2*' --format='%(refname:short) %(objecttype)'
+  v1
+  v2
+  tag v2
+  Tagger: Ann <ann@example.com>
+  Date:   Fri Jan 2 03:04:00 2026 +0000
+  
+  Version 2
+  
+  commit cf1cbeeafc2caa7ad5e4e1bc84de700c945ce85e
+  Author: Ann <ann@example.com>
+  Date:   Fri Jan 2 03:03:00 2026 +0000
+  
+      Add a note
+  
+  diff --git a/note.txt b/note.txt
+  new file mode 100644
+  index 0000000..519dd58
+  --- /dev/null
+  +++ b/note.txt
+  @@ -0,0 +1 @@
+  +note
+  Deleted tag 'v1' (was cf1cbee)
+  v2
+  v2 tag
+$ git branch new; git branch -m new newer; git branch; git branch -d topic; git branch -D topic; git branch
+  * main
+    newer
+    topic
+  Deleted branch topic (was f955fbb).
+  * main
+    newer
+$ git checkout -b other; git switch -; git checkout nosuch; echo $?; git switch -c again topic; git branch
+  1
+  * again
+    main
+    other
+    topic
+$ git checkout --detach; git status; git switch main
+  HEAD detached at cf1cbee
+  nothing to commit, working tree clean
+$ git config user.name Bob; git config user.name; git config --get nosuch; echo $?; git config --unset user.name; git config -l --local
+  Bob
+  1
+  core.repositoryformatversion=0
+  core.filemode=true
+  core.bare=false
+  core.logallrefupdates=true
+
+# Merging
+$ git merge topic; git log --oneline --graph; git show --format='%s|%p' HEAD
+  Merge made by the 'ort' strategy.
+   n.txt | 2 +-
+   1 file changed, 1 insertion(+), 1 deletion(-)
+  *   55321e5 Merge branch 'topic'
+  |\  
+  | * f955fbb Spell ten
+  * | cf1cbee Add a note
+  |/  
+  * 87358fd Start
+  Merge branch 'topic'|cf1cbee f955fbb
+  
+$ git merge --no-edit --no-ff -m 'Join' topic; git merge topic; git merge --abort; echo $?
+  Merge made by the 'ort' strategy.
+   n.txt | 2 +-
+   1 file changed, 1 insertion(+), 1 deletion(-)
+  Already up to date.
+  128
+$ git switch -q topic; git merge v1~1; git switch -q -c f main~1; git merge main; git log --oneline
+  Already up to date.
+  Updating 87358fd..cf1cbee
+  Fast-forward
+   note.txt | 1 +
+   1 file changed, 1 insertion(+)
+   create mode 100644 note.txt
+  cf1cbee Add a note
+  87358fd Start
+$ sed -i 's/^10$/TEN/' n.txt; git commit -qam TEN; git merge topic; echo $?; git status; git diff; git status -s
+  Auto-merging n.txt
+  CONFLICT (content): Merge conflict in n.txt
+  Automatic merge failed; fix conflicts and then commit the result.
+  1
+  On branch main
+  You have unmerged paths.
+    (fix conflicts and run "git commit")
+    (use "git merge --abort" to abort the merge)
+  
+  Unmerged paths:
+    (use "git add <file>..." to mark resolution)
+  	both modified:   n.txt
+  
+  no changes added to commit (use "git add" and/or "git commit -a")
+  diff --cc n.txt
+  index 694af38,6c69c71..0000000
+  --- a/n.txt
+  +++ b/n.txt
+  @@@ -7,7 -7,7 +7,11 @@@
+    7
+    8
+    9
+  ++<<<<<<< HEAD
+   +TEN
+  ++=======
+  + ten
+  ++>>>>>>> topic
+    11
+    12
+    13
+  UU n.txt
+$ sed -i 's/^10$/TEN/' n.txt; git commit -qam TEN; git merge topic; git checkout --theirs n.txt; git add n.txt; git commit --no-edit; git log --oneline --graph
+  Auto-merging n.txt
+  CONFLICT (content): Merge conflict in n.txt
+  Automatic merge failed; fix conflicts and then commit the result.
+  [main a262d89] Merge branch 'topic'
+  *   a262d89 Merge branch 'topic'
+  |\  
+  | * f955fbb Spell ten
+  * | 39f13ce TEN
+  * | cf1cbee Add a note
+  |/  
+  * 87358fd Start
+$ sed -i 's/^10$/TEN/' n.txt; git commit -qam TEN; git merge topic; git merge --abort; git status -s; git merge -X theirs topic; sed -n 10p n.txt
+  Auto-merging n.txt
+  CONFLICT (content): Merge conflict in n.txt
+  Automatic merge failed; fix conflicts and then commit the result.
+  Auto-merging n.txt
+  Merge made by the 'ort' strategy.
+   n.txt | 2 +-
+   1 file changed, 1 insertion(+), 1 deletion(-)
+  ten
+$ sed -i 's/^10$/TEN/' n.txt; git commit -qam TEN; git cherry-pick topic; git status; git cherry-pick --abort; git status -s
+  Auto-merging n.txt
+  CONFLICT (content): Merge conflict in n.txt
+  On branch main
+  You are currently cherry-picking commit f955fbb.
+    (fix conflicts and run "git cherry-pick --continue")
+    (use "git cherry-pick --skip" to skip this patch)
+    (use "git cherry-pick --abort" to cancel the cherry-pick operation)
+  
+  Unmerged paths:
+    (use "git add <file>..." to mark resolution)
+  	both modified:   n.txt
+  
+  no changes added to commit (use "git add" and/or "git commit -a")
+$ git merge --squash topic; git status -s; git commit -qm squashed; git log --oneline
+  Squash commit -- not updating HEAD
+  M  n.txt
+  ee61f52 squashed
+  cf1cbee Add a note
+  87358fd Start
+$ git merge-tree --write-tree main topic; git merge-tree main main~1
+  6ea48eff3bc060ff686e2492fc445fa26920bd34
+  804ea02839a498d3f31d9c0818e7dbe4059fa19d
+
+# Rebasing
+$ git switch -q topic; git rebase main; git log --oneline --graph; git log -1 --format='%ad %cd'
+  * b56f916 Spell ten
+  * cf1cbee Add a note
+  * 87358fd Start
+  Fri Jan 2 03:02:00 2026 +0000 Fri Jan 2 03:04:00 2026 +0000
+$ sed -i 's/^10$/TEN/' n.txt; git commit -qam TEN; git rebase topic; echo $?; git status; git rebase --abort; git log --oneline
+  Auto-merging n.txt
+  CONFLICT (content): Merge conflict in n.txt
+  1
+  interactive rebase in progress; onto f955fbb
+  Last commands done (2 commands done):
+     pick cf1cbee Add a note
+     pick 39f13ce TEN
+  No commands remaining.
+  You are currently rebasing branch 'main' on 'f955fbb'.
+    (fix conflicts and then run "git rebase --continue")
+    (use "git rebase --skip" to skip this patch)
+    (use "git rebase --abort" to check out the original branch)
+  
+  Unmerged paths:
+    (use "git restore --staged <file>..." to unstage)
+    (use "git add <file>..." to mark resolution)
+  	both modified:   n.txt
+  
+  no changes added to commit (use "git add" and/or "git commit -a")
+  39f13ce TEN
+  cf1cbee Add a note
+  87358fd Start
+$ sed -i 's/^10$/TEN/' n.txt; git commit -qam TEN; git rebase topic; echo 'both' > n.txt; git add n.txt; GIT_EDITOR=true git rebase --continue; git log --oneline
+  Auto-merging n.txt
+  CONFLICT (content): Merge conflict in n.txt
+  [detached HEAD 00be186] TEN
+   1 file changed, 1 insertion(+), 20 deletions(-)
+  00be186 TEN
+  524f4ed Add a note
+  f955fbb Spell ten
+  87358fd Start
+$ echo 1 > a; git add a; git commit -qm a; echo 2 > b; git add b; git commit -qm b; GIT_SEQUENCE_EDITOR='sed -i 2s/pick/fixup/' git rebase -i HEAD~2; git show --stat --format=%s
+  a
+  
+   a | 1 +
+   b | 1 +
+   2 files changed, 2 insertions(+)
+$ echo y >> note.txt; git commit -qa --fixup HEAD; git log -1 --format=%s; git rebase -q --autosquash -i HEAD~2 < /dev/null; git log --oneline
+  fixup! Add a note
+  c1009b4 fixup! Add a note
+  cf1cbee Add a note
+  87358fd Start
+$ git switch -q topic; git rebase --onto main main~1 topic; git log --oneline
+  b56f916 Spell ten
+  cf1cbee Add a note
+  87358fd Start
+
+# Other repositories
+$ git clone -q . ../c; cd ../c; git branch -a; git status; git remote -v | sed 's/\t.*\//\t/'; git log --oneline -1
+  * main
+    remotes/origin/HEAD -> origin/main
+    remotes/origin/main
+    remotes/origin/topic
+  On branch main
+  Your branch is up to date with 'origin/main'.
+  
+  nothing to commit, working tree clean
+  origin	. (fetch)
+  origin	. (push)
+  cf1cbee Add a note
+$ git init -q --bare ../o.git; git remote add origin ../o.git; git push -u origin main 2>&1 | sed 's/\/.*\//\//'; git status -sb; git branch -vv; git ls-remote origin
+  To ../o.git
+   * [new branch]      main -> main
+  branch 'main' set up to track 'origin/main'.
+  ## main...origin/main
+  * main  cf1cbee [origin/main] Add a note
+    topic f955fbb Spell ten
+  cf1cbeeafc2caa7ad5e4e1bc84de700c945ce85e	refs/heads/main
+$ git clone -q . ../c; echo z > z; git add z; git commit -qm z; cd ../c; git fetch 2>&1 | grep -v ^From; git status -sb; git log --oneline ..origin/main; git pull -q; git log --oneline
+     cf1cbee..05fdf03  main       -> origin/main
+  ## main...origin/main [behind 1]
+  05fdf03 z
+  05fdf03 z
+  cf1cbee Add a note
+  87358fd Start
+$ git clone -q --bare . ../o.git; git clone -q ../o.git ../c; cd ../c; git switch topic; git push origin --delete topic 2>&1 | tail -1; git fetch --prune; git branch -a
+  branch 'topic' set up to track 'origin/topic'.
+   - [deleted]         topic
+    main
+  * topic
+    remotes/origin/HEAD -> origin/main
+    remotes/origin/main
+$ git clone -q --depth 1 "file://$PWD" ../c; cd ../c; git log --oneline; git rev-parse --is-shallow-repository; git fetch -q --unshallow; git log --oneline
+  cf1cbee Add a note
+  true
+  cf1cbee Add a note
+  87358fd Start
+$ git clone -q . ../c; cd ../c; git config user.x 1; echo a > a; git add a; git commit -qm a; git push -q origin HEAD:refs/heads/new; git -C ../w branch; git reset -q --hard HEAD~1; git push -q -f origin HEAD:new; git -C ../w log --oneline -1 new
+  * main
+    new
+    topic
+  cf1cbee Add a note
+$ git worktree add -q ../t topic; git -C ../t log --oneline -1; git worktree list | sed 's/.*\///'; git worktree remove ../t; git worktree list | wc -l
+  f955fbb Spell ten
+  w  cf1cbee [main]
+  t  f955fbb [topic]
+  1
+$ git bundle create -q ../b main; git clone -q -b main ../b ../c; git -C ../c log --oneline
+  cf1cbee Add a note
+  87358fd Start
+$ git init -q ../l; git -C ../l commit -q --allow-empty -m l; git -c protocol.file.allow=always submodule --quiet add ../l lib; git status -s; cat .gitmodules; git submodule status
+  A  .gitmodules
+  A  lib
+  [submodule "lib"]
+  	path = lib
+  	url = ../l
+   a35737d45a020eb17ff5234c5be1fc2f86853146 lib (heads/master)
+
+# Patches and plumbing
+$ git format-patch -1 topic --stdout; git format-patch main~1..main -o ../p | sed 's/.*\///'
+  From f955fbb92d543fadcd18dbd0851596e53b512db2 Mon Sep 17 00:00:00 2001
+  From: Ann <ann@example.com>
+  Date: Fri, 2 Jan 2026 03:02:00 +0000
+  Subject: [PATCH] Spell ten
+  
+  It reads better.
+  ---
+   n.txt | 2 +-
+   1 file changed, 1 insertion(+), 1 deletion(-)
+  
+  diff --git a/n.txt b/n.txt
+  index 0ff3bbb..6c69c71 100644
+  --- a/n.txt
+  +++ b/n.txt
+  @@ -7,7 +7,7 @@
+   7
+   8
+   9
+  -10
+  +ten
+   11
+   12
+   13
+  -- 
+  2.47.3
+  
+  0001-Add-a-note.patch
+$ git format-patch -1 topic --stdout | git am -q; git log --oneline -1; git diff --stat HEAD~1
+  b56f916 Spell ten
+   n.txt | 2 +-
+   1 file changed, 1 insertion(+), 1 deletion(-)
+$ git diff main topic -- n.txt > ../d; git apply --stat ../d; git apply --check ../d && git apply ../d; git status -s; git apply -R ../d; git status -s; git apply ../nosuch; echo $?
+   n.txt |    2 +-
+   1 file changed, 1 insertion(+), 1 deletion(-)
+   M n.txt
+  128
+$ echo hello | git hash-object --stdin -w; git cat-file -p ce01362; git write-tree; git commit-tree -p HEAD -m made HEAD^{tree}
+  ce013625030ba8dba906f756967f9e9ca394464a
+  hello
+  804ea02839a498d3f31d9c0818e7dbe4059fa19d
+  2b9c18091e1412e18442421d4df822300ec019e6
+$ git for-each-ref --format='%(refname) %(objectname:short) %(subject)'; git show-ref; git symbolic-ref HEAD; git update-ref refs/heads/u topic; git rev-parse u
+  refs/heads/main cf1cbee Add a note
+  refs/heads/topic f955fbb Spell ten
+  refs/tags/v1 cf1cbee Add a note
+  cf1cbeeafc2caa7ad5e4e1bc84de700c945ce85e refs/heads/main
+  f955fbb92d543fadcd18dbd0851596e53b512db2 refs/heads/topic
+  cf1cbeeafc2caa7ad5e4e1bc84de700c945ce85e refs/tags/v1
+  refs/heads/main
+  f955fbb92d543fadcd18dbd0851596e53b512db2
+$ git archive HEAD | tar tf -; git archive --format=zip --prefix=p/ -o ../a.zip HEAD; head -c 2 ../a.zip
+  .gitignore
+  n.txt
+  note.txt
+  src/
+  src/main.rs
+  PK
+\
+$ git check-ignore -v a.log target/x src; git notes add -m 'a note' HEAD; git log -1; git fsck; git gc -q; git count-objects -v | grep -v size
+  .gitignore:1:*.log	a.log
+  .gitignore:2:/target	target/x
+  commit cf1cbeeafc2caa7ad5e4e1bc84de700c945ce85e
+  Author: Ann <ann@example.com>
+  Date:   Fri Jan 2 03:03:00 2026 +0000
+  
+      Add a note
+  
+  Notes:
+      a note
+  count: 0
+  in-pack: 15
+  packs: 1
+  prune-packable: 0
+  garbage: 0
+$ git bisect start -q topic main~1; git bisect reset -q; git bisect start; git bisect bad; git bisect good HEAD~1; git bisect reset
+  status: waiting for both good and bad commits
+  status: waiting for both good and bad commits
+  status: waiting for good commit(s), bad commit known
+  cf1cbeeafc2caa7ad5e4e1bc84de700c945ce85e is the first bad commit
+  commit cf1cbeeafc2caa7ad5e4e1bc84de700c945ce85e
+  Author: Ann <ann@example.com>
+  Date:   Fri Jan 2 03:03:00 2026 +0000
+  
+      Add a note
+  
+   note.txt | 1 +
+   1 file changed, 1 insertion(+)
+   create mode 100644 note.txt
+$ git -C nosuch status; echo $?; cd ..; git status; echo $?; git nosuch; echo $?; git commit --nosuch; echo $?
+  128
+  128
+  1
+  128
