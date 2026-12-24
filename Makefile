@@ -160,6 +160,7 @@ RUST_PANIC_RUNTIME_SRC := toolchain/ristux-panic-runtime.rs
 RUST_PANIC_RUNTIME_RLIB := $(RUST_STD_SYSROOT_TREE)/x86_64-unknown-ristux/lib/libristux_panic.rlib
 RUST_OFFICIAL_RUSTC := build/official-rust/bin/rustc
 RUST_OFFICIAL_CARGO := build/official-rust/bin/cargo
+RUST_OFFICIAL_TOOLS_STAMP := build/official-rust/tools.stamp
 RUST_OFFICIAL_SSH := build/official-rust/bin/ssh
 RUST_OFFICIAL_GIT_UPLOAD_PACK := build/official-rust/bin/git-upload-pack
 RUST_OFFICIAL_SYSROOT_TREE := build/official-rust/rustlib
@@ -220,13 +221,16 @@ $(RUST_STD_PROBE_ELF): $(RUST_STD_SYSROOT_STAMP)
 $(RUST_STD_CHECK_ELF): $(RUST_OVERLAY_TREE)/probe/std_check.rs $(RUST_STD_SYSROOT_STAMP)
 	scripts/build_official_rust_std_probe.sh $@ $<
 
-$(RUST_OFFICIAL_RUSTC): scripts/probe_rust_bootstrap_stage2.sh scripts/probe_rust_target.sh toolchain/rust-version userland/src/bin/ristux_ld.rs $(RUST_OVERLAY_INPUTS)
-	RISTUX_RUSTC_OUTPUT=$@ scripts/probe_rust_bootstrap_stage2.sh
+# One run builds both, because they share a build directory.
+$(RUST_OFFICIAL_TOOLS_STAMP): scripts/probe_rust_bootstrap_stage2.sh scripts/probe_rust_target.sh toolchain/rust-version userland/src/bin/ristux_ld.rs $(RUST_OVERLAY_INPUTS)
+	RISTUX_RUSTC_OUTPUT=$(RUST_OFFICIAL_RUSTC) RISTUX_CARGO_OUTPUT=$(RUST_OFFICIAL_CARGO) scripts/probe_rust_bootstrap_stage2.sh
+	touch $@
+	touch $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO)
+
+$(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO): $(RUST_OFFICIAL_TOOLS_STAMP)
+	@test -f $@ || { echo "$@ is missing; remove $< to build it again" >&2; exit 1; }
 
 rust-official-rustc: $(RUST_OFFICIAL_RUSTC)
-
-$(RUST_OFFICIAL_CARGO): scripts/probe_rust_bootstrap_stage2.sh scripts/probe_rust_target.sh toolchain/rust-version userland/src/bin/ristux_ld.rs $(RUST_OVERLAY_INPUTS)
-	RISTUX_RUSTC_OUTPUT=$(RUST_OFFICIAL_RUSTC) RISTUX_CARGO_OUTPUT=$@ scripts/probe_rust_bootstrap_stage2.sh
 
 rust-official-cargo: $(RUST_OFFICIAL_CARGO)
 
