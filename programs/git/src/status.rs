@@ -24,6 +24,22 @@ const KNOWN: Known = Known {
 };
 
 pub fn run(words: &[String]) -> Result {
+    run_with(words, &[])
+}
+
+/// What `git commit` says when there is nothing to commit, which is not quite the same.
+pub fn run_for_commit(words: &[String], is_amend: bool) -> Result {
+    let hint =
+        "  (use \"git pull\" if you want to integrate the remote branch with yours)\n".to_owned();
+    let nothing = "nothing to commit, working tree clean\n".to_owned();
+    let mut changes = vec![(hint, "")];
+    if is_amend {
+        changes.push((nothing, "No changes\n"));
+    }
+    run_with(words, &changes)
+}
+
+fn run_with(words: &[String], changes: &[(String, &str)]) -> Result {
     let words = KNOWN.read(words)?;
     let git = Git::with_files()?;
     let mode = match words.state("untracked-files") {
@@ -73,7 +89,7 @@ pub fn run(words: &[String]) -> Result {
             false => form.short(&state, shows_branch, &mut out)?,
         }
     }
-    std::io::stdout().write_all(&out)?;
+    std::io::stdout().write_all(&changed(out, changes))?;
     Ok(())
 }
 
@@ -266,6 +282,11 @@ fn branch_line(git: &Git) -> Result<String> {
         }
     }
     Ok(line)
+}
+
+fn changed(text: Vec<u8>, changes: &[(String, &str)]) -> Vec<u8> {
+    let replace = |text: Vec<u8>, (old, new): &(String, &str)| text.replace(old, new);
+    changes.iter().fold(text, replace)
 }
 
 /// What is said about the branch that the current one follows.

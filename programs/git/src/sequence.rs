@@ -9,13 +9,14 @@ use gix::{
 
 use crate::{
     changes::Filter,
-    commit::{Also, add_trailer},
+    commit::Also,
     index::Index,
     merge::{Favor, Labels, conflicts_text},
     pretty::Commit,
     repository::Git,
     revisions::{Order, Walk, sort, title_and_body},
     stop::{Result, Stop, fatal},
+    trailers,
     words::{Known, Style, Words},
 };
 
@@ -474,14 +475,14 @@ impl Series {
             text.push('\n');
         }
         if self.names_origin {
-            add_trailer(
+            trailers::add(
                 &mut text,
                 &format!("(cherry picked from commit {})", commit.id),
             );
         }
         if self.signs_off {
             let who = self.git.person("COMMITTER")?;
-            add_trailer(
+            trailers::add(
                 &mut text,
                 &format!("Signed-off-by: {} <{}>", who.name, who.email),
             );

@@ -862,7 +862,7 @@ pub fn merge(
     if words.has("signoff") {
         let who = git.person("COMMITTER")?;
         let line = format!("Signed-off-by: {} <{}>", who.name, who.email);
-        crate::commit::add_trailer(&mut message, &line);
+        crate::trailers::add(&mut message, &line);
     }
     let stops = !merged.conflicts.is_empty() || words.state("commit") == Some(false) || is_squash;
     if stops {

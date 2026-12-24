@@ -21,7 +21,7 @@ use crate::{
     words::{Known, Style, Words},
 };
 
-const OPTIONS: &str = with_diff_options!(
+pub const OPTIONS: &str = with_diff_options!(
     "#/!max-count= n/!max-count= /!skip= /!since= /!after= /!until= /!before= /!author= \
      /!committer= /!grep= i/regexp-ignore-case E/extended-regexp F/fixed-strings P/perl-regexp \
      /basic-regexp /all-match /invert-grep /merges /no-merges /!min-parents= /!max-parents= \
@@ -463,7 +463,7 @@ impl<'a> Log<'a> {
 }
 
 /// Reads the options and gives the commits to begin with.
-fn start(git: &Git, words: &Words) -> Result<(Vec<Tip>, Vec<String>)> {
+pub fn start(git: &Git, words: &Words) -> Result<(Vec<Tip>, Vec<String>)> {
     let (mut tips, paths) = git.split_words(words)?;
     let names_some = ["all", "branches", "tags", "remotes", "glob"];
     if tips.is_empty() && !names_some.iter().any(|name| words.has(name)) {
@@ -498,7 +498,7 @@ fn number(words: &Words, name: &str) -> Result<Option<usize>> {
 }
 
 /// Goes through the commits that are asked for, in their order.
-fn each(
+pub fn each(
     git: &Git,
     words: &Words,
     tips: &[Tip],
@@ -1126,6 +1126,14 @@ const SHORTLOG: Known = Known {
     style: Style::Usual,
 };
 
+/// A title without the `[PATCH 1/2]` before it.
+pub fn listed_title(title: &gix::bstr::BStr) -> &gix::bstr::BStr {
+    let end = title
+        .find_byte(b']')
+        .filter(|_| title.starts_with(b"[PATCH"));
+    title[end.map_or(0, |end| end + 1)..].trim_start().as_bstr()
+}
+
 pub fn shortlog(words: &[String]) -> Result {
     use std::io::{IsTerminal, Read};
     let words = SHORTLOG.read(words)?;
@@ -1158,7 +1166,10 @@ pub fn shortlog(words: &[String]) -> Result {
                     true => format!("{} <{}>", shown.name, shown.email).into_bytes(),
                     false => shown.name.to_vec(),
                 };
-                by_person.entry(name).or_default().push(title.trim().into());
+                by_person
+                    .entry(name)
+                    .or_default()
+                    .push(listed_title(title.trim().as_bstr()).to_owned());
             }
         }
     } else {
@@ -1178,7 +1189,10 @@ pub fn shortlog(words: &[String]) -> Result {
                 false => person.name.to_vec(),
             };
             let (title, _) = crate::revisions::title_and_body(commit.message.as_bstr());
-            by_person.entry(name).or_default().push(title);
+            by_person
+                .entry(name)
+                .or_default()
+                .push(listed_title(title.as_bstr()).to_owned());
             Ok((true, None))
         })?;
     }

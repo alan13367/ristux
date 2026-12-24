@@ -1401,7 +1401,7 @@ pub fn tag(words: &[String]) -> Result {
         for trailer in words.values("trailer") {
             let (key, value) = trailer.split_once([':', '=']).unwrap_or((trailer, ""));
             let line = format!("{}: {}", key.trim(), value.trim());
-            crate::commit::add_trailer(&mut text, &line);
+            crate::trailers::add(&mut text, &line);
         }
         let text = crate::commit::tidy(&text, cleanup);
         if text.is_empty() && messages.is_empty() {

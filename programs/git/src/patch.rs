@@ -611,8 +611,9 @@ impl Git {
                 'D' => writeln!(out, " delete mode {old:06o} {name}")?,
                 letter @ ('R' | 'C') => {
                     let what = if letter == 'R' { "rename" } else { "copy" };
-                    let from = pair.old.as_ref().map(|old| old.path.to_string());
-                    let names = between_names(&from.unwrap_or_default(), &name.to_string());
+                    let from = pair.old.as_ref().map(|old| old.path.as_bstr());
+                    let from = names::quote(from.unwrap_or_default(), quotes_all, false);
+                    let names = between_names(&from.to_string(), &name.to_string());
                     writeln!(out, " {what} {names} ({}%)", pair.percent())?;
                     if old != new {
                         writeln!(out, " mode change {old:06o} => {new:06o}")?;
@@ -1286,7 +1287,10 @@ fn write_binary(loaded: &Loaded, out: &mut Vec<u8>) -> Result {
         let mut packer =
             flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         packer.write_all(content)?;
-        for line in packer.finish()?.chunks(52) {
+        let mut packed = packer.finish()?;
+        // The usual way to pack, as zlib names it.
+        packed[1] = 0x9c;
+        for line in packed.chunks(52) {
             let len = line.len() as u8;
             out.push(if len <= 26 {
                 b'A' + len - 1

@@ -12,7 +12,7 @@ use gix::{
 
 use crate::{
     changes::{Filter, Source},
-    commit::{Also, Cleanup, add_trailer, run_with, tidy},
+    commit::{Also, Cleanup, run_with, tidy},
     index::Index,
     merge::{Favor, conflicts_text},
     patch::Shape,
@@ -21,6 +21,7 @@ use crate::{
     revisions::{Order, Walk, sort, title_and_body},
     sequence::{Outcome, Replay, action, favor_of},
     stop::{Result, Stop, error, fatal},
+    trailers,
     words::{Known, Style, Words},
 };
 
@@ -1439,7 +1440,7 @@ impl Rebase {
         }
         if self.signs_off {
             let who = git.person("COMMITTER")?;
-            add_trailer(
+            trailers::add(
                 &mut message,
                 &format!("Signed-off-by: {} <{}>", who.name, who.email),
             );

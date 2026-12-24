@@ -2,6 +2,7 @@
 //! Git 2.47, because people and agents read them, and scripts take them apart.
 
 mod add;
+mod am;
 mod apply;
 mod blame;
 mod changes;
@@ -16,9 +17,11 @@ mod grep;
 mod index;
 mod init;
 mod keep;
+mod letter;
 mod lines;
 mod listing;
 mod log;
+mod mail;
 mod merge;
 mod meter;
 mod moves;
@@ -46,6 +49,7 @@ mod state;
 mod status;
 mod stop;
 mod switch;
+mod trailers;
 mod web;
 mod wire;
 mod words;
@@ -99,6 +103,7 @@ type Command = fn(&[String]) -> Result;
 /// The commands, with a line about each for `git help`.
 const COMMANDS: &[(&str, Command, &str)] = &[
     ("add", add::add, "Add file contents to the index"),
+    ("am", am::run, "Apply a series of patches from a mailbox"),
     (
         "annotate",
         blame::annotate,
@@ -222,6 +227,11 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         "Output information on each ref",
     ),
     (
+        "format-patch",
+        mail::format,
+        "Prepare patches for e-mail submission",
+    ),
+    (
         "fsck",
         keep::fsck,
         "Verifies the connectivity and validity of the objects in the database",
@@ -257,6 +267,16 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         "ls-tree",
         listing::ls_tree,
         "List the contents of a tree object",
+    ),
+    (
+        "mailinfo",
+        letter::info_command,
+        "Extracts patch and authorship from a single e-mail message",
+    ),
+    (
+        "mailsplit",
+        letter::split_command,
+        "Simple UNIX mbox splitter program",
     ),
     (
         "maintenance",

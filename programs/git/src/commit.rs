@@ -18,6 +18,7 @@ use crate::{
     state::{State, Untracked},
     status,
     stop::{About, Result, Stop, fatal},
+    trailers,
     words::{Known, Style, Words},
 };
 
@@ -81,25 +82,6 @@ pub fn tidy(text: &str, cleanup: Cleanup) -> String {
         tidied.push('\n');
     }
     tidied
-}
-
-/// Adds a line such as `Signed-off-by: ...` to the end of a message, unless it is there.
-pub fn add_trailer(message: &mut String, line: &str) {
-    while message.ends_with("\n\n") {
-        message.pop();
-    }
-    if !message.is_empty() && !message.ends_with('\n') {
-        message.push('\n');
-    }
-    let trailers = crate::pretty::trailers(message.as_bytes().as_bstr(), "trailers");
-    if trailers.lines().last() == Some(line) {
-        return;
-    }
-    if trailers.is_empty() {
-        message.push('\n');
-    }
-    message.push_str(line);
-    message.push('\n');
 }
 
 impl Git {
@@ -626,9 +608,9 @@ fn commit(git: &Git, words: &Words, also: &Also) -> Result {
             },
         };
         let has_short = words.has("short") || words.has("porcelain");
-        if is_amend && !is_dry && !words.has("quiet") {
-            status_of(git, untracked, has_short)?;
-            println!(
+        if is_amend && !is_dry {
+            status_of(untracked, has_short, is_amend)?;
+            eprintln!(
                 "You asked to amend the most recent commit, but doing so would make\n\
                  it empty. You can repeat your command with --allow-empty, or you can\n\
                  remove the commit entirely with \"git reset HEAD^\"."
@@ -642,9 +624,7 @@ fn commit(git: &Git, words: &Words, also: &Also) -> Result {
             );
             eprintln!("Otherwise, please use 'git cherry-pick --skip'");
         }
-        if !words.has("quiet") || is_dry {
-            status_of(git, untracked, has_short)?;
-        }
+        status_of(untracked, has_short, is_amend)?;
         return match has_nothing {
             true => Err(Stop::Status(1)),
             false => Ok(()),
@@ -679,14 +659,14 @@ fn commit(git: &Git, words: &Words, also: &Also) -> Result {
     }
     for text in words.values("trailer") {
         let (key, value) = text.split_once([':', '=']).unwrap_or((text, ""));
-        add_trailer(
+        trailers::add(
             &mut draft.text,
             &format!("{}: {}", key.trim(), value.trim()),
         );
     }
     if words.has("signoff") {
         let who = git.person("COMMITTER")?;
-        add_trailer(
+        trailers::add(
             &mut draft.text,
             &format!("Signed-off-by: {} <{}>", who.name, who.email),
         );
@@ -810,15 +790,14 @@ fn commit(git: &Git, words: &Words, also: &Also) -> Result {
     Ok(())
 }
 
-fn status_of(git: &Git, untracked: Untracked, is_short: bool) -> Result {
+fn status_of(untracked: Untracked, is_short: bool, is_amend: bool) -> Result {
     let words: Vec<String> = match (is_short, untracked) {
         (true, _) => vec!["--short".into()],
         (_, Untracked::No) => vec!["-uno".into()],
         (_, Untracked::All) => vec!["-uall".into()],
         _ => Vec::new(),
     };
-    let _ = git;
-    status::run(&words)
+    status::run_for_commit(&words, is_amend)
 }
 
 #[cfg(test)]
@@ -831,18 +810,5 @@ mod tests {
         assert_eq!(tidy(text, Cleanup::Strip), "Title\n\nBody\n");
         assert_eq!(tidy(text, Cleanup::Whitespace), "Title\n\n# note\nBody\n");
         assert_eq!(tidy("", Cleanup::Strip), "");
-    }
-
-    #[test]
-    fn trailers_are_added() {
-        let mut message = String::from("Title\n");
-        add_trailer(&mut message, "Signed-off-by: A <a@b>");
-        assert_eq!(message, "Title\n\nSigned-off-by: A <a@b>\n");
-        add_trailer(&mut message, "Signed-off-by: A <a@b>");
-        add_trailer(&mut message, "Acked-by: B <b@b>");
-        assert_eq!(
-            message,
-            "Title\n\nSigned-off-by: A <a@b>\nAcked-by: B <b@b>\n"
-        );
     }
 }

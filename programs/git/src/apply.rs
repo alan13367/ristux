@@ -24,7 +24,7 @@ use crate::{
     repository::Git,
     spaces::{Rule, is_blank},
     stop::{About, Result, Stop, fatal},
-    words::{Known, Style},
+    words::{Known, Style, Words},
 };
 
 const KNOWN: Known = Known {
@@ -176,7 +176,6 @@ struct Done {
     content: Option<Vec<u8>>,
     mode: u32,
     failed: Vec<usize>,
-    is_refused: bool,
     /// The versions of a file with a conflict.
     stages: Option<[Option<ObjectId>; 3]>,
 }
@@ -1077,6 +1076,18 @@ impl Patch {
 }
 
 impl Applier<'_, '_> {
+    fn complain(&self, what: &str) {
+        if !self.way.is_quiet {
+            eprintln!("error: {what}");
+        }
+    }
+
+    fn report(&self, err: &Stop) {
+        if !self.way.is_quiet {
+            err.report();
+        }
+    }
+
     fn place(&self, name: &BStr) -> Result<PathBuf> {
         Ok(self.top.join(gix::path::from_bstr(name)?))
     }
@@ -1256,7 +1267,6 @@ impl Applier<'_, '_> {
             content: None,
             mode: new_mode,
             failed: Vec::new(),
-            is_refused: false,
             stages: None,
         };
         let not_applied = || refuse(format!("{name}: patch does not apply"));
@@ -1277,7 +1287,7 @@ impl Applier<'_, '_> {
                     Ok(Some(content)) => content,
                     Ok(None) => return not_applied(),
                     Err(err) => {
-                        err.report();
+                        self.report(&err);
                         return not_applied();
                     }
                 }
@@ -1285,7 +1295,7 @@ impl Applier<'_, '_> {
         };
         if patch.is_gone() {
             if !after.is_empty() {
-                eprintln!("error: removal patch leaves file contents");
+                self.complain(&format!("removal patch leaves file contents"));
                 return not_applied();
             }
         } else {
@@ -1328,7 +1338,7 @@ impl Applier<'_, '_> {
             } else {
                 hunk.old.0
             };
-            eprintln!("error: patch failed: {name}:{line}");
+            self.complain(&format!("patch failed: {name}:{line}"));
             if !self.way.rejects {
                 return Ok(None);
             }
@@ -1407,7 +1417,9 @@ impl Applier<'_, '_> {
             false => git.find(&patch.old_id).filter(|id| git.is_blob(*id)),
         };
         let Some(base) = base else {
-            eprintln!("error: repository lacks the necessary blob to perform 3-way merge.");
+            self.complain(&format!(
+                "repository lacks the necessary blob to perform 3-way merge."
+            ));
             return Ok(None);
         };
         if is_there && !self.way.is_quiet {
@@ -1423,8 +1435,8 @@ impl Applier<'_, '_> {
         let ours = match self.before(&old, &Patch::default()) {
             Ok((content, _)) => content,
             Err(err) => {
-                err.report();
-                eprintln!("error: cannot read the current contents of '{old}'");
+                self.report(&err);
+                self.complain(&format!("cannot read the current contents of '{old}'"));
                 return Ok(None);
             }
         };
@@ -1582,7 +1594,7 @@ impl Applier<'_, '_> {
         path.push(".rej");
         if let Err(err) = fs::write(&path, out) {
             let why = ristux_programs::describe(&err);
-            eprintln!("error: cannot open {name}.rej: {why}");
+            self.complain(&format!("cannot open {name}.rej: {why}"));
         }
         Ok(true)
     }
@@ -1736,6 +1748,72 @@ fn report_spaces(spaces: &Spaces, has_written: bool) -> Result {
     Ok(())
 }
 
+/// Applies a patch to those versions of files that it names itself. Gives their tree, and the tree
+/// with the changes if all of them fit.
+pub fn apply_to_known(
+    git: &Git,
+    source: &str,
+    text: &[u8],
+    way: &Way,
+) -> Result<(ObjectId, Option<ObjectId>)> {
+    let way = Way {
+        with_index: false,
+        only_index: true,
+        rejects: false,
+        ..way.clone()
+    };
+    let spaces = Spaces {
+        rule: Rule::of(Some(git)),
+        way: &way,
+        source: Cell::new(source),
+        errors: Cell::new(0),
+        fixed: Cell::new(0),
+    };
+    let patches = read_all(text, &spaces)?;
+    let mut index = Index::of_tree(git, None)?;
+    for patch in &patches {
+        let Some(name) = patch.old_name.as_ref() else {
+            continue;
+        };
+        let known = git.find(&patch.old_id).filter(|id| git.is_blob(*id));
+        let found = match known {
+            Some(id) => Some((patch.old_mode.unwrap_or(0o100644), id)),
+            // Without changes to the content, any version does.
+            None if patch.hunks.is_empty() && !patch.is_binary => {
+                let now = Index::read(git)?;
+                now.get(name.as_bstr()).map(|entry| (entry.mode, entry.id))
+            }
+            None => None,
+        };
+        let Some((mode, id)) = found else {
+            if patch.hunks.is_empty() && !patch.is_binary {
+                return complain(format!(
+                    "mode change for {name}, which is not in current HEAD"
+                ));
+            }
+            return complain(format!("sha1 information is lacking or useless ({name})."));
+        };
+        index.set(name.as_bstr(), Entry::new(mode, id));
+    }
+    let base = index.write_tree(git)?;
+    let mut applier = Applier {
+        spaces: &spaces,
+        leaving: HashSet::new(),
+        git: Some(git),
+        way: &way,
+        top: PathBuf::new(),
+        index: Some(index),
+        earlier: HashMap::new(),
+    };
+    if applier.apply(&patches, &mut true).is_err() {
+        return Ok((base, None));
+    }
+    report_spaces(&spaces, true)?;
+    let index = applier.index.take();
+    let after = index.map(|index| index.write_tree(git)).transpose()?;
+    Ok((base, after))
+}
+
 impl Applier<'_, '_> {
     /// Applies the patches of one text. Says whether there were conflicts.
     fn apply(&mut self, patches: &[Patch], writes: &mut bool) -> Result<bool> {
@@ -1749,7 +1827,7 @@ impl Applier<'_, '_> {
             match self.check(patch) {
                 Ok(done) => results.push(Some(done)),
                 Err(Stop::Error(why, 1)) => {
-                    eprintln!("error: {why}");
+                    self.complain(&format!("{why}"));
                     results.push(None);
                 }
                 Err(err) => return Err(err),
@@ -1914,10 +1992,12 @@ fn show_summary(patches: &[Patch], out: &mut Vec<u8>) -> Result {
     Ok(())
 }
 
-/// `git apply`
-pub fn run(words: &[String]) -> Result {
-    let words = KNOWN.read(words)?;
-    let git = Git::open().ok();
+/// How patches are applied with some options, also for other commands.
+pub fn way(git: Option<&Git>, words: &[String]) -> Result<Way> {
+    way_of(git, &KNOWN.read(words)?)
+}
+
+fn way_of(git: Option<&Git>, words: &Words) -> Result<Way> {
     let has = |name: &str| words.has(name);
     let number = |name: &str| -> Result<Option<usize>> {
         match words.value(name).map(str::parse) {
@@ -1929,7 +2009,7 @@ pub fn run(words: &[String]) -> Result {
             )),
         }
     };
-    let setting = git.as_ref().and_then(|git| git.setting("apply.whitespace"));
+    let setting = git.and_then(|git| git.setting("apply.whitespace"));
     let on_space = words.value("whitespace").map(str::to_owned).or(setting);
     let on_space = match on_space.as_deref() {
         None | Some("warn") => OnSpace::Warn,
@@ -1966,7 +2046,7 @@ pub fn run(words: &[String]) -> Result {
             name.unwrap_or_default()
         ));
     }
-    let way = Way {
+    Ok(Way {
         strip: number("p")?,
         directory: words.value("directory").unwrap_or_default().into(),
         with_index: has("index") || has("3way") && !has("cached"),
@@ -1999,7 +2079,15 @@ pub fn run(words: &[String]) -> Result {
             .as_ref()
             .map(|git| git.prefix.clone())
             .unwrap_or_default(),
-    };
+    })
+}
+
+/// `git apply`
+pub fn run(words: &[String]) -> Result {
+    let words = KNOWN.read(words)?;
+    let git = Git::open().ok();
+    let way = way_of(git.as_ref(), &words)?;
+    let has = |name: &str| words.has(name);
     let mut texts = Vec::new();
     for name in &words.operands {
         if name == "-" {
@@ -2031,6 +2119,10 @@ pub fn run(words: &[String]) -> Result {
         Ok(())
     });
     std::io::stdout().write_all(&out)?;
+    let result = match result {
+        Err(Stop::Error(_, status)) if way.is_quiet => Err(Stop::Status(status)),
+        result => result,
+    };
     match result? {
         true => Ok(()),
         false => Err(Stop::Status(1)),

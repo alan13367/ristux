@@ -219,6 +219,25 @@ impl Git {
             Some(InProgress::Rebase | InProgress::RebaseInteractive) => {
                 self.rebasing(has_conflicts)
             }
+            Some(InProgress::ApplyMailbox) => {
+                let patch = std::fs::metadata(self.own("rebase-apply/patch"));
+                let is_empty = patch.is_ok_and(|patch| patch.len() == 0);
+                let mut lines = vec!["You are in the middle of an am session.".into()];
+                if is_empty {
+                    lines.push("The current patch is empty.".into());
+                } else {
+                    let how = "  (fix conflicts and then run \"git am --continue\")";
+                    lines.push(how.into());
+                }
+                lines.push("  (use \"git am --skip\" to skip this patch)".into());
+                if is_empty {
+                    let how =
+                        "  (use \"git am --allow-empty\" to record this patch as an empty commit)";
+                    lines.push(how.into());
+                }
+                lines.push("  (use \"git am --abort\" to restore the original branch)".into());
+                lines
+            }
             Some(_) => return Ok(()),
         };
         for line in lines {

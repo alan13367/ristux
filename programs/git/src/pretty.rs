@@ -464,7 +464,16 @@ impl Pretty<'_> {
             return Ok(());
         }
         if self.layout == Layout::Mail {
-            text += &mail_head(&commit, &title.to_str_lossy(), "[PATCH]");
+            text += &mail_head(&MailHead {
+                id: commit.id.to_string(),
+                above: "",
+                from: &commit.author,
+                date: &commit.author,
+                title: &title.to_str_lossy(),
+                prefix: "[PATCH]",
+                has_signs: !commit.message.is_ascii(),
+                below: "",
+            });
             text.push('\n');
             let body: Vec<&[u8]> = body.lines().map(|line| line.trim_end()).collect();
             if !body.is_empty() {
@@ -680,16 +689,8 @@ impl Pretty<'_> {
             'p' => return one(ids(&commit.parents, true)),
             's' => return Ok(Some((title.to_vec(), 1))),
             'f' => {
-                let mut text = String::new();
-                for letter in title.to_str_lossy().chars() {
-                    match letter {
-                        '.' if text.ends_with('.') => {}
-                        'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '_' => text.push(letter),
-                        _ if text.ends_with('-') || text.is_empty() => {}
-                        _ => text.push('-'),
-                    }
-                }
-                return one(text.trim_end_matches(['-', '.']).to_owned());
+                let line = commit.message.trim_start().lines().next();
+                return one(file_name_of(&line.unwrap_or_default().to_str_lossy()));
             }
             'b' => return Ok(Some((body.to_vec(), 1))),
             'B' => return Ok(Some((commit.message.to_vec(), 1))),
@@ -777,7 +778,9 @@ impl Pretty<'_> {
                 let inner = &name[1..end];
                 let text = match inner.split(':').next().unwrap_or_default() {
                     "decorate" => self.names(commit.id, false),
-                    "trailers" => trailers(commit.message.as_bstr(), inner),
+                    "trailers" => {
+                        crate::trailers::show(&commit.message.as_bstr().to_str_lossy(), inner)
+                    }
                     _ => return Ok(None),
                 };
                 return Ok(Some((text.into_bytes(), end + 1)));
@@ -818,43 +821,78 @@ impl Pretty<'_> {
     }
 }
 
+/// What the first lines of a mail with a patch say.
+pub struct MailHead<'a> {
+    pub id: String,
+    /// Lines that come before all others.
+    pub above: &'a str,
+    pub from: &'a Person,
+    /// The person whose time it is.
+    pub date: &'a Person,
+    pub title: &'a str,
+    pub prefix: &'a str,
+    /// Whether the text has other signs than those of ASCII.
+    pub has_signs: bool,
+    /// Lines that come after the title.
+    pub below: &'a str,
+}
+
 /// The lines before the text of a mail with a patch.
-pub fn mail_head(commit: &Commit, title: &str, prefix: &str) -> String {
+pub fn mail_head(mail: &MailHead) -> String {
     let date = Dates {
         style: DateStyle::Mail,
         is_local: false,
     };
-    let name = commit.author.name.to_str_lossy();
-    let name = match name.is_ascii() {
+    let name = mail.from.name.to_str_lossy();
+    // What looks like encoded text is encoded, so that it is not read as such.
+    let is_plain = |text: &str| text.is_ascii() && !text.contains("=?") && !text.contains('\n');
+    let name = match is_plain(&name) {
         true if name.contains(|sign| "()<>[]:;@\\,.\"".contains(sign)) => {
             format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
         }
         true => name.into_owned(),
-        false => encoded(&name, 6),
+        false => encoded(&name, 6, true),
     };
+    let (title, prefix) = (mail.title, mail.prefix);
     let start = if prefix.is_empty() {
         String::new()
     } else {
         format!("{prefix} ")
     };
-    let title = match title.is_ascii() {
+    let title = match is_plain(title) {
         true => folded(&format!("Subject: {start}{title}"), 78),
-        false => format!("Subject: {start}{}", encoded(title, 9 + start.len())),
+        false => format!("Subject: {start}{}", encoded(title, 9 + start.len(), false)),
     };
     let last_line = name.rsplit('\n').next().unwrap_or_default().len();
-    let is_long = 6 + last_line + 3 + commit.author.email.len() > 78;
+    let is_long = 6 + last_line + 3 + mail.from.email.len() > 78;
     let mut head = format!(
-        "From {} Mon Sep 17 00:00:00 2001\nFrom: {name}{} <{}>\nDate: {}\n{title}\n",
-        commit.id,
+        "From {} Mon Sep 17 00:00:00 2001\n{}From: {name}{} <{}>\nDate: {}\n{title}\n",
+        mail.id,
+        mail.above,
         if is_long { "\n" } else { "" },
-        commit.author.email,
-        date.show(commit.author.time, commit.author.zone)
+        mail.from.email,
+        date.show(mail.date.time, mail.date.zone)
     );
-    if !commit.message.is_ascii() {
+    if mail.has_signs {
         head += "MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n\
                  Content-Transfer-Encoding: 8bit\n";
     }
-    head
+    head + mail.below
+}
+
+/// A title as a part of the name of a file.
+pub fn file_name_of(title: &str) -> String {
+    let mut text = String::new();
+    for letter in title.chars() {
+        match letter {
+            '.' if text.ends_with('.') => {}
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '_' => text.push(letter),
+            _ if text.ends_with('-') || text.is_empty() => {}
+            _ => text.push('-'),
+        }
+    }
+    text.truncate(text.trim_end_matches(['-', '.']).len());
+    text
 }
 
 /// Breaks a line where it has spaces. The next ones begin with a space.
@@ -877,14 +915,17 @@ fn folded(text: &str, width: usize) -> String {
 }
 
 /// Writes text with other letters for a line of a mail, as RFC 2047 says.
-fn encoded(text: &str, start: usize) -> String {
+fn encoded(text: &str, start: usize, is_name: bool) -> String {
     const LONGEST: usize = 76;
     let mut line = String::from("=?UTF-8?q?");
     let mut column = start + line.len();
     for letter in text.chars() {
         let mut bytes = [0; 4];
         let bytes = letter.encode_utf8(&mut bytes).as_bytes();
-        let is_plain = letter.is_ascii_graphic() && !"=?_".contains(letter);
+        let is_plain = match is_name {
+            true => letter.is_ascii_alphanumeric() || "!*+-/".contains(letter),
+            false => letter.is_ascii_graphic() && !"=?_".contains(letter),
+        };
         let shown: String = match is_plain {
             true => letter.into(),
             false => bytes.iter().map(|byte| format!("={byte:02X}")).collect(),
@@ -897,45 +938,6 @@ fn encoded(text: &str, start: usize) -> String {
         line += &shown;
     }
     line + "?="
-}
-
-/// Lines such as `Signed-off-by: ...` at the end of a message.
-pub fn trailers(message: &BStr, options: &str) -> String {
-    let text = message.to_str_lossy();
-    let last = text.trim_end().rsplit("\n\n").next().unwrap_or_default();
-    let is_one = |line: &str| {
-        line.split_once(':').is_some_and(|(key, _)| {
-            !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        })
-    };
-    if !text.contains("\n\n") || !last.lines().any(is_one) {
-        return String::new();
-    }
-    let options = options.split_once(':').map_or("", |parts| parts.1);
-    let option = |name: &str| {
-        let mut all = options.split(',');
-        all.find_map(|one| one.strip_prefix(name)?.strip_prefix('=').map(str::to_owned))
-    };
-    let (key, separator) = (option("key"), option("separator"));
-    let only_value = options
-        .split(',')
-        .any(|one| one == "valueonly" || one == "valueonly=true");
-    let mut found = Vec::new();
-    for line in last.lines().filter(|line| is_one(line)) {
-        let (name, value) = line.split_once(':').unwrap_or((line, ""));
-        let wanted = key.as_deref().map(|key| key.trim_end_matches(':'));
-        if wanted.is_none_or(|key| key.eq_ignore_ascii_case(name)) {
-            found.push(if only_value {
-                value.trim().into()
-            } else {
-                line.to_owned()
-            });
-        }
-    }
-    match separator {
-        Some(separator) => found.join(&separator.replace("%x2C", ",").replace("%n", "\n")),
-        None => found.iter().map(|line| format!("{line}\n")).collect(),
-    }
 }
 
 /// The code of a color such as `bold red` or `#ff0000`.
