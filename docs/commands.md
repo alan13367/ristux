@@ -107,6 +107,11 @@ Each command runs in a new directory with the same files, which are listed in
 `command_check --record FILE` on Debian with the GNU tools, `rg`, `fd`, and `jq`. Do not
 record on Ristux: the list would then only say what Ristux does already.
 
+`su` and `sudo` have a list of their own, `rootfs/testdata/accounts.txt`, because they need
+users: `scripts/quick_fixture.sh accounts` makes them first. `sudo` lets the members of the
+group `sudo` do everything after they typed their password. There is no `/etc/sudoers`, and it
+asks each time. `-e`, `-A`, `-R`, `-T`, and those for SELinux are missing.
+
 The parts that need no Ristux also have unit tests. They run on the development
 computer, for example with
 `cargo test --lib --manifest-path programs/Cargo.toml --target aarch64-apple-darwin`.

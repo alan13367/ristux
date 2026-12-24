@@ -1,0 +1,237 @@
+# What `su` and `sudo` do, recorded on Debian. This needs the users ana and bob, both with the
+# password "secret", and ana in the group `sudo`: see `accounts` in scripts/quick_fixture.sh.
+% ask() { local user=$1; shift; su "$user" -c "$(printf 'cd /tmp; FOO=bar; export FOO; printf "secret\\n" | %s' "$1")" 2>&1; }
+
+$ su ana -c 'cd /tmp; sudo -n true' 2>&1
+  sudo: a password is required
+= 1
+
+$ ask ana "sudo -k -S id -un"
+  [sudo] password for ana: root
+
+$ ask ana "sudo -k -S -p '' id -un"
+  root
+
+$ ask ana "sudo -k -S -p 'Say %p: ' id -un"
+  Say ana: root
+
+$ ask ana "sudo -k -S -p '' -u bob id -un"
+  bob
+
+$ ask ana "sudo -k -S -p '' -ubob id -un"
+  bob
+
+$ ask ana "sudo -k -S -p '' --user=bob id -un"
+  bob
+
+$ ask ana "sudo -k -S -p '' -u '#0' id -un"
+  root
+
+$ ask ana "sudo -k -S -p '' -g audio id -gn"
+  audio
+
+$ ask ana "sudo -k -S -p '' pwd"
+  /tmp
+
+$ ask ana "sudo -k -S -p '' env | grep -v '^PATH\|^TERM\|^LANG\|^LC_\|^MAIL\|COMMAND\|ID=' | sort"
+  HOME=/root
+  LOGNAME=root
+  SHELL=/bin/bash
+  SUDO_HOME=/home/ana
+  SUDO_USER=ana
+  TZ=UTC
+  USER=root
+
+$ ask ana "sudo -k -S -p '' A=1 B=2 sh -c 'echo \$A \$B \$FOO'"
+  1 2
+
+$ ask ana "sudo -k -S -p '' -E sh -c 'echo \$FOO'"
+  bar
+
+$ ask ana "sudo -k -S -p '' --preserve-env=FOO sh -c 'echo \$FOO \$HOME'"
+  bar /root
+
+$ ask ana "sudo -k -S -p '' -i pwd"
+  /root
+
+$ ask ana "sudo -k -S -p '' -i sh -c 'echo \"\$HOME \$0\"'"
+  /root -bash
+
+$ ask ana "sudo -k -S -p '' -s echo 'a  b' '\$HOME' '*' ';'"
+  a  b /root * ;
+
+$ ask ana "sudo -k -S -p '' -s pwd"
+  /tmp
+
+$ ask ana "sudo -k -S -p '' -u bob sh -c 'echo \$HOME \$USER \$LOGNAME \$SUDO_USER'"
+  /home/bob bob bob ana
+
+$ ask ana "sudo -k -S -p '' -- echo -n x"
+  x
+\
+
+$ ask ana "sudo -k -S -p '' nosuch"
+  sudo: nosuch: command not found
+= 1
+
+$ ask ana "sudo -k -S -p '' /tmp"
+  sudo: /tmp: command not found
+= 1
+
+$ ask ana "sudo -k -S -p '' /nosuch/file"
+  sudo: /nosuch/file: command not found
+= 1
+
+$ ask ana "sudo -k -S -p '' sh -c 'exit 7'"
+= 7
+
+$ ask ana "sudo -k -S -p '' sh -c 'kill -9 \$\$'" > /dev/null
+= 137
+
+$ ask ana "sudo -S -p '' -v"
+
+$ ask ana "sudo -K"
+
+$ ask ana "sudo -k -S -p '' -i -s" | head -1
+  sudo: you may not specify both the -i and -s options
+
+$ ask ana "sudo -u" | head -1
+  sudo: option requires an argument -- 'u'
+
+$ ask ana "sudo --foo" | head -1
+  sudo: unrecognized option '--foo'
+
+$ ask ana "sudo -k -S -p '' sh -c 'id -un; exit 0' | cat"
+  root
+
+$ su ana -c 'printf "a\nsecret\nrest\n" | sudo -k -S -p "" cat' 2>&1
+  Sorry, try again.
+  rest
+
+$ su ana -c 'printf "a\nb\nc\n" | sudo -k -S -p "" id' 2>&1
+  Sorry, try again.
+  Sorry, try again.
+  sudo: 3 incorrect password attempts
+= 1
+
+$ su ana -c 'printf "a\n" | sudo -k -S -p "" id' 2>&1
+  Sorry, try again.
+  
+  sudo: no password was provided
+  sudo: 1 incorrect password attempt
+= 1
+
+$ su ana -c 'sudo -k -S -p "" id < /dev/null' 2>&1
+  
+  sudo: no password was provided
+  sudo: a password is required
+= 1
+
+$ su bob -c 'printf "secret\n" | sudo -k -S -p "" id' 2>&1 | grep -o 'bob is not in the sudoers file'
+  bob is not in the sudoers file
+
+$ sudo id -un
+  root
+
+$ sudo -u ana id -un
+  ana
+
+$ sudo -u ana -g audio id -gn
+  audio
+
+$ sudo -n -u ana -s 'id' -un
+  ana
+
+$ su ana -c pwd | sed 's/.*work/work/'
+  work
+
+$ su - ana -c pwd
+  /home/ana
+
+$ su -l ana -c 'echo $0 $HOME $USER $LOGNAME $SHELL'
+  -bash /home/ana ana ana /bin/bash
+
+$ su ana -c 'echo $0 $HOME $USER $LOGNAME $SHELL'
+  bash /home/ana ana ana /bin/bash
+
+$ su - ana -c 'echo "[$FOO]"'
+  []
+
+$ FOO=bar su ana -c 'echo "[$FOO]"'
+  [bar]
+
+$ su -c 'id -un' ana
+  ana
+
+$ su --command='id -un' ana
+  ana
+
+$ su --session-command 'id -un' ana
+  ana
+
+$ su -s /bin/sh ana -c 'echo $0'
+  sh
+
+$ su --shell=/bin/bash ana -c 'echo $0'
+  bash
+
+$ su -m ana -c 'echo $USER ${HOME##*/}'
+  work
+
+$ su -p ana -c 'echo $USER ${HOME##*/}'
+  work
+
+$ su -g audio ana -c 'id -gn'
+  audio
+
+$ su ana -c 'exit 3'
+= 3
+
+$ su ana -c 'kill -9 $$'
+= 137
+
+$ echo 'echo args $0 $1' > /tmp/su-args; su ana /tmp/su-args x
+  args /tmp/su-args x
+
+$ su -c 'echo $0 $1' ana zero one
+  zero one
+
+$ su nosuch 2>&1
+  su: user nosuch does not exist or the user entry does not contain all the required fields
+= 1
+
+$ su -c 2>&1
+  su: option requires an argument -- 'c'
+  Try 'su --help' for more information.
+= 1
+
+$ su --foo 2>&1
+  su: unrecognized option '--foo'
+  Try 'su --help' for more information.
+= 1
+
+$ su -Z 2>&1
+  su: invalid option -- 'Z'
+  Try 'su --help' for more information.
+= 1
+
+$ su ana -c 'su bob -c id < /dev/null' 2>&1
+  Password: su: Authentication failure
+= 1
+
+$ su ana -c 'printf "secret\n" | su bob -c "id -un"' 2>&1
+  Password: bob
+
+$ su ana -c 'printf "wrong\n" | su bob -c "id -un"' 2>&1
+  Password: su: Authentication failure
+= 1
+
+$ su ana -c 'printf "secret\n" | su -g audio bob -c id' 2>&1
+  su: only root can specify alternative groups
+= 1
+
+$ su ana -c 'printf "secret\nrest\n" | su bob -c cat' 2>&1
+  Password: rest
+
+$ printf 'id -un\n' | su ana
+  ana

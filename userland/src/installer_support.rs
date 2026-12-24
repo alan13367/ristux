@@ -19,16 +19,24 @@ const TERMIOS_SIZE: usize = 60;
 const TERMIOS_LFLAG: usize = 12;
 const ECHO: u32 = 0x0008;
 
+/// Keeps a terminal from showing what is typed.
 pub struct EchoGuard {
+    fd: i32,
     original: [u8; TERMIOS_SIZE],
     active: bool,
 }
 
 impl EchoGuard {
-    pub fn disable() -> Self {
+    /// Whether there is a terminal at all.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn disable(fd: i32) -> Self {
         let mut original = [0u8; TERMIOS_SIZE];
-        if sys::ioctl(0, TCGETS, original.as_mut_ptr() as usize) < 0 {
+        if sys::ioctl(fd, TCGETS, original.as_mut_ptr() as usize) < 0 {
             return Self {
+                fd,
                 original,
                 active: false,
             };
@@ -36,13 +44,15 @@ impl EchoGuard {
         let mut raw = original;
         let lflag = read_u32(&raw, TERMIOS_LFLAG) & !ECHO;
         raw[TERMIOS_LFLAG..TERMIOS_LFLAG + 4].copy_from_slice(&lflag.to_le_bytes());
-        if sys::ioctl(0, TCSETS, raw.as_ptr() as usize) < 0 {
+        if sys::ioctl(fd, TCSETS, raw.as_ptr() as usize) < 0 {
             return Self {
+                fd,
                 original,
                 active: false,
             };
         }
         Self {
+            fd,
             original,
             active: true,
         }
@@ -52,7 +62,7 @@ impl EchoGuard {
 impl Drop for EchoGuard {
     fn drop(&mut self) {
         if self.active {
-            let _ = sys::ioctl(0, TCSETS, self.original.as_ptr() as usize);
+            let _ = sys::ioctl(self.fd, TCSETS, self.original.as_ptr() as usize);
         }
     }
 }
@@ -98,28 +108,27 @@ pub fn cstr(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Reads a line from the standard input, or nothing at its end.
 pub fn read_line() -> Option<Vec<u8>> {
+    read_line_from(0)
+}
+
+/// One byte at a time, because what follows can be for somebody else.
+pub fn read_line_from(fd: i32) -> Option<Vec<u8>> {
     let mut line = Vec::new();
-    let mut buf = [0u8; 128];
+    let mut byte = [0];
     loop {
-        let n = sys::read(0, &mut buf);
-        if n < 0 {
-            return None;
-        }
-        if n == 0 {
-            return Some(line);
-        }
-        for &byte in &buf[..n as usize] {
-            if byte == b'\n' || byte == b'\r' {
-                return Some(line);
-            }
-            line.push(byte);
+        match sys::read(fd, &mut byte) {
+            1 if matches!(byte[0], b'\n' | b'\r') => return Some(line),
+            1 => line.push(byte[0]),
+            _ if line.is_empty() => return None,
+            _ => return Some(line),
         }
     }
 }
 
 pub fn read_password() -> Vec<u8> {
-    let _guard = EchoGuard::disable();
+    let _guard = EchoGuard::disable(0);
     read_line().unwrap_or_default()
 }
 

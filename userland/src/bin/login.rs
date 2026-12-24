@@ -35,7 +35,7 @@ fn main(_args: &[&[u8]]) -> i32 {
                     continue;
                 }
             }
-            run_shell(&account, true);
+            run_shell(&account);
             eprint(b"login: cannot start the shell\n");
             return 127;
         }

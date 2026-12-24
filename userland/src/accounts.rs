@@ -5,7 +5,8 @@ use core::ptr;
 
 use crate::{
     installer_support::{
-        chmod, chown, cstr, eprint, fill_random, print, read_file, read_password, write_file,
+        EchoGuard, O_RDWR, chmod, chown, cstr, eprint, fill_random, read_file, read_line_from,
+        write_all, write_file,
     },
     password, sys,
 };
@@ -113,9 +114,75 @@ fn become_user(account: &Account) -> bool {
         && sys::setuid(account.uid) >= 0
 }
 
-/// Runs a program as a user, with a clean environment, which only keeps the kind of the
-/// terminal. Returns only if that fails.
-pub fn run_as(account: &Account, program: &[u8], args: &[&[u8]], extra: &[(&[u8], &[u8])]) {
+/// A list of `NAME=value`, for a program that somebody else will run.
+pub struct Environment(Vec<Vec<u8>>);
+
+impl Environment {
+    /// What the caller has.
+    pub fn of_caller() -> Self {
+        Self(crate::environment().into_iter().map(Vec::from).collect())
+    }
+
+    /// Only what says how the terminal shows text, and the usual directory of programs.
+    pub fn clean() -> Self {
+        let mut environment = Self::of_caller();
+        environment.0.retain(|entry| {
+            let Some(at) = entry.iter().position(|byte| *byte == b'=') else {
+                return false;
+            };
+            let (name, value) = (&entry[..at], &entry[at + 1..]);
+            let is_known = name.starts_with(b"LC_")
+                || [
+                    &b"TERM"[..],
+                    b"COLORTERM",
+                    b"LANG",
+                    b"LANGUAGE",
+                    b"TZ",
+                    b"LS_COLORS",
+                ]
+                .contains(&name);
+            // Some programs would take a value with these as the name of a file.
+            let is_harmless = name == b"LS_COLORS" || !value.iter().any(|it| b"/%".contains(it));
+            is_known && is_harmless && value.len() < 4096
+        });
+        environment.set(b"PATH", SAFE_PATH);
+        environment
+    }
+
+    pub fn set(&mut self, name: &[u8], value: &[u8]) {
+        self.remove(name);
+        self.0.push([name, b"=", value].concat());
+    }
+
+    pub fn get(&self, name: &[u8]) -> Option<&[u8]> {
+        let mut entries = self.0.iter();
+        entries.find_map(|entry| entry.strip_prefix(name)?.strip_prefix(b"="))
+    }
+
+    pub fn remove(&mut self, name: &[u8]) {
+        let is_same = |entry: &Vec<u8>| {
+            let rest = entry.strip_prefix(name);
+            rest.is_some_and(|rest| rest.first() == Some(&b'='))
+        };
+        self.0.retain(|entry| !is_same(entry));
+    }
+
+    pub fn set_user(&mut self, account: &Account) {
+        self.set(b"USER", &account.name);
+        self.set(b"LOGNAME", &account.name);
+    }
+
+    pub fn set_home(&mut self, account: &Account) {
+        self.set(b"HOME", &account.home);
+        self.set(b"SHELL", &account.shell);
+    }
+}
+
+/// Where programs of the system are, and nothing that a user could have put there.
+pub const SAFE_PATH: &[u8] = b"/bin";
+
+/// Runs a program as a user. Returns only if that fails.
+pub fn run_as(account: &Account, program: &[u8], args: &[&[u8]], environment: &Environment) {
     if !become_user(account) {
         eprint(b"cannot change to the user\n");
         return;
@@ -123,42 +190,40 @@ pub fn run_as(account: &Account, program: &[u8], args: &[&[u8]], extra: &[(&[u8]
     let args: Vec<Vec<u8>> = args.iter().map(|arg| cstr(arg)).collect();
     let mut argv: Vec<*const u8> = args.iter().map(|arg| arg.as_ptr()).collect();
     argv.push(ptr::null());
-    let fixed: [(&[u8], &[u8]); 5] = [
-        (b"USER", &account.name),
-        (b"LOGNAME", &account.name),
-        (b"HOME", &account.home),
-        (b"SHELL", &account.shell),
-        (b"PATH", b"/bin"),
-    ];
-    let env: Vec<Vec<u8>> = fixed
-        .iter()
-        .chain(extra)
-        .map(|(name, value)| [*name, b"=", *value, b"\0"].concat())
-        .chain(
-            crate::environment()
-                .into_iter()
-                .filter(|entry| entry.starts_with(b"TERM=") && entry.len() < 64)
-                .map(cstr),
-        )
-        .collect();
+    let env: Vec<Vec<u8>> = environment.0.iter().map(|entry| cstr(entry)).collect();
     let mut envp: Vec<*const u8> = env.iter().map(|entry| entry.as_ptr()).collect();
     envp.push(ptr::null());
     let _ = sys::execve(cstr(program).as_ptr(), argv.as_ptr(), envp.as_ptr());
 }
 
-/// Starts the shell of a user in their home directory.
-pub fn run_shell(account: &Account, login: bool) {
-    let name = account.shell.rsplit(|byte| *byte == b'/').next();
-    let name = [if login { &b"-"[..] } else { b"" }, name.unwrap_or(b"sh")].concat();
-    // Only the user may be allowed to enter the directory.
-    let groups = groups_of(account);
-    if sys::setgroups(&groups) >= 0 && sys::setresuid(u32::MAX, account.uid, u32::MAX) >= 0 {
-        if sys::chdir(cstr(&account.home).as_ptr()) < 0 {
-            let _ = sys::chdir(b"/\0".as_ptr());
-        }
-        let _ = sys::setresuid(u32::MAX, 0, u32::MAX);
+/// Goes to a directory with the rights of a user, who may be the only one allowed there.
+pub fn enter(account: &Account, directory: &[u8]) -> bool {
+    if sys::setgroups(&groups_of(account)) < 0
+        || sys::setresuid(u32::MAX, account.uid, u32::MAX) < 0
+    {
+        return false;
     }
-    run_as(account, &account.shell, &[&name], &[]);
+    let result = sys::chdir(cstr(directory).as_ptr());
+    let _ = sys::setresuid(u32::MAX, 0, u32::MAX);
+    result >= 0
+}
+
+/// The name of a shell for itself, which starts with `-` if it is the first one of a user.
+pub fn shell_name(shell: &[u8], is_login: bool) -> Vec<u8> {
+    let name = shell.rsplit(|byte| *byte == b'/').next().unwrap_or(b"sh");
+    [if is_login { &b"-"[..] } else { b"" }, name].concat()
+}
+
+/// Starts the first shell of a user, in their home directory.
+pub fn run_shell(account: &Account) {
+    if !enter(account, &account.home) {
+        let _ = sys::chdir(b"/\0".as_ptr());
+    }
+    let mut environment = Environment::clean();
+    environment.set_user(account);
+    environment.set_home(account);
+    let name = shell_name(&account.shell, true);
+    run_as(account, &account.shell, &[&name], &environment);
 }
 
 /// A setuid program must not write to a file that took the number of a closed
@@ -381,25 +446,72 @@ impl Shadow {
     }
 }
 
-/// Asks for the password, if the account has one, and returns its entry if the
-/// account may be used.
-pub fn authenticate(name: &[u8]) -> Option<Shadow> {
-    let entry = Shadow::find(name)?;
+/// Why an account cannot be used now.
+pub enum Refusal {
+    /// A password is needed, but nobody can be asked.
+    NobodyToAsk,
+    NoPassword,
+    WrongPassword,
+    Closed,
+}
+
+/// Where a password comes from.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Source {
+    Terminal,
+    /// The standard input, for scripts, or for the terminal of a login.
+    Input,
+    Nowhere,
+}
+
+/// Checks the password of an account, if it has one, and returns its entry if the account may be
+/// used.
+pub fn check(name: &[u8], prompt: &[u8], source: Source) -> Result<Shadow, Refusal> {
+    let entry = Shadow::find(name).ok_or(Refusal::WrongPassword)?;
     if !entry.hash.is_empty() {
-        print(b"Password: ");
-        let password = read_password();
-        print(b"\n");
+        let password = ask(prompt, source)?;
         if !password::verify(&entry.hash, &password) {
             let _ = sys::nanosleep(&sys::Timespec {
                 tv_sec: 2,
                 tv_nsec: 0,
             });
-            return None;
+            return Err(Refusal::WrongPassword);
         }
     }
     if entry.is_closed() {
         eprint(b"This account has expired.\n");
-        return None;
+        return Err(Refusal::Closed);
     }
-    Some(entry)
+    Ok(entry)
+}
+
+/// The program may have its input and output connected to files, so this talks to the terminal
+/// itself.
+fn ask(prompt: &[u8], source: Source) -> Result<Vec<u8>, Refusal> {
+    let terminal = match source {
+        Source::Nowhere => return Err(Refusal::NobodyToAsk),
+        Source::Input => None,
+        Source::Terminal => match sys::open(b"/dev/tty\0".as_ptr(), O_RDWR, 0) {
+            fd if fd < 0 => return Err(Refusal::NobodyToAsk),
+            fd => Some(fd as i32),
+        },
+    };
+    let (input, output) = terminal.map_or((0, 2), |fd| (fd, fd));
+    let guard = EchoGuard::disable(input);
+    let _ = write_all(output, prompt);
+    let password = read_line_from(input);
+    // The terminal did not show the end of the line either.
+    if guard.is_active() {
+        let _ = write_all(output, b"\n");
+    }
+    drop(guard);
+    if let Some(fd) = terminal {
+        let _ = sys::close(fd);
+    }
+    password.ok_or(Refusal::NoPassword)
+}
+
+/// Asks for a password where the user logs in.
+pub fn authenticate(name: &[u8]) -> Option<Shadow> {
+    check(name, b"Password: ", Source::Input).ok()
 }

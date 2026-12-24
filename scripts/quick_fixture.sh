@@ -476,6 +476,15 @@ case "$SCENARIO" in
     COMMANDS=("perm_check" "__expect perm_check: " "__prompt")
     EXPECTS=("^perm_check: [0-9]* passed, 0 failed$")
     ;;
+  accounts)
+    # `su` and `sudo`, compared with Linux.
+    COMMANDS=(
+      "useradd -m ana; useradd -m bob; usermod -aG sudo ana"
+      "for u in ana bob; do yes secret | head -n 2 | passwd \$u; done" "__prompt"
+      "command_check /usr/share/testdata/accounts.txt" "__expect  passed, " "__prompt"
+    )
+    EXPECTS=("^command_check: [0-9]* passed, 0 failed$")
+    ;;
   pty-shell)
     COMMANDS=("pty_shell_check")
     EXPECTS=(
