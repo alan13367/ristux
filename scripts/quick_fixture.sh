@@ -13,7 +13,7 @@ ISO_IMAGE="${ISO_IMAGE:-build/ristux.iso}"
 DISK_IMAGE="${DISK_IMAGE:-build/disk.img}"
 SERIAL_LOG="${RISTUX_QUICK_SERIAL_LOG:-/tmp/ristux-quick-${SCENARIO}.log}"
 QEMU_FLAGS="${QEMU_FLAGS:-}"
-BOOT_WAIT="${RISTUX_QUICK_BOOT_WAIT:-20}"
+BOOT_TIMEOUT="${RISTUX_QUICK_BOOT_TIMEOUT:-300}"
 KEY_DELAY="${RISTUX_QUICK_KEY_DELAY:-0.01}"
 COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-4}"
 TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-120}"
@@ -2624,20 +2624,30 @@ send_text() {
         lower="$(printf '%s' "$ch" | tr 'A-Z' 'a-z')"
         printf 'sendkey shift-%s\n' "$lower"
         ;;
-      *) echo "quick_fixture: unsupported key '$ch'" >&2; exit 1 ;;
+      *) echo "quick_fixture: unsupported key '$ch'" >&2; return 1 ;;
     esac
     sleep "$KEY_DELAY"
   done
 }
 
+has_panicked() {
+  if grep -q "kernel panic" "$CURRENT_LOG" 2>/dev/null; then
+    echo "quick_fixture: kernel panic in $CURRENT_LOG" >&2
+    return 0
+  fi
+  return 1
+}
+
+# Waits for a text, which is not a pattern.
 wait_for_serial() {
   local pattern="$1"
-  local timeout="$EXPECT_TIMEOUT"
+  local timeout="${2:-$EXPECT_TIMEOUT}"
   local elapsed=0
   while (( elapsed < timeout * 10 )); do
-    if [[ -f "$SERIAL_LOG" ]] && grep -Fq "$pattern" "$SERIAL_LOG"; then
+    if [[ -f "$CURRENT_LOG" ]] && grep -Fq "$pattern" "$CURRENT_LOG"; then
       return 0
     fi
+    has_panicked && return 1
     sleep 0.1
     ((elapsed += 1))
   done
@@ -2651,10 +2661,11 @@ wait_for_prompt() {
   local elapsed=0
   while (( elapsed < EXPECT_TIMEOUT * 10 )); do
     # Key releases can be logged after the prompt.
-    if tail -c 400 "$SERIAL_LOG" 2>/dev/null |
+    if tail -c 400 "$CURRENT_LOG" 2>/dev/null |
       perl -0ne 's/keyboard scancode 0x[0-9a-f]+\r?\n//g; exit !/\$ \z/'; then
       return 0
     fi
+    has_panicked && return 1
     sleep 0.1
     ((elapsed += 1))
   done
@@ -2670,7 +2681,7 @@ send_command() {
       return
       ;;
     "__text "*)
-      send_text "${command#__text }"
+      send_text "${command#__text }" || return 1
       ;;
     "__sendkey "*)
       printf 'sendkey %s\n' "${command#__sendkey }"
@@ -2684,12 +2695,66 @@ send_command() {
       return
       ;;
     *)
-      send_text "$command"
+      send_text "$command" || return 1
       sleep 0.5
       printf 'sendkey ret\n'
       ;;
   esac
   sleep "$COMMAND_WAIT"
+}
+
+log_in() {
+  wait_for_serial "login: " "$BOOT_TIMEOUT" || return 1
+  send_text "root"
+  printf 'sendkey ret\n'
+  wait_for_prompt
+}
+
+send_commands() {
+  log_in || return 1
+  local command
+  for command in "$@"; do
+    send_command "$command" || return 1
+  done
+}
+
+# Starts the system, logs in as root, types the commands, and turns the machine off.
+run_machine() {
+  CURRENT_LOG="$1"
+  shift
+  local failed="$CURRENT_LOG.failed"
+  rm -f "$CURRENT_LOG" "$failed"
+  (
+    if ! send_commands "$@"; then
+      : >"$failed"
+      printf 'quit\n'
+    elif [[ "$SCENARIO" != poweroff* ]]; then
+      printf 'quit\n'
+    fi
+  ) | "$QEMU_BIN" "${QEMU_ARGS[@]}" -display none -no-reboot \
+    -serial "file:$CURRENT_LOG" -monitor stdio >"$CURRENT_LOG.monitor" &
+  local qemu_pid=$!
+  (
+    sleep "$TIMEOUT_SECONDS"
+    if kill -0 "$qemu_pid" 2>/dev/null; then
+      echo "quick_fixture: timed out after ${TIMEOUT_SECONDS}s" >&2
+      kill "$qemu_pid" 2>/dev/null || true
+    fi
+  ) &
+  local watchdog_pid=$! status=0
+  wait "$qemu_pid" || status=$?
+  kill "$watchdog_pid" 2>/dev/null || true
+  wait "$watchdog_pid" 2>/dev/null || true
+  rm -f "$CURRENT_LOG.monitor"
+  if (( status != 0 )); then
+    echo "quick_fixture: qemu exited with $status; see $CURRENT_LOG" >&2
+    exit "$status"
+  fi
+  if [[ -e "$failed" ]]; then
+    rm -f "$failed"
+    echo "quick_fixture: not everything was typed; see $CURRENT_LOG" >&2
+    exit 1
+  fi
 }
 
 normalize_serial_noise() {
@@ -2725,8 +2790,6 @@ if [[ "$REBUILD" != "0" || ! -f "$ISO_IMAGE" || ! -f "$DISK_IMAGE" ]]; then
   make iso ISO_IMAGE="$ISO_IMAGE" DISK_IMAGE="$DISK_IMAGE"
 fi
 
-rm -f "$SERIAL_LOG"
-
 QEMU_ARGS=(-cdrom "$ISO_IMAGE")
 QEMU_ARGS+=($QEMU_FLAGS)
 QEMU_ARGS+=(
@@ -2737,112 +2800,12 @@ if [[ -n "${QEMU_NETWORK:-}" ]]; then
   QEMU_ARGS+=(-nic "$QEMU_NETWORK")
 fi
 
-if [[ "$SCENARIO" == "poweroff" || "$SCENARIO" == "poweroff-delay" ]]; then
-  (
-    sleep "$BOOT_WAIT"
-    send_text "root"
-    sleep 0.5
-    printf 'sendkey ret\n'
-    sleep 2
-    for command in "${COMMANDS[@]}"; do
-      send_command "$command"
-    done
-  ) | "$QEMU_BIN" "${QEMU_ARGS[@]}" -display none -no-reboot \
-    -serial "file:$SERIAL_LOG" -monitor stdio >/tmp/ristux-quick-monitor.log &
-  QEMU_PID=$!
-  (
-    sleep "$TIMEOUT_SECONDS"
-    if kill -0 "$QEMU_PID" 2>/dev/null; then
-      echo "quick_fixture: timed out after ${TIMEOUT_SECONDS}s" >&2
-      kill "$QEMU_PID" 2>/dev/null || true
-    fi
-  ) &
-  WATCHDOG_PID=$!
-  set +e
-  wait "$QEMU_PID"
-  QEMU_STATUS=$?
-  set -e
-  kill "$WATCHDOG_PID" 2>/dev/null || true
-  wait "$WATCHDOG_PID" 2>/dev/null || true
-  if [[ "$QEMU_STATUS" -ne 0 && "$QEMU_STATUS" -ne 141 ]]; then
-    echo "quick_fixture: qemu exited with $QEMU_STATUS; see $SERIAL_LOG" >&2
-    exit "$QEMU_STATUS"
-  fi
-  check_log "$SERIAL_LOG" "${EXPECTS[@]}"
-  echo "ristux quick fixture '$SCENARIO' passed: $SERIAL_LOG"
-  exit 0
-fi
+run_machine "$SERIAL_LOG" "${COMMANDS[@]}"
+check_log "$SERIAL_LOG" "${EXPECTS[@]}"
 
 if [[ "$SCENARIO" == "ext2-reboot" ]]; then
   REBOOT_SERIAL_LOG="${RISTUX_QUICK_REBOOT_SERIAL_LOG:-/tmp/ristux-quick-ext2-reboot-second.log}"
-  rm -f "$REBOOT_SERIAL_LOG"
-
-  (
-    sleep "$BOOT_WAIT"
-    send_text "root"
-    sleep 0.5
-    printf 'sendkey ret\n'
-    sleep 2
-    for command in "${COMMANDS[@]}"; do
-      send_command "$command"
-    done
-    printf 'quit\n'
-  ) | "$QEMU_BIN" "${QEMU_ARGS[@]}" -display none -no-reboot \
-    -serial "file:$SERIAL_LOG" -monitor stdio >/tmp/ristux-quick-monitor.log &
-  QEMU_PID=$!
-  (
-    sleep "$TIMEOUT_SECONDS"
-    if kill -0 "$QEMU_PID" 2>/dev/null; then
-      echo "quick_fixture: timed out after ${TIMEOUT_SECONDS}s" >&2
-      kill "$QEMU_PID" 2>/dev/null || true
-    fi
-  ) &
-  WATCHDOG_PID=$!
-  set +e
-  wait "$QEMU_PID"
-  QEMU_STATUS=$?
-  set -e
-  kill "$WATCHDOG_PID" 2>/dev/null || true
-  wait "$WATCHDOG_PID" 2>/dev/null || true
-  if [[ "$QEMU_STATUS" -ne 0 ]]; then
-    echo "quick_fixture: qemu exited with $QEMU_STATUS; see $SERIAL_LOG" >&2
-    exit "$QEMU_STATUS"
-  fi
-  check_log "$SERIAL_LOG" "${EXPECTS[@]}"
-
-  (
-    sleep "$BOOT_WAIT"
-    send_text "root"
-    sleep 0.5
-    printf 'sendkey ret\n'
-    sleep 2
-    send_command "fs_check kept"
-    send_text "mount"
-    sleep 0.5
-    printf 'sendkey ret\n'
-    sleep "$COMMAND_WAIT"
-    printf 'quit\n'
-  ) | "$QEMU_BIN" "${QEMU_ARGS[@]}" -display none -no-reboot \
-    -serial "file:$REBOOT_SERIAL_LOG" -monitor stdio >/tmp/ristux-quick-reboot-monitor.log &
-  QEMU_PID=$!
-  (
-    sleep "$TIMEOUT_SECONDS"
-    if kill -0 "$QEMU_PID" 2>/dev/null; then
-      echo "quick_fixture: reboot check timed out after ${TIMEOUT_SECONDS}s" >&2
-      kill "$QEMU_PID" 2>/dev/null || true
-    fi
-  ) &
-  WATCHDOG_PID=$!
-  set +e
-  wait "$QEMU_PID"
-  QEMU_STATUS=$?
-  set -e
-  kill "$WATCHDOG_PID" 2>/dev/null || true
-  wait "$WATCHDOG_PID" 2>/dev/null || true
-  if [[ "$QEMU_STATUS" -ne 0 ]]; then
-    echo "quick_fixture: reboot qemu exited with $QEMU_STATUS; see $REBOOT_SERIAL_LOG" >&2
-    exit "$QEMU_STATUS"
-  fi
+  run_machine "$REBOOT_SERIAL_LOG" "fs_check kept" "__prompt" "mount" "__prompt"
   check_log "$REBOOT_SERIAL_LOG" \
     "Kernel self-test harness passed" \
     "Ext2 mounted from /dev/vda as / with devfs, procfs, and tmpfs overlays." \
@@ -2851,79 +2814,13 @@ if [[ "$SCENARIO" == "ext2-reboot" ]]; then
     "TTY canonical line ready: mount" \
     "/dev/vda on / type ext2" \
     "tmpfs on /tmp"
-  echo "ristux quick fixture '$SCENARIO' passed: $SERIAL_LOG $REBOOT_SERIAL_LOG"
-  exit 0
 fi
 
 if [[ "$SCENARIO" == "pkg-reboot" ]]; then
   REBOOT_SERIAL_LOG="${RISTUX_QUICK_REBOOT_SERIAL_LOG:-/tmp/ristux-quick-pkg-reboot-second.log}"
-  rm -f "$REBOOT_SERIAL_LOG"
-
-  (
-    sleep "$BOOT_WAIT"
-    send_text "root"
-    sleep 0.5
-    printf 'sendkey ret\n'
-    sleep 2
-    for command in "${COMMANDS[@]}"; do
-      send_command "$command"
-    done
-    printf 'quit\n'
-  ) | "$QEMU_BIN" "${QEMU_ARGS[@]}" -display none -no-reboot \
-    -serial "file:$SERIAL_LOG" -monitor stdio >/tmp/ristux-quick-monitor.log &
-  QEMU_PID=$!
-  (
-    sleep "$TIMEOUT_SECONDS"
-    if kill -0 "$QEMU_PID" 2>/dev/null; then
-      echo "quick_fixture: timed out after ${TIMEOUT_SECONDS}s" >&2
-      kill "$QEMU_PID" 2>/dev/null || true
-    fi
-  ) &
-  WATCHDOG_PID=$!
-  set +e
-  wait "$QEMU_PID"
-  QEMU_STATUS=$?
-  set -e
-  kill "$WATCHDOG_PID" 2>/dev/null || true
-  wait "$WATCHDOG_PID" 2>/dev/null || true
-  if [[ "$QEMU_STATUS" -ne 0 ]]; then
-    echo "quick_fixture: qemu exited with $QEMU_STATUS; see $SERIAL_LOG" >&2
-    exit "$QEMU_STATUS"
-  fi
-  check_log "$SERIAL_LOG" "${EXPECTS[@]}"
-
-  (
-    sleep "$BOOT_WAIT"
-    send_text "root"
-    sleep 0.5
-    printf 'sendkey ret\n'
-    sleep 2
-    send_command "pkg info reboot-pkg"
-    send_command "pkg files reboot-pkg"
-    send_command "pkg verify reboot-pkg"
-    send_command "cat /home/pkg_reboot_payload"
-    printf 'quit\n'
-  ) | "$QEMU_BIN" "${QEMU_ARGS[@]}" -display none -no-reboot \
-    -serial "file:$REBOOT_SERIAL_LOG" -monitor stdio >/tmp/ristux-quick-pkg-reboot-monitor.log &
-  QEMU_PID=$!
-  (
-    sleep "$TIMEOUT_SECONDS"
-    if kill -0 "$QEMU_PID" 2>/dev/null; then
-      echo "quick_fixture: package reboot check timed out after ${TIMEOUT_SECONDS}s" >&2
-      kill "$QEMU_PID" 2>/dev/null || true
-    fi
-  ) &
-  WATCHDOG_PID=$!
-  set +e
-  wait "$QEMU_PID"
-  QEMU_STATUS=$?
-  set -e
-  kill "$WATCHDOG_PID" 2>/dev/null || true
-  wait "$WATCHDOG_PID" 2>/dev/null || true
-  if [[ "$QEMU_STATUS" -ne 0 ]]; then
-    echo "quick_fixture: package reboot qemu exited with $QEMU_STATUS; see $REBOOT_SERIAL_LOG" >&2
-    exit "$QEMU_STATUS"
-  fi
+  run_machine "$REBOOT_SERIAL_LOG" \
+    "pkg info reboot-pkg" "pkg files reboot-pkg" "pkg verify reboot-pkg" \
+    "cat /home/pkg_reboot_payload" "__prompt"
   check_log "$REBOOT_SERIAL_LOG" \
     "Kernel self-test harness passed" \
     "Ext2 mounted from /dev/vda as / with devfs, procfs, and tmpfs overlays." \
@@ -2936,45 +2833,6 @@ if [[ "$SCENARIO" == "pkg-reboot" ]]; then
     "^verified reboot-pkg$" \
     "TTY canonical line ready: cat /home/pkg_reboot_payload" \
     "^persistent package payload$"
-  echo "ristux quick fixture '$SCENARIO' passed: $SERIAL_LOG $REBOOT_SERIAL_LOG"
-  exit 0
 fi
 
-(
-  sleep "$BOOT_WAIT"
-  send_text "root"
-  sleep 0.5
-  printf 'sendkey ret\n'
-  sleep 2
-  for command in "${COMMANDS[@]}"; do
-    send_command "$command"
-  done
-  printf 'quit\n'
-) | "$QEMU_BIN" "${QEMU_ARGS[@]}" -display none -no-reboot \
-  -serial "file:$SERIAL_LOG" -monitor stdio >/tmp/ristux-quick-monitor.log &
-QEMU_PID=$!
-
-(
-  sleep "$TIMEOUT_SECONDS"
-  if kill -0 "$QEMU_PID" 2>/dev/null; then
-    echo "quick_fixture: timed out after ${TIMEOUT_SECONDS}s" >&2
-    kill "$QEMU_PID" 2>/dev/null || true
-  fi
-) &
-WATCHDOG_PID=$!
-
-set +e
-wait "$QEMU_PID"
-QEMU_STATUS=$?
-set -e
-kill "$WATCHDOG_PID" 2>/dev/null || true
-wait "$WATCHDOG_PID" 2>/dev/null || true
-
-if [[ "$QEMU_STATUS" -ne 0 ]]; then
-  echo "quick_fixture: qemu exited with $QEMU_STATUS; see $SERIAL_LOG" >&2
-  exit "$QEMU_STATUS"
-fi
-
-check_log "$SERIAL_LOG" "${EXPECTS[@]}"
-
-echo "ristux quick fixture '$SCENARIO' passed: $SERIAL_LOG"
+echo "ristux quick fixture '$SCENARIO' passed: $SERIAL_LOG${REBOOT_SERIAL_LOG:+ $REBOOT_SERIAL_LOG}"
