@@ -51,6 +51,8 @@ pub enum Event {
     UsbPorts,
     /// Something for the thread for sound: from a card, or from a program.
     Sound,
+    /// A program has written to the console.
+    Screen,
     /// A mutex, by its address, was given back.
     Mutex(usize),
     #[allow(dead_code)]
@@ -77,6 +79,7 @@ impl Event {
             Self::Usb => (14, 3),
             Self::UsbPorts => (14, 4),
             Self::Sound => (14, 5),
+            Self::Screen => (14, 6),
             Self::Special(id) => (11, id),
             Self::Memory(pid) => (12, pid as usize),
         };

@@ -186,6 +186,15 @@ pub const NR_SETRESUID: usize = 117;
 pub const NR_SETHOSTNAME: usize = 170;
 pub const NR_GETTID: usize = 186;
 
+pub const SIGHUP: u8 = 1;
+pub const SIGKILL: u8 = 9;
+pub const SIGUSR1: u8 = 10;
+pub const SIGUSR2: u8 = 12;
+pub const SIGTERM: u8 = 15;
+pub const SIGCHLD: u8 = 17;
+pub const SIGCONT: u8 = 18;
+pub const SIGPWR: u8 = 30;
+
 pub const LINUX_REBOOT_MAGIC1: usize = 0xfee1_dead;
 pub const LINUX_REBOOT_MAGIC2: usize = 672_274_793;
 pub const LINUX_REBOOT_CMD_RESTART: usize = 0x0123_4567;

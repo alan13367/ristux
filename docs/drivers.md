@@ -49,8 +49,8 @@ order they are written. [roadmap.md](roadmap.md) has the plan for the whole syst
 | Sound | USB audio, class 1 | yes | Done |
 | | USB audio, class 2, and devices with a clock of their own | no | Written from the specification, never tried |
 | | Intel HD Audio, for speakers, headphones, and microphones | yes | Done |
-| Screen | The framebuffer that the firmware sets up | yes | Done; better text 5 |
-| Power | Power button, power-off, restart | yes | Power-off done; the button 5 |
+| Screen | The framebuffer that the firmware sets up | yes | Done |
+| Power | Power button, power-off, restart | yes | Done, unless only bytecode describes the button |
 
 The numbers are the steps below.
 
@@ -162,6 +162,23 @@ two channels, and chips that need secret settings of the maker of the computer.
 The commands are those of Linux: `aplay`, `arecord`, `amixer`, and `speaker-test`. The output is chosen without asking:
 a headphone jack that is plugged in, then USB, then speakers.
 
+## Screen and power
+
+The kernel has a terminal, `kernel/src/console/terminal.rs`, which only changes a grid of
+characters. A thread draws what has changed, at most every 12 ms, so a program with much output
+does not wait for the screen. Messages from before this thread runs, panics, and the report of
+Ctrl+Scroll Lock are drawn at once.
+
+The font is Spleen, in four sizes from 8x16 to 32x64. `scripts/make_console_font.py` turns new
+versions into the files in `kernel/fonts/`. The largest size that leaves 80 columns and 40 lines
+is used. The boot loader sets the mode of the screen: with BIOS the one that the monitor prefers,
+and with UEFI 1920x1080 if there is one, because firmware often does not say what it prefers.
+
+The power button is an event of ACPI with an interrupt of its own. The kernel then asks `init` to
+turn the computer off, which ends all programs first. Computers that only describe their button
+in ACPI bytecode need an interpreter for it, which Ristux does not have. The first target has the
+simple kind.
+
 ## Order
 
 Each step ends with something that can be used, and its test in QEMU.
@@ -181,8 +198,9 @@ Each step ends with something that can be used, and its test in QEMU.
    cards. QEMU writes what is played into files, and `scripts/check_tone.py` finds gaps of a few
    samples in them. `sound_check` has the interface with its errors. A self-test of the kernel
    has the descriptors of the headphone jack of the first target.
-5. **Screen and power.** Letters with a real font in the resolution of the screen, lines and
-   blocks, 16 million colors, and the power button. *Check:* Yawl looks as on Linux.
+5. **Screen and power.** Done. `scripts/quick_fixture.sh screen` compares a picture of the
+   screen with the font, pixel by pixel, and `poweroff-button` presses the button while a
+   program has something to save. Yawl looks as on Linux.
 6. **SD cards and eMMC.**
 
 The installer uses each step as it comes. See [installer.md](installer.md).

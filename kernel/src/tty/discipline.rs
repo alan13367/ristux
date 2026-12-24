@@ -188,6 +188,12 @@ impl Discipline {
         }
     }
 
+    /// The size of the screen in pixels, for programs that ask.
+    pub fn set_pixels(&mut self, width: u16, height: u16) {
+        self.window[4..6].copy_from_slice(&width.to_le_bytes());
+        self.window[6..].copy_from_slice(&height.to_le_bytes());
+    }
+
     pub fn termios(&self) -> [u8; TERMIOS_SIZE] {
         self.settings.to_bytes()
     }

@@ -449,6 +449,11 @@ pub fn send_signal(pid: Pid, signal: Signal) -> bool {
     })
 }
 
+/// The same, not on behalf of the program that runs now.
+pub fn send_signal_from_kernel(pid: Pid, signal: Signal) -> bool {
+    with_table(|table| table.post(pid, signal))
+}
+
 pub fn send_signal_to_group(group: Pid, signal: Signal) -> bool {
     with_table(|table| table.post_to_group(group, signal))
 }

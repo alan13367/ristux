@@ -63,7 +63,10 @@ fn look_for_report(scancode: u8) {
     match scancode {
         CTRL => HAS_CTRL.store(true, Ordering::Relaxed),
         scancode if scancode == CTRL | RELEASED => HAS_CTRL.store(false, Ordering::Relaxed),
-        SCROLL_LOCK if HAS_CTRL.load(Ordering::Relaxed) => crate::sched::report(),
+        SCROLL_LOCK if HAS_CTRL.load(Ordering::Relaxed) => {
+            crate::sched::report();
+            crate::console::draw_now();
+        }
         _ => {}
     }
 }

@@ -6,7 +6,7 @@ mod keymap;
 use alloc::vec::Vec;
 use core::{
     str,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 pub use discipline::{Discipline, Input, ReadOutcome, TERMIOS_SIZE, WINDOW_SIZE};
@@ -19,12 +19,11 @@ use crate::{
     sync::spinlock::SpinLock,
 };
 
-const ROWS: u16 = 24;
-const COLUMNS: u16 = 80;
-
 static CONSOLE: SpinLock<Option<Discipline>> = SpinLock::new(None);
 /// How many sessions on the console have ended.
 static HANGUPS: AtomicU32 = AtomicU32::new(0);
+/// Whether somebody uses a terminal on the serial port, which gives the answers itself.
+static HAS_OTHER_TERMINAL: AtomicBool = AtomicBool::new(false);
 static KEYBOARD: SpinLock<Keyboard> = SpinLock::new(Keyboard::new());
 static ARROW_REPEAT: SpinLock<ArrowRepeat> = SpinLock::new(ArrowRepeat::new());
 
@@ -56,7 +55,10 @@ impl ArrowRepeat {
 }
 
 pub fn init() {
-    *CONSOLE.lock() = Some(Discipline::new(ROWS, COLUMNS));
+    let [rows, columns, width, height] = crate::console::size();
+    let mut console = Discipline::new(rows, columns);
+    console.set_pixels(width, height);
+    *CONSOLE.lock() = Some(console);
     self_test();
 }
 
@@ -99,6 +101,8 @@ pub fn input_scancode(scancode: u8) {
     let Some(typed) = typed else {
         return;
     };
+    HAS_OTHER_TERMINAL.store(false, Ordering::Relaxed);
+    let typed = typed.for_application(crate::console::has_application_keys());
     if start_repeat(scancode, typed, crate::time::uptime_millis()) {
         input_bytes(typed.as_bytes());
     }
@@ -107,8 +111,18 @@ pub fn input_scancode(scancode: u8) {
     }
 }
 
+/// Shows what a program writes.
+pub fn write(bytes: &[u8]) {
+    let returns = with_console(|console| console.adds_returns());
+    let replies = crate::log::write_bytes(bytes, returns);
+    if !replies.is_empty() && !HAS_OTHER_TERMINAL.load(Ordering::Relaxed) {
+        input_bytes(&replies);
+    }
+}
+
 /// Input from a terminal on the serial port.
 pub fn input_serial(bytes: &[u8]) {
+    HAS_OTHER_TERMINAL.store(true, Ordering::Relaxed);
     input_bytes(bytes);
 }
 
@@ -131,7 +145,10 @@ fn input_bytes(bytes: &[u8]) {
 
 fn input_byte(byte: u8) {
     let (input, foreground) = with_console(|console| {
-        let input = console.input(byte, crate::log::write_bytes);
+        let returns = console.adds_returns();
+        let input = console.input(byte, |echo| {
+            crate::log::write_bytes(echo, returns);
+        });
         // What is typed without an echo is secret.
         let ends_line = matches!(byte, b'\r' | b'\n') && console.has_lines();
         if ends_line && input == Input::Taken && console.echoes() && logs_input() {
@@ -175,7 +192,10 @@ pub fn configure_keyboard_layout() {
 /// that the repetition of the keyboard itself is not added.
 fn start_repeat(scancode: u8, typed: Typed, now_ms: u64) -> bool {
     let mut state = ARROW_REPEAT.lock();
-    if !matches!(typed.as_bytes(), LEFT_ARROW | RIGHT_ARROW) {
+    if !matches!(
+        typed.as_bytes(),
+        LEFT_ARROW | RIGHT_ARROW | b"\x1bOD" | b"\x1bOC"
+    ) {
         *state = ArrowRepeat::new();
         return true;
     }

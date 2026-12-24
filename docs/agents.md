@@ -78,7 +78,7 @@ What it needs from Ristux:
 | `mkfifo` | Done |
 | TCP that survives long streams and lost packets | Done |
 | HTTPS and host names, for providers on the internet | Done, with the same crates as in `curl` |
-| A console with box-drawing characters and more colours | The font has Latin letters only |
+| A console with box-drawing characters and more colours | Done |
 
 `ring`, which does its cryptography, contains C and generated assembly. That breaks
 the rule that the default system has no C code. Yawl therefore has the feature

@@ -505,17 +505,29 @@ The rest of the interface that user programs rely on:
   carriage return, which `ICRNL` turns into a newline.
 - Keyboard layout ioctls on the console, only in Ristux: `0x5280` reads and
   `0x5281` (root only) sets the name of the layout, in a buffer of 16 bytes.
-- Console text is UTF-8. The screen shows Latin-1 and the euro sign; other
-  characters appear as a block.
+- Console text is UTF-8. The font has Latin, Greek, and Cyrillic letters, lines, blocks,
+  braille patterns, and common signs. Of the others, some appear as the most similar one,
+  and the rest as a box. Those of East Asia take two columns, as on Linux. Its size follows
+  the screen, so that there are at least 80 columns and 40 lines: `TIOCGWINSZ` tells how
+  many. Without a framebuffer there are 80 columns and 25 lines in the text mode of VGA,
+  with its 256 characters and 16 colors.
 - Serial console: input on the first serial port goes to the same terminal as the
   keyboard. With the kernel option `log=input`, which only the test ISO uses, the
   lines that are typed are also written to the serial log, except while echo is off.
-- Console sequences: `init` starts the login with `TERM=linux`, and the console follows
-  that of Linux: moving the cursor, erasing, inserting and deleting lines and
-  characters, lines that scroll (`CSI r`), bold, reversed, and colored text, the second
-  screen (`?1049`), and hiding the cursor (`?25`). Colors of the 256 and of RGB become
-  the nearest of 16. Titles and unknown sequences show nothing. Questions to the
-  terminal, such as for the place of the cursor (`CSI 6n`), get no answer yet.
+- Console sequences: `init` starts the login with `TERM=xterm-256color` and
+  `COLORTERM=truecolor`, and the console follows xterm: moving the cursor, erasing,
+  inserting and deleting lines and characters, lines that scroll (`CSI r`), bold, dim,
+  underlined, crossed out, reversed, and hidden text, 256 and RGB colors, the second
+  screen (`?1049`), the shape of the cursor (`CSI q`) and hiding it (`?25`), other cursor
+  keys (`?1`), and the old set of lines (`ESC ( 0`). It answers `CSI 5n`, `CSI 6n`, `CSI c`,
+  `CSI > c`, and `CSI 18 t`, unless the last key came from the serial port, where another
+  terminal answers. Titles and unknown sequences show nothing. The mouse, pasting in
+  brackets, and lines that have left the screen are missing.
+- Turning off: process 1 ends the system. `SIGTERM` restarts the computer, `SIGUSR1` halts it,
+  and `SIGUSR2` or `SIGPWR` turns it off, as with the `init` of BusyBox. All programs get
+  `SIGTERM`, those that are left `SIGHUP`, and after 5 seconds `SIGKILL`. `shutdown`,
+  `reboot`, and `poweroff` do it this way, and call `reboot` themselves only with `-f`. The
+  power button sends `SIGPWR`.
 - PTY helpers: `posix_openpt`, `grantpt`, `unlockpt`, and `ptsname`; PTY master
   and slave descriptors are pollable byte streams with hangup/error readiness
   when their peer closes. Each PTY stores its own `termios`, window size, and

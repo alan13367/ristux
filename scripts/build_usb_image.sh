@@ -25,17 +25,19 @@ trap 'rm -rf "$work"' EXIT
 
 cat > "$work/grub.cfg" <<'CFG'
 insmod all_video
-set gfxpayload=1920x1080x32,auto
 set timeout=5
 menuentry "Run Ristux from memory (does not touch the disks)" {
   echo "Loading Ristux into memory..."
   multiboot2 /ristux.elf
+  # Only after the line above, which sets it as well.
+  set gfxpayload=1920x1080x32,auto
   module2 /initrd.bin initrd
   module2 /root.img rootdisk
 }
 menuentry "Install Ristux on this computer" {
   echo "Loading the installer into memory..."
   multiboot2 /ristux.elf ristux.mode=install
+  set gfxpayload=1920x1080x32,auto
   module2 /installer.bin initrd
   module2 /root.img rootimage
 }

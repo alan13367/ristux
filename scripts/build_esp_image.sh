@@ -26,8 +26,6 @@ trap 'rm -rf "$work"' EXIT
 
 {
   echo 'insmod all_video'
-  echo 'set gfxpayload=1920x1080x32,auto'
-  echo 'export gfxpayload'
   cat "$config"
 } > "$work/grub.cfg"
 "$grub_mkimage" -O x86_64-efi -d "$efi_dir" -c "$work/grub.cfg" -p /EFI/BOOT \

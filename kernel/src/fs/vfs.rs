@@ -1510,7 +1510,7 @@ impl Vfs {
     fn write_device(&self, device: DeviceKind, offset: u64, input: &[u8]) -> FsResult<usize> {
         match device {
             DeviceKind::Console | DeviceKind::Tty => {
-                crate::log::write_bytes(input);
+                crate::tty::write(input);
                 Ok(input.len())
             }
             DeviceKind::Serial => {
@@ -1519,7 +1519,10 @@ impl Vfs {
                 });
                 Ok(input.len())
             }
-            DeviceKind::Framebuffer => Ok(drivers::framebuffer::write_bytes(input)),
+            DeviceKind::Framebuffer => {
+                crate::console::write_pixels(input);
+                Ok(input.len())
+            }
             DeviceKind::Block(device) => {
                 let count = clip(device, offset, input.len());
                 if count == 0 && !input.is_empty() {

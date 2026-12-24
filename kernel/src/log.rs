@@ -1,6 +1,7 @@
+use alloc::vec::Vec;
 use core::fmt;
 
-use crate::{arch::x86_64::instructions, drivers, sync::spinlock::SpinLock};
+use crate::{arch::x86_64::instructions, console, drivers, sync::spinlock::SpinLock};
 
 /// The first bytes of a character of which the rest is still to come.
 static UNFINISHED: SpinLock<Unfinished> = SpinLock::new(Unfinished {
@@ -20,7 +21,7 @@ pub fn init() {
 pub fn _print(args: fmt::Arguments<'_>) {
     instructions::without_interrupts(|| {
         let _ = drivers::serial::write_fmt(args);
-        let _ = drivers::vga::write_fmt(args);
+        console::write_fmt(args);
     });
 }
 
@@ -30,15 +31,16 @@ pub fn serial_print(args: fmt::Arguments<'_>) {
     });
 }
 
-pub fn write_str(text: &str) {
-    instructions::without_interrupts(|| {
-        let _ = drivers::serial::write_str(text);
-        let _ = drivers::vga::write_str(text);
-    });
-}
-
-/// Shows what a program writes. It may write a character in several parts.
-pub fn write_bytes(bytes: &[u8]) {
+/// Shows what a program writes, which may be parts of characters. Returns what the terminal
+/// answers. `returns` is whether a new line also starts at the left.
+pub fn write_bytes(bytes: &[u8], returns: bool) -> Vec<u8> {
+    let mut replies = Vec::new();
+    let mut show = |text: &str| {
+        instructions::without_interrupts(|| {
+            let _ = drivers::serial::write_str(text);
+            replies.extend(console::write_text(text, returns));
+        });
+    };
     let mut unfinished = UNFINISHED.lock();
     let mut rest = bytes;
     while unfinished.len > 0
@@ -46,8 +48,8 @@ pub fn write_bytes(bytes: &[u8]) {
     {
         let len = unfinished.len;
         unfinished.bytes[len] = *byte;
-        match core::str::from_utf8(&unfinished.bytes[..=len]) {
-            Ok(text) => write_str(text),
+        match str::from_utf8(&unfinished.bytes[..=len]) {
+            Ok(text) => show(text),
             Err(err) if err.error_len().is_none() => {
                 unfinished.len += 1;
                 rest = after;
@@ -55,7 +57,7 @@ pub fn write_bytes(bytes: &[u8]) {
             }
             Err(_) => {
                 // This byte starts something new.
-                write_str("\u{fffd}");
+                show("\u{fffd}");
                 unfinished.len = 0;
                 break;
             }
@@ -65,17 +67,22 @@ pub fn write_bytes(bytes: &[u8]) {
     }
     let mut left = rest.len();
     for chunk in rest.utf8_chunks() {
-        write_str(chunk.valid());
+        if !chunk.valid().is_empty() {
+            show(chunk.valid());
+        }
         let invalid = chunk.invalid();
         left -= chunk.valid().len() + invalid.len();
-        let may_go_on = core::str::from_utf8(invalid).is_err_and(|err| err.error_len().is_none());
+        let may_go_on = str::from_utf8(invalid).is_err_and(|err| err.error_len().is_none());
         if left == 0 && may_go_on {
             unfinished.bytes[..invalid.len()].copy_from_slice(invalid);
             unfinished.len = invalid.len();
         } else if !invalid.is_empty() {
-            write_str("\u{fffd}");
+            show("\u{fffd}");
         }
     }
+    drop(unfinished);
+    console::wake();
+    replies
 }
 
 #[macro_export]

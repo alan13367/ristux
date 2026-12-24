@@ -1,10 +1,6 @@
 use core::panic::PanicInfo;
 
-use crate::{
-    arch::x86_64::instructions,
-    drivers::{serial, vga},
-    sync::spinlock::start_panic,
-};
+use crate::{arch::x86_64::instructions, console, drivers::serial, sync::spinlock::start_panic};
 
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
@@ -15,7 +11,7 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     serial::write_without_lock(format_args!("\nkernel panic: {info}\n"));
     if is_first {
         crate::sched::halt_others();
-        let _ = vga::write_fmt(format_args!("\nkernel panic: {info}\n"));
+        console::write_fmt(format_args!("\nkernel panic: {info}\n"));
     }
     crate::halt_loop()
 }

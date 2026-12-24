@@ -12,6 +12,7 @@ mod acpi;
 mod arch;
 mod boot_config;
 mod config;
+mod console;
 mod drivers;
 mod dynamic_linker;
 mod entropy;
@@ -82,7 +83,7 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     power::init();
     time::init();
     entropy::init();
-    drivers::framebuffer::init(boot_info.framebuffer());
+    console::init(boot_info.framebuffer());
     let initrd =
         initrd::Initrd::from_boot_info(&boot_info).unwrap_or_else(|message| panic!("{}", message));
     initrd.print_summary();
@@ -95,6 +96,7 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     tty::init();
     // Drivers ask for their interrupts.
     arch::x86_64::interrupts::init();
+    power::start();
     net::init();
     storage::init(&boot_info);
     shell::init();
@@ -108,7 +110,8 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     testing::run_kernel_self_tests();
     assert!(boot_stack_intact(), "the boot stack overflowed");
 
-    drivers::vga::clear_screen();
+    console::reset();
+    console::start();
     process::start_alarms();
     net::start();
     drivers::usb::start();

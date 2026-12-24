@@ -258,6 +258,8 @@ $(INSTALLED_GRUB_CFG): Makefile
 	  '' \
 	  'menuentry "Ristux" {' \
 	  '    multiboot2 /boot/ristux.elf root=PARTUUID=$$ristux_root' \
+	  '    # Firmware does not say which mode it prefers.' \
+	  '    if [ "$$grub_platform" = efi ]; then set gfxpayload=1920x1080x32,auto; fi' \
 	  '    module2 /boot/initrd.bin initrd' \
 	  '}' > $@
 
@@ -302,7 +304,6 @@ $(INSTALLER_GRUB_CFG): Makefile
 	printf '%s\n' \
 	  'set timeout=0' \
 	  'set default=0' \
-	  'set gfxpayload=text' \
 	  'terminal_output console' \
 	  '' \
 	  'menuentry "Install ristux" {' \

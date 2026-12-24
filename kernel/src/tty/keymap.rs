@@ -201,6 +201,18 @@ impl Typed {
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
     }
+
+    /// The cursor keys as programs get them that asked for others.
+    pub fn for_application(mut self, is_wanted: bool) -> Self {
+        if is_wanted && let [0x1b, middle @ b'[', b'A'..=b'D' | b'F' | b'H'] = self.bytes_mut() {
+            *middle = b'O';
+        }
+        self
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes[..self.len]
+    }
 }
 
 /// The keys that are held or locked, on all keyboards together.

@@ -65,7 +65,8 @@ fn usage(fd: i32) {
     write_all(
         fd,
         b"usage: shutdown [OPTIONS] [now|+MINUTES|HH:MM]\n\
-options: -r/--reboot -h/--halt -p/--poweroff -t/--delay SECONDS -k/--dry-run\n",
+options: -r/--reboot -h/--halt -p/--poweroff -t/--delay SECONDS -k/--dry-run\n\
+         -f/--force, without ending the programs first\n",
     );
 }
 
@@ -157,11 +158,7 @@ fn wait_for_delay(mut remaining: u64) {
             }
             write_all(1, b" remaining\n");
         }
-        let step = if remaining > 10 {
-            remaining.min(60)
-        } else {
-            1
-        };
+        let step = if remaining > 10 { remaining.min(60) } else { 1 };
         sleep_seconds(step);
         remaining = remaining.saturating_sub(step);
     }
@@ -179,6 +176,7 @@ fn main(args: &[&[u8]]) -> i32 {
     let mut delay_seconds = 0u64;
     let mut delay_seen = false;
     let mut dry_run = false;
+    let mut is_forced = false;
 
     let mut index = 1usize;
     while index < args.len() {
@@ -190,6 +188,7 @@ fn main(args: &[&[u8]]) -> i32 {
                 cmd = sys::LINUX_REBOOT_CMD_POWER_OFF;
             }
             b"-k" | b"--dry-run" => dry_run = true,
+            b"-f" | b"--force" => is_forced = true,
             b"now" => {
                 if !set_delay(&mut delay_seconds, &mut delay_seen, 0) {
                     return 2;
@@ -258,14 +257,23 @@ fn main(args: &[&[u8]]) -> i32 {
     }
 
     if dry_run {
-        write_all(1, b"shutdown: dry run complete; kernel reboot syscall skipped\n");
+        write_all(
+            1,
+            b"shutdown: dry run complete; kernel reboot syscall skipped\n",
+        );
         return 0;
     }
 
     write_action_line(cmd);
-    let rc = sys::reboot(cmd);
-    if rc < 0 {
-        write_all(2, b"shutdown: kernel refused reboot syscall\n");
+    // The first program ends the others before it calls the kernel.
+    let result = match cmd {
+        _ if is_forced => sys::reboot(cmd),
+        sys::LINUX_REBOOT_CMD_RESTART => sys::kill(1, sys::SIGTERM),
+        sys::LINUX_REBOOT_CMD_HALT => sys::kill(1, sys::SIGUSR1),
+        _ => sys::kill(1, sys::SIGUSR2),
+    };
+    if result < 0 {
+        write_all(2, b"shutdown: only root may do this\n");
         return 1;
     }
     0

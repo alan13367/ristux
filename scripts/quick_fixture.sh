@@ -579,6 +579,33 @@ case "$SCENARIO" in
       "Powering off\\."
     )
     ;;
+  poweroff-button)
+    # Programs get the time to save what they do.
+    COMMANDS=(
+      "(trap 'echo saved my work; exit' TERM; echo at work; while :; do sleep 0.1; done) &"
+      "__expect at work"
+      "__monitor system_powerdown"
+    )
+    EXPECTS=(
+      "^Power button: pressed\\.$"
+      "^saved my work$"
+      "Powering off\\."
+    )
+    ;;
+  screen)
+    # check_screen.py looks at a picture of the screen, and `ask` at the answers of the terminal.
+    SCRATCH="$(mktemp -d)"
+    trap 'rm -rf "$SCRATCH"' EXIT
+    COMMANDS=(
+      "stty -echo raw min 0 time 5; printf '\\033[6n\\033[c\\033[18t'; dd bs=64 count=3 of=/tmp/a 2> /dev/null; stty sane; tr -d '\\033' < /tmp/a; echo ' answers'"
+      "__prompt"
+      "cat /usr/share/testdata/screen.txt"
+      "__wait 1"
+      "__monitor screendump $SCRATCH/screen.ppm"
+      "__wait 1"
+    )
+    EXPECTS=("\\[[0-9]*;1R\\[?62;22c\\[8;50;160t answers$")
+    ;;
   shutdown-timer)
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-2}"
     COMMANDS=("shutdown -k -t 1")
@@ -1521,6 +1548,10 @@ check_log "$SERIAL_LOG" "${EXPECTS[@]}"
 if [[ "$SCENARIO" == sound ]]; then
   scripts/check_tone.py "$SCRATCH/usb.wav" 1000 3 --other 400
   scripts/check_tone.py "$SCRATCH/hda.wav" 1000 3
+fi
+
+if [[ "$SCENARIO" == screen ]]; then
+  scripts/check_screen.py "$SCRATCH/screen.ppm" 160 50
 fi
 
 if [[ "$SCENARIO" == "ext2-reboot" ]]; then

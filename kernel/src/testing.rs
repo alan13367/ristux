@@ -68,11 +68,10 @@ fn run() {
         storage::partitions::self_test(),
         "partition table self-test failed",
     );
-    ensure(
-        crate::drivers::vga::self_test(),
-        "VGA ANSI terminal self-test failed",
-    );
-    crate::println!("VGA ANSI terminal self-test passed");
+    if let Err(what) = crate::console::self_test() {
+        panic!("console self-test failed: {}", what);
+    }
+    crate::println!("Console self-test passed.");
 
     crate::println!(
         "Memory manager stats: {} free frames, heap {:#x}..{:#x}, {} used / {} free bytes",
@@ -87,20 +86,7 @@ fn run() {
     for driver in drivers::registered_drivers() {
         crate::println!("  {} ({})", driver.name, driver.kind);
     }
-    match drivers::framebuffer::stats() {
-        Some(screen) => crate::println!(
-            "Console: {}x{}x{} framebuffer, text scale {}, serial port {}",
-            screen.width,
-            screen.height,
-            screen.bits_per_pixel,
-            screen.scale,
-            drivers::serial::is_present()
-        ),
-        None => crate::println!(
-            "Console: VGA text, serial port {}",
-            drivers::serial::is_present()
-        ),
-    }
+    crate::println!("Serial port: {}", drivers::serial::is_present());
 
     crate::println!(
         "Process table stats: {} process(es)",

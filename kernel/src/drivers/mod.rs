@@ -1,6 +1,5 @@
 pub mod ahci;
 pub mod devices;
-pub mod font;
 pub mod framebuffer;
 pub mod hda;
 pub mod input;
@@ -74,8 +73,6 @@ const REGISTERED_DRIVERS: &[DriverInfo] = &[
 
 pub fn init() {
     serial::init();
-    vga::clear_screen();
-    vga::init_cursor();
 }
 
 /// For messages about devices.

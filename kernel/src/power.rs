@@ -1,8 +1,13 @@
-//! Turning the computer off and restarting it, as described by the ACPI tables.
+//! Turning the computer off and restarting it, and its power button, as described by the ACPI
+//! tables.
+
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::{
     acpi,
-    arch::x86_64::{instructions, port, tsc},
+    arch::x86_64::{apic, instructions, interrupts, port, tsc},
+    process,
+    signal::Signal,
     sync::spinlock::SpinLock,
 };
 
@@ -20,12 +25,16 @@ pub const LINUX_REBOOT_CMD_POWER_OFF: u32 = 0x4321_fedc;
 const PM1_STATUS_ALL: u16 = 0xc731;
 /// The firmware has handed the power hardware to the operating system.
 const ACPI_ENABLED: u16 = 1 << 0;
+/// The power button, in the status and in the enable registers.
+const POWER_BUTTON: u16 = 1 << 8;
 const SLEEP_ENABLE: u16 = 1 << 13;
 const SLEEP_TYPE_SHIFT: u16 = 10;
 const SLEEP_TYPE_MASK: u16 = 0b111 << SLEEP_TYPE_SHIFT;
 
 /// FADT flag: the reset register below works.
 const RESET_SUPPORTED: u32 = 1 << 10;
+/// FADT flag: the power button is a device that only bytecode describes.
+const BUTTON_IS_DEVICE: u32 = 1 << 4;
 const IO_SPACE: u8 = 1;
 const PCI_RESET: u16 = 0xcf9;
 
@@ -40,6 +49,45 @@ struct PowerPorts {
     control: [u16; 2],
     general_events: [u16; 2],
     general_event_lengths: [u8; 2],
+}
+
+impl PowerPorts {
+    fn event_blocks(&self) -> impl Iterator<Item = u16> {
+        self.events.into_iter().filter(|block| *block != 0)
+    }
+
+    /// Takes the power hardware over from the firmware, and forgets all events. After that only
+    /// `wanted` ones interrupt.
+    fn take_over(&self, wanted: u16) {
+        // SAFETY: the ACPI tables name these ports, and nothing else uses them.
+        unsafe {
+            let has_control = || port::inw(self.control[0]) & ACPI_ENABLED != 0;
+            if self.control[0] != 0 && !has_control() && self.smi_command != 0 {
+                port::outb(self.smi_command, self.enable_value);
+                for _ in 0..300 {
+                    if has_control() {
+                        break;
+                    }
+                    tsc::delay_us(10_000);
+                }
+            }
+            for (block, length) in self
+                .general_events
+                .into_iter()
+                .zip(self.general_event_lengths)
+            {
+                let half = u16::from(length / 2);
+                if block != 0 {
+                    (0..half).for_each(|offset| port::outb(block + half + offset, 0));
+                    (0..half).for_each(|offset| port::outb(block + offset, 0xff));
+                }
+            }
+            for block in self.event_blocks() {
+                port::outw(block + u16::from(self.event_length / 2), wanted);
+                port::outw(block, PM1_STATUS_ALL);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,6 +105,7 @@ struct Power {
 }
 
 static POWER: SpinLock<Option<Power>> = SpinLock::new(None);
+static POWER_INPUT: SpinLock<Option<apic::Input>> = SpinLock::new(None);
 
 /// Reads the tables at boot, so that a problem with them shows early.
 pub fn init() {
@@ -82,6 +131,68 @@ pub fn init() {
     });
 }
 
+/// Listens to the power button. Needs working interrupts.
+pub fn start() {
+    let Some(fadt) = acpi::table(b"FACP") else {
+        return;
+    };
+    let ports = match *POWER.lock() {
+        Some(power) if power.ports.events[0] != 0 => power.ports,
+        _ => return,
+    };
+    if acpi::read_u32(fadt, 112).is_none_or(|flags| flags & BUTTON_IS_DEVICE != 0) {
+        crate::println!("Power button: this computer has a kind that is not supported yet.");
+        return;
+    }
+    let irq = acpi::read_u16(fadt, 46).and_then(|irq| u8::try_from(irq).ok());
+    let vector = interrupts::register(button_interrupt);
+    let (Some(irq), Some(vector)) = (irq, vector) else {
+        crate::println!("Power button: there is no interrupt for it.");
+        return;
+    };
+    let mut input = POWER_INPUT.lock();
+    // Nothing may interrupt before somebody listens.
+    ports.take_over(0);
+    *input = apic::route_power_irq(irq, vector);
+    if input.is_none() {
+        interrupts::unregister(vector);
+        crate::println!("Power button: interrupt {} leads nowhere.", irq);
+        return;
+    }
+    ports.take_over(POWER_BUTTON);
+    crate::println!("Power button: ready, with interrupt {}.", irq);
+}
+
+/// Asks the first program to turn the computer off, because it can end the others first.
+fn button_interrupt() {
+    /// So many interrupts for nothing mean that something else holds the line.
+    const PATIENCE: u32 = 10_000;
+    static FOR_NOTHING: AtomicU32 = AtomicU32::new(0);
+    let Some(power) = *POWER.lock() else {
+        return;
+    };
+    let mut is_pressed = false;
+    for block in power.ports.event_blocks() {
+        // SAFETY: as in `take_over`.
+        unsafe {
+            if port::inw(block) & POWER_BUTTON != 0 {
+                port::outw(block, POWER_BUTTON);
+                is_pressed = true;
+            }
+        }
+    }
+    if is_pressed {
+        FOR_NOTHING.store(0, Ordering::Relaxed);
+        crate::serial_println!("Power button: pressed.");
+        process::send_signal_from_kernel(process::INIT_PID, Signal::Pwr);
+    } else if FOR_NOTHING.fetch_add(1, Ordering::Relaxed) == PATIENCE
+        && let Some(input) = *POWER_INPUT.lock()
+    {
+        input.mask();
+        crate::serial_println!("Power button: turned off, because its interrupt does not stop.");
+    }
+}
+
 pub fn reboot_syscall(magic1: u32, magic2: u32, cmd: u32) -> Result<(), ()> {
     if magic1 != REBOOT_MAGIC1
         || !matches!(
@@ -104,6 +215,7 @@ fn poweroff() -> ! {
     save_disk();
     instructions::disable_interrupts();
     crate::sched::halt_others();
+    crate::console::draw_without_thread();
     let power = *POWER.lock();
     if let Some(power) = power
         && let Some(off) = power.off
@@ -119,6 +231,7 @@ fn restart() -> ! {
     save_disk();
     instructions::disable_interrupts();
     crate::sched::halt_others();
+    crate::console::draw_without_thread();
     let power = *POWER.lock();
     if let Some(reset) = power.and_then(|power| power.reset) {
         // SAFETY: the firmware says that this write restarts the computer.
@@ -151,35 +264,10 @@ fn turn_off(ports: &PowerPorts, off: [u8; 2]) {
     if control_a == 0 {
         return;
     }
+    // An event that is already pending would turn the computer on again.
+    ports.take_over(0);
     // SAFETY: the ACPI tables name these ports, and nothing else uses them.
     unsafe {
-        if port::inw(control_a) & ACPI_ENABLED == 0 && ports.smi_command != 0 {
-            port::outb(ports.smi_command, ports.enable_value);
-            for _ in 0..300 {
-                if port::inw(control_a) & ACPI_ENABLED != 0 {
-                    break;
-                }
-                tsc::delay_us(10_000);
-            }
-        }
-
-        // An event that is already pending would turn the computer on again.
-        for (block, length) in ports
-            .general_events
-            .into_iter()
-            .zip(ports.general_event_lengths)
-        {
-            let half = u16::from(length / 2);
-            if block != 0 {
-                (0..half).for_each(|offset| port::outb(block + half + offset, 0));
-                (0..half).for_each(|offset| port::outb(block + offset, 0xff));
-            }
-        }
-        for block in ports.events.into_iter().filter(|block| *block != 0) {
-            port::outw(block + u16::from(ports.event_length / 2), 0);
-            port::outw(block, PM1_STATUS_ALL);
-        }
-
         let value = |control: u16, kind: u8| {
             port::inw(control) & !(SLEEP_TYPE_MASK | SLEEP_ENABLE)
                 | u16::from(kind) << SLEEP_TYPE_SHIFT

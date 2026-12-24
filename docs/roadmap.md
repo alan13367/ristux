@@ -59,7 +59,7 @@ and platform code:
 | Needed on an N150 mini PC | Ristux today |
 | --- | --- |
 | UEFI boot media and a GPT/ESP installer | Done in virtual machines; it can only take a whole disk |
-| Text console on the firmware framebuffer | Done |
+| Text console on the firmware framebuffer | Done, in its resolution |
 | All RAM usable | Done, up to 64 GiB |
 | Local APIC timer and TSC clock | Done |
 | Full PCIe scan with MSI/MSI-X interrupts | Done; a device that has neither is polled |
@@ -315,8 +315,7 @@ other phases except where noted. Each step is useful without the next one.
    (`scripts/quick_fixture.sh commands`).
 2. **Yawl runs on Ristux.** It does, with a model elsewhere, over HTTP or HTTPS
    (`scripts/quick_fixture.sh yawl`), and there is a `git` command. Still needs
-   `cargo test`, which stops at the missing unwinding (see
-   [toolchain.md](toolchain.md)), and a console font with box-drawing characters.
+   `cargo test`, which stops at the missing unwinding (see [toolchain.md](toolchain.md)).
    *Check:* inside Ristux, Yawl finds and fixes a planted bug in a small Cargo project,
    and the project's tests pass afterwards.
 3. **Sandboxes: members, limits, files, and network.** Yawl uses them for its commands.

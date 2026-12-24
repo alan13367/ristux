@@ -197,15 +197,42 @@ pub fn set_timer(nanos: u64) {
     write(TIMER_INITIAL, count.min(u32::MAX.into()) as u32);
 }
 
+/// Where an interrupt enters an I/O APIC.
+#[derive(Clone, Copy)]
+pub struct Input {
+    base: usize,
+    register: u32,
+}
+
+impl Input {
+    pub fn mask(self) {
+        io_write(self.base, self.register, MASKED);
+    }
+}
+
 /// Sends a legacy ISA interrupt to this CPU through the I/O APIC.
 pub fn route_isa_irq(irq: u8, vector: u8) -> bool {
+    route(irq, vector, 0).is_some()
+}
+
+/// Sends the interrupt for power events to this CPU. Several devices can share it, so its
+/// line stays low as long as one of them wants something.
+pub fn route_power_irq(irq: u8, vector: u8) -> Option<Input> {
+    route(irq, vector, 0b1111)
+}
+
+/// `usual` has the flags for what the firmware leaves open.
+fn route(irq: u8, vector: u8, usual: u16) -> Option<Input> {
     // Interrupts keep their number unless the firmware says otherwise.
     let (gsi, flags) = acpi::madt_entries()
         .filter(|(kind, entry)| *kind == MADT_OVERRIDE && entry.len() >= 10 && entry[3] == irq)
         .find_map(|(_, entry)| Some((acpi::read_u32(entry, 4)?, acpi::read_u16(entry, 8)?)))
         .unwrap_or((u32::from(irq), 0));
-    let active_low = flags & 0b11 == 0b11;
-    let level = flags >> 2 & 0b11 == 0b11;
+    let is_set = |mask: u16| match flags & mask {
+        0 => usual & mask != 0,
+        flags => flags == mask,
+    };
+    let (active_low, level) = (is_set(0b11), is_set(0b1100));
 
     for (kind, entry) in acpi::madt_entries() {
         let (Some(address), Some(first)) = (acpi::read_u32(entry, 4), acpi::read_u32(entry, 8))
@@ -231,9 +258,9 @@ pub fn route_isa_irq(irq: u8, vector: u8) -> bool {
         // The old interrupt controllers are no longer used.
         write(LVT_LINT0, MASKED);
         crate::println!("IRQ {} routed through the I/O APIC, input {}.", irq, gsi);
-        return true;
+        return Some(Input { base, register });
     }
-    false
+    None
 }
 
 fn io_read(base: usize, register: u32) -> u32 {
