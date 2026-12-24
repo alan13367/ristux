@@ -1876,7 +1876,7 @@ fn check_scheduling(checks: &mut Checks) {
     let used = compete(&busy);
     checks.that(
         &format!("two busy programs for each CPU ({used:?} ms)"),
-        used.iter().all(|used| used.abs_diff(500) <= 100),
+        used.iter().all(|used| used.abs_diff(500) <= 40),
     );
     let latest = wait(child, 0).1 >> 8;
     checks.that(

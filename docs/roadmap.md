@@ -63,7 +63,7 @@ and platform code:
 | All RAM usable | Done, up to 64 GiB |
 | Local APIC timer and TSC clock | Done |
 | Full PCIe scan with MSI/MSI-X interrupts | Done; a device that has neither is polled |
-| SATA storage through AHCI, and NVMe (other models use eMMC) | Done; NVMe in virtual machines |
+| SATA storage through AHCI, NVMe, and eMMC | Done; NVMe and eMMC in virtual machines |
 | USB keyboard, mouse, disks, and network adapters through xHCI | Done, also behind hubs |
 | Realtek RTL8111/8168 wired network (other models use Intel I226, whose driver was never tried) | Done for the RTL8168H; tried on the target PC through a virtual machine, but not yet with interrupts |
 | ACPI power-off | Done in virtual machines; the firmware's `_PTS` method is not run |
@@ -200,6 +200,9 @@ an error instead of a crash. SMEP, SMAP, and UMIP make the CPU stop any other ac
 4. **A run queue per CPU, on all CPUs.** Done. Earliest eligible virtual deadline
    first (EEVDF), the method of Linux since 6.6, with `nice` levels. An idle CPU takes
    work from a busy one, and `sched_setaffinity` pins a thread to CPUs.
+   Busy CPUs compare their loads every 50 ms. A thread counts what it weighs only if it
+   has always wanted to run lately, so that an urgent one that runs for a moment does not
+   drive others away. Two programs for each CPU get the same time within 4%.
 5. **Real-time classes** `SCHED_FIFO` and `SCHED_RR`. Done, for root and up to
    `RLIMIT_RTPRIO`. They leave 5% of the time to others.
 6. **A preemptible kernel**, and no timer interrupts on idle CPUs. Done. Each CPU sets

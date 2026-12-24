@@ -259,7 +259,14 @@ fn check_timers(checks: &mut Checks) {
     let start = millis();
     let _ = sys::timerfd_settime(fd, 0, &[duration(20), duration(20)]);
     let _ = sleep(50);
-    checks.that("two times are over", gets(fd, &count(2)));
+    // The sleep can take longer.
+    let mut times = [0; 8];
+    let _ = sys::read(fd, &mut times);
+    let times = u64::from_le_bytes(times);
+    checks.that(
+        &format!("two times are over ({times})"),
+        (2..=(millis() - start) / 20).contains(&times),
+    );
     checks.that("the third", gets(fd, &count(1)));
     checks.takes("comes later", millis() - start, 60);
     let mut left = [off; 2];
@@ -513,13 +520,14 @@ fn check_notices(checks: &mut Checks) {
     let child = spawn(|| {
         let _ = sleep(30);
         let _ = make("later");
-        let _ = sys::rmdir(path("later").as_ptr());
         0
     });
     let start = millis();
     checks.is("wait for a change", read(fd), 32);
     checks.takes("until it comes", millis() - start, 30);
     let _ = wait(child, 0);
+    let _ = sys::rmdir(path("later").as_ptr());
+    let _ = read(fd);
     checks.is(
         "a user watches a secret",
         status_of(|| {

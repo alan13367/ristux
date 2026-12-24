@@ -54,6 +54,8 @@ const BALANCE_TIME: u64 = 50_000_000;
 /// After how many comparisons it also takes a thread if that only changes whose turn it
 /// is to share a CPU.
 const ROTATE_ROUNDS: u64 = 4;
+/// Loads that differ by less are the same, because they are averages.
+const SIMILAR: u64 = queue::NORMAL_WEIGHT / 8;
 /// Timer interrupts do not follow each other faster than this.
 const SHORTEST_TIMER: u64 = 20_000;
 
@@ -93,9 +95,11 @@ struct Cpu {
     /// requests it has done so.
     flushes_wanted: AtomicU64,
     flushes_done: AtomicU64,
-    /// Copies of what the queue says, to look at without its lock.
+    /// Copies of what the queue says, to look at without its lock. `threads` also counts the
+    /// one that runs.
     load: AtomicU64,
     waiting: AtomicUsize,
+    threads: AtomicUsize,
     queue: SpinLock<RunQueue>,
 }
 
@@ -126,6 +130,7 @@ impl Cpu {
             flushes_done: AtomicU64::new(0),
             load: AtomicU64::new(0),
             waiting: AtomicUsize::new(0),
+            threads: AtomicUsize::new(0),
             queue: SpinLock::new(RunQueue::new()),
         }
     }
@@ -149,13 +154,15 @@ impl Cpu {
 
     /// Whether it only waits for something to do.
     fn is_free(&self) -> bool {
-        self.load.load(Ordering::Relaxed) == 0
+        self.threads.load(Ordering::Relaxed) == 0
     }
 
     /// Makes others see how much there is to do. Called after each change of the queue.
     fn publish(&self, queue: &RunQueue) {
         self.load.store(queue.load(), Ordering::Relaxed);
-        self.waiting.store(queue.waiting(), Ordering::Relaxed);
+        let (waiting, running) = (queue.waiting(), usize::from(queue.current().is_some()));
+        self.waiting.store(waiting, Ordering::Relaxed);
+        self.threads.store(waiting + running, Ordering::Relaxed);
     }
 
     /// Notes the time that the current thread has used since the last call.
@@ -458,11 +465,14 @@ fn choose_cpu(thread: &Thread, home: usize) -> &'static Cpu {
         return home;
     }
     let load = |cpu: &Cpu| cpu.load.load(Ordering::Relaxed);
-    let Some(best) = allowed.by_ref().min_by_key(|cpu| load(cpu)) else {
+    let Some(best) = allowed
+        .by_ref()
+        .min_by_key(|cpu| (!cpu.is_free(), load(cpu)))
+    else {
         // No CPU that it may use exists.
         return home;
     };
-    if can_go_home && load(home) <= load(best) {
+    if can_go_home && !best.is_free() && load(home) < load(best) + SIMILAR {
         home
     } else {
         best
@@ -546,7 +556,7 @@ pub fn interrupt(thread: &Arc<Thread>) {
     }
 }
 
-/// Moves a thread that waits on one CPU to another. `can_take` gets its weight.
+/// Moves a thread that waits on one CPU to another. `can_take` gets what it counts there.
 fn pull(from: &Cpu, to: &Cpu, can_take: impl Fn(u64) -> bool) -> bool {
     let mut queue = from.queue.lock();
     queue.count_time(crate::time::uptime_nanos());
@@ -590,7 +600,7 @@ fn balance(cpu: &Cpu, also_rotates: bool) {
         .filter(|other| !ptr::eq(*other, cpu) && other.waiting.load(Ordering::Relaxed) > 0)
         .max_by_key(|other| load(other));
     if let Some(busiest) = busiest {
-        let limit = load(busiest) + u64::from(also_rotates);
+        let limit = load(busiest) + if also_rotates { SIMILAR } else { 0 };
         pull(busiest, cpu, |weight| load(cpu) + weight < limit);
     }
 }
@@ -965,6 +975,7 @@ fn check_turn(cpu: &Cpu, now: u64) {
     let mut queue = cpu.queue.lock();
     queue.count_time(now);
     cpu.count_used(cpu.current(), &mut queue);
+    cpu.publish(&queue);
     if queue.is_turn_over() {
         cpu.needs_schedule.store(true, Ordering::Relaxed);
     }

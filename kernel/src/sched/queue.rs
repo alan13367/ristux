@@ -21,7 +21,12 @@ const LAG_LIMIT: u64 = 10_000_000;
 const REAL_TIME_PERIOD: u64 = 200_000_000;
 const REAL_TIME_SHARE: u64 = 190_000_000;
 
-const NORMAL_WEIGHT: u64 = 1024;
+/// A thread that always wants to run has this demand.
+const FULL_DEMAND: u64 = 1 << 20;
+/// How fast the past stops to count for the demand of a thread.
+const HALF_LIFE: u64 = 32_000_000;
+
+pub const NORMAL_WEIGHT: u64 = 1024;
 const IDLE_WEIGHT: u64 = 3;
 /// What a real-time thread counts when CPUs are compared.
 const REAL_TIME_WEIGHT: u64 = 100_000;
@@ -121,6 +126,11 @@ pub struct Entity {
     lag: i64,
     /// When that was.
     left_at: u64,
+    /// Which part of the last time it wanted to run, up to `changed_at`. Since then it
+    /// either did so without a break, in a queue, or not at all.
+    demand: u64,
+    /// 0 for a new thread, which may be going to work hard.
+    changed_at: u64,
     /// What is left for a thread with `RoundRobin`.
     turn: u64,
     /// Lets others go first once.
@@ -135,6 +145,8 @@ impl Entity {
             deadline: 0,
             lag: 0,
             left_at: 0,
+            demand: FULL_DEMAND,
+            changed_at: 0,
             turn: ROUND_ROBIN_SLICE,
             gives_way: false,
         }
@@ -147,6 +159,29 @@ impl Entity {
     fn next_deadline(&self) -> i64 {
         self.vruntime + self.parameters.virtual_time(SLICE)
     }
+
+    /// Its demand now, if it is in a queue.
+    fn demand(&self, now: u64) -> u64 {
+        let passed = now.saturating_sub(self.changed_at);
+        FULL_DEMAND - fade(FULL_DEMAND - self.demand, passed)
+    }
+
+    /// What it counts when CPUs are compared: its weight if it always wants to run. One
+    /// that seldom does takes only that little time from a normal thread, whatever it
+    /// weighs. Otherwise a CPU would seem to be full whenever an urgent thread runs for a
+    /// moment.
+    fn load(&self, now: u64) -> u64 {
+        let demand = self.demand(now);
+        let wanted = self.parameters.weight() * demand / FULL_DEMAND;
+        wanted.min(NORMAL_WEIGHT * demand / (FULL_DEMAND - demand).max(1))
+    }
+}
+
+/// A demand that nothing was added to for some time.
+fn fade(demand: u64, passed: u64) -> u64 {
+    let (halves, rest) = (passed / HALF_LIFE, passed % HALF_LIFE);
+    // A straight line from one half to the next is close enough.
+    (demand - demand * rest / (2 * HALF_LIFE)) >> halves.min(63)
 }
 
 struct Waiting<T> {
@@ -201,10 +236,10 @@ impl<T> RunQueue<T> {
         self.waiting.len()
     }
 
-    /// The weight of all threads here.
+    /// How much all threads here want to run, at the time that was counted last.
     pub fn load(&self) -> u64 {
         self.entities()
-            .map(|entity| entity.parameters.weight())
+            .map(|entity| entity.load(self.counted))
             .sum()
     }
 
@@ -267,6 +302,11 @@ impl<T> RunQueue<T> {
         if entity.is_fair() {
             self.place(&mut entity);
         }
+        if entity.changed_at != 0 {
+            let asleep = self.counted.saturating_sub(entity.changed_at);
+            entity.demand = fade(entity.demand, asleep);
+        }
+        entity.changed_at = self.counted;
         self.waiting.push(Waiting { entity, thread });
         self.update_average();
         self.is_preempted_by(&entity)
@@ -468,15 +508,18 @@ impl<T> RunQueue<T> {
             0
         };
         entity.left_at = self.counted;
+        entity.demand = entity.demand(self.counted);
+        entity.changed_at = self.counted;
         entity
     }
 
-    /// Takes the last thread that waits and that `can_take` accepts, for another CPU.
+    /// Takes the last thread that waits and that `can_take` accepts, for another CPU. It gets
+    /// what the thread counts there.
     pub fn take(&mut self, can_take: impl Fn(&T, u64) -> bool) -> Option<(Entity, T)> {
         let index = self
             .waiting
             .iter()
-            .rposition(|waiting| can_take(&waiting.thread, waiting.entity.parameters.weight()))?;
+            .rposition(|waiting| can_take(&waiting.thread, waiting.entity.load(self.counted)))?;
         let taken = self.waiting.remove(index);
         let entity = self.with_lag(taken.entity);
         self.update_average();
@@ -544,6 +587,27 @@ fn simulate<const N: usize>(threads: [Parameters; N], millis: u64) -> [u64; N] {
     used
 }
 
+/// The load of a queue with a thread that runs for some of every 100 milliseconds.
+fn load_with(parameters: Parameters, busy_millis: u64) -> u64 {
+    const PERIOD: u64 = 100;
+    let mut queue = RunQueue::<()>::new();
+    let mut entity = Entity::new(parameters);
+    if !queue.reserve(1) {
+        return 0;
+    }
+    for round in 1..=20 {
+        let start = round * PERIOD;
+        queue.count_time(start * 1_000_000);
+        queue.add(entity, ());
+        queue.count_time((start + busy_millis) * 1_000_000);
+        if let Some((left, ())) = queue.take(|(), _| true) {
+            entity = left;
+        }
+    }
+    queue.add(entity, ());
+    queue.load()
+}
+
 pub fn self_test() -> bool {
     const NORMAL: Parameters = Parameters::DEFAULT;
     const URGENT: Parameters = Parameters {
@@ -567,6 +631,12 @@ pub fn self_test() -> bool {
                 && is_near(weighted[2], 60_000 * 3121 / sum),
         ),
         ("real-time", is_near(urgent[0], 9_500)),
+        (
+            "load of a busy thread",
+            load_with(NORMAL, 100) == NORMAL_WEIGHT,
+        ),
+        ("load of a short one", load_with(nice(-20), 1) < 100),
+        ("load of a new one", load_with(nice(-20), 100) == WEIGHTS[0]),
     ];
     for (name, _) in results.iter().filter(|(_, ok)| !ok) {
         crate::println!(
