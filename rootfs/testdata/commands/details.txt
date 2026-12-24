@@ -198,3 +198,23 @@ $ printf '%q %Q\n' 'a b' 'c d' 2>/dev/null; printf "%'d\n" 1234567
   1234567
 $ PATH=/nowhere ls 2>/dev/null
 = 127
+$ touch ref; sleep 0.05; chmod 600 people.csv; find . -cnewer ref -name '*.csv'; find . -newer ref -name '*.csv'
+  ./people.csv
+$ find project/src/util -type f -printf '%f: ' -exec echo x \;
+  mod.rs: x
+$ find fruits.txt missing 2>&1
+  fruits.txt
+  find: ‘missing’: No such file or directory
+= 1
+$ find . -regextype egrep -regex '.*\.(toml|md)'
+  ./project/Cargo.toml
+$ find . -mmin -0.5 -name fruits.txt; find fruits.txt -mtime +1.5
+  fruits.txt
+$ find fruits.txt -ls | awk '{ print $8, $9, $10 }'
+  Jan 2 2026
+$ seq 100000 | head -1; echo "${PIPESTATUS[@]}"
+  1
+  141 0
+$ find / -xdev 2>/dev/null | head -1; echo "${PIPESTATUS[@]}"
+  /
+  141 0

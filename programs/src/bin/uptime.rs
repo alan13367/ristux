@@ -1,6 +1,6 @@
 //! Shows how long the system has been running, like the `uptime` of procps.
 
-use std::{collections::HashSet, fs, process::ExitCode};
+use std::process::ExitCode;
 
 use ristux_programs::{
     args::{self, Known},
@@ -82,29 +82,6 @@ fn main() -> ExitCode {
         }
         None => {}
     }
-    let (days, hours, minutes) = (seconds / 86400, seconds / 3600 % 24, seconds / 60 % 60);
-    let mut text = format!("{} up ", show_time(" %H:%M:%S", dates::now()));
-    if days > 0 {
-        text += &format!("{days} day{}, ", if days == 1 { "" } else { "s" });
-    }
-    text += &match hours {
-        0 => format!("{minutes} min, "),
-        _ => format!("{hours:2}:{minutes:02}, "),
-    };
-    // Whoever logged in leads a session with a terminal. The others wait for somebody.
-    let waits =
-        |process: &processes::Process| process.name.ends_with("getty") || process.name == "login";
-    let sessions = processes::all().into_iter();
-    let sessions = sessions.filter(|process| {
-        process.terminal != 0 && process.pid == process.session && !waits(process)
-    });
-    let users = sessions
-        .map(|process| process.terminal)
-        .collect::<HashSet<_>>()
-        .len();
-    text += &format!("{users:2} user{}, ", if users == 1 { "" } else { "s" });
-    let loads = fs::read_to_string("/proc/loadavg").unwrap_or_default();
-    let loads: Vec<&str> = loads.split_whitespace().take(3).collect();
-    println!("{text} load average: {}", loads.join(", "));
+    println!(" {}", processes::summary());
     ExitCode::SUCCESS
 }

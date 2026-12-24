@@ -6,6 +6,8 @@ pub mod format;
 pub mod glob;
 pub mod pack;
 pub mod processes;
+pub mod signals;
+pub mod terminal;
 pub use ristux_regex as regex;
 
 use std::{io, path::PathBuf};

@@ -8,6 +8,7 @@ use ristux_programs::{
     end_with_reader,
     processes::{self, Names, Process, TICKS},
     regex::{Options, Regex, Syntax},
+    signals,
 };
 
 const HELP_START: &str = " -f, --full                use full process name to match
@@ -83,27 +84,6 @@ const KNOWN: Known = Known {
     ],
     stops_early: false,
 };
-
-const SIGNALS: [&str; 31] = [
-    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2",
-    "PIPE", "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG",
-    "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "POLL", "PWR", "SYS",
-];
-
-fn signal_number(name: &str) -> Option<i32> {
-    if let Ok(number) = name.parse() {
-        return (0..=64).contains(&number).then_some(number);
-    }
-    let name = name.to_uppercase();
-    let name = match name.strip_prefix("SIG").unwrap_or(&name) {
-        "IO" => "POLL",
-        "CLD" => "CHLD",
-        "IOT" => "ABRT",
-        name => name,
-    };
-    let found = SIGNALS.iter().position(|known| *known == name);
-    found.map(|index| index as i32 + 1)
-}
 
 /// Everything that a process has to meet.
 #[derive(Default)]
@@ -283,7 +263,7 @@ fn main() -> ExitCode {
         // The first argument like `-9` or `-HUP`. Letters of options are never signals.
         let given = args.iter().enumerate().find_map(|(index, arg)| {
             let name = std::str::from_utf8(arg.strip_prefix(b"-")?).ok()?;
-            Some((index, signal_number(name)?))
+            Some((index, signals::number(name)?))
         });
         if let Some((index, number)) = given {
             signal = number;
@@ -428,7 +408,7 @@ fn main() -> ExitCode {
                 }
                 true
             }
-            'S' => match signal_number(&value) {
+            'S' => match signals::number(&value) {
                 Some(number) => {
                     signal = number;
                     true

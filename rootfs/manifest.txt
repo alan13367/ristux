@@ -92,6 +92,21 @@ link /bin/pidof pgrep
 file /bin/ps ../build/programs/out/ps
 file /bin/rev ../build/programs/out/rev
 file /bin/sed ../build/programs/out/sed
+file /bin/small ../build/programs/out/small
+link /bin/flock small
+link /bin/getent small
+link /bin/getopt small
+link /bin/killall small
+link /bin/lscpu small
+link /bin/mountpoint small
+link /bin/nc small
+link /bin/pstree small
+link /bin/setsid small
+link /bin/ss small
+link /bin/strings small
+link /bin/top small
+link /bin/tree small
+link /bin/watch small
 file /bin/tar ../build/programs/out/tar
 file /bin/time ../build/programs/out/time
 file /bin/tput ../build/programs/out/tput
@@ -250,6 +265,7 @@ file /usr/share/testdata/commands/editing.txt testdata/commands/editing.txt
 file /usr/share/testdata/commands/files.txt testdata/commands/files.txt
 file /usr/share/testdata/commands/search.txt testdata/commands/search.txt
 file /usr/share/testdata/commands/shell.txt testdata/commands/shell.txt
+file /usr/share/testdata/commands/small.txt testdata/commands/small.txt
 file /usr/share/testdata/commands/text.txt testdata/commands/text.txt
 file /usr/share/testdata/ssh-smoke-id_ed25519 testdata/ssh-smoke-id_ed25519
 file /usr/share/testdata/ssh-smoke-id_ed25519.pub testdata/ssh-smoke-id_ed25519.pub
@@ -328,6 +344,7 @@ package patch 0.1.0 /bin/patch
 package pgrep 0.1.0 /bin/pgrep
 package rev 0.1.0 /bin/rev
 package sed 0.1.0 /bin/sed
+package small 0.1.0 /bin/small
 package tar 0.1.0 /bin/tar
 package time 0.1.0 /bin/time
 package tput 0.1.0 /bin/tput

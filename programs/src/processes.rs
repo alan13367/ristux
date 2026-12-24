@@ -1,6 +1,12 @@
 //! The processes, as `/proc` describes them.
 
-use std::{collections::HashMap, fs, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+};
+
+use crate::dates;
 
 /// Those of `/proc/<pid>/stat` per second.
 pub const TICKS: u64 = 100;
@@ -226,4 +232,34 @@ pub fn boot_time() -> i64 {
     let text = fs::read_to_string("/proc/stat").unwrap_or_default();
     let line = text.lines().find_map(|line| line.strip_prefix("btime "));
     line.and_then(|text| text.trim().parse().ok()).unwrap_or(0)
+}
+
+/// The time, how long the system has been running, its users, and its load, as in `uptime`.
+pub fn summary() -> String {
+    let now = dates::now();
+    let time = dates::format(b"%H:%M:%S", now, &dates::parts(now, false));
+    let seconds = uptime() as u64;
+    let (days, hours, minutes) = (seconds / 86400, seconds / 3600 % 24, seconds / 60 % 60);
+    let mut text = format!("{} up ", String::from_utf8_lossy(&time));
+    if days > 0 {
+        text += &format!("{days} day{}, ", if days == 1 { "" } else { "s" });
+    }
+    text += &match hours {
+        0 => format!("{minutes} min, "),
+        _ => format!("{hours:2}:{minutes:02}, "),
+    };
+    // Whoever logged in leads a session with a terminal. The others wait for somebody.
+    let waits = |process: &Process| process.name.ends_with("getty") || process.name == "login";
+    let sessions = all().into_iter();
+    let sessions = sessions.filter(|process| {
+        process.terminal != 0 && process.pid == process.session && !waits(process)
+    });
+    let users = sessions
+        .map(|process| process.terminal)
+        .collect::<HashSet<_>>()
+        .len();
+    text += &format!("{users:2} user{}, ", if users == 1 { "" } else { "s" });
+    let loads = fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    let loads: Vec<&str> = loads.split_whitespace().take(3).collect();
+    format!("{text} load average: {}", loads.join(", "))
 }

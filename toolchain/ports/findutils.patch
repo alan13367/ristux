@@ -1,4 +1,3 @@
-diff -ru a/Cargo.lock b/Cargo.lock
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -958,26 +958,11 @@
@@ -58,7 +57,6 @@ diff -ru a/Cargo.lock b/Cargo.lock
  
  [[package]]
  name = "rlimit"
-diff -ru a/Cargo.toml b/Cargo.toml
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -231,3 +231,6 @@
@@ -68,8 +66,285 @@ diff -ru a/Cargo.toml b/Cargo.toml
 +
 +[patch.crates-io]
 +onig = { path = "../../../../toolchain/ports/onig" }
-Only in a: Cargo.toml.orig
-diff -ru a/src/xargs/mod.rs b/src/xargs/mod.rs
+--- a/src/find/main.rs
++++ b/src/find/main.rs
+@@ -16,10 +16,9 @@
+ }
+ 
+ fn main() {
+-    // Ignores the SIGPIPE signal.
+-    // This is to solve the problem that when find is used with a pipe character,
+-    // the downstream software of the standard output stream closes the pipe and triggers a panic.
+-    uucore::panic::mute_sigpipe_panic();
++    // Ends like others when nobody reads the output any more.
++    // SAFETY: The signal gets back what it does in all programs at first.
++    unsafe { uucore::libc::signal(uucore::libc::SIGPIPE, uucore::libc::SIG_DFL) };
+ 
+     let args = match collect_utf8_args(std::env::args_os()) {
+         Ok(args) => args,
+--- a/src/find/matchers/delete.rs
++++ b/src/find/matchers/delete.rs
+@@ -44,7 +44,12 @@
+             Ok(()) => true,
+             Err(e) => {
+                 matcher_io.set_exit_code(1);
+-                writeln!(&mut stderr(), "Failed to delete {path_str}: {e}").unwrap();
++                writeln!(
++                    &mut stderr(),
++                    "find: cannot delete ‘{path_str}’: {}",
++                    uucore::error::strip_errno(&e)
++                )
++                .unwrap();
+                 false
+             }
+         }
+--- a/src/find/matchers/entry.rs
++++ b/src/find/matchers/entry.rs
+@@ -140,7 +140,12 @@
+     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), fmt::Error> {
+         let ioe = io::Error::from(self);
+         if let Some(path) = &self.path {
+-            write!(f, "{}: {}", path.display(), ioe)
++            write!(
++                f,
++                "‘{}’: {}",
++                path.display(),
++                uucore::error::strip_errno(&ioe)
++            )
+         } else {
+             write!(f, "{}", ioe)
+         }
+--- a/src/find/matchers/exec.rs
++++ b/src/find/matchers/exec.rs
+@@ -133,6 +133,8 @@
+             }
+         }
+ 
++        // What was printed so far comes before the output of the command.
++        let _ = matcher_io.deps.get_output().borrow_mut().flush();
+         let mut command = Command::new(&resolved_executable);
+ 
+         for arg in &self.args {
+@@ -206,6 +208,7 @@
+     }
+ 
+     fn run_command(&self, command: &mut argmax::Command, matcher_io: &mut MatcherIO) {
++        let _ = matcher_io.deps.get_output().borrow_mut().flush();
+         match command.status() {
+             Ok(status) => {
+                 if !status.success() {
+@@ -213,7 +216,7 @@
+                 }
+             }
+             Err(e) => {
+-                writeln!(&mut stderr(), "Failed to run {}: {}", self.executable, e).unwrap();
++                writeln!(&mut stderr(), "find: ‘{}’: {}", self.executable, uucore::error::strip_errno(&e)).unwrap();
+                 matcher_io.set_exit_code(1);
+             }
+         }
+--- a/src/find/matchers/ls.rs
++++ b/src/find/matchers/ls.rs
+@@ -80,11 +80,27 @@
+             uucore::entries::uid2usr(metadata.uid()).unwrap_or_else(|_| metadata.uid().to_string());
+         let group =
+             uucore::entries::gid2grp(metadata.gid()).unwrap_or_else(|_| metadata.gid().to_string());
+-        let size = metadata.size();
++        let kind = file_info.file_type();
++        let size = if matches!(
++            kind,
++            super::FileType::CharDevice | super::FileType::BlockDevice
++        ) {
++            let device = metadata.rdev();
++            format!(
++                "{:>3}, {:>3}",
++                uucore::libc::major(device as _),
++                uucore::libc::minor(device as _)
++            )
++        } else {
++            metadata.size().to_string()
++        };
+         let last_modified = {
+             let system_time = metadata.modified().unwrap();
+             let local: DateTime<chrono::Local> = system_time.into();
+-            local.format("%b %e %H:%M")
++            // Times that are far away show the year, as with `ls -l`.
++            let age = chrono::Local::now().signed_duration_since(local);
++            let is_near = age.num_seconds() >= 0 && age.num_seconds() < 31_556_952 / 2;
++            local.format(if is_near { "%b %e %H:%M" } else { "%b %e  %Y" })
+         };
+         let mut path = file_info.path().to_string_lossy().into_owned();
+         if file_info.file_type().is_symlink() {
+--- a/src/find/matchers/mod.rs
++++ b/src/find/matchers/mod.rs
+@@ -53,7 +53,7 @@
+ #[cfg(unix)]
+ use self::stat::{InodeMatcher, LinksMatcher};
+ use self::time::{
+-    FileAgeRangeMatcher, FileTimeMatcher, FileTimeType, NewerMatcher, NewerOptionMatcher,
++    FileAgeRangeMatcher, FileTimeMatcher, FileTimeType, FractionMatcher, NewerMatcher, NewerOptionMatcher,
+     NewerOptionType, NewerTimeMatcher,
+ };
+ use self::type_matcher::{TypeMatcher, XtypeMatcher};
+@@ -599,6 +599,10 @@
+     ("-follow", Predicate::Follow),
+     ("-daystart", Predicate::DayStart),
+     ("-noleaf", Predicate::NoLeaf),
++    ("-warn", Predicate::NoLeaf),
++    ("-nowarn", Predicate::NoLeaf),
++    ("-ignore_readdir_race", Predicate::NoLeaf),
++    ("-noignore_readdir_race", Predicate::NoLeaf),
+     ("-d", Predicate::Depth),
+     ("-depth", Predicate::Depth),
+     ("-mount", Predicate::Mount),
+@@ -830,20 +834,30 @@
+                 if i >= args.len() - 1 {
+                     return Err(missing_argument_error(args, i).into());
+                 }
++                if let Some(matcher) = FractionMatcher::new(file_time_type, args[i + 1], 86400.0) {
++                    i += 1;
++                    Some(matcher.into_box())
++                } else {
+                 let days = convert_arg_to_comparable_value(args[i], args[i + 1])?;
+                 i += 1;
+                 Some(FileTimeMatcher::new(file_time_type, days, config.today_start).into_box())
++                }
+             }
+             Predicate::Min(file_time_type) => {
+                 if i >= args.len() - 1 {
+                     return Err(missing_argument_error(args, i).into());
+                 }
++                if let Some(matcher) = FractionMatcher::new(file_time_type, args[i + 1], 60.0) {
++                    i += 1;
++                    Some(matcher.into_box())
++                } else {
+                 let minutes = convert_arg_to_comparable_value(args[i], args[i + 1])?;
+                 i += 1;
+                 Some(
+                     FileAgeRangeMatcher::new(file_time_type, minutes, config.today_start)
+                         .into_box(),
+                 )
++                }
+             }
+             Predicate::Size => {
+                 if i >= args.len() - 1 {
+--- a/src/find/matchers/regex.rs
++++ b/src/find/matchers/regex.rs
+@@ -67,7 +67,11 @@
+             "emacs" => Ok(Self::Emacs),
+             "grep" => Ok(Self::Grep),
+             "posix-basic" => Ok(Self::PosixBasic),
+-            "posix-extended" => Ok(Self::PosixExtended),
++            "posix-extended" | "egrep" | "posix-egrep" | "awk" | "posix-awk" | "gnu-awk" => {
++                Ok(Self::PosixExtended)
++            }
++            "findutils-default" => Ok(Self::Emacs),
++            "posix-minimal-basic" => Ok(Self::PosixBasic),
+             // ed and sed are the same as posix-basic
+             "ed" | "sed" => Ok(Self::PosixBasic),
+             _ => Err(ParseRegexTypeError(s.to_owned())),
+--- a/src/find/matchers/time.rs
++++ b/src/find/matchers/time.rs
+@@ -131,22 +131,15 @@
+         Ok(Self {
+             x_option,
+             y_option,
+-            given_modification_time: metadata.modified()?,
++            given_modification_time: y_option.get_file_time(&metadata)?,
+         })
+     }
+ 
+     fn matches_impl(&self, file_info: &WalkEntry) -> Result<bool, Box<dyn Error>> {
+         let x_option_time = self.x_option.get_file_time(file_info.metadata()?)?;
+-        let y_option_time = self.y_option.get_file_time(file_info.metadata()?)?;
+ 
+-        Ok(self
+-            .given_modification_time
+-            .duration_since(x_option_time)
+-            .is_err()
+-            && self
+-                .given_modification_time
+-                .duration_since(y_option_time)
+-                .is_err())
++        // One time of this file is newer than another time of the other file.
++        Ok(x_option_time > self.given_modification_time)
+     }
+ }
+ 
+@@ -215,6 +208,51 @@
+                 false
+             }
+             Ok(t) => t,
++        }
++    }
++}
++
++/// `-mmin`, `-mtime`, and others with a number that has a fraction.
++pub struct FractionMatcher {
++    file_time_type: FileTimeType,
++    sign: char,
++    from: f64,
++    unit: f64,
++}
++
++impl FractionMatcher {
++    /// Only for numbers with a point, because others are left to the usual ways.
++    pub fn new(file_time_type: FileTimeType, text: &str, unit: f64) -> Option<Self> {
++        let sign = text.chars().next().filter(|sign| matches!(sign, '+' | '-'));
++        let digits = &text[usize::from(sign.is_some())..];
++        let is_number = digits.contains('.')
++            && digits.chars().all(|char| char == '.' || char.is_ascii_digit());
++        let from = digits.parse::<f64>().ok().filter(|_| is_number)?;
++        Some(Self {
++            file_time_type,
++            sign: sign.unwrap_or('='),
++            from: from * unit,
++            unit,
++        })
++    }
++}
++
++impl Matcher for FractionMatcher {
++    fn matches(&self, file_info: &WalkEntry, matcher_io: &mut MatcherIO) -> bool {
++        let time = file_info.metadata().ok().and_then(|metadata| {
++            self.file_time_type.get_file_time(metadata).ok()
++        });
++        let Some(time) = time else {
++            return false;
++        };
++        let age = match matcher_io.now().duration_since(time) {
++            Ok(age) => age.as_secs_f64(),
++            Err(early) => -early.duration().as_secs_f64(),
++        };
++        match self.sign {
++            '+' => age > self.from,
++            '-' => age < self.from,
++            _ => age > self.from - self.unit && age <= self.from,
+         }
+     }
+ }
+--- a/src/find/mod.rs
++++ b/src/find/mod.rs
+@@ -316,7 +316,7 @@
+         match WalkEntry::from_walkdir(result, config.follow) {
+             Err(err) => {
+                 ret = 1;
+-                writeln!(&mut stderr(), "Error: {err}").unwrap();
++                writeln!(&mut stderr(), "{}: {err}", program_name()).unwrap();
+             }
+             Ok(entry) => {
+                 let mut matcher_io = matchers::MatcherIO::new(deps);
+--- a/src/xargs/main.rs
++++ b/src/xargs/main.rs
+@@ -5,6 +5,9 @@
+ // https://opensource.org/licenses/MIT.
+ 
+ fn main() {
++    // Ends like others when nobody reads the output any more.
++    // SAFETY: The signal gets back what it does in all programs at first.
++    unsafe { uucore::libc::signal(uucore::libc::SIGPIPE, uucore::libc::SIG_DFL) };
+     // `std::env::args` panics on a non-UTF-8 argument, so read the arguments
+     // with `args_os` and report the first invalid one instead of aborting.
+     let args = match std::env::args_os()
 --- a/src/xargs/mod.rs
 +++ b/src/xargs/mod.rs
 @@ -499,7 +499,20 @@
@@ -94,3 +369,14 @@ diff -ru a/src/xargs/mod.rs b/src/xargs/mod.rs
          }
  
          match &self.options.action {
+@@ -1289,7 +1302,9 @@
+         Ok(CommandResult::Success) => 0,
+         Ok(CommandResult::Failure) => 123,
+         Err(e) => {
+-            eprintln!("Error: {e}");
++            let text = e.to_string();
++            let text = text.strip_prefix("error: ").unwrap_or(&text);
++            eprintln!("xargs: {}", text.trim_end());
+             if let XargsError::CommandExecution(cx) = e {
+                 match cx {
+                     CommandExecutionError::UrgentlyFailed => 124,

@@ -17,7 +17,7 @@ when it does not.
 | [ripgrep](https://github.com/BurntSushi/ripgrep) | `rg` |
 | [fd](https://github.com/sharkdp/fd) | `fd` |
 | [jaq](https://github.com/01mf02/jaq) | `jaq`, also as `jq` |
-| `programs/` in this repository, with the standard library | `bash` and `sh`, `grep`, `sed`, `awk`, `diff`, `cmp`, `patch`, `tar`, `gzip`, `bzip2`, `xz`, `curl`, `less`, `bc`, `file`, `free`, `ps`, `pgrep`, `pkill`, `pidof`, `uptime`, `xxd`, `hexdump`, `column`, `rev`, `tput`, `time`, `which` |
+| `programs/` in this repository, with the standard library | `bash` and `sh`, `grep`, `sed`, `awk`, `diff`, `cmp`, `patch`, `tar`, `gzip`, `bzip2`, `xz`, `curl`, `less`, `bc`, `file`, `free`, `ps`, `pgrep`, `pkill`, `pidof`, `uptime`, `xxd`, `hexdump`, `column`, `rev`, `tput`, `time`, `which`, and one program for the small ones: `flock`, `getent`, `getopt`, `killall`, `lscpu`, `mountpoint`, `nc`, `pstree`, `setsid`, `ss`, `strings`, `top`, `tree`, `watch` |
 | `userland/` in this repository, without it | What belongs to this system, such as `mount`, `ip`, `ping`, `login`, `pkg`, and `make` |
 
 `userland/` also has a small `sh`, `ls`, `cat`, `echo`, and `pwd`. They are only in the
@@ -52,8 +52,8 @@ next to that list change little:
 | Patch | Purpose |
 | --- | --- |
 | `ripgrep.patch` | Uses the allocator of `std` instead of jemalloc, which is C |
-| `coreutils.patch` | Uses the version of `blake3` without C and assembly |
-| `findutils.patch` | Replaces the C library `onig` with our regular expressions, and lets `xargs -t` show commands as they could be typed |
+| `coreutils.patch` | Uses the version of `blake3` without C and assembly, and ends quietly when nobody reads the output any more, as `find` and `xargs` do too |
+| `findutils.patch` | Replaces the C library `onig` with our regular expressions, and makes messages, `-ls`, `-newerXY`, fractions of minutes, and `-regextype` like those of GNU |
 
 To take a new version, change its line and checksum in `ports.txt`, and run `make ports`
 and `scripts/quick_fixture.sh commands`.
@@ -101,6 +101,10 @@ The shell itself only builds on Linux and Ristux.
 - `ls` in columns fills the space with other mixtures of tabs and spaces, and `pr -2`
   makes columns of another width.
 - `stat --format=%N` shows the name without quotes.
+- `cat` and others of coreutils show errors about missing files at the end.
+- `date -d '12:00 +2 hours'` adds two hours. GNU `date` takes the `+2` as a time zone.
+- `ss` shows queues of 0 for sockets that wait for connections, and has no Unix sockets.
+- `find` has no `-used`, and `xargs` no `--show-limits` or `--process-slot-var`.
 - `tar` stores the files of a directory sorted by name.
 - `tar` can read archives packed with `zstd`, but not write them, and has no incremental
   archives (`-g`).

@@ -10,7 +10,7 @@ use ristux_programs::{
     args::{self, Known},
     describe, end_with_reader,
     format::width_of,
-    path,
+    path, terminal,
 };
 
 const HELP: &str = "\
@@ -77,26 +77,6 @@ struct Options {
     keeps_empty: bool,
 }
 
-fn terminal_width() -> usize {
-    if let Some(columns) = std::env::var("COLUMNS")
-        .ok()
-        .and_then(|text| text.parse().ok())
-    {
-        return columns;
-    }
-    // SAFETY: The structure has room for the answer.
-    let size = unsafe {
-        let mut size: libc::winsize = std::mem::zeroed();
-        libc::ioctl(1, libc::TIOCGWINSZ, &mut size);
-        size
-    };
-    if size.ws_col == 0 {
-        80
-    } else {
-        usize::from(size.ws_col)
-    }
-}
-
 fn main() -> ExitCode {
     end_with_reader();
     match run() {
@@ -114,7 +94,7 @@ fn run() -> Result<bool, String> {
     let found = KNOWN.parse(args::all()).map_err(hint)?;
     let mut options = Options {
         between: String::from("  "),
-        width: terminal_width(),
+        width: terminal::width(),
         table_name: String::from("table"),
         ..Options::default()
     };
