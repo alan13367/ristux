@@ -641,11 +641,11 @@ mod tests {
     #[test]
     fn known_places_are_read() {
         assert_eq!(coded("a:b/ü"), "a%3ab%2f%c3%bc");
-        for line in ["http://a:b%3ac@h%3a80", "http://a:b%3Ac@h:80"] {
+        for line in ["http://a:b%3ac@h%3a81", "http://a:b%3Ac@h:81"] {
             let url = read_known(line).unwrap();
             assert_eq!(
                 (url.place(), url.user.unwrap().1),
-                ("h:80".into(), "b:c".into())
+                ("h:81".into(), "b:c".into())
             );
         }
     }
