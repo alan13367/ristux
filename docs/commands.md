@@ -32,6 +32,16 @@ Reasons for some choices:
 - **`grep`, `sed`, and `awk` are our own**, on one library for regular expressions
   (`programs/regex`), which has the rules of POSIX and the extensions of GNU. The
   versions of uutils lacked too much when they were compared.
+- **`git` will be our own, on [gix](https://github.com/GitoxideLabs/gitoxide)**, because the
+  one of Linux is written in C. gix has the difficult parts, is maintained, and is what
+  Cargo uses. In the 5608 changed files of the history of ripgrep, it finds the same
+  changed lines as Git in every one. What it lacks, mostly sending a push and replaying
+  commits, is written here. [Grit](https://github.com/gitbutlerapp/grit) is a complete
+  copy of Git in Rust, but it was turned down after trying it: its command is no longer
+  maintained, and it was written to pass the tests of Git. On an ordinary repository it
+  printed wrong numbers in `diff --stat`, left shallow clones incomplete, sent a push for
+  another computer to a local directory of the same name, and did not protect a file
+  called `error` in a merge.
 - **TLS without C.** `curl` uses `rustls` with `graviola` for the cryptography, because
   `ring` contains C. It needs a processor with AVX2, AES, PCLMULQDQ, ADX, BMI1, and BMI2,
   which includes the N150. On others, `https:` fails with exit status 35 and says why.
