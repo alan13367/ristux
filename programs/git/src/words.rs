@@ -122,6 +122,12 @@ impl Known {
         Stop::Status(if self.style == Style::Script { 1 } else { 129 })
     }
 
+    /// The same for what the options do not explain.
+    pub fn stopped(&self, message: &str) -> Stop {
+        eprintln!("fatal: {message}\n");
+        self.wrong("")
+    }
+
     fn unknown(&self, what: &str, word: &str) -> Stop {
         match self.style {
             Style::Usual => self.wrong(&format!("unknown {what}")),

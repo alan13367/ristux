@@ -1450,7 +1450,7 @@ impl Applier<'_, '_> {
         } else {
             let texts = [&ours[..], &base_text, &theirs];
             join_text(
-                git,
+                crate::merge::conflict_style(git),
                 texts,
                 ["ours", "base", "theirs"],
                 self.way.favor,

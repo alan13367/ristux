@@ -15,6 +15,7 @@ use gix::{
 };
 
 use crate::{
+    bundle::{Unpacked, is_bundle},
     settings::Settings,
     stop::{Result, Stop, fatal},
     web::Web,
@@ -293,6 +294,8 @@ enum Line {
 /// A connection to a repository.
 pub struct Wire {
     line: Line,
+    /// What a bundle holds, for as long as something is read from it.
+    _unpacked: Option<Unpacked>,
     _steady: Steady,
     service: Service,
     pub version: u8,
@@ -419,8 +422,18 @@ impl Wire {
                 output: Some(Box::new(output)),
             }))
         };
+        let mut unpacked = None;
         let line = match Place::of(address) {
             Place::Web => Line::Web(Box::new(Web::new(address, settings.clone())?)),
+            Place::Here(path) if is_bundle(path.as_ref()) => {
+                let found = unpacked.insert(Unpacked::new(&path)?);
+                let mut command = own_command();
+                command.arg(name).arg(&found.place);
+                for name in OWN_VARIABLES {
+                    command.env_remove(name);
+                }
+                run(command)?
+            }
             Place::Here(path) => {
                 check_protocol("file", settings)?;
                 let mut command = match program {
@@ -498,6 +511,7 @@ impl Wire {
         };
         let mut wire = Self {
             line,
+            _unpacked: unpacked,
             _steady: steady,
             service,
             version: 0,

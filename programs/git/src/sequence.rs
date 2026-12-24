@@ -425,7 +425,7 @@ impl Series {
             text += &format!("\tmainline = {at}\n");
         }
         match self.replay.favor {
-            Favor::None => {}
+            Favor::None | Favor::Union => {}
             Favor::Ours => text += "\tstrategy-option = ours\n",
             Favor::Theirs => text += "\tstrategy-option = theirs\n",
         }

@@ -215,6 +215,7 @@ fn usual_place(address: &str, is_bare: bool) -> Option<String> {
     };
     let last = rest.rsplit(['/', ':']).next()?;
     let last = last.strip_suffix(".git").unwrap_or(last);
+    let last = last.strip_suffix(".bundle").unwrap_or(last);
     let last = last.trim();
     if last.is_empty() || last == "." || last == ".." {
         return None;
@@ -337,6 +338,7 @@ pub fn clone(words: &[String]) -> Result {
     let settings = Settings::here();
     let changed = settings.address(address, false);
     let here = match Place::of(&changed) {
+        Place::Here(path) if crate::bundle::is_bundle(path.as_ref()) => None,
         Place::Here(path) => match find_here(&path, false) {
             Some(found) => Some((path, found)),
             None => return fatal(format!("repository '{address}' does not exist")),
@@ -351,6 +353,9 @@ pub fn clone(words: &[String]) -> Result {
             // As Git does it, with `..` and `.` as they are.
             false => format!("{}/{path}", std::env::current_dir()?.display()),
         },
+        _ if crate::bundle::is_bundle(address.as_ref()) => {
+            std::path::absolute(address)?.display().to_string()
+        }
         _ => address.clone(),
     };
     let Some(dir) = dir.or_else(|| usual_place(address, is_bare)) else {

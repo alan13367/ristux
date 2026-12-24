@@ -751,7 +751,7 @@ impl Rebase {
         self.write("onto", format!("{}\n", self.onto))?;
         self.write("orig-head", format!("{}\n", self.old))?;
         let favor = match self.favor {
-            Favor::None => "",
+            Favor::None | Favor::Union => "",
             Favor::Ours => " '--ours'\n",
             Favor::Theirs => " '--theirs'\n",
         };

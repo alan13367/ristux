@@ -271,6 +271,17 @@ impl Git {
     /// Runs a program of the user, if there is one for this occasion. Says whether it was
     /// content.
     pub fn hook(&self, name: &str, words: &[&str], input: Option<&str>) -> Result<bool> {
+        let status = self.hook_status(name, words, input)?;
+        Ok(status.is_none_or(|status| status == 0))
+    }
+
+    /// The same, but says how the hook ended, if there is one.
+    pub fn hook_status(
+        &self,
+        name: &str,
+        words: &[&str],
+        input: Option<&str>,
+    ) -> Result<Option<u8>> {
         use std::io::Write;
         let place = match self.setting("core.hooksPath") {
             Some(path) => self
@@ -282,7 +293,7 @@ impl Git {
         };
         let path = place.join(name);
         if !self.is_program(&path) {
-            return Ok(true);
+            return Ok(None);
         }
         let mut command = Command::new(path.canonicalize()?);
         command.args(words);
@@ -306,7 +317,12 @@ impl Git {
             let _steady = crate::wire::Steady::new();
             let _ = pipe.write_all(text.as_bytes());
         }
-        Ok(child.wait().about(&what)?.success())
+        let status = child.wait().about(&what)?.code();
+        Ok(Some(
+            status
+                .and_then(|status| u8::try_from(status).ok())
+                .unwrap_or(1),
+        ))
     }
 
     /// Lets the user change a file.

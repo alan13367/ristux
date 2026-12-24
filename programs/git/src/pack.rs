@@ -25,6 +25,15 @@ impl Git {
         wanted: &[ObjectId],
         known: &[ObjectId],
     ) -> Result<Vec<ObjectId>> {
+        Ok(self.objects_and_edge(wanted, known)?.0)
+    }
+
+    /// The same, and the commits that must be there for them.
+    pub fn objects_and_edge(
+        &self,
+        wanted: &[ObjectId],
+        known: &[ObjectId],
+    ) -> Result<(Vec<ObjectId>, Vec<ObjectId>)> {
         let mut found = Vec::new();
         let mut seen = HashSet::new();
         let mut commits = Vec::new();
@@ -67,7 +76,7 @@ impl Git {
             }
         }
         if commits.is_empty() {
-            return Ok(found);
+            return Ok((found, Vec::new()));
         }
         let mut all = Filter::new(self, &[])?;
         let mut walk = Walk::new(self, &mut all)?;
@@ -91,7 +100,7 @@ impl Git {
         found.extend(&new);
         let objects = self.objects_of(&new, &edge)?;
         found.extend(objects.into_iter().map(|(id, _)| id));
-        Ok(found)
+        Ok((found, edge))
     }
 
     /// Writes objects as one pack. Those that are in a pack here already stay as they are.

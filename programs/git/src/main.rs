@@ -7,7 +7,9 @@ mod apply;
 mod archive;
 mod bisect;
 mod blame;
+mod bundle;
 mod changes;
+mod combine;
 mod combined;
 mod commit;
 mod config;
@@ -47,6 +49,7 @@ mod sequence;
 mod serve;
 mod settings;
 mod slide;
+mod small;
 mod spaces;
 mod stash;
 mod state;
@@ -418,6 +421,39 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         plumbing::strip_space,
         "Remove unnecessary whitespace",
     ),
+    ("bundle", bundle::run, "Move objects and refs by archive"),
+    ("hook", small::hook, "Run git hooks"),
+    (
+        "interpret-trailers",
+        small::interpret_trailers,
+        "Add or parse structured information in commit messages",
+    ),
+    ("merge-file", combine::file, "Run a three-way file merge"),
+    (
+        "merge-tree",
+        combine::tree,
+        "Perform merge without touching index or working tree",
+    ),
+    (
+        "mktag",
+        small::make_tag,
+        "Creates a tag object with extra validation",
+    ),
+    (
+        "replace",
+        small::replace,
+        "Create, list, delete refs to replace objects",
+    ),
+    (
+        "request-pull",
+        small::request_pull,
+        "Generates a summary of pending changes",
+    ),
+    (
+        "unpack-file",
+        small::unpack_file,
+        "Creates a temporary file with a blob's contents",
+    ),
     (
         "submodule",
         submodule::run,
@@ -695,7 +731,14 @@ fn main() -> ExitCode {
     ristux_programs::end_with_reader();
     let words = env::args_os().skip(1);
     let words = words.map(|word| word.to_string_lossy().into_owned());
-    let result = run(words.collect());
+    let mut words: Vec<String> = words.collect();
+    // `git-upload-pack` and the like, which other computers ask for.
+    let name = env::args_os().next().unwrap_or_default();
+    let name = std::path::Path::new(&name).file_name().unwrap_or_default();
+    if let Some(command) = name.to_str().and_then(|name| name.strip_prefix("git-")) {
+        words.insert(0, command.to_owned());
+    }
+    let result = run(words);
     let _ = io::stdout().flush();
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -46,6 +46,7 @@ pub enum Favor {
     None,
     Ours,
     Theirs,
+    Union,
 }
 
 /// What came out of bringing two sides together.
@@ -169,7 +170,7 @@ impl Merger<'_> {
         let (mut out, mut is_clean) = (Vec::new(), false);
         if is_binary(&old) || is_binary(&one) || is_binary(&other) {
             match self.favor {
-                Favor::None => {
+                Favor::None | Favor::Union => {
                     eprintln!(
                         "warning: Cannot merge binary files: {path} ({} vs. {})",
                         self.labels.ours, self.labels.theirs
@@ -189,7 +190,14 @@ impl Merger<'_> {
             let base = &self.labels.base;
             let labels = [ours.as_str(), base.as_str(), theirs.as_str()];
             let texts = [&one[..], &old[..], &other[..]];
-            is_clean = join_text(self.git, texts, labels, self.favor, self.marks, &mut out);
+            is_clean = join_text(
+                conflict_style(self.git),
+                texts,
+                labels,
+                self.favor,
+                self.marks,
+                &mut out,
+            );
         }
         let id = self.git.repo.write_blob(out)?.detach();
         self.merged.files.insert(path.clone(), (mode, id));
@@ -203,20 +211,24 @@ impl Merger<'_> {
     }
 }
 
+/// How the user wants to see conflicts.
+pub fn conflict_style(git: &Git) -> ConflictStyle {
+    match git.setting("merge.conflictStyle").as_deref() {
+        Some("diff3") => ConflictStyle::Diff3,
+        Some("zdiff3") => ConflictStyle::ZealousDiff3,
+        _ => ConflictStyle::Merge,
+    }
+}
+
 /// Brings changes of a text together. Says whether that went without a conflict.
 pub fn join_text(
-    git: &Git,
+    style: ConflictStyle,
     [ours, base, theirs]: [&[u8]; 3],
     [our_label, base_label, their_label]: [&str; 3],
     favor: Favor,
     marks: u8,
     out: &mut Vec<u8>,
 ) -> bool {
-    let style = match git.setting("merge.conflictStyle").as_deref() {
-        Some("diff3") => ConflictStyle::Diff3,
-        Some("zdiff3") => ConflictStyle::ZealousDiff3,
-        _ => ConflictStyle::Merge,
-    };
     let conflict = match favor {
         Favor::None => Conflict::Keep {
             style,
@@ -224,6 +236,7 @@ pub fn join_text(
         },
         Favor::Ours => Conflict::ResolveWithOurs,
         Favor::Theirs => Conflict::ResolveWithTheirs,
+        Favor::Union => Conflict::ResolveWithUnion,
     };
     let label = |text: &'_ str| -> Option<BString> { (!text.is_empty()).then(|| text.into()) };
     let (our_label, base_label, their_label) =
@@ -543,7 +556,14 @@ pub fn restore_conflict(git: &Git, index: &mut Index, path: &BStr) -> Result {
     let (old, one, other) = (read(side(1))?, read(Some(ours))?, read(Some(theirs))?);
     let mut out = Vec::new();
     let labels = ["ours", "base", "theirs"];
-    join_text(git, [&one, &old, &other], labels, Favor::None, 7, &mut out);
+    join_text(
+        conflict_style(git),
+        [&one, &old, &other],
+        labels,
+        Favor::None,
+        7,
+        &mut out,
+    );
     let place = git.make_place(path)?;
     git.put(&place, &out, ours.mode)
 }
