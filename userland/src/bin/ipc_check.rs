@@ -9,7 +9,7 @@
 extern crate alloc;
 extern crate ristux_userland;
 
-use alloc::{format, vec, vec::Vec};
+use alloc::{format, string::String, vec, vec::Vec};
 use core::ptr;
 use ristux_userland::{
     checks::{Checks, close, duration, exited, millis, pipe, sleep, spawn, status_of, wait},
@@ -25,7 +25,9 @@ const EBADF: isize = -9;
 const EAGAIN: isize = -11;
 const EACCES: isize = -13;
 const EFAULT: isize = -14;
+const EBUSY: isize = -16;
 const EEXIST: isize = -17;
+const ENOTDIR: isize = -20;
 const EINVAL: isize = -22;
 const EMFILE: isize = -24;
 const ESPIPE: isize = -29;
@@ -287,6 +289,488 @@ fn check_timers(checks: &mut Checks) {
     checks.is("write", write(fd, &count(1)), EINVAL);
     checks.is("another clock", sys::timerfd_create(77, 0), EINVAL);
     let _ = sys::close(fd);
+}
+
+/// What `inotify` said, one word for each notice: the watch, what happened, and the name.
+/// Notices of a move end with a letter that is the same in both.
+fn notices(fd: i32) -> String {
+    const NAMES: [(u32, &str); 16] = [
+        (0x1, "access"),
+        (0x2, "modify"),
+        (0x4, "attrib"),
+        (0x8, "close-write"),
+        (0x10, "close"),
+        (0x20, "open"),
+        (0x40, "from"),
+        (0x80, "to"),
+        (0x100, "create"),
+        (0x200, "delete"),
+        (0x400, "delete-self"),
+        (0x800, "move-self"),
+        (0x2000, "unmount"),
+        (0x4000, "overflow"),
+        (0x8000, "ignored"),
+        (0x4000_0000, "dir"),
+    ];
+    let mut text = String::new();
+    let mut cookies = Vec::new();
+    let mut data = [0; 4096];
+    loop {
+        let len = sys::read(fd, &mut data);
+        let mut rest = &data[..len.max(0) as usize];
+        if rest.is_empty() {
+            return text;
+        }
+        while let Some((header, after)) = rest.split_at_checked(16) {
+            let word = |index: usize| {
+                let bytes = header[index * 4..][..4].try_into().unwrap_or_default();
+                u32::from_le_bytes(bytes)
+            };
+            let (name, after) = after.split_at(word(3) as usize);
+            rest = after;
+            let what = NAMES.iter().filter(|(bit, _)| word(1) & bit != 0);
+            let what: Vec<&str> = what.map(|(_, name)| *name).collect();
+            let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text += &format!("{}:{}", word(0) as i32, what.join("+"));
+            if !name.is_empty() {
+                text += &format!("={}", String::from_utf8_lossy(name));
+            }
+            if word(2) != 0 {
+                if !cookies.contains(&word(2)) {
+                    cookies.push(word(2));
+                }
+                let place = cookies.iter().position(|cookie| *cookie == word(2));
+                text.push('#');
+                text.push((b'a' + place.unwrap_or(0) as u8) as char);
+            }
+        }
+    }
+}
+
+/// The names of what programs do in `check_notices`, and what others are told.
+fn tells(checks: &mut Checks, fd: i32, name: &str, expected: &str) {
+    let found = notices(fd);
+    checks.that(&format!("{name}: `{found}`"), found == expected);
+}
+
+fn watch(fd: i32, path: &str, wanted: u32) -> isize {
+    sys::inotify_add_watch(fd, cstr(path.as_bytes()).as_ptr(), wanted)
+}
+
+fn check_notices(checks: &mut Checks) {
+    const ALL: u32 = 0xfff;
+    const WITHOUT_READING: u32 = ALL & !0x31;
+    const RDWR: i32 = 2;
+    const CREATE: i32 = 0o100;
+    const TRUNCATE: i32 = 0o1000;
+    let path = |name: &str| cstr(format!("/tmp/notices/{name}").as_bytes());
+    let open = |name: &str, flags: i32| sys::open(path(name).as_ptr(), flags, 0o644) as i32;
+    let make = |name: &str| sys::mkdir(path(name).as_ptr(), 0o755);
+    let rename = |from: &str, to: &str| sys::rename(path(from).as_ptr(), path(to).as_ptr());
+    let remove = |name: &str| sys::unlink(path(name).as_ptr());
+    let _ = make("");
+    let _ = make("sub");
+
+    let fd = sys::inotify_init(NONBLOCK | CLOEXEC) as i32;
+    checks.is("nothing yet", read(fd), EAGAIN);
+    checks.is("watch a directory", watch(fd, "/tmp/notices", ALL), 1);
+    let file = open("file", RDWR | CREATE);
+    tells(checks, fd, "a new file", "1:create=file 1:open=file");
+    checks.is("poll", ready(fd).into(), 0);
+    let _ = write(file, b"some text");
+    checks.is("poll a change", ready(fd).into(), IN.into());
+    let _ = write(file, b"more");
+    tells(checks, fd, "write twice", "1:modify=file");
+    let _ = sys::lseek(file, 0, 0);
+    let _ = read(file);
+    let _ = sys::ftruncate(file, 3);
+    tells(checks, fd, "read, shorten", "1:access=file 1:modify=file");
+    let _ = sys::fchmod(file, 0o600);
+    tells(checks, fd, "fchmod", "1:attrib=file");
+    let _ = sys::close(file);
+    tells(checks, fd, "close", "1:close-write=file");
+    let _ = sys::close(open("file", 0));
+    let _ = sys::close(open("file", RDWR | TRUNCATE));
+    tells(
+        checks,
+        fd,
+        "open again",
+        "1:open=file 1:close=file 1:open=file 1:modify=file 1:close-write=file",
+    );
+    let _ = make("new");
+    let _ = sys::link(path("file").as_ptr(), path("same").as_ptr());
+    let _ = sys::symlink(path("file").as_ptr(), path("link").as_ptr());
+    tells(
+        checks,
+        fd,
+        "other names",
+        "1:create+dir=new 1:create=same 1:create=link",
+    );
+    let _ = sys::rmdir(path("new").as_ptr());
+    let _ = remove("same");
+    let _ = remove("link");
+    tells(
+        checks,
+        fd,
+        "remove them",
+        "1:delete+dir=new 1:delete=same 1:delete=link",
+    );
+
+    checks.is("watch another", watch(fd, "/tmp/notices/sub", ALL), 2);
+    checks.is("and the file", watch(fd, "/tmp/notices/file", ALL), 3);
+    let file = open("file", 0);
+    let _ = notices(fd);
+    let _ = rename("file", "sub/moved");
+    tells(checks, fd, "move", "1:from=file#a 2:to=moved#a 3:move-self");
+    let _ = read(file);
+    tells(checks, fd, "an open file has moved", "");
+    let _ = sys::fchmod(file, 0o644);
+    tells(checks, fd, "with its new name", "2:attrib=moved 3:attrib");
+    let _ = sys::close(open("other", RDWR | CREATE));
+    let _ = notices(fd);
+    let _ = rename("other", "sub/moved");
+    tells(
+        checks,
+        fd,
+        "replace",
+        "1:from=other#a 2:to=moved#a 3:attrib",
+    );
+    let _ = sys::close(file);
+    tells(
+        checks,
+        fd,
+        "the old one is gone",
+        "2:close=moved 3:close 3:delete-self 3:ignored",
+    );
+    let _ = rename("sub", "below");
+    tells(
+        checks,
+        fd,
+        "move a directory",
+        "1:from+dir=sub#a 1:to+dir=below#a 2:move-self",
+    );
+    let _ = remove("below/moved");
+    let _ = sys::rmdir(path("below").as_ptr());
+    tells(
+        checks,
+        fd,
+        "a watched directory goes",
+        "2:delete=moved 2:delete-self 2:ignored 1:delete+dir=below",
+    );
+    checks.is("its watch is over", sys::inotify_rm_watch(fd, 2), EINVAL);
+    checks.is("end a watch", sys::inotify_rm_watch(fd, 1), 0);
+    tells(checks, fd, "ended", "1:ignored");
+    let _ = sys::close(open("file", RDWR | CREATE));
+    tells(checks, fd, "nobody listens", "");
+
+    // What to watch
+    let only = |wanted: u32| watch(fd, "/tmp/notices", wanted);
+    checks.is("numbers are not used again", only(0x100), 4);
+    checks.is("the same directory", only(0x200), 4);
+    let _ = remove("file");
+    let _ = sys::close(open("file", RDWR | CREATE));
+    tells(checks, fd, "instead", "4:delete=file");
+    checks.is("add to it", only(0x100 | 0x2000_0000), 4);
+    let _ = remove("file");
+    let _ = sys::close(open("file", RDWR | CREATE));
+    tells(checks, fd, "both", "4:delete=file 4:create=file");
+    checks.is("only new ones", only(0x100 | 0x1000_0000), EEXIST);
+    checks.is("only once", only(0x200 | 0x8000_0000), 4);
+    let _ = remove("file");
+    tells(checks, fd, "once", "4:delete=file 4:ignored");
+    let _ = sys::close(open("file", RDWR | CREATE));
+    checks.is(
+        "only directories",
+        watch(fd, "/tmp/notices/file", ALL | 0x0100_0000),
+        ENOTDIR,
+    );
+    checks.is("nothing to watch", only(0), EINVAL);
+    checks.is("no such file", watch(fd, "/tmp/notices/none", ALL), ENOENT);
+    checks.is("not such a file", watch(0, "/tmp", ALL), EINVAL);
+    checks.is("no such number", watch(99, "/tmp", ALL), EBADF);
+    let gone = open("file", 0);
+    checks.is("without files that are gone", only(ALL | 0x0400_0000), 5);
+    let _ = remove("file");
+    let _ = notices(fd);
+    let _ = read(gone);
+    let _ = sys::close(gone);
+    tells(checks, fd, "silence", "");
+
+    // Reading and waiting
+    let _ = sys::close(open("a-long-name-for-a-file", RDWR | CREATE));
+    checks.is("too little room", sys::read(fd, &mut [0; 32]), EINVAL);
+    checks.is("room for one", sys::read(fd, &mut [0; 60]), 48);
+    let mut count = [0; 4];
+    let _ = sys::ioctl(fd, 0x541b, count.as_mut_ptr() as usize);
+    checks.is("FIONREAD", i32::from_le_bytes(count) as isize, 2 * 48);
+    let _ = notices(fd);
+    let _ = remove("a-long-name-for-a-file");
+    let _ = notices(fd);
+    let _ = sys::fcntl(fd, 4, 0);
+    let child = spawn(|| {
+        let _ = sleep(30);
+        let _ = make("later");
+        let _ = sys::rmdir(path("later").as_ptr());
+        0
+    });
+    let start = millis();
+    checks.is("wait for a change", read(fd), 32);
+    checks.takes("until it comes", millis() - start, 30);
+    let _ = wait(child, 0);
+    checks.is(
+        "a user watches a secret",
+        status_of(|| {
+            let _ = sys::setuid(1000);
+            (watch(fd, "/root", ALL) == EACCES).into()
+        }) as isize,
+        exited(1) as isize,
+    );
+    let _ = sys::close(fd);
+
+    // Too much for a reader that does not come
+    let fd = sys::inotify_init(NONBLOCK) as i32;
+    let _ = watch(fd, "/tmp/notices", WITHOUT_READING);
+    for _ in 0..10_000 {
+        let _ = make("again");
+        let _ = sys::rmdir(path("again").as_ptr());
+    }
+    let text = notices(fd);
+    checks.is("many notices", text.split(' ').count() as isize, 16385);
+    checks.that("and one about the others", text.ends_with(" -1:overflow"));
+    let _ = sys::close(fd);
+    let _ = sys::rmdir(path("").as_ptr());
+}
+
+/// Files that report signals. The record has the number, and later what caused it.
+fn check_signal_files(checks: &mut Checks) {
+    const BLOCK: i32 = 0;
+    const UNBLOCK: i32 = 1;
+    const SIGUSR1: u8 = 10;
+    const SIGUSR2: u8 = 12;
+    const SIGCHLD: u8 = 17;
+    let bit = |signal: u8| 1u64 << (signal - 1);
+    let all = bit(SIGUSR1) | bit(SIGUSR2) | bit(SIGCHLD);
+    let own = sys::getpid();
+    let _ = sys::rt_sigprocmask(BLOCK, &all, ptr::null_mut(), 8);
+    let fd = sys::signalfd(-1, bit(SIGUSR1), NONBLOCK | CLOEXEC) as i32;
+    let word = |record: &[u8], at: usize| {
+        i32::from_le_bytes(record[at..at + 4].try_into().unwrap_or_default()) as isize
+    };
+    checks.is("no signal", sys::read(fd, &mut [0; 128]), EAGAIN);
+    checks.is("not ready", ready(fd).into(), 0);
+    let _ = sys::kill(own, SIGUSR1);
+    let _ = sys::kill(own, SIGUSR2);
+    checks.is("ready", ready(fd).into(), IN.into());
+    checks.is("too little room", sys::read(fd, &mut [0; 127]), EINVAL);
+    let mut data = [1; 300];
+    checks.is("one signal", sys::read(fd, &mut data), 128);
+    checks.is("its number", word(&data, 0), SIGUSR1.into());
+    checks.is("from a program", word(&data, 8), 0);
+    checks.is("from this one", word(&data, 12), own);
+    checks.that("the rest is empty", data[84..128] == [0; 44]);
+    checks.is("change it", sys::signalfd(fd, all, 0), fd as isize);
+    checks.is("the other one", sys::read(fd, &mut data), 128);
+    checks.is("the other number", word(&data, 0), SIGUSR2.into());
+
+    let _ = sys::fcntl(fd, 4, 0);
+    let start = millis();
+    let child = spawn(|| {
+        let _ = sleep(30);
+        9
+    });
+    checks.is("wait for a child", sys::read(fd, &mut data), 128);
+    checks.takes("until it ends", millis() - start, 30);
+    checks.is("SIGCHLD", word(&data, 0), SIGCHLD.into());
+    checks.is("it has ended", word(&data, 8), 1);
+    checks.is("which one", word(&data, 12), child);
+    checks.is("its status", word(&data, 40), 9);
+    let _ = wait(child, 0);
+
+    // Another program that has the file gets its own signals.
+    let child = spawn(|| {
+        let _ = sys::kill(sys::getpid(), SIGUSR1);
+        i32::from(ready(fd) == IN)
+    });
+    checks.is(
+        "signals of a child",
+        wait(child, 0).1 as isize,
+        exited(1) as isize,
+    );
+    let _ = sys::read(fd, &mut data);
+    checks.is("are not ours", ready(fd).into(), 0);
+
+    let epoll = sys::epoll_create(0) as i32;
+    let _ = sys::epoll_ctl(epoll, ADD, fd, IN as u32, 5);
+    let child = spawn(|| {
+        let _ = sleep(30);
+        let _ = sys::kill(own, SIGUSR2);
+        0
+    });
+    checks.that("epoll", reports(epoll, 1000) == [(IN as u32, 5)]);
+    let _ = wait(child, 0);
+    let _ = sys::read(fd, &mut data);
+    checks.is("not a signal file", sys::signalfd(0, all, 0), EINVAL);
+    checks.is("no file", sys::signalfd(99, all, 0), EBADF);
+    checks.is("other flags", sys::signalfd(-1, all, 1), EINVAL);
+    close([fd, epoll]);
+    let _ = sys::rt_sigprocmask(UNBLOCK, &all, ptr::null_mut(), 8);
+}
+
+/// Reading and writing several buffers at a position.
+fn check_positions(checks: &mut Checks) {
+    let name = cstr(b"/tmp/positions");
+    let fd = sys::open(name.as_ptr(), 2 | 0o1100, 0o600) as i32;
+    let parts = |parts: &mut [&mut [u8]]| -> Vec<sys::Iovec> {
+        let parts = parts.iter_mut();
+        parts
+            .map(|part| sys::Iovec {
+                base: part.as_mut_ptr(),
+                len: part.len(),
+            })
+            .collect()
+    };
+    let _ = write(fd, b"0123456789");
+    let (mut first, mut second) = (*b"ab", *b"cde");
+    let mut both = parts(&mut [&mut first, &mut second]);
+    let call = |number: usize, both: &mut [sys::Iovec], at: i64, flags: i32| {
+        sys::vector_at(number, fd, both, at, flags)
+    };
+    checks.is("pwritev", call(sys::NR_PWRITEV, &mut both, 3, 0), 5);
+    checks.is("the position stays", sys::lseek(fd, 0, 1), 10);
+    checks.is("pwritev2", call(sys::NR_PWRITEV2, &mut both[..1], -1, 0), 2);
+    checks.is("it moves", sys::lseek(fd, 0, 1), 12);
+    let _ = sys::lseek(fd, 0, 0);
+    checks.that("what is there", gets(fd, b"012abcde89ab"));
+    checks.is("preadv", call(sys::NR_PREADV, &mut both, 8, 0), 4);
+    checks.that("in both", &first == b"89" && &second == b"abe");
+    let _ = sys::lseek(fd, 1, 0);
+    let mut both = parts(&mut [&mut first, &mut second]);
+    checks.is("preadv2", call(sys::NR_PREADV2, &mut both, -1, 0), 5);
+    checks.that("from the position", &first == b"12" && &second == b"abc");
+    let mut both = parts(&mut [&mut first, &mut second]);
+    checks.is(
+        "before the start",
+        call(sys::NR_PREADV, &mut both, -1, 0),
+        EINVAL,
+    );
+    checks.is(
+        "unknown flags",
+        call(sys::NR_PREADV2, &mut both, 0, 1 << 20),
+        EOPNOTSUPP,
+    );
+    let _ = (sys::close(fd), unlink("/tmp/positions"));
+    let ends = pipe();
+    checks.is(
+        "a pipe",
+        sys::vector_at(sys::NR_PWRITEV, ends[1], &mut both, 0, 0),
+        ESPIPE,
+    );
+    close(ends);
+}
+
+fn check_ranges(checks: &mut Checks) {
+    const CLOSE_LATER: u32 = 4;
+    let open = |number: i32| descriptor_flags(number) >= 0;
+    let status = status_of(|| {
+        for number in 50..60 {
+            let _ = sys::dup2(1, number);
+        }
+        let mut wrong = 0;
+        wrong |= i32::from(sys::close_range(52, 54, 0) != 0);
+        let expected = [
+            true, true, false, false, false, true, true, true, true, true,
+        ];
+        wrong |= i32::from((50..60).map(open).ne(expected)) << 1;
+        wrong |= i32::from(sys::close_range(57, 58, CLOSE_LATER) != 0) << 2;
+        wrong |= i32::from((56..60).map(descriptor_flags).ne([0, 1, 1, 0])) << 3;
+        wrong |= i32::from(sys::close_range(50, u32::MAX, 0) != 0) << 4;
+        wrong |= i32::from((50..60).any(open) || !open(1)) << 5;
+        wrong
+    });
+    checks.is("close many", status as isize, 0);
+    checks.is("backwards", sys::close_range(60, 50, 0), EINVAL);
+    checks.is("other flags", sys::close_range(50, 60, 1), EINVAL);
+}
+
+/// Files in memory without a name, and what a program can forbid for them.
+fn check_memory_files(checks: &mut Checks) {
+    const ADD_SEALS: i32 = 1033;
+    const GET_SEALS: i32 = 1034;
+    const PAGE: usize = 4096;
+    const READ_WRITE: i32 = 3;
+    const SHARED: i32 = 1;
+    let create = |flags: u32| sys::memfd_create(c"box".as_ptr().cast(), flags) as i32;
+    let map = |fd: i32, rights: i32| sys::mmap(0, PAGE, rights, SHARED, fd, 0);
+    let fd = create(1);
+    checks.is("closed for new programs", descriptor_flags(fd), 1);
+    checks.is("write", write(fd, b"hello"), 5);
+    let _ = sys::lseek(fd, 0, 0);
+    checks.that("read", gets(fd, b"hello"));
+    let _ = sys::ftruncate(fd, PAGE as i64);
+    let area = map(fd, READ_WRITE);
+    checks.that("map", area > 0);
+    // SAFETY: the page was just mapped.
+    let page = unsafe { core::slice::from_raw_parts_mut(area as *mut u8, PAGE) };
+    page[1] = b'a';
+    let child = spawn(|| {
+        page[2] = b'x';
+        0
+    });
+    let _ = wait(child, 0);
+    let _ = sys::lseek(fd, 0, 0);
+    let mut data = [0; 5];
+    let _ = sys::read(fd, &mut data);
+    checks.that("all see the same", &data == b"haxlo");
+    let mut link = [0; 64];
+    let name = cstr(format!("/proc/self/fd/{fd}").as_bytes());
+    let len = sys::readlink(name.as_ptr(), &mut link).max(0) as usize;
+    checks.that("its name", &link[..len] == b"/memfd:box (deleted)");
+    checks.is("no seals", sys::fcntl(fd, GET_SEALS, 0), 1);
+    checks.is("no new ones", sys::fcntl(fd, ADD_SEALS, 2), EPERM);
+    let _ = sys::munmap(area as usize, PAGE);
+    let _ = sys::close(fd);
+
+    let fd = create(2);
+    let _ = sys::ftruncate(fd, PAGE as i64);
+    let area = map(fd, READ_WRITE);
+    checks.is("none at first", sys::fcntl(fd, GET_SEALS, 0), 0);
+    checks.is("still mapped", sys::fcntl(fd, ADD_SEALS, 8), EBUSY);
+    let _ = sys::munmap(area as usize, PAGE);
+    checks.is("not smaller", sys::fcntl(fd, ADD_SEALS, 2), 0);
+    checks.is("smaller", sys::ftruncate(fd, 10), EPERM);
+    checks.is("larger", sys::ftruncate(fd, 2 * PAGE as i64), 0);
+    checks.is("not larger", sys::fcntl(fd, ADD_SEALS, 4), 0);
+    checks.is("larger again", sys::ftruncate(fd, 3 * PAGE as i64), EPERM);
+    checks.is(
+        "write in it",
+        sys::pwrite64(fd, b"end", 2 * PAGE as i64 - 3),
+        3,
+    );
+    checks.is(
+        "write after it",
+        sys::pwrite64(fd, b"x", 2 * PAGE as i64),
+        EPERM,
+    );
+    checks.is("not other", sys::fcntl(fd, ADD_SEALS, 8 | 1), 0);
+    checks.is("write", sys::pwrite64(fd, b"x", 0), EPERM);
+    checks.is("map to write", map(fd, READ_WRITE), EPERM);
+    let area = map(fd, 1);
+    checks.that("map to read", area > 0);
+    checks.is(
+        "change that",
+        sys::mprotect(area as usize, PAGE, READ_WRITE),
+        EACCES,
+    );
+    checks.is("the last seal", sys::fcntl(fd, ADD_SEALS, 2), EPERM);
+    checks.is("all seals", sys::fcntl(fd, GET_SEALS, 0), 15);
+    checks.is("other seals", sys::fcntl(fd, ADD_SEALS, 0x100), EINVAL);
+    let _ = sys::munmap(area as usize, PAGE);
+    let _ = sys::close(fd);
+    checks.is("not for other files", sys::fcntl(0, GET_SEALS, 0), EINVAL);
+    checks.is("other flags", create(0x100) as isize, EINVAL);
 }
 
 const ADD: i32 = 1;
@@ -1343,6 +1827,11 @@ fn main(args: &[&[u8]]) -> i32 {
         check_counters,
         check_timers,
         check_watching,
+        check_notices,
+        check_signal_files,
+        check_positions,
+        check_ranges,
+        check_memory_files,
         check_named_pipes,
         check_record_locks,
         check_streams,

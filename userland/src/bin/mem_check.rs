@@ -8,7 +8,10 @@
 extern crate alloc;
 extern crate ristux_userland;
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::{
+    ops::Range,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 use alloc::{
     alloc::{Layout, alloc, alloc_zeroed, dealloc, realloc},
@@ -17,7 +20,9 @@ use alloc::{
 };
 use ristux_userland::{
     alloc_impl,
-    checks::{Checks, exited, free_memory, memory_info, micros, sleep, spawn, status_of, wait},
+    checks::{
+        Checks, exited, free_memory, memory_info, micros, pipe, sleep, spawn, status_of, wait,
+    },
     sys,
 };
 
@@ -164,7 +169,9 @@ const PRIVATE: i32 = 2;
 const FIXED: i32 = 0x10;
 const ANONYMOUS: i32 = 0x20;
 const PAGE: usize = 4096;
+const SIGKILL: i32 = 9;
 const SIGSEGV: i32 = 11;
+const EFAULT: isize = -14;
 const EINVAL: isize = -22;
 const ENOMEM: isize = -12;
 
@@ -944,6 +951,205 @@ fn check_shortage(checks: &mut Checks, path: &str) {
     );
 }
 
+/// Mappings that become longer or shorter, and move for that.
+fn check_remapping(checks: &mut Checks) {
+    const MAY_MOVE: i32 = 1;
+    /// At the place that the call names.
+    const THERE: i32 = 2;
+    let remap = |addr: usize, old: usize, new: usize, flags: i32, to: usize| {
+        sys::mremap(addr, old * PAGE, new * PAGE, flags, to)
+    };
+    let fill = |addr: usize, pages: Range<usize>| {
+        pages.for_each(|page| put(addr + page * PAGE, page as u8 + 1));
+    };
+    let has = |addr: usize, pages: Range<usize>| {
+        pages
+            .into_iter()
+            .all(|page| get(addr + page * PAGE) == page as u8 + 1)
+    };
+    let place = map_private(64 * PAGE);
+    let _ = sys::munmap(place, 64 * PAGE);
+    let at = |page: usize| place + page * PAGE;
+    let new = |page: usize, count: usize, rights: i32| {
+        let _ = map(at(page), count * PAGE, rights, PRIVATE | FIXED);
+    };
+    new(0, 4, READ | WRITE);
+    fill(at(0), 0..4);
+    checks.is("grow", remap(at(0), 4, 8, 0, 0), at(0) as isize);
+    checks.that("the same with more", has(at(0), 0..4) && get(at(7)) == 0);
+    fill(at(0), 0..8);
+    checks.is("shrink", remap(at(0), 8, 3, 0, 0), at(0) as isize);
+    checks.is(
+        "the rest is gone",
+        use_address(at(3), false) as isize,
+        SIGSEGV as isize,
+    );
+    new(3, 1, READ);
+    checks.is("no room", remap(at(0), 3, 5, 0, 0), ENOMEM);
+    let moved = remap(at(0), 3, 5, MAY_MOVE, 0);
+    checks.that(
+        "move",
+        moved > 0 && !(at(0)..at(4)).contains(&(moved as usize)),
+    );
+    checks.that(
+        "with all of it",
+        has(moved as usize, 0..3) && get(moved as usize + 4 * PAGE) == 0,
+    );
+    checks.is(
+        "the old place",
+        use_address(at(0), false) as isize,
+        SIGSEGV as isize,
+    );
+    new(20, 6, READ | WRITE);
+    fill(at(20), 0..6);
+    let fixed = MAY_MOVE | THERE;
+    checks.is(
+        "to a place",
+        remap(moved as usize, 5, 3, fixed, at(21)),
+        at(21) as isize,
+    );
+    checks.that(
+        "what was there",
+        has(at(21), 0..3) && get(at(20)) == 1 && get(at(24)) == 5,
+    );
+    checks.is("onto itself", remap(at(21), 3, 3, fixed, at(22)), EINVAL);
+    checks.is(
+        "without permission to move",
+        remap(at(21), 3, 3, THERE, at(40)),
+        EINVAL,
+    );
+    checks.is("nothing there", remap(at(50), 1, 2, MAY_MOVE, 0), EFAULT);
+    checks.is(
+        "not a page",
+        sys::mremap(at(21) + 1, PAGE, 2 * PAGE, MAY_MOVE, 0),
+        EINVAL,
+    );
+    checks.is("to nothing", remap(at(21), 1, 0, MAY_MOVE, 0), EINVAL);
+    checks.is("too much", remap(at(24), 2, 1 << 34, MAY_MOVE, 0), ENOMEM);
+    checks.that("nothing has changed", get(at(24)) == 5 && get(at(25)) == 6);
+
+    // Both programs have the same pages after `fork`, also when one moves them.
+    let child = status_of(|| {
+        let moved = remap(at(24), 2, 40, MAY_MOVE, 0) as usize;
+        put(moved, 99);
+        i32::from(get(moved) == 99 && get(moved + PAGE) == 6)
+    });
+    checks.is("a child moves it", child as isize, exited(1) as isize);
+    checks.that("the parent does not notice", get(at(24)) == 5);
+    let _ = sys::munmap(place, 64 * PAGE);
+
+    // A part of a shared mapping of a file
+    let fd = open("/tmp/remapped", READ_WRITE | CREATE | TRUNCATE);
+    let _ = sys::ftruncate(fd, 16 * PAGE as i64);
+    let area = map_file(fd, 4 * PAGE, READ | WRITE, SHARED);
+    put(area + PAGE, 7);
+    let moved = sys::mremap(area + PAGE, PAGE, 10 * PAGE, MAY_MOVE, 0) as usize;
+    checks.that("a part of a file", get(moved) == 7);
+    put(moved + 9 * PAGE, 8);
+    checks.that("and more of it", read_at(fd, 10 * PAGE, 1) == [8]);
+    let big = sys::mremap(moved, 10 * PAGE, 1000 * PAGE, MAY_MOVE, 0) as usize;
+    let _ = sys::munmap(big, 1000 * PAGE);
+    let _ = sys::munmap(area, 4 * PAGE);
+    let _ = sys::close(fd);
+    unlink("/tmp/remapped");
+
+    // Moving page tables costs less than copying.
+    const LARGE: usize = 32 << 20;
+    let before = free_memory();
+    let mut area = map_private(LARGE);
+    (0..LARGE)
+        .step_by(PAGE)
+        .for_each(|index| put(area + index, 3));
+    let start = micros();
+    for _ in 0..4 {
+        let to = map_private(LARGE);
+        let _ = sys::munmap(to, LARGE);
+        area = sys::mremap(area, LARGE, LARGE, fixed, to) as usize;
+    }
+    let time = (micros() - start) / 4;
+    let is_kept = (0..LARGE).step_by(PAGE).all(|index| get(area + index) == 3);
+    let _ = sys::munmap(area, LARGE);
+    checks.that(&format!("move 32 MiB ({time} us)"), is_kept);
+    let lost = before.saturating_sub(free_memory());
+    checks.that(&format!("nothing is lost ({lost} KiB)"), lost < 512);
+}
+
+/// Changes memory of this program until so many KiB are taken, or until it ends.
+fn take(kib: usize) {
+    const STEP: usize = 16 << 20;
+    let mut left = kib << 10;
+    while left > 0 {
+        let len = left.min(STEP).next_multiple_of(PAGE);
+        let block = map(0, len, READ | WRITE, PRIVATE);
+        if block < 0 {
+            sys::exit_group(3);
+        }
+        (0..len)
+            .step_by(PAGE)
+            .for_each(|index| put(block as usize + index, 1));
+        left = left.saturating_sub(len);
+    }
+}
+
+/// When all memory is used, the program with the most of it ends, and no other.
+fn check_no_memory(checks: &mut Checks) {
+    const SMALL: usize = 64 << 10;
+    let killed = SIGKILL as isize;
+    checks.is(
+        "a program that takes all",
+        status_of(|| {
+            take(usize::MAX >> 10);
+            0
+        }) as isize,
+        killed,
+    );
+
+    // The one that asks is not the one that took it.
+    let ready = pipe();
+    let left = free_memory().saturating_sub(SMALL / 4);
+    let large = spawn(|| {
+        take(left);
+        let _ = sys::write(ready[1], b"x");
+        let _ = sleep(60_000);
+        0
+    });
+    let mut byte = [0];
+    let _ = sys::read(ready[0], &mut byte);
+    let small: Vec<isize> = (0..3)
+        .map(|_| {
+            spawn(|| {
+                take(SMALL);
+                7
+            })
+        })
+        .collect();
+    let has_ended = small.iter().all(|pid| wait(*pid, 0).1 == exited(7));
+    checks.that("small programs get memory", has_ended);
+    checks.is("from the largest", wait(large, 0).1 as isize, killed);
+    ready.iter().for_each(|fd| {
+        let _ = sys::close(*fd);
+    });
+    checks.that("all of it is free again", free_memory() + (8 << 10) >= left);
+
+    // The kernel writes there for the program, which cannot tell either.
+    let status = status_of(|| {
+        const LEN: usize = 1 << 20;
+        let zeros = open("/dev/zero", 0);
+        loop {
+            let block = map(0, LEN, READ | WRITE, PRIVATE);
+            if block < 0 {
+                return 3;
+            }
+            // SAFETY: the memory was just mapped.
+            let block = unsafe { core::slice::from_raw_parts_mut(block as *mut u8, LEN) };
+            if sys::read(zeros, block) <= 0 {
+                return 4;
+            }
+        }
+    });
+    checks.is("in a system call", status as isize, killed);
+}
+
 fn main(args: &[&[u8]]) -> i32 {
     // What `check_programs` starts
     match args.get(1).copied() {
@@ -961,8 +1167,10 @@ fn main(args: &[&[u8]]) -> i32 {
         check_requests,
         check_mappings,
         check_amounts,
+        check_remapping,
         check_sharing,
         check_files,
+        check_no_memory,
     ] {
         check(&mut checks);
     }

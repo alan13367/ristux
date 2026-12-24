@@ -3,7 +3,11 @@ use core::{
     mem, ptr,
 };
 
-use super::gdt;
+use super::{
+    gdt::{self, OwnStack},
+    hardware_errors,
+    interrupts::{DEVICE_VECTOR_COUNT, FIRST_DEVICE_VECTOR},
+};
 use crate::{memory::uaccess, signal::Signal};
 
 const IDT_ENTRIES: usize = 256;
@@ -70,6 +74,50 @@ global_asm!(
     jmp return_from_interrupt
 .endm
 
+// For interrupts that can come between any two instructions, also where the kernel has just
+// started and still uses `gs` and the stack of the program. They begin on their own stack,
+// which holds an error code.
+.macro enter_kernel_anywhere dispatch
+    push_registers
+    cld
+    test byte ptr [rsp + 136], 3
+    jz 1f
+    // A program was interrupted, so its thread can go on on its own kernel stack.
+    swapgs
+    mov rsi, rsp
+    mov rsp, gs:[16]
+    sub rsp, 168                     // the size of a `TrapFrame`
+    mov rdi, rsp
+    mov ecx, 21
+    rep movsq
+    xor ebx, ebx
+    jmp 2f
+1:  // Addresses of the kernel are in the upper half.
+    mov ecx, 0xc0000101
+    rdmsr
+    xor ebx, ebx
+    test edx, edx
+    js 2f
+    swapgs
+    mov ebx, 1
+2:
+    pushfq
+    and dword ptr [rsp], ~0x40400
+    popfq
+    mov rdi, rsp
+    sub rsp, 8
+    call \dispatch
+    add rsp, 8
+    test byte ptr [rsp + 136], 3
+    jnz return_to_user
+    test ebx, ebx
+    jz 3f
+    swapgs
+3:
+    pop_registers
+    iretq
+.endm
+
 return_from_interrupt:
     test byte ptr [rsp + 136], 3
     jnz return_to_user
@@ -133,7 +181,32 @@ invalid_opcode_stub:
 
 .global double_fault_stub
 double_fault_stub:
-    enter_kernel double_fault_dispatch
+    enter_kernel_anywhere double_fault_dispatch
+
+.global unmaskable_stub
+unmaskable_stub:
+    push 0
+    enter_kernel_anywhere unmaskable_dispatch
+
+.global machine_check_stub
+machine_check_stub:
+    push 0
+    enter_kernel_anywhere machine_check_dispatch
+
+// The kernel gives no reason for these. Those with an error code are the second kind.
+.global unexpected_stub
+unexpected_stub:
+    push 0
+    enter_kernel unexpected_dispatch
+
+.global unexpected_with_code_stub
+unexpected_with_code_stub:
+    enter_kernel unexpected_dispatch
+
+.global report_interrupt_stub
+report_interrupt_stub:
+    push 0
+    enter_kernel report_interrupt_dispatch
 
 .global stack_segment_fault_stub
 stack_segment_fault_stub:
@@ -176,6 +249,22 @@ serial_interrupt_stub:
     push 0
     enter_kernel serial_interrupt_dispatch
 
+// 16 times the same, 16 bytes each. The number of the device is where others have an error
+// code.
+.balign 16
+.global device_interrupt_stubs
+device_interrupt_stubs:
+.set device_number, 0
+.rept 16
+    .byte 0x6a, device_number        // push
+    jmp device_interrupt_entry
+    .balign 16
+    .set device_number, device_number + 1
+.endr
+
+device_interrupt_entry:
+    enter_kernel device_interrupt_dispatch
+
 .global flush_interrupt_stub
 flush_interrupt_stub:
     push 0
@@ -201,6 +290,11 @@ unsafe extern "C" {
     fn breakpoint_stub();
     fn invalid_opcode_stub();
     fn double_fault_stub();
+    fn unmaskable_stub();
+    fn machine_check_stub();
+    fn unexpected_stub();
+    fn unexpected_with_code_stub();
+    fn report_interrupt_stub();
     fn stack_segment_fault_stub();
     fn general_protection_fault_stub();
     fn page_fault_stub();
@@ -210,6 +304,7 @@ unsafe extern "C" {
     fn timer_interrupt_stub();
     fn keyboard_interrupt_stub();
     fn serial_interrupt_stub();
+    fn device_interrupt_stubs();
     fn flush_interrupt_stub();
     fn reschedule_interrupt_stub();
     fn halt_interrupt_stub();
@@ -354,10 +449,22 @@ pub fn init() {
             USER_INTERRUPT_GATE,
         );
         (*idt).set_handler(6, invalid_opcode_stub as *const () as u64);
-        (*idt).set_handler_with_ist(
-            8,
-            double_fault_stub as *const () as u64,
-            gdt::double_fault_ist(),
+        for (index, stub, stack) in [
+            (2, unmaskable_stub as *const (), OwnStack::Unmaskable),
+            (8, double_fault_stub as *const (), OwnStack::DoubleFault),
+            (18, machine_check_stub as *const (), OwnStack::MachineCheck),
+        ] {
+            (*idt).set_handler_with_ist(index, stub as u64, stack as u16);
+        }
+        for index in [4, 5, 7, 9, 20, 28] {
+            (*idt).set_handler(index, unexpected_stub as *const () as u64);
+        }
+        for index in [10, 11, 21, 29, 30] {
+            (*idt).set_handler(index, unexpected_with_code_stub as *const () as u64);
+        }
+        (*idt).set_handler(
+            hardware_errors::REPORT_VECTOR.into(),
+            report_interrupt_stub as *const () as u64,
         );
         (*idt).set_handler(12, stack_segment_fault_stub as *const () as u64);
         (*idt).set_handler(13, general_protection_fault_stub as *const () as u64);
@@ -386,6 +493,10 @@ pub fn init() {
         ] {
             (*idt).set_handler(vector as usize, spurious_interrupt_stub as *const () as u64);
         }
+        for index in 0..DEVICE_VECTOR_COUNT {
+            let stub = device_interrupt_stubs as *const () as usize + 16 * index;
+            (*idt).set_handler(usize::from(FIRST_DEVICE_VECTOR) + index, stub as u64);
+        }
         (*idt).set_handler(
             crate::sched::FLUSH_VECTOR.into(),
             flush_interrupt_stub as *const () as u64,
@@ -410,6 +521,7 @@ pub fn init_cpu() {
     unsafe {
         load_idt();
     }
+    hardware_errors::init_cpu();
     install_linux_syscall();
 }
 
@@ -462,6 +574,7 @@ const SEGV_MAPERR: i32 = 1;
 const SEGV_ACCERR: i32 = 2;
 const BUS_ADRALN: i32 = 1;
 const BUS_ADRERR: i32 = 2;
+const BUS_MCEERR_AR: i32 = 4;
 const TRAP_TRACE: i32 = 2;
 
 /// Gives a program a signal for an exception. The kernel itself must not cause any.
@@ -471,6 +584,9 @@ fn raise_or_panic(frame: &TrapFrame, exception: &str, signal: Signal, code: i32,
             "{} at {:#x}, error code {:#x}, rip {:#x}",
             exception, addr, frame.error_code, frame.rip
         );
+    }
+    if crate::process::must_end() {
+        return;
     }
     crate::process::raise_error(signal, code, addr);
     if crate::process::signal_action(signal).handler == crate::signal::DEFAULT_HANDLER {
@@ -482,6 +598,29 @@ fn raise_or_panic(frame: &TrapFrame, exception: &str, signal: Signal, code: i32,
             frame.error_code
         );
     }
+}
+
+/// The program wanted to use memory that has lost its contents.
+pub fn raise_for_broken_memory(frame: &TrapFrame) {
+    raise_or_panic(frame, "broken memory", Signal::Bus, BUS_MCEERR_AR, 0);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn unexpected_dispatch(frame: &mut TrapFrame) {
+    raise_or_panic(
+        frame,
+        "unexpected exception",
+        Signal::Segv,
+        SI_KERNEL,
+        frame.rip,
+    );
+}
+
+/// Follows an interrupt that cannot report by itself what is wrong with the hardware.
+#[unsafe(no_mangle)]
+extern "C" fn report_interrupt_dispatch(_frame: &mut TrapFrame) {
+    crate::sched::in_interrupt(hardware_errors::report);
+    super::apic::end_of_interrupt();
 }
 
 #[unsafe(no_mangle)]
@@ -604,6 +743,13 @@ extern "C" fn timer_interrupt_dispatch(frame: &mut TrapFrame) {
 #[unsafe(no_mangle)]
 extern "C" fn keyboard_interrupt_dispatch(frame: &mut TrapFrame) {
     crate::sched::in_interrupt(super::interrupts::keyboard_interrupt);
+    switch_if_needed(frame);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn device_interrupt_dispatch(frame: &mut TrapFrame) {
+    let index = frame.error_code as usize;
+    crate::sched::in_interrupt(|| super::interrupts::device_interrupt(index));
     switch_if_needed(frame);
 }
 

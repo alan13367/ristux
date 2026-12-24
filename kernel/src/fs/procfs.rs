@@ -333,12 +333,13 @@ fn process_text(pid: process::Pid, name: &str) -> Option<String> {
     }
     let or_dash = |value: Option<String>| value.unwrap_or_else(|| String::from("-"));
     Some(format!(
-        "pid: {}\nname: {}\nstate: {}\nparent: {}\nexit: {}\nthreads: {}\n",
+        "pid: {}\nname: {}\nstate: {}\nparent: {}\nexit: {}\nthreads: {}\nmemory: {} kB\n",
         pid,
         info.name,
         info.state,
         or_dash(info.parent.map(|parent| parent.to_string())),
         or_dash(info.exit_status.map(|status| status.to_string())),
-        info.threads
+        info.threads,
+        process::resident_pages(pid) * 4
     ))
 }

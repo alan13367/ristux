@@ -14,7 +14,7 @@ extern crate ristux_userland;
 use alloc::{format, string::String, vec, vec::Vec};
 use core::ptr;
 use ristux_userland::{
-    checks::{self, Checks, exited, millis, print, sleep, spawn, status_of, wait},
+    checks::{self, Checks, duration, exited, millis, print, sleep, spawn, status_of, wait},
     installer_support::cstr,
     sys,
 };
@@ -76,6 +76,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
         arguments(&mut checks);
         about_the_system(&mut checks);
         times(&mut checks);
+        setting_the_clock(&mut checks);
         in_child(&mut checks, "identities", identities);
         in_child(&mut checks, "names in directories", names_in_directories);
         in_child(&mut checks, "other calls", other_calls);
@@ -217,6 +218,7 @@ struct Things {
     ends: [usize; 2],
     epoll: usize,
     timer: usize,
+    notices: usize,
     pipe: [usize; 2],
 }
 
@@ -246,6 +248,7 @@ impl Things {
             ends: ends.map(|end| end as usize),
             epoll: epoll as usize,
             timer: sys::timerfd_create(1, 0) as usize,
+            notices: sys::inotify_init(0) as usize,
             pipe: pipe.map(|end| end as usize),
         }
     }
@@ -264,6 +267,7 @@ fn calls_that_read(things: &Things) -> Vec<Case> {
         ends: [_, end],
         epoll,
         timer,
+        notices,
         ..
     } = *things;
     vec![
@@ -326,6 +330,15 @@ fn calls_that_read(things: &Things) -> Vec<Case> {
         ("connect", vec![s, BAD, 16]),
         ("bind", vec![s, BAD, 16]),
         ("setsockopt", vec![s, 1, 2, BAD, 4]),
+        ("pwritev", vec![f, BAD, 1, 0]),
+        ("pwritev2", vec![f, BAD, 1, 0, 0, 0]),
+        ("faccessat2", vec![d, BAD, 0, 0]),
+        ("inotify_add_watch", vec![notices, BAD, 2]),
+        ("memfd_create", vec![BAD, 0]),
+        ("signalfd", vec![usize::MAX, BAD, 8]),
+        ("signalfd4", vec![usize::MAX, BAD, 8, 0]),
+        ("settimeofday", vec![BAD, 0]),
+        ("clock_settime", vec![0, BAD]),
         ("nanosleep", vec![BAD, 0]),
         ("clock_nanosleep", vec![1, 0, BAD, 0]),
         ("rt_sigaction", vec![10, BAD, 0, 8]),
@@ -348,6 +361,8 @@ fn calls_that_read(things: &Things) -> Vec<Case> {
         ("select", vec![1, BAD, 0, 0, 0]),
         ("pselect6", vec![1, 0, BAD, 0, 0, 0]),
         ("readv", vec![f, BAD, 1]),
+        ("preadv", vec![f, BAD, 1, 0]),
+        ("preadv2", vec![f, BAD, 1, 0, 0, 0]),
         ("recvmsg", vec![end, BAD, 0]),
         ("sendfile", vec![f, f, BAD, 1]),
         ("copy_file_range", vec![f, BAD, f, 0, 1, 0]),
@@ -366,6 +381,7 @@ fn calls_that_write(things: &Things) -> Vec<Case> {
         epoll,
         timer,
         pipe: [output, _],
+        ..
     } = *things;
     vec![
         ("read", vec![end, BAD, 1]),
@@ -535,7 +551,7 @@ fn bad_descriptors(checks: &mut Checks) {
     unsafe { ptr::copy_nonoverlapping(b"file\0".as_ptr(), (m + 2 * PAGE) as *mut u8, 5) };
     let relative = m + 2 * PAGE;
 
-    let on_descriptors: [(&str, &[usize]); 47] = [
+    let on_descriptors: [(&str, &[usize]); 54] = [
         ("read", &[m, 1]),
         ("write", &[m, 1]),
         ("close", &[]),
@@ -546,6 +562,12 @@ fn bad_descriptors(checks: &mut Checks) {
         ("pwrite64", &[m, 1, 0]),
         ("readv", &[m, 1]),
         ("writev", &[m, 1]),
+        ("preadv", &[m, 1, 0]),
+        ("pwritev", &[m, 1, 0]),
+        ("preadv2", &[m, 1, 0, 0, 0]),
+        ("pwritev2", &[m, 1, 0, 0, 0]),
+        ("inotify_add_watch", &[relative, 2]),
+        ("inotify_rm_watch", &[1]),
         ("dup", &[]),
         ("dup2", &[500]),
         ("dup3", &[500, 0]),
@@ -569,6 +591,7 @@ fn bad_descriptors(checks: &mut Checks) {
         ("openat", &[relative, 0, 0]),
         ("newfstatat", &[relative, m, 0]),
         ("faccessat", &[relative, 0]),
+        ("faccessat2", &[relative, 0, 0]),
         ("fchmodat", &[relative, 0o666]),
         ("readlinkat", &[relative, m, 10]),
         ("unlinkat", &[relative, 0]),
@@ -1195,6 +1218,77 @@ fn limit(what: usize) -> [u64; 2] {
     limit
 }
 
+/// Sets the clock forward and back, with programs that wait for a time of day.
+fn setting_the_clock(checks: &mut Checks) {
+    const HOUR: i64 = 3600;
+    let now = || {
+        let mut time = sys::Timespec::default();
+        let _ = sys::clock_gettime(0, &mut time);
+        time
+    };
+    let later = |time: sys::Timespec, seconds: i64| sys::Timespec {
+        tv_sec: time.tv_sec + seconds,
+        ..time
+    };
+    let start = millis();
+    let before = now();
+    let in_an_hour = later(before, HOUR);
+    // These wait for a time that comes early, and one that does not change.
+    let sleeper = spawn(|| i32::from(sys::clock_nanosleep(0, 1, &in_an_hour) != 0));
+    let timer = sys::timerfd_create(0, 0) as i32;
+    let off = duration(0);
+    let _ = sys::timerfd_settime(timer, 1, &[off, in_an_hour]);
+    let other = sys::timerfd_create(0, 0o4000) as i32;
+    let _ = sys::timerfd_settime(other, 0, &[off, duration(HOUR as u64 * 1000)]);
+    let _ = sleep(30);
+    checks.is(
+        "set the clock",
+        sys::clock_settime(0, &later(before, HOUR + 5)),
+        0,
+    );
+    let ahead = now().tv_sec - before.tv_sec - HOUR;
+    let has_moved = (5..8).contains(&ahead);
+    checks.that(&format!("it is later ({ahead} s)"), has_moved);
+    if !has_moved {
+        // They would wait for an hour.
+        let _ = sys::kill(sleeper, 9);
+        let _ = sys::timerfd_settime(timer, 0, &[off, duration(1)]);
+    }
+    checks.is("who waits for the time", wait(sleeper, 0).1 as isize, 0);
+    checks.is("a timer for the time", sys::read(timer, &mut [0; 8]), 8);
+    checks.is("a timer for a while", sys::read(other, &mut [0; 8]), -11);
+    checks.that("in no time", millis() - start < 2000);
+    let _ = (sys::close(timer), sys::close(other));
+
+    let passed = (millis() - start) as i64 / 1000;
+    let back = sys::Timeval {
+        tv_sec: before.tv_sec + passed,
+        tv_usec: before.tv_nsec / 1000,
+    };
+    checks.is("settimeofday", sys::settimeofday(&back), 0);
+    let error = now().tv_sec - before.tv_sec - passed;
+    checks.that(
+        &format!("the old time ({error} s)"),
+        (0..3).contains(&error),
+    );
+    let wrong = sys::Timespec {
+        tv_nsec: 1_000_000_000,
+        ..before
+    };
+    checks.is("a wrong time", sys::clock_settime(0, &wrong), EINVAL);
+    checks.is(
+        "before 1970",
+        sys::clock_settime(0, &later(off, -5)),
+        EINVAL,
+    );
+    checks.is("the other clock", sys::clock_settime(1, &before), EINVAL);
+    let user = spawn(|| {
+        let _ = sys::setuid(1000);
+        i32::from(sys::clock_settime(0, &before) != -1 || sys::settimeofday(&back) != -1)
+    });
+    checks.is("a user", wait(user, 0).1 as isize, 0);
+}
+
 /// Files have no extended attributes, and data moves only through programs.
 fn no_attributes(checks: &mut Checks, file: &[u8], link: &[u8]) {
     const EOPNOTSUPP: isize = -95;
@@ -1407,12 +1501,16 @@ fn names_in_directories(checks: &mut Checks) {
     checks.that("readlinkat", len == 3 && text.starts_with(b"two\0"));
     let access = |what| call_with(269, &[directory, what, 4]);
     checks.is("faccessat", access(three), 0);
+    let access2 = |what, flags| call_with(439, &[directory, what, 4, flags]);
+    checks.is("faccessat2", access2(three, 0x100), 0);
+    checks.is("faccessat2 with other flags", access2(three, 1), EINVAL);
     checks.is(
         "renameat",
         call_with(264, &[directory, two, directory, name(c"four")]),
         0,
     );
     checks.is("the link leads nowhere", access(three), ENOENT);
+    checks.is("the link itself", access2(three, 0x100), 0);
     let rename = |flags| call_with(316, &[directory, name(c"four"), directory, one, flags]);
     checks.is("do not replace", rename(1), -17);
     let new = call_with(316, &[directory, name(c"four"), directory, two, 1]);
@@ -1479,6 +1577,18 @@ fn other_calls(checks: &mut Checks) {
     let found = call_with(281, &[epoll as usize, place, 2, 1000, 0, 8]);
     checks.is("epoll_pwait", found, 1);
     checks.that("the event", events[..2] == [1, 77]);
+
+    let notices = call_with(253, &[]);
+    let directory = c"/tmp".as_ptr() as usize;
+    let watch = call_with(254, &[notices as usize, directory, 0x100]);
+    checks.is("inotify_init", watch, 1);
+    let signals = 1u64 << (SIGUSR1 - 1);
+    let place = &raw const signals as usize;
+    let signals = call_with(282, &[usize::MAX, place, 8]);
+    let changed = call_with(289, &[signals as usize, place, 8, 0]);
+    checks.that("signalfd", signals > 2 && changed == signals);
+    let _ = sys::close(notices as i32);
+    let _ = sys::close(signals as i32);
 
     let copy = call_with(292, &[counter as usize, 60, 0o2000000]);
     checks.is("dup3", copy, 60);
@@ -1871,6 +1981,12 @@ fn devices(checks: &mut Checks) {
     checks.that("/dev/null", len == 0 && written == 10);
     let (len, data, written) = read("/dev/zero");
     checks.that("/dev/zero", len == 64 && data == [0; 64] && written == 10);
+    let zeros = sys::open(c"/dev/zero".as_ptr().cast(), 0, 0) as i32;
+    let mut much = vec![1u8; 1 << 20];
+    let count = sys::read(zeros, &mut much);
+    checks.is("read a lot at once", count, 1 << 20);
+    checks.that("all of it", much.iter().all(|byte| *byte == 0));
+    let _ = sys::close(zeros);
     for path in ["/dev/random", "/dev/urandom"] {
         let (first, second) = (read(path), read(path));
         let is_right = first.0 == 64 && second.0 == 64 && first.1 != second.1;
@@ -2167,6 +2283,9 @@ fn make_random_calls(place: &str, calls: &[(usize, &str)], mut random: Random) {
     let _ = sys::epoll_create(0);
     let _ = sys::eventfd(0, 0);
     let _ = sys::timerfd_create(1, 0);
+    let _ = sys::inotify_init(0);
+    let _ = sys::signalfd(-1, 1 << 9, 0);
+    let _ = sys::memfd_create(c"file".as_ptr().cast(), 2);
     let _ = open("/dev/ptmx", READ_WRITE);
 
     let memory = map(64 * PAGE, 3);

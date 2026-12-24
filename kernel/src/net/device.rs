@@ -48,6 +48,28 @@ impl Device {
         }
     }
 
+    /// Whether the card says when something arrives. Otherwise, somebody has to ask it
+    /// regularly.
+    pub fn has_interrupts(&self) -> bool {
+        match self {
+            Self::None => true,
+            Self::Virtio(nic) => nic.has_interrupts(),
+            Self::Realtek(nic) => nic.has_interrupts(),
+            Self::Test(_) => false,
+        }
+    }
+
+    /// Asks for an interrupt when the next frame arrives, or for none. Returns whether one
+    /// is there already.
+    pub fn listen(&mut self, is_wanted: bool) -> bool {
+        match self {
+            Self::None => false,
+            Self::Virtio(nic) => nic.listen(is_wanted),
+            Self::Realtek(nic) => nic.listen(is_wanted),
+            Self::Test(card) => !card.incoming.is_empty(),
+        }
+    }
+
     pub fn receive(&mut self) -> Option<EthernetFrame> {
         match self {
             Self::None => None,

@@ -10,7 +10,7 @@ use super::pci;
 use crate::{
     arch::x86_64::port,
     memory::paging::virt_to_phys,
-    sched,
+    sched::{self, Event},
     sync::mutex::{Mutex, Rank},
 };
 
@@ -33,6 +33,8 @@ const QUEUE_SELECT: u16 = 0x0e;
 const QUEUE_NOTIFY: u16 = 0x10;
 const DEVICE_STATUS: u16 = 0x12;
 const CAPACITY: u16 = 0x14;
+/// Only while the device sends messages: which one is for the selected queue.
+const QUEUE_MESSAGE: u16 = 0x16;
 
 const HAS_NEXT: u16 = 1;
 /// The device writes to this buffer, and the driver reads it.
@@ -81,6 +83,7 @@ struct Disk {
     answered: u16,
     sectors: u64,
     shared: Box<Shared>,
+    has_interrupts: bool,
     /// The device did not answer. It could still change the shared memory at any time.
     is_lost: bool,
 }
@@ -91,9 +94,10 @@ pub fn init() {
     let disk = Disk::probe();
     if let Some(disk) = &disk {
         crate::println!(
-            "VirtIO disk at I/O port {:#x}: {} MiB.",
+            "VirtIO disk at I/O port {:#x}: {} MiB, {}.",
             disk.io,
-            disk.sectors / 2048
+            disk.sectors / 2048,
+            super::interrupt_name(disk.has_interrupts)
         );
     }
     *DISK.lock() = disk;
@@ -156,15 +160,25 @@ impl Disk {
         }
         // SAFETY: zeros are valid for all its fields.
         let shared = unsafe { Box::<Shared>::new_zeroed().assume_init() };
+        // This moves `CAPACITY`, which nobody needs any more.
+        let has_interrupts = device.enable_messages(|| sched::notify(Event::Disk))
+            // SAFETY: the port belongs to this device.
+            && unsafe {
+                port::outw(io + QUEUE_MESSAGE, 0);
+                port::inw(io + QUEUE_MESSAGE) == 0
+            };
         let mut disk = Self {
             io,
             queue_size,
             answered: 0,
             sectors,
             shared,
+            has_interrupts,
             is_lost: false,
         };
-        disk.put(disk.driver_ring(), NO_INTERRUPT);
+        if !has_interrupts {
+            disk.put(disk.driver_ring(), NO_INTERRUPT);
+        }
         let queue = virt_to_phys(disk.shared.queue.as_ptr() as usize);
         // SAFETY: the queue stays where it is, because the disk is never dropped after
         // this, or the device is reset before.
@@ -227,7 +241,8 @@ impl Disk {
         unsafe { port::outw(self.io + QUEUE_NOTIFY, 0) };
 
         let answers = self.device_ring() + 2;
-        if !sched::poll_until(TIMEOUT_MS, || self.get::<u16>(answers) != self.answered) {
+        let is_done = || self.get::<u16>(answers) != self.answered;
+        if !sched::wait_for_disk(TIMEOUT_MS, self.has_interrupts, is_done) {
             crate::println!("VirtIO disk: no answer for sector {}.", sector);
             self.is_lost = true;
             return Err(BlockError::IoError);

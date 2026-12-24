@@ -53,6 +53,8 @@ pub(super) struct ProgramTimer {
     alarm: Option<Alarm>,
     /// Whether its times are those of the wall clock.
     is_realtime: bool,
+    /// Whether the alarm is at a time of that clock, and not after a while.
+    is_at_wall_time: bool,
     /// How often it ran out before the program noticed the last signal.
     overrun: i32,
 }
@@ -156,6 +158,7 @@ pub fn create_timer(
             signal: signal.map(|signal| (signal, value.unwrap_or(number as u64))),
             alarm: None,
             is_realtime,
+            is_at_wall_time: false,
             overrun: 0,
         });
         Some(number)
@@ -164,10 +167,11 @@ pub fn create_timer(
 }
 
 /// Starts or stops a timer. Returns the old times, or nothing if it does not exist.
-pub fn set_timer(number: usize, times: AlarmTimes) -> Option<AlarmTimes> {
+pub fn set_timer(number: usize, times: AlarmTimes, is_at_wall_time: bool) -> Option<AlarmTimes> {
     let old = with_current(|process| {
         let timer = process.timer_mut(number)?;
         timer.overrun = 0;
+        timer.is_at_wall_time = is_at_wall_time;
         Some(times_of(core::mem::replace(
             &mut timer.alarm,
             Alarm::start(times),
@@ -176,6 +180,22 @@ pub fn set_timer(number: usize, times: AlarmTimes) -> Option<AlarmTimes> {
     .flatten()?;
     sched::notify(Event::Alarm);
     Some(old)
+}
+
+/// Moves the timers that wait for a time of the wall clock, which has been set. They are
+/// this much earlier now, in nanoseconds.
+pub fn move_wall_timers(earlier: i64) {
+    with_table(|table| {
+        let timers = table
+            .processes
+            .iter_mut()
+            .flat_map(|process| &mut process.timers)
+            .filter(|timer| timer.is_at_wall_time);
+        for alarm in timers.filter_map(|timer| timer.alarm.as_mut()) {
+            alarm.at = alarm.at.saturating_add_signed(earlier.saturating_neg());
+        }
+    });
+    sched::notify(Event::Alarm);
 }
 
 pub fn timer(number: usize) -> Option<AlarmTimes> {

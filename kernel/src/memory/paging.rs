@@ -76,6 +76,11 @@ impl PageFlags {
     }
 
     /// The entry of a page table that leads to a frame.
+    /// The flags that an entry has.
+    pub fn of(entry: u64) -> Self {
+        Self(entry & !ADDR_MASK)
+    }
+
     pub fn entry(self, frame: Frame) -> u64 {
         frame.start as u64 | self.0
     }

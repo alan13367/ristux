@@ -281,7 +281,8 @@ fn find_unix(address: &unix::Address) -> Result<Arc<unix::Socket>, i64> {
             if stat.info.kind != NodeKind::Socket {
                 return Err(ECONNREFUSED);
             }
-            fs::check_access(target.at(), &[Access::Write], files::user()).map_err(files::errno)?;
+            fs::check_access(target.at(), &[Access::Write], true, files::user())
+                .map_err(files::errno)?;
             unix::Key::Node(stat.device, stat.info.ino)
         }
     };

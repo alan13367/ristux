@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::config;
+use crate::{config, sync::spinlock::SpinLock};
 
 use super::{apic, instructions, port, tsc};
 
@@ -20,7 +20,6 @@ const PIT_CHANNEL_0: u16 = 0x40;
 const PIT_BASE_FREQUENCY: u32 = 1_193_182;
 
 static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
-static TIMER_INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 /// Whether interrupts come through the APICs rather than the old PICs.
 static USING_APIC: AtomicBool = AtomicBool::new(false);
 
@@ -67,26 +66,9 @@ pub fn set_timer(nanos: u64) {
 }
 
 pub fn timer_interrupt() {
-    crate::sched::handle_timer(drive_devices);
+    TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
+    crate::sched::handle_timer();
     end_of_interrupt(0);
-}
-
-/// What the first CPU does regularly for the whole system.
-fn drive_devices() {
-    // The TSC clock stays correct when interrupts are delayed or lost.
-    match tsc::elapsed(config::PIT_TARGET_HZ.into()) {
-        Some(now) => TIMER_TICKS.fetch_max(now, Ordering::Relaxed),
-        None => TIMER_TICKS.fetch_add(1, Ordering::Relaxed),
-    };
-    crate::tty::poll_key_repeats();
-    crate::net::poll_devices();
-    crate::drivers::usb::poll();
-    let count = TIMER_INTERRUPTS.fetch_add(1, Ordering::Relaxed) + 1;
-    if count == 1
-        || (config::LOG_TIMER_EVERY_TICKS != 0 && count % config::LOG_TIMER_EVERY_TICKS == 0)
-    {
-        crate::serial_println!("timer tick {}", count);
-    }
 }
 
 pub fn keyboard_interrupt() {
@@ -108,8 +90,44 @@ pub fn serial_interrupt() {
     end_of_interrupt(4);
 }
 
+/// The time since the start, in ticks of 10 ms.
 pub fn timer_ticks() -> u64 {
-    TIMER_TICKS.load(Ordering::Relaxed)
+    // Without that clock, the old timer counts them. It is the only one then.
+    tsc::elapsed(config::PIT_TARGET_HZ.into())
+        .unwrap_or_else(|| TIMER_TICKS.load(Ordering::Relaxed))
+}
+
+/// Vectors for devices that send messages instead of using a wire.
+pub const FIRST_DEVICE_VECTOR: u8 = 0x40;
+pub const DEVICE_VECTOR_COUNT: usize = 16;
+
+type Handler = fn();
+static HANDLERS: SpinLock<[Option<Handler>; DEVICE_VECTOR_COUNT]> =
+    SpinLock::new([None; DEVICE_VECTOR_COUNT]);
+
+/// Finds a vector for a device. `handler` then runs for each of its interrupts, with
+/// interrupts off. Returns nothing if this computer cannot do that.
+pub fn register(handler: Handler) -> Option<u8> {
+    if !uses_apic() {
+        return None;
+    }
+    let mut handlers = HANDLERS.lock();
+    let index = handlers.iter().position(Option::is_none)?;
+    handlers[index] = Some(handler);
+    Some(FIRST_DEVICE_VECTOR + index as u8)
+}
+
+/// The device will not interrupt after all.
+pub fn unregister(vector: u8) {
+    HANDLERS.lock()[usize::from(vector - FIRST_DEVICE_VECTOR)] = None;
+}
+
+pub fn device_interrupt(index: usize) {
+    let handler = HANDLERS.lock().get(index).copied().flatten();
+    if let Some(handler) = handler {
+        handler();
+    }
+    apic::end_of_interrupt();
 }
 
 unsafe fn remap_pic() {

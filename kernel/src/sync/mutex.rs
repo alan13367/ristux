@@ -85,7 +85,7 @@ impl<T> Mutex<T> {
         // Whoever gives the lock back sees this, or `try_take` sees the free lock.
         self.waiting.fetch_add(1, Ordering::SeqCst);
         let take = || self.try_take().then_some(());
-        while sched::wait_without_signals(&[self.event()], take).is_err() {
+        while sched::wait_without_signals(&[self.event()], None, take).is_err() {
             // There is no memory to wait properly.
             sched::yield_now();
         }

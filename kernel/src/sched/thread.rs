@@ -246,6 +246,11 @@ impl Thread {
         self.allowed_cpus.load(Ordering::Relaxed) & 1 << cpu != 0
     }
 
+    /// Whether it is the one that a CPU runs when it has nothing to do.
+    pub fn is_idle(&self) -> bool {
+        self.stack.is_none()
+    }
+
     pub fn is_program(&self) -> bool {
         self.process != 0
     }

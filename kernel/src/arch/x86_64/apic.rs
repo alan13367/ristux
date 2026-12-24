@@ -35,6 +35,7 @@ const DIVIDE_BY_16: u32 = 0b0011;
 
 const MADT_IO_APIC: u8 = 1;
 const MADT_OVERRIDE: u8 = 2;
+const MADT_UNMASKABLE: u8 = 4;
 const IO_APIC_VERSION: u32 = 1;
 const IO_APIC_REDIRECTION: u32 = 0x10;
 
@@ -79,6 +80,7 @@ pub fn init_local() -> bool {
         }
     }
     accept_interrupts();
+    accept_unmaskable();
     true
 }
 
@@ -91,6 +93,21 @@ pub fn init_ap() {
 fn accept_interrupts() {
     write(TASK_PRIORITY, 0);
     write(SPURIOUS, SOFTWARE_ENABLE | u32::from(SPURIOUS_VECTOR));
+}
+
+/// The first CPU gets the interrupts that cannot be turned off, at the input of its APIC
+/// that the firmware names.
+fn accept_unmaskable() {
+    for (kind, entry) in acpi::madt_entries() {
+        if kind != MADT_UNMASKABLE || entry.len() < 6 {
+            continue;
+        }
+        let flags = acpi::read_u16(entry, 3).unwrap_or(0);
+        let active_low = u32::from(flags & 0b11 == 0b11) << 13;
+        let input = usize::from(entry[5] & 1);
+        write(LVT_LINT0 + 0x10 * input, DELIVERY_UNMASKABLE | active_low);
+        return;
+    }
 }
 
 /// Turns the local APIC on in memory-mapped mode and returns its address.
@@ -109,12 +126,25 @@ fn enable() -> usize {
 const DELIVERY_PENDING: u32 = 1 << 12;
 const LEVEL_ASSERT: u32 = 1 << 14;
 const TRIGGER_LEVEL: u32 = 1 << 15;
+const DELIVERY_UNMASKABLE: u32 = 0b100 << 8;
 const DELIVERY_INIT: u32 = 0b101 << 8;
 const DELIVERY_STARTUP: u32 = 0b110 << 8;
 
 /// Interrupts another CPU. Interrupts must be off here, because sending takes two steps.
 pub fn send_interrupt(apic_id: u32, vector: u8) {
     send(apic_id, LEVEL_ASSERT | u32::from(vector));
+}
+
+/// Interrupts another CPU even if it has turned interrupts off.
+pub fn send_unmaskable(apic_id: u32) {
+    send(apic_id, DELIVERY_UNMASKABLE | LEVEL_ASSERT);
+}
+
+/// Interrupts this CPU, soon after interrupts are on. In contrast to `send_interrupt`, this
+/// may come between the two steps of another one.
+pub fn interrupt_self(vector: u8) {
+    const TO_SELF: u32 = 0b01 << 18;
+    write(ICR_LOW, TO_SELF | LEVEL_ASSERT | u32::from(vector));
 }
 
 /// Resets another CPU.

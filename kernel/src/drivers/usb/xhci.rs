@@ -10,6 +10,7 @@ use crate::{
     arch::x86_64::tsc,
     drivers::pci::{self, PciDevice},
     memory::paging::{self, DeviceMemory, virt_to_phys},
+    sched,
 };
 
 type Result<T> = core::result::Result<T, &'static str>;
@@ -30,8 +31,16 @@ const RUN: u32 = 1 << 0;
 const RESET: u32 = 1 << 1;
 const HALTED: u32 = 1 << 0;
 const NOT_READY: u32 = 1 << 11;
+/// In the command: the controller may interrupt. In the status: it has.
+const INTERRUPTS: u32 = 1 << 2;
+const EVENT_INTERRUPT: u32 = 1 << 3;
 
 // Interrupter 0 (5.5.2), relative to the runtime registers.
+const INTERRUPT_MANAGEMENT: usize = 0x20;
+const INTERRUPT_PENDING: u32 = 1 << 0;
+const INTERRUPT_ENABLE: u32 = 1 << 1;
+/// The shortest time between two, in units of 250 ns.
+const INTERRUPT_PAUSE: usize = 0x24;
 const EVENT_TABLE_SIZE: usize = 0x28;
 const EVENT_TABLE: usize = 0x30;
 const EVENT_DEQUEUE: usize = 0x38;
@@ -340,6 +349,7 @@ pub struct Controller {
     changed_ms: Option<u64>,
     /// Scancodes that wait for the next `poll`.
     scancodes: Vec<u8>,
+    has_interrupts: bool,
     failed: bool,
 }
 
@@ -446,6 +456,7 @@ impl Controller {
             devices: Vec::new(),
             changed_ms: None,
             scancodes: Vec::new(),
+            has_interrupts: false,
             failed: false,
         };
         write(operational + CONFIGURE, slots);
@@ -454,8 +465,20 @@ impl Controller {
         write(runtime + EVENT_TABLE_SIZE, 1);
         write_address(runtime + EVENT_DEQUEUE, controller.events.physical());
         write_address(runtime + EVENT_TABLE, controller._event_table.physical());
-        // Interrupts stay off; the timer polls for events.
-        write(operational + USB_COMMAND, RUN);
+        let has_interrupts = pci.enable_messages(crate::drivers::input::wake);
+        if has_interrupts {
+            write(runtime + INTERRUPT_PAUSE, 1_000);
+            write(
+                runtime + INTERRUPT_MANAGEMENT,
+                INTERRUPT_PENDING | INTERRUPT_ENABLE,
+            );
+            write(operational + USB_COMMAND, INTERRUPTS);
+        }
+        controller.has_interrupts = has_interrupts;
+        write(
+            operational + USB_COMMAND,
+            read(operational + USB_COMMAND) | RUN,
+        );
         if !wait_ms(100, || read(operational + USB_STATUS) & HALTED == 0) {
             controller.stop();
             return Err("does not start");
@@ -473,7 +496,7 @@ impl Controller {
             return Err("does not answer");
         }
         crate::println!(
-            "USB controller {:02x}:{:02x}.{}: {} USB 2 port(s), {} keyboard(s).",
+            "USB controller {:02x}:{:02x}.{}: {} USB 2 port(s), {} keyboard(s), {}.",
             pci.bus,
             pci.slot,
             pci.func,
@@ -482,7 +505,8 @@ impl Controller {
                 .devices
                 .iter()
                 .filter(|device| matches!(device.kind, Kind::Keyboard(_)))
-                .count()
+                .count(),
+            crate::drivers::interrupt_name(controller.has_interrupts)
         );
         Ok(controller)
     }
@@ -493,10 +517,14 @@ impl Controller {
         wait_ms(100, || read(self.operational + USB_STATUS) & HALTED != 0);
     }
 
-    pub fn poll(&mut self, scancodes: &mut Vec<u8>) {
+    /// Handles key presses and newly connected devices. Returns whether something is going
+    /// on that gives no interrupt, so that the next call should come soon.
+    pub fn poll(&mut self, scancodes: &mut Vec<u8>) -> bool {
         if self.failed {
-            return;
+            return false;
         }
+        // Before the events, so that the next one gives an interrupt.
+        write(self.operational + USB_STATUS, EVENT_INTERRUPT);
         while let Some(event) = self.next_event() {
             self.handle(&event);
         }
@@ -528,6 +556,13 @@ impl Controller {
             self.revive_pipe(slot);
         }
         scancodes.append(&mut self.scancodes);
+        !self.has_interrupts
+            || self.changed_ms.is_some()
+            || self.devices.iter().any(|device| match &device.kind {
+                Kind::Keyboard(keyboard) => keyboard.is_repeating(),
+                Kind::Hub { changed_ms, .. } => changed_ms.is_some(),
+                _ => false,
+            })
     }
 
     // Events and commands.
@@ -556,14 +591,15 @@ impl Controller {
 
     /// Waits for an event and handles all others that come before it.
     fn wait_event(&mut self, limit_ms: u64, wanted: impl Fn(&Trb) -> bool) -> Option<Trb> {
-        for _ in 0..limit_ms * 100 {
+        let end = crate::time::uptime_nanos() + limit_ms * 1_000_000;
+        while crate::time::uptime_nanos() < end {
             while let Some(event) = self.next_event() {
                 if wanted(&event) {
                     return Some(event);
                 }
                 self.handle(&event);
             }
-            tsc::delay_us(10);
+            pause();
         }
         None
     }
@@ -1156,14 +1192,24 @@ fn take_from_firmware(address: usize) {
     );
 }
 
+/// Lets others run meanwhile, except during the boot.
 fn wait_ms(limit: u64, mut done: impl FnMut() -> bool) -> bool {
-    for _ in 0..limit * 100 {
+    let end = crate::time::uptime_nanos() + limit * 1_000_000;
+    while crate::time::uptime_nanos() < end {
         if done() {
             return true;
         }
-        tsc::delay_us(10);
+        pause();
     }
     done()
+}
+
+fn pause() {
+    if sched::can_sleep() {
+        sched::pause(100_000);
+    } else {
+        tsc::delay_us(10);
+    }
 }
 
 fn read(address: usize) -> u32 {

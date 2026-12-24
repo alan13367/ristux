@@ -4,8 +4,8 @@ use alloc::{string::String, sync::Arc};
 
 use super::*;
 use crate::fs::{
-    At, ByteRange, File, LockKind, LockOwner, NewContent, NewTimes, NodeKind, OpenOptions, Record,
-    SetTimes, Stat, Terminal, VfsError, VolumeStats, counter::Counter, special::Special,
+    At, ByteRange, File, LockKind, LockOwner, NewContent, NewTimes, NodeKind, Notices, OpenOptions,
+    Record, SetTimes, Stat, Terminal, VfsError, VolumeStats, counter::Counter, special::Special,
 };
 use crate::security::Access;
 
@@ -24,6 +24,80 @@ pub(super) fn eventfd(value: u32, flags: i32) -> Result<u64, i64> {
     let settings = flags & !EFD_SEMAPHORE;
     let counter = Counter::new(value, flags & EFD_SEMAPHORE != 0);
     add_special(Special::Counter(Arc::new(counter)), settings)
+}
+
+/// Creates a file in memory that has no name, for this program and those that get it.
+pub(super) fn memfd_create(name_ptr: usize, flags: u32) -> Result<u64, i64> {
+    const MFD_CLOEXEC: u32 = 0x1;
+    const MFD_ALLOW_SEALING: u32 = 0x2;
+    /// Whether it may be run. Nothing can run it here in any case.
+    const MFD_NOEXEC_SEAL: u32 = 0x8;
+    const MFD_EXEC: u32 = 0x10;
+    const LONGEST_NAME: usize = 249;
+    if flags & !(MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC) != 0
+        || flags & MFD_NOEXEC_SEAL != 0 && flags & MFD_EXEC != 0
+    {
+        return Err(EINVAL);
+    }
+    let name = read_user_cstr_errno(name_ptr)?;
+    if name.len() > LONGEST_NAME {
+        return Err(EINVAL);
+    }
+    let is_program = flags & MFD_NOEXEC_SEAL == 0;
+    let can_seal = flags & (MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL) != 0;
+    let mode = if is_program { 0o777 } else { 0o666 };
+    let seals = if can_seal { 0 } else { fs::SEAL_SEALS };
+    let file = fs::create_nameless(&name, mode, seals, user()).map_err(errno)?;
+    process::add_file(file, flags & MFD_CLOEXEC != 0)
+        .map(|fd| fd as u64)
+        .map_err(errno)
+}
+
+pub(super) fn inotify_init(flags: i32) -> Result<u64, i64> {
+    add_special(Special::Notices(Arc::new(Notices::new())), flags)
+}
+
+fn notices(fd: usize) -> Result<Arc<Notices>, i64> {
+    match file(fd)?.special() {
+        Some(Special::Notices(notices)) => Ok(Arc::clone(notices)),
+        _ => Err(EINVAL),
+    }
+}
+
+pub(super) fn inotify_add_watch(fd: usize, path_ptr: usize, wanted: u32) -> Result<u64, i64> {
+    let notices = notices(fd)?;
+    let target = target(AT_FDCWD, path_ptr, 0)?;
+    notices
+        .watch(target.at(), wanted, user())
+        .map(|watch| watch as u64)
+        .map_err(errno)
+}
+
+pub(super) fn inotify_rm_watch(fd: usize, watch: i32) -> Result<u64, i64> {
+    done(notices(fd)?.end_watch(watch))
+}
+
+/// Closes all files with numbers in a range, or marks them for the next program.
+pub(super) fn close_range(first: u32, last: u32, flags: u32) -> Result<u64, i64> {
+    /// Programs never share their descriptors here, so there is nothing to separate.
+    const CLOSE_RANGE_UNSHARE: u32 = 2;
+    const CLOSE_RANGE_CLOEXEC: u32 = 4;
+    if flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 || first > last {
+        return Err(EINVAL);
+    }
+    let numbers = process::current_pid().map(process::file_numbers);
+    let wanted = first as usize..=last as usize;
+    for number in numbers.unwrap_or_default() {
+        if !wanted.contains(&number) {
+            continue;
+        }
+        // Another thread can have closed it meanwhile.
+        let _ = match flags & CLOSE_RANGE_CLOEXEC {
+            0 => process::close_file(number),
+            _ => process::set_close_on_exec(number, true),
+        };
+    }
+    Ok(0)
 }
 
 /// Adds a file with the flags `O_NONBLOCK` and `O_CLOEXEC`, which the flags of all
@@ -188,8 +262,9 @@ pub(super) fn read(fd: usize, buf: usize, len: usize) -> Result<u64, i64> {
             Ok(count) => {
                 uaccess::write_bytes(buf + total, &buffer[..count])?;
                 total += count;
-                // Pipes and terminals may have less than was asked for.
-                if count < wanted || total == len || !file.is_seekable() {
+                // Some files have less than was asked for. The next round does not wait for
+                // more.
+                if count < wanted || total == len {
                     return Ok(total as u64);
                 }
             }
@@ -300,12 +375,24 @@ pub(super) fn pwrite(fd: usize, buf: usize, len: usize, offset: i64) -> Result<u
     }
 }
 
-pub(super) fn writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> Result<u64, i64> {
+/// Writes several buffers, at a position or at that of the open file.
+pub(super) fn writev(
+    fd: usize,
+    iov_ptr: usize,
+    iovcnt: usize,
+    position: Option<i64>,
+) -> Result<u64, i64> {
     if iovcnt > IOV_MAX {
         return Err(EINVAL);
     }
     let file = file(fd)?;
     uaccess::check_read(iov_ptr, iovcnt * iovec_size())?;
+    if position.is_some_and(|position| position < 0) {
+        return Err(EINVAL);
+    }
+    if position.is_some() && (file.special().is_some() || !can_seek(&file)) {
+        return Err(ESPIPE);
+    }
     if file.is_socket() {
         // All buffers together are one message.
         return sockets::write(&file, &read_iovecs(iov_ptr, iovcnt)?);
@@ -316,7 +403,11 @@ pub(super) fn writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> Result<u64, i6
         if len == 0 {
             continue;
         }
-        match write(fd, base, len) {
+        let result = match position {
+            Some(position) => pwrite(fd, base, len, position.saturating_add(total as i64)),
+            None => write(fd, base, len),
+        };
+        match result {
             Ok(written) => {
                 total += written;
                 if written < len as u64 {
@@ -330,12 +421,23 @@ pub(super) fn writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> Result<u64, i6
     Ok(total)
 }
 
-pub(super) fn readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> Result<u64, i64> {
+pub(super) fn readv(
+    fd: usize,
+    iov_ptr: usize,
+    iovcnt: usize,
+    position: Option<i64>,
+) -> Result<u64, i64> {
     if iovcnt > IOV_MAX {
         return Err(EINVAL);
     }
     let file = file(fd)?;
     uaccess::check_read(iov_ptr, iovcnt * iovec_size())?;
+    if position.is_some_and(|position| position < 0) {
+        return Err(EINVAL);
+    }
+    if position.is_some() && (file.special().is_some() || !can_seek(&file)) {
+        return Err(ESPIPE);
+    }
     if file.is_socket() {
         return sockets::read_parts(&file, &read_iovecs(iov_ptr, iovcnt)?);
     }
@@ -345,11 +447,15 @@ pub(super) fn readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> Result<u64, i64
         if len == 0 {
             continue;
         }
-        if total > 0 && !file.poll().is_ok_and(|ready| ready.read) {
+        if position.is_none() && total > 0 && !file.poll().is_ok_and(|ready| ready.read) {
             // Waiting now would lose what the first buffers got.
             break;
         }
-        match read(fd, base, len) {
+        let result = match position {
+            Some(position) => pread(fd, base, len, position.saturating_add(total as i64)),
+            None => read(fd, base, len),
+        };
+        match result {
             Ok(count) => {
                 total += count;
                 if count < len as u64 {
@@ -361,6 +467,11 @@ pub(super) fn readv(fd: usize, iov_ptr: usize, iovcnt: usize) -> Result<u64, i64
         }
     }
     Ok(total)
+}
+
+/// Whether it has positions at all.
+fn can_seek(file: &File) -> bool {
+    file.seek(0, 1).is_ok()
 }
 
 fn iovec_size() -> usize {
@@ -710,6 +821,13 @@ pub(super) fn fcntl(fd: usize, cmd: i32, arg: u64) -> Result<u64, i64> {
     const F_OFD_SETLK: i32 = 37;
     const F_OFD_SETLKW: i32 = 38;
     const F_DUPFD_CLOEXEC: i32 = 1030;
+    const F_ADD_SEALS: i32 = 1033;
+    const F_GET_SEALS: i32 = 1034;
+    const ALL_SEALS: u32 = fs::SEAL_SEALS
+        | fs::SEAL_SHRINKING
+        | fs::SEAL_GROWING
+        | fs::SEAL_WRITES
+        | fs::SEAL_LATER_WRITES;
 
     let file = file(fd)?;
     match cmd {
@@ -727,6 +845,9 @@ pub(super) fn fcntl(fd: usize, cmd: i32, arg: u64) -> Result<u64, i64> {
                 .map(|fd| fd as u64)
                 .map_err(errno)
         }
+        F_ADD_SEALS if arg & !u64::from(ALL_SEALS) != 0 => Err(EINVAL),
+        F_ADD_SEALS => done(file.add_seals(arg as u32)),
+        F_GET_SEALS => file.seals().map(u64::from).map_err(errno),
         F_GETFD => process::close_on_exec(fd).map(u64::from).map_err(errno),
         F_SETFD => done(process::set_close_on_exec(fd, normalize_fd_flags(arg) != 0)),
         F_GETFL => Ok(u64::from(file.status_flags())),
@@ -1045,7 +1166,8 @@ pub(super) fn access(dirfd: i32, path_ptr: usize, mode: i32, flags: i32) -> Resu
         .filter(|(bit, _)| mode & bit != 0)
         .map(|(_, access)| access)
         .collect();
-    done(fs::check_access(target.at(), &wanted, user))
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    done(fs::check_access(target.at(), &wanted, follow, user))
 }
 
 pub(super) fn chmod(dirfd: i32, path_ptr: usize, mode: u32) -> Result<u64, i64> {

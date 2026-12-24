@@ -5,8 +5,7 @@ const KERNEL_DATA_SELECTOR: u16 = 0x10;
 const TSS_SELECTOR: u16 = 0x18;
 const USER_DATA_SELECTOR: u16 = 0x28 | 3;
 const USER_CODE_SELECTOR: u16 = 0x30 | 3;
-const DOUBLE_FAULT_IST_INDEX: usize = 0;
-const DOUBLE_FAULT_STACK_SIZE: usize = 4096 * 5;
+const STACK_SIZE: usize = 4096 * 5;
 const MAX_CPUS: usize = 8;
 
 #[repr(C, packed)]
@@ -41,11 +40,20 @@ impl TaskStateSegment {
 }
 
 #[repr(C, align(16))]
-struct Stack([u8; DOUBLE_FAULT_STACK_SIZE]);
+struct Stack([u8; STACK_SIZE]);
 
-/// Used when the kernel stack itself cannot be.
-static mut DOUBLE_FAULT_STACKS: [Stack; MAX_CPUS] =
-    [const { Stack([0; DOUBLE_FAULT_STACK_SIZE]) }; MAX_CPUS];
+/// Interrupts that come when the kernel stack itself cannot be used, or is not in use yet.
+/// Each has a stack of its own, because one can interrupt the other.
+#[derive(Clone, Copy)]
+pub enum OwnStack {
+    DoubleFault = 1,
+    Unmaskable = 2,
+    MachineCheck = 3,
+}
+
+const OWN_STACKS: usize = 3;
+static mut STACKS: [[Stack; OWN_STACKS]; MAX_CPUS] =
+    [const { [const { Stack([0; STACK_SIZE]) }; OWN_STACKS] }; MAX_CPUS];
 static mut CPU_TSS: [TaskStateSegment; MAX_CPUS] = [const { TaskStateSegment::new() }; MAX_CPUS];
 static mut CPU_GDT: [[u64; 7]; MAX_CPUS] = [[0; 7]; MAX_CPUS];
 
@@ -64,8 +72,10 @@ pub fn init_ap(cpu_id: usize) {
 fn init_cpu(cpu_id: usize) {
     unsafe {
         let tss = ptr::addr_of_mut!(CPU_TSS[cpu_id]);
-        (*tss).interrupt_stack_table[DOUBLE_FAULT_IST_INDEX] =
-            ptr::addr_of!(DOUBLE_FAULT_STACKS[cpu_id].0) as u64 + DOUBLE_FAULT_STACK_SIZE as u64;
+        for index in 0..OWN_STACKS {
+            (*tss).interrupt_stack_table[index] =
+                ptr::addr_of!(STACKS[cpu_id][index].0) as u64 + STACK_SIZE as u64;
+        }
 
         let gdt = ptr::addr_of_mut!(CPU_GDT[cpu_id]);
         (*gdt)[0] = 0;
@@ -108,10 +118,6 @@ fn init_cpu(cpu_id: usize) {
         asm!("ltr ax", in("ax") TSS_SELECTOR, options(nostack, preserves_flags));
     }
     super::fpu::init_cpu(cpu_id == 0);
-}
-
-pub const fn double_fault_ist() -> u16 {
-    (DOUBLE_FAULT_IST_INDEX + 1) as u16
 }
 
 pub const fn kernel_code_selector() -> u16 {

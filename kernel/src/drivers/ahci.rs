@@ -1,4 +1,4 @@
-//! SATA disks on an AHCI controller. Commands are polled, one at a time.
+//! SATA disks on an AHCI controller. It does one command at a time.
 
 use alloc::{boxed::Box, string::String};
 use core::ptr;
@@ -6,8 +6,11 @@ use core::ptr;
 use super::{pci, virtio_blk::BlockError};
 use crate::{
     memory::paging::{self, DeviceMemory, virt_to_phys},
-    sched,
-    sync::mutex::{Mutex, Rank},
+    sched::{self, Event},
+    sync::{
+        mutex::{Mutex, Rank},
+        spinlock::SpinLock,
+    },
 };
 
 const CLASS_AHCI: u32 = 0x01_06_01;
@@ -17,6 +20,7 @@ const SECTOR: usize = 512;
 pub const MAX_SECTORS: usize = 128;
 
 const GLOBAL_CONTROL: usize = 0x04;
+const GLOBAL_INTERRUPT_STATUS: usize = 0x08;
 const PORTS_IMPLEMENTED: usize = 0x0c;
 const CAPABILITIES_2: usize = 0x24;
 const HANDOFF: usize = 0x28;
@@ -41,6 +45,8 @@ const START: u32 = 1 << 0;
 const FIS_RECEIVE: u32 = 1 << 4;
 const FIS_RUNNING: u32 = 1 << 14;
 const LIST_RUNNING: u32 = 1 << 15;
+/// The disk has answered a command, in one of two ways.
+const ANSWERS: u32 = 0b11;
 /// Task file error, host bus errors and interface errors.
 const ANY_ERROR: u32 = 0x7800_0000;
 const BUSY_OR_REQUEST: u32 = 0x88;
@@ -73,11 +79,48 @@ struct CommandTable {
     region: [u32; 4],
 }
 
+/// What the interrupts of the port have said since the last command started. The lock also
+/// keeps the interrupt of one command away from the next one.
+struct Signals {
+    /// Virtual addresses of the registers, or 0 without interrupts.
+    global: usize,
+    port: usize,
+    status: u32,
+}
+
+static SIGNALS: SpinLock<Signals> = SpinLock::new(Signals {
+    global: 0,
+    port: 0,
+    status: 0,
+});
+
+impl Signals {
+    /// Takes over what the port reports.
+    fn collect(&mut self, port: usize) {
+        let status = read(port + INTERRUPT_STATUS);
+        write(port + INTERRUPT_STATUS, status);
+        self.status |= status;
+    }
+}
+
+fn interrupt() {
+    let mut signals = SIGNALS.lock();
+    if signals.global != 0 {
+        let port = signals.port;
+        signals.collect(port);
+        let ports = read(signals.global + GLOBAL_INTERRUPT_STATUS);
+        write(signals.global + GLOBAL_INTERRUPT_STATUS, ports);
+    }
+    drop(signals);
+    sched::notify(Event::Disk);
+}
+
 pub struct Disk {
     /// Virtual address of the port registers.
     port: usize,
     memory: Box<PortMemory>,
     sectors: u64,
+    has_interrupts: bool,
     identity: [u8; SECTOR],
 }
 
@@ -142,7 +185,6 @@ fn probe(device: &pci::PciDevice) -> Option<Disk> {
     pci::enable_bus_master(device);
     let base = paging::map_device(physical, REGISTERS_SIZE, DeviceMemory::Uncached).ok()?;
     take_from_firmware(base);
-    // Interrupts stay off because commands are polled.
     let control = read(base + GLOBAL_CONTROL);
     write(
         base + GLOBAL_CONTROL,
@@ -150,9 +192,25 @@ fn probe(device: &pci::PciDevice) -> Option<Disk> {
     );
 
     let ports = read(base + PORTS_IMPLEMENTED);
-    (0..32)
+    let mut disk = (0..32)
         .filter(|port| ports & (1 << port) != 0)
-        .find_map(|port| Disk::open(base + 0x100 + port * 0x80, port))
+        .find_map(|port| Disk::open(base + 0x100 + port * 0x80, port))?;
+    if device.enable_messages(interrupt) {
+        *SIGNALS.lock() = Signals {
+            global: base,
+            port: disk.port,
+            status: 0,
+        };
+        write(base + GLOBAL_INTERRUPT_STATUS, u32::MAX);
+        write(disk.port + PORT_INTERRUPT_ENABLE, ANSWERS | ANY_ERROR);
+        write(
+            base + GLOBAL_CONTROL,
+            control | AHCI_ENABLE | INTERRUPT_ENABLE,
+        );
+        disk.has_interrupts = true;
+    }
+    crate::println!("SATA: {}.", super::interrupt_name(disk.has_interrupts));
+    Some(disk)
 }
 
 /// Asks firmware that still drives the controller to let go of it.
@@ -177,6 +235,7 @@ impl Disk {
             port,
             memory: unsafe { Box::<PortMemory>::new_zeroed().assume_init() },
             sectors: 0,
+            has_interrupts: false,
             identity: [0; SECTOR],
         };
         if !disk.stop() {
@@ -279,12 +338,21 @@ impl Disk {
             self.restart();
             return Err(BlockError::IoError);
         }
-        write(self.port + INTERRUPT_STATUS, u32::MAX);
+        {
+            let mut signals = SIGNALS.lock();
+            write(self.port + INTERRUPT_STATUS, u32::MAX);
+            signals.status = 0;
+        }
         // The controller reads the memory written above after this.
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         write(self.port + COMMAND_ISSUE, 1);
-        let failed = || read(self.port + INTERRUPT_STATUS) & ANY_ERROR != 0;
-        let finished = sched::poll_until(COMMAND_TIMEOUT_MS, || {
+        let status = || {
+            let mut signals = SIGNALS.lock();
+            signals.collect(self.port);
+            signals.status
+        };
+        let failed = || status() & ANY_ERROR != 0;
+        let finished = sched::wait_for_disk(COMMAND_TIMEOUT_MS, self.has_interrupts, || {
             read(self.port + COMMAND_ISSUE) & 1 == 0 || failed()
         });
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -294,7 +362,7 @@ impl Disk {
                 command,
                 sector,
                 read(self.port + TASK_FILE),
-                read(self.port + INTERRUPT_STATUS)
+                status()
             );
             self.restart();
             return Err(BlockError::IoError);

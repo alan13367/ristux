@@ -42,10 +42,10 @@ Ristux has not been tried on physical hardware.
 | Area | Problem |
 | --- | --- |
 | Power cuts | Everything that `fsync` confirmed survives. Without a journal, a cut in the middle of other work can leave lost blocks, which only `e2fsck` on another system repairs. |
-| User memory | When memory runs out, the program that asks next is stopped, whoever used it. At most 4 GiB of files stay in memory. |
-| Network | No IPv6. Cards are polled every 10 ms, which limits the speed and delays answers. With several cards, the one that has a cable at the start is used. Split packets are ignored, and TCP has no selective acknowledgments or keep-alive. |
-| CPU use | At most eight CPUs. The first one looks after the network and USB devices every 10 ms, also when nothing happens. The process table and the file system have one lock each. |
-| UNIX interfaces | No `inotify`, `mremap`, or real-time signals. |
+| User memory | When memory runs out, the program that has the most is stopped. There is no swap. At most 4 GiB of files stay in memory. |
+| Network | No IPv6. With several cards, the one that has a cable at the start is used. Split packets are ignored, and TCP has no selective acknowledgments or keep-alive. |
+| CPU use | At most eight CPUs. All devices interrupt the first one. The process table and the file system have one lock each. |
+| UNIX interfaces | No real-time signals, and no `ptrace` for debuggers. |
 | Vector instructions | Programs can use AVX and AVX2, but not AVX-512. |
 | Security | Addresses are not randomized. Group passwords (`/etc/gshadow`), ACLs, and capabilities do not exist: a process is root or it is not. |
 | Kernel image | The 512 MiB kernel heap is part of the image and must fit in one free range of low memory. |
@@ -62,10 +62,10 @@ and platform code:
 | Text console on the firmware framebuffer | Done |
 | All RAM usable | Done, up to 64 GiB |
 | Local APIC timer and TSC clock | Done |
-| Full PCIe scan with MSI/MSI-X interrupts | All buses are scanned; no MSI |
-| SATA storage through AHCI (other models use NVMe or eMMC) | Done, polled |
-| USB keyboard through xHCI | Done, also behind hubs; polled |
-| Realtek RTL8111/8168 wired network (other models use Intel i226) | Done for the RTL8168H, polled; tried on the target PC through a virtual machine |
+| Full PCIe scan with MSI/MSI-X interrupts | Done; a device that has neither is polled |
+| SATA storage through AHCI (other models use NVMe or eMMC) | Done |
+| USB keyboard through xHCI | Done, also behind hubs |
+| Realtek RTL8111/8168 wired network (other models use Intel i226) | Done for the RTL8168H; tried on the target PC through a virtual machine, but not yet with interrupts |
 | ACPI power-off | Done in virtual machines; the firmware's `_PTS` method is not run |
 
 Out of scope for now: Wi-Fi, Bluetooth, GPU acceleration, audio, and suspend.
@@ -116,8 +116,8 @@ from the finer locks of the scheduler, which wait for measurements.
    UNIX sockets that can pass open files, and sessions that own a terminal, with the
    rules for the background and for hanging up, `sendfile`, `fallocate`, `chroot`, and
    `vfork`. `ipc_check`, `proc_check`, `tty_check`, `fs_check`, and `perm_check` test
-   them. Signal handlers get all information, as on Linux. `inotify` comes later, when a
-   program needs it.
+   them. Signal handlers get all information, as on Linux. `inotify`, `signalfd`,
+   `memfd_create`, `mremap`, `preadv`, `close_range`, and setting the clock came later.
    *Check:* each has a test that also covers its error cases.
 5. **Memory.** Load programs page by page from one shared cache of file pages,
    lift the 128 MiB heap limit, and give userland and `std` an allocator that
@@ -146,7 +146,8 @@ background, notices the cable, and renews the address. The drivers no longer inv
 answers. Tools find computers by name, with the server that DHCP says. At every start
 the kernel tests this with two simulated computers and a bad wire between them, and
 `net_check` tests what programs see. Programs that use `std` find names with the same
-code. Next: interrupts instead of polling, then IPv6.
+code. A thread of the kernel does the work when the card interrupts, or when something is
+due. Next: IPv6.
 
 #### Memory
 
@@ -201,8 +202,9 @@ an error instead of a crash. SMEP, SMAP, and UMIP make the CPU stop any other ac
 5. **Real-time classes** `SCHED_FIFO` and `SCHED_RR`. Done, for root and up to
    `RLIMIT_RTPRIO`. They leave 5% of the time to others.
 6. **A preemptible kernel**, and no timer interrupts on idle CPUs. Done. Each CPU sets
-   its timer for the next thing that it has to do. Only the first one still wakes up
-   every 10 ms for the network and USB, until these devices raise interrupts.
+   its timer for the next thing that it has to do. Devices
+   interrupt, and threads of the kernel serve the network and USB. Whoever waits for a
+   disk sleeps. Only devices without MSI or MSI-X are asked every 10 ms.
 
 *Check:* four busy programs on four CPUs finish in about the time of one; threads
 with equal weight on one CPU get equal time within 5%; `nice` gives the ratios of
@@ -226,7 +228,9 @@ and reports all cores and RAM. This needs the owner's permission.
    100 Mbit/s. Gigabit is untested, because the cable used did not carry it.
 2. NVMe, for other PCs. GPT partitions are done.
 3. ACPI power-off. Done in virtual machines; untested on a physical PC.
-4. MSI/MSI-X interrupts.
+4. MSI/MSI-X interrupts. Done for disks, network cards, and USB; untested on a physical
+   PC. Errors that the hardware reports (machine checks and NMIs) are shown, and an error
+   in the memory of a program ends only that program.
 5. An installer for GPT, an EFI system partition, and SATA disks. Done in virtual
    machines. Choosing between several disks, NVMe, and installing next to another
    system are missing.

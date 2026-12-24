@@ -32,12 +32,17 @@ pub enum Event {
     /// The child of a `vfork` no longer uses the memory of its parent.
     Memory(Pid),
     /// An address of a program, in the page tables at `root`.
-    Futex {
-        root: usize,
-        addr: usize,
-    },
+    Futex { root: usize, addr: usize },
     /// The next alarm of a program is a different one.
     Alarm,
+    /// Somebody has set the wall clock.
+    Clock,
+    /// A disk has answered.
+    Disk,
+    /// Something for the network thread: from the card, or a time that is due earlier.
+    Network,
+    /// The same for the thread that serves keyboards.
+    Input,
     /// A mutex, by its address, was given back.
     Mutex(usize),
     #[allow(dead_code)]
@@ -57,6 +62,10 @@ impl Event {
             Self::Test(index) => (8, index),
             Self::Mutex(addr) => (9, addr),
             Self::Alarm => (10, 0),
+            Self::Clock => (13, 0),
+            Self::Disk => (14, 0),
+            Self::Network => (14, 1),
+            Self::Input => (14, 2),
             Self::Special(id) => (11, id),
             Self::Memory(pid) => (12, pid as usize),
         };
@@ -245,11 +254,12 @@ pub fn wait_for<T>(
 /// Like `wait_for`, but signals do not end it.
 pub fn wait_without_signals<T>(
     events: &[Event],
+    deadline: Option<u64>,
     check: impl FnMut() -> Option<T>,
 ) -> Result<T, WaitError> {
     let thread = current_thread();
     let registration = Registration::new(events, &thread)?;
-    wait(&registration, None, false, check)
+    wait(&registration, deadline, false, check)
 }
 
 /// Sleeps until `notify_some` chooses this thread. `check` runs once before that, and
@@ -279,6 +289,17 @@ pub fn sleep_until(deadline: u64) -> Result<(), WaitError> {
         Err(err) => Err(err),
         Ok(()) => Ok(()),
     }
+}
+
+/// Sleeps for a time in nanoseconds, also when a signal arrives.
+pub fn pause(nanos: u64) {
+    let thread = current_thread();
+    let deadline = crate::time::uptime_nanos().saturating_add(nanos);
+    let registration = Registration {
+        thread: &thread,
+        events: &[],
+    };
+    let _ = wait(&registration, Some(deadline), false, || None::<()>);
 }
 
 /// `check` may itself wait for something else.

@@ -46,6 +46,10 @@ pub struct Keyboard {
 }
 
 impl Keyboard {
+    pub fn is_repeating(&self) -> bool {
+        self.repeat.is_some()
+    }
+
     /// Handles a report in the boot protocol: modifiers, a reserved byte, and up
     /// to six pressed keys.
     pub fn report(&mut self, report: &[u8; 8], now_ms: u64, output: &mut Vec<u8>) {

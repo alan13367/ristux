@@ -1,5 +1,4 @@
-//! Realtek RTL8168H gigabit network cards. Frames are polled, without
-//! interrupts.
+//! Realtek RTL8168H gigabit network cards.
 //!
 //! Realtek does not publish a manual. The start-up values that have no name
 //! here are the ones that the Linux driver uses for this chip.
@@ -53,6 +52,9 @@ const TX_EARLY_SIZE: usize = 0xec;
 const MISC: usize = 0xf0;
 const MISC_1: usize = 0xf2;
 
+/// A frame has arrived, whole or not, or there was no room for it, or the link has changed.
+const EVENTS: u16 = 0x33;
+
 const RESET: u8 = 1 << 4;
 const RX_ENABLE: u8 = 1 << 3;
 const TX_ENABLE: u8 = 1 << 2;
@@ -95,7 +97,7 @@ const FIRST_AND_LAST: u32 = 0b11 << 28;
 const RX_ERROR: u32 = 1 << 21;
 const LENGTH_MASK: u32 = 0x3fff;
 
-/// Polled 100 times a second, so the ring must hold what arrives meanwhile.
+/// Without interrupts, the ring must hold what arrives in 10 ms.
 const RX_BUFFERS: usize = 256;
 const TX_BUFFERS: usize = 64;
 const BUFFER_SIZE: usize = 2048;
@@ -132,6 +134,8 @@ pub struct Nic {
     registers: usize,
     memory: Box<Memory>,
     mac: MacAddr,
+    device: pci::PciDevice,
+    has_interrupts: bool,
     next_rx: usize,
     next_tx: usize,
 }
@@ -149,11 +153,13 @@ pub fn probe() -> Option<Nic> {
     }
     wait_ms(LINK_TIMEOUT_MS, || nics.iter().any(Nic::has_link));
     let index = nics.iter().position(Nic::has_link).unwrap_or(0);
-    let nic = nics.swap_remove(index);
+    let mut nic = nics.swap_remove(index);
+    nic.has_interrupts = nic.device.enable_messages(crate::net::card_interrupt);
     crate::println!(
-        "Realtek RTL8168H network card {}: {}.",
+        "Realtek RTL8168H network card {}: {}, {}.",
         nic.mac,
-        nic.link_name()
+        nic.link_name(),
+        super::interrupt_name(nic.has_interrupts)
     );
     Some(nic)
 }
@@ -183,6 +189,8 @@ impl Nic {
             // SAFETY: all fields are integers, for which zero is valid.
             memory: unsafe { Box::<Memory>::new_zeroed().assume_init() },
             mac: MacAddr(mac),
+            device: *device,
+            has_interrupts: false,
             next_rx: 0,
             next_tx: 0,
         };
@@ -267,6 +275,27 @@ impl Nic {
             }
         }
         None
+    }
+
+    pub fn has_interrupts(&self) -> bool {
+        self.has_interrupts
+    }
+
+    /// Asks for an interrupt when the next frame arrives, or for none. Returns whether one
+    /// is there already.
+    pub fn listen(&mut self, is_wanted: bool) -> bool {
+        if is_wanted && self.has_interrupts {
+            // Whatever happens after this counts as new, and interrupts as soon as it is
+            // allowed to.
+            self.write16(INTERRUPT_STATUS, 0xffff);
+            self.write16(INTERRUPT_MASK, EVENTS);
+        } else {
+            self.write16(INTERRUPT_MASK, 0);
+        }
+        // SAFETY: a valid descriptor that the card may change at any time.
+        let status =
+            unsafe { ptr::read_volatile(&self.memory.rx.descriptors[self.next_rx].status) };
+        status & OWNED_BY_CARD == 0
     }
 
     fn tx_status(&self, index: usize) -> u32 {

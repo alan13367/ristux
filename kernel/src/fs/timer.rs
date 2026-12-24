@@ -33,6 +33,8 @@ struct State {
     interval: u64,
     /// Whether the readers know that `next` has passed.
     is_announced: bool,
+    /// Whether it runs out at a time of the wall clock, and not after a while.
+    is_at_wall_time: bool,
 }
 
 impl State {
@@ -67,12 +69,13 @@ impl Timer {
 
     /// Starts it, or turns it off if `next` is 0. Returns the time left and the
     /// interval from before.
-    pub fn set(&self, next: u64, interval: u64) -> (u64, u64) {
+    pub fn set(&self, next: u64, interval: u64, is_at_wall_time: bool) -> (u64, u64) {
         let old = self.get();
         *self.state.lock() = State {
             next,
             interval,
             is_announced: false,
+            is_at_wall_time,
         };
         sched::notify(Event::Special(self.id));
         sched::notify(Event::Alarm);
@@ -140,4 +143,20 @@ pub fn announce(now: u64) -> Option<u64> {
         }
     }
     next
+}
+
+/// Moves the timers that run out at a time of the wall clock, which has been set. They are
+/// this much earlier now, in nanoseconds.
+pub fn move_wall_timers(earlier: i64) {
+    for timer in TIMERS.lock().iter().filter_map(Weak::upgrade) {
+        let mut state = timer.state.lock();
+        if state.is_at_wall_time && state.next != 0 {
+            state.next = state
+                .next
+                .saturating_add_signed(earlier.saturating_neg())
+                .max(1);
+            state.is_announced = false;
+        }
+    }
+    sched::notify(Event::Alarm);
 }

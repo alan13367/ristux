@@ -1,6 +1,10 @@
 use alloc::vec::Vec;
 
-use crate::sync::spinlock::SpinLock;
+use crate::{
+    arch::x86_64::{apic, interrupts},
+    memory::paging::{self, DeviceMemory},
+    sync::spinlock::SpinLock,
+};
 
 const CONFIG_ADDRESS: u16 = 0xcf8;
 const CONFIG_DATA: u16 = 0xcfc;
@@ -9,6 +13,10 @@ const COMMAND: u8 = 0x04;
 const COMMAND_IO: u16 = 1 << 0;
 const COMMAND_MEMORY: u16 = 1 << 1;
 const COMMAND_BUS_MASTER: u16 = 1 << 2;
+const COMMAND_NO_WIRE: u16 = 1 << 10;
+const STATUS: u8 = 0x06;
+const STATUS_CAPABILITIES: u16 = 1 << 4;
+const CAPABILITIES: u8 = 0x34;
 const BAR0: u8 = 0x10;
 const HEADER_TYPE: u8 = 0x0e;
 const MULTIFUNCTION: u16 = 1 << 7;
@@ -44,6 +52,118 @@ impl PciDevice {
         }
         (address != 0).then_some(address as usize)
     }
+
+    fn read(&self, offset: u8) -> u16 {
+        read_config(self.bus, self.slot, self.func, offset)
+    }
+
+    fn write(&self, offset: u8, value: u16) {
+        write_config(self.bus, self.slot, self.func, offset, value);
+    }
+
+    fn write32(&self, offset: u8, value: u32) {
+        self.write(offset, value as u16);
+        self.write(offset + 2, (value >> 16) as u16);
+    }
+
+    /// Where the description of something optional is.
+    fn capability(&self, wanted: u8) -> Option<u8> {
+        if self.read(STATUS) & STATUS_CAPABILITIES == 0 {
+            return None;
+        }
+        let mut offset = self.read(CAPABILITIES) as u8 & !0b11;
+        // A broken list could be a circle.
+        for _ in 0..48 {
+            if offset == 0 {
+                return None;
+            }
+            let [kind, next] = self.read(offset).to_le_bytes();
+            if kind == wanted {
+                return Some(offset);
+            }
+            offset = next & !0b11;
+        }
+        None
+    }
+
+    /// Lets the device interrupt the first CPU with messages, which then runs `handler`.
+    /// If it can send several ones, it sends the first. Returns false if it cannot do
+    /// this, or the computer cannot.
+    pub fn enable_messages(&self, handler: fn()) -> bool {
+        let Some(vector) = interrupts::register(handler) else {
+            return false;
+        };
+        let is_enabled = self.enable_message(vector) || self.enable_message_table(vector);
+        if is_enabled {
+            self.write(COMMAND, self.read(COMMAND) | COMMAND_NO_WIRE);
+        } else {
+            interrupts::unregister(vector);
+        }
+        is_enabled
+    }
+
+    /// MSI: the message is in the configuration of the device.
+    fn enable_message(&self, vector: u8) -> bool {
+        const ID: u8 = 0x05;
+        const ENABLE: u16 = 1 << 0;
+        const COUNT: u16 = 0b111 << 4;
+        const HAS_LONG_ADDRESS: u16 = 1 << 7;
+        const HAS_MASK: u16 = 1 << 8;
+        let Some(at) = self.capability(ID) else {
+            return false;
+        };
+        let control = self.read(at + 2) & !(ENABLE | COUNT);
+        self.write(at + 2, control);
+        self.write32(at + 4, message_address());
+        let mut next = at + 8;
+        if control & HAS_LONG_ADDRESS != 0 {
+            self.write32(next, 0);
+            next += 4;
+        }
+        self.write(next, vector.into());
+        if control & HAS_MASK != 0 {
+            self.write32(next + 4, 0);
+        }
+        self.write(at + 2, control | ENABLE);
+        true
+    }
+
+    /// MSI-X: the messages are in a table in the memory of the device.
+    fn enable_message_table(&self, vector: u8) -> bool {
+        const ID: u8 = 0x11;
+        const ENABLE: u16 = 1 << 15;
+        const MASK_ALL: u16 = 1 << 14;
+        let Some(at) = self.capability(ID) else {
+            return false;
+        };
+        let place = read_config32(self.bus, self.slot, self.func, at + 4);
+        let (bar, offset) = (place as u8 & 0b111, (place & !0b111) as usize);
+        let Some(physical) = self.memory_bar(bar).map(|start| start + offset) else {
+            return false;
+        };
+        let Ok(entry) = paging::map_device(physical, 16, DeviceMemory::Uncached) else {
+            return false;
+        };
+        self.write(COMMAND, self.read(COMMAND) | COMMAND_MEMORY);
+        let control = self.read(at + 2);
+        self.write(at + 2, control | ENABLE | MASK_ALL);
+        // Address, its upper half, data, and whether it is masked. The others are masked
+        // since the last reset.
+        for (index, word) in [message_address(), 0, vector.into(), 0]
+            .into_iter()
+            .enumerate()
+        {
+            // SAFETY: the table has at least one entry, which is mapped.
+            unsafe { ((entry + 4 * index) as *mut u32).write_volatile(word) };
+        }
+        self.write(at + 2, (control | ENABLE) & !MASK_ALL);
+        true
+    }
+}
+
+/// Writing there interrupts the CPU that runs this.
+fn message_address() -> u32 {
+    0xfee0_0000 | apic::id() << 12
 }
 
 /// All devices, including those behind bridges.

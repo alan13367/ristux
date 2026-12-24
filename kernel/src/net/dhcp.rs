@@ -104,6 +104,12 @@ impl Client {
         }
     }
 
+    /// When `step` has something to do.
+    pub fn deadline(&self) -> Option<u64> {
+        // Without a link, the card says when there is one.
+        (self.state != State::Idle).then_some(self.next_at)
+    }
+
     /// Does what is due. `is_taken` tells whether somebody has the address of the last
     /// probe.
     pub fn step(

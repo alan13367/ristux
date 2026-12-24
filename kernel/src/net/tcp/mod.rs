@@ -113,6 +113,8 @@ pub struct TcpStack {
     queue: VecDeque<usize>,
     /// Answers to segments that belong to no connection.
     refusals: Vec<(Route, Segment)>,
+    /// When something is due in a connection, or earlier.
+    next_at: Option<u64>,
 }
 
 impl TcpStack {
@@ -122,6 +124,7 @@ impl TcpStack {
             routes: BTreeMap::new(),
             queue: VecDeque::new(),
             refusals: Vec::new(),
+            next_at: None,
         }
     }
 
@@ -630,15 +633,25 @@ impl TcpStack {
 
     /// Looks for connections whose time has come. To be called regularly.
     pub fn check_time(&mut self, now: u64) {
+        self.next_at = None;
         for id in 0..self.sockets.len() {
-            let is_due = self.sockets[id]
+            let deadline = self.sockets[id]
                 .as_ref()
-                .and_then(|socket| socket.connection()?.deadline())
-                .is_some_and(|deadline| now >= deadline);
-            if is_due {
-                self.enqueue(id);
+                .and_then(|socket| socket.connection()?.deadline());
+            match deadline {
+                Some(deadline) if now >= deadline => self.enqueue(id),
+                deadline => self.note_deadline(deadline),
             }
         }
+    }
+
+    /// When `check_time` may have something to do.
+    pub fn deadline(&self) -> Option<u64> {
+        self.next_at
+    }
+
+    fn note_deadline(&mut self, deadline: Option<u64>) {
+        self.next_at = self.next_at.into_iter().chain(deadline).min();
     }
 
     /// Sends what may be sent now.
@@ -657,14 +670,17 @@ impl TcpStack {
             };
             let before = connection.progress();
             connection.transmit(now, |segment| send(route, segment));
+            let deadline = connection.deadline();
             if connection.progress() != before {
                 sched::notify(event);
             }
-            if connection.state() != connection::State::Closed {
-                continue;
-            }
+            let is_closed = connection.state() == connection::State::Closed;
             // Nobody has seen a connection that ended before `accept`.
             let is_over = connection.is_over() || listener.is_some();
+            self.note_deadline(deadline);
+            if !is_closed {
+                continue;
+            }
             if self.routes.get(&route) == Some(&id) {
                 self.routes.remove(&route);
             }

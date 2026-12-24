@@ -1,9 +1,14 @@
 //! System calls for signals, and running the handlers of programs.
 
+use alloc::sync::Arc;
+
 use super::*;
 use crate::{
     arch::x86_64::fpu::FpuState,
-    process::{Action, Cause, ChildChange, Delivery, ExitReason, Pid, SignalStack, WaitStatus},
+    fs::special::Special,
+    process::{
+        Action, Cause, ChildChange, Delivery, ExitReason, Pid, SignalFile, SignalStack, WaitStatus,
+    },
     sched::{self, WaitError},
     signal::Signal,
 };
@@ -166,6 +171,53 @@ pub(super) fn siginfo(signal: Signal, cause: Cause) -> [u8; SIGINFO_SIZE] {
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
     bytes
+}
+
+/// `signalfd_siginfo`: the same for a file that reports signals.
+pub fn signal_record(signal: Signal, cause: Cause) -> [u8; 128] {
+    let info = siginfo(signal, cause);
+    let mut record = [0; 128];
+    let mut copy = |from: usize, to: usize, len: usize| {
+        record[to..to + len].copy_from_slice(&info[from..from + len]);
+    };
+    // Number and code
+    copy(0, 0, 4);
+    copy(8, 8, 4);
+    match cause {
+        Cause::Kernel => {}
+        Cause::Process { .. } | Cause::Thread { .. } => copy(16, 12, 8),
+        Cause::Child(_) => {
+            copy(16, 12, 8);
+            copy(24, 40, 4);
+        }
+        Cause::Timer { .. } => {
+            copy(16, 24, 4);
+            copy(20, 32, 4);
+            // The value, as a number and as an address
+            copy(24, 44, 4);
+            copy(24, 48, 8);
+        }
+        Cause::Error { .. } => copy(16, 72, 8),
+    }
+    record
+}
+
+/// Makes a file that reports signals, or changes which ones.
+pub(super) fn signalfd(fd: i32, mask: usize, size: usize, flags: i32) -> Result<u64, i64> {
+    let signals = read_mask(mask, size)?;
+    if flags & !((O_NONBLOCK | O_CLOEXEC) as i32) != 0 {
+        return Err(EINVAL);
+    }
+    if fd == -1 {
+        let file = SignalFile::new(signals);
+        return files::add_special(Special::Signals(Arc::new(file)), flags);
+    }
+    let number = usize::try_from(fd).map_err(|_| EBADF)?;
+    match files::file(number)?.special() {
+        Some(Special::Signals(file)) => file.set_signals(signals),
+        _ => return Err(EINVAL),
+    }
+    Ok(number as u64)
 }
 
 /// Does what the signals of the current thread ask for. `restart` is set if they

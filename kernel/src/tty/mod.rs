@@ -102,6 +102,9 @@ pub fn input_scancode(scancode: u8) {
     if start_repeat(scancode, typed, crate::time::uptime_millis()) {
         input_bytes(typed.as_bytes());
     }
+    if ARROW_REPEAT.lock().typed.is_some() {
+        crate::drivers::input::wake();
+    }
 }
 
 /// Input from a terminal on the serial port.
@@ -109,14 +112,15 @@ pub fn input_serial(bytes: &[u8]) {
     input_bytes(bytes);
 }
 
-pub fn poll_key_repeats() {
+/// Types keys that are held again when it is time. Returns whether there are any.
+pub fn poll_key_repeats() -> bool {
     let raw_mode = with_console(|console| !console.has_lines());
-    let Some((typed, repeat)) = arrow_repeat_due(crate::time::uptime_millis(), raw_mode) else {
-        return;
-    };
-    for _ in 0..repeat {
-        input_bytes(typed.as_bytes());
+    if let Some((typed, repeat)) = arrow_repeat_due(crate::time::uptime_millis(), raw_mode) {
+        for _ in 0..repeat {
+            input_bytes(typed.as_bytes());
+        }
     }
+    ARROW_REPEAT.lock().typed.is_some()
 }
 
 fn input_bytes(bytes: &[u8]) {

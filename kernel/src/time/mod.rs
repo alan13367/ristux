@@ -1,24 +1,21 @@
+mod rtc;
+
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{
-    arch::x86_64::{interrupts, port, tsc},
+    arch::x86_64::{interrupts, tsc},
     config,
+    sched::{self, Event},
     sync::spinlock::SpinLock,
 };
 
+pub use rtc::RtcTime;
+
 pub const NANOS: u64 = 1_000_000_000;
 
+static CHANGES: AtomicUsize = AtomicUsize::new(0);
 static TIMEKEEPER: SpinLock<Timekeeper> = SpinLock::new(Timekeeper::empty());
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RtcTime {
-    pub year: u16,
-    pub month: u8,
-    pub day: u8,
-    pub hour: u8,
-    pub minute: u8,
-    pub second: u8,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TimeStats {
@@ -41,19 +38,6 @@ struct Timekeeper {
     boot_unix_time: u64,
     /// Time since 1970 when the CPU clock was at 0.
     clock_start: u64,
-}
-
-impl RtcTime {
-    const fn zero() -> Self {
-        Self {
-            year: 1970,
-            month: 1,
-            day: 1,
-            hour: 0,
-            minute: 0,
-            second: 0,
-        }
-    }
 }
 
 impl Timekeeper {
@@ -96,8 +80,8 @@ impl TimerQueue {
 }
 
 pub fn init() {
-    let rtc = read_cmos_rtc();
-    let boot_unix_time = unix_seconds_from_rtc(rtc);
+    let rtc = rtc::read();
+    let boot_unix_time = rtc.unix_seconds();
     *TIMEKEEPER.lock() = Timekeeper {
         boot_rtc: rtc,
         boot_unix_time,
@@ -117,6 +101,34 @@ pub fn init() {
 
 pub fn wall_clock() -> RtcTime {
     TIMEKEEPER.lock().boot_rtc
+}
+
+/// Sets the wall clock, also the one that goes on while the computer is off. Returns false
+/// for a time before the computer started in 1970.
+pub fn set_wall_clock(nanos: u64) -> bool {
+    let (old, new) = {
+        let mut state = TIMEKEEPER.lock();
+        let Some(clock_start) = nanos.checked_sub(clock_nanos()) else {
+            return false;
+        };
+        (
+            core::mem::replace(&mut state.clock_start, clock_start),
+            clock_start,
+        )
+    };
+    rtc::write(nanos / NANOS);
+    CHANGES.fetch_add(1, Ordering::SeqCst);
+    // What should happen at a time of day now happens earlier or later.
+    let earlier = new as i64 - old as i64;
+    crate::fs::timer::move_wall_timers(earlier);
+    crate::process::move_wall_timers(earlier);
+    sched::notify(Event::Clock);
+    true
+}
+
+/// Grows each time when the wall clock is set.
+pub fn wall_clock_changes() -> usize {
+    CHANGES.load(Ordering::SeqCst)
 }
 
 pub fn unix_time() -> u64 {
@@ -152,58 +164,6 @@ pub fn stats() -> TimeStats {
         boot_unix_time: state.boot_unix_time,
         uptime_millis: uptime_millis(),
     }
-}
-
-fn read_cmos_rtc() -> RtcTime {
-    let second = read_cmos_bcd(0x00);
-    let minute = read_cmos_bcd(0x02);
-    let hour = read_cmos_bcd(0x04);
-    let day = read_cmos_bcd(0x07);
-    let month = read_cmos_bcd(0x08);
-    let year = 2000 + read_cmos_bcd(0x09) as u16;
-
-    RtcTime {
-        year,
-        month,
-        day,
-        hour,
-        minute,
-        second,
-    }
-}
-
-fn read_cmos_bcd(register: u8) -> u8 {
-    unsafe {
-        port::outb(0x70, register);
-        let value = port::inb(0x71);
-        ((value >> 4) * 10) + (value & 0x0f)
-    }
-}
-
-fn unix_seconds_from_rtc(time: RtcTime) -> u64 {
-    let mut days = 0u64;
-    let mut year = 1970;
-    while year < time.year {
-        days += if is_leap_year(year) { 366 } else { 365 };
-        year += 1;
-    }
-
-    let month_lengths = [31u64, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    let mut month = 1usize;
-    while month < time.month as usize {
-        days += month_lengths[month - 1];
-        if month == 2 && is_leap_year(time.year) {
-            days += 1;
-        }
-        month += 1;
-    }
-
-    days += time.day.saturating_sub(1) as u64;
-    days * 86_400 + time.hour as u64 * 3600 + time.minute as u64 * 60 + time.second as u64
-}
-
-fn is_leap_year(year: u16) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
 fn self_test() {

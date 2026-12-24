@@ -1,5 +1,4 @@
-//! VirtIO network cards with the old interface, as QEMU offers them. Frames are polled,
-//! without interrupts.
+//! VirtIO network cards with the old interface, as QEMU offers them.
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
@@ -25,6 +24,10 @@ const QUEUE_SELECT: u16 = 0x0e;
 const QUEUE_NOTIFY: u16 = 0x10;
 const STATUS: u16 = 0x12;
 const MAC: u16 = 0x14;
+/// Only while the card sends messages: which one is for the selected queue. This moves
+/// `MAC`.
+const QUEUE_MESSAGE: u16 = 0x16;
+const NO_MESSAGE: u16 = 0xffff;
 
 const ACKNOWLEDGE: u8 = 1;
 const DRIVER: u8 = 2;
@@ -41,7 +44,7 @@ const QUIET: u16 = 1;
 
 /// The only size that QEMU uses. The layout of a queue depends on it.
 const SIZE: usize = 256;
-/// Polled 100 times a second, so the queue must hold what arrives meanwhile.
+/// Without interrupts, the queue must hold what arrives in 10 ms.
 const RX_BUFFERS: usize = SIZE;
 /// A frame takes two descriptors: one for the header of VirtIO, one for itself.
 const TX_BUFFERS: usize = SIZE / 2;
@@ -132,6 +135,7 @@ pub struct Nic {
     ports: u16,
     mac: MacAddr,
     memory: Box<Memory>,
+    has_interrupts: bool,
     rx_seen: u16,
     tx_seen: u16,
     /// Buffers that are not on their way.
@@ -146,24 +150,33 @@ pub fn probe() -> Option<Nic> {
     pci::enable_bus_master(&device);
     let ports = (device.bar0 & !3) as u16;
     // SAFETY: these ports belong to the card, and nobody else uses it.
-    let nic = unsafe { Nic::new(ports) }?;
-    crate::println!("VirtIO network card {}.", nic.mac);
+    let nic = unsafe { Nic::new(ports, &device) }?;
+    crate::println!(
+        "VirtIO network card {}, {}.",
+        nic.mac,
+        super::interrupt_name(nic.has_interrupts)
+    );
     Some(nic)
 }
 
 impl Nic {
     /// # Safety
     /// The ports must belong to a VirtIO network card that nothing else uses.
-    unsafe fn new(ports: u16) -> Option<Self> {
+    unsafe fn new(ports: u16, device: &pci::PciDevice) -> Option<Self> {
         // SAFETY: all fields are integers, for which zero is valid.
         let mut memory = unsafe { Box::<Memory>::new_zeroed().assume_init() };
         let mut mac = [0; 6];
+        let mut has_interrupts;
         // SAFETY: as the caller promises.
         unsafe {
             port::outb(ports + STATUS, 0);
             port::outb(ports + STATUS, ACKNOWLEDGE);
             port::outb(ports + STATUS, ACKNOWLEDGE | DRIVER);
             port::outl(ports + GUEST_FEATURES, 0);
+            for (offset, byte) in (0..).zip(&mut mac) {
+                *byte = port::inb(ports + MAC + offset);
+            }
+            has_interrupts = device.enable_messages(crate::net::card_interrupt);
             for (queue, address) in [
                 (RX, virt_to_phys(&raw const memory.rx as usize)),
                 (TX, virt_to_phys(&raw const memory.tx as usize)),
@@ -175,9 +188,11 @@ impl Nic {
                     return None;
                 }
                 port::outl(ports + QUEUE_ADDRESS, (address / 4096) as u32);
-            }
-            for (offset, byte) in (0..).zip(&mut mac) {
-                *byte = port::inb(ports + MAC + offset);
+                if has_interrupts {
+                    let message = if queue == RX { 0 } else { NO_MESSAGE };
+                    port::outw(ports + QUEUE_MESSAGE, message);
+                    has_interrupts = port::inw(ports + QUEUE_MESSAGE) == message;
+                }
             }
         }
         memory.rx.offered_flags = QUIET;
@@ -211,6 +226,7 @@ impl Nic {
             ports,
             mac: MacAddr(mac),
             memory,
+            has_interrupts,
             rx_seen: 0,
             tx_seen: 0,
             free: (0..TX_BUFFERS).collect(),
@@ -266,6 +282,25 @@ impl Nic {
             }
         }
         None
+    }
+
+    pub fn has_interrupts(&self) -> bool {
+        self.has_interrupts
+    }
+
+    /// Asks for an interrupt when the next frame arrives, or for none. Returns whether one
+    /// is there already.
+    pub fn listen(&mut self, is_wanted: bool) -> bool {
+        let flags = if is_wanted && self.has_interrupts {
+            0
+        } else {
+            QUIET
+        };
+        // SAFETY: a valid field, which the card may read at any time.
+        unsafe { ptr::write_volatile(&mut self.memory.rx.offered_flags, flags) };
+        // The card must see this before this end looks for the last time.
+        fence(Ordering::SeqCst);
+        self.memory.rx.finished(self.rx_seen).is_some()
     }
 
     fn notify(&self, queue: u16) {

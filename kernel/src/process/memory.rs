@@ -1,6 +1,6 @@
 //! Memory of a program: its address space, with the files that are mapped into it.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::{
     mem::ManuallyDrop,
     ops::Range,
@@ -12,7 +12,8 @@ use crate::{
     fs::{self, MappedFile, VfsError},
     memory::{
         address_space::{
-            AddressSpace, Backing, FilePart, SharedMemory, UserAccess, UserProtection,
+            AddressSpace, Backing, FilePart, RemapError, SharedMemory, Target, UserAccess,
+            UserProtection,
         },
         frame_allocator,
         page::Page,
@@ -53,8 +54,9 @@ impl Unusable {
     /// What a program gets that tried it.
     pub fn signal(self) -> Signal {
         match self {
-            Self::Forbidden | Self::OutOfMemory => Signal::Segv,
+            Self::Forbidden => Signal::Segv,
             Self::NoContents => Signal::Bus,
+            Self::OutOfMemory => Signal::Kill,
         }
     }
 }
@@ -95,7 +97,13 @@ impl Memory {
         self.root
     }
 
-    /// A copy for a new process.
+    /// How many pages of memory it takes now.
+    pub fn resident_pages(&self) -> usize {
+        self.space.lock().resident_pages()
+    }
+
+    /// A copy for a new process. If there is no memory for it, no other program has to end,
+    /// because this one can be told.
     pub fn copy(&self) -> Result<Arc<Self>, PagingError> {
         let mut patience = Patience::default();
         loop {
@@ -142,7 +150,7 @@ impl Memory {
             match result {
                 Ok(Some(page)) => _loaded = Some(page),
                 Ok(None) => return Err(Unusable::NoContents),
-                Err(Unusable::OutOfMemory) if patience.try_again() => {}
+                Err(Unusable::OutOfMemory) if patience.try_again() || patience.use_force() => {}
                 Err(err) => return Err(err),
             }
         }
@@ -200,17 +208,23 @@ impl Memory {
     }
 }
 
-/// How often a thread tries to get memory before the program is told that there is none.
+/// How often a thread tries to get memory before it does something about it.
 const MAX_TRIES: usize = 16;
 /// How often it waits when nothing could be freed. Others can be about to free some.
 const MAX_WAITS: usize = 4;
+/// How often other programs may end for one page. Their memory can go to others as well.
+const MAX_FORCED: usize = 8;
 const WAIT_NANOS: u64 = 10_000_000;
+/// With fewer free pages after making room, programs would only take from each other all
+/// the time what they need next.
+const ENOUGH: usize = 128;
 
 /// Tries to get memory for a thread again and again when it is short.
 #[derive(Default)]
 struct Patience {
     tries: usize,
     waits: usize,
+    forced: usize,
 }
 
 impl Patience {
@@ -225,35 +239,85 @@ impl Patience {
         }
         self.waits += 1;
         if self.waits <= MAX_WAITS {
-            let end = crate::time::uptime_nanos() + WAIT_NANOS;
-            let _ = sched::sleep_until(end);
+            sched::pause(WAIT_NANOS);
         }
         self.waits <= MAX_WAITS
+    }
+
+    /// Ends other programs for this one, which cannot go on without memory and cannot be
+    /// told. Returns false if it has to end itself.
+    fn use_force(&mut self) -> bool {
+        let forced = self.forced + 1;
+        *self = Self {
+            forced,
+            ..Self::default()
+        };
+        forced <= MAX_FORCED && end_largest()
     }
 }
 
 /// Frees memory when nothing is left that can simply go: programs lose the pages of files,
 /// and what they changed is written. Returns whether there is memory now.
 fn make_room() -> bool {
-    const WANTED: usize = 256;
     static LOCK: Mutex<()> = Mutex::new(Rank::Shortage, ());
 
     let release = || {
         for memory in super::memories() {
             memory.space.lock().release_files();
         }
-        page_cache::reclaim(WANTED)
+        page_cache::reclaim(2 * ENOUGH)
     };
     // Whoever had the lock before has often freed enough for all.
     let _guard = LOCK.lock();
-    if frame_allocator::stats().free_frames >= WANTED / 2 {
+    if has_enough() {
         return true;
     }
     // With only a few pages, the programs would lose at once what they need next.
-    if release() < WANTED && page_cache::stats().dirty > 0 && fs::write_changes().is_ok() {
+    if release() < 2 * ENOUGH && page_cache::stats().dirty > 0 && fs::write_changes().is_ok() {
         release();
     }
-    frame_allocator::stats().free_frames > 0
+    has_enough()
+}
+
+fn has_enough() -> bool {
+    frame_allocator::stats().free_frames >= ENOUGH
+}
+
+/// Ends the program that has the most memory, and waits until that is free. It is most
+/// likely the one that takes more and more, while the one that asks now can be any. Returns
+/// false if the current program is the one that ends.
+fn end_largest() -> bool {
+    /// If it has not gone after this time, something holds it up, and the next one ends.
+    const PATIENCE_NANOS: u64 = 5_000_000_000;
+    static ENDING: Mutex<Option<(Weak<Memory>, u64)>> = Mutex::new(Rank::Shortage, None);
+
+    loop {
+        if super::must_end() {
+            return false;
+        }
+        let mut ending = ENDING.lock();
+        let now = crate::time::uptime_nanos();
+        let is_going = ending.as_ref().is_some_and(|(memory, limit)| {
+            let memory = memory.upgrade();
+            now < *limit && memory.is_some_and(|memory| memory.resident_pages() > 0)
+        });
+        // Only now, because looking at its memory waits until that is free.
+        if has_enough() {
+            return true;
+        }
+        if !is_going {
+            let candidates = super::endable_memories()
+                .into_iter()
+                .map(|memory| (memory.resident_pages(), memory));
+            let Some((pages, memory)) = candidates.max_by_key(|(pages, _)| *pages) else {
+                return false;
+            };
+            super::end_for_memory(&memory, pages);
+            *ending = Some((Arc::downgrade(&memory), now.saturating_add(PATIENCE_NANOS)));
+        }
+        drop(ending);
+        sched::pause(WAIT_NANOS);
+    }
 }
 
 /// Writes the changes of a part of a file that is no longer mapped. Nobody waits for the
@@ -369,6 +433,28 @@ pub fn madvise(addr: usize, len: usize, discards: bool) -> Result<(), MmapError>
 
 pub fn munmap(addr: usize, len: usize) -> Result<(), MmapError> {
     current()?.replace_range(addr, len, |space| space.unmap(addr, len))
+}
+
+/// Changes the length of a mapping, and moves it if `target` says so.
+pub fn mremap(addr: usize, len: usize, new_len: usize, target: Target) -> Result<usize, MmapError> {
+    let memory = current()?;
+    if let Target::Exactly(place) = target {
+        munmap(place, new_len)?;
+    }
+    if new_len < len {
+        munmap(addr + new_len, len - new_len)?;
+    }
+    let mut patience = Patience::default();
+    loop {
+        let result = memory.change(|space| space.remap(addr, len.min(new_len), new_len, target));
+        match result {
+            Ok(addr) => return Ok(addr),
+            Err(RemapError::NoMapping) => return Err(MmapError::NoMapping),
+            Err(RemapError::Paging(PagingError::OutOfFrames))
+                if !has_enough() && patience.try_again() => {}
+            Err(RemapError::Paging(err)) => return Err(err.into()),
+        }
+    }
 }
 
 /// Writes changes in a range to the files.

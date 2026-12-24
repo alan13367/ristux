@@ -53,6 +53,12 @@ mod c {
     }
 
     #[repr(C)]
+    pub struct Part {
+        pub data: *mut u8,
+        pub len: usize,
+    }
+
+    #[repr(C)]
     pub struct User {
         pub name: *const c_char,
         pub password: *const c_char,
@@ -146,6 +152,31 @@ mod c {
         pub fn sem_trywait(semaphore: *mut Opaque) -> c_int;
         pub fn clock_gettime(clock: c_int, time: *mut Time) -> c_int;
         pub fn fork() -> c_int;
+        pub fn memfd_create(name: *const c_char, flags: u32) -> c_int;
+        pub fn preadv(fd: c_int, parts: *const Part, count: c_int, at: i64) -> isize;
+        pub fn pwritev(fd: c_int, parts: *const Part, count: c_int, at: i64) -> isize;
+        pub fn faccessat(dir: c_int, path: *const c_char, mode: c_int, flags: c_int) -> c_int;
+        pub fn inotify_init() -> c_int;
+        pub fn inotify_add_watch(fd: c_int, path: *const c_char, wanted: u32) -> c_int;
+        pub fn signalfd(fd: c_int, mask: *const u64, flags: c_int) -> c_int;
+        pub fn sigprocmask(how: c_int, new: *const u64, old: *mut u64) -> c_int;
+        pub fn close_range(first: u32, last: u32, flags: c_int) -> c_int;
+        pub fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            rights: c_int,
+            flags: c_int,
+            fd: c_int,
+            at: i64,
+        ) -> *mut c_void;
+        pub fn munmap(addr: *mut c_void, len: usize) -> c_int;
+        pub fn mremap(
+            addr: *mut c_void,
+            len: usize,
+            new_len: usize,
+            flags: c_int,
+            ...
+        ) -> *mut c_void;
         pub fn _exit(status: c_int) -> !;
         pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
         pub fn atexit(run: extern "C" fn()) -> c_int;
@@ -1487,6 +1518,62 @@ fn check_system(checks: &mut Checks) {
     );
 }
 
+/// Calls of Linux that programs use through the C library.
+fn check_calls_of_linux(checks: &mut Checks) {
+    use std::os::fd::FromRawFd;
+    const PAGE: usize = 4096;
+    // SAFETY: the arguments live long enough, and each descriptor gets one owner.
+    unsafe {
+        let fd = c::memfd_create(c"box".as_ptr(), 1);
+        let mut file = File::from_raw_fd(fd);
+        let _ = file.write_all(b"0123456789");
+        let (mut one, mut two) = (*b"ab", *b"cd");
+        let parts = [&mut one, &mut two].map(|part| c::Part {
+            data: part.as_mut_ptr(),
+            len: part.len(),
+        });
+        let written = c::pwritev(fd, parts.as_ptr(), 2, 3);
+        let read = c::preadv(fd, parts.as_ptr(), 2, 5);
+        checks.that("preadv and pwritev", (written, read) == (4, 4));
+        checks.that("in both parts", &one == b"cd" && &two == b"78");
+        let link = fs::read_link(format!("/proc/self/fd/{fd}")).unwrap_or_default();
+        checks.that("memfd_create", link == Path::new("/memfd:box (deleted)"));
+
+        let page = c::mmap(ptr::null_mut(), PAGE, 3, 0x22, -1, 0).cast::<u8>();
+        *page = 7;
+        let larger = c::mremap(page.cast(), PAGE, 100 * PAGE, 1).cast::<u8>();
+        checks.that("mremap", *larger == 7 && *larger.add(99 * PAGE) == 0);
+        c::munmap(larger.cast(), 100 * PAGE);
+
+        let _ = fs::create_dir_all("/tmp/std-watched");
+        let _ = symlink("nowhere", "/tmp/std-watched/link");
+        let link = c"/tmp/std-watched/link".as_ptr();
+        let found = [0, 0x100].map(|flags| c::faccessat(-100, link, 0, flags));
+        checks.that("faccessat of a link", found == [-1, 0]);
+        let watcher = c::inotify_init();
+        c::inotify_add_watch(watcher, c"/tmp/std-watched".as_ptr(), 0x200);
+        let _ = fs::remove_file("/tmp/std-watched/link");
+        let mut notice = [0; 64];
+        let len = File::from_raw_fd(watcher).read(&mut notice).unwrap_or(0);
+        checks.that("inotify", len == 32 && notice[16..].starts_with(b"link\0"));
+        let _ = fs::remove_dir("/tmp/std-watched");
+
+        // In another program, because the signal is blocked only for one thread.
+        let status = child_status(|| {
+            let signals = [1u64 << 11; 16];
+            c::sigprocmask(0, signals.as_ptr(), ptr::null_mut());
+            let fd = c::signalfd(-1, signals.as_ptr(), 0);
+            c::raise(12);
+            let mut record = [0; 128];
+            let len = File::from_raw_fd(fd).read(&mut record).unwrap_or(0);
+            let _ = c::close_range(3, u32::MAX, 0);
+            let is_closed = c::faccessat(-100, c"/proc/self/fd/3".as_ptr(), 0, 0) != 0;
+            c_int::from(len == 128 && record[0] == 12 && is_closed)
+        });
+        checks.that("signalfd and close_range", status == 1 << 8);
+    }
+}
+
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let first = args.next();
@@ -1509,6 +1596,7 @@ fn main() -> ExitCode {
     check_network(&mut checks);
     check_signals(&mut checks);
     check_system(&mut checks);
+    check_calls_of_linux(&mut checks);
     let Checks { passed, failed, .. } = checks;
     println!("std_check: {passed} passed, {failed} failed");
     ExitCode::from(u8::from(failed > 0))

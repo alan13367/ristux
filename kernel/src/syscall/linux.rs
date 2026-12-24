@@ -13,7 +13,7 @@ mod sockets;
 mod terminals;
 mod waiting;
 
-pub use signals::handle_signals;
+pub use signals::{handle_signals, signal_record};
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -22,7 +22,7 @@ use crate::{
     arch::x86_64::idt::TrapFrame,
     fs::{self, DeviceKind, File, NodeKind, VfsError},
     memory::{
-        address_space::{USER_END, UserProtection},
+        address_space::{Target, USER_END, UserProtection},
         frame_allocator::FRAME_SIZE,
         uaccess,
     },
@@ -237,6 +237,22 @@ pub const NR_sendfile: u64 = 40;
 pub const NR_chroot: u64 = 161;
 pub const NR_fallocate: u64 = 285;
 pub const NR_statx: u64 = 332;
+pub const NR_mremap: u64 = 25;
+pub const NR_settimeofday: u64 = 164;
+pub const NR_clock_settime: u64 = 227;
+pub const NR_inotify_init: u64 = 253;
+pub const NR_inotify_add_watch: u64 = 254;
+pub const NR_inotify_rm_watch: u64 = 255;
+pub const NR_signalfd: u64 = 282;
+pub const NR_signalfd4: u64 = 289;
+pub const NR_inotify_init1: u64 = 294;
+pub const NR_preadv: u64 = 295;
+pub const NR_pwritev: u64 = 296;
+pub const NR_memfd_create: u64 = 319;
+pub const NR_preadv2: u64 = 327;
+pub const NR_pwritev2: u64 = 328;
+pub const NR_close_range: u64 = 436;
+pub const NR_faccessat2: u64 = 439;
 pub const NR_ristux_thread_create: u64 = 451;
 
 /// `siginfo_t`.
@@ -414,10 +430,29 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_read => files::read(a0 as usize, a1 as usize, a2 as usize),
         NR_pread64 => files::pread(a0 as usize, a1 as usize, a2 as usize, a3 as i64),
         NR_pwrite64 => files::pwrite(a0 as usize, a1 as usize, a2 as usize, a3 as i64),
-        NR_readv => files::readv(a0 as usize, a1 as usize, a2 as usize),
-        NR_writev => files::writev(a0 as usize, a1 as usize, a2 as usize),
+        NR_preadv => files::readv(a0 as usize, a1 as usize, a2 as usize, Some(a3 as i64)),
+        NR_pwritev => files::writev(a0 as usize, a1 as usize, a2 as usize, Some(a3 as i64)),
+        // Nothing of what the flags ask for exists.
+        NR_preadv2 | NR_pwritev2 if a5 != 0 => Err(EOPNOTSUPP),
+        NR_preadv2 | NR_pwritev2 => {
+            let position = (a3 as i64 != -1).then_some(a3 as i64);
+            let call = if nr == NR_preadv2 {
+                files::readv
+            } else {
+                files::writev
+            };
+            call(a0 as usize, a1 as usize, a2 as usize, position)
+        }
+        NR_readv => files::readv(a0 as usize, a1 as usize, a2 as usize, None),
+        NR_writev => files::writev(a0 as usize, a1 as usize, a2 as usize, None),
         NR_open => files::open(AT_FDCWD, a0 as usize, a1 as i32, a2 as u32),
         NR_close => files::close(a0 as usize),
+        NR_close_range => files::close_range(a0 as u32, a1 as u32, a2 as u32),
+        NR_memfd_create => files::memfd_create(a0 as usize, a1 as u32),
+        NR_inotify_init => files::inotify_init(0),
+        NR_inotify_init1 => files::inotify_init(a0 as i32),
+        NR_inotify_add_watch => files::inotify_add_watch(a0 as usize, a1 as usize, a2 as u32),
+        NR_inotify_rm_watch => files::inotify_rm_watch(a0 as usize, a1 as i32),
         NR_poll => waiting::poll(a0 as usize, a1 as usize, a2 as i32),
         NR_access => files::access(AT_FDCWD, a0 as usize, a1 as i32, 0),
         NR_pipe => files::pipe(a0 as usize, 0),
@@ -558,6 +593,13 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         ),
         NR_mprotect => linux_mprotect(a0 as usize, a1 as usize, a2 as i32),
         NR_munmap => linux_munmap(a0 as usize, a1 as usize),
+        NR_mremap => linux_mremap(
+            a0 as usize,
+            a1 as usize,
+            a2 as usize,
+            a3 as i32,
+            a4 as usize,
+        ),
         NR_stat => files::stat(AT_FDCWD, a0 as usize, a1 as usize, 0),
         NR_fstat => files::fstat(a0 as usize, a1 as usize),
         NR_lstat => files::stat(AT_FDCWD, a0 as usize, a1 as usize, AT_SYMLINK_NOFOLLOW),
@@ -582,6 +624,8 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_rt_sigtimedwait => {
             signals::rt_sigtimedwait(a0 as usize, a1 as usize, a2 as usize, a3 as usize)
         }
+        NR_signalfd => signals::signalfd(a0 as i32, a1 as usize, a2 as usize, 0),
+        NR_signalfd4 => signals::signalfd(a0 as i32, a1 as usize, a2 as usize, a3 as i32),
         NR_sigaltstack => signals::sigaltstack(frame, a0 as usize, a1 as usize),
         NR_alarm => waiting::alarm(a0 as u32),
         NR_getitimer => waiting::getitimer(a0 as i32, a1 as usize),
@@ -619,6 +663,8 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_time => linux_time(a0 as usize),
         NR_gettimeofday => linux_gettimeofday(a0 as usize, a1 as usize),
         NR_clock_gettime => linux_clock_gettime(a0 as i32, a1 as usize),
+        NR_settimeofday => linux_settimeofday(a0 as usize, a1 as usize),
+        NR_clock_settime => linux_clock_settime(a0 as i32, a1 as usize),
         NR_clock_getres => linux_clock_getres(a0 as i32, a1 as usize),
         NR_utimes => files::utimes(AT_FDCWD, a0 as usize, a1 as usize),
         NR_getrandom => linux_getrandom(a0 as usize, a1 as usize, a2 as u32),
@@ -637,7 +683,9 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_symlinkat => files::symlink(a0 as usize, a1 as i32, a2 as usize),
         NR_readlinkat => files::readlink(a0 as i32, a1 as usize, a2 as usize, a3 as usize),
         NR_fchmodat => files::chmod(a0 as i32, a1 as usize, a2 as u32),
-        NR_faccessat => files::access(a0 as i32, a1 as usize, a2 as i32, a3 as i32),
+        // This one has no flags. Programs can have anything in the register.
+        NR_faccessat => files::access(a0 as i32, a1 as usize, a2 as i32, 0),
+        NR_faccessat2 => files::access(a0 as i32, a1 as usize, a2 as i32, a3 as i32),
         NR_utimensat => files::utimensat(a0 as i32, a1 as usize, a2 as usize, a3 as i32),
         NR_setuid => linux_setuid(a0),
         NR_setgid => linux_setgid(a0),
@@ -1306,6 +1354,10 @@ fn linux_mmap(
             // This is the same as no file.
             NodeKind::Device(DeviceKind::Zero) => None,
             NodeKind::File => match fs::map_file(&file) {
+                // A program can forbid changes of a file without a name.
+                Ok(file) if shared && protection.allows_write() && !file.can_write() => {
+                    return Err(EPERM);
+                }
                 Ok(file) => Some((file, offset)),
                 Err(VfsError::NoDevice) => return Err(ENODEV),
                 Err(err) => return Err(files::errno(err)),
@@ -1336,6 +1388,37 @@ fn linux_munmap(addr: usize, len: usize) -> Result<u64, i64> {
     let length = page_aligned_len(len)?;
     process::munmap(addr, length)
         .map(|_| 0)
+        .map_err(map_mmap_error)
+}
+
+fn linux_mremap(
+    addr: usize,
+    len: usize,
+    new_len: usize,
+    flags: i32,
+    new_addr: usize,
+) -> Result<u64, i64> {
+    const MREMAP_MAYMOVE: i32 = 1;
+    const MREMAP_FIXED: i32 = 2;
+    let target = match flags {
+        0 => Target::Stay,
+        MREMAP_MAYMOVE => Target::Anywhere,
+        flags if flags == MREMAP_MAYMOVE | MREMAP_FIXED => Target::Exactly(new_addr),
+        _ => return Err(EINVAL),
+    };
+    // Linux copies a shared mapping if the old length is 0, but advises against it.
+    let (len, new_len) = (page_aligned_len(len)?, page_aligned_len(new_len)?);
+    if addr % FRAME_SIZE != 0 {
+        return Err(EINVAL);
+    }
+    if let Target::Exactly(place) = target {
+        let overlaps = place < addr.saturating_add(len) && addr < place.saturating_add(new_len);
+        if place == 0 || place % FRAME_SIZE != 0 || overlaps {
+            return Err(EINVAL);
+        }
+    }
+    process::mremap(addr, len, new_len, target)
+        .map(|addr| addr as u64)
         .map_err(map_mmap_error)
 }
 
@@ -1412,6 +1495,34 @@ fn linux_gettimeofday(tv: usize, tz: usize) -> Result<u64, i64> {
     }
     if tv != 0 {
         write_seconds_and_rest(tv, now / NANOS, now % NANOS / 1000)?;
+    }
+    Ok(0)
+}
+
+fn linux_settimeofday(tv: usize, tz: usize) -> Result<u64, i64> {
+    if tv == 0 {
+        // Time zones are none of the kernel's business.
+        return if tz == 0 { Ok(0) } else { Err(EINVAL) };
+    }
+    set_wall_clock(waiting::read_duration(tv, 1_000_000)?)
+}
+
+fn linux_clock_settime(clock_id: i32, tp: usize) -> Result<u64, i64> {
+    const CLOCK_REALTIME: i32 = 0;
+    if clock_id != CLOCK_REALTIME {
+        return Err(EINVAL);
+    }
+    set_wall_clock(waiting::read_duration(tp, NANOS)?)
+}
+
+fn set_wall_clock(nanos: u64) -> Result<u64, i64> {
+    /// Later times do not fit into the numbers of the kernel.
+    const LAST: u64 = i64::MAX as u64 / 2;
+    if !files::user().is_superuser() {
+        return Err(EPERM);
+    }
+    if nanos > LAST || !crate::time::set_wall_clock(nanos) {
+        return Err(EINVAL);
     }
     Ok(0)
 }
@@ -1507,6 +1618,11 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
     }
     let is_console = file.terminal() == Some(fs::Terminal::Console);
     match request {
+        terminals::FIONREAD if file.special().is_some() => {
+            let count = file.readable_bytes().map_err(files::errno)?;
+            uaccess::write_bytes(argp, &(count as u32).to_le_bytes())?;
+            Ok(0)
+        }
         FIOCLEX | FIONCLEX => process::set_close_on_exec(fd, request == FIOCLEX)
             .map(|()| 0)
             .map_err(files::errno),
@@ -1621,6 +1737,7 @@ fn map_mmap_error(err: process::MmapError) -> i64 {
     match err {
         process::MmapError::Invalid => EINVAL,
         process::MmapError::OutOfMemory => ENOMEM,
+        process::MmapError::NoMapping => EFAULT,
         process::MmapError::InUse => EEXIST,
         process::MmapError::Vfs(err) => files::errno(err),
     }

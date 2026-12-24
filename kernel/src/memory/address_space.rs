@@ -263,6 +263,28 @@ impl Region {
     }
 }
 
+/// Where a mapping goes that cannot grow where it is.
+#[derive(Clone, Copy)]
+pub enum Target {
+    Stay,
+    Anywhere,
+    /// There in any case. Nothing may be there.
+    Exactly(usize),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RemapError {
+    /// The range is not in one mapping.
+    NoMapping,
+    Paging(PagingError),
+}
+
+impl From<PagingError> for RemapError {
+    fn from(err: PagingError) -> Self {
+        Self::Paging(err)
+    }
+}
+
 /// How much a program may have, in bytes. Its first stack does not count.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryLimits {
@@ -288,6 +310,8 @@ pub struct AddressSpace {
     /// Where the first stack begins, which ends at `USER_STACK_TOP`.
     stack_start: usize,
     pub limits: MemoryLimits,
+    /// How many pages it has now, also those that others have too.
+    resident: usize,
     /// What was behind regions that are gone. Closing a file takes the lock of the file
     /// system, so the owner drops this when the address space is unlocked again.
     removed: Vec<Backing>,
@@ -323,12 +347,17 @@ impl AddressSpace {
             heap_break: USER_HEAP_START,
             stack_start: USER_STACK_TOP,
             limits: MemoryLimits::NONE,
+            resident: 0,
             removed: Vec::new(),
         })
     }
 
     pub fn p4_phys(&self) -> usize {
         self.p4_frame.start
+    }
+
+    pub fn resident_pages(&self) -> usize {
+        self.resident
     }
 
     /// Removes all regions, for the end of the program.
@@ -579,6 +608,92 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Changes the length of a mapping, which keeps its contents. If it has to go somewhere
+    /// else for that, `target` says where. Returns where it is.
+    pub fn remap(
+        &mut self,
+        addr: usize,
+        len: usize,
+        new_len: usize,
+        target: Target,
+    ) -> Result<usize, RemapError> {
+        let old = pages(addr, checked_len(len)?)?;
+        let new_len = checked_len(new_len)?;
+        let region = self.region_at(old.start).ok_or(RemapError::NoMapping)?;
+        if region.end < old.end {
+            return Err(RemapError::NoMapping);
+        }
+        let protection = region.protection;
+        let backing = region.backing.after(old.start - region.start);
+        let may_stay = !matches!(target, Target::Exactly(_));
+        if may_stay && new_len <= old.len() {
+            if new_len < old.len() {
+                self.unmap(old.start + new_len, old.len() - new_len)?;
+            }
+            return Ok(old.start);
+        }
+        // Only what is new counts for the limits.
+        let added = new_len.saturating_sub(old.len());
+        let grown = old.end..old.end.saturating_add(added);
+        if may_stay && is_user_range(grown.start, added) && self.is_free(&grown) {
+            self.check_amount(grown.clone(), protection, &backing)?;
+            self.reserve_regions(1)?;
+            self.insert(grown, protection, backing.after(old.len()));
+            return Ok(old.start);
+        }
+        self.reserve_removal(1)?;
+        let start = match target {
+            Target::Stay => return Err(PagingError::OutOfFrames.into()),
+            Target::Anywhere => self.find_gap(new_len).ok_or(PagingError::OutOfFrames)?,
+            Target::Exactly(start) => start,
+        };
+        let new = pages(start, new_len)?;
+        if new.start != start || !self.is_free(&new) {
+            return Err(PagingError::AlreadyMapped.into());
+        }
+        let end = new.start + old.len().min(new_len);
+        self.check_amount(end..new.end, protection, &backing)?;
+        self.insert(new.clone(), protection, backing);
+        let moved = old.start..old.start + old.len().min(new_len);
+        let result = self.move_pages(moved.clone(), new.start);
+        if result.is_err() {
+            // The tables there exist, so this cannot fail.
+            let _ = self.move_pages(new.start..end, moved.start);
+        }
+        // Until here, others have only used the same pages at the old place.
+        self.flush_others();
+        self.remove(if result.is_ok() { old } else { new });
+        result?;
+        Ok(start)
+    }
+
+    /// Moves the pages of a range to a place where none are.
+    fn move_pages(&mut self, from: Range<usize>, to: usize) -> Result<(), PagingError> {
+        let mut position = from.start;
+        while position < from.end {
+            let mut found = None;
+            // SAFETY: the tables belong to this address space.
+            position = unsafe {
+                paging::for_each_page(self.p4, position..from.end, |virt, entry| {
+                    found = Some((virt, *entry));
+                    false
+                })
+            };
+            let Some((virt, entry)) = found else {
+                break;
+            };
+            let place = to + (virt - from.start);
+            let frame = paging::frame_of(entry).start;
+            // SAFETY: nothing is at the new place, which takes over the reference.
+            unsafe { paging::map_page_at(self.p4, place, frame, PageFlags::of(entry))? };
+            if let Some(entry) = self.entry(virt) {
+                *entry = 0;
+            }
+            paging::flush(virt);
+        }
+        Ok(())
+    }
+
     /// Forgets the contents of a range, but keeps the regions.
     pub fn discard(&mut self, addr: usize, len: usize) -> Result<(), PagingError> {
         let range = pages(addr, len)?;
@@ -746,6 +861,7 @@ impl AddressSpace {
                 // Other CPUs could still write to the pages before this.
                 self.flush_others();
             }
+            self.resident -= count;
             for frame in &frames[..count] {
                 // SAFETY: the page table had this reference, and no CPU uses it any more.
                 drop(unsafe { Page::from_frame(*frame) });
@@ -764,6 +880,7 @@ impl AddressSpace {
         // SAFETY: the address is unused, and the page table gets the reference below.
         unsafe { paging::map_page_at(self.p4, addr, page.frame().start, flags)? };
         page.into_frame();
+        self.resident += 1;
         Ok(())
     }
 

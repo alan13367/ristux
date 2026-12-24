@@ -42,7 +42,8 @@ such as 0, always give a page fault.
 
 Memory is given out when it is first used, so a program may ask for more than it needs.
 A single request for writable memory that is larger than all memory of the computer
-gives `ENOMEM`. When memory runs out later, the program gets `SIGSEGV`.
+gives `ENOMEM`. When memory runs out later, the program that has the most memory gets
+`SIGKILL`, and the others go on.
 
 ## Process Startup
 
@@ -201,6 +202,7 @@ The current Linux-like syscall surface is:
 | 22 | `pipe` | Returns two descriptors in an `int[2]`. |
 | 23 | `select` | `fd_set` readiness over the same TTY, pipe, file, and socket backend as `poll`. |
 | 24 | `sched_yield` | Yields to the scheduler. |
+| 25 | `mremap` | Changes the length of a mapping, with `MREMAP_MAYMOVE` and `MREMAP_FIXED`. The range must be in one mapping. An old length of 0 and `MREMAP_DONTUNMAP` give `EINVAL`. |
 | 26 | `msync` | Writes dirty `MAP_SHARED` file-backed pages back to the mapped file. |
 | 28 | `madvise` | `MADV_DONTNEED` and `MADV_FREE` give the memory back; it is zero, or as the file is, when it is used again. Hints have no effect. `EINVAL` for advice that would change what a program sees: `MADV_REMOVE`, `MADV_DONTFORK`, `MADV_WIPEONFORK`, and `MADV_POPULATE_*`. |
 | 32 | `dup` | Duplicates a descriptor to the next free slot. |
@@ -304,6 +306,7 @@ The current Linux-like syscall surface is:
 | 160 | `setrlimit` | See "Limits". |
 | 161 | `chroot` | Only root. As on Linux, it does not confine root: files that were open before still lead out. |
 | 162 | `sync` | `fsync` for all filesystems and disks. |
+| 164 | `settimeofday` | `clock_settime` with microseconds. A time zone gives `EINVAL`. |
 | 165 | `mount` | Root only. `ext2` from a disk or partition, and `tmpfs`. The flags and options are ignored. |
 | 166 | `umount2` | Root only, without flags. `EBUSY` while a file on it is open or a program works in it. |
 | 169 | `reboot` | Restart, halt, and power off. Power-off uses ACPI and first empties the drive's cache. |
@@ -335,6 +338,7 @@ The current Linux-like syscall surface is:
 | 224 | `timer_gettime` | Time that is left, and the interval. |
 | 225 | `timer_getoverrun` | How often a timer ran out while its signal was waiting. |
 | 226 | `timer_delete` | Removes a timer. |
+| 227 | `clock_settime` | Sets the realtime clock, also the one of the hardware. Only for root. |
 | 228 | `clock_gettime` | Realtime and monotonic clocks, and the time that the process or thread spent on a CPU, to the nanosecond. |
 | 229 | `clock_getres` | Always one nanosecond. Sleeps are timed exactly; on a computer without a usable APIC timer they end on a tick of 10 ms. |
 | 230 | `clock_nanosleep` | Realtime and monotonic clocks, also until an absolute time. |
@@ -344,6 +348,9 @@ The current Linux-like syscall surface is:
 | 234 | `tgkill` | Signal for one thread of a process. |
 | 235 | `utimes` | Sets access and modification time from `struct timeval[2]`, or to now. |
 | 247 | `waitid` | `P_ALL`, `P_PID`, and `P_PGID`, with `WNOWAIT`. |
+| 253 | `inotify_init` | See `inotify_init1`. |
+| 254 | `inotify_add_watch` | See "Notices about files". |
+| 255 | `inotify_rm_watch` | Ends a watch, which gives `IN_IGNORED`. |
 | 257 | `openat` | `open` semantics relative to `AT_FDCWD` or a directory descriptor. |
 | 258 | `mkdirat` | Directory creation relative to `AT_FDCWD` or a directory descriptor. |
 | 259 | `mknodat` | `mknod` relative to `AT_FDCWD` or a directory descriptor. |
@@ -366,22 +373,32 @@ The current Linux-like syscall surface is:
 | 278 | `vmsplice` | Always `EINVAL`, as on Linux for files that cannot do it. Programs then use `read` and `write`. |
 | 280 | `utimensat` | Sets access and modification time from `struct timespec[2]`; supports `UTIME_NOW`, `UTIME_OMIT`, `AT_SYMLINK_NOFOLLOW`, and `AT_EMPTY_PATH`. |
 | 281 | `epoll_pwait` | `epoll_wait` with a signal mask. |
+| 282 | `signalfd` | See `signalfd4`. |
 | 283 | `timerfd_create` | A timer as a descriptor. |
 | 284 | `eventfd` | See `eventfd2`. |
 | 285 | `fallocate` | Reserves space, or makes a hole with `FALLOC_FL_PUNCH_HOLE`. Space after the end of a file cannot be reserved without making it longer (`EOPNOTSUPP`), because ext2 has no way to note it. |
 | 286 | `timerfd_settime` | Also with `TFD_TIMER_ABSTIME`. |
 | 287 | `timerfd_gettime` | Time that is left, and the interval. |
 | 288 | `accept4` | `accept` with `SOCK_NONBLOCK` and `SOCK_CLOEXEC`. |
+| 289 | `signalfd4` | Reads signals that are blocked from a descriptor. They are those of the program that reads. |
 | 290 | `eventfd2` | A counter as a descriptor, with `EFD_SEMAPHORE`, `EFD_NONBLOCK`, and `EFD_CLOEXEC`. |
 | 291 | `epoll_create1` | A list of watched files, with `EPOLL_CLOEXEC`. |
 | 292 | `dup3` | Duplicates a descriptor with optional `O_CLOEXEC`. |
 | 293 | `pipe2` | Creates a pipe with optional `O_NONBLOCK` and `O_CLOEXEC`. |
+| 294 | `inotify_init1` | Notices about changes of files, with `IN_NONBLOCK` and `IN_CLOEXEC`. |
+| 295 | `preadv` | `readv` at a position. |
+| 296 | `pwritev` | `writev` at a position. |
 | 302 | `prlimit64` | See "Limits". |
 | 309 | `getcpu` | The CPU that runs the caller. The node is always 0. |
 | 316 | `renameat2` | Supports no flags or `RENAME_NOREPLACE`. |
 | 318 | `getrandom` | Kernel entropy bytes. |
+| 319 | `memfd_create` | A file in memory without a name, with `MFD_CLOEXEC`, `MFD_ALLOW_SEALING`, `MFD_NOEXEC_SEAL`, and `MFD_EXEC`. `fcntl` has `F_ADD_SEALS` and `F_GET_SEALS` for it. |
 | 326 | `copy_file_range` | Copies between regular files; flags must be 0. |
+| 327 | `preadv2` | `preadv`, or `readv` for the position -1. Any flag gives `EOPNOTSUPP`. |
+| 328 | `pwritev2` | `pwritev`, or `writev` for the position -1. Any flag gives `EOPNOTSUPP`. |
 | 332 | `statx` | Extended file metadata. |
+| 436 | `close_range` | Closes descriptors, or marks them with `CLOSE_RANGE_CLOEXEC`. |
+| 439 | `faccessat2` | `faccessat` with `AT_EACCESS`, `AT_SYMLINK_NOFOLLOW`, and `AT_EMPTY_PATH`. |
 | 451 | `ristux_thread_create` | Ristux-specific thread creation; see above. |
 
 Unlisted syscall numbers return `-ENOSYS`.
@@ -415,12 +432,13 @@ The rest of the interface that user programs rely on:
   `/dev/pts/N`, `/dev/fb0`, `/dev/serial`, `/dev/fd`, and `/dev/vda`.
 - Procfs currently exposes `/proc/version`, `/proc/mounts`, `/proc/meminfo`,
   `/proc/uptime`, `/proc/stat`, `/proc/cmdline`, `/proc/netinfo`,
-  `/proc/loadavg`, `/proc/self/status`, and `/proc/<pid>/status`. `/proc/<pid>/mounts`
+  `/proc/loadavg`, `/proc/self/status`, and `/proc/<pid>/status`, whose line `memory`
+  says how much memory only this program uses. `/proc/<pid>/mounts`
   has the same contents as `/proc/mounts`, and `/proc/<pid>/mountinfo` the longer format.
   `/proc/<pid>/fd` lists the open files. A program can open and examine only its own
   there, also as `/dev/fd/N`, `/dev/stdin`, `/dev/stdout`, and `/dev/stderr`. That gives
   the same open file again, with the same position, as on BSD. The links show the path of
-  a directory or terminal, and only a number for other files. `/proc/net/pnp` says who
+  the file, with ` (deleted)` if it has no name any more, or what it is, such as a pipe. `/proc/net/pnp` says who
   looks up names, in the format of `/etc/resolv.conf`, which is a link to it. `/proc/net/sockets` lists all TCP
   sockets.
 - Time: `time`, `gettimeofday`, `clock_gettime`, `nanosleep`, `utime`,
@@ -580,6 +598,18 @@ The registers of SSE and AVX are saved for each thread, and around a handler, wi
 
 Errors in a program, such as a bad address, always give a signal to the thread that
 caused them, even if it blocks or ignores that signal.
+
+## Notices about Files
+
+`inotify` works as on Linux: a watch belongs to a file or directory, and not to its name.
+A directory reports what happens to the files in it, with the name under which they were
+opened, or have now. Changes through a shared mapping are not reported, and neither is
+what happens through another name of a file outside the directory. Up to 16384 notices
+wait for the reader; after that, one with `IN_Q_OVERFLOW` says that some are missing.
+Equal notices that follow each other are one.
+
+Setting the clock moves timers and sleeps that wait for a time of the realtime clock, and
+no others.
 
 ## Current Limits
 

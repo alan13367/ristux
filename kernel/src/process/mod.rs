@@ -32,8 +32,8 @@ use crate::{
 };
 
 pub use alarms::{
-    AlarmTimes, alarm, create_timer, delete_timer, is_timer_realtime, set_alarm, set_timer,
-    start_alarms, timer, timer_overrun,
+    AlarmTimes, alarm, create_timer, delete_timer, is_timer_realtime, move_wall_timers, set_alarm,
+    set_timer, start_alarms, timer, timer_overrun,
 };
 #[cfg(feature = "broken-calls")]
 pub use broken::{BREAK_CALL, break_call, is_broken};
@@ -216,6 +216,8 @@ pub enum MmapError {
     OutOfMemory,
     /// Something is there already.
     InUse,
+    /// Nothing is there that could change.
+    NoMapping,
     Vfs(VfsError),
 }
 
@@ -409,6 +411,52 @@ pub fn memories() -> Vec<Arc<Memory>> {
             .filter_map(|process| process.memory.clone())
             .collect()
     })
+}
+
+/// The memory of the programs that may end when there is not enough for all. The computer
+/// does not work without init.
+fn endable_memories() -> Vec<Arc<Memory>> {
+    with_table(|table| {
+        let init = table.get(INIT_PID).and_then(|init| init.memory.as_ref());
+        let is_of_init = |memory: &Arc<Memory>| init.is_some_and(|init| Arc::ptr_eq(init, memory));
+        let processes = table.processes.iter().filter(|process| !process.must_end());
+        processes
+            .filter_map(|process| process.memory.as_ref())
+            .filter(|memory| !is_of_init(memory))
+            .cloned()
+            .collect()
+    })
+}
+
+/// Ends the processes with this memory because it takes so much.
+fn end_for_memory(memory: &Arc<Memory>, pages: usize) {
+    let ended = with_table(|table| {
+        let has_it = |process: &&Process| {
+            let own = process.memory.as_ref();
+            own.is_some_and(|own| Arc::ptr_eq(own, memory))
+        };
+        let users = table.processes.iter().filter(has_it);
+        let users: Vec<_> = users
+            .map(|process| (process.pid, process.name.clone()))
+            .collect();
+        for (pid, _) in &users {
+            table.post(*pid, Signal::Kill);
+        }
+        users
+    });
+    for (pid, name) in ended {
+        crate::println!(
+            "Out of memory: ended {} (pid {}), which had {} MiB.",
+            name,
+            pid,
+            pages / 256
+        );
+    }
+}
+
+/// Whether the current process ends as soon as it leaves the kernel.
+pub fn must_end() -> bool {
+    with_current_read(Process::must_end).unwrap_or(false)
 }
 
 pub fn current_pid() -> Option<Pid> {
@@ -650,7 +698,7 @@ pub fn wait_for_memory(child: Pid) {
             (is_back || table.get(pid).is_none_or(Process::must_end)).then_some(())
         })
     };
-    while sched::wait_without_signals(&events, is_over).is_err() {
+    while sched::wait_without_signals(&events, None, is_over).is_err() {
         sched::yield_now();
     }
 }
@@ -781,7 +829,7 @@ fn end_other_threads() -> bool {
         .unwrap_or(true)
         .then_some(())
     };
-    while sched::wait_without_signals(&[Event::Child(pid)], others_ended).is_err() {
+    while sched::wait_without_signals(&[Event::Child(pid)], None, others_ended).is_err() {
         sched::yield_now();
     }
     let _ended = with_current(|process| {
@@ -988,6 +1036,12 @@ pub fn info(pid: Pid) -> Option<ProcessInfo> {
             threads: threads().count(),
         })
     })
+}
+
+/// How many pages of memory a process takes now, with those that others use too.
+pub fn resident_pages(pid: Pid) -> usize {
+    let memory = with_table(|table| table.get(pid)?.memory.clone());
+    memory.map_or(0, |memory| memory.resident_pages())
 }
 
 /// User and group with whose rights a process runs.

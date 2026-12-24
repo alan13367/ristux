@@ -141,6 +141,22 @@ pub const NR_TIMER_GETOVERRUN: usize = 225;
 pub const NR_TIMER_DELETE: usize = 226;
 pub const NR_ACCEPT4: usize = 288;
 pub const NR_EVENTFD2: usize = 290;
+pub const NR_MREMAP: usize = 25;
+pub const NR_SETTIMEOFDAY: usize = 164;
+pub const NR_CLOCK_SETTIME: usize = 227;
+pub const NR_INOTIFY_INIT: usize = 253;
+pub const NR_INOTIFY_ADD_WATCH: usize = 254;
+pub const NR_INOTIFY_RM_WATCH: usize = 255;
+pub const NR_SIGNALFD: usize = 282;
+pub const NR_SIGNALFD4: usize = 289;
+pub const NR_INOTIFY_INIT1: usize = 294;
+pub const NR_PREADV: usize = 295;
+pub const NR_PWRITEV: usize = 296;
+pub const NR_MEMFD_CREATE: usize = 319;
+pub const NR_PREADV2: usize = 327;
+pub const NR_PWRITEV2: usize = 328;
+pub const NR_CLOSE_RANGE: usize = 436;
+pub const NR_FACCESSAT2: usize = 439;
 pub const NR_EPOLL_CREATE1: usize = 291;
 pub const NR_PAUSE: usize = 34;
 pub const NR_GETITIMER: usize = 36;
@@ -696,7 +712,7 @@ pub fn access(path: *const u8, mode: i32) -> isize {
 pub fn faccessat(dirfd: i32, path: *const u8, mode: i32, flags: i32) -> isize {
     unsafe {
         syscall4(
-            NR_FACCESSAT,
+            NR_FACCESSAT2,
             dirfd as usize,
             path as usize,
             mode as usize,
@@ -1976,4 +1992,82 @@ pub fn exit(status: i32) -> ! {
 pub fn exit_group(status: i32) -> ! {
     unsafe { syscall1(NR_EXIT_GROUP, status as usize) };
     loop {}
+}
+
+#[inline]
+pub fn mremap(addr: usize, len: usize, new_len: usize, flags: i32, new_addr: usize) -> isize {
+    unsafe { syscall5(NR_MREMAP, addr, len, new_len, flags as usize, new_addr) }
+}
+
+#[inline]
+pub fn clock_settime(clock: i32, time: &Timespec) -> isize {
+    unsafe { syscall2(NR_CLOCK_SETTIME, clock as usize, optional(Some(time))) }
+}
+
+#[inline]
+pub fn settimeofday(time: &Timeval) -> isize {
+    unsafe { syscall2(NR_SETTIMEOFDAY, ptr::from_ref(time) as usize, 0) }
+}
+
+#[inline]
+pub fn inotify_init(flags: i32) -> isize {
+    unsafe { syscall1(NR_INOTIFY_INIT1, flags as usize) }
+}
+
+#[inline]
+pub fn inotify_add_watch(fd: i32, path: *const u8, wanted: u32) -> isize {
+    unsafe {
+        syscall3(
+            NR_INOTIFY_ADD_WATCH,
+            fd as usize,
+            path as usize,
+            wanted as usize,
+        )
+    }
+}
+
+#[inline]
+pub fn inotify_rm_watch(fd: i32, watch: i32) -> isize {
+    unsafe { syscall2(NR_INOTIFY_RM_WATCH, fd as usize, watch as usize) }
+}
+
+/// `signals` has the lowest bit for signal 1. With -1 for `fd`, this makes a new file.
+#[inline]
+pub fn signalfd(fd: i32, signals: u64, flags: i32) -> isize {
+    let set = ptr::from_ref(&signals) as usize;
+    unsafe { syscall4(NR_SIGNALFD4, fd as usize, set, 8, flags as usize) }
+}
+
+/// `number` is that of `preadv`, `pwritev`, or one of those with flags.
+#[inline]
+pub fn vector_at(number: usize, fd: i32, parts: &mut [Iovec], at: i64, flags: i32) -> isize {
+    let (parts, count) = (parts.as_mut_ptr() as usize, parts.len());
+    unsafe {
+        syscall6(
+            number,
+            fd as usize,
+            parts,
+            count,
+            at as usize,
+            0,
+            flags as usize,
+        )
+    }
+}
+
+#[inline]
+pub fn memfd_create(name: *const u8, flags: u32) -> isize {
+    unsafe { syscall2(NR_MEMFD_CREATE, name as usize, flags as usize) }
+}
+
+#[inline]
+pub fn close_range(first: u32, last: u32, flags: u32) -> isize {
+    unsafe {
+        syscall3(
+            NR_CLOSE_RANGE,
+            first as usize,
+            last as usize,
+            flags as usize,
+        )
+    }
 }

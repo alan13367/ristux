@@ -1,6 +1,7 @@
 pub mod ahci;
 pub mod font;
 pub mod framebuffer;
+pub mod input;
 pub mod keyboard;
 pub mod pci;
 pub mod rtl8168;
@@ -58,6 +59,15 @@ pub fn init() {
     serial::init();
     vga::clear_screen();
     vga::init_cursor();
+}
+
+/// For messages about devices.
+fn interrupt_name(has_interrupts: bool) -> &'static str {
+    if has_interrupts {
+        "with interrupts"
+    } else {
+        "without interrupts"
+    }
 }
 
 pub fn registered_drivers() -> &'static [DriverInfo] {

@@ -40,7 +40,7 @@ if [[ -n "$ISO_IMAGE" ]]; then
   # Keep the window after a crash, so that its message can be read.
   boot_args=(-cdrom "$ISO_IMAGE" -no-reboot -no-shutdown)
 else
-  boot_args=(-nic user,model=virtio-net-pci)
+  boot_args=(-netdev user,id=net0 -device virtio-net-pci,netdev=net0)
 fi
 
 # What is typed or pasted in this terminal goes to the same shell as the window.

@@ -10,7 +10,10 @@ use crate::sync::spinlock::SpinLock;
 
 const CLASS_XHCI: u32 = 0x0c_03_30;
 
-static CONTROLLERS: SpinLock<Vec<xhci::Controller>> = SpinLock::new(Vec::new());
+pub use xhci::Controller;
+
+/// Until the thread in `input` takes them.
+static CONTROLLERS: SpinLock<Vec<Controller>> = SpinLock::new(Vec::new());
 
 /// Starts the USB controllers and the keyboards that are plugged in.
 pub fn init() {
@@ -33,17 +36,9 @@ pub fn init() {
     *CONTROLLERS.lock() = controllers;
 }
 
-/// Handles key presses and newly connected devices. Called on every timer tick.
-/// Setting up a new device takes some tenths of a second, during which the
-/// system does nothing else.
-pub fn poll() {
-    let mut scancodes = Vec::new();
-    for controller in CONTROLLERS.lock().iter_mut() {
-        controller.poll(&mut scancodes);
-    }
-    for scancode in &scancodes {
-        super::keyboard::receive(*scancode);
-    }
+/// The caller has to call `poll` for each.
+pub fn take_controllers() -> Vec<Controller> {
+    core::mem::take(&mut CONTROLLERS.lock())
 }
 
 pub fn self_test() -> bool {

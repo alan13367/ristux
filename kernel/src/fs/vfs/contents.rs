@@ -10,7 +10,8 @@ use core::ops::Range;
 
 use super::{
     Access, At, Credentials, File, FileMetadata, FsResult, Mount, NodeInfo, NodeKind, NodeRef,
-    Object, OpenFile, Vfs, VfsError, Volume, buffer, is_program, with_vfs,
+    Object, OpenFile, SEAL_GROWING, SEAL_LATER_WRITES, SEAL_SHRINKING, SEAL_WRITES, Vfs, VfsError,
+    Volume, buffer, is_program, notices, with_vfs,
 };
 use crate::{
     memory::{
@@ -66,6 +67,10 @@ impl MappedFile {
     /// Whether a shared mapping may change the file.
     pub fn can_write(&self) -> bool {
         self.file.rights().write
+            && with_vfs(|vfs| {
+                let seals = SEAL_WRITES | SEAL_LATER_WRITES;
+                vfs.check_seals(self.node, seals).is_ok()
+            })
     }
 
     pub fn read_at(&self, offset: u64, output: &mut [u8]) -> FsResult<usize> {
@@ -222,6 +227,10 @@ impl Vfs {
         input: &[u8],
     ) -> FsResult<usize> {
         let old_size = self.info(node)?.size;
+        self.check_seals(node, SEAL_WRITES | SEAL_LATER_WRITES)?;
+        if offset.saturating_add(input.len() as u64) > old_size {
+            self.check_seals(node, SEAL_GROWING)?;
+        }
         let limit = process::file_size_limit();
         if offset >= limit && !input.is_empty() {
             return Err(VfsError::OverLimit);
@@ -259,6 +268,11 @@ impl Vfs {
         if size > old_size && size > process::file_size_limit() {
             return Err(VfsError::OverLimit);
         }
+        if size > old_size {
+            self.check_seals(node, SEAL_GROWING)?;
+        } else if size < old_size {
+            self.check_seals(node, SEAL_SHRINKING)?;
+        }
         self.volume_mut(node)?.set_size(node.ino, size)?;
         if size >= old_size {
             return self.has_grown(node, old_size);
@@ -277,6 +291,9 @@ impl Vfs {
         if end > old_size && end > process::file_size_limit() {
             return Err(VfsError::OverLimit);
         }
+        if end > old_size {
+            self.check_seals(node, SEAL_GROWING)?;
+        }
         let result = self.volume_mut(node)?.allocate(node.ino, start, end);
         self.has_grown(node, old_size)?;
         result
@@ -284,6 +301,7 @@ impl Vfs {
 
     /// Turns a part of a file into a hole.
     pub(super) fn punch_file(&mut self, node: NodeRef, start: u64, end: u64) -> FsResult<u64> {
+        self.check_seals(node, SEAL_WRITES | SEAL_LATER_WRITES)?;
         let done = self.volume_mut(node)?.punch(node.ino, start, end)?;
         page_cache::clear(self.key(node)?, start..done);
         Ok(done)
@@ -380,11 +398,25 @@ impl Vfs {
 
     /// Forgets the contents of deleted files, before their numbers are used again.
     pub(super) fn forget_deleted(&mut self) {
-        for mount in self.mounts.iter_mut().flatten() {
+        for index in 0..self.mounts.len() {
+            let Some(mount) = &mut self.mounts[index] else {
+                continue;
+            };
+            let volume = mount.id;
             for ino in mount.volume.take_deleted() {
-                let volume = mount.id;
                 page_cache::remove_from(FileKey { volume, ino }, 0);
+                let node = NodeRef { mount: index, ino };
+                self.end_watches(node, notices::DELETE_SELF);
+                self.seals.remove(&node);
             }
+        }
+    }
+
+    /// Whether some of what a program has forbidden for a file is about to happen.
+    fn check_seals(&self, node: NodeRef, wanted: u32) -> FsResult<()> {
+        match self.seals.get(&node) {
+            Some(seals) if seals & wanted != 0 => Err(VfsError::NotOwner),
+            _ => Ok(()),
         }
     }
 
@@ -424,7 +456,7 @@ pub fn map_file(file: &File) -> FsResult<Arc<MappedFile>> {
 /// Opens a program that the user may run. Nobody can write to it while it is mapped.
 pub fn open_program(at: At, user: Credentials) -> FsResult<(FileMetadata, Arc<MappedFile>)> {
     with_vfs(|vfs| {
-        let node = vfs.find(at, true, user)?;
+        let (node, name) = vfs.find_named(at, true, user)?;
         let info = vfs.info(node)?;
         if !is_program(&info)
             || !info.metadata.can_access(user, Access::Execute)
@@ -440,9 +472,12 @@ pub fn open_program(at: At, user: Credentials) -> FsResult<(FileMetadata, Arc<Ma
         }
         let key = vfs.key(node)?;
         vfs.volume_mut(node)?.retain(node.ino);
+        vfs.tell_all(node, name.as_ref(), notices::OPEN);
+        vfs.tell_all(node, name.as_ref(), notices::ACCESS);
         let index = vfs.add_open(OpenFile {
             read: true,
             write: false,
+            name,
             ..OpenFile::new(Object::Node(node, info.kind), false)
         });
         let file = MappedFile::new(vfs, File::new(index), node, key, true);

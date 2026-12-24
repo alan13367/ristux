@@ -92,11 +92,12 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     ipc::init();
     security::init();
     tty::init();
+    // Drivers ask for their interrupts.
+    arch::x86_64::interrupts::init();
     net::init();
     storage::init(&boot_info);
     shell::init();
 
-    arch::x86_64::interrupts::init();
     println!(
         "Initial timer tick count: {}",
         arch::x86_64::interrupts::timer_ticks()
@@ -109,6 +110,9 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
 
     drivers::vga::clear_screen();
     process::start_alarms();
+    net::start();
+    drivers::input::start();
+    arch::x86_64::hardware_errors::start_watch();
     println!("init: spawning /bin/init");
     if let Err(err) = process::start_init("/bin/init") {
         panic!("cannot run /bin/init: {:?}", err);

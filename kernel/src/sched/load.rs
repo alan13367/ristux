@@ -15,10 +15,12 @@ const DECAY: [u64; 3] = [3_951_560_672, 4_223_977_731, 4_271_172_524];
 static NEXT: AtomicU64 = AtomicU64::new(INTERVAL);
 static AVERAGES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Counts when it is time to. Only one CPU calls this, and holds no lock.
-pub(super) fn update(now: u64) {
-    if now < NEXT.load(Ordering::Relaxed) {
-        return;
+/// Counts when it is time to, and returns when it is again. Only one CPU calls this, and
+/// holds no lock.
+pub(super) fn update(now: u64) -> u64 {
+    let next_at = NEXT.load(Ordering::Relaxed);
+    if now < next_at {
+        return next_at;
     }
     NEXT.store(now + INTERVAL, Ordering::Relaxed);
     let threads = running();
@@ -26,6 +28,7 @@ pub(super) fn update(now: u64) {
         let old = average.load(Ordering::Relaxed);
         average.store(next(old, threads, decay), Ordering::Relaxed);
     }
+    now + INTERVAL
 }
 
 /// How many threads run or want to.

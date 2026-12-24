@@ -26,6 +26,8 @@ fi
 
 COMMANDS=()
 EXPECTS=()
+# The only end of the system that is fine, if any.
+PANIC=""
 case "$SCENARIO" in
   boot)
     COMMANDS=("true")
@@ -114,7 +116,7 @@ case "$SCENARIO" in
   old-cpu)
     # A processor without `xsave` and AVX. Only TLS needs more.
     QEMU_FLAGS="-m 2048M -smp 4 -cpu qemu64,+smep,+smap,+umip"
-    QEMU_NETWORK="user,model=virtio-net-pci,guestfwd=tcp:10.0.2.100:80-cmd:cat rootfs/testdata/http-answer.txt"
+    QEMU_NETWORK="user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat rootfs/testdata/http-answer.txt"
     COMMANDS=(
       "proc_check" "__expect proc_check: " "__prompt"
       "rg -c root /etc/passwd"
@@ -134,13 +136,32 @@ case "$SCENARIO" in
     COMMANDS=("proc_check" "__expect proc_check: " "__prompt")
     EXPECTS=("^proc_check: [0-9]* passed, 0 failed$")
     ;;
+  hardware)
+    # What the hardware reports about itself: an NMI, an error that memory has corrected,
+    # and one that ends the system.
+    PANIC="kernel panic: .*/hardware_errors.rs"
+    COMMANDS=(
+      "__monitor mce 0 4 0x9c00000000000090 0 0x12340000 0"
+      "__monitor nmi"
+      "__expect Hardware: an interrupt without a reason (NMI)."
+      "echo still-alive"
+      "__prompt"
+      "__monitor mce 0 2 0xbe0000000000010a 5 0x5678000 0"
+      "__expect kernel panic: "
+    )
+    EXPECTS=(
+      "Hardware: corrected error in the memory .CPU 0, bank 4, .*, address 0x12340000.\."
+      "^still-alive"
+      "^hardware: error in a cache .CPU 0, bank 2, .*, address 0x5678000., rip"
+    )
+    ;;
   ipc)
     COMMANDS=("ipc_check" "__expect ipc_check: " "__prompt")
     EXPECTS=("^ipc_check: [0-9]* passed, 0 failed$")
     ;;
   network)
     # QEMU starts `cat` for every connection to port 7, which sends everything back.
-    QEMU_NETWORK="user,model=virtio-net-pci,guestfwd=tcp:10.0.2.100:7-cmd:cat"
+    QEMU_NETWORK="user,id=net0,guestfwd=tcp:10.0.2.100:7-cmd:cat"
     COMMANDS=(
       "ping 10.0.2.2"
       "net_check"
@@ -912,8 +933,13 @@ send_text() {
   done
 }
 
+# Whether a log contains a panic that nobody expects.
+panicked_in() {
+  grep "kernel panic" "$1" 2>/dev/null | grep -Eqv "${PANIC:-^$}"
+}
+
 has_panicked() {
-  if grep -q "kernel panic" "$CURRENT_LOG" 2>/dev/null; then
+  if panicked_in "$CURRENT_LOG"; then
     echo "quick_fixture: kernel panic in $CURRENT_LOG" >&2
     return 0
   fi
@@ -981,6 +1007,9 @@ send_command() {
     "__wait "*)
       sleep "${command#__wait }"
       return
+      ;;
+    "__monitor "*)
+      printf '%s\n' "${command#__monitor }"
       ;;
     "__expect "*)
       wait_for_serial "${command#__expect }"
@@ -1068,7 +1097,7 @@ check_log() {
       exit 1
     fi
   done
-  if grep -q "kernel panic" "$log"; then
+  if panicked_in "$log"; then
     echo "quick_fixture: kernel panic found in $log" >&2
     exit 1
   fi
@@ -1089,7 +1118,7 @@ QEMU_ARGS+=(
   -device "virtio-blk-pci,drive=hd0"
 )
 if [[ -n "${QEMU_NETWORK:-}" ]]; then
-  QEMU_ARGS+=(-nic "$QEMU_NETWORK")
+  QEMU_ARGS+=(-netdev "$QEMU_NETWORK" -device "virtio-net-pci,netdev=net0")
 fi
 
 run_machine "$SERIAL_LOG" "${COMMANDS[@]}"

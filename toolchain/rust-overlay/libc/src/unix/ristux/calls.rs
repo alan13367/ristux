@@ -12,11 +12,14 @@ calls! {
     pwrite(fd: c_int, buffer: *const c_void, len: size_t, at: off_t) -> ssize_t = SYS_pwrite64;
     readv(fd: c_int, parts: *const iovec, count: c_int) -> ssize_t = SYS_readv;
     writev(fd: c_int, parts: *const iovec, count: c_int) -> ssize_t = SYS_writev;
+    preadv(fd: c_int, parts: *const iovec, count: c_int, at: off_t) -> ssize_t = SYS_preadv;
+    pwritev(fd: c_int, parts: *const iovec, count: c_int, at: off_t) -> ssize_t = SYS_pwritev;
     // The mode is only there when a file is created. In a call with a variable number of
     // arguments it is in the same register.
     open(path: *const c_char, flags: c_int, mode: mode_t) -> c_int = SYS_open;
     openat(dir: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int = SYS_openat;
     close(fd: c_int) -> c_int = SYS_close;
+    close_range(first: c_uint, last: c_uint, flags: c_int) -> c_int = SYS_close_range;
     lseek(fd: c_int, offset: off_t, whence: c_int) -> off_t = SYS_lseek;
     dup(fd: c_int) -> c_int = SYS_dup;
     dup2(from: c_int, to: c_int) -> c_int = SYS_dup2;
@@ -55,7 +58,7 @@ calls! {
     fstatfs(fd: c_int, result: *mut statfs) -> c_int = SYS_fstatfs;
     access(path: *const c_char, mode: c_int) -> c_int = SYS_access;
     faccessat(dir: c_int, path: *const c_char, mode: c_int, flags: c_int) -> c_int
-        = SYS_faccessat;
+        = SYS_faccessat2;
     chdir(path: *const c_char) -> c_int = SYS_chdir;
     fchdir(fd: c_int) -> c_int = SYS_fchdir;
     chroot(path: *const c_char) -> c_int = SYS_chroot;
@@ -113,6 +116,7 @@ calls! {
         mask: *const sigset_t
     ) -> c_int = SYS_epoll_pwait + 8;
     eventfd(value: c_uint, flags: c_int) -> c_int = SYS_eventfd2;
+    inotify_init() -> c_int = SYS_inotify_init;
     inotify_init1(flags: c_int) -> c_int = SYS_inotify_init1;
     inotify_add_watch(fd: c_int, path: *const c_char, events: u32) -> c_int
         = SYS_inotify_add_watch;
@@ -123,6 +127,7 @@ calls! {
     timerfd_gettime(fd: c_int, now: *mut itimerspec) -> c_int = SYS_timerfd_gettime;
 
     // Memory
+    memfd_create(name: *const c_char, flags: c_uint) -> c_int = SYS_memfd_create;
     mprotect(addr: *mut c_void, len: size_t, rights: c_int) -> c_int = SYS_mprotect;
     munmap(addr: *mut c_void, len: size_t) -> c_int = SYS_munmap;
     msync(addr: *mut c_void, len: size_t, flags: c_int) -> c_int = SYS_msync;
@@ -130,6 +135,7 @@ calls! {
 
     // Time
     gettimeofday(time: *mut timeval, zone: *mut c_void) -> c_int = SYS_gettimeofday;
+    settimeofday(time: *const timeval, zone: *const timezone) -> c_int = SYS_settimeofday;
     clock_gettime(clock: clockid_t, time: *mut timespec) -> c_int = SYS_clock_gettime;
     clock_settime(clock: clockid_t, time: *const timespec) -> c_int = SYS_clock_settime;
     clock_getres(clock: clockid_t, time: *mut timespec) -> c_int = SYS_clock_getres;
@@ -256,6 +262,47 @@ pub unsafe extern "C" fn mmap(
     offset: off_t,
 ) -> *mut c_void {
     super::finish(syscall!(SYS_mmap, addr, len, rights, flags, fd, offset)) as usize as *mut c_void
+}
+
+/// In C, the last argument is only there with `MREMAP_FIXED`. It is in the same register.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mremap(
+    addr: *mut c_void,
+    len: size_t,
+    new_len: size_t,
+    flags: c_int,
+    new_addr: *mut c_void,
+) -> *mut c_void {
+    super::finish(syscall!(SYS_mremap, addr, len, new_len, flags, new_addr)) as usize as *mut c_void
+}
+
+/// The kernel wants the length of the mask.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn signalfd(fd: c_int, mask: *const sigset_t, flags: c_int) -> c_int {
+    super::finish(syscall!(SYS_signalfd4, fd, mask, 8, flags)) as c_int
+}
+
+/// The position is in two halves for the kernel, of which the second one is 0 here.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn preadv2(
+    fd: c_int,
+    parts: *const iovec,
+    count: c_int,
+    at: off_t,
+    flags: c_int,
+) -> ssize_t {
+    super::finish(syscall!(SYS_preadv2, fd, parts, count, at, 0, flags)) as ssize_t
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pwritev2(
+    fd: c_int,
+    parts: *const iovec,
+    count: c_int,
+    at: off_t,
+    flags: c_int,
+) -> ssize_t {
+    super::finish(syscall!(SYS_pwritev2, fd, parts, count, at, 0, flags)) as ssize_t
 }
 
 #[unsafe(no_mangle)]
@@ -398,52 +445,6 @@ pub unsafe extern "C" fn sleep(seconds: c_uint) -> c_uint {
         0 => 0,
         _ => time.tv_sec as c_uint,
     }
-}
-
-/// Reads or writes at a position, in several parts, one after the other.
-unsafe fn in_parts(
-    parts: *const iovec,
-    count: c_int,
-    mut at: off_t,
-    mut step: impl FnMut(&iovec, off_t) -> ssize_t,
-) -> ssize_t {
-    let mut total = 0;
-    for part in core::slice::from_raw_parts(parts, count.max(0) as usize) {
-        let done = step(part, at);
-        if done < 0 {
-            return if total > 0 { total } else { done };
-        }
-        total += done;
-        at += done as off_t;
-        if (done as usize) < part.iov_len {
-            break;
-        }
-    }
-    total
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn preadv(
-    fd: c_int,
-    parts: *const iovec,
-    count: c_int,
-    at: off_t,
-) -> ssize_t {
-    in_parts(parts, count, at, |part, at| {
-        pread(fd, part.iov_base, part.iov_len, at)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pwritev(
-    fd: c_int,
-    parts: *const iovec,
-    count: c_int,
-    at: off_t,
-) -> ssize_t {
-    in_parts(parts, count, at, |part, at| {
-        pwrite(fd, part.iov_base, part.iov_len, at)
-    })
 }
 
 /// The system call has a time limit with nanoseconds, and a pointer to the mask and its

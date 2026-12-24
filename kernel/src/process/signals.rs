@@ -4,11 +4,15 @@
 //! signals itself before it returns to the program: only it can change its registers,
 //! and it is not in the middle of anything then.
 
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use super::{
     ChildChange, ExitReason, Pid, Process, ProcessState, ProcessTable, ThreadEntry, WaitStatus,
     with_current, with_current_thread, with_table,
 };
 use crate::{
+    fs::{FsResult, PollReady, VfsError},
     sched::{self, Event, WaitError},
     signal::{DEFAULT_HANDLER, IGNORE_HANDLER, Signal},
 };
@@ -411,7 +415,7 @@ pub fn wait_while_stopped() {
         return;
     };
     // Without memory for this, `next_delivery` asks for it again.
-    let _ = sched::wait_without_signals(&[Event::Continue(pid)], || {
+    let _ = sched::wait_without_signals(&[Event::Continue(pid)], None, || {
         let goes_on = with_current(|process| {
             !matches!(process.state, ProcessState::Stopped(_)) || process.must_end()
         });
@@ -569,6 +573,72 @@ pub fn wait_for_signal(signals: u64, deadline: Option<u64>) -> Result<(Signal, C
     let result = sched::wait_for(&[], deadline, take).or_else(|err| take().ok_or(err));
     let _ = with_current_thread(|process, index| process.threads[index].awaited = 0);
     result
+}
+
+/// Takes one of these signals if it waits and is blocked.
+pub fn take_blocked_signal(signals: u64) -> Option<(Signal, Cause)> {
+    with_current_thread(|process, index| {
+        let thread = &mut process.threads[index];
+        let wanted = signals & thread.mask & !UNBLOCKABLE;
+        take_lowest(&mut thread.pending, &mut process.pending, wanted)
+    })
+    .flatten()
+}
+
+/// Makes `File::read` get signals, as with `signalfd`. They are always those of the program
+/// that reads, also after `fork`.
+pub struct SignalFile {
+    /// In programs, the first signal has the lowest bit. Here it is 1.
+    signals: AtomicU64,
+}
+
+impl SignalFile {
+    /// Four words, two of 64 bits, and mostly nothing.
+    const RECORD: usize = 128;
+
+    pub fn new(signals: u64) -> Self {
+        Self {
+            signals: AtomicU64::new(signals),
+        }
+    }
+
+    pub fn set_signals(&self, signals: u64) {
+        self.signals.store(signals, Ordering::Relaxed);
+        if let Some(pid) = super::current_pid() {
+            sched::notify(Event::Continue(pid));
+        }
+    }
+
+    pub fn read(&self, output: &mut [u8]) -> FsResult<usize> {
+        if output.len() < Self::RECORD {
+            return Err(VfsError::Invalid);
+        }
+        let mut done = 0;
+        for record in output.chunks_exact_mut(Self::RECORD) {
+            let signals = self.signals.load(Ordering::Relaxed);
+            let Some((signal, cause)) = take_blocked_signal(signals) else {
+                break;
+            };
+            record.copy_from_slice(&crate::syscall::linux::signal_record(signal, cause));
+            done += Self::RECORD;
+        }
+        if done == 0 {
+            return Err(VfsError::WouldBlock);
+        }
+        Ok(done)
+    }
+
+    pub fn poll(&self) -> PollReady {
+        PollReady {
+            read: pending_signals() & self.signals.load(Ordering::Relaxed) != 0,
+            ..PollReady::default()
+        }
+    }
+
+    /// Every signal to a process announces this.
+    pub fn add_events(&self, events: &mut Vec<Event>) {
+        events.extend(super::current_pid().map(Event::Continue));
+    }
 }
 
 pub fn signal_stack() -> Option<SignalStack> {

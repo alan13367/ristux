@@ -13,6 +13,10 @@ const PANIC_PATIENCE: usize = 1_000_000;
 
 /// Allows the report of a panic to use the console, whoever holds its locks. Returns
 /// false if somebody already reports one.
+pub fn is_panicking() -> bool {
+    IS_PANICKING.load(Ordering::SeqCst)
+}
+
 pub fn start_panic() -> bool {
     !IS_PANICKING.swap(true, Ordering::SeqCst)
 }

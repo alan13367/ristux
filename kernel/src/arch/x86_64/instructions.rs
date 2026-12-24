@@ -46,3 +46,15 @@ pub fn without_interrupts<T>(f: impl FnOnce() -> T) -> T {
     }
     value
 }
+
+/// Without this, an error of the hardware restarts the computer.
+pub fn allow_machine_checks() {
+    const CR4_MCE: u64 = 1 << 6;
+    // SAFETY: the interrupt table has a handler.
+    unsafe {
+        let mut cr4: u64;
+        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+        cr4 |= CR4_MCE;
+        asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
+    }
+}

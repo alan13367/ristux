@@ -389,7 +389,7 @@ fn select_with(count: i32, pointers: [usize; 3], timeout: usize, parts: u64) -> 
 }
 
 /// Reads seconds and a rest, of which `parts` make a second.
-fn read_duration(addr: usize, parts: u64) -> Result<u64, i64> {
+pub(super) fn read_duration(addr: usize, parts: u64) -> Result<u64, i64> {
     let bytes = uaccess::read_array::<16>(addr)?;
     let (seconds, rest) = bytes.split_at(8);
     let number = |bytes: &[u8]| {
@@ -425,17 +425,34 @@ pub(super) fn clock_nanosleep(
     remaining: usize,
 ) -> Result<u64, i64> {
     const TIMER_ABSTIME: i32 = 1;
-    let now = match linux_clock_kind(clock) {
-        Some(LinuxClockKind::Realtime) => crate::time::now_nanos(),
-        Some(LinuxClockKind::Monotonic) => uptime_nanos(),
-        _ => return Err(EINVAL),
-    };
+    let clock = linux_clock_kind(clock).ok_or(EINVAL)?;
+    if matches!(clock, LinuxClockKind::Process | LinuxClockKind::Thread) {
+        return Err(EINVAL);
+    }
     if flags & TIMER_ABSTIME == 0 {
         return nanosleep(request, remaining);
     }
-    let left = read_duration(request, NANOS)?.saturating_sub(now);
     // The end is the same if the call starts again.
-    sleep(uptime_nanos().saturating_add(left), 0)
+    let end = read_duration(request, NANOS)?;
+    match clock {
+        LinuxClockKind::Realtime => sleep_until_wall_time(end),
+        _ => sleep(end, 0),
+    }
+}
+
+/// Somebody can set the clock meanwhile.
+fn sleep_until_wall_time(end: u64) -> Result<u64, i64> {
+    loop {
+        let changes = crate::time::wall_clock_changes();
+        let left = end.saturating_sub(crate::time::now_nanos());
+        let deadline = uptime_nanos().saturating_add(left);
+        let has_changed = || (crate::time::wall_clock_changes() != changes).then_some(());
+        match sched::wait_for(&[Event::Clock], Some(deadline), has_changed) {
+            Ok(()) => {}
+            Err(WaitError::TimedOut) => return Ok(0),
+            Err(err) => return Err(wait_errno(err, Some(deadline), EAGAIN)),
+        }
+    }
 }
 
 fn sleep(deadline: u64, remaining: usize) -> Result<u64, i64> {
@@ -726,7 +743,8 @@ pub(super) fn timer_settime(number: i32, flags: i32, new: usize, old: usize) -> 
         left: timer_delay(first, flags & TIMER_ABSTIME != 0, is_realtime),
         interval,
     };
-    let previous = process::set_timer(number, times).ok_or(EINVAL)?;
+    let is_at_wall_time = is_realtime && flags & TIMER_ABSTIME != 0;
+    let previous = process::set_timer(number, times, is_at_wall_time).ok_or(EINVAL)?;
     if old != 0 {
         write_timer(old, (previous.left, previous.interval))?;
     }
@@ -882,7 +900,8 @@ pub(super) fn timerfd_settime(fd: usize, flags: i32, new: usize, old: usize) -> 
         }
         _ => first,
     };
-    let previous = timer.set(next, interval);
+    let is_at_wall_time = timer.is_realtime && flags & TFD_TIMER_ABSTIME != 0;
+    let previous = timer.set(next, interval, is_at_wall_time);
     if old != 0 {
         write_timer(old, previous)?;
     }

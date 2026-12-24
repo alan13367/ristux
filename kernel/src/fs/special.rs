@@ -1,14 +1,15 @@
-//! Open files that are nowhere in the tree of files: sockets, counters, timers, and
-//! lists of watched files.
+//! Open files that are nowhere in the tree of files: sockets, counters, timers, signals,
+//! and lists of watched files.
 
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
-    FsResult, NodeKind, PollReady, VfsError, counter::Counter, timer::Timer, watch::Watch,
+    FsResult, NodeKind, Notices, PollReady, VfsError, counter::Counter, timer::Timer, watch::Watch,
 };
 use crate::{
     net::{socket, unix},
+    process::SignalFile,
     sched::Event,
 };
 
@@ -19,6 +20,8 @@ pub enum Special {
     Counter(Arc<Counter>),
     Timer(Arc<Timer>),
     Watch(Arc<Watch>),
+    Notices(Arc<Notices>),
+    Signals(Arc<SignalFile>),
 }
 
 /// A number for something that threads wait for with `Event::Special`.
@@ -32,6 +35,8 @@ impl Special {
         match self {
             Self::Counter(counter) => counter.read(output),
             Self::Timer(timer) => timer.read(output),
+            Self::Notices(notices) => notices.read(output),
+            Self::Signals(signals) => signals.read(output),
             // The system calls use the functions of sockets.
             Self::Internet(_) | Self::Unix(_) | Self::Watch(_) => Err(VfsError::Invalid),
         }
@@ -50,6 +55,8 @@ impl Special {
             Self::Unix(socket) => socket.poll(),
             Self::Counter(counter) => counter.poll(),
             Self::Timer(timer) => timer.poll(),
+            Self::Notices(notices) => notices.poll(),
+            Self::Signals(signals) => signals.poll(),
             Self::Watch(watch) => PollReady {
                 read: watch.has_ready(),
                 ..PollReady::default()
@@ -64,7 +71,17 @@ impl Special {
             Self::Unix(socket) => socket.add_events(events),
             Self::Counter(counter) => events.push(Event::Special(counter.id)),
             Self::Timer(timer) => events.push(Event::Special(timer.id)),
+            Self::Notices(notices) => events.push(notices.event()),
+            Self::Signals(signals) => signals.add_events(events),
             Self::Watch(watch) => watch.add_events(events),
+        }
+    }
+
+    /// How many bytes can be read without waiting, if that is known.
+    pub fn readable_bytes(&self) -> FsResult<usize> {
+        match self {
+            Self::Notices(notices) => Ok(notices.readable_bytes()),
+            _ => Err(VfsError::NotTerminal),
         }
     }
 

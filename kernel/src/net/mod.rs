@@ -15,7 +15,10 @@ mod test;
 pub mod unix;
 
 use alloc::{string::String, vec::Vec};
-use core::fmt::{self, Write};
+use core::{
+    fmt::{self, Write},
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use self::{
     datagram::Datagrams,
@@ -23,7 +26,10 @@ use self::{
     interface::{Content, Interface, Packet},
     tcp::{Route, TcpStack},
 };
-use crate::sync::spinlock::SpinLock;
+use crate::{
+    sched::{self, Event},
+    sync::spinlock::SpinLock,
+};
 
 const ICMP_ECHO_REPLY: u8 = 0;
 const ICMP_ECHO_REQUEST: u8 = 8;
@@ -124,7 +130,14 @@ impl EthernetFrame {
     }
 }
 
+/// The network thread looks this often, in milliseconds, in case an interrupt gets lost.
+const LONGEST_SLEEP: u64 = 1000;
+/// And this often if the card gives none.
+const POLL_PAUSE: u64 = 10;
+
 struct Network {
+    /// When the network thread wakes up, if nobody wakes it.
+    wakes_at: u64,
     interface: Interface,
     dhcp: dhcp::Client,
     tcp: TcpStack,
@@ -134,11 +147,25 @@ struct Network {
 impl Network {
     const fn new(device: Device) -> Self {
         Self {
+            wakes_at: 0,
             interface: Interface::new(device),
             dhcp: dhcp::Client::new(),
             tcp: TcpStack::new(),
             datagrams: Datagrams::new(),
         }
+    }
+
+    /// When `check_time` has something to do, or the end of time.
+    fn deadline(&self, now: u64) -> u64 {
+        [
+            self.interface.deadline(now),
+            self.tcp.deadline(),
+            self.dhcp.deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(u64::MAX)
     }
 
     /// Handles what has arrived, and sends what may be sent now.
@@ -279,7 +306,25 @@ fn with_network<T>(f: impl FnOnce(&mut Network, u64) -> T) -> T {
     let mut network = NETWORK.lock();
     let result = f(&mut network, now);
     network.run(now);
+    if network.deadline(now) < network.wakes_at {
+        // The thread sleeps longer than it may now.
+        network.wakes_at = 0;
+        wake();
+    }
     result
+}
+
+/// Lets the network thread look at the card and the time. Interrupts may call this.
+pub fn wake() {
+    sched::notify(Event::Network);
+}
+
+/// How often the card has interrupted.
+static INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn card_interrupt() {
+    INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+    wake();
 }
 
 fn random_u32() -> u32 {
@@ -307,9 +352,60 @@ pub fn init() {
     NETWORK.lock().interface = Interface::new(device);
 }
 
-/// Handles what has arrived, and what is due. The timer calls it.
-pub fn poll_devices() {
-    with_network(|network, now| network.check_time(now));
+/// Starts the thread that handles what arrives, and what is due.
+pub fn start() {
+    if !sched::start_server(serve) {
+        crate::println!("No memory for the network thread.");
+    }
+}
+
+extern "C" fn serve(_: usize) {
+    /// How many interrupts may get lost before nobody waits for them any more.
+    const MOST_LOST: usize = 3;
+    let mut lost = 0;
+    let mut interrupts = 0;
+    let mut was_woken = true;
+    loop {
+        let changes = sched::changes(Event::Network);
+        let now = crate::time::uptime_millis();
+        let count = INTERRUPTS.load(Ordering::Relaxed);
+        if count != interrupts {
+            interrupts = count;
+            lost = 0;
+        }
+        let deadline = {
+            let mut network = NETWORK.lock();
+            // None is needed while this runs.
+            if network.interface.listen(false) && !was_woken && network.interface.has_interrupts() {
+                lost += 1;
+                if lost == MOST_LOST {
+                    crate::println!("Network: the card gives no interrupts.");
+                }
+            }
+            network.check_time(now);
+            network.run(now);
+            let has_interrupts = network.interface.has_interrupts() && lost < MOST_LOST;
+            let longest = if has_interrupts {
+                LONGEST_SLEEP
+            } else {
+                POLL_PAUSE
+            };
+            let has_more = network.interface.listen(true);
+            // More has arrived, or did not fit into one round.
+            let pause = if has_more { 0 } else { longest };
+            network.wakes_at = network.deadline(now).min(now + pause);
+            network.wakes_at
+        };
+        if deadline <= now {
+            was_woken = true;
+            continue;
+        }
+        let result =
+            sched::wait_without_signals(&[Event::Network], Some(deadline * 1_000_000), || {
+                (sched::changes(Event::Network) != changes).then_some(())
+            });
+        was_woken = result.is_ok();
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

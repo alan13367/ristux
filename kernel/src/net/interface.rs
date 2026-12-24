@@ -260,6 +260,28 @@ impl Interface {
 
     /// Asks again for hardware addresses, and gives up at some point. To be called
     /// regularly.
+    /// When something is due without a packet, at the latest.
+    pub fn deadline(&self, now: u64) -> Option<u64> {
+        /// The card gives no interrupt when it has room again.
+        const SEND_PAUSE: u64 = 1;
+        let sending = (!self.outgoing.is_empty()).then_some(now + SEND_PAUSE);
+        let asking = self
+            .neighbors
+            .iter()
+            .filter(|neighbor| matches!(neighbor.state, Reach::Asking { .. }))
+            .map(|neighbor| neighbor.last_asked + ASK_PAUSE);
+        asking.chain(sending).min()
+    }
+
+    /// See `Device`.
+    pub fn listen(&mut self, is_wanted: bool) -> bool {
+        self.device.listen(is_wanted)
+    }
+
+    pub fn has_interrupts(&self) -> bool {
+        self.device.has_interrupts()
+    }
+
     pub fn check_time(&mut self, now: u64) {
         let Some(settings) = self.settings else {
             return;

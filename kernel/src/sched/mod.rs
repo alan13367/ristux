@@ -30,7 +30,7 @@ pub use queue::{Parameters, Policy, ROUND_ROBIN_SLICE, SLICE};
 pub use stack::PAGES as STACK_FRAMES;
 pub use thread::Thread;
 pub use wait::{
-    Event, WaitError, changes, notify, notify_one, notify_some, sleep_until, wait_for,
+    Event, WaitError, changes, notify, notify_one, notify_some, pause, sleep_until, wait_for,
     wait_to_be_chosen, wait_without_signals,
 };
 
@@ -40,7 +40,7 @@ use crate::{
     arch::x86_64::{apic, fpu, gdt, instructions, interrupts},
     memory::paging,
     process::{Memory, Pid},
-    sync::spinlock::{SpinLock, SpinLockGuard},
+    sync::spinlock::{SpinLock, SpinLockGuard, is_panicking},
 };
 
 pub const MAX_CPUS: usize = 8;
@@ -54,8 +54,6 @@ const BALANCE_TIME: u64 = 50_000_000;
 /// After how many comparisons it also takes a thread if that only changes whose turn it
 /// is to share a CPU.
 const ROTATE_ROUNDS: u64 = 4;
-/// How often the first CPU looks after devices.
-const DEVICE_TIME: u64 = 10_000_000;
 /// Timer interrupts do not follow each other faster than this.
 const SHORTEST_TIMER: u64 = 20_000;
 
@@ -177,6 +175,15 @@ impl Cpu {
         instructions::without_interrupts(|| {
             if !ptr::eq(self, this_cpu()) {
                 apic::send_interrupt(self.apic_id.load(Ordering::Relaxed), vector);
+            }
+        });
+    }
+
+    /// The same if the CPU has turned interrupts off.
+    fn send_unmaskable(&self) {
+        instructions::without_interrupts(|| {
+            if !ptr::eq(self, this_cpu()) {
+                apic::send_unmaskable(self.apic_id.load(Ordering::Relaxed));
             }
         });
     }
@@ -325,9 +332,45 @@ pub fn assert_can_sleep() {
     );
 }
 
-/// Only the thread of a program always has something to go on with afterwards.
-fn can_sleep() -> bool {
-    current().is_some_and(Thread::is_program) && !has_locks()
+/// Whether the current thread may sleep. The idle thread of a CPU, which also starts the
+/// system, must not.
+pub fn can_sleep() -> bool {
+    current().is_some_and(|thread| !thread.is_idle()) && !has_locks()
+}
+
+/// Waits until a disk has answered, or some time has passed. `has_interrupts` says that
+/// `Event::Disk` announces it.
+pub fn wait_for_disk(
+    limit_ms: u64,
+    has_interrupts: bool,
+    mut is_done: impl FnMut() -> bool,
+) -> bool {
+    /// Going to sleep and waking up takes about as long.
+    const PATIENCE: u64 = 10_000;
+    /// How often to look without an interrupt, which could have been lost.
+    const LONGEST_SLEEP: u64 = 100_000_000;
+    if !has_interrupts || !can_sleep() {
+        return poll_until(limit_ms, is_done);
+    }
+    let start = crate::time::uptime_nanos();
+    while crate::time::uptime_nanos() - start < PATIENCE {
+        if is_done() {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    loop {
+        let now = crate::time::uptime_nanos();
+        let left = (start + limit_ms * 1_000_000).saturating_sub(now);
+        let deadline = now + left.min(LONGEST_SLEEP);
+        let check = || is_done().then_some(());
+        match wait_without_signals(&[Event::Disk], Some(deadline), check) {
+            Ok(()) => return true,
+            Err(WaitError::OutOfMemory) => return poll_until(left / 1_000_000, is_done),
+            Err(_) if left == 0 => return is_done(),
+            Err(_) => {}
+        }
+    }
 }
 
 /// Runs the handler of a device, which must not sleep.
@@ -536,6 +579,21 @@ pub fn parameters(thread: &Arc<Thread>) -> Parameters {
         .find(|other| Arc::ptr_eq(other, thread))
         .or(queue.current())
         .unwrap_or(Parameters::DEFAULT)
+}
+
+/// Starts a thread of the kernel that others wait for, so that it comes before them.
+/// Returns false if there is no memory for it.
+pub fn start_server(work: extern "C" fn(usize)) -> bool {
+    let Some(thread) = Thread::for_kernel(work, 0) else {
+        return false;
+    };
+    let parameters = Parameters {
+        nice: -15,
+        ..Parameters::DEFAULT
+    };
+    set_parameters(&thread, parameters);
+    start(thread);
+    true
 }
 
 pub fn set_parameters(thread: &Arc<Thread>, parameters: Parameters) {
@@ -830,14 +888,9 @@ fn set_timer(at: u64) {
     }
 }
 
-/// Called by the timer interrupt of each CPU. The first one also calls `drive_devices`
-/// regularly.
-pub fn handle_timer(drive_devices: impl FnOnce()) {
-    static DEVICES_AT: AtomicU64 = AtomicU64::new(0);
-
+/// Called by the timer interrupt of each CPU.
+pub fn handle_timer() {
     if !is_ready() {
-        drive_devices();
-        interrupts::set_timer(DEVICE_TIME);
         return;
     }
     let now = crate::time::uptime_nanos();
@@ -845,13 +898,7 @@ pub fn handle_timer(drive_devices: impl FnOnce()) {
     cpu.timer.store(u64::MAX, Ordering::Relaxed);
     timer::wake_expired(now);
     if cpu.index() == 0 {
-        // The old timer comes regularly by itself.
-        if now >= DEVICES_AT.load(Ordering::Relaxed) || !interrupts::uses_apic() {
-            DEVICES_AT.store(now + DEVICE_TIME, Ordering::Relaxed);
-            drive_devices();
-            load::update(now);
-        }
-        set_timer(DEVICES_AT.load(Ordering::Relaxed));
+        set_timer(load::update(now));
     }
     if !cpu.is_idle() {
         check_turn(cpu, now);
@@ -950,6 +997,10 @@ pub fn halt_others() {
     if is_ready() {
         for cpu in online() {
             cpu.send(HALT_VECTOR);
+            if is_panicking() {
+                // Also if it waits for something with interrupts off.
+                cpu.send_unmaskable();
+            }
         }
     }
 }
