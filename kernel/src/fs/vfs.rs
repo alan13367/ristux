@@ -1788,6 +1788,7 @@ impl Vfs {
         Ok(())
     }
 
+    /// Adds a file whose contents stay where the boot loader put them.
     fn add_boot_file(&mut self, path: &str, bytes: &'static [u8]) -> FsResult<()> {
         let (dir, name) = path.rsplit_once('/').ok_or(VfsError::Invalid)?;
         self.ensure_directory(dir)?;
@@ -2084,11 +2085,6 @@ fn set_up(vfs: &mut Vfs, initrd: &Initrd) -> FsResult<()> {
         vfs.create(at.as_str().into(), content, 0o777, Credentials::root())?;
     }
     Ok(())
-}
-
-/// Adds a file whose contents stay where the boot loader put them.
-pub fn add_boot_file(path: &str, data: &'static [u8]) -> FsResult<()> {
-    with_vfs(|vfs| vfs.add_boot_file(path, data))
 }
 
 /// The root device: `root=` on the kernel command line, or the whole system disk.

@@ -1,7 +1,17 @@
 //! The disks of the computer, whatever drives them.
 
-use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::btree_map::{BTreeMap, Entry},
+    format,
+    string::String,
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
 use core::{
+    iter,
+    ops::Range,
     ptr,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
@@ -226,39 +236,121 @@ pub fn init(boot_info: &BootInfo) {
         for disk in all() {
             disk.set_read_only(true);
         }
-        add(Found {
-            bus: Bus::Memory,
-            sectors: (module.size() / SECTOR) as u64,
-            model: String::new(),
-            identity: None,
-            // The frame allocator keeps module memory reserved.
-            driver: Box::new(MemoryDisk {
-                base: phys_to_virt(module.start as usize),
+        // The frame allocator keeps module memory reserved.
+        let image = Image {
+            base: phys_to_virt(module.start as usize),
+        };
+        let add_memory = |model: &str, driver| {
+            add(Found {
+                bus: Bus::Memory,
+                sectors: (module.size() / SECTOR) as u64,
+                model: model.into(),
+                identity: None,
+                driver,
+            });
+        };
+        let (sectors, changes) = ((module.size() / SECTOR) as u64, BTreeMap::new());
+        add_memory(
+            "Running system",
+            Box::new(MemoryDisk {
+                image,
+                sectors,
+                changes,
             }),
-        });
+        );
+        // As it was made, so that it can be installed at any time.
+        add_memory("System to install", Box::new(image));
     }
     if first().is_none() {
         crate::println!("No disk was found.");
     }
 }
 
-/// Changes to it are lost at power-off.
-struct MemoryDisk {
+/// The disk image that the boot loader has put into memory.
+#[derive(Clone, Copy)]
+struct Image {
     base: usize,
 }
 
-impl Driver for MemoryDisk {
+impl Driver for Image {
     fn read(&mut self, sector: u64, output: &mut [u8]) -> Result<(), BlockError> {
         let source = (self.base + sector as usize * SECTOR) as *const u8;
-        // SAFETY: the sectors are inside of the image, which stays mapped.
+        // SAFETY: the sectors are inside of the image, which stays mapped, and nobody changes it.
         unsafe { ptr::copy_nonoverlapping(source, output.as_mut_ptr(), output.len()) };
         Ok(())
     }
 
+    fn write(&mut self, _sector: u64, _input: &[u8]) -> Result<(), BlockError> {
+        Err(BlockError::ReadOnly)
+    }
+
+    fn flush(&mut self) -> Result<(), BlockError> {
+        Ok(())
+    }
+}
+
+/// How much of the image is replaced at a time, like the blocks of the file system.
+const PIECE_SECTORS: u64 = 8;
+type Piece = [u8; PIECE_SECTORS as usize * SECTOR];
+
+/// An image with changes, which are lost at power-off.
+struct MemoryDisk {
+    image: Image,
+    sectors: u64,
+    changes: BTreeMap<u64, Box<Piece>>,
+}
+
+/// The pieces that some sectors are in: their numbers, where the sectors start in them, and which
+/// bytes of the whole these are.
+fn pieces(sector: u64, bytes: usize) -> impl Iterator<Item = (u64, usize, Range<usize>)> {
+    let mut done = 0;
+    iter::from_fn(move || {
+        let (piece, skip) = {
+            let at = sector + (done / SECTOR) as u64;
+            (at / PIECE_SECTORS, (at % PIECE_SECTORS) as usize * SECTOR)
+        };
+        let part = done..bytes.min(done + size_of::<Piece>() - skip);
+        done = part.end;
+        (!part.is_empty()).then_some((piece, skip, part))
+    })
+}
+
+impl Driver for MemoryDisk {
+    fn read(&mut self, sector: u64, output: &mut [u8]) -> Result<(), BlockError> {
+        for (piece, skip, part) in pieces(sector, output.len()) {
+            let output = &mut output[part];
+            match self.changes.get(&piece) {
+                Some(changed) => output.copy_from_slice(&changed[skip..skip + output.len()]),
+                None => {
+                    let first = piece * PIECE_SECTORS + (skip / SECTOR) as u64;
+                    self.image.read(first, output)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn write(&mut self, sector: u64, input: &[u8]) -> Result<(), BlockError> {
-        let target = (self.base + sector as usize * SECTOR) as *mut u8;
-        // SAFETY: as above, and only the holder of `self` changes it.
-        unsafe { ptr::copy_nonoverlapping(input.as_ptr(), target, input.len()) };
+        for (piece, skip, part) in pieces(sector, input.len()) {
+            let changed = match self.changes.entry(piece) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let mut old = Vec::new();
+                    // Programs can write more than there is memory.
+                    old.try_reserve_exact(size_of::<Piece>())
+                        .map_err(|_| BlockError::IoError)?;
+                    old.resize(size_of::<Piece>(), 0);
+                    // The image can end in the middle of the last piece.
+                    let first = piece * PIECE_SECTORS;
+                    let left = self.sectors.saturating_sub(first) as usize * SECTOR;
+                    let there = left.min(size_of::<Piece>());
+                    self.image.read(first, &mut old[..there])?;
+                    let old = old.into_boxed_slice().try_into();
+                    entry.insert(old.map_err(|_| BlockError::IoError)?)
+                }
+            };
+            changed[skip..skip + part.len()].copy_from_slice(&input[part]);
+        }
         Ok(())
     }
 

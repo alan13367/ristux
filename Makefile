@@ -25,7 +25,7 @@ ISO_INITRD := $(ISO_DIR)/boot/initrd.bin
 ISO_IMAGE := build/ristux.iso
 DISK_IMAGE := build/disk.img
 INSTALLER_ISO_DIR := build/installer-iso
-INSTALLER_INITRD := build/installer/initrd.bin
+LIVE_IMAGE := build/installer/root.img
 INSTALLER_ISO_IMAGE := build/ristux-installer.iso
 INSTALLED_GRUB_CFG := build/install/grub.cfg
 INSTALLED_BOOT_INITRD := build/install/boot-initrd.bin
@@ -51,14 +51,14 @@ USERLAND_RS_SRC := \
 	$(wildcard userland/src/*.rs) \
 	$(wildcard userland/src/bin/*.rs) \
 	targets/x86_64-unknown-ristux.json
-USERLAND_RS_BINS := init sh cat echo mount umount loadkeys login ristux_install fdisk fs_check disk_check perm_check proc_check ipc_check tty_check input_check sound_check net_check mem_check sys_check break_check su sudo passwd users shutdown ip loopback_check ssh_banner pty_shell_check sig_demo edit ansi_demo pkg ar pkgconf make toolchain rustc cargo rustdoc ristux_ld rust_host_probe rustc_metadata_probe ls pwd udp
+USERLAND_RS_BINS := init sh cat echo mount umount loadkeys login fdisk fs_check disk_check perm_check proc_check ipc_check tty_check input_check sound_check net_check mem_check sys_check break_check su sudo passwd users shutdown ip loopback_check ssh_banner pty_shell_check sig_demo edit ansi_demo pkg ar pkgconf make toolchain rustc cargo rustdoc ristux_ld rust_host_probe rustc_metadata_probe ls pwd udp
 USERLAND_RS_STAMP := build/userland/.rust-stamp
 ROOTFS_BUILDER := build/build_rootfs
 EXT2_DISK_BUILDER := build/build_ext2_disk
 VM_DISK_BUILDER := build/build_vm_disk
 PACKAGE_TAR_BUILDER := build/build_package_tar
 ROOTFS_MANIFEST := rootfs/manifest.txt
-INSTALLER_ROOTFS_MANIFEST := rootfs/installer-manifest.txt
+LIVE_ROOTFS_MANIFEST := rootfs/live-manifest.txt
 INSTALLED_BOOT_INITRD_MANIFEST := rootfs/installed-boot-manifest.txt
 ROOTFS_BASE_PACKAGE_DIR := rootfs/packages/base-files
 ROOTFS_BASE_PACKAGE_INPUTS := $(shell find $(ROOTFS_BASE_PACKAGE_DIR) -type f 2>/dev/null | sort)
@@ -98,7 +98,7 @@ RUST_OVERLAY_INPUTS := $(shell find $(RUST_OVERLAY_TREE) -type f -not -path '*/p
 RISTUX_STD_DIR := build/ristux-std
 RISTUX_STD_STAMP := build/ristux-std.stamp
 PROGRAMS_STAMP := build/programs.stamp
-PROGRAMS_INPUTS := $(shell find programs -type f -not -path 'programs/target/*' 2>/dev/null)
+PROGRAMS_INPUTS := $(shell find programs userland/src/disk_install -type f -not -path 'programs/target/*' 2>/dev/null)
 PORTS_STAMP := build/ports.stamp
 PORTS_INPUTS := $(shell find toolchain/ports programs/regex -type f 2>/dev/null)
 FOR_RISTUX_INPUTS := scripts/build_for_ristux.sh userland/src/bin/ristux_ld.rs scripts/drop_stale_rust_target.sh scripts/lib/ristux_rustc.sh scripts/lib/no_c.sh
@@ -295,9 +295,10 @@ $(GRUB_CORE_IMG): $(GRUB_EMBEDDED_CFG)
 $(ESP_IMAGE): scripts/build_esp_image.sh $(GRUB_EMBEDDED_CFG)
 	GRUB_MKIMAGE="$(GRUB_MKIMAGE)" GRUB_EFI_DIR="$(GRUB_EFI_DIR)" scripts/build_esp_image.sh $@ $(GRUB_EMBEDDED_CFG)
 
-$(INSTALLER_INITRD): $(ROOTFS_BUILDER) $(INSTALLER_ROOTFS_MANIFEST) $(USERLAND_RS_STAMP) $(GRUB_BOOT_IMG) $(GRUB_CORE_IMG) $(ESP_IMAGE)
+# The system on installation media, which also has GRUB for the disks.
+$(LIVE_IMAGE): $(DISK_IMAGE) $(LIVE_ROOTFS_MANIFEST) $(GRUB_BOOT_IMG) $(GRUB_CORE_IMG) $(ESP_IMAGE)
 	mkdir -p $(@D)
-	$(ROOTFS_BUILDER) $@ $(INSTALLER_ROOTFS_MANIFEST)
+	$(EXT2_DISK_BUILDER) $@ $(ROOTFS_MANIFEST) $(ISO_KERNEL) $(INSTALLED_BOOT_INITRD) $(INSTALLED_GRUB_CFG) $(LIVE_ROOTFS_MANIFEST)
 
 $(INSTALLER_GRUB_CFG): Makefile
 	mkdir -p $(@D)
@@ -306,10 +307,11 @@ $(INSTALLER_GRUB_CFG): Makefile
 	  'set default=0' \
 	  'terminal_output console' \
 	  '' \
-	  'menuentry "Install ristux" {' \
-	  '    multiboot2 /boot/ristux.elf ristux.mode=install' \
+	  'menuentry "Ristux" {' \
+	  '    echo "Loading Ristux into memory..."' \
+	  '    multiboot2 /boot/ristux.elf ristux.mode=live' \
 	  '    module2 /boot/initrd.bin initrd' \
-	  '    module2 /boot/root.img rootimage' \
+	  '    module2 /boot/root.img rootdisk' \
 	  '}' > $@
 
 check-multiboot: $(ISO_KERNEL)
@@ -319,17 +321,17 @@ iso: check-multiboot $(ISO_INITRD) $(DISK_IMAGE)
 	mkdir -p build
 	$(GRUB_MKRESCUE) -o $(ISO_IMAGE) $(ISO_DIR)
 
-installer-iso: check-multiboot $(INSTALLER_INITRD) $(INSTALLER_GRUB_CFG) $(DISK_IMAGE)
+installer-iso: check-multiboot $(INSTALLED_BOOT_INITRD) $(INSTALLER_GRUB_CFG) $(LIVE_IMAGE)
 	rm -rf $(INSTALLER_ISO_DIR)
 	mkdir -p $(INSTALLER_ISO_DIR)/boot/grub
 	cp $(ISO_KERNEL) $(INSTALLER_ISO_DIR)/boot/ristux.elf
-	cp $(INSTALLER_INITRD) $(INSTALLER_ISO_DIR)/boot/initrd.bin
-	cp $(DISK_IMAGE) $(INSTALLER_ISO_DIR)/boot/root.img
+	cp $(INSTALLED_BOOT_INITRD) $(INSTALLER_ISO_DIR)/boot/initrd.bin
+	cp $(LIVE_IMAGE) $(INSTALLER_ISO_DIR)/boot/root.img
 	cp $(INSTALLER_GRUB_CFG) $(INSTALLER_ISO_DIR)/boot/grub/grub.cfg
 	$(GRUB_MKRESCUE) -o $(INSTALLER_ISO_IMAGE) $(INSTALLER_ISO_DIR)
 
-usb-image: check-multiboot $(INSTALLED_BOOT_INITRD) $(INSTALLER_INITRD) $(DISK_IMAGE)
-	GRUB_MKIMAGE="$(GRUB_MKIMAGE)" GRUB_EFI_DIR="$(GRUB_EFI_DIR)" scripts/build_usb_image.sh $(USB_IMAGE) $(ISO_KERNEL) $(INSTALLED_BOOT_INITRD) $(INSTALLER_INITRD) $(DISK_IMAGE)
+usb-image: check-multiboot $(INSTALLED_BOOT_INITRD) $(LIVE_IMAGE)
+	GRUB_MKIMAGE="$(GRUB_MKIMAGE)" GRUB_EFI_DIR="$(GRUB_EFI_DIR)" scripts/build_usb_image.sh $(USB_IMAGE) $(ISO_KERNEL) $(INSTALLED_BOOT_INITRD) $(LIVE_IMAGE)
 
 vm-blank:
 	mkdir -p build

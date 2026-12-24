@@ -2,7 +2,9 @@
 
 pub mod args;
 pub mod dates;
+pub mod devices;
 pub mod disks;
+pub mod fat;
 pub mod format;
 pub mod glob;
 pub mod http;

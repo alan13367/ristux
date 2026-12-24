@@ -26,8 +26,8 @@ known problems are in `docs/roadmap.md`. The special strength is to be coding ag
 | Take a new version of one of those, and test it | `make update-port NAME=yawl` |
 | Full ISO (`build/ristux.iso`) | `make iso` |
 | Build the system as an ext2 disk image | `make disk` (or `make rootfs`) |
-| Build installer ISO for BIOS | `make installer-iso` (needs GRUB's `x86_64-efi` modules) |
-| Build UEFI USB image that runs from memory or installs | `make usb-image` (needs GRUB's `x86_64-efi` modules) |
+| Build installation ISO for BIOS | `make installer-iso` (needs GRUB's `x86_64-efi` modules) |
+| Build UEFI USB image that tries or installs the system | `make usb-image` (needs GRUB's `x86_64-efi` modules) |
 | Build installed VM raw/qcow2 image | `make vm-image` / `make vm-qcow2` |
 | Verify Multiboot2 | `make check-multiboot` |
 | Run in QEMU (with display) | `make run` |
@@ -47,9 +47,10 @@ known problems are in `docs/roadmap.md`. The special strength is to be coding ag
 - **Core subsystems:** process/scheduler/signals, x86_64 paging and address spaces, VFS/ext2/initrd, TTY/PTY, IPC, security credentials, sockets/TCP/UDP, VirtIO block/net, PCI, framebuffer/VGA/serial/keyboard.
 - **Userspace ABI:** Linux-like x86_64 `syscall` ABI documented in `docs/abi.md`; statically linked ELF64 ET_EXEC is the supported baseline.
 - **Commands:** `programs/` holds those that use `std`, such as the shell (`bash`, also as `sh`), `grep`, `curl`, and `git` (`programs/git`). `toolchain/ports/ports.txt` names those of others: ripgrep, fd, coreutils, findutils, jaq, and Yawl. Both are compiled on the host with LLVM for `x86_64-unknown-ristux`. See `docs/commands.md`.
-- **Userland:** system tools, the installer, and the checks in `userland/src/bin/`, without `std`; built by the Makefile for `x86_64-unknown-none`. A new command belongs in `programs/`, unless the installer needs it.
+- **Userland:** system tools and the checks in `userland/src/bin/`, without `std`; built by the Makefile for `x86_64-unknown-none`. A new command belongs in `programs/`.
+- **Installer:** `programs/src/bin/ristux-setup/`. Media start the whole system in memory with `ristux.mode=live`, and `init` runs the setup there. `/dev/ram1` is the untouched image that gets installed. Run `scripts/quick_fixture.sh install` after changing it, `init`, or `disk_install`.
 - **In-OS toolchain:** the rootfs ships `rustc` and Cargo built from the official source at the release in `toolchain/rust-version`, plus the Rust linker `ristux-ld` and Rust `ssh`. `/bin/rustdoc` is a stub. HTTPS and crates.io access do not work yet. See `docs/toolchain.md`.
-- **Rootfs:** `tools/build_rootfs.rs` turns a manifest into an initrd, and `tools/build_ext2_disk.rs` turns `rootfs/manifest.txt` into the disk image with the whole system; package metadata is also manifest-driven. The installer has its own small initrd, and gets the root image as the boot module `rootimage`. The ISO and installed systems boot with a tiny `/boot/initrd.bin` and mount the partition named by `root=PARTUUID=`.
+- **Rootfs:** `tools/build_rootfs.rs` turns a manifest into an initrd, and `tools/build_ext2_disk.rs` turns `rootfs/manifest.txt` into the disk image with the whole system; package metadata is also manifest-driven. `rootfs/live-manifest.txt` adds the boot loader to the image on installation media. The ISO and installed systems boot with a tiny `/boot/initrd.bin` and mount the partition named by `root=PARTUUID=`.
 - **Persistent storage:** `userland/src/disk_install/` lays out an installed disk (GPT, GRUB for BIOS and UEFI, ext2 grown to the partition); the installer and `tools/build_vm_disk.rs` share it. Check images with `e2fsck -fn`.
 - **No `cargo test`:** verification is done via the QEMU smoke test and the kernel’s built-in self-test harness.
 

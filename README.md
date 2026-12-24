@@ -81,7 +81,7 @@ turn: it breaks one system call after the other, and one of them has to fail eac
 | --- | --- |
 | `kernel/` | The kernel, including the Multiboot2 boot code |
 | `programs/` | The shell and commands that use the standard library |
-| `userland/` | System tools, installer, linker, and checks, without the standard library |
+| `userland/` | System tools, linker, and checks, without the standard library |
 | `toolchain/` | Changes to Rust's `std`, `libc`, and Cargo, the SSH and Git helpers, and programs of others (`ports/`) |
 | `rootfs/` | Files and manifests for the system image |
 | `tools/` | Image builders that run on the host |

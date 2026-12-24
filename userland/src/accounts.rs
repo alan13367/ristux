@@ -262,14 +262,10 @@ fn save(path: &[u8]) -> bool {
 
 /// Writes `/etc/passwd`, `/etc/group` or `/etc/shadow`.
 pub fn write_account_file(path: &[u8], data: &[u8]) -> bool {
-    // Without the first slash, this is about the system in the current directory,
-    // which is being installed.
-    let is_relative = !path.starts_with(b"/");
-    let here = |path: &'static [u8]| if is_relative { &path[1..] } else { path };
-    if path != here(SHADOW) {
+    if path != SHADOW {
         return replace_file(path, data, 0, 0o644);
     }
-    let groups = read_file(here(GROUP)).unwrap_or_default();
+    let groups = read_file(GROUP).unwrap_or_default();
     let group = find_group(&groups, SHADOW_GROUP).unwrap_or(0);
     replace_file(path, data, group, SHADOW_MODE)
 }

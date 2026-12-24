@@ -20,6 +20,25 @@ TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-120}"
 EXPECT_TIMEOUT="${RISTUX_QUICK_EXPECT_TIMEOUT:-900}"
 REBUILD="${RISTUX_QUICK_REBUILD:-1}"
 
+# This one starts its own computers, from the media that people get.
+if [[ "$SCENARIO" == install ]]; then
+  if [[ "$REBUILD" != 0 ]]; then
+    make usb-image installer-iso
+  fi
+  runs=()
+  for run in "uefi build/ristux-usb.img" "bios build/ristux-installer.iso" \
+    "cancel build/ristux-usb.img" "answers build/ristux-usb.img"; do
+    # shellcheck disable=SC2086
+    python3 -I scripts/check_install.py $run &
+    runs+=($!)
+  done
+  status=0
+  for run in "${runs[@]}"; do
+    wait "$run" || status=1
+  done
+  exit "$status"
+fi
+
 if [[ -z "$QEMU_FLAGS" ]]; then
   QEMU_FLAGS="-m 2048M -smp 4 -cpu max"
 fi

@@ -177,7 +177,12 @@ pub fn size() -> [u16; 4] {
 }
 
 pub fn write_fmt(args: fmt::Arguments<'_>) {
-    let _ = WRITER.lock().write_fmt(args);
+    let mut writer = WRITER.lock();
+    let _ = match &mut writer.terminal {
+        Some(terminal) if !spinlock::is_panicking() => terminal.write_message(args),
+        _ => writer.write_fmt(args),
+    };
+    drop(writer);
     changed();
 }
 

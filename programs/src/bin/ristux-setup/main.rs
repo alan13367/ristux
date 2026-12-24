@@ -1,0 +1,578 @@
+//! The first thing that a computer shows when it starts from the installer: it tries or
+//! installs Ristux.
+
+extern crate alloc;
+
+mod computer;
+#[path = "../../../../userland/src/disk_install/mod.rs"]
+mod disk_install;
+mod install;
+mod pages;
+mod screen;
+
+use std::{
+    fs,
+    process::{Command, ExitCode},
+    time::{Duration, Instant},
+};
+
+use ristux_programs::describe;
+
+use computer::Disk;
+use install::Settings;
+use pages::{Direction, Event, Field, Item, Mark, Page, Row, ask, show_progress};
+use screen::Screen;
+
+const HELP: &str = "\
+Usage: ristux-setup [--answers FILE]
+Try or install Ristux, on a computer that was started from the installer.
+
+      --answers FILE  install without questions. The file has lines with
+                      keyboard=, disk=, erase= with the name of the disk again,
+                      user=, host=, password=, and then=restart or poweroff
+      --help          display this help and exit
+      --version       output version information and exit
+";
+
+/// The layouts of the kernel, by the names that `loadkeys` has for them.
+const KEYBOARDS: [(&str, &str); 3] = [
+    ("us", "English (US)"),
+    ("es", "Spanish"),
+    ("es-mac", "Spanish, on a keyboard of Apple"),
+];
+
+/// Tells `init` to start a session, instead of this program again.
+const TRY: u8 = 10;
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let result = match arguments[..] {
+        ["--help"] => {
+            print!("{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        ["--version"] => {
+            println!("ristux-setup {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        [] => check_start().and_then(|()| talk()),
+        ["--answers", file] => check_start().and_then(|()| follow(file)),
+        _ => {
+            eprint!("{HELP}");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(status) => ExitCode::from(status),
+        Err(message) => {
+            eprintln!("ristux-setup: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// A running system would destroy itself.
+fn check_start() -> Result<(), String> {
+    let line = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    // SAFETY: this only asks.
+    let is_root = unsafe { libc::geteuid() } == 0;
+    match line
+        .split_whitespace()
+        .any(|word| word == "ristux.mode=live")
+    {
+        false => Err("start the computer from the installer first".to_owned()),
+        true if !is_root => Err("only root can install a system".to_owned()),
+        true => Ok(()),
+    }
+}
+
+/// Installs with the answers in a file.
+fn follow(path: &str) -> Result<u8, String> {
+    let text = fs::read_to_string(path).map_err(|err| format!("{path}: {}", describe(&err)))?;
+    let mut settings = Settings {
+        keyboard: keyboard().unwrap_or_else(|| KEYBOARDS[0].0.to_owned()),
+        host: "ristux".to_owned(),
+        ..Settings::default()
+    };
+    let (mut erase, mut then) = (String::new(), String::new());
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (name, value) = line.split_once('=').ok_or(format!("no answer: {line}"))?;
+        let place = match name {
+            "keyboard" => &mut settings.keyboard,
+            "disk" => &mut settings.disk,
+            "erase" => &mut erase,
+            "user" => &mut settings.user,
+            "host" => &mut settings.host,
+            "password" => &mut settings.password,
+            "then" => &mut then,
+            _ => return Err(format!("unknown question: {name}")),
+        };
+        value.clone_into(place);
+    }
+    let is_known = |name: &str| KEYBOARDS.iter().any(|(known, _)| *known == name);
+    let problem = if !computer::disks()
+        .iter()
+        .any(|disk| disk.name == settings.disk)
+    {
+        "no such disk"
+    } else if erase != settings.disk {
+        "erase= has to say the name of the disk"
+    } else if !is_known(&settings.keyboard) {
+        "no such keyboard"
+    } else if !install::is_user_name(&settings.user) || settings.user == "root" {
+        "user= has no name for a user"
+    } else if !install::is_host_name(&settings.host) {
+        "host= has no name for a computer"
+    } else if settings.password.is_empty() {
+        "password= is missing"
+    } else {
+        ""
+    };
+    if !problem.is_empty() {
+        return Err(problem.to_owned());
+    }
+    let mut last = String::new();
+    install::install(&settings, &mut |what, _| {
+        if what != last {
+            println!("{what}...");
+            what.clone_into(&mut last);
+        }
+    })?;
+    println!("Ristux is installed on {}.", settings.disk);
+    if matches!(&*then, "restart" | "poweroff") {
+        leave(if then == "restart" {
+            "reboot"
+        } else {
+            "poweroff"
+        });
+    }
+    Ok(0)
+}
+
+/// Restarts the computer, or turns it off.
+fn leave(command: &str) {
+    if Command::new(command)
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        // This program is ended soon.
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+const SET_KEYBOARD: libc::c_ulong = 0x5281;
+const GET_KEYBOARD: libc::c_ulong = 0x5280;
+
+fn keyboard() -> Option<String> {
+    let mut name = [0u8; 16];
+    // SAFETY: the kernel writes up to 16 bytes.
+    let result = unsafe { libc::ioctl(0, GET_KEYBOARD as _, name.as_mut_ptr()) };
+    let end = name
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(name.len());
+    let name = str::from_utf8(&name[..end]).ok()?;
+    (result >= 0).then(|| name.to_owned())
+}
+
+fn set_keyboard(name: &str) {
+    let mut bytes = [0u8; 16];
+    bytes[..name.len()].copy_from_slice(name.as_bytes());
+    // SAFETY: the kernel reads 16 bytes.
+    unsafe { libc::ioctl(0, SET_KEYBOARD as _, bytes.as_ptr()) };
+}
+
+/// All answers so far, so that going back shows them again.
+struct Talk {
+    screen: Screen,
+    settings: Settings,
+    repeated: String,
+    disks: Vec<Disk>,
+}
+
+fn item(name: &str, detail: &str) -> Item {
+    Item {
+        name: name.to_owned(),
+        detail: detail.to_owned(),
+        problem: None,
+    }
+}
+
+fn choice(items: Vec<Item>, chosen: usize) -> Field {
+    Field::Choice {
+        label: String::new(),
+        items,
+        chosen,
+    }
+}
+
+fn talk() -> Result<u8, String> {
+    let screen = Screen::open().map_err(|err| describe(&err))?;
+    let mut talk = Talk {
+        screen,
+        settings: Settings {
+            keyboard: keyboard().unwrap_or_else(|| KEYBOARDS[0].0.to_owned()),
+            host: "ristux".to_owned(),
+            ..Settings::default()
+        },
+        repeated: String::new(),
+        disks: Vec::new(),
+    };
+    loop {
+        match talk.welcome() {
+            0 => talk.install(),
+            1 => return Ok(TRY),
+            2 => leave("reboot"),
+            _ => leave("poweroff"),
+        }
+    }
+}
+
+impl Talk {
+    fn welcome(&mut self) -> usize {
+        let mut page = Page {
+            title: "Welcome to Ristux".to_owned(),
+            text: "This computer runs Ristux from memory now. Nothing has been changed on its \
+                   disks."
+                .to_owned(),
+            next: "Continue".to_owned(),
+            fields: vec![choice(
+                vec![
+                    item(
+                        "Install Ristux",
+                        "Asks a few questions. Nothing is written before the last one.",
+                    ),
+                    item(
+                        "Try Ristux",
+                        "Opens a shell. Log out to come back here. All changes are lost.",
+                    ),
+                    item("Restart", ""),
+                    item("Turn off", ""),
+                ],
+                0,
+            )],
+            ..Page::default()
+        };
+        ask(&mut self.screen, &mut page, |_, _| {});
+        page.chosen(0)
+    }
+
+    /// One page after the other, until the system is installed or the user goes back to the
+    /// first page.
+    fn install(&mut self) {
+        let steps = [
+            Self::ask_keyboard,
+            Self::show_computer,
+            Self::check_network,
+            Self::ask_disk,
+            Self::ask_user,
+            Self::confirm,
+            Self::run,
+        ];
+        let mut at = 0;
+        let mut direction = Direction::Next;
+        while at < steps.len() {
+            // A page without a question goes on in the same direction.
+            direction = steps[at](self, direction);
+            match direction {
+                Direction::Next => at += 1,
+                Direction::Back if at == 0 => return,
+                Direction::Back => at -= 1,
+            }
+        }
+    }
+
+    fn page(step: usize, title: &str, text: &str, fields: Vec<Field>) -> Page {
+        Page {
+            step: Some(step),
+            title: title.to_owned(),
+            text: text.to_owned(),
+            fields,
+            next: "Continue".to_owned(),
+            has_back: true,
+            problem: None,
+        }
+    }
+
+    fn ask_keyboard(&mut self, _: Direction) -> Direction {
+        let current = &self.settings.keyboard;
+        let chosen = KEYBOARDS.iter().position(|(name, _)| name == current);
+        let items = KEYBOARDS.iter().map(|(_, title)| item(title, ""));
+        let mut page = Self::page(
+            0,
+            "Which keyboard do you have?",
+            "The layout changes at once. Type something below to see whether it is right.",
+            vec![
+                choice(items.collect(), chosen.unwrap_or(0)),
+                Field::text("Try it here", "", "for example: @ # - _ / \\ | ~ ñ"),
+            ],
+        );
+        let direction = ask(&mut self.screen, &mut page, |page, event| {
+            if event == Event::Changed(0) {
+                set_keyboard(KEYBOARDS[page.chosen(0)].0);
+            }
+        });
+        KEYBOARDS[page.chosen(0)]
+            .0
+            .clone_into(&mut self.settings.keyboard);
+        direction
+    }
+
+    fn show_computer(&mut self, _: Direction) -> Direction {
+        self.disks = computer::disks();
+        let rows = computer::report(&self.disks);
+        let count = |mark| rows.iter().filter(|row| row.mark == mark).count();
+        let text = match (count(Mark::Bad), count(Mark::Warning)) {
+            (0, 0) => "Everything in this computer works.",
+            (0, _) => "Ristux has no driver yet for what is marked below. The rest works.",
+            _ => "Something does not work. You can install Ristux without it.",
+        };
+        let mut page = Self::page(1, "This computer", text, vec![Field::Table(rows)]);
+        // What is plugged in now shows up, too.
+        ask(&mut self.screen, &mut page, |page, event| {
+            if event == Event::Tick {
+                page.fields = vec![Field::Table(computer::report(&computer::disks()))];
+            }
+        })
+    }
+
+    fn check_network(&mut self, direction: Direction) -> Direction {
+        if computer::address().is_some() {
+            return direction;
+        }
+        const WITHOUT: &str = "There is no connection yet. Plug in a cable, or an adapter for \
+             USB, or share the connection of a phone with a cable. Ristux can also be installed \
+             without a network.";
+        let mut page = Self::page(2, "Network", WITHOUT, Vec::new());
+        page.next = "Continue without".to_owned();
+        ask(&mut self.screen, &mut page, |page, event| {
+            if event != Event::Tick {
+                return;
+            }
+            match computer::address() {
+                Some(address) => {
+                    page.text = format!("Connected. This computer has the address {address}.");
+                    page.next = "Continue".to_owned();
+                }
+                None => {
+                    page.text = WITHOUT.to_owned();
+                    page.next = "Continue without".to_owned();
+                }
+            }
+        })
+    }
+
+    fn ask_disk(&mut self, _: Direction) -> Direction {
+        const TEXT: &str = "Ristux will use the whole disk. What is on it will be erased, but \
+                            not before you confirm it on the last page.";
+        fn items(disks: &[Disk]) -> Vec<Item> {
+            let needed = install::needed_bytes();
+            let items = disks.iter().map(|disk| Item {
+                name: disk.title(),
+                detail: disk.holds(),
+                problem: (disk.bytes < needed)
+                    .then(|| format!("Too small: Ristux needs {}", computer::size(needed))),
+            });
+            items.collect()
+        }
+        fn show(page: &mut Page, disks: &[Disk], wanted: &str) {
+            let items = items(disks);
+            let can_use = |index: &usize| items[*index].problem.is_none();
+            let same = disks.iter().position(|disk| disk.name == wanted);
+            let chosen = same
+                .filter(can_use)
+                .or_else(|| (0..items.len()).find(can_use));
+            page.fields = match chosen {
+                Some(chosen) => vec![choice(items, chosen)],
+                None => vec![Field::Table(
+                    items
+                        .into_iter()
+                        .map(|item| Row {
+                            mark: Mark::Bad,
+                            name: item.name,
+                            detail: item.problem.unwrap_or_default(),
+                        })
+                        .collect(),
+                )],
+            };
+            page.text = match (chosen, disks.is_empty()) {
+                (Some(_), _) => TEXT,
+                (None, true) => "No disk was found. Plug one in, or go back.",
+                (None, false) => "No disk is large enough.",
+            }
+            .to_owned();
+        }
+        let mut page = Self::page(3, "Where should Ristux go?", "", Vec::new());
+        show(&mut page, &self.disks, &self.settings.disk);
+        let disks = &mut self.disks;
+        let direction = ask(&mut self.screen, &mut page, |page, event| match event {
+            Event::Tick => {
+                let found = computer::disks();
+                let names = |disks: &[Disk]| {
+                    disks
+                        .iter()
+                        .map(|disk| disk.name.clone())
+                        .collect::<Vec<_>>()
+                };
+                if names(&found) != names(disks) {
+                    let wanted = disks.get(page.chosen(0)).map(|disk| disk.name.clone());
+                    show(page, &found, &wanted.unwrap_or_default());
+                    *disks = found;
+                }
+            }
+            Event::Next if !matches!(page.fields[..], [Field::Choice { .. }]) => {
+                page.problem = Some("Ristux needs a disk.".to_owned());
+            }
+            _ => {}
+        });
+        if let Some(disk) = self.disks.get(page.chosen(0)) {
+            disk.name.clone_into(&mut self.settings.disk);
+        }
+        direction
+    }
+
+    fn ask_user(&mut self, _: Direction) -> Direction {
+        let settings = &self.settings;
+        let mut page = Self::page(
+            4,
+            "Who will use this computer?",
+            "This user can also change the system, with the command sudo.",
+            vec![
+                Field::text(
+                    "Your user name",
+                    &settings.user,
+                    "small letters, such as ana",
+                ),
+                Field::text("Name of the computer", &settings.host, ""),
+                Field::secret("Password", &settings.password),
+                Field::secret("Password again", &self.repeated),
+            ],
+        );
+        let direction = ask(&mut self.screen, &mut page, |page, event| {
+            if event != Event::Next {
+                return;
+            }
+            let problem = if !install::is_user_name(page.typed(0)) {
+                "The user name needs small letters, digits, - or _, and starts with a letter."
+            } else if page.typed(0) == "root" {
+                "root is the name of the administrator. Choose another one."
+            } else if !install::is_host_name(page.typed(1)) {
+                "The name of the computer needs letters, digits, or hyphens."
+            } else if page.typed(2).is_empty() {
+                "Choose a password."
+            } else if page.typed(2) != page.typed(3) {
+                "The passwords are not the same."
+            } else {
+                return;
+            };
+            page.problem = Some(problem.to_owned());
+        });
+        page.typed(0).clone_into(&mut self.settings.user);
+        page.typed(1).clone_into(&mut self.settings.host);
+        page.typed(2).clone_into(&mut self.settings.password);
+        page.typed(3).clone_into(&mut self.repeated);
+        direction
+    }
+
+    fn confirm(&mut self, _: Direction) -> Direction {
+        let settings = &self.settings;
+        let disk = self.disks.iter().find(|disk| disk.name == settings.disk);
+        let Some(disk) = disk else {
+            return Direction::Back;
+        };
+        let title = KEYBOARDS
+            .iter()
+            .find(|(name, _)| *name == settings.keyboard);
+        let row = |mark, name: &str, detail: &str| Row {
+            mark,
+            name: name.to_owned(),
+            detail: detail.to_owned(),
+        };
+        let mut rows = vec![
+            row(Mark::None, "Keyboard", title.map_or("", |(_, title)| title)),
+            row(Mark::None, "User", &settings.user),
+            row(Mark::None, "Computer", &settings.host),
+            row(Mark::None, "Disk", &disk.title()),
+        ];
+        let erased = match disk.systems.is_empty() {
+            true => format!("Everything on {}", disk.name),
+            false => format!(
+                "{}, and all files on {}",
+                disk.systems.join(", "),
+                disk.name
+            ),
+        };
+        rows.push(row(Mark::Warning, "Erased", &erased));
+        let name = disk.name.clone();
+        let mut page = Self::page(
+            5,
+            "Ready to install",
+            "This is the last question. Nothing has been written yet.",
+            vec![
+                Field::Table(rows),
+                Field::text(&format!("Type {name} to erase this disk"), "", ""),
+            ],
+        );
+        page.next = "Install".to_owned();
+        ask(&mut self.screen, &mut page, |page, event| {
+            if event == Event::Next && page.typed(1).trim() != name {
+                page.problem = Some(format!("Type {name} to go on, or go back."));
+            }
+        })
+    }
+
+    fn run(&mut self, _: Direction) -> Direction {
+        let start = Instant::now();
+        let screen = &mut self.screen;
+        let result = install::install(&self.settings, &mut |what, percent| {
+            let passed = start.elapsed();
+            let left = match percent {
+                5..100 => {
+                    let left = passed.as_secs_f64() * (100 - percent) as f64 / percent as f64;
+                    about(Duration::from_secs_f64(left))
+                }
+                _ => String::new(),
+            };
+            show_progress(screen, 6, "Installing Ristux", what, percent, &left);
+        });
+        let mut page = Self::page(6, "", "", Vec::new());
+        page.has_back = false;
+        match result {
+            Ok(()) => {
+                page.title = "Ristux is installed".to_owned();
+                page.text = format!(
+                    "Remove the stick or disc, and then restart. Log in as {}.",
+                    self.settings.user
+                );
+                page.next = "Restart".to_owned();
+                ask(&mut self.screen, &mut page, |_, _| {});
+                leave("reboot");
+                Direction::Next
+            }
+            Err(message) => {
+                page.title = "The installation did not work".to_owned();
+                page.text = format!(
+                    "The reason: {message}.\n\nThe disk has no system now, but you can try again, \
+                     also with another disk."
+                );
+                page.next = "Try again".to_owned();
+                ask(&mut self.screen, &mut page, |_, _| {});
+                Direction::Back
+            }
+        }
+    }
+}
+
+/// How long something takes, roughly.
+fn about(left: Duration) -> String {
+    match left.as_secs() {
+        0..10 => "A few seconds left".to_owned(),
+        seconds @ 10..60 => format!("About {} seconds left", seconds.div_ceil(10) * 10),
+        60..90 => "About a minute left".to_owned(),
+        seconds => format!("About {} minutes left", (seconds + 30) / 60),
+    }
+}

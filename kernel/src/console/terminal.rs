@@ -2,7 +2,7 @@
 //! color, and erase them. It draws nothing itself.
 
 use alloc::{vec, vec::Vec};
-use core::fmt;
+use core::fmt::{self, Write};
 
 use super::font;
 
@@ -277,6 +277,23 @@ impl Terminal {
     /// What the terminal answers to questions of programs.
     pub fn take_replies(&mut self) -> Vec<u8> {
         core::mem::take(&mut self.replies)
+    }
+
+    /// Writes a message of the kernel. While a program shows something on the other screen, the
+    /// message goes to the main one, where it does not disturb the picture.
+    pub fn write_message(&mut self, message: fmt::Arguments<'_>) -> fmt::Result {
+        if !self.is_alternate {
+            return self.write_fmt(message);
+        }
+        let (position, region) = (self.position, self.region);
+        let state = core::mem::replace(&mut self.state, State::Ground);
+        self.show_alternate(false);
+        (self.position, self.region) = (self.main_position, (0, self.rows));
+        let result = self.write_fmt(message);
+        self.main_position = self.position;
+        (self.position, self.region, self.state) = (position, region, state);
+        self.show_alternate(true);
+        result
     }
 
     pub fn write(&mut self, character: char) {
@@ -694,7 +711,6 @@ impl fmt::Write for Terminal {
 }
 
 pub fn self_test() -> Result<(), &'static str> {
-    use fmt::Write;
     /// The start of the first lines after some text.
     fn looks(text: &str, expected: &[&str]) -> bool {
         let mut terminal = Terminal::new(5, 10);
@@ -705,6 +721,10 @@ pub fn self_test() -> Result<(), &'static str> {
                 .zip(cells)
                 .all(|(it, cell)| cell.character == it)
         })
+    }
+    fn starts(terminal: &Terminal, text: &str) -> bool {
+        let mut pairs = text.chars().zip(&terminal.cells);
+        pairs.all(|(it, cell)| cell.character == it)
     }
     fn colors(text: &str) -> (u32, u32) {
         let mut terminal = Terminal::new(2, 10);
@@ -717,6 +737,21 @@ pub fn self_test() -> Result<(), &'static str> {
         terminal.take_replies()
     }
     let check = |name, is_right: bool| if is_right { Ok(()) } else { Err(name) };
+
+    let mut terminal = Terminal::new(2, 10);
+    let _ = terminal.write_str("main\r\n\x1b[?1049h\x1b[Hother");
+    let _ = terminal.write_message(format_args!("message"));
+    let _ = terminal.write_str("!");
+    let is_hidden = starts(&terminal, "other!");
+    let _ = terminal.write_str("\x1b[?1049l\x1b[1A");
+    check(
+        "a message behind a program",
+        is_hidden && starts(&terminal, "main"),
+    )?;
+    let _ = terminal.write_str("\x1b[2J\x1b[H\x1b[?1049h");
+    let _ = terminal.write_message(format_args!("message"));
+    let _ = terminal.write_str("\x1b[?1049l");
+    check("the message", starts(&terminal, "message"))?;
 
     check("moving", looks("ab\x1b[2;4Hc\x1b[Dd", &["ab  ", "   d "]))?;
     check("lines", looks("one\r\ntwo\n", &["one ", "two "]))?;

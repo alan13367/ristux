@@ -1,12 +1,12 @@
 //! `lspci`: the devices that are built in.
 
-use std::{collections::HashMap, fs, io};
-
-use ristux_programs::{args::Known, describe};
+use ristux_programs::{
+    args::Known,
+    describe,
+    devices::{Device, NAMES, Names, all, hex},
+};
 
 use crate::{Outcome, options, shown};
-
-const NAMES: &str = "/usr/share/misc/pci.ids";
 
 const LSPCI_HELP: &str = "\
 Usage: lspci [OPTION]...
@@ -30,128 +30,6 @@ const LSPCI: Known = Known {
     long: &[("help", '\u{1}'), ("version", '\u{2}')],
     stops_early: false,
 };
-
-struct Device {
-    /// Bus, slot, and function.
-    place: [u32; 3],
-    vendor: u32,
-    product: u32,
-    /// Class, subclass, and programming interface.
-    class: u32,
-    driver: String,
-    is_working: bool,
-    detail: String,
-    revision: u32,
-    subsystem: (u32, u32),
-}
-
-fn pair(text: &str) -> Option<(u32, u32)> {
-    let (first, second) = text.split_once(':')?;
-    Some((hex(first)?, hex(second)?))
-}
-
-fn hex(text: &str) -> Option<u32> {
-    u32::from_str_radix(text, 16).ok()
-}
-
-fn devices() -> io::Result<Vec<Device>> {
-    let text = fs::read_to_string("/proc/devices.txt")?;
-    let read = |line: &str| {
-        let fields: Vec<&str> = line.split('\t').collect();
-        let [
-            "pci",
-            place,
-            number,
-            class,
-            driver,
-            state,
-            detail,
-            revision,
-            subsystem,
-        ] = fields[..]
-        else {
-            return None;
-        };
-        let (bus, rest) = place.split_once(':')?;
-        let (slot, function) = rest.split_once('.')?;
-        let (vendor, product) = pair(number)?;
-        Some(Device {
-            place: [hex(bus)?, hex(slot)?, hex(function)?],
-            vendor,
-            product,
-            class: hex(class)?,
-            driver: driver.to_owned(),
-            is_working: state != "failed",
-            detail: detail.to_owned(),
-            revision: hex(revision)?,
-            subsystem: pair(subsystem)?,
-        })
-    };
-    Ok(text.lines().filter_map(read).collect())
-}
-
-/// The names from the list of the PCI ID project, by their numbers. The first part of a key
-/// is `v` for a maker or `c` for a class.
-struct Names(HashMap<(char, Vec<u32>), String>);
-
-impl Names {
-    fn read(path: &str) -> Self {
-        let mut names = HashMap::new();
-        let text = fs::read(path).unwrap_or_default();
-        let mut above: (char, Vec<u32>) = ('v', Vec::new());
-        for line in String::from_utf8_lossy(&text).lines() {
-            let rest = line.trim_start_matches('\t');
-            let depth = line.len() - rest.len();
-            let (numbers, name) = match rest.split_once("  ") {
-                Some(parts) if !rest.starts_with('#') && depth <= above.1.len() => parts,
-                _ => continue,
-            };
-            let (kind, numbers) = match (depth, numbers.strip_prefix("C ")) {
-                (0, Some(numbers)) => ('c', numbers),
-                (0, None) => ('v', numbers),
-                _ => (above.0, numbers),
-            };
-            let numbers: Option<Vec<u32>> = numbers.split(' ').map(hex).collect();
-            let Some(numbers) = numbers else {
-                // Other lists follow, about which nobody asks.
-                above.1.clear();
-                continue;
-            };
-            above.0 = kind;
-            above.1.truncate(depth);
-            // Below a maker and its product, each entry has two numbers.
-            let key: Vec<u32> = above.1.iter().chain(&numbers).copied().collect();
-            if numbers.len() == 1 {
-                above.1.extend(numbers);
-            }
-            names.insert((kind, key), name.to_owned());
-        }
-        Self(names)
-    }
-
-    fn get(&self, kind: char, key: &[u32]) -> Option<&str> {
-        self.0.get(&(kind, key.to_vec())).map(String::as_str)
-    }
-
-    fn vendor(&self, vendor: u32) -> Option<&str> {
-        self.get('v', &[vendor])
-    }
-
-    fn class(&self, class: u32) -> Option<&str> {
-        let parts = [class >> 16, class >> 8 & 0xff];
-        self.get('c', &parts).or_else(|| self.get('c', &parts[..1]))
-    }
-
-    /// The name of a card or computer.
-    fn subsystem(&self, device: &Device) -> Option<&str> {
-        let (vendor, product) = device.subsystem;
-        let key = [device.vendor, device.product, vendor, product];
-        self.get('v', &key).or_else(|| {
-            let is_same = device.subsystem == (device.vendor, device.product);
-            is_same.then(|| self.get('v', &[vendor, product])).flatten()
-        })
-    }
-}
 
 /// How numbers and names are shown: 0 for names, 1 for numbers, and more for both.
 fn show(level: usize, number: &str, name: Option<String>, unknown: &str) -> String {
@@ -232,7 +110,7 @@ pub fn lspci() -> Outcome {
         value.as_deref().map(shown)
     };
     let mut list =
-        devices().map_err(|err| (1, format!("cannot list the devices: {}", describe(&err))))?;
+        all().map_err(|err| (1, format!("cannot list the devices: {}", describe(&err))))?;
     type Filter = fn(&Device, &str) -> Result<bool, &'static str>;
     for (letter, filter) in [('s', is_at as Filter), ('d', is_product)] {
         let Some(text) = value(letter) else {

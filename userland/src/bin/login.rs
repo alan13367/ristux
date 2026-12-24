@@ -9,7 +9,16 @@ use ristux_userland::{
     installer_support::{eprint, print, prompt_password, read_file, read_line},
 };
 
-fn main(_args: &[&[u8]]) -> i32 {
+fn main(args: &[&[u8]]) -> i32 {
+    // Only root can become somebody without a password, and nobody else gets anything from it.
+    if let [_, b"-f", name] = args {
+        let passwd = read_file(PASSWD).unwrap_or_default();
+        if let Some(account) = find_account(&passwd, name) {
+            run_shell(&account);
+        }
+        eprint(b"login: cannot start the shell\n");
+        return 1;
+    }
     loop {
         print(b"login: ");
         let Some(name) = read_line() else {

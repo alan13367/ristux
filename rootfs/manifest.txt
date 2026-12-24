@@ -96,6 +96,7 @@ link /bin/pkill pgrep
 link /bin/pidof pgrep
 file /bin/ps ../build/programs/out/ps
 file /bin/rev ../build/programs/out/rev
+file /bin/ristux-setup ../build/programs/out/ristux-setup
 file /bin/sed ../build/programs/out/sed
 file /bin/small ../build/programs/out/small
 link /bin/amixer small
@@ -367,6 +368,7 @@ package patch 0.1.0 /bin/patch
 package pgrep 0.1.0 /bin/pgrep
 package rev 0.1.0 /bin/rev
 package sed 0.1.0 /bin/sed
+package ristux-setup 0.1.0 /bin/ristux-setup
 package small 0.1.0 /bin/small
 package tar 0.1.0 /bin/tar
 package time 0.1.0 /bin/time

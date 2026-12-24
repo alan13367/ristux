@@ -4,16 +4,17 @@
 extern crate alloc;
 extern crate ristux_userland;
 
-use core::ptr;
+use core::{ffi::CStr, ptr};
 use ristux_userland::{installer_support as inst, sys};
 
-fn installer_mode() -> bool {
+/// Whether the system runs from the installer, in memory.
+fn is_live() -> bool {
     let Some(cmdline) = inst::read_file(b"/proc/cmdline") else {
         return false;
     };
     cmdline
         .split(|byte| byte.is_ascii_whitespace())
-        .any(|part| part == b"ristux.mode=install")
+        .any(|part| part == b"ristux.mode=live")
 }
 
 /// Opens the console as the standard files. When a session ends, those that were open
@@ -132,7 +133,8 @@ fn all_end_within(millis: u64) -> bool {
     }
 }
 
-fn run_session(path: &[u8]) -> Option<i32> {
+/// At most three words.
+fn run_session(command: &[&CStr]) -> Option<i32> {
     const TIOCSCTTY: usize = 0x540e;
     let pid = sys::fork();
     if pid < 0 {
@@ -147,15 +149,19 @@ fn run_session(path: &[u8]) -> Option<i32> {
         let _ = sys::rt_sigprocmask(SIG_SETMASK, &0, ptr::null_mut(), 8);
         let _ = sys::setsid();
         let _ = sys::ioctl(0, TIOCSCTTY, 0);
-        let argv: [*const u8; 2] = [path.as_ptr(), ptr::null()];
+        let path = command[0].as_ptr().cast();
+        let mut argv = [ptr::null(); 4];
+        for (place, word) in argv.iter_mut().zip(command) {
+            *place = word.as_ptr().cast();
+        }
         let envp: [*const u8; 3] = [
             c"TERM=xterm-256color".as_ptr().cast(),
             c"COLORTERM=truecolor".as_ptr().cast(),
             ptr::null(),
         ];
-        let _ = sys::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+        let _ = sys::execve(path, argv.as_ptr(), envp.as_ptr());
         let _ = sys::write(2, b"init: cannot start ");
-        let _ = sys::write(2, &path[..path.len() - 1]);
+        let _ = sys::write(2, command[0].to_bytes());
         let _ = sys::write(2, b"\n");
         sys::exit(127);
     }
@@ -164,41 +170,39 @@ fn run_session(path: &[u8]) -> Option<i32> {
     Some(sys::exit_code(status))
 }
 
-fn run_installer() -> bool {
-    let _ = sys::write(1, b"init: installer mode; spawning /bin/ristux-install\n");
-    if run_session(b"/bin/ristux-install\0") == Some(0) {
-        let _ = sys::write(1, b"init: installer completed; spawning /bin/login\n");
-        true
-    } else {
-        let _ = sys::write(1, b"init: installer exited without installing\n");
-        false
-    }
-}
-
-fn rescue_shell_loop() -> ! {
-    let _ = sys::write(1, b"init: spawning installer rescue shell (/bin/sh)\n");
+/// Offers to install the system or to try it, again and again.
+fn run_live() -> ! {
+    /// What `ristux-setup` returns if the user wants to try the system.
+    const TRY: i32 = 10;
     loop {
-        let _ = run_session(b"/bin/sh\0");
-        let _ = sys::write(1, b"init: rescue shell exited; respawning\n");
+        let status = run_session(&[c"/bin/ristux-setup"]);
+        if status != Some(TRY) && status != Some(0) {
+            let _ = sys::write(
+                1,
+                b"init: the setup ended; log out of this shell to start it again\n",
+            );
+        }
+        // The sample user has no password.
+        let _ = run_session(&[c"/bin/login", c"-f", c"alice"]);
     }
 }
 
 fn main(_args: &[&[u8]]) -> i32 {
     let _ = sys::rt_sigprocmask(SIG_SETMASK, &SIGNALS, ptr::null_mut(), 8);
-    if installer_mode() && !run_installer() {
-        rescue_shell_loop();
-    }
-
     inst::load_console_settings();
     if let Some(name) = inst::read_file(b"/etc/hostname") {
         let name = name.trim_ascii();
         let _ = sys::sethostname(name.as_ptr(), name.len());
     }
 
+    if is_live() {
+        run_live();
+    }
+
     let _ = sys::write(1, b"init: spawning /bin/login\n");
 
     loop {
-        let _ = run_session(b"/bin/login\0");
+        let _ = run_session(&[c"/bin/login"]);
         let _ = sys::write(1, b"init: /bin/login exited; respawning\n");
     }
 }

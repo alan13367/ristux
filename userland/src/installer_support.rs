@@ -11,7 +11,6 @@ pub const SEEK_SET: usize = 0;
 pub const SEEK_END: usize = 2;
 pub const BLKRRPART: usize = 0x125f;
 pub const BLKGETSIZE64: usize = 0x8008_1272;
-const HDIO_GET_IDENTITY: usize = 0x030d;
 
 const TCGETS: usize = 0x5401;
 const TCSETS: usize = 0x5402;
@@ -130,22 +129,6 @@ pub fn read_line_from(fd: i32) -> Option<Vec<u8>> {
 pub fn read_password() -> Vec<u8> {
     let _guard = EchoGuard::disable(0);
     read_line().unwrap_or_default()
-}
-
-pub fn prompt_line(prompt: &[u8], default: &[u8]) -> Vec<u8> {
-    print(prompt);
-    if !default.is_empty() {
-        print(b" [");
-        print(default);
-        print(b"]");
-    }
-    print(b": ");
-    let line = read_line().unwrap_or_default();
-    if line.is_empty() {
-        default.to_vec()
-    } else {
-        line
-    }
 }
 
 pub fn prompt_password(prompt: &[u8]) -> Vec<u8> {
@@ -325,7 +308,11 @@ pub fn set_keymap(name: &[u8]) -> isize {
 }
 
 fn keymap_request(request: usize, name: &mut [u8; KEYMAP_NAME_SIZE]) -> isize {
-    let console = sys::open(c"/dev/tty".as_ptr().cast(), O_RDONLY, 0);
+    let mut console = sys::open(c"/dev/tty".as_ptr().cast(), O_RDONLY, 0);
+    if console < 0 {
+        // `init` belongs to no terminal.
+        console = sys::open(c"/dev/console".as_ptr().cast(), O_RDONLY, 0);
+    }
     if console < 0 {
         return console;
     }
@@ -344,23 +331,6 @@ pub fn load_console_settings() {
     }
 }
 
-/// Mounts a filesystem on a directory, and works in it.
-pub fn enter_filesystem(device: &[u8], directory: &[u8]) -> bool {
-    let directory = cstr(directory);
-    let _ = sys::mkdir(directory.as_ptr(), 0o755);
-    sys::mount(
-        cstr(device).as_ptr(),
-        directory.as_ptr(),
-        c"ext2".as_ptr().cast(),
-    ) >= 0
-        && sys::chdir(directory.as_ptr()) >= 0
-}
-
-/// Leaves a filesystem, and saves all of it.
-pub fn leave_filesystem(directory: &[u8]) -> bool {
-    sys::chdir(c"/".as_ptr().cast()) >= 0 && sys::umount(cstr(directory).as_ptr()) >= 0
-}
-
 pub fn valid_username(bytes: &[u8]) -> bool {
     if bytes.is_empty() || bytes.len() > 31 || bytes[0] == b'-' {
         return false;
@@ -368,15 +338,6 @@ pub fn valid_username(bytes: &[u8]) -> bool {
     bytes
         .iter()
         .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
-}
-
-pub fn valid_hostname(bytes: &[u8]) -> bool {
-    if bytes.is_empty() || bytes.len() > 63 || bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
 }
 
 pub fn path_with_name(prefix: &[u8], name: &[u8]) -> Vec<u8> {
@@ -399,20 +360,5 @@ fn read_u32(buf: &[u8], offset: usize) -> u32 {
 }
 
 pub fn fill_random(buf: &mut [u8]) -> bool {
-    let path = cstr(b"/dev/urandom");
-    let fd = sys::open(path.as_ptr(), O_RDONLY, 0);
-    if fd < 0 {
-        return false;
-    }
-    let mut offset = 0usize;
-    while offset < buf.len() {
-        let n = sys::read(fd as i32, &mut buf[offset..]);
-        if n <= 0 {
-            let _ = sys::close(fd as i32);
-            return false;
-        }
-        offset += n as usize;
-    }
-    let _ = sys::close(fd as i32);
-    true
+    sys::getrandom(buf, 0) == buf.len() as isize
 }

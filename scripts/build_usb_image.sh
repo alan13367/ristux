@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Builds a USB stick image for 64-bit UEFI PCs. Its menu can run the system from
-# memory, which never uses the computer's own disks, or install it.
+# Builds a USB stick image for 64-bit UEFI PCs. It runs the system from memory, where
+# `ristux-setup` offers to try or to install it.
 #
-# Usage: build_usb_image.sh <output> <kernel> <initrd> <installer initrd> <root image>
+# Usage: build_usb_image.sh <output> <kernel> <initrd> <root image>
 # Needs mtools and GRUB with the x86_64-efi platform.
 set -euo pipefail
 
-if [[ $# -ne 5 ]]; then
+if [[ $# -ne 4 ]]; then
   sed -n '2,6s/^# \{0,1\}//p' "$0" >&2
   exit 2
 fi
-output="$1" kernel="$2" initrd="$3" installer_initrd="$4" root_image="$5"
+output="$1" kernel="$2" initrd="$3" root_image="$4"
 
 grub_mkimage="${GRUB_MKIMAGE:-grub-mkimage}"
 efi_dir="${GRUB_EFI_DIR:-}"
@@ -25,21 +25,14 @@ trap 'rm -rf "$work"' EXIT
 
 cat > "$work/grub.cfg" <<'CFG'
 insmod all_video
-set timeout=5
-menuentry "Run Ristux from memory (does not touch the disks)" {
+set timeout=0
+menuentry "Ristux" {
   echo "Loading Ristux into memory..."
-  multiboot2 /ristux.elf
+  multiboot2 /ristux.elf ristux.mode=live
   # Only after the line above, which sets it as well.
   set gfxpayload=1920x1080x32,auto
   module2 /initrd.bin initrd
   module2 /root.img rootdisk
-}
-menuentry "Install Ristux on this computer" {
-  echo "Loading the installer into memory..."
-  multiboot2 /ristux.elf ristux.mode=install
-  set gfxpayload=1920x1080x32,auto
-  module2 /installer.bin initrd
-  module2 /root.img rootimage
 }
 CFG
 "$grub_mkimage" -O x86_64-efi -d "$efi_dir" -p /EFI/BOOT \
@@ -49,7 +42,7 @@ CFG
 # One EFI system partition that starts at 1 MiB.
 mib=1048576
 bytes=0
-for file in "$kernel" "$initrd" "$installer_initrd" "$root_image" "$work/BOOTX64.EFI"; do
+for file in "$kernel" "$initrd" "$root_image" "$work/BOOTX64.EFI"; do
   bytes=$((bytes + $(wc -c < "$file")))
 done
 # FAT32 needs at least 33 MiB; leave room for its tables.
@@ -74,7 +67,6 @@ mcopy -i "$fat" "$work/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$fat" "$work/grub.cfg" ::/EFI/BOOT/grub.cfg
 mcopy -i "$fat" "$kernel" ::/ristux.elf
 mcopy -i "$fat" "$initrd" ::/initrd.bin
-mcopy -i "$fat" "$installer_initrd" ::/installer.bin
 mcopy -i "$fat" "$root_image" ::/root.img
 
 mkdir -p "$(dirname "$output")"

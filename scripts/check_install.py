@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Installs Ristux on a virtual computer with keys, as a user would, and starts it.
+
+Usage: check_install.py uefi|bios|cancel|answers MEDIUM [PICTURES]
+
+`uefi` starts from the image of a USB stick, with an NVMe disk beside another one, and `bios`
+from the ISO, with a VirtIO disk. `cancel` stops at the last question. `answers` tries the system
+first, and then installs it from there, with a file that has all answers. The other disk, and all of
+them after `cancel`, must be as before. PICTURES is a directory for pictures of all pages.
+"""
+
+import os
+import pathlib
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+FIRMWARE = [
+    "/opt/homebrew/share/qemu/edk2-x86_64-code.fd",
+    "/usr/local/share/qemu/edk2-x86_64-code.fd",
+    "/usr/share/OVMF/OVMF_CODE_4M.fd",
+    "/usr/share/OVMF/OVMF_CODE.fd",
+]
+KEYS = {
+    " ": "spc", "\n": "ret", "\t": "tab", "-": "minus", "/": "slash", ".": "dot", ";": "semicolon",
+    "|": "shift-backslash", "_": "shift-minus", "=": "equal", "'": "apostrophe",
+    "%": "shift-5", "\\": "backslash",
+}
+ESCAPES = re.compile(r"\x1b(\[[0-9;?]*[A-Za-z]|[78=>c])")
+# A computer without help from the processor of this one is slow.
+WAIT = 120
+START = time.monotonic()
+
+
+class Failed(Exception):
+    pass
+
+
+class Computer:
+    """A virtual computer, which is controlled through its keyboard and its serial port."""
+
+    def __init__(self, work, name, arguments, pictures):
+        self.log = work / f"{name}.log"
+        self.log.write_text("")
+        self.name, self.pictures, self.seen = name, pictures, 0
+        monitor = work / "monitor"
+        monitor.unlink(missing_ok=True)
+        self.process = subprocess.Popen(
+            ["qemu-system-x86_64", "-cpu", "max", "-smp", "4", "-m", "4G", "-display", "none",
+             "-no-reboot", "-serial", f"file:{self.log}", "-monitor", f"unix:{monitor},server,nowait",
+             *arguments])
+        for _ in range(100):
+            if monitor.exists():
+                break
+            time.sleep(0.1)
+        self.monitor = socket.socket(socket.AF_UNIX)
+        self.monitor.connect(str(monitor))
+
+    def text(self):
+        return ESCAPES.sub("", self.log.read_text(errors="replace")).replace("\r", "")
+
+    def expect(self, pattern, seconds=WAIT):
+        """Waits for something new on the screen."""
+        end = time.monotonic() + seconds
+        while True:
+            text = self.text()
+            found = re.search(pattern, text[self.seen:])
+            if found:
+                self.seen += found.end()
+                time.sleep(0.4)
+                return found
+            is_lost = "kernel panic" in text or "The installation did not work" in text
+            if is_lost or time.monotonic() > end or self.process.poll() is not None:
+                raise Failed(f"{self.name}: missing {pattern!r} after\n{text[-1500:]}")
+            time.sleep(0.1)
+
+    def key(self, name):
+        self.monitor.sendall(f"sendkey {name} 20\n".encode())
+        time.sleep(0.06)
+
+    def type(self, text):
+        for letter in text:
+            self.key(KEYS.get(letter) or (f"shift-{letter.lower()}" if letter.isupper() else letter))
+
+    def picture(self, name):
+        print(f"{time.monotonic() - START:4.0f} s  {name}", flush=True)
+        if self.pictures:
+            self.monitor.sendall(f"screendump {self.pictures}/{name}.png -f png\n".encode())
+            time.sleep(0.5)
+
+    def wait_for_end(self):
+        try:
+            self.process.wait(30)
+        except subprocess.TimeoutExpired:
+            raise Failed(f"{self.name}: it does not stop") from None
+
+    def stop(self):
+        self.process.kill()
+        self.process.wait()
+
+
+def set_up(computer, disk, is_cancelled):
+    computer.expect("Welcome to Ristux")
+    computer.picture("1-welcome")
+    computer.type("\n")
+    computer.expect("Which keyboard")
+    computer.key("home")
+    computer.type("\t")
+    computer.type("a-b/c")
+    computer.expect("a-b/c")
+    computer.picture("2-keyboard")
+    computer.type("\n")
+    computer.expect("Processor")
+    computer.picture("3-computer")
+    computer.type("\n")
+    computer.expect("Where should Ristux go")
+    computer.expect(re.escape(f"({disk})"))
+    computer.picture("4-disk")
+    computer.type("\n")
+    computer.expect("Who will use this computer")
+    # The answers have to be right before it goes on.
+    computer.type("Bob\n\nsecret\nother\n")
+    computer.expect("small letters, digits")
+    computer.key("shift-tab")
+    computer.key("shift-tab")
+    computer.key("shift-tab")
+    for _ in range(3):
+        computer.key("backspace")
+    computer.type("bob\n\n\n\n")
+    computer.expect("not the same")
+    for _ in range(5):
+        computer.key("backspace")
+    computer.type("secret")
+    computer.picture("5-you")
+    computer.type("\n")
+    computer.expect("Ready to install")
+    computer.picture("6-summary")
+    if is_cancelled:
+        computer.type("yes\n")
+        computer.expect(f"Type {disk} to go on")
+        for _ in range(6):
+            computer.key("esc")
+            time.sleep(0.3)
+        computer.expect("Welcome to Ristux")
+        computer.key("down")
+        computer.type("\n")
+        computer.expect(r"alice@.*\$ ")
+        computer.type("id -un; exit\n")
+        computer.expect("alice\n")
+        computer.expect("Welcome to Ristux")
+        computer.key("end")
+        computer.type("\n")
+        computer.wait_for_end()
+        return
+    computer.type(f"{disk}\n")
+    computer.expect("Copying the system")
+    time.sleep(2)
+    computer.picture("7-progress")
+    computer.expect("Ristux is installed", 240)
+    computer.picture("8-done")
+    computer.type("\n")
+    # QEMU ends instead of starting again.
+    computer.wait_for_end()
+
+
+def answer(computer, disk):
+    """Installs without the pages, from a system that has changed since it was started."""
+    computer.expect("Welcome to Ristux")
+    computer.key("down")
+    computer.type("\n")
+    computer.expect(r"alice@.*\$ ")
+    # The names of keys are those of the US layout.
+    computer.type("sudo loadkeys us\n")
+    computer.expect(r"alice@.*\$ ")
+    computer.type("sudo touch /home/changed /etc/nologin\n")
+    computer.expect(r"alice@.*\$ ")
+    answers = ["keyboard=us", f"disk={disk}", "erase=sdz", "user=bob", "host=ristux",
+               "password=secret", "then=poweroff"]
+    computer.type(f"printf '%s\\n' {' '.join(answers)} | tee answers\n")
+    computer.expect(r"then=poweroff\n")
+    computer.type("sudo ristux-setup --answers answers\n")
+    computer.expect("erase= has to say the name of the disk")
+    computer.type(f"sed -i s/sdz/{disk}/ answers; sudo ristux-setup --answers answers\n")
+    computer.expect("Copying the system")
+    computer.expect("Ristux is installed on")
+    computer.wait_for_end()
+
+
+def log_in(computer, password="secret"):
+    computer.expect("login: ")
+    computer.type("bob\n")
+    computer.expect("assword: ")
+    computer.type(f"{password}\n")
+
+
+def use(work, arguments):
+    computer = Computer(work, "first", arguments, None)
+    try:
+        log_in(computer, "wrong")
+        computer.expect("failed")
+        log_in(computer)
+        computer.expect(r"\$ ")
+        computer.type("id; pwd; hostname; loadkeys; ls /home; echo kept | tee note\n")
+        computer.expect(r"uid=1000\(bob\).*sudo")
+        computer.expect("/home/bob\n(.*\n)*?ristux\n(.*\n)*?us \\((.*\n)*?bob\nkept\n")
+        computer.picture("9-first-start")
+        computer.type("sudo id -u\n")
+        computer.expect("assword")
+        computer.type("secret\n")
+        computer.expect("\n0\n")
+        computer.type("sudo poweroff\n")
+        computer.expect("assword")
+        computer.type("secret\n")
+        computer.wait_for_end()
+    finally:
+        computer.stop()
+    computer = Computer(work, "second", arguments, None)
+    try:
+        log_in(computer)
+        computer.expect(r"\$ ")
+        computer.picture("10-second-start")
+        computer.type("cat note\n")
+        computer.expect("\nkept\n")
+        computer.monitor.sendall(b"system_powerdown\n")
+        computer.wait_for_end()
+    finally:
+        computer.stop()
+
+
+def check_files(disk):
+    """Looks for mistakes in the file system, if this computer has a tool for it."""
+    tool = os.environ.get("E2FSCK") or shutil.which("e2fsck")
+    if not tool:
+        print("e2fsck was not found; the file system was not checked", file=sys.stderr)
+        return
+    with open(disk, "rb") as file:
+        file.seek(1024 + 2 * 128 + 32)
+        offset = int.from_bytes(file.read(8), "little") * 512
+    result = subprocess.run([tool, "-fn", f"{disk}?offset={offset}"], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise Failed(f"e2fsck: {result.stdout}{result.stderr}")
+
+
+def main():
+    if len(sys.argv) not in (3, 4) or sys.argv[1] not in ("uefi", "bios", "cancel", "answers"):
+        sys.exit(__doc__)
+    mode, medium = sys.argv[1], pathlib.Path(sys.argv[2]).resolve()
+    pictures = pathlib.Path(sys.argv[3]).resolve() if len(sys.argv) == 4 else None
+    if pictures:
+        pictures.mkdir(parents=True, exist_ok=True)
+    precious = b"precious" * 1000
+    with tempfile.TemporaryDirectory(prefix="ristux-") as work:
+        work = pathlib.Path(work)
+        disk, other = work / "disk", work / "other"
+        for path, size in ((disk, 64 << 30), (other, 2 << 30)):
+            with open(path, "wb") as file:
+                file.write(precious)
+                file.truncate(size)
+        drive = lambda path, name: ["-drive", f"file={path},format=raw,if=none,id={name}"]
+        disks = [*drive(disk, "disk"), *drive(other, "other"),
+                 "-device", "ich9-ahci,id=sata", "-device", "ide-hd,drive=other,bus=sata.0"]
+        if mode == "bios":
+            name = "vda"
+            disks += ["-device", "virtio-blk-pci,drive=disk,bootindex=1"]
+            start = ["-cdrom", str(medium), "-boot", "d"]
+            always = []
+        else:
+            name = "nvme0n1"
+            firmware = next((path for path in FIRMWARE if os.path.exists(path)), None)
+            if not firmware:
+                sys.exit("check_install.py: no UEFI firmware for QEMU was found")
+            always = ["-machine", "q35", "-device", "qemu-xhci,id=usb",
+                      "-drive", f"if=pflash,format=raw,readonly=on,file={firmware}"]
+            disks += ["-device", "nvme,serial=1,drive=disk,bootindex=1"]
+            start = ["-drive", f"file={medium},format=raw,snapshot=on,if=none,id=stick",
+                     "-device", "usb-storage,drive=stick,bus=usb.0,bootindex=0"]
+        computer = Computer(work, "setup", [*always, *disks, *start], pictures)
+        try:
+            if mode == "answers":
+                answer(computer, name)
+            else:
+                set_up(computer, name, mode == "cancel")
+        finally:
+            computer.stop()
+        if mode != "cancel":
+            use(work, [*always, *disks])
+            check_files(disk)
+        for path in (other, disk) if mode == "cancel" else (other,):
+            with open(path, "rb") as file:
+                if file.read(len(precious)) != precious or any(file.read(64 << 20)):
+                    raise Failed(f"{path.name}: a disk that nobody chose has changed")
+    print(f"check_install: {mode} passed")
+
+
+if __name__ == "__main__":
+    # So that no virtual computer stays behind.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit("check_install.py: stopped"))
+    try:
+        main()
+    except Failed as problem:
+        sys.exit(f"check_install.py: {problem}")

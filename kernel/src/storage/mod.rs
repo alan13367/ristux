@@ -13,13 +13,8 @@ pub fn init(boot_info: &crate::multiboot::BootInfo) {
     crate::fs::refresh_block_devices();
     ramdisk::init();
     ramdisk::self_test();
-    if crate::boot_config::is_installer() {
-        // The installer only uses the disk that its user agrees to erase.
-        add_root_image(boot_info);
-    } else {
-        wait_for_root();
-        crate::fs::mount_root();
-    }
+    wait_for_root();
+    crate::fs::mount_root();
 }
 
 /// A USB disk with the system may need a while before it shows up.
@@ -30,21 +25,6 @@ fn wait_for_root() {
         if uptime_millis() > end {
             break;
         }
-    }
-}
-
-/// The system to install comes as the boot module `rootimage`.
-fn add_root_image(boot_info: &crate::multiboot::BootInfo) {
-    match boot_info
-        .modules()
-        .find(|module| module.command_line.split_whitespace().next() == Some("rootimage"))
-    {
-        Some(module) => {
-            if let Err(err) = crate::fs::add_boot_file("/install/root.img", module.bytes()) {
-                crate::println!("WARNING: cannot add the system to install: {}.", err);
-            }
-        }
-        None => crate::println!("WARNING: the boot loader did not load the system to install."),
     }
 }
 

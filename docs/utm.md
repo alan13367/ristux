@@ -34,11 +34,8 @@ make vm-blank        # build/ristux-blank.raw, an empty 4 GiB disk
 4. To install, also add an IDE (SATA) or VirtIO disk, such as
    `build/ristux-blank.raw`.
 
-The boot menu has two entries:
-
-- **Run Ristux from memory** starts by itself after 5 seconds. It never writes to
-  the disks, and changes are lost at power-off. Log in as `root`.
-- **Install Ristux on this computer** starts the installer.
+Ristux starts in memory and offers to install or to try it. Trying never writes to the disks,
+and changes are lost at power-off.
 
 For a BIOS machine, turn UEFI Boot off and use `build/ristux-installer.iso` in a
 CD drive instead.
@@ -48,18 +45,17 @@ CD drive instead.
 **The installer erases the whole disk.** It cannot keep other systems or use free
 space next to them.
 
-1. Read the names, sizes, and partitions of the disks that it shows.
-2. Enter a host name, a user name, and passwords.
-3. Type the name of the disk to use, for example `sda`, to erase it. Until then nothing is
-   written, and any other answer cancels.
+1. Choose *Install Ristux*, and then the keyboard. The next page shows what was found in the
+   computer.
+2. Choose the disk, and enter a user name, a name for the computer, and a password.
+3. The last page shows everything again. Type the name of the disk, for example `sda`, to
+   erase it. Until then nothing is written, and Escape goes back.
 4. Remove the installer medium, and press Enter to restart.
 
 To check the result, log in and run `df` and `rustc --version`.
 
-The keyboard layout is Spanish by default. For a US keyboard, press `e` on the
-entry in the boot menu and add `kbd=us` to the end of the `multiboot2` line before
-starting it. The installed system keeps that choice. Later, change it with
-`loadkeys us` as root; there are also `es` and `es-mac`.
+The installed system keeps the layout of the keyboard. Later, change it with `loadkeys us` as
+root; there are also `es` and `es-mac`.
 
 To paste text, add a serial device to the virtual machine and paste in its window:
 it is connected to the same shell as the screen.

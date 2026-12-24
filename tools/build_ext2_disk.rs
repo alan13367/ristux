@@ -370,8 +370,14 @@ impl Builder {
                 let data = &self.entries[path].data;
                 chunk[..chunk_len].copy_from_slice(&data[offset..end]);
             }
-            let block = self.alloc_block();
-            self.write_block_prefix(block, &chunk[..chunk_len]);
+            // Zeros need no block.
+            let block = if chunk.iter().any(|byte| *byte != 0) {
+                let block = self.alloc_block();
+                self.write_block_prefix(block, &chunk[..chunk_len]);
+                block
+            } else {
+                0
+            };
             blocks.push(block);
             offset = end;
         }
@@ -590,8 +596,9 @@ impl Builder {
                 EntryKind::File | EntryKind::Link => 1,
                 EntryKind::Directory => 2 + self.immediate_subdir_count(path) as u16,
             };
-            let sectors = ((entry.data_blocks.len() + metadata_block_count(entry))
-                * (BLOCK_SIZE / 512)) as u32;
+            let data_blocks = entry.data_blocks.iter().filter(|block| **block != 0);
+            let sectors =
+                ((data_blocks.count() + metadata_block_count(entry)) * (BLOCK_SIZE / 512)) as u32;
             let mode = type_bits | entry.mode;
             let uid = entry.uid;
             let gid = entry.gid;
@@ -663,15 +670,21 @@ impl Builder {
 
 fn main() {
     let args = env::args().collect::<Vec<_>>();
-    if args.len() != 3 && args.len() != 6 {
-        eprintln!("usage: build_ext2_disk <output-disk> <manifest> [kernel initrd grub-cfg]");
+    if !matches!(args.len(), 3 | 6 | 7) {
+        eprintln!(
+            "usage: build_ext2_disk <output-disk> <manifest> [kernel initrd grub-cfg [manifest]]"
+        );
         std::process::exit(2);
     }
 
     let output = PathBuf::from(&args[1]);
     let manifest_path = PathBuf::from(&args[2]);
     let manifest_dir = manifest_path.parent().unwrap_or(Path::new("."));
-    let manifest = fs::read_to_string(&manifest_path).expect("read rootfs manifest");
+    let mut manifest = fs::read_to_string(&manifest_path).expect("read rootfs manifest");
+    // More files, whose paths are relative to the first manifest.
+    if let Some(more) = args.get(6) {
+        manifest.push_str(&fs::read_to_string(more).expect("read the second manifest"));
+    }
 
     let mut builder = Builder::new();
     builder.ensure_dir("/bin", 0o755, 0, 0);
@@ -820,7 +833,7 @@ fn main() {
         1000,
         1000,
     );
-    if args.len() == 6 {
+    if args.len() >= 6 {
         builder.add_file(
             "/boot/ristux.elf",
             fs::read(&args[3]).expect("read installed kernel"),

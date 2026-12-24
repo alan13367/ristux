@@ -1,47 +1,67 @@
 # The installer
 
 Installing Ristux should be as easy as Ubuntu or Debian today: start from a USB stick, answer
-a few questions, and use the computer. This is the design. Today's installer asks in plain
-lines of text and can only take a whole disk.
+a few questions, and use the computer. `ristux-setup` does this for a whole disk. What is
+still missing has a list [below](#what-is-missing).
 
 ## What the user sees
 
-The stick starts into a menu that fills the screen, without a login:
+The stick starts Ristux in memory, and then a page that fills the screen, without a login:
 
-1. **Welcome.** *Try Ristux*, *Install Ristux*, or *Restart*. Nothing is written to a disk
-   by trying it.
-2. **Keyboard.** The layout is guessed from the keyboard, if it says its country, and a
-   field shows what the keys type. This comes first, because passwords depend on it.
-3. **This computer.** A list of what was found: processor, memory, disks, network, sound,
-   and screen, each with a mark that says whether it works. What has no driver is named
-   here, before anything is installed.
-4. **Network.** Only shown if no cable gave an address. It can be skipped.
+1. **Welcome.** *Install Ristux*, *Try Ristux*, *Restart*, or *Turn off*. Trying opens a
+   shell; logging out comes back here. Nothing is written to a disk by trying it.
+2. **Keyboard.** The layout changes at once, and a field shows what the keys type. This comes
+   first, because passwords depend on it.
+3. **This computer.** What was found: processor, memory, disks, network, sound, and screen,
+   each with a mark that says whether it works. What has no driver is named here, before
+   anything is installed. What is plugged in now appears by itself.
+4. **Network.** Only shown if no cable gave an address. It can be skipped, and goes on
+   noticing cables and adapters.
 5. **Disk.** Each disk with its product name, size, and the systems on it, such as Windows or
-   Ubuntu. The choices are to use the whole disk, or to use free space beside the others,
-   when there is enough. The stick itself is not offered.
+   Ubuntu. Those in the computer come before those on USB. The medium itself is not offered.
 6. **You.** Name, name of the computer, and password, typed twice. Whoever installs may use
-   `sudo`; root has no password unless one is asked for. The time zone comes from a list.
+   `sudo`; root is locked.
 7. **Summary.** Everything on one page, and what will be erased, in words. Until here,
    nothing has been written. **To erase a disk, its name has to be typed.**
-8. **Installation**, with a bar, the current step, and the remaining time.
+8. **Installation**, with a bar, the current step, and the remaining time. If it fails, the
+   page says why, and it can be tried again.
 9. **Done.** Remove the stick, and restart.
 
-Every page has *Back*, works with only the arrow keys, Tab, Enter, and Escape, and has one
-line that explains the choice. A mouse is not needed.
+Every page has *Back* and works with only the arrow keys, Tab, Enter, and Escape. A mouse is
+not needed.
 
 ## How it is made
 
-- `ristux-setup` in `programs/`, with the standard library, so it can share code with other
-  commands. The live system starts it on the first console, and a shell on the others.
-- The pages are data: a title, a text, and fields. One loop draws and handles them all. Only
-  the drawing knows the terminal, so the same pages can be tested without a screen.
-- What it finds comes from `/proc/devices.txt` and the partition tables. The names of other
-  systems come from their boot files on the EFI system partition.
-- `disk_install` still writes the disk: GPT, GRUB for UEFI and BIOS, ext2 that fills its
-  partition. It learns to take only free space, and to add Ristux to the boot entries of the
-  firmware without removing others.
-- All answers can be given on the command line or in a file, for tests and for installing
-  many computers.
+- **There is one system on the medium, and one way to start it.** GRUB loads the root image
+  as the module `rootdisk`, with `ristux.mode=live` on the command line. `init` then runs
+  `ristux-setup` instead of `login`. If that ends with status 10, `init` opens a session of
+  the sample user, and afterwards the setup again.
+- **The image in memory never changes.** `kernel/src/storage/block.rs` keeps what the running
+  system writes beside it. `/dev/ram0` is the running system, and `/dev/ram1` the image as it
+  was made, which is what gets installed. So installing also works after trying things out.
+- All other disks are read-only in such a system. The setup lifts that with `BLKROSET`, only
+  for the disk whose name was typed.
+- `ristux-setup` is in `programs/`, with the standard library, so it shares code with
+  other commands: `devices.rs` with `lspci`, `disks.rs` with `lsblk`, and `fat.rs`, which reads
+  the EFI system partition, where the boot files of other systems have their names.
+- The pages are data: a title, a text, and fields. One loop in `pages.rs` draws and handles
+  them all. Only `screen.rs` knows the terminal, so pages can be tested without one.
+- `userland/src/disk_install/` writes the disk: GPT, GRUB for UEFI and BIOS, ext2 that fills
+  its partition. `rootfs/live-manifest.txt` adds GRUB's files to the system on the medium.
+- Then the setup mounts the new system and runs its own commands inside it: `userdel`,
+  `useradd`, and `passwd`. It has no code of its own for accounts.
+- `ristux-setup --answers FILE` installs without questions, for many computers. The file has a
+  line for each answer, and `erase=` has to repeat the name of the disk:
+
+  ```
+  keyboard=es
+  disk=nvme0n1
+  erase=nvme0n1
+  user=ana
+  host=desk
+  password=...
+  then=restart
+  ```
 
 ## Rules that stay
 
@@ -54,7 +74,28 @@ line that explains the choice. A mouse is not needed.
 
 ## Tests
 
-`scripts/quick_fixture.sh install` goes through all pages with keys on a virtual computer with
-UEFI and an NVMe disk, starts the new system without the stick, logs in, and checks the
-disk with `e2fsck`. A second run installs beside another partition and checks that every
-byte of it is as before.
+`scripts/quick_fixture.sh install` runs `scripts/check_install.py` four times. It goes through
+all pages with keys, as a user would, also with wrong answers:
+
+- `uefi`: from the image of a USB stick to an NVMe disk;
+- `bios`: from the ISO to a VirtIO disk;
+- `cancel`: goes back from the last question, tries the system, and turns the computer off;
+- `answers`: tries and changes the system, and installs it from there with a file of answers.
+
+After installing, the new system starts twice without the medium, and somebody logs in, uses
+`sudo`, and finds a file again. `e2fsck` checks the file system. The first bytes of the disks
+that nobody chose must be as before. With a directory as the last argument, the script also
+saves pictures of all pages.
+
+## What is missing
+
+In this order:
+
+1. **Free space beside other systems.** The partitions of others are never moved or changed,
+   and the partition table is written last. Ristux gets an EFI system partition of its own.
+2. **An entry in the boot menu of the firmware.** The kernel cannot change the variables of
+   UEFI yet. Until then Ristux uses the standard path, `EFI/BOOT/BOOTX64.EFI`, which is enough
+   for a disk of its own.
+3. **Time zones** in a list, once the system has their data, and more keyboard layouts. The
+   layout could be guessed from a keyboard that says its country.
+4. **Wi-Fi**, with the driver for it.
