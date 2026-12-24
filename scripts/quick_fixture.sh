@@ -91,143 +91,10 @@ case "$SCENARIO" in
       "^down-ok$"
     )
     ;;
-  dns)
-    COMMANDS=("cc_dns")
-    EXPECTS=(
-      "cc_dns: resolv.conf ok"
-      "cc_dns: resolver config ok"
-      "cc_dns: address parse ok"
-      "cc_dns: reverse lookup ok"
-      "cc_dns: done"
-    )
-    ;;
-  http)
-    COMMANDS=("cc_http")
-    EXPECTS=(
-      "cc_http: resolve ok"
-      "cc_http: get ok"
-      "cc_http: done"
-    )
-    ;;
-  entropy)
-    COMMANDS=("cc_dev")
-    EXPECTS=(
-      "cc_dev: random ok"
-      "cc_dev: urandom ok"
-      "cc_dev: getrandom ok"
-      "cc_dev: getrandom errors ok"
-      "cc_dev: done"
-    )
-    ;;
-  filesync)
-    COMMANDS=("cc_file_sync")
-    EXPECTS=(
-      "cc_file_sync: truncate sync ok"
-      "cc_file_sync: readonly rejection ok"
-      "cc_file_sync: directory read errno ok"
-      "cc_file_sync: directory write open errno ok"
-      "cc_file_sync: tmpfs large offset ok"
-      "cc_file_sync: ext2 large offset ok"
-      "cc_file_sync: done"
-    )
-    ;;
-  futex)
-    COMMANDS=("cc_futex")
-    EXPECTS=(
-      "cc_futex: gettid ok"
-      "cc_futex: mismatch ok"
-      "cc_futex: timeout ok"
-      "cc_futex: timeout overflow ok"
-      "cc_futex: wake empty ok"
-      "cc_futex: unsupported flags ok"
-      "cc_futex: pointer validation ok"
-      "cc_futex: wake waiter ok"
-      "cc_futex: private namespace ok"
-      "cc_futex: no wake changed value ok"
-      "cc_futex: signal wait ok"
-      "cc_futex: nanosleep invalid ok"
-      "cc_futex: nanosleep overflow ok"
-      "cc_futex: nanosleep yield ok"
-      "cc_futex: nanosleep interrupt ok"
-      "cc_futex: done"
-    )
-    ;;
-  signal)
-    COMMANDS=("cc_signal")
-    EXPECTS=(
-      "cc_signal: handler"
-      "cc_signal: mask ok"
-      "cc_signal: sigprocmask fault ok"
-      "cc_signal: pending multi ok"
-      "cc_signal: exec disposition ok"
-      "cc_signal: sigreturn segment validation ok"
-      "cc_signal: extra signals ok"
-      "cc_signal: sigchld stop ok"
-      "cc_signal: sigchld child ok"
-      "cc_signal: sigchld ok"
-      "cc_signal: sigchld no-cldstop ok"
-      "cc_signal: external handler ok"
-      "cc_signal: blocked wake ok"
-      "cc_signal: sa restart ok"
-      "cc_signal: handler mask ok"
-      "cc_signal: invalid handler ok"
-      "cc_signal: sigaction fault ok"
-      "cc_signal: sigkill ok"
-      "cc_signal: sigstop ok"
-      "cc_signal: external sigstop ok"
-      "cc_signal: standard defaults ok"
-      "cc_signal: sigcont handler ok"
-      "cc_signal: stop wait once ok"
-      "cc_signal: ignore ok"
-      "cc_signal: after handler"
-    )
-    ;;
-  cow)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-15}"
-    COMMANDS=("cc_cow")
-    EXPECTS=(
-      "cc_cow: fork storm ok"
-      "cc_cow: isolation ok"
-      "cc_cow: exit churn ok"
-      "cc_cow: done"
-    )
-    ;;
-  proc)
-    COMMANDS=("cc_proc")
-    EXPECTS=(
-      "cc_proc: pipe exec ok"
-      "cc_proc: wait ok"
-      "cc_proc: clone unsupported forms ok"
-      "cc_proc: clone sigchld ok"
-      "cc_proc: clone tls ok"
-      "cc_proc: preemptive scheduling ok"
-      "cc_proc: elf permissions ok"
-      "cc_proc: user fault containment ok"
-      "cc_proc: exec vector limits ok"
-      "cc_proc: exec vector faults ok"
-      "cc_proc: exec long strings ok"
-      "cc_proc: exec unterminated path ok"
-      "cc_proc: exec shebang limit ok"
-      "cc_proc: exec invalid image ok"
-      "cc_proc: exec bad entry ok"
-      "cc_proc: exec high segment ok"
-      "cc_proc: exec reserved segment ok"
-      "cc_proc: exec overlap segment ok"
-      "cc_proc: exec wx segment ok"
-      "cc_proc: done"
-    )
-    ;;
   ext2-reboot)
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-2}"
-    COMMANDS=("cc_ext2" "sync && echo everything is saved")
-    EXPECTS=(
-      "TTY canonical line ready: cc_ext2"
-      "^cc_ext2: ops ok$"
-      "^cc_ext2: persist setup ok$"
-      "^cc_ext2: marker ok$"
-      "^cc_ext2: done$"
-      "^everything is saved$"
-    )
+    COMMANDS=("fs_check keep" "__expect fs_check: ")
+    EXPECTS=("^fs_check: left files for the next start$")
     ;;
   pkg-reboot)
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
@@ -308,224 +175,18 @@ case "$SCENARIO" in
     COMMANDS=("mem_check" "__expect mem_check: " "__prompt")
     EXPECTS=("^mem_check: [0-9]* passed, 0 failed$")
     ;;
+  system)
+    COMMANDS=("sys_check" "__expect  passed, " "__prompt")
+    EXPECTS=("^sys_check: [0-9]* passed, 0 failed$")
+    ;;
+  break-calls)
+    # For scripts/break_calls.sh, which gives the command.
+    COMMANDS=("$2" "__expect  noticed, ")
+    EXPECTS=("^break_check: ")
+    ;;
   permissions)
     COMMANDS=("perm_check" "__expect perm_check: " "__prompt")
     EXPECTS=("^perm_check: [0-9]* passed, 0 failed$")
-    ;;
-  cred)
-    COMMANDS=("cc_cred")
-    EXPECTS=(
-      "cc_cred: ids ok"
-      "cc_cred: res id faults ok"
-      "cc_cred: id overflow ok"
-      "cc_cred: setters ok"
-      "cc_cred: ioctl ok"
-      "cc_cred: done"
-    )
-    ;;
-  fs)
-    COMMANDS=("cc_fs")
-    EXPECTS=(
-      "cc_fs: access ok"
-      "cc_fs: access mode errors ok"
-      "cc_fs: getdents ok"
-      "cc_fs: getdents partial ok"
-      "cc_fs: fd metadata syscalls ok"
-      "cc_fs: timestamps ok"
-      "cc_fs: at syscalls ok"
-      "cc_fs: umask ok"
-      "cc_fs: trunc missing ok"
-      "cc_fs: exclusive create ok"
-      "cc_fs: done"
-    )
-    ;;
-  kernel-prims)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "cc_fcntl"
-      "cc_futex"
-      "cc_cow"
-      "__wait 8"
-      "cc_mmap"
-      "cc_path"
-      "cc_poll"
-      "cc_select"
-      "cc_stack"
-      "cc_signal"
-      "__wait 3"
-      "cc_links"
-      "cc_proc"
-      "cc_procfs"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: cc_fcntl"
-      "^cc_fcntl: nonblock ok$"
-      "^cc_fcntl: zero length pipe read ok$"
-      "^cc_fcntl: pipe output fault ok$"
-      "^cc_fcntl: broken pipe errno ok$"
-      "^cc_fcntl: pipe2 dup3 ok$"
-      "^cc_fcntl: cloexec ok$"
-      "^cc_fcntl: socket exhaustion ok$"
-      "^cc_fcntl: fd exhaustion ok$"
-      "^cc_fcntl: done$"
-      "TTY canonical line ready: cc_futex"
-      "^cc_futex: gettid ok$"
-      "^cc_futex: mismatch ok$"
-      "^cc_futex: timeout ok$"
-      "^cc_futex: timeout overflow ok$"
-      "^cc_futex: wake empty ok$"
-      "^cc_futex: unsupported flags ok$"
-      "^cc_futex: pointer validation ok$"
-      "^cc_futex: wake waiter ok$"
-      "^cc_futex: private namespace ok$"
-      "^cc_futex: signal wait ok$"
-      "^cc_futex: nanosleep invalid ok$"
-      "^cc_futex: nanosleep overflow ok$"
-      "^cc_futex: nanosleep yield ok$"
-      "^cc_futex: nanosleep interrupt ok$"
-      "^cc_futex: done$"
-      "TTY canonical line ready: cc_cow"
-      "^cc_cow: fork storm ok$"
-      "^cc_cow: isolation ok$"
-      "^cc_cow: exit churn ok$"
-      "^cc_cow: done$"
-      "TTY canonical line ready: cc_mmap"
-      "^cc_mmap: brk bounds ok$"
-      "^cc_mmap: high pointer ok$"
-      "^cc_mmap: mmap bounds ok$"
-      "^cc_mmap: anonymous ok$"
-      "^cc_mmap: readonly source ok$"
-      "^cc_mmap: mprotect ok$"
-      "^cc_mmap: prot none source ok$"
-      "^cc_mmap: prot none ok$"
-      "^cc_mmap: munmap ok$"
-      "^cc_mmap: nx enforcement ok$"
-      "^cc_mmap: fixed ok$"
-      "^cc_mmap: mprotect failure atomic ok$"
-      "^cc_mmap: fixed failure preserves ok$"
-      "^cc_mmap: fixed file failure preserves ok$"
-      "^cc_mmap: shared mprotect ok$"
-      "^cc_mmap: file ok$"
-      "^cc_mmap: offset ok$"
-      "^cc_mmap: file multi ok$"
-      "^cc_mmap: shared ok$"
-      "^cc_mmap: shared write rights ok$"
-      "^cc_mmap: shared range ok$"
-      "^cc_mmap: done$"
-      "TTY canonical line ready: cc_path"
-      "^cc_path: normalized io ok$"
-      "^cc_path: symlink ok$"
-      "^cc_path: readlink zero ok$"
-      "^cc_path: getcwd range ok$"
-      "^cc_path: open access mode ok$"
-      "^cc_path: fault ok$"
-      "^cc_path: protected path fault ok$"
-      "^cc_path: long path ok$"
-      "^cc_path: done$"
-      "TTY canonical line ready: cc_poll"
-      "^cc_poll: stdin ok$"
-      "^cc_poll: pipe ok$"
-      "^cc_poll: invalid ok$"
-      "^cc_poll: fault ok$"
-      "^cc_poll: signal interrupt ok$"
-      "^cc_poll: done$"
-      "TTY canonical line ready: cc_select"
-      "^cc_select: pipe ok$"
-      "^cc_select: invalid ok$"
-      "^cc_select: timeout writeback ok$"
-      "^cc_select: signal interrupt ok$"
-      "^cc_select: done$"
-      "TTY canonical line ready: cc_stack"
-      "^cc_stack: growth ok$"
-      "^cc_stack: done$"
-      "TTY canonical line ready: cc_signal"
-      "^cc_signal: handler$"
-      "^cc_signal: mask ok$"
-      "^cc_signal: sigprocmask fault ok$"
-      "^cc_signal: pending multi ok$"
-      "^cc_signal: exec disposition ok$"
-      "^cc_signal: sigreturn segment validation ok$"
-      "^cc_signal: extra signals ok$"
-      "^cc_signal: sigchld stop ok$"
-      "^cc_signal: sigchld child ok$"
-      "^cc_signal: sigchld ok$"
-      "^cc_signal: sigchld no-cldstop ok$"
-      "^cc_signal: external handler ok$"
-      "^cc_signal: blocked wake ok$"
-      "^cc_signal: syscall entry restart ok$"
-      "^cc_signal: blocked read interrupt ok$"
-      "^cc_signal: sa restart ok$"
-      "^cc_signal: handler mask ok$"
-      "^cc_signal: invalid handler ok$"
-      "^cc_signal: sigaction fault ok$"
-      "^cc_signal: sigkill ok$"
-      "^cc_signal: sigstop ok$"
-      "^cc_signal: external sigstop ok$"
-      "^cc_signal: standard defaults ok$"
-      "^cc_signal: sigcont handler ok$"
-      "^cc_signal: stop wait once ok$"
-      "^cc_signal: ignore ok$"
-      "^cc_signal: after handler$"
-      "TTY canonical line ready: cc_links"
-      "^cc_links: hardlink ok$"
-      "^cc_links: symlink ok$"
-      "^cc_links: rename ok$"
-      "^cc_links: chown ok$"
-      "^cc_links: chown overflow ok$"
-      "^cc_links: rmdir ok$"
-      "^cc_links: done$"
-      "TTY canonical line ready: cc_proc"
-      "^cc_proc: pipe exec ok$"
-      "^cc_proc: wait ok$"
-      "^cc_proc: clone unsupported forms ok$"
-      "^cc_proc: clone sigchld ok$"
-      "^cc_proc: clone tls ok$"
-      "^cc_proc: preemptive scheduling ok$"
-      "^cc_proc: elf permissions ok$"
-      "^cc_proc: user fault containment ok$"
-      "^cc_proc: exec vector limits ok$"
-      "^cc_proc: exec vector faults ok$"
-      "^cc_proc: exec long strings ok$"
-      "^cc_proc: exec unterminated path ok$"
-      "^cc_proc: exec shebang limit ok$"
-      "^cc_proc: exec invalid image ok$"
-      "^cc_proc: exec bad entry ok$"
-      "^cc_proc: exec high segment ok$"
-      "^cc_proc: exec reserved segment ok$"
-      "^cc_proc: exec overlap segment ok$"
-      "^cc_proc: exec wx segment ok$"
-      "^cc_proc: done$"
-      "TTY canonical line ready: cc_procfs"
-      "^cc_procfs: dir ok$"
-      "^cc_procfs: mounts ok$"
-      "^cc_procfs: meminfo ok$"
-      "^cc_procfs: uptime ok$"
-      "^cc_procfs: stat ok$"
-      "^cc_procfs: self ok$"
-      "^cc_procfs: done$"
-    )
-    ;;
-  passwd)
-    COMMANDS=("cc_passwd")
-    EXPECTS=(
-      "cc_passwd: passwd ok"
-      "cc_passwd: group ok"
-      "cc_passwd: shadow ok"
-      "cc_passwd: done"
-    )
-    ;;
-  pty)
-    COMMANDS=("cc_pty")
-    EXPECTS=(
-      "cc_pty: open ok"
-      "cc_pty: line discipline ok"
-      "cc_pty: master-to-slave ok"
-      "cc_pty: output processing ok"
-      "cc_pty: slave-to-master ok"
-      "cc_pty: signal char ok"
-      "cc_pty: openpty ok"
-      "cc_pty: done"
-    )
     ;;
   pty-shell)
     COMMANDS=("pty_shell_check")
@@ -535,30 +196,6 @@ case "$SCENARIO" in
       "pty_shell_check: ctrl-c ok"
       "pty_shell_check: ctrl-z ok"
       "pty_shell_check: done"
-    )
-    ;;
-  termios)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "cc_tty"
-      "stty -a"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: cc_tty"
-      "^cc_tty: tcgetattr ok$"
-      "^cc_tty: cfmakeraw ok$"
-      "^cc_tty: tcsetattr ok$"
-      "^cc_tty: vtime ok$"
-      "^cc_tty: restore ok$"
-      "^cc_tty: done$"
-      "TTY canonical line ready: stty -a"
-      "^speed 38400 baud; rows 24; columns 80;$"
-      "isig icanon echo iexten"
-      "min 1 time 0"
-      "intr = \\^C;"
-      "erase = \\^\\?;"
-      "eof = \\^D;"
-      "susp = \\^Z;"
     )
     ;;
   editor)
@@ -671,71 +308,6 @@ case "$SCENARIO" in
       "Powering off\\."
     )
     ;;
-  libc)
-    COMMANDS=("cc_libc_compat")
-    EXPECTS=(
-      "cc_libc_compat: ctype ok"
-      "cc_libc_compat: parse ok"
-      "cc_libc_compat: string ok"
-      "cc_libc_compat: format ok"
-      "cc_libc_compat: path ok"
-      "cc_libc_compat: rlimit errors ok"
-      "cc_libc_compat: resource syslog ok"
-      "cc_libc_compat: time format ok"
-      "cc_libc_compat: setjmp-free control flow ok"
-      "cc_libc_compat: Rust ABI types ok"
-      "cc_libc_compat: password hash ok"
-      "cc_libc_compat: stdio file ok"
-      "cc_libc_compat: process env open ok"
-      "cc_libc_compat: done"
-    )
-    ;;
-  libc-hosted)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "cc_libc_hosted"
-      "pkg info cc_libc_hosted"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: cc_libc_hosted"
-      "^cc_libc_hosted: parse math ok$"
-      "^cc_libc_hosted: sort string format ok$"
-      "^cc_libc_hosted: stdio paths ok$"
-      "^cc_libc_hosted: execvp ok$"
-      "^cc_libc_hosted: done$"
-      "^name: cc_libc_hosted$"
-      "^  /bin/cc_libc_hosted$"
-    )
-    ;;
-  sse)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "cc_sse"
-      "pkg info cc_sse"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: cc_sse"
-      "^cc_sse: double math ok$"
-      "^name: cc_sse$"
-      "^  /bin/cc_sse$"
-    )
-    ;;
-  session)
-    COMMANDS=("cc_session")
-    EXPECTS=(
-      "cc_session: leader rejection ok"
-      "cc_session: child setsid ok"
-      "cc_session: setpgid errors ok"
-      "cc_session: wait nohang ok"
-      "cc_session: wait pgrp ok"
-      "cc_session: orphan reparent ok"
-      "cc_session: orphan pgrp hup ok"
-      "cc_session: wait continued ok"
-      "cc_session: wait interrupt ok"
-      "cc_session: wait rusage ok"
-      "cc_session: done"
-    )
-    ;;
   job-control)
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-2}"
     COMMANDS=(
@@ -769,19 +341,6 @@ case "$SCENARIO" in
       "^after ctrlz$"
     )
     ;;
-  socket)
-    COMMANDS=("cc_socket")
-    EXPECTS=(
-      "cc_socket: type flags ok"
-      "cc_socket: so_error fault ok"
-      "cc_socket: addr fault ok"
-      "cc_socket: msg flags errors ok"
-      "cc_socket: udp loopback ok"
-      "cc_socket: recv interrupt ok"
-      "cc_socket: options ok"
-      "cc_socket: done"
-    )
-    ;;
   udp)
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
     COMMANDS=(
@@ -793,26 +352,6 @@ case "$SCENARIO" in
       "^udp recv: ristux$"
       "^name: udp$"
       "^  /bin/udp$"
-    )
-    ;;
-  tcp)
-    COMMANDS=("cc_tcp")
-    EXPECTS=(
-      "cc_tcp: peer address ok"
-      "cc_tcp: fin close ok"
-      "cc_tcp: rst error ok"
-      "cc_tcp: done"
-    )
-    ;;
-  uio)
-    COMMANDS=("cc_uio")
-    EXPECTS=(
-      "cc_uio: file positioned io ok"
-      "cc_uio: pipe readwritev ok"
-      "cc_uio: zero iov fd validation ok"
-      "cc_uio: fault validation ok"
-      "cc_uio: socket readwritev ok"
-      "cc_uio: done"
     )
     ;;
   tar)
@@ -1365,7 +904,7 @@ case "$SCENARIO" in
       "TTY canonical line ready: ls -a"
       "^\\.hidden$"
       "TTY canonical line ready: ls -l b.txt"
-      "^-rw-r--r--[ ][ ]*1 0 0[ ][ ]*6 b.txt$"
+      "^-rw-r--r--[ ][ ]*1 root root[ ][ ]*6 b.txt$"
       "TTY canonical line ready: ls -d dir"
       "^dir$"
       "^name: ls$"
@@ -2584,6 +2123,11 @@ case "$SCENARIO" in
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
     COMMANDS=(
       "uptime"
+      "cat /proc/loadavg"
+      "ulimit -n"
+      "sh -c 'ulimit -f 4; cat /bin/sh > /tmp/limited; echo status \$?; wc -c /tmp/limited'"
+      "sh -c 'ulimit -St 1; yes > /dev/null'; echo status \$?"
+      "sh -c 'ulimit -n 50; ulimit -Hn; ulimit -n 60'"
       "free"
       "cat /proc/uptime"
       "cat /proc/meminfo"
@@ -2592,7 +2136,13 @@ case "$SCENARIO" in
     )
     EXPECTS=(
       "TTY canonical line ready: uptime"
-      "^up [0-9][0-9]* seconds$"
+      "^up [0-9][0-9]* min, load average: [0-9]*\\.[0-9][0-9], [0-9]*\\.[0-9][0-9], [0-9]*\\.[0-9][0-9]$"
+      "^[0-9]*\\.[0-9][0-9] [0-9]*\\.[0-9][0-9] [0-9]*\\.[0-9][0-9] [0-9]*/[0-9]* [0-9]*$"
+      "^1024$"
+      "^2048 /tmp/limited$"
+      "^status 153$"
+      "^status 152$"
+      "^50$"
       "TTY canonical line ready: free"
       "^              total        used        free       cache   available$"
       "^Mem:   "
@@ -2639,7 +2189,6 @@ case "$SCENARIO" in
     COMMANDS=(
       "df"
       "df /"
-      "cc_statfs"
       "pkg info df"
     )
     EXPECTS=(
@@ -2648,10 +2197,6 @@ case "$SCENARIO" in
       "^/dev/vda[ ][ ]*[0-9][0-9]*[ ][ ]*[0-9][0-9]*[ ][ ]*[0-9][0-9]*[ ][ ]*[0-9][0-9]*% /$"
       "TTY canonical line ready: df /"
       "^/[ ][ ]*[0-9][0-9]*[ ][ ]*[0-9][0-9]*[ ][ ]*[0-9][0-9]*[ ][ ]*[0-9][0-9]*% /$"
-      "^cc_statfs: root ok$"
-      "^cc_statfs: fstatfs ok$"
-      "^cc_statfs: tmp ok$"
-      "^cc_statfs: done$"
       "^name: df$"
       "^  /bin/df$"
     )
@@ -2957,7 +2502,6 @@ case "$SCENARIO" in
       "uname -n"
       "hostname ristux"
       "hostname -s"
-      "cc_libc_compat"
       "pkg info hostname"
     )
     EXPECTS=(
@@ -2971,7 +2515,6 @@ case "$SCENARIO" in
       "TTY canonical line ready: hostname ristux"
       "TTY canonical line ready: hostname -s"
       "^ristux$"
-      "^cc_libc_compat: uname ok$"
       "^name: hostname$"
       "^  /bin/hostname$"
     )
@@ -3269,11 +2812,11 @@ if [[ "$SCENARIO" == "ext2-reboot" ]]; then
 
   (
     sleep "$BOOT_WAIT"
-    send_text "alice"
+    send_text "root"
     sleep 0.5
     printf 'sendkey ret\n'
     sleep 2
-    send_command "cc_ext2 verify"
+    send_command "fs_check kept"
     send_text "mount"
     sleep 0.5
     printf 'sendkey ret\n'
@@ -3303,10 +2846,8 @@ if [[ "$SCENARIO" == "ext2-reboot" ]]; then
   check_log "$REBOOT_SERIAL_LOG" \
     "Kernel self-test harness passed" \
     "Ext2 mounted from /dev/vda as / with devfs, procfs, and tmpfs overlays." \
-    "TTY canonical line ready: alice" \
-    "TTY canonical line ready: cc_ext2 verify" \
-    "^cc_ext2: reboot persistence ok$" \
-    "^cc_ext2: verify done$" \
+    "TTY canonical line ready: root" \
+    "^fs_check: [0-9]* passed, 0 failed after a restart$" \
     "TTY canonical line ready: mount" \
     "/dev/vda on / type ext2" \
     "tmpfs on /tmp"

@@ -74,7 +74,7 @@ known problems are in `docs/roadmap.md`. The special strength is to be coding ag
 - `make iso` depends on `check-multiboot`, the initrd, and the disk image. If userland/rootfs sources change, `make iso` will rebuild them.
 - Ristux boots in QEMU with BIOS and VirtIO, and with UEFI from memory or a SATA (AHCI) disk. Physical hardware is the target but is untested; see `docs/roadmap.md` for the missing drivers.
 - A disk image passed as the boot module `rootdisk` is always used instead of the computer's disks. Keep it that way: a live system must not write to them. The installer writes nothing until the user types the name of the disk; keep that too.
-- The `cc_*` userland probes print fixed output (except a small file check in `cc_ext2`). Do not treat them as evidence that a feature works.
+- The `*_check` programs in `userland/src/bin/` hold the tests of the kernel. A new feature gets checks there, also for its errors, and a new system call must be noticed by `scripts/break_calls.sh <name>` when it does nothing. `scripts/quick_fixture.sh system` runs `sys_check`, which also compares the calls with the table in `docs/abi.md`. Times and sizes that a program chooses can be huge: add them with `saturating_add` or `checked_add`, because sums wrap around silently in the release build.
 - Keep `docs/roadmap.md`, `docs/toolchain.md`, and `docs/abi.md` in step with the code. Add a syscall to the table in `docs/abi.md` when you implement it.
 - QEMU defaults: `-m 2048M -smp 4 -no-reboot` to leave room for the shipped Rust toolchain artifacts, and a CPU with SMEP, SMAP, and UMIP, because any direct use of program memory then faults. `make run` also passes `-no-shutdown`.
 - `scripts/debug_qemu.sh` pauses QEMU (`-s -S`) until GDB connects.

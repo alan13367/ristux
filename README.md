@@ -68,8 +68,10 @@ The smoke test writes its serial log to `/tmp/ristux-smoke-serial.log`. The
 kernel also tests itself at every boot and prints `Kernel self-test harness
 passed.`
 
-The `cc_*` checks in these tests currently print fixed results, so a pass from
-them proves nothing. Replacing them is the first item on the roadmap.
+The programs named `*_check` test the kernel from inside the system: `sys_check`,
+`fs_check`, `perm_check`, `proc_check`, `ipc_check`, `tty_check`, `mem_check`,
+`net_check`, and `std_check`. Run them as root. `scripts/break_calls.sh` tests them in
+turn: it breaks one system call after the other, and one of them has to fail each time.
 
 ## Source layout
 

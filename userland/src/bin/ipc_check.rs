@@ -1113,9 +1113,101 @@ fn check_passing(checks: &mut Checks) {
     checks.is("a long chain", status as isize, 0);
 }
 
+fn set_option(fd: i32, level: i32, name: i32, value: &[u8]) -> isize {
+    let value = (value.as_ptr() as usize, value.len());
+    // SAFETY: the kernel only reads the value.
+    unsafe {
+        sys::syscall5(
+            54,
+            fd as usize,
+            level as usize,
+            name as usize,
+            value.0,
+            value.1,
+        )
+    }
+}
+
+fn option(fd: i32, level: i32, name: i32) -> Option<i32> {
+    let mut value = [0; 4];
+    let mut len = 4u32;
+    // SAFETY: both places are as large as the kernel expects.
+    let result = unsafe {
+        sys::syscall5(
+            55,
+            fd as usize,
+            level as usize,
+            name as usize,
+            value.as_mut_ptr() as usize,
+            &raw mut len as usize,
+        )
+    };
+    (result == 0 && len == 4).then(|| i32::from_le_bytes(value))
+}
+
+/// Options of sockets, and what they change.
+fn check_options(checks: &mut Checks) {
+    const ENOPROTOOPT: isize = -92;
+    let port = 18_203;
+    let bind = |shares: bool| {
+        let fd = socket(AF_INET, STREAM);
+        if shares {
+            let _ = set_option(fd, 1, 2, &1i32.to_le_bytes());
+        }
+        (fd, sys::bind(fd, &local(port)))
+    };
+    let (listener, result) = bind(true);
+    checks.is("bind", result, 0);
+    let _ = sys::listen(listener, 1);
+    let client = socket(AF_INET, STREAM);
+    let _ = sys::connect(client, &local(port));
+    let server = sys::accept4(listener, 0) as i32;
+    // The side that closes first waits for late packets.
+    for fd in [listener, server, client] {
+        let _ = sys::close(fd);
+    }
+    let (alone, result) = bind(false);
+    checks.is("in use by an old connection", result, -98);
+    let (sharing, result) = bind(true);
+    checks.is("unless it may share", result, 0);
+    let _ = sys::close(alone);
+
+    checks.that("the kind", option(sharing, 1, 3) == Some(1));
+    let time: Vec<u8> = [0u64, 30_000]
+        .iter()
+        .flat_map(|part| part.to_le_bytes())
+        .collect();
+    let datagrams = socket(AF_INET, DATAGRAM);
+    let _ = sys::bind(datagrams, &local(port));
+    checks.is("SO_RCVTIMEO", set_option(datagrams, 1, 20, &time), 0);
+    let start = millis();
+    checks.is("nothing comes", sys::read(datagrams, &mut [0; 9]), -11);
+    checks.takes("after that time", millis() - start, 30);
+    checks.is(
+        "TCP_NODELAY",
+        set_option(sharing, 6, 1, &1i32.to_le_bytes()),
+        0,
+    );
+    checks.is(
+        "not for datagrams",
+        set_option(datagrams, 6, 1, &1i32.to_le_bytes()),
+        -95,
+    );
+    checks.is("too short", set_option(sharing, 1, 2, &[1]), EINVAL);
+    checks.is(
+        "no such option",
+        set_option(sharing, 1, 999, &[0; 4]),
+        ENOPROTOOPT,
+    );
+    close([sharing, datagrams]);
+}
+
 fn check_internet(checks: &mut Checks) {
     let listeners = [18_201, 18_202].map(|port| {
         let fd = socket(AF_INET, STREAM);
+        // Connections of the last run may still wait for late packets.
+        checks.is("SO_REUSEADDR", set_option(fd, 1, 2, &1i32.to_le_bytes()), 0);
+        checks.that("is on", option(fd, 1, 2) == Some(1));
         checks.is("bind", sys::bind(fd, &local(port)), 0);
         checks.is("listen", sys::listen(fd, 4), 0);
         fd
@@ -1257,6 +1349,7 @@ fn main(args: &[&[u8]]) -> i32 {
         check_names,
         check_datagrams,
         check_passing,
+        check_options,
         check_internet,
         check_load,
     ] {

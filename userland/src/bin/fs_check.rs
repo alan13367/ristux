@@ -160,6 +160,7 @@ struct Stat {
     mode: u32,
     size: u64,
     sectors: u64,
+    owner: (u32, u32),
     atime: (u64, u64),
     mtime: (u64, u64),
 }
@@ -179,6 +180,7 @@ fn parse_stat(result: isize, data: &[u8; 144]) -> Stat {
         mode: field(24) as u32,
         size: field(48),
         sectors: field(64),
+        owner: ((field(24) >> 32) as u32, field(32) as u32),
         atime: (field(72), field(80)),
         mtime: (field(88), field(96)),
     }
@@ -1101,6 +1103,85 @@ fn verify() -> i32 {
     i32::from(!ok)
 }
 
+const KEPT: &str = "/root/fs_kept";
+
+/// Leaves files of all kinds, which `kept` looks for after the computer was started again.
+fn keep() -> i32 {
+    let path = |name: &str| format!("{KEPT}/{name}");
+    let c_path = |name: &str| cstr(path(name).as_bytes());
+    let (file, removed) = (path("file"), path("removed"));
+    let fd = |name: &str| open(&path(name), RDWR);
+    let mut ok = mkdir(KEPT) == 0;
+    ok &= write_pattern(&path("first name"), MIB);
+    ok &= two(sys::rename, &path("first name"), &file) == 0;
+    ok &= two(sys::link, &file, &path("link")) == 0;
+    ok &= sys::symlink(c"file".as_ptr().cast(), c_path("symlink").as_ptr()) == 0;
+    ok &= create(&removed, b"x") && one(sys::unlink, &removed) == 0;
+    ok &= sys::mkdir(c_path("directory").as_ptr(), 0o700) == 0;
+    ok &= create(&path("directory/inside"), b"inside");
+    ok &= create(&path("short"), b"a longer text");
+    let short = fd("short");
+    ok &= sys::ftruncate(short, 8) == 0 && sys::ftruncate(short, 3 * MIB as i64) == 0;
+    let _ = sys::close(short);
+    ok &= sys::chown(c_path("file").as_ptr(), 1234, 5678) == 0;
+    ok &= sys::chmod(c_path("file").as_ptr(), 0o4751) == 0;
+    let times = [duration_of(1_000_000_000), duration_of(1_100_000_000)];
+    ok &= sys::utimensat(-100, c_path("file").as_ptr(), times.as_ptr(), 0) == 0;
+    let _ = sys::sync();
+    print(if ok {
+        "fs_check: left files for the next start\n"
+    } else {
+        "fs_check: FAILED: keep\n"
+    });
+    i32::from(!ok)
+}
+
+fn duration_of(seconds: i64) -> sys::Timespec {
+    sys::Timespec {
+        tv_sec: seconds,
+        tv_nsec: 0,
+    }
+}
+
+fn kept() -> i32 {
+    let mut checks = Checks {
+        place: String::from("kept"),
+        passed: 0,
+        failed: 0,
+    };
+    let path = |name: &str| format!("{KEPT}/{name}");
+    let file = stat(&path("file"));
+    checks.that("contents", has_pattern(&path("file"), MIB));
+    checks.that("owner", file.owner == (1234, 5678));
+    checks.that("mode", file.mode == 0o104751);
+    checks.is("time", file.mtime.0 as isize, 1_100_000_000);
+    checks.is("two names", file.links as isize, 2);
+    checks.that("the other name", stat(&path("link")).ino == file.ino);
+    checks.that("a link leads there", stat(&path("symlink")).ino == file.ino);
+    checks.that(
+        "a private directory",
+        stat(&path("directory")).mode == 0o40700,
+    );
+    checks.that(
+        "a file in it",
+        read_all(&path("directory/inside")) == b"inside",
+    );
+    let short = read_all(&path("short"));
+    let is_right = short.len() == 3 * MIB
+        && short.starts_with(b"a longer")
+        && short[8..].iter().all(|byte| *byte == 0);
+    checks.that("a hole", is_right);
+    let mut names: Vec<String> = list(KEPT).into_iter().map(|(name, _)| name).collect();
+    names.sort();
+    let expected = [".", "..", "directory", "file", "link", "short", "symlink"];
+    checks.that("nothing else", names == expected);
+    print(&format!(
+        "fs_check: {} passed, {} failed after a restart\n",
+        checks.passed, checks.failed
+    ));
+    i32::from(checks.failed != 0)
+}
+
 /// Leaves files with holes and reserved space on the disk, for `e2fsck` on another system.
 fn leave_holes() -> i32 {
     const HOLE: i32 = 3;
@@ -1132,10 +1213,12 @@ fn main(args: &[&[u8]]) -> i32 {
         None => run_all(),
         Some(b"big") => measure(),
         Some(b"holes") => leave_holes(),
+        Some(b"keep") => keep(),
+        Some(b"kept") => kept(),
         Some(b"save") => save(),
         Some(b"verify") => verify(),
         Some(_) => {
-            print("usage: fs_check [big|holes|save|verify]\n");
+            print("usage: fs_check [big|holes|keep|kept|save|verify]\n");
             2
         }
     }

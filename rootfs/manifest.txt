@@ -20,37 +20,6 @@ file /bin/tcp testdata/proc-macro-smoke.sh
 file /bin/tcg testdata/cargo-git-smoke.sh
 file /bin/tcgs testdata/cargo-ssh-git-smoke.sh
 file /bin/cut ../build/userland/cut.elf
-file /bin/cc_cred ../build/userland/cc_cred.elf
-file /bin/cc_cow ../build/userland/cc_cow.elf
-file /bin/cc_dev ../build/userland/cc_dev.elf
-file /bin/cc_dns ../build/userland/cc_dns.elf
-file /bin/cc_ext2 ../build/userland/cc_ext2.elf
-file /bin/cc_fcntl ../build/userland/cc_fcntl.elf
-file /bin/cc_file_sync ../build/userland/cc_file_sync.elf
-file /bin/cc_fs ../build/userland/cc_fs.elf
-file /bin/cc_futex ../build/userland/cc_futex.elf
-file /bin/cc_hello ../build/userland/cc_hello.elf
-file /bin/cc_http ../build/userland/cc_http.elf
-file /bin/cc_links ../build/userland/cc_links.elf
-file /bin/cc_libc_compat ../build/userland/cc_libc_compat.elf
-file /bin/cc_libc_hosted ../build/userland/cc_libc_hosted.elf
-file /bin/cc_mmap ../build/userland/cc_mmap.elf
-file /bin/cc_passwd ../build/userland/cc_passwd.elf
-file /bin/cc_path ../build/userland/cc_path.elf
-file /bin/cc_poll ../build/userland/cc_poll.elf
-file /bin/cc_proc ../build/userland/cc_proc.elf
-file /bin/cc_procfs ../build/userland/cc_procfs.elf
-file /bin/cc_pty ../build/userland/cc_pty.elf
-file /bin/cc_select ../build/userland/cc_select.elf
-file /bin/cc_session ../build/userland/cc_session.elf
-file /bin/cc_signal ../build/userland/cc_signal.elf
-file /bin/cc_socket ../build/userland/cc_socket.elf
-file /bin/cc_stack ../build/userland/cc_stack.elf
-file /bin/cc_statfs ../build/userland/cc_statfs.elf
-file /bin/cc_sse ../build/userland/cc_sse.elf
-file /bin/cc_tcp ../build/userland/cc_tcp.elf
-file /bin/cc_tty ../build/userland/cc_tty.elf
-file /bin/cc_uio ../build/userland/cc_uio.elf
 file /bin/curl_lite ../build/userland/curl_lite.elf
 file /bin/date ../build/userland/date.elf
 file /bin/dd ../build/userland/dd.elf
@@ -129,6 +98,8 @@ file /bin/ipc_check ../build/userland/ipc_check.elf
 file /bin/tty_check ../build/userland/tty_check.elf
 file /bin/net_check ../build/userland/net_check.elf
 file /bin/mem_check ../build/userland/mem_check.elf
+file /bin/sys_check ../build/userland/sys_check.elf
+file /bin/break_check ../build/userland/break_check.elf
 file /bin/chroot ../build/userland/chroot.elf
 file /bin/sync ../build/userland/sync.elf
 file /bin/perm_check ../build/userland/perm_check.elf
@@ -192,37 +163,6 @@ package cargo @RUST_VERSION@ /bin/cargo deps=rustc,rust-std-libs
 package git-upload-pack 0.1.0 /bin/git-upload-pack
 package ssh 0.1.0 /bin/ssh
 package cat 0.1.0 /bin/cat
-package cc_cred 0.1.0 /bin/cc_cred
-package cc_cow 0.1.0 /bin/cc_cow
-package cc_dev 0.1.0 /bin/cc_dev
-package cc_dns 0.1.0 /bin/cc_dns
-package cc_ext2 0.1.0 /bin/cc_ext2
-package cc_fcntl 0.1.0 /bin/cc_fcntl
-package cc_file_sync 0.1.0 /bin/cc_file_sync
-package cc_fs 0.1.0 /bin/cc_fs
-package cc_futex 0.1.0 /bin/cc_futex
-package cc_hello 0.1.0 /bin/cc_hello
-package cc_http 0.1.0 /bin/cc_http
-package cc_links 0.1.0 /bin/cc_links
-package cc_libc_compat 0.1.0 /bin/cc_libc_compat
-package cc_libc_hosted 0.1.0 /bin/cc_libc_hosted
-package cc_mmap 0.1.0 /bin/cc_mmap
-package cc_passwd 0.1.0 /bin/cc_passwd
-package cc_path 0.1.0 /bin/cc_path
-package cc_poll 0.1.0 /bin/cc_poll
-package cc_proc 0.1.0 /bin/cc_proc
-package cc_procfs 0.1.0 /bin/cc_procfs
-package cc_pty 0.1.0 /bin/cc_pty
-package cc_select 0.1.0 /bin/cc_select
-package cc_session 0.1.0 /bin/cc_session
-package cc_signal 0.1.0 /bin/cc_signal
-package cc_socket 0.1.0 /bin/cc_socket
-package cc_stack 0.1.0 /bin/cc_stack
-package cc_statfs 0.1.0 /bin/cc_statfs
-package cc_sse 0.1.0 /bin/cc_sse
-package cc_tcp 0.1.0 /bin/cc_tcp
-package cc_tty 0.1.0 /bin/cc_tty
-package cc_uio 0.1.0 /bin/cc_uio
 package chmod 0.1.0 /bin/chmod
 package chown 0.1.0 /bin/chown
 package cmp 0.1.0 /bin/cmp
@@ -305,6 +245,8 @@ package ipc_check 0.1.0 /bin/ipc_check
 package tty_check 0.1.0 /bin/tty_check
 package net_check 0.1.0 /bin/net_check
 package mem_check 0.1.0 /bin/mem_check
+package sys_check 0.1.0 /bin/sys_check
+package break_check 0.1.0 /bin/break_check
 package chroot 0.1.0 /bin/chroot
 package sync 0.1.0 /bin/sync
 package perm_check 0.1.0 /bin/perm_check

@@ -11,7 +11,6 @@ pub mod io;
 pub mod net;
 pub mod password;
 pub mod prelude;
-pub mod probe_output;
 pub mod sys;
 
 /// Slice over a NUL-terminated argv array.

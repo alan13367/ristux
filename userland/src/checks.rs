@@ -39,9 +39,14 @@ impl Checks {
             failed,
             ..
         } = self;
-        let _ = sys::write(self.progress, b"\n");
         print(&format!("{program}: {passed} passed, {failed} failed\n"));
-        i32::from(*failed > 0)
+        self.finish_part()
+    }
+
+    /// Returns the status of a process that did some of the checks for another one.
+    pub fn finish_part(&self) -> i32 {
+        let _ = sys::write(self.progress, b"\n");
+        i32::from(self.failed > 0)
     }
 
     pub fn that(&mut self, name: &str, ok: bool) {
@@ -213,4 +218,13 @@ pub fn memory_info(name: &str) -> usize {
         .find_map(|line| line.strip_prefix(name)?.split_whitespace().next())
         .and_then(|number| number.parse().ok())
         .unwrap_or(0)
+}
+
+/// The numbers and names in the table of system calls in the documentation.
+pub fn documented_calls() -> impl Iterator<Item = (usize, &'static str)> {
+    let lines = include_str!("../../docs/abi.md").lines();
+    lines.filter_map(|line| {
+        let (number, rest) = line.strip_prefix("| ")?.split_once(" | `")?;
+        Some((number.parse().ok()?, rest.split('`').next()?))
+    })
 }

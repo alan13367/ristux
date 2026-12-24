@@ -40,7 +40,6 @@ Ristux has not been tried on physical hardware.
 
 | Area | Problem |
 | --- | --- |
-| Tests | The `cc_*` probes print fixed "ok" lines instead of testing anything, except for a small file check in `cc_ext2`. The original C probes are in git history before commit `8467665`. |
 | Power cuts | Everything that `fsync` confirmed survives. Without a journal, a cut in the middle of other work can leave lost blocks, which only `e2fsck` on another system repairs. |
 | User memory | When memory runs out, the program that asks next is stopped, whoever used it. At most 4 GiB of files stay in memory. |
 | Network | No IPv6. Cards are polled every 10 ms, which limits the speed and delays answers. With several cards, the one that has a cable at the start is used. Split packets are ignored, and TCP has no selective acknowledgments or keep-alive. |
@@ -96,7 +95,8 @@ Each phase ends with a check that can be run, not a feature list.
 ### Phase 1: The foundation
 
 The basics of a UNIX system, done properly, before anything is built on them. The
-steps are in order, because each one relies on those before it.
+steps are in order, because each one relies on those before it. All six are done, apart
+from the finer locks of the scheduler, which wait for measurements.
 
 1. **Users and permissions.** Done. Owner, group, and mode are checked on every
    way to a file, including the directories that lead to it. Setuid, setgid, and
@@ -106,7 +106,7 @@ steps are in order, because each one relies on those before it.
 2. **Files of any size.** Done. ext2 blocks are read and written in place, files
    can have holes, directories grow and move, and `umount`, `sync`, and `flock`
    work. An open file is tied to its inode, not to its name. `fs_check` runs over
-   300 checks, on the disk and in memory. In QEMU, 100 MiB are written in 1.1 s and
+   450 checks, on the disk and in memory. In QEMU, 100 MiB are written in 1.1 s and
    read back in 0.4 s. After 80 simulated power cuts, with up to 9,960 unflushed
    writes lost, the file saved with `fsync` was always intact.
 3. **Scheduler.** See below.
@@ -125,10 +125,18 @@ steps are in order, because each one relies on those before it.
    memory really shared after `fork`.
    *Check:* starting `rustc` a second time reads nothing from the disk, and a
    program that allocates and frees for an hour does not grow.
-6. **Tests that can fail.** Replace the fixed-output `cc_*` probes with real Rust
-   tests, using the old C versions as the specification. Each step above brings
-   its own tests; this one covers what is left.
-   *Check:* breaking a system call on purpose makes the suite fail.
+6. **Tests that can fail.** Done. The `cc_*` probes, which printed fixed results, are
+   gone. `sys_check` tests what they were meant to and what the other programs leave
+   out: that the calls in [abi.md](abi.md) exist and no others, bad pointers and
+   descriptors for all of them, damaged programs, limits, devices, and random calls of
+   a user without rights. It found that `getdents` had the wrong format, that object files
+   ran, that programs could not be larger than 768 MiB, that a user could raise their
+   own limits again, and that a timer with a huge interval kept a CPU busy. The limits of
+   Linux now exist, and `ulimit` sets them.
+   *Check:* `scripts/break_calls.sh` breaks one system call after the other, so that it
+   does nothing but says that it worked. A check program fails each time, except for
+   `sync`, `fsync`, `fdatasync`, and `sched_yield`, whose effect no program can see. The
+   simulated power cuts test the first three.
 
 The network got the same care. Done: TCP was written again, with segments, reordering,
 windows, retransmission, and congestion control (RFC 9293, 5681, 6298, 6582). It
@@ -189,8 +197,8 @@ an error instead of a crash. SMEP, SMAP, and UMIP make the CPU stop any other ac
 4. **A run queue per CPU, on all CPUs.** Done. Earliest eligible virtual deadline
    first (EEVDF), the method of Linux since 6.6, with `nice` levels. An idle CPU takes
    work from a busy one, and `sched_setaffinity` pins a thread to CPUs.
-5. **Real-time classes** `SCHED_FIFO` and `SCHED_RR`. Done, for root only. They leave
-   5% of the time to others.
+5. **Real-time classes** `SCHED_FIFO` and `SCHED_RR`. Done, for root and up to
+   `RLIMIT_RTPRIO`. They leave 5% of the time to others.
 6. **A preemptible kernel**, and no timer interrupts on idle CPUs. Done. Each CPU sets
    its timer for the next thing that it has to do. Only the first one still wakes up
    every 10 ms for the network and USB, until these devices raise interrupts.
