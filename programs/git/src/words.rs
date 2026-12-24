@@ -21,6 +21,8 @@ pub enum Style {
     /// Like `git log`, which reads its options in another way.
     Log,
     Diff,
+    /// Like a script that only shows how it is used.
+    Script,
 }
 
 /// An option as it was given. Its name is the long one, if it has one.
@@ -117,13 +119,14 @@ impl Known {
             eprintln!("error: {message}");
         }
         eprintln!("usage: {}", self.usage);
-        Stop::Status(129)
+        Stop::Status(if self.style == Style::Script { 1 } else { 129 })
     }
 
     fn unknown(&self, what: &str, word: &str) -> Stop {
         match self.style {
             Style::Usual => self.wrong(&format!("unknown {what}")),
             Style::Diff => self.wrong(&format!("invalid option: {word}")),
+            Style::Script => self.wrong(""),
             Style::Log => Stop::Fatal(format!("unrecognized argument: {word}")),
         }
     }

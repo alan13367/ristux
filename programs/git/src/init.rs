@@ -371,6 +371,9 @@ pub fn clone(words: &[String]) -> Result {
             true => eprintln!("Cloning into bare repository '{}'...", place.display()),
             false => eprintln!("Cloning into '{}'...", place.display()),
         }
+        if here.is_some() {
+            crate::wire::check_protocol("file", &settings)?;
+        }
     }
     if is_local {
         let options = [
@@ -637,6 +640,10 @@ pub fn clone(words: &[String]) -> Result {
         None,
     )?;
     if words.has("recurse-submodules") || words.has("recursive") {
+        let chosen: Vec<&str> = words.values("recurse-submodules").collect();
+        for one in if chosen.is_empty() { vec!["."] } else { chosen } {
+            git.add_config("submodule.active", one)?;
+        }
         let mut command = own_command();
         command.args(["submodule", "update", "--init", "--recursive"]);
         if is_quiet {

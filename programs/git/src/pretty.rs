@@ -269,6 +269,8 @@ pub struct Pretty<'a> {
     pub full_names: bool,
     pub shows_parents: bool,
     pub people: gix::mailmap::Snapshot,
+    /// Notes that are shown with the commits.
+    pub notes: Vec<crate::notes::Notes>,
 }
 
 /// What a place in a list of movements of `HEAD` adds to a commit.
@@ -306,6 +308,7 @@ impl<'a> Pretty<'a> {
             full_names: false,
             shows_parents: false,
             people: Default::default(),
+            notes: Vec::new(),
         }
     }
 }
@@ -460,6 +463,9 @@ impl Pretty<'_> {
             }
             out.extend_from_slice(text.as_bytes());
             out.extend_from_slice(&title);
+            for notes in &self.notes {
+                notes.show(self.git, commit.id, false, out)?;
+            }
             out.push(b'\n');
             return Ok(());
         }
@@ -481,6 +487,14 @@ impl Pretty<'_> {
                 text.push('\n');
             }
             out.extend_from_slice(text.as_bytes());
+            let mut shown = Vec::new();
+            for notes in &self.notes {
+                notes.show(self.git, commit.id, false, &mut shown)?;
+            }
+            if !shown.is_empty() {
+                out.extend_from_slice(b"---\n");
+                out.extend_from_slice(&shown);
+            }
             return Ok(());
         }
         text += &self.paint(YELLOW, &format!("commit {id}"));
@@ -567,6 +581,9 @@ impl Pretty<'_> {
                 }
             }
             out.push(b'\n');
+        }
+        for notes in &self.notes {
+            notes.show(self.git, commit.id, false, out)?;
         }
         Ok(())
     }
@@ -694,7 +711,14 @@ impl Pretty<'_> {
             }
             'b' => return Ok(Some((body.to_vec(), 1))),
             'B' => return Ok(Some((commit.message.to_vec(), 1))),
-            'N' | 'S' => return one(String::new()),
+            'N' => {
+                let mut text = Vec::new();
+                for notes in &self.notes {
+                    notes.show(self.git, commit.id, true, &mut text)?;
+                }
+                return Ok(Some((text, 1)));
+            }
+            'S' => return one(String::new()),
             'm' => {
                 return one(if mark.is_empty() {
                     ">".into()
@@ -713,7 +737,13 @@ impl Pretty<'_> {
                 let entry = entry.unwrap_or(&empty);
                 let person = entry.person.as_ref();
                 let text = match second {
-                    'd' | 'D' => entry.name.clone().into_bytes(),
+                    'D' => entry.name.clone().into_bytes(),
+                    'd' => {
+                        let starts = ["refs/heads/", "refs/tags/", "refs/remotes/", "refs/"];
+                        let mut names = starts.iter().map(|start| entry.name.strip_prefix(start));
+                        let short = names.find_map(|name| name);
+                        short.unwrap_or(&entry.name).as_bytes().to_vec()
+                    }
                     's' => entry.message.to_vec(),
                     'n' | 'N' => person.map_or(Vec::new(), |person| person.name.to_vec()),
                     'e' | 'E' => person.map_or(Vec::new(), |person| person.email.to_vec()),

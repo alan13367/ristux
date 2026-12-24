@@ -4,6 +4,7 @@
 mod add;
 mod am;
 mod apply;
+mod archive;
 mod bisect;
 mod blame;
 mod changes;
@@ -27,6 +28,7 @@ mod merge;
 mod meter;
 mod moves;
 mod names;
+mod notes;
 mod options;
 mod pack;
 mod patch;
@@ -49,6 +51,7 @@ mod stash;
 mod state;
 mod status;
 mod stop;
+mod submodule;
 mod switch;
 mod trailers;
 mod web;
@@ -115,6 +118,11 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         "apply",
         apply::run,
         "Apply a patch to files and/or to the index",
+    ),
+    (
+        "archive",
+        archive::run,
+        "Create an archive of files from a named tree",
     ),
     (
         "bisect",
@@ -248,6 +256,11 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         keep::gc,
         "Cleanup unnecessary files and optimize the local repository",
     ),
+    (
+        "get-tar-commit-id",
+        archive::commit_of,
+        "Extract commit ID from an archive",
+    ),
     ("grep", grep::run, "Print lines matching a pattern"),
     (
         "hash-object",
@@ -325,6 +338,7 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         plumbing::patch_id,
         "Compute unique ID for a patch",
     ),
+    ("notes", notes::run, "Add or inspect object notes"),
     (
         "prune",
         keep::prune,
@@ -402,6 +416,11 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         "stripspace",
         plumbing::strip_space,
         "Remove unnecessary whitespace",
+    ),
+    (
+        "submodule",
+        submodule::run,
+        "Initialize, update or inspect submodules",
     ),
     ("switch", switch::switch, "Switch branches"),
     (

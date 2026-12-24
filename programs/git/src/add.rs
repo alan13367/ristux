@@ -13,7 +13,7 @@ use crate::{
     repository::Git,
     revisions::title_and_body,
     state::{State, Untracked},
-    stop::{Result, Stop, error, fatal},
+    stop::{About, Result, Stop, error, fatal},
     words::{Known, Style, Words},
 };
 
@@ -227,7 +227,8 @@ fn embedded(path: &BStr) -> String {
          If you added this path by mistake, you can remove it from the\n\
          index with:\n\n\
          \tgit rm --cached {path}\n\n\
-         See \"git help submodule\" for more information."
+         See \"git help submodule\" for more information.\n\
+         Disable this message with \"git config advice.addEmbeddedRepo false\""
     )
 }
 
@@ -268,6 +269,11 @@ pub fn remove(words: &[String]) -> Result {
         paths.extend(found);
     }
     let is_cached = words.has("cached");
+    let is_module = |path: &&BString| index.files[*path].iter().any(|entry| entry.mode == MODULE);
+    let modules: Vec<BString> = paths.iter().filter(is_module).cloned().collect();
+    if !modules.is_empty() && !is_cached {
+        crate::submodule::check_list(&git, &index)?;
+    }
     if !words.has("force") {
         let tree = git.head()?.id().map(|id| git.tree_of(id)).transpose()?;
         let committed = git.files_of(tree)?;
@@ -322,6 +328,11 @@ pub fn remove(words: &[String]) -> Result {
             return Err(Stop::Status(1));
         }
     }
+    if !modules.is_empty() && !is_cached {
+        for path in &modules {
+            crate::submodule::absorb_at(&git, path.as_bstr())?;
+        }
+    }
     for path in &paths {
         if !words.has("quiet") {
             println!("rm '{path}'");
@@ -333,7 +344,17 @@ pub fn remove(words: &[String]) -> Result {
     }
     if !is_cached {
         for path in &paths {
+            if modules.contains(path) {
+                let place = git.path_of(path.as_bstr())?;
+                if place.is_dir() {
+                    fs::remove_dir_all(&place).about(format!("could not remove '{path}'"))?;
+                }
+                continue;
+            }
             git.remove_file(path.as_bstr())?;
+        }
+        for path in &modules {
+            crate::submodule::change_path(&git, &mut index, path.as_bstr(), None)?;
         }
     }
     index.write(&git)
@@ -421,12 +442,20 @@ pub fn rename(words: &[String]) -> Result {
         if index.has(from.as_bstr()) {
             inside.push(from.clone());
         }
+        let mut modules = Vec::new();
         for path in inside {
+            let is_module = index.files[&path].iter().any(|entry| entry.mode == MODULE);
             let mut new = to.clone();
             new.extend_from_slice(&path[from.len()..]);
             if let Some(entries) = index.files.remove(&path) {
-                index.files.insert(new, entries);
+                index.files.insert(new.clone(), entries);
             }
+            if is_module {
+                modules.push((path, new));
+            }
+        }
+        for (old, new) in modules {
+            crate::submodule::change_path(&git, &mut index, old.as_bstr(), Some(new.as_bstr()))?;
         }
     }
     if words.has("dry-run") {

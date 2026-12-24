@@ -427,7 +427,10 @@ fn go(git: &Git, trip: &Trip<'_>, is_switch: bool) -> Result {
             }
             return error("you need to resolve your current index first");
         }
-        let is_same = head.id() == Some(id);
+        // After `clone --no-checkout` there is no index, and nothing was written yet.
+        let is_unborn = !git.repo.index_path().exists();
+        let old_tree = old_tree.filter(|_| !is_unborn);
+        let is_same = head.id() == Some(id) && !is_unborn;
         let obstacles = match is_same {
             true => Default::default(),
             false => git.go_to_tree(&mut index, old_tree, Some(new_tree))?,

@@ -355,6 +355,29 @@ pub fn own_command() -> Command {
     Command::new(std::env::current_exe().unwrap_or_else(|_| "git".into()))
 }
 
+/// Refuses a way to other repositories that the settings do not allow. Files of this computer are
+/// only for addresses that the user gave, and not for those that came with a repository.
+pub fn check_protocol(name: &str, settings: &Settings) -> Result {
+    let is_from_user = std::env::var("GIT_PROTOCOL_FROM_USER").as_deref() != Ok("0");
+    let is_allowed = match std::env::var("GIT_ALLOW_PROTOCOL") {
+        Ok(list) => list.split(':').any(|one| one == name),
+        Err(_) => {
+            let own = settings.get(&format!("protocol.{name}.allow"));
+            let way = own.or_else(|| settings.get("protocol.allow"));
+            let usual = if name == "file" { "user" } else { "always" };
+            match way.as_deref().unwrap_or(usual) {
+                "always" => true,
+                "user" => is_from_user,
+                _ => false,
+            }
+        }
+    };
+    match is_allowed {
+        true => Ok(()),
+        false => fatal(format!("transport '{name}' not allowed")),
+    }
+}
+
 impl Wire {
     /// Connects to a repository. `program` is what to run there, if it is not the usual one.
     pub fn open(
@@ -399,6 +422,7 @@ impl Wire {
         let line = match Place::of(address) {
             Place::Web => Line::Web(Box::new(Web::new(address, settings.clone())?)),
             Place::Here(path) => {
+                check_protocol("file", settings)?;
                 let mut command = match program {
                     Some(program) => {
                         let mut command = Command::new("sh");

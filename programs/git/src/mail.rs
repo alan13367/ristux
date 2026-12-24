@@ -83,6 +83,7 @@ const BOUNDARY: &str = "------------";
 
 struct Series<'a> {
     git: &'a Git,
+    notes: Vec<crate::notes::Notes>,
     shape: Shape,
     /// What stands between the message and the patch.
     lists: Shape,
@@ -302,11 +303,19 @@ impl Series<'_> {
             pairs = git.find_renames(pairs, old, renames)?;
         }
         let pairs = git.select(pairs, &self.shape)?;
+        let mut notes = Vec::new();
+        for one in &self.notes {
+            one.show(git, commit.id, false, &mut notes)?;
+        }
+        if !notes.is_empty() {
+            out.extend_from_slice(b"---\n");
+            out.extend_from_slice(&notes);
+        }
         if pairs.is_empty() {
             return Ok(());
         }
         if self.lists.has_list() {
-            out.extend_from_slice(b"---\n");
+            out.extend_from_slice(if notes.is_empty() { b"---\n" } else { b"\n" });
             git.show(&pairs, &self.lists, 0, out)?;
         }
         out.push(b'\n');
@@ -777,6 +786,7 @@ pub fn format(words: &[String]) -> Result {
     let suffix = words.value("suffix").map(str::to_owned);
     let mut series = Series {
         git: &git,
+        notes: crate::log::notes_for(&git, &words, false)?,
         shape,
         lists,
         patterns,

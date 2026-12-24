@@ -29,11 +29,39 @@ pub const OPTIONS: &str = with_diff_options!(
      /date-order /author-date-order /graph /oneline /pretty? /!format= /abbrev-commit /!date= \
      /decorate? /!decorate-refs= /!decorate-refs-exclude= /source /follow /full-history \
      /simplify-merges /simplify-by-decoration /left-right /left-only /right-only /cherry-pick \
-     /cherry-mark /cherry /boundary /no-walk? /do-walk /show-signature /notes? /mailmap \
+     /cherry-mark /cherry /boundary /no-walk? /do-walk /show-signature /notes? /show-notes? /mailmap \
      /use-mailmap /parents /children /root m c /cc /diff-merges= /remerge-diff /log-size \
      g/walk-reflogs /reflog L= t /dense /sparse /ignore-missing /count /!encoding= \
      /expand-tabs? /relative-date /full-diff /timestamp /objects /header /clear-decorations"
 );
+
+/// The notes that the options ask for. Without any, they are there unless there is a format.
+pub fn notes_for(git: &Git, words: &Words, by_default: bool) -> Result<Vec<crate::notes::Notes>> {
+    let mut is_shown = by_default;
+    let mut asked = Vec::new();
+    let mut with_usual = None;
+    for given in &words.options {
+        if !matches!(given.name, "notes" | "show-notes") {
+            continue;
+        }
+        is_shown = given.is_on;
+        match given.value.as_deref() {
+            _ if !given.is_on => {
+                asked.clear();
+                with_usual = None;
+            }
+            None => with_usual = Some(true),
+            Some(name) => {
+                asked.push(Some(name));
+                with_usual = with_usual.or(Some(given.name != "notes"));
+            }
+        }
+    }
+    match is_shown {
+        true => crate::notes::Notes::to_show(git, &asked, with_usual.unwrap_or(true)),
+        false => Ok(Vec::new()),
+    }
+}
 
 const LOG: Known = Known {
     usage: "git log [<options>] [<revision-range>] [[--] <path>...]
@@ -205,6 +233,7 @@ impl<'a> Log<'a> {
             full_names: false,
             shows_parents: words.has("parents"),
             people: git.repo.open_mailmap(),
+            notes: Vec::new(),
         };
         if let Some(name) = git.setting("log.date") {
             pretty.dates = Dates::read(&name)?;
@@ -248,6 +277,14 @@ impl<'a> Log<'a> {
                 _ => {}
             }
         }
+        let has_format = ["pretty", "format", "oneline"]
+            .iter()
+            .any(|name| words.has(name));
+        let shows_notes = match &pretty.layout {
+            Layout::Custom(text) => text.contains("%N"),
+            _ => !has_format,
+        };
+        pretty.notes = notes_for(git, words, shows_notes)?;
         let needs_names = matches!(&pretty.layout, Layout::Custom(text)
             if text.contains("%d") || text.contains("%D") || text.contains("%(decorate")
                 || text.contains("%+d") || text.contains("%-d") || text.contains("% d"));
@@ -818,9 +855,7 @@ fn show_entries(
         true => None,
         false => full.into_iter().find(|full| is_there(full.clone())),
     };
-    let title = full
-        .as_deref()
-        .unwrap_or(name.strip_prefix("refs/").unwrap_or(name));
+    let title = full.as_deref().unwrap_or(name);
     let mut shown = 0;
     for (at, (id, entry)) in git.entries_of(name)?.into_iter().enumerate().skip(skip) {
         if shown == limit {
