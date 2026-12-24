@@ -63,6 +63,11 @@ impl PageFlags {
         Self(PRESENT | WRITABLE | nx_bit(false))
     }
 
+    /// Registers of a device, for `map_page_at`.
+    pub fn registers() -> Self {
+        Self(PRESENT | WRITABLE | WRITE_THROUGH | CACHE_DISABLE)
+    }
+
     pub fn user_no_access() -> Self {
         Self(PRESENT | nx_bit(false))
     }
@@ -121,10 +126,18 @@ pub enum DeviceMemory {
     WriteCombining,
 }
 
+static PHYSICAL_END: AtomicUsize = AtomicUsize::new(0);
+
+/// The end of the physical memory that [`phys_to_virt`] can be used for.
+pub fn physical_end() -> usize {
+    PHYSICAL_END.load(Ordering::Relaxed)
+}
+
 /// Maps physical memory up to `limit` at [`PHYSMAP_BASE`]. Must run before any
 /// other use of [`phys_to_virt`].
 pub fn init_physmap(limit: usize) {
     let end = align_up(limit.max(BOOT_IDENTITY_LIMIT), GIB);
+    PHYSICAL_END.store(end, Ordering::Relaxed);
     let gigabyte_pages = cpu_supports_gigabyte_pages();
     unsafe {
         let p4 = boot_root_table();

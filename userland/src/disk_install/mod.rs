@@ -1,21 +1,22 @@
-//! Puts an installed system on a whole disk. The installer and the host tool
+//! Puts an installed system on a disk. The installer and the host tool
 //! `tools/build_vm_disk.rs` share this code.
 //!
-//! The disk starts both on UEFI and on BIOS computers:
+//! A whole disk starts both on UEFI and on BIOS computers:
 //!
 //! 1. A small partition for GRUB's BIOS version, which the boot sector loads.
 //! 2. The EFI system partition with GRUB's UEFI version.
 //! 3. The ext2 root filesystem, which fills the rest.
+//!
+//! In free space beside other systems, only the last two are added, because the boot sector
+//! belongs to the others.
 
 use alloc::{vec, vec::Vec};
+use core::ops::Range;
 
 mod ext2;
 mod gpt;
 
 pub const SECTOR: u64 = 512;
-// The host tool does not mount what it wrote.
-#[allow(dead_code)]
-pub const ROOT_PARTITION: u32 = 3;
 /// Partitions start at multiples of 1 MiB, which suits every kind of disk.
 const ALIGNMENT: u64 = 2048;
 const BIOS_BOOT_START: u64 = ALIGNMENT;
@@ -48,6 +49,101 @@ pub struct BootImages<'a> {
     pub esp_bytes: u64,
 }
 
+/// A partition of the new system.
+#[allow(dead_code)]
+pub struct Partition {
+    pub number: u32,
+    pub first: u64,
+    pub sectors: u64,
+    pub id: gpt::Guid,
+}
+
+/// Where the system is now. The host tool does not need to know.
+#[allow(dead_code)]
+pub struct Installed {
+    /// With GRUB for UEFI.
+    pub esp: Partition,
+    pub root: Partition,
+}
+
+/// Puts the partitions with the files for UEFI and with the system into free space. Those of
+/// others stay as they are. `old` is the start of the disk, with `TABLE_BYTES` bytes.
+///
+/// The partition table is written last, and first at the end of the disk. Until then, nothing
+/// has happened to the disk as others see it.
+#[allow(dead_code)]
+pub fn install_beside(
+    disk: &mut impl Disk,
+    disk_bytes: u64,
+    old: &[u8],
+    space: Range<u64>,
+    esp_bytes: u64,
+    random: &[u8; RANDOM_BYTES],
+) -> Result<Installed, &'static str> {
+    let sectors = disk_bytes / SECTOR;
+    let esp_start = space.start.next_multiple_of(ALIGNMENT);
+    let root_start = (esp_start + esp_bytes.div_ceil(SECTOR)).next_multiple_of(ALIGNMENT);
+    let root_end = space.end / ALIGNMENT * ALIGNMENT;
+    if root_end <= root_start {
+        return Err("the free space is too small");
+    }
+    let partitions = partitions(random, esp_start, root_start, root_end);
+    let (tables, number) = gpt::add(sectors, old, &partitions)?;
+    let mut root = ext2::Image::open(disk, (root_end - root_start) * SECTOR)?;
+
+    root.copy_to(disk, root_start * SECTOR, id(random, 4))?;
+    copy_esp(disk, esp_start, esp_bytes)?;
+    disk.write((sectors - gpt::BACKUP_SECTORS) * SECTOR, &tables.backup)?;
+    // The boot sector is not ours.
+    disk.write(SECTOR, &tables.primary[SECTOR as usize..])?;
+    Ok(installed(&partitions, number))
+}
+
+/// What `install_beside` needs to know of the disk.
+#[allow(dead_code)]
+pub const TABLE_BYTES: usize = (gpt::PRIMARY_SECTORS * SECTOR) as usize;
+
+fn id(random: &[u8; RANDOM_BYTES], index: usize) -> gpt::Guid {
+    gpt::random_guid(&random[index * 16..][..16])
+}
+
+fn partitions(
+    random: &[u8; RANDOM_BYTES],
+    esp_start: u64,
+    root_start: u64,
+    root_end: u64,
+) -> [gpt::Partition; 2] {
+    [
+        gpt::Partition {
+            kind: gpt::EFI_SYSTEM,
+            id: id(random, 2),
+            first: esp_start,
+            end: root_start,
+            name: "Ristux EFI system",
+        },
+        gpt::Partition {
+            kind: gpt::LINUX_DATA,
+            id: id(random, 3),
+            first: root_start,
+            end: root_end,
+            name: "Ristux root",
+        },
+    ]
+}
+
+fn installed(partitions: &[gpt::Partition; 2], number: u32) -> Installed {
+    let part = |index: usize| Partition {
+        number: number + index as u32,
+        first: partitions[index].first,
+        sectors: partitions[index].end - partitions[index].first,
+        id: partitions[index].id,
+    };
+    Installed {
+        esp: part(0),
+        root: part(1),
+    }
+}
+
 /// Erases the disk and installs the system.
 ///
 /// The partition table is removed first and written last, so that a disk with an
@@ -57,7 +153,7 @@ pub fn install(
     disk_bytes: u64,
     images: &BootImages,
     random: &[u8; RANDOM_BYTES],
-) -> Result<(), &'static str> {
+) -> Result<Installed, &'static str> {
     let sectors = disk_bytes / SECTOR;
     let root_start = (ESP_START + images.esp_bytes.div_ceil(SECTOR)).next_multiple_of(ALIGNMENT);
     let root_end = sectors.saturating_sub(gpt::BACKUP_SECTORS) / ALIGNMENT * ALIGNMENT;
@@ -68,44 +164,31 @@ pub fn install(
     if images.bios_core.len() as u64 > (ESP_START - BIOS_BOOT_START) * SECTOR {
         return Err("GRUB does not fit in its partition");
     }
-    let id = |index: usize| gpt::random_guid(&random[index * 16..][..16]);
     let mut root = ext2::Image::open(disk, root_bytes)?;
 
     disk.write(0, &vec![0; (gpt::PRIMARY_SECTORS * SECTOR) as usize])?;
-    root.copy_to(disk, root_start * SECTOR, id(4))?;
-    copy_esp(disk, images.esp_bytes)?;
+    root.copy_to(disk, root_start * SECTOR, id(random, 4))?;
+    copy_esp(disk, ESP_START, images.esp_bytes)?;
     disk.write(BIOS_BOOT_START * SECTOR, &patched_core(images.bios_core)?)?;
 
-    let partitions = [
-        gpt::Partition {
-            kind: gpt::BIOS_BOOT,
-            id: id(1),
-            first: BIOS_BOOT_START,
-            end: ESP_START,
-            name: "Ristux BIOS boot",
-        },
-        gpt::Partition {
-            kind: gpt::EFI_SYSTEM,
-            id: id(2),
-            first: ESP_START,
-            end: root_start,
-            name: "Ristux EFI system",
-        },
-        gpt::Partition {
-            kind: gpt::LINUX_DATA,
-            id: id(3),
-            first: root_start,
-            end: root_end,
-            name: "Ristux root",
-        },
-    ];
+    let [esp, root] = partitions(random, ESP_START, root_start, root_end);
+    let bios = gpt::Partition {
+        kind: gpt::BIOS_BOOT,
+        id: id(random, 1),
+        first: BIOS_BOOT_START,
+        end: ESP_START,
+        name: "Ristux BIOS boot",
+    };
+    let all = [bios, esp, root];
     let boot_code = patched_boot_sector(images.bios_boot_sector)?;
-    let tables = gpt::tables(sectors, id(0), &partitions, &boot_code);
+    let tables = gpt::tables(sectors, id(random, 0), &all, &boot_code);
     disk.write((sectors - gpt::BACKUP_SECTORS) * SECTOR, &tables.backup)?;
-    disk.write(0, &tables.primary)
+    disk.write(0, &tables.primary)?;
+    let [_, esp, root] = all;
+    Ok(installed(&[esp, root], 2))
 }
 
-fn copy_esp(disk: &mut impl Disk, bytes: u64) -> Result<(), &'static str> {
+fn copy_esp(disk: &mut impl Disk, start: u64, bytes: u64) -> Result<(), &'static str> {
     if !bytes.is_multiple_of(SECTOR) {
         return Err("the EFI system partition is incomplete");
     }
@@ -115,7 +198,7 @@ fn copy_esp(disk: &mut impl Disk, bytes: u64) -> Result<(), &'static str> {
         let count = (bytes - done).min(buffer.len() as u64);
         let data = &mut buffer[..count as usize];
         disk.read(Source::Esp, done, data)?;
-        disk.write(ESP_START * SECTOR + done, data)?;
+        disk.write(start * SECTOR + done, data)?;
         done += count;
     }
     Ok(())

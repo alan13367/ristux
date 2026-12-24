@@ -12,7 +12,7 @@
 
 mod load;
 mod queue;
-mod stack;
+pub mod stack;
 mod thread;
 mod timer;
 mod wait;
@@ -880,6 +880,27 @@ pub fn replace_memory(memory: Option<Arc<Memory>>) {
         old
     });
     drop(old);
+}
+
+/// Does something with other page tables, which have the kernel as well. The thread can still be
+/// interrupted, but must not use the memory of its program.
+///
+/// # Safety
+///
+/// The tables stay valid meanwhile.
+pub unsafe fn with_tables<T>(root: usize, work: impl FnOnce() -> T) -> T {
+    let use_tables = |root: usize| {
+        instructions::without_interrupts(|| {
+            let old = current().map_or(0, |thread| thread.root.swap(root, Ordering::Relaxed));
+            // SAFETY: see the caller. The old ones belong to the thread.
+            unsafe { this_cpu().load_root(root) };
+            old
+        })
+    };
+    let own = use_tables(root);
+    let result = work();
+    use_tables(own);
+    result
 }
 
 /// The registers of a new program.

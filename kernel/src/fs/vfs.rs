@@ -23,6 +23,7 @@ mod notices;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::{
+    efivars::{self, EfiVars},
     ext2::Ext2Fs,
     memfs::MemFs,
     node::{
@@ -36,7 +37,7 @@ use super::{
     special::Special,
 };
 use crate::{
-    drivers,
+    drivers, firmware,
     initrd::Initrd,
     memory::page_cache,
     process::{self, OpenPlace, Pid, TerminalUse},
@@ -158,6 +159,7 @@ struct Mount {
 enum Volume {
     Ext2(Box<Ext2Fs>),
     Memory(MemFs),
+    Firmware(EfiVars),
     Proc,
 }
 
@@ -331,6 +333,7 @@ macro_rules! volume {
         match $self {
             Volume::Ext2($fs) => $call,
             Volume::Memory($fs) => $call,
+            Volume::Firmware($fs) => $call,
             Volume::Proc => $proc,
         }
     };
@@ -443,7 +446,7 @@ impl Volume {
     fn sync(&mut self, clean: bool) -> FsResult<()> {
         match self {
             Self::Ext2(fs) => fs.sync(clean),
-            Self::Memory(_) | Self::Proc => Ok(()),
+            Self::Memory(_) | Self::Firmware(_) | Self::Proc => Ok(()),
         }
     }
 }
@@ -2007,10 +2010,10 @@ fn memory_mount(source: &str, mode: u16) -> Mount {
         covers: None,
         path: String::from("/"),
         source: String::from(source),
-        kind: if source == "devtmpfs" {
-            "devtmpfs"
-        } else {
-            "tmpfs"
+        kind: match source {
+            "devtmpfs" => "devtmpfs",
+            "sysfs" => "sysfs",
+            _ => "tmpfs",
         },
         device: None,
     }
@@ -2038,7 +2041,7 @@ pub fn init(initrd: &Initrd) {
 }
 
 fn set_up(vfs: &mut Vfs, initrd: &Initrd) -> FsResult<()> {
-    for path in ["/bin", "/etc", "/dev", "/proc", "/tmp"] {
+    for path in ["/bin", "/etc", "/dev", "/proc", "/sys", "/tmp"] {
         vfs.ensure_directory(path)?;
     }
     for file in initrd.files() {
@@ -2046,6 +2049,13 @@ fn set_up(vfs: &mut Vfs, initrd: &Initrd) -> FsResult<()> {
     }
     vfs.mount("/dev".into(), memory_mount("devtmpfs", 0o755))?;
     vfs.mount("/tmp".into(), memory_mount("tmpfs", 0o1777))?;
+    vfs.mount("/sys".into(), memory_mount("sysfs", 0o555))?;
+    if firmware::is_uefi() {
+        // Programs notice from the directory how the computer was started. The variables are
+        // there once somebody mounts them.
+        vfs.ensure_directory("/sys/firmware/efi/efivars")?;
+        vfs.add_boot_file("/sys/firmware/efi/fw_platform_size", b"64\n")?;
+    }
     let proc = Mount {
         id: 0,
         volume: Volume::Proc,
@@ -2153,6 +2163,12 @@ pub fn mount(source: &str, target: At, kind: &str) -> FsResult<()> {
         let mount = match kind {
             "ext2" => ext2_mount(vfs, source)?,
             "tmpfs" => memory_mount("tmpfs", 0o1777),
+            "efivarfs" => Mount {
+                volume: Volume::Firmware(EfiVars::mount()?),
+                source: String::from(source),
+                kind: "efivarfs",
+                ..memory_mount("tmpfs", 0o755)
+            },
             _ => return Err(VfsError::NoDevice),
         };
         vfs.mount(target, mount)
@@ -2949,6 +2965,10 @@ fn change_attributes(
 fn self_test() {
     test().expect("VFS self-test failed");
     assert!(records::self_test(), "locks for parts of files are wrong");
+    assert!(
+        efivars::self_test(),
+        "any variable of the firmware could change"
+    );
     crate::println!("VFS self-test passed.");
 }
 

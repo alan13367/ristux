@@ -8,8 +8,10 @@ const TAG_BOOTLOADER_NAME: u32 = 2;
 const TAG_MODULE: u32 = 3;
 const TAG_MMAP: u32 = 6;
 const TAG_FRAMEBUFFER: u32 = 8;
+const TAG_EFI_SYSTEM_TABLE: u32 = 12;
 const TAG_ACPI_OLD: u32 = 14;
 const TAG_ACPI_NEW: u32 = 15;
+const TAG_EFI_MMAP: u32 = 17;
 
 const MEMORY_AVAILABLE: u32 = 1;
 
@@ -73,6 +75,41 @@ impl BootInfo {
             current: entries_start,
             end: entries_end,
             entry_size,
+        })
+    }
+
+    /// The physical address of the table of a UEFI with 64 bits.
+    pub fn efi_system_table(&self) -> Option<usize> {
+        let tag = self.find_tag(TAG_EFI_SYSTEM_TABLE)?;
+        // SAFETY: the tag has this field.
+        (tag.size >= 16).then(|| unsafe { *(tag.payload() as *const u64) } as usize)
+    }
+
+    /// The memory as UEFI sees it.
+    pub fn efi_memory_map(&self) -> impl Iterator<Item = EfiRegion> {
+        const FIRST: usize = 8;
+        const SMALLEST: usize = 40;
+        const RUNTIME: u64 = 1 << 63;
+        let (entries, size, count) = match self.find_tag(TAG_EFI_MMAP) {
+            Some(tag) if tag.size as usize >= 8 + FIRST => {
+                // SAFETY: the tag begins with the size of its entries.
+                let size = unsafe { *(tag.payload() as *const u32) } as usize;
+                let bytes = tag.size as usize - 8 - FIRST;
+                let count = if size < SMALLEST { 0 } else { bytes / size };
+                (tag.payload() + FIRST, size, count)
+            }
+            _ => (0, 0, 0),
+        };
+        (0..count).map(move |index| {
+            let entry = entries + index * size;
+            // SAFETY: the entry is inside of the tag.
+            let read = |offset: usize| unsafe { *((entry + offset) as *const u64) };
+            EfiRegion {
+                start: read(8),
+                bytes: read(24).saturating_mul(4096),
+                is_runtime: read(32) & RUNTIME != 0,
+                is_device: matches!(read(0) as u32, 11 | 12),
+            }
         })
     }
 
@@ -288,6 +325,15 @@ impl Iterator for MemoryMapIter {
     }
 }
 
+pub struct EfiRegion {
+    pub start: u64,
+    pub bytes: u64,
+    /// Whether the firmware needs it while a system runs.
+    pub is_runtime: bool,
+    /// Whether these are registers, and not memory.
+    pub is_device: bool,
+}
+
 #[derive(Clone, Copy)]
 pub struct MemoryMapEntry {
     pub base_addr: u64,
@@ -321,7 +367,9 @@ impl Module {
     }
 
     pub fn bytes(&self) -> &'static [u8] {
-        unsafe { slice::from_raw_parts(phys_to_virt(self.start as usize) as *const u8, self.size()) }
+        unsafe {
+            slice::from_raw_parts(phys_to_virt(self.start as usize) as *const u8, self.size())
+        }
     }
 }
 

@@ -103,6 +103,7 @@ link /bin/amixer small
 link /bin/aplay small
 link /bin/arecord small
 link /bin/blkid small
+link /bin/efibootmgr small
 link /bin/flock small
 link /bin/getent small
 link /bin/getopt small

@@ -1,6 +1,6 @@
 //! The disks of the computer, their partitions, and what is on them.
 
-use std::{fs, fs::File, io, os::unix::fs::FileExt};
+use std::{fs, fs::File, io, ops::Range, os::unix::fs::FileExt};
 
 const SECTOR: u64 = 512;
 
@@ -414,6 +414,31 @@ pub fn table(file: &File) -> Option<Table> {
     })
 }
 
+/// The largest part of a disk that no partition has, in sectors. It begins and ends where
+/// partitions should.
+pub fn free_space(table: &Table, sectors: u64) -> Range<u64> {
+    const ALIGNMENT: u64 = 2048;
+    /// Of a GPT, at the end of the disk.
+    const BACKUP: u64 = 33;
+    let end = sectors.saturating_sub(BACKUP);
+    let mut used: Vec<_> = table
+        .entries
+        .iter()
+        .map(|entry| (entry.start, entry.start.saturating_add(entry.sectors)))
+        .collect();
+    used.push((end, u64::MAX));
+    used.sort_unstable();
+    let (mut free_from, mut largest) = (ALIGNMENT, 0..0);
+    for (first, last) in used {
+        let gap = free_from.next_multiple_of(ALIGNMENT)..first.min(end) / ALIGNMENT * ALIGNMENT;
+        if gap.end.saturating_sub(gap.start) > largest.end - largest.start {
+            largest = gap;
+        }
+        free_from = free_from.max(last.min(end));
+    }
+    largest
+}
+
 /// What a kind of partition is for.
 pub fn kind_name(kind: &str) -> &'static str {
     match kind {
@@ -445,6 +470,33 @@ pub fn kind_name(kind: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_spaces() {
+        let table = |parts: &[(u64, u64)]| Table {
+            kind: "gpt",
+            uuid: String::new(),
+            entries: parts
+                .iter()
+                .map(|(start, sectors)| Entry {
+                    number: 1,
+                    start: *start,
+                    sectors: *sectors,
+                    kind: String::new(),
+                    uuid: String::new(),
+                    label: String::new(),
+                })
+                .collect(),
+        };
+        let free = |parts: &[(u64, u64)]| free_space(&table(parts), 100_000);
+        assert_eq!(free(&[]), 2048..98_304);
+        assert_eq!(free(&[(2048, 10_001)]), 12_288..98_304);
+        assert_eq!(free(&[(80_000, 19_000), (2048, 2048)]), 4096..79_872);
+        // Entries that make no sense hide space, but never offer what is in use.
+        assert_eq!(free(&[(34, u64::MAX)]), 0..0);
+        assert_eq!(free(&[(2048, 60_000), (4096, 10)]), 63_488..98_304);
+        assert_eq!(free_space(&table(&[]), 10), 0..0);
+    }
 
     fn image(name: &str, parts: &[(usize, &[u8])], len: usize) -> File {
         let mut data = vec![0u8; len];

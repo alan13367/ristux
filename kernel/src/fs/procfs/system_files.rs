@@ -58,7 +58,9 @@ pub const ENTRIES: &[Entry] = &[
     Entry::text("", "cpuinfo", cpuinfo),
     Entry::text("", "devices.txt", crate::drivers::devices::list),
     Entry::text("", "filesystems", || {
-        String::from("nodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\n\text2\n")
+        String::from(
+            "nodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tsysfs\nnodev\tefivarfs\n\text2\n",
+        )
     }),
     Entry::text("", "loadavg", loadavg),
     Entry::text("", "meminfo", meminfo),

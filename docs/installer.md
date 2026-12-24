@@ -1,8 +1,8 @@
 # The installer
 
 Installing Ristux should be as easy as Ubuntu or Debian today: start from a USB stick, answer
-a few questions, and use the computer. `ristux-setup` does this for a whole disk. What is
-still missing has a list [below](#what-is-missing).
+a few questions, and use the computer. `ristux-setup` does this. What is still missing has a
+list [below](#what-is-missing).
 
 ## What the user sees
 
@@ -19,10 +19,11 @@ The stick starts Ristux in memory, and then a page that fills the screen, withou
    noticing cables and adapters.
 5. **Disk.** Each disk with its product name, size, and the systems on it, such as Windows or
    Ubuntu. Those in the computer come before those on USB. The medium itself is not offered.
+   If a disk has other systems and enough free space, using only that space is offered first.
 6. **You.** Name, name of the computer, and password, typed twice. Whoever installs may use
    `sudo`; root is locked.
 7. **Summary.** Everything on one page, and what will be erased, in words. Until here,
-   nothing has been written. **To erase a disk, its name has to be typed.**
+   nothing has been written. **The name of the disk has to be typed**, whether it is erased or not.
 8. **Installation**, with a bar, the current step, and the remaining time. If it fails, the
    page says why, and it can be tried again.
 9. **Done.** Remove the stick, and restart.
@@ -48,10 +49,23 @@ not needed.
   them all. Only `screen.rs` knows the terminal, so pages can be tested without one.
 - `userland/src/disk_install/` writes the disk: GPT, GRUB for UEFI and BIOS, ext2 that fills
   its partition. `rootfs/live-manifest.txt` adds GRUB's files to the system on the medium.
+- **Beside other systems** it adds two partitions to the table: an EFI system partition of its
+  own, and the system. It refuses tables that are damaged or unusual, and checks the places
+  against all entries. The numbers of the others stay, and so does the boot sector. This needs
+  UEFI, because a BIOS starts only one system for each disk. The free space has to exist
+  already: the setup does not make other partitions smaller.
+- **The boot menu of the firmware** gets an entry *Ristux*, which comes first. The kernel calls
+  the services of UEFI for that (`kernel/src/firmware.rs`), but only when a program asks. They
+  run with page tables of their own, and a fault in the firmware ends the call, not the kernel.
+  `/sys/firmware/efi/efivars` shows the variables as on Linux once it is mounted, and only
+  those of the boot menu can be changed. `efibootmgr` works as on Linux. If the firmware
+  refuses, a whole disk still starts through the standard path `EFI/BOOT/BOOTX64.EFI`.
+- GRUB on the EFI partition takes the first partition after its own that has Ristux.
 - Then the setup mounts the new system and runs its own commands inside it: `userdel`,
   `useradd`, and `passwd`. It has no code of its own for accounts.
 - `ristux-setup --answers FILE` installs without questions, for many computers. The file has a
-  line for each answer, and `erase=` has to repeat the name of the disk:
+  line for each answer, and `erase=` has to repeat the name of the disk. With `beside=` instead,
+  only the free space is used:
 
   ```
   keyboard=es
@@ -66,18 +80,19 @@ not needed.
 ## Rules that stay
 
 - Trying Ristux never writes to a disk.
-- The installer writes nothing before the last page, and nothing on a disk that is erased
-  until its name was typed.
+- The installer writes nothing before the last page, and nothing on a disk until its name was
+  typed.
 - If it is interrupted while writing, the next start from the stick begins again. In free
   space beside another system, the partitions of others are never moved or changed, and
   the partition table is written last.
 
 ## Tests
 
-`scripts/quick_fixture.sh install` runs `scripts/check_install.py` four times. It goes through
+`scripts/quick_fixture.sh install` runs `scripts/check_install.py` five times. It goes through
 all pages with keys, as a user would, also with wrong answers:
 
-- `uefi`: from the image of a USB stick to an NVMe disk;
+- `uefi`: from the image of a USB stick to an NVMe disk, and then changes the boot menu;
+- `beside`: the same, but the disk has another system, whose bytes must all stay as they are;
 - `bios`: from the ISO to a VirtIO disk;
 - `cancel`: goes back from the last question, tries the system, and turns the computer off;
 - `answers`: tries and changes the system, and installs it from there with a file of answers.
@@ -91,11 +106,7 @@ saves pictures of all pages.
 
 In this order:
 
-1. **Free space beside other systems.** The partitions of others are never moved or changed,
-   and the partition table is written last. Ristux gets an EFI system partition of its own.
-2. **An entry in the boot menu of the firmware.** The kernel cannot change the variables of
-   UEFI yet. Until then Ristux uses the standard path, `EFI/BOOT/BOOTX64.EFI`, which is enough
-   for a disk of its own.
-3. **Time zones** in a list, once the system has their data, and more keyboard layouts. The
+1. **Time zones** in a list, once the system has their data, and more keyboard layouts. The
    layout could be guessed from a keyboard that says its country.
-4. **Wi-Fi**, with the driver for it.
+2. **Wi-Fi**, with the driver for it.
+3. **Making room**: shrinking partitions of Windows or Linux that fill the disk.

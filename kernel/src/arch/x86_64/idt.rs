@@ -8,7 +8,7 @@ use super::{
     hardware_errors,
     interrupts::{DEVICE_VECTOR_COUNT, FIRST_DEVICE_VECTOR},
 };
-use crate::{memory::uaccess, signal::Signal};
+use crate::{firmware, memory::uaccess, signal::Signal};
 
 const IDT_ENTRIES: usize = 256;
 const INTERRUPT_GATE: u16 = 0x8e00;
@@ -699,6 +699,10 @@ extern "C" fn page_fault_dispatch(frame: &mut TrapFrame) {
     }
     if is_copy {
         frame.rip = uaccess::after_fault();
+        return;
+    }
+    if !frame.is_user() && firmware::is_running(frame.rip, frame.rsp) {
+        frame.rip = firmware::after_fault();
         return;
     }
     let is_present = frame.error_code & 1 != 0;

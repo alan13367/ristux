@@ -3,6 +3,7 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
+    ops::Range,
     os::{
         fd::AsRawFd,
         unix::{ffi::OsStrExt, fs::FileExt, process::CommandExt},
@@ -11,15 +12,22 @@ use std::{
     process::{Command, Stdio},
 };
 
-use ristux_programs::{describe, disks};
+use ristux_programs::{
+    boot_entries::{self, Entry, Menu, Partition},
+    describe, disks,
+};
 
-use crate::disk_install::{self, BootImages, RANDOM_BYTES, ROOT_PARTITION, Source};
+use crate::disk_install::{self, BootImages, Installed, RANDOM_BYTES, Source, TABLE_BYTES};
 
 /// GRUB, for the disk that it goes to.
 const BOOT_FILES: &str = "/usr/lib/ristux-setup";
 const MOUNT_POINT: &str = "/tmp/ristux-setup";
 /// The user of the system that is only tried.
 const SAMPLE_USER: &str = "alice";
+
+/// Where GRUB is on its partition. Firmware also looks there without an entry in its menu.
+const LOADER: &str = r"\EFI\BOOT\BOOTX64.EFI";
+const NAME: &str = "Ristux";
 
 const MAKE_READ_ONLY: libc::c_ulong = 0x125d;
 const READ_PARTITIONS: libc::c_ulong = 0x125f;
@@ -29,6 +37,8 @@ pub struct Settings {
     pub keyboard: String,
     /// Such as `sda`.
     pub disk: String,
+    /// Where on the disk in sectors, or None to erase all of it.
+    pub space: Option<Range<u64>>,
     pub user: String,
     pub host: String,
     pub password: String,
@@ -113,9 +123,9 @@ impl disk_install::Disk for Files<'_> {
     }
 }
 
-/// Erases the disk and installs the system. `report` hears what happens, and how much of the
-/// system is copied.
-pub fn install(settings: &Settings, report: &mut dyn FnMut(&str, u64)) -> Result {
+/// Installs the system. `report` hears what happens, and how much of the system is copied.
+/// Returns whether the firmware knows the system by its name.
+pub fn install(settings: &Settings, report: &mut dyn FnMut(&str, u64)) -> Result<bool> {
     let path = format!("/dev/{}", settings.disk);
     let boot_file = |name: &str| {
         fs::read(Path::new(BOOT_FILES).join(name)).map_err(failed("cannot read the boot loader"))
@@ -164,7 +174,18 @@ pub fn install(settings: &Settings, report: &mut dyn FnMut(&str, u64)) -> Result
         bios_core: &core,
         esp_bytes: esp_bytes.len(),
     };
-    disk_install::install(&mut files, bytes, &images, &random)?;
+    let installed = match &settings.space {
+        None => disk_install::install(&mut files, bytes, &images, &random)?,
+        Some(space) => {
+            let mut table = vec![0; TABLE_BYTES];
+            files
+                .disk
+                .read_exact_at(&mut table, 0)
+                .map_err(failed("cannot read the disk"))?;
+            let (space, esp) = (space.clone(), images.esp_bytes);
+            disk_install::install_beside(&mut files, bytes, &table, space, esp, &random)?
+        }
+    };
     let disk = files.disk;
     report("Saving", 95);
     disk.sync_all()
@@ -181,15 +202,50 @@ pub fn install(settings: &Settings, report: &mut dyn FnMut(&str, u64)) -> Result
         true => "p",
         false => "",
     };
-    let mounted = Mounted::new(&format!("{path}{between}{ROOT_PARTITION}"))?;
+    let mounted = Mounted::new(&format!("{path}{between}{}", installed.root.number))?;
     let result = personalize(settings, Path::new(MOUNT_POINT));
     mounted.end()?;
     result?;
     report("Saving", 99);
     disk.sync_all()
         .map_err(failed("the disk did not save everything"))?;
+    // Without it the system still starts from a disk of its own.
+    let has_entry = boot_entries::is_uefi() && add_to_menu(&installed).is_ok();
     report("Done", 100);
-    Ok(())
+    Ok(has_entry)
+}
+
+/// Makes the firmware start the new system first. Entries of others stay.
+fn add_to_menu(installed: &Installed) -> io::Result<()> {
+    let partition = Partition {
+        number: installed.esp.number,
+        start: installed.esp.first,
+        sectors: installed.esp.sectors,
+        id: installed.esp.id,
+    };
+    let menu = Menu::open()?;
+    // Those of an earlier Ristux whose partition is gone.
+    for entry in menu.entries()? {
+        let is_ours = entry.name == NAME;
+        if is_ours && entry.partition().is_some_and(|old| !exists(&old)) {
+            menu.delete(entry.number)?;
+        }
+    }
+    let number = menu.add(Entry::new(NAME, &partition, LOADER))?;
+    let mut order = menu.order()?;
+    order.insert(0, number);
+    menu.set_order(&order)
+}
+
+fn exists(partition: &Partition) -> bool {
+    let id = boot_entries::guid(&partition.id);
+    let disks = disks::all().unwrap_or_default();
+    disks.iter().any(|disk| {
+        let table = File::open(disk.path())
+            .ok()
+            .and_then(|file| disks::table(&file));
+        table.is_some_and(|table| table.entries.iter().any(|entry| entry.uuid == id))
+    })
 }
 
 fn disk_bytes(name: &str) -> Option<u64> {

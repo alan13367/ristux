@@ -1,6 +1,6 @@
 //! Partition tables: GPT, and the older MBR format.
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 
 use super::block::{self, Disk};
 
@@ -116,9 +116,22 @@ fn is_inside(partition: &Partition, sectors: u64) -> bool {
     partition.start != 0 && partition.sectors != 0 && end.is_some_and(|end| end <= sectors)
 }
 
-/// The first three fields are stored with the lowest byte first.
-fn parse_guid(text: &str) -> Option<Guid> {
-    const ORDER: [usize; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
+/// The order of the bytes in the text. The first three fields are stored with the lowest byte
+/// first.
+const ORDER: [usize; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
+
+pub fn guid_text(guid: &Guid) -> String {
+    let mut text = String::with_capacity(36);
+    for (position, index) in ORDER.into_iter().enumerate() {
+        if matches!(position, 4 | 6 | 8 | 10) {
+            text.push('-');
+        }
+        text.push_str(&format!("{:02x}", guid[index]));
+    }
+    text
+}
+
+pub fn parse_guid(text: &str) -> Option<Guid> {
     let bytes = text.as_bytes();
     if bytes.len() != 36 || [8, 13, 18, 23].iter().any(|index| bytes[*index] != b'-') {
         return None;

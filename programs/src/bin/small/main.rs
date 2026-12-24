@@ -1,5 +1,6 @@
 //! Several small commands in one program, which tells by its name what to be.
 
+mod boot_menu;
 mod disks;
 mod getopt;
 mod hardware;
@@ -30,6 +31,7 @@ const COMMANDS: &[(&str, fn() -> Outcome)] = &[
     ("aplay", sound::aplay),
     ("arecord", sound::arecord),
     ("blkid", disks::blkid),
+    ("efibootmgr", boot_menu::efibootmgr),
     ("flock", system::flock),
     ("getent", system::getent),
     ("getopt", getopt::run),

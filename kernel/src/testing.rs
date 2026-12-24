@@ -46,6 +46,10 @@ fn run() {
         "no kernel drivers registered",
     );
     ensure(crate::sched::self_test(), "scheduler self-test failed");
+    ensure(
+        crate::firmware::self_test(),
+        "a fault of the firmware was not noticed",
+    );
     ensure(crate::sync::mutex::self_test(), "mutex self-test failed");
     let processes = process::stats();
     let storage = storage::stats();

@@ -23,7 +23,7 @@ Works today in QEMU, with BIOS boot and VirtIO devices:
 - Programs run on up to eight CPUs, with a fair scheduler, timer preemption,
   copy-on-write `fork`, signals, sessions, job control, PTYs, and threads.
 - Files live on an ext2 root filesystem that survives reboots. A setup with
-  pages puts the system on a whole disk, for UEFI and BIOS. See
+  pages puts the system on a whole disk, or beside other systems with UEFI. See
   [installer.md](installer.md) and [utm.md](utm.md).
 - IPv4 networking with DHCP, UDP, and TCP.
 - A shell that follows `bash`, a `vi`-style editor, and the usual commands of Linux,
@@ -58,7 +58,7 @@ and platform code:
 
 | Needed on an N150 mini PC | Ristux today |
 | --- | --- |
-| UEFI boot media and a GPT/ESP installer | Done in virtual machines; it can only take a whole disk |
+| UEFI boot media and a GPT/ESP installer | Done in virtual machines, on whole disks and beside other systems |
 | Text console on the firmware framebuffer | Done, in its resolution |
 | All RAM usable | Done, up to 64 GiB |
 | Local APIC timer and TSC clock | Done |
@@ -230,8 +230,8 @@ and reports all cores and RAM. This needs the owner's permission.
 
 This is the current work, before more of the agent track. [drivers.md](drivers.md) has
 the design and the order: all disks and NVMe, Ethernet of Intel and Realtek, USB, sound,
-and the screen, all done. The installer of [installer.md](installer.md) works for whole
-disks; free space beside other systems comes next. What exists so far:
+and the screen, all done. The installer of [installer.md](installer.md) works, too.
+What exists so far:
 
 1. Realtek RTL8111/8168 network. Done: DHCP, ping, and TCP work on the chip at
    100 Mbit/s. Gigabit is untested, because the cable used did not carry it.

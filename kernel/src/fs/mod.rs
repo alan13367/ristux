@@ -1,4 +1,5 @@
 pub mod counter;
+pub mod efivars;
 pub mod ext2;
 pub mod memfs;
 pub mod node;

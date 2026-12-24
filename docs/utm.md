@@ -42,14 +42,14 @@ CD drive instead.
 
 ## Install
 
-**The installer erases the whole disk.** It cannot keep other systems or use free
-space next to them.
+The setup can use a whole disk, which **erases everything on it**, or only the free space
+beside other systems, if the computer starts with UEFI.
 
 1. Choose *Install Ristux*, and then the keyboard. The next page shows what was found in the
    computer.
 2. Choose the disk, and enter a user name, a name for the computer, and a password.
 3. The last page shows everything again. Type the name of the disk, for example `sda`, to
-   erase it. Until then nothing is written, and Escape goes back.
+   confirm. Until then nothing is written, and Escape goes back.
 4. Remove the installer medium, and press Enter to restart.
 
 To check the result, log in and run `df` and `rustc --version`.
@@ -60,9 +60,8 @@ root; there are also `es` and `es-mac`.
 To paste text, add a serial device to the virtual machine and paste in its window:
 it is connected to the same shell as the screen.
 
-If the computer does not start from the disk, choose the disk in the firmware's
-boot menu. The installer does not add an entry to that menu; it uses the standard
-file name that UEFI firmware looks for. Secure Boot has to be off.
+The setup adds Ristux to the boot menu of a UEFI, before the others. If the computer still does
+not start it, choose Ristux or the disk in that menu. Secure Boot has to be off.
 
 ## What Is on the Disk
 

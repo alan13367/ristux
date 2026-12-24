@@ -292,8 +292,8 @@ $(GRUB_CORE_IMG): $(GRUB_EMBEDDED_CFG)
 	mkdir -p $(@D)
 	$(GRUB_MKIMAGE) -O i386-pc -o $@ -p /boot/grub -c $(GRUB_EMBEDDED_CFG) biosdisk part_gpt ext2 regexp probe multiboot2 normal configfile echo test
 
-$(ESP_IMAGE): scripts/build_esp_image.sh $(GRUB_EMBEDDED_CFG)
-	GRUB_MKIMAGE="$(GRUB_MKIMAGE)" GRUB_EFI_DIR="$(GRUB_EFI_DIR)" scripts/build_esp_image.sh $@ $(GRUB_EMBEDDED_CFG)
+$(ESP_IMAGE): scripts/build_esp_image.sh
+	GRUB_MKIMAGE="$(GRUB_MKIMAGE)" GRUB_EFI_DIR="$(GRUB_EFI_DIR)" scripts/build_esp_image.sh $@
 
 # The system on installation media, which also has GRUB for the disks.
 $(LIVE_IMAGE): $(DISK_IMAGE) $(LIVE_ROOTFS_MANIFEST) $(GRUB_BOOT_IMG) $(GRUB_CORE_IMG) $(ESP_IMAGE)

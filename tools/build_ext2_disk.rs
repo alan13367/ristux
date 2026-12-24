@@ -697,6 +697,7 @@ fn main() {
     builder.ensure_dir("/dev", 0o755, 0, 0);
     builder.ensure_dir("/pkg", 0o755, 0, 0);
     builder.ensure_dir("/proc", 0o755, 0, 0);
+    builder.ensure_dir("/sys", 0o755, 0, 0);
     builder.ensure_dir("/initrd", 0o755, 0, 0);
     builder.ensure_dir("/boot", 0o755, 0, 0);
     builder.ensure_dir("/boot/grub", 0o755, 0, 0);

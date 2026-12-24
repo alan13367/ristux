@@ -34,6 +34,8 @@ pub enum Rank {
     UsbDisk,
     UsbDevice,
     UsbCommand,
+    /// Calls of the firmware.
+    Firmware,
     Test,
 }
 

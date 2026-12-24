@@ -1,8 +1,9 @@
 //! What the computer has, and whether it works.
 
-use std::{fs, fs::File, path::Path};
+use std::{fs, fs::File, ops::Range, path::Path};
 
 use ristux_programs::{
+    boot_entries,
     devices::{self, Device, NAMES, Names},
     disks, fat,
 };
@@ -20,6 +21,8 @@ pub struct Disk {
     pub systems: Vec<String>,
     /// What else is there, if no system was found.
     pub content: String,
+    /// The largest part in sectors that nobody uses, if Ristux can go there.
+    pub free: Option<Range<u64>>,
     /// Whether it is probably not part of the computer.
     pub is_external: bool,
 }
@@ -32,6 +35,11 @@ impl Disk {
             false => &self.model,
         };
         format!("{model}, {} ({})", size(self.bytes), self.name)
+    }
+
+    pub fn free_bytes(&self) -> u64 {
+        let free = self.free.as_ref();
+        free.map_or(0, |free| (free.end - free.start) * 512)
     }
 
     pub fn holds(&self) -> String {
@@ -117,8 +125,16 @@ fn look_at(disk: &disks::Device, parts: &[&disks::Device]) -> Disk {
     }
     systems.sort();
     systems.dedup();
-    let content = match (parts.len(), kinds.is_empty()) {
-        (0, _) => match File::open(disk.path())
+    // Beside others, only UEFI can start more than one system.
+    let table = File::open(disk.path())
+        .ok()
+        .and_then(|file| disks::table(&file));
+    let table = table.filter(|table| {
+        boot_entries::is_uefi() && table.kind == "gpt" && !table.entries.is_empty()
+    });
+    let free = table.map(|table| disks::free_space(&table, disk.sectors));
+    let content = match parts.len() {
+        0 => match File::open(disk.path())
             .ok()
             .as_ref()
             .and_then(disks::content)
@@ -126,8 +142,8 @@ fn look_at(disk: &disks::Device, parts: &[&disks::Device]) -> Disk {
             Some(content) => format!("Has a file system ({})", content.kind),
             None => "Empty".to_owned(),
         },
-        (1, _) => "Has one partition".to_owned(),
-        (count, _) => format!("Has {count} partitions"),
+        1 => "Has one partition".to_owned(),
+        count => format!("Has {count} partitions"),
     };
     Disk {
         name: disk.name.clone(),
@@ -135,6 +151,7 @@ fn look_at(disk: &disks::Device, parts: &[&disks::Device]) -> Disk {
         bytes: disk.sectors * 512,
         systems,
         content,
+        free,
         is_external: disk.bus == "usb",
     }
 }

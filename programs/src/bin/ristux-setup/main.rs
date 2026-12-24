@@ -12,6 +12,7 @@ mod screen;
 
 use std::{
     fs,
+    ops::Range,
     process::{Command, ExitCode},
     time::{Duration, Instant},
 };
@@ -29,7 +30,9 @@ Try or install Ristux, on a computer that was started from the installer.
 
       --answers FILE  install without questions. The file has lines with
                       keyboard=, disk=, erase= with the name of the disk again,
-                      user=, host=, password=, and then=restart or poweroff
+                      user=, host=, password=, and then=restart or poweroff.
+                      beside=, with the name of the disk instead of erase=,
+                      uses only its free space
       --help          display this help and exit
       --version       output version information and exit
 ";
@@ -95,7 +98,7 @@ fn follow(path: &str) -> Result<u8, String> {
         host: "ristux".to_owned(),
         ..Settings::default()
     };
-    let (mut erase, mut then) = (String::new(), String::new());
+    let (mut erase, mut beside, mut then) = (String::new(), String::new(), String::new());
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -105,6 +108,7 @@ fn follow(path: &str) -> Result<u8, String> {
             "keyboard" => &mut settings.keyboard,
             "disk" => &mut settings.disk,
             "erase" => &mut erase,
+            "beside" => &mut beside,
             "user" => &mut settings.user,
             "host" => &mut settings.host,
             "password" => &mut settings.password,
@@ -208,6 +212,61 @@ fn choice(items: Vec<Item>, chosen: usize) -> Field {
         items,
         chosen,
     }
+}
+
+/// Somewhere to install.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Place {
+    disk: String,
+    /// None for the whole disk.
+    space: Option<Range<u64>>,
+}
+
+impl Place {
+    fn item(&self, disks: &[Disk], needed: u64) -> Item {
+        let disk = disks.iter().find(|disk| disk.name == self.disk);
+        let Some(disk) = disk else {
+            return item(&self.disk, "");
+        };
+        let is_empty = disk.systems.is_empty() && disk.content == "Empty";
+        let (name, detail, bytes) = match self.space {
+            Some(_) => (
+                format!("Free space on {}", disk.title()),
+                format!(
+                    "Uses {}, and keeps all else. {}",
+                    computer::size(disk.free_bytes()),
+                    disk.holds()
+                ),
+                disk.free_bytes(),
+            ),
+            None if is_empty => (disk.title(), disk.holds(), disk.bytes),
+            None => (
+                format!("All of {}", disk.title()),
+                format!("Erases everything. {}", disk.holds()),
+                disk.bytes,
+            ),
+        };
+        let problem = format!("Too small: Ristux needs {}", computer::size(needed));
+        Item {
+            name,
+            detail,
+            problem: (bytes < needed).then_some(problem),
+        }
+    }
+}
+
+/// What keeps other systems comes before what erases them.
+fn places(disks: &[Disk]) -> Vec<Place> {
+    let needed = install::needed_bytes();
+    let place = |disk: &Disk, space| Place {
+        disk: disk.name.clone(),
+        space,
+    };
+    let beside = disks.iter().filter(|disk| disk.free_bytes() >= needed);
+    let beside = beside.map(|disk| place(disk, disk.free.clone()));
+    beside
+        .chain(disks.iter().map(|disk| place(disk, None)))
+        .collect()
 }
 
 fn talk() -> Result<u8, String> {
@@ -366,38 +425,32 @@ impl Talk {
         })
     }
 
+    /// Where Ristux could go: beside other systems, or on a whole disk.
+    fn places(&self) -> Vec<Place> {
+        places(&self.disks)
+    }
+
     fn ask_disk(&mut self, _: Direction) -> Direction {
-        const TEXT: &str = "Ristux will use the whole disk. What is on it will be erased, but \
-                            not before you confirm it on the last page.";
-        fn items(disks: &[Disk]) -> Vec<Item> {
+        const TEXT: &str = "Nothing is written before you confirm it on the last page.";
+        fn show(page: &mut Page, disks: &[Disk], wanted: Option<&Place>) {
+            let places = places(disks);
             let needed = install::needed_bytes();
-            let items = disks.iter().map(|disk| Item {
-                name: disk.title(),
-                detail: disk.holds(),
-                problem: (disk.bytes < needed)
-                    .then(|| format!("Too small: Ristux needs {}", computer::size(needed))),
-            });
-            items.collect()
-        }
-        fn show(page: &mut Page, disks: &[Disk], wanted: &str) {
-            let items = items(disks);
+            let items: Vec<Item> = places
+                .iter()
+                .map(|place| place.item(disks, needed))
+                .collect();
             let can_use = |index: &usize| items[*index].problem.is_none();
-            let same = disks.iter().position(|disk| disk.name == wanted);
+            let same = places.iter().position(|place| Some(place) == wanted);
             let chosen = same
                 .filter(can_use)
                 .or_else(|| (0..items.len()).find(can_use));
-            page.fields = match chosen {
-                Some(chosen) => vec![choice(items, chosen)],
-                None => vec![Field::Table(
-                    items
-                        .into_iter()
-                        .map(|item| Row {
-                            mark: Mark::Bad,
-                            name: item.name,
-                            detail: item.problem.unwrap_or_default(),
-                        })
-                        .collect(),
-                )],
+            let table = |items: Vec<Item>| {
+                let rows = items.into_iter().map(|item| Row {
+                    mark: Mark::Bad,
+                    name: item.name,
+                    detail: item.problem.unwrap_or_default(),
+                });
+                Field::Table(rows.collect())
             };
             page.text = match (chosen, disks.is_empty()) {
                 (Some(_), _) => TEXT,
@@ -405,22 +458,24 @@ impl Talk {
                 (None, false) => "No disk is large enough.",
             }
             .to_owned();
+            page.fields = match chosen {
+                Some(chosen) => vec![choice(items, chosen)],
+                None => vec![table(items)],
+            };
         }
         let mut page = Self::page(3, "Where should Ristux go?", "", Vec::new());
-        show(&mut page, &self.disks, &self.settings.disk);
+        let wanted = Place {
+            disk: self.settings.disk.clone(),
+            space: self.settings.space.clone(),
+        };
+        show(&mut page, &self.disks, Some(&wanted));
         let disks = &mut self.disks;
         let direction = ask(&mut self.screen, &mut page, |page, event| match event {
             Event::Tick => {
                 let found = computer::disks();
-                let names = |disks: &[Disk]| {
-                    disks
-                        .iter()
-                        .map(|disk| disk.name.clone())
-                        .collect::<Vec<_>>()
-                };
-                if names(&found) != names(disks) {
-                    let wanted = disks.get(page.chosen(0)).map(|disk| disk.name.clone());
-                    show(page, &found, &wanted.unwrap_or_default());
+                if places(&found) != places(disks) {
+                    let wanted = places(disks).get(page.chosen(0)).cloned();
+                    show(page, &found, wanted.as_ref());
                     *disks = found;
                 }
             }
@@ -429,8 +484,8 @@ impl Talk {
             }
             _ => {}
         });
-        if let Some(disk) = self.disks.get(page.chosen(0)) {
-            disk.name.clone_into(&mut self.settings.disk);
+        if let Some(place) = self.places().into_iter().nth(page.chosen(0)) {
+            (self.settings.disk, self.settings.space) = (place.disk, place.space);
         }
         direction
     }
@@ -498,24 +553,32 @@ impl Talk {
             row(Mark::None, "Computer", &settings.host),
             row(Mark::None, "Disk", &disk.title()),
         ];
-        let erased = match disk.systems.is_empty() {
-            true => format!("Everything on {}", disk.name),
-            false => format!(
-                "{}, and all files on {}",
-                disk.systems.join(", "),
-                disk.name
-            ),
-        };
-        rows.push(row(Mark::Warning, "Erased", &erased));
         let name = disk.name.clone();
+        let question = match &settings.space {
+            Some(_) => {
+                let size = computer::size(disk.free_bytes());
+                let kept = match disk.systems.is_empty() {
+                    true => "All partitions that are there".to_owned(),
+                    false => format!("{}, and all partitions", disk.systems.join(", ")),
+                };
+                rows.push(row(Mark::None, "Uses", &format!("{size} that are free")));
+                rows.push(row(Mark::Good, "Kept", &kept));
+                format!("Type {name} to install on this disk")
+            }
+            None => {
+                let erased = match disk.systems.is_empty() {
+                    true => format!("Everything on {name}"),
+                    false => format!("{}, and all files on {name}", disk.systems.join(", ")),
+                };
+                rows.push(row(Mark::Warning, "Erased", &erased));
+                format!("Type {name} to erase this disk")
+            }
+        };
         let mut page = Self::page(
             5,
             "Ready to install",
             "This is the last question. Nothing has been written yet.",
-            vec![
-                Field::Table(rows),
-                Field::text(&format!("Type {name} to erase this disk"), "", ""),
-            ],
+            vec![Field::Table(rows), Field::text(&question, "", "")],
         );
         page.next = "Install".to_owned();
         ask(&mut self.screen, &mut page, |page, event| {
@@ -542,12 +605,24 @@ impl Talk {
         let mut page = Self::page(6, "", "", Vec::new());
         page.has_back = false;
         match result {
-            Ok(()) => {
+            Ok(has_entry) => {
                 page.title = "Ristux is installed".to_owned();
-                page.text = format!(
-                    "Remove the stick or disc, and then restart. Log in as {}.",
-                    self.settings.user
-                );
+                let user = &self.settings.user;
+                page.text =
+                    format!("Remove the stick or disc, and then restart. Log in as {user}.");
+                if self.settings.space.is_some() {
+                    page.text += match has_entry {
+                        true => {
+                            "\n\nRistux starts first now. To start another system, choose it in \
+                             the boot menu of the computer, which has a key such as F7, F11, or \
+                             F12."
+                        }
+                        false => {
+                            "\n\nThe computer did not accept a new entry in its boot menu. Choose \
+                             the disk there, with a key such as F7, F11, or F12."
+                        }
+                    };
+                }
                 page.next = "Restart".to_owned();
                 ask(&mut self.screen, &mut page, |_, _| {});
                 leave("reboot");
@@ -556,8 +631,11 @@ impl Talk {
             Err(message) => {
                 page.title = "The installation did not work".to_owned();
                 page.text = format!(
-                    "The reason: {message}.\n\nThe disk has no system now, but you can try again, \
-                     also with another disk."
+                    "The reason: {message}.\n\n{} You can try again, also with another disk.",
+                    match self.settings.space {
+                        Some(_) => "What was on the disk before is still there.",
+                        None => "The disk has no system now.",
+                    }
                 );
                 page.next = "Try again".to_owned();
                 ask(&mut self.screen, &mut page, |_, _| {});

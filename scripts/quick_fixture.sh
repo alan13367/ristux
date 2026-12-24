@@ -25,17 +25,11 @@ if [[ "$SCENARIO" == install ]]; then
   if [[ "$REBUILD" != 0 ]]; then
     make usb-image installer-iso
   fi
-  runs=()
-  for run in "uefi build/ristux-usb.img" "bios build/ristux-installer.iso" \
-    "cancel build/ristux-usb.img" "answers build/ristux-usb.img"; do
-    # shellcheck disable=SC2086
-    python3 -I scripts/check_install.py $run &
-    runs+=($!)
-  done
   status=0
-  for run in "${runs[@]}"; do
-    wait "$run" || status=1
-  done
+  # Three at a time, because each has four CPUs.
+  printf '%s\n' "uefi usb.img" "beside usb.img" "bios installer.iso" "cancel usb.img" \
+    "answers usb.img" |
+    xargs -L 1 -P 3 sh -c 'python3 -I scripts/check_install.py "$0" "build/ristux-$1"' || status=1
   exit "$status"
 fi
 
