@@ -204,10 +204,14 @@ fn main(args: &[&[u8]]) -> i32 {
     let mut noticed = 0;
 
     let place = Place::now();
+    // Only what fails twice counts, because times can be wrong on a busy computer.
     let run = |program: &[&str], number: usize| {
-        let result = run(program, number);
-        place.restore();
-        result
+        let try_once = || {
+            let result = run(program, number);
+            place.restore();
+            result
+        };
+        try_once().and_then(|_| try_once())
     };
 
     // Without a broken call, all must pass. Otherwise the rest would say nothing.
@@ -225,10 +229,7 @@ fn main(args: &[&[u8]]) -> i32 {
         let start = millis();
         let result = PROGRAMS
             .iter()
-            // Not if it only failed by chance.
-            .find_map(|program| {
-                run(program, number).and(Some((program[0], run(program, number)?)))
-            });
+            .find_map(|program| Some((program[0], run(program, number)?)));
         let time = millis() - start;
         match result {
             Some((program, what)) => {

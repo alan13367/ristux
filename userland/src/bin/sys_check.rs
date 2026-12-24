@@ -1436,6 +1436,7 @@ fn other_calls(checks: &mut Checks) {
         EINVAL,
     );
     let _ = call_with(144, &[0, 1, place]);
+    checks.is("sched_getscheduler", call_with(145, &[0]), 1);
     priority = 4;
     let place = &raw mut priority as usize;
     checks.is("sched_setparam", call_with(142, &[0, place]), 0);
