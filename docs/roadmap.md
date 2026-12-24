@@ -68,7 +68,7 @@ and platform code:
 | Realtek RTL8111/8168 wired network (other models use Intel i226) | Done for the RTL8168H; tried on the target PC through a virtual machine, but not yet with interrupts |
 | ACPI power-off | Done in virtual machines; the firmware's `_PTS` method is not run |
 
-Out of scope for now: Wi-Fi, Bluetooth, GPU acceleration, audio, and suspend.
+Out of scope for now: Wi-Fi, Bluetooth, GPU acceleration, and suspend.
 Secure Boot has to be turned off.
 
 ### The target machine
@@ -81,7 +81,7 @@ Read from Linux on the SOYO M4 Mini in December 2026:
 | RAM | 12 GiB: about 1.7 GiB below 4 GiB, 10 GiB above | Needs the physical memory map, now in place |
 | Disk | 512 GB SATA SSD on Intel AHCI `8086:54d3` | AHCI came before NVMe |
 | Network | Two Realtek RTL8111/8168 `10ec:8168` rev 15, on PCI buses 1 and 2 | QEMU cannot emulate this chip |
-| USB | Intel xHCI `8086:54ed` and `8086:464e` | The xHCI driver handles both controllers. The built-in audio chip also has an input interface, which it ignores |
+| USB | Intel xHCI `8086:54ed` and `8086:464e` | The xHCI driver handles both controllers. The built-in audio chip also has an input interface, which it ignores; its headphone jack is a USB audio chip |
 | Keyboard port | The firmware reports a PS/2 controller | May not exist in reality; USB is the expected way to type |
 | Timers | 806.4 MHz invariant TSC with deadline mode; Linux disables the HPET as unreliable | The kernel uses the TSC and local APIC, not the HPET |
 | CPU security | SMEP, SMAP, and UMIP available | Used |
@@ -224,6 +224,11 @@ and reports all cores and RAM. This needs the owner's permission.
 
 ### Phase 3: Drivers for daily use
 
+This is the current work, before more of the agent track. [drivers.md](drivers.md) has
+the design and the order: all disks and NVMe, Ethernet of Intel and Realtek, USB, sound,
+and the screen. [installer.md](installer.md) has the design of the new installer. What
+exists so far:
+
 1. Realtek RTL8111/8168 network. Done: DHCP, ping, and TCP work on the chip at
    100 Mbit/s. Gigabit is untested, because the cable used did not carry it.
 2. NVMe, for other PCs. GPT partitions are done.
@@ -267,10 +272,11 @@ other phases except where noted. Each step is useful without the next one.
 1. **The usual commands, complete.** Done. Agents, and people, type what they know from
    Linux. The commands come from uutils, ripgrep, fd, and jaq, or are written here with
    `std`; [commands.md](commands.md) has the reasons and the known differences.
-   *Check:* 456 ordinary command lines give the same output on Ristux as on Debian
+   *Check:* 542 ordinary command lines give the same output on Ristux as on Debian
    (`scripts/quick_fixture.sh commands`).
 2. **Yawl runs on Ristux.** It does, with a model elsewhere, over HTTP or HTTPS
-   (`scripts/quick_fixture.sh yawl`). Still needs a `git` command, `cargo test`, which stops at the missing unwinding (see
+   (`scripts/quick_fixture.sh yawl`), and there is a `git` command. Still needs
+   `cargo test`, which stops at the missing unwinding (see
    [toolchain.md](toolchain.md)), and a console font with box-drawing characters.
    *Check:* inside Ristux, Yawl finds and fixes a planted bug in a small Cargo project,
    and the project's tests pass afterwards.
