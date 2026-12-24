@@ -2,6 +2,7 @@
 //! Git 2.47, because people and agents read them, and scripts take them apart.
 
 mod add;
+mod apply;
 mod blame;
 mod changes;
 mod combined;
@@ -39,6 +40,7 @@ mod sequence;
 mod serve;
 mod settings;
 mod slide;
+mod spaces;
 mod stash;
 mod state;
 mod status;
@@ -101,6 +103,11 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         "annotate",
         blame::annotate,
         "Annotate file lines with commit information",
+    ),
+    (
+        "apply",
+        apply::run,
+        "Apply a patch to files and/or to the index",
     ),
     (
         "blame",

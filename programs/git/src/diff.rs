@@ -181,6 +181,7 @@ fn finish(out: &[u8], differs: bool, words: &crate::words::Words, shape: &Shape)
 fn check(git: &Git, pairs: &[Pair], shape: &Shape) -> Result {
     use gix::bstr::ByteSlice;
     let mut out = Vec::new();
+    let rule = crate::spaces::Rule::of(Some(git));
     for pair in pairs {
         let read = |side: &Option<Side>| match side {
             Some(side) if side.mode != 0 => git.content(side),
@@ -198,27 +199,19 @@ fn check(git: &Git, pairs: &[Pair], shape: &Shape) -> Result {
                     .iter()
                     .any(|mark| line.starts_with(mark.as_bytes()))
                     && (line.len() == 7 || !line.starts_with(b"======="));
-                let mut wrong = Vec::new();
-                if line.trim_end().len() < line.len() {
-                    wrong.push("trailing whitespace");
-                }
-                let indent = &line[..line.len() - line.trim_start().len()];
-                if indent.contains_str(" \t") {
-                    wrong.push("space before tab in indent");
-                }
                 let place = format!("{}:{}", pair.path(), at + 1);
                 if is_mark {
                     writeln!(out, "{place}: leftover conflict marker")?;
                 }
-                if !wrong.is_empty() {
-                    writeln!(out, "{place}: {}.", wrong.join(", "))?;
+                if let Some(wrong) = rule.check(line) {
+                    writeln!(out, "{place}: {wrong}.")?;
                     writeln!(out, "+{}", line.as_bstr())?;
                 }
             }
         }
         let is_blank = |line: &&&[u8]| line.trim().is_empty();
         let blank = new.iter().rev().take_while(is_blank).count();
-        if blank > old.iter().rev().take_while(is_blank).count() {
+        if rule.at_end_of_file && blank > old.iter().rev().take_while(is_blank).count() {
             let line = new.len() - blank + 1;
             writeln!(out, "{}:{line}: new blank line at EOF.", pair.path())?;
         }

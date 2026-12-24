@@ -1065,7 +1065,7 @@ fn write_words(
 }
 
 /// Shows two names as one, as in `src/{a.rs => b.rs}`.
-fn between_names(old: &str, new: &str) -> String {
+pub fn between_names(old: &str, new: &str) -> String {
     if old.starts_with('"') || new.starts_with('"') {
         return format!("{old} => {new}");
     }
