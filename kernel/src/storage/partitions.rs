@@ -1,6 +1,8 @@
 //! Partition tables: GPT, and the older MBR format.
 
-use alloc::{vec, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
+
+use super::block::{self, Disk};
 
 const SECTOR: usize = 512;
 /// MBR entry type that only says: this disk uses GPT.
@@ -19,20 +21,21 @@ pub struct Partition {
     pub guid: Option<Guid>,
 }
 
-/// Reads the table of the system disk.
-pub fn read() -> Vec<Partition> {
-    parse(super::block::sector_count(), |sector, buffer| {
-        let count = (buffer.len() / SECTOR) as u32;
-        super::block::read_sectors(sector, count, buffer).is_ok()
+/// Reads the table of a disk.
+pub fn read(disk: &Disk) -> Vec<Partition> {
+    parse(disk.sectors, |sector, buffer| {
+        disk.read_sectors(sector, buffer).is_ok()
     })
 }
 
 /// Finds a partition by an identifier like `0fc63daf-8483-4772-8e79-3d69d8477de4`.
-pub fn find(guid: &str) -> Option<Partition> {
+pub fn find(guid: &str) -> Option<(Arc<Disk>, Partition)> {
     let guid = parse_guid(guid)?;
-    read()
-        .into_iter()
-        .find(|partition| partition.guid == Some(guid))
+    block::all().into_iter().find_map(|disk| {
+        let mut partitions = read(&disk).into_iter();
+        let found = partitions.find(|partition| partition.guid == Some(guid))?;
+        Some((disk, found))
+    })
 }
 
 fn parse(sectors: u64, mut read: impl FnMut(u64, &mut [u8]) -> bool) -> Vec<Partition> {

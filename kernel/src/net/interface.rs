@@ -1,11 +1,8 @@
-//! The network card with its address, and the way of packets to other computers and
-//! back to this one.
+//! One network card with its address, and the way of packets to other computers.
 
-use alloc::{collections::VecDeque, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 
-use super::{
-    EthernetFrame, Ipv4Addr, MacAddr, Traffic, device::Device, random_u32, tcp::segment::Segment,
-};
+use super::{Card, EthernetFrame, Ipv4Addr, MacAddr, Traffic, random_u32, tcp::segment::Segment};
 
 const ETHERTYPE_IPV4: u16 = 0x0800;
 const ETHERTYPE_ARP: u16 = 0x0806;
@@ -15,11 +12,13 @@ const ARP_LEN: usize = 28;
 const ICMP: u8 = 1;
 const TCP: u8 = 6;
 const UDP: u8 = 17;
-const IP_HEADER: usize = 20;
+/// How many routers a packet may pass, unless a program wants something else.
+pub const USUAL_HOPS: u8 = 64;
+pub const IP_HEADER: usize = 20;
 const UDP_HEADER: usize = 8;
 /// Largest IP packet in a frame, and largest one at all.
-const MTU: usize = 1500;
-const MAX_PACKET: usize = u16::MAX as usize;
+pub const MTU: usize = 1500;
+pub const MAX_PACKET: usize = u16::MAX as usize;
 
 /// How long a hardware address is used without asking again, and how long at all.
 const FRESH: u64 = 60_000;
@@ -30,14 +29,17 @@ const ASK_ATTEMPTS: u32 = 3;
 const MAX_NEIGHBORS: usize = 256;
 /// Most packets that wait for one hardware address.
 const MAX_WAITING: usize = 64;
-/// Most frames that wait for the card, and packets that wait for this computer.
+/// Most frames that wait for the card.
 const MAX_OUTGOING: usize = 1024;
-const MAX_LOOPED: usize = 4096;
+/// How many interrupts may get lost before nobody waits for them any more.
+const MOST_LOST: usize = 3;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Packet {
     pub from: Ipv4Addr,
     pub to: Ipv4Addr,
+    /// How many more routers it may pass.
+    pub hops: u8,
     pub content: Content,
 }
 
@@ -75,13 +77,15 @@ enum Reach {
 }
 
 pub struct Interface {
-    device: Device,
+    card: Box<dyn Card>,
+    /// Whether there was a cable when somebody looked last.
+    is_up: bool,
+    /// How often in a row a frame was there without an interrupt.
+    lost_interrupts: usize,
     settings: Option<Settings>,
     neighbors: Vec<Neighbor>,
     /// Frames for which the card had no room yet.
     outgoing: VecDeque<EthernetFrame>,
-    /// Packets from this computer to itself.
-    looped: VecDeque<Packet>,
     /// Where packets could not be delivered to.
     unreachable: Vec<Ipv4Addr>,
     /// An address that may belong to somebody else, and whether it does.
@@ -92,13 +96,14 @@ pub struct Interface {
 }
 
 impl Interface {
-    pub const fn new(device: Device) -> Self {
+    pub fn new(card: Box<dyn Card>) -> Self {
         Self {
-            device,
+            is_up: card.has_link(),
+            card,
+            lost_interrupts: 0,
             settings: None,
             neighbors: Vec::new(),
             outgoing: VecDeque::new(),
-            looped: VecDeque::new(),
             unreachable: Vec::new(),
             probe: None,
             next_id: 0,
@@ -118,12 +123,18 @@ impl Interface {
             .collect()
     }
 
-    pub fn mac(&self) -> Option<MacAddr> {
-        self.device.mac()
+    pub fn mac(&self) -> MacAddr {
+        self.card.mac()
     }
 
-    pub fn has_link(&self) -> bool {
-        self.device.has_link()
+    pub fn is_up(&self) -> bool {
+        self.is_up
+    }
+
+    /// Looks whether there is a cable.
+    pub fn check_link(&mut self) -> bool {
+        self.is_up = self.card.has_link();
+        self.is_up
     }
 
     pub fn settings(&self) -> Option<Settings> {
@@ -142,25 +153,6 @@ impl Interface {
         self.neighbors.len()
     }
 
-    /// Whether an address belongs to this computer.
-    pub fn is_own(&self, ip: Ipv4Addr) -> bool {
-        ip.is_loopback() || self.settings.is_some_and(|settings| settings.ip == ip)
-    }
-
-    /// The address to send from to another one, if there is a way.
-    pub fn source_for(&self, to: Ipv4Addr) -> Option<Ipv4Addr> {
-        if to.is_loopback() {
-            return Some(Ipv4Addr::LOOPBACK);
-        }
-        self.settings.map(|settings| settings.ip)
-    }
-
-    /// Most data after the IP header to send to an address.
-    pub fn largest_content(&self, to: Ipv4Addr) -> usize {
-        let packet = if self.is_own(to) { MAX_PACKET } else { MTU };
-        packet - IP_HEADER
-    }
-
     /// Asks whether somebody else uses an address.
     pub fn start_probe(&mut self, ip: Ipv4Addr) {
         self.probe = Some((ip, false));
@@ -169,11 +161,6 @@ impl Interface {
 
     pub fn end_probe(&mut self) -> bool {
         matches!(self.probe.take(), Some((_, true)))
-    }
-
-    /// Whether there are packets from this computer to itself.
-    pub fn has_looped(&self) -> bool {
-        !self.looped.is_empty()
     }
 
     /// Addresses that did not answer since the last call.
@@ -186,12 +173,6 @@ impl Interface {
     /// Sends a packet, or keeps it until the hardware address is known. A packet that
     /// cannot be sent is lost, like on the wire.
     pub fn send(&mut self, packet: Packet, now: u64) {
-        if self.is_own(packet.to) {
-            if self.looped.len() < MAX_LOOPED {
-                self.looped.push_back(packet);
-            }
-            return;
-        }
         if packet.to.is_broadcast() {
             self.send_to(MacAddr::BROADCAST, &packet);
             return;
@@ -271,8 +252,6 @@ impl Interface {
         }
     }
 
-    /// Asks again for hardware addresses, and gives up at some point. To be called
-    /// regularly.
     /// When something is due without a packet, at the latest.
     pub fn deadline(&self, now: u64) -> Option<u64> {
         /// The card gives no interrupt when it has room again.
@@ -286,15 +265,33 @@ impl Interface {
         asking.chain(sending).min()
     }
 
-    /// See `Device`.
-    pub fn listen(&mut self, is_wanted: bool) -> bool {
-        self.device.listen(is_wanted)
+    /// Turns the interrupts off. `was_woken` says whether there was one, of any card.
+    pub fn stop_listening(&mut self, was_woken: bool) {
+        let has_frame = self.card.listen(false);
+        if !has_frame || !self.has_interrupts() {
+            return;
+        }
+        if was_woken {
+            self.lost_interrupts = 0;
+            return;
+        }
+        self.lost_interrupts += 1;
+        if !self.has_interrupts() {
+            crate::println!("Network: the card {} gives no interrupts.", self.mac());
+        }
+    }
+
+    /// Asks for an interrupt. Returns whether something is there already.
+    pub fn listen(&mut self) -> bool {
+        self.card.listen(true)
     }
 
     pub fn has_interrupts(&self) -> bool {
-        self.device.has_interrupts()
+        self.card.has_interrupts() && self.lost_interrupts < MOST_LOST
     }
 
+    /// Asks again for hardware addresses, and gives up at some point. To be called
+    /// regularly.
     pub fn check_time(&mut self, now: u64) {
         let Some(settings) = self.settings else {
             return;
@@ -325,9 +322,7 @@ impl Interface {
     }
 
     fn send_to(&mut self, mac: MacAddr, packet: &Packet) {
-        let Some(own) = self.mac() else {
-            return;
-        };
+        let own = self.mac();
         self.next_id = self.next_id.wrapping_add(1);
         let Some(payload) = packet.to_bytes(self.next_id) else {
             return;
@@ -341,9 +336,7 @@ impl Interface {
     }
 
     fn send_arp(&mut self, opcode: u16, from: Ipv4Addr, to: Option<MacAddr>, ip: Ipv4Addr) {
-        let Some(own) = self.mac() else {
-            return;
-        };
+        let own = self.mac();
         let mut payload = Vec::with_capacity(ARP_LEN);
         payload.extend_from_slice(&1u16.to_be_bytes());
         payload.extend_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
@@ -362,7 +355,7 @@ impl Interface {
     }
 
     fn transmit(&mut self, frame: EthernetFrame) {
-        if self.outgoing.is_empty() && self.device.transmit(&frame) {
+        if self.outgoing.is_empty() && self.card.transmit(&frame) {
             self.sent.count(frame.len());
         } else if self.outgoing.len() < MAX_OUTGOING {
             self.outgoing.push_back(frame);
@@ -372,7 +365,7 @@ impl Interface {
     /// Gives the card what it had no room for before.
     pub fn flush(&mut self) {
         while let Some(frame) = self.outgoing.front() {
-            if !self.device.transmit(frame) {
+            if !self.card.transmit(frame) {
                 return;
             }
             self.sent.count(frame.len());
@@ -382,14 +375,11 @@ impl Interface {
 
     // Receiving
 
-    /// The next packet for this computer.
+    /// The next packet that is for this computer.
     pub fn receive(&mut self, now: u64) -> Option<Packet> {
-        if let Some(packet) = self.looped.pop_front() {
-            return Some(packet);
-        }
-        while let Some(frame) = self.device.receive() {
+        while let Some(frame) = self.card.receive() {
             self.received.count(frame.len());
-            let is_own = Some(frame.dst) == self.mac();
+            let is_own = frame.dst == self.mac();
             if !is_own && frame.dst != MacAddr::BROADCAST {
                 continue;
             }
@@ -433,7 +423,7 @@ impl Interface {
         let part = |start: usize| [0, 1, 2, 3].map(|index| payload[start + index]);
         let (from, to) = (Ipv4Addr(part(14)), Ipv4Addr(part(24)));
         let mac = MacAddr([0, 1, 2, 3, 4, 5].map(|index| payload[8 + index]));
-        if !is_known_kind || Some(mac) == self.mac() || mac == MacAddr::BROADCAST {
+        if !is_known_kind || mac == self.mac() || mac == MacAddr::BROADCAST {
             return;
         }
         if let Some((ip, is_taken)) = &mut self.probe
@@ -475,16 +465,11 @@ impl Interface {
             }
         }
     }
-
-    /// The card of a self-test.
-    pub fn device(&mut self) -> &mut Device {
-        &mut self.device
-    }
 }
 
 impl Settings {
     /// Whether an address is on the same network, so that no router is needed.
-    fn is_near(&self, ip: Ipv4Addr) -> bool {
+    pub fn is_near(&self, ip: Ipv4Addr) -> bool {
         let mask = u32::from_be_bytes(self.mask.0);
         u32::from_be_bytes(self.ip.0) & mask == u32::from_be_bytes(ip.0) & mask
     }
@@ -500,6 +485,29 @@ impl Settings {
 }
 
 impl Packet {
+    /// The header in front of a body of some length.
+    fn header(&self, id: u16, protocol: u8, body: usize) -> [u8; IP_HEADER] {
+        let [total_high, total_low] = ((IP_HEADER + body) as u16).to_be_bytes();
+        // Routers may split it, because this computer would not notice if they had to.
+        let [id_high, id_low] = id.to_be_bytes();
+        let mut header = [0; IP_HEADER];
+        header[..10].copy_from_slice(&[
+            0x45, 0, total_high, total_low, id_high, id_low, 0, 0, self.hops, protocol,
+        ]);
+        header[12..16].copy_from_slice(&self.from.0);
+        header[16..].copy_from_slice(&self.to.0);
+        let sum = checksum(&[&header]);
+        header[10..12].copy_from_slice(&sum.to_be_bytes());
+        header
+    }
+
+    /// An ICMP message as raw sockets get it, with the header in front.
+    pub fn raw_icmp(&self, message: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::from(self.header(0, ICMP, message.len()));
+        bytes.extend_from_slice(message);
+        bytes
+    }
+
     fn to_bytes(&self, id: u16) -> Option<Vec<u8>> {
         let (protocol, body) = match &self.content {
             Content::Icmp(bytes) => (ICMP, bytes.clone()),
@@ -526,15 +534,7 @@ impl Packet {
             return None;
         }
         let mut bytes = Vec::with_capacity(total);
-        bytes.extend_from_slice(&[0x45, 0]);
-        bytes.extend_from_slice(&(total as u16).to_be_bytes());
-        // Routers may split it, because this computer would not notice if they had to.
-        bytes.extend_from_slice(&id.to_be_bytes());
-        bytes.extend_from_slice(&[0, 0, 64, protocol, 0, 0]);
-        bytes.extend_from_slice(&self.from.0);
-        bytes.extend_from_slice(&self.to.0);
-        let sum = checksum(&[&bytes]);
-        bytes[10..12].copy_from_slice(&sum.to_be_bytes());
+        bytes.extend_from_slice(&self.header(id, protocol, body.len()));
         bytes.extend_from_slice(&body);
         Some(bytes)
     }
@@ -572,8 +572,20 @@ impl Packet {
             }
             _ => return None,
         };
-        Some(Self { from, to, content })
+        Some(Self {
+            from,
+            to,
+            hops: header[8],
+            content,
+        })
     }
+}
+
+/// Puts the checksum into an ICMP message, which has at least its header.
+pub fn set_icmp_checksum(message: &mut [u8]) {
+    message[2..4].fill(0);
+    let sum = checksum(&[message]);
+    message[2..4].copy_from_slice(&sum.to_be_bytes());
 }
 
 /// The checksum of the internet protocols over several parts, of which only the last

@@ -1,8 +1,15 @@
-//! Sockets for single messages: UDP, and ICMP for `ping`.
+//! Sockets for single messages: UDP, and ICMP. Those that only `ping` are for everybody, and
+//! the kernel chooses the number of their questions, which it keeps like a port. The raw ones
+//! get all ICMP messages.
 
 use alloc::{collections::VecDeque, vec::Vec};
 
-use super::{Ipv4Addr, SocketAddress, socket::SocketError, unused_port};
+use super::{
+    ICMP_ECHO_REPLY, Ipv4Addr, SocketAddress,
+    interface::{Packet, USUAL_HOPS},
+    socket::SocketError,
+    unused_port,
+};
 use crate::{
     fs::PollReady,
     sched::{self, Event},
@@ -18,11 +25,14 @@ type Result<T> = core::result::Result<T, SocketError>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
     Udp,
-    Icmp,
+    Ping,
+    RawIcmp,
 }
 
 pub struct Message {
     pub from: SocketAddress,
+    /// How many more routers it could have passed.
+    pub hops: u8,
     pub payload: Vec<u8>,
 }
 
@@ -35,6 +45,10 @@ struct Socket {
     inbox: VecDeque<Message>,
     used: usize,
     can_share: bool,
+    /// How many routers its messages may pass.
+    hops: u8,
+    /// Whether the program wants to know this of the messages that it receives.
+    tells_hops: bool,
     event: Event,
 }
 
@@ -43,13 +57,14 @@ impl Socket {
         self.local.overlaps(to) && self.remote.is_none_or(|remote| remote == from)
     }
 
-    fn receive(&mut self, from: SocketAddress, payload: &[u8]) {
+    fn receive(&mut self, from: SocketAddress, hops: u8, payload: &[u8]) {
         let cost = MESSAGE_COST + payload.len();
         // Too many are lost, as everybody who uses UDP has to expect.
         if self.used + cost <= CAPACITY && self.inbox.try_reserve(1).is_ok() {
             self.used += cost;
             self.inbox.push_back(Message {
                 from,
+                hops,
                 payload: Vec::from(payload),
             });
             sched::notify(self.event);
@@ -86,6 +101,8 @@ impl Datagrams {
             inbox: VecDeque::new(),
             used: 0,
             can_share: false,
+            hops: USUAL_HOPS,
+            tells_hops: false,
             event: Event::Special(crate::fs::special::new_id()),
         });
         Ok(id)
@@ -142,11 +159,31 @@ impl Datagrams {
         Ok(self.get(id)?.can_share)
     }
 
+    /// How many routers the messages of a socket may pass.
+    pub fn hops(&self, id: usize) -> Result<u8> {
+        Ok(self.get(id)?.hops)
+    }
+
+    pub fn set_hops(&mut self, id: usize, hops: u8) -> Result<()> {
+        self.get_mut(id)?.hops = hops;
+        Ok(())
+    }
+
+    pub fn tells_hops(&self, id: usize) -> Result<bool> {
+        Ok(self.get(id)?.tells_hops)
+    }
+
+    pub fn set_tells_hops(&mut self, id: usize, tells_hops: bool) -> Result<()> {
+        self.get_mut(id)?.tells_hops = tells_hops;
+        Ok(())
+    }
+
     fn is_taken(&self, own: usize, address: SocketAddress, can_share: bool) -> bool {
+        let kind = self.get(own).map(|socket| socket.kind);
         let sockets = self.sockets.iter().enumerate();
         sockets.filter(|(id, _)| *id != own).any(|(_, other)| {
             other.as_ref().is_some_and(|other| {
-                other.kind == Kind::Udp
+                Ok(other.kind) == kind
                     && other.local.port == address.port
                     && other.local.overlaps(address)
                     && !(can_share && other.can_share)
@@ -156,7 +193,7 @@ impl Datagrams {
 
     pub fn bind(&mut self, id: usize, mut address: SocketAddress) -> Result<()> {
         let socket = self.get(id)?;
-        if socket.kind == Kind::Icmp {
+        if socket.kind == Kind::RawIcmp {
             address.port = 0;
         } else if socket.local.port != 0 {
             return Err(SocketError::Invalid);
@@ -171,9 +208,17 @@ impl Datagrams {
     }
 
     /// Chooses the other end. `source` is the address of this computer that reaches it.
-    pub fn connect(&mut self, id: usize, source: Ipv4Addr, remote: SocketAddress) -> Result<()> {
+    pub fn connect(
+        &mut self,
+        id: usize,
+        source: Ipv4Addr,
+        mut remote: SocketAddress,
+    ) -> Result<()> {
         self.ensure_port(id)?;
         let socket = self.get_mut(id)?;
+        if socket.kind != Kind::Udp {
+            remote.port = 0;
+        }
         if socket.local.ip.is_unspecified() || socket.remote.is_some() {
             socket.local.ip = source;
         }
@@ -184,7 +229,7 @@ impl Datagrams {
     /// Without a port of its own, a socket gets one when it first needs it.
     pub fn ensure_port(&mut self, id: usize) -> Result<()> {
         let socket = self.get(id)?;
-        if socket.kind == Kind::Udp && socket.local.port == 0 {
+        if socket.kind != Kind::RawIcmp && socket.local.port == 0 {
             self.bind(id, socket.local)?;
         }
         Ok(())
@@ -221,6 +266,7 @@ impl Datagrams {
         from: SocketAddress,
         to: SocketAddress,
         is_for_all: bool,
+        hops: u8,
         payload: &[u8],
     ) {
         let fitting = self
@@ -231,7 +277,7 @@ impl Datagrams {
         if is_for_all {
             for socket in fitting {
                 if socket.remote.is_none_or(|remote| remote == from) {
-                    socket.receive(from, payload);
+                    socket.receive(from, hops, payload);
                 }
             }
             return;
@@ -240,16 +286,34 @@ impl Datagrams {
             .filter(|socket| socket.accepts(from, to))
             .max_by_key(|socket| (socket.remote.is_some(), !socket.local.ip.is_unspecified()));
         if let Some(socket) = best {
-            socket.receive(from, payload);
+            socket.receive(from, hops, payload);
         }
     }
 
-    pub fn receive_icmp(&mut self, from: Ipv4Addr, to: Ipv4Addr, payload: &[u8]) {
-        let from = SocketAddress { ip: from, port: 0 };
-        let to = SocketAddress { ip: to, port: 0 };
+    pub fn receive_icmp(&mut self, packet: &Packet, message: &[u8]) {
+        let from = SocketAddress {
+            ip: packet.from,
+            port: 0,
+        };
+        // Kind, code, checksum, and the number that the question had.
+        let answered = match *message {
+            [ICMP_ECHO_REPLY, 0, _, _, high, low, ..] => Some(u16::from_be_bytes([high, low])),
+            _ => None,
+        };
         for socket in self.sockets.iter_mut().flatten() {
-            if socket.kind == Kind::Icmp && socket.accepts(from, to) {
-                socket.receive(from, payload);
+            let to = SocketAddress {
+                ip: packet.to,
+                port: socket.local.port,
+            };
+            if !socket.accepts(from, to) {
+                continue;
+            }
+            match socket.kind {
+                Kind::Ping if answered == Some(to.port) => {
+                    socket.receive(from, packet.hops, message)
+                }
+                Kind::RawIcmp => socket.receive(from, packet.hops, &packet.raw_icmp(message)),
+                _ => {}
             }
         }
     }

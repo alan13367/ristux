@@ -1,6 +1,6 @@
 //! Disk of a virtual machine: VirtIO block device with the legacy PCI interface.
 
-use alloc::boxed::Box;
+use alloc::{boxed::Box, string::String};
 use core::{
     ptr,
     sync::atomic::{Ordering, fence},
@@ -11,11 +11,11 @@ use crate::{
     arch::x86_64::port,
     memory::paging::virt_to_phys,
     sched::{self, Event},
-    sync::mutex::{Mutex, Rank},
+    storage::block::{self, BlockError, Bus, Found, SECTOR},
 };
 
-const VENDOR: u16 = 0x1af4;
-const LEGACY_DEVICE: u16 = 0x1001;
+pub const VENDOR: u16 = 0x1af4;
+pub const LEGACY_DEVICE: u16 = 0x1001;
 
 const READ: u32 = 0;
 const WRITE: u32 = 1;
@@ -43,7 +43,6 @@ const DEVICE_WRITES: u16 = 2;
 const NO_INTERRUPT: u16 = 1;
 
 const PAGE: usize = 4096;
-const SECTOR: usize = 512;
 /// Sectors that one request moves at most.
 const MAX_SECTORS: usize = 128;
 /// The largest queue has 256 entries. Its parts are at most 4 KiB of descriptors, two
@@ -52,12 +51,6 @@ const MAX_QUEUE: u16 = 256;
 const QUEUE_BYTES: usize = 4 * PAGE;
 /// Far longer than a working disk needs.
 const TIMEOUT_MS: u64 = 30_000;
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum BlockError {
-    NotReady,
-    IoError,
-}
 
 /// Everything that the device reads or writes. The kernel heap, where this is, is
 /// contiguous in physical memory.
@@ -88,60 +81,52 @@ struct Disk {
     is_lost: bool,
 }
 
-static DISK: Mutex<Option<Disk>> = Mutex::new(Rank::DiskDriver, None);
+/// Starts one disk, and returns its name.
+pub fn start(device: &pci::PciDevice) -> Result<String, &'static str> {
+    let disk = Disk::open(device)?;
+    crate::println!(
+        "VirtIO disk: {}.",
+        super::interrupt_name(disk.has_interrupts)
+    );
+    Ok(block::add(Found {
+        bus: Bus::VirtIo,
+        sectors: disk.sectors,
+        model: String::new(),
+        identity: None,
+        driver: Box::new(disk),
+    }))
+}
 
-pub fn init() {
-    let disk = Disk::probe();
-    if let Some(disk) = &disk {
-        crate::println!(
-            "VirtIO disk at I/O port {:#x}: {} MiB, {}.",
-            disk.io,
-            disk.sectors / 2048,
-            super::interrupt_name(disk.has_interrupts)
-        );
+impl block::Driver for Disk {
+    fn read(&mut self, sector: u64, output: &mut [u8]) -> Result<(), BlockError> {
+        for (index, chunk) in output.chunks_mut(MAX_SECTORS * SECTOR).enumerate() {
+            self.request(READ, sector + (index * MAX_SECTORS) as u64, chunk.len())?;
+            chunk.copy_from_slice(&self.shared.data[..chunk.len()]);
+        }
+        Ok(())
     }
-    *DISK.lock() = disk;
-}
 
-pub fn is_present() -> bool {
-    DISK.lock().is_some()
-}
-
-pub fn sector_count() -> u64 {
-    DISK.lock().as_ref().map_or(0, |disk| disk.sectors)
-}
-
-pub fn read_sectors(sector: u64, count: u32, output: &mut [u8]) -> Result<(), BlockError> {
-    let mut guard = DISK.lock();
-    let disk = guard.as_mut().ok_or(BlockError::NotReady)?;
-    disk.check(sector, count, output.len())?;
-    let output = &mut output[..count as usize * SECTOR];
-    for (index, chunk) in output.chunks_mut(MAX_SECTORS * SECTOR).enumerate() {
-        disk.request(READ, sector + (index * MAX_SECTORS) as u64, chunk.len())?;
-        chunk.copy_from_slice(&disk.shared.data[..chunk.len()]);
+    fn write(&mut self, sector: u64, input: &[u8]) -> Result<(), BlockError> {
+        for (index, chunk) in input.chunks(MAX_SECTORS * SECTOR).enumerate() {
+            self.shared.data[..chunk.len()].copy_from_slice(chunk);
+            self.request(WRITE, sector + (index * MAX_SECTORS) as u64, chunk.len())?;
+        }
+        Ok(())
     }
-    Ok(())
-}
 
-pub fn write_sectors(sector: u64, count: u32, input: &[u8]) -> Result<(), BlockError> {
-    let mut guard = DISK.lock();
-    let disk = guard.as_mut().ok_or(BlockError::NotReady)?;
-    disk.check(sector, count, input.len())?;
-    let input = &input[..count as usize * SECTOR];
-    for (index, chunk) in input.chunks(MAX_SECTORS * SECTOR).enumerate() {
-        disk.shared.data[..chunk.len()].copy_from_slice(chunk);
-        disk.request(WRITE, sector + (index * MAX_SECTORS) as u64, chunk.len())?;
+    /// The driver does not accept the feature for a write cache, so the host has to save each
+    /// write before it reports it as done.
+    fn flush(&mut self) -> Result<(), BlockError> {
+        Ok(())
     }
-    Ok(())
 }
 
 impl Disk {
-    fn probe() -> Option<Self> {
-        let device = pci::find_device(VENDOR, LEGACY_DEVICE)?;
+    fn open(device: &pci::PciDevice) -> Result<Self, &'static str> {
         if device.bar0 & 1 == 0 {
-            return None;
+            return Err("it has no I/O ports");
         }
-        pci::enable_bus_master(&device);
+        pci::enable_bus_master(device);
         let io = (device.bar0 & !0x3) as u16;
         // SAFETY: the ports belong to this device.
         let (queue_size, sectors) = unsafe {
@@ -155,8 +140,7 @@ impl Disk {
             (port::inw(io + QUEUE_SIZE), sectors)
         };
         if !(3..=MAX_QUEUE).contains(&queue_size) || !queue_size.is_power_of_two() {
-            crate::println!("VirtIO disk: queue size {} not supported.", queue_size);
-            return None;
+            return Err("the size of its queue is not supported");
         }
         // SAFETY: zeros are valid for all its fields.
         let shared = unsafe { Box::<Shared>::new_zeroed().assume_init() };
@@ -187,20 +171,11 @@ impl Disk {
             port::outb(io + DEVICE_STATUS, ACKNOWLEDGE | DRIVER | DRIVER_OK);
         }
         if disk.request(READ, 0, SECTOR).is_err() {
-            crate::println!("VirtIO disk: the first read failed.");
             // SAFETY: as above. This makes the device forget the queue.
             unsafe { port::outb(io + DEVICE_STATUS, 0) };
-            return None;
+            return Err("the first read failed");
         }
-        Some(disk)
-    }
-
-    fn check(&self, sector: u64, count: u32, buffer: usize) -> Result<(), BlockError> {
-        let end = sector.checked_add(count.into());
-        if buffer < count as usize * SECTOR || end.is_none_or(|end| end > self.sectors) {
-            return Err(BlockError::IoError);
-        }
-        Ok(())
+        Ok(disk)
     }
 
     /// Moves `bytes` between the disk and `shared.data`.

@@ -1,23 +1,19 @@
-//! SATA disks on an AHCI controller. It does one command at a time.
+//! SATA disks on AHCI controllers. Each does one command at a time.
 
-use alloc::{boxed::Box, string::String};
+use alloc::{boxed::Box, string::String, vec::Vec};
 use core::ptr;
 
-use super::{pci, virtio_blk::BlockError};
+use super::pci;
 use crate::{
     memory::paging::{self, DeviceMemory, virt_to_phys},
     sched::{self, Event},
-    sync::{
-        mutex::{Mutex, Rank},
-        spinlock::SpinLock,
-    },
+    storage::block::{self, BlockError, Bus, Found, SECTOR},
+    sync::spinlock::SpinLock,
 };
 
-const CLASS_AHCI: u32 = 0x01_06_01;
 const REGISTERS_SIZE: usize = 0x1100;
-const SECTOR: usize = 512;
 /// Largest transfer in one command.
-pub const MAX_SECTORS: usize = 128;
+const MAX_SECTORS: usize = 128;
 
 const GLOBAL_CONTROL: usize = 0x04;
 const GLOBAL_INTERRUPT_STATUS: usize = 0x08;
@@ -57,6 +53,7 @@ const ATA_IDENTIFY: u8 = 0xec;
 const ATA_READ: u8 = 0x25;
 const ATA_WRITE: u8 = 0x35;
 const ATA_FLUSH_CACHE: u8 = 0xea;
+const ATA_STANDBY: u8 = 0xe0;
 /// Saving a full cache can take the longest.
 const COMMAND_TIMEOUT_MS: u64 = 30_000;
 
@@ -79,111 +76,84 @@ struct CommandTable {
     region: [u32; 4],
 }
 
-/// What the interrupts of the port have said since the last command started. The lock also
+/// What the interrupts of a port have said since its last command started. The lock also
 /// keeps the interrupt of one command away from the next one.
 struct Signals {
-    /// Virtual addresses of the registers, or 0 without interrupts.
+    /// Virtual addresses of the registers. The first is 0 without interrupts.
     global: usize,
     port: usize,
     status: u32,
 }
 
-static SIGNALS: SpinLock<Signals> = SpinLock::new(Signals {
-    global: 0,
-    port: 0,
-    status: 0,
-});
+/// One for each disk, which knows its position.
+static SIGNALS: SpinLock<Vec<Signals>> = SpinLock::new(Vec::new());
 
 impl Signals {
     /// Takes over what the port reports.
-    fn collect(&mut self, port: usize) {
-        let status = read(port + INTERRUPT_STATUS);
-        write(port + INTERRUPT_STATUS, status);
+    fn collect(&mut self) {
+        let status = read(self.port + INTERRUPT_STATUS);
+        write(self.port + INTERRUPT_STATUS, status);
         self.status |= status;
     }
 }
 
 fn interrupt() {
     let mut signals = SIGNALS.lock();
-    if signals.global != 0 {
-        let port = signals.port;
-        signals.collect(port);
-        let ports = read(signals.global + GLOBAL_INTERRUPT_STATUS);
-        write(signals.global + GLOBAL_INTERRUPT_STATUS, ports);
+    for signals in signals.iter_mut().filter(|signals| signals.global != 0) {
+        signals.collect();
+        let bit = 1 << ((signals.port - signals.global - 0x100) / 0x80);
+        write(signals.global + GLOBAL_INTERRUPT_STATUS, bit);
     }
     drop(signals);
     sched::notify(Event::Disk);
 }
 
-pub struct Disk {
+struct Disk {
     /// Virtual address of the port registers.
     port: usize,
+    /// The position in `SIGNALS`.
+    index: usize,
     memory: Box<PortMemory>,
     sectors: u64,
     has_interrupts: bool,
     identity: [u8; SECTOR],
 }
 
-static DISK: Mutex<Option<Disk>> = Mutex::new(Rank::DiskDriver, None);
-
-/// Uses the first SATA disk.
-pub fn init() {
-    let disk = pci::scan_all()
-        .iter()
-        .filter(|device| device.class == CLASS_AHCI)
-        .find_map(probe);
-    *DISK.lock() = disk;
-}
-
-pub fn is_present() -> bool {
-    DISK.lock().is_some()
-}
-
-pub fn sector_count() -> u64 {
-    DISK.lock().as_ref().map_or(0, |disk| disk.sectors)
-}
-
-pub fn identity() -> Option<[u8; SECTOR]> {
-    DISK.lock().as_ref().map(|disk| disk.identity)
-}
-
-pub fn read_sectors(sector: u64, count: u32, output: &mut [u8]) -> Result<(), BlockError> {
-    let mut guard = DISK.lock();
-    let disk = guard.as_mut().ok_or(BlockError::NotReady)?;
-    disk.check(sector, count, output.len())?;
-    let output = &mut output[..count as usize * SECTOR];
-    for (index, chunk) in output.chunks_mut(MAX_SECTORS * SECTOR).enumerate() {
-        let first = sector + (index * MAX_SECTORS) as u64;
-        disk.command(ATA_READ, first, chunk.len(), false)?;
-        chunk.copy_from_slice(&disk.memory.data[..chunk.len()]);
+impl block::Driver for Disk {
+    fn read(&mut self, sector: u64, output: &mut [u8]) -> Result<(), BlockError> {
+        for (index, chunk) in output.chunks_mut(MAX_SECTORS * SECTOR).enumerate() {
+            let first = sector + (index * MAX_SECTORS) as u64;
+            self.command(ATA_READ, first, chunk.len(), false)?;
+            chunk.copy_from_slice(&self.memory.data[..chunk.len()]);
+        }
+        Ok(())
     }
-    Ok(())
-}
 
-pub fn write_sectors(sector: u64, count: u32, input: &[u8]) -> Result<(), BlockError> {
-    let mut guard = DISK.lock();
-    let disk = guard.as_mut().ok_or(BlockError::NotReady)?;
-    disk.check(sector, count, input.len())?;
-    let input = &input[..count as usize * SECTOR];
-    for (index, chunk) in input.chunks(MAX_SECTORS * SECTOR).enumerate() {
-        let first = sector + (index * MAX_SECTORS) as u64;
-        disk.memory.data[..chunk.len()].copy_from_slice(chunk);
-        disk.command(ATA_WRITE, first, chunk.len(), true)?;
+    fn write(&mut self, sector: u64, input: &[u8]) -> Result<(), BlockError> {
+        for (index, chunk) in input.chunks(MAX_SECTORS * SECTOR).enumerate() {
+            let first = sector + (index * MAX_SECTORS) as u64;
+            self.memory.data[..chunk.len()].copy_from_slice(chunk);
+            self.command(ATA_WRITE, first, chunk.len(), true)?;
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn flush(&mut self) -> Result<(), BlockError> {
+        self.command(ATA_FLUSH_CACHE, 0, 0, false)
+    }
+
+    fn stop(&mut self) {
+        // A disk that refuses only counts one more sudden end.
+        let _ = self.command(ATA_STANDBY, 0, 0, false);
+    }
 }
 
-/// Makes the disk save the writes that it still keeps in its own memory.
-pub fn flush() -> Result<(), BlockError> {
-    let mut guard = DISK.lock();
-    let disk = guard.as_mut().ok_or(BlockError::NotReady)?;
-    disk.command(ATA_FLUSH_CACHE, 0, 0, false)
-}
-
-fn probe(device: &pci::PciDevice) -> Option<Disk> {
-    let physical = device.memory_bar(5)?;
+/// Starts all disks of a controller, and returns their names.
+pub fn start(device: &pci::PciDevice) -> Result<String, &'static str> {
+    let physical = device.memory_bar(5).ok_or("it has no memory")?;
     pci::enable_bus_master(device);
-    let base = paging::map_device(physical, REGISTERS_SIZE, DeviceMemory::Uncached).ok()?;
+    let base = paging::map_device(physical, REGISTERS_SIZE, DeviceMemory::Uncached)
+        .map_err(|_| "its memory cannot be mapped")?;
     take_from_firmware(base);
     let control = read(base + GLOBAL_CONTROL);
     write(
@@ -192,25 +162,35 @@ fn probe(device: &pci::PciDevice) -> Option<Disk> {
     );
 
     let ports = read(base + PORTS_IMPLEMENTED);
-    let mut disk = (0..32)
+    let mut disks: Vec<(Disk, String)> = (0..32)
         .filter(|port| ports & (1 << port) != 0)
-        .find_map(|port| Disk::open(base + 0x100 + port * 0x80, port))?;
-    if device.enable_messages(interrupt) {
-        *SIGNALS.lock() = Signals {
-            global: base,
-            port: disk.port,
-            status: 0,
-        };
+        .filter_map(|port| Disk::open(base + 0x100 + port * 0x80, port))
+        .collect();
+    let has_interrupts = !disks.is_empty() && device.enable_messages(interrupt);
+    if has_interrupts {
         write(base + GLOBAL_INTERRUPT_STATUS, u32::MAX);
-        write(disk.port + PORT_INTERRUPT_ENABLE, ANSWERS | ANY_ERROR);
+        for (disk, _) in &mut disks {
+            SIGNALS.lock()[disk.index].global = base;
+            write(disk.port + PORT_INTERRUPT_ENABLE, ANSWERS | ANY_ERROR);
+            disk.has_interrupts = true;
+        }
         write(
             base + GLOBAL_CONTROL,
             control | AHCI_ENABLE | INTERRUPT_ENABLE,
         );
-        disk.has_interrupts = true;
     }
-    crate::println!("SATA: {}.", super::interrupt_name(disk.has_interrupts));
-    Some(disk)
+    crate::println!("SATA: {}.", super::interrupt_name(has_interrupts));
+    let add = |(disk, model): (Disk, String)| {
+        block::add(Found {
+            bus: Bus::Sata,
+            sectors: disk.sectors,
+            model,
+            identity: Some(Box::new(disk.identity)),
+            driver: Box::new(disk),
+        })
+    };
+    let names: Vec<String> = disks.into_iter().map(add).collect();
+    Ok(names.join(" "))
 }
 
 /// Asks firmware that still drives the controller to let go of it.
@@ -225,14 +205,25 @@ fn take_from_firmware(base: usize) {
 }
 
 impl Disk {
-    fn open(port: usize, number: usize) -> Option<Self> {
+    /// Starts the disk at a port, and also returns its model.
+    fn open(port: usize, number: usize) -> Option<(Self, String)> {
         if read(port + SATA_STATUS) & 0xf != DEVICE_PRESENT
             || read(port + SIGNATURE) != SIGNATURE_DISK
         {
             return None;
         }
+        let index = {
+            let mut signals = SIGNALS.lock();
+            signals.push(Signals {
+                global: 0,
+                port,
+                status: 0,
+            });
+            signals.len() - 1
+        };
         let mut disk = Self {
             port,
+            index,
             memory: unsafe { Box::<PortMemory>::new_zeroed().assume_init() },
             sectors: 0,
             has_interrupts: false,
@@ -259,14 +250,7 @@ impl Disk {
             disk.stop();
             crate::println!("AHCI port {}: unsupported disk.", number);
         }
-        let model = identified?;
-        crate::println!(
-            "SATA disk on AHCI port {}: {}, {} MiB.",
-            number,
-            model,
-            disk.sectors / 2048
-        );
-        Some(disk)
+        identified.map(|model| (disk, model))
     }
 
     /// Reads the size and the model name.
@@ -291,14 +275,6 @@ impl Disk {
         self.sectors = sectors;
         self.identity.copy_from_slice(&self.memory.data[..SECTOR]);
         (sectors != 0).then(|| String::from(model.trim()))
-    }
-
-    fn check(&self, sector: u64, count: u32, buffer: usize) -> Result<(), BlockError> {
-        let end = sector.checked_add(count.into());
-        if buffer < count as usize * SECTOR || end.is_none_or(|end| end > self.sectors) {
-            return Err(BlockError::IoError);
-        }
-        Ok(())
     }
 
     /// Runs one command that moves `bytes` between the disk and `memory.data`.
@@ -341,15 +317,15 @@ impl Disk {
         {
             let mut signals = SIGNALS.lock();
             write(self.port + INTERRUPT_STATUS, u32::MAX);
-            signals.status = 0;
+            signals[self.index].status = 0;
         }
         // The controller reads the memory written above after this.
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         write(self.port + COMMAND_ISSUE, 1);
         let status = || {
             let mut signals = SIGNALS.lock();
-            signals.collect(self.port);
-            signals.status
+            signals[self.index].collect();
+            signals[self.index].status
         };
         let failed = || status() & ANY_ERROR != 0;
         let finished = sched::wait_for_disk(COMMAND_TIMEOUT_MS, self.has_interrupts, || {

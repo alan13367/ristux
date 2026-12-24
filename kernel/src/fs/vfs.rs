@@ -43,6 +43,10 @@ use crate::{
     sched::{self, Event},
     security,
     security::{Access, Credentials, FileMetadata},
+    storage::{
+        block::{self, BlockError},
+        partitions,
+    },
     sync::mutex::{Mutex, Rank},
     tty::{self, Discipline, ReadOutcome},
 };
@@ -562,7 +566,8 @@ impl Vfs {
         let end = device.start_sector + device.sector_count;
         let is_used = self.mounts.iter().flatten().any(|mount| {
             mount.device.is_some_and(|other| {
-                device.start_sector < other.start_sector + other.sector_count
+                device.disk == other.disk
+                    && device.start_sector < other.start_sector + other.sector_count
                     && other.start_sector < end
             })
         });
@@ -1388,11 +1393,10 @@ impl Vfs {
             }
             DeviceKind::Block(device) => {
                 let count = clip(device, offset, output.len());
-                crate::storage::block::read_bytes(
-                    device.start_sector * 512 + offset,
-                    &mut output[..count],
-                )
-                .map_err(|_| VfsError::Io)
+                device
+                    .disk()?
+                    .read_bytes(device.start_sector * 512 + offset, &mut output[..count])
+                    .map_err(|_| VfsError::Io)
             }
             DeviceKind::Keyboard => {
                 let mut count = 0;
@@ -1506,11 +1510,13 @@ impl Vfs {
                 if count == 0 && !input.is_empty() {
                     return Err(VfsError::NoSpace);
                 }
-                crate::storage::block::write_bytes(
-                    device.start_sector * 512 + offset,
-                    &input[..count],
-                )
-                .map_err(|_| VfsError::Io)
+                device
+                    .disk()?
+                    .write_bytes(device.start_sector * 512 + offset, &input[..count])
+                    .map_err(|error| match error {
+                        BlockError::IoError => VfsError::Io,
+                        BlockError::ReadOnly => VfsError::NotOwner,
+                    })
             }
             DeviceKind::Null | DeviceKind::Zero | DeviceKind::Random | DeviceKind::URandom => {
                 Ok(input.len())
@@ -1771,27 +1777,9 @@ impl Vfs {
         Ok(())
     }
 
-    /// Puts the disk and its partitions into `/dev`.
+    /// Puts the disks and their partitions into `/dev`.
     fn refresh_block_devices(&mut self) -> FsResult<()> {
-        let Some(disk) = crate::storage::block::name() else {
-            return Ok(());
-        };
-        let mut found = Vec::from([(
-            String::from(disk),
-            BlockDevice {
-                start_sector: 0,
-                sector_count: crate::storage::block::sector_count(),
-            },
-        )]);
-        for partition in crate::storage::partitions::read() {
-            found.push((
-                format!("{disk}{}", partition.number),
-                BlockDevice {
-                    start_sector: partition.start,
-                    sector_count: partition.sectors,
-                },
-            ));
-        }
+        let found = block::devices();
         let (devices, dir) = self.devices("/dev")?;
         for entry in devices.list(dir)? {
             if matches!(entry.kind, NodeKind::Device(DeviceKind::Block(_))) {
@@ -2040,15 +2028,19 @@ pub fn root_device() -> Option<String> {
     };
     match root.strip_prefix("PARTUUID=") {
         Some(guid) => {
-            let partition = crate::storage::partitions::find(guid)?;
-            Some(format!("{}{}", whole_disk()?, partition.number))
+            // A system in memory does not touch the disks of the computer.
+            if block::is_live() {
+                return whole_disk();
+            }
+            let (disk, partition) = partitions::find(guid)?;
+            Some(format!("/dev/{}", disk.partition_name(partition.number)))
         }
         None => Some(String::from(root)),
     }
 }
 
 fn whole_disk() -> Option<String> {
-    crate::storage::block::name().map(|name| format!("/dev/{name}"))
+    block::first().map(|disk| format!("/dev/{}", disk.name))
 }
 
 pub fn mount_root() {
@@ -2076,7 +2068,7 @@ pub fn mount_root() {
 fn ext2_mount(vfs: &Vfs, source: &str) -> FsResult<Mount> {
     let device = vfs.block_device(source)?;
     vfs.check_device_unused(device)?;
-    let fs = Ext2Fs::mount(device.start_sector, device.sector_count)?;
+    let fs = Ext2Fs::mount(device.disk()?, device.start_sector, device.sector_count)?;
     Ok(Mount {
         id: 0,
         volume: Volume::Ext2(Box::new(fs)),
@@ -2112,7 +2104,7 @@ pub fn sync() -> FsResult<()> {
 }
 
 fn flush_disk() -> FsResult<()> {
-    crate::storage::block::flush().map_err(|_| VfsError::Io)
+    block::flush_all().map_err(|_| VfsError::Io)
 }
 
 /// The last call before the computer stops.
@@ -2120,6 +2112,7 @@ pub fn shut_down() {
     if let Err(err) = with_vfs(|vfs| vfs.sync(true)) {
         crate::println!("Cannot save all files: {}.", err);
     }
+    block::stop_all();
 }
 
 pub fn refresh_block_devices() {
@@ -2464,10 +2457,10 @@ impl File {
         with_vfs(|vfs| Ok(vfs.volume(vfs.open_node(self)?)?.stats()))
     }
 
-    /// Size, if this is a disk or partition.
-    pub fn block_device_size(&self) -> Option<u64> {
+    /// Which disk or partition this is, if it is one.
+    pub fn block_device(&self) -> Option<BlockDevice> {
         with_vfs(|vfs| match vfs.file(self).ok()?.object {
-            Object::Node(_, NodeKind::Device(DeviceKind::Block(device))) => Some(device.len()),
+            Object::Node(_, NodeKind::Device(DeviceKind::Block(device))) => Some(device),
             _ => None,
         })
     }

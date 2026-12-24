@@ -20,6 +20,10 @@ const SOCK_DGRAM: i32 = 2;
 const SOCK_RAW: i32 = 3;
 const SOCK_SEQPACKET: i32 = 5;
 const SOCK_TYPE_MASK: i32 = 0xf;
+const IPPROTO_IP: i32 = 0;
+const IP_TTL: i32 = 2;
+const IP_RECVTTL: i32 = 12;
+
 const IPPROTO_ICMP: i32 = 1;
 const IPPROTO_TCP: i32 = 6;
 const IPPROTO_UDP: i32 = 17;
@@ -83,6 +87,8 @@ struct Received {
     len: usize,
     full_len: usize,
     from: Option<Address>,
+    /// How many more routers the message could have passed, if the program wants to know.
+    hops: Option<u8>,
     files: Vec<File>,
 }
 
@@ -311,6 +317,9 @@ pub(super) fn socket(domain: i32, kind: i32, protocol: i32) -> Result<u64, i64> 
             let kind = match (kind, protocol) {
                 (SOCK_STREAM, 0 | IPPROTO_TCP) => SocketType::Stream,
                 (SOCK_DGRAM, 0 | IPPROTO_UDP) => SocketType::Datagram,
+                (SOCK_DGRAM, IPPROTO_ICMP) => SocketType::Ping,
+                // These see the messages for others.
+                (SOCK_RAW, _) if process::current_euid() != 0 => return Err(EPERM),
                 (SOCK_RAW, IPPROTO_ICMP) => SocketType::RawIcmp,
                 _ => return Err(EPROTONOSUPPORT),
             };
@@ -804,6 +813,7 @@ fn receive(file: &File, parts: &[Part], flags: i32) -> Result<Received, i64> {
         len: 0,
         full_len: 0,
         from: None,
+        hops: None,
         files: Vec::new(),
     };
     let is_stream = on_socket!(file,
@@ -824,6 +834,7 @@ fn receive(file: &File, parts: &[Part], flags: i32) -> Result<Received, i64> {
         total.len += part.len;
         total.full_len += part.full_len;
         total.from = part.from;
+        total.hops = part.hops;
         total.files.extend(part.files);
         let waits_for_all = flags & MSG_WAITALL != 0 && is_stream && !peek;
         if !waits_for_all || is_over || total.len == len {
@@ -849,6 +860,7 @@ fn receive_once(
             len: received.len,
             full_len: received.full_len,
             from: received.peer.map(Address::Internet),
+            hops: received.hops,
             files: Vec::new(),
         }),
         socket => repeat(file, is_impatient, timeout, || socket.receive(output, peek))
@@ -856,6 +868,7 @@ fn receive_once(
                 len: received.len,
                 full_len: received.full_len,
                 from: Some(Address::Unix(received.from)),
+                hops: None,
                 files: received.files,
             }),
     )
@@ -917,9 +930,23 @@ pub(super) fn recvmsg(fd: usize, message: usize, flags: i32) -> Result<u64, i64>
     } else {
         header.control_len
     };
-    let (control_len, stored) = write_control(header.control, room, files, flags)?;
+    let (mut control_len, stored) = write_control(header.control, room, files, flags)?;
     if stored < count {
         result_flags |= MSG_CTRUNC;
+    }
+    // Only internet sockets have this, and only the others receive files.
+    if let Some(hops) = received.hops {
+        let mut message = [0; CONTROL_HEADER + 8];
+        message[..8].copy_from_slice(&(CONTROL_HEADER as u64 + 4).to_le_bytes());
+        message[8..12].copy_from_slice(&IPPROTO_IP.to_le_bytes());
+        message[12..16].copy_from_slice(&IP_TTL.to_le_bytes());
+        message[16] = hops;
+        if room >= CONTROL_HEADER + 4 {
+            control_len = room.min(message.len());
+            uaccess::write_bytes(header.control, &message[..control_len])?;
+        } else {
+            result_flags |= MSG_CTRUNC;
+        }
     }
     write_user_u64(message + Header::CONTROL_LEN, control_len as u64)?;
     uaccess::write_bytes(message + Header::FLAGS, &result_flags.to_le_bytes())?;
@@ -991,6 +1018,21 @@ pub(super) fn setsockopt(
                 socket.set_shared(is_on).map_err(errno)?;
             }
         }
+        (IPPROTO_IP, IP_TTL | IP_RECVTTL) => {
+            let Some(Special::Internet(socket)) = file.special() else {
+                return Err(EOPNOTSUPP);
+            };
+            if name == IP_RECVTTL {
+                socket.set_tells_hops(is_on).map_err(errno)?;
+            } else {
+                let hops = match i32::from_le_bytes(uaccess::read_array::<4>(value)?) {
+                    -1 => Ok(crate::net::USUAL_HOPS),
+                    0 => Err(EINVAL),
+                    hops => u8::try_from(hops).map_err(|_| EINVAL),
+                };
+                socket.set_hops(hops?).map_err(errno)?;
+            }
+        }
         // The size of buffers is fixed, and the others change nothing yet.
         (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF | SO_KEEPALIVE | SO_BROADCAST) => {}
         (IPPROTO_TCP, TCP_NODELAY) => {
@@ -1055,7 +1097,7 @@ pub(super) fn getsockopt(
         (SOL_SOCKET, SO_TYPE) => on_socket!(file,
             socket => match socket.kind() {
                 SocketType::Stream => SOCK_STREAM,
-                SocketType::Datagram => SOCK_DGRAM,
+                SocketType::Datagram | SocketType::Ping => SOCK_DGRAM,
                 SocketType::RawIcmp => SOCK_RAW,
             },
             socket => match socket.kind() {
@@ -1071,7 +1113,7 @@ pub(super) fn getsockopt(
             socket => match socket.kind() {
                 SocketType::Stream => IPPROTO_TCP,
                 SocketType::Datagram => IPPROTO_UDP,
-                SocketType::RawIcmp => IPPROTO_ICMP,
+                SocketType::Ping | SocketType::RawIcmp => IPPROTO_ICMP,
             },
             _socket => 0,
         ),
@@ -1082,6 +1124,17 @@ pub(super) fn getsockopt(
         .into(),
         (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => BUFFER_SIZE,
         (SOL_SOCKET, SO_KEEPALIVE | SO_BROADCAST) => 0,
+        (IPPROTO_IP, IP_TTL | IP_RECVTTL) => {
+            let Some(Special::Internet(socket)) = file.special() else {
+                return Err(EOPNOTSUPP);
+            };
+            let number = if name == IP_TTL {
+                socket.hops().map(i32::from)
+            } else {
+                socket.tells_hops().map(i32::from)
+            };
+            number.map_err(errno)?
+        }
         (IPPROTO_TCP, TCP_NODELAY) => {
             let Some(Special::Internet(socket)) = file.special() else {
                 return Err(EOPNOTSUPP);

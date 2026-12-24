@@ -1,6 +1,8 @@
 //! Several small commands in one program, which tells by its name what to be.
 
+mod disks;
 mod getopt;
+mod hardware;
 mod net;
 mod processes;
 mod system;
@@ -22,11 +24,14 @@ use ristux_programs::{
 pub type Outcome = Result<u8, (u8, String)>;
 
 const COMMANDS: &[(&str, fn() -> Outcome)] = &[
+    ("blkid", disks::blkid),
     ("flock", system::flock),
     ("getent", system::getent),
     ("getopt", getopt::run),
     ("killall", processes::killall),
+    ("lsblk", disks::lsblk),
     ("lscpu", system::lscpu),
+    ("lspci", hardware::lspci),
     ("mountpoint", system::mountpoint),
     ("nc", net::nc),
     ("pstree", processes::pstree),

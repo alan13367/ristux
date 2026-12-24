@@ -56,12 +56,13 @@ pub const ENTRIES: &[Entry] = &[
         format!("{}\n", crate::boot_config::command_line().unwrap_or(""))
     }),
     Entry::text("", "cpuinfo", cpuinfo),
+    Entry::text("", "devices.txt", crate::drivers::devices::list),
     Entry::text("", "filesystems", || {
         String::from("nodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\n\text2\n")
     }),
     Entry::text("", "loadavg", loadavg),
     Entry::text("", "meminfo", meminfo),
-    Entry::text("", "netinfo", crate::net::describe),
+    Entry::text("", "netinfo", crate::net::report::describe),
     Entry::text("", "partitions", partitions),
     Entry::text("", "stat", stat),
     Entry::text("", "swaps", || {
@@ -242,28 +243,13 @@ fn meminfo() -> String {
 
 fn partitions() -> String {
     let mut text = String::from("major minor  #blocks  name\n\n");
-    let Some(disk) = storage::block::name() else {
-        return text;
-    };
-    let mut line = |device: crate::fs::node::BlockDevice, name: &str| {
+    for (name, device) in storage::block::devices() {
         let (major, minor) = device.number();
         let _ = writeln!(
             text,
             "{major:4} {minor:8} {:10} {name}",
             device.sector_count / 2
         );
-    };
-    let whole = crate::fs::node::BlockDevice {
-        start_sector: 0,
-        sector_count: storage::block::sector_count(),
-    };
-    line(whole, disk);
-    for partition in storage::partitions::read() {
-        let device = crate::fs::node::BlockDevice {
-            start_sector: partition.start,
-            sector_count: partition.sectors,
-        };
-        line(device, &format!("{disk}{}", partition.number));
     }
     text
 }

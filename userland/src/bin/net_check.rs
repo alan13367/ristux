@@ -17,6 +17,7 @@ use ristux_userland::{
     sys::{self, EpollEvent, SockAddrIn},
 };
 
+const EPERM: isize = -1;
 const EINTR: isize = -4;
 const EAGAIN: isize = -11;
 const EACCES: isize = -13;
@@ -36,7 +37,13 @@ const EINPROGRESS: isize = -115;
 const INET: i32 = 2;
 const STREAM: i32 = 1;
 const DATAGRAM: i32 = 2;
+const RAW: i32 = 3;
 const NONBLOCK: i32 = 0o4000;
+
+const IP: i32 = 0;
+const TTL: i32 = 2;
+const RECEIVE_TTL: i32 = 12;
+const ICMP: i32 = 1;
 
 const PEEK: i32 = 2;
 const TRUNCATED: i32 = 0x20;
@@ -827,6 +834,98 @@ fn check_leaks(checks: &mut Checks) {
     checks.that("nothing after a reset", self::states(&ports).is_empty());
 }
 
+/// The TTL that comes with the next message, and the flags.
+fn received_ttl(fd: i32, room: usize) -> (Option<i32>, i32) {
+    let mut data = [0u8; 64];
+    let mut control = [0u64; 4];
+    let part = [data.as_mut_ptr() as usize, data.len()];
+    // The address and its length, the parts and their count, the control messages and their
+    // length, and the flags.
+    let control_ptr = control.as_mut_ptr() as usize;
+    let mut header = [0, 0, part.as_ptr() as usize, 1, control_ptr, room, 0];
+    // SAFETY: the pointers and lengths belong to live values.
+    let len = unsafe {
+        let header = header.as_mut_ptr() as usize;
+        sys::syscall3(sys::NR_RECVMSG, fd as usize, header, 0)
+    };
+    // The length, then the level and the kind in one word, and the value.
+    let is_ttl = len > 0 && header[5] >= 20 && control[..2] == [20, (TTL as u64) << 32];
+    (is_ttl.then_some(control[2] as i32), header[6] as i32)
+}
+
+fn check_icmp(checks: &mut Checks) {
+    let ping = sys::socket(INET, DATAGRAM, ICMP) as i32;
+    let here = at(HERE, 0);
+    let question = [8, 0, 0, 0, 0, 0, 0, 5, b'a', b'b', b'c'];
+    let mut buffer = [0; 64];
+    let mut from = at(EVERYWHERE, 0);
+    checks.is("ping", send_to(ping, &question, &here), 11);
+    let len = receive_from(ping, &mut buffer, &mut from);
+    let [id_high, id_low] = port_of(ping).to_be_bytes();
+    checks.that(
+        "its answer has the number of the socket",
+        len == 11
+            && buffer[..2] == [0, 0]
+            && buffer[4..11] == [id_high, id_low, 0, 5, b'a', b'b', b'c']
+            && from.addr == HERE,
+    );
+    let other = sys::socket(INET, DATAGRAM, ICMP) as i32;
+    let _ = send_to(ping, &question, &here);
+    checks.is("only for its socket", receive(other, DONTWAIT), EAGAIN);
+    checks.is("the other one gets it", receive(ping, DONTWAIT), 11);
+    checks.is("only questions", send_to(ping, &[0; 8], &here), EINVAL);
+    checks.is("a short one", send_to(ping, &question[..7], &here), EINVAL);
+
+    let ttl = |fd| {
+        let mut value = [0; 4];
+        let _ = sys::getsockopt(fd, IP, TTL, value.as_mut_ptr(), &mut 4);
+        i32::from_le_bytes(value)
+    };
+    checks.is("usual TTL", ttl(ping) as isize, 64);
+    checks.is("no TTL", set_option(ping, IP, TTL, 0), EINVAL);
+    checks.is("a large TTL", set_option(ping, IP, TTL, 256), EINVAL);
+    checks.is("another TTL", set_option(ping, IP, TTL, 9), 0);
+    checks.is("it stays", ttl(ping) as isize, 9);
+
+    let raw = sys::socket(INET, RAW, ICMP) as i32;
+    let _ = send_to(ping, &question, &here);
+    let len = sys::recvfrom(raw, &mut buffer, 0);
+    checks.that(
+        "a raw socket gets the question with its header",
+        len == 31 && buffer[0] == 0x45 && buffer[3] == 31 && buffer[8..10] == [9, 1],
+    );
+    let len = sys::recvfrom(raw, &mut buffer, 0);
+    checks.that(
+        "and the answer",
+        len == 31 && buffer[8] == 64 && buffer[20] == 0,
+    );
+    let _ = receive(ping, 0);
+    checks.is("the usual TTL again", set_option(ping, IP, TTL, -1), 0);
+    checks.is("as before", ttl(ping) as isize, 64);
+
+    let (udp, _) = bound(DATAGRAM, HERE, 0);
+    let to = at(HERE, port_of(udp));
+    let _ = set_option(udp, IP, TTL, 7);
+    for fd in [udp, ping] {
+        let to = if fd == udp { &to } else { &here };
+        let _ = send_to(fd, &question, to);
+        checks.that("without a TTL", received_ttl(fd, 32) == (None, 0));
+        checks.is("asks for it", set_option(fd, IP, RECEIVE_TTL, 1), 0);
+        let _ = send_to(fd, &question, to);
+        let expected = if fd == udp { 7 } else { 64 };
+        checks.that("with a TTL", received_ttl(fd, 32) == (Some(expected), 0));
+        let _ = send_to(fd, &question, to);
+        checks.that("no room for it", received_ttl(fd, 8) == (None, 8));
+    }
+    let user = spawn(|| {
+        let _ = sys::setuid(1000);
+        let is_denied = sys::socket(INET, RAW, ICMP) == EPERM;
+        i32::from(!is_denied || sys::socket(INET, DATAGRAM, ICMP) < 0)
+    });
+    checks.is("users only have ping", wait(user, 0).1 as isize, 0);
+    close([ping, other, raw, udp]);
+}
+
 fn check_names(checks: &mut Checks) {
     let result = net::self_check();
     checks.that(
@@ -1002,6 +1101,7 @@ fn main(args: &[&[u8]]) -> i32 {
         check_latency,
         check_readiness,
         check_datagrams,
+        check_icmp,
         check_names,
         check_leaks,
         check_load,

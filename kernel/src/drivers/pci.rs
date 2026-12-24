@@ -17,7 +17,9 @@ const COMMAND_NO_WIRE: u16 = 1 << 10;
 const STATUS: u8 = 0x06;
 const STATUS_CAPABILITIES: u16 = 1 << 4;
 const CAPABILITIES: u8 = 0x34;
+const REVISION: u8 = 0x08;
 const BAR0: u8 = 0x10;
+const SUBSYSTEM: u8 = 0x2c;
 const HEADER_TYPE: u8 = 0x0e;
 const MULTIFUNCTION: u16 = 1 << 7;
 const HEADER_BRIDGE: u16 = 1;
@@ -51,6 +53,18 @@ impl PciDevice {
             address |= u64::from(read_config32(self.bus, self.slot, self.func, offset + 4)) << 32;
         }
         (address != 0).then_some(address as usize)
+    }
+
+    pub fn revision(&self) -> u8 {
+        self.read(REVISION) as u8
+    }
+
+    /// The maker of the card or computer that the device is part of, and its number there.
+    pub fn subsystem(&self) -> [u16; 2] {
+        match self.read(HEADER_TYPE) & 0x7f {
+            0 => [self.read(SUBSYSTEM), self.read(SUBSYSTEM + 2)],
+            _ => [0, 0],
+        }
     }
 
     fn read(&self, offset: u8) -> u16 {
@@ -207,12 +221,6 @@ fn scan_bus(bus: u8, devices: &mut Vec<PciDevice>) {
             }
         }
     }
-}
-
-pub fn find_device(vendor_id: u16, device_id: u16) -> Option<PciDevice> {
-    scan_all()
-        .into_iter()
-        .find(|dev| dev.vendor_id == vendor_id && dev.device_id == device_id)
 }
 
 pub fn enable_bus_master(device: &PciDevice) {

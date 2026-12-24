@@ -58,14 +58,14 @@ and platform code:
 
 | Needed on an N150 mini PC | Ristux today |
 | --- | --- |
-| UEFI boot media and a GPT/ESP installer | Done in virtual machines; it can only take the whole first disk |
+| UEFI boot media and a GPT/ESP installer | Done in virtual machines; it can only take a whole disk |
 | Text console on the firmware framebuffer | Done |
 | All RAM usable | Done, up to 64 GiB |
 | Local APIC timer and TSC clock | Done |
 | Full PCIe scan with MSI/MSI-X interrupts | Done; a device that has neither is polled |
-| SATA storage through AHCI (other models use NVMe or eMMC) | Done |
+| SATA storage through AHCI, and NVMe (other models use eMMC) | Done; NVMe in virtual machines |
 | USB keyboard through xHCI | Done, also behind hubs |
-| Realtek RTL8111/8168 wired network (other models use Intel i226) | Done for the RTL8168H; tried on the target PC through a virtual machine, but not yet with interrupts |
+| Realtek RTL8111/8168 wired network (other models use Intel I226, whose driver was never tried) | Done for the RTL8168H; tried on the target PC through a virtual machine, but not yet with interrupts |
 | ACPI power-off | Done in virtual machines; the firmware's `_PTS` method is not run |
 
 Out of scope for now: Wi-Fi, Bluetooth, GPU acceleration, and suspend.
@@ -231,14 +231,18 @@ exists so far:
 
 1. Realtek RTL8111/8168 network. Done: DHCP, ping, and TCP work on the chip at
    100 Mbit/s. Gigabit is untested, because the cable used did not carry it.
-2. NVMe, for other PCs. GPT partitions are done.
+2. All disks at the same time, SATA, NVMe, and VirtIO, with GPT partitions. Done;
+   `scripts/quick_fixture.sh disks` tests them. `/proc/devices.txt` lists all devices and
+   their drivers.
 3. ACPI power-off. Done in virtual machines; untested on a physical PC.
-4. MSI/MSI-X interrupts. Done for disks, network cards, and USB; untested on a physical
+4. Several network cards at the same time, and those of Intel. Done in virtual machines;
+   `scripts/quick_fixture.sh cards` tests them. The ones with 2.5 Gbit/s (I225, I226) were
+   never tried.
+5. MSI/MSI-X interrupts. Done for disks, network cards, and USB; untested on a physical
    PC. Errors that the hardware reports (machine checks and NMIs) are shown, and an error
    in the memory of a program ends only that program.
-5. An installer for GPT, an EFI system partition, and SATA disks. Done in virtual
-   machines. Choosing between several disks, NVMe, and installing next to another
-   system are missing.
+6. An installer for GPT, an EFI system partition, and SATA disks. Done in virtual
+   machines. It offers all disks. Installing next to another system is missing.
 
 **Done when:** Ristux installs to an N150 mini PC's internal disk, boots without the
 USB stick, accepts input from a USB keyboard, gets an address by DHCP, and

@@ -58,22 +58,27 @@ fn run(options: &Options) -> Result<(), &'static str> {
     if !boot_parameters().any(|part| part == b"ristux.mode=install") {
         return Err("start the computer from the installer to install Ristux");
     }
-    let (path, disk) = inst::open_disk(inst::O_RDWR).ok_or("no SATA or VirtIO disk was found")?;
-    let name = path.strip_prefix(b"/dev/").unwrap_or(path);
+    let disks = inst::disks();
+    if disks.is_empty() {
+        return Err("no disk was found");
+    }
 
-    inst::print(b"\nRistux installer\n\nDisk of this computer:\n");
-    inst::print_disk(path, disk);
+    inst::print(b"\nRistux installer\n\nDisks of this computer:\n");
+    for disk in &disks {
+        inst::print_disk(disk);
+    }
     inst::print(
-        b"\nRistux will use the whole disk. Nothing is written before the last question.\n\n",
+        b"\nRistux will use a whole disk. Nothing is written before the last question.\n\n",
     );
     let config = collect_config(options);
-    confirm_erase(name, options)?;
+    let name = choose_disk(&disks, options)?;
+    let (path, disk) = inst::open_disk(name, inst::O_RDWR).ok_or("the disk cannot be opened")?;
 
     write_system(disk)?;
     if !inst::refresh_partitions(disk) {
         return Err("the new partitions were not found");
     }
-    let root = inst::partition_path(path, disk_install::ROOT_PARTITION);
+    let root = inst::partition_path(&path, disk_install::ROOT_PARTITION);
     if !inst::enter_filesystem(&root, TARGET) {
         return Err("the new root filesystem does not work");
     }
@@ -159,26 +164,25 @@ fn collect_config(options: &Options) -> Config {
     }
 }
 
-/// Asks for the name of the disk, which nobody types by accident.
-fn confirm_erase(name: &[u8], options: &Options) -> Result<(), &'static str> {
-    const CANCELLED: &str = "cancelled; nothing was changed";
-    if let Some(erase) = options.erase {
-        return if erase == name {
-            Ok(())
-        } else {
-            Err(CANCELLED)
-        };
-    }
-    inst::print(b"\nThis erases EVERYTHING on ");
-    inst::print(name);
-    inst::print(b", including other systems.\nType ");
-    inst::print(name);
-    inst::print(b" to erase it, or anything else to cancel: ");
-    if inst::read_line().is_some_and(|line| line == name) {
-        Ok(())
-    } else {
-        Err(CANCELLED)
-    }
+/// Asks for the name of a disk, which nobody types by accident, and returns it.
+fn choose_disk<'a>(disks: &'a [inst::Disk], options: &Options) -> Result<&'a [u8], &'static str> {
+    let answer = match options.erase {
+        Some(name) => Vec::from(name),
+        None => {
+            inst::print(b"\nThis erases EVERYTHING on a disk, including other systems.\nType ");
+            for (index, disk) in disks.iter().enumerate() {
+                inst::print(if index == 0 { b"" } else { b" or " });
+                inst::print(&disk.name);
+            }
+            inst::print(b" to erase it, or anything else to cancel: ");
+            inst::read_line().unwrap_or_default()
+        }
+    };
+    disks
+        .iter()
+        .map(|disk| &disk.name[..])
+        .find(|name| *name == answer)
+        .ok_or("cancelled; nothing was changed")
 }
 
 struct Files {

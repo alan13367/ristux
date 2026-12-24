@@ -48,10 +48,9 @@ CD drive instead.
 **The installer erases the whole disk.** It cannot keep other systems or use free
 space next to them.
 
-1. Read the name, size, and partitions of the disk that it shows. It uses the
-   first SATA or VirtIO disk, and offers no other.
+1. Read the names, sizes, and partitions of the disks that it shows.
 2. Enter a host name, a user name, and passwords.
-3. Type the name of the disk, for example `sda`, to erase it. Until then nothing is
+3. Type the name of the disk to use, for example `sda`, to erase it. Until then nothing is
    written, and any other answer cancels.
 4. Remove the installer medium, and press Enter to restart.
 

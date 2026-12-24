@@ -2,44 +2,63 @@
 //! networks exchange frames over a wire that loses, repeats, and delays them, with a
 //! clock of its own.
 
-use alloc::{collections::VecDeque, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 
 use super::{
-    EthernetFrame, Ipv4Addr, MacAddr, Network, SocketAddress, datagram,
-    device::Device,
-    dhcp,
+    Card, EthernetFrame, Ipv4Addr, MacAddr, Network, SocketAddress, datagram, dhcp,
     interface::{Content, Packet, Settings},
     socket::SocketError,
     tcp::segment,
 };
+use crate::sync::spinlock::SpinLock;
 
 const STEP: u64 = 10;
 /// Data for each direction of the big transfers.
 const AMOUNT: usize = 600_000;
 
 /// A card that is only memory.
-pub struct TestCard {
-    pub mac: MacAddr,
-    pub incoming: VecDeque<EthernetFrame>,
-    sent: VecDeque<EthernetFrame>,
+struct TestCard {
+    mac: MacAddr,
+    cable: Arc<SpinLock<Cable>>,
 }
 
-impl TestCard {
-    fn new(number: u8) -> Self {
-        Self {
-            mac: MacAddr([2, 0, 0, 0, 0, number]),
-            incoming: VecDeque::new(),
-            sent: VecDeque::new(),
-        }
+/// What is on its way to a card, and what it has sent.
+#[derive(Default)]
+struct Cable {
+    incoming: VecDeque<EthernetFrame>,
+    sent: VecDeque<EthernetFrame>,
+    is_broken: bool,
+}
+
+impl Card for TestCard {
+    fn mac(&self) -> MacAddr {
+        self.mac
+    }
+
+    fn has_link(&self) -> bool {
+        !self.cable.lock().is_broken
     }
 
     /// Like a real card, it has room for a limited number of frames.
-    pub fn transmit(&mut self, frame: &EthernetFrame) -> bool {
-        let has_room = self.sent.len() < 64;
+    fn transmit(&mut self, frame: &EthernetFrame) -> bool {
+        let sent = &mut self.cable.lock().sent;
+        let has_room = sent.len() < 64;
         if has_room {
-            self.sent.push_back(frame.clone());
+            sent.push_back(frame.clone());
         }
         has_room
+    }
+
+    fn receive(&mut self) -> Option<EthernetFrame> {
+        self.cable.lock().incoming.pop_front()
+    }
+
+    fn has_interrupts(&self) -> bool {
+        false
+    }
+
+    fn listen(&mut self, _is_wanted: bool) -> bool {
+        !self.cable.lock().incoming.is_empty()
     }
 }
 
@@ -47,21 +66,25 @@ fn address(number: u8) -> Ipv4Addr {
     Ipv4Addr([10, 0, 2, number])
 }
 
-fn network(number: u8) -> Network {
-    let mut network = Network::new(Device::Test(TestCard::new(number)));
-    network.interface.configure(Some(Settings {
+/// Adds a card with an address to a network, and returns its other end.
+fn plug_in(network: &mut Network, number: u8, settings: Settings) -> Arc<SpinLock<Cable>> {
+    let cable = Arc::new(SpinLock::new(Cable::default()));
+    network.links.add(Box::new(TestCard {
+        mac: MacAddr([2, 0, 0, 0, 0, number]),
+        cable: cable.clone(),
+    }));
+    let index = network.links.len() - 1;
+    let interface = &mut network.links.at(index).interface;
+    interface.configure(Some(settings));
+    cable
+}
+
+fn settings(number: u8) -> Settings {
+    Settings {
         ip: address(number),
         mask: Ipv4Addr([255, 255, 255, 0]),
         gateway: None,
         names: None,
-    }));
-    network
-}
-
-fn card(network: &mut Network) -> &mut TestCard {
-    match network.interface.device() {
-        Device::Test(card) => card,
-        _ => panic!("network test without its card"),
     }
 }
 
@@ -75,6 +98,7 @@ struct Trouble {
 
 struct Wire {
     ends: [Network; 2],
+    cables: [Arc<SpinLock<Cable>>; 2],
     trouble: Trouble,
     late: Vec<(usize, EthernetFrame)>,
     random: u32,
@@ -83,8 +107,15 @@ struct Wire {
 
 impl Wire {
     fn new(trouble: Trouble) -> Self {
+        let mut ends = [Network::new(), Network::new()];
+        let [first, second] = &mut ends;
+        let cables = [
+            plug_in(first, 1, settings(1)),
+            plug_in(second, 2, settings(2)),
+        ];
         Self {
-            ends: [network(1), network(2)],
+            ends,
+            cables,
             trouble,
             late: Vec::new(),
             random: 0x2545_f491,
@@ -103,11 +134,12 @@ impl Wire {
     fn step(&mut self) {
         self.now += STEP;
         for (to, frame) in core::mem::take(&mut self.late) {
-            card(&mut self.ends[to]).incoming.push_back(frame);
+            self.cables[to].lock().incoming.push_back(frame);
         }
         for from in [0, 1] {
             let to = 1 - from;
-            for frame in core::mem::take(&mut card(&mut self.ends[from]).sent) {
+            let sent = core::mem::take(&mut self.cables[from].lock().sent);
+            for frame in sent {
                 if self.happens(self.trouble.lost) {
                     continue;
                 }
@@ -117,12 +149,12 @@ impl Wire {
                 if self.happens(self.trouble.delayed) {
                     self.late.push((to, frame));
                 } else {
-                    card(&mut self.ends[to]).incoming.push_back(frame);
+                    self.cables[to].lock().incoming.push_back(frame);
                 }
             }
         }
         for end in &mut self.ends {
-            end.interface.check_time(self.now);
+            end.links.at(0).interface.check_time(self.now);
             end.tcp.check_time(self.now);
             end.run(self.now);
         }
@@ -270,7 +302,7 @@ fn silence() -> bool {
 fn packets() -> bool {
     let mut wire = Wire::new(Trouble::default());
     let ends = &mut wire.ends;
-    let Ok(ping) = ends[0].datagrams.open(datagram::Kind::Icmp) else {
+    let Ok(ping) = ends[0].datagrams.open(datagram::Kind::RawIcmp) else {
         return false;
     };
     let mut request = Vec::from([8, 0, 0, 0, 0, 7, 0, 1]);
@@ -279,21 +311,22 @@ fn packets() -> bool {
     let packet = |from, content| Packet {
         from,
         to: address(2),
+        hops: 9,
         content,
     };
     ends[0]
-        .interface
+        .links
         .send(packet(address(1), Content::Icmp(request)), 1000);
     let has_answer = wire.wait(1, |wire| {
         let answer =
-            |message: &datagram::Message| message.from.ip == address(2) && message.payload[0] == 0;
+            |message: &datagram::Message| message.from.ip == address(2) && message.payload[20] == 0;
         wire.ends[0].datagrams.read(ping, false, answer) == Ok(true)
     });
     // One knows the address from the answer, and the other one from the request.
     let have_learned = wire
         .ends
-        .iter()
-        .all(|end| end.interface.neighbor_count() == 1);
+        .iter_mut()
+        .all(|end| end.links.at(0).interface.neighbor_count() == 1);
 
     let local = SocketAddress {
         ip: Ipv4Addr::NONE,
@@ -310,7 +343,7 @@ fn packets() -> bool {
             to: 53,
             payload: Vec::from(*b"name?"),
         };
-        wire.ends[0].interface.send(packet(from, content), 1000);
+        wire.ends[0].links.send(packet(from, content), 1000);
         wire.wait(1, |wire| {
             let text = wire.ends[1]
                 .datagrams
@@ -322,6 +355,67 @@ fn packets() -> bool {
     has_answer && have_learned && has_port && is_careful
 }
 
+/// Which of several cards a packet takes.
+fn routes() -> bool {
+    let mut network = Network::new();
+    let router = |number| Some(Ipv4Addr([10, 0, 2, number]));
+    let with_router = |number| Settings {
+        gateway: router(200 + number),
+        ..settings(number)
+    };
+    // The first and the second card are on the same network, and the third is elsewhere.
+    let first = plug_in(&mut network, 1, with_router(1));
+    let second = plug_in(&mut network, 2, with_router(2));
+    let far = Settings {
+        ip: Ipv4Addr([192, 168, 7, 3]),
+        ..settings(3)
+    };
+    let third = plug_in(&mut network, 3, far);
+    let names: Vec<_> = network.links.iter().map(|link| link.name()).collect();
+    let near = address(50);
+    let away = Ipv4Addr([8, 8, 8, 8]);
+    let source = |network: &Network, to| network.links.source_for(to);
+    let is_right = names == ["eth0", "eth1", "eth2"]
+        && source(&network, near) == Some(address(1))
+        && source(&network, away) == Some(address(1))
+        && source(&network, Ipv4Addr([192, 168, 7, 9])) == Some(far.ip)
+        && source(&network, far.ip) == Some(far.ip)
+        && [address(1), address(2), far.ip]
+            .iter()
+            .all(|ip| network.links.is_own(*ip));
+
+    // An answer leaves through the card that has its address.
+    let mut leaves_through = |from, to| {
+        let content = Content::Icmp(Vec::from([0; 8]));
+        let packet = Packet {
+            from,
+            to,
+            hops: 9,
+            content,
+        };
+        network.links.send(packet, 1000);
+        [&first, &second, &third].map(|cable| {
+            let sent = core::mem::take(&mut cable.lock().sent);
+            !sent.is_empty()
+        })
+    };
+    let is_direct = leaves_through(address(2), near) == [false, true, false]
+        && leaves_through(address(2), away) == [false, true, false]
+        && leaves_through(far.ip, address(51)) == [true, false, false]
+        // A packet to this computer does not leave it.
+        && leaves_through(address(2), far.ip) == [false; 3];
+
+    // Without its cable, a card is not used.
+    first.lock().is_broken = true;
+    network.links.at(0).interface.check_link();
+    let has_moved =
+        source(&network, near) == Some(address(2)) && source(&network, away) == Some(address(2));
+    second.lock().is_broken = true;
+    network.links.at(1).interface.check_link();
+    let is_last_choice = source(&network, away) == Some(address(1));
+    is_right && is_direct && has_moved && is_last_choice
+}
+
 pub fn run() {
     let perfect = Trouble::default();
     let bad = Trouble {
@@ -329,10 +423,11 @@ pub fn run() {
         repeated: 40,
         delayed: 10,
     };
-    let checks: [(&str, fn() -> bool); 5] = [
+    let checks: [(&str, fn() -> bool); 6] = [
         ("segments", segment::self_test),
         ("DHCP", dhcp::self_test),
         ("packets", packets),
+        ("several cards", routes),
         ("refused connections", refusals),
         ("a silent end", silence),
     ];

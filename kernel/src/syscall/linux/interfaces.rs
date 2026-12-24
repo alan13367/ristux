@@ -35,7 +35,7 @@ const REQUEST: usize = 40;
 const ANSWER: usize = REQUEST - NAME;
 
 struct Interface {
-    name: &'static str,
+    name: String,
     index: u32,
     flags: u16,
     hardware: u16,
@@ -49,7 +49,7 @@ impl Interface {
     /// All of them, in the order of their numbers.
     fn all() -> impl Iterator<Item = Self> {
         let local = Self {
-            name: "lo",
+            name: String::from("lo"),
             index: 1,
             flags: IFF_UP | IFF_LOOPBACK | IFF_RUNNING,
             hardware: ARPHRD_LOOPBACK,
@@ -61,9 +61,9 @@ impl Interface {
                 Ipv4Addr([0; 4]),
             ]),
         };
-        let card = report::card().map(|card| Self {
-            name: "eth0",
-            index: 2,
+        let cards = report::cards().into_iter().map(|card| Self {
+            name: card.name,
+            index: 2 + card.number,
             flags: IFF_UP
                 | IFF_BROADCAST
                 | IFF_MULTICAST
@@ -79,7 +79,7 @@ impl Interface {
                 [settings.ip, settings.mask, everybody]
             }),
         });
-        core::iter::once(local).chain(card)
+        core::iter::once(local).chain(cards)
     }
 
     fn named(&self) -> [u8; NAME] {

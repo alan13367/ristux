@@ -1,8 +1,11 @@
 pub mod ahci;
+pub mod devices;
 pub mod font;
 pub mod framebuffer;
 pub mod input;
+pub mod intel_net;
 pub mod keyboard;
+pub mod nvme;
 pub mod pci;
 pub mod rtl8168;
 pub mod serial;
@@ -47,6 +50,10 @@ const REGISTERED_DRIVERS: &[DriverInfo] = &[
     },
     DriverInfo {
         name: "ahci",
+        kind: "block",
+    },
+    DriverInfo {
+        name: "nvme",
         kind: "block",
     },
     DriverInfo {

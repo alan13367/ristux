@@ -368,11 +368,11 @@ set +e
   sleep 1
   printf 'sendkey ret\n'
   sleep 3
-  send_text "ping 10.0.2.2"
+  send_text "ping -c 1 10.0.2.2"
   sleep 1
   printf 'sendkey ret\n'
   sleep 3
-  send_text "ping 127.0.0.1"
+  send_text "ping -c 1 127.0.0.1"
   sleep 1
   printf 'sendkey ret\n'
   sleep 3

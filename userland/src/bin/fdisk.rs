@@ -1,4 +1,4 @@
-//! Lists the computer's disk and its partitions.
+//! Lists the disks of the computer and their partitions.
 
 #![no_std]
 #![no_main]
@@ -6,15 +6,17 @@
 extern crate alloc;
 extern crate ristux_userland;
 
-use ristux_userland::{installer_support as inst, sys};
+use ristux_userland::installer_support as inst;
 
 fn main(_args: &[&[u8]]) -> i32 {
-    let Some((path, fd)) = inst::open_disk(inst::O_RDONLY) else {
+    let disks = inst::disks();
+    if disks.is_empty() {
         inst::eprint(b"fdisk: no disk was found\n");
         return 1;
-    };
-    inst::print_disk(path, fd);
-    let _ = sys::close(fd);
+    }
+    for disk in &disks {
+        inst::print_disk(disk);
+    }
     0
 }
 

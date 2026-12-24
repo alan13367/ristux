@@ -1,14 +1,14 @@
-//! The system disk: one interface for whichever block device was found.
+//! The disks of the computer, whatever drives them.
 
-use alloc::vec;
-use core::ptr;
+use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
+use core::{
+    ptr,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
-use super::cache::Cache;
+use super::{cache::Cache, partitions};
 use crate::{
-    drivers::{
-        ahci,
-        virtio_blk::{self, BlockError},
-    },
+    fs::node::BlockDevice,
     memory::paging::phys_to_virt,
     multiboot::BootInfo,
     sync::{
@@ -17,233 +17,349 @@ use crate::{
     },
 };
 
-const SECTOR: usize = 512;
+pub const SECTOR: usize = 512;
 /// Bytes written to the disk at a time by `write_bytes`.
 const MAX_TRANSFER: usize = 64 * 1024;
 
-static DISK: SpinLock<Disk> = SpinLock::new(Disk::None);
-/// Held for a whole transfer, so that it always matches the disk.
-static CACHE: Mutex<Option<Cache>> = Mutex::new(Rank::DiskCache, None);
+static DISKS: SpinLock<Vec<Arc<Disk>>> = SpinLock::new(Vec::new());
 
-#[derive(Clone, Copy)]
-enum Disk {
-    None,
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum BlockError {
+    IoError,
+    /// The user has to allow writing first.
+    ReadOnly,
+}
+
+/// What a driver does for one disk. The caller has checked that the sectors exist, and that
+/// the buffer has a whole number of them.
+pub trait Driver: Send {
+    fn read(&mut self, sector: u64, output: &mut [u8]) -> Result<(), BlockError>;
+
+    /// `input` is kernel memory.
+    fn write(&mut self, sector: u64, input: &[u8]) -> Result<(), BlockError>;
+
+    /// Returns once all earlier writes would survive a power cut.
+    fn flush(&mut self) -> Result<(), BlockError>;
+
+    /// Prepares the disk for losing its power. Nothing uses it after this.
+    fn stop(&mut self) {}
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Bus {
+    Memory,
     VirtIo,
     Sata,
-    /// A disk image that the boot loader placed in memory. Changes are lost at
-    /// power-off.
-    Memory(MemoryDisk),
+    Nvme { controller: u32, namespace: u32 },
 }
 
-#[derive(Clone, Copy)]
-struct MemoryDisk {
-    base: usize,
-    sectors: u64,
-}
-
-impl MemoryDisk {
-    fn address(&self, sector: u64, count: u32, buffer: usize) -> Result<usize, BlockError> {
-        let end = sector
-            .checked_add(count.into())
-            .ok_or(BlockError::IoError)?;
-        if end > self.sectors || buffer < count as usize * SECTOR {
-            return Err(BlockError::IoError);
+impl Bus {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::VirtIo => "virtio",
+            Self::Sata => "sata",
+            Self::Nvme { .. } => "nvme",
         }
-        Ok(self.base + sector as usize * SECTOR)
     }
 }
 
-/// Picks the system disk. A boot module named `rootdisk` comes first: a system
-/// started from it must not touch the disks of the computer.
+/// A disk that a driver has found.
+pub struct Found {
+    pub bus: Bus,
+    pub sectors: u64,
+    /// The name of the product, if it says so.
+    pub model: String,
+    /// The answer to the ATA command IDENTIFY DEVICE.
+    pub identity: Option<Box<[u8; SECTOR]>>,
+    pub driver: Box<dyn Driver>,
+}
+
+pub struct Disk {
+    /// The position in the list, which never changes.
+    pub index: usize,
+    /// Without `/dev/`, for example `sda`.
+    pub name: String,
+    /// The major number, and the minor one of the whole disk.
+    number: (u32, u32),
+    pub bus: Bus,
+    pub sectors: u64,
+    pub model: String,
+    pub identity: Option<Box<[u8; SECTOR]>>,
+    is_read_only: AtomicBool,
+    /// Held for a whole transfer, so that the cache always matches the disk.
+    work: Mutex<Work>,
+}
+
+struct Work {
+    driver: Box<dyn Driver>,
+    /// None for a disk in memory.
+    cache: Option<Cache>,
+}
+
+/// Gives a disk its name. The name is also what is returned.
+pub fn add(found: Found) -> String {
+    let mut disks = DISKS.lock();
+    let count = disks
+        .iter()
+        .filter(|disk| disk.bus.text() == found.bus.text())
+        .count();
+    let letter = || char::from(b'a' + (count % 26) as u8);
+    let minor = count as u32;
+    let (name, number) = match found.bus {
+        Bus::Memory => (format!("ram{count}"), (1, minor)),
+        Bus::VirtIo => (format!("vd{}", letter()), (254, minor * 16)),
+        Bus::Sata => (format!("sd{}", letter()), (8, minor * 16)),
+        Bus::Nvme {
+            controller,
+            namespace,
+        } => (format!("nvme{controller}n{namespace}"), (259, minor * 16)),
+    };
+    crate::println!(
+        "Disk /dev/{}: {}, {} MiB.",
+        name,
+        if found.model.is_empty() {
+            found.bus.text()
+        } else {
+            &found.model
+        },
+        found.sectors / 2048
+    );
+    let index = disks.len();
+    let cache = (found.bus != Bus::Memory).then(Cache::new);
+    disks.push(Arc::new(Disk {
+        index,
+        name: name.clone(),
+        number,
+        bus: found.bus,
+        sectors: found.sectors,
+        model: found.model,
+        identity: found.identity,
+        is_read_only: AtomicBool::new(false),
+        work: Mutex::new(
+            Rank::DiskCache,
+            Work {
+                driver: found.driver,
+                cache,
+            },
+        ),
+    }));
+    name
+}
+
+pub fn all() -> Vec<Arc<Disk>> {
+    DISKS.lock().clone()
+}
+
+pub fn get(index: usize) -> Option<Arc<Disk>> {
+    DISKS.lock().get(index).cloned()
+}
+
+/// The disk that the system is on if nobody says which one: that in memory, or the first one.
+pub fn first() -> Option<Arc<Disk>> {
+    let disks = all();
+    let memory = disks.iter().find(|disk| disk.bus == Bus::Memory);
+    memory.or(disks.first()).cloned()
+}
+
+/// Whether the system runs from an image in memory.
+pub fn is_live() -> bool {
+    first().is_some_and(|disk| disk.bus == Bus::Memory)
+}
+
+/// Uses the image in the boot module `rootdisk`, if there is one. A system started from it
+/// must not touch the disks of the computer, so that nobody can write to them by accident.
 pub fn init(boot_info: &BootInfo) {
     let module = boot_info
         .modules()
         .find(|module| module.command_line.split_whitespace().next() == Some("rootdisk"));
-    let disk = if let Some(module) = module {
-        // The frame allocator keeps module memory reserved.
-        Disk::Memory(MemoryDisk {
-            base: phys_to_virt(module.start as usize),
+    if let Some(module) = module {
+        for disk in all() {
+            disk.set_read_only(true);
+        }
+        add(Found {
+            bus: Bus::Memory,
             sectors: (module.size() / SECTOR) as u64,
-        })
-    } else if virtio_blk::is_present() {
-        Disk::VirtIo
-    } else if ahci::is_present() {
-        Disk::Sata
-    } else {
-        Disk::None
-    };
-    if matches!(disk, Disk::VirtIo | Disk::Sata) {
-        *CACHE.lock() = Some(Cache::new());
+            model: String::new(),
+            identity: None,
+            // The frame allocator keeps module memory reserved.
+            driver: Box::new(MemoryDisk {
+                base: phys_to_virt(module.start as usize),
+            }),
+        });
     }
-    *DISK.lock() = disk;
-    match name() {
-        Some(name) => crate::println!("System disk: /dev/{}, {} MiB.", name, sector_count() / 2048),
-        None => crate::println!("No system disk found."),
+    if first().is_none() {
+        crate::println!("No disk was found.");
     }
 }
 
-fn disk() -> Disk {
-    *DISK.lock()
+/// Changes to it are lost at power-off.
+struct MemoryDisk {
+    base: usize,
 }
 
-/// Device name without `/dev/`, for example `vda`.
-pub fn name() -> Option<&'static str> {
-    match disk() {
-        Disk::None => None,
-        Disk::VirtIo => Some("vda"),
-        Disk::Sata => Some("sda"),
-        Disk::Memory(_) => Some("ram0"),
+impl Driver for MemoryDisk {
+    fn read(&mut self, sector: u64, output: &mut [u8]) -> Result<(), BlockError> {
+        let source = (self.base + sector as usize * SECTOR) as *const u8;
+        // SAFETY: the sectors are inside of the image, which stays mapped.
+        unsafe { ptr::copy_nonoverlapping(source, output.as_mut_ptr(), output.len()) };
+        Ok(())
+    }
+
+    fn write(&mut self, sector: u64, input: &[u8]) -> Result<(), BlockError> {
+        let target = (self.base + sector as usize * SECTOR) as *mut u8;
+        // SAFETY: as above, and only the holder of `self` changes it.
+        unsafe { ptr::copy_nonoverlapping(input.as_ptr(), target, input.len()) };
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), BlockError> {
+        Ok(())
     }
 }
 
-/// What the disk says about itself, in the format of the ATA command IDENTIFY
-/// DEVICE.
-pub fn identity() -> Option<[u8; SECTOR]> {
-    match disk() {
-        Disk::Sata => ahci::identity(),
-        Disk::None | Disk::VirtIo | Disk::Memory(_) => None,
+impl Disk {
+    /// The device number of a partition, or with 0 that of the whole disk.
+    pub fn number(&self, partition: u32) -> (u32, u32) {
+        (self.number.0, self.number.1 + partition)
     }
-}
 
-pub fn sector_count() -> u64 {
-    match disk() {
-        Disk::None => 0,
-        Disk::VirtIo => virtio_blk::sector_count(),
-        Disk::Sata => ahci::sector_count(),
-        Disk::Memory(disk) => disk.sectors,
-    }
-}
-
-pub fn read_sectors(sector: u64, count: u32, buf: &mut [u8]) -> Result<(), BlockError> {
-    match disk() {
-        Disk::None => Err(BlockError::NotReady),
-        Disk::VirtIo => read_cached(
-            sector,
-            count,
-            buf,
-            virtio_blk::sector_count(),
-            virtio_blk::read_sectors,
-        ),
-        Disk::Sata => read_cached(sector, count, buf, ahci::sector_count(), ahci::read_sectors),
-        Disk::Memory(disk) => {
-            let _guard = CACHE.lock();
-            let source = disk.address(sector, count, buf.len())?;
-            let bytes = count as usize * SECTOR;
-            unsafe { ptr::copy_nonoverlapping(source as *const u8, buf.as_mut_ptr(), bytes) };
-            Ok(())
+    /// The name of a partition. A name that ends with a digit gets a `p` between the two.
+    pub fn partition_name(&self, partition: u32) -> String {
+        match self.name.ends_with(|end: char| end.is_ascii_digit()) {
+            true => format!("{}p{partition}", self.name),
+            false => format!("{}{partition}", self.name),
         }
     }
-}
 
-pub fn write_sectors(sector: u64, count: u32, buf: &[u8]) -> Result<(), BlockError> {
-    match disk() {
-        Disk::None => Err(BlockError::NotReady),
-        Disk::VirtIo => write_cached(sector, count, buf, virtio_blk::write_sectors),
-        Disk::Sata => write_cached(sector, count, buf, ahci::write_sectors),
-        Disk::Memory(disk) => {
-            let _guard = CACHE.lock();
-            let target = disk.address(sector, count, buf.len())?;
-            let bytes = count as usize * SECTOR;
-            unsafe { ptr::copy_nonoverlapping(buf.as_ptr(), target as *mut u8, bytes) };
-            Ok(())
+    pub fn is_read_only(&self) -> bool {
+        self.is_read_only.load(Ordering::Relaxed)
+    }
+
+    pub fn set_read_only(&self, is_read_only: bool) {
+        self.is_read_only.store(is_read_only, Ordering::Relaxed);
+    }
+
+    fn check(&self, sector: u64, bytes: usize) -> Result<(), BlockError> {
+        let end = sector.checked_add((bytes / SECTOR) as u64);
+        match bytes % SECTOR == 0 && end.is_some_and(|end| end <= self.sectors) {
+            true => Ok(()),
+            false => Err(BlockError::IoError),
         }
     }
-}
 
-/// Returns once all earlier writes would survive a power cut.
-pub fn flush() -> Result<(), BlockError> {
-    match disk() {
-        Disk::Sata => ahci::flush(),
-        // The VirtIO driver does not accept the feature for a write cache, so
-        // the host has to save each write before it reports it as done.
-        Disk::None | Disk::VirtIo | Disk::Memory(_) => Ok(()),
-    }
-}
-
-fn read_cached(
-    sector: u64,
-    count: u32,
-    buf: &mut [u8],
-    disk_sectors: u64,
-    read: fn(u64, u32, &mut [u8]) -> Result<(), BlockError>,
-) -> Result<(), BlockError> {
-    let bytes = count as usize * SECTOR;
-    let output = buf.get_mut(..bytes).ok_or(BlockError::IoError)?;
-    match CACHE.lock().as_mut() {
-        Some(cache) => cache.read(sector, output, disk_sectors, read),
-        None => read(sector, count, output),
-    }
-}
-
-fn write_cached(
-    sector: u64,
-    count: u32,
-    buf: &[u8],
-    write: fn(u64, u32, &[u8]) -> Result<(), BlockError>,
-) -> Result<(), BlockError> {
-    let bytes = count as usize * SECTOR;
-    let input = buf.get(..bytes).ok_or(BlockError::IoError)?;
-    let mut cache = CACHE.lock();
-    let result = write(sector, count, input);
-    if let Some(cache) = cache.as_mut() {
-        match result {
-            Ok(()) => cache.wrote(sector, input),
-            Err(_) => cache.discard(sector, count),
+    /// Reads as many sectors as fit into `output`.
+    pub fn read_sectors(&self, sector: u64, output: &mut [u8]) -> Result<(), BlockError> {
+        self.check(sector, output.len())?;
+        let mut work = self.work.lock();
+        let Work { driver, cache } = &mut *work;
+        match cache {
+            Some(cache) => cache.read(sector, output, self.sectors, |sector, output| {
+                driver.read(sector, output)
+            }),
+            None => driver.read(sector, output),
         }
     }
-    result
-}
 
-/// Reads up to the end of the disk, and returns the number of bytes.
-pub fn read_bytes(offset: u64, output: &mut [u8]) -> Result<usize, BlockError> {
-    let count = bytes_until_end(offset, output.len());
-    let mut done = 0;
-    while done < count {
-        let (sector, skip) = split(offset + done as u64);
-        let rest = &mut output[done..count];
-        if skip == 0 && rest.len() >= SECTOR {
-            let sectors = rest.len() / SECTOR;
-            read_sectors(sector, sectors as u32, rest)?;
-            done += sectors * SECTOR;
-        } else {
-            let mut bounce = [0; SECTOR];
-            read_sectors(sector, 1, &mut bounce)?;
-            let part = rest.len().min(SECTOR - skip);
-            rest[..part].copy_from_slice(&bounce[skip..skip + part]);
+    /// `input` must be kernel memory.
+    pub fn write_sectors(&self, sector: u64, input: &[u8]) -> Result<(), BlockError> {
+        self.check(sector, input.len())?;
+        if self.is_read_only() {
+            return Err(BlockError::ReadOnly);
+        }
+        let mut work = self.work.lock();
+        let result = work.driver.write(sector, input);
+        if let Some(cache) = &mut work.cache {
+            match result {
+                Ok(()) => cache.wrote(sector, input),
+                Err(_) => cache.discard(sector, input.len() / SECTOR),
+            }
+        }
+        result
+    }
+
+    pub fn flush(&self) -> Result<(), BlockError> {
+        self.work.lock().driver.flush()
+    }
+
+    /// Reads up to the end of the disk, and returns the number of bytes.
+    pub fn read_bytes(&self, offset: u64, output: &mut [u8]) -> Result<usize, BlockError> {
+        let count = self.bytes_until_end(offset, output.len());
+        let mut done = 0;
+        while done < count {
+            let (sector, skip) = split(offset + done as u64);
+            let rest = &mut output[done..count];
+            if skip == 0 && rest.len() >= SECTOR {
+                let bytes = rest.len() / SECTOR * SECTOR;
+                self.read_sectors(sector, &mut rest[..bytes])?;
+                done += bytes;
+            } else {
+                let mut bounce = [0; SECTOR];
+                self.read_sectors(sector, &mut bounce)?;
+                let part = rest.len().min(SECTOR - skip);
+                rest[..part].copy_from_slice(&bounce[skip..skip + part]);
+                done += part;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Writes up to the end of the disk, and returns the number of bytes.
+    pub fn write_bytes(&self, offset: u64, input: &[u8]) -> Result<usize, BlockError> {
+        let count = self.bytes_until_end(offset, input.len());
+        // `input` may be user memory, which a disk controller cannot find.
+        let mut bounce = vec![0; count.next_multiple_of(SECTOR).min(MAX_TRANSFER)];
+        let mut done = 0;
+        while done < count {
+            let (sector, skip) = split(offset + done as u64);
+            let rest = &input[done..count];
+            let part = if skip == 0 && rest.len() >= SECTOR {
+                (rest.len() / SECTOR * SECTOR).min(bounce.len())
+            } else {
+                self.read_sectors(sector, &mut bounce[..SECTOR])?;
+                rest.len().min(SECTOR - skip)
+            };
+            bounce[skip..skip + part].copy_from_slice(&rest[..part]);
+            let bytes = (skip + part).next_multiple_of(SECTOR);
+            self.write_sectors(sector, &bounce[..bytes])?;
             done += part;
         }
+        Ok(count)
     }
-    Ok(count)
-}
 
-/// Writes up to the end of the disk, and returns the number of bytes.
-pub fn write_bytes(offset: u64, input: &[u8]) -> Result<usize, BlockError> {
-    let count = bytes_until_end(offset, input.len());
-    // `input` may be user memory, which a disk controller cannot find.
-    let mut bounce = vec![0; count.next_multiple_of(SECTOR).min(MAX_TRANSFER)];
-    let mut done = 0;
-    while done < count {
-        let (sector, skip) = split(offset + done as u64);
-        let rest = &input[done..count];
-        let part = if skip == 0 && rest.len() >= SECTOR {
-            (rest.len() / SECTOR * SECTOR).min(bounce.len())
-        } else {
-            read_sectors(sector, 1, &mut bounce)?;
-            rest.len().min(SECTOR - skip)
-        };
-        bounce[skip..skip + part].copy_from_slice(&rest[..part]);
-        write_sectors(sector, (skip + part).div_ceil(SECTOR) as u32, &bounce)?;
-        done += part;
+    fn bytes_until_end(&self, offset: u64, wanted: usize) -> usize {
+        let left = (self.sectors * SECTOR as u64).saturating_sub(offset);
+        usize::try_from(left).map_or(wanted, |left| left.min(wanted))
     }
-    Ok(count)
-}
-
-fn bytes_until_end(offset: u64, wanted: usize) -> usize {
-    let left = (sector_count() * SECTOR as u64).saturating_sub(offset);
-    usize::try_from(left).map_or(wanted, |left| left.min(wanted))
 }
 
 /// Splits a byte offset into a sector and the position in it.
 fn split(offset: u64) -> (u64, usize) {
     (offset / SECTOR as u64, (offset % SECTOR as u64) as usize)
+}
+
+/// The names of all disks and of their partitions.
+pub fn devices() -> Vec<(String, BlockDevice)> {
+    let mut found = Vec::new();
+    for disk in all() {
+        found.push((disk.name.clone(), BlockDevice::whole(&disk)));
+        for partition in partitions::read(&disk) {
+            let name = disk.partition_name(partition.number);
+            found.push((name, BlockDevice::partition(&disk, &partition)));
+        }
+    }
+    found
+}
+
+/// The computer is about to stop.
+pub fn stop_all() {
+    for disk in all() {
+        disk.work.lock().driver.stop();
+    }
+}
+
+/// Makes all disks save what they still keep in their own memory.
+pub fn flush_all() -> Result<(), BlockError> {
+    let results: Vec<_> = all().iter().map(|disk| disk.flush()).collect();
+    results.into_iter().collect()
 }

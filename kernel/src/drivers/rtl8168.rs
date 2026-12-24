@@ -3,7 +3,7 @@
 //! Realtek does not publish a manual. The start-up values that have no name
 //! here are the ones that the Linux driver uses for this chip.
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::boxed::Box;
 use core::{
     ptr,
     sync::atomic::{Ordering, compiler_fence},
@@ -13,11 +13,11 @@ use super::pci;
 use crate::{
     arch::x86_64::tsc,
     memory::paging::{self, DeviceMemory, virt_to_phys},
-    net::{EthernetFrame, MacAddr},
+    net::{Card, EthernetFrame, MacAddr},
 };
 
-const VENDOR: u16 = 0x10ec;
-const DEVICE: u16 = 0x8168;
+pub const VENDOR: u16 = 0x10ec;
+pub const DEVICE: u16 = 0x8168;
 /// The same PCI ID covers many chips. This register field tells them apart.
 const VERSION_MASK: u32 = 0x7cf;
 const VERSION_8168H: u32 = 0x541;
@@ -65,8 +65,6 @@ const LINK_POWER_SAVING: u8 = 1 << 0;
 const DEEP_LINK_SLEEP: u8 = 1 << 1;
 const NORMAL_MODE: u16 = 1 << 13;
 const LINK_UP: u8 = 1 << 1;
-const GIGABIT: u8 = 1 << 4;
-const MEGABIT_100: u8 = 1 << 3;
 /// The management controller, not the driver, owns the card.
 const MANAGED: u8 = 1 << 7;
 const FIFOS_EMPTY: u8 = 0b11 << 4;
@@ -106,7 +104,6 @@ const HEADER: usize = 14;
 const CHECKSUM: usize = 4;
 /// Without the checksum, which the card adds.
 const MIN_FRAME: usize = 60;
-const LINK_TIMEOUT_MS: u64 = 5_000;
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -130,54 +127,32 @@ struct Memory {
     tx_data: [[u8; BUFFER_SIZE]; TX_BUFFERS],
 }
 
-pub struct Nic {
+struct Nic {
     registers: usize,
     memory: Box<Memory>,
     mac: MacAddr,
-    device: pci::PciDevice,
     has_interrupts: bool,
     next_rx: usize,
     next_tx: usize,
 }
 
-/// Starts all supported cards and keeps the first one that has a cable, or
-/// else the first one.
-pub fn probe() -> Option<Nic> {
-    let mut nics: Vec<Nic> = pci::scan_all()
-        .iter()
-        .filter(|device| device.vendor_id == VENDOR && device.device_id == DEVICE)
-        .filter_map(Nic::new)
-        .collect();
-    if nics.is_empty() {
-        return None;
-    }
-    wait_ms(LINK_TIMEOUT_MS, || nics.iter().any(Nic::has_link));
-    let index = nics.iter().position(Nic::has_link).unwrap_or(0);
-    let mut nic = nics.swap_remove(index);
-    nic.has_interrupts = nic.device.enable_messages(crate::net::card_interrupt);
-    crate::println!(
-        "Realtek RTL8168H network card {}: {}, {}.",
-        nic.mac,
-        nic.link_name(),
-        super::interrupt_name(nic.has_interrupts)
-    );
-    Some(nic)
+pub fn start(device: &pci::PciDevice) -> Result<Box<dyn Card>, &'static str> {
+    let mut nic = Nic::new(device)?;
+    nic.has_interrupts = device.enable_messages(crate::net::card_interrupt);
+    Ok(Box::new(nic))
 }
 
 impl Nic {
-    fn new(device: &pci::PciDevice) -> Option<Self> {
+    fn new(device: &pci::PciDevice) -> Result<Self, &'static str> {
         // The registers are in BAR 2; BAR 0 has them as I/O ports.
-        let physical = device.memory_bar(2)?;
+        let physical = device.memory_bar(2).ok_or("it has no memory")?;
         pci::enable_bus_master(device);
-        let registers =
-            paging::map_device(physical, REGISTERS_SIZE, DeviceMemory::Uncached).ok()?;
+        let registers = paging::map_device(physical, REGISTERS_SIZE, DeviceMemory::Uncached)
+            .map_err(|_| "its memory cannot be mapped")?;
         let version = read32(registers + TX_CONFIG) >> 20 & VERSION_MASK;
         if version != VERSION_8168H {
-            crate::println!(
-                "Realtek network card: chip version {:#x} is not supported.",
-                version
-            );
-            return None;
+            crate::println!("Realtek network card: chip version {:#x}.", version);
+            return Err("this version of the chip is not supported");
         }
 
         let mut mac = [0; 6];
@@ -189,113 +164,17 @@ impl Nic {
             // SAFETY: all fields are integers, for which zero is valid.
             memory: unsafe { Box::<Memory>::new_zeroed().assume_init() },
             mac: MacAddr(mac),
-            device: *device,
             has_interrupts: false,
             next_rx: 0,
             next_tx: 0,
         };
         if !nic.take_control() {
-            crate::println!("Realtek network card: reset failed.");
-            return None;
+            return Err("it does not reset");
         }
         nic.fill_rings();
         nic.configure();
         nic.start_link();
-        Some(nic)
-    }
-
-    pub fn mac(&self) -> MacAddr {
-        self.mac
-    }
-
-    pub fn has_link(&self) -> bool {
-        self.read8(PHY_STATUS) & LINK_UP != 0
-    }
-
-    fn link_name(&self) -> &'static str {
-        match self.read8(PHY_STATUS) {
-            status if status & LINK_UP == 0 => "no cable",
-            status if status & GIGABIT != 0 => "1000 Mbit/s",
-            status if status & MEGABIT_100 != 0 => "100 Mbit/s",
-            _ => "10 Mbit/s",
-        }
-    }
-
-    /// Queues a frame. Returns false if the queue is full. A frame that is too long is
-    /// lost.
-    pub fn transmit(&mut self, frame: &EthernetFrame) -> bool {
-        let length = HEADER + frame.payload.len();
-        let index = self.next_tx;
-        if length > MAX_FRAME {
-            return true;
-        }
-        if self.tx_status(index) & OWNED_BY_CARD != 0 {
-            return false;
-        }
-        let data = &mut self.memory.tx_data[index];
-        data[..6].copy_from_slice(&frame.dst.0);
-        data[6..12].copy_from_slice(&frame.src.0);
-        data[12..HEADER].copy_from_slice(&frame.ethertype.to_be_bytes());
-        data[HEADER..length].copy_from_slice(&frame.payload);
-        // Old contents must not leave the computer as padding.
-        let sent = length.max(MIN_FRAME);
-        data[length..sent].fill(0);
-
-        let status = OWNED_BY_CARD | FIRST_AND_LAST | end_of_ring(index, TX_BUFFERS) | sent as u32;
-        // The frame must be in memory before the card may read it. x86 keeps
-        // the order of writes, so only the compiler has to be told.
-        compiler_fence(Ordering::Release);
-        // SAFETY: a valid descriptor that the driver owns until this write.
-        unsafe { ptr::write_volatile(&mut self.memory.tx.descriptors[index].status, status) };
-        self.next_tx = (index + 1) % TX_BUFFERS;
-        self.write8(TX_POLL, TX_START);
-        true
-    }
-
-    pub fn receive(&mut self) -> Option<EthernetFrame> {
-        // At most one round, so that a flood of bad frames cannot keep us here.
-        for _ in 0..RX_BUFFERS {
-            let index = self.next_rx;
-            // SAFETY: a valid descriptor that the card may change at any time.
-            let status = unsafe { ptr::read_volatile(&self.memory.rx.descriptors[index].status) };
-            if status & OWNED_BY_CARD != 0 {
-                return None;
-            }
-            compiler_fence(Ordering::Acquire);
-            let length = (status & LENGTH_MASK) as usize;
-            let complete = status & FIRST_AND_LAST == FIRST_AND_LAST && status & RX_ERROR == 0;
-            let valid = complete && (HEADER + CHECKSUM..=BUFFER_SIZE).contains(&length);
-            let frame = valid
-                .then(|| EthernetFrame::parse(&self.memory.rx_data[index][..length - CHECKSUM]))
-                .flatten();
-            self.give_rx_buffer(index);
-            self.next_rx = (index + 1) % RX_BUFFERS;
-            if frame.is_some() {
-                return frame;
-            }
-        }
-        None
-    }
-
-    pub fn has_interrupts(&self) -> bool {
-        self.has_interrupts
-    }
-
-    /// Asks for an interrupt when the next frame arrives, or for none. Returns whether one
-    /// is there already.
-    pub fn listen(&mut self, is_wanted: bool) -> bool {
-        if is_wanted && self.has_interrupts {
-            // Whatever happens after this counts as new, and interrupts as soon as it is
-            // allowed to.
-            self.write16(INTERRUPT_STATUS, 0xffff);
-            self.write16(INTERRUPT_MASK, EVENTS);
-        } else {
-            self.write16(INTERRUPT_MASK, 0);
-        }
-        // SAFETY: a valid descriptor that the card may change at any time.
-        let status =
-            unsafe { ptr::read_volatile(&self.memory.rx.descriptors[self.next_rx].status) };
-        status & OWNED_BY_CARD == 0
+        Ok(nic)
     }
 
     fn tx_status(&self, index: usize) -> u32 {
@@ -499,6 +378,89 @@ impl Nic {
     fn write32(&self, register: usize, value: u32) {
         // SAFETY: as in `write8`.
         unsafe { ptr::write_volatile((self.registers + register) as *mut u32, value) }
+    }
+}
+
+impl Card for Nic {
+    fn mac(&self) -> MacAddr {
+        self.mac
+    }
+
+    fn has_link(&self) -> bool {
+        self.read8(PHY_STATUS) & LINK_UP != 0
+    }
+
+    fn transmit(&mut self, frame: &EthernetFrame) -> bool {
+        let length = HEADER + frame.payload.len();
+        let index = self.next_tx;
+        if length > MAX_FRAME {
+            return true;
+        }
+        if self.tx_status(index) & OWNED_BY_CARD != 0 {
+            return false;
+        }
+        let data = &mut self.memory.tx_data[index];
+        data[..6].copy_from_slice(&frame.dst.0);
+        data[6..12].copy_from_slice(&frame.src.0);
+        data[12..HEADER].copy_from_slice(&frame.ethertype.to_be_bytes());
+        data[HEADER..length].copy_from_slice(&frame.payload);
+        // Old contents must not leave the computer as padding.
+        let sent = length.max(MIN_FRAME);
+        data[length..sent].fill(0);
+
+        let status = OWNED_BY_CARD | FIRST_AND_LAST | end_of_ring(index, TX_BUFFERS) | sent as u32;
+        // The frame must be in memory before the card may read it. x86 keeps
+        // the order of writes, so only the compiler has to be told.
+        compiler_fence(Ordering::Release);
+        // SAFETY: a valid descriptor that the driver owns until this write.
+        unsafe { ptr::write_volatile(&mut self.memory.tx.descriptors[index].status, status) };
+        self.next_tx = (index + 1) % TX_BUFFERS;
+        self.write8(TX_POLL, TX_START);
+        true
+    }
+
+    fn receive(&mut self) -> Option<EthernetFrame> {
+        // At most one round, so that a flood of bad frames cannot keep us here.
+        for _ in 0..RX_BUFFERS {
+            let index = self.next_rx;
+            // SAFETY: a valid descriptor that the card may change at any time.
+            let status = unsafe { ptr::read_volatile(&self.memory.rx.descriptors[index].status) };
+            if status & OWNED_BY_CARD != 0 {
+                return None;
+            }
+            compiler_fence(Ordering::Acquire);
+            let length = (status & LENGTH_MASK) as usize;
+            let complete = status & FIRST_AND_LAST == FIRST_AND_LAST && status & RX_ERROR == 0;
+            let valid = complete && (HEADER + CHECKSUM..=BUFFER_SIZE).contains(&length);
+            let frame = valid
+                .then(|| EthernetFrame::parse(&self.memory.rx_data[index][..length - CHECKSUM]))
+                .flatten();
+            self.give_rx_buffer(index);
+            self.next_rx = (index + 1) % RX_BUFFERS;
+            if frame.is_some() {
+                return frame;
+            }
+        }
+        None
+    }
+
+    fn has_interrupts(&self) -> bool {
+        self.has_interrupts
+    }
+
+    fn listen(&mut self, is_wanted: bool) -> bool {
+        if is_wanted && self.has_interrupts {
+            // Whatever happens after this counts as new, and interrupts as soon as it is
+            // allowed to.
+            self.write16(INTERRUPT_STATUS, 0xffff);
+            self.write16(INTERRUPT_MASK, EVENTS);
+        } else {
+            self.write16(INTERRUPT_MASK, 0);
+        }
+        // SAFETY: a valid descriptor that the card may change at any time.
+        let status =
+            unsafe { ptr::read_volatile(&self.memory.rx.descriptors[self.next_rx].status) };
+        status & OWNED_BY_CARD == 0
     }
 }
 

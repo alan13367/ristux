@@ -2,7 +2,7 @@
 
 Installing Ristux should be as easy as Ubuntu or Debian today: start from a USB stick, answer
 a few questions, and use the computer. This is the design. Today's installer asks in plain
-lines of text and only knows one disk.
+lines of text and can only take a whole disk.
 
 ## What the user sees
 

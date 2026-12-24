@@ -14,8 +14,9 @@ order they are written. [roadmap.md](roadmap.md) has the plan for the whole syst
 - **Standards first.** A driver for a class (AHCI, NVMe, xHCI, HID, USB audio, HD Audio)
   serves hundreds of products. Drivers for single chips are only written where there is no
   class, which is mainly the case for Ethernet.
-- **Nothing is silent.** `/proc/devices.txt` has a line for every device: what it is, its
-  driver, and whether it works, or why it does not. `lspci`, `lsusb`, `lsblk`, and the
+- **Nothing is silent.** `/proc/devices.txt` has a line for every device: its numbers, its
+  driver, and whether it works, or why it does not. The names come from the list of the PCI
+  ID project in `/usr/share/misc/pci.ids`. `lspci`, `lsusb`, `lsblk`, and the
   installer read it. A device without a driver is named there, too.
 - **A bad device is not a bad system.** A driver that gets nonsense from its device gives up
   on it with a message. It never panics, and it never waits without a limit.
@@ -29,16 +30,16 @@ order they are written. [roadmap.md](roadmap.md) has the plan for the whole syst
 
 | Kind | Devices | In QEMU | State |
 | --- | --- | --- | --- |
-| Disks | SATA (AHCI) | yes | Done, the first disk only |
-| | NVMe | yes | 1 |
+| Disks | SATA (AHCI) | yes | Done |
+| | NVMe, with sectors of 512 bytes | yes | Done |
 | | USB sticks and disks (bulk-only transport) | yes | 3 |
 | | SD cards and eMMC (SDHCI) | yes | 6 |
-| | VirtIO | yes | Done, the first disk only |
+| | VirtIO | yes | Done |
 | Ethernet | Realtek RTL8111/8168 | no | Done for revision 15; others 2 |
 | | Realtek RTL8125 (2.5 Gbit/s) | no | 2 |
-| | Intel 8254x, 82574, I217 to I219 (`e1000`, `e1000e`) | yes | 2 |
-| | Intel I210, I211, I350, 82576 (`igb`) | yes | 2 |
-| | Intel I225, I226 (`igc`, 2.5 Gbit/s) | no | 2 |
+| | Intel 8254x, 82574, I217 to I219 (`e1000`, `e1000e`) | yes | Done |
+| | Intel I210, I211, I350, 82576 (`igb`) | yes | Done |
+| | Intel I225, I226 (`igc`, 2.5 Gbit/s) | no | Written from the datasheet, never tried |
 | | USB adapters: CDC Ethernet and NCM | yes | 3 |
 | | VirtIO | yes | Done |
 | Input | PS/2 keyboards | yes | Done |
@@ -90,14 +91,18 @@ those of Linux: `sda`, `nvme0n1`, `mmcblk0`, `vda`, with partitions `sda1` and `
 USB disks are `sdb` and so on, and can go away: then every access gives `EIO`.
 
 `root=PARTUUID=` looks at all disks, so the order in which they are found does not matter. A
-live system started from `rootdisk` shows the disks but mounts none by itself.
+live system started from `rootdisk` shows the disks but mounts none by itself, and they are
+protected against writing until root allows it with `BLKROSET`.
 
 ### Network
 
-`net::Network` serves several interfaces: `lo`, `eth0`, `eth1`, and so on. Each has its own
-addresses, DHCP, and ARP. The route table chooses among them, and a route goes away with its
-cable. A card is a `Box<dyn Card>`: address, link, transmit, receive, and interrupts. USB
-adapters are the same to the network as any other card.
+`net::links::Links` holds the cards: `eth0`, `eth1`, and so on. Each has its own address, DHCP,
+and ARP. There is no table of routes to set up. A packet takes the first card that fits, in
+this order: one with a cable, one on the same network as the other computer, one that has the
+address that the packet comes from. So answers leave through the card where the question came
+in, and without its cable a card is the last choice. A card is a `Box<dyn Card>`: address,
+link, transmit, receive, and interrupts. USB adapters are the same to the network as any other
+card.
 
 ### USB
 
@@ -133,10 +138,13 @@ a headphone jack that is plugged in, then USB, then speakers.
 
 Each step ends with something that can be used, and its test in QEMU.
 
-1. **The table, several disks, and NVMe.** *Check:* a system on NVMe starts, with a SATA disk
-   beside it that can be mounted. `lspci` and `lsblk` name everything.
-2. **Several network cards, and those of Intel and Realtek.** *Check:* with a card of each
-   kind that QEMU has, all get an address, and unplugging one moves the traffic to another.
+1. **The table, several disks, and NVMe.** Done. `scripts/quick_fixture.sh disks` starts a
+   system on NVMe, and tests disks of each kind side by side with `disk_check`. `lspci` and
+   `lsblk` name everything. USB controllers join the table with their step.
+2. **Several network cards, and those of Intel and Realtek.** Done, except for the other
+   chips of Realtek. `scripts/quick_fixture.sh cards` starts with a card of each kind that
+   QEMU has. All get an address and transfer data, also after their cables were unplugged and
+   plugged in again.
 3. **USB as a layer of its own**, with HID, sticks, and Ethernet. *Check:* a keyboard, a
    mouse, a stick, and a network adapter behind one hub, unplugged and plugged in again
    while files are copied.

@@ -177,6 +177,63 @@ case "$SCENARIO" in
       "^hardware: error in a cache .CPU 0, bank 2, .*, address 0x5678000., rip"
     )
     ;;
+  cards)
+    # Several network cards of each kind at the same time, each with a network of its own,
+    # and what happens without a cable. QEMU starts `cat` for every connection to port 7,
+    # which sends everything back.
+    COMMANDS=("__wait 5")
+    EXPECTS=()
+    for number in 2 3 4 5; do
+      COMMANDS+=(
+        "ping -c 1 10.0.$number.2"
+        "net_check outside 10.0.$number.100 7"
+        "__expect net_check outside: "
+        "__prompt"
+      )
+      EXPECTS+=("^64 bytes from 10.0.$number.2")
+    done
+    COMMANDS+=(
+      "__monitor set_link card2 off"
+      "__monitor set_link card3 off"
+      "__monitor set_link card4 off"
+      "__wait 2"
+      'echo "without a cable: $(grep -c no_link /proc/netinfo)"'
+      'echo "last cable: $(ping -c 1 10.0.5.2 | grep from)"'
+      "__monitor set_link card2 on"
+      "__monitor set_link card3 on"
+      "__monitor set_link card4 on"
+      "__monitor set_link card5 off"
+      "__wait 8"
+      'echo "still without a cable: $(grep -c no_link /proc/netinfo)"'
+    )
+    for number in 2 3 4; do
+      COMMANDS+=(
+        "echo again $number: \$(net_check outside 10.0.$number.100 7)"
+        "__expect again $number: net_check outside: "
+        "__prompt"
+      )
+      EXPECTS+=("^again $number: net_check outside: [0-9]* passed, 0 failed$")
+    done
+    EXPECTS+=(
+      "Network card eth0: intel, .*, without interrupts"
+      "Network card eth1: intel, .*, with interrupts"
+      "Network card eth2: intel, .*, with interrupts"
+      "Network card eth3: virtio-net, .*, with interrupts"
+      "^net_check outside: [0-9]* passed, 0 failed$"
+      "^without a cable: 3$"
+      "^last cable: 64 bytes from 10.0.5.2"
+      "^still without a cable: 1$"
+    )
+    ;;
+  disks)
+    # Several disks of each kind at the same time, and then a system on an NVMe disk. The
+    # second NVMe controller has two disks and only moves 8 KiB at a time.
+    COMMANDS=("disk_check sda sdb nvme0n1 nvme1n1 nvme1n3 vdb" "__expect disk_check: " "__prompt")
+    EXPECTS=(
+      "^disk_check: [0-9]* passed, 0 failed$"
+      "Ext2 mounted from /dev/vda as /"
+    )
+    ;;
   ipc)
     COMMANDS=("ipc_check" "__expect ipc_check: " "__prompt")
     EXPECTS=("^ipc_check: [0-9]* passed, 0 failed$")
@@ -185,7 +242,7 @@ case "$SCENARIO" in
     # QEMU starts `cat` for every connection to port 7, which sends everything back.
     QEMU_NETWORK="user,id=net0,guestfwd=tcp:10.0.2.100:7-cmd:cat"
     COMMANDS=(
-      "ping 10.0.2.2"
+      "ping -c 1 10.0.2.2"
       "net_check"
       "__expect net_check: "
       "net_check outside 10.0.2.100 7"
@@ -878,10 +935,10 @@ case "$SCENARIO" in
     )
     ;;
   loopback)
-    COMMANDS=("ping 127.0.0.1" "loopback_check")
+    COMMANDS=("ping -c 1 127.0.0.1" "loopback_check")
     EXPECTS=(
       "^64 bytes from 127.0.0.1"
-      "^1 packets transmitted, 1 received$"
+      "^1 packets transmitted, 1 received, 0% packet loss"
       "loopback_check: server received"
       "loopback_check: client received"
       "loopback_check: done"
@@ -1151,6 +1208,40 @@ if [[ -n "${QEMU_NETWORK:-}" ]]; then
   QEMU_ARGS+=(-netdev "$QEMU_NETWORK" -device "virtio-net-pci,netdev=net0")
 fi
 
+if [[ "$SCENARIO" == cards ]]; then
+  QEMU_ARGS+=(-nic none -boot d)
+  number=2
+  for model in e1000 e1000e igb virtio-net-pci; do
+    network="user,id=card$number,net=10.0.$number.0/24"
+    QEMU_ARGS+=(
+      -netdev "$network,guestfwd=tcp:10.0.$number.100:7-cmd:cat"
+      -device "$model,netdev=card$number"
+    )
+    number=$((number + 1))
+  done
+fi
+
+if [[ "$SCENARIO" == disks ]]; then
+  SCRATCH="$(mktemp -d)"
+  trap 'rm -rf "$SCRATCH"' EXIT
+  cp -c "$DISK_IMAGE" "$SCRATCH/copy" 2>/dev/null || cp "$DISK_IMAGE" "$SCRATCH/copy"
+  for disk in copy sata first second third virtio; do
+    [[ $disk == copy ]] || dd if=/dev/zero of="$SCRATCH/$disk" bs=1048576 count=0 seek=64 2>/dev/null
+    QEMU_ARGS+=(-drive "file=$SCRATCH/$disk,if=none,id=$disk,format=raw")
+  done
+  QEMU_ARGS+=(
+    -boot d
+    -device "ahci,id=ahci0"
+    -device "ide-hd,drive=copy,bus=ahci0.0"
+    -device "ide-hd,drive=sata,bus=ahci0.3"
+    -device "nvme,serial=one,drive=first"
+    -device "nvme,id=nvme1,serial=two,mdts=1"
+    -device "nvme-ns,drive=second,bus=nvme1,nsid=1"
+    -device "nvme-ns,drive=third,bus=nvme1,nsid=3"
+    -device "virtio-blk-pci,drive=virtio"
+  )
+fi
+
 run_machine "$SERIAL_LOG" "${COMMANDS[@]}"
 check_log "$SERIAL_LOG" "${EXPECTS[@]}"
 
@@ -1164,6 +1255,19 @@ if [[ "$SCENARIO" == "ext2-reboot" ]]; then
     "^fs_check: [0-9]* passed, 0 failed after a restart$" \
     "/dev/vda on / type ext2" \
     "tmpfs on /tmp"
+fi
+
+if [[ "$SCENARIO" == disks ]]; then
+  REBOOT_SERIAL_LOG="${SERIAL_LOG%.*}-nvme.log"
+  QEMU_ARGS=(
+    -cdrom "$ISO_IMAGE" $QEMU_FLAGS
+    -drive "file=$DISK_IMAGE,if=none,id=hd0,format=raw"
+    -device "nvme,serial=root,drive=hd0"
+  )
+  run_machine "$REBOOT_SERIAL_LOG" "fs_check" "__expect fs_check: " "__prompt"
+  check_log "$REBOOT_SERIAL_LOG" \
+    "Ext2 mounted from /dev/nvme0n1 as /" \
+    "^fs_check: [0-9]* passed, 0 failed$"
 fi
 
 if [[ "$SCENARIO" == "pkg-reboot" ]]; then

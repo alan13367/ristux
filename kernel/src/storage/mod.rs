@@ -4,8 +4,7 @@ pub mod partitions;
 pub mod ramdisk;
 
 pub fn init(boot_info: &crate::multiboot::BootInfo) {
-    crate::drivers::virtio_blk::init();
-    crate::drivers::ahci::init();
+    crate::drivers::devices::start_disks();
     block::init(boot_info);
     crate::fs::refresh_block_devices();
     ramdisk::init();

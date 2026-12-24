@@ -10,13 +10,14 @@ use super::pci;
 use crate::{
     arch::x86_64::port,
     memory::paging::virt_to_phys,
-    net::{EthernetFrame, MacAddr},
+    net::{Card, EthernetFrame, MacAddr},
 };
 
-const VENDOR: u16 = 0x1af4;
-const DEVICE: u16 = 0x1000;
+pub const VENDOR: u16 = 0x1af4;
+pub const DEVICE: u16 = 0x1000;
 
 // I/O ports of the card
+const HOST_FEATURES: u16 = 0x00;
 const GUEST_FEATURES: u16 = 0x04;
 const QUEUE_ADDRESS: u16 = 0x08;
 const QUEUE_SIZE: u16 = 0x0c;
@@ -28,6 +29,9 @@ const MAC: u16 = 0x14;
 /// `MAC`.
 const QUEUE_MESSAGE: u16 = 0x16;
 const NO_MESSAGE: u16 = 0xffff;
+
+/// The feature of telling whether there is a cable.
+const LINK_STATE: u32 = 1 << 16;
 
 const ACKNOWLEDGE: u8 = 1;
 const DRIVER: u8 = 2;
@@ -131,8 +135,10 @@ impl Queue {
     }
 }
 
-pub struct Nic {
+struct Nic {
     ports: u16,
+    /// Where the card says whether it has a cable, if it does.
+    link_state: Option<u16>,
     mac: MacAddr,
     memory: Box<Memory>,
     has_interrupts: bool,
@@ -142,50 +148,46 @@ pub struct Nic {
     free: Vec<usize>,
 }
 
-pub fn probe() -> Option<Nic> {
-    let device = pci::find_device(VENDOR, DEVICE)?;
+pub fn start(device: &pci::PciDevice) -> Result<Box<dyn Card>, &'static str> {
     if device.bar0 & 1 == 0 {
-        return None;
+        return Err("it has no I/O ports");
     }
-    pci::enable_bus_master(&device);
+    pci::enable_bus_master(device);
     let ports = (device.bar0 & !3) as u16;
     // SAFETY: these ports belong to the card, and nobody else uses it.
-    let nic = unsafe { Nic::new(ports, &device) }?;
-    crate::println!(
-        "VirtIO network card {}, {}.",
-        nic.mac,
-        super::interrupt_name(nic.has_interrupts)
-    );
-    Some(nic)
+    let nic = unsafe { Nic::new(ports, device) }?;
+    Ok(Box::new(nic))
 }
 
 impl Nic {
     /// # Safety
     /// The ports must belong to a VirtIO network card that nothing else uses.
-    unsafe fn new(ports: u16, device: &pci::PciDevice) -> Option<Self> {
+    unsafe fn new(ports: u16, device: &pci::PciDevice) -> Result<Self, &'static str> {
         // SAFETY: all fields are integers, for which zero is valid.
         let mut memory = unsafe { Box::<Memory>::new_zeroed().assume_init() };
         let mut mac = [0; 6];
-        let mut has_interrupts;
+        let (mut has_interrupts, has_messages, has_link_state);
         // SAFETY: as the caller promises.
         unsafe {
             port::outb(ports + STATUS, 0);
             port::outb(ports + STATUS, ACKNOWLEDGE);
             port::outb(ports + STATUS, ACKNOWLEDGE | DRIVER);
-            port::outl(ports + GUEST_FEATURES, 0);
+            has_link_state = port::inl(ports + HOST_FEATURES) & LINK_STATE != 0;
+            let features = if has_link_state { LINK_STATE } else { 0 };
+            port::outl(ports + GUEST_FEATURES, features);
             for (offset, byte) in (0..).zip(&mut mac) {
                 *byte = port::inb(ports + MAC + offset);
             }
-            has_interrupts = device.enable_messages(crate::net::card_interrupt);
+            has_messages = device.enable_messages(crate::net::card_interrupt);
+            has_interrupts = has_messages;
             for (queue, address) in [
                 (RX, virt_to_phys(&raw const memory.rx as usize)),
                 (TX, virt_to_phys(&raw const memory.tx as usize)),
             ] {
                 port::outw(ports + QUEUE_SELECT, queue);
                 if usize::from(port::inw(ports + QUEUE_SIZE)) != SIZE {
-                    crate::println!("VirtIO network card: unknown size of a queue.");
                     port::outb(ports + STATUS, 0);
-                    return None;
+                    return Err("its queues have an unknown size");
                 }
                 port::outl(ports + QUEUE_ADDRESS, (address / 4096) as u32);
                 if has_interrupts {
@@ -222,8 +224,11 @@ impl Nic {
             port::outb(ports + STATUS, ACKNOWLEDGE | DRIVER | DRIVER_OK);
             port::outw(ports + QUEUE_NOTIFY, RX);
         }
-        Some(Self {
+        // The messages have two registers in front of those of the card.
+        let shift = if has_messages { 4 } else { 0 };
+        Ok(Self {
             ports,
+            link_state: has_link_state.then_some(ports + MAC + 6 + shift),
             mac: MacAddr(mac),
             memory,
             has_interrupts,
@@ -233,13 +238,31 @@ impl Nic {
         })
     }
 
-    pub fn mac(&self) -> MacAddr {
+    fn notify(&self, queue: u16) {
+        let memory = if queue == RX {
+            &self.memory.rx
+        } else {
+            &self.memory.tx
+        };
+        if memory.wants_notice() {
+            // SAFETY: the port belongs to the card.
+            unsafe { port::outw(self.ports + QUEUE_NOTIFY, queue) };
+        }
+    }
+}
+
+impl Card for Nic {
+    fn mac(&self) -> MacAddr {
         self.mac
     }
 
-    /// Queues a frame. Returns false if the queue is full. A frame that is too long is
-    /// lost.
-    pub fn transmit(&mut self, frame: &EthernetFrame) -> bool {
+    fn has_link(&self) -> bool {
+        // SAFETY: the port belongs to the card.
+        self.link_state
+            .is_none_or(|port| unsafe { port::inw(port) } & 1 != 0)
+    }
+
+    fn transmit(&mut self, frame: &EthernetFrame) -> bool {
         let len = HEADER + frame.payload.len();
         if len > BUFFER_SIZE {
             return true;
@@ -264,7 +287,7 @@ impl Nic {
         true
     }
 
-    pub fn receive(&mut self) -> Option<EthernetFrame> {
+    fn receive(&mut self) -> Option<EthernetFrame> {
         // At most one round, so that a flood of bad frames cannot keep us here.
         for _ in 0..RX_BUFFERS {
             let (index, len) = self.memory.rx.finished(self.rx_seen)?;
@@ -284,13 +307,11 @@ impl Nic {
         None
     }
 
-    pub fn has_interrupts(&self) -> bool {
+    fn has_interrupts(&self) -> bool {
         self.has_interrupts
     }
 
-    /// Asks for an interrupt when the next frame arrives, or for none. Returns whether one
-    /// is there already.
-    pub fn listen(&mut self, is_wanted: bool) -> bool {
+    fn listen(&mut self, is_wanted: bool) -> bool {
         let flags = if is_wanted && self.has_interrupts {
             0
         } else {
@@ -301,17 +322,5 @@ impl Nic {
         // The card must see this before this end looks for the last time.
         fence(Ordering::SeqCst);
         self.memory.rx.finished(self.rx_seen).is_some()
-    }
-
-    fn notify(&self, queue: u16) {
-        let memory = if queue == RX {
-            &self.memory.rx
-        } else {
-            &self.memory.tx
-        };
-        if memory.wants_notice() {
-            // SAFETY: the port belongs to the card.
-            unsafe { port::outw(self.ports + QUEUE_NOTIFY, queue) };
-        }
     }
 }

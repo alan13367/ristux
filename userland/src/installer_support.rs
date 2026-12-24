@@ -202,15 +202,36 @@ pub fn chown(path: &[u8], uid: u32, gid: u32) -> bool {
     sys::chown(path.as_ptr(), uid, gid) >= 0
 }
 
-/// Names of disks that the kernel can use as the system disk. A disk image in
-/// memory is not one of them.
-const DISKS: [&[u8]; 2] = [b"/dev/vda", b"/dev/sda"];
+/// A line of `/proc/devices.txt` about a disk.
+pub struct Disk {
+    /// Without `/dev/`.
+    pub name: Vec<u8>,
+    /// What the maker calls it, if that is known.
+    pub model: Vec<u8>,
+}
 
-/// Opens the computer's disk, and returns its path as well.
-pub fn open_disk(flags: i32) -> Option<(&'static [u8], i32)> {
-    DISKS
-        .into_iter()
-        .find_map(|path| Some((path, open(path, flags)?)))
+/// The disks of the computer. A disk image in memory is not one of them.
+pub fn disks() -> Vec<Disk> {
+    let list = read_file(b"/proc/devices.txt").unwrap_or_default();
+    list.split(|byte| *byte == b'\n')
+        .filter_map(|line| {
+            let fields: Vec<&[u8]> = line.split(|byte| *byte == b'\t').collect();
+            match fields[..] {
+                [b"disk", name, _, _, bus, _, model] if bus != b"memory" => Some(Disk {
+                    name: name.into(),
+                    model: model.into(),
+                }),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Opens a disk, and returns its path as well.
+pub fn open_disk(name: &[u8], flags: i32) -> Option<(Vec<u8>, i32)> {
+    let path = path_with_name(b"/dev", name);
+    let fd = open(&path, flags)?;
+    Some((path, fd))
 }
 
 pub fn open(path: &[u8], flags: i32) -> Option<i32> {
@@ -218,19 +239,23 @@ pub fn open(path: &[u8], flags: i32) -> Option<i32> {
     (fd >= 0).then_some(fd as i32)
 }
 
-/// Prints the disk and its partitions, with their sizes.
-pub fn print_disk(path: &[u8], fd: i32) {
-    print(path);
+/// Prints a disk and its partitions, with their sizes.
+pub fn print_disk(disk: &Disk) {
+    let Some((path, fd)) = open_disk(&disk.name, O_RDONLY) else {
+        return;
+    };
+    print(&path);
     print(b": ");
     print_dec(block_size_bytes(fd).unwrap_or(0) >> 20);
     print(b" MiB");
-    if let Some(model) = disk_model(fd) {
+    if !disk.model.is_empty() {
         print(b", ");
-        print(&model);
+        print(&disk.model);
     }
+    let _ = sys::close(fd);
     print(b"\n");
     for number in 1..=128 {
-        let partition = partition_path(path, number);
+        let partition = partition_path(&path, number);
         let Some(fd) = open(&partition, O_RDONLY) else {
             continue;
         };
@@ -245,6 +270,9 @@ pub fn print_disk(path: &[u8], fd: i32) {
 
 pub fn partition_path(disk: &[u8], number: u32) -> Vec<u8> {
     let mut path = Vec::from(disk);
+    if path.last().is_some_and(u8::is_ascii_digit) {
+        path.push(b'p');
+    }
     if number >= 100 {
         path.push(b'0' + (number / 100) as u8);
     }
@@ -253,24 +281,6 @@ pub fn partition_path(disk: &[u8], number: u32) -> Vec<u8> {
     }
     path.push(b'0' + (number % 10) as u8);
     path
-}
-
-/// The name that a SATA disk gives itself.
-fn disk_model(fd: i32) -> Option<Vec<u8>> {
-    let mut identity = [0u8; 512];
-    if sys::ioctl(fd, HDIO_GET_IDENTITY, identity.as_mut_ptr() as usize) < 0 {
-        return None;
-    }
-    // Each pair of letters is swapped.
-    let model: Vec<u8> = identity[54..94]
-        .chunks(2)
-        .flat_map(|pair| [pair[1], pair[0]])
-        .collect();
-    let model = model.trim_ascii();
-    model
-        .iter()
-        .all(|letter| letter.is_ascii_graphic() || *letter == b' ')
-        .then(|| Vec::from(model))
 }
 
 pub fn block_size_bytes(fd: i32) -> Option<u64> {

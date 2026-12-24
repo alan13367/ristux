@@ -1632,6 +1632,8 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
     const FIOCLEX: u64 = 0x5451;
     const FIONBIO: u64 = 0x5421;
     const HDIO_GET_IDENTITY: u64 = 0x030d;
+    const BLKROSET: u64 = 0x125d;
+    const BLKROGET: u64 = 0x125e;
     const BLKRRPART: u64 = 0x125f;
     const BLKSSZGET: u64 = 0x1268;
     const BLKGETSIZE64: u64 = 0x8008_1272;
@@ -1644,6 +1646,10 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
     if let Some(result) = terminals::ioctl(&file, request, argp) {
         return result;
     }
+    let disk = || {
+        let device = file.block_device().ok_or(ENOTTY)?;
+        device.disk().map_err(files::errno)
+    };
     if let Some(result) = interfaces::ioctl(&file, request, argp) {
         return result;
     }
@@ -1688,23 +1694,37 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
                 .select();
             Ok(0)
         }
+        BLKROGET => {
+            let is_read_only = u32::from(disk()?.is_read_only());
+            uaccess::write_bytes(argp, &is_read_only.to_le_bytes())?;
+            Ok(0)
+        }
+        BLKROSET => {
+            let disk = disk()?;
+            if !files::user().is_superuser() {
+                return Err(EACCES);
+            }
+            disk.set_read_only(uaccess::read_array::<4>(argp)? != [0; 4]);
+            Ok(0)
+        }
         BLKRRPART => {
+            disk()?;
             fs::refresh_block_devices();
             Ok(0)
         }
         HDIO_GET_IDENTITY => {
-            file.block_device_size().ok_or(ENOTTY)?;
-            let identity = crate::storage::block::identity().ok_or(ENOTTY)?;
-            uaccess::write_bytes(argp, &identity)?;
+            let disk = disk()?;
+            let identity = disk.identity.as_ref().ok_or(ENOTTY)?;
+            uaccess::write_bytes(argp, &identity[..])?;
             Ok(0)
         }
         BLKSSZGET => {
-            file.block_device_size().ok_or(ENOTTY)?;
+            disk()?;
             uaccess::write_bytes(argp, &512u32.to_le_bytes())?;
             Ok(0)
         }
         BLKGETSIZE64 => {
-            let bytes = file.block_device_size().ok_or(ENOTTY)?;
+            let bytes = file.block_device().ok_or(ENOTTY)?.len();
             uaccess::write_bytes(argp, &bytes.to_le_bytes())?;
             Ok(0)
         }

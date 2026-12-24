@@ -2,6 +2,7 @@
 
 pub mod args;
 pub mod dates;
+pub mod disks;
 pub mod format;
 pub mod glob;
 pub mod http;

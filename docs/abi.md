@@ -193,7 +193,7 @@ The current Linux-like syscall surface is:
 | 13 | `rt_sigaction` | See [Signals](#signals). Unknown flags are left out. |
 | 14 | `rt_sigprocmask` | Reads and updates the signal mask of the thread. |
 | 15 | `rt_sigreturn` | Returns from a delivered signal frame. |
-| 16 | `ioctl` | Terminal requests, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `BLKGETSIZE64`, `BLKSSZGET`, `BLKRRPART`, and `HDIO_GET_IDENTITY` (SATA only) on disks. On sockets, `SIOCGIFCONF`, `SIOCGIFADDR`, and the others that ask about network interfaces. Others give `ENOTTY`. |
+| 16 | `ioctl` | Terminal requests, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `BLKGETSIZE64`, `BLKSSZGET`, `BLKRRPART`, `BLKROGET`, `BLKROSET`, and `HDIO_GET_IDENTITY` (SATA only) on disks. On sockets, `SIOCGIFCONF`, `SIOCGIFADDR`, and the others that ask about network interfaces. Others give `ENOTTY`. |
 | 17 | `pread64` | Positioned file read without changing descriptor offset. |
 | 18 | `pwrite64` | Positioned file write without changing descriptor offset. |
 | 19 | `readv` | Scatter read over regular descriptors and sockets. |
@@ -214,7 +214,7 @@ The current Linux-like syscall surface is:
 | 38 | `setitimer` | `ITIMER_REAL` only. |
 | 39 | `getpid` | Current process id. |
 | 40 | `sendfile` | Copies from a file or disk to anything that can be written, except with `O_APPEND`. |
-| 41 | `socket` | `AF_INET` streams and datagrams, and `AF_UNIX` streams, datagrams, and packets. `SOCK_NONBLOCK` and `SOCK_CLOEXEC`. |
+| 41 | `socket` | `AF_INET` streams, datagrams, and ICMP, and `AF_UNIX` streams, datagrams, and packets. `SOCK_NONBLOCK` and `SOCK_CLOEXEC`. |
 | 42 | `connect` | Connects a socket. |
 | 43 | `accept` | Takes the next connection. |
 | 44 | `sendto` | Socket send. |
@@ -510,7 +510,7 @@ The rest of the interface that user programs rely on:
   buffer, supports normal/insert/command modes, and accepts commands such as
   `:w`, `:q`, `:q!`, and `:wq` on the bottom command line.
 - Build tools: see [toolchain.md](toolchain.md).
-- Internet sockets: IPv4 with TCP and UDP, over the network card and within the
+- Internet sockets: IPv4 with TCP and UDP, over network cards and within the
   computer. A failed connection is reported once, by the next call or by
   `SO_ERROR`; after that, sending gives `EPIPE`.
 - Names: the kernel does not look up names. `ristux_userland::net::lookup` does it
@@ -524,13 +524,18 @@ The rest of the interface that user programs rely on:
   network, and `ETIMEDOUT` after about two minutes otherwise.
 - UDP: one message has up to 65507 bytes within the computer, and 1472 bytes over
   the network (`EMSGSIZE`), because packets are neither split nor put together.
+- ICMP: `SOCK_DGRAM` with `IPPROTO_ICMP` is for `ping`, and everybody can use it. It only
+  sends echo requests, whose identifier the kernel sets, and gets the answers to them.
+  `SOCK_RAW` is only for root (`EPERM`), and gets all ICMP messages with their IP header.
+  Errors that routers report are only seen there.
 - UNIX sockets: names are files in the tree or abstract. Connecting needs write
   permission for the file. A message can carry up to 253 open files.
   `SO_PEERCRED` says who is at the other end. The credentials of single messages
   (`SCM_CREDENTIALS`) do not exist.
 - All sockets: the flags `MSG_PEEK`, `MSG_TRUNC`, `MSG_DONTWAIT`, `MSG_WAITALL`, and
   `MSG_NOSIGNAL`, and the options `SO_ERROR`, `SO_TYPE`, `SO_DOMAIN`, `SO_PROTOCOL`,
-  `SO_ACCEPTCONN`, `SO_REUSEADDR`, `SO_RCVTIMEO`, `SO_SNDTIMEO`, and `TCP_NODELAY`.
+  `SO_ACCEPTCONN`, `SO_REUSEADDR`, `SO_RCVTIMEO`, `SO_SNDTIMEO`, and `TCP_NODELAY`,
+  and for datagrams and ICMP also `IP_TTL` and `IP_RECVTTL`.
   `SO_KEEPALIVE`, `SO_BROADCAST`, `SO_RCVBUF`, and `SO_SNDBUF` are accepted, and
   change nothing.
 - Waiting: a list made by `epoll_create1` cannot contain another such list

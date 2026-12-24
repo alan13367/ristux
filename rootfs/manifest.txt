@@ -19,7 +19,6 @@ file /bin/make ../build/userland/make.elf
 file /bin/mount ../build/userland/mount.elf
 file /bin/umount ../build/userland/umount.elf
 file /bin/loadkeys ../build/userland/loadkeys.elf
-file /bin/ping ../build/userland/ping.elf
 file /bin/ip ../build/userland/ip.elf
 file /bin/pkg ../build/userland/pkg.elf
 file /bin/pkgconf ../build/userland/pkgconf.elf
@@ -46,6 +45,7 @@ file /bin/mem_check ../build/userland/mem_check.elf
 file /bin/sys_check ../build/userland/sys_check.elf
 file /bin/break_check ../build/userland/break_check.elf
 file /bin/perm_check ../build/userland/perm_check.elf
+file /bin/disk_check ../build/userland/disk_check.elf
 file /bin/su ../build/userland/su.elf
 file /bin/sudo ../build/userland/sudo.elf
 file /bin/passwd ../build/userland/passwd.elf
@@ -88,6 +88,7 @@ link /bin/hd hexdump
 file /bin/less ../build/programs/out/less
 link /bin/more less
 file /bin/patch ../build/programs/out/patch
+file /bin/ping ../build/programs/out/ping
 file /bin/pgrep ../build/programs/out/pgrep
 link /bin/pkill pgrep
 link /bin/pidof pgrep
@@ -95,11 +96,14 @@ file /bin/ps ../build/programs/out/ps
 file /bin/rev ../build/programs/out/rev
 file /bin/sed ../build/programs/out/sed
 file /bin/small ../build/programs/out/small
+link /bin/blkid small
 link /bin/flock small
 link /bin/getent small
 link /bin/getopt small
 link /bin/killall small
+link /bin/lsblk small
 link /bin/lscpu small
+link /bin/lspci small
 link /bin/mountpoint small
 link /bin/nc small
 link /bin/pstree small
@@ -247,6 +251,7 @@ file /usr/lib/rustlib/x86_64-unknown-ristux/target.json ../targets/x86_64-unknow
 package-tree rust-core-libs @RUST_VERSION@ ../build/rustlib /usr/lib/rustlib deps=rustc
 package-tree rust-std-libs @RUST_VERSION@ ../build/rust-std-sysroot /usr/lib/rustlib deps=rustc,ristux-ld,rust-ristux-overlays
 package-tree rust-ristux-overlays @RUST_VERSION@ ../toolchain/rust-overlay /usr/lib/rustlib/src/ristux-overlays deps=rustc,ristux-ld
+file /usr/share/misc/pci.ids usr/share/misc/pci.ids
 file /usr/share/testdata/gzip-dynamic.txt.gz ../build/testdata/gzip-dynamic.txt.gz
 file /usr/share/testdata/ristuxpkg-0.1.tar.gz ../build/testdata/ristuxpkg-0.1.tar.gz
 file /usr/share/testdata/ristuxpkg.patch testdata/ristuxpkg.patch
@@ -321,6 +326,7 @@ package mem_check 0.1.0 /bin/mem_check
 package sys_check 0.1.0 /bin/sys_check
 package break_check 0.1.0 /bin/break_check
 package perm_check 0.1.0 /bin/perm_check
+package disk_check 0.1.0 /bin/disk_check
 package su 0.1.0 /bin/su
 package sudo 0.1.0 /bin/sudo
 package passwd 0.1.0 /bin/passwd

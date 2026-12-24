@@ -2,8 +2,8 @@
 //! UDP, or ICMP, with a few settings that only matter here.
 
 use super::{
-    Ipv4Addr, Network, SocketAddress, datagram,
-    interface::{Content, Packet},
+    ICMP_ECHO_REQUEST, Ipv4Addr, Network, SocketAddress, datagram,
+    interface::{Content, Packet, USUAL_HOPS, set_icmp_checksum},
     with_network,
 };
 use crate::{
@@ -18,6 +18,8 @@ const UDP_HEADER: usize = 8;
 pub enum SocketType {
     Stream,
     Datagram,
+    /// Only questions of `ping`, and their answers.
+    Ping,
     RawIcmp,
 }
 
@@ -59,6 +61,8 @@ pub struct SocketRecv {
     /// The length of the datagram, of which the rest is lost.
     pub full_len: usize,
     pub peer: Option<SocketAddress>,
+    /// How many more routers the message could have passed, if the program wants to know.
+    pub hops: Option<u8>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -89,7 +93,8 @@ impl Socket {
                 return Ok((id, network.tcp.event(id)?));
             }
             let id = network.datagrams.open(match kind {
-                SocketType::RawIcmp => datagram::Kind::Icmp,
+                SocketType::Ping => datagram::Kind::Ping,
+                SocketType::RawIcmp => datagram::Kind::RawIcmp,
                 _ => datagram::Kind::Udp,
             })?;
             Ok((id, network.datagrams.event(id)?))
@@ -123,7 +128,7 @@ impl Socket {
     pub fn bind(&self, address: SocketAddress) -> Result<()> {
         with_network(|network, _| {
             let ip = address.ip;
-            if !ip.is_unspecified() && !ip.is_broadcast() && !network.interface.is_own(ip) {
+            if !ip.is_unspecified() && !ip.is_broadcast() && !network.links.is_own(ip) {
                 return Err(SocketError::NotOwnAddress);
             }
             if self.is_stream() {
@@ -149,7 +154,7 @@ impl Socket {
         }
         let is_connecting = self.options.lock().is_connecting;
         let result = with_network(|network, now| {
-            let source = network.interface.source_for(to.ip);
+            let source = network.links.source_for(to.ip);
             let source = source.ok_or(SocketError::NoNetwork)?;
             if !self.is_stream() {
                 return network.datagrams.connect(self.id, source, to);
@@ -202,10 +207,7 @@ impl Socket {
         }
         with_network(|network, now| match self.kind {
             SocketType::Stream => network.tcp.write(self.id, data),
-            kind => {
-                let is_icmp = kind == SocketType::RawIcmp;
-                network.send_datagram(self.id, is_icmp, to, data, now)
-            }
+            kind => network.send_datagram(self.id, kind, to, data, now),
         })
     }
 
@@ -221,8 +223,10 @@ impl Socket {
                     len,
                     full_len: len,
                     peer,
+                    hops: None,
                 });
             }
+            let tells_hops = network.datagrams.tells_hops(self.id)?;
             network.datagrams.read(self.id, peeks, |message| {
                 let len = message.payload.len().min(output.len());
                 output[..len].copy_from_slice(&message.payload[..len]);
@@ -230,6 +234,7 @@ impl Socket {
                     len,
                     full_len: message.payload.len(),
                     peer: Some(message.from),
+                    hops: tells_hops.then_some(message.hops),
                 }
             })
         });
@@ -238,6 +243,7 @@ impl Socket {
                 len: 0,
                 full_len: 0,
                 peer: None,
+                hops: None,
             }),
             result => result,
         }
@@ -323,6 +329,36 @@ impl Socket {
         })
     }
 
+    /// How many routers its messages may pass. Those of streams always may the usual number.
+    pub fn hops(&self) -> Result<u8> {
+        if self.is_stream() {
+            return Ok(USUAL_HOPS);
+        }
+        with_network(|network, _| network.datagrams.hops(self.id))
+    }
+
+    pub fn set_hops(&self, hops: u8) -> Result<()> {
+        if self.is_stream() {
+            return Err(SocketError::NotSupported);
+        }
+        with_network(|network, _| network.datagrams.set_hops(self.id, hops))
+    }
+
+    /// Whether received messages say how many routers they could still have passed.
+    pub fn tells_hops(&self) -> Result<bool> {
+        if self.is_stream() {
+            return Ok(false);
+        }
+        with_network(|network, _| network.datagrams.tells_hops(self.id))
+    }
+
+    pub fn set_tells_hops(&self, tells_hops: bool) -> Result<()> {
+        if self.is_stream() {
+            return Err(SocketError::NotSupported);
+        }
+        with_network(|network, _| network.datagrams.set_tells_hops(self.id, tells_hops))
+    }
+
     /// Makes a stream send small pieces at once.
     pub fn set_prompt(&self, is_prompt: bool) -> Result<()> {
         if !self.is_stream() {
@@ -382,7 +418,7 @@ impl Network {
     fn send_datagram(
         &mut self,
         id: usize,
-        is_icmp: bool,
+        kind: SocketType,
         to: Option<SocketAddress>,
         data: &[u8],
         now: u64,
@@ -395,7 +431,7 @@ impl Network {
         if to.ip.is_unspecified() {
             to.ip = Ipv4Addr::LOOPBACK;
         }
-        let source = self.interface.source_for(to.ip);
+        let source = self.links.source_for(to.ip);
         let source = source.ok_or(SocketError::NoNetwork)?;
         self.datagrams.ensure_port(id)?;
         let local = self.datagrams.local(id)?;
@@ -404,31 +440,42 @@ impl Network {
         } else {
             local.ip
         };
-        let header = if is_icmp { 0 } else { UDP_HEADER };
-        if header + data.len() > self.interface.largest_content(to.ip) {
+        let header = if kind == SocketType::Datagram {
+            UDP_HEADER
+        } else {
+            0
+        };
+        if header + data.len() > self.links.largest_content(to.ip) {
             return Err(SocketError::TooLong);
         }
-        let content = if is_icmp {
-            // Kind, code, and checksum.
-            if data.len() < 4 {
-                return Err(SocketError::Invalid);
+        let content = match kind {
+            SocketType::Ping => {
+                let mut message = data.to_vec();
+                let [ICMP_ECHO_REQUEST, 0, _, _, high, low, _, _, ..] = message.as_mut_slice()
+                else {
+                    return Err(SocketError::Invalid);
+                };
+                [*high, *low] = local.port.to_be_bytes();
+                set_icmp_checksum(&mut message);
+                Content::Icmp(message)
             }
-            Content::Icmp(data.to_vec())
-        } else if to.port == 0 {
-            return Err(SocketError::Invalid);
-        } else {
-            Content::Udp {
+            // Kind, code, and checksum.
+            SocketType::RawIcmp if data.len() < 4 => return Err(SocketError::Invalid),
+            SocketType::RawIcmp => Content::Icmp(data.to_vec()),
+            _ if to.port == 0 => return Err(SocketError::Invalid),
+            _ => Content::Udp {
                 from: local.port,
                 to: to.port,
                 payload: data.to_vec(),
-            }
+            },
         };
         let packet = Packet {
             from,
             to: to.ip,
+            hops: self.datagrams.hops(id)?,
             content,
         };
-        self.interface.send(packet, now);
+        self.links.send(packet, now);
         Ok(data.len())
     }
 }

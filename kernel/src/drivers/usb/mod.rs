@@ -3,9 +3,9 @@
 mod keyboard;
 mod xhci;
 
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 
-use super::pci;
+use super::{devices, pci};
 use crate::sync::spinlock::SpinLock;
 
 const CLASS_XHCI: u32 = 0x0c_03_30;
@@ -23,14 +23,11 @@ pub fn init() {
             continue;
         }
         match xhci::Controller::start(&device) {
-            Ok(controller) => controllers.push(controller),
-            Err(error) => crate::println!(
-                "USB controller {:02x}:{:02x}.{}: {}.",
-                device.bus,
-                device.slot,
-                device.func,
-                error
-            ),
+            Ok(controller) => {
+                devices::report(&device, "xhci", Ok(String::new()));
+                controllers.push(controller);
+            }
+            Err(error) => devices::report(&device, "xhci", Err(error)),
         }
     }
     *CONTROLLERS.lock() = controllers;

@@ -1,4 +1,4 @@
-//! The ext2 filesystem on the system disk or on a partition of it.
+//! The ext2 filesystem on a disk or on a partition of it.
 //!
 //! Files are known by their inode number here. Paths, permissions, and open
 //! files are the business of `vfs`.
@@ -9,7 +9,7 @@
 //! behind is space that belongs to no file, and a wrong count of free blocks,
 //! which the next mount corrects.
 
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 
 use super::node::{
     DirectoryEntry, FsResult, Ino, NAME_MAX, NewContent, NewNode, NewTimes, NodeInfo, NodeKind,
@@ -17,7 +17,7 @@ use super::node::{
 };
 use crate::{
     security::{FileMetadata, FileMode},
-    storage::block,
+    storage::block::{BlockError, Disk},
 };
 
 /// Directory entries that store the type of the file.
@@ -56,6 +56,7 @@ const S_IFLNK: u16 = 0o120000;
 const S_IFSOCK: u16 = 0o140000;
 
 pub struct Ext2Fs {
+    disk: Arc<Disk>,
     start_sector: u64,
     block_size: usize,
     blocks_count: u32,
@@ -205,11 +206,19 @@ impl Inode {
     }
 }
 
+fn failed(error: BlockError) -> VfsError {
+    match error {
+        BlockError::IoError => VfsError::Io,
+        BlockError::ReadOnly => VfsError::ReadOnly,
+    }
+}
+
 impl Ext2Fs {
-    /// Opens the filesystem that starts at a sector and may use `sectors`.
-    pub fn mount(start_sector: u64, sectors: u64) -> FsResult<Self> {
+    /// Opens the filesystem that starts at a sector of a disk and may use `sectors`.
+    pub fn mount(disk: Arc<Disk>, start_sector: u64, sectors: u64) -> FsResult<Self> {
         let mut superblock = [0u8; 1024];
-        block::read_sectors(start_sector + 2, 2, &mut superblock).map_err(|_| VfsError::Io)?;
+        disk.read_sectors(start_sector + 2, &mut superblock)
+            .map_err(|_| VfsError::Io)?;
         if le_u16(&superblock, 56) != MAGIC {
             return Err(VfsError::Invalid);
         }
@@ -257,6 +266,7 @@ impl Ext2Fs {
         }
 
         let mut fs = Self {
+            disk,
             start_sector,
             block_size,
             blocks_count,
@@ -354,7 +364,7 @@ impl Ext2Fs {
     pub fn sync(&mut self, clean: bool) -> FsResult<()> {
         self.save_counts()?;
         self.write_superblock(clean)?;
-        block::flush().map_err(|_| VfsError::Io)
+        self.disk.flush().map_err(|_| VfsError::Io)
     }
 
     pub fn root(&self) -> Ino {
@@ -1621,7 +1631,9 @@ impl Ext2Fs {
     fn write_superblock(&self, clean: bool) -> FsResult<()> {
         let sector = self.start_sector + 2;
         let mut superblock = [0u8; 1024];
-        block::read_sectors(sector, 2, &mut superblock).map_err(|_| VfsError::Io)?;
+        self.disk
+            .read_sectors(sector, &mut superblock)
+            .map_err(|_| VfsError::Io)?;
         put_u32(&mut superblock, 12, self.free_blocks());
         put_u32(&mut superblock, 16, self.free_inodes());
         put_u32(&mut superblock, 48, (now() / NANOS) as u32);
@@ -1636,7 +1648,7 @@ impl Ext2Fs {
             let features = le_u32(&superblock, 100) | RO_COMPAT_LARGE_FILE;
             put_u32(&mut superblock, 100, features);
         }
-        block::write_sectors(sector, 2, &superblock).map_err(|_| VfsError::Io)
+        self.disk.write_sectors(sector, &superblock).map_err(failed)
     }
 
     // The disk
@@ -1651,22 +1663,23 @@ impl Ext2Fs {
     }
 
     fn read_blocks(&self, first: u32, output: &mut [u8]) -> FsResult<()> {
-        let (sector, count) = self.sectors(first, output.len())?;
-        block::read_sectors(sector, count, output).map_err(|_| VfsError::Io)
+        let sector = self.sector(first, output.len())?;
+        self.disk
+            .read_sectors(sector, output)
+            .map_err(|_| VfsError::Io)
     }
 
     /// `input` must be kernel memory: a disk controller reads it.
     fn write_blocks(&self, first: u32, input: &[u8]) -> FsResult<()> {
-        let (sector, count) = self.sectors(first, input.len())?;
-        block::write_sectors(sector, count, input).map_err(|_| VfsError::Io)
+        let sector = self.sector(first, input.len())?;
+        self.disk.write_sectors(sector, input).map_err(failed)
     }
 
-    fn sectors(&self, first: u32, len: usize) -> FsResult<(u64, u32)> {
+    fn sector(&self, first: u32, len: usize) -> FsResult<u64> {
         if len % self.block_size != 0 || !self.holds(first, len / self.block_size) {
             return Err(VfsError::Io);
         }
-        let sector = self.start_sector + u64::from(first) * u64::from(self.sectors_per_block());
-        Ok((sector, (len / 512) as u32))
+        Ok(self.start_sector + u64::from(first) * u64::from(self.sectors_per_block()))
     }
 }
 

@@ -1,11 +1,15 @@
 //! What every filesystem has in common.
 
-use alloc::string::String;
+use alloc::{string::String, sync::Arc};
 use core::fmt;
 
 use crate::{
     process::OpenPlace,
     security::{FileMetadata, GroupId, UserId},
+    storage::{
+        block::{self, Disk},
+        partitions::Partition,
+    },
 };
 
 /// Number of a file within its filesystem.
@@ -41,14 +45,40 @@ pub enum DeviceKind {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BlockDevice {
+    /// The position in the list of `storage::block`.
+    pub disk: usize,
+    /// 0 for the whole disk.
+    pub partition: u32,
     pub start_sector: u64,
     pub sector_count: u64,
 }
 
 impl BlockDevice {
-    /// Major and minor number. The start tells the disk (0) and its partitions apart.
+    pub fn whole(disk: &Disk) -> Self {
+        Self {
+            disk: disk.index,
+            partition: 0,
+            start_sector: 0,
+            sector_count: disk.sectors,
+        }
+    }
+
+    pub fn partition(disk: &Disk, partition: &Partition) -> Self {
+        Self {
+            disk: disk.index,
+            partition: partition.number,
+            start_sector: partition.start,
+            sector_count: partition.sectors,
+        }
+    }
+
+    pub fn disk(&self) -> FsResult<Arc<Disk>> {
+        block::get(self.disk).ok_or(VfsError::NoDevice)
+    }
+
+    /// Major and minor number.
     pub fn number(&self) -> (u32, u32) {
-        (8, (self.start_sector / 8) as u32 & 0xf_ffff)
+        block::get(self.disk).map_or((0, 0), |disk| disk.number(self.partition))
     }
 
     pub fn len(&self) -> u64 {

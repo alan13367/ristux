@@ -1,4 +1,4 @@
-//! The network: IPv4 with ICMP, UDP, and TCP, over a card and within this computer, and
+//! The network: IPv4 with ICMP, UDP, and TCP, over network cards and within this computer, and
 //! UNIX sockets.
 //!
 //! Everything about internet sockets is in one `Network` behind one lock. `run` handles
@@ -6,25 +6,22 @@
 //! regularly in between.
 
 mod datagram;
-mod device;
 mod dhcp;
 mod interface;
+mod links;
 pub mod report;
 pub mod socket;
 mod tcp;
 mod test;
 pub mod unix;
 
-use alloc::{string::String, vec::Vec};
-use core::{
-    fmt::{self, Write},
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use alloc::{boxed::Box, string::String, vec::Vec};
+use core::fmt;
 
 use self::{
     datagram::Datagrams,
-    device::Device,
-    interface::{Content, Interface, Packet},
+    interface::{Content, Packet},
+    links::Links,
     tcp::{Route, TcpStack},
 };
 use crate::{
@@ -39,7 +36,10 @@ const ICMP_ECHO_REQUEST: u8 = 8;
 const MAX_PACKETS: usize = 256;
 const MAX_ROUNDS: usize = 64;
 
-static NETWORK: SpinLock<Network> = SpinLock::new(Network::new(Device::None));
+pub use interface::USUAL_HOPS;
+pub use links::Card;
+
+static NETWORK: SpinLock<Network> = SpinLock::new(Network::new());
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MacAddr(pub [u8; 6]);
@@ -144,18 +144,16 @@ const POLL_PAUSE: u64 = 10;
 struct Network {
     /// When the network thread wakes up, if nobody wakes it.
     wakes_at: u64,
-    interface: Interface,
-    dhcp: dhcp::Client,
+    links: Links,
     tcp: TcpStack,
     datagrams: Datagrams,
 }
 
 impl Network {
-    const fn new(device: Device) -> Self {
+    const fn new() -> Self {
         Self {
             wakes_at: 0,
-            interface: Interface::new(device),
-            dhcp: dhcp::Client::new(),
+            links: Links::new(),
             tcp: TcpStack::new(),
             datagrams: Datagrams::new(),
         }
@@ -163,42 +161,42 @@ impl Network {
 
     /// When `check_time` has something to do, or the end of time.
     fn deadline(&self, now: u64) -> u64 {
-        [
-            self.interface.deadline(now),
-            self.tcp.deadline(),
-            self.dhcp.deadline(),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-        .unwrap_or(u64::MAX)
+        let cards = self
+            .links
+            .iter()
+            .flat_map(|link| [link.interface.deadline(now), link.dhcp.deadline()]);
+        let all = cards.chain([self.tcp.deadline()]);
+        all.flatten().min().unwrap_or(u64::MAX)
     }
 
     /// Handles what has arrived, and sends what may be sent now.
     fn run(&mut self, now: u64) {
-        self.interface.flush();
+        for link in self.links.iter_mut() {
+            link.interface.flush();
+        }
         for _ in 0..MAX_ROUNDS {
             let mut count = 0;
             while count < MAX_PACKETS
-                && let Some(packet) = self.interface.receive(now)
+                && let Some((card, packet)) = self.links.receive(now)
             {
-                self.receive(packet, now);
+                self.receive(card, packet, now);
                 count += 1;
             }
-            let interface = &mut self.interface;
+            let links = &mut self.links;
             self.tcp.transmit(now, &mut |route, segment| {
                 let packet = Packet {
                     from: route.local.ip,
                     to: route.remote.ip,
+                    hops: USUAL_HOPS,
                     content: Content::Tcp(segment),
                 };
-                interface.send(packet, now);
+                links.send(packet, now);
             });
-            for address in self.interface.take_unreachable() {
+            for address in self.links.take_unreachable() {
                 self.tcp.fail_opening(address);
             }
             // More from the card can wait, but not what a program sent to another one.
-            if !self.interface.has_looped() {
+            if !self.links.has_looped() {
                 break;
             }
         }
@@ -206,20 +204,22 @@ impl Network {
 
     /// Does what becomes due without a packet. To be called regularly.
     fn check_time(&mut self, now: u64) {
-        self.interface.check_time(now);
         self.tcp.check_time(now);
-        let Some(mac) = self.interface.mac() else {
-            return;
-        };
-        let has_link = self.interface.has_link();
-        let interface = &mut self.interface;
-        let is_taken = || interface.end_probe();
-        let actions = self.dhcp.step(now, has_link, mac, random_u32, is_taken);
-        self.act(actions, now);
+        for index in 0..self.links.len() {
+            let link = self.links.at(index);
+            let interface = &mut link.interface;
+            interface.check_time(now);
+            let has_link = interface.check_link();
+            let mac = interface.mac();
+            let is_taken = || interface.end_probe();
+            let actions = link.dhcp.step(now, has_link, mac, random_u32, is_taken);
+            self.act(index, actions, now);
+        }
     }
 
-    /// Does what the search for an address needs.
-    fn act(&mut self, actions: Vec<dhcp::Action>, now: u64) {
+    /// Does what the search for an address needs, for the card at a position.
+    fn act(&mut self, index: usize, actions: Vec<dhcp::Action>, now: u64) {
+        let link = self.links.at(index);
         for action in actions {
             match action {
                 dhcp::Action::Send(from, to, payload) => {
@@ -228,24 +228,45 @@ impl Network {
                         to: dhcp::SERVER_PORT,
                         payload,
                     };
-                    self.interface.send(Packet { from, to, content }, now);
+                    let packet = Packet {
+                        from,
+                        to,
+                        hops: USUAL_HOPS,
+                        content,
+                    };
+                    link.interface.send(packet, now);
                 }
-                dhcp::Action::Probe(ip) => self.interface.start_probe(ip),
+                dhcp::Action::Probe(ip) => link.interface.start_probe(ip),
                 dhcp::Action::Configure(settings) => {
-                    self.interface.configure(settings);
+                    link.interface.configure(settings);
+                    let name = link.name();
                     match settings {
-                        Some(settings) => {
-                            crate::serial_println!("Network: this computer is {}.", settings.ip)
+                        Some(settings) => crate::serial_println!(
+                            "Network: this computer is {} on {}.",
+                            settings.ip,
+                            name
+                        ),
+                        None => {
+                            crate::serial_println!("Network: the address of {} has expired.", name)
                         }
-                        None => crate::serial_println!("Network: the address has expired."),
                     }
                 }
             }
         }
     }
 
-    fn receive(&mut self, packet: Packet, now: u64) {
-        let Packet { from, to, content } = packet;
+    /// Handles a packet from the card at a position, or from this computer.
+    fn receive(&mut self, card: Option<usize>, packet: Packet, now: u64) {
+        if let Content::Icmp(message) = &packet.content {
+            self.receive_icmp(&packet, message, now);
+            return;
+        }
+        let Packet {
+            from,
+            to,
+            hops,
+            content,
+        } = packet;
         match content {
             Content::Tcp(segment) => {
                 let route = Route {
@@ -266,14 +287,15 @@ impl Network {
                 payload,
             } => {
                 if (source, destination) == (dhcp::SERVER_PORT, dhcp::CLIENT_PORT)
-                    && !from.is_loopback()
-                    && let Some(mac) = self.interface.mac()
+                    && let Some(index) = card
                 {
-                    let actions = self.dhcp.receive(from, &payload, mac, now);
-                    self.act(actions, now);
+                    let link = self.links.at(index);
+                    let mac = link.interface.mac();
+                    let actions = link.dhcp.receive(from, &payload, mac, now);
+                    self.act(index, actions, now);
                     return;
                 }
-                let is_for_all = !self.interface.is_own(to);
+                let is_for_all = !self.links.is_own(to);
                 let from = SocketAddress {
                     ip: from,
                     port: source,
@@ -282,27 +304,28 @@ impl Network {
                     ip: to,
                     port: destination,
                 };
-                self.datagrams.receive_udp(from, to, is_for_all, &payload);
+                self.datagrams
+                    .receive_udp(from, to, is_for_all, hops, &payload);
             }
-            Content::Icmp(bytes) => self.receive_icmp(from, to, bytes, now),
+            Content::Icmp(_) => {}
         }
     }
 
-    fn receive_icmp(&mut self, from: Ipv4Addr, to: Ipv4Addr, mut bytes: Vec<u8>, now: u64) {
-        if bytes.first() != Some(&ICMP_ECHO_REQUEST) {
-            self.datagrams.receive_icmp(from, to, &bytes);
+    fn receive_icmp(&mut self, packet: &Packet, message: &[u8], now: u64) {
+        self.datagrams.receive_icmp(packet, message);
+        if message.first() != Some(&ICMP_ECHO_REQUEST) {
             return;
         }
-        bytes[0] = ICMP_ECHO_REPLY;
-        bytes[2..4].fill(0);
-        let sum = interface::checksum(&[&bytes]);
-        bytes[2..4].copy_from_slice(&sum.to_be_bytes());
+        let mut answer = Vec::from(message);
+        answer[0] = ICMP_ECHO_REPLY;
+        interface::set_icmp_checksum(&mut answer);
         let answer = Packet {
-            from: to,
-            to: from,
-            content: Content::Icmp(bytes),
+            from: packet.to,
+            to: packet.from,
+            hops: USUAL_HOPS,
+            content: Content::Icmp(answer),
         };
-        self.interface.send(answer, now);
+        self.links.send(answer, now);
     }
 }
 
@@ -325,11 +348,8 @@ pub fn wake() {
     sched::notify(Event::Network);
 }
 
-/// How often the card has interrupted.
-static INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
-
+/// What the interrupts of network cards do.
 pub fn card_interrupt() {
-    INTERRUPTS.fetch_add(1, Ordering::Relaxed);
     wake();
 }
 
@@ -351,11 +371,17 @@ fn unused_port(is_used: impl Fn(u16) -> bool) -> Option<u16> {
 
 pub fn init() {
     test::run();
-    let device = Device::probe();
-    if device.mac().is_none() {
+    crate::drivers::devices::start_cards();
+    if NETWORK.lock().links.len() == 0 {
         crate::println!("Network: no supported card, only connections within this computer.");
     }
-    NETWORK.lock().interface = Interface::new(device);
+}
+
+/// Puts a card into use, and returns its name.
+pub fn add_card(card: Box<dyn Card>) -> String {
+    let name = NETWORK.lock().links.add(card);
+    wake();
+    name
 }
 
 /// Starts the thread that handles what arrives, and what is due.
@@ -366,39 +392,28 @@ pub fn start() {
 }
 
 extern "C" fn serve(_: usize) {
-    /// How many interrupts may get lost before nobody waits for them any more.
-    const MOST_LOST: usize = 3;
-    let mut lost = 0;
-    let mut interrupts = 0;
     let mut was_woken = true;
     loop {
         let changes = sched::changes(Event::Network);
         let now = crate::time::uptime_millis();
-        let count = INTERRUPTS.load(Ordering::Relaxed);
-        if count != interrupts {
-            interrupts = count;
-            lost = 0;
-        }
         let deadline = {
             let mut network = NETWORK.lock();
-            // None is needed while this runs.
-            if network.interface.listen(false) && !was_woken && network.interface.has_interrupts() {
-                lost += 1;
-                if lost == MOST_LOST {
-                    crate::println!("Network: the card gives no interrupts.");
-                }
+            // No interrupts are needed while this runs.
+            for link in network.links.iter_mut() {
+                link.interface.stop_listening(was_woken);
             }
             network.check_time(now);
             network.run(now);
-            let has_interrupts = network.interface.has_interrupts() && lost < MOST_LOST;
-            let longest = if has_interrupts {
-                LONGEST_SLEEP
-            } else {
-                POLL_PAUSE
-            };
-            let has_more = network.interface.listen(true);
-            // More has arrived, or did not fit into one round.
-            let pause = if has_more { 0 } else { longest };
+            let mut pause = LONGEST_SLEEP;
+            for link in network.links.iter_mut() {
+                let interface = &mut link.interface;
+                if interface.listen() {
+                    // More has arrived, or did not fit into one round.
+                    pause = 0;
+                } else if !interface.has_interrupts() {
+                    pause = pause.min(POLL_PAUSE);
+                }
+            }
             network.wakes_at = network.deadline(now).min(now + pause);
             network.wakes_at
         };
@@ -444,52 +459,12 @@ pub struct NetStats {
 
 pub fn stats() -> NetStats {
     let network = NETWORK.lock();
+    let cards = || network.links.iter().map(|link| &link.interface);
     NetStats {
-        rx_frames: network.interface.received.packets,
-        tx_frames: network.interface.sent.packets,
-        arp_entries: network.interface.neighbor_count(),
+        rx_frames: cards().map(|card| card.received.packets).sum(),
+        tx_frames: cards().map(|card| card.sent.packets).sum(),
+        arp_entries: cards().map(|card| card.neighbor_count()).sum(),
         tcp_sockets: network.tcp.count(),
         datagram_sockets: network.datagrams.count(),
     }
-}
-
-/// The text of `/proc/netinfo`, for people.
-pub fn describe() -> String {
-    let stats = stats();
-    let (mac, settings, status) = {
-        let network = NETWORK.lock();
-        let interface = &network.interface;
-        (interface.mac(), interface.settings(), network.dhcp.status())
-    };
-    let status = if mac.is_some() { status } else { "no_card" };
-    let mut text = String::from("Interface: eth0\n");
-    let mut line = |name: &str, value: Option<&dyn fmt::Display>| {
-        // Writing to a string cannot fail.
-        let _ = match value {
-            Some(value) => writeln!(text, "{name}: {value}"),
-            None => writeln!(text, "{name}: none"),
-        };
-    };
-    fn shown<T: fmt::Display>(value: &Option<T>) -> Option<&dyn fmt::Display> {
-        value.as_ref().map(|value| value as &dyn fmt::Display)
-    }
-    line("MAC Address", shown(&mac));
-    line("IP Address", shown(&settings.map(|settings| settings.ip)));
-    line(
-        "Subnet Mask",
-        shown(&settings.map(|settings| settings.mask)),
-    );
-    line(
-        "Default Gateway",
-        shown(&settings.and_then(|settings| settings.gateway)),
-    );
-    line(
-        "DNS Server",
-        shown(&settings.and_then(|settings| settings.names)),
-    );
-    line("DHCP Status", Some(&status));
-    line("Rx Frames", Some(&stats.rx_frames));
-    line("Tx Frames", Some(&stats.tx_frames));
-    line("Arp Cache Entries", Some(&stats.arp_entries));
-    text
 }
