@@ -32,7 +32,10 @@ pub enum Event {
     /// The child of a `vfork` no longer uses the memory of its parent.
     Memory(Pid),
     /// An address of a program, in the page tables at `root`.
-    Futex { root: usize, addr: usize },
+    Futex {
+        root: usize,
+        addr: usize,
+    },
     /// The next alarm of a program is a different one.
     Alarm,
     /// Somebody has set the wall clock.
@@ -41,8 +44,11 @@ pub enum Event {
     Disk,
     /// Something for the network thread: from the card, or a time that is due earlier.
     Network,
-    /// The same for the thread that serves keyboards.
+    /// The same for the threads that repeat keys, handle events of USB, and set up what is
+    /// plugged in there.
     Input,
+    Usb,
+    UsbPorts,
     /// A mutex, by its address, was given back.
     Mutex(usize),
     #[allow(dead_code)]
@@ -66,6 +72,8 @@ impl Event {
             Self::Disk => (14, 0),
             Self::Network => (14, 1),
             Self::Input => (14, 2),
+            Self::Usb => (14, 3),
+            Self::UsbPorts => (14, 4),
             Self::Special(id) => (11, id),
             Self::Memory(pid) => (12, pid as usize),
         };

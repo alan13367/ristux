@@ -27,7 +27,11 @@ fn run() {
     ensure(stats.heap.used_bytes > 0, "heap self-test did not allocate");
     ensure(
         crate::drivers::usb::self_test(),
-        "USB keyboard report self-test failed",
+        "USB self-test failed: input reports or network blocks",
+    );
+    ensure(
+        crate::drivers::ps2::self_test(),
+        "PS/2 scancode self-test failed",
     );
     ensure(
         crate::power::self_test(),

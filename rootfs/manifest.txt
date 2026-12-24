@@ -40,6 +40,7 @@ file /bin/fs_check ../build/userland/fs_check.elf
 file /bin/proc_check ../build/userland/proc_check.elf
 file /bin/ipc_check ../build/userland/ipc_check.elf
 file /bin/tty_check ../build/userland/tty_check.elf
+file /bin/input_check ../build/userland/input_check.elf
 file /bin/net_check ../build/userland/net_check.elf
 file /bin/mem_check ../build/userland/mem_check.elf
 file /bin/sys_check ../build/userland/sys_check.elf
@@ -104,6 +105,7 @@ link /bin/killall small
 link /bin/lsblk small
 link /bin/lscpu small
 link /bin/lspci small
+link /bin/lsusb small
 link /bin/mountpoint small
 link /bin/nc small
 link /bin/pstree small
@@ -321,6 +323,7 @@ package fs_check 0.1.0 /bin/fs_check
 package proc_check 0.1.0 /bin/proc_check
 package ipc_check 0.1.0 /bin/ipc_check
 package tty_check 0.1.0 /bin/tty_check
+package input_check 0.1.0 /bin/input_check
 package net_check 0.1.0 /bin/net_check
 package mem_check 0.1.0 /bin/mem_check
 package sys_check 0.1.0 /bin/sys_check

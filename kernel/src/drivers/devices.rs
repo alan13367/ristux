@@ -158,6 +158,9 @@ fn place(device: &pci::PciDevice) -> String {
 ///
 /// - `pci`, the place, the number, the class, the driver, the state, the names of what the
 ///   driver has found or what is wrong, the revision, and the number of the subsystem,
+/// - `usb`, the place, the number, the class, the drivers, the state, what is wrong, the
+///   version, the speed in Mbit/s, its number on the bus, and the names of the maker and the
+///   product,
 /// - `disk`, the name, the device number, the sectors, the bus, `rw` or `ro`, and the model.
 pub fn list() -> String {
     let mut text = String::new();
@@ -187,6 +190,7 @@ pub fn list() -> String {
         );
     }
     drop(reports);
+    super::usb::list(&mut text);
     for disk in block::all() {
         let (major, minor) = disk.number(0);
         let _ = writeln!(

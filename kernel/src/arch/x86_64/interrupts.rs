@@ -47,7 +47,7 @@ pub fn init() {
         }
         crate::println!("PIC remapped; PIT and keyboard interrupts enabled.");
     }
-    crate::drivers::keyboard::init_controller();
+    crate::drivers::ps2::init();
     crate::drivers::serial::start_terminal();
     instructions::enable_interrupts();
 }
@@ -72,8 +72,7 @@ pub fn timer_interrupt() {
 }
 
 pub fn keyboard_interrupt() {
-    let scancode = unsafe { port::inb(0x60) };
-    crate::drivers::keyboard::receive(scancode);
+    crate::drivers::ps2::interrupt();
     end_of_interrupt(1);
 }
 

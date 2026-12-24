@@ -3,7 +3,7 @@
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
     ptr,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use super::{cache::Cache, partitions};
@@ -21,7 +21,9 @@ pub const SECTOR: usize = 512;
 /// Bytes written to the disk at a time by `write_bytes`.
 const MAX_TRANSFER: usize = 64 * 1024;
 
+/// Also those that were unplugged, as long as something still uses them.
 static DISKS: SpinLock<Vec<Arc<Disk>>> = SpinLock::new(Vec::new());
+static NEXT_INDEX: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum BlockError {
@@ -51,6 +53,7 @@ pub enum Bus {
     VirtIo,
     Sata,
     Nvme { controller: u32, namespace: u32 },
+    Usb,
 }
 
 impl Bus {
@@ -60,6 +63,7 @@ impl Bus {
             Self::VirtIo => "virtio",
             Self::Sata => "sata",
             Self::Nvme { .. } => "nvme",
+            Self::Usb => "usb",
         }
     }
 }
@@ -76,7 +80,7 @@ pub struct Found {
 }
 
 pub struct Disk {
-    /// The position in the list, which never changes.
+    /// No other disk ever gets the same one.
     pub index: usize,
     /// Without `/dev/`, for example `sda`.
     pub name: String,
@@ -87,6 +91,7 @@ pub struct Disk {
     pub model: String,
     pub identity: Option<Box<[u8; SECTOR]>>,
     is_read_only: AtomicBool,
+    is_gone: AtomicBool,
     /// Held for a whole transfer, so that the cache always matches the disk.
     work: Mutex<Work>,
 }
@@ -99,22 +104,24 @@ struct Work {
 
 /// Gives a disk its name. The name is also what is returned.
 pub fn add(found: Found) -> String {
+    let is_live = is_live();
     let mut disks = DISKS.lock();
-    let count = disks
-        .iter()
-        .filter(|disk| disk.bus.text() == found.bus.text())
-        .count();
-    let letter = || char::from(b'a' + (count % 26) as u8);
-    let minor = count as u32;
-    let (name, number) = match found.bus {
-        Bus::Memory => (format!("ram{count}"), (1, minor)),
-        Bus::VirtIo => (format!("vd{}", letter()), (254, minor * 16)),
-        Bus::Sata => (format!("sd{}", letter()), (8, minor * 16)),
+    disks.retain(|disk| !disk.is_gone() || Arc::strong_count(disk) > 1);
+    let name_for = |place: u32| match found.bus {
+        Bus::Memory => (format!("ram{place}"), (1, place)),
+        Bus::VirtIo => (format!("vd{}", letters(place)), (254, place * 16)),
+        Bus::Sata | Bus::Usb => (format!("sd{}", letters(place)), (8, place * 16)),
         Bus::Nvme {
             controller,
             namespace,
-        } => (format!("nvme{controller}n{namespace}"), (259, minor * 16)),
+        } => (format!("nvme{controller}n{namespace}"), (259, place * 16)),
     };
+    // The first place whose number is free.
+    let is_free = |number| disks.iter().all(|disk| disk.number != number);
+    let mut places = (0..).map(name_for);
+    let (name, number) = places
+        .find(|(_, number)| is_free(*number))
+        .expect("there are always more names");
     crate::println!(
         "Disk /dev/{}: {}, {} MiB.",
         name,
@@ -125,7 +132,7 @@ pub fn add(found: Found) -> String {
         },
         found.sectors / 2048
     );
-    let index = disks.len();
+    let index = NEXT_INDEX.fetch_add(1, Ordering::Relaxed);
     let cache = (found.bus != Bus::Memory).then(Cache::new);
     disks.push(Arc::new(Disk {
         index,
@@ -135,7 +142,9 @@ pub fn add(found: Found) -> String {
         sectors: found.sectors,
         model: found.model,
         identity: found.identity,
-        is_read_only: AtomicBool::new(false),
+        // One that comes later is not for a system in memory either.
+        is_read_only: AtomicBool::new(is_live),
+        is_gone: AtomicBool::new(false),
         work: Mutex::new(
             Rank::DiskCache,
             Work {
@@ -147,12 +156,45 @@ pub fn add(found: Found) -> String {
     name
 }
 
+/// The letters of a disk: `a` to `z`, then `aa` and so on.
+fn letters(place: u32) -> String {
+    let last = char::from(b'a' + (place % 26) as u8);
+    match place / 26 {
+        0 => String::from(last),
+        more => format!("{}{last}", letters(more - 1)),
+    }
+}
+
+/// Forgets a disk that was unplugged. What still uses it gets errors from its driver.
+pub fn remove(name: &str) {
+    for disk in all() {
+        if disk.name == name {
+            disk.is_gone.store(true, Ordering::Relaxed);
+            crate::println!("Disk /dev/{} removed.", name);
+        }
+    }
+}
+
+/// Nobody can write to this disk, because it has a switch for that.
+pub fn protect(name: &str) {
+    for disk in all() {
+        if disk.name == name {
+            disk.set_read_only(true);
+        }
+    }
+}
+
 pub fn all() -> Vec<Arc<Disk>> {
-    DISKS.lock().clone()
+    let disks = DISKS.lock();
+    disks
+        .iter()
+        .filter(|disk| !disk.is_gone())
+        .cloned()
+        .collect()
 }
 
 pub fn get(index: usize) -> Option<Arc<Disk>> {
-    DISKS.lock().get(index).cloned()
+    all().into_iter().find(|disk| disk.index == index)
 }
 
 /// The disk that the system is on if nobody says which one: that in memory, or the first one.
@@ -230,6 +272,10 @@ impl Disk {
             true => format!("{}p{partition}", self.name),
             false => format!("{}{partition}", self.name),
         }
+    }
+
+    fn is_gone(&self) -> bool {
+        self.is_gone.load(Ordering::Relaxed)
     }
 
     pub fn is_read_only(&self) -> bool {

@@ -8,6 +8,7 @@ mod processes;
 mod system;
 mod top;
 mod tree;
+mod usb;
 
 use std::{
     env,
@@ -32,6 +33,7 @@ const COMMANDS: &[(&str, fn() -> Outcome)] = &[
     ("lsblk", disks::lsblk),
     ("lscpu", system::lscpu),
     ("lspci", hardware::lspci),
+    ("lsusb", usb::lsusb),
     ("mountpoint", system::mountpoint),
     ("nc", net::nc),
     ("pstree", processes::pstree),

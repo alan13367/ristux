@@ -214,7 +214,8 @@ pub(super) fn errno(err: VfsError) -> i64 {
         VfsError::ReadOnly => EROFS,
         VfsError::Busy => EBUSY,
         // Something that has no use for open files.
-        VfsError::IsOpen(_) | VfsError::IsText(_) => EINVAL,
+        VfsError::IsOpen(_) | VfsError::IsText(_) | VfsError::IsInput(_) => EINVAL,
+        VfsError::Gone => ENODEV,
         VfsError::TextBusy => ETXTBSY,
         VfsError::Deadlock => EDEADLK,
         VfsError::NoDevice => ENXIO,
@@ -1379,6 +1380,7 @@ fn device_number(kind: NodeKind) -> (u32, u32) {
         DeviceKind::Ptmx => (5, 2),
         DeviceKind::Block(device) => device.number(),
         DeviceKind::Keyboard => (13, 0),
+        DeviceKind::Input(number) => (13, 64 + number as u32),
         DeviceKind::Framebuffer => (29, 0),
         DeviceKind::PtySlave(number) => (136, number as u32),
     }

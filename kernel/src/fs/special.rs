@@ -1,13 +1,15 @@
 //! Open files that are nowhere in the tree of files: sockets, counters, timers, signals,
-//! and lists of watched files.
+//! lists of watched files, and the devices for input.
 
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
-    FsResult, NodeKind, Notices, PollReady, VfsError, counter::Counter, timer::Timer, watch::Watch,
+    DeviceKind, FsResult, NodeKind, Notices, PollReady, VfsError, counter::Counter, timer::Timer,
+    watch::Watch,
 };
 use crate::{
+    drivers::input::Reader,
     net::{socket, unix},
     process::SignalFile,
     sched::Event,
@@ -22,6 +24,7 @@ pub enum Special {
     Watch(Arc<Watch>),
     Notices(Arc<Notices>),
     Signals(Arc<SignalFile>),
+    Input(Arc<Reader>),
 }
 
 /// A number for something that threads wait for with `Event::Special`.
@@ -37,6 +40,7 @@ impl Special {
             Self::Timer(timer) => timer.read(output),
             Self::Notices(notices) => notices.read(output),
             Self::Signals(signals) => signals.read(output),
+            Self::Input(reader) => reader.read(output),
             // The system calls use the functions of sockets.
             Self::Internet(_) | Self::Unix(_) | Self::Watch(_) => Err(VfsError::Invalid),
         }
@@ -57,6 +61,7 @@ impl Special {
             Self::Timer(timer) => timer.poll(),
             Self::Notices(notices) => notices.poll(),
             Self::Signals(signals) => signals.poll(),
+            Self::Input(reader) => reader.poll(),
             Self::Watch(watch) => PollReady {
                 read: watch.has_ready(),
                 ..PollReady::default()
@@ -73,6 +78,7 @@ impl Special {
             Self::Timer(timer) => events.push(Event::Special(timer.id)),
             Self::Notices(notices) => events.push(notices.event()),
             Self::Signals(signals) => signals.add_events(events),
+            Self::Input(reader) => events.push(Event::Special(reader.id)),
             Self::Watch(watch) => watch.add_events(events),
         }
     }
@@ -90,10 +96,10 @@ impl Special {
     }
 
     pub fn kind(&self) -> NodeKind {
-        if self.is_socket() {
-            NodeKind::Socket
-        } else {
-            NodeKind::Fifo
+        match self {
+            Self::Internet(_) | Self::Unix(_) => NodeKind::Socket,
+            Self::Input(reader) => NodeKind::Device(DeviceKind::Input(reader.source.number)),
+            _ => NodeKind::Fifo,
         }
     }
 }

@@ -1,23 +1,10 @@
+//! What the console gets from all keyboards: scancodes as the first PCs had them.
+
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::{arch::x86_64::port, sync::spinlock::SpinLock};
+use crate::sync::spinlock::SpinLock;
 
 const BUFFER_LEN: usize = 64;
-
-const DATA: u16 = 0x60;
-const STATUS: u16 = 0x64;
-const COMMAND: u16 = 0x64;
-const OUTPUT_FULL: u8 = 1 << 0;
-const INPUT_FULL: u8 = 1 << 1;
-const READ_CONFIG: u8 = 0x20;
-const WRITE_CONFIG: u8 = 0x60;
-const ENABLE_KEYBOARD_PORT: u8 = 0xae;
-const KEYBOARD_INTERRUPT: u8 = 1 << 0;
-const KEYBOARD_CLOCK_OFF: u8 = 1 << 4;
-/// Makes the controller deliver scancode set 1, which the kernel decodes.
-const TRANSLATE: u8 = 1 << 6;
-const ENABLE_SCANNING: u8 = 0xf4;
-const MAX_POLLS: usize = 100_000;
 
 static SCANCODES: SpinLock<ScancodeBuffer> = SpinLock::new(ScancodeBuffer::new());
 
@@ -96,63 +83,4 @@ pub fn receive(scancode: u8) {
 #[allow(dead_code)]
 pub fn pop_scancode() -> Option<u8> {
     SCANCODES.lock().pop()
-}
-
-/// Sets up the PS/2 keyboard controller, which UEFI firmware may leave
-/// unconfigured. Must run with interrupts disabled.
-pub fn init_controller() {
-    // An absent controller reads as all ones.
-    if unsafe { port::inb(STATUS) } == 0xff {
-        crate::println!("No PS/2 keyboard controller.");
-        return;
-    }
-    drain();
-    let config = command(READ_CONFIG).then(read_data).flatten();
-    let configured = config.is_some_and(|config| {
-        let config = (config | KEYBOARD_INTERRUPT | TRANSLATE) & !KEYBOARD_CLOCK_OFF;
-        command(WRITE_CONFIG) && send_data(config) && command(ENABLE_KEYBOARD_PORT)
-    });
-    if !configured {
-        crate::println!("PS/2 keyboard controller does not respond.");
-        return;
-    }
-    // The answer is only an acknowledgement; without a keyboard there is none.
-    if send_data(ENABLE_SCANNING) {
-        let _ = read_data();
-    }
-    drain();
-    crate::println!("PS/2 keyboard controller ready.");
-}
-
-fn wait_status(mask: u8, value: u8) -> bool {
-    (0..MAX_POLLS).any(|_| unsafe { port::inb(STATUS) } & mask == value)
-}
-
-fn command(value: u8) -> bool {
-    let ready = wait_status(INPUT_FULL, 0);
-    if ready {
-        unsafe { port::outb(COMMAND, value) };
-    }
-    ready
-}
-
-fn send_data(value: u8) -> bool {
-    let ready = wait_status(INPUT_FULL, 0);
-    if ready {
-        unsafe { port::outb(DATA, value) };
-    }
-    ready
-}
-
-fn read_data() -> Option<u8> {
-    wait_status(OUTPUT_FULL, OUTPUT_FULL).then(|| unsafe { port::inb(DATA) })
-}
-
-fn drain() {
-    for _ in 0..32 {
-        if unsafe { port::inb(STATUS) } & OUTPUT_FULL == 0 {
-            break;
-        }
-        unsafe { port::inb(DATA) };
-    }
 }

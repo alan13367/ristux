@@ -384,6 +384,13 @@ pub fn add_card(card: Box<dyn Card>) -> String {
     name
 }
 
+/// Forgets a card that was unplugged.
+pub fn remove_card(name: &str) {
+    let removed = NETWORK.lock().links.remove(name);
+    drop(removed);
+    wake();
+}
+
 /// Starts the thread that handles what arrives, and what is due.
 pub fn start() {
     if !sched::start_server(serve) {

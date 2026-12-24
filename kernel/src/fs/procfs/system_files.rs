@@ -77,6 +77,9 @@ pub const ENTRIES: &[Entry] = &[
             config::VERSION
         )
     }),
+    Entry::directory_in("", "bus"),
+    Entry::directory_in("bus", "input"),
+    Entry::text("bus/input", "devices", crate::drivers::input::describe),
     Entry::directory_in("", "net"),
     Entry::text("net", "arp", crate::net::report::neighbors),
     Entry::text("net", "dev", crate::net::report::interfaces),

@@ -587,8 +587,14 @@ impl Vfs {
         if node == self.root || contains_mount || self.volume(node)?.is_in_use() {
             return Err(VfsError::Busy);
         }
-        self.write_back_all(Some(node.mount))?;
-        self.volume_mut(node)?.sync(true)?;
+        let device = self.mounts[node.mount]
+            .as_ref()
+            .and_then(|mount| mount.device);
+        // What was not saved before a disk was unplugged is lost.
+        if device.is_none_or(|device| device.disk().is_ok()) {
+            self.write_back_all(Some(node.mount))?;
+            self.volume_mut(node)?.sync(true)?;
+        }
         self.remove_mount(node.mount);
         Ok(())
     }
@@ -1088,6 +1094,9 @@ impl Vfs {
         let object = match info.kind {
             NodeKind::Device(DeviceKind::Ptmx) => Object::PtyMaster(self.add_pty(user)?),
             NodeKind::Device(DeviceKind::PtySlave(pty)) => self.open_pty_slave(pty)?,
+            NodeKind::Device(DeviceKind::Input(number)) => {
+                return Err(VfsError::IsInput(number));
+            }
             NodeKind::Device(DeviceKind::Tty) => match options.terminal {
                 Some(Terminal::Console) => Object::Node(node, info.kind),
                 Some(Terminal::Pty(pty)) => self.open_pty_slave(pty)?,
@@ -1412,7 +1421,7 @@ impl Vfs {
                 Ok(count)
             }
             // `read_terminal` is for these.
-            DeviceKind::Console | DeviceKind::Tty => Err(VfsError::Invalid),
+            DeviceKind::Console | DeviceKind::Tty | DeviceKind::Input(_) => Err(VfsError::Invalid),
             DeviceKind::Null
             | DeviceKind::Serial
             | DeviceKind::Framebuffer
@@ -1521,9 +1530,10 @@ impl Vfs {
             DeviceKind::Null | DeviceKind::Zero | DeviceKind::Random | DeviceKind::URandom => {
                 Ok(input.len())
             }
-            DeviceKind::Keyboard | DeviceKind::Ptmx | DeviceKind::PtySlave(_) => {
-                Err(VfsError::Invalid)
-            }
+            DeviceKind::Keyboard
+            | DeviceKind::Input(_)
+            | DeviceKind::Ptmx
+            | DeviceKind::PtySlave(_) => Err(VfsError::Invalid),
         }
     }
 
@@ -1793,6 +1803,30 @@ impl Vfs {
         Ok(())
     }
 
+    fn refresh_input_devices(&mut self) -> FsResult<()> {
+        let sources = drivers::input::all();
+        let (devices, dir) = self.devices("/dev/input")?;
+        let mut known = Vec::new();
+        for entry in devices.list(dir)? {
+            let NodeKind::Device(DeviceKind::Input(number)) = entry.kind else {
+                continue;
+            };
+            if sources.iter().any(|source| source.number == number) {
+                known.push(number);
+            } else {
+                devices.unlink(dir, &entry.name)?;
+            }
+        }
+        for source in sources {
+            if !known.contains(&source.number) {
+                let kind = DeviceKind::Input(source.number);
+                let name = format!("event{}", source.number);
+                devices.add_device(dir, &name, device_metadata(kind), kind)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The part of a disk that a file in `/dev` stands for.
     fn block_device(&self, path: &str) -> FsResult<BlockDevice> {
         let node = self.find(path.into(), true, Credentials::root())?;
@@ -1918,6 +1952,7 @@ fn device_metadata(kind: DeviceKind) -> FileMetadata {
         DeviceKind::Block(_)
         | DeviceKind::Console
         | DeviceKind::Keyboard
+        | DeviceKind::Input(_)
         | DeviceKind::Framebuffer => 0o600,
         // A log that everyone may add to.
         DeviceKind::Serial => 0o622,
@@ -1987,6 +2022,7 @@ fn set_up(vfs: &mut Vfs, initrd: &Initrd) -> FsResult<()> {
     vfs.mount("/proc".into(), proc)?;
     vfs.nameless = Some(vfs.add_mount(memory_mount("memfd", 0o700)));
     vfs.ensure_directory("/dev/pts")?;
+    vfs.ensure_directory("/dev/input")?;
     let (devices, dir) = vfs.devices("/dev")?;
     for (name, kind) in [
         ("null", DeviceKind::Null),
@@ -2115,6 +2151,13 @@ pub fn shut_down() {
     block::stop_all();
 }
 
+/// Makes the files in `/dev/input` match what is plugged in.
+pub fn refresh_input_devices() {
+    if let Err(err) = with_vfs(Vfs::refresh_input_devices) {
+        crate::println!("Cannot list the input devices: {}.", err);
+    }
+}
+
 pub fn refresh_block_devices() {
     if let Err(err) = with_vfs(Vfs::refresh_block_devices) {
         crate::println!("Cannot list the partitions: {}.", err);
@@ -2124,6 +2167,10 @@ pub fn refresh_block_devices() {
 pub fn open(at: At, options: OpenOptions, user: Credentials) -> FsResult<File> {
     match with_vfs(|vfs| vfs.open(at, options, user)) {
         Err(VfsError::IsOpen(place)) => open_again(place, options),
+        Err(VfsError::IsInput(number)) => {
+            let reader = drivers::input::open(number)?;
+            Ok(File::from_special(Special::Input(reader), options.flags))
+        }
         result => result.map(File::new),
     }
 }
@@ -2773,6 +2820,9 @@ fn describe(file: &File) -> FsResult<String> {
     }
     let Stat { device, info } = file.stat()?;
     let kind = match info.kind {
+        NodeKind::Device(DeviceKind::Input(number)) if file.special().is_some() => {
+            return Ok(format!("/dev/input/event{number}"));
+        }
         NodeKind::Fifo if file.special().is_some() => {
             return Ok(String::from("anon_inode:[event]"));
         }

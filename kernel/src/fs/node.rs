@@ -37,6 +37,8 @@ pub enum DeviceKind {
     Serial,
     Block(BlockDevice),
     Keyboard,
+    /// One of the devices of `drivers::input`.
+    Input(usize),
     Tty,
     Ptmx,
     PtySlave(usize),
@@ -183,6 +185,10 @@ pub enum VfsError {
     Deadlock,
     /// The path ends at the descriptor with this number, in `/proc/self/fd`.
     IsOpen(OpenPlace),
+    /// The file stands for a keyboard or the like, which `drivers::input` opens.
+    IsInput(usize),
+    /// The device was unplugged.
+    Gone,
     /// The kernel makes the text of this file, without the lock of the file system.
     IsText(Ino),
     NoDevice,
@@ -224,6 +230,8 @@ impl fmt::Display for VfsError {
             Self::Busy => "in use",
             Self::Deadlock => "would wait forever",
             Self::IsOpen(_) => "is an open file",
+            Self::IsInput(_) => "is an input device",
+            Self::Gone => "device was removed",
             Self::IsText(_) => "is made by the kernel",
             Self::NoDevice => "no such device",
             Self::TextBusy => "program is in use",

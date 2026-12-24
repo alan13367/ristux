@@ -234,6 +234,141 @@ case "$SCENARIO" in
       "Ext2 mounted from /dev/vda as /"
     )
     ;;
+  input)
+    # The keyboard and the mouse of an old PC.
+    COMMANDS=(
+      "input_check"
+      "__expect input_check: "
+      "__prompt"
+      "input_check events"
+      "__expect input_check wants: a movement"
+      "__monitor mouse_move 5 -3 1"
+      "__expect input_check wants: a click"
+      "__monitor mouse_button 1"
+      "__monitor mouse_button 0"
+      "__expect input_check wants: keys"
+      "__sendkey a"
+      "__sendkey ret"
+      "__expect input_check wants: a long key"
+      "__monitor sendkey b 1000"
+      "__expect input_check events: "
+      "__prompt"
+    )
+    EXPECTS=(
+      "^input_check: [0-9]* passed, 0 failed$"
+      "^input_check events: [0-9]* passed, 0 failed$"
+    )
+    ;;
+  usb)
+    # A keyboard and a mouse behind a hub, and a tablet, which come and go.
+    COMMANDS=(
+      "input_check"
+      "__expect input_check: "
+      "__prompt"
+      "input_check events"
+      "__expect input_check wants: a position"
+      "__position 1000 2000"
+      "__expect input_check wants: no tablet"
+      "__monitor device_del tablet"
+      "__expect input_check wants: a movement"
+      "__monitor mouse_move 5 -3 1"
+      "__expect input_check wants: a click"
+      "__monitor mouse_button 1"
+      "__monitor mouse_button 0"
+      "__expect input_check wants: keys"
+      "__sendkey a"
+      "__sendkey ret"
+      "__expect input_check wants: a long key"
+      "__monitor sendkey b 1000"
+      "__expect input_check events: "
+      "__prompt"
+      # Everything behind a hub goes with it.
+      "__monitor device_del hub"
+      "__expect USB device 1-5 removed."
+      "__monitor device_add usb-hub,bus=usb.0,port=3,id=hub2"
+      "__expect USB device 1-7: 0409:55aa"
+      "__monitor device_add usb-hub,bus=usb.0,port=3.1,id=hub3"
+      "__expect USB device 1-7.1: 0409:55aa"
+      "__monitor device_add usb-kbd,bus=usb.0,port=3.1.2"
+      "__expect USB device 1-7.1.2: 0627:0001"
+      "echo behind two hubs"
+      "__prompt"
+      'echo "devices: $(lsusb | grep -c QEMU)"'
+      "lsusb -t"
+      "lsusb -s 1:99; echo status \$?"
+      "__prompt"
+    )
+    EXPECTS=(
+      "^input_check: [0-9]* passed, 0 failed$"
+      "^input_check events: [0-9]* passed, 0 failed$"
+      "^behind two hubs"
+      "^devices: 3$"
+      "Port 002: Dev [0-9]*, If 0, Class=Human Interface Device, Driver=hid, "
+      "^status 1$"
+    )
+    ;;
+  adapter)
+    # The only network is a USB adapter behind a hub, which comes and goes.
+    COMMANDS=(
+      "__wait 3"
+      "ping -c 1 10.0.2.2"
+      "net_check outside 10.0.2.100 7"
+      "__expect net_check outside: "
+      "__prompt"
+      "__monitor device_del adapter"
+      "__expect Network card eth0 removed."
+      'echo "without it: $(ping -c 1 10.0.2.2 2>&1 | grep -c "from 10")"'
+      "__prompt"
+      "__monitor device_add usb-net,bus=usb.0,port=2,netdev=card,id=again"
+      "__expect USB device 1-6: 0525:a4a2"
+      "__wait 6"
+      'echo "again: $(ping -c 1 10.0.2.2 | grep from)"'
+      "__prompt"
+    )
+    EXPECTS=(
+      "Network card eth0: USB ECM"
+      "^64 bytes from 10.0.2.2"
+      "^net_check outside: [0-9]* passed, 0 failed$"
+      "^without it: 0$"
+      "^again: 64 bytes from 10.0.2.2"
+    )
+    ;;
+  sticks)
+    # USB sticks and a card reader with two disks and a CD, which are pulled out in the middle
+    # of the work.
+    COMMANDS=(
+      "disk_check sdb sda sdc sdd"
+      "__expect disk_check: "
+      "__prompt"
+      "dd if=/dev/zero of=/dev/sda bs=1M count=60; echo dd ended with \$?"
+      "__wait 2"
+      "__monitor device_del second"
+      "__expect dd ended with 1"
+      "__prompt"
+      'echo "without it: $(ls /dev | grep -c "sd.$")"'
+      "__prompt"
+      "__monitor device_add usb-storage,bus=usb.0,port=2.2,id=again,drive=slow"
+      "__wait 3"
+      "echo hello > /dev/sda; sync"
+      'echo "again: $(head -c 5 /dev/sda)"'
+      "mkdir /tmp/stick; mount -t ext2 /dev/sdb /tmp/stick"
+      'echo "mounted: $(ls /tmp/stick | grep -c bin)"'
+      "__monitor device_del copy"
+      "__expect Disk /dev/sdb removed."
+      "umount /tmp/stick; echo umount ended with \$?"
+      "__expect umount ended with 0"
+      "__prompt"
+      'echo "at the end: $(ls /dev | grep -c "sd.$") $(mount | grep -c stick)"'
+      "__prompt"
+    )
+    EXPECTS=(
+      "^disk_check: [0-9]* passed, 0 failed$"
+      "^without it: 3$"
+      "^again: hello$"
+      "^mounted: [1-9]"
+      "^at the end: 3 0$"
+    )
+    ;;
   ipc)
     COMMANDS=("ipc_check" "__expect ipc_check: " "__prompt")
     EXPECTS=("^ipc_check: [0-9]* passed, 0 failed$")
@@ -1065,9 +1200,9 @@ wait_for_serial() {
 wait_for_prompt() {
   local elapsed=0
   while (( elapsed < EXPECT_TIMEOUT * 10 )); do
-    # Key releases can be logged after the prompt.
+    # Key releases, and news about devices, can be logged after the prompt.
     if tail -c 400 "$CURRENT_LOG" 2>/dev/null |
-      perl -0ne 's/keyboard scancode 0x[0-9a-f]+\r?\n//g; exit !/[\$#] \z/'; then
+      perl -0ne 's/(keyboard scancode|Network:|USB |Disk ).*\n//g; exit !/[\$#] \z/'; then
       return 0
     fi
     has_panicked && return 1
@@ -1097,6 +1232,30 @@ send_command() {
       ;;
     "__monitor "*)
       printf '%s\n' "${command#__monitor }"
+      ;;
+    "__position "*)
+      # The monitor can only move a pointer, and not put it somewhere.
+      python3 -I - "$QMP_SOCKET" ${command#__position } >&2 <<'EOF' || return 1
+import json, socket, sys
+
+connection = socket.socket(socket.AF_UNIX)
+connection.settimeout(5)
+connection.connect(sys.argv[1])
+answers = connection.makefile()
+answers.readline()
+events = [
+    {"type": "abs", "data": {"axis": axis, "value": int(value)}}
+    for axis, value in zip("xy", sys.argv[2:])
+]
+for request in (
+    {"execute": "qmp_capabilities"},
+    {"execute": "input-send-event", "arguments": {"events": events}},
+):
+    connection.sendall(json.dumps(request).encode())
+    answer = json.loads(answers.readline())
+    if "return" not in answer:
+        sys.exit(f"QEMU refuses: {answer}")
+EOF
       ;;
     "__expect "*)
       wait_for_serial "${command#__expect }"
@@ -1219,6 +1378,53 @@ if [[ "$SCENARIO" == cards ]]; then
     )
     number=$((number + 1))
   done
+fi
+
+if [[ "$SCENARIO" == usb ]]; then
+  SCRATCH="$(mktemp -d)"
+  trap 'rm -rf "$SCRATCH"' EXIT
+  QMP_SOCKET="$SCRATCH/qmp"
+  QEMU_ARGS+=(
+    -boot d
+    -qmp "unix:$QMP_SOCKET,server=on,wait=off"
+    -device "qemu-xhci,id=usb"
+    -device "usb-hub,bus=usb.0,port=1,id=hub"
+    -device "usb-mouse,bus=usb.0,port=1.1"
+    -device "usb-kbd,bus=usb.0,port=1.2"
+    -device "usb-tablet,bus=usb.0,port=2,id=tablet"
+  )
+fi
+
+if [[ "$SCENARIO" == adapter ]]; then
+  QEMU_ARGS+=(
+    -netdev "user,id=card,guestfwd=tcp:10.0.2.100:7-cmd:cat"
+    -device "qemu-xhci,id=usb"
+    -device "usb-hub,bus=usb.0,port=1"
+    -device "usb-net,bus=usb.0,port=1.1,netdev=card,id=adapter"
+  )
+fi
+
+if [[ "$SCENARIO" == sticks ]]; then
+  SCRATCH="$(mktemp -d)"
+  trap 'rm -rf "$SCRATCH"' EXIT
+  cp -c "$DISK_IMAGE" "$SCRATCH/copy" 2>/dev/null || cp "$DISK_IMAGE" "$SCRATCH/copy"
+  for disk in copy second third fourth cd; do
+    [[ $disk == copy ]] || dd if=/dev/zero of="$SCRATCH/$disk" bs=1048576 count=0 seek=64 2>/dev/null
+    QEMU_ARGS+=(-blockdev "driver=raw,node-name=$disk,file.driver=file,file.filename=$SCRATCH/$disk")
+  done
+  QEMU_ARGS+=(
+    -boot d
+    -object "throttle-group,id=group,x-bps-write=8000000"
+    -blockdev "driver=throttle,node-name=slow,throttle-group=group,file=second"
+    -device "qemu-xhci,id=usb"
+    -device "usb-storage,bus=usb.0,port=1,id=copy,drive=copy"
+    -device "usb-hub,bus=usb.0,port=2"
+    -device "usb-storage,bus=usb.0,port=2.2,id=second,drive=slow"
+    -device "usb-bot,bus=usb.0,port=3,id=reader"
+    -device "scsi-hd,bus=reader.0,lun=0,drive=third"
+    -device "scsi-hd,bus=reader.0,lun=1,drive=fourth"
+    -device "scsi-cd,bus=reader.0,lun=2,drive=cd"
+  )
 fi
 
 if [[ "$SCENARIO" == disks ]]; then

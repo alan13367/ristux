@@ -43,7 +43,7 @@ Ristux has not been tried on physical hardware.
 | --- | --- |
 | Power cuts | Everything that `fsync` confirmed survives. Without a journal, a cut in the middle of other work can leave lost blocks, which only `e2fsck` on another system repairs. |
 | User memory | When memory runs out, the program that has the most is stopped. There is no swap. At most 4 GiB of files stay in memory. |
-| Network | No IPv6. With several cards, the one that has a cable at the start is used. Split packets are ignored, and TCP has no selective acknowledgments or keep-alive. |
+| Network | No IPv6. Split packets are ignored, and TCP has no selective acknowledgments or keep-alive. |
 | CPU use | At most eight CPUs. All devices interrupt the first one. The process table and the file system have one lock each. |
 | UNIX interfaces | No real-time signals, and no `ptrace` for debuggers. |
 | Vector instructions | Programs can use AVX and AVX2, but not AVX-512. |
@@ -64,11 +64,12 @@ and platform code:
 | Local APIC timer and TSC clock | Done |
 | Full PCIe scan with MSI/MSI-X interrupts | Done; a device that has neither is polled |
 | SATA storage through AHCI, and NVMe (other models use eMMC) | Done; NVMe in virtual machines |
-| USB keyboard through xHCI | Done, also behind hubs |
+| USB keyboard, mouse, disks, and network adapters through xHCI | Done, also behind hubs |
 | Realtek RTL8111/8168 wired network (other models use Intel I226, whose driver was never tried) | Done for the RTL8168H; tried on the target PC through a virtual machine, but not yet with interrupts |
 | ACPI power-off | Done in virtual machines; the firmware's `_PTS` method is not run |
 
-Out of scope for now: Wi-Fi, Bluetooth, GPU acceleration, and suspend.
+Out of scope for now: Wi-Fi, Bluetooth, GPU acceleration, and suspend. Phase 5 says what a
+desktop needs.
 Secure Boot has to be turned off.
 
 ### The target machine
@@ -81,7 +82,7 @@ Read from Linux on the SOYO M4 Mini in December 2026:
 | RAM | 12 GiB: about 1.7 GiB below 4 GiB, 10 GiB above | Needs the physical memory map, now in place |
 | Disk | 512 GB SATA SSD on Intel AHCI `8086:54d3` | AHCI came before NVMe |
 | Network | Two Realtek RTL8111/8168 `10ec:8168` rev 15, on PCI buses 1 and 2 | QEMU cannot emulate this chip |
-| USB | Intel xHCI `8086:54ed` and `8086:464e` | The xHCI driver handles both controllers. The built-in audio chip also has an input interface, which it ignores; its headphone jack is a USB audio chip |
+| USB | Intel xHCI `8086:54ed` and `8086:464e` | The xHCI driver handles both controllers. The headphone jack is a USB audio chip, which has no driver yet; its buttons should show up in `/dev/input` |
 | Keyboard port | The firmware reports a PS/2 controller | May not exist in reality; USB is the expected way to type |
 | Timers | 806.4 MHz invariant TSC with deadline mode; Linux disables the HPET as unreliable | The kernel uses the TSC and local APIC, not the HPET |
 | CPU security | SMEP, SMAP, and UMIP available | Used |
@@ -241,7 +242,9 @@ exists so far:
 5. MSI/MSI-X interrupts. Done for disks, network cards, and USB; untested on a physical
    PC. Errors that the hardware reports (machine checks and NMIs) are shown, and an error
    in the memory of a program ends only that program.
-6. An installer for GPT, an EFI system partition, and SATA disks. Done in virtual
+6. USB keyboards, mice, tablets, sticks, disks, and network adapters, which can come and go. Done
+   in virtual machines. The system can also start from a USB disk and have its root there.
+7. An installer for GPT, an EFI system partition, and SATA disks. Done in virtual
    machines. It offers all disks. Installing next to another system is missing.
 
 **Done when:** Ristux installs to an N150 mini PC's internal disk, boots without the
@@ -261,11 +264,43 @@ N150 without a panic, leak, or filesystem error.
 1. The remaining toolchain work in [toolchain.md](toolchain.md): unwinding, common
    crates, and HTTPS access to crates.io.
 2. An SSH server, package downloads, and system updates.
-3. A decision on graphics: stay with the console, or add a simple framebuffer
-   desktop.
+3. A desktop, after the installer. See below.
 
 **Done when:** Ristux can fetch, build, and run a project from crates.io, and
 can be updated without reinstalling.
+
+#### Desktop
+
+The terminal stays a complete system of its own. The desktop is another virtual console:
+`Ctrl+Alt+F1` and so on switch, and the installer asks which one comes first. Nothing of this
+is built yet, except what it stands on: `/dev/input`, shared memory, and passing open files
+between programs.
+
+What it must be:
+
+- **Customisable** like KDE: panels, widgets, themes, fonts, shortcuts, and how windows behave,
+  floating or tiled. All of it is in text files that apply at once, and the settings program
+  edits the same files.
+- **Light and fast.** It draws only what has changed, and does nothing while nothing happens.
+  Tests hold it to limits for memory, start, and the time from a key to the screen.
+- **Robust.** Panel, launcher, and settings are programs of their own. When one of them crashes,
+  windows stay, and it starts again.
+
+1. **The screen for programs.** `/dev/fb0` can be mapped, tells its size, and belongs to the
+   virtual console in front.
+2. **A compositor** in Rust that speaks Wayland, so that programs written for it can be ported.
+   What it draws is a list of simple shapes and pictures, as GPUs want it. The first part that
+   draws such a list uses the CPU, and one for a GPU can take its place.
+3. **The desktop itself:** panel, launcher, files, settings, and a terminal, with a toolkit that
+   can draw without a GPU.
+4. **A display driver for Intel:** resolution, several monitors, and pictures without tearing.
+   Until then the firmware chooses the resolution.
+5. **Acceleration.** It needs a driver for the GPU in the kernel and one for Vulkan in programs.
+   Mesa is C and C++, which the system does not have, so this needs a decision first. Toolkits
+   that need a GPU, such as GPUI, come after it.
+
+The CPU comes first because every PC, virtual machine, and rescue system can use that, because
+QEMU has no Intel GPU to test with, and because 3D is more work than all the rest together.
 
 ### The agent track
 

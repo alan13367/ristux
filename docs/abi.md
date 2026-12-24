@@ -193,7 +193,7 @@ The current Linux-like syscall surface is:
 | 13 | `rt_sigaction` | See [Signals](#signals). Unknown flags are left out. |
 | 14 | `rt_sigprocmask` | Reads and updates the signal mask of the thread. |
 | 15 | `rt_sigreturn` | Returns from a delivered signal frame. |
-| 16 | `ioctl` | Terminal requests, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `BLKGETSIZE64`, `BLKSSZGET`, `BLKRRPART`, `BLKROGET`, `BLKROSET`, and `HDIO_GET_IDENTITY` (SATA only) on disks. On sockets, `SIOCGIFCONF`, `SIOCGIFADDR`, and the others that ask about network interfaces. Others give `ENOTTY`. |
+| 16 | `ioctl` | Terminal requests, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `BLKGETSIZE64`, `BLKSSZGET`, `BLKRRPART`, `BLKROGET`, `BLKROSET`, and `HDIO_GET_IDENTITY` (SATA only) on disks. On sockets, `SIOCGIFCONF`, `SIOCGIFADDR`, and the others that ask about network interfaces. On `/dev/input/eventN`, `EVIOCGVERSION`, `EVIOCGID`, `EVIOCGREP`, `EVIOCGNAME`, `EVIOCGPHYS`, `EVIOCGUNIQ`, `EVIOCGPROP`, `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSND`, `EVIOCGSW`, `EVIOCGBIT`, `EVIOCGABS`, `EVIOCGRAB`, and `EVIOCSCLOCKID`. Others give `ENOTTY`. |
 | 17 | `pread64` | Positioned file read without changing descriptor offset. |
 | 18 | `pwrite64` | Positioned file write without changing descriptor offset. |
 | 19 | `readv` | Scatter read over regular descriptors and sockets. |
@@ -429,9 +429,14 @@ The rest of the interface that user programs rely on:
   are kept only when a program sets them.
 - Devices currently include `/dev/null`, `/dev/zero`, `/dev/random`,
   `/dev/urandom`, `/dev/tty`, `/dev/console`, `/dev/keyboard`, `/dev/ptmx`,
-  `/dev/pts/N`, `/dev/fb0`, `/dev/serial`, `/dev/fd`, and `/dev/vda`.
+  `/dev/pts/N`, `/dev/fb0`, `/dev/serial`, `/dev/fd`, `/dev/input/eventN`, and those of
+  disks, such as `/dev/vda`.
+- `/dev/input/eventN` is a keyboard, a mouse, or the like, with the events and `ioctl` requests
+  of Linux. Only root can open it. A program gets up to 1024 events that it has not read; then
+  they are replaced by one `SYN_DROPPED`. After the device was unplugged, `read` gives `ENODEV`
+  and `poll` gives `POLLHUP`. Writing, for the lights of a keyboard, is not possible.
 - `/proc` has the names and formats of Linux, so that programs which read it work:
-  - about the system `cmdline`, `cpuinfo`, `filesystems`, `loadavg`, `meminfo`, `mounts`,
+  - about the system `bus/input/devices`, `cmdline`, `cpuinfo`, `filesystems`, `loadavg`, `meminfo`, `mounts`,
     `partitions`, `stat`, `swaps`, `uptime`, and `version`; about the network `net/arp`,
     `net/dev`, `net/route`, `net/tcp`, and `net/udp`; and some of `sys/fs`, `sys/kernel`,
     `sys/net`, and `sys/vm`, which can only be read;

@@ -32,7 +32,7 @@ order they are written. [roadmap.md](roadmap.md) has the plan for the whole syst
 | --- | --- | --- | --- |
 | Disks | SATA (AHCI) | yes | Done |
 | | NVMe, with sectors of 512 bytes | yes | Done |
-| | USB sticks and disks (bulk-only transport) | yes | 3 |
+| | USB sticks, disks, and card readers (bulk-only transport), with sectors of 512 bytes | yes | Done |
 | | SD cards and eMMC (SDHCI) | yes | 6 |
 | | VirtIO | yes | Done |
 | Ethernet | Realtek RTL8111/8168 | no | Done for revision 15; others 2 |
@@ -40,12 +40,12 @@ order they are written. [roadmap.md](roadmap.md) has the plan for the whole syst
 | | Intel 8254x, 82574, I217 to I219 (`e1000`, `e1000e`) | yes | Done |
 | | Intel I210, I211, I350, 82576 (`igb`) | yes | Done |
 | | Intel I225, I226 (`igc`, 2.5 Gbit/s) | no | Written from the datasheet, never tried |
-| | USB adapters: CDC Ethernet and NCM | yes | 3 |
+| | USB adapters: CDC Ethernet (ECM) | yes | Done |
+| | USB adapters and phones: CDC NCM | no | Written from the specification, never tried |
 | | VirtIO | yes | Done |
 | Input | PS/2 keyboards | yes | Done |
-| | USB keyboards (boot protocol) | yes | Done |
-| | USB keyboards, mice, and media keys by their report descriptors | yes | 3 |
-| | PS/2 mice and touchpads that act like one | yes | 3 |
+| | USB keyboards, mice, tablets, and media keys by their report descriptors | yes | Done |
+| | PS/2 mice and touchpads that act like one | yes | Done |
 | Sound | USB audio, class 1 and 2 | yes | 4 |
 | | Intel HD Audio, for speakers and headphones | yes | 4 |
 | Screen | The framebuffer that the firmware sets up | yes | Done; better text 5 |
@@ -80,7 +80,7 @@ struct Driver {
 `/proc/devices.txt`: bus, address, numbers, class, driver, name of the device in `/dev` or
 of the interface, and state.
 
-USB devices are found by the thread of their controller and go through a second table, by
+USB devices are found by the thread for ports and go through a second table, by
 class of the interface. One device can have several, such as sound and buttons.
 
 ### Disks
@@ -88,7 +88,8 @@ class of the interface. One device can have several, such as sound and buttons.
 A disk is a `Box<dyn Disk>`: read and write whole sectors, flush, number of sectors, name of
 the product. `storage::block` keeps a list of them with their own cache each. The names are
 those of Linux: `sda`, `nvme0n1`, `mmcblk0`, `vda`, with partitions `sda1` and `nvme0n1p1`.
-USB disks are `sdb` and so on, and can go away: then every access gives `EIO`.
+USB disks are `sda` and so on like those on SATA, and can go away: then every access gives
+`EIO`.
 
 `root=PARTUUID=` looks at all disks, so the order in which they are found does not matter. A
 live system started from `rootdisk` shows the disks but mounts none by itself, and they are
@@ -108,19 +109,36 @@ card.
 
 `xhci` knows only the controller. Above it:
 
-- `usb::device` reads descriptors, chooses the configuration, and finds drivers for the
-  interfaces.
-- A driver opens pipes: control, interrupt, bulk, and isochronous. The thread of the
-  controller queues and completes transfers; other threads wait for theirs with
-  `sched::wait_for`.
-- The drivers are `hub`, `hid`, `storage`, `ethernet`, and `audio`.
+- `usb::pipe` queues transfers. Each has a buffer that belongs to the pipe until the transfer
+  has ended, also if the device goes away meanwhile.
+- `usb::device` gives a device its address, reads its descriptors, runs its requests, and opens
+  pipes. `revive` makes a pipe usable again after an error.
+- `usb::hub` finds what is plugged in, chooses the first configuration that some driver knows,
+  and starts the drivers for its interfaces. They are in the table `usb::DRIVERS`: `hid`,
+  `ethernet`, and `storage`.
+
+Two threads serve all controllers. One handles events: it ends transfers and commands, runs the
+listeners of pipes, and never waits. The other one owns everything that is plugged in. It sets
+devices up, removes them, and revives pipes for drivers that ask for it in `Attached::tend`, so
+it may wait. Before threads run, whoever waits for a device looks for the events itself; that is
+how the root can be on a USB disk. `mount_root` gives such a disk 10 seconds to show up.
+
+When a device is unplugged, its pipes are closed first. Whoever waits for one gets an error, and
+only then its drivers are told to `detach`. A disk disappears from `/dev`; what is mounted from it
+gives errors until it is unmounted. Hubs of USB 3 follow the specification, but QEMU has none to
+try. Requests that a device does not answer end after a second, and those to a disk after 20.
 
 ### Input
 
 Every driver reports events with the numbers of Linux (`EV_KEY`, `KEY_A`). They go to the
 console, which turns them into characters with the keyboard layout, and to
 `/dev/input/eventN` with the format of Linux, for programs that want to know when a key is
-released, or where the mouse is.
+released, or where the mouse is. A program that asks for it with `EVIOCGRAB` gets the events of a
+device alone, and the console gets none. `/proc/bus/input/devices` lists all of them.
+
+USB keyboards say in their report descriptor what each bit means, so media keys and unusual
+layouts work without a list of products. The kernel repeats keys that are held. Not done: the
+lights of keyboards, and gamepads.
 
 ### Sound
 
@@ -145,9 +163,10 @@ Each step ends with something that can be used, and its test in QEMU.
    chips of Realtek. `scripts/quick_fixture.sh cards` starts with a card of each kind that
    QEMU has. All get an address and transfer data, also after their cables were unplugged and
    plugged in again.
-3. **USB as a layer of its own**, with HID, sticks, and Ethernet. *Check:* a keyboard, a
-   mouse, a stick, and a network adapter behind one hub, unplugged and plugged in again
-   while files are copied.
+3. **USB as a layer of its own**, with HID, sticks, and Ethernet. Done. In
+   `scripts/quick_fixture.sh`, `usb` has keyboards and mice behind hubs, `sticks` pulls disks out
+   while they are written and mounted, `adapter` has no other network, and `input` tests the
+   devices of old PCs. `lsusb` names everything.
 4. **Sound**, first USB, then HD Audio. *Check:* QEMU writes what is played into a file, which
    must have the right tone without gaps, also while all CPUs are busy.
 5. **Screen and power.** Letters with a real font in the resolution of the screen, lines and

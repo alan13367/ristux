@@ -7,6 +7,7 @@ pub mod intel_net;
 pub mod keyboard;
 pub mod nvme;
 pub mod pci;
+pub mod ps2;
 pub mod rtl8168;
 pub mod serial;
 pub mod usb;
@@ -29,11 +30,11 @@ const REGISTERED_DRIVERS: &[DriverInfo] = &[
         kind: "text-output",
     },
     DriverInfo {
-        name: "ps2-keyboard",
+        name: "ps2",
         kind: "input",
     },
     DriverInfo {
-        name: "usb-keyboard",
+        name: "usb-hid",
         kind: "input",
     },
     DriverInfo {

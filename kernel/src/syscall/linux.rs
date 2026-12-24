@@ -7,6 +7,7 @@
 #![allow(non_upper_case_globals)]
 
 mod files;
+mod input;
 mod interfaces;
 mod scheduling;
 mod signals;
@@ -1650,6 +1651,9 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
         let device = file.block_device().ok_or(ENOTTY)?;
         device.disk().map_err(files::errno)
     };
+    if let Some(result) = input::ioctl(&file, request, argp) {
+        return result;
+    }
     if let Some(result) = interfaces::ioctl(&file, request, argp) {
         return result;
     }

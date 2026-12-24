@@ -156,7 +156,12 @@ fn bytes(checks: &mut Checks, name: &str, disk: i32) {
 }
 
 fn requests(checks: &mut Checks, name: &str, disk: i32) {
-    let is_sata = name.starts_with("sd");
+    // Those on USB have the same names, but do not answer questions for ATA disks.
+    let list = inst::read_file(b"/proc/devices.txt").unwrap_or_default();
+    let is_sata = String::from_utf8_lossy(&list).lines().any(|line| {
+        let mut words = line.split('\t');
+        words.next() == Some("disk") && words.next() == Some(name) && words.nth(2) == Some("sata")
+    });
     let name = |what: &str| format!("{name}: {what}");
     let ask = |request| {
         let mut answer = 77u32;

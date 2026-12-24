@@ -80,6 +80,11 @@ impl Links {
         name
     }
 
+    pub fn remove(&mut self, name: &str) -> Option<Link> {
+        let position = self.list.iter().position(|link| link.name() == name)?;
+        Some(self.list.remove(position))
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Link> {
         self.list.iter()
     }
