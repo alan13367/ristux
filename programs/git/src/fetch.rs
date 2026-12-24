@@ -674,19 +674,13 @@ impl Fetch {
         }
         let refs = wire.list(&starts)?;
         let ways = self.ways(git, remote, &refs)?;
-        if let Some(branch) = git.branch()?.filter(|_| !self.may_update_head) {
-            let name = format!("refs/heads/{branch}");
-            let is_bare = git.repo.workdir().is_none();
-            if !is_bare && ways.iter().any(|way| way.to.as_ref() == Some(&name)) {
-                let place = git
-                    .repo
-                    .workdir()
-                    .map(|place| place.canonicalize())
-                    .transpose()?;
-                let place = place.unwrap_or_default();
+        for name in ways.iter().filter_map(|way| way.to.as_ref()) {
+            let branch = name.strip_prefix("refs/heads/");
+            if let Some(branch) = branch.filter(|_| !self.may_update_head)
+                && let Some(place) = crate::worktree::user_of(git, branch)?
+            {
                 return fatal(format!(
-                    "refusing to fetch into branch '{name}' checked out at '{}'",
-                    place.display()
+                    "refusing to fetch into branch '{name}' checked out at '{place}'"
                 ));
             }
         }

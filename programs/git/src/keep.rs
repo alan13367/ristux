@@ -299,7 +299,7 @@ fn age(path: &Path) -> Duration {
 }
 
 /// Reads times such as `now`, `never`, and `2.weeks.ago` as an age. `None` means never.
-fn least_age(text: &str) -> Option<Duration> {
+pub fn least_age(text: &str) -> Option<Duration> {
     match text {
         "now" | "all" => Some(Duration::ZERO),
         "never" | "false" => None,

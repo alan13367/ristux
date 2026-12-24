@@ -182,9 +182,12 @@ impl Git {
     }
 
     /// Writes down that `HEAD` moved from its last place.
-    fn log_move(&self, id: ObjectId, message: &str) -> Result {
+    pub fn log_move(&self, id: ObjectId, message: &str) -> Result {
         use std::io::Write;
         let path = self.repo.git_dir().join("logs/HEAD");
+        if let Some(above) = path.parent() {
+            fs::create_dir_all(above)?;
+        }
         let before = fs::read(&path).unwrap_or_default();
         let last = before.lines().last().and_then(|line| line.get(41..81));
         let last = last.and_then(|id| ObjectId::from_hex(id).ok());
@@ -205,9 +208,10 @@ impl Git {
             .create(true)
             .append(true)
             .open(&path)?;
+        let gap = if message.is_empty() { "" } else { "\t" };
         writeln!(
             file,
-            "{last} {id} {} <{}> {} {:+05}\t{message}",
+            "{last} {id} {} <{}> {} {:+05}{gap}{message}",
             person.name, person.email, person.time, person.zone
         )?;
         Ok(())

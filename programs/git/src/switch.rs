@@ -49,6 +49,8 @@ struct Trip<'a> {
     new: Option<(&'a str, bool)>,
     is_detached: bool,
     is_forced: bool,
+    /// Whether another working tree may have the same branch.
+    shares: bool,
     merges: bool,
     is_quiet: bool,
     /// Whether the new branch follows the place that it starts from.
@@ -119,6 +121,7 @@ pub fn checkout(words: &[String]) -> Result {
         new,
         is_detached: words.has("detach"),
         is_forced: words.has("force"),
+        shares: words.has("ignore-other-worktrees"),
         merges: words.has("merge"),
         is_quiet: words.has("quiet"),
         tracks: words.state("track"),
@@ -227,6 +230,7 @@ pub fn switch(words: &[String]) -> Result {
         new,
         is_detached: words.has("detach"),
         is_forced: words.has("force") || words.has("discard-changes"),
+        shares: words.has("ignore-other-worktrees"),
         merges: words.has("merge"),
         is_quiet: words.has("quiet"),
         tracks: words.state("track"),
@@ -259,7 +263,7 @@ fn orphan(git: &Git, name: &str, start: Option<&str>, empties: bool, words: &Wor
 }
 
 /// The branch of a remote repository that a name could mean, as in `origin/feature`.
-fn guess(git: &Git, name: &str) -> Result<Option<String>> {
+pub fn guess(git: &Git, name: &str) -> Result<Option<String>> {
     let mut found = Vec::new();
     for remote in git.remote_names() {
         let short = format!("{remote}/{name}");
@@ -403,8 +407,10 @@ fn go(git: &Git, trip: &Trip<'_>, is_switch: bool) -> Result {
     let target = branch
         .clone()
         .filter(|_| !trip.is_detached && trip.new.is_none());
-    if let Some(name) = &target
-        && let Some(place) = used_elsewhere(git, name)?
+    let reset = trip.new.filter(|(_, may_exist)| *may_exist);
+    let taken = target.as_deref().or(reset.map(|(name, _)| name));
+    if let Some(name) = taken.filter(|_| !trip.shares)
+        && let Some(place) = crate::worktree::used_elsewhere(git, name)?
     {
         return fatal(format!("'{name}' is already used by worktree at '{place}'"));
     }
@@ -627,32 +633,6 @@ pub fn previous(git: &Git, back: usize) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// Where another working tree has this branch.
-fn used_elsewhere(git: &Git, name: &str) -> Result<Option<String>> {
-    let wanted = format!("ref: refs/heads/{name}");
-    let own = git.repo.git_dir().canonicalize()?;
-    let common = git.repo.common_dir().canonicalize()?;
-    let is_used = |place: &std::path::Path| {
-        let text = std::fs::read_to_string(place.join("HEAD")).unwrap_or_default();
-        text.trim_end() == wanted
-    };
-    if own != common && is_used(&common) {
-        let top = common.parent().unwrap_or(&common);
-        return Ok(Some(top.display().to_string()));
-    }
-    let Ok(places) = std::fs::read_dir(common.join("worktrees")) else {
-        return Ok(None);
-    };
-    for place in places {
-        let place = place?.path();
-        if place.canonicalize()? != own && is_used(&place) {
-            let text = std::fs::read_to_string(place.join("gitdir")).unwrap_or_default();
-            return Ok(Some(text.trim_end().trim_end_matches("/.git").to_owned()));
-        }
-    }
-    Ok(None)
-}
-
 /// Lets a branch follow the one that it started from, if that is asked for or usual.
 fn track(git: &Git, name: &str, start: &str, asked: Option<bool>, is_quiet: bool) -> Result {
     let is_remote = git.reference(&format!("refs/remotes/{start}")).is_some();
@@ -841,6 +821,13 @@ pub fn branch(words: &[String]) -> Result {
             top.display()
         ));
     }
+    if words.has("force")
+        && let Some(place) = crate::worktree::used_elsewhere(&git, name)?
+    {
+        return fatal(format!(
+            "cannot force update the branch '{name}' used by worktree at '{place}'"
+        ));
+    }
     let Some(id) = git.find(start) else {
         return fatal(match (&head, start) {
             (Head::Branch(name, None), "HEAD") => format!("not a valid object name: '{name}'"),
@@ -855,7 +842,7 @@ pub fn branch(words: &[String]) -> Result {
         "Created from"
     };
     let from = match (start, &current) {
-        ("HEAD", Some(name)) => name.as_str(),
+        ("HEAD", Some(name)) if operands.len() == 1 => name.as_str(),
         _ => start,
     };
     git.move_to(&full, id, &format!("branch: {what} {from}"))?;
@@ -904,7 +891,7 @@ fn delete_branches(git: &Git, words: &Words, head: &Head) -> Result {
             is_wrong = true;
             continue;
         };
-        if let Some(place) = used_elsewhere(git, name)? {
+        if let Some(place) = crate::worktree::used_elsewhere(git, name)? {
             eprintln!("error: cannot delete branch '{name}' used by worktree at '{place}'");
             is_wrong = true;
             continue;
@@ -994,6 +981,9 @@ fn move_branch(
             None => String::new(),
         };
         git.attach(new, &message)?;
+    }
+    if is_move {
+        crate::worktree::rename_branch(git, old, new)?;
     }
     for key in ["remote", "merge", "rebase", "description", "pushRemote"] {
         if let Some(value) = git.setting(&format!("branch.{old}.{key}")) {
@@ -1193,7 +1183,7 @@ fn list_branches(git: &Git, words: &Words, head: &Head) -> Result {
         let elsewhere = one.name.starts_with("refs/heads/") && !current;
         let sign = match () {
             () if current => '*',
-            () if elsewhere && used_elsewhere(git, &one.short)?.is_some() => '+',
+            () if elsewhere && crate::worktree::used_elsewhere(git, &one.short)?.is_some() => '+',
             () => ' ',
         };
         let paint = match () {

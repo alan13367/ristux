@@ -286,10 +286,12 @@ fn value_of(git: &Git, atom: &str, name: &str, id: ObjectId) -> Result<String> {
             gix::refs::TargetRef::Symbolic(target) => shorten(&target.as_bstr().to_string(), how),
             gix::refs::TargetRef::Object(_) => String::new(),
         },
+        "worktreepath" => match branch {
+            Some(branch) => crate::worktree::user_of(git, branch)?.unwrap_or_default(),
+            None => String::new(),
+        },
         "color" => String::new(),
-        "tree" | "parent" | "numparent" | "tag" | "type" | "object" | "push" | "worktreepath" => {
-            String::new()
-        }
+        "tree" | "parent" | "numparent" | "tag" | "type" | "object" | "push" => String::new(),
         _ => return fatal(format!("unknown field name: {atom}")),
     })
 }

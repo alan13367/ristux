@@ -4,6 +4,7 @@
 mod add;
 mod am;
 mod apply;
+mod bisect;
 mod blame;
 mod changes;
 mod combined;
@@ -53,6 +54,7 @@ mod trailers;
 mod web;
 mod wire;
 mod words;
+mod worktree;
 
 use std::{
     env,
@@ -113,6 +115,11 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         "apply",
         apply::run,
         "Apply a patch to files and/or to the index",
+    ),
+    (
+        "bisect",
+        bisect::run,
+        "Use binary search to find the commit that introduced a bug",
     ),
     (
         "blame",
@@ -434,6 +441,7 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         listing::write_tree,
         "Create a tree object from the current index",
     ),
+    ("worktree", worktree::run, "Manage multiple working trees"),
 ];
 
 /// Sets a variable for this program and for those that it starts.

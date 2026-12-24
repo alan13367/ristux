@@ -98,12 +98,44 @@ impl State {
         state
             .unstaged
             .sort_by(|one, other| one.path.cmp(&other.path));
+        if matches!(untracked, Untracked::Normal) {
+            state.join_repositories(git)?;
+        }
         state.untracked.sort();
         state.ignored.sort();
         Ok(state)
     }
 
     /// Only what differs between the index and the files.
+    /// A directory that only has other repositories counts as one, too.
+    fn join_repositories(&mut self, git: &Git) -> Result {
+        let is_inside = |path: &BString| {
+            path.strip_suffix(b"/")
+                .is_some_and(|path| path.contains(&b'/'))
+        };
+        if !self.untracked.iter().any(is_inside) {
+            return Ok(());
+        }
+        let index = git.index_now()?;
+        for path in &mut self.untracked {
+            if !path.ends_with(b"/") {
+                continue;
+            }
+            let ends = path.find_iter(b"/").map(|end| end + 1);
+            let end = ends.into_iter().find(|end| {
+                index
+                    .prefixed_entries(path[..*end].as_bstr())
+                    .is_none_or(|entries| entries.is_empty())
+            });
+            if let Some(end) = end {
+                path.truncate(end);
+            }
+        }
+        self.untracked.sort();
+        self.untracked.dedup();
+        Ok(())
+    }
+
     pub fn of_files(git: &Git) -> Result<Self> {
         let status = git
             .repo

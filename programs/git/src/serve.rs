@@ -724,13 +724,14 @@ fn refusal(git: &Git, one: &Asked, say: &mut dyn FnMut(&[u8]) -> Result) -> Resu
     let is_current = git
         .branch()?
         .is_some_and(|branch| one.name == format!("refs/heads/{branch}"));
-    let has_files = git.repo.workdir().is_some();
-    if is_current && has_files && one.new.is_some() {
+    let branch = one.name.strip_prefix("refs/heads/").unwrap_or_default();
+    let is_used = crate::worktree::user_of(git, branch)?.is_some();
+    if is_used && one.new.is_some() {
         let way = git.setting("receive.denyCurrentBranch");
         match way.as_deref() {
             Some("ignore" | "false") => {}
             Some("warn") => say(b"warning: updating the current branch\n")?,
-            Some("updateInstead") => {}
+            Some("updateInstead") if is_current => {}
             Some("refuse" | "true") => return Ok(Some("branch is currently checked out".into())),
             _ => {
                 let text = IN_USE.replacen("{}", &one.name, 1);

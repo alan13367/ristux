@@ -614,7 +614,7 @@ impl Push<'_> {
             .git
             .branch()?
             .map(|branch| format!("refs/heads/{branch}"));
-        let is_own = |way: &Way| way.own.is_some() && way.own == own;
+        let is_own = |way: &Way| way.own.is_some() && Some(&way.to) == own.as_ref();
         let see = "See the 'Note about fast-forwards' in 'git push --help' for details.";
         let hint = |name: &str, text: &str| {
             if self.git.flag("advice.pushUpdateRejected", true) {
