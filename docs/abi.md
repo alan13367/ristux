@@ -193,7 +193,7 @@ The current Linux-like syscall surface is:
 | 13 | `rt_sigaction` | See [Signals](#signals). Unknown flags are left out. |
 | 14 | `rt_sigprocmask` | Reads and updates the signal mask of the thread. |
 | 15 | `rt_sigreturn` | Returns from a delivered signal frame. |
-| 16 | `ioctl` | Terminal requests, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `BLKGETSIZE64`, `BLKSSZGET`, `BLKRRPART`, and `HDIO_GET_IDENTITY` (SATA only) on disks. Others give `ENOTTY`. |
+| 16 | `ioctl` | Terminal requests, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `BLKGETSIZE64`, `BLKSSZGET`, `BLKRRPART`, and `HDIO_GET_IDENTITY` (SATA only) on disks. On sockets, `SIOCGIFCONF`, `SIOCGIFADDR`, and the others that ask about network interfaces. Others give `ENOTTY`. |
 | 17 | `pread64` | Positioned file read without changing descriptor offset. |
 | 18 | `pwrite64` | Positioned file write without changing descriptor offset. |
 | 19 | `readv` | Scatter read over regular descriptors and sockets. |

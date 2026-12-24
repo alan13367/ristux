@@ -104,7 +104,19 @@ mod c {
     pub const SIGUSR1: c_int = 10;
     pub const SIGALRM: c_int = 14;
 
+    /// The start of `struct ifaddrs`.
+    #[repr(C)]
+    pub struct Interface {
+        next: *mut Interface,
+        pub name: *const std::ffi::c_char,
+        pub flags: u32,
+        pub address: *const u8,
+        pub mask: *const u8,
+    }
+
     unsafe extern "C" {
+        pub fn getifaddrs(list: *mut *mut Interface) -> c_int;
+        pub fn freeifaddrs(list: *mut Interface);
         pub fn malloc(size: usize) -> *mut u8;
         pub fn calloc(count: usize, size: usize) -> *mut u8;
         pub fn realloc(block: *mut u8, size: usize) -> *mut u8;
@@ -1304,6 +1316,24 @@ fn check_network(checks: &mut Checks) {
         find("10.1.2.3").ok(),
         Some(vec!["10.1.2.3:80".into()]),
     );
+    // SAFETY: The list and all that it refers to stay until `freeifaddrs`.
+    let (result, first) = unsafe {
+        let mut list: *mut c::Interface = std::ptr::null_mut();
+        let result = c::getifaddrs(&mut list);
+        let first = list.as_ref().map(|first| {
+            let address = std::slice::from_raw_parts(first.address, 8).to_vec();
+            let mask = std::slice::from_raw_parts(first.mask, 8).to_vec();
+            let name = std::ffi::CStr::from_ptr(first.name).to_owned();
+            (name, first.flags & 9, address, mask)
+        });
+        c::freeifaddrs(list);
+        (result, first)
+    };
+    checks.is("the interfaces", result, 0);
+    let address = vec![2, 0, 0, 0, 127, 0, 0, 1];
+    let mask = vec![2, 0, 0, 0, 255, 0, 0, 0];
+    let wanted = Some((c"lo".to_owned(), 9, address, mask));
+    checks.that(&format!("the first of them ({first:?})"), first == wanted);
     let error = find("not a name").err().map(|error| error.to_string());
     checks.that(
         "no name",

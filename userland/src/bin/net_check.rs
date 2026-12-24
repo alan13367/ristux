@@ -255,6 +255,99 @@ fn check_addresses(checks: &mut Checks) {
     close([other, client]);
 }
 
+/// `struct ifreq`: a name, and room for an answer.
+fn asked(name: &[u8]) -> [u8; 40] {
+    let mut request = [0; 40];
+    request[..name.len()].copy_from_slice(name);
+    request
+}
+
+fn check_interfaces(checks: &mut Checks) {
+    const NAME: usize = 0x8910;
+    const LIST: usize = 0x8912;
+    const FLAGS: usize = 0x8913;
+    const ADDRESS: usize = 0x8915;
+    const MASK: usize = 0x891b;
+    const LARGEST: usize = 0x8921;
+    const HARDWARE: usize = 0x8927;
+    const INDEX: usize = 0x8933;
+    const ENODEV: isize = -19;
+    const ENOTTY: isize = -25;
+    const EFAULT: isize = -14;
+
+    let fd = socket(DATAGRAM);
+    let ask = |request: usize, name: &[u8]| {
+        let mut data = asked(name);
+        let result = sys::ioctl(fd, request, data.as_mut_ptr() as usize);
+        (result, data)
+    };
+    let (result, data) = ask(ADDRESS, b"lo");
+    checks.is("the address of lo", result, 0);
+    checks.that(
+        "it is this computer",
+        data[16..24] == [2, 0, 0, 0, 127, 0, 0, 1],
+    );
+    checks.that(
+        "the mask of lo",
+        ask(MASK, b"lo").1[20..24] == [255, 0, 0, 0],
+    );
+    checks.that("the flags of lo", ask(FLAGS, b"lo").1[16..18] == [0x49, 0]);
+    checks.that(
+        "the number of lo",
+        ask(INDEX, b"lo").1[16..20] == [1, 0, 0, 0],
+    );
+    checks.that(
+        "the packets of lo",
+        ask(LARGEST, b"lo").1[16..20] == [0, 0, 1, 0],
+    );
+    checks.that(
+        "the hardware of lo",
+        ask(HARDWARE, b"lo").1[16..18] == [4, 3],
+    );
+    checks.is("no such interface", ask(ADDRESS, b"nosuch0").0, ENODEV);
+    checks.is("a name without an end", ask(ADDRESS, &[b'x'; 16]).0, ENODEV);
+    checks.is("a bad address", sys::ioctl(fd, ADDRESS, 16), EFAULT);
+
+    let mut data = asked(b"");
+    data[16] = 1;
+    let result = sys::ioctl(fd, NAME, data.as_mut_ptr() as usize);
+    checks.that("the name of number 1", result == 0 && &data[..3] == b"lo\0");
+    data[16] = 99;
+    let result = sys::ioctl(fd, NAME, data.as_mut_ptr() as usize);
+    checks.is("the name of number 99", result, ENODEV);
+
+    // `struct ifconf`: the size of the room, and where it is.
+    let list = |room: usize, place: usize| {
+        let mut head = [room, place];
+        let result = sys::ioctl(fd, LIST, head.as_mut_ptr() as usize);
+        (result, head[0] & 0xffff_ffff)
+    };
+    let (result, size) = list(0, 0);
+    checks.that(
+        "the size of the list",
+        result == 0 && size >= 40 && size % 40 == 0,
+    );
+    let mut room = [0u8; 400];
+    let place = room.as_mut_ptr() as usize;
+    checks.that("the list", list(400, place) == (0, size));
+    checks.that("it begins with lo", &room[..3] == b"lo\0");
+    checks.that(
+        "with its address",
+        room[16..24] == [2, 0, 0, 0, 127, 0, 0, 1],
+    );
+    checks.that("room for one", list(79, place) == (0, 40));
+    checks.that("room for none", list(39, place) == (0, 0));
+    checks.is("a list at a bad address", list(400, 16).0, EFAULT);
+    close([fd]);
+
+    let mut pipe = [0; 2];
+    let _ = sys::pipe(pipe.as_mut_ptr());
+    let mut data = asked(b"lo");
+    let result = sys::ioctl(pipe[0], ADDRESS, data.as_mut_ptr() as usize);
+    checks.is("only for sockets", result, ENOTTY);
+    close(pipe);
+}
+
 fn check_connecting(checks: &mut Checks) {
     let (listener, port) = listener(8);
     let client = socket(STREAM);
@@ -901,6 +994,7 @@ fn main(args: &[&[u8]]) -> i32 {
     let mut checks = Checks::new("net_check", is_verbose);
     for check in [
         check_addresses,
+        check_interfaces,
         check_connecting,
         check_backlog,
         check_ending,

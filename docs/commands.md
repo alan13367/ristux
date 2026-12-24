@@ -17,6 +17,7 @@ when it does not.
 | [ripgrep](https://github.com/BurntSushi/ripgrep) | `rg` |
 | [fd](https://github.com/sharkdp/fd) | `fd` |
 | [jaq](https://github.com/01mf02/jaq) | `jaq`, also as `jq` |
+| [Yawl](https://github.com/alan13367/yawl) | `yawl`, the harness for coding agents; see [agents.md](agents.md) |
 | `programs/` in this repository, with the standard library | `bash` and `sh`, `grep`, `sed`, `awk`, `diff`, `cmp`, `patch`, `tar`, `gzip`, `bzip2`, `xz`, `curl`, `less`, `bc`, `file`, `free`, `ps`, `pgrep`, `pkill`, `pidof`, `uptime`, `xxd`, `hexdump`, `column`, `rev`, `tput`, `time`, `which`, and one program for the small ones: `flock`, `getent`, `getopt`, `killall`, `lscpu`, `mountpoint`, `nc`, `pstree`, `setsid`, `ss`, `strings`, `top`, `tree`, `watch` |
 | `userland/` in this repository, without it | What belongs to this system, such as `mount`, `ip`, `ping`, `login`, `pkg`, and `make` |
 
@@ -46,8 +47,8 @@ Reasons for some choices:
 
 `toolchain/ports/ports.txt` names the versions with their checksums. Crates often ask for
 the name of the system and do not know Ristux, so they are compiled as if for Linux with
-musl, whose interface our C library in Rust has (`scripts/lib/ristux_rustc.sh`). Patches
-next to that list change little:
+musl, whose interface our C library in Rust has (`scripts/lib/ristux_rustc.sh`). A build that starts a C compiler
+fails. Patches next to that list change little:
 
 | Patch | Purpose |
 | --- | --- |
@@ -55,8 +56,12 @@ next to that list change little:
 | `coreutils.patch` | Uses the version of `blake3` without C and assembly, and ends quietly when nobody reads the output any more, as `find` and `xargs` do too |
 | `findutils.patch` | Replaces the C library `onig` with our regular expressions, and makes messages, `-ls`, `-newerXY`, fractions of minutes, and `-regextype` like those of GNU |
 
-To take a new version, change its line and checksum in `ports.txt`, and run `make ports`
-and `scripts/quick_fixture.sh commands`.
+`make update-port NAME=yawl` takes the newest version of a program, or the one in
+`VERSION=`. It checks the checksum and whether the patch still fits, builds the program,
+makes the image, and runs `scripts/quick_fixture.sh commands`, and for Yawl also
+`scripts/quick_fixture.sh yawl`, which lets it work with a stand-in for a model. If the
+new version does not fit or does not build, the old one stays. A patch that no longer
+fits has to be changed by hand.
 
 These programs are compiled with LLVM; see [toolchain.md](toolchain.md).
 

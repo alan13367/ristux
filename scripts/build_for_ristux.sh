@@ -41,6 +41,8 @@ export CARGO_TARGET_DIR="$target_dir"
 export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_PANIC=abort
 export CARGO_PROFILE_RELEASE_STRIP=true CARGO_PROFILE_RELEASE_DEBUG=false
 export CARGO_TARGET_X86_64_UNKNOWN_RISTUX_RUSTFLAGS="--sysroot $sysroot --cfg target_os=\"linux\" --cfg target_env=\"musl\" --cfg rustix_use_libc -Aexplicit_builtin_cfgs_in_flags"
+# No C and no assembly of others: a package that wants to compile some fails.
+export CC="$root/scripts/lib/no_c.sh" CXX="$root/scripts/lib/no_c.sh"
 export RISTUX_REAL_RUSTC="$rustc" RUSTC="$root/scripts/lib/ristux_rustc.sh"
 
 (

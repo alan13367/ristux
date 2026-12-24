@@ -3,7 +3,7 @@
 use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 use core::fmt::Write;
 
-use super::{Ipv4Addr, NETWORK, SocketAddress, socket::SocketType};
+use super::{Ipv4Addr, MacAddr, NETWORK, SocketAddress, interface::Settings, socket::SocketType};
 
 /// Addresses are in the order of the network, but shown as numbers of this processor.
 fn hexadecimal(ip: Ipv4Addr) -> String {
@@ -12,6 +12,23 @@ fn hexadecimal(ip: Ipv4Addr) -> String {
 
 fn end(address: SocketAddress) -> String {
     format!("{}:{:04X}", hexadecimal(address.ip), address.port)
+}
+
+/// The network card, if there is one.
+pub struct Card {
+    pub mac: MacAddr,
+    pub has_link: bool,
+    pub settings: Option<Settings>,
+}
+
+pub fn card() -> Option<Card> {
+    let network = NETWORK.lock();
+    let interface = &network.interface;
+    Some(Card {
+        mac: interface.mac()?,
+        has_link: interface.has_link(),
+        settings: interface.settings(),
+    })
 }
 
 /// The text of `/proc/net/pnp`, which `/etc/resolv.conf` points to: who looks up names.

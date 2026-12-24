@@ -225,6 +225,7 @@ file /bin/fd ../build/ports/out/fd
 file /bin/find ../build/ports/out/find
 file /bin/xargs ../build/ports/out/xargs
 file /bin/jaq ../build/ports/out/jaq
+file /bin/yawl ../build/ports/out/yawl
 link /bin/jq jaq
 # Scripts begin with this path.
 link /usr/bin/env /bin/env
@@ -259,6 +260,7 @@ file /usr/share/testdata/cargo-proc-macro/identity-macro/src/lib.rs testdata/car
 file /usr/share/testdata/cargo-git-dependency.tar.gz ../build/testdata/cargo-git-dependency.tar.gz
 file /usr/share/testdata/cargo-git-consumer/Cargo.toml testdata/cargo-git-consumer/Cargo.toml
 file /usr/share/testdata/cargo-git-consumer/src/main.rs testdata/cargo-git-consumer/src/main.rs
+file /usr/share/testdata/yawl.json testdata/yawl.json
 file /usr/share/testdata/commands/agents.txt testdata/commands/agents.txt
 file /usr/share/testdata/commands/details.txt testdata/commands/details.txt
 file /usr/share/testdata/commands/editing.txt testdata/commands/editing.txt
@@ -353,6 +355,7 @@ package xxd 0.1.0 /bin/xxd
 package command_check 0.1.0 /bin/command_check
 package coreutils 0.13.0 /bin/coreutils
 package ripgrep 16.0.0 /bin/rg
+package yawl 0.3.1 /bin/yawl
 package fd 10.5.2 /bin/fd
 package findutils 0.11.0 /bin/find
 package findutils 0.11.0 /bin/xargs

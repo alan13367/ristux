@@ -1,0 +1,9 @@
+{
+  "providers": {
+    "stand-in": {
+      "baseUrl": "http://10.0.2.100/v1",
+      "api": "openai-completions",
+      "models": [{ "id": "test" }]
+    }
+  }
+}

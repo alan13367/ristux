@@ -101,14 +101,14 @@ PROGRAMS_STAMP := build/programs.stamp
 PROGRAMS_INPUTS := $(shell find programs -type f -not -path 'programs/target/*' 2>/dev/null)
 PORTS_STAMP := build/ports.stamp
 PORTS_INPUTS := $(shell find toolchain/ports programs/regex -type f 2>/dev/null)
-FOR_RISTUX_INPUTS := scripts/build_for_ristux.sh userland/src/bin/ristux_ld.rs scripts/drop_stale_rust_target.sh scripts/lib/ristux_rustc.sh
+FOR_RISTUX_INPUTS := scripts/build_for_ristux.sh userland/src/bin/ristux_ld.rs scripts/drop_stale_rust_target.sh scripts/lib/ristux_rustc.sh scripts/lib/no_c.sh
 CA_CERTIFICATES := build/ca-certificates.crt
 # How Cargo talks to other computers with Git.
 TRANSPORTS_STAMP := build/transports.stamp
 TRANSPORTS_INPUTS := $(shell find toolchain/ristux-ssh toolchain/ristux-git-upload-pack -type f 2>/dev/null)
 ROOTFS_INPUTS := $(ROOTFS_MANIFEST) rootfs/etc/os-release rootfs/etc/hosts rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO) $(RUST_STD_PROBE_ELF) $(RUST_STD_CHECK_ELF) $(RUST_STD_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS) $(PROGRAMS_STAMP) $(PORTS_STAMP) $(TRANSPORTS_STAMP) $(CA_CERTIFICATES)
 
-.PHONY: all programs ports build check-rust-version rootfs disk check-multiboot iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-installed run-headless run-ssh smoke quick quick-% rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 debug test clean
+.PHONY: all programs ports update-port build check-rust-version rootfs disk check-multiboot iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-installed run-headless run-ssh smoke quick quick-% rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 debug test clean
 
 all: build
 
@@ -183,6 +183,13 @@ $(PORTS_STAMP): scripts/build_ports.sh $(PORTS_INPUTS) $(FOR_RISTUX_INPUTS) $(RI
 	touch $@
 
 ports: $(PORTS_STAMP)
+
+# Takes the newest version of a port, or VERSION, and tests it.
+update-port:
+	scripts/update_port.sh "$(NAME)" $(VERSION)
+	$(MAKE) disk iso
+	scripts/quick_fixture.sh commands
+	if [ "$(NAME)" = yawl ]; then scripts/quick_fixture.sh yawl; fi
 
 $(TRANSPORTS_STAMP): $(TRANSPORTS_INPUTS) $(FOR_RISTUX_INPUTS) $(RISTUX_STD_STAMP)
 	scripts/build_for_ristux.sh toolchain/ristux-ssh build/transports/ssh build/transports/out

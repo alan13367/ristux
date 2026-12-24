@@ -7,6 +7,7 @@
 #![allow(non_upper_case_globals)]
 
 mod files;
+mod interfaces;
 mod scheduling;
 mod signals;
 mod sockets;
@@ -1641,6 +1642,9 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
 
     let file = files::file(fd)?;
     if let Some(result) = terminals::ioctl(&file, request, argp) {
+        return result;
+    }
+    if let Some(result) = interfaces::ioctl(&file, request, argp) {
         return result;
     }
     let is_console = file.terminal() == Some(fs::Terminal::Console);

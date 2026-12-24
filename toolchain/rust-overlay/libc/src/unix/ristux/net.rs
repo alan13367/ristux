@@ -128,6 +128,111 @@ pub unsafe extern "C" fn freeaddrinfo(mut entry: *mut addrinfo) {
     }
 }
 
+/// An interface, with all that it refers to.
+#[repr(C)]
+struct Interface {
+    info: ifaddrs,
+    name: [c_char; NAME_SIZE],
+    address: sockaddr_in,
+    mask: sockaddr_in,
+    /// The address of everybody there.
+    everybody: sockaddr_in,
+}
+
+const NAME_SIZE: usize = 16;
+
+/// `struct ifreq`: the name of an interface, and room for an answer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Request {
+    name: [c_char; NAME_SIZE],
+    answer: sockaddr_in,
+    rest: u64,
+}
+
+/// `struct ifconf`.
+#[repr(C)]
+struct List {
+    size: c_int,
+    place: *mut Request,
+}
+
+/// Lists the interfaces that have an address.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getifaddrs(result: *mut *mut ifaddrs) -> c_int {
+    const GET_LIST: c_int = 0x8912;
+    const GET_FLAGS: c_int = 0x8913;
+    const GET_EVERYBODY: c_int = 0x8919;
+    const GET_MASK: c_int = 0x891b;
+    const MOST: usize = 32;
+
+    let socket = calls::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if socket < 0 {
+        return -1;
+    }
+    let mut found = [MaybeUninit::<Request>::zeroed().assume_init(); MOST];
+    let mut list = List {
+        size: size_of::<[Request; MOST]>() as c_int,
+        place: found.as_mut_ptr(),
+    };
+    if calls::ioctl(socket, GET_LIST, ptr::addr_of_mut!(list) as usize) < 0 {
+        calls::close(socket);
+        return -1;
+    }
+    let count = (list.size as usize / size_of::<Request>()).min(MOST);
+    let mut first: *mut ifaddrs = ptr::null_mut();
+    let mut place: *mut *mut ifaddrs = &mut first;
+    for request in &found[..count] {
+        let ask = |what: c_int| {
+            let mut asked = *request;
+            asked.answer = MaybeUninit::zeroed().assume_init();
+            let result = calls::ioctl(socket, what, ptr::addr_of_mut!(asked) as usize);
+            (result == 0).then_some(asked.answer)
+        };
+        let entry = malloc(size_of::<Interface>()).cast::<Interface>();
+        if entry.is_null() {
+            freeifaddrs(first);
+            calls::close(socket);
+            super::set_errno(ENOMEM);
+            return -1;
+        }
+        let none = MaybeUninit::<sockaddr_in>::zeroed().assume_init();
+        let (mask, everybody) = (ask(GET_MASK), ask(GET_EVERYBODY));
+        let mut info = MaybeUninit::<ifaddrs>::zeroed().assume_init();
+        info.ifa_name = ptr::addr_of_mut!((*entry).name).cast();
+        // The flags take the place of the family of an address.
+        info.ifa_flags = ask(GET_FLAGS).map_or(0, |answer| c_uint::from(answer.sin_family));
+        info.ifa_addr = ptr::addr_of_mut!((*entry).address).cast();
+        if mask.is_some() {
+            info.ifa_netmask = ptr::addr_of_mut!((*entry).mask).cast();
+        }
+        if everybody.is_some() && info.ifa_flags & IFF_BROADCAST as c_uint != 0 {
+            info.ifa_ifu = ptr::addr_of_mut!((*entry).everybody).cast();
+        }
+        entry.write(Interface {
+            info,
+            name: request.name,
+            address: request.answer,
+            mask: mask.unwrap_or(none),
+            everybody: everybody.unwrap_or(none),
+        });
+        *place = entry.cast();
+        place = ptr::addr_of_mut!((*entry).info.ifa_next);
+    }
+    calls::close(socket);
+    *result = first;
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn freeifaddrs(mut entry: *mut ifaddrs) {
+    while !entry.is_null() {
+        let next = (*entry).ifa_next;
+        free(entry.cast());
+        entry = next;
+    }
+}
+
 /// The addresses of a computer, given as such or by name.
 unsafe fn look_up(host: &[u8], is_number: bool) -> Result<Addresses, c_int> {
     if let Some(address) = names::parse_address(host) {

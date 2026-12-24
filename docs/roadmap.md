@@ -267,10 +267,10 @@ other phases except where noted. Each step is useful without the next one.
 1. **The usual commands, complete.** Done. Agents, and people, type what they know from
    Linux. The commands come from uutils, ripgrep, fd, and jaq, or are written here with
    `std`; [commands.md](commands.md) has the reasons and the known differences.
-   *Check:* 362 ordinary command lines give the same output on Ristux as on Debian
+   *Check:* 456 ordinary command lines give the same output on Ristux as on Debian
    (`scripts/quick_fixture.sh commands`).
-2. **Yawl runs on Ristux**, with a model on another computer in the network. Still needs
-   a `git` command, `cargo test`, which stops at the missing unwinding (see
+2. **Yawl runs on Ristux.** It does, with a model elsewhere, over HTTP or HTTPS
+   (`scripts/quick_fixture.sh yawl`). Still needs a `git` command, `cargo test`, which stops at the missing unwinding (see
    [toolchain.md](toolchain.md)), and a console font with box-drawing characters.
    *Check:* inside Ristux, Yawl finds and fixes a planted bug in a small Cargo project,
    and the project's tests pass afterwards.

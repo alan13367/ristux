@@ -113,6 +113,28 @@ case "$SCENARIO" in
     COMMANDS=("command_check /usr/share/testdata/commands/*.txt" "__expect  passed, " "__prompt")
     EXPECTS=("^command_check: [0-9]* passed, 0 failed$")
     ;;
+  yawl)
+    # Yawl with a stand-in for a model, which asks it to write, compile, run, and change a
+    # program.
+    QEMU_NETWORK="user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:python3 -I scripts/stand_in_model.py"
+    COMMANDS=(
+      "mkdir -p ~/.yawl; cp /usr/share/testdata/yawl.json ~/.yawl/config.json; cd /tmp"
+      "yawl --json --no-stdin -m stand-in:test Go > yawl.out; echo status-\$?" "__prompt"
+      "jq -r '.status, .tool_calls, .tool_errors, .text' yawl.out"
+      "yawl --version"
+    )
+    EXPECTS=(
+      "^status-0$"
+      "^completed$"
+      "^5$"
+      "^1$"
+      "^hello from an agent$"
+      "println!(\"goodbye from an agent\");"
+      "^to-stderr$"
+      "exit code: 3"
+      "^yawl [0-9]"
+    )
+    ;;
   old-cpu)
     # A processor without `xsave` and AVX. Only TLS needs more.
     QEMU_FLAGS="-m 2048M -smp 4 -cpu qemu64,+smep,+smap,+umip"

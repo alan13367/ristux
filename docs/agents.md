@@ -72,18 +72,19 @@ What it needs from Ristux:
 
 | Need | Today |
 | --- | --- |
-| `std` and `libc` for its calls | There, as far as `std_check` tests it; Yawl itself has not been tried |
+| `std` and `libc` for its calls | Done; `getifaddrs` was the last one that was missing |
 | Memory that is freed, for sessions that last hours | Done |
 | A `git` command | Missing. Only the parts that Cargo uses exist, built on gix |
 | `mkfifo` | Done |
 | TCP that survives long streams and lost packets | Done |
-| HTTPS and host names, for providers on the internet | Done in `curl`; Yawl can use the same crates |
+| HTTPS and host names, for providers on the internet | Done, with the same crates as in `curl` |
 | A console with box-drawing characters and more colours | The font has Latin letters only |
 
 `ring`, which does its cryptography, contains C and generated assembly. That breaks
-the rule that the default system has no C code, so Yawl needs another provider for
-`rustls`. `curl` in Ristux uses `graviola`, which has neither C nor a build step with
-assembler, and needs a processor with AVX2.
+the rule that the default system has no C code. Yawl therefore has the feature
+`graviola`, which uses the same library as `curl`. That has neither C nor a build step
+with assembler, and needs a processor with AVX2. Ristux builds Yawl with it, exactly as
+published on crates.io.
 
 The first version does not need HTTPS: Yawl can use a model on another computer in
 the same network over plain HTTP.
