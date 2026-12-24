@@ -20,11 +20,14 @@ const TRB_NORMAL: u32 = 1;
 const TRB_SETUP: u32 = 2;
 const TRB_DATA: u32 = 3;
 const TRB_STATUS: u32 = 4;
+const TRB_ISOCHRONOUS: u32 = 5;
 const TRB_LINK: u32 = 6;
 const CYCLE: u32 = 1 << 0;
 const TOGGLE_CYCLE: u32 = 1 << 1;
 const INTERRUPT_ON_SHORT: u32 = 1 << 2;
 const INTERRUPT_ON_COMPLETION: u32 = 1 << 5;
+/// The controller chooses the interval for an isochronous packet.
+const AS_SOON_AS_POSSIBLE: u32 = 1 << 31;
 const IMMEDIATE_DATA: u32 = 1 << 6;
 const DIRECTION_IN: u32 = 1 << 16;
 const SETUP_HAS_OUTPUT: u32 = 2 << 16;
@@ -186,13 +189,14 @@ impl Ring {
 pub type Setup = (u8, u8, u16, u16);
 
 struct Transfer {
-    /// The addresses of its requests in the ring. The last one ends it.
-    requests: Vec<u32>,
+    /// The addresses of its requests in the ring, and how much each has moved. The last one
+    /// ends the transfer.
+    requests: Vec<(u32, usize)>,
     buffer: Buffer,
-    len: usize,
-    /// How much of it was not transferred.
-    missing: usize,
 }
+
+/// A transfer that has ended, and how much each of its requests has moved.
+type Moved = (Buffer, Vec<usize>);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Condition {
@@ -207,7 +211,7 @@ struct State {
     ring: Ring,
     condition: Condition,
     queued: VecDeque<Transfer>,
-    done: VecDeque<Result<(Buffer, usize)>>,
+    done: VecDeque<Result<Moved>>,
 }
 
 /// What runs in the thread for events after a transfer has ended. It must not sleep.
@@ -218,6 +222,7 @@ pub struct Pipe {
     /// The number of the endpoint in the lists of the controller.
     pub index: u32,
     pub max_packet: usize,
+    is_isochronous: bool,
     doorbell: usize,
     event: Event,
     listener: Option<Listener>,
@@ -236,6 +241,7 @@ impl Pipe {
             slot,
             index,
             max_packet,
+            is_isochronous: false,
             doorbell,
             event: Event::Special(crate::fs::special::new_id()),
             listener,
@@ -248,6 +254,14 @@ impl Pipe {
         }
     }
 
+    /// Its data has a fixed time, and is lost rather than late.
+    pub fn isochronous(self) -> Self {
+        Self {
+            is_isochronous: true,
+            ..self
+        }
+    }
+
     /// Where the controller starts, with the first cycle state.
     pub fn start(&self) -> u32 {
         self.state.lock().ring.start()
@@ -257,7 +271,8 @@ impl Pipe {
         self.state.lock().condition == Condition::Halted
     }
 
-    fn add(&self, buffer: Buffer, len: usize, requests: &[Trb]) -> Result<()> {
+    /// Each request comes with the number of its bytes that belong to the data.
+    fn add(&self, buffer: Buffer, requests: &[(Trb, usize)]) -> Result<()> {
         let mut state = self.state.lock();
         match state.condition {
             Condition::Ready => {}
@@ -268,13 +283,11 @@ impl Pipe {
         if used + requests.len() >= Ring::ENTRIES {
             return Err(Error::Busy);
         }
-        let requests = requests.iter().map(|trb| state.ring.push(*trb)).collect();
-        state.queued.push_back(Transfer {
-            requests,
-            buffer,
-            len,
-            missing: 0,
-        });
+        let requests = requests
+            .iter()
+            .map(|(trb, len)| (state.ring.push(*trb), *len))
+            .collect();
+        state.queued.push_back(Transfer { requests, buffer });
         // SAFETY: the address belongs to the controller of this pipe, which stays mapped. The
         // lock keeps the order of those who queue something.
         unsafe { ptr::write_volatile(self.doorbell as *mut u32, self.index) };
@@ -286,7 +299,28 @@ impl Pipe {
         let len = len.min(buffer.len());
         let address = buffer.physical();
         let kind = TRB_NORMAL << 10 | INTERRUPT_ON_COMPLETION | INTERRUPT_ON_SHORT;
-        self.add(buffer, len, &[[address, 0, len as u32, kind]])
+        self.add(buffer, &[([address, 0, len as u32, kind], len)])
+    }
+
+    /// Queues packets for an isochronous pipe, one for each of the next intervals. Each has a
+    /// place in the buffer and a length. The transfer ends with the last one.
+    pub fn submit_packets(&self, buffer: Buffer, packets: &[(usize, usize)]) -> Result<()> {
+        let address = buffer.physical();
+        let is_input = self.index & 1 != 0;
+        let request = |(index, (start, len)): (usize, &(usize, usize))| {
+            // How many packets the last burst has, less one (4.11.2.3).
+            let last = len.div_ceil(self.max_packet).saturating_sub(1) as u32;
+            let mut kind = TRB_ISOCHRONOUS << 10 | AS_SOON_AS_POSSIBLE | last << 16;
+            if is_input {
+                kind |= INTERRUPT_ON_SHORT;
+            }
+            if index + 1 == packets.len() {
+                kind |= INTERRUPT_ON_COMPLETION;
+            }
+            ([address + *start as u32, 0, *len as u32, kind], *len)
+        };
+        let requests: Vec<_> = packets.iter().enumerate().map(request).collect();
+        self.add(buffer, &requests)
     }
 
     /// Queues a request to the control endpoint, with data in one of the directions.
@@ -303,23 +337,34 @@ impl Pipe {
         let status = TRB_STATUS << 10 | INTERRUPT_ON_COMPLETION;
         let first = |data| [setup[0], setup[1], setup[2], kind | data];
         match (len, is_input) {
-            (0, _) => self.add(buffer, 0, &[first(0), [0, 0, 0, status | DIRECTION_IN]]),
+            (0, _) => {
+                let last = [0, 0, 0, status | DIRECTION_IN];
+                self.add(buffer, &[(first(0), 0), (last, 0)])
+            }
             (_, true) => {
                 let data = TRB_DATA << 10 | INTERRUPT_ON_SHORT | DIRECTION_IN;
                 let data = [address, 0, len as u32, data];
                 let last = [0, 0, 0, status];
-                self.add(buffer, len, &[first(SETUP_HAS_INPUT), data, last])
+                let first = first(SETUP_HAS_INPUT);
+                self.add(buffer, &[(first, 0), (data, len), (last, 0)])
             }
             (_, false) => {
                 let data = [address, 0, len as u32, TRB_DATA << 10];
                 let last = [0, 0, 0, status | DIRECTION_IN];
-                self.add(buffer, len, &[first(SETUP_HAS_OUTPUT), data, last])
+                let first = first(SETUP_HAS_OUTPUT);
+                self.add(buffer, &[(first, 0), (data, len), (last, 0)])
             }
         }
     }
 
     /// Takes a transfer that has ended: its buffer, and how much was transferred.
     pub fn take(&self) -> Option<Result<(Buffer, usize)>> {
+        let result = self.take_packets()?;
+        Some(result.map(|(buffer, moved)| (buffer, moved.iter().sum())))
+    }
+
+    /// The same, with how much each packet has.
+    pub fn take_packets(&self) -> Option<Result<Moved>> {
         self.state.lock().done.pop_front()
     }
 
@@ -340,27 +385,35 @@ impl Pipe {
         if CODES_IDLE.contains(&code) || CODES_STOPPED.contains(&code) {
             return;
         }
+        let is_success = matches!(code, CODE_SUCCESS | CODE_SHORT);
         let mut lost = VecDeque::new();
         {
             let mut state = self.state.lock();
-            if matches!(code, CODE_SUCCESS | CODE_SHORT) {
-                let found = state
-                    .queued
-                    .iter()
-                    .position(|transfer| transfer.requests.contains(&address));
-                let Some(position) = found else {
+            // An isochronous pipe goes on after an error, without that packet.
+            if is_success || self.is_isochronous {
+                let place = |transfer: &Transfer| {
+                    let mut requests = transfer.requests.iter();
+                    requests.position(|request| request.0 == address)
+                };
+                let mut transfers = state.queued.iter().enumerate();
+                let found = transfers.find_map(|(index, it)| Some((index, place(it)?)));
+                let Some((position, request)) = found else {
                     return;
                 };
-                let transfer = &mut state.queued[position];
-                transfer.missing += missing as usize;
-                if transfer.requests.last() != Some(&address) {
+                let requests = &mut state.queued[position].requests;
+                let moved = &mut requests[request].1;
+                *moved = match is_success {
+                    true => moved.saturating_sub(missing as usize),
+                    false => 0,
+                };
+                if request + 1 < requests.len() {
                     return;
                 }
                 // The ones before it have ended, too.
                 for _ in 0..=position {
                     if let Some(transfer) = state.queued.pop_front() {
-                        let len = transfer.len.saturating_sub(transfer.missing);
-                        state.done.push_back(Ok((transfer.buffer, len)));
+                        let moved = transfer.requests.iter().map(|it| it.1).collect();
+                        state.done.push_back(Ok((transfer.buffer, moved)));
                     }
                 }
             } else {

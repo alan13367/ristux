@@ -65,6 +65,12 @@ pub struct Location {
 }
 
 impl Location {
+    /// How many frames of 1 ms, or of 125 us for fast devices, one packet lasts.
+    pub fn packet_units(&self, endpoint: &Endpoint) -> u64 {
+        let all = if self.speed == FULL_SPEED { 1000 } else { 8000 };
+        u64::from(all / endpoint.packets_per_second(self.speed).max(1))
+    }
+
     /// Whether this is behind the same port as another one, or that one itself.
     pub fn is_behind(&self, other: &Self) -> bool {
         let below = (1u32 << (u32::from(other.depth) * 4)) - 1;
@@ -111,6 +117,18 @@ impl Endpoint {
         usize::from(self.packet & 0x7ff)
     }
 
+    /// The most that fits into one interval.
+    pub fn max_transfer(&self) -> usize {
+        let burst = usize::from(self.burst).max(usize::from(self.packet >> 11 & 0b11).min(2));
+        self.max_packet() * (burst + 1)
+    }
+
+    /// How many times a second it takes or gives a packet, if that is regular.
+    pub fn packets_per_second(&self, speed: u8) -> u32 {
+        let all = if speed == FULL_SPEED { 1000 } else { 8000 };
+        all >> (u32::from(self.interval.clamp(1, 16)) - 1)
+    }
+
     /// The number of the endpoint in the lists of the controller.
     fn index(&self) -> u32 {
         u32::from(self.address & 0xf) * 2 + u32::from(self.is_input())
@@ -155,7 +173,7 @@ impl Configuration {
             > 1
     }
 
-    fn parse(bytes: &[u8]) -> Option<Self> {
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
         let number = *bytes.get(5)?;
         let mut settings: Vec<Setting> = Vec::new();
         let mut rest = bytes;
@@ -456,7 +474,11 @@ impl Device {
         let speed = self.location.speed;
         let max_packet = endpoint.max_packet();
         let doorbell = self.controller.doorbell(self.slot);
-        let pipe = Arc::new(Pipe::new(self.slot, index, max_packet, doorbell, listener));
+        let mut pipe = Pipe::new(self.slot, index, max_packet, doorbell, listener);
+        if transfer == Transfer::Isochronous {
+            pipe = pipe.isochronous();
+        }
+        let pipe = Arc::new(pipe);
 
         let is_periodic = matches!(transfer, Transfer::Interrupt | Transfer::Isochronous);
         // The controller wants the interval as a power of two of 125 us.

@@ -1,18 +1,19 @@
 //! Open files that are nowhere in the tree of files: sockets, counters, timers, signals,
-//! lists of watched files, and the devices for input.
+//! lists of watched files, and the devices for input and sound.
 
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
-    DeviceKind, FsResult, NodeKind, Notices, PollReady, VfsError, counter::Counter, timer::Timer,
-    watch::Watch,
+    DeviceKind, FsResult, NodeKind, Notices, PollReady, SoundDevice, VfsError, counter::Counter,
+    timer::Timer, watch::Watch,
 };
 use crate::{
     drivers::input::Reader,
     net::{socket, unix},
     process::SignalFile,
     sched::Event,
+    sound::SoundFile,
 };
 
 #[derive(Clone)]
@@ -25,6 +26,7 @@ pub enum Special {
     Notices(Arc<Notices>),
     Signals(Arc<SignalFile>),
     Input(Arc<Reader>),
+    Sound(Arc<SoundFile>, SoundDevice),
 }
 
 /// A number for something that threads wait for with `Event::Special`.
@@ -41,6 +43,7 @@ impl Special {
             Self::Notices(notices) => notices.read(output),
             Self::Signals(signals) => signals.read(output),
             Self::Input(reader) => reader.read(output),
+            Self::Sound(file, _) => file.read(output),
             // The system calls use the functions of sockets.
             Self::Internet(_) | Self::Unix(_) | Self::Watch(_) => Err(VfsError::Invalid),
         }
@@ -49,6 +52,7 @@ impl Special {
     pub fn write(&self, input: &[u8]) -> FsResult<usize> {
         match self {
             Self::Counter(counter) => counter.write(input),
+            Self::Sound(file, _) => file.write(input),
             _ => Err(VfsError::Invalid),
         }
     }
@@ -62,6 +66,7 @@ impl Special {
             Self::Notices(notices) => notices.poll(),
             Self::Signals(signals) => signals.poll(),
             Self::Input(reader) => reader.poll(),
+            Self::Sound(file, _) => file.poll(),
             Self::Watch(watch) => PollReady {
                 read: watch.has_ready(),
                 ..PollReady::default()
@@ -79,6 +84,7 @@ impl Special {
             Self::Notices(notices) => events.push(notices.event()),
             Self::Signals(signals) => signals.add_events(events),
             Self::Input(reader) => events.push(Event::Special(reader.id)),
+            Self::Sound(file, _) => file.add_events(events),
             Self::Watch(watch) => watch.add_events(events),
         }
     }
@@ -99,6 +105,7 @@ impl Special {
         match self {
             Self::Internet(_) | Self::Unix(_) => NodeKind::Socket,
             Self::Input(reader) => NodeKind::Device(DeviceKind::Input(reader.source.number)),
+            Self::Sound(_, device) => NodeKind::Device(DeviceKind::Sound(*device)),
             _ => NodeKind::Fifo,
         }
     }

@@ -1,6 +1,6 @@
 //! What every filesystem has in common.
 
-use alloc::{string::String, sync::Arc};
+use alloc::{format, string::String, sync::Arc};
 use core::fmt;
 
 use crate::{
@@ -39,10 +39,35 @@ pub enum DeviceKind {
     Keyboard,
     /// One of the devices of `drivers::input`.
     Input(usize),
+    Sound(SoundDevice),
     Tty,
     Ptmx,
     PtySlave(usize),
     Framebuffer,
+}
+
+/// `/dev/dsp` and `/dev/mixer`, with the number of a card or without.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SoundDevice {
+    /// None for the usual card.
+    pub card: Option<usize>,
+    pub is_mixer: bool,
+}
+
+impl SoundDevice {
+    pub fn name(self) -> String {
+        let kind = if self.is_mixer { "mixer" } else { "dsp" };
+        match self.card {
+            Some(card) => format!("{kind}{card}"),
+            None => kind.into(),
+        }
+    }
+
+    /// The usual card has the numbers of Linux for the first one, and the others follow.
+    pub fn number(self) -> (u32, u32) {
+        let card = self.card.map_or(0, |card| card as u32 + 1);
+        (14, card * 16 + if self.is_mixer { 0 } else { 3 })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -187,6 +212,8 @@ pub enum VfsError {
     IsOpen(OpenPlace),
     /// The file stands for a keyboard or the like, which `drivers::input` opens.
     IsInput(usize),
+    /// The same for sound.
+    IsSound(SoundDevice),
     /// The device was unplugged.
     Gone,
     /// The kernel makes the text of this file, without the lock of the file system.
@@ -231,6 +258,7 @@ impl fmt::Display for VfsError {
             Self::Deadlock => "would wait forever",
             Self::IsOpen(_) => "is an open file",
             Self::IsInput(_) => "is an input device",
+            Self::IsSound(_) => "is a sound device",
             Self::Gone => "device was removed",
             Self::IsText(_) => "is made by the kernel",
             Self::NoDevice => "no such device",

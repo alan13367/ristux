@@ -30,6 +30,7 @@ mod security;
 mod shell;
 mod signal;
 mod smp;
+mod sound;
 mod storage;
 mod sync;
 mod syscall;
@@ -111,6 +112,7 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     process::start_alarms();
     net::start();
     drivers::usb::start();
+    sound::start();
     drivers::input::start();
     arch::x86_64::hardware_errors::start_watch();
     println!("init: spawning /bin/init");

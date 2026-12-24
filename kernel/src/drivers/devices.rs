@@ -191,6 +191,7 @@ pub fn list() -> String {
     }
     drop(reports);
     super::usb::list(&mut text);
+    crate::sound::list(&mut text);
     for disk in block::all() {
         let (major, minor) = disk.number(0);
         let _ = writeln!(

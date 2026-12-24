@@ -610,12 +610,31 @@ pub fn parameters(thread: &Arc<Thread>) -> Parameters {
 /// Starts a thread of the kernel that others wait for, so that it comes before them.
 /// Returns false if there is no memory for it.
 pub fn start_server(work: extern "C" fn(usize)) -> bool {
+    start_with(
+        work,
+        Parameters {
+            nice: -15,
+            ..Parameters::DEFAULT
+        },
+    )
+}
+
+/// The same for one with little work that must not be late, such as for sound.
+pub fn start_urgent_server(work: extern "C" fn(usize)) -> bool {
+    start_with(
+        work,
+        Parameters {
+            policy: Policy::Fifo,
+            nice: 0,
+            priority: 50,
+            ..Parameters::DEFAULT
+        },
+    )
+}
+
+fn start_with(work: extern "C" fn(usize), parameters: Parameters) -> bool {
     let Some(thread) = Thread::for_kernel(work, 0) else {
         return false;
-    };
-    let parameters = Parameters {
-        nice: -15,
-        ..Parameters::DEFAULT
     };
     set_parameters(&thread, parameters);
     start(thread);

@@ -784,7 +784,7 @@ fn main() {
     );
     builder.add_file(
         "/etc/group",
-        b"root:x:0:\nsudo:x:27:alice\nshadow:x:42:\nalice:x:1000:\n".to_vec(),
+        b"root:x:0:\nsudo:x:27:alice\naudio:x:29:alice\nshadow:x:42:\nalice:x:1000:\n".to_vec(),
         0o644,
         0,
         0,

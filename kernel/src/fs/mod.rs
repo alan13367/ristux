@@ -11,6 +11,8 @@ pub mod timer;
 pub mod vfs;
 pub mod watch;
 
-pub use node::{DeviceKind, FsResult, NewContent, NewTimes, NodeKind, VfsError, VolumeStats};
+pub use node::{
+    DeviceKind, FsResult, NewContent, NewTimes, NodeKind, SoundDevice, VfsError, VolumeStats,
+};
 pub use records::{ByteRange, LockOwner, Record};
 pub use vfs::*;

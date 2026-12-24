@@ -3,6 +3,8 @@ pub type GroupId = u32;
 
 pub const ROOT_UID: UserId = 0;
 pub const ROOT_GID: GroupId = 0;
+/// Whoever may play and record sound, as on Debian.
+pub const AUDIO_GID: GroupId = 29;
 
 pub const MAX_GROUPS: usize = 32;
 

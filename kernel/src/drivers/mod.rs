@@ -2,6 +2,7 @@ pub mod ahci;
 pub mod devices;
 pub mod font;
 pub mod framebuffer;
+pub mod hda;
 pub mod input;
 pub mod intel_net;
 pub mod keyboard;
@@ -36,6 +37,14 @@ const REGISTERED_DRIVERS: &[DriverInfo] = &[
     DriverInfo {
         name: "usb-hid",
         kind: "input",
+    },
+    DriverInfo {
+        name: "usb-audio",
+        kind: "sound",
+    },
+    DriverInfo {
+        name: "hda",
+        kind: "sound",
     },
     DriverInfo {
         name: "framebuffer",

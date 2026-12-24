@@ -333,6 +333,48 @@ case "$SCENARIO" in
       "^again: 64 bytes from 10.0.2.2"
     )
     ;;
+  sound)
+    # A USB card, one that records but is not heard, and one for HD Audio. What the first and the
+    # last one play is written into files, which check_tone.py listens to afterwards.
+    COMMANDS=(
+      "aplay -l"
+      "sound_check 1"
+      "__expect sound_check: "
+      "__prompt"
+      "for card in 0 2; do amixer -q -c \$card sset Master 100%; done"
+      "speaker-test -t sine -f 1000 -l 1 > /tmp/a & speaker-test -t sine -f 400 -S 20 -l 1 > /tmp/b; wait"
+      "echo both ended"
+      "__expect both ended"
+      "__prompt"
+      "for i in 1 2 3 4 5 6 7 8; do while :; do :; done & done 2> /dev/null"
+      "speaker-test -D hw:2 -t sine -f 1000 -r 44100 -l 1 > /tmp/a; echo busy ended"
+      "__expect busy ended"
+      "__prompt"
+      'kill $(jobs -p); wait'
+      "__prompt"
+      'aplay -q -D hw:0 -t raw -f cd -d 9 /dev/zero 2> /tmp/chosen & aplay -q -t raw -f cd -d 6 /dev/zero; echo "moved: $?"'
+      "__wait 2"
+      "__monitor device_del speaker"
+      "__expect moved: "
+      "__prompt"
+      'wait; echo "chosen: $(cat /tmp/chosen)"; ls /dev/dsp*'
+      "__prompt"
+      "__monitor device_add usb-audio,bus=usb.0,audiodev=none"
+      "__expect USB device 1-6: 46f4:0002"
+      "arecord -q -f cd -d 1 | wc -c"
+      "__prompt"
+    )
+    EXPECTS=(
+      "Sound card 0: QEMU USB Audio, plays 48000 Hz, records nothing"
+      "Sound card 1: QEMU 0022, plays 48000 Hz, records 48000 Hz"
+      "Sound card 2: QEMU 0012, plays 48000 Hz, records nothing"
+      "^sound_check: [0-9]* passed, 0 failed$"
+      "Sound card 0 removed"
+      "^moved: 0$"
+      "^chosen: aplay: write error: No such device$"
+      "^176444$"
+    )
+    ;;
   sticks)
     # USB sticks and a card reader with two disks and a CD, which are pulled out in the middle
     # of the work.
@@ -1404,6 +1446,22 @@ if [[ "$SCENARIO" == adapter ]]; then
   )
 fi
 
+if [[ "$SCENARIO" == sound ]]; then
+  SCRATCH="$(mktemp -d)"
+  trap 'rm -rf "$SCRATCH"' EXIT
+  QEMU_ARGS+=(
+    -audiodev "wav,id=usb,path=$SCRATCH/usb.wav"
+    -audiodev "wav,id=hda,path=$SCRATCH/hda.wav"
+    -audiodev "none,id=none"
+    -device "qemu-xhci,id=usb"
+    -device "usb-audio,bus=usb.0,audiodev=usb,id=speaker"
+    -device "intel-hda,id=first"
+    -device "hda-duplex,bus=first.0,audiodev=none"
+    -device "ich9-intel-hda,id=second"
+    -device "hda-output,bus=second.0,audiodev=hda"
+  )
+fi
+
 if [[ "$SCENARIO" == sticks ]]; then
   SCRATCH="$(mktemp -d)"
   trap 'rm -rf "$SCRATCH"' EXIT
@@ -1450,6 +1508,11 @@ fi
 
 run_machine "$SERIAL_LOG" "${COMMANDS[@]}"
 check_log "$SERIAL_LOG" "${EXPECTS[@]}"
+
+if [[ "$SCENARIO" == sound ]]; then
+  scripts/check_tone.py "$SCRATCH/usb.wav" 1000 3 --other 400
+  scripts/check_tone.py "$SCRATCH/hda.wav" 1000 3
+fi
 
 if [[ "$SCENARIO" == "ext2-reboot" ]]; then
   REBOOT_SERIAL_LOG="${RISTUX_QUICK_REBOOT_SERIAL_LOG:-/tmp/ristux-quick-ext2-reboot-second.log}"

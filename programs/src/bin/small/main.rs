@@ -5,6 +5,7 @@ mod getopt;
 mod hardware;
 mod net;
 mod processes;
+mod sound;
 mod system;
 mod top;
 mod tree;
@@ -25,6 +26,9 @@ use ristux_programs::{
 pub type Outcome = Result<u8, (u8, String)>;
 
 const COMMANDS: &[(&str, fn() -> Outcome)] = &[
+    ("amixer", sound::amixer),
+    ("aplay", sound::aplay),
+    ("arecord", sound::arecord),
     ("blkid", disks::blkid),
     ("flock", system::flock),
     ("getent", system::getent),
@@ -38,6 +42,7 @@ const COMMANDS: &[(&str, fn() -> Outcome)] = &[
     ("nc", net::nc),
     ("pstree", processes::pstree),
     ("setsid", system::setsid),
+    ("speaker-test", sound::speaker_test),
     ("ss", net::ss),
     ("strings", system::strings),
     ("top", top::run),

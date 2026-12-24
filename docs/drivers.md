@@ -46,8 +46,9 @@ order they are written. [roadmap.md](roadmap.md) has the plan for the whole syst
 | Input | PS/2 keyboards | yes | Done |
 | | USB keyboards, mice, tablets, and media keys by their report descriptors | yes | Done |
 | | PS/2 mice and touchpads that act like one | yes | Done |
-| Sound | USB audio, class 1 and 2 | yes | 4 |
-| | Intel HD Audio, for speakers and headphones | yes | 4 |
+| Sound | USB audio, class 1 | yes | Done |
+| | USB audio, class 2, and devices with a clock of their own | no | Written from the specification, never tried |
+| | Intel HD Audio, for speakers, headphones, and microphones | yes | Done |
 | Screen | The framebuffer that the firmware sets up | yes | Done; better text 5 |
 | Power | Power button, power-off, restart | yes | Power-off done; the button 5 |
 
@@ -147,9 +148,18 @@ then `write` samples. It is small and needs no library, while that of ALSA is on
 by its C library. The kernel converts the rate and mixes all programs, so nobody blocks the
 sound for others. `/dev/mixer` has the volume.
 
-A sound card is a `Box<dyn SoundCard>` with a ring of periods that are played one after the
-other. A driver only fills in what the thread for sound gives it. The commands are those of
-Linux: `aplay`, `arecord`, `amixer`, and `speaker-test`. The output is chosen without asking:
+One thread mixes everything, about 20 ms before it is heard. A driver only implements `Player`
+or `Recorder` in `kernel/src/sound/`: it takes or gives periods of some milliseconds, and says how
+many frames still wait. This thread and the one for events of USB have real-time priority, so
+busy programs cause no gaps. A card that does not go on for 3 seconds gives its programs `EIO`,
+and one that was unplugged `ENODEV`, unless they did not choose a card: then they go on with
+another one. The members of the group `audio` can play and record.
+
+HD Audio chips describe themselves as a graph of converters, mixers, and jacks. The driver finds
+the ways through it, so it has no list of products either. Not done: digital outputs, more than
+two channels, and chips that need secret settings of the maker of the computer.
+
+The commands are those of Linux: `aplay`, `arecord`, `amixer`, and `speaker-test`. The output is chosen without asking:
 a headphone jack that is plugged in, then USB, then speakers.
 
 ## Order
@@ -167,8 +177,10 @@ Each step ends with something that can be used, and its test in QEMU.
    `scripts/quick_fixture.sh`, `usb` has keyboards and mice behind hubs, `sticks` pulls disks out
    while they are written and mounted, `adapter` has no other network, and `input` tests the
    devices of old PCs. `lsusb` names everything.
-4. **Sound**, first USB, then HD Audio. *Check:* QEMU writes what is played into a file, which
-   must have the right tone without gaps, also while all CPUs are busy.
+4. **Sound**, first USB, then HD Audio. Done. `scripts/quick_fixture.sh sound` plays on three
+   cards. QEMU writes what is played into files, and `scripts/check_tone.py` finds gaps of a few
+   samples in them. `sound_check` has the interface with its errors. A self-test of the kernel
+   has the descriptors of the headphone jack of the first target.
 5. **Screen and power.** Letters with a real font in the resolution of the screen, lines and
    blocks, 16 million colors, and the power button. *Check:* Yawl looks as on Linux.
 6. **SD cards and eMMC.**

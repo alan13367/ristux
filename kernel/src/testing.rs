@@ -30,6 +30,10 @@ fn run() {
         "USB self-test failed: input reports or network blocks",
     );
     ensure(
+        crate::sound::self_test(),
+        "sound self-test failed: rates or formats",
+    );
+    ensure(
         crate::drivers::ps2::self_test(),
         "PS/2 scancode self-test failed",
     );

@@ -28,6 +28,8 @@ pub enum Rank {
     AddressSpace,
     DiskCache,
     DiskDriver,
+    /// What a sound card plays and records.
+    Sound,
     /// The two pipes of a USB disk, requests to a USB device, and commands to its controller.
     UsbDisk,
     UsbDevice,

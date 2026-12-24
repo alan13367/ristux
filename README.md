@@ -7,7 +7,7 @@ mini PC. It is meant for general use, with a focus on coding and on
 [coding agents](docs/agents.md).
 
 **So far it has only run in virtual machines.** Drivers exist for SATA
-and NVMe disks, network cards of Realtek and Intel, and USB keyboards, mice, disks, and network
+and NVMe disks, network cards of Realtek and Intel, and USB keyboards, mice, disks, sound cards, and network
 adapters. Only the one for Realtek has been tried on a real device: a virtual machine used a
 port of the target PC. [The roadmap](docs/roadmap.md) lists what works, what is missing, and the
 order of work.

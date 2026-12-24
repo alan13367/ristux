@@ -311,6 +311,8 @@ fn write_onboarding(config: &Config) -> bool {
     // The first user may use `sudo`.
     group.extend_from_slice(b"sudo:x:27:");
     group.extend_from_slice(&config.username);
+    group.extend_from_slice(b"\naudio:x:29:");
+    group.extend_from_slice(&config.username);
     group.push(b'\n');
     if !inst::write_file(b"etc/group", &group, 0o644) {
         return false;

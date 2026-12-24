@@ -82,7 +82,7 @@ Read from Linux on the SOYO M4 Mini in December 2026:
 | RAM | 12 GiB: about 1.7 GiB below 4 GiB, 10 GiB above | Needs the physical memory map, now in place |
 | Disk | 512 GB SATA SSD on Intel AHCI `8086:54d3` | AHCI came before NVMe |
 | Network | Two Realtek RTL8111/8168 `10ec:8168` rev 15, on PCI buses 1 and 2 | QEMU cannot emulate this chip |
-| USB | Intel xHCI `8086:54ed` and `8086:464e` | The xHCI driver handles both controllers. The headphone jack is a USB audio chip, which has no driver yet; its buttons should show up in `/dev/input` |
+| USB | Intel xHCI `8086:54ed` and `8086:464e` | The xHCI driver handles both controllers. The headphone jack is a USB audio chip of class 1. The driver finds the right settings in its descriptors, but has never played on it; its buttons should show up in `/dev/input` |
 | Keyboard port | The firmware reports a PS/2 controller | May not exist in reality; USB is the expected way to type |
 | Timers | 806.4 MHz invariant TSC with deadline mode; Linux disables the HPET as unreliable | The kernel uses the TSC and local APIC, not the HPET |
 | CPU security | SMEP, SMAP, and UMIP available | Used |

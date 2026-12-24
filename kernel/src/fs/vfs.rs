@@ -27,7 +27,7 @@ use super::{
     memfs::MemFs,
     node::{
         BlockDevice, DeviceKind, DirectoryEntry, FsResult, Ino, NAME_MAX, NewContent, NewNode,
-        NewTimes, NodeInfo, NodeKind, VfsError, VolumeStats, buffer,
+        NewTimes, NodeInfo, NodeKind, SoundDevice, VfsError, VolumeStats, buffer,
     },
     pipe::Pipe,
     procfs::{self, MountList},
@@ -43,6 +43,7 @@ use crate::{
     sched::{self, Event},
     security,
     security::{Access, Credentials, FileMetadata},
+    sound,
     storage::{
         block::{self, BlockError},
         partitions,
@@ -1097,6 +1098,9 @@ impl Vfs {
             NodeKind::Device(DeviceKind::Input(number)) => {
                 return Err(VfsError::IsInput(number));
             }
+            NodeKind::Device(DeviceKind::Sound(device)) => {
+                return Err(VfsError::IsSound(device));
+            }
             NodeKind::Device(DeviceKind::Tty) => match options.terminal {
                 Some(Terminal::Console) => Object::Node(node, info.kind),
                 Some(Terminal::Pty(pty)) => self.open_pty_slave(pty)?,
@@ -1421,7 +1425,9 @@ impl Vfs {
                 Ok(count)
             }
             // `read_terminal` is for these.
-            DeviceKind::Console | DeviceKind::Tty | DeviceKind::Input(_) => Err(VfsError::Invalid),
+            DeviceKind::Console | DeviceKind::Tty | DeviceKind::Input(_) | DeviceKind::Sound(_) => {
+                Err(VfsError::Invalid)
+            }
             DeviceKind::Null
             | DeviceKind::Serial
             | DeviceKind::Framebuffer
@@ -1532,6 +1538,7 @@ impl Vfs {
             }
             DeviceKind::Keyboard
             | DeviceKind::Input(_)
+            | DeviceKind::Sound(_)
             | DeviceKind::Ptmx
             | DeviceKind::PtySlave(_) => Err(VfsError::Invalid),
         }
@@ -1827,6 +1834,27 @@ impl Vfs {
         Ok(())
     }
 
+    fn refresh_sound_devices(&mut self) -> FsResult<()> {
+        let mut numbers: Vec<_> = sound::all().iter().map(|card| Some(card.number)).collect();
+        if !numbers.is_empty() {
+            numbers.push(None);
+        }
+        let (devices, dir) = self.devices("/dev")?;
+        for entry in devices.list(dir)? {
+            if matches!(entry.kind, NodeKind::Device(DeviceKind::Sound(_))) {
+                devices.unlink(dir, &entry.name)?;
+            }
+        }
+        for card in numbers {
+            for is_mixer in [false, true] {
+                let device = SoundDevice { card, is_mixer };
+                let kind = DeviceKind::Sound(device);
+                devices.add_device(dir, &device.name(), device_metadata(kind), kind)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The part of a disk that a file in `/dev` stands for.
     fn block_device(&self, path: &str) -> FsResult<BlockDevice> {
         let node = self.find(path.into(), true, Credentials::root())?;
@@ -1948,6 +1976,10 @@ fn boot_file_mode(path: &str) -> u16 {
 /// Who may use a device. Raw disks, keys and the screen would show other users'
 /// data.
 fn device_metadata(kind: DeviceKind) -> FileMetadata {
+    if matches!(kind, DeviceKind::Sound(_)) {
+        // Others could listen to the room.
+        return FileMetadata::new(security::ROOT_UID, security::AUDIO_GID, 0o660);
+    }
     let mode = match kind {
         DeviceKind::Block(_)
         | DeviceKind::Console
@@ -2158,6 +2190,13 @@ pub fn refresh_input_devices() {
     }
 }
 
+/// Makes the files for sound in `/dev` match the cards.
+pub fn refresh_sound_devices() {
+    if let Err(err) = with_vfs(Vfs::refresh_sound_devices) {
+        crate::println!("Cannot list the sound cards: {}.", err);
+    }
+}
+
 pub fn refresh_block_devices() {
     if let Err(err) = with_vfs(Vfs::refresh_block_devices) {
         crate::println!("Cannot list the partitions: {}.", err);
@@ -2170,6 +2209,17 @@ pub fn open(at: At, options: OpenOptions, user: Credentials) -> FsResult<File> {
         Err(VfsError::IsInput(number)) => {
             let reader = drivers::input::open(number)?;
             Ok(File::from_special(Special::Input(reader), options.flags))
+        }
+        Err(VfsError::IsSound(device)) => {
+            let (plays, records) = match device.is_mixer {
+                true => (false, false),
+                false => (options.write, options.read),
+            };
+            let file = sound::open(device.card, plays, records)?;
+            Ok(File::from_special(
+                Special::Sound(file, device),
+                options.flags,
+            ))
         }
         result => result.map(File::new),
     }
@@ -2822,6 +2872,9 @@ fn describe(file: &File) -> FsResult<String> {
     let kind = match info.kind {
         NodeKind::Device(DeviceKind::Input(number)) if file.special().is_some() => {
             return Ok(format!("/dev/input/event{number}"));
+        }
+        NodeKind::Device(DeviceKind::Sound(device)) => {
+            return Ok(format!("/dev/{}", device.name()));
         }
         NodeKind::Fifo if file.special().is_some() => {
             return Ok(String::from("anon_inode:[event]"));

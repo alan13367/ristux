@@ -12,6 +12,7 @@ mod interfaces;
 mod scheduling;
 mod signals;
 mod sockets;
+mod sound;
 mod terminals;
 mod waiting;
 
@@ -1651,6 +1652,9 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
         let device = file.block_device().ok_or(ENOTTY)?;
         device.disk().map_err(files::errno)
     };
+    if let Some(result) = sound::ioctl(&file, request, argp) {
+        return result;
+    }
     if let Some(result) = input::ioctl(&file, request, argp) {
         return result;
     }

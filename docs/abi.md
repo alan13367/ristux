@@ -193,7 +193,7 @@ The current Linux-like syscall surface is:
 | 13 | `rt_sigaction` | See [Signals](#signals). Unknown flags are left out. |
 | 14 | `rt_sigprocmask` | Reads and updates the signal mask of the thread. |
 | 15 | `rt_sigreturn` | Returns from a delivered signal frame. |
-| 16 | `ioctl` | Terminal requests, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `BLKGETSIZE64`, `BLKSSZGET`, `BLKRRPART`, `BLKROGET`, `BLKROSET`, and `HDIO_GET_IDENTITY` (SATA only) on disks. On sockets, `SIOCGIFCONF`, `SIOCGIFADDR`, and the others that ask about network interfaces. On `/dev/input/eventN`, `EVIOCGVERSION`, `EVIOCGID`, `EVIOCGREP`, `EVIOCGNAME`, `EVIOCGPHYS`, `EVIOCGUNIQ`, `EVIOCGPROP`, `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSND`, `EVIOCGSW`, `EVIOCGBIT`, `EVIOCGABS`, `EVIOCGRAB`, and `EVIOCSCLOCKID`. Others give `ENOTTY`. |
+| 16 | `ioctl` | Terminal requests, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `BLKGETSIZE64`, `BLKSSZGET`, `BLKRRPART`, `BLKROGET`, `BLKROSET`, and `HDIO_GET_IDENTITY` (SATA only) on disks. On sockets, `SIOCGIFCONF`, `SIOCGIFADDR`, and the others that ask about network interfaces. On `/dev/input/eventN`, `EVIOCGVERSION`, `EVIOCGID`, `EVIOCGREP`, `EVIOCGNAME`, `EVIOCGPHYS`, `EVIOCGUNIQ`, `EVIOCGPROP`, `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSND`, `EVIOCGSW`, `EVIOCGBIT`, `EVIOCGABS`, `EVIOCGRAB`, and `EVIOCSCLOCKID`. On `/dev/dsp` and `/dev/mixer`, those listed below. Others give `ENOTTY`. |
 | 17 | `pread64` | Positioned file read without changing descriptor offset. |
 | 18 | `pwrite64` | Positioned file write without changing descriptor offset. |
 | 19 | `readv` | Scatter read over regular descriptors and sockets. |
@@ -429,12 +429,27 @@ The rest of the interface that user programs rely on:
   are kept only when a program sets them.
 - Devices currently include `/dev/null`, `/dev/zero`, `/dev/random`,
   `/dev/urandom`, `/dev/tty`, `/dev/console`, `/dev/keyboard`, `/dev/ptmx`,
-  `/dev/pts/N`, `/dev/fb0`, `/dev/serial`, `/dev/fd`, `/dev/input/eventN`, and those of
-  disks, such as `/dev/vda`.
+  `/dev/pts/N`, `/dev/fb0`, `/dev/serial`, `/dev/fd`, `/dev/input/eventN`, `/dev/dsp`,
+  `/dev/mixer`, and those of disks, such as `/dev/vda`.
 - `/dev/input/eventN` is a keyboard, a mouse, or the like, with the events and `ioctl` requests
   of Linux. Only root can open it. A program gets up to 1024 events that it has not read; then
   they are replaced by one `SYN_DROPPED`. After the device was unplugged, `read` gives `ENODEV`
   and `poll` gives `POLLHUP`. Writing, for the lights of a keyboard, is not possible.
+- `/dev/dsp` plays what is written and records what is read, with the interface of OSS, and
+  `/dev/mixer` has the volumes. These are for the usual card, which is chosen when the file is
+  opened; `/dev/dspN` and `/dev/mixerN` are for card N. They exist only while there is a card, and
+  belong to the group `audio`.
+  - `SNDCTL_DSP_SPEED` takes 4000 to 192000 Hz, `SNDCTL_DSP_CHANNELS` 1 to 8, of which the first
+    two are heard, and `SNDCTL_DSP_SETFMT` `AFMT_U8`, `S8`, `S16_LE`, `S16_BE`, `U16_LE`, `S24_LE`,
+    `S32_LE`, and `S24_PACKED`. The kernel converts everything, but keeps only 16 bits.
+  - `RESET`, `SYNC`, `POST`, `STEREO`, `GETBLKSIZE`, `SETFRAGMENT`, `GETFMTS`, `GETOSPACE`,
+    `GETISPACE`, `GETCAPS`, `GETTRIGGER`, `SETTRIGGER`, `GETIPTR`, `GETOPTR`, and `GETODELAY` work
+    as in OSS. `mmap` does not.
+  - Playing starts when half of the room is full, or with `SYNC`, `POST`, or `close`, which does
+    not wait for the end.
+  - The mixer has `SOUND_MIXER_VOLUME`, which is also `PCM`, and `RECLEV` with 0 to 100 for the left
+    side and for the right side in the second byte, `DEVMASK` and its relatives, and
+    `SOUND_MIXER_INFO`. `SOUND_MIXER_MUTE` has a bit for playing and one for recording.
 - `/proc` has the names and formats of Linux, so that programs which read it work:
   - about the system `bus/input/devices`, `cmdline`, `cpuinfo`, `filesystems`, `loadavg`, `meminfo`, `mounts`,
     `partitions`, `stat`, `swaps`, `uptime`, and `version`; about the network `net/arp`,

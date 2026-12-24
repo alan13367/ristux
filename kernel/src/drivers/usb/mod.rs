@@ -4,6 +4,7 @@
 //! One thread handles the events of all controllers and never waits for a device. Another one
 //! sets up what is plugged in. Drivers can use pipes from any thread.
 
+mod audio;
 mod device;
 mod ethernet;
 mod hid;
@@ -97,6 +98,11 @@ const DRIVERS: &[Driver] = &[
         start: ethernet::start,
     },
     Driver {
+        name: "usb-audio",
+        fits: audio::fits,
+        start: audio::start,
+    },
+    Driver {
         name: "usb-storage",
         fits: storage::fits,
         start: storage::start,
@@ -147,7 +153,7 @@ pub fn start() {
     if controllers().is_empty() {
         return;
     }
-    if !sched::start_server(serve_events) || !sched::start_server(hub::serve) {
+    if !sched::start_urgent_server(serve_events) || !sched::start_server(hub::serve) {
         crate::println!("No memory for the threads that serve USB.");
     }
 }
@@ -236,5 +242,5 @@ pub fn list(text: &mut String) {
 }
 
 pub fn self_test() -> bool {
-    hid::self_test() && ethernet::self_test()
+    hid::self_test() && ethernet::self_test() && audio::self_test()
 }

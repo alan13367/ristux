@@ -81,6 +81,16 @@ impl PciDevice {
     }
 
     /// Where the description of something optional is.
+    /// Makes the device look into the caches of the CPUs when it uses memory, also if the
+    /// firmware has allowed it not to.
+    pub fn keep_caches_in_step(&self) {
+        const PCI_EXPRESS: u8 = 0x10;
+        const NO_SNOOP: u16 = 1 << 11;
+        if let Some(at) = self.capability(PCI_EXPRESS) {
+            self.write(at + 8, self.read(at + 8) & !NO_SNOOP);
+        }
+    }
+
     fn capability(&self, wanted: u8) -> Option<u8> {
         if self.read(STATUS) & STATUS_CAPABILITIES == 0 {
             return None;
