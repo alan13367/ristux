@@ -2,6 +2,7 @@
 //! Git 2.47, because people and agents read them, and scripts take them apart.
 
 mod add;
+mod blame;
 mod changes;
 mod combined;
 mod commit;
@@ -10,6 +11,7 @@ mod diff;
 mod fetch;
 mod files;
 mod graph;
+mod grep;
 mod index;
 mod init;
 mod keep;
@@ -36,6 +38,7 @@ mod revisions;
 mod sequence;
 mod serve;
 mod settings;
+mod slide;
 mod stash;
 mod state;
 mod status;
@@ -94,6 +97,16 @@ type Command = fn(&[String]) -> Result;
 /// The commands, with a line about each for `git help`.
 const COMMANDS: &[(&str, Command, &str)] = &[
     ("add", add::add, "Add file contents to the index"),
+    (
+        "annotate",
+        blame::annotate,
+        "Annotate file lines with commit information",
+    ),
+    (
+        "blame",
+        blame::run,
+        "Show what revision and author last modified each line of a file",
+    ),
     ("branch", switch::branch, "List, create, or delete branches"),
     (
         "cat-file",
@@ -211,6 +224,7 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         keep::gc,
         "Cleanup unnecessary files and optimize the local repository",
     ),
+    ("grep", grep::run, "Print lines matching a pattern"),
     (
         "hash-object",
         plumbing::hash_object,

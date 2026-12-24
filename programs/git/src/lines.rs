@@ -22,7 +22,7 @@ pub struct Traced {
 }
 
 /// Puts ranges in order, and those that touch each other together.
-fn tidy(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+pub fn tidy(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     ranges.retain(|range| !range.is_empty());
     ranges.sort_by_key(|range| range.start);
     let mut tidied: Vec<Range<usize>> = Vec::new();
@@ -104,6 +104,45 @@ fn place(text: &str, lines: &[&[u8]], from: usize, is_end: bool) -> Result<usize
     number(text)
 }
 
+/// Reads a range of lines, or the name of a function if it is an error.
+pub fn range_of(
+    range: std::result::Result<&str, &str>,
+    lines: &[&[u8]],
+    path: &BString,
+) -> Result<Range<usize>> {
+    match range {
+        Ok(range) => {
+            let (start, end) = range.split_once(',').unwrap_or((range, ""));
+            let start = place(start, lines, 0, false)?.max(1);
+            let end = place(end, lines, start - 1, true)?;
+            if start > lines.len() {
+                let count = lines.len();
+                let end = if count == 1 { "" } else { "s" };
+                return fatal(format!("file {path} has only {count} line{end}"));
+            }
+            let (start, end) = (start.min(end), start.max(end));
+            Ok(start - 1..end.min(lines.len()))
+        }
+        Err(name) => {
+            let regex = extended_pattern(name, false)?;
+            let starts = |line: &&[u8]| {
+                let first = line.first().copied().unwrap_or(b' ');
+                first.is_ascii_alphabetic() || first == b'_' || first == b'$'
+            };
+            let start = lines
+                .iter()
+                .position(|line| starts(line) && regex.is_match(line));
+            let Some(start) = start else {
+                return fatal(format!(
+                    "-L parameter '{name}' starting at line 1: no match"
+                ));
+            };
+            let len = lines[start + 1..].iter().position(starts);
+            Ok(start..len.map_or(lines.len(), |len| start + 1 + len))
+        }
+    }
+}
+
 impl Git {
     /// Reads the values of `-L` for a commit.
     pub fn traced(&self, values: &[&str], commit: ObjectId) -> Result<Vec<Traced>> {
@@ -130,37 +169,7 @@ impl Git {
                 return fatal(format!("There is no path {path} in the commit"));
             };
             let lines = lines_of(&content);
-            let range = match range {
-                Ok(range) => {
-                    let (start, end) = range.split_once(',').unwrap_or((range, ""));
-                    let start = place(start, &lines, 0, false)?.max(1);
-                    let end = place(end, &lines, start - 1, true)?;
-                    if start > lines.len() {
-                        let count = lines.len();
-                        let end = if count == 1 { "" } else { "s" };
-                        return fatal(format!("file {path} has only {count} line{end}"));
-                    }
-                    let (start, end) = (start.min(end), start.max(end));
-                    start - 1..end.min(lines.len())
-                }
-                Err(name) => {
-                    let regex = extended_pattern(name, false)?;
-                    let starts = |line: &&[u8]| {
-                        let first = line.first().copied().unwrap_or(b' ');
-                        first.is_ascii_alphabetic() || first == b'_' || first == b'$'
-                    };
-                    let start = lines
-                        .iter()
-                        .position(|line| starts(line) && regex.is_match(line));
-                    let Some(start) = start else {
-                        return fatal(format!(
-                            "-L parameter '{name}' starting at line 1: no match"
-                        ));
-                    };
-                    let len = lines[start + 1..].iter().position(starts);
-                    start..len.map_or(lines.len(), |len| start + 1 + len)
-                }
-            };
+            let range = range_of(range, &lines, &path)?;
             match found.iter_mut().find(|one| one.path == path) {
                 Some(known) => {
                     known.ranges.push(range);

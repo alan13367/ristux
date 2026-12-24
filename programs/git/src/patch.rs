@@ -5,7 +5,7 @@ use std::{borrow::Cow, fmt::Display, io::Write};
 use gix::{
     ObjectId,
     bstr::{BStr, BString, ByteSlice},
-    diff::blob::{Algorithm, Diff, IndentHeuristic, IndentLevel, InternedInput, Token},
+    diff::blob::{Algorithm, Diff, InternedInput, Token},
 };
 use ristux_programs::regex::Regex;
 
@@ -183,6 +183,11 @@ impl Shape {
 
     /// The ranges of lines that differ.
     pub fn changes(&self, old: &[&[u8]], new: &[&[u8]]) -> Vec<Change> {
+        // Git leaves the equal end out when no context is needed, which can move a change.
+        let (old, new) = match self.context {
+            0 => without_equal_end(old, new),
+            _ => (old, new),
+        };
         let mut input = InternedInput::new(&b""[..], &b""[..]);
         let (olds, news): (Vec<_>, Vec<_>) = (
             old.iter().map(|line| self.key(line)).collect(),
@@ -190,25 +195,33 @@ impl Shape {
         );
         input.update_before(olds.iter().map(AsRef::as_ref));
         input.update_after(news.iter().map(AsRef::as_ref));
-        // Groups of lines go where the indentation suggests, which the keys may not have.
-        let mut indents = vec![b"".as_slice(); input.interner.num_tokens() as usize];
-        for (tokens, lines) in [(&input.before, old), (&input.after, new)] {
-            for (token, line) in tokens.iter().zip(lines) {
-                indents[token.0 as usize] = line;
-            }
-        }
-        let mut diff = Diff::compute(self.algorithm, &input);
-        diff.postprocess_with_heuristic(
-            &input,
-            IndentHeuristic::new(|token: Token| {
-                IndentLevel::for_ascii_line(indents[token.0 as usize].iter().copied(), 8)
-            }),
+        let diff = Diff::compute(self.algorithm, &input);
+        let mut removed: Vec<bool> = (0..old.len())
+            .map(|at| diff.is_removed(at as u32))
+            .collect();
+        let mut added: Vec<bool> = (0..new.len()).map(|at| diff.is_added(at as u32)).collect();
+        let keys = |tokens: &[Token]| tokens.iter().map(|token| token.0).collect::<Vec<u32>>();
+        let (old_keys, new_keys) = (keys(&input.before), keys(&input.after));
+        crate::slide::tidy(
+            (old, new),
+            (&old_keys, &new_keys),
+            (&mut removed, &mut added),
         );
-        let read = |hunk: gix::diff::blob::Hunk| Change {
-            old: hunk.before.start as usize..hunk.before.end as usize,
-            new: hunk.after.start as usize..hunk.after.end as usize,
-        };
-        let mut changes: Vec<Change> = diff.hunks().map(read).collect();
+        let mut changes: Vec<Change> = Vec::new();
+        let (mut one, mut other) = (0, 0);
+        while one < old.len() || other < new.len() {
+            let count = |flags: &[bool]| flags.iter().take_while(|flag| **flag).count();
+            let change = Change {
+                old: one..one + count(&removed[one..]),
+                new: other..other + count(&added[other..]),
+            };
+            (one, other) = (change.old.end + 1, change.new.end + 1);
+            if !change.old.is_empty() || !change.new.is_empty() {
+                changes.push(change);
+            }
+            // At the end, one of them can be a step ahead.
+            (one, other) = (one.min(old.len()), other.min(new.len()));
+        }
         if self.ignores_blank_lines {
             let is_blank = |line: &&[u8]| line.trim().is_empty();
             changes.retain(|change| {
@@ -218,6 +231,33 @@ impl Shape {
         }
         changes
     }
+}
+
+/// Takes blocks of 1024 bytes away from the end, as long as both have the same ones.
+fn without_equal_end<'a, 'b>(
+    old: &'a [&'b [u8]],
+    new: &'a [&'b [u8]],
+) -> (&'a [&'b [u8]], &'a [&'b [u8]]) {
+    let mut equal = 0;
+    for (one, other) in old.iter().rev().zip(new.iter().rev()) {
+        if one != other {
+            let pairs = one.iter().rev().zip(other.iter().rev());
+            equal += pairs.take_while(|(one, other)| one == other).count();
+            break;
+        }
+        equal += one.len();
+    }
+    let left_out = equal / 1024 * 1024;
+    let mut far = 0;
+    let mut count = 0;
+    for line in old.iter().rev() {
+        far += line.len();
+        if far >= left_out {
+            break;
+        }
+        count += 1;
+    }
+    (&old[..old.len() - count], &new[..new.len() - count])
 }
 
 #[derive(Debug, Clone, PartialEq)]
