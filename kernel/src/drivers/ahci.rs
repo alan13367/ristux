@@ -1,7 +1,7 @@
 //! SATA disks on AHCI controllers. Each does one command at a time.
 
 use alloc::{boxed::Box, string::String, vec::Vec};
-use core::ptr;
+use core::{mem, ptr};
 
 use super::pci;
 use crate::{
@@ -34,19 +34,32 @@ const COMMAND: usize = 0x18;
 const TASK_FILE: usize = 0x20;
 const SIGNATURE: usize = 0x24;
 const SATA_STATUS: usize = 0x28;
+const SATA_CONTROL: usize = 0x2c;
 const SATA_ERROR: usize = 0x30;
 const COMMAND_ISSUE: usize = 0x38;
 
 const START: u32 = 1 << 0;
+const SPIN_UP: u32 = 1 << 1;
+const POWER_ON: u32 = 1 << 2;
 const FIS_RECEIVE: u32 = 1 << 4;
 const FIS_RUNNING: u32 = 1 << 14;
 const LIST_RUNNING: u32 = 1 << 15;
+/// What the link should be doing.
+const LINK_STATE: u32 = 0xf << 28;
+const LINK_ACTIVE: u32 = 1 << 28;
 /// The disk has answered a command, in one of two ways.
 const ANSWERS: u32 = 0b11;
 /// Task file error, host bus errors and interface errors.
 const ANY_ERROR: u32 = 0x7800_0000;
 const BUSY_OR_REQUEST: u32 = 0x88;
+/// In the status: whether there is a device, and whether the link to it works.
+const DETECTION: u32 = 0xf;
+const DEVICE_SILENT: u32 = 1;
 const DEVICE_PRESENT: u32 = 3;
+/// In the control register: begins to reset the link.
+const RESET_LINK: u32 = 1;
+/// The link does not save power by itself, because nothing would wake it.
+const ALWAYS_AWAKE: u32 = 3 << 8;
 const SIGNATURE_DISK: u32 = 0x0000_0101;
 
 const ATA_IDENTIFY: u8 = 0xec;
@@ -56,6 +69,8 @@ const ATA_FLUSH_CACHE: u8 = 0xea;
 const ATA_STANDBY: u8 = 0xe0;
 /// Saving a full cache can take the longest.
 const COMMAND_TIMEOUT_MS: u64 = 30_000;
+/// A hard disk first has to turn.
+const SPIN_UP_MS: u64 = 15_000;
 
 /// Memory shared with the controller. Zeroed heap memory is physically
 /// contiguous and lies below 4 GiB, which every controller can address.
@@ -161,10 +176,15 @@ pub fn start(device: &pci::PciDevice) -> Result<String, &'static str> {
         (control | AHCI_ENABLE) & !INTERRUPT_ENABLE,
     );
 
-    let ports = read(base + PORTS_IMPLEMENTED);
-    let mut disks: Vec<(Disk, String)> = (0..32)
-        .filter(|port| ports & (1 << port) != 0)
-        .filter_map(|port| Disk::open(base + 0x100 + port * 0x80, port))
+    let implemented = read(base + PORTS_IMPLEMENTED);
+    let ports = (0..32).filter(|number| implemented & (1 << number) != 0);
+    let ports: Vec<_> = ports
+        .map(|number| (base + 0x100 + number * 0x80, number))
+        .collect();
+    wake(ports.iter().map(|(port, _)| *port));
+    let mut disks: Vec<(Disk, String)> = ports
+        .iter()
+        .filter_map(|(port, number)| Disk::open(*port, *number))
         .collect();
     let has_interrupts = !disks.is_empty() && device.enable_messages(interrupt);
     if has_interrupts {
@@ -204,12 +224,49 @@ fn take_from_firmware(base: usize) {
     }
 }
 
+/// Connects the ports that have no link yet. Firmware only does that for the disks that it looks
+/// at, which can be none when it starts from a stick.
+fn wake(ports: impl Iterator<Item = usize>) {
+    /// How soon a device answers to a reset, and how long it can take to connect.
+    const ANSWER_MS: u64 = 100;
+    const CONNECT_MS: u64 = 2_000;
+    let detection = |port: usize| read(port + SATA_STATUS) & DETECTION;
+    let ports: Vec<usize> = ports
+        .filter(|port| detection(*port) != DEVICE_PRESENT)
+        .collect();
+    if ports.is_empty() {
+        return;
+    }
+    for port in &ports {
+        stop(*port);
+        let command = read(port + COMMAND) & !LINK_STATE;
+        write(port + COMMAND, command | SPIN_UP | POWER_ON | LINK_ACTIVE);
+        write(port + SATA_CONTROL, ALWAYS_AWAKE | RESET_LINK);
+    }
+    // The controller needs a millisecond to send the reset.
+    sched::poll_until(2, || false);
+    for port in &ports {
+        write(port + SATA_CONTROL, ALWAYS_AWAKE);
+    }
+    sched::poll_until(ANSWER_MS, || ports.iter().all(|port| detection(*port) != 0));
+    sched::poll_until(CONNECT_MS, || {
+        !ports.iter().any(|port| detection(*port) == DEVICE_SILENT)
+    });
+}
+
+/// Makes a port stop using memory.
+fn stop(port: usize) -> bool {
+    let command = port + COMMAND;
+    write(command, read(command) & !START);
+    let list_stopped = sched::poll_until(500, || read(command) & LIST_RUNNING == 0);
+    write(command, read(command) & !FIS_RECEIVE);
+    list_stopped && sched::poll_until(500, || read(command) & FIS_RUNNING == 0)
+}
+
 impl Disk {
     /// Starts the disk at a port, and also returns its model.
     fn open(port: usize, number: usize) -> Option<(Self, String)> {
-        if read(port + SATA_STATUS) & 0xf != DEVICE_PRESENT
-            || read(port + SIGNATURE) != SIGNATURE_DISK
-        {
+        if read(port + SATA_STATUS) & DETECTION != DEVICE_PRESENT {
             return None;
         }
         let index = {
@@ -243,14 +300,25 @@ impl Disk {
             port + RECEIVED_FIS,
             &raw const disk.memory.received_fis as usize,
         );
-        disk.start();
-        let identified = disk.identify();
-        if identified.is_none() {
-            // Our memory is about to be freed.
-            disk.stop();
-            crate::println!("AHCI port {}: unsupported disk.", number);
+        disk.start(SPIN_UP_MS);
+        // The device has said by now what it is. Others are drives for discs.
+        if read(port + SIGNATURE) != SIGNATURE_DISK {
+            disk.give_up();
+            return None;
         }
-        identified.map(|model| (disk, model))
+        let Some(model) = disk.identify() else {
+            disk.give_up();
+            crate::println!("AHCI port {}: unsupported disk.", number);
+            return None;
+        };
+        Some((disk, model))
+    }
+
+    fn give_up(self) {
+        if !self.stop() {
+            // The controller may still write there.
+            mem::forget(self.memory);
+        }
     }
 
     /// Reads the size and the model name.
@@ -347,25 +415,24 @@ impl Disk {
     }
 
     fn stop(&self) -> bool {
-        let command = self.port + COMMAND;
-        write(command, read(command) & !START);
-        let list_stopped = sched::poll_until(500, || read(command) & LIST_RUNNING == 0);
-        write(command, read(command) & !FIS_RECEIVE);
-        list_stopped && sched::poll_until(500, || read(command) & FIS_RUNNING == 0)
+        stop(self.port)
     }
 
-    fn start(&self) {
+    /// The disk has some time for the end of what it was doing.
+    fn start(&self, patience_ms: u64) {
         let command = self.port + COMMAND;
         write(self.port + SATA_ERROR, u32::MAX);
         write(self.port + INTERRUPT_STATUS, u32::MAX);
         write(command, read(command) | FIS_RECEIVE);
-        sched::poll_until(1_000, || read(self.port + TASK_FILE) & BUSY_OR_REQUEST == 0);
+        sched::poll_until(patience_ms, || {
+            read(self.port + TASK_FILE) & BUSY_OR_REQUEST == 0
+        });
         write(command, read(command) | START);
     }
 
     fn restart(&self) {
         self.stop();
-        self.start();
+        self.start(1_000);
     }
 }
 
