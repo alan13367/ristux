@@ -592,6 +592,36 @@ case "$SCENARIO" in
       "Powering off\\."
     )
     ;;
+  sd-cards)
+    SCRATCH="$(mktemp -d)"
+    trap 'rm -rf "$SCRATCH"' EXIT
+    # A large card, an old one behind a controller without DMA, a chip, and a slot in which the
+    # cards change.
+    COMMANDS=(
+      "disk_check mmcblk0 mmcblk1 mmcblk2"
+      "__expect disk_check: "
+      "__prompt"
+      "__monitor change slot $SCRATCH/card raw"
+      "__expect Disk /dev/mmcblk3: "
+      "echo hello > /dev/mmcblk3; sync"
+      'echo "found: $(head -c 5 /dev/mmcblk3)"'
+      "__prompt"
+      "(while head -c 1M /dev/mmcblk3 > /dev/null && printf x > /dev/mmcblk3; do :; done; echo work ended) 2> /dev/null &"
+      "__wait 1"
+      "__monitor eject -f slot"
+      "__expect Disk /dev/mmcblk3 removed."
+      "__expect work ended"
+      "__monitor change slot $SCRATCH/card raw"
+      "__expect Disk /dev/mmcblk3: "
+      'echo "again: $(head -c 5 /dev/mmcblk3)"'
+      "__prompt"
+    )
+    EXPECTS=(
+      "^disk_check: [0-9]* passed, 0 failed$"
+      "^found: hello$"
+      "^again: xello$"
+    )
+    ;;
   screen)
     # check_screen.py looks at a picture of the screen, and `ask` at the answers of the terminal.
     SCRATCH="$(mktemp -d)"
@@ -1518,6 +1548,31 @@ if [[ "$SCENARIO" == sticks ]]; then
     -device "scsi-hd,bus=reader.0,lun=0,drive=third"
     -device "scsi-hd,bus=reader.0,lun=1,drive=fourth"
     -device "scsi-cd,bus=reader.0,lun=2,drive=cd"
+  )
+fi
+
+if [[ "$SCENARIO" == sd-cards ]]; then
+  cp -c "$DISK_IMAGE" "$SCRATCH/copy" 2>/dev/null || cp "$DISK_IMAGE" "$SCRATCH/copy"
+  # The sizes of cards are powers of two. Those over 2 GiB count in sectors.
+  dd if=/dev/zero of="$SCRATCH/copy" bs=1048576 count=0 seek=4096 2>/dev/null
+  for disk in old chip card; do
+    dd if=/dev/zero of="$SCRATCH/$disk" bs=1048576 count=0 seek=64 2>/dev/null
+  done
+  for disk in copy old chip; do
+    QEMU_ARGS+=(-drive "file=$SCRATCH/$disk,if=none,id=$disk,format=raw")
+  done
+  # The capabilities: no DMA for the second, and for the third 64 bits and 8 lines.
+  QEMU_ARGS+=(
+    -boot d
+    -drive "if=none,id=slot"
+    -device "sdhci-pci,id=sd0"
+    -device "sd-card,bus=/i440FX-pcihost/pci.0/sd0/sd-bus,drive=copy"
+    -device "sdhci-pci,id=sd1,capareg=0x05203434"
+    -device "sd-card,bus=/i440FX-pcihost/pci.0/sd1/sd-bus,drive=old,spec_version=2"
+    -device "sdhci-pci,id=sd2,sd-spec-version=3,capareg=0x157c3434"
+    -device "emmc,bus=/i440FX-pcihost/pci.0/sd2/sd-bus,drive=chip"
+    -device "sdhci-pci,id=sd3"
+    -device "sd-card,bus=/i440FX-pcihost/pci.0/sd3/sd-bus,drive=slot"
   )
 fi
 

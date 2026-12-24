@@ -3,7 +3,7 @@
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::fmt::Write;
 
-use super::{ahci, intel_net, nvme, pci, rtl8168, virtio_blk, virtio_net};
+use super::{ahci, intel_net, nvme, pci, rtl8168, sdhci, virtio_blk, virtio_net};
 use crate::{net::Card, storage::block, sync::spinlock::SpinLock};
 
 /// How a driver knows its devices.
@@ -42,6 +42,11 @@ const DISK_DRIVERS: &[Driver] = &[
         name: "nvme",
         matches: Match::Class(0x01_08_02),
         start: Start::Disks(nvme::start),
+    },
+    Driver {
+        name: "sdhci",
+        matches: Match::Class(0x08_05_01),
+        start: Start::Disks(sdhci::start),
     },
 ];
 

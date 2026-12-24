@@ -33,7 +33,7 @@ order they are written. [roadmap.md](roadmap.md) has the plan for the whole syst
 | Disks | SATA (AHCI) | yes | Done |
 | | NVMe, with sectors of 512 bytes | yes | Done |
 | | USB sticks, disks, and card readers (bulk-only transport), with sectors of 512 bytes | yes | Done |
-| | SD cards and eMMC (SDHCI) | yes | 6 |
+| | SD cards and eMMC (SDHCI), up to 50 MB/s | yes | Done |
 | | VirtIO | yes | Done |
 | Ethernet | Realtek RTL8111/8168 | no | Done for revision 15; others 2 |
 | | Realtek RTL8125 (2.5 Gbit/s) | no | 2 |
@@ -179,6 +179,18 @@ turn the computer off, which ends all programs first. Computers that only descri
 in ACPI bytecode need an interpreter for it, which Ristux does not have. The first target has the
 simple kind.
 
+## SD cards and eMMC
+
+`drivers/sdhci.rs` has the controller, the cards, and the chips, because they share almost all
+commands. It uses DMA with a list of addresses (ADMA2) if the controller has it, and copies the
+data itself otherwise. The faster modes need 1.8 V and a search for the right moment to sample,
+which differs between controllers, so they are left out: cards run at 25 MB/s and chips at 50.
+
+A thread looks once a second whether a card was put in or pulled out, and asks the one inside for
+its address, because it could be another one. A disk belongs to one card only: what still uses a
+card that was pulled out gets errors, also when it is put in again. Each write waits until the
+card has stored it.
+
 ## Order
 
 Each step ends with something that can be used, and its test in QEMU.
@@ -201,6 +213,8 @@ Each step ends with something that can be used, and its test in QEMU.
 5. **Screen and power.** Done. `scripts/quick_fixture.sh screen` compares a picture of the
    screen with the font, pixel by pixel, and `poweroff-button` presses the button while a
    program has something to save. Yawl looks as on Linux.
-6. **SD cards and eMMC.**
+6. **SD cards and eMMC.** Done. `scripts/quick_fixture.sh sd-cards` tests a large card, a small
+   one behind a controller without DMA, and a chip with 8 lines, and pulls a card out while a
+   program uses it.
 
 The installer uses each step as it comes. See [installer.md](installer.md).

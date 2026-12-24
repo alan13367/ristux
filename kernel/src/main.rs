@@ -115,6 +115,7 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     process::start_alarms();
     net::start();
     drivers::usb::start();
+    drivers::sdhci::watch();
     sound::start();
     drivers::input::start();
     arch::x86_64::hardware_errors::start_watch();

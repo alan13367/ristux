@@ -52,8 +52,13 @@ pub enum Bus {
     Memory,
     VirtIo,
     Sata,
-    Nvme { controller: u32, namespace: u32 },
+    Nvme {
+        controller: u32,
+        namespace: u32,
+    },
     Usb,
+    /// An SD card or eMMC.
+    Card,
 }
 
 impl Bus {
@@ -64,6 +69,7 @@ impl Bus {
             Self::Sata => "sata",
             Self::Nvme { .. } => "nvme",
             Self::Usb => "usb",
+            Self::Card => "mmc",
         }
     }
 }
@@ -111,6 +117,7 @@ pub fn add(found: Found) -> String {
         Bus::Memory => (format!("ram{place}"), (1, place)),
         Bus::VirtIo => (format!("vd{}", letters(place)), (254, place * 16)),
         Bus::Sata | Bus::Usb => (format!("sd{}", letters(place)), (8, place * 16)),
+        Bus::Card => (format!("mmcblk{place}"), (179, place * 16)),
         Bus::Nvme {
             controller,
             namespace,

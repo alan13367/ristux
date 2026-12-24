@@ -9,6 +9,7 @@ pub mod nvme;
 pub mod pci;
 pub mod ps2;
 pub mod rtl8168;
+pub mod sdhci;
 pub mod serial;
 pub mod usb;
 pub mod vga;
@@ -63,6 +64,10 @@ const REGISTERED_DRIVERS: &[DriverInfo] = &[
     },
     DriverInfo {
         name: "nvme",
+        kind: "block",
+    },
+    DriverInfo {
+        name: "sdhci",
         kind: "block",
     },
     DriverInfo {

@@ -68,6 +68,10 @@ fn run() {
         storage::partitions::self_test(),
         "partition table self-test failed",
     );
+    ensure(
+        crate::drivers::sdhci::self_test(),
+        "SD card self-test failed",
+    );
     if let Err(what) = crate::console::self_test() {
         panic!("console self-test failed: {}", what);
     }

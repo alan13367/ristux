@@ -55,6 +55,14 @@ impl PciDevice {
         (address != 0).then_some(address as usize)
     }
 
+    /// For a controller for cards: the first BAR of its slots, which have one each, and how many
+    /// there are.
+    pub fn card_slots(&self) -> (u8, usize) {
+        const SLOTS: u8 = 0x40;
+        let slots = self.read(SLOTS);
+        ((slots & 0b111) as u8, usize::from(slots >> 4 & 0b111) + 1)
+    }
+
     pub fn revision(&self) -> u8 {
         self.read(REVISION) as u8
     }
@@ -80,7 +88,6 @@ impl PciDevice {
         self.write(offset + 2, (value >> 16) as u16);
     }
 
-    /// Where the description of something optional is.
     /// Makes the device look into the caches of the CPUs when it uses memory, also if the
     /// firmware has allowed it not to.
     pub fn keep_caches_in_step(&self) {
@@ -91,6 +98,7 @@ impl PciDevice {
         }
     }
 
+    /// Where the description of something optional is.
     fn capability(&self, wanted: u8) -> Option<u8> {
         if self.read(STATUS) & STATUS_CAPABILITIES == 0 {
             return None;
