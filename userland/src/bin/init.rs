@@ -52,7 +52,8 @@ fn run_session(path: &[u8]) -> Option<i32> {
         let _ = sys::setsid();
         let _ = sys::ioctl(0, TIOCSCTTY, 0);
         let argv: [*const u8; 2] = [path.as_ptr(), ptr::null()];
-        let envp: [*const u8; 1] = [ptr::null()];
+        // The console of the kernel knows the sequences of the one of Linux.
+        let envp: [*const u8; 2] = [c"TERM=linux".as_ptr().cast(), ptr::null()];
         let _ = sys::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
         let _ = sys::write(2, b"init: cannot start ");
         let _ = sys::write(2, &path[..path.len() - 1]);

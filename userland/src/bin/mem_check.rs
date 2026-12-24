@@ -885,8 +885,6 @@ fn check_shortage(checks: &mut Checks, path: &str) {
     const LEN: usize = 24 << 20;
     // More would only take time.
     const MOST: usize = 4 << 20;
-    /// What stays for the page tables and for other programs, in KiB.
-    const LEFT: usize = 10 << 10;
     let fd = open(path, READ_WRITE | CREATE | TRUNCATE);
     let _ = sys::ftruncate(fd, LEN as i64);
     let area = map_file(fd, LEN, READ | WRITE, SHARED);
@@ -903,10 +901,13 @@ fn check_shortage(checks: &mut Checks, path: &str) {
     checks.that("it is in memory", cached >= LEN / 1024);
 
     let available = free_memory();
+    // What stays for other programs, and for the page tables of this one and its two
+    // children, in KiB.
+    let reserve = (4 << 10) + 3 * available / 512;
     if available > MOST {
         checks.that("too much memory for the rest", true);
     } else {
-        let len = (available - LEFT) << 10;
+        let len = (available - reserve) << 10;
         let block = map_private(len);
         (0..len)
             .step_by(PAGE)
@@ -919,7 +920,7 @@ fn check_shortage(checks: &mut Checks, path: &str) {
                 cached >> 10,
                 left >> 10
             ),
-            left <= LEFT,
+            left <= reserve,
         );
         let is_kept = (0..len).step_by(PAGE).all(|index| get(block + index) == 1);
         checks.that("all of it is usable", is_kept);

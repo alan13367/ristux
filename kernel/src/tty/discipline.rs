@@ -19,8 +19,12 @@ const VKILL: usize = 3;
 const VEOF: usize = 4;
 const VTIME: usize = 5;
 const VMIN: usize = 6;
+const VSTART: usize = 8;
+const VSTOP: usize = 9;
 const VSUSP: usize = 10;
 const VEOL: usize = 11;
+const VREPRINT: usize = 12;
+const VDISCARD: usize = 13;
 const VWERASE: usize = 14;
 const VLNEXT: usize = 15;
 const VEOL2: usize = 16;
@@ -32,6 +36,8 @@ const OPOST: u32 = 0x1;
 const ONLCR: u32 = 0x4;
 const CREAD: u32 = 0x80;
 const CS8: u32 = 0x30;
+/// The speed, which programs also look for here.
+const B38400: u32 = 0xf;
 const ISIG: u32 = 0x1;
 const ICANON: u32 = 0x2;
 const ECHO: u32 = 0x8;
@@ -72,13 +78,17 @@ impl Settings {
         keys[VKILL] = ctrl(b'U');
         keys[VEOF] = ctrl(b'D');
         keys[VMIN] = 1;
+        keys[VSTART] = ctrl(b'Q');
+        keys[VSTOP] = ctrl(b'S');
         keys[VSUSP] = ctrl(b'Z');
+        keys[VREPRINT] = ctrl(b'R');
+        keys[VDISCARD] = ctrl(b'O');
         keys[VWERASE] = ctrl(b'W');
         keys[VLNEXT] = ctrl(b'V');
         Self {
             iflag: ICRNL,
             oflag: OPOST | ONLCR,
-            cflag: CREAD | CS8,
+            cflag: CREAD | CS8 | B38400,
             lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN,
             line: 0,
             keys,

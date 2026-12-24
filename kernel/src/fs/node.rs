@@ -143,6 +143,8 @@ pub enum VfsError {
     Busy,
     /// Waiting would never end.
     Deadlock,
+    /// The path ends at the descriptor with this number, in `/proc/self/fd`.
+    IsDescriptor(usize),
     NoDevice,
     NotTerminal,
     /// The process has to stop, because its terminal is in use by another group.
@@ -181,6 +183,7 @@ impl fmt::Display for VfsError {
             Self::ReadOnly => "read-only filesystem",
             Self::Busy => "in use",
             Self::Deadlock => "would wait forever",
+            Self::IsDescriptor(_) => "is an open file",
             Self::NoDevice => "no such device",
             Self::TextBusy => "program is in use",
             Self::Io => "input/output error",

@@ -139,6 +139,8 @@ pub(super) fn errno(err: VfsError) -> i64 {
         VfsError::CrossDevice => EXDEV,
         VfsError::ReadOnly => EROFS,
         VfsError::Busy => EBUSY,
+        // Something that has no use for open files.
+        VfsError::IsDescriptor(_) => EINVAL,
         VfsError::TextBusy => ETXTBSY,
         VfsError::Deadlock => EDEADLK,
         VfsError::NoDevice => ENXIO,
@@ -1200,6 +1202,26 @@ pub(super) fn statx(dirfd: i32, path_ptr: usize, flags: i32, buf: usize) -> Resu
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     let stat = fs::stat(target.at(), follow, user()).map_err(errno)?;
     write_statx(buf, &stat)
+}
+
+// Files have no extended attributes. That is an ordinary answer for programs.
+
+pub(super) fn no_attribute(path_ptr: usize, follow: bool) -> Result<u64, i64> {
+    list_attributes(path_ptr, follow).and(Err(EOPNOTSUPP))
+}
+
+pub(super) fn no_open_attribute(fd: usize) -> Result<u64, i64> {
+    file(fd).and(Err(EOPNOTSUPP))
+}
+
+pub(super) fn list_attributes(path_ptr: usize, follow: bool) -> Result<u64, i64> {
+    let target = target(AT_FDCWD, path_ptr, 0)?;
+    fs::stat(target.at(), follow, user()).map_err(errno)?;
+    Ok(0)
+}
+
+pub(super) fn list_open_attributes(fd: usize) -> Result<u64, i64> {
+    file(fd).map(|_| 0)
 }
 
 /// Type of a file as in its mode.

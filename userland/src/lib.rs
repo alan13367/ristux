@@ -2,6 +2,8 @@
 
 extern crate alloc;
 
+use core::sync::atomic::{AtomicPtr, Ordering};
+
 pub mod accounts;
 pub mod alloc_impl;
 pub mod checks;
@@ -40,6 +42,24 @@ pub fn envp_slice(list: *const *const u8) -> alloc::vec::Vec<&'static [u8]> {
     strings
 }
 
+static START_STACK: AtomicPtr<*const u8> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Remembers where the kernel put the environment, after the arguments.
+///
+/// # Safety
+///
+/// These have to be the values that the program was started with.
+pub unsafe fn keep_environment(argc: usize, argv: *const *const u8) {
+    // SAFETY: The caller says so, and the kernel ends the arguments with a null pointer.
+    let environment = unsafe { argv.add(argc + 1) };
+    START_STACK.store(environment.cast_mut(), Ordering::Relaxed);
+}
+
+/// The environment of a program that was defined with `program_main`.
+pub fn environment() -> alloc::vec::Vec<&'static [u8]> {
+    envp_slice(START_STACK.load(Ordering::Relaxed))
+}
+
 /// Defines `_start` for a binary, wiring it to a user-provided `main` returning
 /// `i32`. Use as `ristux_userland::program_main!(my_main);` at the bottom of a
 /// bin file, where `fn my_main(args: &[&[u8]]) -> i32`.
@@ -49,6 +69,8 @@ macro_rules! program_main {
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn _start(argc: i64, argv: *const *const u8) -> ! {
             let argc = if argc < 0 { 0 } else { argc as usize };
+            // SAFETY: These come from the kernel.
+            unsafe { $crate::keep_environment(argc, argv) };
             let args = $crate::argv_slice(argc, argv);
             let arg_refs: alloc::vec::Vec<&[u8]> = args.iter().map(|s| *s).collect();
             let status = $main(&arg_refs);

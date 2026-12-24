@@ -21,7 +21,12 @@ const PROCESS_SPACE: Ino = 16;
 /// The directory about the network, and its files after it.
 const NETWORK: Ino = 12;
 const NETWORK_FILES: [&str; 2] = ["pnp", "sockets"];
-const PROCESS_FILES: [&str; 2] = ["status", "cmdline"];
+const PROCESS_FILES: [&str; 4] = ["status", "cmdline", "mounts", "mountinfo"];
+/// The place of the directory `fd` after the process.
+const DESCRIPTORS: Ino = 15;
+/// The links in it have the numbers `FIRST_DESCRIPTOR + pid * MOST_DESCRIPTORS + number`.
+const FIRST_DESCRIPTOR: Ino = 1 << 60;
+const MOST_DESCRIPTORS: Ino = 1 << 24;
 
 enum Node {
     Root,
@@ -32,6 +37,9 @@ enum Node {
     File(&'static str),
     Process(process::Pid),
     ProcessFile(process::Pid, &'static str),
+    /// The directory with the open files of a process.
+    Descriptors(process::Pid),
+    Descriptor(process::Pid, usize),
 }
 
 fn node(ino: Ino) -> FsResult<Node> {
@@ -42,6 +50,7 @@ fn node(ino: Ino) -> FsResult<Node> {
         }
         match ino % PROCESS_SPACE {
             0 => Some(Node::Process(pid)),
+            DESCRIPTORS => Some(Node::Descriptors(pid)),
             index => PROCESS_FILES
                 .get(index as usize - 1)
                 .map(|name| Node::ProcessFile(pid, name)),
@@ -57,6 +66,11 @@ fn node(ino: Ino) -> FsResult<Node> {
         FIRST_FILE..NETWORK => FILES
             .get((ino - FIRST_FILE) as usize)
             .map(|name| Node::File(name)),
+        FIRST_DESCRIPTOR.. => {
+            let pid = (ino - FIRST_DESCRIPTOR) / MOST_DESCRIPTORS;
+            let number = (ino % MOST_DESCRIPTORS) as usize;
+            process::has_file(pid, number).then_some(Node::Descriptor(pid, number))
+        }
         _ => of_process(ino),
     }
     .ok_or(VfsError::NotFound)
@@ -90,6 +104,14 @@ pub fn info(ino: Ino) -> FsResult<NodeInfo> {
         Node::ProcessFile(pid, _) => {
             owner = process::owner(pid).ok_or(VfsError::NotFound)?;
             (NodeKind::File, 0o444)
+        }
+        Node::Descriptors(pid) => {
+            owner = process::owner(pid).ok_or(VfsError::NotFound)?;
+            (NodeKind::Directory, 0o500)
+        }
+        Node::Descriptor(pid, _) => {
+            owner = process::owner(pid).ok_or(VfsError::NotFound)?;
+            (NodeKind::Symlink, 0o700)
         }
     };
     let now = crate::time::now_nanos();
@@ -132,7 +154,18 @@ pub fn lookup(directory: Ino, name: &str) -> FsResult<Option<Ino>> {
         Node::Process(_) => Ok(match name {
             "." => Some(directory),
             ".." => Some(ROOT),
+            "fd" => Some(directory + DESCRIPTORS),
             _ => index(&PROCESS_FILES).map(|index| directory + 1 + index as Ino),
+        }),
+        Node::Descriptors(pid) => Ok(match name {
+            "." => Some(directory),
+            ".." => Some(pid * PROCESS_SPACE),
+            _ => name
+                .parse()
+                .ok()
+                .filter(|number: &usize| number.to_string() == name)
+                .filter(|number| process::has_file(pid, *number))
+                .map(|number| descriptor(pid, number)),
         }),
         _ => Err(VfsError::NotDirectory),
     }
@@ -168,8 +201,15 @@ pub fn list(directory: Ino) -> FsResult<Vec<DirectoryEntry>> {
             }
         }
         Node::Process(_) => {
+            entries.push(entry("fd", directory + DESCRIPTORS, NodeKind::Directory));
             for (index, name) in PROCESS_FILES.iter().enumerate() {
                 entries.push(entry(name, directory + 1 + index as Ino, NodeKind::File));
+            }
+        }
+        Node::Descriptors(pid) => {
+            for number in process::file_numbers(pid) {
+                let ino = descriptor(pid, number);
+                entries.push(entry(&number.to_string(), ino, NodeKind::Symlink));
             }
         }
         _ => return Err(VfsError::NotDirectory),
@@ -186,9 +226,41 @@ pub fn read_link(ino: Ino) -> FsResult<Vec<u8>> {
     }
 }
 
-/// Whether a file lists the mounts, which only the file layer knows.
-pub fn is_mounts(ino: Ino) -> bool {
-    ino == MOUNTS
+fn descriptor(pid: process::Pid, number: usize) -> Ino {
+    FIRST_DESCRIPTOR + pid * MOST_DESCRIPTORS + number as Ino
+}
+
+/// If this is a link in `/proc/self/fd`, the number of the open file. It leads to the file
+/// itself, which need not have a name. Nobody can use the files of others.
+pub fn open_file(ino: Ino) -> FsResult<Option<usize>> {
+    if ino < FIRST_DESCRIPTOR {
+        return Ok(None);
+    }
+    match node(ino)? {
+        Node::Descriptor(pid, number) if Some(pid) == process::current_pid() => Ok(Some(number)),
+        _ => Err(VfsError::PermissionDenied),
+    }
+}
+
+/// The ways to list the mounts, which only the file layer knows.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum MountList {
+    /// As in `/etc/mtab`.
+    Short,
+    /// As in `/proc/self/mountinfo`.
+    Full,
+}
+
+/// How a file lists the mounts, if it does.
+pub fn mount_list(ino: Ino) -> Option<MountList> {
+    if ino == MOUNTS {
+        return Some(MountList::Short);
+    }
+    match node(ino).ok()? {
+        Node::ProcessFile(_, "mounts") => Some(MountList::Short),
+        Node::ProcessFile(_, "mountinfo") => Some(MountList::Full),
+        _ => None,
+    }
 }
 
 pub fn text(ino: Ino) -> FsResult<String> {
@@ -197,8 +269,10 @@ pub fn text(ino: Ino) -> FsResult<String> {
         Node::NetworkFile("pnp") => Ok(crate::net::resolver_text()),
         Node::NetworkFile(_) => Ok(crate::net::sockets_text()),
         Node::ProcessFile(pid, name) => process_text(pid, name).ok_or(VfsError::NotFound),
-        Node::Current => Err(VfsError::Invalid),
-        Node::Root | Node::Network | Node::Process(_) => Err(VfsError::IsDirectory),
+        Node::Current | Node::Descriptor(..) => Err(VfsError::Invalid),
+        Node::Root | Node::Network | Node::Process(_) | Node::Descriptors(_) => {
+            Err(VfsError::IsDirectory)
+        }
     }
 }
 

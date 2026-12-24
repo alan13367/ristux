@@ -29,7 +29,7 @@ use super::{
         NewTimes, NodeInfo, NodeKind, VfsError, VolumeStats, buffer,
     },
     pipe::Pipe,
-    procfs,
+    procfs::{self, MountList},
     pty::Pty,
     records::{self, ByteRange, LockOwner, Record, Records},
     special::Special,
@@ -358,6 +358,13 @@ impl Volume {
         volume!(self, fs => fs.read_link(ino), procfs::read_link(ino))
     }
 
+    fn open_file(&self, ino: Ino) -> FsResult<Option<usize>> {
+        match self {
+            Self::Proc => procfs::open_file(ino),
+            _ => Ok(None),
+        }
+    }
+
     fn link(&mut self, directory: Ino, name: &str, ino: Ino) -> FsResult<()> {
         volume!(self, fs => fs.link(directory, name, ino), Err(VfsError::ReadOnly))
     }
@@ -570,15 +577,29 @@ impl Vfs {
         result
     }
 
-    fn mounts_text(&self) -> String {
+    fn mounts_text(&self, list: MountList) -> String {
         let mut text = String::new();
-        let is_root = |mount: &&Mount| mount.covers.is_none();
-        let mounts = || self.mounts.iter().flatten();
-        for mount in mounts()
+        let is_root = |(_, mount): &(usize, &Mount)| mount.covers.is_none();
+        let mounts = || {
+            let mounts = self.mounts.iter().enumerate();
+            mounts.filter_map(|(index, mount)| Some((index, mount.as_ref()?)))
+        };
+        for (index, mount) in mounts()
             .filter(is_root)
             .chain(mounts().filter(|mount| !is_root(mount)))
         {
-            text += &format!("{} {} {} rw 0 0\n", mount.source, mount.path, mount.kind);
+            let Mount {
+                source, path, kind, ..
+            } = mount;
+            text += &match list {
+                MountList::Short => format!("{source} {path} {kind} rw 0 0\n"),
+                MountList::Full => {
+                    // The number of the mount is also that of its device.
+                    let number = index + 1;
+                    let parent = mount.covers.map_or(0, |below| below.mount as usize + 1);
+                    format!("{number} {parent} 0:{number} / {path} rw - {kind} {source} rw\n")
+                }
+            };
         }
         text
     }
@@ -635,6 +656,12 @@ impl Vfs {
                 links += 1;
                 if links > MAX_SYMLINKS {
                     return Err(VfsError::TooManySymlinks);
+                }
+                if let Some(number) = self.volume(node)?.open_file(node.ino)? {
+                    return Err(match is_last {
+                        true => VfsError::IsDescriptor(number),
+                        false => VfsError::NotDirectory,
+                    });
                 }
                 let target = self.volume(node)?.read_link(node.ino)?;
                 let target = str::from_utf8(&target).map_err(|_| VfsError::Utf8)?;
@@ -1271,8 +1298,10 @@ impl Vfs {
     ) -> FsResult<usize> {
         let NodeKind::Device(device) = kind else {
             let volume = self.volume(node)?;
-            if matches!(volume, Volume::Proc) && procfs::is_mounts(node.ino) {
-                return read_text(&self.mounts_text(), offset, output);
+            if matches!(volume, Volume::Proc)
+                && let Some(list) = procfs::mount_list(node.ino)
+            {
+                return read_text(&self.mounts_text(list), offset, output);
             }
             if kind == NodeKind::File && !matches!(volume, Volume::Proc) {
                 return self.read_file(node, offset, output);
@@ -1907,6 +1936,16 @@ fn set_up(vfs: &mut Vfs, initrd: &Initrd) -> FsResult<()> {
     ] {
         devices.add_device(dir, name, device_metadata(kind), kind)?;
     }
+    for (name, target) in [
+        ("fd", "/proc/self/fd"),
+        ("stdin", "/proc/self/fd/0"),
+        ("stdout", "/proc/self/fd/1"),
+        ("stderr", "/proc/self/fd/2"),
+    ] {
+        let at = format!("/dev/{name}");
+        let content = NewContent::Symlink(target);
+        vfs.create(at.as_str().into(), content, 0o777, Credentials::root())?;
+    }
     Ok(())
 }
 
@@ -2012,12 +2051,32 @@ pub fn refresh_block_devices() {
 }
 
 pub fn open(at: At, options: OpenOptions, user: Credentials) -> FsResult<File> {
-    with_vfs(|vfs| vfs.open(at, options, user)).map(File::new)
+    match with_vfs(|vfs| vfs.open(at, options, user)) {
+        Err(VfsError::IsDescriptor(number)) => open_again(number, options),
+        result => result.map(File::new),
+    }
+}
+
+/// Opens `/dev/stdin` and the like. As on BSD, this gives the same open file once more, and
+/// not a new one as on Linux: a position in it is shared.
+fn open_again(number: usize, options: OpenOptions) -> FsResult<File> {
+    let file = process::file(number)?;
+    let rights = file.rights();
+    if options.create && options.exclusive {
+        return Err(VfsError::AlreadyExists);
+    }
+    if options.read && !rights.read || options.write && !rights.write {
+        return Err(VfsError::PermissionDenied);
+    }
+    if options.directory && file.stat()?.info.kind != NodeKind::Directory {
+        return Err(VfsError::NotDirectory);
+    }
+    Ok(file)
 }
 
 /// Opens a directory to start paths from. Its entries need not be readable.
 pub fn enter_directory(at: At, user: Credentials) -> FsResult<File> {
-    with_vfs(|vfs| {
+    let result = with_vfs(|vfs| {
         let node = vfs.find(at, true, user)?;
         let info = vfs.info(node)?;
         if !info.is_dir() {
@@ -2032,8 +2091,17 @@ pub fn enter_directory(at: At, user: Credentials) -> FsResult<File> {
             write: false,
             ..OpenFile::new(Object::Node(node, info.kind), false)
         }))
-    })
-    .map(File::new)
+    });
+    match result {
+        Err(VfsError::IsDescriptor(number)) => {
+            let options = OpenOptions {
+                directory: true,
+                ..OpenOptions::default()
+            };
+            open_again(number, options)
+        }
+        result => result.map(File::new),
+    }
 }
 
 /// Creates a pipe, and returns its ends for reading and writing.
@@ -2403,10 +2471,14 @@ pub fn disconnect_terminal(terminal: Terminal, session: Pid) -> Option<Pid> {
 pub fn stat(at: At, follow: bool, user: Credentials) -> FsResult<Stat> {
     // `link/` means the directory that the link leads to.
     let follow = follow || must_be_directory(at.path);
-    with_vfs(|vfs| match at.base {
+    let result = with_vfs(|vfs| match at.base {
         Some(file) if at.path.is_empty() => vfs.stat_open(file),
         _ => vfs.stat(vfs.find(at, follow, user)?),
-    })
+    });
+    match result {
+        Err(VfsError::IsDescriptor(number)) => process::file(number)?.stat(),
+        result => result,
+    }
 }
 
 pub fn volume_stats(at: At, user: Credentials) -> FsResult<VolumeStats> {
@@ -2415,18 +2487,16 @@ pub fn volume_stats(at: At, user: Credentials) -> FsResult<VolumeStats> {
 
 /// Checks access without opening the file.
 pub fn check_access(at: At, access: &[Access], user: Credentials) -> FsResult<()> {
-    with_vfs(|vfs| {
-        let info = vfs.info(vfs.find(at, true, user)?)?;
-        let is_allowed = access.iter().all(|access| {
-            info.metadata.can_access(user, *access)
-                && (*access != Access::Execute || info.is_dir() || is_program(&info))
-        });
-        if is_allowed {
-            Ok(())
-        } else {
-            Err(VfsError::PermissionDenied)
-        }
-    })
+    let info = stat(at, true, user)?.info;
+    let is_allowed = access.iter().all(|access| {
+        info.metadata.can_access(user, *access)
+            && (*access != Access::Execute || info.is_dir() || is_program(&info))
+    });
+    if is_allowed {
+        Ok(())
+    } else {
+        Err(VfsError::PermissionDenied)
+    }
 }
 
 /// Without any execute bit, not even root can run a file.
@@ -2482,10 +2552,43 @@ pub fn create_symlink(target: &str, at: At, user: Credentials) -> FsResult<()> {
 }
 
 pub fn read_link(at: At, user: Credentials) -> FsResult<Vec<u8>> {
-    with_vfs(|vfs| {
+    let result = with_vfs(|vfs| {
         let node = vfs.find(at, false, user)?;
-        vfs.volume(node)?.read_link(node.ino)
-    })
+        let volume = vfs.volume(node)?;
+        match volume.open_file(node.ino)? {
+            Some(number) => Err(VfsError::IsDescriptor(number)),
+            None => volume.read_link(node.ino),
+        }
+    });
+    match result {
+        Err(VfsError::IsDescriptor(number)) => Ok(describe(&process::file(number)?)?.into_bytes()),
+        result => result,
+    }
+}
+
+/// What `/proc/self/fd` says about an open file: the path of a directory or a terminal, and
+/// a number for others. Files do not know their names.
+fn describe(file: &File) -> FsResult<String> {
+    if let Ok(path) = file.directory_path(None) {
+        return Ok(path);
+    }
+    if !file.is_pty_master() {
+        match file.terminal() {
+            Some(Terminal::Console) => return Ok(String::from("/dev/console")),
+            Some(Terminal::Pty(number)) => return Ok(format!("/dev/pts/{number}")),
+            None => {}
+        }
+    }
+    let Stat { device, info } = file.stat()?;
+    let kind = match info.kind {
+        NodeKind::Fifo if file.special().is_some() => {
+            return Ok(String::from("anon_inode:[event]"));
+        }
+        NodeKind::Fifo => "pipe",
+        NodeKind::Socket => "socket",
+        _ => return Ok(format!("file:[{}:{}]", device, info.ino)),
+    };
+    Ok(format!("{}:[{}]", kind, info.ino))
 }
 
 pub fn link(old: At, new: At, follow: bool, user: Credentials) -> FsResult<()> {

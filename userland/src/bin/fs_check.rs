@@ -155,6 +155,7 @@ fn create(path: &str, text: &[u8]) -> bool {
 
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Stat {
+    device: u64,
     ino: u64,
     links: u64,
     mode: u32,
@@ -175,6 +176,7 @@ fn parse_stat(result: isize, data: &[u8; 144]) -> Stat {
         u64::from_le_bytes(bytes)
     };
     Stat {
+        device: field(0),
         ino: field(8),
         links: field(16),
         mode: field(24) as u32,
@@ -979,6 +981,16 @@ fn system(checks: &mut Checks, disk: &str) {
     let mounts = read_all("/proc/mounts");
     let has_mount = |mounts: &[u8]| String::from_utf8_lossy(mounts).contains(point);
     checks.that("/proc/mounts", has_mount(&mounts));
+    checks.that("/proc/self/mounts", read_all("/proc/self/mounts") == mounts);
+    let full = String::from_utf8_lossy(&read_all("/proc/self/mountinfo")).into_owned();
+    let line = full.lines().find(|line| line.contains(point));
+    let fields: Vec<_> = line.unwrap_or("").split(' ').collect();
+    checks.that(
+        "/proc/self/mountinfo",
+        fields.get(2) == Some(&&*format!("0:{}", stat(point).device))
+            && fields.get(3..6) == Some(&["/", point, "rw"])
+            && fields.get(6..) == Some(&["-", "tmpfs", "tmpfs", "rw"]),
+    );
     checks.is("unmount", one(sys::umount, point), 0);
     checks.that("it is gone", !has_mount(&read_all("/proc/mounts")));
     checks.that("the old file", stat(&format!("{point}/hidden")).links == 1);
@@ -1000,11 +1012,79 @@ fn system(checks: &mut Checks, disk: &str) {
         try_open("/proc/new", WRONLY | CREATE),
         EROFS,
     );
+    open_files(checks);
     // This once stopped the whole kernel.
     let path = cstr(b"/proc/self/status");
     let none = [ptr::null()];
     let ran = sys::execve(path.as_ptr(), none.as_ptr(), none.as_ptr());
     checks.is("run a file of /proc", ran, EACCES);
+}
+
+/// `/proc/self/fd`, `/dev/stdin`, and the like.
+fn open_files(checks: &mut Checks) {
+    let link = |path: &str| {
+        let mut target = [0; 64];
+        let count = sys::readlink(cstr(path.as_bytes()).as_ptr(), &mut target).max(0);
+        String::from_utf8_lossy(&target[..count as usize]).into_owned()
+    };
+    let file = open("/tmp/fs_check/descriptor", RDWR | CREATE | TRUNCATE);
+    let path = format!("/proc/self/fd/{file}");
+    let _ = sys::write(file, b"0123456789");
+    checks.that("ask for an open file", stat(&path).ino == fstat(file).ino);
+    let is_link = |mode: u32| mode & 0o170000 == 0o120000;
+    checks.that("it is a link", is_link(lstat(&path).mode));
+    let _ = seek(file, 4, SET);
+    checks.that("open it again", read_all(&path) == b"456789");
+    checks.that("listed", {
+        let files = list("/proc/self/fd");
+        files.iter().any(|(name, _)| *name == file.to_string())
+    });
+    checks.is(
+        "not as a new file",
+        try_open(&path, WRONLY | CREATE | EXCLUSIVE),
+        EEXIST,
+    );
+    checks.is(
+        "not as a directory",
+        try_open(&path, RDONLY | DIRECTORY),
+        ENOTDIR,
+    );
+    checks.is(
+        "nothing below it",
+        try_open(&format!("{path}/x"), RDONLY),
+        ENOTDIR,
+    );
+    checks.is("nor behind it", one(sys::chdir, &path), ENOTDIR);
+    let _ = sys::close(file);
+    checks.is("a closed one", try_open(&path, RDONLY), ENOENT);
+    let _ = one(sys::unlink, "/tmp/fs_check/descriptor");
+
+    let mut ends = [0; 2];
+    let _ = sys::pipe(ends.as_mut_ptr());
+    let [output, input] = ends;
+    let path = format!("/dev/fd/{output}");
+    let kind = stat(&path).mode & 0o170000;
+    checks.that(
+        "a pipe",
+        kind == 0o010000 && link(&path).starts_with("pipe:["),
+    );
+    checks.is("only for reading", try_open(&path, WRONLY), EACCES);
+    let _ = sys::write(input, b"through");
+    let _ = sys::close(input);
+    checks.that("read from it", read_all(&path) == b"through");
+    let _ = sys::close(output);
+
+    let directory = open("/tmp/fs_check", RDONLY);
+    let path = format!("/proc/self/fd/{directory}");
+    checks.that("a directory", link(&path) == "/tmp/fs_check");
+    let old = cwd();
+    checks.is("go there", one(sys::chdir, &path), 0);
+    checks.that("we are there", cwd() == "/tmp/fs_check");
+    let _ = one(sys::chdir, &old);
+    let _ = sys::close(directory);
+    checks.is("files of others", try_open("/proc/1/fd/0", RDONLY), EACCES);
+    checks.that("/dev/stdin", stat("/dev/stdin").ino == fstat(0).ino);
+    checks.that("/dev/stdout", link("/dev/stdout") == "/proc/self/fd/1");
 }
 
 fn run_all() -> i32 {

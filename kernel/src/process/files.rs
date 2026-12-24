@@ -5,7 +5,7 @@
 
 use alloc::vec::Vec;
 
-use super::{Process, with_current, with_current_read};
+use super::{Pid, Process, with_current, with_current_read, with_table};
 use crate::{
     fs::{self, File, FsResult, Terminal, VfsError},
     security::Credentials,
@@ -175,6 +175,24 @@ pub fn set_cwd(directory: File) {
 pub fn file(number: usize) -> FsResult<File> {
     with_current_read(|process| Ok(process.files.get(number)?.file.clone()))
         .unwrap_or(Err(VfsError::BadFd))
+}
+
+pub fn has_file(pid: Pid, number: usize) -> bool {
+    with_table(|table| {
+        table
+            .get(pid)
+            .is_some_and(|process| process.files.get(number).is_ok())
+    })
+}
+
+/// The numbers of all open files of a process.
+pub fn file_numbers(pid: Pid) -> Vec<usize> {
+    with_table(|table| {
+        table.get(pid).map_or(Vec::new(), |process| {
+            let descriptors = process.files.descriptors.iter();
+            descriptors.map(|descriptor| descriptor.number).collect()
+        })
+    })
 }
 
 pub fn add_file(file: File, close_on_exec: bool) -> FsResult<usize> {

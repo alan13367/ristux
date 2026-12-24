@@ -75,6 +75,12 @@ pub enum Cause {
         uid: u32,
     },
     Child(ChildChange),
+    /// A timer of the program has run out.
+    Timer {
+        number: usize,
+        overrun: i32,
+        value: u64,
+    },
     /// Something that the program did itself. The code is that of `siginfo_t`.
     Error {
         code: i32,
@@ -102,6 +108,10 @@ impl Pending {
             self.signals |= bit(signal);
             self.causes[signal.number() as usize] = cause;
         }
+    }
+
+    pub(super) fn contains(&self, signal: Signal) -> bool {
+        self.signals & bit(signal) != 0
     }
 
     /// Takes the signal with the lowest number out of some.
@@ -228,7 +238,7 @@ impl ProcessTable {
     }
 
     /// Gives a signal to a process. Returns false if there is no such process.
-    fn post_with(&mut self, pid: Pid, signal: Signal, cause: Cause) -> bool {
+    pub(super) fn post_with(&mut self, pid: Pid, signal: Signal, cause: Cause) -> bool {
         let Some(process) = self.get_mut(pid) else {
             return false;
         };
@@ -548,13 +558,15 @@ pub fn take_old_mask() -> Option<u64> {
 pub fn wait_for_signal(signals: u64, deadline: Option<u64>) -> Result<(Signal, Cause), WaitError> {
     let signals = signals & !UNBLOCKABLE;
     let _ = with_current_thread(|process, index| process.threads[index].awaited = signals);
-    let result = sched::wait_for(&[], deadline, || {
+    let take = || {
         with_current_thread(|process, index| {
             let thread = &mut process.threads[index];
             take_lowest(&mut thread.pending, &mut process.pending, signals)
         })
         .flatten()
-    });
+    };
+    // The signal itself interrupts the wait when it arrives right after `take` looked for it.
+    let result = sched::wait_for(&[], deadline, take).or_else(|err| take().ok_or(err));
     let _ = with_current_thread(|process, index| process.threads[index].awaited = 0);
     result
 }
@@ -565,6 +577,15 @@ pub fn signal_stack() -> Option<SignalStack> {
 
 pub fn set_signal_stack(stack: Option<SignalStack>) {
     let _ = with_current_thread(|process, index| process.threads[index].signal_stack = stack);
+}
+
+/// The signal that the process gets when its parent ends.
+pub fn parent_death_signal() -> Option<Signal> {
+    with_current_thread(|process, _| process.parent_death_signal).flatten()
+}
+
+pub fn set_parent_death_signal(signal: Option<Signal>) {
+    let _ = with_current_thread(|process, _| process.parent_death_signal = signal);
 }
 
 pub fn pending_signals() -> u64 {

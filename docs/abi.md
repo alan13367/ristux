@@ -299,6 +299,7 @@ The current Linux-like syscall surface is:
 | 146 | `sched_get_priority_max` | 99 for the real-time policies, otherwise 0. |
 | 147 | `sched_get_priority_min` | 1 for the real-time policies, otherwise 0. |
 | 148 | `sched_rr_get_interval` | 100 ms for `SCHED_RR`, 3 ms for normal threads. |
+| 157 | `prctl` | Only `PR_SET_PDEATHSIG` and `PR_GET_PDEATHSIG`: a signal for when the parent ends. |
 | 158 | `arch_prctl` | `ARCH_SET_FS`, `ARCH_GET_FS`, `ARCH_SET_GS`, and `ARCH_GET_GS`. |
 | 160 | `setrlimit` | See "Limits". |
 | 161 | `chroot` | Only root. As on Linux, it does not confine root: files that were open before still lead out. |
@@ -308,6 +309,18 @@ The current Linux-like syscall surface is:
 | 169 | `reboot` | Restart, halt, and power off. Power-off uses ACPI and first empties the drive's cache. |
 | 170 | `sethostname` | Root-only host nodename update used by `uname` and `hostname`. |
 | 186 | `gettid` | Current thread id. |
+| 188 | `setxattr` | Files have no extended attributes: `EOPNOTSUPP`. |
+| 189 | `lsetxattr` | Files have no extended attributes: `EOPNOTSUPP`. |
+| 190 | `fsetxattr` | Files have no extended attributes: `EOPNOTSUPP`. |
+| 191 | `getxattr` | Files have no extended attributes: `EOPNOTSUPP`. |
+| 192 | `lgetxattr` | Files have no extended attributes: `EOPNOTSUPP`. |
+| 193 | `fgetxattr` | Files have no extended attributes: `EOPNOTSUPP`. |
+| 194 | `listxattr` | The list of extended attributes, which is empty. |
+| 195 | `llistxattr` | The list of extended attributes, which is empty. |
+| 196 | `flistxattr` | The list of extended attributes, which is empty. |
+| 197 | `removexattr` | Files have no extended attributes: `EOPNOTSUPP`. |
+| 198 | `lremovexattr` | Files have no extended attributes: `EOPNOTSUPP`. |
+| 199 | `fremovexattr` | Files have no extended attributes: `EOPNOTSUPP`. |
 | 200 | `tkill` | Signal for one thread. |
 | 201 | `time` | Seconds since Unix epoch. |
 | 202 | `futex` | `FUTEX_WAIT` with optional timeout, and `FUTEX_WAKE`. Works between processes that share the memory. |
@@ -317,6 +330,11 @@ The current Linux-like syscall surface is:
 | 217 | `getdents64` | Directory iteration. |
 | 218 | `set_tid_address` | Sets the address cleared when the thread exits. |
 | 221 | `fadvise64` | Accepted as a hint without effect. |
+| 222 | `timer_create` | Up to 1024 timers with the realtime or monotonic clock, which send a signal (`SIGEV_SIGNAL`) or nothing (`SIGEV_NONE`). |
+| 223 | `timer_settime` | Relative and absolute times, with an interval. |
+| 224 | `timer_gettime` | Time that is left, and the interval. |
+| 225 | `timer_getoverrun` | How often a timer ran out while its signal was waiting. |
+| 226 | `timer_delete` | Removes a timer. |
 | 228 | `clock_gettime` | Realtime and monotonic clocks, and the time that the process or thread spent on a CPU, to the nanosecond. |
 | 229 | `clock_getres` | Always one nanosecond. Sleeps are timed exactly; on a computer without a usable APIC timer they end on a tick of 10 ms. |
 | 230 | `clock_nanosleep` | Realtime and monotonic clocks, also until an absolute time. |
@@ -343,6 +361,9 @@ The current Linux-like syscall surface is:
 | 271 | `ppoll` | `poll` with nanoseconds and a signal mask. |
 | 273 | `set_robust_list` | Checks its arguments; robust futexes are not implemented. |
 | 274 | `get_robust_list` | Companion of `set_robust_list`. |
+| 275 | `splice` | Always `EINVAL`, as on Linux for files that cannot do it. Programs then use `read` and `write`. |
+| 276 | `tee` | Always `EINVAL`, as on Linux for files that cannot do it. Programs then use `read` and `write`. |
+| 278 | `vmsplice` | Always `EINVAL`, as on Linux for files that cannot do it. Programs then use `read` and `write`. |
 | 280 | `utimensat` | Sets access and modification time from `struct timespec[2]`; supports `UTIME_NOW`, `UTIME_OMIT`, `AT_SYMLINK_NOFOLLOW`, and `AT_EMPTY_PATH`. |
 | 281 | `epoll_pwait` | `epoll_wait` with a signal mask. |
 | 283 | `timerfd_create` | A timer as a descriptor. |
@@ -391,11 +412,16 @@ The rest of the interface that user programs rely on:
   are kept only when a program sets them.
 - Devices currently include `/dev/null`, `/dev/zero`, `/dev/random`,
   `/dev/urandom`, `/dev/tty`, `/dev/console`, `/dev/keyboard`, `/dev/ptmx`,
-  `/dev/pts/N`, `/dev/fb0`, `/dev/serial`, and `/dev/vda`.
+  `/dev/pts/N`, `/dev/fb0`, `/dev/serial`, `/dev/fd`, and `/dev/vda`.
 - Procfs currently exposes `/proc/version`, `/proc/mounts`, `/proc/meminfo`,
   `/proc/uptime`, `/proc/stat`, `/proc/cmdline`, `/proc/netinfo`,
-  `/proc/loadavg`, `/proc/self/status`, and `/proc/<pid>/status`. `/proc/net/pnp` says who looks up names, in the format of
-  `/etc/resolv.conf`, which is a link to it. `/proc/net/sockets` lists all TCP
+  `/proc/loadavg`, `/proc/self/status`, and `/proc/<pid>/status`. `/proc/<pid>/mounts`
+  has the same contents as `/proc/mounts`, and `/proc/<pid>/mountinfo` the longer format.
+  `/proc/<pid>/fd` lists the open files. A program can open and examine only its own
+  there, also as `/dev/fd/N`, `/dev/stdin`, `/dev/stdout`, and `/dev/stderr`. That gives
+  the same open file again, with the same position, as on BSD. The links show the path of
+  a directory or terminal, and only a number for other files. `/proc/net/pnp` says who
+  looks up names, in the format of `/etc/resolv.conf`, which is a link to it. `/proc/net/sockets` lists all TCP
   sockets.
 - Time: `time`, `gettimeofday`, `clock_gettime`, `nanosleep`, `utime`,
   `utimes`, `futimesat`, `utimensat`, and `futimens`.
@@ -437,9 +463,12 @@ The rest of the interface that user programs rely on:
 - Serial console: input on the first serial port goes to the same terminal as the
   keyboard. With the kernel option `log=input`, which only the test ISO uses, the
   lines that are typed are also written to the serial log, except while echo is off.
-- Console ANSI: the VGA text console handles common `ESC [` CSI sequences for
-  cursor movement, line/screen clear, SGR foreground/background colors, saved
-  cursor state, and private alternate-screen toggles such as `?1049h`/`?1049l`.
+- Console sequences: `init` starts the login with `TERM=linux`, and the console follows
+  that of Linux: moving the cursor, erasing, inserting and deleting lines and
+  characters, lines that scroll (`CSI r`), bold, reversed, and colored text, the second
+  screen (`?1049`), and hiding the cursor (`?25`). Colors of the 256 and of RGB become
+  the nearest of 16. Titles and unknown sequences show nothing. Questions to the
+  terminal, such as for the place of the cursor (`CSI 6n`), get no answer yet.
 - PTY helpers: `posix_openpt`, `grantpt`, `unlockpt`, and `ptsname`; PTY master
   and slave descriptors are pollable byte streams with hangup/error readiness
   when their peer closes. Each PTY stores its own `termios`, window size, and
@@ -447,13 +476,8 @@ The rest of the interface that user programs rely on:
   master input honors `ISIG` control characters such as VINTR, VQUIT, and VSUSP
   by signaling the foreground process group instead of delivering them as bytes,
   and canonical `ECHO` input is line-buffered before slave reads.
-- Shell: `/bin/sh` supports pipelines, redirects, background jobs, stopped jobs
-  via Ctrl-Z/`SIGTSTP`, `jobs`, `fg`, `bg`, `SIGCONT` resume, `cd`,
-  quote-aware tokenization, unquoted `*`/`?` globbing, `$name` and `$?`
-  expansion, `~` expansion through `HOME`, login profile sourcing from
-  `/etc/profile` and `$HOME/.profile`, and `export NAME=value` environment
-  propagation. PTY-backed shells are covered for Ctrl-C, Ctrl-Z, `jobs`, and
-  `fg` over `/dev/pts/N`.
+- Shell: `/bin/bash`, also as `/bin/sh`; see [commands.md](commands.md). A login shell
+  reads `/etc/profile` and `$HOME/.profile`.
 - Editor: `/bin/edit` and `/bin/vi` provide a small full-screen vi-style
   editor over the ANSI console. It uses raw termios input, displays the file
   buffer, supports normal/insert/command modes, and accepts commands such as
@@ -464,7 +488,7 @@ The rest of the interface that user programs rely on:
   `SO_ERROR`; after that, sending gives `EPIPE`.
 - Names: the kernel does not look up names. `ristux_userland::net::lookup` does it
   for the tools here, with `/etc/hosts` and the servers in `/etc/resolv.conf`.
-  `getaddrinfo` of the Rust `std` port still finds nothing.
+  `getaddrinfo` in the C library of `std` does the same.
 - TCP: up to 256 KiB wait on each side. A closed connection finishes in the
   background, and is remembered for a minute. As on Linux, `bind` gives
   `EADDRINUSE` during that time, unless the program sets `SO_REUSEADDR`. When the
@@ -494,7 +518,7 @@ The rest of the interface that user programs rely on:
 
 ### `struct stat`
 
-The kernel writes a compact Linux-compatible subset:
+The kernel writes the 144 bytes of Linux:
 
 | Offset | Size | Field |
 | --- | --- | --- |
@@ -507,6 +531,12 @@ The kernel writes a compact Linux-compatible subset:
 | 36 | 4 | padding |
 | 40 | 8 | `st_rdev` |
 | 48 | 8 | `st_size` |
+| 56 | 8 | `st_blksize` |
+| 64 | 8 | `st_blocks` |
+| 72 | 16 | `st_atim` |
+| 88 | 16 | `st_mtim` |
+| 104 | 16 | `st_ctim` |
+| 120 | 24 | unused |
 
 The Rust userland mirrors this layout in small command-local structs and raw
 byte parsers where needed.
@@ -543,6 +573,10 @@ limit. A signal without a handler, such as a stop and a later `SIGCONT`, is not
 noticed by the program; a call with a time limit keeps the limit.
 
 In a set of signals, signal 1 has the lowest bit. Real-time signals do not exist.
+
+The registers of SSE and AVX are saved for each thread, and around a handler, with
+`xsave`. The `ucontext_t` points to them, as on Linux. A processor without `xsave` uses
+`fxsave`, and programs then see that AVX does not exist. AVX-512 is off.
 
 Errors in a program, such as a bad address, always give a signal to the thread that
 caused them, even if it blocks or ignores that signal.

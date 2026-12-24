@@ -120,13 +120,23 @@ fn restore_registers(words: &[u64; FRAME_WORDS], frame: &mut TrapFrame) -> Resul
 pub(super) fn siginfo(signal: Signal, cause: Cause) -> [u8; SIGINFO_SIZE] {
     const SI_USER: i32 = 0;
     const SI_KERNEL: i32 = 0x80;
+    const SI_TIMER: i32 = -2;
     const SI_TKILL: i32 = -6;
     const CLD_EXITED: i32 = 1;
     const CLD_KILLED: i32 = 2;
     const CLD_STOPPED: i32 = 5;
     const CLD_CONTINUED: i32 = 6;
 
+    let mut fourth = 0;
     let (code, first, second, third) = match cause {
+        Cause::Timer {
+            number,
+            overrun,
+            value,
+        } => {
+            fourth = (value >> 32) as u32;
+            (SI_TIMER, number as u32, overrun as u32, value as u32)
+        }
         Cause::Kernel => (SI_KERNEL, 0, 0, 0),
         Cause::Process { pid, uid } => (SI_USER, pid as u32, uid, 0),
         Cause::Thread { pid, uid } => (SI_TKILL, pid as u32, uid, 0),
@@ -150,6 +160,7 @@ pub(super) fn siginfo(signal: Signal, cause: Cause) -> [u8; SIGINFO_SIZE] {
         (16, first),
         (20, second),
         (24, third),
+        (28, fourth),
     ];
     for (offset, value) in fields {
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -217,7 +228,7 @@ fn call_handler(
     let top = other_stack
         .filter(|_| wants_it && !is_on_it)
         .map_or(stack.saturating_sub(RED_ZONE), |other| other.top());
-    let fpu = top.checked_sub(FpuState::SIZE).ok_or(EFAULT)? & !0xf;
+    let fpu = top.checked_sub(FpuState::SIZE).ok_or(EFAULT)? & !0x3f;
     // As after a call: a multiple of 16 was there before the return address.
     let start = (fpu.checked_sub(FRAME_SIZE + 8).ok_or(EFAULT)? & !0xf) + 8;
 

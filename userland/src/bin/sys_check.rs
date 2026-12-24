@@ -651,6 +651,7 @@ fn older_calls(checks: &mut Checks) {
         call_with(88, &[address(b"two\0"), address(&three)]),
         0,
     );
+    no_attributes(checks, &one, &three);
     let mut text = [0; 10];
     checks.is("readlink", sys::readlink(three.as_ptr(), &mut text), 3);
     checks.that("where it leads", text.starts_with(b"two\0"));
@@ -989,7 +990,8 @@ fn arguments(checks: &mut Checks) {
     };
     let long = "x".repeat(100_000);
     checks.is("long arguments", run_quietly(&["echo", &long], &[&long]), 0);
-    let many = vec!["y"; 5000];
+    let mut many = vec!["y"; 5000];
+    many[0] = "echo";
     checks.is("many arguments", run_quietly(&many, &many), 0);
     let too_long = "x".repeat(16 << 20);
     checks.is(
@@ -1193,6 +1195,81 @@ fn limit(what: usize) -> [u64; 2] {
     limit
 }
 
+/// Files have no extended attributes, and data moves only through programs.
+fn no_attributes(checks: &mut Checks, file: &[u8], link: &[u8]) {
+    const EOPNOTSUPP: isize = -95;
+    let address = |text: &[u8]| text.as_ptr() as usize;
+    let name = address(b"user.name\0");
+    let nothing = address(b"/tmp/sys_check/nothing\0");
+    let descriptor = sys::open(file.as_ptr(), READ_WRITE, 0) as usize;
+    // To set, get, and remove one: of a file, of a link itself, and of an open file.
+    for number in [188, 191, 197] {
+        for (number, target) in [(number, address(file)), (number + 1, address(link))] {
+            let what = format!("attribute call {number}");
+            checks.is(&what, call_with(number, &[target, name]), EOPNOTSUPP);
+            checks.is(&what, call_with(number, &[nothing, name]), ENOENT);
+        }
+        let what = format!("attribute call {}", number + 2);
+        checks.is(
+            &what,
+            call_with(number + 2, &[descriptor, name]),
+            EOPNOTSUPP,
+        );
+        checks.is(&what, call_with(number + 2, &[9999, name]), EBADF);
+    }
+    checks.is("listxattr", call_with(194, &[address(file)]), 0);
+    checks.is("listxattr of nothing", call_with(194, &[nothing]), ENOENT);
+    checks.is("llistxattr", call_with(195, &[address(link)]), 0);
+    checks.is("llistxattr of nothing", call_with(195, &[nothing]), ENOENT);
+    checks.is("flistxattr", call_with(196, &[descriptor]), 0);
+    checks.is("flistxattr of nothing", call_with(196, &[9999]), EBADF);
+    for number in [275, 276, 278] {
+        let what = format!("call {number} for data without programs");
+        checks.is(
+            &what,
+            call_with(number, &[descriptor, 0, descriptor, 0, 1]),
+            EINVAL,
+        );
+    }
+    let _ = sys::close(descriptor as i32);
+}
+
+/// A signal for when the parent ends.
+fn parent_death(checks: &mut Checks) {
+    const TERM: usize = 15;
+    let asked = || {
+        let mut signal = -1i32;
+        let result = call_with(157, &[2, &raw mut signal as usize]);
+        // SAFETY: the kernel has written to it.
+        (result, unsafe { (&raw const signal).read_volatile() })
+    };
+    checks.that("none at first", asked() == (0, 0));
+    checks.is("no such signal", call_with(157, &[1, 200]), EINVAL);
+    checks.is("something else", call_with(157, &[9999, 0]), EINVAL);
+    checks.is("a bad place", call_with(157, &[2, 1]), EFAULT);
+    let ends = checks::pipe();
+    let parent = spawn(|| {
+        let _ = spawn(|| {
+            let is_set = call_with(157, &[1, TERM]) == 0 && asked() == (0, TERM as i32);
+            // A child does not have it.
+            let is_new = status_of(|| i32::from(asked() != (0, 0))) == 0;
+            let _ = sys::write(ends[1], if is_set && is_new { b"y" } else { b"n" });
+            sleep(20_000);
+            let _ = sys::write(ends[1], b"alive");
+            0
+        });
+        let mut answer = [0];
+        let _ = sys::read(ends[0], &mut answer);
+        i32::from(answer != *b"y")
+    });
+    let _ = sys::close(ends[1]);
+    checks.is("set, and not inherited", wait(parent, 0).1 as isize, 0);
+    let start = millis();
+    checks.is("the child ends too", sys::read(ends[0], &mut [0; 9]), 0);
+    checks.that("at once", millis() - start < 5000);
+    let _ = sys::close(ends[0]);
+}
+
 fn set_limit(what: usize, now: u64, highest: u64) -> isize {
     let limit = [now, highest];
     call_with(160, &[what, limit.as_ptr() as usize])
@@ -1212,6 +1289,7 @@ fn limits(checks: &mut Checks) {
     for (name, part) in parts {
         in_child(checks, name, part);
     }
+    in_child(checks, "a signal when the parent ends", parent_death);
     limit_for_cpu_time(checks);
     huge_times(checks);
 }

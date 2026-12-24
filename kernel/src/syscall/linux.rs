@@ -16,6 +16,7 @@ mod waiting;
 pub use signals::handle_signals;
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
     arch::x86_64::idt::TrapFrame,
@@ -26,6 +27,7 @@ use crate::{
         uaccess,
     },
     process::{self, Place},
+    signal::Signal,
     sync::spinlock::SpinLock,
 };
 
@@ -82,6 +84,11 @@ pub const NR_recvmsg: u64 = 47;
 pub const NR_socketpair: u64 = 53;
 pub const NR_epoll_create: u64 = 213;
 pub const NR_epoll_wait: u64 = 232;
+pub const NR_timer_create: u64 = 222;
+pub const NR_timer_settime: u64 = 223;
+pub const NR_timer_gettime: u64 = 224;
+pub const NR_timer_getoverrun: u64 = 225;
+pub const NR_timer_delete: u64 = 226;
 pub const NR_epoll_ctl: u64 = 233;
 pub const NR_epoll_pwait: u64 = 281;
 pub const NR_timerfd_create: u64 = 283;
@@ -160,6 +167,22 @@ pub const NR_utime: u64 = 132;
 pub const NR_statfs: u64 = 137;
 pub const NR_fstatfs: u64 = 138;
 pub const NR_arch_prctl: u64 = 158;
+pub const NR_prctl: u64 = 157;
+pub const NR_setxattr: u64 = 188;
+pub const NR_lsetxattr: u64 = 189;
+pub const NR_fsetxattr: u64 = 190;
+pub const NR_getxattr: u64 = 191;
+pub const NR_lgetxattr: u64 = 192;
+pub const NR_fgetxattr: u64 = 193;
+pub const NR_listxattr: u64 = 194;
+pub const NR_llistxattr: u64 = 195;
+pub const NR_flistxattr: u64 = 196;
+pub const NR_removexattr: u64 = 197;
+pub const NR_lremovexattr: u64 = 198;
+pub const NR_fremovexattr: u64 = 199;
+pub const NR_splice: u64 = 275;
+pub const NR_tee: u64 = 276;
+pub const NR_vmsplice: u64 = 278;
 pub const NR_setrlimit: u64 = 160;
 pub const NR_mount: u64 = 165;
 pub const NR_umount2: u64 = 166;
@@ -541,6 +564,15 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_statfs => files::statfs(a0 as usize, a1 as usize),
         NR_fstatfs => files::fstatfs(a0 as usize, a1 as usize),
         NR_arch_prctl => linux_arch_prctl(a0 as i32, a1 as usize),
+        NR_prctl => linux_prctl(a0 as i32, a1),
+        NR_setxattr | NR_getxattr | NR_removexattr => files::no_attribute(a0 as usize, true),
+        NR_lsetxattr | NR_lgetxattr | NR_lremovexattr => files::no_attribute(a0 as usize, false),
+        NR_fsetxattr | NR_fgetxattr | NR_fremovexattr => files::no_open_attribute(a0 as usize),
+        NR_listxattr => files::list_attributes(a0 as usize, true),
+        NR_llistxattr => files::list_attributes(a0 as usize, false),
+        NR_flistxattr => files::list_open_attributes(a0 as usize),
+        // Linux says so for files that cannot do it. Programs then read and write.
+        NR_splice | NR_tee | NR_vmsplice => Err(EINVAL),
         NR_mount => files::mount(a0 as usize, a1 as usize, a2 as usize),
         NR_kill => signals::kill(a0 as i64, a1),
         NR_tkill => signals::tgkill(None, a0 as i32, a1),
@@ -553,6 +585,11 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_sigaltstack => signals::sigaltstack(frame, a0 as usize, a1 as usize),
         NR_alarm => waiting::alarm(a0 as u32),
         NR_getitimer => waiting::getitimer(a0 as i32, a1 as usize),
+        NR_timer_create => waiting::timer_create(a0 as i32, a1 as usize, a2 as usize),
+        NR_timer_settime => waiting::timer_settime(a0 as i32, a1 as i32, a2 as usize, a3 as usize),
+        NR_timer_gettime => waiting::timer_gettime(a0 as i32, a1 as usize),
+        NR_timer_getoverrun => waiting::timer_getoverrun(a0 as i32),
+        NR_timer_delete => waiting::timer_delete(a0 as i32),
         NR_setitimer => waiting::setitimer(a0 as i32, a1 as usize, a2 as usize),
         NR_ppoll => waiting::ppoll(
             a0 as usize,
@@ -653,7 +690,7 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_fchdir => files::fchdir(a0 as usize),
         NR_umount2 => files::umount(a0 as usize, a1 as i32),
         _ => {
-            crate::println!("Unhandled Linux syscall {} (rip {:#x})", nr, frame.rip);
+            report_unknown_call(nr, frame.rip);
             Err(ENOSYS)
         }
     };
@@ -772,6 +809,42 @@ fn validate_fs_base(base: usize) -> Result<(), i64> {
     Ok(())
 }
 
+/// Tells once about each call that is missing. Programs know what to do without it, and often
+/// ask again.
+fn report_unknown_call(number: u64, rip: u64) {
+    static KNOWN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    let Some(word) = KNOWN.get((number / 64) as usize) else {
+        return;
+    };
+    let bit = 1 << (number % 64);
+    if word.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        crate::println!("Unhandled Linux syscall {} (rip {:#x})", number, rip);
+    }
+}
+
+fn linux_prctl(what: i32, value: u64) -> Result<u64, i64> {
+    const PR_SET_PDEATHSIG: i32 = 1;
+    const PR_GET_PDEATHSIG: i32 = 2;
+    match what {
+        PR_SET_PDEATHSIG => {
+            let signal = u8::try_from(value).map_err(|_| EINVAL)?;
+            let signal = match signal {
+                0 => None,
+                number => Some(Signal::from_number(number).ok_or(EINVAL)?),
+            };
+            process::set_parent_death_signal(signal);
+            Ok(0)
+        }
+        PR_GET_PDEATHSIG => {
+            let signal = process::parent_death_signal().map_or(0, |signal| signal.number().into());
+            let signal: i32 = signal;
+            uaccess::write_bytes(value as usize, &signal.to_le_bytes())?;
+            Ok(0)
+        }
+        _ => Err(EINVAL),
+    }
+}
+
 fn linux_set_tid_address(tidptr: usize) -> Result<u64, i64> {
     if tidptr != 0 {
         uaccess::check_write(tidptr, 4)?;
@@ -810,7 +883,7 @@ fn linux_clone(
     child_tid: usize,
     tls: usize,
 ) -> Result<u64, i64> {
-    let sigchld = crate::signal::Signal::Child.number() as u64;
+    let sigchld = Signal::Child.number() as u64;
     let exit_signal = flags & CLONE_SIGNAL_MASK;
     let option_flags = flags & !CLONE_SIGNAL_MASK;
     // Only a parent that waits can lend its memory.

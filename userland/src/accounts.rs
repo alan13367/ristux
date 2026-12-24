@@ -113,8 +113,8 @@ fn become_user(account: &Account) -> bool {
         && sys::setuid(account.uid) >= 0
 }
 
-/// Runs a program as a user, with a clean environment. Returns only if that
-/// fails.
+/// Runs a program as a user, with a clean environment, which only keeps the kind of the
+/// terminal. Returns only if that fails.
 pub fn run_as(account: &Account, program: &[u8], args: &[&[u8]], extra: &[(&[u8], &[u8])]) {
     if !become_user(account) {
         eprint(b"cannot change to the user\n");
@@ -134,6 +134,12 @@ pub fn run_as(account: &Account, program: &[u8], args: &[&[u8]], extra: &[(&[u8]
         .iter()
         .chain(extra)
         .map(|(name, value)| [*name, b"=", *value, b"\0"].concat())
+        .chain(
+            crate::environment()
+                .into_iter()
+                .filter(|entry| entry.starts_with(b"TERM=") && entry.len() < 64)
+                .map(cstr),
+        )
         .collect();
     let mut envp: Vec<*const u8> = env.iter().map(|entry| entry.as_ptr()).collect();
     envp.push(ptr::null());
@@ -142,7 +148,8 @@ pub fn run_as(account: &Account, program: &[u8], args: &[&[u8]], extra: &[(&[u8]
 
 /// Starts the shell of a user in their home directory.
 pub fn run_shell(account: &Account, login: bool) {
-    let name: &[u8] = if login { b"-sh" } else { b"sh" };
+    let name = account.shell.rsplit(|byte| *byte == b'/').next();
+    let name = [if login { &b"-"[..] } else { b"" }, name.unwrap_or(b"sh")].concat();
     // Only the user may be allowed to enter the directory.
     let groups = groups_of(account);
     if sys::setgroups(&groups) >= 0 && sys::setresuid(u32::MAX, account.uid, u32::MAX) >= 0 {
@@ -151,7 +158,7 @@ pub fn run_shell(account: &Account, login: bool) {
         }
         let _ = sys::setresuid(u32::MAX, 0, u32::MAX);
     }
-    run_as(account, &account.shell, &[name], &[]);
+    run_as(account, &account.shell, &[&name], &[]);
 }
 
 /// A setuid program must not write to a file that took the number of a closed

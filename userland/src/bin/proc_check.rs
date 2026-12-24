@@ -105,9 +105,17 @@ fn handler(f: extern "C" fn(i32)) -> usize {
     f as *const () as usize
 }
 
-/// Puts a value into all SSE registers. The compiler uses none of them.
+/// Whether the processor and the kernel let programs use the wide registers of AVX.
+fn has_avx() -> bool {
+    const XSAVE_IS_ON: u32 = 1 << 27;
+    const AVX: u32 = 1 << 28;
+    let features = core::arch::x86_64::__cpuid(1).ecx;
+    features & XSAVE_IS_ON != 0 && features & AVX != 0
+}
+
+/// Puts a value into all vector registers. The compiler uses none of them.
 fn fill_fpu(value: u64) {
-    let pair = [value, !value];
+    let words = [value, !value, value.rotate_left(7), value ^ 0x5555];
     // SAFETY: the pointer is valid, and nothing else uses the registers.
     unsafe {
         asm!(
@@ -117,23 +125,58 @@ fn fill_fpu(value: u64) {
             "movups xmm9, [{0}]", "movups xmm10, [{0}]", "movups xmm11, [{0}]",
             "movups xmm12, [{0}]", "movups xmm13, [{0}]", "movups xmm14, [{0}]",
             "movups xmm15, [{0}]",
-            in(reg) pair.as_ptr(),
+            in(reg) words.as_ptr(),
             options(nostack)
         );
+        if has_avx() {
+            asm!(
+                "vmovups ymm0, [{0}]", "vmovups ymm1, [{0}]", "vmovups ymm2, [{0}]",
+                "vmovups ymm3, [{0}]", "vmovups ymm4, [{0}]", "vmovups ymm5, [{0}]",
+                "vmovups ymm6, [{0}]", "vmovups ymm7, [{0}]", "vmovups ymm8, [{0}]",
+                "vmovups ymm9, [{0}]", "vmovups ymm10, [{0}]", "vmovups ymm11, [{0}]",
+                "vmovups ymm12, [{0}]", "vmovups ymm13, [{0}]", "vmovups ymm14, [{0}]",
+                "vmovups ymm15, [{0}]",
+                in(reg) words.as_ptr(),
+                options(nostack)
+            );
+        }
     }
 }
 
 fn has_fpu(value: u64) -> bool {
-    let mut found = [[0u64; 2]; 3];
+    let words = [value, !value, value.rotate_left(7), value ^ 0x5555];
+    let mut found = [words; 3];
     // SAFETY: the pointer is valid for three registers.
     unsafe {
-        asm!(
-            "movups [{0}], xmm0", "movups [{0} + 16], xmm7", "movups [{0} + 32], xmm15",
-            in(reg) found.as_mut_ptr(),
-            options(nostack)
-        );
+        if has_avx() {
+            asm!(
+                "vmovups [{0}], ymm0", "vmovups [{0} + 32], ymm7", "vmovups [{0} + 64], ymm15",
+                in(reg) found.as_mut_ptr(),
+                options(nostack)
+            );
+        } else {
+            asm!(
+                "movups [{0}], xmm0", "movups [{0} + 32], xmm7", "movups [{0} + 64], xmm15",
+                in(reg) found.as_mut_ptr(),
+                options(nostack)
+            );
+        }
     }
-    found.iter().all(|pair| *pair == [value, !value])
+    found.iter().all(|found| *found == words)
+}
+
+/// Writes nonsense where the FPU registers of the interrupted program are described.
+extern "C" fn spoil_fpu_state(_signal: i32, _info: usize, context: usize) {
+    const FPU_STATE: usize = 224;
+    const MXCSR: usize = 24;
+    const HEADER: usize = 512;
+    HANDLED.fetch_add(1, Ordering::SeqCst);
+    // SAFETY: the kernel has put both there, and only this handler uses them.
+    unsafe {
+        let state = ((context + FPU_STATE) as *const *mut u8).read();
+        state.add(MXCSR).write_bytes(0xff, 4);
+        state.add(HEADER).write_bytes(0xff, 64);
+    }
 }
 
 fn check_processes(checks: &mut Checks) {
@@ -257,6 +300,16 @@ fn check_signals(checks: &mut Checks) {
     checks.that("the handler runs before kill returns", handled() == 1);
     checks.is("the result of kill survives the handler", sent, 0);
     checks.that("a handler does not change FPU registers", kept);
+    let spoil = spoil_fpu_state as *const () as usize;
+    let _ = set_action(SIGUSR1, spoil, 4, false);
+    fill_fpu(0x1234_5678_9abc);
+    let _ = sys::kill(pid, SIGUSR1);
+    let kept = has_fpu(0x1234_5678_9abc);
+    checks.that(
+        "nonsense in the FPU state of a handler",
+        handled() == 1 && kept,
+    );
+    let _ = set_action(SIGUSR1, handler(count_signal), 0, false);
     checks.that(
         "a handler does not change the red zone",
         red_zone_survives(),
@@ -618,6 +671,31 @@ fn check_signal_waiting(checks: &mut Checks) {
     );
     checks.is("no handler ran", handled() as isize, 0);
     let _ = wait(child, 0);
+
+    // Two processes wake each other, so that a signal can arrive at any point of the wait.
+    let second = duration(1000);
+    let answer = move |other: isize, end: u64| {
+        let mut count = 0;
+        while millis() < end {
+            let result = sys::rt_sigtimedwait(&set, Some(&second));
+            if result != SIGUSR1.into() {
+                return result;
+            }
+            let _ = sys::kill(other, SIGUSR1);
+            count += 1;
+        }
+        count
+    };
+    let child = spawn(|| answer(pid, u64::MAX) as i32);
+    let _ = sys::kill(child, SIGUSR1);
+    let count = answer(child, millis() + 1500);
+    checks.that("signals back and forth", count > 100);
+    if count < 0 {
+        checks.is("the reason", count, SIGUSR1.into());
+    }
+    let _ = sys::kill(child, SIGKILL);
+    let _ = wait(child, 0);
+    let _ = sys::rt_sigtimedwait(&set, Some(&duration(0)));
     let _ = change_mask(UNBLOCK, SIGUSR1);
 
     let child = spawn(|| {
@@ -717,6 +795,120 @@ fn check_signal_waiting(checks: &mut Checks) {
     let _ = act(SIGUSR1, DEFAULT, 0);
 }
 
+/// Timers that `timer_create` makes.
+fn check_program_timers(checks: &mut Checks) {
+    const SIGINFO: usize = 4;
+    const SI_TIMER: isize = -2;
+    let off = duration(0);
+    let handled = || HANDLED.swap(0, Ordering::SeqCst);
+    let event = |signal: u8, kind| sys::SignalEvent {
+        value: 0x1234_5678_9abc,
+        signal: signal.into(),
+        kind,
+        rest: [0; 6],
+    };
+    let alarm = sys::timer_create(1, None) as i32;
+    checks.is("the first timer", alarm as isize, 0);
+    let _ = handled();
+    let start = millis();
+    checks.is(
+        "start it",
+        sys::timer_settime(alarm, 0, &[off, duration(30)], None),
+        0,
+    );
+    checks.is("pause until it is over", sys::pause(), EINTR);
+    checks.takes("the timer", millis() - start, 30);
+    checks.is("sends SIGALRM", handled() as isize, 1);
+    let mut left = [duration(1); 2];
+    checks.is("ask it", sys::timer_gettime(alarm, &mut left), 0);
+    checks.that(
+        "it is off",
+        left.iter()
+            .all(|time| time.tv_sec == 0 && time.tv_nsec == 0),
+    );
+
+    let user = sys::timer_create(0, Some(&event(SIGUSR1, 0))) as i32;
+    checks.is("a second one", user as isize, 1);
+    CAUSE
+        .iter()
+        .for_each(|value| value.store(0, Ordering::SeqCst));
+    let note = note_cause as *const () as usize;
+    let _ = sys::rt_sigaction_with(SIGUSR1.into(), note, 0, SIGINFO);
+    let mut now = duration(0);
+    let _ = sys::clock_gettime(0, &mut now);
+    let soon = now.tv_nsec + 30_000_000;
+    now.tv_sec += soon / 1_000_000_000;
+    now.tv_nsec = soon % 1_000_000_000;
+    let start = millis();
+    checks.is(
+        "until a time",
+        sys::timer_settime(user, 1, &[off, now], None),
+        0,
+    );
+    let _ = sys::pause();
+    checks.takes("until then", millis() - start, 30);
+    let [signal, code, number, value, _] =
+        CAUSE.each_ref().map(|value| value.load(Ordering::SeqCst));
+    checks.that(
+        "the cause",
+        (signal, code as isize, number, value) == (SIGUSR1.into(), SI_TIMER, 1, 0x5678_9abc),
+    );
+
+    let mut old = [off; 2];
+    let _ = change_mask(BLOCK, SIGUSR1);
+    let _ = sys::timer_settime(user, 0, &[duration(10), duration(10)], None);
+    let _ = sleep(65);
+    let _ = sys::timer_settime(alarm, 0, &[off, off], Some(&mut old));
+    let missed = sys::timer_getoverrun(user);
+    checks.that(&format!("{missed} missed"), (4..30).contains(&missed));
+    let _ = sys::timer_settime(user, 0, &[off, off], Some(&mut old));
+    checks.that(
+        "the old times",
+        old[0].tv_nsec == 10_000_000 && (1..=10_000_000).contains(&old[1].tv_nsec),
+    );
+    let _ = sys::rt_sigtimedwait(&bit(SIGUSR1), Some(&duration(0)));
+    let _ = change_mask(UNBLOCK, SIGUSR1);
+    let quiet = sys::timer_create(1, Some(&event(0, 1))) as i32;
+    let _ = sys::timer_settime(quiet, 0, &[off, duration(5000)], None);
+    let _ = sys::timer_gettime(quiet, &mut left);
+    checks.that("one without a signal", (1..=5).contains(&left[1].tv_sec));
+    let status = status_of(|| (sys::timer_gettime(quiet, &mut [off; 2]) != EINVAL).into());
+    checks.is("a child has none", status as isize, 0);
+
+    let _ = handled();
+    let _ = sys::timer_settime(alarm, 0, &[off, duration(20)], None);
+    checks.is("delete", sys::timer_delete(alarm), 0);
+    let _ = sleep(50);
+    checks.is("it is gone", handled() as isize, 0);
+    checks.is("delete again", sys::timer_delete(alarm), EINVAL);
+    checks.is(
+        "start it then",
+        sys::timer_settime(alarm, 0, &[off, off], None),
+        EINVAL,
+    );
+    checks.is("overrun then", sys::timer_getoverrun(alarm), EINVAL);
+    checks.is(
+        "its number is free",
+        sys::timer_create(1, None),
+        alarm as isize,
+    );
+    checks.is("another clock", sys::timer_create(77, None), EINVAL);
+    checks.is(
+        "another way",
+        sys::timer_create(1, Some(&event(SIGUSR1, 2))),
+        EINVAL,
+    );
+    checks.is(
+        "no such signal",
+        sys::timer_create(1, Some(&event(99, 0))),
+        EINVAL,
+    );
+    for timer in [alarm, user, quiet] {
+        let _ = sys::timer_delete(timer);
+    }
+    let _ = set_action(SIGUSR1, DEFAULT, 0, false);
+}
+
 fn check_timers(checks: &mut Checks) {
     let handled = || HANDLED.swap(0, Ordering::SeqCst);
     let _ = handled();
@@ -755,6 +947,7 @@ fn check_timers(checks: &mut Checks) {
         }
     });
     checks.is("an alarm ends a program", status as isize, SIGALRM.into());
+    check_program_timers(checks);
     let _ = set_action(SIGALRM, DEFAULT, 0, false);
 
     let start = millis();

@@ -660,6 +660,98 @@ fn write_alarm(addr: usize, times: AlarmTimes) -> Result<(), i64> {
     write_duration(addr + ITIMER_SIZE / 2, times.left, MICROS)
 }
 
+// Timers of a program
+
+/// What a timer tells the program when it runs out, from a `sigevent`: a value of 8 bytes,
+/// the number of a signal, and what to do.
+fn timer_event(addr: usize) -> Result<(Option<Signal>, Option<u64>), i64> {
+    const SIGEV_SIGNAL: i32 = 0;
+    const SIGEV_NONE: i32 = 1;
+    if addr == 0 {
+        return Ok((Some(Signal::Alarm), None));
+    }
+    let bytes = uaccess::read_array::<16>(addr)?;
+    let (value, rest) = bytes.split_at(8);
+    let value = u64::from_le_bytes(value.try_into().map_err(|_| EFAULT)?);
+    let (number, kind) = rest.split_at(4);
+    let number = i32::from_le_bytes(number.try_into().map_err(|_| EFAULT)?);
+    match i32::from_le_bytes(kind.try_into().map_err(|_| EFAULT)?) {
+        SIGEV_NONE => Ok((None, None)),
+        SIGEV_SIGNAL => {
+            let signal = u8::try_from(number).ok().and_then(Signal::from_number);
+            Ok((Some(signal.ok_or(EINVAL)?), Some(value)))
+        }
+        _ => Err(EINVAL),
+    }
+}
+
+pub(super) fn timer_create(clock: i32, event: usize, result: usize) -> Result<u64, i64> {
+    if !matches!(
+        linux_clock_kind(clock),
+        Some(LinuxClockKind::Realtime | LinuxClockKind::Monotonic)
+    ) {
+        return Err(EINVAL);
+    }
+    let (signal, value) = timer_event(event)?;
+    uaccess::check_write(result, 4)?;
+    let is_realtime = matches!(linux_clock_kind(clock), Some(LinuxClockKind::Realtime));
+    let number = process::create_timer(signal, value, is_realtime).ok_or(EAGAIN)?;
+    uaccess::write_bytes(result, &(number as i32).to_le_bytes())?;
+    Ok(0)
+}
+
+/// The nanoseconds from now to a time in seconds and nanoseconds, or 0 for none.
+fn timer_delay(time: u64, is_absolute: bool, is_realtime: bool) -> u64 {
+    let now = match is_realtime {
+        true => crate::time::now_nanos(),
+        false => uptime_nanos(),
+    };
+    match time {
+        0 => 0,
+        _ if is_absolute => time.saturating_sub(now).max(1),
+        _ => time,
+    }
+}
+
+pub(super) fn timer_settime(number: i32, flags: i32, new: usize, old: usize) -> Result<u64, i64> {
+    const TIMER_ABSTIME: i32 = 1;
+    if old != 0 {
+        uaccess::check_write(old, ITIMER_SIZE)?;
+    }
+    let interval = read_duration(new, NANOS)?;
+    let first = read_duration(new + ITIMER_SIZE / 2, NANOS)?;
+    let number = number as usize;
+    let is_realtime = process::is_timer_realtime(number).ok_or(EINVAL)?;
+    let times = AlarmTimes {
+        left: timer_delay(first, flags & TIMER_ABSTIME != 0, is_realtime),
+        interval,
+    };
+    let previous = process::set_timer(number, times).ok_or(EINVAL)?;
+    if old != 0 {
+        write_timer(old, (previous.left, previous.interval))?;
+    }
+    Ok(0)
+}
+
+pub(super) fn timer_gettime(number: i32, value: usize) -> Result<u64, i64> {
+    let times = process::timer(number as usize).ok_or(EINVAL)?;
+    write_timer(value, (times.left, times.interval))?;
+    Ok(0)
+}
+
+pub(super) fn timer_getoverrun(number: i32) -> Result<u64, i64> {
+    process::timer_overrun(number as usize)
+        .map(|count| count as u64)
+        .ok_or(EINVAL)
+}
+
+pub(super) fn timer_delete(number: i32) -> Result<u64, i64> {
+    match process::delete_timer(number as usize) {
+        true => Ok(0),
+        false => Err(EINVAL),
+    }
+}
+
 // Files that report events
 
 fn epoll(fd: usize) -> Result<Arc<Watch>, i64> {

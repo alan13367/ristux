@@ -31,7 +31,10 @@ use crate::{
     sync::spinlock::SpinLock,
 };
 
-pub use alarms::{AlarmTimes, alarm, set_alarm, start_alarms};
+pub use alarms::{
+    AlarmTimes, alarm, create_timer, delete_timer, is_timer_realtime, set_alarm, set_timer,
+    start_alarms, timer, timer_overrun,
+};
 #[cfg(feature = "broken-calls")]
 pub use broken::{BREAK_CALL, break_call, is_broken};
 pub use files::*;
@@ -126,6 +129,9 @@ pub struct Process {
     /// Signals that any thread can take.
     pending: Pending,
     alarm: Option<alarms::Alarm>,
+    timers: Vec<alarms::ProgramTimer>,
+    /// What it gets when its parent ends.
+    parent_death_signal: Option<Signal>,
     /// Nanoseconds on a CPU of the threads that have ended.
     ended_runtime: u64,
     /// The same for children that were waited for.
@@ -284,6 +290,14 @@ impl ProcessTable {
 
     /// Gives the children of a process that ends to init.
     fn give_children_away(&mut self, pid: Pid) {
+        for index in 0..self.processes.len() {
+            let process = &self.processes[index];
+            if process.parent == Some(pid)
+                && let Some(signal) = process.parent_death_signal
+            {
+                self.post(process.pid, signal);
+            }
+        }
         let mut groups = Vec::new();
         let mut has_ended_child = false;
         for process in &mut self.processes {
@@ -484,6 +498,8 @@ pub fn start_init(path: &str) -> Result<(), ExecError> {
         actions: Actions::new(),
         pending: Pending::new(),
         alarm: None,
+        timers: Vec::new(),
+        parent_death_signal: None,
         ended_runtime: 0,
         children_runtime: 0,
         threads: Vec::from([ThreadEntry::new(Arc::clone(&handle), 0, 0)]),
@@ -587,6 +603,8 @@ pub fn fork(frame: &TrapFrame, fs_base: Option<u64>, lends_memory: bool) -> Resu
             actions: process.actions.clone(),
             pending: Pending::new(),
             alarm: None,
+            timers: Vec::new(),
+            parent_death_signal: None,
             ended_runtime: 0,
             children_runtime: 0,
             threads,
@@ -705,8 +723,12 @@ pub fn exec(
     sched::reset_registers();
     // What is removed is dropped after the table is free again.
     let removed = with_current(|process| {
+        if process.credentials != image.credentials {
+            process.parent_death_signal = None;
+        }
         process.credentials = image.credentials;
         process.actions.reset_for_new_program();
+        alarms::forget_timers(process);
         process.sole_thread = None;
         #[cfg(feature = "broken-calls")]
         process.broken.start_program();
