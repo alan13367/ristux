@@ -12,7 +12,9 @@ mod files;
 mod graph;
 mod index;
 mod init;
+mod keep;
 mod lines;
+mod listing;
 mod log;
 mod merge;
 mod meter;
@@ -21,9 +23,11 @@ mod names;
 mod options;
 mod pack;
 mod patch;
+mod plumbing;
 mod pretty;
 mod pull;
 mod push;
+mod raw;
 mod rebase;
 mod references;
 mod remotes;
@@ -53,8 +57,37 @@ use crate::stop::{Result, Stop};
 pub const VERSION: &str = "2.47.3";
 
 const USAGE: &str = "git [-v | --version] [-h | --help] [-C <path>] [-c <name>=<value>]
-           [-p | --paginate | -P | --no-pager] [--bare] [--git-dir=<path>]
-           [--work-tree=<path>] <command> [<args>]";
+           [--exec-path[=<path>]] [--html-path] [--man-path] [--info-path]
+           [-p | --paginate | -P | --no-pager] [--no-replace-objects] [--no-lazy-fetch]
+           [--no-optional-locks] [--no-advice] [--bare] [--git-dir=<path>]
+           [--work-tree=<path>] [--namespace=<name>] [--config-env=<name>=<envvar>]
+           <command> [<args>]";
+
+/// What `git` alone shows of the commands.
+const COMMON: &[(&str, &[&str])] = &[
+    (
+        "start a working area (see also: git help tutorial)",
+        &["clone", "init"],
+    ),
+    (
+        "work on the current change (see also: git help everyday)",
+        &["add", "mv", "restore", "rm"],
+    ),
+    (
+        "examine the history and state (see also: git help revisions)",
+        &["bisect", "diff", "grep", "log", "show", "status"],
+    ),
+    (
+        "grow, mark and tweak your common history",
+        &[
+            "branch", "commit", "merge", "rebase", "reset", "switch", "tag",
+        ],
+    ),
+    (
+        "collaborate (see also: git help workflows)",
+        &["fetch", "pull", "push"],
+    ),
+];
 
 type Command = fn(&[String]) -> Result;
 
@@ -63,9 +96,34 @@ const COMMANDS: &[(&str, Command, &str)] = &[
     ("add", add::add, "Add file contents to the index"),
     ("branch", switch::branch, "List, create, or delete branches"),
     (
+        "cat-file",
+        plumbing::cat_file,
+        "Provide contents or details of repository objects",
+    ),
+    (
+        "check-attr",
+        listing::check_attr,
+        "Display gitattributes information",
+    ),
+    (
+        "check-ignore",
+        listing::check_ignore,
+        "Debug gitignore / exclude files",
+    ),
+    (
+        "check-ref-format",
+        plumbing::check_ref_format,
+        "Ensures that a reference name is well formed",
+    ),
+    (
         "checkout",
         switch::checkout,
         "Switch branches or restore working tree files",
+    ),
+    (
+        "cherry",
+        plumbing::cherry,
+        "Find commits yet to be applied to upstream",
     ),
     (
         "cherry-pick",
@@ -84,9 +142,19 @@ const COMMANDS: &[(&str, Command, &str)] = &[
     ),
     ("commit", commit::run, "Record changes to the repository"),
     (
+        "commit-tree",
+        listing::commit_tree,
+        "Create a new commit object",
+    ),
+    (
         "config",
         config::run,
         "Get and set repository or global options",
+    ),
+    (
+        "count-objects",
+        plumbing::count_objects,
+        "Count unpacked number of objects and their disk consumption",
     ),
     (
         "credential",
@@ -109,6 +177,21 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         "Show changes between commits, commit and working tree, etc",
     ),
     (
+        "diff-files",
+        raw::diff_files,
+        "Compares files in the working tree and the index",
+    ),
+    (
+        "diff-index",
+        raw::diff_index,
+        "Compare a tree to the working tree or index",
+    ),
+    (
+        "diff-tree",
+        raw::diff_tree,
+        "Compares the content and mode of blobs found via two tree objects",
+    ),
+    (
         "fetch",
         fetch::run,
         "Download objects and refs from another repository",
@@ -119,15 +202,45 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         "Output information on each ref",
     ),
     (
+        "fsck",
+        keep::fsck,
+        "Verifies the connectivity and validity of the objects in the database",
+    ),
+    (
+        "gc",
+        keep::gc,
+        "Cleanup unnecessary files and optimize the local repository",
+    ),
+    (
+        "hash-object",
+        plumbing::hash_object,
+        "Compute object ID and optionally create an object from a file",
+    ),
+    (
         "init",
         init::init,
         "Create an empty Git repository or reinitialize an existing one",
     ),
     ("log", log::log, "Show commit logs"),
     (
+        "ls-files",
+        listing::ls_files,
+        "Show information about files in the index and the working tree",
+    ),
+    (
         "ls-remote",
         fetch::list,
         "List references in a remote repository",
+    ),
+    (
+        "ls-tree",
+        listing::ls_tree,
+        "List the contents of a tree object",
+    ),
+    (
+        "maintenance",
+        keep::maintenance,
+        "Run tasks to optimize Git repository data",
     ),
     (
         "merge",
@@ -140,9 +253,39 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         "Find as good common ancestors as possible for a merge",
     ),
     (
+        "mktree",
+        listing::make_tree,
+        "Build a tree-object from ls-tree formatted text",
+    ),
+    (
         "mv",
         add::rename,
         "Move or rename a file, a directory, or a symlink",
+    ),
+    (
+        "name-rev",
+        plumbing::name_rev,
+        "Find symbolic names for given revs",
+    ),
+    (
+        "pack-refs",
+        keep::pack_refs,
+        "Pack heads and tags for efficient repository access",
+    ),
+    (
+        "patch-id",
+        plumbing::patch_id,
+        "Compute unique ID for a patch",
+    ),
+    (
+        "prune",
+        keep::prune,
+        "Prune all unreachable objects from the object database",
+    ),
+    (
+        "prune-packed",
+        keep::prune_packed_objects,
+        "Remove extra objects that are already in pack files",
     ),
     (
         "pull",
@@ -153,6 +296,11 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         "push",
         push::run,
         "Update remote refs along with associated objects",
+    ),
+    (
+        "read-tree",
+        listing::read_tree,
+        "Reads tree information into the index",
     ),
     (
         "rebase",
@@ -167,12 +315,22 @@ const COMMANDS: &[(&str, Command, &str)] = &[
     ("reflog", references::reflog, "Manage reflog information"),
     ("remote", remotes::run, "Manage set of tracked repositories"),
     (
+        "repack",
+        keep::repack_objects,
+        "Pack unpacked objects in a repository",
+    ),
+    (
         "reset",
         add::reset,
         "Reset current HEAD to the specified state",
     ),
     ("restore", add::restore, "Restore working tree files"),
     ("rev-list", log::rev_list, "List commits, the newest first"),
+    (
+        "rev-parse",
+        plumbing::rev_parse,
+        "Pick out and massage parameters",
+    ),
     ("revert", sequence::revert, "Revert some existing commits"),
     (
         "rm",
@@ -192,6 +350,11 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         "Stash the changes in a dirty working directory away",
     ),
     ("status", status::run, "Show the working tree status"),
+    (
+        "stripspace",
+        plumbing::strip_space,
+        "Remove unnecessary whitespace",
+    ),
     ("switch", switch::switch, "Switch branches"),
     (
         "symbolic-ref",
@@ -199,6 +362,11 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         "Read, modify and delete symbolic refs",
     ),
     ("tag", switch::tag, "Create, list, or delete a tag"),
+    (
+        "update-index",
+        listing::update_index,
+        "Register file contents in the working tree to the index",
+    ),
     (
         "update-ref",
         references::update,
@@ -208,6 +376,22 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         "upload-pack",
         serve::upload,
         "Send objects packed back to git-fetch-pack",
+    ),
+    ("var", plumbing::var, "Show a Git logical variable"),
+    (
+        "verify-pack",
+        keep::verify_pack,
+        "Validate packed Git archive files",
+    ),
+    (
+        "whatchanged",
+        raw::whatchanged,
+        "Show logs with differences each commit introduces",
+    ),
+    (
+        "write-tree",
+        listing::write_tree,
+        "Create a tree object from the current index",
     ),
 ];
 
@@ -238,10 +422,45 @@ fn add_setting(setting: &str) -> Result {
 }
 
 fn help() {
-    println!("usage: {USAGE}\n\nThese are the commands:\n");
-    for (name, _, about) in COMMANDS {
-        println!("   {name:<14} {about}");
+    println!("usage: {USAGE}\n\nThese are common Git commands used in various situations:\n");
+    for (title, names) in COMMON {
+        println!("{title}");
+        for (name, _, about) in COMMANDS.iter().filter(|known| names.contains(&known.0)) {
+            println!("   {name:<9} {about}");
+        }
+        println!();
     }
+    println!(
+        "'git help -a' and 'git help -g' list available subcommands and some\n\
+         concept guides. See 'git help <command>' or 'git help <concept>'\n\
+         to read about a specific subcommand or concept.\n\
+         See 'git help git' for an overview of the system."
+    );
+}
+
+/// `git help`, which shows how a command is used. There are no manuals.
+fn help_about(words: &[String]) -> Result {
+    match words.first().map(String::as_str) {
+        None => help(),
+        Some("-a" | "--all") => {
+            println!("These are all commands:\n");
+            for (name, _, about) in COMMANDS {
+                println!("   {name:<16} {about}");
+            }
+        }
+        Some("git") => println!("usage: {USAGE}"),
+        Some(name) => {
+            let Some((_, command, about)) = COMMANDS.iter().find(|known| known.0 == name) else {
+                return stop::fatal(format!("no manual entry for git-{name}"));
+            };
+            println!("git-{name} - {about}\n");
+            return match command(&["-h".into()]) {
+                Err(Stop::Status(129)) => Ok(()),
+                other => other,
+            };
+        }
+    }
+    Ok(())
 }
 
 fn run(words: Vec<String>) -> Result {
@@ -288,6 +507,29 @@ fn run(words: Vec<String>) -> Result {
             | "--literal-pathspecs"
             | "--no-lazy-fetch"
             | "--no-advice" => {}
+            "--exec-path" => {
+                if attached.is_none() {
+                    // All commands are in this program.
+                    let own = env::current_exe()?;
+                    let dir = own.parent().unwrap_or(std::path::Path::new("/"));
+                    println!("{}", dir.display());
+                    return Ok(());
+                }
+            }
+            "--config-env" => {
+                let value = attached.or_else(|| words.next()).unwrap_or_default();
+                let Some((name, variable)) = value.split_once('=') else {
+                    return stop::fatal(format!("invalid config format: {value}"));
+                };
+                match env::var(variable) {
+                    Ok(value) => add_setting(&format!("{name}={value}"))?,
+                    Err(_) => {
+                        return stop::fatal(format!(
+                            "missing environment variable '{variable}' for configuration '{name}'"
+                        ));
+                    }
+                }
+            }
             "--version" | "-v" => break String::from("version"),
             "--help" | "-h" => break String::from("help"),
             _ if word.starts_with('-') => {
@@ -302,10 +544,7 @@ fn run(words: Vec<String>) -> Result {
             println!("git version {VERSION}");
             return Ok(());
         }
-        "help" => {
-            help();
-            return Ok(());
-        }
+        "help" => return help_about(&words),
         _ => {}
     }
     start(&command, words, &mut Vec::new())

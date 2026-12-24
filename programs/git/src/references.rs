@@ -840,8 +840,7 @@ pub fn reflog(words: &[String]) -> Result {
             }
             return Ok(());
         }
-        // Old entries are few and harm nobody.
-        Some("expire") => return Ok(()),
+        Some("expire") => return crate::keep::expire_logs(&words[1..]),
         _ => {}
     }
     let mut all = vec![

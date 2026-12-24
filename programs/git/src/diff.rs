@@ -117,19 +117,31 @@ pub fn run(words: &[String]) -> Result {
         pairs.iter_mut().for_each(Pair::swap);
     }
     let pairs = git.select(pairs, &shape)?;
-    // Files with conflicts are compared with both sides.
-    let is_joined = |pair: &Pair| pair.is_unmerged && old == Source::Index && new == Source::Files;
     if shape.is_quiet {
         return finish(&out, !pairs.is_empty(), &words, &shape);
     }
     if shape.check {
         return check(&git, &pairs, &shape);
     }
+    // Files with conflicts are compared with both sides.
+    let is_joined = old == Source::Index && new == Source::Files;
+    print_pairs(&git, &pairs, &shape, is_joined, &mut out)?;
+    finish(&out, !pairs.is_empty(), &words, &shape)
+}
+
+/// Prints the lists that were asked for, and then the changes.
+pub fn print_pairs(
+    git: &Git,
+    pairs: &[Pair],
+    shape: &Shape,
+    is_joined: bool,
+    out: &mut Vec<u8>,
+) -> Result {
     let lists = Shape {
         patch: false,
         ..shape.clone()
     };
-    git.show(&pairs, &lists, 0, &mut out)?;
+    git.show(pairs, &lists, 0, out)?;
     if shape.patch {
         if !out.is_empty() {
             out.push(b'\n');
@@ -144,17 +156,17 @@ pub fn run(words: &[String]) -> Result {
             name_status: false,
             ..shape.clone()
         };
-        for pair in &pairs {
-            match is_joined(pair)
+        for pair in pairs {
+            match (is_joined && pair.is_unmerged)
                 .then(|| git.sides_of_conflict(pair))
                 .transpose()?
             {
-                Some(Some(file)) => git.write_joined(&file, true, &shape, &mut out)?,
-                _ => git.show(std::slice::from_ref(pair), &patches, 0, &mut out)?,
+                Some(Some(file)) => git.write_joined(&file, true, shape, out)?,
+                _ => git.show(std::slice::from_ref(pair), &patches, 0, out)?,
             }
         }
     }
-    finish(&out, !pairs.is_empty(), &words, &shape)
+    Ok(())
 }
 
 fn finish(out: &[u8], differs: bool, words: &crate::words::Words, shape: &Shape) -> Result {

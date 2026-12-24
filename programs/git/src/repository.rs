@@ -54,7 +54,11 @@ fn not_found<T>() -> Result<T> {
 impl Git {
     /// Finds the repository of the current directory.
     pub fn open() -> Result<Self> {
-        let Ok(repo) = gix::discover_with_environment_overrides(".") else {
+        // Inside `.git` itself, `.` does not say that it is one, but the whole path does.
+        let whole = || gix::discover(std::env::current_dir().ok()?).ok();
+        let found = gix::discover_with_environment_overrides(".").ok();
+        let is_given = std::env::var_os("GIT_DIR").is_some();
+        let Some(repo) = found.or_else(|| if is_given { None } else { whole() }) else {
             return not_found();
         };
         let mut prefix = BString::default();

@@ -605,7 +605,7 @@ impl Wire {
                     write(&mut output)?;
                     if output.flush().is_err() {
                         // Why it is gone comes with the answer.
-                        output.into_parts();
+                        let _ = output.into_parts();
                     }
                 }
                 Ok(Box::new(&mut program.input))

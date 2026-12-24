@@ -20,7 +20,7 @@ impl Settings {
         }
         let mut file = gix::config::File::from_globals().unwrap_or_default();
         if let Ok(own) = gix::config::File::from_environment_overrides() {
-            file.append(own);
+            let _ = file.append(own);
         }
         Self(file)
     }
