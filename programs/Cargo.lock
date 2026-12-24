@@ -379,7 +379,6 @@ dependencies = [
  "gix-command",
  "gix-commitgraph",
  "gix-config",
- "gix-credentials",
  "gix-date",
  "gix-diff",
  "gix-dir",
@@ -396,7 +395,6 @@ dependencies = [
  "gix-macros",
  "gix-mailmap",
  "gix-merge",
- "gix-negotiate",
  "gix-note",
  "gix-object",
  "gix-odb",
@@ -404,7 +402,6 @@ dependencies = [
  "gix-parallel",
  "gix-path",
  "gix-pathspec",
- "gix-prompt",
  "gix-protocol",
  "gix-quote",
  "gix-ref",
@@ -417,7 +414,6 @@ dependencies = [
  "gix-submodule",
  "gix-tempfile",
  "gix-trace",
- "gix-transport",
  "gix-traverse",
  "gix-url",
  "gix-utils",
@@ -556,26 +552,6 @@ dependencies = [
  "gix-path",
  "gix-utils",
  "libc",
-]
-
-[[package]]
-name = "gix-credentials"
-version = "0.43.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "26a07d4ccd4b3d48203f0adc230716d510b6b930b1da97ebfdc23d28183cd8fa"
-dependencies = [
- "bstr",
- "gix-command",
- "gix-config-value",
- "gix-date",
- "gix-error",
- "gix-path",
- "gix-prompt",
- "gix-quote",
- "gix-sec",
- "gix-trace",
- "gix-url",
- "percent-encoding",
 ]
 
 [[package]]
@@ -860,21 +836,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gix-negotiate"
-version = "0.39.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e37e0bf31f5cb183a031f3967eb9f4ad59d93db2b5fdd641dc0f15bc14e1e5ae"
-dependencies = [
- "bitflags 2.13.2",
- "gix-commitgraph",
- "gix-date",
- "gix-error",
- "gix-hash",
- "gix-object",
- "gix-revwalk",
-]
-
-[[package]]
 name = "gix-note"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -939,7 +900,9 @@ checksum = "d73ec40dd101c3fd10f83037e354ee4ac200f81cd45c39e63d517d3fc03a186a"
 dependencies = [
  "clru",
  "crc32fast",
+ "crossbeam-deque",
  "gix-chunk",
+ "gix-diff",
  "gix-error",
  "gix-fs",
  "gix-hash",
@@ -949,6 +912,7 @@ dependencies = [
  "gix-path",
  "gix-tempfile",
  "gix-trace",
+ "gix-traverse",
  "gix-utils",
  "gix-zlib",
  "memmap2",
@@ -1009,39 +973,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "gix-prompt"
-version = "0.19.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e090a9a8faea3a6ba8b341aa7f209a7d889f53663aa504b7f4b0151c8dfcbf68"
-dependencies = [
- "gix-command",
- "gix-config-value",
- "gix-error",
- "parking_lot 0.13.0",
- "rustix",
-]
-
-[[package]]
 name = "gix-protocol"
 version = "0.69.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6faba99a4e1b831c6fe8500601cac3e8e167be548977adb800ab1cf709255253"
 dependencies = [
  "bstr",
- "gix-credentials",
  "gix-date",
  "gix-error",
  "gix-fs",
  "gix-hash",
- "gix-lock",
  "gix-macros",
- "gix-negotiate",
- "gix-object",
  "gix-ref",
- "gix-refspec",
- "gix-revwalk",
  "gix-shallow",
- "gix-trace",
  "gix-transport",
  "gix-utils",
  "nonempty",
@@ -1724,6 +1668,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "gix",
+ "gix-pack",
  "libc",
  "ristux-programs",
 ]

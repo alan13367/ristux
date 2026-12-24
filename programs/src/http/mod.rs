@@ -398,6 +398,18 @@ impl Body {
     }
 }
 
+impl Body {
+    /// Gives the connection back for another request, if all of the content was read.
+    pub fn into_connection(self) -> Option<BufReader<Connection>> {
+        let is_over = match self.length {
+            Length::Known(left) => left == 0,
+            Length::Chunks { is_over, .. } => is_over,
+            Length::UntilTheEnd => false,
+        };
+        is_over.then_some(self.input)
+    }
+}
+
 impl Read for Body {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let early = |message: String| Err(io::Error::new(io::ErrorKind::UnexpectedEof, message));

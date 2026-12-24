@@ -381,7 +381,7 @@ pub fn for_each(words: &[String]) -> Result {
 }
 
 /// Makes numbers in a name as long as all others, so that they are in order as text.
-fn version_key(name: &str) -> String {
+pub fn version_key(name: &str) -> String {
     let mut key = String::new();
     let mut digits = String::new();
     for sign in name.chars().chain(['\0']) {

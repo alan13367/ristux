@@ -7,27 +7,38 @@ mod combined;
 mod commit;
 mod config;
 mod diff;
+mod fetch;
 mod files;
 mod graph;
 mod index;
+mod init;
 mod lines;
 mod log;
 mod merge;
+mod meter;
 mod moves;
 mod names;
 mod options;
+mod pack;
 mod patch;
 mod pretty;
+mod pull;
+mod push;
 mod rebase;
 mod references;
+mod remotes;
 mod repository;
 mod revisions;
 mod sequence;
+mod serve;
+mod settings;
 mod stash;
 mod state;
 mod status;
 mod stop;
 mod switch;
+mod web;
+mod wire;
 mod words;
 
 use std::{
@@ -39,7 +50,7 @@ use std::{
 use crate::stop::{Result, Stop};
 
 /// The version of Git that this one follows.
-const VERSION: &str = "2.47.3";
+pub const VERSION: &str = "2.47.3";
 
 const USAGE: &str = "git [-v | --version] [-h | --help] [-C <path>] [-c <name>=<value>]
            [-p | --paginate | -P | --no-pager] [--bare] [--git-dir=<path>]
@@ -66,11 +77,26 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         add::clean,
         "Remove untracked files from the working tree",
     ),
+    (
+        "clone",
+        init::clone,
+        "Clone a repository into a new directory",
+    ),
     ("commit", commit::run, "Record changes to the repository"),
     (
         "config",
         config::run,
         "Get and set repository or global options",
+    ),
+    (
+        "credential",
+        web::credential,
+        "Retrieve and store user credentials",
+    ),
+    (
+        "credential-store",
+        web::credential_store,
+        "Helper to store credentials on disk",
     ),
     (
         "describe",
@@ -83,11 +109,26 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         "Show changes between commits, commit and working tree, etc",
     ),
     (
+        "fetch",
+        fetch::run,
+        "Download objects and refs from another repository",
+    ),
+    (
         "for-each-ref",
         references::for_each,
         "Output information on each ref",
     ),
+    (
+        "init",
+        init::init,
+        "Create an empty Git repository or reinitialize an existing one",
+    ),
     ("log", log::log, "Show commit logs"),
+    (
+        "ls-remote",
+        fetch::list,
+        "List references in a remote repository",
+    ),
     (
         "merge",
         merge::run,
@@ -103,19 +144,35 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         add::rename,
         "Move or rename a file, a directory, or a symlink",
     ),
-    ("rev-list", log::rev_list, "List commits, the newest first"),
+    (
+        "pull",
+        pull::run,
+        "Fetch from and integrate with another repository or a local branch",
+    ),
+    (
+        "push",
+        push::run,
+        "Update remote refs along with associated objects",
+    ),
     (
         "rebase",
         rebase::run,
         "Reapply commits on top of another base tip",
     ),
+    (
+        "receive-pack",
+        serve::receive,
+        "Receive what is pushed into the repository",
+    ),
     ("reflog", references::reflog, "Manage reflog information"),
+    ("remote", remotes::run, "Manage set of tracked repositories"),
     (
         "reset",
         add::reset,
         "Reset current HEAD to the specified state",
     ),
     ("restore", add::restore, "Restore working tree files"),
+    ("rev-list", log::rev_list, "List commits, the newest first"),
     ("revert", sequence::revert, "Revert some existing commits"),
     (
         "rm",
@@ -146,6 +203,11 @@ const COMMANDS: &[(&str, Command, &str)] = &[
         "update-ref",
         references::update,
         "Update the object name stored in a ref safely",
+    ),
+    (
+        "upload-pack",
+        serve::upload,
+        "Send objects packed back to git-fetch-pack",
     ),
 ];
 

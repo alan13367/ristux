@@ -811,6 +811,16 @@ fn show_entries(
     let skip = number(words, "skip")?.unwrap_or(0);
     let wanted = Wanted::read(words)?;
     let shows_date = words.value("date").is_some();
+    // Branches here are called as they were asked for, others by their complete names.
+    let is_there = |full: String| git.repo.common_dir().join("logs").join(full).exists();
+    let full = ["refs/tags/", "refs/remotes/"].map(|start| format!("{start}{name}"));
+    let full = match is_there(name.to_owned()) || is_there(format!("refs/heads/{name}")) {
+        true => None,
+        false => full.into_iter().find(|full| is_there(full.clone())),
+    };
+    let title = full
+        .as_deref()
+        .unwrap_or(name.strip_prefix("refs/").unwrap_or(name));
     let mut shown = 0;
     for (at, (id, entry)) in git.entries_of(name)?.into_iter().enumerate().skip(skip) {
         if shown == limit {
@@ -832,7 +842,7 @@ fn show_entries(
             _ => at.to_string(),
         };
         let entry = Entry {
-            name: format!("{}@{{{place}}}", name.strip_prefix("refs/").unwrap_or(name)),
+            name: format!("{title}@{{{place}}}"),
             ..entry
         };
         let mut text = Vec::new();

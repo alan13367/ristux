@@ -299,6 +299,7 @@ impl Git {
         let mut child = command.spawn().about(&what)?;
         if let (Some(text), Some(mut pipe)) = (input, child.stdin.take()) {
             // One that does not read is fine.
+            let _steady = crate::wire::Steady::new();
             let _ = pipe.write_all(text.as_bytes());
         }
         Ok(child.wait().about(&what)?.success())

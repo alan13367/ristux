@@ -15,16 +15,21 @@ gix = { version = "0.91", default-features = false, features = [
     "attributes",
     "basic",
     "blame",
-    "blocking-network-client",
     "dirwalk",
     "excludes",
     "mailmap",
     "merge",
+    "parallel",
     "revparse-regex",
     "sha1",
     "status",
     "worktree-mutation",
 ] }
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+gix-pack = { version = "0.78", default-features = false, features = [
+    "generate",
+    "sha1",
+    "streaming-input",
+] }
 libc = "0.2"
 ristux-programs = { path = ".." }

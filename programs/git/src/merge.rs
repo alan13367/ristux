@@ -548,7 +548,7 @@ pub fn restore_conflict(git: &Git, index: &mut Index, path: &BStr) -> Result {
     git.put(&place, &out, ours.mode)
 }
 
-const KNOWN: Known = Known {
+pub const KNOWN: Known = Known {
     usage: "git merge [<options>] [<commit>...]
    or: git merge --abort
    or: git merge --continue",
@@ -615,7 +615,8 @@ pub fn run(words: &[String]) -> Result {
         }
     }
     let message = title_for(&git, &others, words.value("into-name"))?;
-    merge(&git, &words, &others, &message, "merge")
+    let action = crate::sequence::action(&format!("merge {}", names.join(" ")));
+    merge(&git, &words, &others, &message, &action)
 }
 
 /// What a merge is called, as in `Merge branch 'feature' into other`.
@@ -661,13 +662,13 @@ fn title_for(git: &Git, others: &[(String, ObjectId)], into: Option<&str>) -> Re
     Ok(title)
 }
 
-/// Merges commits into the current branch. `command` is what the log of `HEAD` says.
+/// Merges commits into the current branch. `action` is what the log of `HEAD` says.
 pub fn merge(
     git: &Git,
     words: &Words,
     others: &[(String, ObjectId)],
     title: &str,
-    command: &str,
+    action: &str,
 ) -> Result {
     let is_quiet = words.has("quiet");
     let shows_stat = !words.has("no-stat")
@@ -675,8 +676,6 @@ pub fn merge(
         && git.setting("merge.stat").as_deref() != Some("false");
     let head = git.head()?;
     let mut index = Index::read(git)?;
-    let names: Vec<&str> = others.iter().map(|(name, _)| name.as_str()).collect();
-    let what = format!("{command} {}", names.join(" "));
     let Some(ours) = head.id() else {
         let [(_, id)] = others else {
             return fatal("Can merge only exactly one commit into empty head");
@@ -736,7 +735,7 @@ pub fn merge(
             }
             write_squash(git, ours, &left)?;
         } else {
-            git.move_to("HEAD", first.1, &format!("{what}: Fast-forward"))?;
+            git.move_to("HEAD", first.1, &format!("{action}: Fast-forward"))?;
         }
         report(first.1)?;
         git.hook("post-merge", &[if is_squash { "1" } else { "0" }], None)?;
@@ -938,7 +937,7 @@ pub fn merge(
     git.move_to(
         "HEAD",
         id,
-        &format!("{what}: Merge made by the '{strategy}' strategy."),
+        &format!("{action}: Merge made by the '{strategy}' strategy."),
     )?;
     if !is_quiet {
         println!("Merge made by the '{strategy}' strategy.");

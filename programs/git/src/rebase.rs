@@ -220,7 +220,7 @@ pub fn run(words: &[String]) -> Result {
     if !git.is_rebasing() {
         return fatal("no rebase in progress");
     }
-    let mut rebase = Rebase::read(git)?;
+    let rebase = Rebase::read(git)?;
     match asked {
         "continue" => {
             rebase.finish_step()?;
@@ -270,7 +270,8 @@ struct Rebase {
     keeps_failed: bool,
 }
 
-fn need_clean(git: &Git) -> Result {
+/// Refuses to go on when there are changes. `what` is what was asked for.
+pub fn need_clean(git: &Git, what: &str) -> Result {
     let index = Index::read(git)?;
     let mut changed = index.clone();
     let has_changes = !git.refresh(&mut changed)?.is_empty();
@@ -279,25 +280,34 @@ fn need_clean(git: &Git) -> Result {
     match (has_changes, has_staged) {
         (false, false) => return Ok(()),
         (true, true) => {
-            eprintln!("error: cannot rebase: You have unstaged changes.");
+            eprintln!("error: cannot {what}: You have unstaged changes.");
             eprintln!("error: additionally, your index contains uncommitted changes.");
         }
-        (true, false) => eprintln!("error: cannot rebase: You have unstaged changes."),
+        (true, false) => eprintln!("error: cannot {what}: You have unstaged changes."),
         (false, true) => {
-            eprintln!("error: cannot rebase: Your index contains uncommitted changes.");
+            eprintln!("error: cannot {what}: Your index contains uncommitted changes.");
         }
     }
     error("Please commit or stash them.")
 }
 
 /// The commit of the other branch from which this one started, also if that branch was rewritten.
-fn fork_point(git: &Git, name: &str, head: ObjectId) -> Result<Option<ObjectId>> {
+pub fn fork_point(git: &Git, name: &str, head: ObjectId) -> Result<Option<ObjectId>> {
+    let mut known: Vec<ObjectId> = Vec::new();
     for (id, _) in git.entries_of(name).unwrap_or_default() {
-        if git.is_ancestor(id, head)? {
-            return Ok(Some(id));
+        if !known.contains(&id) && git.repo.has_object(id) {
+            known.push(id);
         }
     }
-    Ok(None)
+    if known.is_empty() {
+        return Ok(None);
+    }
+    let bases = git.repo.merge_bases_many(head, &known)?;
+    Ok(match &bases[..] {
+        // It has to be a place where the other branch really was.
+        [one] if known.contains(&one.detach()) => Some(one.detach()),
+        _ => None,
+    })
 }
 
 fn no_upstream(branch: Option<&str>) -> Stop {
@@ -435,7 +445,7 @@ fn start(git: Git, words: &Words) -> Result {
             stashed = Some(id);
         }
     } else {
-        need_clean(&git)?;
+        need_clean(&git, "rebase")?;
     }
     let is_interactive = words.has("interactive");
     let commands: Vec<&str> = words.values("exec").collect();

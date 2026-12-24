@@ -261,7 +261,7 @@ fn orphan(git: &Git, name: &str, start: Option<&str>, empties: bool, words: &Wor
 /// The branch of a remote repository that a name could mean, as in `origin/feature`.
 fn guess(git: &Git, name: &str) -> Result<Option<String>> {
     let mut found = Vec::new();
-    for remote in git.repo.remote_names() {
+    for remote in git.remote_names() {
         let short = format!("{remote}/{name}");
         if git.reference(&format!("refs/remotes/{short}")).is_some() {
             found.push(short);
@@ -593,7 +593,7 @@ fn leave(git: &Git, old: ObjectId, new: ObjectId) -> Result {
     Ok(())
 }
 
-fn advise_detached(git: &Git, word: &str) {
+pub fn advise_detached(git: &Git, word: &str) {
     if !git.flag("advice.detachedHead", true) {
         return;
     }
@@ -676,10 +676,10 @@ fn track(git: &Git, name: &str, start: &str, asked: Option<bool>, is_quiet: bool
     set_upstream(git, name, &start, is_quiet)
 }
 
-fn set_upstream(git: &Git, name: &str, start: &str, is_quiet: bool) -> Result {
+pub fn set_upstream(git: &Git, name: &str, start: &str, is_quiet: bool) -> Result {
     let start = start.strip_prefix("refs/remotes/").unwrap_or(start);
     let (remote, merge) = if git.reference(&format!("refs/remotes/{start}")).is_some() {
-        let remotes = git.repo.remote_names();
+        let remotes = git.remote_names();
         let found = remotes
             .iter()
             .filter_map(|remote| {
@@ -829,7 +829,7 @@ pub fn branch(words: &[String]) -> Result {
         _ => return Err(BRANCH.wrong("")),
     };
     check_branch(&git, name, words.has("force"))?;
-    if words.has("force") && current.as_ref() == Some(name) {
+    if words.has("force") && current.as_ref() == Some(name) && git.repo.workdir().is_some() {
         let top = git
             .repo
             .workdir()
