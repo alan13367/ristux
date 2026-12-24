@@ -1,0 +1,29 @@
+[package]
+name = "ristux-git"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# `git`, on the library gix. See `docs/commands.md` for the reasons.
+
+[[bin]]
+name = "git"
+path = "src/main.rs"
+
+[dependencies]
+gix = { version = "0.91", default-features = false, features = [
+    "attributes",
+    "basic",
+    "blame",
+    "blocking-network-client",
+    "dirwalk",
+    "excludes",
+    "mailmap",
+    "merge",
+    "revparse-regex",
+    "sha1",
+    "status",
+    "worktree-mutation",
+] }
+libc = "0.2"
+ristux-programs = { path = ".." }
