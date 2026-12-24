@@ -15,7 +15,8 @@ use gix::{
 };
 
 use crate::{
-    changes::{Filter, Renames, Side, Source},
+    changes::{Filter, MODULE, Renames, Side, Source},
+    inside::{Ignored, Inside},
     repository::Git,
     stop::Result,
 };
@@ -38,6 +39,8 @@ pub struct State {
     pub staged: Vec<Change>,
     /// Between the index and the files.
     pub unstaged: Vec<Change>,
+    /// What changed inside of the modules among those.
+    pub modules: BTreeMap<BString, Inside>,
     /// Files with conflicts, with what each side did, as in `UU`.
     pub unmerged: BTreeMap<BString, &'static str>,
     pub untracked: Vec<BString>,
@@ -98,6 +101,7 @@ impl State {
         state
             .unstaged
             .sort_by(|one, other| one.path.cmp(&other.path));
+        state.look_inside(git)?;
         if matches!(untracked, Untracked::Normal) {
             state.join_repositories(git)?;
         }
@@ -106,7 +110,26 @@ impl State {
         Ok(state)
     }
 
-    /// Only what differs between the index and the files.
+    /// Finds out what changed in modules, and drops those where nothing of it counts.
+    fn look_inside(&mut self, git: &Git) -> Result {
+        if git.ignores.get() == Some(Ignored::All) {
+            let is_module = |side: Option<(u32, _)>| side.is_some_and(|(mode, _)| mode == MODULE);
+            let keeps = |change: &Change| !is_module(change.before) && !is_module(change.after);
+            self.staged.retain(keeps);
+        }
+        for change in &self.unstaged {
+            if let ('M', Some((MODULE, id))) = (change.letter, change.before) {
+                let path = change.path.as_bstr();
+                let inside = git.inside(path, id, git.ignored_inside(path, Ignored::Nothing))?;
+                self.modules.insert(change.path.clone(), inside);
+            }
+        }
+        let is_quiet = |path: &BString| self.modules.get(path).is_some_and(|one| !one.is_any());
+        self.unstaged.retain(|change| !is_quiet(&change.path));
+        self.modules.retain(|_, inside| inside.is_any());
+        Ok(())
+    }
+
     /// A directory that only has other repositories counts as one, too.
     fn join_repositories(&mut self, git: &Git) -> Result {
         let is_inside = |path: &BString| {
@@ -136,6 +159,7 @@ impl State {
         Ok(())
     }
 
+    /// Only what differs between the index and the files.
     pub fn of_files(git: &Git) -> Result<Self> {
         let status = git
             .repo

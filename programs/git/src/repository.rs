@@ -14,6 +14,8 @@ pub struct Git {
     pub repo: Repository,
     /// The current directory from the top of the working tree, empty or with `/` at the end.
     pub prefix: BString,
+    /// Which changes inside of modules the user does not want to see.
+    pub ignores: std::cell::Cell<Option<crate::inside::Ignored>>,
 }
 
 /// Where `HEAD` is.
@@ -68,7 +70,11 @@ impl Git {
             prefix = gix::path::into_bstr(path)?.into_owned();
             prefix.push(b'/');
         }
-        Ok(Self { repo, prefix })
+        Ok(Self {
+            repo,
+            prefix,
+            ignores: Default::default(),
+        })
     }
 
     /// Like `open`, for commands that need files to work on.

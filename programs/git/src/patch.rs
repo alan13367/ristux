@@ -10,8 +10,8 @@ use gix::{
 use ristux_programs::regex::Regex;
 
 use crate::{
-    changes::{Pair, Renames, Side},
-    names,
+    changes::{MODULE, Pair, Renames, Side},
+    inside, names,
     repository::Git,
     stop::Result,
 };
@@ -82,6 +82,7 @@ pub struct Shape {
     pub pickaxe: Option<Pickaxe>,
     pub shows_all_found: bool,
     pub relative: Option<BString>,
+    pub modules: inside::Form,
 }
 
 impl Default for Shape {
@@ -123,6 +124,7 @@ impl Default for Shape {
             pickaxe: None,
             shows_all_found: false,
             relative: None,
+            modules: inside::Form::Short,
         }
     }
 }
@@ -527,7 +529,10 @@ impl Git {
         }
         if shape.raw {
             let id = |side: Option<&Side>| {
-                let id = side.and_then(|side| side.id);
+                let mut id = side.and_then(|side| side.id);
+                if id.is_none() && self.is_only_dirty(pair) {
+                    id = side.and_then(|side| self.module_id(side));
+                }
                 let id = id.unwrap_or(self.repo.object_hash().null());
                 self.abbreviate(id, shape)
             };
@@ -582,7 +587,7 @@ impl Git {
             added: 0,
             deleted: 0,
         };
-        if pair.is_unmerged {
+        if pair.is_unmerged || self.is_only_dirty(pair) {
             return Ok(numbers);
         }
         let loaded = self.load(pair, shape, asks)?;
@@ -644,6 +649,10 @@ impl Git {
             }
             return Ok(());
         }
+        let is_module = |side: &Option<Side>| side.as_ref().is_some_and(|one| one.mode == MODULE);
+        if shape.modules != inside::Form::Short && (is_module(&pair.old) || is_module(&pair.new)) {
+            return self.write_module(pair, shape, out);
+        }
         let loaded = self.load(pair, shape, asks)?;
         let shorten = |path: &'_ BString| match &shape.relative {
             Some(top) => BString::from(path.strip_prefix(top.as_slice()).unwrap_or(path)),
@@ -684,11 +693,14 @@ impl Git {
             ));
         }
         let is_same = loaded.old == loaded.new && pair.old.is_some() && pair.new.is_some();
-        if !is_same {
+        if !is_same && !self.is_only_dirty(pair) {
             let id = |side: &Option<Side>, content: &[u8]| -> Result<ObjectId> {
                 Ok(match side {
                     None => self.repo.object_hash().null(),
                     Some(Side { id: Some(id), .. }) => *id,
+                    Some(side) if side.mode == MODULE => self
+                        .module_id(side)
+                        .unwrap_or(self.repo.object_hash().null()),
                     Some(_) => self.id_of(content)?,
                 })
             };

@@ -8,6 +8,8 @@ use gix::{
 };
 
 use crate::{
+    changes::MODULE,
+    inside::{Ignored, Inside},
     names,
     repository::{Git, Head},
     state::{Change, State, Untracked},
@@ -74,6 +76,10 @@ fn run_with(words: &[String], changes: &[(String, &str)]) -> Result {
         None => !is_porcelain && git.flag("status.branch", false),
     };
     let paths = git.patterns(&words.operands)?;
+    if words.has("ignore-submodules") {
+        let word = words.value("ignore-submodules");
+        git.ignores.set(Some(Ignored::read(word)?));
+    }
     let state = State::read(&git, untracked, shows_ignored, &paths)?;
     let mut out = Vec::new();
     if !is_short {
@@ -86,7 +92,7 @@ fn run_with(words: &[String], changes: &[(String, &str)]) -> Result {
         };
         match is_second {
             true => form.second(&state, shows_branch, &mut out)?,
-            false => form.short(&state, shows_branch, &mut out)?,
+            false => form.short(&state, shows_branch, !is_porcelain, &mut out)?,
         }
     }
     std::io::stdout().write_all(&changed(out, changes))?;
@@ -117,12 +123,22 @@ impl Form<'_> {
         if self.ends_with_null { '\0' } else { '\n' }
     }
 
-    fn short(&self, state: &State, shows_branch: bool, out: &mut Vec<u8>) -> Result {
+    fn short(
+        &self,
+        state: &State,
+        shows_branch: bool,
+        looks_inside: bool,
+        out: &mut Vec<u8>,
+    ) -> Result {
         let end = self.end();
         if shows_branch {
             write!(out, "## {}{end}", branch_line(self.git)?)?;
         }
         for (path, (staged, unstaged, from)) in state.letters() {
+            let unstaged = match state.modules.get(path) {
+                Some(inside) if looks_inside => inside.letter(),
+                _ => unstaged,
+            };
             write!(out, "{staged}{unstaged} ")?;
             let path = self.name(path, true);
             match from.map(|from| self.name(from, true)) {
@@ -167,6 +183,7 @@ impl Form<'_> {
             };
             use std::os::unix::fs::PermissionsExt;
             match fs::symlink_metadata(path) {
+                Ok(found) if found.is_dir() => MODULE,
                 Ok(found) if found.is_symlink() => 0o120000,
                 Ok(found) if found.permissions().mode() & 0o100 != 0 => 0o100755,
                 Ok(_) => 0o100644,
@@ -213,9 +230,20 @@ impl Form<'_> {
             let dot = |letter: char| if letter == ' ' { '.' } else { letter };
             let (staged, unstaged) = (dot(staged), dot(unstaged));
             let kind = if from.is_some() { 2 } else { 1 };
+            let sign = |is_so: bool, letter: char| if is_so { letter } else { '.' };
+            let inside = match state.modules.get(path) {
+                Some(one) => format!(
+                    "S{}{}{}",
+                    sign(one.has_new, 'C'),
+                    sign(one.is_changed, 'M'),
+                    sign(one.has_untracked, 'U')
+                ),
+                None if now.0 == MODULE || before.0 == MODULE => "S...".into(),
+                None => "N...".into(),
+            };
             write!(
                 out,
-                "{kind} {staged}{unstaged} N... {:06o} {:06o} {on_disk:06o} {} {} ",
+                "{kind} {staged}{unstaged} {inside} {:06o} {:06o} {on_disk:06o} {} {} ",
                 before.0, now.0, before.1, now.1
             )?;
             let path = self.name(path, false);
@@ -391,7 +419,15 @@ fn write_long(
             if let Some(from) = &change.from {
                 write!(out, "{} -> ", git.shown(from.as_bstr()))?;
             }
-            writeln!(out, "{}", git.shown(change.path.as_bstr()))?;
+            write!(out, "{}", git.shown(change.path.as_bstr()))?;
+            match state
+                .modules
+                .get(&change.path)
+                .filter(|_| change.after.is_none())
+            {
+                Some(inside) => writeln!(out, " ({})", inside.text())?,
+                None => writeln!(out)?,
+            }
         }
         writeln!(out)?;
         Ok(())
@@ -446,6 +482,12 @@ fn write_long(
             out,
             "use \"git restore <file>...\" to discard changes in working directory",
         )?;
+        if state.modules.values().any(Inside::is_dirty) {
+            hint(
+                out,
+                "commit or discard the untracked or modified content in submodules",
+            )?;
+        }
         changes(out, &state.unstaged)?;
     }
     let add = "use \"git add <file>...\" to include in what will be committed";

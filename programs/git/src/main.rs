@@ -18,6 +18,7 @@ mod graph;
 mod grep;
 mod index;
 mod init;
+mod inside;
 mod keep;
 mod letter;
 mod lines;

@@ -4,6 +4,7 @@ use gix::{bstr::BString, diff::blob::Algorithm};
 
 use crate::{
     changes::{Copies, Renames},
+    inside,
     names::MOST_ALIKE,
     patch::{Pickaxe, Shape, Space, WordStyle},
     repository::Git,
@@ -111,12 +112,28 @@ impl Shape {
             }
             _ => {}
         }
+        if let Some(word) = git.setting("diff.submodule") {
+            shape.modules = inside::Form::read(Some(&word)).unwrap_or_default();
+        }
         let mut is_pattern = false;
         for given in &words.options {
             let value = given.value.as_deref();
             let is_on = given.is_on;
             match given.name {
                 "patch" => shape.patch = true,
+                "submodule" => match inside::Form::read(value) {
+                    Some(form) => shape.modules = form,
+                    None => {
+                        return Err(Stop::Error(
+                            format!(
+                                "failed to parse --submodule option parameter: '{}'",
+                                value.unwrap_or_default()
+                            ),
+                            129,
+                        ));
+                    }
+                },
+                "ignore-submodules" => git.ignores.set(Some(inside::Ignored::read(value)?)),
                 "no-patch" => {
                     let empty = Self::default();
                     (shape.patch, shape.raw, shape.stat) = (false, false, false);

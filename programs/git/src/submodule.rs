@@ -15,7 +15,6 @@ use crate::{
     changes::{Filter, MODULE},
     index::Index,
     repository::Git,
-    revisions::title_and_body,
     settings::Settings,
     stop::{About, Result, Stop, fatal},
     words::{Known, Style, Words},
@@ -111,7 +110,7 @@ pub fn run(words: &[String]) -> Result {
 }
 
 /// Another git for the repository in a directory, without what belongs to this one.
-fn inner(path: &Path) -> Command {
+pub fn inner(path: &Path) -> Command {
     let mut command = crate::wire::own_command();
     for name in crate::wire::OWN_VARIABLES {
         // What the user set with `-c` counts here as well.
@@ -1346,30 +1345,15 @@ impl Work {
             );
             return Ok(());
         }
-        let mut lines: Vec<(i64, String)> = Vec::new();
-        let mut count = 0;
-        for (tip, other, sign) in [(new, old, '>'), (old, new, '<')] {
-            let Some(tip) = tip else {
-                continue;
-            };
-            let mut all = Filter::new(there, &[])?;
-            let mut walk = crate::revisions::Walk::new(there, &mut all)?;
-            walk.first_parent = true;
-            walk.start(&[tip], other.as_slice())?;
-            while let Some(reached) = walk.next()? {
-                let commit = there.read_commit(reached.id)?;
-                let (title, _) = title_and_body(commit.message.as_bstr());
-                count += 1;
-                // Of a new one, only the last commit matters.
-                if other.is_some() || count == 1 {
-                    lines.push((reached.time, format!("  {sign} {title}")));
-                }
-            }
+        let mut lines = crate::inside::between(there, old, new)?;
+        let count = lines.len();
+        // Of a new one, only the last commit matters.
+        if old.is_none() || new.is_none() {
+            lines.truncate(1);
         }
-        lines.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
         println!("{head} ({count}):");
-        for (_, line) in lines.iter().take(limit) {
-            println!("{line}");
+        for (_, sign, title) in lines.iter().take(limit) {
+            println!("  {sign} {title}");
         }
         println!();
         Ok(())

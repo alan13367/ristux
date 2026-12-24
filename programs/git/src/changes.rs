@@ -8,6 +8,7 @@ use gix::{
 };
 
 use crate::{
+    inside::Ignored,
     names::{self, MOST_ALIKE},
     repository::Git,
     state::State,
@@ -273,6 +274,11 @@ impl Git {
                 }
             }
         }
+        if self.ignores.get() == Some(Ignored::All) {
+            let is_module =
+                |side: &Option<Side>| side.as_ref().is_some_and(|one| one.mode == MODULE);
+            found.retain(|pair| !is_module(&pair.old) && !is_module(&pair.new));
+        }
         found.sort_by(|one, other| one.path().cmp(other.path()));
         Ok(found)
     }
@@ -312,6 +318,14 @@ impl Git {
                     found.remove(&change.path);
                 } else {
                     let path = change.path;
+                    // A module can be the same as far as it counts.
+                    if let ('M', Some((MODULE, id))) = (change.letter, change.before) {
+                        let name = path.as_bstr();
+                        let ignored = self.ignored_inside(name, Ignored::Untracked);
+                        if !self.inside(name, id, ignored)?.is_any() {
+                            continue;
+                        }
+                    }
                     let mode = self.mode_of_file(path.as_bstr()).unwrap_or(0o100644);
                     let side = Side {
                         path: path.clone(),
@@ -364,8 +378,12 @@ impl Git {
                 .into_owned()
                 .into()),
             MODULE => {
-                let inner = gix::open(path)?;
-                Ok(format!("Subproject commit {}\n", inner.head_id()?).into_bytes())
+                let id = gix::open(path)?.head_id()?.detach();
+                let name = side.path.as_bstr();
+                let ignored = self.ignored_inside(name, Ignored::Untracked);
+                let is_dirty = self.inside(name, id, ignored)?.is_dirty();
+                let end = if is_dirty { "-dirty" } else { "" };
+                Ok(format!("Subproject commit {id}{end}\n").into_bytes())
             }
             _ => self.file_to_git(side.path.as_bstr(), std::fs::read(path)?),
         }
