@@ -1,8 +1,18 @@
 //! `git`, on the library gix. The words, the numbers, and the order of what it prints follow
 //! Git 2.47, because people and agents read them, and scripts take them apart.
 
+mod changes;
+mod combined;
+mod diff;
+mod graph;
+mod lines;
+mod log;
 mod names;
+mod options;
+mod patch;
+mod pretty;
 mod repository;
+mod revisions;
 mod state;
 mod status;
 mod stop;
@@ -26,8 +36,18 @@ const USAGE: &str = "git [-v | --version] [-h | --help] [-C <path>] [-c <name>=<
 type Command = fn(&[String]) -> Result;
 
 /// The commands, with a line about each for `git help`.
-const COMMANDS: &[(&str, Command, &str)] =
-    &[("status", status::run, "Show the working tree status")];
+const COMMANDS: &[(&str, Command, &str)] = &[
+    (
+        "diff",
+        diff::run,
+        "Show changes between commits, commit and working tree, etc",
+    ),
+    ("log", log::log, "Show commit logs"),
+    ("rev-list", log::rev_list, "List commits, the newest first"),
+    ("shortlog", log::shortlog, "Summarize the output of git log"),
+    ("show", log::show, "Show various types of objects"),
+    ("status", status::run, "Show the working tree status"),
+];
 
 /// Sets a variable for this program and for those that it starts.
 fn set(name: &str, value: &str) {

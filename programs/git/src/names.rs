@@ -1,5 +1,10 @@
 //! How names of files and commands are compared and shown.
 
+use std::{
+    collections::HashMap,
+    hash::{Hash, Hasher},
+};
+
 use gix::bstr::{BStr, BString, ByteSlice};
 
 /// How many letters have to change to turn one word into the other. Two that changed places
@@ -79,41 +84,51 @@ pub fn relative(name: &BStr, prefix: &BStr) -> BString {
 /// What `similarity` gives for equal contents.
 pub const MOST_ALIKE: u32 = 60000;
 
-/// How much of a file is still there in another, as Git measures it: both are cut into lines,
-/// or pieces of 64 bytes, and those that are in both are counted by their size.
-pub fn similarity(before: &[u8], after: &[u8]) -> u32 {
-    use std::collections::HashMap;
-    let is_text = |data: &[u8]| !data.iter().take(8000).any(|byte| *byte == 0);
-    fn pieces(data: &[u8], is_text: bool) -> HashMap<Vec<u8>, usize> {
-        let mut found: HashMap<Vec<u8>, usize> = HashMap::new();
-        let mut piece = Vec::new();
-        for (at, byte) in data.iter().copied().enumerate() {
-            // The end of a line is the same on all systems.
-            if is_text && byte == b'\r' && data.get(at + 1) == Some(&b'\n') {
-                continue;
-            }
-            piece.push(byte);
-            if piece.len() == 64 || byte == b'\n' {
-                let len = piece.len();
-                *found.entry(std::mem::take(&mut piece)).or_default() += len;
-            }
+/// Cuts a file into lines, or pieces of 64 bytes if they are longer, and gives the bytes that
+/// are in equal ones.
+pub fn pieces(data: &[u8]) -> HashMap<u64, usize> {
+    let is_text = !data.iter().take(8000).any(|byte| *byte == 0);
+    let mut found = HashMap::new();
+    let mut piece = Vec::with_capacity(64);
+    let mut add = |piece: &mut Vec<u8>| {
+        let mut hasher = std::hash::DefaultHasher::new();
+        piece.hash(&mut hasher);
+        *found.entry(hasher.finish()).or_default() += piece.len();
+        piece.clear();
+    };
+    for (at, byte) in data.iter().copied().enumerate() {
+        // The end of a line is the same on all systems.
+        if is_text && byte == b'\r' && data.get(at + 1) == Some(&b'\n') {
+            continue;
         }
-        if !piece.is_empty() {
-            let len = piece.len();
-            *found.entry(piece).or_default() += len;
+        piece.push(byte);
+        if piece.len() == 64 || byte == b'\n' {
+            add(&mut piece);
         }
-        found
     }
-    let largest = before.len().max(after.len());
-    if largest == 0 {
+    if !piece.is_empty() {
+        add(&mut piece);
+    }
+    found
+}
+
+/// How much of a file is still there in another, as Git measures it. `most` is the size of the
+/// larger one.
+pub fn score(before: &HashMap<u64, usize>, after: &HashMap<u64, usize>, most: u64) -> u32 {
+    if most == 0 {
         return MOST_ALIKE;
     }
-    let after = pieces(after, is_text(after));
-    let copied: usize = pieces(before, is_text(before))
-        .into_iter()
-        .map(|(piece, size)| size.min(after.get(&piece).copied().unwrap_or(0)))
+    let copied: usize = before
+        .iter()
+        .map(|(piece, size)| (*size).min(after.get(piece).copied().unwrap_or(0)))
         .sum();
-    u32::try_from(copied as u64 * u64::from(MOST_ALIKE) / largest as u64).unwrap_or(MOST_ALIKE)
+    u32::try_from(copied as u64 * u64::from(MOST_ALIKE) / most).unwrap_or(MOST_ALIKE)
+}
+
+/// Like `score`, for two contents.
+pub fn similarity(before: &[u8], after: &[u8]) -> u32 {
+    let most = before.len().max(after.len()) as u64;
+    score(&pieces(before), &pieces(after), most)
 }
 
 #[cfg(test)]

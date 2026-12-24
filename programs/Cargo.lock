@@ -1722,6 +1722,7 @@ dependencies = [
 name = "ristux-git"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "gix",
  "libc",
  "ristux-programs",

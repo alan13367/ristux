@@ -11,6 +11,16 @@ pub struct Known {
     /// marked with `=`, and one that can be left out with `?`. A long name that starts with `!`
     /// cannot be turned off.
     pub options: &'static str,
+    pub style: Style,
+}
+
+/// How a command complains about what it does not know.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Style {
+    Usual,
+    /// Like `git log`, which reads its options in another way.
+    Log,
+    Diff,
 }
 
 /// An option as it was given. Its name is the long one, if it has one.
@@ -21,12 +31,14 @@ pub struct Given {
     pub value: Option<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Words {
     pub options: Vec<Given>,
     pub operands: Vec<String>,
     /// How many operands came before `--`, if there was one.
     pub before_dashes: Option<usize>,
+    /// How many options came before each operand.
+    pub places: Vec<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -78,6 +90,14 @@ impl Known {
         Stop::Status(129)
     }
 
+    fn unknown(&self, what: &str, word: &str) -> Stop {
+        match self.style {
+            Style::Usual => self.wrong(&format!("unknown {what}")),
+            Style::Diff => self.wrong(&format!("invalid option: {word}")),
+            Style::Log => Stop::Fatal(format!("unrecognized argument: {word}")),
+        }
+    }
+
     pub fn read(&self, words: &[String]) -> Result<Words> {
         let choices = self.choices();
         let mut found = Words::default();
@@ -86,6 +106,9 @@ impl Known {
             if word == "--" {
                 found.before_dashes = Some(found.operands.len());
                 found.operands.extend(words.cloned());
+                found
+                    .places
+                    .resize(found.operands.len(), found.options.len());
                 break;
             }
             if let Some(long) = word.strip_prefix("--") {
@@ -94,6 +117,7 @@ impl Known {
                 self.letters(&choices, &word[1..], &mut words, &mut found.options)?;
             } else {
                 found.operands.push(word.clone());
+                found.places.push(found.options.len());
             }
         }
         Ok(found)
@@ -136,9 +160,11 @@ impl Known {
                 matching.push((choice, false));
             }
         }
+        // The same option can be there for two letters.
+        matching.dedup_by(|one, other| one.0.name == other.0.name && one.1 == other.1);
         let (choice, is_on) = match matching[..] {
             [found] => found,
-            [] => return Err(self.wrong(&format!("unknown option `{name}'"))),
+            [] => return Err(self.unknown(&format!("option `{name}'"), &format!("--{word}"))),
             [(first, first_is_on), (second, second_is_on), ..] => {
                 let show = |choice: &Choice, is_on: bool| match is_on {
                     true => format!("--{}", choice.name),
@@ -158,6 +184,9 @@ impl Known {
             }
             (Value::Needed, None, true) => match words.next() {
                 Some(value) => Some(value.clone()),
+                None if self.style == Style::Log => {
+                    return Err(Stop::Fatal(format!("Option '--{name}' requires a value")));
+                }
                 None => {
                     return Err(Stop::Error(
                         format!("option `{name}' requires a value"),
@@ -205,7 +234,8 @@ impl Known {
                     println!("usage: {}", self.usage);
                     return Err(Stop::Status(129));
                 }
-                return Err(self.wrong(&format!("unknown switch `{letter}'")));
+                let shown = format!("-{letter}{}", rest.as_str());
+                return Err(self.unknown(&format!("switch `{letter}'"), &shown));
             };
             let attached = Some(rest.as_str().to_owned()).filter(|rest| !rest.is_empty());
             let value = match choice.value {
@@ -265,6 +295,7 @@ mod tests {
     const KNOWN: Known = Known {
         usage: "git test",
         options: "a/all m/message= /amend /no-edit S/gpg-sign? n/!max-count= #/!max-count= v",
+        style: Style::Usual,
     };
 
     fn read(line: &str) -> Result<Words> {

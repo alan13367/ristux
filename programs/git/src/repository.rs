@@ -386,3 +386,58 @@ impl Git {
         Ok(names::similarity(&one.data, &other.data) * 100 / names::MOST_ALIKE)
     }
 }
+
+/// An extended regular expression, as `git log -E` and others take them.
+pub fn extended_pattern(pattern: &str, ignore_case: bool) -> Result<ristux_programs::regex::Regex> {
+    use ristux_programs::regex::{Options, Regex, Syntax};
+    let options = Options {
+        syntax: Syntax::Extended,
+        ignore_case,
+        ..Default::default()
+    };
+    Regex::new(pattern.as_bytes(), options).or_else(|why| fatal(format!("invalid regex: {why}")))
+}
+
+/// Reads a time such as `yesterday` or `2026-01-02`. What it does not understand means now, as
+/// in Git.
+pub fn time(text: &str) -> i64 {
+    let now = ristux_programs::dates::now();
+    if let Ok(time) = gix::date::parse(
+        text,
+        gix::date::ZonedDateTime::try_from(std::time::SystemTime::now()).ok(),
+    ) {
+        return time.seconds;
+    }
+    now
+}
+
+impl Git {
+    /// The versions of a file with a conflict, with the file as it is now.
+    pub fn sides_of_conflict(
+        &self,
+        pair: &crate::changes::Pair,
+    ) -> Result<Option<crate::combined::Joined>> {
+        let index = self.repo.index_or_empty()?;
+        let mut parents = Vec::new();
+        for stage in [
+            gix::index::entry::Stage::Ours,
+            gix::index::entry::Stage::Theirs,
+        ] {
+            let entry = index.entry_by_path_and_stage(pair.path(), stage);
+            parents.push(entry.map(|entry| crate::changes::Side {
+                path: pair.path().to_owned(),
+                mode: entry.mode.bits(),
+                id: Some(entry.id),
+            }));
+        }
+        let result = pair.new.clone().filter(|side| side.mode != 0);
+        if parents.iter().any(Option::is_none) {
+            return Ok(None);
+        }
+        Ok(Some(crate::combined::Joined {
+            parents,
+            result,
+            letters: "MM".into(),
+        }))
+    }
+}

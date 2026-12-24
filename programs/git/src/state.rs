@@ -98,6 +98,20 @@ impl State {
         Ok(state)
     }
 
+    /// Only what differs between the index and the files.
+    pub fn of_files(git: &Git) -> Result<Self> {
+        let status = git
+            .repo
+            .status(gix::progress::Discard)?
+            .untracked_files(UntrackedFiles::None)
+            .index_worktree_rewrites(None);
+        let mut state = Self::default();
+        for item in status.into_index_worktree_iter(Vec::<BString>::new())? {
+            state.add_unstaged(item?);
+        }
+        Ok(state)
+    }
+
     fn add_staged(&mut self, change: IndexChange) {
         let kind = |mode: gix::index::entry::Mode| mode.bits() & 0o170000;
         let (letter, path, from, before, after) = match change {

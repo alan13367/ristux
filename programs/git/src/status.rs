@@ -12,7 +12,7 @@ use crate::{
     repository::{Git, Head},
     state::{Change, State, Untracked},
     stop::{Result, fatal},
-    words::Known,
+    words::{Known, Style},
 };
 
 const KNOWN: Known = Known {
@@ -20,6 +20,7 @@ const KNOWN: Known = Known {
     options: "v/verbose s/short b/branch /show-stash /ahead-behind /porcelain? /long z/null \
               u/untracked-files? /ignored? /ignore-submodules? /column? /no-renames \
               M/find-renames?",
+    style: Style::Usual,
 };
 
 pub fn run(words: &[String]) -> Result {
