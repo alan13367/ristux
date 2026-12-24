@@ -125,6 +125,8 @@ The shell itself only builds on Linux and Ristux.
 - `stat --format=%N` shows the name without quotes.
 - `cat` and others of coreutils show errors about missing files at the end.
 - `date -d '12:00 +2 hours'` adds two hours. GNU `date` takes the `+2` as a time zone.
+  When the clock shows an hour twice, `date -d '02:30 CET'` takes the first one.
+- `find -printf %TZ` writes the offset, such as `+05:30`, and not the name of the zone.
 - `ss` shows queues of 0 for sockets that wait for connections, and has no Unix sockets.
 - `find` has no `-used`, and `xargs` no `--show-limits` or `--process-slot-var`.
 - `tar` stores the files of a directory sorted by name.
@@ -155,4 +157,3 @@ The shell itself only builds on Linux and Ristux.
   output never goes to a pager by itself. `apply -N` keeps the other entries of the index,
   and `apply -R` restores the mode of a deleted program, which Git does not.
 - There is no `zstd`, `dc`, `zgrep`, `who`, `top`, or `man`.
-- Local time is UTC.

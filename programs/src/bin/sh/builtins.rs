@@ -446,9 +446,9 @@ fn print_once(
                 let time = match arguments.next().map(|text| whole_number(text).0) {
                     None | Some(-1) => now(),
                     Some(-2) => now(),
-                    Some(time) => time.clamp(i32::MIN.into(), 1 << 40) as i64,
+                    Some(time) => time.clamp(-1 << 40, 1 << 48) as i64,
                 };
-                let parts = ristux_programs::dates::parts(time, false);
+                let parts = shell.local_time(time);
                 output.extend(spec.text(&ristux_programs::dates::format(form, time, &parts)));
             }
             _ => {

@@ -61,6 +61,7 @@ mod text;
 mod thread;
 mod unwind;
 mod users;
+mod zones;
 
 /// The error in the result of a system call.
 fn error_of(result: isize) -> Option<c_int> {

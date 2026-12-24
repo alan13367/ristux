@@ -1,11 +1,11 @@
-//! Dates, and the times of files. There are no time zones yet, so local time is UTC.
+//! Dates, and the times of files.
 
 use core::{prelude::rust_2021::*, ptr};
 
-use super::fail;
+use super::{fail, zones};
 use crate::*;
 
-const DAY: i64 = 24 * 60 * 60;
+pub const DAY: i64 = 24 * 60 * 60;
 /// Days in 400 years, after which the calendar repeats.
 const ERA: i64 = 146_097;
 /// Days from the first of March in the year 0 to 1970.
@@ -13,7 +13,7 @@ const EPOCH: i64 = 719_468;
 
 /// The year, month, and day for a number of days since 1970. This counts years from March,
 /// so that a leap day is the last one.
-fn date(days: i64) -> (i64, i64, i64) {
+pub fn date(days: i64) -> (i64, i64, i64) {
     let days = days + EPOCH;
     let era = days.div_euclid(ERA);
     let day_of_era = days.rem_euclid(ERA);
@@ -27,7 +27,7 @@ fn date(days: i64) -> (i64, i64, i64) {
 }
 
 /// The number of days since 1970, for a month from 0 to 11 and a day that need not be in it.
-fn days(year: i64, month: i64, day: i64) -> i64 {
+pub fn days(year: i64, month: i64, day: i64) -> i64 {
     let year = year - i64::from(month < 2);
     let month = (month + 10) % 12;
     let era = year.div_euclid(400);
@@ -66,19 +66,34 @@ pub unsafe extern "C" fn gmtime_r(time: *const time_t, result: *mut tm) -> *mut 
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn localtime_r(time: *const time_t, result: *mut tm) -> *mut tm {
-    gmtime_r(time, result)
+    let zone = zones::kind_at(*time);
+    let Some(shown) = (*time).checked_add(zone.offset) else {
+        fail(EOVERFLOW);
+        return ptr::null_mut();
+    };
+    if gmtime_r(&shown, result).is_null() {
+        return ptr::null_mut();
+    }
+    (*result).tm_isdst = zone.is_summer.into();
+    (*result).tm_gmtoff = zone.offset;
+    (*result).tm_zone = zone.name;
+    result
+}
+
+/// What clocks show, in seconds since 1970. The fields may be out of their ranges.
+fn shown(given: &tm) -> i64 {
+    let month = i64::from(given.tm_mon);
+    let year = 1900 + i64::from(given.tm_year) + month.div_euclid(12);
+    days(year, month.rem_euclid(12), i64::from(given.tm_mday)) * DAY
+        + i64::from(given.tm_hour) * 3600
+        + i64::from(given.tm_min) * 60
+        + i64::from(given.tm_sec)
 }
 
 /// The fields may be out of their ranges, and are right afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn timegm(parts: *mut tm) -> time_t {
-    let given = &*parts;
-    let month = i64::from(given.tm_mon);
-    let year = 1900 + i64::from(given.tm_year) + month.div_euclid(12);
-    let time = days(year, month.rem_euclid(12), i64::from(given.tm_mday)) * DAY
-        + i64::from(given.tm_hour) * 3600
-        + i64::from(given.tm_min) * 60
-        + i64::from(given.tm_sec);
+    let time = shown(&*parts);
     if gmtime_r(&time, parts).is_null() {
         return -1;
     }
@@ -87,7 +102,15 @@ pub unsafe extern "C" fn timegm(parts: *mut tm) -> time_t {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mktime(parts: *mut tm) -> time_t {
-    timegm(parts)
+    let is_summer = match (*parts).tm_isdst {
+        ..0 => None,
+        given => Some(given != 0),
+    };
+    let time = zones::time_of(shown(&*parts), is_summer);
+    if localtime_r(&time, parts).is_null() {
+        return -1;
+    }
+    time
 }
 
 /// Sets the times of a file. Without times, this is now.

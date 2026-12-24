@@ -115,6 +115,8 @@ mod c {
     }
 
     unsafe extern "C" {
+        pub fn localtime_r(time: *const i64, date: *mut Date) -> *mut Date;
+        pub fn mktime(date: *mut Date) -> i64;
         pub fn getifaddrs(list: *mut *mut Interface) -> c_int;
         pub fn freeifaddrs(list: *mut Interface);
         pub fn malloc(size: usize) -> *mut u8;
@@ -1082,6 +1084,83 @@ fn check_environment(checks: &mut Checks) {
     checks.that("the user is known", env::var("PATH").is_ok());
 }
 
+/// The local time in several zones, from the files of the system and from rules.
+fn check_dates(checks: &mut Checks) {
+    let local = |time: i64| {
+        let mut date = c::Date::default();
+        // SAFETY: both addresses are valid for the call.
+        let result = unsafe { c::localtime_r(&time, &mut date) };
+        (!result.is_null()).then_some(date)
+    };
+    let shown = |time: i64| {
+        local(time).map_or("nothing".to_owned(), |date| {
+            let [_, minute, hour, day, month, year, ..] = date.parts;
+            format!(
+                "{}-{:02}-{day:02} {hour:02}:{minute:02} {} {}",
+                i64::from(year) + 1900,
+                month + 1,
+                text(date.zone as *const c_char),
+                date.is_summer
+            )
+        })
+    };
+    let before = env::var_os("TZ");
+    // SAFETY: no other thread uses the environment now, here and below.
+    let set = |zone: &str| unsafe { env::set_var("TZ", zone) };
+    const SUMMER: i64 = 1_782_900_000;
+    const WINTER: i64 = 1_798_100_000;
+    for (zone, time, expected) in [
+        ("Europe/Madrid", SUMMER, "2026-07-01 12:00 CEST 1"),
+        ("Europe/Madrid", WINTER, "2026-12-24 09:13 CET 0"),
+        (":America/New_York", SUMMER, "2026-07-01 06:00 EDT 1"),
+        ("Asia/Kolkata", SUMMER, "2026-07-01 15:30 IST 0"),
+        ("Australia/Sydney", WINTER, "2026-12-24 19:13 AEDT 1"),
+        // Before the first change, Madrid had the time of its own place.
+        ("Europe/Madrid", -3_000_000_000, "1874-12-07 18:25 LMT 0"),
+        // Long after the last entry in the file.
+        ("Europe/Madrid", 32_503_680_000, "3000-01-01 01:00 CET 0"),
+        ("CET-1CEST,M3.5.0,M10.5.0/3", SUMMER, "2026-07-01 12:00 CEST 1"),
+        ("<+0330>-3:30", 0, "1970-01-01 03:30 +0330 0"),
+        ("UTC", SUMMER, "2026-07-01 10:00 UTC 0"),
+        ("", SUMMER, "2026-07-01 10:00 UTC 0"),
+        // These are no zones: a directory, a text, and a file of something else.
+        ("Europe", SUMMER, "2026-07-01 10:00 UTC 0"),
+        ("Nowhere/City", SUMMER, "2026-07-01 10:00 UTC 0"),
+        ("/etc/passwd", SUMMER, "2026-07-01 10:00 UTC 0"),
+        ("Europe/Madrid", i64::MAX, "nothing"),
+    ] {
+        set(zone);
+        checks.is(&format!("{time} in {zone:?}"), shown(time), expected.into());
+    }
+
+    set("Europe/Madrid");
+    // A day, an hour, a minute, and whether it is in summer time.
+    let time_of = |month: c_int, day: c_int, hour: c_int, minute: c_int, is_summer: c_int| {
+        let mut date = c::Date {
+            parts: [0, minute, hour, day, month - 1, 126, 0, 0],
+            is_summer,
+            ..c::Date::default()
+        };
+        // SAFETY: the address is valid for the call.
+        let time = unsafe { c::mktime(&mut date) };
+        (time, date.parts[2], date.is_summer)
+    };
+    checks.is("mktime", time_of(7, 1, 12, 0, -1), (SUMMER, 12, 1));
+    checks.is("mktime with too much", time_of(6, 31, 11, 60, -1), (SUMMER, 12, 1));
+    // On the 25th of October, 02:30 comes twice. On the 29th of March it never comes.
+    checks.is("the first of two", time_of(10, 25, 2, 30, 1), (1_792_888_200, 2, 1));
+    checks.is("the second of two", time_of(10, 25, 2, 30, 0), (1_792_891_800, 2, 0));
+    checks.is("a skipped hour", time_of(3, 29, 2, 30, -1), (1_774_747_800, 3, 1));
+    checks.is("winter time in summer", time_of(7, 1, 12, 0, 0), (SUMMER + 3600, 13, 1));
+    // SAFETY: as above.
+    unsafe {
+        match before {
+            Some(before) => env::set_var("TZ", before),
+            None => env::remove_var("TZ"),
+        }
+    }
+}
+
 fn check_files(checks: &mut Checks) {
     let directory = env::temp_dir().join(format!("std_check.{}", std::process::id()));
     let _ = fs::remove_dir_all(&directory);
@@ -1621,6 +1700,7 @@ fn main() -> ExitCode {
     check_locks(&mut checks);
     check_fork(&mut checks);
     check_environment(&mut checks);
+    check_dates(&mut checks);
     check_files(&mut checks);
     check_processes(&mut checks);
     check_network(&mut checks);

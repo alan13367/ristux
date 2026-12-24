@@ -363,10 +363,16 @@ pub fn now() -> (i64, i32) {
 
 /// Reads a time that has to be right, such as `@1700000000 +0100` or `2026-01-02 03:04:05`.
 pub fn exact_time(text: &str) -> Option<(i64, i32)> {
-    let text = text.trim();
+    let text = text.trim().trim_start_matches('@');
     let zoned = gix::date::ZonedDateTime::try_from(std::time::SystemTime::now()).ok();
-    let found = gix::date::parse(text.trim_start_matches('@'), zoned).ok()?;
-    let minutes = found.offset / 60;
+    let found = gix::date::parse(text, zoned).ok()?;
+    let is_number = text.bytes().all(|byte| byte.is_ascii_digit());
+    let offset = match is_number {
+        // Nothing in it says where, so it is here.
+        true => ristux_programs::dates::parts(found.seconds, false).tm_gmtoff as i32,
+        false => found.offset,
+    };
+    let minutes = offset / 60;
     Some((found.seconds, minutes / 60 * 100 + minutes % 60))
 }
 

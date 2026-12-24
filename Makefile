@@ -98,15 +98,17 @@ RUST_OVERLAY_INPUTS := $(shell find $(RUST_OVERLAY_TREE) -type f -not -path '*/p
 RISTUX_STD_DIR := build/ristux-std
 RISTUX_STD_STAMP := build/ristux-std.stamp
 PROGRAMS_STAMP := build/programs.stamp
-PROGRAMS_INPUTS := $(shell find programs userland/src/disk_install -type f -not -path 'programs/target/*' 2>/dev/null)
+PROGRAMS_INPUTS := userland/src/keyboards.rs $(shell find programs userland/src/disk_install -type f -not -path 'programs/target/*' 2>/dev/null)
 PORTS_STAMP := build/ports.stamp
 PORTS_INPUTS := $(shell find toolchain/ports programs/regex -type f 2>/dev/null)
 FOR_RISTUX_INPUTS := scripts/build_for_ristux.sh userland/src/bin/ristux_ld.rs scripts/drop_stale_rust_target.sh scripts/lib/ristux_rustc.sh scripts/lib/no_c.sh
 CA_CERTIFICATES := build/ca-certificates.crt
+TIME_ZONES := build/zoneinfo
+TIME_ZONES_STAMP := build/zoneinfo.stamp
 # How Cargo talks to other computers with Git.
 TRANSPORTS_STAMP := build/transports.stamp
 TRANSPORTS_INPUTS := $(shell find toolchain/ristux-ssh -type f 2>/dev/null)
-ROOTFS_INPUTS := $(ROOTFS_MANIFEST) rootfs/etc/os-release rootfs/etc/hosts rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO) $(RUST_STD_PROBE_ELF) $(RUST_STD_CHECK_ELF) $(RUST_STD_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS) $(PROGRAMS_STAMP) $(PORTS_STAMP) $(TRANSPORTS_STAMP) $(CA_CERTIFICATES)
+ROOTFS_INPUTS := $(ROOTFS_MANIFEST) rootfs/etc/os-release rootfs/etc/hosts rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO) $(RUST_STD_PROBE_ELF) $(RUST_STD_CHECK_ELF) $(RUST_STD_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS) $(PROGRAMS_STAMP) $(PORTS_STAMP) $(TRANSPORTS_STAMP) $(CA_CERTIFICATES) $(TIME_ZONES_STAMP)
 
 .PHONY: all programs ports update-port build check-rust-version rootfs disk check-multiboot iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-installed run-headless run-ssh smoke quick quick-% rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 debug test clean
 
@@ -200,6 +202,12 @@ $(CA_CERTIFICATES): programs/examples/ca_certificates.rs programs/Cargo.lock
 	$(CARGO) run --quiet --locked --release --manifest-path programs/Cargo.toml --target-dir build/programs/host \
 		--target "$$($(RUSTC) --print host-tuple)" --example ca_certificates > $@.part
 	mv $@.part $@
+
+$(TIME_ZONES_STAMP): programs/examples/time_zones.rs programs/Cargo.lock
+	mkdir -p $(@D)
+	$(CARGO) run --quiet --locked --release --manifest-path programs/Cargo.toml --target-dir build/programs/host \
+		--target "$$($(RUSTC) --print host-tuple)" --example time_zones $(TIME_ZONES)
+	touch $@
 
 
 $(ROOTFS_BUILDER): tools/build_rootfs.rs tools/package_archive.rs tools/manifest_vars.rs Makefile

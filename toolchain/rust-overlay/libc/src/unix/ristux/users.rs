@@ -58,6 +58,13 @@ impl Text {
         unsafe { core::slice::from_raw_parts(self.start, self.len) }
     }
 
+    /// The contents, which stay in memory until the program ends.
+    pub fn keep(self) -> &'static [u8] {
+        let text = core::mem::ManuallyDrop::new(self);
+        // SAFETY: nobody frees them.
+        unsafe { &*ptr::from_ref(text.bytes()) }
+    }
+
     /// The parts of each line, if there are as many as there should be.
     fn records<const PARTS: usize>(&self) -> impl Iterator<Item = [&[u8]; PARTS]> {
         self.bytes()

@@ -1,0 +1,57 @@
+# Local time in several places. These programs find the zone in different ways.
+$ export TZ=Europe/Madrid; date -d @1782900000 '+%F %T %Z %z'; date -d @1798100000 '+%F %T %Z %z'
+  2026-07-01 12:00:00 CEST +0200
+  2026-12-24 09:13:20 CET +0100
+$ TZ=Asia/Kolkata date -d @1782900000 '+%F %T %Z %:z'; TZ=UTC0 date -d @0 +%T%Z; TZ= date -d @0 +%T
+  2026-07-01 15:30:00 IST +05:30
+  00:00:00UTC
+  00:00:00
+$ TZ=America/New_York date -d '2026-07-01 12:00' +%s; date -d 'TZ="Asia/Tokyo" 2026-07-01 12:00' +%s
+  1782921600
+  1782874800
+$ TZ=Europe/Madrid date -d '2026-07-01 12:00 +0530' +%s; TZ=CET-1CEST,M3.5.0,M10.5.0/3 date -d @1782900000 '+%T %z'
+  1782887400
+  12:00:00 +0200
+$ export TZ=Europe/Madrid; printf '%(%F %T %Z %z)T\n' 1782900000 1798100000 -3000000000
+  2026-07-01 12:00:00 CEST +0200
+  2026-12-24 09:13:20 CET +0100
+  1874-12-07 18:25:16 LMT -0014
+$ printf '%(%T)T ' 1782900000; TZ=America/New_York; printf '%(%T %Z)T ' 1782900000; TZ=Asia/Tokyo; printf '%(%T %Z)T\n' 1782900000
+  10:00:00 06:00:00 EDT 19:00:00 JST
+$ export TZ=Australia/Sydney; touch -d @1782900000 a; stat -c %y a; ls -l --time-style=full-iso a | cut -d' ' -f6-
+  2026-07-01 20:00:00.000000000 +1000
+  2026-07-01 20:00:00.000000000 +1000 a
+$ export TZ=Asia/Kolkata; touch -t 202607011200 a; stat -c %Y a; date -r a '+%F %T'; find a -printf '%TY-%Tm-%Td %TH:%TM %Tz\n'
+  1782887400
+  2026-07-01 12:00:00
+  2026-07-01 12:00 +0530
+$ export TZ=America/New_York; touch -d '2026-07-01 12:00' a; TZ=Europe/Madrid ls -l --time-style=+%H:%M a | cut -d' ' -f6
+  18:00
+$ export TZ=America/New_York; awk 'BEGIN{print strftime("%F %T %Z", 1782900000); print mktime("2026 07 01 06 00 00"); print strftime("%T", 0, 1)}'
+  2026-07-01 06:00:00 EDT
+  1782900000
+  00:00:00
+$ export TZ=Europe/Madrid; jq -n '1782900000 | localtime | mktime, (1782900000 | strflocaltime("%H:%M")), (1782900000 | todate)'
+  1782907200
+  "12:00"
+  "2026-07-01T10:00:00Z"
+$ export TZ=Europe/Madrid; touch -d @1782900000 a; tar -cf a.tar a; tar -tvf a.tar | awk '{print $4, $5}'
+  2026-07-01 12:00
+$ export TZ=Europe/Madrid; echo x > a; echo y > b; touch -d @1782900000 a b; diff -u a b | head -2
+  --- a	2026-07-01 12:00:00.000000000 +0200
+  +++ b	2026-07-01 12:00:00.000000000 +0200
+$ export TZ=America/New_York; git init -q; git -c user.name=A -c user.email=a@b commit -q --allow-empty -m x --date=1782900000; git log -1 --format=%ad; TZ=Asia/Tokyo git log -1 --format=%ad --date=local
+  Wed Jul 1 06:00:00 2026 -0400
+  Wed Jul 1 19:00:00 2026
+$ export TZ=Europe/Madrid; touch -d '2026-10-25 01:59:59 UTC' a; ls -l --time-style='+%T %Z' a | cut -d' ' -f6-7; find . -name a -newermt '2026-10-25 02:30' | wc -l
+  02:59:59 CET
+  1
+$ unset TZ; TZ=Asia/Tokyo; printf '%(%T %Z)T ' 0; export TZ; printf '%(%T %Z)T ' 0; TZ=America/New_York printf '%(%T %Z)T ' 0; f() { local TZ=UTC; printf '%(%T %Z)T ' 0; }; f; printf '%(%T %Z)T\n' 0
+  00:00:00 UTC 09:00:00 JST 19:00:00 EST 00:00:00 UTC 09:00:00 JST
+$ export TZ=America/New_York; git init -q; for d in 1782900000 @1782900000 "2026-07-01 12:00" "2026-01-01 12:00" "1782900000 +0530" "2026-07-01 12:00 +0100"; do GIT_COMMITTER_DATE="$d" git -c user.name=A -c user.email=a@b commit -q --allow-empty -m x --date="$d"; git log -1 --format="%ad | %cd"; done
+  Wed Jul 1 06:00:00 2026 -0400 | Wed Jul 1 06:00:00 2026 -0400
+  Wed Jul 1 06:00:00 2026 -0400 | Wed Jul 1 06:00:00 2026 -0400
+  Wed Jul 1 12:00:00 2026 -0400 | Wed Jul 1 12:00:00 2026 -0400
+  Thu Jan 1 12:00:00 2026 -0500 | Thu Jan 1 12:00:00 2026 -0500
+  Wed Jul 1 15:30:00 2026 +0530 | Wed Jul 1 15:30:00 2026 +0530
+  Wed Jul 1 12:00:00 2026 +0100 | Wed Jul 1 12:00:00 2026 +0100

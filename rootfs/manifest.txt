@@ -248,6 +248,8 @@ link /usr/bin/env /bin/env
 # Whom to trust about the names of servers.
 file /etc/ssl/certs/ca-certificates.crt ../build/ca-certificates.crt
 link /etc/ssl/cert.pem certs/ca-certificates.crt
+package-tree tzdata 2026f ../build/zoneinfo /usr/share/zoneinfo
+link /etc/localtime /usr/share/zoneinfo/Etc/UTC
 
 file /etc/os-release etc/os-release
 file /etc/hosts etc/hosts
@@ -289,6 +291,7 @@ file /usr/share/testdata/commands/search.txt testdata/commands/search.txt
 file /usr/share/testdata/commands/shell.txt testdata/commands/shell.txt
 file /usr/share/testdata/commands/small.txt testdata/commands/small.txt
 file /usr/share/testdata/commands/text.txt testdata/commands/text.txt
+file /usr/share/testdata/commands/zones.txt testdata/commands/zones.txt
 file /usr/share/testdata/ssh-smoke-id_ed25519 testdata/ssh-smoke-id_ed25519
 file /usr/share/testdata/ssh-smoke-id_ed25519.pub testdata/ssh-smoke-id_ed25519.pub
 package-archive base-files 0.1.0 ../build/packages/base-files.tar.gz /

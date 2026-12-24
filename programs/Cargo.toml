@@ -19,6 +19,7 @@ rustls-graviola = "0.4.6"
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+jiff-tzdb = "1"
 webpki-root-certs = "1"
 
 [profile.release]

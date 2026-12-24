@@ -1679,6 +1679,7 @@ version = "0.1.0"
 dependencies = [
  "bzip2",
  "flate2",
+ "jiff-tzdb",
  "libc",
  "lzma-rust2",
  "memchr",

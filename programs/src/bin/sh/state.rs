@@ -4,7 +4,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
     ffi::CString,
-    os::unix::ffi::OsStringExt,
+    os::unix::ffi::{OsStrExt, OsStringExt},
     rc::Rc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -707,6 +707,20 @@ impl Shell {
     }
 
     /// The value of a variable, also of one that changes by itself.
+    /// The parts of a time, in the zone that the exported variable `TZ` names.
+    pub fn local_time(&mut self, time: i64) -> libc::tm {
+        let zone = self.variable("TZ").filter(|zone| zone.is_exported);
+        let zone = zone.and_then(Variable::text).map(<[u8]>::to_vec);
+        // SAFETY: the shell has no other threads.
+        unsafe {
+            match zone {
+                Some(zone) => std::env::set_var("TZ", std::ffi::OsStr::from_bytes(&zone)),
+                None => std::env::remove_var("TZ"),
+            }
+        }
+        ristux_programs::dates::parts(time, false)
+    }
+
     pub fn variable(&mut self, name: &str) -> Option<&Variable> {
         if name.as_bytes().first().is_some_and(u8::is_ascii_uppercase) {
             self.refresh(name);

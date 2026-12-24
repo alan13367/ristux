@@ -1261,13 +1261,9 @@ impl Shell {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
             };
-            let time = |format: &str| {
+            let mut time = |format: &str| {
                 let now = now().as_secs() as i64;
-                ristux_programs::dates::format(
-                    format.as_bytes(),
-                    now,
-                    &ristux_programs::dates::parts(now, false),
-                )
+                ristux_programs::dates::format(format.as_bytes(), now, &self.local_time(now))
             };
             let Some(letter) = bytes.next() else {
                 result.push(b'\\');
