@@ -56,6 +56,22 @@ pub unsafe extern "C" fn strncmp(a: *const c_char, b: *const c_char, limit: size
     0
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn tolower(byte: c_int) -> c_int {
+    match byte {
+        0x41..=0x5a => byte + 0x20,
+        _ => byte,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn toupper(byte: c_int) -> c_int {
+    match byte {
+        0x61..=0x7a => byte - 0x20,
+        _ => byte,
+    }
+}
+
 /// The texts of Linux for the numbers of errors.
 static ERRORS: [&core::ffi::CStr; 134] = [
     c"Success",

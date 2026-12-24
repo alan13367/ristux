@@ -26,7 +26,8 @@ Works today in QEMU, with BIOS boot and VirtIO devices:
   installer puts the system on a whole SATA or VirtIO disk, for UEFI and BIOS.
   See [utm.md](utm.md).
 - IPv4 networking with DHCP, UDP, and TCP.
-- A shell, a `vi`-style editor, and about 80 command-line tools.
+- A shell that follows `bash`, a `vi`-style editor, and the usual commands of Linux,
+  with `rg`, `fd`, `jq`, and `curl` with HTTPS. See [commands.md](commands.md).
 - `rustc` and Cargo run inside the OS. See [toolchain.md](toolchain.md).
 
 It also boots to a shell on the screen in a virtual machine with UEFI firmware,
@@ -45,7 +46,7 @@ Ristux has not been tried on physical hardware.
 | Network | No IPv6. Cards are polled every 10 ms, which limits the speed and delays answers. With several cards, the one that has a cable at the start is used. Split packets are ignored, and TCP has no selective acknowledgments or keep-alive. |
 | CPU use | At most eight CPUs. The first one looks after the network and USB devices every 10 ms, also when nothing happens. The process table and the file system have one lock each. |
 | UNIX interfaces | No `inotify`, `mremap`, or real-time signals. |
-| Vector instructions | Programs can use SSE but not AVX, because the kernel does not save those registers. |
+| Vector instructions | Programs can use AVX and AVX2, but not AVX-512. |
 | Security | Addresses are not randomized. Group passwords (`/etc/gshadow`), ACLs, and capabilities do not exist: a process is root or it is not. |
 | Kernel image | The 512 MiB kernel heap is part of the image and must fit in one free range of low memory. |
 
@@ -259,13 +260,11 @@ What makes Ristux a good place for coding agents. The design and the reasons are
 [agents.md](agents.md). It starts when Phase 1 is done, and does not wait for the
 other phases except where noted. Each step is useful without the next one.
 
-1. **The usual commands, complete.** Agents, and people, type what they know from Linux.
-   Many tools have only a few options so far: `sed` does not know ranges of lines such as
-   `1,7d`, `grep` does not search directories, `find` runs no commands, `curl_lite`
-   prints the headers with the file, and there is no `time`. The shell does not accept a
-   loop on one line when somebody types it.
-   *Check:* a list of a few hundred ordinary command lines gives the same output on
-   Ristux as on Linux.
+1. **The usual commands, complete.** Done. Agents, and people, type what they know from
+   Linux. The commands come from uutils, ripgrep, fd, and jaq, or are written here with
+   `std`; [commands.md](commands.md) has the reasons and the known differences.
+   *Check:* 362 ordinary command lines give the same output on Ristux as on Debian
+   (`scripts/quick_fixture.sh commands`).
 2. **Yawl runs on Ristux**, with a model on another computer in the network. Still needs
    a `git` command, `cargo test`, which stops at the missing unwinding (see
    [toolchain.md](toolchain.md)), and a console font with box-drawing characters.
@@ -283,8 +282,8 @@ other phases except where noted. Each step is useful without the next one.
    commands, and crash reports. Small pieces that can be done at any time.
    *Check:* an agent that knows only `/etc/AGENTS.md` answers a fixed list of questions
    about the running system correctly.
-6. **Model service**, with keys, budgets, and nibble-rs as the local engine. Needs AVX2
-   support in the kernel, and HTTPS from Phase 5 for providers on the internet.
+6. **Model service**, with keys, budgets, and nibble-rs as the local engine. AVX2 and
+   TLS, which it needs, are there.
    *Check:* Yawl works with a local model in a sandbox without network, and the key of
    a provider cannot be found from inside a sandbox.
 7. **Control of the system**, with approval by the user on another virtual console.

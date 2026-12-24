@@ -1,0 +1,30 @@
+[package]
+name = "ristux-programs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# The commands that are written with the standard library. Those in `../userland` do without
+# it, because they also have to run where there is little room, such as in the installer.
+
+[dependencies]
+bzip2 = "0.6.1"
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+libc = "0.2"
+lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "encoder", "xz"] }
+memchr = "2"
+ristux-regex = { path = "regex" }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12"] }
+rustls-graviola = "0.4.6"
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+webpki-root-certs = "1"
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+strip = true
+
+[workspace]
+members = ["regex"]

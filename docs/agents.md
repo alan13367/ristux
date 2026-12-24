@@ -77,12 +77,13 @@ What it needs from Ristux:
 | A `git` command | Missing. Only the parts that Cargo uses exist, built on gix |
 | `mkfifo` | Done |
 | TCP that survives long streams and lost packets | Done |
-| HTTPS and host names, for providers on the internet | Names are done, HTTPS is missing |
+| HTTPS and host names, for providers on the internet | Done in `curl`; Yawl can use the same crates |
 | A console with box-drawing characters and more colours | The font has Latin letters only |
 
 `ring`, which does its cryptography, contains C and generated assembly. That breaks
 the rule that the default system has no C code, so Yawl needs another provider for
-`rustls`.
+`rustls`. `curl` in Ristux uses `graviola`, which has neither C nor a build step with
+assembler, and needs a processor with AVX2.
 
 The first version does not need HTTPS: Yawl can use a model on another computer in
 the same network over plain HTTP.
@@ -104,8 +105,7 @@ no dependencies, and it already has such a server. It needs from Ristux:
 
 - **More addresses.** A program has 512 MiB for `mmap` today, which is less than
   most models. This belongs to the memory step of Phase 1.
-- **AVX2.** The kernel saves only the SSE registers of a thread, so AVX is off. It
-  has to use `xsave`, with a size that depends on the CPU.
+- **AVX2.** Done: the kernel saves these registers with `xsave`.
 - Model files that are mapped and shared, so that they are loaded once, and large
   pages for them.
 

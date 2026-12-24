@@ -1,0 +1,25 @@
+diff -ru a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -417,6 +417,7 @@
+ name = "coreutils"
+ version = "0.13.0"
+ dependencies = [
++ "blake3",
+  "bytecount",
+  "clap",
+  "clap_complete",
+diff -ru a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -330,6 +330,10 @@
+ name = "tests"
+ path = "tests/tests.rs"
+ 
++[dependencies.blake3]
++version = "1"
++features = ["pure"]
++
+ [dependencies.arch]
+ version = "0.13.0"
+ optional = true

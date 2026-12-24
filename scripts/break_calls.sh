@@ -32,7 +32,7 @@ run() {
   local job="$1" command="$2" disk="$WORK/$1.img"
   cp -c "$DISK_IMAGE" "$disk" 2>/dev/null || cp "$DISK_IMAGE" "$disk"
   RISTUX_QUICK_REBUILD=0 ISO_IMAGE="$WORK/ristux.iso" DISK_IMAGE="$disk" \
-    QEMU_FLAGS="-m 2048M -smp 2 -cpu qemu64,+smep,+smap,+umip -nic none" \
+    QEMU_FLAGS="-m 2048M -smp 2 -cpu max -nic none" \
     RISTUX_QUICK_TIMEOUT=7200 RISTUX_QUICK_EXPECT_TIMEOUT=7000 \
     RISTUX_QUICK_SERIAL_LOG="$WORK/$job.serial" \
     scripts/quick_fixture.sh break-calls "$command" >"$WORK/$job.out" 2>&1 || true

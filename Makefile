@@ -9,7 +9,7 @@ GRUB_MKIMAGE ?= $(shell command -v grub-mkimage 2>/dev/null || command -v i686-e
 GRUB_BIOS_DIR ?= $(shell for d in /usr/lib/grub/i386-pc /usr/local/lib/grub/i386-pc /opt/homebrew/lib/grub/i386-pc $$(find /opt/homebrew/Cellar -path '*/lib/*/grub/i386-pc' -type d 2>/dev/null | sort -r); do if test -f "$$d/boot.img"; then printf '%s' "$$d"; break; fi; done)
 QEMU_IMG ?= qemu-img
 QEMU ?= qemu-system-x86_64
-QEMU_FLAGS ?= -m 2048M -smp 4 -cpu qemu64,+smep,+smap,+umip
+QEMU_FLAGS ?= -m 2048M -smp 4 -cpu max
 QEMU_DISPLAY ?= $(shell if $(QEMU) -display help 2>/dev/null | grep -qx cocoa; then printf '%s' '-display cocoa,zoom-to-fit=on'; fi)
 QEMU_KEYMAP ?= es
 QEMU_WINDOW_BOUNDS ?= 80,80,1360,820
@@ -51,81 +51,8 @@ USERLAND_RS_SRC := \
 	$(wildcard userland/src/*.rs) \
 	$(wildcard userland/src/bin/*.rs) \
 	targets/x86_64-unknown-ristux.json
-USERLAND_RS_BINS := init sh cat echo true false touch mount umount loadkeys login ristux_install fdisk id fs_check perm_check proc_check ipc_check tty_check net_check mem_check sys_check break_check chroot mkfifo sync su sudo passwd users sleep shutdown ping ip curl_lite loopback_check ssh_banner pty_shell_check sig_demo edit ansi_demo tar pkg ar pkgconf make toolchain rustc cargo rustdoc ristux_ld rust_host_probe rustc_metadata_probe stty cp mv ls mkdir rm chmod kill pwd udp grep printf test ln readlink wc head tail tee sort uniq basename dirname install env cut find xargs sed uname hostname tr date which cmp dd df seq expr yes diff awk patch gzip xz stat chown uptime free ps
+USERLAND_RS_BINS := init sh cat echo mount umount loadkeys login ristux_install fdisk fs_check perm_check proc_check ipc_check tty_check net_check mem_check sys_check break_check su sudo passwd users shutdown ping ip loopback_check ssh_banner pty_shell_check sig_demo edit ansi_demo pkg ar pkgconf make toolchain rustc cargo rustdoc ristux_ld rust_host_probe rustc_metadata_probe ls pwd udp uptime free ps
 USERLAND_RS_STAMP := build/userland/.rust-stamp
-USER_INIT_ELF := build/userland/init.elf
-USER_SH_ELF := build/userland/sh.elf
-USER_CAT_ELF := build/userland/cat.elf
-USER_ECHO_ELF := build/userland/echo.elf
-USER_TRUE_ELF := build/userland/true.elf
-USER_FALSE_ELF := build/userland/false.elf
-USER_TOUCH_ELF := build/userland/touch.elf
-USER_MOUNT_ELF := build/userland/mount.elf
-USER_LOGIN_ELF := build/userland/login.elf
-USER_RISTUX_INSTALL_ELF := build/userland/ristux_install.elf
-USER_FDISK_ELF := build/userland/fdisk.elf
-USER_ID_ELF := build/userland/id.elf
-USER_SU_ELF := build/userland/su.elf
-USER_SLEEP_ELF := build/userland/sleep.elf
-USER_SHUTDOWN_ELF := build/userland/shutdown.elf
-USER_STTY_ELF := build/userland/stty.elf
-USER_PING_ELF := build/userland/ping.elf
-USER_CURL_LITE_ELF := build/userland/curl_lite.elf
-USER_LOOPBACK_CHECK_ELF := build/userland/loopback_check.elf
-USER_SSH_BANNER_ELF := build/userland/ssh_banner.elf
-USER_PTY_SHELL_CHECK_ELF := build/userland/pty_shell_check.elf
-USER_SIG_DEMO_ELF := build/userland/sig_demo.elf
-USER_EDIT_ELF := build/userland/edit.elf
-USER_ANSI_DEMO_ELF := build/userland/ansi_demo.elf
-USER_TAR_ELF := build/userland/tar.elf
-USER_PKG_ELF := build/userland/pkg.elf
-USER_AR_ELF := build/userland/ar.elf
-USER_PKGCONF_ELF := build/userland/pkgconf.elf
-USER_MAKE_ELF := build/userland/make.elf
-USER_TOOLCHAIN_ELF := build/userland/toolchain.elf
-USER_CP_ELF := build/userland/cp.elf
-USER_MV_ELF := build/userland/mv.elf
-USER_GREP_ELF := build/userland/grep.elf
-USER_PRINTF_ELF := build/userland/printf.elf
-USER_TEST_ELF := build/userland/test.elf
-USER_LN_ELF := build/userland/ln.elf
-USER_READLINK_ELF := build/userland/readlink.elf
-USER_WC_ELF := build/userland/wc.elf
-USER_HEAD_ELF := build/userland/head.elf
-USER_TAIL_ELF := build/userland/tail.elf
-USER_TEE_ELF := build/userland/tee.elf
-USER_SORT_ELF := build/userland/sort.elf
-USER_UNIQ_ELF := build/userland/uniq.elf
-USER_BASENAME_ELF := build/userland/basename.elf
-USER_DIRNAME_ELF := build/userland/dirname.elf
-USER_INSTALL_ELF := build/userland/install.elf
-USER_ENV_ELF := build/userland/env.elf
-USER_CUT_ELF := build/userland/cut.elf
-USER_FIND_ELF := build/userland/find.elf
-USER_XARGS_ELF := build/userland/xargs.elf
-USER_SED_ELF := build/userland/sed.elf
-USER_UNAME_ELF := build/userland/uname.elf
-USER_TR_ELF := build/userland/tr.elf
-USER_DATE_ELF := build/userland/date.elf
-USER_WHICH_ELF := build/userland/which.elf
-USER_CMP_ELF := build/userland/cmp.elf
-USER_DD_ELF := build/userland/dd.elf
-USER_SEQ_ELF := build/userland/seq.elf
-USER_EXPR_ELF := build/userland/expr.elf
-USER_YES_ELF := build/userland/yes.elf
-USER_DIFF_ELF := build/userland/diff.elf
-USER_AWK_ELF := build/userland/awk.elf
-USER_PATCH_ELF := build/userland/patch.elf
-USER_GZIP_ELF := build/userland/gzip.elf
-USER_XZ_ELF := build/userland/xz.elf
-USER_STAT_ELF := build/userland/stat.elf
-USER_LS_ELF := build/userland/ls.elf
-USER_PWD_ELF := build/userland/pwd.elf
-USER_CHMOD_ELF := build/userland/chmod.elf
-USER_KILL_ELF := build/userland/kill.elf
-USER_MKDIR_ELF := build/userland/mkdir.elf
-USER_RM_ELF := build/userland/rm.elf
-USER_UDP_ELF := build/userland/udp.elf
 ROOTFS_BUILDER := build/build_rootfs
 EXT2_DISK_BUILDER := build/build_ext2_disk
 VM_DISK_BUILDER := build/build_vm_disk
@@ -160,8 +87,6 @@ RUST_PANIC_RUNTIME_RLIB := $(RUST_STD_SYSROOT_TREE)/x86_64-unknown-ristux/lib/li
 RUST_OFFICIAL_RUSTC := build/official-rust/bin/rustc
 RUST_OFFICIAL_CARGO := build/official-rust/bin/cargo
 RUST_OFFICIAL_TOOLS_STAMP := build/official-rust/tools.stamp
-RUST_OFFICIAL_SSH := build/official-rust/bin/ssh
-RUST_OFFICIAL_GIT_UPLOAD_PACK := build/official-rust/bin/git-upload-pack
 RUST_OFFICIAL_SYSROOT_TREE := build/official-rust/rustlib
 RUST_OFFICIAL_SYSROOT_STAMP := build/official-rust/rustlib.stamp
 RUST_OVERLAY_TREE := toolchain/rust-overlay
@@ -169,11 +94,21 @@ RUST_MANIFEST_TEMPLATE := rootfs/usr/lib/rustlib/ristux-rust-manifest.toml.in
 RUST_MANIFEST := build/ristux-rust-manifest.toml
 # What the compiler and std are built from. The probes are only built with them.
 RUST_OVERLAY_INPUTS := $(shell find $(RUST_OVERLAY_TREE) -type f -not -path '*/probe/*' -not -name '*.md' 2>/dev/null) $(wildcard scripts/lib/*.py)
-RUST_SSH_INPUTS := $(shell find toolchain/ristux-ssh -type f 2>/dev/null)
-RUST_GIT_UPLOAD_PACK_INPUTS := $(shell find toolchain/ristux-git-upload-pack -type f 2>/dev/null)
-ROOTFS_INPUTS := $(ROOTFS_MANIFEST) rootfs/etc/os-release rootfs/etc/hosts rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO) $(RUST_OFFICIAL_SSH) $(RUST_OFFICIAL_GIT_UPLOAD_PACK) $(RUST_STD_PROBE_ELF) $(RUST_STD_CHECK_ELF) $(RUST_STD_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS)
+# The standard library and programs that are built on this computer, with LLVM.
+RISTUX_STD_DIR := build/ristux-std
+RISTUX_STD_STAMP := build/ristux-std.stamp
+PROGRAMS_STAMP := build/programs.stamp
+PROGRAMS_INPUTS := $(shell find programs -type f -not -path 'programs/target/*' 2>/dev/null)
+PORTS_STAMP := build/ports.stamp
+PORTS_INPUTS := $(shell find toolchain/ports programs/regex -type f 2>/dev/null)
+FOR_RISTUX_INPUTS := scripts/build_for_ristux.sh userland/src/bin/ristux_ld.rs scripts/drop_stale_rust_target.sh scripts/lib/ristux_rustc.sh
+CA_CERTIFICATES := build/ca-certificates.crt
+# How Cargo talks to other computers with Git.
+TRANSPORTS_STAMP := build/transports.stamp
+TRANSPORTS_INPUTS := $(shell find toolchain/ristux-ssh toolchain/ristux-git-upload-pack -type f 2>/dev/null)
+ROOTFS_INPUTS := $(ROOTFS_MANIFEST) rootfs/etc/os-release rootfs/etc/hosts rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO) $(RUST_STD_PROBE_ELF) $(RUST_STD_CHECK_ELF) $(RUST_STD_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS) $(PROGRAMS_STAMP) $(PORTS_STAMP) $(TRANSPORTS_STAMP) $(CA_CERTIFICATES)
 
-.PHONY: all build check-rust-version rootfs disk check-multiboot iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-installed run-headless run-ssh smoke quick quick-% rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-ssh rust-official-git-upload-pack rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 debug test clean
+.PHONY: all programs ports build check-rust-version rootfs disk check-multiboot iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-installed run-headless run-ssh smoke quick quick-% rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 debug test clean
 
 all: build
 
@@ -233,88 +168,33 @@ rust-official-rustc: $(RUST_OFFICIAL_RUSTC)
 
 rust-official-cargo: $(RUST_OFFICIAL_CARGO)
 
-$(RUST_OFFICIAL_SSH): scripts/build_ristux_ssh.sh userland/src/bin/ristux_ld.rs $(RUST_SSH_INPUTS) $(RUST_OFFICIAL_RUSTC)
-	scripts/build_ristux_ssh.sh $@
+$(RISTUX_STD_STAMP): scripts/build_ristux_std.sh targets/x86_64-unknown-ristux.json $(RUST_OFFICIAL_TOOLS_STAMP)
+	scripts/build_ristux_std.sh $(RISTUX_STD_DIR)
+	touch $@
 
-rust-official-ssh: $(RUST_OFFICIAL_SSH)
+$(PROGRAMS_STAMP): $(PROGRAMS_INPUTS) $(FOR_RISTUX_INPUTS) $(RISTUX_STD_STAMP)
+	scripts/build_for_ristux.sh programs build/programs/target build/programs/out --bins
+	touch $@
 
-$(RUST_OFFICIAL_GIT_UPLOAD_PACK): scripts/build_ristux_git_upload_pack.sh userland/src/bin/ristux_ld.rs $(RUST_GIT_UPLOAD_PACK_INPUTS) $(RUST_OFFICIAL_RUSTC)
-	scripts/build_ristux_git_upload_pack.sh $@
+programs: $(PROGRAMS_STAMP)
 
-rust-official-git-upload-pack: $(RUST_OFFICIAL_GIT_UPLOAD_PACK)
+$(PORTS_STAMP): scripts/build_ports.sh $(PORTS_INPUTS) $(FOR_RISTUX_INPUTS) $(RISTUX_STD_STAMP)
+	scripts/build_ports.sh build/ports/out
+	touch $@
 
-$(USER_INIT_ELF): $(USERLAND_RS_STAMP)
-$(USER_SH_ELF): $(USERLAND_RS_STAMP)
-$(USER_CAT_ELF): $(USERLAND_RS_STAMP)
-$(USER_ECHO_ELF): $(USERLAND_RS_STAMP)
-$(USER_TRUE_ELF): $(USERLAND_RS_STAMP)
-$(USER_FALSE_ELF): $(USERLAND_RS_STAMP)
-$(USER_TOUCH_ELF): $(USERLAND_RS_STAMP)
-$(USER_MOUNT_ELF): $(USERLAND_RS_STAMP)
-$(USER_LOGIN_ELF): $(USERLAND_RS_STAMP)
-$(USER_RISTUX_INSTALL_ELF): $(USERLAND_RS_STAMP)
-$(USER_FDISK_ELF): $(USERLAND_RS_STAMP)
-$(USER_ID_ELF): $(USERLAND_RS_STAMP)
-$(USER_SU_ELF): $(USERLAND_RS_STAMP)
-$(USER_SLEEP_ELF): $(USERLAND_RS_STAMP)
-$(USER_SHUTDOWN_ELF): $(USERLAND_RS_STAMP)
-$(USER_PING_ELF): $(USERLAND_RS_STAMP)
-$(USER_CURL_LITE_ELF): $(USERLAND_RS_STAMP)
-$(USER_LOOPBACK_CHECK_ELF): $(USERLAND_RS_STAMP)
-$(USER_SSH_BANNER_ELF): $(USERLAND_RS_STAMP)
-$(USER_PTY_SHELL_CHECK_ELF): $(USERLAND_RS_STAMP)
-$(USER_SIG_DEMO_ELF): $(USERLAND_RS_STAMP)
-$(USER_EDIT_ELF): $(USERLAND_RS_STAMP)
-$(USER_ANSI_DEMO_ELF): $(USERLAND_RS_STAMP)
-$(USER_TAR_ELF): $(USERLAND_RS_STAMP)
-$(USER_PKG_ELF): $(USERLAND_RS_STAMP)
-$(USER_AR_ELF): $(USERLAND_RS_STAMP)
-$(USER_PKGCONF_ELF): $(USERLAND_RS_STAMP)
-$(USER_MAKE_ELF): $(USERLAND_RS_STAMP)
-$(USER_TOOLCHAIN_ELF): $(USERLAND_RS_STAMP)
-$(USER_CP_ELF): $(USERLAND_RS_STAMP)
-$(USER_MV_ELF): $(USERLAND_RS_STAMP)
-$(USER_MKDIR_ELF): $(USERLAND_RS_STAMP)
-$(USER_RM_ELF): $(USERLAND_RS_STAMP)
-$(USER_CHMOD_ELF): $(USERLAND_RS_STAMP)
-$(USER_LS_ELF): $(USERLAND_RS_STAMP)
-$(USER_KILL_ELF): $(USERLAND_RS_STAMP)
-$(USER_PWD_ELF): $(USERLAND_RS_STAMP)
-$(USER_UDP_ELF): $(USERLAND_RS_STAMP)
-$(USER_GREP_ELF): $(USERLAND_RS_STAMP)
-$(USER_PRINTF_ELF): $(USERLAND_RS_STAMP)
-$(USER_TEST_ELF): $(USERLAND_RS_STAMP)
-$(USER_LN_ELF): $(USERLAND_RS_STAMP)
-$(USER_READLINK_ELF): $(USERLAND_RS_STAMP)
-$(USER_WC_ELF): $(USERLAND_RS_STAMP)
-$(USER_HEAD_ELF): $(USERLAND_RS_STAMP)
-$(USER_TAIL_ELF): $(USERLAND_RS_STAMP)
-$(USER_TEE_ELF): $(USERLAND_RS_STAMP)
-$(USER_SORT_ELF): $(USERLAND_RS_STAMP)
-$(USER_UNIQ_ELF): $(USERLAND_RS_STAMP)
-$(USER_BASENAME_ELF): $(USERLAND_RS_STAMP)
-$(USER_DIRNAME_ELF): $(USERLAND_RS_STAMP)
-$(USER_INSTALL_ELF): $(USERLAND_RS_STAMP)
-$(USER_ENV_ELF): $(USERLAND_RS_STAMP)
-$(USER_CUT_ELF): $(USERLAND_RS_STAMP)
-$(USER_FIND_ELF): $(USERLAND_RS_STAMP)
-$(USER_XARGS_ELF): $(USERLAND_RS_STAMP)
-$(USER_SED_ELF): $(USERLAND_RS_STAMP)
-$(USER_UNAME_ELF): $(USERLAND_RS_STAMP)
-$(USER_TR_ELF): $(USERLAND_RS_STAMP)
-$(USER_DATE_ELF): $(USERLAND_RS_STAMP)
-$(USER_WHICH_ELF): $(USERLAND_RS_STAMP)
-$(USER_CMP_ELF): $(USERLAND_RS_STAMP)
-$(USER_DD_ELF): $(USERLAND_RS_STAMP)
-$(USER_SEQ_ELF): $(USERLAND_RS_STAMP)
-$(USER_EXPR_ELF): $(USERLAND_RS_STAMP)
-$(USER_YES_ELF): $(USERLAND_RS_STAMP)
-$(USER_DIFF_ELF): $(USERLAND_RS_STAMP)
-$(USER_AWK_ELF): $(USERLAND_RS_STAMP)
-$(USER_PATCH_ELF): $(USERLAND_RS_STAMP)
-$(USER_GZIP_ELF): $(USERLAND_RS_STAMP)
-$(USER_XZ_ELF): $(USERLAND_RS_STAMP)
-$(USER_STAT_ELF): $(USERLAND_RS_STAMP)
+ports: $(PORTS_STAMP)
+
+$(TRANSPORTS_STAMP): $(TRANSPORTS_INPUTS) $(FOR_RISTUX_INPUTS) $(RISTUX_STD_STAMP)
+	scripts/build_for_ristux.sh toolchain/ristux-ssh build/transports/ssh build/transports/out
+	scripts/build_for_ristux.sh toolchain/ristux-git-upload-pack build/transports/git-upload-pack build/transports/out
+	touch $@
+
+$(CA_CERTIFICATES): programs/examples/ca_certificates.rs programs/Cargo.lock
+	mkdir -p $(@D)
+	$(CARGO) run --quiet --locked --release --manifest-path programs/Cargo.toml --target-dir build/programs/host \
+		--target "$$($(RUSTC) --print host-tuple)" --example ca_certificates > $@.part
+	mv $@.part $@
+
 
 $(ROOTFS_BUILDER): tools/build_rootfs.rs tools/package_archive.rs tools/manifest_vars.rs Makefile
 	mkdir -p build
@@ -361,10 +241,9 @@ $(ROOTFS_CARGO_GIT_FIXTURE_TAR): $(PACKAGE_TAR_BUILDER) $(ROOTFS_CARGO_GIT_FIXTU
 $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE): $(ROOTFS_CARGO_GIT_FIXTURE_TAR)
 	gzip -n -c $< > $@
 
-$(ISO_INITRD): $(USERLAND_RS_STAMP) $(RUST_SYSROOT_STAMP) $(ROOTFS_BUILDER) $(ROOTFS_INPUTS)
-	$(ROOTFS_BUILDER) $(ISO_INITRD) $(ROOTFS_MANIFEST)
-
-rootfs: $(ISO_INITRD)
+# The system is on the disk. The initrd only has to be there, as on an installed system.
+$(ISO_INITRD): $(INSTALLED_BOOT_INITRD)
+	cp $< $@
 
 $(INSTALLED_GRUB_CFG): Makefile
 	mkdir -p $(@D)
@@ -383,7 +262,7 @@ $(INSTALLED_BOOT_INITRD): $(ROOTFS_BUILDER) $(INSTALLED_BOOT_INITRD_MANIFEST)
 $(DISK_IMAGE): $(ISO_KERNEL) $(USERLAND_RS_STAMP) $(INSTALLED_BOOT_INITRD) $(EXT2_DISK_BUILDER) $(INSTALLED_GRUB_CFG) $(ROOTFS_MANIFEST) $(RUST_SYSROOT_STAMP) $(ROOTFS_INPUTS)
 	$(EXT2_DISK_BUILDER) $(DISK_IMAGE) $(ROOTFS_MANIFEST) $(ISO_KERNEL) $(INSTALLED_BOOT_INITRD) $(INSTALLED_GRUB_CFG)
 
-disk: $(DISK_IMAGE)
+disk rootfs: $(DISK_IMAGE)
 
 $(GRUB_BOOT_IMG):
 	@test -n "$(GRUB_BIOS_DIR)" || { echo "GRUB i386-pc boot.img not found; set GRUB_BIOS_DIR" >&2; exit 1; }

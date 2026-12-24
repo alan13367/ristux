@@ -1589,17 +1589,17 @@ fn make_crt0_object(has_library: bool) -> Vec<u8> {
     // The places in the code with the distance to a symbol, and the number of the symbol.
     let (text, strtab, relocations): (&[u8], &[u8], &[(u64, u64)]) = if has_library {
         (
-            // lea rcx, [rip + main]; call ristux_start; hlt
-            b"\x48\x8d\x0d\x00\x00\x00\x00\xe8\x00\x00\x00\x00\xf4",
+            // and rsp, -16; lea rcx, [rip + main]; call ristux_start; hlt
+            b"\x48\x83\xe4\xf0\x48\x8d\x0d\x00\x00\x00\x00\xe8\x00\x00\x00\x00\xf4",
             b"\0_start\0main\0ristux_start\0",
-            &[(3, 2), (8, 3)],
+            &[(7, 2), (12, 3)],
         )
     } else {
         (
-            // call main; mov edi, eax; mov eax, 60; syscall; hlt
-            b"\xe8\x00\x00\x00\x00\x89\xc7\xb8\x3c\x00\x00\x00\x0f\x05\xf4",
+            // and rsp, -16; call main; mov edi, eax; mov eax, 60; syscall; hlt
+            b"\x48\x83\xe4\xf0\xe8\x00\x00\x00\x00\x89\xc7\xb8\x3c\x00\x00\x00\x0f\x05\xf4",
             b"\0_start\0main\0",
-            &[(1, 2)],
+            &[(5, 2)],
         )
     };
     let shstr = b"\0.text\0.rela.text\0.symtab\0.strtab\0.shstrtab\0";

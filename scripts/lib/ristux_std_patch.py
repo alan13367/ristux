@@ -13,6 +13,9 @@ import re
 import shutil
 import sys
 
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+from ristux_vendor import like
+
 source = pathlib.Path(sys.argv[1])
 overlay = pathlib.Path(sys.argv[2])
 std = source / "library/std/src"
@@ -103,11 +106,29 @@ replace(
     '    #[cfg(target_os = "ristux")]\n    pub use crate::os::ristux::*;',
 )
 
-# The x86 runtime feature detection uses cpuid asm that Ristux does not expose yet.
+# Crates that are written for Linux ask for `std::os::linux`. It is there too, apart from
+# the descriptors of processes.
+replace(
+    std / "os/mod.rs",
+    '        #[cfg(target_os = "linux")]\n        pub mod linux;\n',
+    '        #[cfg(any(target_os = "linux", target_os = "ristux"))]\n        pub mod linux;\n',
+)
+replace(std / "os/linux/mod.rs", "pub mod process;", '#[cfg(not(target_os = "ristux"))]\npub mod process;')
+replace(
+    std / "os/mod.rs",
+    '#[cfg(any(target_os = "linux", target_os = "android", target_os = "cygwin", doc))]',
+    '#[cfg(any(target_os = "linux", target_os = "android", target_os = "cygwin", target_os = "ristux", doc))]',
+)
+for path in sorted([std / "os/net/mod.rs", *(std / "os/unix/net").glob("*.rs"), std / "sys/net/connection/socket/unix.rs"]):
+    path.write_text(like(path.read_text(), "linux"))
+
+# Finding out what the processor can do needs assembly. Cranelift has none, so programs that
+# are compiled in Ristux use what all processors can do. `scripts/build_ristux_std.sh` builds
+# with LLVM, and says so.
 replace(
     source / "library/std_detect/src/detect/mod.rs",
     '    any(target_arch = "x86", target_arch = "x86_64") => {',
-    '    all(any(target_arch = "x86", target_arch = "x86_64"), not(target_os = "ristux")) => {',
+    '    all(any(target_arch = "x86", target_arch = "x86_64"), any(not(target_os = "ristux"), ristux_has_assembly)) => {',
 )
 
 add_os_after(std / "sys/args/unix.rs", "linux", region=r'(target_os = "linux",\n\s*target_os = "android",)')
@@ -140,7 +161,6 @@ add_os_after(fs_unix, "linux", region=r"These platforms support `fchmodat`([^\]]
 for relative, count in (
     ("sys/fd/unix.rs", 10),
     ("sys/io/error/unix.rs", 2),
-    ("sys/net/connection/socket/unix.rs", 3),
     ("sys/pal/unix/stack_overflow.rs", 7),
     ("sys/pipe/unix.rs", 1),
     ("sys/process/unix/unix.rs", 2),

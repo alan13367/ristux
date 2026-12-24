@@ -1,0 +1,435 @@
+//! Connections, requests, and answers.
+
+use std::{
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
+    os::unix::net::UnixStream,
+    time::{Duration, Instant},
+};
+
+use ristux_programs::describe;
+
+use crate::{Failure, Options, tls, url::Url};
+
+pub enum Stream {
+    Plain(TcpStream),
+    Encrypted(Box<tls::Stream>),
+    Local(UnixStream),
+}
+
+/// A connection whose reads and writes end when the time for all of it is over.
+pub struct Connection {
+    stream: Stream,
+    end: Option<Instant>,
+    pub remote: Option<SocketAddr>,
+    pub local: Option<SocketAddr>,
+}
+
+impl Connection {
+    /// Gives the socket the time that is left.
+    fn set_time(&self) -> io::Result<()> {
+        let Some(end) = self.end else {
+            return Ok(());
+        };
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match &self.stream {
+            Stream::Plain(stream) => stream.set_read_timeout(Some(left)),
+            Stream::Encrypted(stream) => stream.sock.set_read_timeout(Some(left)),
+            Stream::Local(stream) => stream.set_read_timeout(Some(left)),
+        }
+    }
+}
+
+impl Read for Connection {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.set_time()?;
+        match &mut self.stream {
+            Stream::Plain(stream) => stream.read(buffer),
+            Stream::Local(stream) => stream.read(buffer),
+            Stream::Encrypted(stream) => match stream.read(buffer) {
+                // Many servers do not say goodbye. What was cut off is noticed by its length.
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(0),
+                result => result,
+            },
+        }
+    }
+}
+
+impl Write for Connection {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        match &mut self.stream {
+            Stream::Plain(stream) => stream.write(data),
+            Stream::Local(stream) => stream.write(data),
+            Stream::Encrypted(stream) => stream.write(data),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match &mut self.stream {
+            Stream::Plain(stream) => stream.flush(),
+            Stream::Local(stream) => stream.flush(),
+            Stream::Encrypted(stream) => stream.flush(),
+        }
+    }
+}
+
+/// When things happened, counted from the start.
+#[derive(Default, Clone, Copy)]
+pub struct Times {
+    pub lookup: Duration,
+    pub connect: Duration,
+    pub secured: Duration,
+    pub ready: Duration,
+    pub first: Duration,
+}
+
+fn addresses(url: &Url, options: &Options) -> Result<Vec<SocketAddr>, Failure> {
+    let (host, port) = (url.host.as_str(), url.port());
+    for (name, wanted, address) in &options.resolve {
+        if (name == "*" || name.eq_ignore_ascii_case(host)) && *wanted == port {
+            return Ok(address
+                .iter()
+                .map(|address| SocketAddr::new(*address, port))
+                .collect());
+        }
+    }
+    let is_fitting = |address: &SocketAddr| match options.only_ip {
+        Some(4) => address.is_ipv4(),
+        Some(_) => address.is_ipv6(),
+        None => true,
+    };
+    let found = match host.parse::<IpAddr>() {
+        Ok(address) => vec![SocketAddr::new(address, port)],
+        Err(_) => (host, port)
+            .to_socket_addrs()
+            .map(Iterator::collect)
+            .unwrap_or_default(),
+    };
+    let found: Vec<_> = found.into_iter().filter(is_fitting).collect();
+    match found.is_empty() {
+        true => Err(Failure::new(6, format!("Could not resolve host: {host}"))),
+        false => Ok(found),
+    }
+}
+
+pub fn connect(
+    url: &Url,
+    options: &Options,
+    start: Instant,
+    times: &mut Times,
+) -> Result<Connection, Failure> {
+    let begin = Instant::now();
+    let end = options.max_time.map(|time| start + time);
+    if let Some(path) = &options.unix_socket {
+        let stream = UnixStream::connect(path);
+        let fail = |err| {
+            Failure::new(
+                7,
+                format!(
+                    "Failed to connect to {} port {} after {} ms: {}",
+                    url.host,
+                    url.port(),
+                    begin.elapsed().as_millis(),
+                    describe(&err)
+                ),
+            )
+        };
+        let stream = stream.map_err(fail)?;
+        times.connect = start.elapsed();
+        times.lookup = times.connect;
+        return Ok(Connection {
+            stream: Stream::Local(stream),
+            end,
+            remote: None,
+            local: None,
+        });
+    }
+    let addresses = addresses(url, options)?;
+    times.lookup = start.elapsed();
+    if options.is_verbose {
+        eprintln!("* Host {}:{} was resolved.", url.shown_host(), url.port());
+    }
+    let limit = options.connect_time.unwrap_or(Duration::from_secs(300));
+    let mut last = None;
+    for address in &addresses {
+        let mut left = limit.saturating_sub(begin.elapsed());
+        if let Some(end) = end {
+            left = left.min(end.saturating_duration_since(Instant::now()));
+        }
+        if left.is_zero() {
+            last = Some(io::ErrorKind::TimedOut.into());
+            break;
+        }
+        if options.is_verbose {
+            eprintln!("*   Trying {address}...");
+        }
+        let stream = match TcpStream::connect_timeout(address, left) {
+            Ok(stream) => stream,
+            Err(err) => {
+                if options.is_verbose {
+                    eprintln!("* connect to {address} failed: {}", describe(&err));
+                }
+                last = Some(err);
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        times.connect = start.elapsed();
+        let (remote, local) = (stream.peer_addr().ok(), stream.local_addr().ok());
+        if options.is_verbose {
+            eprintln!(
+                "* Connected to {} ({}) port {}",
+                url.host,
+                address.ip(),
+                address.port()
+            );
+        }
+        let stream = if url.scheme == "https" {
+            let _ = stream.set_read_timeout(Some(left));
+            let stream = tls::connect(stream, &url.host, &options.trust)?;
+            let _ = stream.sock.set_read_timeout(None);
+            times.secured = start.elapsed();
+            if options.is_verbose {
+                let version = stream
+                    .conn
+                    .protocol_version()
+                    .map(|version| format!("{version:?}").replace("v1_", "v1."));
+                let suite = stream
+                    .conn
+                    .negotiated_cipher_suite()
+                    .map(|suite| format!("{:?}", suite.suite()));
+                eprintln!(
+                    "* SSL connection using {} / {}",
+                    version.unwrap_or_default(),
+                    suite.unwrap_or_default()
+                );
+                let check = if options.trust.accepts_all {
+                    "not checked"
+                } else {
+                    "ok"
+                };
+                eprintln!("*  SSL certificate verify {check}.");
+            }
+            Stream::Encrypted(Box::new(stream))
+        } else {
+            Stream::Plain(stream)
+        };
+        return Ok(Connection {
+            stream,
+            end,
+            remote,
+            local,
+        });
+    }
+    let after = begin.elapsed().as_millis();
+    match last {
+        Some(err)
+            if !matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            Err(Failure::new(
+                7,
+                format!(
+                    "Failed to connect to {} port {} after {after} ms: Could not connect to server",
+                    url.host,
+                    url.port()
+                ),
+            ))
+        }
+        _ => Err(Failure::new(
+            28,
+            format!("Connection timed out after {after} milliseconds"),
+        )),
+    }
+}
+
+/// The first lines of an answer.
+#[derive(Default, Clone)]
+pub struct Head {
+    pub version: String,
+    pub status: u16,
+    pub fields: Vec<(String, String)>,
+    /// As they came, for `-i`.
+    pub text: Vec<u8>,
+}
+
+impl Head {
+    pub fn get(&self, name: &str) -> Option<&str> {
+        let is_it = |field: &&(String, String)| field.0.eq_ignore_ascii_case(name);
+        self.fields
+            .iter()
+            .rev()
+            .find(is_it)
+            .map(|field| field.1.as_str())
+    }
+
+    pub fn read(input: &mut impl BufRead) -> Result<Self, Failure> {
+        const LONGEST: usize = 1 << 20;
+        let mut head = Self::default();
+        loop {
+            let mut line = Vec::new();
+            let left = (LONGEST - head.text.len()) as u64;
+            let len = input
+                .by_ref()
+                .take(left)
+                .read_until(b'\n', &mut line)
+                .map_err(|err| receiving(&err))?;
+            if len == 0 || !line.ends_with(b"\n") {
+                return Err(match head.text.len() + len {
+                    0 => Failure::new(52, "Empty reply from server"),
+                    LONGEST.. => Failure::new(56, "Too large response headers"),
+                    _ => Failure::new(56, "Recv failure: the answer ended early"),
+                });
+            }
+            let text = String::from_utf8_lossy(&line).trim_end().to_owned();
+            if head.text.is_empty() {
+                let mut words = text.splitn(3, ' ');
+                head.version = words
+                    .next()
+                    .and_then(|word| word.strip_prefix("HTTP/"))
+                    .unwrap_or_default()
+                    .to_owned();
+                head.status = words.next().and_then(|word| word.parse().ok()).unwrap_or(0);
+                if head.version.is_empty() || head.status == 0 {
+                    return Err(Failure::new(1, "Received HTTP/0.9 when not allowed"));
+                }
+            } else if let Some((name, value)) = text.split_once(':') {
+                head.fields.push((name.to_owned(), value.trim().to_owned()));
+            }
+            head.text.extend_from_slice(&line);
+            if text.is_empty() {
+                return Ok(head);
+            }
+        }
+    }
+}
+
+pub fn receiving(err: &io::Error) -> Failure {
+    match err.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Failure::new(28, "timeout"),
+        _ => Failure::new(56, format!("Recv failure: {}", describe(err))),
+    }
+}
+
+/// How long the content of an answer is.
+enum Length {
+    Known(u64),
+    Chunks {
+        left: u64,
+        is_first: bool,
+        is_over: bool,
+    },
+    UntilTheEnd,
+}
+
+/// The content of an answer.
+pub struct Body {
+    input: BufReader<Connection>,
+    length: Length,
+}
+
+impl Body {
+    pub fn new(input: BufReader<Connection>, head: &Head, has_none: bool) -> Self {
+        let number = head
+            .get("content-length")
+            .and_then(|text| text.trim().parse().ok());
+        let is_chunked = head
+            .get("transfer-encoding")
+            .is_some_and(|text| text.to_ascii_lowercase().contains("chunked"));
+        let length = match (has_none, is_chunked, number) {
+            (true, ..) => Length::Known(0),
+            (_, true, _) => Length::Chunks {
+                left: 0,
+                is_first: true,
+                is_over: false,
+            },
+            (_, _, Some(number)) => Length::Known(number),
+            _ => Length::UntilTheEnd,
+        };
+        Self { input, length }
+    }
+
+    /// How much is still to come, if that is known.
+    pub fn left(&self) -> Option<u64> {
+        match self.length {
+            Length::Known(left) => Some(left),
+            _ => None,
+        }
+    }
+}
+
+impl Read for Body {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let early = |message: String| Err(io::Error::new(io::ErrorKind::UnexpectedEof, message));
+        match &mut self.length {
+            Length::UntilTheEnd => self.input.read(buffer),
+            Length::Known(0) => Ok(0),
+            Length::Known(left) => {
+                let max = buffer
+                    .len()
+                    .min(usize::try_from(*left).unwrap_or(usize::MAX));
+                let len = self.input.read(&mut buffer[..max])?;
+                if len == 0 && max > 0 {
+                    return early(format!("end of response with {left} bytes missing"));
+                }
+                *left -= len as u64;
+                Ok(len)
+            }
+            Length::Chunks { is_over: true, .. } => Ok(0),
+            Length::Chunks {
+                left,
+                is_first,
+                is_over,
+            } => {
+                let ended = || {
+                    early(String::from(
+                        "transfer closed with outstanding read data remaining",
+                    ))
+                };
+                if *left == 0 {
+                    let mut line = String::new();
+                    if !*is_first {
+                        self.input.read_line(&mut line)?;
+                        line.clear();
+                    }
+                    *is_first = false;
+                    self.input.by_ref().take(1 << 16).read_line(&mut line)?;
+                    let digits = line.split(';').next().unwrap_or_default().trim();
+                    if line.is_empty() {
+                        return ended();
+                    }
+                    let Ok(len) = u64::from_str_radix(digits, 16) else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid chunk size",
+                        ));
+                    };
+                    if len == 0 {
+                        // More fields can follow.
+                        while line.trim() != "" {
+                            line.clear();
+                            self.input.by_ref().take(1 << 16).read_line(&mut line)?;
+                        }
+                        *is_over = true;
+                        return Ok(0);
+                    }
+                    *left = len;
+                }
+                let max = buffer
+                    .len()
+                    .min(usize::try_from(*left).unwrap_or(usize::MAX));
+                let len = self.input.read(&mut buffer[..max])?;
+                if len == 0 && max > 0 {
+                    return ended();
+                }
+                *left -= len as u64;
+                Ok(len)
+            }
+        }
+    }
+}

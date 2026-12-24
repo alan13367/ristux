@@ -77,22 +77,6 @@ impl GitPacketTracker {
     }
 }
 
-#[cfg(target_os = "ristux")]
-#[unsafe(no_mangle)]
-unsafe extern "Rust" fn __getrandom_v03_custom(
-    dest: *mut u8,
-    len: usize,
-) -> Result<(), getrandom::Error> {
-    unsafe extern "C" {
-        fn getentropy(buffer: *mut u8, len: usize) -> i32;
-    }
-    // SAFETY: the caller passes memory of this length.
-    let is_filled = (0..len)
-        .step_by(256)
-        .all(|at| unsafe { getentropy(dest.add(at), (len - at).min(256)) == 0 });
-    is_filled.then_some(()).ok_or(getrandom::Error::UNSUPPORTED)
-}
-
 #[derive(Debug)]
 struct Options {
     host: String,

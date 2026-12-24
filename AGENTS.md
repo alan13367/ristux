@@ -21,9 +21,10 @@ known problems are in `docs/roadmap.md`. The special strength is to be coding ag
 |------|---------|
 | Dev kernel ELF | `cargo build` |
 | Release kernel ELF (for ISO) | `make build` |
-| Build manifest-driven initrd | `make rootfs` |
+| Build the commands in `programs/` | `make programs` |
+| Build the commands of others (`rg`, `fd`, coreutils, ...) | `make ports` |
 | Full ISO (`build/ristux.iso`) | `make iso` |
-| Build ext2 disk image | `make disk` |
+| Build the system as an ext2 disk image | `make disk` (or `make rootfs`) |
 | Build installer ISO for BIOS | `make installer-iso` (needs GRUB's `x86_64-efi` modules) |
 | Build UEFI USB image that runs from memory or installs | `make usb-image` (needs GRUB's `x86_64-efi` modules) |
 | Build installed VM raw/qcow2 image | `make vm-image` / `make vm-qcow2` |
@@ -44,10 +45,11 @@ known problems are in `docs/roadmap.md`. The special strength is to be coding ag
 - **Boot:** assembly in `kernel/boot/` (Multiboot2 header + early boot). Kernel linked with `kernel/linker.ld`.
 - **Core subsystems:** process/scheduler/signals, x86_64 paging and address spaces, VFS/ext2/initrd, TTY/PTY, IPC, security credentials, sockets/TCP/UDP, VirtIO block/net, PCI, framebuffer/VGA/serial/keyboard.
 - **Userspace ABI:** Linux-like x86_64 `syscall` ABI documented in `docs/abi.md`; statically linked ELF64 ET_EXEC is the supported baseline.
-- **Userland:** Rust programs in `userland/src/bin/`; built by the Makefile for `x86_64-unknown-none`.
+- **Commands:** `programs/` holds those that use `std`, such as the shell (`bash`, also as `sh`), `grep`, and `curl`. `toolchain/ports/ports.txt` names those of others: ripgrep, fd, coreutils, findutils, and jaq. Both are compiled on the host with LLVM for `x86_64-unknown-ristux`. See `docs/commands.md`.
+- **Userland:** system tools, the installer, and the checks in `userland/src/bin/`, without `std`; built by the Makefile for `x86_64-unknown-none`. A new command belongs in `programs/`, unless the installer needs it.
 - **In-OS toolchain:** the rootfs ships `rustc` and Cargo built from the official source at the release in `toolchain/rust-version`, plus the Rust linker `ristux-ld` and Rust `ssh` and `git-upload-pack`. `/bin/rustdoc` is a stub. HTTPS and crates.io access do not work yet. See `docs/toolchain.md`.
-- **Rootfs:** `tools/build_rootfs.rs` consumes `rootfs/manifest.txt` to produce `iso/boot/initrd.bin`; package metadata is also manifest-driven. The installer has its own small initrd, and gets the root image as the boot module `rootimage`. Installed systems boot with a tiny `/boot/initrd.bin` and mount the partition named by `root=PARTUUID=`.
-- **Persistent storage:** ext2 image tooling lives in `tools/build_ext2_disk.rs`. `userland/src/disk_install/` lays out an installed disk (GPT, GRUB for BIOS and UEFI, ext2 grown to the partition); the installer and `tools/build_vm_disk.rs` share it. Check images with `e2fsck -fn`.
+- **Rootfs:** `tools/build_rootfs.rs` turns a manifest into an initrd, and `tools/build_ext2_disk.rs` turns `rootfs/manifest.txt` into the disk image with the whole system; package metadata is also manifest-driven. The installer has its own small initrd, and gets the root image as the boot module `rootimage`. The ISO and installed systems boot with a tiny `/boot/initrd.bin` and mount the partition named by `root=PARTUUID=`.
+- **Persistent storage:** `userland/src/disk_install/` lays out an installed disk (GPT, GRUB for BIOS and UEFI, ext2 grown to the partition); the installer and `tools/build_vm_disk.rs` share it. Check images with `e2fsck -fn`.
 - **No `cargo test`:** verification is done via the QEMU smoke test and the kernel’s built-in self-test harness.
 
 ## Testing & Verification
@@ -66,15 +68,16 @@ known problems are in `docs/roadmap.md`. The special strength is to be coding ag
 - Several CPUs run the kernel at the same time. Turning interrupts off protects only against the own CPU, so shared data needs a lock. After removing or restricting pages of a program, call `flush_others` before the memory is used again.
 - Kernel stacks are in virtual memory of their own. Never give a device the address of a buffer on the stack; `virt_to_phys` panics then.
 - When something hangs, press Ctrl+Scroll Lock (`sendkey ctrl-scroll_lock` in the QEMU monitor). The console then shows what every CPU does and what each thread waits for.
-- Code that waits calls `sched::wait_for` with the events that can end the wait; whoever changes the condition calls `sched::notify` afterwards. Never wait while holding a spin lock; the kernel panics then. Kernel code can be interrupted by another thread, and go on on another CPU, wherever interrupts are on. Run `scripts/quick_fixture.sh processes` after changing processes, signals, or the scheduler, and `scripts/quick_fixture.sh ipc` after changing sockets, `epoll`, timers, or counters, and `scripts/quick_fixture.sh terminals` after changing terminals or sessions, `scripts/quick_fixture.sh network` after changing the network, and `scripts/quick_fixture.sh memory` after changing the memory of programs, and `scripts/quick_fixture.sh rust-std` after changing the library in `toolchain/rust-overlay`. All name the last check when they get stuck.
+- Code that waits calls `sched::wait_for` with the events that can end the wait; whoever changes the condition calls `sched::notify` afterwards. Never wait while holding a spin lock; the kernel panics then. Kernel code can be interrupted by another thread, and go on on another CPU, wherever interrupts are on. Run `scripts/quick_fixture.sh processes` after changing processes, signals, or the scheduler, and `scripts/quick_fixture.sh ipc` after changing sockets, `epoll`, timers, or counters, and `scripts/quick_fixture.sh terminals` after changing terminals or sessions, `scripts/quick_fixture.sh network` after changing the network, and `scripts/quick_fixture.sh memory` after changing the memory of programs, `scripts/quick_fixture.sh commands` after changing a command, and `scripts/quick_fixture.sh rust-std` after changing the library in `toolchain/rust-overlay`. All name the last check when they get stuck.
 - All of the network is one `Network` behind the spin lock `net::NETWORK`. Drivers only pass frames on: they never invent answers, and there is no fixed address when DHCP does not answer.
 - A file needs an execute bit to run, also for root. Images give it to everything below a `bin` or `sbin` directory.
 - Do not add std-dependent crates to the kernel; it is `#![no_std]`.
-- Rust userland is built by Cargo using the custom user target. Do not add C userland, libc/CRT, TinyCC, Newlib, or Dropbear artifacts back to the default rootfs.
-- `make iso` depends on `check-multiboot`, the initrd, and the disk image. If userland/rootfs sources change, `make iso` will rebuild them.
+- No C code in the default rootfs, also not inside crates: no `ring`, jemalloc, or `onig`. Do not add C userland, libc/CRT, TinyCC, Newlib, or Dropbear artifacts back to the default rootfs.
+- `make iso` depends on `check-multiboot`, the initrd, and the disk image. If the sources of programs or of the rootfs change, `make iso` will rebuild them.
 - Ristux boots in QEMU with BIOS and VirtIO, and with UEFI from memory or a SATA (AHCI) disk. Physical hardware is the target but is untested; see `docs/roadmap.md` for the missing drivers.
 - A disk image passed as the boot module `rootdisk` is always used instead of the computer's disks. Keep it that way: a live system must not write to them. The installer writes nothing until the user types the name of the disk; keep that too.
 - The `*_check` programs in `userland/src/bin/` hold the tests of the kernel. A new feature gets checks there, also for its errors, and a new system call must be noticed by `scripts/break_calls.sh <name>` when it does nothing. `scripts/quick_fixture.sh system` runs `sys_check`, which also compares the calls with the table in `docs/abi.md`. Times and sizes that a program chooses can be huge: add them with `saturating_add` or `checked_add`, because sums wrap around silently in the release build.
-- Keep `docs/roadmap.md`, `docs/toolchain.md`, and `docs/abi.md` in step with the code. Add a syscall to the table in `docs/abi.md` when you implement it.
-- QEMU defaults: `-m 2048M -smp 4 -no-reboot` to leave room for the shipped Rust toolchain artifacts, and a CPU with SMEP, SMAP, and UMIP, because any direct use of program memory then faults. `make run` also passes `-no-shutdown`.
+- The lists in `rootfs/testdata/commands/` say what Linux does. Record them on Debian, never on Ristux.
+- Keep `docs/roadmap.md`, `docs/toolchain.md`, `docs/commands.md`, and `docs/abi.md` in step with the code. Add a syscall to the table in `docs/abi.md` when you implement it.
+- QEMU defaults: `-m 2048M -smp 4 -no-reboot` to leave room for the shipped Rust toolchain artifacts, and `-cpu max`, which has SMEP, SMAP, and UMIP, because any direct use of program memory then faults, and AVX2, which `https:` in `curl` needs. `make run` also passes `-no-shutdown`.
 - `scripts/debug_qemu.sh` pauses QEMU (`-s -S`) until GDB connects.

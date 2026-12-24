@@ -1,0 +1,64 @@
+diff -ru a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -376,7 +376,6 @@
+  "serde_json",
+  "termcolor",
+  "textwrap",
+- "tikv-jemallocator",
+  "walkdir",
+ ]
+ 
+@@ -480,26 +479,6 @@
+ version = "0.16.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "6ecfad6c3abc80a577f2b91c1e412ee57e7a060d430b553c1b0c940974ebcd49"
+-
+-[[package]]
+-name = "tikv-jemalloc-sys"
+-version = "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1a2825c78386b4ae0314074867860ba9577875de945f05992c38815cbec327f0"
+-dependencies = [
+- "cc",
+- "libc",
+-]
+-
+-[[package]]
+-name = "tikv-jemallocator"
+-version = "0.7.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "249f09e49ab1609436f34c776e84231bead18d6a955f119f939bdc1d847561bd"
+-dependencies = [
+- "libc",
+- "tikv-jemalloc-sys",
+-]
+ 
+ [[package]]
+ name = "unicode-ident"
+diff -ru a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -165,9 +165,6 @@
+ [dev-dependencies.walkdir]
+ version = "2"
+ 
+-[target.'cfg(all(target_env = "musl", target_pointer_width = "64"))'.dependencies.tikv-jemallocator]
+-version = "0.7.0"
+-
+ [profile.deb]
+ inherits = "release-lto"
+ 
+diff -ru a/crates/core/main.rs b/crates/core/main.rs
+--- a/crates/core/main.rs
++++ b/crates/core/main.rs
+@@ -35,9 +35,6 @@
+ //
+ // Moreover, we only do this on 64-bit systems since jemalloc doesn't support
+ // i686.
+-#[cfg(all(target_env = "musl", target_pointer_width = "64"))]
+-#[global_allocator]
+-static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+ 
+ /// Then, as it was, then again it will be.
+ fn main() -> ExitCode {

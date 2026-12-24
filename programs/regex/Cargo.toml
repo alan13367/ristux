@@ -1,0 +1,12 @@
+[package]
+name = "ristux-regex"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+description = "Regular expressions as POSIX describes them, with those of Perl"
+
+[dependencies]
+memchr = "2"
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "perf", "unicode-word-boundary", "meta", "nfa", "dfa-onepass", "hybrid"] }
+regex-syntax = { version = "0.8", default-features = false, features = ["std", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl"] }

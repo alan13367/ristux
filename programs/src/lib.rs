@@ -1,0 +1,31 @@
+//! What the programs here share.
+
+pub mod args;
+pub mod dates;
+pub mod format;
+pub mod glob;
+pub mod pack;
+pub use ristux_regex as regex;
+
+use std::{io, path::PathBuf};
+
+/// Ends quietly when nobody reads the output any more, as other programs do. The standard
+/// library turns this off.
+pub fn end_with_reader() {
+    // SAFETY: This only sets how a signal is handled, before other threads exist.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+}
+
+/// The message of an error without the number that the standard library adds.
+pub fn describe(err: &io::Error) -> String {
+    let text = err.to_string();
+    match text.rfind(" (os error ") {
+        Some(end) => text[..end].to_owned(),
+        None => text,
+    }
+}
+
+pub fn path(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+}

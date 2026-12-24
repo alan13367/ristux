@@ -131,6 +131,30 @@ pub unsafe extern "C" fn isatty(fd: c_int) -> c_int {
     }
 }
 
+/// Returns the error itself.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ttyname_r(fd: c_int, buffer: *mut c_char, len: size_t) -> c_int {
+    if isatty(fd) == 0 {
+        return *super::thread::__errno_location();
+    }
+    let mut path = *b"/proc/self/fd/\0\0\0\0\0\0\0\0\0\0\0";
+    let mut rest = fd as c_uint;
+    let digits = 1 + rest.checked_ilog10().unwrap_or(0) as usize;
+    for place in (14..14 + digits).rev() {
+        path[place] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+    }
+    let length = syscall!(SYS_readlink, path.as_ptr(), buffer, len);
+    match error_of(length) {
+        Some(error) => error,
+        None if length as usize == len => ERANGE,
+        None => {
+            *buffer.add(length as usize) = 0;
+            0
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn posix_openpt(flags: c_int) -> c_int {
     calls::open(c"/dev/ptmx".as_ptr(), flags, 0)

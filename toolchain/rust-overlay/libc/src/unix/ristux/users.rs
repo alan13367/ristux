@@ -310,3 +310,26 @@ pub unsafe extern "C" fn initgroups(user: *const c_char, first: gid_t) -> c_int 
     }
     calls::setgroups(count as size_t, groups.as_ptr())
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getlogin() -> *mut c_char {
+    super::environment::getenv(c"LOGNAME".as_ptr())
+}
+
+// The system does not write down who logs in, so the list of logins is always empty.
+
+#[unsafe(no_mangle)]
+pub extern "C" fn setutxent() {}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn endutxent() {}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn getutxent() -> *mut utmpx {
+    ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn utmpxname(_file: *const c_char) -> c_int {
+    fail(ENOTSUP)
+}

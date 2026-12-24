@@ -1,0 +1,367 @@
+# Searching: grep, find, xargs, rg, and fd.
+
+$ grep an fruits.txt; grep -v an fruits.txt | wc -l; grep -c e fruits.txt; grep -n rr fruits.txt; grep -i APPLE fruits.txt; grep nothing fruits.txt; echo $?
+  banana
+  6
+  5
+  3:cherry
+  5:elderberry
+  apple
+  1
+$ grep -E '^(a|b).*[ae]$' fruits.txt; grep '^.....$' fruits.txt; grep -E 'r{2}' fruits.txt; grep 'r\{2\}' fruits.txt; grep -x fig fruits.txt; grep -w the words.txt
+  apple
+  banana
+  apple
+  grape
+  cherry
+  elderberry
+  cherry
+  elderberry
+  fig
+  the quick brown fox
+  jumps over the lazy dog
+$ grep -o '[0-9]*ms' access.log; grep -oE '[A-Z]{4,}' access.log | sort | uniq -c; grep -ob an fruits.txt; grep -on 'e.' fruits.txt | head -n 4
+  ms
+  1200ms
+        2 ERROR
+        4 INFO
+        1 POST
+        1 WARN
+  7:an
+  9:an
+  3:er
+  5:el
+  5:er
+  5:er
+$ grep -A1 WARN access.log; grep -B1 WARN access.log; grep -C1 connected access.log; grep -n -A1 ERROR access.log
+  2026-01-02 10:00:05 WARN slow request: GET /items took 1200ms
+  2026-01-02 10:01:12 ERROR database: connection refused (code 111)
+  2026-01-02 10:00:01 INFO server started on port 8080
+  2026-01-02 10:00:05 WARN slow request: GET /items took 1200ms
+  2026-01-02 10:01:13 INFO retrying in 5s
+  2026-01-02 10:01:18 INFO connected
+  2026-01-02 10:02:40 ERROR request failed: POST /login status=500
+  3:2026-01-02 10:01:12 ERROR database: connection refused (code 111)
+  4-2026-01-02 10:01:13 INFO retrying in 5s
+  --
+  6:2026-01-02 10:02:40 ERROR request failed: POST /login status=500
+  7-2026-01-02 10:03:00 INFO GET / status=200
+$ grep -r TODO project | sort; grep -rn TODO project --include='*.rs' | sort; grep -rl TODO project | sort; grep -rL TODO project/src; grep -rc TODO project/src | sort
+  project/notes.tmp:TODO temporary
+  project/src/main.rs:    // TODO: parse arguments
+  project/src/util/mod.rs:    eprintln!("{text}"); // TODO: levels
+  project/target/debug/demo.d:TODO built file
+  project/src/main.rs:6:    // TODO: parse arguments
+  project/src/util/mod.rs:3:    eprintln!("{text}"); // TODO: levels
+  project/notes.tmp
+  project/src/main.rs
+  project/src/util/mod.rs
+  project/target/debug/demo.d
+  project/src/main.rs:1
+  project/src/util/mod.rs:1
+$ grep -r --exclude-dir=target --exclude='*.tmp' TODO project | sort; grep -rh TODO project/src | sort; cd project; grep -rn log . --include=*.rs | sort; grep -r main --exclude-dir=.git
+  project/src/main.rs:    // TODO: parse arguments
+  project/src/util/mod.rs:    eprintln!("{text}"); // TODO: levels
+      // TODO: parse arguments
+      eprintln!("{text}"); // TODO: levels
+  ./src/main.rs:9:    util::log("done");
+  ./src/util/mod.rs:2:pub fn log(text: &str) {
+  src/main.rs:fn main() {
+$ grep -F 'a.b' <<< 'aXb'; echo $?; grep -F '(code 111)' access.log; grep -e apple -e fig fruits.txt; grep -E 'apple|fig' fruits.txt; grep 'apple\|fig' fruits.txt; printf 'apple\nfig\n' | grep -f - fruits.txt
+  1
+  2026-01-02 10:01:12 ERROR database: connection refused (code 111)
+  apple
+  fig
+  apple
+  fig
+  apple
+  fig
+  apple
+  fig
+$ grep -l an *.txt; grep -L an *.txt | head -n 3; grep -H fig fruits.txt; grep -h fig fruits.txt link.txt; grep fig fruits.txt nothing; echo $?; grep -s fig nothing; echo $?; grep -q fig fruits.txt; echo $?
+  fruits.txt
+  link.txt
+  crlf.txt
+  new.txt
+  numbers.txt
+  fruits.txt:fig
+  fig
+  fig
+  fruits.txt:fig
+  2
+  2
+  0
+$ grep -m1 e fruits.txt; grep -c '' fruits.txt; grep '' empty; echo $?; grep -n '^$' words.txt; grep data binary; grep -a -c data binary; grep -z -c data binary; grep -I data binary; echo $?
+  apple
+  7
+  1
+  4:
+  1
+  1
+  1
+$ grep '[[:digit:]]\+$' access.log | wc -l; grep '\bfox\b' words.txt; grep '\<foo\>' words.txt; grep 'o\+' words.txt | wc -l; grep '\(.\)\1' fruits.txt; grep -E '(.)\1' fruits.txt; grep '\w\+ \w\+$' words.txt | head -n 1; grep '\s' words.txt | wc -l
+  3
+  the quick brown fox
+  foo bar  baz
+  3
+  apple
+  cherry
+  elderberry
+  apple
+  cherry
+  elderberry
+  the quick brown fox
+  5
+$ grep -P '\d{3,}' access.log | wc -l; grep -oP '(?<=status=)\d+' access.log; grep -oP 'took \K\d+' access.log; grep -P '^(?!.*INFO)' access.log | wc -l; grep -oP '"\K[^"]+(?=": )' data.json | head -n 2
+  7
+  500
+  200
+  1200
+  3
+  name
+  version
+$ grep -in 'the' words.txt; grep -vE '^\s*$|foo' words.txt | wc -l; grep é utf8.txt; grep -c 'w.rld' utf8.txt; grep -o '日.' utf8.txt; grep --color=always fig fruits.txt | cat -v; grep -e -4 numbers.txt; grep -- -4 numbers.txt
+  1:the quick brown fox
+  2:jumps over the lazy dog
+  3:The End
+  4
+  héllo wörld
+  naïve café
+  1
+  日本
+  ^[[01;31m^[[Kfig^[[m^[[K
+  -4
+  -4
+$ cat access.log | grep ERROR | grep -v database; ps > /dev/null; grep root < passwd | cut -d: -f7; grep -E '^[^:]+:[^:]*:1[0-9]{3}:' passwd | cut -d: -f1; echo 'a.b*c' | grep 'a\.b\*c'; echo 'x+y' | grep 'x+y'; echo ab | grep -E 'a(b|$)'
+  2026-01-02 10:02:40 ERROR request failed: POST /login status=500
+  /bin/sh
+  ada
+  ken
+  a.b*c
+  x+y
+  ab
+$ egrep 'a|b' fruits.txt | wc -l; fgrep . numbers.txt; grep -E '[^[:alnum:][:space:]]' words.txt; grep '[]x]' <<< 'a]b'; grep -E 'a{,2}b' <<< aab; grep 'a*' <<< zzz; grep -E '()' <<< x; grep -E 'a{' <<< 'a{'; grep '\.txt$' <(ls) | wc -l
+  5
+  3.5
+  a]b
+  aab
+  zzz
+  x
+  a{
+  9
+$ grep 'a[' fruits.txt; echo $?; grep -E '(a' fruits.txt; echo $?; grep; echo $?; grep -y FIG fruits.txt; grep -nH fig fruits.txt; grep -T -n fig fruits.txt; grep -Z -l fig fruits.txt | tr '\0' ':'; echo; grep --include='*.toml' -rh name .
+  2
+  2
+  2
+  fig
+  fruits.txt:6:fig
+   6:	fig
+  fruits.txt:
+  name = "demo"
+$ find project -name '*.rs' | sort; find project -type d | sort; find project -maxdepth 1 -type f | sort; find . -name '*.txt' -newer fruits.txt; find project -mindepth 2 -name 'm*' | sort; find empty-dir
+  project/src/main.rs
+  project/src/util/mod.rs
+  project
+  project/.git
+  project/src
+  project/src/util
+  project/target
+  project/target/debug
+  project/.gitignore
+  project/Cargo.toml
+  project/notes.tmp
+  ./link.txt
+  project/src/main.rs
+  project/src/util/mod.rs
+  empty-dir
+$ find . -maxdepth 1 -size 0 -type f; find . -maxdepth 1 -empty | sort; find . -maxdepth 1 -type l; find . -maxdepth 1 -size +100c -name '*.log'; find . -maxdepth 1 -iname 'FRUITS*'; find . -maxdepth 1 -perm 755 -type f; find . -maxdepth 1 -name '.*' -type f
+  ./empty
+  ./empty
+  ./empty-dir
+  ./link.txt
+  ./access.log
+  ./fruits.txt
+  ./script.sh
+  ./.hidden
+$ find project -name target -prune -o -name '*.rs' -print | sort; find project -type f -not -path '*/target/*' -not -path '*/.git/*' | sort; find project \( -name '*.rs' -o -name '*.toml' \) -type f | sort; find project ! -name '*.*' -type f; find project -type f -a -name 'm*' -o -name 'C*' | sort
+  project/src/main.rs
+  project/src/util/mod.rs
+  project/.gitignore
+  project/Cargo.toml
+  project/notes.tmp
+  project/src/main.rs
+  project/src/util/mod.rs
+  project/Cargo.toml
+  project/src/main.rs
+  project/src/util/mod.rs
+  project/.git/HEAD
+  project/Cargo.toml
+  project/src/main.rs
+  project/src/util/mod.rs
+$ find project -name '*.rs' -exec wc -l {} \; | sort; find project -name '*.rs' -exec grep -l TODO {} + | sort; find project -name '*.rs' -exec sh -c 'echo "$(basename "$1")"' _ {} \; | sort; find project -name '*.rs' | sort | xargs wc -l | tail -n 1
+  10 project/src/main.rs
+  9 project/src/util/mod.rs
+  project/src/main.rs
+  project/src/util/mod.rs
+  main.rs
+  mod.rs
+   19 total
+$ find project -name '*.rs' -print0 | sort -z | xargs -0 -n1 basename; find . -maxdepth 1 -name '* *' -print0 | xargs -0 cat; find project -name '*.tmp' -delete; ls project; find project -name '*.rs' -printf '%f %s %p\n' | sort; find project -maxdepth 1 -printf '%y %m %P\n' | sort | grep '^f'
+  main.rs
+  mod.rs
+  spaces in the name
+  Cargo.toml
+  src
+  target
+  main.rs 179 project/src/main.rs
+  mod.rs 135 project/src/util/mod.rs
+  f 644 .gitignore
+  f 644 Cargo.toml
+$ find . -maxdepth 1 -mtime +0 -name 'f*'; find . -mmin -5 -type f -maxdepth 1 2>/dev/null; touch x; find . -mmin -5 -type f; find nothing; echo $?; find project -regex '.*/m[a-z]*\.rs' | sort; find project -regextype posix-extended -regex '.*(main|mod)\.rs' | sort; find project -path '*src*' -name '*.rs' | sort
+  ./fruits.txt
+  ./x
+  1
+  project/src/main.rs
+  project/src/util/mod.rs
+  project/src/main.rs
+  project/src/util/mod.rs
+  project/src/main.rs
+  project/src/util/mod.rs
+$ find . -maxdepth 1 -type f -name '*.csv' -ls | awk '{print $3, $7, $NF}'; find project -name main.rs -quit; find project -name main.rs -print -quit; find project -depth -type d | tail -n 1; find -L . -maxdepth 1 -type f -name 'link*'; find -name '*.csv'; find . -maxdepth 1 -user root -name '*.csv'; find project -type f,d -name 's*'; find project -execdir true \; ; echo $?
+  -rw-r--r-- 78 ./people.csv
+  project/src/main.rs
+  project
+  ./link.txt
+  ./people.csv
+  ./people.csv
+  project/src
+  0
+$ echo a b c | xargs echo x; echo a b c | xargs -n1 echo; echo a b c | xargs -I{} echo '<{}>'; printf 'a\nb\n' | xargs -I % sh -c 'echo %-%'; printf 'a b\nc\n' | xargs -L1 echo; printf '' | xargs echo none; printf '' | xargs -r echo none; echo "'a b' c" | xargs -n1; echo 1 2 3 4 | xargs -n2 -P2 | sort; printf 'a b\n' | xargs -d '\n' -n1 echo
+  x a b c
+  a
+  b
+  c
+  <a b c>
+  a-a
+  b-b
+  a b
+  c
+  none
+  a b
+  c
+  1 2
+  3 4
+  a b
+$ echo x | xargs false; echo $?; echo 3 | xargs -I{} sh -c 'exit {}'; echo $?; echo a | xargs nosuch; echo $?; printf 'a\0b c\0' | xargs -0 -n1; echo a b | xargs -t echo 2>&1; seq 5 | xargs; ls *.txt | xargs -I{} basename {} .txt | head -n 2; echo a,b | xargs -d, echo
+  123
+  123
+  127
+  a
+  b c
+  echo a b
+  a b
+  1 2 3 4 5
+  crlf
+  fruits
+  a b
+  
+$ rg an fruits.txt; rg -n an fruits.txt; rg -c e fruits.txt; rg nothing fruits.txt; echo $?; rg -i APPLE fruits.txt; rg -v an fruits.txt | wc -l; rg -o '\d+ms' access.log; rg -w the words.txt; rg -F '(code' access.log
+  banana
+  2:banana
+  5
+  1
+  apple
+  6
+  1200ms
+  the quick brown fox
+  jumps over the lazy dog
+  2026-01-02 10:01:12 ERROR database: connection refused (code 111)
+$ rg TODO project | sort; rg -n TODO project | sort; rg -l TODO project | sort; rg --files project | sort; rg --no-ignore TODO project | sort; rg --hidden --files project | sort; rg -uu --files project | sort
+  project/src/main.rs:    // TODO: parse arguments
+  project/src/util/mod.rs:    eprintln!("{text}"); // TODO: levels
+  project/src/main.rs:6:    // TODO: parse arguments
+  project/src/util/mod.rs:3:    eprintln!("{text}"); // TODO: levels
+  project/src/main.rs
+  project/src/util/mod.rs
+  project/Cargo.toml
+  project/src/main.rs
+  project/src/util/mod.rs
+  project/notes.tmp:TODO temporary
+  project/src/main.rs:    // TODO: parse arguments
+  project/src/util/mod.rs:    eprintln!("{text}"); // TODO: levels
+  project/target/debug/demo.d:TODO built file
+  project/.git/HEAD
+  project/.gitignore
+  project/Cargo.toml
+  project/src/main.rs
+  project/src/util/mod.rs
+  project/.git/HEAD
+  project/.gitignore
+  project/Cargo.toml
+  project/notes.tmp
+  project/src/main.rs
+  project/src/util/mod.rs
+  project/target/debug/demo.d
+$ cd project; rg TODO | sort; rg -t rust log | sort; rg -g '*.toml' name; rg -g '!*.rs' -l . | sort; rg -A1 'fn main' src/main.rs; rg --no-filename TODO | sort; rg -c TODO | sort; rg --files-without-match TODO | sort; rg -e main -e mod src | sort
+  src/main.rs:    // TODO: parse arguments
+  src/util/mod.rs:    eprintln!("{text}"); // TODO: levels
+  src/main.rs:    util::log("done");
+  src/util/mod.rs:pub fn log(text: &str) {
+  Cargo.toml:name = "demo"
+  Cargo.toml
+  fn main() {
+      // TODO: parse arguments
+      // TODO: parse arguments
+      eprintln!("{text}"); // TODO: levels
+  src/main.rs:1
+  src/util/mod.rs:1
+  Cargo.toml
+  src/main.rs:fn main() {
+  src/main.rs:mod util;
+  src/util/mod.rs:mod tests {
+$ rg '(\w+)=(\d+)' -r '$2:$1' access.log | head -n 1; rg -o 'status=(\d+)' -r '$1' access.log; rg -m1 INFO access.log; rg --json fig fruits.txt | jq -r 'select(.type == "match") | .data.lines.text'; rg -U 'cherry\ndate' fruits.txt; cat fruits.txt | rg fig; rg -S fig fruits.txt; rg --count-matches a fruits.txt; rg -x fig fruits.txt; rg --column fig fruits.txt; rg --heading -n fig fruits.txt
+  2026-01-02 10:02:40 ERROR request failed: POST /login 500:status
+  500
+  200
+  2026-01-02 10:00:01 INFO server started on port 8080
+  fig
+  
+  cherry
+  date
+  fig
+  fig
+  6
+  fig
+  6:1:fig
+  6:fig
+$ fd . project | sort; fd rs project | sort; fd -e rs . project | sort; fd -t d . project | sort; fd -H gitignore project; fd -I tmp project; fd -g '*.toml' project; fd -t f -d 1 . project | sort; fd '^m' project | sort; fd nothing; echo $?
+  project/Cargo.toml
+  project/src/
+  project/src/main.rs
+  project/src/util/
+  project/src/util/mod.rs
+  project/src/main.rs
+  project/src/util/mod.rs
+  project/src/main.rs
+  project/src/util/mod.rs
+  project/src/
+  project/src/util/
+  project/.gitignore
+  project/notes.tmp
+  project/Cargo.toml
+  project/Cargo.toml
+  project/src/main.rs
+  project/src/util/mod.rs
+  0
+$ cd project; fd main; fd -e rs -x basename {} | sort; fd -e rs -X wc -l | tail -n 1; fd -p src/util; fd -E util . src | sort; fd -t f . --changed-within 1d; fd -a main | sed 's/.*work/work/'; fd -0 main | tr '\0' ':'; echo; fd -e rs -x echo {/} {//} {.} {/.} | sort
+  src/main.rs
+  main.rs
+  mod.rs
+   19 total
+  src/util/
+  src/util/mod.rs
+  src/main.rs
+  work/project/src/main.rs
+  ./src/main.rs:
+  main.rs ./src src/main main
+  mod.rs ./src/util src/util/mod mod

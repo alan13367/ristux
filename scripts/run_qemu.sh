@@ -7,7 +7,7 @@ ISO_IMAGE="${ISO_IMAGE:-build/ristux.iso}"
 DISK_IMAGE="${DISK_IMAGE:-build/disk.img}"
 QEMU_FLAGS="${QEMU_FLAGS:-}"
 if [[ -z "$QEMU_FLAGS" ]]; then
-  QEMU_FLAGS="-m 2048M -smp 4 -cpu qemu64,+smep,+smap,+umip"
+  QEMU_FLAGS="-m 2048M -smp 4 -cpu max"
 fi
 HEADLESS=0
 ENABLE_NET="${RISTUX_ENABLE_NET:-0}"

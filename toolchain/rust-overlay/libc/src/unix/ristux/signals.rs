@@ -239,6 +239,33 @@ pub unsafe extern "C" fn sigismember(set: *const sigset_t, signal: c_int) -> c_i
     }
 }
 
+/// The first signal that programs can use as they like. As in musl, the ones before it are
+/// left to the library.
+#[unsafe(no_mangle)]
+pub extern "C" fn __libc_current_sigrtmin() -> c_int {
+    35
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn __libc_current_sigrtmax() -> c_int {
+    64
+}
+
+/// The kernel numbers the timers of a program from 0, and writes 4 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn timer_create(
+    clock: clockid_t,
+    event: *mut sigevent,
+    timer: *mut timer_t,
+) -> c_int {
+    let mut number: c_int = 0;
+    let result = syscall!(SYS_timer_create, clock, event, ptr::addr_of_mut!(number));
+    if super::error_of(result).is_none() {
+        *timer = number as usize as timer_t;
+    }
+    super::finish(result) as c_int
+}
+
 /// Ends the program with `SIGABRT`, whatever it did to prevent that.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn abort() -> ! {

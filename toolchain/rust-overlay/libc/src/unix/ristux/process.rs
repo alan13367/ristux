@@ -411,3 +411,17 @@ pub unsafe extern "C" fn getentropy(buffer: *mut c_void, len: size_t) -> c_int {
     }
     0
 }
+
+/// How many programs wanted to run on average in the last 1, 5, and 15 minutes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getloadavg(loads: *mut f64, count: c_int) -> c_int {
+    let mut info: sysinfo = core::mem::zeroed();
+    if calls::sysinfo(ptr::addr_of_mut!(info)) != 0 {
+        return -1;
+    }
+    let count = (count.max(0) as usize).min(info.loads.len());
+    for (index, load) in info.loads.iter().take(count).enumerate() {
+        *loads.add(index) = *load as f64 / 65536.0;
+    }
+    count as c_int
+}

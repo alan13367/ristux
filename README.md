@@ -16,6 +16,7 @@ order of work.
 | [docs/roadmap.md](docs/roadmap.md) | Current state, hardware target, and plan |
 | [docs/agents.md](docs/agents.md) | Design for running coding agents safely; not built yet |
 | [docs/abi.md](docs/abi.md) | System calls and the interface for user programs |
+| [docs/commands.md](docs/commands.md) | Where the commands come from, and how they are compared with Linux |
 | [docs/toolchain.md](docs/toolchain.md) | The Rust compiler inside Ristux and how to update it |
 | [docs/utm.md](docs/utm.md) | Running and installing Ristux, for example in UTM |
 
@@ -60,7 +61,7 @@ to Ristux. Paste text there: the window of QEMU cannot receive it.
 
 ```sh
 scripts/smoke_test.sh            # full boot test
-scripts/quick_fixture.sh <name>  # one scenario, for example shell-for
+scripts/quick_fixture.sh <name>  # one scenario, for example commands
 scripts/debug_qemu.sh            # start paused, with GDB on port 1234
 ```
 
@@ -78,8 +79,9 @@ turn: it breaks one system call after the other, and one of them has to fail eac
 | Path | Contents |
 | --- | --- |
 | `kernel/` | The kernel, including the Multiboot2 boot code |
-| `userland/` | Shell, tools, installer, and linker |
-| `toolchain/` | Changes to Rust's `std`, `libc`, and Cargo, plus the SSH and Git helpers |
+| `programs/` | The shell and commands that use the standard library |
+| `userland/` | System tools, installer, linker, and checks, without the standard library |
+| `toolchain/` | Changes to Rust's `std`, `libc`, and Cargo, the SSH and Git helpers, and programs of others (`ports/`) |
 | `rootfs/` | Files and manifests for the system image |
 | `tools/` | Image builders that run on the host |
 | `scripts/` | Build, run, and test scripts |

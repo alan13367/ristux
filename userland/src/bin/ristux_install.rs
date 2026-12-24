@@ -288,13 +288,13 @@ fn write_onboarding(config: &Config) -> bool {
     let _ = sys::sethostname(config.hostname.as_ptr(), config.hostname.len());
 
     let mut passwd = Vec::new();
-    passwd.extend_from_slice(b"root:x:0:0:root:/root:/bin/sh\n");
+    passwd.extend_from_slice(b"root:x:0:0:root:/root:/bin/bash\n");
     passwd.extend_from_slice(&config.username);
     passwd.extend_from_slice(b":x:1000:1000:");
     passwd.extend_from_slice(&config.username);
     passwd.extend_from_slice(b":/home/");
     passwd.extend_from_slice(&config.username);
-    passwd.extend_from_slice(b":/bin/sh\n");
+    passwd.extend_from_slice(b":/bin/bash\n");
     if !inst::write_file(b"etc/passwd", &passwd, 0o644) {
         return false;
     }

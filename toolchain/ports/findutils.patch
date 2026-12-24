@@ -1,0 +1,96 @@
+diff -ru a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -958,26 +958,11 @@
+ [[package]]
+ name = "onig"
+ version = "6.5.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "0cc3cbf698f9438986c11a880c90a6d04b9de27575afd28bbf45b154b6c709e2"
+ dependencies = [
+- "bitflags 2.13.1",
+- "libc",
+- "once_cell",
+- "onig_sys",
++ "ristux-regex",
+ ]
+ 
+ [[package]]
+-name = "onig_sys"
+-version = "69.9.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1e68317604e77e53b85896388e1a803c1d21b74c899ec9e5e1112db90735edd7"
+-dependencies = [
+- "cc",
+- "pkg-config",
+-]
+-
+-[[package]]
+ name = "oorandom"
+ version = "11.1.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -1010,12 +995,6 @@
+ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+ 
+ [[package]]
+-name = "pkg-config"
+-version = "0.3.33"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e"
+-
+-[[package]]
+ name = "plotters"
+ version = "0.3.7"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -1205,6 +1184,15 @@
+ version = "1.9.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ba39f3699c378cd8970968dcbff9c43159ea4cfbd88d43c00b22f2ef10a435d2"
++
++[[package]]
++name = "ristux-regex"
++version = "0.1.0"
++dependencies = [
++ "memchr",
++ "regex-automata",
++ "regex-syntax",
++]
+ 
+ [[package]]
+ name = "rlimit"
+diff -ru a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -231,3 +231,6 @@
+ lto = "fat"
+ codegen-units = 1
+ panic = "abort"
++
++[patch.crates-io]
++onig = { path = "../../../../toolchain/ports/onig" }
+Only in a: Cargo.toml.orig
+diff -ru a/src/xargs/mod.rs b/src/xargs/mod.rs
+--- a/src/xargs/mod.rs
++++ b/src/xargs/mod.rs
+@@ -499,7 +499,20 @@
+         }
+ 
+         if self.options.verbose {
+-            eprintln!("{command:?}");
++            // As it could be typed. `Debug` would show the environment too.
++            let words: Vec<String> = std::iter::once(command.get_program())
++                .chain(command.get_args())
++                .map(|word| {
++                    let word = word.to_string_lossy();
++                    let is_plain = |c: char| c.is_alphanumeric() || "%+,-./:=@_".contains(c);
++                    if !word.is_empty() && word.chars().all(is_plain) {
++                        word.into_owned()
++                    } else {
++                        format!("'{}'", word.replace('\'', "'\\''"))
++                    }
++                })
++                .collect();
++            eprintln!("{}", words.join(" "));
+         }
+ 
+         match &self.options.action {

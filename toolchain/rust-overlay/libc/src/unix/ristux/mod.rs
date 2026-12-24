@@ -43,11 +43,14 @@ macro_rules! calls {
 }
 
 mod alloc;
+mod attributes;
 mod calls;
 mod dates;
 mod dylib;
 mod environment;
 mod files;
+mod locale;
+mod math;
 mod names;
 mod net;
 mod process;

@@ -36,6 +36,11 @@ calls! {
         from: c_int, from_at: *mut off64_t, to: c_int, to_at: *mut off64_t, len: size_t,
         flags: c_uint
     ) -> ssize_t = SYS_copy_file_range;
+    splice(
+        from: c_int, from_at: *mut loff_t, to: c_int, to_at: *mut loff_t, len: size_t,
+        flags: c_uint
+    ) -> ssize_t = SYS_splice;
+    tee(from: c_int, to: c_int, len: size_t, flags: c_uint) -> ssize_t = SYS_tee;
 
     // Names of files
     stat(path: *const c_char, result: *mut stat) -> c_int = SYS_stat;
@@ -108,6 +113,10 @@ calls! {
         mask: *const sigset_t
     ) -> c_int = SYS_epoll_pwait + 8;
     eventfd(value: c_uint, flags: c_int) -> c_int = SYS_eventfd2;
+    inotify_init1(flags: c_int) -> c_int = SYS_inotify_init1;
+    inotify_add_watch(fd: c_int, path: *const c_char, events: u32) -> c_int
+        = SYS_inotify_add_watch;
+    inotify_rm_watch(fd: c_int, watch: c_int) -> c_int = SYS_inotify_rm_watch;
     timerfd_create(clock: clockid_t, flags: c_int) -> c_int = SYS_timerfd_create;
     timerfd_settime(fd: c_int, flags: c_int, new: *const itimerspec, old: *mut itimerspec)
         -> c_int = SYS_timerfd_settime;
@@ -122,7 +131,12 @@ calls! {
     // Time
     gettimeofday(time: *mut timeval, zone: *mut c_void) -> c_int = SYS_gettimeofday;
     clock_gettime(clock: clockid_t, time: *mut timespec) -> c_int = SYS_clock_gettime;
+    clock_settime(clock: clockid_t, time: *const timespec) -> c_int = SYS_clock_settime;
     clock_getres(clock: clockid_t, time: *mut timespec) -> c_int = SYS_clock_getres;
+    timer_settime(timer: timer_t, flags: c_int, new: *const itimerspec, old: *mut itimerspec)
+        -> c_int = SYS_timer_settime;
+    timer_gettime(timer: timer_t, now: *mut itimerspec) -> c_int = SYS_timer_gettime;
+    timer_delete(timer: timer_t) -> c_int = SYS_timer_delete;
     nanosleep(time: *const timespec, left: *mut timespec) -> c_int = SYS_nanosleep;
     times(result: *mut tms) -> clock_t = SYS_times;
     alarm(seconds: c_uint) -> c_uint = SYS_alarm;
@@ -181,6 +195,7 @@ calls! {
         = SYS_sched_setaffinity;
     kill(pid: pid_t, signal: c_int) -> c_int = SYS_kill;
     sigaltstack(new: *const stack_t, old: *mut stack_t) -> c_int = SYS_sigaltstack;
+    prctl(what: c_int, a: c_ulong, b: c_ulong, c: c_ulong, d: c_ulong) -> c_int = SYS_prctl;
     pause() -> c_int = SYS_pause;
 
     // Sockets

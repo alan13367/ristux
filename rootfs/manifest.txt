@@ -1,97 +1,45 @@
 # Deterministic root filesystem manifest.
 # Paths are archived in sorted order by tools/build_rootfs.rs.
 file /bin/init ../build/userland/init.elf
-file /bin/sh ../build/userland/sh.elf
 file /bin/ansi_demo ../build/userland/ansi_demo.elf
 file /bin/ar ../build/userland/ar.elf
-file /bin/awk ../build/userland/awk.elf
-file /bin/basename ../build/userland/basename.elf
-file /bin/cat ../build/userland/cat.elf
-file /bin/chmod ../build/userland/chmod.elf
-file /bin/chown ../build/userland/chown.elf
-file /bin/cmp ../build/userland/cmp.elf
-file /bin/cp ../build/userland/cp.elf
 file /bin/cargo ../build/official-rust/bin/cargo
-file /bin/git-upload-pack ../build/official-rust/bin/git-upload-pack
-file /bin/ssh ../build/official-rust/bin/ssh
+file /bin/git-upload-pack ../build/transports/out/git-upload-pack
+file /bin/ssh ../build/transports/out/ssh
 file /bin/tc testdata/toolchain-smoke.sh
 file /bin/tcf testdata/toolchain-fast-smoke.sh
 file /bin/tcp testdata/proc-macro-smoke.sh
 file /bin/tcg testdata/cargo-git-smoke.sh
 file /bin/tcgs testdata/cargo-ssh-git-smoke.sh
-file /bin/cut ../build/userland/cut.elf
-file /bin/curl_lite ../build/userland/curl_lite.elf
-file /bin/date ../build/userland/date.elf
-file /bin/dd ../build/userland/dd.elf
-file /bin/df ../build/userland/df.elf
-file /bin/diff ../build/userland/diff.elf
-file /bin/dirname ../build/userland/dirname.elf
 file /bin/edit ../build/userland/edit.elf
 file /bin/vi ../build/userland/edit.elf
-file /bin/echo ../build/userland/echo.elf
-file /bin/env ../build/userland/env.elf
-file /usr/bin/env ../build/userland/env.elf
-file /bin/expr ../build/userland/expr.elf
-file /bin/false ../build/userland/false.elf
-file /bin/find ../build/userland/find.elf
 file /bin/free ../build/userland/free.elf
-file /bin/grep ../build/userland/grep.elf
-file /bin/gzip ../build/userland/gzip.elf
-file /bin/gunzip ../build/userland/gzip.elf
-file /bin/xz ../build/userland/xz.elf
-file /bin/unxz ../build/userland/xz.elf
-file /bin/xzcat ../build/userland/xz.elf
-file /bin/head ../build/userland/head.elf
-file /bin/hostname ../build/userland/hostname.elf
-file /bin/id ../build/userland/id.elf
-file /bin/install ../build/userland/install.elf
-file /bin/kill ../build/userland/kill.elf
 file /bin/login ../build/userland/login.elf
 file /bin/fdisk ../build/userland/fdisk.elf
-file /bin/ln ../build/userland/ln.elf
 file /bin/loopback_check ../build/userland/loopback_check.elf
-file /bin/ls ../build/userland/ls.elf
 file /bin/make ../build/userland/make.elf
 file /bin/mount ../build/userland/mount.elf
 file /bin/umount ../build/userland/umount.elf
 file /bin/loadkeys ../build/userland/loadkeys.elf
-file /bin/mkdir ../build/userland/mkdir.elf
-file /bin/mkfifo ../build/userland/mkfifo.elf
-file /bin/mv ../build/userland/mv.elf
-file /bin/patch ../build/userland/patch.elf
 file /bin/ping ../build/userland/ping.elf
 file /bin/ip ../build/userland/ip.elf
 file /bin/pkg ../build/userland/pkg.elf
 file /bin/pkgconf ../build/userland/pkgconf.elf
-file /bin/printf ../build/userland/printf.elf
 file /bin/ps ../build/userland/ps.elf
 file /bin/pty_shell_check ../build/userland/pty_shell_check.elf
-file /bin/pwd ../build/userland/pwd.elf
-file /bin/readlink ../build/userland/readlink.elf
 file /bin/ristux-ld ../build/userland/ristux_ld.elf
 file /usr/lib/rustlib/x86_64-unknown-ristux/bin/ristux-ld ../build/userland/ristux_ld.elf
 file /bin/rust_host_probe ../build/userland/rust_host_probe.elf
 file /bin/rustc_metadata_probe ../build/userland/rustc_metadata_probe.elf
 file /bin/rust_std_probe ../build/userland/rust_std_probe.elf
 file /bin/std_check ../build/userland/std_check.elf
-file /bin/rm ../build/userland/rm.elf
 file /bin/rustc ../build/official-rust/bin/rustc
 file /bin/rustdoc ../build/userland/rustdoc.elf
-file /bin/sed ../build/userland/sed.elf
-file /bin/seq ../build/userland/seq.elf
 file /bin/sig_demo ../build/userland/sig_demo.elf
 file /bin/shutdown ../build/userland/shutdown.elf
 file /bin/poweroff ../build/userland/shutdown.elf
 file /bin/halt ../build/userland/shutdown.elf
 file /bin/reboot ../build/userland/shutdown.elf
-file /bin/sort ../build/userland/sort.elf
-file /bin/stat ../build/userland/stat.elf
-file /bin/stty ../build/userland/stty.elf
-file /bin/test ../build/userland/test.elf
-file /bin/[ ../build/userland/test.elf
-file /bin/tail ../build/userland/tail.elf
-file /bin/tee ../build/userland/tee.elf
-file /bin/touch ../build/userland/touch.elf
 file /bin/fs_check ../build/userland/fs_check.elf
 file /bin/proc_check ../build/userland/proc_check.elf
 file /bin/ipc_check ../build/userland/ipc_check.elf
@@ -100,8 +48,6 @@ file /bin/net_check ../build/userland/net_check.elf
 file /bin/mem_check ../build/userland/mem_check.elf
 file /bin/sys_check ../build/userland/sys_check.elf
 file /bin/break_check ../build/userland/break_check.elf
-file /bin/chroot ../build/userland/chroot.elf
-file /bin/sync ../build/userland/sync.elf
 file /bin/perm_check ../build/userland/perm_check.elf
 file /bin/su ../build/userland/su.elf
 file /bin/sudo ../build/userland/sudo.elf
@@ -111,26 +57,169 @@ file /bin/userdel ../build/userland/users.elf
 file /bin/usermod ../build/userland/users.elf
 file /bin/groupadd ../build/userland/users.elf
 file /bin/groupdel ../build/userland/users.elf
-file /bin/chgrp ../build/userland/chown.elf
-file /bin/whoami ../build/userland/id.elf
-file /bin/groups ../build/userland/id.elf
-file /bin/sleep ../build/userland/sleep.elf
 file /bin/ssh_banner ../build/userland/ssh_banner.elf
-file /bin/tar ../build/userland/tar.elf
-file /bin/tr ../build/userland/tr.elf
-file /bin/true ../build/userland/true.elf
 file /bin/udp ../build/userland/udp.elf
-file /bin/uname ../build/userland/uname.elf
-file /bin/uniq ../build/userland/uniq.elf
 file /bin/uptime ../build/userland/uptime.elf
-file /bin/wc ../build/userland/wc.elf
-file /bin/which ../build/userland/which.elf
-file /bin/xargs ../build/userland/xargs.elf
-file /bin/yes ../build/userland/yes.elf
+
+# Written for Ristux, with the standard library, in `programs/`.
+file /bin/sh ../build/programs/out/sh
+link /bin/bash sh
+file /bin/awk ../build/programs/out/awk
+file /bin/bc ../build/programs/out/bc
+file /bin/cmp ../build/programs/out/cmp
+file /bin/column ../build/programs/out/column
+file /bin/curl ../build/programs/out/curl
+file /bin/diff ../build/programs/out/diff
+file /bin/file ../build/programs/out/file
+file /bin/grep ../build/programs/out/grep
+link /bin/egrep grep
+link /bin/fgrep grep
+file /bin/gzip ../build/programs/out/gzip
+link /bin/gunzip gzip
+link /bin/zcat gzip
+link /bin/bzip2 gzip
+link /bin/bunzip2 gzip
+link /bin/bzcat gzip
+link /bin/xz gzip
+link /bin/unxz gzip
+link /bin/xzcat gzip
+file /bin/hexdump ../build/programs/out/hexdump
+link /bin/hd hexdump
+file /bin/less ../build/programs/out/less
+link /bin/more less
+file /bin/patch ../build/programs/out/patch
+file /bin/rev ../build/programs/out/rev
+file /bin/sed ../build/programs/out/sed
+file /bin/tar ../build/programs/out/tar
+file /bin/time ../build/programs/out/time
+file /bin/tput ../build/programs/out/tput
+link /bin/clear tput
+link /bin/reset tput
+file /bin/which ../build/programs/out/which
+file /bin/xxd ../build/programs/out/xxd
+file /bin/command_check ../build/programs/out/command_check
+
+# Programs of others, which `toolchain/ports/ports.txt` lists.
+file /bin/coreutils ../build/ports/out/coreutils
+link /bin/[ coreutils
+link /bin/arch coreutils
+link /bin/b2sum coreutils
+link /bin/base32 coreutils
+link /bin/base64 coreutils
+link /bin/basename coreutils
+link /bin/basenc coreutils
+link /bin/cat coreutils
+link /bin/chgrp coreutils
+link /bin/chmod coreutils
+link /bin/chown coreutils
+link /bin/chroot coreutils
+link /bin/cksum coreutils
+link /bin/comm coreutils
+link /bin/cp coreutils
+link /bin/csplit coreutils
+link /bin/cut coreutils
+link /bin/date coreutils
+link /bin/dd coreutils
+link /bin/df coreutils
+link /bin/dir coreutils
+link /bin/dircolors coreutils
+link /bin/dirname coreutils
+link /bin/du coreutils
+link /bin/echo coreutils
+link /bin/env coreutils
+link /bin/expand coreutils
+link /bin/expr coreutils
+link /bin/factor coreutils
+link /bin/false coreutils
+link /bin/fmt coreutils
+link /bin/fold coreutils
+link /bin/groups coreutils
+link /bin/head coreutils
+link /bin/hostid coreutils
+link /bin/hostname coreutils
+link /bin/id coreutils
+link /bin/install coreutils
+link /bin/join coreutils
+link /bin/kill coreutils
+link /bin/link coreutils
+link /bin/ln coreutils
+link /bin/logname coreutils
+link /bin/ls coreutils
+link /bin/md5sum coreutils
+link /bin/mkdir coreutils
+link /bin/mkfifo coreutils
+link /bin/mknod coreutils
+link /bin/mktemp coreutils
+link /bin/mv coreutils
+link /bin/nice coreutils
+link /bin/nl coreutils
+link /bin/nohup coreutils
+link /bin/nproc coreutils
+link /bin/numfmt coreutils
+link /bin/od coreutils
+link /bin/paste coreutils
+link /bin/pathchk coreutils
+link /bin/pr coreutils
+link /bin/printenv coreutils
+link /bin/printf coreutils
+link /bin/ptx coreutils
+link /bin/pwd coreutils
+link /bin/readlink coreutils
+link /bin/realpath coreutils
+link /bin/rm coreutils
+link /bin/rmdir coreutils
+link /bin/seq coreutils
+link /bin/sha1sum coreutils
+link /bin/sha224sum coreutils
+link /bin/sha256sum coreutils
+link /bin/sha384sum coreutils
+link /bin/sha512sum coreutils
+link /bin/shred coreutils
+link /bin/shuf coreutils
+link /bin/sleep coreutils
+link /bin/sort coreutils
+link /bin/split coreutils
+link /bin/stat coreutils
+link /bin/stty coreutils
+link /bin/sum coreutils
+link /bin/sync coreutils
+link /bin/tac coreutils
+link /bin/tail coreutils
+link /bin/tee coreutils
+link /bin/test coreutils
+link /bin/timeout coreutils
+link /bin/touch coreutils
+link /bin/tr coreutils
+link /bin/true coreutils
+link /bin/truncate coreutils
+link /bin/tsort coreutils
+link /bin/tty coreutils
+link /bin/uname coreutils
+link /bin/unexpand coreutils
+link /bin/uniq coreutils
+link /bin/unlink coreutils
+link /bin/vdir coreutils
+link /bin/wc coreutils
+link /bin/whoami coreutils
+link /bin/yes coreutils
+file /bin/rg ../build/ports/out/rg
+file /bin/fd ../build/ports/out/fd
+file /bin/find ../build/ports/out/find
+file /bin/xargs ../build/ports/out/xargs
+file /bin/jaq ../build/ports/out/jaq
+link /bin/jq jaq
+# Scripts begin with this path.
+link /usr/bin/env /bin/env
+
+# Whom to trust about the names of servers.
+file /etc/ssl/certs/ca-certificates.crt ../build/ca-certificates.crt
+link /etc/ssl/cert.pem certs/ca-certificates.crt
+
 file /etc/os-release etc/os-release
 file /etc/hosts etc/hosts
 # The kernel shows there what the network says about names.
 link /etc/resolv.conf /proc/net/pnp
+link /etc/mtab /proc/self/mounts
 file /usr/lib/pkgconfig/ristux.pc usr/lib/pkgconfig/ristux.pc
 file /usr/lib/rustlib/ristux-rust-manifest.toml ../build/ristux-rust-manifest.toml
 file /usr/lib/rustlib/x86_64-unknown-ristux/target.json ../targets/x86_64-unknown-ristux.json
@@ -152,74 +241,39 @@ file /usr/share/testdata/cargo-proc-macro/identity-macro/src/lib.rs testdata/car
 file /usr/share/testdata/cargo-git-dependency.tar.gz ../build/testdata/cargo-git-dependency.tar.gz
 file /usr/share/testdata/cargo-git-consumer/Cargo.toml testdata/cargo-git-consumer/Cargo.toml
 file /usr/share/testdata/cargo-git-consumer/src/main.rs testdata/cargo-git-consumer/src/main.rs
+file /usr/share/testdata/commands/agents.txt testdata/commands/agents.txt
+file /usr/share/testdata/commands/editing.txt testdata/commands/editing.txt
+file /usr/share/testdata/commands/files.txt testdata/commands/files.txt
+file /usr/share/testdata/commands/search.txt testdata/commands/search.txt
+file /usr/share/testdata/commands/shell.txt testdata/commands/shell.txt
+file /usr/share/testdata/commands/text.txt testdata/commands/text.txt
 file /usr/share/testdata/ssh-smoke-id_ed25519 testdata/ssh-smoke-id_ed25519
 file /usr/share/testdata/ssh-smoke-id_ed25519.pub testdata/ssh-smoke-id_ed25519.pub
 package-archive base-files 0.1.0 ../build/packages/base-files.tar.gz /
 package ansi_demo 0.1.0 /bin/ansi_demo
 package ar 0.1.0 /bin/ar
-package awk 0.1.0 /bin/awk
-package basename 0.1.0 /bin/basename
 package cargo @RUST_VERSION@ /bin/cargo deps=rustc,rust-std-libs
 package git-upload-pack 0.1.0 /bin/git-upload-pack
 package ssh 0.1.0 /bin/ssh
-package cat 0.1.0 /bin/cat
-package chmod 0.1.0 /bin/chmod
-package chown 0.1.0 /bin/chown
-package cmp 0.1.0 /bin/cmp
-package cp 0.1.0 /bin/cp
-package cut 0.1.0 /bin/cut
-package curl_lite 0.1.0 /bin/curl_lite
-package date 0.1.0 /bin/date
-package dd 0.1.0 /bin/dd
-package df 0.1.0 /bin/df
-package diff 0.1.0 /bin/diff
-package dirname 0.1.0 /bin/dirname
 package edit 0.1.0 /bin/edit
 package vi 0.1.0 /bin/vi deps=edit
-package echo 0.1.0 /bin/echo
-package env 0.1.0 /bin/env
-package env 0.1.0 /usr/bin/env
-package expr 0.1.0 /bin/expr
-package false 0.1.0 /bin/false
-package find 0.1.0 /bin/find
 package free 0.1.0 /bin/free
-package grep 0.1.0 /bin/grep
-package gzip 0.1.0 /bin/gzip
-package gzip 0.1.0 /bin/gunzip
-package xz 0.1.0 /bin/xz
-package xz 0.1.0 /bin/unxz
-package xz 0.1.0 /bin/xzcat
-package head 0.1.0 /bin/head
-package hostname 0.1.0 /bin/hostname
-package id 0.1.0 /bin/id
 package init 0.1.0 /bin/init
-package install 0.1.0 /bin/install
-package kill 0.1.0 /bin/kill
 package login 0.1.0 /bin/login
 package fdisk 0.1.0 /bin/fdisk
-package ln 0.1.0 /bin/ln
 package loopback_check 0.1.0 /bin/loopback_check
-package ls 0.1.0 /bin/ls
 package make 0.1.0 /bin/make
 package mount 0.1.0 /bin/mount
 package umount 0.1.0 /bin/umount
 package loadkeys 0.1.0 /bin/loadkeys
-package mkdir 0.1.0 /bin/mkdir
-package mkfifo 0.1.0 /bin/mkfifo
-package mv 0.1.0 /bin/mv
-package patch 0.1.0 /bin/patch
 package ping 0.1.0 /bin/ping
 package ip 0.1.0 /bin/ip
 package pkg 0.1.0 /bin/pkg
 package pkgconf 0.1.0 /bin/pkgconf
-package printf 0.1.0 /bin/printf
 package ps 0.1.0 /bin/ps
 package pty_shell_check 0.1.0 /bin/pty_shell_check
-package pwd 0.1.0 /bin/pwd
-package readlink 0.1.0 /bin/readlink
 package ristux-ld 0.3.0-bootstrap /bin/ristux-ld
 package ristux-ld 0.3.0-bootstrap /usr/lib/rustlib/x86_64-unknown-ristux/bin/ristux-ld
-package rm 0.1.0 /bin/rm
 package rust-host-probe 0.1.0 /bin/rust_host_probe deps=rustc,cargo,rustdoc,ristux-ld
 package rustc-metadata-probe 0.1.0 /bin/rustc_metadata_probe deps=rustc,ristux-ld
 package std_check 0.1.0 /bin/std_check
@@ -228,17 +282,11 @@ package rustc @RUST_VERSION@ /bin/rustc deps=ristux-ld
 package rustc @RUST_VERSION@ /usr/lib/rustlib/ristux-rust-manifest.toml deps=ristux-ld
 package rustc @RUST_VERSION@ /usr/lib/rustlib/x86_64-unknown-ristux/target.json deps=ristux-ld
 package rustdoc @RUST_VERSION@ /bin/rustdoc deps=rustc
-package sed 0.1.0 /bin/sed
-package seq 0.1.0 /bin/seq
-package sh 0.1.0 /bin/sh
 package shutdown 0.1.0 /bin/shutdown
 package shutdown 0.1.0 /bin/poweroff
 package shutdown 0.1.0 /bin/halt
 package shutdown 0.1.0 /bin/reboot
 package sig_demo 0.1.0 /bin/sig_demo
-package stty 0.1.0 /bin/stty
-package test 0.1.0 /bin/test
-package test 0.1.0 /bin/[
 package fs_check 0.1.0 /bin/fs_check
 package proc_check 0.1.0 /bin/proc_check
 package ipc_check 0.1.0 /bin/ipc_check
@@ -247,8 +295,6 @@ package net_check 0.1.0 /bin/net_check
 package mem_check 0.1.0 /bin/mem_check
 package sys_check 0.1.0 /bin/sys_check
 package break_check 0.1.0 /bin/break_check
-package chroot 0.1.0 /bin/chroot
-package sync 0.1.0 /bin/sync
 package perm_check 0.1.0 /bin/perm_check
 package su 0.1.0 /bin/su
 package sudo 0.1.0 /bin/sudo
@@ -258,25 +304,35 @@ package users 0.1.0 /bin/userdel
 package users 0.1.0 /bin/usermod
 package users 0.1.0 /bin/groupadd
 package users 0.1.0 /bin/groupdel
-package chown 0.1.0 /bin/chgrp
-package id 0.1.0 /bin/whoami
-package id 0.1.0 /bin/groups
-package sleep 0.1.0 /bin/sleep
-package sort 0.1.0 /bin/sort
-package stat 0.1.0 /bin/stat
 package ssh_banner 0.1.0 /bin/ssh_banner
-package tail 0.1.0 /bin/tail
-package tar 0.1.0 /bin/tar
-package tee 0.1.0 /bin/tee
-package touch 0.1.0 /bin/touch
-package tr 0.1.0 /bin/tr
-package true 0.1.0 /bin/true
 package udp 0.1.0 /bin/udp
-package uname 0.1.0 /bin/uname
-package uniq 0.1.0 /bin/uniq
 package uptime 0.1.0 /bin/uptime
-package wc 0.1.0 /bin/wc
-package which 0.1.0 /bin/which
-package xargs 0.1.0 /bin/xargs
-package yes 0.1.0 /bin/yes
 package ristux-pc 0.1.0 /usr/lib/pkgconfig/ristux.pc post-install=/bin/uname
+package sh 0.1.0 /bin/sh
+package awk 0.1.0 /bin/awk
+package bc 0.1.0 /bin/bc
+package cmp 0.1.0 /bin/cmp
+package column 0.1.0 /bin/column
+package curl 0.1.0 /bin/curl
+package diff 0.1.0 /bin/diff
+package file 0.1.0 /bin/file
+package grep 0.1.0 /bin/grep
+package gzip 0.1.0 /bin/gzip
+package hexdump 0.1.0 /bin/hexdump
+package less 0.1.0 /bin/less
+package patch 0.1.0 /bin/patch
+package rev 0.1.0 /bin/rev
+package sed 0.1.0 /bin/sed
+package tar 0.1.0 /bin/tar
+package time 0.1.0 /bin/time
+package tput 0.1.0 /bin/tput
+package which 0.1.0 /bin/which
+package xxd 0.1.0 /bin/xxd
+package command_check 0.1.0 /bin/command_check
+package coreutils 0.13.0 /bin/coreutils
+package ripgrep 16.0.0 /bin/rg
+package fd 10.5.2 /bin/fd
+package findutils 0.11.0 /bin/find
+package findutils 0.11.0 /bin/xargs
+package jaq 3.2.0 /bin/jaq
+package ca-certificates 0.1.0 /etc/ssl/certs/ca-certificates.crt

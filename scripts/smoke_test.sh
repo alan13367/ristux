@@ -17,7 +17,7 @@ SLEEP_SCALE="${RISTUX_SMOKE_SLEEP_SCALE:-1}"
 SSHD_PORT="${RISTUX_SMOKE_SSHD_PORT:-22422}"
 SSHD_PID=""
 if [[ -z "$QEMU_FLAGS" ]]; then
-  QEMU_FLAGS="-m 2048M -smp 4 -cpu qemu64,+smep,+smap,+umip"
+  QEMU_FLAGS="-m 2048M -smp 4 -cpu max"
 fi
 
 cleanup_smoke_sshd() {
@@ -126,7 +126,7 @@ wait_for_toolchain() {
   local at_prompt=0
   while (( SECONDS < deadline )); do
     grep -q 'toolchain-smoke: done' "$SERIAL_LOG" && return 0
-    if [[ "$(tail -c 2 "$SERIAL_LOG")" == '$ ' ]]; then
+    if [[ "$(tail -c 2 "$SERIAL_LOG")" == [#$]' ' ]]; then
       ((at_prompt += 1))
     else
       at_prompt=0
@@ -176,7 +176,7 @@ normalize_serial_noise() {
   local log="$1"
   # A progress bar goes back to the start of its line, where other text can follow.
   local tmp="${log}.normalized"
-  perl -0pe 's/(keyboard scancode 0x[0-9a-fA-F]+|timer tick [0-9]+)\r?\n//g; s/\r(?!\r*\n)/\n/g' "$log" > "$tmp"
+  perl -0pe 's/(keyboard scancode 0x[0-9a-fA-F]+|timer tick [0-9]+)\r?\n//g; s/\e\[[0-9;]*[mK]//g; s/\r(?!\r*\n)/\n/g' "$log" > "$tmp"
   mv "$tmp" "$log"
 }
 
@@ -376,7 +376,7 @@ set +e
   sleep 1
   printf 'sendkey ret\n'
   sleep 3
-  send_text "curl_lite http://10.0.2.100/"
+  send_text "curl http://10.0.2.100/"
   sleep 1
   printf 'sendkey ret\n'
   sleep 3
@@ -388,7 +388,7 @@ set +e
   sleep 1
   printf 'sendkey ret\n'
   sleep 3
-  for check in fs_check perm_check tty_check mem_check sys_check net_check \
+  for check in "command_check /usr/share/testdata/commands/*.txt" fs_check perm_check tty_check mem_check sys_check net_check \
     "net_check outside 10.0.2.100 7" proc_check ipc_check std_check "fs_check keep"; do
     # The end of the last one, whose name can be the beginning of this one.
     finished="$(grep -Ec "$CHECK_END" "$SERIAL_LOG" || true)"
@@ -482,41 +482,24 @@ grep -q "VGA ANSI terminal self-test passed" "$SERIAL_LOG"
 grep -q "Kernel self-test harness passed" "$SERIAL_LOG"
 grep -q "init: spawning /bin/login" "$SERIAL_LOG"
 grep -q "login: " "$SERIAL_LOG"
-grep -q "\\$ " "$SERIAL_LOG"
+grep -q "[#$] " "$SERIAL_LOG"
 grep -q "TTY canonical line ready: root" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: stty -a" "$SERIAL_LOG"
-grep -q "speed 38400 baud; rows 25; columns 80;" "$SERIAL_LOG"
-grep -q "isig icanon echo" "$SERIAL_LOG"
-grep -q 'TTY canonical line ready: echo $system_profile' "$SERIAL_LOG"
+grep -q "speed 38400 baud; rows 24; columns 80;" "$SERIAL_LOG"
+grep -q "isig icanon iexten echo" "$SERIAL_LOG"
 grep -q "profile-system" "$SERIAL_LOG"
-grep -q 'TTY canonical line ready: echo $user_profile' "$SERIAL_LOG"
 grep -q "profile-root" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: ansi_demo" "$SERIAL_LOG"
 grep -q "ansi_demo: start" "$SERIAL_LOG"
 grep -q "ansi_demo: clear-home" "$SERIAL_LOG"
 grep -q "ansi_demo: red" "$SERIAL_LOG"
 grep -q "ansi_demo: moved" "$SERIAL_LOG"
 grep -q "ansi_demo: alt-screen" "$SERIAL_LOG"
 grep -q "ansi_demo: done" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: touch /tmp/glob_a" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: touch /tmp/glob_b" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: echo /tmp/glob_\\*" "$SERIAL_LOG"
 grep -q "/tmp/glob_a /tmp/glob_b" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: echo hello" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: export foo=bar" "$SERIAL_LOG"
-grep -q 'TTY canonical line ready: echo "$foo baz"' "$SERIAL_LOG"
 grep -q "bar baz" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: echo 'two words'" "$SERIAL_LOG"
 grep -q "two words" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: vi /home/note" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: cat /home/note" "$SERIAL_LOG"
 grep -q "hello from edit" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: echo hello | cat" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: cat /etc/motd" "$SERIAL_LOG"
 grep -q "ristux package archive path online" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: cat /pkg/packages.txt" "$SERIAL_LOG"
 grep -q "base-files 0.1.0 /etc/motd" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: tc" "$SERIAL_LOG"
 grep -q "rustc $RUST_VERSION" "$SERIAL_LOG"
 grep -q "^x86_64-unknown-ristux$" "$SERIAL_LOG"
 grep -Eq "cargo $RUST_VERSION_RE \([0-9a-f]+ [0-9]{4}-[0-9]{2}-[0-9]{2}\)" "$SERIAL_LOG"
@@ -585,47 +568,29 @@ if grep -Eq " (tcc|dropbear|dbclient|libc|libc-dev) " "$SERIAL_LOG"; then
   echo "unexpected C toolchain package in $SERIAL_LOG" >&2
   exit 1
 fi
-grep -q "TTY canonical line ready: touch /home/marker" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: echo persisted > /home/marker" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: echo again >> /home/marker" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: cat /home/marker" "$SERIAL_LOG"
 grep -q "persisted" "$SERIAL_LOG"
 grep -q "again" "$SERIAL_LOG"
 grep -q "TTY canonical line ready: alice" "$SERIAL_LOG"
 grep -q "uid=1000(alice) gid=1000(alice)" "$SERIAL_LOG"
 grep -q "profile-alice" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: touch /etc/foo" "$SERIAL_LOG"
-grep -q "touch: EACCES /etc/foo" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: touch ~/foo" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: su" "$SERIAL_LOG"
+grep -q "touch: cannot touch '/etc/foo': Permission denied" "$SERIAL_LOG"
 grep -q "uid=0(root) gid=0(root)" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: sleep 60 &" "$SERIAL_LOG"
-grep -q "\\[1\\] Running sleep 60 &" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: jobs" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: fg" "$SERIAL_LOG"
+grep -Eq "\[1\]\+ +Running +sleep 60 &" "$SERIAL_LOG"
 grep -q "TTY delivered signal 2 to foreground pgrp" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: echo after ctrlc" "$SERIAL_LOG"
 grep -q "after ctrlc" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: sleep 60" "$SERIAL_LOG"
 grep -q "TTY delivered signal 20 to foreground pgrp" "$SERIAL_LOG"
-grep -q "\\[2\\] Stopped sleep 60" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: bg" "$SERIAL_LOG"
-grep -q "\\[2\\] Running sleep 60" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: echo after ctrlz" "$SERIAL_LOG"
+grep -Eq "\[1\]\+ +Stopped +sleep 60" "$SERIAL_LOG"
+grep -Eq "\[1\]\+ sleep 60 &" "$SERIAL_LOG"
 grep -q "after ctrlz" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: ping 10.0.2.2" "$SERIAL_LOG"
 grep -q "1 packets transmitted, 1 received" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: ping 127.0.0.1" "$SERIAL_LOG"
 grep -q "64 bytes from 127.0.0.1" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: curl_lite http://10.0.2.100/" "$SERIAL_LOG"
 grep -q "ristux tcp ok" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: loopback_check" "$SERIAL_LOG"
 grep -q "loopback_check: server received" "$SERIAL_LOG"
 grep -q "loopback_check: client received" "$SERIAL_LOG"
 grep -q "loopback_check: done" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: sig_demo" "$SERIAL_LOG"
 grep -q "sig_demo: handler ran" "$SERIAL_LOG"
 grep -q "sig_demo: after sigreturn" "$SERIAL_LOG"
+grep -Eq "^command_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^fs_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^perm_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^proc_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
@@ -639,8 +604,6 @@ grep -Eq "^net_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^net_check outside: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -q "Kernel self-test harness passed" "$REBOOT_SERIAL_LOG"
 grep -Eq "Ext2 mounted (from [^[:space:]]+ )?as / with devfs, procfs, and tmpfs overlays\\." "$REBOOT_SERIAL_LOG"
-grep -q "TTY canonical line ready: cat /home/marker" "$REBOOT_SERIAL_LOG"
-grep -q "TTY canonical line ready: mount" "$REBOOT_SERIAL_LOG"
 grep -q "persisted" "$REBOOT_SERIAL_LOG"
 grep -Eq "^fs_check: [0-9]+ passed, 0 failed after a restart$" "$REBOOT_SERIAL_LOG"
 grep -q "on / type ext2" "$REBOOT_SERIAL_LOG"
@@ -649,7 +612,7 @@ if [[ "$(grep -o "hello" "$SERIAL_LOG" | wc -l | tr -d ' ')" -lt 4 ]]; then
   echo "expected echo and pipeline output in $SERIAL_LOG" >&2
   exit 1
 fi
-if [[ "$(grep -o "\\$ " "$SERIAL_LOG" | wc -l | tr -d ' ')" -lt 3 ]]; then
+if [[ "$(grep -o "[#$] " "$SERIAL_LOG" | wc -l | tr -d ' ')" -lt 3 ]]; then
   echo "expected prompt to return after pipeline in $SERIAL_LOG" >&2
   exit 1
 fi
@@ -661,7 +624,7 @@ if grep -q "kernel panic" "$REBOOT_SERIAL_LOG"; then
   echo "kernel panic found in $REBOOT_SERIAL_LOG" >&2
   exit 1
 fi
-if grep -Eq "User page fault|userland panic|sh: (pipe|exec|fork) failed" "$SERIAL_LOG" "$REBOOT_SERIAL_LOG"; then
+if grep -Eq "User page fault|userland panic|: (fork|cannot make pipe): " "$SERIAL_LOG" "$REBOOT_SERIAL_LOG"; then
   echo "userspace failure found in $SERIAL_LOG or $REBOOT_SERIAL_LOG" >&2
   exit 1
 fi

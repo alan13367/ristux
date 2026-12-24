@@ -134,6 +134,11 @@ pub const NR_EPOLL_CTL: usize = 233;
 pub const NR_TIMERFD_CREATE: usize = 283;
 pub const NR_TIMERFD_SETTIME: usize = 286;
 pub const NR_TIMERFD_GETTIME: usize = 287;
+pub const NR_TIMER_CREATE: usize = 222;
+pub const NR_TIMER_SETTIME: usize = 223;
+pub const NR_TIMER_GETTIME: usize = 224;
+pub const NR_TIMER_GETOVERRUN: usize = 225;
+pub const NR_TIMER_DELETE: usize = 226;
 pub const NR_ACCEPT4: usize = 288;
 pub const NR_EVENTFD2: usize = 290;
 pub const NR_EPOLL_CREATE1: usize = 291;
@@ -1701,6 +1706,66 @@ pub fn setitimer(interval: u64, first: u64) -> isize {
     let parts = |micros: u64| [micros / 1_000_000, micros % 1_000_000];
     let value = [parts(interval), parts(first)];
     unsafe { syscall3(NR_SETITIMER, 0, value.as_ptr() as usize, 0) }
+}
+
+/// What a timer of a program does when it runs out.
+#[repr(C)]
+pub struct SignalEvent {
+    pub value: u64,
+    pub signal: i32,
+    /// 0 sends the signal, and 1 does nothing.
+    pub kind: i32,
+    pub rest: [u64; 6],
+}
+
+/// Returns the number of a new timer. Without an event it sends `SIGALRM`.
+pub fn timer_create(clock: i32, event: Option<&SignalEvent>) -> isize {
+    let mut number = -1i32;
+    let result = unsafe {
+        syscall3(
+            NR_TIMER_CREATE,
+            clock as usize,
+            optional(event),
+            ptr::from_mut(&mut number) as usize,
+        )
+    };
+    if result < 0 { result } else { number as isize }
+}
+
+/// `value` is the interval and the first time.
+pub fn timer_settime(
+    timer: i32,
+    flags: i32,
+    value: &[Timespec; 2],
+    old: Option<&mut [Timespec; 2]>,
+) -> isize {
+    unsafe {
+        syscall4(
+            NR_TIMER_SETTIME,
+            timer as usize,
+            flags as usize,
+            ptr::from_ref(value) as usize,
+            old.map_or(0, |old| ptr::from_mut(old) as usize),
+        )
+    }
+}
+
+pub fn timer_gettime(timer: i32, value: &mut [Timespec; 2]) -> isize {
+    unsafe {
+        syscall2(
+            NR_TIMER_GETTIME,
+            timer as usize,
+            ptr::from_mut(value) as usize,
+        )
+    }
+}
+
+pub fn timer_getoverrun(timer: i32) -> isize {
+    unsafe { syscall1(NR_TIMER_GETOVERRUN, timer as usize) }
+}
+
+pub fn timer_delete(timer: i32) -> isize {
+    unsafe { syscall1(NR_TIMER_DELETE, timer as usize) }
 }
 
 /// Returns the interval and what is left, in microseconds.

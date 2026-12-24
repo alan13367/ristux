@@ -7,7 +7,7 @@ QEMU_BIN="${QEMU:-qemu-system-x86_64}"
 # Without an ISO image, the VM starts from the disk, which has Ristux installed.
 ISO_IMAGE="${ISO_IMAGE-build/ristux.iso}"
 DISK_IMAGE="${DISK_IMAGE:-build/disk.img}"
-QEMU_FLAGS="${QEMU_FLAGS:-"-m 2048M -smp 4 -cpu qemu64,+smep,+smap,+umip"}"
+QEMU_FLAGS="${QEMU_FLAGS:-"-m 2048M -smp 4 -cpu max"}"
 QEMU_DISPLAY="${QEMU_DISPLAY:-}"
 QEMU_KEYMAP="${QEMU_KEYMAP:-}"
 QEMU_WINDOW_TITLE="${QEMU_WINDOW_TITLE:-Ristux}"

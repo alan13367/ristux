@@ -3,5 +3,7 @@
 /iso/boot/ristux.elf
 /iso/boot/initrd.bin
 /userland/target/
+/programs/target/
+/programs/regex/target/
 .DS_Store
 __pycache__/

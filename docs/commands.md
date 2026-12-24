@@ -1,0 +1,110 @@
+# Commands
+
+People and agents type what they know from Linux. Ristux therefore has the commands
+of a usual Linux system, with their usual options and output. All are written in Rust.
+This document says where they come from, how they are built, and how they are compared
+with Linux.
+
+## Where they come from
+
+A command is taken from others when a mature version in Rust exists, and written here
+when it does not.
+
+| Source | Commands |
+| --- | --- |
+| [uutils coreutils](https://github.com/uutils/coreutils) | `ls`, `cp`, `sort`, `stat`, `date`, and the other GNU coreutils: one program with a link for each name |
+| [uutils findutils](https://github.com/uutils/findutils) | `find`, `xargs` |
+| [ripgrep](https://github.com/BurntSushi/ripgrep) | `rg` |
+| [fd](https://github.com/sharkdp/fd) | `fd` |
+| [jaq](https://github.com/01mf02/jaq) | `jaq`, also as `jq` |
+| `programs/` in this repository, with the standard library | `bash` and `sh`, `grep`, `sed`, `awk`, `diff`, `cmp`, `patch`, `tar`, `gzip`, `bzip2`, `xz`, `curl`, `less`, `bc`, `file`, `xxd`, `hexdump`, `column`, `rev`, `tput`, `time`, `which` |
+| `userland/` in this repository, without it | What belongs to this system, such as `ps`, `mount`, `ip`, `ping`, `login`, `pkg`, and `make` |
+
+`userland/` also has a small `sh`, `ls`, `cat`, `echo`, and `pwd`. They are only in the
+installer, where there is little room.
+
+Reasons for some choices:
+
+- **The shell is our own.** It follows `bash`, because that is what scripts and agents
+  expect, and `sh` is the same program. The shells in Rust that exist were not close
+  enough to `bash`.
+- **`grep`, `sed`, and `awk` are our own**, on one library for regular expressions
+  (`programs/regex`), which has the rules of POSIX and the extensions of GNU. The
+  versions of uutils lacked too much when they were compared.
+- **TLS without C.** `curl` uses `rustls` with `graviola` for the cryptography, because
+  `ring` contains C. It needs a processor with AVX2, AES, PCLMULQDQ, ADX, BMI1, and BMI2,
+  which includes the N150. On others, `https:` fails with exit status 35 and says why.
+- The trusted certificates are in `/etc/ssl/certs/ca-certificates.crt`, taken from the
+  list of Mozilla. `--cacert`, `CURL_CA_BUNDLE`, and `SSL_CERT_FILE` choose others.
+
+## Building them
+
+| Command | Result |
+| --- | --- |
+| `make programs` | Those in `programs/`, in `build/programs/out` |
+| `make ports` | Those of others, in `build/ports/out` |
+
+`toolchain/ports/ports.txt` names the versions with their checksums. Crates often ask for
+the name of the system and do not know Ristux, so they are compiled as if for Linux with
+musl, whose interface our C library in Rust has (`scripts/lib/ristux_rustc.sh`). Patches
+next to that list change little:
+
+| Patch | Purpose |
+| --- | --- |
+| `ripgrep.patch` | Uses the allocator of `std` instead of jemalloc, which is C |
+| `coreutils.patch` | Uses the version of `blake3` without C and assembly |
+| `findutils.patch` | Replaces the C library `onig` with our regular expressions, and lets `xargs -t` show commands as they could be typed |
+
+To take a new version, change its line and checksum in `ports.txt`, and run `make ports`
+and `scripts/quick_fixture.sh commands`.
+
+These programs are compiled with LLVM; see [toolchain.md](toolchain.md).
+
+## Comparing them with Linux
+
+`rootfs/testdata/commands/` holds lists of ordinary command lines with the output that
+they have on Debian. `scripts/quick_fixture.sh commands` starts Ristux and runs all of
+them; `command_check FILE...` does the same inside.
+
+```
+# A comment.
+$ printf 'b\na\n' | sort
+  a
+  b
+$ for i in 1 2; do
+>   echo -n $i
+> done
+  12
+\
+$ false
+= 1
+```
+
+- `$ ` begins a command, which is given to `bash -c`. `> ` continues it.
+- Two spaces begin a line of its standard output. `\` says that the output ends
+  without a line end.
+- `= ` is the exit status, if it is not 0.
+
+Each command runs in a new directory with the same files, which are listed in
+`programs/src/bin/command_check.rs`. To add a command, write only its `$ ` line, and run
+`command_check --record FILE` on Debian with the GNU tools, `rg`, `fd`, and `jq`. Do not
+record on Ristux: the list would then only say what Ristux does already.
+
+The parts that need no Ristux also have unit tests. They run on the development
+computer, for example with
+`cargo test --lib --manifest-path programs/Cargo.toml --target aarch64-apple-darwin`.
+The shell itself only builds on Linux and Ristux.
+
+## Known differences
+
+- Errors have the same meaning and exit status, but not always the same words.
+- `ls` in columns fills the space with other mixtures of tabs and spaces, and `pr -2`
+  makes columns of another width.
+- `stat --format=%N` shows the name without quotes.
+- `tar` stores the files of a directory sorted by name.
+- `curl` speaks HTTP/1.1, HTTP/1.0, and `file:`. It has no HTTP/2, no proxies, no patterns
+  in addresses, and does not read `~/.curlrc`.
+- `jq` is `jaq`, which [describes its own differences](https://github.com/01mf02/jaq#differences-between-jq-and-jaq).
+- `ps`, `free`, `uptime`, `ip`, `ping`, and `make` have only a few options so far.
+- There is no `git`, `zstd`, `dc`, `who`, `top`, or `man`.
+- Local time is UTC.

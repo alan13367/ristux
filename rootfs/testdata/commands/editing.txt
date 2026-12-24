@@ -1,0 +1,346 @@
+# sed and awk.
+
+$ sed 's/a/A/' fruits.txt | head -n 2; sed 's/a/A/g' fruits.txt | head -n 2; sed 's/a/A/2' fruits.txt | sed -n 2p; sed -n '2p' fruits.txt; sed -n '2,4p' fruits.txt; sed '1,5d' fruits.txt; sed '$d' fruits.txt | tail -n 1
+  Apple
+  bAnana
+  Apple
+  bAnAnA
+  banAna
+  banana
+  banana
+  cherry
+  date
+  fig
+  grape
+  fig
+$ sed -n '1,7p' fruits.txt | wc -l; sed -n '$p' fruits.txt; sed -n '2,+1p' fruits.txt; sed -n '1~3p' fruits.txt; sed -n '0~3p' fruits.txt; sed '2q' fruits.txt; sed -n '3{p;q}' fruits.txt; sed '3Q' fruits.txt; sed '2q5' fruits.txt; echo $?
+  7
+  grape
+  banana
+  cherry
+  apple
+  date
+  grape
+  cherry
+  fig
+  apple
+  banana
+  cherry
+  apple
+  banana
+  apple
+  banana
+  5
+$ sed '/^b/d' fruits.txt | wc -l; sed -n '/an/p' fruits.txt; sed -n '/banana/,/date/p' fruits.txt; sed '/banana/,$d' fruits.txt; sed -n '/an/!p' fruits.txt | head -n 1; sed '/^$/d' words.txt; sed -n '/cherry/,+1p' fruits.txt; sed -n '0,/a/p' fruits.txt; sed -n '2,/a/p' fruits.txt
+  6
+  banana
+  banana
+  cherry
+  date
+  apple
+  apple
+  the quick brown fox
+  jumps over the lazy dog
+  The End
+  foo bar  baz
+  	indented line
+  cherry
+  date
+  apple
+  banana
+  cherry
+  date
+$ sed 's/\(.*\),\(.*\),\(.*\)/\2 \1/' people.csv; sed -E 's/(\w+),([0-9]+)/\2=\1/' people.csv | tail -n 1; sed 's/an/[&]/g' fruits.txt | sed -n 2p; sed 's#/#|#g' <<< 'a/b/c'; sed 's/\//./g' <<< 'a/b'; sed 's/x/a\nb/' <<< '1x2'; sed 's/a/\&/' <<< a
+  age name
+  36 Ada
+  28 Linus
+  85 Grace
+  41 Ken
+  41=Ken,London
+  b[an][an]a
+  a|b|c
+  a.b
+  1a
+  b2
+  &
+$ sed -E 's/(^|_)([a-z])/\U\2/g' <<< 'snake_case_name'; sed 's/.*/\L&/' <<< 'LOWER'; sed 's/\w\+/\u&/g' <<< 'two words'; sed 's/\(a\)\(b\)/\U\1\E\2/' <<< ab; sed 's/APPLE/x/I' fruits.txt | head -n 1; sed -n 's/an/AN/gp' fruits.txt; sed 's/a/b/;s/b/c/' <<< a; sed -e 's/a/b/' -e 's/b/c/' <<< a
+  SnakeCaseName
+  lower
+  Two Words
+  Ab
+  x
+  bANANa
+  c
+  c
+$ sed '2i inserted' fruits.txt | head -n 3; sed '2a\appended' fruits.txt | head -n 3; sed '2c\changed' fruits.txt | head -n 3; sed '1i\  indented' fruits.txt | head -n 1; sed '$a last' fruits.txt | tail -n 1; sed '2,3c\both' fruits.txt | head -n 3; sed 'a\
+> two\
+> lines' <<< x
+  apple
+  inserted
+  banana
+  apple
+  banana
+  appended
+  apple
+  changed
+  cherry
+    indented
+  last
+  apple
+  both
+  date
+  x
+  two
+  lines
+$ sed -i 's/apple/APPLE/' fruits.txt; head -n 1 fruits.txt; sed -i.bak '1d' fruits.txt; ls fruits*; head -n 1 fruits.txt; sed -i -e '$a\' -e '1i new' no-newline; cat no-newline; sed -s -n '1p' old.txt new.txt; sed -n '1p' old.txt new.txt; sed -i '/tags/d' data.json; wc -l < data.json
+  APPLE
+  fruits.txt
+  fruits.txt.bak
+  banana
+  last line without end
+  1i new
+  one
+  one
+  one
+  0
+$ sed 'y/abc/xyz/' <<< aabbcc; sed = fruits.txt | head -n 4; sed -n '$=' fruits.txt; sed -n l words.txt | tail -n 1; sed 'N;s/\n/ /' fruits.txt; sed ':a;N;$!ba;s/\n/,/g' fruits.txt; sed -n 'H;${x;s/\n/;/g;p}' fruits.txt; sed '1!G;h;$!d' fruits.txt | head -n 2; sed G fruits.txt | head -n 4
+  xxyyzz
+  1
+  apple
+  2
+  banana
+  7
+  \tindented line$
+  apple banana
+  cherry date
+  elderberry fig
+  grape
+  apple,banana,cherry,date,elderberry,fig,grape
+  ;apple;banana;cherry;date;elderberry;fig;grape
+  grape
+  fig
+  apple
+  
+  banana
+  
+$ sed -n '/a/{/n/{p}}' fruits.txt; sed '/x/b;s/^/- /' <<< $'x\ny'; sed 's/a/b/;t;s/$/!/' <<< $'a\nc'; sed -n 'x;p' fruits.txt | head -n 2; sed 'n;d' fruits.txt; sed '$!N;P;D' fruits.txt | wc -l; sed 's/o/0/3' <<< foooo; sed 's/o/0/2g' <<< foooo; sed -z 's/\n/,/g' fruits.txt; echo
+  banana
+  x
+  - y
+  b
+  c!
+  
+  apple
+  apple
+  cherry
+  elderberry
+  grape
+  7
+  foo0o
+  fo000
+  apple,banana,cherry,date,elderberry,fig,grape,
+$ sed 'r fruits.txt' <<< x | wc -l; sed '1r numbers.txt' fruits.txt | head -n 3; sed -n '1w out' fruits.txt; cat out; sed 's/a/b/w out' fruits.txt > /dev/null; cat out | wc -l; sed '/date/,/fig/{s/e/E/g}' fruits.txt | tail -n 4; sed --expression='s/a/b/' <<< a; printf 's/a/b/\n# comment\ns/b/c/\n' > s; sed -f s <<< a
+  8
+  apple
+  10
+  9
+  apple
+  4
+  datE
+  EldErbErry
+  fig
+  grape
+  b
+  c
+$ sed 's/[[:space:]]*$//; s/^[ \t]*//' words.txt | tail -n 2; sed 's/[^,]*,//' people.csv; sed -E 's/[0-9]{4}-[0-9]{2}-[0-9]{2} //' access.log | head -n 1; sed 's/a\|b/X/g' <<< cab; sed 's/a*/x/g' <<< baac; sed 's/\bfox\b/cat/' words.txt | head -n 1; sed 's/a.c/x/' <<< 'abc a.c'; sed 's/a\.c/x/' <<< 'abc a.c'
+  foo bar  baz
+  indented line
+  age,city
+  36,London
+  28,Helsinki
+  85,New York
+  41,London
+  10:00:01 INFO server started on port 8080
+  cXX
+  xbxcx
+  the quick brown cat
+  x a.c
+  abc x
+$ sed 's/x' <<< a; echo $?; sed 'k' <<< a; echo $?; sed p nothing; echo $?; sed -n '/[/]/p' <<< 'a/b'; sed 's/$/\r/' <<< a | cat -A; sed '1~2d' fruits.txt; sed '2!d' fruits.txt; sed -u 1q fruits.txt; sed -n '2{=;p}' fruits.txt; sed '/a/s//b/' <<< a; sed 's/\t/>/g' <<< $'a\tb'; sed 's/a/\t/' <<< a | cat -A
+  1
+  1
+  2
+  a/b
+  a^M$
+  banana
+  date
+  fig
+  banana
+  apple
+  2
+  banana
+  b
+  a>b
+  ^I$
+$ awk '{print $1}' words.txt; awk -F, '{print $1, $3}' people.csv; awk -F: '$3 >= 1000 {print $1}' passwd; awk 'NR==2' fruits.txt; awk 'NR>=2 && NR<=3' fruits.txt; awk 'END {print NR}' fruits.txt; awk '/an/' fruits.txt; awk '!/an/' fruits.txt | wc -l; awk '{print NF ": " $NF}' words.txt
+  the
+  jumps
+  The
+  
+  foo
+  indented
+  name city
+  Ada London
+  Linus Helsinki
+  Grace New York
+  Ken London
+  ada
+  ken
+  banana
+  banana
+  cherry
+  7
+  banana
+  6
+  4: fox
+  5: dog
+  2: End
+  0: 
+  3: baz
+  2: line
+$ awk '{s += $1} END {print s, s/NR}' numbers.txt; awk -F, 'NR > 1 {n[$3]++} END {for (c in n) print c, n[c]}' people.csv | sort; awk 'BEGIN {print 1/3, 1e6, 1e7, 100000000, 0.1+0.2, 2**3, 2^3, 7%3, -7%3, 1==1.0, "a" < "b"}'; awk 'BEGIN {printf "%5.2f|%-5s|%05d|%x|%c|%c|%e|%%\n", 3.14159, "ab", 42, 255, 65, "hello", 12345.678}'
+  88.5 9.83333
+  Helsinki 1
+  London 2
+  New York 1
+  0.333333 1000000 10000000 100000000 0.3 8 8 1 -1 1 1
+   3.14|ab   |00042|ff|A|h|1.234568e+04|%
+$ awk 'BEGIN {s="hello world"; print length(s), substr(s, 1, 5), substr(s, 7), index(s, "wor"), toupper(s), tolower("ABC")}'; awk 'BEGIN {s="aaa"; n=gsub(/a/, "b", s); print n, s; sub(/b/, "[&]", s); print s; sub(/b/, "\\&", s); print s}'; awk 'BEGIN {n=split("a:b:c", p, ":"); print n, p[1], p[3]; print match("foobar", /o+/), RSTART, RLENGTH}'
+  11 hello world 7 HELLO WORLD abc
+  3 bbb
+  [b]bb
+  [&]bb
+  3 a c
+  2 2 2
+$ awk '{$2 = "X"; print}' <<< 'a b c'; awk '{$5 = "e"; print; print NF}' <<< 'a b'; awk 'BEGIN {OFS="-"} {$1 = $1; print}' <<< 'a b c'; awk '{NF = 2; print}' <<< 'a b c'; awk -F '[:,]' '{print $2}' <<< 'a:b,c'; awk -F '\t' '{print $2}' <<< $'a b\tc'; awk -v x=5 'BEGIN {print x + 1}'; awk -F'|' '{print $2}' <<< 'a|b'; awk 'BEGIN{FS=","} {print $2}' people.csv | tail -1
+  a X c
+  a b   e
+  5
+  a-b-c
+  a b
+  b
+  c
+  6
+  b
+  41
+$ awk 'BEGIN {i = 0; while (i < 3) {print i; i++}; do {print "do"; i--} while (i > 2); for (;;) {break}; for (i = 0; i < 3; i++) {if (i == 1) continue; print i}}'; awk 'function f(n) {return n <= 1 ? 1 : n * f(n - 1)} BEGIN {print f(10)}'; awk 'BEGIN {a["x"]; if ("x" in a) print "in"; delete a["x"]; print length(a); a[1,2] = 3; for (k in a) {split(k, p, SUBSEP); print p[1], p[2]}; if ((1,2) in a) print "two"}'
+  0
+  1
+  2
+  do
+  0
+  2
+  3628800
+  in
+  0
+  1 2
+  two
+$ awk '/ERROR/ {print; n++} END {print n + 0}' access.log; awk '{l[NR] = $0} END {for (i = NR; i > NR - 2; i--) print l[i]}' fruits.txt; awk '!seen[$1]++' <<< $'a\nb\na'; awk 'length > 5' fruits.txt; awk 'length($0) > max {max = length($0)} END {print max}' fruits.txt; awk '{print > "out-" NR % 2}' fruits.txt; wc -l < out-0; awk '{print $1 | "sort -r"}' fruits.txt | head -n 1; awk 'BEGIN {"echo cmd" | getline x; print x; while ((getline line < "fruits.txt") > 0) n++; print n}'
+  2026-01-02 10:01:12 ERROR database: connection refused (code 111)
+  2026-01-02 10:02:40 ERROR request failed: POST /login status=500
+  2
+  grape
+  fig
+  a
+  b
+  banana
+  cherry
+  elderberry
+  10
+  3
+  grape
+  cmd
+  7
+$ awk 'BEGIN {printf "%s %s\n", "a", "b" > "/dev/stderr"; print "x"; exit 3} END {print "end"}'; echo $?; awk 'BEGIN {print substr("hello", 0), substr("hello", -1, 3), substr("hello", 4, 100); print length()}' < /dev/null; awk 'BEGIN {print 10 " " 20; print 1 " " -1; print "3x" + 4; x["a"] = 1; print x["b"] == 0; print 1 > 2 ? "y" : "n"}'; cat 2 2>/dev/null; awk 'BEGIN {print -3 % 2, int(-3.7), int("12abc"), sqrt(16), exp(0), log(1), sin(0), cos(0), atan2(0, 1)}'
+  x
+  end
+  3
+  hello hel lo
+  0
+  -1 -3 12 4 1 0 0 1 0
+$ awk '/banana/,/date/' fruits.txt; awk 'NR%2' fruits.txt; awk 'NR==FNR {a[$1]; next} $1 in a' <(echo fig) fruits.txt; awk '{print FILENAME, FNR}' fruits.txt numbers.txt | sed -n '7,8p'; awk 'BEGIN {RS=""} {print NR ": " $1}' words.txt; awk 'BEGIN {RS=";"} {print}' <<< 'a;b'; awk 1 ORS=' ' fruits.txt; echo; awk '{print $1, $2 > "/dev/stdout"}' <<< 'p q r'; awk 'BEGIN {print ARGC, ARGV[1]; print ENVIRON["TZ"]}' x
+  banana
+  cherry
+  date
+  apple
+  cherry
+  elderberry
+  grape
+  fig
+  fruits.txt 7
+  numbers.txt 1
+  1: the
+  2: foo
+  a
+  b
+  
+  apple banana cherry date elderberry fig grape 
+  p q
+  2 x
+  UTC
+$ awk '$2 ~ /^1/ {print $1}' <<< $'a 10\nb 20'; awk '$1 !~ /a/' fruits.txt; awk 'BEGIN {IGNORECASE=1} /APPLE/' fruits.txt; awk 'BEGIN {print toupper(substr("word", 1, 1)) substr("word", 2)}'; awk '{gsub(/[aeiou]/, ""); print}' fruits.txt | head -n 2; awk '{print gsub(/a/, "&&") ": " $0}' <<< banana; awk 'BEGIN {print gensub(/(a)(b)/, "\\2\\1", "g", "abab"); print strftime("%Y", 0); printf "%s\n", systime() > 0}'; awk '{sum += length($0) + 1} END {print sum}' fruits.txt; awk -f <(echo '{print "f:" $1}') <<< x
+  a
+  cherry
+  elderberry
+  fig
+  apple
+  Word
+  ppl
+  bnn
+  3: baanaanaa
+  baba
+  1970
+  46
+  f:x
+$ awk 'BEGIN { while (("echo a; echo b" | getline l) > 0) print "got " l; close("echo a; echo b"); system("echo sys; exit 2"); r = system("exit 2"); print r }'; awk 'BEGIN {x = "A"; y = x++; print x, y; print 1 + 1 " " 2; print !0, !1, !"", !"a"; print 1e3, 0x10, 1000000 * 1000000, 3 / 2, 123456789012}'; awk 'BEGIN {n = asort(a); b[1] = 3; b[2] = 1; asort(b); print b[1], b[2]; print length("héé")}'; awk 'BEGIN{printf "%d %i %s %5s|%-3d|%+d\n", "3abc", 3.9, 1.5, "x", 7, 5; printf "%*d\n", 5, 42; printf "%.3s\n", "abcdef"}'
+  got a
+  got b
+  sys
+  2
+  1 0
+  2 2
+  1 0 1 0
+  1000 16 1000000000000 1.5 123456789012
+  1 3
+  3
+  3 3 1.5     x|7  |+5
+     42
+  abc
+$ awk '{ switch ($1) { case "fig": print "found"; break; default: n++ } } END { print n }' fruits.txt; awk 'BEGIN { if (!("x" in a)) print "none"; else print "some"; if (1) { } else print "b"; print length(a) }'; awk 'BEGIN { print "a\tb\\n\"q\"\/" }'; awk 'BEGIN { print index("abc", "z"), "x" "y" == "xy", 2 < 10, "2" < "10" } '; echo '2 10' | awk '{ print ($1 < $2), $1 * $2; $0 = "x y z"; print NF; print $(1 + 1), $NF-1 }'; awk 'BEGIN {'; echo $?; awk '{print' x; echo $?; awk '{print}' nothing; echo $?
+  found
+  6
+  none
+  0
+  a	b\n"q"/
+  0 1 1 0
+  1 20
+  3
+  y -1
+  1
+  1
+  2
+$ awk -F, -v OFS='\t' 'NR>1{print $1,$2}' people.csv | cat -A | head -n 1; awk '{ printf "%-12s|\n", $0 }' fruits.txt | head -n 1; awk '{ print NR ") " $0 }' fruits.txt | tail -n 1; awk 'BEGIN { getline; print "first " $0; getline; print } { rest++ } END { print rest }' fruits.txt; awk '
+> # a comment
+> /^c/ { print "c: " $0   # another
+>        next }
+> { count++ }
+> END { print count,
+>             "others" }' fruits.txt
+  Ada^I36$
+  apple       |
+  7) grape
+  first apple
+  banana
+  5
+  c: cherry
+  6 others

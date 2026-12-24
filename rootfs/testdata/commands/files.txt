@@ -1,0 +1,342 @@
+# Files and directories.
+
+$ ls; ls project; ls -a project | head -4; ls -1 *.txt | wc -l
+  access.log
+  binary
+  crlf.txt
+  data.json
+  empty
+  empty-dir
+  fruits.txt
+  link.txt
+  new.txt
+  no-newline
+  numbers.txt
+  old.txt
+  passwd
+  people.csv
+  project
+  script.sh
+  utf8.txt
+  with space.txt
+  words.txt
+  Cargo.toml
+  notes.tmp
+  src
+  target
+  .
+  ..
+  .git
+  .gitignore
+  9
+$ ls -l fruits.txt script.sh link.txt | awk '{print $1, $2, $3, $5, $9, $10, $11}'
+  -rw-r--r-- 1 root 46 fruits.txt  
+  lrwxrwxrwx 1 root 10 link.txt -> fruits.txt
+  -rwxr-xr-x 1 root 38 script.sh  
+$ ls -la | grep hidden | awk '{print $1, $NF}'; ls -d */; ls -F | head -4; ls -p | grep /; ls -A | head -1
+  -rw-r--r-- .hidden
+  empty-dir/
+  project/
+  access.log
+  binary
+  crlf.txt
+  data.json
+  empty-dir/
+  project/
+  .hidden
+$ ls -l --time-style=long-iso fruits.txt; ls -l --full-time fruits.txt; ls -lh access.log | awk '{print $5}'; ls -ln fruits.txt | awk '{print $3, $4}'
+  -rw-r--r-- 1 root root 46 2026-01-02 03:04 fruits.txt
+  -rw-r--r-- 1 root root 46 2026-01-02 03:04:05.000000000 +0000 fruits.txt
+  363
+  0 0
+$ touch -d 2020-01-01 old.txt; ls -t new.txt old.txt; ls -S *.txt | head -2; ls -r fruits.txt new.txt; ls -R project; ls -m *.csv *.log; ls -X | tail -2
+  new.txt
+  old.txt
+  words.txt
+  new.txt
+  new.txt
+  fruits.txt
+  project:
+  Cargo.toml
+  notes.tmp
+  src
+  target
+  
+  project/src:
+  main.rs
+  util
+  
+  project/src/util:
+  mod.rs
+  
+  project/target:
+  debug
+  
+  project/target/debug:
+  demo.d
+  access.log, people.csv
+  with space.txt
+  words.txt
+$ ls nothing 2>/dev/null; echo $?; ls -i fruits.txt | wc -w; ls -Q 'with space.txt'; ls -C -w 40 *.txt | expand; ls -x -w 30 a* b* c*
+  2
+  2
+  "with space.txt"
+  crlf.txt    new.txt      utf8.txt
+  fruits.txt  numbers.txt  with space.txt
+  link.txt    old.txt      words.txt
+  access.log  binary  crlf.txt
+$ mkdir a a/b; mkdir -p x/y/z; mkdir a; echo $?; ls -d a/b x/y/z; rmdir a/b a; rmdir -p x/y/z; ls -d x a 2>&1 | wc -l; mkdir -m 700 p; stat -c %a p; mkdir -v q
+  1
+  a/b
+  x/y/z
+  2
+  700
+  mkdir: created directory 'q'
+$ cp fruits.txt f; cmp f fruits.txt && echo same; cp f nothing/; echo $?; cp -r project copy; diff -r project copy && echo same; cp project other; echo $?
+  same
+  1
+  same
+  1
+$ cp -v fruits.txt f; cp fruits.txt numbers.txt empty-dir; ls empty-dir; cp -t empty-dir old.txt; ls empty-dir | wc -l; cp -p fruits.txt k; stat -c %y k
+  'fruits.txt' -> 'f'
+  fruits.txt
+  numbers.txt
+  3
+  2026-01-02 03:04:05.000000000 +0000
+$ cp -a link.txt l; readlink l; cp link.txt m; test -L m; echo $?; cp -n fruits.txt numbers.txt; wc -l < numbers.txt; cp -u old.txt new.txt; wc -l < new.txt; cp -s fruits.txt s; readlink s | grep -c fruits
+  fruits.txt
+  1
+  9
+  9
+  1
+$ cp --parents project/src/main.rs empty-dir; find empty-dir -type f; cp -b fruits.txt numbers.txt; ls numbers.txt*; cp -l fruits.txt hard; stat -c %h hard
+  empty-dir/project/src/main.rs
+  numbers.txt
+  numbers.txt~
+  2
+$ mv fruits.txt f; ls fruits.txt 2>/dev/null; cat f | wc -l; mv f empty-dir; ls empty-dir; mv -v empty-dir moved; mv nothing x; echo $?; mv -n old.txt new.txt; ls old.txt; mv -t moved old.txt new.txt; ls moved
+  7
+  f
+  renamed 'empty-dir' -> 'moved'
+  1
+  old.txt
+  f
+  new.txt
+  old.txt
+$ rm fruits.txt; ls fruits.txt 2>/dev/null; rm nothing; echo $?; rm -f nothing; echo $?; rm project; echo $?; rm -r project; ls -d project 2>/dev/null; rm -rfv empty-dir; rm -d d 2>/dev/null; echo $?
+  1
+  0
+  1
+  removed directory 'empty-dir'
+  1
+$ rm -- -x; echo > -x; ls -- -x; rm -- -x; rm ./*.csv; ls *.csv 2>/dev/null; echo $?; echo y | rm -i old.txt 2>/dev/null; ls old.txt 2>/dev/null; echo $?
+  -x
+  2
+  2
+$ touch a b; ls a b; touch -d '2020-02-03 04:05:06' a; stat -c '%y %n' a; touch -r a b; stat -c %Y b; touch -t 202101020304.05 a; stat -c %y a; touch -c none; ls none 2>/dev/null; touch -d @86400 a; stat -c %Y a
+  a
+  b
+  2020-02-03 04:05:06.000000000 +0000 a
+  1580702706
+  2021-01-02 03:04:05.000000000 +0000
+  86400
+$ ln -s fruits.txt s; readlink s; cat s | head -n 1; ln fruits.txt h; stat -c '%h %F' h; ln -s nothing broken; ls -l broken | sed 's/.*broken/broken/'; cat broken 2>/dev/null; echo $?; ln -sf numbers.txt s; readlink s; ln -s x s; echo $?
+  fruits.txt
+  apple
+  2 regular file
+  broken -> nothing
+  1
+  numbers.txt
+  1
+$ readlink -f link.txt | sed 's/.*work/work/'; realpath project/../fruits.txt | sed 's/.*work/work/'; realpath --relative-to=project fruits.txt; readlink fruits.txt; echo $?; realpath -m a/b/../c | sed 's/.*work/work/'; ln -sr project/src/main.rs project/m; readlink project/m
+  work/fruits.txt
+  work/fruits.txt
+  ../fruits.txt
+  1
+  work/a/c
+  src/main.rs
+$ chmod 600 fruits.txt; stat -c '%a %A' fruits.txt; chmod u+x,g+r fruits.txt; stat -c %a fruits.txt; chmod a-x,o=r fruits.txt; stat -c %A fruits.txt; chmod -R go-rwx project; find project -perm /077 | wc -l; chmod +x fruits.txt; stat -c %a fruits.txt
+  600 -rw-------
+  740
+  -rw-r--r--
+  0
+  755
+$ chmod 4755 script.sh; stat -c '%a %A' script.sh; chmod 1777 empty-dir; stat -c %A empty-dir; chmod -v 644 fruits.txt; chmod --reference=script.sh old.txt; stat -c %a old.txt; chmod u=rwX,go=rX project; stat -c %a project
+  4755 -rwsr-xr-x
+  drwxrwxrwt
+  mode of 'fruits.txt' retained as 0644 (rw-r--r--)
+  4755
+  755
+$ stat -c '%n %s %F %U %G %h' fruits.txt empty project link.txt | head -2; stat -c '%s' -L link.txt; stat --printf='%s\n%n\n' empty; stat -c '%x %X' fruits.txt | wc -w; stat nothing; echo $?
+  fruits.txt 46 regular file root root 1
+  empty 0 regular empty file root root 1
+  46
+  0
+  empty
+  4
+  1
+$ stat fruits.txt | sed -n '1,2p;4p' | sed 's/Blocks.*IO/IO/'; stat -c %f fruits.txt; stat -f -c %T . > /dev/null; echo $?
+    File: fruits.txt
+    Size: 46        	IO Block: 4096   regular file
+  Access: (0644/-rw-r--r--)  Uid: (    0/    root)   Gid: (    0/    root)
+  81a4
+  0
+$ file fruits.txt script.sh empty | sed 's/: */: /' | head -n 3
+  fruits.txt: ASCII text
+  script.sh: POSIX shell script, ASCII text executable
+  empty: empty
+$ basename /a/b/c.txt; basename /a/b/c.txt .txt; dirname /a/b/c.txt; dirname file; basename /; basename a/b/; dirname a/b/; basename -a x/1 y/2; basename -s .rs a/main.rs; dirname a/b c/d
+  c.txt
+  c
+  /a/b
+  .
+  /
+  b
+  a
+  1
+  2
+  main
+  a
+  c
+$ d=$(mktemp -d); test -d $d && echo dir; f=$(mktemp); test -f $f && echo file; mktemp -u /tmp/abc.XXXXXX | sed 's/\..*/.x/'; rm -r $d $f; mktemp -d ./dir.XXXX | wc -c
+  dir
+  file
+  /tmp/abc.x
+  11
+$ du -s project > /dev/null; echo $?; du -b fruits.txt; du -ab project | sort -k2 | awk '$2 ~ /\.(rs|toml)$/'; du -sb fruits.txt numbers.txt; du -bc fruits.txt numbers.txt | tail -n 1; df . > /dev/null; echo $?; df -h / | wc -l
+  0
+  46	fruits.txt
+  59	project/Cargo.toml
+  179	project/src/main.rs
+  135	project/src/util/mod.rs
+  46	fruits.txt
+  24	numbers.txt
+  70	total
+  0
+  2
+$ tar cf t.tar project; tar tf t.tar | sort; mkdir out; tar xf t.tar -C out; diff -r project out/project && echo same; tar czf t.tgz fruits.txt numbers.txt; tar tzf t.tgz; tar xzf t.tgz -O fruits.txt | head -n 1
+  project/
+  project/.git/
+  project/.git/HEAD
+  project/.gitignore
+  project/Cargo.toml
+  project/notes.tmp
+  project/src/
+  project/src/main.rs
+  project/src/util/
+  project/src/util/mod.rs
+  project/target/
+  project/target/debug/
+  project/target/debug/demo.d
+  same
+  fruits.txt
+  numbers.txt
+  apple
+$ tar cvf t.tar fruits.txt old.txt; tar --exclude='*.rs' -cf u.tar project; tar tf u.tar | grep -c rs; tar -xvf t.tar -C empty-dir old.txt; ls empty-dir; tar cf - project | tar tf - | wc -l; tar -czvf v.tar.gz --exclude=target -C project src | sort; tar --strip-components=1 -xf u.tar -C empty-dir; ls empty-dir
+  fruits.txt
+  old.txt
+  0
+  old.txt
+  old.txt
+  13
+  src/
+  src/main.rs
+  src/util/
+  src/util/mod.rs
+  Cargo.toml
+  notes.tmp
+  old.txt
+  src
+  target
+$ gzip fruits.txt; ls fruits*; gunzip fruits.txt.gz; ls fruits*; gzip -c numbers.txt | gunzip -c | head -n 2; gzip -k old.txt; ls old*; zcat old.txt.gz | head -n 1; gzip -9 < new.txt | gzip -dc | wc -l; gzip -t old.txt.gz; echo $?
+  fruits.txt.gz
+  fruits.txt
+  10
+  9
+  old.txt
+  old.txt.gz
+  one
+  9
+  0
+$ xz -k old.txt; xzcat old.txt.xz | head -n 1; rm old.txt; unxz old.txt.xz; wc -l < old.txt
+  one
+  8
+$ pwd | sed 's/.*work/work/'; pwd -P | grep -c work; cd link.txt; echo $?; ln -s project p; cd p; pwd | sed 's/.*work/work/'; pwd -P | sed 's/.*work/work/'
+  work
+  1
+  1
+  work/p
+  work/project
+$ install -m 755 fruits.txt bin; stat -c %a bin; install -d a/b/c; ls -d a/b/c; install -D -m 600 fruits.txt x/y/f; stat -c %a x/y/f; unlink bin; ls bin 2>/dev/null; link fruits.txt n; stat -c %h n; shred -u n; ls n 2>/dev/null; echo $?
+  755
+  a/b/c
+  600
+  2
+  2
+$ mkfifo p; (echo through > p &); cat p; test -p p && echo fifo; stat -c %F p; sync; echo $?; pathchk a/b; echo $?
+  through
+  fifo
+  fifo
+  0
+  0
+$ echo $(whoami) $(id -u) $(id -un) $(id -gn) $(id -g); id root; groups root; logname > /dev/null 2>&1; nproc | grep -c '^[0-9]*$'; hostname | wc -l; uname -s | wc -w; uname -m | wc -l; arch | wc -l; tty; echo $?
+  root 0 root root 0
+  uid=0(root) gid=0(root) groups=0(root)
+  root : root
+  1
+  1
+  1
+  1
+  1
+  not a tty
+  1
+$ date -d '2026-01-02 03:04:05' '+%Y-%m-%d %H:%M:%S %a %b %j %u'; date -d @0 +%F; date -u -d '2026-01-02' +%s; date -d '2026-01-31 +1 day' +%F; date -d '2026-01-02T03:04:05Z' -Iseconds; date -r fruits.txt +%F; date +%s | grep -c '^[0-9]*$'; date -d @1 -R; date -d 'yesterday' +%F | wc -c; date -d '2026-03-01 -1 month' +%B
+  2026-01-02 03:04:05 Fri Jan 002 5
+  1970-01-01
+  1767312000
+  2026-02-01
+  2026-01-02T03:04:05+00:00
+  2026-01-02
+  1
+  Thu, 01 Jan 1970 00:00:01 +0000
+  11
+  February
+$ env -i A=1 B=2 env | sort; env -u HOME sh -c 'echo ${HOME-unset}'; printenv HOME | sed 's/.*work/work/'; printenv NOTHING; echo $?; env A=1 sh -c 'echo $A'; env -C project pwd | sed 's/.*work/work/'
+  A=1
+  B=2
+  unset
+  work
+  1
+  1
+  work/project
+$ sleep 0.05; echo $?; timeout 0.2 sleep 5; echo $?; timeout 5 echo fast; timeout -s KILL 0.1 sleep 5; echo $?; timeout 1 false; echo $?; nohup echo x 2>/dev/null; nice -n 5 echo nice; nice
+  0
+  124
+  fast
+  137
+  1
+  x
+  nice
+  0
+$ kill -l 15; kill -l TERM; kill -0 $$; echo $?; kill 999999; echo $?; kill -l | wc -w > /dev/null; which sh ls | sed 's/.*bin/bin/'; which nothing; echo $?
+  TERM
+  15
+  0
+  1
+  bin/sh
+  bin/ls
+  1
+$ echo a > "file with 'quotes' and \$"; ls file*; rm file*; touch $'new\nline'; ls new?line | cat; ls -b new?line; ls | wc -l > /dev/null; ls -q new?line
+  file with 'quotes' and $
+  new
+  line
+  new\nline
+  new?line
+$ test fruits.txt -ef link.txt; echo $?; [ -h link.txt ] && echo link; [ -w / ] && echo w; [ -u script.sh ]; echo $?; [ -t 0 ]; echo $?; [ -O fruits.txt ] && echo own; test ! -s empty && echo empty
+  0
+  link
+  w
+  1
+  1
+  own
+  empty

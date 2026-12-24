@@ -102,7 +102,7 @@ fn add_user(name: &[u8], groups: Option<&[u8]>) -> Result {
         b"cannot write /etc/shadow",
     )?;
     let ids = format!(":x:{id}:{id}:");
-    let user = [name, ids.as_bytes(), name, b":", &home, b":/bin/sh\n"].concat();
+    let user = [name, ids.as_bytes(), name, b":", &home, b":/bin/bash\n"].concat();
     check(edit_file(PASSWD, keep, &user), b"cannot write /etc/passwd")?;
     if let Some(groups) = groups {
         set_groups(name, groups, true)?;

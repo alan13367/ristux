@@ -776,7 +776,8 @@ fn main() {
     }
     builder.add_file(
         "/etc/passwd",
-        b"root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000:Alice:/home/alice:/bin/sh\n".to_vec(),
+        b"root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:Alice:/home/alice:/bin/bash\n"
+            .to_vec(),
         0o644,
         0,
         0,
@@ -798,7 +799,9 @@ fn main() {
     builder.add_file("/etc/hostname", b"ristux\n".to_vec(), 0o644, 0, 0);
     builder.add_file(
         "/etc/profile",
-        b"# Ristux system profile\nexport system_profile=profile-system\n".to_vec(),
+        b"# Ristux system profile\nexport system_profile=profile-system\n\
+          alias ls='ls --color=auto' grep='grep --color=auto'\n"
+            .to_vec(),
         0o644,
         0,
         0,

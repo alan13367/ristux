@@ -163,9 +163,19 @@ fn drive_shell(master: i32, child: isize) -> i32 {
     output.clear();
     if !start_job(master, child, b"sleep 60 | sleep 60\n")
         || !write_master(master, &[0x1a], child)
-        || !read_until(master, child, &mut output, b"] Stopped sleep 60 | sleep 60")
+        || !read_until(
+            master,
+            child,
+            &mut output,
+            b"]+  Stopped                 sleep 60 | sleep 60",
+        )
         || !write_master(master, b"jobs\n", child)
-        || !read_until(master, child, &mut output, b"] Stopped sleep 60 | sleep 60")
+        || !read_until(
+            master,
+            child,
+            &mut output,
+            b"]+  Stopped                 sleep 60 | sleep 60",
+        )
         || !start_job(master, child, b"fg\n")
         || !write_master(master, &[0x03], child)
         || !write_master(master, b"touch /tmp/pty-ctrl-z-ok\n", child)

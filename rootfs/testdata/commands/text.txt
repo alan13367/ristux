@@ -1,0 +1,408 @@
+# Text: showing, counting, sorting, and changing it.
+
+$ cat fruits.txt numbers.txt | head -n 9
+  apple
+  banana
+  cherry
+  date
+  elderberry
+  fig
+  grape
+  10
+  9
+$ cat -n fruits.txt | head -3; cat -b words.txt; cat -s words.txt | wc -l; cat -A words.txt | tail -2
+       1	apple
+       2	banana
+       3	cherry
+       1	the quick brown fox
+       2	jumps over the lazy dog
+       3	The End
+  
+       4	foo bar  baz
+       5		indented line
+  6
+  foo bar  baz$
+  ^Iindented line$
+$ cat - fruits.txt < numbers.txt | wc -l; cat nothing; echo $?; cat no-newline fruits.txt | head -n 1
+  16
+  1
+  last line without endapple
+$ head fruits.txt -n 2; head -2 fruits.txt; head -c 5 fruits.txt; head -n -5 fruits.txt; head -n1 fruits.txt numbers.txt
+  apple
+  banana
+  apple
+  banana
+  appleapple
+  banana
+  ==> fruits.txt <==
+  apple
+  
+  ==> numbers.txt <==
+  10
+$ tail -n 2 fruits.txt; tail -1 fruits.txt; tail -n +6 fruits.txt; tail -c 6 fruits.txt; tail -qn1 fruits.txt numbers.txt
+  fig
+  grape
+  grape
+  fig
+  grape
+  grape
+  grape
+  3.5
+$ seq 20 | head -15 | tail -5 | tr '\n' ' '
+  11 12 13 14 15 
+\
+$ wc fruits.txt; wc -l fruits.txt numbers.txt; wc -w < words.txt; wc -c fruits.txt; wc -m utf8.txt; wc -L fruits.txt
+   7  7 46 fruits.txt
+   7 fruits.txt
+   9 numbers.txt
+  16 total
+  16
+  46 fruits.txt
+  27 utf8.txt
+  10 fruits.txt
+$ sort numbers.txt | tr '\n' ' '; sort -n numbers.txt | tr '\n' ' '; sort -rn numbers.txt | head -n 2; sort -nu numbers.txt | wc -l
+  -4 1 10 2 25 3.5 33 9 9 -4 1 2 3.5 9 9 10 25 33 33
+  25
+  8
+$ sort -t, -k2 -n people.csv; sort -t, -k3,3 -k2,2nr people.csv
+  name,age,city
+  Linus,28,Helsinki
+  Ada,36,London
+  Ken,41,London
+  Grace,85,New York
+  Linus,28,Helsinki
+  Ken,41,London
+  Ada,36,London
+  Grace,85,New York
+  name,age,city
+$ sort -t: -k3 -n passwd | cut -d: -f1; sort -r fruits.txt | head -2; printf 'b\nA\na\nB\n' | sort -f; printf 'b\nA\na\nB\n' | sort
+  root
+  ada
+  ken
+  grape
+  fig
+  A
+  a
+  B
+  b
+  A
+  B
+  a
+  b
+$ printf '1K\n2M\n500\n1G\n' | sort -h; printf 'v1.10\nv1.9\nv1.2\n' | sort -V; printf 'x 3\ny 1\n' | sort -k2 -o f; cat f
+  500
+  1K
+  2M
+  1G
+  v1.2
+  v1.9
+  v1.10
+  y 1
+  x 3
+$ sort -c fruits.txt; echo $?; sort -c numbers.txt 2>/dev/null; echo $?; sort -s -k1,1 people.csv | head -2; printf 'b a\0c\0a\0' | sort -z | tr '\0' ' '
+  0
+  1
+  Ada,36,London
+  Grace,85,New York
+  a b a c 
+\
+$ printf 'a\na\nb\nb\nb\na\n' | uniq; printf 'a\na\nb\n' | uniq -c; printf 'a\na\nb\n' | uniq -d; printf 'a\na\nb\n' | uniq -u
+  a
+  b
+  a
+        2 a
+        1 b
+  a
+  b
+$ printf 'a\nA\nb\n' | uniq -i; printf '1 x\n2 x\n3 y\n' | uniq -f 1; printf 'ax\nbx\n' | uniq -s 1
+  a
+  b
+  1 x
+  3 y
+  ax
+$ cut -d, -f1 people.csv; cut -d, -f1,3 people.csv | tail -n1; cut -d, -f2- people.csv | head -n1; cut -c1-3 fruits.txt | head -n2
+  name
+  Ada
+  Linus
+  Grace
+  Ken
+  Ken,London
+  age,city
+  app
+  ban
+$ cut -c 2- fruits.txt | head -1; cut -d' ' -f3 access.log | sort | uniq -c | sort -rn; cut -d: -f1 --complement passwd | head -1
+  pple
+        4 INFO
+        2 ERROR
+        1 WARN
+  x:0:0:root:/root:/bin/sh
+$ cut -d: -f1,3 --output-delimiter=' ' passwd; cut -b1-2 fruits.txt | head -1; cut -s -d, -f1 fruits.txt | wc -l
+  root 0
+  ada 1000
+  ken 1001
+  ap
+  0
+$ echo hello | tr a-z A-Z; echo hello | tr -d l; echo 'a  b   c' | tr -s ' '; echo hello | tr -c 'a-g\n' '.'; echo abc | tr abc x
+  HELLO
+  heo
+  a b c
+  .e...
+  xxx
+$ echo 'Hello World' | tr '[:upper:]' '[:lower:]'; echo 'a1b2' | tr -d '[:digit:]'; echo 'a,b;c' | tr ',;' '\n'; tr -d '\r' < crlf.txt | cat -A
+  hello world
+  ab
+  a
+  b
+  c
+  one$
+  two$
+$ echo hello | rev; tac fruits.txt | head -n 2; nl fruits.txt | head -n 2; nl -ba -w3 -s': ' words.txt | sed -n '3,5p'
+  olleh
+  grape
+  fig
+       1	apple
+       2	banana
+    3: The End
+    4: 
+    5: foo bar  baz
+$ paste fruits.txt numbers.txt | head -n 3; paste -d, fruits.txt numbers.txt | head -n 2; paste -s -d+ numbers.txt; seq 6 | paste - - -
+  apple	10
+  banana	9
+  cherry	2
+  apple,10
+  banana,9
+  10+9+2+33+1+25+9+-4+3.5
+  1	2	3
+  4	5	6
+$ join -t, <(sort -t, -k1,1 people.csv) <(printf 'Ada,x\nKen,y\n'); join <(printf '1 a\n2 b\n') <(printf '1 c\n3 d\n')
+  Ada,36,London,x
+  Ken,41,London,y
+  1 a c
+$ comm <(printf 'a\nb\nc\n') <(printf 'b\nc\nd\n'); comm -12 <(printf 'a\nb\n') <(printf 'b\nc\n'); comm -23 <(printf 'a\nb\n') <(printf 'b\nc\n')
+  a
+  		b
+  		c
+  	d
+  b
+  a
+$ fold -w 10 words.txt | head -n 3; echo 'the quick brown fox' | fold -s -w 10; fmt -w 20 words.txt | head -n 4; expand words.txt | tail -1; unexpand -a <<< '        x'
+  the quick 
+  brown fox
+  jumps over
+  the quick 
+  brown fox
+  the quick brown fox
+  jumps over the lazy
+  dog The End
+  
+          indented line
+  	x
+$ seq 3; seq 2 4 | tr '\n' ' '; seq 0 0.5 1; seq -s, 1 5; seq -w 8 10; seq 5 -2 1 | tr '\n' ' '; seq -f 'n%02g' 2
+  1
+  2
+  3
+  2 3 4 0.0
+  0.5
+  1.0
+  1,2,3,4,5
+  08
+  09
+  10
+  5 3 1 n01
+  n02
+$ split -l 3 fruits.txt part-; ls part-*; cat part-ac; split -b 10 -d fruits.txt num.; ls num.*; csplit -s fruits.txt /cherry/; cat xx00
+  part-aa
+  part-ab
+  part-ac
+  grape
+  num.00
+  num.01
+  num.02
+  num.03
+  num.04
+  apple
+  banana
+$ echo hello | md5sum; echo hello | sha256sum; sha1sum fruits.txt; md5sum fruits.txt > sums; md5sum -c sums; echo hello | sha512sum | cut -c1-20
+  b1946ac92492d2347c6235b4d2611184  -
+  5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03  -
+  1a58c56fc88ef7ccd701d47b08df7b450c435f76  fruits.txt
+  fruits.txt: OK
+  e7c22b994c59d9cf2b48
+$ echo hello | base64; echo aGVsbG8K | base64 -d; head -c 60 access.log | base64 -w 20; echo hi | base32; cksum fruits.txt
+  aGVsbG8K
+  hello
+  MjAyNi0wMS0wMiAxMDow
+  MDowMSBJTkZPIHNlcnZl
+  ciBzdGFydGVkIG9uIHBv
+  cnQgODA4MAoyMDI2LTAx
+  NBUQU===
+  1848383493 46 fruits.txt
+$ echo hello | od -c; echo hello | od -An -tx1; printf 'AB' | od -A x -t x1z; echo hello | xxd; echo hello | xxd -p; echo 68690a | xxd -r -p
+  0000000   h   e   l   l   o  \n
+  0000006
+   68 65 6c 6c 6f 0a
+  000000 41 42                                            >AB<
+  000002
+  00000000: 6865 6c6c 6f0a                           hello.
+  68656c6c6f0a
+  hi
+$ printf '\x00\xff' | hexdump -C; echo hi | hexdump -C; od -c binary | head -n 1
+  00000000  00 ff                                             |..|
+  00000002
+  00000000  68 69 0a                                          |hi.|
+  00000003
+  0000000  \0 001 002   b   i   n   a   r   y  \0   d   a   t   a 177  \n
+$ echo 5 + 3 | sed 's/ //g'; expr 5 + 3; expr 5 '*' 3; expr length hello; expr hello : 'h\(.*\)o'; expr substr hello 2 3; expr 1 = 2; echo $?
+  5+3
+  8
+  15
+  5
+  ell
+  ell
+  0
+  1
+$ echo '2 + 3 * 4' | bc; echo 'scale=2; 10 / 3' | bc; echo '2^10; 7 % 3; (1+2)*3' | bc; echo 'x=5; x*x' | bc; echo '1.5 > 1' | bc
+  14
+  3.33
+  1024
+  1
+  9
+  25
+  1
+$ shuf -i 1-5 | sort | tr '\n' ' '; shuf -n 2 fruits.txt | wc -l; shuf -e a b c | sort | tr '\n' ' '; factor 12 97; numfmt --to=iec 1048576; numfmt --from=iec 2K
+  1 2 3 4 5 2
+  a b c 12: 2 2 3
+  97: 97
+  1.0M
+  2048
+$ tee a b < fruits.txt | wc -l; cat a b | wc -l; echo more | tee -a a > /dev/null; tail -n 1 a
+  7
+  14
+  more
+$ column -t -s, people.csv; printf 'a b\nccc d\n' | column -t
+  name   age  city
+  Ada    36   London
+  Linus  28   Helsinki
+  Grace  85   New York
+  Ken    41   London
+  a    b
+  ccc  d
+$ yes | head -n 2; yes no | head -n 1; truncate -s 5 f; wc -c < f; dd if=fruits.txt bs=6 count=1 2>/dev/null; dd if=fruits.txt bs=1 skip=6 count=7 status=none
+  y
+  y
+  no
+  5
+  apple
+  banana
+$ diff old.txt new.txt; echo $?
+  2c2
+  < two
+  ---
+  > 2
+  7a8
+  > new line
+  1
+$ diff -u old.txt new.txt | tail -n +3; diff -q old.txt new.txt; diff old.txt old.txt; echo $?; diff -s old.txt old.txt
+  @@ -1,8 +1,9 @@
+   one
+  -two
+  +2
+   three
+   four
+   five
+   six
+   seven
+  +new line
+   eight
+  Files old.txt and new.txt differ
+  0
+  Files old.txt and old.txt are identical
+$ diff -y -W 30 old.txt new.txt | head -n 3; diff --brief fruits.txt link.txt; echo $?; diff -c old.txt new.txt | tail -n +3 | head -n 8
+  one		one
+  two	      |	2
+  three		three
+  0
+  ***************
+  *** 1,8 ****
+    one
+  ! two
+    three
+    four
+    five
+    six
+$ diff -w <(echo 'a  b') <(echo 'a b'); echo $?; diff -i <(echo A) <(echo a); echo $?; diff -B <(printf 'a\n\nb\n') <(printf 'a\nb\n'); echo $?
+  0
+  0
+  0
+$ mkdir d1 d2; echo a > d1/x; echo b > d2/x; echo c > d1/only; diff -r d1 d2; diff -rq d1 d2; diff -rN d1 d2 | wc -l
+  Only in d1: only
+  diff -r d1/x d2/x
+  1c1
+  < a
+  ---
+  > b
+  Only in d1: only
+  Files d1/x and d2/x differ
+  8
+$ diff -U1 old.txt new.txt | tail -n +3; diff --unified=0 old.txt new.txt | grep '^[+-][^+-]'
+  @@ -1,3 +1,3 @@
+   one
+  -two
+  +2
+   three
+  @@ -7,2 +7,3 @@
+   seven
+  +new line
+   eight
+  -two
+  +2
+  +new line
+$ diff -u old.txt new.txt > p; cp old.txt x; patch x < p; cmp x new.txt && echo same; patch -R x < p; cmp x old.txt && echo same
+  patching file x
+  same
+  patching file x
+  same
+$ cmp old.txt new.txt; echo $?; cmp -s old.txt new.txt; echo $?; cmp fruits.txt link.txt; echo $?
+  old.txt new.txt differ: byte 5, line 2
+  1
+  1
+  0
+$ jq .name data.json; jq -r '.name' data.json; jq '.tags[]' data.json; jq -c . data.json; jq '.tags | length' data.json; jq -r '.tags | join(",")' data.json
+  "ristux"
+  ristux
+  "os"
+  "rust"
+  {"name":"ristux","version":3,"tags":["os","rust"],"nested":{"a":{"b":null}}}
+  2
+  os,rust
+$ jq . data.json; jq '.version + 1' data.json; jq -c '{name, first: .tags[0]}' data.json; jq 'keys' -c data.json; jq '.missing' data.json
+  {
+    "name": "ristux",
+    "version": 3,
+    "tags": [
+      "os",
+      "rust"
+    ],
+    "nested": {
+      "a": {
+        "b": null
+      }
+    }
+  }
+  4
+  {"name":"ristux","first":"os"}
+  ["name","nested","tags","version"]
+  null
+$ echo '[{"a":1,"b":"x"},{"a":2,"b":"y"}]' | jq -r '.[] | select(.a > 1) | .b'; echo '[3,1,2]' | jq -c 'sort, map(. * 2), add'; echo '{"a":[1]}' | jq -r '.a[0] // "none"'; jq -n '{a: 1}' -c; jq -n --arg x 1 '$x'
+  y
+  [1,2,3]
+  [6,2,4]
+  6
+  1
+  {"a":1}
+  "1"
+$ tsort <(printf 'a b\nb c\n'); ptx /dev/null; sum fruits.txt
+  a
+  b
+  c
+  44995     1 fruits.txt

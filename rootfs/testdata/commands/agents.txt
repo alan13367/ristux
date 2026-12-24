@@ -1,0 +1,152 @@
+# Longer lines, as coding agents and people type them.
+
+$ cd project && find . -type f -name '*.rs' -not -path './target/*' | xargs grep -n 'TODO' | sort | head -20
+  ./src/main.rs:6:    // TODO: parse arguments
+  ./src/util/mod.rs:3:    eprintln!("{text}"); // TODO: levels
+$ grep -rn "fn " project --include="*.rs" | sed 's/:.*fn /: /; s/(.*//' | sort
+  project/src/main.rs: main
+  project/src/util/mod.rs: log
+  project/src/util/mod.rs: nothing
+$ for f in $(find project -name '*.rs' | sort); do printf '%-28s %s\n' "$f" "$(wc -l < "$f")"; done
+  project/src/main.rs          10
+  project/src/util/mod.rs      9
+$ cat > project/build.sh <<'EOF'
+> #!/usr/bin/env bash
+> set -euo pipefail
+> here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+> name=$(sed -n 's/^name = "\(.*\)"/\1/p' "$here/Cargo.toml")
+> if [[ -z "$name" ]]; then echo "no name" >&2; exit 1; fi
+> echo "building $name in $(basename "$here")"
+> EOF
+> chmod +x project/build.sh && ./project/build.sh
+  building demo in project
+$ sed -n '5,8p' project/src/main.rs; cat -n project/src/main.rs | sed -n '5,8p'; nl -ba project/src/main.rs | sed -n '5p'
+  fn main() {
+      // TODO: parse arguments
+      let name = env::args().nth(1).unwrap_or_default();
+      println!("Hello, {name}!");
+       5	fn main() {
+       6	    // TODO: parse arguments
+       7	    let name = env::args().nth(1).unwrap_or_default();
+       8	    println!("Hello, {name}!");
+       5	fn main() {
+$ awk '$3 == "ERROR" { sub(/^[^ ]+ [^ ]+ [^ ]+ /, ""); print }' access.log | sort | uniq -c | sort -rn | head
+        1 request failed: POST /login status=500
+        1 database: connection refused (code 111)
+$ grep -oE 'status=[0-9]+' access.log | cut -d= -f2 | sort | uniq -c | awk '{print $2 ": " $1}'
+  200: 1
+  500: 1
+$ if command -v rg >/dev/null 2>&1; then rg -n --no-heading 'fn \w+' project/src | sort; else grep -rnE 'fn \w+' project/src; fi
+  project/src/main.rs:5:fn main() {
+  project/src/util/mod.rs:2:pub fn log(text: &str) {
+  project/src/util/mod.rs:8:    fn nothing() {}
+$ (cd project && ls -la 2>/dev/null | wc -l) && test -f project/Cargo.toml && echo "cargo project" || echo "other"
+  9
+  cargo project
+$ tail -n +2 people.csv | while IFS=, read -r name age city; do [ "$age" -gt 35 ] && echo "$name ($city)"; done; echo done
+  Ada (London)
+  Grace (New York)
+  Ken (London)
+  done
+$ total=0; while IFS=, read -r _ age _; do [[ $age =~ ^[0-9]+$ ]] && total=$((total + age)); done < people.csv; echo "total: $total"
+  total: 190
+$ python=$(command -v nosuchpython || true); [ -n "$python" ] || echo "no python"; out=$(false || echo fallback); echo "$out"
+  no python
+  fallback
+$ diff -u old.txt new.txt | grep '^[+-]' | grep -v '^+++\|^---'
+  -two
+  +2
+  +new line
+$ cp project/src/main.rs /tmp/backup.$$ && sed -i 's/Hello/Goodbye/' project/src/main.rs && diff /tmp/backup.$$ project/src/main.rs; rm -f /tmp/backup.$$
+  8c8
+  <     println!("Hello, {name}!");
+  ---
+  >     println!("Goodbye, {name}!");
+$ find . -name '*.txt' -size -1k -o -name '*.txt' -size 1 | wc -l; find . -type f -printf '%s %p\n' | sort -rn | head -n 3 | awk '{print $2}'
+  9
+  ./access.log
+  ./project/src/main.rs
+  ./project/src/util/mod.rs
+$ mkdir -p a/b/c && touch a/{1,2}.txt a/b/3.txt && find a -type f | sort | tar czf t.tgz -T - && tar tzf t.tgz | sort
+  a/1.txt
+  a/2.txt
+  a/b/3.txt
+$ { echo "# Title"; echo; echo "- item"; } > README.md && cat README.md | head -n 1 && wc -l README.md
+  # Title
+  3 README.md
+$ printf '%s\n' "$PATH" | tr ':' '\n' | grep -c / >/dev/null && echo "path ok"; echo "exit: $?"
+  path ok
+  exit: 0
+$ ls -1 *.txt | sed 's/\.txt$//' | paste -sd, -; ls | grep -E '\.(csv|log)$' | xargs -I{} sh -c 'echo "{}: $(wc -l < "{}")"'
+  crlf,fruits,link,new,numbers,old,utf8,with space,words
+  access.log: 7
+  people.csv: 5
+$ tries=0; until [ $tries -ge 3 ]; do tries=$((tries + 1)); [ $tries -eq 2 ] && break; sleep 0.01; done; echo "tries: $tries"
+  tries: 2
+$ cat project/src/*.rs project/src/**/*.rs 2>/dev/null | grep -c '' ; git --version >/dev/null 2>&1; echo $?
+  19
+  127
+$ tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && sort -u numbers.txt > "$tmp" && wc -l < "$tmp"
+  8
+$ jq -r 'to_entries[] | "\(.key)=\(.value | tojson)"' data.json; jq '.version += 1 | .tags |= map(ascii_upcase)' -c data.json; jq -e '.nothing' data.json > /dev/null; echo $?
+  name="ristux"
+  version=3
+  tags=["os","rust"]
+  nested={"a":{"b":null}}
+  {"name":"ristux","version":4,"tags":["OS","RUST"],"nested":{"a":{"b":null}}}
+  1
+$ x=$(cat <<'EOF'
+> {"a": [1, 2, {"b": "text"}]}
+> EOF
+> ); echo "$x" | jq -r '.a[2].b'; echo "$x" | grep -o '"b": "[^"]*"' | cut -d'"' -f4
+  text
+  text
+$ seq 1 100 | awk '{s+=$1} END {print s}'; seq 1 5 | paste -sd+ - | bc; echo $(( $(seq -s+ 1 10) ))
+  5050
+  15
+  55
+$ xargs -a fruits.txt -n3 echo; head -c 20 /dev/zero | wc -c; head -c 16 /dev/urandom | xxd -p | wc -c; yes '' | head -3 | wc -l
+  apple banana cherry
+  date elderberry fig
+  grape
+  20
+  33
+  3
+$ set -- $(ls *.csv); echo "$# $1"; IFS=$'\n'; for l in $(head -n 2 words.txt); do echo "<$l>"; done
+  1 people.csv
+  <the quick brown fox>
+  <jumps over the lazy dog>
+$ timeout 1 sh -c 'while true; do sleep 0.1; done'; echo "ended: $?"; (sleep 0.05 && echo waited) & wait $! && echo ok
+  ended: 124
+  waited
+  ok
+$ echo '#!/bin/bash
+> echo "args: $@"' > run && chmod 755 run && ./run a "b c" | cat -A
+  args: a b c$
+$ cat access.log | awk '{print $3}' | sort | uniq -c | sort -k1,1nr -k2 | while read n level; do echo "$level $n"; done
+  INFO 4
+  ERROR 2
+  WARN 1
+$ sed -e '/^\[package\]/,/^\[/ s/^version = ".*"/version = "0.2.0"/' -i project/Cargo.toml; grep version project/Cargo.toml
+  version = "0.2.0"
+$ find project -name '*.rs' -exec sed -i 's/TODO/DONE/g' {} + ; grep -rc DONE project/src | sort; grep -rl DONE project | xargs -r sed -i 's/DONE/TODO/'
+  project/src/main.rs:1
+  project/src/util/mod.rs:1
+$ awk 'BEGIN{print "id,score"} {printf "%d,%.1f\n", NR, $1 * 1.5}' numbers.txt | head -n 4 | column -s, -t; date +%Y | grep -cE '^20[0-9]{2}$'
+  id  score
+  1   15.0
+  2   13.5
+  3   3.0
+  1
+$ echo "$(tput cols 2>/dev/null || echo 80)" | grep -c '[0-9]'; stty size 2>/dev/null || echo "no terminal"; [ -t 1 ] || echo "not a terminal"; clear > /dev/null; echo $?
+  1
+  no terminal
+  not a terminal
+  1
+$ curl --version | head -n 1 | cut -d' ' -f1; curl -s http://127.0.0.1:1/ ; echo $?; curl -sS nosuch://x 2>/dev/null; echo $?; git status 2>/dev/null; which -a sh | head -n 1 | xargs basename; less fruits.txt | head -n 1; more fruits.txt | tail -n 1
+  curl
+  7
+  1
+  sh
+  apple
+  grape

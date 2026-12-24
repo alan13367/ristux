@@ -21,7 +21,7 @@ EXPECT_TIMEOUT="${RISTUX_QUICK_EXPECT_TIMEOUT:-900}"
 REBUILD="${RISTUX_QUICK_REBUILD:-1}"
 
 if [[ -z "$QEMU_FLAGS" ]]; then
-  QEMU_FLAGS="-m 2048M -smp 4 -cpu qemu64,+smep,+smap,+umip"
+  QEMU_FLAGS="-m 2048M -smp 4 -cpu max"
 fi
 
 COMMANDS=()
@@ -32,7 +32,7 @@ case "$SCENARIO" in
     EXPECTS=(
       "Kernel self-test harness passed"
       "userspace CPU(s)"
-      "TTY canonical line ready: true"
+      "TTY canonical line ready: root"
     )
     ;;
   autocomplete)
@@ -52,12 +52,8 @@ case "$SCENARIO" in
       "__sendkey ret"
     )
     EXPECTS=(
-      "TTY canonical line ready: echo autocomplete-command-ok"
       "^autocomplete-command-ok$"
-      "TTY canonical line ready: echo auto-data > /tmp/auto_file"
-      "TTY canonical line ready: cat /tmp/auto_file"
       "^auto-data$"
-      "TTY canonical line ready: cat /etc/os-release"
       "^NAME=ristux$"
     )
     ;;
@@ -83,11 +79,8 @@ case "$SCENARIO" in
       "__sendkey ret"
     )
     EXPECTS=(
-      "TTY canonical line ready: echo abc"
       "^abc$"
-      "TTY canonical line ready: echo hello"
       "^hello$"
-      "TTY canonical line ready: echo down-ok"
       "^down-ok$"
     )
     ;;
@@ -106,13 +99,31 @@ case "$SCENARIO" in
       "pkg info reboot-pkg"
     )
     EXPECTS=(
-      "TTY canonical line ready: pkg register reboot-pkg 1.0 /home/pkg_reboot.files"
       "^registered reboot-pkg 1\\.0$"
-      "TTY canonical line ready: pkg verify reboot-pkg"
       "^verified reboot-pkg$"
       "^name: reboot-pkg$"
       "^version: 1\\.0$"
       "^  /home/pkg_reboot_payload$"
+    )
+    ;;
+  commands)
+    # What ordinary commands do, compared with Linux. See docs/commands.md.
+    COMMANDS=("command_check /usr/share/testdata/commands/*.txt" "__expect  passed, " "__prompt")
+    EXPECTS=("^command_check: [0-9]* passed, 0 failed$")
+    ;;
+  old-cpu)
+    # A processor without `xsave` and AVX. Only TLS needs more.
+    QEMU_FLAGS="-m 2048M -smp 4 -cpu qemu64,+smep,+smap,+umip"
+    QEMU_NETWORK="user,model=virtio-net-pci,guestfwd=tcp:10.0.2.100:80-cmd:cat rootfs/testdata/http-answer.txt"
+    COMMANDS=(
+      "proc_check" "__expect proc_check: " "__prompt"
+      "rg -c root /etc/passwd"
+      "curl -s https://10.0.2.100:80/; echo status-\$?"
+    )
+    EXPECTS=(
+      "^proc_check: [0-9]* passed, 0 failed$"
+      "^1$"
+      "^status-35$"
     )
     ;;
   files)
@@ -191,7 +202,6 @@ case "$SCENARIO" in
   pty-shell)
     COMMANDS=("pty_shell_check")
     EXPECTS=(
-      "TTY canonical line ready: pty_shell_check"
       "pty_shell_check: shell output ok"
       "pty_shell_check: ctrl-c ok"
       "pty_shell_check: ctrl-z ok"
@@ -220,7 +230,6 @@ case "$SCENARIO" in
       "pkg info vi"
     )
     EXPECTS=(
-      "TTY canonical line ready: vi /tmp/editcheck.txt"
       "^alpha$"
       "^beta$"
       "^gamma$"
@@ -250,7 +259,6 @@ case "$SCENARIO" in
       "cat /tmp/edit-arrows.txt"
     )
     EXPECTS=(
-      "TTY canonical line ready: vi /tmp/edit-arrows.txt"
       "^first$"
       "^second$"
       "^third!$"
@@ -272,7 +280,6 @@ case "$SCENARIO" in
       "cat /tmp/hello.rs"
     )
     EXPECTS=(
-      "TTY canonical line ready: vi /tmp/hello.rs"
       "^fn main() {$"
       '^    println!("hello from rust");$'
       "^}$"
@@ -282,7 +289,6 @@ case "$SCENARIO" in
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.2}"
     COMMANDS=("poweroff")
     EXPECTS=(
-      "TTY canonical line ready: poweroff"
       "^powering off$"
       "Powering off\\."
     )
@@ -291,7 +297,6 @@ case "$SCENARIO" in
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-2}"
     COMMANDS=("shutdown -k -t 1")
     EXPECTS=(
-      "TTY canonical line ready: shutdown -k -t 1"
       "^shutdown: scheduled poweroff in 1 second$"
       "^shutdown: 1 second remaining$"
       "^shutdown: dry run complete; kernel reboot syscall skipped$"
@@ -301,7 +306,6 @@ case "$SCENARIO" in
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.2}"
     COMMANDS=("poweroff -t 1")
     EXPECTS=(
-      "TTY canonical line ready: poweroff -t 1"
       "^shutdown: scheduled poweroff in 1 second$"
       "^shutdown: 1 second remaining$"
       "^powering off$"
@@ -325,19 +329,12 @@ case "$SCENARIO" in
       "echo after ctrlz"
     )
     EXPECTS=(
-      "TTY canonical line ready: sleep 60 &"
-      "\\[[0-9]\\] Running sleep 60 &"
-      "TTY canonical line ready: jobs"
-      "TTY canonical line ready: fg"
+      "\\[1\\]+  Running  *sleep 60 &"
       "TTY delivered signal 2 to foreground pgrp"
-      "TTY canonical line ready: echo after ctrlc"
       "^after ctrlc$"
-      "TTY canonical line ready: sleep 60"
       "TTY delivered signal 20 to foreground pgrp"
-      "\\[[0-9]\\] Stopped sleep 60"
-      "TTY canonical line ready: bg"
-      "\\[[0-9]\\] Running sleep 60"
-      "TTY canonical line ready: echo after ctrlz"
+      "\\[1\\]+  Stopped  *sleep 60"
+      "\\[1\\]+ sleep 60 &"
       "^after ctrlz$"
     )
     ;;
@@ -348,39 +345,9 @@ case "$SCENARIO" in
       "pkg info udp"
     )
     EXPECTS=(
-      "TTY canonical line ready: udp 127.0.0.1 9000 ristux"
       "^udp recv: ristux$"
       "^name: udp$"
       "^  /bin/udp$"
-    )
-    ;;
-  tar)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/tarcheck"
-      "cd /tmp/tarcheck"
-      "echo alpha > a.txt"
-      "tar -cf archive.tar a.txt"
-      "rm a.txt"
-      "tar -tf archive.tar"
-      "tar -xf archive.tar"
-      "cat a.txt"
-      "echo beta > b.txt"
-      "tar -cf - b.txt > pipe.tar"
-      "rm b.txt"
-      "tar -tf pipe.tar"
-      "gzip -c pipe.tar > pipe.tar.gz"
-      "gzip -dc pipe.tar.gz | tar -xf -"
-      "cat b.txt"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: tar -cf archive.tar a.txt"
-      "^a.txt$"
-      "^alpha$"
-      "TTY canonical line ready: tar -cf - b.txt > pipe.tar"
-      "^b.txt$"
-      "TTY canonical line ready: gzip -dc pipe.tar.gz | tar -xf -"
-      "^beta$"
     )
     ;;
   pkg)
@@ -391,7 +358,6 @@ case "$SCENARIO" in
       "pkg files tar"
     )
     EXPECTS=(
-      "TTY canonical line ready: pkg list"
       "^ar 0.1.0$"
       "^tar 0.1.0$"
       "^name: tar$"
@@ -419,7 +385,6 @@ case "$SCENARIO" in
       "cat bar.o"
     )
     EXPECTS=(
-      "TTY canonical line ready: ar rcs libtiny.a foo.o bar.o"
       "^foo.o$"
       "^bar.o$"
       "^objone$"
@@ -439,7 +404,6 @@ case "$SCENARIO" in
     )
     EXPECTS=(
       "^pkgconf 0.1.0$"
-      "TTY canonical line ready: pkgconf --exists ristux"
       "^0.1.0$"
       "^name: ristux-pc$"
       "^  /bin/uname$"
@@ -453,9 +417,7 @@ case "$SCENARIO" in
       "echo hook-status-\$?"
     )
     EXPECTS=(
-      "TTY canonical line ready: pkg hook ristux-pc"
       "^/bin/uname$"
-      "TTY canonical line ready: pkg run-hook ristux-pc"
       "^Ristux$"
       "^hook-status-0$"
     )
@@ -486,10 +448,8 @@ case "$SCENARIO" in
       "pkg info make"
     )
     EXPECTS=(
-      "TTY canonical line ready: make -s"
       "^built-ristux$"
       "^target-stamp$"
-      "TTY canonical line ready: make -s -C /tmp/makeopts VALUE=cli"
       "^cli$"
       "^cli$"
       "^make$"
@@ -764,7 +724,6 @@ case "$SCENARIO" in
     )
     EXPECTS=(
       "^std_check: [0-9]* passed, 0 failed$"
-      "TTY canonical line ready: rust_std_probe"
       "^hello from Ristux std thread 42$"
       "^name: rust-std-probe$"
       "^version: 0\\.1\\.0$"
@@ -775,1348 +734,6 @@ case "$SCENARIO" in
       "^version: $RUST_VERSION_RE$"
       "^  /usr/lib/rustlib/src/ristux-overlays/README\\.md$"
       "^  /usr/lib/rustlib/src/ristux-overlays/probe/restricted_main\\.rs$"
-    )
-    ;;
-  filetools)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/filetools"
-      "cd /tmp/filetools"
-      "echo alpha > one.txt"
-      "cp one.txt two.txt"
-      "cat two.txt"
-      "mkdir out"
-      "cp one.txt out"
-      "cat out/one.txt"
-      "mkdir -p tree/sub"
-      "echo leaf > tree/sub/leaf.txt"
-      "cp -r tree copied-tree"
-      "cat copied-tree/sub/leaf.txt"
-      "mkdir multi"
-      "echo beta > other.txt"
-      "cp one.txt other.txt multi"
-      "cat multi/one.txt"
-      "cat multi/other.txt"
-      "mv two.txt moved.txt"
-      "cat moved.txt"
-      "mkdir -p nested/one/two"
-      "test -d nested/one/two"
-      "echo $?"
-      "mkdir -m 700 modecheck"
-      "stat -c %a modecheck"
-      "rm -f missing.txt"
-      "echo $?"
-      "rm one.txt moved.txt"
-      "mkdir one.txt"
-      "echo $?"
-      "mkdir -p trash/child"
-      "echo gone > trash/child/file.txt"
-      "rm -rf trash"
-      "mkdir trash"
-      "echo $?"
-      "pkg info cp"
-      "pkg info mv"
-      "pkg info mkdir"
-      "pkg info rm"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: cp one.txt two.txt"
-      "^alpha$"
-      "TTY canonical line ready: cp -r tree copied-tree"
-      "^leaf$"
-      "TTY canonical line ready: cp one.txt other.txt multi"
-      "^alpha$"
-      "^beta$"
-      "TTY canonical line ready: mv two.txt moved.txt"
-      "TTY canonical line ready: mkdir -p nested/one/two"
-      "^0$"
-      "TTY canonical line ready: stat -c %a modecheck"
-      "^700$"
-      "TTY canonical line ready: rm -f missing\\.txt"
-      "^0$"
-      "TTY canonical line ready: rm one\\.txt moved\\.txt"
-      "TTY canonical line ready: mkdir one\\.txt"
-      "^0$"
-      "TTY canonical line ready: rm -rf trash"
-      "TTY canonical line ready: mkdir trash"
-      "^0$"
-      "^name: cp$"
-      "^  /bin/cp$"
-      "^name: mv$"
-      "^  /bin/mv$"
-      "^name: mkdir$"
-      "^  /bin/mkdir$"
-      "^name: rm$"
-      "^  /bin/rm$"
-    )
-    ;;
-  mv)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/mvcheck"
-      "cd /tmp/mvcheck"
-      "echo alpha > one.txt"
-      "echo beta > two.txt"
-      "mkdir dest"
-      "mv one.txt two.txt dest"
-      "cat dest/one.txt"
-      "cat dest/two.txt"
-      "echo old > target.txt"
-      "echo new > replacement.txt"
-      "mv -f replacement.txt target.txt"
-      "cat target.txt"
-      "mkdir dirsrc"
-      "echo inside > dirsrc/file.txt"
-      "mv dirsrc dirdest"
-      "cat dirdest/file.txt"
-      "pkg info mv"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: mv one.txt two.txt dest"
-      "^alpha$"
-      "^beta$"
-      "TTY canonical line ready: mv -f replacement.txt target.txt"
-      "^new$"
-      "TTY canonical line ready: mv dirsrc dirdest"
-      "^inside$"
-      "^name: mv$"
-      "^  /bin/mv$"
-    )
-    ;;
-  ls)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/lscheck"
-      "cd /tmp/lscheck"
-      "echo alpha > b.txt"
-      "echo hidden > .hidden"
-      "mkdir dir"
-      "ls"
-      "ls -a"
-      "ls -l b.txt"
-      "ls -d dir"
-      "pkg info ls"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: ls"
-      "^b.txt$"
-      "^dir$"
-      "TTY canonical line ready: ls -a"
-      "^\\.hidden$"
-      "TTY canonical line ready: ls -l b.txt"
-      "^-rw-r--r--[ ][ ]*1 root root[ ][ ]*6 b.txt$"
-      "TTY canonical line ready: ls -d dir"
-      "^dir$"
-      "^name: ls$"
-      "^  /bin/ls$"
-    )
-    ;;
-  kill)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "kill -l"
-      "kill -0 1"
-      "echo $?"
-      "kill -s 0 1"
-      "echo $?"
-      "kill -TERM 99999"
-      "pkg info kill"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: kill -l"
-      "^HUP INT QUIT KILL USR1 TERM CHLD CONT TSTP$"
-      "TTY canonical line ready: kill -0 1"
-      "^0$"
-      "TTY canonical line ready: kill -s 0 1"
-      "^0$"
-      "TTY canonical line ready: kill -TERM 99999"
-      "^kill: failed: 99999$"
-      "^name: kill$"
-      "^  /bin/kill$"
-    )
-    ;;
-  pwd)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "pwd"
-      "mkdir /tmp/pwdcheck"
-      "cd /tmp/pwdcheck"
-      "pwd"
-      "pwd -P"
-      "pkg info pwd"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: pwd"
-      "^/root$"
-      "TTY canonical line ready: pwd"
-      "^/tmp/pwdcheck$"
-      "TTY canonical line ready: pwd -P"
-      "^/tmp/pwdcheck$"
-      "^name: pwd$"
-      "^  /bin/pwd$"
-    )
-    ;;
-  chmod)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/chmodcheck"
-      "cd /tmp/chmodcheck"
-      "echo mode > file.txt"
-      "chmod 600 file.txt"
-      "stat -c %a file.txt"
-      "chmod +x file.txt"
-      "stat -c %a file.txt"
-      "chmod go-rwx file.txt"
-      "stat -c %a file.txt"
-      "mkdir -p tree/sub"
-      "echo leaf > tree/sub/leaf.txt"
-      "chmod -R a+x tree"
-      "stat -c %a tree/sub/leaf.txt"
-      "pkg info chmod"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: chmod 600 file.txt"
-      "^600$"
-      "TTY canonical line ready: chmod [+]x file.txt"
-      "^711$"
-      "TTY canonical line ready: chmod go-rwx file.txt"
-      "^700$"
-      "TTY canonical line ready: chmod -R a[+]x tree"
-      "^755$"
-      "^name: chmod$"
-      "^  /bin/chmod$"
-    )
-    ;;
-  grep)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/grepcheck"
-      "cd /tmp/grepcheck"
-      "echo Alpha > one.txt"
-      "echo beta >> one.txt"
-      "cp one.txt two.txt"
-      "grep Alpha one.txt"
-      "grep -i alpha one.txt"
-      "grep -n beta one.txt"
-      "grep -v beta one.txt"
-      "grep Alpha one.txt two.txt"
-      "cat one.txt | grep beta"
-      "pkg info grep"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: grep Alpha one.txt"
-      "^Alpha$"
-      "^2:beta$"
-      "^one.txt:Alpha$"
-      "^two.txt:Alpha$"
-      "TTY canonical line ready: cat one.txt | grep beta"
-      "^beta$"
-      "^name: grep$"
-      "^  /bin/grep$"
-    )
-    ;;
-  script-prims)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/scriptprims"
-      "cd /tmp/scriptprims"
-      "printf value-%s alpha > out.txt"
-      "grep value-alpha out.txt"
-      "test -f out.txt"
-      "echo \$?"
-      "test -d /tmp"
-      "echo \$?"
-      "test 5 -gt 2"
-      "echo \$?"
-      "test -z nonempty"
-      "echo \$?"
-      "pkg info printf"
-      "pkg info test"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: printf value-%s alpha > out.txt"
-      "^value-alpha$"
-      "TTY canonical line ready: test -f out.txt"
-      "^0$"
-      "TTY canonical line ready: test -z nonempty"
-      "^1$"
-      "^name: printf$"
-      "^  /bin/printf$"
-      "^name: test$"
-      "^  /bin/test$"
-      "^  /bin/\\[$"
-    )
-    ;;
-  shell-script)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/shscript"
-      "cd /tmp/shscript"
-      "echo 'echo script-start' > run.sh"
-      "echo 'mkdir out' >> run.sh"
-      "echo 'echo alpha > out/a.txt' >> run.sh"
-      "echo 'cp out/a.txt out/b.txt' >> run.sh"
-      "echo 'grep alpha out/b.txt' >> run.sh"
-      "echo 'cat out/b.txt | wc -l' >> run.sh"
-      "echo 'cmp out/a.txt out/b.txt' >> run.sh"
-      "echo 'echo script-done' >> run.sh"
-      "sh run.sh"
-      "echo '#!/bin/sh' > exec.sh"
-      "echo 'echo shebang-\$1-\$2' >> exec.sh"
-      "echo 'echo shell-\$0' >> exec.sh"
-      "chmod +x exec.sh"
-      "./exec.sh alpha beta"
-      "echo '#!/usr/bin/env sh' > envexec.sh"
-      "echo 'echo envshebang-\$1' >> envexec.sh"
-      "chmod +x envexec.sh"
-      "./envexec.sh ok"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: sh run.sh"
-      "^script-start$"
-      "^alpha$"
-      "^1$"
-      "^script-done$"
-      "TTY canonical line ready: ./exec\\.sh alpha beta"
-      "^shebang-alpha-beta$"
-      "^shell-\\./exec\\.sh$"
-      "TTY canonical line ready: ./envexec\\.sh ok"
-      "^envshebang-ok$"
-    )
-    ;;
-  shell-list)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/shlist"
-      "cd /tmp/shlist"
-      "echo 'echo list-start > out.txt' > run.sh"
-      "echo 'false && echo bad-and >> out.txt' >> run.sh"
-      "echo 'true || echo bad-or >> out.txt' >> run.sh"
-      "echo 'false || echo or-ran >> out.txt' >> run.sh"
-      "echo 'true && echo and-ran >> out.txt' >> run.sh"
-      "echo 'false; echo status-\$? >> out.txt' >> run.sh"
-      "echo 'grep bad out.txt' >> run.sh"
-      "echo 'echo bad-status-\$?' >> run.sh"
-      "sh run.sh"
-      "cat out.txt"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: sh run.sh"
-      "^bad-status-1$"
-      "TTY canonical line ready: cat out.txt"
-      "^list-start$"
-      "^or-ran$"
-      "^and-ran$"
-      "^status-1$"
-    )
-    ;;
-  shell-c)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "sh -c 'echo c-start; false || echo c-or; true && echo c-and; false; echo c-status-\$?'"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: sh -c"
-      "^c-start$"
-      "^c-or$"
-      "^c-and$"
-      "^c-status-1$"
-    )
-    ;;
-  shell-args)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/shargs"
-      "cd /tmp/shargs"
-      "echo 'echo script-\$0-\$1-\$2-\$#' > args.sh"
-      "sh args.sh one two"
-      "sh -c 'echo cargs-\$0-\$1-\$#' runner alpha"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: sh args.sh one two"
-      "^script-args.sh-one-two-2$"
-      "TTY canonical line ready: sh -c"
-      "^cargs-runner-alpha-1$"
-    )
-    ;;
-  shell-if)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/shif"
-      "cd /tmp/shif"
-      "echo 'if test \$1 = one' > flow.sh"
-      "echo 'then' >> flow.sh"
-      "echo 'echo then-\$1' >> flow.sh"
-      "echo 'else' >> flow.sh"
-      "echo 'echo else-\$1' >> flow.sh"
-      "echo 'fi' >> flow.sh"
-      "echo 'if false; then' >> flow.sh"
-      "echo 'echo bad-if' >> flow.sh"
-      "echo 'else' >> flow.sh"
-      "echo 'echo else-ran' >> flow.sh"
-      "echo 'fi' >> flow.sh"
-      "echo 'if true' >> flow.sh"
-      "echo 'then' >> flow.sh"
-      "echo 'if false' >> flow.sh"
-      "echo 'then' >> flow.sh"
-      "echo 'echo nested-bad' >> flow.sh"
-      "echo 'else' >> flow.sh"
-      "echo 'echo nested-ok' >> flow.sh"
-      "echo 'fi' >> flow.sh"
-      "echo 'fi' >> flow.sh"
-      "sh flow.sh one"
-      "sh flow.sh two"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: sh flow.sh one"
-      "^then-one$"
-      "^else-ran$"
-      "^nested-ok$"
-      "TTY canonical line ready: sh flow.sh two"
-      "^else-two$"
-    )
-    ;;
-  shell-for)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/shfor"
-      "cd /tmp/shfor"
-      "echo alpha > a.txt"
-      "echo beta > b.txt"
-      "echo 'for item in one two; do' > loop.sh"
-      "echo 'echo loop-\$item' >> loop.sh"
-      "echo 'done' >> loop.sh"
-      "echo 'for file in *.txt' >> loop.sh"
-      "echo 'do' >> loop.sh"
-      "echo 'cat \$file' >> loop.sh"
-      "echo 'done' >> loop.sh"
-      "sh loop.sh"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: sh loop.sh"
-      "^loop-one$"
-      "^loop-two$"
-      "^alpha$"
-      "^beta$"
-    )
-    ;;
-  shell-while)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/shwhile"
-      "cd /tmp/shwhile"
-      "echo 'state=go' > while.sh"
-      "echo 'while test \$state = go; do' >> while.sh"
-      "echo 'echo while-\$state' >> while.sh"
-      "echo 'state=stop' >> while.sh"
-      "echo 'done' >> while.sh"
-      "echo 'while false' >> while.sh"
-      "echo 'do' >> while.sh"
-      "echo 'echo bad-while' >> while.sh"
-      "echo 'done' >> while.sh"
-      "echo 'echo after-while' >> while.sh"
-      "sh while.sh"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: sh while.sh"
-      "^while-go$"
-      "^after-while$"
-    )
-    ;;
-  shell-case)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/shcase"
-      "cd /tmp/shcase"
-      "echo 'mode=reload' > case.sh"
-      "echo 'case \$mode in' >> case.sh"
-      "echo 'start)' >> case.sh"
-      "echo 'echo bad-start' >> case.sh"
-      "echo ';;' >> case.sh"
-      "echo 'stop|reload)' >> case.sh"
-      "echo 'echo matched-\$mode' >> case.sh"
-      "echo ';;' >> case.sh"
-      "echo '*)' >> case.sh"
-      "echo 'echo default-mode' >> case.sh"
-      "echo ';;' >> case.sh"
-      "echo 'esac' >> case.sh"
-      "echo 'case missing in' >> case.sh"
-      "echo '(known)' >> case.sh"
-      "echo 'echo bad-known' >> case.sh"
-      "echo ';;' >> case.sh"
-      "echo '*)' >> case.sh"
-      "echo 'echo fallback-case' >> case.sh"
-      "echo ';;' >> case.sh"
-      "echo 'esac' >> case.sh"
-      "sh case.sh"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: sh case.sh"
-      "^matched-reload$"
-      "^fallback-case$"
-    )
-    ;;
-  shell-loop-control)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/shloopctl"
-      "cd /tmp/shloopctl"
-      "echo 'for item in one skip stop after; do' > loopctl.sh"
-      "echo 'case \$item in' >> loopctl.sh"
-      "echo 'skip)' >> loopctl.sh"
-      "echo 'continue' >> loopctl.sh"
-      "echo ';;' >> loopctl.sh"
-      "echo 'stop)' >> loopctl.sh"
-      "echo 'break' >> loopctl.sh"
-      "echo ';;' >> loopctl.sh"
-      "echo '*)' >> loopctl.sh"
-      "echo 'echo keep-\$item' >> loopctl.sh"
-      "echo ';;' >> loopctl.sh"
-      "echo 'esac' >> loopctl.sh"
-      "echo 'echo after-case-\$item' >> loopctl.sh"
-      "echo 'done' >> loopctl.sh"
-      "echo 'while true; do' >> loopctl.sh"
-      "echo 'echo while-once' >> loopctl.sh"
-      "echo 'break' >> loopctl.sh"
-      "echo 'done' >> loopctl.sh"
-      "echo 'echo done-loop' >> loopctl.sh"
-      "sh loopctl.sh"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: sh loopctl.sh"
-      "^keep-one$"
-      "^after-case-one$"
-      "^while-once$"
-      "^done-loop$"
-    )
-    ;;
-  shell-source)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/shsource"
-      "cd /tmp/shsource"
-      "mkdir dir"
-      "echo 'VAR=sourced' > env.sh"
-      "echo 'cd /tmp/shsource/dir' >> env.sh"
-      "echo 'echo inside-\$VAR' >> env.sh"
-      ". /tmp/shsource/env.sh"
-      "echo after-dot > after.txt"
-      "cat /tmp/shsource/dir/after.txt"
-      "echo outer-\$VAR"
-      "cd /tmp/shsource"
-      "source /tmp/shsource/env.sh"
-      "echo after-source > sourced-again.txt"
-      "cat /tmp/shsource/dir/sourced-again.txt"
-      "echo again-\$VAR"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: . /tmp/shsource/env.sh"
-      "^inside-sourced$"
-      "^after-dot$"
-      "^outer-sourced$"
-      "TTY canonical line ready: source /tmp/shsource/env.sh"
-      "^after-source$"
-      "^again-sourced$"
-    )
-    ;;
-  shell-functions)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/shfunc"
-      "cd /tmp/shfunc"
-      "mkdir sub"
-      "echo 'greet()' > funcs.sh"
-      "echo L | tr L '\\173' >> funcs.sh"
-      "echo 'echo fn-\$0-\$1-\$#-\$VAR' >> funcs.sh"
-      "echo 'VAR=changed' >> funcs.sh"
-      "echo R | tr R '\\175' >> funcs.sh"
-      "echo 'twoline()' >> funcs.sh"
-      "echo L | tr L '\\173' >> funcs.sh"
-      "echo 'cd /tmp/shfunc/sub' >> funcs.sh"
-      "echo 'echo here-\$1 > made.txt' >> funcs.sh"
-      "echo R | tr R '\\175' >> funcs.sh"
-      "echo 'returner()' >> funcs.sh"
-      "echo L | tr L '\\173' >> funcs.sh"
-      "echo 'echo before-return' >> funcs.sh"
-      "echo 'VAR=return-kept' >> funcs.sh"
-      "echo 'return 7' >> funcs.sh"
-      "echo 'VAR=bad' >> funcs.sh"
-      "echo 'echo after-return' >> funcs.sh"
-      "echo R | tr R '\\175' >> funcs.sh"
-      "VAR=start"
-      ". /tmp/shfunc/funcs.sh"
-      "greet alpha beta"
-      "echo after-\$VAR"
-      "twoline ok"
-      "cat /tmp/shfunc/sub/made.txt"
-      "returner"
-      "echo rc-\$?-var-\$VAR"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: greet alpha beta"
-      "^fn-greet-alpha-2-start$"
-      "^after-changed$"
-      "TTY canonical line ready: twoline ok"
-      "^here-ok$"
-      "TTY canonical line ready: returner"
-      "^before-return$"
-      "^rc-7-var-return-kept$"
-    )
-    ;;
-  shell-unset)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/shunset"
-      "cd /tmp/shunset"
-      "echo 'gone()' > funcs.sh"
-      "echo L | tr L '\\173' >> funcs.sh"
-      "echo 'echo still-here' >> funcs.sh"
-      "echo R | tr R '\\175' >> funcs.sh"
-      ". /tmp/shunset/funcs.sh"
-      "VAR=present"
-      "echo before-\$VAR"
-      "unset VAR"
-      "echo after-\$VAR-x"
-      "type gone"
-      "unset -f gone"
-      "type gone || echo function-gone"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: echo before-\$VAR"
-      "^before-present$"
-      "TTY canonical line ready: echo after-\$VAR-x"
-      "^after--x$"
-      "TTY canonical line ready: type gone"
-      "^gone is a function$"
-      "TTY canonical line ready: type gone"
-      "^function-gone$"
-    )
-    ;;
-  shell-subst)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/shsubst"
-      "cd /tmp/shsubst"
-      "echo 'VAR=outer' > subst.sh"
-      "echo 'echo sub-\$(echo alpha)' >> subst.sh"
-      "echo 'name=\$(echo beta)' >> subst.sh"
-      "echo 'echo name-\$name' >> subst.sh"
-      "echo 'echo quoted-\"\$(echo gamma)\"' >> subst.sh"
-      "echo 'echo trim-\$(echo z)-end' >> subst.sh"
-      "echo 'echo env-\$(echo \$VAR)' >> subst.sh"
-      "sh subst.sh"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: sh subst.sh"
-      "^sub-alpha$"
-      "^name-beta$"
-      "^quoted-gamma$"
-      "^trim-z-end$"
-      "^env-outer$"
-    )
-    ;;
-  shell-backtick)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/shbacktick"
-      "cd /tmp/shbacktick"
-      "echo 'VAR=outer' > backtick.sh"
-      "echo 'echo bt-\`echo alpha\`' >> backtick.sh"
-      "echo 'name=\`echo beta\`' >> backtick.sh"
-      "echo 'echo name-\$name' >> backtick.sh"
-      "echo 'echo quoted-\"\`echo gamma\`\"' >> backtick.sh"
-      "echo 'echo env-\`echo \$VAR\`' >> backtick.sh"
-      "sh backtick.sh"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: sh backtick.sh"
-      "^bt-alpha$"
-      "^name-beta$"
-      "^quoted-gamma$"
-      "^env-outer$"
-    )
-    ;;
-  shell-arith)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/sharith"
-      "cd /tmp/sharith"
-      "echo 'i=2' > arith.sh"
-      "echo 'echo sum-\$((i + 3))' >> arith.sh"
-      "echo 'echo prod-\$(((i + 4) * 2))' >> arith.sh"
-      "echo 'echo div-\$((9 / 2))-rem-\$((9 % 2))' >> arith.sh"
-      "echo 'i=\$((i + 1))' >> arith.sh"
-      "echo 'echo inc-\$i' >> arith.sh"
-      "echo 'echo missing-\$((missing + 7))' >> arith.sh"
-      "echo 'echo quoted-\"\$((i * 5))\"' >> arith.sh"
-      "sh arith.sh"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: sh arith.sh"
-      "^sum-5$"
-      "^prod-12$"
-      "^div-4-rem-1$"
-      "^inc-3$"
-      "^missing-7$"
-      "^quoted-15$"
-    )
-    ;;
-  shell-param)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/shparam"
-      "cd /tmp/shparam"
-      "echo 'USERVAL=ristux' > param.sh"
-      "echo 'EMPTY=' >> param.sh"
-      "echo 'echo brace-\$QUSERVALZ' | tr QZ '\\173\\175' >> param.sh"
-      "echo 'echo positional-\$Q0Z-\$Q1Z-\$Q2Z-\$Q#Z' | tr QZ '\\173\\175' >> param.sh"
-      "echo 'echo all-\$Q@Z' | tr QZ '\\173\\175' >> param.sh"
-      "echo 'echo star-\$Q*Z' | tr QZ '\\173\\175' >> param.sh"
-      "echo 'echo defaults-\$QMISSING:-fallbackZ-\$QEMPTY:-emptyZ-\$QEMPTY-keepZ' | tr QZ '\\173\\175' >> param.sh"
-      "echo 'echo alt-\$QUSERVAL:+yesZ-\$QMISSING:+noZ-\$QEMPTY+setZ-\$QEMPTY:+badZ' | tr QZ '\\173\\175' >> param.sh"
-      "echo 'false' >> param.sh"
-      "echo 'echo rc-\$Q?Z' | tr QZ '\\173\\175' >> param.sh"
-      "sh param.sh alpha beta"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: sh param.sh alpha beta"
-      "^brace-ristux$"
-      "^positional-param.sh-alpha-beta-2$"
-      "^all-alpha beta$"
-      "^star-alpha beta$"
-      "^defaults-fallback-empty-$"
-      "^alt-yes--set-$"
-      "^rc-1$"
-    )
-    ;;
-  shell-command)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/shcommand"
-      "cd /tmp/shcommand"
-      "echo 'helper()' > command.sh"
-      "echo L | tr L '\\173' >> command.sh"
-      "echo ':' >> command.sh"
-      "echo R | tr R '\\175' >> command.sh"
-      "echo 'command -v helper' >> command.sh"
-      "echo 'command -v cd' >> command.sh"
-      "echo 'command -v sh' >> command.sh"
-      "echo 'command -v missing-tool || echo missing-ok' >> command.sh"
-      "sh command.sh"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: sh command.sh"
-      "^helper$"
-      "^cd$"
-      "^/bin/sh$"
-      "^missing-ok$"
-    )
-    ;;
-  shell-path)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/shpath"
-      "cd /tmp/shpath"
-      "PATH=/tmp/shpath command -v sh || /bin/echo no-sh"
-      "command -v sh"
-      "PATH=/bin command -v sh"
-      "PATH=/tmp/shpath:/bin type sh"
-      "cp /bin/echo /tmp/shpath/myecho"
-      "PATH=/tmp/shpath myecho exec-path-ok"
-      "PATH=/bin sh -c 'echo exec-ok'"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: PATH=/tmp/shpath command -v sh"
-      "^no-sh$"
-      "TTY canonical line ready: command -v sh"
-      "^/bin/sh$"
-      "TTY canonical line ready: PATH=/bin command -v sh"
-      "^/bin/sh$"
-      "TTY canonical line ready: PATH=/tmp/shpath:/bin type sh"
-      "^sh is /bin/sh$"
-      "TTY canonical line ready: PATH=/tmp/shpath myecho exec-path-ok"
-      "^exec-path-ok$"
-      "TTY canonical line ready: PATH=/bin sh -c"
-      "^exec-ok$"
-    )
-    ;;
-  shell-assign)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/shassign"
-      "cd /tmp/shassign"
-      "VAR=parent"
-      "VAR=child sh -c 'echo tmp-\$VAR'"
-      "echo after-\$VAR"
-      "ONLY=thing"
-      "echo persist-\$ONLY"
-      "echo 'helper()' > assign.sh"
-      "echo L | tr L '\\173' >> assign.sh"
-      "echo 'echo func-\$VAR' >> assign.sh"
-      "echo R | tr R '\\175' >> assign.sh"
-      ". /tmp/shassign/assign.sh"
-      "VAR=function-temp helper"
-      "echo func-after-\$VAR"
-      "PATH=/tmp/shassign command -v sh || /bin/echo builtin-temp-ok"
-      "command -v sh"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: VAR=child sh -c"
-      "^tmp-child$"
-      "^after-parent$"
-      "TTY canonical line ready: echo persist-\$ONLY"
-      "^persist-thing$"
-      "TTY canonical line ready: VAR=function-temp helper"
-      "^func-function-temp$"
-      "^func-after-parent$"
-      "TTY canonical line ready: PATH=/tmp/shassign command -v sh"
-      "^builtin-temp-ok$"
-      "TTY canonical line ready: command -v sh"
-      "^/bin/sh$"
-    )
-    ;;
-  shell-redir)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/shredir"
-      "cd /tmp/shredir"
-      "cat missing.txt 2> err.txt || echo err-status-\$?"
-      "grep 'cat: cannot open missing.txt' err.txt"
-      "cat missing.txt > both.txt 2>&1 || echo both-status-\$?"
-      "grep missing.txt both.txt"
-      "echo ordered 2> ordered.txt 1>&2"
-      "cat ordered.txt"
-      "cat missing.txt 2>/dev/null || echo hidden-ok"
-      "cat missing.txt 2>> append.txt || :"
-      "cat absent.txt 2>> append.txt || :"
-      "grep absent.txt append.txt"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: cat missing.txt 2> err.txt"
-      "^err-status-1$"
-      "^cat: cannot open missing.txt$"
-      "TTY canonical line ready: cat missing.txt > both.txt 2>&1"
-      "^both-status-1$"
-      "^cat: cannot open missing.txt$"
-      "TTY canonical line ready: echo ordered 2> ordered.txt 1>&2"
-      "^ordered$"
-      "TTY canonical line ready: cat missing.txt 2>/dev/null"
-      "^hidden-ok$"
-      "^cat: cannot open absent.txt$"
-    )
-    ;;
-  shell-envp)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/shenvp"
-      "cd /tmp/shenvp"
-      "VAR=parent"
-      "sh -c 'echo child-\$VAR'"
-      "env VAR=viaenv sh -c 'echo envcmd-\$VAR'"
-      "PATH=/bin sh -c 'which sh'"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: sh -c"
-      "^child-parent$"
-      "TTY canonical line ready: env VAR=viaenv sh -c"
-      "^envcmd-viaenv$"
-      "TTY canonical line ready: PATH=/bin sh -c"
-      "^/bin/sh$"
-    )
-    ;;
-  shell-read-shift)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/shread"
-      "cd /tmp/shread"
-      "echo 'alpha beta gamma' > input.txt"
-      "echo 'read first rest < input.txt' > read.sh"
-      "echo 'echo read-\$first-\$rest' >> read.sh"
-      "echo 'set -- one two three' >> read.sh"
-      "echo 'echo before-\$#-\$1-\$2-\$3' >> read.sh"
-      "echo 'shift 2' >> read.sh"
-      "echo 'echo after-\$#-\$1' >> read.sh"
-      "echo 'read -r only < input.txt' >> read.sh"
-      "echo 'echo only-\$only' >> read.sh"
-      "echo 'line one' > lines.txt"
-      "echo 'line two' >> lines.txt"
-      "echo 'read line1' > stdin.sh"
-      "echo 'read line2' >> stdin.sh"
-      "echo 'echo stdin-\$line1-\$line2' >> stdin.sh"
-      "sh read.sh"
-      "sh stdin.sh < lines.txt"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: sh read.sh"
-      "^read-alpha-beta gamma$"
-      "^before-3-one-two-three$"
-      "^after-1-three$"
-      "^only-alpha beta gamma$"
-      "TTY canonical line ready: sh stdin.sh < lines.txt"
-      "^stdin-line one-line two$"
-    )
-    ;;
-  links)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/linkcheck"
-      "cd /tmp/linkcheck"
-      "echo target > base.txt"
-      "ln base.txt hard.txt"
-      "cat hard.txt"
-      "ln -s base.txt sym.txt"
-      "readlink sym.txt"
-      "cat sym.txt"
-      "pkg info ln"
-      "pkg info readlink"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: ln base.txt hard.txt"
-      "^target$"
-      "TTY canonical line ready: ln -s base.txt sym.txt"
-      "^base.txt$"
-      "^name: ln$"
-      "^  /bin/ln$"
-      "^name: readlink$"
-      "^  /bin/readlink$"
-    )
-    ;;
-  wc)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/wccheck"
-      "cd /tmp/wccheck"
-      "echo one two > words.txt"
-      "echo three >> words.txt"
-      "wc words.txt"
-      "wc -l words.txt"
-      "cat words.txt | wc -w"
-      "pkg info wc"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: wc words.txt"
-      "^2 3 14 words.txt$"
-      "^2 words.txt$"
-      "TTY canonical line ready: cat words.txt | wc -w"
-      "^3$"
-      "^name: wc$"
-      "^  /bin/wc$"
-    )
-    ;;
-  head)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/headcheck"
-      "cd /tmp/headcheck"
-      "echo one > lines.txt"
-      "echo two >> lines.txt"
-      "echo three >> lines.txt"
-      "head -n 2 lines.txt"
-      "cat lines.txt | head -1"
-      "pkg info head"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: head -n 2 lines.txt"
-      "^one$"
-      "^two$"
-      "TTY canonical line ready: cat lines.txt | head -1"
-      "^name: head$"
-      "^  /bin/head$"
-    )
-    ;;
-  tail)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/tailcheck"
-      "cd /tmp/tailcheck"
-      "echo one > lines.txt"
-      "echo two >> lines.txt"
-      "echo three >> lines.txt"
-      "tail -n 2 lines.txt"
-      "cat lines.txt | tail -1"
-      "pkg info tail"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: tail -n 2 lines.txt"
-      "^two$"
-      "^three$"
-      "TTY canonical line ready: cat lines.txt | tail -1"
-      "^three$"
-      "^name: tail$"
-      "^  /bin/tail$"
-    )
-    ;;
-  tee)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/teecheck"
-      "cd /tmp/teecheck"
-      "echo alpha | tee out.txt"
-      "cat out.txt"
-      "echo beta | tee -a out.txt"
-      "cat out.txt"
-      "pkg info tee"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: echo alpha | tee out.txt"
-      "^alpha$"
-      "TTY canonical line ready: echo beta | tee -a out.txt"
-      "^beta$"
-      "^name: tee$"
-      "^  /bin/tee$"
-    )
-    ;;
-  sort)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/sortcheck"
-      "cd /tmp/sortcheck"
-      "echo orange > words.txt"
-      "echo apple >> words.txt"
-      "echo apple >> words.txt"
-      "echo banana >> words.txt"
-      "sort words.txt | head -1"
-      "sort -u words.txt | wc -l"
-      "cat words.txt | sort -r"
-      "pkg info sort"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: sort words.txt | head -1"
-      "^apple$"
-      "TTY canonical line ready: sort -u words.txt | wc -l"
-      "^3$"
-      "TTY canonical line ready: cat words.txt | sort -r"
-      "^orange$"
-      "^name: sort$"
-      "^  /bin/sort$"
-    )
-    ;;
-  stat)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/statcheck"
-      "cd /tmp/statcheck"
-      "echo alpha > one.txt"
-      "mkdir dir"
-      "stat -c %s one.txt"
-      "stat -c %a one.txt"
-      "stat -c %F one.txt"
-      "stat -c %F dir"
-      "stat -c %n:%s:%a one.txt"
-      "stat one.txt"
-      "pkg info stat"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: stat -c %s one\\.txt"
-      "^6$"
-      "^644$"
-      "^regular file$"
-      "^directory$"
-      "^one\\.txt:6:644$"
-      "^  File: one\\.txt$"
-      "^  Size: 6$"
-      "^name: stat$"
-      "^  /bin/stat$"
-    )
-    ;;
-  chown)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/chowncheck"
-      "cd /tmp/chowncheck"
-      "echo alpha > one.txt"
-      "chown 1000:100 one.txt"
-      "stat -c %u:%g one.txt"
-      "chown :200 one.txt"
-      "stat -c %u:%g one.txt"
-      "mkdir tree"
-      "echo beta > tree/two.txt"
-      "chown -R 7:8 tree"
-      "stat -c %u:%g tree"
-      "stat -c %u:%g tree/two.txt"
-      "pkg info chown"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: chown 1000:100 one\\.txt"
-      "^1000:100$"
-      "TTY canonical line ready: chown :200 one\\.txt"
-      "^1000:200$"
-      "TTY canonical line ready: chown -R 7:8 tree"
-      "^7:8$"
-      "^name: chown$"
-      "^  /bin/chown$"
-    )
-    ;;
-  uniq)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/uniqcheck"
-      "cd /tmp/uniqcheck"
-      "echo apple > words.txt"
-      "echo apple >> words.txt"
-      "echo banana >> words.txt"
-      "echo apple >> words.txt"
-      "uniq words.txt | wc -l"
-      "sort words.txt | uniq"
-      "uniq -c words.txt"
-      "pkg info uniq"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: uniq words.txt | wc -l"
-      "^3$"
-      "TTY canonical line ready: sort words.txt | uniq"
-      "^banana$"
-      "TTY canonical line ready: uniq -c words.txt"
-      "^2 apple$"
-      "^name: uniq$"
-      "^  /bin/uniq$"
-    )
-    ;;
-  pathutils)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "basename /usr/lib/rustlib/libcore.rlib .rlib"
-      "dirname /usr/lib/rustlib/libcore.rlib"
-      "basename foo/bar/"
-      "dirname foo"
-      "pkg info basename"
-      "pkg info dirname"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: basename /usr/lib/rustlib/libcore.rlib .rlib"
-      "^libcore$"
-      "TTY canonical line ready: dirname /usr/lib/rustlib/libcore.rlib"
-      "^/usr/lib/rustlib$"
-      "TTY canonical line ready: basename foo/bar/"
-      "^bar$"
-      "TTY canonical line ready: dirname foo"
-      "^\\.$"
-      "^name: basename$"
-      "^  /bin/basename$"
-      "^name: dirname$"
-      "^  /bin/dirname$"
-    )
-    ;;
-  install)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/installcheck"
-      "cd /tmp/installcheck"
-      "echo payload > src.txt"
-      "install -m 600 src.txt dst.txt"
-      "cat dst.txt"
-      "install -d -m 755 made/deep"
-      "install src.txt made/deep/copied.txt"
-      "cat made/deep/copied.txt"
-      "install -D -m 644 src.txt nested/bin/copied.txt"
-      "cat nested/bin/copied.txt"
-      "pkg info install"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: install -m 600 src.txt dst.txt"
-      "TTY canonical line ready: cat dst.txt"
-      "^payload$"
-      "TTY canonical line ready: install src.txt made/deep/copied.txt"
-      "TTY canonical line ready: cat made/deep/copied.txt"
-      "TTY canonical line ready: install -D -m 644 src.txt nested/bin/copied.txt"
-      "TTY canonical line ready: cat nested/bin/copied.txt"
-      "^name: install$"
-      "^  /bin/install$"
-    )
-    ;;
-  env)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "export ROAD=ristux"
-      "env | grep ROAD"
-      "env FOO=bar env | grep FOO"
-      "env -i USER=clean env | grep USER"
-      "env PATH=/usr/bin:/bin env | grep USER"
-      "test -f /usr/bin/env"
-      "echo $?"
-      "pkg info env"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: env | grep ROAD"
-      "^ROAD=ristux$"
-      "TTY canonical line ready: env FOO=bar env | grep FOO"
-      "^FOO=bar$"
-      "TTY canonical line ready: env -i USER=clean env | grep USER"
-      "^USER=clean$"
-      "TTY canonical line ready: env PATH=/usr/bin:/bin env"
-      "TTY canonical line ready: test -f /usr/bin/env"
-      "^0$"
-      "^name: env$"
-      "^  /bin/env$"
-      "^  /usr/bin/env$"
-    )
-    ;;
-  cut)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/cutcheck"
-      "cd /tmp/cutcheck"
-      "echo root:x:0:0 > users.txt"
-      "echo alice:x:1000:1000 >> users.txt"
-      "cut -d : -f 1 users.txt"
-      "cut -d : -f 3-4 users.txt | tail -1"
-      "cut -c 1-5 users.txt | head -1"
-      "pkg info cut"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: cut -d : -f 1 users.txt"
-      "^root$"
-      "^alice$"
-      "TTY canonical line ready: cut -d : -f 3-4 users.txt | tail -1"
-      "^1000:1000$"
-      "TTY canonical line ready: cut -c 1-5 users.txt | head -1"
-      "^root:$"
-      "^name: cut$"
-      "^  /bin/cut$"
-    )
-    ;;
-  find)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/findcheck"
-      "cd /tmp/findcheck"
-      "mkdir src"
-      "mkdir src/lib"
-      "echo alpha > src/main.rs"
-      "echo beta > src/lib/util.rs"
-      "echo doc > README.md"
-      "find . -name *.rs -type f | sort"
-      "find . -maxdepth 1 -type d | sort"
-      "find src -type f -name util.rs"
-      "pkg info find"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: find \\. -name \\*\\.rs -type f | sort"
-      "^./src/lib/util\\.rs$"
-      "^./src/main\\.rs$"
-      "TTY canonical line ready: find \\. -maxdepth 1 -type d | sort"
-      "^\\.$"
-      "^./src$"
-      "TTY canonical line ready: find src -type f -name util.rs"
-      "^src/lib/util\\.rs$"
-      "^name: find$"
-      "^  /bin/find$"
-    )
-    ;;
-  xargs)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/xargscheck"
-      "cd /tmp/xargscheck"
-      "mkdir src"
-      "mkdir src/lib"
-      "echo alpha > src/main.rs"
-      "echo beta > src/lib/util.rs"
-      "echo alpha beta | xargs echo prefix"
-      "find . -name *.rs | sort | xargs -n 1 basename"
-      "pkg info xargs"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: echo alpha beta | xargs echo prefix"
-      "^prefix alpha beta$"
-      "TTY canonical line ready: find \\. -name \\*\\.rs | sort | xargs -n 1 basename"
-      "^util\\.rs$"
-      "^main\\.rs$"
-      "^name: xargs$"
-      "^  /bin/xargs$"
-    )
-    ;;
-  sed)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/sedcheck"
-      "cd /tmp/sedcheck"
-      "echo ristux alpha > lines.txt"
-      "echo beta ristux >> lines.txt"
-      "sed s/ristux/unix/ lines.txt"
-      "sed -n /beta/p lines.txt"
-      "sed /beta/d lines.txt"
-      "echo ristux ristux | sed s/ristux/unix/g"
-      "pkg info sed"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: sed s/ristux/unix/ lines.txt"
-      "^unix alpha$"
-      "^beta unix$"
-      "TTY canonical line ready: sed -n /beta/p lines.txt"
-      "^beta ristux$"
-      "TTY canonical line ready: sed /beta/d lines.txt"
-      "^ristux alpha$"
-      "TTY canonical line ready: echo ristux ristux | sed s/ristux/unix/g"
-      "^unix unix$"
-      "^name: sed$"
-      "^  /bin/sed$"
-    )
-    ;;
-  uname)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "uname"
-      "uname -smr"
-      "uname --operating-system"
-      "uname -a"
-      "pkg info uname"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: uname"
-      "^Ristux$"
-      "TTY canonical line ready: uname -smr"
-      "^Ristux 0\\.1\\.0 x86_64$"
-      "TTY canonical line ready: uname --operating-system"
-      "^Ristux$"
-      "TTY canonical line ready: uname -a"
-      "^Ristux ristux 0\\.1\\.0 #1 x86_64 x86_64 x86_64 Ristux$"
-      "^name: uname$"
-      "^  /bin/uname$"
-    )
-    ;;
-  tr)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "echo RISTUX | tr A-Z a-z"
-      "echo aaabbbccc | tr -s abc"
-      "echo a1b2c3 | tr -d 0-9"
-      "echo xyz | tr xyz 123"
-      "pkg info tr"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: echo RISTUX | tr A-Z a-z"
-      "^ristux$"
-      "TTY canonical line ready: echo aaabbbccc | tr -s abc"
-      "^abc$"
-      "TTY canonical line ready: echo a1b2c3 | tr -d 0-9"
-      "^abc$"
-      "TTY canonical line ready: echo xyz | tr xyz 123"
-      "^123$"
-      "^name: tr$"
-      "^  /bin/tr$"
-    )
-    ;;
-  date)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "date +%Y"
-      "date +%F"
-      "date -u +%T"
-      "date +%s"
-      "pkg info date"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: date +%Y"
-      "^20[0-9][0-9]$"
-      "TTY canonical line ready: date +%F"
-      "^20[0-9][0-9]-[0-1][0-9]-[0-3][0-9]$"
-      "TTY canonical line ready: date -u +%T"
-      "^[0-2][0-9]:[0-5][0-9]:[0-5][0-9]$"
-      "TTY canonical line ready: date +%s"
-      "^[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]$"
-      "^name: date$"
-      "^  /bin/date$"
     )
     ;;
   sysinfo)
@@ -2135,7 +752,6 @@ case "$SCENARIO" in
       "pkg info free"
     )
     EXPECTS=(
-      "TTY canonical line ready: uptime"
       "^up [0-9][0-9]* min, load average: [0-9]*\\.[0-9][0-9], [0-9]*\\.[0-9][0-9], [0-9]*\\.[0-9][0-9]$"
       "^[0-9]*\\.[0-9][0-9] [0-9]*\\.[0-9][0-9] [0-9]*\\.[0-9][0-9] [0-9]*/[0-9]* [0-9]*$"
       "^1024$"
@@ -2143,13 +759,10 @@ case "$SCENARIO" in
       "^status 153$"
       "^status 152$"
       "^50$"
-      "TTY canonical line ready: free"
       "^              total        used        free       cache   available$"
       "^Mem:   "
       "^Heap:  "
-      "TTY canonical line ready: cat /proc/uptime"
       "^[0-9][0-9]*\\.[0-9][0-9] 0\\.00$"
-      "TTY canonical line ready: cat /proc/meminfo"
       "^MemTotal:"
       "^MemFree:"
       "^MemAvailable:"
@@ -2165,17 +778,14 @@ case "$SCENARIO" in
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
     COMMANDS=(
       "ps"
-      "ls /proc"
+      "ls /proc | cat"
       "cat /proc/self/status"
       "pkg info ps"
     )
     EXPECTS=(
-      "TTY canonical line ready: ps"
       "^  PID  PPID STATE    COMMAND$"
       "running  /bin/ps"
-      "TTY canonical line ready: ls /proc"
       "^self$"
-      "TTY canonical line ready: cat /proc/self/status"
       "^pid: [0-9][0-9]*$"
       "^name: "
       "^state: "
@@ -2189,334 +799,11 @@ case "$SCENARIO" in
     COMMANDS=(
       "df"
       "df /"
-      "pkg info df"
     )
     EXPECTS=(
-      "TTY canonical line ready: df"
-      "^Filesystem    1K-blocks       Used   Available Use% Mounted on$"
+      "^Filesystem  *1K-blocks  *Used  *Available Use% Mounted on$"
       "^/dev/vda[ ][ ]*[0-9][0-9]*[ ][ ]*[0-9][0-9]*[ ][ ]*[0-9][0-9]*[ ][ ]*[0-9][0-9]*% /$"
-      "TTY canonical line ready: df /"
-      "^/[ ][ ]*[0-9][0-9]*[ ][ ]*[0-9][0-9]*[ ][ ]*[0-9][0-9]*[ ][ ]*[0-9][0-9]*% /$"
-      "^name: df$"
-      "^  /bin/df$"
-    )
-    ;;
-  which)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "which sh"
-      "which -a sh"
-      "which /bin/sh"
-      "which definitely_missing"
-      "pkg info which"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: which sh"
-      "^/bin/sh$"
-      "TTY canonical line ready: which -a sh"
-      "^/bin/sh$"
-      "TTY canonical line ready: which /bin/sh"
-      "^/bin/sh$"
-      "TTY canonical line ready: which definitely_missing"
-      "^name: which$"
-      "^  /bin/which$"
-    )
-    ;;
-  cmp)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/cmpcheck"
-      "cd /tmp/cmpcheck"
-      "echo alpha > a.txt"
-      "echo alpha > b.txt"
-      "echo alpine > c.txt"
-      "cmp a.txt b.txt"
-      "cmp a.txt c.txt"
-      "cmp -s a.txt c.txt"
-      "pkg info cmp"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: cmp a.txt b.txt"
-      "TTY canonical line ready: cmp a.txt c.txt"
-      "^a.txt c.txt differ: byte 4, line 1$"
-      "TTY canonical line ready: cmp -s a.txt c.txt"
-      "^name: cmp$"
-      "^  /bin/cmp$"
-    )
-    ;;
-  dd)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/ddcheck"
-      "cd /tmp/ddcheck"
-      "echo abcde12345 > source.txt"
-      "dd if=source.txt of=copy.txt bs=11 count=1 status=none"
-      "cat copy.txt"
-      "dd if=source.txt of=tail.txt bs=5 skip=1 count=2 status=none"
-      "cat tail.txt"
-      "echo 0000000000 > seek.txt"
-      "dd if=source.txt of=seek.txt bs=5 count=1 seek=1 conv=notrunc status=none"
-      "cat seek.txt"
-      "echo pipe-data | dd bs=10 count=1 status=none"
-      "pkg info dd"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: dd if=source\\.txt of=copy\\.txt bs=11 count=1 status=none"
-      "TTY canonical line ready: cat copy\\.txt"
-      "^abcde12345$"
-      "TTY canonical line ready: dd if=source\\.txt of=tail\\.txt bs=5 skip=1 count=2 status=none"
-      "TTY canonical line ready: cat tail\\.txt"
-      "^12345$"
-      "TTY canonical line ready: dd if=source\\.txt of=seek\\.txt bs=5 count=1 seek=1 conv=notrunc status=none"
-      "TTY canonical line ready: cat seek\\.txt"
-      "^00000abcde$"
-      "TTY canonical line ready: echo pipe-data | dd bs=10 count=1 status=none"
-      "^pipe-data$"
-      "^name: dd$"
-      "^  /bin/dd$"
-    )
-    ;;
-  seq)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "seq 3"
-      "seq 2 2 6"
-      "seq -s , 1 3"
-      "seq 5 -2 1"
-      "pkg info seq"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: seq 3"
-      "^1$"
-      "^2$"
-      "^3$"
-      "TTY canonical line ready: seq 2 2 6"
-      "^2$"
-      "^4$"
-      "^6$"
-      "TTY canonical line ready: seq -s , 1 3"
-      "^1,2,3$"
-      "TTY canonical line ready: seq 5 -2 1"
-      "^5$"
-      "^3$"
-      "^1$"
-      "^name: seq$"
-      "^  /bin/seq$"
-    )
-    ;;
-  expr)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "expr 2 + 3"
-      "expr 2 '*' 4"
-      "expr ristux = ristux"
-      "expr length ristux"
-      "expr substr ristux 2 3"
-      "expr index ristux ux"
-      "expr abc123 : '.*'"
-      "expr match abc123 '.*'"
-      "pkg info expr"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: expr 2 + 3"
-      "^5$"
-      "^8$"
-      "^1$"
-      "TTY canonical line ready: expr length ristux"
-      "^6$"
-      "TTY canonical line ready: expr substr ristux 2 3"
-      "^ist$"
-      "TTY canonical line ready: expr index ristux ux"
-      "^5$"
-      "TTY canonical line ready: expr abc123 : '\\.\\*'"
-      "^6$"
-      "TTY canonical line ready: expr match abc123 '\\.\\*'"
-      "^6$"
-      "^name: expr$"
-      "^  /bin/expr$"
-    )
-    ;;
-  yes)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "yes ok | head -3"
-      "yes hello world | head -2"
-      "pkg info yes"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: yes ok | head -3"
-      "^ok$"
-      "TTY canonical line ready: yes hello world | head -2"
-      "^hello world$"
-      "^name: yes$"
-      "^  /bin/yes$"
-    )
-    ;;
-  diff)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/diffcheck"
-      "cd /tmp/diffcheck"
-      "echo alpha > left.txt"
-      "echo beta >> left.txt"
-      "echo alpha > right.txt"
-      "echo gamma >> right.txt"
-      "diff left.txt left.txt"
-      "diff -q left.txt right.txt"
-      "diff -u left.txt right.txt"
-      "pkg info diff"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: diff left\\.txt left\\.txt"
-      "TTY canonical line ready: diff -q left\\.txt right\\.txt"
-      "^Files left\\.txt and right\\.txt differ$"
-      "TTY canonical line ready: diff -u left\\.txt right\\.txt"
-      "^--- left\\.txt$"
-      "^+++ right\\.txt$"
-      "^@@ -1,2 +1,2 @@$"
-      "^-beta$"
-      "^+gamma$"
-      "^name: diff$"
-      "^  /bin/diff$"
-    )
-    ;;
-  awk)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/awkcheck"
-      "cd /tmp/awkcheck"
-      "echo alpha 10 > table.txt"
-      "echo beta 20 >> table.txt"
-      "echo gamma 30 >> table.txt"
-      "awk '{print \$1}' table.txt"
-      "awk '/beta/ {print \$2}' table.txt"
-      "awk 'END {print NR}' table.txt"
-      "echo root:x:0 > passwd.txt"
-      "awk -F : '{print \$1}' passwd.txt"
-      "awk '\$2 > 15 {print \$1}' table.txt"
-      "awk 'BEGIN {print start}' table.txt"
-      "pkg info awk"
-    )
-    EXPECTS=(
-      "^alpha$"
-      "^beta$"
-      "^gamma$"
-      "^20$"
-      "^3$"
-      "^root$"
-      "^beta$"
-      "^gamma$"
-      "^start$"
-      "^name: awk$"
-      "^  /bin/awk$"
-    )
-    ;;
-  patch)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/patchcheck"
-      "cd /tmp/patchcheck"
-      "echo alpha > sample.txt"
-      "echo beta >> sample.txt"
-      "echo --- a/sample.txt > change.patch"
-      "echo +++ b/sample.txt >> change.patch"
-      "echo @@ -1,2 +1,2 @@ >> change.patch"
-      "echo -alpha >> change.patch"
-      "echo +ALPHA >> change.patch"
-      "echo -beta >> change.patch"
-      "echo +beta patched >> change.patch"
-      "patch -p1 -i change.patch"
-      "cat sample.txt"
-      "pkg info patch"
-    )
-    EXPECTS=(
-      "^patching file sample\\.txt$"
-      "^ALPHA$"
-      "^beta patched$"
-      "^name: patch$"
-      "^  /bin/patch$"
-    )
-    ;;
-  gzip)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/gzipcheck"
-      "cd /tmp/gzipcheck"
-      "gzip -dc /usr/share/testdata/gzip-dynamic.txt.gz > host.txt"
-      "cat host.txt"
-      "echo alpha > payload.txt"
-      "echo beta >> payload.txt"
-      "gzip -c payload.txt > payload.txt.gz"
-      "gzip -t payload.txt.gz"
-      "gzip -dc payload.txt.gz > decoded.txt"
-      "gunzip -c payload.txt.gz > decoded2.txt"
-      "cmp payload.txt decoded.txt"
-      "cmp payload.txt decoded2.txt"
-      "cat decoded2.txt"
-      "pkg info gzip"
-    )
-    EXPECTS=(
-      "^host gzip fixture$"
-      "^source packages usually arrive as tarballs wrapped in gzip$"
-      "^ristux should be able to unpack that first boring layer itself$"
-      "^alpha$"
-      "^beta$"
-      "^name: gzip$"
-      "^  /bin/gzip$"
-      "^  /bin/gunzip$"
-    )
-    ;;
-  xz)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "mkdir /tmp/xzcheck"
-      "cd /tmp/xzcheck"
-      "echo alpha > payload.txt"
-      "echo beta >> payload.txt"
-      "xz -c payload.txt > payload.txt.xz"
-      "xz -t payload.txt.xz"
-      "xz -dc payload.txt.xz > decoded.txt"
-      "unxz -c payload.txt.xz > decoded2.txt"
-      "xzcat payload.txt.xz > decoded3.txt"
-      "cmp payload.txt decoded.txt"
-      "cmp payload.txt decoded2.txt"
-      "cmp payload.txt decoded3.txt"
-      "cat decoded3.txt"
-      "pkg info xz"
-    )
-    EXPECTS=(
-      "^alpha$"
-      "^beta$"
-      "^name: xz$"
-      "^  /bin/xz$"
-      "^  /bin/unxz$"
-      "^  /bin/xzcat$"
-    )
-    ;;
-  hostname)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "hostname"
-      "hostname buildhost"
-      "hostname"
-      "uname -n"
-      "hostname ristux"
-      "hostname -s"
-      "pkg info hostname"
-    )
-    EXPECTS=(
-      "TTY canonical line ready: hostname"
-      "^ristux$"
-      "TTY canonical line ready: hostname buildhost"
-      "TTY canonical line ready: hostname$"
-      "^buildhost$"
-      "TTY canonical line ready: uname -n"
-      "^buildhost$"
-      "TTY canonical line ready: hostname ristux"
-      "TTY canonical line ready: hostname -s"
-      "^ristux$"
-      "^name: hostname$"
-      "^  /bin/hostname$"
+      "^tmpfs .* /tmp$"
     )
     ;;
   sourcepkg)
@@ -2533,14 +820,10 @@ case "$SCENARIO" in
       "cat /tmp/pkgroot/share/ristuxpkg/output.txt"
     )
     EXPECTS=(
-      "TTY canonical line ready: gzip -dc /usr/share/testdata/ristuxpkg-0.1.tar.gz | tar -xf -"
       "^patching file ristuxpkg-0.1/src/message\\.txt$"
-      "TTY canonical line ready: make -s"
       "^source package payload$"
       "^patched by ristux patch$"
       "^built-from-source$"
-      "TTY canonical line ready: make -s install"
-      "TTY canonical line ready: cat /tmp/pkgroot/share/ristuxpkg/output\\.txt"
     )
     ;;
   loopback)
@@ -2557,7 +840,6 @@ case "$SCENARIO" in
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
     COMMANDS=("ssh_banner")
     EXPECTS=(
-      "TTY canonical line ready: ssh_banner"
       "^ssh_banner: no SSH daemon installed in pure-Rust profile$"
     )
     ;;
@@ -2638,13 +920,23 @@ has_panicked() {
   return 1
 }
 
+# Whether a file contains a text, colors aside.
+has_text() {
+  perl -0777 -e '
+    my $text = shift;
+    local $_ = <>;
+    s/\e\[[0-9;]*[mK]//g;
+    exit(index($_, $text) < 0);
+  ' "$1" "$2"
+}
+
 # Waits for a text, which is not a pattern.
 wait_for_serial() {
   local pattern="$1"
   local timeout="${2:-$EXPECT_TIMEOUT}"
   local elapsed=0
   while (( elapsed < timeout * 10 )); do
-    if [[ -f "$CURRENT_LOG" ]] && grep -Fq "$pattern" "$CURRENT_LOG"; then
+    if [[ -f "$CURRENT_LOG" ]] && has_text "$pattern" "$CURRENT_LOG"; then
       return 0
     fi
     has_panicked && return 1
@@ -2662,7 +954,7 @@ wait_for_prompt() {
   while (( elapsed < EXPECT_TIMEOUT * 10 )); do
     # Key releases can be logged after the prompt.
     if tail -c 400 "$CURRENT_LOG" 2>/dev/null |
-      perl -0ne 's/keyboard scancode 0x[0-9a-f]+\r?\n//g; exit !/\$ \z/'; then
+      perl -0ne 's/keyboard scancode 0x[0-9a-f]+\r?\n//g; exit !/[\$#] \z/'; then
       return 0
     fi
     has_panicked && return 1
@@ -2761,7 +1053,7 @@ normalize_serial_noise() {
   local log="$1"
   # A progress bar goes back to the start of its line, where other text can follow.
   local tmp="${log}.normalized"
-  perl -0pe 's/(keyboard scancode 0x[0-9a-fA-F]+|timer tick [0-9]+)\r?\n//g; s/\r(?!\r*\n)/\n/g' "$log" > "$tmp"
+  perl -0pe 's/(keyboard scancode 0x[0-9a-fA-F]+|timer tick [0-9]+)\r?\n//g; s/\e\[[0-9;]*[mK]//g; s/\r(?!\r*\n)/\n/g' "$log" > "$tmp"
   mv "$tmp" "$log"
 }
 
@@ -2780,7 +1072,7 @@ check_log() {
     echo "quick_fixture: kernel panic found in $log" >&2
     exit 1
   fi
-  if grep -Eq "User page fault|userland panic|sh: (pipe|exec|fork) failed" "$log"; then
+  if grep -Eq "User page fault|userland panic|: (fork|cannot make pipe): " "$log"; then
     echo "quick_fixture: userspace failure found in $log" >&2
     exit 1
   fi
@@ -2811,7 +1103,6 @@ if [[ "$SCENARIO" == "ext2-reboot" ]]; then
     "Ext2 mounted from /dev/vda as / with devfs, procfs, and tmpfs overlays." \
     "TTY canonical line ready: root" \
     "^fs_check: [0-9]* passed, 0 failed after a restart$" \
-    "TTY canonical line ready: mount" \
     "/dev/vda on / type ext2" \
     "tmpfs on /tmp"
 fi
@@ -2824,14 +1115,10 @@ if [[ "$SCENARIO" == "pkg-reboot" ]]; then
   check_log "$REBOOT_SERIAL_LOG" \
     "Kernel self-test harness passed" \
     "Ext2 mounted from /dev/vda as / with devfs, procfs, and tmpfs overlays." \
-    "TTY canonical line ready: pkg info reboot-pkg" \
     "^name: reboot-pkg$" \
     "^version: 1\\.0$" \
-    "TTY canonical line ready: pkg files reboot-pkg" \
     "^/home/pkg_reboot_payload$" \
-    "TTY canonical line ready: pkg verify reboot-pkg" \
     "^verified reboot-pkg$" \
-    "TTY canonical line ready: cat /home/pkg_reboot_payload" \
     "^persistent package payload$"
 fi
 

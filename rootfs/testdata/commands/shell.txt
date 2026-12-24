@@ -1,0 +1,596 @@
+# The shell. Commands are given to `bash -c`; see docs/commands.md.
+
+$ echo hello   world "two  spaces" 'single $HOME'
+  hello world two  spaces single $HOME
+$ echo -n no newline
+  no newline
+\
+$ echo -e 'a\tb\nc\\d\x41\101'
+  a	b
+  c\dA\101
+$ printf '%s-%s\n' a b c
+  a-b
+  c-
+$ printf '%5d|%-5d|%05d|%x|%o|%X|%c\n' 42 42 42 255 8 255 z
+     42|42   |00042|ff|10|FF|z
+$ printf '%.2f %e %g\n' 3.14159 12345.678 0.0001
+  3.14 1.234568e+04 0.0001
+$ printf '%q\n' "a b" 'it'"'"'s' plain
+  a\ b
+  it\'s
+  plain
+$ printf '%b\n' 'a\tb'
+  a	b
+$ printf '%s\n' one two three | tail -n 1
+  three
+$ printf '%3s|%-6s|%.2s\n' ab ab abcdef
+   ab|ab    |ab
+$ printf '%%|%s\n'
+  %|
+$ x=5; echo $x "$x" '$x' ${x}y
+  5 5 $x 5y
+$ x='a  b'; echo $x; echo "$x"
+  a b
+  a  b
+$ x=; echo "[${x:-default}] [${x-unset}] [${y-unset}] [${x:+set}] [${x+set}]"
+  [default] [] [unset] [] [set]
+$ unset z; echo ${z:=assigned} $z
+  assigned assigned
+$ : ${undefined:?is missing}; echo not reached
+= 127
+$ path=/usr/local/lib/file.tar.gz; echo ${path##*/} ${path%/*} ${path%.gz} ${path%%.*} ${path#*/}
+  file.tar.gz /usr/local/lib /usr/local/lib/file.tar /usr/local/lib/file usr/local/lib/file.tar.gz
+$ s=hello; echo ${#s} ${s:1:3} ${s:2} ${s: -3} ${s: -3:2} ${s^} ${s^^}
+  5 ell llo llo ll Hello HELLO
+$ s=HELLO; echo ${s,} ${s,,}
+  hELLO hello
+$ s=a-b-c; echo ${s/-/+} ${s//-/+} ${s/#a/X} ${s/%c/Y} ${s//-}
+  a+b-c a+b+c X-b-c a-b-Y abc
+$ s='path/to/file'; echo "${s//\//.}"
+  path.to.file
+$ a=(one two three); echo ${a[0]} ${a[1]} ${a[-1]} ${#a[@]} "${a[@]}"
+  one two three 3 one two three
+$ a=(1 2 3); a+=(4 5); a[7]=x; echo "${a[@]}" "${!a[@]}" ${#a[@]}
+  1 2 3 4 5 x 0 1 2 3 4 7 6
+$ a=(a b c d e); echo "${a[@]:1:2}" "${a[@]: -2}" "${a[*]:3}"
+  b c d e d e
+$ a=("x y" z); for i in "${a[@]}"; do echo "<$i>"; done; for i in ${a[@]}; do echo "[$i]"; done
+  <x y>
+  <z>
+  [x]
+  [y]
+  [z]
+$ a=(b.txt a.rs c.txt); echo "${a[@]%.txt}" "${a[@]/#/pre-}"
+  b a.rs c pre-b.txt pre-a.rs pre-c.txt
+$ declare -A m; m[one]=1; m["two words"]=2; echo ${m[one]} "${m[two words]}" ${#m[@]}; [[ -v m[one] ]] && echo yes
+  1 2 2
+  yes
+$ declare -A m=([a]=1 [b]=2); for k in a b; do echo "$k=${m[$k]}"; done; unset 'm[a]'; echo ${#m[@]}
+  a=1
+  b=2
+  1
+$ IFS=,; set -- a b c; echo "$*" "$@" $#
+  a,b,c a b c 3
+$ set -- a "b c" d; echo $# "$2"; shift; echo $1; shift 2; echo $#
+  3 b c
+  b c
+  0
+$ set -- 1 2 3 4 5 6 7 8 9 10 11; echo $10 ${10} ${11}
+  10 10 11
+$ echo $((1 + 2 * 3)) $(( (1 + 2) * 3 )) $((7 / 2)) $((7 % 3)) $((-7 / 2)) $((2 ** 10))
+  7 9 3 1 -3 1024
+$ echo $((0x1f)) $((010)) $((2#1011)) $((16#ff)) $((1 << 4)) $((0xf0 & 0x3c)) $((5 ^ 1)) $((~0))
+  31 8 11 255 16 48 4 -1
+$ x=5; echo $((x++)) $x $((++x)) $((x += 3)) $x $((x > 5 ? 1 : 0)) $((x == 10 && x < 20))
+  5 6 7 10 10 1 1
+$ echo $((1, 2, 3)) $(( !0 )) $(( 5 >= 5 )) $(( 3 || 0 ))
+  3 1 1 1
+$ ((x = 3 * 4)); echo $x $?; ((0)); echo $?
+  12 0
+  1
+$ let x=3+4 y=x*2; echo $x $y
+  7 14
+$ i=0; while ((i < 3)); do echo $i; ((i++)); done
+  0
+  1
+  2
+$ for ((i = 0; i < 3; i++)); do echo -n "$i "; done; echo
+  0 1 2 
+$ for i in 1 2 3; do echo $i; done
+  1
+  2
+  3
+$ for i in {1..5}; do echo -n $i; done; echo
+  12345
+$ echo {a,b,c}{1,2} {01..03} {a..e} {10..0..5} pre{,fix} {single}
+  a1 a2 b1 b2 c1 c2 01 02 03 a b c d e 10 5 0 pre prefix {single}
+$ for f in *.csv; do echo "$f"; done
+  people.csv
+$ for f in *.nothing; do echo "$f"; done
+  *.nothing
+$ shopt -s nullglob; for f in *.nothing; do echo "$f"; done; echo done
+  done
+$ echo *.txt
+  crlf.txt fruits.txt link.txt new.txt numbers.txt old.txt utf8.txt with space.txt words.txt
+$ echo project/*/ .h* [no]*.txt ?ld.txt
+  project/src/ project/target/ .hidden new.txt numbers.txt old.txt old.txt
+$ echo "*.txt" '*.csv' \*.log
+  *.txt *.csv *.log
+$ shopt -s globstar; echo project/**/*.rs
+  project/src/main.rs project/src/util/mod.rs
+$ shopt -s extglob
+> echo !(*.txt|*.csv|b*|e*|p*) @(old|new).txt; case ab in +([a-z])) echo letters;; esac
+  access.log data.json no-newline script.sh new.txt old.txt
+  letters
+$ i=3; while [ $i -gt 0 ]; do echo $i; i=$((i - 1)); done
+  3
+  2
+  1
+$ i=0; until [ $i -eq 2 ]; do i=$((i + 1)); echo $i; done
+  1
+  2
+$ for i in 1 2 3 4; do [ $i = 2 ] && continue; [ $i = 4 ] && break; echo $i; done
+  1
+  3
+$ for i in 1 2; do for j in a b; do [ $j = b ] && continue 2; echo $i$j; done; done
+  1a
+  2a
+$ if [ -f fruits.txt ]; then echo file; elif [ -d fruits.txt ]; then echo dir; else echo none; fi
+  file
+$ if false; then echo a; else echo b; fi; if ! false; then echo c; fi
+  b
+  c
+$ [ -d project ] && [ ! -e nothing ] && [ -x script.sh ] && [ -L link.txt ] && [ -s fruits.txt ] && echo ok
+  ok
+$ [ abc = abc -a 1 -lt 2 ]; echo $?; [ abc = abd -o 1 -gt 2 ]; echo $?; test -z ""; echo $?; [ ]; echo $?
+  0
+  1
+  0
+  1
+$ [[ hello == h* && 5 -gt 3 ]] && echo yes; [[ hello == "h*" ]] || echo no
+  yes
+  no
+$ [[ "v1.2.3" =~ ^v([0-9]+)\.([0-9]+) ]] && echo "${BASH_REMATCH[0]} ${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+  v1.2 1 2
+$ x="a b"; [[ $x = "a b" ]] && echo same; [[ -n $x && ! -z $x ]] && echo set; [[ a < b ]] && echo less
+  same
+  set
+  less
+$ [[ new.txt -nt fruits.txt ]]; echo $?; touch new.txt; [[ new.txt -nt fruits.txt ]]; echo $?
+  1
+  0
+$ case hello.txt in *.rs) echo rust;; *.txt|*.md) echo text;; *) echo other;; esac
+  text
+$ case 5 in [0-4]) echo low;; [5-9]) echo high;; esac
+  high
+$ case a in a) echo one;& b) echo two;; c) echo three;; esac; case a in a) echo x;;& [a-z]) echo y;; esac
+  one
+  two
+  x
+  y
+$ f() { echo "args: $# $1"; return 4; }; f x y; echo $?
+  args: 2 x
+  4
+$ f() { local x=inner; echo $x; }; x=outer; f; echo $x
+  inner
+  outer
+$ function greet { echo "hi $1"; }; greet you
+  hi you
+$ f() { if [ $1 -le 1 ]; then echo 1; else echo $(( $1 * $(f $(($1 - 1))) )); fi; }; f 5
+  120
+$ f() { echo out; echo err >&2; }; f 2>/dev/null; f 2>&1 >/dev/null | cat; x=$(f 2>&1); echo "$x"
+  out
+  err
+  out
+  err
+$ (cd project; pwd | sed 's/.*work/work/'); pwd | sed 's/.*work/work/'
+  work/project
+  work
+$ x=1; (x=2; echo $x); echo $x; { x=3; echo $x; }; echo $x
+  2
+  1
+  3
+  3
+$ echo $(echo nested $(echo deeper)) `echo old \`echo style\``
+  nested deeper old style
+$ x=$(cat fruits.txt); echo "$x" | wc -l; echo $x
+  7
+  apple banana cherry date elderberry fig grape
+$ x=$(false); echo $?; x=$(exit 3) || echo "failed $?"
+  1
+  failed 3
+$ cat <<EOF
+> a $((1 + 1)) $(echo cmd) \$x
+>   indented "quotes"
+> EOF
+  a 2 cmd $x
+    indented "quotes"
+$ cat <<'EOF'
+> no $expansion `here`
+> EOF
+  no $expansion `here`
+$ cat <<-EOF
+> 	tabs are removed
+> 	EOF
+  tabs are removed
+$ cat <<< "a here string"; read x y <<< "one two three"; echo "$y"
+  a here string
+  two three
+$ cat <<A; cat <<B
+> first
+> A
+> second
+> B
+  first
+  second
+$ while read -r a b; do echo "$b-$a"; done < passwd
+  -root:x:0:0:root:/root:/bin/sh
+  -ada:x:1000:1000:Ada:/home/ada:/bin/sh
+  -ken:x:1001:1000::/home/ken:/bin/false
+$ while IFS=: read -r name _ uid _; do echo "$name $uid"; done < passwd
+  root 0
+  ada 1000
+  ken 1001
+$ while IFS= read -r line; do echo "[$line]"; done < words.txt
+  [the quick brown fox]
+  [jumps over the lazy dog]
+  [The End]
+  []
+  [foo bar  baz]
+  [	indented line]
+$ echo "a:b:c" | (IFS=: read -r x y z; echo $z $y $x)
+  c b a
+$ read -r -a parts <<< "a b c"; echo ${#parts[@]} ${parts[2]}
+  3 c
+$ mapfile -t lines < fruits.txt; echo ${#lines[@]} ${lines[1]}
+  7 banana
+$ printf 'a\nb' | while read x; do echo $x; done; printf 'a\nb' | while read x || [ -n "$x" ]; do echo $x; done
+  a
+  a
+  b
+$ read -p 'prompt ' x < fruits.txt; echo $x; read -n 3 x < fruits.txt; echo $x; read -d , x < people.csv; echo $x
+  apple
+  app
+  name
+$ echo one > f; echo two >> f; cat f; echo three > f; cat f; cat < f
+  one
+  two
+  three
+  three
+$ ls nothing > out 2>&1; echo $?; wc -l < out
+  2
+  1
+$ ls nothing fruits.txt 2>/dev/null; echo $?
+  fruits.txt
+  2
+$ echo err 1>&2; echo out; { echo a; echo b >&2; } 2>/dev/null
+  out
+  a
+$ echo both &> f; cat f; echo more &>> f; cat f
+  both
+  both
+  more
+$ exec 3> f; echo to three >&3; exec 3>&-; cat f
+  to three
+$ exec 4< fruits.txt; read a <&4; read b <&4; echo $a $b; exec 4<&-
+  apple banana
+$ set -C; echo a > f; echo b > f; echo $?; echo c >| f; cat f
+  1
+  c
+$ diff <(sort numbers.txt) <(sort -n numbers.txt) | head -n 3
+  3d2
+  < 10
+  5d3
+$ cat <(echo a) <(echo b)
+  a
+  b
+$ echo text | tee >(cat > f) > /dev/null; sleep 0.2; cat f
+  text
+$ true && echo a || echo b; false && echo a || echo b; true; echo $?; false; echo $?
+  a
+  b
+  0
+  1
+$ false | true; echo $?; set -o pipefail; false | true; echo $?
+  0
+  1
+$ true | false | true; echo ${PIPESTATUS[@]}
+  0 1 0
+$ ! true; echo $?; ! false; echo $?
+  1
+  0
+$ set -e; false; echo not reached
+= 1
+$ set -e; if false; then :; fi; false || true; echo reached; (exit 2); echo no
+  reached
+= 2
+$ set -u; echo ${nothing-ok}; echo $nothing; echo not reached
+  ok
+= 127
+$ set -x; echo a; x=1; set +x; echo b
+  a
+  b
+$ set -euo pipefail; for f in *.csv; do n=$(wc -l < "$f"); echo "$f: $((n))"; done
+  people.csv: 5
+$ exit 7
+= 7
+$ sh -c 'echo $0 $1 $2' name a b; bash -c 'exit 5'; echo $?
+  name a b
+  5
+$ sh script.sh x y; echo $?; ./script.sh; echo $?; . ./script.sh q
+  script: 2 x
+  3
+  script: 0 
+  3
+  script: 1 q
+= 3
+$ nosuchcommand; echo $?; ./fruits.txt; echo $?; ./empty-dir; echo $?
+  127
+  126
+  126
+$ nosuchcommand 2>&1 | sed 's/^.*: \(.*: .*\)$/\1/'
+  nosuchcommand: command not found
+$ echo a; echo b # a comment
+  a
+  b
+$ echo a#b '#c' #d
+  a#b #c
+$ echo a \
+> b
+  a b
+$ echo 'multi
+> line'
+  multi
+  line
+$ if true
+> then
+>   echo yes
+> fi
+  yes
+$ for x in a b
+> do
+>   echo $x
+> done | sort -r
+  b
+  a
+$ f() {
+>   echo in f
+> }
+> f
+  in f
+$ x=5 y=6 sh -c 'echo $x $y'; echo "[$x]"
+  5 6
+  []
+$ export V=1; sh -c 'echo $V'; export -n V; sh -c 'echo [$V]'; env X=2 sh -c 'echo $X'
+  1
+  []
+  2
+$ readonly R=1; R=2; echo not reached
+= 1
+$ (readonly R=1; R=2; echo no); echo $? $R
+  1
+$ x=1; unset x; echo "[$x]"; f() { :; }; unset -f f; f; echo $?
+  []
+  127
+$ eval 'echo a; x=5'; echo $x; cmd='echo "b  c"'; eval $cmd; $cmd
+  a
+  5
+  b c
+  "b c"
+$ trap 'echo bye' EXIT; echo working
+  working
+  bye
+$ trap 'echo got it; exit 3' TERM; kill -TERM $$; echo not reached
+  got it
+= 3
+$ trap 'echo caught' USR1; kill -USR1 $$; echo after; trap - USR1; trap '' INT; trap
+  caught
+  after
+  trap -- '' SIGINT
+$ trap 'echo error' ERR; false; true; echo end
+  error
+  end
+$ sleep 0.1 & wait; echo $?; (exit 3) & wait $!; echo $?
+  0
+  3
+$ (sleep 0.1; echo late) & echo first; wait; echo end
+  first
+  late
+  end
+$ sleep 5 & kill $!; wait $! 2>/dev/null; echo $?
+  143
+$ echo a & wait; echo b; { echo c; } & wait
+  a
+  b
+  c
+$ for i in 1 2 3; do (sleep 0.0$i; echo $i) & done; wait
+  1
+  2
+  3
+$ time true 2>/dev/null; { time -p sleep 0; } 2>&1 | grep -c real
+  1
+$ type cd; type -t ls cd if; type nothing; echo $?
+  cd is a shell builtin
+  file
+  builtin
+  keyword
+  1
+$ command -v cd sh | sed 's/.*bin/bin/'; command -v nothing; echo $?; command echo x
+  cd
+  bin/sh
+  1
+  x
+$ alias ll='ls -l'; alias; unalias ll; alias | wc -l
+  alias ll='ls -l'
+  0
+$ hash; basename "$BASH"; echo ${BASH_VERSION:+version}
+  hash: hash table empty
+  bash
+  version
+$ echo $0; echo $-  | grep -c c; echo $$ | grep -c '^[0-9]*$'
+  bash
+  1
+  1
+$ echo $RANDOM | grep -c '^[0-9]*$'; echo $SECONDS; echo $LINENO
+  1
+  0
+  1
+$ cd project && pwd | sed 's/.*work/work/' && cd - > /dev/null && cd .. && cd; cd /; pwd; cd /usr/../bin/.; pwd | sed 's/usr.//'
+  work/project
+  /
+  /bin
+$ pushd project > /dev/null; dirs | wc -w; popd > /dev/null; pwd | sed 's/.*work/work/'
+  2
+  work
+$ umask; umask 077; touch f; stat -c %a f; umask -S
+  0022
+  600
+  u=rwx,g=,o=
+$ echo ~ | sed 's/.*work/work/'; echo ~/x | sed 's/.*work/work/'; echo "~" ~root
+  work
+  work/x
+  ~ /root
+$ x=~/a; echo $x | sed 's/.*work/work/'; echo a=~ | sed 's/.*work/work/'
+  work/a
+  work
+$ printf '%s\n' "$(printf 'a\n\n\n')" | cat -A
+  a$
+$ echo "a\nb" 'a\nb' "a\$b" "a\"b" "a\\b" a\ b
+  a\nb a\nb a$b a"b a\b a b
+$ echo $'tab\there' $'it\'s' $'\x41\u00e9\n' $'\e' | cat -v
+  tab	here it's AM-CM-)
+   ^[
+$ echo "${x:-"quoted default"}" ${x:-a b} "${x:-$(echo cmd)}" "${x:-'q'}"
+  quoted default a b cmd 'q'
+$ x='*'; echo "$x" $x | wc -w; set -f; echo $x
+  21
+  *
+$ a=1 b=$a; echo $a$b; a=x; a+=y; echo $a; declare -i n=5; n+=3; echo $n
+  11
+  xy
+  8
+$ n=3; case $n in 1|2) echo a ;; 3 ) echo b ;; esac; [ "$n" -eq 3 ] && { echo c; echo d; }
+  b
+  c
+  d
+$ v=name; name=value; echo ${!v}; name2=b; echo ${!name*}; declare -n r=name; echo $r; r=changed; echo $name
+  value
+  name name2
+  value
+  changed
+$ getopts ab: o -a -b val; echo $o $OPTIND; getopts ab: o -a -b val; echo $o $OPTARG
+  a 2
+  b val
+$ while getopts 'vo:h' opt -v -o out rest; do echo "$opt $OPTARG"; done; echo $OPTIND
+  v 
+  o out
+  4
+$ select x in a b; do echo $x; break; done <<< 2 2>/dev/null
+  b
+$ echo a | { read x; echo "got $x"; }; echo b | (cat); echo c | while read l; do echo "$l"; done
+  got a
+  b
+  c
+$ x=$(cat <<EOF
+> inside $((2 * 2))
+> EOF
+> ); echo "$x"
+  inside 4
+$ if [ "$(uname)" = Linux ] || [ "$(uname)" = Ristux ]; then echo known; fi
+  known
+$ test 1 -eq 1 && echo ok; test a != b && echo ok; [ 2 -ge 3 ] || echo no; [ -r fruits.txt -a -w fruits.txt ] && echo rw
+  ok
+  ok
+  no
+  rw
+$ echo {1..3}{a,b}; echo a{b,c{d,e}}f; echo {3..1}; echo "{a,b}"; echo {a,b; echo \{a,b\}
+  1a 1b 2a 2b 3a 3b
+  abf acdf acef
+  3 2 1
+  {a,b}
+  {a,b
+  {a,b}
+$ x=abc; [[ $x == *b* ]] && echo has; [[ $x =~ b ]] && echo has; [[ $x != a?c ]] || echo match
+  has
+  has
+  match
+$ printf -v out '%03d' 7; echo $out; printf '%s ' a b c; printf '\n'; printf '%d\n' 0x10 "'A"
+  007
+  a b c 
+  16
+  65
+$ printf '%(%Y)T\n' 0; printf '%s\n' ; printf 'x\n' extra
+  1970
+  
+  x
+$ declare -p HOME | sed 's/=.*//'; x=1; declare -p x; a=(1 "b c"); declare -p a; declare -r q=1; declare -p q
+  declare -x HOME
+  declare -- x="1"
+  declare -a a=([0]="1" [1]="b c")
+  declare -r q="1"
+$ f() { echo "${FUNCNAME[0]} $@"; }; f a b; declare -f f; declare -F f
+  f a b
+  f () 
+  { 
+      echo "${FUNCNAME[0]} $@"
+  }
+  f
+$ x=$'a\nb'; echo "${x//$'\n'/,}"; y="a,b,c"; IFS=, read -ra p <<< "$y"; echo "${p[1]}"; echo ${y//,/ }
+  a,b
+  b
+  a b c
+$ xs="c a b"; sorted=$(for x in $xs; do echo $x; done | sort | tr '\n' ' '); echo "$sorted"
+  a b c 
+$ s="  trim me  "; s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"; echo "[$s]"
+  [trim me]
+$ ulimit -n > /dev/null && echo ok; times > /dev/null && echo ok; true & jobs | wc -l; wait
+  ok
+  ok
+  1
+$ coproc cat; echo hi >&${COPROC[1]}; read x <&${COPROC[0]}; echo $x
+  hi
+$ (echo sub; exit 4) || echo $?; { false; } || echo $?; echo end
+  sub
+  4
+  1
+  end
+$ exec echo replaced; echo not reached
+  replaced
+$ [ 1 -eq a ] 2>/dev/null; echo $?; [ a b ] 2>/dev/null; echo $?; [[ 1 -eq 1 ]]; echo $?
+  2
+  2
+  0
+$ echo "unclosed
+= 2
+$ if true; echo missing; fi
+= 2
+$ echo a;; echo b
+= 2
+$ ) echo
+= 2
+$ a=5;b=6;echo $((a*b));[ $a -lt $b ]&&echo less;(echo x;echo y)|wc -l;{ echo z;}
+  30
+  less
+  2
+  z
+$ echo a|tr a b;echo c>f;cat<f;echo d 2>&1|cat;cat f>/dev/null&&echo ok
+  b
+  c
+  d
+  ok
+$ echo start; for i in 1 2; do echo $i; done > f; cat f; if true; then echo t; fi > f; cat f; { echo g; } >> f; cat f
+  start
+  1
+  2
+  t
+  t
+  g
+$ while true; do echo once; break; done; while :; do :; break; done; echo out
+  once
+  out
+$ echo $(( $(wc -l < fruits.txt) + 1 )) $((`echo 4` * 2)); echo $[1+2]
+  8 8
+  3
+$ n=10; while [ $n -gt 0 ]; do n=$((n - 3)); done; echo $n; echo $((n * -1)) $((- 5 + 3)) $((10 - -3))
+  -2
+  2 -2 13

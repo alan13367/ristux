@@ -1,0 +1,11 @@
+[package]
+name = "onig"
+version = "6.5.3"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Stands in for the C library of the same name when `find` is built for Ristux"
+
+[dependencies]
+ristux-regex = { path = "../../../programs/regex" }
+
+[workspace]

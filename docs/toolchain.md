@@ -18,9 +18,32 @@ The sysroot is in `/usr/lib/rustlib/x86_64-unknown-ristux`, and the Ristux
 changes to `std` and `libc` are installed as source in
 `/usr/lib/rustlib/src/ristux-overlays`.
 
-The kernel and the in-tree userland do not use this target. The host builds
+The kernel and `userland/` do not use this target. The host builds
 them for the built-in `x86_64-unknown-none` target with the same stable
 release.
+
+## Two code generators
+
+The compiler inside Ristux generates code with Cranelift, because LLVM is C++. The
+programs that come with the system and use `std` ([commands.md](commands.md)) are built on
+the development computer, by the ordinary compiler of rustup, and that one has LLVM. They
+are 3 to 13 times smaller this way, and faster. Both use the same release, the same source
+of `std`, and the same linker, `ristux-ld`.
+
+- `scripts/build_ristux_std.sh` builds `std` with LLVM into `build/ristux-std`.
+- `scripts/build_for_ristux.sh` builds a package against it. `make programs`,
+  `make ports`, and the build of `ssh` and `git-upload-pack` use it.
+
+These scripts set `RUSTC_BOOTSTRAP=1` for two things that stable Rust does not offer:
+building `std` itself, and describing a target in a JSON file. The programs use only
+stable features.
+
+The compiler inside Ristux cannot do some things yet: inline assembly, link-time
+optimization, and the detection of processor features in `std`, which needs assembly.
+It also lacks some vector instructions: a crate that asks the processor for AVX2 itself, such
+as `chacha20`, compiles, but stops with "not yet supported" when it runs. That is the same
+with Cranelift on Linux. Crates that ask `std` are told that there is no AVX2.
+Compiling `rustc` itself with LLVM should make it faster; this has not been tried.
 
 ## Building it
 
@@ -75,10 +98,13 @@ In suggested order. This is Phase 5 of the main roadmap.
    of the system. The copies that the compiler and Cargo use are patched, mostly by one
    rule (`treat_as` in `scripts/lib/ristux_vendor.py`). Programs that are built in
    Ristux need the same for `libc`, `mio`, `socket2`, `getrandom`, and `rustix`: ship
-   patched copies first, then propose the target upstream.
+   patched copies first, then propose the target upstream. The programs of others that
+   come with Ristux are compiled as if for Linux with musl instead
+   (`scripts/lib/ristux_rustc.sh`), without changes to the crates. Cargo inside Ristux
+   could do the same.
 3. **`rustdoc` is a stub**, so documentation and doctests do not work.
-4. **No HTTPS.** Cargo cannot reach crates.io. This needs TLS in Rust and an
-   HTTP backend behind the curl stub.
+4. **No HTTPS.** Cargo cannot reach crates.io. TLS in Rust exists now, in the `curl`
+   command. Cargo needs it as an HTTP backend behind the curl stub.
 
 ## Bumping Rust
 

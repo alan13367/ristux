@@ -49,11 +49,3 @@ pub fn read_line(fd: i32) -> Result<Option<String>, isize> {
         Err(e) => Ok(Some(String::from_utf8_lossy(e.as_bytes()).into_owned())),
     }
 }
-
-/// Convert a `&str` into a NUL-terminated `Vec<u8>` for syscall use.
-pub fn cstring(s: &str) -> Vec<u8> {
-    let mut v = Vec::with_capacity(s.len() + 1);
-    v.extend_from_slice(s.as_bytes());
-    v.push(0);
-    v
-}

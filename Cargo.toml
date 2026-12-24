@@ -1,6 +1,6 @@
 [workspace]
 members = ["kernel"]
-exclude = ["userland"]
+exclude = ["userland", "programs", "toolchain", "build"]
 resolver = "2"
 
 [profile.dev]
