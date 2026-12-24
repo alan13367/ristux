@@ -28,7 +28,7 @@ if [[ "$SCENARIO" == install ]]; then
   status=0
   # Three at a time, because each has four CPUs.
   printf '%s\n' "uefi usb.img" "beside usb.img" "bios installer.iso" "cancel usb.img" \
-    "answers usb.img" |
+    "answers usb.img" "answers-beside usb.img" |
     xargs -L 1 -P 3 sh -c 'python3 -I scripts/check_install.py "$0" "build/ristux-$1"' || status=1
   exit "$status"
 fi

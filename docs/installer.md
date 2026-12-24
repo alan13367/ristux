@@ -12,21 +12,24 @@ The stick starts Ristux in memory, and then a page that fills the screen, withou
    shell; logging out comes back here. Nothing is written to a disk by trying it.
 2. **Keyboard.** The layout changes at once, and a field shows what the keys type. This comes
    first, because passwords depend on it.
-3. **This computer.** What was found: processor, memory, disks, network, sound, and screen,
+3. **Time zone.** A list of places that a few letters make short, with the time that it is
+   there. The place where most keyboards of this kind are is chosen already. The setup does not
+   ask the network, because that would tell somebody where the computer is.
+4. **This computer.** What was found: processor, memory, disks, network, sound, and screen,
    each with a mark that says whether it works. What has no driver is named here, before
    anything is installed. What is plugged in now appears by itself.
-4. **Network.** Only shown if no cable gave an address. It can be skipped, and goes on
+5. **Network.** Only shown if no cable gave an address. It can be skipped, and goes on
    noticing cables and adapters.
-5. **Disk.** Each disk with its product name, size, and the systems on it, such as Windows or
+6. **Disk.** Each disk with its product name, size, and the systems on it, such as Windows or
    Ubuntu. Those in the computer come before those on USB. The medium itself is not offered.
    If a disk has other systems and enough free space, using only that space is offered first.
-6. **You.** Name, name of the computer, and password, typed twice. Whoever installs may use
+7. **You.** Name, name of the computer, and password, typed twice. Whoever installs may use
    `sudo`; root is locked.
-7. **Summary.** Everything on one page, and what will be erased, in words. Until here,
+8. **Summary.** Everything on one page, and what will be erased, in words. Until here,
    nothing has been written. **The name of the disk has to be typed**, whether it is erased or not.
-8. **Installation**, with a bar, the current step, and the remaining time. If it fails, the
+9. **Installation**, with a bar, the current step, and the remaining time. If it fails, the
    page says why, and it can be tried again.
-9. **Done.** Remove the stick, and restart.
+10. **Done.** Remove the stick, and restart.
 
 Every page has *Back* and works with only the arrow keys, Tab, Enter, and Escape. A mouse is
 not needed.
@@ -63,12 +66,19 @@ not needed.
 - GRUB on the EFI partition takes the first partition after its own that has Ristux.
 - Then the setup mounts the new system and runs its own commands inside it: `userdel`,
   `useradd`, and `passwd`. It has no code of its own for accounts.
+- **Time zones** are the files of the IANA in `/usr/share/zoneinfo`, which come from the crate
+  `jiff-tzdb`. `/etc/localtime` is a link to one of them, as on Linux. The C library reads it
+  (`zones.rs` in `toolchain/rust-overlay/libc`), and so do programs with code of their own.
+- The names of the layouts, their titles, and their time zones are in
+  `userland/src/keyboards.rs`, which `scripts/make_keyboard_layouts.py` makes together with the
+  tables of the kernel.
 - `ristux-setup --answers FILE` installs without questions, for many computers. The file has a
   line for each answer, and `erase=` has to repeat the name of the disk. With `beside=` instead,
-  only the free space is used:
+  only the free space is used. Without `zone=`, the clock shows UTC:
 
   ```
   keyboard=es
+  zone=Europe/Madrid
   disk=nvme0n1
   erase=nvme0n1
   user=ana
@@ -88,14 +98,15 @@ not needed.
 
 ## Tests
 
-`scripts/quick_fixture.sh install` runs `scripts/check_install.py` five times. It goes through
+`scripts/quick_fixture.sh install` runs `scripts/check_install.py` six times. It goes through
 all pages with keys, as a user would, also with wrong answers:
 
 - `uefi`: from the image of a USB stick to an NVMe disk, and then changes the boot menu;
 - `beside`: the same, but the disk has another system, whose bytes must all stay as they are;
 - `bios`: from the ISO to a VirtIO disk;
 - `cancel`: goes back from the last question, tries the system, and turns the computer off;
-- `answers`: tries and changes the system, and installs it from there with a file of answers.
+- `answers`: tries and changes the system, and installs it from there with a file of answers;
+- `answers-beside`: the same with `beside=`, on a disk that has another system.
 
 After installing, the new system starts twice without the medium, and somebody logs in, uses
 `sudo`, and finds a file again. `e2fsck` checks the file system. The first bytes of the disks
@@ -106,7 +117,9 @@ saves pictures of all pages.
 
 In this order:
 
-1. **Time zones** in a list, once the system has their data, and more keyboard layouts. The
-   layout could be guessed from a keyboard that says its country.
-2. **Wi-Fi**, with the driver for it.
-3. **Making room**: shrinking partitions of Windows or Linux that fill the disk.
+1. **Wi-Fi**, with the driver for it.
+2. **Making room**: shrinking partitions of Windows or Linux that fill the disk.
+3. **The clock of computers with Windows**, which keeps local time where Ristux and Linux
+   expect UTC. Asking a time server would solve this for all.
+4. **Layouts for other letters**, such as Greek and Cyrillic, which need a key to switch.
+   Guessing the layout from a keyboard that says its country helps little: most say none.

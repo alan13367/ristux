@@ -5,8 +5,9 @@ use crate::screen::{
 };
 
 /// The steps at the side.
-pub const STEPS: [&str; 7] = [
+pub const STEPS: [&str; 8] = [
     "Keyboard",
+    "Time zone",
     "This computer",
     "Network",
     "Disk",
@@ -253,12 +254,36 @@ fn edit(
 ) -> Outcome {
     match &mut page.fields[field] {
         Field::Choice { items, chosen, .. } => {
+            /// How far the keys for pages go.
+            const PAGE: usize = 10;
             let is_free = |index: &usize| items[*index].problem.is_none();
+            let starts_with = |index: &usize, letter: char| {
+                let first = items[*index].name.chars().next();
+                first.is_some_and(|first| first.to_lowercase().eq(letter.to_lowercase()))
+            };
             let new = match key {
                 Key::Up => (0..*chosen).rev().find(is_free),
                 Key::Down => (*chosen + 1..items.len()).find(is_free),
-                Key::Home | Key::PageUp => (0..items.len()).find(is_free),
-                Key::End | Key::PageDown => (0..items.len()).rev().find(is_free),
+                Key::Home => (0..items.len()).find(is_free),
+                Key::End => (0..items.len()).rev().find(is_free),
+                Key::PageUp => {
+                    let end = chosen.saturating_sub(PAGE);
+                    let above = (0..=end).rev().find(is_free);
+                    above.or_else(|| (0..items.len()).find(is_free))
+                }
+                Key::PageDown => {
+                    let below = (*chosen + PAGE..items.len()).find(is_free);
+                    below.or_else(|| (0..items.len()).rev().find(is_free))
+                }
+                // The next one with this letter, and after the last one the first again.
+                Key::Char(letter) => {
+                    let after = (*chosen + 1..items.len()).chain(0..*chosen);
+                    let mut fitting = after.filter(is_free);
+                    match fitting.find(|index| starts_with(index, letter)) {
+                        Some(new) => Some(new),
+                        None => return Outcome::Nothing,
+                    }
+                }
                 _ => return Outcome::Nothing,
             };
             match new {
@@ -477,12 +502,25 @@ fn draw_field(
             while items[first..=*chosen].iter().map(height).sum::<usize>() > end - row {
                 first += 1;
             }
-            for (index, item) in items.iter().enumerate().skip(first) {
-                if row + height(item) > end {
-                    break;
-                }
-                draw_item(screen, item, index == *chosen, has_focus, row, area);
+            let top = row;
+            let mut next = first;
+            while let Some(item) = items.get(next)
+                && row + height(item) <= end
+            {
+                draw_item(screen, item, next == *chosen, has_focus, row, area);
                 row += height(item);
+                next += 1;
+            }
+            // At the edge, whether there are others above and below.
+            let mut arrow = |row: usize, arrow: &str, is_chosen: bool| {
+                let back = if is_chosen && has_focus { FIELD } else { PANEL };
+                screen.text(row, area.left + area.width - 2, arrow, bold(ACCENT, back));
+            };
+            if first > 0 {
+                arrow(top, "↑", first == *chosen);
+            }
+            if next < items.len() {
+                arrow(row - 1, "↓", next == *chosen + 1);
             }
         }
         Field::Text {
@@ -635,6 +673,33 @@ mod tests {
         handle(&mut page, &mut focus, Key::Right);
         assert_eq!(focus, Focus::Next);
         assert_eq!(handle(&mut page, &mut focus, Key::Escape), Outcome::Back);
+    }
+
+    #[test]
+    fn letters_and_pages_move_in_lists() {
+        let mut page = Page {
+            fields: vec![Field::Choice {
+                label: String::new(),
+                items: (0..25)
+                    .map(|index| item(["Alpha", "beta", "Gamma"][index % 3], None))
+                    .collect(),
+                chosen: 0,
+            }],
+            ..Page::default()
+        };
+        let mut focus = first_focus(&page);
+        let mut press = |key| {
+            handle(&mut page, &mut focus, key);
+            page.chosen(0)
+        };
+        assert_eq!(press(Key::Char('B')), 1);
+        assert_eq!(press(Key::Char('b')), 4);
+        assert_eq!(press(Key::Char('x')), 4);
+        assert_eq!(press(Key::PageDown), 14);
+        assert_eq!(press(Key::PageDown), 24);
+        assert_eq!(press(Key::Char('g')), 2, "it starts again at the top");
+        assert_eq!(press(Key::PageUp), 0);
+        assert_eq!(press(Key::End), 24);
     }
 
     #[test]

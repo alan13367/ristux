@@ -6,7 +6,11 @@ use std::{
     ops::Range,
     os::{
         fd::AsRawFd,
-        unix::{ffi::OsStrExt, fs::FileExt, process::CommandExt},
+        unix::{
+            ffi::OsStrExt,
+            fs::{FileExt, symlink},
+            process::CommandExt,
+        },
     },
     path::Path,
     process::{Command, Stdio},
@@ -17,7 +21,10 @@ use ristux_programs::{
     describe, disks,
 };
 
-use crate::disk_install::{self, BootImages, Installed, RANDOM_BYTES, Source, TABLE_BYTES};
+use crate::{
+    disk_install::{self, BootImages, Installed, RANDOM_BYTES, Source, TABLE_BYTES},
+    zones,
+};
 
 /// GRUB, for the disk that it goes to.
 const BOOT_FILES: &str = "/usr/lib/ristux-setup";
@@ -35,6 +42,8 @@ const READ_PARTITIONS: libc::c_ulong = 0x125f;
 #[derive(Clone, Debug, Default)]
 pub struct Settings {
     pub keyboard: String,
+    /// Such as `Europe/Madrid`.
+    pub zone: String,
     /// Such as `sda`.
     pub disk: String,
     /// Where on the disk in sectors, or None to erase all of it.
@@ -292,6 +301,10 @@ fn personalize(settings: &Settings, root: &Path) -> Result {
         "etc/vconsole.conf",
         format!("KEYMAP={}\n", settings.keyboard),
     )?;
+    let clock = root.join("etc/localtime");
+    fs::remove_file(&clock)
+        .and_then(|()| symlink(Path::new(zones::DIRECTORY).join(&settings.zone), &clock))
+        .map_err(failed("cannot set the time zone"))?;
     run(root, &["userdel", "-r", SAMPLE_USER], "")?;
     run(
         root,

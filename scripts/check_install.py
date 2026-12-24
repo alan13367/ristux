@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Installs Ristux on a virtual computer with keys, as a user would, and starts it.
 
-Usage: check_install.py uefi|beside|bios|cancel|answers MEDIUM [PICTURES]
+Usage: check_install.py uefi|beside|bios|cancel|answers|answers-beside MEDIUM [PICTURES]
 
 `uefi` starts from the image of a USB stick, with an NVMe disk beside another one. `beside` is the
 same, but the disk has another system, and Ristux goes into the free space after it. `bios` starts
 from the ISO, with a VirtIO disk. `cancel` stops at the last question. `answers` tries the system
-first, and then installs it from there, with a file that has all answers. The other disk, and all of
-them after `cancel`, must be as before. PICTURES is a directory for pictures of all pages.
+first, and then installs it from there, with a file that has all answers. `answers-beside` is the
+same on the disk of `beside`. The other disk, and all of them after `cancel`, must be as before. PICTURES is a directory for pictures of all pages.
 """
 
 import os
@@ -34,10 +34,11 @@ KEYS = {
     " ": "spc", "\n": "ret", "\t": "tab", "-": "minus", "/": "slash", ".": "dot", ";": "semicolon",
     "|": "shift-backslash", "_": "shift-minus", "=": "equal", "'": "apostrophe",
     "%": "shift-5", "*": "shift-8", "$": "shift-4", "?": "shift-slash", "\\": "backslash",
+    "(": "shift-9", ")": "shift-0", "+": "shift-equal",
 }
 ESCAPES = re.compile(r"\x1b(\[[0-9;?]*[A-Za-z]|[78=>c])")
 # A computer without help from the processor of this one is slow.
-WAIT = 120
+WAIT = int(os.environ.get("RISTUX_INSTALL_WAIT", "120"))
 START = time.monotonic()
 
 
@@ -142,6 +143,8 @@ class Computer:
                 return found
             is_lost = "kernel panic" in text or "The installation did not work" in text
             if is_lost or time.monotonic() > end or self.process.poll() is not None:
+                if self.process.poll() is None:
+                    self.picture(f"failed-{self.name}")
                 raise Failed(f"{self.name}: missing {pattern!r} after\n{text[-1500:]}")
             time.sleep(0.1)
 
@@ -175,12 +178,23 @@ def set_up(computer, disk, is_cancelled, is_beside):
     computer.picture("1-welcome")
     computer.type("\n")
     computer.expect("Which keyboard")
-    computer.key("home")
-    computer.type("\t")
+    # A letter goes to the next name: first that of the United Kingdom, then the United States.
+    computer.type("ee\t")
     computer.type("a-b/c")
     computer.expect("a-b/c")
     computer.picture("2-keyboard")
     computer.type("\n")
+    computer.expect("Where are you")
+    computer.expect("America/New York")
+    computer.type("xyz\n\n")
+    computer.expect("Choose a place")
+    computer.key("shift-tab")
+    for _ in range(3):
+        computer.key("backspace")
+    computer.type("eu madr")
+    computer.expect("Europe/Madrid")
+    computer.picture("2-zone")
+    computer.type("\n\n")
     computer.expect("Processor")
     computer.picture("3-computer")
     computer.type("\n")
@@ -213,7 +227,7 @@ def set_up(computer, disk, is_cancelled, is_beside):
     if is_cancelled:
         computer.type("yes\n")
         computer.expect(f"Type {disk} to go on")
-        for _ in range(6):
+        for _ in range(7):
             computer.key("esc")
             time.sleep(0.3)
         computer.expect("Welcome to Ristux")
@@ -238,7 +252,7 @@ def set_up(computer, disk, is_cancelled, is_beside):
     computer.wait_for_end()
 
 
-def answer(computer, disk):
+def answer(computer, disk, is_beside):
     """Installs without the pages, from a system that has changed since it was started."""
     computer.expect("Welcome to Ristux")
     computer.key("down")
@@ -249,12 +263,22 @@ def answer(computer, disk):
     computer.expect(r"alice@.*\$ ")
     computer.type("sudo touch /home/changed /etc/nologin\n")
     computer.expect(r"alice@.*\$ ")
-    answers = ["keyboard=us", f"disk={disk}", "erase=sdz", "user=bob", "host=ristux",
+    how = "beside" if is_beside else "erase"
+    answers = ["keyboard=us", "zone=Europe/Madrid", f"disk={disk}", f"{how}=sdz", "user=bob", "host=ristux",
                "password=secret", "then=poweroff"]
     computer.type(f"printf '%s\\n' {' '.join(answers)} | tee answers\n")
     computer.expect(r"then=poweroff\n")
     computer.type("sudo ristux-setup --answers answers\n")
-    computer.expect("erase= has to say the name of the disk")
+    computer.expect(f"{how}= has to say the name of the disk")
+    if is_beside:
+        computer.type(f"(cat answers; echo erase={disk}) | tee both | wc -l\n")
+        computer.type("sudo ristux-setup --answers both\n")
+        computer.expect("exclude each other")
+    else:
+        # This disk is empty, so there is nothing to be beside of.
+        computer.type(f"sed s/erase=sdz/beside={disk}/ answers | tee both | wc -l\n")
+        computer.type("sudo ristux-setup --answers both\n")
+        computer.expect("no free space that Ristux can use")
     computer.type(f"sed -i s/sdz/{disk}/ answers; sudo ristux-setup --answers answers\n")
     computer.expect("Copying the system")
     computer.expect("Ristux is installed on")
@@ -303,7 +327,10 @@ def use(work, arguments, is_uefi):
         computer.expect(r"\$ ")
         computer.type("id; pwd; hostname; loadkeys; ls /home; echo kept | tee note\n")
         computer.expect(r"uid=1000\(bob\).*sudo")
-        computer.expect("/home/bob\n(.*\n)*?ristux\n(.*\n)*?us \\((.*\n)*?bob\nkept\n")
+        computer.expect("/home/bob\n(.*\n)*?ristux\nus\nThere are: (.*\n)*?bob\nkept\n")
+        # `date` finds the zone by itself, and `bash` asks the C library.
+        computer.type("date +%Z; printf '%(%Z)T\\n' -1; readlink /etc/localtime\n")
+        computer.expect("\n(CES?T)\n\\1\n/usr/share/zoneinfo/Europe/Madrid\n")
         computer.picture("9-first-start")
         computer.type("sudo id -u\n")
         computer.expect("assword")
@@ -356,7 +383,8 @@ def check_files(disk):
 
 
 def main():
-    if len(sys.argv) not in (3, 4) or sys.argv[1] not in ("uefi", "beside", "bios", "cancel", "answers"):
+    modes = ("uefi", "beside", "bios", "cancel", "answers", "answers-beside")
+    if len(sys.argv) not in (3, 4) or sys.argv[1] not in modes:
         sys.exit(__doc__)
     mode, medium = sys.argv[1], pathlib.Path(sys.argv[2]).resolve()
     pictures = pathlib.Path(sys.argv[3]).resolve() if len(sys.argv) == 4 else None
@@ -370,7 +398,8 @@ def main():
             with open(path, "wb") as file:
                 file.write(precious)
                 file.truncate(size)
-        if mode == "beside":
+        is_beside = mode.endswith("beside")
+        if is_beside:
             add_other_system(disk, 64 << 30, work)
         before = others(disk)
         drive = lambda path, name: ["-drive", f"file={path},format=raw,if=none,id={name}"]
@@ -396,16 +425,16 @@ def main():
                      "-device", "usb-storage,drive=stick,bus=usb.0,bootindex=0"]
         computer = Computer(work, "setup", [*always, *disks, *start], pictures)
         try:
-            if mode == "answers":
-                answer(computer, name)
+            if mode.startswith("answers"):
+                answer(computer, name, is_beside)
             else:
-                set_up(computer, name, mode == "cancel", mode == "beside")
+                set_up(computer, name, mode == "cancel", is_beside)
         finally:
             computer.stop()
         if mode != "cancel":
             use(work, [*always, *disks], mode != "bios")
             check_files(disk)
-        if mode == "beside" and others(disk) != before:
+        if is_beside and others(disk) != before:
             raise Failed("the other system on the disk has changed")
         for path in (other, disk) if mode == "cancel" else (other,):
             with open(path, "rb") as file:

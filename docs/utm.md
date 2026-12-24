@@ -45,7 +45,7 @@ CD drive instead.
 The setup can use a whole disk, which **erases everything on it**, or only the free space
 beside other systems, if the computer starts with UEFI.
 
-1. Choose *Install Ristux*, and then the keyboard. The next page shows what was found in the
+1. Choose *Install Ristux*, then the keyboard, and then the time zone. The next page shows what was found in the
    computer.
 2. Choose the disk, and enter a user name, a name for the computer, and a password.
 3. The last page shows everything again. Type the name of the disk, for example `sda`, to
@@ -55,7 +55,8 @@ beside other systems, if the computer starts with UEFI.
 To check the result, log in and run `df` and `rustc --version`.
 
 The installed system keeps the layout of the keyboard. Later, change it with `loadkeys us` as
-root; there are also `es` and `es-mac`.
+root; without a name it lists all layouts. The time zone is the link `/etc/localtime`, as on
+Linux: `ln -sf /usr/share/zoneinfo/Europe/Madrid /etc/localtime` changes it.
 
 To paste text, add a serial device to the virtual machine and paste in its window:
 it is connected to the same shell as the screen.

@@ -7,8 +7,11 @@ mod computer;
 #[path = "../../../../userland/src/disk_install/mod.rs"]
 mod disk_install;
 mod install;
+#[path = "../../../../userland/src/keyboards.rs"]
+mod keyboards;
 mod pages;
 mod screen;
+mod zones;
 
 use std::{
     fs,
@@ -21,6 +24,7 @@ use ristux_programs::describe;
 
 use computer::Disk;
 use install::Settings;
+use keyboards::{KEYBOARDS, Keyboard};
 use pages::{Direction, Event, Field, Item, Mark, Page, Row, ask, show_progress};
 use screen::Screen;
 
@@ -29,20 +33,13 @@ Usage: ristux-setup [--answers FILE]
 Try or install Ristux, on a computer that was started from the installer.
 
       --answers FILE  install without questions. The file has lines with
-                      keyboard=, disk=, erase= with the name of the disk again,
+                      keyboard=, zone=, disk=, erase= with the name of the disk again,
                       user=, host=, password=, and then=restart or poweroff.
                       beside=, with the name of the disk instead of erase=,
                       uses only its free space
       --help          display this help and exit
       --version       output version information and exit
 ";
-
-/// The layouts of the kernel, by the names that `loadkeys` has for them.
-const KEYBOARDS: [(&str, &str); 3] = [
-    ("us", "English (US)"),
-    ("es", "Spanish"),
-    ("es-mac", "Spanish, on a keyboard of Apple"),
-];
 
 /// Tells `init` to start a session, instead of this program again.
 const TRY: u8 = 10;
@@ -94,7 +91,8 @@ fn check_start() -> Result<(), String> {
 fn follow(path: &str) -> Result<u8, String> {
     let text = fs::read_to_string(path).map_err(|err| format!("{path}: {}", describe(&err)))?;
     let mut settings = Settings {
-        keyboard: keyboard().unwrap_or_else(|| KEYBOARDS[0].0.to_owned()),
+        keyboard: keyboard().unwrap_or_default(),
+        zone: "Etc/UTC".to_owned(),
         host: "ristux".to_owned(),
         ..Settings::default()
     };
@@ -106,6 +104,7 @@ fn follow(path: &str) -> Result<u8, String> {
         let (name, value) = line.split_once('=').ok_or(format!("no answer: {line}"))?;
         let place = match name {
             "keyboard" => &mut settings.keyboard,
+            "zone" => &mut settings.zone,
             "disk" => &mut settings.disk,
             "erase" => &mut erase,
             "beside" => &mut beside,
@@ -117,16 +116,26 @@ fn follow(path: &str) -> Result<u8, String> {
         };
         value.clone_into(place);
     }
-    let is_known = |name: &str| KEYBOARDS.iter().any(|(known, _)| *known == name);
-    let problem = if !computer::disks()
-        .iter()
-        .any(|disk| disk.name == settings.disk)
-    {
+    let disks = computer::disks();
+    let is_beside = !beside.is_empty();
+    // Only places that the pages would offer, too.
+    let place = places(&disks)
+        .into_iter()
+        .find(|place| place.disk == settings.disk && place.space.is_some() == is_beside);
+    let problem = if !disks.iter().any(|disk| disk.name == settings.disk) {
         "no such disk"
-    } else if erase != settings.disk {
+    } else if is_beside && !erase.is_empty() {
+        "erase= and beside= exclude each other"
+    } else if is_beside && beside != settings.disk {
+        "beside= has to say the name of the disk"
+    } else if !is_beside && erase != settings.disk {
         "erase= has to say the name of the disk"
-    } else if !is_known(&settings.keyboard) {
+    } else if place.is_none() {
+        "the disk has no free space that Ristux can use"
+    } else if find_keyboard(&settings.keyboard).is_none() {
         "no such keyboard"
+    } else if !zones::all().contains(&settings.zone) {
+        "no such time zone"
     } else if !install::is_user_name(&settings.user) || settings.user == "root" {
         "user= has no name for a user"
     } else if !install::is_host_name(&settings.host) {
@@ -139,6 +148,7 @@ fn follow(path: &str) -> Result<u8, String> {
     if !problem.is_empty() {
         return Err(problem.to_owned());
     }
+    settings.space = place.and_then(|place| place.space);
     let mut last = String::new();
     install::install(&settings, &mut |what, _| {
         if what != last {
@@ -181,6 +191,10 @@ fn keyboard() -> Option<String> {
         .unwrap_or(name.len());
     let name = str::from_utf8(&name[..end]).ok()?;
     (result >= 0).then(|| name.to_owned())
+}
+
+fn find_keyboard(name: &str) -> Option<&'static Keyboard> {
+    KEYBOARDS.iter().find(|keyboard| keyboard.name == name)
 }
 
 fn set_keyboard(name: &str) {
@@ -274,7 +288,7 @@ fn talk() -> Result<u8, String> {
     let mut talk = Talk {
         screen,
         settings: Settings {
-            keyboard: keyboard().unwrap_or_else(|| KEYBOARDS[0].0.to_owned()),
+            keyboard: keyboard().unwrap_or_default(),
             host: "ristux".to_owned(),
             ..Settings::default()
         },
@@ -325,6 +339,7 @@ impl Talk {
     fn install(&mut self) {
         let steps = [
             Self::ask_keyboard,
+            Self::ask_zone,
             Self::show_computer,
             Self::check_network,
             Self::ask_disk,
@@ -358,13 +373,16 @@ impl Talk {
     }
 
     fn ask_keyboard(&mut self, _: Direction) -> Direction {
-        let current = &self.settings.keyboard;
-        let chosen = KEYBOARDS.iter().position(|(name, _)| name == current);
-        let items = KEYBOARDS.iter().map(|(_, title)| item(title, ""));
+        let before = find_keyboard(&self.settings.keyboard);
+        let chosen = KEYBOARDS
+            .iter()
+            .position(|keyboard| keyboard.name == self.settings.keyboard);
+        let items = KEYBOARDS.iter().map(|keyboard| item(keyboard.title, ""));
         let mut page = Self::page(
             0,
             "Which keyboard do you have?",
-            "The layout changes at once. Type something below to see whether it is right.",
+            "The layout changes at once. A letter goes to the next name that starts with it. Type \
+             something below to see whether it is right.",
             vec![
                 choice(items.collect(), chosen.unwrap_or(0)),
                 Field::text("Try it here", "", "for example: @ # - _ / \\ | ~ ñ"),
@@ -372,12 +390,65 @@ impl Talk {
         );
         let direction = ask(&mut self.screen, &mut page, |page, event| {
             if event == Event::Changed(0) {
-                set_keyboard(KEYBOARDS[page.chosen(0)].0);
+                set_keyboard(KEYBOARDS[page.chosen(0)].name);
             }
         });
-        KEYBOARDS[page.chosen(0)]
-            .0
-            .clone_into(&mut self.settings.keyboard);
+        let keyboard = &KEYBOARDS[page.chosen(0)];
+        keyboard.name.clone_into(&mut self.settings.keyboard);
+        // The best guess, until the user chooses something else.
+        let zone = &mut self.settings.zone;
+        if zone.is_empty() || before.is_some_and(|before| before.zone == zone) {
+            keyboard.zone.clone_into(zone);
+        }
+        direction
+    }
+
+    fn ask_zone(&mut self, _: Direction) -> Direction {
+        /// The list, with the zone in it if it fits what is searched.
+        fn list(all: &[String], wanted: &str, zone: &str) -> Field {
+            let fitting: Vec<&String> = zones::search(all, wanted).collect();
+            let chosen = fitting.iter().position(|name| *name == zone);
+            let items = fitting.iter().map(|name| item(&zones::title(name), ""));
+            let mut items: Vec<Item> = items.collect();
+            if items.is_empty() {
+                items.push(Item {
+                    problem: Some("Try a larger city nearby.".to_owned()),
+                    ..item("No place has this name", "")
+                });
+            }
+            choice(items, chosen.unwrap_or(0))
+        }
+        fn show_time(page: &mut Page, zone: &str) {
+            let time = zones::time_in(zone);
+            page.text = format!("Type a part of a name to search. There it is {time} now.");
+        }
+        fn chosen(page: &Page, all: &[String]) -> Option<String> {
+            zones::search(all, page.typed(0))
+                .nth(page.chosen(1))
+                .cloned()
+        }
+        let all = zones::all();
+        let mut zone = self.settings.zone.clone();
+        let fields = vec![
+            Field::text("Search", "", "a large city, such as Madrid"),
+            list(&all, "", &zone),
+        ];
+        let mut page = Self::page(1, "Where are you?", "", fields);
+        show_time(&mut page, &zone);
+        let direction = ask(&mut self.screen, &mut page, |page, event| {
+            if event == Event::Changed(0) {
+                page.fields[1] = list(&all, page.typed(0), &zone);
+            }
+            match chosen(page, &all) {
+                Some(new) => zone = new,
+                None if event == Event::Next => {
+                    page.problem = Some("Choose a place from the list.".to_owned());
+                }
+                None => {}
+            }
+            show_time(page, &zone);
+        });
+        self.settings.zone = zone;
         direction
     }
 
@@ -390,7 +461,7 @@ impl Talk {
             (0, _) => "Ristux has no driver yet for what is marked below. The rest works.",
             _ => "Something does not work. You can install Ristux without it.",
         };
-        let mut page = Self::page(1, "This computer", text, vec![Field::Table(rows)]);
+        let mut page = Self::page(2, "This computer", text, vec![Field::Table(rows)]);
         // What is plugged in now shows up, too.
         ask(&mut self.screen, &mut page, |page, event| {
             if event == Event::Tick {
@@ -463,7 +534,7 @@ impl Talk {
                 None => vec![table(items)],
             };
         }
-        let mut page = Self::page(3, "Where should Ristux go?", "", Vec::new());
+        let mut page = Self::page(4, "Where should Ristux go?", "", Vec::new());
         let wanted = Place {
             disk: self.settings.disk.clone(),
             space: self.settings.space.clone(),
@@ -493,7 +564,7 @@ impl Talk {
     fn ask_user(&mut self, _: Direction) -> Direction {
         let settings = &self.settings;
         let mut page = Self::page(
-            4,
+            5,
             "Who will use this computer?",
             "This user can also change the system, with the command sudo.",
             vec![
@@ -539,16 +610,19 @@ impl Talk {
         let Some(disk) = disk else {
             return Direction::Back;
         };
-        let title = KEYBOARDS
-            .iter()
-            .find(|(name, _)| *name == settings.keyboard);
+        let keyboard = find_keyboard(&settings.keyboard);
         let row = |mark, name: &str, detail: &str| Row {
             mark,
             name: name.to_owned(),
             detail: detail.to_owned(),
         };
         let mut rows = vec![
-            row(Mark::None, "Keyboard", title.map_or("", |(_, title)| title)),
+            row(
+                Mark::None,
+                "Keyboard",
+                keyboard.map_or("", |keyboard| keyboard.title),
+            ),
+            row(Mark::None, "Time zone", &zones::title(&settings.zone)),
             row(Mark::None, "User", &settings.user),
             row(Mark::None, "Computer", &settings.host),
             row(Mark::None, "Disk", &disk.title()),
@@ -575,7 +649,7 @@ impl Talk {
             }
         };
         let mut page = Self::page(
-            5,
+            6,
             "Ready to install",
             "This is the last question. Nothing has been written yet.",
             vec![Field::Table(rows), Field::text(&question, "", "")],
