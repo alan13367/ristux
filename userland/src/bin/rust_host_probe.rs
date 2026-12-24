@@ -1124,10 +1124,7 @@ fn check_host_platform_syscalls() -> bool {
     if sys::sysinfo(&mut info as *mut sys::SysInfo) < 0 {
         return fail(b"host platform syscalls");
     }
-    let total_ram = read_le_u64(&info.bytes, 32);
-    let free_ram = read_le_u64(&info.bytes, 40);
-    let mem_unit = read_le_u32(&info.bytes, 104);
-    if total_ram == 0 || free_ram == 0 || free_ram > total_ram || mem_unit != 1 {
+    if info.free_ram == 0 || info.free_ram > info.total_ram || info.mem_unit != 1 {
         return fail(b"host platform syscalls");
     }
 

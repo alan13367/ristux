@@ -133,6 +133,8 @@ pub enum VfsError {
     NameTooLong,
     NoSpace,
     TooLarge,
+    /// Larger than the process may make a file (`RLIMIT_FSIZE`).
+    OverLimit,
     OutOfMemory,
     BrokenPipe,
     NotSeekable,
@@ -171,7 +173,7 @@ impl fmt::Display for VfsError {
             Self::TooManySymlinks => "too many levels of symbolic links",
             Self::NameTooLong => "file name too long",
             Self::NoSpace => "no space left on device",
-            Self::TooLarge => "file too large",
+            Self::TooLarge | Self::OverLimit => "file too large",
             Self::OutOfMemory => "out of memory",
             Self::BrokenPipe => "broken pipe",
             Self::NotSeekable => "illegal seek",

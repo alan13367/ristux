@@ -72,6 +72,10 @@ impl MappedFile {
         self.file.read_at(offset, output)
     }
 
+    pub fn size(&self) -> FsResult<u64> {
+        with_vfs(|vfs| Ok(vfs.info(self.node)?.size))
+    }
+
     /// Makes sure that a page is in the cache, and stays there as long as the caller has
     /// it. Returns `None` for a page after the end of the file.
     pub fn load(&self, index: u64) -> FsResult<Option<Page>> {
@@ -218,6 +222,12 @@ impl Vfs {
         input: &[u8],
     ) -> FsResult<usize> {
         let old_size = self.info(node)?.size;
+        let limit = process::file_size_limit();
+        if offset >= limit && !input.is_empty() {
+            return Err(VfsError::OverLimit);
+        }
+        let allowed = usize::try_from(limit.saturating_sub(offset)).unwrap_or(usize::MAX);
+        let input = &input[..input.len().min(allowed)];
         let count = self.volume_mut(node)?.write(node.ino, offset, input)?;
         self.has_grown(node, old_size)?;
         let key = self.key(node)?;
@@ -246,6 +256,9 @@ impl Vfs {
 
     pub(super) fn set_file_size(&mut self, node: NodeRef, size: u64) -> FsResult<()> {
         let old_size = self.info(node)?.size;
+        if size > old_size && size > process::file_size_limit() {
+            return Err(VfsError::OverLimit);
+        }
         self.volume_mut(node)?.set_size(node.ino, size)?;
         if size >= old_size {
             return self.has_grown(node, old_size);
@@ -261,6 +274,9 @@ impl Vfs {
     /// Gives blocks to a part of a file.
     pub(super) fn allocate_file(&mut self, node: NodeRef, start: u64, end: u64) -> FsResult<u64> {
         let old_size = self.info(node)?.size;
+        if end > old_size && end > process::file_size_limit() {
+            return Err(VfsError::OverLimit);
+        }
         let result = self.volume_mut(node)?.allocate(node.ino, start, end);
         self.has_grown(node, old_size)?;
         result

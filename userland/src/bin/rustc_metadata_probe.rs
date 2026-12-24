@@ -217,7 +217,7 @@ fn free_ram_bytes() -> Option<usize> {
     if sys::sysinfo(&mut info as *mut sys::SysInfo) < 0 {
         return None;
     }
-    Some(read_le_u64(&info.bytes, 40) as usize)
+    Some(info.free_ram as usize)
 }
 
 fn diagnostic_snapshot(label: &[u8]) {

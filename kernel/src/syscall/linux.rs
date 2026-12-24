@@ -281,8 +281,6 @@ const EINPROGRESS: i64 = -115;
 /// The call waited and got a signal. Programs never see these two.
 const RESTART: i64 = -512;
 const RESTART_WITHOUT_HANDLER: i64 = -514;
-const RLIMIT_CORE: i32 = 4;
-const RLIMIT_NOFILE: i32 = 7;
 const AT_FDCWD: i32 = -100;
 const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
 const AT_EACCESS: i32 = 0x200;
@@ -382,6 +380,13 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
     let a5 = frame.r9;
 
     let result: Result<u64, i64> = match nr {
+        #[cfg(feature = "broken-calls")]
+        process::BREAK_CALL => {
+            process::break_call(a0);
+            Ok(0)
+        }
+        #[cfg(feature = "broken-calls")]
+        _ if process::is_broken(nr) => Ok(0),
         NR_write => files::write(a0 as usize, a1 as usize, a2 as usize),
         NR_read => files::read(a0 as usize, a1 as usize, a2 as usize),
         NR_pread64 => files::pread(a0 as usize, a1 as usize, a2 as usize, a3 as i64),
@@ -486,7 +491,8 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_sync => files::sync(),
         NR_truncate => files::truncate(a0 as usize, a1 as i64),
         NR_ftruncate => files::ftruncate(a0 as usize, a1 as i64),
-        NR_getdents | NR_getdents64 => files::getdents64(a0 as usize, a1 as usize, a2 as usize),
+        NR_getdents => files::getdents(a0 as usize, a1 as usize, a2 as usize, true),
+        NR_getdents64 => files::getdents(a0 as usize, a1 as usize, a2 as usize, false),
         NR_setpgid => linux_setpgid(a0 as i64, a1 as i64),
         NR_getpgrp => Ok(process::current_pgrp().unwrap_or(0)),
         NR_setsid => linux_setsid(),
@@ -630,7 +636,7 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_fadvise64 => files::fadvise(a0 as usize, a1 as i64, a3 as i32),
         NR_set_robust_list => linux_set_robust_list(a0 as usize, a1 as usize),
         NR_get_robust_list => linux_get_robust_list(a0 as i64, a1 as usize, a2 as usize),
-        NR_prlimit64 => linux_prlimit64(a0 as i64, a1 as i32, a2 as usize, a3 as usize),
+        NR_prlimit64 => linux_prlimit64(a0 as i32, a1 as i32, a2 as usize, a3 as usize),
         NR_getcpu => linux_getcpu(a0 as usize, a1 as usize),
         NR_copy_file_range => files::copy_file_range(
             a0 as usize,
@@ -901,6 +907,7 @@ fn linux_ristux_thread_create(
 fn map_fork_error(err: process::ForkError) -> i64 {
     match err {
         process::ForkError::NoSuchProcess => ESRCH,
+        process::ForkError::TooMany => EAGAIN,
         process::ForkError::OutOfMemory => ENOMEM,
     }
 }
@@ -1072,32 +1079,45 @@ fn linux_getgroups(size: usize, list_ptr: usize) -> Result<u64, i64> {
 }
 
 fn linux_getrlimit(resource: i32, rlim_ptr: usize) -> Result<u64, i64> {
-    let (cur, max) = current_rlimit(resource)?;
-    write_rlimit(rlim_ptr, cur, max)?;
+    linux_prlimit64(0, resource, 0, rlim_ptr)
+}
+
+fn linux_setrlimit(resource: i32, rlim_ptr: usize) -> Result<u64, i64> {
+    let new = read_rlimit(rlim_ptr)?;
+    let resource = process::Resource::from_number(resource).ok_or(EINVAL)?;
+    process::set_limit(None, resource, new).map_err(map_limit_error)?;
     Ok(0)
 }
 
 fn linux_prlimit64(
-    pid: i64,
+    pid: i32,
     resource: i32,
     new_rlim_ptr: usize,
     old_rlim_ptr: usize,
 ) -> Result<u64, i64> {
-    if pid < 0 {
-        return Err(EINVAL);
+    let resource = process::Resource::from_number(resource).ok_or(EINVAL)?;
+    let pid = match pid {
+        0 => None,
+        pid => Some(u64::try_from(pid).map_err(|_| ESRCH)?),
+    };
+    let old = if new_rlim_ptr != 0 {
+        process::set_limit(pid, resource, read_rlimit(new_rlim_ptr)?)
+    } else {
+        process::limit(pid, resource)
     }
-    if pid != 0 && Some(pid as u64) != process::current_pid() {
-        return Err(ESRCH);
-    }
-    let (old_cur, old_max) = current_rlimit(resource)?;
+    .map_err(map_limit_error)?;
     if old_rlim_ptr != 0 {
-        write_rlimit(old_rlim_ptr, old_cur, old_max)?;
-    }
-    if new_rlim_ptr != 0 {
-        let (cur, max) = read_rlimit(new_rlim_ptr)?;
-        set_rlimit_value(resource, cur, max)?;
+        write_rlimit(old_rlim_ptr, old)?;
     }
     Ok(0)
+}
+
+fn map_limit_error(err: process::LimitError) -> i64 {
+    match err {
+        process::LimitError::NoSuchProcess => ESRCH,
+        process::LimitError::PermissionDenied => EPERM,
+        process::LimitError::Invalid => EINVAL,
+    }
 }
 
 fn linux_getcpu(cpu_ptr: usize, node_ptr: usize) -> Result<u64, i64> {
@@ -1121,51 +1141,32 @@ fn linux_sysinfo(info_ptr: usize) -> Result<u64, i64> {
     out[0..8].copy_from_slice(&uptime.to_le_bytes());
     out[32..40].copy_from_slice(&(total_ram as u64).to_le_bytes());
     out[40..48].copy_from_slice(&(free_ram as u64).to_le_bytes());
-    out[80..82].copy_from_slice(&1u16.to_le_bytes());
+    // Loads are fractions of 65536.
+    for (index, load) in crate::sched::loads().into_iter().enumerate() {
+        out[8 + index * 8..][..8].copy_from_slice(&(load * 65536 / 100).to_le_bytes());
+    }
+    let threads = process::stats().thread_count.min(usize::from(u16::MAX)) as u16;
+    out[80..82].copy_from_slice(&threads.to_le_bytes());
     out[104..108].copy_from_slice(&1u32.to_le_bytes());
     uaccess::write_bytes(info_ptr, &out)?;
     Ok(0)
 }
 
-fn linux_setrlimit(resource: i32, rlim_ptr: usize) -> Result<u64, i64> {
-    let (cur, max) = read_rlimit(rlim_ptr)?;
-    set_rlimit_value(resource, cur, max)
+fn read_rlimit(rlim_ptr: usize) -> Result<process::Limit, i64> {
+    let mut now = [0; 8];
+    let mut highest = [0; 8];
+    uaccess::read_bytes(rlim_ptr, &mut now)?;
+    uaccess::read_bytes(rlim_ptr.wrapping_add(8), &mut highest)?;
+    Ok(process::Limit {
+        now: u64::from_le_bytes(now),
+        highest: u64::from_le_bytes(highest),
+    })
 }
 
-fn current_rlimit(resource: i32) -> Result<(u64, u64), i64> {
-    match resource {
-        RLIMIT_CORE => Ok((0, 0)),
-        RLIMIT_NOFILE => process::current_nofile_limit().ok_or(ESRCH),
-        _ => Err(EINVAL),
-    }
-}
-
-fn set_rlimit_value(resource: i32, cur: u64, max: u64) -> Result<u64, i64> {
-    match resource {
-        RLIMIT_CORE if cur == 0 && max == 0 => Ok(0),
-        RLIMIT_CORE => Err(EINVAL),
-        RLIMIT_NOFILE => process::set_current_nofile_limit(cur, max)
-            .map(|_| 0)
-            .map_err(|_| EINVAL),
-        _ => Err(EINVAL),
-    }
-}
-
-fn read_rlimit(rlim_ptr: usize) -> Result<(u64, u64), i64> {
-    let bytes = uaccess::read_array::<16>(rlim_ptr)?;
-    let cur = u64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]);
-    let max = u64::from_le_bytes([
-        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-    ]);
-    Ok((cur, max))
-}
-
-fn write_rlimit(rlim_ptr: usize, cur: u64, max: u64) -> Result<(), i64> {
+fn write_rlimit(rlim_ptr: usize, limit: process::Limit) -> Result<(), i64> {
     let mut out = [0u8; 16];
-    out[0..8].copy_from_slice(&cur.to_le_bytes());
-    out[8..16].copy_from_slice(&max.to_le_bytes());
+    out[0..8].copy_from_slice(&limit.now.to_le_bytes());
+    out[8..16].copy_from_slice(&limit.highest.to_le_bytes());
     uaccess::write_bytes(rlim_ptr, &out)?;
     Ok(())
 }

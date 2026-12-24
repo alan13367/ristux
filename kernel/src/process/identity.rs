@@ -1,6 +1,6 @@
 //! User, groups, and limits of the current process.
 
-use super::{MAX_FDS, Pid, current_pid, with_current, with_current_read, with_table};
+use super::{Pid, current_pid, with_current, with_current_read, with_table};
 
 pub fn current_uid() -> u32 {
     with_current_read(|p| p.credentials.uid).unwrap_or(0)
@@ -215,20 +215,4 @@ pub fn set_current_umask(mask: u16) -> u16 {
         old
     })
     .unwrap_or(0o022)
-}
-
-pub fn current_nofile_limit() -> Option<(u64, u64)> {
-    with_current_read(|p| (p.rlimit_nofile_cur, p.rlimit_nofile_max))
-}
-
-pub fn set_current_nofile_limit(cur: u64, max: u64) -> Result<(), ()> {
-    with_current(|p| {
-        if cur > max || max > MAX_FDS as u64 {
-            return Err(());
-        }
-        p.rlimit_nofile_cur = cur;
-        p.rlimit_nofile_max = max;
-        Ok(())
-    })
-    .unwrap_or(Err(()))
 }

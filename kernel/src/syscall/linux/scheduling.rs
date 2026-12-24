@@ -56,6 +56,11 @@ fn is_root() -> bool {
     process::current_euid() == 0
 }
 
+/// Whether a thread may get a better nice value than it has.
+fn may_have(thread: &FoundThread, nice: i8) -> bool {
+    is_root() || (20 - i64::from(nice)) as u64 <= thread.best_nice
+}
+
 /// Returns the best nice value as 20 to -19 turned into 0 to 40, so that no result looks
 /// like an error. The C library turns it back.
 pub(super) fn getpriority(which: i32, who: i32) -> Result<u64, i64> {
@@ -74,7 +79,7 @@ pub(super) fn setpriority(which: i32, who: i32, nice: i32) -> Result<u64, i64> {
         let old = sched::parameters(&thread.handle);
         if !thread.is_own {
             result = Err(EPERM);
-        } else if nice < old.nice && !is_root() {
+        } else if nice < old.nice && !may_have(&thread, nice) {
             result = Err(EACCES);
         } else {
             sched::set_parameters(&thread.handle, Parameters { nice, ..old });
@@ -134,8 +139,11 @@ pub(super) fn sched_setscheduler(tid: i32, policy: Option<i32>, param: usize) ->
     if !valid.contains(&priority) {
         return Err(EINVAL);
     }
-    let gets_more = new.is_real_time() && (old.policy != new.policy || new.priority > old.priority)
-        || old.policy == Policy::Idle && new.policy != Policy::Idle
+    let allowed = thread.best_priority;
+    let gets_more = new.is_real_time()
+        && (old.policy != new.policy && allowed == 0
+            || new.priority > old.priority && u64::from(new.priority) > allowed)
+        || old.policy == Policy::Idle && new.policy != Policy::Idle && !may_have(&thread, old.nice)
         || old.resets_on_fork && !new.resets_on_fork;
     if !thread.is_own || gets_more && !is_root() {
         return Err(EPERM);

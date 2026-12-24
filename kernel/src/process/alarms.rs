@@ -1,5 +1,5 @@
-//! Alarms of programs. A thread of the kernel sends their signals, and wakes those who
-//! wait for a timer.
+//! Alarms of programs. A thread of the kernel sends their signals, wakes those who wait
+//! for a timer, and looks whether programs have used up their time.
 
 use super::{Pid, Process, ProcessState, ProcessTable, with_current, with_table};
 use crate::{
@@ -50,7 +50,9 @@ impl ProcessTable {
                 // Those that nobody noticed are left out.
                 let missed = (now - alarm.at) / alarm.interval;
                 Alarm {
-                    at: alarm.at + (missed + 1) * alarm.interval,
+                    at: alarm
+                        .at
+                        .saturating_add((missed + 1).saturating_mul(alarm.interval)),
                     ..alarm
                 }
             });
@@ -96,10 +98,12 @@ extern "C" fn watch(_: usize) {
         let now = uptime_nanos();
         let alarm = with_table(|table| {
             table.send_alarms(now);
-            table.next_alarm()
+            table.check_cpu_times(now);
+            [table.next_alarm(), table.next_cpu_check()]
         });
         let next = alarm
             .into_iter()
+            .flatten()
             .chain(crate::fs::timer::announce(now))
             .min();
         let result = sched::wait_for(&[Event::Alarm], next, || {

@@ -129,6 +129,10 @@ pub(super) fn errno(err: VfsError) -> i64 {
         VfsError::NameTooLong => ENAMETOOLONG,
         VfsError::NoSpace => ENOSPC,
         VfsError::TooLarge => EFBIG,
+        VfsError::OverLimit => {
+            process::raise(crate::signal::Signal::Xfsz);
+            EFBIG
+        }
         VfsError::OutOfMemory => ENOMEM,
         VfsError::BrokenPipe => EPIPE,
         VfsError::NotSeekable => ESPIPE,
@@ -983,8 +987,9 @@ pub(super) fn readlink(dirfd: i32, path_ptr: usize, buf: usize, len: usize) -> R
     Ok(count as u64)
 }
 
-pub(super) fn getdents64(fd: usize, dirp: usize, count: usize) -> Result<u64, i64> {
-    const HEADER: usize = 19;
+/// With `is_old`, the entries are as `getdents` has them: the type is in the last byte.
+pub(super) fn getdents(fd: usize, dirp: usize, count: usize, is_old: bool) -> Result<u64, i64> {
+    let header = if is_old { 18 } else { 19 };
 
     let file = file(fd)?;
     uaccess::check_write(dirp, count.min(MAX_TRANSFER))?;
@@ -993,7 +998,7 @@ pub(super) fn getdents64(fd: usize, dirp: usize, count: usize) -> Result<u64, i6
     let mut is_too_small = false;
     file.read_directory(|entry, next| {
         let name = entry.name.as_bytes();
-        let len = align8(HEADER + name.len() + 1);
+        let len = align8(header + name.len() + 1 + usize::from(is_old));
         let Some(slot) = out.get_mut(written..written + len) else {
             is_too_small = written == 0;
             return false;
@@ -1003,8 +1008,8 @@ pub(super) fn getdents64(fd: usize, dirp: usize, count: usize) -> Result<u64, i6
         slot[8..16].copy_from_slice(&next.to_le_bytes());
         slot[16..18].copy_from_slice(&(len as u16).to_le_bytes());
         // The type is the same number as in the mode, without the permissions.
-        slot[18] = (file_type(entry.kind) >> 12) as u8;
-        slot[HEADER..HEADER + name.len()].copy_from_slice(name);
+        slot[if is_old { len - 1 } else { 18 }] = (file_type(entry.kind) >> 12) as u8;
+        slot[header..header + name.len()].copy_from_slice(name);
         written += len;
         true
     })

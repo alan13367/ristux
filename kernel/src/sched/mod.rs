@@ -10,6 +10,7 @@
 //! Locks are taken in this order: process table, `wait`, `timer`, one run queue, and
 //! the `entity` of a thread. Nobody holds the locks of two run queues.
 
+mod load;
 mod queue;
 mod stack;
 mod thread;
@@ -24,7 +25,9 @@ use core::{
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
 };
 
+pub use load::{loads, running};
 pub use queue::{Parameters, Policy, ROUND_ROBIN_SLICE, SLICE};
+pub use stack::PAGES as STACK_FRAMES;
 pub use thread::Thread;
 pub use wait::{
     Event, WaitError, changes, notify, notify_one, notify_some, sleep_until, wait_for,
@@ -846,6 +849,7 @@ pub fn handle_timer(drive_devices: impl FnOnce()) {
         if now >= DEVICES_AT.load(Ordering::Relaxed) || !interrupts::uses_apic() {
             DEVICES_AT.store(now + DEVICE_TIME, Ordering::Relaxed);
             drive_devices();
+            load::update(now);
         }
         set_timer(DEVICES_AT.load(Ordering::Relaxed));
     }

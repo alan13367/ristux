@@ -32,10 +32,10 @@ Two Rust targets produce Ristux programs:
 | --- | --- |
 | `0x40000000` | Small functions of the kernel; see "Processes and Threads" |
 | `0x40100000` | Program image of in-tree tools |
-| up to `0x70000000` | Program images, wherever they are linked to |
-| from `0x70000000` | `brk` heap, which ends at the next mapping |
+| up to `0x100000000000` | Program images, wherever they are linked to |
+| from `0x70000000`, or the end of a larger program | `brk` heap, which ends at the next mapping |
 | from `0x100000000000` | Mappings for which the program does not choose the address |
-| the last 16 MiB before `0x7ffffffff000` | Stack |
+| before `0x7ffffffff000` | Stack, 16 MiB unless `RLIMIT_STACK` says otherwise |
 
 A program can map anything between `0x40000000` and `0x7ffffffff000`. Lower addresses,
 such as 0, always give a page fault.
@@ -62,6 +62,31 @@ File descriptors `0`, `1`, and `2` are initialized for interactive processes.
 Descriptors are inherited across `fork` and preserved across `execve`. Files,
 pipes, sockets, timers, and counters all use the same table, with 1024 entries at
 first and 4096 at most (`RLIMIT_NOFILE`).
+
+`execve` checks a program before it replaces the old one. `ENOEXEC` means that the file
+is no program for this system: not `ET_EXEC`, for another machine, damaged, or shorter
+than its headers say. Scripts can name other scripts, up to five times; after that, the
+result is `ELOOP`.
+
+## Limits
+
+All 16 limits of Linux can be read and set. Children and new programs inherit them. Only
+root can raise the highest value of a limit (`EPERM`). `prlimit64` also works for other
+processes of the same user, and for root for all. The shell has `ulimit`.
+
+| Limit | At the start | What happens |
+| --- | --- | --- |
+| `RLIMIT_CPU` | none | `SIGXCPU` every second from the limit on, `SIGKILL` at the highest value |
+| `RLIMIT_FSIZE` | none | Writing up to the limit works; then `EFBIG` and `SIGXFSZ` |
+| `RLIMIT_DATA` | none | `ENOMEM` for private memory that can be changed, including the heap |
+| `RLIMIT_STACK` | 16 MiB | The size of the stack of the next program, from 256 KiB to 1 GiB. Arguments get a quarter of it, up to 2 MiB. |
+| `RLIMIT_NPROC` | by memory | `EAGAIN` when the user has this many threads. Does not apply to root. |
+| `RLIMIT_NOFILE` | 1024, highest 4096 | `EMFILE`; descriptors are below it |
+| `RLIMIT_AS` | none | `ENOMEM` for all memory apart from the first stack |
+| `RLIMIT_NICE`, `RLIMIT_RTPRIO` | 0 | How far `setpriority` and `sched_setscheduler` work without root |
+| `RLIMIT_CORE`, `RLIMIT_MEMLOCK`, `RLIMIT_MSGQUEUE` | 0, none, none | Kept, but what they limit does not exist |
+| `RLIMIT_RSS`, `RLIMIT_LOCKS`, `RLIMIT_SIGPENDING` | none | Kept, but without effect; the first two are the same on Linux |
+| `RLIMIT_RTTIME` | none | Cannot be set |
 
 ## Users and Permissions
 
@@ -98,7 +123,7 @@ They are preempted by timer interrupts and may also yield with `sched_yield`.
 
 Threads share a CPU by weight, which follows from the `nice` value as on Linux: 0 gets
 three times as much as 5. `SCHED_BATCH` and `SCHED_IDLE` work as well. `SCHED_FIFO` and
-`SCHED_RR` come before all of these and need root. If others wait, they leave them 10 ms
+`SCHED_RR` come before all of these and need root or `RLIMIT_RTPRIO`. If others wait, they leave them 10 ms
 of every 200 ms. Children and new threads inherit the policy, the `nice` value, and the
 allowed CPUs, unless `SCHED_RESET_ON_FORK` is set.
 
@@ -216,7 +241,7 @@ The current Linux-like syscall surface is:
 | 75 | `fdatasync` | Same as `fsync`. |
 | 76 | `truncate` | Path-based file resize with write-permission checks. |
 | 77 | `ftruncate` | Descriptor-based file resize. The new part reads as zeros and takes no space. |
-| 78 | `getdents` | Alias of the `getdents64` implementation. |
+| 78 | `getdents` | Like `getdents64`, in the older format with the type in the last byte. |
 | 79 | `getcwd` | Copies the current working directory. Returns its length with the zero. |
 | 80 | `chdir` | Changes current working directory. |
 | 81 | `fchdir` | `chdir` to an open directory. |
@@ -233,9 +258,9 @@ The current Linux-like syscall surface is:
 | 93 | `fchown` | Updates owner and group through an open descriptor. |
 | 95 | `umask` | Sets the process mask and returns the previous mask. |
 | 96 | `gettimeofday` | Wall-clock time to the microsecond. |
-| 97 | `getrlimit` | Reports kernel process limits for `RLIMIT_CORE` and `RLIMIT_NOFILE`. |
+| 97 | `getrlimit` | See "Limits". |
 | 98 | `getrusage` | Time on a CPU, all counted as user time, for the process, its children, or the thread. The other fields are 0. |
-| 99 | `sysinfo` | Uptime and memory totals. |
+| 99 | `sysinfo` | Uptime, load, memory, and the number of threads. |
 | 100 | `times` | Time on a CPU of the process and its children, all counted as user time, in units of 10 ms. |
 | 102 | `getuid` | Real uid. |
 | 104 | `getgid` | Real gid. |
@@ -266,7 +291,7 @@ The current Linux-like syscall surface is:
 | 138 | `fstatfs` | Reports filesystem block/inode capacity and availability for a descriptor. |
 | 140 | `getpriority` | Threads, process groups, and users. Returns 20 minus the `nice` value. |
 | 133 | `mknod` | Files, named pipes, and names of sockets. `EPERM` for devices, which only the kernel creates. |
-| 141 | `setpriority` | Lowering the value needs root. |
+| 141 | `setpriority` | Lowering the value needs root or `RLIMIT_NICE`. |
 | 142 | `sched_setparam` | Real-time priority. |
 | 143 | `sched_getparam` | Real-time priority. |
 | 144 | `sched_setscheduler` | `SCHED_OTHER`, `SCHED_BATCH`, `SCHED_IDLE`, `SCHED_FIFO`, and `SCHED_RR`, with `SCHED_RESET_ON_FORK`. |
@@ -275,7 +300,7 @@ The current Linux-like syscall surface is:
 | 147 | `sched_get_priority_min` | 1 for the real-time policies, otherwise 0. |
 | 148 | `sched_rr_get_interval` | 100 ms for `SCHED_RR`, 3 ms for normal threads. |
 | 158 | `arch_prctl` | `ARCH_SET_FS`, `ARCH_GET_FS`, `ARCH_SET_GS`, and `ARCH_GET_GS`. |
-| 160 | `setrlimit` | Updates supported per-process resource limits. |
+| 160 | `setrlimit` | See "Limits". |
 | 161 | `chroot` | Only root. As on Linux, it does not confine root: files that were open before still lead out. |
 | 162 | `sync` | `fsync` for all filesystems and disks. |
 | 165 | `mount` | Root only. `ext2` from a disk or partition, and `tmpfs`. The flags and options are ignored. |
@@ -330,7 +355,7 @@ The current Linux-like syscall surface is:
 | 291 | `epoll_create1` | A list of watched files, with `EPOLL_CLOEXEC`. |
 | 292 | `dup3` | Duplicates a descriptor with optional `O_CLOEXEC`. |
 | 293 | `pipe2` | Creates a pipe with optional `O_NONBLOCK` and `O_CLOEXEC`. |
-| 302 | `prlimit64` | Reads and updates the supported resource limits. |
+| 302 | `prlimit64` | See "Limits". |
 | 309 | `getcpu` | The CPU that runs the caller. The node is always 0. |
 | 316 | `renameat2` | Supports no flags or `RENAME_NOREPLACE`. |
 | 318 | `getrandom` | Kernel entropy bytes. |
@@ -369,8 +394,7 @@ The rest of the interface that user programs rely on:
   `/dev/pts/N`, `/dev/fb0`, `/dev/serial`, and `/dev/vda`.
 - Procfs currently exposes `/proc/version`, `/proc/mounts`, `/proc/meminfo`,
   `/proc/uptime`, `/proc/stat`, `/proc/cmdline`, `/proc/netinfo`,
-  `/proc/self/status`, and
-  `/proc/<pid>/status`. `/proc/net/pnp` says who looks up names, in the format of
+  `/proc/loadavg`, `/proc/self/status`, and `/proc/<pid>/status`. `/proc/net/pnp` says who looks up names, in the format of
   `/etc/resolv.conf`, which is a link to it. `/proc/net/sockets` lists all TCP
   sockets.
 - Time: `time`, `gettimeofday`, `clock_gettime`, `nanosleep`, `utime`,
@@ -497,6 +521,7 @@ byte parsers where needed.
 - `uint8_t d_type`
 - `char d_name[]`
 
+`getdents` has no `d_type` there; the type is in the last byte of the record.
 Records are padded to 8-byte alignment. `d_off` is the next directory offset.
 
 ## Signals

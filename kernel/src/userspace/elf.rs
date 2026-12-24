@@ -1,6 +1,8 @@
 //! Reads the headers of programs: statically linked 64-bit ELF files for x86-64.
 
 const PT_LOAD: u32 = 1;
+/// A program that has fixed addresses, unlike an object file or a library.
+const ET_EXEC: u16 = 2;
 const EM_X86_64: u16 = 0x3e;
 
 /// Bytes at the start of the file that `Header::parse` needs.
@@ -35,6 +37,7 @@ impl Header {
     pub fn parse(data: &[u8]) -> Result<Self, InvalidElf> {
         let is_known = data.starts_with(b"\x7fELF")
             && data.get(4..6) == Some(&[2, 1])
+            && read_u16(data, 16)? == ET_EXEC
             && read_u16(data, 18)? == EM_X86_64;
         let entry_len = usize::from(read_u16(data, 54)?);
         if !is_known || entry_len < SEGMENT_LEN {

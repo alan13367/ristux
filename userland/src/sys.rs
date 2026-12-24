@@ -293,15 +293,23 @@ pub struct Tms {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct SysInfo {
-    pub bytes: [u8; 112],
-}
-
-impl Default for SysInfo {
-    fn default() -> Self {
-        Self { bytes: [0; 112] }
-    }
+    /// In seconds.
+    pub uptime: i64,
+    /// Over 1, 5, and 15 minutes, as fractions of 65536.
+    pub loads: [u64; 3],
+    /// Memory, in units of `mem_unit` bytes.
+    pub total_ram: u64,
+    pub free_ram: u64,
+    pub shared_ram: u64,
+    pub buffer_ram: u64,
+    pub total_swap: u64,
+    pub free_swap: u64,
+    pub threads: u16,
+    pub total_high: u64,
+    pub free_high: u64,
+    pub mem_unit: u32,
 }
 
 #[repr(C)]

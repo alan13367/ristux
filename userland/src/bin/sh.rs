@@ -52,9 +52,9 @@ const S_IFDIR: u32 = 0o040000;
 const SERIAL_LOG_PATH: &[u8] = b"/dev/serial";
 const HISTORY_LIMIT: usize = 64;
 
-const BUILTIN_NAMES: [&[u8]; 17] = [
+const BUILTIN_NAMES: [&[u8]; 18] = [
     b"exit", b"cd", b".", b"source", b"return", b"unset", b"export", b"read", b"shift", b"set",
-    b"jobs", b"fg", b"bg", b"command", b":", b"type", b"umask",
+    b"jobs", b"fg", b"bg", b"command", b":", b"type", b"umask", b"ulimit",
 ];
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1607,7 +1607,114 @@ fn is_builtin_name(name: &[u8]) -> bool {
             | b":"
             | b"type"
             | b"umask"
+            | b"ulimit"
     )
+}
+
+/// The options of `ulimit`, what they limit with its unit in bytes, and the number of the
+/// limit in the kernel.
+const LIMITS: [(u8, &str, u64, i32); 15] = [
+    (b'c', "core file size (blocks)", 512, 4),
+    (b'd', "data seg size (kbytes)", 1024, 2),
+    (b'e', "scheduling priority", 1, 13),
+    (b'f', "file size (blocks)", 512, 1),
+    (b'i', "pending signals", 1, 11),
+    (b'l', "max locked memory (kbytes)", 1024, 8),
+    (b'm', "max memory size (kbytes)", 1024, 5),
+    (b'n', "open files", 1, 7),
+    (b'q', "POSIX message queues (bytes)", 1, 12),
+    (b'r', "real-time priority", 1, 14),
+    (b's', "stack size (kbytes)", 1024, 3),
+    (b't', "cpu time (seconds)", 1, 0),
+    (b'u', "max user processes", 1, 6),
+    (b'v', "virtual memory (kbytes)", 1024, 9),
+    (b'x', "file locks", 1, 10),
+];
+
+/// Shows limits of the shell and what it starts, or changes one. Returns what to print.
+fn ulimit(args: &[Vec<u8>]) -> Result<String, String> {
+    const UNLIMITED: u64 = u64::MAX;
+
+    let (mut highest, mut now, mut all) = (false, false, false);
+    let mut chosen = Vec::new();
+    let mut rest = args;
+    while let Some((options, after)) = rest
+        .split_first()
+        .and_then(|(first, after)| Some((first.strip_prefix(b"-")?, after)))
+    {
+        rest = after;
+        for option in options {
+            match option {
+                b'H' => highest = true,
+                b'S' => now = true,
+                b'a' => all = true,
+                letter => match LIMITS.iter().find(|limit| limit.0 == *letter) {
+                    Some(limit) => chosen.push(limit),
+                    None => return Err(format!("-{}: invalid option", char::from(*letter))),
+                },
+            }
+        }
+    }
+    let get = |number: i32| {
+        let mut limit = sys::Rlimit::default();
+        match sys::getrlimit(number, &mut limit) {
+            0 => Ok(limit),
+            _ => Err(String::from("cannot read the limit")),
+        }
+    };
+    if chosen.is_empty() {
+        chosen.extend(LIMITS.iter().filter(|limit| all || limit.0 == b'f'));
+    }
+
+    if let Some(value) = rest.first() {
+        let [(_, name, unit, number)] = chosen[..] else {
+            return Err(String::from("only one limit can be changed at a time"));
+        };
+        let mut limit = get(*number)?;
+        let text = String::from_utf8_lossy(value);
+        let value = match &*text {
+            "unlimited" => UNLIMITED,
+            "hard" => limit.max,
+            "soft" => limit.cur,
+            _ => text
+                .parse::<u64>()
+                .ok()
+                .and_then(|value| value.checked_mul(*unit))
+                .ok_or_else(|| format!("{text}: invalid number"))?,
+        };
+        // Without an option, both.
+        if highest || !now {
+            limit.max = value;
+        }
+        if now || !highest {
+            limit.cur = value;
+        }
+        return match sys::setrlimit(*number, &limit) {
+            0 => Ok(String::new()),
+            -1 => Err(format!(
+                "{name}: cannot change limit: Operation not permitted"
+            )),
+            _ => Err(format!("{name}: cannot change limit: Invalid argument")),
+        };
+    }
+
+    let mut out = String::new();
+    for (letter, name, unit, number) in &chosen {
+        let limit = get(*number)?;
+        let value = if highest && !now {
+            limit.max
+        } else {
+            limit.cur
+        };
+        if chosen.len() > 1 {
+            out.push_str(&format!("{name:<30} (-{}) ", char::from(*letter)));
+        }
+        match value {
+            UNLIMITED => out.push_str("unlimited\n"),
+            value => out.push_str(&format!("{}\n", value / unit)),
+        }
+    }
+    Ok(out)
 }
 
 fn append_path_candidate(out: &mut Vec<u8>, dir: &[u8], name: &[u8]) {
@@ -2707,6 +2814,13 @@ fn builtin_command(
             let _ = sys::umask(mask);
             0
         }
+        b"ulimit" => match ulimit(&stage.argv[1..]) {
+            Ok(text) => i32::from(!write_all(1, text.as_bytes())),
+            Err(text) => {
+                let _ = write_all(2, format!("ulimit: {text}\n").as_bytes());
+                1
+            }
+        },
         b"type" => {
             if stage.argv.len() == 1 {
                 return 0;

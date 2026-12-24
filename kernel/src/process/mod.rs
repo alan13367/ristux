@@ -4,9 +4,12 @@
 //! programs, use a path, or drop a file, because all of that can take other locks.
 
 mod alarms;
+#[cfg(feature = "broken-calls")]
+mod broken;
 mod files;
 mod identity;
 mod image;
+mod limits;
 mod memory;
 mod scheduling;
 mod signals;
@@ -29,9 +32,13 @@ use crate::{
 };
 
 pub use alarms::{AlarmTimes, alarm, set_alarm, start_alarms};
+#[cfg(feature = "broken-calls")]
+pub use broken::{BREAK_CALL, break_call, is_broken};
 pub use files::*;
 pub use identity::*;
 pub use image::{ExecError, MAX_ARGUMENT_BYTES, NO_THREAD_DATA, SIGNAL_RESTORER, Start};
+use limits::Limits;
+pub use limits::{Limit, LimitError, Resource, file_size_limit, limit, set_limit};
 pub use memory::*;
 pub use scheduling::*;
 use signals::Pending;
@@ -47,9 +54,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(INIT_PID);
 pub type Pid = u64;
 
 pub const INIT_PID: Pid = 1;
-/// Most open files of a process, and how many it may have unless it asks for more.
+/// Most open files of a process.
 pub const MAX_FDS: usize = 4096;
-const DEFAULT_FDS: u64 = 1024;
 pub const FD_CLOEXEC: u32 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,8 +107,11 @@ pub struct Process {
     terminal: Option<Terminal>,
     credentials: Credentials,
     umask: u16,
-    rlimit_nofile_cur: u64,
-    rlimit_nofile_max: u64,
+    #[cfg(feature = "broken-calls")]
+    broken: broken::Broken,
+    limits: Limits,
+    /// When to look whether it has used up its time on a CPU, if that is limited.
+    cpu_check: Option<u64>,
     files: FileTable,
     /// Nothing once it has ended.
     memory: Option<Arc<Memory>>,
@@ -190,6 +199,8 @@ pub enum SetPgidError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ForkError {
     NoSuchProcess,
+    /// The user has as many threads as allowed.
+    TooMany,
     OutOfMemory,
 }
 
@@ -223,7 +234,7 @@ impl ThreadEntry {
 
 impl Process {
     fn fd_limit(&self) -> usize {
-        (self.rlimit_nofile_cur as usize).min(MAX_FDS)
+        (self.limits.get(Resource::Files).now as usize).min(MAX_FDS)
     }
 }
 
@@ -422,11 +433,17 @@ fn next_id() -> Pid {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// The number of the newest process or thread.
+pub fn last_id() -> Pid {
+    NEXT_ID.load(Ordering::Relaxed) - 1
+}
+
 /// Starts the first program.
 pub fn start_init(path: &str) -> Result<(), ExecError> {
     let name = String::from(path);
     let args = Vec::from([name.clone()]);
-    let image = image::load(path.into(), args, &[], Credentials::root())?;
+    let limits = Limits::new();
+    let image = image::load(path.into(), args, &[], Credentials::root(), &limits)?;
     let files = init_files();
     let memory = image.memory;
     let pid = next_id();
@@ -453,8 +470,10 @@ pub fn start_init(path: &str) -> Result<(), ExecError> {
         terminal: None,
         credentials: image.credentials,
         umask: 0o022,
-        rlimit_nofile_cur: DEFAULT_FDS,
-        rlimit_nofile_max: MAX_FDS as u64,
+        #[cfg(feature = "broken-calls")]
+        broken: broken::Broken::default(),
+        limits,
+        cpu_check: None,
         files,
         memory: Some(memory),
         state: ProcessState::Alive,
@@ -503,7 +522,6 @@ fn start_frame(start: &Start) -> TrapFrame {
     frame
 }
 
-/// Creates a copy of the current process that goes on with the given registers.
 /// Starts a copy of the current process with the given registers. With `lends_memory` it
 /// has the same memory, and the caller must then call `wait_for_memory`.
 pub fn fork(frame: &TrapFrame, fs_base: Option<u64>, lends_memory: bool) -> Result<Pid, ForkError> {
@@ -511,6 +529,15 @@ pub fn fork(frame: &TrapFrame, fs_base: Option<u64>, lends_memory: bool) -> Resu
     let parent = current_pid().ok_or(ForkError::NoSuchProcess)?;
     let pid = next_id();
     let memory = thread.memory().ok_or(ForkError::NoSuchProcess)?;
+    // It is checked again at the end, but copying the memory first would help those who
+    // want to overload the computer.
+    if with_table(|table| {
+        table
+            .get(parent)
+            .is_some_and(|own| table.has_too_many_threads(own))
+    }) {
+        return Err(ForkError::TooMany);
+    }
     let memory = if lends_memory {
         memory
     } else {
@@ -546,8 +573,10 @@ pub fn fork(frame: &TrapFrame, fs_base: Option<u64>, lends_memory: bool) -> Resu
             terminal: process.terminal,
             credentials: process.credentials,
             umask: process.umask,
-            rlimit_nofile_cur: process.rlimit_nofile_cur,
-            rlimit_nofile_max: process.rlimit_nofile_max,
+            #[cfg(feature = "broken-calls")]
+            broken: process.broken,
+            limits: process.limits,
+            cpu_check: process.limits.first_cpu_check(),
             files: process.files.try_clone()?,
             memory: Some(memory),
             state: ProcessState::Alive,
@@ -568,11 +597,23 @@ pub fn fork(frame: &TrapFrame, fs_base: Option<u64>, lends_memory: bool) -> Resu
     if lends_memory && let Some(memory) = &child.memory {
         memory.lend();
     }
-    if let Err(child) = with_table(|table| table.add(child)) {
+    let is_time_limited = child.cpu_check.is_some();
+    let result = with_table(|table| {
+        if table.has_too_many_threads(&child) {
+            return Err((child, ForkError::TooMany));
+        }
+        table
+            .add(child)
+            .map_err(|child| (child, ForkError::OutOfMemory))
+    });
+    if let Err((child, err)) = result {
         if let Some(memory) = &child.memory {
             memory.leave();
         }
-        return Err(ForkError::OutOfMemory);
+        return Err(err);
+    }
+    if is_time_limited {
+        sched::notify(Event::Alarm);
     }
     sched::start(handle);
     Ok(pid)
@@ -619,20 +660,22 @@ pub fn create_thread(frame: &TrapFrame, fs_base: u64, clear_tid: usize) -> Resul
         return Err(ForkError::NoSuchProcess);
     }
     let mask = signal_mask();
-    let is_added = with_current(|process| {
+    with_table(|table| {
+        let process = table.get(pid).ok_or(ForkError::NoSuchProcess)?;
+        if table.has_too_many_threads(process) {
+            return Err(ForkError::TooMany);
+        }
+        let process = table.get_mut(pid).ok_or(ForkError::NoSuchProcess)?;
         // It must not appear after the others were told to end.
         let is_ending = process.ending.is_some() || process.sole_thread.is_some();
         if is_ending || process.threads.try_reserve(1).is_err() {
-            return false;
+            return Err(ForkError::OutOfMemory);
         }
         process
             .threads
             .push(ThreadEntry::new(Arc::clone(&handle), mask, clear_tid));
-        true
-    });
-    if is_added != Some(true) {
-        return Err(ForkError::OutOfMemory);
-    }
+        Ok(())
+    })?;
     sched::start(handle);
     Ok(tid)
 }
@@ -649,7 +692,8 @@ pub fn exec(
     args: Vec<String>,
     env: &[String],
 ) -> Result<(), ExecError> {
-    let image = image::load(program, args, env, current_credentials())?;
+    let limits = with_current(|process| process.limits).ok_or(ExecError::OutOfMemory)?;
+    let image = image::load(program, args, env, current_credentials(), &limits)?;
     let start = image.start;
     let memory = image.memory;
     if !end_other_threads() {
@@ -664,14 +708,19 @@ pub fn exec(
         process.credentials = image.credentials;
         process.actions.reset_for_new_program();
         process.sole_thread = None;
+        #[cfg(feature = "broken-calls")]
+        process.broken.start_program();
         (
             core::mem::replace(&mut process.name, image.name),
-            process.memory.replace(memory),
+            process.memory.replace(Arc::clone(&memory)),
             process.files.take_close_on_exec(),
+            process.limits.memory(),
         )
     });
-    if let Some((_, _, closed)) = &removed {
+    if let Some((_, _, closed, limits)) = &removed {
         closed.iter().for_each(files::release_records);
+        // Somebody may have changed them while the program was loaded.
+        memory.change(|space| space.limits = *limits);
     }
     if let Some(old) = old {
         old.leave();
@@ -865,12 +914,14 @@ pub fn set_pgid(pid: Pid, pgid: Pid) -> Result<(), SetPgidError> {
 
 pub struct ProcessStats {
     pub process_count: usize,
+    pub thread_count: usize,
     pub fd_count: usize,
 }
 
 pub fn stats() -> ProcessStats {
     with_table(|table| ProcessStats {
         process_count: table.processes.len(),
+        thread_count: table.processes.iter().map(|p| p.threads.len()).sum(),
         fd_count: table
             .processes
             .iter()

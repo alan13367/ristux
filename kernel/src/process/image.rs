@@ -3,13 +3,12 @@
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::ops::Range;
 
-use super::{Memory, Unusable};
+use super::{Memory, Unusable, limits::Limits};
 use crate::{
     fs::{self, At, MappedFile, VfsError},
     memory::{
         address_space::{
-            AddressSpace, Backing, USER_HEAP_START, USER_STACK_BOTTOM, USER_STACK_TOP, UserAccess,
-            UserProtection,
+            AddressSpace, Backing, MMAP_START, USER_STACK_TOP, UserAccess, UserProtection,
         },
         frame_allocator::FRAME_SIZE,
         paging::{self, PagingError},
@@ -134,6 +133,7 @@ pub fn load(
     mut args: Vec<String>,
     env: &[String],
     mut credentials: Credentials,
+    limits: &Limits,
 ) -> Result<Image, ExecError> {
     // Scripts name the program that runs them, which can be a script again.
     let mut path = String::from(program.path);
@@ -151,7 +151,7 @@ pub fn load(
         };
         depth += 1;
         if depth > MAX_SHEBANG_DEPTH {
-            return Err(ExecError::InvalidImage);
+            return Err(VfsError::TooManySymlinks.into());
         }
         path = interpreter;
         args = script_args;
@@ -166,7 +166,8 @@ pub fn load(
     credentials.sgid = credentials.egid;
 
     let memory = Memory::new(AddressSpace::new().map_err(|_| ExecError::OutOfMemory)?);
-    let start = fill(&memory, &file, &args, env)?;
+    memory.change(|space| space.limits = limits.memory());
+    let start = fill(&memory, &file, &args, env, limits.stack_len())?;
     Ok(Image {
         name: path,
         memory,
@@ -180,6 +181,7 @@ fn fill(
     file: &Arc<MappedFile>,
     args: &[String],
     env: &[String],
+    stack_len: usize,
 ) -> Result<Start, ExecError> {
     let mut header = [0; elf::HEADER_LEN];
     read_exactly(file, 0, &mut header)?;
@@ -190,13 +192,22 @@ fn fill(
         .map_err(|_| ExecError::OutOfMemory)?;
     table.resize(header.table_len, 0);
     read_exactly(file, header.table_offset, &mut table)?;
+    let file_size = file.size()?;
+    let mut end = 0;
     for segment in header.segments(&table) {
-        map_segment(memory, file, &segment?)?;
+        let segment = segment?;
+        // Otherwise the program would fail later, when it uses what is missing.
+        if (segment.file_offset + segment.file_len) as u64 > file_size {
+            return Err(ExecError::InvalidImage);
+        }
+        map_segment(memory, file, &segment)?;
+        end = end.max(segment.addr + segment.mem_len);
     }
+    memory.change(|space| space.start_heap_after(end));
     map_syscall_trampoline(memory)?;
     // Without any segment, there is nothing at this address either.
     memory.prepare(header.entry, 1, UserAccess::Execute)?;
-    let stack = set_up_stack(memory, args, env)?;
+    let stack = set_up_stack(memory, args, env, stack_len)?;
     Ok(Start {
         entry: header.entry as u64,
         stack_top: stack.stack_top,
@@ -215,7 +226,8 @@ fn read_exactly(file: &MappedFile, offset: u64, output: &mut [u8]) -> Result<(),
     }
 }
 
-const MAX_SHEBANG_DEPTH: usize = 4;
+/// As on Linux.
+const MAX_SHEBANG_DEPTH: usize = 5;
 /// The first line of a script counts up to here, as on Linux.
 const SCRIPT_LINE_MAX: usize = 256;
 
@@ -301,16 +313,19 @@ fn parse_shebang(
     Ok(Some((try_exec_string(interpreter)?, script_args)))
 }
 
-fn set_up_stack(memory: &Memory, args: &[String], env: &[String]) -> Result<StackSetup, ExecError> {
+fn set_up_stack(
+    memory: &Memory,
+    args: &[String],
+    env: &[String],
+    stack_len: usize,
+) -> Result<StackSetup, ExecError> {
     let texts = args.iter().chain(env);
     let bytes: usize = texts.map(|text| text.len() + 1 + size_of::<usize>()).sum();
-    if bytes > MAX_ARGUMENT_BYTES {
+    // As on Linux, the program keeps at least three quarters of its stack.
+    if bytes > MAX_ARGUMENT_BYTES.min(stack_len / 4) {
         return Err(ExecError::TooManyArguments);
     }
-    memory.change(|space| {
-        let range = USER_STACK_BOTTOM..USER_STACK_TOP;
-        space.map_new(range, UserProtection::ReadWrite, Backing::Private)
-    })?;
+    memory.change(|space| space.map_stack(stack_len))?;
 
     let mut sp = USER_STACK_TOP;
     let mut push_all = |texts: &[String]| {
@@ -404,7 +419,7 @@ fn map_segment(
     let file_end = segment.addr + segment.file_len;
     let zeros_start = paging::align_up(file_end, FRAME_SIZE);
     let end = paging::checked_align_up(segment.addr + segment.mem_len, FRAME_SIZE)
-        .filter(|end| *end <= USER_HEAP_START)
+        .filter(|end| *end <= MMAP_START)
         .ok_or(ExecError::InvalidImage)?;
     // Only whole pages of the file can be mapped, and what follows in the last one must be
     // overwritten with zeros.

@@ -13,8 +13,8 @@ const ROOT: Ino = 1;
 const SELF: Ino = 2;
 const MOUNTS: Ino = 3;
 const FIRST_FILE: Ino = 3;
-const FILES: [&str; 7] = [
-    "mounts", "cmdline", "meminfo", "netinfo", "stat", "uptime", "version",
+const FILES: [&str; 8] = [
+    "mounts", "cmdline", "meminfo", "netinfo", "stat", "uptime", "version", "loadavg",
 ];
 /// A process has its directory at `pid * 16`, and its files after it.
 const PROCESS_SPACE: Ino = 16;
@@ -235,6 +235,16 @@ fn file_text(name: &str) -> String {
         "uptime" => {
             let millis = crate::time::uptime_millis();
             format!("{}.{:02} 0.00\n", millis / 1000, millis % 1000 / 10)
+        }
+        "loadavg" => {
+            let [short, medium, long] =
+                crate::sched::loads().map(|load| format!("{}.{:02}", load / 100, load % 100));
+            let threads = process::stats().thread_count;
+            let last = process::last_id();
+            format!(
+                "{short} {medium} {long} {}/{threads} {last}\n",
+                crate::sched::running()
+            )
         }
         "netinfo" => crate::net::describe(),
         "version" => String::from("ristux 0.1\n"),

@@ -11,3 +11,6 @@ path = "src/main.rs"
 
 [features]
 selftest_shell_script = []
+# Lets a program break system calls for itself, to see whether tests notice it. Never
+# part of a normal kernel; see `scripts/break_calls.sh`.
+broken-calls = []

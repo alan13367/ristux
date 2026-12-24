@@ -20,13 +20,13 @@ const USER_START: usize = 0x4000_0000;
 /// The last page is left out, because some CPUs get confused when a program makes a
 /// system call right at the end of its half of the address space.
 pub const USER_END: usize = 0x7fff_ffff_f000;
-/// The heap grows from here. Programs are linked to addresses below it.
-pub const USER_HEAP_START: usize = 0x7000_0000;
+/// The heap grows from here, or from the end of a program that is larger.
+const USER_HEAP_START: usize = 0x7000_0000;
 /// Where mappings go for which the program does not choose the address.
-const MMAP_START: usize = 0x1000_0000_0000;
-const MMAP_END: usize = USER_STACK_BOTTOM - STACK_GAP;
+pub const MMAP_START: usize = 0x1000_0000_0000;
+const MMAP_END: usize = USER_STACK_TOP - MAX_STACK - STACK_GAP;
 pub const USER_STACK_TOP: usize = USER_END;
-pub const USER_STACK_BOTTOM: usize = USER_STACK_TOP - 16 * 1024 * 1024;
+pub const MAX_STACK: usize = 1024 * 1024 * 1024;
 /// Nothing is put directly below the stack, so that a stack that is too deep ends in an
 /// error and not in other data.
 const STACK_GAP: usize = 1024 * 1024;
@@ -240,6 +240,11 @@ impl Region {
             .flatten()
     }
 
+    /// Whether it is memory that belongs to the program alone and can be changed.
+    fn is_data(&self) -> bool {
+        self.protection.allows_write() && !self.backing.is_shared()
+    }
+
     /// The addresses where some pages of a file are.
     fn place_of(&self, pages: &Range<u64>) -> Range<usize> {
         let Backing::File { offset, .. } = self.backing else {
@@ -258,12 +263,31 @@ impl Region {
     }
 }
 
+/// How much a program may have, in bytes. Its first stack does not count.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemoryLimits {
+    pub all: usize,
+    /// Memory that belongs to the program alone and can be changed.
+    pub data: usize,
+}
+
+impl MemoryLimits {
+    pub const NONE: Self = Self {
+        all: usize::MAX,
+        data: usize::MAX,
+    };
+}
+
 pub struct AddressSpace {
     p4_frame: Frame,
     p4: *mut PageTable,
     /// Sorted by address. They do not overlap.
     regions: Vec<Region>,
+    heap_start: usize,
     pub heap_break: usize,
+    /// Where the first stack begins, which ends at `USER_STACK_TOP`.
+    stack_start: usize,
+    pub limits: MemoryLimits,
     /// What was behind regions that are gone. Closing a file takes the lock of the file
     /// system, so the owner drops this when the address space is unlocked again.
     removed: Vec<Backing>,
@@ -295,7 +319,10 @@ impl AddressSpace {
             p4_frame,
             p4: paging::phys_to_virt(p4_frame.start) as *mut PageTable,
             regions: Vec::new(),
+            heap_start: USER_HEAP_START,
             heap_break: USER_HEAP_START,
+            stack_start: USER_STACK_TOP,
+            limits: MemoryLimits::NONE,
             removed: Vec::new(),
         })
     }
@@ -427,17 +454,64 @@ impl AddressSpace {
     }
 
     /// Whether a program may ask for so much at once. Asking for more than there is, is
-    /// allowed, because programs do not use everything. But not if it can never work.
+    /// allowed, because programs do not use everything. But not if it can never work, or
+    /// is over a limit. What is in the range now will be replaced.
     fn check_amount(
-        len: usize,
+        &self,
+        range: Range<usize>,
         protection: UserProtection,
         backing: &Backing,
     ) -> Result<(), PagingError> {
-        let needs_memory = protection.allows_write() && !backing.is_shared();
-        if needs_memory && len / FRAME_SIZE > frame_allocator::stats().total_frames {
+        let is_data = protection.allows_write() && !backing.is_shared();
+        if is_data && range.len() / FRAME_SIZE > frame_allocator::stats().total_frames {
             return Err(PagingError::OutOfFrames);
         }
-        Ok(())
+        let added = range.end.min(self.stack_start).saturating_sub(range.start);
+        let fits = |limit: usize, counts: fn(&Region) -> bool| {
+            // Counting takes time, and hardly any program has a limit.
+            if limit == usize::MAX || added == 0 {
+                return true;
+            }
+            let present = self.amount(0..self.stack_start, counts);
+            present - self.amount(range.clone(), counts) + added <= limit
+        };
+        if fits(self.limits.all, |_| true) && (!is_data || fits(self.limits.data, Region::is_data))
+        {
+            Ok(())
+        } else {
+            Err(PagingError::OutOfFrames)
+        }
+    }
+
+    /// Bytes of certain regions in a range, without the first stack.
+    fn amount(&self, range: Range<usize>, counts: impl Fn(&Region) -> bool) -> usize {
+        let end = range.end.min(self.stack_start);
+        self.regions[self.first_after(range.start)..]
+            .iter()
+            .take_while(|region| region.start < end)
+            .filter(|region| counts(region))
+            .map(|region| {
+                let start = region.start.max(range.start);
+                region.end.min(end).saturating_sub(start)
+            })
+            .sum()
+    }
+
+    /// Adds the first stack.
+    pub fn map_stack(&mut self, len: usize) -> Result<(), PagingError> {
+        let start = USER_STACK_TOP - len;
+        self.stack_start = start;
+        self.map_new(
+            start..USER_STACK_TOP,
+            UserProtection::ReadWrite,
+            Backing::Private,
+        )
+    }
+
+    /// Lets the heap begin after a program that ends here.
+    pub fn start_heap_after(&mut self, end: usize) {
+        self.heap_start = USER_HEAP_START.max(paging::align_up(end, FRAME_SIZE));
+        self.heap_break = self.heap_start;
     }
 
     /// Adds a region, at the address of the hint if that is free.
@@ -449,7 +523,6 @@ impl AddressSpace {
         backing: Backing,
     ) -> Result<usize, PagingError> {
         let len = checked_len(len)?;
-        Self::check_amount(len, protection, &backing)?;
         self.reserve_regions(1)?;
         let hint = paging::align_down(hint, FRAME_SIZE);
         let start = if is_user_range(hint, len) && self.is_free(&(hint..hint + len)) {
@@ -457,6 +530,7 @@ impl AddressSpace {
         } else {
             self.find_gap(len).ok_or(PagingError::OutOfFrames)?
         };
+        self.check_amount(start..start + len, protection, &backing)?;
         self.insert(start..start + len, protection, backing);
         Ok(start)
     }
@@ -474,7 +548,7 @@ impl AddressSpace {
             return Err(PagingError::NotMapped);
         }
         let range = pages(addr, len)?;
-        Self::check_amount(len, protection, &backing)?;
+        self.check_amount(range.clone(), protection, &backing)?;
         self.reserve_removal(1)?;
         self.remove(range.clone());
         self.insert(range, protection, backing);
@@ -492,7 +566,7 @@ impl AddressSpace {
         if !self.is_free(&range) {
             return Err(PagingError::AlreadyMapped);
         }
-        Self::check_amount(range.len(), protection, &backing)?;
+        self.check_amount(range.clone(), protection, &backing)?;
         self.reserve_regions(1)?;
         self.insert(range, protection, backing);
         Ok(())
@@ -557,6 +631,14 @@ impl AddressSpace {
         if !self.is_covered(&range) {
             return Err(PagingError::NotMapped);
         }
+        if protection.allows_write() && self.limits.data != usize::MAX {
+            let new = self.amount(range.clone(), |region| {
+                !region.backing.is_shared() && !region.is_data()
+            });
+            if self.amount(0..self.stack_start, Region::is_data) + new > self.limits.data {
+                return Err(PagingError::OutOfFrames);
+            }
+        }
         self.reserve_regions(2)?;
         let changed = self.isolate(&range);
         for index in changed.clone() {
@@ -592,7 +674,7 @@ impl AddressSpace {
 
     /// Moves the end of the heap.
     pub fn set_heap_break(&mut self, new_break: usize) -> Result<(), PagingError> {
-        if !(USER_HEAP_START..MMAP_START).contains(&new_break) {
+        if !(self.heap_start..MMAP_START).contains(&new_break) {
             return Err(PagingError::NotMapped);
         }
         let old_end = paging::align_up(self.heap_break, FRAME_SIZE);
@@ -602,7 +684,7 @@ impl AddressSpace {
             self.remove(new_end..old_end);
         } else if new_end > old_end {
             let protection = UserProtection::ReadWrite;
-            Self::check_amount(new_end - USER_HEAP_START, protection, &Backing::Private)?;
+            self.check_amount(self.heap_start..new_end, protection, &Backing::Private)?;
             if !self.is_free(&(old_end..new_end)) {
                 return Err(PagingError::OutOfFrames);
             }
@@ -893,7 +975,10 @@ impl AddressSpace {
     }
 
     fn copy_to(&self, copy: &mut Self) -> Result<(), PagingError> {
+        copy.heap_start = self.heap_start;
         copy.heap_break = self.heap_break;
+        copy.stack_start = self.stack_start;
+        copy.limits = self.limits;
         copy.reserve_regions(self.regions.len())?;
         for region in &self.regions {
             copy.regions.push(region.clone());
@@ -1017,6 +1102,7 @@ pub fn self_test() {
     let free_before = frame_allocator::stats().free_frames;
     test_regions();
     test_pages();
+    test_limits();
     test_copies();
     // The tables of the reference counts can grow by pages of the heap, not by frames.
     assert_eq!(
@@ -1153,6 +1239,43 @@ fn test_pages() {
         .set_heap_break(USER_HEAP_START + 8192)
         .expect("a heap");
     assert_eq!(read_number(&mut space, USER_HEAP_START + 8000), Ok(0));
+    space.destroy();
+}
+
+fn test_limits() {
+    const PAGE: usize = FRAME_SIZE;
+
+    let mut space = AddressSpace::new().expect("no address space");
+    let (rw, ro) = (UserProtection::ReadWrite, UserProtection::ReadOnly);
+    space.map_stack(16 * PAGE).expect("a stack");
+    space.limits = MemoryLimits {
+        all: 8 * PAGE,
+        data: 4 * PAGE,
+    };
+    let map = |space: &mut AddressSpace, pages: usize, protection| {
+        space.map(0, pages * PAGE, protection, Backing::Private)
+    };
+    let data = map(&mut space, 3, rw).expect("less than the limit");
+    assert!(map(&mut space, 2, rw).is_err(), "too much data");
+    let fixed = map(&mut space, 5, ro).expect("as much as the limit");
+    assert!(map(&mut space, 1, ro).is_err(), "too much memory");
+    assert!(space.protect(fixed, 2 * PAGE, rw).is_err());
+    space.protect(fixed, PAGE, rw).expect("the last page");
+    space.protect(data, 3 * PAGE, rw).expect("nothing new");
+    space
+        .map_fixed(data, 3 * PAGE, rw, Backing::Private)
+        .expect("in place of the old");
+    // The stack is not part of it, also when something joins it.
+    space
+        .map_fixed(USER_STACK_TOP - PAGE, PAGE, ro, Backing::Private)
+        .expect("in the stack");
+    assert!(space.set_heap_break(USER_HEAP_START + 1).is_err());
+    space.unmap(fixed, PAGE).expect("unmapping failed");
+    space.set_heap_break(USER_HEAP_START + 1).expect("a heap");
+    assert!(space.set_heap_break(USER_HEAP_START + PAGE + 1).is_err());
+    let mut copy = space.copy().expect("copying failed");
+    assert!(map(&mut copy, 1, ro).is_err(), "no limits in the copy");
+    copy.destroy();
     space.destroy();
 }
 

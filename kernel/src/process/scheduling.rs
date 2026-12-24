@@ -2,7 +2,7 @@
 
 use alloc::{sync::Arc, vec::Vec};
 
-use super::{Pid, Process, current_pid, with_current, with_table};
+use super::{Pid, Process, Resource, current_pid, with_current, with_table};
 use crate::{
     sched::{self, Thread},
     security::Credentials,
@@ -21,6 +21,10 @@ pub struct FoundThread {
     pub handle: Arc<Thread>,
     /// Whether the caller belongs to the same user, or is root.
     pub is_own: bool,
+    /// The best nice value that its limit allows, as 20 minus the value.
+    pub best_nice: u64,
+    /// The highest real-time priority that its limit allows.
+    pub best_priority: u64,
 }
 
 /// Time on a CPU in nanoseconds.
@@ -32,7 +36,7 @@ pub struct CpuTimes {
 }
 
 impl Process {
-    fn runtime(&self) -> u64 {
+    pub(super) fn runtime(&self) -> u64 {
         let running: u64 = self
             .threads
             .iter()
@@ -69,6 +73,8 @@ pub fn find_threads(selector: ThreadSelector) -> Option<Vec<FoundThread>> {
                     found.push(FoundThread {
                         handle: Arc::clone(handle),
                         is_own: is_own(process),
+                        best_nice: process.limits.get(Resource::Nice).now,
+                        best_priority: process.limits.get(Resource::RealTimePriority).now,
                     });
                 }
             }

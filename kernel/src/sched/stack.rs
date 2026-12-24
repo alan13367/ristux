@@ -12,7 +12,8 @@ use crate::{
 
 /// Nothing else uses this part of the address space. Every address space has it.
 const REGION: usize = paging::KERNEL_STACKS;
-const PAGES: usize = 16;
+/// How many frames a stack takes up.
+pub const PAGES: usize = 16;
 pub const SIZE: usize = PAGES * FRAME_SIZE;
 /// The page below each stack stays empty, so that an overflow is noticed.
 const STRIDE: usize = 2 * SIZE;
