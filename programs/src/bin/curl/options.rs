@@ -4,13 +4,13 @@ use std::{
     collections::VecDeque,
     fs,
     io::{self, Read},
-    net::IpAddr,
     time::Duration,
 };
 
-use ristux_programs::path;
-
-use crate::{Failure, tls::Trust, url::escape};
+use ristux_programs::{
+    http::{Failure, Way, url::escape},
+    path,
+};
 
 pub const HELP: &str = "\
 Usage: curl [OPTION]... URL...
@@ -66,7 +66,6 @@ pub struct Options {
     pub head_file: Option<String>,
     pub is_silent: bool,
     pub shows_errors: bool,
-    pub is_verbose: bool,
     pub write_out: Option<String>,
     pub has_bar: bool,
     pub hides_progress: bool,
@@ -96,8 +95,6 @@ pub struct Options {
     pub keeps_time: bool,
     pub fails: bool,
     pub fails_with_body: bool,
-    pub max_time: Option<Duration>,
-    pub connect_time: Option<Duration>,
     pub retries: u32,
     pub retry_delay: Option<Duration>,
     pub retries_all: bool,
@@ -106,10 +103,7 @@ pub struct Options {
     pub is_early: bool,
     pub keeps_dots: bool,
     pub is_http10: bool,
-    pub trust: Trust,
-    pub resolve: Vec<(String, u16, Vec<IpAddr>)>,
-    pub unix_socket: Option<String>,
-    pub only_ip: Option<u8>,
+    pub way: Way,
     pub wants_help: bool,
     pub wants_version: bool,
 }
@@ -424,7 +418,7 @@ impl Options {
             "dump-header" => self.head_file = Some(value),
             "silent" => self.is_silent = is_on,
             "show-error" => self.shows_errors = is_on,
-            "verbose" => self.is_verbose = is_on,
+            "verbose" => self.way.is_verbose = is_on,
             "write-out" => {
                 self.write_out = Some(match value.strip_prefix('@') {
                     Some(file) => String::from_utf8_lossy(&content(file, shown)?).into_owned(),
@@ -514,33 +508,35 @@ impl Options {
             "fail-with-body" => self.fails_with_body = is_on,
             "fail-early" => self.is_early = is_on,
             "max-time" => {
-                self.max_time = Some(seconds(shown, &value)?).filter(|time| !time.is_zero())
+                self.way.max_time = Some(seconds(shown, &value)?).filter(|time| !time.is_zero())
             }
             "connect-timeout" => {
-                self.connect_time = Some(seconds(shown, &value)?).filter(|time| !time.is_zero())
+                self.way.connect_time = Some(seconds(shown, &value)?).filter(|time| !time.is_zero())
             }
             "retry" => self.retries = number(&value)?.min(u64::from(u32::MAX)) as u32,
             "retry-delay" => self.retry_delay = Some(seconds(shown, &value)?),
             "retry-all-errors" => self.retries_all = is_on,
             "retry-connrefused" => self.retries_refused = is_on,
             "max-filesize" => self.max_size = Some(number(&value)?),
-            "insecure" => self.trust.accepts_all = is_on,
-            "cacert" => self.trust.authorities = Some(value),
+            "insecure" => self.way.trust.accepts_all = is_on,
+            "cacert" => self.way.trust.authorities = Some(value),
             "cert" => {
                 let key = self
+                    .way
                     .trust
                     .certificate
                     .take()
                     .map_or_else(|| value.clone(), |(_, key)| key);
-                self.trust.certificate = Some((value, key));
+                self.way.trust.certificate = Some((value, key));
             }
             "key" => {
                 let certificate = self
+                    .way
                     .trust
                     .certificate
                     .take()
                     .map_or_else(|| value.clone(), |(file, _)| file);
-                self.trust.certificate = Some((certificate, value));
+                self.way.trust.certificate = Some((certificate, value));
             }
             "resolve" => {
                 let mut parts = value.trim_start_matches('+').splitn(3, ':');
@@ -554,16 +550,16 @@ impl Options {
                         .collect::<Option<Vec<_>>>()?;
                     Some((host.to_owned(), port, addresses))
                 })();
-                self.resolve.push(found.ok_or_else(|| {
+                self.way.resolve.push(found.ok_or_else(|| {
                     Failure::new(
                         49,
                         format!("Couldn't parse CURLOPT_RESOLVE entry '{value}'"),
                     )
                 })?);
             }
-            "unix-socket" => self.unix_socket = Some(value),
-            "ipv4" => self.only_ip = Some(4),
-            "ipv6" => self.only_ip = Some(6),
+            "unix-socket" => self.way.unix_socket = Some(value),
+            "ipv4" => self.way.only_ip = Some(4),
+            "ipv6" => self.way.only_ip = Some(6),
             "http1.0" => self.is_http10 = is_on,
             "path-as-is" => self.keeps_dots = is_on,
             "config" => {

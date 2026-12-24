@@ -1,4 +1,7 @@
-//! Connections, requests, and answers.
+//! Connections, requests, and answers, for the programs that speak HTTP.
+
+pub mod tls;
+pub mod url;
 
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
@@ -7,9 +10,41 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ristux_programs::describe;
+use crate::describe;
 
-use crate::{Failure, Options, tls, url::Url};
+use {tls::Trust, url::Url};
+
+/// Why something did not work, with the number that `curl` ends with then.
+#[derive(Debug, Clone)]
+pub struct Failure {
+    pub status: u8,
+    pub message: String,
+}
+
+impl Failure {
+    pub fn new(status: u8, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+}
+
+/// How to reach a server.
+#[derive(Default)]
+pub struct Way {
+    /// 4 or 6, when only addresses of that version are wanted.
+    pub only_ip: Option<u8>,
+    /// Addresses that are used without asking for them.
+    pub resolve: Vec<(String, u16, Vec<IpAddr>)>,
+    pub unix_socket: Option<String>,
+    /// The longest that connecting can take.
+    pub connect_time: Option<Duration>,
+    /// The longest that everything can take.
+    pub max_time: Option<Duration>,
+    pub trust: Trust,
+    pub is_verbose: bool,
+}
 
 pub enum Stream {
     Plain(TcpStream),
@@ -86,9 +121,9 @@ pub struct Times {
     pub first: Duration,
 }
 
-fn addresses(url: &Url, options: &Options) -> Result<Vec<SocketAddr>, Failure> {
+fn addresses(url: &Url, way: &Way) -> Result<Vec<SocketAddr>, Failure> {
     let (host, port) = (url.host.as_str(), url.port());
-    for (name, wanted, address) in &options.resolve {
+    for (name, wanted, address) in &way.resolve {
         if (name == "*" || name.eq_ignore_ascii_case(host)) && *wanted == port {
             return Ok(address
                 .iter()
@@ -96,7 +131,7 @@ fn addresses(url: &Url, options: &Options) -> Result<Vec<SocketAddr>, Failure> {
                 .collect());
         }
     }
-    let is_fitting = |address: &SocketAddr| match options.only_ip {
+    let is_fitting = |address: &SocketAddr| match way.only_ip {
         Some(4) => address.is_ipv4(),
         Some(_) => address.is_ipv6(),
         None => true,
@@ -117,13 +152,13 @@ fn addresses(url: &Url, options: &Options) -> Result<Vec<SocketAddr>, Failure> {
 
 pub fn connect(
     url: &Url,
-    options: &Options,
+    way: &Way,
     start: Instant,
     times: &mut Times,
 ) -> Result<Connection, Failure> {
     let begin = Instant::now();
-    let end = options.max_time.map(|time| start + time);
-    if let Some(path) = &options.unix_socket {
+    let end = way.max_time.map(|time| start + time);
+    if let Some(path) = &way.unix_socket {
         let stream = UnixStream::connect(path);
         let fail = |err| {
             Failure::new(
@@ -147,12 +182,12 @@ pub fn connect(
             local: None,
         });
     }
-    let addresses = addresses(url, options)?;
+    let addresses = addresses(url, way)?;
     times.lookup = start.elapsed();
-    if options.is_verbose {
+    if way.is_verbose {
         eprintln!("* Host {}:{} was resolved.", url.shown_host(), url.port());
     }
-    let limit = options.connect_time.unwrap_or(Duration::from_secs(300));
+    let limit = way.connect_time.unwrap_or(Duration::from_secs(300));
     let mut last = None;
     for address in &addresses {
         let mut left = limit.saturating_sub(begin.elapsed());
@@ -163,13 +198,13 @@ pub fn connect(
             last = Some(io::ErrorKind::TimedOut.into());
             break;
         }
-        if options.is_verbose {
+        if way.is_verbose {
             eprintln!("*   Trying {address}...");
         }
         let stream = match TcpStream::connect_timeout(address, left) {
             Ok(stream) => stream,
             Err(err) => {
-                if options.is_verbose {
+                if way.is_verbose {
                     eprintln!("* connect to {address} failed: {}", describe(&err));
                 }
                 last = Some(err);
@@ -179,7 +214,7 @@ pub fn connect(
         let _ = stream.set_nodelay(true);
         times.connect = start.elapsed();
         let (remote, local) = (stream.peer_addr().ok(), stream.local_addr().ok());
-        if options.is_verbose {
+        if way.is_verbose {
             eprintln!(
                 "* Connected to {} ({}) port {}",
                 url.host,
@@ -189,10 +224,10 @@ pub fn connect(
         }
         let stream = if url.scheme == "https" {
             let _ = stream.set_read_timeout(Some(left));
-            let stream = tls::connect(stream, &url.host, &options.trust)?;
+            let stream = tls::connect(stream, &url.host, &way.trust)?;
             let _ = stream.sock.set_read_timeout(None);
             times.secured = start.elapsed();
-            if options.is_verbose {
+            if way.is_verbose {
                 let version = stream
                     .conn
                     .protocol_version()
@@ -206,7 +241,7 @@ pub fn connect(
                     version.unwrap_or_default(),
                     suite.unwrap_or_default()
                 );
-                let check = if options.trust.accepts_all {
+                let check = if way.trust.accepts_all {
                     "not checked"
                 } else {
                     "ok"

@@ -11,7 +11,7 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
 };
 
-use crate::Failure;
+use super::Failure;
 
 /// Where the certificates of the authorities are.
 const AUTHORITIES: &str = "/etc/ssl/certs/ca-certificates.crt";

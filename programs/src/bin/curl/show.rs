@@ -5,9 +5,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ristux_programs::dates;
+use ristux_programs::{dates, http::url::Url};
 
-use crate::{Facts, options::Options, url::Url};
+use crate::{Facts, options::Options};
 
 /// A date as in the head of an answer.
 pub fn date(time: i64) -> String {

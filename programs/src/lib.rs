@@ -4,6 +4,7 @@ pub mod args;
 pub mod dates;
 pub mod format;
 pub mod glob;
+pub mod http;
 pub mod pack;
 pub mod processes;
 pub mod signals;

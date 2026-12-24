@@ -1,11 +1,8 @@
 //! Gets what is at an address, or sends something there.
 
 mod cookies;
-mod http;
 mod options;
 mod show;
-mod tls;
-mod url;
 
 use std::{
     env,
@@ -16,31 +13,20 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use ristux_programs::{describe, end_with_reader, pack, path};
+use ristux_programs::{
+    describe, end_with_reader,
+    http::{
+        self, Body, Connection, Failure, Head, Times,
+        url::{self, Url},
+    },
+    pack, path,
+};
 
 use crate::{
     cookies::Jar,
-    http::{Body, Connection, Head, Times},
     options::{Options, remote_name},
     show::Progress,
-    url::Url,
 };
-
-/// Why something did not work, with the number that curl ends with then.
-#[derive(Debug, Clone)]
-pub struct Failure {
-    pub status: u8,
-    pub message: String,
-}
-
-impl Failure {
-    pub fn new(status: u8, message: impl Into<String>) -> Self {
-        Self {
-            status,
-            message: message.into(),
-        }
-    }
-}
 
 /// What is known about a transfer at its end, for `-w`.
 #[derive(Default)]
@@ -405,7 +391,7 @@ fn follow(
         let begin = Instant::now();
         let mut times = Times::default();
         facts.connects += 1;
-        let connection = http::connect(&url, options, begin, &mut times);
+        let connection = http::connect(&url, &options.way, begin, &mut times);
         facts.times = times;
         facts.total = start.elapsed();
         let mut connection = connection?;
@@ -481,7 +467,7 @@ fn follow(
             let fragment = target.fragment.clone().or(url.fragment);
             url = Url { fragment, ..target };
             facts.redirect_time = start.elapsed();
-            if options.is_verbose {
+            if options.way.is_verbose {
                 eprintln!("* Issue another request to this URL: '{url}'");
             }
             continue;
@@ -818,7 +804,7 @@ fn send(
     facts: &mut Facts,
     progress: &mut Progress,
 ) -> Result<(), Failure> {
-    if options.is_verbose {
+    if options.way.is_verbose {
         head.lines().for_each(|line| eprintln!("> {line}"));
     }
     facts.request_size += head.len() as u64;
@@ -875,7 +861,7 @@ fn receive(
         progress.start();
         heads.extend_from_slice(&head.text);
         facts.head_size += head.text.len() as u64;
-        if options.is_verbose {
+        if options.way.is_verbose {
             String::from_utf8_lossy(&head.text)
                 .lines()
                 .for_each(|line| eprintln!("< {line}"));
