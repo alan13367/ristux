@@ -109,12 +109,13 @@ impl Git {
         let parents: Vec<Vec<u8>> = file.parents.iter().map(read).collect::<Result<_>>()?;
         let count = parents.len();
         let all = (1u32 << count) - 1;
-        let id = |side: &Option<Side>, content: &[u8]| -> Result<ObjectId> {
-            Ok(match side {
+        let id = |side: &Option<Side>| -> ObjectId {
+            match side {
                 None => self.repo.object_hash().null(),
                 Some(Side { id: Some(id), .. }) => *id,
-                Some(_) => self.id_of(content)?,
-            })
+                // The file itself has none until it is added.
+                Some(_) => self.repo.object_hash().null(),
+            }
         };
         let quote = |prefix: &str| {
             let mut name = gix::bstr::BString::from(prefix);
@@ -124,10 +125,10 @@ impl Git {
         let word = if is_dense { "cc" } else { "combined" };
         let mut head = vec![format!("diff --{word} {}", quote(""))];
         let mut ids = Vec::new();
-        for (side, content) in file.parents.iter().zip(&parents) {
-            ids.push(self.abbreviate(id(side, content)?, shape));
+        for side in &file.parents {
+            ids.push(self.abbreviate(id(side), shape));
         }
-        let new = self.abbreviate(id(&file.result, &result)?, shape);
+        let new = self.abbreviate(id(&file.result), shape);
         head.push(format!("index {}..{new}", ids.join(",")));
         let mode = file.result.as_ref().map_or(0, |side| side.mode);
         let modes: Vec<u32> = file

@@ -1,21 +1,33 @@
 //! `git`, on the library gix. The words, the numbers, and the order of what it prints follow
 //! Git 2.47, because people and agents read them, and scripts take them apart.
 
+mod add;
 mod changes;
 mod combined;
+mod commit;
+mod config;
 mod diff;
+mod files;
 mod graph;
+mod index;
 mod lines;
 mod log;
+mod merge;
+mod moves;
 mod names;
 mod options;
 mod patch;
 mod pretty;
+mod rebase;
+mod references;
 mod repository;
 mod revisions;
+mod sequence;
+mod stash;
 mod state;
 mod status;
 mod stop;
+mod switch;
 mod words;
 
 use std::{
@@ -37,16 +49,104 @@ type Command = fn(&[String]) -> Result;
 
 /// The commands, with a line about each for `git help`.
 const COMMANDS: &[(&str, Command, &str)] = &[
+    ("add", add::add, "Add file contents to the index"),
+    ("branch", switch::branch, "List, create, or delete branches"),
+    (
+        "checkout",
+        switch::checkout,
+        "Switch branches or restore working tree files",
+    ),
+    (
+        "cherry-pick",
+        sequence::cherry_pick,
+        "Apply the changes introduced by some existing commits",
+    ),
+    (
+        "clean",
+        add::clean,
+        "Remove untracked files from the working tree",
+    ),
+    ("commit", commit::run, "Record changes to the repository"),
+    (
+        "config",
+        config::run,
+        "Get and set repository or global options",
+    ),
+    (
+        "describe",
+        references::describe,
+        "Give an object a human readable name based on an available ref",
+    ),
     (
         "diff",
         diff::run,
         "Show changes between commits, commit and working tree, etc",
     ),
+    (
+        "for-each-ref",
+        references::for_each,
+        "Output information on each ref",
+    ),
     ("log", log::log, "Show commit logs"),
+    (
+        "merge",
+        merge::run,
+        "Join two or more development histories together",
+    ),
+    (
+        "merge-base",
+        merge::base,
+        "Find as good common ancestors as possible for a merge",
+    ),
+    (
+        "mv",
+        add::rename,
+        "Move or rename a file, a directory, or a symlink",
+    ),
     ("rev-list", log::rev_list, "List commits, the newest first"),
+    (
+        "rebase",
+        rebase::run,
+        "Reapply commits on top of another base tip",
+    ),
+    ("reflog", references::reflog, "Manage reflog information"),
+    (
+        "reset",
+        add::reset,
+        "Reset current HEAD to the specified state",
+    ),
+    ("restore", add::restore, "Restore working tree files"),
+    ("revert", sequence::revert, "Revert some existing commits"),
+    (
+        "rm",
+        add::remove,
+        "Remove files from the working tree and from the index",
+    ),
     ("shortlog", log::shortlog, "Summarize the output of git log"),
     ("show", log::show, "Show various types of objects"),
+    (
+        "show-ref",
+        references::show,
+        "List references in a local repository",
+    ),
+    (
+        "stash",
+        stash::run,
+        "Stash the changes in a dirty working directory away",
+    ),
     ("status", status::run, "Show the working tree status"),
+    ("switch", switch::switch, "Switch branches"),
+    (
+        "symbolic-ref",
+        references::symbolic,
+        "Read, modify and delete symbolic refs",
+    ),
+    ("tag", switch::tag, "Create, list, or delete a tag"),
+    (
+        "update-ref",
+        references::update,
+        "Update the object name stored in a ref safely",
+    ),
 ];
 
 /// Sets a variable for this program and for those that it starts.
@@ -146,13 +246,23 @@ fn run(words: Vec<String>) -> Result {
         }
         _ => {}
     }
+    start(&command, words, &mut Vec::new())
+}
+
+/// Runs a command by its name, which can also be one that the settings define.
+fn start(command: &str, words: Vec<String>, seen: &mut Vec<String>) -> Result {
     match COMMANDS.iter().find(|(name, ..)| *name == command) {
         Some((_, run, _)) => run(&words),
         None => {
+            if let Some(text) = alias(command) {
+                return start_alias(command, &text, words, seen);
+            }
             eprintln!("git: '{command}' is not a git command. See 'git --help'.");
-            let is_near = |name: &&str| names::distance(name, &command) <= 2;
-            let near: Vec<_> = COMMANDS.iter().map(|command| command.0).collect();
-            let near: Vec<_> = near.into_iter().filter(is_near).collect();
+            let distance = |name: &str| names::distance(command, name);
+            let least = COMMANDS.iter().map(|known| distance(known.0)).min();
+            let least = least.filter(|least| *least < 6);
+            let near = COMMANDS.iter().map(|known| known.0);
+            let near: Vec<_> = near.filter(|name| Some(distance(name)) == least).collect();
             match near.len() {
                 0 => {}
                 1 => eprintln!("\nThe most similar command is\n\t{}", near[0]),
@@ -161,6 +271,54 @@ fn run(words: Vec<String>) -> Result {
             Err(Stop::Status(1))
         }
     }
+}
+
+/// What the settings say that a name stands for.
+fn alias(name: &str) -> Option<String> {
+    let key = format!("alias.{name}");
+    match repository::Git::open() {
+        Ok(git) => git.setting(&key),
+        Err(_) => {
+            let file = gix::config::File::from_globals().ok()?;
+            Some(file.string(key.as_str())?.to_string())
+        }
+    }
+}
+
+fn start_alias(name: &str, text: &str, words: Vec<String>, seen: &mut Vec<String>) -> Result {
+    if let Some(command) = text.strip_prefix('!') {
+        let mut shell = std::process::Command::new("sh");
+        shell
+            .args(["-c", &format!("{command} \"$@\""), command])
+            .args(words);
+        if let Ok(git) = repository::Git::open() {
+            shell.env("GIT_PREFIX", git.prefix.to_string());
+            if let Some(top) = git.repo.workdir() {
+                shell.current_dir(top);
+            }
+        }
+        let status = shell.status()?;
+        return match status.code() {
+            Some(0) => Ok(()),
+            code => Err(Stop::Status(code.unwrap_or(128) as u8)),
+        };
+    }
+    if seen.iter().any(|known| known == name) {
+        return stop::fatal(format!(
+            "alias loop detected: expansion of '{}' does not terminate",
+            seen[0]
+        ));
+    }
+    seen.push(name.to_owned());
+    let Some(mut all) = names::split_words(text) else {
+        return stop::fatal(format!("bad alias.{name} string: unclosed quote"));
+    };
+    if all.is_empty() {
+        return stop::fatal(format!("empty alias for {name}"));
+    }
+    let command = all.remove(0);
+    all.extend(words);
+    start(&command, all, seen)
 }
 
 fn main() -> ExitCode {

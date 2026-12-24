@@ -32,11 +32,30 @@ impl Head {
     }
 }
 
+/// Says that there is no repository. The search ends where another file system begins.
+fn not_found<T>() -> Result<T> {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(name) = std::env::var_os("GIT_DIR") {
+        return fatal(format!("not a git repository: '{}'", name.display()));
+    }
+    let here = std::env::current_dir()?;
+    let device = |path: &std::path::Path| path.metadata().map(|facts| facts.dev()).ok();
+    let own = device(&here);
+    match here.ancestors().find(|above| device(above) != own) {
+        Some(outside) => fatal(format!(
+            "not a git repository (or any parent up to mount point {})\n\
+             Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).",
+            outside.display()
+        )),
+        None => fatal("not a git repository (or any of the parent directories): .git"),
+    }
+}
+
 impl Git {
     /// Finds the repository of the current directory.
     pub fn open() -> Result<Self> {
         let Ok(repo) = gix::discover_with_environment_overrides(".") else {
-            return fatal("not a git repository (or any of the parent directories): .git");
+            return not_found();
         };
         let mut prefix = BString::default();
         if let Ok(Some(path)) = repo.prefix()
@@ -55,6 +74,16 @@ impl Git {
             Some(_) => Ok(git),
             None => fatal("this operation must be run in a work tree"),
         }
+    }
+
+    /// The index as it is in its file. What the library keeps can be older, because files that are
+    /// written in the same moment have the same time.
+    pub fn index_now(&self) -> Result<gix::index::File> {
+        if self.repo.index_path().exists() {
+            return Ok(self.repo.open_index()?);
+        }
+        let state = gix::index::State::new(self.repo.object_hash());
+        Ok(gix::index::File::from_state(state, self.repo.index_path()))
     }
 
     pub fn head(&self) -> Result<Head> {
@@ -131,7 +160,9 @@ impl Git {
             };
             let is_name = to != "HEAD" && matches!(self.repo.try_find_reference(to), Ok(Some(_)));
             let name = if is_name {
-                to.into()
+                let is_branch = self.reference(&format!("refs/heads/{to}")).is_some();
+                let start = if is_branch { "refs/heads/" } else { "" };
+                format!("{start}{to}")
             } else {
                 self.short(there)
             };
@@ -417,7 +448,7 @@ impl Git {
         &self,
         pair: &crate::changes::Pair,
     ) -> Result<Option<crate::combined::Joined>> {
-        let index = self.repo.index_or_empty()?;
+        let index = self.index_now()?;
         let mut parents = Vec::new();
         for stage in [
             gix::index::entry::Stage::Ours,

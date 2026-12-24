@@ -56,6 +56,36 @@ struct Choice {
     can_be_off: bool,
 }
 
+/// Attaches the next word to options that take one if there is any, as `--contains` does.
+pub fn join_optional(words: &[String], names: &[&str]) -> Vec<String> {
+    let mut joined: Vec<String> = Vec::new();
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        joined.push(word.clone());
+        if word == "--" {
+            break;
+        }
+        if names.contains(&word.as_str())
+            && let Some(value) = words.next()
+            && let Some(last) = joined.last_mut()
+        {
+            *last += &format!("={value}");
+        }
+    }
+    joined.extend(words.cloned());
+    joined
+}
+
+/// The options about commits that lists of branches and tags have.
+pub const ABOUT_COMMITS: [&str; 6] = [
+    "--contains",
+    "--no-contains",
+    "--with",
+    "--without",
+    "--merged",
+    "--no-merged",
+];
+
 impl Known {
     fn choices(&self) -> Vec<Choice> {
         let read = |word: &'static str| {

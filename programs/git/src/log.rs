@@ -832,7 +832,7 @@ fn show_entries(
             _ => at.to_string(),
         };
         let entry = Entry {
-            name: format!("{name}@{{{place}}}"),
+            name: format!("{}@{{{place}}}", name.strip_prefix("refs/").unwrap_or(name)),
             ..entry
         };
         let mut text = Vec::new();

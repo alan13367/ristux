@@ -290,6 +290,26 @@ pub const FORMATS: [&str; 8] = [
     "reference",
 ];
 
+impl<'a> Pretty<'a> {
+    /// Commits as `git log` shows them without any option.
+    pub fn plain(git: &'a Git) -> Self {
+        Self {
+            git,
+            layout: Layout::Medium,
+            is_terminated: false,
+            dates: Dates::usual(),
+            shortens: false,
+            id_len: None,
+            color: false,
+            decorations: None,
+            shows_names: false,
+            full_names: false,
+            shows_parents: false,
+            people: Default::default(),
+        }
+    }
+}
+
 impl Pretty<'_> {
     /// Reads the value of `--pretty` or `--format`.
     pub fn choose(&mut self, text: &str) -> Result {

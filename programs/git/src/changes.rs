@@ -135,7 +135,7 @@ impl<'a> Filter<'a> {
         if patterns.is_empty() {
             return Ok(Self { patterns: None });
         }
-        let index = git.repo.index_or_empty()?;
+        let index = git.index_now()?;
         let source = gix::worktree::stack::state::attributes::Source::IdMapping;
         let found = git.repo.pathspec(false, patterns, false, &index, source)?;
         Ok(Self {
@@ -287,7 +287,7 @@ impl Git {
             }
             return Ok(found);
         }
-        let index = self.repo.index_or_empty()?;
+        let index = self.index_now()?;
         for entry in index.entries() {
             let path = entry.path(&index).to_owned();
             let is_merged = entry.stage() == gix::index::entry::Stage::Unconflicted;

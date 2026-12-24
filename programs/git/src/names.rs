@@ -7,28 +7,59 @@ use std::{
 
 use gix::bstr::{BStr, BString, ByteSlice};
 
-/// How many letters have to change to turn one word into the other. Two that changed places
-/// count as one.
+/// How much work it is to turn a word into another, where some mistakes count more than others.
 pub fn distance(one: &str, other: &str) -> usize {
+    const CHANGED: usize = 2;
+    const MISSING: usize = 1;
+    const TOO_MUCH: usize = 3;
     let (one, other): (Vec<_>, Vec<_>) = (one.chars().collect(), other.chars().collect());
     let mut rows = vec![vec![0; other.len() + 1]; one.len() + 1];
     for i in 0..=one.len() {
         for j in 0..=other.len() {
-            rows[i][j] = if i == 0 || j == 0 {
-                i + j
-            } else {
-                let differs = usize::from(one[i - 1] != other[j - 1]);
-                let mut best = (rows[i - 1][j - 1] + differs)
-                    .min(rows[i - 1][j] + 1)
-                    .min(rows[i][j - 1] + 1);
-                if i > 1 && j > 1 && one[i - 1] == other[j - 2] && one[i - 2] == other[j - 1] {
-                    best = best.min(rows[i - 2][j - 2] + 1);
+            rows[i][j] = match (i, j) {
+                (0, _) => j * MISSING,
+                (_, 0) => i * TOO_MUCH,
+                _ => {
+                    let differs = if one[i - 1] == other[j - 1] {
+                        0
+                    } else {
+                        CHANGED
+                    };
+                    let mut best = (rows[i - 1][j - 1] + differs)
+                        .min(rows[i - 1][j] + TOO_MUCH)
+                        .min(rows[i][j - 1] + MISSING);
+                    // Two letters in the wrong order are the most common mistake.
+                    if i > 1 && j > 1 && one[i - 1] == other[j - 2] && one[i - 2] == other[j - 1] {
+                        best = best.min(rows[i - 2][j - 2]);
+                    }
+                    best
                 }
-                best
             };
         }
     }
     rows[one.len()][other.len()]
+}
+
+/// Splits text into words as a shell does. There are none if a quote does not end.
+pub fn split_words(text: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    let mut signs = text.chars();
+    while let Some(sign) = signs.next() {
+        match (sign, quote) {
+            (sign, Some(end)) if sign == end => quote = None,
+            ('\\', None | Some('"')) => word.get_or_insert_default().push(signs.next()?),
+            ('"' | '\'', None) => {
+                quote = Some(sign);
+                word.get_or_insert_default();
+            }
+            (sign, None) if sign.is_whitespace() => words.extend(word.take()),
+            _ => word.get_or_insert_default().push(sign),
+        }
+    }
+    words.extend(word);
+    quote.is_none().then_some(words)
 }
 
 /// Puts a name in quotes if it has unusual characters, as in C. Those outside ASCII count as
@@ -138,9 +169,22 @@ mod tests {
     #[test]
     fn distances() {
         assert_eq!(distance("status", "status"), 0);
-        assert_eq!(distance("stauts", "status"), 1);
+        assert_eq!(distance("stauts", "status"), 0);
+        assert_eq!(distance("stats", "status"), 1);
+        assert_eq!(distance("statuss", "status"), 3);
         assert_eq!(distance("comit", "commit"), 1);
         assert_eq!(distance("", "abc"), 3);
+    }
+
+    #[test]
+    fn words_are_split() {
+        let split = |text| split_words(text).map(|words| words.join("|"));
+        assert_eq!(
+            split("log  --format='%h %s' \"a b\"\\ c").unwrap(),
+            "log|--format=%h %s|a b c"
+        );
+        assert_eq!(split("a '").as_deref(), None);
+        assert_eq!(split("''").as_deref(), Some(""));
     }
 
     #[test]

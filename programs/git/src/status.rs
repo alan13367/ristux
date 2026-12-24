@@ -143,7 +143,7 @@ impl Form<'_> {
                 }
             }
         }
-        let index = git.repo.index_or_empty()?;
+        let index = git.index_now()?;
         let zero = git.repo.object_hash().null();
         let file_mode = |path: &BStr, usual: u32| -> u32 {
             let Some(path) = git.repo.workdir_path(path) else {
@@ -310,8 +310,24 @@ pub fn follows_text(git: &Git, head: &Head) -> Result<String> {
 
 /// The format for people, which `git commit` also uses.
 pub fn long(git: &Git, state: &State, untracked: Untracked, out: &mut Vec<u8>) -> Result {
-    let head = git.head()?;
     let hints = git.flag("advice.statusHints", true);
+    write_long(git, state, untracked, hints, "No commits yet", out)
+}
+
+/// The same for the comments below the message of a commit, which have no advice.
+pub fn long_for_commit(git: &Git, state: &State, out: &mut Vec<u8>) -> Result {
+    write_long(git, state, Untracked::Normal, false, "Initial commit", out)
+}
+
+fn write_long(
+    git: &Git,
+    state: &State,
+    untracked: Untracked,
+    hints: bool,
+    without_commits: &str,
+    out: &mut Vec<u8>,
+) -> Result {
+    let head = git.head()?;
     // Restoring would lose what is being merged or picked.
     let is_merging = matches!(
         git.repo.state(),
@@ -328,7 +344,7 @@ pub fn long(git: &Git, state: &State, untracked: Untracked, out: &mut Vec<u8>) -
     }
     git.write_progress(state, hints, out)?;
     if head.id().is_none() {
-        writeln!(out, "\nNo commits yet\n")?;
+        writeln!(out, "\n{without_commits}\n")?;
     }
     let restore = match head.id() {
         Some(_) => "use \"git restore --staged <file>...\" to unstage",

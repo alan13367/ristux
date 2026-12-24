@@ -14,7 +14,11 @@ use gix::{
     },
 };
 
-use crate::{repository::Git, stop::Result};
+use crate::{
+    changes::{Filter, Renames, Side, Source},
+    repository::Git,
+    stop::Result,
+};
 
 /// A file that changed. The letter is one of `A`, `M`, `D`, `R`, `C`, and `T`.
 #[derive(Debug, Clone)]
@@ -62,6 +66,7 @@ impl State {
         let status = git
             .repo
             .status(gix::progress::Discard)?
+            .index(git.index_now()?.into())
             .untracked_files(match untracked {
                 Untracked::No => UntrackedFiles::None,
                 Untracked::Normal => UntrackedFiles::Collapsed,
@@ -103,6 +108,7 @@ impl State {
         let status = git
             .repo
             .status(gix::progress::Discard)?
+            .index(git.index_now()?.into())
             .untracked_files(UntrackedFiles::None)
             .index_worktree_rewrites(None);
         let mut state = Self::default();
@@ -110,6 +116,29 @@ impl State {
             state.add_unstaged(item?);
         }
         Ok(state)
+    }
+
+    /// Compares the index with another tree than that of the last commit.
+    pub fn staged_from(&mut self, git: &Git, tree: Option<gix::ObjectId>) -> Result {
+        let mut all = Filter::new(git, &[])?;
+        let old = Source::Tree(tree);
+        let pairs = git.compare(old, Source::Index, &mut all)?;
+        let renames = Renames::default();
+        let pairs = git.find_renames(pairs, old, &renames)?;
+        let side = |side: &Side| Some((side.mode.into(), side.id?));
+        self.staged = pairs
+            .iter()
+            .map(|pair| Change {
+                letter: pair.letter(),
+                path: pair.path().to_owned(),
+                from: (pair.is_rename())
+                    .then(|| pair.old.as_ref().map(|old| old.path.clone()))
+                    .flatten(),
+                before: pair.old.as_ref().and_then(side),
+                after: pair.new.as_ref().and_then(side),
+            })
+            .collect();
+        Ok(())
     }
 
     fn add_staged(&mut self, change: IndexChange) {
