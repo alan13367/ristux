@@ -42,11 +42,10 @@ Ristux has not been tried on physical hardware.
 | --- | --- |
 | Tests | The `cc_*` probes print fixed "ok" lines instead of testing anything, except for a small file check in `cc_ext2`. The original C probes are in git history before commit `8467665`. |
 | Power cuts | Everything that `fsync` confirmed survives. Without a journal, a cut in the middle of other work can leave lost blocks, which only `e2fsck` on another system repairs. |
-| User memory | The allocator of the Rust `std` port never frees; the tools of Ristux do. When memory runs out, the program that asks next is stopped, whoever used it. At most 4 GiB of files stay in memory. |
+| User memory | When memory runs out, the program that asks next is stopped, whoever used it. At most 4 GiB of files stay in memory. |
 | Network | No IPv6. Cards are polled every 10 ms, which limits the speed and delays answers. With several cards, the one that has a cable at the start is used. Split packets are ignored, and TCP has no selective acknowledgments or keep-alive. |
-| Names | The tools of Ristux look up host names, but programs that use the Rust `std` port, such as Cargo, cannot yet. |
 | CPU use | At most eight CPUs. The first one looks after the network and USB devices every 10 ms, also when nothing happens. The process table and the file system have one lock each. |
-| UNIX interfaces | No `inotify` or detailed signal information (`SA_SIGINFO`). |
+| UNIX interfaces | No `inotify`, `mremap`, or real-time signals. |
 | Vector instructions | Programs can use SSE but not AVX, because the kernel does not save those registers. |
 | Security | Addresses are not randomized. Group passwords (`/etc/gshadow`), ACLs, and capabilities do not exist: a process is root or it is not. |
 | Kernel image | The 512 MiB kernel heap is part of the image and must fit in one free range of low memory. |
@@ -116,7 +115,8 @@ steps are in order, because each one relies on those before it.
    UNIX sockets that can pass open files, and sessions that own a terminal, with the
    rules for the background and for hanging up, `sendfile`, `fallocate`, `chroot`, and
    `vfork`. `ipc_check`, `proc_check`, `tty_check`, `fs_check`, and `perm_check` test
-   them. `inotify` and `SA_SIGINFO` come later, when a program needs them.
+   them. Signal handlers get all information, as on Linux. `inotify` comes later, when a
+   program needs it.
    *Check:* each has a test that also covers its error cases.
 5. **Memory.** Load programs page by page from one shared cache of file pages,
    lift the 128 MiB heap limit, and give userland and `std` an allocator that
@@ -136,8 +136,8 @@ frees closed connections and refuses those that nobody accepts. DHCP runs in the
 background, notices the cable, and renews the address. The drivers no longer invent
 answers. Tools find computers by name, with the server that DHCP says. At every start
 the kernel tests this with two simulated computers and a bad wire between them, and
-`net_check` tests what programs see. Next: names in the Rust `std` port, interrupts
-instead of polling, then IPv6.
+`net_check` tests what programs see. Programs that use `std` find names with the same
+code. Next: interrupts instead of polling, then IPv6.
 
 #### Memory
 
@@ -159,8 +159,11 @@ memory whole. This is what replaces it, in stages that each leave a working syst
 4. **Programs from the cache.** Done. `execve` reads only the headers and maps the rest. A
    page arrives when it is first used, together with its neighbors, and all processes
    share the pages that they do not change. Nobody can write to a program while it runs.
-5. **The allocator in `std`**, together with the other additions to the toolchain, because
-   each of them needs a rebuild of `rustc`.
+5. **The allocator in `std`.** Done, as part of a new C library in Rust, which `std` has
+   inside. It gives memory back, uses all CPUs, and has what programs for Linux expect:
+   threads, locks, signals, names, users, terminals, and more. The kernel's flags and
+   structures are now those of Linux. `std_check` tests it with over 140
+   checks; `toolchain/rust-overlay/README.md` explains it.
 
 Reading a page can take long, so a page fault that needs the disk waits without the lock
 of the address space, and looks again afterwards.
@@ -233,8 +236,8 @@ N150 without a panic, leak, or filesystem error.
 
 ### Phase 5: A useful system
 
-1. The remaining toolchain work in [toolchain.md](toolchain.md): floating-point
-   ABI, unwinding, common crates, and HTTPS access to crates.io.
+1. The remaining toolchain work in [toolchain.md](toolchain.md): unwinding, common
+   crates, and HTTPS access to crates.io.
 2. An SSH server, package downloads, and system updates.
 3. A decision on graphics: stay with the console, or add a simple framebuffer
    desktop.
@@ -248,31 +251,38 @@ What makes Ristux a good place for coding agents. The design and the reasons are
 [agents.md](agents.md). It starts when Phase 1 is done, and does not wait for the
 other phases except where noted. Each step is useful without the next one.
 
-1. **Yawl runs on Ristux**, with a model on another computer in the network. Needs a
-   `git` command, the rewritten TCP, an allocator that frees, and a console font with
-   box-drawing characters.
+1. **The usual commands, complete.** Agents, and people, type what they know from Linux.
+   Many tools have only a few options so far: `sed` does not know ranges of lines such as
+   `1,7d`, `grep` does not search directories, `find` runs no commands, `curl_lite`
+   prints the headers with the file, and there is no `time`. The shell does not accept a
+   loop on one line when somebody types it.
+   *Check:* a list of a few hundred ordinary command lines gives the same output on
+   Ristux as on Linux.
+2. **Yawl runs on Ristux**, with a model on another computer in the network. Still needs
+   a `git` command, `cargo test`, which stops at the missing unwinding (see
+   [toolchain.md](toolchain.md)), and a console font with box-drawing characters.
    *Check:* inside Ristux, Yawl finds and fixes a planted bug in a small Cargo project,
    and the project's tests pass afterwards.
-2. **Sandboxes: members, limits, files, and network.** Yawl uses them for its commands.
+3. **Sandboxes: members, limits, files, and network.** Yawl uses them for its commands.
    *Check:* a program that tries to escape, by `setsid`, setuid programs, symbolic
    links, open descriptors, or using up memory and processes, reaches nothing outside,
    and nothing of it is left after the end.
-3. **Sandboxes: changes and record.**
+4. **Sandboxes: changes and record.**
    *Check:* two agents change the same project at the same time. Applying one and
    dropping the other gives exactly the files of the first. The recorded list of
    changes is the same as that of a comparison of all files.
-4. **Text for both.** `md` and `help`, `/etc/AGENTS.md`, `--json` for the system
+5. **Text for both.** `md` and `help`, `/etc/AGENTS.md`, `--json` for the system
    commands, and crash reports. Small pieces that can be done at any time.
    *Check:* an agent that knows only `/etc/AGENTS.md` answers a fixed list of questions
    about the running system correctly.
-5. **Model service**, with keys, budgets, and nibble-rs as the local engine. Needs AVX2
+6. **Model service**, with keys, budgets, and nibble-rs as the local engine. Needs AVX2
    support in the kernel, and HTTPS from Phase 5 for providers on the internet.
    *Check:* Yawl works with a local model in a sandbox without network, and the key of
    a provider cannot be found from inside a sandbox.
-6. **Control of the system**, with approval by the user on another virtual console.
+7. **Control of the system**, with approval by the user on another virtual console.
    *Check:* an agent changes the network settings after the user agreed, and cannot do
    so, or answer the question itself, without that.
-7. **Unattended work.** Terminals that stay and can be read as text, `inotify`, and
+8. **Unattended work.** Terminals that stay and can be read as text, `inotify`, and
    sessions that continue after logging out. Remote use needs the SSH server of Phase 5.
    *Check:* a task started over SSH is finished, with its record, after the connection
    was cut.

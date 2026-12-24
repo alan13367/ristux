@@ -186,75 +186,6 @@ patch_rustc_target() {
   fi
 }
 
-patch_one_ristux_libc() {
-  local libc_dir="$1"
-
-  if [[ ! -f "$libc_dir/src/new/mod.rs" || ! -f "$libc_dir/src/unix/mod.rs" ]]; then
-    echo "official Rust source has an unsupported vendored libc layout at $libc_dir" >&2
-    exit 1
-  fi
-
-  perl -0pi -e 's/\} else if #\[cfg\(target_os = "redox"\)\] \{\n        mod redox;\n        \/\/ pub\(crate\) use redox::\*;\n    \} else if #\[cfg\(target_os = "rtems"\)\]/} else if #[cfg(target_os = "redox")] {\n        mod redox;\n        \/\/ pub(crate) use redox::*;\n    } else if #[cfg(target_os = "ristux")] {\n        mod relibc;\n        pub(crate) use relibc::*;\n    } else if #[cfg(target_os = "rtems")]/' "$libc_dir/src/new/mod.rs"
-  perl -0pi -e 's/\} else if #\[cfg\(target_os = "redox"\)\] \{\n        #\[cfg_attr\(/} else if #[cfg(target_os = "ristux")] {\n        extern "C" {}\n    } else if #[cfg(target_os = "redox")] {\n        #[cfg_attr(/' "$libc_dir/src/unix/mod.rs"
-  perl -0pi -e 's/\} else if #\[cfg\(target_os = "redox"\)\] \{\n        mod redox;\n        pub use self::redox::\*;/} else if #[cfg(any(target_os = "redox", target_os = "ristux"))] {\n        mod redox;\n        pub use self::redox::*;/' "$libc_dir/src/unix/mod.rs"
-  # Ristux reuses libc's Redox module but implements Linux ABI values. Items
-  # the Ristux extension defines replace upstream Redox definitions of the
-  # same name, which newer libc releases have started adding.
-  python3 - "$libc_dir/src/unix/redox/mod.rs" "$(overlay_file libc/src/unix/redox_ristux_ext.rs)" <<'PY'
-import pathlib
-import re
-import sys
-
-redox = pathlib.Path(sys.argv[1])
-extension = pathlib.Path(sys.argv[2]).read_text()
-item = r"pub (?:unsafe )?(?:const|static|type|struct|fn) "
-names = set(re.findall(rf"^\s*{item}(\w+)", extension, re.M))
-text = re.sub(
-    rf"^([ \t]*)({item}(\w+)\b)",
-    lambda m: f'{m.group(1)}#[cfg(not(target_os = "ristux"))]\n{m.group(1)}{m.group(2)}'
-    if m.group(3) in names
-    else m.group(0),
-    redox.read_text(),
-    flags=re.M,
-)
-redox.write_text(text + "\n" + extension)
-PY
-  cat >> "$libc_dir/src/unix/mod.rs" <<'RS'
-
-#[cfg(target_os = "ristux")]
-mod ristux_syscalls;
-RS
-  cp "$(overlay_file libc/src/unix/ristux_syscalls.rs)" "$libc_dir/src/unix/ristux_syscalls.rs"
-
-  grep -q 'target_os = "ristux"' "$libc_dir/src/new/mod.rs" || {
-    echo "failed to add Ristux relibc branch to official vendored libc" >&2
-    exit 1
-  }
-  grep -q 'extern "C" {}' "$libc_dir/src/unix/mod.rs" || {
-    echo "failed to add no-C-link Ristux branch to official vendored libc" >&2
-    exit 1
-  }
-  grep -q 'any(target_os = "redox", target_os = "ristux")' "$libc_dir/src/unix/mod.rs" || {
-    echo "failed to reuse Redox libc ABI module for official vendored libc" >&2
-    exit 1
-  }
-  grep -q 'pub const UTIME_OMIT' "$libc_dir/src/unix/redox/mod.rs" || {
-    echo "failed to add Ristux libc std shim constants to official vendored libc" >&2
-    exit 1
-  }
-  grep -q 'fn abort' "$libc_dir/src/unix/ristux_syscalls.rs" || {
-    echo "failed to add Ristux libc syscall shims to official vendored libc" >&2
-    exit 1
-  }
-
-  refresh_vendor_checksums \
-    "$libc_dir" \
-    src/new/mod.rs \
-    src/unix/mod.rs \
-    src/unix/redox/mod.rs \
-    src/unix/ristux_syscalls.rs
-}
-
 patch_ristux_libc() {
   local work_source="$1"
   local patched=0
@@ -265,10 +196,7 @@ patch_ristux_libc() {
     if [[ ! -f "$libc_dir/src/new/mod.rs" || ! -f "$libc_dir/src/unix/mod.rs" ]]; then
       continue
     fi
-    if ! grep -q 'target_os = "rtems"' "$libc_dir/src/new/mod.rs"; then
-      continue
-    fi
-    patch_one_ristux_libc "$libc_dir"
+    python3 scripts/lib/ristux_libc_patch.py "$libc_dir" "$RUST_OVERLAY_DIR"
     patched=$((patched + 1))
   done
 

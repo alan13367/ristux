@@ -1867,17 +1867,17 @@ pub fn getrandom(buf: &mut [u8], flags: u32) -> isize {
     }
 }
 
-#[inline]
+/// Sets a function that runs when the signal arrives. It gets the number of the signal, and
+/// the addresses of `siginfo_t` and `ucontext_t`.
 pub fn rt_sigaction(signum: usize, handler: usize) -> isize {
-    // The handler, the signals to block meanwhile, and the flags.
-    let action = [handler, 0, 0];
-    unsafe { syscall3(NR_RT_SIGACTION, signum, action.as_ptr() as usize, 0) }
+    rt_sigaction_with(signum, handler, 0, 0)
 }
 
-/// `action` points to the handler, the signals to block meanwhile, and the flags.
-#[inline]
-pub fn rt_sigaction_raw(signum: usize, action: usize) -> isize {
-    unsafe { syscall3(NR_RT_SIGACTION, signum, action, 0) }
+/// The same with the signals to block meanwhile, and flags.
+pub fn rt_sigaction_with(signum: usize, handler: usize, mask: u64, flags: usize) -> isize {
+    // Without a restorer, the kernel lets the handler return to its own code.
+    let action = [handler, flags, 0, mask as usize];
+    unsafe { syscall4(NR_RT_SIGACTION, signum, action.as_ptr() as usize, 0, 8) }
 }
 
 #[inline]
@@ -1891,11 +1891,6 @@ pub fn rt_sigprocmask(how: i32, set: *const u64, oldset: *mut u64, sigset_size: 
             sigset_size,
         )
     }
-}
-
-#[inline]
-pub fn rt_sigreturn(frame: usize) -> isize {
-    unsafe { syscall1(NR_RT_SIGRETURN, frame) }
 }
 
 #[inline]

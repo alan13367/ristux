@@ -6,13 +6,9 @@ extern crate ristux_userland;
 
 use ristux_userland::sys;
 
-extern "C" fn handle_sigint(signum: usize, frame: usize) -> ! {
+extern "C" fn handle_sigint(signum: i32) {
     if signum == 2 {
         let _ = sys::write(1, b"sig_demo: handler ran\n");
-    }
-    let _ = sys::rt_sigreturn(frame);
-    loop {
-        let _ = sys::sched_yield();
     }
 }
 

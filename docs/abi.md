@@ -30,7 +30,7 @@ Two Rust targets produce Ristux programs:
 
 | Range | Use |
 | --- | --- |
-| `0x40000000` | Syscall trampoline used by the Rust `std` and `libc` ports |
+| `0x40000000` | Small functions of the kernel; see "Processes and Threads" |
 | `0x40100000` | Program image of in-tree tools |
 | up to `0x70000000` | Program images, wherever they are linked to |
 | from `0x70000000` | `brk` heap, which ends at the next mapping |
@@ -105,7 +105,7 @@ allowed CPUs, unless `SCHED_RESET_ON_FORK` is set.
 The threads of a process share its memory, files, working directory, umask, user,
 and signal handlers. Each thread has its own signal mask, FS base, and GS base.
 `getpid` returns the same number in all of them, and `gettid` a different one,
-except in the first thread. A program ends when its first thread ends, or when any
+except in the first thread. A program ends when its last thread ends, or when any
 thread calls `exit_group`. `execve` ends the other threads.
 
 `clone` creates processes, not threads. It accepts `SIGCHLD` with an optional
@@ -115,10 +115,23 @@ thread calls `exit_group`. `execve` ends the other threads.
 Threads are created with the Ristux-specific `ristux_thread_create` call. Its
 arguments are the entry point, one argument for it, the stack top, the FS base,
 and an address where the kernel stores the id of the thread, and which it clears
-and wakes when the thread exits. `wait4` with that id then returns the exit status
-once; `wait4` for any child ignores threads. The
-`pthread_create` and `pthread_join` functions in the `libc` overlay, and so
-`std::thread`, are built on it.
+and wakes when the thread exits. As on Linux, nothing else remains of a thread, and
+`wait4` does not know threads. The `pthread_create` and `pthread_join` functions in the
+`libc` overlay, and so `std::thread`, are built on it.
+
+Compilers without an assembler cannot make system calls or read FS themselves. So the
+kernel puts some functions with the usual C calling convention into every program,
+0x20 bytes apart from each other:
+
+| Address | Function |
+| --- | --- |
+| `0x40000000` to `0x400000c0` | A system call with 0 to 6 arguments, after its number |
+| `0x400000e0` | Returns the word that FS points to |
+| `0x40000100` | Removes the memory at an address with a length, and ends the thread, without using the stack |
+| `0x40000120` | Ends a signal handler; only for returning to it |
+
+When a program starts, FS points to zeros, so the second one returns 0 until the
+program sets FS.
 
 ## Syscall ABI
 
@@ -140,18 +153,18 @@ The current Linux-like syscall surface is:
 | --- | --- | --- |
 | 0 | `read` | Blocks for terminals, pipes, and sockets. |
 | 1 | `write` | Files, terminals, pipes, and sockets. Up to 4096 bytes go into a pipe in one piece. |
-| 2 | `open` | `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_APPEND`, `O_NONBLOCK`, and `O_CLOEXEC`. |
+| 2 | `open` | `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_APPEND`, `O_NONBLOCK`, `O_CLOEXEC`, `O_DIRECTORY`, `O_NOFOLLOW`, `O_PATH`, `O_SYNC`, and `O_DSYNC`, with the values of Linux. `EOPNOTSUPP` for `O_TMPFILE`; other flags are ignored. |
 | 3 | `close` | Closes process-local descriptors. |
 | 4 | `stat` | Writes the Ristux Linux-compatible stat layout below. |
 | 5 | `fstat` | Descriptor metadata. |
 | 6 | `lstat` | Symlink metadata without final-target traversal. |
 | 7 | `poll` | Readiness for regular files, TTY, pipes, and sockets, up to 4096 descriptors. |
 | 8 | `lseek` | `SEEK_SET`, `SEEK_CUR`, and `SEEK_END`. Descriptors made by `dup` and `fork` share the position. `ESPIPE` for pipes and terminals. |
-| 9 | `mmap` | Anonymous and file-backed mappings, private or shared. Children have the same shared memory. |
-| 10 | `mprotect` | No-access/read/read-write page permission changes. |
+| 9 | `mmap` | Anonymous and file-backed mappings, private or shared. Children have the same shared memory. `MAP_FIXED` and `MAP_FIXED_NOREPLACE`; other flags are ignored. Memory cannot be writable and executable at once (`EINVAL`). |
+| 10 | `mprotect` | Changes the rights of pages: none, read, read and write, or read and execute. |
 | 11 | `munmap` | Unmaps page-aligned mmap ranges, and writes changes of shared files. |
 | 12 | `brk` | Sets the heap break. Threads share it, and lowering it unmaps memory, so callers must serialize their calls. |
-| 13 | `rt_sigaction` | Handler, mask, and flags, in this order. See [Signals](#signals). |
+| 13 | `rt_sigaction` | See [Signals](#signals). Unknown flags are left out. |
 | 14 | `rt_sigprocmask` | Reads and updates the signal mask of the thread. |
 | 15 | `rt_sigreturn` | Returns from a delivered signal frame. |
 | 16 | `ioctl` | Terminal requests, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `BLKGETSIZE64`, `BLKSSZGET`, `BLKRRPART`, and `HDIO_GET_IDENTITY` (SATA only) on disks. Others give `ENOTTY`. |
@@ -164,7 +177,7 @@ The current Linux-like syscall surface is:
 | 23 | `select` | `fd_set` readiness over the same TTY, pipe, file, and socket backend as `poll`. |
 | 24 | `sched_yield` | Yields to the scheduler. |
 | 26 | `msync` | Writes dirty `MAP_SHARED` file-backed pages back to the mapped file. |
-| 28 | `madvise` | Checks its arguments and does nothing. |
+| 28 | `madvise` | `MADV_DONTNEED` and `MADV_FREE` give the memory back; it is zero, or as the file is, when it is used again. Hints have no effect. `EINVAL` for advice that would change what a program sees: `MADV_REMOVE`, `MADV_DONTFORK`, `MADV_WIPEONFORK`, and `MADV_POPULATE_*`. |
 | 32 | `dup` | Duplicates a descriptor to the next free slot. |
 | 33 | `dup2` | Duplicates a descriptor to a requested slot. |
 | 34 | `pause` | Waits for a signal. |
@@ -204,7 +217,7 @@ The current Linux-like syscall surface is:
 | 76 | `truncate` | Path-based file resize with write-permission checks. |
 | 77 | `ftruncate` | Descriptor-based file resize. The new part reads as zeros and takes no space. |
 | 78 | `getdents` | Alias of the `getdents64` implementation. |
-| 79 | `getcwd` | Copies the current working directory. |
+| 79 | `getcwd` | Copies the current working directory. Returns its length with the zero. |
 | 80 | `chdir` | Changes current working directory. |
 | 81 | `fchdir` | `chdir` to an open directory. |
 | 82 | `rename` | Replaces the target in one step; directories can move to another parent. `EXDEV` between filesystems. |
@@ -245,7 +258,7 @@ The current Linux-like syscall surface is:
 | 121 | `getpgid` | Process group of a process. |
 | 124 | `getsid` | Session of a process. |
 | 127 | `rt_sigpending` | Reads the current pending signal mask. |
-| 128 | `rt_sigtimedwait` | Takes a blocked signal, or waits for it. `siginfo_t` has only the number. |
+| 128 | `rt_sigtimedwait` | Takes a blocked signal, or waits for it. |
 | 130 | `rt_sigsuspend` | Waits for a signal with another mask. |
 | 131 | `sigaltstack` | Stack for handlers with `SA_ONSTACK`. |
 | 132 | `utime` | Sets access and modification time from `struct utimbuf`, or to now. |
@@ -450,7 +463,8 @@ The rest of the interface that user programs rely on:
 - Memory/string/io: `mmap`, `munmap`, `mprotect`, `msync`, and `brk` are kernel
   interfaces. The tools here take small blocks from the `brk` heap and use them
   again, and give large ones a mapping of their own (`userland/src/alloc_impl.rs`).
-  The allocator of the Rust `std` port never frees memory.
+  The C library in the Rust `std` port does the same with mappings instead of `brk`,
+  and each thread keeps some free blocks for itself.
 
 ## Structure Layouts
 
@@ -490,10 +504,12 @@ Records are padded to 8-byte alignment. `d_off` is the next directory offset.
 A signal for a process goes to any thread that does not block it. The thread
 handles it before it returns from the kernel to the program.
 
-A handler runs on the stack of the program, 128 bytes below the stack pointer. It
-gets the signal number and a pointer to a frame with the registers, the signal
-mask, and the FPU state, and must end with `rt_sigreturn` and that pointer. This
-differs from Linux, which has a restorer function and another frame.
+Handlers work as on Linux. A handler runs on the stack of the program, 128 bytes
+below the stack pointer. It gets the signal number, a `siginfo_t`, and a `ucontext_t`,
+also without `SA_SIGINFO`, and may change the registers in the latter. It returns to
+the `sa_restorer` of the program, which calls `rt_sigreturn`. Without `SA_RESTORER`,
+it returns to a function of the kernel at `0x40000120`. `siginfo_t` names who sent the
+signal, what happened to which child, or the address of an error.
 
 When a handler interrupts a call that waits, the call returns `EINTR`. With
 `SA_RESTART`, these start again instead: `read`, `write`, `readv`, `wait4`,
@@ -501,9 +517,7 @@ When a handler interrupts a call that waits, the call returns `EINTR`. With
 limit. A signal without a handler, such as a stop and a later `SIGCONT`, is not
 noticed by the program; a call with a time limit keeps the limit.
 
-In a set of signals, signal 1 has the lowest bit, as on Linux. The flags `SA_NOCLDSTOP`,
-`SA_ONSTACK`, `SA_NODEFER`, and `SA_RESETHAND` have the values of Linux. `SA_RESTART` is 2,
-and `SA_SIGINFO` and real-time signals do not exist.
+In a set of signals, signal 1 has the lowest bit. Real-time signals do not exist.
 
 Errors in a program, such as a bad address, always give a signal to the thread that
 caused them, even if it blocks or ignores that signal.

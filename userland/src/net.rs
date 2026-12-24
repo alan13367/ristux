@@ -5,14 +5,12 @@ use core::fmt;
 
 use crate::sys;
 
-const A: u16 = 1;
-const INTERNET: u16 = 1;
-const HEADER: usize = 12;
-const MAX_MESSAGE: usize = 1500;
-const NAMES_PORT: u16 = 53;
-/// How often to ask, and how many seconds to wait each time.
-const ATTEMPTS: usize = 3;
-const PATIENCE: u64 = 2000;
+/// The formats are the same as in the C library, so there is only one copy of the code.
+#[path = "../../toolchain/rust-overlay/libc/src/unix/ristux/names.rs"]
+pub mod names;
+
+use names::{Answer, Question};
+pub use names::{parse_address as parse_ipv4, parse_number as parse_port};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LookupError {
@@ -36,57 +34,40 @@ impl fmt::Display for LookupError {
     }
 }
 
-pub fn parse_ipv4(text: &[u8]) -> Option<[u8; 4]> {
-    let mut parts = text.split(|byte| *byte == b'.');
-    let mut ip = [0; 4];
-    for byte in &mut ip {
-        *byte = parse_number(parts.next()?)?.try_into().ok()?;
-    }
-    parts.next().is_none().then_some(ip)
-}
-
-pub fn parse_port(text: &[u8]) -> Option<u16> {
-    parse_number(text)
-}
-
-fn parse_number(text: &[u8]) -> Option<u16> {
-    // The parser of the standard library would allow a sign.
-    if !text.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    core::str::from_utf8(text).ok()?.parse().ok()
-}
-
 /// The address of a computer, given as such or by name.
 pub fn lookup(host: &[u8]) -> Result<[u8; 4], LookupError> {
     if let Some(ip) = parse_ipv4(host) {
         return Ok(ip);
     }
     let host = host.strip_suffix(b".").unwrap_or(host);
-    if question(host).is_none() {
+    if Question::new(host).is_none() {
         return Err(LookupError::Invalid);
     }
-    if let Some(ip) = find_in_hosts(&read_file(c"/etc/hosts"), host) {
-        return Ok(ip);
+    let known = names::find_in_hosts(&read_file(c"/etc/hosts"), host);
+    if let Some(ip) = known.as_slice().first() {
+        return Ok(*ip);
     }
-    let servers = name_servers(&read_file(c"/etc/resolv.conf"));
+    let servers = names::servers(&read_file(c"/etc/resolv.conf"));
     let servers: Vec<_> = servers
-        .into_iter()
-        .map(|ip| sys::SockAddrIn::new(ip, NAMES_PORT))
+        .as_slice()
+        .iter()
+        .map(|ip| sys::SockAddrIn::new(*ip, names::PORT))
         .collect();
     ask_servers(&servers, host)
 }
 
 /// Asks servers for the address of a name, one after the other.
 pub fn ask_servers(servers: &[sys::SockAddrIn], host: &[u8]) -> Result<[u8; 4], LookupError> {
-    let question = question(host).ok_or(LookupError::Invalid)?;
+    let mut question = Question::new(host).ok_or(LookupError::Invalid)?;
     if servers.is_empty() {
         return Err(LookupError::NoServer);
     }
-    for _ in 0..ATTEMPTS {
+    for _ in 0..names::ATTEMPTS {
         for server in servers {
-            if let Some(result) = ask(server, &question) {
-                return result;
+            match ask(server, &mut question) {
+                Some(Answer::Found(found)) => return Ok(found.as_slice()[0]),
+                Some(Answer::Unknown) => return Err(LookupError::Unknown),
+                None => {}
             }
         }
     }
@@ -107,72 +88,21 @@ fn read_file(path: &core::ffi::CStr) -> Vec<u8> {
     data
 }
 
-/// The words of each line, without comments.
-fn lines(text: &[u8]) -> impl Iterator<Item = Vec<&[u8]>> {
-    text.split(|byte| *byte == b'\n').map(|line| {
-        let line = line.split(|byte| *byte == b'#').next().unwrap_or_default();
-        line.split(u8::is_ascii_whitespace)
-            .filter(|word| !word.is_empty())
-            .collect()
-    })
-}
-
-fn find_in_hosts(text: &[u8], host: &[u8]) -> Option<[u8; 4]> {
-    lines(text).find_map(|words| {
-        let (ip, names) = words.split_first()?;
-        let is_here = names.iter().any(|name| name.eq_ignore_ascii_case(host));
-        is_here.then(|| parse_ipv4(ip)).flatten()
-    })
-}
-
-fn name_servers(text: &[u8]) -> Vec<[u8; 4]> {
-    lines(text)
-        .filter(|words| words.first() == Some(&b"nameserver".as_slice()))
-        .filter_map(|words| parse_ipv4(words.get(1)?))
-        .collect()
-}
-
-/// The question for the address of a name, as the last part of a message.
-fn question(host: &[u8]) -> Option<Vec<u8>> {
-    let mut question = Vec::new();
-    for label in host.split(|byte| *byte == b'.') {
-        let is_valid = (1..64).contains(&label.len())
-            && label
-                .iter()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(byte));
-        if !is_valid {
-            return None;
-        }
-        question.push(label.len() as u8);
-        question.extend_from_slice(label);
-    }
-    question.push(0);
-    if question.len() > 255 {
-        return None;
-    }
-    question.extend_from_slice(&A.to_be_bytes());
-    question.extend_from_slice(&INTERNET.to_be_bytes());
-    Some(question)
-}
-
 /// Asks one server once. Nothing means that no useful answer came.
-fn ask(server: &sys::SockAddrIn, question: &[u8]) -> Option<Result<[u8; 4], LookupError>> {
+fn ask(server: &sys::SockAddrIn, question: &mut Question) -> Option<Answer> {
     let mut id = [0; 2];
     if sys::getrandom(&mut id, 0) != 2 {
         return None;
     }
-    let mut message = Vec::from(id);
-    // The server should do all the work. One question, and no answers.
-    message.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
-    message.extend_from_slice(question);
-
+    question.set_id(id);
+    let message = question.message();
     let fd = sys::socket(sys::AF_INET, sys::SOCK_DGRAM, 0) as i32;
     // A connected socket ignores what others send.
     let is_connected = sys::connect(fd, server) == 0;
     let mut result = None;
-    if is_connected && sys::sendto(fd, &message, 0) == message.len() as isize {
-        let end = crate::checks::millis() + PATIENCE;
-        let mut buffer = [0; MAX_MESSAGE];
+    if is_connected && sys::sendto(fd, message, 0) == message.len() as isize {
+        let end = crate::checks::millis() + names::PATIENCE;
+        let mut buffer = [0; names::MAX_MESSAGE];
         while result.is_none() {
             let left = end.saturating_sub(crate::checks::millis());
             let mut poll = sys::PollFd {
@@ -186,94 +116,64 @@ fn ask(server: &sys::SockAddrIn, question: &[u8]) -> Option<Result<[u8; 4], Look
             let Ok(len) = usize::try_from(sys::recvfrom(fd, &mut buffer, 0)) else {
                 break;
             };
-            result = read_answer(&buffer[..len], id, question);
+            result = question.read_answer(&buffer[..len]);
         }
     }
     let _ = sys::close(fd);
     result
 }
 
-/// The first address in an answer to a question.
-fn read_answer(
-    message: &[u8],
-    id: [u8; 2],
-    question: &[u8],
-) -> Option<Result<[u8; 4], LookupError>> {
-    let header = message.first_chunk::<HEADER>()?;
-    let rest = message[HEADER..].get(..question.len())?;
-    let is_answer = header[..2] == id && header[2] & 0x80 != 0;
-    if !is_answer || !rest.eq_ignore_ascii_case(question) {
-        return None;
-    }
-    match header[3] & 0xf {
-        0 => {}
-        3 => return Some(Err(LookupError::Unknown)),
-        _ => return None,
-    }
-    let count = u16::from_be_bytes([header[6], header[7]]);
-    let mut at = HEADER + question.len();
-    for _ in 0..count {
-        at = skip_name(message, at)?;
-        let record = message.get(at..)?;
-        let (fixed, data) = record.split_first_chunk::<10>()?;
-        let len = usize::from(u16::from_be_bytes([fixed[8], fixed[9]]));
-        let data = data.get(..len)?;
-        // Other records say that the name stands for another one, which follows.
-        if fixed[..4] == [0, A as u8, 0, INTERNET as u8]
-            && let Ok(ip) = data.try_into()
-        {
-            return Some(Ok(ip));
-        }
-        at += fixed.len() + len;
-    }
-    Some(Err(LookupError::Unknown))
-}
-
-/// The position after a name, which may end with a reference to an earlier one.
-fn skip_name(message: &[u8], mut at: usize) -> Option<usize> {
-    loop {
-        match *message.get(at)? {
-            0 => return Some(at + 1),
-            len if len & 0xc0 == 0xc0 => return Some(at + 2),
-            len => at += 1 + usize::from(len),
-        }
-    }
-}
-
 /// Checks the parts that need no network. Used by `net_check`.
 pub fn self_check() -> Result<(), &'static str> {
-    let id = [7, 9];
-    let asked = question(b"www.example.org").ok_or("a normal name")?;
-    if question(b"a..b").is_some() || question(&[b'a'; 64]).is_some() || question(b"").is_some() {
+    let mut question = Question::new(b"www.example.org").ok_or("a normal name")?;
+    question.set_id([7, 9]);
+    let wrong = [b"a..b".as_slice(), &[b'a'; 64], b"", b"a b", &[b'.'; 300]];
+    if wrong.iter().any(|name| Question::new(name).is_some()) {
         return Err("names that cannot exist");
     }
-    // An alias first, and then the address of the other name.
-    let mut message = Vec::from(id);
-    message.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0]);
-    message.extend_from_slice(&asked);
+    // An alias first, and then two addresses of the other name.
+    let mut message = Vec::from([7, 9, 0x81, 0x80, 0, 1, 0, 3, 0, 0, 0, 0]);
+    message.extend_from_slice(&question.message()[message.len()..]);
     message.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 9, 0, 4, 1, b'x', 0xc0, 16]);
-    message.extend_from_slice(&[1, b'x', 0xc0, 16, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 1, 2, 3, 4]);
-    if read_answer(&message, id, &asked) != Some(Ok([1, 2, 3, 4])) {
+    let first_end = message.len() + 18;
+    for last in [4, 5] {
+        message.extend_from_slice(&[1, b'x', 0xc0, 16, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 1, 2, 3]);
+        message.push(last);
+    }
+    let found = |message: &[u8]| match question.read_answer(message) {
+        Some(Answer::Found(found)) => Vec::from(found.as_slice()),
+        _ => Vec::new(),
+    };
+    if found(&message) != [[1, 2, 3, 4], [1, 2, 3, 5]] {
         return Err("an answer with an alias");
     }
-    if (0..message.len()).any(|len| matches!(read_answer(&message[..len], id, &asked), Some(Ok(_))))
-    {
-        return Err("answers that are cut off");
+    for len in 0..message.len() {
+        let is_right = if len < first_end {
+            question.read_answer(&message[..len]).is_none()
+        } else {
+            found(&message[..len]) == [[1, 2, 3, 4]]
+        };
+        if !is_right {
+            return Err("answers that are cut off");
+        }
     }
-    if read_answer(&message, [7, 8], &asked).is_some() {
+    message[1] = 8;
+    if question.read_answer(&message).is_some() {
         return Err("an answer to somebody else");
     }
+    message[1] = 9;
     message[3] = 0x83;
-    if read_answer(&message, id, &asked) != Some(Err(LookupError::Unknown)) {
+    if question.read_answer(&message) != Some(Answer::Unknown) {
         return Err("an unknown name");
     }
     let hosts = b"# names\n127.0.0.1 localhost # this one\n10.0.0.7\tprinter Printer.home\n";
-    if find_in_hosts(hosts, b"printer.HOME") != Some([10, 0, 0, 7])
-        || find_in_hosts(hosts, b"names").is_some()
+    if names::find_in_hosts(hosts, b"printer.HOME").as_slice() != [[10, 0, 0, 7]]
+        || !names::find_in_hosts(hosts, b"names").as_slice().is_empty()
     {
         return Err("the file with names");
     }
-    if name_servers(b"#nameserver 1.1.1.1\nsearch home\nnameserver 10.0.2.3\n") != [[10, 0, 2, 3]] {
+    let servers = names::servers(b"#nameserver 1.1.1.1\nsearch home\nnameserver 10.0.2.3\n");
+    if servers.as_slice() != [[10, 0, 2, 3]] {
         return Err("the file with servers");
     }
     let wrong = [
@@ -282,6 +182,7 @@ pub fn self_check() -> Result<(), &'static str> {
         b"1.2.3.256",
         b"1..2.3",
         b"+1.2.3.4",
+        b"",
     ];
     if wrong.iter().any(|text| parse_ipv4(text).is_some()) {
         return Err("wrong addresses");

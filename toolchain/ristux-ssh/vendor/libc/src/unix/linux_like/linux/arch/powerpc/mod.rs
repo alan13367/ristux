@@ -135,7 +135,7 @@ cfg_if! {
         pub const TCSETS: Ioctl = 0x803c7414;
         pub const TCSETSW: Ioctl = 0x803c7415;
         pub const TCSETSF: Ioctl = 0x803c7416;
-    } else if #[cfg(target_env = "musl")] {
+    } else if #[cfg(any(target_env = "musl", target_os = "ristux"))] {
         pub const TCGETS: Ioctl = 0x402c7413;
         pub const TCSETS: Ioctl = 0x802c7414;
         pub const TCSETSW: Ioctl = 0x802c7415;
@@ -255,7 +255,7 @@ cfg_if! {
         #[allow(deprecated)]
         #[deprecated(since = "0.2.64", note = "Not stable across OS versions")]
         pub const RLIMIT_NLIMITS: crate::__rlimit_resource_t = RLIM_NLIMITS;
-    } else if #[cfg(target_env = "musl")] {
+    } else if #[cfg(any(target_env = "musl", target_os = "ristux"))] {
         pub const RLIMIT_CPU: c_int = 0;
         pub const RLIMIT_FSIZE: c_int = 1;
         pub const RLIMIT_DATA: c_int = 2;

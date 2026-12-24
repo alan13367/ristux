@@ -31,7 +31,7 @@ clone_tree
 std_status=0
 python3 scripts/lib/ristux_std_patch.py "$work" toolchain/rust-overlay || std_status=$?
 
-echo "== stage2 compiler/Cargo patches (scripts/probe_rust_bootstrap_stage2.sh)"
+echo "== stage2 compiler/Cargo patches (scripts/lib/ristux_tools_patch.py)"
 clone_tree
 harness="$(mktemp -t ristux-stage2-patches).py"
 trap '/bin/rm -f "$harness"' EXIT
@@ -92,14 +92,10 @@ pathlib.Path.read_text = _missing_text
 pathlib.Path.read_bytes = _missing_bytes
 pathlib.Path.write_text = _write_if_parent
 PY
-  awk '/^patch_static_cranelift_compiler\(\) \{/ { in_fn = 1 }
-       in_fn && /<<.PY.$/ { in_py = 1; next }
-       in_py && /^PY$/ { exit }
-       in_py' scripts/probe_rust_bootstrap_stage2.sh |
-    sed 's/raise SystemExit(/_record(/g'
+  sed 's/raise SystemExit(/_record(/g' scripts/lib/ristux_tools_patch.py
 } > "$harness"
 set +e
-python3 "$harness" "$work" | sed "s|$work/||g"
+PYTHONPATH=scripts/lib python3 "$harness" "$work" | sed "s|$work/||g"
 stage2_status=${PIPESTATUS[0]}
 set -e
 

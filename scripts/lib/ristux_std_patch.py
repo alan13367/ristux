@@ -112,11 +112,10 @@ replace(
 
 add_os_after(std / "sys/args/unix.rs", "linux", region=r'(target_os = "linux",\n\s*target_os = "android",)')
 add_os_after(std / "sys/paths/unix.rs", "linux", region=r'(target_os = "linux",\n\s*target_os = "cygwin",)')
-# Random bytes come from /dev/urandom like the other legacy Unix targets.
 replace(
     std / "sys/random/mod.rs",
-    'target_os = "qnx") => {\n        mod unix_legacy;',
-    'target_os = "qnx", target_os = "ristux") => {\n        mod unix_legacy;',
+    '    target_os = "emscripten" => {\n        mod getentropy;',
+    '    any(target_os = "emscripten", target_os = "ristux") => {\n        mod getentropy;',
 )
 add_os_after(std / "sys/thread/mod.rs", "redox", count=2, region=r'(target_os = "redox",\n\s*target_os = "hurd",)')
 add_os_after(std / "sys/thread/unix.rs", "linux", region=r'(target_os = "linux",\n\s*target_os = "aix",)')
@@ -129,28 +128,65 @@ for function in ("lock", "lock_shared", "try_lock", "try_lock_shared", "unlock")
         "linux",
         region=rf"pub fn {function}\(&self\) -> [^{{]+\{{\s*cfg_select! \{{\s*(any\([^)]*\))",
     )
-# Ristux realpath() requires a caller-provided buffer.
-replace(
+add_os_after(
     fs_unix,
-    """pub fn canonicalize(path: &CStr) -> io::Result<PathBuf> {
-    let r = unsafe { libc::realpath(path.as_ptr(), ptr::null_mut()) };
-""",
+    "linux",
+    count=2,
+    region=r"#\[cfg\((?:not\()?any\(([^\]]*)\]\s*unsafe fn os_datasync",
+)
+add_os_after(fs_unix, "linux", region=r"These platforms support `fchmodat`([^\]]*)\]")
+
+# Everything that the lists in these files stand for exists in Ristux too.
+for relative, count in (
+    ("sys/fd/unix.rs", 10),
+    ("sys/io/error/unix.rs", 2),
+    ("sys/net/connection/socket/unix.rs", 3),
+    ("sys/pal/unix/stack_overflow.rs", 7),
+    ("sys/pipe/unix.rs", 1),
+    ("sys/process/unix/unix.rs", 2),
+):
+    add_os_after(std / relative, "linux", count=count)
+threads = std / "sys/thread/unix.rs"
+add_os_after(threads, "linux", count=2, region=r"Any unix that has clock_nanosleep(.*?)\)")
+replace(
+    threads,
+    'any(target_os = "nto", target_os = "qnx") => {\n'
+    "            // SAFETY: FFI call with no preconditions.\n"
+    "            let id: libc::pid_t = unsafe { libc::gettid() };",
+    'any(target_os = "nto", target_os = "qnx", target_os = "ristux") => {\n'
+    "            // SAFETY: FFI call with no preconditions.\n"
+    "            let id: libc::pid_t = unsafe { libc::gettid() };",
+)
+
+# Programs say when their stack is full. As on Linux, the kernel leaves nothing mapped
+# below the stack of the first thread, and the guard of others is below their stack.
+overflow = std / "sys/pal/unix/stack_overflow.rs"
+replace(
+    overflow,
+    'if cfg!(all(target_os = "linux", not(target_env = "musl"))) {',
+    'if cfg!(any(target_os = "ristux", all(target_os = "linux", not(target_env = "musl")))) {',
+)
+replace(
+    overflow,
+    'ret = if cfg!(any(target_os = "freebsd", target_os = "netbsd", target_os = "hurd")) {',
+    'ret = if cfg!(any(target_os = "freebsd", target_os = "netbsd", target_os = "hurd", target_os = "ristux")) {',
+)
+
+# A shared object has a copy of `std`, and has to find the variables of the program.
+env_unix = std / "sys/env/unix.rs"
+replace(
+    env_unix,
+    '#[cfg(not(any(target_os = "freebsd", target_vendor = "apple")))]\npub unsafe fn environ()',
     """#[cfg(target_os = "ristux")]
-pub fn canonicalize(path: &CStr) -> io::Result<PathBuf> {
-    let mut resolved = [0u8; 4096];
-    let r = unsafe { libc::realpath(path.as_ptr(), resolved.as_mut_ptr().cast()) };
-    if r.is_null() {
-        return Err(io::Error::last_os_error());
+pub unsafe fn environ() -> *mut *const *const c_char {
+    unsafe extern "C" {
+        fn ristux_environment() -> *mut *const *const c_char;
     }
-    Ok(PathBuf::from(OsString::from_vec(
-        unsafe { CStr::from_ptr(r) }.to_bytes().to_vec(),
-    )))
+    unsafe { ristux_environment() }
 }
 
-#[cfg(not(target_os = "ristux"))]
-pub fn canonicalize(path: &CStr) -> io::Result<PathBuf> {
-    let r = unsafe { libc::realpath(path.as_ptr(), ptr::null_mut()) };
-""",
+#[cfg(not(any(target_os = "freebsd", target_vendor = "apple", target_os = "ristux")))]
+pub unsafe fn environ()""",
 )
 
 # Futex-backed std sync primitives.
@@ -167,7 +203,7 @@ replace(
     'cfg_select! {\n    target_os = "ristux" => {\n        mod ristux;\n        pub use ristux::*;\n    }\n',
 )
 
-# Pure Rust allocator; must precede the generic unix (libc malloc) arm.
+# The allocator of libc without the headers of `malloc`; must precede the generic Unix arm.
 install_overlay("library/std/src/sys/alloc/ristux.rs")
 replace(
     std / "sys/alloc/mod.rs",
@@ -183,36 +219,11 @@ replace(
     '        || target_os == "vexos"\n        || target_os == "ristux"\n',
 )
 
-# Libc-free runtime init: set environ from the initial stack and record args.
+# Other systems have these functions in a library of their own.
 replace(
-    std / "sys/pal/unix/mod.rs",
-    '#[cfg(not(target_os = "espidf"))]\n',
-    """#[cfg(target_os = "ristux")]
-pub unsafe fn init(argc: isize, argv: *const *const u8, sigpipe: u8) {
-    unsafe extern "C" {
-        static mut environ: *const *const libc::c_char;
-    }
-    // As on other Unix systems, writing to a closed pipe is an error, not the
-    // end of the program. The values are those of `reset_sigpipe` below.
-    let handler = match sigpipe {
-        1 => None,
-        3 => Some(libc::SIG_DFL),
-        _ => Some(libc::SIG_IGN),
-    };
-    if sigpipe != 0 {
-        ON_BROKEN_PIPE_USED.store(true, crate::sync::atomic::Ordering::Relaxed);
-    }
-    unsafe {
-        if let Some(handler) = handler {
-            rtassert!(signal(libc::SIGPIPE, handler) != libc::SIG_ERR);
-        }
-        environ = argv.add(argc as usize + 1) as *const *const libc::c_char;
-        crate::sys::args::init(argc, argv);
-    }
-}
-
-#[cfg(not(any(target_os = "espidf", target_os = "ristux")))]
-""",
+    source / "library/compiler-builtins/compiler-builtins/src/math/mod.rs",
+    "    unix,\n    all(target_family",
+    '    all(unix, not(target_os = "ristux")),\n    all(target_family',
 )
 
 # compiler_builtins' default `arch` feature selects inline-asm/SIMD routines.

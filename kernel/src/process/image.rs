@@ -23,7 +23,11 @@ use crate::{
 pub const MAX_ARGUMENT_BYTES: usize = 2 * 1024 * 1024;
 const SYSCALL_TRAMPOLINE_BASE: usize = 0x4000_0000;
 const SYSCALL_TRAMPOLINE_STRIDE: usize = 0x20;
-const SYSCALL_TRAMPOLINE_STUBS: [&[u8]; 7] = [
+/// Where FS points when a program starts: to zeros after the stubs. A library that keeps
+/// the address of its data at the start of that data sees so that there is none yet.
+pub const NO_THREAD_DATA: usize = SYSCALL_TRAMPOLINE_BASE + FRAME_SIZE / 2;
+/// Code that compilers without an assembler cannot make themselves.
+const SYSCALL_TRAMPOLINE_STUBS: [&[u8]; 10] = [
     // extern "C" fn(nr) -> isize
     &[0x48, 0x89, 0xf8, 0x0f, 0x05, 0xc3],
     // extern "C" fn(nr, a0) -> isize
@@ -51,7 +55,17 @@ const SYSCALL_TRAMPOLINE_STUBS: [&[u8]; 7] = [
         0x48, 0x89, 0xf8, 0x48, 0x89, 0xf7, 0x48, 0x89, 0xd6, 0x48, 0x89, 0xca, 0x4d, 0x89, 0xc2,
         0x4d, 0x89, 0xc8, 0x4c, 0x8b, 0x4c, 0x24, 0x08, 0x0f, 0x05, 0xc3,
     ],
+    // extern "C" fn() -> usize: mov rax, fs:[0]
+    &[0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0, 0xc3],
+    // extern "C" fn(addr, len) -> !: munmap and exit(0), without using the stack
+    &[
+        0xb8, 11, 0, 0, 0, 0x0f, 0x05, 0x31, 0xff, 0xb8, 60, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b,
+    ],
+    // What a signal handler returns to: rt_sigreturn
+    &[0xb8, 15, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b],
 ];
+/// Ends a signal handler, unless the program has its own code for that.
+pub const SIGNAL_RESTORER: usize = SYSCALL_TRAMPOLINE_BASE + 9 * SYSCALL_TRAMPOLINE_STRIDE;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExecError {

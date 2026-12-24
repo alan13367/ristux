@@ -2613,7 +2613,14 @@ fn builtin_command(
     let cmd = stage.argv[0].as_slice();
     match cmd {
         b"exit" => {
-            sys::exit(0);
+            let status = match stage.argv.get(1) {
+                None => last_status,
+                Some(text) => parse_status(text).unwrap_or_else(|| {
+                    let _ = sys::write(FD_STDERR, b"exit: not a number\n");
+                    2
+                }),
+            };
+            sys::exit(status);
         }
         b"cd" => {
             let target: &[u8] = if stage.argv.len() > 1 {

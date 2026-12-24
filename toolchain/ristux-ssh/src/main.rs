@@ -83,26 +83,14 @@ unsafe extern "Rust" fn __getrandom_v03_custom(
     dest: *mut u8,
     len: usize,
 ) -> Result<(), getrandom::Error> {
-    // Ristux exposes its kernel entropy pool through /dev/urandom. Initialize
-    // the memory before constructing the slice as required by getrandom's
-    // custom-backend contract.
-    unsafe { core::ptr::write_bytes(dest, 0, len) };
-    let bytes = unsafe { core::slice::from_raw_parts_mut(dest, len) };
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut random| random.read_exact(bytes))
-        .map_err(|_| getrandom::Error::UNSUPPORTED)
-}
-
-#[cfg(target_os = "ristux")]
-#[unsafe(no_mangle)]
-extern "C" fn log2(value: f64) -> f64 {
-    libm::log2(value)
-}
-
-#[cfg(target_os = "ristux")]
-#[unsafe(no_mangle)]
-extern "C" fn pow(value: f64, exponent: f64) -> f64 {
-    libm::pow(value, exponent)
+    unsafe extern "C" {
+        fn getentropy(buffer: *mut u8, len: usize) -> i32;
+    }
+    // SAFETY: the caller passes memory of this length.
+    let is_filled = (0..len)
+        .step_by(256)
+        .all(|at| unsafe { getentropy(dest.add(at), (len - at).min(256)) == 0 });
+    is_filled.then_some(()).ok_or(getrandom::Error::UNSUPPORTED)
 }
 
 #[derive(Debug)]

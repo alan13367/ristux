@@ -102,9 +102,9 @@ s! {
     }
 
     pub struct ipc_perm {
-        #[cfg(musl_v1_2_3)]
+        #[cfg(any(musl_v1_2_3, target_os = "ristux"))]
         pub __key: crate::key_t,
-        #[cfg(not(musl_v1_2_3))]
+        #[cfg(not(any(musl_v1_2_3, target_os = "ristux")))]
         #[deprecated(
             since = "0.2.173",
             note = "This field is incorrectly named and will be changed

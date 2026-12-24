@@ -202,6 +202,62 @@ fn get(addr: usize) -> u8 {
     unsafe { (addr as *const u8).read_volatile() }
 }
 
+/// Flags, rights, and advice, as Linux has them.
+fn check_requests(checks: &mut Checks) {
+    const EEXIST: isize = -17;
+    const STACK: i32 = 0x2_0000;
+    const NO_RESERVE: i32 = 0x4000;
+    const NEW: i32 = 0x10_0000;
+    const DONT_NEED: i32 = 4;
+    const REMOVE: i32 = 9;
+    let area = map(0, 4 * PAGE, READ | WRITE, PRIVATE | STACK | NO_RESERVE);
+    checks.that("flags that are hints", area > 0);
+    let area = area as usize;
+    checks.is("neither private nor shared", map(0, PAGE, READ, 0), EINVAL);
+    checks.is(
+        "writable and executable",
+        map(0, PAGE, READ | WRITE | EXECUTE, PRIVATE),
+        EINVAL,
+    );
+    put(area + PAGE, 5);
+    checks.is(
+        "a new mapping where one is",
+        map(area + PAGE, PAGE, READ, PRIVATE | NEW),
+        EEXIST,
+    );
+    checks.is("it is kept", get(area + PAGE) as isize, 5);
+    let _ = sys::munmap(area + PAGE, PAGE);
+    checks.is(
+        "a new mapping where none is",
+        map(area + PAGE, PAGE, READ | WRITE, PRIVATE | NEW),
+        (area + PAGE) as isize,
+    );
+    for index in 0..4 {
+        put(area + index * PAGE, 7);
+    }
+    checks.is(
+        "give memory back",
+        sys::madvise(area + PAGE, 2 * PAGE, DONT_NEED),
+        0,
+    );
+    let found = [0, 1, 2, 3].map(|index| get(area + index * PAGE));
+    checks.that("only that is zero", found == [7, 0, 0, 7]);
+    let status = status_of(|| {
+        let _ = sys::madvise(area, PAGE, DONT_NEED);
+        i32::from(get(area) != 0)
+    });
+    checks.is("in a child", status as isize, 0);
+    checks.is("not in the parent", get(area) as isize, 7);
+    checks.is("unknown advice", sys::madvise(area, PAGE, REMOVE), EINVAL);
+    let _ = sys::munmap(area + 3 * PAGE, PAGE);
+    checks.is(
+        "advice for a hole",
+        sys::madvise(area, 4 * PAGE, DONT_NEED),
+        ENOMEM,
+    );
+    let _ = sys::munmap(area, 3 * PAGE);
+}
+
 fn check_mappings(checks: &mut Checks) {
     let area = map_private(6 * PAGE);
     for index in 0..6 {
@@ -493,6 +549,24 @@ fn check_files(checks: &mut Checks) {
         check_file(checks, &path);
         check_random_changes(checks, &path);
         check_file_futex(checks, &path);
+        let block = map(0, 2 * PAGE, READ | WRITE, PRIVATE) as usize;
+        let fd = open(&path, READ_WRITE | CREATE | TRUNCATE);
+        checks.that("write", write_at(fd, &[1; PAGE], 0));
+        let private = map_file(fd, PAGE, READ | WRITE, PRIVATE);
+        let shared = map_file(fd, PAGE, READ | WRITE, SHARED);
+        put(private, 2);
+        put(shared + 1, 3);
+        let _ = sys::madvise(private, PAGE, 4);
+        let _ = sys::madvise(shared, PAGE, 4);
+        checks.that(
+            "files are as before after giving memory back",
+            [get(private), get(private + 1), get(shared + 1)] == [1, 3, 3],
+        );
+        let _ = (sys::munmap(private, PAGE), sys::munmap(shared, PAGE));
+        let _ = sys::close(fd);
+        checks.is("msync of memory", sys::msync(block, 2 * PAGE, 4), 0);
+        let _ = sys::munmap(block + PAGE, PAGE);
+        checks.is("msync of a hole", sys::msync(block, 2 * PAGE, 4), ENOMEM);
         check_writers(checks, &path);
         check_programs(checks, place);
     }
@@ -883,6 +957,7 @@ fn main(args: &[&[u8]]) -> i32 {
     let mut checks = Checks::new("mem_check", is_verbose);
     for check in [
         check_allocator,
+        check_requests,
         check_mappings,
         check_amounts,
         check_sharing,

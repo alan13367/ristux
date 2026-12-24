@@ -60,6 +60,8 @@ const DYN_BASE: u64 = 0x1000;
 const PAGE: u64 = 0x1000;
 const DYN_META_MAGIC: &[u8; 8] = b"RISTDYN1";
 const DYN_FOOTER_MAGIC: &[u8; 8] = b"RISTEND1";
+/// The function of the C library that prepares everything and calls `main`.
+const LIBRARY_START: &[u8] = b"ristux_start";
 const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
 const AR_HEADER_SIZE: usize = 60;
 
@@ -1121,7 +1123,11 @@ fn write_elf(
     put_u16(
         &mut out,
         16,
-        if mode == LinkMode::Shared { ET_DYN } else { ET_EXEC },
+        if mode == LinkMode::Shared {
+            ET_DYN
+        } else {
+            ET_EXEC
+        },
     );
     put_u16(&mut out, 18, EM_X86_64);
     put_u32(&mut out, 20, 1);
@@ -1252,6 +1258,7 @@ fn parse_archive_members(bytes: &[u8], out: &mut Vec<ArchiveMember>) -> Result<(
 fn select_link_objects(
     inputs: Vec<Vec<u8>>,
     requested_roots: &[Vec<u8>],
+    needs_start: bool,
 ) -> Result<(Vec<Object>, Vec<Vec<u8>>), &'static str> {
     let mut objects = Vec::new();
     let mut archive_members = Vec::new();
@@ -1272,6 +1279,9 @@ fn select_link_objects(
     }
     if roots.is_empty() {
         roots = collect_defined_names(&objects);
+    }
+    if needs_start && !has_defined_symbol(&objects, b"_start") {
+        insert_name(&mut roots, LIBRARY_START);
     }
 
     loop {
@@ -1306,13 +1316,13 @@ fn link_objects(inputs: Vec<Vec<u8>>, options: &LinkOptions<'_>) -> Result<Vec<u
             requested_roots.push(b"main".to_vec());
         }
     }
-    let (mut objects, roots) = select_link_objects(inputs, &requested_roots)?;
-    if options.mode == LinkMode::Executable
-        && options.entry == b"_start"
-        && !has_defined_symbol(&objects, b"_start")
-        && has_defined_symbol(&objects, b"main")
-    {
-        objects.push(parse_object(make_crt0_object())?);
+    let needs_start = options.mode == LinkMode::Executable && options.entry == b"_start";
+    let (mut objects, roots) = select_link_objects(inputs, &requested_roots, needs_start)?;
+    if needs_start && !has_defined_symbol(&objects, b"_start") {
+        let has_library = has_defined_symbol(&objects, LIBRARY_START);
+        if has_library || has_defined_symbol(&objects, b"main") {
+            objects.push(parse_object(make_crt0_object(has_library))?);
+        }
     }
     mark_live_sections(&mut objects, &roots)?;
     let base = if options.mode == LinkMode::Shared {
@@ -1516,24 +1526,17 @@ fn parse_args<'a>(
     if inputs.is_empty() {
         return Err("ristux-ld: no input objects");
     }
-    Ok((
-        inputs,
-        output,
-        entry,
-        include_crt0,
-        shared,
-        version_script,
-    ))
+    Ok((inputs, output, entry, include_crt0, shared, version_script))
 }
 
 fn run_link(args: &[&[u8]]) -> i32 {
     let (input_paths, output_path, entry, include_crt0, shared, version_script) =
         match parse_args(args) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            print_err(err.as_bytes());
-            return 2;
-        }
+            Ok(parsed) => parsed,
+            Err(err) => {
+                print_err(err.as_bytes());
+                return 2;
+            }
         };
     let mut inputs = Vec::new();
     for path in input_paths {
@@ -1544,7 +1547,7 @@ fn run_link(args: &[&[u8]]) -> i32 {
         inputs.push(bytes);
     }
     if include_crt0 {
-        inputs.insert(0, make_crt0_object());
+        inputs.insert(0, make_crt0_object(false));
     }
     let export_roots = if let Some(path) = version_script {
         let Some(bytes) = read_file(path) else {
@@ -1578,9 +1581,27 @@ fn run_link(args: &[&[u8]]) -> i32 {
     0
 }
 
-fn make_crt0_object() -> Vec<u8> {
-    let text = b"\xe8\x00\x00\x00\x00\x89\xc7\xb8\x3c\x00\x00\x00\x0f\x05\xf4";
-    let strtab = b"\0_start\0main\0";
+/// The first code of a program. The kernel puts the arguments, their number, and the
+/// environment into the registers for the first three arguments of a function. The C library
+/// also gets the address of `main`, and does not return. Without it, this calls `main`, and
+/// ends the program with its result.
+fn make_crt0_object(has_library: bool) -> Vec<u8> {
+    // The places in the code with the distance to a symbol, and the number of the symbol.
+    let (text, strtab, relocations): (&[u8], &[u8], &[(u64, u64)]) = if has_library {
+        (
+            // lea rcx, [rip + main]; call ristux_start; hlt
+            b"\x48\x8d\x0d\x00\x00\x00\x00\xe8\x00\x00\x00\x00\xf4",
+            b"\0_start\0main\0ristux_start\0",
+            &[(3, 2), (8, 3)],
+        )
+    } else {
+        (
+            // call main; mov edi, eax; mov eax, 60; syscall; hlt
+            b"\xe8\x00\x00\x00\x00\x89\xc7\xb8\x3c\x00\x00\x00\x0f\x05\xf4",
+            b"\0_start\0main\0",
+            &[(1, 2)],
+        )
+    };
     let shstr = b"\0.text\0.rela.text\0.symtab\0.strtab\0.shstrtab\0";
     let mut out = Vec::new();
     out.resize(64, 0);
@@ -1603,9 +1624,12 @@ fn make_crt0_object() -> Vec<u8> {
     }
 
     let rela_off = out.len() as u64;
-    push_u64(&mut out, 1);
-    push_u64(&mut out, (2u64 << 32) | R_X86_64_PLT32 as u64);
-    push_u64(&mut out, (-4i64) as u64);
+    for (offset, symbol) in relocations {
+        push_u64(&mut out, *offset);
+        push_u64(&mut out, (symbol << 32) | R_X86_64_PLT32 as u64);
+        push_u64(&mut out, (-4i64) as u64);
+    }
+    let rela_len = out.len() as u64 - rela_off;
 
     let symtab_off = out.len() as u64;
     out.resize(out.len() + 24, 0);
@@ -1617,14 +1641,21 @@ fn make_crt0_object() -> Vec<u8> {
     push_u64(&mut start_sym, 0);
     push_u64(&mut start_sym, text.len() as u64);
     out.extend_from_slice(&start_sym);
-    let mut main_sym = Vec::new();
-    push_u32(&mut main_sym, 8);
-    main_sym.push(0x10);
-    main_sym.push(0);
-    push_u16(&mut main_sym, SHN_UNDEF);
-    push_u64(&mut main_sym, 0);
-    push_u64(&mut main_sym, 0);
-    out.extend_from_slice(&main_sym);
+    // The names of the others follow that of `_start`.
+    let mut name = b"\0_start\0".len();
+    while name < strtab.len() {
+        push_u32(&mut out, name as u32);
+        out.push(0x10);
+        out.push(0);
+        push_u16(&mut out, SHN_UNDEF);
+        push_u64(&mut out, 0);
+        push_u64(&mut out, 0);
+        while strtab[name] != 0 {
+            name += 1;
+        }
+        name += 1;
+    }
+    let symtab_len = out.len() as u64 - symtab_off;
 
     let strtab_off = out.len() as u64;
     out.extend_from_slice(strtab);
@@ -1652,10 +1683,10 @@ fn make_crt0_object() -> Vec<u8> {
         0,
     );
     write_shdr(
-        &mut out, shoff, 2, 7, SHT_RELA, 0, rela_off, 24, 3, 1, 8, 24,
+        &mut out, shoff, 2, 7, SHT_RELA, 0, rela_off, rela_len, 3, 1, 8, 24,
     );
     write_shdr(
-        &mut out, shoff, 3, 18, SHT_SYMTAB, 0, symtab_off, 72, 4, 1, 8, 24,
+        &mut out, shoff, 3, 18, SHT_SYMTAB, 0, symtab_off, symtab_len, 4, 1, 8, 24,
     );
     write_shdr(
         &mut out,

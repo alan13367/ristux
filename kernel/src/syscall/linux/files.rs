@@ -148,7 +148,7 @@ pub(super) fn errno(err: VfsError) -> i64 {
 /// Writing to a pipe that nobody reads also sends a signal.
 fn write_errno(err: VfsError) -> i64 {
     if err == VfsError::BrokenPipe {
-        process::raise(crate::signal::Signal::Pipe, false);
+        process::raise(crate::signal::Signal::Pipe);
     }
     errno(err)
 }
@@ -597,53 +597,53 @@ pub(super) fn mknod(dirfd: i32, path_ptr: usize, mode: u32) -> Result<u64, i64> 
     ))
 }
 
-/// Understands the flags of Linux, and those of Redox, which the Rust standard
-/// library uses here. Redox always sets one of the bits in `REDOX_ACCESS`. For
-/// Linux, these mean `O_DIRECTORY` and `O_NOFOLLOW`, so those have no effect.
 fn open_options(flags: i32) -> Result<(OpenOptions, bool), i64> {
-    const REDOX_READ: i32 = 0x0001_0000;
-    const REDOX_WRITE: i32 = 0x0002_0000;
-    const REDOX_ACCESS: i32 = REDOX_READ | REDOX_WRITE;
+    /// Without `O_DIRECTORY`, which is always set as well.
+    const O_TMPFILE: i32 = 0o2000_0000;
 
     let has = |flag: i32| flags & flag != 0;
-    let is_redox = has(REDOX_ACCESS);
-    let has_either = |linux: i32, redox: i32| has(if is_redox { redox } else { linux });
-    let (read, write) = match (flags & REDOX_ACCESS, flags & O_ACCMODE as i32) {
-        (REDOX_WRITE, _) => (false, true),
-        (REDOX_ACCESS, 0) => (true, true),
-        (_, O_RDONLY_ACCESS) => (true, false),
-        (_, O_WRONLY_ACCESS) => (false, true),
-        (_, O_RDWR_ACCESS) => (true, true),
+    let directory = has(O_DIRECTORY);
+    let no_follow = has(O_NOFOLLOW);
+    let close_on_exec = has(O_CLOEXEC as i32);
+    if has(O_PATH as i32) {
+        // The other flags have no meaning then.
+        let options = OpenOptions {
+            is_only_path: true,
+            directory,
+            no_follow,
+            flags: O_PATH,
+            ..OpenOptions::default()
+        };
+        return Ok((options, close_on_exec));
+    }
+    let (read, write) = match flags & O_ACCMODE as i32 {
+        O_RDONLY_ACCESS => (true, false),
+        O_WRONLY_ACCESS => (false, true),
+        O_RDWR_ACCESS => (true, true),
         _ => return Err(EINVAL),
     };
-    let append = has_either(O_APPEND as i32, 0x0008_0000);
-    let nonblocking = has_either(O_NONBLOCK as i32, 0x0004_0000);
-    let access = match (read, write) {
-        (true, true) => O_RDWR_ACCESS,
-        (false, true) => O_WRONLY_ACCESS,
-        _ => O_RDONLY_ACCESS,
-    };
-    let mut status = access as u32;
-    if append {
-        status |= O_APPEND;
+    if has(O_TMPFILE) {
+        return Err(EOPNOTSUPP);
     }
-    if nonblocking {
-        status |= O_NONBLOCK;
+    if directory && has(O_CREAT) {
+        return Err(EINVAL);
     }
+    let is_nonblocking = has(O_NONBLOCK as i32);
+    let kept = O_ACCMODE | O_APPEND | O_NONBLOCK | O_SYNC;
     let options = OpenOptions {
         read,
         write,
-        create: has_either(O_CREAT, 0x0200_0000),
-        exclusive: has_either(O_EXCL, 0x0800_0000),
-        truncate: has_either(O_TRUNC, 0x0400_0000),
-        append,
-        directory: is_redox && has(0x1000_0000),
-        no_follow: is_redox && has(i32::MIN),
-        flags: status,
-        is_nonblocking: nonblocking,
+        create: has(O_CREAT),
+        exclusive: has(O_EXCL),
+        truncate: has(O_TRUNC),
+        append: has(O_APPEND as i32),
+        directory,
+        no_follow,
+        flags: flags as u32 & kept,
+        is_nonblocking,
         ..OpenOptions::default()
     };
-    Ok((options, has_either(O_CLOEXEC as i32, 0x0100_0000)))
+    Ok((options, close_on_exec))
 }
 
 pub(super) fn close(fd: usize) -> Result<u64, i64> {
@@ -914,7 +914,7 @@ pub(super) fn getcwd(buf: usize, size: usize) -> Result<u64, i64> {
     let mut text = path.into_bytes();
     text.push(0);
     uaccess::write_bytes(buf, &text)?;
-    Ok(buf as u64)
+    Ok(text.len() as u64)
 }
 
 pub(super) fn mkdir(dirfd: i32, path_ptr: usize, mode: u32) -> Result<u64, i64> {

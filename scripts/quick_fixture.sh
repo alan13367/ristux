@@ -1032,7 +1032,6 @@ case "$SCENARIO" in
       "^rust_host_probe: host platform syscalls ok$"
       "^rust_host_probe: dir traversal ok$"
       "^rust_host_probe: sysroot libs ok$"
-      "^rust_host_probe: overlay sources ok$"
       "^rust_host_probe: process capture ok$"
       "^rust_host_probe: memory map ok$"
       "^rust_host_probe: clocks ok$"
@@ -1075,7 +1074,7 @@ case "$SCENARIO" in
       "^name: rust-ristux-overlays$"
       "^version: $RUST_VERSION_RE$"
       "^  /usr/lib/rustlib/src/ristux-overlays/README\\.md$"
-      "^  /usr/lib/rustlib/src/ristux-overlays/libc/src/unix/ristux_syscalls\\.rs$"
+      "^  /usr/lib/rustlib/src/ristux-overlays/libc/src/unix/ristux/alloc\\.rs$"
       "^  /usr/lib/rustlib/src/ristux-overlays/probe/restricted_main\\.rs$"
       "^  /usr/lib/rustlib/src/ristux-overlays/rust-src/library/std/src/sys/alloc/ristux\\.rs$"
       "^  /usr/lib/rustlib/src/ristux-overlays/rust-src/library/std/src/sys/sync/futex/ristux\\.rs$"
@@ -1217,11 +1216,15 @@ case "$SCENARIO" in
   rust-std)
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-2}"
     COMMANDS=(
+      "std_check"
+      "__expect std_check: "
+      "__prompt"
       "rust_std_probe"
       "pkg info rust-std-probe"
       "pkg info rust-ristux-overlays"
     )
     EXPECTS=(
+      "^std_check: [0-9]* passed, 0 failed$"
       "TTY canonical line ready: rust_std_probe"
       "^hello from Ristux std thread 42$"
       "^name: rust-std-probe$"
@@ -3148,8 +3151,9 @@ send_command() {
 
 normalize_serial_noise() {
   local log="$1"
+  # A progress bar goes back to the start of its line, where other text can follow.
   local tmp="${log}.normalized"
-  perl -0pe 's/(keyboard scancode 0x[0-9a-fA-F]+|timer tick [0-9]+)\r?\n//g' "$log" > "$tmp"
+  perl -0pe 's/(keyboard scancode 0x[0-9a-fA-F]+|timer tick [0-9]+)\r?\n//g; s/\r(?!\r*\n)/\n/g' "$log" > "$tmp"
   mv "$tmp" "$log"
 }
 

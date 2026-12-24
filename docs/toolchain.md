@@ -33,7 +33,6 @@ of date. The main steps can also be run on their own:
 | `make rust-official-bootstrap-std` | Builds stage1 `std` for Ristux |
 | `make rust-official-rustc` | Builds the Ristux-hosted compiler |
 | `make rust-official-cargo` | Builds the compiler and Cargo |
-| `make rust-std-probe-current` | Builds a small `std` program with a separate `-Zbuild-std` probe |
 
 The source is cached in `~/.cache/ristux/rust-src`, and the build tree is
 `/tmp/ristux-rust-bootstrap-stage2`. `RISTUX_RUST_BOOTSTRAP_JOBS` sets the
@@ -42,13 +41,18 @@ number of parallel jobs (default 4).
 How it is put together:
 
 - `scripts/probe_rust_target.sh` registers the target in the compiler.
-- `scripts/lib/ristux_std_patch.py` and `toolchain/rust-overlay` add the
-  Ristux parts of `std` and `libc`.
-- `scripts/probe_rust_bootstrap_stage2.sh` links Cranelift statically into
+- `scripts/lib/ristux_libc_patch.py` gives the `libc` crate the definitions of Linux with
+  musl, and `std` a C library written in Rust. `toolchain/rust-overlay/README.md`
+  describes it. `scripts/lib/ristux_std_patch.py` connects `std` to it.
+- `scripts/probe_rust_bootstrap_stage2.sh` builds the tools. Before that,
+  `scripts/lib/ristux_tools_patch.py` links Cranelift statically into
   `rustc` and patches Cargo. Cargo's curl and libgit2 code is replaced by Rust
   stubs, Git goes through gix, and the SQLite cache tracker is disabled.
 
 ## Testing it
+
+`std_check` in the OS tests `std` and the C library: memory, threads, locks, processes,
+files, the network, and signals.
 
 `scripts/quick_fixture.sh <name>` boots the image and runs one check. The
 toolchain checks are `toolchain`, `rust-native-std`, `rust-thread-codegen`,
@@ -62,29 +66,19 @@ macros, `tcg` tests Cargo with a local Git dependency and one over SSH, and
 
 ## Limits and next steps
 
-In suggested order. The allocator is part of Phase 1 of the main roadmap; the
-rest is Phase 5.
+In suggested order. This is Phase 5 of the main roadmap.
 
-1. **Memory is never freed.** `std` uses a `brk` allocator whose `dealloc` does
-   nothing, the `libc` overlay's `free` is also empty, and the heap is limited
-   to 128 MiB. Use a real allocator such as `dlmalloc` over `mmap`.
-2. **Floating point.** The target is declared soft-float, but Cranelift uses
-   SSE registers and the kernel already saves them. The compiler prints two ABI
-   warnings on every build, and a future release will turn them into errors.
-   Switch to the normal hard-float ABI.
-3. **No unwinding.** The target uses `panic = "abort"`, so `cargo test`,
+1. **No unwinding.** The target uses `panic = "abort"`, so `cargo test`,
    `#[should_panic]`, and `catch_unwind` do not work, and a panicking
    procedural macro stops the compiler.
-4. **`rustdoc` is a stub**, so documentation and doctests do not work.
-5. **Third-party crates.** `libc`, `getrandom`, `rustix`, `socket2`, and `mio`
-   do not know `target_os = "ristux"`. Ship patched copies first, then propose
-   the target upstream.
-6. **New system calls are not used yet.** The kernel has `epoll`, `eventfd2`,
-   `timerfd`, `accept4`, `sendmsg`, `recvmsg`, `socketpair`, and `sigaltstack`, but
-   the `std` and `libc` overlays do not offer them to async and networking crates.
-7. **No HTTPS.** Cargo cannot reach crates.io. This needs TLS in Rust and an
+2. **Third-party crates.** Ristux is like Linux with musl, but crates ask for the name
+   of the system. The copies that the compiler and Cargo use are patched, mostly by one
+   rule (`treat_as` in `scripts/lib/ristux_vendor.py`). Programs that are built in
+   Ristux need the same for `libc`, `mio`, `socket2`, `getrandom`, and `rustix`: ship
+   patched copies first, then propose the target upstream.
+3. **`rustdoc` is a stub**, so documentation and doctests do not work.
+4. **No HTTPS.** Cargo cannot reach crates.io. This needs TLS in Rust and an
    HTTP backend behind the curl stub.
-8. **Builds use one CPU** until user programs can run on all of them.
 
 ## Bumping Rust
 
@@ -103,8 +97,7 @@ assertions all derive from it.
    vendored-crate patch to a scratch copy and lists all failures at once.
    - std patches live in `scripts/lib/ristux_std_patch.py`; each edit asserts
      its anchor, so a failure names the moved upstream code.
-   - Compiler and Cargo patches live in the Python block of
-     `scripts/probe_rust_bootstrap_stage2.sh`. Cargo's gix crates are
+   - Compiler, Cargo, and crate patches live in `scripts/lib/ristux_tools_patch.py`. Cargo's gix crates are
      resolved from `src/tools/cargo/Cargo.lock`, so version-only bumps of
      those crates need no path edits.
 5. `RISTUX_RUST_BOOTSTRAP_PATCH_ONLY=1 scripts/probe_rust_bootstrap_stage2.sh`
@@ -127,13 +120,8 @@ Notes from 1.99.0 → 1.100.1:
   line; both anchors in `ristux_std_patch.py` were updated.
 - Cargo dropped `cargo_use_gitoxide_instead_of_git2`, so the Ristux gix default
   is now set in `implicitly_enable_features_if_needed`.
-- `rustc_span` uses its generic source scanner on Ristux, because its SSE2 path
-  trips the deny-by-default `x86_softfloat_sse` lint on the soft-float target.
-- The vendored `ctrlc` patch skips files it has already changed, so a resumed
-  bootstrap no longer adds the module twice.
-- The Ristux `System` allocator now holds a lock across `brk`. The lock-free
-  version let a thread with a stale break shrink the heap and unmap memory that
-  another thread had just allocated, which crashed threaded `rustc` codegen.
+- The target `x86_64-unknown-ristux` has the usual ABI with SSE registers. It was declared
+  soft-float before, which the compiler contradicted with two warnings on every build.
 
 Notes from 1.96.0 → 1.99.0:
 

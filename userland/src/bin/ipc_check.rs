@@ -483,10 +483,7 @@ fn check_named_pipe(checks: &mut Checks, name: &str) {
     }
 
     // A signal ends the wait, and leaves nothing behind.
-    extern "C" fn ignore(_signal: usize, frame: usize) -> ! {
-        let _ = sys::rt_sigreturn(frame);
-        sys::exit_group(99)
-    }
+    extern "C" fn ignore(_signal: i32) {}
     let status = status_of(|| {
         let _ = sys::rt_sigaction(SIGALRM, ignore as *const () as usize);
         let _ = sys::setitimer(0, 20_000);

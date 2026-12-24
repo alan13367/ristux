@@ -11,7 +11,6 @@ path = "src/main.rs"
 
 [dependencies]
 getrandom = "=0.4.3"
-libm = "=0.2.16"
 russh = { path = "vendor/russh", default-features = false }
 tokio = { version = "1.49.0", default-features = false, features = ["io-util", "rt-multi-thread", "sync", "time"] }
 

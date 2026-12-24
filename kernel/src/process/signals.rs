@@ -5,17 +5,24 @@
 //! and it is not in the middle of anything then.
 
 use super::{
-    ExitReason, Pid, Process, ProcessState, ProcessTable, ThreadEntry, with_current,
-    with_current_thread, with_table,
+    ChildChange, ExitReason, Pid, Process, ProcessState, ProcessTable, ThreadEntry, WaitStatus,
+    with_current, with_current_thread, with_table,
 };
 use crate::{
     sched::{self, Event, WaitError},
     signal::{DEFAULT_HANDLER, IGNORE_HANDLER, Signal},
 };
 
+/// Say nothing when a child stops or continues.
 pub const SIGNAL_FLAG_NOCLDSTOP: u32 = 1;
-/// Not as on Linux.
-pub const SIGNAL_FLAG_RESTART: u32 = 2;
+/// Forget children at once when they end.
+pub const SIGNAL_FLAG_NOCLDWAIT: u32 = 2;
+/// The handler wants to know more. It is always told.
+pub const SIGNAL_FLAG_SIGINFO: u32 = 4;
+/// The program names the code that ends a handler.
+pub const SIGNAL_FLAG_RESTORER: u32 = 0x0400_0000;
+/// Start interrupted calls again.
+pub const SIGNAL_FLAG_RESTART: u32 = 0x1000_0000;
 /// Run the handler on the stack of `sigaltstack`.
 pub const SIGNAL_FLAG_ONSTACK: u32 = 0x0800_0000;
 /// Do not block the signal itself while its handler runs.
@@ -31,6 +38,10 @@ const fn bit(signal: Signal) -> u64 {
     1 << signal.number()
 }
 
+fn lowest(signals: u64) -> Option<u32> {
+    (signals != 0).then(|| signals.trailing_zeros())
+}
+
 /// What a program wants to happen when it gets a signal.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Action {
@@ -38,13 +49,71 @@ pub struct Action {
     /// Signals that wait while the handler runs.
     pub mask: u64,
     pub flags: u32,
+    /// Code that the handler returns to.
+    pub restorer: usize,
 }
 
 const DEFAULT: Action = Action {
     handler: DEFAULT_HANDLER,
     mask: 0,
     flags: 0,
+    restorer: 0,
 };
+
+/// Why a signal was sent. Handlers can ask for it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Cause {
+    Kernel,
+    /// A program sent it with `kill`.
+    Process {
+        pid: Pid,
+        uid: u32,
+    },
+    /// A program sent it to one thread.
+    Thread {
+        pid: Pid,
+        uid: u32,
+    },
+    Child(ChildChange),
+    /// Something that the program did itself. The code is that of `siginfo_t`.
+    Error {
+        code: i32,
+        addr: u64,
+    },
+}
+
+/// Signals that were sent, but not handled yet.
+pub(super) struct Pending {
+    signals: u64,
+    causes: [Cause; ACTIONS],
+}
+
+impl Pending {
+    pub const fn new() -> Self {
+        Self {
+            signals: 0,
+            causes: [Cause::Kernel; ACTIONS],
+        }
+    }
+
+    /// If the signal is there already, the first cause counts.
+    fn add(&mut self, signal: Signal, cause: Cause) {
+        if self.signals & bit(signal) == 0 {
+            self.signals |= bit(signal);
+            self.causes[signal.number() as usize] = cause;
+        }
+    }
+
+    /// Takes the signal with the lowest number out of some.
+    fn take(&mut self, signals: u64) -> Option<(Signal, Cause)> {
+        let number = lowest(self.signals & signals)?;
+        self.signals &= !(1 << number);
+        Some((
+            Signal::from_number(number as u8)?,
+            self.causes[number as usize],
+        ))
+    }
+}
 
 #[derive(Clone)]
 pub struct Actions([Action; ACTIONS]);
@@ -69,7 +138,8 @@ impl Actions {
 
     /// Whether the end of a child interests nobody, so that it needs no `wait`.
     pub fn ignore_children(&self) -> bool {
-        self.get(Signal::Child).handler == IGNORE_HANDLER
+        let action = self.get(Signal::Child);
+        action.handler == IGNORE_HANDLER || action.flags & SIGNAL_FLAG_NOCLDWAIT != 0
     }
 
     pub(super) fn ignore(&self, signal: Signal) -> bool {
@@ -101,7 +171,7 @@ impl SignalStack {
 pub enum Delivery {
     Nothing,
     /// Run a function of the program.
-    Handler(Signal, Action),
+    Handler(Signal, Action, Cause),
     /// Wait until the process may continue.
     Stop,
     /// End the whole program.
@@ -112,7 +182,7 @@ pub enum Delivery {
 
 impl ThreadEntry {
     fn deliverable(&self, process_pending: u64) -> u64 {
-        (process_pending | self.pending) & !self.mask
+        (process_pending | self.pending.signals) & !self.mask
     }
 
     pub(super) fn interrupt(&self) {
@@ -127,33 +197,38 @@ impl Process {
         // Those of a stopped process wait for this, and could be about to sleep.
         sched::notify(Event::Continue(self.pid));
         for thread in &self.threads {
-            let pending = self.pending | thread.pending;
-            if thread.deliverable(self.pending) != 0 || pending & thread.awaited != 0 {
+            let pending = self.pending.signals | thread.pending.signals;
+            if thread.deliverable(self.pending.signals) != 0 || pending & thread.awaited != 0 {
                 thread.interrupt();
             }
         }
     }
 
     fn forget(&mut self, signals: u64) {
-        self.pending &= !signals;
+        self.pending.signals &= !signals;
         for thread in &mut self.threads {
-            thread.pending &= !signals;
+            thread.pending.signals &= !signals;
         }
     }
 
     pub(super) fn must_end(&self) -> bool {
         self.ending.is_some()
-            || self.pending & bit(Signal::Kill) != 0
+            || self.pending.signals & bit(Signal::Kill) != 0
             || self
                 .threads
                 .iter()
-                .any(|thread| thread.pending & bit(Signal::Kill) != 0)
+                .any(|thread| thread.pending.signals & bit(Signal::Kill) != 0)
     }
 }
 
 impl ProcessTable {
-    /// Gives a signal to a process. Returns false if there is no such process.
+    /// Gives a signal of the kernel to a process.
     pub(super) fn post(&mut self, pid: Pid, signal: Signal) -> bool {
+        self.post_with(pid, signal, Cause::Kernel)
+    }
+
+    /// Gives a signal to a process. Returns false if there is no such process.
+    fn post_with(&mut self, pid: Pid, signal: Signal, cause: Cause) -> bool {
         let Some(process) = self.get_mut(pid) else {
             return false;
         };
@@ -182,12 +257,19 @@ impl ProcessTable {
         if process.actions.ignore(signal) && !is_blocked {
             return true;
         }
-        process.pending |= bit(signal);
+        process.pending.add(signal, cause);
         process.interrupt_threads();
         true
     }
 
-    /// Gives a signal to a process group.
+    /// The current process and its user.
+    fn sender(&self) -> (Pid, u32) {
+        let pid = super::current_pid().unwrap_or(0);
+        let uid = self.get(pid).map_or(0, |process| process.credentials.uid);
+        (pid, uid)
+    }
+
+    /// Gives a signal of the kernel to a process group.
     pub(super) fn post_to_group(&mut self, group: Pid, signal: Signal) -> bool {
         let mut is_delivered = false;
         // Signals change processes, but do not add or remove any.
@@ -206,12 +288,24 @@ impl ProcessTable {
         let Some(parent) = self.get(pid).and_then(|process| process.parent) else {
             return;
         };
+        let change = self.get(pid).map(|process| ChildChange {
+            pid,
+            uid: process.credentials.uid,
+            status: match process.state {
+                ProcessState::Alive => WaitStatus::Continued,
+                ProcessState::Stopped(signal) => WaitStatus::Stopped(signal),
+                ProcessState::Zombie(ExitReason::Exited(status)) => WaitStatus::Exited(status),
+                ProcessState::Zombie(ExitReason::Signaled(signal)) => WaitStatus::Signaled(signal),
+            },
+            runtime: 0,
+        });
         let wants_signal = self.get(parent).is_some_and(|parent| {
             let flags = parent.actions.get(Signal::Child).flags;
             !is_job_control || flags & SIGNAL_FLAG_NOCLDSTOP == 0
         });
         if wants_signal {
-            self.post(parent, Signal::Child);
+            let cause = change.map_or(Cause::Kernel, Cause::Child);
+            self.post_with(parent, Signal::Child, cause);
         }
         sched::notify(Event::Child(parent));
     }
@@ -239,20 +333,15 @@ impl ProcessTable {
         };
         loop {
             let thread = &mut process.threads[index];
-            let deliverable = thread.deliverable(process.pending);
-            if deliverable == 0 {
+            if thread.deliverable(process.pending.signals) == 0 {
                 if let Some(handle) = &thread.handle {
                     handle.set_interrupted(false);
                 }
                 return Delivery::Nothing;
             }
-            let number = deliverable.trailing_zeros();
-            if thread.pending & (1 << number) != 0 {
-                thread.pending &= !(1 << number);
-            } else {
-                process.pending &= !(1 << number);
-            }
-            let Some(signal) = Signal::from_number(number as u8) else {
+            let wanted = !thread.mask;
+            let taken = take_lowest(&mut thread.pending, &mut process.pending, wanted);
+            let Some((signal, cause)) = taken else {
                 continue;
             };
             if process.actions.ignore(signal) {
@@ -263,7 +352,7 @@ impl ProcessTable {
                 if action.flags & SIGNAL_FLAG_RESETHAND != 0 {
                     process.actions.0[signal.number() as usize] = DEFAULT;
                 }
-                return Delivery::Handler(signal, action);
+                return Delivery::Handler(signal, action, cause);
             }
             if !signal.has_stop_default() {
                 return Delivery::EndProgram(ExitReason::Signaled(signal.number()));
@@ -285,6 +374,17 @@ impl ProcessTable {
             return Delivery::Stop;
         }
     }
+}
+
+/// Takes the signal with the lowest number from a thread or its process.
+fn take_lowest(
+    own: &mut Pending,
+    of_process: &mut Pending,
+    wanted: u64,
+) -> Option<(Signal, Cause)> {
+    let number = lowest((own.signals | of_process.signals) & wanted)?;
+    own.take(1 << number)
+        .or_else(|| of_process.take(1 << number))
 }
 
 /// What the current thread has to do before it returns to its program.
@@ -309,8 +409,12 @@ pub fn wait_while_stopped() {
     });
 }
 
+/// Gives a signal of the current process to another one.
 pub fn send_signal(pid: Pid, signal: Signal) -> bool {
-    with_table(|table| table.post(pid, signal))
+    with_table(|table| {
+        let (sender, uid) = table.sender();
+        table.post_with(pid, signal, Cause::Process { pid: sender, uid })
+    })
 }
 
 pub fn send_signal_to_group(group: Pid, signal: Signal) -> bool {
@@ -320,6 +424,8 @@ pub fn send_signal_to_group(group: Pid, signal: Signal) -> bool {
 /// Gives a signal to one thread. Returns false if there is no such thread.
 pub fn send_signal_to_thread(pid: Pid, tid: Pid, signal: Signal) -> bool {
     with_table(|table| {
+        let (sender, uid) = table.sender();
+        let cause = Cause::Thread { pid: sender, uid };
         let Some(process) = table.get_mut(pid) else {
             return false;
         };
@@ -329,14 +435,14 @@ pub fn send_signal_to_thread(pid: Pid, tid: Pid, signal: Signal) -> bool {
         };
         let is_for_all = signal.has_stop_default() || matches!(signal, Signal::Kill | Signal::Cont);
         if is_for_all {
-            return table.post(pid, signal);
+            return table.post_with(pid, signal, cause);
         }
         if process.actions.ignore(signal) && thread.mask & bit(signal) == 0 {
             return true;
         }
         for thread in &mut process.threads {
             if thread.tid == tid {
-                thread.pending |= bit(signal);
+                thread.pending.add(signal, cause);
             }
         }
         process.interrupt_threads();
@@ -357,9 +463,17 @@ pub fn process_of_thread(tid: Pid) -> Option<Pid> {
     })
 }
 
-/// Gives the current thread a signal for something that it did itself. It cannot
-/// avoid those that come from an error in the program.
-pub fn raise(signal: Signal, is_error: bool) {
+/// Gives the current thread a signal for something that it did itself.
+pub fn raise(signal: Signal) {
+    raise_with(signal, Cause::Kernel, false);
+}
+
+/// The same for an error in the program, which cannot avoid the signal.
+pub fn raise_error(signal: Signal, code: i32, addr: u64) {
+    raise_with(signal, Cause::Error { code, addr }, true);
+}
+
+fn raise_with(signal: Signal, cause: Cause, is_error: bool) {
     let _ = with_current_thread(|process, index| {
         let is_blocked = process.threads[index].mask & bit(signal) != 0;
         if is_error && (is_blocked || process.actions.ignore(signal)) {
@@ -368,7 +482,7 @@ pub fn raise(signal: Signal, is_error: bool) {
         } else if process.actions.ignore(signal) && !is_blocked {
             return;
         }
-        process.threads[index].pending |= bit(signal);
+        process.threads[index].pending.add(signal, cause);
         if process.threads[index].deliverable(0) != 0 {
             process.threads[index].interrupt();
         }
@@ -403,7 +517,7 @@ pub fn set_signal_mask(mask: u64) -> u64 {
     with_current_thread(|process, index| {
         let thread = &mut process.threads[index];
         let old = core::mem::replace(&mut thread.mask, mask & !UNBLOCKABLE);
-        if thread.deliverable(process.pending) != 0 {
+        if thread.deliverable(process.pending.signals) != 0 {
             thread.interrupt();
         }
         old
@@ -431,23 +545,13 @@ pub fn take_old_mask() -> Option<u64> {
 }
 
 /// Waits until one of these signals arrives, and takes it. The program has blocked them.
-pub fn wait_for_signal(signals: u64, deadline: Option<u64>) -> Result<Signal, WaitError> {
+pub fn wait_for_signal(signals: u64, deadline: Option<u64>) -> Result<(Signal, Cause), WaitError> {
     let signals = signals & !UNBLOCKABLE;
     let _ = with_current_thread(|process, index| process.threads[index].awaited = signals);
     let result = sched::wait_for(&[], deadline, || {
         with_current_thread(|process, index| {
             let thread = &mut process.threads[index];
-            let found = (process.pending | thread.pending) & signals;
-            if found == 0 {
-                return None;
-            }
-            let number = found.trailing_zeros();
-            if thread.pending & (1 << number) != 0 {
-                thread.pending &= !(1 << number);
-            } else {
-                process.pending &= !(1 << number);
-            }
-            Signal::from_number(number as u8)
+            take_lowest(&mut thread.pending, &mut process.pending, signals)
         })
         .flatten()
     });
@@ -466,7 +570,7 @@ pub fn set_signal_stack(stack: Option<SignalStack>) {
 pub fn pending_signals() -> u64 {
     with_current_thread(|process, index| {
         let thread = &process.threads[index];
-        (process.pending | thread.pending) & thread.mask
+        (process.pending.signals | thread.pending.signals) & thread.mask
     })
     .unwrap_or(0)
 }

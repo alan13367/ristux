@@ -13,7 +13,7 @@ use alloc::{format, vec, vec::Vec};
 use core::{
     arch::{asm, global_asm},
     ptr,
-    sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use ristux_userland::{
     checks::{
@@ -25,6 +25,7 @@ use ristux_userland::{
 };
 
 const EPERM: isize = -1;
+const ENOMEM: isize = -12;
 const EINTR: isize = -4;
 const EBADF: isize = -9;
 const ECHILD: isize = -10;
@@ -52,7 +53,7 @@ const SIGSTOP: u8 = 19;
 const DEFAULT: usize = 0;
 const IGNORE: usize = 1;
 /// Flag of an action: interrupted calls start again.
-const RESTART: usize = 2;
+const RESTART: usize = 0x1000_0000;
 
 const BLOCK: i32 = 0;
 const UNBLOCK: i32 = 1;
@@ -74,8 +75,7 @@ const STACK: usize = 64 * 1024;
 
 fn set_action(signal: u8, handler: usize, mask: u64, restarts: bool) -> isize {
     let flags = if restarts { RESTART } else { 0 };
-    let action = [handler, mask as usize, flags];
-    sys::rt_sigaction_raw(signal.into(), action.as_ptr() as usize)
+    sys::rt_sigaction_with(signal.into(), handler, mask, flags)
 }
 
 /// In a set of signals.
@@ -91,19 +91,17 @@ fn change_mask(how: i32, signal: u8) -> isize {
 static HANDLED: AtomicU32 = AtomicU32::new(0);
 static LAST_SIGNAL: AtomicU32 = AtomicU32::new(0);
 
-extern "C" fn count_signal(signal: usize, frame: usize) -> ! {
+extern "C" fn count_signal(signal: i32) {
     HANDLED.fetch_add(1, Ordering::SeqCst);
     LAST_SIGNAL.store(signal as u32, Ordering::SeqCst);
     fill_fpu(0xdead_beef);
-    let _ = sys::rt_sigreturn(frame);
-    sys::exit_group(99)
 }
 
-extern "C" fn exit_with_signal(signal: usize, _frame: usize) -> ! {
-    sys::exit_group(signal as i32)
+extern "C" fn exit_with_signal(signal: i32) {
+    sys::exit_group(signal)
 }
 
-fn handler(f: extern "C" fn(usize, usize) -> !) -> usize {
+fn handler(f: extern "C" fn(i32)) -> usize {
     f as *const () as usize
 }
 
@@ -363,9 +361,18 @@ fn check_signals(checks: &mut Checks) {
     // The frame of a handler could contain anything.
     let status = status_of(|| {
         let frame = [u64::MAX; 100];
-        i32::from(sys::rt_sigreturn(frame.as_ptr() as usize) != EINVAL)
+        // SAFETY: none, this is meant to fail.
+        unsafe {
+            asm!(
+                "mov rsp, {}",
+                "mov eax, 15",
+                "syscall",
+                in(reg) frame.as_ptr(),
+                options(noreturn)
+            )
+        }
     });
-    checks.is("a wrong signal frame", status as isize, 0);
+    checks.is("a wrong signal frame", status as isize, SIGSEGV.into());
     checks.is(
         "a handler for SIGKILL",
         set_action(SIGKILL, handler(count_signal), 0, false),
@@ -374,9 +381,98 @@ fn check_signals(checks: &mut Checks) {
     let _ = set_action(SIGUSR1, DEFAULT, 0, false);
 }
 
+/// What the last handler of `note_cause` was told.
+static CAUSE: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
+
+/// Notes parts of `siginfo_t`, and leaves an instruction that causes errors out.
+extern "C" fn note_cause(signal: i32, info: *const i32, context: *mut u64) {
+    // SAFETY: the kernel gives pointers to structures that are longer than this.
+    let (info, context) = unsafe {
+        (
+            core::slice::from_raw_parts(info, 8),
+            core::slice::from_raw_parts_mut(context, 37),
+        )
+    };
+    let values = [
+        info[0] as usize,
+        info[2] as usize,
+        info[4] as u32 as usize | (info[5] as usize) << 32,
+        info[6] as usize,
+        context[27] as usize,
+    ];
+    for (place, value) in CAUSE.iter().zip(values) {
+        place.store(value, Ordering::SeqCst);
+    }
+    if signal == SIGSEGV.into() {
+        // `read_null` uses an instruction with this length.
+        context[21] += 4;
+    }
+}
+
+/// Handlers can ask why a signal came.
+fn check_causes(checks: &mut Checks) {
+    const SIGINFO: usize = 4;
+    const NO_CHILD_WAIT: usize = 2;
+    let pid = sys::getpid();
+    let user = sys::getuid() as usize;
+    let cause = || {
+        CAUSE
+            .each_ref()
+            .map(|value| value.swap(0, Ordering::SeqCst))
+    };
+    let note = note_cause as *const () as usize;
+    let act = |signal: u8| sys::rt_sigaction_with(signal.into(), note, 0, SIGINFO | RESTART);
+
+    let _ = act(SIGUSR1);
+    let child = spawn(move || sys::kill(pid, SIGUSR1) as i32);
+    let _ = wait(child, 0);
+    let sender = child as usize | user << 32;
+    let [signal, code, from, ..] = cause();
+    checks.that(
+        "who sent a signal",
+        (signal, code, from) == (SIGUSR1.into(), 0, sender),
+    );
+    let _ = sys::tgkill(pid, sys::gettid(), SIGUSR1);
+    let [_, code, from, ..] = cause();
+    let own = pid as usize | user << 32;
+    checks.that("a signal for a thread", (code as i32, from) == (-6, own));
+
+    let _ = act(SIGCHLD);
+    let child = spawn(|| 42);
+    let _ = wait(child, 0);
+    let [_, code, from, status, _] = cause();
+    checks.that(
+        "a child that ended",
+        (code, from, status) == (1, child as usize | user << 32, 42),
+    );
+    let child = spawn(|| {
+        let _ = sys::pause();
+        0
+    });
+    let _ = sys::kill(child, SIGKILL);
+    let _ = wait(child, 0);
+    let [_, code, _, status, _] = cause();
+    checks.that("a child that was killed", (code, status) == (2, 9));
+    let _ = sys::rt_sigaction_with(SIGCHLD.into(), DEFAULT, 0, NO_CHILD_WAIT);
+    let child = spawn(|| 0);
+    checks.is("children that nobody wants", wait(child, 0).0, ECHILD);
+    let _ = set_action(SIGCHLD, DEFAULT, 0, false);
+
+    let _ = act(SIGSEGV);
+    read_null();
+    let [signal, code, address, _, fault] = cause();
+    checks.that(
+        "the address of an error",
+        (signal, code, address, fault) == (SIGSEGV.into(), 1, 16, 16),
+    );
+    let _ = set_action(SIGSEGV, DEFAULT, 0, false);
+    let _ = set_action(SIGUSR1, DEFAULT, 0, false);
+}
+
 fn read_null() {
+    // `mov rax, [rax]`, but always with 4 bytes, for `note_cause`.
     // SAFETY: none, this is meant to fail.
-    unsafe { asm!("mov {0}, [{0}]", inout(reg) 16usize => _) };
+    unsafe { asm!(".byte 0x48, 0x8b, 0x40, 0", inout("rax") 16usize => _) };
 }
 
 fn divide_by_zero() {
@@ -418,30 +514,20 @@ fn red_zone_survives() -> bool {
 
 static ALTERNATE_STACK: AtomicUsize = AtomicUsize::new(0);
 
-/// Tells whether it runs on the alternate stack.
-extern "C" fn note_stack(_signal: usize, frame: usize) -> ! {
+fn is_on_alternate_stack() -> bool {
+    let here = 0;
     let start = ALTERNATE_STACK.load(Ordering::SeqCst);
-    let here = ptr::from_ref(&frame) as usize;
-    HANDLED.fetch_add(
-        if (start..start + STACK).contains(&here) {
-            100
-        } else {
-            1
-        },
-        Ordering::SeqCst,
-    );
-    let _ = sys::rt_sigreturn(frame);
-    sys::exit_group(99)
+    (start..start + STACK).contains(&(&raw const here as usize))
 }
 
-extern "C" fn exit_from_alternate_stack(_signal: usize, frame: usize) -> ! {
-    let start = ALTERNATE_STACK.load(Ordering::SeqCst);
-    let here = ptr::from_ref(&frame) as usize;
-    sys::exit_group(if (start..start + STACK).contains(&here) {
-        5
-    } else {
-        6
-    })
+/// Tells whether it runs on the alternate stack.
+extern "C" fn note_stack(_signal: i32) {
+    let value = if is_on_alternate_stack() { 100 } else { 1 };
+    HANDLED.fetch_add(value, Ordering::SeqCst);
+}
+
+extern "C" fn exit_from_alternate_stack(_signal: i32) {
+    sys::exit_group(if is_on_alternate_stack() { 5 } else { 6 })
 }
 
 /// Uses the stack until it is full.
@@ -461,13 +547,12 @@ fn send_later(pid: isize, after: u64, signal: u8) -> isize {
 }
 
 fn check_signal_waiting(checks: &mut Checks) {
+    check_causes(checks);
     const ONSTACK: usize = 0x0800_0000;
     const NODEFER: usize = 0x4000_0000;
     const RESETHAND: usize = 0x8000_0000;
-    const ENOMEM: isize = -12;
     let act = |signal: u8, handler: usize, flags: usize| {
-        let action = [handler, 0, flags];
-        sys::rt_sigaction_raw(signal.into(), action.as_ptr() as usize)
+        sys::rt_sigaction_with(signal.into(), handler, 0, flags)
     };
     let handled = || HANDLED.swap(0, Ordering::SeqCst);
     let pid = sys::getpid();
@@ -553,13 +638,11 @@ fn check_signal_waiting(checks: &mut Checks) {
     });
     checks.is("a handler for one time", status as isize, SIGUSR1.into());
     static DEPTH: AtomicU32 = AtomicU32::new(0);
-    extern "C" fn nested(signal: usize, frame: usize) -> ! {
+    extern "C" fn nested(signal: i32) {
         if DEPTH.fetch_add(1, Ordering::SeqCst) < 2 {
             let _ = sys::kill(sys::getpid(), signal as u8);
             HANDLED.store(DEPTH.load(Ordering::SeqCst), Ordering::SeqCst);
         }
-        let _ = sys::rt_sigreturn(frame);
-        sys::exit_group(99)
     }
     let _ = act(SIGUSR1, handler(nested), NODEFER);
     let _ = sys::kill(pid, SIGUSR1);
@@ -828,16 +911,21 @@ unsafe extern "C" {
 struct Start {
     run: fn(usize) -> i32,
     argument: usize,
+    status: AtomicI32,
 }
 
 struct Thread {
     tid: isize,
+    start: &'static Start,
     is_alive: &'static AtomicU32,
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn proc_check_run_thread(start: &Start) -> ! {
-    sys::exit((start.run)(start.argument))
+    start
+        .status
+        .store((start.run)(start.argument), Ordering::SeqCst);
+    sys::exit(0)
 }
 
 impl Thread {
@@ -845,7 +933,11 @@ impl Thread {
     fn new(run: fn(usize) -> i32, argument: usize) -> Self {
         let stack = vec![0u8; STACK].leak();
         let top = (stack.as_ptr() as usize + STACK) & !0xf;
-        let start = alloc::boxed::Box::leak(alloc::boxed::Box::new(Start { run, argument }));
+        let start = alloc::boxed::Box::leak(alloc::boxed::Box::new(Start {
+            run,
+            argument,
+            status: AtomicI32::new(-1),
+        }));
         let is_alive = alloc::boxed::Box::leak(alloc::boxed::Box::new(AtomicU32::new(1)));
         let tid = sys::ristux_thread_create(
             proc_check_thread_start as *const () as usize,
@@ -854,7 +946,11 @@ impl Thread {
             0,
             is_alive.as_ptr(),
         );
-        Self { tid, is_alive }
+        Self {
+            tid,
+            start,
+            is_alive,
+        }
     }
 
     /// Waits until the kernel tells that the thread has ended.
@@ -870,9 +966,63 @@ impl Thread {
             }
             let _ = futex_wait(self.is_alive, tid, None);
         }
-        let (found, status) = wait(self.tid, 0);
-        if found == self.tid { status } else { -1 }
+        self.start.status.load(Ordering::SeqCst)
     }
+}
+
+/// The address of a piece of code that the kernel gives to every program.
+const fn stub(number: usize) -> usize {
+    0x4000_0000 + 0x20 * number
+}
+
+/// What the libraries for compilers without an assembler use.
+fn check_stubs(checks: &mut Checks) {
+    const ARCH_PRCTL: usize = 158;
+    const SET_FS: usize = 0x1002;
+    const LEN: usize = 64 * 1024;
+
+    extern "C" fn vanish(stack: usize) -> ! {
+        // SAFETY: nothing on the stack is used after this, and nobody else has it.
+        let unmap_and_exit: extern "C" fn(usize, usize) -> ! =
+            unsafe { core::mem::transmute(stub(8)) };
+        unmap_and_exit(stack, LEN)
+    }
+
+    // SAFETY: the kernel puts functions of these types there.
+    let (syscall, thread_data): (
+        extern "C" fn(usize, usize, usize) -> isize,
+        extern "C" fn() -> usize,
+    ) = unsafe { (core::mem::transmute(stub(2)), core::mem::transmute(stub(7))) };
+    checks.is("no thread data at the start", thread_data() as isize, 0);
+    let mut block = [0usize; 2];
+    let address = block.as_mut_ptr() as usize;
+    block[0] = address;
+    let block = core::hint::black_box(&block);
+    let old = 0x4000_0000 + 2048;
+    checks.is("set FS", syscall(ARCH_PRCTL, SET_FS, address), 0);
+    checks.is("thread data", thread_data() as isize, block[0] as isize);
+    let status = status_of(|| i32::from(thread_data() != address));
+    checks.is("a child has it too", status as isize, 0);
+    let _ = syscall(ARCH_PRCTL, SET_FS, old);
+
+    let mut is_gone = true;
+    for _ in 0..50 {
+        let is_alive = AtomicU32::new(1);
+        let stack = sys::mmap(0, LEN, 3, 0x22, -1, 0);
+        // As after a call: the return address is on the stack.
+        let top = stack as usize + LEN - 8;
+        let entry = vanish as extern "C" fn(usize) -> ! as usize;
+        let tid = sys::ristux_thread_create(entry, stack as usize, top, 0, is_alive.as_ptr());
+        if stack <= 0 || tid <= 0 {
+            is_gone = false;
+            break;
+        }
+        while is_alive.load(Ordering::SeqCst) != 0 {
+            let _ = futex_wait(&is_alive, tid as u32, Some(1000));
+        }
+        is_gone &= sys::msync(stack as usize, LEN, 4) == ENOMEM;
+    }
+    checks.that("a thread that removes its stack", is_gone);
 }
 
 fn futex_wait(word: &AtomicU32, value: u32, millis: Option<u64>) -> isize {
@@ -1024,6 +1174,7 @@ fn check_borrowed_memory(checks: &mut Checks) {
 }
 
 fn check_threads(checks: &mut Checks) {
+    check_stubs(checks);
     let pid = sys::getpid();
     checks.is("tid of the first thread", sys::gettid(), pid);
     let thread = Thread::new(
@@ -1039,12 +1190,8 @@ fn check_threads(checks: &mut Checks) {
         SEEN.load(Ordering::SeqCst) as isize,
         pid,
     );
-    checks.is(
-        "a thread knows its tid",
-        (status >> 8 & 0xff) as isize,
-        thread.tid & 0xff,
-    );
-    checks.is("a thread is joined once", wait(thread.tid, 0).0, ECHILD);
+    checks.is("a thread knows its tid", status as isize, thread.tid);
+    checks.is("nobody waits for threads", wait(thread.tid, 0).0, ECHILD);
     checks.is("threads are no children", wait(-1, NO_HANG).0, ECHILD);
 
     // Files and the directory belong to all threads.
@@ -1055,7 +1202,7 @@ fn check_threads(checks: &mut Checks) {
         },
         0,
     );
-    let fd = thread.join() >> 8;
+    let fd = thread.join();
     checks.is("a file that a thread opened", sys::write(fd, b"abc"), 3);
     let mut path = [0; 16];
     let _ = sys::getcwd(path.as_mut_ptr(), path.len());
@@ -1129,7 +1276,7 @@ fn check_threads(checks: &mut Checks) {
     checks.is(
         "a signal goes to a thread that wants it",
         thread.join() as isize,
-        exited(1) as isize,
+        1,
     );
     checks.is("only once", HANDLED.load(Ordering::SeqCst) as isize, 1);
     let _ = change_mask(UNBLOCK, SIGUSR1);
@@ -1210,7 +1357,7 @@ fn check_threads(checks: &mut Checks) {
 
     let mut ok = true;
     for _ in 0..200 {
-        ok &= Thread::new(|value| value as i32, 9).join() == exited(9);
+        ok &= Thread::new(|value| value as i32, 9).join() == 9;
     }
     checks.that("200 threads one after the other", ok);
 }
@@ -1713,9 +1860,7 @@ fn work(index: i32, end: u64) -> i32 {
                     .map(|value| Thread::new(|value| value as i32, value))
                     .collect();
                 let results = threads.iter().map(Thread::join);
-                results
-                    .zip(0..)
-                    .all(|(found, value)| found == exited(value))
+                results.zip(0..).all(|(found, value)| found == value)
             }
             4 => work_with_file(index),
             5 => {

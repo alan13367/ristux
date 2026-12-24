@@ -246,6 +246,8 @@ pub struct OpenOptions {
     pub append: bool,
     pub directory: bool,
     pub no_follow: bool,
+    /// Only to have a place for paths, or to ask about the file.
+    pub is_only_path: bool,
     /// Kept for `status_flags`.
     pub flags: u32,
     pub mode: u16,
@@ -953,6 +955,18 @@ impl Vfs {
             }
         };
         let info = self.info(node)?;
+        if options.is_only_path {
+            if options.directory && !info.is_dir() {
+                return Err(VfsError::NotDirectory);
+            }
+            self.volume_mut(node)?.retain(node.ino);
+            return Ok(self.add_open(OpenFile {
+                read: false,
+                write: false,
+                flags: options.flags,
+                ..OpenFile::new(Object::Node(node, info.kind), false)
+            }));
+        }
         match info.kind {
             NodeKind::Directory if options.write || options.create || options.truncate => {
                 return Err(VfsError::IsDirectory);
@@ -1303,6 +1317,26 @@ impl Vfs {
             | DeviceKind::Ptmx
             | DeviceKind::PtySlave(_) => Ok(0),
         }
+    }
+
+    /// Writes, and waits for the disk if the file was opened with `O_SYNC` or `O_DSYNC`.
+    fn write_and_sync(&mut self, handle: &File, at: Option<u64>, input: &[u8]) -> FsResult<usize> {
+        const O_DSYNC: u32 = 0o10000;
+
+        let count = self.write(handle, at, input)?;
+        let file = self.file(handle)?;
+        if let Object::Node(node, NodeKind::File) = file.object
+            && file.flags & O_DSYNC != 0
+        {
+            self.sync_file(node)?;
+        }
+        Ok(count)
+    }
+
+    /// Makes sure that a file survives a power cut.
+    fn sync_file(&mut self, node: NodeRef) -> FsResult<()> {
+        self.write_back(node, 0..u64::MAX)?;
+        self.volume_mut(node)?.sync(false)
     }
 
     /// Writes at a position, or at that of the open file and moves it.
@@ -2069,12 +2103,12 @@ impl File {
         if let Some(special) = self.special() {
             return special.write(input);
         }
-        with_vfs(|vfs| vfs.write(self, None, input))
+        with_vfs(|vfs| vfs.write_and_sync(self, None, input))
     }
 
     pub fn write_at(&self, offset: u64, input: &[u8]) -> FsResult<usize> {
         self.check_has_position()?;
-        with_vfs(|vfs| vfs.write(self, Some(offset), input))
+        with_vfs(|vfs| vfs.write_and_sync(self, Some(offset), input))
     }
 
     pub fn seek(&self, offset: i64, whence: u32) -> FsResult<u64> {
@@ -2093,8 +2127,7 @@ impl File {
             if matches!(vfs.info(node)?.kind, NodeKind::Device(DeviceKind::Block(_))) {
                 return flush_disk();
             }
-            vfs.write_back(node, 0..u64::MAX)?;
-            vfs.volume_mut(node)?.sync(false)
+            vfs.sync_file(node)
         })
     }
 

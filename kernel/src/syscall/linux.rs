@@ -303,18 +303,23 @@ const O_NONBLOCK: u32 = 0o4000;
 const O_CREAT: i32 = 0o100;
 const O_EXCL: i32 = 0o200;
 const O_TRUNC: i32 = 0o1000;
+const O_DIRECTORY: i32 = 0o200000;
+const O_NOFOLLOW: i32 = 0o400000;
 const O_CLOEXEC: u32 = 0o2000000;
+/// `O_DSYNC`, and what `O_SYNC` adds to it.
+const O_SYNC: u32 = 0o4010000;
+const O_PATH: u32 = 0o10000000;
 const SETTABLE_STATUS_FLAGS: u32 = O_APPEND | O_NONBLOCK;
 const PROT_READ: i32 = 0x1;
 const PROT_WRITE: i32 = 0x2;
 const PROT_EXEC: i32 = 0x4;
-const RISTUX_PROT_EXEC: i32 = 0x1;
-const RISTUX_PROT_READ: i32 = 0x4;
 const MAP_SHARED: i32 = 0x01;
 const MAP_PRIVATE: i32 = 0x02;
+/// The kinds of mappings. Other flags are hints, which Linux ignores as well.
+const MAP_TYPE: i32 = 0x0f;
 const MAP_FIXED: i32 = 0x10;
-const RISTUX_MAP_FIXED: i32 = 0x04;
 const MAP_ANONYMOUS: i32 = 0x20;
+const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
 const USER_ADDRESS_TOP: usize = USER_END;
 const CLONE_SIGNAL_MASK: u64 = 0xff;
 const CLONE_VM: u64 = 0x0000_0100;
@@ -508,7 +513,11 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_sysinfo => linux_sysinfo(a0 as usize),
         NR_times => scheduling::times(a0 as usize),
         NR_brk => linux_brk(a0 as usize),
-        NR_ioctl => linux_ioctl(a0 as usize, a1 as u64, a2 as usize),
+        NR_ioctl =>
+        // Libraries pass the request as a signed number, so only its lower half counts.
+        {
+            linux_ioctl(a0 as usize, u64::from(a1 as u32), a2 as usize)
+        }
         NR_lseek => files::lseek(a0 as usize, a1 as i64, a2 as u32),
         NR_mmap => linux_mmap(
             a0 as usize,
@@ -594,13 +603,15 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_setresgid => linux_setresgid(a0, a1, a2),
         NR_getresgid => linux_getresgid(a0 as usize, a1 as usize, a2 as usize),
         NR_setgroups => linux_setgroups(a0 as usize, a1 as usize),
-        NR_rt_sigaction => signals::rt_sigaction(a0 as usize, a1 as usize, a2 as usize),
+        NR_rt_sigaction => {
+            signals::rt_sigaction(a0 as usize, a1 as usize, a2 as usize, a3 as usize)
+        }
         NR_rt_sigprocmask => {
             signals::rt_sigprocmask(a0 as i32, a1 as usize, a2 as usize, a3 as usize)
         }
         NR_rt_sigpending => signals::rt_sigpending(a0 as usize, a1 as usize),
         NR_utime => files::utime(a0 as usize, a1 as usize),
-        NR_rt_sigreturn => signals::rt_sigreturn(frame, a0 as usize),
+        NR_rt_sigreturn => signals::rt_sigreturn(frame),
         NR_setrlimit => linux_setrlimit(a0 as i32, a1 as usize),
         NR_getpriority => scheduling::getpriority(a0 as i32, a1 as i32),
         NR_setpriority => scheduling::setpriority(a0 as i32, a1 as i32, a2 as i32),
@@ -657,14 +668,7 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
 }
 
 fn normalize_fd_flags(flags: u64) -> u32 {
-    // The hosted Rust libc currently inherits Redox's public FD_CLOEXEC
-    // value, while the kernel stores the Linux ABI bit internally.
-    const REDOX_FD_CLOEXEC: u64 = 0x0100_0000;
-    if flags & (process::FD_CLOEXEC as u64 | REDOX_FD_CLOEXEC) != 0 {
-        process::FD_CLOEXEC
-    } else {
-        0
-    }
+    flags as u32 & process::FD_CLOEXEC
 }
 
 fn linux_getppid() -> Result<u64, i64> {
@@ -1185,24 +1189,26 @@ fn linux_mmap(
     offset: i64,
 ) -> Result<u64, i64> {
     let protection = mmap_protection(prot)?;
-    if flags & !(MAP_SHARED | MAP_PRIVATE | MAP_FIXED | RISTUX_MAP_FIXED | MAP_ANONYMOUS) != 0 {
-        return Err(EINVAL);
-    }
-    let shared = flags & MAP_SHARED != 0;
-    let private = flags & MAP_PRIVATE != 0;
-    if shared == private {
-        return Err(EINVAL);
-    }
+    let shared = match flags & MAP_TYPE {
+        MAP_SHARED => true,
+        MAP_PRIVATE => false,
+        _ => return Err(EINVAL),
+    };
     let length = page_aligned_len(len)?;
     if length > USER_END {
         return Err(ENOMEM);
     }
 
-    let place = if mmap_has_fixed(flags) {
+    let is_new = flags & MAP_FIXED_NOREPLACE != 0;
+    let place = if is_new || flags & MAP_FIXED != 0 {
         if addr == 0 || addr % FRAME_SIZE != 0 {
             return Err(EINVAL);
         }
-        Place::Exactly(addr)
+        if is_new {
+            Place::New(addr)
+        } else {
+            Place::Exactly(addr)
+        }
     } else {
         Place::Near(addr)
     };
@@ -1270,57 +1276,42 @@ fn linux_msync(addr: usize, len: usize, flags: i32) -> Result<u64, i64> {
 }
 
 fn linux_madvise(addr: usize, len: usize, advice: i32) -> Result<u64, i64> {
-    const MADV_NORMAL: i32 = 0;
-    const MADV_POPULATE_WRITE: i32 = 23;
-
-    if addr % FRAME_SIZE != 0 || !(MADV_NORMAL..=MADV_POPULATE_WRITE).contains(&advice) {
+    if addr % FRAME_SIZE != 0 {
         return Err(EINVAL);
     }
+    let discards = match advice {
+        // Normal, random, sequential, will need
+        0..=3 => false,
+        // Not needed, free
+        4 | 8 => true,
+        // Copy for children, share equal pages or not, large pages or not, leave out of
+        // dumps or not, keep for children, cold, page out
+        11..=17 | 19..=21 => false,
+        // The others change what a program sees, and are missing.
+        _ => return Err(EINVAL),
+    };
     if len == 0 {
         return Ok(0);
     }
     let length = page_aligned_len(len)?;
-    let end = addr.checked_add(length).ok_or(EINVAL)?;
-    if addr >= USER_ADDRESS_TOP || end > USER_ADDRESS_TOP {
-        return Err(ENOMEM);
-    }
-    // The advice would only make things faster, so it is fine to ignore it.
-    Ok(0)
+    // Without an effect, the advice would only have made things faster.
+    process::madvise(addr, length, discards)
+        .map(|()| 0)
+        .map_err(map_mmap_error)
 }
 
 fn mmap_protection(prot: i32) -> Result<UserProtection, i64> {
-    if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC | RISTUX_PROT_READ | RISTUX_PROT_EXEC) != 0 {
+    if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
         return Err(EINVAL);
     }
-    if prot == 0 {
-        return Ok(UserProtection::None);
+    match (prot & PROT_WRITE != 0, prot & PROT_EXEC != 0) {
+        // Memory is never writable and executable at the same time.
+        (true, true) => Err(EINVAL),
+        (true, false) => Ok(UserProtection::ReadWrite),
+        (false, true) => Ok(UserProtection::ReadExecute),
+        (false, false) if prot == 0 => Ok(UserProtection::None),
+        (false, false) => Ok(UserProtection::ReadOnly),
     }
-
-    // Ristux's hosted Rust libc currently inherits Redox protection constants,
-    // where READ and EXEC are swapped from the older Linux-like userland ABI.
-    // Accept both read/write encodings during the host-toolchain transition.
-    let writable = prot & PROT_WRITE != 0;
-    let executable =
-        prot == (PROT_READ | PROT_EXEC) || prot == (PROT_READ | PROT_WRITE | PROT_EXEC);
-    if writable
-        && executable
-        && prot != (PROT_READ | PROT_WRITE)
-        && prot != (RISTUX_PROT_READ | PROT_WRITE)
-    {
-        return Err(EINVAL);
-    }
-
-    if writable {
-        Ok(UserProtection::ReadWrite)
-    } else if executable {
-        Ok(UserProtection::ReadExecute)
-    } else {
-        Ok(UserProtection::ReadOnly)
-    }
-}
-
-fn mmap_has_fixed(flags: i32) -> bool {
-    flags & (MAP_FIXED | RISTUX_MAP_FIXED) != 0
 }
 
 fn page_aligned_len(len: usize) -> Result<usize, i64> {
@@ -1556,6 +1547,7 @@ fn map_mmap_error(err: process::MmapError) -> i64 {
     match err {
         process::MmapError::Invalid => EINVAL,
         process::MmapError::OutOfMemory => ENOMEM,
+        process::MmapError::InUse => EEXIST,
         process::MmapError::Vfs(err) => files::errno(err),
     }
 }

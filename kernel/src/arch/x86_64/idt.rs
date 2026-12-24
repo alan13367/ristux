@@ -434,7 +434,7 @@ pub fn trigger_breakpoint() {
 #[unsafe(no_mangle)]
 extern "C" fn breakpoint_dispatch(frame: &mut TrapFrame) {
     if frame.is_user() {
-        crate::process::raise(Signal::Trap, true);
+        crate::process::raise_error(Signal::Trap, SI_KERNEL, 0);
     } else {
         crate::println!("breakpoint exception");
     }
@@ -453,15 +453,26 @@ fn restore_interrupts(frame: &TrapFrame) {
     }
 }
 
+/// The reasons for a signal in `siginfo_t`.
+const SI_KERNEL: i32 = 0x80;
+const ILL_ILLOPN: i32 = 2;
+const FPE_INTDIV: i32 = 1;
+const FPE_FLTINV: i32 = 7;
+const SEGV_MAPERR: i32 = 1;
+const SEGV_ACCERR: i32 = 2;
+const BUS_ADRALN: i32 = 1;
+const BUS_ADRERR: i32 = 2;
+const TRAP_TRACE: i32 = 2;
+
 /// Gives a program a signal for an exception. The kernel itself must not cause any.
-fn raise_or_panic(frame: &TrapFrame, exception: &str, signal: Signal, addr: u64) {
+fn raise_or_panic(frame: &TrapFrame, exception: &str, signal: Signal, code: i32, addr: u64) {
     if !frame.is_user() {
         panic!(
             "{} at {:#x}, error code {:#x}, rip {:#x}",
             exception, addr, frame.error_code, frame.rip
         );
     }
-    crate::process::raise(signal, true);
+    crate::process::raise_error(signal, code, addr);
     if crate::process::signal_action(signal).handler == crate::signal::DEFAULT_HANDLER {
         crate::println!(
             "Process pid {} terminated by {} at {:#x}, error code {:#x}",
@@ -475,42 +486,60 @@ fn raise_or_panic(frame: &TrapFrame, exception: &str, signal: Signal, addr: u64)
 
 #[unsafe(no_mangle)]
 extern "C" fn divide_error_dispatch(frame: &mut TrapFrame) {
-    raise_or_panic(frame, "divide error", Signal::Fpe, frame.rip);
+    raise_or_panic(frame, "divide error", Signal::Fpe, FPE_INTDIV, frame.rip);
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn debug_dispatch(frame: &mut TrapFrame) {
-    raise_or_panic(frame, "debug exception", Signal::Trap, frame.rip);
+    raise_or_panic(
+        frame,
+        "debug exception",
+        Signal::Trap,
+        TRAP_TRACE,
+        frame.rip,
+    );
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn invalid_opcode_dispatch(frame: &mut TrapFrame) {
-    raise_or_panic(frame, "invalid opcode", Signal::Ill, frame.rip);
+    raise_or_panic(frame, "invalid opcode", Signal::Ill, ILL_ILLOPN, frame.rip);
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn stack_segment_fault_dispatch(frame: &mut TrapFrame) {
-    raise_or_panic(frame, "stack segment fault", Signal::Bus, frame.rip);
+    raise_or_panic(
+        frame,
+        "stack segment fault",
+        Signal::Bus,
+        SI_KERNEL,
+        frame.rip,
+    );
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn general_protection_fault_dispatch(frame: &mut TrapFrame) {
-    raise_or_panic(frame, "general protection fault", Signal::Segv, frame.rip);
+    raise_or_panic(
+        frame,
+        "general protection fault",
+        Signal::Segv,
+        SI_KERNEL,
+        frame.rip,
+    );
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn fpu_error_dispatch(frame: &mut TrapFrame) {
-    raise_or_panic(frame, "x87 error", Signal::Fpe, frame.rip);
+    raise_or_panic(frame, "x87 error", Signal::Fpe, FPE_FLTINV, frame.rip);
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn alignment_check_dispatch(frame: &mut TrapFrame) {
-    raise_or_panic(frame, "alignment check", Signal::Bus, frame.rip);
+    raise_or_panic(frame, "alignment check", Signal::Bus, BUS_ADRALN, frame.rip);
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn simd_error_dispatch(frame: &mut TrapFrame) {
-    raise_or_panic(frame, "SIMD error", Signal::Fpe, frame.rip);
+    raise_or_panic(frame, "SIMD error", Signal::Fpe, FPE_FLTINV, frame.rip);
 }
 
 #[unsafe(no_mangle)]
@@ -533,7 +562,13 @@ extern "C" fn page_fault_dispatch(frame: &mut TrapFrame) {
         frame.rip = uaccess::after_fault();
         return;
     }
-    raise_or_panic(frame, "page fault", signal, fault_addr);
+    let is_present = frame.error_code & 1 != 0;
+    let code = match (signal, is_present) {
+        (Signal::Bus, _) => BUS_ADRERR,
+        (_, true) => SEGV_ACCERR,
+        (_, false) => SEGV_MAPERR,
+    };
+    raise_or_panic(frame, "page fault", signal, code, fault_addr);
 }
 
 /// Lets others run and handles signals, until there is no reason left to stay in the

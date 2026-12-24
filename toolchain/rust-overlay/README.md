@@ -1,38 +1,30 @@
-# Ristux Rust Overlays
+# Rust for Ristux
 
-These overlays track the Rust release pinned in `toolchain/rust-version`.
+What the official Rust source needs to know the target `x86_64-unknown-ristux`. It is
+for the release in `toolchain/rust-version`. `docs/toolchain.md` says how to build it.
 
-These files are the Ristux-owned pieces used by `scripts/probe_rust_std.sh` to
-build and execute the upstream `std` probe for `x86_64-unknown-ristux`.
+| Directory | Contents |
+| --- | --- |
+| `libc/` | The C library, written in Rust |
+| `rust-src/` | The target for the compiler, and the parts of `std` that Ristux does differently |
+| `cargo-offline-overlays/`, `cargo-offline-stubs/` | Replacements for the C libraries that Cargo uses |
+| `probe/` | Programs that test the result: `std_check.rs` and small ones |
 
-They are intentionally stored outside `/tmp` so the Ristux `std` port can be
-audited, packaged as source metadata, and promoted into the native sysroot
-build. The probe still patches some upstream Rust and libc module gates in
-place, but the Ristux-specific runtime source now lives here.
+## The C library
 
-Current scope:
+Ristux has the system calls, numbers, and structures of Linux. So the `libc` crate
+gets the definitions for Linux with musl, and `std` and other crates take the way that
+they have for Linux. `scripts/lib/ristux_libc_patch.py` does this.
 
-- Built-in `rustc_target` source for `x86_64-unknown-ristux`, used by
-  `scripts/probe_rust_target.sh` to verify the official Rust compiler
-  workspace accepts Ristux as a hosted tier-3 target without LLVM LLD or a C
-  compiler wrapper. The same probe patches Rust bootstrap's Cranelift target
-  allowlist in a temporary source tree, applies these Ristux `std` and vendored
-  `libc` overlays inside that official tree, and dry-runs the Cranelift-only
-  stage2 Ristux `rustc_driver` and Cargo build plan.
-- `scripts/probe_rust_bootstrap_std.sh`, exposed as
-  `make rust-official-bootstrap-std`, takes the prepared official source tree
-  and runs the real non-dry-run stage1 `library/std` bootstrap build for
-  `x86_64-unknown-ristux`.
-- `scripts/probe_rust_bootstrap_stage2.sh`, exposed as
-  `make rust-official-bootstrap-stage2`, prebuilds the stage1 Ristux `std`
-  boundary, patches the temporary official `rustc_driver` crate toward static
-  Ristux linkage, and runs the real stage2 Ristux-hosted Cranelift/Cargo path
-  until the current static codegen-backend dependency-format blocker.
-- Pure Rust libc ABI shims for the `std` probe.
-- Ristux `std::os::ristux` module registration source.
-- Futex-backed synchronization PAL.
-- `brk`-backed bootstrap allocator.
-- Probe `main.rs` sources used to verify upstream `std` execution in Ristux.
+`libc/src/unix/ristux/` contains the functions behind the definitions. Only the copy of
+`libc` in `std` has them, so a program always has exactly one. A function that is missing
+is an error when a program is linked; there are none that only pretend to work.
 
-This is not yet the final packaged Ristux `std`; it is the maintained source
-overlay that proves the next sysroot and official bootstrap shape.
+- The compiler has no assembler. System calls and the like go through small functions
+  that the kernel puts into every program; `docs/abi.md` lists them.
+- Each thread has a block with what belongs to it. It points to what the whole process
+  shares, so that dynamic libraries, such as procedural macros, use the memory allocator
+  and the environment of the program that loads them.
+- `alloc.rs` keeps a few free blocks per thread and size, and gives large ones back to the
+  kernel at once.
+- `names.rs` needs nothing else, and is part of the programs in `userland/` as well.

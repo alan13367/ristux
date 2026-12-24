@@ -684,10 +684,7 @@ fn check_datagrams(checks: &mut Checks) {
 
 /// Reads until a signal with a handler comes.
 fn interrupted_read(fd: i32) -> isize {
-    extern "C" fn handle(_signal: usize, frame: usize) -> ! {
-        let _ = sys::rt_sigreturn(frame);
-        sys::exit_group(99)
-    }
+    extern "C" fn handle(_signal: i32) {}
     let _ = sys::rt_sigaction(14, handle as *const () as usize);
     let _ = sys::alarm(1);
     receive(fd, 0)

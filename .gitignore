@@ -4,3 +4,4 @@
 /iso/boot/initrd.bin
 /userland/target/
 .DS_Store
+__pycache__/

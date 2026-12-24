@@ -103,7 +103,7 @@ s! {
         pub tm_zone: *const c_char,
     }
 
-    #[cfg(not(any(target_env = "musl", target_os = "emscripten", target_env = "ohos")))]
+    #[cfg(not(any(any(target_env = "musl", target_os = "ristux"), target_os = "emscripten", target_env = "ohos")))]
     pub struct sched_param {
         pub sched_priority: c_int,
     }
@@ -258,7 +258,7 @@ cfg_if! {
     if #[cfg(any(
         target_env = "gnu",
         target_os = "android",
-        all(target_env = "musl", musl_v1_2_3)
+        all(any(target_env = "musl", target_os = "ristux"), any(musl_v1_2_3, target_os = "ristux"))
     ))] {
         s! {
             pub struct statx {
@@ -948,8 +948,8 @@ pub const TCP_CONGESTION: c_int = 13;
 pub const TCP_MD5SIG: c_int = 14;
 cfg_if! {
     if #[cfg(all(
-        target_os = "linux",
-        any(target_env = "gnu", target_env = "musl", target_env = "ohos")
+        any(target_os = "linux", target_os = "ristux"),
+        any(target_env = "gnu", any(target_env = "musl", target_os = "ristux"), target_env = "ohos")
     ))] {
         // WARN: deprecated
         pub const TCP_COOKIE_TRANSACTIONS: c_int = 15;
@@ -1612,7 +1612,7 @@ cfg_if! {
     if #[cfg(any(
         target_env = "gnu",
         target_os = "android",
-        all(target_env = "musl", musl_v1_2_3),
+        all(any(target_env = "musl", target_os = "ristux"), any(musl_v1_2_3, target_os = "ristux")),
         target_os = "l4re"
     ))] {
         pub const AT_STATX_SYNC_TYPE: c_int = 0x6000;
@@ -2061,7 +2061,7 @@ extern "C" {
 // * ulibc doesn't have preadv64/pwritev64
 cfg_if! {
     if #[cfg(not(any(
-        target_env = "musl",
+        any(target_env = "musl", target_os = "ristux"),
         target_env = "ohos",
         target_os = "emscripten",
     )))] {
@@ -2126,7 +2126,7 @@ cfg_if! {
 cfg_if! {
     if #[cfg(not(any(
         target_env = "uclibc",
-        target_env = "musl",
+        any(target_env = "musl", target_os = "ristux"),
         target_env = "ohos",
         target_os = "emscripten",
     )))] {
@@ -2174,7 +2174,7 @@ cfg_if! {
     if #[cfg(any(
         target_env = "gnu",
         target_os = "android",
-        all(target_env = "musl", musl_v1_2_3)
+        all(any(target_env = "musl", target_os = "ristux"), any(musl_v1_2_3, target_os = "ristux"))
     ))] {
         extern "C" {
             pub fn statx(
@@ -2192,7 +2192,7 @@ cfg_if! {
     if #[cfg(target_os = "emscripten")] {
         mod emscripten;
         pub use self::emscripten::*;
-    } else if #[cfg(target_os = "linux")] {
+    } else if #[cfg(any(target_os = "linux", target_os = "ristux"))] {
         mod linux;
         pub use self::linux::*;
         mod linux_l4re_shared;

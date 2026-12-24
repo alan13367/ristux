@@ -310,6 +310,8 @@ pub enum Place {
     Near(usize),
     /// Exactly there, in place of what is there now.
     Exactly(usize),
+    /// Exactly there, or nowhere if something is there.
+    New(usize),
 }
 
 /// Adds memory: a file from a position on, or zeros. Changes are visible to others if it
@@ -340,7 +342,29 @@ pub fn mmap(
             })?;
             Ok(addr)
         }
+        Place::New(addr) => {
+            let result = memory
+                .change(|space| space.map_new(addr..addr.saturating_add(len), protection, backing));
+            match result {
+                Ok(()) => Ok(addr),
+                Err(PagingError::AlreadyMapped) => Err(MmapError::InUse),
+                Err(err) => Err(err.into()),
+            }
+        }
     }
+}
+
+/// Checks that there is memory in the whole range. With `discards`, the program does not need
+/// its contents any more: private memory is zero afterwards, or as the file is.
+pub fn madvise(addr: usize, len: usize, discards: bool) -> Result<(), MmapError> {
+    let memory = current()?;
+    if !memory.space.lock().has_all(addr, len) {
+        return Err(MmapError::OutOfMemory);
+    }
+    if discards {
+        memory.replace_range(addr, len, |space| space.discard(addr, len))?;
+    }
+    Ok(())
 }
 
 pub fn munmap(addr: usize, len: usize) -> Result<(), MmapError> {
@@ -349,11 +373,16 @@ pub fn munmap(addr: usize, len: usize) -> Result<(), MmapError> {
 
 /// Writes changes in a range to the files.
 pub fn msync(addr: usize, len: usize) -> Result<(), MmapError> {
-    let files = current()?.space.lock().shared_files(addr, len);
+    let (files, is_covered) = {
+        let memory = current()?;
+        let space = memory.space.lock();
+        (space.shared_files(addr, len), space.has_all(addr, len))
+    };
     for (file, pages) in files? {
         file.write_back(pages).map_err(MmapError::Vfs)?;
     }
-    Ok(())
+    // As on Linux, a hole is an error, but the rest is written.
+    is_covered.then_some(()).ok_or(MmapError::OutOfMemory)
 }
 
 pub fn mprotect(addr: usize, len: usize, protection: UserProtection) -> Result<(), MmapError> {

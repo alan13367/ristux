@@ -773,7 +773,7 @@ pub fn reset_registers() {
     let Some(thread) = current() else {
         return;
     };
-    set_fs_base(0);
+    set_fs_base(crate::process::NO_THREAD_DATA as u64);
     set_gs_base(0);
     thread.set_resume_deadline(None);
     fpu::restore(&fpu::initial_state());

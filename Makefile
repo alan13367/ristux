@@ -153,6 +153,7 @@ RUST_SYSROOT_TREE := build/rustlib
 RUST_SYSROOT_LIBDIR := $(RUST_SYSROOT_TREE)/x86_64-unknown-ristux/lib
 RUST_SYSROOT_STAMP := build/rustlib.stamp
 RUST_STD_PROBE_ELF := build/userland/rust_std_probe.elf
+RUST_STD_CHECK_ELF := build/userland/std_check.elf
 RUST_STD_SYSROOT_TREE := build/rust-std-sysroot
 RUST_STD_SYSROOT_STAMP := build/rust-std-sysroot.stamp
 RUST_PANIC_RUNTIME_SRC := toolchain/ristux-panic-runtime.rs
@@ -166,12 +167,13 @@ RUST_OFFICIAL_SYSROOT_STAMP := build/official-rust/rustlib.stamp
 RUST_OVERLAY_TREE := toolchain/rust-overlay
 RUST_MANIFEST_TEMPLATE := rootfs/usr/lib/rustlib/ristux-rust-manifest.toml.in
 RUST_MANIFEST := build/ristux-rust-manifest.toml
-RUST_OVERLAY_INPUTS := $(shell find $(RUST_OVERLAY_TREE) -type f 2>/dev/null)
+# What the compiler and std are built from. The probes are only built with them.
+RUST_OVERLAY_INPUTS := $(shell find $(RUST_OVERLAY_TREE) -type f -not -path '*/probe/*' -not -name '*.md' 2>/dev/null) $(wildcard scripts/lib/*.py)
 RUST_SSH_INPUTS := $(shell find toolchain/ristux-ssh -type f 2>/dev/null)
 RUST_GIT_UPLOAD_PACK_INPUTS := $(shell find toolchain/ristux-git-upload-pack -type f 2>/dev/null)
-ROOTFS_INPUTS := $(ROOTFS_MANIFEST) rootfs/etc/os-release rootfs/etc/hosts rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO) $(RUST_OFFICIAL_SSH) $(RUST_OFFICIAL_GIT_UPLOAD_PACK) $(RUST_STD_PROBE_ELF) $(RUST_STD_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS)
+ROOTFS_INPUTS := $(ROOTFS_MANIFEST) rootfs/etc/os-release rootfs/etc/hosts rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO) $(RUST_OFFICIAL_SSH) $(RUST_OFFICIAL_GIT_UPLOAD_PACK) $(RUST_STD_PROBE_ELF) $(RUST_STD_CHECK_ELF) $(RUST_STD_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS)
 
-.PHONY: all build check-rust-version rootfs disk check-multiboot iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-installed run-headless run-ssh smoke quick quick-% rust-std-probe rust-std-probe-current rust-std-probe-current-blocker rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-ssh rust-official-git-upload-pack rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 rust-official-std-probe debug test clean
+.PHONY: all build check-rust-version rootfs disk check-multiboot iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-installed run-headless run-ssh smoke quick quick-% rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-ssh rust-official-git-upload-pack rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 debug test clean
 
 all: build
 
@@ -215,12 +217,15 @@ $(RUST_STD_SYSROOT_STAMP): scripts/build_official_rust_std_probe.sh scripts/pack
 $(RUST_STD_PROBE_ELF): $(RUST_STD_SYSROOT_STAMP)
 	@test -f $@
 
-$(RUST_OFFICIAL_RUSTC): scripts/probe_rust_bootstrap_stage2.sh scripts/probe_rust_target.sh scripts/lib/ristux_std_patch.py toolchain/rust-version userland/src/bin/ristux_ld.rs $(RUST_OVERLAY_INPUTS)
+$(RUST_STD_CHECK_ELF): $(RUST_OVERLAY_TREE)/probe/std_check.rs $(RUST_STD_SYSROOT_STAMP)
+	scripts/build_official_rust_std_probe.sh $@ $<
+
+$(RUST_OFFICIAL_RUSTC): scripts/probe_rust_bootstrap_stage2.sh scripts/probe_rust_target.sh toolchain/rust-version userland/src/bin/ristux_ld.rs $(RUST_OVERLAY_INPUTS)
 	RISTUX_RUSTC_OUTPUT=$@ scripts/probe_rust_bootstrap_stage2.sh
 
 rust-official-rustc: $(RUST_OFFICIAL_RUSTC)
 
-$(RUST_OFFICIAL_CARGO): scripts/probe_rust_bootstrap_stage2.sh scripts/probe_rust_target.sh scripts/lib/ristux_std_patch.py toolchain/rust-version userland/src/bin/ristux_ld.rs $(RUST_OVERLAY_INPUTS)
+$(RUST_OFFICIAL_CARGO): scripts/probe_rust_bootstrap_stage2.sh scripts/probe_rust_target.sh toolchain/rust-version userland/src/bin/ristux_ld.rs $(RUST_OVERLAY_INPUTS)
 	RISTUX_RUSTC_OUTPUT=$(RUST_OFFICIAL_RUSTC) RISTUX_CARGO_OUTPUT=$@ scripts/probe_rust_bootstrap_stage2.sh
 
 rust-official-cargo: $(RUST_OFFICIAL_CARGO)
@@ -471,14 +476,6 @@ quick:
 quick-%:
 	scripts/quick_fixture.sh $*
 
-rust-std-probe:
-	scripts/probe_rust_std.sh
-
-rust-std-probe-current:
-	scripts/probe_rust_std.sh --expect-std-link-success
-
-rust-std-probe-current-blocker: rust-std-probe-current
-
 rust-std-probe-binary: $(RUST_STD_PROBE_ELF)
 
 rust-std-sysroot: $(RUST_STD_SYSROOT_STAMP)
@@ -491,9 +488,6 @@ rust-official-bootstrap-std: scripts/probe_rust_bootstrap_std.sh scripts/probe_r
 
 rust-official-bootstrap-stage2: scripts/probe_rust_bootstrap_stage2.sh scripts/probe_rust_target.sh userland/src/bin/ristux_ld.rs $(RUST_OVERLAY_INPUTS)
 	scripts/probe_rust_bootstrap_stage2.sh
-
-rust-official-std-probe:
-	scripts/probe_rust_std.sh --expect-official-stage1-blocker
 
 debug: iso
 	scripts/debug_qemu.sh

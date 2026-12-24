@@ -25,11 +25,11 @@ s! {
         #[cfg(musl32_time64)]
         __st_ctim32: Padding<__c_anonymous_timespec32>,
 
-        #[cfg(musl_v1_2_3)]
+        #[cfg(any(musl_v1_2_3, target_os = "ristux"))]
         pub st_blksize: crate::blksize_t,
-        #[cfg(musl_v1_2_3)]
+        #[cfg(any(musl_v1_2_3, target_os = "ristux"))]
         __st_padding3: Padding<c_long>,
-        #[cfg(musl_v1_2_3)]
+        #[cfg(any(musl_v1_2_3, target_os = "ristux"))]
         pub st_blocks: crate::blkcnt_t,
 
         pub st_atime: crate::time_t,
@@ -51,16 +51,16 @@ s! {
         #[cfg(all(musl32_time64, target_endian = "little"))]
         __pad2: Padding<u32>,
 
-        #[cfg(not(musl_v1_2_3))]
+        #[cfg(not(any(musl_v1_2_3, target_os = "ristux")))]
         pub st_blksize: crate::blksize_t,
-        #[cfg(not(musl_v1_2_3))]
+        #[cfg(not(any(musl_v1_2_3, target_os = "ristux")))]
         __st_padding3: Padding<c_long>,
-        #[cfg(not(musl_v1_2_3))]
+        #[cfg(not(any(musl_v1_2_3, target_os = "ristux")))]
         pub st_blocks: crate::blkcnt_t,
 
-        #[cfg(not(musl_v1_2_3))]
+        #[cfg(not(any(musl_v1_2_3, target_os = "ristux")))]
         __st_padding4: Padding<[c_long; 14]>,
-        #[cfg(musl_v1_2_3)]
+        #[cfg(any(musl_v1_2_3, target_os = "ristux"))]
         __st_padding4: Padding<[c_long; 2]>,
     }
 
@@ -76,9 +76,9 @@ s! {
     }
 
     pub struct ipc_perm {
-        #[cfg(musl_v1_2_3)]
+        #[cfg(any(musl_v1_2_3, target_os = "ristux"))]
         pub __key: crate::key_t,
-        #[cfg(not(musl_v1_2_3))]
+        #[cfg(not(any(musl_v1_2_3, target_os = "ristux")))]
         #[deprecated(
             since = "0.2.173",
             note = "This field is incorrectly named and will be changed

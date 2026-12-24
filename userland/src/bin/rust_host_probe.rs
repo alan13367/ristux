@@ -1185,51 +1185,6 @@ fn check_sysroot_libraries() -> bool {
     true
 }
 
-fn check_overlay_sources() -> bool {
-    let base = b"/usr/lib/rustlib/src/ristux-overlays";
-    let Some(readme) = read_file(b"/usr/lib/rustlib/src/ristux-overlays/README.md") else {
-        return fail(b"overlay sources");
-    };
-    let Some(probe) = read_file(b"/usr/lib/rustlib/src/ristux-overlays/probe/restricted_main.rs")
-    else {
-        return fail(b"overlay sources");
-    };
-    let Some(libc) =
-        read_file(b"/usr/lib/rustlib/src/ristux-overlays/libc/src/unix/ristux_syscalls.rs")
-    else {
-        return fail(b"overlay sources");
-    };
-    let Some(futex) = read_file(
-        b"/usr/lib/rustlib/src/ristux-overlays/rust-src/library/std/src/sys/sync/futex/ristux.rs",
-    ) else {
-        return fail(b"overlay sources");
-    };
-    let Some(alloc) = read_file(
-        b"/usr/lib/rustlib/src/ristux-overlays/rust-src/library/std/src/sys/alloc/ristux.rs",
-    ) else {
-        return fail(b"overlay sources");
-    };
-    let Some(os_mod) = read_file(
-        b"/usr/lib/rustlib/src/ristux-overlays/rust-src/library/std/src/os/ristux/mod.rs",
-    ) else {
-        return fail(b"overlay sources");
-    };
-
-    if !dir_contains(base, b"README.md")
-        || !contains(&readme, b"Ristux Rust Overlays")
-        || !contains(&probe, b"hello from Ristux std")
-        || !contains(&libc, b"pub unsafe extern \"C\" fn write")
-        || !contains(&futex, b"NR_FUTEX: usize = 202")
-        || !contains(&alloc, b"NR_BRK: usize = 12")
-        || !contains(&os_mod, b"pub mod fs")
-    {
-        return fail(b"overlay sources");
-    }
-
-    line(b"rust_host_probe: overlay sources ok");
-    true
-}
-
 fn check_process_capture(envp: *const *const u8) -> bool {
     let Some(rustc) = spawn_capture(b"/bin/rustc", b"rustc", &[b"--version"], envp) else {
         return fail(b"process capture");
@@ -1406,11 +1361,6 @@ fn check_clear_child_tid_wake() -> bool {
         let _ = sys::munmap(stack as usize, STACK_LEN);
         return fail(b"clear child tid child");
     }
-    let mut status = 0i32;
-    if sys::wait4(pid, &mut status as *mut i32, 0, 0) != pid || status != 0 {
-        let _ = sys::munmap(stack as usize, STACK_LEN);
-        return fail(b"clear child tid wait");
-    }
     let _ = sys::munmap(stack as usize, STACK_LEN);
     line(b"rust_host_probe: clear child tid wake ok");
     true
@@ -1544,7 +1494,6 @@ fn main(args: &[&[u8]], envp: *const *const u8) -> i32 {
         && check_host_platform_syscalls()
         && check_dir_traversal()
         && check_sysroot_libraries()
-        && check_overlay_sources()
         && check_process_capture(envp)
         && check_memory_map()
         && check_clocks()

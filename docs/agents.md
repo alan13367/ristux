@@ -72,12 +72,12 @@ What it needs from Ristux:
 
 | Need | Today |
 | --- | --- |
-| `std` and `libc` for its calls | Mostly there; its list has to be checked one by one |
-| Memory that is freed, for sessions that last hours | Missing (Phase 1, step 5) |
+| `std` and `libc` for its calls | There, as far as `std_check` tests it; Yawl itself has not been tried |
+| Memory that is freed, for sessions that last hours | Done |
 | A `git` command | Missing. Only the parts that Cargo uses exist, built on gix |
-| `mkfifo` | The kernel has named pipes; the `libc` overlay does not offer them yet |
-| TCP that survives long streams and lost packets | Missing |
-| HTTPS and host names, for providers on the internet | Missing |
+| `mkfifo` | Done |
+| TCP that survives long streams and lost packets | Done |
+| HTTPS and host names, for providers on the internet | Names are done, HTTPS is missing |
 | A console with box-drawing characters and more colours | The font has Latin letters only |
 
 `ring`, which does its cryptography, contains C and generated assembly. That breaks

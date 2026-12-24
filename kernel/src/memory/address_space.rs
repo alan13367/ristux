@@ -492,6 +492,7 @@ impl AddressSpace {
         if !self.is_free(&range) {
             return Err(PagingError::AlreadyMapped);
         }
+        Self::check_amount(range.len(), protection, &backing)?;
         self.reserve_regions(1)?;
         self.insert(range, protection, backing);
         Ok(())
@@ -501,6 +502,13 @@ impl AddressSpace {
         let range = pages(addr, len)?;
         self.reserve_removal(0)?;
         self.remove(range);
+        Ok(())
+    }
+
+    /// Forgets the contents of a range, but keeps the regions.
+    pub fn discard(&mut self, addr: usize, len: usize) -> Result<(), PagingError> {
+        let range = pages(addr, len)?;
+        self.clear(range);
         Ok(())
     }
 
@@ -514,6 +522,11 @@ impl AddressSpace {
         let files = self.regions.drain(removed).map(|region| region.backing);
         self.removed
             .extend(files.filter(|backing| matches!(backing, Backing::File { .. })));
+    }
+
+    /// Whether there is memory in the whole range.
+    pub fn has_all(&self, addr: usize, len: usize) -> bool {
+        pages(addr, len).is_ok_and(|range| self.is_covered(&range))
     }
 
     /// The shared files in a range, which its changes belong to.

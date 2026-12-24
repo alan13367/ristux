@@ -159,8 +159,9 @@ send_text() {
 
 normalize_serial_noise() {
   local log="$1"
+  # A progress bar goes back to the start of its line, where other text can follow.
   local tmp="${log}.normalized"
-  perl -0pe 's/(keyboard scancode 0x[0-9a-fA-F]+|timer tick [0-9]+)\r?\n//g' "$log" > "$tmp"
+  perl -0pe 's/(keyboard scancode 0x[0-9a-fA-F]+|timer tick [0-9]+)\r?\n//g; s/\r(?!\r*\n)/\n/g' "$log" > "$tmp"
   mv "$tmp" "$log"
 }
 
@@ -480,7 +481,7 @@ set +e
     printf 'sendkey ret\n'
     sleep 20
   done
-  for check in proc_check ipc_check; do
+  for check in proc_check ipc_check std_check; do
     send_text "$check"
     sleep 1
     printf 'sendkey ret\n'
@@ -927,6 +928,7 @@ grep -Eq "^proc_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^ipc_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^tty_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^mem_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
+grep -Eq "^std_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^net_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^net_check outside: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -q "TTY canonical line ready: cc_ext2" "$SERIAL_LOG"

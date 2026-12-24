@@ -34,9 +34,9 @@ s! {
     }
 
     pub struct ipc_perm {
-        #[cfg(musl_v1_2_3)]
+        #[cfg(any(musl_v1_2_3, target_os = "ristux"))]
         pub __key: crate::key_t,
-        #[cfg(not(musl_v1_2_3))]
+        #[cfg(not(any(musl_v1_2_3, target_os = "ristux")))]
         #[deprecated(
             since = "0.2.173",
             note = "This field is incorrectly named and will be changed
@@ -659,7 +659,7 @@ pub const TOSTOP: crate::tcflag_t = 0x00000100;
 pub const FLUSHO: crate::tcflag_t = 0x00001000;
 
 cfg_if! {
-    if #[cfg(all(target_family = "wasm", target_env = "musl"))] {
+    if #[cfg(all(target_family = "wasm", any(target_env = "musl", target_os = "ristux")))] {
         mod wali;
         pub use self::wali::*;
     }

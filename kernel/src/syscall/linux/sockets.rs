@@ -558,7 +558,7 @@ fn send(file: &File, data: Data, sent: Sent) -> Result<u64, i64> {
     }
     let result = send_all(file, data, &sent);
     if result == Err(EPIPE) && sent.flags & MSG_NOSIGNAL == 0 {
-        process::raise(crate::signal::Signal::Pipe, false);
+        process::raise(crate::signal::Signal::Pipe);
     }
     result
 }

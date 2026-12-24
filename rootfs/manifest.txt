@@ -104,6 +104,7 @@ file /usr/lib/rustlib/x86_64-unknown-ristux/bin/ristux-ld ../build/userland/rist
 file /bin/rust_host_probe ../build/userland/rust_host_probe.elf
 file /bin/rustc_metadata_probe ../build/userland/rustc_metadata_probe.elf
 file /bin/rust_std_probe ../build/userland/rust_std_probe.elf
+file /bin/std_check ../build/userland/std_check.elf
 file /bin/rm ../build/userland/rm.elf
 file /bin/rustc ../build/official-rust/bin/rustc
 file /bin/rustdoc ../build/userland/rustdoc.elf
@@ -281,6 +282,7 @@ package ristux-ld 0.3.0-bootstrap /usr/lib/rustlib/x86_64-unknown-ristux/bin/ris
 package rm 0.1.0 /bin/rm
 package rust-host-probe 0.1.0 /bin/rust_host_probe deps=rustc,cargo,rustdoc,ristux-ld
 package rustc-metadata-probe 0.1.0 /bin/rustc_metadata_probe deps=rustc,ristux-ld
+package std_check 0.1.0 /bin/std_check
 package rust-std-probe 0.1.0 /bin/rust_std_probe deps=rustc,ristux-ld
 package rustc @RUST_VERSION@ /bin/rustc deps=ristux-ld
 package rustc @RUST_VERSION@ /usr/lib/rustlib/ristux-rust-manifest.toml deps=ristux-ld

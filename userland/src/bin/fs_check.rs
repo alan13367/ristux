@@ -51,6 +51,10 @@ const TRUNCATE: i32 = 0o1000;
 const APPEND: i32 = 0o2000;
 const NONBLOCK: i32 = 0o4000;
 const CLOEXEC: i32 = 0o2000000;
+const DIRECTORY: i32 = 0o200000;
+const NO_FOLLOW: i32 = 0o400000;
+const SYNC: i32 = 0o4010000;
+const ONLY_PATH: i32 = 0o10000000;
 
 const SET: usize = 0;
 const CURRENT: usize = 1;
@@ -516,6 +520,53 @@ fn directories(checks: &mut Checks) {
     checks.is("links as before", stat(".").links as isize, before as isize);
 }
 
+/// The flags of `open` that say what may be opened. `short` is a link to `file`.
+fn check_open_flags(checks: &mut Checks) {
+    const EBADF: isize = -9;
+    const GET_FLAGS: i32 = 3;
+    checks.is(
+        "only a directory",
+        try_open("file", RDONLY | DIRECTORY),
+        ENOTDIR,
+    );
+    checks.is("a directory", try_open(".", RDONLY | DIRECTORY), 0);
+    checks.is("not a link", try_open("short", RDONLY | NO_FOLLOW), ELOOP);
+    checks.is(
+        "a link is no directory",
+        try_open("short", RDONLY | NO_FOLLOW | DIRECTORY),
+        ENOTDIR,
+    );
+    checks.is(
+        "not a link, a file",
+        try_open("file", RDONLY | NO_FOLLOW),
+        0,
+    );
+    checks.is(
+        "a new directory",
+        try_open("new", RDONLY | CREATE | DIRECTORY),
+        EINVAL,
+    );
+    let link = open("short", ONLY_PATH | NO_FOLLOW);
+    let mut data = [0; 144];
+    let kind = parse_stat(sys::fstat(link, data.as_mut_ptr()), &data).mode & 0o170000;
+    checks.is("a link itself", kind as isize, 0o120000);
+    let _ = sys::close(link);
+    let place = open(".", ONLY_PATH);
+    checks.is(
+        "no reading from a place",
+        sys::read(place, &mut [0; 8]),
+        EBADF,
+    );
+    let inside = sys::openat(place, b"file\0".as_ptr(), RDONLY, 0);
+    checks.that("a path from a place", inside >= 0);
+    let _ = (sys::close(place), sys::close(inside as i32));
+    let fd = open("synced", WRONLY | CREATE | SYNC);
+    checks.that("write at once", write_all(fd, b"safe"));
+    let flags = sys::fcntl(fd, GET_FLAGS, 0);
+    checks.is("the flags stay", flags, (WRONLY | SYNC) as isize);
+    let _ = (sys::close(fd), one(sys::unlink, "synced"));
+}
+
 fn names(checks: &mut Checks) {
     let _ = create("file", b"one");
     let _ = create("other", b"two");
@@ -596,6 +647,7 @@ fn names(checks: &mut Checks) {
     );
     let _ = (two(sys::symlink, "y", "x"), two(sys::symlink, "x", "y"));
     checks.is("loop", try_open("x", RDONLY), ELOOP);
+    check_open_flags(checks);
     checks.is("delete the symlink", one(sys::unlink, "short"), 0);
     checks.that("not the file", read_all("file") == b"one");
     for name in ["file", "same", "long", "early", "later", "x", "y"] {

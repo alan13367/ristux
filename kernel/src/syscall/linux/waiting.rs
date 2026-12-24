@@ -594,38 +594,17 @@ pub(super) fn waitid(
     };
     let child = wait_for_child(selector, wanted, options & WNOHANG != 0)?;
     if info != 0 {
-        uaccess::write_bytes(info, &child.as_ref().map_or([0; SIGINFO_SIZE], child_info))?;
+        uaccess::write_bytes(
+            info,
+            &child.map_or([0; SIGINFO_SIZE], |child| {
+                signals::siginfo(Signal::Child, process::Cause::Child(child))
+            }),
+        )?;
     }
     if let Some(child) = child.filter(|_| rusage != 0) {
         uaccess::write_bytes(rusage, &scheduling::usage(child.runtime))?;
     }
     Ok(0)
-}
-
-/// `siginfo_t` for a child that changed.
-fn child_info(child: &process::ChildChange) -> [u8; SIGINFO_SIZE] {
-    const CLD_EXITED: i32 = 1;
-    const CLD_KILLED: i32 = 2;
-    const CLD_STOPPED: i32 = 5;
-    const CLD_CONTINUED: i32 = 6;
-    let (code, status) = match child.status {
-        process::WaitStatus::Exited(status) => (CLD_EXITED, status & 0xff),
-        process::WaitStatus::Signaled(signal) => (CLD_KILLED, signal.into()),
-        process::WaitStatus::Stopped(signal) => (CLD_STOPPED, signal.into()),
-        process::WaitStatus::Continued => (CLD_CONTINUED, Signal::Cont.number().into()),
-    };
-    let mut bytes = [0; SIGINFO_SIZE];
-    let fields = [
-        (0, Signal::Child.number().into()),
-        (8, code),
-        (16, child.pid as i32),
-        (20, child.uid as i32),
-        (24, status),
-    ];
-    for (offset, value) in fields {
-        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    }
-    bytes
 }
 
 /// Seconds after which `SIGALRM` comes. Returns how many were left of the old ones.

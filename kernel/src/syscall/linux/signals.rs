@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::{
-    arch::x86_64::{fpu::FpuState, gdt},
-    process::{Action, Delivery, ExitReason, Pid, SignalStack},
+    arch::x86_64::fpu::FpuState,
+    process::{Action, Cause, ChildChange, Delivery, ExitReason, Pid, SignalStack, WaitStatus},
     sched::{self, WaitError},
     signal::Signal,
 };
@@ -57,90 +57,104 @@ pub(super) fn with_mask(
     result
 }
 
-/// Registers as programs see them on the stack of a handler.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SavedRegisters {
-    general: [u64; 15],
-    rip: u64,
-    cs: u64,
-    rflags: u64,
-    rsp: u64,
-    ss: u64,
+/// What is on the stack when a handler starts, as on Linux: the address that it returns
+/// to, `ucontext_t`, and `siginfo_t`. All of it is made of 64-bit words. The state of the
+/// FPU is above it.
+const FRAME_WORDS: usize = INFO + SIGINFO_SIZE / 8;
+const FRAME_SIZE: usize = FRAME_WORDS * 8;
+const RETURN_ADDRESS: usize = 0;
+const CONTEXT: usize = 1;
+const STACK: usize = CONTEXT + 2;
+const REGISTERS: usize = STACK + 3;
+const RSP: usize = REGISTERS + 15;
+const RIP: usize = REGISTERS + 16;
+const RFLAGS: usize = REGISTERS + 17;
+const SELECTORS: usize = REGISTERS + 18;
+const FAULT_ADDRESS: usize = REGISTERS + 22;
+const FPU_STATE: usize = REGISTERS + 23;
+const MASK: usize = FPU_STATE + 9;
+const INFO: usize = MASK + 1;
+
+/// The registers without a fixed meaning, in the order of `ucontext_t`.
+fn general_registers(frame: &mut TrapFrame) -> [&mut u64; 15] {
+    [
+        &mut frame.r8,
+        &mut frame.r9,
+        &mut frame.r10,
+        &mut frame.r11,
+        &mut frame.r12,
+        &mut frame.r13,
+        &mut frame.r14,
+        &mut frame.r15,
+        &mut frame.rdi,
+        &mut frame.rsi,
+        &mut frame.rbp,
+        &mut frame.rbx,
+        &mut frame.rdx,
+        &mut frame.rax,
+        &mut frame.rcx,
+    ]
 }
 
-const REGISTERS_SIZE: usize = size_of::<SavedRegisters>();
-/// Registers, signal mask, and FPU state.
-const FRAME_SIZE: usize = REGISTERS_SIZE + MASK_SIZE + FpuState::SIZE;
-
-impl SavedRegisters {
-    fn new(frame: &TrapFrame) -> Self {
-        Self {
-            general: [
-                frame.rax, frame.rbx, frame.rcx, frame.rdx, frame.rsi, frame.rdi, frame.rbp,
-                frame.r8, frame.r9, frame.r10, frame.r11, frame.r12, frame.r13, frame.r14,
-                frame.r15,
-            ],
-            rip: frame.rip,
-            cs: frame.cs,
-            rflags: frame.rflags,
-            rsp: frame.rsp,
-            ss: frame.ss,
-        }
+/// Continues with the registers of a frame. Values from a program cannot be trusted, so
+/// only harmless ones are used.
+fn restore_registers(words: &[u64; FRAME_WORDS], frame: &mut TrapFrame) -> Result<(), i64> {
+    /// Results of calculations, single steps, direction, and alignment checks.
+    const PROGRAM_FLAGS: u64 = 0x4_0dd5;
+    let is_in_program = |addr: u64| usize::try_from(addr).is_ok_and(|addr| addr < USER_ADDRESS_TOP);
+    if !is_in_program(words[RIP]) || !is_in_program(words[RSP]) {
+        return Err(EFAULT);
     }
-
-    /// Values from a program cannot be trusted. Only harmless ones are used.
-    fn restore(&self, frame: &mut TrapFrame) -> Result<(), i64> {
-        /// Results of calculations, single steps, direction, and alignment checks.
-        const PROGRAM_FLAGS: u64 = 0x4_0dd5;
-        let is_code = usize::try_from(self.rip).is_ok_and(|rip| rip < USER_ADDRESS_TOP);
-        let is_stack = usize::try_from(self.rsp).is_ok_and(|rsp| rsp < USER_ADDRESS_TOP);
-        if self.cs != u64::from(gdt::user_code_selector())
-            || self.ss != u64::from(gdt::user_data_selector())
-            || !is_code
-            || !is_stack
-        {
-            return Err(EINVAL);
-        }
-        let start = TrapFrame::for_program(self.rip, self.rsp);
-        let [
-            rax,
-            rbx,
-            rcx,
-            rdx,
-            rsi,
-            rdi,
-            rbp,
-            r8,
-            r9,
-            r10,
-            r11,
-            r12,
-            r13,
-            r14,
-            r15,
-        ] = self.general;
-        *frame = TrapFrame {
-            rax,
-            rbx,
-            rcx,
-            rdx,
-            rsi,
-            rdi,
-            rbp,
-            r8,
-            r9,
-            r10,
-            r11,
-            r12,
-            r13,
-            r14,
-            r15,
-            rflags: start.rflags | (self.rflags & PROGRAM_FLAGS),
-            ..start
-        };
-        Ok(())
+    *frame = TrapFrame::for_program(words[RIP], words[RSP]);
+    frame.rflags |= words[RFLAGS] & PROGRAM_FLAGS;
+    for (register, value) in general_registers(frame)
+        .into_iter()
+        .zip(&words[REGISTERS..])
+    {
+        *register = *value;
     }
+    Ok(())
+}
+
+/// `siginfo_t`: what a program can learn about a signal.
+pub(super) fn siginfo(signal: Signal, cause: Cause) -> [u8; SIGINFO_SIZE] {
+    const SI_USER: i32 = 0;
+    const SI_KERNEL: i32 = 0x80;
+    const SI_TKILL: i32 = -6;
+    const CLD_EXITED: i32 = 1;
+    const CLD_KILLED: i32 = 2;
+    const CLD_STOPPED: i32 = 5;
+    const CLD_CONTINUED: i32 = 6;
+
+    let (code, first, second, third) = match cause {
+        Cause::Kernel => (SI_KERNEL, 0, 0, 0),
+        Cause::Process { pid, uid } => (SI_USER, pid as u32, uid, 0),
+        Cause::Thread { pid, uid } => (SI_TKILL, pid as u32, uid, 0),
+        Cause::Error { code, addr } => (code, addr as u32, (addr >> 32) as u32, 0),
+        Cause::Child(ChildChange {
+            pid, uid, status, ..
+        }) => {
+            let (code, status) = match status {
+                WaitStatus::Exited(status) => (CLD_EXITED, status as u32 & 0xff),
+                WaitStatus::Signaled(signal) => (CLD_KILLED, signal.into()),
+                WaitStatus::Stopped(signal) => (CLD_STOPPED, signal.into()),
+                WaitStatus::Continued => (CLD_CONTINUED, Signal::Cont.number().into()),
+            };
+            (code, pid as u32, uid, status)
+        }
+    };
+    let mut bytes = [0; SIGINFO_SIZE];
+    let fields = [
+        (0, signal.number().into()),
+        (8, code as u32),
+        (16, first),
+        (20, second),
+        (24, third),
+    ];
+    for (offset, value) in fields {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
 }
 
 /// Does what the signals of the current thread ask for. `restart` is set if they
@@ -160,7 +174,7 @@ pub fn handle_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) {
                 }
                 return;
             }
-            Delivery::Handler(signal, action) => {
+            Delivery::Handler(signal, action, cause) => {
                 let is_asked = action.flags & process::SIGNAL_FLAG_RESTART != 0;
                 match restart.take() {
                     Some(Restart::IfAsked) if is_asked => frame.rip -= SYSCALL_LEN,
@@ -170,7 +184,7 @@ pub fn handle_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) {
                 if let Some(thread) = sched::current() {
                     thread.set_resume_deadline(None);
                 }
-                if call_handler(frame, signal, action).is_err() {
+                if call_handler(frame, signal, action, cause).is_err() {
                     process::exit_group(ExitReason::Signaled(Signal::Segv.number()));
                 }
                 return;
@@ -182,26 +196,61 @@ pub fn handle_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) {
     }
 }
 
-/// Lets the program continue in a handler, which later calls `rt_sigreturn`.
-fn call_handler(frame: &mut TrapFrame, signal: Signal, action: Action) -> Result<(), i64> {
+/// Lets the program continue in a handler, which returns to code that calls
+/// `rt_sigreturn`.
+fn call_handler(
+    frame: &mut TrapFrame,
+    signal: Signal,
+    action: Action,
+    cause: Cause,
+) -> Result<(), i64> {
+    const SS_ONSTACK: u64 = 1;
+    const SS_DISABLE: u64 = 2;
+
     uaccess::check_execute(action.handler)?;
     let current_mask = process::signal_mask();
     let old_mask = process::take_old_mask().unwrap_or(current_mask);
-    let registers = SavedRegisters::new(frame);
-    // SAFETY: the structure has only numbers and no padding.
-    let registers =
-        unsafe { core::slice::from_raw_parts((&raw const registers).cast::<u8>(), REGISTERS_SIZE) };
-    let mut bytes = [0; FRAME_SIZE];
-    let (head, fpu) = bytes.split_at_mut(REGISTERS_SIZE + MASK_SIZE);
-    head[..REGISTERS_SIZE].copy_from_slice(registers);
-    head[REGISTERS_SIZE..].copy_from_slice(&mask_for_program(old_mask).to_le_bytes());
-    fpu.copy_from_slice(FpuState::of_program().as_bytes());
     let stack = usize::try_from(frame.rsp).map_err(|_| EFAULT)?;
-    let own_stack = process::signal_stack()
-        .filter(|_| action.flags & process::SIGNAL_FLAG_ONSTACK != 0)
-        .filter(|own_stack| !own_stack.contains(stack));
-    let top = own_stack.map_or(stack.saturating_sub(RED_ZONE), |own_stack| own_stack.top());
-    let start = top.checked_sub(FRAME_SIZE).ok_or(EFAULT)? & !0xf;
+    let other_stack = process::signal_stack();
+    let is_on_it = other_stack.is_some_and(|other| other.contains(stack));
+    let wants_it = action.flags & process::SIGNAL_FLAG_ONSTACK != 0;
+    let top = other_stack
+        .filter(|_| wants_it && !is_on_it)
+        .map_or(stack.saturating_sub(RED_ZONE), |other| other.top());
+    let fpu = top.checked_sub(FpuState::SIZE).ok_or(EFAULT)? & !0xf;
+    // As after a call: a multiple of 16 was there before the return address.
+    let start = (fpu.checked_sub(FRAME_SIZE + 8).ok_or(EFAULT)? & !0xf) + 8;
+
+    let mut words = [0; FRAME_WORDS];
+    words[RETURN_ADDRESS] = match action.flags & process::SIGNAL_FLAG_RESTORER {
+        0 => process::SIGNAL_RESTORER as u64,
+        _ => action.restorer as u64,
+    };
+    let (flags, other) = match other_stack {
+        None => (SS_DISABLE, SignalStack { start: 0, len: 0 }),
+        Some(other) => (u64::from(is_on_it) * SS_ONSTACK, other),
+    };
+    words[STACK..STACK + 3].copy_from_slice(&[other.start as u64, flags, other.len as u64]);
+    for (word, register) in words[REGISTERS..].iter_mut().zip(general_registers(frame)) {
+        *word = *register;
+    }
+    words[RSP] = frame.rsp;
+    words[RIP] = frame.rip;
+    words[RFLAGS] = frame.rflags;
+    words[SELECTORS] = frame.cs | frame.ss << 48;
+    if let Cause::Error { addr, .. } = cause {
+        words[FAULT_ADDRESS] = addr;
+    }
+    words[FPU_STATE] = fpu as u64;
+    words[MASK] = mask_for_program(old_mask);
+
+    let mut bytes = [0; FRAME_SIZE];
+    let (head, info) = bytes.split_at_mut(INFO * 8);
+    for (place, word) in head.chunks_exact_mut(8).zip(words) {
+        place.copy_from_slice(&word.to_le_bytes());
+    }
+    info.copy_from_slice(&siginfo(signal, cause));
+    uaccess::write_bytes(fpu, FpuState::of_program().as_bytes())?;
     uaccess::write_bytes(start, &bytes)?;
     let is_deferred = action.flags & process::SIGNAL_FLAG_NODEFER == 0;
     let own_bit = u64::from(is_deferred) << signal.number();
@@ -209,22 +258,38 @@ fn call_handler(frame: &mut TrapFrame, signal: Signal, action: Action) -> Result
     frame.rip = action.handler as u64;
     frame.rsp = start as u64;
     frame.rdi = signal.number().into();
-    frame.rsi = start as u64;
+    frame.rsi = (start + INFO * 8) as u64;
+    frame.rdx = (start + CONTEXT * 8) as u64;
+    // The number of vector registers that a function with a variable number of
+    // arguments gets.
+    frame.rax = 0;
     Ok(())
 }
 
-pub(super) fn rt_sigreturn(frame: &mut TrapFrame, saved: usize) -> Result<u64, i64> {
-    let bytes = uaccess::read_array::<FRAME_SIZE>(saved)?;
-    let (head, fpu) = bytes.split_at(REGISTERS_SIZE + MASK_SIZE);
-    let (registers, mask) = head.split_at(REGISTERS_SIZE);
-    // SAFETY: the length is right, and every value is valid for the structure.
-    let registers = unsafe { registers.as_ptr().cast::<SavedRegisters>().read_unaligned() };
-    registers.restore(frame)?;
-    FpuState::from_program(fpu).ok_or(EFAULT)?.load();
-    let mask = u64::from_le_bytes(mask.try_into().map_err(|_| EFAULT)?);
-    process::set_signal_mask(mask_from_program(mask));
+/// Continues where a handler interrupted the program. The return address is gone from the
+/// stack.
+pub(super) fn rt_sigreturn(frame: &mut TrapFrame) -> Result<u64, i64> {
+    if return_from_handler(frame).is_err() {
+        process::exit_group(ExitReason::Signaled(Signal::Segv.number()));
+    }
     // The dispatcher stores the result there.
     Ok(frame.rax)
+}
+
+fn return_from_handler(frame: &mut TrapFrame) -> Result<(), i64> {
+    let start = usize::try_from(frame.rsp).map_err(|_| EFAULT)?;
+    let bytes =
+        uaccess::read_array::<{ FRAME_SIZE - SIGINFO_SIZE }>(start.checked_sub(8).ok_or(EFAULT)?)?;
+    let mut words = [0; FRAME_WORDS];
+    for (word, bytes) in words.iter_mut().zip(bytes.chunks_exact(8)) {
+        *word = u64::from_le_bytes(bytes.try_into().map_err(|_| EFAULT)?);
+    }
+    let fpu = usize::try_from(words[FPU_STATE]).map_err(|_| EFAULT)?;
+    let fpu = uaccess::read_array::<{ FpuState::SIZE }>(fpu)?;
+    restore_registers(&words, frame)?;
+    FpuState::from_program(&fpu).ok_or(EFAULT)?.load();
+    process::set_signal_mask(mask_from_program(words[MASK]));
+    Ok(())
 }
 
 /// Whom a signal was meant for, and whether it reached somebody.
@@ -286,16 +351,25 @@ pub(super) fn kill(pid: i64, signal: u64) -> Result<u64, i64> {
     Ok(0)
 }
 
-pub(super) fn rt_sigaction(number: usize, new: usize, old: usize) -> Result<u64, i64> {
-    /// Handler, mask, flags, and padding.
-    const SIZE: usize = 24;
+pub(super) fn rt_sigaction(
+    number: usize,
+    new: usize,
+    old: usize,
+    mask_size: usize,
+) -> Result<u64, i64> {
+    /// Handler, flags, restorer, and mask.
+    const WORDS: usize = 4;
+    const SIZE: usize = WORDS * 8;
     const SUPPORTED: u32 = process::SIGNAL_FLAG_NOCLDSTOP
+        | process::SIGNAL_FLAG_NOCLDWAIT
+        | process::SIGNAL_FLAG_SIGINFO
+        | process::SIGNAL_FLAG_RESTORER
         | process::SIGNAL_FLAG_RESTART
         | process::SIGNAL_FLAG_ONSTACK
         | process::SIGNAL_FLAG_NODEFER
         | process::SIGNAL_FLAG_RESETHAND;
 
-    if number == 0 || number >= SIGNALS {
+    if number == 0 || number >= SIGNALS || mask_size != MASK_SIZE {
         return Err(EINVAL);
     }
     // Programs may ask for signals that this kernel never sends.
@@ -306,20 +380,19 @@ pub(super) fn rt_sigaction(number: usize, new: usize, old: usize) -> Result<u64,
     let new = if new == 0 {
         None
     } else {
-        let words = uaccess::read_array::<SIZE>(new)?;
-        let word = |index: usize| {
-            let mut bytes = [0; 8];
-            bytes.copy_from_slice(&words[index * 8..][..8]);
-            u64::from_le_bytes(bytes)
-        };
-        let flags = word(2) as u32;
-        if flags & !SUPPORTED != 0 {
-            return Err(EINVAL);
+        let bytes = uaccess::read_array::<SIZE>(new)?;
+        let mut words = [0; WORDS];
+        for (word, bytes) in words.iter_mut().zip(bytes.chunks_exact(8)) {
+            *word = u64::from_le_bytes(bytes.try_into().map_err(|_| EFAULT)?);
         }
+        let [handler, flags, restorer, mask] = words;
         Some(Action {
-            handler: word(0) as usize,
-            mask: mask_from_program(word(1)),
-            flags,
+            handler: handler as usize,
+            // As on Linux, flags that do not exist are left out, and programs can see
+            // that when they ask for the action.
+            flags: flags as u32 & SUPPORTED,
+            restorer: restorer as usize,
+            mask: mask_from_program(mask),
         })
     };
     if old != 0 {
@@ -331,10 +404,16 @@ pub(super) fn rt_sigaction(number: usize, new: usize, old: usize) -> Result<u64,
         None => process::signal_action(signal),
     };
     if old != 0 {
+        let words = [
+            previous.handler as u64,
+            previous.flags.into(),
+            previous.restorer as u64,
+            mask_for_program(previous.mask),
+        ];
         let mut bytes = [0; SIZE];
-        bytes[..8].copy_from_slice(&previous.handler.to_le_bytes());
-        bytes[8..16].copy_from_slice(&mask_for_program(previous.mask).to_le_bytes());
-        bytes[16..20].copy_from_slice(&previous.flags.to_le_bytes());
+        for (place, word) in bytes.chunks_exact_mut(8).zip(words) {
+            place.copy_from_slice(&word.to_le_bytes());
+        }
         uaccess::write_bytes(old, &bytes)?;
     }
     Ok(0)
@@ -412,15 +491,13 @@ pub(super) fn rt_sigtimedwait(
         uaccess::check_write(info, SIGINFO_SIZE)?;
     }
     let deadline = waiting::read_deadline(timeout, NANOS)?;
-    let signal = process::wait_for_signal(signals, deadline).map_err(|err| match err {
+    let (signal, cause) = process::wait_for_signal(signals, deadline).map_err(|err| match err {
         WaitError::Interrupted => EINTR,
         WaitError::TimedOut => EAGAIN,
         WaitError::OutOfMemory => ENOMEM,
     })?;
     if info != 0 {
-        let mut bytes = [0; SIGINFO_SIZE];
-        bytes[..4].copy_from_slice(&i32::from(signal.number()).to_le_bytes());
-        uaccess::write_bytes(info, &bytes)?;
+        uaccess::write_bytes(info, &siginfo(signal, cause))?;
     }
     Ok(signal.number().into())
 }

@@ -87,7 +87,7 @@ cfg_if! {
     } else if #[cfg(target_os = "l4re")] {
         mod l4re;
         // pub(crate) use l4re::*;
-    } else if #[cfg(target_os = "linux")] {
+    } else if #[cfg(any(target_os = "linux", target_os = "ristux"))] {
         mod linux_uapi;
         pub(crate) use linux_uapi::*;
     } else if #[cfg(target_os = "netbsd")] {
@@ -108,9 +108,6 @@ cfg_if! {
     } else if #[cfg(target_os = "redox")] {
         mod redox;
         // pub(crate) use redox::*;
-    } else if #[cfg(target_os = "ristux")] {
-        mod relibc;
-        pub(crate) use relibc::*;
     } else if #[cfg(target_os = "rtems")] {
         mod rtems;
         // pub(crate) use rtems::*;
@@ -154,7 +151,7 @@ cfg_if! {
     ))] {
         mod glibc;
         pub(crate) use glibc::*;
-    } else if #[cfg(any(target_env = "musl", target_env = "ohos"))] {
+    } else if #[cfg(any(any(target_env = "musl", target_os = "ristux"), target_env = "ohos"))] {
         // OhOS also uses the musl libc
         mod musl;
         pub use musl::sched::*;
@@ -178,7 +175,7 @@ cfg_if! {
 cfg_if! {
     if #[cfg(target_os = "android")] {
         pub use sys::socket::*;
-    } else if #[cfg(target_os = "linux")] {
+    } else if #[cfg(any(target_os = "linux", target_os = "ristux"))] {
         pub use linux::can::bcm::*;
         pub use linux::can::error::*;
         pub use linux::can::j1939::*;
@@ -221,7 +218,7 @@ cfg_if! {
 
 // Per-env headers we export
 cfg_if! {
-    if #[cfg(any(target_env = "musl", target_env = "ohos"))] {
+    if #[cfg(any(any(target_env = "musl", target_os = "ristux"), target_env = "ohos"))] {
         pub use sys::socket::*;
     }
 }
@@ -234,7 +231,7 @@ cfg_if! {
             target_os = "android",
             target_os = "emscripten",
             target_os = "l4re",
-            target_os = "linux"
+            any(target_os = "linux", target_os = "ristux")
         ))]
         pub use pthread::*;
         pub use unistd::*;

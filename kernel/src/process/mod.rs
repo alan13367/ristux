@@ -31,9 +31,10 @@ use crate::{
 pub use alarms::{AlarmTimes, alarm, set_alarm, start_alarms};
 pub use files::*;
 pub use identity::*;
-pub use image::{ExecError, MAX_ARGUMENT_BYTES, Start};
+pub use image::{ExecError, MAX_ARGUMENT_BYTES, NO_THREAD_DATA, SIGNAL_RESTORER, Start};
 pub use memory::*;
 pub use scheduling::*;
+use signals::Pending;
 pub use signals::*;
 pub use terminals::*;
 
@@ -69,10 +70,10 @@ pub enum ExitReason {
 /// A thread of a process.
 struct ThreadEntry {
     tid: Pid,
-    /// Nothing once it has ended.
+    /// Nothing once it has ended. Only the first thread stays in the list then.
     handle: Option<Arc<Thread>>,
     /// Signals that only this thread got.
-    pending: u64,
+    pending: Pending,
     /// Signals that wait until the thread wants them.
     mask: u64,
     /// The mask before a call such as `sigsuspend`, which uses another one meanwhile.
@@ -83,7 +84,6 @@ struct ThreadEntry {
     signal_stack: Option<SignalStack>,
     /// Where to write 0 when the thread ends.
     clear_tid: usize,
-    status: i32,
 }
 
 pub struct Process {
@@ -115,7 +115,7 @@ pub struct Process {
     sole_thread: Option<Pid>,
     actions: Actions,
     /// Signals that any thread can take.
-    pending: u64,
+    pending: Pending,
     alarm: Option<alarms::Alarm>,
     /// Nanoseconds on a CPU of the threads that have ended.
     ended_runtime: u64,
@@ -166,7 +166,7 @@ pub struct WaitOptions {
 }
 
 /// What happened to a child.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChildChange {
     pub pid: Pid,
     pub uid: u32,
@@ -197,6 +197,8 @@ pub enum ForkError {
 pub enum MmapError {
     Invalid,
     OutOfMemory,
+    /// Something is there already.
+    InUse,
     Vfs(VfsError),
 }
 
@@ -205,13 +207,12 @@ impl ThreadEntry {
         Self {
             tid: handle.id(),
             handle: Some(handle),
-            pending: 0,
+            pending: Pending::new(),
             mask,
             old_mask: None,
             awaited: 0,
             signal_stack: None,
             clear_tid,
-            status: 0,
         }
     }
 
@@ -315,19 +316,13 @@ impl ProcessTable {
         is_forgotten.then(|| self.processes.remove(index))
     }
 
-    /// Looks for a child, or a thread of the process itself, that changed. Those that
-    /// have ended are removed.
+    /// Looks for a child that changed. Those that have ended are removed.
     fn take_change(
         &mut self,
         pid: Pid,
         selector: WaitSelector,
         options: WaitOptions,
     ) -> (WaitOutcome, Option<Process>) {
-        if let WaitSelector::Pid(tid) = selector
-            && let Some(outcome) = self.join_thread(pid, tid)
-        {
-            return (outcome, None);
-        }
         let mut outcome = WaitOutcome::NoChildren;
         for index in 0..self.processes.len() {
             let process = &mut self.processes[index];
@@ -370,28 +365,6 @@ impl ProcessTable {
             }
         }
         (outcome, None)
-    }
-
-    fn join_thread(&mut self, pid: Pid, tid: Pid) -> Option<WaitOutcome> {
-        if tid == pid {
-            return None;
-        }
-        let process = self.get_mut(pid)?;
-        let uid = process.credentials.uid;
-        let index = process
-            .threads
-            .iter()
-            .position(|thread| thread.tid == tid)?;
-        if !process.threads[index].has_ended() {
-            return Some(WaitOutcome::NothingYet);
-        }
-        let status = process.threads.remove(index).status;
-        Some(WaitOutcome::Found(ChildChange {
-            pid: tid,
-            uid,
-            status: WaitStatus::Exited(status),
-            runtime: 0,
-        }))
     }
 }
 
@@ -490,7 +463,7 @@ pub fn start_init(path: &str) -> Result<(), ExecError> {
         ending: None,
         sole_thread: None,
         actions: Actions::new(),
-        pending: 0,
+        pending: Pending::new(),
         alarm: None,
         ended_runtime: 0,
         children_runtime: 0,
@@ -583,7 +556,7 @@ pub fn fork(frame: &TrapFrame, fs_base: Option<u64>, lends_memory: bool) -> Resu
             ending: None,
             sole_thread: None,
             actions: process.actions.clone(),
-            pending: 0,
+            pending: Pending::new(),
             alarm: None,
             ended_runtime: 0,
             children_runtime: 0,
@@ -788,11 +761,13 @@ pub fn exit_thread(status: i32) -> ! {
         sched::notify_some(memory.futex(addr), usize::MAX);
     }
     let ended = with_current_thread(|process, index| {
-        let thread = &mut process.threads[index];
-        thread.status = status;
-        let handle = thread.handle.take();
+        let handle = process.threads[index].handle.take();
         process.ended_runtime += handle.as_deref().map_or(0, sched::runtime);
         let is_last = process.threads.iter().all(ThreadEntry::has_ended);
+        // Nobody asks for the others any more.
+        if index != 0 {
+            process.threads.remove(index);
+        }
         (is_last, process.pid, handle)
     });
     if let Some((is_last, pid, handle)) = ended {
@@ -834,7 +809,7 @@ fn finish_process(pid: Pid) {
     }
 }
 
-/// Looks for a child, or a thread of the process itself, that changed.
+/// Looks for a child that changed.
 pub fn take_change(selector: WaitSelector, options: WaitOptions) -> WaitOutcome {
     let Some(pid) = current_pid() else {
         return WaitOutcome::NoChildren;
