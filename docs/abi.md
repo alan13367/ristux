@@ -494,14 +494,16 @@ The rest of the interface that user programs rely on:
   `ISIG`, `IEXTEN`, `NOFLSH`, `TOSTOP`, the flags for echo, `ICRNL`, `INLCR`, `IGNCR`,
   `ONLCR`, `VMIN`, `VTIME`, and the keys to end input, erase, and send signals. A line
   has up to 4096 bytes. Flow control with Ctrl-S and Ctrl-Q is missing.
-- Keyboard: the layouts are `es` (Spanish, the default), `es-mac` (the same, for
-  Apple keyboards that report the `º` and `<` keys the other way around), and
-  `us`. The kernel option `kbd=` or `keyboard=` chooses the first one; root can
+- Keyboard: there are 34 layouts for Latin letters, whose names `loadkeys` lists. The default
+  is `es` (Spanish); `es-mac` is the same for Apple keyboards that report the `º` and `<`
+  keys the other way around. `scripts/make_keyboard_layouts.py` makes the tables in
+  `kernel/src/tty/layouts.rs` from the X keyboard database. The kernel option `kbd=` or `keyboard=` chooses the first one; root can
   change it with `loadkeys`, which also saves it as `KEYMAP=` in
   `/etc/vconsole.conf` for the next start. Accents are dead keys: press the accent
-  and then the letter, or space for the accent itself. AltGr types the third
-  symbol of a key, and so does the left Alt where there is one; elsewhere the left
-  Alt sends Escape first, as on Linux. Backspace sends `0x7f` and Enter sends a
+  and then the letter, or twice for the accent itself. Before a space, the acute accent and
+  the diaeresis become `'` and `"`, as on Linux. AltGr types the third
+  symbol of a key. The left Alt sends Escape first, as on Linux, but with the Spanish layouts
+  it also types the signs that Apple keyboards have there. Backspace sends `0x7f` and Enter sends a
   carriage return, which `ICRNL` turns into a newline.
 - Keyboard layout ioctls on the console, only in Ristux: `0x5280` reads and
   `0x5281` (root only) sets the name of the layout, in a buffer of 16 bytes.

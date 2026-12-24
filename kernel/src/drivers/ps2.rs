@@ -3,7 +3,7 @@
 
 use alloc::{string::String, sync::Arc};
 
-use super::input::{self, EXTENDED, FIRST_EXTENDED, Identity, Kinds, LAST_PLAIN, Source};
+use super::input::{self, EXTENDED, FIRST_EXTENDED, Identity, KEY_RO, Kinds, LAST_PLAIN, Source};
 use crate::{
     arch::x86_64::{apic, interrupts, port},
     sync::spinlock::SpinLock,
@@ -113,6 +113,8 @@ impl Decoder {
                 Some(index) => FIRST_EXTENDED + index as u16,
                 None => MEDIA.iter().find(|entry| entry.0 == scancode)?.1,
             }
+        } else if scancode == KEY_RO.1 {
+            KEY_RO.0
         } else {
             Some(u16::from(scancode)).filter(|code| *code <= LAST_PLAIN)?
         };
@@ -236,6 +238,7 @@ pub fn init() {
 fn keyboard_identity() -> Identity {
     let mut kinds = Kinds::default();
     (1..=LAST_PLAIN).for_each(|code| kinds.add_key(code));
+    kinds.add_key(KEY_RO.0);
     for (code, scancode) in (FIRST_EXTENDED..).zip(EXTENDED) {
         if scancode != 0 {
             kinds.add_key(code);

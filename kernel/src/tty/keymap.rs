@@ -1,13 +1,11 @@
 //! Turns scancodes (set 1) into the bytes that a terminal sends to programs.
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-const NONE: char = '\0';
-// Accents that wait for the next key, written as combining characters.
-const GRAVE: char = '\u{300}';
-const ACUTE: char = '\u{301}';
-const CIRCUMFLEX: char = '\u{302}';
-const DIAERESIS: char = '\u{308}';
+use super::layouts::{ACCENTS, KEYS, TABLES};
+
+/// In the tables: the key types nothing.
+const NONE: char = ' ';
 
 const EXTENDED: u8 = 0xe0;
 const PAUSE: u8 = 0xe1;
@@ -19,157 +17,120 @@ const ALT: u8 = 0x38;
 const CAPS_LOCK: u8 = 0x3a;
 const NUM_LOCK: u8 = 0x45;
 const SPACE: u8 = 0x39;
+const TAB: u8 = 0x0f;
 
-/// What a key types alone, with Shift, with AltGr, and with both.
-type Key = (u8, [char; 4]);
-
-static LAYOUT: AtomicU8 = AtomicU8::new(Layout::Spanish as u8);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Layout {
-    Us,
-    Spanish,
-    /// Apple's Spanish keyboard, which reports the keys `º` and `<` swapped.
-    SpanishMac,
+/// What the keys of one layout type.
+pub struct Table {
+    pub name: &'static str,
+    /// A character for each of `KEYS`: alone, with Shift, with AltGr, and with both. Spaces at the
+    /// end are left out. Accents that wait for the next key are combining characters.
+    pub levels: [&'static str; 4],
 }
 
+/// An accent that waits for the next key.
+pub struct Accent {
+    pub mark: char,
+    /// The letters that can have it, and what they become.
+    pub letters: &'static str,
+    pub results: &'static str,
+    /// What it types when it is pressed twice, or before something that cannot have it.
+    pub alone: char,
+    pub before_space: char,
+}
+
+impl Accent {
+    fn find(mark: char) -> Option<&'static Self> {
+        ACCENTS.iter().find(|accent| accent.mark == mark)
+    }
+
+    fn on(&self, letter: char) -> Option<char> {
+        let index = self.letters.chars().position(|it| it == letter)?;
+        self.results.chars().nth(index)
+    }
+}
+
+/// The index in `TABLES`.
+static LAYOUT: AtomicUsize = AtomicUsize::new(Layout::SPANISH.0);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Layout(usize);
+
 impl Layout {
-    const ALL: [Self; 3] = [Self::Us, Self::Spanish, Self::SpanishMac];
+    pub const US: Self = Self::known("us");
+    const SPANISH: Self = Self::known("es");
+    /// Apple's Spanish keyboard, which reports the keys `º` and `<` swapped.
+    const SPANISH_MAC: Self = Self::known("es-mac");
+    /// On free combinations, or for rare characters: what an Apple keyboard has near there.
+    const SPANISH_EXTRA: [(u8, usize, char); 5] = [
+        (0x08, 3, '\\'),
+        (0x1a, 3, '{'),
+        (0x1b, 3, '}'),
+        (0x27, 2, '~'),
+        (0x31, 2, '~'),
+    ];
+
+    /// For names in this file, which are checked when the kernel is compiled.
+    const fn known(name: &str) -> Self {
+        let mut index = 0;
+        while !is_same(TABLES[index].name.as_bytes(), name.as_bytes()) {
+            index += 1;
+        }
+        Self(index)
+    }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|layout| layout.name() == name)
+        TABLES.iter().position(|table| table.name == name).map(Self)
     }
 
     pub fn name(self) -> &'static str {
-        match self {
-            Self::Us => "us",
-            Self::Spanish => "es",
-            Self::SpanishMac => "es-mac",
-        }
+        TABLES[self.0].name
     }
 
     pub fn current() -> Self {
-        let number = LAYOUT.load(Ordering::Relaxed);
-        Self::ALL
-            .into_iter()
-            .find(|layout| *layout as u8 == number)
-            .unwrap_or(Self::Spanish)
+        Self(LAYOUT.load(Ordering::Relaxed))
     }
 
     pub fn select(self) {
-        LAYOUT.store(self as u8, Ordering::Relaxed);
+        LAYOUT.store(self.0, Ordering::Relaxed);
     }
 
+    fn is_spanish(self) -> bool {
+        self == Self::SPANISH || self == Self::SPANISH_MAC
+    }
+
+    /// What a key types alone, with Shift, with AltGr, and with both.
     fn key(self, scancode: u8) -> [char; 4] {
-        let scancode = match (self, scancode) {
-            (Self::SpanishMac, 0x29) => 0x56,
-            (Self::SpanishMac, 0x56) => 0x29,
+        let scancode = match scancode {
+            0x29 if self == Self::SPANISH_MAC => 0x56,
+            0x56 if self == Self::SPANISH_MAC => 0x29,
             _ => scancode,
         };
-        let own = match self {
-            Self::Us => US,
-            Self::Spanish | Self::SpanishMac => SPANISH,
+        let Some(index) = KEYS.iter().position(|key| *key == scancode) else {
+            return [NONE; 4];
         };
-        let find = |keys: &[Key]| keys.iter().find(|key| key.0 == scancode).map(|key| key.1);
-        find(own).or_else(|| find(LETTERS)).unwrap_or([NONE; 4])
+        let mut key = TABLES[self.0]
+            .levels
+            .map(|level| level.chars().nth(index).unwrap_or(NONE));
+        if self.is_spanish() {
+            let own = Self::SPANISH_EXTRA.iter().filter(|own| own.0 == scancode);
+            own.for_each(|(_, level, character)| key[*level] = *character);
+        }
+        key
+    }
+
+    /// On an Apple keyboard, the left Option key works like AltGr. Only the signs that are needed
+    /// for programs come from there, because the left Alt key has other uses, too.
+    fn has_on_left_alt(self, character: char) -> bool {
+        self.is_spanish() && (character.is_ascii_punctuation() || matches!(character, '€' | '¬'))
     }
 }
 
-const fn letter(scancode: u8, small: char, large: char) -> Key {
-    (scancode, [small, large, NONE, NONE])
-}
-
-/// The letters that are in the same place in all layouts.
-static LETTERS: &[Key] = &[
-    letter(0x10, 'q', 'Q'),
-    letter(0x11, 'w', 'W'),
-    letter(0x12, 'e', 'E'),
-    letter(0x13, 'r', 'R'),
-    letter(0x14, 't', 'T'),
-    letter(0x15, 'y', 'Y'),
-    letter(0x16, 'u', 'U'),
-    letter(0x17, 'i', 'I'),
-    letter(0x18, 'o', 'O'),
-    letter(0x19, 'p', 'P'),
-    letter(0x1e, 'a', 'A'),
-    letter(0x1f, 's', 'S'),
-    letter(0x20, 'd', 'D'),
-    letter(0x21, 'f', 'F'),
-    letter(0x22, 'g', 'G'),
-    letter(0x23, 'h', 'H'),
-    letter(0x24, 'j', 'J'),
-    letter(0x25, 'k', 'K'),
-    letter(0x26, 'l', 'L'),
-    letter(0x2c, 'z', 'Z'),
-    letter(0x2d, 'x', 'X'),
-    letter(0x2e, 'c', 'C'),
-    letter(0x2f, 'v', 'V'),
-    letter(0x30, 'b', 'B'),
-    letter(0x31, 'n', 'N'),
-    letter(0x32, 'm', 'M'),
-];
-
-static US: &[Key] = &[
-    (0x02, ['1', '!', NONE, NONE]),
-    (0x03, ['2', '@', NONE, NONE]),
-    (0x04, ['3', '#', NONE, NONE]),
-    (0x05, ['4', '$', NONE, NONE]),
-    (0x06, ['5', '%', NONE, NONE]),
-    (0x07, ['6', '^', NONE, NONE]),
-    (0x08, ['7', '&', NONE, NONE]),
-    (0x09, ['8', '*', NONE, NONE]),
-    (0x0a, ['9', '(', NONE, NONE]),
-    (0x0b, ['0', ')', NONE, NONE]),
-    (0x0c, ['-', '_', NONE, NONE]),
-    (0x0d, ['=', '+', NONE, NONE]),
-    (0x1a, ['[', '{', NONE, NONE]),
-    (0x1b, [']', '}', NONE, NONE]),
-    (0x27, [';', ':', NONE, NONE]),
-    (0x28, ['\'', '"', NONE, NONE]),
-    (0x29, ['`', '~', NONE, NONE]),
-    (0x2b, ['\\', '|', NONE, NONE]),
-    (0x33, [',', '<', NONE, NONE]),
-    (0x34, ['.', '>', NONE, NONE]),
-    (0x35, ['/', '?', NONE, NONE]),
-    (0x56, ['\\', '|', NONE, NONE]),
-];
-
-/// The Spanish layout, and on free combinations the brackets of Apple's.
-static SPANISH: &[Key] = &[
-    (0x02, ['1', '!', '|', NONE]),
-    (0x03, ['2', '"', '@', NONE]),
-    (0x04, ['3', '·', '#', NONE]),
-    (0x05, ['4', '$', '~', NONE]),
-    (0x06, ['5', '%', '€', NONE]),
-    (0x07, ['6', '&', '¬', NONE]),
-    (0x08, ['7', '/', '{', '\\']),
-    (0x09, ['8', '(', '[', NONE]),
-    (0x0a, ['9', ')', ']', NONE]),
-    (0x0b, ['0', '=', '}', NONE]),
-    (0x0c, ['\'', '?', '\\', NONE]),
-    (0x0d, ['¡', '¿', NONE, NONE]),
-    (0x12, ['e', 'E', '€', NONE]),
-    (0x1a, [GRAVE, CIRCUMFLEX, '[', '{']),
-    (0x1b, ['+', '*', ']', '}']),
-    (0x27, ['ñ', 'Ñ', '~', NONE]),
-    (0x28, [ACUTE, DIAERESIS, '{', NONE]),
-    (0x29, ['º', 'ª', '\\', NONE]),
-    (0x2b, ['ç', 'Ç', '}', NONE]),
-    (0x31, ['n', 'N', '~', NONE]),
-    (0x33, [',', ';', NONE, NONE]),
-    (0x34, ['.', ':', NONE, NONE]),
-    (0x35, ['-', '_', NONE, NONE]),
-    (0x56, ['<', '>', '|', NONE]),
-];
-
-/// Letters with each accent, and last the accent alone.
-fn accented(accent: char) -> (&'static str, &'static str, char) {
-    match accent {
-        GRAVE => ("aeiouAEIOU", "àèìòùÀÈÌÒÙ", '`'),
-        ACUTE => ("aeiouyAEIOUY", "áéíóúýÁÉÍÓÚÝ", '´'),
-        CIRCUMFLEX => ("aeiouAEIOU", "âêîôûÂÊÎÔÛ", '^'),
-        _ => ("aeiouyAEIOU", "äëïöüÿÄËÏÖÜ", '¨'),
+const fn is_same(a: &[u8], b: &[u8]) -> bool {
+    let mut index = 0;
+    while index < a.len() && index < b.len() && a[index] == b[index] {
+        index += 1;
     }
+    index == a.len() && index == b.len()
 }
 
 /// The bytes of one key press.
@@ -225,7 +186,7 @@ pub struct Keyboard {
     alt_gr: bool,
     caps_lock: bool,
     num_lock: bool,
-    accent: Option<char>,
+    accent: Option<&'static Accent>,
     extended: bool,
     /// Scancodes to ignore, which follow the one of the Pause key.
     skip: u8,
@@ -286,60 +247,61 @@ impl Keyboard {
     }
 
     fn key(&mut self, code: u8, layout: Layout) -> Option<Typed> {
-        if let Some(bytes) = plain_key(code).or_else(|| self.keypad(code)) {
+        let shift = self.left_shift || self.right_shift;
+        let bytes = match code {
+            TAB if shift => Some(b"\x1b[Z".as_slice()),
+            _ => plain_key(code).or_else(|| self.keypad(code)),
+        };
+        if let Some(bytes) = bytes {
             self.accent = None;
             return Some(self.with_meta(bytes, self.left_alt));
         }
-        let shift = self.left_shift || self.right_shift;
         let key = layout.key(code);
         let base = match code {
             SPACE => ' ',
             _ => key[usize::from(shift)],
         };
-        // On an Apple keyboard, the left Option key works like AltGr.
-        let special = if self.alt_gr || self.left_alt {
-            key[2 + usize::from(shift)]
-        } else {
-            NONE
+        let special = match key[2 + usize::from(shift)] {
+            special if self.alt_gr => special,
+            special if self.left_alt && layout.has_on_left_alt(special) => special,
+            _ => NONE,
         };
         let is_meta = self.left_alt && special == NONE;
         let mut character = if special != NONE { special } else { base };
-        if character == NONE {
+        if character == NONE && code != SPACE {
             return None;
         }
-        if self.caps_lock && character.is_alphabetic() && !matches!(character, 'º' | 'ª') {
-            character = swap_case(character);
+        if self.caps_lock {
+            // In Turkish, the large letter of `i` is another one than elsewhere.
+            let is_letter = special == NONE && key[..2].iter().all(|it| it.is_alphabetic());
+            character = match is_letter {
+                true => key[usize::from(!shift)],
+                false => swap_case(character),
+            };
         }
         if self.left_ctrl || self.right_ctrl {
             self.accent = None;
             let control = control_code(character)?;
             return Some(self.with_meta(&[control], is_meta));
         }
-        if matches!(character, GRAVE | ACUTE | CIRCUMFLEX | DIAERESIS) {
+        if let Some(accent) = Accent::find(character) {
+            let before = self.accent.replace(accent)?;
             // The same accent twice types it alone.
-            return match self.accent.replace(character) {
-                Some(before) => {
-                    if before == character {
-                        self.accent = None;
-                    }
-                    let mut typed = Typed::default();
-                    typed.push_char(accented(before).2);
-                    Some(typed)
-                }
-                None => None,
-            };
+            if before.mark == accent.mark {
+                self.accent = None;
+            }
+            let mut typed = Typed::default();
+            typed.push_char(before.alone);
+            return Some(typed);
         }
         let mut typed = Typed::default();
         if let Some(accent) = self.accent.take() {
-            let (letters, results, alone) = accented(accent);
-            let position = letters.chars().position(|letter| letter == character);
-            match position.and_then(|index| results.chars().nth(index)) {
+            match accent.on(character) {
                 Some(result) => typed.push_char(result),
+                None if code == SPACE => typed.push_char(accent.before_space),
                 None => {
-                    typed.push_char(alone);
-                    if character != ' ' {
-                        typed.push_char(character);
-                    }
+                    typed.push_char(accent.alone);
+                    typed.push_char(character);
                 }
             }
             return Some(typed);
@@ -375,7 +337,7 @@ fn plain_key(code: u8) -> Option<&'static [u8]> {
     Some(match code {
         0x01 => b"\x1b",
         0x0e => b"\x7f",
-        0x0f => b"\t",
+        TAB => b"\t",
         0x1c => b"\r",
         0x37 => b"*",
         0x3b => b"\x1bOP",
@@ -421,11 +383,12 @@ fn movement(code: u8) -> Option<&'static [u8]> {
 }
 
 fn swap_case(character: char) -> char {
-    let swapped = |mut other: core::char::ToUppercase| other.next().unwrap_or(character);
-    if character.is_lowercase() {
-        swapped(character.to_uppercase())
-    } else {
-        character.to_lowercase().next().unwrap_or(character)
+    let (mut upper, mut lower) = (character.to_uppercase(), character.to_lowercase());
+    // Some, such as `ß`, would become two letters.
+    match (upper.next(), upper.next(), lower.next()) {
+        (Some(upper), None, _) if upper != character => upper,
+        (_, _, Some(lower)) if lower != character => lower,
+        _ => character,
     }
 }
 
@@ -456,11 +419,18 @@ pub fn self_test() -> bool {
         });
         same && rest.is_empty()
     }
-    let es = Layout::Spanish;
+    let named = |name| Layout::from_name(name).unwrap_or(Layout::US);
+    let (es, de, fr, us_intl) = (named("es"), named("de"), named("fr"), named("us-intl"));
+    let (br, tr) = (named("br"), named("tr"));
+    let has_all_keys = TABLES.iter().all(|table| {
+        let counts = table.levels.map(|level| level.chars().count());
+        counts[0] >= KEYS.len() - 1 && counts.iter().all(|count| *count <= KEYS.len())
+    });
     // Shift is 0x2a and 0xaa, AltGr is 0xe0 0x38 and 0xe0 0xb8.
-    types(es, &[0x27, 0x2a, 0x27, 0xaa, 0x2b, 0x0d], "ñÑç¡")
+    has_all_keys
+        && types(es, &[0x27, 0x2a, 0x27, 0xaa, 0x2b, 0x0d], "ñÑç¡")
         && types(es, &[0x28, 0x1e, 0x2a, 0x28, 0xaa, 0x16], "áü")
-        && types(es, &[0x1a, 0x39, 0x1a, 0x1a, 0x28, 0x2e], "``´c")
+        && types(es, &[0x1a, 0x39, 0x1a, 0x1a, 0x28, 0x20], "``´d")
         && types(es, &[0xe0, 0x38, 0x03, 0x12, 0x29, 0xe0, 0xb8], "@€\\")
         && types(
             es,
@@ -474,6 +444,14 @@ pub fn self_test() -> bool {
         && types(es, &[0xe0, 0x2a, 0xe0, 0x4b, 0xe0, 0xaa, 0x1e], "\x1b[Da")
         && types(es, &[0x47, 0x45, 0xc5, 0x47, 0x4e], "7\x1b[H+")
         && types(es, &[0xe1, 0x1d, 0x45, 0xe1, 0x9d, 0xc5, 0x3b], "\x1bOP")
-        && types(Layout::SpanishMac, &[0x29, 0x56], "<º")
-        && types(Layout::Us, &[0x1a, 0x2a, 0x2b, 0x35, 0xaa], "[|?")
+        && types(Layout::SPANISH_MAC, &[0x29, 0x56], "<º")
+        && types(Layout::US, &[0x1a, 0x2a, 0x2b, 0x35, 0xaa], "[|?")
+        // AltGr with Q, the exchanged Z, and Caps Lock with a letter that has no large one.
+        && types(de, &[0xe0, 0x38, 0x10, 0xe0, 0xb8, 0x15, 0x3a, 0x0c, 0x27], "@zßÖ")
+        && types(fr, &[0x10, 0x03, 0x3a, 0x03, 0x1a, 0x12], "aéÉÊ")
+        && types(us_intl, &[0x28, 0x39, 0x28, 0x12, 0x2a, 0x28, 0xaa, 0x39], "'é\"")
+        && types(us_intl, &[0x38, 0x30, 0xb8, 0x2a, 0x29, 0xaa, 0x31], "\x1bbñ")
+        && types(br, &[0x73, 0x28, 0x1e, 0x27], "/ãç")
+        && types(de, &[TAB, LEFT_SHIFT, TAB, LEFT_SHIFT | RELEASED, TAB], "\t\x1b[Z\t")
+        && types(tr, &[0x3a, 0x28, 0x17, 0x2a, 0x28, 0xaa], "İIi")
 }

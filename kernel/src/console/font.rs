@@ -13,7 +13,7 @@ const HEAD: usize = 8;
 pub const UNKNOWN: char = '□';
 
 /// Characters that are missing, and those that look most like them.
-const SIMILAR: [(char, char); 33] = [
+const SIMILAR: [(char, char); 39] = [
     ('\u{fffd}', '□'),
     ('−', '–'),
     ('‑', '-'),
@@ -47,6 +47,13 @@ const SIMILAR: [(char, char); 33] = [
     ('⋯', '…'),
     ('✦', '◆'),
     ('↩', '←'),
+    // With a comma below in Romanian, where the font has a cedilla.
+    ('Ș', 'Ş'),
+    ('ș', 'ş'),
+    ('Ț', 'Ţ'),
+    ('ț', 'ţ'),
+    ('‚', ','),
+    ('„', '"'),
 ];
 
 #[derive(Clone, Copy)]

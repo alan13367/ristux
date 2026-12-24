@@ -442,6 +442,8 @@ pub const EXTENDED: [u8; 32] = [
 ];
 pub const FIRST_EXTENDED: u16 = 96;
 pub const LAST_PLAIN: u16 = 88;
+/// One more key of Brazilian and Japanese keyboards, and its scancode.
+pub const KEY_RO: (u16, u8) = (89, 0x73);
 
 /// Gives a key to the console.
 fn type_key(code: u16, is_pressed: bool) {
@@ -449,6 +451,8 @@ fn type_key(code: u16, is_pressed: bool) {
     let release = if is_pressed { 0 } else { RELEASED };
     if (1..=LAST_PLAIN).contains(&code) {
         super::keyboard::receive(code as u8 | release);
+    } else if code == KEY_RO.0 {
+        super::keyboard::receive(KEY_RO.1 | release);
     } else if let Some(index) = code.checked_sub(FIRST_EXTENDED)
         && let Some(scancode) = EXTENDED.get(usize::from(index))
         && *scancode != 0

@@ -81,6 +81,7 @@ known problems are in `docs/roadmap.md`. The special strength is to be coding ag
 - Ristux boots in QEMU with BIOS and VirtIO, and with UEFI from memory or a SATA (AHCI) disk. Physical hardware is the target but is untested; see `docs/roadmap.md` for the missing drivers.
 - A disk image passed as the boot module `rootdisk` is always used instead of the computer's disks. Keep it that way: a live system must not write to them. The installer writes nothing until the user types the name of the disk; keep that too.
 - The `*_check` programs in `userland/src/bin/` hold the tests of the kernel. A new feature gets checks there, also for its errors, and a new system call must be noticed by `scripts/break_calls.sh <name>` when it does nothing. `scripts/quick_fixture.sh system` runs `sys_check`, which also compares the calls with the table in `docs/abi.md`. Times and sizes that a program chooses can be huge: add them with `saturating_add` or `checked_add`, because sums wrap around silently in the release build.
+- `scripts/make_keyboard_layouts.py` makes `kernel/src/tty/layouts.rs` and `userland/src/keyboards.rs`. Change the script, not these files.
 - The lists in `rootfs/testdata/commands/` say what Linux does. Record them on Debian, never on Ristux.
 - `docs/drivers.md` and `docs/installer.md` hold the design of the drivers and of the installer, and the order of the work.
 - Keep these two, `docs/roadmap.md`, `docs/toolchain.md`, `docs/commands.md`, and `docs/abi.md` in step with the code. Add a syscall to the table in `docs/abi.md` when you implement it.

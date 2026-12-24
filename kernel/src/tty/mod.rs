@@ -2,6 +2,7 @@
 
 mod discipline;
 mod keymap;
+mod layouts;
 
 use alloc::vec::Vec;
 use core::{
@@ -237,8 +238,8 @@ fn self_test() {
         panic!("tty keymap self-test failed");
     }
     let mut keyboard = Keyboard::new();
-    keyboard.scancode(0xe0, Layout::Us);
-    let arrow = keyboard.scancode(0x4b, Layout::Us);
+    keyboard.scancode(0xe0, Layout::US);
+    let arrow = keyboard.scancode(0x4b, Layout::US);
     let Some(arrow) = arrow.filter(|arrow| start_repeat(0x4b, *arrow, 1000)) else {
         panic!("tty arrow self-test failed");
     };

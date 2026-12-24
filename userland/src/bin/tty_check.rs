@@ -6,10 +6,15 @@
 extern crate alloc;
 extern crate ristux_userland;
 
+#[path = "../keyboards.rs"]
+#[allow(dead_code)]
+mod keyboards;
+
 use alloc::format;
 
 use ristux_userland::{
     checks::{Checks, duration, exited, millis, pipe, print, sleep, spawn, wait},
+    installer_support::{keymap, set_keymap},
     sys,
 };
 
@@ -599,6 +604,22 @@ fn stay() -> i32 {
     0
 }
 
+/// The kernel must have all layouts that the setup and `loadkeys` offer.
+fn check_layouts(checks: &mut Checks) {
+    let Some(before) = keymap() else {
+        checks.that("the console has a layout", false);
+        return;
+    };
+    for keyboard in &keyboards::KEYBOARDS {
+        let name = keyboard.name.as_bytes();
+        let is_used = set_keymap(name) == 0 && keymap().as_deref() == Some(name);
+        checks.that(&format!("the layout {}", keyboard.name), is_used);
+    }
+    checks.is("an unknown layout", set_keymap(b"xx"), EINVAL);
+    checks.is("a layout without a name", set_keymap(b""), EINVAL);
+    checks.is("the layout from before", set_keymap(&before), 0);
+}
+
 fn main(args: &[&[u8]]) -> i32 {
     match args.get(1).copied() {
         Some(b"stay") => return stay(),
@@ -616,6 +637,7 @@ fn main(args: &[&[u8]]) -> i32 {
     check_background(checks);
     check_keys(checks);
     check_ends(checks);
+    check_layouts(checks);
     checks.finish()
 }
 
