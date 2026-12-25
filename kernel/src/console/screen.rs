@@ -2,14 +2,12 @@
 
 use alloc::{format, string::String, vec, vec::Vec};
 
-use super::{
-    font::Font,
-    terminal::{CROSSED, Cell, Cursor, Shape, UNDERLINED},
-};
+use super::font::Font;
 use crate::{
     drivers::{framebuffer::Surface, vga},
     multiboot::FramebufferInfo,
 };
+use ristux_terminal::{CROSSED, Cell, Cursor, Shape, UNDERLINED};
 
 enum Output {
     Pixels {

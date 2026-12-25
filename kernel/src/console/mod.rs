@@ -9,7 +9,6 @@
 mod font;
 pub mod picture;
 mod screen;
-mod terminal;
 
 use alloc::vec::Vec;
 use core::{
@@ -24,9 +23,9 @@ use crate::{
     sync::spinlock::{self, SpinLock},
 };
 pub use font::similar;
+pub use ristux_terminal::PALETTE;
+use ristux_terminal::Terminal;
 use screen::Screen;
-pub use terminal::PALETTE;
-use terminal::Terminal;
 
 /// The time between two pictures.
 const FRAME_NANOS: u64 = 12_000_000;
@@ -289,7 +288,7 @@ pub fn wake() {
 pub fn has_application_keys(number: usize) -> bool {
     let writer = WRITER.lock();
     let terminal = writer.terminals.get(number).and_then(Option::as_ref);
-    terminal.is_some_and(|terminal| terminal.has_application_keys)
+    terminal.is_some_and(|terminal| terminal.modes.has_application_keys)
 }
 
 /// Makes the first console empty and forgets all settings of programs.
@@ -307,5 +306,5 @@ pub fn self_test() -> Result<(), &'static str> {
     if !picture::self_test() {
         return Err("the pictures of programs");
     }
-    terminal::self_test()
+    ristux_terminal::self_test()
 }

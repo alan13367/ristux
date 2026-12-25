@@ -1,0 +1,10 @@
+[package]
+name = "ristux-terminal"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# The terminal that both the consoles of the kernel and the windows of the desktop have. It needs
+# no operating system, and only draws into a grid of characters.
+
+[dependencies]

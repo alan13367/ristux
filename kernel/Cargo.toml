@@ -8,6 +8,7 @@ name = "ristux-kernel"
 path = "src/main.rs"
 
 [dependencies]
+ristux-terminal = { path = "../terminal" }
 
 [features]
 selftest_shell_script = []

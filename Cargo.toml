@@ -1,5 +1,5 @@
 [workspace]
-members = ["kernel"]
+members = ["kernel", "terminal"]
 exclude = ["userland", "programs", "toolchain", "build"]
 resolver = "2"
 
