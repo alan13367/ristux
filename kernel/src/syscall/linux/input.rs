@@ -17,6 +17,7 @@ pub(super) fn ioctl(file: &File, request: u64, argp: usize) -> Option<Result<u64
     const FIRST_BITS: u64 = 0x20;
     const FIRST_AXIS: u64 = 0x40;
     const GRAB: u64 = 0x4004_4590;
+    const REVOKE: u64 = 0x4004_4591;
     const SET_CLOCK: u64 = 0x4004_45a0;
 
     let Some(Special::Input(reader)) = file.special() else {
@@ -36,6 +37,11 @@ pub(super) fn ioctl(file: &File, request: u64, argp: usize) -> Option<Result<u64
                 reader.release()
             };
             return Some(result.map(|()| 0).map_err(files::errno));
+        }
+        REVOKE if argp != 0 => return Some(Err(EINVAL)),
+        REVOKE => {
+            reader.revoke();
+            return Some(Ok(0));
         }
         SET_CLOCK => return Some(set_clock(reader, argp)),
         _ => {}

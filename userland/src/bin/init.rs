@@ -229,8 +229,20 @@ fn run_live(others: &mut Others) -> ! {
     }
 }
 
+/// A place for what programs need only while the system runs, such as their sockets.
+fn mount_run() {
+    let run = c"/run".as_ptr().cast();
+    let _ = sys::mkdir(run, 0o755);
+    if sys::mount(c"tmpfs".as_ptr().cast(), run, c"tmpfs".as_ptr().cast()) < 0
+        || !inst::chmod(b"/run", 0o755)
+    {
+        let _ = sys::write(2, b"init: cannot mount /run\n");
+    }
+}
+
 fn main(_args: &[&[u8]]) -> i32 {
     let _ = sys::rt_sigprocmask(SIG_SETMASK, &SIGNALS, ptr::null_mut(), 8);
+    mount_run();
     inst::load_console_settings();
     if let Some(name) = inst::read_file(b"/etc/hostname") {
         let name = name.trim_ascii();

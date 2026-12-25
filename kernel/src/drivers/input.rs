@@ -351,6 +351,8 @@ pub struct Reader {
 }
 
 struct Queue {
+    /// Somebody took the device away from whoever has the file.
+    is_revoked: bool,
     events: VecDeque<[u8; EVENT_SIZE]>,
     /// Whether times are since the start of the computer and not since 1970.
     is_monotonic: bool,
@@ -369,6 +371,7 @@ pub fn open(number: usize, console: Option<usize>) -> FsResult<Arc<Reader>> {
         source,
         console,
         queue: SpinLock::new(Queue {
+            is_revoked: false,
             events: VecDeque::new(),
             is_monotonic: false,
         }),
@@ -382,6 +385,9 @@ pub fn open(number: usize, console: Option<usize>) -> FsResult<Arc<Reader>> {
 impl Reader {
     fn add(&self, events: &[(u16, u16, i32)]) {
         let mut queue = self.queue.lock();
+        if queue.is_revoked {
+            return;
+        }
         let micros = match queue.is_monotonic {
             true => uptime_nanos(),
             false => now_nanos(),
@@ -435,8 +441,21 @@ impl Reader {
         }
     }
 
+    /// Whether there is nothing more to hear, because of `revoke` or because it was unplugged.
     pub fn is_gone(&self) -> bool {
-        self.source.state.lock().is_gone
+        self.queue.lock().is_revoked || self.source.state.lock().is_gone
+    }
+
+    /// Takes the device away from everybody who has this open file, for good. A session ends with
+    /// it, whatever its programs did with their files.
+    pub fn revoke(&self) {
+        {
+            let mut queue = self.queue.lock();
+            queue.is_revoked = true;
+            queue.events.clear();
+        }
+        let _ = self.release();
+        sched::notify(Event::Special(self.id));
     }
 
     /// Chooses the clock for the times. What is waiting has the other one, and gets lost.

@@ -13,6 +13,7 @@ file /bin/tcgs testdata/cargo-ssh-git-smoke.sh
 file /bin/edit ../build/userland/edit.elf
 file /bin/vi ../build/userland/edit.elf
 file /bin/login ../build/userland/login.elf
+file /bin/seat ../build/userland/seat.elf
 file /bin/fdisk ../build/userland/fdisk.elf
 file /bin/loopback_check ../build/userland/loopback_check.elf
 file /bin/make ../build/userland/make.elf
@@ -306,6 +307,7 @@ package vi 0.1.0 /bin/vi deps=edit
 package free 0.1.0 /bin/free
 package init 0.1.0 /bin/init
 package login 0.1.0 /bin/login
+package seat 0.1.0 /bin/seat
 package fdisk 0.1.0 /bin/fdisk
 package loopback_check 0.1.0 /bin/loopback_check
 package make 0.1.0 /bin/make

@@ -5,8 +5,8 @@ use core::ptr;
 
 use crate::{
     installer_support::{
-        EchoGuard, O_RDWR, chmod, chown, cstr, eprint, fill_random, read_file, read_line_from,
-        write_all, write_file,
+        EchoGuard, O_RDWR, chmod, chown, cstr, eprint, fill_random, print, prompt_password,
+        read_file, read_line, read_line_from, write_all, write_file,
     },
     password, sys,
 };
@@ -510,4 +510,37 @@ fn ask(prompt: &[u8], source: Source) -> Result<Vec<u8>, Refusal> {
 /// Asks for a password where the user logs in.
 pub fn authenticate(name: &[u8]) -> Option<Shadow> {
     check(name, b"Password: ", Source::Input).ok()
+}
+
+/// Asks who wants to use the terminal, until somebody proves it. Gives nothing at the end of the
+/// input.
+pub fn log_in() -> Option<Account> {
+    loop {
+        print(b"login: ");
+        let name = read_line()?;
+        if name.is_empty() {
+            continue;
+        }
+        let Some(passwd) = read_file(PASSWD) else {
+            eprint(b"login: cannot read /etc/passwd\n");
+            return None;
+        };
+        let Some(account) = find_account(&passwd, &name) else {
+            print(b"login: unknown user\n");
+            continue;
+        };
+        let Some(mut shadow) = authenticate(&account.name) else {
+            print(b"login: authentication failed\n");
+            continue;
+        };
+        if shadow.needs_new_password() {
+            print(b"Your password has expired. Choose a new one.\n");
+            let password = prompt_password(b"New password: ");
+            if password.is_empty() || !shadow.set_password(&password) {
+                print(b"login: the password was not changed\n");
+                continue;
+            }
+        }
+        return Some(account);
+    }
 }

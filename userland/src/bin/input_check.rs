@@ -33,6 +33,7 @@ const GET_VERSION: usize = 0x8004_4501;
 const GET_ID: usize = 0x8008_4502;
 const GET_REPEAT: usize = 0x8008_4503;
 const GRAB: usize = 0x4004_4590;
+const REVOKE: usize = 0x4004_4591;
 const SET_CLOCK: usize = 0x4004_45a0;
 const NAME: usize = 0x06;
 const PRESSED: usize = 0x18;
@@ -290,6 +291,7 @@ fn check_requests(checks: &mut Checks) {
     drop(other);
     checks.is("closing releases it", sys::ioctl(input.fd, GRAB, 1), 0);
     let _ = sys::ioctl(input.fd, GRAB, 0);
+    check_revoking(checks, &input);
 
     checks.that(
         "one that does not exist",
@@ -300,6 +302,28 @@ fn check_requests(checks: &mut Checks) {
         i32::from(!Input::open(0).is_err_and(|error| error == EACCES))
     });
     checks.is("the keyboard as somebody else", status as isize, 0);
+}
+
+/// What a session had is of no use after it, also for programs that got the open file.
+fn check_revoking(checks: &mut Checks, input: &Input) {
+    let Ok(other) = Input::open(0) else {
+        return;
+    };
+    let copy = sys::dup(other.fd) as i32;
+    checks.is("take it alone", sys::ioctl(copy, GRAB, 1), 0);
+    checks.is("a wrong number", sys::ioctl(other.fd, REVOKE, 1), EINVAL);
+    checks.is("give it up for good", sys::ioctl(other.fd, REVOKE, 0), 0);
+    checks.is(
+        "a copy hears nothing",
+        sys::read(copy, &mut [0; 24]),
+        ENODEV,
+    );
+    let expected = (POLLIN | POLLERR | POLLHUP).into();
+    checks.is("and is told so", poll(copy, 0).into(), expected);
+    checks.is("it cannot take it", sys::ioctl(copy, GRAB, 1), ENODEV);
+    checks.is("others can", sys::ioctl(input.fd, GRAB, 1), 0);
+    let _ = sys::ioctl(input.fd, GRAB, 0);
+    let _ = sys::close(copy);
 }
 
 fn ask_for(what: &str) {

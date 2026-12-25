@@ -310,6 +310,11 @@ case "$SCENARIO" in
       "__expect USB device 1-7.1.2: 0627:0001"
       "echo behind two hubs"
       "__prompt"
+      "display_check seat"
+      "__expect display_check wants: a new device"
+      "__monitor device_add usb-mouse,bus=usb.0,port=3.1.3"
+      "__expect display_check: the session has the new device"
+      "__prompt"
       'echo "devices: $(lsusb | grep -c QEMU)"'
       "lsusb -t"
       "lsusb -s 1:99; echo status \$?"
@@ -319,7 +324,7 @@ case "$SCENARIO" in
       "^input_check: [0-9]* passed, 0 failed$"
       "^input_check events: [0-9]* passed, 0 failed$"
       "^behind two hubs"
-      "^devices: 3$"
+      "^devices: 4$"
       "Port 002: Dev [0-9]*, If 0, Class=Human Interface Device, Driver=hid, "
       "^status 1$"
     )

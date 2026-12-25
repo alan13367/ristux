@@ -2,7 +2,7 @@
 
 What it should be is in the [roadmap](roadmap.md#desktop): customisable like KDE, light, fast, and
 robust, with the terminal as a complete system beside it. This is how it gets there. Only the
-virtual consoles and the screen for programs are built yet.
+virtual consoles, the screen for programs, and `seat` are built yet.
 
 ## The parts
 
@@ -45,7 +45,8 @@ Each line only knows the one below it. The kernel knows nothing about windows.
   is on a terminal. It finds out who the user is, opens the screen and all input devices, which
   belong to its console because it does, and starts the compositor as that user. The two have a
   private pair of sockets, over which the open files go, also those of devices that are plugged in
-  later. Nothing listens anywhere, so nobody else can ask for them.
+  later. Nothing listens anywhere, so nobody else can ask for them. When the session ends, `seat`
+  revokes them, so that a program that is left cannot read the password of the next user.
   Giving the devices to the user, as `login` does with terminals, would be simpler, but then any
   program of that user could read what is typed on another console, such as passwords.
 - **A compositor of our own** in Rust, without C, like the rest of the system. It speaks Wayland
@@ -67,7 +68,8 @@ Each one works alone, has its tests, and leaves a system that can be used.
 1. **Virtual consoles.** Done. Six terminals, each with its own grid, line editing, and session.
    *Check:* a program that writes to one in the background shows nothing on the others, and
    signals and hangups reach only their own session.
-2. **The screen for programs.** Done, except the seat program: `/dev/dri/card0`, and input that follows the console in front.
+2. **The screen for programs.** Done: `/dev/dri/card0`, input that follows the console in front,
+   and `/bin/seat`, which gives both to a session.
    *Check:* a test program draws a picture that a screenshot confirms, the terminal comes back
    unchanged, and it also does so when the program is stopped, hangs, or is killed.
 3. **The compositor** with one program, then windows, pointer, keyboard layouts, and the clipboard.

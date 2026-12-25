@@ -193,7 +193,7 @@ The current Linux-like syscall surface is:
 | 13 | `rt_sigaction` | See [Signals](#signals). Unknown flags are left out. |
 | 14 | `rt_sigprocmask` | Reads and updates the signal mask of the thread. |
 | 15 | `rt_sigreturn` | Returns from a delivered signal frame. |
-| 16 | `ioctl` | Terminal requests, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `BLKGETSIZE64`, `BLKSSZGET`, `BLKRRPART`, `BLKROGET`, `BLKROSET`, and `HDIO_GET_IDENTITY` (SATA only) on disks. On sockets, `SIOCGIFCONF`, `SIOCGIFADDR`, and the others that ask about network interfaces. On `/dev/input/eventN`, `EVIOCGVERSION`, `EVIOCGID`, `EVIOCGREP`, `EVIOCGNAME`, `EVIOCGPHYS`, `EVIOCGUNIQ`, `EVIOCGPROP`, `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSND`, `EVIOCGSW`, `EVIOCGBIT`, `EVIOCGABS`, `EVIOCGRAB`, and `EVIOCSCLOCKID`. On `/dev/dsp` and `/dev/mixer`, those listed below. Others give `ENOTTY`. |
+| 16 | `ioctl` | Terminal requests, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `BLKGETSIZE64`, `BLKSSZGET`, `BLKRRPART`, `BLKROGET`, `BLKROSET`, and `HDIO_GET_IDENTITY` (SATA only) on disks. On sockets, `SIOCGIFCONF`, `SIOCGIFADDR`, and the others that ask about network interfaces. On `/dev/input/eventN`, `EVIOCGVERSION`, `EVIOCGID`, `EVIOCGREP`, `EVIOCGNAME`, `EVIOCGPHYS`, `EVIOCGUNIQ`, `EVIOCGPROP`, `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSND`, `EVIOCGSW`, `EVIOCGBIT`, `EVIOCGABS`, `EVIOCGRAB`, `EVIOCREVOKE`, and `EVIOCSCLOCKID`. On `/dev/dsp` and `/dev/mixer`, those listed below. Others give `ENOTTY`. |
 | 17 | `pread64` | Positioned file read without changing descriptor offset. |
 | 18 | `pwrite64` | Positioned file write without changing descriptor offset. |
 | 19 | `readv` | Scatter read over regular descriptors and sockets. |
@@ -441,7 +441,7 @@ The rest of the interface that user programs rely on:
   `GETCRTC`, `SETCRTC`, `ADDFB`, `ADDFB2`, `RMFB`, `PAGE_FLIP`, `DIRTYFB`, and `CREATE_DUMB`,
   `MAP_DUMB`, and `DESTROY_DUMB`. There is one mode, and the formats are `XR24` and `AR24`, whose
   transparency is ignored. Planes, atomic changes, pointers, properties, and sharing of buffers are
-  missing. Only root can open it. Unlike on Linux, a picture belongs to the console of its
+  missing. Only root can open it, and use `SET_MASTER` and `DROP_MASTER`. Unlike on Linux, a picture belongs to the console of its
   program: while another one is in front, a page flip gets its answer only when the picture is
   back, and the program does not have to do anything. When it ends, the text comes back.
 - `/dev/input/eventN` is a keyboard, a mouse, or the like, with the events and `ioctl` requests

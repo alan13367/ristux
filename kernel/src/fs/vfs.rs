@@ -1849,8 +1849,10 @@ impl Vfs {
 
     fn refresh_input_devices(&mut self) -> FsResult<()> {
         let sources = drivers::input::all();
+        let place = self.find("/dev/input".into(), true, Credentials::root())?;
         let (devices, dir) = self.devices("/dev/input")?;
         let mut known = Vec::new();
+        let mut changes = Vec::new();
         for entry in devices.list(dir)? {
             let NodeKind::Device(DeviceKind::Input(number)) = entry.kind else {
                 continue;
@@ -1859,6 +1861,7 @@ impl Vfs {
                 known.push(number);
             } else {
                 devices.unlink(dir, &entry.name)?;
+                changes.push((notices::DELETE, String::from(&*entry.name)));
             }
         }
         for source in sources {
@@ -1866,7 +1869,11 @@ impl Vfs {
                 let kind = DeviceKind::Input(source.number);
                 let name = format!("event{}", source.number);
                 devices.add_device(dir, &name, device_metadata(kind), kind)?;
+                changes.push((notices::CREATE, name));
             }
+        }
+        for (change, name) in changes {
+            self.tell(place, change, 0, &name);
         }
         Ok(())
     }

@@ -1,6 +1,7 @@
 //! Checks `/dev/dri/card0`: buffers, pictures on a console, and who may show them when.
 //!
 //! `display_check show` shows a picture until it is stopped, for a test that looks at the screen.
+//! `display_check seat` waits for a device that is plugged in during a session of the desktop.
 
 #![no_std]
 #![no_main]
@@ -9,11 +10,11 @@ extern crate alloc;
 extern crate ristux_userland;
 
 use alloc::format;
-use core::{ptr, slice};
+use core::{ffi::CStr, ptr, slice};
 
 use ristux_userland::{
-    checks::{Checks, millis, print, sleep, spawn, wait},
-    installer_support::read_file,
+    checks::{Checks, millis, print, sleep, spawn, status_of, wait},
+    installer_support::{cstr, read_file},
     sys,
 };
 
@@ -557,6 +558,18 @@ fn check_masters(checks: &mut Checks, fd: i32, framebuffer: u32, mode: &Mode) {
         0,
     );
 
+    // Who has the file from root can show pictures, but neither keep nor give away the screen.
+    let user = spawn(|| {
+        let _ = sys::setuid(1000);
+        let results = [
+            sys::ioctl(fd, DROP_MASTER, 0),
+            sys::ioctl(fd, SET_MASTER, 0),
+            set_crtc(fd, framebuffer, [0, 0], Some(mode)),
+        ];
+        i32::from(results != [EACCES, EACCES, 0])
+    });
+    checks.is("a user with the file", wait(user, 0).1 as isize, 0);
+
     // A program that is killed leaves nothing behind.
     checks.is("give up again", sys::ioctl(fd, DROP_MASTER, 0), 0);
     let child = spawn(|| {
@@ -581,6 +594,133 @@ fn check_masters(checks: &mut Checks, fd: i32, framebuffer: u32, mode: &Mode) {
         i32::from(open(O_RDWR) as isize != EACCES)
     });
     checks.is("other users", wait(refused, 0).1 as isize, 0);
+}
+
+const SEAT: i32 = 3;
+const LEFT_BEHIND: &[u8] = b"/tmp/seat-left";
+
+/// The next file from `seat`, and its name.
+fn receive_device() -> Option<(alloc::vec::Vec<u8>, i32)> {
+    let mut name = [0; 64];
+    let (len, files, _) = sys::receive_files(SEAT, &mut name, 1, 0);
+    let file = *files.first()?;
+    Some((name.get(..usize::try_from(len).ok()?)?.to_vec(), file))
+}
+
+/// Runs a part of this program as a user who has the devices from `seat`.
+fn in_seat(part: &CStr) -> i32 {
+    let words = [c"seat", c"-f", c"alice", c"/bin/display_check", part];
+    let status = status_of(|| {
+        let mut argv = [ptr::null(); 6];
+        for (place, word) in argv.iter_mut().zip(words) {
+            *place = word.as_ptr().cast();
+        }
+        let envp = [ptr::null()];
+        let _ = sys::execve(c"/bin/seat".as_ptr().cast(), argv.as_ptr(), envp.as_ptr());
+        127
+    });
+    sys::exit_code(status)
+}
+
+/// The session of a user gets the screen and the input, but only as long as it lasts.
+fn check_seat(checks: &mut Checks) {
+    let _ = sys::unlink(cstr(LEFT_BEHIND).as_ptr());
+    checks.is("a session of a user", in_seat(c"inside") as isize, 42);
+    let end = millis() + 3000;
+    let result = loop {
+        let text = read_file(LEFT_BEHIND).unwrap_or_default();
+        if !text.is_empty() || millis() > end {
+            break text;
+        }
+        let _ = sleep(50);
+    };
+    checks.that("a program that it left has nothing", result == b"nothing");
+    let _ = sys::unlink(cstr(LEFT_BEHIND).as_ptr());
+    let refused = status_of(|| {
+        let _ = sys::setuid(1000);
+        in_seat(c"inside")
+    });
+    checks.is(
+        "a user cannot start one",
+        sys::exit_code(refused) as isize,
+        1,
+    );
+}
+
+/// What runs in that session. The status says what is wrong, and 42 that all is well.
+fn inside() -> i32 {
+    let variable = |name: &[u8]| {
+        let entries = ristux_userland::environment();
+        let mut values = entries.into_iter().filter_map(|it| it.strip_prefix(name));
+        values.next().map(alloc::vec::Vec::from)
+    };
+    let uid = sys::getuid();
+    let runtime = format!("/run/user/{uid}");
+    if uid == 0 || variable(b"RISTUX_SEAT=").as_deref() != Some(b"3") {
+        return 2;
+    }
+    if variable(b"XDG_RUNTIME_DIR=").as_deref() != Some(runtime.as_bytes()) {
+        return 3;
+    }
+    let file = cstr(format!("{runtime}/test").as_bytes());
+    if sys::mkdir(file.as_ptr(), 0o700) < 0 || sys::rmdir(file.as_ptr()) < 0 {
+        return 4;
+    }
+    let Some((name, screen)) = receive_device().filter(|(name, _)| name == b"screen") else {
+        return 5;
+    };
+    drop(name);
+    let Some((_, keyboard)) = receive_device().filter(|(name, _)| name.starts_with(b"input event"))
+    else {
+        return 6;
+    };
+    let opened = [c"/dev/dri/card0", c"/dev/input/event0"]
+        .map(|path| sys::open(path.as_ptr().cast(), O_RDWR, 0));
+    if opened != [EACCES; 2] {
+        return 7;
+    }
+    let show = || {
+        let (_, _, mode) = find(screen)?;
+        let (width, height) = mode.size();
+        let buffer = create(screen, width, height).ok()?;
+        let sizes = [width, height, buffer.pitch, 0];
+        let framebuffer = add_framebuffer(screen, buffer.handle, sizes) as u32;
+        Some(set_crtc(screen, framebuffer, [0, 0], Some(&mode)))
+    };
+    if show() != Some(0) || sys::read(keyboard, &mut [0; 24]) != EAGAIN {
+        return 8;
+    }
+    let _ = spawn(|| {
+        let _ = sys::setsid();
+        let _ = sleep(500);
+        let has_nothing = sys::read(keyboard, &mut [0; 24]) == ENODEV && show() == Some(EACCES);
+        let text: &[u8] = if has_nothing {
+            b"nothing"
+        } else {
+            b"something"
+        };
+        let _ = ristux_userland::installer_support::write_file(LEFT_BEHIND, text, 0o644);
+        0
+    });
+    42
+}
+
+/// Waits for a device that somebody plugs in during the session.
+fn plugging() -> i32 {
+    let mut count = 0;
+    while is_readable(SEAT, 500) {
+        count += i32::from(receive_device().is_some());
+    }
+    print("display_check wants: a new device\n");
+    let is_new = is_readable(SEAT, 8000)
+        && receive_device().is_some_and(|(name, file)| {
+            name.starts_with(b"input event") && sys::read(file, &mut [0; 24]) == EAGAIN
+        });
+    if count < 2 || !is_new {
+        return 1;
+    }
+    print("display_check: the session has the new device\n");
+    0
 }
 
 fn free_memory() -> usize {
@@ -664,9 +804,12 @@ fn main(args: &[&[u8]]) -> i32 {
             print("display_check: cannot show a picture\n");
             return 1;
         }
+        Some(b"inside") => return inside(),
+        Some(b"plugging") => return plugging(),
+        Some(b"seat") => return in_seat(c"plugging"),
         None | Some(b"verbose") => {}
         Some(_) => {
-            print("usage: display_check [verbose|show]\n");
+            print("usage: display_check [verbose|show|seat]\n");
             return 2;
         }
     }
@@ -679,6 +822,7 @@ fn main(args: &[&[u8]]) -> i32 {
         check_pictures(checks, fd);
         let _ = sys::close(fd);
         check_memory(checks);
+        check_seat(checks);
     }
     checks.finish()
 }
