@@ -3,10 +3,12 @@
 //!
 //! `desktop [PROGRAM [ARGUMENT...]]` ends together with that program, with its status.
 
+mod clipboard;
 mod desktop;
 mod devices;
 mod geometry;
 mod input;
+mod keymap;
 mod paint;
 mod screen;
 mod shell;

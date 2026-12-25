@@ -78,9 +78,10 @@ Each one works alone, has its tests, and leaves a system that can be used.
    *Check:* a test program draws a picture that a screenshot confirms, the terminal comes back
    unchanged, and it also does so when the program is stopped, hangs, or is killed.
 3. **The compositor** with one program, then windows, pointer, keyboard layouts, and the clipboard.
-   Windows, menus, parts of windows, and the pointer work: `/bin/desktop`, in `programs/desktop`.
-   Programs only get the numbers of keys so far, titles have no text, and the clipboard is missing.
-   Nothing starts it yet; `seat -f USER /bin/desktop PROGRAM` does.
+   Done: `/bin/desktop`, in `programs/desktop`. Titles have no text yet, things cannot be pulled
+   from one window to another, and nothing starts it; `seat -f USER /bin/desktop PROGRAM` does.
+   The description of the keys is made from the tables of the kernel, and
+   `scripts/check_keymaps.py` compares both with `libxkbcommon`.
    *Check:* limits for memory, for the time from a key to the screen, and that nothing is drawn
    while nothing changes.
 4. **The toolkit and the terminal** of the desktop, with fonts that scale.

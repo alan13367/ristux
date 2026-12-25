@@ -9,6 +9,7 @@ use wayland_server::{
         wl_keyboard::{self, KeyState, KeymapFormat, WlKeyboard},
         wl_pointer::{self, Axis, AxisSource, ButtonState, WlPointer},
         wl_seat::{self, Capability, WlSeat},
+        wl_surface::WlSurface,
         wl_touch::{self, WlTouch},
     },
 };
@@ -17,6 +18,7 @@ use crate::{
     desktop::Desktop,
     devices::Input,
     geometry::{Point, Rect},
+    keymap,
     paint::Picture,
     shell::Size,
     surfaces::{Key, Role, key_of},
@@ -104,8 +106,9 @@ pub struct Pointer {
     pub arrow: Rc<Picture>,
 }
 
-#[derive(Default)]
 pub struct Keyboard {
+    /// What the keys type, and how long this is.
+    keymap: Option<(File, u32)>,
     resources: Vec<WlKeyboard>,
     focus: Option<Key>,
     held: Vec<u16>,
@@ -154,6 +157,20 @@ fn modifier(code: u16) -> u32 {
 }
 
 impl Keyboard {
+    pub fn new() -> Self {
+        let text = keymap::describe(&keymap::current());
+        Self {
+            keymap: keymap::share(&text).ok(),
+            resources: Vec::new(),
+            focus: None,
+            held: Vec::new(),
+            used: Vec::new(),
+            // As on the consoles.
+            locked: NUM,
+            sent: (0, NUM),
+        }
+    }
+
     fn pressed(&self) -> u32 {
         self.held.iter().fold(0, |all, code| all | modifier(*code))
     }
@@ -557,6 +574,11 @@ impl Desktop {
         self.keyboard.focus.and_then(|key| self.window_of(key))
     }
 
+    pub fn keyboard_surface(&self) -> Option<&WlSurface> {
+        let surface = self.surfaces.get(&self.keyboard.focus?)?;
+        Some(&surface.resource)
+    }
+
     pub fn focus_keyboard(&mut self, key: Option<Key>) {
         let before = self.keyboard.focus;
         if before == key {
@@ -572,6 +594,11 @@ impl Desktop {
         self.keyboard.focus = key;
         self.keyboard.sent = (self.keyboard.pressed(), self.keyboard.locked);
         if let Some(surface) = key.and_then(|key| self.surfaces.get(&key)) {
+            let is_same = |id| surface.resource.id().same_client_as(&id);
+            let last = before.and_then(|key| self.surfaces.get(&key));
+            if !last.is_some_and(|last| is_same(last.resource.id())) {
+                self.offer_clipboard(&surface.resource);
+            }
             for keyboard in of_same_client(&self.keyboard.resources, &surface.resource) {
                 self.enter_keyboard(keyboard, key, serial);
             }
@@ -728,9 +755,8 @@ impl Dispatch<WlSeat, ()> for Desktop {
             }
             wl_seat::Request::GetKeyboard { id } => {
                 let keyboard = data.init(id, ());
-                // Programs use the numbers of the keys until there is a description of them.
-                if let Ok(nothing) = File::open("/dev/null") {
-                    keyboard.keymap(KeymapFormat::NoKeymap, nothing.as_fd(), 0);
+                if let Some((file, len)) = &desktop.keyboard.keymap {
+                    keyboard.keymap(KeymapFormat::XkbV1, file.as_fd(), *len);
                 }
                 if keyboard.version() >= 4 {
                     keyboard.repeat_info(REPEATS_PER_SECOND, REPEAT_DELAY_MILLIS);

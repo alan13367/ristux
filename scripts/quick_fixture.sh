@@ -708,7 +708,7 @@ case "$SCENARIO" in
     )
     EXPECTS=(
       "^desktop_check: [0-9]* passed, 0 failed$"
-      "^desktop_check hears: modifiers 1 0$"
+      "^desktop_check hears: modifiers 1 16$"
       "^the desktop ended with 0$"
     )
     ;;

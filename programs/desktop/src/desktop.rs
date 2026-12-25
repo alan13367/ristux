@@ -2,15 +2,19 @@
 
 use std::{collections::HashMap, rc::Rc, time::Instant};
 
-use wayland_protocols::xdg::{
-    decoration::zv1::server::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
-    shell::server::xdg_wm_base::XdgWmBase,
+use wayland_protocols::{
+    wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+    xdg::{
+        decoration::zv1::server::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
+        shell::server::xdg_wm_base::XdgWmBase,
+    },
 };
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
     protocol::{
         wl_callback::WlCallback,
         wl_compositor::WlCompositor,
+        wl_data_device_manager::WlDataDeviceManager,
         wl_output::{self, Mode, Subpixel, Transform, WlOutput},
         wl_seat::WlSeat,
         wl_shm::WlShm,
@@ -19,6 +23,7 @@ use wayland_server::{
 };
 
 use crate::{
+    clipboard::Clipboard,
     geometry::{Point, Rect, Region},
     input::{Cursor, Keyboard, Pointer, Target},
     paint::{Canvas, Content, Item, Painter, Picture},
@@ -39,6 +44,8 @@ enum Identity {
 }
 
 pub struct Desktop {
+    pub display: DisplayHandle,
+    pub clipboard: Clipboard,
     pub size: (i32, i32),
     rate: i32,
     pub surfaces: Surfaces,
@@ -72,7 +79,11 @@ impl Desktop {
         display.create_global::<Self, WlSeat, ()>(7, ());
         display.create_global::<Self, XdgWmBase, ()>(3, ());
         display.create_global::<Self, ZxdgDecorationManagerV1, ()>(1, ());
+        display.create_global::<Self, WlDataDeviceManager, ()>(3, ());
+        display.create_global::<Self, ZwpPrimarySelectionDeviceManagerV1, ()>(1, ());
         Self {
+            display: display.clone(),
+            clipboard: Clipboard::default(),
             size,
             rate,
             surfaces: HashMap::new(),
@@ -80,7 +91,7 @@ impl Desktop {
             stack: Vec::new(),
             popups: Vec::new(),
             pointer: Pointer::new(theme::arrow(), size),
-            keyboard: Keyboard::default(),
+            keyboard: Keyboard::new(),
             wants_frame: true,
             is_over: false,
             titles: HashMap::new(),

@@ -5,7 +5,7 @@
 
 use std::{
     fs::File,
-    io::{self, Write},
+    io::{self, Read, Write},
     os::{
         fd::{AsFd, FromRawFd},
         unix::fs::FileExt,
@@ -15,11 +15,15 @@ use std::{
 };
 
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop,
+    Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop, event_created_child,
     protocol::{
         wl_buffer::{self, WlBuffer},
         wl_callback::{self, WlCallback},
         wl_compositor::WlCompositor,
+        wl_data_device::{self, WlDataDevice},
+        wl_data_device_manager::WlDataDeviceManager,
+        wl_data_offer::{self, WlDataOffer},
+        wl_data_source::{self, WlDataSource},
         wl_keyboard::{self, WlKeyboard},
         wl_output::{self, WlOutput},
         wl_pointer::{self, WlPointer},
@@ -63,6 +67,13 @@ struct Heard {
     released: usize,
     frames: usize,
     text: Vec<String>,
+    keymap: Option<Vec<u8>>,
+    /// What another program has copied, and its kinds.
+    offer: Option<WlDataOffer>,
+    kinds: Vec<String>,
+    selections: usize,
+    cancelled: usize,
+    is_keymap_safe: bool,
     is_talking: bool,
     /// The surfaces by window.
     surfaces: Vec<WlSurface>,
@@ -283,6 +294,12 @@ impl Dispatch<WlKeyboard, ()> for Heard {
         _: &QueueHandle<Self>,
     ) {
         match event {
+            wl_keyboard::Event::Keymap { fd, size, .. } => {
+                let mut bytes = vec![0; size as usize];
+                let file = File::from(fd);
+                heard.keymap = file.read_exact_at(&mut bytes, 0).map(|()| bytes).ok();
+                heard.is_keymap_safe = file.set_len(0).is_err();
+            }
             wl_keyboard::Event::Enter { surface, .. } => {
                 let window = heard.number(&surface);
                 heard.note(format!("keyboard enters {window}"));
@@ -310,6 +327,61 @@ impl Dispatch<WlKeyboard, ()> for Heard {
     }
 }
 
+impl Dispatch<WlDataDevice, ()> for Heard {
+    fn event(
+        heard: &mut Self,
+        _: &WlDataDevice,
+        event: wl_data_device::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_device::Event::Selection { id } = event {
+            heard.offer = id;
+            heard.selections += 1;
+        }
+    }
+
+    event_created_child!(Heard, WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ()),
+    ]);
+}
+
+impl Dispatch<WlDataOffer, ()> for Heard {
+    fn event(
+        heard: &mut Self,
+        _: &WlDataOffer,
+        event: wl_data_offer::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_offer::Event::Offer { mime_type } = event {
+            heard.kinds.push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<WlDataSource, ()> for Heard {
+    fn event(
+        heard: &mut Self,
+        _: &WlDataSource,
+        event: wl_data_source::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::Send { mime_type, fd } => {
+                let _ = File::from(fd).write_all(format!("{mime_type}: ñandú").as_bytes());
+            }
+            wl_data_source::Event::Cancelled => heard.cancelled += 1,
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(Heard: WlDataDeviceManager);
 delegate_noop!(Heard: WlCompositor);
 delegate_noop!(Heard: WlSubcompositor);
 delegate_noop!(Heard: WlSubsurface);
@@ -332,6 +404,7 @@ struct Program {
     shell: XdgWmBase,
     frames: ZxdgDecorationManagerV1,
     seat: WlSeat,
+    clipboard: WlDataDeviceManager,
 }
 
 struct Window {
@@ -382,6 +455,7 @@ impl Program {
             shell: bind!("xdg_wm_base", 3),
             frames: bind!("zxdg_decoration_manager_v1", 1),
             seat: bind!("wl_seat", 7),
+            clipboard: bind!("wl_data_device_manager", 3),
             connection,
             queue,
             heard,
@@ -529,6 +603,17 @@ fn check_windows(checks: &mut Checks, program: &mut Program) {
     second.toplevel.unset_fullscreen();
     program.until(|heard| heard.sizes[1] == (200, 100));
 
+    program.seat.get_keyboard(&program.queue.handle(), ());
+    checks.that(
+        "what the keys type",
+        program.until(|heard| {
+            let text = heard.keymap.as_deref().unwrap_or_default();
+            text.starts_with(b"xkb_keymap {") && text.ends_with(b"};\n\0") && heard.is_keymap_safe
+        }),
+    );
+    checks.that("a new keyboard knows its window", {
+        program.until(|heard| heard.text.iter().any(|it| it == "keyboard enters 1"))
+    });
     check_popup(checks, program, &second);
     check_parts(checks, program, &first);
 
@@ -615,6 +700,78 @@ fn check_parts(checks: &mut Checks, program: &mut Program, window: &Window) {
     part.destroy();
     surface.destroy();
     checks.that("it goes", program.sync());
+}
+
+/// One program copies, and another one pastes.
+fn check_clipboard(checks: &mut Checks) {
+    let (Some(mut writer), Some(mut reader)) = (Program::new(), Program::new()) else {
+        checks.that("two programs", false);
+        return;
+    };
+    let show = |program: &mut Program| {
+        let window = program.window(0, "Clipboard");
+        program.until(|heard| heard.configured > 0);
+        let buffer = program.buffer((100, 100), PLAIN, |_, _| 0);
+        program.show(&window.surface, &buffer);
+        program.until(|heard| heard.states[0] == [ACTIVE]);
+        window
+    };
+    let copy = |program: &Program, device: &WlDataDevice| {
+        let source = program
+            .clipboard
+            .create_data_source(&program.queue.handle(), ());
+        source.offer("text/plain".into());
+        source.offer("text/html".into());
+        device.set_selection(Some(&source), 0);
+    };
+    let device = |program: &Program| {
+        program
+            .clipboard
+            .get_data_device(&program.seat, &program.queue.handle(), ())
+    };
+    let _first = show(&mut writer);
+    let from = device(&writer);
+    copy(&writer, &from);
+    let to = device(&reader);
+    checks.that("copying", writer.until(|heard| heard.selections == 2));
+    reader.sync();
+    checks.that(
+        "a program in the background knows nothing",
+        reader.heard.selections == 0,
+    );
+    copy(&reader, &to);
+    checks.that(
+        "and cannot copy",
+        reader.until(|heard| heard.cancelled == 1),
+    );
+
+    let _second = show(&mut reader);
+    let has_offer = reader.until(|heard| heard.offer.is_some());
+    checks.that(
+        "the kinds",
+        has_offer && reader.heard.kinds == ["text/plain", "text/html"],
+    );
+    let mut text = String::new();
+    if let (Some(offer), Ok((mut ours, theirs))) = (&reader.heard.offer, io::pipe()) {
+        offer.receive("text/plain".into(), theirs.as_fd());
+        reader.sync();
+        drop(theirs);
+        writer.sync();
+        writer.sync();
+        let _ = ours.read_to_string(&mut text);
+    }
+    checks.that("pasting", text == "text/plain: ñandú");
+    copy(&reader, &to);
+    checks.that("what was there is gone", {
+        reader.sync();
+        writer.until(|heard| heard.cancelled == 1)
+    });
+    // Its text goes with it.
+    drop(reader);
+    checks.that(
+        "nothing is left",
+        writer.until(|heard| heard.offer.is_none()),
+    );
 }
 
 /// What a program does wrong is only bad for itself.
@@ -720,6 +877,18 @@ fn memory_of_desktop() -> usize {
     number.unwrap_or(usize::MAX)
 }
 
+/// The processor time that the compositor has used, in hundredths of a second.
+fn time_of_desktop() -> u64 {
+    let parent = std::os::unix::process::parent_id();
+    let line = std::fs::read_to_string(format!("/proc/{parent}/stat")).unwrap_or_default();
+    // The name of the program is in brackets, and the third value comes after it.
+    let rest = line.rsplit_once(')').map_or("", |(_, rest)| rest);
+    let numbers = rest.split_whitespace().skip(11).take(2);
+    numbers
+        .filter_map(|number| number.parse::<u64>().ok())
+        .sum()
+}
+
 /// Two windows for a test that looks at the screen, moves the mouse, and types.
 fn show(program: &mut Program) {
     let handle = program.queue.handle();
@@ -785,9 +954,18 @@ fn main() -> ExitCode {
         failed: 0,
     };
     check_windows(&mut checks, &mut program);
+    check_clipboard(&mut checks);
     check_errors(&mut checks);
     checks.that("the desktop is still there", program.sync());
+    let before = time_of_desktop();
+    std::thread::sleep(Duration::from_secs(1));
+    let used = time_of_desktop() - before;
+    checks.that(
+        &format!("it rests while nothing changes ({used} ticks)"),
+        used <= 1,
+    );
     let memory = memory_of_desktop();
+    println!("desktop_check: the desktop has used {before} ticks and {memory} KiB");
     checks.that(&format!("it uses {memory} KiB of memory"), memory < 40_000);
     let Checks { passed, failed } = checks;
     println!("desktop_check: {passed} passed, {failed} failed");
