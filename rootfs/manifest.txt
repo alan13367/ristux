@@ -12,6 +12,7 @@ file /bin/tcg testdata/cargo-git-smoke.sh
 file /bin/tcgs testdata/cargo-ssh-git-smoke.sh
 file /bin/sandbox_command_check testdata/sandbox.sh
 file /bin/documentation_check testdata/documentation.sh
+file /bin/models_check testdata/models.sh
 file /bin/power_cut_work testdata/power-cuts.sh
 file /bin/edit ../build/userland/edit.elf
 file /bin/vi ../build/userland/edit.elf
@@ -74,6 +75,7 @@ file /bin/cmp ../build/programs/out/cmp
 file /bin/column ../build/programs/out/column
 file /bin/man ../build/programs/out/man
 file /bin/md ../build/programs/out/md
+file /bin/models ../build/programs/out/models
 file /bin/crashes ../build/programs/out/crashes
 file /bin/curl ../build/programs/out/curl
 file /bin/diff ../build/programs/out/diff
@@ -323,6 +325,7 @@ file /usr/share/testdata/cargo-git-dependency.tar.gz ../build/testdata/cargo-git
 file /usr/share/testdata/cargo-git-consumer/Cargo.toml testdata/cargo-git-consumer/Cargo.toml
 file /usr/share/testdata/cargo-git-consumer/src/main.rs testdata/cargo-git-consumer/src/main.rs
 file /usr/share/testdata/yawl.json testdata/yawl.json
+file /usr/share/testdata/yawl-models.json testdata/yawl-models.json
 file /usr/share/testdata/commands/agents.txt testdata/commands/agents.txt
 file /usr/share/testdata/commands/details.txt testdata/commands/details.txt
 file /usr/share/testdata/commands/editing.txt testdata/commands/editing.txt
@@ -418,6 +421,7 @@ package cmp 0.1.0 /bin/cmp
 package column 0.1.0 /bin/column
 package man 0.1.0 /bin/man
 package md 0.1.0 /bin/md
+package models 0.1.0 /bin/models
 package crashes 0.1.0 /bin/crashes
 package curl 0.1.0 /bin/curl
 package diff 0.1.0 /bin/diff

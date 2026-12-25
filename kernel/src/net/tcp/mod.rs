@@ -225,10 +225,18 @@ impl TcpStack {
         Ok(self.get(id)?.is_prompt)
     }
 
+    /// The sandbox whose ports a socket uses, if that has its own.
+    fn network(&self, id: usize) -> Option<SandboxId> {
+        sandbox::network(self.get(id).ok()?.sandbox)
+    }
+
     /// Whether another socket keeps this one from using an address.
     fn is_taken(&self, own: usize, address: SocketAddress, can_share: bool) -> bool {
+        let network = self.network(own);
         self.all().any(|(id, other)| {
-            let is_other = id != own && other.local.port == address.port;
+            let is_other = id != own
+                && other.local.port == address.port
+                && sandbox::network(other.sandbox) == network;
             is_other
                 && other.local.overlaps(address)
                 && match &other.role {
@@ -277,12 +285,14 @@ impl TcpStack {
             local.port = self.free_port(id, local.ip)?;
         } else {
             // Two sockets may share an address, but only one of them can listen.
+            let network = self.network(id);
             let mut others = self.all();
             let is_taken = others.any(|(other_id, other)| {
                 other_id != id
                     && matches!(other.role, Role::Listener(_))
                     && other.local.port == local.port
                     && other.local.overlaps(local)
+                    && sandbox::network(other.sandbox) == network
             });
             if is_taken {
                 return Err(SocketError::AddressInUse);
@@ -513,7 +523,7 @@ impl TcpStack {
             true => sandbox::reaches(asking, sandbox),
             false => !sandbox::is_offline(sandbox),
         };
-        match self.listener_for(route.local, is_allowed) {
+        match self.listener_for(route.local, sandbox::network(asking), is_allowed) {
             Some(id) if segment.is_syn && segment.ack.is_none() && !segment.is_reset => {
                 self.receive_request(id, route, segment, now);
             }
@@ -577,10 +587,12 @@ impl TcpStack {
         }
     }
 
-    /// The listener for an address. One for exactly this address comes first.
+    /// The listener for an address. One in the network of who asks comes first, and then one for
+    /// exactly this address.
     fn listener_for(
         &self,
         address: SocketAddress,
+        network: Option<SandboxId>,
         is_allowed: impl Fn(Option<SandboxId>) -> bool,
     ) -> Option<usize> {
         self.all()
@@ -590,7 +602,10 @@ impl TcpStack {
                     && socket.local.overlaps(address)
                     && is_allowed(socket.sandbox)
             })
-            .min_by_key(|(_, socket)| socket.local.ip.is_unspecified())
+            .min_by_key(|(_, socket)| {
+                let is_far = sandbox::network(socket.sandbox) != network;
+                (is_far, socket.local.ip.is_unspecified())
+            })
             .map(|(id, _)| id)
     }
 

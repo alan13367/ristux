@@ -790,7 +790,7 @@ fn main() {
     }
     builder.add_file(
         "/etc/passwd",
-        b"root:x:0:0:root:/root:/bin/bash\ngreeter:x:60:60:Login screen:/:/bin/false\nalice:x:1000:1000:Alice:/home/alice:/bin/bash\n"
+        b"root:x:0:0:root:/root:/bin/bash\ngreeter:x:60:60:Login screen:/:/bin/false\nmodels:x:61:61:Model service:/:/bin/false\nalice:x:1000:1000:Alice:/home/alice:/bin/bash\n"
             .to_vec(),
         0o644,
         0,
@@ -798,14 +798,14 @@ fn main() {
     );
     builder.add_file(
         "/etc/group",
-        b"root:x:0:\nsudo:x:27:alice\naudio:x:29:alice\nshadow:x:42:\ngreeter:x:60:\nalice:x:1000:\n".to_vec(),
+        b"root:x:0:\nsudo:x:27:alice\naudio:x:29:alice\nshadow:x:42:\ngreeter:x:60:\nmodels:x:61:\nalice:x:1000:\n".to_vec(),
         0o644,
         0,
         0,
     );
     builder.add_file(
         "/etc/shadow",
-        b"root:::0:99999:7:::\ngreeter:!::0:99999:7:::\nalice:::0:99999:7:::\n".to_vec(),
+        b"root:::0:99999:7:::\ngreeter:!::0:99999:7:::\nmodels:!::0:99999:7:::\nalice:::0:99999:7:::\n".to_vec(),
         0o640,
         0,
         42,

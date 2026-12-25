@@ -153,6 +153,12 @@ case "$SCENARIO" in
       "^yawl [0-9]"
     )
     ;;
+  models)
+    # The model service, with a stand-in for a provider.
+    QEMU_NETWORK="user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:python3 -I scripts/stand_in_model.py"
+    COMMANDS=("models_check" "__expect models.sh: " "__prompt")
+    EXPECTS=("^models.sh: [0-9]* passed, 0 failed$")
+    ;;
   old-cpu)
     # A processor without `xsave` and AVX. Only TLS needs more.
     QEMU_FLAGS="-m 2048M -smp 4 -cpu qemu64,+smep,+smap,+umip"

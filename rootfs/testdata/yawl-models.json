@@ -1,0 +1,10 @@
+{
+  "providers": {
+    "ristux": {
+      "baseUrl": "http://127.0.0.1:4141/v1",
+      "api": "openai-completions",
+      "apiKey": "$OPENAI_API_KEY",
+      "models": [{ "id": "test" }]
+    }
+  }
+}

@@ -55,6 +55,13 @@ You can be in such a sandbox yourself. Then files outside of it do not exist
 network can be unreachable. That is a decision of the user. Tell them what you need instead of
 looking for a way around it.
 
+## Language models
+
+`models` lists those that programs here can use, and `models ask TEXT` asks one. Programs reach
+them at `http://127.0.0.1:4141/v1` without a key, with the API of OpenAI or Anthropic. Only root
+can add providers, and nobody can read their keys. `sandbox run --model=default` lets a sandbox
+use one, also without a network; `OPENAI_BASE_URL` and `OPENAI_API_KEY` are set there.
+
 ## Good to know
 
 - `/tmp` is in memory and empty after a restart.

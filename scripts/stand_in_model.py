@@ -4,10 +4,15 @@
 Speaks the protocol of OpenAI on standard input and output, for one connection, as QEMU's
 `guestfwd` starts it. It asks for the tools in STEPS, one after the other, and then answers
 with everything that came back from them.
+
+Without a stream, it answers with what the request had, to test the model service. Below
+`/strict`, it only accepts one key, and repeats a wrong one, as some providers do.
 """
 
 import json
 import sys
+
+KEY = "Bearer the-secret-key"
 
 STEPS = [
     ("write_file", {
@@ -50,19 +55,36 @@ def reply(request):
     return (events + "data: [DONE]\n\n").encode()
 
 
+def describe(request, key):
+    last = request["messages"][-1]["content"]
+    usage = {"prompt_tokens": 100, "completion_tokens": 20}
+    content = f"{request['model']} heard: {last} (with {'the' if key == KEY else 'no'} key)"
+    message = {"role": "assistant", "content": content}
+    return json.dumps({"choices": [{"index": 0, "message": message}], "usage": usage}).encode()
+
+
 def main():
     while line := sys.stdin.buffer.readline():
         method = line.split()[0] if line.strip() else b""
+        path = line.split()[1] if line.strip() else b""
         size = 0
+        key = ""
         while (header := sys.stdin.buffer.readline().strip()):
             name, _, value = header.partition(b":")
             if name.lower() == b"content-length":
                 size = int(value)
+            if name.lower() == b"authorization":
+                key = value.decode().strip()
         body = sys.stdin.buffer.read(size)
-        if method == b"POST":
+        if path.startswith(b"/strict") and key != KEY:
+            message = {"error": {"message": f"wrong key: {key}"}}
+            answer("401 Unauthorized", "application/json", json.dumps(message).encode())
+        elif method == b"POST" and not json.loads(body).get("stream"):
+            answer("200 OK", "application/json", describe(json.loads(body), key))
+        elif method == b"POST":
             answer("200 OK", "text/event-stream", reply(json.loads(body)))
         elif method:
-            models = {"object": "list", "data": [{"id": "test", "object": "model"}]}
+            models = {"object": "list", "data": [{"id": name, "object": "model"} for name in ("test", "other")]}
             answer("200 OK", "application/json", json.dumps(models).encode())
 
 

@@ -6,16 +6,18 @@ mod record;
 use std::{
     env,
     ffi::{OsStr, OsString},
-    fs, io,
+    fs,
+    io::{self, BufRead, BufReader},
     os::{
         fd::{AsRawFd, IntoRawFd},
         unix::{
             fs::DirBuilderExt,
+            net::UnixStream,
             process::{CommandExt, ExitStatusExt},
         },
     },
     path::{Component, Path, PathBuf},
-    process::{Child, Command, ExitCode, ExitStatus},
+    process::{Child, Command, ExitCode, ExitStatus, Stdio},
     sync::atomic::{AtomicI32, Ordering},
     thread,
     time::{Duration, Instant},
@@ -25,9 +27,12 @@ use layers::Layer;
 use record::Recorder;
 use ristux_programs::{
     args::{self, Known},
-    describe, path,
+    describe,
+    models::{self, PASS_SOCKET},
+    path,
     sandbox::{self, Limit, READ, RUN, Sandbox, WRITE},
 };
+use serde_json::json;
 
 const KNOWN: Known = Known {
     short: "r:w:x:l:n:m:d:p:t:e:o:uh",
@@ -43,6 +48,8 @@ const KNOWN: Known = Known {
         ("time=", 't'),
         ("env=", 'e'),
         ("record=", 'o'),
+        ("model=", 'M'),
+        ("tokens=", 'T'),
         ("usage", 'u'),
         ("help", 'h'),
     ],
@@ -81,6 +88,10 @@ with it, or at the latest with this program.
   -o, --record=FILE    write down there which programs it starts, how they end, and which
                        other computers they talk to, and what is different in a layer.
                        Each line is a JSON object.
+      --model=MODEL    let it use this model of the service, or 'default', also without
+                       a network. It finds the model where OPENAI_BASE_URL and
+                       ANTHROPIC_BASE_URL say, and never sees a key.
+      --tokens=N       the most tokens that it can use for that
   -u, --usage          say at the end what it has used
 
 It can always read the programs and settings of the system. It has a /tmp and a home
@@ -99,7 +110,7 @@ be made, 126 if the command could not be started, and 127 if it was not found.
 /// What every command can read, as far as it is there.
 const SYSTEM: [&str; 7] = ["/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc", "/proc"];
 /// Not even root needs these in a sandbox.
-const SECRETS: [&str; 2] = ["/etc/shadow", "/etc/ssh"];
+const SECRETS: [&str; 3] = ["/etc/shadow", "/etc/ssh", "/var/lib/models"];
 const DEVICES: [&str; 8] = [
     "/dev/null",
     "/dev/zero",
@@ -141,6 +152,8 @@ struct Wanted {
     time: Option<Duration>,
     variables: Vec<OsString>,
     record: Option<PathBuf>,
+    model: Option<String>,
+    tokens: Option<u64>,
     shows_usage: bool,
     command: Vec<OsString>,
 }
@@ -236,6 +249,8 @@ fn parse(args: impl IntoIterator<Item = Vec<u8>>) -> Result<Option<Wanted>> {
             't' => wanted.time = Some(duration(&text).ok_or_else(|| wrong("not a time"))?),
             'e' => wanted.variables.push(path(&value).into_os_string()),
             'o' => wanted.record = Some(path(&value)),
+            'M' => wanted.model = Some(text.into_owned()),
+            'T' => wanted.tokens = Some(text.parse().map_err(|_| wrong("not a number"))?),
             'u' => wanted.shows_usage = true,
             _ => return Ok(None),
         }
@@ -244,6 +259,9 @@ fn parse(args: impl IntoIterator<Item = Vec<u8>>) -> Result<Option<Wanted>> {
     wanted.command = words.map(|word| path(word).into_os_string()).collect();
     if wanted.command.is_empty() {
         return Err("there is no command to run".into());
+    }
+    if wanted.tokens.is_some() && wanted.model.is_none() {
+        return Err("--tokens needs --model".into());
     }
     Ok(Some(wanted))
 }
@@ -396,6 +414,10 @@ fn prepare(wanted: &Wanted, temporary: &Temporary, layer: Option<&Layer>) -> Res
                 .and_then(|()| sandbox.replace(&own, &real))
                 .map_err(failed(place))?;
         }
+    }
+    if wanted.model.is_some() && !wanted.has_network {
+        let place = Path::new(PASS_SOCKET);
+        allow(&sandbox, place, READ | WRITE).map_err(failed(place))?;
     }
     for part in layer.iter().flat_map(|layer| &layer.parts) {
         sandbox
@@ -608,11 +630,73 @@ fn replaced(wanted: &Wanted) -> Vec<(&'static str, PathBuf)> {
         .collect()
 }
 
+/// What lets the programs use a model.
+struct Pass {
+    text: String,
+    model: String,
+    /// The service forgets the pass when this is closed.
+    _connection: UnixStream,
+}
+
+impl Pass {
+    fn new(model: &str, wanted: &Wanted, sandbox: &Sandbox) -> Result<Self> {
+        let request = json!({"model": model, "tokens": wanted.tokens});
+        let (answer, connection) = models::ask("POST", "/pass", &request)?;
+        let text = |name: &str| answer[name].as_str().unwrap_or_default().to_owned();
+        if !wanted.has_network {
+            start_relay(sandbox)?;
+        }
+        Ok(Self {
+            text: text("pass"),
+            model: text("model"),
+            _connection: connection,
+        })
+    }
+
+    fn variables(&self) -> [(&'static str, String); 5] {
+        [
+            ("OPENAI_BASE_URL", format!("http://{}/v1", models::ADDRESS)),
+            ("OPENAI_API_KEY", self.text.clone()),
+            ("ANTHROPIC_BASE_URL", format!("http://{}", models::ADDRESS)),
+            ("ANTHROPIC_API_KEY", self.text.clone()),
+            ("RISTUX_MODEL", self.model.clone()),
+        ]
+    }
+}
+
+/// Programs without a network find the service at the same address as others, because one in
+/// their sandbox passes everything on. It ends with the sandbox.
+fn start_relay(sandbox: &Sandbox) -> Result<()> {
+    let failed = |err: io::Error| format!("the way to the model: {}", describe(&err));
+    let mut command = Command::new("/bin/models");
+    command.arg("relay").env_clear().current_dir("/");
+    command.stdin(Stdio::null()).stdout(Stdio::piped());
+    let entered = std::ptr::from_ref(sandbox) as usize;
+    // SAFETY: The sandbox lives until the program has started, and `enter` is one system call.
+    let mut child = unsafe {
+        command.pre_exec(move || (*(entered as *const Sandbox)).enter());
+        command.spawn().map_err(failed)?
+    };
+    let mut line = String::new();
+    let output = child.stdout.take().map(BufReader::new);
+    let read = output.map(|mut output| output.read_line(&mut line));
+    match read {
+        Some(Ok(len)) if len > 0 => {}
+        _ => return Err("the way to the model could not be made".into()),
+    }
+    thread::spawn(move || child.wait());
+    Ok(())
+}
+
 fn run(mut wanted: Wanted) -> Result<u8> {
     let layer = find_layer(&mut wanted)?;
     let wanted = &wanted;
     let temporary = Temporary::new(&replaced(wanted))?;
     let sandbox = prepare(wanted, &temporary, layer.as_ref())?;
+    let pass = match &wanted.model {
+        Some(model) => Some(Pass::new(model, wanted, &sandbox)?),
+        None => None,
+    };
     let recorder = match &wanted.record {
         Some(place) => {
             let failed = |err: io::Error| format!("{}: {}", place.display(), describe(&err));
@@ -630,6 +714,9 @@ fn run(mut wanted: Wanted) -> Result<u8> {
         if is_secret(&name) && !wanted.variables.contains(&name) {
             command.env_remove(name);
         }
+    }
+    for (name, value) in pass.iter().flat_map(Pass::variables) {
+        command.env(name, value);
     }
     let here = env::current_dir().and_then(fs::canonicalize);
     let start = match here {

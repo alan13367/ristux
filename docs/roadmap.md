@@ -344,8 +344,9 @@ other phases except where noted. Each step is useful without the next one.
    commands that are missing. `--json` for more of the system commands comes with step 7.
    *Check:* an agent that knows only `/etc/AGENTS.md` answers a fixed list of questions
    about the running system correctly.
-6. **Model service**, with keys, budgets, and nibble-rs as the local engine. AVX2 and
-   TLS, which it needs, are there.
+6. **Model service**, with keys, budgets, and nibble-rs as the local engine. Done, except that
+   nibble-rs is not in the image, because it is not on crates.io. A copy of it compiled
+   unchanged, and answered through the service.
    *Check:* Yawl works with a local model in a sandbox without network, and the key of
    a provider cannot be found from inside a sandbox.
 7. **Control of the system**, with approval by the user on another virtual console.

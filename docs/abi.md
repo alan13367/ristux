@@ -725,7 +725,9 @@ Inside, these rules hold for everybody, also for root and for setuid programs:
 - Processes outside do not exist: signals and `wait4` give `ESRCH` or `ECHILD`, and they are
   not in `/proc`. Terminals that were made outside cannot be opened by their name.
 - Without a network, programs reach only sockets that were made in the same sandbox, by TCP
-  and UDP (`ENETUNREACH`, `ECONNREFUSED`). Local sockets in the file system follow the rules
+  and UDP (`ENETUNREACH`, `ECONNREFUSED`). They have TCP ports of their own, so the same one
+  can be in use outside. Programs outside still reach a port in a sandbox, unless one of
+  their own has the same number. Local sockets in the file system follow the rules
   for files and need the right to write. Abstract names are separate for each sandbox.
 - Setuid and setgid bits have no effect and cannot be set. Mounting, `chroot`, raw sockets, and
   settings of the whole computer are refused, also to root.
@@ -773,7 +775,7 @@ Programs in sandboxes inside of this one are included.
 
 Not counted are page tables, the buffers of pipes and sockets, and what the kernel later
 writes to gaps in a file that is mapped and shared. There is no limit for the share of the
-processors, and no list of addresses for the network. Port numbers are shared with the
+processors, and no list of addresses for the network. Port numbers of UDP are shared with the
 programs outside.
 
 ## Current Limits

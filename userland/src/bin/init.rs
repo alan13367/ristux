@@ -58,13 +58,27 @@ const SIGNALS: u64 = {
 
 /// The terminals besides the first one, `/dev/tty2` and so on, and the process that has each.
 /// They get a login when somebody goes there, and the last one is for the desktop.
-struct Others([isize; 6]);
+struct Others {
+    sessions: [isize; 6],
+    /// The one of the models, or -1 if this system does without.
+    service: isize,
+}
 
 const DESKTOP: usize = 7;
 
 impl Others {
+    const fn new() -> Self {
+        Self {
+            sessions: [0; 6],
+            service: 0,
+        }
+    }
+
     fn start(&mut self) {
-        for (process, number) in self.0.iter_mut().zip(2..) {
+        if self.service == 0 {
+            self.service = start_service();
+        }
+        for (process, number) in self.sessions.iter_mut().zip(2..) {
             if *process <= 0 {
                 let program = match number {
                     DESKTOP => c"/bin/seat",
@@ -88,7 +102,11 @@ fn reap(wanted: isize, others: &mut Others) -> (bool, Option<i32>) {
             pid if pid < 0 => return (false, result),
             pid if pid == wanted => result = Some(status),
             pid => {
-                if let Some(process) = others.0.iter_mut().find(|process| **process == pid) {
+                if pid == others.service {
+                    // It ends well if it has nothing to do here.
+                    others.service = if status == 0 { -1 } else { 0 };
+                }
+                if let Some(process) = others.sessions.iter_mut().find(|process| **process == pid) {
                     *process = 0;
                 }
             }
@@ -142,7 +160,7 @@ fn uptime_millis() -> u64 {
 fn all_end_within(millis: u64) -> bool {
     let end = uptime_millis() + millis;
     loop {
-        if !reap(0, &mut Others([0; 6])).0 {
+        if !reap(0, &mut Others::new()).0 {
             return true;
         }
         let left = end.saturating_sub(uptime_millis());
@@ -218,6 +236,46 @@ fn start_session(command: &[&CStr], number: usize) -> isize {
     pid
 }
 
+/// Starts what passes the questions of programs on to language models. It gives up the rights
+/// of root itself.
+fn start_service() -> isize {
+    const SERVICE: &CStr = c"/bin/models";
+    const LOG: &CStr = c"/run/models.log";
+    const WRITE_CREATE_APPEND: i32 = 0o2101;
+    if sys::access(SERVICE.as_ptr().cast(), 1) != 0 {
+        return -1;
+    }
+    let pid = sys::fork();
+    if pid != 0 {
+        return pid;
+    }
+    // If it has just failed, it would do so again at once.
+    let _ = sys::nanosleep(&sys::Timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    });
+    let _ = sys::rt_sigprocmask(SIG_SETMASK, &0, ptr::null_mut(), 8);
+    let _ = sys::setsid();
+    let input = sys::open(c"/dev/null".as_ptr().cast(), 0, 0) as i32;
+    let output = sys::open(LOG.as_ptr().cast(), WRITE_CREATE_APPEND, 0o644) as i32;
+    for (file, place) in [(input, 0), (output, 1), (output, 2)] {
+        let _ = sys::dup2(file, place);
+    }
+    let _ = sys::close(input);
+    let _ = sys::close(output);
+    let argv = [
+        SERVICE.as_ptr().cast(),
+        c"serve".as_ptr().cast(),
+        ptr::null(),
+    ];
+    let _ = sys::execve(
+        SERVICE.as_ptr().cast(),
+        argv.as_ptr(),
+        [ptr::null()].as_ptr(),
+    );
+    sys::exit(127);
+}
+
 /// Whether the desktop should come first, instead of the terminal. It needs a screen.
 fn starts_with_desktop() -> bool {
     let settings = inst::read_file(b"/etc/ristux/system.conf").unwrap_or_default();
@@ -277,7 +335,7 @@ fn main(_args: &[&[u8]]) -> i32 {
         let _ = sys::sethostname(name.as_ptr(), name.len());
     }
 
-    let others = &mut Others([0; 6]);
+    let others = &mut Others::new();
     if is_live() {
         run_live(others);
     }

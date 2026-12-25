@@ -11,6 +11,7 @@ pub mod glob;
 pub mod highlight;
 pub mod http;
 pub mod markdown;
+pub mod models;
 pub mod pack;
 pub mod processes;
 pub mod sandbox;

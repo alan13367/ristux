@@ -116,24 +116,45 @@ the same network over plain HTTP.
 
 ### 3. A model service
 
-One service per computer answers at a local socket with the API that harnesses
-already speak (OpenAI-compatible HTTP). Behind it are models on this computer, on
-another one in the network, or at a provider.
+Done, except for shipping a local engine. `models serve`, which `init` starts, passes the
+questions of all programs on to models: on this computer, on another one in the network, or at
+a provider. It speaks the APIs that harnesses already use, those of OpenAI and Anthropic.
 
-- **Keys stay in the service.** Agents and what they run never see them, so a
-  command cannot leak them.
-- **Budgets.** Tokens and money per user or per sandbox.
-- **One place to choose models**, for Yawl and every other program.
-- A sandbox without network can still reach the model.
+```sh
+sudo models add openrouter https://openrouter.ai/api/v1 some/model   # asks for the key
+models                                  # what there is
+git diff | models ask "Write a commit message"
+sudo models budget alice 2M             # tokens each day
+models usage
+sandbox run --model=default --tokens=200k --write . -- yawl
+```
+
+- **Keys stay in the service.** It runs as the user `models`, and only that can read
+  `/var/lib/models`. Nobody can get a key back, also not root by a command, and it never
+  goes to an address other than that for which it was given. Answers in which a provider
+  refuses a key are not passed on, because some repeat it.
+- **It knows who asks from the kernel**: at `/run/models/all.sock` by the credentials of the
+  socket, and at `http://127.0.0.1:4141` by the owner of the connection. Programs need no key
+  there. Only root can change something, and only by the socket.
+- **Budgets** count tokens, for each user and day and for each sandbox. The provider says how
+  many a request took; if not, they are estimated. Running requests count with what they may
+  take, but one is always let through while anything is left, so a budget can be exceeded by
+  one answer. Prices are not known yet.
+- **A sandbox without network can still reach its model**, and only that. `sandbox` asks the
+  service for a pass, which ends with the sandbox, and starts `models relay` in it, which
+  listens at the usual address there. The programs get `OPENAI_BASE_URL`, `OPENAI_API_KEY`,
+  `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, and `RISTUX_MODEL`; the keys are the pass.
+
+In Yawl, it is a provider like any other, with `"baseUrl": "http://127.0.0.1:4141/v1"` and
+`"apiKey": "$OPENAI_API_KEY"`; `rootfs/testdata/yawl-models.json` is an example.
 
 [nibble-rs](https://github.com/alan13367/nibble-rs) fits as the local engine: Rust,
-no dependencies, and it already has such a server. It needs from Ristux:
-
-- **More addresses.** A program has 512 MiB for `mmap` today, which is less than
-  most models. This belongs to the memory step of Phase 1.
-- **AVX2.** Done: the kernel saves these registers with `xsave`.
-- Model files that are mapped and shared, so that they are loaded once, and large
-  pages for them.
+no dependencies, and it already has such a server. It compiles for Ristux without a change
+with `scripts/build_for_ristux.sh`, and answered from a sandbox without network with
+Qwen3-0.6B in a virtual machine, added with
+`models add --no-key local http://127.0.0.1:8080/v1`. It is not in the image yet, because
+the programs of others come from crates.io, where it is not published. Large pages would make
+it faster.
 
 Expectations for the N150 have to be modest. It has four small cores, and each token
 of a dense model reads the whole model from memory. With an estimated 25 to 40 GB/s,

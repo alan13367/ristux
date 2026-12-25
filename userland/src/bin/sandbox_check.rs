@@ -32,6 +32,7 @@ const ENOSPC: isize = -28;
 const EROFS: isize = -30;
 const EUSERS: isize = -87;
 const ENETUNREACH: isize = -101;
+const EADDRINUSE: isize = -98;
 const ECONNREFUSED: isize = -111;
 const ECANCELED: isize = -125;
 
@@ -809,6 +810,69 @@ fn try_connect(ip: [u8; 4], port: u16) -> isize {
     let result = sys::connect(socket, &address(ip, port));
     let _ = sys::close(socket);
     result
+}
+
+/// A sandbox without a network has its own ports, so that a program finds the usual one free.
+fn check_ports(checks: &mut Checks) {
+    const PORT: u16 = 7103;
+    /// Connects, and reads a letter from who listens.
+    fn who() -> u8 {
+        let socket = sys::socket(2, 1, 0) as i32;
+        let _ = sys::connect(socket, &address(LOOPBACK, PORT));
+        let mut letter = [b'-'];
+        let _ = sys::read(socket, &mut letter);
+        let _ = sys::close(socket);
+        letter[0]
+    }
+    let answer = |server: i32, letter: u8, count: usize| {
+        for _ in 0..count {
+            let client = sys::accept4(server, 0) as i32;
+            let _ = sys::write(client, &[letter]);
+            let _ = sys::close(client);
+        }
+    };
+    let bind = || {
+        let socket = sys::socket(2, 1, 0) as i32;
+        let result = sys::bind(socket, &address(LOOPBACK, PORT));
+        (socket, result.min(sys::listen(socket, 5)))
+    };
+    let (outside, result) = bind();
+    checks.is("a port outside", result, 0);
+    let mut children = Vec::new();
+    let mut sandboxes = Vec::new();
+    for letter in [b'a', b'b'] {
+        let sandbox = usual();
+        let _ = sys::sandbox_limit(sandbox, NETWORK, 0);
+        children.push(start_in(sandbox, || {
+            let (server, result) = bind();
+            if result != 0 {
+                return 1;
+            }
+            if bind().1 != EADDRINUSE {
+                return 2;
+            }
+            let client = spawn(|| i32::from((0..20).any(|_| who() != letter)));
+            answer(server, letter, 20);
+            if wait(client, 0).1 == 0 { 0 } else { 3 }
+        }));
+        // Closing them ends the programs.
+        sandboxes.push(sandbox);
+    }
+    let client = spawn(|| i32::from((0..20).any(|_| who() != b'o')));
+    answer(outside, b'o', 20);
+    checks.is("the own one outside", wait(client, 0).1 as isize, 0);
+    for child in children {
+        checks.is("the own one in a sandbox", wait(child, 0).1 as isize, 0);
+    }
+    for sandbox in sandboxes {
+        let _ = sys::close(sandbox);
+    }
+    // One with a network shares those of the system.
+    let sandbox = usual();
+    let status = status_in(sandbox, || i32::from(bind().1 != EADDRINUSE));
+    checks.is("a sandbox with a network", status as isize, 0);
+    let _ = sys::close(sandbox);
+    let _ = sys::close(outside);
 }
 
 fn check_network(checks: &mut Checks) {
@@ -1728,6 +1792,7 @@ fn main(args: &[&[u8]]) -> i32 {
     check_end(&mut checks);
     check_limits(&mut checks);
     check_network(&mut checks);
+    check_ports(&mut checks);
     check_terminals(&mut checks);
     check_nested(&mut checks);
     check_layers(&mut checks);

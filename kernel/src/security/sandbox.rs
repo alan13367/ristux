@@ -211,13 +211,17 @@ pub struct Usage {
 
 /// Whether a socket has only the programs in its sandbox as a network.
 pub fn is_offline(own: Option<SandboxId>) -> bool {
-    own.is_some_and(|own| own.offline().is_some())
+    network(own).is_some()
+}
+
+/// The sandbox that has a network of its own, with its own ports, if a socket is in one.
+pub fn network(own: Option<SandboxId>) -> Option<SandboxId> {
+    own.and_then(SandboxId::offline)
 }
 
 /// Whether a socket may talk to another one on this computer.
 pub fn reaches(from: Option<SandboxId>, to: Option<SandboxId>) -> bool {
-    from.and_then(SandboxId::offline)
-        .is_none_or(|network| to.is_some_and(|to| to.is_within(network)))
+    network(from).is_none_or(|network| to.is_some_and(|to| to.is_within(network)))
 }
 
 /// A page now belongs to a program in the sandbox at a place.
