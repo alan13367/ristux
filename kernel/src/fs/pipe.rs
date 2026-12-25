@@ -4,12 +4,15 @@ use alloc::collections::VecDeque;
 
 use super::node::{FsResult, VfsError};
 
-const CAPACITY: usize = 64 * 1024;
+const USUAL_CAPACITY: usize = 64 * 1024;
+/// The most that a program without special rights can ask for.
+pub const LARGEST: usize = 1024 * 1024;
 /// Up to this size, a write never mixes with those of other processes.
 pub const ATOMIC: usize = 4096;
 
 pub struct Pipe {
     buffer: VecDeque<u8>,
+    capacity: usize,
     pub readers: usize,
     pub writers: usize,
     /// How often each end was ever opened, for named pipes.
@@ -22,6 +25,7 @@ impl Pipe {
     pub fn new() -> Self {
         Self {
             buffer: VecDeque::new(),
+            capacity: USUAL_CAPACITY,
             readers: 0,
             writers: 0,
             reader_count: 0,
@@ -60,7 +64,7 @@ impl Pipe {
         if self.readers == 0 {
             return Err(VfsError::BrokenPipe);
         }
-        let free = CAPACITY - self.buffer.len();
+        let free = self.room();
         if free == 0 || (input.len() <= ATOMIC && free < input.len()) {
             return Err(VfsError::WouldBlock);
         }
@@ -77,7 +81,49 @@ impl Pipe {
     }
 
     pub fn has_space(&self) -> bool {
-        CAPACITY - self.buffer.len() >= ATOMIC
+        self.room() >= ATOMIC
+    }
+
+    pub fn room(&self) -> usize {
+        self.capacity.saturating_sub(self.buffer.len())
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Changes how much it holds, which is a power of two and at least a page. Returns that, or
+    /// nothing if it holds more now.
+    pub fn resize(&mut self, wanted: usize) -> Option<usize> {
+        let capacity = wanted.max(ATOMIC).checked_next_power_of_two()?;
+        if capacity < self.buffer.len() {
+            return None;
+        }
+        self.capacity = capacity;
+        Some(capacity)
+    }
+
+    /// Copies what comes next, and leaves it there.
+    pub fn peek(&self, output: &mut [u8]) -> FsResult<usize> {
+        if self.buffer.is_empty() && self.writers > 0 && !output.is_empty() {
+            return Err(VfsError::WouldBlock);
+        }
+        let count = output.len().min(self.buffer.len());
+        for (to, from) in output.iter_mut().zip(&self.buffer) {
+            *to = *from;
+        }
+        Ok(count)
+    }
+
+    /// Puts back what was read last.
+    pub fn put_back(&mut self, bytes: &[u8]) -> FsResult<()> {
+        self.buffer
+            .try_reserve(bytes.len())
+            .map_err(|_| VfsError::OutOfMemory)?;
+        for byte in bytes.iter().rev() {
+            self.buffer.push_front(*byte);
+        }
+        Ok(())
     }
 }
 

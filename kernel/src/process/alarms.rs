@@ -23,8 +23,12 @@ pub(super) struct Alarm {
 
 impl Alarm {
     fn start(times: AlarmTimes) -> Option<Self> {
+        Self::start_from(uptime_nanos(), times)
+    }
+
+    fn start_from(now: u64, times: AlarmTimes) -> Option<Self> {
         (times.left > 0).then(|| Self {
-            at: uptime_nanos().saturating_add(times.left),
+            at: now.saturating_add(times.left),
             interval: times.interval,
         })
     }
@@ -59,6 +63,25 @@ pub(super) struct ProgramTimer {
     overrun: i32,
 }
 
+/// An alarm that counts the time that a program spends on CPUs. The kernel does not tell its own
+/// part of this from that of the program, so both kinds count all of it.
+#[derive(Clone, Copy)]
+pub enum CpuAlarm {
+    Virtual,
+    Profile,
+}
+
+impl CpuAlarm {
+    const ALL: [Self; 2] = [Self::Virtual, Self::Profile];
+
+    fn signal(self) -> Signal {
+        match self {
+            Self::Virtual => Signal::Vtalrm,
+            Self::Profile => Signal::Prof,
+        }
+    }
+}
+
 /// How long until the next `SIGALRM`, and after that. 0 stands for never.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct AlarmTimes {
@@ -67,14 +90,37 @@ pub struct AlarmTimes {
 }
 
 fn times_of(alarm: Option<Alarm>) -> AlarmTimes {
+    times_from(uptime_nanos(), alarm)
+}
+
+fn times_from(now: u64, alarm: Option<Alarm>) -> AlarmTimes {
     alarm.map_or(AlarmTimes::default(), |alarm| AlarmTimes {
         // It is not over before the signal was sent.
-        left: alarm.at.saturating_sub(uptime_nanos()).max(1),
+        left: alarm.at.saturating_sub(now).max(1),
         interval: alarm.interval,
     })
 }
 
 impl Process {
+    /// After how much more time on a CPU the next alarm for that comes.
+    pub(super) fn time_until_cpu_alarm(&self, used: u64) -> Option<u64> {
+        let alarms = self.cpu_alarms.iter().flatten();
+        alarms.map(|alarm| alarm.at.saturating_sub(used)).min()
+    }
+
+    /// The signals of the alarms that are over after this time on a CPU.
+    pub(super) fn take_cpu_alarms(&mut self, used: u64) -> impl Iterator<Item = Signal> + use<> {
+        CpuAlarm::ALL
+            .map(|kind| {
+                let place = &mut self.cpu_alarms[kind as usize];
+                let alarm = place.filter(|alarm| alarm.at <= used)?;
+                *place = alarm.next(used).0;
+                Some(kind.signal())
+            })
+            .into_iter()
+            .flatten()
+    }
+
     fn timer_mut(&mut self, number: usize) -> Option<&mut ProgramTimer> {
         self.timers.iter_mut().find(|timer| timer.number == number)
     }
@@ -235,6 +281,28 @@ pub fn alarm() -> AlarmTimes {
 pub fn set_alarm(times: AlarmTimes) -> AlarmTimes {
     let old = with_current(|process| {
         times_of(core::mem::replace(&mut process.alarm, Alarm::start(times)))
+    });
+    sched::notify(Event::Alarm);
+    old.unwrap_or_default()
+}
+
+pub fn cpu_alarm(kind: CpuAlarm) -> AlarmTimes {
+    let times =
+        with_current(|process| times_from(process.runtime(), process.cpu_alarms[kind as usize]));
+    times.unwrap_or_default()
+}
+
+/// Returns the old one.
+pub fn set_cpu_alarm(kind: CpuAlarm, times: AlarmTimes) -> AlarmTimes {
+    let old = with_current(|process| {
+        let used = process.runtime();
+        let new = Alarm::start_from(used, times);
+        // The thread that looks at it finds out when it has to do so again.
+        process.cpu_check = Some(0);
+        times_from(
+            used,
+            core::mem::replace(&mut process.cpu_alarms[kind as usize], new),
+        )
     });
     sched::notify(Event::Alarm);
     old.unwrap_or_default()

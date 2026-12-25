@@ -514,6 +514,22 @@ pub fn map_file(file: &File) -> FsResult<Arc<MappedFile>> {
 
 /// Opens a program that the user may run. Nobody can write to it while it is mapped.
 pub fn open_program(at: At, user: Credentials) -> FsResult<(FileMetadata, Arc<MappedFile>)> {
+    match find_program(at, user) {
+        // The link in `/proc` to a file that is open.
+        Err(VfsError::IsOpen(place)) => {
+            let file = place.file()?.ok_or(VfsError::PermissionDenied)?;
+            let at = At {
+                root: at.root,
+                base: Some(&file),
+                path: "",
+            };
+            find_program(at, user)
+        }
+        result => result,
+    }
+}
+
+fn find_program(at: At, user: Credentials) -> FsResult<(FileMetadata, Arc<MappedFile>)> {
     with_vfs(|vfs| {
         let (node, name, reach) = vfs.find_named(at, true, user)?;
         let info = vfs.info(node)?;

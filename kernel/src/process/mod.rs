@@ -33,8 +33,8 @@ use crate::{
 };
 
 pub use alarms::{
-    AlarmTimes, alarm, create_timer, delete_timer, is_timer_realtime, move_wall_timers, set_alarm,
-    set_timer, start_alarms, timer, timer_overrun,
+    AlarmTimes, CpuAlarm, alarm, cpu_alarm, create_timer, delete_timer, is_timer_realtime,
+    move_wall_timers, set_alarm, set_cpu_alarm, set_timer, start_alarms, timer, timer_overrun,
 };
 #[cfg(feature = "broken-calls")]
 pub use broken::{BREAK_CALL, break_call, is_broken};
@@ -141,6 +141,8 @@ pub struct Process {
     /// Signals that any thread can take.
     pending: Pending,
     alarm: Option<alarms::Alarm>,
+    /// Those that count time on a CPU, for `ITIMER_VIRTUAL` and `ITIMER_PROF`.
+    cpu_alarms: [Option<alarms::Alarm>; 2],
     timers: Vec<alarms::ProgramTimer>,
     /// What it gets when its parent ends.
     parent_death_signal: Option<Signal>,
@@ -531,9 +533,9 @@ pub fn last_id() -> Pid {
 /// Starts the first program.
 pub fn start_init(path: &str) -> Result<(), ExecError> {
     let name = String::from(path);
-    let args = Vec::from([name.clone()]);
+    let args = Vec::from([Vec::from(name.as_bytes())]);
     let limits = Limits::new();
-    let image = image::load(path.into(), args, &[], Credentials::root(), &limits)?;
+    let image = image::load(path.into(), path, args, &[], Credentials::root(), &limits)?;
     let files = init_files();
     let memory = image.memory;
     let pid = next_id();
@@ -577,6 +579,7 @@ pub fn start_init(path: &str) -> Result<(), ExecError> {
         actions: Actions::new(),
         pending: Pending::new(),
         alarm: None,
+        cpu_alarms: [None; 2],
         timers: Vec::new(),
         parent_death_signal: None,
         ended_runtime: 0,
@@ -718,6 +721,7 @@ pub fn fork(
             actions: process.actions.clone(),
             pending: Pending::new(),
             alarm: None,
+            cpu_alarms: [None; 2],
             timers: Vec::new(),
             parent_death_signal: None,
             ended_runtime: 0,
@@ -822,15 +826,17 @@ pub fn set_clear_tid(addr: usize) {
 
 /// Replaces the program of the current process. Its files stay open, except those that
 /// are marked to be closed.
+/// `name` is what a script hears about itself.
 pub fn exec(
     frame: &mut TrapFrame,
     program: At,
-    args: Vec<String>,
-    env: &[String],
+    name: &str,
+    args: Vec<Vec<u8>>,
+    env: &[Vec<u8>],
 ) -> Result<(), ExecError> {
     let limits = with_current(|process| process.limits).ok_or(ExecError::OutOfMemory)?;
-    let start_entry = record::describe_start(program.path, &args);
-    let image = image::load(program, args, env, current_credentials(), &limits)?;
+    let start_entry = record::describe_start(name, &args);
+    let image = image::load(program, name, args, env, current_credentials(), &limits)?;
     let start = image.start;
     let memory = image.memory;
     if !end_other_threads() {

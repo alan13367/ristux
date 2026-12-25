@@ -126,6 +126,11 @@ case "$SCENARIO" in
     COMMANDS=("command_check /usr/share/testdata/commands/*.txt" "__expect  passed, " "__prompt")
     EXPECTS=("^command_check: [0-9]* passed, 0 failed$")
     ;;
+  python)
+    # Python, which is the only program of the image that was made for Linux.
+    COMMANDS=("python_check" "__expect python.py: " "__prompt")
+    EXPECTS=("^python.py: [0-9]* passed, 0 failed$")
+    ;;
   documentation)
     # What the system says about itself, about missing commands, and about crashes.
     COMMANDS=("documentation_check" "__expect documentation.sh: " "__prompt")

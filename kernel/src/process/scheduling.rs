@@ -85,6 +85,19 @@ pub fn find_threads(selector: ThreadSelector) -> Option<Vec<FoundThread>> {
 }
 
 /// Of the current process.
+/// How long a process has used CPUs, or a thread of the current one.
+pub fn runtime_of(number: u64, is_thread: bool) -> Option<u64> {
+    let own = current_pid()?;
+    with_table(|table| {
+        if !is_thread {
+            return table.get_visible(number).map(Process::runtime);
+        }
+        let threads = &table.get(own)?.threads;
+        let thread = threads.iter().find(|thread| thread.tid == number)?;
+        thread.handle.as_deref().map(sched::runtime)
+    })
+}
+
 pub fn cpu_times() -> CpuTimes {
     with_current(|process| CpuTimes {
         own: process.runtime(),

@@ -113,6 +113,8 @@ pub struct Socket {
 
 struct State {
     address: Address,
+    /// The file with its name, which stays the same one even if somebody removes it.
+    place: Option<File>,
     maker: Option<SandboxId>,
     status: Status,
     /// Whether the program has not yet given up sending.
@@ -351,6 +353,7 @@ impl Socket {
             kind,
             incoming: Queue::new(kind),
             state: SpinLock::new(State {
+                place: None,
                 address,
                 maker: None,
                 status,
@@ -395,15 +398,12 @@ impl Socket {
         key: Key,
         address: Address,
         maker: Option<SandboxId>,
+        place: Option<File>,
     ) -> Result<()> {
         // What the list held of closed sockets goes after its lock.
         let is_taken = {
             let mut names = NAMES.lock();
             names.retain(|(_, socket)| socket.strong_count() > 0);
-            // A file with the same number is a new one, and the old one is gone.
-            if matches!(key, Key::Node(..)) {
-                names.retain(|(other, _)| *other != key);
-            }
             let is_taken = names.iter().any(|(other, _)| *other == key);
             if !is_taken {
                 names.try_reserve(1).map_err(|_| SocketError::OutOfMemory)?;
@@ -417,6 +417,7 @@ impl Socket {
         let mut state = self.state.lock();
         state.address = address;
         state.maker = maker;
+        state.place = place;
         Ok(())
     }
 
@@ -709,6 +710,8 @@ impl Drop for Socket {
             mem::take(&mut state.messages)
         };
         self.incoming.announce();
+        let place = self.state.lock().place.take();
+        drop_later(place.into_iter());
         drop_later(messages.into_iter().flat_map(|message| message.files));
         // Connections that nobody has accepted end here.
         if let Status::Connected { outgoing, .. } = mem::take(&mut self.state.lock().status) {

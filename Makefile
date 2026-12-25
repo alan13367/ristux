@@ -113,8 +113,10 @@ TIME_ZONES_STAMP := build/zoneinfo.stamp
 # Those of the desktop, and what they come from.
 FONTS := build/fonts
 FONTS_STAMP := build/fonts.stamp
+PYTHON := build/python
+PYTHON_STAMP := build/python.stamp
 # How Cargo talks to other computers with Git.
-ROOTFS_INPUTS := $(ROOTFS_MANIFEST) $(wildcard rootfs/etc/* rootfs/share/* rootfs/share/tools/* rootfs/share/systemd/* rootfs/share/ssh/* docs/*.md) rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO) $(RUST_STD_PROBE_ELF) $(RUST_STD_CHECK_ELF) $(RUST_STD_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS) $(PROGRAMS_STAMP) $(PORTS_STAMP) $(CA_CERTIFICATES) $(TIME_ZONES_STAMP) $(FONTS_STAMP)
+ROOTFS_INPUTS := $(ROOTFS_MANIFEST) $(wildcard rootfs/etc/* rootfs/share/* rootfs/share/tools/* rootfs/share/systemd/* rootfs/share/ssh/* rootfs/share/licenses/* docs/*.md) rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO) $(RUST_STD_PROBE_ELF) $(RUST_STD_CHECK_ELF) $(RUST_STD_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS) $(PROGRAMS_STAMP) $(PORTS_STAMP) $(CA_CERTIFICATES) $(TIME_ZONES_STAMP) $(FONTS_STAMP) $(PYTHON_STAMP)
 
 .PHONY: all programs ports update-port build check-rust-version rootfs disk check-multiboot iso run-iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-installed run-headless run-ssh smoke quick quick-% rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 debug test clean
 
@@ -209,6 +211,10 @@ $(TIME_ZONES_STAMP): programs/examples/time_zones.rs programs/Cargo.lock
 	mkdir -p $(@D)
 	$(CARGO) run --quiet --locked --release --manifest-path programs/Cargo.toml --target-dir build/programs/host \
 		--target "$$($(RUSTC) --print host-tuple)" --example time_zones $(TIME_ZONES)
+	touch $@
+
+$(PYTHON_STAMP): scripts/fetch_python.sh
+	scripts/fetch_python.sh $(PYTHON)
 	touch $@
 
 $(FONTS_STAMP): scripts/fetch_fonts.sh

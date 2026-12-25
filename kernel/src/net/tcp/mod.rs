@@ -65,6 +65,8 @@ struct Socket {
     event: Event,
     /// A program asked for a port that a former connection may still use.
     can_share: bool,
+    /// The user whose sockets may all have the same port, if this one takes part in that.
+    team: Option<u32>,
     is_prompt: bool,
     /// The listener whose `accept` has not taken it yet.
     listener: Option<usize>,
@@ -81,6 +83,7 @@ impl Socket {
             role,
             event: Event::Special(crate::fs::special::new_id()),
             can_share: false,
+            team: None,
             is_prompt: false,
             listener: None,
             is_queued: false,
@@ -211,6 +214,15 @@ impl TcpStack {
         Ok(self.get(id)?.can_share)
     }
 
+    pub fn set_team(&mut self, id: usize, owner: Option<u32>) -> Result<()> {
+        self.get_mut(id)?.team = owner;
+        Ok(())
+    }
+
+    pub fn has_team(&self, id: usize) -> Result<bool> {
+        Ok(self.get(id)?.team.is_some())
+    }
+
     pub fn set_prompt(&mut self, id: usize, is_prompt: bool) -> Result<()> {
         let socket = self.get_mut(id)?;
         socket.is_prompt = is_prompt;
@@ -230,15 +242,21 @@ impl TcpStack {
         sandbox::network(self.get(id).ok()?.sandbox)
     }
 
-    /// Whether another socket keeps this one from using an address.
-    fn is_taken(&self, own: usize, address: SocketAddress, can_share: bool) -> bool {
+    /// Whether another socket keeps this one from using an address. Only one that the program has
+    /// chosen can be shared.
+    fn is_taken(&self, own: usize, address: SocketAddress, is_chosen: bool) -> bool {
         let network = self.network(own);
+        let (can_share, team) = match self.get(own) {
+            Ok(socket) if is_chosen => (socket.can_share, socket.team),
+            _ => (false, None),
+        };
         self.all().any(|(id, other)| {
             let is_other = id != own
                 && other.local.port == address.port
                 && sandbox::network(other.sandbox) == network;
             is_other
                 && other.local.overlaps(address)
+                && (team.is_none() || other.team != team)
                 && match &other.role {
                     Role::Idle => !(can_share && other.can_share),
                     Role::Listener(_) => true,
@@ -262,7 +280,7 @@ impl TcpStack {
         }
         if address.port == 0 {
             address.port = self.free_port(id, address.ip)?;
-        } else if self.is_taken(id, address, socket.can_share) {
+        } else if self.is_taken(id, address, true) {
             return Err(SocketError::AddressInUse);
         }
         self.get_mut(id)?.local = address;
@@ -281,6 +299,7 @@ impl TcpStack {
             Role::Idle => {}
         }
         let mut local = socket.local;
+        let team = socket.team;
         if local.port == 0 {
             local.port = self.free_port(id, local.ip)?;
         } else {
@@ -292,6 +311,7 @@ impl TcpStack {
                     && matches!(other.role, Role::Listener(_))
                     && other.local.port == local.port
                     && other.local.overlaps(local)
+                    && (team.is_none() || other.team != team)
                     && sandbox::network(other.sandbox) == network
             });
             if is_taken {
@@ -485,6 +505,15 @@ impl TcpStack {
         }
     }
 
+    /// Ends a connection at once, without its remaining output.
+    pub fn reset(&mut self, id: usize) {
+        if let Ok(socket) = self.get_mut(id)
+            && let Some(connection) = socket.connection_mut()
+        {
+            connection.abort();
+        }
+    }
+
     /// Ends a connection that no program has.
     fn give_up(&mut self, id: usize, now: u64) {
         if let Ok(socket) = self.get_mut(id) {
@@ -523,7 +552,12 @@ impl TcpStack {
             true => sandbox::reaches(asking, sandbox),
             false => !sandbox::is_offline(sandbox),
         };
-        match self.listener_for(route.local, sandbox::network(asking), is_allowed) {
+        match self.listener_for(
+            route.local,
+            route.remote,
+            sandbox::network(asking),
+            is_allowed,
+        ) {
             Some(id) if segment.is_syn && segment.ack.is_none() && !segment.is_reset => {
                 self.receive_request(id, route, segment, now);
             }
@@ -592,6 +626,7 @@ impl TcpStack {
     fn listener_for(
         &self,
         address: SocketAddress,
+        remote: SocketAddress,
         network: Option<SandboxId>,
         is_allowed: impl Fn(Option<SandboxId>) -> bool,
     ) -> Option<usize> {
@@ -602,9 +637,11 @@ impl TcpStack {
                     && socket.local.overlaps(address)
                     && is_allowed(socket.sandbox)
             })
-            .min_by_key(|(_, socket)| {
+            .min_by_key(|(id, socket)| {
                 let is_far = sandbox::network(socket.sandbox) != network;
-                (is_far, socket.local.ip.is_unspecified())
+                // Those of a team are chosen by who asks.
+                let turn = super::turn(*id, remote);
+                (is_far, socket.local.ip.is_unspecified(), turn)
             })
             .map(|(id, _)| id)
     }
@@ -614,6 +651,7 @@ impl TcpStack {
             return;
         };
         let (is_prompt, can_share) = (socket.is_prompt, socket.can_share);
+        let team = socket.team;
         let sandbox = socket.sandbox;
         let has_room = self.has_room(owner);
         let Some(listener) = self.listener_mut(owner) else {
@@ -638,6 +676,7 @@ impl TcpStack {
             remote: route.remote,
             is_prompt,
             can_share,
+            team,
             listener: Some(owner),
             sandbox,
             ..Socket::new(Role::Connection(Box::new(connection)))

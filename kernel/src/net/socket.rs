@@ -66,8 +66,27 @@ pub struct SocketRecv {
     pub hops: Option<u8>,
 }
 
+/// How to find out whether the other end is still there: seconds, and how many tries. Nobody uses
+/// this yet.
+#[derive(Clone, Copy)]
+pub struct Probes {
+    pub idle: i32,
+    pub interval: i32,
+    pub count: i32,
+}
+
+impl Default for Probes {
+    fn default() -> Self {
+        Self {
+            idle: 7200,
+            interval: 75,
+            count: 9,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
-struct Options {
+pub struct Options {
     /// In milliseconds.
     receive_timeout: Option<u64>,
     send_timeout: Option<u64>,
@@ -76,6 +95,14 @@ struct Options {
     is_output_shut: bool,
     /// A program started a connection and does not know yet how it went.
     is_connecting: bool,
+    /// What a program said with `TCP_QUICKACK`.
+    pub is_slow_to_confirm: bool,
+    pub keeps_alive: bool,
+    pub may_broadcast: bool,
+    pub probes: Probes,
+    /// How many seconds closing may wait for the rest of the output, which goes on in the
+    /// background anyway. With 0, the rest is lost, and the other end hears of a reset.
+    pub linger: Option<u32>,
 }
 
 /// An open socket, which closes when it is dropped.
@@ -351,6 +378,36 @@ impl Socket {
         })
     }
 
+    pub fn options(&self) -> Options {
+        *self.options.lock()
+    }
+
+    pub fn change_options(&self, f: impl FnOnce(&mut Options)) {
+        f(&mut self.options.lock());
+    }
+
+    /// Shares its port with other such sockets of the same user, who then get a part of what
+    /// arrives each.
+    pub fn set_team(&self, owner: Option<u32>) -> Result<()> {
+        with_network(|network, _| {
+            if self.is_stream() {
+                network.tcp.set_team(self.id, owner)
+            } else {
+                network.datagrams.set_team(self.id, owner)
+            }
+        })
+    }
+
+    pub fn has_team(&self) -> Result<bool> {
+        with_network(|network, _| {
+            if self.is_stream() {
+                network.tcp.has_team(self.id)
+            } else {
+                network.datagrams.has_team(self.id)
+            }
+        })
+    }
+
     /// How many routers its messages may pass. Those of streams always may the usual number.
     pub fn hops(&self) -> Result<u8> {
         if self.is_stream() {
@@ -428,6 +485,9 @@ impl Drop for Socket {
     fn drop(&mut self) {
         with_network(|network, now| {
             if self.is_stream() {
+                if self.options.lock().linger == Some(0) {
+                    network.tcp.reset(self.id);
+                }
                 network.tcp.close(self.id, now);
             } else {
                 network.datagrams.close(self.id);

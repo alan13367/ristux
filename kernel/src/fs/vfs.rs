@@ -1612,6 +1612,17 @@ impl Vfs {
         if let (Some(terminal), Some(foreground)) = (object.terminal(), checked) {
             process::check_foreground(terminal, foreground, TerminalUse::Change)?;
         }
+        let is_held = match object {
+            Object::PtyMaster(_) => false,
+            _ => match object.terminal() {
+                Some(Terminal::Console(number)) => tty::with_console(number, |it| it.is_held()),
+                Some(Terminal::Pty(pty)) => self.pty(pty)?.is_held(),
+                None => false,
+            },
+        };
+        if is_held && !input.is_empty() {
+            return Err(VfsError::WouldBlock);
+        }
         let offset = match (at, object) {
             (Some(at), _) => at,
             (None, Object::Node(node, NodeKind::File)) if file.append => self.info(node)?.size,
@@ -2251,6 +2262,9 @@ fn set_up(vfs: &mut Vfs, initrd: &Initrd) -> FsResult<()> {
     }
     vfs.mount("/dev".into(), memory_mount("devtmpfs", 0o755))?;
     vfs.mount("/tmp".into(), memory_mount("tmpfs", 0o1777))?;
+    // Where C libraries keep memory and semaphores that programs share by a name.
+    vfs.ensure_directory("/dev/shm")?;
+    vfs.mount("/dev/shm".into(), memory_mount("tmpfs", 0o1777))?;
     vfs.mount("/sys".into(), memory_mount("sysfs", 0o555))?;
     if firmware::is_uefi() {
         // Programs notice from the directory how the computer was started. The variables are
@@ -2507,6 +2521,22 @@ fn open_again(place: OpenPlace, options: OpenOptions) -> FsResult<File> {
         return Err(VfsError::NotDirectory);
     }
     Ok(file)
+}
+
+/// Keeps what has a name now, such as a socket, so that no new file gets its number as long as
+/// somebody has this.
+pub fn hold(at: At, user: Credentials) -> FsResult<File> {
+    with_vfs(|vfs| {
+        let node = vfs.find(at, false, user)?;
+        let info = vfs.info(node)?;
+        vfs.retain(node)?;
+        Ok(vfs.add_open(OpenFile {
+            read: false,
+            write: false,
+            ..OpenFile::new(Object::Node(node, info.kind), false)
+        }))
+    })
+    .map(File::new)
 }
 
 /// Opens a directory to start paths from. Its entries need not be readable.
@@ -2973,6 +3003,53 @@ impl File {
             _ => Ok(None),
         })?;
         waiting.map_or_else(|| self.with_terminal(|terminal| terminal.available()), Ok)
+    }
+
+    /// Uses the pipe that this is an end of, and tells those who wait for it.
+    pub fn with_pipe<T>(&self, f: impl FnOnce(&mut Pipe) -> FsResult<T>) -> FsResult<T> {
+        if self.special().is_some() {
+            return Err(VfsError::BadFd);
+        }
+        let (event, result) = with_vfs(|vfs| {
+            let object = vfs.file(self)?.object;
+            let Object::Pipe(pipe) = object else {
+                return Err(VfsError::BadFd);
+            };
+            Ok((object.event(), f(vfs.pipe_mut(pipe)?)?))
+        })?;
+        event.map(sched::notify);
+        Ok(result)
+    }
+
+    pub fn is_pipe(&self) -> bool {
+        with_vfs(|vfs| {
+            vfs.file(self)
+                .is_ok_and(|file| matches!(file.object, Object::Pipe(_)))
+        })
+    }
+
+    /// Forgets the input of a terminal, its output that nobody has read yet, or both, as this
+    /// end sees them.
+    pub fn flush_terminal(&self, input: bool, output: bool) -> FsResult<()> {
+        let is_master = self.is_pty_master();
+        let (from_keys, to_screen) = match is_master {
+            true => (output, input),
+            false => (input, output),
+        };
+        if from_keys {
+            self.with_terminal(Discipline::flush)?;
+        }
+        if to_screen {
+            with_vfs(|vfs| {
+                let object = vfs.file(self)?.object;
+                if let Some(Terminal::Pty(pty)) = object.terminal() {
+                    vfs.pty_mut(pty)?.forget_output();
+                    object.event().map(sched::notify);
+                }
+                Ok::<_, VfsError>(())
+            })?;
+        }
+        Ok(())
     }
 
     /// Lets nobody open the slave, or everyone who has the permission.

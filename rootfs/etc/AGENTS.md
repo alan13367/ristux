@@ -25,21 +25,22 @@ different. People can read it, too.
 - `cargo` and `rustc` compile Rust programs. This is the only compiler here.
 - `edit FILE` is the editor. `yawl` is a harness for coding agents.
 
+- `python3` is Python 3.14 with `pip` and `venv`. Packages with compiled parts work if there is
+  a wheel for `musllinux`. Without a C compiler, `pip` cannot build others.
 - `linux` runs programs that were made for Linux, in a system of their own. See below.
 
 ## Programs for Linux
 
-`linux list` shows which systems are here, such as Alpine or Debian. `linux run python3 x.py`
+`linux list` shows which systems are here, such as Alpine or Debian. `linux run node x.js`
 runs a program of one. It sees the working directory and a home directory of its own, but no
 commands or other files of Ristux. Go to the directory of the project first. If there is no
 system, or a program is missing, only root can add it: `linux add alpine`, `linux install
-python3 nodejs npm`. Ask for that with `request`.
+nodejs npm`. Ask for that with `request`.
 
 ## What is missing outside of these systems
 
-- **C.** There is no `gcc`, `cc`, `clang`, or libc. Crates that compile C code do not build.
-- **Python, Node, Perl, and Ruby.** Write scripts with `bash`, `awk`, `sed`, and `jq`, or a
-  small Rust program, or use `linux`.
+- **C.** There is no `gcc`, `cc`, or `clang`, and no header files. Crates that compile C code do not build.
+- **Node, Perl, and Ruby.** Use `python3`, a small Rust program, or `linux`.
 - **`apt`, `dnf`, and `brew`.** `pkg` lists what is installed, but there is no server with more.
 - **`docker`.** Use `sandbox`.
 - **A browser.** `xdg-open ADDRESS` shows a link with a QR code, so that people can open it on

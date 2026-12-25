@@ -89,7 +89,7 @@ QEMU_ARGS+=(
   -device "virtio-net-pci,netdev=net0"
 )
 
-CHECK_END='(_check[a-z ]*|(sandbox|linux|documentation)\.sh): ([0-9]+ passed|left files)'
+CHECK_END='(_check[a-z ]*|(sandbox|linux|documentation)\.sh|python\.py): ([0-9]+ passed|left files)'
 
 wait_for_serial() {
   local pattern="$1"
@@ -388,7 +388,7 @@ set +e
   sleep 1
   printf 'sendkey ret\n'
   sleep 3
-  for check in "command_check /usr/share/testdata/commands/*.txt" fs_check perm_check tty_check input_check display_check mem_check sys_check net_check sandbox_check sandbox_command_check linux_check documentation_check \
+  for check in "command_check /usr/share/testdata/commands/*.txt" fs_check perm_check tty_check input_check display_check mem_check sys_check net_check sandbox_check sandbox_command_check linux_check python_check documentation_check \
     "net_check outside 10.0.2.100 7" proc_check ipc_check std_check "fs_check keep"; do
     # The end of the last one, whose name can be the beginning of this one.
     finished="$(grep -Ec "$CHECK_END" "$SERIAL_LOG" || true)"

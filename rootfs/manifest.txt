@@ -25,6 +25,7 @@ file /bin/tcg testdata/cargo-git-smoke.sh
 file /bin/tcgs testdata/cargo-ssh-git-smoke.sh
 file /bin/sandbox_command_check testdata/sandbox.sh
 file /bin/linux_check testdata/linux.sh
+file /bin/python_check testdata/python.py
 file /bin/documentation_check testdata/documentation.sh
 file /bin/models_check testdata/models.sh
 file /bin/requests_check testdata/requests.sh
@@ -305,6 +306,12 @@ link /usr/bin/env /bin/env
 file /etc/ssl/certs/ca-certificates.crt ../build/ca-certificates.crt
 link /etc/ssl/cert.pem certs/ca-certificates.crt
 package-tree tzdata 2026f ../build/zoneinfo /usr/share/zoneinfo
+package-tree python 3.14.11 ../build/python/tree /
+link /usr/bin/python3 python3.14
+link /usr/bin/python python3.14
+link /usr/bin/pip pip3
+link /usr/bin/pydoc pydoc3
+file /usr/share/licenses/musl/COPYRIGHT share/licenses/musl
 package-tree fonts-inter 4.1 ../build/fonts/fonts/inter /usr/share/fonts/inter
 package-tree fonts-jetbrains-mono 2.304 ../build/fonts/fonts/jetbrains-mono /usr/share/fonts/jetbrains-mono
 link /etc/localtime /usr/share/zoneinfo/Etc/UTC

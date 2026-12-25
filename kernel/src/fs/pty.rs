@@ -75,7 +75,16 @@ impl Pty {
     }
 
     pub fn can_write_slave(&self) -> bool {
-        self.masters > 0 && self.to_master.len() < CAPACITY
+        self.masters > 0 && self.to_master.len() < CAPACITY && !self.terminal.is_held()
+    }
+
+    /// Whether output has to wait until somebody lets it go on.
+    pub fn is_held(&self) -> bool {
+        self.masters > 0 && self.terminal.is_held()
+    }
+
+    pub fn forget_output(&mut self) {
+        self.to_master.clear();
     }
 
     pub fn has_output(&self) -> bool {

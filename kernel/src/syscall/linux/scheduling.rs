@@ -172,11 +172,19 @@ pub(super) fn sched_rr_get_interval(tid: i32, interval: usize) -> Result<u64, i6
 
 const MASK_SIZE: usize = size_of::<u64>();
 
+/// The calls for this look for impossible numbers like for any others, as on Linux.
+fn thread_with_cpus(tid: i32) -> Result<FoundThread, i64> {
+    if tid < 0 {
+        return Err(ESRCH);
+    }
+    thread(tid)
+}
+
 pub(super) fn sched_getaffinity(tid: i32, len: usize, mask: usize) -> Result<u64, i64> {
     if len < MASK_SIZE || !len.is_multiple_of(MASK_SIZE) {
         return Err(EINVAL);
     }
-    let cpus = sched::allowed_cpus(&thread(tid)?.handle) & sched::online_cpus();
+    let cpus = sched::allowed_cpus(&thread_with_cpus(tid)?.handle) & sched::online_cpus();
     uaccess::write_bytes(mask, &cpus.to_le_bytes())?;
     Ok(MASK_SIZE as u64)
 }
@@ -185,7 +193,7 @@ pub(super) fn sched_setaffinity(tid: i32, len: usize, mask: usize) -> Result<u64
     let mut bytes = [0; MASK_SIZE];
     uaccess::read_bytes(mask, &mut bytes[..len.min(MASK_SIZE)])?;
     let cpus = u64::from_le_bytes(bytes) & sched::online_cpus();
-    let thread = thread(tid)?;
+    let thread = thread_with_cpus(tid)?;
     if !thread.is_own {
         return Err(EPERM);
     }

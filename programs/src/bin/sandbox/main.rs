@@ -110,8 +110,9 @@ with it, or at the latest with this program.
 
 It can always read the programs and settings of the system. It has a /tmp and a home
 directory of its own, which are empty and go with it, unless these themselves or what
-is above the home directory are given to it. The working directory stays the same if the command can see it, and is /tmp if not. Variables whose
-names have KEY, TOKEN, SECRET, PASSWORD, or CREDENTIAL in them are not passed on.
+is above the home directory are given to it. The working directory stays the same if the
+command can see it, and is /tmp if not. Variables whose names have KEY, TOKEN, SECRET,
+PASSWORD, or CREDENTIAL in them are not passed on.
 
 'changes' lists what is different in a layer: A for added, M for modified, and D for
 deleted. 'apply' does the same to the real directories and removes the layer, unless
@@ -152,6 +153,8 @@ const LINKS: [&str; 4] = ["/dev/fd", "/dev/stdin", "/dev/stdout", "/dev/stderr"]
 const SECRET_WORDS: [&str; 5] = ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"];
 
 const COMMON: &str = "/tmp";
+/// Memory that programs share by a name. Outside, they could find that of others.
+const SHARED: &str = "/dev/shm";
 
 const TIME_OVER: u8 = 124;
 const FAILED: u8 = 125;
@@ -379,7 +382,10 @@ impl Temporary {
                         continue;
                     }
                     fs::create_dir(&own).map_err(failed(&own))?;
-                    if real == Path::new(COMMON) {
+                    if [COMMON, SHARED]
+                        .iter()
+                        .any(|place| real == Path::new(place))
+                    {
                         // As usual, everybody in the sandbox can use it.
                         let mode = fs::Permissions::from_mode(0o1777);
                         fs::set_permissions(&own, mode).map_err(failed(&own))?;
@@ -535,8 +541,9 @@ fn prepare(wanted: &Wanted, replaced: &Replaced, layer: Option<&Layer>) -> Resul
                 make_place(&covered, true).map_err(failed(place))?;
                 covered
             }
-            (None, Some(root)) => within(root, place),
-            (None, None) => place.clone(),
+            // The devices are those of this system.
+            (None, Some(root)) if place != Path::new(SHARED) => within(root, place),
+            (None, _) => place.clone(),
         };
         sandbox
             .replace(&covered, own)
@@ -765,7 +772,8 @@ fn replaced(wanted: &Wanted) -> Vec<Replacement> {
     });
     let common = Some(common).filter(|common| !given.contains(common));
     let new = |real: PathBuf| Replacement { real, own: None };
-    let mut all: Vec<_> = common.map(new).into_iter().collect();
+    let shared = Some(PathBuf::from(SHARED)).filter(|shared| !given.contains(shared));
+    let mut all: Vec<_> = common.into_iter().chain(shared).map(new).collect();
     all.extend(home.map(|real| Replacement {
         real,
         own: wanted.home.clone(),

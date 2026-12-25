@@ -14,7 +14,8 @@ Two rules hold throughout:
 
 - The kernel and userland build with stable Rust, and the compiler shipped in
   the OS is the same release (`toolchain/rust-version`).
-- The default system contains no C code, libc, or C toolchain.
+- Ristux contains no C code. The image has one program that does: Python, which
+  nothing else needs. See [linux.md](linux.md).
 
 ## Where the project is
 

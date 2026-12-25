@@ -46,6 +46,8 @@ struct Socket {
     inbox: VecDeque<Message>,
     used: usize,
     can_share: bool,
+    /// The user whose sockets may all have the same port, if this one takes part in that.
+    team: Option<u32>,
     /// How many routers its messages may pass.
     hops: u8,
     /// Whether the program wants to know this of the messages that it receives.
@@ -104,6 +106,7 @@ impl Datagrams {
             inbox: VecDeque::new(),
             used: 0,
             can_share: false,
+            team: None,
             hops: USUAL_HOPS,
             tells_hops: false,
             event: Event::Special(crate::fs::special::new_id()),
@@ -182,7 +185,22 @@ impl Datagrams {
         Ok(())
     }
 
-    fn is_taken(&self, own: usize, address: SocketAddress, can_share: bool) -> bool {
+    pub fn set_team(&mut self, id: usize, owner: Option<u32>) -> Result<()> {
+        self.get_mut(id)?.team = owner;
+        Ok(())
+    }
+
+    pub fn has_team(&self, id: usize) -> Result<bool> {
+        Ok(self.get(id)?.team.is_some())
+    }
+
+    /// Whether another socket keeps this one from using an address. Only one that the program has
+    /// chosen can be shared.
+    fn is_taken(&self, own: usize, address: SocketAddress, is_chosen: bool) -> bool {
+        let (can_share, team) = match self.get(own) {
+            Ok(socket) if is_chosen => (socket.can_share, socket.team),
+            _ => (false, None),
+        };
         let kind = self.get(own).map(|socket| socket.kind);
         let sandbox = self.get(own).map(|socket| socket.sandbox);
         let sockets = self.sockets.iter().enumerate();
@@ -191,6 +209,7 @@ impl Datagrams {
                 Ok(other.kind) == kind
                     && other.local.port == address.port
                     && other.local.overlaps(address)
+                    && (team.is_none() || other.team != team)
                     && !(can_share && other.can_share && sandbox == Ok(other.sandbox))
             })
         })
@@ -205,7 +224,7 @@ impl Datagrams {
         } else if address.port == 0 {
             let is_used = |port| self.is_taken(id, SocketAddress { port, ..address }, false);
             address.port = unused_port(is_used).ok_or(SocketError::AddressInUse)?;
-        } else if self.is_taken(id, address, socket.can_share) {
+        } else if self.is_taken(id, address, true) {
             return Err(SocketError::AddressInUse);
         }
         self.get_mut(id)?.local = address;
@@ -290,11 +309,12 @@ impl Datagrams {
         let fitting = self
             .sockets
             .iter_mut()
-            .flatten()
-            .filter(|socket| socket.kind == Kind::Udp && socket.local.port == to.port)
-            .filter(|socket| is_allowed(socket.sandbox));
+            .enumerate()
+            .filter_map(|(id, socket)| Some((id, socket.as_mut()?)))
+            .filter(|(_, socket)| socket.kind == Kind::Udp && socket.local.port == to.port)
+            .filter(|(_, socket)| is_allowed(socket.sandbox));
         if is_for_all {
-            for socket in fitting {
+            for (_, socket) in fitting {
                 if socket.remote.is_none_or(|remote| remote == from) {
                     socket.receive(from, hops, payload);
                 }
@@ -302,9 +322,13 @@ impl Datagrams {
             return;
         }
         let best = fitting
-            .filter(|socket| socket.accepts(from, to))
-            .max_by_key(|socket| (socket.remote.is_some(), !socket.local.ip.is_unspecified()));
-        if let Some(socket) = best {
+            .filter(|(_, socket)| socket.accepts(from, to))
+            .max_by_key(|(id, socket)| {
+                let is_exact = !socket.local.ip.is_unspecified();
+                // Those of a team are chosen by who sends.
+                (socket.remote.is_some(), is_exact, super::turn(*id, from))
+            });
+        if let Some((_, socket)) = best {
             socket.receive(from, hops, payload);
         }
     }

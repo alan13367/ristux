@@ -10,6 +10,7 @@ mod display;
 mod files;
 mod input;
 mod interfaces;
+mod netlink;
 mod sandboxes;
 mod scheduling;
 mod signals;
@@ -121,6 +122,7 @@ pub const NR_clone: u64 = 56;
 pub const NR_fork: u64 = 57;
 pub const NR_vfork: u64 = 58;
 pub const NR_execve: u64 = 59;
+pub const NR_execveat: u64 = 322;
 pub const NR_exit: u64 = 60;
 pub const NR_wait4: u64 = 61;
 pub const NR_kill: u64 = 62;
@@ -317,6 +319,8 @@ const ESPIPE: i64 = -29;
 const EROFS: i64 = -30;
 const ENOTEMPTY: i64 = -39;
 const ELOOP: i64 = -40;
+const ESOCKTNOSUPPORT: i64 = -94;
+const ENOBUFS: i64 = -105;
 const EILSEQ: i64 = -84;
 const ENOTTY: i64 = -25;
 const ENOTSOCK: i64 = -88;
@@ -588,6 +592,13 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_fork => clone_fork_child(frame, frame.rsp, None, false, false, Default::default()),
         NR_vfork => clone_fork_child(frame, frame.rsp, None, true, true, Default::default()),
         NR_execve => linux_execve(frame, a0 as usize, a1 as usize, a2 as usize),
+        NR_execveat => linux_execveat(
+            frame,
+            a0 as i32,
+            a1 as usize,
+            (a2 as usize, a3 as usize),
+            a4 as i32,
+        ),
         NR_exit => process::exit_thread(a0 as i32),
         NR_exit_group => process::exit_group(process::ExitReason::Exited(a0 as i32)),
         NR_wait4 => waiting::wait4(a0 as i32 as i64, a1 as usize, a2 as i32, a3 as usize),
@@ -664,8 +675,14 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_listxattr => files::list_attributes(a0 as usize, true),
         NR_llistxattr => files::list_attributes(a0 as usize, false),
         NR_flistxattr => files::list_open_attributes(a0 as usize),
-        // Linux says so for files that cannot do it. Programs then read and write.
-        NR_splice | NR_tee | NR_vmsplice => Err(EINVAL),
+        NR_splice => files::splice(
+            (a0 as usize, a1 as usize),
+            (a2 as usize, a3 as usize),
+            a4 as usize,
+            a5 as u32,
+        ),
+        NR_tee => files::tee(a0 as usize, a1 as usize, a2 as usize, a3 as u32),
+        NR_vmsplice => files::vmsplice(a0 as usize, a1 as usize, a2 as usize, a3 as u32),
         NR_mount => files::mount(a0 as usize, a1 as usize, a2 as usize),
         NR_kill => signals::kill(a0 as i32 as i64, a1),
         NR_tkill => signals::tgkill(None, a0 as i32, a1),
@@ -1149,7 +1166,23 @@ fn linux_execve(
     let args = read_user_strings(argv_ptr, &mut budget).map_err(map_user_vector_error)?;
     let env = read_user_strings(envp_ptr, &mut budget).map_err(map_user_vector_error)?;
     let program = files::program(path_ptr, &env)?;
-    process::exec(frame, program.at(), args, &env).map_err(map_exec_error)?;
+    process::exec(frame, program.at(), program.path(), args, &env).map_err(map_exec_error)?;
+    Ok(0)
+}
+
+/// Starts a program below an open directory, or one that is open itself.
+fn linux_execveat(
+    frame: &mut TrapFrame,
+    dirfd: i32,
+    path_ptr: usize,
+    (argv_ptr, envp_ptr): (usize, usize),
+    flags: i32,
+) -> Result<u64, i64> {
+    let mut budget = process::MAX_ARGUMENT_BYTES;
+    let args = read_user_strings(argv_ptr, &mut budget).map_err(map_user_vector_error)?;
+    let env = read_user_strings(envp_ptr, &mut budget).map_err(map_user_vector_error)?;
+    let (program, name) = files::program_at(dirfd, path_ptr, flags)?;
+    process::exec(frame, program.at(), &name, args, &env).map_err(map_exec_error)?;
     Ok(0)
 }
 
@@ -1676,6 +1709,11 @@ fn linux_clock_kind(clock_id: i32) -> Option<LinuxClockKind> {
 }
 
 fn linux_clock_gettime(clock_id: i32, tp: usize) -> Result<u64, i64> {
+    if clock_id < 0 {
+        let nanos = runtime_of_clock(clock_id)?;
+        write_seconds_and_rest(tp, nanos / NANOS, nanos % NANOS)?;
+        return Ok(0);
+    }
     let nanos = match linux_clock_kind(clock_id).ok_or(EINVAL)? {
         LinuxClockKind::Realtime => crate::time::now_nanos(),
         LinuxClockKind::Monotonic => crate::time::uptime_nanos(),
@@ -1686,8 +1724,32 @@ fn linux_clock_gettime(clock_id: i32, tp: usize) -> Result<u64, i64> {
     Ok(0)
 }
 
+/// The clock of a process or thread. Its number is the inverted one of that, before three bits
+/// that say what it counts.
+fn runtime_of_clock(clock_id: i32) -> Result<u64, i64> {
+    const OF_THREAD: i32 = 4;
+    const KIND: i32 = 3;
+    /// Such numbers stand for open files.
+    const FILE: i32 = 3;
+    if clock_id & KIND == FILE {
+        return Err(EINVAL);
+    }
+    let is_thread = clock_id & OF_THREAD != 0;
+    let number = !(clock_id >> 3) as u64;
+    let number = match (number, is_thread) {
+        (0, true) => process::current_tid().ok_or(EINVAL)?,
+        (0, false) => process::current_pid().ok_or(EINVAL)?,
+        (number, _) => number,
+    };
+    process::runtime_of(number, is_thread).ok_or(EINVAL)
+}
+
 fn linux_clock_getres(clock_id: i32, tp: usize) -> Result<u64, i64> {
-    linux_clock_kind(clock_id).ok_or(EINVAL)?;
+    if clock_id < 0 {
+        runtime_of_clock(clock_id)?;
+    } else {
+        linux_clock_kind(clock_id).ok_or(EINVAL)?;
+    }
     if tp != 0 {
         write_seconds_and_rest(tp, 0, 1)?;
     }
@@ -1853,7 +1915,12 @@ fn read_user_cstr(addr: usize) -> Result<alloc::string::String, UserStringError>
 
 /// Reads text that ends with a zero byte within `limit` bytes.
 fn read_user_text(addr: usize, limit: usize) -> Result<alloc::string::String, UserStringError> {
-    use alloc::string::String;
+    let bytes = read_user_bytes(addr, limit)?;
+    alloc::string::String::from_utf8(bytes).map_err(|_| UserStringError::NotText)
+}
+
+/// The same without looking at what the bytes mean.
+fn read_user_bytes(addr: usize, limit: usize) -> Result<Vec<u8>, UserStringError> {
     let mut chunk = [0; 256];
     let mut buf: Vec<u8> = Vec::new();
     while buf.len() < limit {
@@ -1871,7 +1938,7 @@ fn read_user_text(addr: usize, limit: usize) -> Result<alloc::string::String, Us
             .map_err(|_| UserStringError::OutOfMemory)?;
         buf.extend_from_slice(part);
         if end.is_some() {
-            return String::from_utf8(buf).map_err(|_| UserStringError::NotText);
+            return Ok(buf);
         }
     }
     Err(UserStringError::TooLong)
@@ -1917,10 +1984,7 @@ fn map_user_string_to_vector_error(err: UserStringError) -> UserVectorError {
 
 /// Reads a list of strings that ends with a null pointer. All lists of a program
 /// together may take the bytes that are left in `budget`.
-fn read_user_strings(
-    list: usize,
-    budget: &mut usize,
-) -> Result<Vec<alloc::string::String>, UserVectorError> {
+fn read_user_strings(list: usize, budget: &mut usize) -> Result<Vec<Vec<u8>>, UserVectorError> {
     const MAX_STRING: usize = 128 * 1024;
     let mut strings = Vec::new();
     if list == 0 {
@@ -1934,7 +1998,7 @@ fn read_user_strings(
         if ptr == 0 {
             return Ok(strings);
         }
-        let string = read_user_text(ptr, MAX_STRING).map_err(map_user_string_to_vector_error)?;
+        let string = read_user_bytes(ptr, MAX_STRING).map_err(map_user_string_to_vector_error)?;
         *budget = budget
             .checked_sub(string.len() + 1 + 8)
             .ok_or(UserVectorError::TooManyEntries)?;

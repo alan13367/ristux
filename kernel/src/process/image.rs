@@ -156,7 +156,7 @@ fn short_name(path: &str) -> String {
     String::from(&name[..end.unwrap_or(0)])
 }
 
-fn joined(texts: &[String]) -> Arc<[u8]> {
+fn joined(texts: &[Vec<u8>]) -> Arc<[u8]> {
     /// Only a part of very many arguments is kept.
     const MOST: usize = 128 * 1024;
     let mut all = Vec::new();
@@ -165,7 +165,7 @@ fn joined(texts: &[String]) -> Arc<[u8]> {
         if text.len() >= left {
             break;
         }
-        all.extend_from_slice(text.as_bytes());
+        all.extend_from_slice(text);
         all.push(0);
     }
     all.into()
@@ -183,13 +183,15 @@ pub struct Image {
 /// Loads a program with the rights of a user, which setuid and setgid can change.
 pub fn load(
     program: At,
-    mut args: Vec<String>,
-    env: &[String],
+    name: &str,
+    mut args: Vec<Vec<u8>>,
+    env: &[Vec<u8>],
     mut credentials: Credentials,
     limits: &Limits,
 ) -> Result<Image, ExecError> {
     // Scripts name the program that runs them, which can be a script again.
     let mut path = String::from(program.path);
+    let mut known_as = String::from(name);
     let mut depth = 0;
     let mut start = [0; SCRIPT_LINE_MAX];
     let (metadata, file) = loop {
@@ -199,13 +201,15 @@ pub fn load(
         };
         let (metadata, file) = fs::open_program(at, credentials)?;
         let len = file.read_at(0, &mut start)?;
-        let Some((interpreter, script_args)) = parse_shebang(&path, &start[..len], &args)? else {
+        let Some((interpreter, script_args)) = parse_shebang(&known_as, &start[..len], &args)?
+        else {
             break (metadata, file);
         };
         depth += 1;
         if depth > MAX_SHEBANG_DEPTH {
             return Err(VfsError::TooManySymlinks.into());
         }
+        known_as.clone_from(&interpreter);
         path = interpreter;
         args = script_args;
     };
@@ -241,7 +245,7 @@ pub fn load(
     )?;
     Ok(Image {
         // A script has its own name, and not that of the program that runs it.
-        name: short_name(program.path),
+        name: short_name(name),
         program: Program {
             path: file.path().unwrap_or(path).into(),
             arguments: joined(&args),
@@ -257,8 +261,9 @@ pub fn load(
 struct Given<'a> {
     /// The file that is loaded, which is not the script that names it.
     place: At<'a>,
-    args: &'a [String],
-    env: &'a [String],
+    /// Usually text, but a program can put any bytes there, except zeros.
+    args: &'a [Vec<u8>],
+    env: &'a [Vec<u8>],
     credentials: Credentials,
     stack_len: usize,
 }
@@ -431,6 +436,14 @@ fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+fn copy_argument(value: &[u8]) -> Result<Vec<u8>, ExecError> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(value.len())
+        .map_err(|_| ExecError::OutOfMemory)?;
+    copy.extend_from_slice(value);
+    Ok(copy)
+}
+
 fn try_exec_string(value: &str) -> Result<String, ExecError> {
     let mut string = String::new();
     string
@@ -443,8 +456,8 @@ fn try_exec_string(value: &str) -> Result<String, ExecError> {
 fn parse_shebang(
     path: &str,
     data: &[u8],
-    args: &[String],
-) -> Result<Option<(String, Vec<String>)>, ExecError> {
+    args: &[Vec<u8>],
+) -> Result<Option<(String, Vec<Vec<u8>>)>, ExecError> {
     if !data.starts_with(b"#!") {
         return Ok(None);
     }
@@ -474,10 +487,7 @@ fn parse_shebang(
         if optional.is_empty() {
             None
         } else {
-            match core::str::from_utf8(optional) {
-                Ok(optional) => Some(optional),
-                Err(_) => return Ok(None),
-            }
+            Some(optional)
         }
     } else {
         None
@@ -486,13 +496,13 @@ fn parse_shebang(
     script_args
         .try_reserve_exact(args.len() + 2)
         .map_err(|_| ExecError::OutOfMemory)?;
-    script_args.push(try_exec_string(interpreter)?);
+    script_args.push(copy_argument(interpreter.as_bytes())?);
     if let Some(optional) = optional {
-        script_args.push(try_exec_string(optional)?);
+        script_args.push(copy_argument(optional)?);
     }
-    script_args.push(try_exec_string(path)?);
+    script_args.push(copy_argument(path.as_bytes())?);
     for arg in args.iter().skip(1) {
-        script_args.push(try_exec_string(arg)?);
+        script_args.push(copy_argument(arg)?);
     }
     Ok(Some((try_exec_string(interpreter)?, script_args)))
 }
@@ -533,7 +543,7 @@ fn set_up_stack(memory: &Memory, given: &Given, facts: &Facts) -> Result<StackSe
     for list in [given.args, given.env] {
         for text in list {
             // The byte after it is already zero, because the stack is new.
-            memory.write(place, text.as_bytes())?;
+            memory.write(place, text)?;
             words.push(place);
             place += text.len() + 1;
         }

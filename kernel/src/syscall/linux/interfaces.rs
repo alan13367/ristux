@@ -44,20 +44,20 @@ const NAME: usize = 16;
 const REQUEST: usize = 40;
 const ANSWER: usize = REQUEST - NAME;
 
-struct Interface {
-    name: String,
-    index: u32,
-    flags: u16,
-    hardware: u16,
-    mac: [u8; 6],
-    mtu: u32,
+pub(super) struct Interface {
+    pub name: String,
+    pub index: u32,
+    pub flags: u16,
+    pub hardware: u16,
+    pub mac: [u8; 6],
+    pub mtu: u32,
     /// The address, its mask, and the address of everybody there.
-    addresses: Option<[Ipv4Addr; 3]>,
+    pub addresses: Option<[Ipv4Addr; 3]>,
 }
 
 impl Interface {
     /// All of them, in the order of their numbers.
-    fn all() -> impl Iterator<Item = Self> {
+    pub fn all() -> impl Iterator<Item = Self> {
         let local = Self {
             name: String::from("lo"),
             index: 1,
@@ -72,8 +72,8 @@ impl Interface {
             ]),
         };
         let cards = report::cards().into_iter().map(|card| Self {
+            index: Self::index_of(&card),
             name: card.name,
-            index: 2 + card.number,
             flags: if card.is_on { IFF_UP } else { 0 }
                 | IFF_BROADCAST
                 | IFF_MULTICAST
@@ -90,6 +90,19 @@ impl Interface {
             }),
         });
         core::iter::once(local).chain(cards)
+    }
+
+    /// The first number is that of this computer itself.
+    pub fn index_of(card: &report::Card) -> u32 {
+        2 + card.number
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.flags & IFF_LOOPBACK != 0
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.flags & IFF_RUNNING != 0
     }
 
     fn named(&self) -> [u8; NAME] {

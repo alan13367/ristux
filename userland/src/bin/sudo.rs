@@ -251,18 +251,23 @@ fn check(caller: &Account, options: &Options) -> Result<(), i32> {
     }
 }
 
-/// Finds a program. Names come from the system's own directory, never from the user's `PATH`.
+/// Finds a program. Names come from the system's own directories, never from the user's `PATH`.
 fn find(name: &[u8]) -> Option<Vec<u8>> {
-    let path = match name.contains(&b'/') {
-        true => name.to_vec(),
-        false => [accounts::SAFE_PATH, b"/", name].concat(),
-    };
+    if name.contains(&b'/') {
+        return is_program(name).then(|| name.to_vec());
+    }
+    let directories = accounts::SAFE_PATH.split(|byte| *byte == b':');
+    let mut paths = directories.map(|directory| [directory, b"/", name].concat());
+    paths.find(|path| is_program(path))
+}
+
+fn is_program(path: &[u8]) -> bool {
     let mut stat = [0; 144];
-    if sys::stat(cstr(&path).as_ptr(), stat.as_mut_ptr()) < 0 {
-        return None;
+    if sys::stat(cstr(path).as_ptr(), stat.as_mut_ptr()) < 0 {
+        return false;
     }
     let mode = u32::from_le_bytes([stat[24], stat[25], stat[26], stat[27]]);
-    (mode & TYPE == REGULAR && mode & ANY_EXECUTE != 0).then_some(path)
+    mode & TYPE == REGULAR && mode & ANY_EXECUTE != 0
 }
 
 /// One line for a shell that gives these words. `$` keeps its meaning, as on Linux.

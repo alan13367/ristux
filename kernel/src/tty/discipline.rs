@@ -35,6 +35,8 @@ const VEOL2: usize = 16;
 const INLCR: u32 = 0x40;
 const IGNCR: u32 = 0x80;
 const ICRNL: u32 = 0x100;
+const IXON: u32 = 0x400;
+const IXANY: u32 = 0x800;
 const OPOST: u32 = 0x1;
 const ONLCR: u32 = 0x4;
 const CREAD: u32 = 0x80;
@@ -113,7 +115,7 @@ impl Settings {
         keys[VWERASE] = ctrl(b'W');
         keys[VLNEXT] = ctrl(b'V');
         Self {
-            iflag: ICRNL,
+            iflag: ICRNL | IXON,
             oflag: OPOST | ONLCR,
             cflag: CREAD | CS8 | B38400,
             lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN,
@@ -200,6 +202,9 @@ pub struct Discipline {
     lines: VecDeque<usize>,
     /// The next key is only a character, whatever it means otherwise.
     is_literal: bool,
+    /// Whether output waits because of a key, or because of a program.
+    is_held_by_key: bool,
+    is_held_by_program: bool,
     last_input_ms: u64,
 }
 
@@ -218,6 +223,8 @@ impl Discipline {
             ready: VecDeque::with_capacity(CAPACITY),
             lines: VecDeque::with_capacity(64),
             is_literal: false,
+            is_held_by_key: false,
+            is_held_by_program: false,
             last_input_ms: 0,
         }
     }
@@ -236,6 +243,9 @@ impl Discipline {
     pub fn set_termios(&mut self, bytes: &[u8; TERMIOS_SIZE]) {
         let had_lines = self.has_lines();
         self.settings = Settings::from_bytes(bytes);
+        if self.settings.iflag & IXON == 0 {
+            self.is_held_by_key = false;
+        }
         if had_lines && !self.has_lines() {
             self.lines.clear();
             self.ready.extend(self.line.drain(..));
@@ -251,6 +261,20 @@ impl Discipline {
             // The end of the line must still fit.
             self.line.truncate(CAPACITY - 1);
         }
+    }
+
+    /// Whether output has to wait, after Ctrl+S or `tcflow`.
+    pub fn is_held(&self) -> bool {
+        self.is_held_by_key || self.is_held_by_program
+    }
+
+    pub fn hold(&mut self, is_held: bool) {
+        self.is_held_by_program = is_held;
+    }
+
+    /// The byte that tells the other end to stop sending, or to go on.
+    pub fn flow_key(&self, stops: bool) -> u8 {
+        self.settings.keys[if stops { VSTOP } else { VSTART }]
     }
 
     fn does(&self, flag: u32) -> bool {
@@ -291,6 +315,19 @@ impl Discipline {
             b'\n' if self.settings.iflag & INLCR != 0 => b'\r',
             byte => byte,
         };
+        if self.settings.iflag & IXON != 0 {
+            if self.is_key(byte, VSTART) {
+                self.is_held_by_key = false;
+                return Input::Taken;
+            }
+            if self.is_key(byte, VSTOP) {
+                self.is_held_by_key = true;
+                return Input::Taken;
+            }
+            if self.settings.iflag & IXANY != 0 {
+                self.is_held_by_key = false;
+            }
+        }
         if self.does(ISIG) {
             let signals = [
                 (VINTR, Signal::Int),
@@ -302,6 +339,7 @@ impl Discipline {
                 if !self.does(NOFLSH) {
                     self.flush();
                 }
+                self.is_held_by_key = false;
                 self.show(byte, &mut echo);
                 return Input::Signal(*signal);
             }
@@ -505,6 +543,9 @@ impl Discipline {
 
     /// Returns to the settings of a new terminal, for the next session.
     pub fn end_session(&mut self) -> Option<Pid> {
+        // The next user does not know what the last one has stopped.
+        self.is_held_by_key = false;
+        self.is_held_by_program = false;
         self.set_termios(&Settings::new().to_bytes());
         self.session = None;
         self.foreground.take()

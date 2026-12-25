@@ -41,6 +41,7 @@ const EPROTONOSUPPORT: isize = -93;
 const EOPNOTSUPP: isize = -95;
 const EAFNOSUPPORT: isize = -97;
 const EADDRINUSE: isize = -98;
+const ECONNRESET: isize = -104;
 const EISCONN: isize = -106;
 const ENOTCONN: isize = -107;
 const ETOOMANYREFS: isize = -109;
@@ -52,6 +53,7 @@ const STREAM: i32 = 1;
 const DATAGRAM: i32 = 2;
 const PACKETS: i32 = 5;
 const NONBLOCK: i32 = 0o4000;
+const SET_FLAGS: i32 = 4;
 const CLOEXEC: i32 = 0o2000000;
 
 const PEEK: i32 = 2;
@@ -208,6 +210,112 @@ fn check_descriptors(checks: &mut Checks) {
         i32::from(!(last == EMFILE && count > 1000))
     });
     checks.is("a limit for open files", status as isize, 0);
+}
+
+fn check_pipe_sizes(checks: &mut Checks) {
+    const SET_SIZE: i32 = 1031;
+    const GET_SIZE: i32 = 1032;
+    let ends = pipe();
+    let size = |fd| sys::fcntl(fd, GET_SIZE, 0);
+    checks.is("the size of a pipe", size(ends[0]), 65_536);
+    checks.is("a smaller one", sys::fcntl(ends[1], SET_SIZE, 1), 4096);
+    checks.is("both ends know it", size(ends[0]), 4096);
+    let _ = sys::fcntl(ends[1], SET_FLAGS, (1 | NONBLOCK) as isize);
+    checks.is("it is full earlier", write(ends[1], &[1; 5000]), 4096);
+    checks.is("and takes no more", write(ends[1], &[1]), EAGAIN);
+    let larger = sys::fcntl(ends[0], SET_SIZE, 10_000);
+    checks.is("a larger one is a power of two", larger, 16_384);
+    checks.is("it takes more", write(ends[1], &[1; 5000]), 5000);
+    let smaller = sys::fcntl(ends[0], SET_SIZE, 4096);
+    checks.is("not smaller than what it holds", smaller, EBUSY);
+    checks.is(
+        "not too large",
+        sys::fcntl(ends[0], SET_SIZE, 1 << 30),
+        EPERM,
+    );
+    checks.is("nor negative", sys::fcntl(ends[0], SET_SIZE, -1), EINVAL);
+    let other = socket(AF_UNIX, STREAM);
+    checks.is("only pipes have one", size(other), EBADF);
+    let _ = sys::close(other);
+    close(ends);
+}
+
+/// `splice`, `tee`, and `vmsplice`.
+fn check_moving(checks: &mut Checks) {
+    let file = sys::memfd_create(c"moving".as_ptr().cast(), 0) as i32;
+    let _ = write(file, b"0123456789");
+    let ends = pipe();
+    let other = pipe();
+    let sockets = pair(STREAM);
+    let to_pipe =
+        |offset: &mut u64, len| sys::splice((file, Some(offset)), (ends[1], None), len, 0);
+
+    let mut offset = 2;
+    checks.is("from a file to a pipe", to_pipe(&mut offset, 4), 4);
+    checks.is("the offset moves", offset as isize, 6);
+    checks.is("tee", sys::tee(ends[0], other[1], 100, 0), 4);
+    checks.that("copies", gets(other[0], b"2345"));
+    let moved = sys::splice((ends[0], None), (sockets[0], None), 3, 0);
+    checks.is("from a pipe to a socket", moved, 3);
+    checks.that("the socket gets it", gets(sockets[1], b"234"));
+    checks.that("the rest is still there", gets(ends[0], b"5"));
+
+    let _ = write(sockets[1], b"abc");
+    let moved = sys::splice((sockets[0], None), (ends[1], None), 100, 0);
+    checks.is("from a socket to a pipe", moved, 3);
+    let moved = sys::splice((ends[0], None), (other[1], None), 100, 0);
+    checks.is("between pipes", moved, 3);
+    let mut offset = 1;
+    let moved = sys::splice((other[0], None), (file, Some(&mut offset)), 100, 0);
+    checks.is("from a pipe to a file", moved, 3);
+    checks.is("its offset moves, too", offset as isize, 4);
+    let mut text = [0; 6];
+    let _ = sys::lseek(file, 0, 0);
+    let _ = sys::read(file, &mut text);
+    let _ = sys::lseek(file, 0, 2);
+    checks.that("the file has it", text == *b"0abc45");
+    checks.is("at the end of the file", to_pipe(&mut 10, 5), 0);
+
+    let mut memory = *b"memory";
+    checks.is("from memory", sys::vmsplice(ends[1], &mut memory, 0), 6);
+    let mut found = [0; 9];
+    checks.is("into memory", sys::vmsplice(ends[0], &mut found, 0), 6);
+    checks.that("the same bytes", found[..6] == memory);
+
+    const IMPATIENT: u32 = 2;
+    let empty = sys::splice((ends[0], None), (file, None), 5, IMPATIENT);
+    checks.is("does not wait", empty, EAGAIN);
+    checks.is(
+        "nor does tee",
+        sys::tee(ends[0], other[1], 5, IMPATIENT),
+        EAGAIN,
+    );
+    // What does not fit goes back.
+    let _ = sys::fcntl(sockets[0], SET_FLAGS, (2 | NONBLOCK) as isize);
+    while write(sockets[0], &[0; 4096]) > 0 {}
+    let _ = write(ends[1], b"stays");
+    let moved = sys::splice((ends[0], None), (sockets[0], None), 100, 0);
+    checks.is("into a full socket", moved, EAGAIN);
+    checks.that("loses nothing", gets(ends[0], b"stays"));
+
+    let no_pipe = sys::splice((file, None), (sockets[1], None), 5, 0);
+    checks.is("without a pipe", no_pipe, EINVAL);
+    let with_offset = sys::splice((ends[0], Some(&mut 0)), (file, None), 5, 0);
+    checks.is("an offset in a pipe", with_offset, ESPIPE);
+    let wrong_end = sys::splice((file, None), (ends[0], None), 5, 0);
+    checks.is("into the wrong end", wrong_end, EBADF);
+    let flags = sys::splice((file, None), (ends[1], None), 5, 1 << 10);
+    checks.is("unknown flags", flags, EINVAL);
+    checks.is("tee without a pipe", sys::tee(file, ends[1], 5, 0), EINVAL);
+    checks.is(
+        "vmsplice without one",
+        sys::vmsplice(file, &mut memory, 0),
+        EBADF,
+    );
+    close(ends);
+    close(other);
+    close(sockets);
+    let _ = sys::close(file);
 }
 
 fn check_counters(checks: &mut Checks) {
@@ -1654,6 +1762,18 @@ fn check_options(checks: &mut Checks) {
     let client = socket(AF_INET, STREAM);
     let _ = sys::connect(client, &local(port));
     let server = sys::accept4(listener, 0) as i32;
+    // One that does not linger is gone at once, and the other side hears of it.
+    let hasty = socket(AF_INET, STREAM);
+    let _ = sys::connect(hasty, &local(port));
+    let other = sys::accept4(listener, 0) as i32;
+    let value = [1i32, 0].map(i32::to_le_bytes);
+    let result = set_option(hasty, 1, 13, value.as_flattened());
+    checks.is("SO_LINGER", result, 0);
+    checks.is("is too short", set_option(hasty, 1, 13, &[1; 4]), EINVAL);
+    let _ = sys::close(hasty);
+    checks.is("resets the connection", read(other), ECONNRESET);
+    let _ = sys::close(other);
+
     // The side that closes first waits for late packets.
     for fd in [listener, server, client] {
         let _ = sys::close(fd);
@@ -1685,6 +1805,21 @@ fn check_options(checks: &mut Checks) {
         set_option(datagrams, 6, 1, &1i32.to_le_bytes()),
         -95,
     );
+    for (level, name, usual, title) in [
+        (1, 9, 0, "SO_KEEPALIVE"),
+        (1, 6, 0, "SO_BROADCAST"),
+        (6, 4, 7200, "TCP_KEEPIDLE"),
+        (6, 5, 75, "TCP_KEEPINTVL"),
+        (6, 6, 9, "TCP_KEEPCNT"),
+    ] {
+        let before = option(sharing, level, name);
+        let _ = set_option(sharing, level, name, &1i32.to_le_bytes());
+        let after = option(sharing, level, name);
+        checks.that(title, (before, after) == (Some(usual), Some(1)));
+    }
+    let quick = set_option(sharing, 6, 12, &0i32.to_le_bytes());
+    checks.is("TCP_QUICKACK", quick, 0);
+    checks.that("is remembered", option(sharing, 6, 12) == Some(0));
     checks.is("too short", set_option(sharing, 1, 2, &[1]), EINVAL);
     checks.is(
         "no such option",
@@ -1692,6 +1827,61 @@ fn check_options(checks: &mut Checks) {
         ENOPROTOOPT,
     );
     close([sharing, datagrams]);
+}
+
+/// Sockets of one user that share a port, with `SO_REUSEPORT`.
+fn check_teams(checks: &mut Checks) {
+    let port = 18_204;
+    let member = |kind| {
+        let fd = socket(AF_INET, kind);
+        let _ = set_option(fd, 1, 15, &1i32.to_le_bytes());
+        fd
+    };
+    let team = [member(STREAM), member(STREAM)];
+    checks.that("SO_REUSEPORT", option(team[0], 1, 15) == Some(1));
+    for fd in team {
+        checks.is("a team shares a port", sys::bind(fd, &local(port)), 0);
+    }
+    for fd in team {
+        checks.is("and all listen", sys::listen(fd, 64), 0);
+    }
+    let alone = socket(AF_INET, STREAM);
+    let result = sys::bind(alone, &local(port));
+    checks.is("others may not", result, EADDRINUSE);
+    let _ = sys::close(alone);
+    let stranger = status_of(|| {
+        let _ = sys::setresuid(1234, 1234, 1234);
+        let fd = member(STREAM);
+        (sys::bind(fd, &local(port)) != EADDRINUSE).into()
+    });
+    checks.is("nor other users", stranger as isize, 0);
+    let clients: Vec<i32> = (0..32)
+        .map(|_| {
+            let client = socket(AF_INET, STREAM);
+            let _ = sys::connect(client, &local(port));
+            client
+        })
+        .collect();
+    let counts = team.map(|fd| {
+        let mut count = 0;
+        while ready(fd) != 0 {
+            let _ = sys::close(sys::accept4(fd, 0) as i32);
+            count += 1;
+        }
+        count
+    });
+    checks.that(
+        &format!("both get connections ({counts:?})"),
+        counts.iter().sum::<i32>() == 32 && counts.iter().all(|count| *count > 0),
+    );
+    clients.into_iter().chain(team).for_each(|fd| {
+        let _ = sys::close(fd);
+    });
+    let team = [member(DATAGRAM), member(DATAGRAM)];
+    for fd in team {
+        checks.is("datagrams, too", sys::bind(fd, &local(port)), 0);
+    }
+    close(team);
 }
 
 fn check_internet(checks: &mut Checks) {
@@ -1832,6 +2022,8 @@ fn main(args: &[&[u8]]) -> i32 {
     let mut checks = Checks::new("ipc_check", is_verbose);
     for check in [
         check_descriptors,
+        check_pipe_sizes,
+        check_moving,
         check_counters,
         check_timers,
         check_watching,
@@ -1847,6 +2039,7 @@ fn main(args: &[&[u8]]) -> i32 {
         check_datagrams,
         check_passing,
         check_options,
+        check_teams,
         check_internet,
         check_load,
     ] {

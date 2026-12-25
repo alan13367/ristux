@@ -5,7 +5,10 @@ use alloc::{string::String, sync::Arc};
 use super::*;
 use crate::fs::{
     At, ByteRange, File, LockKind, LockOwner, NewContent, NewTimes, NodeKind, Notices, OpenOptions,
-    Record, SetTimes, Stat, VfsError, VolumeStats, counter::Counter, special::Special,
+    Record, SetTimes, Stat, VfsError, VolumeStats,
+    counter::Counter,
+    pipe::{self, Pipe},
+    special::Special,
 };
 use crate::security::Access;
 
@@ -317,7 +320,7 @@ pub(super) fn write(fd: usize, buf: usize, len: usize) -> Result<u64, i64> {
 
 /// Writes something that the kernel has. Fewer bytes than that mean that something went
 /// wrong after them.
-fn write_bytes(file: &File, data: &[u8]) -> Result<usize, i64> {
+pub(super) fn write_bytes(file: &File, data: &[u8]) -> Result<usize, i64> {
     if file.is_socket() {
         return sockets::write_bytes(file, data);
     }
@@ -612,6 +615,166 @@ pub(super) fn sendfile(
     Ok(sent as u64)
 }
 
+/// Flags of `splice` and its relatives. Only one of them changes something.
+const SPLICE_NONBLOCK: u32 = 2;
+const SPLICE_FLAGS: u32 = 0xf;
+
+/// Runs something with a pipe. With nothing to do, it waits if it may.
+fn use_pipe<T>(
+    file: &File,
+    is_impatient: bool,
+    mut action: impl FnMut(&mut Pipe) -> fs::FsResult<T>,
+) -> Result<T, i64> {
+    let mut run = || file.with_pipe(&mut action);
+    let result = match run() {
+        Err(VfsError::WouldBlock) if !is_impatient => waiting::wait_for_file(file, run)?,
+        result => result,
+    };
+    result.map_err(write_errno)
+}
+
+/// How much more fits into a pipe, after waiting for that.
+fn wait_for_room(file: &File, is_impatient: bool) -> Result<usize, i64> {
+    use_pipe(file, is_impatient, |pipe| {
+        if pipe.readers == 0 {
+            return Err(VfsError::BrokenPipe);
+        }
+        match pipe.has_space() {
+            true => Ok(pipe.room()),
+            false => Err(VfsError::WouldBlock),
+        }
+    })
+}
+
+fn can_read(file: &File) -> bool {
+    const WRITE_ONLY: u32 = 1;
+    file.status_flags() & O_ACCMODE != WRITE_ONLY
+}
+
+fn can_write(file: &File) -> bool {
+    file.status_flags() & O_ACCMODE != 0
+}
+
+/// Moves data between a pipe and something else, as often as it is there at once.
+pub(super) fn splice(
+    (fd_in, offset_in): (usize, usize),
+    (fd_out, offset_out): (usize, usize),
+    len: usize,
+    flags: u32,
+) -> Result<u64, i64> {
+    if flags & !SPLICE_FLAGS != 0 {
+        return Err(EINVAL);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    let (input, output) = (file(fd_in)?, file(fd_out)?);
+    if !can_read(&input) || !can_write(&output) {
+        return Err(EBADF);
+    }
+    let (from_pipe, to_pipe) = (input.is_pipe(), output.is_pipe());
+    if from_pipe && offset_in != 0 || to_pipe && offset_out != 0 {
+        return Err(ESPIPE);
+    }
+    let is_impatient =
+        |file: &File| flags & SPLICE_NONBLOCK != 0 || file.status_flags() & O_NONBLOCK != 0;
+    let len = len.min(COPY_BUFFER);
+    if to_pipe {
+        let room = wait_for_room(&output, is_impatient(&output))?;
+        let mut buffer = fs::node::buffer(len.min(room)).map_err(errno)?;
+        if from_pipe {
+            let count = use_pipe(&input, is_impatient(&input), |pipe| pipe.read(&mut buffer))?;
+            return write_bytes(&output, &buffer[..count]).map(|count| count as u64);
+        }
+        if input.is_seekable() {
+            let from = position(&input, offset_in)?;
+            let count = input.read_at(from, &mut buffer).map_err(errno)?;
+            let count = write_bytes(&output, &buffer[..count])?;
+            set_position(&input, offset_in, from + count as u64)?;
+            return Ok(count as u64);
+        }
+        if offset_in != 0 {
+            return Err(ESPIPE);
+        }
+        let count = match input.is_socket() {
+            true => sockets::read_bytes(&input, &mut buffer)?,
+            false => {
+                let mut read = || input.read(&mut buffer);
+                let result = match read() {
+                    Err(VfsError::WouldBlock) if input.status_flags() & O_NONBLOCK == 0 => {
+                        waiting::wait_for_file(&input, read)?
+                    }
+                    result => result,
+                };
+                result.map_err(errno)?
+            }
+        };
+        return write_bytes(&output, &buffer[..count]).map(|count| count as u64);
+    }
+    if !from_pipe || output.status_flags() & O_APPEND != 0 {
+        return Err(EINVAL);
+    }
+    let to = match offset_out {
+        0 => None,
+        _ if !output.is_seekable() => return Err(ESPIPE),
+        offset => Some(position(&output, offset)?),
+    };
+    let mut buffer = fs::node::buffer(len).map_err(errno)?;
+    let count = use_pipe(&input, is_impatient(&input), |pipe| pipe.read(&mut buffer))?;
+    let data = &buffer[..count];
+    let written = match to {
+        Some(to) => output.write_at(to, data).map_err(errno),
+        None => write_bytes(&output, data),
+    };
+    // What did not fit stays in the pipe.
+    let rest = &data[written.as_ref().map_or(0, |written| *written)..];
+    if !rest.is_empty() {
+        input.with_pipe(|pipe| pipe.put_back(rest)).map_err(errno)?;
+    }
+    let written = written?;
+    if let Some(to) = to {
+        set_position(&output, offset_out, to + written as u64)?;
+    }
+    Ok(written as u64)
+}
+
+/// Copies what is in a pipe to another one, and leaves it there.
+pub(super) fn tee(fd_in: usize, fd_out: usize, len: usize, flags: u32) -> Result<u64, i64> {
+    if flags & !SPLICE_FLAGS != 0 {
+        return Err(EINVAL);
+    }
+    let (input, output) = (file(fd_in)?, file(fd_out)?);
+    if !can_read(&input) || !can_write(&output) {
+        return Err(EBADF);
+    }
+    if !input.is_pipe() || !output.is_pipe() {
+        return Err(EINVAL);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    let is_impatient = flags & SPLICE_NONBLOCK != 0;
+    let room = wait_for_room(&output, is_impatient)?;
+    let mut buffer = fs::node::buffer(len.min(room).min(COPY_BUFFER)).map_err(errno)?;
+    let count = use_pipe(&input, is_impatient, |pipe| pipe.peek(&mut buffer))?;
+    write_bytes(&output, &buffer[..count]).map(|count| count as u64)
+}
+
+/// Copies memory into a pipe, or from it.
+pub(super) fn vmsplice(fd: usize, parts: usize, count: usize, flags: u32) -> Result<u64, i64> {
+    if flags & !SPLICE_FLAGS != 0 {
+        return Err(EINVAL);
+    }
+    let file = file(fd)?;
+    if !file.is_pipe() {
+        return Err(EBADF);
+    }
+    match can_write(&file) {
+        true => writev(fd, parts, count, None),
+        false => readv(fd, parts, count, None),
+    }
+}
+
 /// Reserves space for a part of a file, or gives it back.
 pub(super) fn fallocate(fd: usize, mode: i32, offset: i64, len: i64) -> Result<u64, i64> {
     const KEEP_SIZE: i32 = 1;
@@ -836,6 +999,8 @@ pub(super) fn fcntl(fd: usize, cmd: i32, arg: u64) -> Result<u64, i64> {
     const F_OFD_SETLK: i32 = 37;
     const F_OFD_SETLKW: i32 = 38;
     const F_DUPFD_CLOEXEC: i32 = 1030;
+    const F_SETPIPE_SZ: i32 = 1031;
+    const F_GETPIPE_SZ: i32 = 1032;
     const F_ADD_SEALS: i32 = 1033;
     const F_GET_SEALS: i32 = 1034;
     const ALL_SEALS: u32 = fs::SEAL_SEALS
@@ -860,6 +1025,22 @@ pub(super) fn fcntl(fd: usize, cmd: i32, arg: u64) -> Result<u64, i64> {
                 .map(|fd| fd as u64)
                 .map_err(errno)
         }
+        F_SETPIPE_SZ => {
+            let size = usize::try_from(arg as u32).map_err(|_| EINVAL)?;
+            if size > i32::MAX as usize {
+                return Err(EINVAL);
+            }
+            if size > pipe::LARGEST {
+                return Err(EPERM);
+            }
+            let size = file
+                .with_pipe(|pipe| Ok(pipe.resize(size)))
+                .map_err(errno)?;
+            size.map(|size| size as u64).ok_or(EBUSY)
+        }
+        F_GETPIPE_SZ => file
+            .with_pipe(|pipe| Ok(pipe.capacity() as u64))
+            .map_err(errno),
         F_ADD_SEALS if arg & !u64::from(ALL_SEALS) != 0 => Err(EINVAL),
         F_ADD_SEALS => done(file.add_seals(arg as u32)),
         F_GET_SEALS => file.seals().map(u64::from).map_err(errno),
@@ -1523,16 +1704,34 @@ pub(super) fn umount(target_ptr: usize, flags: i32) -> Result<u64, i64> {
 
 // Programs
 
+/// Finds the program for `execveat`, and how a script can open itself.
+pub(super) fn program_at(dirfd: i32, path_ptr: usize, flags: i32) -> Result<(Target, String), i64> {
+    check_flags(flags, AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)?;
+    let program = target(dirfd, path_ptr, flags)?;
+    let name = match program.path.as_str() {
+        "" => alloc::format!("/dev/fd/{dirfd}"),
+        path if dirfd == AT_FDCWD || path.starts_with('/') => String::from(path),
+        path => alloc::format!("/dev/fd/{dirfd}/{path}"),
+    };
+    if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        let stat = fs::stat(program.at(), false, user()).map_err(errno)?;
+        if stat.info.kind == NodeKind::Symlink {
+            return Err(ELOOP);
+        }
+    }
+    Ok((program, name))
+}
+
 /// Finds the program for `execve`. Unlike Linux, a name without `/` is searched
 /// in the directories of `PATH`.
-pub(super) fn program(path_ptr: usize, env: &[String]) -> Result<Target, i64> {
+pub(super) fn program(path_ptr: usize, env: &[Vec<u8>]) -> Result<Target, i64> {
     let name = target(AT_FDCWD, path_ptr, 0)?;
     if name.path.contains('/') {
         return Ok(name);
     }
     let directories = env
         .iter()
-        .find_map(|entry| entry.strip_prefix("PATH="))
+        .find_map(|entry| core::str::from_utf8(entry.strip_prefix(b"PATH=")?).ok())
         .unwrap_or("/bin");
     for directory in directories.split(':') {
         let path = match directory {

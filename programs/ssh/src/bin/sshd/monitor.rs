@@ -64,7 +64,7 @@ pub mod kind {
 const MOST_CONNECTS: usize = 32;
 /// After something wrong, so that nobody can try many passwords.
 const PAUSE: Duration = Duration::from_secs(1);
-const SAFE_PATH: &str = "/bin";
+const SAFE_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 pub fn account() -> Option<Account> {
     Account::by_name(USER)

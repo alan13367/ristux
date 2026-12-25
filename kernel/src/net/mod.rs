@@ -9,6 +9,7 @@ mod datagram;
 mod dhcp;
 mod interface;
 mod links;
+pub mod questions;
 pub mod report;
 pub mod socket;
 mod tcp;
@@ -38,6 +39,19 @@ const MAX_ROUNDS: usize = 64;
 
 pub use interface::USUAL_HOPS;
 pub use links::{Card, Change, ChangeError};
+
+/// Spreads what arrives over the sockets that share a port: the one with the best number gets it,
+/// which always is the same one for the same sender.
+fn turn(id: usize, from: SocketAddress) -> u32 {
+    let [a, b, c, d] = from.ip.0;
+    let [e, f] = from.port.to_be_bytes();
+    let bytes = [a, b, c, d, e, f].into_iter().chain(id.to_le_bytes());
+    let mixed = bytes.fold(0x811c_9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    // The last bytes would hardly change the upper bits otherwise.
+    (mixed ^ mixed >> 15).wrapping_mul(0x2c1b_3c6d)
+}
 
 static NETWORK: SpinLock<Network> = SpinLock::new(Network::new());
 

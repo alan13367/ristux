@@ -179,7 +179,7 @@ impl Environment {
 }
 
 /// Where programs of the system are, and nothing that a user could have put there.
-pub const SAFE_PATH: &[u8] = b"/bin";
+pub const SAFE_PATH: &[u8] = b"/usr/local/bin:/usr/bin:/bin";
 
 /// Runs a program as a user. Returns only if that fails.
 pub fn run_as(account: &Account, program: &[u8], args: &[&[u8]], environment: &Environment) {

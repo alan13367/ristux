@@ -28,8 +28,8 @@ is "help" "$(help shift)" "shift: shift [N]
 has "man -k" "$(man -k power_cuts)" "roadmap"
 man no_such_thing 2>/dev/null; is "man of nothing" $? 16
 is "help changes nothing" "$(cd /tmp && man touch >/dev/null; ls -- --help 2>/dev/null)" ""
-hint=$(python3 x.py 2>&1); is "a missing command" $? 127
-has "what to use instead" "$hint" "There is no Python"
+hint=$(node x.js 2>&1); is "a missing command" $? 127
+has "what to use instead" "$hint" "There is no JavaScript"
 is "an unknown command" "$(nothing_here 2>&1 | wc -l)" 1
 
 # Crashes

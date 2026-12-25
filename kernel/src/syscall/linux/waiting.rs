@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     fs::{special::Special, timer::Timer, watch::Watch},
     net::socket::SocketError,
-    process::AlarmTimes,
+    process::{AlarmTimes, CpuAlarm},
     sched::{self, Event, WaitError},
     signal::Signal,
     time::{NANOS, uptime_nanos},
@@ -692,13 +692,16 @@ const ITIMER_SIZE: usize = 32;
 const MICROS: u64 = 1_000_000;
 
 pub(super) fn getitimer(which: i32, value: usize) -> Result<u64, i64> {
-    check_timer(which)?;
-    write_alarm(value, process::alarm())?;
+    let times = match cpu_timer(which)? {
+        Some(kind) => process::cpu_alarm(kind),
+        None => process::alarm(),
+    };
+    write_alarm(value, times)?;
     Ok(0)
 }
 
 pub(super) fn setitimer(which: i32, new: usize, old: usize) -> Result<u64, i64> {
-    check_timer(which)?;
+    let kind = cpu_timer(which)?;
     if old != 0 {
         uaccess::check_write(old, ITIMER_SIZE)?;
     }
@@ -709,20 +712,26 @@ pub(super) fn setitimer(which: i32, new: usize, old: usize) -> Result<u64, i64> 
             left: read_duration(new + ITIMER_SIZE / 2, MICROS)?,
         },
     };
-    let previous = process::set_alarm(new);
+    let previous = match kind {
+        Some(kind) => process::set_cpu_alarm(kind, new),
+        None => process::set_alarm(new),
+    };
     if old != 0 {
         write_alarm(old, previous)?;
     }
     Ok(0)
 }
 
-/// Only the timer that measures real time exists.
-fn check_timer(which: i32) -> Result<(), i64> {
+/// Which time on a CPU a timer counts, or nothing if it counts real time.
+fn cpu_timer(which: i32) -> Result<Option<CpuAlarm>, i64> {
     const ITIMER_REAL: i32 = 0;
-    if which == ITIMER_REAL {
-        Ok(())
-    } else {
-        Err(EINVAL)
+    const ITIMER_VIRTUAL: i32 = 1;
+    const ITIMER_PROF: i32 = 2;
+    match which {
+        ITIMER_REAL => Ok(None),
+        ITIMER_VIRTUAL => Ok(Some(CpuAlarm::Virtual)),
+        ITIMER_PROF => Ok(Some(CpuAlarm::Profile)),
+        _ => Err(EINVAL),
     }
 }
 

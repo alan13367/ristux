@@ -171,6 +171,10 @@ pub const NR_EPOLL_CREATE1: usize = 291;
 pub const NR_PAUSE: usize = 34;
 pub const NR_GETITIMER: usize = 36;
 pub const NR_ALARM: usize = 37;
+const NR_SPLICE: usize = 275;
+const NR_TEE: usize = 276;
+const NR_VMSPLICE: usize = 278;
+const NR_EXECVEAT: usize = 322;
 pub const NR_SETITIMER: usize = 38;
 pub const NR_SETREUID: usize = 113;
 pub const NR_GETPGID: usize = 121;
@@ -1738,9 +1742,73 @@ pub fn fcntl_lock(fd: i32, command: i32, lock: &mut Flock) -> isize {
 }
 
 pub fn setitimer(interval: u64, first: u64) -> isize {
+    set_timer(0, interval, first)
+}
+
+/// Sets one of the three timers of a program: for real time, or for time on a CPU.
+pub fn set_timer(which: i32, interval: u64, first: u64) -> isize {
     let parts = |micros: u64| [micros / 1_000_000, micros % 1_000_000];
     let value = [parts(interval), parts(first)];
-    unsafe { syscall3(NR_SETITIMER, 0, value.as_ptr() as usize, 0) }
+    unsafe { syscall3(NR_SETITIMER, which as usize, value.as_ptr() as usize, 0) }
+}
+
+/// Moves data between a pipe and something else.
+pub fn splice(
+    (from, from_offset): (i32, Option<&mut u64>),
+    (to, to_offset): (i32, Option<&mut u64>),
+    len: usize,
+    flags: u32,
+) -> isize {
+    let place =
+        |offset: Option<&mut u64>| offset.map_or(0, |offset| ptr::from_mut(offset) as usize);
+    unsafe {
+        syscall6(
+            NR_SPLICE,
+            from as usize,
+            place(from_offset),
+            to as usize,
+            place(to_offset),
+            len,
+            flags as usize,
+        )
+    }
+}
+
+pub fn tee(from: i32, to: i32, len: usize, flags: u32) -> isize {
+    unsafe { syscall4(NR_TEE, from as usize, to as usize, len, flags as usize) }
+}
+
+/// Copies one piece of memory into a pipe, or fills it from there.
+pub fn vmsplice(pipe: i32, memory: &mut [u8], flags: u32) -> isize {
+    let part = [memory.as_mut_ptr() as usize, memory.len()];
+    unsafe {
+        syscall4(
+            NR_VMSPLICE,
+            pipe as usize,
+            part.as_ptr() as usize,
+            1,
+            flags as usize,
+        )
+    }
+}
+
+pub fn execveat(
+    directory: i32,
+    path: *const u8,
+    argv: *const *const u8,
+    envp: *const *const u8,
+    flags: i32,
+) -> isize {
+    unsafe {
+        syscall5(
+            NR_EXECVEAT,
+            directory as usize,
+            path as usize,
+            argv as usize,
+            envp as usize,
+            flags as usize,
+        )
+    }
 }
 
 /// What a timer of a program does when it runs out.
@@ -1805,8 +1873,13 @@ pub fn timer_delete(timer: i32) -> isize {
 
 /// Returns the interval and what is left, in microseconds.
 pub fn getitimer() -> (u64, u64) {
+    timer_left(0)
+}
+
+/// The same for any of the three timers.
+pub fn timer_left(which: i32) -> (u64, u64) {
     let mut value = [[0u64; 2]; 2];
-    let _ = unsafe { syscall2(NR_GETITIMER, 0, value.as_mut_ptr() as usize) };
+    let _ = unsafe { syscall2(NR_GETITIMER, which as usize, value.as_mut_ptr() as usize) };
     let [interval, left] = value.map(|[seconds, micros]| seconds * 1_000_000 + micros);
     (interval, left)
 }

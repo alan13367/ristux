@@ -7,6 +7,7 @@ use crate::{
     fs::{NodeKind, special::Special},
     net::{
         Ipv4Addr, SocketAddress,
+        questions::Questions,
         socket::{Socket, SocketError, SocketType},
         unix,
     },
@@ -15,6 +16,8 @@ use crate::{
 
 const AF_UNIX: i32 = 1;
 const AF_INET: i32 = 2;
+const AF_NETLINK: i32 = 16;
+const NETLINK_ADDRESS: usize = 12;
 const SOCK_STREAM: i32 = 1;
 const SOCK_DGRAM: i32 = 2;
 const SOCK_RAW: i32 = 3;
@@ -29,18 +32,21 @@ const IPPROTO_ICMP: i32 = 1;
 const IPPROTO_TCP: i32 = 6;
 const IPPROTO_UDP: i32 = 17;
 const TCP_NODELAY: i32 = 1;
+const TCP_QUICKACK: i32 = 12;
 const TCP_KEEPIDLE: i32 = 4;
 const TCP_KEEPINTVL: i32 = 5;
 const TCP_KEEPCNT: i32 = 6;
 
 const SOL_SOCKET: i32 = 1;
 const SO_REUSEADDR: i32 = 2;
+const SO_REUSEPORT: i32 = 15;
 const SO_TYPE: i32 = 3;
 const SO_ERROR: i32 = 4;
 const SO_BROADCAST: i32 = 6;
 const SO_SNDBUF: i32 = 7;
 const SO_RCVBUF: i32 = 8;
 const SO_KEEPALIVE: i32 = 9;
+const SO_LINGER: i32 = 13;
 const SO_PEERCRED: i32 = 17;
 const SO_RCVTIMEO: i32 = 20;
 const SO_SNDTIMEO: i32 = 21;
@@ -73,9 +79,11 @@ const MAX_TRANSFER: usize = 256 * 1024;
 const MAX_ADDRESS: usize = 110;
 const INTERNET_ADDRESS: usize = 16;
 
-enum Address {
+pub(super) enum Address {
     Internet(SocketAddress),
     Unix(unix::Address),
+    /// The number of a program at one end of a netlink socket. The kernel has 0.
+    Netlink(u32),
 }
 
 /// A buffer of a program: address and length.
@@ -137,6 +145,7 @@ macro_rules! on_socket {
         match $file.special() {
             Some(Special::Internet($internet)) => $first,
             Some(Special::Unix($unix)) => $second,
+            Some(Special::Questions(_)) => return Err(EOPNOTSUPP),
             _ => return Err(ENOTSOCK),
         }
     };
@@ -196,11 +205,15 @@ fn read_address(ptr: usize, len: usize) -> Result<Address, i64> {
                 _ => {
                     let end = name.iter().position(|byte| *byte == 0);
                     let name = &name[..end.unwrap_or(name.len())];
-                    let name = core::str::from_utf8(name).map_err(|_| EINVAL)?;
+                    let name = core::str::from_utf8(name).map_err(|_| EILSEQ)?;
                     unix::Address::Path(String::from(name))
                 }
             }))
         }
+        AF_NETLINK if len >= NETLINK_ADDRESS => Ok(Address::Netlink(u32::from_le_bytes([
+            bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))),
+        AF_NETLINK => Err(EINVAL),
         _ => Err(EAFNOSUPPORT),
     }
 }
@@ -208,14 +221,14 @@ fn read_address(ptr: usize, len: usize) -> Result<Address, i64> {
 fn read_internet_address(ptr: usize, len: usize) -> Result<SocketAddress, i64> {
     match read_address(ptr, len)? {
         Address::Internet(address) => Ok(address),
-        Address::Unix(_) => Err(EAFNOSUPPORT),
+        _ => Err(EAFNOSUPPORT),
     }
 }
 
 fn read_unix_address(ptr: usize, len: usize) -> Result<unix::Address, i64> {
     match read_address(ptr, len)? {
         Address::Unix(address) => Ok(address),
-        Address::Internet(_) => Err(EINVAL),
+        _ => Err(EINVAL),
     }
 }
 
@@ -228,6 +241,12 @@ impl Address {
                 bytes.extend_from_slice(&address.port.to_be_bytes());
                 bytes.extend_from_slice(&address.ip.0);
                 bytes.resize(INTERNET_ADDRESS, 0);
+            }
+            Self::Netlink(port) => {
+                bytes.extend_from_slice(&(AF_NETLINK as u16).to_le_bytes());
+                bytes.extend_from_slice(&[0; 2]);
+                bytes.extend_from_slice(&port.to_le_bytes());
+                bytes.resize(NETLINK_ADDRESS, 0);
             }
             Self::Unix(address) => {
                 bytes.extend_from_slice(&(AF_UNIX as u16).to_le_bytes());
@@ -328,6 +347,16 @@ pub(super) fn socket(domain: i32, kind: i32, protocol: i32) -> Result<u64, i64> 
     let flags = kind & !SOCK_TYPE_MASK;
     let kind = kind & SOCK_TYPE_MASK;
     let special = match domain {
+        AF_NETLINK => {
+            if !matches!(kind, SOCK_RAW | SOCK_DGRAM) {
+                return Err(ESOCKTNOSUPPORT);
+            }
+            // The others are about things that this system does not have.
+            if protocol != netlink::ROUTES {
+                return Err(EPROTONOSUPPORT);
+            }
+            Special::Questions(Arc::new(Questions::new()))
+        }
         AF_UNIX if protocol == 0 || protocol == AF_UNIX => {
             Special::Unix(unix::Socket::new(unix_kind(kind)?))
         }
@@ -379,6 +408,9 @@ pub(super) fn socketpair(domain: i32, kind: i32, protocol: i32, output: usize) -
 
 pub(super) fn bind(fd: usize, addr: usize, len: usize) -> Result<u64, i64> {
     let file = socket_file(fd)?;
+    if let Some(Special::Questions(questions)) = file.special() {
+        return netlink::bind(questions, &read_address(addr, len)?);
+    }
     on_socket!(file,
         socket => {
             let address = read_internet_address(addr, len)?;
@@ -397,8 +429,9 @@ fn bind_unix(socket: &Arc<unix::Socket>, address: unix::Address) -> Result<(), i
     if socket.has_name() {
         return Err(EINVAL);
     }
+    let mut place = None;
     let key = match &address {
-        unix::Address::Unnamed => return Err(EINVAL),
+        unix::Address::Unnamed => return bind_to_any_name(socket),
         unix::Address::Abstract(name) => {
             unix::Key::Abstract(process::current_sandbox(), name.clone())
         }
@@ -416,12 +449,31 @@ fn bind_unix(socket: &Arc<unix::Socket>, address: unix::Address) -> Result<(), i
                 VfsError::AlreadyExists => EADDRINUSE,
                 err => files::errno(err),
             })?;
-            let stat = fs::stat(target.at(), false, context.credentials).map_err(files::errno)?;
+            let file = fs::hold(target.at(), context.credentials).map_err(files::errno)?;
+            let stat = file.stat().map_err(files::errno)?;
+            place = Some(file);
             unix::Key::Node(stat.device, stat.info.ino)
         }
     };
     let maker = process::current_sandbox();
-    socket.bind(key, address, maker).map_err(errno)
+    socket.bind(key, address, maker, place).map_err(errno)
+}
+
+/// Gives a socket an abstract name that nobody uses, with five digits as on Linux.
+fn bind_to_any_name(socket: &Arc<unix::Socket>) -> Result<(), i64> {
+    const TRIES: usize = 64;
+    let place = process::current_sandbox();
+    for _ in 0..TRIES {
+        let mut number = [0; 4];
+        crate::entropy::fill_random(&mut number);
+        let name = alloc::format!("{:05x}", u32::from_le_bytes(number) >> 12).into_bytes();
+        let key = unix::Key::Abstract(place, name.clone());
+        match socket.bind(key, unix::Address::Abstract(name), place, None) {
+            Err(SocketError::AddressInUse) => {}
+            result => return result.map_err(errno),
+        }
+    }
+    Err(EADDRINUSE)
 }
 
 pub(super) fn listen(fd: usize, backlog: i32) -> Result<u64, i64> {
@@ -511,6 +563,11 @@ pub(super) fn shutdown(fd: usize, how: i32) -> Result<u64, i64> {
 
 pub(super) fn getsockname(fd: usize, addr: usize, len_ptr: usize) -> Result<u64, i64> {
     let file = socket_file(fd)?;
+    if let Some(Special::Questions(questions)) = file.special() {
+        let output = AddressOutput::new(addr, len_ptr)?.ok_or(EFAULT)?;
+        output.write(Some(&Address::Netlink(questions.port().unwrap_or(0))))?;
+        return Ok(0);
+    }
     let address = on_socket!(file,
         socket => Address::Internet(socket.local()),
         socket => Address::Unix(socket.address()),
@@ -601,11 +658,17 @@ fn send_all(file: &File, source: Data, sent: &Sent) -> Result<u64, i64> {
     let is_impatient = is_nonblocking(file) || sent.flags & MSG_DONTWAIT != 0;
     let timeout = timeouts(file)?.1;
     let len = source.len()?;
+    if let Some(Special::Questions(questions)) = file.special() {
+        if len > netlink::LONGEST {
+            return Err(EMSGSIZE);
+        }
+        return netlink::ask(questions, &source.read(0)?);
+    }
     on_socket!(file,
         socket => {
             let target = match &sent.target {
                 Some(Address::Internet(address)) => Some(*address),
-                Some(Address::Unix(_)) => return Err(EAFNOSUPPORT),
+                Some(_) => return Err(EAFNOSUPPORT),
                 None => None,
             };
             if !sent.files.is_empty() {
@@ -626,7 +689,7 @@ fn send_all(file: &File, source: Data, sent: &Sent) -> Result<u64, i64> {
         socket => {
             let target = match &sent.target {
                 Some(Address::Unix(address)) => Some(find_unix(address)?),
-                Some(Address::Internet(_)) => return Err(EINVAL),
+                Some(_) => return Err(EINVAL),
                 None => None,
             };
             let mut files = sent.files.clone();
@@ -704,6 +767,12 @@ fn skip(parts: &[Part], mut count: usize) -> Vec<Part> {
 
 pub(super) fn write(file: &File, parts: &[Part]) -> Result<u64, i64> {
     send(file, Data::Parts(parts), Sent::default())
+}
+
+/// Reads into the memory of the kernel, and waits if it may.
+pub(super) fn read_bytes(file: &File, output: &mut [u8]) -> Result<usize, i64> {
+    let timeout = timeouts(file)?.0;
+    receive_once(file, output, false, is_nonblocking(file), timeout).map(|part| part.len)
 }
 
 /// Sends something that the kernel has.
@@ -918,10 +987,11 @@ fn receive(file: &File, parts: &[Part], flags: i32) -> Result<Received, i64> {
         hops: None,
         files: Vec::new(),
     };
-    let is_stream = on_socket!(file,
-        socket => socket.kind() == SocketType::Stream,
-        socket => socket.kind() == unix::Kind::Stream,
-    );
+    let is_stream = match file.special() {
+        Some(Special::Internet(socket)) => socket.kind() == SocketType::Stream,
+        Some(Special::Unix(socket)) => socket.kind() == unix::Kind::Stream,
+        _ => false,
+    };
     if is_stream && len == 0 {
         return Ok(total);
     }
@@ -954,6 +1024,17 @@ fn receive_once(
     is_impatient: bool,
     timeout: Option<u64>,
 ) -> Result<Received, i64> {
+    if let Some(Special::Questions(questions)) = file.special() {
+        let receive = || questions.receive(output, peek);
+        let (len, full_len) = repeat(file, is_impatient, timeout, receive)?;
+        return Ok(Received {
+            len,
+            full_len,
+            from: Some(Address::Netlink(0)),
+            hops: None,
+            files: Vec::new(),
+        });
+    }
     on_socket!(file,
         socket => repeat(file, is_impatient, timeout, || {
             socket.receive(output, peek)
@@ -1087,6 +1168,9 @@ fn write_control(
 
 /// Time limits for receiving and sending, in milliseconds.
 fn timeouts(file: &File) -> Result<(Option<u64>, Option<u64>), i64> {
+    if matches!(file.special(), Some(Special::Questions(_))) {
+        return Ok((None, None));
+    }
     Ok(on_socket!(file,
         socket => socket.timeouts(),
         socket => socket.timeouts(),
@@ -1110,6 +1194,17 @@ pub(super) fn setsockopt(
         );
         return Ok(0);
     }
+    if level == SOL_SOCKET && name == SO_LINGER {
+        if len < 8 {
+            return Err(EINVAL);
+        }
+        let [a, b, c, d, seconds @ ..] = uaccess::read_array::<8>(value)?;
+        let seconds = u32::from_le_bytes(seconds);
+        if let Some(Special::Internet(socket)) = file.special() {
+            socket.change_options(|it| it.linger = ([a, b, c, d] != [0; 4]).then_some(seconds));
+        }
+        return Ok(0);
+    }
     if len < 4 {
         return Err(EINVAL);
     }
@@ -1119,6 +1214,13 @@ pub(super) fn setsockopt(
             if let Some(Special::Internet(socket)) = file.special() {
                 socket.set_shared(is_on).map_err(errno)?;
             }
+        }
+        (SOL_SOCKET, SO_REUSEPORT) => {
+            let Some(Special::Internet(socket)) = file.special() else {
+                return Err(EOPNOTSUPP);
+            };
+            let owner = is_on.then(process::current_euid);
+            socket.set_team(owner).map_err(errno)?;
         }
         (IPPROTO_IP, IP_TTL | IP_RECVTTL) => {
             let Some(Special::Internet(socket)) = file.special() else {
@@ -1135,10 +1237,26 @@ pub(super) fn setsockopt(
                 socket.set_hops(hops?).map_err(errno)?;
             }
         }
-        // The size of buffers is fixed, and the others change nothing yet.
-        (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF | SO_KEEPALIVE | SO_BROADCAST) => {}
+        // The size of buffers is fixed.
+        (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => {}
+        // These change nothing yet, but programs can ask for them.
+        (SOL_SOCKET, SO_KEEPALIVE | SO_BROADCAST) => {
+            if let Some(Special::Internet(socket)) = file.special() {
+                socket.change_options(|options| match name {
+                    SO_KEEPALIVE => options.keeps_alive = is_on,
+                    _ => options.may_broadcast = is_on,
+                });
+            }
+        }
         // Sockets hear of no errors from the network. glibc looks up no names without this.
         (IPPROTO_IP, IP_RECVERR) if matches!(file.special(), Some(Special::Internet(_))) => {}
+        // The system decides when to confirm what it got, but remembers the wish.
+        (IPPROTO_TCP, TCP_QUICKACK) => {
+            let Some(Special::Internet(socket)) = file.special() else {
+                return Err(EOPNOTSUPP);
+            };
+            socket.change_options(|options| options.is_slow_to_confirm = !is_on);
+        }
         // Nobody asks yet whether the other side is still there, as with `SO_KEEPALIVE`.
         (IPPROTO_TCP, TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT) => {
             let most = if name == TCP_KEEPCNT { 127 } else { 32_767 };
@@ -1146,6 +1264,14 @@ pub(super) fn setsockopt(
             if !(1..=most).contains(&number) {
                 return Err(EINVAL);
             }
+            let Some(Special::Internet(socket)) = file.special() else {
+                return Err(EOPNOTSUPP);
+            };
+            socket.change_options(|options| match name {
+                TCP_KEEPIDLE => options.probes.idle = number,
+                TCP_KEEPINTVL => options.probes.interval = number,
+                _ => options.probes.count = number,
+            });
         }
         (IPPROTO_TCP, TCP_NODELAY) => {
             let Some(Special::Internet(socket)) = file.special() else {
@@ -1173,6 +1299,17 @@ pub(super) fn getsockopt(
         uaccess::write_bytes(len_ptr, &(len as u32).to_le_bytes())?;
         Ok(0)
     };
+    if matches!(file.special(), Some(Special::Questions(_))) {
+        let number = match (level, name) {
+            (SOL_SOCKET, SO_TYPE) => SOCK_RAW,
+            (SOL_SOCKET, SO_DOMAIN) => AF_NETLINK,
+            (SOL_SOCKET, SO_PROTOCOL) => netlink::ROUTES,
+            (SOL_SOCKET, SO_ERROR | SO_ACCEPTCONN) => 0,
+            (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => BUFFER_SIZE,
+            _ => return Err(ENOPROTOOPT),
+        };
+        return write(&number.to_le_bytes());
+    }
     let number = match (level, name) {
         (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
             let (receiving, sending) = timeouts(&file)?;
@@ -1185,6 +1322,16 @@ pub(super) fn getsockopt(
             let mut bytes = [0; 16];
             bytes[..8].copy_from_slice(&(millis / 1000).to_le_bytes());
             bytes[8..].copy_from_slice(&(millis % 1000 * 1000).to_le_bytes());
+            return write(&bytes);
+        }
+        (SOL_SOCKET, SO_LINGER) => {
+            let linger = match file.special() {
+                Some(Special::Internet(socket)) => socket.options().linger,
+                _ => None,
+            };
+            let mut bytes = [0; 8];
+            bytes[0] = linger.is_some().into();
+            bytes[4..].copy_from_slice(&linger.unwrap_or(0).to_le_bytes());
             return write(&bytes);
         }
         (SOL_SOCKET, SO_PEERCRED) => {
@@ -1200,6 +1347,10 @@ pub(super) fn getsockopt(
         }
         (SOL_SOCKET, SO_REUSEADDR) => on_socket!(file,
             socket => socket.is_shared().map(i32::from).map_err(errno)?,
+            _socket => 0,
+        ),
+        (SOL_SOCKET, SO_REUSEPORT) => on_socket!(file,
+            socket => socket.has_team().map(i32::from).map_err(errno)?,
             _socket => 0,
         ),
         (SOL_SOCKET, SO_ERROR) => on_socket!(file,
@@ -1235,7 +1386,13 @@ pub(super) fn getsockopt(
         )
         .into(),
         (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => BUFFER_SIZE,
-        (SOL_SOCKET, SO_KEEPALIVE | SO_BROADCAST) => 0,
+        (SOL_SOCKET, SO_KEEPALIVE | SO_BROADCAST) => match file.special() {
+            Some(Special::Internet(socket)) if name == SO_KEEPALIVE => {
+                socket.options().keeps_alive.into()
+            }
+            Some(Special::Internet(socket)) => socket.options().may_broadcast.into(),
+            _ => 0,
+        },
         (IPPROTO_IP, IP_RECVERR) if matches!(file.special(), Some(Special::Internet(_))) => 0,
         (IPPROTO_IP, IP_TTL | IP_RECVTTL) => {
             let Some(Special::Internet(socket)) = file.special() else {
@@ -1248,9 +1405,23 @@ pub(super) fn getsockopt(
             };
             number.map_err(errno)?
         }
-        (IPPROTO_TCP, TCP_KEEPIDLE) => 7200,
-        (IPPROTO_TCP, TCP_KEEPINTVL) => 75,
-        (IPPROTO_TCP, TCP_KEEPCNT) => 9,
+        (IPPROTO_TCP, TCP_QUICKACK) => {
+            let Some(Special::Internet(socket)) = file.special() else {
+                return Err(EOPNOTSUPP);
+            };
+            i32::from(!socket.options().is_slow_to_confirm)
+        }
+        (IPPROTO_TCP, TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT) => {
+            let Some(Special::Internet(socket)) = file.special() else {
+                return Err(EOPNOTSUPP);
+            };
+            let probes = socket.options().probes;
+            match name {
+                TCP_KEEPIDLE => probes.idle,
+                TCP_KEEPINTVL => probes.interval,
+                _ => probes.count,
+            }
+        }
         (IPPROTO_TCP, TCP_NODELAY) => {
             let Some(Special::Internet(socket)) = file.special() else {
                 return Err(EOPNOTSUPP);

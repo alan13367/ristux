@@ -27,6 +27,7 @@ const F_SETFL: i32 = 4;
 const TCGETS: usize = 0x5401;
 const TCSETS: usize = 0x5402;
 const TCSETSF: usize = 0x5404;
+const TCXONC: usize = 0x540a;
 const TCFLSH: usize = 0x540b;
 const TIOCSCTTY: usize = 0x540e;
 const TIOCGPGRP: usize = 0x540f;
@@ -255,6 +256,58 @@ fn check_editing(checks: &mut Checks) {
     let _ = sys::fcntl(slave, F_SETFL, (O_RDWR | O_NONBLOCK) as isize);
     checks.is("does not wait", read_one(slave), EAGAIN);
     let _ = sys::fcntl(slave, F_SETFL, O_RDWR as isize);
+    let _ = sys::close(slave);
+}
+
+/// Holding output back, with keys and with `tcflow`.
+fn check_flow(checks: &mut Checks) {
+    let terminal = Terminal::new();
+    let slave = terminal.open(O_RDWR | O_NOCTTY);
+    let _ = sys::fcntl(slave, F_SETFL, (O_RDWR | O_NONBLOCK) as isize);
+    let hold = |action| sys::ioctl(slave, TCXONC, action);
+    checks.is("stops output", hold(0), 0);
+    checks.is("a program cannot write", sys::write(slave, b"a"), EAGAIN);
+    checks.is("poll says so", poll(slave, POLLOUT, 0).into(), 0);
+    checks.is("lets it go on", hold(1), 0);
+    checks.is("now it can", sys::write(slave, b"b"), 1);
+    checks.that("the screen shows it then", terminal.shows(b"b"));
+    let _ = terminal.types(b"\x13");
+    checks.is("ctrl-s stops it, too", sys::write(slave, b"c"), EAGAIN);
+    let _ = sys::fcntl(slave, F_SETFL, O_RDWR as isize);
+    let writer = spawn(|| (sys::write(slave, b"d") != 1).into());
+    let _ = sys::rt_sigtimedwait(&0, Some(&duration(50)));
+    let _ = terminal.types(b"\x11");
+    checks.that("ctrl-q wakes who waits", terminal.shows(b"d"));
+    checks.is(
+        "the writer ends",
+        ristux_userland::checks::wait(writer, 0).1 as isize,
+        0,
+    );
+    let _ = terminal.types(b"\x13");
+    let raw = raw_settings(slave, 1, 0);
+    let mut without = raw;
+    without[1] &= !4;
+    let _ = set_settings(slave, TCSETS, &without);
+    checks.is("without IXON it goes on", sys::write(slave, b"e"), 1);
+    checks.that("the screen has it", terminal.shows(b"e"));
+    let _ = terminal.types(b"\x13");
+    checks.that("and ctrl-s is a key", reads(slave, b"\x13"));
+    checks.is("asks the other end to stop", hold(2), 0);
+    checks.that("with a byte", terminal.shows(b"\x13"));
+    checks.is("and to go on", hold(3), 0);
+    checks.that("with another one", terminal.shows(b"\x11"));
+    checks.is("an unknown action", hold(4), EINVAL);
+
+    let _ = sys::write(slave, b"old");
+    checks.is("forgets output", sys::ioctl(slave, TCFLSH, 1), 0);
+    let _ = sys::write(slave, b"new");
+    checks.is(
+        "the master forgets",
+        sys::ioctl(terminal.master, TCFLSH, 0),
+        0,
+    );
+    let _ = sys::write(slave, b"last");
+    checks.that("only the last is there", terminal.shows(b"last"));
     let _ = sys::close(slave);
 }
 
@@ -717,7 +770,7 @@ fn check_consoles(checks: &mut Checks) {
     const VT_ACTIVATE: usize = 0x5606;
     const VT_WAITACTIVE: usize = 0x5607;
     const FLAGS: i32 = O_RDWR | O_NOCTTY | O_NONBLOCK;
-    let [first, fifth, sixth] = [c"/dev/tty1", c"/dev/tty5", c"/dev/tty6"]
+    let [first, fourth, fifth, sixth] = [c"/dev/tty1", c"/dev/tty4", c"/dev/tty5", c"/dev/tty6"]
         .map(|path| sys::open(path.as_ptr().cast(), FLAGS, 0) as i32);
     let state = || {
         let mut state = [0u16; 3];
@@ -754,24 +807,26 @@ fn check_consoles(checks: &mut Checks) {
     let _ = sys::write(sixth, b"\x1bc");
     let _ = set_settings(fifth, TCSETS, &settings_before);
 
-    let waiting = spawn(|| sys::ioctl(fifth, VT_WAITACTIVE, 5) as i32);
+    // A login starts on a console that was in front, so this is another one.
+    let fourth_before = settings(fourth);
+    let waiting = spawn(|| sys::ioctl(fourth, VT_WAITACTIVE, 4) as i32);
     sleep(30);
     checks.is(
-        "somebody waits for the fifth",
+        "somebody waits for the fourth",
         sys::wait4(waiting, ptr::null_mut(), 1, 0),
         0,
     );
     checks.is(
-        "bring the fifth to the front",
-        sys::ioctl(first, VT_ACTIVATE, 5),
+        "bring the fourth to the front",
+        sys::ioctl(first, VT_ACTIVATE, 4),
         0,
     );
-    checks.that("it is in front", front() == 5);
+    checks.that("it is in front", front() == 4);
     checks.is("the wait is over", wait(waiting, 0).1 as isize, 0);
     let current = sys::open(c"/dev/tty0".as_ptr().cast(), FLAGS, 0) as i32;
-    let _ = set_settings(fifth, TCSETS, &raw);
+    let _ = set_settings(fourth, TCSETS, &raw);
     checks.that("`/dev/tty0` is the one in front", settings(current) == raw);
-    let _ = set_settings(fifth, TCSETS, &settings_before);
+    let _ = set_settings(fourth, TCSETS, &fourth_before);
     checks.is("back again", sys::ioctl(first, VT_ACTIVATE, before), 0);
     checks.is(
         "wait for the one in front",
@@ -811,8 +866,8 @@ fn check_consoles(checks: &mut Checks) {
         let _ = sys::setsid();
         let _ = sys::setuid(1000);
         first_wrong(&[
-            sys::ioctl(first, VT_ACTIVATE, 5) == EPERM,
-            sys::ioctl(first, VT_WAITACTIVE, 5) == EPERM,
+            sys::ioctl(first, VT_ACTIVATE, 4) == EPERM,
+            sys::ioctl(first, VT_WAITACTIVE, 4) == EPERM,
             sys::open(c"/dev/tty5".as_ptr().cast(), FLAGS, 0) == EACCES,
             sys::open(c"/dev/tty0".as_ptr().cast(), FLAGS, 0) == EACCES,
         ])
@@ -827,10 +882,10 @@ fn check_consoles(checks: &mut Checks) {
         }
         let _ = sys::setuid(1000);
         first_wrong(&[
-            sys::ioctl(own, VT_ACTIVATE, 5) == 0,
-            front() == 5,
+            sys::ioctl(own, VT_ACTIVATE, 4) == 0,
+            front() == 4,
             sys::ioctl(own, VT_ACTIVATE, before) == EPERM,
-            front() == 5,
+            front() == 4,
         ])
     });
     checks.is(
@@ -840,7 +895,7 @@ fn check_consoles(checks: &mut Checks) {
     );
     let _ = sys::ioctl(first, VT_ACTIVATE, before);
     checks.that("nothing has changed", usize::from(front()) == before);
-    for fd in [first, fifth, sixth, current] {
+    for fd in [first, fourth, fifth, sixth, current] {
         let _ = sys::close(fd);
     }
 }
@@ -861,6 +916,7 @@ fn main(args: &[&[u8]]) -> i32 {
     }
     let checks = &mut Checks::new("tty_check", args.len() > 1);
     check_editing(checks);
+    check_flow(checks);
     check_settings(checks);
     check_limits(checks);
     check_times(checks);

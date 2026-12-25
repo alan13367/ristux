@@ -15,6 +15,7 @@ const TCSETS: u64 = 0x5402;
 const TCSETSW: u64 = 0x5403;
 const TCSETSF: u64 = 0x5404;
 const TCSBRK: u64 = 0x5409;
+const TCXONC: u64 = 0x540a;
 const TCFLSH: u64 = 0x540b;
 const TIOCSCTTY: u64 = 0x540e;
 const TIOCGPGRP: u64 = 0x540f;
@@ -52,6 +53,7 @@ pub(super) fn ioctl(file: &File, request: u64, argp: usize) -> Option<Result<u64
             .and_then(|new| set_settings(file, terminal, &new, request == TCSETSF2)),
         // Output never waits here, so there is nothing to finish.
         TCSBRK => with(file, |_| 0),
+        TCXONC => hold(file, terminal, argp),
         TCFLSH => flush(file, terminal, argp),
         TIOCSCTTY => match file.adopt_terminal() {
             Ok(true) => Ok(0),
@@ -193,12 +195,36 @@ fn flush(file: &File, terminal: Terminal, queue: usize) -> Result<u64, i64> {
     const INPUT: usize = 0;
     const OUTPUT: usize = 1;
     const BOTH: usize = 2;
-    match queue {
-        INPUT | BOTH => change(file, terminal, |terminal| {
-            terminal.flush();
+    if queue > BOTH {
+        return Err(EINVAL);
+    }
+    change(file, terminal, |_| ())?;
+    file.flush_terminal(queue != OUTPUT, queue != INPUT)
+        .map(|()| 0)
+        .map_err(files::errno)
+}
+
+/// Stops the output and lets it go on, or asks the other end to do so.
+fn hold(file: &File, terminal: Terminal, action: usize) -> Result<u64, i64> {
+    const OUTPUT_OFF: usize = 0;
+    const OUTPUT_ON: usize = 1;
+    const INPUT_OFF: usize = 2;
+    const INPUT_ON: usize = 3;
+    match action {
+        OUTPUT_OFF | OUTPUT_ON => change(file, terminal, |terminal| {
+            terminal.hold(action == OUTPUT_OFF);
             0
         }),
-        OUTPUT => Ok(0),
+        INPUT_OFF | INPUT_ON => {
+            let key = change(file, terminal, |terminal| {
+                terminal.flow_key(action == INPUT_OFF)
+            })?;
+            // Only somebody at the other end of a pseudoterminal can make use of it.
+            if matches!(terminal, Terminal::Pty(_)) && key != 0 {
+                files::write_bytes(file, &[key])?;
+            }
+            Ok(0)
+        }
         _ => Err(EINVAL),
     }
 }

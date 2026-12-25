@@ -157,13 +157,18 @@ impl Process {
     fn next_cpu_check(&self, now: u64, used: u64) -> Option<u64> {
         let Limit { now: soft, highest } = self.limits.get(Resource::CpuTime);
         let limit = soft.min(highest);
-        if limit == UNLIMITED || matches!(self.state, ProcessState::Zombie(_)) {
+        if matches!(self.state, ProcessState::Zombie(_)) {
             return None;
         }
-        let left = limit.saturating_mul(NANOS).saturating_sub(used);
+        let until_limit =
+            (limit != UNLIMITED).then(|| limit.saturating_mul(NANOS).saturating_sub(used));
+        let left = until_limit
+            .into_iter()
+            .chain(self.time_until_cpu_alarm(used))
+            .min()?;
         let running = self.threads.iter().filter(|thread| !thread.has_ended());
         let at_once = running.count().clamp(1, sched::cpu_count()) as u64;
-        Some(now.saturating_add((left / at_once).max(NANOS / 100)))
+        Some(now.saturating_add((left / at_once).max(NANOS / 500)))
     }
 }
 
@@ -197,7 +202,7 @@ impl ProcessTable {
             }
             let used = process.runtime();
             let limit = &mut process.limits.0[Resource::CpuTime as usize];
-            let is_over = |limit: u64| used >= limit.saturating_mul(NANOS);
+            let is_over = |limit: u64| limit != UNLIMITED && used >= limit.saturating_mul(NANOS);
             let signal = if is_over(limit.highest) {
                 Some(Signal::Kill)
             } else if is_over(limit.now) {
@@ -207,8 +212,12 @@ impl ProcessTable {
             } else {
                 None
             };
+            let alarms = process.take_cpu_alarms(used);
             process.cpu_check = process.next_cpu_check(now, used);
             let pid = process.pid;
+            for signal in alarms {
+                self.post(pid, signal);
+            }
             if let Some(signal) = signal {
                 self.post(pid, signal);
             }

@@ -80,7 +80,7 @@ known problems are in `docs/roadmap.md`. The special strength is to be coding ag
 - All of the network is one `Network` behind the spin lock `net::NETWORK`. Drivers only pass frames on: they never invent answers, and there is no fixed address when DHCP does not answer.
 - A file needs an execute bit to run, also for root. Images give it to everything below a `bin` or `sbin` directory.
 - Do not add std-dependent crates to the kernel; it is `#![no_std]`.
-- No C code in the default rootfs, also not inside crates: no `ring`, jemalloc, or `onig`. Do not add C userland, libc/CRT, TinyCC, Newlib, or Dropbear artifacts back to the default rootfs.
+- Python is the only thing in the default rootfs with C code, with the loader of musl that starts it: `scripts/fetch_python.sh` gets both, and `scripts/quick_fixture.sh python` checks them. Nothing of Ristux may need Python. Otherwise there is no C, also not inside crates: no `ring`, jemalloc, or `onig`. Do not add C userland, TinyCC, Newlib, or Dropbear artifacts back.
 - `make iso` depends on `check-multiboot`, the initrd, and the disk image. If the sources of programs or of the rootfs change, `make iso` will rebuild them.
 - Ristux boots in QEMU with BIOS and VirtIO, and with UEFI from memory or a SATA (AHCI) disk. Physical hardware is the target but is untested; see `docs/roadmap.md` for the missing drivers.
 - A disk image passed as the boot module `rootdisk` is always used instead of the computer's disks. Keep it that way: a live system must not write to them. The installer writes nothing until the user types the name of the disk; keep that too.

@@ -1363,7 +1363,7 @@ fn no_attributes(checks: &mut Checks, file: &[u8], link: &[u8]) {
     checks.is("llistxattr of nothing", call_with(195, &[nothing]), ENOENT);
     checks.is("flistxattr", call_with(196, &[descriptor]), 0);
     checks.is("flistxattr of nothing", call_with(196, &[9999]), EBADF);
-    for number in [275, 276, 278] {
+    for number in [275, 276] {
         let what = format!("call {number} for data without programs");
         checks.is(
             &what,
@@ -2494,11 +2494,11 @@ fn socket_options(checks: &mut Checks) {
         let result = call_with(54, &[fd, level, option, place, 4]);
         checks.is(name, result, expected);
     }
-    for (level, option, expected) in [(6, 4, 7200), (6, 5, 75), (6, 6, 9)] {
+    for (level, option, expected) in [(6, 4, 60), (6, 5, 1), (6, 6, 127)] {
         let (mut value, mut len) = (0i32, 4u32);
         let [place, size] = [&raw mut value as usize, &raw mut len as usize];
         let _ = call_with(55, &[stream, level, option, place, size]);
-        checks.is("the usual value", value as isize, expected);
+        checks.is("the last value", value as isize, expected);
     }
     for fd in [stream, datagram] {
         let _ = call_with(3, &[fd]);

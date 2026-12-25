@@ -1,7 +1,7 @@
 # Programs for Linux
 
 Ristux itself has no C, and it stays that way. But there is a lot of software that nobody will
-write again, such as Python, `gcc`, or a browser. This document says how programs that were
+write again, such as Node, `gcc`, or a browser. This document says how programs that were
 compiled for Linux run here, without changes.
 
 ## How it works
@@ -31,6 +31,29 @@ their package managers get from their servers:
   makes also runs outside of the directory.
 - **Debian, with glibc:** Bash, Perl, `apt` and `dpkg` with signatures and scripts, Python, and
   `gcc` with threads.
+
+## Python
+
+`python3` is part of the image, because people and coding agents expect it everywhere. It is
+CPython in the build for Linux of the project python-build-standalone, and `scripts/fetch_python.sh`
+gets it with a fixed checksum.
+
+- **It is a program like the others.** It runs outside of any sandbox of its own, sees all
+  files, and starts the programs of Ristux. For that, the image has the loader of musl at
+  `/lib/ld-musl-x86_64.so.1`, which is also the whole C library. Other programs that were
+  compiled for musl and need nothing else start directly, too.
+- **`pip` works,** also for packages with compiled parts, if their authors offer them for musl
+  (`musllinux`). Users install into `~/.local`, whose `bin` is in `PATH`, or make a `venv`.
+- **The library is compiled in the image,** since users cannot write there. Tk and the files for
+  writing extensions in C are left out.
+- **Nothing of Ristux needs it.** Without these files, everything else works.
+
+The tests that come with CPython also test the kernel, and pass here. The exceptions are those
+that need file names that are not UTF-8, which Ristux refuses, and those for modules in C that
+only exist to test CPython itself.
+
+A program in Rust that does the same job would have kept the image free of C, but RustPython
+cannot load the packages that most scripts use.
 
 ## The command
 

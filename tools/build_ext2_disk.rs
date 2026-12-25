@@ -9,7 +9,7 @@ mod manifest_vars;
 mod package_archive;
 
 const BLOCK_SIZE: usize = 4096;
-const DISK_SIZE: usize = 768 * 1024 * 1024;
+const DISK_SIZE: usize = 896 * 1024 * 1024;
 const BLOCKS_COUNT: u32 = (DISK_SIZE / BLOCK_SIZE) as u32;
 const BLOCKS_PER_GROUP: u32 = 32768;
 const INODES_PER_GROUP: u32 = 2048;
@@ -815,6 +815,8 @@ fn main() {
         "/etc/profile",
         b"# Ristux system profile\nexport system_profile=profile-system\n\
           export YAWL_SHELL=/bin/agent-sh\n\
+          # What people install for themselves, such as with pip.\n\
+          [ \"$HOME\" = / ] || PATH=\"$HOME/.local/bin:$PATH\"\n\
           alias ls='ls --color=auto' grep='grep --color=auto'\n"
             .to_vec(),
         0o644,
@@ -878,7 +880,7 @@ fn manifest_file_mode(path: &str) -> u16 {
         0o4755
     } else if path.contains("/bin/")
         || path.contains("/sbin/")
-        || (path.starts_with("/lib/") && path.ends_with(".so"))
+        || (path.starts_with("/lib/") && path.contains(".so"))
     {
         0o755
     } else {

@@ -928,6 +928,154 @@ fn check_program_timers(checks: &mut Checks) {
     let _ = set_action(SIGUSR1, DEFAULT, 0, false);
 }
 
+/// Starting programs that are open, and those below an open directory.
+fn check_starting_open_files(checks: &mut Checks) {
+    const EMPTY_PATH: i32 = 0x1000;
+    const NO_FOLLOW: i32 = 0x100;
+    const ENOENT: isize = -2;
+    const EACCES: isize = -13;
+    const ELOOP: isize = -40;
+    const WRONG: i32 = 99;
+    let start = |directory: i32, path: &str, args: &[&str], flags: i32| {
+        let args: Vec<_> = args.iter().map(|text| cstr(text.as_bytes())).collect();
+        let end = [ptr::null()];
+        let args: Vec<_> = args.iter().map(|text| text.as_ptr()).chain(end).collect();
+        let path = cstr(path.as_bytes());
+        let status = status_of(|| {
+            let env = [ptr::null()];
+            let result =
+                sys::execveat(directory, path.as_ptr(), args.as_ptr(), env.as_ptr(), flags);
+            // Only errors come back, which fit into a status.
+            if result < 0 {
+                100 - result as i32
+            } else {
+                WRONG
+            }
+        });
+        match status >> 8 {
+            code if code > 100 => 100 - code as isize,
+            code => code as isize,
+        }
+    };
+    let open = |path: &str| sys::open(cstr(path.as_bytes()).as_ptr(), 0, 0) as i32;
+    let write = |path: &str, text: &[u8], mode: u32| {
+        let fd = sys::open(cstr(path.as_bytes()).as_ptr(), 0o1102, mode) as i32;
+        let _ = sys::write(fd, text);
+        let _ = sys::close(fd);
+    };
+    let args = ["sh", "-c", "exit 7"];
+    let shell = open("/bin/sh");
+    let directory = open("/bin");
+    checks.is("an open program", start(shell, "", &args, EMPTY_PATH), 7);
+    checks.is("without the flag", start(shell, "", &args, 0), ENOENT);
+    checks.is("below a directory", start(directory, "sh", &args, 0), 7);
+    checks.is("a full path", start(-1, "/bin/sh", &args, 0), 7);
+    checks.is("unknown flags", start(shell, "", &args, 1), EINVAL);
+    let link = format!("/proc/self/fd/{shell}");
+    checks.is("its link in /proc", start(-100, &link, &args, 0), 7);
+
+    let place = "/tmp/open_script";
+    write(
+        place,
+        b"#!/bin/sh\ncase $0 in /dev/fd/*) exit 8;; esac\n",
+        0o755,
+    );
+    let script = open(place);
+    checks.is("an open script", start(script, "", &["x"], EMPTY_PATH), 8);
+    let _ = sys::close(script);
+    let _ = sys::unlink(cstr(place.as_bytes()).as_ptr());
+    write(place, b"#!/bin/sh\n", 0o644);
+    let plain = open(place);
+    checks.is(
+        "one that may not run",
+        start(plain, "", &["x"], EMPTY_PATH),
+        EACCES,
+    );
+    let _ = sys::close(plain);
+    let _ = sys::unlink(cstr(place.as_bytes()).as_ptr());
+    let _ = sys::symlink(c"/bin/sh".as_ptr().cast(), cstr(place.as_bytes()).as_ptr());
+    checks.is("through a link", start(-100, place, &args, 0), 7);
+    checks.is(
+        "not through a link",
+        start(-100, place, &args, NO_FOLLOW),
+        ELOOP,
+    );
+    let _ = sys::unlink(cstr(place.as_bytes()).as_ptr());
+    let _ = sys::close(shell);
+    let _ = sys::close(directory);
+}
+
+/// Alarms and clocks that count the time on a CPU.
+fn check_cpu_alarms(checks: &mut Checks) {
+    const VIRTUAL: i32 = 1;
+    const PROFILE: i32 = 2;
+    let millisecond = 1000;
+    let spend = |time: u64| {
+        let start = process_time();
+        while process_time() - start < time {
+            core::hint::spin_loop();
+        }
+    };
+    for (which, signal, name) in [(VIRTUAL, 26, "SIGVTALRM"), (PROFILE, 27, "SIGPROF")] {
+        let _ = HANDLED.swap(0, Ordering::SeqCst);
+        let _ = set_action(signal, handler(count_signal), 0, false);
+        checks.is(name, sys::set_timer(which, 0, 30 * millisecond), 0);
+        let _ = sleep(60);
+        checks.is(
+            "does not come during sleep",
+            HANDLED.load(Ordering::SeqCst) as isize,
+            0,
+        );
+        let (interval, left) = sys::timer_left(which);
+        checks.that(
+            &format!("what is left ({left} us)"),
+            interval == 0 && (1..=30 * millisecond).contains(&left),
+        );
+        spend(60 * millisecond);
+        let count = HANDLED.swap(0, Ordering::SeqCst);
+        checks.is("comes after work", count as isize, 1);
+        checks.that("and is over", sys::timer_left(which) == (0, 0));
+        let _ = sys::set_timer(which, 10 * millisecond, 10 * millisecond);
+        spend(100 * millisecond);
+        let _ = sys::set_timer(which, 0, 0);
+        let count = HANDLED.swap(0, Ordering::SeqCst);
+        checks.that(&format!("comes again ({count})"), (4..=11).contains(&count));
+        let _ = set_action(signal, DEFAULT, 0, false);
+    }
+    checks.is("no fourth timer", sys::set_timer(3, 0, 5), EINVAL);
+
+    let clock = |number: isize, kind: i32| {
+        let mut time = duration(0);
+        let result = sys::clock_gettime(!(number as i32) << 3 | kind, &mut time);
+        (result, time)
+    };
+    let own = sys::gettid();
+    checks.is("the clock of a thread", clock(own, 6).0, 0);
+    checks.is("the clock of a process", clock(sys::getpid(), 2).0, 0);
+    let child = spawn(|| {
+        spend(20 * millisecond);
+        let _ = sys::pause();
+        0
+    });
+    let _ = sleep(100);
+    let (result, time) = clock(child, 2);
+    checks.that(
+        "that of another process",
+        result == 0 && time.tv_sec == 0 && time.tv_nsec >= 20_000_000,
+    );
+    checks.is("not of its threads", clock(child, 6).0, EINVAL);
+    let _ = sys::kill(child, 9);
+    let _ = wait(child, 0);
+    checks.is("nor of nobody", clock(child, 2).0, EINVAL);
+}
+
+/// Time on a CPU in microseconds.
+fn process_time() -> u64 {
+    let mut time = duration(0);
+    let _ = sys::clock_gettime(2, &mut time);
+    time.tv_sec as u64 * 1_000_000 + time.tv_nsec as u64 / 1000
+}
+
 fn check_timers(checks: &mut Checks) {
     let handled = || HANDLED.swap(0, Ordering::SeqCst);
     let _ = handled();
@@ -966,6 +1114,7 @@ fn check_timers(checks: &mut Checks) {
         }
     });
     checks.is("an alarm ends a program", status as isize, SIGALRM.into());
+    check_cpu_alarms(checks);
     check_program_timers(checks);
     let _ = set_action(SIGALRM, DEFAULT, 0, false);
 
@@ -2232,6 +2381,7 @@ fn run_all(is_verbose: bool) -> i32 {
         check_signals,
         check_signal_waiting,
         check_timers,
+        check_starting_open_files,
         check_waitid,
         check_stops,
         check_threads,

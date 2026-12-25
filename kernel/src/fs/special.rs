@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     drivers::{display::Display, input::Reader},
-    net::{socket, unix},
+    net::{questions::Questions, socket, unix},
     process::{Holder, Record, SignalFile},
     sched::Event,
     sound::SoundFile,
@@ -20,6 +20,7 @@ use crate::{
 pub enum Special {
     Internet(Arc<socket::Socket>),
     Unix(Arc<unix::Socket>),
+    Questions(Arc<Questions>),
     Counter(Arc<Counter>),
     Timer(Arc<Timer>),
     Watch(Arc<Watch>),
@@ -50,9 +51,11 @@ impl Special {
             Self::Display(display) => display.read(output),
             Self::Record(record) => record.read(output),
             // The system calls use the functions of sockets.
-            Self::Internet(_) | Self::Unix(_) | Self::Watch(_) | Self::Sandbox(_) => {
-                Err(VfsError::Invalid)
-            }
+            Self::Internet(_)
+            | Self::Unix(_)
+            | Self::Questions(_)
+            | Self::Watch(_)
+            | Self::Sandbox(_) => Err(VfsError::Invalid),
         }
     }
 
@@ -68,6 +71,7 @@ impl Special {
         match self {
             Self::Internet(socket) => socket.poll(),
             Self::Unix(socket) => socket.poll(),
+            Self::Questions(questions) => questions.poll(),
             Self::Counter(counter) => counter.poll(),
             Self::Timer(timer) => timer.poll(),
             Self::Notices(notices) => notices.poll(),
@@ -89,6 +93,7 @@ impl Special {
         match self {
             Self::Internet(socket) => events.push(socket.event()),
             Self::Unix(socket) => socket.add_events(events),
+            Self::Questions(questions) => events.push(questions.event()),
             Self::Counter(counter) => events.push(Event::Special(counter.id)),
             Self::Timer(timer) => events.push(Event::Special(timer.id)),
             Self::Notices(notices) => events.push(notices.event()),
@@ -111,12 +116,12 @@ impl Special {
     }
 
     pub fn is_socket(&self) -> bool {
-        matches!(self, Self::Internet(_) | Self::Unix(_))
+        matches!(self, Self::Internet(_) | Self::Unix(_) | Self::Questions(_))
     }
 
     pub fn kind(&self) -> NodeKind {
         match self {
-            Self::Internet(_) | Self::Unix(_) => NodeKind::Socket,
+            Self::Internet(_) | Self::Unix(_) | Self::Questions(_) => NodeKind::Socket,
             Self::Input(reader) => NodeKind::Device(DeviceKind::Input(reader.source.number)),
             Self::Sound(_, device) => NodeKind::Device(DeviceKind::Sound(*device)),
             Self::Display(_) => NodeKind::Device(DeviceKind::Display),

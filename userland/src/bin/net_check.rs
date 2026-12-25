@@ -561,6 +561,107 @@ fn check_interfaces(checks: &mut Checks) {
     close(pipe);
 }
 
+/// Asks with a netlink socket, and returns the kind and contents of each answer until the last
+/// one.
+fn ask(fd: i32, kind: u16, flags: u16, body: &[u8]) -> Vec<(u16, Vec<u8>)> {
+    const ERROR: u16 = 2;
+    const DONE: u16 = 3;
+    let mut question = Vec::new();
+    question.extend(((16 + body.len()) as u32).to_le_bytes());
+    question.extend(kind.to_le_bytes());
+    question.extend(flags.to_le_bytes());
+    question.extend(77_u32.to_le_bytes());
+    question.extend(0_u32.to_le_bytes());
+    question.extend(body);
+    let _ = sys::write(fd, &question);
+    let mut answers = Vec::new();
+    loop {
+        let mut buffer = [0; 4096];
+        let len = sys::recvfrom(fd, &mut buffer, DONTWAIT);
+        let Ok(len) = usize::try_from(len) else {
+            return answers;
+        };
+        let is_ours = buffer[8..12] == 77_u32.to_le_bytes();
+        let kind = u16::from_le_bytes([buffer[4], buffer[5]]);
+        let size = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
+        if !is_ours || size != len {
+            return Vec::new();
+        }
+        answers.push((kind, buffer[16..len].to_vec()));
+        if matches!(kind, ERROR | DONE) {
+            return answers;
+        }
+    }
+}
+
+/// Questions about the network with netlink sockets, as `getifaddrs` asks them.
+fn check_questions(checks: &mut Checks) {
+    const NETLINK: i32 = 16;
+    const RAW: i32 = 3;
+    const REQUEST: u16 = 1;
+    const LIST: u16 = 0x301;
+    const NO_DEVICE: [u8; 4] = (-19_i32).to_le_bytes();
+    let fd = sys::socket(NETLINK, RAW, 0) as i32;
+    checks.that("a socket for questions", fd >= 0);
+    let mut address = SockAddrIn {
+        family: NETLINK as u16,
+        ..at([0; 4], 0)
+    };
+    checks.is("bind", sys::bind(fd, &address), 0);
+    let mut len = 16;
+    let _ = sys::getsockname(fd, &mut address, &mut len);
+    let own = u32::from_ne_bytes(address.addr);
+    checks.that(
+        &format!("it has our number ({own})"),
+        len == 12 && own as isize == sys::getpid(),
+    );
+    checks.is("nothing to read", receive(fd, DONTWAIT), EAGAIN);
+
+    let links = ask(fd, 18, LIST, &[0; 16]);
+    checks.that("a list of interfaces", links.len() >= 2);
+    checks.that("ends", links.last().is_some_and(|(kind, _)| *kind == 3));
+    let has = |bytes: &[u8], part: &[u8]| bytes.windows(part.len()).any(|found| found == part);
+    checks.that(
+        "lo comes first",
+        links.first().is_some_and(|(kind, link)| {
+            *kind == 16 && link[4..8] == [1, 0, 0, 0] && has(link, b"\x07\0\x03\0lo\0")
+        }),
+    );
+    let addresses = ask(fd, 22, LIST, &[2, 0, 0, 0, 0, 0, 0, 0]);
+    checks.that(
+        "its address",
+        addresses.first().is_some_and(|(kind, address)| {
+            *kind == 20
+                && address[..8] == [2, 8, 0x80, 254, 1, 0, 0, 0]
+                && has(address, &[8, 0, 2, 0, 127, 0, 0, 1])
+        }),
+    );
+    let other = ask(fd, 22, LIST, &[10, 0, 0, 0, 0, 0, 0, 0]);
+    checks.that("none of IPv6", other.len() == 1 && other[0].0 == 3);
+    let routes = ask(fd, 26, LIST, &[2; 12]);
+    checks.that(
+        "routes",
+        routes.iter().all(|(kind, _)| matches!(kind, 24 | 3)) && !routes.is_empty(),
+    );
+    let mut first = [0; 16];
+    first[4] = 1;
+    let one = ask(fd, 18, REQUEST, &first);
+    checks.that("one interface", one.len() == 1 && one[0].0 == 16);
+    first[4] = 99;
+    let one = ask(fd, 18, REQUEST, &first);
+    checks.that(
+        "one that is missing",
+        one.len() == 1 && one[0].0 == 2 && one[0].1[..4] == NO_DEVICE,
+    );
+    let change = ask(fd, 16, REQUEST, &first);
+    checks.that("no changes", change.len() == 1 && change[0].0 == 2);
+    checks.is("a part of a question", sys::write(fd, &[9; 7]), 7);
+    checks.is("has no answer", receive(fd, DONTWAIT), EAGAIN);
+    close([fd]);
+    let other = sys::socket(NETLINK, RAW, 9);
+    checks.is("other protocols", other, -93);
+}
+
 fn check_connecting(checks: &mut Checks) {
     let (listener, port) = listener(8);
     let client = socket(STREAM);
@@ -1300,6 +1401,7 @@ fn main(args: &[&[u8]]) -> i32 {
     for check in [
         check_addresses,
         check_interfaces,
+        check_questions,
         check_settings,
         check_connecting,
         check_backlog,

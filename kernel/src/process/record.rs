@@ -1,7 +1,7 @@
 //! The record of what programs in a sandbox do: which they start, how these end, and whom they
 //! talk to outside. Whoever made the sandbox reads it like a file. `docs/abi.md` has the format.
 
-use alloc::{collections::VecDeque, string::String, sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 
 use super::{ExitReason, Holder, Pid, Process, Sandbox, SandboxError, sandbox, with_current};
 use crate::{
@@ -166,7 +166,7 @@ impl Drop for Record {
 }
 
 /// The path and the arguments of a program, if somebody records what this process starts.
-pub(super) fn describe_start(path: &str, args: &[String]) -> Option<Vec<u8>> {
+pub(super) fn describe_start(path: &str, args: &[Vec<u8>]) -> Option<Vec<u8>> {
     let sandbox = with_current(|process| process.sandbox.clone()).flatten()?;
     if !sandbox.is_recorded() {
         return None;
@@ -174,7 +174,7 @@ pub(super) fn describe_start(path: &str, args: &[String]) -> Option<Vec<u8>> {
     let mut data = Vec::from(path.as_bytes());
     for arg in args {
         data.push(0);
-        data.extend(arg.as_bytes());
+        data.extend_from_slice(arg);
         if data.len() > MOST_ARGUMENT_BYTES {
             data.truncate(MOST_ARGUMENT_BYTES);
             break;

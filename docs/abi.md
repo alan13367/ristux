@@ -228,12 +228,12 @@ The current Linux-like syscall surface is:
 | 33 | `dup2` | Duplicates a descriptor to a requested slot. |
 | 34 | `pause` | Waits for a signal. |
 | 35 | `nanosleep` | Timer-backed sleep; signal interruption returns `EINTR` and fills `rem` when supplied. |
-| 36 | `getitimer` | `ITIMER_REAL` only. |
+| 36 | `getitimer` | What is left of a timer. |
 | 37 | `alarm` | `SIGALRM` after some seconds. |
-| 38 | `setitimer` | `ITIMER_REAL` only. |
+| 38 | `setitimer` | All three timers. `ITIMER_VIRTUAL` and `ITIMER_PROF` both count all of the time that a program spends on CPUs, to about 2 ms. |
 | 39 | `getpid` | Current process id. |
 | 40 | `sendfile` | Copies from a file or disk to anything that can be written, except with `O_APPEND`. |
-| 41 | `socket` | `AF_INET` streams, datagrams, and ICMP, and `AF_UNIX` streams, datagrams, and packets. `SOCK_NONBLOCK` and `SOCK_CLOEXEC`. |
+| 41 | `socket` | `AF_INET` streams, datagrams, and ICMP, `AF_UNIX` streams, datagrams, and packets, and `AF_NETLINK` for questions about the network. `SOCK_NONBLOCK` and `SOCK_CLOEXEC`. |
 | 42 | `connect` | Connects a socket. |
 | 43 | `accept` | Takes the next connection. |
 | 44 | `sendto` | Socket send. |
@@ -251,12 +251,12 @@ The current Linux-like syscall surface is:
 | 56 | `clone` | Process-style children only; see above. `CLONE_VM` only together with `CLONE_VFORK`. |
 | 57 | `fork` | Copy-on-write user address-space clone. |
 | 58 | `vfork` | The child has the memory of its parent, which waits until the child runs a program or ends. |
-| 59 | `execve` | Replaces image, preserves descriptors, and supports `#!` interpreter scripts. |
+| 59 | `execve` | Replaces image, preserves descriptors, and supports `#!` interpreter scripts. Arguments and the environment can have any bytes, while names of files have to be UTF-8 (`EILSEQ`). |
 | 60 | `exit` | Terminates the current process. |
 | 61 | `wait4` | Waits for a child; status encodes exit status in bits 8..15 and stopped children as `WIFSTOPPED` when `WUNTRACED` is set. |
 | 62 | `kill` | Sends process signals, including `SIGCONT` to resume stopped jobs. A signal whose default action is to terminate ends all threads of the program. |
 | 63 | `uname` | Writes Linux-compatible fixed-width system identity fields. |
-| 72 | `fcntl` | `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL`, and record locks: `F_GETLK`, `F_SETLK`, `F_SETLKW` for a process, and the same with `F_OFD_` for an open file. `EDEADLK` when processes with one thread would wait for each other. |
+| 72 | `fcntl` | `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL`, and record locks: `F_GETLK`, `F_SETLK`, `F_SETLKW` for a process, and the same with `F_OFD_` for an open file. `F_GETPIPE_SZ` and `F_SETPIPE_SZ`, up to 1 MiB, also for root. `EDEADLK` when processes with one thread would wait for each other. |
 | 73 | `flock` | Shared and exclusive locks that belong to the open file, as on Linux. `LOCK_NB` gives `EAGAIN`. |
 | 74 | `fsync` | Saves the file and all that leads to it, and makes the drive empty its own cache. `EIO` if that fails. |
 | 75 | `fdatasync` | Same as `fsync`. |
@@ -360,7 +360,7 @@ The current Linux-like syscall surface is:
 | 225 | `timer_getoverrun` | How often a timer ran out while its signal was waiting. |
 | 226 | `timer_delete` | Removes a timer. |
 | 227 | `clock_settime` | Sets the realtime clock, also the one of the hardware. Only for root. |
-| 228 | `clock_gettime` | Realtime and monotonic clocks, and the time that the process or thread spent on a CPU, to the nanosecond. |
+| 228 | `clock_gettime` | Realtime and monotonic clocks, and the time that a process or a thread of this one spent on a CPU, to the nanosecond. |
 | 229 | `clock_getres` | Always one nanosecond. Sleeps are timed exactly; on a computer without a usable APIC timer they end on a tick of 10 ms. |
 | 230 | `clock_nanosleep` | Realtime and monotonic clocks, also until an absolute time. |
 | 231 | `exit_group` | Terminates all threads of the process. |
@@ -389,9 +389,9 @@ The current Linux-like syscall surface is:
 | 271 | `ppoll` | `poll` with nanoseconds and a signal mask. |
 | 273 | `set_robust_list` | Checks its arguments; robust futexes are not implemented. |
 | 274 | `get_robust_list` | Companion of `set_robust_list`. |
-| 275 | `splice` | Always `EINVAL`, as on Linux for files that cannot do it. Programs then use `read` and `write`. |
-| 276 | `tee` | Always `EINVAL`, as on Linux for files that cannot do it. Programs then use `read` and `write`. |
-| 278 | `vmsplice` | Always `EINVAL`, as on Linux for files that cannot do it. Programs then use `read` and `write`. |
+| 275 | `splice` | Moves up to 64 KiB between a pipe and a file, a socket, or another pipe. What does not fit stays in the pipe. Offsets for files, and `SPLICE_F_NONBLOCK`. |
+| 276 | `tee` | Copies up to 64 KiB from one pipe to another, and leaves it there. |
+| 278 | `vmsplice` | Copies memory into a pipe, or fills it from there, like `writev` and `readv`. |
 | 280 | `utimensat` | Sets access and modification time from `struct timespec[2]`; supports `UTIME_NOW`, `UTIME_OMIT`, `AT_SYMLINK_NOFOLLOW`, and `AT_EMPTY_PATH`. |
 | 281 | `epoll_pwait` | `epoll_wait` with a signal mask. |
 | 282 | `signalfd` | See `signalfd4`. |
@@ -417,6 +417,7 @@ The current Linux-like syscall surface is:
 | 316 | `renameat2` | Supports no flags or `RENAME_NOREPLACE`. |
 | 318 | `getrandom` | Kernel entropy bytes. |
 | 319 | `memfd_create` | A file in memory without a name, with `MFD_CLOEXEC`, `MFD_ALLOW_SEALING`, `MFD_NOEXEC_SEAL`, and `MFD_EXEC`. `fcntl` has `F_ADD_SEALS` and `F_GET_SEALS` for it. |
+| 322 | `execveat` | `execve` below an open directory, or of an open file with `AT_EMPTY_PATH`. A script learns its name as `/dev/fd/N`. |
 | 326 | `copy_file_range` | Copies between regular files; flags must be 0. |
 | 327 | `preadv2` | `preadv`, or `readv` for the position -1. Any flag gives `EOPNOTSUPP`. |
 | 328 | `pwritev2` | `pwritev`, or `writev` for the position -1. Any flag gives `EOPNOTSUPP`. |
@@ -529,10 +530,12 @@ The rest of the interface that user programs rely on:
 - Signals: `signal`, `raise`, `sigprocmask`, `sigpending`, kernel-backed
   handler delivery, and `rt_sigreturn`.
 - Terminal ioctl: `ioctl` with `TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF`, `TCSBRK`,
-  `TCFLSH`, `TIOCSCTTY`, `TIOCNOTTY`, `TIOCGSID`, `TIOCGPGRP`, `TIOCSPGRP`,
+  `TCXONC`, `TCFLSH`, `TIOCSCTTY`, `TIOCNOTTY`, `TIOCGSID`, `TIOCGPGRP`, `TIOCSPGRP`,
   `TIOCGWINSZ`, `TIOCSWINSZ`, `FIONREAD`, `TIOCOUTQ`, `TIOCGPTN`, `TIOCSPTLCK`,
   and `TCGETS2` with its three partners. As on Linux, the settings have 36 bytes, or 44 with
   the speeds as numbers, and not the 60 of `struct termios` in the C libraries.
+- Flow control: with `IXON`, which is on at first, Ctrl+S holds the output of a terminal and
+  Ctrl+Q lets it go on. `tcflow` does the same for programs.
 - Sessions: a terminal belongs to one session. Its leader gets it with `TIOCSCTTY`, or
   by opening the slave of a pseudoterminal without `O_NOCTTY`. A group in the
   background gets `SIGTTIN` when it reads, and `SIGTTOU` when it changes the terminal or,
@@ -616,17 +619,26 @@ The rest of the interface that user programs rely on:
   sends echo requests, whose identifier the kernel sets, and gets the answers to them.
   `SOCK_RAW` is only for root (`EPERM`), and gets all ICMP messages with their IP header.
   Errors that routers report are only seen there.
-- UNIX sockets: names are files in the tree or abstract. Connecting needs write
+- UNIX sockets: names are files in the tree or abstract, and `bind` without a name chooses an
+  abstract one. Connecting needs write
   permission for the file. A message can carry up to 253 open files.
   `SO_PEERCRED` says who is at the other end. The credentials of single messages
   (`SCM_CREDENTIALS`) do not exist.
 - All sockets: the flags `MSG_PEEK`, `MSG_TRUNC`, `MSG_DONTWAIT`, `MSG_WAITALL`, and
   `MSG_NOSIGNAL`, and the options `SO_ERROR`, `SO_TYPE`, `SO_DOMAIN`, `SO_PROTOCOL`,
-  `SO_ACCEPTCONN`, `SO_REUSEADDR`, `SO_RCVTIMEO`, `SO_SNDTIMEO`, and `TCP_NODELAY`,
+  `SO_ACCEPTCONN`, `SO_REUSEADDR`, `SO_RCVTIMEO`, `SO_SNDTIMEO`,
+  `SO_LINGER`, and `TCP_NODELAY`,
   and for datagrams and ICMP also `IP_TTL` and `IP_RECVTTL`.
-  `SO_KEEPALIVE`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`, `IP_RECVERR`,
-  `SO_BROADCAST`, `SO_RCVBUF`, and `SO_SNDBUF` are accepted, and
+  `SO_KEEPALIVE`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`, `TCP_QUICKACK`,
+  `IP_RECVERR`, `SO_BROADCAST`, `SO_RCVBUF`, and `SO_SNDBUF` are accepted, and
   change nothing.
+- `SO_LINGER` with 0 seconds resets a connection when it is closed. With more, closing does not
+  wait, and the rest is sent in the background as always.
+- `SO_REUSEPORT` lets sockets of one user share a port, also those that listen. The address of
+  the other end decides which of them gets a connection or message.
+- Netlink: sockets with `NETLINK_ROUTE` answer `RTM_GETLINK`, `RTM_GETADDR`, and `RTM_GETROUTE`,
+  as `getifaddrs` and `if_nameindex` need them. They change nothing, and do not tell about
+  changes.
 - Waiting: a list made by `epoll_create1` cannot contain another such list
   (`EINVAL`).
 - Memory/string/io: `mmap`, `munmap`, `mprotect`, `msync`, and `brk` are kernel
