@@ -14,6 +14,7 @@ file /bin/sandbox_command_check testdata/sandbox.sh
 file /bin/documentation_check testdata/documentation.sh
 file /bin/models_check testdata/models.sh
 file /bin/requests_check testdata/requests.sh
+file /bin/tmux_check testdata/tmux.sh
 file /bin/ip_check testdata/ip.sh
 file /bin/power_cut_work testdata/power-cuts.sh
 file /bin/edit ../build/userland/edit.elf
@@ -91,6 +92,7 @@ link /bin/egrep grep
 link /bin/fgrep grep
 file /bin/gzip ../build/programs/out/gzip
 file /bin/git ../build/programs/out/git
+file /bin/tmux ../build/programs/out/tmux
 file /bin/desktop ../build/programs/out/desktop
 file /bin/desktop_check ../build/programs/out/desktop_check
 file /bin/terminal ../build/programs/out/terminal
@@ -355,6 +357,7 @@ package ansi_demo 0.1.0 /bin/ansi_demo
 package ar 0.1.0 /bin/ar
 package cargo @RUST_VERSION@ /bin/cargo deps=rustc,rust-std-libs
 package git 0.1.0 /bin/git
+package tmux 0.1.0 /bin/tmux
 package desktop 0.1.0 /bin/desktop
 package desktop_check 0.1.0 /bin/desktop_check
 package terminal 0.1.0 /bin/terminal

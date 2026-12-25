@@ -159,6 +159,17 @@ case "$SCENARIO" in
     COMMANDS=("models_check" "__expect models.sh: " "__prompt")
     EXPECTS=("^models.sh: [0-9]* passed, 0 failed$")
     ;;
+  sessions)
+    # Terminals that stay, with one tmux that looks at another.
+    COMMANDS=(
+      "tmux_check" "__expect tmux.sh: " "__prompt"
+      "tmux new -d -s stays 'sleep 8; echo it-went-on > /root/after; sleep 1000'"
+      "exit" "__expect login: " "root" "__prompt"
+      "until [ -s /root/after ]; do sleep 1; done; cat /root/after; tmux ls -F 'still #S'"
+      "__expect still stays" "__prompt"
+    )
+    EXPECTS=("^tmux.sh: [0-9]* passed, 0 failed$" "^it-went-on")
+    ;;
   requests)
     # A program asks, and only the keyboard can answer, on a console of its own.
     COMMANDS=(

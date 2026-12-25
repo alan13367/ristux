@@ -16,7 +16,7 @@ strace ltrace gdb lldb	Programs cannot be traced on Ristux yet.
 dig nslookup host	Use 'getent hosts NAME'.
 rsync	Use 'cp -a', or 'tar' and 'ssh'.
 unzip zip	Use 'tar' with 'gzip', 'bzip2', or 'xz'. Archives of zip cannot be read yet.
-tmux screen	Use the consoles: Ctrl+Alt+F1 to F6.
+screen	Use 'tmux'.
 htop	Use 'top'.
 lsof fuser	'ls -l /proc/PID/fd' shows the files of a process.
 dmesg	The messages of the kernel are on the serial port.

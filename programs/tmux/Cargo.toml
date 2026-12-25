@@ -1,0 +1,18 @@
+[package]
+name = "ristux-tmux"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Terminals that stay when nobody looks at them, with the commands of tmux.
+
+[[bin]]
+name = "tmux"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+ristux-programs = { path = ".." }
+ristux-pty = { path = "../pty" }
+ristux-terminal = { path = "../../terminal" }
+serde_json = "1"

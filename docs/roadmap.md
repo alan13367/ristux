@@ -353,7 +353,8 @@ other phases except where noted. Each step is useful without the next one.
    *Check:* an agent changes the network settings after the user agreed, and cannot do
    so, or answer the question itself, without that.
 8. **Unattended work.** Terminals that stay and can be read as text, `inotify`, and
-   sessions that continue after logging out. Remote use needs the SSH server of Phase 5.
+   sessions that continue after logging out. Done with `tmux`, except for remote use,
+   which needs the SSH server of Phase 5.
    *Check:* a task started over SSH is finished, with its record, after the connection
    was cut.
 

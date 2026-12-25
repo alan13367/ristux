@@ -67,6 +67,19 @@ Network settings: `ip` changes them until the next start, and `/etc/network/inte
 
 `ip -j`, `ps --json`, `findmnt --json`, `lsblk --json`, and `pkg list --json` print JSON.
 
+## Long work, and programs with a full screen
+
+`tmux` keeps terminals that go on without you, also after logging out:
+
+```sh
+tmux new-session -d -s build 'cargo build 2>&1 | tee build.log; tmux wait-for -S built'
+tmux wait-for built                        # returns when it is done
+tmux new-session -d -s app -x 100 -y 30 'edit notes.txt'
+tmux send-keys -t app 'Hello' Enter C-s    # keys by their names, and text
+tmux capture-pane -p -t app                # the screen as text
+tmux kill-session -t app
+```
+
 ## Language models
 
 `models` lists those that programs here can use, and `models ask TEXT` asks one. Programs reach

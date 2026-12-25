@@ -1900,6 +1900,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ristux-tmux"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "ristux-programs",
+ "ristux-pty",
+ "ristux-terminal",
+ "serde_json",
+]
+
+[[package]]
 name = "ristux-toolkit"
 version = "0.1.0"
 dependencies = [

@@ -219,6 +219,19 @@ belong to part 4.
 - **A terminal as text.** A program can start another one in a terminal of a given
   size, read the screen as text, and press keys. Agents can then test programs with a
   full-screen interface.
+
+  Both are the command `tmux` (`programs/tmux`), because agents and people know its
+  commands already: `new-session -d`, `send-keys`, `capture-pane -p`, `wait-for`, and
+  so on, with the same formats and messages. It is our own, since the usual one is
+  written in C. The first session starts a server for the user, which has the
+  pseudo terminals and the emulator that the consoles and the desktop use, too. A client
+  gets the difference to what it shows already. The server has a session of its own in
+  the kernel, so the end of a login does not reach it. In a sandbox, it belongs to the
+  sandbox, and ends with it.
+
+  Missing: groups of sessions, copying with the keyboard and the mouse, `join-pane`,
+  hooks, menus, and control mode. Options that change nothing here are accepted, so that
+  usual configurations work.
 - **Watching files** (`inotify`), so that nobody has to read everything again.
 
 ## Not planned
