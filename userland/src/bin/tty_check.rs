@@ -12,9 +12,10 @@ mod keyboards;
 
 use alloc::format;
 
+use core::ptr;
 use ristux_userland::{
     checks::{Checks, duration, exited, millis, pipe, print, sleep, spawn, wait},
-    installer_support::{keymap, set_keymap},
+    installer_support::{cstr, keymap, set_keymap},
     sys,
 };
 
@@ -43,6 +44,8 @@ const ESRCH: isize = -3;
 const EIO: isize = -5;
 const ENXIO: isize = -6;
 const EAGAIN: isize = -11;
+const EACCES: isize = -13;
+const EFAULT: isize = -14;
 const EINVAL: isize = -22;
 const ENOTTY: isize = -25;
 
@@ -620,6 +623,126 @@ fn check_layouts(checks: &mut Checks) {
     checks.is("the layout from before", set_keymap(&before), 0);
 }
 
+/// The virtual consoles. `init` waits on all but the first, so these belong to its sessions, but
+/// nobody reads from them.
+fn check_consoles(checks: &mut Checks) {
+    const VT_OPENQRY: usize = 0x5600;
+    const VT_GETSTATE: usize = 0x5603;
+    const VT_ACTIVATE: usize = 0x5606;
+    const VT_WAITACTIVE: usize = 0x5607;
+    const FLAGS: i32 = O_RDWR | O_NOCTTY | O_NONBLOCK;
+    let [first, fifth, sixth] = [c"/dev/tty1", c"/dev/tty5", c"/dev/tty6"]
+        .map(|path| sys::open(path.as_ptr().cast(), FLAGS, 0) as i32);
+    let state = || {
+        let mut state = [0u16; 3];
+        let result = sys::ioctl(first, VT_GETSTATE, state.as_mut_ptr() as usize);
+        (result == 0).then_some(state)
+    };
+    let front = || state().map_or(0, |state| state[0]);
+    let before = usize::from(front());
+    checks.that("a console is in front", (1..=6).contains(&before));
+    checks.that(
+        "the consoles in use",
+        state().is_some_and(|state| state[2] & 1 == 1 && state[2] >> 5 == 0b11),
+    );
+
+    // What is written to one in the background, and what it answers, stays there.
+    let settings_before = settings(sixth);
+    let raw = raw_settings(fifth, 1, 0);
+    let _ = set_settings(fifth, TCSETS, &raw);
+    checks.that(
+        "each has its own settings",
+        settings(sixth) == settings_before,
+    );
+    let _ = sys::write(fifth, b"\x1b[2J\x1b[3;7Hab\x1b[6n");
+    let _ = sys::write(sixth, b"\x1b[2J\x1b[1;1H");
+    checks.that("one in the background answers", reads(fifth, b"\x1b[3;9R"));
+    checks.is("the others get nothing of it", read_one(sixth), EAGAIN);
+    let _ = sys::write(fifth, b"\x1b[6n");
+    checks.that("each has its own cursor", reads(fifth, b"\x1b[3;9R"));
+    let _ = sys::write(fifth, b"\xc3");
+    let _ = sys::write(sixth, b"\xa9");
+    let _ = sys::write(fifth, b"\xa9\x1b[6n");
+    checks.that("halves of characters", reads(fifth, b"\x1b[3;10R"));
+    let _ = sys::write(fifth, b"\x1bc");
+    let _ = sys::write(sixth, b"\x1bc");
+    let _ = set_settings(fifth, TCSETS, &settings_before);
+
+    let waiting = spawn(|| sys::ioctl(fifth, VT_WAITACTIVE, 5) as i32);
+    sleep(30);
+    checks.is(
+        "somebody waits for the fifth",
+        sys::wait4(waiting, ptr::null_mut(), 1, 0),
+        0,
+    );
+    checks.is(
+        "bring the fifth to the front",
+        sys::ioctl(first, VT_ACTIVATE, 5),
+        0,
+    );
+    checks.that("it is in front", front() == 5);
+    checks.is("the wait is over", wait(waiting, 0).1 as isize, 0);
+    let current = sys::open(c"/dev/tty0".as_ptr().cast(), FLAGS, 0) as i32;
+    let _ = set_settings(fifth, TCSETS, &raw);
+    checks.that("`/dev/tty0` is the one in front", settings(current) == raw);
+    let _ = set_settings(fifth, TCSETS, &settings_before);
+    checks.is("back again", sys::ioctl(first, VT_ACTIVATE, before), 0);
+    checks.is(
+        "wait for the one in front",
+        sys::ioctl(first, VT_WAITACTIVE, before),
+        0,
+    );
+    for number in [0, 7, usize::MAX] {
+        checks.is(
+            "a console that does not exist",
+            sys::ioctl(first, VT_ACTIVATE, number),
+            ENXIO,
+        );
+        checks.is(
+            "waiting for it",
+            sys::ioctl(first, VT_WAITACTIVE, number),
+            ENXIO,
+        );
+    }
+    let mut free = 0i32;
+    checks.is(
+        "ask for a free one",
+        sys::ioctl(first, VT_OPENQRY, &raw mut free as usize),
+        0,
+    );
+    checks.that(
+        "it has no session",
+        free == -1 || number(free_console(free), TIOCGSID) == ENOTTY,
+    );
+    checks.is("a bad address", sys::ioctl(first, VT_GETSTATE, 8), EFAULT);
+    let terminal = Terminal::new();
+    checks.is(
+        "not on others",
+        sys::ioctl(terminal.master, VT_ACTIVATE, 1),
+        ENOTTY,
+    );
+    let refused = spawn(|| {
+        let _ = sys::setsid();
+        let _ = sys::setuid(1000);
+        first_wrong(&[
+            sys::ioctl(first, VT_ACTIVATE, 5) == EPERM,
+            sys::ioctl(first, VT_WAITACTIVE, 5) == EPERM,
+            sys::open(c"/dev/tty5".as_ptr().cast(), FLAGS, 0) == EACCES,
+            sys::open(c"/dev/tty0".as_ptr().cast(), FLAGS, 0) == EACCES,
+        ])
+    });
+    checks.is("other users", wait(refused, 0).1 as isize, 0);
+    checks.that("nothing has changed", usize::from(front()) == before);
+    for fd in [first, fifth, sixth, current] {
+        let _ = sys::close(fd);
+    }
+}
+
+fn free_console(number: i32) -> i32 {
+    let path = cstr(format!("/dev/tty{number}").as_bytes());
+    sys::open(path.as_ptr(), O_RDWR | O_NOCTTY, 0) as i32
+}
+
 fn main(args: &[&[u8]]) -> i32 {
     match args.get(1).copied() {
         Some(b"stay") => return stay(),
@@ -638,6 +761,7 @@ fn main(args: &[&[u8]]) -> i32 {
     check_keys(checks);
     check_ends(checks);
     check_layouts(checks);
+    check_consoles(checks);
     checks.finish()
 }
 

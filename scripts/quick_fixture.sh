@@ -460,9 +460,18 @@ case "$SCENARIO" in
       "root"
       "__wait 3"
       "cat /tmp/old-console"
+      # The second console gets a login of its own, and the keys.
+      "__sendkey ctrl-alt-f2" "__wait 1"
+      "alice" "__wait 2"
+      "{ tty; id -un; ps -o tty= -p \$\$; } > /tmp/second; test -w \$(tty) && echo own >> /tmp/second"
+      "__wait 1"
+      "__sendkey alt-f1" "__wait 1"
+      "tty; cat /tmp/second | tr '\\n' ' '; echo; ps -e | grep -c login"
     )
     EXPECTS=(
       "^tty_check: [0-9]* passed, 0 failed$"
+      "^/dev/tty1$"
+      "^/dev/tty2 alice tty2 own $"
       "TTY delivered signal 2"
       "init: /bin/login exited; respawning"
       "^dead$"

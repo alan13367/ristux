@@ -1,0 +1,71 @@
+# The desktop
+
+What it should be is in the [roadmap](roadmap.md#desktop): customisable like KDE, light, fast, and
+robust, with the terminal as a complete system beside it. This is how it gets there. Only the
+virtual consoles are built yet.
+
+## The parts
+
+```
+ programs:   terminal   files   settings   panel   launcher   ...
+                 \        |        |         |       /
+                  Wayland, over a socket in $XDG_RUNTIME_DIR
+                                   |
+ compositor: windows, input, what goes where          (one for each session)
+             a list of shapes and pictures  ->  renderer: CPU now, GPU later
+                                   |
+ seat:       gives the session in front its screen, keyboard, and mouse
+                                   |
+ kernel:     /dev/dri/card0     /dev/input/event*     /dev/tty1 ... tty7
+```
+
+Each line only knows the one below it. The kernel knows nothing about windows.
+
+## Decisions
+
+- **The screen is a DRM device**, `/dev/dri/card0`, with the calls of Linux for modes and simple
+  buffers, as its driver `simpledrm` has them for the screen that the firmware set up. Programs
+  draw into ordinary memory, and the kernel copies what they say has changed.
+  - The memory of the card is never mapped into a program. So the kernel can take the screen away
+    at any time without asking, and a desktop that hangs cannot keep anybody from a terminal.
+  - Reading that memory is very slow. A program with a copy of its own does not have to.
+  - The driver for Intel gets the same calls, with more modes and real page flips. The compositor
+    does not change.
+  - Compositors in Rust from elsewhere use these calls, too.
+  - `/dev/fb0` would be less work, but none of this is possible with it.
+- **Virtual consoles as on Linux.** `/dev/tty1` to `tty6` are terminals, and the desktop is on
+  `tty7`. `Ctrl+Alt+F1` to `F7` switch, and among terminals also `Alt+F1` to `F6`. The kernel
+  handles these keys before any program sees them, also when one has grabbed the keyboard.
+  `/dev/tty0` is the one in front. Only the first terminal has a login from the start; the others
+  get theirs when somebody goes there.
+- **Who is in front gets the input.** An open `/dev/input` file belongs to a console, and is quiet
+  while another one is in front. A key that is held while switching is released for the one that
+  loses it.
+- **A seat program**, small and with the rights of root, opens these devices for the session in
+  front and hands them over a socket. The compositor and everything above it runs as the user.
+- **A compositor of our own** in Rust, without C, like the rest of the system. It speaks Wayland
+  with the stable protocols `xdg-shell`, `layer-shell` for panels, and `wl_shm` for pictures.
+- **Panel, launcher, and notifications are ordinary programs** that the compositor starts, and
+  starts again when they crash.
+- **All settings are text files** in `~/.config/ristux/`, which apply when they are saved. A mistake
+  in one keeps the settings from before and says where the mistake is.
+
+## Steps
+
+Each one works alone, has its tests, and leaves a system that can be used.
+
+1. **Virtual consoles.** Done. Six terminals, each with its own grid, line editing, and session.
+   *Check:* a program that writes to one in the background shows nothing on the others, and
+   signals and hangups reach only their own session.
+2. **The screen for programs:** `/dev/dri/card0`, and input that follows the console in front.
+   *Check:* a test program draws a picture that a screenshot confirms, the terminal comes back
+   unchanged, and it also does so when the program is stopped, hangs, or is killed.
+3. **The compositor** with one program, then windows, pointer, keyboard layouts, and the clipboard.
+   *Check:* limits for memory, for the time from a key to the screen, and that nothing is drawn
+   while nothing changes.
+4. **The toolkit and the terminal** of the desktop, with fonts that scale.
+5. **Panel, launcher, settings, files**, and the question of the installer whether the desktop or
+   the terminal comes first.
+
+Known limits until there is a driver for the display: one resolution, chosen by the firmware, and
+moving pictures can tear.

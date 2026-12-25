@@ -129,7 +129,7 @@ impl State {
 /// The number of the device in the form that `stat` uses.
 fn terminal_number(terminal: Terminal) -> usize {
     match terminal {
-        Terminal::Console => 5 << 8 | 1,
+        Terminal::Console(number) => 4 << 8 | (number + 1),
         Terminal::Pty(number) => (136 << 8) + number,
     }
 }

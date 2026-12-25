@@ -248,7 +248,7 @@ What exists so far:
 6. USB keyboards, mice, tablets, sticks, disks, and network adapters, which can come and go. Done
    in virtual machines. The system can also start from a USB disk and have its root there.
 7. An installer for GPT, an EFI system partition, and SATA disks. Done in virtual
-   machines. It offers all disks. Installing next to another system is missing.
+   machines. It offers all disks, and can install beside another system.
 
 **Done when:** Ristux installs to an N150 mini PC's internal disk, boots without the
 USB stick, accepts input from a USB keyboard, gets an address by DHCP, and
@@ -277,7 +277,7 @@ can be updated without reinstalling.
 The terminal stays a complete system of its own. The desktop is another virtual console:
 `Ctrl+Alt+F1` and so on switch, and the installer asks which one comes first. Nothing of this
 is built yet, except what it stands on: `/dev/input`, shared memory, and passing open files
-between programs.
+between programs. The design is in [desktop.md](desktop.md).
 
 What it must be:
 
@@ -289,8 +289,8 @@ What it must be:
 - **Robust.** Panel, launcher, and settings are programs of their own. When one of them crashes,
   windows stay, and it starts again.
 
-1. **The screen for programs.** `/dev/fb0` can be mapped, tells its size, and belongs to the
-   virtual console in front.
+1. **Virtual consoles, and the screen for programs** as `/dev/dri/card0`, with the calls of Linux.
+   Programs draw into memory, and the kernel copies it, so it can always take the screen back.
 2. **A compositor** in Rust that speaks Wayland, so that programs written for it can be ported.
    What it draws is a list of simple shapes and pictures, as GPUs want it. The first part that
    draws such a list uses the CPU, and one for a GPU can take its place.

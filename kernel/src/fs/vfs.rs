@@ -37,7 +37,7 @@ use super::{
     special::Special,
 };
 use crate::{
-    drivers, firmware,
+    console, drivers, firmware,
     initrd::Initrd,
     memory::page_cache,
     process::{self, OpenPlace, Pid, TerminalUse},
@@ -188,14 +188,14 @@ struct OpenFile {
     fifo: Option<Fifo>,
     /// Where it was found, for those who watch its directory.
     name: Option<Name>,
-    /// For the console, how many sessions had ended on it.
+    /// For a console, how many sessions had ended on it.
     hangups: u32,
 }
 
 impl OpenFile {
-    /// Whether this is the console, but was opened in a session that has ended.
+    /// Whether this is a console, but was opened in a session that has ended.
     fn is_hung_up(&self) -> bool {
-        self.object.terminal() == Some(Terminal::Console) && self.hangups != tty::hangups()
+        self.hangups != self.object.hangups()
     }
 }
 
@@ -224,7 +224,7 @@ impl Object {
             Self::PtyMaster(index) | Self::PtySlave(index) => Some(Event::Pty(index)),
             Self::Node(_, NodeKind::Device(kind)) => matches!(
                 kind,
-                DeviceKind::Console | DeviceKind::Tty | DeviceKind::Keyboard
+                DeviceKind::Console | DeviceKind::Virtual(_) | DeviceKind::Keyboard
             )
             .then_some(Event::Terminal),
             Self::Node(..) => None,
@@ -234,10 +234,21 @@ impl Object {
     fn terminal(self) -> Option<Terminal> {
         match self {
             Self::PtyMaster(index) | Self::PtySlave(index) => Some(Terminal::Pty(index)),
-            Self::Node(_, NodeKind::Device(DeviceKind::Console | DeviceKind::Tty)) => {
-                Some(Terminal::Console)
+            Self::Node(_, NodeKind::Device(DeviceKind::Console)) => {
+                Some(Terminal::Console(console::FIRST))
+            }
+            Self::Node(_, NodeKind::Device(DeviceKind::Virtual(number))) => {
+                Some(Terminal::Console(number))
             }
             Self::Node(..) | Self::Pipe(_) => None,
+        }
+    }
+
+    /// How many sessions have ended on this, if it is a console.
+    fn hangups(self) -> u32 {
+        match self.terminal() {
+            Some(Terminal::Console(number)) => tty::hangups(number),
+            _ => 0,
         }
     }
 }
@@ -251,7 +262,8 @@ pub enum LockKind {
 /// Terminal that `/dev/tty` means for a process.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Terminal {
-    Console,
+    /// By its number from 0.
+    Console(usize),
     Pty(usize),
 }
 
@@ -1105,10 +1117,16 @@ impl Vfs {
                 return Err(VfsError::IsSound(device));
             }
             NodeKind::Device(DeviceKind::Tty) => match options.terminal {
-                Some(Terminal::Console) => Object::Node(node, info.kind),
+                Some(Terminal::Console(number)) => {
+                    Object::Node(node, NodeKind::Device(DeviceKind::Virtual(number)))
+                }
                 Some(Terminal::Pty(pty)) => self.open_pty_slave(pty)?,
                 None => return Err(VfsError::NoDevice),
             },
+            NodeKind::Device(DeviceKind::Front) => Object::Node(
+                node,
+                NodeKind::Device(DeviceKind::Virtual(console::front())),
+            ),
             kind => Object::Node(node, kind),
         };
         if let Object::Node(node, _) = object {
@@ -1428,9 +1446,12 @@ impl Vfs {
                 Ok(count)
             }
             // `read_terminal` is for these.
-            DeviceKind::Console | DeviceKind::Tty | DeviceKind::Input(_) | DeviceKind::Sound(_) => {
-                Err(VfsError::Invalid)
-            }
+            DeviceKind::Console
+            | DeviceKind::Virtual(_)
+            | DeviceKind::Front
+            | DeviceKind::Tty
+            | DeviceKind::Input(_)
+            | DeviceKind::Sound(_) => Err(VfsError::Invalid),
             DeviceKind::Null
             | DeviceKind::Serial
             | DeviceKind::Framebuffer
@@ -1473,10 +1494,12 @@ impl Vfs {
             |terminal: &Discipline| terminal.stops_output().then_some(terminal.foreground);
         let checked = match object {
             Object::PtySlave(pty) => output_foreground(&self.pty(pty)?.terminal),
-            Object::Node(..) if object.terminal().is_some() => {
-                tty::with_console(|console| output_foreground(console))
-            }
-            _ => None,
+            _ => match object.terminal() {
+                Some(Terminal::Console(number)) => {
+                    tty::with_console(number, |console| output_foreground(console))
+                }
+                _ => None,
+            },
         };
         if let (Some(terminal), Some(foreground)) = (object.terminal(), checked) {
             process::check_foreground(terminal, foreground, TerminalUse::Change)?;
@@ -1512,8 +1535,12 @@ impl Vfs {
 
     fn write_device(&self, device: DeviceKind, offset: u64, input: &[u8]) -> FsResult<usize> {
         match device {
-            DeviceKind::Console | DeviceKind::Tty => {
-                crate::tty::write(input);
+            DeviceKind::Console => {
+                tty::write(console::FIRST, input);
+                Ok(input.len())
+            }
+            DeviceKind::Virtual(number) => {
+                tty::write(number, input);
                 Ok(input.len())
             }
             DeviceKind::Serial => {
@@ -1542,7 +1569,10 @@ impl Vfs {
             DeviceKind::Null | DeviceKind::Zero | DeviceKind::Random | DeviceKind::URandom => {
                 Ok(input.len())
             }
-            DeviceKind::Keyboard
+            // Opening these gives something else.
+            DeviceKind::Front
+            | DeviceKind::Tty
+            | DeviceKind::Keyboard
             | DeviceKind::Input(_)
             | DeviceKind::Sound(_)
             | DeviceKind::Ptmx
@@ -1677,11 +1707,13 @@ impl Vfs {
             },
             Object::Node(_, kind) => PollReady {
                 read: match kind {
-                    NodeKind::Device(DeviceKind::Console | DeviceKind::Tty) => {
-                        tty::with_console(|console| console.has_input())
-                    }
                     NodeKind::Device(DeviceKind::Keyboard) => false,
-                    _ => true,
+                    _ => match file.object.terminal() {
+                        Some(Terminal::Console(number)) => {
+                            tty::with_console(number, |console| console.has_input())
+                        }
+                        _ => true,
+                    },
                 },
                 write: true,
                 ..PollReady::default()
@@ -1885,7 +1917,7 @@ impl OpenFile {
             entries: None,
             fifo: None,
             name: None,
-            hangups: tty::hangups(),
+            hangups: object.hangups(),
         }
     }
 }
@@ -1990,6 +2022,8 @@ fn device_metadata(kind: DeviceKind) -> FileMetadata {
     let mode = match kind {
         DeviceKind::Block(_)
         | DeviceKind::Console
+        | DeviceKind::Virtual(_)
+        | DeviceKind::Front
         | DeviceKind::Keyboard
         | DeviceKind::Input(_)
         | DeviceKind::Framebuffer => 0o600,
@@ -2079,10 +2113,16 @@ fn set_up(vfs: &mut Vfs, initrd: &Initrd) -> FsResult<()> {
         ("serial", DeviceKind::Serial),
         ("keyboard", DeviceKind::Keyboard),
         ("tty", DeviceKind::Tty),
+        ("tty0", DeviceKind::Front),
         ("ptmx", DeviceKind::Ptmx),
         ("fb0", DeviceKind::Framebuffer),
     ] {
         devices.add_device(dir, name, device_metadata(kind), kind)?;
+    }
+    for number in 0..console::COUNT {
+        let kind = DeviceKind::Virtual(number);
+        let name = format!("tty{}", number + 1);
+        devices.add_device(dir, &name, device_metadata(kind), kind)?;
     }
     for (name, target) in [
         ("fd", "/proc/self/fd"),
@@ -2695,7 +2735,7 @@ impl File {
             }
             let event = file.object.event();
             let result = match file.object.terminal().ok_or(VfsError::NotTerminal)? {
-                Terminal::Console => tty::with_console(f),
+                Terminal::Console(number) => tty::with_console(number, f),
                 Terminal::Pty(pty) => f(&mut vfs.pty_mut(pty)?.terminal),
             };
             Ok((event, result))
@@ -2740,8 +2780,9 @@ impl File {
                 }
                 Ok(outcome)
             };
-            let Terminal::Pty(pty) = terminal else {
-                return tty::with_console(read);
+            let pty = match terminal {
+                Terminal::Pty(pty) => pty,
+                Terminal::Console(number) => return tty::with_console(number, read),
             };
             let pty = vfs.pty_mut(pty)?;
             let outcome = read(&mut pty.terminal)?;
@@ -2759,7 +2800,7 @@ impl File {
 /// Ends the use of a terminal by a session. Returns the group in the foreground.
 pub fn disconnect_terminal(terminal: Terminal, session: Pid) -> Option<Pid> {
     match terminal {
-        Terminal::Console => tty::disconnect(session),
+        Terminal::Console(number) => tty::disconnect(number, session),
         Terminal::Pty(pty) => with_vfs(|vfs| {
             let discipline = &mut vfs.pty_mut(pty).ok()?.terminal;
             (discipline.session == Some(session)).then(|| discipline.end_session())?
@@ -2878,7 +2919,7 @@ fn describe(file: &File) -> FsResult<String> {
     }
     if !file.is_pty_master() {
         match file.terminal() {
-            Some(Terminal::Console) => return Ok(String::from("/dev/console")),
+            Some(Terminal::Console(number)) => return Ok(format!("/dev/tty{}", number + 1)),
             Some(Terminal::Pty(number)) => return Ok(format!("/dev/pts/{number}")),
             None => {}
         }
@@ -3032,7 +3073,7 @@ fn test() -> FsResult<()> {
 /// The group that a terminal has in the foreground.
 pub fn foreground_group(terminal: Terminal) -> Option<Pid> {
     match terminal {
-        Terminal::Console => tty::with_console(|console| console.foreground),
+        Terminal::Console(number) => tty::with_console(number, |console| console.foreground),
         Terminal::Pty(number) => with_vfs(|vfs| vfs.pty_mut(number).ok()?.terminal.foreground),
     }
 }

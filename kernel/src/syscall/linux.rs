@@ -1661,7 +1661,7 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
     if let Some(result) = interfaces::ioctl(&file, request, argp) {
         return result;
     }
-    let is_console = file.terminal() == Some(fs::Terminal::Console);
+    let is_console = matches!(file.terminal(), Some(fs::Terminal::Console(_)));
     match request {
         terminals::FIONREAD if file.special().is_some() => {
             let count = file.readable_bytes().map_err(files::errno)?;

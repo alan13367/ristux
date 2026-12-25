@@ -237,7 +237,7 @@ impl Source {
                 *held = None;
             }
         }
-        if !has_owner {
+        if !switches_console(code, is_pressed) && !has_owner {
             type_key(code, is_pressed);
         }
     }
@@ -444,6 +444,23 @@ pub const FIRST_EXTENDED: u16 = 96;
 pub const LAST_PLAIN: u16 = 88;
 /// One more key of Brazilian and Japanese keyboards, and its scancode.
 pub const KEY_RO: (u16, u8) = (89, 0x73);
+
+/// `Alt` with a function key brings a console to the front, with or without `Ctrl`. No program can
+/// prevent it, so that there is always a way out. Returns whether this was such a key.
+fn switches_console(code: u16, is_pressed: bool) -> bool {
+    const ALT: u16 = 56;
+    const F1: u16 = 59;
+    static IS_ALT_HELD: AtomicBool = AtomicBool::new(false);
+    if code == ALT {
+        IS_ALT_HELD.store(is_pressed, Ordering::Relaxed);
+    }
+    let number = usize::from(code.wrapping_sub(F1));
+    if !is_pressed || number >= crate::console::COUNT || !IS_ALT_HELD.load(Ordering::Relaxed) {
+        return false;
+    }
+    tty::show(number);
+    true
+}
 
 /// Gives a key to the console.
 fn type_key(code: u16, is_pressed: bool) {

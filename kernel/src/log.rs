@@ -3,11 +3,13 @@ use core::fmt;
 
 use crate::{arch::x86_64::instructions, console, drivers, sync::spinlock::SpinLock};
 
-/// The first bytes of a character of which the rest is still to come.
-static UNFINISHED: SpinLock<Unfinished> = SpinLock::new(Unfinished {
-    bytes: [0; 4],
-    len: 0,
-});
+/// For each console the first bytes of a character of which the rest is still to come.
+static UNFINISHED: [SpinLock<Unfinished>; console::COUNT] = [const {
+    SpinLock::new(Unfinished {
+        bytes: [0; 4],
+        len: 0,
+    })
+}; console::COUNT];
 
 struct Unfinished {
     bytes: [u8; 4],
@@ -31,17 +33,20 @@ pub fn serial_print(args: fmt::Arguments<'_>) {
     });
 }
 
-/// Shows what a program writes, which may be parts of characters. Returns what the terminal
-/// answers. `returns` is whether a new line also starts at the left.
-pub fn write_bytes(bytes: &[u8], returns: bool) -> Vec<u8> {
+/// Shows what a program writes to a console, which may be parts of characters. Returns what the
+/// terminal answers. `returns` is whether a new line also starts at the left.
+pub fn write_bytes(number: usize, bytes: &[u8], returns: bool) -> Vec<u8> {
     let mut replies = Vec::new();
     let mut show = |text: &str| {
         instructions::without_interrupts(|| {
-            let _ = drivers::serial::write_str(text);
-            replies.extend(console::write_text(text, returns));
+            // The serial port shows the first console.
+            if number == console::FIRST {
+                let _ = drivers::serial::write_str(text);
+            }
+            replies.extend(console::write_text(number, text, returns));
         });
     };
-    let mut unfinished = UNFINISHED.lock();
+    let mut unfinished = UNFINISHED[number].lock();
     let mut rest = bytes;
     while unfinished.len > 0
         && let Some((byte, after)) = rest.split_first()

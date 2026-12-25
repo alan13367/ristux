@@ -33,7 +33,12 @@ pub enum DeviceKind {
     Zero,
     Random,
     URandom,
+    /// The first of the virtual consoles.
     Console,
+    /// A virtual console, by its number from 0: `/dev/tty1` and so on.
+    Virtual(usize),
+    /// `/dev/tty0`, the virtual console in front when it is opened.
+    Front,
     Serial,
     Block(BlockDevice),
     Keyboard,

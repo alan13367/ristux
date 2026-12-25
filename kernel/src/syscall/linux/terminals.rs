@@ -2,10 +2,12 @@
 
 use super::*;
 use crate::{
+    console,
     fs::{FsResult, Terminal},
     process::{ForegroundError, Pid, TerminalUse},
+    sched::{self, Event},
     signal::Signal,
-    tty::{Discipline, TERMIOS_SIZE, WINDOW_SIZE},
+    tty::{self, Discipline, TERMIOS_SIZE, WINDOW_SIZE},
 };
 
 const TCGETS: u64 = 0x5401;
@@ -25,6 +27,10 @@ const TIOCNOTTY: u64 = 0x5422;
 const TIOCGSID: u64 = 0x5429;
 const TIOCGPTN: u64 = 0x8004_5430;
 const TIOCSPTLCK: u64 = 0x4004_5431;
+const VT_OPENQRY: u64 = 0x5600;
+const VT_GETSTATE: u64 = 0x5603;
+const VT_ACTIVATE: u64 = 0x5606;
+const VT_WAITACTIVE: u64 = 0x5607;
 
 /// Handles a request if it is one for terminals.
 pub(super) fn ioctl(file: &File, request: u64, argp: usize) -> Option<Result<u64, i64>> {
@@ -73,9 +79,51 @@ pub(super) fn ioctl(file: &File, request: u64, argp: usize) -> Option<Result<u64
                     .map(|()| 0)
                     .map_err(files::errno)
             }),
+        VT_OPENQRY | VT_GETSTATE | VT_ACTIVATE | VT_WAITACTIVE => {
+            let Terminal::Console(_) = terminal else {
+                return Some(Err(ENOTTY));
+            };
+            switch(terminal, request, argp)
+        }
         _ => return None,
     };
     Some(result)
+}
+
+/// The requests for the virtual consoles, which programs count from 1.
+fn switch(terminal: Terminal, request: u64, argp: usize) -> Result<u64, i64> {
+    let is_used = |number: usize| tty::with_console(number, |console| console.session.is_some());
+    match request {
+        VT_OPENQRY => {
+            let free = (0..console::COUNT).find(|number| !is_used(*number));
+            let number = free.map_or(-1, |number| number as i32 + 1);
+            write_bytes(argp, &number.to_le_bytes())
+        }
+        VT_GETSTATE => {
+            let used = (0..console::COUNT)
+                .filter(|number| is_used(*number))
+                .fold(1u16, |used, number| used | 2 << number);
+            let state = [console::front() as u16 + 1, 0, used].map(u16::to_le_bytes);
+            write_bytes(argp, state.as_flattened())
+        }
+        _ => {
+            if !process::is_own_terminal(terminal) && !files::user().is_superuser() {
+                return Err(EPERM);
+            }
+            let number = argp
+                .checked_sub(1)
+                .filter(|number| *number < console::COUNT)
+                .ok_or(ENXIO)?;
+            if request == VT_ACTIVATE {
+                tty::show(number);
+                return Ok(0);
+            }
+            sched::wait_for(&[Event::Terminal], None, || {
+                (console::front() == number).then_some(0)
+            })
+            .map_err(|_| EINTR)
+        }
+    }
 }
 
 fn with<T>(file: &File, f: impl FnOnce(&mut Discipline) -> T) -> Result<T, i64> {

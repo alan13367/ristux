@@ -4,8 +4,9 @@
 extern crate alloc;
 extern crate ristux_userland;
 
+use alloc::format;
 use core::{ffi::CStr, ptr};
-use ristux_userland::{installer_support as inst, sys};
+use ristux_userland::{installer_support as inst, installer_support::cstr, sys};
 
 /// Whether the system runs from the installer, in memory.
 fn is_live() -> bool {
@@ -17,11 +18,11 @@ fn is_live() -> bool {
         .any(|part| part == b"ristux.mode=live")
 }
 
-/// Opens the console as the standard files. When a session ends, those that were open
+/// Opens a terminal as the standard files. When a session ends, those that were open
 /// before are dead.
-fn open_console() {
+fn open_console(path: &[u8]) {
     const O_RDWR: i32 = 2;
-    let console = sys::open(b"/dev/console\0".as_ptr(), O_RDWR, 0);
+    let console = sys::open(cstr(path).as_ptr(), O_RDWR, 0);
     if console < 0 {
         return;
     }
@@ -36,8 +37,6 @@ fn open_console() {
     }
 }
 
-/// Runs a program in a session of its own that has the console, and returns its status.
-/// Ends the processes that nobody else waits for meanwhile.
 const SIG_SETMASK: i32 = 2;
 /// All that the first program listens to. They stay blocked, and `rt_sigtimedwait` takes them.
 const SIGNALS: u64 = {
@@ -57,9 +56,23 @@ const SIGNALS: u64 = {
     set
 };
 
+/// The terminals besides the first one, `/dev/tty2` and so on, and the process that has each.
+/// They get a login when somebody goes there.
+struct Others([isize; 5]);
+
+impl Others {
+    fn start(&mut self) {
+        for (process, number) in self.0.iter_mut().zip(2..) {
+            if *process <= 0 {
+                *process = start_session(&[c"/bin/login"], number);
+            }
+        }
+    }
+}
+
 /// Takes the results of programs that have ended, also of those whose parents are gone.
 /// Returns whether there are others, and the status of `wanted` if it has ended.
-fn reap(wanted: isize) -> (bool, Option<i32>) {
+fn reap(wanted: isize, others: &mut Others) -> (bool, Option<i32>) {
     const WNOHANG: i32 = 1;
     let mut result = None;
     loop {
@@ -68,17 +81,22 @@ fn reap(wanted: isize) -> (bool, Option<i32>) {
             0 => return (true, result),
             pid if pid < 0 => return (false, result),
             pid if pid == wanted => result = Some(status),
-            _ => {}
+            pid => {
+                if let Some(process) = others.0.iter_mut().find(|process| **process == pid) {
+                    *process = 0;
+                }
+            }
         }
     }
 }
 
 /// Waits for a program, and meanwhile for the wish to turn the computer off.
-fn wait_for(pid: isize) -> i32 {
+fn wait_for(pid: isize, others: &mut Others) -> i32 {
     loop {
-        if let (_, Some(status)) = reap(pid) {
+        if let (_, Some(status)) = reap(pid, others) {
             return status;
         }
+        others.start();
         match u8::try_from(sys::rt_sigtimedwait(&SIGNALS, None)).unwrap_or(0) {
             sys::SIGTERM => shut_down(sys::LINUX_REBOOT_CMD_RESTART),
             sys::SIGUSR1 => shut_down(sys::LINUX_REBOOT_CMD_HALT),
@@ -118,7 +136,7 @@ fn uptime_millis() -> u64 {
 fn all_end_within(millis: u64) -> bool {
     let end = uptime_millis() + millis;
     loop {
-        if !reap(0).0 {
+        if !reap(0, &mut Others([0; 5])).0 {
             return true;
         }
         let left = end.saturating_sub(uptime_millis());
@@ -133,9 +151,23 @@ fn all_end_within(millis: u64) -> bool {
     }
 }
 
-/// At most three words.
-fn run_session(command: &[&CStr]) -> Option<i32> {
-    const TIOCSCTTY: usize = 0x540e;
+/// Runs a program in a session of its own on the first terminal, and returns its status.
+/// Meanwhile it looks after the other terminals, and ends the processes that nobody else waits
+/// for.
+fn run_session(command: &[&CStr], others: &mut Others) -> Option<i32> {
+    let pid = start_session(command, 1);
+    if pid < 0 {
+        return None;
+    }
+    let status = wait_for(pid, others);
+    open_console(b"/dev/console");
+    Some(sys::exit_code(status))
+}
+
+/// Starts a program of at most three words in a session on a terminal, but only once this terminal
+/// is in front. The first one does not wait. Returns the process.
+fn start_session(command: &[&CStr], number: usize) -> isize {
+    const VT_WAITACTIVE: usize = 0x5607;
     let pid = sys::fork();
     if pid < 0 {
         let _ = sys::write(2, b"init: fork failed\n");
@@ -143,12 +175,19 @@ fn run_session(command: &[&CStr]) -> Option<i32> {
             tv_sec: 1,
             tv_nsec: 0,
         });
-        return None;
+        return pid;
     }
     if pid == 0 {
         let _ = sys::rt_sigprocmask(SIG_SETMASK, &0, ptr::null_mut(), 8);
         let _ = sys::setsid();
-        let _ = sys::ioctl(0, TIOCSCTTY, 0);
+        // This also makes it the terminal of the session.
+        open_console(format!("/dev/tty{number}").as_bytes());
+        // It belonged to the user before.
+        let _ = sys::fchown(0, 0, 0);
+        let _ = sys::fchmod(0, 0o600);
+        if number > 1 {
+            let _ = sys::ioctl(0, VT_WAITACTIVE, number);
+        }
         let path = command[0].as_ptr().cast();
         let mut argv = [ptr::null(); 4];
         for (place, word) in argv.iter_mut().zip(command) {
@@ -163,19 +202,22 @@ fn run_session(command: &[&CStr]) -> Option<i32> {
         let _ = sys::write(2, b"init: cannot start ");
         let _ = sys::write(2, command[0].to_bytes());
         let _ = sys::write(2, b"\n");
+        // It would be tried again at once.
+        let _ = sys::nanosleep(&sys::Timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        });
         sys::exit(127);
     }
-    let status = wait_for(pid);
-    open_console();
-    Some(sys::exit_code(status))
+    pid
 }
 
 /// Offers to install the system or to try it, again and again.
-fn run_live() -> ! {
+fn run_live(others: &mut Others) -> ! {
     /// What `ristux-setup` returns if the user wants to try the system.
     const TRY: i32 = 10;
     loop {
-        let status = run_session(&[c"/bin/ristux-setup"]);
+        let status = run_session(&[c"/bin/ristux-setup"], others);
         if status != Some(TRY) && status != Some(0) {
             let _ = sys::write(
                 1,
@@ -183,7 +225,7 @@ fn run_live() -> ! {
             );
         }
         // The sample user has no password.
-        let _ = run_session(&[c"/bin/login", c"-f", c"alice"]);
+        let _ = run_session(&[c"/bin/login", c"-f", c"alice"], others);
     }
 }
 
@@ -195,14 +237,15 @@ fn main(_args: &[&[u8]]) -> i32 {
         let _ = sys::sethostname(name.as_ptr(), name.len());
     }
 
+    let others = &mut Others([0; 5]);
     if is_live() {
-        run_live();
+        run_live(others);
     }
 
     let _ = sys::write(1, b"init: spawning /bin/login\n");
 
     loop {
-        let _ = run_session(&[c"/bin/login"]);
+        let _ = run_session(&[c"/bin/login"], others);
         let _ = sys::write(1, b"init: /bin/login exited; respawning\n");
     }
 }

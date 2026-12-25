@@ -5,7 +5,7 @@ use alloc::{string::String, sync::Arc};
 use super::*;
 use crate::fs::{
     At, ByteRange, File, LockKind, LockOwner, NewContent, NewTimes, NodeKind, Notices, OpenOptions,
-    Record, SetTimes, Stat, Terminal, VfsError, VolumeStats, counter::Counter, special::Special,
+    Record, SetTimes, Stat, VfsError, VolumeStats, counter::Counter, special::Special,
 };
 use crate::security::Access;
 
@@ -686,9 +686,14 @@ pub(super) fn open(dirfd: i32, path_ptr: usize, flags: i32, mode: u32) -> Result
         })?
         .map_err(errno)?;
     }
-    if flags & O_NOCTTY == 0 && matches!(file.terminal(), Some(Terminal::Pty(_))) {
-        // The first terminal that the leader of a session opens becomes that of the session.
-        let _ = file.is_terminal() && file.adopt_terminal().unwrap_or(false);
+    if flags & O_NOCTTY == 0 && file.is_terminal() {
+        // The first terminal that the leader of a session opens becomes that of the session, but
+        // not by a name that can mean several.
+        let is_shared = matches!(
+            file.stat().map_err(errno)?.info.kind,
+            NodeKind::Device(DeviceKind::Console | DeviceKind::Front)
+        );
+        let _ = !is_shared && file.adopt_terminal().unwrap_or(false);
     }
     process::add_file(file, close_on_exec)
         .map(|fd| fd as u64)
@@ -1379,6 +1384,8 @@ fn device_number(kind: NodeKind) -> (u32, u32) {
         DeviceKind::Serial => (4, 64),
         DeviceKind::Tty => (5, 0),
         DeviceKind::Console => (5, 1),
+        DeviceKind::Front => (4, 0),
+        DeviceKind::Virtual(number) => (4, number as u32 + 1),
         DeviceKind::Ptmx => (5, 2),
         DeviceKind::Block(device) => device.number(),
         DeviceKind::Keyboard => (13, 0),

@@ -428,9 +428,14 @@ The rest of the interface that user programs rely on:
 - Files have times to the nanosecond on disks with 256-byte inodes. Access times
   are kept only when a program sets them.
 - Devices currently include `/dev/null`, `/dev/zero`, `/dev/random`,
-  `/dev/urandom`, `/dev/tty`, `/dev/console`, `/dev/keyboard`, `/dev/ptmx`,
+  `/dev/urandom`, `/dev/tty`, `/dev/tty0` to `/dev/tty6`, `/dev/console`, `/dev/keyboard`, `/dev/ptmx`,
   `/dev/pts/N`, `/dev/fb0`, `/dev/serial`, `/dev/fd`, `/dev/input/eventN`, `/dev/dsp`,
   `/dev/mixer`, and those of disks, such as `/dev/vda`.
+- `/dev/tty1` to `/dev/tty6` are the virtual consoles, `/dev/tty0` is the one in front when it is
+  opened, and `/dev/console` is always the first one, which also has the messages of the kernel and
+  the serial port. `Alt+F1` to `F6` switch, with or without `Ctrl`; no program can prevent it. Of
+  the `ioctl` requests there are `VT_OPENQRY`, `VT_GETSTATE`, `VT_ACTIVATE`, and `VT_WAITACTIVE`.
+  `login` gives the terminal to the user, and `init` takes it back.
 - `/dev/input/eventN` is a keyboard, a mouse, or the like, with the events and `ioctl` requests
   of Linux. Only root can open it. A program gets up to 1024 events that it has not read; then
   they are replaced by one `SYN_DROPPED`. After the device was unplugged, `read` gives `ENODEV`

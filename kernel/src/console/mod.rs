@@ -1,4 +1,6 @@
-//! The console: what the kernel and programs write, as a terminal on the screen.
+//! The consoles: what the kernel and programs write, as terminals on the screen.
+//!
+//! There are several, and one of them is in front. The kernel writes to the first one.
 //!
 //! Writing only changes the grid of the terminal. A thread draws it, at most every 12 ms, so that
 //! long outputs do not wait for the screen. Before this thread runs, and when the kernel stops,
@@ -11,7 +13,7 @@ mod terminal;
 use alloc::vec::Vec;
 use core::{
     fmt::{self, Write},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use crate::{
@@ -29,8 +31,14 @@ const FRAME_NANOS: u64 = 12_000_000;
 /// Messages of the kernel do not wake the thread, because they come from everywhere.
 const LONGEST_NANOS: u64 = 250_000_000;
 
+/// How many consoles there are.
+pub const COUNT: usize = 6;
+/// The one for messages of the kernel and for the serial port.
+pub const FIRST: usize = 0;
+
 static WRITER: SpinLock<Writer> = SpinLock::new(Writer {
-    terminal: None,
+    terminals: [const { None }; COUNT],
+    size: (0, 0),
     early: Early {
         bytes: [0; EARLY],
         len: 0,
@@ -40,6 +48,8 @@ static WRITER: SpinLock<Writer> = SpinLock::new(Writer {
 static SCREEN: SpinLock<Option<Screen>> = SpinLock::new(None);
 /// Something was written that the screen does not show.
 static HAS_CHANGED: AtomicBool = AtomicBool::new(false);
+/// The console that the screen shows and that gets the keys.
+static FRONT: AtomicUsize = AtomicUsize::new(FIRST);
 /// Whether the thread draws.
 static HAS_THREAD: AtomicBool = AtomicBool::new(false);
 
@@ -52,8 +62,23 @@ struct Early {
 }
 
 struct Writer {
-    terminal: Option<Terminal>,
+    /// The first exists as soon as there is memory, and the others when somebody uses them.
+    terminals: [Option<Terminal>; COUNT],
+    /// Rows and columns of the screen.
+    size: (usize, usize),
     early: Early,
+}
+
+impl Writer {
+    /// The terminal of a console, unless there is no memory yet.
+    fn terminal(&mut self, number: usize) -> Option<&mut Terminal> {
+        let (rows, columns) = self.size;
+        let terminal = self.terminals.get_mut(number)?;
+        if terminal.is_none() && rows > 0 {
+            *terminal = Some(Terminal::new(rows, columns));
+        }
+        terminal.as_mut()
+    }
 }
 
 impl Write for Early {
@@ -74,7 +99,7 @@ impl Early {
 
 impl Write for Writer {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        match &mut self.terminal {
+        match self.terminal(FIRST) {
             Some(terminal) => terminal.write_str(text),
             None => self.early.write_str(text),
         }
@@ -90,7 +115,8 @@ pub fn init(info: Option<FramebufferInfo>) {
     {
         let mut writer = WRITER.lock();
         let _ = terminal.write_str(writer.early.text());
-        writer.terminal = Some(terminal);
+        writer.size = (rows, columns);
+        writer.terminals[FIRST] = Some(terminal);
     }
     let description = screen.description();
     let works = screen.self_test();
@@ -127,17 +153,36 @@ extern "C" fn serve(_: usize) {
 /// The other CPUs have stopped, and the thread with them.
 pub fn draw_without_thread() {
     HAS_THREAD.store(false, Ordering::Release);
+    draw_now();
+}
+
+/// Shows the messages of the kernel, and does not wait for the thread, in case that nothing runs
+/// any more.
+pub fn draw_now() {
+    FRONT.store(FIRST, Ordering::Release);
     draw();
 }
 
-/// Does not wait for the thread, in case that nothing runs any more.
-pub fn draw_now() {
-    draw();
+/// The number of the console in front, from 0.
+pub fn front() -> usize {
+    FRONT.load(Ordering::Acquire)
+}
+
+/// Brings a console to the front. Returns whether it was behind. An interrupt may do this.
+pub fn show(number: usize) -> bool {
+    if number >= COUNT || FRONT.swap(number, Ordering::AcqRel) == number {
+        return false;
+    }
+    changed();
+    wake();
+    true
 }
 
 fn changed() {
     HAS_CHANGED.store(true, Ordering::Release);
-    if !HAS_THREAD.load(Ordering::Acquire) || spinlock::is_panicking() {
+    if spinlock::is_panicking() {
+        draw_now();
+    } else if !HAS_THREAD.load(Ordering::Acquire) {
         draw();
     }
 }
@@ -151,8 +196,8 @@ fn draw() {
             return;
         };
         HAS_CHANGED.store(false, Ordering::Release);
-        let writer = WRITER.lock();
-        let Some(terminal) = &writer.terminal else {
+        let mut writer = WRITER.lock();
+        let Some(terminal) = writer.terminal(front()) else {
             return;
         };
         screen.prepare(terminal.cells(), terminal.cursor());
@@ -178,7 +223,7 @@ pub fn size() -> [u16; 4] {
 
 pub fn write_fmt(args: fmt::Arguments<'_>) {
     let mut writer = WRITER.lock();
-    let _ = match &mut writer.terminal {
+    let _ = match writer.terminal(FIRST) {
         Some(terminal) if !spinlock::is_panicking() => terminal.write_message(args),
         _ => writer.write_fmt(args),
     };
@@ -186,22 +231,23 @@ pub fn write_fmt(args: fmt::Arguments<'_>) {
     changed();
 }
 
-/// Shows what a program writes, and returns what the terminal answers. `returns` is whether a new
-/// line also starts at the left.
-pub fn write_text(text: &str, returns: bool) -> Vec<u8> {
+/// Shows what a program writes to a console, and returns what the terminal answers. `returns` is
+/// whether a new line also starts at the left.
+pub fn write_text(number: usize, text: &str, returns: bool) -> Vec<u8> {
     let replies = {
         let mut writer = WRITER.lock();
-        if let Some(terminal) = &mut writer.terminal {
-            terminal.returns_at_line_end = returns;
-        }
-        let _ = writer.write_str(text);
+        let Some(terminal) = writer.terminal(number) else {
+            return Vec::new();
+        };
+        terminal.returns_at_line_end = returns;
+        let _ = terminal.write_str(text);
         // Messages of the kernel can come at any time.
-        writer.terminal.as_mut().map_or(Vec::new(), |terminal| {
-            terminal.returns_at_line_end = true;
-            terminal.take_replies()
-        })
+        terminal.returns_at_line_end = true;
+        terminal.take_replies()
     };
-    changed();
+    if number == front() {
+        changed();
+    }
     replies
 }
 
@@ -212,16 +258,16 @@ pub fn wake() {
     }
 }
 
-/// Whether programs want other sequences for the cursor keys.
-pub fn has_application_keys() -> bool {
+/// Whether the programs on a console want other sequences for the cursor keys.
+pub fn has_application_keys(number: usize) -> bool {
     let writer = WRITER.lock();
-    let terminal = writer.terminal.as_ref();
+    let terminal = writer.terminals.get(number).and_then(Option::as_ref);
     terminal.is_some_and(|terminal| terminal.has_application_keys)
 }
 
-/// Makes the screen empty and forgets all settings of programs.
+/// Makes the first console empty and forgets all settings of programs.
 pub fn reset() {
-    if let Some(terminal) = &mut WRITER.lock().terminal {
+    if let Some(terminal) = WRITER.lock().terminal(FIRST) {
         terminal.reset();
     }
     changed();
