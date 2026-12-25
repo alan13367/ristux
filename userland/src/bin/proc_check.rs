@@ -1871,17 +1871,23 @@ fn check_scheduling(checks: &mut Checks) {
         used.iter().all(|used| *used >= 900),
     );
     let busy: Vec<&dyn Fn()> = (0..count * 2).map(|_| &nothing as &dyn Fn()).collect();
-    // Meanwhile others still get their turn soon.
+    // Meanwhile others still get their turn soon. An idle system shows how late the timer itself
+    // is: up to 10 ms in QEMU on macOS, which delays it to save power.
+    let idle = latest_wake_up(40);
+    checks.that(
+        &format!("the timer is in time ({idle} ms late)"),
+        idle <= 15,
+    );
     let child = spawn(|| latest_wake_up(40) as i32);
     let used = compete(&busy);
     checks.that(
         &format!("two busy programs for each CPU ({used:?} ms)"),
         used.iter().all(|used| used.abs_diff(500) <= 40),
     );
-    let latest = wait(child, 0).1 >> 8;
+    let latest = (wait(child, 0).1 >> 8) as u64;
     checks.that(
         &format!("a sleeper wakes up in time ({latest} ms late)"),
-        latest <= 10,
+        latest <= idle + 6,
     );
 
     // The same while all CPUs are busy inside the kernel.
@@ -1908,7 +1914,7 @@ fn check_scheduling(checks: &mut Checks) {
     checks.that("large files at the same time", ok);
     checks.that(
         &format!("a sleeper interrupts the kernel ({latest} ms late)"),
-        latest <= 10,
+        latest <= idle + 6,
     );
 
     let mut times: Vec<u64> = (0..21)
