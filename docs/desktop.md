@@ -1,8 +1,8 @@
 # The desktop
 
 What it should be is in the [roadmap](roadmap.md#desktop): customisable like KDE, light, fast, and
-robust, with the terminal as a complete system beside it. This is how it gets there. Only the
-virtual consoles, the screen for programs, and `seat` are built yet.
+robust, with the terminal as a complete system beside it. This is how it gets there. The
+virtual consoles, the screen for programs, `seat`, and the core of the compositor are built.
 
 ## The parts
 
@@ -51,6 +51,11 @@ Each line only knows the one below it. The kernel knows nothing about windows.
   program of that user could read what is typed on another console, such as passwords.
 - **A compositor of our own** in Rust, without C, like the rest of the system. It speaks Wayland
   with the stable protocols `xdg-shell`, `layer-shell` for panels, and `wl_shm` for pictures.
+- **The memory of programs is read, never mapped.** A program can cut off a file at any time, and
+  whoever has it mapped then dies. So `pread` copies the parts that are new, and the program gets
+  its buffer back at once. A graphics card needs such a copy, too.
+- **A list of what is on the screen** is made for each picture and compared with the last one. Only
+  what differs is drawn, and nothing at all while nothing changes.
 - **Panel, launcher, and notifications are ordinary programs** that the compositor starts, and
   starts again when they crash.
 - **All settings are text files** in `~/.config/ristux/`, which apply when they are saved. A mistake
@@ -73,6 +78,9 @@ Each one works alone, has its tests, and leaves a system that can be used.
    *Check:* a test program draws a picture that a screenshot confirms, the terminal comes back
    unchanged, and it also does so when the program is stopped, hangs, or is killed.
 3. **The compositor** with one program, then windows, pointer, keyboard layouts, and the clipboard.
+   Windows, menus, parts of windows, and the pointer work: `/bin/desktop`, in `programs/desktop`.
+   Programs only get the numbers of keys so far, titles have no text, and the clipboard is missing.
+   Nothing starts it yet; `seat -f USER /bin/desktop PROGRAM` does.
    *Check:* limits for memory, for the time from a key to the screen, and that nothing is drawn
    while nothing changes.
 4. **The toolkit and the terminal** of the desktop, with fonts that scale.

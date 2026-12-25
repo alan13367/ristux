@@ -685,6 +685,33 @@ case "$SCENARIO" in
     )
     EXPECTS=("^display_check: [0-9]* passed, 0 failed$")
     ;;
+  desktop)
+    # The compositor with a program that checks it, and then with one that a user works with.
+    COMMANDS=(
+      "seat -f alice /bin/desktop /bin/desktop_check" "__expect  passed, " "__prompt"
+      "seat -f alice /bin/desktop /bin/desktop_check show" "__expect desktop_check: two windows"
+      # A click brings the window behind to the front.
+      "__monitor mouse_move -600 -400" "__monitor mouse_move 460 280"
+      "__expect hears: pointer enters 0 at"
+      "__monitor mouse_button 1" "__expect hears: keyboard enters 0" "__monitor mouse_button 0"
+      "__sendkey shift-b" "__expect hears: key 48 Released"
+      # Its title moves it, and its corner changes its size.
+      "__monitor mouse_move 0 -30" "__monitor mouse_button 1" "__monitor mouse_move -100 -50"
+      "__monitor mouse_button 0" "__monitor mouse_move 0 30"
+      "__monitor mouse_button 1" "__monitor mouse_button 0" "__wait 0.5"
+      "__monitor mouse_move 343 290" "__monitor mouse_button 1" "__monitor mouse_move 50 25"
+      "__expect hears: size 0 450x325" "__monitor mouse_button 0"
+      # Alt+F4 is for windows here, and not for terminals.
+      "__sendkey alt-f4" "__expect hears: close 0"
+      "__sendkey alt-f4" "__expect hears: close 1"
+      "__prompt" 'echo "the desktop ended with $?"' "__prompt"
+    )
+    EXPECTS=(
+      "^desktop_check: [0-9]* passed, 0 failed$"
+      "^desktop_check hears: modifiers 1 0$"
+      "^the desktop ended with 0$"
+    )
+    ;;
   shutdown-timer)
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-2}"
     COMMANDS=("shutdown -k -t 1")

@@ -1,0 +1,830 @@
+//! Who gets the keys and the mouse, and what the desktop does with them itself: `wl_seat`.
+
+use std::{fs::File, os::fd::AsFd, rc::Rc};
+
+use wayland_server::{
+    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+    backend::ClientId,
+    protocol::{
+        wl_keyboard::{self, KeyState, KeymapFormat, WlKeyboard},
+        wl_pointer::{self, Axis, AxisSource, ButtonState, WlPointer},
+        wl_seat::{self, Capability, WlSeat},
+        wl_touch::{self, WlTouch},
+    },
+};
+
+use crate::{
+    desktop::Desktop,
+    devices::Input,
+    geometry::{Point, Rect},
+    paint::Picture,
+    shell::Size,
+    surfaces::{Key, Role, key_of},
+    theme::{BUTTON_WIDTH, BUTTONS, Button},
+};
+
+const LEFT: u16 = 0x110;
+/// How wide the invisible border is that changes the size of a window.
+const BORDER: i32 = 6;
+/// Pixels for one step of the wheel.
+const STEP: f64 = 15.0;
+/// Two clicks within this time are a double one.
+const DOUBLE_CLICK_MILLIS: u32 = 400;
+const REPEATS_PER_SECOND: i32 = 30;
+const REPEAT_DELAY_MILLIS: i32 = 400;
+
+const TOP: u32 = 1;
+const BOTTOM: u32 = 2;
+const ON_LEFT: u32 = 4;
+const ON_RIGHT: u32 = 8;
+
+const KEY_Q: u16 = 16;
+const KEY_TAB: u16 = 15;
+const KEY_BACKSPACE: u16 = 14;
+const KEY_F4: u16 = 62;
+
+const SHIFT: u32 = 1;
+const CAPS: u32 = 2;
+const CTRL: u32 = 4;
+const ALT: u32 = 8;
+const NUM: u32 = 16;
+const SUPER: u32 = 64;
+const ALT_GR: u32 = 128;
+
+/// What is below the pointer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Target {
+    Nothing,
+    /// A surface, and where it starts on the screen.
+    Surface(Key, Point),
+    Title(Key),
+    Button(Key, Button),
+    /// The border of a window, with its sides.
+    Border(Key, u32),
+}
+
+/// What the user pulls.
+#[derive(Clone, Copy, Debug, Default)]
+enum Drag {
+    #[default]
+    None,
+    /// The window, and where it was taken.
+    Move(Key, Point),
+    Resize {
+        key: Key,
+        sides: u32,
+        from: Point,
+        size: (i32, i32),
+    },
+}
+
+pub enum Cursor {
+    /// The arrow of the desktop.
+    Arrow,
+    Hidden,
+    /// A surface, and its pixel that points.
+    Surface(Key, Point),
+}
+
+pub struct Pointer {
+    /// Fractions add up when the mouse is slow.
+    x: f64,
+    y: f64,
+    resources: Vec<WlPointer>,
+    /// The surface that gets what happens, and where it starts.
+    focus: Option<(Key, Point)>,
+    enter_serial: u32,
+    pub target: Target,
+    held: Vec<u16>,
+    drag: Drag,
+    /// The button of a window that was pressed.
+    pressed: Option<(Key, Button)>,
+    last_title_click: Option<(Key, u32)>,
+    pub cursor: Cursor,
+    pub arrow: Rc<Picture>,
+}
+
+#[derive(Default)]
+pub struct Keyboard {
+    resources: Vec<WlKeyboard>,
+    focus: Option<Key>,
+    held: Vec<u16>,
+    /// Those that the desktop used itself, so programs do not hear about their release either.
+    used: Vec<u16>,
+    locked: u32,
+    sent: (u32, u32),
+}
+
+impl Pointer {
+    pub fn new(arrow: Rc<Picture>, size: (i32, i32)) -> Self {
+        Self {
+            x: f64::from(size.0) / 2.0,
+            y: f64::from(size.1) / 2.0,
+            resources: Vec::new(),
+            focus: None,
+            enter_serial: 0,
+            target: Target::Nothing,
+            held: Vec::new(),
+            drag: Drag::None,
+            pressed: None,
+            last_title_click: None,
+            cursor: Cursor::Arrow,
+            arrow,
+        }
+    }
+
+    pub fn place(&self) -> Point {
+        Point::new(self.x as i32, self.y as i32)
+    }
+
+    fn within(&self, origin: Point) -> (f64, f64) {
+        (self.x - f64::from(origin.x), self.y - f64::from(origin.y))
+    }
+}
+
+fn modifier(code: u16) -> u32 {
+    match code {
+        42 | 54 => SHIFT,
+        29 | 97 => CTRL,
+        56 => ALT,
+        100 => ALT_GR,
+        125 | 126 => SUPER,
+        _ => 0,
+    }
+}
+
+impl Keyboard {
+    fn pressed(&self) -> u32 {
+        self.held.iter().fold(0, |all, code| all | modifier(*code))
+    }
+}
+
+/// The objects of the program that a surface belongs to.
+fn of_same_client<'a, T: Resource + 'a>(
+    all: &'a [T],
+    surface: &impl Resource,
+) -> impl Iterator<Item = &'a T> {
+    let id = surface.id();
+    all.iter()
+        .filter(move |resource| resource.id().same_client_as(&id))
+}
+
+impl Desktop {
+    pub fn input(&mut self, time: u32, input: Input) {
+        match input {
+            Input::Move(x, y) => {
+                self.move_pointer(time, self.pointer.x + x, self.pointer.y + y);
+            }
+            Input::Place(x, y) => {
+                let (width, height) = self.size;
+                self.move_pointer(time, x * f64::from(width - 1), y * f64::from(height - 1));
+            }
+            Input::Button(code, is_pressed) => self.button(time, code, is_pressed),
+            Input::Wheel(x, y) => self.wheel(time, x, y),
+            Input::Key(code, is_pressed) => self.key(time, code, is_pressed),
+        }
+    }
+
+    // The mouse
+
+    fn move_pointer(&mut self, time: u32, x: f64, y: f64) {
+        let before = self.pointer.place();
+        self.pointer.x = x.clamp(0.0, f64::from(self.size.0 - 1));
+        self.pointer.y = y.clamp(0.0, f64::from(self.size.1 - 1));
+        let place = self.pointer.place();
+        self.wants_frame |= place != before;
+        match self.pointer.drag {
+            Drag::Move(key, at) => {
+                // The title stays where it can be taken again.
+                let work = self.work_area();
+                let mut new = place - at;
+                new.y = new.y.clamp(work.y, work.bottom() - 1);
+                if let Some(shell) = self.shells.get_mut(&key) {
+                    shell.place = new;
+                }
+                return;
+            }
+            Drag::Resize {
+                key,
+                sides,
+                from,
+                size,
+            } => {
+                let by = place - from;
+                let grow = |side: u32, opposite: u32, by: i32| match () {
+                    () if sides & side != 0 => by,
+                    () if sides & opposite != 0 => -by,
+                    () => 0,
+                };
+                let size = (
+                    size.0 + grow(ON_RIGHT, ON_LEFT, by.x),
+                    size.1 + grow(BOTTOM, TOP, by.y),
+                );
+                self.resize(key, size);
+                return;
+            }
+            Drag::None => {}
+        }
+        self.look_below_pointer();
+        let Some((key, origin)) = self.pointer.focus else {
+            return;
+        };
+        let (x, y) = self.pointer.within(origin);
+        self.tell_pointers(key, |pointer| pointer.motion(time, x, y));
+    }
+
+    /// Sends something to the program of a surface, as one step.
+    fn tell_pointers(&self, key: Key, tell: impl Fn(&WlPointer)) {
+        let Some(surface) = self.surfaces.get(&key) else {
+            return;
+        };
+        for pointer in of_same_client(&self.pointer.resources, &surface.resource) {
+            tell(pointer);
+            if pointer.version() >= 5 {
+                pointer.frame();
+            }
+        }
+    }
+
+    fn target_at(&self, at: Point) -> Target {
+        for key in self.popups.iter().rev() {
+            if let Some((key, origin)) = self.part_at(*key, self.origin(*key), at) {
+                return Target::Surface(key, origin);
+            }
+        }
+        for key in self.stack.iter().rev().copied() {
+            let Some(window) = self.window(key).filter(|window| !window.is_minimized) else {
+                continue;
+            };
+            let area = self.area(key);
+            let title = window.title_height();
+            let whole = Rect::new(area.x, area.y - title, area.width, area.height + title);
+            if title > 0 && at.y < area.y && whole.contains(at) {
+                // The uppermost pixels change the size.
+                if window.size == Size::Normal && at.y < whole.y + 3 {
+                    return Target::Border(key, TOP);
+                }
+                let index = (area.right() - 1 - at.x) / BUTTON_WIDTH;
+                return match BUTTONS.get(index as usize) {
+                    Some(button) => Target::Button(key, *button),
+                    None => Target::Title(key),
+                };
+            }
+            if let Some((key, origin)) = self.part_at(key, self.origin(key), at) {
+                return Target::Surface(key, origin);
+            }
+            // Programs that draw their frame look after its border, too.
+            let border = Rect::new(
+                whole.x - BORDER,
+                whole.y - BORDER,
+                whole.width + 2 * BORDER,
+                whole.height + 2 * BORDER,
+            );
+            if title > 0 && window.size == Size::Normal && border.contains(at) {
+                // The corners are larger than the border is wide.
+                let corner = 2 * BORDER;
+                let mut sides = 0;
+                sides |= if at.x < whole.x + corner { ON_LEFT } else { 0 };
+                sides |= if at.x >= whole.right() - corner {
+                    ON_RIGHT
+                } else {
+                    0
+                };
+                sides |= if at.y < whole.y + corner { TOP } else { 0 };
+                sides |= if at.y >= whole.bottom() - corner {
+                    BOTTOM
+                } else {
+                    0
+                };
+                return Target::Border(key, sides);
+            }
+        }
+        Target::Nothing
+    }
+
+    /// Finds out what is below the pointer. Also needed when windows change and the pointer does
+    /// not.
+    pub fn look_below_pointer(&mut self) {
+        // While a button is held, everything goes to where it was pressed.
+        if !self.pointer.held.is_empty() {
+            return;
+        }
+        let target = self.target_at(self.pointer.place());
+        self.wants_frame |= target != self.pointer.target
+            && [target, self.pointer.target]
+                .iter()
+                .any(|it| matches!(it, Target::Button(..)));
+        self.pointer.target = target;
+        let focus = match target {
+            Target::Surface(key, origin) => Some((key, origin)),
+            _ => None,
+        };
+        self.focus_pointer(focus);
+    }
+
+    fn focus_pointer(&mut self, focus: Option<(Key, Point)>) {
+        let before = self.pointer.focus;
+        if before.map(|(key, _)| key) == focus.map(|(key, _)| key) {
+            // It may have moved below the pointer.
+            self.pointer.focus = focus;
+            return;
+        }
+        let serial = self.new_serial();
+        if let Some((key, _)) = before
+            && let Some(surface) = self.surfaces.get(&key)
+        {
+            self.tell_pointers(key, |pointer| pointer.leave(serial, &surface.resource));
+        }
+        self.pointer.focus = focus;
+        self.pointer.enter_serial = serial;
+        self.pointer.cursor = Cursor::Arrow;
+        self.wants_frame = true;
+        if let Some((key, origin)) = focus
+            && let Some(surface) = self.surfaces.get(&key)
+        {
+            let (x, y) = self.pointer.within(origin);
+            self.tell_pointers(key, |pointer| {
+                pointer.enter(serial, &surface.resource, x, y)
+            });
+        }
+    }
+
+    fn button(&mut self, time: u32, code: u16, is_pressed: bool) {
+        let is_first = self.pointer.held.is_empty();
+        if is_pressed {
+            self.pointer.held.push(code);
+        } else {
+            self.pointer.held.retain(|held| *held != code);
+        }
+        if is_pressed && is_first {
+            self.click(time, code);
+        }
+        // Everything that the desktop does itself has taken the focus away.
+        if let Some((key, _)) = self.pointer.focus {
+            let serial = self.new_serial();
+            let state = if is_pressed {
+                ButtonState::Pressed
+            } else {
+                ButtonState::Released
+            };
+            self.tell_pointers(key, |pointer| {
+                pointer.button(serial, time, code.into(), state)
+            });
+        }
+        if self.pointer.held.is_empty() {
+            let pressed = self.pointer.pressed.take();
+            self.end_drag();
+            self.look_below_pointer();
+            if let Some((key, button)) = pressed
+                && self.pointer.target == Target::Button(key, button)
+            {
+                self.use_button(key, button);
+            }
+        }
+    }
+
+    /// The first button is pressed.
+    fn click(&mut self, time: u32, code: u16) {
+        let target = self.pointer.target;
+        let (window, popup) = match target {
+            Target::Nothing => (None, None),
+            Target::Surface(key, _) => {
+                let shell = self.shell_of(key);
+                (shell.and_then(|key| self.window_of(key)), shell)
+            }
+            Target::Title(key) | Target::Button(key, _) | Target::Border(key, _) => {
+                (Some(key), None)
+            }
+        };
+        self.close_popups(popup.filter(|key| self.popup(*key).is_some()));
+        if let Some(key) = window
+            && self.keyboard_window() != Some(key)
+        {
+            self.activate(key);
+        }
+        if code != LEFT {
+            return;
+        }
+        if let Some(key) = window
+            && self.keyboard.pressed() == SUPER
+        {
+            self.start_move(key);
+            return;
+        }
+        match target {
+            Target::Title(key) => {
+                let last = self.pointer.last_title_click.replace((key, time));
+                let is_double = last.is_some_and(|(last, at)| {
+                    last == key && time.wrapping_sub(at) < DOUBLE_CLICK_MILLIS
+                });
+                if is_double {
+                    self.pointer.last_title_click = None;
+                    self.use_button(key, Button::Maximize);
+                } else {
+                    self.start_move(key);
+                }
+            }
+            Target::Button(key, button) => self.pointer.pressed = Some((key, button)),
+            Target::Border(key, sides) => self.start_resize(key, sides),
+            _ => {}
+        }
+    }
+
+    fn use_button(&mut self, key: Key, button: Button) {
+        let Some(window) = self.window(key) else {
+            return;
+        };
+        match button {
+            Button::Close => window.close(),
+            Button::Minimize => self.minimize(key),
+            Button::Maximize => {
+                let is_large = window.size == Size::Maximized;
+                self.change_size(
+                    key,
+                    if is_large {
+                        Size::Normal
+                    } else {
+                        Size::Maximized
+                    },
+                );
+            }
+        }
+    }
+
+    /// The window or menu that a part belongs to.
+    fn shell_of(&self, key: Key) -> Option<Key> {
+        let mut key = key;
+        while let Role::Part(parent) = self.surfaces.get(&key)?.role {
+            key = parent;
+        }
+        self.shells.contains_key(&key).then_some(key)
+    }
+
+    /// The user pulls a window, which only makes sense with a button held.
+    pub fn start_move(&mut self, key: Key) {
+        let is_normal = self
+            .window(key)
+            .is_some_and(|window| window.size == Size::Normal);
+        if is_normal && self.holds(key) {
+            self.focus_pointer(None);
+            let place = self.area(key).place();
+            self.pointer.drag = Drag::Move(key, self.pointer.place() - place);
+        }
+    }
+
+    pub fn start_resize(&mut self, key: Key, sides: u32) {
+        let is_normal = self
+            .window(key)
+            .is_some_and(|window| window.size == Size::Normal);
+        if !is_normal || sides == 0 || !self.holds(key) {
+            return;
+        }
+        self.focus_pointer(None);
+        let area = self.area(key);
+        self.pointer.drag = Drag::Resize {
+            key,
+            sides,
+            from: self.pointer.place(),
+            size: (area.width, area.height),
+        };
+        if let Some(window) = self.window_mut(key) {
+            window.anchor = (
+                (sides & ON_LEFT != 0).then(|| area.right()),
+                (sides & TOP != 0).then(|| area.bottom()),
+            );
+        }
+        self.configure(key);
+    }
+
+    /// Whether the user holds a button that was pressed in this window.
+    fn holds(&self, key: Key) -> bool {
+        let window = match self.pointer.target {
+            Target::Nothing => None,
+            Target::Surface(key, _) => self.shell_of(key).and_then(|key| self.window_of(key)),
+            Target::Title(key) | Target::Button(key, _) | Target::Border(key, _) => Some(key),
+        };
+        !self.pointer.held.is_empty() && window == Some(key)
+    }
+
+    pub fn is_resizing(&self, key: Key) -> bool {
+        matches!(self.pointer.drag, Drag::Resize { key: other, .. } if other == key)
+    }
+
+    fn end_drag(&mut self) {
+        if let Drag::Resize { key, .. } = std::mem::take(&mut self.pointer.drag) {
+            self.configure(key);
+        }
+    }
+
+    /// The window is gone.
+    pub fn stop_drag(&mut self, key: Key) {
+        let (Drag::Move(dragged, _) | Drag::Resize { key: dragged, .. }) = self.pointer.drag else {
+            return;
+        };
+        if dragged == key {
+            self.pointer.drag = Drag::None;
+        }
+    }
+
+    fn wheel(&mut self, time: u32, x: i32, y: i32) {
+        let Some((key, _)) = self.pointer.focus else {
+            return;
+        };
+        self.tell_pointers(key, |pointer| {
+            if pointer.version() >= 5 {
+                pointer.axis_source(AxisSource::Wheel);
+            }
+            for (axis, steps) in [(Axis::HorizontalScroll, x), (Axis::VerticalScroll, y)] {
+                if steps == 0 {
+                    continue;
+                }
+                if (5..8).contains(&pointer.version()) {
+                    pointer.axis_discrete(axis, steps);
+                }
+                pointer.axis(time, axis, f64::from(steps) * STEP);
+            }
+        });
+    }
+
+    // The keyboard
+
+    pub fn has_keyboard(&self, key: Key) -> bool {
+        self.keyboard.focus == Some(key)
+    }
+
+    /// The window that is active, also while one of its menus has the keys.
+    pub fn keyboard_window(&self) -> Option<Key> {
+        self.keyboard.focus.and_then(|key| self.window_of(key))
+    }
+
+    pub fn focus_keyboard(&mut self, key: Option<Key>) {
+        let before = self.keyboard.focus;
+        if before == key {
+            return;
+        }
+        let window = self.keyboard_window();
+        let serial = self.new_serial();
+        if let Some(surface) = before.and_then(|key| self.surfaces.get(&key)) {
+            for keyboard in of_same_client(&self.keyboard.resources, &surface.resource) {
+                keyboard.leave(serial, &surface.resource);
+            }
+        }
+        self.keyboard.focus = key;
+        self.keyboard.sent = (self.keyboard.pressed(), self.keyboard.locked);
+        if let Some(surface) = key.and_then(|key| self.surfaces.get(&key)) {
+            for keyboard in of_same_client(&self.keyboard.resources, &surface.resource) {
+                self.enter_keyboard(keyboard, key, serial);
+            }
+        }
+        // Both windows look different now.
+        let now = self.keyboard_window();
+        if window != now {
+            window
+                .into_iter()
+                .chain(now)
+                .for_each(|key| self.configure(key));
+        }
+        self.wants_frame = true;
+    }
+
+    fn enter_keyboard(&self, keyboard: &WlKeyboard, key: Option<Key>, serial: u32) {
+        let Some(surface) = key.and_then(|key| self.surfaces.get(&key)) else {
+            return;
+        };
+        let used = &self.keyboard.used;
+        let held = self
+            .keyboard
+            .held
+            .iter()
+            .filter(|code| !used.contains(code));
+        let held = held
+            .flat_map(|code| u32::from(*code).to_ne_bytes())
+            .collect();
+        keyboard.enter(serial, &surface.resource, held);
+        let (pressed, locked) = self.keyboard.sent;
+        keyboard.modifiers(serial, pressed, 0, locked, 0);
+    }
+
+    fn key(&mut self, time: u32, code: u16, is_pressed: bool) {
+        let keyboard = &mut self.keyboard;
+        if is_pressed {
+            keyboard.held.push(code);
+            keyboard.locked ^= match code {
+                58 => CAPS,
+                69 => NUM,
+                _ => 0,
+            };
+        } else {
+            keyboard.held.retain(|held| *held != code);
+        }
+        let was_used = keyboard.used.contains(&code);
+        keyboard.used.retain(|used| *used != code);
+        if is_pressed && self.shortcut(code) {
+            self.keyboard.used.push(code);
+            return;
+        }
+        let serial = self.new_serial();
+        let Some(surface) = self.keyboard.focus.and_then(|key| self.surfaces.get(&key)) else {
+            return;
+        };
+        let state = if is_pressed {
+            KeyState::Pressed
+        } else {
+            KeyState::Released
+        };
+        let modifiers = (self.keyboard.pressed(), self.keyboard.locked);
+        for keyboard in of_same_client(&self.keyboard.resources, &surface.resource) {
+            if !was_used {
+                keyboard.key(serial, time, code.into(), state);
+            }
+            if modifiers != self.keyboard.sent {
+                keyboard.modifiers(serial, modifiers.0, 0, modifiers.1, 0);
+            }
+        }
+        self.keyboard.sent = modifiers;
+    }
+
+    /// Does what a combination of keys stands for, and returns whether it does.
+    fn shortcut(&mut self, code: u16) -> bool {
+        let active = self.keyboard_window();
+        match (self.keyboard.pressed(), code) {
+            (ALT, KEY_F4) | (SUPER, KEY_Q) => {
+                if let Some(window) = active.and_then(|key| self.window(key)) {
+                    window.close();
+                }
+            }
+            // The one that was in front longest ago comes next.
+            (ALT | SUPER, KEY_TAB) => {
+                self.close_popups(None);
+                if let Some(next) = self.stack.first().copied() {
+                    self.activate(next);
+                }
+            }
+            (modifiers, KEY_BACKSPACE) if modifiers == CTRL | ALT => self.is_over = true,
+            _ => return false,
+        }
+        true
+    }
+
+    /// The surface is gone.
+    pub fn forget_focus(&mut self, key: Key) {
+        if self.pointer.focus.is_some_and(|(focus, _)| focus == key) {
+            self.pointer.focus = None;
+            self.pointer.target = Target::Nothing;
+            self.pointer.cursor = Cursor::Arrow;
+        }
+        if matches!(self.pointer.cursor, Cursor::Surface(cursor, _) if cursor == key) {
+            self.pointer.cursor = Cursor::Hidden;
+        }
+        if self.keyboard.focus == Some(key) {
+            self.keyboard.focus = None;
+        }
+    }
+}
+
+impl GlobalDispatch<WlSeat, ()> for Desktop {
+    fn bind(
+        _: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: New<WlSeat>,
+        (): &(),
+        data: &mut DataInit<Self>,
+    ) {
+        let seat = data.init(resource, ());
+        seat.capabilities(Capability::Pointer | Capability::Keyboard);
+        if seat.version() >= 2 {
+            seat.name(String::from("seat0"));
+        }
+    }
+}
+
+impl Dispatch<WlSeat, ()> for Desktop {
+    fn request(
+        desktop: &mut Self,
+        _: &Client,
+        resource: &WlSeat,
+        request: wl_seat::Request,
+        (): &(),
+        _: &DisplayHandle,
+        data: &mut DataInit<Self>,
+    ) {
+        match request {
+            wl_seat::Request::GetPointer { id } => {
+                let pointer = data.init(id, ());
+                // A program may ask after its window has appeared below the pointer.
+                if let Some((key, origin)) = desktop.pointer.focus
+                    && let Some(surface) = desktop.surfaces.get(&key)
+                    && surface.resource.id().same_client_as(&pointer.id())
+                {
+                    let (x, y) = desktop.pointer.within(origin);
+                    let serial = desktop.pointer.enter_serial;
+                    pointer.enter(serial, &surface.resource, x, y);
+                    if pointer.version() >= 5 {
+                        pointer.frame();
+                    }
+                }
+                desktop.pointer.resources.push(pointer);
+            }
+            wl_seat::Request::GetKeyboard { id } => {
+                let keyboard = data.init(id, ());
+                // Programs use the numbers of the keys until there is a description of them.
+                if let Ok(nothing) = File::open("/dev/null") {
+                    keyboard.keymap(KeymapFormat::NoKeymap, nothing.as_fd(), 0);
+                }
+                if keyboard.version() >= 4 {
+                    keyboard.repeat_info(REPEATS_PER_SECOND, REPEAT_DELAY_MILLIS);
+                }
+                let focus = desktop.keyboard.focus;
+                let surface = focus.and_then(|key| desktop.surfaces.get(&key));
+                let is_there = surface
+                    .is_some_and(|surface| surface.resource.id().same_client_as(&keyboard.id()));
+                if is_there {
+                    let serial = desktop.new_serial();
+                    desktop.enter_keyboard(&keyboard, focus, serial);
+                }
+                desktop.keyboard.resources.push(keyboard);
+            }
+            wl_seat::Request::GetTouch { id } => {
+                data.init(id, ());
+                resource.post_error(wl_seat::Error::MissingCapability, "nothing can be touched");
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlPointer, ()> for Desktop {
+    fn request(
+        desktop: &mut Self,
+        _: &Client,
+        resource: &WlPointer,
+        request: wl_pointer::Request,
+        (): &(),
+        _: &DisplayHandle,
+        _: &mut DataInit<Self>,
+    ) {
+        let wl_pointer::Request::SetCursor {
+            surface,
+            hotspot_x,
+            hotspot_y,
+            ..
+        } = request
+        else {
+            return;
+        };
+        let key = surface.as_ref().map(key_of);
+        if let Some(key) = key
+            && !desktop.give_role(key, Role::Cursor)
+        {
+            resource.post_error(wl_pointer::Error::Role, "the surface has another role");
+            return;
+        }
+        // Only the program below the pointer decides.
+        let focus = desktop
+            .pointer
+            .focus
+            .and_then(|(key, _)| desktop.surfaces.get(&key));
+        if focus.is_some_and(|it| it.resource.id().same_client_as(&resource.id())) {
+            desktop.pointer.cursor = match key {
+                Some(key) => Cursor::Surface(key, Point::new(hotspot_x, hotspot_y)),
+                None => Cursor::Hidden,
+            };
+            desktop.wants_frame = true;
+        }
+    }
+
+    fn destroyed(desktop: &mut Self, _: ClientId, resource: &WlPointer, (): &()) {
+        desktop.pointer.resources.retain(|other| other != resource);
+    }
+}
+
+impl Dispatch<WlKeyboard, ()> for Desktop {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &WlKeyboard,
+        _: wl_keyboard::Request,
+        (): &(),
+        _: &DisplayHandle,
+        _: &mut DataInit<Self>,
+    ) {
+    }
+
+    fn destroyed(desktop: &mut Self, _: ClientId, resource: &WlKeyboard, (): &()) {
+        desktop.keyboard.resources.retain(|other| other != resource);
+    }
+}
+
+impl Dispatch<WlTouch, ()> for Desktop {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &WlTouch,
+        _: wl_touch::Request,
+        (): &(),
+        _: &DisplayHandle,
+        _: &mut DataInit<Self>,
+    ) {
+    }
+}

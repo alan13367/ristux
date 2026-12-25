@@ -1,0 +1,795 @@
+//! `desktop_check`: a program with windows, that checks how the desktop treats it.
+//!
+//! `seat -f USER /bin/desktop /bin/desktop_check` runs all checks that need nobody. With `show` it
+//! opens two windows, and says what it hears, for a test that moves the mouse and types.
+
+use std::{
+    fs::File,
+    io::{self, Write},
+    os::{
+        fd::{AsFd, FromRawFd},
+        unix::fs::FileExt,
+    },
+    process::ExitCode,
+    time::{Duration, Instant},
+};
+
+use wayland_client::{
+    Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop,
+    protocol::{
+        wl_buffer::{self, WlBuffer},
+        wl_callback::{self, WlCallback},
+        wl_compositor::WlCompositor,
+        wl_keyboard::{self, WlKeyboard},
+        wl_output::{self, WlOutput},
+        wl_pointer::{self, WlPointer},
+        wl_region::WlRegion,
+        wl_registry::{self, WlRegistry},
+        wl_seat::WlSeat,
+        wl_shm::{Format, WlShm},
+        wl_shm_pool::WlShmPool,
+        wl_subcompositor::WlSubcompositor,
+        wl_subsurface::WlSubsurface,
+        wl_surface::WlSurface,
+    },
+};
+use wayland_protocols::xdg::{
+    decoration::zv1::client::{
+        zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
+        zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+    },
+    shell::client::{
+        xdg_popup::{self, XdgPopup},
+        xdg_positioner::{Anchor, Gravity, XdgPositioner},
+        xdg_surface::{self, XdgSurface},
+        xdg_toplevel::{self, XdgToplevel},
+        xdg_wm_base::{self, XdgWmBase},
+    },
+};
+
+const TITLE_HEIGHT: i32 = 34;
+
+/// What the desktop has said. Windows have numbers.
+#[derive(Default)]
+struct Heard {
+    globals: Vec<(u32, String, u32)>,
+    screen: (i32, i32),
+    /// The size and the states of each window.
+    sizes: [(i32, i32); 4],
+    states: [Vec<u32>; 4],
+    popup: Option<[i32; 4]>,
+    closed: Vec<usize>,
+    configured: usize,
+    released: usize,
+    frames: usize,
+    text: Vec<String>,
+    is_talking: bool,
+    /// The surfaces by window.
+    surfaces: Vec<WlSurface>,
+}
+
+impl Heard {
+    fn note(&mut self, text: String) {
+        if self.is_talking {
+            println!("desktop_check hears: {text}");
+        }
+        self.text.push(text);
+    }
+
+    fn number(&self, surface: &WlSurface) -> usize {
+        self.surfaces
+            .iter()
+            .position(|it| it == surface)
+            .unwrap_or(9)
+    }
+}
+
+impl Dispatch<WlRegistry, ()> for Heard {
+    fn event(
+        heard: &mut Self,
+        _: &WlRegistry,
+        event: wl_registry::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            heard.globals.push((name, interface, version));
+        }
+    }
+}
+
+impl Dispatch<WlOutput, ()> for Heard {
+    fn event(
+        heard: &mut Self,
+        _: &WlOutput,
+        event: wl_output::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Mode { width, height, .. } = event {
+            heard.screen = (width, height);
+        }
+    }
+}
+
+impl Dispatch<XdgWmBase, ()> for Heard {
+    fn event(
+        _: &mut Self,
+        base: &XdgWmBase,
+        event: xdg_wm_base::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<XdgSurface, ()> for Heard {
+    fn event(
+        heard: &mut Self,
+        surface: &XdgSurface,
+        event: xdg_surface::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            surface.ack_configure(serial);
+            heard.configured += 1;
+        }
+    }
+}
+
+impl Dispatch<XdgToplevel, usize> for Heard {
+    fn event(
+        heard: &mut Self,
+        _: &XdgToplevel,
+        event: xdg_toplevel::Event,
+        window: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } => {
+                let states = states
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|it| u32::from_ne_bytes(*it));
+                heard.states[*window] = states.collect();
+                heard.sizes[*window] = (width, height);
+            }
+            xdg_toplevel::Event::Close => {
+                heard.closed.push(*window);
+                heard.note(format!("close {window}"));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<XdgPopup, ()> for Heard {
+    fn event(
+        heard: &mut Self,
+        _: &XdgPopup,
+        event: xdg_popup::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_popup::Event::Configure {
+            x,
+            y,
+            width,
+            height,
+        } = event
+        {
+            heard.popup = Some([x, y, width, height]);
+        }
+    }
+}
+
+impl Dispatch<WlBuffer, ()> for Heard {
+    fn event(
+        heard: &mut Self,
+        _: &WlBuffer,
+        event: wl_buffer::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            heard.released += 1;
+        }
+    }
+}
+
+impl Dispatch<WlCallback, ()> for Heard {
+    fn event(
+        heard: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            heard.frames += 1;
+        }
+    }
+}
+
+impl Dispatch<WlPointer, ()> for Heard {
+    fn event(
+        heard: &mut Self,
+        _: &WlPointer,
+        event: wl_pointer::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                surface,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                let window = heard.number(&surface);
+                heard.note(format!(
+                    "pointer enters {window} at {surface_x},{surface_y}"
+                ));
+            }
+            wl_pointer::Event::Leave { surface, .. } => {
+                let window = heard.number(&surface);
+                heard.note(format!("pointer leaves {window}"));
+            }
+            wl_pointer::Event::Button {
+                button,
+                state: WEnum::Value(state),
+                ..
+            } => {
+                heard.note(format!("button {button:#x} {state:?}"));
+            }
+            wl_pointer::Event::AxisDiscrete { discrete, .. } => {
+                heard.note(format!("wheel {discrete}"));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlKeyboard, ()> for Heard {
+    fn event(
+        heard: &mut Self,
+        _: &WlKeyboard,
+        event: wl_keyboard::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Enter { surface, .. } => {
+                let window = heard.number(&surface);
+                heard.note(format!("keyboard enters {window}"));
+            }
+            wl_keyboard::Event::Leave { surface, .. } => {
+                let window = heard.number(&surface);
+                heard.note(format!("keyboard leaves {window}"));
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(state),
+                ..
+            } => {
+                heard.note(format!("key {key} {state:?}"));
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_locked,
+                ..
+            } => {
+                heard.note(format!("modifiers {mods_depressed} {mods_locked}"));
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(Heard: WlCompositor);
+delegate_noop!(Heard: WlSubcompositor);
+delegate_noop!(Heard: WlSubsurface);
+delegate_noop!(Heard: WlRegion);
+delegate_noop!(Heard: WlShmPool);
+delegate_noop!(Heard: XdgPositioner);
+delegate_noop!(Heard: ZxdgDecorationManagerV1);
+delegate_noop!(Heard: ignore WlShm);
+delegate_noop!(Heard: ignore WlSurface);
+delegate_noop!(Heard: ignore WlSeat);
+delegate_noop!(Heard: ignore ZxdgToplevelDecorationV1);
+
+struct Program {
+    connection: Connection,
+    queue: EventQueue<Heard>,
+    heard: Heard,
+    compositor: WlCompositor,
+    parts: WlSubcompositor,
+    shm: WlShm,
+    shell: XdgWmBase,
+    frames: ZxdgDecorationManagerV1,
+    seat: WlSeat,
+}
+
+struct Window {
+    surface: WlSurface,
+    shell: XdgSurface,
+    toplevel: XdgToplevel,
+}
+
+fn memory(len: usize) -> io::Result<File> {
+    // SAFETY: the name ends with a zero, and the number is that of a new file.
+    unsafe {
+        let fd = libc::memfd_create(c"window".as_ptr(), libc::MFD_CLOEXEC);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let file = File::from_raw_fd(fd);
+        file.set_len(len as u64)?;
+        Ok(file)
+    }
+}
+
+impl Program {
+    fn new() -> Option<Self> {
+        let connection = Connection::connect_to_env().ok()?;
+        let mut queue = connection.new_event_queue();
+        let handle = queue.handle();
+        let registry = connection.display().get_registry(&handle, ());
+        let mut heard = Heard::default();
+        queue.roundtrip(&mut heard).ok()?;
+        let find = |interface: &str| {
+            let global = heard
+                .globals
+                .iter()
+                .find(|(_, name, _)| name == interface)?;
+            Some((global.0, global.2))
+        };
+        macro_rules! bind {
+            ($name:literal, $most:literal) => {{
+                let (name, version) = find($name)?;
+                registry.bind(name, version.min($most), &handle, ())
+            }};
+        }
+        let _: WlOutput = bind!("wl_output", 4);
+        Some(Self {
+            compositor: bind!("wl_compositor", 5),
+            parts: bind!("wl_subcompositor", 1),
+            shm: bind!("wl_shm", 1),
+            shell: bind!("xdg_wm_base", 3),
+            frames: bind!("zxdg_decoration_manager_v1", 1),
+            seat: bind!("wl_seat", 7),
+            connection,
+            queue,
+            heard,
+        })
+    }
+
+    /// Everything that was said until now has been answered. Returns whether the connection is
+    /// still there.
+    fn sync(&mut self) -> bool {
+        self.queue.roundtrip(&mut self.heard).is_ok()
+    }
+
+    /// Listens until something is so, or for two seconds.
+    fn until(&mut self, is_so: impl Fn(&Heard) -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end {
+            if !self.sync() {
+                return false;
+            }
+            if is_so(&self.heard) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        false
+    }
+
+    fn buffer(
+        &self,
+        size: (i32, i32),
+        format: Format,
+        color: impl Fn(i32, i32) -> u32,
+    ) -> WlBuffer {
+        let (width, height) = size;
+        let pixels = (0..width * height).flat_map(|at| color(at % width, at / width).to_le_bytes());
+        let bytes: Vec<u8> = pixels.collect();
+        let file = memory(bytes.len()).expect("no memory for a picture");
+        file.write_all_at(&bytes, 0).expect("cannot draw");
+        let handle = self.queue.handle();
+        let pool = self
+            .shm
+            .create_pool(file.as_fd(), bytes.len() as i32, &handle, ());
+        let buffer = pool.create_buffer(0, width, height, width * 4, format, &handle, ());
+        pool.destroy();
+        buffer
+    }
+
+    fn surface(&mut self) -> WlSurface {
+        let surface = self.compositor.create_surface(&self.queue.handle(), ());
+        self.heard.surfaces.push(surface.clone());
+        surface
+    }
+
+    fn window(&mut self, number: usize, title: &str) -> Window {
+        let handle = self.queue.handle();
+        let surface = self.surface();
+        let shell = self.shell.get_xdg_surface(&surface, &handle, ());
+        let toplevel = shell.get_toplevel(&handle, number);
+        toplevel.set_title(title.into());
+        self.frames.get_toplevel_decoration(&toplevel, &handle, ());
+        surface.commit();
+        Window {
+            surface,
+            shell,
+            toplevel,
+        }
+    }
+
+    fn show(&self, surface: &WlSurface, buffer: &WlBuffer) {
+        surface.attach(Some(buffer), 0, 0);
+        surface.damage(0, 0, i32::MAX, i32::MAX);
+        surface.commit();
+    }
+}
+
+struct Checks {
+    passed: usize,
+    failed: usize,
+}
+
+impl Checks {
+    fn that(&mut self, name: &str, is_so: bool) {
+        if is_so {
+            self.passed += 1;
+        } else {
+            self.failed += 1;
+            println!("desktop_check: FAILED: {name}");
+        }
+    }
+}
+
+const PLAIN: Format = Format::Xrgb8888;
+const ACTIVE: u32 = xdg_toplevel::State::Activated as u32;
+const MAXIMIZED: u32 = xdg_toplevel::State::Maximized as u32;
+
+fn check_windows(checks: &mut Checks, program: &mut Program) {
+    let screen = program.heard.screen;
+    checks.that("the size of the screen", screen.0 >= 320 && screen.1 >= 200);
+    let first = program.window(0, "First");
+    checks.that(
+        "a window hears its size",
+        program.until(|heard| heard.configured > 0),
+    );
+    checks.that("and may choose it", program.heard.sizes[0] == (0, 0));
+    let buffer = program.buffer((300, 200), PLAIN, |_, _| 0x20_80_40);
+    first.surface.frame(&program.queue.handle(), ());
+    program.show(&first.surface, &buffer);
+    checks.that(
+        "the buffer comes back",
+        program.until(|heard| heard.released == 1),
+    );
+    checks.that("it was drawn", program.until(|heard| heard.frames == 1));
+    checks.that(
+        "it is active",
+        program.until(|heard| heard.states[0] == [ACTIVE]),
+    );
+
+    let second = program.window(1, "Second");
+    program.until(|heard| heard.configured > 2);
+    let other = program.buffer((200, 100), Format::Argb8888, |_, _| 0x80_40_00_00);
+    program.show(&second.surface, &other);
+    checks.that(
+        "a new one is active",
+        program.until(|heard| heard.states[1] == [ACTIVE]),
+    );
+    checks.that(
+        "and the first is not",
+        program.until(|heard| heard.states[0].is_empty()),
+    );
+
+    second.toplevel.set_maximized();
+    let full = (screen.0, screen.1 - TITLE_HEIGHT);
+    let is_large = |heard: &Heard| heard.sizes[1] == full && heard.states[1].contains(&MAXIMIZED);
+    checks.that("a large window", program.until(is_large));
+    second.toplevel.unset_maximized();
+    checks.that(
+        "a small one again",
+        program.until(|heard| heard.sizes[1] == (200, 100)),
+    );
+    second.toplevel.set_fullscreen(None);
+    checks.that(
+        "all of the screen",
+        program.until(|heard| heard.sizes[1] == screen),
+    );
+    second.toplevel.unset_fullscreen();
+    program.until(|heard| heard.sizes[1] == (200, 100));
+
+    check_popup(checks, program, &second);
+    check_parts(checks, program, &first);
+
+    // 60 pictures take a second, and not less.
+    let start = Instant::now();
+    let count = program.heard.frames;
+    let mut is_drawn = true;
+    for round in 1..=30 {
+        first.surface.frame(&program.queue.handle(), ());
+        first.surface.attach(Some(&buffer), 0, 0);
+        first.surface.damage(round, 0, 1, 1);
+        first.surface.commit();
+        while is_drawn && program.heard.frames < count + round as usize {
+            is_drawn = program.queue.blocking_dispatch(&mut program.heard).is_ok();
+        }
+    }
+    let millis = start.elapsed().as_millis();
+    checks.that(
+        &format!("30 pictures in {millis} ms"),
+        is_drawn && (450..1500).contains(&millis),
+    );
+
+    second.toplevel.destroy();
+    second.shell.destroy();
+    second.surface.destroy();
+    checks.that(
+        "the first is active again",
+        program.until(|heard| heard.states[0] == [ACTIVE]),
+    );
+    first.surface.attach(None, 0, 0);
+    first.surface.commit();
+    checks.that("a window can hide", program.sync());
+}
+
+fn check_popup(checks: &mut Checks, program: &mut Program, window: &Window) {
+    let handle = program.queue.handle();
+    let surface = program.surface();
+    let shell = program.shell.get_xdg_surface(&surface, &handle, ());
+    let place = program.shell.create_positioner(&handle, ());
+    place.set_size(80, 50);
+    place.set_anchor_rect(10, 10, 20, 20);
+    place.set_anchor(Anchor::BottomLeft);
+    place.set_gravity(Gravity::BottomRight);
+    let popup = shell.get_popup(Some(&window.shell), &place, &handle, ());
+    surface.commit();
+    checks.that("a menu below its button", {
+        program.until(|heard| heard.popup.is_some());
+        program.heard.popup == Some([10, 30, 80, 50])
+    });
+    let buffer = program.buffer((80, 50), PLAIN, |_, _| 0xff_ff_ff);
+    let before = program.heard.frames;
+    surface.frame(&handle, ());
+    program.show(&surface, &buffer);
+    checks.that("it is drawn", program.until(|heard| heard.frames > before));
+    popup.destroy();
+    shell.destroy();
+    surface.destroy();
+    checks.that("it closes", program.sync());
+}
+
+fn check_parts(checks: &mut Checks, program: &mut Program, window: &Window) {
+    let handle = program.queue.handle();
+    let surface = program.surface();
+    let part = program
+        .parts
+        .get_subsurface(&surface, &window.surface, &handle, ());
+    part.set_position(20, 20);
+    let buffer = program.buffer((30, 30), PLAIN, |_, _| 0xff_00_00);
+    let before = program.heard.frames;
+    surface.frame(&handle, ());
+    program.show(&surface, &buffer);
+    program.sync();
+    std::thread::sleep(Duration::from_millis(100));
+    program.sync();
+    checks.that(
+        "a part waits for its window",
+        program.heard.frames == before,
+    );
+    window.surface.commit();
+    checks.that(
+        "and comes with it",
+        program.until(|heard| heard.frames > before),
+    );
+    part.destroy();
+    surface.destroy();
+    checks.that("it goes", program.sync());
+}
+
+/// What a program does wrong is only bad for itself.
+fn check_errors(checks: &mut Checks) {
+    let mut wrong = |name: &str, is_error: bool, act: &dyn Fn(&mut Program)| {
+        let Some(mut program) = Program::new() else {
+            checks.that("another connection", false);
+            return;
+        };
+        act(&mut program);
+        let is_there = program.sync() && program.sync();
+        checks.that(name, is_there != is_error);
+        let has_reason = program.connection.protocol_error().is_some();
+        checks.that(&format!("{name}: the reason"), has_reason == is_error);
+    };
+    let pool = |program: &Program, len: usize, claimed: i32, buffer: [i32; 4]| {
+        let file = memory(len).expect("no memory");
+        let handle = program.queue.handle();
+        let pool = program.shm.create_pool(file.as_fd(), claimed, &handle, ());
+        let [offset, width, height, row] = buffer;
+        pool.create_buffer(offset, width, height, row, PLAIN, &handle, ())
+    };
+    for (name, buffer) in [
+        ("a buffer behind the end", [4, 32, 32, 128]),
+        ("a negative start", [-4, 8, 8, 32]),
+        ("rows that overlap", [0, 32, 2, 16]),
+        ("a huge buffer", [0, i32::MAX, i32::MAX, i32::MAX]),
+        ("a buffer of nothing", [0, 0, 0, 0]),
+    ] {
+        wrong(name, true, &|program| {
+            pool(program, 4096, 4096, buffer);
+        });
+    }
+    wrong("a file that is no memory", true, &|program| {
+        let (end, _other) = std::os::unix::net::UnixStream::pair().expect("no sockets");
+        program
+            .shm
+            .create_pool(end.as_fd(), 4096, &program.queue.handle(), ());
+    });
+    // The memory ends before the picture does.
+    wrong("a file that is too short", false, &|program| {
+        let window = program.window(0, "Short");
+        program.sync();
+        let buffer = pool(program, 100, 1 << 20, [0, 512, 512, 2048]);
+        program.show(&window.surface, &buffer);
+    });
+    wrong("a picture before the size", true, &|program| {
+        let handle = program.queue.handle();
+        let surface = program.surface();
+        let shell = program.shell.get_xdg_surface(&surface, &handle, ());
+        shell.get_toplevel(&handle, 0);
+        let buffer = program.buffer((10, 10), PLAIN, |_, _| 0);
+        program.show(&surface, &buffer);
+    });
+    wrong("a part of itself", true, &|program| {
+        let surface = program.surface();
+        let handle = program.queue.handle();
+        program
+            .parts
+            .get_subsurface(&surface, &surface, &handle, ());
+    });
+    wrong("two roles", true, &|program| {
+        let window = program.window(0, "Both");
+        let parent = program.surface();
+        let handle = program.queue.handle();
+        program
+            .parts
+            .get_subsurface(&window.surface, &parent, &handle, ());
+    });
+    wrong("a chain of parts without an end", true, &|program| {
+        let handle = program.queue.handle();
+        let mut parent = program.surface();
+        for _ in 0..100 {
+            let surface = program.surface();
+            program.parts.get_subsurface(&surface, &parent, &handle, ());
+            parent = surface;
+        }
+    });
+    wrong("a menu without a place", true, &|program| {
+        let window = program.window(0, "Menu");
+        let handle = program.queue.handle();
+        let surface = program.surface();
+        let shell = program.shell.get_xdg_surface(&surface, &handle, ());
+        let place = program.shell.create_positioner(&handle, ());
+        shell.get_popup(Some(&window.shell), &place, &handle, ());
+    });
+    // More than fits into the socket, and nothing is read.
+    wrong("a program that does not listen", false, &|program| {
+        for _ in 0..200 {
+            program.window(0, "Many");
+        }
+        let _ = program.connection.flush();
+        std::thread::sleep(Duration::from_millis(200));
+    });
+}
+
+/// How much memory the compositor uses, in KiB.
+fn memory_of_desktop() -> usize {
+    let parent = std::os::unix::process::parent_id();
+    let status = std::fs::read_to_string(format!("/proc/{parent}/status")).unwrap_or_default();
+    let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:"));
+    let number = line.and_then(|line| line.split_whitespace().next()?.parse().ok());
+    number.unwrap_or(usize::MAX)
+}
+
+/// Two windows for a test that looks at the screen, moves the mouse, and types.
+fn show(program: &mut Program) {
+    let handle = program.queue.handle();
+    program.heard.is_talking = true;
+    let first = program.window(0, "First");
+    program.sync();
+    let buffer = program.buffer((400, 300), PLAIN, |x, y| {
+        if (x / 20 + y / 20) % 2 == 0 {
+            0xf0_f0_f0
+        } else {
+            0xd0_d8_e8
+        }
+    });
+    program.show(&first.surface, &buffer);
+    program.sync();
+    let second = program.window(1, "Second");
+    program.sync();
+    // Half of what is below can be seen.
+    let buffer = program.buffer((300, 200), Format::Argb8888, |_, _| 0x80_60_00_00);
+    program.show(&second.surface, &buffer);
+    program.sync();
+    program.seat.get_pointer(&handle, ());
+    program.seat.get_keyboard(&handle, ());
+    program.sync();
+    println!("desktop_check: two windows");
+    let _ = io::stdout().flush();
+    while program.heard.closed.len() < 2 {
+        if program.queue.blocking_dispatch(&mut program.heard).is_err() {
+            return;
+        }
+        // The size that the user wants.
+        for (number, window) in [(0, &first), (1, &second)] {
+            if program.heard.closed.contains(&number) {
+                window.surface.attach(None, 0, 0);
+                window.surface.commit();
+                continue;
+            }
+            let size = std::mem::take(&mut program.heard.sizes[number]);
+            if size.0 > 0 && size.1 > 0 {
+                let color = [0xff_40_80_40, 0x80_00_00_60][number];
+                let buffer = program.buffer(size, Format::Argb8888, |_, _| color);
+                program.show(&window.surface, &buffer);
+                program
+                    .heard
+                    .note(format!("size {number} {}x{}", size.0, size.1));
+            }
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let Some(mut program) = Program::new() else {
+        println!("desktop_check: there is no desktop");
+        return ExitCode::FAILURE;
+    };
+    program.sync();
+    if std::env::args().nth(1).as_deref() == Some("show") {
+        show(&mut program);
+        return ExitCode::SUCCESS;
+    }
+    let mut checks = Checks {
+        passed: 0,
+        failed: 0,
+    };
+    check_windows(&mut checks, &mut program);
+    check_errors(&mut checks);
+    checks.that("the desktop is still there", program.sync());
+    let memory = memory_of_desktop();
+    checks.that(&format!("it uses {memory} KiB of memory"), memory < 40_000);
+    let Checks { passed, failed } = checks;
+    println!("desktop_check: {passed} passed, {failed} failed");
+    ExitCode::from(u8::from(failed > 0))
+}

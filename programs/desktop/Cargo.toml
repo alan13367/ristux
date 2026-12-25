@@ -1,0 +1,23 @@
+[package]
+name = "ristux-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# The compositor. See `docs/desktop.md` for the design and for the choice of these crates.
+
+[[bin]]
+name = "desktop"
+path = "src/main.rs"
+
+# Opens windows and checks what the compositor answers.
+[[bin]]
+name = "desktop_check"
+path = "src/check.rs"
+
+[dependencies]
+libc = "0.2"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+wayland-protocols = { version = "0.32", features = ["client", "server", "unstable"] }
+wayland-client = "0.31"
+wayland-server = "0.31"

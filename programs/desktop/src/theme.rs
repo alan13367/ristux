@@ -1,0 +1,207 @@
+//! How the desktop looks: colors, sizes, and the pictures that it draws itself.
+
+use std::rc::Rc;
+
+use tiny_skia::{
+    Color, FillRule, LineCap, Paint, Path, PathBuilder, Pixmap, Rect as Area, Stroke, Transform,
+};
+
+use crate::paint::Picture;
+
+pub const BACKGROUND: u32 = 0xff1f_2937;
+pub const TITLE_HEIGHT: i32 = 34;
+/// Each of the three buttons of a window, from the right.
+pub const BUTTON_WIDTH: i32 = 40;
+const ROUNDING: f32 = 9.0;
+
+const ACTIVE: u32 = 0xff2d_333f;
+const INACTIVE: u32 = 0xff23_2833;
+const SIGN: u32 = 0xffd5_dae3;
+const HOVERED: u32 = 0xff43_4b5b;
+const CLOSING: u32 = 0xffd4_3d4c;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Button {
+    Close,
+    Maximize,
+    Minimize,
+}
+
+/// From the right.
+pub const BUTTONS: [Button; 3] = [Button::Close, Button::Maximize, Button::Minimize];
+
+/// All that changes how a title looks.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Title {
+    pub width: i32,
+    pub is_active: bool,
+    pub is_maximized: bool,
+    pub hovered: Option<Button>,
+}
+
+fn paint(color: u32) -> Paint<'static> {
+    let [blue, green, red, alpha] = color.to_le_bytes();
+    let mut paint = Paint::default();
+    paint.set_color(Color::from_rgba8(red, green, blue, alpha));
+    paint.anti_alias = true;
+    paint
+}
+
+fn finish(pixmap: &Pixmap) -> Rc<Picture> {
+    let pixels = pixmap.pixels().iter().map(|pixel| {
+        let colors = [pixel.blue(), pixel.green(), pixel.red(), pixel.alpha()];
+        u32::from_le_bytes(colors)
+    });
+    Rc::new(Picture {
+        width: pixmap.width() as i32,
+        height: pixmap.height() as i32,
+        pixels: pixels.collect(),
+        is_opaque: false,
+    })
+}
+
+fn lines(points: &[(f32, f32)], is_closed: bool) -> Option<Path> {
+    let mut path = PathBuilder::new();
+    let (first, rest) = points.split_first()?;
+    path.move_to(first.0, first.1);
+    rest.iter().for_each(|(x, y)| path.line_to(*x, *y));
+    if is_closed {
+        path.close();
+    }
+    path.finish()
+}
+
+/// The arrow, whose point is the pixel in the upper left corner.
+pub fn arrow() -> Rc<Picture> {
+    let points = [
+        (1.0, 1.0),
+        (1.0, 17.0),
+        (5.0, 13.3),
+        (7.8, 19.6),
+        (10.6, 18.4),
+        (7.9, 12.2),
+        (13.0, 12.0),
+    ];
+    let Some((mut pixmap, path)) = Pixmap::new(16, 22).zip(lines(&points, true)) else {
+        return Rc::default();
+    };
+    let edge = Stroke {
+        width: 1.6,
+        ..Stroke::default()
+    };
+    let same = Transform::identity();
+    pixmap.fill_path(&path, &paint(0xff11_1111), FillRule::Winding, same, None);
+    pixmap.stroke_path(&path, &paint(0xffff_ffff), &edge, same, None);
+    finish(&pixmap)
+}
+
+/// The bar above a window.
+pub fn title(title: &Title) -> Rc<Picture> {
+    let (width, height) = (title.width as f32, TITLE_HEIGHT as f32);
+    let Some(mut pixmap) = Pixmap::new(title.width.max(1) as u32, TITLE_HEIGHT as u32) else {
+        return Rc::default();
+    };
+    let same = Transform::identity();
+    let color = if title.is_active { ACTIVE } else { INACTIVE };
+    // The curve of a quarter of a circle.
+    let round = if title.is_maximized {
+        0.0
+    } else {
+        ROUNDING.min(width / 2.0)
+    };
+    let bend = round * 0.4477;
+    let mut path = PathBuilder::new();
+    path.move_to(0.0, height);
+    path.line_to(0.0, round);
+    path.cubic_to(0.0, bend, bend, 0.0, round, 0.0);
+    path.line_to(width - round, 0.0);
+    path.cubic_to(width - bend, 0.0, width, bend, width, round);
+    path.line_to(width, height);
+    path.close();
+    let Some(shape) = path.finish() else {
+        return Rc::default();
+    };
+    pixmap.fill_path(&shape, &paint(color), FillRule::Winding, same, None);
+    let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height());
+    if let Some(mask) = &mut mask {
+        mask.fill_path(&shape, FillRule::Winding, true, same);
+    }
+    for (index, button) in BUTTONS.into_iter().enumerate() {
+        let left = width - (index as f32 + 1.0) * BUTTON_WIDTH as f32;
+        if left < 0.0 {
+            break;
+        }
+        if title.hovered == Some(button)
+            && let Some(area) = Area::from_xywh(left, 0.0, BUTTON_WIDTH as f32, height)
+        {
+            let color = if button == Button::Close {
+                CLOSING
+            } else {
+                HOVERED
+            };
+            pixmap.fill_rect(area, &paint(color), same, mask.as_ref());
+        }
+        let (x, y) = (left + BUTTON_WIDTH as f32 / 2.0, height / 2.0);
+        let signs: &[(&[(f32, f32)], bool)] = match button {
+            Button::Close => &[
+                (&[(-4.5, -4.5), (4.5, 4.5)], false),
+                (&[(4.5, -4.5), (-4.5, 4.5)], false),
+            ],
+            Button::Maximize if title.is_maximized => &[
+                (&[(-4.5, -2.5), (2.5, -2.5), (2.5, 4.5), (-4.5, 4.5)], true),
+                (&[(-1.5, -5.0), (5.0, -5.0), (5.0, 1.5)], false),
+            ],
+            Button::Maximize => &[(&[(-4.5, -4.5), (4.5, -4.5), (4.5, 4.5), (-4.5, 4.5)], true)],
+            Button::Minimize => &[(&[(-5.0, 0.0), (5.0, 0.0)], false)],
+        };
+        let pen = Stroke {
+            width: 1.4,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        for (points, is_closed) in signs {
+            if let Some(path) = lines(points, *is_closed) {
+                let place = Transform::from_translate(x, y);
+                pixmap.stroke_path(&path, &paint(SIGN), &pen, place, None);
+            }
+        }
+    }
+    finish(&pixmap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_have_round_corners_and_buttons() {
+        let mut look = Title {
+            width: 300,
+            is_active: true,
+            is_maximized: false,
+            hovered: None,
+        };
+        let plain = title(&look);
+        let at = |picture: &Picture, x: usize, y: usize| picture.pixels[y * 300 + x];
+        assert_eq!((at(&plain, 0, 0), at(&plain, 299, 0)), (0, 0));
+        assert_eq!((at(&plain, 0, 33), at(&plain, 150, 0)), (ACTIVE, ACTIVE));
+        // A line through the middle of the button on the left.
+        assert_ne!(at(&plain, 300 - 100, 17), ACTIVE);
+        look.hovered = Some(Button::Close);
+        look.is_maximized = true;
+        let hovered = title(&look);
+        assert_eq!(
+            (at(&hovered, 299, 0), at(&hovered, 0, 0)),
+            (CLOSING, ACTIVE)
+        );
+        look.width = 1;
+        assert_eq!(title(&look).width, 1);
+    }
+
+    #[test]
+    fn the_arrow_points_to_its_corner() {
+        let arrow = arrow();
+        assert_eq!((arrow.width, arrow.height), (16, 22));
+        assert!(arrow.pixels[17] >> 24 > 200 && arrow.pixels[15] == 0);
+    }
+}

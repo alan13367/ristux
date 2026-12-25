@@ -57,6 +57,8 @@ struct Picture {
     top: usize,
     /// What the screen does not show yet, in pixels of the framebuffer.
     damage: Vec<Area>,
+    /// Whether the program has said which parts are new since the last flip.
+    is_reported: bool,
     /// How many changes there were, and how many of them the screen shows.
     wanted: u64,
     shown: u64,
@@ -148,6 +150,11 @@ pub fn is_master(number: usize, id: usize) -> bool {
     PLACES.lock()[number].master == Some(id)
 }
 
+/// Whether a console has a picture in place of its text.
+pub fn is_on(number: usize) -> bool {
+    PLACES.lock()[number].picture.is_some()
+}
+
 /// Shows the text again, and lets others change the picture. Returns whether this file could.
 pub fn leave(number: usize, id: usize) -> bool {
     let picture = {
@@ -184,6 +191,7 @@ pub fn show(
                 left,
                 top,
                 damage: alloc::vec![whole],
+                is_reported: false,
                 wanted: wanted + 1,
                 shown,
                 flip: None,
@@ -221,6 +229,7 @@ pub fn update(
             return Ok(0);
         };
         picture.add(areas);
+        picture.is_reported = true;
         picture.wanted
     };
     ask(number);
@@ -253,9 +262,16 @@ pub fn flip(
             display: display.unwrap_or_default(),
             user_data,
         });
+        let is_reported = core::mem::take(&mut picture.is_reported);
+        let is_same = Arc::ptr_eq(&picture.framebuffer, &framebuffer);
         let whole = framebuffer.whole();
         let old = core::mem::replace(&mut picture.framebuffer, framebuffer);
-        picture.add(&[whole]);
+        // A program that draws into the same one again knows best what is new.
+        picture.add(if is_same && is_reported {
+            &[]
+        } else {
+            core::slice::from_ref(&whole)
+        });
         old
     };
     ask(number);
@@ -397,6 +413,7 @@ pub fn self_test() -> bool {
         left: 0,
         top: 0,
         damage: Vec::new(),
+        is_reported: false,
         wanted: 0,
         shown: 0,
         flip: None,

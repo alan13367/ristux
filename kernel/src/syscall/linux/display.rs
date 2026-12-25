@@ -88,10 +88,13 @@ pub(super) fn ioctl(file: &File, request: u64, argp: usize) -> Option<Result<u64
     let Some(Special::Display(display)) = file.special() else {
         return None;
     };
-    (request >> 8 & 0xff == KIND).then(|| answer(display, request, argp))
+    (request >> 8 & 0xff == KIND).then(|| {
+        let waits = file.status_flags() & super::O_NONBLOCK == 0;
+        answer(display, waits, request, argp)
+    })
 }
 
-fn answer(display: &Display, request: u64, argp: usize) -> Result<u64, i64> {
+fn answer(display: &Display, waits: bool, request: u64, argp: usize) -> Result<u64, i64> {
     match request {
         0xc040_6400 => version(argp),
         0xc010_640c => capability(argp),
@@ -182,7 +185,7 @@ fn answer(display: &Display, request: u64, argp: usize) -> Result<u64, i64> {
                 .map_err(files::errno)
         }
         0xc018_64b0 => flip(display, argp),
-        0xc018_64b1 => update(display, argp),
+        0xc018_64b1 => update(display, waits, argp),
         // There are no planes besides the one for the picture.
         0xc010_64b5 => {
             let mut request = Request::<16>::read(argp)?;
@@ -403,7 +406,7 @@ fn flip(display: &Display, argp: usize) -> Result<u64, i64> {
         .map_err(files::errno)
 }
 
-fn update(display: &Display, argp: usize) -> Result<u64, i64> {
+fn update(display: &Display, waits: bool, argp: usize) -> Result<u64, i64> {
     /// These say that the areas come in pairs, or that they get one color. Each is still an area
     /// that is new.
     const HINTS: u32 = 3;
@@ -436,5 +439,6 @@ fn update(display: &Display, argp: usize) -> Result<u64, i64> {
         }
     };
     let wanted = picture::update(display.console, display.id, &framebuffer, &areas);
-    wait(display, wanted.map_err(files::errno)?)
+    let wanted = wanted.map_err(files::errno)?;
+    if waits { wait(display, wanted) } else { Ok(0) }
 }

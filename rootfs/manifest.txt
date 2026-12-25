@@ -76,6 +76,8 @@ link /bin/egrep grep
 link /bin/fgrep grep
 file /bin/gzip ../build/programs/out/gzip
 file /bin/git ../build/programs/out/git
+file /bin/desktop ../build/programs/out/desktop
+file /bin/desktop_check ../build/programs/out/desktop_check
 link /bin/git-receive-pack git
 link /bin/git-upload-pack git
 link /bin/gunzip gzip
@@ -301,6 +303,8 @@ package ansi_demo 0.1.0 /bin/ansi_demo
 package ar 0.1.0 /bin/ar
 package cargo @RUST_VERSION@ /bin/cargo deps=rustc,rust-std-libs
 package git 0.1.0 /bin/git
+package desktop 0.1.0 /bin/desktop
+package desktop_check 0.1.0 /bin/desktop_check
 package ssh 0.1.0 /bin/ssh
 package edit 0.1.0 /bin/edit
 package vi 0.1.0 /bin/vi deps=edit

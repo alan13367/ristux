@@ -1,0 +1,316 @@
+//! All that the compositor knows, and what the screen shows of it.
+
+use std::{collections::HashMap, rc::Rc, time::Instant};
+
+use wayland_protocols::xdg::{
+    decoration::zv1::server::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
+    shell::server::xdg_wm_base::XdgWmBase,
+};
+use wayland_server::{
+    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+    protocol::{
+        wl_callback::WlCallback,
+        wl_compositor::WlCompositor,
+        wl_output::{self, Mode, Subpixel, Transform, WlOutput},
+        wl_seat::WlSeat,
+        wl_shm::WlShm,
+        wl_subcompositor::WlSubcompositor,
+    },
+};
+
+use crate::{
+    geometry::{Point, Rect, Region},
+    input::{Cursor, Keyboard, Pointer, Target},
+    paint::{Canvas, Content, Item, Painter, Picture},
+    shell::{Shell, Size},
+    surfaces::{Key, Surfaces},
+    theme::{self, BACKGROUND, Title},
+};
+
+/// What an item on the screen is. If it is the same in the next picture, only its new contents
+/// have to be drawn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Identity {
+    Background,
+    Surface(Key),
+    /// A title, and how often its look has changed.
+    Title(Key, u32),
+    Arrow,
+}
+
+pub struct Desktop {
+    pub size: (i32, i32),
+    rate: i32,
+    pub surfaces: Surfaces,
+    pub shells: HashMap<Key, Shell>,
+    /// The windows from the bottom to the top, also the minimized ones.
+    pub stack: Vec<Key>,
+    /// The menus, the last one at the end.
+    pub popups: Vec<Key>,
+    pub pointer: Pointer,
+    pub keyboard: Keyboard,
+    /// Something may look different now.
+    pub wants_frame: bool,
+    /// The user wants to end the session.
+    pub is_over: bool,
+    titles: HashMap<Key, (Title, u32, Rc<Picture>)>,
+    /// What the screen shows.
+    last: Vec<(Identity, Rect)>,
+    /// Programs that wait until the picture is on the screen.
+    waiting: Vec<WlCallback>,
+    start: Instant,
+    last_key: Key,
+    last_serial: u32,
+}
+
+impl Desktop {
+    pub fn new(display: &DisplayHandle, size: (i32, i32), rate: i32) -> Self {
+        display.create_global::<Self, WlCompositor, ()>(5, ());
+        display.create_global::<Self, WlSubcompositor, ()>(1, ());
+        display.create_global::<Self, WlShm, ()>(1, ());
+        display.create_global::<Self, WlOutput, ()>(4, ());
+        display.create_global::<Self, WlSeat, ()>(7, ());
+        display.create_global::<Self, XdgWmBase, ()>(3, ());
+        display.create_global::<Self, ZxdgDecorationManagerV1, ()>(1, ());
+        Self {
+            size,
+            rate,
+            surfaces: HashMap::new(),
+            shells: HashMap::new(),
+            stack: Vec::new(),
+            popups: Vec::new(),
+            pointer: Pointer::new(theme::arrow(), size),
+            keyboard: Keyboard::default(),
+            wants_frame: true,
+            is_over: false,
+            titles: HashMap::new(),
+            last: Vec::new(),
+            waiting: Vec::new(),
+            start: Instant::now(),
+            last_key: 0,
+            last_serial: 0,
+        }
+    }
+
+    pub fn new_key(&mut self) -> Key {
+        self.last_key += 1;
+        self.last_key
+    }
+
+    pub fn new_serial(&mut self) -> u32 {
+        self.last_serial = self.last_serial.wrapping_add(1);
+        self.last_serial
+    }
+
+    /// The part of the screen for windows.
+    pub fn work_area(&self) -> Rect {
+        Rect::at(Point::default(), self.size)
+    }
+
+    /// All that is on the screen, from the bottom to the top.
+    fn scene(&mut self) -> Vec<(Identity, Item)> {
+        let background = Item {
+            area: Rect::at(Point::default(), self.size),
+            content: Content::Color(BACKGROUND),
+        };
+        let mut scene = vec![(Identity::Background, background)];
+        for key in self.stack.clone() {
+            let window = self.window(key).filter(|window| !window.is_minimized);
+            let Some(title_height) = window.map(|window| window.title_height()) else {
+                continue;
+            };
+            if title_height > 0 {
+                let place = self.area(key).place() - Point::new(0, title_height);
+                let (version, picture) = self.title(key);
+                scene.push((
+                    Identity::Title(key, version),
+                    Item::picture(&picture, place),
+                ));
+            }
+            self.add_tree(key, self.origin(key), &mut scene);
+            for popup in self.popups.iter().copied() {
+                if self.window_of(popup) == Some(key) {
+                    self.add_tree(popup, self.origin(popup), &mut scene);
+                }
+            }
+        }
+        let place = self.pointer.place();
+        match self.pointer.cursor {
+            Cursor::Hidden => {}
+            Cursor::Arrow => {
+                // The point of the arrow is not quite in its corner.
+                let place = place - Point::new(1, 1);
+                scene.push((Identity::Arrow, Item::picture(&self.pointer.arrow, place)));
+            }
+            Cursor::Surface(key, point) => self.add_tree(key, place - point, &mut scene),
+        }
+        scene
+    }
+
+    fn add_tree(&self, key: Key, place: Point, scene: &mut Vec<(Identity, Item)>) {
+        for (key, place) in self.tree(key, place) {
+            if let Some(picture) = &self.surfaces[&key].picture {
+                scene.push((Identity::Surface(key), Item::picture(picture, place)));
+            }
+        }
+    }
+
+    /// The title of a window, which is only drawn again if it changes.
+    fn title(&mut self, key: Key) -> (u32, Rc<Picture>) {
+        let hovered = match self.pointer.target {
+            Target::Button(other, button) if other == key => Some(button),
+            _ => None,
+        };
+        let look = Title {
+            width: self.area(key).width,
+            is_active: self.keyboard_window() == Some(key),
+            is_maximized: self
+                .window(key)
+                .is_some_and(|it| it.size == Size::Maximized),
+            hovered,
+        };
+        let last = self.titles.get(&key);
+        if let Some((_, version, picture)) = last.filter(|(last, ..)| *last == look) {
+            return (*version, Rc::clone(picture));
+        }
+        let version = last.map_or(0, |(_, version, _)| version.wrapping_add(1));
+        let picture = theme::title(&look);
+        self.titles
+            .insert(key, (look, version, Rc::clone(&picture)));
+        (version, picture)
+    }
+
+    /// Draws what has changed, and returns which parts of the screen are new. Returns nothing if
+    /// there is nothing to show and nobody waits for it.
+    pub fn draw(&mut self, canvas: &mut Canvas, painter: &mut dyn Painter) -> Option<Region> {
+        self.wants_frame = false;
+        self.look_below_pointer();
+        self.titles.retain(|key, _| self.shells.contains_key(key));
+        let scene = self.scene();
+        let now: Vec<(Identity, Rect)> = scene.iter().map(|(id, item)| (*id, item.area)).collect();
+        let mut damage = changes(&self.last, &now);
+        self.last = now;
+        let mut callbacks = Vec::new();
+        for (id, item) in &scene {
+            let Identity::Surface(key) = id else {
+                continue;
+            };
+            if let Some(surface) = self.surfaces.get_mut(key) {
+                let parts = surface.damage.drain(..);
+                parts.for_each(|part| damage.add(part.moved(item.area.place())));
+                callbacks.append(&mut surface.callbacks);
+            }
+        }
+        damage.clip(canvas.area());
+        if damage.is_empty() && callbacks.is_empty() {
+            return None;
+        }
+        let items: Vec<Item> = scene.into_iter().map(|(_, item)| item).collect();
+        painter.paint(canvas, &items, &damage);
+        self.waiting.append(&mut callbacks);
+        Some(damage)
+    }
+
+    /// The last picture is on the screen, so programs may draw the next one.
+    pub fn is_shown(&mut self) {
+        let time = self.start.elapsed().as_millis() as u32;
+        self.waiting
+            .drain(..)
+            .for_each(|callback| callback.done(time));
+    }
+}
+
+/// What has to be drawn because something came, went, moved, or is above something else now.
+fn changes(before: &[(Identity, Rect)], now: &[(Identity, Rect)]) -> Region {
+    let mut damage = Region::default();
+    for item in before.iter().filter(|item| !now.contains(item)) {
+        damage.add(item.1);
+    }
+    for item in now.iter().filter(|item| !before.contains(item)) {
+        damage.add(item.1);
+    }
+    let old = before.iter().filter(|item| now.contains(item));
+    let new = now.iter().filter(|item| before.contains(item));
+    for (old, new) in old.zip(new) {
+        if old != new {
+            damage.add(old.1);
+            damage.add(new.1);
+        }
+    }
+    damage
+}
+
+impl GlobalDispatch<WlOutput, ()> for Desktop {
+    fn bind(
+        desktop: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: New<WlOutput>,
+        (): &(),
+        data: &mut DataInit<Self>,
+    ) {
+        let output = data.init(resource, ());
+        let (width, height) = desktop.size;
+        let (maker, model) = (String::from("unknown"), String::from("unknown"));
+        output.geometry(
+            0,
+            0,
+            0,
+            0,
+            Subpixel::Unknown,
+            maker,
+            model,
+            Transform::Normal,
+        );
+        output.mode(Mode::Current | Mode::Preferred, width, height, desktop.rate);
+        if output.version() >= 2 {
+            output.scale(1);
+        }
+        if output.version() >= 4 {
+            output.name(String::from("screen-1"));
+        }
+        if output.version() >= 2 {
+            output.done();
+        }
+    }
+}
+
+impl Dispatch<WlOutput, ()> for Desktop {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &WlOutput,
+        _: wl_output::Request,
+        (): &(),
+        _: &DisplayHandle,
+        _: &mut DataInit<Self>,
+    ) {
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_changes_is_drawn() {
+        let background = (Identity::Background, Rect::new(0, 0, 1000, 1000));
+        let one = (Identity::Surface(1), Rect::new(0, 0, 10, 10));
+        let two = (Identity::Surface(2), Rect::new(20, 0, 10, 10));
+        let moved = (Identity::Surface(2), Rect::new(30, 0, 10, 10));
+        assert!(changes(&[background, one, two], &[background, one, two]).is_empty());
+        assert_eq!(
+            changes(&[background, one, two], &[background, one, moved]).pixels(),
+            200
+        );
+        assert_eq!(
+            changes(&[background, one, two], &[background, one]).pixels(),
+            100
+        );
+        assert_eq!(
+            changes(&[background, one, two], &[background, two, one]).pixels(),
+            200
+        );
+        assert_eq!(changes(&[], &[background, one]).pixels(), 1_000_000);
+    }
+}

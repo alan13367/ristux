@@ -433,7 +433,7 @@ The rest of the interface that user programs rely on:
   `/dev/mixer`, and those of disks, such as `/dev/vda`.
 - `/dev/tty1` to `/dev/tty7` are the virtual consoles, `/dev/tty0` is the one in front when it is
   opened, `/dev/tty7` is for a desktop and has no login, and `/dev/console` is always the first one, which also has the messages of the kernel and
-  the serial port. `Alt+F1` to `F7` switch, with or without `Ctrl`; no program can prevent it. Of
+  the serial port. `Ctrl+Alt+F1` to `F7` switch, and no program can prevent it. Without `Ctrl` they only do so where there is no picture. Of
   the `ioctl` requests there are `VT_OPENQRY`, `VT_GETSTATE`, `VT_ACTIVATE`, and `VT_WAITACTIVE`.
   `login` gives the terminal to the user, and `init` takes it back.
 - `/dev/dri/card0` is the screen, with the `ioctl` requests of Linux for modes and simple buffers:
