@@ -1,5 +1,5 @@
 #!/bin/bash
-# Checks the commands for volumes, and with them the volumes with FAT and exFAT.
+# Checks the commands for volumes, and with them the volumes with FAT and exFAT, and with ext2.
 # volumes_check DISK DISK destroys what is on two disks: one with 40 MiB, and one with 300.
 passed=0 failed=0
 is() {
@@ -73,5 +73,38 @@ umount $at
 is "a file as a volume" "$(rm -f /tmp/image; mkfs.fat -C /tmp/image 1440 > /dev/null; blkid -s TYPE -o value /tmp/image; status fsck /tmp/image)" "vfat
 0"
 is "too small" "$(status mkfs.fat -F 32 -C /tmp/image2 100)" 1
-rm -f /tmp/image /tmp/image2; rmdir $at
+rm -f /tmp/image /tmp/image2
+
+# ext2, and ext3 with its journal
+for kind in ext2 ext3; do
+    is "mkfs $kind" "$(status mkfs.$kind -q -L Disk -U 12345678-1234-4234-8234-123456789abc $large)" 0
+    is "blkid $kind" "$(blkid -s LABEL -s UUID $large)" "$large: LABEL=\"Disk\" UUID=\"12345678-1234-4234-8234-123456789abc\""
+    is "mount $kind" "$(status mount -t $kind $large $at)" 0
+    mkdir -p $at/a/b; cp -rL /etc $at/a; ln -s ../etc $at/a/b/link; ln $at/a/etc/passwd $at/hard
+    head -c 30000000 /dev/urandom > $at/big; before=$(cat $at/big | sha256sum); : > $at/empty
+    is "files on $kind" "$(diff -r /etc $at/a/etc 2>&1; ls $at)" "a
+big
+empty
+hard
+lost+found"
+    is "fsck of what is in use" "$(status fsck.$kind -y $large)" 8
+    rm -r $at/a/etc/ssl 2>/dev/null; sync; is "umount $kind" "$(status umount $at)" 0
+    is "fsck $kind" "$(status fsck -f $large; tail -1 /tmp/volumes.out | cut -d, -f1)" "0
+$large: clean"
+    # Without superblock and list of groups, there are only the copies in the second group.
+    dd if=/dev/zero of=$large bs=1024 seek=1 count=1 conv=notrunc 2>/dev/null
+    dd if=/dev/zero of=$large bs=4096 seek=1 count=1 conv=notrunc 2>/dev/null
+    is "damage on $kind" "$(status fsck.$kind -fn $large)" 4
+    is "repair of $kind" "$(status fsck.$kind -y $large)" 1
+    is "$kind is right again" "$(status e2fsck -fn $large)" 0
+    mount $large $at
+    is "what was on $kind" "$(cat $at/big | sha256sum) $(cat $at/hard)" "$before $(cat /etc/passwd)"
+    umount $at
+done
+is "blocks of 1024" "$(status mke2fs -t ext3 -b 1024 -m 0 $small; status mount $small $at)" "0
+0"
+is "room" "$(cp /etc/passwd $at; umount $at; status fsck -f $small)" 0
+is "a wrong size of blocks" "$(status mkfs.ext2 -b 1000 $small)" 1
+is "no ext4" "$(status mke2fs -t ext4 $small)" 1
+rmdir $at
 echo "volumes.sh: $passed passed, $failed failed"

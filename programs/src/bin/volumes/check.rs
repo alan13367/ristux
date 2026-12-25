@@ -8,7 +8,7 @@ use std::{
 
 use ristux_programs::{
     args::Known,
-    describe, disks,
+    describe, disks, ext2,
     fat::{self, Disk, Volume},
     volumes,
 };
@@ -116,6 +116,64 @@ pub fn fat(name: &str) -> Outcome {
         "repaired" => REPAIRED,
         _ => DAMAGED,
     })
+}
+
+const EXT2_HELP: &str = "\
+Usage: fsck.ext2 [OPTION]... TARGET
+Look for damage on a volume with ext2 or ext3. Without options, ask before repairing.
+
+ -a, -p, -y     repair everything without asking
+ -n             change nothing
+ -f             also check a volume that says it is complete
+     --help     display this help and exit
+     --version  output version information and exit
+
+The status is 0 for a volume without damage, 1 if all damage was repaired, and 4 if some is left.
+";
+
+const EXT2: Known = Known {
+    short: "apynfvtFDkcC:E:b:B:j:\u{1}\u{2}V",
+    long: &[("help", '\u{1}'), ("version", '\u{2}')],
+    stops_early: false,
+};
+
+pub fn ext2(name: &str) -> Outcome {
+    let Some(found) = options(&EXT2, name, EXT2_HELP)? else {
+        return Ok(0);
+    };
+    let [target] = found.rest.as_slice() else {
+        let more = format!("Try '{name} --help' for more information.");
+        return Err((FAILED, format!("one volume is needed\n{more}")));
+    };
+    let target = shown(target);
+    let failed = |text: String| (FAILED, format!("{target}: {text}"));
+    let is_dry = found.has('n');
+    let repairs = !is_dry && ['a', 'p', 'y'].into_iter().any(|letter| found.has(letter));
+    let file = match is_dry {
+        true => File::open(&target).map_err(|err| failed(describe(&err)))?,
+        false => open_unused(&target).map_err(|problem| (FAILED, problem))?,
+    };
+    if !found.has('f') && !is_dry && ext2::is_complete(&file) {
+        println!("{target}: clean");
+        return Ok(0);
+    }
+    let disk = ext2::Disk::new(file).map_err(|err| failed(describe(&err)))?;
+    let check = |repairs| ext2::check::check(&disk, repairs).map_err(|err| failed(err.to_string()));
+    let mut report = check(repairs)?;
+    report.problems.iter().for_each(|line| println!("{line}"));
+    if !report.problems.is_empty() && !repairs && !is_dry && may_repair() {
+        report = check(true)?;
+    }
+    let (state, status) = match (report.problems.len(), report.left) {
+        (0, _) => ("clean", 0),
+        (_, 0) => ("repaired", REPAIRED),
+        _ => ("damaged", DAMAGED),
+    };
+    println!(
+        "{target}: {state}, {} files, {} of them directories, {} of {} blocks in use",
+        report.files, report.directories, report.used, report.blocks
+    );
+    Ok(status)
 }
 
 /// Runs `fsck.TYPE` for the type that a volume has.

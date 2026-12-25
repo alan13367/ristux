@@ -4,7 +4,7 @@ use std::{fs, fs::File, io, io::Read};
 
 use ristux_programs::{
     args::Known,
-    dates, describe, disks,
+    dates, describe, disks, ext2,
     fat::{self, Disk, Kind, Wanted},
     path, volumes,
 };
@@ -65,7 +65,7 @@ const EXFAT: Known = Known {
 
 const ANY_HELP: &str = "\
 Usage: mkfs -t TYPE [OPTION]... TARGET
-Make an empty volume of a type, vfat or exfat, with the options of mkfs.TYPE.
+Make an empty volume of a type, ext2, ext3, vfat, or exfat, with the options of mkfs.TYPE.
 ";
 
 fn number(text: &str, radix: u32) -> Option<u32> {
@@ -244,6 +244,96 @@ pub fn exfat(name: &str) -> Outcome {
     make(&target, file, &wanted).map_err(|problem| (1, problem))?;
     if !found.has('q') {
         println!("exFAT format complete!");
+    }
+    Ok(0)
+}
+
+const EXT2_HELP: &str = "\
+Usage: mkfs.ext2 [OPTION]... TARGET
+       mkfs.ext3 [OPTION]... TARGET
+Make an empty volume with ext2, or with ext3, which has a journal and survives power cuts.
+Everything on the target is lost.
+
+ -b BYTES       the size of a block: 1024, 2048, or 4096
+ -i BYTES       how many bytes there are for each file
+ -j             with a journal
+ -L LABEL       the label, with at most 16 bytes
+ -m PERCENT     how much only root may fill (5)
+ -q             say nothing
+ -t TYPE        ext2 or ext3
+ -U UUID        the number of the volume, or 'random'
+     --help     display this help and exit
+     --version  output version information and exit
+";
+
+const EXT2: Known = Known {
+    short: "b:i:jL:m:qt:U:FvI:O:E:T:N:\u{1}\u{2}V",
+    long: &[("help", '\u{1}'), ("version", '\u{2}')],
+    stops_early: false,
+};
+
+fn uuid(text: &str) -> Option<[u8; 16]> {
+    let digits = text.replace('-', "");
+    let number = u128::from_str_radix(&digits, 16).ok()?;
+    (digits.len() == 32).then(|| number.to_be_bytes())
+}
+
+pub fn ext2(name: &str) -> Outcome {
+    let Some(found) = options(&EXT2, name, EXT2_HELP)? else {
+        return Ok(0);
+    };
+    if let Some((letter, _)) = found
+        .options
+        .iter()
+        .find(|(letter, _)| "IOETN".contains(*letter))
+    {
+        return Err((1, format!("the option -{letter} is not possible here")));
+    }
+    let value = |letter| found.value(letter).map(shown);
+    let [target] = found.rest.as_slice() else {
+        return Err((1, format!("bad usage\n{EXT2_HELP}")));
+    };
+    let target = shown(target);
+    let kind = value('t');
+    if !matches!(kind.as_deref(), None | Some("ext2" | "ext3")) {
+        return Err((1, "only ext2 and ext3 are possible".into()));
+    }
+    let parse = |letter, what: &str| {
+        let text = value(letter);
+        text.map(|text| size(&text).ok_or_else(|| (1, format!("invalid {what} - {text}"))))
+            .transpose()
+    };
+    let label = value('L').unwrap_or_default();
+    if label.len() > 16 {
+        return Err((1, "a label has at most 16 bytes".into()));
+    }
+    let uuid = match value('U').as_deref() {
+        None | Some("random") => {
+            let mut bytes: Vec<u8> = (0..4).flat_map(|_| random().to_ne_bytes()).collect();
+            // This says that it is random.
+            bytes[6] = bytes[6] & 0x0f | 0x40;
+            bytes[8] = bytes[8] & 0x3f | 0x80;
+            bytes.try_into().unwrap_or_default()
+        }
+        Some(text) => uuid(text).ok_or_else(|| (1, format!("invalid UUID - {text}")))?,
+    };
+    let wanted = ext2::make::Wanted {
+        block: parse('b', "block size")?.map(|size| size as usize),
+        bytes_per_inode: parse('i', "inode ratio")?,
+        label,
+        uuid,
+        has_journal: found.has('j') || kind.as_deref() == Some("ext3") || name == "mkfs.ext3",
+        reserved: parse('m', "reserved blocks percent")?.unwrap_or(5),
+    };
+    let file = open_unused(&target).map_err(|problem| (1, problem))?;
+    let failed = |err: io::Error| (1, format!("{target}: {}", describe(&err)));
+    let disk = ext2::Disk::new(file).map_err(failed)?;
+    let shape = ext2::make::make(&disk, &wanted).map_err(failed)?;
+    if !found.has('q') {
+        println!(
+            "Made {target} with {} blocks of {} bytes and room for {} files.",
+            shape.blocks, shape.block, shape.inodes
+        );
     }
     Ok(0)
 }

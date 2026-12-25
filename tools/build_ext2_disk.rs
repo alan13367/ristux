@@ -270,16 +270,12 @@ impl Builder {
                 continue;
             }
             let mut directory_data = Vec::new();
-            let mut blocks = if kind == EntryKind::Directory {
+            let blocks = if kind == EntryKind::Directory {
                 directory_data = self.directory_payload(&path);
                 self.allocate_data_blocks(&directory_data)
             } else {
                 self.allocate_file_blocks(&path)
             };
-            if blocks.is_empty() {
-                let block = self.alloc_block();
-                blocks.push(block);
-            }
             let indirect_count = blocks.len().saturating_sub(12).min(POINTERS_PER_BLOCK);
             let indirect = if indirect_count > 0 {
                 let indirect = self.alloc_block();

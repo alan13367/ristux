@@ -37,6 +37,11 @@ have holes, and directories grow and move. An open file is tied to its inode, no
   and names, with a flush of the disk between them. After a power cut, clusters can be lost, but no
   file has clusters of another one, and what was saved before stays. After a second without changes,
   the mark goes away, so that a stick that is pulled out then is complete.
+- **Repairs.** `programs/src/ext2/` checks and repairs ext2 and ext3 for `fsck.ext2`, also after a
+  power cut, when it brings the journal to its place. It believes inodes first, then the names in
+  directories; what is free follows from both. Files without a name come to `lost+found`. It goes
+  round by round until nothing is wrong. On thousands of volumes with random damage, `e2fsck` found
+  nothing afterwards, and as many files were left as after its own repair. ext4 is refused.
 - **Rights there.** The volumes have no owners. `mount` says whose all files are, and only the right
   to write can change, as on Linux. There are no links, and a file cannot leave out a part: the
   kernel writes zeros first, in small steps, and without holding up others.
@@ -149,7 +154,7 @@ first three.
 | Locks | The process table and the file system have one lock each. Split them where measurements show that CPUs wait. |
 | Security | Addresses are not random. The memory of the kernel itself is not divided into code and data, so all of it can be written and run. There are no measures against attacks such as Spectre and Meltdown. |
 | Rights | A process is root or it is not: no capabilities, ACLs, extended attributes, or `/etc/gshadow`. |
-| Other volumes | Only the volume with the system gets a journal. After a power cut, others with ext2 can have lost blocks, which only `e2fsck` on another system repairs. ext4 and NTFS cannot be read. |
+| Other volumes | Only the volume with the system gets a journal by itself. Others have one after `mkfs.ext3`. After a power cut, those without can have lost blocks, and need `fsck.ext2`. ext4 and NTFS cannot be read. |
 | Signals | No real-time signals. |
 | Debugging | No `ptrace`, and no log of the kernel that programs can read. |
 | Network | No IPv6. Split packets are ignored. TCP has no selective acknowledgments or keep-alive. |

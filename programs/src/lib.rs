@@ -6,6 +6,7 @@ pub mod boot_entries;
 pub mod dates;
 pub mod devices;
 pub mod disks;
+pub mod ext2;
 pub mod fat;
 pub mod format;
 pub mod frames;

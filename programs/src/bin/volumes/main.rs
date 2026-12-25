@@ -17,15 +17,21 @@ use ristux_programs::{
 pub type Outcome = Result<u8, (u8, String)>;
 
 const COMMANDS: &[(&str, fn(&str) -> Outcome)] = &[
+    ("e2fsck", check::ext2),
     ("eject", sticks::eject),
     ("fsck", check::any),
     ("fsck.exfat", check::fat),
+    ("fsck.ext2", check::ext2),
+    ("fsck.ext3", check::ext2),
     ("fsck.fat", check::fat),
     ("fsck.msdos", check::fat),
     ("fsck.vfat", check::fat),
     ("mkdosfs", make::fat),
+    ("mke2fs", make::ext2),
     ("mkfs", make::any),
     ("mkfs.exfat", make::exfat),
+    ("mkfs.ext2", make::ext2),
+    ("mkfs.ext3", make::ext2),
     ("mkfs.fat", make::fat),
     ("mkfs.msdos", make::fat),
     ("mkfs.vfat", make::fat),
