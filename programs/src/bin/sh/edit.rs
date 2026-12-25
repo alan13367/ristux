@@ -16,6 +16,8 @@ use crate::{
 const USUAL_HISTORY: usize = 1000;
 
 enum Key {
+    /// The terminal has another size.
+    Resized,
     Byte(u8),
     Backspace,
     Clear,
@@ -52,7 +54,14 @@ pub enum Line {
 }
 
 /// The terminal while a line is typed, where each key arrives at once.
-struct Terminal(libc::termios);
+struct Terminal {
+    old: libc::termios,
+    /// What the signal for a new size did before, if this has changed it.
+    old_action: Option<libc::sigaction>,
+}
+
+/// The call that waits for a key ends with the signal, which is all that is needed.
+extern "C" fn wake(_: i32) {}
 
 impl Terminal {
     fn enter() -> Option<Self> {
@@ -72,7 +81,20 @@ impl Terminal {
             }
             // Pasted text comes between two marks.
             write_to(1, b"\x1b[?2004h");
-            Some(Self(old))
+            let mut action: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGWINCH, std::ptr::null(), &mut action);
+            // A command of `trap` ends the call as well.
+            let is_free = action.sa_sigaction == libc::SIG_DFL;
+            if is_free {
+                let mut new = action;
+                new.sa_sigaction = wake as *const () as libc::sighandler_t;
+                new.sa_flags = 0;
+                libc::sigaction(libc::SIGWINCH, &new, std::ptr::null_mut());
+            }
+            Some(Self {
+                old,
+                old_action: is_free.then_some(action),
+            })
         }
     }
 }
@@ -80,21 +102,35 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         write_to(1, b"\x1b[?2004l");
-        // SAFETY: The structure is valid for the call.
-        unsafe { libc::tcsetattr(0, libc::TCSADRAIN, &self.0) };
+        // SAFETY: The structures are valid for the calls.
+        unsafe {
+            if let Some(action) = &self.old_action {
+                libc::sigaction(libc::SIGWINCH, action, std::ptr::null_mut());
+            }
+            libc::tcsetattr(0, libc::TCSADRAIN, &self.old);
+        }
     }
 }
 
 /// Reads a single byte: the rest may be input for the command that this line starts.
 fn read_byte() -> Option<u8> {
+    read_byte_until(|| false).flatten()
+}
+
+/// The same, but returns nothing if a signal has come and `is_over` says so.
+fn read_byte_until(is_over: impl Fn() -> bool) -> Option<Option<u8>> {
     let mut byte = 0_u8;
     loop {
         // SAFETY: The address is valid for one byte.
         match unsafe { libc::read(0, (&raw mut byte).cast(), 1) } {
-            1 => return Some(byte),
-            0 => return None,
-            _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
-            _ => return None,
+            1 => return Some(Some(byte)),
+            0 => return Some(None),
+            _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {
+                if is_over() {
+                    return None;
+                }
+            }
+            _ => return Some(None),
         }
     }
 }
@@ -160,9 +196,12 @@ fn read_escape() -> Option<Key> {
     }
 }
 
-fn read_key() -> Key {
-    let Some(byte) = read_byte() else {
-        return Key::EndOfInput(true);
+/// The terminal has `columns` until now.
+fn read_key(columns: usize) -> Key {
+    let byte = match read_byte_until(|| columns_now() != columns) {
+        Some(Some(byte)) => byte,
+        Some(None) => return Key::EndOfInput(true),
+        None => return Key::Resized,
     };
     match byte {
         b'\n' | b'\r' => Key::Enter,
@@ -189,6 +228,10 @@ fn read_key() -> Key {
     }
 }
 
+fn columns_now() -> usize {
+    ristux_programs::terminal::size(1).map_or(80, |(_, columns)| columns)
+}
+
 /// The line being typed, as it is on the screen. It may cover several rows.
 struct View<'a> {
     prompt: &'a [u8],
@@ -204,19 +247,9 @@ impl<'a> View<'a> {
             .iter()
             .rposition(|byte| *byte == b'\n')
             .map_or(0, |end| end + 1);
-        // SAFETY: The structure is valid for the result.
-        let size = unsafe {
-            let mut size: libc::winsize = std::mem::zeroed();
-            libc::ioctl(1, libc::TIOCGWINSZ, &mut size);
-            size
-        };
         Self {
             prompt: &prompt[start..],
-            columns: if size.ws_col > 0 {
-                size.ws_col.into()
-            } else {
-                80
-            },
+            columns: columns_now(),
             row: 0,
         }
     }
@@ -645,7 +678,7 @@ impl Editor<'_> {
             view.redraw(&self.line, self.line.len());
             self.view.row = view.row;
             let mut start = place;
-            let key = read_key();
+            let key = read_key(self.view.columns);
             match key {
                 Key::Byte(byte) => {
                     wanted.push(byte);
@@ -712,7 +745,14 @@ pub fn read_line(shell: &mut Shell, prompt: &[u8]) -> Line {
     let mut draft = Vec::new();
     let mut waiting = None;
     let result = loop {
-        let key = waiting.take().unwrap_or_else(read_key);
+        let columns = editor.view.columns;
+        let key = waiting.take().unwrap_or_else(|| read_key(columns));
+        // Also when no signal has told of it.
+        let columns = columns_now();
+        if columns != editor.view.columns {
+            editor.view.columns = columns;
+            editor.view.redraw(&editor.line, editor.cursor);
+        }
         let is_tab = matches!(key, Key::Tab);
         let cursor = editor.cursor;
         match key {
@@ -781,7 +821,7 @@ pub fn read_line(shell: &mut Shell, prompt: &[u8]) -> Line {
                 editor.insert(&text);
             }
             Key::Byte(byte) => editor.insert(&[byte]),
-            Key::Left | Key::Right | Key::Up | Key::Down | Key::Unknown => {}
+            Key::Left | Key::Right | Key::Up | Key::Down | Key::Unknown | Key::Resized => {}
         }
         editor.was_tab = is_tab;
     };
