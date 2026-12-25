@@ -24,7 +24,8 @@ use ristux_settings::{Desktop, Watcher};
 use ristux_shell::notices::Notice;
 use ristux_terminal::{Mouse, Terminal};
 use ristux_window::{
-    Event, Held, Key, LEFT_BUTTON, MIDDLE_BUTTON, Options, Pointer, Selection, Shape, Window, watch,
+    Event, Held, Key, LEFT_BUTTON, MIDDLE_BUTTON, Options, Pointer, Selection, Shape, Things,
+    Window, Wish, files, watch,
 };
 
 use crate::{
@@ -316,7 +317,17 @@ impl App {
                 let text = keys::pasted(&text, &self.terminal.modes);
                 self.shell.type_text(&text);
             }
-            Event::Others => {}
+            Event::Above(..) => self.window.wish(Wish::Copy),
+            Event::Dropped(dropped) => {
+                let text = match dropped.things {
+                    Things::Files(paths) => files::for_shell(&paths),
+                    Things::Text(text) => text,
+                };
+                self.look_at_end();
+                let text = keys::pasted(text.as_bytes(), &self.terminal.modes);
+                self.shell.type_text(&text);
+            }
+            Event::Gone | Event::Others => {}
         }
         Ok(())
     }

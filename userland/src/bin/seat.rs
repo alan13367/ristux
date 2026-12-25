@@ -12,6 +12,9 @@
 //! program shows who can log in, and sends what somebody types over a second socket, with the
 //! number in `$RISTUX_LOGIN`. Only this program looks at passwords. When there is no `greeter`, or
 //! it does not work, the terminal asks instead.
+//!
+//! The desktop of a user has such a socket, too, with the number in `$RISTUX_UNLOCK`. There, only
+//! the password of this user is right, and nobody else gets anything.
 
 #![no_std]
 #![no_main]
@@ -183,7 +186,7 @@ fn start(account: &Account, sockets: Sockets, runtime: &[u8], command: &[&[u8]])
     environment.set_home(account);
     environment.set(b"RISTUX_SEAT", b"3");
     if login.is_some() {
-        environment.set(b"RISTUX_LOGIN", b"4");
+        environment.set(sockets.name, b"4");
     }
     environment.set(b"XDG_RUNTIME_DIR", runtime);
     environment.set(b"XDG_SESSION_TYPE", b"wayland");
@@ -195,6 +198,17 @@ fn start(account: &Account, sockets: Sockets, runtime: &[u8], command: &[&[u8]])
 struct Sockets {
     seat: i32,
     login: Option<i32>,
+    /// The variable with the number of the second one.
+    name: &'static [u8],
+}
+
+/// Whose passwords the program may ask for.
+#[derive(Clone, Copy, PartialEq)]
+enum Asks {
+    /// Of everybody, and then that user gets a session.
+    Everybody,
+    /// Of its own user, whose screen is locked.
+    User,
 }
 
 /// Whoever sits at the computer could press its button as well.
@@ -237,8 +251,8 @@ fn log_in(request: &[u8]) -> Result<Account, &'static [u8]> {
     Ok(account)
 }
 
-/// Runs the program, and returns its status, and who has logged in if it `asks` for that.
-fn run(account: &Account, command: &[&[u8]], asks: bool) -> (i32, Option<Account>) {
+/// Runs the program, and returns its status, and who has logged in if it asks everybody.
+fn run(account: &Account, command: &[&[u8]], asks: Asks) -> (i32, Option<Account>) {
     let failed = |what: &[u8]| (fail(what), None);
     let Some(runtime) = make_runtime_directory(account) else {
         return failed(b"cannot make a directory in /run/user");
@@ -251,7 +265,7 @@ fn run(account: &Account, command: &[&[u8]], asks: bool) -> (i32, Option<Account
         return failed(b"cannot make a socket");
     }
     let mut login = [-1; 2];
-    if asks && sys::socketpair(SOCK_SEQPACKET | O_CLOEXEC, &mut login) < 0 {
+    if sys::socketpair(SOCK_SEQPACKET | O_CLOEXEC, &mut login) < 0 {
         return failed(b"cannot make a socket");
     }
     let _ = sys::rt_sigprocmask(SIG_SETMASK, &SIGNALS, core::ptr::null_mut(), 8);
@@ -264,7 +278,11 @@ fn run(account: &Account, command: &[&[u8]], asks: bool) -> (i32, Option<Account
     if child == 0 {
         let sockets = Sockets {
             seat: ends[1],
-            login: asks.then_some(login[1]),
+            login: Some(login[1]),
+            name: match asks {
+                Asks::Everybody => b"RISTUX_LOGIN",
+                Asks::User => b"RISTUX_UNLOCK",
+            },
         };
         start(account, sockets, &runtime, command);
         fail(&[b"cannot start ", command[0]].concat());
@@ -315,6 +333,10 @@ fn run(account: &Account, command: &[&[u8]], asks: bool) -> (i32, Option<Account
                 login = -1;
             } else if !turn_off(&buffer[..len as usize]) && user.is_none() {
                 let answer = match log_in(&buffer[..len as usize]) {
+                    Ok(found) if asks == Asks::User => match found.uid == account.uid {
+                        true => &b"welcome"[..],
+                        false => b"wrong",
+                    },
                     Ok(account) => {
                         user = Some(account);
                         b"welcome"
@@ -350,7 +372,7 @@ fn greet() -> Result<Option<Account>, ()> {
     let account = find_account(&passwd, NOBODY).ok_or(())?;
     // Nothing should be seen between the pictures.
     let _ = sys::write(1, b"\x1b[H\x1b[2J\x1b[?25l");
-    let (status, user) = run(&account, &[DESKTOP, GREETER], true);
+    let (status, user) = run(&account, &[DESKTOP, GREETER], Asks::Everybody);
     let _ = sys::write(1, b"\x1b[?25h");
     match (user, status) {
         (Some(user), _) => Ok(Some(user)),
@@ -391,7 +413,7 @@ fn main(args: &[&[u8]]) -> i32 {
         } else {
             command
         },
-        false,
+        Asks::User,
     )
     .0
 }

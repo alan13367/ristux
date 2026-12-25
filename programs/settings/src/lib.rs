@@ -40,6 +40,9 @@ pub const TEMPLATE: &str = "\
 
 [terminal]
 # text-size = 15
+
+[lock]
+# minutes = 15            # without anybody there, or 0 for never
 ";
 
 /// For all users, below what each of them wants.
@@ -82,6 +85,8 @@ pub struct Desktop {
     pub has_seconds: bool,
     pub has_24_hours: bool,
     pub terminal_text_size: f32,
+    /// How long nobody does anything before the screen locks, or 0.
+    pub lock_minutes: u32,
     pub problems: Vec<Problem>,
 }
 
@@ -100,6 +105,7 @@ impl Default for Desktop {
             has_seconds: false,
             has_24_hours: true,
             terminal_text_size: 15.0,
+            lock_minutes: 15,
             problems: Vec::new(),
         }
     }
@@ -212,6 +218,7 @@ impl Desktop {
                 ("terminal", "text-size") => {
                     put(&mut self.terminal_text_size, between(value, 7.0, 48.0))
                 }
+                ("lock", "minutes") => put(&mut self.lock_minutes, between(value, 0, 1440)),
                 _ => {
                     self.problems.push(Problem {
                         line,
@@ -260,7 +267,7 @@ mod tests {
         let mut lines: Vec<&str> = lines.collect();
         lines.retain(|line| !line.starts_with("picture"));
         let settings = Settings::parse(&lines.join("\n"));
-        assert_eq!(settings.values().count(), 12);
+        assert_eq!(settings.values().count(), 13);
         let mut desktop = Desktop::default();
         desktop.apply(&settings);
         assert_eq!(desktop, Desktop::default());

@@ -6,6 +6,7 @@
 
 mod clipboard;
 mod events;
+pub mod files;
 mod others;
 mod system;
 
@@ -18,6 +19,7 @@ use std::{
         fd::{AsFd, BorrowedFd},
         unix::fs::FileExt,
     },
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -60,7 +62,7 @@ use wayland_protocols_wlr::{
     },
 };
 
-pub use clipboard::Selection;
+pub use clipboard::{Dropped, Selection, Things, Wish};
 use events::State;
 pub use others::{Action, Other};
 pub use system::Watch;
@@ -116,6 +118,12 @@ pub enum Event {
     Pointer(Pointer, (f64, f64), Held),
     /// What `Window::paste` has asked for.
     Pasted(Vec<u8>),
+    /// The user pulls something over this place of the window, and may let it go there. The program
+    /// says with `Window::wish` what it would do. The other value tells whether it is files.
+    Above((f64, f64), bool),
+    /// What was pulled is no longer above the window.
+    Gone,
+    Dropped(Dropped),
     /// There is something new about the windows of others.
     Others,
 }
@@ -462,6 +470,19 @@ impl Window {
         self.state.clipboard.paste(selection)
     }
 
+    /// Lets the user pull files out of this window, while the button is held that was pressed in it.
+    pub fn pull(&mut self, files: &[PathBuf]) {
+        let handle = self.queue.handle();
+        let serial = self.state.serial;
+        let clipboard = &mut self.state.clipboard;
+        clipboard.pull(files, &self.surface, serial, &handle);
+    }
+
+    /// Says what the program would do with the things that are above the window now.
+    pub fn wish(&mut self, wish: Wish) {
+        self.state.clipboard.wish(wish);
+    }
+
     /// Waits until something happens in the window or with one of the files, or for some time.
     pub fn wait(&mut self, files: &mut [Watch], timeout: Option<Duration>) -> io::Result<()> {
         self.dispatch()?;
@@ -486,9 +507,8 @@ impl Window {
                     Err(error) => return Err(plain(error)),
                 }
             }
-            let pasted = self.state.clipboard.transfer(&is_ready.transfers);
-            let pasted = pasted.into_iter().map(Event::Pasted);
-            self.state.events.extend(pasted);
+            let events = self.state.clipboard.transfer(&is_ready.transfers);
+            self.state.events.extend(events);
             Ok(())
         })?;
         self.state.repeat(Instant::now());

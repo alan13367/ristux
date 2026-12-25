@@ -2,9 +2,12 @@
 //!
 //! The text stays with its program, and goes from there to the one that pastes, through a pipe.
 //! Only the program with the keyboard hears that there is something. So a program in the
-//! background can neither read nor replace it.
+//! background can neither read nor replace it. What is pulled with the mouse is in `pull.rs`.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{
+    Mutex, PoisonError,
+    atomic::{AtomicU32, Ordering},
+};
 
 use wayland_protocols::wp::primary_selection::zv1::server::{
     zwp_primary_selection_device_manager_v1::{self, ZwpPrimarySelectionDeviceManagerV1},
@@ -13,11 +16,11 @@ use wayland_protocols::wp::primary_selection::zv1::server::{
     zwp_primary_selection_source_v1::{self, ZwpPrimarySelectionSourceV1},
 };
 use wayland_server::{
-    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
     backend::ClientId,
     protocol::{
         wl_data_device::{self, WlDataDevice},
-        wl_data_device_manager::{self, WlDataDeviceManager},
+        wl_data_device_manager::{self, DndAction, WlDataDeviceManager},
         wl_data_offer::{self, WlDataOffer},
         wl_data_source::{self, WlDataSource},
         wl_surface::WlSurface,
@@ -26,8 +29,48 @@ use wayland_server::{
 
 use crate::desktop::Desktop;
 
-/// The kinds of data that a program has, such as `text/plain`.
-type Kinds = Mutex<Vec<String>>;
+/// What a program has.
+#[derive(Default)]
+pub struct Contents {
+    /// The kinds of data, such as `text/plain`.
+    kinds: Mutex<Vec<String>>,
+    /// What can be done with it when it is pulled somewhere, as the bits of `DndAction`.
+    actions: AtomicU32,
+}
+
+impl Contents {
+    pub fn kinds(&self) -> Vec<String> {
+        let kinds = self.kinds.lock().unwrap_or_else(PoisonError::into_inner);
+        kinds.clone()
+    }
+
+    fn add(&self, kind: String) {
+        let mut kinds = self.kinds.lock().unwrap_or_else(PoisonError::into_inner);
+        if kinds.len() < MOST_KINDS && kind.len() <= LONGEST_KIND {
+            kinds.push(kind);
+        }
+    }
+
+    /// Old programs do not say it, and let others copy.
+    pub fn actions(&self, source: &WlDataSource) -> DndAction {
+        match source.version() {
+            3.. => DndAction::from_bits_truncate(self.actions.load(Ordering::Relaxed)),
+            _ => DndAction::Copy,
+        }
+    }
+}
+
+fn set_actions(contents: &Contents, request: wl_data_source::Request) {
+    if let wl_data_source::Request::SetActions {
+        dnd_actions: WEnum::Value(actions),
+    } = request
+    {
+        contents.actions.store(actions.bits(), Ordering::Relaxed);
+    }
+}
+
+/// What is marked cannot be pulled.
+fn no_actions(_: &Contents, _: zwp_primary_selection_source_v1::Request) {}
 
 /// More than any program has, and longer than any name of them.
 const MOST_KINDS: usize = 128;
@@ -39,6 +82,19 @@ pub struct Clipboard {
     selected: Option<ZwpPrimarySelectionSourceV1>,
     devices: Vec<WlDataDevice>,
     selection_devices: Vec<ZwpPrimarySelectionDeviceV1>,
+}
+
+impl Clipboard {
+    pub fn has(&self, source: &WlDataSource) -> bool {
+        self.copied.as_ref() == Some(source)
+    }
+
+    /// Where the program of a surface hears about things.
+    pub fn device_of(&self, surface: &WlSurface) -> Option<WlDataDevice> {
+        let mut devices = self.devices.iter();
+        let is_its_own = |it: &&WlDataDevice| it.id().same_client_as(&surface.id());
+        devices.find(is_its_own).cloned()
+    }
 }
 
 impl Desktop {
@@ -69,7 +125,7 @@ macro_rules! selection {
         $current:ident, $devices:ident, $offer:ident, $replace:ident,
         $manager:ident $manager_module:ident $create:ident $get:ident,
         $device:ident $device_module:ident,
-        $source:ident $source_module:ident,
+        $source:ident $source_module:ident $set_actions:ident,
         $offered:ident $offer_module:ident
     ) => {
         impl Desktop {
@@ -91,9 +147,9 @@ macro_rules! selection {
                     return;
                 };
                 device.data_offer(&offer);
-                if let Some(kinds) = source.data::<Kinds>() {
-                    let kinds = kinds.lock().unwrap_or_else(PoisonError::into_inner);
-                    kinds.iter().for_each(|kind| offer.offer(kind.clone()));
+                if let Some(contents) = source.data::<Contents>() {
+                    let kinds = contents.kinds().into_iter();
+                    kinds.for_each(|kind| offer.offer(kind));
                 }
                 device.selection(Some(&offer));
             }
@@ -124,7 +180,7 @@ macro_rules! selection {
             ) {
                 match request {
                     $manager_module::Request::$create { id } => {
-                        data.init(id, Kinds::default());
+                        data.init(id, Contents::default());
                     }
                     $manager_module::Request::$get { id, .. } => {
                         let device = data.init(id, ());
@@ -138,25 +194,23 @@ macro_rules! selection {
             }
         }
 
-        impl Dispatch<$source, Kinds> for Desktop {
+        impl Dispatch<$source, Contents> for Desktop {
             fn request(
                 _: &mut Self,
                 _: &Client,
                 _: &$source,
                 request: $source_module::Request,
-                kinds: &Kinds,
+                contents: &Contents,
                 _: &DisplayHandle,
                 _: &mut DataInit<Self>,
             ) {
-                if let $source_module::Request::Offer { mime_type } = request {
-                    let mut kinds = kinds.lock().unwrap_or_else(PoisonError::into_inner);
-                    if kinds.len() < MOST_KINDS && mime_type.len() <= LONGEST_KIND {
-                        kinds.push(mime_type);
-                    }
+                match request {
+                    $source_module::Request::Offer { mime_type } => contents.add(mime_type),
+                    request => $set_actions(contents, request),
                 }
             }
 
-            fn destroyed(desktop: &mut Self, _: ClientId, source: &$source, _: &Kinds) {
+            fn destroyed(desktop: &mut Self, _: ClientId, source: &$source, _: &Contents) {
                 if desktop.clipboard.$current.as_ref() == Some(source) {
                     desktop.clipboard.$current = None;
                     for device in &desktop.clipboard.$devices {
@@ -216,7 +270,7 @@ selection!(
     copied, devices, offer_copied, copy,
     WlDataDeviceManager wl_data_device_manager CreateDataSource GetDataDevice,
     WlDataDevice wl_data_device,
-    WlDataSource wl_data_source,
+    WlDataSource wl_data_source set_actions,
     WlDataOffer wl_data_offer
 );
 selection!(
@@ -224,7 +278,7 @@ selection!(
     ZwpPrimarySelectionDeviceManagerV1 zwp_primary_selection_device_manager_v1
         CreateSource GetDevice,
     ZwpPrimarySelectionDeviceV1 zwp_primary_selection_device_v1,
-    ZwpPrimarySelectionSourceV1 zwp_primary_selection_source_v1,
+    ZwpPrimarySelectionSourceV1 zwp_primary_selection_source_v1 no_actions,
     ZwpPrimarySelectionOfferV1 zwp_primary_selection_offer_v1
 );
 
@@ -240,11 +294,12 @@ impl Dispatch<WlDataDevice, ()> for Desktop {
     ) {
         match request {
             wl_data_device::Request::SetSelection { source, .. } => desktop.copy(device, source),
-            // Pulling things from one window to another comes later.
+            // The pointer shows whether the things can be let go, so no picture of them is needed.
             wl_data_device::Request::StartDrag {
                 source: Some(source),
+                origin,
                 ..
-            } => source.cancelled(),
+            } => desktop.start_pull(device, source, &origin),
             _ => {}
         }
     }

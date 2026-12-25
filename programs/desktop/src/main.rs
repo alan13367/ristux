@@ -10,6 +10,7 @@ mod input;
 mod keymap;
 mod lists;
 mod panels;
+mod pull;
 mod screen;
 mod session;
 mod shell;
@@ -42,7 +43,7 @@ use crate::{
     devices::Device,
     paint::CpuPainter,
     screen::Screen,
-    session::{Session, Wish},
+    session::{Given, Session, Wish},
 };
 
 /// What opens with Ctrl+Alt+T.
@@ -52,12 +53,19 @@ const TERMINAL: &str = "/bin/terminal";
 pub struct Program {
     /// The desktop has started it, and it may see the windows of others.
     is_trusted: bool,
+    /// It asks for the password while the screen is locked.
+    is_locker: bool,
 }
 
 impl Program {
     pub fn is_trusted(client: &Client) -> bool {
         let program = client.get_data::<Self>();
         program.is_some_and(|program| program.is_trusted)
+    }
+
+    pub fn is_locker(client: &Client) -> bool {
+        let program = client.get_data::<Self>();
+        program.is_some_and(|program| program.is_locker)
     }
 }
 
@@ -71,9 +79,9 @@ impl ClientData for Program {
     }
 }
 
-/// The socket to `seat`.
-fn seat() -> Result<OwnedFd, Box<dyn Error>> {
-    let number: i32 = env::var("RISTUX_SEAT")
+/// A socket to `seat`, whose number is in a variable.
+fn socket(name: &str) -> Result<OwnedFd, Box<dyn Error>> {
+    let number: i32 = env::var(name)
         .ok()
         .and_then(|number| number.parse().ok())
         .filter(|number| *number > 2)
@@ -99,7 +107,8 @@ fn add<'a>(
 }
 
 fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
-    let seat = seat()?;
+    let seat = socket("RISTUX_SEAT")?;
+    let unlock = socket("RISTUX_UNLOCK").ok();
     // The screen comes first.
     system::wait(&[seat.as_fd()], Some(5000))?;
     let (name, file) = system::receive_file(&seat)?.ok_or("`seat` has sent nothing")?;
@@ -118,9 +127,10 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
             listener.socket_name().unwrap_or_default(),
         );
         env::remove_var("RISTUX_SEAT");
+        env::remove_var("RISTUX_UNLOCK");
     }
     // Nobody has logged in yet, so nothing but the program for that may start.
-    let is_locked = env::var_os("RISTUX_LOGIN").is_some();
+    let is_login = env::var_os("RISTUX_LOGIN").is_some();
     let watcher = Watcher::new(&ristux_settings::path()).ok();
     desktop.apply_settings(ristux_settings::Desktop::read());
     let mut handle = display.handle();
@@ -136,12 +146,15 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
                 let complain = |error: &_| eprintln!("desktop: no messages: {error}");
                 result.inspect_err(complain).ok()
             });
-            (Some(Session::new(notices)), None)
+            (Some(Session::new(notices, unlock)), None)
         }
-        command => (
-            None,
-            Some(session::start(command, Some(handle), false, None)?),
-        ),
+        command => {
+            let given = Given {
+                display: Some(handle),
+                ..Given::default()
+            };
+            (None, Some(session::start(command, given)?))
+        }
     };
     let mut devices: Vec<Device> = Vec::new();
     let mut inputs = Vec::new();
@@ -149,8 +162,8 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
 
     while !desktop.is_over {
         if std::mem::take(&mut desktop.wants_terminal)
-            && !is_locked
-            && let Err(error) = session::start(&[TERMINAL.into()], None, false, None)
+            && !is_login
+            && let Err(error) = session::start(&[TERMINAL.into()], Given::default())
         {
             eprintln!("desktop: {TERMINAL}: {error}");
         }
@@ -159,7 +172,15 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
             if std::mem::take(&mut desktop.wants_launcher) {
                 session.toggle_launcher(handle);
             }
-            next = session.tend(handle);
+            let lock_at = desktop.lock_at().filter(|_| session.can_lock());
+            desktop.wants_lock |= lock_at.is_some_and(|at| at <= Instant::now());
+            if std::mem::take(&mut desktop.wants_lock) && session.can_lock() {
+                desktop.lock();
+                session.lock();
+            }
+            // The time may only have come for this.
+            let lock_at = lock_at.filter(|_| !desktop.is_locked);
+            next = session.tend(handle).into_iter().chain(lock_at).min();
         }
         if desktop.wants_frame
             && !screen.is_busy()
@@ -210,7 +231,10 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
         }
         if ready[1] {
             while let Some(stream) = listener.accept()? {
-                let program = Arc::new(Program { is_trusted: false });
+                let program = Arc::new(Program {
+                    is_trusted: false,
+                    is_locker: false,
+                });
                 let _ = display.handle().insert_client(stream, program);
             }
         }
@@ -226,6 +250,8 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
             for wish in session.look(of_session, handle) {
                 match wish {
                     Wish::Launcher => desktop.wants_launcher = true,
+                    Wish::Lock => desktop.wants_lock = true,
+                    Wish::Unlocked => desktop.unlock(),
                     Wish::LogOut => desktop.is_over = true,
                     Wish::PowerOff => system::send(&seat, b"power-off")?,
                     Wish::Restart => system::send(&seat, b"restart")?,

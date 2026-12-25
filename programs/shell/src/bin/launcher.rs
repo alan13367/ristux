@@ -75,6 +75,12 @@ fn find(programs: &[Application], wanted: &str) -> Vec<Choice> {
     }
     let wishes = [
         (
+            "lock",
+            "Lock",
+            "Hides everything until you type your password",
+            Wish::Lock,
+        ),
+        (
             "log-out",
             "Log out",
             "Ends all programs of the desktop",
@@ -95,6 +101,7 @@ fn find(programs: &[Application], wanted: &str) -> Vec<Choice> {
     ];
     for (icon, name, comment, wish) in wishes {
         let others: &[&str] = match wish {
+            Wish::Lock => &[],
             Wish::LogOut => &["logout", "exit"],
             Wish::Restart => &["reboot"],
             _ => &["power off", "poweroff", "shutdown", "shut down"],

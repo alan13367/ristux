@@ -320,6 +320,7 @@ impl Panel {
                 .on_click(Message::Ask(wish))
         };
         column([
+            entry("lock", "Lock", Wish::Lock),
             entry("log-out", "Log out", Wish::LogOut),
             line(),
             entry("rotate-cw", "Restart", Wish::Restart),

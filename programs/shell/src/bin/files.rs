@@ -68,6 +68,11 @@ enum Message {
     /// The mouse on a row, with the number of the click.
     Press(usize, Held, u32),
     PressNothing,
+    /// The button was let go on a row, and nothing was pulled.
+    Release(usize),
+    Pull(usize),
+    /// Files go to this directory, and stay where they were or not.
+    Drop(PathBuf, Vec<PathBuf>, bool),
     Menu(Option<usize>, (i32, i32)),
     CloseMenu,
     /// The keyboard goes some rows on, and marks what is between.
@@ -123,6 +128,9 @@ struct Files {
     /// Where the keyboard is, and where marking has started.
     cursor: usize,
     anchor: usize,
+    /// It was marked already when the button was pressed on it. The others only lose their marks
+    /// when nothing is pulled away.
+    pressed: Option<usize>,
     shows_hidden: bool,
     order: (Order, bool),
     before: Vec<PathBuf>,
@@ -275,6 +283,7 @@ impl Files {
             marked: BTreeSet::new(),
             cursor: 0,
             anchor: 0,
+            pressed: None,
             shows_hidden: false,
             order: (Order::Name, false),
             before: Vec::new(),
@@ -469,6 +478,26 @@ impl Files {
         });
     }
 
+    /// Files were pulled to a directory.
+    fn drop(&mut self, target: PathBuf, mut paths: Vec<PathBuf>, is_move: bool) {
+        if self.question.is_some() {
+            return;
+        }
+        let trash = work::trash().map(|trash| trash.join("files"));
+        // A directory does not go into itself, and what is there already stays.
+        paths.retain(|path| {
+            let is_there = is_move && path.parent() == Some(&target);
+            *path != target && !is_there
+        });
+        let work = match is_move {
+            _ if trash == Some(target.clone()) => Work::Throw,
+            true => Work::Move,
+            false => Work::Copy,
+        };
+        self.start(work, paths, target);
+    }
+
+    /// Takes what the thread says.
     fn hear(&mut self) {
         let mut bytes = [0; 256];
         while matches!(io::Read::read(&mut &self.bell.0, &mut bytes), Ok(1..)) {}
@@ -566,6 +595,11 @@ impl Files {
     }
 }
 
+/// What happens with files that are pulled to a directory.
+fn dropped_in(directory: PathBuf) -> impl Fn(Vec<PathBuf>, bool) -> Message {
+    move |files, is_move| Message::Drop(directory.clone(), files, is_move)
+}
+
 fn act(
     work: Work,
     path: &Path,
@@ -653,7 +687,8 @@ impl Files {
                 .height(Length::Fixed(36))
                 .padding(0, 12)
                 .radius(8)
-                .on_click(Message::Go(path.clone()));
+                .on_click(Message::Go(path.clone()))
+                .on_files(dropped_in(path.clone()));
             if *path == self.directory {
                 place.fill(Paint::Chosen)
             } else {
@@ -708,6 +743,7 @@ impl Files {
             })
             .collect();
         let now = self.now;
+        let directory = self.directory.clone();
         let rows = list(entries.len(), ROW, Some(self.cursor), move |at| {
             let (entry, is_marked, is_cut) = &entries[at];
             let paint = if entry.is_directory {
@@ -742,7 +778,13 @@ impl Files {
             .padding(0, 16)
             .radius(7)
             .on_press(move |held, count| Message::Press(at, held, count))
+            .on_release(Message::Release(at))
+            .on_pull(Message::Pull(at))
             .on_second_click(move |place| Message::Menu(Some(at), place));
+            let row = match entry.is_directory {
+                true => row.on_files(dropped_in(directory.join(&entry.name))),
+                false => row,
+            };
             let row = match is_marked {
                 true => row.fill(Paint::Chosen),
                 false => row,
@@ -761,6 +803,7 @@ impl Files {
             .padding(4, 10)
             .quiet()
             .on_press(|_, _| Message::PressNothing)
+            .on_files(dropped_in(self.directory.clone()))
             .on_second_click(|place| Message::Menu(None, place));
         column([head, line(), table]).fill_all()
     }
@@ -1011,7 +1054,21 @@ impl Program for Files {
                 (self.cursor, self.anchor) = (at, at);
             }
             Message::Press(at, held, _) if held.shift => self.mark_to(at),
+            Message::Press(at, ..) if self.marked.contains(&at) => self.pressed = Some(at),
             Message::Press(at, ..) => self.mark_only(at),
+            Message::Release(at) => {
+                if self.pressed.take() == Some(at) {
+                    self.mark_only(at);
+                }
+            }
+            Message::Pull(at) => {
+                self.pressed = None;
+                if !self.marked.contains(&at) {
+                    self.mark_only(at);
+                }
+                window.pull(&self.marked_paths());
+            }
+            Message::Drop(target, paths, is_move) => self.drop(target, paths, is_move),
             Message::PressNothing => self.marked.clear(),
             Message::Menu(at, place) => {
                 match at {

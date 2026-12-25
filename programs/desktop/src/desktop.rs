@@ -1,6 +1,10 @@
 //! All that the compositor knows, and what the screen shows of it.
 
-use std::{collections::HashMap, rc::Rc, time::Instant};
+use std::{
+    collections::HashMap,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use wayland_protocols::{
     wp::{
@@ -32,6 +36,7 @@ use wayland_protocols_wlr::{
 };
 
 use crate::{
+    Program,
     clipboard::Clipboard,
     geometry::{Point, Rect, Region},
     input::{Cursor, Keyboard, Pointer, Target},
@@ -85,6 +90,11 @@ pub struct Desktop {
     pub wants_terminal: bool,
     /// The user wants the launcher, or no longer.
     pub wants_launcher: bool,
+    pub wants_lock: bool,
+    /// Only the program that asks for the password can be seen and used.
+    pub is_locked: bool,
+    /// When the user did something last.
+    pub last_input: Instant,
     titles: HashMap<Key, (Title, u32, Rc<Picture>)>,
     fonts: Fonts,
     /// What the screen shows.
@@ -142,6 +152,9 @@ impl Desktop {
             is_over: false,
             wants_terminal: false,
             wants_launcher: false,
+            wants_lock: false,
+            is_locked: false,
+            last_input: Instant::now(),
             titles: HashMap::new(),
             fonts: load_fonts(),
             last: Vec::new(),
@@ -185,6 +198,11 @@ impl Desktop {
 
     /// All panels and windows that can be seen, from the bottom to the top.
     pub fn order(&self) -> Vec<Key> {
+        if self.is_locked {
+            let mut panels = self.panels_in(Layer::Overlay..=Layer::Overlay);
+            panels.retain(|key| self.is_of_locker(*key));
+            return panels;
+        }
         let is_visible = |key: &Key| self.window(*key).is_some_and(|it| !it.is_minimized);
         let windows = self.stack.iter().copied().filter(is_visible);
         let is_covered = self
@@ -202,6 +220,40 @@ impl Desktop {
         }
         order.extend(self.panels_in(Layer::Overlay..=Layer::Overlay));
         order
+    }
+
+    pub fn is_of_locker(&self, key: Key) -> bool {
+        let client = self.surfaces.get(&key).and_then(|it| it.resource.client());
+        client.is_some_and(|client| Program::is_locker(&client))
+    }
+
+    /// Hides everything, and takes the keyboard and the mouse away from all programs.
+    pub fn lock(&mut self) {
+        if self.is_locked {
+            return;
+        }
+        self.close_popups(None);
+        self.is_locked = true;
+        self.stop_input();
+        self.wants_frame = true;
+    }
+
+    pub fn unlock(&mut self) {
+        self.is_locked = false;
+        self.last_input = Instant::now();
+        self.give_keys_back();
+        self.look_below_pointer();
+        self.wants_frame = true;
+    }
+
+    /// When the screen locks by itself, if nobody does anything until then.
+    pub fn lock_at(&self) -> Option<Instant> {
+        let minutes = self.settings.lock_minutes;
+        let time = Duration::from_secs(u64::from(minutes) * 60);
+        let is_wanted = minutes > 0 && !self.is_locked;
+        is_wanted
+            .then(|| self.last_input.checked_add(time))
+            .flatten()
     }
 
     /// All that is on the screen, from the bottom to the top.

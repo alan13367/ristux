@@ -4,6 +4,7 @@
 use std::{
     collections::HashMap,
     hash::{BuildHasher, Hash, Hasher, RandomState},
+    path::PathBuf,
     rc::Rc,
 };
 
@@ -99,6 +100,9 @@ pub(crate) struct Zone<M> {
     pub second_click: Option<Change<(i32, i32), M>>,
     pub press: Option<Press<M>>,
     pub wheel: Option<Change<i32, M>>,
+    pub release: Option<M>,
+    pub pull: Option<M>,
+    pub files: Option<Change<(Vec<PathBuf>, bool), M>>,
 }
 
 impl<M> Zone<M> {
@@ -116,6 +120,8 @@ impl<M> Zone<M> {
 pub(crate) struct Doing {
     pub hovered: Option<Id>,
     pub pressed: Option<Id>,
+    /// What would take the files that the user pulls.
+    pub taker: Option<Id>,
     pub focus: Option<Id>,
     /// The user goes from one element to the next with the keyboard, and has to see which it is.
     pub is_marked: bool,
@@ -583,7 +589,8 @@ impl<M: Clone> Layout<'_, M> {
             && (element.click.is_some()
                 || element.second_click.is_some()
                 || element.press.is_some()
-                || element.wheel.is_some());
+                || element.wheel.is_some()
+                || element.files.is_some());
         if is_button {
             self.zone(element, area, id, Act::Button);
             let is_hovered = self.doing.hovered == Some(id);
@@ -611,7 +618,8 @@ impl<M: Clone> Layout<'_, M> {
             true => has_focus && element.border.is_some(),
             false => has_focus && self.doing.is_marked,
         };
-        let border = match marked {
+        let is_taker = is_button && self.doing.taker == Some(id);
+        let border = match marked || is_taker {
             true => Some((Paint::Accent, 2)),
             false => element.border.map(|paint| (paint, 1)),
         };
@@ -642,6 +650,9 @@ impl<M: Clone> Layout<'_, M> {
             second_click: element.second_click.clone(),
             press: element.press.clone(),
             wheel: element.wheel.clone(),
+            release: element.release.clone(),
+            pull: element.pull.clone(),
+            files: element.files.clone(),
         });
     }
 

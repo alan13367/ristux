@@ -16,6 +16,8 @@ use std::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Wish {
     Launcher,
+    Lock,
+    Unlocked,
     LogOut,
     PowerOff,
     Restart,
@@ -26,6 +28,8 @@ pub enum Wish {
 pub fn ask(wish: Wish) -> io::Result<()> {
     let line: &[u8] = match wish {
         Wish::Launcher => b"launcher\n",
+        Wish::Lock => b"lock\n",
+        Wish::Unlocked => b"unlocked\n",
         Wish::LogOut => b"log-out\n",
         Wish::PowerOff => b"power-off\n",
         Wish::Restart => b"restart\n",

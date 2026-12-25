@@ -224,6 +224,10 @@ impl Preferences {
         .gap(8)
         .wide();
         let background = column([text("Background"), row(backgrounds).gap(8), picture]);
+        let minutes = number(desktop.lock_minutes as f32, (0.0, 60.0), "min", |minutes| {
+            Message::Set("lock", "minutes", format!("{minutes}"))
+        });
+        let lock = "When nobody is there, after this time. 0 is for never.";
         column([
             group([
                 setting("Style", "", style),
@@ -231,6 +235,7 @@ impl Preferences {
                 setting("Size", "Of text, and of everything around it", size),
             ]),
             group([background.gap(12).wide().padding(12, 16)]),
+            group([setting("Lock the screen", lock, minutes)]),
         ])
     }
 

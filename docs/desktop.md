@@ -55,6 +55,14 @@ Each line only knows the one below it. The kernel knows nothing about windows.
   socket that only it has, and hears whether that was right. When it has ended, `seat` starts the
   desktop of the user, with a new connection to the devices. No shortcut starts a program before
   that. Without the greeter, or when it does not work, the same terminal asks with text.
+- **Pulling things** is the usual protocol, with what happens to them: moved, or copied with `Ctrl`.
+  The program that takes files works on them itself, so the one they come from may end. A program can
+  only read what is above it or was let go there. `Files` moves them, and a terminal types their
+  names, quoted for the shell.
+- **The lock is a state of the compositor.** `Super+L`, or 15 minutes without anybody there, hides
+  everything and takes the keyboard and the mouse from all programs. Only the windows of the greeter
+  that the compositor has started for this are shown. If it crashes, the screen stays locked, and it
+  starts again. `seat` looks at the password, as for a login, but only at that of this user.
 - **What comes first** is `start = desktop` or `start = terminal` in `/etc/ristux/system.conf`. `init`
   shows the console of the desktop then, if there is a screen for it. The first terminal always
   has its login, so a desktop that is broken keeps nobody out.
@@ -148,8 +156,8 @@ Each one works alone, has its tests, and leaves a system that can be used.
 6. **The way in.** Done: a login with windows, the desktop while trying the system from a stick, and
    the question of the installer what comes first.
    *Check:* `scripts/quick_fixture.sh window`, and `scripts/check_install.py uefi` and `cancel`.
-7. **What is still missing:** pulling things from one window to another, and a lock for the screen.
-   Done: messages at the corner of the screen, the shapes of the pointer (`wp_cursor_shape_v1`), and
+7. **What is still missing:** pictures of what is pulled, and of where a window goes.
+   Done: pulling files between windows, a lock for the screen, messages at the corner of the screen, the shapes of the pointer (`wp_cursor_shape_v1`), and
    windows that fill half of the screen, with Super and an arrow, or when they are pulled to its
    edge.
 

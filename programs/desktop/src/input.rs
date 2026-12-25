@@ -1,6 +1,6 @@
 //! Who gets the keys and the mouse, and what the desktop does with them itself: `wl_seat`.
 
-use std::{fs::File, os::fd::AsFd, rc::Rc};
+use std::{fs::File, os::fd::AsFd, rc::Rc, time::Instant};
 
 use wayland_protocols::wp::cursor_shape::v1::server::{
     wp_cursor_shape_device_v1::{self, WpCursorShapeDeviceV1},
@@ -24,6 +24,7 @@ use crate::{
     geometry::{Point, Rect},
     keymap,
     paint::Picture,
+    pull::Pulled,
     shell::Size,
     surfaces::{Key, Role, key_of},
     theme::{self, BUTTON_WIDTH, BUTTONS, Button, Shape},
@@ -50,16 +51,18 @@ const KEY_Q: u16 = 16;
 const KEY_TAB: u16 = 15;
 const KEY_BACKSPACE: u16 = 14;
 const KEY_T: u16 = 20;
+const KEY_ESCAPE: u16 = 1;
 const KEY_ENTER: u16 = 28;
+const KEY_L: u16 = 38;
 const KEY_F4: u16 = 62;
 const KEY_UP: u16 = 103;
 const KEY_LEFT: u16 = 105;
 const KEY_RIGHT: u16 = 106;
 const KEY_DOWN: u16 = 108;
 
-const SHIFT: u32 = 1;
+pub const SHIFT: u32 = 1;
 const CAPS: u32 = 2;
-const CTRL: u32 = 4;
+pub const CTRL: u32 = 4;
 const ALT: u32 = 8;
 const NUM: u32 = 16;
 const SUPER: u32 = 64;
@@ -119,6 +122,8 @@ pub struct Pointer {
     pub target: Target,
     held: Vec<u16>,
     drag: Drag,
+    /// What comes from another window, or from this one.
+    pub pulled: Option<Pulled>,
     /// The button of a window that was pressed.
     pressed: Option<(Key, Button)>,
     last_title_click: Option<(Key, u32)>,
@@ -154,6 +159,7 @@ impl Pointer {
             target: Target::Nothing,
             held: Vec::new(),
             drag: Drag::None,
+            pulled: None,
             pressed: None,
             last_title_click: None,
             cursor: Cursor::Shape(Shape::Arrow),
@@ -174,6 +180,10 @@ impl Pointer {
             it if it == TOP | ON_RIGHT || it == BOTTOM | ON_LEFT => Shape::Rising,
             _ => Shape::Arrow,
         };
+        if let Some(pulled) = &self.pulled {
+            let is_wanted = pulled.is_wanted();
+            return Some(if is_wanted { Shape::Hand } else { Shape::Not });
+        }
         match (self.drag, self.target, &self.cursor) {
             (Drag::Resize { sides, .. }, ..) => Some(of_sides(sides)),
             (Drag::Move { .. } | Drag::Pull(..), ..) => Some(Shape::Arrow),
@@ -187,7 +197,13 @@ impl Pointer {
         &self.shapes[shape as usize]
     }
 
-    fn within(&self, origin: Point) -> (f64, f64) {
+    /// Whether a button is held that was pressed in a surface like this.
+    pub fn is_held_in(&self, is_it: impl Fn(Key) -> bool) -> bool {
+        let is_free = matches!(self.drag, Drag::None) && self.pulled.is_none();
+        is_free && !self.held.is_empty() && self.focus.is_some_and(|(key, _)| is_it(key))
+    }
+
+    pub fn within(&self, origin: Point) -> (f64, f64) {
         (self.x - f64::from(origin.x), self.y - f64::from(origin.y))
     }
 }
@@ -219,7 +235,7 @@ impl Keyboard {
         }
     }
 
-    fn pressed(&self) -> u32 {
+    pub fn pressed(&self) -> u32 {
         self.held.iter().fold(0, |all, code| all | modifier(*code))
     }
 }
@@ -235,7 +251,18 @@ fn of_same_client<'a, T: Resource + 'a>(
 }
 
 impl Desktop {
+    /// Nobody gets anything from the keyboard and the mouse any more, whatever is held.
+    pub fn stop_input(&mut self) {
+        self.cancel_pull();
+        self.pointer.drag = Drag::None;
+        self.pointer.pressed = None;
+        self.pointer.target = Target::Nothing;
+        self.focus_pointer(None);
+        self.focus_keyboard(None);
+    }
+
     pub fn input(&mut self, time: u32, input: Input) {
+        self.last_input = Instant::now();
         match input {
             Input::Move(x, y) => {
                 self.move_pointer(time, self.pointer.x + x, self.pointer.y + y);
@@ -258,6 +285,10 @@ impl Desktop {
         self.pointer.y = y.clamp(0.0, f64::from(self.size.1 - 1));
         let place = self.pointer.place();
         self.wants_frame |= place != before;
+        if self.pointer.pulled.is_some() {
+            self.pull_on(time);
+            return;
+        }
         if let Drag::Pull(key, from) = self.pointer.drag {
             self.pull_off(key, from);
         }
@@ -315,8 +346,8 @@ impl Desktop {
         }
     }
 
-    fn target_at(&self, at: Point) -> Target {
-        for key in self.popups.iter().rev() {
+    pub fn target_at(&self, at: Point) -> Target {
+        for key in self.popups.iter().rev().filter(|_| !self.is_locked) {
             if let Some((key, origin)) = self.part_at(*key, self.origin(*key), at) {
                 return Target::Surface(key, origin);
             }
@@ -395,7 +426,7 @@ impl Desktop {
         self.focus_pointer(focus);
     }
 
-    fn focus_pointer(&mut self, focus: Option<(Key, Point)>) {
+    pub fn focus_pointer(&mut self, focus: Option<(Key, Point)>) {
         let before = self.pointer.focus;
         if before.map(|(key, _)| key) == focus.map(|(key, _)| key) {
             // It may have moved below the pointer.
@@ -635,6 +666,7 @@ impl Desktop {
     }
 
     fn end_drag(&mut self) {
+        self.drop_pulled();
         match std::mem::take(&mut self.pointer.drag) {
             Drag::Resize { key, .. } => self.configure(key),
             Drag::Move { key, start, .. } => self.drop_at_edge(key, start),
@@ -696,12 +728,16 @@ impl Desktop {
     }
 
     pub fn focus_keyboard(&mut self, key: Option<Key>) {
+        if self.is_locked && key.is_some_and(|key| !self.is_of_locker(key)) {
+            return;
+        }
         let before = self.keyboard.focus;
-        let is_kept = self.panel_with_keys().is_some_and(|panel| {
-            let root = key.map(|key| self.root_of(key));
-            // Another one of this kind may be above it.
-            root != Some(panel) && !root.is_some_and(|root| self.panels.contains_key(&root))
-        });
+        let is_kept = !self.is_locked
+            && self.panel_with_keys().is_some_and(|panel| {
+                let root = key.map(|key| self.root_of(key));
+                // Another one of this kind may be above it.
+                root != Some(panel) && !root.is_some_and(|root| self.panels.contains_key(&root))
+            });
         if before == key || is_kept {
             return;
         }
@@ -757,7 +793,7 @@ impl Desktop {
         let keyboard = &mut self.keyboard;
         let is_super = modifier(code) == SUPER;
         if !is_pressed && is_super && keyboard.is_super_alone {
-            self.wants_launcher = true;
+            self.wants_launcher = !self.is_locked;
         }
         keyboard.is_super_alone = is_pressed && is_super && keyboard.held.is_empty();
         if is_pressed {
@@ -771,6 +807,8 @@ impl Desktop {
             keyboard.held.retain(|held| *held != code);
         }
         let was_used = keyboard.used.contains(&code);
+        self.choose_action();
+        let keyboard = &mut self.keyboard;
         keyboard.used.retain(|used| *used != code);
         if is_pressed && self.shortcut(code) {
             self.keyboard.used.push(code);
@@ -816,6 +854,12 @@ impl Desktop {
     }
 
     fn shortcut(&mut self, code: u16) -> bool {
+        if self.is_locked {
+            return false;
+        }
+        if code == KEY_ESCAPE && self.cancel_pull() {
+            return true;
+        }
         let active = self.keyboard_window();
         match (self.keyboard.pressed(), code) {
             (ALT, KEY_F4) | (SUPER, KEY_Q) => {
@@ -836,6 +880,7 @@ impl Desktop {
                     self.arrange(key, code);
                 }
             }
+            (SUPER, KEY_L) => self.wants_lock = true,
             (modifiers, KEY_BACKSPACE) if modifiers == CTRL | ALT => self.is_over = true,
             (modifiers, KEY_T) if modifiers == CTRL | ALT => self.wants_terminal = true,
             (SUPER, KEY_ENTER) => self.wants_terminal = true,

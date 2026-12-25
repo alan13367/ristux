@@ -28,8 +28,8 @@ pub use ristux_settings as settings;
 use ristux_settings::{Desktop, Watcher};
 pub use ristux_window as window;
 use ristux_window::{
-    Event, Held, Key, LEFT_BUTTON, MIDDLE_BUTTON, Pointer, RIGHT_BUTTON, Selection, Shape, Window,
-    watch,
+    Dropped, Event, Held, Key, LEFT_BUTTON, MIDDLE_BUTTON, Pointer, RIGHT_BUTTON, Selection, Shape,
+    Things, Window, Wish, watch,
 };
 use theme::{Paint, Theme};
 use view::{Act, Doing, Drawer, Id, Zone};
@@ -58,6 +58,8 @@ pub mod keys {
 
 /// How far a step of the wheel goes.
 const WHEEL: i32 = 56;
+/// How far something has to be moved before it comes along.
+const FAR: i32 = 8;
 
 pub trait Program {
     type Message: Clone;
@@ -114,6 +116,7 @@ struct Ui<M> {
     pointer: Option<Point>,
     /// Where in the handle of a bar the user has taken it.
     grip: i32,
+    pressed_at: Point,
 }
 
 /// What a window has to do for a field.
@@ -146,6 +149,7 @@ impl<M: Clone> Ui<M> {
             zones: Vec::new(),
             pointer: None,
             grip: 0,
+            pressed_at: Point::default(),
         }
     }
 
@@ -208,9 +212,15 @@ impl<M: Clone> Ui<M> {
         self.hover();
         let hovered = self.doing.hovered;
         match pointer {
-            Pointer::Move => self.pull(at, &mut outcome),
+            Pointer::Move => {
+                self.start_pull(at, &mut outcome);
+                self.pull(at, &mut outcome);
+            }
             Pointer::Leave => {}
-            Pointer::Press(LEFT_BUTTON, count) => self.press(at, count, held, &mut outcome),
+            Pointer::Press(LEFT_BUTTON, count) => {
+                self.pressed_at = at;
+                self.press(at, count, held, &mut outcome);
+            }
             Pointer::Press(RIGHT_BUTTON, _) => {
                 // The one behind it may want it if this one does not.
                 let mut zones = self.zones.iter().rev();
@@ -238,6 +248,7 @@ impl<M: Clone> Ui<M> {
                 match &zone.act {
                     Act::Button if hovered == pressed => {
                         outcome.messages.extend(zone.click.clone());
+                        outcome.messages.extend(zone.release.clone());
                     }
                     Act::Field {
                         value,
@@ -344,6 +355,40 @@ impl<M: Clone> Ui<M> {
         if new_offset.is_some() {
             self.pull(at, outcome);
         }
+    }
+
+    /// Something that can be pulled away has to be moved a little first.
+    fn start_pull(&mut self, at: Point, outcome: &mut Outcome<M>) {
+        let far = view::pixels(&self.drawer.theme, FAR);
+        let by = at - self.pressed_at;
+        if by.x.abs().max(by.y.abs()) < far {
+            return;
+        }
+        let zone = self.zone(self.doing.pressed);
+        if let Some(message) = zone.and_then(|zone| zone.pull.clone()) {
+            // From now on, the desktop has the mouse.
+            self.doing.pressed = None;
+            outcome.messages.push(message);
+        }
+    }
+
+    /// What takes files at a place of the window.
+    fn taker(&self, place: (f64, f64)) -> Option<&Zone<M>> {
+        let at = Point::new(place.0.floor() as i32, place.1.floor() as i32);
+        let mut zones = self.zones.iter().rev();
+        // The one behind it takes them if this one does not.
+        zones.find(|it| it.files.is_some() && it.clip.contains(at) && it.area.contains(at))
+    }
+
+    fn drop_files(&mut self, dropped: Dropped) -> Outcome<M> {
+        let mut outcome = Outcome::default();
+        let change = self.taker(dropped.place).and_then(|it| it.files.clone());
+        if let (Some(change), Things::Files(files)) = (change, dropped.things)
+            && !files.is_empty()
+        {
+            outcome.messages.push(change((files, dropped.is_move)));
+        }
+        outcome
     }
 
     /// The pointer has moved while a button is held.
@@ -617,6 +662,22 @@ fn run_on<P: Program>(
                     outcome
                 }
                 Event::Pasted(bytes) => ui.insert(&String::from_utf8_lossy(&bytes)),
+                Event::Above(place, has_files) => {
+                    let taker = ui.taker(place).filter(|_| has_files).map(|it| it.id);
+                    window.wish(match taker {
+                        Some(_) => Wish::Move,
+                        None => Wish::Nothing,
+                    });
+                    if std::mem::replace(&mut ui.doing.taker, taker) == taker {
+                        continue;
+                    }
+                    Outcome::default()
+                }
+                Event::Gone => {
+                    ui.doing.taker = None;
+                    Outcome::default()
+                }
+                Event::Dropped(dropped) => ui.drop_files(dropped),
                 Event::Others => Outcome {
                     messages: program.others().into_iter().collect(),
                     ..Outcome::default()

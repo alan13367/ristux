@@ -261,6 +261,10 @@ impl Desktop {
         let layers = Layer::Top..=Layer::Overlay;
         let wants = |key: &Key| self.panels[key].now.keys == Keys::Always;
         let panel = self.panels_in(layers).into_iter().rev().find(wants);
+        if self.is_locked {
+            let locker = self.order().pop();
+            return self.focus_keyboard(locker);
+        }
         match panel.or_else(|| self.uppermost()) {
             Some(next) if self.window(next).is_some() => self.activate(next),
             next => self.focus_keyboard(next),

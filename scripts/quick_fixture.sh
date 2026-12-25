@@ -776,6 +776,7 @@ case "$SCENARIO" in
     # The panel, the launcher, the settings, and the files, as a user has them.
     COMMANDS=(
       "touch /tmp/said; chmod 666 /tmp/said; tail -f /tmp/said &"
+      "echo first1 > /tmp/p; echo first1 >> /tmp/p; passwd alice < /tmp/p"
       "seat -f alice" "__wait 4"
       # The launcher finds the settings, whose button makes everything light.
       "__sendkey meta_l" "__wait 1" "settings" "__wait 2"
@@ -795,8 +796,14 @@ case "$SCENARIO" in
       # A panel that crashes comes back.
       "kill -9 \$(pgrep -x panel); sleep 2; echo panels: \$(pgrep -cx panel) >> /tmp/said"
       "__expect panels: 1"
+      # Nothing gets through while the screen is locked, and only the right password opens it.
+      "locker() { pgrep -cf greeter.--lock; }; running() { echo \$1: \$(pgrep -cx notices) >> /tmp/said; }"
+      "(sleep 2; pkill -9 greeter; sleep 2; echo locked: \$(locker) >> /tmp/said) &"
+      "__sendkey meta_l-l" "__wait 1" "__sendkey ctrl-alt-backspace" "__sendkey ctrl-alt-t" "__sendkey meta_l"
+      "__expect locked: 1" "echo secret >> /tmp/said" "__wait 3" "first1" "__wait 2"
+      "echo open: \$(locker) \$(pgrep -cx terminal) >> /tmp/said" "__expect open: 0 1"
       # Messages have a program only while they can be seen, also after one that crashed.
-      "running() { echo \$1: \$(pgrep -cx notices) >> /tmp/said; }; running before" "__expect before: 0"
+      "running before" "__expect before: 0"
       "notify-send -t 2000 Title 'Some text'; sleep 1; running shown" "__expect shown: 1"
       "sleep 2; running later" "__expect later: 0"
       "notify-send -u critical Stays; sleep 1; pkill -9 notices; sleep 1; running killed" "__expect killed: 0"
@@ -815,9 +822,23 @@ case "$SCENARIO" in
       "__sendkey o" "__sendkey delete" "__wait 1" "__sendkey alt-f4" "__wait 1"
       "ls -d renamed made* old .local/share/Trash/files/old >> /tmp/said 2>&1; echo listed >> /tmp/said"
       "__expect .local/share/Trash/files/old" "__expect listed"
+      # One file is pulled to a directory, and another to the terminal, which gets its name.
+      "say() { echo \"\$@\" >> /tmp/said; }; mkdir -p pull/box; echo x > pull/one; echo y > 'pull/two words'"
+      "__sendkey meta_l-right" "__wait 1" "files pull & sleep 2" "__wait 2.5" "__sendkey meta_l-left" "__wait 1"
+      "__monitor mouse_move -500 -500" "__monitor mouse_move -500 -500" "__monitor mouse_move -500 -500"
+      "__monitor mouse_move 300 169" "__wait 0.5" "__monitor mouse_button 1" "__wait 0.3"
+      "__monitor mouse_move 10 -10" "__wait 0.3" "__monitor mouse_move 0 -24" "__wait 0.5"
+      "__monitor mouse_button 0" "__wait 1.5" "__monitor mouse_move 0 34" "__wait 0.3"
+      # With Escape, nothing happens.
+      "__monitor mouse_button 1" "__wait 0.3" "__monitor mouse_move 0 -34" "__wait 0.5" "__sendkey esc"
+      "__wait 0.3" "__monitor mouse_button 0" "__wait 0.5" "__monitor mouse_move 0 34" "__wait 0.3"
+      "__monitor mouse_button 1" "__wait 0.3" "__monitor mouse_move 100 50" "__wait 0.3"
+      "__monitor mouse_move 350 50" "__wait 0.5" "__monitor mouse_button 0" "__wait 0.5" "__click 1 1" "__wait 0.5"
+      "__sendkey ctrl-a" "say dropped: " "__expect dropped: /home/alice/pull/two words"
+      "say moved: \$(ls pull/box)" "__expect moved: one"
       "__sendkey meta_l" "__wait 1" "log out" "__prompt"
       'echo "the desktop ended with $?"' "__prompt"
-      "grep -c hidden /tmp/said; grep -c renamed /tmp/said" "__prompt"
+      "grep -c hidden /tmp/said; grep -cx secret /tmp/said; grep -c renamed /tmp/said" "__prompt"
       "ps | grep -cE '[p]anel|[l]auncher|[t]erminal'" "__prompt"
     )
     EXPECTS=("^the desktop ended with 0$" "^0$" "^1$")

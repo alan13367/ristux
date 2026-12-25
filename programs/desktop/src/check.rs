@@ -809,7 +809,7 @@ fn check_clipboard(checks: &mut Checks) {
             .clipboard
             .get_data_device(&program.seat, &program.queue.handle(), ())
     };
-    let _first = show(&mut writer);
+    let first = show(&mut writer);
     let from = device(&writer);
     copy(&writer, &from);
     let to = device(&reader);
@@ -845,6 +845,13 @@ fn check_clipboard(checks: &mut Checks) {
     checks.that("what was there is gone", {
         reader.sync();
         writer.until(|heard| heard.cancelled == 1)
+    });
+    let handle = writer.queue.handle();
+    let things = writer.clipboard.create_data_source(&handle, ());
+    let before = writer.heard.cancelled;
+    from.start_drag(Some(&things), &first.surface, None, 0);
+    checks.that("pulling needs a button", {
+        writer.until(|heard| heard.cancelled == before + 1)
     });
     // Its text goes with it.
     drop(reader);

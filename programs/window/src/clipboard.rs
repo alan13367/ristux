@@ -1,4 +1,5 @@
-//! Text that goes from one program to another: what the user has copied, and what is marked.
+//! What goes from one program to another: text that the user has copied or marked, and things that
+//! are pulled with the mouse.
 //!
 //! The text goes through a pipe, and the other program may be slow, or this one itself. So nothing
 //! here waits for it.
@@ -7,17 +8,19 @@ use std::{
     fs::File,
     io::{self, ErrorKind, Read, Write},
     os::fd::{AsFd, BorrowedFd, OwnedFd},
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 
 use wayland_client::{
-    Connection, Dispatch, Proxy, QueueHandle, delegate_noop, event_created_child,
+    Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
     protocol::{
         wl_data_device::{self, WlDataDevice},
-        wl_data_device_manager::WlDataDeviceManager,
+        wl_data_device_manager::{DndAction, WlDataDeviceManager},
         wl_data_offer::{self, WlDataOffer},
         wl_data_source::{self, WlDataSource},
         wl_seat::WlSeat,
+        wl_surface::WlSurface,
     },
 };
 use wayland_protocols::wp::primary_selection::zv1::client::{
@@ -27,7 +30,7 @@ use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_source_v1::{self as primary_source, ZwpPrimarySelectionSourceV1},
 };
 
-use crate::{State, system};
+use crate::{Event, State, files, system};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Selection {
@@ -37,6 +40,32 @@ pub enum Selection {
     Primary,
 }
 
+/// What a program would do with the things that the user pulls over it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Wish {
+    Nothing,
+    Copy,
+    /// It would move them, or copy them if the user wants that.
+    Move,
+}
+
+#[derive(Clone, Debug)]
+pub enum Things {
+    Files(Vec<PathBuf>),
+    Text(String),
+}
+
+/// What the user has let go above the window.
+#[derive(Clone, Debug)]
+pub struct Dropped {
+    pub place: (f64, f64),
+    pub things: Things,
+    /// They should not stay where they were.
+    pub is_move: bool,
+}
+
+/// The name for files.
+const FILES: &str = "text/uri-list";
 /// The names for text, the best one first.
 const TEXT: [&str; 4] = [
     "text/plain;charset=utf-8",
@@ -58,6 +87,17 @@ impl Kinds {
         }
     }
 
+    fn has_files(&self) -> bool {
+        let kinds = self.0.lock();
+        kinds.is_ok_and(|kinds| kinds.iter().any(|kind| kind == FILES))
+    }
+
+    /// The best one for things that were pulled.
+    fn things(&self) -> Option<&'static str> {
+        let files = self.has_files().then_some(FILES);
+        files.or_else(|| self.text())
+    }
+
     fn text(&self) -> Option<&'static str> {
         let kinds = self.0.lock().ok()?;
         TEXT.into_iter()
@@ -65,8 +105,50 @@ impl Kinds {
     }
 }
 
+/// Files that are pulled out of a window, for programs that know files, and for others.
+pub struct Files {
+    addresses: Arc<str>,
+    lines: Arc<str>,
+}
+
+/// Something above this window.
+struct Above {
+    offer: WlDataOffer,
+    serial: u32,
+    place: (f64, f64),
+    /// What was said last.
+    wish: Option<Wish>,
+    action: DndAction,
+}
+
+/// What was let go, until all of it has come.
+struct Coming {
+    offer: WlDataOffer,
+    place: (f64, f64),
+    is_move: bool,
+    are_files: bool,
+}
+
+impl Coming {
+    fn end(self, bytes: &[u8]) -> Event {
+        // Only now may the other program forget them.
+        self.offer.finish();
+        self.offer.destroy();
+        let text = String::from_utf8_lossy(bytes);
+        let things = match self.are_files {
+            true => Things::Files(files::from_addresses(&text)),
+            false => Things::Text(text.into_owned()),
+        };
+        Event::Dropped(Dropped {
+            place: self.place,
+            things,
+            is_move: self.is_move,
+        })
+    }
+}
+
 enum Transfer {
-    Receive(File, Vec<u8>),
+    Receive(File, Vec<u8>, Option<Coming>),
     /// With how much has been sent.
     Send(File, Arc<str>, usize),
 }
@@ -76,7 +158,7 @@ impl Transfer {
     fn go_on(&mut self) -> bool {
         loop {
             let result = match self {
-                Self::Receive(file, text) => {
+                Self::Receive(file, text, _) => {
                     let mut bytes = [0; 4096];
                     file.read(&mut bytes).map(|len| {
                         text.extend(&bytes[..len]);
@@ -105,6 +187,7 @@ pub struct Clipboard {
     primary_device: Option<ZwpPrimarySelectionDeviceV1>,
     offer: Option<WlDataOffer>,
     primary_offer: Option<ZwpPrimarySelectionOfferV1>,
+    above: Option<Above>,
     transfers: Vec<Transfer>,
 }
 
@@ -170,15 +253,75 @@ impl Clipboard {
         if is_asked.is_some() {
             let ours = OwnedFd::from(ours);
             system::never_wait(&ours)?;
-            let transfer = Transfer::Receive(File::from(ours), Vec::new());
+            let transfer = Transfer::Receive(File::from(ours), Vec::new(), None);
             self.transfers.push(transfer);
         }
         Ok(())
     }
 
+    pub fn pull(
+        &mut self,
+        paths: &[PathBuf],
+        from: &WlSurface,
+        serial: u32,
+        handle: &QueueHandle<State>,
+    ) {
+        let Some(((manager, _), device)) = self.managers.as_ref().zip(self.device.as_ref()) else {
+            return;
+        };
+        let files = Files {
+            addresses: files::to_addresses(paths).into(),
+            lines: files::to_lines(paths).into(),
+        };
+        let source = manager.create_data_source(handle, files);
+        source.offer(FILES.into());
+        TEXT.iter().for_each(|kind| source.offer((*kind).into()));
+        source.set_actions(DndAction::Copy | DndAction::Move);
+        device.start_drag(Some(&source), from, None, serial);
+    }
+
+    pub fn wish(&mut self, wish: Wish) {
+        let Some(above) = self.above.as_mut().filter(|it| it.wish != Some(wish)) else {
+            return;
+        };
+        above.wish = Some(wish);
+        let kind = above.offer.data::<Kinds>().and_then(Kinds::things);
+        let kind = kind.filter(|_| wish != Wish::Nothing);
+        let (all, best) = match wish {
+            Wish::Nothing => (DndAction::empty(), DndAction::empty()),
+            Wish::Copy => (DndAction::Copy, DndAction::Copy),
+            Wish::Move => (DndAction::Copy | DndAction::Move, DndAction::Move),
+        };
+        above.offer.accept(above.serial, kind.map(String::from));
+        above.offer.set_actions(all, best);
+    }
+
+    fn receive_dropped(&mut self) -> io::Result<()> {
+        let Some(above) = self.above.take() else {
+            return Ok(());
+        };
+        let Some(kind) = above.offer.data::<Kinds>().and_then(Kinds::things) else {
+            above.offer.destroy();
+            return Ok(());
+        };
+        let (ours, theirs) = io::pipe()?;
+        above.offer.receive(kind.into(), theirs.as_fd());
+        let ours = OwnedFd::from(ours);
+        system::never_wait(&ours)?;
+        let coming = Coming {
+            offer: above.offer,
+            place: above.place,
+            is_move: above.action == DndAction::Move,
+            are_files: kind == FILES,
+        };
+        let transfer = Transfer::Receive(File::from(ours), Vec::new(), Some(coming));
+        self.transfers.push(transfer);
+        Ok(())
+    }
+
     fn send(&mut self, kind: &str, text: &Arc<str>, file: OwnedFd) {
-        let is_text = TEXT.iter().any(|it| it.eq_ignore_ascii_case(kind));
-        if is_text && !text.is_empty() && system::never_wait(&file).is_ok() {
+        let is_known = kind == FILES || TEXT.iter().any(|it| it.eq_ignore_ascii_case(kind));
+        if is_known && !text.is_empty() && system::never_wait(&file).is_ok() {
             let transfer = Transfer::Send(File::from(file), Arc::clone(text), 0);
             self.transfers.push(transfer);
         }
@@ -187,26 +330,30 @@ impl Clipboard {
     /// What has to be waited for, and whether it is to write there.
     pub fn files(&self) -> Vec<(BorrowedFd<'_>, bool)> {
         let files = self.transfers.iter().map(|transfer| match transfer {
-            Transfer::Receive(file, _) => (file.as_fd(), false),
+            Transfer::Receive(file, ..) => (file.as_fd(), false),
             Transfer::Send(file, ..) => (file.as_fd(), true),
         });
         files.collect()
     }
 
-    /// Goes on with those that are ready, and returns the texts that have come.
-    pub fn transfer(&mut self, ready: &[bool]) -> Vec<Vec<u8>> {
-        let mut texts = Vec::new();
+    /// Goes on with those that are ready, and returns what has come.
+    pub fn transfer(&mut self, ready: &[bool]) -> Vec<Event> {
+        let mut events = Vec::new();
         let mut ready = ready.iter().copied();
         self.transfers.retain_mut(|transfer| {
             if !ready.next().unwrap_or(false) || !transfer.go_on() {
                 return true;
             }
-            if let Transfer::Receive(_, text) = transfer {
-                texts.push(std::mem::take(text));
+            if let Transfer::Receive(_, text, coming) = transfer {
+                let text = std::mem::take(text);
+                events.push(match coming.take() {
+                    Some(coming) => coming.end(&text),
+                    None => Event::Pasted(text),
+                });
             }
             false
         });
-        texts
+        events
     }
 }
 
@@ -236,9 +383,48 @@ impl Dispatch<WlDataDevice, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_data_device::Event::Selection { id } = event {
-            let old = std::mem::replace(&mut state.clipboard.offer, id);
-            old.inspect(WlDataOffer::destroy);
+        let clipboard = &mut state.clipboard;
+        match event {
+            wl_data_device::Event::Selection { id } => {
+                let old = std::mem::replace(&mut clipboard.offer, id);
+                old.inspect(WlDataOffer::destroy);
+            }
+            wl_data_device::Event::Enter {
+                serial,
+                x,
+                y,
+                id: Some(offer),
+                ..
+            } => {
+                let has_files = offer.data::<Kinds>().is_some_and(Kinds::has_files);
+                clipboard.above = Some(Above {
+                    offer,
+                    serial,
+                    place: (x, y),
+                    wish: None,
+                    action: DndAction::empty(),
+                });
+                state.events.push_back(Event::Above((x, y), has_files));
+            }
+            wl_data_device::Event::Motion { x, y, .. } => {
+                if let Some(above) = &mut clipboard.above {
+                    above.place = (x, y);
+                    let has_files = above.offer.data::<Kinds>().is_some_and(Kinds::has_files);
+                    state.events.push_back(Event::Above((x, y), has_files));
+                }
+            }
+            wl_data_device::Event::Leave => {
+                if let Some(above) = clipboard.above.take() {
+                    above.offer.destroy();
+                    state.events.push_back(Event::Gone);
+                }
+            }
+            wl_data_device::Event::Drop => {
+                // Without a pipe, nothing comes, as if it had been let go elsewhere.
+                let _ = clipboard.receive_dropped();
+                state.events.push_back(Event::Gone);
+            }
+            _ => {}
         }
     }
 
@@ -271,9 +457,18 @@ dispatch!(
     WlDataOffer,
     wl_data_offer::Event,
     Kinds,
-    |_state, _offer, event, kinds| {
-        if let wl_data_offer::Event::Offer { mime_type } = event {
-            kinds.add(mime_type);
+    |state, offer, event, kinds| {
+        match event {
+            wl_data_offer::Event::Offer { mime_type } => kinds.add(mime_type),
+            wl_data_offer::Event::Action {
+                dnd_action: WEnum::Value(action),
+            } => {
+                let above = state.clipboard.above.as_mut();
+                if let Some(above) = above.filter(|above| above.offer == *offer) {
+                    above.action = action;
+                }
+            }
+            _ => {}
         }
     }
 );
@@ -297,6 +492,26 @@ dispatch!(
                 state.clipboard.send(&mime_type, text, fd);
             }
             wl_data_source::Event::Cancelled => source.destroy(),
+            _ => {}
+        }
+    }
+);
+dispatch!(
+    WlDataSource,
+    wl_data_source::Event,
+    Files,
+    |state, source, event, files| {
+        match event {
+            wl_data_source::Event::Send { mime_type, fd } => {
+                let text = match mime_type.as_str() {
+                    FILES => &files.addresses,
+                    _ => &files.lines,
+                };
+                state.clipboard.send(&mime_type, text, fd);
+            }
+            wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished => {
+                source.destroy();
+            }
             _ => {}
         }
     }
@@ -340,18 +555,19 @@ mod tests {
         let mut clipboard = Clipboard::default();
         let ours = OwnedFd::from(ours);
         system::never_wait(&ours).unwrap();
-        let receive = Transfer::Receive(File::from(ours), Vec::new());
+        let receive = Transfer::Receive(File::from(ours), Vec::new(), None);
         clipboard.transfers.push(receive);
         let text: Arc<str> = "a text ".repeat(100_000).into();
         clipboard.send("text/plain", &text, theirs.into());
         assert_eq!(clipboard.files().len(), 2);
-        let mut texts = Vec::new();
+        let mut events = Vec::new();
         for _ in 0..10_000 {
-            texts.extend(clipboard.transfer(&[true, true]));
-            if !texts.is_empty() {
+            events.extend(clipboard.transfer(&[true, true]));
+            if !events.is_empty() {
                 break;
             }
         }
-        assert!(texts == [text.as_bytes()] && clipboard.transfers.is_empty());
+        let is_all = matches!(&events[..], [Event::Pasted(it)] if it == text.as_bytes());
+        assert!(is_all && clipboard.transfers.is_empty());
     }
 }

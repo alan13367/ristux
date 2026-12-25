@@ -1,5 +1,6 @@
 //! `greeter`: shows who can log in, and sends what somebody types to `seat`, which decides. It runs
-//! as a user of its own, who may do nothing, and before anybody has logged in.
+//! as a user of its own, who may do nothing, and before anybody has logged in. With `--lock`, it is
+//! what the desktop shows while the screen is locked, and asks only for the password of its user.
 
 use std::{
     env, fs, io,
@@ -12,7 +13,7 @@ use std::{
 };
 
 use ristux_shell::{
-    complain,
+    Wish, ask, complain,
     status::{DAYS, MONTHS, Time},
 };
 use ristux_toolkit::{
@@ -50,6 +51,21 @@ fn users(passwd: &str) -> Vec<User> {
         })
     });
     users.take(MOST_USERS).collect()
+}
+
+/// The one with this number, whoever that is.
+fn user(passwd: &str, number: u32) -> User {
+    let mut lines = passwd
+        .lines()
+        .map(|line| line.split(':').collect::<Vec<_>>());
+    let line = lines.find(|it| it.get(2).and_then(|it| it.parse().ok()) == Some(number));
+    let field = |place: usize| line.as_ref().and_then(|line| line.get(place).copied());
+    let name = field(0).unwrap_or("nobody");
+    let title = field(4).and_then(|it| it.split(',').next()).unwrap_or("");
+    User {
+        name: name.into(),
+        title: if title.is_empty() { name } else { title }.into(),
+    }
 }
 
 /// What `seat` says about a name and a password.
@@ -105,10 +121,12 @@ struct Greeter {
     problem: Option<&'static str>,
     has_24_hours: bool,
     is_over: bool,
+    /// The screen of the only user is locked.
+    is_lock: bool,
 }
 
 impl Greeter {
-    fn new(seat: UnixStream, users: Vec<User>) -> Self {
+    fn new(seat: UnixStream, users: Vec<User>, is_lock: bool) -> Self {
         Self {
             seat,
             users,
@@ -122,6 +140,7 @@ impl Greeter {
             problem: None,
             has_24_hours: true,
             is_over: false,
+            is_lock,
         }
     }
 
@@ -182,6 +201,11 @@ impl Greeter {
         self.problem = match Answer::new(&bytes[..len]) {
             Some(Answer::Welcome) => {
                 self.is_over = true;
+                if self.is_lock
+                    && let Err(error) = ask(Wish::Unlocked)
+                {
+                    complain("greeter", &error);
+                }
                 None
             }
             Some(Answer::Old) => {
@@ -224,7 +248,8 @@ impl Greeter {
 
     fn card(&self) -> Element<Message> {
         let mut parts: Vec<Element<Message>> = Vec::new();
-        parts.extend((0..=self.users.len()).map(|number| self.user(number)));
+        let count = self.users.len() + usize::from(!self.is_lock);
+        parts.extend((0..count).map(|number| self.user(number)));
         parts.push(space().height(Length::Fixed(6)));
         let is_typed = self.chosen == self.users.len();
         if is_typed {
@@ -259,10 +284,10 @@ impl Greeter {
         if let Some(problem) = self.problem {
             parts.push(text(problem).wrapped().wide());
         }
-        let label = if self.is_waiting {
-            "One moment"
-        } else {
-            "Log in"
+        let label = match (self.is_waiting, self.is_lock) {
+            (true, _) => "One moment",
+            (false, true) => "Unlock",
+            (false, false) => "Log in",
         };
         let button = main_button(label, Message::Send).wide();
         parts.push(button.off(self.is_waiting));
@@ -303,8 +328,12 @@ impl Program for Greeter {
         .padding(4, 4)
         .radius(12)
         .fill(Paint::Raised);
+        let card = column([clock, self.card()]).gap(24).centered().fill_all();
+        if self.is_lock {
+            return card;
+        }
         layers([
-            column([clock, self.card()]).gap(24).centered().fill_all(),
+            card,
             column([row([buttons]).along(Align::End).wide()])
                 .along(Align::End)
                 .padding(16, 16)
@@ -342,7 +371,7 @@ impl Program for Greeter {
 
     fn key(&self, key: &Key, _: bool) -> Option<Message> {
         match key.code {
-            _ if self.is_waiting => None,
+            _ if self.is_waiting || self.is_lock => None,
             keys::UP => Some(Message::Move(-1)),
             keys::DOWN => Some(Message::Move(1)),
             _ => None,
@@ -389,7 +418,13 @@ fn main() -> ExitCode {
         room: 0,
         keys: Keys::Always,
     };
-    let greeter = Greeter::new(seat, users(&passwd));
+    let is_lock = env::args().nth(1).as_deref() == Some("--lock");
+    let users = match is_lock {
+        // SAFETY: this only asks.
+        true => vec![user(&passwd, unsafe { libc::getuid() })],
+        false => users(&passwd),
+    };
+    let greeter = Greeter::new(seat, users, is_lock);
     match run_panel(greeter, |_| Window::new_panel("greeter", &place)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -415,12 +450,15 @@ mod tests {
         let users = users(PASSWD);
         let names: Vec<(&str, &str)> = users.iter().map(|it| (&*it.name, &*it.title)).collect();
         assert_eq!(names, [("ana", "Ana María"), ("bob", "bob")]);
+        assert_eq!(user(PASSWD, 1000), users[0]);
+        assert_eq!(user(PASSWD, 0).name, "root");
+        assert_eq!(user(PASSWD, 7).name, "nobody");
     }
 
     #[test]
     fn answers_change_what_is_asked() {
         let (ours, mut theirs) = UnixStream::pair().unwrap();
-        let mut greeter = Greeter::new(ours, users(PASSWD));
+        let mut greeter = Greeter::new(ours, users(PASSWD), false);
         let mut answer = |greeter: &mut Greeter, answer: &[u8]| {
             io::Write::write_all(&mut theirs, answer).unwrap();
             greeter.hear();

@@ -1,7 +1,7 @@
 //! What a program wants to show. It makes all of it again after every change, and only what looks
 //! different is drawn.
 
-use std::rc::Rc;
+use std::{path::PathBuf, rc::Rc};
 
 use ristux_drawing::{paint::Picture, shapes, text::Style};
 
@@ -88,6 +88,9 @@ pub struct Element<M> {
     pub(crate) place: Option<(i32, i32)>,
     pub(crate) press: Option<Press<M>>,
     pub(crate) wheel: Option<Change<i32, M>>,
+    pub(crate) release: Option<M>,
+    pub(crate) pull: Option<M>,
+    pub(crate) files: Option<Change<(Vec<PathBuf>, bool), M>>,
     /// Something that stays the same when its place in a list changes.
     pub(crate) name: Option<String>,
     pub(crate) takes_focus: bool,
@@ -114,6 +117,9 @@ impl<M> Element<M> {
             place: None,
             press: None,
             wheel: None,
+            release: None,
+            pull: None,
+            files: None,
             name: None,
             takes_focus: false,
             is_off: false,
@@ -216,6 +222,24 @@ impl<M> Element<M> {
 
     pub fn on_wheel(mut self, change: impl Fn(i32) -> M + 'static) -> Self {
         self.wheel = Some(Rc::new(change));
+        self
+    }
+
+    /// Hears that the button was let go where it was pressed, when nothing was pulled.
+    pub fn on_release(mut self, message: M) -> Self {
+        self.release = Some(message);
+        self
+    }
+
+    /// Hears that the user starts to pull this somewhere. Then `Window::pull` says what it is.
+    pub fn on_pull(mut self, message: M) -> Self {
+        self.pull = Some(message);
+        self
+    }
+
+    /// Takes files that are pulled here, and hears whether they should be moved.
+    pub fn on_files(mut self, change: impl Fn(Vec<PathBuf>, bool) -> M + 'static) -> Self {
+        self.files = Some(Rc::new(move |(files, is_move)| change(files, is_move)));
         self
     }
 
