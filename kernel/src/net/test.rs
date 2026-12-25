@@ -174,14 +174,14 @@ impl Wire {
 
     /// Connects the first end to a port of the second. Returns the sockets of both.
     fn connect(&mut self, port: u16) -> Option<(usize, usize)> {
-        let listener = self.ends[1].tcp.open().ok()?;
+        let listener = self.ends[1].tcp.open(None).ok()?;
         let everywhere = SocketAddress {
             ip: Ipv4Addr::NONE,
             port,
         };
         self.ends[1].tcp.bind(listener, everywhere).ok()?;
         self.ends[1].tcp.listen(listener, 1).ok()?;
-        let client = self.ends[0].tcp.open().ok()?;
+        let client = self.ends[0].tcp.open(None).ok()?;
         let to = SocketAddress {
             ip: address(2),
             port,
@@ -258,7 +258,7 @@ fn transfer(trouble: Trouble) -> bool {
 fn refusals() -> bool {
     let mut wire = Wire::new(Trouble::default());
     let mut result = |to: SocketAddress| {
-        let id = wire.ends[0].tcp.open().ok()?;
+        let id = wire.ends[0].tcp.open(None).ok()?;
         wire.ends[0].tcp.connect(id, address(1), to).ok()?;
         let mut result = Err(SocketError::WouldBlock);
         wire.wait(200, |wire| {
@@ -302,7 +302,7 @@ fn silence() -> bool {
 fn packets() -> bool {
     let mut wire = Wire::new(Trouble::default());
     let ends = &mut wire.ends;
-    let Ok(ping) = ends[0].datagrams.open(datagram::Kind::RawIcmp) else {
+    let Ok(ping) = ends[0].datagrams.open(datagram::Kind::RawIcmp, None) else {
         return false;
     };
     let mut request = Vec::from([8, 0, 0, 0, 0, 7, 0, 1]);
@@ -332,7 +332,7 @@ fn packets() -> bool {
         ip: Ipv4Addr::NONE,
         port: 53,
     };
-    let Ok(server) = wire.ends[1].datagrams.open(datagram::Kind::Udp) else {
+    let Ok(server) = wire.ends[1].datagrams.open(datagram::Kind::Udp, None) else {
         return false;
     };
     let has_port = wire.ends[1].datagrams.bind(server, local).is_ok();

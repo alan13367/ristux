@@ -2,6 +2,7 @@
 //! the kernel chooses the number of their questions, which it keeps like a port. The raw ones
 //! get all ICMP messages.
 
+use crate::security::sandbox::{self, SandboxId};
 use alloc::{collections::VecDeque, vec::Vec};
 
 use super::{
@@ -50,6 +51,8 @@ struct Socket {
     /// Whether the program wants to know this of the messages that it receives.
     tells_hops: bool,
     event: Event,
+    /// Where the program is that opened it.
+    sandbox: Option<SandboxId>,
 }
 
 impl Socket {
@@ -83,7 +86,7 @@ impl Datagrams {
         }
     }
 
-    pub fn open(&mut self, kind: Kind) -> Result<usize> {
+    pub fn open(&mut self, kind: Kind, sandbox: Option<SandboxId>) -> Result<usize> {
         let id = match self.sockets.iter().position(Option::is_none) {
             Some(id) => id,
             None => {
@@ -104,6 +107,7 @@ impl Datagrams {
             hops: USUAL_HOPS,
             tells_hops: false,
             event: Event::Special(crate::fs::special::new_id()),
+            sandbox,
         });
         Ok(id)
     }
@@ -180,13 +184,14 @@ impl Datagrams {
 
     fn is_taken(&self, own: usize, address: SocketAddress, can_share: bool) -> bool {
         let kind = self.get(own).map(|socket| socket.kind);
+        let sandbox = self.get(own).map(|socket| socket.sandbox);
         let sockets = self.sockets.iter().enumerate();
         sockets.filter(|(id, _)| *id != own).any(|(_, other)| {
             other.as_ref().is_some_and(|other| {
                 Ok(other.kind) == kind
                     && other.local.port == address.port
                     && other.local.overlaps(address)
-                    && !(can_share && other.can_share)
+                    && !(can_share && other.can_share && sandbox == Ok(other.sandbox))
             })
         })
     }
@@ -261,19 +266,33 @@ impl Datagrams {
     }
 
     /// Gives a UDP message to the socket that fits best, or to all if it is for all.
+    /// `is_local` says that it comes from this computer.
     pub fn receive_udp(
         &mut self,
         from: SocketAddress,
         to: SocketAddress,
         is_for_all: bool,
+        is_local: bool,
         hops: u8,
         payload: &[u8],
     ) {
+        let senders: Vec<_> = self
+            .sockets
+            .iter()
+            .flatten()
+            .filter(|socket| is_local && socket.kind == Kind::Udp && socket.local.overlaps(from))
+            .map(|socket| socket.sandbox)
+            .collect();
+        let is_allowed = |own| match is_local {
+            true => senders.iter().all(|sender| sandbox::reaches(*sender, own)),
+            false => !sandbox::is_offline(own),
+        };
         let fitting = self
             .sockets
             .iter_mut()
             .flatten()
-            .filter(|socket| socket.kind == Kind::Udp && socket.local.port == to.port);
+            .filter(|socket| socket.kind == Kind::Udp && socket.local.port == to.port)
+            .filter(|socket| is_allowed(socket.sandbox));
         if is_for_all {
             for socket in fitting {
                 if socket.remote.is_none_or(|remote| remote == from) {

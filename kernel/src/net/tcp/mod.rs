@@ -6,6 +6,7 @@
 mod connection;
 pub mod segment;
 
+use crate::security::sandbox::{self, SandboxId};
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, VecDeque},
@@ -68,6 +69,8 @@ struct Socket {
     /// The listener whose `accept` has not taken it yet.
     listener: Option<usize>,
     is_queued: bool,
+    /// Where the program is that opened it.
+    sandbox: Option<SandboxId>,
 }
 
 impl Socket {
@@ -81,6 +84,7 @@ impl Socket {
             is_prompt: false,
             listener: None,
             is_queued: false,
+            sandbox: None,
         }
     }
 
@@ -167,8 +171,11 @@ impl TcpStack {
 
     // What programs do
 
-    pub fn open(&mut self) -> Result<usize> {
-        self.add(Socket::new(Role::Idle))
+    pub fn open(&mut self, sandbox: Option<SandboxId>) -> Result<usize> {
+        self.add(Socket {
+            sandbox,
+            ..Socket::new(Role::Idle)
+        })
     }
 
     pub fn event(&self, id: usize) -> Result<Event> {
@@ -482,7 +489,8 @@ impl TcpStack {
 
     // What the network does
 
-    pub fn receive(&mut self, route: Route, segment: &Segment, now: u64) {
+    /// `is_local` says that the segment comes from this computer.
+    pub fn receive(&mut self, route: Route, segment: &Segment, is_local: bool, now: u64) {
         if let Some(id) = self.routes.get(&route).copied() {
             let Some(connection) = self.connection_mut(id) else {
                 return;
@@ -495,7 +503,17 @@ impl TcpStack {
             self.routes.remove(&route);
             self.enqueue(id);
         }
-        match self.listener_for(route.local) {
+        // The socket that asks, for which this connection has the ends the other way round.
+        let asking = self.routes.get(&Route {
+            local: route.remote,
+            remote: route.local,
+        });
+        let asking = asking.and_then(|id| self.get(*id).ok()?.sandbox);
+        let is_allowed = |sandbox| match is_local {
+            true => sandbox::reaches(asking, sandbox),
+            false => !sandbox::is_offline(sandbox),
+        };
+        match self.listener_for(route.local, is_allowed) {
             Some(id) if segment.is_syn && segment.ack.is_none() && !segment.is_reset => {
                 self.receive_request(id, route, segment, now);
             }
@@ -560,12 +578,17 @@ impl TcpStack {
     }
 
     /// The listener for an address. One for exactly this address comes first.
-    fn listener_for(&self, address: SocketAddress) -> Option<usize> {
+    fn listener_for(
+        &self,
+        address: SocketAddress,
+        is_allowed: impl Fn(Option<SandboxId>) -> bool,
+    ) -> Option<usize> {
         self.all()
             .filter(|(_, socket)| {
                 matches!(socket.role, Role::Listener(_))
                     && socket.local.port == address.port
                     && socket.local.overlaps(address)
+                    && is_allowed(socket.sandbox)
             })
             .min_by_key(|(_, socket)| socket.local.ip.is_unspecified())
             .map(|(id, _)| id)
@@ -576,6 +599,7 @@ impl TcpStack {
             return;
         };
         let (is_prompt, can_share) = (socket.is_prompt, socket.can_share);
+        let sandbox = socket.sandbox;
         let has_room = self.has_room(owner);
         let Some(listener) = self.listener_mut(owner) else {
             return;
@@ -600,6 +624,7 @@ impl TcpStack {
             is_prompt,
             can_share,
             listener: Some(owner),
+            sandbox,
             ..Socket::new(Role::Connection(Box::new(connection)))
         };
         // Without memory the request counts as lost.

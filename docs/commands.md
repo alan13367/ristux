@@ -18,7 +18,7 @@ when it does not.
 | [fd](https://github.com/sharkdp/fd) | `fd` |
 | [jaq](https://github.com/01mf02/jaq) | `jaq`, also as `jq` |
 | [Yawl](https://github.com/alan13367/yawl) | `yawl`, the harness for coding agents; see [agents.md](agents.md) |
-| `programs/` in this repository, with the standard library | `bash` and `sh`, `git`, `grep`, `sed`, `awk`, `diff`, `cmp`, `patch`, `tar`, `gzip`, `bzip2`, `xz`, `curl`, `less`, `bc`, `file`, `free`, `ping`, `ps`, `pgrep`, `pkill`, `pidof`, `uptime`, `xxd`, `hexdump`, `column`, `rev`, `tput`, `time`, `which`, and one program for the small ones: `amixer`, `aplay`, `arecord`, `blkid`, `efibootmgr`, `flock`, `getent`, `getopt`, `killall`, `lsblk`, `lscpu`, `lspci`, `lsusb`, `mountpoint`, `nc`, `pstree`, `setsid`, `speaker-test`, `ss`, `strings`, `top`, `tree`, `watch` |
+| `programs/` in this repository, with the standard library | `bash` and `sh`, `git`, `grep`, `sed`, `awk`, `diff`, `cmp`, `patch`, `tar`, `gzip`, `bzip2`, `xz`, `curl`, `less`, `bc`, `file`, `free`, `ping`, `ps`, `pgrep`, `pkill`, `pidof`, `sandbox`, `uptime`, `xxd`, `hexdump`, `column`, `rev`, `tput`, `time`, `which`, and one program for the small ones: `amixer`, `aplay`, `arecord`, `blkid`, `efibootmgr`, `flock`, `getent`, `getopt`, `killall`, `lsblk`, `lscpu`, `lspci`, `lsusb`, `mountpoint`, `nc`, `pstree`, `setsid`, `speaker-test`, `ss`, `strings`, `top`, `tree`, `watch` |
 | `programs/desktop` and `programs/terminal` | `desktop` and `terminal`; see [desktop.md](desktop.md) |
 | `programs/shell` | `panel`, `launcher`, `settings`, `files`, `pictures`, `notify-send`, and others, the programs of the desktop |
 | `userland/` in this repository, without it | What belongs to this system, such as `mount`, `ip`, `login`, `pkg`, and `make` |

@@ -221,7 +221,7 @@ pub fn limit(pid: Option<Pid>, resource: Resource) -> Result<Limit, LimitError> 
     let user = current_credentials();
     let current = current_pid();
     with_table(|table| {
-        let process = pid.or(current).and_then(|pid| table.get(pid));
+        let process = pid.or(current).and_then(|pid| table.get_visible(pid));
         let process = process.ok_or(LimitError::NoSuchProcess)?;
         if pid.is_some() && pid != current && !process.lets_limit(user) {
             return Err(LimitError::PermissionDenied);
@@ -239,7 +239,10 @@ pub fn set_limit(pid: Option<Pid>, resource: Resource, new: Limit) -> Result<Lim
         return Err(LimitError::Invalid);
     }
     let (old, memory, limits) = with_table(|table| {
-        let process = pid.or(current).and_then(|pid| table.get_mut(pid));
+        let process = pid
+            .or(current)
+            .filter(|pid| table.get_visible(*pid).is_some())
+            .and_then(|pid| table.get_mut(pid));
         let process = process.ok_or(LimitError::NoSuchProcess)?;
         let is_foreign = pid.is_some() && pid != current && !process.lets_limit(user);
         let old = process.limits.get(resource);

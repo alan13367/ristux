@@ -1,0 +1,1123 @@
+//! Checks that programs in a sandbox reach nothing that they may not, and that nothing of
+//! them is left when it ends.
+//!
+//! `sandbox_check` runs all checks, and `sandbox_check verbose` also shows those that pass.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+extern crate ristux_userland;
+
+use alloc::{format, string::String, vec, vec::Vec};
+use core::ptr;
+use ristux_userland::{
+    checks::{Checks, close, exited, millis, pipe, sleep, spawn, wait},
+    installer_support::cstr,
+    sys::{self, SandboxUsage, SockAddrIn},
+};
+
+const EPERM: isize = -1;
+const ENOENT: isize = -2;
+const ESRCH: isize = -3;
+const EBADF: isize = -9;
+const EAGAIN: isize = -11;
+const EACCES: isize = -13;
+const EFAULT: isize = -14;
+const EBUSY: isize = -16;
+const EXDEV: isize = -18;
+const ENOTDIR: isize = -20;
+const EINVAL: isize = -22;
+const ENOSPC: isize = -28;
+const EROFS: isize = -30;
+const EUSERS: isize = -87;
+const ENETUNREACH: isize = -101;
+const ECONNREFUSED: isize = -111;
+const ECANCELED: isize = -125;
+
+const READ_ONLY: i32 = 0;
+const WRITE_ONLY: i32 = 1;
+const READ_WRITE: i32 = 2;
+const CREATE: i32 = 0o100;
+const TRUNCATE: i32 = 0o1000;
+const APPEND: i32 = 0o2000;
+const ONLY_PATH: i32 = 0o10000000;
+const HERE: i32 = -100;
+const NO_FOLLOW: i32 = 0x100;
+
+const READ: u32 = 1;
+const WRITE: u32 = 2;
+const RUN: u32 = 4;
+const ALL: u32 = READ | WRITE | RUN;
+
+const MEMORY: u32 = 1;
+const DISK: u32 = 2;
+const THREADS: u32 = 3;
+const NETWORK: u32 = 4;
+
+const SIGKILL: u8 = 9;
+const NOHANG: i32 = 1;
+
+const MIB: usize = 1024 * 1024;
+/// On the disk.
+const PLACE: &str = "/var/sandbox_check";
+
+// Files
+
+fn open(path: &str, flags: i32) -> isize {
+    sys::open(cstr(path.as_bytes()).as_ptr(), flags, 0o644)
+}
+
+/// Opens and closes a file. Returns 0 or the error.
+fn try_open(path: &str, flags: i32) -> isize {
+    let fd = open(path, flags);
+    if fd < 0 {
+        return fd;
+    }
+    sys::close(fd as i32)
+}
+
+fn one(call: fn(*const u8) -> isize, path: &str) -> isize {
+    call(cstr(path.as_bytes()).as_ptr())
+}
+
+fn two(call: fn(*const u8, *const u8) -> isize, from: &str, to: &str) -> isize {
+    call(cstr(from.as_bytes()).as_ptr(), cstr(to.as_bytes()).as_ptr())
+}
+
+fn mkdir(path: &str) -> isize {
+    sys::mkdir(cstr(path.as_bytes()).as_ptr(), 0o755)
+}
+
+fn chmod(path: &str, mode: u32) -> isize {
+    sys::chmod(cstr(path.as_bytes()).as_ptr(), mode)
+}
+
+fn mode(path: &str) -> u32 {
+    let mut data = [0; 144];
+    let _ = sys::stat(cstr(path.as_bytes()).as_ptr(), data.as_mut_ptr());
+    u32::from_le_bytes([data[24], data[25], data[26], data[27]]) & 0o7777
+}
+
+fn exists(path: &str) -> isize {
+    let mut data = [0; 144];
+    sys::stat(cstr(path.as_bytes()).as_ptr(), data.as_mut_ptr())
+}
+
+fn put(path: &str, text: &[u8]) {
+    let fd = open(path, WRITE_ONLY | CREATE | TRUNCATE) as i32;
+    let _ = sys::write(fd, text);
+    let _ = sys::close(fd);
+}
+
+fn contents(path: &str) -> Vec<u8> {
+    let fd = open(path, READ_ONLY) as i32;
+    let mut data = vec![0; 256];
+    let len = sys::read(fd, &mut data).max(0) as usize;
+    let _ = sys::close(fd);
+    data.truncate(len);
+    data
+}
+
+/// The names in a directory without `.` and `..`, separated by spaces.
+fn names(path: &str) -> String {
+    let fd = open(path, READ_ONLY) as i32;
+    let mut found = String::new();
+    let mut data = vec![0; 8192];
+    loop {
+        let len = sys::getdents64(fd, &mut data).max(0) as usize;
+        if len == 0 {
+            break;
+        }
+        let mut at = 0;
+        while at < len {
+            let size = usize::from(u16::from_le_bytes([data[at + 16], data[at + 17]]));
+            let name = &data[at + 19..at + size];
+            let end = name.iter().position(|byte| *byte == 0).unwrap_or(0);
+            let name = String::from_utf8_lossy(&name[..end]);
+            if name != "." && name != ".." {
+                found += &format!(" {name}");
+            }
+            at += size;
+        }
+    }
+    let _ = sys::close(fd);
+    String::from(found.trim_start())
+}
+
+// Sandboxes
+
+fn create() -> i32 {
+    sys::sandbox_create() as i32
+}
+
+fn allow(sandbox: i32, path: &str, rights: u32) -> isize {
+    sys::sandbox_allow(sandbox, HERE, cstr(path.as_bytes()).as_ptr(), rights, 0)
+}
+
+fn replace(sandbox: i32, path: &str, by: &str) -> isize {
+    let (path, by) = (cstr(path.as_bytes()), cstr(by.as_bytes()));
+    sys::sandbox_replace(sandbox, path.as_ptr(), by.as_ptr())
+}
+
+fn usage(sandbox: i32) -> SandboxUsage {
+    let mut usage = SandboxUsage::default();
+    let _ = sys::sandbox_usage(sandbox, &mut usage);
+    usage
+}
+
+/// Whether `poll` says within some time that nobody is inside any more.
+fn is_empty(sandbox: i32, patience: i32) -> bool {
+    let mut poll = sys::PollFd {
+        fd: sandbox,
+        events: 1,
+        revents: 0,
+    };
+    sys::poll(&mut poll, 1, patience) == 1 && poll.revents == 1
+}
+
+/// Runs a function in a new process inside a sandbox. Its result is the exit status.
+fn start_in(sandbox: i32, run: impl FnOnce() -> i32) -> isize {
+    spawn(|| match sys::sandbox_enter(sandbox) {
+        0 => run(),
+        _ => 99,
+    })
+}
+
+fn status_in(sandbox: i32, run: impl FnOnce() -> i32) -> i32 {
+    wait(start_in(sandbox, run), 0).1
+}
+
+/// One that allows what most of the checks need.
+fn usual() -> i32 {
+    let sandbox = create();
+    for (path, rights) in [
+        ("/bin", READ | RUN),
+        ("/etc", READ),
+        ("/proc", READ),
+        ("/dev/null", READ | WRITE),
+        ("/dev/ptmx", READ | WRITE),
+        ("/dev/pts", READ | WRITE),
+        ("open", ALL),
+        ("open/keep", READ),
+        ("open/.env", 0),
+        ("open/.later", 0),
+        ("read", READ),
+        ("other", ALL),
+        ("tmp", ALL),
+    ] {
+        let path = match path.starts_with('/') {
+            true => String::from(path),
+            false => format!("{PLACE}/{path}"),
+        };
+        let _ = allow(sandbox, &path, rights);
+    }
+    let _ = replace(sandbox, "/tmp", &format!("{PLACE}/tmp"));
+    sandbox
+}
+
+fn prepare() {
+    clean();
+    // Removed again if nothing else is in it.
+    let _ = mkdir("/var");
+    for dir in [
+        "",
+        "/open",
+        "/open/keep",
+        "/open/dir",
+        "/read",
+        "/read/dir",
+        "/secret",
+        "/other",
+        "/tmp",
+    ] {
+        let _ = mkdir(&format!("{PLACE}{dir}"));
+    }
+    for file in [
+        "open/file",
+        "open/.env",
+        "open/keep/file",
+        "read/file",
+        "read/dir/file",
+        "secret/file",
+    ] {
+        put(&format!("{PLACE}/{file}"), file.as_bytes());
+    }
+    put("/tmp/sandbox_check.out", b"outside");
+    let links = [
+        ("../secret/file", "open/relative"),
+        ("/var/sandbox_check/secret/file", "open/absolute"),
+        ("../read/file", "open/reading"),
+        ("..", "open/up"),
+    ];
+    for (target, link) in links {
+        let _ = two(sys::symlink, target, &format!("{PLACE}/{link}"));
+    }
+}
+
+/// Removes everything that the checks have made.
+fn clean() {
+    remove(PLACE);
+    let _ = one(sys::rmdir, "/var");
+    let _ = one(sys::unlink, "/tmp/sandbox_check.out");
+}
+
+fn remove(path: &str) {
+    let text = cstr(path.as_bytes());
+    if sys::unlink(text.as_ptr()) == 0 || exists(path) < 0 {
+        return;
+    }
+    for name in names(path).split(' ').filter(|name| !name.is_empty()) {
+        remove(&format!("{path}/{name}"));
+    }
+    let _ = sys::rmdir(text.as_ptr());
+}
+
+fn check_files(checks: &mut Checks) {
+    let sandbox = usual();
+    checks.in_child("files", |checks| {
+        let _ = one(sys::chdir, &format!("{PLACE}/open"));
+        checks.is("enter", sys::sandbox_enter(sandbox), 0);
+        checks.is("the file is closed", sys::close(sandbox), EBADF);
+
+        checks.that("read a file", contents("file") == b"open/file");
+        checks.is("write a file", try_open("file", READ_WRITE), 0);
+        checks.is("create a file", try_open("new", WRITE_ONLY | CREATE), 0);
+        checks.is("rename it", two(sys::rename, "new", "dir/new"), 0);
+        checks.is("remove it", one(sys::unlink, "dir/new"), 0);
+        checks.is("create a directory", mkdir("dir/sub"), 0);
+        checks.is("remove it, too", one(sys::rmdir, "dir/sub"), 0);
+
+        let read = format!("{PLACE}/read");
+        checks.that(
+            "read what can only be read",
+            contents(&format!("{read}/dir/file")) == b"read/dir/file",
+        );
+        let file = format!("{read}/file");
+        for (name, found) in [
+            ("write", try_open(&file, WRITE_ONLY)),
+            ("append", try_open(&file, WRITE_ONLY | APPEND)),
+            ("empty", try_open(&file, READ_ONLY | TRUNCATE)),
+            ("truncate", sys::truncate(cstr(file.as_bytes()).as_ptr(), 0)),
+            (
+                "create next to",
+                try_open(&format!("{read}/new"), WRITE_ONLY | CREATE),
+            ),
+            ("remove", one(sys::unlink, &file)),
+            ("rename", two(sys::rename, &file, "x")),
+            ("rename to", two(sys::rename, "file", &file)),
+            ("change the mode of", chmod(&file, 0o777)),
+            (
+                "change the owner of",
+                sys::chown(cstr(file.as_bytes()).as_ptr(), 1, 1),
+            ),
+            (
+                "set the times of",
+                sys::utimensat(HERE, cstr(file.as_bytes()).as_ptr(), ptr::null(), 0),
+            ),
+            ("make a directory at", mkdir(&format!("{read}/new"))),
+            (
+                "remove a directory at",
+                one(sys::rmdir, &format!("{read}/dir")),
+            ),
+            (
+                "make a link at",
+                two(sys::symlink, "x", &format!("{read}/new")),
+            ),
+            ("write by a link to", try_open("reading", WRITE_ONLY)),
+            (
+                "use for writing",
+                sys::access(cstr(file.as_bytes()).as_ptr(), 2),
+            ),
+        ] {
+            checks.is(&format!("{name} what can only be read"), found, EROFS);
+        }
+        checks.is(
+            "take a file from there with a link",
+            two(sys::link, &file, "stolen"),
+            EXDEV,
+        );
+        // The rights of an open file are its own, but not those of its owner.
+        let fd = open(&file, READ_ONLY) as i32;
+        checks.is(
+            "change the mode of an open one",
+            sys::fchmod(fd, 0o777),
+            EROFS,
+        );
+        let _ = sys::close(fd);
+
+        for path in [
+            "/var/sandbox_check/secret/file",
+            "/var/sandbox_check/secret",
+            "../secret/file",
+            "relative",
+            "absolute",
+            "up/secret/file",
+            "/root",
+            "/var/log",
+            "/dev/tty1",
+            "/etc/../root",
+            "keep/../../secret/file",
+            ".env",
+            ".later",
+        ] {
+            checks.is(&format!("{path} does not exist"), exists(path), ENOENT);
+            checks.is(
+                &format!("{path} cannot be created"),
+                try_open(path, WRITE_ONLY | CREATE),
+                ENOENT,
+            );
+        }
+        checks.is("create on the way", mkdir(&format!("{PLACE}/new")), ENOENT);
+        checks.that(
+            "a directory on the way shows what leads on",
+            names(PLACE) == "open other read tmp",
+        );
+        checks.that("so does the root", names("/") == "bin dev etc proc tmp var");
+        checks.that(
+            "a directory shows no hidden files",
+            names(".") == "absolute dir file keep reading relative up",
+        );
+        let mut path = [0; 128];
+        let len = sys::getcwd(path.as_mut_ptr(), path.len());
+        checks.that(
+            "the path of the working directory",
+            len > 0 && path.starts_with(b"/var/sandbox_check/open\0"),
+        );
+
+        // Moving a directory would take the rule from its files.
+        checks.is("move a rule", two(sys::rename, "keep", "kept"), EBUSY);
+        checks.is(
+            "move what is above rules",
+            two(sys::rename, "../open", "../other/open"),
+            EROFS,
+        );
+        checks.is("write below", try_open("keep/file", WRITE_ONLY), EROFS);
+
+        checks.is(
+            "nothing from the real /tmp",
+            exists("/tmp/sandbox_check.out"),
+            ENOENT,
+        );
+        put("/tmp/inside", b"inside");
+        checks.that("/tmp is empty but for own files", names("/tmp") == "inside");
+        let _ = one(sys::chdir, "/tmp");
+        let len = sys::getcwd(path.as_mut_ptr(), path.len());
+        checks.that(
+            "/tmp has its usual path",
+            len == 5 && path.starts_with(b"/tmp\0"),
+        );
+        checks.is("up from /tmp", one(sys::chdir, ".."), 0);
+        checks.that("leads to the root", names(".") == names("/"));
+
+        checks.is("chmod with setuid", chmod("/tmp/inside", 0o6755), 0);
+        checks.is("has no effect", mode("/tmp/inside") as isize, 0o755);
+        checks.is(
+            "start what may not run",
+            run(&format!("{PLACE}/read/program")),
+            126,
+        );
+        checks.is("start what may run", run("/bin/true"), 0);
+        checks.is("chroot", one(sys::chroot, PLACE), EPERM);
+        checks.is(
+            "mount",
+            sys::mount(
+                c"tmpfs".as_ptr().cast(),
+                c"/etc".as_ptr().cast(),
+                c"tmpfs".as_ptr().cast(),
+            ),
+            EPERM,
+        );
+        checks.is(
+            "name the computer",
+            sys::sethostname(b"x".as_ptr(), 1),
+            EPERM,
+        );
+        checks.is(
+            "set the clock",
+            sys::clock_settime(0, &sys::Timespec::default()),
+            EPERM,
+        );
+        checks.is("turn it off", sys::reboot(0x4321_fedc), EPERM);
+    });
+    checks.that(
+        "what it wrote is where it belongs",
+        contents(&format!("{PLACE}/tmp/inside")) == b"inside",
+    );
+    checks.that(
+        "what it could not write is the same",
+        contents(&format!("{PLACE}/read/file")) == b"read/file"
+            && mode(&format!("{PLACE}/read/file")) == 0o644,
+    );
+    let _ = sys::close(sandbox);
+}
+
+/// Starts a program. Returns its exit status, or 126 if it cannot be started.
+fn run(path: &str) -> isize {
+    let path = cstr(path.as_bytes());
+    let (args, none) = ([path.as_ptr(), ptr::null()], [ptr::null()]);
+    let pid = spawn(|| {
+        let _ = sys::execve(path.as_ptr(), args.as_ptr(), none.as_ptr());
+        126
+    });
+    (wait(pid, 0).1 >> 8) as isize
+}
+
+/// Places that a program had before it came in.
+fn check_descriptors(checks: &mut Checks) {
+    let sandbox = usual();
+    let secret = open(&format!("{PLACE}/secret"), READ_ONLY) as i32;
+    let path = open(&format!("{PLACE}/secret"), ONLY_PATH) as i32;
+    checks.in_child("descriptors", |checks| {
+        let _ = one(sys::chdir, &format!("{PLACE}/secret"));
+        let _ = sys::sandbox_enter(sandbox);
+        for (name, directory) in [("an open", secret), ("a", path), ("the working", HERE)] {
+            for file in [c"file", c".", c"..", c"../read/file"] {
+                let found = sys::openat(directory, file.as_ptr().cast(), READ_ONLY, 0);
+                let name = format!("{} from {name} directory outside", file.to_string_lossy());
+                checks.is(&name, found, ENOENT);
+            }
+        }
+        checks.that(
+            "nothing in it is shown",
+            names("/proc/self/fd/0/..").is_empty(),
+        );
+        for fd in [secret, path] {
+            let found = exists(&format!("/proc/self/fd/{fd}/file"));
+            checks.is("by the links of descriptors", found, ENOENT);
+        }
+        checks.is("back to it", sys::fchdir(secret), ENOENT);
+    });
+    let _ = sys::close(secret);
+    let _ = sys::close(path);
+
+    // Somebody outside replaces files that have rules.
+    let hidden = format!("{PLACE}/open/.env");
+    put(&format!("{PLACE}/open/.new"), b"new");
+    let _ = two(sys::rename, &format!("{PLACE}/open/.new"), &hidden);
+    put(&format!("{PLACE}/open/.later"), b"later");
+    let kept = format!("{PLACE}/open/keep");
+    let _ = two(sys::rename, &kept, &format!("{PLACE}/open/old"));
+    let _ = mkdir(&kept);
+    checks.in_child("replaced files", |checks| {
+        let _ = sys::sandbox_enter(sandbox);
+        let _ = one(sys::chdir, &format!("{PLACE}/open/keep"));
+        checks.is("a hidden file", exists(&hidden), ENOENT);
+        let later = exists(&format!("{PLACE}/open/.later"));
+        checks.is("one that was hidden before it was there", later, ENOENT);
+        checks.is("a directory", try_open("new", WRITE_ONLY | CREATE), EROFS);
+        let old = format!("{PLACE}/open/old/file");
+        checks.is("the old one", try_open(&old, WRITE_ONLY), EROFS);
+    });
+    let _ = remove(&kept);
+    let _ = two(sys::rename, &format!("{PLACE}/open/old"), &kept);
+    let _ = sys::close(sandbox);
+}
+
+/// A program that takes over the rights of root, unless it is in a sandbox.
+fn check_setuid(checks: &mut Checks) {
+    let program = format!("{PLACE}/other/sandbox_check");
+    let from = open("/bin/sandbox_check", READ_ONLY) as i32;
+    let to = open(&program, WRITE_ONLY | CREATE | TRUNCATE) as i32;
+    let mut data = vec![0; 64 * 1024];
+    loop {
+        let len = sys::read(from, &mut data).max(0) as usize;
+        if len == 0 {
+            break;
+        }
+        let _ = sys::write(to, &data[..len]);
+    }
+    let _ = sys::close(from);
+    let _ = sys::close(to);
+    let _ = chmod(&program, 0o4755);
+    let text = cstr(program.as_bytes());
+    let args = [text.as_ptr(), c"rights".as_ptr().cast(), ptr::null()];
+    let become_user_and_run = || {
+        let _ = sys::setgroups(&[1000]);
+        let _ = sys::setgid(1000);
+        let _ = sys::setuid(1000);
+        let _ = sys::execve(text.as_ptr(), args.as_ptr(), args[2..].as_ptr());
+        126
+    };
+    let outside = wait(spawn(become_user_and_run), 0).1;
+    checks.is("setuid outside", outside as isize, exited(10) as isize);
+    let sandbox = usual();
+    let inside = status_in(sandbox, become_user_and_run);
+    checks.is("setuid inside", inside as isize, exited(11) as isize);
+    let _ = sys::close(sandbox);
+}
+
+fn is_alive(pid: isize) -> bool {
+    wait(pid, NOHANG).0 == 0
+}
+
+fn check_processes(checks: &mut Checks) {
+    let sandbox = usual();
+    let outside = spawn(|| {
+        let _ = sleep(60_000);
+        0
+    });
+    let parent = sys::getpid();
+    checks.in_child("processes", |checks| {
+        let own = sys::getpid();
+        let _ = sys::sandbox_enter(sandbox);
+        checks.is("signal the parent", sys::kill(parent, 0), ESRCH);
+        checks.is("end another one", sys::kill(outside, SIGKILL), ESRCH);
+        checks.is("signal init", sys::kill(1, 0), ESRCH);
+        checks.is("signal all", sys::kill(-1, SIGKILL), ESRCH);
+        checks.is("its priority", sys::getpriority(0, parent as i32), ESRCH);
+        let limits = sys::prlimit64(parent, 7, ptr::null(), ptr::null_mut());
+        checks.is("its limits", limits, ESRCH);
+        checks.is("in /proc", exists(&format!("/proc/{parent}")), ENOENT);
+        checks.is("itself in /proc", exists(&format!("/proc/{own}")), 0);
+        let shown = names("/proc");
+        let numbers = shown.split(' ').filter(|name| name.parse::<u32>().is_ok());
+        checks.is("processes that /proc shows", numbers.count() as isize, 1);
+        let child = spawn(|| {
+            let _ = sleep(60_000);
+            0
+        });
+        checks.is("signal a child", sys::kill(child, SIGKILL), 0);
+        checks.is("which ends", wait(child, 0).0, child);
+    });
+    checks.that("the one outside lives", is_alive(outside));
+    let _ = sys::kill(outside, SIGKILL);
+    let _ = wait(outside, 0);
+    let _ = sys::close(sandbox);
+}
+
+/// Starts a process that leaves its parent and its session behind, as daemons do.
+fn daemon(ready: [i32; 2]) -> i32 {
+    let _ = spawn(|| {
+        let _ = sys::setsid();
+        let _ = spawn(|| {
+            let _ = sys::write(ready[1], b"x");
+            loop {
+                let _ = sleep(1000);
+            }
+        });
+        0
+    });
+    0
+}
+
+fn check_end(checks: &mut Checks) {
+    let sandbox = usual();
+    checks.that("nobody was inside yet", !is_empty(sandbox, 0));
+    let ready = pipe();
+    let _ = status_in(sandbox, || daemon(ready));
+    let mut byte = [0];
+    let _ = sys::read(ready[0], &mut byte);
+    checks.that("a daemon still runs", !is_empty(sandbox, 50));
+    let found = usage(sandbox);
+    checks.is("threads", found.threads as isize, 1);
+    checks.that("most threads", (2..=3).contains(&found.most_threads));
+    checks.that(
+        "memory",
+        found.memory > 0 && found.most_memory >= found.memory,
+    );
+    checks.that("time on a CPU", found.runtime > 0);
+    checks.is("end", sys::sandbox_end(sandbox), 0);
+    checks.that("nothing is left", is_empty(sandbox, 5000));
+    checks.is("no threads", usage(sandbox).threads as isize, 0);
+    checks.is("no memory", usage(sandbox).memory as isize, 0);
+    let late = spawn(|| -sys::sandbox_enter(sandbox) as i32);
+    let expected = exited(-ECANCELED as i32);
+    checks.is("too late", wait(late, 0).1 as isize, expected as isize);
+    let _ = sys::close(sandbox);
+
+    // Nobody has the sandbox any more, as when the program that made it was ended.
+    let sandbox = usual();
+    let running = pipe();
+    let _ = status_in(sandbox, || {
+        let _ = sys::close(running[0]);
+        daemon(ready)
+    });
+    let _ = sys::read(ready[0], &mut byte);
+    let _ = sys::close(running[1]);
+    let _ = sys::close(sandbox);
+    let start = millis();
+    checks.is("the last file ends it", sys::read(running[0], &mut byte), 0);
+    checks.that("soon", millis() - start < 5000);
+    let _ = sys::close(running[0]);
+    close(ready);
+}
+
+fn check_limits(checks: &mut Checks) {
+    let sandbox = usual();
+    let _ = sys::sandbox_limit(sandbox, THREADS, 4);
+    checks.in_child("threads", |checks| {
+        let _ = sys::sandbox_enter(sandbox);
+        let mut children = Vec::new();
+        let result = loop {
+            let pid = spawn(|| {
+                let _ = sys::pause();
+                0
+            });
+            if pid < 0 || children.len() > 10 {
+                break pid;
+            }
+            children.push(pid);
+        };
+        checks.is("too many processes", result, EAGAIN);
+        checks.is("as many as allowed", children.len() as isize, 3);
+        for pid in children {
+            let _ = sys::kill(pid, SIGKILL);
+            let _ = wait(pid, 0);
+        }
+        checks.is("then others again", wait(spawn(|| 0), 0).1 as isize, 0);
+    });
+    let _ = sys::close(sandbox);
+
+    let sandbox = usual();
+    let _ = sys::sandbox_limit(sandbox, MEMORY, 32 * MIB as u64);
+    let status = status_in(sandbox, || {
+        use_memory(16 * MIB);
+        0
+    });
+    checks.is("less memory than allowed", status as isize, 0);
+    let status = status_in(sandbox, || {
+        use_memory(64 * MIB);
+        0
+    });
+    checks.is("too much memory", status as isize, SIGKILL.into());
+    let most = usage(sandbox).most_memory as usize;
+    checks.that("not much more", (32 * MIB..40 * MIB).contains(&most));
+    // The larger one ends, and not the one that asked last.
+    let status = status_in(sandbox, || {
+        let ready = pipe();
+        let large = spawn(|| {
+            use_memory(24 * MIB);
+            let _ = sys::write(ready[1], b"x");
+            let _ = sleep(60_000);
+            0
+        });
+        let _ = sys::read(ready[0], &mut [0]);
+        use_memory(12 * MIB);
+        i32::from(wait(large, 0).1 != i32::from(SIGKILL))
+    });
+    checks.is("the largest one ends", status as isize, 0);
+    // Both have the same pages.
+    let status = status_in(sandbox, || {
+        use_memory(20 * MIB);
+        let child = spawn(|| {
+            use_memory(MIB);
+            0
+        });
+        wait(child, 0).1
+    });
+    checks.is("a copy of a process takes little", status as isize, 0);
+    let status = status_in(sandbox, || {
+        let file = sys::memfd_create(c"x".as_ptr().cast(), 0) as i32;
+        let (written, error) = fill(file, 64 * MIB);
+        i32::from(error != ENOSPC || !(16 * MIB..32 * MIB).contains(&written))
+    });
+    checks.is("files in memory count", status as isize, 0);
+    checks.that("nothing is left of all this", is_empty(sandbox, 0));
+    checks.is("in memory", usage(sandbox).memory as isize, 0);
+    let _ = sys::close(sandbox);
+
+    let sandbox = usual();
+    let _ = sys::sandbox_limit(sandbox, DISK, MIB as u64);
+    checks.in_child("disk", |checks| {
+        let _ = sys::sandbox_enter(sandbox);
+        let _ = one(sys::chdir, &format!("{PLACE}/other"));
+        let file = open("large", READ_WRITE | CREATE) as i32;
+        let (written, error) = fill(file, 8 * MIB);
+        checks.is("too much on the disk", error, ENOSPC);
+        checks.that(
+            &format!("as much as allowed ({written})"),
+            (MIB * 9 / 10..=MIB).contains(&written),
+        );
+        checks.is(
+            "nor another file",
+            try_open("x", WRITE_ONLY | CREATE),
+            ENOSPC,
+        );
+        let _ = sys::pwrite64(file, b"changed", 0);
+        checks.that("but changes", contents("large").starts_with(b"changed"));
+        // Holes need room later, although the size stays.
+        let _ = sys::ftruncate(file, 64 * MIB as i64);
+        let _ = sys::lseek(file, 2 * MIB, 0);
+        checks.is("a hole", fill(file, MIB).1, ENOSPC);
+        let _ = sys::close(file);
+        checks.is("remove it", one(sys::unlink, "large"), 0);
+        let file = open("small", READ_WRITE | CREATE) as i32;
+        checks.is(
+            "then there is room",
+            fill(file, MIB / 2).0 as isize,
+            MIB as isize / 2,
+        );
+        let _ = sys::close(file);
+    });
+    let disk = usage(sandbox).disk as usize;
+    checks.that(
+        &format!("the use of the disk ({disk})"),
+        (MIB / 2..MIB * 6 / 10).contains(&disk),
+    );
+    let _ = sys::close(sandbox);
+}
+
+/// Changes every page of some new memory.
+fn use_memory(len: usize) {
+    let start = sys::mmap(0, len, 3, 0x22, -1, 0) as usize;
+    for page in (start..start + len).step_by(4096) {
+        // SAFETY: this memory is new.
+        unsafe { (page as *mut u8).write_volatile(1) };
+    }
+}
+
+/// Writes until a length or an error. Returns how much, and the error.
+fn fill(file: i32, len: usize) -> (usize, isize) {
+    let data = vec![b'x'; 64 * 1024];
+    let mut done = 0;
+    while done < len {
+        match sys::write(file, &data[..data.len().min(len - done)]) {
+            count @ 1.. => done += count as usize,
+            error => return (done, error),
+        }
+    }
+    (done, 0)
+}
+
+fn address(ip: [u8; 4], port: u16) -> SockAddrIn {
+    SockAddrIn {
+        family: 2,
+        port: port.to_be(),
+        addr: ip,
+        zero: [0; 8],
+    }
+}
+
+const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
+
+fn listener(port: u16) -> i32 {
+    let socket = sys::socket(2, 1, 0) as i32;
+    let _ = sys::bind(socket, &address([0; 4], port));
+    let _ = sys::listen(socket, 5);
+    socket
+}
+
+/// Connects to a port of this computer. Returns 0 or the error.
+fn try_connect(ip: [u8; 4], port: u16) -> isize {
+    let socket = sys::socket(2, 1, 0) as i32;
+    let result = sys::connect(socket, &address(ip, port));
+    let _ = sys::close(socket);
+    result
+}
+
+fn check_network(checks: &mut Checks) {
+    const OUTSIDE: u16 = 7101;
+    const INSIDE: u16 = 7102;
+    let sandbox = usual();
+    checks.is("no network", sys::sandbox_limit(sandbox, NETWORK, 0), 0);
+    let tcp = listener(OUTSIDE);
+    let udp = sys::socket(2, 2, 0) as i32;
+    let _ = sys::bind(udp, &address(LOOPBACK, OUTSIDE));
+    let named = sys::socket(1, 1, 0) as i32;
+    let _ = sys::bind_unix(named, b"\0sandbox_check");
+    let _ = sys::listen(named, 5);
+    let hidden = sys::socket(1, 1, 0) as i32;
+    let hidden_path = format!("{PLACE}/secret/socket");
+    let _ = sys::bind_unix(hidden, hidden_path.as_bytes());
+    let _ = sys::listen(hidden, 5);
+    let readable = sys::socket(1, 1, 0) as i32;
+    let readable_path = format!("{PLACE}/read/socket");
+    let _ = sys::bind_unix(readable, readable_path.as_bytes());
+    let _ = sys::listen(readable, 5);
+    let ready = pipe();
+    let done = pipe();
+    checks.is("a connection outside", try_connect(LOOPBACK, OUTSIDE), 0);
+    let server = start_in(sandbox, || {
+        let _server = listener(INSIDE);
+        let _ = sys::write(ready[1], b"x");
+        let _ = sys::read(done[0], &mut [0]);
+        0
+    });
+    let _ = sys::read(ready[0], &mut [0]);
+    checks.in_child("network", |checks| {
+        let _ = sys::sandbox_enter(sandbox);
+        checks.is(
+            "another computer",
+            try_connect([10, 0, 2, 2], 80),
+            ENETUNREACH,
+        );
+        checks.is(
+            "a program outside",
+            try_connect(LOOPBACK, OUTSIDE),
+            ECONNREFUSED,
+        );
+        checks.is("a program inside", try_connect(LOOPBACK, INSIDE), 0);
+        let socket = sys::socket(2, 2, 0) as i32;
+        let far = sys::connect(socket, &address([10, 0, 2, 3], 53));
+        checks.is("a datagram to another computer", far, ENETUNREACH);
+        let _ = sys::connect(socket, &address(LOOPBACK, OUTSIDE));
+        let _ = sys::sendto(socket, b"leak", 0);
+        let _ = sys::close(socket);
+        let socket = sys::socket(1, 1, 0) as i32;
+        let found = sys::connect_unix(socket, b"\0sandbox_check");
+        checks.is("a name outside", found, ECONNREFUSED);
+        let found = sys::connect_unix(socket, hidden_path.as_bytes());
+        checks.is("a hidden socket", found, ENOENT);
+        let found = sys::connect_unix(socket, readable_path.as_bytes());
+        checks.is("a socket in a directory for reading", found, EACCES);
+        let raw = sys::socket(2, 3, 1);
+        checks.is("all packets", raw, EPERM);
+    });
+    checks.is("from outside to inside", try_connect(LOOPBACK, INSIDE), 0);
+    let received = sys::recvfrom(udp, &mut [0; 8], 0x40);
+    checks.is("no datagram came out", received, EAGAIN);
+    let _ = sys::write(done[1], b"x");
+    let _ = wait(server, 0);
+    close(ready);
+    close(done);
+    let _ = sys::close(sandbox);
+
+    let sandbox = usual();
+    let status = status_in(sandbox, || try_connect(LOOPBACK, OUTSIDE) as i32);
+    checks.is("with a network", status as isize, 0);
+    let _ = sys::close(sandbox);
+    for socket in [tcp, udp, named, hidden, readable] {
+        let _ = sys::close(socket);
+    }
+}
+
+/// Makes a pseudoterminal. Returns its master and the path of the other end.
+fn terminal() -> (i32, String) {
+    const LOCK: usize = 0x4004_5431;
+    const NUMBER: usize = 0x8004_5430;
+    let master = open("/dev/ptmx", READ_WRITE) as i32;
+    let (unlocked, mut number) = (0i32, 0u32);
+    let _ = sys::ioctl(master, LOCK, &raw const unlocked as usize);
+    let _ = sys::ioctl(master, NUMBER, &raw mut number as usize);
+    (master, format!("/dev/pts/{number}"))
+}
+
+fn check_terminals(checks: &mut Checks) {
+    let sandbox = usual();
+    let (master, slave) = terminal();
+    checks.is("a terminal", try_open(&slave, READ_WRITE | 0o400), 0);
+    checks.in_child("terminals", |checks| {
+        let _ = sys::sandbox_enter(sandbox);
+        let found = try_open(&slave, READ_WRITE | 0o400);
+        checks.is("one from outside", found, EACCES);
+        let (own, slave) = terminal();
+        checks.is("an own one", try_open(&slave, READ_WRITE | 0o400), 0);
+        let _ = sys::close(own);
+    });
+    let _ = sys::close(master);
+    let _ = sys::close(sandbox);
+}
+
+fn check_nested(checks: &mut Checks) {
+    let sandbox = usual();
+    checks.in_child("inner sandboxes", |checks| {
+        let outer = sys::fcntl(sandbox, 0, 0) as i32;
+        let _ = sys::sandbox_enter(sandbox);
+        // A program inside could give itself more rights with it.
+        let found = allow(outer, &format!("{PLACE}/read"), ALL);
+        checks.is("change the own sandbox", found, EPERM);
+        checks.is("its limits", sys::sandbox_limit(outer, MEMORY, 1), EPERM);
+        checks.is("enter it again", sys::sandbox_enter(outer), EPERM);
+        checks.is("end it", sys::sandbox_end(outer), EPERM);
+        let _ = sys::close(outer);
+
+        let inner = create();
+        let secret = allow(inner, &format!("{PLACE}/secret"), ALL);
+        checks.is("allow what is hidden", secret, ENOENT);
+        for path in [
+            "/proc",
+            &format!("{PLACE}/read"),
+            &format!("{PLACE}/open/dir"),
+        ] {
+            checks.is(&format!("allow {path}"), allow(inner, path, ALL), 0);
+        }
+        // The outer one looks at the place where these really are.
+        let _ = allow(inner, &format!("{PLACE}/other"), ALL);
+        let dir = format!("{PLACE}/other");
+        checks.is("replace /tmp again", replace(inner, "/tmp", &dir), 0);
+        let dir = format!("{PLACE}/read");
+        checks.is("replace /etc", replace(inner, "/etc", &dir), 0);
+        let (own, file) = (format!("{PLACE}/other/group"), format!("{PLACE}/read/file"));
+        put(&own, b"");
+        checks.is("replace a file", replace(inner, &own, &file), 0);
+        checks.in_child("the inner one", |checks| {
+            let _ = sys::sandbox_enter(inner);
+            checks.is("write to /tmp", try_open("/tmp/x", WRITE_ONLY | CREATE), 0);
+            checks.is(
+                "write to /etc",
+                try_open("/etc/x", WRITE_ONLY | CREATE),
+                EROFS,
+            );
+            checks.that(
+                "a file in another place",
+                contents("/tmp/group") == b"read/file",
+            );
+            checks.is("write to it", try_open("/tmp/group", WRITE_ONLY), EROFS);
+            let file = format!("{PLACE}/read/file");
+            checks.is("read", try_open(&file, READ_ONLY), 0);
+            checks.is("write", try_open(&file, WRITE_ONLY), EROFS);
+            let new = format!("{PLACE}/open/dir/inner");
+            checks.is(
+                "where both allow it",
+                try_open(&new, WRITE_ONLY | CREATE),
+                0,
+            );
+            let file = format!("{PLACE}/open/file");
+            checks.is("what only the outer one allows", exists(&file), ENOENT);
+            checks.is("/tmp of the outer one", exists("/tmp/inside"), ENOENT);
+        });
+        let _ = sys::close(inner);
+    });
+    let _ = sys::close(sandbox);
+
+    let sandbox = usual();
+    let _ = sys::sandbox_limit(sandbox, THREADS, 3);
+    let ready = pipe();
+    let pid = start_in(sandbox, || {
+        let inner = create();
+        let _ = allow(inner, "/proc", READ);
+        let _ = sys::sandbox_limit(inner, THREADS, 100);
+        let status = status_in(inner, || {
+            let one = spawn(|| 0);
+            let two = spawn(|| 0);
+            let _ = wait(one, 0);
+            i32::from(!(one > 0 && two == EAGAIN))
+        });
+        let _ = start_in(inner, || {
+            let _ = sys::write(ready[1], &[status as u8]);
+            let _ = sleep(60_000);
+            0
+        });
+        let _ = sleep(60_000);
+        0
+    });
+    let mut status = [1];
+    let _ = sys::read(ready[0], &mut status);
+    checks.is("the limit of the outer one counts", status[0].into(), 0);
+    let _ = sys::sandbox_end(sandbox);
+    checks.is("ended", wait(pid, 0).1 as isize, SIGKILL.into());
+    checks.that("with the inner one", is_empty(sandbox, 5000));
+    let _ = sys::close(sandbox);
+    close(ready);
+
+    let status = wait(spawn(|| deepest(0)), 0).1;
+    checks.is("inside of each other", status as isize, exited(8) as isize);
+}
+
+/// Goes into sandboxes in sandboxes until there is an error. Returns how many there are.
+fn deepest(count: i32) -> i32 {
+    let sandbox = sys::sandbox_create();
+    if sandbox == EUSERS {
+        return count;
+    }
+    status_in(sandbox as i32, || deepest(count + 1)) >> 8
+}
+
+fn check_errors(checks: &mut Checks) {
+    let sandbox = create();
+    checks.that("create", sandbox >= 0);
+    let null = open("/dev/null", READ_ONLY) as i32;
+    let mut found = SandboxUsage::default();
+    for (fd, error) in [(null, EINVAL), (-1, EBADF)] {
+        checks.is("limit", sys::sandbox_limit(fd, MEMORY, 1), error);
+        checks.is("allow", allow(fd, "/", READ), error);
+        checks.is("replace", replace(fd, "/tmp", "/var"), error);
+        checks.is("enter", sys::sandbox_enter(fd), error);
+        checks.is("end", sys::sandbox_end(fd), error);
+        checks.is("usage", sys::sandbox_usage(fd, &mut found), error);
+    }
+    let _ = sys::close(null);
+    checks.is(
+        "a limit for nothing",
+        sys::sandbox_limit(sandbox, 9, 1),
+        EINVAL,
+    );
+    checks.is(
+        "half a network",
+        sys::sandbox_limit(sandbox, NETWORK, 1),
+        EINVAL,
+    );
+    checks.is("unknown rights", allow(sandbox, "/", 8), EINVAL);
+    let root = c"/".as_ptr().cast();
+    let flags = sys::sandbox_allow(sandbox, HERE, root, READ, 1);
+    checks.is("unknown flags", flags, EINVAL);
+    checks.is("no such file", allow(sandbox, "/none", READ), ENOENT);
+    checks.is("hide it", allow(sandbox, "/none", 0), 0);
+    let bad = 0xbad0_0000_0000_0bad_usize as *const u8;
+    let found = sys::sandbox_allow(sandbox, HERE, bad, READ, 0);
+    checks.is("a bad path", found, EFAULT);
+    let found = sys::sandbox_replace(sandbox, bad, root);
+    checks.is("a bad path to replace", found, EFAULT);
+    checks.is("replace the root", replace(sandbox, "/", "/tmp"), EINVAL);
+    checks.is("by itself", replace(sandbox, "/tmp", "/tmp"), EINVAL);
+    checks.is(
+        "by what is above it",
+        replace(sandbox, "/usr/share", "/usr"),
+        EINVAL,
+    );
+    checks.is("a file", replace(sandbox, "/etc/passwd", "/tmp"), ENOTDIR);
+    checks.is(
+        "something missing",
+        replace(sandbox, "/none", "/tmp"),
+        ENOENT,
+    );
+    checks.is("read it", sys::read(sandbox, &mut [0; 8]), EINVAL);
+    let number = 1;
+    checks.is(
+        "closed for the next program",
+        sys::fcntl(sandbox, number, 0),
+        1,
+    );
+    // Without any rule, there is nothing at all.
+    let status = status_in(sandbox, || {
+        i32::from(exists("/") != ENOENT || exists("/bin") != ENOENT || exists(".") != ENOENT)
+    });
+    checks.is("nothing is allowed at first", status as isize, 0);
+    // A symbolic link can have a rule of its own.
+    let link = cstr(format!("{PLACE}/open/reading").as_bytes());
+    let only_link = sys::sandbox_allow(sandbox, HERE, link.as_ptr(), READ, NO_FOLLOW);
+    checks.is("allow a link", only_link, 0);
+    let status = status_in(sandbox, || {
+        let mut target = [0; 64];
+        let len = sys::readlink(link.as_ptr(), &mut target);
+        i32::from(len != 12 || exists(&format!("{PLACE}/open/reading")) != ENOENT)
+    });
+    checks.is("but not what it leads to", status as isize, 0);
+    let _ = sys::close(sandbox);
+
+    // More than fit at the same time, one after the other.
+    let mut works = true;
+    for _ in 0..1500 {
+        let sandbox = create();
+        works &= sandbox >= 0;
+        let _ = sys::close(sandbox);
+    }
+    checks.that("they are given back", works);
+}
+
+fn main(args: &[&[u8]]) -> i32 {
+    if args.get(1) == Some(&&b"rights"[..]) {
+        return if sys::geteuid() == 0 { 10 } else { 11 };
+    }
+    let is_verbose = args.get(1) == Some(&&b"verbose"[..]);
+    let mut checks = Checks::new("sandbox_check", is_verbose);
+    prepare();
+    let _ = chmod("/bin/sandbox_check", 0o755);
+    put(&format!("{PLACE}/read/program"), b"#!/bin/true\n");
+    let _ = chmod(&format!("{PLACE}/read/program"), 0o755);
+    check_errors(&mut checks);
+    check_files(&mut checks);
+    check_descriptors(&mut checks);
+    check_setuid(&mut checks);
+    check_processes(&mut checks);
+    check_end(&mut checks);
+    check_limits(&mut checks);
+    check_network(&mut checks);
+    check_terminals(&mut checks);
+    check_nested(&mut checks);
+    clean();
+    checks.finish()
+}
+
+ristux_userland::program_main!(main);

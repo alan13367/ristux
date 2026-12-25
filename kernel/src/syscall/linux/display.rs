@@ -14,7 +14,6 @@ use crate::{
     drivers::display::{CONNECTOR, CRTC, Display, ENCODER, LONGEST},
     fs::{File, special::Special},
     memory::uaccess,
-    process,
     sched::{self, Event},
 };
 
@@ -101,7 +100,7 @@ fn answer(display: &Display, waits: bool, request: u64, argp: usize) -> Result<u
         // Those for planes and for changes of everything at once.
         0x4010_640d => Err(EOPNOTSUPP),
         // Otherwise, whoever got the file from another program could keep the screen for ever.
-        0x641e | 0x641f if process::current_euid() != 0 => Err(EACCES),
+        0x641e | 0x641f if !files::user().may_administer() => Err(EACCES),
         0x641e => picture::become_master(display.console, display.id)
             .map(|()| 0)
             .map_err(files::errno),

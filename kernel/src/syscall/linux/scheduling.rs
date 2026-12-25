@@ -53,7 +53,7 @@ fn threads(which: i32, who: i32) -> Result<Vec<FoundThread>, i64> {
 }
 
 fn is_root() -> bool {
-    process::current_euid() == 0
+    files::user().may_administer()
 }
 
 /// Whether a thread may get a better nice value than it has.

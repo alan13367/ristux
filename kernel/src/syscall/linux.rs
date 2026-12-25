@@ -10,6 +10,7 @@ mod display;
 mod files;
 mod input;
 mod interfaces;
+mod sandboxes;
 mod scheduling;
 mod signals;
 mod sockets;
@@ -258,6 +259,14 @@ pub const NR_pwritev2: u64 = 328;
 pub const NR_close_range: u64 = 436;
 pub const NR_faccessat2: u64 = 439;
 pub const NR_ristux_thread_create: u64 = 451;
+// Far above those of Linux, which adds new ones all the time.
+pub const NR_sandbox_create: u64 = 4096;
+pub const NR_sandbox_limit: u64 = 4097;
+pub const NR_sandbox_allow: u64 = 4098;
+pub const NR_sandbox_replace: u64 = 4099;
+pub const NR_sandbox_enter: u64 = 4100;
+pub const NR_sandbox_end: u64 = 4101;
+pub const NR_sandbox_usage: u64 = 4102;
 
 /// `siginfo_t`.
 const SIGINFO_SIZE: usize = 128;
@@ -541,6 +550,15 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
             a3 as usize,
             a4 as usize,
         ),
+        NR_sandbox_create => sandboxes::create(),
+        NR_sandbox_limit => sandboxes::limit(a0 as usize, a1 as u32, a2),
+        NR_sandbox_allow => {
+            sandboxes::allow(a0 as usize, a1 as i32, a2 as usize, a3 as u32, a4 as i32)
+        }
+        NR_sandbox_replace => sandboxes::replace(a0 as usize, a1 as usize, a2 as usize),
+        NR_sandbox_enter => sandboxes::enter(a0 as usize),
+        NR_sandbox_end => sandboxes::end(a0 as usize),
+        NR_sandbox_usage => sandboxes::usage(a0 as usize, a1 as usize, a2 as usize),
         NR_fork => clone_fork_child(frame, frame.rsp, None, false, false),
         NR_vfork => clone_fork_child(frame, frame.rsp, None, true, true),
         NR_execve => linux_execve(frame, a0 as usize, a1 as usize, a2 as usize),
@@ -802,7 +820,7 @@ fn linux_uname(buf_ptr: usize) -> Result<u64, i64> {
 }
 
 fn linux_sethostname(name_ptr: usize, len: usize) -> Result<u64, i64> {
-    if process::current_euid() != 0 {
+    if !files::user().may_administer() {
         return Err(EPERM);
     }
     if len == 0 || len > HOSTNAME_MAX {
@@ -818,7 +836,7 @@ fn linux_sethostname(name_ptr: usize, len: usize) -> Result<u64, i64> {
 }
 
 fn linux_reboot(magic1: u32, magic2: u32, cmd: u32) -> Result<u64, i64> {
-    if process::current_euid() != 0 {
+    if !files::user().may_administer() {
         return Err(EPERM);
     }
     crate::power::reboot_syscall(magic1, magic2, cmd)
@@ -1558,7 +1576,7 @@ fn linux_clock_settime(clock_id: i32, tp: usize) -> Result<u64, i64> {
 fn set_wall_clock(nanos: u64) -> Result<u64, i64> {
     /// Later times do not fit into the numbers of the kernel.
     const LAST: u64 = i64::MAX as u64 / 2;
-    if !files::user().is_superuser() {
+    if !files::user().may_administer() {
         return Err(EPERM);
     }
     if nanos > LAST || !crate::time::set_wall_clock(nanos) {
@@ -1703,7 +1721,7 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
             Ok(0)
         }
         RISTUX_SET_KEYMAP if is_console => {
-            if !files::user().is_superuser() {
+            if !files::user().may_administer() {
                 return Err(EPERM);
             }
             let input = uaccess::read_array::<{ KEYMAP_NAME_SIZE }>(argp)?;
@@ -1722,7 +1740,7 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
         }
         BLKROSET => {
             let disk = disk()?;
-            if !files::user().is_superuser() {
+            if !files::user().may_administer() {
                 return Err(EACCES);
             }
             disk.set_read_only(uaccess::read_array::<4>(argp)? != [0; 4]);

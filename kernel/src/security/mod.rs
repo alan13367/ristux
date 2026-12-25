@@ -1,3 +1,9 @@
+//! Users and their rights.
+
+pub mod sandbox;
+
+use sandbox::SandboxId;
+
 pub type UserId = u32;
 pub type GroupId = u32;
 
@@ -18,6 +24,8 @@ pub struct Credentials {
     pub sgid: GroupId,
     pub groups: [GroupId; MAX_GROUPS],
     pub group_count: usize,
+    /// The innermost sandbox in which the program is. It can be gone.
+    pub sandbox: Option<SandboxId>,
 }
 
 pub const SETUID: u16 = 0o4000;
@@ -54,6 +62,7 @@ impl Credentials {
             sgid: ROOT_GID,
             groups: [ROOT_GID; MAX_GROUPS],
             group_count: 1,
+            sandbox: None,
         }
     }
 
@@ -67,11 +76,18 @@ impl Credentials {
             sgid: gid,
             groups: [gid; MAX_GROUPS],
             group_count: 1,
+            sandbox: None,
         }
     }
 
     pub const fn is_superuser(&self) -> bool {
         self.euid == ROOT_UID
+    }
+
+    /// Whether the program may change the system itself, and not only files. In a sandbox
+    /// nobody may.
+    pub const fn may_administer(&self) -> bool {
+        self.is_superuser() && self.sandbox.is_none()
     }
 
     /// The user who started the program, without the rights that a setuid file
@@ -80,6 +96,15 @@ impl Credentials {
         self.euid = self.uid;
         self.egid = self.gid;
         self
+    }
+
+    /// Files from a sandbox must not give their rights to those outside who run them.
+    fn mode_for_files(&self, mode: u16, is_dir: bool) -> u16 {
+        if self.sandbox.is_some() && !is_dir {
+            mode & !(SETUID | SETGID)
+        } else {
+            mode
+        }
     }
 
     pub fn in_group(&self, group: GroupId) -> bool {
@@ -148,6 +173,7 @@ impl FileMetadata {
 
     /// Group and mode of something new in this directory.
     pub fn for_new(&self, creds: Credentials, mode: u16, is_dir: bool) -> (GroupId, u16) {
+        let mode = creds.mode_for_files(mode, is_dir);
         if self.mode.0 & SETGID == 0 {
             (creds.egid, mode)
         } else if is_dir {
@@ -158,7 +184,8 @@ impl FileMetadata {
     }
 
     /// The mode that `chmod` sets, or nothing if it is not allowed.
-    pub fn after_chmod(&self, creds: Credentials, mode: u16) -> Option<u16> {
+    pub fn after_chmod(&self, creds: Credentials, mode: u16, is_dir: bool) -> Option<u16> {
+        let mode = creds.mode_for_files(mode, is_dir);
         if creds.is_superuser() {
             Some(mode)
         } else if creds.euid != self.owner {
@@ -193,6 +220,7 @@ impl FileMetadata {
 
 pub fn init() {
     self_test();
+    sandbox::self_test();
 }
 
 pub fn self_test() {
@@ -218,8 +246,8 @@ pub fn self_test() {
             && !shared.can_remove(&executable, other)
             && shared.for_new(user, 0o644, false) == (50, 0o644)
             && shared.for_new(user, 0o755, true) == (50, 0o2755)
-            && executable.after_chmod(other, 0o777).is_none()
-            && executable.after_chmod(user, 0o4755) == Some(0o4755)
+            && executable.after_chmod(other, 0o777, false).is_none()
+            && executable.after_chmod(user, 0o4755, false) == Some(0o4755)
             && !executable.can_chown(user, 1001, u32::MAX)
             && !executable.can_chown(user, u32::MAX, 1001)
             && executable.can_chown(user, 1000, 1000)

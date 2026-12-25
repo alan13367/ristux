@@ -279,7 +279,7 @@ impl Network {
                         port: segment.source,
                     },
                 };
-                self.tcp.receive(route, &segment, now);
+                self.tcp.receive(route, &segment, card.is_none(), now);
             }
             Content::Udp {
                 from: source,
@@ -305,7 +305,7 @@ impl Network {
                     port: destination,
                 };
                 self.datagrams
-                    .receive_udp(from, to, is_for_all, hops, &payload);
+                    .receive_udp(from, to, is_for_all, card.is_none(), hops, &payload);
             }
             Content::Icmp(_) => {}
         }

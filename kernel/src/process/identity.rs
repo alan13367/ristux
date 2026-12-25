@@ -143,7 +143,10 @@ pub fn set_current_regid(real: Option<u32>, effective: Option<u32>) -> Result<()
 /// Process group and session of a process, or of the current one.
 pub fn group_and_session(pid: Pid) -> Option<(Pid, Pid)> {
     let pid = if pid == 0 { current_pid()? } else { pid };
-    with_table(|table| table.get(pid).map(|process| (process.pgrp, process.sid)))
+    with_table(|table| {
+        let process = table.get_visible(pid)?;
+        Some((process.pgrp, process.sid))
+    })
 }
 
 pub fn set_current_resgid(

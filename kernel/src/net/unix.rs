@@ -4,6 +4,7 @@
 //! Every socket has a queue of what it has received, and a connected one knows the
 //! queue of the other. Nobody holds the locks of two queues or two sockets at once.
 
+use crate::security::sandbox::SandboxId;
 use alloc::{
     collections::VecDeque,
     string::String,
@@ -58,7 +59,8 @@ pub enum Address {
 pub enum Key {
     /// Device and number of the file.
     Node(u64, u64),
-    Abstract(Vec<u8>),
+    /// Each sandbox has its own names.
+    Abstract(Option<SandboxId>, Vec<u8>),
 }
 
 /// The program at one end of a connection, when it was made.

@@ -280,15 +280,22 @@ fn read_length(ptr: usize) -> Result<usize, i64> {
 fn find_unix(address: &unix::Address) -> Result<Arc<unix::Socket>, i64> {
     let key = match address {
         unix::Address::Unnamed => return Err(EINVAL),
-        unix::Address::Abstract(name) => unix::Key::Abstract(name.clone()),
+        unix::Address::Abstract(name) => {
+            unix::Key::Abstract(process::current_sandbox(), name.clone())
+        }
         unix::Address::Path(path) => {
             let target = files::Target::relative(path.clone());
             let stat = fs::stat(target.at(), true, files::user()).map_err(files::errno)?;
             if stat.info.kind != NodeKind::Socket {
                 return Err(ECONNREFUSED);
             }
-            fs::check_access(target.at(), &[Access::Write], true, files::user())
-                .map_err(files::errno)?;
+            fs::check_access(target.at(), &[Access::Write], true, files::user()).map_err(
+                |err| match err {
+                    // Out of reach in a sandbox. Programs do not expect that here.
+                    VfsError::ReadOnly => EACCES,
+                    err => files::errno(err),
+                },
+            )?;
             unix::Key::Node(stat.device, stat.info.ino)
         }
     };
@@ -319,11 +326,14 @@ pub(super) fn socket(domain: i32, kind: i32, protocol: i32) -> Result<u64, i64> 
                 (SOCK_DGRAM, 0 | IPPROTO_UDP) => SocketType::Datagram,
                 (SOCK_DGRAM, IPPROTO_ICMP) => SocketType::Ping,
                 // These see the messages for others.
-                (SOCK_RAW, _) if process::current_euid() != 0 => return Err(EPERM),
+                (SOCK_RAW, _) if !files::user().may_administer() => return Err(EPERM),
                 (SOCK_RAW, IPPROTO_ICMP) => SocketType::RawIcmp,
                 _ => return Err(EPROTONOSUPPORT),
             };
-            Special::Internet(Arc::new(Socket::new(kind).map_err(errno)?))
+            {
+                let socket = Socket::new(kind, process::current_sandbox()).map_err(errno)?;
+                Special::Internet(Arc::new(socket))
+            }
         }
         AF_UNIX => return Err(EPROTONOSUPPORT),
         _ => return Err(EAFNOSUPPORT),
@@ -378,7 +388,9 @@ fn bind_unix(socket: &Arc<unix::Socket>, address: unix::Address) -> Result<(), i
     }
     let key = match &address {
         unix::Address::Unnamed => return Err(EINVAL),
-        unix::Address::Abstract(name) => unix::Key::Abstract(name.clone()),
+        unix::Address::Abstract(name) => {
+            unix::Key::Abstract(process::current_sandbox(), name.clone())
+        }
         unix::Address::Path(path) => {
             let target = files::Target::relative(path.clone());
             let context = process::file_context();

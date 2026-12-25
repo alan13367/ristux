@@ -4,7 +4,8 @@ Ristux is a general-purpose system whose special strength is coding, by people a
 by the agents that work for them. This document says what that means for the
 operating system. The order of work is in [roadmap.md](roadmap.md#the-agent-track).
 
-**Nothing described here exists yet.** This is the design.
+Sandboxes exist, apart from their changes and record, and so does a Yawl that runs on
+Ristux. The rest is a design.
 
 ## The idea
 
@@ -48,10 +49,24 @@ overlayfs of Linux. A sandbox holds a process and everything that it starts:
 
 Any user can create one without root. Rights can only shrink, and a sandbox can
 contain others, which suits subagents. A program holds it as a file descriptor, so
-that `poll` and `epoll` report its end. On the command line it could look like this:
+that `poll` and `epoll` report its end.
+
+Members, limits, files, and the network are done. The calls and their rules are in
+[abi.md](abi.md#sandboxes), and the command is:
 
 ```sh
-sandbox run --write . --net none --memory 4G --time 10m -- cargo test
+sandbox run --write . --memory 4G --time 10m -- cargo test
+```
+
+It can read the programs and settings of the system, and nothing of the home directory
+unless that is given. It has an empty `/tmp` of its own, no network, and no variables that
+look like keys. Everything that the command started ends with it. Starting it takes a few
+milliseconds. `sandbox --help` has the options.
+
+A share of the processors, addresses for the network, changes, and the record are missing.
+The last two could look like this:
+
+```sh
 sandbox run --layer try1 --write . -- sh ./risky.sh
 sandbox changes try1        # what would change, as a list or a diff
 sandbox apply try1          # or: sandbox drop try1
@@ -66,7 +81,12 @@ of its own, without copying it.
 is written in Rust, uses blocking I/O, and calls about 20 functions of `libc`, so
 porting it is realistic. It has no permission layer, and says so. Here the system
 supplies one: Yawl starts all commands in one place, which can put them into a
-sandbox.
+sandbox. That needs a small change in Yawl, which is not made yet. Until then, all of Yawl
+can run in one, where its commands can reach the network and its keys, but no other files:
+
+```sh
+sandbox run --write . --write ~/.yawl --net all -- yawl
+```
 
 What it needs from Ristux:
 

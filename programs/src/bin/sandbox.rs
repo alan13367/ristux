@@ -1,0 +1,551 @@
+//! Runs a command that can only use what it was given.
+
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    fs, io,
+    os::{
+        fd::{AsRawFd, IntoRawFd},
+        unix::{
+            fs::DirBuilderExt,
+            process::{CommandExt, ExitStatusExt},
+        },
+    },
+    path::{Component, Path, PathBuf},
+    process::{Child, Command, ExitCode, ExitStatus},
+    sync::atomic::{AtomicI32, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+use ristux_programs::{
+    args::{self, Known},
+    describe, path,
+    sandbox::{self, Limit, READ, RUN, Sandbox, WRITE},
+};
+
+const KNOWN: Known = Known {
+    short: "r:w:x:n:m:d:p:t:e:uh",
+    long: &[
+        ("read=", 'r'),
+        ("write=", 'w'),
+        ("hide=", 'x'),
+        ("net=", 'n'),
+        ("memory=", 'm'),
+        ("disk=", 'd'),
+        ("processes=", 'p'),
+        ("time=", 't'),
+        ("env=", 'e'),
+        ("usage", 'u'),
+        ("help", 'h'),
+    ],
+    stops_early: true,
+};
+
+const HELP: &str = "\
+Usage: sandbox run [OPTION]... [--] COMMAND [ARGUMENT]...
+Run a command that can only use what it was given. Everything that it starts ends
+with it, or at the latest with this program.
+
+  -r, --read=PATH      a file or directory that it can read, and start programs from
+  -w, --write=PATH     one that it can also change
+  -x, --hide=PATH      something in these that does not exist for it
+  -n, --net=none|all   without a network, its programs only reach each other. This is
+                       the usual setting.
+  -m, --memory=SIZE    most memory, as in 512M or 4G
+  -d, --disk=SIZE      how much it may add to the disk
+  -p, --processes=N    most processes and threads
+  -t, --time=TIME      end it after this time, as in 90, 10m, or 2h
+  -e, --env=NAME       pass on a variable that looks like a secret
+  -u, --usage          say at the end what it has used
+
+It can always read the programs and settings of the system. It has a /tmp of its own,
+which is empty and goes with it, unless /tmp itself is given to it. The working
+directory stays the same if the command can see it, and is /tmp if not. Variables whose
+names have KEY, TOKEN, SECRET, PASSWORD, or CREDENTIAL in them are not passed on.
+
+The status is that of the command, 124 if the time was over, 125 if the sandbox could not
+be made, 126 if the command could not be started, and 127 if it was not found.
+";
+
+/// What every command can read, as far as it is there.
+const SYSTEM: [&str; 7] = ["/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc", "/proc"];
+/// Not even root needs these in a sandbox.
+const SECRETS: [&str; 2] = ["/etc/shadow", "/etc/ssh"];
+const DEVICES: [&str; 8] = [
+    "/dev/null",
+    "/dev/zero",
+    "/dev/full",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/tty",
+    "/dev/ptmx",
+    "/dev/pts",
+];
+/// Links to what a program has open, which it can use in any case.
+const LINKS: [&str; 4] = ["/dev/fd", "/dev/stdin", "/dev/stdout", "/dev/stderr"];
+const SECRET_WORDS: [&str; 5] = ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"];
+
+const COMMON: &str = "/tmp";
+
+const TIME_OVER: u8 = 124;
+const FAILED: u8 = 125;
+const NOT_STARTED: u8 = 126;
+const NOT_FOUND: u8 = 127;
+
+/// How long the programs may take to go when they are ended.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// Where the handler of signals writes to.
+static WAKES: AtomicI32 = AtomicI32::new(-1);
+
+type Result<T> = std::result::Result<T, String>;
+
+#[derive(Default)]
+struct Wanted {
+    /// Paths with their rights, in the order in which they were given.
+    paths: Vec<(PathBuf, usize)>,
+    has_network: bool,
+    memory: Option<u64>,
+    disk: Option<u64>,
+    processes: Option<u64>,
+    time: Option<Duration>,
+    variables: Vec<OsString>,
+    shows_usage: bool,
+    command: Vec<OsString>,
+}
+
+fn main() -> ExitCode {
+    let mut args = args::all().into_iter();
+    match args.next().as_deref() {
+        Some(b"run") => {}
+        Some(b"-h" | b"--help") => {
+            print!("{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        _ => {
+            eprintln!("Usage: sandbox run [OPTION]... [--] COMMAND [ARGUMENT]...");
+            eprintln!("Try 'sandbox --help' for more information.");
+            return ExitCode::from(FAILED);
+        }
+    }
+    let result = parse(args).and_then(|wanted| match wanted {
+        Some(wanted) => run(&wanted),
+        None => {
+            print!("{HELP}");
+            Ok(0)
+        }
+    });
+    ExitCode::from(result.unwrap_or_else(|err| {
+        eprintln!("sandbox: {err}");
+        FAILED
+    }))
+}
+
+/// Nothing if only the help is wanted.
+fn parse(args: impl IntoIterator<Item = Vec<u8>>) -> Result<Option<Wanted>> {
+    let found = KNOWN.parse(args)?;
+    let mut wanted = Wanted::default();
+    for (letter, value) in found.options {
+        let value = value.unwrap_or_default();
+        let text = String::from_utf8_lossy(&value);
+        let wrong = |what: &str| format!("{what}: '{text}'");
+        let size = || size(&text).ok_or_else(|| wrong("not a size"));
+        match letter {
+            'r' => wanted.paths.push((path(&value), READ | RUN)),
+            'w' => wanted.paths.push((path(&value), READ | WRITE | RUN)),
+            'x' => wanted.paths.push((path(&value), 0)),
+            'n' => {
+                wanted.has_network = match &*text {
+                    "none" => false,
+                    "all" => true,
+                    _ => return Err(wrong("the network can be none or all, and not")),
+                }
+            }
+            'm' => wanted.memory = Some(size()?),
+            'd' => wanted.disk = Some(size()?),
+            'p' => {
+                let number = text.parse().ok().filter(|number| *number > 0);
+                wanted.processes = Some(number.ok_or_else(|| wrong("not a number"))?);
+            }
+            't' => wanted.time = Some(duration(&text).ok_or_else(|| wrong("not a time"))?),
+            'e' => wanted.variables.push(path(&value).into_os_string()),
+            'u' => wanted.shows_usage = true,
+            _ => return Ok(None),
+        }
+    }
+    let words = found.rest.iter();
+    wanted.command = words.map(|word| path(word).into_os_string()).collect();
+    if wanted.command.is_empty() {
+        return Err("there is no command to run".into());
+    }
+    Ok(Some(wanted))
+}
+
+/// Bytes, with K, M, G, or T for powers of 1024.
+fn size(text: &str) -> Option<u64> {
+    let digits = text.trim_end_matches(|char: char| !char.is_ascii_digit());
+    let shift = match &text[digits.len()..] {
+        "" | "B" => 0,
+        "K" | "KiB" | "k" => 10,
+        "M" | "MiB" | "m" => 20,
+        "G" | "GiB" | "g" => 30,
+        "T" | "TiB" | "t" => 40,
+        _ => return None,
+    };
+    digits.parse::<u64>().ok()?.checked_mul(1 << shift)
+}
+
+/// Seconds, or a number with s, m, h, or d.
+fn duration(text: &str) -> Option<Duration> {
+    let digits = text.trim_end_matches(|char: char| char.is_ascii_alphabetic());
+    let unit = match &text[digits.len()..] {
+        "" | "s" => 1.0,
+        "m" => 60.0,
+        "h" => 3600.0,
+        "d" => 86400.0,
+        _ => return None,
+    };
+    Duration::try_from_secs_f64(digits.parse::<f64>().ok()? * unit).ok()
+}
+
+/// The /tmp of the sandbox, which goes with it.
+struct Temporary(PathBuf);
+
+impl Temporary {
+    fn new() -> Result<Self> {
+        let parent = Path::new(COMMON);
+        let mut number = std::process::id();
+        loop {
+            let place = parent.join(format!("sandbox-{number}"));
+            match fs::DirBuilder::new().mode(0o700).create(&place) {
+                Ok(()) => return Ok(Self(place)),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    number = number.wrapping_add(1 << 22);
+                }
+                Err(err) => return Err(format!("{}: {}", place.display(), describe(&err))),
+            }
+        }
+    }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        // The command can have taken away its own rights.
+        if fs::remove_dir_all(&self.0).is_err() {
+            open_directories(&self.0);
+            if let Err(err) = fs::remove_dir_all(&self.0) {
+                eprintln!("sandbox: {}: {}", self.0.display(), describe(&err));
+            }
+        }
+    }
+}
+
+fn open_directories(place: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if !fs::symlink_metadata(place).is_ok_and(|data| data.is_dir()) {
+        return;
+    }
+    let _ = fs::set_permissions(place, fs::Permissions::from_mode(0o700));
+    for entry in fs::read_dir(place).into_iter().flatten().flatten() {
+        open_directories(&entry.path());
+    }
+}
+
+/// Allows a path, and each symbolic link that is at its end.
+fn allow(sandbox: &Sandbox, place: &Path, rights: usize) -> io::Result<()> {
+    let is_link = fs::symlink_metadata(place).is_ok_and(|data| data.is_symlink());
+    if is_link && rights != 0 {
+        sandbox.allow(place, READ, false)?;
+    }
+    sandbox.allow(place, rights, true)
+}
+
+fn prepare(wanted: &Wanted, temporary: Option<&Path>) -> Result<Sandbox> {
+    let sandbox = Sandbox::new().map_err(|err| describe(&err))?;
+    let usual = SYSTEM.iter().map(|place| (*place, READ | RUN));
+    let usual = usual.chain(DEVICES.iter().map(|place| (*place, READ | WRITE)));
+    let usual = usual.chain(SECRETS.iter().map(|place| (*place, 0)));
+    let usual = usual.map(|(place, rights)| (place, allow(&sandbox, Path::new(place), rights)));
+    let links = LINKS.iter();
+    let links = links.map(|place| (*place, sandbox.allow(Path::new(place), READ, false)));
+    for (place, result) in usual.chain(links) {
+        match result {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                return Err(format!("{place}: {}", describe(&err)));
+            }
+            _ => {}
+        }
+    }
+    let failed = |place: &Path| {
+        let place = place.display().to_string();
+        move |err: io::Error| format!("{place}: {}", describe(&err))
+    };
+    let all = READ | WRITE | RUN;
+    let common = Path::new(COMMON);
+    if let Some(temporary) = temporary {
+        sandbox
+            .replace(common, temporary)
+            .and_then(|()| sandbox.allow(temporary, all, true))
+            .map_err(failed(temporary))?;
+    }
+    for (place, rights) in &wanted.paths {
+        allow(&sandbox, place, *rights).map_err(failed(place))?;
+        // What is hidden needs not exist. Its directory does, so this cannot fail now.
+        let Ok(real) = fs::canonicalize(place) else {
+            continue;
+        };
+        // Its /tmp is another one, so this needs a place there.
+        if let Some(temporary) = temporary
+            && let Ok(inside) = real.strip_prefix(common)
+            && *rights != 0
+        {
+            let own = temporary.join(inside);
+            let result = make_place(&own, real.is_dir());
+            result
+                .and_then(|()| sandbox.replace(&own, &real))
+                .map_err(failed(place))?;
+        }
+    }
+    let mut limits = vec![
+        (Limit::Memory, wanted.memory),
+        (Limit::Disk, wanted.disk),
+        (Limit::Threads, wanted.processes),
+    ];
+    if !wanted.has_network {
+        limits.push((Limit::Network, Some(0)));
+    }
+    for (what, value) in limits {
+        if let Some(value) = value {
+            sandbox.limit(what, value).map_err(|err| describe(&err))?;
+        }
+    }
+    Ok(sandbox)
+}
+
+/// Creates a directory or an empty file, with everything above.
+fn make_place(place: &Path, is_directory: bool) -> io::Result<()> {
+    if place.exists() {
+        return Ok(());
+    }
+    if is_directory {
+        return fs::create_dir_all(place);
+    }
+    fs::create_dir_all(place.parent().unwrap_or(place))?;
+    fs::File::create(place).map(drop)
+}
+
+/// Whether the command can see a directory.
+fn is_visible(wanted: &Wanted, has_own_common: bool, place: &Path) -> bool {
+    let usual = SYSTEM.iter().map(|place| (PathBuf::from(place), READ));
+    let given = wanted.paths.iter();
+    let given = given.filter_map(|(path, rights)| Some((fs::canonicalize(path).ok()?, *rights)));
+    // The nearest rule counts, and the last one of these.
+    usual
+        .chain(given)
+        .filter(|(rule, _)| place.starts_with(rule))
+        .max_by_key(|(rule, _)| {
+            rule.components()
+                .filter(|c| *c != Component::RootDir)
+                .count()
+        })
+        .is_some_and(|(rule, rights)| {
+            // What is given above /tmp does not include what is in it.
+            let is_other = has_own_common && place.starts_with(COMMON) && !rule.starts_with(COMMON);
+            rights != 0 && !is_other
+        })
+}
+
+fn is_secret(name: &OsStr) -> bool {
+    let name = name.to_string_lossy().to_uppercase();
+    SECRET_WORDS.iter().any(|word| name.contains(word))
+}
+
+extern "C" fn wake(signal: libc::c_int) {
+    let byte = signal as u8;
+    // SAFETY: `write` may be called in a handler, and the byte is there.
+    unsafe {
+        libc::write(WAKES.load(Ordering::Relaxed), (&raw const byte).cast(), 1);
+    }
+}
+
+/// Waits until something can be read, or until a time. Returns whether it can.
+fn wait_until_readable(file: &impl AsRawFd, end: Option<Instant>) -> bool {
+    loop {
+        let timeout = match end {
+            // Rounded up, so that this does not turn around in the last millisecond.
+            Some(end) => {
+                let left = end.saturating_duration_since(Instant::now()).as_micros();
+                left.div_ceil(1000).min(i32::MAX as u128) as i32
+            }
+            None => -1,
+        };
+        let mut poll = libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: There is one structure.
+        match unsafe { libc::poll(&mut poll, 1, timeout) } {
+            1.. => return true,
+            0 if end.is_some_and(|end| Instant::now() >= end) => return false,
+            _ => {}
+        }
+    }
+}
+
+enum Outcome {
+    Ended(ExitStatus),
+    TimeOver,
+    Told(i32),
+}
+
+/// Waits for the command, a signal, or the end of its time.
+fn watch(mut child: Child, time: Option<Duration>) -> Result<Outcome> {
+    use std::io::Read;
+    let end = time.and_then(|time| Instant::now().checked_add(time));
+    let (mut reader, writer) = io::pipe().map_err(|err| describe(&err))?;
+    let writer = writer.into_raw_fd();
+    WAKES.store(writer, Ordering::Relaxed);
+    // SAFETY: The handler only writes to a pipe that stays open.
+    unsafe {
+        for signal in [libc::SIGTERM, libc::SIGHUP] {
+            libc::signal(signal, wake as *const () as libc::sighandler_t);
+        }
+    }
+    let waiter = thread::spawn(move || {
+        let status = child.wait();
+        wake(0);
+        status
+    });
+    if !wait_until_readable(&reader, end) {
+        return Ok(Outcome::TimeOver);
+    }
+    let mut byte = [0];
+    reader.read_exact(&mut byte).map_err(|err| describe(&err))?;
+    if byte[0] != 0 {
+        return Ok(Outcome::Told(byte[0].into()));
+    }
+    let status = waiter.join().map_err(|_| "the command got lost")?;
+    status.map(Outcome::Ended).map_err(|err| describe(&err))
+}
+
+fn run(wanted: &Wanted) -> Result<u8> {
+    let is_common = |(place, rights): &(PathBuf, usize)| {
+        *rights != 0 && fs::canonicalize(place).is_ok_and(|place| place == Path::new(COMMON))
+    };
+    let temporary = match wanted.paths.iter().any(is_common) {
+        true => None,
+        false => Some(Temporary::new()?),
+    };
+    let sandbox = prepare(wanted, temporary.as_ref().map(|temporary| &*temporary.0))?;
+    let mut command = Command::new(&wanted.command[0]);
+    command.args(&wanted.command[1..]);
+    if temporary.is_some() {
+        command.env("TMPDIR", COMMON);
+    }
+    for (name, _) in env::vars_os() {
+        if is_secret(&name) && !wanted.variables.contains(&name) {
+            command.env_remove(name);
+        }
+    }
+    let here = env::current_dir().and_then(fs::canonicalize);
+    let start = match here {
+        Ok(here) if is_visible(wanted, temporary.is_some(), &here) => here,
+        _ => PathBuf::from(COMMON),
+    };
+    let start = std::ffi::CString::new(start.into_os_string().into_encoded_bytes())
+        .map_err(|_| "a bad working directory")?;
+    let start_time = Instant::now();
+    // SAFETY: This only makes system calls.
+    let child = unsafe {
+        let entered = &raw const sandbox as usize;
+        command.pre_exec(move || {
+            // Files that this program got by mistake are not for the command.
+            sandbox::close_for_next_program(3)?;
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            (*(entered as *const Sandbox)).enter()?;
+            match libc::chdir(start.as_ptr()) {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            }
+        });
+        command.spawn()
+    };
+    let child = match child {
+        Ok(child) => child,
+        Err(err) => {
+            let name = wanted.command[0].to_string_lossy();
+            eprintln!("sandbox: cannot run {name}: {}", describe(&err));
+            return Ok(match err.kind() {
+                io::ErrorKind::NotFound => NOT_FOUND,
+                _ => NOT_STARTED,
+            });
+        }
+    };
+    // The command decides what keys such as Ctrl-C do.
+    // SAFETY: Ignoring signals needs no memory.
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        libc::signal(libc::SIGQUIT, libc::SIG_IGN);
+    }
+    let outcome = watch(child, wanted.time);
+    // Also what the command has left running.
+    let _ = sandbox.end();
+    if !wait_until_readable(&sandbox, Some(Instant::now() + PATIENCE)) {
+        eprintln!("sandbox: some programs do not end");
+    }
+    let usage = sandbox.usage().map_err(|err| describe(&err))?;
+    let status = match outcome? {
+        Outcome::Ended(status) => {
+            let is_full = wanted.memory.is_some_and(|most| usage.most_memory > most);
+            if is_full && status.signal() == Some(libc::SIGKILL) {
+                eprintln!("sandbox: the command needed more memory than it may have");
+            }
+            status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8
+        }
+        Outcome::TimeOver => {
+            eprintln!("sandbox: the time of the command is over");
+            TIME_OVER
+        }
+        Outcome::Told(signal) => 128 + signal as u8,
+    };
+    if wanted.shows_usage {
+        eprintln!(
+            "time {:.2} s, CPU {:.2} s, memory {:.1} MiB, disk {:.1} MiB, processes {}",
+            start_time.elapsed().as_secs_f64(),
+            usage.runtime as f64 / 1e9,
+            usage.most_memory as f64 / 1048576.0,
+            usage.disk as f64 / 1048576.0,
+            usage.most_threads
+        );
+    }
+    Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_and_times() {
+        assert_eq!(size("4G"), Some(4 << 30));
+        assert_eq!(size("100"), Some(100));
+        assert_eq!(size("1X"), None);
+        assert_eq!(size("G"), None);
+        assert_eq!(size("99999999T"), None);
+        assert_eq!(duration("1.5m"), Some(Duration::from_secs(90)));
+        assert_eq!(duration("90"), Some(Duration::from_secs(90)));
+        assert_eq!(duration("-1"), None);
+        assert_eq!(duration("m"), None);
+    }
+
+    #[test]
+    fn secrets() {
+        assert!(is_secret(OsStr::new("OPENAI_API_KEY")));
+        assert!(is_secret(OsStr::new("github_token")));
+        assert!(!is_secret(OsStr::new("PATH")));
+    }
+}

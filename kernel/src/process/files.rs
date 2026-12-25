@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use super::{Pid, Process, with_current, with_current_read, with_table};
 use crate::{
     fs::{self, File, FsResult, Terminal, VfsError},
-    security::Credentials,
+    security::{Credentials, sandbox::SandboxId},
 };
 
 /// The files that a process has open, sorted by descriptor number.
@@ -171,6 +171,16 @@ pub fn file_context() -> FileContext {
 
 pub fn current_credentials() -> Credentials {
     file_context().credentials
+}
+
+/// The same as `current_credentials`, but may be called with the file system locked.
+pub fn current_credentials_only() -> Credentials {
+    with_current_read(|process| process.credentials).unwrap_or(Credentials::root())
+}
+
+/// The innermost sandbox of the current program. May be called with the file system locked.
+pub fn current_sandbox() -> Option<SandboxId> {
+    with_current_read(|process| process.credentials.sandbox).flatten()
 }
 
 pub fn set_root(directory: File) {

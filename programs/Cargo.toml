@@ -27,5 +27,8 @@ panic = "abort"
 opt-level = 3
 strip = true
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("ristux"))'] }
+
 [workspace]
 members = ["desktop", "drawing", "git", "regex", "settings", "shell", "terminal", "toolkit", "window"]

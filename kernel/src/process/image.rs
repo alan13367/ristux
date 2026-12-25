@@ -191,10 +191,12 @@ pub fn load(
         path = interpreter;
         args = script_args;
     };
-    if metadata.mode.0 & security::SETUID != 0 {
+    // In a sandbox nobody gets more rights.
+    let is_free = credentials.sandbox.is_none();
+    if is_free && metadata.mode.0 & security::SETUID != 0 {
         credentials.euid = metadata.owner;
     }
-    if metadata.mode.0 & security::SETGID != 0 {
+    if is_free && metadata.mode.0 & security::SETGID != 0 {
         credentials.egid = metadata.group;
     }
     credentials.suid = credentials.euid;
@@ -202,6 +204,9 @@ pub fn load(
 
     let memory = Memory::new(AddressSpace::new().map_err(|_| ExecError::OutOfMemory)?);
     memory.change(|space| space.limits = limits.memory());
+    if let Some(sandbox) = credentials.sandbox {
+        memory.join(sandbox.place());
+    }
     let start = fill(&memory, &file, &args, env, limits.stack_len())?;
     Ok(Image {
         // A script has its own name, and not that of the program that runs it.

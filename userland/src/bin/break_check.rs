@@ -25,7 +25,7 @@ const SIGKILL: u8 = 9;
 const PATIENCE: u64 = 120_000;
 
 /// The programs, with those first that notice most calls soon.
-const PROGRAMS: [&[&str]; 7] = [
+const PROGRAMS: [&[&str]; 8] = [
     &["sys_check", "-f"],
     &["fs_check"],
     &["perm_check"],
@@ -33,6 +33,7 @@ const PROGRAMS: [&[&str]; 7] = [
     &["tty_check"],
     &["ipc_check"],
     &["proc_check"],
+    &["sandbox_check"],
 ];
 
 fn start(args: &[&str], number: usize, output: [i32; 2]) -> isize {

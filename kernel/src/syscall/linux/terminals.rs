@@ -107,7 +107,9 @@ fn switch(terminal: Terminal, request: u64, argp: usize) -> Result<u64, i64> {
             write_bytes(argp, state.as_flattened())
         }
         _ => {
-            if !process::is_own_terminal(terminal) && !files::user().is_superuser() {
+            let user = files::user();
+            let is_own = process::is_own_terminal(terminal) && user.sandbox.is_none();
+            if !is_own && !user.may_administer() {
                 return Err(EPERM);
             }
             let number = argp

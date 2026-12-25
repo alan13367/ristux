@@ -18,6 +18,7 @@ use alloc::{
 };
 
 mod contents;
+mod fences;
 mod notices;
 
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -43,7 +44,7 @@ use crate::{
     process::{self, OpenPlace, Pid, TerminalUse},
     sched::{self, Event},
     security,
-    security::{Access, Credentials, FileMetadata},
+    security::{Access, Credentials, FileMetadata, sandbox::SandboxId},
     sound,
     storage::{
         block::{self, BlockError},
@@ -54,6 +55,8 @@ use crate::{
 };
 
 pub use contents::{MappedFile, map_file, open_program, write_changes};
+use fences::Reach;
+pub use fences::{ALL, add_fence, allow, remove_fence, swap};
 pub use notices::Notices;
 use notices::{Name, Watcher};
 
@@ -171,6 +174,22 @@ struct Place {
     name: String,
     /// What has that name, if anything.
     node: Option<NodeRef>,
+    /// What the program may do in its sandbox with the directory, and with the file.
+    dir_reach: Reach,
+    reach: Reach,
+}
+
+impl Place {
+    /// A path that ends without a name.
+    fn here(node: NodeRef, reach: Reach) -> Self {
+        Self {
+            dir: node,
+            name: String::new(),
+            node: Some(node),
+            dir_reach: reach,
+            reach,
+        }
+    }
 }
 
 struct OpenFile {
@@ -335,6 +354,8 @@ pub struct Vfs {
     seals: BTreeMap<NodeRef, u32>,
     /// The directory of these files. No path leads there.
     nameless: Option<NodeRef>,
+    /// The rules of all sandboxes.
+    fences: BTreeMap<SandboxId, fences::Fence>,
     /// What must be dropped after the lock is free again.
     unused: Vec<Arc<process::Memory>>,
 }
@@ -478,6 +499,7 @@ impl Vfs {
             last_cookie: 0,
             seals: BTreeMap::new(),
             nameless: None,
+            fences: BTreeMap::new(),
             unused: Vec::new(),
             ptys: Vec::new(),
         };
@@ -571,7 +593,7 @@ impl Vfs {
         if node == self.root {
             return Err(VfsError::Busy);
         }
-        mount.path = self.directory_path(node, self.root)?;
+        mount.path = self.directory_path(node, self.root, Credentials::root())?;
         mount.covers = Some(node);
         self.add_mount(mount);
         Ok(())
@@ -671,16 +693,29 @@ impl Vfs {
             Some(root) => self.open_node(root)?,
             None => self.root,
         };
+        let fences = self.fences(user)?;
         let mut here = match at.base {
             _ if at.path.starts_with('/') => root,
+            Some(base) if at.path.is_empty() => {
+                let node = self.open_node(base)?;
+                let reach = self.reach_of_open(&fences, base)?;
+                if !reach.is_visible() {
+                    return Err(VfsError::NotFound);
+                }
+                return Ok(Place::here(node, reach));
+            }
             Some(base) => self.open_node(base)?,
             None => self.root,
         };
+        let mut reach = self.reach(&fences, here)?;
         let mut rest = Vec::new();
         push_names(&mut rest, at.path)?;
         let mut wants_dir = must_be_directory(at.path);
         let mut links = 0;
         while let Some(name) = rest.pop() {
+            if !reach.is_visible() {
+                return Err(VfsError::NotFound);
+            }
             let info = self.info(here)?;
             if !info.is_dir() {
                 return Err(VfsError::NotDirectory);
@@ -690,7 +725,8 @@ impl Vfs {
             }
             if name == ".." {
                 if here != root {
-                    here = self.parent(here)?;
+                    here = self.parent_for(&fences, here)?;
+                    reach = self.reach(&fences, here)?;
                 }
                 continue;
             }
@@ -698,8 +734,12 @@ impl Vfs {
                 return Err(VfsError::NameTooLong);
             }
             let is_last = rest.is_empty();
-            let found = self.volume(here)?.lookup(here.ino, &name)?;
-            let node = found.map(|ino| self.mounted_on(NodeRef { ino, ..here }));
+            let child = self.child(&fences, here, &name)?;
+            let found_reach = self.reach_in(&fences, (here, reach), &name, child)?;
+            let node = child.map(|child| child.node);
+            if !found_reach.is_visible() {
+                return Err(VfsError::NotFound);
+            }
             let info = match node {
                 Some(node) => Some(self.info(node)?),
                 None if is_last => None,
@@ -720,6 +760,7 @@ impl Vfs {
                     here = place.with_file(|file| {
                         file.map_or(Ok(self.root), |file| self.open_node(file))
                     })??;
+                    reach = self.reach(&fences, here)?;
                     continue;
                 }
                 let target = self.volume(node)?.read_link(node.ino)?;
@@ -729,6 +770,7 @@ impl Vfs {
                 }
                 if target.starts_with('/') {
                     here = root;
+                    reach = self.reach(&fences, here)?;
                 }
                 wants_dir |= is_last && must_be_directory(target);
                 push_names(&mut rest, target)?;
@@ -742,18 +784,20 @@ impl Vfs {
                     dir: here,
                     name,
                     node,
+                    dir_reach: reach,
+                    reach: found_reach,
                 });
             }
             here = node.ok_or(VfsError::NotFound)?;
+            reach = found_reach;
         }
-        if !at.path.is_empty() && !self.info(here)?.is_dir() {
+        if !reach.is_visible() {
+            return Err(VfsError::NotFound);
+        }
+        if !self.info(here)?.is_dir() {
             return Err(VfsError::NotDirectory);
         }
-        Ok(Place {
-            dir: here,
-            name: String::new(),
-            node: Some(here),
-        })
+        Ok(Place::here(here, reach))
     }
 
     fn parent(&self, mut node: NodeRef) -> FsResult<NodeRef> {
@@ -776,13 +820,19 @@ impl Vfs {
     }
 
     /// The present path of a directory below `root`, even if it was renamed.
-    fn directory_path(&self, mut node: NodeRef, root: NodeRef) -> FsResult<String> {
+    fn directory_path(
+        &self,
+        mut node: NodeRef,
+        root: NodeRef,
+        user: Credentials,
+    ) -> FsResult<String> {
+        let fences = self.fences(user)?;
         let mut names = Vec::new();
         while node != root {
             if node == self.root {
                 return Err(VfsError::NotFound);
             }
-            let mut inner = node;
+            let mut inner = fences.step_out(node);
             while self.is_mount_root(inner) {
                 inner = self
                     .mount_ref(inner.mount)?
@@ -817,6 +867,9 @@ impl Vfs {
         if place.node.is_some() {
             return Err(VfsError::AlreadyExists);
         }
+        if !place.dir_reach.allows(fences::WRITE) || !place.reach.allows(fences::WRITE) {
+            return Err(VfsError::ReadOnly);
+        }
         let dir = self.info(place.dir)?;
         if dir.links == 0 {
             // It was removed while somebody works in it.
@@ -832,6 +885,12 @@ impl Vfs {
     fn check_removal(&self, place: &Place, user: Credentials) -> FsResult<(NodeRef, NodeInfo)> {
         let node = place.node.ok_or(VfsError::NotFound)?;
         if place.name.is_empty() || self.is_mount_root(node) {
+            return Err(VfsError::Busy);
+        }
+        if !place.dir_reach.allows(fences::WRITE) {
+            return Err(VfsError::ReadOnly);
+        }
+        if self.is_fixed(&self.fences(user)?, place) {
             return Err(VfsError::Busy);
         }
         let info = self.info(node)?;
@@ -853,6 +912,9 @@ impl Vfs {
         user: Credentials,
     ) -> FsResult<NodeRef> {
         let dir = self.check_new_name(place, user)?;
+        if self.room(place.dir) == 0 {
+            return Err(VfsError::NoSpace);
+        }
         let is_dir = matches!(content, NewContent::Directory);
         let (group, mode) = dir.for_new(user, mode & 0o7777, is_dir);
         let node = NewNode {
@@ -934,7 +996,7 @@ impl Vfs {
         } else {
             self.check_new_name(&to, user)?;
         }
-        if from.dir.mount != to.dir.mount {
+        if from.dir.mount != to.dir.mount || !from.reach.covers(to.dir_reach) {
             return Err(VfsError::CrossDevice);
         }
         if info.is_dir() && from.dir != to.dir {
@@ -964,13 +1026,15 @@ impl Vfs {
     }
 
     fn link(&mut self, old: At, new: At, follow: bool, user: Credentials) -> FsResult<()> {
-        let old = self.find(old, follow, user)?;
+        let old = self.walk(old, follow, user)?;
+        let old_reach = old.reach;
+        let old = old.node.ok_or(VfsError::NotFound)?;
         let place = self.walk(new, false, user)?;
         self.check_new_name(&place, user)?;
         if must_be_directory(new.path) {
             return Err(VfsError::NotFound);
         }
-        if old.mount != place.dir.mount {
+        if old.mount != place.dir.mount || !old_reach.covers(place.dir_reach) {
             return Err(VfsError::CrossDevice);
         }
         // Nobody may keep a setuid program or a secret file of somebody else
@@ -997,7 +1061,7 @@ impl Vfs {
         let info = self.info(node)?;
         let mode = info
             .metadata
-            .after_chmod(user, mode & 0o7777)
+            .after_chmod(user, mode & 0o7777, info.is_dir())
             .ok_or(VfsError::NotOwner)?;
         self.volume_mut(node)?.set_mode(node.ino, mode)
     }
@@ -1084,6 +1148,13 @@ impl Vfs {
             NodeKind::Fifo | NodeKind::File | NodeKind::Device(_) => {}
         }
         let changes = options.write || options.truncate;
+        if changes && !place.reach.allows(fences::WRITE) {
+            return Err(VfsError::ReadOnly);
+        }
+        // A directory on the way to others shows only these.
+        if options.read && !info.is_dir() && !place.reach.allows(fences::READ) {
+            return Err(VfsError::PermissionDenied);
+        }
         let file = info.metadata;
         if !is_new
             && (options.read && !file.can_access(user, Access::Read)
@@ -1109,7 +1180,10 @@ impl Vfs {
         }
         let object = match info.kind {
             NodeKind::Device(DeviceKind::Ptmx) => Object::PtyMaster(self.add_pty(user)?),
-            NodeKind::Device(DeviceKind::PtySlave(pty)) => self.open_pty_slave(pty)?,
+            NodeKind::Device(DeviceKind::PtySlave(pty)) => {
+                self.check_pty(pty, user)?;
+                self.open_pty_slave(pty)?
+            }
             NodeKind::Device(DeviceKind::Input(number)) => {
                 return Err(VfsError::IsInput(number));
             }
@@ -1296,7 +1370,7 @@ impl Vfs {
     }
 
     fn add_pty(&mut self, user: Credentials) -> FsResult<usize> {
-        let index = put(&mut self.ptys, Pty::new());
+        let index = put(&mut self.ptys, Pty::new(user.sandbox));
         let owner = FileMetadata::new(user.euid, user.egid, 0o620);
         let device = DeviceKind::PtySlave(index);
         let added = self
@@ -1307,6 +1381,17 @@ impl Vfs {
             return Err(err);
         }
         Ok(index)
+    }
+
+    /// Programs in a sandbox only get the terminals that were made inside it.
+    fn check_pty(&self, index: usize, user: Credentials) -> FsResult<()> {
+        let maker = self.pty(index)?.sandbox;
+        match user.sandbox {
+            Some(own) if !maker.is_some_and(|maker| maker.is_within(own)) => {
+                Err(VfsError::PermissionDenied)
+            }
+            _ => Ok(()),
+        }
     }
 
     fn open_pty_slave(&mut self, index: usize) -> FsResult<Object> {
@@ -1643,15 +1728,27 @@ impl Vfs {
             return Err(VfsError::NotDirectory);
         };
         if self.file(handle)?.entries.is_none() {
+            let user = process::current_credentials_only();
+            let fences = self.fences(user)?;
+            let reach = self.reach(&fences, node)?;
             let mut entries = Vec::new();
-            for (name, ino) in [(".", node.ino), ("..", self.parent(node)?.ino)] {
+            let above = self.parent_for(&fences, node)?;
+            for (name, ino) in [(".", node.ino), ("..", above.ino)] {
                 entries.push(DirectoryEntry {
                     name: String::from(name),
                     ino,
                     kind: NodeKind::Directory,
                 });
             }
-            entries.extend(self.volume(node)?.list(node.ino)?);
+            let mut found = self.volume(node)?.list(node.ino)?;
+            if user.sandbox.is_some() {
+                found.retain(|entry| {
+                    let child = self.child(&fences, node, &entry.name).ok().flatten();
+                    let reach = self.reach_in(&fences, (node, reach), &entry.name, child);
+                    reach.is_ok_and(Reach::is_visible)
+                });
+            }
+            entries.extend(found);
             entries.sort_by(|a, b| a.name.cmp(&b.name));
             self.file_mut(handle)?.entries = Some(entries);
         }
@@ -2063,8 +2160,18 @@ fn memory_mount(source: &str, mode: u16) -> Mount {
 fn with_vfs<T>(f: impl FnOnce(&mut Vfs) -> T) -> T {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().expect("VFS used before initialization");
+    // What it adds to the volumes counts for the sandbox of the program.
+    let counted = if vfs.fences.is_empty() {
+        None
+    } else {
+        process::current_sandbox().map(|id| (id, vfs.used()))
+    };
     let result = f(vfs);
     vfs.forget_deleted();
+    if let Some((id, before)) = counted {
+        let after = vfs.used();
+        id.add_files(after.0 - before.0, after.1 - before.1);
+    }
     let unused = core::mem::take(&mut vfs.unused);
     drop(guard);
     drop(unused);
@@ -2618,7 +2725,8 @@ impl File {
     pub fn directory_path(&self, root: Option<&File>) -> FsResult<String> {
         with_vfs(|vfs| {
             let root = root.map_or(Ok(vfs.root), |root| vfs.open_node(root))?;
-            vfs.directory_path(vfs.open_node(self)?, root)
+            let user = process::current_credentials_only();
+            vfs.directory_path(vfs.open_node(self)?, root, user)
         })
     }
 
@@ -2675,7 +2783,8 @@ impl File {
             if Some(*dir) == vfs.nameless {
                 return Ok(format!("/{name} (deleted)"));
             }
-            let mut path = vfs.directory_path(*dir, vfs.root)?;
+            let user = process::current_credentials_only();
+            let mut path = vfs.directory_path(*dir, vfs.root, user)?;
             if !path.ends_with('/') {
                 path.push('/');
             }
@@ -2834,14 +2943,29 @@ pub fn disconnect_terminal(terminal: Terminal, session: Pid) -> Option<Pid> {
 }
 
 pub fn stat(at: At, follow: bool, user: Credentials) -> FsResult<Stat> {
+    stat_with_reach(at, follow, user).map(|(stat, _)| stat)
+}
+
+fn stat_with_reach(at: At, follow: bool, user: Credentials) -> FsResult<(Stat, Reach)> {
     // `link/` means the directory that the link leads to.
     let follow = follow || must_be_directory(at.path);
     let result = with_vfs(|vfs| match at.base {
-        Some(file) if at.path.is_empty() => vfs.stat_open(file),
-        _ => vfs.stat(vfs.find(at, follow, user)?),
+        // Whoever has it open may also ask about it.
+        Some(file) if at.path.is_empty() => {
+            let reach = vfs.reach_of_open(&vfs.fences(user)?, file);
+            Ok((vfs.stat_open(file)?, reach.unwrap_or(Reach::NOTHING)))
+        }
+        _ => {
+            let place = vfs.walk(at, follow, user)?;
+            let node = place.node.ok_or(VfsError::NotFound)?;
+            Ok((vfs.stat(node)?, place.reach))
+        }
     });
     match result {
-        Err(VfsError::IsOpen(place)) => place.file()?.ok_or(VfsError::NotFound)?.stat(),
+        Err(VfsError::IsOpen(place)) => {
+            let stat = place.file()?.ok_or(VfsError::NotFound)?.stat()?;
+            Ok((stat, Reach::EVERYTHING))
+        }
         result => result,
     }
 }
@@ -2853,7 +2977,16 @@ pub fn volume_stats(at: At, user: Credentials) -> FsResult<VolumeStats> {
 /// Checks access without opening the file.
 /// If `follow` is not set, this is about a symbolic link itself.
 pub fn check_access(at: At, access: &[Access], follow: bool, user: Credentials) -> FsResult<()> {
-    let info = stat(at, follow, user)?.info;
+    let (Stat { info, .. }, reach) = stat_with_reach(at, follow, user)?;
+    let is_file = info.kind == NodeKind::File;
+    if access.contains(&Access::Write) && !reach.allows(fences::WRITE) {
+        return Err(VfsError::ReadOnly);
+    }
+    if access.contains(&Access::Read) && !info.is_dir() && !reach.allows(fences::READ)
+        || access.contains(&Access::Execute) && is_file && !reach.allows(fences::RUN)
+    {
+        return Err(VfsError::PermissionDenied);
+    }
     let is_allowed = access.iter().all(|access| {
         info.metadata.can_access(user, *access)
             && (*access != Access::Execute
@@ -3022,7 +3155,10 @@ fn change_attributes(
     f: impl FnOnce(&mut Vfs, NodeRef) -> FsResult<u32>,
 ) -> FsResult<()> {
     with_vfs(|vfs| {
-        let (node, name) = vfs.find_named(at, follow, user)?;
+        let (node, name, reach) = vfs.find_named(at, follow, user)?;
+        if !reach.allows(fences::WRITE) {
+            return Err(VfsError::ReadOnly);
+        }
         let what = f(vfs, node)?;
         vfs.tell_all(node, name.as_ref(), what);
         Ok(())

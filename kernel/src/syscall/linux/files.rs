@@ -130,6 +130,10 @@ impl Target {
         }
     }
 
+    pub(super) fn path(&self) -> &str {
+        &self.path
+    }
+
     pub(super) fn at(&self) -> At<'_> {
         At {
             root: self.root.as_ref(),
@@ -141,7 +145,7 @@ impl Target {
 
 /// Reads the path of an `...at` call. Only with `AT_EMPTY_PATH` may it be empty,
 /// and then means the open file itself.
-fn target(dirfd: i32, path_ptr: usize, flags: i32) -> Result<Target, i64> {
+pub(super) fn target(dirfd: i32, path_ptr: usize, flags: i32) -> Result<Target, i64> {
     let path = read_user_cstr_errno(path_ptr)?;
     if path.is_empty() && flags & AT_EMPTY_PATH == 0 {
         return Err(ENOENT);
@@ -1030,7 +1034,7 @@ fn enter(target: Target) -> Result<u64, i64> {
 pub(super) fn chroot(path_ptr: usize) -> Result<u64, i64> {
     let target = target(AT_FDCWD, path_ptr, 0)?;
     let root = fs::enter_directory(target.at(), user()).map_err(errno)?;
-    if !user().is_superuser() {
+    if !user().may_administer() {
         return Err(EPERM);
     }
     process::set_root(root);
@@ -1491,7 +1495,7 @@ fn write_statfs(buf: usize, stats: &VolumeStats) -> Result<u64, i64> {
 // Mounts
 
 pub(super) fn mount(source_ptr: usize, target_ptr: usize, kind_ptr: usize) -> Result<u64, i64> {
-    if !user().is_superuser() {
+    if !user().may_administer() {
         return Err(EPERM);
     }
     let source = read_user_cstr_errno(source_ptr)?;
@@ -1506,7 +1510,7 @@ pub(super) fn mount(source_ptr: usize, target_ptr: usize, kind_ptr: usize) -> Re
 }
 
 pub(super) fn umount(target_ptr: usize, flags: i32) -> Result<u64, i64> {
-    if !user().is_superuser() {
+    if !user().may_administer() {
         return Err(EPERM);
     }
     check_flags(flags, 0)?;

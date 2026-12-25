@@ -10,6 +10,7 @@ file /bin/tcf testdata/toolchain-fast-smoke.sh
 file /bin/tcp testdata/proc-macro-smoke.sh
 file /bin/tcg testdata/cargo-git-smoke.sh
 file /bin/tcgs testdata/cargo-ssh-git-smoke.sh
+file /bin/sandbox_command_check testdata/sandbox.sh
 file /bin/edit ../build/userland/edit.elf
 file /bin/vi ../build/userland/edit.elf
 file /bin/login ../build/userland/login.elf
@@ -40,6 +41,7 @@ file /bin/reboot ../build/userland/shutdown.elf
 file /bin/fs_check ../build/userland/fs_check.elf
 file /bin/proc_check ../build/userland/proc_check.elf
 file /bin/ipc_check ../build/userland/ipc_check.elf
+file /bin/sandbox_check ../build/userland/sandbox_check.elf
 file /bin/tty_check ../build/userland/tty_check.elf
 file /bin/input_check ../build/userland/input_check.elf
 file /bin/display_check ../build/userland/display_check.elf
@@ -136,6 +138,7 @@ link /bin/top small
 link /bin/tree small
 link /bin/watch small
 file /bin/tar ../build/programs/out/tar
+file /bin/sandbox ../build/programs/out/sandbox
 file /bin/time ../build/programs/out/time
 file /bin/tput ../build/programs/out/tput
 link /bin/clear tput
@@ -369,6 +372,7 @@ package sig_demo 0.1.0 /bin/sig_demo
 package fs_check 0.1.0 /bin/fs_check
 package proc_check 0.1.0 /bin/proc_check
 package ipc_check 0.1.0 /bin/ipc_check
+package sandbox_check 0.1.0 /bin/sandbox_check
 package tty_check 0.1.0 /bin/tty_check
 package input_check 0.1.0 /bin/input_check
 package display_check 0.1.0 /bin/display_check
@@ -410,6 +414,7 @@ package sed 0.1.0 /bin/sed
 package ristux-setup 0.1.0 /bin/ristux-setup
 package small 0.1.0 /bin/small
 package tar 0.1.0 /bin/tar
+package sandbox 0.1.0 /bin/sandbox
 package time 0.1.0 /bin/time
 package tput 0.1.0 /bin/tput
 package which 0.1.0 /bin/which

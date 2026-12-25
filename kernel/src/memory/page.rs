@@ -7,6 +7,7 @@ use super::{
     paging::{self, PagingError},
     refcount,
 };
+use crate::security::sandbox::Place;
 
 /// One reference to a frame. Programs can change what is in it at any time, so there are
 /// no Rust references to the contents, only copies.
@@ -45,6 +46,12 @@ impl Page {
     /// Whether nobody else has this page.
     pub fn is_only_one(&self) -> bool {
         refcount::get(self.0.start) <= 1
+    }
+
+    /// Counts it for the sandbox at a place, until it is freed.
+    pub fn assign(self, sandbox: Place) -> Self {
+        refcount::assign(self.0.start, sandbox);
+        self
     }
 
     pub fn frame(&self) -> Frame {

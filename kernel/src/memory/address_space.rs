@@ -13,7 +13,7 @@ use super::{
     paging::{self, PageFlags, PageTable, PagingError},
     refcount,
 };
-use crate::{fs::MappedFile, sync::spinlock::SpinLock};
+use crate::{fs::MappedFile, security::sandbox::Place, sync::spinlock::SpinLock};
 
 /// Programs can use the addresses from here to `USER_END`.
 const USER_START: usize = 0x4000_0000;
@@ -122,7 +122,7 @@ impl SharedMemory {
     }
 
     /// A page for one more user.
-    fn page(&self, index: usize) -> Result<Page, PagingError> {
+    fn page(&self, index: usize, sandbox: Place) -> Result<Page, PagingError> {
         let find = |new: Option<Page>| {
             let mut pages = self.pages.lock();
             let page = pages.get_mut(index).ok_or(PagingError::NotMapped)?;
@@ -134,7 +134,7 @@ impl SharedMemory {
         };
         match find(None)? {
             Some(page) => Ok(page),
-            None => find(Some(Page::new()?))?.ok_or(PagingError::OutOfFrames),
+            None => find(Some(Page::new()?.assign(sandbox)))?.ok_or(PagingError::OutOfFrames),
         }
     }
 }
@@ -355,6 +355,8 @@ pub struct AddressSpace {
     /// Where the first stack begins, which ends at `USER_STACK_TOP`.
     stack_start: usize,
     pub limits: MemoryLimits,
+    /// The sandbox for which new pages count.
+    pub sandbox: Place,
     /// How many pages it has now, also those that others have too.
     resident: usize,
     /// What was behind regions that are gone. Closing a file takes the lock of the file
@@ -392,6 +394,7 @@ impl AddressSpace {
             heap_break: USER_HEAP_START,
             stack_start: USER_STACK_TOP,
             limits: MemoryLimits::NONE,
+            sandbox: 0,
             resident: 0,
             removed: Vec::new(),
         })
@@ -979,8 +982,10 @@ impl AddressSpace {
         let flags = region.protection.page_flags(true);
         let distance = addr - region.start;
         let page = match &region.backing {
-            Backing::Private => Page::new()?,
-            Backing::Shared(memory, offset) => memory.page((offset + distance) / FRAME_SIZE)?,
+            Backing::Private => Page::new()?.assign(self.sandbox),
+            Backing::Shared(memory, offset) => {
+                memory.page((offset + distance) / FRAME_SIZE, self.sandbox)?
+            }
             Backing::File {
                 file,
                 offset,
@@ -998,7 +1003,7 @@ impl AddressSpace {
                     return Ok(true);
                 }
                 if !is_shared {
-                    page.copy()?
+                    page.copy()?.assign(self.sandbox)
                 } else if page_cache::mark_dirty(key, index) {
                     page
                 } else {
@@ -1067,13 +1072,14 @@ impl AddressSpace {
         // SAFETY: the entry has this reference. It gets it back, or a new one.
         let old = unsafe { Page::from_frame(paging::frame_of(*entry)) };
         if old.is_only_one() {
-            *entry = flags.entry(old.into_frame());
+            // It can be from before the program came into a sandbox.
+            *entry = flags.entry(old.assign(self.sandbox).into_frame());
             paging::flush(addr);
             self.flush_others();
             return Ok(());
         }
         let new = match old.copy() {
-            Ok(new) => new,
+            Ok(new) => new.assign(self.sandbox),
             Err(err) => {
                 old.into_frame();
                 return Err(err);
@@ -1185,6 +1191,7 @@ impl AddressSpace {
         copy.heap_break = self.heap_break;
         copy.stack_start = self.stack_start;
         copy.limits = self.limits;
+        copy.sandbox = self.sandbox;
         copy.reserve_regions(self.regions.len())?;
         for region in &self.regions {
             copy.regions.push(region.clone());

@@ -11,7 +11,7 @@ use super::{
 use crate::{
     drivers::{display::Display, input::Reader},
     net::{socket, unix},
-    process::SignalFile,
+    process::{Holder, SignalFile},
     sched::Event,
     sound::SoundFile,
 };
@@ -28,6 +28,7 @@ pub enum Special {
     Input(Arc<Reader>),
     Sound(Arc<SoundFile>, SoundDevice),
     Display(Arc<Display>),
+    Sandbox(Arc<Holder>),
 }
 
 /// A number for something that threads wait for with `Event::Special`.
@@ -47,7 +48,9 @@ impl Special {
             Self::Sound(file, _) => file.read(output),
             Self::Display(display) => display.read(output),
             // The system calls use the functions of sockets.
-            Self::Internet(_) | Self::Unix(_) | Self::Watch(_) => Err(VfsError::Invalid),
+            Self::Internet(_) | Self::Unix(_) | Self::Watch(_) | Self::Sandbox(_) => {
+                Err(VfsError::Invalid)
+            }
         }
     }
 
@@ -70,6 +73,7 @@ impl Special {
             Self::Input(reader) => reader.poll(),
             Self::Sound(file, _) => file.poll(),
             Self::Display(display) => display.poll(),
+            Self::Sandbox(holder) => holder.poll(),
             Self::Watch(watch) => PollReady {
                 read: watch.has_ready(),
                 ..PollReady::default()
@@ -90,6 +94,7 @@ impl Special {
             Self::Sound(file, _) => file.add_events(events),
             Self::Display(display) => events.push(Event::Special(display.id)),
             Self::Watch(watch) => watch.add_events(events),
+            Self::Sandbox(holder) => events.push(holder.event()),
         }
     }
 

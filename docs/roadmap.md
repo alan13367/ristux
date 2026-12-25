@@ -321,7 +321,10 @@ other phases except where noted. Each step is useful without the next one.
    `cargo test`, which stops at the missing unwinding (see [toolchain.md](toolchain.md)).
    *Check:* inside Ristux, Yawl finds and fixes a planted bug in a small Cargo project,
    and the project's tests pass afterwards.
-3. **Sandboxes: members, limits, files, and network.** Yawl uses them for its commands.
+3. **Sandboxes: members, limits, files, and network.** Done, with the command `sandbox`
+   (`scripts/quick_fixture.sh sandboxes`). Yawl can run in one; that it puts only its
+   commands there needs a change in Yawl. A share of the processors and lists of addresses
+   can follow.
    *Check:* a program that tries to escape, by `setsid`, setuid programs, symbolic
    links, open descriptors, or using up memory and processes, reaches nothing outside,
    and nothing of it is left after the end.

@@ -1,0 +1,244 @@
+//! Sandboxes: a process with everything that it starts, and what these may do.
+//!
+//! Whoever creates one has it as an open file, and sets it up from outside. Everything is
+//! over when nobody has that file any more. What it may use is in `security::sandbox`,
+//! and which files it sees in `fs`.
+
+use alloc::{sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+use super::{Process, ProcessState, ProcessTable, current_sandbox, with_current, with_table};
+use crate::{
+    fs::{self, PollReady, special::new_id},
+    sched::{self, Event},
+    security::sandbox::{DEEPEST, SandboxId, UNLIMITED},
+    signal::Signal,
+};
+
+pub struct Sandbox {
+    id: SandboxId,
+    /// Also keeps that one from going.
+    outer: Option<Arc<Sandbox>>,
+    /// For the event that tells about its end.
+    event: usize,
+    is_entered: AtomicBool,
+    /// No process or thread can be added.
+    is_over: AtomicBool,
+    thread_limit: AtomicU64,
+    most_threads: AtomicU64,
+    /// Nanoseconds on a CPU of the processes that have ended.
+    ended_runtime: AtomicU64,
+}
+
+/// What a program has open that created a sandbox.
+pub struct Holder(Arc<Sandbox>);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SandboxError {
+    /// There are as many as the kernel can have, or too many inside of each other.
+    TooMany,
+    /// Only a program directly outside may do this.
+    NotOutside,
+    IsOver,
+    /// No thread fits in any more.
+    IsFull,
+}
+
+/// How much its programs use, in bytes, threads, and nanoseconds.
+#[derive(Clone, Copy, Default)]
+pub struct SandboxUsage {
+    pub threads: u64,
+    pub most_threads: u64,
+    pub memory: u64,
+    pub most_memory: u64,
+    pub disk: u64,
+    pub runtime: u64,
+}
+
+impl Sandbox {
+    /// This one and those around it.
+    fn chain(&self) -> impl Iterator<Item = &Self> {
+        core::iter::successors(Some(self), |inner| inner.outer.as_deref())
+    }
+}
+
+/// Takes the lock of the file system, so it must not be dropped under a lock.
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        fs::remove_fence(self.id);
+        self.id.free();
+    }
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+impl Holder {
+    /// A sandbox inside that of the current program.
+    pub fn new() -> Result<Self, SandboxError> {
+        let outer = with_current(|process| process.sandbox.clone()).flatten();
+        let depth = outer.as_ref().map_or(0, |outer| outer.chain().count());
+        if depth >= DEEPEST {
+            return Err(SandboxError::TooMany);
+        }
+        let outer_id = outer.as_ref().map(|outer| outer.id);
+        let id = SandboxId::new(outer_id).ok_or(SandboxError::TooMany)?;
+        fs::add_fence(id, outer_id);
+        Ok(Self(Arc::new(Sandbox {
+            id,
+            outer,
+            event: new_id(),
+            is_entered: AtomicBool::new(false),
+            is_over: AtomicBool::new(false),
+            thread_limit: AtomicU64::new(UNLIMITED),
+            most_threads: AtomicU64::new(0),
+            ended_runtime: AtomicU64::new(0),
+        })))
+    }
+
+    /// Its number, for a program that is directly outside. Others must not change it.
+    pub fn id(&self) -> Result<SandboxId, SandboxError> {
+        if current_sandbox() == self.0.outer.as_ref().map(|outer| outer.id) {
+            Ok(self.0.id)
+        } else {
+            Err(SandboxError::NotOutside)
+        }
+    }
+
+    pub fn set_thread_limit(&self, limit: u64) {
+        self.0.thread_limit.store(limit, Relaxed);
+    }
+
+    /// Puts the current process inside, from where there is no way back.
+    pub fn enter(&self) -> Result<(), SandboxError> {
+        let id = self.id()?;
+        let pid = super::current_pid().ok_or(SandboxError::NotOutside)?;
+        let old = with_table(|table| {
+            let count = table.get(pid).map_or(0, |process| process.threads.len());
+            table.check_room(&self.0, count as u64)?;
+            self.0.is_entered.store(true, Relaxed);
+            let process = table.get_mut(pid).ok_or(SandboxError::NotOutside)?;
+            process.credentials.sandbox = Some(id);
+            // A setuid program could still have the rights of its owner.
+            Ok(process.sandbox.replace(Arc::clone(&self.0)))
+        })?;
+        drop(old);
+        if let Some(memory) = sched::current().and_then(sched::Thread::memory) {
+            memory.join(id.place());
+        }
+        Ok(())
+    }
+
+    /// Ends all processes inside.
+    pub fn end(&self) {
+        with_table(|table| {
+            self.0.is_over.store(true, Relaxed);
+            let members = table.processes.iter().filter(|p| p.is_in(self.0.id));
+            let members: Vec<_> = members.map(|process| process.pid).collect();
+            for pid in members {
+                table.post(pid, Signal::Kill);
+            }
+        });
+        sched::notify(self.event());
+    }
+
+    pub fn event(&self) -> Event {
+        Event::Special(self.0.event)
+    }
+
+    /// Readable when all processes that were inside have ended.
+    pub fn poll(&self) -> PollReady {
+        let had_any = self.0.is_entered.load(Relaxed) || self.0.is_over.load(Relaxed);
+        PollReady {
+            read: had_any && with_table(|table| !table.lives_in(self.0.id)),
+            ..PollReady::default()
+        }
+    }
+
+    pub fn usage(&self) -> SandboxUsage {
+        let sizes = self.0.id.usage();
+        let (threads, running) = with_table(|table| {
+            let members = table.living_in(self.0.id);
+            members.fold((0, 0), |(threads, runtime), process| {
+                let count = process.threads.len() as u64;
+                (threads + count, runtime + process.runtime())
+            })
+        });
+        SandboxUsage {
+            threads,
+            most_threads: self.0.most_threads.load(Relaxed),
+            memory: sizes.memory,
+            most_memory: sizes.most_memory,
+            disk: sizes.disk,
+            runtime: running + self.0.ended_runtime.load(Relaxed),
+        }
+    }
+}
+
+impl Process {
+    pub(super) fn is_in(&self, sandbox: SandboxId) -> bool {
+        let own = self.credentials.sandbox;
+        own.is_some_and(|own| own.is_within(sandbox))
+    }
+
+    /// Whether programs in a sandbox know about this process.
+    pub(super) fn is_visible_in(&self, sandbox: Option<SandboxId>) -> bool {
+        sandbox.is_none_or(|sandbox| self.is_in(sandbox))
+    }
+}
+
+impl ProcessTable {
+    fn living_in(&self, sandbox: SandboxId) -> impl Iterator<Item = &Process> {
+        self.processes.iter().filter(move |process| {
+            process.is_in(sandbox) && !matches!(process.state, ProcessState::Zombie(_))
+        })
+    }
+
+    fn lives_in(&self, sandbox: SandboxId) -> bool {
+        self.living_in(sandbox).next().is_some()
+    }
+
+    /// A process, if the current program may know about it.
+    pub(super) fn get_visible(&self, pid: super::Pid) -> Option<&Process> {
+        let own = super::current_pid().and_then(|own| self.get(own));
+        let sandbox = own.and_then(|own| own.credentials.sandbox);
+        self.get(pid)
+            .filter(|process| process.is_visible_in(sandbox))
+    }
+
+    /// Whether so many threads can be added to a sandbox. Processes that have ended count
+    /// until their parent has asked for them, because they are in the table, too.
+    pub(super) fn check_room(&self, sandbox: &Sandbox, added: u64) -> Result<(), SandboxError> {
+        for level in sandbox.chain() {
+            if level.is_over.load(Relaxed) {
+                return Err(SandboxError::IsOver);
+            }
+            let members = self.processes.iter().filter(|p| p.is_in(level.id));
+            let count: u64 = members.map(|process| process.threads.len() as u64).sum();
+            if count + added > level.thread_limit.load(Relaxed) {
+                return Err(SandboxError::IsFull);
+            }
+            level.most_threads.fetch_max(count + added, Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Whether another thread is too much for the sandbox of a process.
+    pub(super) fn is_sandbox_full(&self, process: &Process) -> bool {
+        let sandbox = process.sandbox.as_deref();
+        sandbox.is_some_and(|sandbox| self.check_room(sandbox, 1).is_err())
+    }
+
+    /// A process in a sandbox has ended.
+    pub(super) fn leave_sandbox(&self, process: &Process) {
+        for level in process.sandbox.iter().flat_map(|sandbox| sandbox.chain()) {
+            level.ended_runtime.fetch_add(process.runtime(), Relaxed);
+            if !self.lives_in(level.id) {
+                sched::notify(Event::Special(level.event));
+            }
+        }
+    }
+}

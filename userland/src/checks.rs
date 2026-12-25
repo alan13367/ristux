@@ -49,6 +49,28 @@ impl Checks {
         i32::from(self.failed > 0)
     }
 
+    /// Runs some of the checks in a process of their own.
+    pub fn in_child(&mut self, name: &str, run: impl FnOnce(&mut Self)) {
+        let results = pipe();
+        let pid = sys::fork();
+        if pid == 0 {
+            (self.passed, self.failed) = (0, 0);
+            run(self);
+            let counts = [self.passed as u32, self.failed as u32].map(u32::to_le_bytes);
+            let _ = sys::write(results[1], counts.as_flattened());
+            sys::exit_group(0);
+        }
+        let _ = sys::close(results[1]);
+        let mut counts = [0; 8];
+        let is_complete = sys::read(results[0], &mut counts) == counts.len() as isize;
+        let _ = sys::close(results[0]);
+        let _ = wait(pid, 0);
+        let count = |at: usize| u32::from_le_bytes([0, 1, 2, 3].map(|byte| counts[at + byte]));
+        self.passed += count(0) as usize;
+        self.failed += count(4) as usize;
+        self.that(&format!("{name}: all checks ran"), is_complete);
+    }
+
     pub fn that(&mut self, name: &str, ok: bool) {
         let name = match self.place {
             "" => String::from(name),

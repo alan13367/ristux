@@ -11,6 +11,7 @@ pub mod glob;
 pub mod http;
 pub mod pack;
 pub mod processes;
+pub mod sandbox;
 pub mod signals;
 pub mod terminal;
 pub use ristux_regex as regex;

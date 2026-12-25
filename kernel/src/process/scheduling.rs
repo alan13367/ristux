@@ -61,7 +61,8 @@ pub fn find_threads(selector: ThreadSelector) -> Option<Vec<FoundThread>> {
     };
     with_table(|table| {
         let mut found = Vec::new();
-        for process in &table.processes {
+        let visible = |process: &&Process| process.is_visible_in(caller.sandbox);
+        for process in table.processes.iter().filter(visible) {
             for thread in &process.threads {
                 let matches = match selector {
                     ThreadSelector::Thread(tid) => thread.tid == tid,

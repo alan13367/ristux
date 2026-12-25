@@ -5,7 +5,9 @@
 
 use alloc::{collections::VecDeque, string::String, sync::Arc, vec::Vec};
 
-use super::{Access, At, Credentials, File, FsResult, NodeRef, Object, Place, Vfs, VfsError};
+use super::{
+    Access, At, Credentials, File, FsResult, NodeRef, Object, Place, Vfs, VfsError, fences::Reach,
+};
 use crate::{
     fs::{PollReady, special::new_id},
     sched::{self, Event},
@@ -186,7 +188,11 @@ impl Notices {
             return Err(VfsError::Invalid);
         }
         super::with_vfs(|vfs| {
-            let node = vfs.find(at, wanted & NO_FOLLOW == 0, user)?;
+            let place = vfs.walk(at, wanted & NO_FOLLOW == 0, user)?;
+            let node = place.node.ok_or(VfsError::NotFound)?;
+            if !place.reach.allows(super::fences::READ) {
+                return Err(VfsError::PermissionDenied);
+            }
             let info = vfs.info(node)?;
             if wanted & ONLY_DIR != 0 && !info.is_dir() {
                 return Err(VfsError::NotDirectory);
@@ -398,13 +404,13 @@ impl Vfs {
         at: At,
         follow: bool,
         user: Credentials,
-    ) -> FsResult<(NodeRef, Option<Name>)> {
+    ) -> FsResult<(NodeRef, Option<Name>, Reach)> {
         let place = self.walk(at, follow, user)?;
         let node = place.node.ok_or(VfsError::NotFound)?;
         let name = match at.base {
             Some(base) if at.path.is_empty() => self.file(base)?.name.clone(),
             _ => Name::of(&place),
         };
-        Ok((node, name))
+        Ok((node, name, place.reach))
     }
 }

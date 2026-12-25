@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     process,
+    security::sandbox::SandboxId,
     tty::{Discipline, Input},
 };
 
@@ -22,11 +23,13 @@ pub struct Pty {
     /// Before a program has opened the slave, the master waits for it.
     was_used: bool,
     pub locked: bool,
+    /// Where the program that made it is.
+    pub sandbox: Option<SandboxId>,
 }
 
 impl Pty {
     /// With an open master, and a slave that nobody may open yet.
-    pub fn new() -> Self {
+    pub fn new(sandbox: Option<SandboxId>) -> Self {
         Self {
             terminal: Discipline::new(24, 80),
             to_master: VecDeque::new(),
@@ -34,6 +37,7 @@ impl Pty {
             slaves: 0,
             was_used: false,
             locked: true,
+            sandbox,
         }
     }
 

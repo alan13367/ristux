@@ -120,6 +120,13 @@ pub const NR_CHROOT: usize = 161;
 pub const NR_FALLOCATE: usize = 285;
 pub const NR_STATX: usize = 332;
 pub const NR_RISTUX_THREAD_CREATE: usize = 451;
+pub const NR_SANDBOX_CREATE: usize = 4096;
+pub const NR_SANDBOX_LIMIT: usize = 4097;
+pub const NR_SANDBOX_ALLOW: usize = 4098;
+pub const NR_SANDBOX_REPLACE: usize = 4099;
+pub const NR_SANDBOX_ENTER: usize = 4100;
+pub const NR_SANDBOX_END: usize = 4101;
+pub const NR_SANDBOX_USAGE: usize = 4102;
 pub const NR_GETUID: usize = 102;
 pub const NR_GETGID: usize = 104;
 pub const NR_SETUID: usize = 105;
@@ -2079,4 +2086,54 @@ pub fn close_range(first: u32, last: u32, flags: u32) -> isize {
             flags as usize,
         )
     }
+}
+
+/// How much the programs in a sandbox use, in bytes, threads, and nanoseconds.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SandboxUsage {
+    pub threads: u64,
+    pub most_threads: u64,
+    pub memory: u64,
+    pub most_memory: u64,
+    pub disk: u64,
+    pub runtime: u64,
+}
+
+pub fn sandbox_create() -> isize {
+    unsafe { syscall0(NR_SANDBOX_CREATE) }
+}
+
+pub fn sandbox_limit(fd: i32, what: u32, value: u64) -> isize {
+    unsafe { syscall3(NR_SANDBOX_LIMIT, fd as usize, what as usize, value as usize) }
+}
+
+pub fn sandbox_allow(fd: i32, dirfd: i32, path: *const u8, rights: u32, flags: i32) -> isize {
+    unsafe {
+        syscall5(
+            NR_SANDBOX_ALLOW,
+            fd as usize,
+            dirfd as usize,
+            path as usize,
+            rights as usize,
+            flags as usize,
+        )
+    }
+}
+
+pub fn sandbox_replace(fd: i32, path: *const u8, by: *const u8) -> isize {
+    unsafe { syscall3(NR_SANDBOX_REPLACE, fd as usize, path as usize, by as usize) }
+}
+
+pub fn sandbox_enter(fd: i32) -> isize {
+    unsafe { syscall1(NR_SANDBOX_ENTER, fd as usize) }
+}
+
+pub fn sandbox_end(fd: i32) -> isize {
+    unsafe { syscall1(NR_SANDBOX_END, fd as usize) }
+}
+
+pub fn sandbox_usage(fd: i32, usage: &mut SandboxUsage) -> isize {
+    let len = size_of::<SandboxUsage>();
+    unsafe { syscall3(NR_SANDBOX_USAGE, fd as usize, usage as *mut _ as usize, len) }
 }

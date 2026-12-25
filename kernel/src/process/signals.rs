@@ -489,12 +489,14 @@ pub fn send_signal_to_thread(pid: Pid, tid: Pid, signal: Signal) -> bool {
 
 /// The process to which a thread belongs.
 pub fn process_of_thread(tid: Pid) -> Option<Pid> {
+    let sandbox = super::current_sandbox();
     with_table(|table| {
         let has_thread =
             |process: &&Process| process.threads.iter().any(|thread| thread.tid == tid);
         table
             .processes
             .iter()
+            .filter(|process| process.is_visible_in(sandbox))
             .find(has_thread)
             .map(|process| process.pid)
     })
@@ -532,7 +534,7 @@ pub fn can_signal(target: Pid, signal: Option<Signal>) -> bool {
         return false;
     };
     with_table(|table| {
-        let (Some(caller), Some(target)) = (table.get(caller), table.get(target)) else {
+        let (Some(caller), Some(target)) = (table.get(caller), table.get_visible(target)) else {
             return false;
         };
         let (from, to) = (&caller.credentials, &target.credentials);

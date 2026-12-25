@@ -433,6 +433,11 @@ case "$SCENARIO" in
       "^at the end: 3 0$"
     )
     ;;
+  sandboxes)
+    COMMANDS=("sandbox_check" "__expect sandbox_check: " "__prompt"
+      "sandbox_command_check" "__expect sandbox.sh: " "__prompt")
+    EXPECTS=("^sandbox_check: [0-9]* passed, 0 failed$" "^sandbox.sh: [0-9]* passed, 0 failed$")
+    ;;
   ipc)
     COMMANDS=("ipc_check" "__expect ipc_check: " "__prompt")
     EXPECTS=("^ipc_check: [0-9]* passed, 0 failed$")

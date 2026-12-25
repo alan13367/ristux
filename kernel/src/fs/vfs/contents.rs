@@ -235,7 +235,11 @@ impl Vfs {
         offset: u64,
         input: &[u8],
     ) -> FsResult<usize> {
-        let old_size = self.info(node)?.size;
+        let NodeInfo {
+            size: old_size,
+            sectors,
+            ..
+        } = self.info(node)?;
         self.check_seals(node, SEAL_WRITES | SEAL_LATER_WRITES)?;
         if offset.saturating_add(input.len() as u64) > old_size {
             self.check_seals(node, SEAL_GROWING)?;
@@ -245,7 +249,16 @@ impl Vfs {
             return Err(VfsError::OverLimit);
         }
         let allowed = usize::try_from(limit.saturating_sub(offset)).unwrap_or(usize::MAX);
-        let input = &input[..input.len().min(allowed)];
+        let mut input = &input[..input.len().min(allowed)];
+        // Only what is there already needs no room.
+        let end = offset.saturating_add(input.len() as u64);
+        if end > old_size || sectors.saturating_mul(512) < old_size {
+            let room = usize::try_from(self.room(node)).unwrap_or(usize::MAX);
+            if room == 0 && !input.is_empty() {
+                return Err(VfsError::NoSpace);
+            }
+            input = &input[..input.len().min(room)];
+        }
         let count = self.volume_mut(node)?.write(node.ino, offset, input)?;
         self.has_grown(node, old_size)?;
         let key = self.key(node)?;
@@ -302,6 +315,9 @@ impl Vfs {
         }
         if end > old_size {
             self.check_seals(node, SEAL_GROWING)?;
+        }
+        if end.saturating_sub(start) > self.room(node) {
+            return Err(VfsError::NoSpace);
         }
         let result = self.volume_mut(node)?.allocate(node.ino, start, end);
         self.has_grown(node, old_size)?;
@@ -465,10 +481,11 @@ pub fn map_file(file: &File) -> FsResult<Arc<MappedFile>> {
 /// Opens a program that the user may run. Nobody can write to it while it is mapped.
 pub fn open_program(at: At, user: Credentials) -> FsResult<(FileMetadata, Arc<MappedFile>)> {
     with_vfs(|vfs| {
-        let (node, name) = vfs.find_named(at, true, user)?;
+        let (node, name, reach) = vfs.find_named(at, true, user)?;
         let info = vfs.info(node)?;
         if !is_program(&info)
             || !info.metadata.can_access(user, Access::Execute)
+            || !reach.allows(super::fences::RUN)
             || matches!(vfs.volume(node)?, Volume::Proc)
         {
             return Err(VfsError::PermissionDenied);

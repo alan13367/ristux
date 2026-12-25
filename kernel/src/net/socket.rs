@@ -6,6 +6,7 @@ use super::{
     interface::{Content, Packet, USUAL_HOPS, set_icmp_checksum},
     with_network,
 };
+use crate::security::sandbox::{self, SandboxId};
 use crate::{
     fs::PollReady,
     sched::{self, Event},
@@ -83,20 +84,23 @@ pub struct Socket {
     id: usize,
     event: Event,
     options: SpinLock<Options>,
+    /// Where the program is that opened it.
+    sandbox: Option<SandboxId>,
 }
 
 impl Socket {
-    pub fn new(kind: SocketType) -> Result<Self> {
+    pub fn new(kind: SocketType, sandbox: Option<SandboxId>) -> Result<Self> {
         let (id, event) = with_network(|network, _| {
             if kind == SocketType::Stream {
-                let id = network.tcp.open()?;
+                let id = network.tcp.open(sandbox)?;
                 return Ok((id, network.tcp.event(id)?));
             }
-            let id = network.datagrams.open(match kind {
+            let kind = match kind {
                 SocketType::Ping => datagram::Kind::Ping,
                 SocketType::RawIcmp => datagram::Kind::RawIcmp,
                 _ => datagram::Kind::Udp,
-            })?;
+            };
+            let id = network.datagrams.open(kind, sandbox)?;
             Ok((id, network.datagrams.event(id)?))
         })?;
         Ok(Self {
@@ -104,6 +108,7 @@ impl Socket {
             id,
             event,
             options: SpinLock::new(Options::default()),
+            sandbox,
         })
     }
 
@@ -154,6 +159,7 @@ impl Socket {
         }
         let is_connecting = self.options.lock().is_connecting;
         let result = with_network(|network, now| {
+            network.check_reach(self.sandbox, to.ip)?;
             let source = network.links.source_for(to.ip);
             let source = source.ok_or(SocketError::NoNetwork)?;
             if !self.is_stream() {
@@ -197,6 +203,7 @@ impl Socket {
                 send_timeout: options.send_timeout,
                 ..Options::default()
             }),
+            sandbox: self.sandbox,
         })
     }
 
@@ -207,7 +214,7 @@ impl Socket {
         }
         with_network(|network, now| match self.kind {
             SocketType::Stream => network.tcp.write(self.id, data),
-            kind => network.send_datagram(self.id, kind, to, data, now),
+            kind => network.send_datagram(self.id, kind, to, data, self.sandbox, now),
         })
     }
 
@@ -415,12 +422,24 @@ impl Drop for Socket {
 }
 
 impl Network {
+    /// A sandbox without a network only has this computer. Which of its sockets can be
+    /// reached is decided where the packet arrives.
+    fn check_reach(&self, sandbox: Option<SandboxId>, to: Ipv4Addr) -> Result<()> {
+        let is_here = to.is_loopback() || self.links.is_own(to);
+        if is_here || !sandbox::is_offline(sandbox) {
+            Ok(())
+        } else {
+            Err(SocketError::NoNetwork)
+        }
+    }
+
     fn send_datagram(
         &mut self,
         id: usize,
         kind: SocketType,
         to: Option<SocketAddress>,
         data: &[u8],
+        sandbox: Option<SandboxId>,
         now: u64,
     ) -> Result<usize> {
         let to = match to {
@@ -431,6 +450,7 @@ impl Network {
         if to.ip.is_unspecified() {
             to.ip = Ipv4Addr::LOOPBACK;
         }
+        self.check_reach(sandbox, to.ip)?;
         let source = self.links.source_for(to.ip);
         let source = source.ok_or(SocketError::NoNetwork)?;
         self.datagrams.ensure_port(id)?;

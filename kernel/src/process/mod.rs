@@ -12,6 +12,7 @@ mod image;
 mod limits;
 mod memory;
 mod report;
+mod sandbox;
 mod scheduling;
 mod signals;
 mod terminals;
@@ -24,7 +25,7 @@ use crate::{
     fs::{self, At, File, OpenOptions, Terminal, VfsError},
     memory::{paging::PagingError, uaccess},
     sched::{self, Event, Thread},
-    security::Credentials,
+    security::{Credentials, sandbox::SandboxId},
     signal::Signal,
     sync::spinlock::SpinLock,
 };
@@ -43,6 +44,7 @@ use limits::Limits;
 pub use limits::{Limit, LimitError, Resource, UNLIMITED, file_size_limit, limit, set_limit};
 pub use memory::*;
 pub use report::*;
+pub use sandbox::{Holder, Sandbox, SandboxError};
 pub use scheduling::*;
 use signals::Pending;
 pub use signals::*;
@@ -113,6 +115,8 @@ pub struct Process {
     /// The terminal that `/dev/tty` means.
     terminal: Option<Terminal>,
     credentials: Credentials,
+    /// The same as in `credentials`, and keeps it from going.
+    sandbox: Option<Arc<Sandbox>>,
     umask: u16,
     #[cfg(feature = "broken-calls")]
     broken: broken::Broken,
@@ -340,6 +344,7 @@ impl ProcessTable {
         let reason = process.ending.unwrap_or(ExitReason::Exited(0));
         process.state = ProcessState::Zombie(reason);
         let parent = process.parent;
+        self.leave_sandbox(&self.processes[index]);
         let is_forgotten = parent
             .and_then(|parent| self.get(parent))
             .is_none_or(|parent| parent.actions.ignore_children());
@@ -432,8 +437,21 @@ fn endable_memories() -> Vec<Arc<Memory>> {
     })
 }
 
+/// The memory of the programs in a sandbox: of those that are ending, and of the others.
+fn memories_in(sandbox: SandboxId) -> (Vec<Arc<Memory>>, Vec<Arc<Memory>>) {
+    with_table(|table| {
+        let members = table.processes.iter().filter(|p| p.is_in(sandbox));
+        let (ending, others): (Vec<_>, Vec<_>) = members.partition(|p| p.must_end());
+        let memories = |processes: Vec<&Process>| {
+            let memories = processes.into_iter().filter_map(|p| p.memory.clone());
+            memories.collect()
+        };
+        (memories(ending), memories(others))
+    })
+}
+
 /// Ends the processes with this memory because it takes so much.
-fn end_for_memory(memory: &Arc<Memory>, pages: usize) {
+fn end_for_memory(memory: &Arc<Memory>, pages: usize, reason: &str) {
     let ended = with_table(|table| {
         let has_it = |process: &&Process| {
             let own = process.memory.as_ref();
@@ -450,7 +468,8 @@ fn end_for_memory(memory: &Arc<Memory>, pages: usize) {
     });
     for (pid, name) in ended {
         crate::println!(
-            "Out of memory: ended {} (pid {}), which had {} MiB.",
+            "{}: ended {} (pid {}), which had {} MiB.",
+            reason,
             name,
             pid,
             pages / 256
@@ -537,6 +556,7 @@ pub fn start_init(path: &str) -> Result<(), ExecError> {
         // Sessions begin with a login.
         terminal: None,
         credentials: image.credentials,
+        sandbox: None,
         umask: 0o022,
         #[cfg(feature = "broken-calls")]
         broken: broken::Broken::default(),
@@ -604,7 +624,7 @@ pub fn fork(frame: &TrapFrame, fs_base: Option<u64>, lends_memory: bool) -> Resu
     if with_table(|table| {
         table
             .get(parent)
-            .is_some_and(|own| table.has_too_many_threads(own))
+            .is_some_and(|own| table.has_too_many_threads(own) || table.is_sandbox_full(own))
     }) {
         return Err(ForkError::TooMany);
     }
@@ -644,6 +664,7 @@ pub fn fork(frame: &TrapFrame, fs_base: Option<u64>, lends_memory: bool) -> Resu
             sid: process.sid,
             terminal: process.terminal,
             credentials: process.credentials,
+            sandbox: process.sandbox.clone(),
             umask: process.umask,
             #[cfg(feature = "broken-calls")]
             broken: process.broken,
@@ -673,7 +694,7 @@ pub fn fork(frame: &TrapFrame, fs_base: Option<u64>, lends_memory: bool) -> Resu
     }
     let is_time_limited = child.cpu_check.is_some();
     let result = with_table(|table| {
-        if table.has_too_many_threads(&child) {
+        if table.has_too_many_threads(&child) || table.is_sandbox_full(&child) {
             return Err((child, ForkError::TooMany));
         }
         table
@@ -736,7 +757,7 @@ pub fn create_thread(frame: &TrapFrame, fs_base: u64, clear_tid: usize) -> Resul
     let mask = signal_mask();
     with_table(|table| {
         let process = table.get(pid).ok_or(ForkError::NoSuchProcess)?;
-        if table.has_too_many_threads(process) {
+        if table.has_too_many_threads(process) || table.is_sandbox_full(process) {
             return Err(ForkError::TooMany);
         }
         let process = table.get_mut(pid).ok_or(ForkError::NoSuchProcess)?;
@@ -1012,31 +1033,38 @@ pub fn stats() -> ProcessStats {
 /// User and group with whose rights a process runs.
 pub fn owner(pid: Pid) -> Option<(u32, u32)> {
     with_table(|table| {
-        let credentials = table.get(pid)?.credentials;
+        let credentials = table.get_visible(pid)?.credentials;
         Some((credentials.euid, credentials.egid))
     })
 }
 
 pub fn process_exists(pid: Pid) -> bool {
-    with_table(|table| table.get(pid).is_some())
+    with_table(|table| table.get_visible(pid).is_some())
 }
 
 /// The process with the next higher number.
 pub fn next_process_after(after: Pid) -> Option<Pid> {
+    let sandbox = current_sandbox();
     with_table(|table| {
         let index = table.position(after + 1).unwrap_or_else(|index| index);
-        table.processes.get(index).map(|process| process.pid)
+        table.processes[index..]
+            .iter()
+            .find(|process| process.is_visible_in(sandbox))
+            .map(|process| process.pid)
     })
 }
 
 /// The living process of a group with the next higher number.
 pub fn next_in_group_after(pgrp: Pid, after: Pid) -> Option<Pid> {
+    let sandbox = current_sandbox();
     with_table(|table| {
         let index = table.position(after + 1).unwrap_or_else(|index| index);
         table.processes[index..]
             .iter()
             .find(|process| {
-                process.pgrp == pgrp && !matches!(process.state, ProcessState::Zombie(_))
+                process.pgrp == pgrp
+                    && !matches!(process.state, ProcessState::Zombie(_))
+                    && process.is_visible_in(sandbox)
             })
             .map(|process| process.pid)
     })

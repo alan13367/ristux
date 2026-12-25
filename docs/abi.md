@@ -400,6 +400,13 @@ The current Linux-like syscall surface is:
 | 436 | `close_range` | Closes descriptors, or marks them with `CLOSE_RANGE_CLOEXEC`. |
 | 439 | `faccessat2` | `faccessat` with `AT_EACCESS`, `AT_SYMLINK_NOFOLLOW`, and `AT_EMPTY_PATH`. |
 | 451 | `ristux_thread_create` | Ristux-specific thread creation; see above. |
+| 4096 | `sandbox_create` | See "Sandboxes", also for the next ones. |
+| 4097 | `sandbox_limit` | Limits memory, disk, threads, or the network. |
+| 4098 | `sandbox_allow` | Says what the programs may do with a file or directory. |
+| 4099 | `sandbox_replace` | Puts another file or directory in the place of one. |
+| 4100 | `sandbox_enter` | Puts the caller inside. |
+| 4101 | `sandbox_end` | Ends all programs inside. |
+| 4102 | `sandbox_usage` | What the programs inside use. |
 
 Unlisted syscall numbers return `-ENOSYS`.
 
@@ -672,6 +679,57 @@ Equal notices that follow each other are one.
 
 Setting the clock moves timers and sleeps that wait for a time of the realtime clock, and
 no others.
+
+## Sandboxes
+
+A sandbox holds a process and everything that it starts. What the programs inside can reach
+is what the maker of the sandbox allowed; nothing at first. These calls are not from Linux, so
+their numbers are far above those of Linux. Programs normally use the command `sandbox`.
+
+- `sandbox_create()` returns a descriptor, which is closed when another program starts. Any
+  user can do this. `poll` reports it as readable once programs were inside and all have
+  ended. **When the last descriptor is closed, all programs inside get `SIGKILL`**, so the
+  one that made it has to stay outside: it forks, and the child enters.
+- `sandbox_limit(fd, what, value)` sets the most memory (1) and additional space on disks (2)
+  in bytes, or the most threads (3). With 4 and the value 0 there is no network.
+- `sandbox_allow(fd, dirfd, path, rights, flags)` says what the programs may do with a file or
+  directory and everything below: read (1), write (2), and run (4), or nothing (0), in which
+  case it does not exist for them. The nearest rule counts. A path that does not exist can be
+  hidden as well. `flags` can be `AT_SYMLINK_NOFOLLOW`.
+- `sandbox_replace(fd, path, by)` shows the programs another file or directory under a path,
+  such as an empty `/tmp`. The other one needs a rule, too.
+- `sandbox_enter(fd)` puts the caller inside, if it has only one thread, and closes the
+  descriptor. There is no way out.
+- `sandbox_end(fd)` ends all programs inside. Nobody can enter after that (`ECANCELED`).
+- `sandbox_usage(fd, buffer, length)` writes six numbers of 64 bits: threads now and at most,
+  bytes of memory now and at most, bytes that were added to disks, and nanoseconds of
+  processor time.
+
+Inside, these rules hold for everybody, also for root and for setuid programs:
+
+- What is not allowed gives `ENOENT`, as if it was not there. Directories on the way to
+  something that is allowed can be passed, and list only what leads there. Writing to what can
+  only be read gives `EROFS`, and reading or running without that right `EACCES`. A link or a
+  new name that would give a file more rights gives `EXDEV`, and moving or removing what has a
+  rule `EBUSY`. Permissions are checked as well.
+- Files that were open before entering stay usable. The command `sandbox` passes on only the
+  first three descriptors.
+- Processes outside do not exist: signals and `wait4` give `ESRCH` or `ECHILD`, and they are
+  not in `/proc`. Terminals that were made outside cannot be opened by their name.
+- Without a network, programs reach only sockets that were made in the same sandbox, by TCP
+  and UDP (`ENETUNREACH`, `ECONNREFUSED`). Local sockets in the file system follow the rules
+  for files and need the right to write. Abstract names are separate for each sandbox.
+- Setuid and setgid bits have no effect and cannot be set. Mounting, `chroot`, raw sockets, and
+  settings of the whole computer are refused, also to root.
+- Too many threads give `EAGAIN`, and a full disk or files in memory `ENOSPC`. When the programs
+  need more memory than allowed, the one with the most is ended.
+- A sandbox can contain others, eight deep (`EUSERS`). The rules of all of them hold. Only
+  programs directly outside of a sandbox can change it (`EPERM`).
+
+Not counted are page tables, the buffers of pipes and sockets, and what the kernel later
+writes to gaps in a file that is mapped and shared. There is no limit for the share of the
+processors, and no list of addresses for the network. Port numbers are shared with the
+programs outside.
 
 ## Current Limits
 

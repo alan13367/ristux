@@ -24,6 +24,7 @@ use crate::{
         paging::PagingError,
     },
     sched::{self, Event},
+    security::sandbox::{self, Place as SandboxPlace, SandboxId},
     signal::Signal,
     sync::mutex::{Mutex, Rank},
 };
@@ -95,6 +96,13 @@ impl Memory {
         })
     }
 
+    /// New pages count for a sandbox from now on, if only one process has this memory.
+    pub fn join(&self, sandbox: SandboxPlace) {
+        if self.processes.load(Ordering::Relaxed) == 1 {
+            self.space.lock().sandbox = sandbox;
+        }
+    }
+
     /// Physical address of the page tables. It also tells programs apart.
     pub fn root(&self) -> usize {
         self.root
@@ -146,9 +154,29 @@ impl Memory {
         let mut _loaded: Option<Page> = None;
         let mut patience = Patience::default();
         loop {
-            let result = self.space.lock().prepare(start, end - start, access);
+            let (result, sandbox, len) = {
+                let mut space = self.space.lock();
+                // In a sandbox, only so much that it cannot get far above its limit.
+                let most = if space.sandbox == 0 {
+                    usize::MAX
+                } else {
+                    MOST_AT_ONCE
+                };
+                let len = most.min(end - start);
+                (space.prepare(start, len, access), space.sandbox, len)
+            };
+            if let Some(over) = sandbox::over_limit(sandbox)
+                && !end_largest_in(over)
+            {
+                return Err(Unusable::OutOfMemory);
+            }
             let result = match result {
-                Ok(None) => return Ok(()),
+                Ok(None) if start + len == end => return Ok(()),
+                Ok(None) => {
+                    start += len;
+                    patience = Patience::default();
+                    continue;
+                }
                 Ok(Some(needed)) => {
                     if needed.addr > start {
                         start = needed.addr;
@@ -219,6 +247,8 @@ impl Memory {
     }
 }
 
+/// How much memory a program in a sandbox gets before somebody looks at its limit.
+const MOST_AT_ONCE: usize = 1024 * 1024;
 /// How often a thread tries to get memory before it does something about it.
 const MAX_TRIES: usize = 16;
 /// How often it waits when nothing could be freed. Others can be about to free some.
@@ -323,10 +353,44 @@ fn end_largest() -> bool {
             let Some((pages, memory)) = candidates.max_by_key(|(pages, _)| *pages) else {
                 return false;
             };
-            super::end_for_memory(&memory, pages);
+            super::end_for_memory(&memory, pages, "Out of memory");
             *ending = Some((Arc::downgrade(&memory), now.saturating_add(PATIENCE_NANOS)));
         }
         drop(ending);
+        sched::pause(WAIT_NANOS);
+    }
+}
+
+/// Ends the largest program in a sandbox that has more memory than it may have, and waits
+/// until there is less. Returns false if the current program is the one that ends.
+fn end_largest_in(sandbox: SandboxId) -> bool {
+    /// The same as in `end_largest`.
+    const PATIENCE_NANOS: u64 = 5_000_000_000;
+    static CHOOSING: Mutex<()> = Mutex::new(Rank::Shortage, ());
+
+    let start = crate::time::uptime_nanos();
+    loop {
+        if super::must_end() {
+            return false;
+        }
+        let guard = CHOOSING.lock();
+        if sandbox::over_limit(sandbox.place()).is_none() {
+            return true;
+        }
+        let (ending, others) = super::memories_in(sandbox);
+        let is_going = ending.iter().any(|memory| memory.resident_pages() > 0);
+        let waited = crate::time::uptime_nanos().saturating_sub(start);
+        if !is_going || waited > PATIENCE_NANOS {
+            let others = others
+                .into_iter()
+                .map(|memory| (memory.resident_pages(), memory));
+            let Some((pages, memory)) = others.max_by_key(|(pages, _)| *pages) else {
+                // What is left are files in memory, or pages of those who are gone.
+                return true;
+            };
+            super::end_for_memory(&memory, pages, "Too much memory in a sandbox");
+        }
+        drop(guard);
         sched::pause(WAIT_NANOS);
     }
 }
