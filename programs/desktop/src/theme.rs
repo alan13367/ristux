@@ -6,7 +6,10 @@ use tiny_skia::{
     Color, FillRule, LineCap, Paint, Path, PathBuilder, Pixmap, Rect as Area, Stroke, Transform,
 };
 
-use crate::paint::Picture;
+use crate::{
+    paint::Picture,
+    text::{Fonts, Style},
+};
 
 pub const BACKGROUND: u32 = 0xff1f_2937;
 pub const TITLE_HEIGHT: i32 = 34;
@@ -17,6 +20,8 @@ const ROUNDING: f32 = 9.0;
 const ACTIVE: u32 = 0xff2d_333f;
 const INACTIVE: u32 = 0xff23_2833;
 const SIGN: u32 = 0xffd5_dae3;
+const INACTIVE_TEXT: u32 = 0xff8b_93a3;
+const TEXT_SIZE: f32 = 14.0;
 const HOVERED: u32 = 0xff43_4b5b;
 const CLOSING: u32 = 0xffd4_3d4c;
 
@@ -33,6 +38,7 @@ pub const BUTTONS: [Button; 3] = [Button::Close, Button::Maximize, Button::Minim
 /// All that changes how a title looks.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Title {
+    pub text: String,
     pub width: i32,
     pub is_active: bool,
     pub is_maximized: bool,
@@ -47,17 +53,17 @@ fn paint(color: u32) -> Paint<'static> {
     paint
 }
 
-fn finish(pixmap: &Pixmap) -> Rc<Picture> {
+fn finish(pixmap: &Pixmap) -> Picture {
     let pixels = pixmap.pixels().iter().map(|pixel| {
         let colors = [pixel.blue(), pixel.green(), pixel.red(), pixel.alpha()];
         u32::from_le_bytes(colors)
     });
-    Rc::new(Picture {
+    Picture {
         width: pixmap.width() as i32,
         height: pixmap.height() as i32,
         pixels: pixels.collect(),
         is_opaque: false,
-    })
+    }
 }
 
 fn lines(points: &[(f32, f32)], is_closed: bool) -> Option<Path> {
@@ -92,11 +98,11 @@ pub fn arrow() -> Rc<Picture> {
     let same = Transform::identity();
     pixmap.fill_path(&path, &paint(0xff11_1111), FillRule::Winding, same, None);
     pixmap.stroke_path(&path, &paint(0xffff_ffff), &edge, same, None);
-    finish(&pixmap)
+    Rc::new(finish(&pixmap))
 }
 
 /// The bar above a window.
-pub fn title(title: &Title) -> Rc<Picture> {
+pub fn title(title: &Title, fonts: &mut Fonts) -> Rc<Picture> {
     let (width, height) = (title.width as f32, TITLE_HEIGHT as f32);
     let Some(mut pixmap) = Pixmap::new(title.width.max(1) as u32, TITLE_HEIGHT as u32) else {
         return Rc::default();
@@ -166,7 +172,30 @@ pub fn title(title: &Title) -> Rc<Picture> {
             }
         }
     }
-    finish(&pixmap)
+    let mut picture = finish(&pixmap);
+    draw_text(&mut picture, title, fonts);
+    Rc::new(picture)
+}
+
+/// The text is in the middle of the title, or as close to it as the buttons leave room for.
+fn draw_text(picture: &mut Picture, title: &Title, fonts: &mut Fonts) {
+    const EDGE: f32 = 12.0;
+    let buttons = (BUTTONS.len() as i32 * BUTTON_WIDTH) as f32;
+    let room = title.width as f32 - buttons - 2.0 * EDGE;
+    if room < TEXT_SIZE || title.text.is_empty() {
+        return;
+    }
+    let (style, color) = match title.is_active {
+        true => (Style::Strong, SIGN),
+        false => (Style::Plain, INACTIVE_TEXT),
+    };
+    let line = fonts.fitting_line(style, TEXT_SIZE, &title.text, room);
+    let middle = (title.width as f32 - line.width) / 2.0;
+    let left = middle.min(EDGE + room - line.width).max(EDGE);
+    let metrics = fonts.metrics(style, TEXT_SIZE);
+    let base = (TITLE_HEIGHT as f32 + metrics.above - metrics.below) / 2.0;
+    let area = picture.area();
+    fonts.draw(picture, area, &line, (left.round(), base.round()), color);
 }
 
 #[cfg(test)]
@@ -175,13 +204,15 @@ mod tests {
 
     #[test]
     fn titles_have_round_corners_and_buttons() {
+        let mut fonts = Fonts::from_directory("/nowhere");
         let mut look = Title {
+            text: String::from("A window"),
             width: 300,
             is_active: true,
             is_maximized: false,
             hovered: None,
         };
-        let plain = title(&look);
+        let plain = title(&look, &mut fonts);
         let at = |picture: &Picture, x: usize, y: usize| picture.pixels[y * 300 + x];
         assert_eq!((at(&plain, 0, 0), at(&plain, 299, 0)), (0, 0));
         assert_eq!((at(&plain, 0, 33), at(&plain, 150, 0)), (ACTIVE, ACTIVE));
@@ -189,13 +220,13 @@ mod tests {
         assert_ne!(at(&plain, 300 - 100, 17), ACTIVE);
         look.hovered = Some(Button::Close);
         look.is_maximized = true;
-        let hovered = title(&look);
+        let hovered = title(&look, &mut fonts);
         assert_eq!(
             (at(&hovered, 299, 0), at(&hovered, 0, 0)),
             (CLOSING, ACTIVE)
         );
         look.width = 1;
-        assert_eq!(title(&look).width, 1);
+        assert_eq!(title(&look, &mut fonts).width, 1);
     }
 
     #[test]

@@ -712,6 +712,45 @@ case "$SCENARIO" in
       "^the desktop ended with 0$"
     )
     ;;
+  window)
+    # The terminal of the desktop, which starts with it. What is typed there writes into a file,
+    # and the shell behind the desktop shows it. A place for a character has 9x20 pixels.
+    COMMANDS=(
+      "touch /tmp/said; chmod 666 /tmp/said; tail -f /tmp/said &"
+      "seat -f alice /bin/desktop" "__wait 4"
+      "stty size >> /tmp/said" "__expect 26 90"
+      'echo "$(id -un) $TERM $(tty)" >> /tmp/said' "__expect alice xterm-256color /dev/pts/"
+      # A double click marks a word, and the middle button types it.
+      "clear" "cat >> /tmp/said" "a copied-word" "__expect a copied-word"
+      "__monitor mouse_move -600 -400" "__monitor mouse_move 260 185"
+      "__click 1 2" "__wait 0.5"
+      "__sendkey x" "__click 4 1" "__wait 0.5"
+      "__sendkey ret" "__expect xcopied-word"
+      # The clipboard is another one.
+      "__click 1 1" "__wait 0.6"
+      "__click 1 2" "__wait 0.5"
+      "__sendkey ctrl-shift-c" "__sendkey y" "__sendkey ctrl-shift-v" "__wait 0.5"
+      "__sendkey ret" "__expect ycopied-word" "__sendkey ctrl-d"
+      # Much text at once, and then the program still hears its keys.
+      "seq 1 200000; echo done >> /tmp/said" "__expect done"
+      # A double click on the title makes the window as large as the screen.
+      "__monitor mouse_move 200 -50" "__click 1 2" "__wait 1"
+      "stty size >> /tmp/said" "__expect 37 140"
+      # Another terminal, and one that ends with its shell.
+      "__sendkey ctrl-alt-t" "__wait 2" "tty >> /tmp/said; exit" "__expect /dev/pts/1" "__wait 1"
+      # A program in the terminal hears that its window has closed.
+      "trap 'echo hung up >> /tmp/said' HUP; echo ready >> /tmp/said" "__expect ready"
+      "__sendkey alt-f4" "__expect hung up"
+      "__sendkey ctrl-alt-backspace" "__prompt"
+      'echo "the desktop ended with $?"' "__prompt"
+      # Its own console asks who is there.
+      "__sendkey ctrl-alt-f7" "__wait 1" "root" "__wait 1" "root" "__wait 4"
+      'echo "now $(id -un)" >> /tmp/said' "__expect now root"
+      "__sendkey ctrl-alt-backspace" "__wait 1" "__sendkey ctrl-alt-f1" "__wait 1"
+      "ps | grep -c [t]erminal" "__prompt"
+    )
+    EXPECTS=("^the desktop ended with 0$" "^0$")
+    ;;
   shutdown-timer)
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-2}"
     COMMANDS=("shutdown -k -t 1")
@@ -1412,6 +1451,18 @@ send_command() {
       ;;
     "__wait "*)
       sleep "${command#__wait }"
+      return
+      ;;
+    "__click "*)
+      # A button of the mouse, and how often. The mouse only tells what is held now and then.
+      local button count
+      read -r _ button count <<< "$command"
+      while (( count-- > 0 )); do
+        printf 'mouse_button %s\n' "$button"
+        sleep 0.05
+        printf 'mouse_button 0\n'
+        sleep 0.05
+      done
       return
       ;;
     "__monitor "*)

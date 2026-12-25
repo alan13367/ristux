@@ -78,6 +78,7 @@ file /bin/gzip ../build/programs/out/gzip
 file /bin/git ../build/programs/out/git
 file /bin/desktop ../build/programs/out/desktop
 file /bin/desktop_check ../build/programs/out/desktop_check
+file /bin/terminal ../build/programs/out/terminal
 link /bin/git-receive-pack git
 link /bin/git-upload-pack git
 link /bin/gunzip gzip
@@ -253,6 +254,8 @@ link /usr/bin/env /bin/env
 file /etc/ssl/certs/ca-certificates.crt ../build/ca-certificates.crt
 link /etc/ssl/cert.pem certs/ca-certificates.crt
 package-tree tzdata 2026f ../build/zoneinfo /usr/share/zoneinfo
+package-tree fonts-inter 4.1 ../build/fonts/fonts/inter /usr/share/fonts/inter
+package-tree fonts-jetbrains-mono 2.304 ../build/fonts/fonts/jetbrains-mono /usr/share/fonts/jetbrains-mono
 link /etc/localtime /usr/share/zoneinfo/Etc/UTC
 
 file /etc/os-release etc/os-release
@@ -305,6 +308,7 @@ package cargo @RUST_VERSION@ /bin/cargo deps=rustc,rust-std-libs
 package git 0.1.0 /bin/git
 package desktop 0.1.0 /bin/desktop
 package desktop_check 0.1.0 /bin/desktop_check
+package terminal 0.1.0 /bin/terminal
 package ssh 0.1.0 /bin/ssh
 package edit 0.1.0 /bin/edit
 package vi 0.1.0 /bin/vi deps=edit

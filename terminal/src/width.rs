@@ -1,4 +1,56 @@
-//! How wide characters are in a grid.
+//! How wide characters are in a grid, and what can stand for those that a font does not have.
+
+/// Characters that fonts often do not have, and those that look most like them.
+pub const SIMILAR: [(char, char); 39] = [
+    ('\u{fffd}', '□'),
+    ('−', '–'),
+    ('‑', '-'),
+    ('―', '—'),
+    ('⚠', '‼'),
+    ('✗', '×'),
+    ('✘', '×'),
+    ('✕', '×'),
+    ('✖', '×'),
+    ('✔', '✓'),
+    ('✅', '✓'),
+    ('☑', '✓'),
+    ('☐', '□'),
+    ('☒', '×'),
+    ('◦', '○'),
+    ('◯', '○'),
+    ('⬤', '●'),
+    ('◉', '●'),
+    ('⏺', '●'),
+    ('⏹', '■'),
+    ('◼', '■'),
+    ('◻', '□'),
+    ('❯', '›'),
+    ('❮', '‹'),
+    ('▶', '\u{e0b0}'),
+    ('▸', '›'),
+    ('►', '\u{e0b0}'),
+    ('◀', '\u{e0b2}'),
+    ('▾', '▼'),
+    ('▴', '▲'),
+    ('⋯', '…'),
+    ('✦', '◆'),
+    ('↩', '←'),
+    // With a comma below in Romanian, where the font has a cedilla.
+    ('Ș', 'Ş'),
+    ('ș', 'ş'),
+    ('Ț', 'Ţ'),
+    ('ț', 'ţ'),
+    ('‚', ','),
+    ('„', '"'),
+];
+
+/// The character that looks most like one that the font does not have.
+pub fn similar(character: char) -> Option<char> {
+    let mut known = SIMILAR.iter();
+    known
+        .find(|(missing, _)| *missing == character)
+        .map(|(_, similar)| *similar)
+}
 
 /// How many columns a character takes: 0 for those that change the one before, and 2 for those
 /// of East Asia and pictures.

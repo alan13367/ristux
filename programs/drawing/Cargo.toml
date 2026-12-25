@@ -1,0 +1,11 @@
+[package]
+name = "ristux-drawing"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Pictures, shapes, and text, for the compositor and for programs with windows.
+
+[dependencies]
+swash = { version = "0.2", default-features = false, features = ["std", "scale", "render"] }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }

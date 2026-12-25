@@ -643,7 +643,7 @@ fn check_consoles(checks: &mut Checks) {
     checks.that("a console is in front", (1..=7).contains(&before));
     checks.that(
         "the consoles in use",
-        state().is_some_and(|state| state[2] & 1 == 1 && state[2] >> 5 == 0b11),
+        state().is_some_and(|state| state[2] & 1 == 1 && state[2] >> 5 == 0b111),
     );
 
     // What is written to one in the background, and what it answers, stays there.

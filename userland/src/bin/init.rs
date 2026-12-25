@@ -57,14 +57,20 @@ const SIGNALS: u64 = {
 };
 
 /// The terminals besides the first one, `/dev/tty2` and so on, and the process that has each.
-/// They get a login when somebody goes there.
-struct Others([isize; 5]);
+/// They get a login when somebody goes there, and the last one is for the desktop.
+struct Others([isize; 6]);
+
+const DESKTOP: usize = 7;
 
 impl Others {
     fn start(&mut self) {
         for (process, number) in self.0.iter_mut().zip(2..) {
             if *process <= 0 {
-                *process = start_session(&[c"/bin/login"], number);
+                let program = match number {
+                    DESKTOP => c"/bin/seat",
+                    _ => c"/bin/login",
+                };
+                *process = start_session(&[program], number);
             }
         }
     }
@@ -136,7 +142,7 @@ fn uptime_millis() -> u64 {
 fn all_end_within(millis: u64) -> bool {
     let end = uptime_millis() + millis;
     loop {
-        if !reap(0, &mut Others([0; 5])).0 {
+        if !reap(0, &mut Others([0; 6])).0 {
             return true;
         }
         let left = end.saturating_sub(uptime_millis());
@@ -249,7 +255,7 @@ fn main(_args: &[&[u8]]) -> i32 {
         let _ = sys::sethostname(name.as_ptr(), name.len());
     }
 
-    let others = &mut Others([0; 5]);
+    let others = &mut Others([0; 6]);
     if is_live() {
         run_live(others);
     }

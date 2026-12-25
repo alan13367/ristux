@@ -1,0 +1,474 @@
+//! A window on the desktop: what it shows, what the user does there, and the clipboard.
+//!
+//! A program draws into `Window::picture` when `Window::can_show`, and says with `Window::show`
+//! what has changed. It takes what the user does from `Window::next_event`, and waits for more, or
+//! for files of its own, with `Window::wait`.
+
+mod clipboard;
+mod events;
+mod system;
+
+use std::{
+    collections::VecDeque,
+    error::Error,
+    fs::File,
+    io,
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::fs::FileExt,
+    },
+    time::{Duration, Instant},
+};
+
+use ristux_drawing::{
+    geometry::{Rect, Region},
+    paint::Picture,
+};
+pub use ristux_keyboard::Typed;
+use wayland_client::{
+    Connection, EventQueue, QueueHandle,
+    protocol::{
+        wl_buffer::WlBuffer,
+        wl_compositor::WlCompositor,
+        wl_data_device_manager::WlDataDeviceManager,
+        wl_registry::WlRegistry,
+        wl_seat::WlSeat,
+        wl_shm::{Format, WlShm},
+        wl_surface::WlSurface,
+    },
+};
+use wayland_protocols::{
+    wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+    xdg::{
+        decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
+        shell::client::{
+            xdg_surface::XdgSurface, xdg_toplevel::XdgToplevel, xdg_wm_base::XdgWmBase,
+        },
+    },
+};
+
+pub use clipboard::Selection;
+use events::State;
+pub use system::Watch;
+
+/// The keys that are held while something happens.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Held {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub logo: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Key {
+    /// The number that Linux gives it.
+    pub code: u16,
+    /// What it types without any other key, or a space.
+    pub sign: char,
+    /// What it types now, as a terminal sends it.
+    pub typed: Typed,
+    pub held: Held,
+    /// It is still held.
+    pub is_repeated: bool,
+}
+
+pub const LEFT_BUTTON: u32 = 0x110;
+pub const RIGHT_BUTTON: u32 = 0x111;
+pub const MIDDLE_BUTTON: u32 = 0x112;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pointer {
+    Move,
+    Leave,
+    /// With the number of the click, when there are several quickly after each other.
+    Press(u32, u32),
+    Release(u32),
+    /// How many steps down, or up if it is negative.
+    Wheel(i32),
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// The window has another size, and an empty picture.
+    Resized,
+    /// The user wants it to close.
+    Close,
+    /// The keyboard writes into this window, or no longer does.
+    Focus(bool),
+    Key(Key),
+    /// With the place in the window, and the keys that are held.
+    Pointer(Pointer, (f64, f64), Held),
+    /// What `Window::paste` has asked for.
+    Pasted(Vec<u8>),
+}
+
+pub struct Options<'a> {
+    pub title: &'a str,
+    /// The name of the program, by which the desktop knows it.
+    pub name: &'a str,
+    pub size: (i32, i32),
+    pub smallest: (i32, i32),
+}
+
+/// Memory that the desktop reads.
+struct Buffer {
+    file: File,
+    buffer: WlBuffer,
+    /// What has changed since it was used.
+    missing: Region,
+}
+
+pub struct Window {
+    connection: Connection,
+    queue: EventQueue<State>,
+    state: State,
+    surface: WlSurface,
+    toplevel: XdgToplevel,
+    shell: XdgSurface,
+    shm: WlShm,
+    picture: Picture,
+    buffers: Vec<Buffer>,
+    title: String,
+}
+
+/// As many as one that is shown, one that waits, and one to draw into.
+const MOST_BUFFERS: usize = 3;
+
+impl Window {
+    pub fn new(options: &Options) -> Result<Self, Box<dyn Error>> {
+        let connection = Connection::connect_to_env()
+            .map_err(|error| format!("there is no desktop to show a window on: {error}"))?;
+        let mut queue = connection.new_event_queue();
+        let handle = queue.handle();
+        let registry = connection.display().get_registry(&handle, ());
+        let mut state = State::new(options.size);
+        queue.roundtrip(&mut state)?;
+        let find = |name: &str| {
+            let globals = &mut state.globals.iter();
+            let global = globals.find(|(_, interface, _)| interface == name);
+            global.map(|(name, _, version)| (*name, *version))
+        };
+        let globals = Globals::bind(&registry, &handle, find)?;
+        globals.seat.get_keyboard(&handle, ());
+        globals.seat.get_pointer(&handle, ());
+        state
+            .clipboard
+            .connect(globals.clipboard, globals.primary, &globals.seat, &handle);
+        let surface = globals.compositor.create_surface(&handle, ());
+        let shell = globals.shell.get_xdg_surface(&surface, &handle, ());
+        let toplevel = shell.get_toplevel(&handle, ());
+        toplevel.set_title(options.title.into());
+        toplevel.set_app_id(options.name.into());
+        toplevel.set_min_size(options.smallest.0, options.smallest.1);
+        if let Some(frames) = globals.frames {
+            frames.get_toplevel_decoration(&toplevel, &handle, ());
+        }
+        surface.commit();
+        let mut window = Self {
+            connection,
+            queue,
+            state,
+            surface,
+            toplevel,
+            shell,
+            shm: globals.shm,
+            picture: Picture::default(),
+            buffers: Vec::new(),
+            title: options.title.into(),
+        };
+        // The desktop answers with a size, or leaves it to the program.
+        while window.state.configured.is_none() {
+            window.queue.blocking_dispatch(&mut window.state)?;
+        }
+        window.apply_size();
+        Ok(window)
+    }
+
+    pub fn size(&self) -> (i32, i32) {
+        (self.picture.width, self.picture.height)
+    }
+
+    pub fn has_focus(&self) -> bool {
+        self.state.has_focus
+    }
+
+    pub fn set_title(&mut self, title: &str) {
+        if self.title != title {
+            self.title = title.into();
+            self.toplevel.set_title(title.into());
+        }
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.state.is_fullscreen
+    }
+
+    pub fn set_fullscreen(&mut self, is_wanted: bool) {
+        match is_wanted {
+            true => self.toplevel.set_fullscreen(None),
+            false => self.toplevel.unset_fullscreen(),
+        }
+    }
+
+    /// What the window looks like. Changes are only seen after `show`.
+    pub fn picture(&mut self) -> &mut Picture {
+        &mut self.picture
+    }
+
+    /// The desktop has taken what was shown last. Whoever draws faster only wastes time.
+    pub fn can_show(&self) -> bool {
+        !self.state.waits_for_frame && self.state.busy.len() < MOST_BUFFERS
+    }
+
+    /// Shows the parts that have changed.
+    pub fn show(&mut self, changes: &[Rect]) -> io::Result<()> {
+        let whole = self.picture.area();
+        let mut damage = Region::default();
+        for change in changes {
+            damage.add(*change);
+        }
+        damage.clip(whole);
+        if damage.is_empty() {
+            return Ok(());
+        }
+        for buffer in &mut self.buffers {
+            damage
+                .rects()
+                .iter()
+                .for_each(|rect| buffer.missing.add(*rect));
+        }
+        let free = |buffer: &Buffer| !self.state.busy.contains(&buffer.buffer);
+        let number = match self.buffers.iter().position(free) {
+            Some(number) => number,
+            None => {
+                self.add_buffer()?;
+                self.buffers.len() - 1
+            }
+        };
+        let buffer = &mut self.buffers[number];
+        copy_rows(&self.picture, &buffer.missing, &buffer.file)?;
+        buffer.missing = Region::default();
+        self.surface.attach(Some(&buffer.buffer), 0, 0);
+        for rect in damage.rects() {
+            self.surface
+                .damage_buffer(rect.x, rect.y, rect.width, rect.height);
+        }
+        self.surface.frame(&self.queue.handle(), ());
+        self.surface.commit();
+        self.state.waits_for_frame = true;
+        self.state.busy.push(buffer.buffer.clone());
+        Ok(())
+    }
+
+    fn add_buffer(&mut self) -> io::Result<()> {
+        let (width, height) = self.size();
+        let len = width * height * 4;
+        let file = system::memory(len as u64)?;
+        let handle = self.queue.handle();
+        let pool = self.shm.create_pool(file.as_fd(), len, &handle, ());
+        let format = Format::Xrgb8888;
+        let buffer = pool.create_buffer(0, width, height, width * 4, format, &handle, ());
+        pool.destroy();
+        let mut missing = Region::default();
+        missing.add(self.picture.area());
+        self.buffers.push(Buffer {
+            file,
+            buffer,
+            missing,
+        });
+        Ok(())
+    }
+
+    /// Takes the size that the desktop has given to the window.
+    fn apply_size(&mut self) {
+        let Some((serial, size)) = self.state.configured.take() else {
+            return;
+        };
+        self.shell.ack_configure(serial);
+        if size != self.size() {
+            self.picture = Picture::new(size.0, size.1);
+            self.buffers
+                .drain(..)
+                .for_each(|buffer| buffer.buffer.destroy());
+            self.state.busy.clear();
+            // Whatever the desktop still shows has the old size.
+            self.state.waits_for_frame = false;
+            self.state.events.push_back(Event::Resized);
+        }
+    }
+
+    pub fn next_event(&mut self) -> Option<Event> {
+        self.state.events.pop_front()
+    }
+
+    /// Puts text where other programs can take it.
+    pub fn copy(&mut self, selection: Selection, text: &str) {
+        let handle = self.queue.handle();
+        let serial = self.state.serial;
+        self.state.clipboard.copy(selection, text, serial, &handle);
+    }
+
+    /// Asks for the text there, which comes with an event.
+    pub fn paste(&mut self, selection: Selection) -> io::Result<()> {
+        self.state.clipboard.paste(selection)
+    }
+
+    /// Waits until something happens in the window or with one of the files, or for some time.
+    pub fn wait(&mut self, files: &mut [Watch], timeout: Option<Duration>) -> io::Result<()> {
+        self.dispatch()?;
+        let guard = self.queue.prepare_read();
+        let now = Instant::now();
+        // What is here already has to be looked at first.
+        let timeout = match (&guard, self.state.events.is_empty()) {
+            (Some(_), true) => {
+                let repeat = self.state.next_repeat();
+                let repeat = repeat.map(|next| next.saturating_duration_since(now));
+                timeout.into_iter().chain(repeat).min()
+            }
+            _ => Some(Duration::ZERO),
+        };
+        let transfers = self.state.clipboard.files();
+        let connection = self.connection.as_fd();
+        system::wait(connection, files, &transfers, timeout)?.map_or(Ok(()), |is_ready| {
+            if let Some(guard) = guard.filter(|_| is_ready.connection) {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(wayland_client::backend::WaylandError::Io(error))
+                        if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => return Err(io::Error::other(error)),
+                }
+            }
+            let pasted = self.state.clipboard.transfer(&is_ready.transfers);
+            let pasted = pasted.into_iter().map(Event::Pasted);
+            self.state.events.extend(pasted);
+            Ok(())
+        })?;
+        self.state.repeat(Instant::now());
+        self.dispatch()
+    }
+
+    fn dispatch(&mut self) -> io::Result<()> {
+        self.queue
+            .dispatch_pending(&mut self.state)
+            .map_err(io::Error::other)?;
+        self.apply_size();
+        match self.connection.flush() {
+            Err(wayland_client::backend::WaylandError::Io(error))
+                if error.kind() == io::ErrorKind::WouldBlock =>
+            {
+                Ok(())
+            }
+            result => result.map_err(io::Error::other),
+        }
+    }
+}
+
+/// What the desktop offers.
+struct Globals {
+    compositor: WlCompositor,
+    shm: WlShm,
+    shell: XdgWmBase,
+    seat: WlSeat,
+    clipboard: WlDataDeviceManager,
+    primary: Option<ZwpPrimarySelectionDeviceManagerV1>,
+    frames: Option<ZxdgDecorationManagerV1>,
+}
+
+impl Globals {
+    fn bind(
+        registry: &WlRegistry,
+        handle: &QueueHandle<State>,
+        find: impl Fn(&str) -> Option<(u32, u32)>,
+    ) -> Result<Self, Box<dyn Error>> {
+        macro_rules! bind {
+            ($name:literal, $most:literal) => {
+                find($name)
+                    .map(|(name, version)| registry.bind(name, version.min($most), handle, ()))
+            };
+            ($name:literal, $most:literal, needed) => {
+                bind!($name, $most).ok_or(concat!("the desktop has no ", $name))?
+            };
+        }
+        Ok(Self {
+            compositor: bind!("wl_compositor", 5, needed),
+            shm: bind!("wl_shm", 1, needed),
+            shell: bind!("xdg_wm_base", 3, needed),
+            seat: bind!("wl_seat", 7, needed),
+            clipboard: bind!("wl_data_device_manager", 3, needed),
+            primary: bind!("zwp_primary_selection_device_manager_v1", 1),
+            frames: bind!("zxdg_decoration_manager_v1", 1),
+        })
+    }
+}
+
+/// Writes the rows that have a part of the region. A few pixels too many cost less than a call for
+/// each row.
+fn copy_rows(picture: &Picture, region: &Region, file: &File) -> io::Result<()> {
+    let row = picture.width as usize;
+    let mut bands: Vec<(i32, i32)> = region
+        .rects()
+        .iter()
+        .map(|it| (it.y, it.bottom()))
+        .collect();
+    bands.sort_unstable();
+    let mut done = 0;
+    for (top, bottom) in bands {
+        let top = top.max(done);
+        if top >= bottom {
+            continue;
+        }
+        let pixels = &picture.pixels[top as usize * row..bottom as usize * row];
+        file.write_all_at(system::bytes(pixels), (top as usize * row * 4) as u64)?;
+        done = bottom;
+    }
+    Ok(())
+}
+
+/// A file that a program waits for, together with its window.
+pub fn watch(file: BorrowedFd<'_>, wants_to_write: bool) -> Watch<'_> {
+    Watch {
+        file,
+        wants_to_write,
+        is_ready: false,
+    }
+}
+
+type Events = VecDeque<Event>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_rows_that_changed_are_written() {
+        let picture = Picture {
+            pixels: (0..100).collect(),
+            ..Picture::new(10, 10)
+        };
+        let path = std::env::temp_dir().join(format!("ristux-window-{}", std::process::id()));
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(400).unwrap();
+        let mut region = Region::default();
+        region.add(Rect::new(2, 3, 1, 2));
+        region.add(Rect::new(7, 4, 2, 2));
+        copy_rows(&picture, &region, &file).unwrap();
+        let mut bytes = [0; 400];
+        file.read_exact_at(&mut bytes, 0).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let pixels: Vec<u32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|it| u32::from_ne_bytes(*it))
+            .collect();
+        assert!(pixels[..30].iter().chain(&pixels[60..]).all(|it| *it == 0));
+        assert_eq!(pixels[30..60], picture.pixels[30..60]);
+    }
+}

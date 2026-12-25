@@ -275,9 +275,9 @@ can be updated without reinstalling.
 #### Desktop
 
 The terminal stays a complete system of its own. The desktop is another virtual console:
-`Ctrl+Alt+F1` and so on switch, and the installer asks which one comes first. So far there is
-what it stands on: the consoles, the screen as `/dev/dri/card0`, `/dev/input`, shared memory, and
-passing open files between programs. The design is in [desktop.md](desktop.md).
+`Ctrl+Alt+F1` and so on switch, and the installer will ask which one comes first. So far there
+are windows with a mouse, keyboard layouts, and a clipboard, and a terminal in a window: press
+`Ctrl+Alt+F7` and log in. The design is in [desktop.md](desktop.md).
 
 What it must be:
 
@@ -291,11 +291,11 @@ What it must be:
 
 1. **Virtual consoles, and the screen for programs** as `/dev/dri/card0`, with the calls of Linux. Done.
    Programs draw into memory, and the kernel copies it, so it can always take the screen back.
-2. **A compositor** in Rust that speaks Wayland, so that programs written for it can be ported.
+2. **A compositor** in Rust that speaks Wayland, so that programs written for it can be ported. Done.
    What it draws is a list of simple shapes and pictures, as GPUs want it. The first part that
    draws such a list uses the CPU, and one for a GPU can take its place.
-3. **The desktop itself:** panel, launcher, files, settings, and a terminal, with a toolkit that
-   can draw without a GPU.
+3. **The desktop itself:** panel, launcher, files, and settings, with a toolkit that can draw
+   without a GPU. The terminal is done.
 4. **A display driver for Intel:** resolution, several monitors, and pictures without tearing.
    Until then the firmware chooses the resolution.
 5. **Acceleration.** It needs a driver for the GPU in the kernel and one for Vulkan in programs.

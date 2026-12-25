@@ -62,9 +62,21 @@ Each line only knows the one below it. The kernel knows nothing about windows.
   in one keeps the settings from before and says where the mistake is.
 
 - **Crates instead of a framework.** `wayland-server` speaks the protocol without any C,
-  `tiny-skia` draws shapes, and `cosmic-text` with `swash` lays out and draws text. `smithay` has
-  far more than this needs, and its own way to handle devices. Each of the crates is behind an
-  interface of ours, so that it can be replaced.
+  `tiny-skia` draws shapes, and `swash` lays out and draws text. `smithay` has far more than this
+  needs, and its own way to handle devices. Each of the crates is behind an interface of ours, so
+  that it can be replaced. `cosmic-text` would add an editor and a search for fonts on top of
+  `swash`; two families whose place is known need neither.
+- **One terminal and one keyboard for both worlds.** The crates `terminal` and `keyboard`, at the top
+  of the repository, need no system. The kernel uses them for its consoles, and the desktop for its
+  windows, so a program behaves the same on both, and a mistake is only repaired once.
+- **What programs with windows share** is in `programs/drawing` (areas, pictures, text), which the
+  compositor uses, too, and in `programs/window` (a window, its events, the clipboard).
+- **Two families of fonts,** Inter for what people read and JetBrains Mono for terminals, both under
+  the Open Font License. `scripts/fetch_fonts.sh` fetches them for the image and compares their
+  checksums. They have Latin, Greek, and Cyrillic. Chinese, Japanese, Korean, and pictures are
+  boxes until there is a package for them, because such a font is larger than the desktop.
+- **A terminal keeps the size of its lines.** When a window gets narrower, long lines are cut off
+  and not wrapped again. Programs on the whole screen draw themselves again anyway.
 
 ## Steps
 
@@ -78,14 +90,17 @@ Each one works alone, has its tests, and leaves a system that can be used.
    *Check:* a test program draws a picture that a screenshot confirms, the terminal comes back
    unchanged, and it also does so when the program is stopped, hangs, or is killed.
 3. **The compositor** with one program, then windows, pointer, keyboard layouts, and the clipboard.
-   Done: `/bin/desktop`, in `programs/desktop`. Titles have no text yet, things cannot be pulled
-   from one window to another, and nothing starts it; `seat -f USER /bin/desktop PROGRAM` does.
-   The description of the keys is made from the tables of the kernel, and
+   Done: `/bin/desktop`, in `programs/desktop`. Things cannot be pulled from one window to another
+   yet. The description of the keys is made from the tables of the kernel, and
    `scripts/check_keymaps.py` compares both with `libxkbcommon`.
    *Check:* limits for memory, for the time from a key to the screen, and that nothing is drawn
    while nothing changes.
-4. **The toolkit and the terminal** of the desktop, with fonts that scale.
-5. **Panel, launcher, settings, files**, and the question of the installer whether the desktop or
+4. **The terminal** of the desktop, with fonts that scale. Done: `/bin/terminal`, in
+   `programs/terminal`. It has 10,000 lines of history, marks words and lines, tells programs about
+   the mouse, and changes the size of its text. The desktop starts on `/dev/tty7`, after the name
+   and the password, and opens one; `Ctrl+Alt+T` and `Super+Enter` open more.
+   *Check:* `scripts/quick_fixture.sh window`.
+5. **A toolkit, and with it the panel, launcher, settings, and files**, and the question of the installer whether the desktop or
    the terminal comes first.
 
 Known limits until there is a driver for the display: one resolution, chosen by the firmware, and

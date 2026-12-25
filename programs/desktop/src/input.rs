@@ -43,6 +43,8 @@ const ON_RIGHT: u32 = 8;
 const KEY_Q: u16 = 16;
 const KEY_TAB: u16 = 15;
 const KEY_BACKSPACE: u16 = 14;
+const KEY_T: u16 = 20;
+const KEY_ENTER: u16 = 28;
 const KEY_F4: u16 = 62;
 
 const SHIFT: u32 = 1;
@@ -688,6 +690,8 @@ impl Desktop {
                 }
             }
             (modifiers, KEY_BACKSPACE) if modifiers == CTRL | ALT => self.is_over = true,
+            (modifiers, KEY_T) if modifiers == CTRL | ALT => self.wants_terminal = true,
+            (SUPER, KEY_ENTER) => self.wants_terminal = true,
             _ => return false,
         }
         true

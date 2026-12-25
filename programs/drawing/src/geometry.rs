@@ -104,8 +104,7 @@ impl Rect {
         Self::new(x, y, width, height)
     }
 
-    #[cfg(test)]
-    fn pixels(self) -> i64 {
+    pub fn pixels(self) -> i64 {
         i64::from(self.width) * i64::from(self.height)
     }
 
@@ -183,7 +182,6 @@ impl Region {
         self.0.iter().any(|part| part.contains(point))
     }
 
-    #[cfg(test)]
     pub fn pixels(&self) -> i64 {
         self.0.iter().map(|part| part.pixels()).sum()
     }

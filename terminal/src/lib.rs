@@ -13,7 +13,7 @@ use core::fmt::{self, Write};
 
 mod width;
 
-pub use width::columns;
+pub use width::{SIMILAR, columns, similar};
 
 /// A color of a character: 0 for the usual one, `INDEXED` with a number up to 255, or `DIRECT`
 /// with red, green, and blue.
@@ -32,6 +32,26 @@ pub const PALETTE: [u32; 16] = [
 pub const FOREGROUND: u32 = 0xc8c8c8;
 pub const BACKGROUND: u32 = 0x000000;
 
+/// The colors that a terminal has, as red, green, and blue.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Scheme {
+    pub foreground: u32,
+    /// For bold text without a color.
+    pub bright: u32,
+    pub background: u32,
+    pub palette: [u32; 16],
+}
+
+impl Scheme {
+    /// Those of the text consoles.
+    pub const CONSOLE: Self = Self {
+        foreground: FOREGROUND,
+        bright: 0xffffff,
+        background: BACKGROUND,
+        palette: PALETTE,
+    };
+}
+
 impl Color {
     const USUAL: Self = Self(0);
 
@@ -44,11 +64,11 @@ impl Color {
         Self(DIRECT | part(red) << 16 | part(green) << 8 | part(blue))
     }
 
-    fn resolve(self, usual: u32) -> u32 {
+    fn resolve(self, usual: u32, palette: &[u32; 16]) -> u32 {
         let value = self.0 & 0xff_ffff;
         match self.0 & !0xff_ffff {
             INDEXED => match value {
-                0..16 => PALETTE[value as usize],
+                0..16 => palette[value as usize],
                 // A cube with six steps for each part, and 24 grays
                 16..232 => {
                     let step = |step: u32| if step == 0 { 0 } else { 55 + step * 40 };
@@ -70,6 +90,8 @@ const REVERSED: u8 = 1 << 3;
 const HIDDEN: u8 = 1 << 4;
 pub const CROSSED: u8 = 1 << 5;
 pub const ITALIC: u8 = 1 << 6;
+/// In the last column: the text goes on in the next line, because there was no more room.
+pub const GOES_ON: u8 = 1 << 7;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct Style {
@@ -95,8 +117,21 @@ pub struct Cell {
     style: Style,
 }
 
+/// A line without the empty places at its end.
+fn without_end(line: &[Cell]) -> Vec<Cell> {
+    let blank = Cell::default();
+    let end = line.iter().rposition(|cell| *cell != blank);
+    line[..end.map_or(0, |end| end + 1)].to_vec()
+}
+
 /// The right half of a wide character.
 const TAIL: char = '\0';
+
+impl Default for Cell {
+    fn default() -> Self {
+        Self::blank(Style::default())
+    }
+}
 
 impl Cell {
     fn blank(style: Style) -> Self {
@@ -108,6 +143,10 @@ impl Cell {
 
     /// The colors of the character and behind it, as red, green, and blue.
     pub fn colors(&self) -> (u32, u32) {
+        self.colors_in(&Scheme::CONSOLE)
+    }
+
+    pub fn colors_in(&self, scheme: &Scheme) -> (u32, u32) {
         let Style {
             mut foreground,
             background,
@@ -118,8 +157,9 @@ impl Cell {
             foreground.0 += 8;
         }
         let is_white = flags & BOLD != 0 && foreground == Color::USUAL;
-        let mut front = foreground.resolve(if is_white { 0xffffff } else { FOREGROUND });
-        let back = background.resolve(BACKGROUND);
+        let usual = if is_white { scheme.bright } else { scheme.foreground };
+        let mut front = foreground.resolve(usual, &scheme.palette);
+        let back = background.resolve(scheme.background, &scheme.palette);
         if flags & DIM != 0 {
             // Halfway to the background
             front = (front >> 1 & 0x7f7f7f) + (back >> 1 & 0x7f7f7f);
@@ -137,6 +177,10 @@ impl Cell {
 
     pub fn has(&self, flag: u8) -> bool {
         self.style.flags & flag != 0
+    }
+
+    pub fn is_bold(&self) -> bool {
+        self.has(BOLD)
     }
 
     pub fn is_tail(&self) -> bool {
@@ -266,6 +310,8 @@ pub struct Terminal {
     shape: Shape,
     keeps_to_line: bool,
     pub modes: Modes,
+    /// For programs that ask for the colors.
+    pub scheme: Scheme,
     /// Whether a new line also starts at the left.
     pub returns_at_line_end: bool,
     state: State,
@@ -274,6 +320,8 @@ pub struct Terminal {
     replies: Vec<u8>,
     /// The lines that have left the main screen, the last one at the end.
     history: VecDeque<Vec<Cell>>,
+    /// How many lines have left it since the start, also those that are forgotten.
+    pub gone: u64,
     /// How many of them stay.
     pub most_history: usize,
     /// What comes for the terminal itself, and whether it can be such a text.
@@ -300,12 +348,14 @@ impl Terminal {
             shape: Shape::Block,
             keeps_to_line: false,
             modes: Modes::default(),
+            scheme: Scheme::CONSOLE,
             returns_at_line_end: true,
             state: State::Ground,
             sequence: Sequence::default(),
             last: ' ',
             replies: Vec::new(),
             history: VecDeque::new(),
+            gone: 0,
             most_history: 0,
             text: String::new(),
             is_command: false,
@@ -318,7 +368,7 @@ impl Terminal {
     }
 
     /// The lines that have left the screen, from the oldest one. They have the width that the
-    /// terminal had then.
+    /// terminal had then, without empty places at the end.
     pub fn history(&self) -> &VecDeque<Vec<Cell>> {
         &self.history
     }
@@ -362,8 +412,9 @@ impl Terminal {
         };
         let main = if self.is_alternate { &self.other } else { &self.cells };
         if self.most_history > 0 {
-            let lines = main.chunks(old_columns).take(gone).map(<[Cell]>::to_vec);
+            let lines = main.chunks(old_columns).take(gone).map(without_end);
             self.history.extend(lines);
+            self.gone += gone as u64;
             let extra = self.history.len().saturating_sub(self.most_history);
             self.history.drain(..extra);
         }
@@ -402,7 +453,10 @@ impl Terminal {
             ("0" | "2", title) => self.title = String::from(title),
             // Programs choose their colors by those of the terminal.
             ("10" | "11", "?") => {
-                let color = if number == "10" { FOREGROUND } else { BACKGROUND };
+                let color = match number {
+                    "10" => self.scheme.foreground,
+                    _ => self.scheme.background,
+                };
                 let [blue, green, red, _] = color.to_le_bytes().map(|part| u32::from(part) * 257);
                 self.reply(format_args!("\x1b]{number};rgb:{red:04x}/{green:04x}/{blue:04x}\x1b\\"));
             }
@@ -503,6 +557,8 @@ impl Terminal {
             if self.keeps_to_line {
                 self.position.column = self.columns - width;
             } else {
+                let last = (self.position.row + 1) * self.columns - 1;
+                self.cells[last].style.flags |= GOES_ON;
                 self.next_row();
                 self.position.column = 0;
             }
@@ -568,11 +624,12 @@ impl Terminal {
         let count = count.min(bottom - top);
         // Only what leaves the whole screen at its top, and not the page of an editor.
         if top == 0 && !self.is_alternate && self.most_history > 0 {
+            self.gone += count as u64;
             for line in self.cells[..count * columns].chunks(columns) {
                 if self.history.len() >= self.most_history {
                     self.history.pop_front();
                 }
-                self.history.push_back(line.to_vec());
+                self.history.push_back(without_end(line));
             }
         }
         let lines = &mut self.cells[top * columns..bottom * columns];
@@ -649,7 +706,9 @@ impl Terminal {
             returns_at_line_end,
             replies,
             history,
+            gone: self.gone,
             most_history,
+            scheme: self.scheme,
             ..Self::new(self.rows, self.columns)
         };
     }
@@ -1038,12 +1097,19 @@ mod tests {
     fn lines_go_to_the_history() {
         let mut terminal = terminal(2, 10, "1\n2\n3\n4\n5\n6");
         let lines: Vec<String> = terminal.history().iter().map(|line| text(line)).collect();
-        assert_eq!(lines, ["2", "3", "4"]);
+        assert_eq!((lines.concat().as_str(), terminal.gone), ("234", 4));
         // Neither those of an editor, nor those of a part of the screen.
         let _ = terminal.write_str("\x1b[?1049h\n\n\n\n\x1b[?1049l\x1b[2;2r\n\n");
         assert_eq!(terminal.history().len(), 3);
         let _ = terminal.write_str("\x1b[3J");
         assert!(terminal.history().is_empty());
+    }
+
+    #[test]
+    fn long_lines_are_marked() {
+        let terminal = terminal(3, 5, "0123456\nab");
+        let marked = |row: usize| terminal.cells()[row * 5 + 4].has(GOES_ON);
+        assert_eq!([marked(0), marked(1)], [true, false]);
     }
 
     #[test]

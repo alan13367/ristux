@@ -22,9 +22,8 @@ use crate::{
     sched::{self, Event},
     sync::spinlock::{self, SpinLock},
 };
-pub use font::similar;
-pub use ristux_terminal::PALETTE;
 use ristux_terminal::Terminal;
+pub use ristux_terminal::{PALETTE, similar};
 use screen::Screen;
 
 /// The time between two pictures.

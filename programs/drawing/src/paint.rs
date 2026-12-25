@@ -153,7 +153,7 @@ fn draw(canvas: &mut Canvas, item: &Item, part: Rect) {
 
 /// One pixel over another. Works on two colors at a time, and the compiler makes that eight.
 #[inline(always)]
-fn over(top: u32, bottom: u32) -> u32 {
+pub fn over(top: u32, bottom: u32) -> u32 {
     const HALF: u32 = 0x00ff_00ff;
     let rest = 255 - (top >> 24);
     let scale = |pair: u32| {

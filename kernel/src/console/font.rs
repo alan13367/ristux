@@ -1,6 +1,8 @@
 //! The font of the console: Spleen by Frederic Cambus, in four sizes. Its license is in
 //! `kernel/fonts/LICENSE`, and `scripts/make_console_font.py` made the files.
 
+use ristux_terminal::{SIMILAR, similar};
+
 const FILES: [&[u8]; 4] = [
     include_bytes!("../../fonts/spleen-8x16.font"),
     include_bytes!("../../fonts/spleen-12x24.font"),
@@ -11,50 +13,6 @@ const FILES: [&[u8]; 4] = [
 const HEAD: usize = 8;
 /// Stands for everything that the font does not have.
 pub const UNKNOWN: char = '□';
-
-/// Characters that are missing, and those that look most like them.
-const SIMILAR: [(char, char); 39] = [
-    ('\u{fffd}', '□'),
-    ('−', '–'),
-    ('‑', '-'),
-    ('―', '—'),
-    ('⚠', '‼'),
-    ('✗', '×'),
-    ('✘', '×'),
-    ('✕', '×'),
-    ('✖', '×'),
-    ('✔', '✓'),
-    ('✅', '✓'),
-    ('☑', '✓'),
-    ('☐', '□'),
-    ('☒', '×'),
-    ('◦', '○'),
-    ('◯', '○'),
-    ('⬤', '●'),
-    ('◉', '●'),
-    ('⏺', '●'),
-    ('⏹', '■'),
-    ('◼', '■'),
-    ('◻', '□'),
-    ('❯', '›'),
-    ('❮', '‹'),
-    ('▶', '\u{e0b0}'),
-    ('▸', '›'),
-    ('►', '\u{e0b0}'),
-    ('◀', '\u{e0b2}'),
-    ('▾', '▼'),
-    ('▴', '▲'),
-    ('⋯', '…'),
-    ('✦', '◆'),
-    ('↩', '←'),
-    // With a comma below in Romanian, where the font has a cedilla.
-    ('Ș', 'Ş'),
-    ('ș', 'ş'),
-    ('Ț', 'Ţ'),
-    ('ț', 'ţ'),
-    ('‚', ','),
-    ('„', '"'),
-];
 
 #[derive(Clone, Copy)]
 pub struct Font {
@@ -121,14 +79,6 @@ impl Font {
                 bits >> unused
             })
     }
-}
-
-/// The character that looks most like one that the font does not have.
-pub fn similar(character: char) -> Option<char> {
-    let mut known = SIMILAR.iter();
-    known
-        .find(|(missing, _)| *missing == character)
-        .map(|(_, similar)| *similar)
 }
 
 pub fn self_test() -> bool {

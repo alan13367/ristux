@@ -892,7 +892,10 @@ impl Dispatch<XdgToplevel, Key> for Desktop {
                 };
                 match request {
                     xdg_toplevel::Request::SetParent { .. } => window.parent = parent,
-                    xdg_toplevel::Request::SetTitle { title } => window.title = short(title),
+                    xdg_toplevel::Request::SetTitle { title } => {
+                        window.title = short(title);
+                        desktop.wants_frame = true;
+                    }
                     xdg_toplevel::Request::SetAppId { app_id } => window.app = short(app_id),
                     xdg_toplevel::Request::SetMinSize { width, height } => {
                         window.smallest = (width.max(0), height.max(0));

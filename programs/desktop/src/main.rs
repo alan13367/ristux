@@ -6,10 +6,8 @@
 mod clipboard;
 mod desktop;
 mod devices;
-mod geometry;
 mod input;
 mod keymap;
-mod paint;
 mod screen;
 mod shell;
 mod surfaces;
@@ -35,7 +33,12 @@ use wayland_server::{
     backend::{ClientData, ClientId, DisconnectReason},
 };
 
+use ristux_drawing::{geometry, paint, text};
+
 use crate::{desktop::Desktop, devices::Device, paint::CpuPainter, screen::Screen};
+
+/// What opens with Ctrl+Alt+T, and when the desktop starts.
+const TERMINAL: &str = "/bin/terminal";
 
 struct Program;
 
@@ -66,13 +69,11 @@ fn seat() -> Result<OwnedFd, Box<dyn Error>> {
     Ok(socket)
 }
 
-/// Starts a program, and gives something to read from when it has ended.
-fn start(command: &[OsString], socket: &std::ffi::OsStr) -> io::Result<UnixStream> {
+/// Starts a program that finds this desktop, and gives something to read from when it has ended.
+fn start(command: &[OsString]) -> io::Result<UnixStream> {
     let (ours, mut theirs) = UnixStream::pair()?;
     let mut child = Command::new(&command[0])
         .args(&command[1..])
-        .env("WAYLAND_DISPLAY", socket)
-        .env_remove("RISTUX_SEAT")
         .process_group(0)
         .spawn()?;
     thread::spawn(move || {
@@ -95,16 +96,31 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
     let size = (screen.width, screen.height);
     let mut desktop = Desktop::new(&display.handle(), size, screen.rate);
     let listener = ListeningSocket::bind_auto("wayland", 0..32)?;
-    let socket = listener.socket_name().unwrap_or_default().to_os_string();
+    // SAFETY: no other thread is running yet.
+    unsafe {
+        env::set_var(
+            "WAYLAND_DISPLAY",
+            listener.socket_name().unwrap_or_default(),
+        );
+        env::remove_var("RISTUX_SEAT");
+    }
     let mut program = match command {
-        [] => None,
-        command => Some(start(command, &socket)?),
+        [] => {
+            desktop.wants_terminal = true;
+            None
+        }
+        command => Some(start(command)?),
     };
     let mut devices: Vec<Device> = Vec::new();
     let mut inputs = Vec::new();
     let mut painter = CpuPainter;
 
     while !desktop.is_over {
+        if std::mem::take(&mut desktop.wants_terminal)
+            && let Err(error) = start(&[TERMINAL.into()])
+        {
+            eprintln!("desktop: {TERMINAL}: {error}");
+        }
         if desktop.wants_frame
             && !screen.is_busy()
             && let Some(damage) = desktop.draw(&mut screen.canvas(), &mut painter)

@@ -1,0 +1,17 @@
+[package]
+name = "ristux-terminal-window"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# The terminal of the desktop.
+
+[[bin]]
+name = "terminal"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+ristux-drawing = { path = "../drawing" }
+ristux-terminal = { path = "../../terminal" }
+ristux-window = { path = "../window" }

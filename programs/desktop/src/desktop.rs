@@ -29,6 +29,7 @@ use crate::{
     paint::{Canvas, Content, Item, Painter, Picture},
     shell::{Shell, Size},
     surfaces::{Key, Surfaces},
+    text::{Fonts, Style},
     theme::{self, BACKGROUND, Title},
 };
 
@@ -60,7 +61,10 @@ pub struct Desktop {
     pub wants_frame: bool,
     /// The user wants to end the session.
     pub is_over: bool,
+    /// The user wants a new terminal.
+    pub wants_terminal: bool,
     titles: HashMap<Key, (Title, u32, Rc<Picture>)>,
+    fonts: Fonts,
     /// What the screen shows.
     last: Vec<(Identity, Rect)>,
     /// Programs that wait until the picture is on the screen.
@@ -68,6 +72,17 @@ pub struct Desktop {
     start: Instant,
     last_key: Key,
     last_serial: u32,
+}
+
+/// Without its fonts, the desktop still works.
+fn load_fonts() -> Fonts {
+    let mut fonts = Fonts::default();
+    for style in [Style::Plain, Style::Strong] {
+        if let Err(error) = fonts.check(style) {
+            eprintln!("desktop: no text: {error}");
+        }
+    }
+    fonts
 }
 
 impl Desktop {
@@ -94,7 +109,9 @@ impl Desktop {
             keyboard: Keyboard::new(),
             wants_frame: true,
             is_over: false,
+            wants_terminal: false,
             titles: HashMap::new(),
+            fonts: load_fonts(),
             last: Vec::new(),
             waiting: Vec::new(),
             start: Instant::now(),
@@ -173,6 +190,9 @@ impl Desktop {
             _ => None,
         };
         let look = Title {
+            text: self
+                .window(key)
+                .map_or_else(String::new, |it| it.title.clone()),
             width: self.area(key).width,
             is_active: self.keyboard_window() == Some(key),
             is_maximized: self
@@ -185,7 +205,7 @@ impl Desktop {
             return (*version, Rc::clone(picture));
         }
         let version = last.map_or(0, |(_, version, _)| version.wrapping_add(1));
-        let picture = theme::title(&look);
+        let picture = theme::title(&look, &mut self.fonts);
         self.titles
             .insert(key, (look, version, Rc::clone(&picture)));
         (version, picture)

@@ -1,0 +1,14 @@
+[package]
+name = "ristux-window"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# A window on the desktop: what it shows, what the user does there, and the clipboard.
+
+[dependencies]
+libc = "0.2"
+ristux-drawing = { path = "../drawing" }
+ristux-keyboard = { path = "../../keyboard" }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
