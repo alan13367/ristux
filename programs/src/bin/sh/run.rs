@@ -1078,6 +1078,9 @@ impl Shell {
                 let is_ready = self.redirects(redirects, &mut saved);
                 if let Ok(true) = is_ready {
                     self.complain(&format!("{}: command not found", show(name)));
+                    if let Some(hint) = hint_for(name) {
+                        write_to(2, format!("{hint}\n").as_bytes());
+                    }
                 }
                 self.restore(saved);
                 Ok(if is_ready? { 127 } else { 1 })
@@ -1727,4 +1730,18 @@ fn trace_word(word: &[u8]) -> Vec<u8> {
         word if word.iter().any(|byte| *byte < 32) => variables::quote(word),
         word => variables::single_quote(word),
     }
+}
+
+/// What to use instead of a command that this system does not have.
+fn hint_for(name: &[u8]) -> Option<String> {
+    let hints = std::fs::read_to_string("/usr/share/ristux/missing-commands").ok()?;
+    let name = std::str::from_utf8(name).ok()?;
+    let of_line = |line: &str| {
+        let (names, hint) = line.split_once('\t')?;
+        names
+            .split(' ')
+            .any(|other| other == name)
+            .then(|| hint.to_owned())
+    };
+    hints.lines().find_map(of_line)
 }

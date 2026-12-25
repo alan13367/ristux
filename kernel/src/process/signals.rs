@@ -208,6 +208,8 @@ pub enum Delivery {
     Stop,
     /// End the whole program.
     EndProgram(ExitReason),
+    /// By something that the program did itself.
+    Crash(Signal, Cause),
     /// Another thread ended or replaced the program.
     EndThread,
 }
@@ -387,7 +389,17 @@ impl ProcessTable {
                 return Delivery::Handler(signal, action, cause);
             }
             if !signal.has_stop_default() {
-                return Delivery::EndProgram(ExitReason::Signaled(signal.number()));
+                let is_crash = match cause {
+                    Cause::Error { .. } => true,
+                    Cause::Process { pid: sender, .. } | Cause::Thread { pid: sender, .. } => {
+                        signal == Signal::Abrt && sender == pid
+                    }
+                    _ => false,
+                };
+                return match is_crash {
+                    true => Delivery::Crash(signal, cause),
+                    false => Delivery::EndProgram(ExitReason::Signaled(signal.number())),
+                };
             }
             // Nobody could continue an orphaned group.
             if signal != Signal::Stop && is_orphaned {

@@ -31,6 +31,8 @@ const PT_LOAD: u32 = 1;
 const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
+const STT_FUNC: u8 = 2;
+const SYMBOL_SIZE: usize = 24;
 const SHT_RELA: u32 = 4;
 const SHT_NOBITS: u32 = 8;
 
@@ -93,6 +95,7 @@ struct Symbol {
     info: u8,
     shndx: u16,
     value: u64,
+    size: u64,
 }
 
 struct Object {
@@ -126,6 +129,8 @@ struct LinkOptions<'a> {
     mode: LinkMode,
     entry: &'a [u8],
     export_roots: Vec<Vec<u8>>,
+    /// Leaves out the names of functions.
+    strips_all: bool,
 }
 
 struct ArchiveMember {
@@ -497,6 +502,10 @@ fn parse_symbols(object: &mut Object, symtab_index: usize) -> Result<(), &'stati
             value: u64::from_le_bytes([
                 entry[8], entry[9], entry[10], entry[11], entry[12], entry[13], entry[14],
                 entry[15],
+            ]),
+            size: u64::from_le_bytes([
+                entry[16], entry[17], entry[18], entry[19], entry[20], entry[21], entry[22],
+                entry[23],
             ]),
         });
     }
@@ -1204,6 +1213,106 @@ fn write_elf(
     out
 }
 
+/// Adds the names of the functions, so that a crash can be explained.
+fn append_symbols(out: &mut Vec<u8>, objects: &[Object], segments: &[Segment]) {
+    let Some(text) = segments
+        .iter()
+        .find(|segment| segment.kind == SegmentKind::Text)
+    else {
+        return;
+    };
+    let names = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
+    // The first symbol and the first name are empty.
+    let mut symbols = Vec::new();
+    symbols.resize(SYMBOL_SIZE, 0);
+    let mut strings = Vec::new();
+    strings.push(0);
+    for object in objects {
+        for symbol in &object.symbols {
+            let Some(section) = object.sections.get(symbol.shndx as usize) else {
+                continue;
+            };
+            let is_function = symbol.info & 0xf == STT_FUNC && !symbol.name.is_empty();
+            if !is_function || !section.live || section.segment != Some(SegmentKind::Text) {
+                continue;
+            }
+            let at = symbols.len();
+            symbols.resize(at + SYMBOL_SIZE, 0);
+            put_u32(&mut symbols, at, strings.len() as u32);
+            // All of them are local, because nothing is linked with a program.
+            symbols[at + 4] = STT_FUNC;
+            put_u16(&mut symbols, at + 6, 1);
+            put_u64(&mut symbols, at + 8, section.out_addr + symbol.value);
+            put_u64(&mut symbols, at + 16, symbol.size);
+            strings.extend_from_slice(&symbol.name);
+            strings.push(0);
+        }
+    }
+    let count = (symbols.len() / SYMBOL_SIZE) as u32;
+    let symbols_at = align(out.len() as u64, 8);
+    out.resize(symbols_at as usize, 0);
+    out.extend_from_slice(&symbols);
+    let strings_at = out.len() as u64;
+    out.extend_from_slice(&strings);
+    let names_at = out.len() as u64;
+    out.extend_from_slice(names);
+    let headers = align(out.len() as u64, 8);
+    out.resize(headers as usize + 5 * 64, 0);
+    put_u64(out, 40, headers);
+    put_u16(out, 58, 64);
+    put_u16(out, 60, 5);
+    put_u16(out, 62, 4);
+    let (symbols_len, strings_len) = (symbols.len() as u64, strings.len() as u64);
+    let text_len = text.bytes.len() as u64;
+    write_shdr(
+        out,
+        headers,
+        1,
+        1,
+        SHT_PROGBITS,
+        6,
+        text.offset,
+        text_len,
+        0,
+        0,
+        16,
+        0,
+    );
+    put_u64(out, headers as usize + 64 + 16, text.vaddr);
+    write_shdr(
+        out,
+        headers,
+        2,
+        7,
+        SHT_SYMTAB,
+        0,
+        symbols_at,
+        symbols_len,
+        3,
+        count,
+        8,
+        24,
+    );
+    write_shdr(
+        out,
+        headers,
+        3,
+        15,
+        SHT_STRTAB,
+        0,
+        strings_at,
+        strings_len,
+        0,
+        0,
+        1,
+        0,
+    );
+    let names_len = names.len() as u64;
+    write_shdr(
+        out, headers, 4, 23, SHT_STRTAB, 0, names_at, names_len, 0, 0, 1, 0,
+    );
+}
+
 fn archive_member_payload<'a>(name: &[u8], data: &'a [u8]) -> Result<&'a [u8], &'static str> {
     if name.starts_with(b"#1/") {
         let name_len =
@@ -1357,14 +1466,23 @@ fn link_objects(inputs: Vec<Vec<u8>>, options: &LinkOptions<'_>) -> Result<Vec<u
     } else {
         Vec::new()
     };
-    Ok(write_elf(
+    let mut output = write_elf(
         &mut segments,
         entry,
         options.mode,
         &relocations,
         &exported_globals,
         &rustc_metadata,
-    ))
+    );
+    if options.mode == LinkMode::Executable && !options.strips_all {
+        append_symbols(&mut output, &objects, &segments);
+    }
+    Ok(output)
+}
+
+/// Also as `rustc` passes it through a compiler for C.
+fn is_strip_all(arg: &[u8]) -> bool {
+    matches!(arg, b"--strip-all" | b"-s" | b"-Wl,--strip-all" | b"-Wl,-s")
 }
 
 fn is_ignored_flag(arg: &[u8]) -> bool {
@@ -1377,7 +1495,6 @@ fn is_ignored_flag(arg: &[u8]) -> bool {
             | b"--eh-frame-hdr"
             | b"--gc-sections"
             | b"--no-gc-sections"
-            | b"--strip-all"
             | b"-static"
             | b"--no-dynamic-linker"
     ) || arg.starts_with(b"-O")
@@ -1504,7 +1621,7 @@ fn parse_args<'a>(
             version_script = Some(path);
         } else if arg == b"--no-undefined-version" {
             // The Ristux linker validates requested exports itself.
-        } else if is_ignored_flag(arg) || is_ignored_wl_flag(arg) {
+        } else if is_strip_all(arg) || is_ignored_flag(arg) || is_ignored_wl_flag(arg) {
             // rustc emits GNU linker mode flags even for our static-only
             // linker. They do not change the current Ristux output model.
         } else if let Some(option) = option_value_name(arg) {
@@ -1566,6 +1683,7 @@ fn run_link(args: &[&[u8]]) -> i32 {
         },
         entry,
         export_roots,
+        strips_all: args.iter().any(|arg| is_strip_all(arg)),
     };
     let image = match link_objects(inputs, &options) {
         Ok(image) => image,
@@ -1867,6 +1985,7 @@ fn self_test() -> i32 {
         mode: LinkMode::Executable,
         entry: b"_start",
         export_roots: Vec::new(),
+        strips_all: false,
     };
     let image = match link_objects(objects, &options) {
         Ok(image) => image,
@@ -1895,6 +2014,7 @@ fn archive_self_test() -> i32 {
         mode: LinkMode::Executable,
         entry: b"_start",
         export_roots: Vec::new(),
+        strips_all: false,
     };
     let image = match link_objects(inputs, &options) {
         Ok(image) => image,
@@ -1922,6 +2042,7 @@ fn shared_self_test() -> i32 {
         mode: LinkMode::Shared,
         entry: b"",
         export_roots,
+        strips_all: false,
     };
     let mut inputs = Vec::new();
     inputs.push(make_selftest_object());

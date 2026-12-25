@@ -1,0 +1,22 @@
+# What to use instead of commands that are not here. The shell shows this after "command not
+# found". Each line has names, a tab, and the text.
+gcc cc clang g++ c++ tcc	There is no C compiler on Ristux. Rust programs are built with 'cargo' and 'rustc'.
+python python3 pip pip3	There is no Python on Ristux. Use 'bash', 'awk', and 'jq', or a Rust program.
+node npm npx yarn pnpm bun deno	There is no JavaScript on Ristux. Use 'bash', 'awk', and 'jq', or a Rust program.
+perl ruby php lua java go	This language is not on Ristux. Use 'bash', 'awk', and 'jq', or a Rust program.
+apt apt-get dpkg yum dnf rpm pacman apk brew snap	Ristux has no server for packages. 'pkg list' shows what is installed.
+systemctl service journalctl	Ristux has no systemd. 'ps' shows what runs, and 'shutdown' turns the computer off.
+docker podman	Use 'sandbox run' to run a command that reaches only what you give it.
+vim nvim nano emacs	Use 'edit FILE' to edit a file.
+wget	Use 'curl -O ADDRESS'.
+ifconfig	Use 'ip addr'.
+route	Use 'ip route'.
+netstat	Use 'ss'.
+strace ltrace gdb lldb	Programs cannot be traced on Ristux yet.
+dig nslookup host	Use 'getent hosts NAME'.
+rsync	Use 'cp -a', or 'tar' and 'ssh'.
+unzip zip	Use 'tar' with 'gzip', 'bzip2', or 'xz'. Archives of zip cannot be read yet.
+tmux screen	Use the consoles: Ctrl+Alt+F1 to F6.
+htop	Use 'top'.
+lsof fuser	'ls -l /proc/PID/fd' shows the files of a process.
+dmesg	The messages of the kernel are on the serial port.

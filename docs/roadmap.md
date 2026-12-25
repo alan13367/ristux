@@ -302,7 +302,8 @@ What it must be:
    without a GPU. Done, except for what
    [desktop.md](desktop.md) lists.
 4. **A display driver for Intel:** resolution, several monitors, and pictures without tearing.
-   Until then the firmware chooses the resolution.
+   Until then the firmware chooses the resolution. It waits until Ristux may be started on
+   the target computer, because it cannot be tested anywhere else.
 5. **Acceleration.** It needs a driver for the GPU in the kernel and one for Vulkan in programs.
    Mesa is C and C++, which the system does not have, so this needs a decision first. Toolkits
    that need a GPU, such as GPUI, come after it.
@@ -334,11 +335,13 @@ other phases except where noted. Each step is useful without the next one.
    links, open descriptors, or using up memory and processes, reaches nothing outside,
    and nothing of it is left after the end.
 4. **Sandboxes: changes and record.**
+   Done, with `sandbox run --layer` and `--record`. 7,200 random operations gave the same
+   results in a layer as in a real directory.
    *Check:* two agents change the same project at the same time. Applying one and
    dropping the other gives exactly the files of the first. The recorded list of
    changes is the same as that of a comparison of all files.
-5. **Text for both.** `md` and `help`, `/etc/AGENTS.md`, `--json` for the system
-   commands, and crash reports. Small pieces that can be done at any time.
+5. **Text for both.** Done: `md`, `man`, `/etc/AGENTS.md`, `crashes`, and hints for
+   commands that are missing. `--json` for more of the system commands comes with step 7.
    *Check:* an agent that knows only `/etc/AGENTS.md` answers a fixed list of questions
    about the running system correctly.
 6. **Model service**, with keys, budgets, and nibble-rs as the local engine. AVX2 and

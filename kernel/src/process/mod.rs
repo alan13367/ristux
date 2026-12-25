@@ -6,6 +6,7 @@
 mod alarms;
 #[cfg(feature = "broken-calls")]
 mod broken;
+mod crashes;
 mod files;
 mod identity;
 mod image;
@@ -37,6 +38,7 @@ pub use alarms::{
 };
 #[cfg(feature = "broken-calls")]
 pub use broken::{BREAK_CALL, break_call, is_broken};
+pub use crashes::{crashes, remember_crash};
 pub use files::*;
 pub use identity::*;
 use image::Program;

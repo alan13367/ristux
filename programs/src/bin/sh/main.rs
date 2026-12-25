@@ -18,6 +18,7 @@ mod run;
 mod state;
 mod syntax;
 mod test;
+mod usage;
 mod variables;
 
 use std::os::unix::ffi::OsStringExt;

@@ -9,7 +9,9 @@ use crate::{
     parse::{is_name, unescape},
     state::{EXTRAS, Extra, Flow, Run, SETTINGS, Setting, Shell, last_error, show, write_to},
     syntax::Assignment,
-    test, variables,
+    test,
+    usage::TEXTS,
+    variables,
 };
 
 /// An argument of a command such as `declare`, which can be an assignment.
@@ -1300,7 +1302,27 @@ fn enable(shell: &mut Shell, words: &[Vec<u8>], _: &[Item<'_>]) -> Run {
     Ok(shell.print(text.as_bytes()))
 }
 
-fn help(shell: &mut Shell, _: &[Vec<u8>], _: &[Item<'_>]) -> Run {
+fn help(shell: &mut Shell, words: &[Vec<u8>], _: &[Item<'_>]) -> Run {
+    let options = shell.options(words, "dms")?;
+    let names = &words[options.len..];
+    if !names.is_empty() {
+        let mut status = 1;
+        for name in names {
+            let is_it = |text: &&(&str, &str, &str)| text.0.as_bytes() == name;
+            if let Some((name, args, text)) = TEXTS.iter().find(is_it) {
+                let usage = format!("{name} {args}");
+                let text = format!("{name}: {}\n    {text}\n", usage.trim_end());
+                status = shell.print(text.as_bytes());
+            }
+        }
+        if status != 0 {
+            let name = show(&names[names.len() - 1]);
+            let hint =
+                format!("no help topics match `{name}'.  Try `help help' or `man -k {name}'.");
+            shell.error(b"help", &hint);
+        }
+        return Ok(status);
+    }
     let mut text = String::from("These commands are part of the shell:\n");
     for names in TABLE.chunks(8) {
         let names: Vec<_> = names

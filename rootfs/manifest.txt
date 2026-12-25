@@ -11,6 +11,7 @@ file /bin/tcp testdata/proc-macro-smoke.sh
 file /bin/tcg testdata/cargo-git-smoke.sh
 file /bin/tcgs testdata/cargo-ssh-git-smoke.sh
 file /bin/sandbox_command_check testdata/sandbox.sh
+file /bin/documentation_check testdata/documentation.sh
 file /bin/power_cut_work testdata/power-cuts.sh
 file /bin/edit ../build/userland/edit.elf
 file /bin/vi ../build/userland/edit.elf
@@ -71,6 +72,9 @@ file /bin/awk ../build/programs/out/awk
 file /bin/bc ../build/programs/out/bc
 file /bin/cmp ../build/programs/out/cmp
 file /bin/column ../build/programs/out/column
+file /bin/man ../build/programs/out/man
+file /bin/md ../build/programs/out/md
+file /bin/crashes ../build/programs/out/crashes
 file /bin/curl ../build/programs/out/curl
 file /bin/diff ../build/programs/out/diff
 file /bin/file ../build/programs/out/file
@@ -272,6 +276,17 @@ link /etc/localtime /usr/share/zoneinfo/Etc/UTC
 
 file /etc/os-release etc/os-release
 file /etc/hosts etc/hosts
+file /etc/AGENTS.md etc/AGENTS.md
+# What `man` shows, and what the shell says about commands that are missing.
+file /usr/share/doc/ristux/abi.md ../docs/abi.md
+file /usr/share/doc/ristux/agents.md ../docs/agents.md
+file /usr/share/doc/ristux/commands.md ../docs/commands.md
+file /usr/share/doc/ristux/desktop.md ../docs/desktop.md
+file /usr/share/doc/ristux/drivers.md ../docs/drivers.md
+file /usr/share/doc/ristux/installer.md ../docs/installer.md
+file /usr/share/doc/ristux/roadmap.md ../docs/roadmap.md
+file /usr/share/doc/ristux/toolchain.md ../docs/toolchain.md
+file /usr/share/ristux/missing-commands share/missing-commands
 # The kernel shows there what the network says about names.
 link /etc/resolv.conf /proc/net/pnp
 link /etc/mtab /proc/self/mounts
@@ -401,6 +416,9 @@ package awk 0.1.0 /bin/awk
 package bc 0.1.0 /bin/bc
 package cmp 0.1.0 /bin/cmp
 package column 0.1.0 /bin/column
+package man 0.1.0 /bin/man
+package md 0.1.0 /bin/md
+package crashes 0.1.0 /bin/crashes
 package curl 0.1.0 /bin/curl
 package diff 0.1.0 /bin/diff
 package file 0.1.0 /bin/file

@@ -8,11 +8,14 @@ pub mod disks;
 pub mod fat;
 pub mod format;
 pub mod glob;
+pub mod highlight;
 pub mod http;
+pub mod markdown;
 pub mod pack;
 pub mod processes;
 pub mod sandbox;
 pub mod signals;
+pub mod symbols;
 pub mod terminal;
 pub use ristux_regex as regex;
 

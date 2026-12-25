@@ -1,6 +1,11 @@
 //! The terminal that a program shows its output on.
 
-use std::{io, mem, os::fd::RawFd};
+use std::{
+    io::{self, Write},
+    mem,
+    os::fd::RawFd,
+    process::{Command, Stdio},
+};
 
 /// Rows and columns, unless the file is no terminal, or does not know.
 pub fn size(file: RawFd) -> Option<(usize, usize)> {
@@ -19,6 +24,26 @@ pub fn width() -> usize {
     let wanted = std::env::var("COLUMNS").ok();
     let wanted = wanted.and_then(|text| text.parse().ok());
     wanted.unwrap_or_else(|| size(1).map_or(80, |(_, columns)| columns))
+}
+
+/// Shows text with the program that `PAGER` names, or with `less`, which ends at once if the
+/// text fits on the screen.
+pub fn page(text: &str) -> io::Result<()> {
+    let wanted = std::env::var("PAGER")
+        .ok()
+        .filter(|name| !name.trim().is_empty());
+    let mut child = Command::new("sh")
+        .args(["-c", wanted.as_deref().unwrap_or("less -FRX")])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    if let Some(mut input) = child.stdin.take() {
+        match input.write_all(text.as_bytes()) {
+            // Whoever has read enough leaves.
+            Err(err) if err.kind() != io::ErrorKind::BrokenPipe => return Err(err),
+            _ => {}
+        }
+    }
+    child.wait().map(drop)
 }
 
 /// Standard input without lines and echo, until this is dropped.

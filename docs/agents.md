@@ -51,7 +51,7 @@ Any user can create one without root. Rights can only shrink, and a sandbox can
 contain others, which suits subagents. A program holds it as a file descriptor, so
 that `poll` and `epoll` report its end.
 
-Members, limits, files, and the network are done. The calls and their rules are in
+All of it is done, except for a share of the processors and addresses for the network. The calls and their rules are in
 [abi.md](abi.md#sandboxes), and the command is:
 
 ```sh
@@ -59,21 +59,26 @@ sandbox run --write . --memory 4G --time 10m -- cargo test
 ```
 
 It can read the programs and settings of the system, and nothing of the home directory
-unless that is given. It has an empty `/tmp` of its own, no network, and no variables that
-look like keys. Everything that the command started ends with it. Starting it takes a few
+unless that is given. It has an empty `/tmp` and an empty home directory of its own, so
+that tools such as Cargo work, no network, and no variables that look like keys. Everything that the command started ends with it. Starting it takes a few
 milliseconds. `sandbox --help` has the options.
 
-A share of the processors, addresses for the network, changes, and the record are missing.
-The last two could look like this:
+Changes can wait until somebody has looked at them:
 
 ```sh
 sandbox run --layer try1 --write . -- sh ./risky.sh
-sandbox changes try1        # what would change, as a list or a diff
+sandbox changes try1        # what is different, or with --diff how
 sandbox apply try1          # or: sandbox drop try1
 ```
 
-Several agents can then work on the same project at the same time, each in a layer
-of its own, without copying it.
+Several agents can so work on the same project at the same time, each in a layer of its own,
+without copying it. A layer stays until it is applied or dropped, and later commands go on in
+it. `apply` refuses when somebody else has changed the same files since the layer was made.
+Layers are in `~/.local/state/sandbox`.
+
+`--record=FILE` writes down which programs the command starts and how they end, which other
+computers they talk to, and what is different in the layer, as a JSON object on each line.
+The kernel makes the record, so programs inside cannot avoid it.
 
 ### 2. Yawl, built in
 
@@ -153,14 +158,21 @@ disks. It does so with the same commands as a person, not through a second inter
 
 ### 5. Text that both can read
 
-- **Markdown is the format for documentation.** `md` shows it in the terminal, with
-  tables and coloured code, and `help TOPIC` opens the documentation of the installed
-  version, offline. Yawl has a renderer that could become a small shared crate.
+- **Markdown is the format for documentation.** `md FILE` shows it in the terminal, with
+  tables and coloured code. `man` opens the documentation of the installed version, offline:
+  `man NAME` shows the help of a command, a document, or what the table in `abi.md` says about
+  a system call, and `man -k WORD` searches. It runs commands that it asks for help in a
+  sandbox.
 - **`/etc/AGENTS.md`** describes the system for agents: what is different from Linux,
   what is missing, and where to look. An agent otherwise assumes Linux, and guesses.
-- **Errors that say what to do.** A program that crashes leaves a text report with the
-  reason, the registers, and a backtrace with function names. A command that is missing
-  here says what to use instead.
+- **Errors that say what to do.** `crashes` shows why the last program crashed, and in which
+  function. The kernel keeps the last 16 in `/proc/crashes`, with the registers and the
+  addresses on the stack that follow a call, and the linker leaves the names of functions in
+  programs. Users see only their own. A command that is missing here says what to use
+  instead; `/usr/share/ristux/missing-commands` has the list.
+
+`md`, `man`, `/etc/AGENTS.md`, `crashes`, and the hints are done. More commands with `--json`
+belong to part 4.
 
 ### 6. Work that goes on without you
 

@@ -254,6 +254,10 @@ pub fn handle_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) {
             }
             Delivery::Stop => process::wait_while_stopped(),
             Delivery::EndProgram(reason) => process::exit_group(reason),
+            Delivery::Crash(signal, cause) => {
+                process::remember_crash(frame, signal, cause);
+                process::exit_group(ExitReason::Signaled(signal.number()));
+            }
             Delivery::EndThread => process::exit_thread(0),
         }
     }

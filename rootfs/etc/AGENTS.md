@@ -1,0 +1,64 @@
+# Ristux, for agents
+
+You are on Ristux, a Unix-like system in Rust for x86-64. It is **not Linux**, although
+`uname` says so and most of what you know from Linux works the same. This file lists what is
+different. People can read it, too.
+
+## Look here first
+
+| Question | Answer |
+| --- | --- |
+| What is this version? | `cat /etc/os-release` |
+| How does a command work? | `NAME --help`, or `man NAME` |
+| Which documents are there? | `man`, and `man -k WORD` searches in them |
+| Which system calls are there? | `man abi`, and `man 2 NAME` for one |
+| Which packages are installed? | `pkg list` |
+| What does this computer have? | `lscpu`, `lsblk`, `lspci`, `lsusb`, `free -h`, `ip addr` |
+
+## What is there
+
+- `bash` is our own shell, with the syntax of Bash 5. `sh` is the same program.
+- The usual commands have the options and the output of GNU: coreutils, `find`, `grep`, `sed`,
+  `awk`, `diff`, `patch`, `tar`, `gzip`, `curl`, `less`, and others. `rg`, `fd`, and `jq`
+  are installed.
+- `git` does the everyday work: commits, branches, merges, rebases, stashes, and remotes.
+- `cargo` and `rustc` compile Rust programs. This is the only compiler here.
+- `edit FILE` is the editor. `yawl` is a harness for coding agents.
+
+## What is missing
+
+- **C.** There is no `gcc`, `cc`, `clang`, or libc. Crates that compile C code do not build.
+- **Python, Node, Perl, and Ruby.** Write scripts with `bash`, `awk`, `sed`, and `jq`, or a
+  small Rust program.
+- **`apt`, `dnf`, and `brew`.** `pkg` lists what is installed, but there is no server with more.
+- **`systemd`.** There is no `systemctl` and no `journalctl`. `/bin/init` starts what is needed.
+- **`docker`.** Use `sandbox`.
+- **`cargo test`** does not work yet, because programs cannot unwind after a panic. Write
+  checks as a program that ends with a status, and run that. Cargo cannot use crates.io yet,
+  either: use `path` dependencies or `--offline` with what is there.
+- **IPv6**, swap, and `ptrace`, so also `strace` and `gdb`.
+
+## Work safely
+
+`sandbox run` runs a command that reaches only what you give it, without root and in a few
+milliseconds:
+
+```sh
+sandbox run --write . -- cargo build          # no network, and nothing else of the home
+sandbox run --layer try --write . -- sh fix.sh # keep the changes apart
+sandbox changes --diff try                     # look at them
+sandbox apply try                              # or: sandbox drop try
+```
+
+You can be in such a sandbox yourself. Then files outside of it do not exist
+(`No such file or directory`), others can only be read (`Read-only file system`), and the
+network can be unreachable. That is a decision of the user. Tell them what you need instead of
+looking for a way around it.
+
+## Good to know
+
+- `/tmp` is in memory and empty after a restart.
+- Changes reach the disk within five seconds, or at once with `sync`.
+- Root's password and `sudo` are for the user. `sudo` asks each time.
+- The console is `/dev/tty1` to `/dev/tty6`, and the desktop is on the seventh.
+- When a program crashes, the console says why, with the address of the instruction.

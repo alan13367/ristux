@@ -56,6 +56,7 @@ pub const ENTRIES: &[Entry] = &[
         format!("{}\n", crate::boot_config::command_line().unwrap_or(""))
     }),
     Entry::text("", "cpuinfo", cpuinfo),
+    Entry::text("", "crashes", process::crashes),
     Entry::text("", "devices.txt", crate::drivers::devices::list),
     Entry::text("", "filesystems", || {
         String::from(

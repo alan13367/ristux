@@ -126,6 +126,11 @@ case "$SCENARIO" in
     COMMANDS=("command_check /usr/share/testdata/commands/*.txt" "__expect  passed, " "__prompt")
     EXPECTS=("^command_check: [0-9]* passed, 0 failed$")
     ;;
+  documentation)
+    # What the system says about itself, about missing commands, and about crashes.
+    COMMANDS=("documentation_check" "__expect documentation.sh: " "__prompt")
+    EXPECTS=("^documentation.sh: [0-9]* passed, 0 failed$")
+    ;;
   yawl)
     # Yawl with a stand-in for a model, which asks it to write, compile, run, and change a
     # program.
