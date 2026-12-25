@@ -35,6 +35,12 @@ is "variables" "$(sandbox run sh -c 'echo $MY_API_KEY,$MY_NAME,$TMPDIR')" ",name
 is "wanted variables" "$(sandbox run -e MY_API_KEY sh -c 'echo $MY_API_KEY')" secret
 is "home" "$(sandbox run sh -c 'cat /root/*/project/file 2>/dev/null || echo none')" none
 
+is "own home" "$(sandbox run sh -c 'ls -A ~; echo x > ~/.x; cat ~/.x; mkdir ~/.cache'; ls ~/.x 2>/dev/null)" x
+is "home and a place in it" "$(cd ~ && sandbox run -r "$place/other" sh -c "pwd; ls -A; cat $place/other/file")" "$HOME
+${place#$HOME/}
+other"
+is "the real home" "$(sandbox run -r ~ sh -c 'ls -A ~' | grep -c "${place#$HOME/}")" 1
+
 cd project || exit 1
 is "read" "$(sandbox run -r . sh -c 'pwd; cat file')" "$place/project
 text"
@@ -75,6 +81,72 @@ is "sandbox in a sandbox" "$(sandbox run -w . sandbox run -r . cat shared)" shar
 is "no more than outside" "$(sandbox run -r . sandbox run -w . sh -c 'echo x 2>/dev/null > shared || echo no')" no
 is "usage" "$(sandbox run -u true 2>&1 | grep -c '^time .* memory .* processes 1$')" 1
 is "terminal" "$(sandbox run sh -c 'tty; test -t 2 && echo yes' 2>/dev/tty | tail -1)" yes
+# Layers
+export XDG_STATE_HOME=$place/state
+cd "$place" && mkdir -p code/src code/old && cd code || exit 1
+echo one > src/one; echo two > src/two; echo old > old/file; printf 'a\nb\nc\n' > text
+find . -type f -exec cksum {} + | sort > ../before
+work='echo changed > src/one; rm -r old; mkdir new; echo x > new/x; printf "a\nB\nc\n" > text; echo two > src/two; mv src/two src/moved'
+sandbox run -l first -w . sh -c "$work"; is "work in a layer" $? 0
+is "nothing has changed" "$(find . -type f -exec cksum {} + | sort | cmp - ../before && echo same)" same
+is "changes" "$(sandbox changes first)" "A new/
+A new/x
+D old/
+A src/moved
+M src/one
+D src/two
+M text"
+is "a difference" "$(sandbox changes --diff first | grep '^[-+]' | tail -4)" "--- a/text
++++ b/text
+-b
++B"
+is "go on" "$(sandbox run -l first sh -c 'pwd; cat src/one; ls')" "$place/code
+changed
+new
+src
+text"
+is "the list" "$(sandbox layers)" "first	$place/code"
+sandbox run -l second -w . sh -c 'echo other > src/one; echo y > y'
+cp -r . ../expected; (cd ../expected && sh -c "$work")
+sandbox apply first; is "apply" $? 0
+is "as without a layer" "$(diff -r . ../expected && echo same)" same
+is "it is gone then" "$(sandbox changes first 2>&1)" "sandbox: there is no layer 'first'"
+is "others have changed it" "$(sandbox apply second 2>&1)" "M src/one (also changed outside)
+sandbox: nothing was applied; use --force to replace these"
+is "and nothing happened" "$(cat src/one; ls y 2>/dev/null)" changed
+sandbox drop second; is "drop" $? 0
+is "none is left" "$(sandbox layers)" ""
+sandbox run -l third -w . sleep 3 & sleep 1
+is "in use" "$(sandbox drop third 2>&1)" "sandbox: the layer is in use"
+wait; sandbox drop third
+is "no directory" "$(sandbox run -l new true 2>&1)" "sandbox: a new layer needs a directory, as in --write=."
+is "a file" "$(sandbox run -l new -w text true 2>&1)" "sandbox: text: a layer can only cover directories"
+is "a bad name" "$(sandbox run -l ../x -w . true 2>&1 | cut -c1-30)" "sandbox: '../x' is no name for"
+cd "$common" || exit 1
+sandbox run -l tmp -w . sh -c 'echo layer > shared; rm back; echo z > /tmp/z'
+is "a place in /tmp" "$(cat shared; sandbox changes tmp)" "shared
+D back
+M shared"
+is "a sandbox in it" "$(sandbox run -l tmp sandbox run -w . sh -c 'echo inner >> shared; cat shared')" "layer
+inner"
+sandbox apply tmp; is "apply it" "$(cat shared; ls)" "layer
+inner
+shared"
+
+# The record
+mkdir -p "$place/rec" && cd "$place/rec" || exit 1
+sandbox run -o ../log -l rec -w . sh -c '/bin/echo "a b" > x; false; sleep 9 & sleep 1; kill $!; wait; nc -w 1 10.0.2.2 9 2>/dev/null; exit 5'
+is "status with a record" $? 5
+is "programs" "$(jaq -r 'select(.event == "start") | .args | join(" ")' ../log | grep -v '^sh' | sort)" "/bin/echo a b
+nc -w 1 10.0.2.2 9
+sleep 1
+sleep 9"
+is "how they ended" "$(jaq -c 'select(.event == "end") | [.status, .signal]' ../log | sort | tr '\n' ' ')" "[0,null] [0,null] [1,null] [5,null] [null,15] "
+is "connections" "$(jaq -r 'select(.event == "connection") | "\(.protocol) \(.address) \(.refused)"' ../log)" "tcp 10.0.2.2:9 true"
+is "changes in it" "$(jaq -r 'select(.event == "change") | "\(.kind) \(.path)"' ../log)" "added $place/rec/x"
+sandbox drop rec
+sandbox run -o /none/log true 2>/dev/null; is "no place for a record" $? 125
+
 sandbox run sleep 20 & sleep 1
 kill $!; wait $!; is "told to end" $? 143
 is "nothing is left in /tmp" "$(ls -d /tmp/sandbox-* 2>/dev/null)" ""

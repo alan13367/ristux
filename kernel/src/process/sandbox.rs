@@ -7,7 +7,9 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
-use super::{Process, ProcessState, ProcessTable, current_sandbox, with_current, with_table};
+use super::{
+    Process, ProcessState, ProcessTable, current_sandbox, record, with_current, with_table,
+};
 use crate::{
     fs::{self, PollReady, special::new_id},
     sched::{self, Event},
@@ -28,6 +30,7 @@ pub struct Sandbox {
     most_threads: AtomicU64,
     /// Nanoseconds on a CPU of the processes that have ended.
     ended_runtime: AtomicU64,
+    pub(super) record: record::Slot,
 }
 
 /// What a program has open that created a sandbox.
@@ -42,6 +45,8 @@ pub enum SandboxError {
     IsOver,
     /// No thread fits in any more.
     IsFull,
+    /// Somebody records it already.
+    HasRecord,
 }
 
 /// How much its programs use, in bytes, threads, and nanoseconds.
@@ -57,7 +62,7 @@ pub struct SandboxUsage {
 
 impl Sandbox {
     /// This one and those around it.
-    fn chain(&self) -> impl Iterator<Item = &Self> {
+    pub(super) fn chain(&self) -> impl Iterator<Item = &Self> {
         core::iter::successors(Some(self), |inner| inner.outer.as_deref())
     }
 }
@@ -96,6 +101,7 @@ impl Holder {
             thread_limit: AtomicU64::new(UNLIMITED),
             most_threads: AtomicU64::new(0),
             ended_runtime: AtomicU64::new(0),
+            record: record::Slot::new(None),
         })))
     }
 
@@ -106,6 +112,10 @@ impl Holder {
         } else {
             Err(SandboxError::NotOutside)
         }
+    }
+
+    pub(super) fn sandbox(&self) -> Arc<Sandbox> {
+        Arc::clone(&self.0)
     }
 
     pub fn set_thread_limit(&self, limit: u64) {
@@ -143,6 +153,7 @@ impl Holder {
             }
         });
         sched::notify(self.event());
+        self.0.notify_record();
     }
 
     pub fn event(&self) -> Event {
@@ -151,9 +162,8 @@ impl Holder {
 
     /// Readable when all processes that were inside have ended.
     pub fn poll(&self) -> PollReady {
-        let had_any = self.0.is_entered.load(Relaxed) || self.0.is_over.load(Relaxed);
         PollReady {
-            read: had_any && with_table(|table| !table.lives_in(self.0.id)),
+            read: has_ended(&self.0),
             ..PollReady::default()
         }
     }
@@ -176,6 +186,12 @@ impl Holder {
             runtime: running + self.0.ended_runtime.load(Relaxed),
         }
     }
+}
+
+/// Whether programs were inside, or can never be, and none is any more.
+pub(super) fn has_ended(sandbox: &Sandbox) -> bool {
+    let had_any = sandbox.is_entered.load(Relaxed) || sandbox.is_over.load(Relaxed);
+    had_any && with_table(|table| !table.lives_in(sandbox.id))
 }
 
 impl Process {
@@ -234,10 +250,14 @@ impl ProcessTable {
 
     /// A process in a sandbox has ended.
     pub(super) fn leave_sandbox(&self, process: &Process) {
+        if let Some(sandbox) = &process.sandbox {
+            record::add_end(sandbox, process);
+        }
         for level in process.sandbox.iter().flat_map(|sandbox| sandbox.chain()) {
             level.ended_runtime.fetch_add(process.runtime(), Relaxed);
             if !self.lives_in(level.id) {
                 sched::notify(Event::Special(level.event));
+                level.notify_record();
             }
         }
     }

@@ -2,6 +2,7 @@
 
 use std::{
     ffi::CString,
+    fs::File,
     io,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -17,6 +18,8 @@ const REPLACE: usize = 4099;
 const ENTER: usize = 4100;
 const END: usize = 4101;
 const USAGE: usize = 4102;
+const LAYER: usize = 4103;
+const RECORD: usize = 4104;
 const CLOSE_RANGE: usize = 436;
 
 pub const READ: usize = 1;
@@ -81,6 +84,15 @@ impl Sandbox {
 
     /// Shows the programs something else in the place of a file or directory.
     pub fn replace(&self, path: &Path, by: &Path) -> io::Result<()> {
+        self.put(REPLACE, path, by)
+    }
+
+    /// Keeps what the programs change in a directory in another one.
+    pub fn layer(&self, path: &Path, changes: &Path) -> io::Result<()> {
+        self.put(LAYER, path, changes)
+    }
+
+    fn put(&self, number: usize, path: &Path, by: &Path) -> io::Result<()> {
         let (path, by) = (text(path)?, text(by)?);
         let args = [
             self.number(),
@@ -89,7 +101,7 @@ impl Sandbox {
             0,
             0,
         ];
-        call(REPLACE, args).map(drop)
+        call(number, args).map(drop)
     }
 
     /// Puts the current process inside, and closes its descriptor of the sandbox. Needs no
@@ -103,11 +115,91 @@ impl Sandbox {
         call(END, [self.number(), 0, 0, 0, 0]).map(drop)
     }
 
+    /// Gives a file that has an `Entry` for everything that the programs do from now on. It is
+    /// at its end when they have all ended.
+    pub fn record(&self) -> io::Result<File> {
+        let fd = call(RECORD, [self.number(), 0, 0, 0, 0])?;
+        // SAFETY: The kernel has just made this descriptor for us.
+        Ok(unsafe { File::from_raw_fd(fd as RawFd) })
+    }
+
     pub fn usage(&self) -> io::Result<Usage> {
         let mut usage = Usage::default();
         let output = &raw mut usage as usize;
         call(USAGE, [self.number(), output, size_of::<Usage>(), 0, 0])?;
         Ok(usage)
+    }
+}
+
+/// Something that a program in a sandbox has done.
+pub struct Entry {
+    /// Nanoseconds since 1970.
+    pub time: u64,
+    pub pid: u32,
+    pub event: Event,
+}
+
+pub enum Event {
+    Start {
+        parent: u32,
+        program: Vec<u8>,
+        args: Vec<Vec<u8>>,
+    },
+    /// With the status as `wait` gives it.
+    End { status: u32 },
+    /// A connection to another computer, or the first message to it.
+    Connection {
+        protocol: &'static str,
+        is_refused: bool,
+        address: Vec<u8>,
+    },
+    /// Nobody has read these in time.
+    Lost { count: u32 },
+}
+
+impl Entry {
+    const HEADER: usize = 24;
+
+    /// The entries that one `read` gave, without those of an unknown kind.
+    pub fn all(mut data: &[u8]) -> impl Iterator<Item = Self> {
+        std::iter::from_fn(move || {
+            let (header, rest) = data.split_at_checked(Self::HEADER)?;
+            let word = |index: usize| {
+                let at = 8 + index * 4;
+                u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
+            };
+            let len = word(3) as usize;
+            let text = rest.get(..len)?;
+            data = rest.get(len.next_multiple_of(8)..).unwrap_or_default();
+            let event = Event::new(word(0), word(2), text);
+            let time = u64::from_le_bytes(*header.first_chunk()?);
+            let pid = word(1);
+            Some(event.map(|event| Self { time, pid, event }))
+        })
+        .flatten()
+    }
+}
+
+impl Event {
+    fn new(kind: u32, value: u32, data: &[u8]) -> Option<Self> {
+        Some(match kind {
+            1 => {
+                let mut words = data.split(|byte| *byte == 0).map(<[u8]>::to_vec);
+                Self::Start {
+                    parent: value,
+                    program: words.next()?,
+                    args: words.collect(),
+                }
+            }
+            2 => Self::End { status: value },
+            3 => Self::Connection {
+                protocol: if value & 0xffff == 6 { "tcp" } else { "udp" },
+                is_refused: value >> 16 != 0,
+                address: data.to_vec(),
+            },
+            4 => Self::Lost { count: value },
+            _ => return None,
+        })
     }
 }
 

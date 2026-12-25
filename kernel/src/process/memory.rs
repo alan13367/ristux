@@ -299,7 +299,7 @@ impl Patience {
 
 /// Frees memory when nothing is left that can simply go: programs lose the pages of files,
 /// and what they changed is written. Returns whether there is memory now.
-fn make_room() -> bool {
+pub fn make_room() -> bool {
     static LOCK: Mutex<()> = Mutex::new(Rank::Shortage, ());
 
     let release = || {
@@ -314,7 +314,8 @@ fn make_room() -> bool {
         return true;
     }
     // With only a few pages, the programs would lose at once what they need next.
-    if release() < 2 * ENOUGH && page_cache::stats().dirty > 0 && fs::write_changes().is_ok() {
+    let has_changes = || page_cache::stats().dirty > 0 || fs::waiting_blocks() > 0;
+    if release() < 2 * ENOUGH && has_changes() && fs::write_changes().is_ok() {
         release();
     }
     has_enough()
@@ -412,7 +413,7 @@ impl From<PagingError> for MmapError {
     }
 }
 
-fn current() -> Result<Arc<Memory>, MmapError> {
+pub(super) fn current() -> Result<Arc<Memory>, MmapError> {
     sched::current()
         .and_then(|thread| thread.memory())
         .ok_or(MmapError::Invalid)

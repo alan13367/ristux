@@ -5,8 +5,9 @@ use alloc::sync::Arc;
 
 use super::{files::Target, *};
 use crate::{
-    fs::special::Special,
-    process::{Holder, SandboxError},
+    fs::{At, FsResult, special::Special},
+    process::{Holder, Record, SandboxError},
+    security::{Credentials, sandbox::SandboxId},
 };
 
 const EUSERS: i64 = -87;
@@ -24,6 +25,7 @@ fn errno(err: SandboxError) -> i64 {
         SandboxError::NotOutside => EPERM,
         SandboxError::IsOver => ECANCELED,
         SandboxError::IsFull => EAGAIN,
+        SandboxError::HasRecord => EBUSY,
     }
 }
 
@@ -73,13 +75,26 @@ pub(super) fn allow(
 }
 
 pub(super) fn replace(fd: usize, path_ptr: usize, by_ptr: usize) -> Result<u64, i64> {
+    with_paths(fd, path_ptr, by_ptr, fs::swap)
+}
+
+pub(super) fn layer(fd: usize, path_ptr: usize, changes_ptr: usize) -> Result<u64, i64> {
+    with_paths(fd, path_ptr, changes_ptr, fs::cover)
+}
+
+fn with_paths(
+    fd: usize,
+    path_ptr: usize,
+    by_ptr: usize,
+    change: fn(SandboxId, At, At, Credentials) -> FsResult<()>,
+) -> Result<u64, i64> {
     let id = holder(fd)?.id().map_err(errno)?;
     let read = |path| read_user_cstr_errno(path).map(Target::relative);
     let (target, by) = (read(path_ptr)?, read(by_ptr)?);
     if target.path().is_empty() || by.path().is_empty() {
         return Err(ENOENT);
     }
-    fs::swap(id, target.at(), by.at(), files::user())
+    change(id, target.at(), by.at(), files::user())
         .map(|()| 0)
         .map_err(files::errno)
 }
@@ -96,6 +111,12 @@ pub(super) fn end(fd: usize) -> Result<u64, i64> {
     holder.id().map_err(errno)?;
     holder.end();
     Ok(0)
+}
+
+/// Gives a new file, from which the caller reads what the programs inside do from now on.
+pub(super) fn record(fd: usize) -> Result<u64, i64> {
+    let record = Record::new(&*holder(fd)?).map_err(errno)?;
+    files::add_special(Special::Record(Arc::new(record)), O_CLOEXEC as i32)
 }
 
 /// Writes as many of the numbers as fit, and returns the size of all of them.

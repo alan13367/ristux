@@ -127,6 +127,8 @@ pub const NR_SANDBOX_REPLACE: usize = 4099;
 pub const NR_SANDBOX_ENTER: usize = 4100;
 pub const NR_SANDBOX_END: usize = 4101;
 pub const NR_SANDBOX_USAGE: usize = 4102;
+pub const NR_SANDBOX_LAYER: usize = 4103;
+pub const NR_SANDBOX_RECORD: usize = 4104;
 pub const NR_GETUID: usize = 102;
 pub const NR_GETGID: usize = 104;
 pub const NR_SETUID: usize = 105;
@@ -2123,6 +2125,21 @@ pub fn sandbox_allow(fd: i32, dirfd: i32, path: *const u8, rights: u32, flags: i
 
 pub fn sandbox_replace(fd: i32, path: *const u8, by: *const u8) -> isize {
     unsafe { syscall3(NR_SANDBOX_REPLACE, fd as usize, path as usize, by as usize) }
+}
+
+pub fn sandbox_layer(fd: i32, path: *const u8, changes: *const u8) -> isize {
+    unsafe {
+        syscall3(
+            NR_SANDBOX_LAYER,
+            fd as usize,
+            path as usize,
+            changes as usize,
+        )
+    }
+}
+
+pub fn sandbox_record(fd: i32) -> isize {
+    unsafe { syscall1(NR_SANDBOX_RECORD, fd as usize) }
 }
 
 pub fn sandbox_enter(fd: i32) -> isize {

@@ -181,6 +181,9 @@ impl Socket {
             result,
             Err(SocketError::WouldBlock | SocketError::InProgress)
         );
+        if !is_connecting {
+            self.note_connection(to, &result);
+        }
         result
     }
 
@@ -212,10 +215,22 @@ impl Socket {
         if self.options.lock().is_output_shut {
             return Err(SocketError::Broken);
         }
-        with_network(|network, now| match self.kind {
+        let result = with_network(|network, now| match self.kind {
             SocketType::Stream => network.tcp.write(self.id, data),
             kind => network.send_datagram(self.id, kind, to, data, self.sandbox, now),
-        })
+        });
+        if let Some(to) = to.filter(|_| !self.is_stream()) {
+            self.note_connection(to, &result);
+        }
+        result
+    }
+
+    /// For the record of a sandbox. What stays on this computer is not in it.
+    fn note_connection<T>(&self, to: SocketAddress, result: &Result<T>) {
+        if self.sandbox.is_some() && !to.ip.is_loopback() {
+            let is_refused = sandbox::is_offline(self.sandbox) && result.is_err();
+            crate::process::add_connection(to, self.is_stream(), is_refused);
+        }
     }
 
     /// Receives data, or only looks at it.

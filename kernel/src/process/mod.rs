@@ -11,6 +11,7 @@ mod identity;
 mod image;
 mod limits;
 mod memory;
+mod record;
 mod report;
 mod sandbox;
 mod scheduling;
@@ -43,6 +44,7 @@ pub use image::{ExecError, MAX_ARGUMENT_BYTES, NO_THREAD_DATA, SIGNAL_RESTORER, 
 use limits::Limits;
 pub use limits::{Limit, LimitError, Resource, UNLIMITED, file_size_limit, limit, set_limit};
 pub use memory::*;
+pub use record::{Record, add_connection};
 pub use report::*;
 pub use sandbox::{Holder, Sandbox, SandboxError};
 pub use scheduling::*;
@@ -788,6 +790,7 @@ pub fn exec(
     env: &[String],
 ) -> Result<(), ExecError> {
     let limits = with_current(|process| process.limits).ok_or(ExecError::OutOfMemory)?;
+    let start_entry = record::describe_start(program.path, &args);
     let image = image::load(program, args, env, current_credentials(), &limits)?;
     let start = image.start;
     let memory = image.memory;
@@ -826,6 +829,9 @@ pub fn exec(
         old.leave();
     }
     return_memory();
+    if let Some(entry) = start_entry {
+        record::add_start(&entry);
+    }
     *frame = start_frame(&start);
     Ok(())
 }

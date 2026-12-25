@@ -878,6 +878,65 @@ fn check_saving(checks: &mut Checks, fd: i32, len: usize) {
     let _ = sys::munmap(area, len);
 }
 
+/// Programs write more than fits into memory, and make many files, while others have nearly
+/// all of it. What waits for the disk must make room instead of giving errors.
+fn check_writing(checks: &mut Checks, path: &str) {
+    const LEN: usize = 12 << 20;
+    const FILES: usize = 100;
+    let write_big = |path: &str| {
+        let fd = open(path, READ_WRITE | CREATE | TRUNCATE);
+        let mut data = vec![0; 64 << 10];
+        for start in (0..LEN).step_by(data.len()) {
+            data.fill((start >> 16) as u8 | 1);
+            let written = sys::write(fd, &data);
+            if written != data.len() as isize {
+                return -written as i32;
+            }
+        }
+        let is_right = (0..LEN).step_by(data.len()).all(|start| {
+            let count = sys::pread64(fd, &mut data, start as i64);
+            count == data.len() as isize && data.iter().all(|byte| *byte == (start >> 16) as u8 | 1)
+        });
+        let _ = sys::close(fd);
+        unlink(path);
+        if is_right { 0 } else { 200 }
+    };
+    let make_many = |path: &str| {
+        for round in 0..4 {
+            for index in 0..FILES {
+                let name = format!("{path}.{index}");
+                let fd = open(&name, READ_WRITE | CREATE);
+                if fd < 0 {
+                    return -fd;
+                }
+                let written = sys::write(fd, &[round; 5000]);
+                let _ = sys::close(fd);
+                if written != 5000 {
+                    return -written as i32;
+                }
+            }
+            for index in 0..FILES {
+                let name = format!("{path}.{index}\0");
+                let result = sys::unlink(name.as_ptr());
+                if result < 0 {
+                    return -result as i32;
+                }
+            }
+        }
+        0
+    };
+    let children = [0, 1, 2, 3].map(|number| {
+        let path = format!("{path}.w{number}");
+        spawn(|| match number {
+            0 | 1 => write_big(&path),
+            _ => make_many(&path),
+        })
+    });
+    for child in children {
+        checks.is("write without room", wait(child, 0).1 as isize, 0);
+    }
+}
+
 /// What the file of `check_shortage` has at a position: only some bytes are not zero.
 fn file_byte(index: usize) -> u8 {
     if index % FILE_STEP == 0 {
@@ -932,6 +991,7 @@ fn check_shortage(checks: &mut Checks, path: &str) {
         let is_kept = (0..len).step_by(PAGE).all(|index| get(block + index) == 1);
         checks.that("all of it is usable", is_kept);
         check_saving(checks, fd, LEN);
+        check_writing(checks, path);
         let _ = sys::munmap(block, len);
     }
     let start = micros();

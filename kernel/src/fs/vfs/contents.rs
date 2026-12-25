@@ -461,9 +461,20 @@ impl Vfs {
 
 /// Writes all that programs have changed through mappings.
 pub fn write_changes() -> FsResult<()> {
-    with_vfs(|vfs| vfs.write_back_all(None))?;
-    // Then the memory with the changes is free, too.
-    saving::wait_for_changes(None)
+    /// What waits for the disk takes memory, too, so all of it may need several steps.
+    const MOST_STEPS: usize = 64;
+    for _ in 0..MOST_STEPS {
+        let result = with_vfs(|vfs| {
+            vfs.prepare_change()?;
+            vfs.write_back_all(None)
+        });
+        // Then the memory with the changes is free.
+        saving::wait_for_changes(None)?;
+        if result != Err(VfsError::OutOfMemory) {
+            return result;
+        }
+    }
+    Err(VfsError::OutOfMemory)
 }
 
 /// Prepares an open file for being mapped. Only what has contents on a volume can be.
@@ -499,13 +510,15 @@ pub fn open_program(at: At, user: Credentials) -> FsResult<(FileMetadata, Arc<Ma
             return Err(VfsError::TextBusy);
         }
         let key = vfs.key(node)?;
-        vfs.volume_mut(node)?.retain(node.ino);
+        let is_below = name.as_ref().is_some_and(|name| vfs.is_below(name, node));
+        vfs.retain(node)?;
         vfs.tell_all(node, name.as_ref(), notices::OPEN);
         vfs.tell_all(node, name.as_ref(), notices::ACCESS);
         let index = vfs.add_open(OpenFile {
             read: true,
             write: false,
             name,
+            is_below,
             ..OpenFile::new(Object::Node(node, info.kind), false)
         });
         let file = MappedFile::new(vfs, File::new(index), node, key, true);

@@ -222,6 +222,7 @@ pub(super) fn errno(err: VfsError) -> i64 {
         | VfsError::IsText(_)
         | VfsError::IsInput(_)
         | VfsError::IsSound(_)
+        | VfsError::IsBelow
         | VfsError::IsDisplay => EINVAL,
         VfsError::Gone => ENODEV,
         VfsError::TextBusy => ETXTBSY,

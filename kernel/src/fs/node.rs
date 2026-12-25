@@ -222,6 +222,8 @@ pub enum VfsError {
     IsSound(SoundDevice),
     /// The file stands for the screen, which also makes something new for each `open`.
     IsDisplay,
+    /// The file is below a layer, and has to be copied before it can be changed.
+    IsBelow,
     /// The device was unplugged.
     Gone,
     /// The kernel makes the text of this file, without the lock of the file system.
@@ -268,6 +270,7 @@ impl fmt::Display for VfsError {
             Self::IsInput(_) => "is an input device",
             Self::IsSound(_) => "is a sound device",
             Self::IsDisplay => "is the screen",
+            Self::IsBelow => "is below a layer",
             Self::Gone => "device was removed",
             Self::IsText(_) => "is made by the kernel",
             Self::NoDevice => "no such device",

@@ -539,6 +539,14 @@ impl Ext2Fs {
         }
     }
 
+    /// Has to be called before a change, so that memory cannot run out in the middle.
+    pub fn prepare(&mut self) -> FsResult<()> {
+        match &self.journal {
+            Some(journal) => journal.borrow_mut().prepare(),
+            None => Ok(()),
+        }
+    }
+
     /// Whether there may be more room once the running transaction is safe.
     pub fn has_held_blocks(&self) -> bool {
         let journal = self.journal.as_ref();

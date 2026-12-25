@@ -267,6 +267,8 @@ pub const NR_sandbox_replace: u64 = 4099;
 pub const NR_sandbox_enter: u64 = 4100;
 pub const NR_sandbox_end: u64 = 4101;
 pub const NR_sandbox_usage: u64 = 4102;
+pub const NR_sandbox_layer: u64 = 4103;
+pub const NR_sandbox_record: u64 = 4104;
 
 /// `siginfo_t`.
 const SIGINFO_SIZE: usize = 128;
@@ -556,6 +558,8 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
             sandboxes::allow(a0 as usize, a1 as i32, a2 as usize, a3 as u32, a4 as i32)
         }
         NR_sandbox_replace => sandboxes::replace(a0 as usize, a1 as usize, a2 as usize),
+        NR_sandbox_layer => sandboxes::layer(a0 as usize, a1 as usize, a2 as usize),
+        NR_sandbox_record => sandboxes::record(a0 as usize),
         NR_sandbox_enter => sandboxes::enter(a0 as usize),
         NR_sandbox_end => sandboxes::end(a0 as usize),
         NR_sandbox_usage => sandboxes::usage(a0 as usize, a1 as usize, a2 as usize),

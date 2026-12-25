@@ -407,6 +407,8 @@ The current Linux-like syscall surface is:
 | 4100 | `sandbox_enter` | Puts the caller inside. |
 | 4101 | `sandbox_end` | Ends all programs inside. |
 | 4102 | `sandbox_usage` | What the programs inside use. |
+| 4103 | `sandbox_layer` | Keeps changes to a directory somewhere else. |
+| 4104 | `sandbox_record` | Tells what the programs inside do. |
 
 Unlisted syscall numbers return `-ENOSYS`.
 
@@ -698,6 +700,12 @@ their numbers are far above those of Linux. Programs normally use the command `s
   hidden as well. `flags` can be `AT_SYMLINK_NOFOLLOW`.
 - `sandbox_replace(fd, path, by)` shows the programs another file or directory under a path,
   such as an empty `/tmp`. The other one needs a rule, too.
+- `sandbox_layer(fd, path, changes)` lets the programs see and change the directory `path`, but
+  keeps what they change in the directory `changes`, which has to belong to the caller and be
+  closed to the writes of others (`EPERM`). Neither may be inside the other one (`EINVAL`).
+  See "Layers" below.
+- `sandbox_record(fd)` returns a new descriptor, from which the caller reads what the programs
+  do from then on. There can be one at a time (`EBUSY`). See "Records" below.
 - `sandbox_enter(fd)` puts the caller inside, if it has only one thread, and closes the
   descriptor. There is no way out.
 - `sandbox_end(fd)` ends all programs inside. Nobody can enter after that (`ECANCELED`).
@@ -725,6 +733,43 @@ Inside, these rules hold for everybody, also for root and for setuid programs:
   need more memory than allowed, the one with the most is ended.
 - A sandbox can contain others, eight deep (`EUSERS`). The rules of all of them hold. Only
   programs directly outside of a sandbox can change it (`EPERM`).
+
+### Layers
+
+A layer has a real directory below, and never changes that. The kernel keeps the changes in
+three directories, which programs outside can read: `files` has everything that is new or
+different, `gone` has an empty file for each name below that was removed, both with the
+directories that lead there, and `new` has files while they are copied. A name that is in both
+was removed and then made again. The changes stay after the end, and another sandbox can go on
+with them. Several can use them at the same time, but only for the same directory (`EBUSY`).
+
+- A file is copied when it is opened for writing, or gets another name, mode, owner, or time. A
+  descriptor from before still has the old contents, and other hard links of the file keep
+  them, too. Copies for a user who is not root have no setuid and setgid bits.
+- Moving a directory that exists below gives `EXDEV`, as between volumes. `mv` then copies it.
+- `stat` gives directories another device than files. Volumes that are mounted below are not
+  visible.
+- Rules for places in the directory also hold in the layer. A directory of somebody else
+  keeps its owner and mode there, whatever `files` says.
+- When something outside changes the directory below meanwhile, the programs see that, unless
+  they have changed the same.
+
+### Records
+
+`read` gives as many whole entries as fit, waits if there are none, and gives 0 once all
+programs have ended. An entry is a header of 24 bytes and data, filled up to a multiple of 8.
+The header has the time in nanoseconds since 1970 (64 bits), and four numbers of 32 bits: the
+kind, the process, a value, and the length of the data.
+
+| Kind | Value | Data |
+| --- | --- | --- |
+| 1, a program starts | the parent process | the path and the arguments, with zeros between them, 8 KiB at most |
+| 2, a process ends | its status, as from `wait4` | |
+| 3, a connection to another computer, or a message | 6 for TCP or 17 for UDP, and 65536 if the sandbox has refused it | address and port as text |
+| 4, entries are missing | how many | |
+
+Up to 1 MiB waits for the reader. Repeated messages to the same address are one entry.
+Programs in sandboxes inside of this one are included.
 
 Not counted are page tables, the buffers of pipes and sockets, and what the kernel later
 writes to gaps in a file that is mapped and shared. There is no limit for the share of the

@@ -160,6 +160,11 @@ fn replace(sandbox: i32, path: &str, by: &str) -> isize {
     sys::sandbox_replace(sandbox, path.as_ptr(), by.as_ptr())
 }
 
+fn layer(sandbox: i32, path: &str, changes: &str) -> isize {
+    let (path, changes) = (cstr(path.as_bytes()), cstr(changes.as_bytes()));
+    sys::sandbox_layer(sandbox, path.as_ptr(), changes.as_ptr())
+}
+
 fn usage(sandbox: i32) -> SandboxUsage {
     let mut usage = SandboxUsage::default();
     let _ = sys::sandbox_usage(sandbox, &mut usage);
@@ -1006,6 +1011,611 @@ fn check_nested(checks: &mut Checks) {
 }
 
 /// Goes into sandboxes in sandboxes until there is an error. Returns how many there are.
+/// All files below a directory with their modes, links, and contents.
+fn tree(path: &str) -> String {
+    let mut found = String::new();
+    for name in names(path).split(' ').filter(|name| !name.is_empty()) {
+        let place = format!("{path}/{name}");
+        let mut data = [0; 144];
+        let _ = sys::lstat(cstr(place.as_bytes()).as_ptr(), data.as_mut_ptr());
+        let mode = u32::from_le_bytes([data[24], data[25], data[26], data[27]]);
+        found += &format!("{name} {mode:o}");
+        match mode & 0o170000 {
+            0o040000 => found += &format!(" [{}]", tree(&place)),
+            0o120000 => {
+                let mut target = [0; 64];
+                let len = sys::readlink(cstr(place.as_bytes()).as_ptr(), &mut target);
+                let target = &target[..len.max(0) as usize];
+                found += &format!(" -> {}", String::from_utf8_lossy(target));
+            }
+            _ => {
+                let links = data[16];
+                let text = contents(&place);
+                found += &format!(" {links} '{}'", String::from_utf8_lossy(&text));
+            }
+        }
+        found += "; ";
+    }
+    found
+}
+
+/// A directory with something in it, and an empty one for changes.
+fn prepare_layer() -> (String, String) {
+    let (base, changes) = (format!("{PLACE}/base"), format!("{PLACE}/changes"));
+    remove(&base);
+    remove(&changes);
+    for dir in ["", "/dir", "/dir/deep", "/empty", "/full"] {
+        let _ = mkdir(&format!("{base}{dir}"));
+    }
+    let _ = mkdir(&changes);
+    for file in [
+        "file",
+        "other",
+        "dir/file",
+        "dir/deep/file",
+        "full/a",
+        "full/b",
+    ] {
+        put(&format!("{base}/{file}"), file.as_bytes());
+    }
+    let _ = two(sys::symlink, "dir/file", &format!("{base}/link"));
+    (base, changes)
+}
+
+fn layered(base: &str, changes: &str) -> i32 {
+    let sandbox = usual();
+    let _ = allow(sandbox, base, ALL);
+    let _ = layer(sandbox, base, changes);
+    sandbox
+}
+
+fn check_layers(checks: &mut Checks) {
+    let (base, changes) = prepare_layer();
+    let before = tree(&base);
+    let sandbox = usual();
+    checks.is("allow the directory", allow(sandbox, &base, ALL), 0);
+    checks.is("a layer over it", layer(sandbox, &base, &changes), 0);
+    checks.is("only one", layer(sandbox, &base, &changes), EINVAL);
+    // A descriptor from before must not lead around the layer.
+    let outside = open(&base, READ_ONLY) as i32;
+    checks.in_child("layers", |checks| {
+        checks.is("enter", sys::sandbox_enter(sandbox), 0);
+        checks.is("go there", one(sys::chdir, &base), 0);
+        checks.that("the same is there", tree(".") == before);
+        let early = open("file", READ_ONLY) as i32;
+        put("file", b"changed");
+        checks.that("a changed file", contents("file") == b"changed");
+        let mut text = [0; 16];
+        let len = sys::read(early, &mut text);
+        checks.that(
+            "an old descriptor has the old one",
+            &text[..len.max(0) as usize] == b"file",
+        );
+        let _ = sys::close(early);
+
+        let end = open("dir/file", WRITE_ONLY | APPEND) as i32;
+        checks.is("append", sys::write(end, b"+more"), 5);
+        let _ = sys::close(end);
+        checks.that(
+            "both parts are there",
+            contents("dir/file") == b"dir/file+more",
+        );
+        checks.that("also by a link", contents("link") == b"dir/file+more");
+        checks.is("remove a file", one(sys::unlink, "other"), 0);
+        checks.is("it is gone", exists("other"), ENOENT);
+        checks.is("not twice", one(sys::unlink, "other"), ENOENT);
+        checks.is("remove a full directory", one(sys::rmdir, "full"), -39);
+        let _ = one(sys::unlink, "full/a");
+        let _ = one(sys::unlink, "full/b");
+        checks.is("remove an empty one", one(sys::rmdir, "full"), 0);
+        checks.is("make it again", mkdir("full"), 0);
+        checks.that("nothing comes back", names("full").is_empty());
+        checks.is(
+            "rename a file",
+            two(sys::rename, "dir/deep/file", "full/moved"),
+            0,
+        );
+        checks.that("it has moved", contents("full/moved") == b"dir/deep/file");
+        checks.that("and is not there any more", names("dir/deep").is_empty());
+        checks.is(
+            "move a directory from below",
+            two(sys::rename, "dir", "x"),
+            EXDEV,
+        );
+        checks.is("move a new directory", two(sys::rename, "full", "new"), 0);
+        checks.that("with what is in it", names("new") == "moved");
+        checks.is("into itself", two(sys::rename, "new", "new/x"), EINVAL);
+        checks.is(
+            "a second name",
+            two(sys::link, "dir/deep/../file", "second"),
+            0,
+        );
+        put("second", b"both");
+        checks.that("for the same file", contents("dir/file") == b"both");
+        checks.is("change a mode", chmod("dir", 0o700), 0);
+        checks.is(
+            "of an open file",
+            {
+                put("empty/x", b"x");
+                let fd = open("empty/x", READ_ONLY) as i32;
+                sys::fchmod(fd, 0o600)
+            },
+            0,
+        );
+        checks.that(
+            "the modes",
+            mode("dir") == 0o700 && mode("empty/x") == 0o600,
+        );
+        let _ = one(sys::chdir, "dir/deep");
+        let mut path = [0; 128];
+        let len = sys::getcwd(path.as_mut_ptr(), path.len()).max(1) as usize;
+        checks.that(
+            "the path",
+            path[..len - 1] == *format!("{base}/dir/deep").as_bytes(),
+        );
+        checks.is(
+            "the way up",
+            try_open("../../by_dots", WRITE_ONLY | CREATE),
+            0,
+        );
+        let _ = one(sys::chdir, &base);
+        let name = c"by_descriptor".as_ptr().cast();
+        let found = sys::openat(outside, name, WRITE_ONLY | CREATE, 0o600);
+        checks.that("with a descriptor from outside", found >= 0);
+        let own = format!("/proc/self/fd/{outside}/by_proc");
+        checks.is("and by its name", try_open(&own, WRITE_ONLY | CREATE), 0);
+        checks.is("the changes are not visible", exists(&changes), ENOENT);
+        let names = names(".");
+        checks.that(
+            "all names",
+            names == "by_descriptor by_dots by_proc dir empty file link new second",
+        );
+    });
+    let _ = sys::close(outside);
+    let _ = sys::close(sandbox);
+    checks.that("nothing has changed below", tree(&base) == before);
+    checks.that(
+        "the changes are kept",
+        contents(&format!("{changes}/files/file")) == b"changed",
+    );
+    let gone = names(&format!("{changes}/gone"));
+    checks.that("and what is gone", gone == "dir full other");
+    checks.that(
+        "no copy is left",
+        names(&format!("{changes}/new")).is_empty(),
+    );
+
+    let again = layered(&base, &changes);
+    let status = status_in(again, || {
+        let _ = one(sys::chdir, &base);
+        let is_same = contents("file") == b"changed"
+            && exists("other") == ENOENT
+            && names("dir/deep").is_empty()
+            && names("new") == "moved"
+            && contents("dir/file") == b"both";
+        i32::from(!is_same)
+    });
+    checks.is("a later sandbox goes on with them", status as isize, 0);
+    let _ = sys::close(again);
+}
+
+fn check_layer_rules(checks: &mut Checks) {
+    let (base, changes) = prepare_layer();
+    let own = format!("{PLACE}/tmp");
+    let sandbox = usual();
+    let bad = [
+        (
+            "for a file",
+            format!("{base}/file"),
+            changes.clone(),
+            ENOTDIR,
+        ),
+        ("in a file", base.clone(), format!("{base}/file"), ENOTDIR),
+        ("in itself", base.clone(), base.clone(), EINVAL),
+        (
+            "in what it covers",
+            base.clone(),
+            format!("{base}/empty"),
+            EINVAL,
+        ),
+        (
+            "over its changes",
+            String::from(PLACE),
+            changes.clone(),
+            EINVAL,
+        ),
+        (
+            "over nothing",
+            format!("{base}/none"),
+            changes.clone(),
+            ENOENT,
+        ),
+        ("over the root", String::from("/"), changes.clone(), EINVAL),
+    ];
+    for (name, path, by, error) in bad {
+        checks.is(name, layer(sandbox, &path, &by), error);
+    }
+    let _ = chmod(&changes, 0o777);
+    checks.is(
+        "where all can write",
+        layer(sandbox, &base, &changes),
+        EPERM,
+    );
+    let _ = chmod(&changes, 0o755);
+
+    let hidden = format!("{base}/dir/file");
+    let fixed = format!("{base}/full");
+    let inner = format!("{base}/dir/deep");
+    let _ = allow(sandbox, &base, ALL);
+    let _ = allow(sandbox, &hidden, 0);
+    let _ = allow(sandbox, &fixed, READ);
+    checks.is("the layer", layer(sandbox, &base, &changes), 0);
+    let _ = replace(sandbox, "/tmp", &own);
+    let private = format!("{PLACE}/other");
+    checks.is(
+        "replace something in it",
+        replace(sandbox, &inner, &private),
+        0,
+    );
+    checks.is(
+        "the same changes for another one",
+        layer(sandbox, &format!("{PLACE}/read"), &changes),
+        EBUSY,
+    );
+    let status = status_in(sandbox, || {
+        let _ = one(sys::chdir, &base);
+        let results = [
+            exists("dir/file") == ENOENT,
+            names("dir") == "deep",
+            two(sys::rename, "file", "dir/file") == ENOENT,
+            try_open("full/a", WRITE_ONLY) == EROFS,
+            try_open("full/new", WRITE_ONLY | CREATE) == EROFS,
+            one(sys::unlink, "full/a") == EROFS,
+            chmod("full/a", 0o777) == EROFS,
+            two(sys::rename, "full", "x") == EBUSY,
+            contents("full/a") == b"full/a",
+            // From the replaced directory up, this must still be the layer.
+            one(sys::chdir, "dir/deep") == 0,
+            try_open("private", WRITE_ONLY | CREATE) == 0,
+            try_open("../up", WRITE_ONLY | CREATE) == 0,
+            one(sys::chdir, "..") == 0,
+            try_open("up", WRITE_ONLY) == 0,
+            one(sys::unlink, "up") == 0,
+            try_open("up2", WRITE_ONLY | CREATE) == 0,
+        ];
+        results
+            .iter()
+            .position(|works| !works)
+            .map_or(0, |index| index as i32 + 1)
+    });
+    checks.is("rules hold in a layer", status as isize, 0);
+    checks.that(
+        "nothing got around it",
+        names(&format!("{base}/dir")) == "deep file",
+    );
+    checks.that(
+        "but in the layer",
+        exists(&format!("{changes}/files/dir/up2")) == 0,
+    );
+    checks.that(
+        "the replaced one is as before",
+        exists(&format!("{private}/private")) == 0,
+    );
+    let _ = sys::close(sandbox);
+
+    // The rules of the outer one know nothing of the layer of the inner one.
+    let (base, changes) = prepare_layer();
+    let inside = format!("{PLACE}/other/changes");
+    let _ = mkdir(&inside);
+    let outer = layered(&base, &changes);
+    let _ = allow(outer, &format!("{base}/dir/file"), 0);
+    let _ = allow(outer, &format!("{base}/full"), READ);
+    let status = status_in(outer, || {
+        put(&format!("{base}/file"), b"outer");
+        let sandbox = create();
+        let _ = allow(sandbox, "/", ALL);
+        if layer(sandbox, &base, &inside) != 0 {
+            return 90;
+        }
+        let status = status_in(sandbox, || {
+            let _ = one(sys::chdir, &base);
+            let results = [
+                contents("file") == b"outer",
+                exists("dir/file") == ENOENT,
+                names("dir") == "deep",
+                try_open("full/a", WRITE_ONLY) == EROFS,
+                {
+                    put("file", b"inner");
+                    contents("file") == b"inner"
+                },
+                one(sys::unlink, "other") == 0,
+                one(sys::rmdir, "empty") == 0,
+                mkdir("empty") == 0,
+                try_open("dir/deep/new", WRITE_ONLY | CREATE) == 0,
+                chmod("dir/deep", 0o700) == 0,
+                names(".") == "dir empty file full link",
+            ];
+            results
+                .iter()
+                .position(|works| !works)
+                .map_or(0, |index| index as i32 + 1)
+        });
+        if status != 0 {
+            return status;
+        }
+        let is_kept = contents(&format!("{base}/file")) == b"outer"
+            && exists(&format!("{base}/other")) == 0
+            && names(&format!("{base}/dir/deep")) == "file";
+        if is_kept { 0 } else { 91 }
+    });
+    checks.is("layers inside of each other", status as isize, 0);
+    let _ = sys::close(outer);
+    checks.that(
+        "the real files",
+        contents(&format!("{base}/file")) == b"file",
+    );
+}
+
+/// The entries that can be read now, as text.
+fn entries(record: i32) -> String {
+    let mut data = vec![0; 65536];
+    let len = sys::read(record, &mut data).max(0) as usize;
+    let mut found = String::new();
+    let mut at = 0;
+    while at < len {
+        let word = |index: usize| {
+            let at = at + 8 + index * 4;
+            u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]])
+        };
+        let size = word(3) as usize;
+        let text = String::from_utf8_lossy(&data[at + 24..at + 24 + size]).replace('\0', ",");
+        // Numbers of processes are different each time.
+        let value = if word(0) == 1 { 0 } else { word(2) };
+        found += &format!("{} {value:x} {text}; ", word(0));
+        at += 24 + size.next_multiple_of(8);
+    }
+    found
+}
+
+fn check_record(checks: &mut Checks) {
+    let sandbox = usual();
+    let _ = sys::sandbox_limit(sandbox, NETWORK, 0);
+    let record = sys::sandbox_record(sandbox) as i32;
+    checks.that("record", record >= 0);
+    checks.is("only one record", sys::sandbox_record(sandbox), EBUSY);
+    checks.is(
+        "a small buffer without entries",
+        sys::fcntl(record, 4, 0o4000),
+        0,
+    );
+    checks.is("nothing yet", sys::read(record, &mut [0; 64]), EAGAIN);
+    let _ = sys::fcntl(record, 4, 0);
+    let child = start_in(sandbox, || {
+        // Nobody can hide by another sandbox, and nobody inside can record.
+        let inner = create();
+        let _ = allow(inner, "/", ALL);
+        let _ = status_in(inner, || {
+            for _ in 0..3 {
+                let _ = try_connect([10, 0, 2, 2], 9);
+            }
+            let _ = try_connect(LOOPBACK, 9);
+            let path: *const u8 = c"/bin/sandbox_check".as_ptr().cast();
+            let args = [path, c"rights".as_ptr().cast(), ptr::null()];
+            let _ = sys::execve(path, args.as_ptr(), [ptr::null()].as_ptr());
+            126
+        });
+        3
+    });
+    // Reading waits for the first one.
+    let mut found = entries(record);
+    checks.is("ends", wait(child, 0).1 as isize, 0x300);
+    loop {
+        let more = entries(record);
+        if more.is_empty() {
+            break;
+        }
+        found += &more;
+    }
+    checks.is("at the end", sys::read(record, &mut [0; 64]), 0);
+    let wanted = "3 10006 10.0.2.2:9; 1 0 /bin/sandbox_check,/bin/sandbox_check,rights; \
+                  2 a00 ; 2 300 ; ";
+    if found != wanted {
+        let _ = sys::write(2, format!("{found}\n").as_bytes());
+    }
+    checks.that("all entries", found == wanted);
+    let _ = sys::close(record);
+    let _ = sys::close(sandbox);
+
+    // More than anybody keeps.
+    let sandbox = usual();
+    let record = sys::sandbox_record(sandbox) as i32;
+    let status = status_in(sandbox, || {
+        for _ in 0..200 {
+            let _ = wait(spawn(|| 0), 0);
+        }
+        0
+    });
+    checks.is("many", status as isize, 0);
+    checks.that(
+        "all of them",
+        entries(record).matches("2 0 ;").count() == 201,
+    );
+    checks.is(
+        "too small a buffer",
+        {
+            let _ = status_in(sandbox, || 0);
+            sys::read(record, &mut [0; 8])
+        },
+        EINVAL,
+    );
+    let _ = sys::close(record);
+    let again = sys::sandbox_record(sandbox);
+    checks.that("a new one after the first", again >= 0);
+    let _ = sys::close(again as i32);
+    let _ = sys::close(sandbox);
+}
+
+/// A user must not get rights by a layer over directories of others.
+fn check_layers_of_users(checks: &mut Checks) {
+    let (base, changes) = prepare_layer();
+    let _ = mkdir(&format!("{base}/shared"));
+    let _ = chmod(&format!("{base}/shared"), 0o1777);
+    let _ = mkdir(&format!("{base}/secret"));
+    put(&format!("{base}/secret/file"), b"secret");
+    let _ = chmod(&format!("{base}/secret"), 0o700);
+    put(&format!("{base}/shared/program"), b"#!/bin/true\n");
+    let _ = chmod(&format!("{base}/shared/program"), 0o4777);
+    let _ = chmod(&format!("{PLACE}/tmp"), 0o1777);
+    checks.in_child("layers of users", |checks| {
+        let _ = sys::setgid(1000);
+        let _ = sys::setuid(1000);
+        checks.is(
+            "changes at somebody else",
+            layer(create(), &base, &changes),
+            EPERM,
+        );
+        let own = format!("{PLACE}/tmp/changes");
+        checks.is("an own place", mkdir(&own), 0);
+        // Prepared in the hope that the kernel takes the rights from here.
+        let _ = mkdir(&format!("{own}/files"));
+        let _ = mkdir(&format!("{own}/files/secret"));
+        let _ = chmod(&format!("{own}/files/secret"), 0o777);
+        let sandbox = create();
+        let _ = allow(sandbox, "/", ALL);
+        checks.is("a layer", layer(sandbox, &base, &own), 0);
+        let status = status_in(sandbox, || {
+            let _ = one(sys::chdir, &base);
+            let results = [
+                try_open("secret/file", READ_ONLY) == EACCES,
+                exists("secret/file") == EACCES,
+                mode("secret") == 0o700,
+                try_open("new", WRITE_ONLY | CREATE) == EACCES,
+                try_open("file", WRITE_ONLY) == EACCES,
+                one(sys::unlink, "file") == EACCES,
+                chmod("shared", 0o777) == EPERM,
+                try_open("shared/new", WRITE_ONLY | CREATE) == 0,
+                mode("shared") == 0o1777,
+                one(sys::unlink, "shared/program") == EPERM,
+                try_open("shared/program", WRITE_ONLY) == 0,
+                mode("shared/program") == 0o777,
+            ];
+            results
+                .iter()
+                .position(|works| !works)
+                .map_or(0, |index| index as i32 + 1)
+        });
+        checks.is("permissions hold", status as isize, 0);
+        let _ = sys::close(sandbox);
+        checks.that("no rights in the copy", {
+            mode(&format!("{own}/files/shared/program")) == 0o777
+        });
+        remove(&own);
+        checks.is("the user can remove it", exists(&own), ENOENT);
+    });
+    checks.that("the real one keeps its mode", {
+        mode(&format!("{base}/shared/program")) == 0o4777
+    });
+}
+
+/// Does the same things at random in a layer and in a real directory.
+fn check_same_as_real(checks: &mut Checks) {
+    let real = format!("{PLACE}/real");
+    let mut seed = 12345_u64;
+    for round in 0..6 {
+        let (base, changes) = prepare_layer();
+        remove(&real);
+        let _ = sys::rename(
+            cstr(base.as_bytes()).as_ptr(),
+            cstr(real.as_bytes()).as_ptr(),
+        );
+        let (base, _) = prepare_layer();
+        let before = tree(&base);
+        for part in 0..3 {
+            let sandbox = layered(&base, &changes);
+            let _ = allow(sandbox, &real, ALL);
+            seed = seed.wrapping_add(1);
+            let status = status_in(sandbox, || same_at_random(&base, &real, seed));
+            let _ = sys::close(sandbox);
+            checks.is(
+                &format!("the same as real {round}.{part}"),
+                status as isize,
+                0,
+            );
+        }
+        checks.that("nothing has changed below", tree(&base) == before);
+    }
+}
+
+fn same_at_random(base: &str, real: &str, seed: u64) -> i32 {
+    const NAMES: [&str; 7] = ["file", "dir", "deep", "empty", "full", "a", "x"];
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut random = |count: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 8) as usize % count
+    };
+    for step in 0..400 {
+        let mut path = || {
+            let mut path = String::new();
+            for _ in 0..=random(3) {
+                path += "/";
+                path += NAMES[random(NAMES.len())];
+            }
+            path
+        };
+        let (first, second) = (path(), path());
+        let what = random(11);
+        let mode = [0o700, 0o755, 0o777][random(3)];
+        let act = |root: &str| {
+            let (from, to) = (format!("{root}{first}"), format!("{root}{second}"));
+            let write = |flags| {
+                let fd = open(&from, flags) as i32;
+                if fd < 0 {
+                    return fd as isize;
+                }
+                let result = sys::write(fd, format!("{step}").as_bytes());
+                let _ = sys::close(fd);
+                result
+            };
+            match what {
+                0 => write(WRITE_ONLY | CREATE | TRUNCATE),
+                1 => write(WRITE_ONLY | APPEND),
+                2 => write(READ_WRITE | CREATE),
+                3 | 4 => mkdir(&from),
+                5 => one(sys::unlink, &from),
+                6 => one(sys::rmdir, &from),
+                7 => two(sys::rename, &from, &to),
+                8 => two(sys::link, &from, &to),
+                9 => chmod(&from, mode),
+                _ => two(sys::symlink, "file", &from),
+            }
+        };
+        let found = act(base);
+        // Only a directory from below cannot move.
+        if what == 7 && found == EXDEV {
+            continue;
+        }
+        let wanted = act(real);
+        if found != wanted {
+            let _ = sys::write(
+                2,
+                format!("step {step}: {what} {first} {second}: {found}, not {wanted}\n").as_bytes(),
+            );
+            return 1;
+        }
+    }
+    let (found, wanted) = (tree(base), tree(real));
+    if found != wanted {
+        let _ = sys::write(
+            2,
+            format!("seed {seed}:\n{found}\nnot\n{wanted}\n").as_bytes(),
+        );
+        return 2;
+    }
+    0
+}
+
 fn deepest(count: i32) -> i32 {
     let sandbox = sys::sandbox_create();
     if sandbox == EUSERS {
@@ -1023,6 +1633,8 @@ fn check_errors(checks: &mut Checks) {
         checks.is("limit", sys::sandbox_limit(fd, MEMORY, 1), error);
         checks.is("allow", allow(fd, "/", READ), error);
         checks.is("replace", replace(fd, "/tmp", "/var"), error);
+        checks.is("layer", layer(fd, "/tmp", "/var"), error);
+        checks.is("record", sys::sandbox_record(fd), error);
         checks.is("enter", sys::sandbox_enter(fd), error);
         checks.is("end", sys::sandbox_end(fd), error);
         checks.is("usage", sys::sandbox_usage(fd, &mut found), error);
@@ -1049,6 +1661,8 @@ fn check_errors(checks: &mut Checks) {
     checks.is("a bad path", found, EFAULT);
     let found = sys::sandbox_replace(sandbox, bad, root);
     checks.is("a bad path to replace", found, EFAULT);
+    let found = sys::sandbox_layer(sandbox, root, bad);
+    checks.is("a bad path for a layer", found, EFAULT);
     checks.is("replace the root", replace(sandbox, "/", "/tmp"), EINVAL);
     checks.is("by itself", replace(sandbox, "/tmp", "/tmp"), EINVAL);
     checks.is(
@@ -1116,6 +1730,11 @@ fn main(args: &[&[u8]]) -> i32 {
     check_network(&mut checks);
     check_terminals(&mut checks);
     check_nested(&mut checks);
+    check_layers(&mut checks);
+    check_layer_rules(&mut checks);
+    check_layers_of_users(&mut checks);
+    check_same_as_real(&mut checks);
+    check_record(&mut checks);
     clean();
     checks.finish()
 }

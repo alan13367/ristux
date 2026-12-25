@@ -52,6 +52,12 @@ const TAG_LAST: u32 = 8;
 const JOURNAL_SEQUENCE: usize = 24;
 const JOURNAL_START: usize = 28;
 
+/// Pages for the time when there is no memory, so that a change of metadata does not end in the
+/// middle.
+const RESERVE: usize = 64;
+/// Contents of files leave this many of them.
+const FOR_METADATA: usize = 32;
+
 /// How much is written to the disk at once.
 const MAX_WRITE: usize = 256 * 1024;
 
@@ -128,6 +134,7 @@ pub struct Journal {
     /// The number of the running transaction since the volume was mounted.
     number: u64,
     running: Transaction,
+    reserve: Vec<Page>,
     saving: Option<Arc<Transaction>>,
     logged: Arc<Blocks>,
     progress: Arc<Progress>,
@@ -170,6 +177,7 @@ impl Journal {
             used: 0,
             number: 1,
             running: Transaction::default(),
+            reserve: Vec::new(),
             saving: None,
             logged: Arc::default(),
             progress: Arc::default(),
@@ -300,6 +308,18 @@ impl Journal {
         self.saving.is_some()
     }
 
+    /// Prepares a change of the volume, which must not begin if this gives an error.
+    pub fn prepare(&mut self) -> FsResult<()> {
+        while self.reserve.len() < RESERVE {
+            match Page::new() {
+                Ok(page) => self.reserve.push(page),
+                Err(_) if self.reserve.len() >= FOR_METADATA => break,
+                Err(_) => return Err(VfsError::OutOfMemory),
+            }
+        }
+        Ok(())
+    }
+
     /// Reads blocks that follow each other as they are now.
     pub fn read(&self, first: u32, output: &mut [u8]) -> FsResult<()> {
         let size = self.place.block_size;
@@ -339,7 +359,14 @@ impl Journal {
             match set.0.entry(block) {
                 Entry::Occupied(entry) => entry.get().write(0, data),
                 Entry::Vacant(entry) => {
-                    let page = Page::new().map_err(|_| VfsError::OutOfMemory)?;
+                    let left = if is_metadata { 0 } else { FOR_METADATA };
+                    let page = match Page::new() {
+                        Ok(page) => page,
+                        Err(_) if self.reserve.len() > left => {
+                            self.reserve.pop().ok_or(VfsError::OutOfMemory)?
+                        }
+                        Err(_) => return Err(VfsError::OutOfMemory),
+                    };
                     page.write(0, data);
                     entry.insert(page);
                     WAITING.fetch_add(1, Ordering::Relaxed);

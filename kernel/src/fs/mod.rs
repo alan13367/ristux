@@ -12,6 +12,7 @@ pub mod timer;
 pub mod vfs;
 pub mod watch;
 
+pub use ext2::journal::waiting_blocks;
 pub use node::{
     DeviceKind, FsResult, NewContent, NewTimes, NodeKind, SoundDevice, VfsError, VolumeStats,
 };

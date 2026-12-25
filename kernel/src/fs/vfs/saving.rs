@@ -13,6 +13,7 @@ use crate::{
         node::{FsResult, VfsError},
     },
     memory::frame_allocator,
+    process,
     sched::{self, Event},
     time,
 };
@@ -175,17 +176,45 @@ pub fn wait_for_room() {
     }
 }
 
+/// How often a change waits for memory.
+const MOST_TRIES: usize = 16;
+/// Somebody else could change the same files all the time.
+const MOST_COPIES: usize = 16;
+
 /// Repeats something that failed for want of space, once blocks that were freed shortly before
-/// can be used again. The caller has no locks.
+/// can be used again, or because files have to be copied into a layer first. The caller has no
+/// locks.
 pub fn with_space<T>(mut f: impl FnMut(&mut Vfs) -> FsResult<T>) -> FsResult<T> {
-    let (result, may_repeat) = with_vfs(|vfs| {
-        let result = f(vfs);
-        let mut mounts = vfs.mounts.iter().flatten();
-        let has_held =
-            |mount: &Mount| matches!(&mount.volume, Volume::Ext2(fs) if fs.has_held_blocks());
-        let may_repeat = matches!(result, Err(VfsError::NoSpace)) && mounts.any(has_held);
-        (result, may_repeat)
-    });
+    for _ in 0..MOST_COPIES {
+        let mut wanted = None;
+        let result = with_free_blocks(|vfs| {
+            let result = f(vfs);
+            wanted = vfs.wanted.take();
+            result
+        });
+        match (result, wanted) {
+            (Err(VfsError::IsBelow), Some(copy)) => copy.run()?,
+            (result, _) => return result,
+        }
+    }
+    Err(VfsError::Busy)
+}
+
+fn with_free_blocks<T>(mut f: impl FnMut(&mut Vfs) -> FsResult<T>) -> FsResult<T> {
+    let mut tries = 0;
+    let (result, may_repeat) = loop {
+        let (result, may_repeat) = with_vfs(|vfs| {
+            let result = vfs.prepare_change().and_then(|()| f(vfs));
+            let may_repeat = vfs.has_held_blocks();
+            (result, may_repeat)
+        });
+        match result {
+            // What waits for the disk may have all of it.
+            Err(VfsError::OutOfMemory) if tries < MOST_TRIES && process::make_room() => tries += 1,
+            _ => break (result, may_repeat),
+        }
+    };
+    let may_repeat = may_repeat && matches!(result, Err(VfsError::NoSpace));
     match may_repeat && wait_for_changes(None).is_ok() {
         true => with_vfs(f),
         false => result,
@@ -199,6 +228,21 @@ pub fn change_names<T>(f: impl FnMut(&mut Vfs) -> FsResult<T>) -> FsResult<T> {
 }
 
 impl Vfs {
+    /// See `Ext2Fs::prepare`.
+    pub(super) fn prepare_change(&mut self) -> FsResult<()> {
+        for mount in self.mounts.iter_mut().flatten() {
+            if let Volume::Ext2(fs) = &mut mount.volume {
+                fs.prepare()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn has_held_blocks(&self) -> bool {
+        let mut mounts = self.mounts.iter().flatten();
+        mounts.any(|mount| matches!(&mount.volume, Volume::Ext2(fs) if fs.has_held_blocks()))
+    }
+
     pub(super) fn is_saving(&self, mount: Option<usize>) -> bool {
         let is_saving = |mount: &Mount| matches!(&mount.volume, Volume::Ext2(fs) if fs.is_saving());
         let mut mounts = self.mounts.iter().enumerate();

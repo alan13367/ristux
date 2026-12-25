@@ -19,6 +19,7 @@ use alloc::{
 
 mod contents;
 mod fences;
+mod layers;
 mod notices;
 pub mod saving;
 
@@ -57,7 +58,7 @@ use crate::{
 
 pub use contents::{MappedFile, map_file, open_program, write_changes};
 use fences::Reach;
-pub use fences::{ALL, add_fence, allow, remove_fence, swap};
+pub use fences::{ALL, add_fence, allow, cover, remove_fence, swap};
 pub use notices::Notices;
 use notices::{Name, Watcher};
 
@@ -208,6 +209,8 @@ struct OpenFile {
     fifo: Option<Fifo>,
     /// Where it was found, for those who watch its directory.
     name: Option<Name>,
+    /// It is below a layer, so nobody may change it through this.
+    is_below: bool,
     /// For a console, how many sessions had ended on it.
     hangups: u32,
 }
@@ -357,6 +360,9 @@ pub struct Vfs {
     nameless: Option<NodeRef>,
     /// The rules of all sandboxes.
     fences: BTreeMap<SandboxId, fences::Fence>,
+    layers: Vec<Option<layers::Layer>>,
+    /// What the operation that just failed needs first.
+    wanted: Option<layers::Copy>,
     /// What must be dropped after the lock is free again.
     unused: Vec<Arc<process::Memory>>,
 }
@@ -501,6 +507,8 @@ impl Vfs {
             seals: BTreeMap::new(),
             nameless: None,
             fences: BTreeMap::new(),
+            layers: Vec::new(),
+            wanted: None,
             unused: Vec::new(),
             ptys: Vec::new(),
         };
@@ -518,6 +526,9 @@ impl Vfs {
     }
 
     fn volume(&self, node: NodeRef) -> FsResult<&Volume> {
+        if self.is_layer(node) {
+            return Err(VfsError::Invalid);
+        }
         Ok(&self.mount_ref(node.mount)?.volume)
     }
 
@@ -527,10 +538,6 @@ impl Vfs {
             .and_then(Option::as_mut)
             .map(|mount| &mut mount.volume)
             .ok_or(VfsError::NotFound)
-    }
-
-    fn info(&self, node: NodeRef) -> FsResult<NodeInfo> {
-        self.volume(node)?.info(node.ino)
     }
 
     fn add_mount(&mut self, mut mount: Mount) -> NodeRef {
@@ -699,13 +706,17 @@ impl Vfs {
             _ if at.path.starts_with('/') => root,
             Some(base) if at.path.is_empty() => {
                 let node = self.open_node(base)?;
+                let node = match self.info(node)?.is_dir() {
+                    true => self.inside(&fences, node)?,
+                    false => node,
+                };
                 let reach = self.reach_of_open(&fences, base)?;
                 if !reach.is_visible() {
                     return Err(VfsError::NotFound);
                 }
                 return Ok(Place::here(node, reach));
             }
-            Some(base) => self.open_node(base)?,
+            Some(base) => self.inside(&fences, self.open_node(base)?)?,
             None => self.root,
         };
         let mut reach = self.reach(&fences, here)?;
@@ -761,6 +772,7 @@ impl Vfs {
                     here = place.with_file(|file| {
                         file.map_or(Ok(self.root), |file| self.open_node(file))
                     })??;
+                    here = self.inside(&fences, here)?;
                     reach = self.reach(&fences, here)?;
                     continue;
                 }
@@ -802,10 +814,15 @@ impl Vfs {
     }
 
     fn parent(&self, mut node: NodeRef) -> FsResult<NodeRef> {
-        while self.is_mount_root(node) {
-            match self.mount_ref(node.mount)?.covers {
-                Some(covers) => node = covers,
-                None => return Ok(node),
+        loop {
+            match self.above_in_layer(node)? {
+                Some(Ok(above)) => return Ok(above),
+                Some(Err(below)) => node = below,
+                None if !self.is_mount_root(node) => break,
+                None => match self.mount_ref(node.mount)?.covers {
+                    Some(covers) => node = covers,
+                    None => return Ok(node),
+                },
             }
         }
         let ino = self
@@ -833,7 +850,7 @@ impl Vfs {
             if node == self.root {
                 return Err(VfsError::NotFound);
             }
-            let mut inner = fences.step_out(node);
+            let mut inner = fences.step_out(self, node);
             while self.is_mount_root(inner) {
                 inner = self
                     .mount_ref(inner.mount)?
@@ -841,14 +858,7 @@ impl Vfs {
                     .ok_or(VfsError::NotFound)?;
             }
             let parent = self.parent(inner)?;
-            let name = self
-                .volume(parent)?
-                .list(parent.ino)?
-                .into_iter()
-                .find(|entry| entry.ino == inner.ino)
-                .ok_or(VfsError::NotFound)?
-                .name;
-            names.push(name);
+            names.push(self.name_in(parent, inner)?);
             node = parent;
         }
         let mut path = String::new();
@@ -924,12 +934,10 @@ impl Vfs {
             group,
             mode,
         };
-        let ino = self
-            .volume_mut(place.dir)?
-            .create(place.dir.ino, &place.name, &node)?;
+        let made = self.make(place.dir, &place.name, &node)?;
         let kind = if is_dir { notices::IS_DIR } else { 0 };
         self.tell(place.dir, notices::CREATE | kind, 0, &place.name);
-        Ok(NodeRef { ino, ..place.dir })
+        Ok(made)
     }
 
     fn create(
@@ -952,8 +960,7 @@ impl Vfs {
     fn unlink(&mut self, at: At, user: Credentials) -> FsResult<()> {
         let place = self.walk(at, false, user)?;
         let (node, _) = self.check_removal(&place, user)?;
-        self.volume_mut(place.dir)?
-            .unlink(place.dir.ino, &place.name)?;
+        self.remove_name(place.dir, &place.name)?;
         self.tell(node, notices::ATTRIB, 0, "");
         self.forget_deleted();
         self.tell(place.dir, notices::DELETE, 0, &place.name);
@@ -966,8 +973,7 @@ impl Vfs {
         }
         let place = self.walk(at, false, user)?;
         self.check_removal(&place, user)?;
-        self.volume_mut(place.dir)?
-            .remove_directory(place.dir.ino, &place.name)?;
+        self.remove_empty(place.dir, &place.name)?;
         self.forget_deleted();
         let what = notices::DELETE | notices::IS_DIR;
         self.tell(place.dir, what, 0, &place.name);
@@ -979,6 +985,7 @@ impl Vfs {
             return Err(VfsError::Busy);
         }
         let to_must_be_dir = must_be_directory(to.path);
+        let old_path = from;
         let from = self.walk(from, false, user)?;
         let to = self.walk(to, false, user)?;
         let to_must_be_dir = to_must_be_dir && to.node.is_none();
@@ -1017,8 +1024,8 @@ impl Vfs {
                 above = next;
             }
         }
-        self.volume_mut(from.dir)?
-            .rename((from.dir.ino, &from.name), (to.dir.ino, &to.name))?;
+        self.own(old_path, Name::of(&from).as_ref(), moved, true)?;
+        self.move_name((from.dir, &from.name), (to.dir, &to.name))?;
         // Two names of one file stay as they are.
         if to.node != Some(moved) {
             self.tell_move(moved, info.is_dir(), &from, &to);
@@ -1027,15 +1034,19 @@ impl Vfs {
     }
 
     fn link(&mut self, old: At, new: At, follow: bool, user: Credentials) -> FsResult<()> {
-        let old = self.walk(old, follow, user)?;
-        let old_reach = old.reach;
-        let old = old.node.ok_or(VfsError::NotFound)?;
+        let old_path = old;
+        let (old, old_name, old_reach) = self.find_named(old, follow, user)?;
+        // Names in a layer are all on one volume, also if this file is not there yet.
+        let old_mount = match &old_name {
+            Some(name) if self.is_layer(name.dir) => name.dir.mount,
+            _ => old.mount,
+        };
         let place = self.walk(new, false, user)?;
         self.check_new_name(&place, user)?;
         if must_be_directory(new.path) {
             return Err(VfsError::NotFound);
         }
-        if old.mount != place.dir.mount || !old_reach.covers(place.dir_reach) {
+        if old_mount != place.dir.mount || !old_reach.covers(place.dir_reach) {
             return Err(VfsError::CrossDevice);
         }
         // Nobody may keep a setuid program or a secret file of somebody else
@@ -1049,8 +1060,11 @@ impl Vfs {
         if !is_own && !is_harmless {
             return Err(VfsError::NotOwner);
         }
-        self.volume_mut(place.dir)?
-            .link(place.dir.ino, &place.name, old.ino)?;
+        if info.is_dir() {
+            return Err(VfsError::NotOwner);
+        }
+        self.own(old_path, old_name.as_ref(), old, true)?;
+        self.add_name(place.dir, &place.name, old)?;
         self.tell(old, notices::ATTRIB, 0, "");
         self.tell(place.dir, notices::CREATE, 0, &place.name);
         Ok(())
@@ -1064,7 +1078,7 @@ impl Vfs {
             .metadata
             .after_chmod(user, mode & 0o7777, info.is_dir())
             .ok_or(VfsError::NotOwner)?;
-        self.volume_mut(node)?.set_mode(node.ino, mode)
+        self.put_mode(node, mode)
     }
 
     fn set_owner(
@@ -1082,10 +1096,9 @@ impl Vfs {
         let owner = if owner == u32::MAX { old.owner } else { owner };
         let group = if group == u32::MAX { old.group } else { group };
         if !info.is_dir() && old.without_privileges() != old.mode.0 {
-            self.volume_mut(node)?
-                .set_mode(node.ino, old.without_privileges())?;
+            self.put_mode(node, old.without_privileges())?;
         }
-        self.volume_mut(node)?.set_owner(node.ino, owner, group)
+        self.put_owner(node, owner, group)
     }
 
     fn set_times(&mut self, node: NodeRef, times: SetTimes, user: Credentials) -> FsResult<()> {
@@ -1103,7 +1116,7 @@ impl Vfs {
             SetTimes::To(times) if is_owner => times,
             SetTimes::To(_) => return Err(VfsError::NotOwner),
         };
-        self.volume_mut(node)?.set_times(node.ino, times)
+        self.put_times(node, times)
     }
 
     // Opening and closing
@@ -1125,16 +1138,18 @@ impl Vfs {
         };
         let info = self.info(node)?;
         let name = Name::of(&place);
+        let mut is_below = name.as_ref().is_some_and(|name| self.is_below(name, node));
         if options.is_only_path {
             if options.directory && !info.is_dir() {
                 return Err(VfsError::NotDirectory);
             }
-            self.volume_mut(node)?.retain(node.ino);
+            self.retain(node)?;
             return Ok(self.add_open(OpenFile {
                 read: false,
                 write: false,
                 flags: options.flags,
                 name,
+                is_below,
                 ..OpenFile::new(Object::Node(node, info.kind), false)
             }));
         }
@@ -1166,11 +1181,15 @@ impl Vfs {
         if changes && self.is_running(node) {
             return Err(VfsError::TextBusy);
         }
+        if info.kind == NodeKind::File && changes {
+            self.own(at, name.as_ref(), node, !options.truncate)?;
+            is_below = false;
+        }
         if info.kind == NodeKind::File && !is_new {
             // Nobody may change a program and keep the rights of its owner.
             let safe_mode = file.without_privileges();
             if changes && !user.is_superuser() && safe_mode != file.mode.0 {
-                self.volume_mut(node)?.set_mode(node.ino, safe_mode)?;
+                self.put_mode(node, safe_mode)?;
             }
             if options.truncate && info.size > 0 {
                 self.set_file_size(node, 0)?;
@@ -1206,7 +1225,7 @@ impl Vfs {
             kind => Object::Node(node, kind),
         };
         if let Object::Node(node, _) = object {
-            self.volume_mut(node)?.retain(node.ino);
+            self.retain(node)?;
             self.tell_all(node, name.as_ref(), notices::OPEN);
             if options.truncate && !is_new {
                 self.tell_all(node, name.as_ref(), notices::MODIFY);
@@ -1217,6 +1236,7 @@ impl Vfs {
             write: options.write,
             flags: options.flags,
             name,
+            is_below,
             ..OpenFile::new(object, options.append)
         }))
     }
@@ -1230,7 +1250,7 @@ impl Vfs {
             // With nobody there, writing could only fail.
             None if options.is_nonblocking && !read => return Err(VfsError::NoDevice),
             None => {
-                self.volume_mut(node)?.retain(node.ino);
+                self.retain(node)?;
                 let index = put(&mut self.pipes, Pipe::new());
                 self.fifos.push((node, index));
                 index
@@ -1318,7 +1338,7 @@ impl Vfs {
                     };
                     self.tell_all(node, file.name.as_ref(), what);
                 }
-                return self.volume_mut(node)?.release(node.ino);
+                return self.release(node);
             }
             Object::Pipe(index) => {
                 let is_unused = self.pipes[index]
@@ -1328,7 +1348,7 @@ impl Vfs {
                     self.pipes[index] = None;
                     if let Some(Fifo { node, .. }) = file.fifo {
                         self.fifos.retain(|(other, _)| *other != node);
-                        self.volume_mut(node)?.release(node.ino)?;
+                        self.release(node)?;
                     }
                 }
             }
@@ -1550,6 +1570,7 @@ impl Vfs {
     /// Makes sure that a file survives a power cut. If the volume has a journal, the caller has
     /// to wait for the changes after this.
     fn sync_file(&mut self, node: NodeRef) -> FsResult<()> {
+        let node = self.storage(node);
         self.write_back(node, 0..u64::MAX)?;
         self.volume_mut(node)?.sync(false)
     }
@@ -1728,7 +1749,7 @@ impl Vfs {
                     kind: NodeKind::Directory,
                 });
             }
-            let mut found = self.volume(node)?.list(node.ino)?;
+            let mut found = self.list(node)?;
             if user.sandbox.is_some() {
                 found.retain(|entry| {
                     let child = self.child(&fences, node, &entry.name).ok().flatten();
@@ -2007,6 +2028,7 @@ impl OpenFile {
             entries: None,
             fifo: None,
             name: None,
+            is_below: false,
             hangups: object.hangups(),
         }
     }
@@ -2155,6 +2177,7 @@ fn with_vfs<T>(f: impl FnOnce(&mut Vfs) -> T) -> T {
         process::current_sandbox().map(|id| (id, vfs.used()))
     };
     let result = f(vfs);
+    vfs.settle();
     vfs.forget_deleted();
     if let Some((id, before)) = counted {
         let after = vfs.used();
@@ -2452,7 +2475,7 @@ pub fn enter_directory(at: At, user: Credentials) -> FsResult<File> {
         if !info.metadata.can_access(user, Access::Execute) {
             return Err(VfsError::PermissionDenied);
         }
-        vfs.volume_mut(node)?.retain(node.ino);
+        vfs.retain(node)?;
         Ok(vfs.add_open(OpenFile {
             read: false,
             write: false,
@@ -2654,7 +2677,7 @@ impl File {
                 return Ok::<_, VfsError>(None);
             }
             vfs.sync_file(node)?;
-            Ok(Some(vfs.mount_ref(node.mount)?.id))
+            Ok(Some(vfs.mount_ref(vfs.storage(node).mount)?.id))
         })?;
         match volume {
             Some(_) => saving::wait_for_changes(volume),
@@ -2779,7 +2802,7 @@ impl File {
     }
 
     pub fn volume_stats(&self) -> FsResult<VolumeStats> {
-        with_vfs(|vfs| Ok(vfs.volume(vfs.open_node(self)?)?.stats()))
+        with_vfs(|vfs| Ok(vfs.volume(vfs.storage(vfs.open_node(self)?))?.stats()))
     }
 
     /// Which disk or partition this is, if it is one.
@@ -2829,7 +2852,7 @@ impl File {
                 path.push('/');
             }
             path += name;
-            if vfs.volume(*dir)?.lookup(dir.ino, name)? != Some(node.ino) {
+            if vfs.lookup(*dir, name)? != Some(node) {
                 path += " (deleted)";
             }
             Ok(path)
@@ -3011,7 +3034,7 @@ fn stat_with_reach(at: At, follow: bool, user: Credentials) -> FsResult<(Stat, R
 }
 
 pub fn volume_stats(at: At, user: Credentials) -> FsResult<VolumeStats> {
-    with_vfs(|vfs| Ok(vfs.volume(vfs.find(at, true, user)?)?.stats()))
+    with_vfs(|vfs| Ok(vfs.volume(vfs.storage(vfs.find(at, true, user)?))?.stats()))
 }
 
 /// Checks access without opening the file.
@@ -3192,13 +3215,14 @@ fn change_attributes(
     at: At,
     follow: bool,
     user: Credentials,
-    f: impl FnOnce(&mut Vfs, NodeRef) -> FsResult<u32>,
+    f: impl Fn(&mut Vfs, NodeRef) -> FsResult<u32>,
 ) -> FsResult<()> {
-    with_vfs(|vfs| {
+    saving::with_space(|vfs| {
         let (node, name, reach) = vfs.find_named(at, follow, user)?;
         if !reach.allows(fences::WRITE) {
             return Err(VfsError::ReadOnly);
         }
+        vfs.own(at, name.as_ref(), node, true)?;
         let what = f(vfs, node)?;
         vfs.tell_all(node, name.as_ref(), what);
         Ok(())
