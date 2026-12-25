@@ -23,6 +23,10 @@ use wayland_client::{
         wl_surface::WlSurface,
     },
 };
+use wayland_protocols::wp::cursor_shape::v1::client::{
+    wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1},
+    wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+};
 use wayland_protocols::xdg::{
     decoration::zv1::client::{
         zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
@@ -88,6 +92,11 @@ pub struct State {
     /// Between two repetitions, unless there are none.
     period: Option<Duration>,
 
+    /// What the pointer should look like, and the number of its arrival.
+    shape: Shape,
+    entered: Option<u32>,
+    pub shapes: Option<WpCursorShapeDeviceV1>,
+
     place: (f64, f64),
     wheel_steps: i32,
     wheel_way: f64,
@@ -118,12 +127,28 @@ impl State {
             repeat: None,
             delay: Duration::from_millis(400),
             period: None,
+            shape: Shape::Default,
+            entered: None,
+            shapes: None,
             place: (0.0, 0.0),
             wheel_steps: 0,
             wheel_way: 0.0,
             last_click: None,
             others: Vec::new(),
             screen: (0, 0),
+        }
+    }
+
+    pub fn set_shape(&mut self, shape: Shape) {
+        if self.shape != shape {
+            self.shape = shape;
+            self.tell_shape();
+        }
+    }
+
+    fn tell_shape(&self) {
+        if let Some((device, serial)) = self.shapes.as_ref().zip(self.entered) {
+            device.set_shape(serial, self.shape);
         }
     }
 
@@ -382,6 +407,14 @@ dispatch!(WlKeyboard, wl_keyboard::Event, |state, _keyboard, event| {
 });
 
 dispatch!(WlPointer, wl_pointer::Event, |state, _pointer, event| {
+    match &event {
+        wl_pointer::Event::Enter { serial, .. } => {
+            state.entered = Some(*serial);
+            state.tell_shape();
+        }
+        wl_pointer::Event::Leave { .. } => state.entered = None,
+        _ => {}
+    }
     match event {
         wl_pointer::Event::Enter {
             surface_x,
@@ -425,6 +458,8 @@ dispatch!(WlPointer, wl_pointer::Event, |state, _pointer, event| {
 });
 
 delegate_noop!(State: WlCompositor);
+delegate_noop!(State: WpCursorShapeManagerV1);
+delegate_noop!(State: WpCursorShapeDeviceV1);
 delegate_noop!(State: ZwlrLayerShellV1);
 delegate_noop!(State: WlShmPool);
 delegate_noop!(State: ZxdgDecorationManagerV1);

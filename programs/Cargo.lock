@@ -1863,6 +1863,7 @@ dependencies = [
  "libc",
  "ristux-drawing",
  "ristux-settings",
+ "ristux-shell",
  "ristux-terminal",
  "ristux-window",
 ]

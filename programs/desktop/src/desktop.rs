@@ -3,7 +3,10 @@
 use std::{collections::HashMap, rc::Rc, time::Instant};
 
 use wayland_protocols::{
-    wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+    wp::{
+        cursor_shape::v1::server::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+        primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+    },
     xdg::{
         decoration::zv1::server::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
         shell::server::xdg_wm_base::XdgWmBase,
@@ -38,7 +41,7 @@ use crate::{
     shell::{Shell, Size},
     surfaces::{Key, Surfaces},
     text::{Fonts, Style},
-    theme::{self, Colors, Title},
+    theme::{self, Colors, Shape, Title},
 };
 
 /// What an item on the screen is. If it is the same in the next picture, only its new contents
@@ -50,7 +53,7 @@ enum Identity {
     Surface(Key),
     /// A title, and how often its look has changed.
     Title(Key, u32),
-    Arrow,
+    Pointer(Shape),
 }
 
 pub struct Desktop {
@@ -114,6 +117,7 @@ impl Desktop {
         display.create_global::<Self, ZwlrForeignToplevelManagerV1, ()>(3, ());
         display.create_global::<Self, WlSeat, ()>(7, ());
         display.create_global::<Self, XdgWmBase, ()>(4, ());
+        display.create_global::<Self, WpCursorShapeManagerV1, ()>(1, ());
         display.create_global::<Self, ZxdgDecorationManagerV1, ()>(1, ());
         display.create_global::<Self, WlDataDeviceManager, ()>(3, ());
         display.create_global::<Self, ZwpPrimarySelectionDeviceManagerV1, ()>(1, ());
@@ -129,7 +133,7 @@ impl Desktop {
             work: Rect::at(Point::default(), size),
             lists: Lists::default(),
             popups: Vec::new(),
-            pointer: Pointer::new(theme::arrow(), size),
+            pointer: Pointer::new(size),
             keyboard: Keyboard::new(),
             wants_frame: true,
             settings: Settings::default(),
@@ -223,14 +227,12 @@ impl Desktop {
             }
         }
         let place = self.pointer.place();
-        match self.pointer.cursor {
-            Cursor::Hidden => {}
-            Cursor::Arrow => {
-                // The point of the arrow is not quite in its corner.
-                let place = place - Point::new(1, 1);
-                scene.push((Identity::Arrow, Item::picture(&self.pointer.arrow, place)));
-            }
-            Cursor::Surface(key, point) => self.add_tree(key, place - point, &mut scene),
+        if let Some(shape) = self.pointer.shape() {
+            let (picture, point) = self.pointer.picture(shape);
+            let item = Item::picture(picture, place - *point);
+            scene.push((Identity::Pointer(shape), item));
+        } else if let Cursor::Surface(key, point) = self.pointer.cursor {
+            self.add_tree(key, place - point, &mut scene);
         }
         scene
     }

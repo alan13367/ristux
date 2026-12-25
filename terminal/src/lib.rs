@@ -328,6 +328,7 @@ pub struct Terminal {
     text: String,
     is_command: bool,
     title: String,
+    notice: Option<(String, String)>,
 }
 
 impl Terminal {
@@ -360,6 +361,7 @@ impl Terminal {
             text: String::new(),
             is_command: false,
             title: String::new(),
+            notice: None,
         }
     }
 
@@ -371,6 +373,11 @@ impl Terminal {
     /// terminal had then, without empty places at the end.
     pub fn history(&self) -> &VecDeque<Vec<Cell>> {
         &self.history
+    }
+
+    /// The title and the text of a message for the user that has arrived. Only the last one counts.
+    pub fn take_notice(&mut self) -> Option<(String, String)> {
+        self.notice.take()
     }
 
     /// What the program calls itself, for the title of a window.
@@ -451,6 +458,16 @@ impl Terminal {
         let (number, value) = text.split_once(';').unwrap_or((&text, ""));
         match (number, value) {
             ("0" | "2", title) => self.title = String::from(title),
+            // Numbers with other meanings start with a digit and a semicolon.
+            ("9", text) if !matches!(text.as_bytes(), [b'0'..=b'9', b';', ..]) => {
+                self.notice = Some((String::new(), String::from(text)));
+            }
+            ("777", text) => {
+                if let Some(text) = text.strip_prefix("notify;") {
+                    let (title, body) = text.split_once(';').unwrap_or((text, ""));
+                    self.notice = Some((String::from(title), String::from(body)));
+                }
+            }
             // Programs choose their colors by those of the terminal.
             ("10" | "11", "?") => {
                 let color = match number {
@@ -1169,5 +1186,19 @@ mod tests {
             }
         }
         assert_eq!(terminal.cells().len(), terminal.rows * terminal.columns);
+    }
+
+    #[test]
+    fn messages_for_the_user_are_kept() {
+        let mut terminal = terminal(2, 10, "\x1b]9;all done\x07");
+        let notice = |title: &str, body: &str| Some((String::from(title), String::from(body)));
+        assert_eq!(terminal.take_notice(), notice("", "all done"));
+        assert_eq!(terminal.take_notice(), None);
+        terminal.write_str("\x1b]777;notify;Build;it works; really\x1b\\").unwrap();
+        assert_eq!(terminal.take_notice(), notice("Build", "it works; really"));
+        // The progress of something is not a message.
+        terminal.write_str("\x1b]9;4;1;50\x07\x1b]777;other\x07x").unwrap();
+        assert_eq!(terminal.take_notice(), None);
+        assert_eq!(text(terminal.cells()), "x");
     }
 }

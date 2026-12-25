@@ -41,7 +41,10 @@ use wayland_client::{
     },
 };
 use wayland_protocols::{
-    wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+    wp::{
+        cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+        primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+    },
     xdg::{
         decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
         shell::client::{
@@ -61,6 +64,7 @@ pub use clipboard::Selection;
 use events::State;
 pub use others::{Action, Other};
 pub use system::Watch;
+pub use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 
 /// The keys that are held while something happens.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -257,7 +261,9 @@ impl Window {
         };
         let globals = Globals::bind(&registry, &handle, find)?;
         globals.seat.get_keyboard(&handle, ());
-        globals.seat.get_pointer(&handle, ());
+        let pointer = globals.seat.get_pointer(&handle, ());
+        let shapes = globals.shapes.as_ref();
+        state.shapes = shapes.map(|it| it.get_pointer(&pointer, &handle, ()));
         state.clipboard.connect(
             globals.clipboard.clone(),
             globals.primary.clone(),
@@ -308,6 +314,11 @@ impl Window {
                 toplevel.set_title(title.into());
             }
         }
+    }
+
+    /// What the pointer looks like in this window.
+    pub fn set_shape(&mut self, shape: Shape) {
+        self.state.set_shape(shape);
     }
 
     pub fn is_fullscreen(&self) -> bool {
@@ -523,6 +534,7 @@ struct Globals {
     primary: Option<ZwpPrimarySelectionDeviceManagerV1>,
     frames: Option<ZxdgDecorationManagerV1>,
     panels: Option<ZwlrLayerShellV1>,
+    shapes: Option<WpCursorShapeManagerV1>,
 }
 
 impl Globals {
@@ -552,6 +564,7 @@ impl Globals {
             primary: bind!("zwp_primary_selection_device_manager_v1", 1),
             frames: bind!("zxdg_decoration_manager_v1", 1),
             panels: bind!("zwlr_layer_shell_v1", 4),
+            shapes: bind!("wp_cursor_shape_manager_v1", 1),
         })
     }
 }

@@ -2,6 +2,7 @@
 
 pub mod applications;
 pub mod kinds;
+pub mod notices;
 pub mod start;
 pub mod status;
 pub mod work;

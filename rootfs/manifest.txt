@@ -82,6 +82,8 @@ file /bin/terminal ../build/programs/out/terminal
 file /bin/panel ../build/programs/out/panel
 file /bin/launcher ../build/programs/out/launcher
 file /bin/greeter ../build/programs/out/greeter
+file /bin/notices ../build/programs/out/notices
+file /bin/notify-send ../build/programs/out/notify-send
 file /bin/settings ../build/programs/out/settings
 file /bin/files ../build/programs/out/files
 file /bin/pictures ../build/programs/out/pictures
@@ -325,6 +327,8 @@ package terminal 0.1.0 /bin/terminal
 package panel 0.1.0 /bin/panel
 package launcher 0.1.0 /bin/launcher
 package greeter 0.1.0 /bin/greeter
+package notices 0.1.0 /bin/notices
+package notify-send 0.1.0 /bin/notify-send
 package settings 0.1.0 /bin/settings
 package files 0.1.0 /bin/files
 package pictures 0.1.0 /bin/pictures

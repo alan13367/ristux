@@ -126,9 +126,124 @@ fn lines(points: &[(f32, f32)], is_closed: bool) -> Option<Path> {
     path.finish()
 }
 
+/// What the pointer looks like.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Shape {
+    Arrow,
+    /// Where text can be marked.
+    Text,
+    /// What it is on does something, such as a link.
+    Hand,
+    Cross,
+    /// Something cannot be done here.
+    Not,
+    /// Something can go in all directions.
+    Move,
+    // The directions in which a border can go.
+    LeftRight,
+    UpDown,
+    /// From the upper left corner to the lower right one.
+    Falling,
+    Rising,
+}
+
+impl Shape {
+    pub const ALL: [Self; 10] = [
+        Self::Arrow,
+        Self::Text,
+        Self::Hand,
+        Self::Cross,
+        Self::Not,
+        Self::Move,
+        Self::LeftRight,
+        Self::UpDown,
+        Self::Falling,
+        Self::Rising,
+    ];
+}
+
+/// The picture of a pointer, and its pixel that points.
+pub fn pointer(shape: Shape) -> (Rc<Picture>, (i32, i32)) {
+    const SIZE: u32 = 23;
+    const MIDDLE: f32 = SIZE as f32 / 2.0;
+    let around: (&[&[(f32, f32)]], &[f32]) = match shape {
+        // The point of the arrow is not quite in its corner.
+        Shape::Arrow => return (arrow(), (1, 1)),
+        Shape::Hand => return (hand(), (7, 1)),
+        Shape::Text => (
+            &[
+                &[(0.0, -8.0), (0.0, 8.0)],
+                &[(-2.5, -8.0), (2.5, -8.0)],
+                &[(-2.5, 8.0), (2.5, 8.0)],
+            ],
+            &[0.0],
+        ),
+        Shape::Cross => (&[&[(-8.0, 0.0), (8.0, 0.0)]], &[0.0, 90.0]),
+        Shape::Not => (&[&[(-6.0, 0.0), (6.0, 0.0)]], &[45.0]),
+        Shape::Move => (DOUBLE_ARROW, &[0.0, 90.0]),
+        Shape::LeftRight => (DOUBLE_ARROW, &[0.0]),
+        Shape::UpDown => (DOUBLE_ARROW, &[90.0]),
+        Shape::Falling => (DOUBLE_ARROW, &[45.0]),
+        Shape::Rising => (DOUBLE_ARROW, &[-45.0]),
+    };
+    let Some(mut pixmap) = Pixmap::new(SIZE, SIZE) else {
+        return Default::default();
+    };
+    // A light edge, so that it can be seen on everything.
+    for (color, width) in [(0xffff_ffff, 4.0), (0xff11_1111, 1.6)] {
+        let pen = Stroke {
+            width,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        let (lines_of_shape, angles) = around;
+        for angle in angles {
+            let place = Transform::from_rotate(*angle).post_translate(MIDDLE, MIDDLE);
+            for path in lines_of_shape.iter().filter_map(|it| lines(it, false)) {
+                pixmap.stroke_path(&path, &paint(color), &pen, place, None);
+            }
+        }
+        if shape == Shape::Not
+            && let Some(circle) = PathBuilder::from_circle(MIDDLE, MIDDLE, 7.0)
+        {
+            pixmap.stroke_path(&circle, &paint(color), &pen, Transform::identity(), None);
+        }
+    }
+    let middle = SIZE as i32 / 2;
+    (Rc::new(finish(&pixmap)), (middle, middle))
+}
+
+const DOUBLE_ARROW: &[&[(f32, f32)]] = &[
+    &[(-8.0, 0.0), (8.0, 0.0)],
+    &[(-4.5, -3.5), (-8.0, 0.0), (-4.5, 3.5)],
+    &[(4.5, -3.5), (8.0, 0.0), (4.5, 3.5)],
+];
+
+/// A hand with a finger that points up.
+fn hand() -> Rc<Picture> {
+    outlined(&[
+        (6.0, 13.0),
+        (6.0, 2.8),
+        (7.5, 1.4),
+        (9.0, 2.8),
+        (9.0, 8.8),
+        (10.6, 8.2),
+        (12.0, 9.2),
+        (13.4, 9.0),
+        (14.6, 10.2),
+        (16.0, 10.2),
+        (17.0, 11.6),
+        (17.0, 16.0),
+        (15.0, 20.4),
+        (8.0, 20.4),
+        (2.8, 14.2),
+        (3.6, 12.6),
+    ])
+}
+
 /// The arrow, whose point is the pixel in the upper left corner.
-pub fn arrow() -> Rc<Picture> {
-    let points = [
+fn arrow() -> Rc<Picture> {
+    outlined(&[
         (1.0, 1.0),
         (1.0, 17.0),
         (5.0, 13.3),
@@ -136,8 +251,12 @@ pub fn arrow() -> Rc<Picture> {
         (10.6, 18.4),
         (7.9, 12.2),
         (13.0, 12.0),
-    ];
-    let Some((mut pixmap, path)) = Pixmap::new(16, 22).zip(lines(&points, true)) else {
+    ])
+}
+
+/// A dark shape with a light edge.
+fn outlined(points: &[(f32, f32)]) -> Rc<Picture> {
+    let Some((mut pixmap, path)) = Pixmap::new(20, 22).zip(lines(points, true)) else {
         return Rc::default();
     };
     let edge = Stroke {
@@ -289,7 +408,17 @@ mod tests {
     #[test]
     fn the_arrow_points_to_its_corner() {
         let arrow = arrow();
-        assert_eq!((arrow.width, arrow.height), (16, 22));
-        assert!(arrow.pixels[17] >> 24 > 200 && arrow.pixels[15] == 0);
+        assert_eq!((arrow.width, arrow.height), (20, 22));
+        assert!(arrow.pixels[21] >> 24 > 200 && arrow.pixels[19] == 0);
+    }
+
+    #[test]
+    fn all_pointers_can_be_seen_where_they_point() {
+        for shape in Shape::ALL {
+            let (picture, (x, y)) = pointer(shape);
+            let at = |x: i32, y: i32| picture.pixels[(y * picture.width + x) as usize] >> 24;
+            assert!(at(x, y) > 200, "{shape:?}");
+            assert_eq!(at(picture.width - 1, 0), 0, "{shape:?}");
+        }
     }
 }

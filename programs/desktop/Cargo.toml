@@ -21,7 +21,7 @@ ristux-drawing = { path = "../drawing" }
 ristux-settings = { path = "../settings" }
 ristux-keyboard = { path = "../../keyboard" }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
-wayland-protocols = { version = "0.32", features = ["client", "server", "unstable"] }
+wayland-protocols = { version = "0.32", features = ["client", "server", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client", "server"] }
 wayland-client = "0.31"
 wayland-server = "0.31"

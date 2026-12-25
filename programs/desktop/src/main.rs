@@ -131,9 +131,17 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
             if let Ok(log) = session::open_log() {
                 system::redirect_output(&log)?;
             }
-            (Some(Session::new()), None)
+            let notices = listener.socket_name().and_then(|name| {
+                let result = session::open_notices(name);
+                let complain = |error: &_| eprintln!("desktop: no messages: {error}");
+                result.inspect_err(complain).ok()
+            });
+            (Some(Session::new(notices)), None)
         }
-        command => (None, Some(session::start(command, Some(handle), false)?)),
+        command => (
+            None,
+            Some(session::start(command, Some(handle), false, None)?),
+        ),
     };
     let mut devices: Vec<Device> = Vec::new();
     let mut inputs = Vec::new();
@@ -142,7 +150,7 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
     while !desktop.is_over {
         if std::mem::take(&mut desktop.wants_terminal)
             && !is_locked
-            && let Err(error) = session::start(&[TERMINAL.into()], None, false)
+            && let Err(error) = session::start(&[TERMINAL.into()], None, false, None)
         {
             eprintln!("desktop: {TERMINAL}: {error}");
         }
@@ -213,8 +221,9 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
             watcher.iter().for_each(Watcher::clear);
             desktop.apply_settings(ristux_settings::Desktop::read());
         }
-        if ready[of_session].contains(&true) {
-            for wish in session.iter_mut().flat_map(Session::look) {
+        let of_session = &ready[of_session];
+        if let Some(session) = session.as_mut().filter(|_| of_session.contains(&true)) {
+            for wish in session.look(of_session, handle) {
                 match wish {
                     Wish::Launcher => desktop.wants_launcher = true,
                     Wish::LogOut => desktop.is_over = true,

@@ -28,7 +28,8 @@ pub use ristux_settings as settings;
 use ristux_settings::{Desktop, Watcher};
 pub use ristux_window as window;
 use ristux_window::{
-    Event, Held, Key, LEFT_BUTTON, MIDDLE_BUTTON, Pointer, RIGHT_BUTTON, Selection, Window, watch,
+    Event, Held, Key, LEFT_BUTTON, MIDDLE_BUTTON, Pointer, RIGHT_BUTTON, Selection, Shape, Window,
+    watch,
 };
 use theme::{Paint, Theme};
 use view::{Act, Doing, Drawer, Id, Zone};
@@ -449,6 +450,15 @@ impl<M: Clone> Ui<M> {
         outcome
     }
 
+    /// What the pointer looks like where it is, or while something is pulled.
+    fn shape(&self) -> Shape {
+        let zone = self.zone(self.doing.pressed.or(self.doing.hovered));
+        match zone.map(|zone| &zone.act) {
+            Some(Act::Field { .. }) => Shape::Text,
+            _ => Shape::Default,
+        }
+    }
+
     /// The keyboard goes to the next element, or to the one before.
     fn go_on(&mut self, is_back: bool) {
         let zones: Vec<&Zone<M>> = self.zones.iter().filter(|it| it.takes_focus()).collect();
@@ -644,6 +654,7 @@ fn run_on<P: Program>(
                 }
             }
             window.show(&changes)?;
+            window.set_shape(ui.shape());
             is_dirty = false;
         }
 

@@ -4,12 +4,15 @@
 
 use std::{
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, Read, Write},
     os::{
-        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
-        unix::{net::UnixStream, process::CommandExt},
+        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd},
+        unix::{
+            net::{UnixDatagram, UnixStream},
+            process::CommandExt,
+        },
     },
     path::PathBuf,
     process::{Command, Stdio},
@@ -25,6 +28,7 @@ use crate::Program;
 /// Who lives longer has not crashed because of something that is always there.
 const LONG: Duration = Duration::from_secs(20);
 const MOST_FAILURES: u32 = 5;
+const NOTICES: &str = "/bin/notices";
 /// The longest line that a program may send.
 const MOST_BYTES: usize = 256;
 
@@ -57,12 +61,24 @@ pub struct Running {
     bytes: Vec<u8>,
 }
 
+/// Gives the program a file that others do not get. It has to be open until the program starts.
+fn keep_open(program: &mut Command, fd: RawFd) {
+    // SAFETY: the call is allowed between `fork` and `exec`.
+    unsafe {
+        program.pre_exec(move || match libc::fcntl(fd, libc::F_SETFD, 0) {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        });
+    }
+}
+
 /// Starts a program that finds this desktop. With `display`, it gets a connection of its own, which
 /// nobody else can use, and may do more. With `has_wishes`, it can also send some.
 pub fn start(
     command: &[OsString],
     display: Option<&mut DisplayHandle>,
     has_wishes: bool,
+    notices: Option<&UnixDatagram>,
 ) -> io::Result<Running> {
     let (end, mut other_end) = UnixStream::pair()?;
     let mut program = Command::new(&command[0]);
@@ -77,18 +93,17 @@ pub fn start(
         program.stdin(Stdio::from(OwnedFd::from(theirs)));
         control = Some(ours);
     }
+    if let Some(notices) = notices {
+        let fd = notices.as_raw_fd();
+        program.env("RISTUX_NOTICES", fd.to_string());
+        keep_open(&mut program, fd);
+    }
     let mut connection = None;
     if let Some(display) = display {
         let (ours, theirs) = UnixStream::pair()?;
         let fd = theirs.as_raw_fd();
         program.env("WAYLAND_SOCKET", fd.to_string());
-        // SAFETY: the call is allowed between `fork` and `exec`, and the file is open until then.
-        unsafe {
-            program.pre_exec(move || match libc::fcntl(fd, libc::F_SETFD, 0) {
-                0 => Ok(()),
-                _ => Err(io::Error::last_os_error()),
-            });
-        }
+        keep_open(&mut program, fd);
         ours.set_nonblocking(true)?;
         display.insert_client(ours, Arc::new(Program { is_trusted: true }))?;
         connection = Some(theirs);
@@ -178,10 +193,10 @@ impl Part {
         }
     }
 
-    fn start(&mut self, display: &mut DisplayHandle) {
+    fn start(&mut self, display: &mut DisplayHandle, notices: Option<&UnixDatagram>) {
         self.next = None;
         self.started = Instant::now();
-        match start(&[self.command.into()], Some(display), true) {
+        match start(&[self.command.into()], Some(display), true, notices) {
             Ok(running) => self.running = Some(running),
             Err(error) => {
                 eprintln!("desktop: {}: {error}", self.command);
@@ -223,60 +238,88 @@ pub fn open_log() -> io::Result<File> {
     File::options().append(true).create(true).open(path)
 }
 
+/// Opens the socket for messages at the corner of the screen, beside that for windows.
+pub fn open_notices(display: &OsStr) -> io::Result<UnixDatagram> {
+    let directory = env::var_os("XDG_RUNTIME_DIR").ok_or(io::ErrorKind::NotFound)?;
+    let mut name = display.to_os_string();
+    name.push("-notices");
+    let path = PathBuf::from(directory).join(name);
+    // The name of the display is ours, so this is from a session that has ended.
+    let _ = fs::remove_file(&path);
+    let socket = UnixDatagram::bind(path)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
 pub struct Session {
     panel: Part,
     launcher: Part,
+    /// It only runs while there is something to show.
+    notices: Part,
+    socket: Option<UnixDatagram>,
 }
 
 impl Session {
-    pub fn new() -> Self {
+    pub fn new(socket: Option<UnixDatagram>) -> Self {
         Self {
             panel: Part::new("/bin/panel", true),
             launcher: Part::new("/bin/launcher", false),
+            notices: Part::new(NOTICES, false),
+            socket,
         }
-    }
-
-    fn parts(&mut self) -> [&mut Part; 2] {
-        [&mut self.panel, &mut self.launcher]
     }
 
     /// Starts what is due, and returns when something is due again.
     pub fn tend(&mut self, display: &mut DisplayHandle) -> Option<Instant> {
         let now = Instant::now();
-        let parts = self.parts();
-        let next = parts.into_iter().filter_map(|part| {
-            if part.next.is_some_and(|next| next <= now) {
-                part.start(display);
-            }
-            part.next
-        });
-        next.min()
+        let part = &mut self.panel;
+        if part.next.is_some_and(|next| next <= now) {
+            part.start(display, None);
+        }
+        part.next
     }
 
     /// The launcher comes, or goes if it is there.
     pub fn toggle_launcher(&mut self, display: &mut DisplayHandle) {
         match &self.launcher.running {
             Some(running) => running.stop(),
-            None => self.launcher.start(display),
+            None => self.launcher.start(display, None),
         }
     }
 
     /// What to wait for.
     pub fn files(&self) -> Vec<BorrowedFd<'_>> {
-        let running = [&self.panel, &self.launcher]
+        let running = [&self.panel, &self.launcher, &self.notices]
             .into_iter()
             .filter_map(|part| part.running.as_ref());
         let files = running.flat_map(|running| {
             let control = running.control.as_ref().map(|control| control.as_fd());
             [Some(running.end.as_fd()), control]
         });
-        files.flatten().collect()
+        files
+            .flatten()
+            .chain(self.waiting().map(AsFd::as_fd))
+            .collect()
     }
 
-    /// Looks at all programs after one of the files was ready.
-    pub fn look(&mut self) -> Vec<Wish> {
+    /// The socket for messages, while nobody else reads it.
+    fn waiting(&self) -> Option<&UnixDatagram> {
+        self.socket
+            .as_ref()
+            .filter(|_| self.notices.running.is_none())
+    }
+
+    /// Looks at all programs after one of the files was ready. These are in the order of `files`.
+    pub fn look(&mut self, ready: &[bool], display: &mut DisplayHandle) -> Vec<Wish> {
+        if self.waiting().is_some() && ready.last() == Some(&true) {
+            self.notices.start(display, self.socket.as_ref());
+            if self.notices.running.is_none() {
+                self.forget_notice();
+            }
+        }
         let mut wishes = Vec::new();
-        for part in self.parts() {
+        let mut has_failed = false;
+        for part in [&mut self.panel, &mut self.launcher, &mut self.notices] {
             let Some(running) = &mut part.running else {
                 continue;
             };
@@ -285,10 +328,21 @@ impl Session {
             let _ = running.end.set_nonblocking(true);
             let mut status = [0];
             if matches!(running.end.read(&mut status), Ok(_)) {
+                has_failed |= part.command == NOTICES && status[0] != 0;
                 part.has_ended();
             }
         }
+        if has_failed {
+            self.forget_notice();
+        }
         wishes
+    }
+
+    /// A message that cannot be shown must not start the program again and again.
+    fn forget_notice(&self) {
+        if let Some(socket) = &self.socket {
+            let _ = socket.recv(&mut [0]);
+        }
     }
 }
 

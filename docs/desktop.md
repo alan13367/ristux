@@ -98,6 +98,12 @@ Each line only knows the one below it. The kernel knows nothing about windows.
   own fonts, and ten times the size.
 - **One number for all sizes.** `text-size` makes everything else grow with it, so it is also the
   setting for screens with many small pixels. The titles of windows do not follow yet.
+- **Messages at the corner of the screen** come over a socket beside the one for windows, as a few
+  lines of text (`programs/shell/src/notices.rs`). The compositor holds it, and starts `notices` when
+  one arrives; the program ends with the last message. So nothing runs while there are none, and a
+  message is not lost when several come at once. `notify-send` works as on other systems, where it
+  uses D-Bus, which Ristux does not have. Programs in a terminal use the sequences `OSC 9` and
+  `OSC 777`, which also work over SSH. They are shown when the window is not in front.
 - **Icons are lines,** from Lucide under the ISC license, and are drawn in the size and color that is
   needed. `scripts/make_icons.py` makes `programs/drawing/src/icons.rs` from them.
 - **Programs are found by `.desktop` files** in `/usr/share/applications` and
@@ -142,8 +148,10 @@ Each one works alone, has its tests, and leaves a system that can be used.
 6. **The way in.** Done: a login with windows, the desktop while trying the system from a stick, and
    the question of the installer what comes first.
    *Check:* `scripts/quick_fixture.sh window`, and `scripts/check_install.py uefi` and `cancel`.
-7. **What is still missing:** notifications, pulling things from one window to another, other shapes
-   of the pointer, a lock for the screen, and windows at the halves of the screen.
+7. **What is still missing:** pulling things from one window to another, and a lock for the screen.
+   Done: messages at the corner of the screen, the shapes of the pointer (`wp_cursor_shape_v1`), and
+   windows that fill half of the screen, with Super and an arrow, or when they are pulled to its
+   edge.
 
 Known limits until there is a driver for the display: one resolution, chosen by the firmware, and
 moving pictures can tear.

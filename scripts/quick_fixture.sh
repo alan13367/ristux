@@ -736,6 +736,11 @@ case "$SCENARIO" in
       # A double click on the title makes the window as large as the screen.
       "__monitor mouse_move 200 -50" "__click 1 2" "__wait 1"
       "stty size >> /tmp/said" "__expect 35 140"
+      # The halves of the screen, and back: from the right half to the own size, and up again.
+      "__sendkey meta_l-left" "__wait 1" "stty size >> /tmp/said" "__expect 35 69"
+      "__sendkey meta_l-right" "__wait 1" "stty size >> /tmp/said" "__expect 26 90"
+      "__sendkey meta_l-right" "__wait 1" "stty size >> /tmp/said" "__expect 35 69"
+      "__sendkey meta_l-down" "__wait 1" "__sendkey meta_l-up" "__wait 1"
       # Another terminal, and one that ends with its shell.
       "__sendkey ctrl-alt-t" "__wait 2" "tty >> /tmp/said; exit" "__expect /dev/pts/1" "__wait 1"
       # A program in the terminal hears that its window has closed.
@@ -790,6 +795,15 @@ case "$SCENARIO" in
       # A panel that crashes comes back.
       "kill -9 \$(pgrep -x panel); sleep 2; echo panels: \$(pgrep -cx panel) >> /tmp/said"
       "__expect panels: 1"
+      # Messages have a program only while they can be seen, also after one that crashed.
+      "running() { echo \$1: \$(pgrep -cx notices) >> /tmp/said; }; running before" "__expect before: 0"
+      "notify-send -t 2000 Title 'Some text'; sleep 1; running shown" "__expect shown: 1"
+      "sleep 2; running later" "__expect later: 0"
+      "notify-send -u critical Stays; sleep 1; pkill -9 notices; sleep 1; running killed" "__expect killed: 0"
+      "notify-send -u critical Again; sleep 1; running again" "__expect again: 1"
+      # A program in a terminal behind another window has one, too.
+      "pkill notices; (sleep 3; printf '\\033]9;ready\\007'; sleep 1; running behind) & sleep 0.5"
+      "__sendkey ctrl-alt-t" "__expect behind: 1" "exit" "__wait 1" "pkill notices"
       # Nothing happens while nothing happens.
       "ticks() { cat /proc/\$(pgrep -x panel)/stat /proc/\$(pgrep -x desktop)/stat | awk '{n += \$14 + \$15} END {print n}'; }"
       "sleep 1; a=\$(ticks); sleep 4; b=\$(ticks); echo idle: \$((b - a < 3)) >> /tmp/said"

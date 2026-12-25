@@ -21,9 +21,10 @@ use std::{
 
 use ristux_drawing::text::Fonts;
 use ristux_settings::{Desktop, Watcher};
+use ristux_shell::notices::Notice;
 use ristux_terminal::{Mouse, Terminal};
 use ristux_window::{
-    Event, Held, Key, LEFT_BUTTON, MIDDLE_BUTTON, Options, Pointer, Selection, Window, watch,
+    Event, Held, Key, LEFT_BUTTON, MIDDLE_BUTTON, Options, Pointer, Selection, Shape, Window, watch,
 };
 
 use crate::{
@@ -242,6 +243,27 @@ impl App {
         Ok(None)
     }
 
+    /// Passes on a message for the user, unless the user is looking at this window.
+    fn pass_notice(&mut self) {
+        let Some((title, body)) = self.terminal.take_notice() else {
+            return;
+        };
+        if self.window.has_focus() {
+            return;
+        }
+        let title = [&*title, self.terminal.title(), "Terminal"]
+            .into_iter()
+            .find(|it| !it.is_empty());
+        let notice = Notice {
+            title: title.unwrap_or_default().into(),
+            body,
+            icon: "square-terminal".into(),
+            ..Notice::default()
+        };
+        // When too many wait already, this one is lost.
+        let _ = notice.send();
+    }
+
     /// Reads what the program writes.
     fn read(&mut self) {
         let mut bytes = [0; 16 * 1024];
@@ -263,6 +285,7 @@ impl App {
                 }
             }
         }
+        self.pass_notice();
         let replies = self.terminal.take_replies();
         if !replies.is_empty() {
             self.shell.type_text(&replies);
@@ -397,6 +420,10 @@ impl App {
         if let Some((_, was_for_program)) = self.held {
             is_for_program = was_for_program;
         }
+        self.window.set_shape(match is_for_program {
+            true => Shape::Default,
+            false => Shape::Text,
+        });
         let button = self.held.map(|(button, _)| button);
         let has_moved = self.last_place != (column, row);
         self.last_place = (column, row);

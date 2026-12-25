@@ -58,6 +58,8 @@ pub enum Size {
     Normal,
     Maximized,
     Fullscreen,
+    LeftHalf,
+    RightHalf,
 }
 
 pub struct Window {
@@ -241,6 +243,22 @@ impl Window {
     pub fn close(&self) {
         self.resource.close();
     }
+
+    /// The size that the program was asked for, or zeros.
+    pub fn wanted(&self) -> (i32, i32) {
+        self.wanted
+    }
+}
+
+impl Shell {
+    /// Gives a window all of an area, together with its title.
+    fn fill(&mut self, room: Rect) {
+        if let Kind::Window(window) = &mut self.kind {
+            let title = window.title_height();
+            window.wanted = (room.width, room.height - title);
+            self.place = room.place() + Point::new(0, title);
+        }
+    }
 }
 
 impl Desktop {
@@ -323,21 +341,29 @@ impl Desktop {
         }
     }
 
-    /// Gives a maximized window all of the room again.
-    pub fn place_maximized(&mut self, key: Key) {
-        let work = self.work;
-        let Some(shell) = self.shells.get_mut(&key) else {
+    /// Gives a large window all of its room again.
+    pub fn place_again(&mut self, key: Key) {
+        let room = self.window(key).and_then(|window| self.room(window.size));
+        let Some((shell, room)) = self.shells.get_mut(&key).zip(room) else {
             return;
         };
-        let Kind::Window(window) = &mut shell.kind else {
-            return;
-        };
-        let title = window.title_height();
-        window.wanted = (work.width, work.height - title);
-        shell.place = work.place() + Point::new(0, title);
+        shell.fill(room);
         if shell.is_configured {
             self.configure(key);
         }
+    }
+
+    /// The place of a window that does not choose it itself, together with its title.
+    fn room(&self, size: Size) -> Option<Rect> {
+        let work = self.work;
+        let left = work.width / 2;
+        Some(match size {
+            Size::Normal => return None,
+            Size::Maximized => work,
+            Size::Fullscreen => Rect::at(Point::default(), self.size),
+            Size::LeftHalf => Rect::new(work.x, work.y, left, work.height),
+            Size::RightHalf => Rect::new(work.x + left, work.y, work.width - left, work.height),
+        })
     }
 
     /// Whether a menu is another one, or was opened from it.
@@ -363,7 +389,14 @@ impl Desktop {
         let Kind::Window(window) = &shell.kind else {
             return;
         };
+        // The sides that touch something, for programs that would draw a shadow there.
+        let is_half = matches!(window.size, Size::LeftHalf | Size::RightHalf)
+            && window.resource.version() >= 2;
         let states = [
+            (is_half, State::TiledTop),
+            (is_half, State::TiledBottom),
+            (is_half, State::TiledLeft),
+            (is_half, State::TiledRight),
             (window.size == Size::Maximized, State::Maximized),
             (window.size == Size::Fullscreen, State::Fullscreen),
             (is_resizing, State::Resizing),
@@ -434,6 +467,7 @@ impl Desktop {
     fn show_shell(&mut self, key: Key) {
         let geometry = self.geometry(key);
         let work = self.work;
+        let room = self.window(key).and_then(|window| self.room(window.size));
         let count = self.stack.len() as i32;
         let Some(shell) = self.shells.get_mut(&key) else {
             return;
@@ -441,8 +475,8 @@ impl Desktop {
         shell.is_shown = true;
         if let Kind::Window(window) = &shell.kind {
             let title = window.title_height();
-            match window.size {
-                Size::Normal => {
+            match room {
+                None => {
                     // In the middle, but new ones do not hide the last one.
                     let step = count % 6 * CASCADE;
                     let middle = |start: i32, len: i32, size: i32| {
@@ -455,8 +489,7 @@ impl Desktop {
                         middle(work.y, work.height, height) + title,
                     );
                 }
-                Size::Maximized => shell.place = work.place() + Point::new(0, title),
-                Size::Fullscreen => shell.place = Point::default(),
+                Some(room) => shell.place = room.place() + Point::new(0, title),
             }
             self.stack.push(key);
             self.activate(key);
@@ -543,7 +576,7 @@ impl Desktop {
     }
 
     pub fn change_size(&mut self, key: Key, size: Size) {
-        let (area, work, screen) = (self.area(key), self.work, self.size);
+        let (area, room) = (self.area(key), self.room(size));
         let Some(shell) = self.shells.get_mut(&key) else {
             return;
         };
@@ -562,21 +595,13 @@ impl Desktop {
         }
         window.size = size;
         window.anchor = (None, None);
-        let title = window.title_height();
-        match size {
-            Size::Normal => {
+        match room {
+            None => {
                 let normal = window.normal.take();
                 window.wanted = normal.map_or((0, 0), |area| (area.width, area.height));
                 shell.place = normal.map_or(shell.place, Rect::place);
             }
-            Size::Maximized => {
-                window.wanted = (work.width, work.height - title);
-                shell.place = work.place() + Point::new(0, title);
-            }
-            Size::Fullscreen => {
-                window.wanted = screen;
-                shell.place = Point::default();
-            }
+            Some(room) => shell.fill(room),
         }
         if shell.is_configured {
             self.configure(key);

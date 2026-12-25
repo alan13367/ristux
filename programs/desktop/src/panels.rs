@@ -16,7 +16,6 @@ use crate::{
     Program,
     desktop::Desktop,
     geometry::{Point, Rect},
-    shell::Size,
     surfaces::{Key, Role, key_of},
 };
 
@@ -212,7 +211,7 @@ impl Desktop {
         }
         if self.work != room {
             self.work = room;
-            self.fit_maximized();
+            self.fit_large();
         }
         self.wants_frame = true;
     }
@@ -293,14 +292,9 @@ impl Desktop {
     }
 
     /// Large windows follow when the room for them changes.
-    fn fit_maximized(&mut self) {
+    fn fit_large(&mut self) {
         for key in self.stack.clone() {
-            if self
-                .window(key)
-                .is_some_and(|it| it.size == Size::Maximized)
-            {
-                self.place_maximized(key);
-            }
+            self.place_again(key);
         }
     }
 }

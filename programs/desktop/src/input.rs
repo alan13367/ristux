@@ -2,8 +2,12 @@
 
 use std::{fs::File, os::fd::AsFd, rc::Rc};
 
+use wayland_protocols::wp::cursor_shape::v1::server::{
+    wp_cursor_shape_device_v1::{self, WpCursorShapeDeviceV1},
+    wp_cursor_shape_manager_v1::{self, WpCursorShapeManagerV1},
+};
 use wayland_server::{
-    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
     backend::ClientId,
     protocol::{
         wl_keyboard::{self, KeyState, KeymapFormat, WlKeyboard},
@@ -22,10 +26,12 @@ use crate::{
     paint::Picture,
     shell::Size,
     surfaces::{Key, Role, key_of},
-    theme::{BUTTON_WIDTH, BUTTONS, Button},
+    theme::{self, BUTTON_WIDTH, BUTTONS, Button, Shape},
 };
 
 const LEFT: u16 = 0x110;
+/// How far a large window has to be pulled before it comes off.
+const PULL: i32 = 8;
 /// How wide the invisible border is that changes the size of a window.
 const BORDER: i32 = 6;
 /// Pixels for one step of the wheel.
@@ -46,6 +52,10 @@ const KEY_BACKSPACE: u16 = 14;
 const KEY_T: u16 = 20;
 const KEY_ENTER: u16 = 28;
 const KEY_F4: u16 = 62;
+const KEY_UP: u16 = 103;
+const KEY_LEFT: u16 = 105;
+const KEY_RIGHT: u16 = 106;
+const KEY_DOWN: u16 = 108;
 
 const SHIFT: u32 = 1;
 const CAPS: u32 = 2;
@@ -72,8 +82,16 @@ pub enum Target {
 enum Drag {
     #[default]
     None,
-    /// The window, and where it was taken.
-    Move(Key, Point),
+    Move {
+        key: Key,
+        /// Where in the window it was taken.
+        at: Point,
+        /// Where the window was before.
+        start: Point,
+    },
+    /// A window that is as large as the screen, or half of it, before it comes off, and where the
+    /// pointer was.
+    Pull(Key, Point),
     Resize {
         key: Key,
         sides: u32,
@@ -83,8 +101,8 @@ enum Drag {
 }
 
 pub enum Cursor {
-    /// The arrow of the desktop.
-    Arrow,
+    /// One of the desktop's own.
+    Shape(Shape),
     Hidden,
     /// A surface, and its pixel that points.
     Surface(Key, Point),
@@ -105,7 +123,8 @@ pub struct Pointer {
     pressed: Option<(Key, Button)>,
     last_title_click: Option<(Key, u32)>,
     pub cursor: Cursor,
-    pub arrow: Rc<Picture>,
+    /// All that the desktop has, in their order, with the pixels that point.
+    shapes: Vec<(Rc<Picture>, Point)>,
 }
 
 pub struct Keyboard {
@@ -123,7 +142,9 @@ pub struct Keyboard {
 }
 
 impl Pointer {
-    pub fn new(arrow: Rc<Picture>, size: (i32, i32)) -> Self {
+    pub fn new(size: (i32, i32)) -> Self {
+        let shapes = Shape::ALL.map(theme::pointer);
+        let shapes = shapes.map(|(picture, (x, y))| (picture, Point::new(x, y)));
         Self {
             x: f64::from(size.0) / 2.0,
             y: f64::from(size.1) / 2.0,
@@ -135,13 +156,35 @@ impl Pointer {
             drag: Drag::None,
             pressed: None,
             last_title_click: None,
-            cursor: Cursor::Arrow,
-            arrow,
+            cursor: Cursor::Shape(Shape::Arrow),
+            shapes: shapes.into(),
         }
     }
 
     pub fn place(&self) -> Point {
         Point::new(self.x as i32, self.y as i32)
+    }
+
+    /// The shape that shows what the desktop itself would do here, or what a program wants.
+    pub fn shape(&self) -> Option<Shape> {
+        let of_sides = |sides: u32| match sides {
+            ON_LEFT | ON_RIGHT => Shape::LeftRight,
+            TOP | BOTTOM => Shape::UpDown,
+            it if it == TOP | ON_LEFT || it == BOTTOM | ON_RIGHT => Shape::Falling,
+            it if it == TOP | ON_RIGHT || it == BOTTOM | ON_LEFT => Shape::Rising,
+            _ => Shape::Arrow,
+        };
+        match (self.drag, self.target, &self.cursor) {
+            (Drag::Resize { sides, .. }, ..) => Some(of_sides(sides)),
+            (Drag::Move { .. } | Drag::Pull(..), ..) => Some(Shape::Arrow),
+            (_, Target::Border(_, sides), _) => Some(of_sides(sides)),
+            (_, _, Cursor::Shape(shape)) => Some(*shape),
+            _ => None,
+        }
+    }
+
+    pub fn picture(&self, shape: Shape) -> &(Rc<Picture>, Point) {
+        &self.shapes[shape as usize]
     }
 
     fn within(&self, origin: Point) -> (f64, f64) {
@@ -215,8 +258,12 @@ impl Desktop {
         self.pointer.y = y.clamp(0.0, f64::from(self.size.1 - 1));
         let place = self.pointer.place();
         self.wants_frame |= place != before;
+        if let Drag::Pull(key, from) = self.pointer.drag {
+            self.pull_off(key, from);
+        }
         match self.pointer.drag {
-            Drag::Move(key, at) => {
+            Drag::Pull(..) => return,
+            Drag::Move { key, at, .. } => {
                 // The title stays where it can be taken again.
                 let work = self.work;
                 let mut new = place - at;
@@ -339,7 +386,7 @@ impl Desktop {
         self.wants_frame |= target != self.pointer.target
             && [target, self.pointer.target]
                 .iter()
-                .any(|it| matches!(it, Target::Button(..)));
+                .any(|it| matches!(it, Target::Button(..) | Target::Border(..)));
         self.pointer.target = target;
         let focus = match target {
             Target::Surface(key, origin) => Some((key, origin)),
@@ -363,7 +410,7 @@ impl Desktop {
         }
         self.pointer.focus = focus;
         self.pointer.enter_serial = serial;
-        self.pointer.cursor = Cursor::Arrow;
+        self.pointer.cursor = Cursor::Shape(Shape::Arrow);
         self.wants_frame = true;
         if let Some((key, origin)) = focus
             && let Some(surface) = self.surfaces.get(&key)
@@ -493,13 +540,59 @@ impl Desktop {
 
     /// The user pulls a window, which only makes sense with a button held.
     pub fn start_move(&mut self, key: Key) {
-        let is_normal = self
-            .window(key)
-            .is_some_and(|window| window.size == Size::Normal);
-        if is_normal && self.holds(key) {
-            self.focus_pointer(None);
-            let place = self.area(key).place();
-            self.pointer.drag = Drag::Move(key, self.pointer.place() - place);
+        let size = self.window(key).map(|window| window.size);
+        if size.is_none_or(|size| size == Size::Fullscreen) || !self.holds(key) {
+            return;
+        }
+        self.focus_pointer(None);
+        let (start, place) = (self.area(key).place(), self.pointer.place());
+        self.pointer.drag = match size {
+            Some(Size::Normal) => Drag::Move {
+                key,
+                at: place - start,
+                start,
+            },
+            _ => Drag::Pull(key, place),
+        };
+    }
+
+    /// The window gets the size back that it had, below the pointer, once that has moved a bit.
+    fn pull_off(&mut self, key: Key, from: Point) {
+        let way = self.pointer.place() - from;
+        if way.x.abs().max(way.y.abs()) < PULL {
+            return;
+        }
+        let large = self.area(key);
+        self.change_size(key, Size::Normal);
+        let Some(shell) = self.shells.get(&key) else {
+            self.pointer.drag = Drag::None;
+            return;
+        };
+        let start = shell.place;
+        let width = self.window(key).map_or(0, |window| window.wanted().0);
+        let width = if width > 0 { width } else { large.width };
+        let x = i64::from(from.x - large.x) * i64::from(width) / i64::from(large.width.max(1));
+        self.pointer.drag = Drag::Move {
+            key,
+            at: Point::new(x as i32, from.y - large.y),
+            start,
+        };
+    }
+
+    /// A window that is left at an edge of the screen fills it, or its half.
+    fn drop_at_edge(&mut self, key: Key, start: Point) {
+        let place = self.pointer.place();
+        let size = match (place.x, place.y) {
+            (0, _) => Size::LeftHalf,
+            (x, _) if x == self.size.0 - 1 => Size::RightHalf,
+            (_, 0) => Size::Maximized,
+            _ => return,
+        };
+        let shell = self.shells.get_mut(&key);
+        // Without a move, this was only a click.
+        if let Some(shell) = shell.filter(|shell| shell.place != start) {
+            shell.place = start;
+            self.change_size(key, size);
         }
     }
 
@@ -542,14 +635,19 @@ impl Desktop {
     }
 
     fn end_drag(&mut self) {
-        if let Drag::Resize { key, .. } = std::mem::take(&mut self.pointer.drag) {
-            self.configure(key);
+        match std::mem::take(&mut self.pointer.drag) {
+            Drag::Resize { key, .. } => self.configure(key),
+            Drag::Move { key, start, .. } => self.drop_at_edge(key, start),
+            Drag::Pull(..) | Drag::None => {}
         }
     }
 
     /// The window is gone.
     pub fn stop_drag(&mut self, key: Key) {
-        let (Drag::Move(dragged, _) | Drag::Resize { key: dragged, .. }) = self.pointer.drag else {
+        let (Drag::Move { key: dragged, .. }
+        | Drag::Pull(dragged, _)
+        | Drag::Resize { key: dragged, .. }) = self.pointer.drag
+        else {
             return;
         };
         if dragged == key {
@@ -700,6 +798,23 @@ impl Desktop {
     }
 
     /// Does what a combination of keys stands for, and returns whether it does.
+    /// The Super key with an arrow. The one back takes a window to its own size first.
+    fn arrange(&mut self, key: Key, code: u16) {
+        let Some(size) = self.window(key).map(|window| window.size) else {
+            return;
+        };
+        let size = match (code, size) {
+            (KEY_DOWN, Size::Normal) => return self.minimize(key),
+            (KEY_DOWN, _) | (KEY_LEFT, Size::RightHalf) | (KEY_RIGHT, Size::LeftHalf) => {
+                Size::Normal
+            }
+            (KEY_LEFT, _) => Size::LeftHalf,
+            (KEY_RIGHT, _) => Size::RightHalf,
+            _ => Size::Maximized,
+        };
+        self.change_size(key, size);
+    }
+
     fn shortcut(&mut self, code: u16) -> bool {
         let active = self.keyboard_window();
         match (self.keyboard.pressed(), code) {
@@ -715,6 +830,12 @@ impl Desktop {
                     self.activate(next);
                 }
             }
+            (SUPER, KEY_LEFT | KEY_RIGHT | KEY_UP | KEY_DOWN) => {
+                self.close_popups(None);
+                if let Some(key) = active {
+                    self.arrange(key, code);
+                }
+            }
             (modifiers, KEY_BACKSPACE) if modifiers == CTRL | ALT => self.is_over = true,
             (modifiers, KEY_T) if modifiers == CTRL | ALT => self.wants_terminal = true,
             (SUPER, KEY_ENTER) => self.wants_terminal = true,
@@ -723,12 +844,19 @@ impl Desktop {
         true
     }
 
+    /// Whether the pointer is on something of the program that this belongs to.
+    fn has_pointer(&self, resource: &impl Resource) -> bool {
+        let focus = self.pointer.focus;
+        let surface = focus.and_then(|(key, _)| self.surfaces.get(&key));
+        surface.is_some_and(|it| it.resource.id().same_client_as(&resource.id()))
+    }
+
     /// The surface is gone.
     pub fn forget_focus(&mut self, key: Key) {
         if self.pointer.focus.is_some_and(|(focus, _)| focus == key) {
             self.pointer.focus = None;
             self.pointer.target = Target::Nothing;
-            self.pointer.cursor = Cursor::Arrow;
+            self.pointer.cursor = Cursor::Shape(Shape::Arrow);
         }
         if matches!(self.pointer.cursor, Cursor::Surface(cursor, _) if cursor == key) {
             self.pointer.cursor = Cursor::Hidden;
@@ -837,11 +965,7 @@ impl Dispatch<WlPointer, ()> for Desktop {
             return;
         }
         // Only the program below the pointer decides.
-        let focus = desktop
-            .pointer
-            .focus
-            .and_then(|(key, _)| desktop.surfaces.get(&key));
-        if focus.is_some_and(|it| it.resource.id().same_client_as(&resource.id())) {
+        if desktop.has_pointer(resource) {
             desktop.pointer.cursor = match key {
                 Some(key) => Cursor::Surface(key, Point::new(hotspot_x, hotspot_y)),
                 None => Cursor::Hidden,
@@ -852,6 +976,88 @@ impl Dispatch<WlPointer, ()> for Desktop {
 
     fn destroyed(desktop: &mut Self, _: ClientId, resource: &WlPointer, (): &()) {
         desktop.pointer.resources.retain(|other| other != resource);
+    }
+}
+
+impl GlobalDispatch<WpCursorShapeManagerV1, ()> for Desktop {
+    fn bind(
+        _: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: New<WpCursorShapeManagerV1>,
+        (): &(),
+        data: &mut DataInit<Self>,
+    ) {
+        data.init(resource, ());
+    }
+}
+
+impl Dispatch<WpCursorShapeManagerV1, ()> for Desktop {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &WpCursorShapeManagerV1,
+        request: wp_cursor_shape_manager_v1::Request,
+        (): &(),
+        _: &DisplayHandle,
+        data: &mut DataInit<Self>,
+    ) {
+        use wp_cursor_shape_manager_v1::Request;
+        match request {
+            Request::GetPointer {
+                cursor_shape_device,
+                ..
+            }
+            | Request::GetTabletToolV2 {
+                cursor_shape_device,
+                ..
+            } => {
+                data.init(cursor_shape_device, ());
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WpCursorShapeDeviceV1, ()> for Desktop {
+    fn request(
+        desktop: &mut Self,
+        _: &Client,
+        resource: &WpCursorShapeDeviceV1,
+        request: wp_cursor_shape_device_v1::Request,
+        (): &(),
+        _: &DisplayHandle,
+        _: &mut DataInit<Self>,
+    ) {
+        use wp_cursor_shape_device_v1::Shape as Wanted;
+        let wp_cursor_shape_device_v1::Request::SetShape { shape, .. } = request else {
+            return;
+        };
+        let WEnum::Value(wanted) = shape else {
+            let error = wp_cursor_shape_device_v1::Error::InvalidShape;
+            resource.post_error(error, "there is no such shape");
+            return;
+        };
+        let shape = match wanted {
+            Wanted::Text | Wanted::VerticalText => Shape::Text,
+            Wanted::Pointer | Wanted::Grab | Wanted::Grabbing => Shape::Hand,
+            Wanted::Crosshair | Wanted::Cell => Shape::Cross,
+            Wanted::NoDrop | Wanted::NotAllowed => Shape::Not,
+            Wanted::Move | Wanted::AllScroll | Wanted::AllResize => Shape::Move,
+            Wanted::EResize | Wanted::WResize | Wanted::EwResize | Wanted::ColResize => {
+                Shape::LeftRight
+            }
+            Wanted::NResize | Wanted::SResize | Wanted::NsResize | Wanted::RowResize => {
+                Shape::UpDown
+            }
+            Wanted::NwResize | Wanted::SeResize | Wanted::NwseResize => Shape::Falling,
+            Wanted::NeResize | Wanted::SwResize | Wanted::NeswResize => Shape::Rising,
+            _ => Shape::Arrow,
+        };
+        if desktop.has_pointer(resource) {
+            desktop.pointer.cursor = Cursor::Shape(shape);
+            desktop.wants_frame = true;
+        }
     }
 }
 
