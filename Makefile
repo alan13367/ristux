@@ -23,6 +23,8 @@ ISO_DIR := iso
 ISO_KERNEL := $(ISO_DIR)/boot/ristux.elf
 ISO_INITRD := $(ISO_DIR)/boot/initrd.bin
 ISO_IMAGE := build/ristux.iso
+RUN_ISO_DIR := build/run-iso
+RUN_ISO_IMAGE := build/ristux-run.iso
 DISK_IMAGE := build/disk.img
 INSTALLER_ISO_DIR := build/installer-iso
 LIVE_IMAGE := build/installer/root.img
@@ -111,7 +113,7 @@ FONTS_STAMP := build/fonts.stamp
 # How Cargo talks to other computers with Git.
 ROOTFS_INPUTS := $(ROOTFS_MANIFEST) $(wildcard rootfs/etc/* rootfs/share/* rootfs/share/tools/* rootfs/share/systemd/* rootfs/share/ssh/* docs/*.md) rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO) $(RUST_STD_PROBE_ELF) $(RUST_STD_CHECK_ELF) $(RUST_STD_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS) $(PROGRAMS_STAMP) $(PORTS_STAMP) $(CA_CERTIFICATES) $(TIME_ZONES_STAMP) $(FONTS_STAMP)
 
-.PHONY: all programs ports update-port build check-rust-version rootfs disk check-multiboot iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-installed run-headless run-ssh smoke quick quick-% rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 debug test clean
+.PHONY: all programs ports update-port build check-rust-version rootfs disk check-multiboot iso run-iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-installed run-headless run-ssh smoke quick quick-% rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 debug test clean
 
 all: build
 
@@ -330,6 +332,14 @@ iso: check-multiboot $(ISO_INITRD) $(DISK_IMAGE)
 	mkdir -p build
 	$(GRUB_MKRESCUE) -o $(ISO_IMAGE) $(ISO_DIR)
 
+# The one above is for tests, and writes all keys to the serial port, with passwords. This one is
+# for people.
+run-iso: check-multiboot $(ISO_INITRD) $(DISK_IMAGE)
+	mkdir -p $(RUN_ISO_DIR)/boot/grub
+	cp $(ISO_KERNEL) $(ISO_INITRD) $(RUN_ISO_DIR)/boot/
+	sed 's/ log=input//' $(ISO_DIR)/boot/grub/grub.cfg > $(RUN_ISO_DIR)/boot/grub/grub.cfg
+	$(GRUB_MKRESCUE) -o $(RUN_ISO_IMAGE) $(RUN_ISO_DIR)
+
 installer-iso: check-multiboot $(INSTALLED_BOOT_INITRD) $(INSTALLER_GRUB_CFG) $(LIVE_IMAGE)
 	rm -rf $(INSTALLER_ISO_DIR)
 	mkdir -p $(INSTALLER_ISO_DIR)/boot/grub
@@ -354,18 +364,18 @@ vm-image: $(VM_IMAGE)
 vm-qcow2: $(VM_IMAGE)
 	$(QEMU_IMG) convert -f raw -O qcow2 $(VM_IMAGE) $(VM_QCOW2_IMAGE)
 
-run: iso disk
-	QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" QEMU_DISPLAY="$(QEMU_DISPLAY)" QEMU_KEYMAP="$(QEMU_KEYMAP)" QEMU_WINDOW_BOUNDS="$(QEMU_WINDOW_BOUNDS)" QEMU_WINDOW_TITLE="$(QEMU_WINDOW_TITLE)" ISO_IMAGE="$(ISO_IMAGE)" DISK_IMAGE="$(DISK_IMAGE)" scripts/run_qemu_display.sh
+run: run-iso disk
+	QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" QEMU_DISPLAY="$(QEMU_DISPLAY)" QEMU_KEYMAP="$(QEMU_KEYMAP)" QEMU_WINDOW_BOUNDS="$(QEMU_WINDOW_BOUNDS)" QEMU_WINDOW_TITLE="$(QEMU_WINDOW_TITLE)" ISO_IMAGE="$(RUN_ISO_IMAGE)" DISK_IMAGE="$(DISK_IMAGE)" scripts/run_qemu_display.sh
 
 # Starts a disk that the installer wrote. Changes to it stay.
 run-installed:
 	QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" QEMU_DISPLAY="$(QEMU_DISPLAY)" QEMU_KEYMAP="$(QEMU_KEYMAP)" QEMU_WINDOW_BOUNDS="$(QEMU_WINDOW_BOUNDS)" QEMU_WINDOW_TITLE="$(QEMU_WINDOW_TITLE)" ISO_IMAGE= DISK_IMAGE="$(INSTALLED_DISK)" scripts/run_qemu_display.sh
 
-run-headless: iso
-	scripts/run_qemu.sh --headless
+run-headless: run-iso
+	ISO_IMAGE="$(RUN_ISO_IMAGE)" scripts/run_qemu.sh --headless
 
-run-ssh: iso disk
-	scripts/run_qemu.sh --headless --ssh-forward=10022
+run-ssh: run-iso disk
+	ISO_IMAGE="$(RUN_ISO_IMAGE)" scripts/run_qemu.sh --headless --ssh-forward=10022
 
 smoke:
 	scripts/smoke_test.sh

@@ -539,7 +539,8 @@ The rest of the interface that user programs rely on:
   many. Without a framebuffer there are 80 columns and 25 lines in the text mode of VGA,
   with its 256 characters and 16 colors.
 - Serial console: input on the first serial port goes to the same terminal as the
-  keyboard. With the kernel option `log=input`, which only the test ISO uses, the
+  keyboard. With the kernel option `log=input`, which only the test ISO uses
+  (`build/ristux.iso`, and not that of `make run`), the
   lines that are typed are also written to the serial log, except while echo is off.
 - Console sequences: `init` starts the login with `TERM=xterm-256color` and
   `COLORTERM=truecolor`, and the console follows xterm: moving the cursor, erasing,
