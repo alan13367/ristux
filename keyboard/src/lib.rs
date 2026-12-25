@@ -1,13 +1,24 @@
-//! Turns scancodes (set 1) into the bytes that a terminal sends to programs.
+//! Turns keys into the bytes that a terminal sends to programs, in all layouts.
+//!
+//! Keys have scancodes of the first set here, as old keyboards send them, or the numbers that Linux
+//! gives them. The consoles of the kernel and the windows of the desktop use the same tables.
+
+#![no_std]
+
+#[cfg(test)]
+extern crate std;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use super::layouts::{ACCENTS, KEYS, TABLES};
+mod layouts;
+
+use layouts::ACCENTS;
+pub use layouts::{KEYS, TABLES};
 
 /// In the tables: the key types nothing.
 const NONE: char = ' ';
 
-const EXTENDED: u8 = 0xe0;
+const EXTENDED_KEY: u8 = 0xe0;
 const PAUSE: u8 = 0xe1;
 const RELEASED: u8 = 0x80;
 const LEFT_SHIFT: u8 = 0x2a;
@@ -18,6 +29,34 @@ const CAPS_LOCK: u8 = 0x3a;
 const NUM_LOCK: u8 = 0x45;
 const SPACE: u8 = 0x39;
 const TAB: u8 = 0x0f;
+
+/// Scancodes of the first set for the numbers from 96, which come after 0xe0. The numbers up
+/// to 88 are the same.
+pub const EXTENDED: [u8; 32] = [
+    0x1c, 0x1d, 0x35, 0x37, 0x38, 0, 0x47, 0x48, 0x49, 0x4b, 0x4d, 0x4f, 0x50, 0x51, 0x52,
+    0x53, //
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x5b, 0x5c, 0x5d,
+];
+pub const FIRST_EXTENDED: u16 = 96;
+pub const LAST_PLAIN: u16 = 88;
+/// One more key of Brazilian and Japanese keyboards, and its scancode.
+pub const KEY_RO: (u16, u8) = (89, 0x73);
+
+/// What an old keyboard sends for a key with a number of Linux. Some keys have an extra byte.
+pub fn scancodes(code: u16, is_pressed: bool) -> [Option<u8>; 2] {
+    let release = if is_pressed { 0 } else { RELEASED };
+    if (1..=LAST_PLAIN).contains(&code) {
+        return [Some(code as u8 | release), None];
+    }
+    if code == KEY_RO.0 {
+        return [Some(KEY_RO.1 | release), None];
+    }
+    let index = code.checked_sub(FIRST_EXTENDED).map(usize::from);
+    match index.and_then(|index| EXTENDED.get(index)) {
+        Some(0) | None => [None; 2],
+        Some(scancode) => [Some(EXTENDED_KEY), Some(scancode | release)],
+    }
+}
 
 /// What the keys of one layout type.
 pub struct Table {
@@ -99,7 +138,7 @@ impl Layout {
     }
 
     /// What a key types alone, with Shift, with AltGr, and with both.
-    fn key(self, scancode: u8) -> [char; 4] {
+    pub fn key(self, scancode: u8) -> [char; 4] {
         let scancode = match scancode {
             0x29 if self == Self::SPANISH_MAC => 0x56,
             0x56 if self == Self::SPANISH_MAC => 0x29,
@@ -192,6 +231,12 @@ pub struct Keyboard {
     skip: u8,
 }
 
+impl Default for Keyboard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Keyboard {
     pub const fn new() -> Self {
         Self {
@@ -209,13 +254,29 @@ impl Keyboard {
         }
     }
 
+    /// Takes a key with the number that Linux gives it.
+    pub fn press(&mut self, code: u16, is_pressed: bool, layout: Layout) -> Option<Typed> {
+        let scancodes = scancodes(code, is_pressed).into_iter().flatten();
+        scancodes.fold(None, |_, scancode| self.scancode(scancode, layout))
+    }
+
+    /// Sets what is held and locked, with the numbers of the X keyboard extension, for a program
+    /// that has not seen the keys itself.
+    pub fn set_modifiers(&mut self, held: u32, locked: u32) {
+        let has = |mask: u32| held & mask != 0;
+        (self.left_shift, self.right_shift) = (has(1), false);
+        (self.left_ctrl, self.right_ctrl) = (has(4), false);
+        (self.left_alt, self.alt_gr) = (has(8), has(128));
+        (self.caps_lock, self.num_lock) = (locked & 2 != 0, locked & 16 != 0);
+    }
+
     pub fn scancode(&mut self, scancode: u8, layout: Layout) -> Option<Typed> {
         if self.skip > 0 {
             self.skip -= 1;
             return None;
         }
         match scancode {
-            EXTENDED => {
+            EXTENDED_KEY => {
                 self.extended = true;
                 return None;
             }
@@ -454,4 +515,31 @@ pub fn self_test() -> bool {
         && types(br, &[0x73, 0x28, 0x1e, 0x27], "/ãç")
         && types(de, &[TAB, LEFT_SHIFT, TAB, LEFT_SHIFT | RELEASED, TAB], "\t\x1b[Z\t")
         && types(tr, &[0x3a, 0x28, 0x17, 0x2a, 0x28, 0xaa], "İIi")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_works_as_in_the_kernel() {
+        assert!(self_test());
+    }
+
+    #[test]
+    fn keys_have_the_numbers_of_linux() {
+        let mut keyboard = Keyboard::new();
+        let layout = Layout::from_name("es").unwrap();
+        let mut press = |code, is_pressed| {
+            let typed = keyboard.press(code, is_pressed, layout);
+            typed.map(|typed| typed.as_bytes().to_vec())
+        };
+        assert_eq!(press(103, true).as_deref(), Some(&b"\x1b[A"[..]));
+        assert_eq!(press(100, true), None);
+        assert_eq!(press(18, true).as_deref(), Some("€".as_bytes()));
+        assert_eq!((press(100, false), press(500, true)), (None, None));
+        keyboard.set_modifiers(4, 16);
+        let typed = keyboard.press(46, true, layout).unwrap();
+        assert_eq!(typed.as_bytes(), b"\x03");
+    }
 }

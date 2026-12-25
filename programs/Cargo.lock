@@ -1706,6 +1706,7 @@ name = "ristux-desktop"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "ristux-keyboard",
  "tiny-skia",
  "wayland-client",
  "wayland-protocols",
@@ -1722,6 +1723,10 @@ dependencies = [
  "libc",
  "ristux-programs",
 ]
+
+[[package]]
+name = "ristux-keyboard"
+version = "0.1.0"
 
 [[package]]
 name = "ristux-programs"

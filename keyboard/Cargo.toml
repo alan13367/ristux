@@ -1,0 +1,9 @@
+[package]
+name = "ristux-keyboard"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# What keys type, in all layouts. The kernel uses it for its consoles, and programs for windows.
+
+[dependencies]

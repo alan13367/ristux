@@ -511,7 +511,7 @@ The rest of the interface that user programs rely on:
 - Keyboard: there are 34 layouts for Latin letters, whose names `loadkeys` lists. The default
   is `es` (Spanish); `es-mac` is the same for Apple keyboards that report the `º` and `<`
   keys the other way around. `scripts/make_keyboard_layouts.py` makes the tables in
-  `kernel/src/tty/layouts.rs` from the X keyboard database. The kernel option `kbd=` or `keyboard=` chooses the first one; root can
+  `keyboard/src/layouts.rs` from the X keyboard database. The kernel option `kbd=` or `keyboard=` chooses the first one; root can
   change it with `loadkeys`, which also saves it as `KEYMAP=` in
   `/etc/vconsole.conf` for the next start. Accents are dead keys: press the accent
   and then the letter, or twice for the accent itself. Before a space, the acute accent and

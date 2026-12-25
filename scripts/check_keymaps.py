@@ -5,7 +5,7 @@ Usage: check_keymaps.py DIRECTORY LAYOUTS
 
 It needs a Linux system with libxkbcommon, which most programs with windows use. DIRECTORY has the
 descriptions, which `KEYMAPS=DIRECTORY cargo test` writes for `programs/desktop`, and LAYOUTS is
-`kernel/src/tty/layouts.rs`.
+`keyboard/src/layouts.rs`.
 """
 
 import ctypes
@@ -34,6 +34,19 @@ tables = {}
 for part in source.split("    Table {")[1:]:
     name = re.search(r'name: "([^"]+)"', part)[1]
     tables[name] = [text(m) for m in re.findall(r'^            "((?:[^"\\]|\\.)*)",$', part, re.M)][:4]
+# `Layout::key` in keyboard/src/lib.rs changes some keys of the Spanish layouts.
+EXTRA = ((8, 3, "\\"), (0x1A, 3, "{"), (0x1B, 3, "}"), (0x27, 2, "~"), (0x31, 2, "~"))
+for name in ("es", "es-mac"):
+    levels = [list(level.ljust(len(keys))) for level in tables[name]]
+    for scancode, level, character in EXTRA:
+        levels[level][keys.index(scancode)] = character
+    if name == "es-mac":
+        a, b = keys.index(0x29), keys.index(0x56)
+        for level in levels:
+            level[a], level[b] = level[b], level[a]
+    tables[name] = ["".join(level) for level in levels]
+
+
 def name_of(sym):
     buffer = ctypes.create_string_buffer(64); lib.xkb_keysym_get_name(sym, buffer, 64); return buffer.value.decode()
 wrong = count = 0

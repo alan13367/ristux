@@ -8,6 +8,7 @@ name = "ristux-kernel"
 path = "src/main.rs"
 
 [dependencies]
+ristux-keyboard = { path = "../keyboard" }
 ristux-terminal = { path = "../terminal" }
 
 [features]

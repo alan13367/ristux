@@ -17,6 +17,7 @@ path = "src/check.rs"
 
 [dependencies]
 libc = "0.2"
+ristux-keyboard = { path = "../../keyboard" }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 wayland-protocols = { version = "0.32", features = ["client", "server", "unstable"] }
 wayland-client = "0.31"

@@ -13,6 +13,8 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+use ristux_keyboard::scancodes;
+
 use crate::{
     fs::{FsResult, PollReady, VfsError, special::new_id},
     sched::{self, Event},
@@ -503,18 +505,6 @@ impl Drop for Reader {
     }
 }
 
-/// Scancodes of the first set for the numbers from 96, which come after 0xe0. The numbers up
-/// to 88 are the same.
-pub const EXTENDED: [u8; 32] = [
-    0x1c, 0x1d, 0x35, 0x37, 0x38, 0, 0x47, 0x48, 0x49, 0x4b, 0x4d, 0x4f, 0x50, 0x51, 0x52,
-    0x53, //
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x5b, 0x5c, 0x5d,
-];
-pub const FIRST_EXTENDED: u16 = 96;
-pub const LAST_PLAIN: u16 = 88;
-/// One more key of Brazilian and Japanese keyboards, and its scancode.
-pub const KEY_RO: (u16, u8) = (89, 0x73);
-
 /// `Ctrl`, `Alt`, and a function key bring a console to the front. No program can prevent it, so
 /// that there is always a way out. Without `Ctrl` it only works where there is text, because
 /// desktops use `Alt+F4` and the like. Returns whether this was such a key.
@@ -544,18 +534,8 @@ fn switches_console(code: u16, is_pressed: bool) -> bool {
 
 /// Gives a key to the console.
 fn type_key(code: u16, is_pressed: bool) {
-    const RELEASED: u8 = 0x80;
-    let release = if is_pressed { 0 } else { RELEASED };
-    if (1..=LAST_PLAIN).contains(&code) {
-        super::keyboard::receive(code as u8 | release);
-    } else if code == KEY_RO.0 {
-        super::keyboard::receive(KEY_RO.1 | release);
-    } else if let Some(index) = code.checked_sub(FIRST_EXTENDED)
-        && let Some(scancode) = EXTENDED.get(usize::from(index))
-        && *scancode != 0
-    {
-        super::keyboard::receive(0xe0);
-        super::keyboard::receive(scancode | release);
+    for scancode in scancodes(code, is_pressed).into_iter().flatten() {
+        super::keyboard::receive(scancode);
     }
 }
 

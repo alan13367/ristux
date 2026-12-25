@@ -6,35 +6,9 @@ use std::{fmt::Write as _, fs::File, io};
 #[cfg(target_os = "linux")]
 use std::{io::Write as _, os::fd::FromRawFd};
 
+use ristux_keyboard::{KEY_RO, KEYS, Layout};
+
 use crate::system;
-
-/// These have the shape that the kernel gives them, and not all of it is needed here.
-#[allow(dead_code)]
-mod tables {
-    pub mod keymap {
-        pub struct Table {
-            pub name: &'static str,
-            pub levels: [&'static str; 4],
-        }
-
-        pub struct Accent {
-            pub mark: char,
-            pub letters: &'static str,
-            pub results: &'static str,
-            pub alone: char,
-            pub before_space: char,
-        }
-    }
-
-    pub mod layouts {
-        include!("../../../kernel/src/tty/layouts.rs");
-    }
-}
-
-use tables::layouts::{KEYS, TABLES};
-
-/// The layout until somebody chooses another one.
-const USUAL: &str = "us";
 
 /// Keys that are the same everywhere: the number that Linux gives them, and what they are alone
 /// and with Shift.
@@ -215,9 +189,8 @@ fn symbol(character: char) -> String {
 
 /// The number that Linux gives to a key of the tables.
 fn number(scancode: u8) -> u16 {
-    // One more key of Brazilian and Japanese keyboards. All others are the same.
-    if scancode == 0x73 {
-        89
+    if scancode == KEY_RO.1 {
+        KEY_RO.0
     } else {
         scancode.into()
     }
@@ -225,10 +198,7 @@ fn number(scancode: u8) -> u16 {
 
 /// The description of a layout of the kernel, or of the usual one if there is none with the name.
 pub fn describe(name: &str) -> String {
-    let find = |name: &str| TABLES.iter().find(|table| table.name == name);
-    let Some(table) = find(name).or_else(|| find(USUAL)) else {
-        return String::new();
-    };
+    let layout = Layout::from_name(name).unwrap_or(Layout::US);
     let mut text = String::from("xkb_keymap {\nxkb_keycodes \"ristux\" {\n");
     text.push_str("    minimum = 8;\n    maximum = 255;\n");
     let numbers = KEYS.iter().map(|code| number(*code));
@@ -242,11 +212,10 @@ pub fn describe(name: &str) -> String {
     let _ = writeln!(
         text,
         "xkb_symbols \"ristux\" {{\n    name[Group1] = \"{}\";",
-        table.name
+        layout.name()
     );
-    let mut levels = table.levels.map(str::chars);
     for code in KEYS {
-        let characters = levels.each_mut().map(|level| level.next().unwrap_or(' '));
+        let characters = layout.key(code);
         let [alone, shifted, ..] = characters;
         let is_letter = alone != shifted
             && (alone.to_uppercase().eq([shifted]) || shifted.to_lowercase().eq([alone]));
@@ -297,7 +266,7 @@ pub fn current() -> String {
     let mut name = [0u32; 4];
     let result = File::open("/dev/tty").and_then(|tty| system::ask(&tty, GET_KEYMAP, &mut name));
     if result.is_err() {
-        return String::from(USUAL);
+        return String::from(Layout::US.name());
     }
     let bytes: Vec<u8> = name.iter().flat_map(|word| word.to_ne_bytes()).collect();
     let name = bytes.split(|byte| *byte == 0).next().unwrap_or_default();
@@ -342,6 +311,8 @@ pub fn share(_: &str) -> io::Result<(File, u32)> {
 
 #[cfg(test)]
 mod tests {
+    use ristux_keyboard::TABLES;
+
     use super::*;
 
     #[test]
@@ -354,7 +325,7 @@ mod tests {
                 std::fs::write(format!("{directory}/{}", table.name), text).unwrap();
             }
         }
-        assert_eq!(describe("nothing"), describe(USUAL));
+        assert_eq!(describe("nothing"), describe("us"));
         let spanish = describe("es");
         let key = "key <K39> { type = \"FOUR_LEVEL_ALPHABETIC\", symbols[Group1] = [U00F1, U00D1,";
         assert!(spanish.contains(key));

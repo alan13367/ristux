@@ -6,8 +6,13 @@ version = 4
 name = "ristux-kernel"
 version = "0.1.0"
 dependencies = [
+ "ristux-keyboard",
  "ristux-terminal",
 ]
+
+[[package]]
+name = "ristux-keyboard"
+version = "0.1.0"
 
 [[package]]
 name = "ristux-terminal"

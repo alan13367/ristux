@@ -3,7 +3,9 @@
 
 use alloc::{string::String, sync::Arc};
 
-use super::input::{self, EXTENDED, FIRST_EXTENDED, Identity, KEY_RO, Kinds, LAST_PLAIN, Source};
+use ristux_keyboard::{EXTENDED, FIRST_EXTENDED, KEY_RO, LAST_PLAIN};
+
+use super::input::{self, Identity, Kinds, Source};
 use crate::{
     arch::x86_64::{apic, interrupts, port},
     sync::spinlock::SpinLock,

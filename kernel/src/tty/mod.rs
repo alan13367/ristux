@@ -1,8 +1,6 @@
 //! The consoles: their keyboard, and the terminals that programs see.
 
 mod discipline;
-mod keymap;
-mod layouts;
 
 use alloc::vec::Vec;
 use core::{
@@ -11,8 +9,8 @@ use core::{
 };
 
 pub use discipline::{Discipline, Input, ReadOutcome, TERMIOS_SIZE, WINDOW_SIZE};
-pub use keymap::Layout;
-use keymap::{Keyboard, Typed};
+pub use ristux_keyboard::Layout;
+use ristux_keyboard::{Keyboard, Typed};
 
 use crate::{
     console::{self, COUNT, FIRST},
@@ -253,7 +251,7 @@ fn self_test() {
         discipline::self_test(),
         "the line discipline self-test failed"
     );
-    if !keymap::self_test() {
+    if !ristux_keyboard::self_test() {
         panic!("tty keymap self-test failed");
     }
     let mut keyboard = Keyboard::new();
