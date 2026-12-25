@@ -1,0 +1,15 @@
+{
+  "description": "Run a shell command as root outside of the sandbox, after the person at the computer has seen it and allowed it. Use it for what needs root, such as network settings, users, or files in /etc. Give the whole change in one command, and say why. Exit status 125 means that it was refused or nobody answered: ask in the chat then instead of trying again.",
+  "params": {
+    "command": {
+      "type": "string",
+      "description": "The command for sh"
+    },
+    "reason": {
+      "type": "string",
+      "description": "What it is for, in a few words for the person who decides"
+    }
+  },
+  "command": "request -r {{reason}} -- sh -c {{command}}",
+  "timeout_secs": 660
+}

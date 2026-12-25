@@ -37,12 +37,108 @@ pub struct Link {
     pub number: u32,
     pub interface: Interface,
     pub dhcp: dhcp::Client,
+    /// Whether DHCP decides about the address, and not somebody here.
+    pub is_automatic: bool,
+    /// Who looks up names, while there is no address.
+    names: Option<Ipv4Addr>,
 }
 
 impl Link {
     pub fn name(&self) -> String {
         format!("eth{}", self.number)
     }
+
+    /// Changes the settings. What is not mentioned stays, as far as it still makes sense.
+    fn change(&mut self, change: Change) -> Result<(), ChangeError> {
+        let old = self.interface.settings();
+        let settings = match change {
+            Change::On(is_on) => {
+                self.interface.turn(is_on);
+                return Ok(());
+            }
+            Change::Automatic => {
+                if !self.is_automatic {
+                    self.is_automatic = true;
+                    self.dhcp = dhcp::Client::new();
+                    self.interface.configure(None);
+                }
+                return Ok(());
+            }
+            Change::Address(None) => {
+                self.names = old.and_then(|old| old.names).or(self.names);
+                None
+            }
+            Change::Address(Some(ip)) => {
+                if !ip.is_for_one() {
+                    return Err(ChangeError::Invalid);
+                }
+                let new = Settings {
+                    ip,
+                    mask: ip.usual_mask(),
+                    gateway: None,
+                    names: old.and_then(|old| old.names).or(self.names),
+                };
+                Some(match old {
+                    Some(old) if old.is_near(ip) => Settings { ip, ..old },
+                    _ => new,
+                })
+            }
+            Change::Mask(mask) => {
+                let bits = u32::from_be_bytes(mask.0);
+                if bits.leading_ones() != bits.count_ones() {
+                    return Err(ChangeError::Invalid);
+                }
+                let mut new = Settings {
+                    mask,
+                    ..old.ok_or(ChangeError::NoAddress)?
+                };
+                new.gateway = new.gateway.filter(|gateway| new.is_near(*gateway));
+                Some(new)
+            }
+            Change::Gateway(gateway) => {
+                let old = old.ok_or(ChangeError::NoAddress)?;
+                match gateway {
+                    Some(_) if old.gateway.is_some() => return Err(ChangeError::Exists),
+                    Some(gateway) if !gateway.is_for_one() => return Err(ChangeError::Invalid),
+                    Some(gateway) if !old.is_near(gateway) => return Err(ChangeError::TooFar),
+                    None if old.gateway.is_none() => return Err(ChangeError::Missing),
+                    _ => {}
+                }
+                Some(Settings { gateway, ..old })
+            }
+            Change::Names(names) => Some(Settings {
+                names,
+                ..old.ok_or(ChangeError::NoAddress)?
+            }),
+        };
+        self.is_automatic = false;
+        self.interface.configure(settings);
+        Ok(())
+    }
+}
+
+/// What somebody wants to be different for a card.
+#[derive(Clone, Copy, Debug)]
+pub enum Change {
+    On(bool),
+    /// DHCP decides again.
+    Automatic,
+    Address(Option<Ipv4Addr>),
+    Mask(Ipv4Addr),
+    Gateway(Option<Ipv4Addr>),
+    Names(Option<Ipv4Addr>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChangeError {
+    NoCard,
+    /// The card has no address, which has to come first.
+    NoAddress,
+    Invalid,
+    Exists,
+    Missing,
+    /// The router is not on the network of the card.
+    TooFar,
 }
 
 pub struct Links {
@@ -73,6 +169,8 @@ impl Links {
             number,
             interface: Interface::new(card),
             dhcp: dhcp::Client::new(),
+            is_automatic: true,
+            names: None,
         };
         let name = link.name();
         self.list.push(link);
@@ -83,6 +181,12 @@ impl Links {
     pub fn remove(&mut self, name: &str) -> Option<Link> {
         let position = self.list.iter().position(|link| link.name() == name)?;
         Some(self.list.remove(position))
+    }
+
+    pub fn change(&mut self, name: &str, change: Change) -> Result<(), ChangeError> {
+        let mut links = self.list.iter_mut();
+        let link = links.find(|link| link.name() == name);
+        link.ok_or(ChangeError::NoCard)?.change(change)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Link> {
@@ -106,6 +210,7 @@ impl Links {
     pub fn configured(&self) -> Vec<(&Link, Settings)> {
         let mut found: Vec<_> = self
             .iter()
+            .filter(|link| link.interface.is_on())
             .filter_map(|link| Some((link, link.interface.settings()?)))
             .collect();
         found.sort_by_key(|(link, _)| !link.interface.is_up());
@@ -125,7 +230,7 @@ impl Links {
         // same network needs no router, and answers go out where the question came in.
         let rank = |(index, link): (usize, &Link)| {
             let interface = &link.interface;
-            let settings = interface.settings()?;
+            let settings = interface.settings().filter(|_| interface.is_on())?;
             let is_near = settings.is_near(to) || to.is_broadcast();
             if !is_near && settings.gateway.is_none() {
                 return None;

@@ -159,6 +159,25 @@ case "$SCENARIO" in
     COMMANDS=("models_check" "__expect models.sh: " "__prompt")
     EXPECTS=("^models.sh: [0-9]* passed, 0 failed$")
     ;;
+  requests)
+    # A program asks, and only the keyboard can answer, on a console of its own.
+    COMMANDS=(
+      "requests_check"
+      "__expect ready 1" "__wait 2"
+      "__sendkey ctrl-alt-f8" "__wait 2" "__text y" "secret"
+      "__expect ready 2" "__wait 2"
+      "__sendkey ctrl-alt-f8" "__wait 2" "__text n" "not now"
+      "__expect ready 3" "__wait 2"
+      "__sendkey ctrl-alt-f8" "__wait 6" "__text y" "secret"
+      "__expect ready 4" "__wait 2"
+      "__sendkey ctrl-alt-f8" "__wait 2" "__text y" "secret"
+      "__expect ready 5" "__wait 2"
+      "__sendkey ctrl-alt-f8" "__wait 2" "__text y"
+      "guess1" "__wait 3" "guess2" "__wait 3" "guess3"
+      "__expect requests.sh: " "__prompt"
+    )
+    EXPECTS=("requests.sh: [0-9]* passed, 0 failed$")
+    ;;
   old-cpu)
     # A processor without `xsave` and AVX. Only TLS needs more.
     QEMU_FLAGS="-m 2048M -smp 4 -cpu qemu64,+smep,+smap,+umip"
@@ -467,11 +486,15 @@ case "$SCENARIO" in
       "net_check outside 10.0.2.100 7"
       "__expect net_check outside: "
       "__prompt"
+      "ip_check"
+      "__expect ip.sh: "
+      "__prompt"
     )
     EXPECTS=(
       "^64 bytes from 10.0.2.2"
       "^net_check: [0-9]* passed, 0 failed$"
       "^net_check outside: [0-9]* passed, 0 failed$"
+      "^ip.sh: [0-9]* passed, 0 failed$"
     )
     ;;
   terminals)

@@ -1,0 +1,5 @@
+{
+  "description": "Show the network cards with their addresses, and the routes, as JSON",
+  "params": {},
+  "command": "ip -j address; ip -j route"
+}

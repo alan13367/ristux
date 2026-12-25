@@ -175,6 +175,47 @@ impl Cell {
         }
     }
 
+    /// Whether both look the same, apart from the character.
+    pub fn is_like(&self, other: &Self) -> bool {
+        let look = |cell: &Self| Style {
+            flags: cell.style.flags & !GOES_ON,
+            ..cell.style
+        };
+        look(self) == look(other)
+    }
+
+    /// The sequence that makes another terminal write like this.
+    pub fn write_style(&self, output: &mut String) {
+        output.push_str("\x1b[0");
+        for (flag, number) in [
+            (BOLD, 1),
+            (DIM, 2),
+            (ITALIC, 3),
+            (UNDERLINED, 4),
+            (REVERSED, 7),
+            (HIDDEN, 8),
+            (CROSSED, 9),
+        ] {
+            if self.has(flag) {
+                let _ = write!(output, ";{number}");
+            }
+        }
+        for (color, base) in [(self.style.foreground, 30), (self.style.background, 40)] {
+            let value = color.0 & 0xff_ffff;
+            let _ = match (color.0 & !0xff_ffff, value) {
+                (INDEXED, 0..8) => write!(output, ";{}", base + value),
+                (INDEXED, 8..16) => write!(output, ";{}", base + 52 + value),
+                (INDEXED, _) => write!(output, ";{};5;{value}", base + 8),
+                (DIRECT, _) => {
+                    let [blue, green, red, _] = value.to_le_bytes();
+                    write!(output, ";{};2;{red};{green};{blue}", base + 8)
+                }
+                _ => Ok(()),
+            };
+        }
+        output.push('m');
+    }
+
     pub fn has(&self, flag: u8) -> bool {
         self.style.flags & flag != 0
     }
@@ -373,6 +414,15 @@ impl Terminal {
     /// terminal had then, without empty places at the end.
     pub fn history(&self) -> &VecDeque<Vec<Cell>> {
         &self.history
+    }
+
+    pub fn forget_history(&mut self) {
+        self.history.clear();
+    }
+
+    /// The row and column where the next character goes, also when the cursor is hidden.
+    pub fn position(&self) -> (usize, usize) {
+        (self.position.row, self.position.column)
     }
 
     /// The title and the text of a message for the user that has arrived. Only the last one counts.

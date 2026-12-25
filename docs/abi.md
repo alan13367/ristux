@@ -193,7 +193,7 @@ The current Linux-like syscall surface is:
 | 13 | `rt_sigaction` | See [Signals](#signals). Unknown flags are left out. |
 | 14 | `rt_sigprocmask` | Reads and updates the signal mask of the thread. |
 | 15 | `rt_sigreturn` | Returns from a delivered signal frame. |
-| 16 | `ioctl` | Terminal requests, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `BLKGETSIZE64`, `BLKSSZGET`, `BLKRRPART`, `BLKROGET`, `BLKROSET`, and `HDIO_GET_IDENTITY` (SATA only) on disks. On sockets, `SIOCGIFCONF`, `SIOCGIFADDR`, and the others that ask about network interfaces. On `/dev/input/eventN`, `EVIOCGVERSION`, `EVIOCGID`, `EVIOCGREP`, `EVIOCGNAME`, `EVIOCGPHYS`, `EVIOCGUNIQ`, `EVIOCGPROP`, `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSND`, `EVIOCGSW`, `EVIOCGBIT`, `EVIOCGABS`, `EVIOCGRAB`, `EVIOCREVOKE`, and `EVIOCSCLOCKID`. On `/dev/dsp` and `/dev/mixer`, those listed below. Others give `ENOTTY`. |
+| 16 | `ioctl` | Terminal requests, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `BLKGETSIZE64`, `BLKSSZGET`, `BLKRRPART`, `BLKROGET`, `BLKROSET`, and `HDIO_GET_IDENTITY` (SATA only) on disks. On sockets, `SIOCGIFCONF`, `SIOCGIFADDR`, and the others that ask about network interfaces, and for root `SIOCSIFADDR`, `SIOCSIFNETMASK`, `SIOCSIFFLAGS` (only `IFF_UP`), and `SIOCADDRT` and `SIOCDELRT` for the default route. An address turns DHCP off for that interface; `0x89f0`, which only exists here, turns it on again, and `0x89f1` sets who looks up names. An interface has one address. On `/dev/input/eventN`, `EVIOCGVERSION`, `EVIOCGID`, `EVIOCGREP`, `EVIOCGNAME`, `EVIOCGPHYS`, `EVIOCGUNIQ`, `EVIOCGPROP`, `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSND`, `EVIOCGSW`, `EVIOCGBIT`, `EVIOCGABS`, `EVIOCGRAB`, `EVIOCREVOKE`, and `EVIOCSCLOCKID`. On `/dev/dsp` and `/dev/mixer`, those listed below. Others give `ENOTTY`. |
 | 17 | `pread64` | Positioned file read without changing descriptor offset. |
 | 18 | `pwrite64` | Positioned file write without changing descriptor offset. |
 | 19 | `readv` | Scatter read over regular descriptors and sockets. |
@@ -437,13 +437,15 @@ The rest of the interface that user programs rely on:
 - Files have times to the nanosecond on disks with 256-byte inodes. Access times
   are kept only when a program sets them.
 - Devices currently include `/dev/null`, `/dev/zero`, `/dev/random`,
-  `/dev/urandom`, `/dev/tty`, `/dev/tty0` to `/dev/tty7`, `/dev/console`, `/dev/keyboard`, `/dev/ptmx`,
+  `/dev/urandom`, `/dev/tty`, `/dev/tty0` to `/dev/tty8`, `/dev/console`, `/dev/keyboard`, `/dev/ptmx`,
   `/dev/pts/N`, `/dev/dri/card0`, `/dev/serial`, `/dev/fd`, `/dev/input/eventN`, `/dev/dsp`,
   `/dev/mixer`, and those of disks, such as `/dev/vda`.
-- `/dev/tty1` to `/dev/tty7` are the virtual consoles, `/dev/tty0` is the one in front when it is
-  opened, `/dev/tty7` asks who is there and starts the desktop, and `/dev/console` is always the first one, which also has the messages of the kernel and
-  the serial port. `Ctrl+Alt+F1` to `F7` switch, and no program can prevent it. Without `Ctrl` they only do so where there is no picture. Of
+- `/dev/tty1` to `/dev/tty8` are the virtual consoles, `/dev/tty0` is the one in front when it is
+  opened, `/dev/tty7` asks who is there and starts the desktop, `/dev/tty8` is where `request` asks whether something may be done as root, and `/dev/console` is always the first one, which also has the messages of the kernel and
+  the serial port. `Ctrl+Alt+F1` to `F8` switch, and no program can prevent it. Without `Ctrl` they only do so where there is no picture. Of
   the `ioctl` requests there are `VT_OPENQRY`, `VT_GETSTATE`, `VT_ACTIVATE`, and `VT_WAITACTIVE`.
+  Programs without the rights of root can only switch away from their own console while it is in
+  front (`EPERM`), so that they cannot get what somebody types on another one.
   `login` gives the terminal to the user, and `init` takes it back.
 - `/dev/dri/card0` is the screen, with the `ioctl` requests of Linux for modes and simple buffers:
   the version, capabilities, `SET_MASTER` and `DROP_MASTER`, resources, connector, encoder,

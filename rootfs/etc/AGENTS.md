@@ -55,6 +55,18 @@ You can be in such a sandbox yourself. Then files outside of it do not exist
 network can be unreachable. That is a decision of the user. Tell them what you need instead of
 looking for a way around it.
 
+## What needs root
+
+`request -r 'why' COMMAND` asks the person at the computer whether a command may run as root, and
+waits for them. They see it on a console that programs cannot reach. Put a whole change into one
+command, and say what it is for. The status is 125 if they refused or did not answer: do not try
+again, but talk to them. In a sandbox, it only works with `sandbox run --requests`.
+
+Network settings: `ip` changes them until the next start, and `/etc/network/interfaces` with
+`ifup` for good. A card has one address, and without settings it uses DHCP.
+
+`ip -j`, `ps --json`, `findmnt --json`, `lsblk --json`, and `pkg list --json` print JSON.
+
 ## Language models
 
 `models` lists those that programs here can use, and `models ask TEXT` asks one. Programs reach

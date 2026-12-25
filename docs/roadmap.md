@@ -349,7 +349,7 @@ other phases except where noted. Each step is useful without the next one.
    unchanged, and answered through the service.
    *Check:* Yawl works with a local model in a sandbox without network, and the key of
    a provider cannot be found from inside a sandbox.
-7. **Control of the system**, with approval by the user on another virtual console.
+7. **Control of the system**, with approval by the user on another virtual console. Done.
    *Check:* an agent changes the network settings after the user agreed, and cannot do
    so, or answer the question itself, without that.
 8. **Unattended work.** Terminals that stay and can be read as text, `inotify`, and

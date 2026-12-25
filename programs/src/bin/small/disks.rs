@@ -116,7 +116,7 @@ const COLUMNS: &[(&str, Kind)] = &[
 ];
 
 /// A size with one letter, and one decimal if it is not a whole number.
-fn human(bytes: u64) -> String {
+pub fn human(bytes: u64) -> String {
     let power = (0..6)
         .rev()
         .find(|power| bytes >> (10 * power) != 0)
@@ -165,7 +165,7 @@ struct Row {
     space: Option<[u64; 3]>,
 }
 
-fn space(place: &str) -> Option<[u64; 3]> {
+pub fn space(place: &str) -> Option<[u64; 3]> {
     let place = CString::new(place).ok()?;
     // SAFETY: zeros are valid for all its fields, and the call fills them.
     let info = unsafe {

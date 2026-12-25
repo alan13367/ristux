@@ -6,12 +6,9 @@ use std::{
     fs,
     io::{self, BufReader, Read, Write},
     net::{SocketAddr, SocketAddrV4, TcpListener, TcpStream},
-    os::{
-        fd::AsRawFd,
-        unix::{
-            fs::{PermissionsExt, chown},
-            net::{UnixListener, UnixStream},
-        },
+    os::unix::{
+        fs::{PermissionsExt, chown},
+        net::{UnixListener, UnixStream},
     },
     path::Path,
     sync::{
@@ -26,6 +23,7 @@ use ristux_programs::{
     dates, describe,
     http::{self, Body, Head, Times, Way, url::Url},
     models::{ADDRESS, DEFAULT, Lines, PASS_SOCKET, SOCKET, read_chunks},
+    peer::Peer,
 };
 use serde_json::{Value, json};
 
@@ -190,30 +188,11 @@ pub fn serve() -> Result<(), String> {
         }
     });
     for stream in all.incoming() {
-        service.start(stream, |stream| user_of(stream).map(From::User));
+        service.start(stream, |stream| {
+            Peer::of(stream).map(|peer| From::User(peer.user))
+        });
     }
     Ok(())
-}
-
-/// Who is at the other end.
-fn user_of(stream: &UnixStream) -> Option<u32> {
-    const SO_PEERCRED: libc::c_int = 17;
-    /// The process, the user, and the group.
-    type Peer = [u32; 3];
-    let mut peer: Peer = [0; 3];
-    let mut len = size_of::<Peer>() as libc::socklen_t;
-    // SAFETY: There is room for the answer, and `len` says how much.
-    let result = unsafe {
-        let place = (&raw mut peer).cast();
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            SO_PEERCRED,
-            place,
-            &mut len,
-        )
-    };
-    (result == 0).then_some(peer[1])
 }
 
 /// Who has the other end of a connection on this computer, as the list of the kernel says.

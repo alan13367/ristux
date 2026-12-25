@@ -158,10 +158,10 @@ fn print_line(bytes: &[u8]) {
 }
 
 fn print_usage() {
-    let _ = write_all(2, b"usage: pkg list | pkg info NAME | pkg files NAME | pkg deps NAME | pkg hook NAME | pkg run-hook NAME | pkg verify NAME | pkg register NAME VERSION FILELIST [DEP...]\n");
+    let _ = write_all(2, b"usage: pkg list [--json] | pkg info NAME | pkg files NAME | pkg deps NAME | pkg hook NAME | pkg run-hook NAME | pkg verify NAME | pkg register NAME VERSION FILELIST [DEP...]\n");
 }
 
-fn list_packages() -> i32 {
+fn list_packages(is_json: bool) -> i32 {
     let base_index = read_file(BASE_INDEX);
     let local_index = read_file(LOCAL_INDEX);
     if base_index.is_none() && local_index.is_none() {
@@ -170,15 +170,19 @@ fn list_packages() -> i32 {
     }
     let mut seen: Vec<Vec<u8>> = Vec::new();
     if let Some(index) = local_index {
-        print_package_index(&index, &mut seen);
+        print_package_index(&index, &mut seen, is_json);
     }
     if let Some(index) = base_index {
-        print_package_index(&index, &mut seen);
+        print_package_index(&index, &mut seen, is_json);
+    }
+    if is_json {
+        let end: &[u8] = if seen.is_empty() { b"[]\n" } else { b"]\n" };
+        let _ = write_all(1, end);
     }
     0
 }
 
-fn print_package_index(index: &[u8], seen: &mut Vec<Vec<u8>>) {
+fn print_package_index(index: &[u8], seen: &mut Vec<Vec<u8>>, is_json: bool) {
     for_lines(index, |line| {
         if line.is_empty() || line.starts_with(b"#") {
             return;
@@ -188,6 +192,20 @@ fn print_package_index(index: &[u8], seen: &mut Vec<Vec<u8>>) {
             return;
         }
         seen.push(fields[0].to_vec());
+        if is_json {
+            // Names and versions have no letters that JSON would treat specially.
+            let start: &[u8] = if seen.len() == 1 { b"[" } else { b",\n" };
+            let parts = [
+                start,
+                b"{\"name\":\"",
+                fields[0],
+                b"\",\"version\":\"",
+                fields[1],
+                b"\"}",
+            ];
+            let _ = write_all(1, &parts.concat());
+            return;
+        }
         let _ = write_all(1, fields[0]);
         let _ = write_all(1, b" ");
         let _ = write_all(1, fields[1]);
@@ -577,7 +595,10 @@ fn run_hook(name: &[u8]) -> i32 {
 
 fn main(args: &[&[u8]]) -> i32 {
     if args.len() == 2 && args[1] == b"list" {
-        return list_packages();
+        return list_packages(false);
+    }
+    if args.len() == 3 && args[1] == b"list" && args[2] == b"--json" {
+        return list_packages(true);
     }
     if args.len() == 3 && args[1] == b"info" {
         return info_package(args[2]);

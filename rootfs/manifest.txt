@@ -13,6 +13,8 @@ file /bin/tcgs testdata/cargo-ssh-git-smoke.sh
 file /bin/sandbox_command_check testdata/sandbox.sh
 file /bin/documentation_check testdata/documentation.sh
 file /bin/models_check testdata/models.sh
+file /bin/requests_check testdata/requests.sh
+file /bin/ip_check testdata/ip.sh
 file /bin/power_cut_work testdata/power-cuts.sh
 file /bin/edit ../build/userland/edit.elf
 file /bin/vi ../build/userland/edit.elf
@@ -24,7 +26,10 @@ file /bin/make ../build/userland/make.elf
 file /bin/mount ../build/userland/mount.elf
 file /bin/umount ../build/userland/umount.elf
 file /bin/loadkeys ../build/userland/loadkeys.elf
-file /bin/ip ../build/userland/ip.elf
+file /bin/ip ../build/programs/out/ip
+link /bin/ifup ip
+link /bin/ifdown ip
+link /bin/ifquery ip
 file /bin/pkg ../build/userland/pkg.elf
 file /bin/pkgconf ../build/userland/pkgconf.elf
 file /bin/pty_shell_check ../build/userland/pty_shell_check.elf
@@ -76,6 +81,7 @@ file /bin/column ../build/programs/out/column
 file /bin/man ../build/programs/out/man
 file /bin/md ../build/programs/out/md
 file /bin/models ../build/programs/out/models
+file /bin/request ../build/programs/out/request
 file /bin/crashes ../build/programs/out/crashes
 file /bin/curl ../build/programs/out/curl
 file /bin/diff ../build/programs/out/diff
@@ -126,6 +132,7 @@ link /bin/aplay small
 link /bin/arecord small
 link /bin/blkid small
 link /bin/efibootmgr small
+link /bin/findmnt small
 link /bin/flock small
 link /bin/getent small
 link /bin/getopt small
@@ -289,6 +296,11 @@ file /usr/share/doc/ristux/installer.md ../docs/installer.md
 file /usr/share/doc/ristux/roadmap.md ../docs/roadmap.md
 file /usr/share/doc/ristux/toolchain.md ../docs/toolchain.md
 file /usr/share/ristux/missing-commands share/missing-commands
+file /usr/share/ristux/tools/system_request.json share/tools/system_request.json
+file /usr/share/ristux/tools/system_network.json share/tools/system_network.json
+file /usr/share/ristux/tools/system_processes.json share/tools/system_processes.json
+file /usr/share/ristux/tools/system_storage.json share/tools/system_storage.json
+file /usr/share/ristux/tools/system_packages.json share/tools/system_packages.json
 # The kernel shows there what the network says about names.
 link /etc/resolv.conf /proc/net/pnp
 link /etc/mtab /proc/self/mounts
@@ -422,6 +434,7 @@ package column 0.1.0 /bin/column
 package man 0.1.0 /bin/man
 package md 0.1.0 /bin/md
 package models 0.1.0 /bin/models
+package request 0.1.0 /bin/request
 package crashes 0.1.0 /bin/crashes
 package curl 0.1.0 /bin/curl
 package diff 0.1.0 /bin/diff

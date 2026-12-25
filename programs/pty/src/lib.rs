@@ -1,4 +1,4 @@
-//! The program in the terminal, and the pseudo terminal through which it talks.
+//! A program in a pseudo terminal, for those that show terminals.
 
 use std::{
     collections::VecDeque,
@@ -7,7 +7,10 @@ use std::{
     io::{self, ErrorKind, Read, Write},
     os::{
         fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd},
-        unix::{net::UnixStream, process::CommandExt},
+        unix::{
+            net::UnixStream,
+            process::{CommandExt, ExitStatusExt},
+        },
     },
     path::Path,
     process::{Command, Stdio},
@@ -18,6 +21,8 @@ pub struct Shell {
     terminal: File,
     /// Can be read when the program has ended, and then has its status.
     end: UnixStream,
+    process: u32,
+    path: String,
     /// What the program has not taken yet.
     input: VecDeque<u8>,
 }
@@ -32,8 +37,8 @@ fn checked(result: libc::c_int) -> io::Result<libc::c_int> {
     Ok(result)
 }
 
-/// Both ends of a new pseudo terminal.
-fn open() -> io::Result<(File, File)> {
+/// Both ends of a new pseudo terminal, and the path of the one for programs.
+fn open() -> io::Result<(File, File, String)> {
     let mut path = [0; 64];
     // SAFETY: the number is that of a new file, and the path has a zero at the end if there is no
     // error.
@@ -58,29 +63,57 @@ fn open() -> io::Result<(File, File)> {
     };
     let mut options = File::options();
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOCTTY);
-    let theirs = options.read(true).write(true).open(path)?;
-    Ok((ours, theirs))
+    let theirs = options.read(true).write(true).open(&path)?;
+    Ok((ours, theirs, path))
+}
+
+/// A command with its arguments, in a directory if it matters.
+pub fn command(words: &[OsString], directory: Option<&Path>) -> Command {
+    let mut command = Command::new(&words[0]);
+    command.args(&words[1..]);
+    if let Some(directory) = directory {
+        command.current_dir(directory);
+    }
+    command
+}
+
+/// Characters whose bytes come in several parts.
+#[derive(Default)]
+pub struct Decoder {
+    rest: Vec<u8>,
+}
+
+impl Decoder {
+    pub fn decode(&mut self, bytes: &[u8], mut write: impl FnMut(char)) {
+        self.rest.extend(bytes);
+        let bytes = std::mem::take(&mut self.rest);
+        let mut chunks = bytes.utf8_chunks().peekable();
+        while let Some(chunk) = chunks.next() {
+            chunk.valid().chars().for_each(&mut write);
+            let invalid = chunk.invalid();
+            let is_unfinished = std::str::from_utf8(invalid)
+                .err()
+                .is_some_and(|error| error.error_len().is_none());
+            if chunks.peek().is_none() && is_unfinished {
+                self.rest = invalid.to_vec();
+            } else if !invalid.is_empty() {
+                write(char::REPLACEMENT_CHARACTER);
+            }
+        }
+    }
 }
 
 impl Shell {
-    pub fn start(
-        command: &[OsString],
-        directory: Option<&Path>,
-        size: (usize, usize),
-    ) -> io::Result<Self> {
-        let (terminal, theirs) = open()?;
+    /// Starts a program in a terminal with this number of rows and columns.
+    pub fn start(mut program: Command, size: (usize, usize)) -> io::Result<Self> {
+        let (terminal, theirs, path) = open()?;
         let (end, mut other_end) = UnixStream::pair()?;
-        let mut program = Command::new(&command[0]);
         program
-            .args(&command[1..])
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
             .stdin(Stdio::from(theirs.try_clone()?))
             .stdout(Stdio::from(theirs.try_clone()?))
             .stderr(Stdio::from(theirs));
-        if let Some(directory) = directory {
-            program.current_dir(directory);
-        }
         // SAFETY: both calls are allowed between `fork` and `exec`. The terminal is standard input
         // there.
         unsafe {
@@ -89,18 +122,37 @@ impl Shell {
                 checked(libc::ioctl(0, libc::TIOCSCTTY as _, 0)).map(|_| ())
             });
         }
-        let shell = Self {
+        let mut shell = Self {
             terminal,
+            path,
             end,
+            process: 0,
             input: VecDeque::new(),
         };
         shell.set_size(size)?;
         let mut child = program.spawn()?;
+        shell.process = child.id();
+        // It still has the other end of the terminal, which would never close.
+        drop(program);
         thread::spawn(move || {
-            let status = child.wait().ok().and_then(|status| status.code());
-            let _ = other_end.write_all(&[status.unwrap_or(1) as u8]);
+            let status = child.wait().ok();
+            let code = status.and_then(|status| {
+                let signal = status.signal().map(|signal| 128 + signal);
+                status.code().or(signal)
+            });
+            let _ = other_end.write_all(&[code.unwrap_or(1) as u8]);
         });
         Ok(shell)
+    }
+
+    /// The path of the terminal that the program sees.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The number of the program that was started.
+    pub fn process(&self) -> u32 {
+        self.process
     }
 
     pub fn terminal(&self) -> BorrowedFd<'_> {
@@ -180,8 +232,8 @@ mod tests {
     #[test]
     fn a_program_talks_through_a_terminal() {
         let script = "stty size; read line; echo \"<$line>\"; exit 3";
-        let command = ["/bin/sh", "-c", script].map(OsString::from);
-        let mut shell = Shell::start(&command, None, (7, 31)).unwrap();
+        let words = ["/bin/sh", "-c", script].map(OsString::from);
+        let mut shell = Shell::start(command(&words, None), (7, 31)).unwrap();
         shell.type_text(b"hello\r");
         let mut text = String::new();
         let mut bytes = [0; 256];

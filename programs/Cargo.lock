@@ -1853,6 +1853,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ristux-pty"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "ristux-regex"
 version = "0.1.0"
 dependencies = [
@@ -1884,8 +1891,8 @@ version = "0.1.0"
 name = "ristux-terminal-window"
 version = "0.1.0"
 dependencies = [
- "libc",
  "ristux-drawing",
+ "ristux-pty",
  "ristux-settings",
  "ristux-shell",
  "ristux-terminal",

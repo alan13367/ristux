@@ -235,7 +235,7 @@ pub fn setsid() -> Outcome {
             if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
-            if takes_terminal && libc::ioctl(0, libc::TIOCSCTTY, 1) < 0 {
+            if takes_terminal && libc::ioctl(0, libc::TIOCSCTTY as _, 1) < 0 {
                 return Err(io::Error::last_os_error());
             }
         }
@@ -302,7 +302,8 @@ pub fn mountpoint() -> Outcome {
         Err(_) if has('q') => return Ok(1),
         Err(err) => return Err((1, format!("{name}: {}", describe(&err)))),
     };
-    let numbers = |device: u64| format!("{}:{}", libc::major(device), libc::minor(device));
+    let numbers =
+        |device: u64| format!("{}:{}", libc::major(device as _), libc::minor(device as _));
     if has('x') {
         if info.mode() & libc::S_IFMT as u32 != libc::S_IFBLK as u32 {
             return Err((32, format!("{name}: not a block device")));

@@ -1,0 +1,10 @@
+[package]
+name = "ristux-pty"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Programs in a pseudo terminal, for the terminal of the desktop and for tmux.
+
+[dependencies]
+libc = "0.2"

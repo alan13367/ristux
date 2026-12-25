@@ -11,8 +11,8 @@ name = "terminal"
 path = "src/main.rs"
 
 [dependencies]
-libc = "0.2"
 ristux-drawing = { path = "../drawing" }
+ristux-pty = { path = "../pty" }
 ristux-settings = { path = "../settings" }
 ristux-terminal = { path = "../../terminal" }
 ristux-shell = { path = "../shell" }

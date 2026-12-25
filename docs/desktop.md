@@ -17,7 +17,7 @@ programs are built.
                                    |
  seat:       starts the compositor as the user, and gives it the screen, keyboard, and mouse
                                    |
- kernel:     /dev/dri/card0     /dev/input/event*     /dev/tty1 ... tty7
+ kernel:     /dev/dri/card0     /dev/input/event*     /dev/tty1 ... tty8
 ```
 
 Each line only knows the one below it. The kernel knows nothing about windows.
@@ -35,7 +35,7 @@ Each line only knows the one below it. The kernel knows nothing about windows.
   - Compositors in Rust from elsewhere use these calls, too.
   - `/dev/fb0` would be less work, but none of this is possible with it.
 - **Virtual consoles as on Linux.** `/dev/tty1` to `tty6` are terminals, and the desktop is on
-  `tty7`. `Ctrl+Alt+F1` to `F7` switch, and among terminals also `Alt+F1` to `F6`. The kernel
+  `tty7`. `Ctrl+Alt+F1` to `F8` switch, and among terminals also `Alt+F1` to `F6`. The kernel
   handles these keys before any program sees them, also when one has grabbed the keyboard.
   `/dev/tty0` is the one in front. Only the first terminal has a login from the start; the others
   get theirs when somebody goes there.

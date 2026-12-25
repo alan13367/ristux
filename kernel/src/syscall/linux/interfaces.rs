@@ -1,22 +1,32 @@
-//! What programs ask any socket about the network interfaces, with `ioctl`.
+//! What programs ask any socket about the network interfaces, with `ioctl`, and how root changes
+//! them.
 
 use super::*;
 use crate::{
     fs::File,
-    net::{Ipv4Addr, report},
+    net::{self, Change, ChangeError, Ipv4Addr, report},
 };
 
+const SIOCADDRT: u64 = 0x890b;
+const SIOCDELRT: u64 = 0x890c;
 const SIOCGIFNAME: u64 = 0x8910;
 const SIOCGIFCONF: u64 = 0x8912;
 const SIOCGIFFLAGS: u64 = 0x8913;
+const SIOCSIFFLAGS: u64 = 0x8914;
 const SIOCGIFADDR: u64 = 0x8915;
+const SIOCSIFADDR: u64 = 0x8916;
 const SIOCGIFDSTADDR: u64 = 0x8917;
 const SIOCGIFBRDADDR: u64 = 0x8919;
 const SIOCGIFNETMASK: u64 = 0x891b;
+const SIOCSIFNETMASK: u64 = 0x891c;
 const SIOCGIFMETRIC: u64 = 0x891d;
 const SIOCGIFMTU: u64 = 0x8921;
 const SIOCGIFHWADDR: u64 = 0x8927;
 const SIOCGIFINDEX: u64 = 0x8933;
+/// Linux leaves the numbers from here to each driver. This one lets DHCP decide about a card
+/// again, and the next one says who looks up names.
+const AUTOMATIC: u64 = 0x89f0;
+const NAMES: u64 = 0x89f1;
 
 const IFF_UP: u16 = 1;
 const IFF_BROADCAST: u16 = 2;
@@ -64,7 +74,7 @@ impl Interface {
         let cards = report::cards().into_iter().map(|card| Self {
             name: card.name,
             index: 2 + card.number,
-            flags: IFF_UP
+            flags: if card.is_on { IFF_UP } else { 0 }
                 | IFF_BROADCAST
                 | IFF_MULTICAST
                 | if card.has_link { IFF_RUNNING } else { 0 },
@@ -108,8 +118,107 @@ pub(super) fn ioctl(file: &File, request: u64, argp: usize) -> Option<Result<u64
         | SIOCGIFNETMASK | SIOCGIFMETRIC | SIOCGIFMTU | SIOCGIFHWADDR | SIOCGIFINDEX => {
             Some(describe(request, argp))
         }
+        SIOCSIFFLAGS | SIOCSIFADDR | SIOCSIFNETMASK | AUTOMATIC | NAMES => Some(set(request, argp)),
+        SIOCADDRT | SIOCDELRT => Some(set_route(request == SIOCADDRT, argp)),
         _ => None,
     }
+}
+
+fn change(name: &[u8], change: Change) -> Result<u64, i64> {
+    let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
+    let name = core::str::from_utf8(name).map_err(|_| ENODEV)?;
+    if name == "lo" {
+        // It is always on, and has always the same address.
+        return match change {
+            Change::On(true) => Ok(0),
+            _ => Err(EOPNOTSUPP),
+        };
+    }
+    net::change_card(name, change).map_err(|err| match err {
+        ChangeError::NoCard => ENODEV,
+        ChangeError::NoAddress => EADDRNOTAVAIL,
+        ChangeError::Invalid => EINVAL,
+        ChangeError::Exists => EEXIST,
+        ChangeError::Missing => ESRCH,
+        ChangeError::TooFar => ENETUNREACH,
+    })?;
+    Ok(0)
+}
+
+/// The address in a `struct sockaddr_in`.
+fn address(bytes: &[u8; 16]) -> Result<Ipv4Addr, i64> {
+    let [a, b, _, _, ip @ .., _, _, _, _, _, _, _, _] = *bytes;
+    match u16::from_le_bytes([a, b]) {
+        AF_INET => Ok(Ipv4Addr(ip)),
+        _ => Err(EAFNOSUPPORT),
+    }
+}
+
+fn some(ip: Ipv4Addr) -> Option<Ipv4Addr> {
+    (!ip.is_unspecified()).then_some(ip)
+}
+
+fn set(request: u64, argp: usize) -> Result<u64, i64> {
+    if !files::user().may_administer() {
+        return Err(EPERM);
+    }
+    let input = uaccess::read_array::<REQUEST>(argp)?;
+    let (name, value) = input.split_first_chunk::<NAME>().ok_or(EINVAL)?;
+    let value = value.first_chunk::<16>().ok_or(EINVAL)?;
+    let wanted = match request {
+        SIOCSIFFLAGS => Change::On(u16::from_le_bytes([value[0], value[1]]) & IFF_UP != 0),
+        AUTOMATIC => Change::Automatic,
+        SIOCSIFADDR => Change::Address(some(address(value)?)),
+        SIOCSIFNETMASK => Change::Mask(address(value)?),
+        _ => Change::Names(some(address(value)?)),
+    };
+    change(name, wanted)
+}
+
+/// Sets the way to all other networks. There are no other routes to set.
+fn set_route(is_new: bool, argp: usize) -> Result<u64, i64> {
+    /// The size of `struct rtentry`, and where its parts are.
+    const ROUTE: usize = 120;
+    const TO: usize = 8;
+    const GATEWAY: usize = 24;
+    const CARD: usize = 88;
+
+    if !files::user().may_administer() {
+        return Err(EPERM);
+    }
+    let input = uaccess::read_array::<ROUTE>(argp)?;
+    let part = |at: usize| input[at..].first_chunk::<16>().ok_or(EINVAL);
+    let gateway = some(address(part(GATEWAY)?)?);
+    if some(address(part(TO)?)?).is_some() || is_new && gateway.is_none() {
+        return Err(EOPNOTSUPP);
+    }
+    let place = input[CARD..].first_chunk().ok_or(EINVAL)?;
+    let name = match usize::from_le_bytes(*place) {
+        0 => {
+            let mut cards = report::cards().into_iter();
+            let fits = |card: &report::Card| {
+                card.settings
+                    .is_some_and(|settings| match (is_new, gateway) {
+                        (true, Some(gateway)) => settings.is_near(gateway),
+                        (_, None) => settings.gateway.is_some(),
+                        _ => settings.gateway == gateway,
+                    })
+            };
+            let missing = if is_new { ENETUNREACH } else { ESRCH };
+            cards.find(fits).ok_or(missing)?.name
+        }
+        place => read_user_cstr_errno(place)?,
+    };
+    if is_new {
+        return change(name.as_bytes(), Change::Gateway(gateway));
+    }
+    let mut cards = report::cards().into_iter();
+    let card = cards.find(|card| card.name == name).ok_or(ENODEV)?;
+    let old = card.settings.and_then(|settings| settings.gateway);
+    if gateway.is_some() && gateway != old {
+        return Err(ESRCH);
+    }
+    change(name.as_bytes(), Change::Gateway(None))
 }
 
 /// Lists the interfaces that have an address, as many as there is room for.

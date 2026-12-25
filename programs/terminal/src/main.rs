@@ -6,7 +6,6 @@
 mod boxes;
 mod keys;
 mod marked;
-mod shell;
 mod view;
 
 use std::{
@@ -20,6 +19,7 @@ use std::{
 };
 
 use ristux_drawing::text::Fonts;
+use ristux_pty::{Decoder, Shell, command};
 use ristux_settings::{Desktop, Watcher};
 use ristux_shell::notices::Notice;
 use ristux_terminal::{Mouse, Terminal};
@@ -30,7 +30,6 @@ use ristux_window::{
 
 use crate::{
     marked::{By, Marked},
-    shell::Shell,
     view::View,
 };
 
@@ -77,32 +76,6 @@ fn read_arguments(mut arguments: impl Iterator<Item = OsString>) -> Result<Wishe
     Ok(wishes)
 }
 
-/// Characters whose bytes come in several parts.
-#[derive(Default)]
-struct Decoder {
-    rest: Vec<u8>,
-}
-
-impl Decoder {
-    fn decode(&mut self, bytes: &[u8], mut write: impl FnMut(char)) {
-        self.rest.extend(bytes);
-        let bytes = std::mem::take(&mut self.rest);
-        let mut chunks = bytes.utf8_chunks().peekable();
-        while let Some(chunk) = chunks.next() {
-            chunk.valid().chars().for_each(&mut write);
-            let invalid = chunk.invalid();
-            let is_unfinished = std::str::from_utf8(invalid)
-                .err()
-                .is_some_and(|error| error.error_len().is_none());
-            if chunks.peek().is_none() && is_unfinished {
-                self.rest = invalid.to_vec();
-            } else if !invalid.is_empty() {
-                write(char::REPLACEMENT_CHARACTER);
-            }
-        }
-    }
-}
-
 struct App {
     window: Window,
     settings: Desktop,
@@ -140,7 +113,7 @@ impl App {
         terminal.most_history = MOST_HISTORY;
         terminal.returns_at_line_end = false;
         terminal.scheme = view::SCHEME;
-        let shell = Shell::start(&wishes.command, wishes.directory.as_deref(), size)
+        let shell = Shell::start(command(&wishes.command, wishes.directory.as_deref()), size)
             .map_err(|error| format!("{}: {error}", wishes.command[0].display()))?;
         Ok(Self {
             window,

@@ -68,5 +68,24 @@ is "in a sandbox" "$(sandbox run crashes 2>&1)" "crashes: no program has crashed
 for name in $(sed -n '/^#/d; s/\t.*//p' /usr/share/ristux/missing-commands); do
     type "$name" >/dev/null 2>&1 && { failed=$((failed + 1)); echo "FAILED: $name exists"; }
 done
+
+# What agents can read
+is "ps" "$(ps --json -p 1 | jq -c '.[0] | [.pid, .ppid, .user, .tty, .args]')" '[1,0,"root",null,"/bin/init"]'
+is "chosen columns" "$(ps --json -p 1 -o pid,comm=NAME | jq -c .)" '[{"pid":1,"NAME":"init"}]'
+is "no processes" "$(ps --json -p 99999999; echo $?)" "[]
+1"
+is "pkg" "$(pkg list --json | jq -r '.[] | .name + " " + .version')" "$(pkg list)"
+is "findmnt" "$(findmnt --json | jq -r '.filesystems[0] | .target, (.children[] | select(.target == "/proc") | .fstype)')" "/
+proc"
+is "one mount" "$(findmnt -n -o SOURCE,FSTYPE -T /proc/self/status)" "proc proc"
+is "the space" "$(findmnt --df --json --bytes / | jq '.filesystems[0].size')" "$(df -B1 --output=size / | tail -n 1 | tr -d ' ')"
+is "no such mount" "$(findmnt /nothing; echo $?)" 1
+for file in /usr/share/ristux/tools/*.json; do
+    command=$(jq -r .command "$file")
+    is "$file" "$(jq -r '(.description | length > 0), ([.command | scan("[{][{](.*?)[}][}]")[0]] - (.params | keys) | length)' "$file" | tr '\n' ' ')" "true 0 "
+    case "$command" in *{{*) continue ;; esac
+    is "$command" "$(sh -c "$command" | jq -s 'length > 0'; echo "${PIPESTATUS[0]}")" "true
+0"
+done
 echo "documentation.sh: $passed passed, $failed failed"
 [ $failed = 0 ]

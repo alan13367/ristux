@@ -269,6 +269,212 @@ fn asked(name: &[u8]) -> [u8; 40] {
     request
 }
 
+/// Root can change the address of a card. In the end, DHCP decides again.
+fn check_settings(checks: &mut Checks) {
+    const ADD_ROUTE: usize = 0x890b;
+    const REMOVE_ROUTE: usize = 0x890c;
+    const FLAGS: usize = 0x8913;
+    const SET_FLAGS: usize = 0x8914;
+    const ADDRESS: usize = 0x8915;
+    const SET_ADDRESS: usize = 0x8916;
+    const MASK: usize = 0x891b;
+    const SET_MASK: usize = 0x891c;
+    const AUTOMATIC: usize = 0x89f0;
+    const NAMES: usize = 0x89f1;
+    const EPERM: isize = -1;
+    const ESRCH: isize = -3;
+    const EFAULT: isize = -14;
+    const EEXIST: isize = -17;
+    const ENODEV: isize = -19;
+    const EINVAL: isize = -22;
+    const EOPNOTSUPP: isize = -95;
+    const EAFNOSUPPORT: isize = -97;
+    const EADDRNOTAVAIL: isize = -99;
+    const ENETUNREACH: isize = -101;
+
+    let fd = socket(DATAGRAM);
+    let with = |request: usize, name: &[u8], value: &[u8]| {
+        let mut data = asked(name);
+        data[16..16 + value.len()].copy_from_slice(value);
+        let result = sys::ioctl(fd, request, data.as_mut_ptr() as usize);
+        (result, data)
+    };
+    let address = |[a, b, c, d]: [u8; 4]| [2, 0, 0, 0, a, b, c, d];
+    let get = |request: usize| {
+        let (result, data) = with(request, b"eth0", &[]);
+        (result == 0).then_some([data[20], data[21], data[22], data[23]])
+    };
+    let set = |request: usize, ip: [u8; 4]| with(request, b"eth0", &address(ip)).0;
+    let route = |request: usize, to: [u8; 4], gateway: [u8; 4], card: *const u8| {
+        let mut data = [0u8; 120];
+        data[8..16].copy_from_slice(&address(to));
+        data[24..32].copy_from_slice(&address(gateway));
+        data[88..96].copy_from_slice(&(card as usize).to_le_bytes());
+        sys::ioctl(fd, request, data.as_mut_ptr() as usize)
+    };
+    let any = core::ptr::null();
+    let has_line = |file: &[u8], line: &[u8]| {
+        let text = ristux_userland::installer_support::read_file(file).unwrap_or_default();
+        text.split(|byte| *byte == b'\n')
+            .any(|it| it.starts_with(line))
+    };
+
+    checks.is(
+        "lo keeps its address",
+        with(SET_ADDRESS, b"lo", &address([10, 0, 0, 1])).0,
+        EOPNOTSUPP,
+    );
+    checks.is("lo stays on", with(SET_FLAGS, b"lo", &[0]).0, EOPNOTSUPP);
+    checks.is(
+        "a card that is not there",
+        with(SET_ADDRESS, b"nosuch0", &address([10, 0, 0, 1])).0,
+        ENODEV,
+    );
+    checks.is(
+        "settings at a bad address",
+        sys::ioctl(fd, SET_ADDRESS, 16),
+        EFAULT,
+    );
+    checks.is(
+        "a route at a bad address",
+        sys::ioctl(fd, ADD_ROUTE, 16),
+        EFAULT,
+    );
+    if with(FLAGS, b"eth0", &[]).0 != 0 {
+        close([fd]);
+        return;
+    }
+
+    let child = sys::fork();
+    if child == 0 {
+        let _ = sys::setuid(1000);
+        let requests = [SET_FLAGS, SET_ADDRESS, SET_MASK, AUTOMATIC, NAMES];
+        let is_refused = requests
+            .iter()
+            .all(|request| set(*request, [10, 9, 8, 7]) == EPERM)
+            && route(ADD_ROUTE, [0; 4], [10, 9, 8, 1], any) == EPERM
+            && route(REMOVE_ROUTE, [0; 4], [0; 4], any) == EPERM;
+        sys::exit(i32::from(!is_refused));
+    }
+    let mut status = -1;
+    let _ = sys::wait4(child, &raw mut status, 0, 0);
+    checks.is("only root changes a card", status as isize, 0);
+
+    checks.is("no address", set(SET_ADDRESS, [0; 4]), 0);
+    checks.is(
+        "then there is none",
+        with(ADDRESS, b"eth0", &[]).0,
+        EADDRNOTAVAIL,
+    );
+    checks.is(
+        "a mask without an address",
+        set(SET_MASK, [255, 255, 255, 0]),
+        EADDRNOTAVAIL,
+    );
+    checks.is(
+        "a route without an address",
+        route(ADD_ROUTE, [0; 4], [10, 9, 8, 1], any),
+        ENETUNREACH,
+    );
+    checks.is("an address", set(SET_ADDRESS, [10, 9, 8, 7]), 0);
+    checks.that("it is there", get(ADDRESS) == Some([10, 9, 8, 7]));
+    checks.that("the usual mask", get(MASK) == Some([255, 0, 0, 0]));
+    checks.is("another mask", set(SET_MASK, [255, 255, 255, 0]), 0);
+    checks.that("the mask is there", get(MASK) == Some([255, 255, 255, 0]));
+    checks.is("a mask with holes", set(SET_MASK, [255, 0, 255, 0]), EINVAL);
+    checks.is("an address for all", set(SET_ADDRESS, [255; 4]), EINVAL);
+    checks.is(
+        "an address of a group",
+        set(SET_ADDRESS, [224, 0, 0, 1]),
+        EINVAL,
+    );
+    checks.is(
+        "another family",
+        with(SET_ADDRESS, b"eth0", &[10, 0, 0, 0, 1, 2, 3, 4]).0,
+        EAFNOSUPPORT,
+    );
+    checks.is(
+        "no router yet",
+        route(REMOVE_ROUTE, [0; 4], [0; 4], any),
+        ESRCH,
+    );
+    checks.is(
+        "a router far away",
+        route(ADD_ROUTE, [0; 4], [10, 9, 7, 1], c"eth0".as_ptr().cast()),
+        ENETUNREACH,
+    );
+    checks.is("a router", route(ADD_ROUTE, [0; 4], [10, 9, 8, 1], any), 0);
+    checks.that(
+        "it is used",
+        has_line(b"/proc/net/route", b"eth0\t00000000\t0108090A\t"),
+    );
+    checks.is(
+        "a second router",
+        route(ADD_ROUTE, [0; 4], [10, 9, 8, 2], any),
+        EEXIST,
+    );
+    checks.is(
+        "a route to one network",
+        route(ADD_ROUTE, [10, 1, 0, 0], [10, 9, 8, 2], any),
+        EOPNOTSUPP,
+    );
+    checks.is("who looks up names", set(NAMES, [10, 9, 8, 3]), 0);
+    checks.that(
+        "it is in the list",
+        has_line(b"/proc/net/pnp", b"nameserver 10.9.8.3"),
+    );
+    checks.is("a neighbor address", set(SET_ADDRESS, [10, 9, 8, 6]), 0);
+    checks.that(
+        "the router stays",
+        has_line(b"/proc/net/route", b"eth0\t00000000\t0108090A\t"),
+    );
+    checks.is(
+        "the wrong router",
+        route(REMOVE_ROUTE, [0; 4], [10, 9, 8, 2], any),
+        ESRCH,
+    );
+    checks.is("off", with(SET_FLAGS, b"eth0", &[0]).0, 0);
+    checks.is(
+        "it is off",
+        (with(FLAGS, b"eth0", &[]).1[16] & 0x41) as isize,
+        0,
+    );
+    checks.that("no routes", !has_line(b"/proc/net/route", b"eth0"));
+    checks.that("the address stays", get(ADDRESS) == Some([10, 9, 8, 6]));
+    let client = socket(DATAGRAM);
+    checks.is(
+        "nothing goes out",
+        sys::connect(client, &SockAddrIn::new([10, 9, 8, 1], 9)),
+        ENETUNREACH,
+    );
+    close([client]);
+    checks.is("on", with(SET_FLAGS, b"eth0", &[1]).0, 0);
+    checks.is(
+        "it is on",
+        (with(FLAGS, b"eth0", &[]).1[16] & 1) as isize,
+        1,
+    );
+    checks.is(
+        "no router again",
+        route(REMOVE_ROUTE, [0; 4], [10, 9, 8, 1], any),
+        0,
+    );
+    checks.is("DHCP", set(AUTOMATIC, [0; 4]), 0);
+    let mut is_back = false;
+    for _ in 0..100 {
+        is_back = get(ADDRESS).is_some_and(|ip| ip[1] != 9);
+        if is_back {
+            break;
+        }
+        let _ = sys::nanosleep(&sys::Timespec {
+            tv_sec: 0,
+            tv_nsec: 100_000_000,
+        });
+    }
+    checks.that("it finds an address", is_back);
+    close([fd]);
+}
+
 fn check_interfaces(checks: &mut Checks) {
     const NAME: usize = 0x8910;
     const LIST: usize = 0x8912;
@@ -1094,6 +1300,7 @@ fn main(args: &[&[u8]]) -> i32 {
     for check in [
         check_addresses,
         check_interfaces,
+        check_settings,
         check_connecting,
         check_backlog,
         check_ending,

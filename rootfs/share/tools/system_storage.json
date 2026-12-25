@@ -1,0 +1,5 @@
+{
+  "description": "Show the disks with their partitions, and the space on the mounted file systems in bytes, as JSON",
+  "params": {},
+  "command": "lsblk --json --bytes; findmnt --df --json --bytes"
+}

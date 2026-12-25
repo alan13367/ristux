@@ -640,10 +640,10 @@ fn check_consoles(checks: &mut Checks) {
     };
     let front = || state().map_or(0, |state| state[0]);
     let before = usize::from(front());
-    checks.that("a console is in front", (1..=7).contains(&before));
+    checks.that("a console is in front", (1..=8).contains(&before));
     checks.that(
         "the consoles in use",
-        state().is_some_and(|state| state[2] & 1 == 1 && state[2] >> 5 == 0b111),
+        state().is_some_and(|state| state[2] & 1 == 1 && state[2] >> 5 == 0b1111),
     );
 
     // What is written to one in the background, and what it answers, stays there.
@@ -692,7 +692,7 @@ fn check_consoles(checks: &mut Checks) {
         sys::ioctl(first, VT_WAITACTIVE, before),
         0,
     );
-    for number in [0, 8, usize::MAX] {
+    for number in [0, 9, usize::MAX] {
         checks.is(
             "a console that does not exist",
             sys::ioctl(first, VT_ACTIVATE, number),
@@ -732,6 +732,27 @@ fn check_consoles(checks: &mut Checks) {
         ])
     });
     checks.is("other users", wait(refused, 0).1 as isize, 0);
+    // What somebody types on one must not go to a program on another.
+    let switches = spawn(|| {
+        let own = sys::open(c"/dev/tty".as_ptr().cast(), FLAGS, 0) as i32;
+        if own < 0 {
+            // Another check has started this one without a terminal.
+            return 0;
+        }
+        let _ = sys::setuid(1000);
+        first_wrong(&[
+            sys::ioctl(own, VT_ACTIVATE, 5) == 0,
+            front() == 5,
+            sys::ioctl(own, VT_ACTIVATE, before) == EPERM,
+            front() == 5,
+        ])
+    });
+    checks.is(
+        "only from the one in front",
+        wait(switches, 0).1 as isize,
+        0,
+    );
+    let _ = sys::ioctl(first, VT_ACTIVATE, before);
     checks.that("nothing has changed", usize::from(front()) == before);
     for fd in [first, fifth, sixth, current] {
         let _ = sys::close(fd);

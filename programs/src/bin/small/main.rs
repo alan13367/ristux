@@ -4,6 +4,7 @@ mod boot_menu;
 mod disks;
 mod getopt;
 mod hardware;
+mod mounts;
 mod net;
 mod processes;
 mod sound;
@@ -32,6 +33,7 @@ const COMMANDS: &[(&str, fn() -> Outcome)] = &[
     ("arecord", sound::arecord),
     ("blkid", disks::blkid),
     ("efibootmgr", boot_menu::efibootmgr),
+    ("findmnt", mounts::findmnt),
     ("flock", system::flock),
     ("getent", system::getent),
     ("getopt", getopt::run),

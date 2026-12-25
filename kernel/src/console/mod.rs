@@ -33,8 +33,9 @@ const PICTURE_NANOS: u64 = 16_666_667;
 /// Messages of the kernel do not wake the thread, because they come from everywhere.
 const LONGEST_NANOS: u64 = 250_000_000;
 
-/// How many consoles there are. The last one has no login, and is for a desktop.
-pub const COUNT: usize = 7;
+/// How many consoles there are. The first six have a login, then there is one for a desktop, and
+/// one where the system asks whether something may be done as root.
+pub const COUNT: usize = 8;
 /// The one for messages of the kernel and for the serial port.
 pub const FIRST: usize = 0;
 
@@ -187,6 +188,16 @@ pub fn show(number: usize) -> bool {
     changed();
     wake();
     true
+}
+
+/// The same, but only if a certain one is in front. Gives the one that is there if it is another.
+pub fn show_instead_of(before: usize, number: usize) -> Result<(), usize> {
+    if number < COUNT {
+        FRONT.compare_exchange(before, number, Ordering::AcqRel, Ordering::Acquire)?;
+        changed();
+        wake();
+    }
+    Ok(())
 }
 
 fn changed() {

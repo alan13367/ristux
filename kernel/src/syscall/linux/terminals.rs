@@ -117,7 +117,13 @@ fn switch(terminal: Terminal, request: u64, argp: usize) -> Result<u64, i64> {
                 .filter(|number| *number < console::COUNT)
                 .ok_or(ENXIO)?;
             if request == VT_ACTIVATE {
-                tty::show(number);
+                if user.may_administer() {
+                    tty::show(number);
+                } else if let Terminal::Console(own) = terminal
+                    && !tty::show_instead_of(own, number)
+                {
+                    return Err(EPERM);
+                }
                 return Ok(0);
             }
             sched::wait_for(&[Event::Terminal], None, || {

@@ -20,6 +20,7 @@ pub struct Card {
     /// Different for each card, from 0.
     pub number: u32,
     pub mac: MacAddr,
+    pub is_on: bool,
     pub has_link: bool,
     pub settings: Option<Settings>,
 }
@@ -30,6 +31,7 @@ pub fn cards() -> Vec<Card> {
         name: link.name(),
         number: link.number,
         mac: link.interface.mac(),
+        is_on: link.interface.is_on(),
         has_link: link.interface.is_up(),
         settings: link.interface.settings(),
     });
@@ -59,7 +61,10 @@ pub fn describe() -> String {
             shown(settings.map(|settings| settings.mask)),
             shown(settings.and_then(|settings| settings.gateway)),
             shown(settings.and_then(|settings| settings.names)),
-            link.dhcp.status(),
+            match link.is_automatic {
+                true => link.dhcp.status(),
+                false => "off",
+            },
             interface.received.packets,
             interface.sent.packets,
             interface.neighbor_count()

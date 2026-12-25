@@ -11,7 +11,8 @@ use ristux_programs::{
 
 mod columns;
 
-use columns::{Column, System, as_tree, find};
+use columns::{Column, Key, System, as_tree, find};
+use serde_json::Value;
 
 const USAGE: &str = "
 Usage:
@@ -55,6 +56,7 @@ Output formats:
  -F                   extra full
  -f                   full-format, including command lines
   f, --forest         ascii art process tree
+     --json           as JSON, with the names of the columns
  -H                   show process hierarchy
  -j                   jobs format
   j                   BSD job control format
@@ -147,6 +149,7 @@ struct Request {
     adds_children: bool,
     shows_environment: bool,
     only_names: bool,
+    is_json: bool,
 }
 
 /// A message, and whether the usage follows it.
@@ -300,6 +303,7 @@ impl Request {
                     "cols" | "columns" | "width" => self.width = value()?.parse().ok(),
                     "rows" | "lines" => drop(value()?),
                     "deselect" => self.is_inverse = true,
+                    "json" => self.is_json = true,
                     "forest" => self.is_tree = true,
                     "cumulative" => self.adds_children = true,
                     "headers" | "heading" | "headings" => self.no_titles = false,
@@ -667,6 +671,19 @@ fn print(request: &mut Request, system: &System, found: Vec<Process>) {
         Some(title) => title.clone(),
         None => column.title.into(),
     };
+    if request.is_json {
+        let object = |(process, _): &(Process, _)| {
+            let field = |(column, title, name): &(Column, Option<String>, String)| {
+                let (text, key) = (column.value)(process, system);
+                let title = title.clone().filter(|title| !title.is_empty());
+                (title.unwrap_or_else(|| name.clone()), as_json(&text, &key))
+            };
+            columns.iter().map(field).collect::<serde_json::Map<_, _>>()
+        };
+        let list: Vec<_> = rows.iter().map(object).collect();
+        println!("{}", serde_json::json!(list));
+        return;
+    }
     let titles: Vec<String> = columns.iter().map(title).collect();
     if !request.no_titles && titles.iter().any(|title| !title.is_empty()) {
         lines.push(show(titles));
@@ -713,6 +730,18 @@ fn print(request: &mut Request, system: &System, found: Vec<Process>) {
     }
 }
 
+/// Numbers as such, and nothing where the table has a sign for it.
+fn as_json(text: &str, key: &Key) -> Value {
+    let text = text.trim();
+    let is_number = matches!(key, Key::Number(_));
+    match (text, text.parse::<i64>(), text.parse::<f64>()) {
+        ("?" | "-" | "", ..) => Value::Null,
+        (_, Ok(number), _) if is_number => number.into(),
+        (_, _, Ok(number)) if is_number => number.into(),
+        _ => text.into(),
+    }
+}
+
 fn main() -> ExitCode {
     end_with_reader();
     let mut system = System::new();
@@ -730,7 +759,10 @@ fn main() -> ExitCode {
         }
     }
     if request.chosen.is_empty() {
-        let usual = request.usual();
+        let usual = match request.is_json {
+            true => "pid,ppid,user,stat,pcpu,pmem,rss,etimes,tty,args".to_owned(),
+            false => request.usual(),
+        };
         if let Err(Failure(message)) = request.choose(&usual) {
             eprintln!("error: {message}");
             return ExitCode::FAILURE;

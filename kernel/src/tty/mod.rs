@@ -95,11 +95,26 @@ pub fn disconnect(number: usize, session: Pid) -> Option<Pid> {
 pub fn show(number: usize) {
     let before = console::front();
     if console::show(number) {
-        crate::drivers::input::leave(before);
-        // The key that is held was meant for the other one.
-        *ARROW_REPEAT.lock() = ArrowRepeat::new();
-        sched::notify(Event::Terminal);
+        leave(before);
     }
+}
+
+/// The same for a program that has no other right to it than that its own console is in front.
+/// Otherwise it could get what somebody types on another one, such as a password. Returns whether
+/// it was in front.
+pub fn show_instead_of(own: usize, number: usize) -> bool {
+    let is_done = console::show_instead_of(own, number).is_ok();
+    if is_done && own != number {
+        leave(own);
+    }
+    is_done
+}
+
+fn leave(before: usize) {
+    crate::drivers::input::leave(before);
+    // The key that is held was meant for the other one.
+    *ARROW_REPEAT.lock() = ArrowRepeat::new();
+    sched::notify(Event::Terminal);
 }
 
 pub fn input_scancode(scancode: u8) {

@@ -57,19 +57,21 @@ const SIGNALS: u64 = {
 };
 
 /// The terminals besides the first one, `/dev/tty2` and so on, and the process that has each.
-/// They get a login when somebody goes there, and the last one is for the desktop.
+/// They get a login when somebody goes there. Then there is one for the desktop, and one where the
+/// system asks whether something may be done as root.
 struct Others {
-    sessions: [isize; 6],
+    sessions: [isize; 7],
     /// The one of the models, or -1 if this system does without.
     service: isize,
 }
 
 const DESKTOP: usize = 7;
+const REQUESTS: usize = 8;
 
 impl Others {
     const fn new() -> Self {
         Self {
-            sessions: [0; 6],
+            sessions: [0; 7],
             service: 0,
         }
     }
@@ -80,11 +82,12 @@ impl Others {
         }
         for (process, number) in self.sessions.iter_mut().zip(2..) {
             if *process <= 0 {
-                let program = match number {
-                    DESKTOP => c"/bin/seat",
-                    _ => c"/bin/login",
+                let command: &[&CStr] = match number {
+                    DESKTOP => &[c"/bin/seat"],
+                    REQUESTS => &[c"/bin/request", c"serve"],
+                    _ => &[c"/bin/login"],
                 };
-                *process = start_session(&[program], number);
+                *process = start_session(command, number);
             }
         }
     }
@@ -209,7 +212,8 @@ fn start_session(command: &[&CStr], number: usize) -> isize {
         // It belonged to the user before.
         let _ = sys::fchown(0, 0, 0);
         let _ = sys::fchmod(0, 0o600);
-        if number > 1 {
+        // Programs have to reach the one for requests also when nobody looks at it.
+        if number > 1 && number != REQUESTS {
             let _ = sys::ioctl(0, VT_WAITACTIVE, number);
         }
         let path = command[0].as_ptr().cast();
@@ -326,6 +330,26 @@ fn mount_run() {
     }
 }
 
+/// Gives network cards the addresses that somebody has chosen. The kernel asks for the others.
+fn set_up_network() {
+    const PROGRAM: &CStr = c"/bin/ifup";
+    if sys::access(c"/etc/network/interfaces".as_ptr().cast(), 0) != 0 {
+        return;
+    }
+    let pid = sys::fork();
+    if pid == 0 {
+        let _ = sys::rt_sigprocmask(SIG_SETMASK, &0, ptr::null_mut(), 8);
+        let argv = [PROGRAM.as_ptr().cast(), c"-a".as_ptr().cast(), ptr::null()];
+        let _ = sys::execve(
+            PROGRAM.as_ptr().cast(),
+            argv.as_ptr(),
+            [ptr::null()].as_ptr(),
+        );
+        sys::exit(127);
+    }
+    let _ = sys::wait4(pid, ptr::null_mut(), 0, 0);
+}
+
 fn main(_args: &[&[u8]]) -> i32 {
     let _ = sys::rt_sigprocmask(SIG_SETMASK, &SIGNALS, ptr::null_mut(), 8);
     mount_run();
@@ -335,6 +359,7 @@ fn main(_args: &[&[u8]]) -> i32 {
         let _ = sys::sethostname(name.as_ptr(), name.len());
     }
 
+    set_up_network();
     let others = &mut Others::new();
     if is_live() {
         run_live(others);

@@ -1,0 +1,5 @@
+{
+  "description": "List the installed packages with their versions, as JSON",
+  "params": {},
+  "command": "pkg list --json"
+}

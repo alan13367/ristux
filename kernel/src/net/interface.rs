@@ -78,6 +78,8 @@ enum Reach {
 
 pub struct Interface {
     card: Box<dyn Card>,
+    /// Whether it may be used at all.
+    is_on: bool,
     /// Whether there was a cable when somebody looked last.
     is_up: bool,
     /// How often in a row a frame was there without an interrupt.
@@ -98,6 +100,7 @@ pub struct Interface {
 impl Interface {
     pub fn new(card: Box<dyn Card>) -> Self {
         Self {
+            is_on: true,
             is_up: card.has_link(),
             card,
             lost_interrupts: 0,
@@ -133,8 +136,20 @@ impl Interface {
 
     /// Looks whether there is a cable.
     pub fn check_link(&mut self) -> bool {
-        self.is_up = self.card.has_link();
+        self.is_up = self.is_on && self.card.has_link();
         self.is_up
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.is_on
+    }
+
+    /// Turned off, it keeps its address, but nothing goes in or out.
+    pub fn turn(&mut self, is_on: bool) {
+        self.is_on = is_on;
+        self.neighbors.clear();
+        self.outgoing.clear();
+        self.check_link();
     }
 
     pub fn settings(&self) -> Option<Settings> {
@@ -355,6 +370,9 @@ impl Interface {
     }
 
     fn transmit(&mut self, frame: EthernetFrame) {
+        if !self.is_on {
+            return;
+        }
         if self.outgoing.is_empty() && self.card.transmit(&frame) {
             self.sent.count(frame.len());
         } else if self.outgoing.len() < MAX_OUTGOING {
@@ -378,6 +396,9 @@ impl Interface {
     /// The next packet that is for this computer.
     pub fn receive(&mut self, now: u64) -> Option<Packet> {
         while let Some(frame) = self.card.receive() {
+            if !self.is_on {
+                continue;
+            }
             self.received.count(frame.len());
             let is_own = frame.dst == self.mac();
             if !is_own && frame.dst != MacAddr::BROADCAST {

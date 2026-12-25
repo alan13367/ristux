@@ -99,7 +99,10 @@ protected against writing until root allows it with `BLKROSET`.
 ### Network
 
 `net::links::Links` holds the cards: `eth0`, `eth1`, and so on. Each has its own address, DHCP,
-and ARP. There is no table of routes to set up. A packet takes the first card that fits, in
+and ARP. There is no table of routes to set up. Root can give a
+card one address and one router instead, turn it off, or let DHCP decide again: with `ip` until
+the next start, and with `/etc/network/interfaces` and `ifup` for good. `init` runs `ifup -a`.
+USB adapters that are plugged in later get their address by DHCP. A packet takes the first card that fits, in
 this order: one with a cable, one on the same network as the other computer, one that has the
 address that the packet comes from. So answers leave through the card where the question came
 in, and without its cable a card is the last choice. A card is a `Box<dyn Card>`: address,

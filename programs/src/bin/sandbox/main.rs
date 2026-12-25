@@ -49,6 +49,7 @@ const KNOWN: Known = Known {
         ("env=", 'e'),
         ("record=", 'o'),
         ("model=", 'M'),
+        ("requests", 'Q'),
         ("tokens=", 'T'),
         ("usage", 'u'),
         ("help", 'h'),
@@ -92,6 +93,8 @@ with it, or at the latest with this program.
                        a network. It finds the model where OPENAI_BASE_URL and
                        ANTHROPIC_BASE_URL say, and never sees a key.
       --tokens=N       the most tokens that it can use for that
+      --requests       let it ask for something as root with 'request'. The person at the
+                       computer decides, and what they allow runs outside of the sandbox.
   -u, --usage          say at the end what it has used
 
 It can always read the programs and settings of the system. It has a /tmp and a home
@@ -154,6 +157,7 @@ struct Wanted {
     record: Option<PathBuf>,
     model: Option<String>,
     tokens: Option<u64>,
+    has_requests: bool,
     shows_usage: bool,
     command: Vec<OsString>,
 }
@@ -249,6 +253,7 @@ fn parse(args: impl IntoIterator<Item = Vec<u8>>) -> Result<Option<Wanted>> {
             't' => wanted.time = Some(duration(&text).ok_or_else(|| wrong("not a time"))?),
             'e' => wanted.variables.push(path(&value).into_os_string()),
             'o' => wanted.record = Some(path(&value)),
+            'Q' => wanted.has_requests = true,
             'M' => wanted.model = Some(text.into_owned()),
             'T' => wanted.tokens = Some(text.parse().map_err(|_| wrong("not a number"))?),
             'u' => wanted.shows_usage = true,
@@ -414,6 +419,10 @@ fn prepare(wanted: &Wanted, temporary: &Temporary, layer: Option<&Layer>) -> Res
                 .and_then(|()| sandbox.replace(&own, &real))
                 .map_err(failed(place))?;
         }
+    }
+    if wanted.has_requests {
+        let place = Path::new("/run/requests.sock");
+        allow(&sandbox, place, READ | WRITE).map_err(failed(place))?;
     }
     if wanted.model.is_some() && !wanted.has_network {
         let place = Path::new(PASS_SOCKET);

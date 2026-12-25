@@ -164,18 +164,34 @@ Real coding work on this computer uses a model elsewhere.
 
 ### 4. Control of the system
 
-An agent should be able to manage the computer: network, users, packages, services,
-disks. It does so with the same commands as a person, not through a second interface.
+An agent can manage the computer with the same commands as a person, not through a second
+interface. Done, except for a way back after a change.
 
-- System commands get `--json`, with stable field names, and exit codes that mean
-  something. `ps`, `ip`, `df`, `stat`, `mount`, and `pkg` come first.
-- One list describes these commands for harnesses, with their parameters. Yawl's
-  custom tools already have a format for this, and an MCP server can be made from
-  the same list for others.
-- What needs root goes through a small service. It asks the user, shows exactly what
-  will be done, and does only that. The question appears where the agent can neither
-  see nor answer it, on another virtual console, for example.
-- Every such change is recorded, with a way back where there is one.
+- **What needs root goes through `request`.** `request -r 'a fixed address' ip address replace
+  192.168.1.10/24 dev eth0` asks the person at the computer, waits, runs the command, and ends
+  with its status. The question appears on a console of its own, `Ctrl+Alt+F8`, where they type
+  their password if they agree.
+- **The agent can neither see nor answer it.** Only root can open that console, the kernel gives
+  keys only to the console in front, and no program can prevent or imitate the switch. The
+  screen says so, because a program could show a similar question elsewhere: a question that
+  did not need `Ctrl+Alt+F8` is not from the system. The screen in front only gets a note.
+- **They see exactly what will run**: every word of the command in quotes where needed, control
+  characters and invisible ones as numbers, a warning about letters that look like others, all
+  of its input, and all pages before `y` works. The command gets a clean environment and no
+  terminal. If others than root can change a file that it names, its text is shown, too, and
+  nothing runs when it is different by then. Files that a shell command names inside of a string
+  are not noticed, and one could still be changed in the moment before it is read.
+- **Sandboxes cannot ask** unless they are started with `sandbox run --requests`. What was
+  allowed then runs outside, so paths mean what they mean there.
+- **Everything is recorded** in `/var/log/requests.jsonl`: who asked, for what and why, who
+  decided, and the result. `request --log` shows the own ones. There is no way back yet, other
+  than the opposite command.
+- **JSON** comes from `ip -j`, `ps --json`, `findmnt --json` (with `--df` also the space),
+  `lsblk --json`, `lscpu --json`, and `pkg list --json`. `df` and `stat` stay as they are on
+  Linux: `df --output=` and `stat --format=` are already made for programs.
+- **`/usr/share/ristux/tools/`** describes some of these for harnesses, each in a file with its
+  parameters, in the format of Yawl's own tools. `mkdir -p ~/.yawl/tools; cp
+  /usr/share/ristux/tools/* ~/.yawl/tools` makes them available there.
 
 ### 5. Text that both can read
 

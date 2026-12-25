@@ -37,7 +37,7 @@ const MAX_PACKETS: usize = 256;
 const MAX_ROUNDS: usize = 64;
 
 pub use interface::USUAL_HOPS;
-pub use links::Card;
+pub use links::{Card, Change, ChangeError};
 
 static NETWORK: SpinLock<Network> = SpinLock::new(Network::new());
 
@@ -65,6 +65,21 @@ impl Ipv4Addr {
 
     pub fn is_loopback(self) -> bool {
         self.0[0] == 127
+    }
+
+    /// Whether it can belong to one computer in a network.
+    pub fn is_for_one(self) -> bool {
+        const FIRST_GROUP: u8 = 224;
+        !self.is_loopback() && self.0[0] != 0 && self.0[0] < FIRST_GROUP
+    }
+
+    /// The mask that an address had before there were masks.
+    pub fn usual_mask(self) -> Self {
+        match self.0[0] {
+            0..128 => Self([255, 0, 0, 0]),
+            128..192 => Self([255, 255, 0, 0]),
+            _ => Self([255, 255, 255, 0]),
+        }
     }
 
     pub fn is_unspecified(self) -> bool {
@@ -209,7 +224,7 @@ impl Network {
             let link = self.links.at(index);
             let interface = &mut link.interface;
             interface.check_time(now);
-            let has_link = interface.check_link();
+            let has_link = interface.check_link() && link.is_automatic;
             let mac = interface.mac();
             let is_taken = || interface.end_probe();
             let actions = link.dhcp.step(now, has_link, mac, random_u32, is_taken);
@@ -382,6 +397,13 @@ pub fn add_card(card: Box<dyn Card>) -> String {
     let name = NETWORK.lock().links.add(card);
     wake();
     name
+}
+
+/// Changes the settings of a card.
+pub fn change_card(name: &str, change: Change) -> Result<(), ChangeError> {
+    let result = NETWORK.lock().links.change(name, change);
+    wake();
+    result
 }
 
 /// Forgets a card that was unplugged.

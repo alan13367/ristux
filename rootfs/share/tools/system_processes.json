@@ -1,0 +1,5 @@
+{
+  "description": "List all processes as JSON, with user, state, share of processor and memory in percent, memory in KiB, age in seconds, and arguments",
+  "params": {},
+  "command": "ps -e --json"
+}
