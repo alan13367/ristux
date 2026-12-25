@@ -5,9 +5,9 @@ Unix-like operating system in Rust for x86_64, booted by GRUB via Multiboot2.
 **Goal:** an OS that installs and runs on ordinary modern x86-64 PCs. The first
 hardware target is a SOYO M4 Mini with an Intel N150 (UEFI, SATA/AHCI disk,
 xHCI USB keyboard, Realtek RTL8168 network). QEMU is the development environment, not the product, so do not
-add new dependencies on QEMU-only devices, addresses, or ports. The plan and
-known problems are in `docs/roadmap.md`. The special strength is to be coding agents;
-`docs/agents.md` has that design; its sandboxes are built, the rest is not.
+add new dependencies on QEMU-only devices, addresses, or ports. `docs/roadmap.md` has what is
+missing and the plan, and `docs/kernel.md` the design of the kernel and its limits. The special
+strength is to be coding agents, which `docs/agents.md` describes.
 
 ## Build
 
@@ -84,7 +84,7 @@ known problems are in `docs/roadmap.md`. The special strength is to be coding ag
 - Do not add std-dependent crates to the kernel; it is `#![no_std]`.
 - Python is the only thing in the default rootfs with C code, with the loader of musl that starts it: `scripts/fetch_python.sh` gets both, and `scripts/quick_fixture.sh python` checks them. Nothing of Ristux may need Python. The other exception is Firefox, in a system for Linux of its own below `/var/lib/linux/alpine`: `scripts/build_firefox.sh` makes it in a virtual machine, and `make update-firefox` makes it again. Everything has to work without it, too. Otherwise there is no C, also not inside crates: no `ring`, jemalloc, or `onig`. Do not add C userland, TinyCC, Newlib, or Dropbear artifacts back.
 - `make iso` depends on `check-multiboot`, the initrd, and the disk image. If the sources of programs or of the rootfs change, `make iso` will rebuild them.
-- Ristux boots in QEMU with BIOS and VirtIO, and with UEFI from memory or a SATA (AHCI) disk. Physical hardware is the target but is untested; see `docs/roadmap.md` for the missing drivers.
+- Ristux boots in QEMU with BIOS and VirtIO, and with UEFI from memory or a SATA (AHCI) disk. Physical hardware is the target but is untested; see `docs/roadmap.md` for what is missing. When a gap in its tables is closed, take it out there.
 - A disk image passed as the boot module `rootdisk` is always used instead of the computer's disks. Keep it that way: a live system must not write to them. The installer writes nothing until the user types the name of the disk; keep that too.
 - The `*_check` programs in `userland/src/bin/` hold the tests of the kernel. A new feature gets checks there, also for its errors, and a new system call must be noticed by `scripts/break_calls.sh <name>` when it does nothing. `scripts/quick_fixture.sh system` runs `sys_check`, which also compares the calls with the table in `docs/abi.md`. Times and sizes that a program chooses can be huge: add them with `saturating_add` or `checked_add`, because sums wrap around silently in the release build.
 - `scripts/make_icons.py` makes `programs/drawing/src/icons.rs`. Add names there, not in the file.
@@ -93,7 +93,7 @@ known problems are in `docs/roadmap.md`. The special strength is to be coding ag
 - `docs/linux.md` says how programs that were compiled for Linux run. `process/image.rs` tells them from our own, which start differently; `sys_check` checks both. `linux` gets and runs them; `scripts/quick_fixture.sh sandboxes` checks it.
 - `docs/ssh.md` holds the design of the SSH programs. What reads data of strangers runs in `sshd --protocol`, which may not get more rights; `sshd --connection` decides, and must not trust what the other one says.
 - `docs/services.md` holds the design of `systemctl`. A program that runs in the background gets a unit in `rootfs/share/systemd/`; `init` starts nothing else.
-- `docs/drivers.md` and `docs/installer.md` hold the design of the drivers and of the installer, and the order of the work.
-- Keep these two, `docs/roadmap.md`, `docs/toolchain.md`, `docs/commands.md`, and `docs/abi.md` in step with the code. Add a syscall to the table in `docs/abi.md` when you implement it.
+- `docs/drivers.md` and `docs/installer.md` hold the design of the drivers and of the installer.
+- Keep these two, `docs/roadmap.md`, `docs/kernel.md`, `docs/toolchain.md`, `docs/commands.md`, and `docs/abi.md` in step with the code. Add a syscall to the table in `docs/abi.md` when you implement it.
 - QEMU defaults: `-m 2048M -smp 4 -no-reboot` to leave room for the shipped Rust toolchain artifacts, and `-cpu max`, which has SMEP, SMAP, and UMIP, because any direct use of program memory then faults, and AVX2, which `https:` in `curl` needs. `make run` also passes `-no-shutdown`.
 - `scripts/debug_qemu.sh` pauses QEMU (`-s -S`) until GDB connects.

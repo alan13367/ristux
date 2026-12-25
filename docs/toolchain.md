@@ -89,7 +89,7 @@ macros, `tcg` tests Cargo with a local Git dependency and one over SSH, and
 
 ## Limits and next steps
 
-In suggested order. This is Phase 5 of the main roadmap.
+In suggested order. The [roadmap](roadmap.md#the-order) says when.
 
 1. **No unwinding.** The target uses `panic = "abort"`, so `cargo test`,
    `#[should_panic]`, and `catch_unwind` do not work, and a panicking

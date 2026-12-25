@@ -44,7 +44,7 @@ not needed.
   the sample user, and afterwards the setup again.
 - **The image is packed.** `tools/pack_image.rs` packs it in blocks of 128 KiB with LZ4 and a checksum
   each, and `kernel/src/storage/packed.rs` unpacks those that are read, and keeps the last ones. So
-  1.5 GiB take about 430 MiB on the medium and in memory, and trying Firefox works with 2 GiB. A
+  1.5 GiB take about 440 MiB on the medium and in memory, and trying Firefox works with 2 GiB. A
   damaged header stops the start, since the computer's disks must not be used instead.
 - **The image in memory never changes.** `kernel/src/storage/block.rs` keeps what the running
   system writes beside it. `/dev/ram0` is the running system, and `/dev/ram1` the image as it
@@ -124,11 +124,13 @@ saves pictures of all pages.
 
 ## What is missing
 
-In this order:
-
 1. **Wi-Fi**, with the driver for it.
 2. **Making room**: shrinking partitions of Windows or Linux that fill the disk.
 3. **The clock of computers with Windows**, which keeps local time where Ristux and Linux
    expect UTC. Asking a time server would solve this for all.
 4. **Layouts for other letters**, such as Greek and Cyrillic, which need a key to switch.
    Guessing the layout from a keyboard that says its country helps little: most say none.
+5. **Other languages** for its own texts, which are in English.
+6. **Encryption** of the new system.
+7. **Updating** an installed system. Installing again erases it; see the
+   [roadmap](roadmap.md#keeping-it-running).

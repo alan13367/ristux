@@ -23,10 +23,10 @@ when it does not.
 | `programs/` in this repository, with the standard library | `bash` and `sh`, `git`, `tmux`, `ssh`, `sshd`, `scp`, `sftp`, `ssh-keygen`, `systemctl`, `journalctl`, `service`, `logger`, `grep`, `sed`, `awk`, `diff`, `cmp`, `patch`, `tar`, `gzip`, `bzip2`, `xz`, `crashes`, `curl`, `less`, `man`, `md`, `models`, `request`, `linux`, `ip`, `bc`, `file`, `free`, `ping`, `ps`, `pgrep`, `pkill`, `pidof`, `sandbox`, `uptime`, `xxd`, `hexdump`, `column`, `rev`, `tput`, `time`, `which`, and one program for the small ones: `amixer`, `aplay`, `arecord`, `blkid`, `chvt`, `efibootmgr`, `flock`, `getent`, `getopt`, `killall`, `lsblk`, `lscpu`, `lspci`, `lsusb`, `mountpoint`, `nc`, `pstree`, `setsid`, `speaker-test`, `ss`, `strings`, `top`, `tree`, `watch` |
 | `programs/desktop` and `programs/terminal` | `desktop` and `terminal`; see [desktop.md](desktop.md) |
 | `programs/shell` | `panel`, `launcher`, `settings`, `files`, `pictures`, `notify-send`, `xdg-open`, and others, the programs of the desktop |
-| `userland/` in this repository, without it | What belongs to this system, such as `mount`, `ip`, `login`, `pkg`, and `make` |
+| `userland/` in this repository, without it | What belongs to this system, such as `init`, `mount`, `login`, `su`, `sudo`, `passwd`, `pkg`, `edit`, and `make` |
 
-`userland/` also has a small `sh`, `ls`, `cat`, `echo`, and `pwd`. They are only in the
-installer, where there is little room.
+`userland/` also has a small `sh`, `ls`, `cat`, `echo`, and `pwd` from the time before `programs/`. No
+image contains them any more.
 
 Reasons for some choices:
 
@@ -160,4 +160,6 @@ The shell itself only builds on Linux and Ristux.
   `blame` ignores `-M` and `-C`, renamed directories are not recognized in merges, and
   output never goes to a pager by itself. `apply -N` keeps the other entries of the index,
   and `apply -R` restores the mode of a deleted program, which Git does not.
-- There is no `zstd`, `dc`, `zgrep`, `who`, `top`, or `man`.
+- Of the usual commands, these and some others are missing: `zip`, `unzip`, `zstd`, `zgrep`, `wget`,
+  `rsync`, `lsof`, `dmesg`, `sysctl`, `who`, `dc`, `iconv`, `strace`, `gdb`, and `crontab`. For many of
+  them, the shell says what to use instead: `rootfs/share/missing-commands` has the list.

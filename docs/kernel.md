@@ -1,0 +1,126 @@
+# The kernel
+
+How the foundation of Ristux is built, and why: users, files, memory, processes, and the
+network. All of it is done, apart from what [Limits](#limits) lists. [abi.md](abi.md) has the
+system calls, [drivers.md](drivers.md) the devices, and [roadmap.md](roadmap.md) what comes next.
+
+The rule for all parts is the same: do as Linux does, so that programs, people, and coding
+agents find what they know, and test the error cases, too.
+
+## Users and permissions
+
+Owner, group, and mode are checked on every way to a file, including the directories that lead
+to it. Setuid, setgid, and sticky bits, umask, and up to 32 more groups work as on Linux.
+Passwords are in `/etc/shadow` in the SHA-512 format of Linux. `perm_check` tests this as a normal
+user.
+
+What a program can reach can be limited further, by a sandbox and by filters for system calls. See
+[agents.md](agents.md#1-sandboxes) for the reasons and [abi.md](abi.md#sandboxes) for the rules.
+
+## Files
+
+The file system is ext2 with the journal of ext3. Blocks are read and written in place, files can
+have holes, and directories grow and move. An open file is tied to its inode, not to its name.
+
+- **The journal.** The volume with the system gets one at its first start. Changes wait up to five
+  seconds in memory, and then become one transaction, so an operation is on the disk completely or
+  not at all. What `fsync` confirmed survives at once. In QEMU this made writing in small blocks six
+  times as fast.
+- **Power cuts.** `scripts/power_cuts.py` cuts the power at any time in work with files, and loses
+  any of the writes that were not flushed. `e2fsck` then finds nothing wrong, and all files have
+  the right contents.
+- **One cache.** `read`, `write`, and mappings use the same pages; see [Memory](#memory).
+
+`fs_check` tests files on the disk and in memory.
+
+## Memory
+
+- **Regions.** An address space is a sorted set of regions, each with its rights and what is behind
+  it: private memory, shared memory, or a file. The page tables alone say which pages exist.
+  Programs get most of the 47-bit address space. Shared anonymous memory is an object that parent
+  and child both have.
+- **One cache of file pages**, found by volume, file, and position. `read`, `write`, private and
+  shared mappings all use the same pages, so they always agree. When memory gets short, the pages
+  go that were not used for the longest time. Programs lose mapped files only if nothing else is
+  left, and get back what they still use. What a program changes in a shared mapping is written by
+  `msync`, `fsync`, `sync`, and at the end of the mapping.
+- **Programs from the cache.** `execve` reads only the headers and maps the rest. A page arrives when
+  it is first used, together with its neighbors, and all processes share the pages that they do
+  not change. Nobody can write to a program while it runs.
+- **Page faults that need the disk** wait without the lock of the address space, and look again
+  afterwards.
+- **Access to programs.** The kernel copies data from and to programs in one place, where a thread
+  that unmaps the memory meanwhile gives an error instead of a crash. SMEP, SMAP, and UMIP make the
+  CPU stop any other access.
+- **When memory runs out**, the program that has the most is stopped.
+
+The tools in `userland/` have an allocator that frees, and `std` has a C library in Rust inside,
+whose allocator gives memory back and uses all CPUs. `mem_check` and `std_check` test this, and
+`toolchain/rust-overlay/README.md` explains the library.
+
+## Scheduler
+
+The goal is what Linux offers: fair, quick to react, and using every core.
+
+- **A kernel stack per thread.** A system call sleeps where it is and continues there.
+- **Wait queues and sleeping locks.** A thread that waits for a pipe, a terminal, the network, a
+  child, or a futex is woken by the event itself. The file system, the memory of programs, and the
+  disks have locks that sleep, so that interrupts stay on during system calls. The kernel checks
+  the order of these locks each time one is taken.
+- **A run queue per CPU.** Earliest eligible virtual deadline first (EEVDF), the method of Linux
+  since 6.6, with `nice` levels. An idle CPU takes work from a busy one, and `sched_setaffinity` pins
+  a thread to CPUs. Busy CPUs compare their loads every 50 ms. A thread counts what it weighs only
+  if it has always wanted to run lately, so that an urgent one that runs for a moment does not
+  drive others away. Two programs for each CPU get the same time within 4%.
+- **Real-time classes** `SCHED_FIFO` and `SCHED_RR`, for root and up to `RLIMIT_RTPRIO`. They leave 5%
+  of the time to others.
+- **A preemptible kernel**, and no timer interrupts on idle CPUs. Each CPU sets its timer for the next
+  thing that it has to do. Devices interrupt, and threads of the kernel serve the network and USB.
+  Only devices without MSI or MSI-X are asked every 10 ms.
+
+`proc_check` checks that four busy programs on four CPUs finish in about the time of one, that equal
+threads on one CPU get equal time within 5%, that `nice` gives the ratios of Linux, and that a key
+press reaches a waiting program within 10 ms while all CPUs are busy. `proc_check stress 3600` runs a
+mix of `fork`, pipes, signals, and file work for an hour, on as many CPUs as the computer has.
+
+## Between programs
+
+Pipes, named pipes, UNIX sockets that can pass open files, `epoll`, timers, `eventfd`, `signalfd`,
+`inotify`, `memfd_create`, record locks, sessions that own a terminal, and signals with all their
+information work as on Linux. `ipc_check`, `proc_check`, and `tty_check` test them.
+
+## Network
+
+TCP follows RFC 9293, 5681, 6298, and 6582: segments, reordering, windows, retransmission, and
+congestion control. It frees closed connections and refuses those that nobody accepts. DHCP runs in
+the background, notices the cable, and renews the address. Drivers only pass frames on, and never
+invent answers. A thread of the kernel does the work when the card interrupts, or when something is
+due.
+
+At every start the kernel tests this with two simulated computers and a bad wire between them.
+`net_check` tests what programs see.
+
+## Tests that can fail
+
+`sys_check` tests that the calls in [abi.md](abi.md) exist and no others, bad pointers and
+descriptors for all of them, damaged programs, limits, devices, and random calls of a user without
+rights. `scripts/break_calls.sh` breaks one system call after the other, so that it does nothing but
+says that it worked. A check program has to fail each time. The exceptions are `sync`, `fsync`,
+`fdatasync`, and `sched_yield`, whose effect no program can see. The simulated power cuts test the
+first three.
+
+## Limits
+
+| Area | Limit |
+| --- | --- |
+| Processors | At most eight. All devices interrupt the first one. |
+| Memory | At most 64 GiB. At most 4 GiB of files stay in memory. No swap, and no large pages for programs. |
+| Kernel heap | 512 MiB that are always taken. They are part of the kernel image, which must fit in one free range of low memory. |
+| Locks | The process table and the file system have one lock each. Split them where measurements show that CPUs wait. |
+| Security | Addresses are not random. The memory of the kernel itself is not divided into code and data, so all of it can be written and run. There are no measures against attacks such as Spectre and Meltdown. |
+| Rights | A process is root or it is not: no capabilities, ACLs, extended attributes, or `/etc/gshadow`. |
+| Other volumes | Only the volume with the system gets a journal. After a power cut, others can have lost blocks, which only `e2fsck` on another system repairs. |
+| Signals | No real-time signals. |
+| Debugging | No `ptrace`, and no log of the kernel that programs can read. |
+| Network | No IPv6. Split packets are ignored. TCP has no selective acknowledgments or keep-alive. |
+| Processor features | No AVX-512, and no control of speed or temperature. |

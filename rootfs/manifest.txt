@@ -328,6 +328,7 @@ file /usr/share/doc/ristux/commands.md ../docs/commands.md
 file /usr/share/doc/ristux/desktop.md ../docs/desktop.md
 file /usr/share/doc/ristux/drivers.md ../docs/drivers.md
 file /usr/share/doc/ristux/installer.md ../docs/installer.md
+file /usr/share/doc/ristux/kernel.md ../docs/kernel.md
 file /usr/share/doc/ristux/linux.md ../docs/linux.md
 file /usr/share/doc/ristux/roadmap.md ../docs/roadmap.md
 file /usr/share/doc/ristux/services.md ../docs/services.md

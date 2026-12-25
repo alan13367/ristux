@@ -24,7 +24,8 @@ order they are written. [roadmap.md](roadmap.md) has the plan for the whole syst
   `scripts/quick_fixture.sh`. Where it has not, the driver is as close as possible to one
   that is tested, and this document says that it is untried.
 - No firmware files that only the maker can read and change. This rules out Wi-Fi and
-  Bluetooth chips for now, all of which need them.
+  Bluetooth chips for now, all of which need them. The [roadmap](roadmap.md#decisions-that-are-still-open)
+  proposes to allow them as a package of its own.
 
 ## Devices
 
@@ -35,8 +36,8 @@ order they are written. [roadmap.md](roadmap.md) has the plan for the whole syst
 | | USB sticks, disks, and card readers (bulk-only transport), with sectors of 512 bytes | yes | Done |
 | | SD cards and eMMC (SDHCI), up to 50 MB/s | yes | Done |
 | | VirtIO | yes | Done |
-| Ethernet | Realtek RTL8111/8168 | no | Done for revision 15; others 2 |
-| | Realtek RTL8125 (2.5 Gbit/s) | no | 2 |
+| Ethernet | Realtek RTL8111/8168 | no | Done for revision 15; others not started |
+| | Realtek RTL8125 (2.5 Gbit/s) | no | Not started |
 | | Intel 8254x, 82574, I217 to I219 (`e1000`, `e1000e`) | yes | Done |
 | | Intel I210, I211, I350, 82576 (`igb`) | yes | Done |
 | | Intel I225, I226 (`igc`, 2.5 Gbit/s) | no | Written from the datasheet, never tried |
@@ -52,11 +53,13 @@ order they are written. [roadmap.md](roadmap.md) has the plan for the whole syst
 | Screen | The framebuffer that the firmware sets up | yes | Done |
 | Power | Power button, power-off, restart | yes | Done, unless only bytecode describes the button |
 
-The numbers are the steps below.
+Everything that says *Done* was tested in QEMU, and the Realtek card on the real chip through a
+virtual machine. Nothing else has met real hardware yet.
 
-Not planned yet: Wi-Fi and Bluetooth (firmware), sound over HDMI and other
-resolutions (both need a driver for the graphics chip), touchpads on I2C, battery, lid, and
-suspend (all need an interpreter for the programs in the ACPI tables).
+Missing: Wi-Fi and Bluetooth (firmware), sound over HDMI, other resolutions, and several monitors
+(all need a driver for the graphics chip), touchpads on I2C, battery, lid, and suspend (all need an
+interpreter for the programs in the ACPI tables), 3D, cameras, printers, gamepads, and disks with
+sectors of 4 KiB. The [roadmap](roadmap.md#computers) has their weight and order.
 
 ### The first target
 
@@ -168,8 +171,8 @@ a headphone jack that is plugged in, then USB, then speakers.
 
 ## Screen and power
 
-The kernel has a terminal, `kernel/src/console/terminal.rs`, which only changes a grid of
-characters. A thread draws what has changed, at most every 12 ms, so a program with much output
+The kernel has a terminal, the crate `terminal/`, which only changes a grid of characters.
+`kernel/src/console/` shows it. A thread draws what has changed, at most every 12 ms, so a program with much output
 does not wait for the screen. Messages from before this thread runs, panics, and the report of
 Ctrl+Scroll Lock are drawn at once.
 
@@ -195,9 +198,9 @@ its address, because it could be another one. A disk belongs to one card only: w
 card that was pulled out gets errors, also when it is put in again. Each write waits until the
 card has stored it.
 
-## Order
+## Steps
 
-Each step ends with something that can be used, and its test in QEMU.
+All are done. Each one ended with something that can be used, and its test in QEMU.
 
 1. **The table, several disks, and NVMe.** Done. `scripts/quick_fixture.sh disks` starts a
    system on NVMe, and tests disks of each kind side by side with `disk_check`. `lspci` and

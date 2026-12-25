@@ -1,9 +1,17 @@
 # The desktop
 
-What it should be is in the [roadmap](roadmap.md#desktop): customisable like KDE, light, fast, and
-robust, with the terminal as a complete system beside it. This is how it gets there. The
-virtual consoles, the screen for programs, `seat`, the compositor, the terminal, and the panel with its
-programs are built.
+The terminal is a complete system of its own, and the desktop is another virtual console beside it:
+press `Ctrl+Alt+F7`, and log in. It should be:
+
+- **Customisable** like KDE: panels, widgets, themes, fonts, shortcuts, and how windows behave,
+  floating or tiled. All of it is in text files that apply at once, and the settings program edits
+  the same files.
+- **Light and fast.** It draws only what has changed, and does nothing while nothing happens. Tests
+  hold it to limits for memory, start, and the time from a key to the screen.
+- **Robust.** Panel, launcher, and settings are programs of their own. When one of them crashes,
+  windows stay, and it starts again.
+
+All of what follows is built, apart from [what is missing](#what-is-missing).
 
 ## The parts
 
@@ -137,8 +145,7 @@ Each one works alone, has its tests, and leaves a system that can be used.
    *Check:* a test program draws a picture that a screenshot confirms, the terminal comes back
    unchanged, and it also does so when the program is stopped, hangs, or is killed.
 3. **The compositor** with one program, then windows, pointer, keyboard layouts, and the clipboard.
-   Done: `/bin/desktop`, in `programs/desktop`. Things cannot be pulled from one window to another
-   yet. The description of the keys is made from the tables of the kernel, and
+   Done: `/bin/desktop`, in `programs/desktop`. The description of the keys is made from the tables of the kernel, and
    `scripts/check_keymaps.py` compares both with `libxkbcommon`.
    *Check:* limits for memory, for the time from a key to the screen, and that nothing is drawn
    while nothing changes.
@@ -162,11 +169,28 @@ Each one works alone, has its tests, and leaves a system that can be used.
 6. **The way in.** Done: a login with windows, the desktop while trying the system from a stick, and
    the question of the installer what comes first.
    *Check:* `scripts/quick_fixture.sh window`, and `scripts/check_install.py uefi` and `cancel`.
-7. **What is still missing:** a picture of what is pulled.
-   Done: a preview of where a window goes, titles that grow with the text, `quiet` for messages, a
+7. **Finishing.** Done: a preview of where a window goes, titles that grow with the text, `quiet` for messages, a
    button for the installation on the live desktop, pulling files between windows, a lock for the screen, messages at the corner of the screen, the shapes of the pointer (`wp_cursor_shape_v1`), and
    windows that fill half of the screen, with Super and an arrow, or when they are pulled to its
    edge.
 
-Known limits until there is a driver for the display: one resolution, chosen by the firmware, and
-moving pictures can tear.
+## What is missing
+
+- **Until there is a driver for the display:** one resolution, chosen by the firmware, one monitor, and
+  moving pictures can tear.
+- **Settings** for the network, users, the keyboard, date and time, and updates. Commands do these now.
+- **Programs:** an editor with windows of its own, a player for video and music, a calculator, and
+  pictures of the screen. `edit` runs in a terminal.
+- **Sticks** that open by themselves when they are plugged in.
+- **For programs for Linux:** file dialogs and microphones (portals), scaling, input methods, and
+  windows of X11.
+- **Letters** of East Asia, and emoji.
+- **Languages:** all texts are in English.
+- **Accessibility:** a screen reader, a magnifier, and keys that stay down.
+- **Customising** has far to go. There are colors, sizes, the background, and the panel at the top or
+  bottom with its programs. Fonts, shortcuts, widgets, more than one panel, and windows that arrange
+  themselves as tiles cannot be chosen yet.
+- A picture of what is pulled.
+
+The CPU draws everything, because every PC, virtual machine, and rescue system can do that, because QEMU
+has no Intel GPU to test with, and because 3D is more work than all the rest together.

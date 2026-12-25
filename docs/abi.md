@@ -518,9 +518,10 @@ The rest of the interface that user programs rely on:
   - about each process `cgroup`, `cmdline`, `comm`, `environ`, `limits`, `maps`, `mountinfo`,
     `mounts`, `oom_score_adj`, `stat`, `statm`, and `status`, and the links `cwd`, `exe`, and
     `root`. `environ`, `maps`, and the links are only for the user of the process and root.
-    There is no `task`, so threads do not show up one by one.
+    `task/TID` has the same files, apart from `fd`, for each thread.
   - Fields that Ristux knows nothing about, such as page faults, are 0.
-  - Its own are `/proc/netinfo`, for `ip`, and `/proc/net/sockets`.
+  - Its own are `/proc/netinfo`, for `ip`, `/proc/net/sockets`, `/proc/devices.txt` with all devices
+    and their drivers, and `/proc/crashes` with the last programs that crashed.
 - `uname` answers `Linux`, a version such as `6.12.0-ristux`, and `Ristux` in the text after
   it, because scripts and build tools choose by the first name what they do, and the calls
   here are those of Linux. `/etc/os-release` has `ID=ristux`.
@@ -559,7 +560,7 @@ The rest of the interface that user programs rely on:
 - Termios: the console and pseudoterminals share the same rules. They honor `ICANON`,
   `ISIG`, `IEXTEN`, `NOFLSH`, `TOSTOP`, the flags for echo, `ICRNL`, `INLCR`, `IGNCR`,
   `ONLCR`, `VMIN`, `VTIME`, and the keys to end input, erase, and send signals. A line
-  has up to 4096 bytes. Flow control with Ctrl-S and Ctrl-Q is missing.
+  has up to 4096 bytes.
 - Keyboard: there are 34 layouts for Latin letters, whose names `loadkeys` lists. The default
   is `es` (Spanish); `es-mac` is the same for Apple keyboards that report the `º` and `<`
   keys the other way around. `scripts/make_keyboard_layouts.py` makes the tables in

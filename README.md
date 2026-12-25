@@ -1,25 +1,32 @@
 # ristux
 
-Ristux is a Unix-like operating system written in Rust, with its own kernel,
-command-line tools, and an in-OS Rust compiler. The goal is a system you can
-install and use on an ordinary modern x86-64 PC, starting with an Intel N150
-mini PC. It is meant for general use, with a focus on coding and on
+Ristux is a Unix-like operating system written in Rust, with its own kernel, commands, desktop, and
+an in-OS Rust compiler. The goal is a system you can install and use on an ordinary modern x86-64 PC,
+starting with an Intel N150 mini PC. It is meant for general use, with a focus on coding and on
 [coding agents](docs/agents.md).
 
-**So far it has only run in virtual machines.** Drivers exist for SATA
-and NVMe disks, network cards of Realtek and Intel, and USB keyboards, mice, disks, sound cards, and network
-adapters. Only the one for Realtek has been tried on a real device: a virtual machine used a
-port of the target PC. [The roadmap](docs/roadmap.md) lists what works, what is missing, and the
-order of work.
+It has an installer, a desktop with Firefox as the browser, a shell that follows `bash`, the usual
+commands of Linux, Git, Python, SSH, and sandboxes for programs that nobody trusts. Programs that were
+compiled for Linux run without changes.
+
+**So far it has only run in virtual machines.** There is no Wi-Fi, no way to update an installed
+system, and no FAT, which most USB sticks have. [The roadmap](docs/roadmap.md) lists what
+works, everything that is missing for general use, and the order of work.
 
 | Document | Contents |
 | --- | --- |
-| [docs/roadmap.md](docs/roadmap.md) | Current state, hardware target, and plan |
-| [docs/agents.md](docs/agents.md) | Design for running coding agents safely; not built yet |
-| [docs/abi.md](docs/abi.md) | System calls and the interface for user programs |
-| [docs/commands.md](docs/commands.md) | Where the commands come from, and how they are compared with Linux |
-| [docs/toolchain.md](docs/toolchain.md) | The Rust compiler inside Ristux and how to update it |
+| [docs/roadmap.md](docs/roadmap.md) | Current state, what is missing, the plan, and the target computer |
 | [docs/utm.md](docs/utm.md) | Running and installing Ristux, for example in UTM |
+| [docs/installer.md](docs/installer.md) | The installer |
+| [docs/desktop.md](docs/desktop.md) | The desktop and its programs |
+| [docs/commands.md](docs/commands.md) | Where the commands come from, and how they are compared with Linux |
+| [docs/linux.md](docs/linux.md) | Programs for Linux, Firefox, and Python |
+| [docs/agents.md](docs/agents.md) | What makes Ristux a safe place for coding agents |
+| [docs/services.md](docs/services.md), [docs/ssh.md](docs/ssh.md) | Programs in the background, and SSH |
+| [docs/kernel.md](docs/kernel.md) | How the kernel is built, and its limits |
+| [docs/abi.md](docs/abi.md) | System calls and the interface for user programs |
+| [docs/drivers.md](docs/drivers.md) | Supported devices, and how drivers work |
+| [docs/toolchain.md](docs/toolchain.md) | The Rust compiler inside Ristux and how to update it |
 
 ## Requirements
 
@@ -35,6 +42,8 @@ On macOS with Homebrew:
 brew install i686-elf-grub xorriso mtools qemu e2fsprogs
 ```
 
+Installation media also need `x86_64-elf-grub`; see [docs/utm.md](docs/utm.md).
+
 ## Build and run
 
 ```sh
@@ -44,8 +53,13 @@ make run-headless   # run without a window, with a serial log
 make run-ssh        # run headless; port 10022 of the host leads to the SSH server
 ```
 
-The first `make iso` also downloads the Rust source and builds the in-OS
-compiler and Cargo, which takes much longer than later builds.
+The first build needs the internet and takes much longer than later ones: it builds the in-OS compiler
+and Cargo, and starts Ristux in a virtual machine that gets Firefox for the image.
+`make update-firefox` gets a newer one.
+
+`make run` starts with a login in the terminal. The user is `alice`, and root is `root`, both without a
+password; the installer asks for a real user. `Ctrl+Alt+F7` or `chvt 7` shows the desktop, and
+`sudo poweroff` turns the computer off.
 
 To build only the kernel, use `cargo build` (debug) or `make build` (release).
 `make check-multiboot` checks that GRUB can load it. The root filesystem is
@@ -70,9 +84,8 @@ The smoke test writes its serial log to `/tmp/ristux-smoke-serial.log`. The
 kernel also tests itself at every boot and prints `Kernel self-test harness
 passed.`
 
-The programs named `*_check` test the kernel from inside the system: `sys_check`,
-`fs_check`, `perm_check`, `proc_check`, `ipc_check`, `tty_check`, `mem_check`,
-`net_check`, and `std_check`. Run them as root. `scripts/break_calls.sh` tests them in
+The programs named `*_check` test the kernel from inside the system, for example `sys_check`,
+`fs_check`, `proc_check`, and `net_check`. Run them as root. `scripts/break_calls.sh` tests them in
 turn: it breaks one system call after the other, and one of them has to fail each time.
 
 ## Source layout
@@ -80,7 +93,8 @@ turn: it breaks one system call after the other, and one of them has to fail eac
 | Path | Contents |
 | --- | --- |
 | `kernel/` | The kernel, including the Multiboot2 boot code |
-| `programs/` | The shell and commands that use the standard library |
+| `terminal/`, `keyboard/` | What the kernel and the desktop share |
+| `programs/` | The shell, commands, the desktop, and the installer, which use the standard library |
 | `userland/` | System tools, linker, and checks, without the standard library |
 | `toolchain/` | Changes to Rust's `std`, `libc`, and Cargo, and programs of others (`ports/`) |
 | `rootfs/` | Files and manifests for the system image |

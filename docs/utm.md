@@ -6,7 +6,7 @@ meant for PCs, but Ristux has not been tried on physical hardware yet.
 | Medium | For | What it does |
 | --- | --- | --- |
 | `build/ristux-usb.img` | 64-bit UEFI, like modern PCs | Runs Ristux from memory, or installs it |
-| `build/ristux-installer.iso` | BIOS | Installs Ristux |
+| `build/ristux-installer.iso` | BIOS | The same |
 | `build/ristux-vm.raw` | UEFI or BIOS | A 4 GiB disk with Ristux already installed |
 
 ## Build
@@ -28,7 +28,7 @@ make vm-blank        # build/ristux-blank.raw, an empty 4 GiB disk
 ## Set Up a UEFI Machine in UTM
 
 1. Create a VM with **Emulate** and **x86_64** architecture, system **Q35**, and
-   at least 4 GiB of memory.
+   at least 2 GiB of memory; 4 GiB are better for compiling and for Firefox.
 2. Keep **UEFI Boot** on.
 3. Add a USB drive and import `build/ristux-usb.img`.
 4. To install, also add an IDE (SATA) or VirtIO disk, such as

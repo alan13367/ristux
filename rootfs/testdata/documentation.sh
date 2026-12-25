@@ -25,7 +25,7 @@ has "man of a part of the shell" "$(man getopts)" "getopts OPTIONS NAME"
 is "help for all" "$(for name in $(compgen -b); do help "$name" >/dev/null 2>&1 || echo "$name"; done)" ""
 is "help" "$(help shift)" "shift: shift [N]
     Drop the first N arguments."
-has "man -k" "$(man -k power_cuts)" "roadmap"
+has "man -k" "$(man -k power_cuts)" "kernel"
 man no_such_thing 2>/dev/null; is "man of nothing" $? 16
 is "help changes nothing" "$(cd /tmp && man touch >/dev/null; ls -- --help 2>/dev/null)" ""
 hint=$(node x.js 2>&1); is "a missing command" $? 127

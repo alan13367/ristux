@@ -2,10 +2,8 @@
 
 Ristux is a general-purpose system whose special strength is coding, by people and
 by the agents that work for them. This document says what that means for the
-operating system. The order of work is in [roadmap.md](roadmap.md#the-agent-track).
-
-Sandboxes exist, apart from their changes and record, and so does a Yawl that runs on
-Ristux. The rest is a design.
+operating system. All parts below are built; [What is missing](#what-is-missing) has the rest, and
+[roadmap.md](roadmap.md) the order of all work.
 
 ## The idea
 
@@ -109,26 +107,11 @@ sandbox, start it in one:
 sandbox run --write . --write ~/.yawl --net all -- yawl
 ```
 
-What it needs from Ristux:
-
-| Need | Today |
-| --- | --- |
-| `std` and `libc` for its calls | Done; `getifaddrs` was the last one that was missing |
-| Memory that is freed, for sessions that last hours | Done |
-| A `git` command | Done: our own, on gix, which Cargo uses too; see [commands.md](commands.md) |
-| `mkfifo` | Done |
-| TCP that survives long streams and lost packets | Done |
-| HTTPS and host names, for providers on the internet | Done, with the same crates as in `curl` |
-| A console with box-drawing characters and more colours | Done |
-
-`ring`, which does its cryptography, contains C and generated assembly. That breaks
-the rule that the default system has no C code. Yawl therefore has the feature
-`graviola`, which uses the same library as `curl`. That has neither C nor a build step
-with assembler, and needs a processor with AVX2. Ristux builds Yawl with it, exactly as
-published on crates.io.
-
-The first version does not need HTTPS: Yawl can use a model on another computer in
-the same network over plain HTTP.
+`ring`, which does the cryptography of Yawl elsewhere, contains C and generated assembly. That breaks
+the rule that the default system has no C code. Yawl therefore has the feature `graviola`, which uses
+the same library as `curl`. That has neither C nor a build step with assembler, and needs a processor
+with AVX2. Ristux builds Yawl with it, exactly as published on crates.io.
+`scripts/quick_fixture.sh yawl` lets it work with a stand-in for a model.
 
 ### 3. A model service
 
@@ -233,9 +216,6 @@ interface. Done, except for a way back after a change.
   programs. Users see only their own. A command that is missing here says what to use
   instead; `/usr/share/ristux/missing-commands` has the list.
 
-`md`, `man`, `/etc/AGENTS.md`, `crashes`, and the hints are done. More commands with `--json`
-belong to part 4.
-
 ### 6. Work that goes on without you
 
 - **Virtual consoles**, so that an agent works on one and the user on another.
@@ -259,13 +239,40 @@ belong to part 4.
   usual configurations work.
 - **Watching files** (`inotify`), so that nobody has to read everything again.
 
+## Checks
+
+What each part has to show, and what tests it:
+
+| Part | Check | Test |
+| --- | --- | --- |
+| Commands | Hundreds of ordinary command lines give the same output as on Debian | `commands` |
+| Sandboxes | A program that tries to escape, by `setsid`, setuid programs, symbolic links, open descriptors, or using up memory and processes, reaches nothing outside, and nothing of it is left after the end | `sandboxes` |
+| Changes | Two agents change the same project at the same time. Applying one and dropping the other gives exactly the files of the first. 7,200 random operations gave the same results in a layer as in a real directory. | `sandboxes` |
+| Models | A program uses a model in a sandbox without network, and cannot find the key of a provider | `models` |
+| Control | An agent changes the network after the user agreed, and cannot do so, or answer the question itself, without that | `requests` |
+| Work without you | A task goes on after the connection was cut | `sessions`, `ssh` |
+
+The tests are names for `scripts/quick_fixture.sh`.
+
+## What is missing
+
+1. **`cargo test`**, so that an agent can check its own work in Rust; see [toolchain.md](toolchain.md).
+   *Check:* inside Ristux, Yawl finds and fixes a planted bug in a small Cargo project, and the
+   project's tests pass afterwards.
+2. **A way back** after a change that `request` allowed.
+3. **For sandboxes:** a share of the processors, lists of addresses for the network, and own ports for
+   UDP.
+4. **Prices of models**, so that a budget can be an amount of money.
+5. **A test of `/etc/AGENTS.md`**: an agent that knows only this file answers a fixed list of questions
+   about the running system correctly.
+
 ## Not planned
 
 - A model in the kernel, or one that every program depends on. Without a model, Ristux
   is a complete system.
 - A shell that guesses commands from sentences. That is what Yawl is for.
 - A new protocol for agents, where HTTP, JSON, or MCP will do.
-- Training, and GPU drivers.
+- Training of models.
 
 ## Decisions
 
@@ -275,7 +282,6 @@ belong to part 4.
 2. **Yawl runs its commands in a sandbox by default.** They can write to the project, to
    temporary files, and to what Cargo keeps, and changes to the project apply at once. A layer that is looked at
    first is used when asked for.
-3. **No exception for `ring`.** Yawl gets a cryptography provider without C code before it
-   ships with Ristux.
+3. **No exception for `ring`.** Yawl has a cryptography provider without C code.
 4. **Logging in opens a shell.** Yawl is a command, and a user can choose it as their login
    program in `/etc/passwd`, like any other shell.
