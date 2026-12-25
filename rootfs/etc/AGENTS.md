@@ -32,6 +32,8 @@ different. People can read it, too.
   small Rust program.
 - **`apt`, `dnf`, and `brew`.** `pkg` lists what is installed, but there is no server with more.
 - **`docker`.** Use `sandbox`.
+- **A browser.** `xdg-open ADDRESS` shows a link with a QR code, so that people can open it on
+  their phone. `curl` fetches pages.
 - **`cargo test`** does not work yet, because programs cannot unwind after a panic. Write
   checks as a program that ends with a status, and run that. Cargo cannot use crates.io yet,
   either: use `path` dependencies or `--offline` with what is there.

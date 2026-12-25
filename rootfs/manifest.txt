@@ -123,6 +123,7 @@ file /bin/notify-send ../build/programs/out/notify-send
 file /bin/settings ../build/programs/out/settings
 file /bin/files ../build/programs/out/files
 file /bin/pictures ../build/programs/out/pictures
+file /bin/xdg-open ../build/programs/out/xdg-open
 link /bin/git-receive-pack git
 link /bin/git-upload-pack git
 link /bin/gunzip gzip
@@ -394,6 +395,7 @@ package notify-send 0.1.0 /bin/notify-send
 package settings 0.1.0 /bin/settings
 package files 0.1.0 /bin/files
 package pictures 0.1.0 /bin/pictures
+package xdg-open 0.1.0 /bin/xdg-open
 package ssh 0.1.0 /bin/ssh
 package sshd 0.1.0 /bin/sshd
 package scp 0.1.0 /bin/scp

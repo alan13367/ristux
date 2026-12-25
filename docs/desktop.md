@@ -153,6 +153,9 @@ Each one works alone, has its tests, and leaves a system that can be used.
    - `settings`: colors, sizes, the background, the panel, the mouse, and sound.
    - `files`: copies, moves, renames, and deletes, with a trash as other desktops have it.
    - `pictures`: PNG and JPEG files, and the arrow keys for those beside it.
+   - `xdg-open`: opens a file with the program for its kind, as on other systems. There is no
+     browser, so an address appears with a QR code for the camera of a phone: in a window on the
+     desktop, and as text in a terminal without one. This is how programs log in, such as `yawl`.
    *Check:* `scripts/quick_fixture.sh shell`, and the panels in `desktop_check`.
 6. **The way in.** Done: a login with windows, the desktop while trying the system from a stick, and
    the question of the installer what comes first.

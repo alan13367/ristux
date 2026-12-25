@@ -755,6 +755,8 @@ case "$SCENARIO" in
     ;;
   desktop)
     # The compositor with a program that checks it, and then with one that a user works with.
+    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.2}"
+    TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-240}"
     COMMANDS=(
       "seat -f alice /bin/desktop /bin/desktop_check" "__expect  passed, " "__prompt"
       "seat -f alice /bin/desktop /bin/desktop_check show" "__expect desktop_check: two windows"
@@ -842,6 +844,9 @@ case "$SCENARIO" in
     ;;
   shell)
     # The panel, the launcher, the settings, and the files, as a user has them.
+    # A message has to come after another window has opened, so this is not free to change.
+    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1.5}"
+    TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-400}"
     COMMANDS=(
       "touch /tmp/said; chmod 666 /tmp/said; tail -f /tmp/said &"
       "echo first1 > /tmp/p; echo first1 >> /tmp/p; passwd alice < /tmp/p"
@@ -910,6 +915,27 @@ case "$SCENARIO" in
       "ps | grep -cE '[p]anel|[l]auncher|[t]erminal'" "__prompt"
     )
     EXPECTS=("^the desktop ended with 0$" "^0$" "^1$")
+    ;;
+  links)
+    # Links have a window with a code for phones, because there is no browser. Files have a program.
+    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.2}"
+    TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-240}"
+    COMMANDS=(
+      # Without a desktop, the terminal shows the link, but only if somebody can see it.
+      "xdg-open https://example.org/there" "__prompt"
+      "xdg-open https://example.org | cat; echo \"no desktop: \${PIPESTATUS[0]}\"" "__prompt"
+      "xdg-open \$'https://a/\\e[2J'; echo \"control: \$?\"" "__prompt"
+      "touch /tmp/said; chmod 666 /tmp/said; tail -f /tmp/said &"
+      "seat -f alice" "__wait 4" "__sendkey ctrl-alt-t" "__wait 2"
+      "say() { echo \"\$@\" >> /tmp/said; }"
+      "links() { say \"\$1: \$(pgrep -cf xdg-open.--window) \$(pgrep -cx edit)\"; }"
+      "xdg-open 'https://example.org/device?a=b'; sleep 1; links link" "__expect link: 1 0"
+      "__sendkey esc" "__wait 0.5" "links closed" "__expect closed: 0 0"
+      "xdg-open none.png; say status \$?" "__expect status 2"
+      "echo text > note.txt; xdg-open note.txt; sleep 1; links file" "__expect file: 0 1"
+      "__sendkey alt-f4" "__wait 0.5" "__sendkey ctrl-alt-backspace" "__prompt"
+    )
+    EXPECTS=("^https://example.org/there$" "^no desktop: 3$" "^control: 1$")
     ;;
   shutdown-timer)
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-2}"
@@ -1536,7 +1562,9 @@ panicked_in() {
   grep "kernel panic" "$1" 2>/dev/null | grep -Eqv "${PANIC:-^$}"
 }
 
-has_panicked() {
+# Whether nothing can come anymore.
+is_over() {
+  [[ -e "$CURRENT_LOG.late" ]] && return 0
   if panicked_in "$CURRENT_LOG"; then
     echo "quick_fixture: kernel panic in $CURRENT_LOG" >&2
     return 0
@@ -1563,7 +1591,7 @@ wait_for_serial() {
     if [[ -f "$CURRENT_LOG" ]] && has_text "$pattern" "$CURRENT_LOG"; then
       return 0
     fi
-    has_panicked && return 1
+    is_over && return 1
     sleep 0.1
     ((elapsed += 1))
   done
@@ -1581,7 +1609,7 @@ wait_for_prompt() {
       perl -0ne 's/(keyboard scancode|Network:|USB |Disk ).*\n//g; exit !/[\$#] \z/'; then
       return 0
     fi
-    has_panicked && return 1
+    is_over && return 1
     sleep 0.1
     ((elapsed += 1))
   done
@@ -1678,7 +1706,7 @@ run_machine() {
   CURRENT_LOG="$1"
   shift
   local failed="$CURRENT_LOG.failed"
-  rm -f "$CURRENT_LOG" "$failed"
+  rm -f "$CURRENT_LOG" "$failed" "$CURRENT_LOG.late"
   (
     if ! send_commands "$@"; then
       : >"$failed"
@@ -1693,6 +1721,7 @@ run_machine() {
     sleep "$TIMEOUT_SECONDS"
     if kill -0 "$qemu_pid" 2>/dev/null; then
       echo "quick_fixture: timed out after ${TIMEOUT_SECONDS}s" >&2
+      : >"$CURRENT_LOG.late"
       kill "$qemu_pid" 2>/dev/null || true
     fi
   ) &
@@ -1700,7 +1729,7 @@ run_machine() {
   wait "$qemu_pid" || status=$?
   kill "$watchdog_pid" 2>/dev/null || true
   wait "$watchdog_pid" 2>/dev/null || true
-  rm -f "$CURRENT_LOG.monitor"
+  rm -f "$CURRENT_LOG.monitor" "$CURRENT_LOG.late"
   if (( status != 0 )); then
     echo "quick_fixture: qemu exited with $status; see $CURRENT_LOG" >&2
     exit "$status"
