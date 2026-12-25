@@ -1,0 +1,437 @@
+//! `ioctl` for `/dev/dri/card0`, with the numbers and structures of Linux.
+//!
+//! Lists work in two steps there: a program first asks for the counts, and then again with
+//! memory for so many entries.
+
+use alloc::vec::Vec;
+
+use super::{EACCES, EINTR, EINVAL, ENOENT, EOPNOTSUPP, files};
+use crate::{
+    console::{
+        self,
+        picture::{self, Area},
+    },
+    drivers::display::{CONNECTOR, CRTC, Display, ENCODER, LONGEST},
+    fs::{File, special::Special},
+    memory::uaccess,
+    sched::{self, Event},
+};
+
+const KIND: u64 = b'd' as u64;
+/// Pictures in a second, which the thread of the console keeps to.
+const REFRESH: u32 = 60;
+const MODE_SIZE: usize = 68;
+/// Formats with blue, green, red, and a byte that is ignored, also if it is for transparency.
+const FORMATS: [u32; 2] = [u32::from_le_bytes(*b"XR24"), u32::from_le_bytes(*b"AR24")];
+
+/// The structure of a request, which goes back to the program afterwards.
+struct Request<const N: usize> {
+    addr: usize,
+    bytes: [u8; N],
+}
+
+impl<const N: usize> Request<N> {
+    fn read(addr: usize) -> Result<Self, i64> {
+        let bytes = uaccess::read_array(addr)?;
+        Ok(Self { addr, bytes })
+    }
+
+    fn get(&self, at: usize) -> u32 {
+        let bytes = self.bytes[at..at + 4].try_into();
+        u32::from_le_bytes(bytes.expect("four bytes"))
+    }
+
+    fn get_long(&self, at: usize) -> u64 {
+        u64::from(self.get(at)) | u64::from(self.get(at + 4)) << 32
+    }
+
+    fn set(&mut self, at: usize, value: u32) {
+        self.bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn set_long(&mut self, at: usize, value: u64) {
+        self.bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// Gives a list to the program if it has room for all of it, and says how long it is.
+    fn list(&mut self, pointer: usize, count: usize, entries: &[u32]) -> Result<(), i64> {
+        let room = self.get(count) as usize;
+        if room >= entries.len() && !entries.is_empty() {
+            let bytes: Vec<u8> = entries.iter().flat_map(|it| it.to_le_bytes()).collect();
+            uaccess::write_bytes(self.get_long(pointer) as usize, &bytes)?;
+        }
+        self.set(count, entries.len() as u32);
+        Ok(())
+    }
+
+    /// Gives a text to the program as far as it has room, and says how long it is.
+    fn text(&mut self, len: usize, text: &str) -> Result<(), i64> {
+        let room = usize::try_from(self.get_long(len)).unwrap_or(usize::MAX);
+        let part = &text.as_bytes()[..room.min(text.len())];
+        let pointer = self.get_long(len + 8) as usize;
+        if !part.is_empty() && pointer != 0 {
+            uaccess::write_bytes(pointer, part)?;
+        }
+        self.set_long(len, text.len() as u64);
+        Ok(())
+    }
+
+    fn write(self) -> Result<u64, i64> {
+        uaccess::write_bytes(self.addr, &self.bytes)?;
+        Ok(0)
+    }
+}
+
+/// Answers a request about the screen, or gives nothing if the file is another one.
+pub(super) fn ioctl(file: &File, request: u64, argp: usize) -> Option<Result<u64, i64>> {
+    let Some(Special::Display(display)) = file.special() else {
+        return None;
+    };
+    (request >> 8 & 0xff == KIND).then(|| answer(display, request, argp))
+}
+
+fn answer(display: &Display, request: u64, argp: usize) -> Result<u64, i64> {
+    match request {
+        0xc040_6400 => version(argp),
+        0xc010_640c => capability(argp),
+        // Those for planes and for changes of everything at once.
+        0x4010_640d => Err(EOPNOTSUPP),
+        0x641e => picture::become_master(display.console, display.id)
+            .map(|()| 0)
+            .map_err(files::errno),
+        0x641f => picture::leave(display.console, display.id)
+            .then_some(0)
+            .ok_or(EINVAL),
+        // The second is for any buffer, and there is only one kind.
+        0xc004_64b4 | 0x4008_6409 => {
+            let name = u32::from_le_bytes(uaccess::read_array(argp)?);
+            display.remove_buffer(name).then_some(0).ok_or(EINVAL)
+        }
+        0xc020_64b2 => create_buffer(display, argp),
+        0xc010_64b3 => {
+            let mut request = Request::<16>::read(argp)?;
+            let name = request.get(0);
+            if !display.has_buffer(name) {
+                return Err(ENOENT);
+            }
+            request.set_long(8, u64::from(name) << 32);
+            request.write()
+        }
+        0xc040_64a0 => resources(display, argp),
+        0xc014_64a6 => {
+            let mut request = Request::<20>::read(argp)?;
+            if request.get(0) != ENCODER {
+                return Err(ENOENT);
+            }
+            // Its kind, the part that feeds it, and which ones could.
+            for (at, value) in [(4, 0), (8, CRTC), (12, 1), (16, 1)] {
+                request.set(at, value);
+            }
+            request.write()
+        }
+        0xc050_64a7 => connector(argp),
+        0xc068_64a1 => {
+            let mut request = Request::<104>::read(argp)?;
+            if request.get(12) != CRTC {
+                return Err(ENOENT);
+            }
+            let shown = display.shown();
+            let (framebuffer, left, top) = shown.unwrap_or_default();
+            request.set(16, framebuffer);
+            request.set(20, left as u32);
+            request.set(24, top as u32);
+            request.set(28, 0);
+            request.set(32, shown.is_some().into());
+            let mode = shown.map_or([0; MODE_SIZE], |_| mode());
+            request.bytes[36..].copy_from_slice(&mode);
+            request.write()
+        }
+        0xc068_64a2 => set_crtc(display, argp),
+        0xc01c_64ae => {
+            let mut request = Request::<28>::read(argp)?;
+            if request.get(16) != 32 || !matches!(request.get(20), 24 | 32) {
+                return Err(EINVAL);
+            }
+            let sizes = [request.get(4), request.get(8), request.get(12), 0];
+            let name = display.add_framebuffer(request.get(24), sizes);
+            request.set(0, name.map_err(files::errno)?);
+            request.write()
+        }
+        0xc068_64b8 => {
+            let mut request = Request::<104>::read(argp)?;
+            // Neither flags nor more than one buffer
+            if !FORMATS.contains(&request.get(12))
+                || request.get(16) != 0
+                || [24, 28, 32].iter().any(|at| request.get(*at) != 0)
+            {
+                return Err(EINVAL);
+            }
+            let sizes = [4, 8, 36, 52].map(|at| request.get(at));
+            let name = display.add_framebuffer(request.get(20), sizes);
+            request.set(0, name.map_err(files::errno)?);
+            request.write()
+        }
+        0xc004_64af => {
+            let name = u32::from_le_bytes(uaccess::read_array(argp)?);
+            display
+                .remove_framebuffer(name)
+                .map(|()| 0)
+                .map_err(files::errno)
+        }
+        0xc018_64b0 => flip(display, argp),
+        0xc018_64b1 => update(display, argp),
+        // There are no planes besides the one for the picture.
+        0xc010_64b5 => {
+            let mut request = Request::<16>::read(argp)?;
+            request.list(0, 8, &[])?;
+            request.write()
+        }
+        0xc020_64b9 => {
+            let mut request = Request::<32>::read(argp)?;
+            if !(CRTC..=CONNECTOR).contains(&request.get(20)) {
+                return Err(ENOENT);
+            }
+            request.set(16, 0);
+            request.write()
+        }
+        0xc040_64aa | 0xc010_64ac | 0xc020_64b6 => Err(ENOENT),
+        _ => Err(EINVAL),
+    }
+}
+
+fn version(argp: usize) -> Result<u64, i64> {
+    let mut request = Request::<64>::read(argp)?;
+    request.set(0, 1);
+    request.set(4, 0);
+    request.set(8, 0);
+    request.text(16, "ristux")?;
+    request.text(32, "0")?;
+    request.text(48, "The screen of the firmware")?;
+    request.write()
+}
+
+fn capability(argp: usize) -> Result<u64, i64> {
+    let mut request = Request::<16>::read(argp)?;
+    let value = match request.get_long(0) {
+        // Buffers in memory, times since the start of the computer, and the part of the screen in
+        // each event
+        0x1 | 0x6 | 0x12 => 1,
+        // The bits of the best format
+        0x3 => 24,
+        // The largest pointer that the hardware draws, which is none
+        0x8 | 0x9 => 64,
+        0x2 | 0x4 | 0x5 | 0x7 | 0x10 | 0x11 | 0x13 | 0x14 | 0x15 => 0,
+        _ => return Err(EINVAL),
+    };
+    request.set_long(8, value);
+    request.write()
+}
+
+fn create_buffer(display: &Display, argp: usize) -> Result<u64, i64> {
+    let mut request = Request::<32>::read(argp)?;
+    let [height, width, bits, flags] = [0, 4, 8, 12].map(|at| request.get(at) as usize);
+    let sizes = 1..=LONGEST;
+    if !sizes.contains(&width)
+        || !sizes.contains(&height)
+        || !matches!(bits, 8 | 16 | 24 | 32)
+        || flags != 0
+    {
+        return Err(EINVAL);
+    }
+    let pitch = (width * bits / 8).next_multiple_of(64);
+    let size = (pitch * height).next_multiple_of(4096);
+    let name = display.add_buffer(size).map_err(files::errno)?;
+    request.set(16, name);
+    request.set(20, pitch as u32);
+    request.set_long(24, size as u64);
+    let result = request.write();
+    if result.is_err() {
+        display.remove_buffer(name);
+    }
+    result
+}
+
+fn screen_size() -> (usize, usize) {
+    console::surface().map_or((0, 0), |surface| (surface.width, surface.height))
+}
+
+/// The only mode. Its times are made up, because the firmware does not tell them.
+fn mode() -> [u8; MODE_SIZE] {
+    const PREFERRED: u32 = 1 << 3;
+    const DRIVER: u32 = 1 << 6;
+    let (width, height) = screen_size();
+    let mut mode = [0; MODE_SIZE];
+    let clock = (width * height) as u64 * u64::from(REFRESH) / 1000;
+    mode[..4].copy_from_slice(&(clock as u32).to_le_bytes());
+    for (at, value) in [(4, width), (6, width), (8, width), (10, width)]
+        .into_iter()
+        .chain([(14, height), (16, height), (18, height), (20, height)])
+    {
+        mode[at..at + 2].copy_from_slice(&(value as u16).to_le_bytes());
+    }
+    mode[24..28].copy_from_slice(&REFRESH.to_le_bytes());
+    mode[32..36].copy_from_slice(&(PREFERRED | DRIVER).to_le_bytes());
+    let name = alloc::format!("{width}x{height}");
+    mode[36..36 + name.len()].copy_from_slice(name.as_bytes());
+    mode
+}
+
+fn resources(display: &Display, argp: usize) -> Result<u64, i64> {
+    let mut request = Request::<64>::read(argp)?;
+    request.list(0, 32, &display.framebuffers())?;
+    request.list(8, 36, &[CRTC])?;
+    request.list(16, 40, &[CONNECTOR])?;
+    request.list(24, 44, &[ENCODER])?;
+    let (width, height) = screen_size();
+    for (at, value) in [(48, width), (52, LONGEST), (56, height), (60, LONGEST)] {
+        request.set(at, value as u32);
+    }
+    request.write()
+}
+
+fn connector(argp: usize) -> Result<u64, i64> {
+    const CONNECTED: u32 = 1;
+    const UNKNOWN: u32 = 1;
+    let mut request = Request::<80>::read(argp)?;
+    if request.get(48) != CONNECTOR {
+        return Err(ENOENT);
+    }
+    if request.get(32) >= 1 {
+        uaccess::write_bytes(request.get_long(8) as usize, &mode())?;
+    }
+    request.set(32, 1);
+    request.set(36, 0);
+    request.list(0, 40, &[ENCODER])?;
+    // Nobody knows how large it is, so this is for 96 pixels in an inch.
+    let (width, height) = screen_size();
+    let millimeters = |pixels: usize| (pixels * 254 / 960) as u32;
+    let values = [
+        (44, ENCODER),
+        (52, 0),
+        (56, 1),
+        (60, CONNECTED),
+        (64, millimeters(width)),
+        (68, millimeters(height)),
+        (72, UNKNOWN),
+        (76, 0),
+    ];
+    for (at, value) in values {
+        request.set(at, value);
+    }
+    request.write()
+}
+
+/// Waits until the screen shows a change. That is soon, or not at all while another console is
+/// in front.
+fn wait(display: &Display, wanted: u64) -> Result<u64, i64> {
+    let events = [Event::Special(display.id), Event::Terminal];
+    sched::wait_for(&events, None, || {
+        picture::is_shown(display.console, display.id, wanted).then_some(0)
+    })
+    .map_err(|_| EINTR)
+}
+
+fn check_master(display: &Display) -> Result<(), i64> {
+    picture::is_master(display.console, display.id)
+        .then_some(())
+        .ok_or(EACCES)
+}
+
+fn set_crtc(display: &Display, argp: usize) -> Result<u64, i64> {
+    const SAME_FRAMEBUFFER: u32 = u32::MAX;
+    let request = Request::<104>::read(argp)?;
+    check_master(display)?;
+    if request.get(12) != CRTC {
+        return Err(ENOENT);
+    }
+    let count = request.get(8);
+    if request.get(32) == 0 {
+        if count != 0 {
+            return Err(EINVAL);
+        }
+        let wanted = picture::show(display.console, display.id, None).map_err(files::errno)?;
+        return wait(display, wanted);
+    }
+    let (width, height) = screen_size();
+    let size = |at: usize| {
+        usize::from(u16::from_le_bytes([
+            request.bytes[at],
+            request.bytes[at + 1],
+        ]))
+    };
+    if count != 1 || (size(36 + 4), size(36 + 14)) != (width, height) {
+        return Err(EINVAL);
+    }
+    let connector = uaccess::read_array(request.get_long(0) as usize)?;
+    if u32::from_le_bytes(connector) != CONNECTOR {
+        return Err(ENOENT);
+    }
+    let framebuffer = match request.get(16) {
+        SAME_FRAMEBUFFER => {
+            picture::current(display.console, display.id)
+                .ok_or(EINVAL)?
+                .0
+        }
+        name => display.framebuffer(name).map_err(files::errno)?,
+    };
+    let (left, top) = (request.get(20) as usize, request.get(24) as usize);
+    if left + width > framebuffer.width || top + height > framebuffer.height {
+        return Err(files::errno(crate::fs::VfsError::NoSpace));
+    }
+    let picture = Some((framebuffer, left, top));
+    let wanted = picture::show(display.console, display.id, picture).map_err(files::errno)?;
+    wait(display, wanted)
+}
+
+fn flip(display: &Display, argp: usize) -> Result<u64, i64> {
+    const EVENT: u32 = 1;
+    let request = Request::<24>::read(argp)?;
+    check_master(display)?;
+    if request.get(8) & !EVENT != 0 || request.get(12) != 0 {
+        return Err(EINVAL);
+    }
+    if request.get(0) != CRTC {
+        return Err(ENOENT);
+    }
+    let user_data = (request.get(8) & EVENT != 0).then(|| request.get_long(16));
+    display
+        .flip(request.get(4), user_data)
+        .map(|()| 0)
+        .map_err(files::errno)
+}
+
+fn update(display: &Display, argp: usize) -> Result<u64, i64> {
+    /// These say that the areas come in pairs, or that they get one color. Each is still an area
+    /// that is new.
+    const HINTS: u32 = 3;
+    const MOST: usize = 256;
+    let request = Request::<24>::read(argp)?;
+    check_master(display)?;
+    let framebuffer = display.framebuffer(request.get(0)).map_err(files::errno)?;
+    let (count, pointer) = (request.get(12) as usize, request.get_long(16) as usize);
+    if request.get(4) & !HINTS != 0 || count > MOST || (count == 0) != (pointer == 0) {
+        return Err(EINVAL);
+    }
+    let areas: Vec<Area> = match count {
+        0 => alloc::vec![framebuffer.whole()],
+        _ => {
+            let bytes = uaccess::read_vec(pointer, count * 8)?;
+            bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|clip| {
+                    let side = |at: usize| u16::from_le_bytes([clip[at], clip[at + 1]]).into();
+                    Area {
+                        left: side(0),
+                        top: side(2),
+                        right: side(4),
+                        bottom: side(6),
+                    }
+                })
+                .collect()
+        }
+    };
+    let wanted = picture::update(display.console, display.id, &framebuffer, &areas);
+    wait(display, wanted.map_err(files::errno)?)
+}

@@ -2,7 +2,7 @@
 
 What it should be is in the [roadmap](roadmap.md#desktop): customisable like KDE, light, fast, and
 robust, with the terminal as a complete system beside it. This is how it gets there. Only the
-virtual consoles are built yet.
+virtual consoles and the screen for programs are built yet.
 
 ## The parts
 
@@ -57,7 +57,7 @@ Each one works alone, has its tests, and leaves a system that can be used.
 1. **Virtual consoles.** Done. Six terminals, each with its own grid, line editing, and session.
    *Check:* a program that writes to one in the background shows nothing on the others, and
    signals and hangups reach only their own session.
-2. **The screen for programs:** `/dev/dri/card0`, and input that follows the console in front.
+2. **The screen for programs.** Done, except the seat program: `/dev/dri/card0`, and input that follows the console in front.
    *Check:* a test program draws a picture that a screenshot confirms, the terminal comes back
    unchanged, and it also does so when the program is stopped, hangs, or is killed.
 3. **The compositor** with one program, then windows, pointer, keyboard layouts, and the clipboard.

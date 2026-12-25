@@ -1116,6 +1116,7 @@ impl Vfs {
             NodeKind::Device(DeviceKind::Sound(device)) => {
                 return Err(VfsError::IsSound(device));
             }
+            NodeKind::Device(DeviceKind::Display) => return Err(VfsError::IsDisplay),
             NodeKind::Device(DeviceKind::Tty) => match options.terminal {
                 Some(Terminal::Console(number)) => {
                     Object::Node(node, NodeKind::Device(DeviceKind::Virtual(number)))
@@ -1454,7 +1455,7 @@ impl Vfs {
             | DeviceKind::Sound(_) => Err(VfsError::Invalid),
             DeviceKind::Null
             | DeviceKind::Serial
-            | DeviceKind::Framebuffer
+            | DeviceKind::Display
             | DeviceKind::Ptmx
             | DeviceKind::PtySlave(_) => Ok(0),
         }
@@ -1549,10 +1550,6 @@ impl Vfs {
                 });
                 Ok(input.len())
             }
-            DeviceKind::Framebuffer => {
-                crate::console::write_pixels(input);
-                Ok(input.len())
-            }
             DeviceKind::Block(device) => {
                 let count = clip(device, offset, input.len());
                 if count == 0 && !input.is_empty() {
@@ -1575,6 +1572,7 @@ impl Vfs {
             | DeviceKind::Keyboard
             | DeviceKind::Input(_)
             | DeviceKind::Sound(_)
+            | DeviceKind::Display
             | DeviceKind::Ptmx
             | DeviceKind::PtySlave(_) => Err(VfsError::Invalid),
         }
@@ -2026,7 +2024,7 @@ fn device_metadata(kind: DeviceKind) -> FileMetadata {
         | DeviceKind::Front
         | DeviceKind::Keyboard
         | DeviceKind::Input(_)
-        | DeviceKind::Framebuffer => 0o600,
+        | DeviceKind::Display => 0o600,
         // A log that everyone may add to.
         DeviceKind::Serial => 0o622,
         _ => 0o666,
@@ -2103,6 +2101,10 @@ fn set_up(vfs: &mut Vfs, initrd: &Initrd) -> FsResult<()> {
     vfs.nameless = Some(vfs.add_mount(memory_mount("memfd", 0o700)));
     vfs.ensure_directory("/dev/pts")?;
     vfs.ensure_directory("/dev/input")?;
+    vfs.ensure_directory("/dev/dri")?;
+    let (devices, dir) = vfs.devices("/dev/dri")?;
+    let kind = DeviceKind::Display;
+    devices.add_device(dir, "card0", device_metadata(kind), kind)?;
     let (devices, dir) = vfs.devices("/dev")?;
     for (name, kind) in [
         ("null", DeviceKind::Null),
@@ -2115,7 +2117,6 @@ fn set_up(vfs: &mut Vfs, initrd: &Initrd) -> FsResult<()> {
         ("tty", DeviceKind::Tty),
         ("tty0", DeviceKind::Front),
         ("ptmx", DeviceKind::Ptmx),
-        ("fb0", DeviceKind::Framebuffer),
     ] {
         devices.add_device(dir, name, device_metadata(kind), kind)?;
     }
@@ -2262,7 +2263,12 @@ pub fn open(at: At, options: OpenOptions, user: Credentials) -> FsResult<File> {
     match with_vfs(|vfs| vfs.open(at, options, user)) {
         Err(VfsError::IsOpen(place)) => open_again(place, options),
         Err(VfsError::IsInput(number)) => {
-            let reader = drivers::input::open(number)?;
+            // Those that belong to no console hear everything.
+            let console = match process::file_context().terminal {
+                Some(Terminal::Console(number)) => Some(number),
+                _ => None,
+            };
+            let reader = drivers::input::open(number, console)?;
             Ok(File::from_special(Special::Input(reader), options.flags))
         }
         Err(VfsError::IsSound(device)) => {
@@ -2276,7 +2282,19 @@ pub fn open(at: At, options: OpenOptions, user: Credentials) -> FsResult<File> {
                 options.flags,
             ))
         }
+        Err(VfsError::IsDisplay) => {
+            let display = drivers::display::open(current_console())?;
+            Ok(File::from_special(Special::Display(display), options.flags))
+        }
         result => result.map(File::new),
+    }
+}
+
+/// The console of the current process, or the one in front if it has none.
+fn current_console() -> usize {
+    match process::file_context().terminal {
+        Some(Terminal::Console(number)) => number,
+        _ => console::front(),
     }
 }
 
@@ -2929,6 +2947,7 @@ fn describe(file: &File) -> FsResult<String> {
         NodeKind::Device(DeviceKind::Input(number)) if file.special().is_some() => {
             return Ok(format!("/dev/input/event{number}"));
         }
+        NodeKind::Device(DeviceKind::Display) => return Ok(String::from("/dev/dri/card0")),
         NodeKind::Device(DeviceKind::Sound(device)) => {
             return Ok(format!("/dev/{}", device.name()));
         }

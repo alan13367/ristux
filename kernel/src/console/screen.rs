@@ -72,6 +72,18 @@ impl Screen {
         }
     }
 
+    pub fn surface(&self) -> Option<Surface> {
+        match &self.output {
+            Output::Pixels { surface, .. } => Some(*surface),
+            Output::Text => None,
+        }
+    }
+
+    /// The next call of `draw_row` draws everything, because something else was on the screen.
+    pub fn forget(&mut self) {
+        self.shown.fill(None);
+    }
+
     pub fn description(&self) -> String {
         match &self.output {
             Output::Pixels { surface, font, .. } => format!(
@@ -134,15 +146,6 @@ impl Screen {
                     let place = (left + column * font.width, top + row * font.height);
                     draw(surface, font, place, character, &cell, cursor);
                 }
-            }
-        }
-    }
-
-    pub fn write_pixels(&self, bytes: &[u8]) {
-        if let Output::Pixels { surface, .. } = &self.output {
-            for (index, color) in bytes.as_chunks::<3>().0.iter().take(64).enumerate() {
-                let color = u32::from_be_bytes([0, color[0], color[1], color[2]]);
-                surface.draw_row(index % 16, index / 16, 1, 1, [color; 2]);
             }
         }
     }

@@ -45,6 +45,9 @@ const RELATIVE: u16 = 2;
 const ABSOLUTE: u16 = 3;
 const KEY_A: u16 = 30;
 const KEY_B: u16 = 48;
+const KEY_C: u16 = 46;
+const KEY_CTRL: u16 = 29;
+const KEY_ALT: u16 = 56;
 const KEY_ENTER: u16 = 28;
 const BUTTON_LEFT: u16 = 0x110;
 const WHEEL: u16 = 8;
@@ -404,6 +407,20 @@ fn check_events(checks: &mut Checks) {
     checks.that(
         &format!("it repeats {repeats} times"),
         !is_usb || (5..40).contains(&repeats),
+    );
+
+    // Nobody can keep the keyboard from switching, and what is typed elsewhere stays there.
+    ask_for("another console");
+    let events = changes(&keyboard.wait_for(KEY, KEY_C, 0));
+    let last = |code: u16| {
+        let mut of_key = events.iter().rev().filter(|event| event.1 == code);
+        of_key.next().map(|event| event.2)
+    };
+    checks.that(
+        &format!("nothing from another console {events:?}"),
+        last(KEY_A).is_none()
+            && [KEY_CTRL, KEY_ALT].map(last) == [Some(0); 2]
+            && events.contains(&(KEY, KEY_C, 1)),
     );
 }
 

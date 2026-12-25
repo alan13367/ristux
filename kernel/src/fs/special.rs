@@ -1,5 +1,5 @@
 //! Open files that are nowhere in the tree of files: sockets, counters, timers, signals,
-//! lists of watched files, and the devices for input and sound.
+//! lists of watched files, and the devices for input, sound, and the screen.
 
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -9,7 +9,7 @@ use super::{
     timer::Timer, watch::Watch,
 };
 use crate::{
-    drivers::input::Reader,
+    drivers::{display::Display, input::Reader},
     net::{socket, unix},
     process::SignalFile,
     sched::Event,
@@ -27,6 +27,7 @@ pub enum Special {
     Signals(Arc<SignalFile>),
     Input(Arc<Reader>),
     Sound(Arc<SoundFile>, SoundDevice),
+    Display(Arc<Display>),
 }
 
 /// A number for something that threads wait for with `Event::Special`.
@@ -44,6 +45,7 @@ impl Special {
             Self::Signals(signals) => signals.read(output),
             Self::Input(reader) => reader.read(output),
             Self::Sound(file, _) => file.read(output),
+            Self::Display(display) => display.read(output),
             // The system calls use the functions of sockets.
             Self::Internet(_) | Self::Unix(_) | Self::Watch(_) => Err(VfsError::Invalid),
         }
@@ -67,6 +69,7 @@ impl Special {
             Self::Signals(signals) => signals.poll(),
             Self::Input(reader) => reader.poll(),
             Self::Sound(file, _) => file.poll(),
+            Self::Display(display) => display.poll(),
             Self::Watch(watch) => PollReady {
                 read: watch.has_ready(),
                 ..PollReady::default()
@@ -85,6 +88,7 @@ impl Special {
             Self::Signals(signals) => signals.add_events(events),
             Self::Input(reader) => events.push(Event::Special(reader.id)),
             Self::Sound(file, _) => file.add_events(events),
+            Self::Display(display) => events.push(Event::Special(display.id)),
             Self::Watch(watch) => watch.add_events(events),
         }
     }
@@ -106,6 +110,7 @@ impl Special {
             Self::Internet(_) | Self::Unix(_) => NodeKind::Socket,
             Self::Input(reader) => NodeKind::Device(DeviceKind::Input(reader.source.number)),
             Self::Sound(_, device) => NodeKind::Device(DeviceKind::Sound(*device)),
+            Self::Display(_) => NodeKind::Device(DeviceKind::Display),
             _ => NodeKind::Fifo,
         }
     }

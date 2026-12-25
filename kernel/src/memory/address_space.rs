@@ -97,6 +97,30 @@ impl SharedMemory {
         }))
     }
 
+    /// Reads whole numbers from a position that can be divided by 4. Pages that nobody has used
+    /// yet are zero. Programs may write at the same time.
+    pub fn read(&self, mut offset: usize, mut output: &mut [u32]) {
+        while !output.is_empty() {
+            let count = output.len().min((FRAME_SIZE - offset % FRAME_SIZE) / 4);
+            let (part, rest) = output.split_at_mut(count);
+            let page = {
+                let pages = self.pages.lock();
+                let page = pages.get(offset / FRAME_SIZE).and_then(Option::as_ref);
+                page.and_then(|page| page.share().ok())
+            };
+            match page {
+                // SAFETY: the part of the page is as long as `part`, and `page` keeps it.
+                Some(page) => unsafe {
+                    let source = kernel_pointer(page.frame()).add(offset % FRAME_SIZE);
+                    core::ptr::copy_nonoverlapping(source.cast(), part.as_mut_ptr(), count);
+                },
+                None => part.fill(0),
+            }
+            offset += count * 4;
+            output = rest;
+        }
+    }
+
     /// A page for one more user.
     fn page(&self, index: usize) -> Result<Page, PagingError> {
         let find = |new: Option<Page>| {

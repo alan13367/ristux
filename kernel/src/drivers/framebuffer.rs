@@ -30,6 +30,7 @@ impl Channel {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Surface {
     base: usize,
     pitch: usize,
@@ -111,6 +112,37 @@ impl Surface {
         }
         // SAFETY: as above.
         unsafe { ptr::copy_nonoverlapping(row.as_ptr(), address as *mut u8, width * size) };
+    }
+
+    /// Shows pixels with 8 bits each for blue, green, and red.
+    pub fn show_pixels(&self, x: usize, y: usize, pixels: &[u32]) {
+        let Some(address) = self.address(x, y, pixels.len()) else {
+            return;
+        };
+        let has_same_format = self.bytes_per_pixel == 4
+            && [self.blue, self.green, self.red]
+                .iter()
+                .zip([0, 8, 16])
+                .all(|(channel, shift)| (channel.shift, channel.bits) == (shift, 8));
+        if has_same_format {
+            // SAFETY: `address` checked that these pixels are in the mapped memory.
+            unsafe {
+                ptr::copy_nonoverlapping(pixels.as_ptr(), address as *mut u32, pixels.len());
+            }
+            return;
+        }
+        let size = self.bytes_per_pixel;
+        for (index, part) in pixels.chunks(WIDEST).enumerate() {
+            let mut row = [0u8; WIDEST * 4];
+            for (place, pixel) in row.chunks_exact_mut(size).zip(part) {
+                place.copy_from_slice(&self.pack(*pixel).to_le_bytes()[..size]);
+            }
+            let address = address + index * WIDEST * size;
+            // SAFETY: as above.
+            unsafe {
+                ptr::copy_nonoverlapping(row.as_ptr(), address as *mut u8, part.len() * size)
+            };
+        }
     }
 
     fn read_pixel(&self, x: usize, y: usize) -> Option<u32> {

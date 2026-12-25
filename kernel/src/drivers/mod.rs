@@ -1,5 +1,6 @@
 pub mod ahci;
 pub mod devices;
+pub mod display;
 pub mod framebuffer;
 pub mod hda;
 pub mod input;

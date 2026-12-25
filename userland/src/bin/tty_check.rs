@@ -640,7 +640,7 @@ fn check_consoles(checks: &mut Checks) {
     };
     let front = || state().map_or(0, |state| state[0]);
     let before = usize::from(front());
-    checks.that("a console is in front", (1..=6).contains(&before));
+    checks.that("a console is in front", (1..=7).contains(&before));
     checks.that(
         "the consoles in use",
         state().is_some_and(|state| state[2] & 1 == 1 && state[2] >> 5 == 0b11),
@@ -692,7 +692,7 @@ fn check_consoles(checks: &mut Checks) {
         sys::ioctl(first, VT_WAITACTIVE, before),
         0,
     );
-    for number in [0, 7, usize::MAX] {
+    for number in [0, 8, usize::MAX] {
         checks.is(
             "a console that does not exist",
             sys::ioctl(first, VT_ACTIVATE, number),

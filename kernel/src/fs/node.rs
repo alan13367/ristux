@@ -48,7 +48,8 @@ pub enum DeviceKind {
     Tty,
     Ptmx,
     PtySlave(usize),
-    Framebuffer,
+    /// `/dev/dri/card0`, the screen.
+    Display,
 }
 
 /// `/dev/dsp` and `/dev/mixer`, with the number of a card or without.
@@ -219,6 +220,8 @@ pub enum VfsError {
     IsInput(usize),
     /// The same for sound.
     IsSound(SoundDevice),
+    /// The file stands for the screen, which also makes something new for each `open`.
+    IsDisplay,
     /// The device was unplugged.
     Gone,
     /// The kernel makes the text of this file, without the lock of the file system.
@@ -264,6 +267,7 @@ impl fmt::Display for VfsError {
             Self::IsOpen(_) => "is an open file",
             Self::IsInput(_) => "is an input device",
             Self::IsSound(_) => "is a sound device",
+            Self::IsDisplay => "is the screen",
             Self::Gone => "device was removed",
             Self::IsText(_) => "is made by the kernel",
             Self::NoDevice => "no such device",

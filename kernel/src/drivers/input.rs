@@ -135,9 +135,20 @@ struct State {
     /// Events since the last report.
     pending: Vec<(u16, u16, i32)>,
     readers: Vec<Weak<Reader>>,
-    /// The only reader that gets events, if it wants that.
-    owner: Option<usize>,
+    /// The only reader that gets events while its console is in front, if it wants that.
+    owner: Option<Owner>,
     is_gone: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Owner {
+    id: usize,
+    console: Option<usize>,
+}
+
+/// Whether something that belongs to a console, or to none, gets the input now.
+fn is_in_front(console: Option<usize>) -> bool {
+    console.is_none_or(|console| console == crate::console::front())
 }
 
 static SOURCES: SpinLock<Vec<Arc<Source>>> = SpinLock::new(Vec::new());
@@ -193,7 +204,38 @@ fn refresh() {
     }
 }
 
+/// Another console came to the front. The programs on the last one hear that all keys are
+/// released, because they do not hear when that happens.
+pub fn leave(console: usize) {
+    for source in all() {
+        let readers = {
+            let mut state = source.state.lock();
+            let mut events: Vec<_> = state.pressed.iter().map(|code| (KEY, *code, 0)).collect();
+            if events.is_empty() {
+                continue;
+            }
+            events.push((REPORT, 0, 0));
+            let mut readers = state.readers();
+            readers.retain(|reader| reader.console == Some(console));
+            for reader in &readers {
+                reader.add(&events);
+            }
+            readers
+        };
+        for reader in readers {
+            sched::notify(Event::Special(reader.id));
+        }
+    }
+}
+
 impl State {
+    /// The reader that has the device for itself now.
+    fn owner(&self) -> Option<usize> {
+        self.owner
+            .filter(|owner| is_in_front(owner.console))
+            .map(|owner| owner.id)
+    }
+
     fn readers(&mut self) -> Vec<Arc<Reader>> {
         self.readers.retain(|reader| reader.strong_count() > 0);
         self.readers.iter().filter_map(Weak::upgrade).collect()
@@ -222,7 +264,7 @@ impl Source {
                 (None, false) => return,
             };
             state.pending.push((KEY, code, value));
-            (position.is_some(), state.owner.is_some())
+            (position.is_some(), state.owner().is_some())
         };
         if !self.identity.repeats_itself && code < BUTTON_LEFT {
             let mut held = HELD.lock();
@@ -237,7 +279,8 @@ impl Source {
                 *held = None;
             }
         }
-        if !switches_console(code, is_pressed) && !has_owner {
+        // The console always hears that a key is released, in case that it was pressed there.
+        if !switches_console(code, is_pressed) && !(has_owner && is_pressed) {
             type_key(code, is_pressed);
         }
     }
@@ -268,9 +311,11 @@ impl Source {
             }
             let mut events = core::mem::take(&mut state.pending);
             events.push((REPORT, 0, 0));
-            let owner = state.owner;
+            let owner = state.owner();
             let mut readers = state.readers();
-            readers.retain(|reader| owner.is_none_or(|owner| owner == reader.id));
+            readers.retain(|reader| {
+                is_in_front(reader.console) && owner.is_none_or(|owner| owner == reader.id)
+            });
             // In the order in which they happen, also if two threads report something.
             for reader in &readers {
                 reader.add(&events);
@@ -300,6 +345,8 @@ impl Source {
 pub struct Reader {
     pub id: usize,
     pub source: Arc<Source>,
+    /// It hears nothing while another console is in front.
+    console: Option<usize>,
     queue: SpinLock<Queue>,
 }
 
@@ -309,8 +356,8 @@ struct Queue {
     is_monotonic: bool,
 }
 
-/// Opens the device with a number.
-pub fn open(number: usize) -> FsResult<Arc<Reader>> {
+/// Opens the device with a number, for a program on a console or elsewhere.
+pub fn open(number: usize, console: Option<usize>) -> FsResult<Arc<Reader>> {
     let source = SOURCES
         .lock()
         .iter()
@@ -320,6 +367,7 @@ pub fn open(number: usize) -> FsResult<Arc<Reader>> {
     let reader = Arc::new(Reader {
         id: new_id(),
         source,
+        console,
         queue: SpinLock::new(Queue {
             events: VecDeque::new(),
             is_monotonic: false,
@@ -407,7 +455,10 @@ impl Reader {
             if state.owner.is_some() {
                 return Err(VfsError::Busy);
             }
-            state.owner = Some(self.id);
+            state.owner = Some(Owner {
+                id: self.id,
+                console: self.console,
+            });
             state.pressed.clone()
         };
         // The console will not see that they are released.
@@ -419,7 +470,7 @@ impl Reader {
 
     pub fn release(&self) -> FsResult<()> {
         let mut state = self.source.state.lock();
-        if state.owner != Some(self.id) {
+        if state.owner.map(|owner| owner.id) != Some(self.id) {
             return Err(VfsError::Invalid);
         }
         state.owner = None;

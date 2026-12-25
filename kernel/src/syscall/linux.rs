@@ -6,6 +6,7 @@
 
 #![allow(non_upper_case_globals)]
 
+mod display;
 mod files;
 mod input;
 mod interfaces;
@@ -29,7 +30,7 @@ use crate::{
         frame_allocator::FRAME_SIZE,
         uaccess,
     },
-    process::{self, Place},
+    process::{self, MapSource, Place},
     signal::Signal,
     sync::spinlock::SpinLock,
 };
@@ -1364,8 +1365,8 @@ fn linux_mmap(
     } else {
         Place::Near(addr)
     };
-    let file = if flags & MAP_ANONYMOUS != 0 {
-        None
+    let source = if flags & MAP_ANONYMOUS != 0 {
+        MapSource::Zeros
     } else {
         let offset = usize::try_from(offset).map_err(|_| EINVAL)?;
         let is_valid = offset % FRAME_SIZE == 0
@@ -1382,20 +1383,29 @@ fn linux_mmap(
         }
         match file.stat().map_err(files::errno)?.info.kind {
             // This is the same as no file.
-            NodeKind::Device(DeviceKind::Zero) => None,
+            NodeKind::Device(DeviceKind::Zero) => MapSource::Zeros,
+            NodeKind::Device(DeviceKind::Display)
+                if shared && protection != UserProtection::ReadExecute =>
+            {
+                let Some(fs::special::Special::Display(display)) = file.special() else {
+                    return Err(ENODEV);
+                };
+                let (memory, offset) = display.mapping(offset, length).map_err(files::errno)?;
+                MapSource::Memory(memory, offset)
+            }
             NodeKind::File => match fs::map_file(&file) {
                 // A program can forbid changes of a file without a name.
                 Ok(file) if shared && protection.allows_write() && !file.can_write() => {
                     return Err(EPERM);
                 }
-                Ok(file) => Some((file, offset)),
+                Ok(file) => MapSource::File(file, offset),
                 Err(VfsError::NoDevice) => return Err(ENODEV),
                 Err(err) => return Err(files::errno(err)),
             },
             _ => return Err(ENODEV),
         }
     };
-    process::mmap(place, length, protection, shared, file)
+    process::mmap(place, length, protection, shared, source)
         .map(|addr| addr as u64)
         .map_err(map_mmap_error)
 }
@@ -1653,6 +1663,9 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
         device.disk().map_err(files::errno)
     };
     if let Some(result) = sound::ioctl(&file, request, argp) {
+        return result;
+    }
+    if let Some(result) = display::ioctl(&file, request, argp) {
         return result;
     }
     if let Some(result) = input::ioctl(&file, request, argp) {

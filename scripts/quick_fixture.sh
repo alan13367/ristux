@@ -264,6 +264,8 @@ case "$SCENARIO" in
       "__sendkey ret"
       "__expect input_check wants: a long key"
       "__monitor sendkey b 1000"
+      "__expect input_check wants: another console"
+      "__sendkey ctrl-alt-f2" "__sendkey a" "__sendkey alt-f1" "__sendkey c"
       "__expect input_check events: "
       "__prompt"
     )
@@ -293,6 +295,8 @@ case "$SCENARIO" in
       "__sendkey ret"
       "__expect input_check wants: a long key"
       "__monitor sendkey b 1000"
+      "__expect input_check wants: another console"
+      "__sendkey ctrl-alt-f2" "__sendkey a" "__sendkey alt-f1" "__sendkey c"
       "__expect input_check events: "
       "__prompt"
       # Everything behind a hub goes with it.
@@ -657,6 +661,24 @@ case "$SCENARIO" in
       "__wait 1"
     )
     EXPECTS=("\\[[0-9]*;1R\\[?62;22c\\[8;50;160t answers$")
+    ;;
+  display)
+    # Programs draw on the screen. check_picture.py compares pictures of it.
+    SCRATCH="$(mktemp -d)"
+    trap 'rm -rf "$SCRATCH"' EXIT
+    COMMANDS=(
+      "display_check" "__expect display_check: " "__prompt"
+      "clear" "__wait 1" "__monitor screendump $SCRATCH/before.ppm" "__wait 0.5"
+      "display_check show" "__expect display_check: a picture" "__wait 1"
+      "__monitor screendump $SCRATCH/picture.ppm" "__wait 0.5"
+      "__sendkey ctrl-alt-f2" "__wait 1"
+      "__monitor screendump $SCRATCH/other.ppm" "__wait 0.5"
+      "__sendkey alt-f1" "__wait 1"
+      "__monitor screendump $SCRATCH/again.ppm" "__wait 0.5"
+      "__sendkey ctrl-c" "__wait 1"
+      "clear" "__wait 1" "__monitor screendump $SCRATCH/after.ppm" "__wait 1"
+    )
+    EXPECTS=("^display_check: [0-9]* passed, 0 failed$")
     ;;
   shutdown-timer)
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-2}"
@@ -1629,6 +1651,9 @@ fi
 
 if [[ "$SCENARIO" == screen ]]; then
   scripts/check_screen.py "$SCRATCH/screen.ppm" 160 50
+fi
+if [[ "$SCENARIO" == "display" ]]; then
+  scripts/check_picture.py "$SCRATCH"/{before,picture,other,again,after}.ppm
 fi
 
 if [[ "$SCENARIO" == "ext2-reboot" ]]; then

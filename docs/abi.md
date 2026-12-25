@@ -428,16 +428,25 @@ The rest of the interface that user programs rely on:
 - Files have times to the nanosecond on disks with 256-byte inodes. Access times
   are kept only when a program sets them.
 - Devices currently include `/dev/null`, `/dev/zero`, `/dev/random`,
-  `/dev/urandom`, `/dev/tty`, `/dev/tty0` to `/dev/tty6`, `/dev/console`, `/dev/keyboard`, `/dev/ptmx`,
-  `/dev/pts/N`, `/dev/fb0`, `/dev/serial`, `/dev/fd`, `/dev/input/eventN`, `/dev/dsp`,
+  `/dev/urandom`, `/dev/tty`, `/dev/tty0` to `/dev/tty7`, `/dev/console`, `/dev/keyboard`, `/dev/ptmx`,
+  `/dev/pts/N`, `/dev/dri/card0`, `/dev/serial`, `/dev/fd`, `/dev/input/eventN`, `/dev/dsp`,
   `/dev/mixer`, and those of disks, such as `/dev/vda`.
-- `/dev/tty1` to `/dev/tty6` are the virtual consoles, `/dev/tty0` is the one in front when it is
-  opened, and `/dev/console` is always the first one, which also has the messages of the kernel and
-  the serial port. `Alt+F1` to `F6` switch, with or without `Ctrl`; no program can prevent it. Of
+- `/dev/tty1` to `/dev/tty7` are the virtual consoles, `/dev/tty0` is the one in front when it is
+  opened, `/dev/tty7` is for a desktop and has no login, and `/dev/console` is always the first one, which also has the messages of the kernel and
+  the serial port. `Alt+F1` to `F7` switch, with or without `Ctrl`; no program can prevent it. Of
   the `ioctl` requests there are `VT_OPENQRY`, `VT_GETSTATE`, `VT_ACTIVATE`, and `VT_WAITACTIVE`.
   `login` gives the terminal to the user, and `init` takes it back.
+- `/dev/dri/card0` is the screen, with the `ioctl` requests of Linux for modes and simple buffers:
+  the version, capabilities, `SET_MASTER` and `DROP_MASTER`, resources, connector, encoder,
+  `GETCRTC`, `SETCRTC`, `ADDFB`, `ADDFB2`, `RMFB`, `PAGE_FLIP`, `DIRTYFB`, and `CREATE_DUMB`,
+  `MAP_DUMB`, and `DESTROY_DUMB`. There is one mode, and the formats are `XR24` and `AR24`, whose
+  transparency is ignored. Planes, atomic changes, pointers, properties, and sharing of buffers are
+  missing. Only root can open it. Unlike on Linux, a picture belongs to the console of its
+  program: while another one is in front, a page flip gets its answer only when the picture is
+  back, and the program does not have to do anything. When it ends, the text comes back.
 - `/dev/input/eventN` is a keyboard, a mouse, or the like, with the events and `ioctl` requests
-  of Linux. Only root can open it. A program gets up to 1024 events that it has not read; then
+  of Linux. Only root can open it. A program on a console hears nothing while another one is in
+  front, and that all keys are released when that happens. A program gets up to 1024 events that it has not read; then
   they are replaced by one `SYN_DROPPED`. After the device was unplugged, `read` gives `ENODEV`
   and `poll` gives `POLLHUP`. Writing, for the lights of a keyboard, is not possible.
 - `/dev/dsp` plays what is written and records what is read, with the interface of OSS, and

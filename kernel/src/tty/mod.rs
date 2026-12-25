@@ -95,7 +95,9 @@ pub fn disconnect(number: usize, session: Pid) -> Option<Pid> {
 
 /// Brings a console to the front, and gives it the keyboard. An interrupt may do this.
 pub fn show(number: usize) {
+    let before = console::front();
     if console::show(number) {
+        crate::drivers::input::leave(before);
         // The key that is held was meant for the other one.
         *ARROW_REPEAT.lock() = ArrowRepeat::new();
         sched::notify(Event::Terminal);

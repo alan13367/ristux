@@ -389,25 +389,34 @@ pub enum Place {
     New(usize),
 }
 
-/// Adds memory: a file from a position on, or zeros. Changes are visible to others if it
-/// is shared.
+/// What new memory has in it.
+pub enum MapSource {
+    Zeros,
+    /// A file from a position on.
+    File(Arc<MappedFile>, usize),
+    /// Memory that others have too, from a position on.
+    Memory(Arc<SharedMemory>, usize),
+}
+
+/// Adds memory. Changes are visible to others if it is shared.
 pub fn mmap(
     place: Place,
     len: usize,
     protection: UserProtection,
     is_shared: bool,
-    file: Option<(Arc<MappedFile>, usize)>,
+    source: MapSource,
 ) -> Result<usize, MmapError> {
     let memory = current()?;
-    let backing = match &file {
-        // `file` is dropped last, so that an error does not close it under the lock.
-        Some((file, offset)) => Backing::File {
+    let backing = match &source {
+        // `source` is dropped last, so that an error does not close a file under the lock.
+        MapSource::File(file, offset) => Backing::File {
             file: Arc::clone(file),
             offset: *offset,
             is_shared,
         },
-        None if is_shared => Backing::Shared(SharedMemory::new(len)?, 0),
-        None => Backing::Private,
+        MapSource::Memory(memory, offset) => Backing::Shared(Arc::clone(memory), *offset),
+        MapSource::Zeros if is_shared => Backing::Shared(SharedMemory::new(len)?, 0),
+        MapSource::Zeros => Backing::Private,
     };
     match place {
         Place::Near(hint) => Ok(memory.change(|space| space.map(hint, len, protection, backing))?),

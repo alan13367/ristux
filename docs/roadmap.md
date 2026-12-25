@@ -275,9 +275,9 @@ can be updated without reinstalling.
 #### Desktop
 
 The terminal stays a complete system of its own. The desktop is another virtual console:
-`Ctrl+Alt+F1` and so on switch, and the installer asks which one comes first. Nothing of this
-is built yet, except what it stands on: `/dev/input`, shared memory, and passing open files
-between programs. The design is in [desktop.md](desktop.md).
+`Ctrl+Alt+F1` and so on switch, and the installer asks which one comes first. So far there is
+what it stands on: the consoles, the screen as `/dev/dri/card0`, `/dev/input`, shared memory, and
+passing open files between programs. The design is in [desktop.md](desktop.md).
 
 What it must be:
 
@@ -289,7 +289,7 @@ What it must be:
 - **Robust.** Panel, launcher, and settings are programs of their own. When one of them crashes,
   windows stay, and it starts again.
 
-1. **Virtual consoles, and the screen for programs** as `/dev/dri/card0`, with the calls of Linux.
+1. **Virtual consoles, and the screen for programs** as `/dev/dri/card0`, with the calls of Linux. Done.
    Programs draw into memory, and the kernel copies it, so it can always take the screen back.
 2. **A compositor** in Rust that speaks Wayland, so that programs written for it can be ported.
    What it draws is a list of simple shapes and pictures, as GPUs want it. The first part that

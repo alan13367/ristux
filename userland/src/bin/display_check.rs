@@ -1,0 +1,686 @@
+//! Checks `/dev/dri/card0`: buffers, pictures on a console, and who may show them when.
+//!
+//! `display_check show` shows a picture until it is stopped, for a test that looks at the screen.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+extern crate ristux_userland;
+
+use alloc::format;
+use core::{ptr, slice};
+
+use ristux_userland::{
+    checks::{Checks, millis, print, sleep, spawn, wait},
+    installer_support::read_file,
+    sys,
+};
+
+const O_RDWR: i32 = 2;
+const O_NONBLOCK: i32 = 0o4000;
+const POLLIN: i16 = 1;
+const PROT_READ: i32 = 1;
+const PROT_WRITE: i32 = 2;
+const PROT_EXEC: i32 = 4;
+const MAP_SHARED: i32 = 1;
+const MAP_PRIVATE: i32 = 2;
+const SIGKILL: u8 = 9;
+
+const ENOENT: isize = -2;
+const EAGAIN: isize = -11;
+const EACCES: isize = -13;
+const EFAULT: isize = -14;
+const EBUSY: isize = -16;
+const ENODEV: isize = -19;
+const EINVAL: isize = -22;
+const ENOTTY: isize = -25;
+const ENOSPC: isize = -28;
+const EOPNOTSUPP: isize = -95;
+
+const VERSION: usize = 0xc040_6400;
+const GET_CAP: usize = 0xc010_640c;
+const SET_CLIENT_CAP: usize = 0x4010_640d;
+const SET_MASTER: usize = 0x641e;
+const DROP_MASTER: usize = 0x641f;
+const GET_RESOURCES: usize = 0xc040_64a0;
+const GET_CRTC: usize = 0xc068_64a1;
+const SET_CRTC: usize = 0xc068_64a2;
+const GET_ENCODER: usize = 0xc014_64a6;
+const GET_CONNECTOR: usize = 0xc050_64a7;
+const ADD_FRAMEBUFFER: usize = 0xc01c_64ae;
+const ADD_FRAMEBUFFER_2: usize = 0xc068_64b8;
+const REMOVE_FRAMEBUFFER: usize = 0xc004_64af;
+const FLIP: usize = 0xc018_64b0;
+const UPDATE: usize = 0xc018_64b1;
+const CREATE_BUFFER: usize = 0xc020_64b2;
+const MAP_BUFFER: usize = 0xc010_64b3;
+const DESTROY_BUFFER: usize = 0xc004_64b4;
+const VT_GETSTATE: usize = 0x5603;
+const VT_ACTIVATE: usize = 0x5606;
+
+const XRGB: u32 = u32::from_le_bytes(*b"XR24");
+
+/// A structure of a request, in numbers of 4 bytes.
+type Words<const N: usize> = [u32; N];
+
+fn ask<const N: usize>(fd: i32, request: usize, words: &mut Words<N>) -> isize {
+    sys::ioctl(fd, request, words.as_mut_ptr() as usize)
+}
+
+/// An address in two numbers.
+fn address<T>(value: &T) -> [u32; 2] {
+    let address = ptr::from_ref(value) as usize;
+    [address as u32, (address >> 32) as u32]
+}
+
+fn open(flags: i32) -> i32 {
+    sys::open(c"/dev/dri/card0".as_ptr().cast(), flags, 0) as i32
+}
+
+#[derive(Clone, Copy)]
+struct Mode([u32; 17]);
+
+impl Mode {
+    fn size(&self) -> (u32, u32) {
+        (self.0[1] & 0xffff, self.0[3] >> 16)
+    }
+}
+
+/// The screen as a program finds it: its parts, and the mode.
+fn find(fd: i32) -> Option<(u32, u32, Mode)> {
+    let mut lists = [[0u32; 4]; 3];
+    let mut words: Words<16> = [0; 16];
+    for (index, list) in lists.iter_mut().enumerate() {
+        let pointer = list.as_mut_ptr() as usize;
+        words[2 + index * 2] = pointer as u32;
+        words[3 + index * 2] = (pointer >> 32) as u32;
+        words[9 + index] = 4;
+    }
+    if ask(fd, GET_RESOURCES, &mut words) != 0 || words[9..12] != [1, 1, 1] {
+        return None;
+    }
+    let (crtc, connector) = (lists[0][0], lists[1][0]);
+    let mut mode = Mode([0; 17]);
+    let mut words: Words<20> = [0; 20];
+    [words[2], words[3]] = address(&mut mode);
+    words[8] = 1;
+    words[12] = connector;
+    let is_found = ask(fd, GET_CONNECTOR, &mut words) == 0 && words[8] == 1 && words[15] == 1;
+    is_found.then_some((crtc, connector, mode))
+}
+
+struct Buffer {
+    handle: u32,
+    pitch: u32,
+    size: usize,
+}
+
+fn create(fd: i32, width: u32, height: u32) -> Result<Buffer, isize> {
+    let mut words: Words<8> = [height, width, 32, 0, 0, 0, 0, 0];
+    match ask(fd, CREATE_BUFFER, &mut words) {
+        0 => Ok(Buffer {
+            handle: words[4],
+            pitch: words[5],
+            size: words[6] as usize | (words[7] as usize) << 32,
+        }),
+        error => Err(error),
+    }
+}
+
+fn map_offset(fd: i32, handle: u32) -> Result<usize, isize> {
+    let mut words: Words<4> = [handle, 0, 0, 0];
+    match ask(fd, MAP_BUFFER, &mut words) {
+        0 => Ok(words[2] as usize | (words[3] as usize) << 32),
+        error => Err(error),
+    }
+}
+
+fn map(fd: i32, buffer: &Buffer) -> Option<&'static mut [u32]> {
+    let offset = map_offset(fd, buffer.handle).ok()?;
+    let protection = PROT_READ | PROT_WRITE;
+    let address = sys::mmap(0, buffer.size, protection, MAP_SHARED, fd, offset);
+    // SAFETY: the kernel has just made this memory, and it stays until the program ends.
+    (address > 0)
+        .then(|| unsafe { slice::from_raw_parts_mut(address as *mut u32, buffer.size / 4) })
+}
+
+fn add_framebuffer(fd: i32, handle: u32, [width, height, pitch, offset]: [u32; 4]) -> isize {
+    let mut words: Words<26> = [0; 26];
+    words[1..4].copy_from_slice(&[width, height, XRGB]);
+    (words[5], words[9], words[13]) = (handle, pitch, offset);
+    match ask(fd, ADD_FRAMEBUFFER_2, &mut words) {
+        0 => words[0] as isize,
+        error => error,
+    }
+}
+
+fn set_crtc(fd: i32, framebuffer: u32, place: [u32; 2], mode: Option<&Mode>) -> isize {
+    let connector = 3u32;
+    let mut words: Words<26> = [0; 26];
+    words[3] = 1;
+    if let Some(mode) = mode {
+        [words[0], words[1]] = address(&connector);
+        words[2] = 1;
+        words[4] = framebuffer;
+        [words[5], words[6]] = place;
+        words[8] = 1;
+        words[9..].copy_from_slice(&mode.0);
+    }
+    ask(fd, SET_CRTC, &mut words)
+}
+
+fn shown(fd: i32) -> Option<u32> {
+    let mut words: Words<26> = [0; 26];
+    words[3] = 1;
+    (ask(fd, GET_CRTC, &mut words) == 0 && words[8] == 1).then_some(words[4])
+}
+
+fn flip(fd: i32, framebuffer: u32, user_data: Option<u64>) -> isize {
+    let data = user_data.unwrap_or(0);
+    let mut words: Words<6> = [
+        1,
+        framebuffer,
+        user_data.is_some().into(),
+        0,
+        data as u32,
+        (data >> 32) as u32,
+    ];
+    ask(fd, FLIP, &mut words)
+}
+
+fn update(fd: i32, framebuffer: u32, areas: &[[u16; 4]]) -> isize {
+    let pointer = if areas.is_empty() {
+        0
+    } else {
+        areas.as_ptr() as usize
+    };
+    let mut words: Words<6> = [
+        framebuffer,
+        0,
+        0,
+        areas.len() as u32,
+        pointer as u32,
+        (pointer >> 32) as u32,
+    ];
+    ask(fd, UPDATE, &mut words)
+}
+
+fn is_readable(fd: i32, millis: i32) -> bool {
+    let mut poll = sys::PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    };
+    sys::poll(&raw mut poll, 1, millis) == 1 && poll.revents == POLLIN
+}
+
+/// The number that a program gave to `flip`, and when it was shown, in microseconds.
+fn event(fd: i32) -> Option<(u64, u64)> {
+    let mut words = [0u32; 8];
+    // SAFETY: any bytes are numbers.
+    let bytes = unsafe { slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), 32) };
+    let is_event = sys::read(fd, bytes) == 32 && words[..2] == [2, 32] && words[7] == 1;
+    is_event.then(|| {
+        (
+            u64::from(words[2]) | u64::from(words[3]) << 32,
+            u64::from(words[4]) * 1_000_000 + u64::from(words[5]),
+        )
+    })
+}
+
+fn number<T>(result: Result<T, isize>) -> isize {
+    result.map_or_else(|error| error, |_| 0)
+}
+
+fn check_parts(checks: &mut Checks, fd: i32) {
+    let mut name = [0u8; 16];
+    let mut words: Words<16> = [0; 16];
+    (words[4], [words[6], words[7]]) = (16, address(&mut name));
+    checks.is("the version", ask(fd, VERSION, &mut words), 0);
+    checks.that("the name", words[4] == 6 && name.starts_with(b"ristux\0"));
+    for (capability, value) in [(1, 1), (3, 24), (6, 1), (0x12, 1), (5, 0)] {
+        let mut words: Words<4> = [capability, 0, 9, 9];
+        let result = ask(fd, GET_CAP, &mut words);
+        checks.that(
+            &format!("capability {capability}"),
+            result == 0 && words[2..] == [value, 0],
+        );
+    }
+    checks.is(
+        "an unknown one",
+        ask(fd, GET_CAP, &mut [99, 0, 0, 0]),
+        EINVAL,
+    );
+    checks.is(
+        "planes",
+        ask(fd, SET_CLIENT_CAP, &mut [2, 0, 1, 0]),
+        EOPNOTSUPP,
+    );
+    checks.is(
+        "an unknown encoder",
+        ask(fd, GET_ENCODER, &mut [9, 0, 0, 0, 0]),
+        ENOENT,
+    );
+    let mut words = [2, 9, 0, 0, 0];
+    checks.is("the encoder", ask(fd, GET_ENCODER, &mut words), 0);
+    checks.that("what it belongs to", words[1..] == [0, 1, 1, 1]);
+    let mut words: Words<20> = [0; 20];
+    words[12] = 9;
+    checks.is(
+        "an unknown connector",
+        ask(fd, GET_CONNECTOR, &mut words),
+        ENOENT,
+    );
+    checks.is("a bad address", sys::ioctl(fd, GET_RESOURCES, 8), EFAULT);
+    checks.is("an unknown request", sys::ioctl(fd, 0x64ff, 0), EINVAL);
+    checks.is("a request for terminals", sys::ioctl(fd, 0x5401, 0), ENOTTY);
+}
+
+fn check_buffers(checks: &mut Checks, fd: i32) {
+    for (width, height) in [(0, 5), (5, 0), (8193, 5), (5, u32::MAX)] {
+        let result = number(create(fd, width, height));
+        checks.is(&format!("a buffer of {width}x{height}"), result, EINVAL);
+    }
+    let Ok(buffer) = create(fd, 100, 30) else {
+        checks.that("a buffer", false);
+        return;
+    };
+    let is_right = buffer.pitch >= 400 && buffer.size >= buffer.pitch as usize * 30;
+    checks.that(
+        "the size of a buffer",
+        is_right && buffer.size.is_multiple_of(4096),
+    );
+    let offset = map_offset(fd, buffer.handle).unwrap_or(0);
+    let both = PROT_READ | PROT_WRITE;
+    for (name, len, protection, flags, offset, expected) in [
+        (
+            "a mapping that is too long",
+            buffer.size + 1,
+            both,
+            MAP_SHARED,
+            offset,
+            EINVAL,
+        ),
+        (
+            "one behind the end",
+            4096,
+            both,
+            MAP_SHARED,
+            offset + buffer.size,
+            EINVAL,
+        ),
+        ("one of no buffer", 4096, both, MAP_SHARED, 0, EINVAL),
+        (
+            "one that is not shared",
+            4096,
+            both,
+            MAP_PRIVATE,
+            offset,
+            ENODEV,
+        ),
+        (
+            "one for programs",
+            4096,
+            PROT_READ | PROT_EXEC,
+            MAP_SHARED,
+            offset,
+            ENODEV,
+        ),
+    ] {
+        checks.is(
+            name,
+            sys::mmap(0, len, protection, flags, fd, offset),
+            expected,
+        );
+    }
+    let (Some(first), Some(second)) = (map(fd, &buffer), map(fd, &buffer)) else {
+        checks.that("mappings", false);
+        return;
+    };
+    checks.that("new memory is empty", first.iter().all(|pixel| *pixel == 0));
+    first[2000] = 77;
+    // SAFETY: both are the same memory, so the compiler must not guess.
+    checks.that(
+        "both are the same",
+        unsafe { (&raw const second[2000]).read_volatile() } == 77,
+    );
+
+    let [handle, pitch] = [buffer.handle, buffer.pitch];
+    for (name, handle, sizes, expected) in [
+        ("a framebuffer of nothing", 999, [100, 30, pitch, 0], ENOENT),
+        ("one that is too high", handle, [100, 99, pitch, 0], EINVAL),
+        ("one that is too wide", handle, [200, 30, pitch, 0], EINVAL),
+        ("one with an odd start", handle, [50, 10, pitch, 2], EINVAL),
+        (
+            "one that starts too late",
+            handle,
+            [100, 30, pitch, pitch * 9],
+            EINVAL,
+        ),
+        ("one without a size", handle, [0, 30, pitch, 0], EINVAL),
+        (
+            "one with huge numbers",
+            handle,
+            [100, 8192, u32::MAX & !3, 0],
+            EINVAL,
+        ),
+    ] {
+        checks.is(name, add_framebuffer(fd, handle, sizes), expected);
+    }
+    let mut words: Words<7> = [0, 100, 30, pitch, 32, 24, handle];
+    checks.is("the old way", ask(fd, ADD_FRAMEBUFFER, &mut words), 0);
+    let mut words = [words[0]];
+    checks.is("remove it", ask(fd, REMOVE_FRAMEBUFFER, &mut words), 0);
+    checks.is("only once", ask(fd, REMOVE_FRAMEBUFFER, &mut words), ENOENT);
+    checks.is(
+        "give the buffer back",
+        ask(fd, DESTROY_BUFFER, &mut [handle]),
+        0,
+    );
+    checks.is("only once", ask(fd, DESTROY_BUFFER, &mut [handle]), EINVAL);
+    checks.is("it has no place", number(map_offset(fd, handle)), ENOENT);
+    checks.that("mappings stay", first[2000] == 77);
+}
+
+fn front(terminal: i32) -> usize {
+    let mut state = [0u16; 3];
+    let _ = sys::ioctl(terminal, VT_GETSTATE, state.as_mut_ptr() as usize);
+    state[0].into()
+}
+
+fn check_pictures(checks: &mut Checks, fd: i32) {
+    let Some((_, _, mode)) = find(fd) else {
+        checks.that("the screen has a mode", false);
+        return;
+    };
+    let (width, height) = mode.size();
+    checks.that("the size of the screen", width >= 320 && height >= 200);
+    let make = |width, height, color| {
+        let buffer = create(fd, width, height).ok()?;
+        map(fd, &buffer)?.fill(color);
+        let framebuffer = add_framebuffer(fd, buffer.handle, [width, height, buffer.pitch, 0]);
+        (framebuffer > 0).then_some(framebuffer as u32)
+    };
+    let pictures = (
+        make(width, height, 0x20_40_60),
+        make(width + 40, height + 20, 0x60_40_20),
+        make(width - 1, height, 0),
+    );
+    let (Some(first), Some(second), Some(small)) = pictures else {
+        checks.that("framebuffers", false);
+        return;
+    };
+    checks.is("nothing to flip", flip(fd, first, None), EBUSY);
+    checks.is("a change that nobody sees", update(fd, first, &[]), 0);
+    checks.that("nothing is shown", shown(fd).is_none());
+    let mut wrong = mode;
+    wrong.0[1] += 1;
+    checks.is(
+        "another mode",
+        set_crtc(fd, first, [0, 0], Some(&wrong)),
+        EINVAL,
+    );
+    checks.is(
+        "a small framebuffer",
+        set_crtc(fd, small, [0, 0], Some(&mode)),
+        ENOSPC,
+    );
+    checks.is(
+        "a place behind the end",
+        set_crtc(fd, second, [41, 0], Some(&mode)),
+        ENOSPC,
+    );
+    checks.is(
+        "no framebuffer",
+        set_crtc(fd, 999, [0, 0], Some(&mode)),
+        ENOENT,
+    );
+    checks.is(
+        "show a picture",
+        set_crtc(fd, first, [0, 0], Some(&mode)),
+        0,
+    );
+    checks.that("it is shown", shown(fd) == Some(first));
+    checks.is("a change", update(fd, first, &[]), 0);
+    let areas = [
+        [0, 0, 10, 10],
+        [5, 5, 5, 9],
+        [9, 9, 3, 3],
+        [0, 0, 65535, 65535],
+    ];
+    checks.is("changes of parts", update(fd, first, &areas), 0);
+    checks.is(
+        "too many parts",
+        update(fd, first, &[[0, 0, 1, 1]; 257]),
+        EINVAL,
+    );
+    checks.is(
+        "another part of a picture",
+        set_crtc(fd, second, [40, 20], Some(&mode)),
+        0,
+    );
+
+    checks.is("no event yet", sys::read(fd, &mut [0; 32]), EAGAIN);
+    checks.is("flip to a small one", flip(fd, small, None), ENOSPC);
+    checks.is("flip without an answer", flip(fd, second, None), 0);
+    sleep(60);
+    checks.that("there is none", !is_readable(fd, 0));
+    let start = millis();
+    let mut last = 0;
+    let mut is_even = true;
+    for round in 0..30 {
+        let data = u64::MAX - round;
+        is_even &= flip(fd, second, Some(data)) == 0 && is_readable(fd, 1000);
+        let Some((answer, time)) = event(fd) else {
+            is_even = false;
+            break;
+        };
+        is_even &= answer == data && time >= last;
+        last = time;
+    }
+    let passed = millis() - start;
+    checks.that("each flip has an answer", is_even);
+    checks.that(
+        &format!("60 pictures in a second at most (30 in {passed} ms)"),
+        (450..2000).contains(&passed),
+    );
+
+    check_other_console(checks, fd, second);
+    check_masters(checks, fd, first, &mode);
+
+    checks.is(
+        "remove the one that is shown",
+        ask(fd, REMOVE_FRAMEBUFFER, &mut [second]),
+        0,
+    );
+    checks.that("the text is back", shown(fd).is_none());
+    checks.is(
+        "show one again",
+        set_crtc(fd, first, [0, 0], Some(&mode)),
+        0,
+    );
+    checks.is("turn it off", set_crtc(fd, 0, [0, 0], None), 0);
+    checks.that("the text is back again", shown(fd).is_none());
+}
+
+/// While another console is in front, a picture waits.
+fn check_other_console(checks: &mut Checks, fd: i32, framebuffer: u32) {
+    let terminal = sys::open(c"/dev/tty".as_ptr().cast(), O_RDWR, 0) as i32;
+    let before = front(terminal);
+    if terminal < 0 || before == 0 {
+        // Over the network, for example
+        return;
+    }
+    checks.is("another console", sys::ioctl(terminal, VT_ACTIVATE, 6), 0);
+    checks.is("flip behind it", flip(fd, framebuffer, Some(5)), 0);
+    checks.is("only one at a time", flip(fd, framebuffer, Some(6)), EBUSY);
+    checks.that("the answer waits", !is_readable(fd, 150));
+    checks.is("a change behind it", update(fd, framebuffer, &[]), 0);
+    checks.is(
+        "back to the picture",
+        sys::ioctl(terminal, VT_ACTIVATE, before),
+        0,
+    );
+    checks.that(
+        "the answer comes",
+        is_readable(fd, 1000) && event(fd).is_some_and(|it| it.0 == 5),
+    );
+    let _ = sys::close(terminal);
+}
+
+/// Only one program at a time may change the picture of a console.
+fn check_masters(checks: &mut Checks, fd: i32, framebuffer: u32, mode: &Mode) {
+    let other = open(O_RDWR | O_NONBLOCK);
+    checks.that("open it twice", other >= 0);
+    checks.is(
+        "the second may not show",
+        set_crtc(other, framebuffer, [0, 0], Some(mode)),
+        EACCES,
+    );
+    checks.is("nor flip", flip(other, framebuffer, None), EACCES);
+    checks.is("nor take over", sys::ioctl(other, SET_MASTER, 0), EBUSY);
+    checks.is("nor give up", sys::ioctl(other, DROP_MASTER, 0), EINVAL);
+    checks.is("names are its own", number(map_offset(other, 1)), ENOENT);
+    checks.is("the first gives up", sys::ioctl(fd, DROP_MASTER, 0), 0);
+    checks.is(
+        "it may not show now",
+        set_crtc(fd, framebuffer, [0, 0], Some(mode)),
+        EACCES,
+    );
+    checks.is("the second takes over", sys::ioctl(other, SET_MASTER, 0), 0);
+    let _ = sys::close(other);
+    checks.is("the first takes it back", sys::ioctl(fd, SET_MASTER, 0), 0);
+    checks.is(
+        "and shows its picture",
+        set_crtc(fd, framebuffer, [0, 0], Some(mode)),
+        0,
+    );
+
+    // A program that is killed leaves nothing behind.
+    checks.is("give up again", sys::ioctl(fd, DROP_MASTER, 0), 0);
+    let child = spawn(|| {
+        let _ = sys::close(fd);
+        i32::from(show(false).is_none())
+    });
+    sleep(300);
+    checks.is(
+        "a program shows something",
+        sys::ioctl(fd, SET_MASTER, 0),
+        EBUSY,
+    );
+    let _ = sys::kill(child, SIGKILL);
+    checks.is(
+        "it is stopped",
+        (wait(child, 0).1 & 0x7f) as isize,
+        SIGKILL.into(),
+    );
+    checks.is("the screen is free", sys::ioctl(fd, SET_MASTER, 0), 0);
+    let refused = spawn(|| {
+        let _ = sys::setuid(1000);
+        i32::from(open(O_RDWR) as isize != EACCES)
+    });
+    checks.is("other users", wait(refused, 0).1 as isize, 0);
+}
+
+fn free_memory() -> usize {
+    let text = read_file(b"/proc/meminfo").unwrap_or_default();
+    let line = text
+        .split(|byte| *byte == b'\n')
+        .find(|line| line.starts_with(b"MemFree:"));
+    let digits = line
+        .unwrap_or_default()
+        .iter()
+        .filter(|byte| byte.is_ascii_digit());
+    digits.fold(0, |sum, digit| sum * 10 + usize::from(digit - b'0'))
+}
+
+/// All memory comes back when the file is closed.
+fn check_memory(checks: &mut Checks) {
+    let round = || {
+        let child = spawn(|| {
+            let fd = open(O_RDWR);
+            let full = (0..4).all(|_| {
+                let buffer = create(fd, 1000, 1000).ok();
+                buffer
+                    .and_then(|buffer| map(fd, &buffer))
+                    .map(|pixels| pixels.fill(1))
+                    .is_some()
+            });
+            i32::from(!full)
+        });
+        wait(child, 0).1 == 0
+    };
+    let _ = round();
+    let before = free_memory();
+    checks.that("large buffers", (0..5).all(|_| round()));
+    let lost = before.saturating_sub(free_memory());
+    checks.that(
+        &format!("the memory comes back ({lost} KiB lost)"),
+        lost < 4000,
+    );
+}
+
+/// Shows a picture that a test can recognize: a frame of one pixel, and squares in the basic
+/// colors. With `is_verbose` it says so and goes on until somebody stops it.
+fn show(is_verbose: bool) -> Option<()> {
+    let fd = open(O_RDWR);
+    let (_, _, mode) = find(fd)?;
+    let (width, height) = mode.size();
+    let buffer = create(fd, width, height).ok()?;
+    let pixels = map(fd, &buffer)?;
+    let row = buffer.pitch as usize / 4;
+    let (width, height) = (width as usize, height as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let is_frame = x == 0 || y == 0 || x == width - 1 || y == height - 1;
+            let square = (x / 50)
+                .checked_sub(1)
+                .filter(|square| *square < 3 && y / 50 == 1);
+            pixels[y * row + x] = match square {
+                _ if is_frame => 0xff_ff_ff,
+                Some(square) => 0xff_00_00 >> (8 * square),
+                None => 0x20_40_60,
+            };
+        }
+    }
+    let sizes = [mode.size().0, mode.size().1, buffer.pitch, 0];
+    let framebuffer = add_framebuffer(fd, buffer.handle, sizes);
+    if framebuffer <= 0 || set_crtc(fd, framebuffer as u32, [0, 0], Some(&mode)) != 0 {
+        return None;
+    }
+    if is_verbose {
+        print("display_check: a picture\n");
+    }
+    loop {
+        let _ = sleep(10_000);
+    }
+}
+
+fn main(args: &[&[u8]]) -> i32 {
+    match args.get(1).copied() {
+        Some(b"show") => {
+            let _ = show(true);
+            print("display_check: cannot show a picture\n");
+            return 1;
+        }
+        None | Some(b"verbose") => {}
+        Some(_) => {
+            print("usage: display_check [verbose|show]\n");
+            return 2;
+        }
+    }
+    let checks = &mut Checks::new("display_check", args.len() > 1);
+    let fd = open(O_RDWR | O_NONBLOCK);
+    checks.that("open the screen", fd >= 0);
+    if fd >= 0 {
+        check_parts(checks, fd);
+        check_buffers(checks, fd);
+        check_pictures(checks, fd);
+        let _ = sys::close(fd);
+        check_memory(checks);
+    }
+    checks.finish()
+}
+
+ristux_userland::program_main!(main);

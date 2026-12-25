@@ -7,6 +7,7 @@
 //! the writers draw themselves.
 
 mod font;
+pub mod picture;
 mod screen;
 mod terminal;
 
@@ -17,6 +18,7 @@ use core::{
 };
 
 use crate::{
+    drivers::framebuffer::Surface,
     multiboot::FramebufferInfo,
     sched::{self, Event},
     sync::spinlock::{self, SpinLock},
@@ -28,11 +30,13 @@ use terminal::Terminal;
 
 /// The time between two pictures.
 const FRAME_NANOS: u64 = 12_000_000;
+/// The same if a program shows pictures, 60 in a second.
+const PICTURE_NANOS: u64 = 16_666_667;
 /// Messages of the kernel do not wake the thread, because they come from everywhere.
 const LONGEST_NANOS: u64 = 250_000_000;
 
-/// How many consoles there are.
-pub const COUNT: usize = 6;
+/// How many consoles there are. The last one has no login, and is for a desktop.
+pub const COUNT: usize = 7;
 /// The one for messages of the kernel and for the serial port.
 pub const FIRST: usize = 0;
 
@@ -143,7 +147,16 @@ extern "C" fn serve(_: usize) {
         let _ = sched::wait_without_signals(&[Event::Screen], Some(deadline), || {
             HAS_CHANGED.load(Ordering::Acquire).then_some(())
         });
-        if HAS_CHANGED.load(Ordering::Acquire) {
+        if !HAS_CHANGED.swap(false, Ordering::AcqRel) {
+            continue;
+        }
+        let start = crate::time::uptime_nanos();
+        let has_picture = surface().is_some_and(|surface| picture::draw(front(), &surface));
+        if has_picture {
+            // Pictures come evenly, however long it takes to copy one.
+            let passed = crate::time::uptime_nanos().saturating_sub(start);
+            sched::pause(PICTURE_NANOS.saturating_sub(passed));
+        } else {
             draw();
             sched::pause(FRAME_NANOS);
         }
@@ -187,7 +200,21 @@ fn changed() {
     }
 }
 
+/// The screen in pixels, if it has any.
+pub fn surface() -> Option<Surface> {
+    SCREEN.lock().as_ref()?.surface()
+}
+
+/// Draws the text of the console in front.
 fn draw() {
+    if picture::leave_screen()
+        && let Some(surface) = surface()
+    {
+        if let Some(screen) = SCREEN.lock().as_mut() {
+            screen.forget();
+        }
+        surface.clear();
+    }
     let row_count = {
         let mut screen = SCREEN.lock();
         let Some(screen) = screen.as_mut() else {
@@ -273,16 +300,12 @@ pub fn reset() {
     changed();
 }
 
-/// Sets the pixels of the upper left corner, in rows of 16, from red, green, and blue.
-pub fn write_pixels(bytes: &[u8]) {
-    if let Some(screen) = SCREEN.lock().as_ref() {
-        screen.write_pixels(bytes);
-    }
-}
-
 pub fn self_test() -> Result<(), &'static str> {
     if !font::self_test() || !crate::drivers::vga::self_test() {
         return Err("the font");
+    }
+    if !picture::self_test() {
+        return Err("the pictures of programs");
     }
     terminal::self_test()
 }
