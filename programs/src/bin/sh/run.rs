@@ -1,6 +1,12 @@
 //! Runs commands.
 
-use std::{io, os::unix::fs::PermissionsExt, rc::Rc, time::Instant};
+use std::{
+    io,
+    net::{TcpStream, ToSocketAddrs, UdpSocket},
+    os::{fd::IntoRawFd, unix::fs::PermissionsExt},
+    rc::Rc,
+    time::Instant,
+};
 
 use ristux_programs::{path, regex};
 
@@ -27,6 +33,65 @@ pub enum Found {
     Builtin(builtins::Builtin),
     File(Vec<u8>),
     Nothing,
+}
+
+/// What `/dev/tcp/HOST/PORT` and `/dev/udp/HOST/PORT` stand for in redirections.
+struct Connection {
+    is_udp: bool,
+    host: String,
+    port: String,
+}
+
+impl Connection {
+    fn parse(name: &str) -> Option<Self> {
+        let (kind, rest) = name.strip_prefix("/dev/")?.split_once('/')?;
+        let (host, port) = rest.split_once('/')?;
+        Some(Self {
+            is_udp: match kind {
+                "tcp" => false,
+                "udp" => true,
+                _ => return None,
+            },
+            host: host.to_owned(),
+            port: port.to_owned(),
+        })
+    }
+
+    /// Prints the first of the two messages for a problem, and gives the second one.
+    fn open(&self, shell: &Shell) -> Result<i32, String> {
+        let kind = if self.is_udp { "udp" } else { "tcp" };
+        let invalid = |text: String| {
+            shell.complain(&text);
+            "Invalid argument".to_owned()
+        };
+        // Like bash, which only takes the lower part of large numbers.
+        let port = match self.port.parse::<u32>() {
+            Ok(port) => port as u16,
+            Err(_) => ristux_programs::port_of(&self.port, kind).ok_or_else(|| {
+                let port = &self.port;
+                invalid(format!("{port}: Servname not supported for ai_socktype"))
+            })?,
+        };
+        if self.host.is_empty() {
+            return Err(invalid(": No address associated with hostname".into()));
+        }
+        let addresses: Vec<_> = (&*self.host, port)
+            .to_socket_addrs()
+            .map_err(|_| invalid(format!("{}: Name or service not known", self.host)))?
+            .collect();
+        let connected = match self.is_udp {
+            true => UdpSocket::bind("0.0.0.0:0").and_then(|socket| {
+                socket.connect(&*addresses)?;
+                Ok(socket.into_raw_fd())
+            }),
+            false => TcpStream::connect(&*addresses).map(IntoRawFd::into_raw_fd),
+        };
+        connected.map_err(|err| {
+            let text = ristux_programs::describe(&err);
+            write_to(2, format!("bash: connect: {text}\n").as_bytes());
+            text
+        })
+    }
 }
 
 /// Commands that run others, whose problems are not those of the command itself.
@@ -1493,12 +1558,21 @@ impl Shell {
     }
 
     fn open(&mut self, name: &[u8], flags: i32) -> Run<i32> {
-        let file = c_string(name);
-        // SAFETY: The name ends with a zero byte.
-        let opened = unsafe { libc::open(file.as_ptr(), flags | libc::O_CLOEXEC, 0o666) };
-        if opened < 0 {
-            return Err(self.fail(&format!("{}: {}", show(name), last_error())));
-        }
+        let opened = match Connection::parse(&show(name)) {
+            Some(connection) => match connection.open(self) {
+                Ok(opened) => opened,
+                Err(problem) => return Err(self.fail(&format!("{}: {problem}", show(name)))),
+            },
+            None => {
+                let file = c_string(name);
+                // SAFETY: The name ends with a zero byte.
+                let opened = unsafe { libc::open(file.as_ptr(), flags | libc::O_CLOEXEC, 0o666) };
+                if opened < 0 {
+                    return Err(self.fail(&format!("{}: {}", show(name), last_error())));
+                }
+                opened
+            }
+        };
         // Numbers that scripts use stay free.
         if opened < 10 {
             // SAFETY: The file was just opened.

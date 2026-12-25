@@ -594,3 +594,27 @@ $ echo $(( $(wc -l < fruits.txt) + 1 )) $((`echo 4` * 2)); echo $[1+2]
 $ n=10; while [ $n -gt 0 ]; do n=$((n - 3)); done; echo $n; echo $((n * -1)) $((- 5 + 3)) $((10 - -3))
   -2
   2 -2 13
+$ trap 'n=$(echo x; echo y); echo "[$BASH_COMMAND]"' DEBUG; set -T; echo a; b=$(echo c); echo $b; (echo d)
+  [set -T]
+  [echo a]
+  a
+  [b=$(echo c)]
+  [echo $b]
+  [echo c] c
+  [echo d]
+  d
+$ cat < /dev/tcp/127.0.0.1/1; echo $?; echo hi > /dev/udp/127.0.0.1/9; echo $?
+  1
+  0
+$ cat < /dev/tcp/127.0.0.1 2>&1; echo $?
+  1
+$ { cat < /dev/tcp/localhost/nosuch; cat < /dev/tcp//22; } 2>&1; echo $?
+  bash: line 1: nosuch: Servname not supported for ai_socktype
+  bash: line 1: /dev/tcp/localhost/nosuch: Invalid argument
+  bash: line 1: : No address associated with hostname
+  bash: line 1: /dev/tcp//22: Invalid argument
+  1
+$ { exec 5<>/dev/tcp/127.0.0.1/1; } 2>&1; echo $?
+  bash: connect: Connection refused
+  bash: line 1: /dev/tcp/127.0.0.1/1: Connection refused
+  1

@@ -613,7 +613,8 @@ impl Shell {
             }
         }
         self.traps.inherited = commands;
-        self.traps.running.clear();
+        // What runs for an event does not cause it, also not in here.
+        self.traps.running.retain(|event| *event >= DEBUG);
         for arrived in &ARRIVED {
             arrived.store(false, Ordering::Relaxed);
         }
