@@ -9,5 +9,5 @@ fd-find 10.5.2 f7e6acb754467c87dddb589ea068a0b07249da8b99231fec1c329419c9cfc72e 
 coreutils 0.13.0 0c36f1cd46a6a46d40ccfa4fdcabd0beb3097c5abc1c4357d4bbb5a92bb6224e coreutils --no-default-features --features feat_os_unix_musl
 findutils 0.11.0 999509a3ca9a9cdc156820463ce2e10cf406dd8e9c39d4bd5c9ae420c8ad7699 find,xargs
 jaq 3.2.0 6524de4a0df440def57d2dc0719d36922b3852c5455b6040daa90e2b2e67189a jaq --no-default-features
-yawl 0.3.2 f778609a832093bf47fa67d3d2a64df15b9f25b59074b033d88c3d380f3fe3c3 yawl --no-default-features --features graviola
+yawl 0.3.3 71884791809b3fecc8411b38b1f47638bf519992fff98ca92bb5f98aed68b8b8 yawl --no-default-features --features graviola
 nibble-cli 0.1.0 c6c918435ced587eb1344486d9774918c34caa3419f5624d378482a348f849af nibble
