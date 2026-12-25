@@ -6,10 +6,12 @@ Speaks the protocol of OpenAI on standard input and output, for one connection, 
 with everything that came back from them.
 
 Without a stream, it answers with what the request had, to test the model service. Below
-`/strict`, it only accepts one key, and repeats a wrong one, as some providers do.
+`/strict`, it only accepts one key, and repeats a wrong one, as some providers do. `/tiny.gguf`
+is a file with a model.
 """
 
 import json
+import pathlib
 import sys
 
 KEY = "Bearer the-secret-key"
@@ -86,6 +88,10 @@ def main():
             answer("200 OK", "application/json", describe(json.loads(body), key))
         elif method == b"POST":
             answer("200 OK", "text/event-stream", reply(json.loads(body)))
+        elif path == b"/tiny.gguf":
+            sys.path.insert(0, str(pathlib.Path(__file__).parent))
+            import tiny_model
+            answer("200 OK", "application/octet-stream", tiny_model.make())
         elif method:
             models = {"object": "list", "data": [{"id": name, "object": "model"} for name in ("test", "other")]}
             answer("200 OK", "application/json", json.dumps(models).encode())

@@ -1,6 +1,7 @@
 //! Manages the models that programs can use, and is the service that passes requests on to them.
 
 mod config;
+mod engine;
 mod meter;
 mod service;
 
@@ -21,10 +22,11 @@ use ristux_programs::{
 use serde_json::{Value, json};
 
 const KNOWN: Known = Known {
-    short: "m:a:k:njh",
+    short: "m:a:c:k:njh",
     long: &[
         ("model=", 'm'),
         ("api=", 'a'),
+        ("context=", 'c'),
         ("key-file=", 'k'),
         ("no-key", 'n'),
         ("json", 'j'),
@@ -38,6 +40,7 @@ Usage: models [--json]
        models ask [--model=MODEL] [TEXT]...
        models usage [--json]
        models add [--api=openai|anthropic] [--key-file=FILE|--no-key] NAME ADDRESS [MODEL]...
+       models add [--context=TOKENS] NAME FILE.gguf
        models remove NAME
        models default MODEL
        models budget USER TOKENS|none
@@ -49,6 +52,9 @@ Use the language models of this computer. Without a command, list them.
             ADDRESS goes up to the version, as in https://api.example.com/v1. The key is
             read from the terminal, from standard input, or from a file, and nobody can
             see it afterwards. Doing it again without a key keeps the old one.
+            With a FILE, the model runs on this computer, while somebody uses it. The
+            context is how much text it can look at, 8K if not given; more needs more
+            memory. The user 'models' has to be able to read the file.
   remove    forget a provider and its key
   default   choose the model for those who do not name one
   budget    the most tokens that a user can use each day; 'default' is for all others
@@ -86,6 +92,7 @@ fn main() -> ExitCode {
 struct Options {
     model: Option<String>,
     api: Option<String>,
+    context: Option<u64>,
     key_file: Option<Vec<u8>>,
     has_no_key: bool,
     is_json: bool,
@@ -96,6 +103,7 @@ fn run(command: &str, args: Vec<Vec<u8>>) -> Result<()> {
     let mut options = Options {
         model: None,
         api: None,
+        context: None,
         key_file: None,
         has_no_key: false,
         is_json: false,
@@ -106,6 +114,10 @@ fn run(command: &str, args: Vec<Vec<u8>>) -> Result<()> {
         match letter {
             'm' => options.model = Some(text),
             'a' => options.api = Some(text),
+            'c' => {
+                let context = number(&text).filter(|n| (1..=u32::MAX.into()).contains(n));
+                options.context = Some(context.ok_or("the context is a number of tokens")?);
+            }
             'k' => options.key_file = Some(value),
             'n' => options.has_no_key = true,
             'j' => options.is_json = true,
@@ -127,7 +139,15 @@ fn run(command: &str, args: Vec<Vec<u8>>) -> Result<()> {
         ("ask", words) => answer(options.model.as_deref(), words),
         ("usage", []) => usage(options.is_json),
         ("add", [name, address, models @ ..]) => {
-            let key = read_key(&options)?;
+            let file = file_of(address)?;
+            let key = match &file {
+                Some(_) => None,
+                None => read_key(&options)?,
+            };
+            if options.context.is_some() && file.is_none() {
+                return Err("only a model on this computer has a context to choose".into());
+            }
+            let address = &*file.unwrap_or_else(|| (*address).to_owned());
             if key.is_some() && address.starts_with("http://") && !is_here(address) {
                 eprintln!("models: the key goes over the network without encryption");
             }
@@ -137,6 +157,7 @@ fn run(command: &str, args: Vec<Vec<u8>>) -> Result<()> {
                 "address": address,
                 "api": options.api,
                 "key": key,
+                "context": options.context,
                 "models": models,
             }))?;
             println!("{name}: {} models", answer["models"]);
@@ -153,6 +174,18 @@ fn run(command: &str, args: Vec<Vec<u8>>) -> Result<()> {
         }
         _ => Err("this needs other arguments; try 'models --help'".into()),
     }
+}
+
+/// The address for a file with a model.
+fn file_of(address: &str) -> Result<Option<String>> {
+    let is_file = !address.contains("://") && (address.ends_with(".gguf") || address.contains('/'));
+    if !is_file {
+        return Ok(None);
+    }
+    let place =
+        fs::canonicalize(address).map_err(|err| format!("{address}: {}", describe(&err)))?;
+    let place = place.to_str().ok_or("the path of the file is not UTF-8")?;
+    Ok(Some(format!("{}{place}", engine::SCHEME)))
 }
 
 fn is_here(address: &str) -> bool {

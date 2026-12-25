@@ -11,6 +11,8 @@ use std::{
 use ristux_programs::{describe, models::DEFAULT};
 use serde_json::{Value, json};
 
+use crate::engine::SCHEME;
+
 /// Only the service can read this.
 pub const PLACE: &str = "/var/lib/models";
 /// How many days the usage is kept.
@@ -28,6 +30,19 @@ pub struct Provider {
     pub address: String,
     pub api: Api,
     pub key: Option<String>,
+    /// How much a model on this computer looks at, in tokens.
+    pub context: Option<u32>,
+}
+
+impl Provider {
+    /// The file with the model, if it runs on this computer.
+    pub fn file(&self) -> Option<&str> {
+        self.address.strip_prefix(SCHEME)
+    }
+
+    pub fn is_same_file(&self, other: &Self) -> bool {
+        (&self.address, self.context) == (&other.address, other.context)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -127,6 +142,7 @@ impl Config {
                 address,
                 api: api.unwrap_or(Api::OpenAi),
                 key: text(&provider["key"]),
+                context: provider["context"].as_u64().and_then(|n| n.try_into().ok()),
             };
             config.providers.insert(name.clone(), provider);
         }
@@ -152,6 +168,7 @@ impl Config {
                     "address": provider.address,
                     "api": provider.api.name(),
                     "key": provider.key,
+                    "context": provider.context,
                 });
                 (name.clone(), value)
             })
@@ -298,7 +315,7 @@ mod tests {
     #[test]
     fn finds_models() {
         let config = Config::from_json(&json!({
-            "providers": {"a": {"address": "http://a/v1", "key": "secret"}, "b": {"address": "http://b/v1", "api": "anthropic"}},
+            "providers": {"a": {"address": "http://a/v1", "key": "secret"}, "b": {"address": "http://b/v1", "api": "anthropic"}, "c": {"address": "file:/srv/c d.gguf", "context": 100}},
             "models": [{"provider": "a", "id": "x"}, {"provider": "b", "id": "x"}, {"provider": "b", "id": "org/y"}],
             "default": "b/org/y",
             "budgets": {"default": 100, "1000": 5},
@@ -319,6 +336,9 @@ mod tests {
             (Some(5), Some(100))
         );
         assert_eq!(config.providers["b"].api, Api::Anthropic);
+        assert_eq!(config.providers["a"].file(), None);
+        assert_eq!(config.providers["c"].file(), Some("/srv/c d.gguf"));
+        assert_eq!(config.providers["c"].context, Some(100));
         let again = Config::from_json(&config.to_json());
         assert_eq!(again.to_json(), config.to_json());
     }

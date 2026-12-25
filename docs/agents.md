@@ -132,12 +132,13 @@ the same network over plain HTTP.
 
 ### 3. A model service
 
-Done, except for shipping a local engine. `models serve`, which `init` starts, passes the
+Done. `models serve`, which `init` starts, passes the
 questions of all programs on to models: on this computer, on another one in the network, or at
 a provider. It speaks the APIs that harnesses already use, those of OpenAI and Anthropic.
 
 ```sh
 sudo models add openrouter https://openrouter.ai/api/v1 some/model   # asks for the key
+sudo models add local /srv/Qwen3-0.6B-Q8_0.gguf                      # runs here
 models                                  # what there is
 git diff | models ask "Write a commit message"
 sudo models budget alice 2M             # tokens each day
@@ -164,13 +165,21 @@ sandbox run --model=default --tokens=200k --write . -- yawl
 In Yawl, it is a provider like any other, with `"baseUrl": "http://127.0.0.1:4141/v1"` and
 `"apiKey": "$OPENAI_API_KEY"`; `rootfs/testdata/yawl-models.json` is an example.
 
-[nibble-rs](https://github.com/alan13367/nibble-rs) fits as the local engine: Rust,
-no dependencies, and it already has such a server. It compiles for Ristux without a change
-with `scripts/build_for_ristux.sh`, and answered from a sandbox without network with
-Qwen3-0.6B in a virtual machine, added with
-`models add --no-key local http://127.0.0.1:8080/v1`. It is not in the image yet, because
-the programs of others come from crates.io, where it is not published. Large pages would make
-it faster.
+[nibble-rs](https://github.com/alan13367/nibble-rs) is the engine for models on this
+computer: Rust, without dependencies, and as published on crates.io. `models add` with a file
+in the format GGUF is all that it needs.
+
+- **It runs only while it is used**, because it takes as much memory as the model. The first
+  question starts it, and it ends ten minutes after the last one. There is one at a time; who
+  wants another model waits until the answers of the first have ended.
+- **It is in a sandbox that can read this one file**, and nothing of the service. A file from
+  the internet that exploits a mistake in the engine does not find the keys of providers.
+- It listens at a port that changes, with a key that only the service knows, so nobody gets
+  around the budgets. Its priority is low, because an answer takes all processors for a while.
+- The context is 8,192 tokens, or what `--context` says. Agents need more than that, and each
+  token of it takes memory: with Qwen3-0.6B about 110 KB.
+
+Large pages would make it faster. `scripts/tiny_model.py` makes a file of 100 KB for the tests.
 
 Expectations for the N150 have to be modest. It has four small cores, and each token
 of a dense model reads the whole model from memory. With an estimated 25 to 40 GB/s,

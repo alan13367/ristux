@@ -152,6 +152,7 @@ link /bin/amixer small
 link /bin/aplay small
 link /bin/arecord small
 link /bin/blkid small
+link /bin/chvt small
 link /bin/efibootmgr small
 link /bin/findmnt small
 link /bin/flock small
@@ -292,6 +293,7 @@ file /bin/find ../build/ports/out/find
 file /bin/xargs ../build/ports/out/xargs
 file /bin/jaq ../build/ports/out/jaq
 file /bin/yawl ../build/ports/out/yawl
+file /bin/nibble ../build/ports/out/nibble
 link /bin/jq jaq
 # Scripts begin with this path.
 link /usr/bin/env /bin/env
@@ -490,6 +492,7 @@ package command_check 0.1.0 /bin/command_check
 package coreutils 0.13.0 /bin/coreutils
 package ripgrep 16.0.0 /bin/rg
 package yawl 0.3.2 /bin/yawl
+package nibble-cli 0.1.0 /bin/nibble
 package fd 10.5.2 /bin/fd
 package findutils 0.11.0 /bin/find
 package findutils 0.11.0 /bin/xargs

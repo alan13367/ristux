@@ -32,6 +32,7 @@ const COMMANDS: &[(&str, fn() -> Outcome)] = &[
     ("aplay", sound::aplay),
     ("arecord", sound::arecord),
     ("blkid", disks::blkid),
+    ("chvt", system::chvt),
     ("efibootmgr", boot_menu::efibootmgr),
     ("findmnt", mounts::findmnt),
     ("flock", system::flock),

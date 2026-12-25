@@ -1,4 +1,4 @@
-//! Commands about files and the system: `flock`, `setsid`, `mountpoint`, `getent`, `lscpu`, and
+//! Commands about files and the system: `chvt`, `flock`, `setsid`, `mountpoint`, `getent`, `lscpu`, and
 //! `strings`.
 
 use std::{
@@ -196,6 +196,67 @@ pub fn flock() -> Outcome {
     let status = command.status();
     let status = status.map_err(|err| (NOT_AVAILABLE, not_started(&words, &err)))?;
     Ok(code_of(status))
+}
+
+const CHVT_HELP: &str = "\
+Usage: chvt [OPTION] N
+Bring virtual console N to the front. 1 to 6 are terminals, and 7 is the desktop.
+
+  -w, --wait       wait until it is there
+  -h, --help       show this help
+  -V, --version    show the version
+
+Ctrl+Alt+F1 and so on do the same. Everybody can do it from the console in front, and
+root from everywhere.
+";
+
+const CHVT: Known = Known {
+    short: "whV",
+    long: &[("wait", 'w'), ("help", '\u{1}'), ("version", '\u{2}')],
+    stops_early: false,
+};
+
+pub fn chvt() -> Outcome {
+    const VT_ACTIVATE: libc::c_ulong = 0x5606;
+    const VT_WAITACTIVE: libc::c_ulong = 0x5607;
+    let Some(found) = options(&CHVT, "chvt", CHVT_HELP)? else {
+        return Ok(0);
+    };
+    let [number] = &*found.rest else {
+        let more = "Try 'chvt --help' for more information.";
+        return Err((1, format!("this needs the number of a console\n{more}")));
+    };
+    let number = shown(number);
+    let console: libc::c_ulong = number
+        .parse()
+        .map_err(|_| (1, format!("not a number: '{number}'")))?;
+    // In a window or over the network, the own terminal is no console.
+    let mut result = Err(io::Error::from_raw_os_error(libc::ENOTTY));
+    for place in ["/dev/tty", "/dev/tty0"] {
+        result = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(place)
+            .and_then(|terminal| {
+                let ask = |request: libc::c_ulong| {
+                    // SAFETY: These requests take a number.
+                    match unsafe { libc::ioctl(terminal.as_raw_fd(), request as _, console) } {
+                        0.. => Ok(()),
+                        _ => Err(io::Error::last_os_error()),
+                    }
+                };
+                ask(VT_ACTIVATE)?;
+                match found.options.iter().any(|(letter, _)| *letter == 'w') {
+                    true => ask(VT_WAITACTIVE),
+                    false => Ok(()),
+                }
+            });
+        if !matches!(&result, Err(err) if err.raw_os_error() == Some(libc::ENOTTY)) {
+            break;
+        }
+    }
+    result.map_err(|err| (1, format!("console {number}: {}", describe(&err))))?;
+    Ok(0)
 }
 
 const SETSID_HELP: &str = "\

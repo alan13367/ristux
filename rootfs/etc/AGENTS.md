@@ -107,4 +107,5 @@ use one, also without a network; `OPENAI_BASE_URL` and `OPENAI_API_KEY` are set 
 - Changes reach the disk within five seconds, or at once with `sync`.
 - Root's password and `sudo` are for the user. `sudo` asks each time.
 - The console is `/dev/tty1` to `/dev/tty6`, and the desktop is on the seventh.
+  `chvt 7` or Ctrl+Alt+F7 goes there.
 - When a program crashes, the console says why, with the address of the instruction.

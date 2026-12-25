@@ -35,7 +35,8 @@ Each line only knows the one below it. The kernel knows nothing about windows.
   - Compositors in Rust from elsewhere use these calls, too.
   - `/dev/fb0` would be less work, but none of this is possible with it.
 - **Virtual consoles as on Linux.** `/dev/tty1` to `tty6` are terminals, and the desktop is on
-  `tty7`. `Ctrl+Alt+F1` to `F8` switch, and among terminals also `Alt+F1` to `F6`. The kernel
+  `tty7`. `Ctrl+Alt+F1` to `F8` switch, and among terminals also `Alt+F1` to `F6`; so does `chvt 7`. On a Mac with QEMU, that is
+  Fn+Control+Option+F7. The kernel
   handles these keys before any program sees them, also when one has grabbed the keyboard.
   `/dev/tty0` is the one in front. Only the first terminal has a login from the start; the others
   get theirs when somebody goes there.

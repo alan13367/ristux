@@ -88,6 +88,40 @@ sandbox run --model=test --write . --write ~/.yawl -- yawl --json --no-stdin -m 
 is "Yawl in a sandbox" "$(jq -r '.status, .tool_calls' ../yawl.out | tr '\n' ' ')" "completed 7 "
 has "what Yawl did" "$(jq -r .text ../yawl.out)" "hello from an agent"
 
+# A model on this computer
+mkdir -p /srv; curl -s -o /srv/tiny.gguf http://10.0.2.100/tiny.gguf
+engine() { pgrep -x nibble | wc -l; }
+is "add a file" "$(cd /srv && models add local tiny.gguf)" "local: 1 models"
+has "its name" "$(models)" "tiny "
+is "it runs" "$(engine)" 1
+local="{\"model\":\"tiny\",\"max_tokens\":5,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+tokens() { jq -r '.usage.prompt_tokens, .usage.completion_tokens, .error.message' | tr '\n' ' '; }
+is "it answers" "$(curl -s $here/v1/chat/completions -d "$local" | tokens)" "21 5 null "
+is "in a sandbox without a network" "$(sandbox run --model=tiny -- sh -c "curl -s \$OPENAI_BASE_URL/chat/completions -H \"x-api-key: \$OPENAI_API_KEY\" -d '$local'" | tokens)" "21 5 null "
+is "it counts" "$(models usage --json | jq '[.days[]["0"]["local/tiny"].output] | add')" 10
+is "whose engine" "$(ps -eo user,comm | awk '$2 == "nibble" { print $1 }')" models
+port=$(ss -Htln | grep -o '127.0.0.1:[0-9]*' | grep -v ':4141' | head -1)
+has "nobody gets around the service" "$(as asker "curl -s http://$port/v1/models")" "invalid or missing API key"
+is "its key is secret" "$(as asker 'cat /proc/$(pgrep -x nibble)/environ' 2>&1 | grep -ac NIBBLE)" 0
+kill -9 "$(pgrep -x nibble)"; sleep 0.5
+is "after a crash" "$(curl -s $here/v1/chat/completions -d "$local" | tokens)" "21 5 null "
+curl -s $here/v1/chat/completions -d "$local" > ../a & curl -s $here/v1/chat/completions -d "$local" > ../b & wait %1 %2
+is "two at once" "$(cat ../a ../b | tokens)" "21 5 null 21 5 null "
+models add --context=100 local /srv/tiny.gguf > /dev/null; is "another context" "$(ps -eo comm,args | grep -c '^nibble .*--ctx 100')" 1
+has "a file that is no model" "$(models add bad /etc/passwd.gguf 2>&1; cp /etc/passwd /srv/bad.gguf; models add bad /srv/bad.gguf 2>&1)" "does not start: "
+is "one that nobody else can read" "$(install -m 600 /srv/tiny.gguf /srv/own.gguf; models add own /srv/own.gguf 2>&1 | grep -c "Permission denied; the user 'models'")" 1
+has "a file with a key" "$(curl -s --unix-socket /run/models/all.sock http://x/admin -d '{"do":"add","name":"x","address":"file:/srv/tiny.gguf","key":"k"}')" "neither a key"
+models remove local; is "it ends" "$(engine)" 0
+is "it is gone" "$(models | grep -c tiny)" 0
+mkdir -p /etc/systemd/system/models.service.d; printf '[Service]\nEnvironment=MODELS_IDLE=2\n' > /etc/systemd/system/models.service.d/idle.conf
+systemctl daemon-reload; systemctl restart models; sleep 1
+models add local /srv/tiny.gguf > /dev/null; is "it waits for more" "$(engine)" 1
+sleep 3; is "it ends when nobody asks" "$(engine)" 0
+is "it starts again" "$(curl -s $here/v1/chat/completions -d "$local" | tokens)" "21 5 null "
+systemctl stop models; is "it ends with the service" "$(engine)" 0
+rm -r /etc/systemd/system/models.service.d /srv/tiny.gguf /srv/own.gguf /srv/bad.gguf; systemctl daemon-reload; systemctl start models; sleep 1
+models remove local
+
 models remove free
 lacks "remove" "$(models)" free
 kill "$(pgrep -x models)"; sleep 3

@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 
 use crate::{
     config::{Api, Config, Count, Model, PLACE, Provider, Usage},
+    engine::{self, Engines},
     meter::{self, Meter},
 };
 
@@ -48,9 +49,9 @@ const FIELDS: [&str; 4] = [
 ];
 
 /// A message for a program, with the status of HTTP.
-struct Refusal(u16, String);
+pub struct Refusal(pub u16, pub String);
 
-type Answer<T> = Result<T, Refusal>;
+pub type Answer<T> = Result<T, Refusal>;
 
 struct Pass {
     user: u32,
@@ -74,6 +75,7 @@ struct State {
 #[derive(Default)]
 struct Service {
     state: Mutex<State>,
+    engines: Engines,
     connections: AtomicUsize,
 }
 
@@ -95,7 +97,7 @@ struct Request {
     body: Vec<u8>,
 }
 
-fn refuse<T>(status: u16, message: impl Into<String>) -> Answer<T> {
+pub fn refuse<T>(status: u16, message: impl Into<String>) -> Answer<T> {
     Err(Refusal(status, message.into()))
 }
 
@@ -165,6 +167,8 @@ pub fn serve() -> Result<(), String> {
         state: Mutex::new(state),
         ..Service::default()
     });
+    let other = Arc::clone(&service);
+    thread::spawn(move || other.engines.watch());
     let listen = |place: &str| {
         let _ = fs::remove_file(place);
         let listener = UnixListener::bind(place)?;
@@ -352,7 +356,7 @@ fn send(
 }
 
 /// All models that a provider has.
-fn models_of(provider: &Provider) -> Answer<Vec<String>> {
+pub fn models_of(provider: &Provider) -> Answer<Vec<String>> {
     let (head, body) = send(provider, "GET", "/models", &[], b"")?;
     let mut text = Vec::new();
     let read = body.take(LONGEST_BODY).read_to_end(&mut text);
@@ -566,8 +570,10 @@ impl Service {
         };
         let mut state = self.state();
         let config = &mut state.config;
+        let old = config.providers.get(&name).cloned();
         match &*text("do") {
             "add" => {
+                let name = name.clone();
                 if let Some((provider, ids)) = new {
                     answer["models"] = json!(ids.len());
                     config.models.retain(|model| model.provider != name);
@@ -586,12 +592,19 @@ impl Service {
             }
             "default" => config.default = Some(find(config, &name)?.full_name()),
             "budget" => match wanted["tokens"].as_u64() {
-                Some(tokens) => drop(config.budgets.insert(name, tokens)),
+                Some(tokens) => drop(config.budgets.insert(name.clone(), tokens)),
                 None => drop(config.budgets.remove(&name)),
             },
             other => return refuse(400, format!("unknown: '{other}'")),
         }
         config.save().map_err(|err| Refusal(503, err))?;
+        let new = config.providers.get(&name).cloned();
+        drop(state);
+        if let Some(old) = old
+            && !new.is_some_and(|new| new.is_same_file(&old))
+        {
+            self.engines.forget(&old);
+        }
         Ok(answer)
     }
 
@@ -603,10 +616,11 @@ impl Service {
                 "the name of a provider has letters, digits, '-', '_', and '.'",
             );
         }
-        let address = wanted["address"]
-            .as_str()
-            .unwrap_or_default()
-            .trim_end_matches('/');
+        let address = wanted["address"].as_str().unwrap_or_default();
+        if let Some(file) = address.strip_prefix(engine::SCHEME) {
+            return self.new_file(file, wanted);
+        }
+        let address = address.trim_end_matches('/');
         let url = Url::parse(address).map_err(|err| Refusal(400, err))?;
         if !address.contains("://") || !matches!(&*url.scheme, "http" | "https") {
             return refuse(400, "the address has to begin with http:// or https://");
@@ -627,7 +641,12 @@ impl Service {
             }
         };
         let address = address.to_owned();
-        let provider = Provider { address, api, key };
+        let provider = Provider {
+            address,
+            api,
+            key,
+            context: None,
+        };
         let named = wanted["models"].as_array().into_iter().flatten();
         let named: Vec<_> = named.filter_map(Value::as_str).map(str::to_owned).collect();
         let ids = match named.is_empty() {
@@ -635,6 +654,30 @@ impl Service {
             false => named,
         };
         Ok((provider, ids))
+    }
+
+    /// A model that runs on this computer. It is started, to see that it works.
+    fn new_file(&self, file: &str, wanted: &Value) -> Answer<(Provider, Vec<String>)> {
+        if !file.starts_with('/') {
+            return refuse(400, "the file needs a path from the root directory");
+        }
+        if ["key", "api"].iter().any(|name| wanted[name].is_string()) {
+            return refuse(400, "a file has neither a key nor another API");
+        }
+        let provider = Provider {
+            address: format!("{}{file}", engine::SCHEME),
+            api: Api::OpenAi,
+            key: None,
+            context: wanted["context"].as_u64().and_then(|n| n.try_into().ok()),
+        };
+        let mut named = wanted["models"].as_array().into_iter().flatten();
+        let id = match (named.next().and_then(Value::as_str), named.next()) {
+            (_, Some(_)) => return refuse(400, "a file has only one model"),
+            (Some(id), None) => id.to_owned(),
+            (None, None) => engine::name_of(file),
+        };
+        self.engines.get(&provider)?;
+        Ok((provider, vec![id]))
     }
 
     /// Checks the budgets of a user and of a pass, and counts a request as running.
@@ -746,8 +789,14 @@ impl Service {
             .iter()
             .filter_map(|name| Some((*name, request.lines.get(name)?)));
         let fields: Vec<_> = given.collect();
-        let sent = send(&provider, "POST", rest, &fields, text.as_bytes());
-        let (head, mut answer) = match sent {
+        // The engine must stay until the answer has ended.
+        let engine = provider.file().map(|_| self.engines.get(&provider));
+        let sent = engine.transpose().and_then(|engine| {
+            let provider = engine.as_ref().map_or(&provider, |engine| &engine.provider);
+            let sent = send(provider, "POST", rest, &fields, text.as_bytes())?;
+            Ok((sent, engine))
+        });
+        let ((head, mut answer), _engine) = match sent {
             Ok(sent) => sent,
             Err(refusal) => {
                 self.end(&ticket, None);
