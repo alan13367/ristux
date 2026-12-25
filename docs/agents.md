@@ -102,7 +102,7 @@ reached through their sockets in `/tmp`, because a socket needs a rule of its ow
 
 What Yawl itself does, such as editing files and talking to the model, stays outside.
 `unset YAWL_SHELL` turns this off, and other harnesses can use `agent-sh` as their shell, too.
-This needs Yawl 0.3.2; older versions ignore the variable. To keep all of a harness in a
+To keep all of a harness in a
 sandbox, start it in one:
 
 ```sh

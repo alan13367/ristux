@@ -85,7 +85,7 @@ is "the key in memory" "$(as asker 'cat /proc/$(pgrep -x models)/mem /proc/$(pgr
 # Yawl
 mkdir -p ~/.yawl; cp /usr/share/testdata/yawl-models.json ~/.yawl/config.json
 sandbox run --model=test --write . --write ~/.yawl -- yawl --json --no-stdin -m ristux:test Go > ../yawl.out
-is "Yawl in a sandbox" "$(jq -r '.status, .tool_calls' ../yawl.out | tr '\n' ' ')" "completed 5 "
+is "Yawl in a sandbox" "$(jq -r '.status, .tool_calls' ../yawl.out | tr '\n' ' ')" "completed 7 "
 has "what Yawl did" "$(jq -r .text ../yawl.out)" "hello from an agent"
 
 models remove free

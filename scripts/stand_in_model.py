@@ -23,6 +23,9 @@ STEPS = [
     ("edit_file", {"path": "/tmp/agent/hello.rs", "old_string": "hello", "new_string": "goodbye"}),
     ("read_file", {"path": "/tmp/agent/hello.rs"}),
     ("shell", {"command": "rg -c goodbye /tmp/agent/hello.rs; echo to-stderr >&2; exit 3"}),
+    # The commands are in a sandbox, always in the same one.
+    ("shell", {"command": "cat ~/.yawl/config.json; echo stays > ~/mine; sleep 500 > /dev/null 2>&1 & exit 0"}),
+    ("shell", {"command": "cat ~/mine; echo left-$(pgrep -c -f 'sleep 50[0]')"}),
 ]
 
 

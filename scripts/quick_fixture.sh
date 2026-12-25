@@ -139,17 +139,21 @@ case "$SCENARIO" in
       "mkdir -p ~/.yawl; cp /usr/share/testdata/yawl.json ~/.yawl/config.json; cd /tmp"
       "yawl --json --no-stdin -m stand-in:test Go > yawl.out; echo status-\$?" "__prompt"
       "jq -r '.status, .tool_calls, .tool_errors, .text' yawl.out"
-      "yawl --version"
+      "yawl --version; sleep 2; echo later-\$(pgrep -c -f 'sleep 50[0]')" "__prompt"
     )
     EXPECTS=(
       "^status-0$"
       "^completed$"
-      "^5$"
+      "^7$"
       "^1$"
       "^hello from an agent$"
       "println!(\"goodbye from an agent\");"
       "^to-stderr$"
       "exit code: 3"
+      "config.json: No such file or directory"
+      "^stays$"
+      "^left-1$"
+      "^later-0$"
       "^yawl [0-9]"
     )
     ;;
