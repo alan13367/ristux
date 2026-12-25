@@ -11,6 +11,7 @@ use std::{
 use ristux_drawing::{
     geometry::{Rect, Region},
     paint::{Picture, over},
+    pictures,
     shapes::{self, Icons},
     text::{Fonts, Line, Style, fade},
 };
@@ -207,11 +208,33 @@ fn wrap(
     }
 }
 
+/// Icons with colors in the sizes that they are shown in.
+#[derive(Default)]
+struct Scaled(HashMap<(*const Picture, i32), [Rc<Picture>; 2]>);
+
+impl Scaled {
+    /// The original is kept as well, so that its address stays its own.
+    fn get(&mut self, picture: &Rc<Picture>, size: i32) -> Rc<Picture> {
+        let make = || {
+            let longest = picture.width.max(picture.height).max(1);
+            let side = |side: i32| (side * size / longest).max(1);
+            let new = pictures::scaled(picture, side(picture.width), side(picture.height));
+            [Rc::clone(picture), Rc::new(new)]
+        };
+        let [_, scaled] = self
+            .0
+            .entry((Rc::as_ptr(picture), size))
+            .or_insert_with(make);
+        Rc::clone(scaled)
+    }
+}
+
 /// Draws a tree of elements, and remembers what it has drawn.
 pub(crate) struct Drawer {
     pub theme: Theme,
     fonts: Fonts,
     icons: Icons,
+    scaled: Scaled,
     texts: Texts,
     items: Vec<Item>,
     /// The size of the last picture, and whether something was below all elements.
@@ -224,6 +247,7 @@ impl Drawer {
             theme,
             fonts,
             icons: Icons::default(),
+            scaled: Scaled::default(),
             texts: Texts::default(),
             items: Vec::new(),
             last: None,
@@ -279,6 +303,7 @@ impl Drawer {
             scale: scale(&self.theme),
             theme: &self.theme,
             fonts: &mut self.fonts,
+            scaled: &mut self.scaled,
             texts: &mut self.texts,
             doing,
             items: Vec::new(),
@@ -394,6 +419,7 @@ struct Layout<'a, M> {
     theme: &'a Theme,
     fonts: &'a mut Fonts,
     texts: &'a mut Texts,
+    scaled: &'a mut Scaled,
     doing: &'a mut Doing,
     items: Vec<Item>,
     zones: Vec<Zone<M>>,
@@ -485,7 +511,8 @@ impl<M: Clone> Layout<'_, M> {
                 (width.unwrap_or(0), height)
             }
             Kind::Icon(_, size, _) => (self.px(*size), self.px(*size)),
-            Kind::Picture(picture) => (picture.width, picture.height),
+            Kind::Picture(picture, None) => (picture.width, picture.height),
+            Kind::Picture(_, Some(size)) => (self.px(*size), self.px(*size)),
             Kind::Field { .. } => (self.px(160), self.line_height(USUAL_TEXT)),
             Kind::Slider(..) => (self.px(120), self.px(20)),
             Kind::Scroll(child) => self.size(child, room),
@@ -705,7 +732,11 @@ impl<M: Clone> Layout<'_, M> {
                 let area = Rect::new(x, y, size, size);
                 self.add(area, |color| Shape::Icon(name, size, color), *paint);
             }
-            Kind::Picture(picture) => {
+            Kind::Picture(picture, size) => {
+                let picture = &match size {
+                    Some(size) => self.scaled.get(picture, self.px(*size)),
+                    None => Rc::clone(picture),
+                };
                 let x = inner.x + (inner.width - picture.width) / 2;
                 let y = inner.y + (inner.height - picture.height) / 2;
                 let area = Rect::new(x, y, picture.width, picture.height);

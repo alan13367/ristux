@@ -68,7 +68,7 @@ fn find(programs: &[Application], wanted: &str) -> Vec<Choice> {
     ranked.sort_by_key(|(rank, _)| *rank);
     let mut choices: Vec<Choice> = ranked
         .into_iter()
-        .map(|(_, app)| choice(&app.icon, &app.name, &app.comment, Act::Start(app.clone())))
+        .map(|(_, app)| choice("", &app.name, &app.comment, Act::Start(app.clone())))
         .collect();
     if words.is_empty() {
         return choices;
@@ -193,7 +193,11 @@ impl Program for Launcher {
                 text(&*choice.comment).text_size(12.0).paint(Paint::Dim),
             ])
             .wide();
-            let row = row([icon(&choice.icon, 24), names])
+            let picture = match &choice.act {
+                Act::Start(app) => app.icon(24),
+                _ => icon(&choice.icon, 24),
+            };
+            let row = row([picture, names])
                 .gap(14)
                 .fill_all()
                 .padding(0, 12)

@@ -31,6 +31,7 @@ const EACCES: isize = -13;
 const EFAULT: isize = -14;
 const ENOTDIR: isize = -20;
 const EINVAL: isize = -22;
+const ESRCH: isize = -3;
 const ESPIPE: isize = -29;
 const ENOSYS: isize = -38;
 const ENOTSOCK: isize = -88;
@@ -1410,6 +1411,98 @@ fn parent_death(checks: &mut Checks) {
     let _ = sys::close(ends[0]);
 }
 
+/// What a program may do besides what its user may, and the name spaces that nobody gets.
+fn rights(checks: &mut Checks) {
+    const NEWEST: u32 = 0x2008_0522;
+    let get = |version: u32, pid: i32| {
+        let header = [version, pid as u32];
+        let mut sets = [7u32; 6];
+        let addr = sets.as_mut_ptr() as usize;
+        let result = call_with(125, &[header.as_ptr() as usize, addr]);
+        // SAFETY: the kernel has written to it.
+        (result, unsafe { (&raw const sets).read_volatile() })
+    };
+    let set = |sets: &[u32; 6]| {
+        let header = [NEWEST, 0];
+        let args = [header.as_ptr() as usize, sets.as_ptr() as usize];
+        call_with(126, &args)
+    };
+    let all = [u32::MAX, u32::MAX, 0, 0x1ff, 0x1ff, 0];
+    checks.that("the rights of root", get(NEWEST, 0) == (0, all));
+    checks.that("those of the first process", get(NEWEST, 1) == (0, all));
+    let old = [u32::MAX, u32::MAX, 0, 7, 7, 7];
+    checks.that("the first version", get(0x1998_0330, 0) == (0, old));
+    checks.is("rights of nobody", get(NEWEST, 0x7fff_fff0).0, ESRCH);
+    checks.is("rights of a negative one", get(NEWEST, -1).0, EINVAL);
+    checks.is("an unknown version", get(1, 0).0, EINVAL);
+    let mut asks = [0u32; 2];
+    let result = call_with(125, &[asks.as_mut_ptr() as usize, 0]);
+    // SAFETY: the kernel has written to it.
+    let answer = unsafe { (&raw const asks).read_volatile() };
+    checks.that("the newest version", result == 0 && answer[0] == NEWEST);
+    checks.is("rights from nowhere", call_with(125, &[1, 0]), EFAULT);
+    checks.is("set the same rights", set(&all), 0);
+    checks.is("take some away", set(&[1, 1, 0, 0, 0, 0]), EPERM);
+    checks.is("a right in the list", call_with(157, &[23, 40]), 1);
+    checks.is("none that exists", call_with(157, &[23, 41]), EINVAL);
+
+    let is_set = || call_with(157, &[39, 0]);
+    checks.is("new rights are possible", is_set(), 0);
+    checks.is("only on", call_with(157, &[38, 0]), EINVAL);
+    checks.is("nothing else", call_with(157, &[38, 1, 1]), EINVAL);
+    checks.is("no new rights", call_with(157, &[38, 1]), 0);
+    checks.is("they are off", is_set(), 1);
+    let child = status_of(|| i32::from(is_set() != 1));
+    checks.is("a child has none either", child as isize, 0);
+
+    checks.is("nothing to take apart", call_with(272, &[0]), 0);
+    checks.is("files of one's own", call_with(272, &[0x400]), EINVAL);
+    for flag in [17, 25, 26, 27, 28, 29, 30].map(|bit| 1usize << bit) {
+        checks.is("a name space", call_with(272, &[flag]), EPERM);
+        checks.is("a child in one", call_with(56, &[flag | 17]), EPERM);
+    }
+    checks.is("become a user", sys::setuid(1000), 0);
+    checks.that("a user has no rights", get(NEWEST, 0) == (0, [0; 6]));
+    checks.is("and gets none", set(&all), EPERM);
+    checks.is("what is true", set(&[0; 6]), 0);
+}
+
+/// Threads that make sure of what the others see.
+fn barriers(checks: &mut Checks) {
+    const NOW: usize = 1 << 3;
+    let offered = call_with(324, &[0, 0]);
+    checks.that("barriers", offered > 0 && offered as usize & NOW != 0);
+    checks.is("ask for them", call_with(324, &[1 << 4, 0]), 0);
+    checks.is("use one", call_with(324, &[NOW, 0]), 0);
+    checks.is("an unknown one", call_with(324, &[1 << 30, 0]), EINVAL);
+    checks.is("a flag for one", call_with(324, &[NOW, 1]), EINVAL);
+}
+
+/// Hints, and the question which pages are there.
+fn pages(checks: &mut Checks) {
+    const PAGE: usize = 4096;
+    let place = call_with(9, &[0, 4 * PAGE, 3, 0x22, usize::MAX, 0]) as usize;
+    // SAFETY: this is new memory.
+    unsafe { ((place + 2 * PAGE) as *mut u8).write_volatile(1) };
+    let mut there = [9u8; 5];
+    let ask = |addr: usize, len: usize, output: usize| call_with(27, &[addr, len, output]);
+    let output = there.as_mut_ptr() as usize;
+    checks.is("which pages are there", ask(place, 4 * PAGE - 5, output), 0);
+    // SAFETY: the kernel has written to it.
+    let there = unsafe { (&raw const there).read_volatile() };
+    checks.that("the one in use", there == [0, 0, 1, 0, 9]);
+    checks.is("from the middle", ask(place + 1, PAGE, output), EINVAL);
+    checks.is("a bad place", ask(place, PAGE, 1), EFAULT);
+    let _ = call_with(11, &[place + PAGE, PAGE]);
+    checks.is("a hole", ask(place, 4 * PAGE, output), -12);
+    let _ = call_with(11, &[place, 4 * PAGE]);
+
+    let file = open("/bin/sys_check", 0) as usize;
+    checks.is("read ahead", call_with(187, &[file, 0, 4096]), 0);
+    let _ = sys::close(file as i32);
+    checks.is("from nothing", call_with(187, &[file, 0, 4096]), EBADF);
+}
+
 fn set_limit(what: usize, now: u64, highest: u64) -> isize {
     let limit = [now, highest];
     call_with(160, &[what, limit.as_ptr() as usize])
@@ -1430,6 +1523,9 @@ fn limits(checks: &mut Checks) {
         in_child(checks, name, part);
     }
     in_child(checks, "a signal when the parent ends", parent_death);
+    in_child(checks, "rights", rights);
+    barriers(checks);
+    pages(checks);
     limit_for_cpu_time(checks);
     huge_times(checks);
 }
@@ -1738,7 +1834,6 @@ fn limit_rules(checks: &mut Checks) {
 }
 
 fn limits_of_others(checks: &mut Checks) {
-    const ESRCH: isize = -3;
     let change = |pid: isize, new: Option<[u64; 2]>| {
         let mut old = [0u64; 2];
         let new = new.as_ref().map_or(0, |new| new.as_ptr() as usize);
@@ -2623,7 +2718,6 @@ fn clones(checks: &mut Checks) {
         ("memory without waiting", 0x100 | SIGCHLD),
         ("shared files", 0x400 | SIGCHLD),
         ("a thread", 0x3d0f00),
-        ("a new name space", 0x20000 | SIGCHLD),
         ("an unknown option", 1 << 40 | SIGCHLD),
     ] {
         checks.is(name, clone(flags, [0, 0]), EINVAL);

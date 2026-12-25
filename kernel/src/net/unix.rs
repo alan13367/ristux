@@ -63,8 +63,8 @@ pub enum Key {
     Abstract(Option<SandboxId>, Vec<u8>),
 }
 
-/// The program at one end of a connection, when it was made.
-#[derive(Clone, Copy, Debug)]
+/// The program at one end of a connection when it was made, or the one that sent a message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Peer {
     pub pid: Pid,
     pub uid: u32,
@@ -79,6 +79,8 @@ pub struct Received {
     pub full_len: usize,
     pub files: Vec<File>,
     pub from: Address,
+    /// Who has sent it. A stream only gives data of one of them at a time to those who ask.
+    pub sender: Option<Peer>,
 }
 
 struct Message {
@@ -87,6 +89,7 @@ struct Message {
     start: usize,
     files: Vec<File>,
     from: Address,
+    sender: Peer,
 }
 
 struct Queue {
@@ -119,6 +122,8 @@ struct State {
     status: Status,
     /// Whether the program has not yet given up sending.
     can_send: bool,
+    /// Whether messages come with who has sent them.
+    wants_senders: bool,
     /// Time limits for receiving and sending, in milliseconds.
     timeouts: (Option<u64>, Option<u64>),
 }
@@ -179,7 +184,13 @@ impl Queue {
 
     /// Adds data, for a stream perhaps only a part of it. Takes the files if it adds
     /// anything.
-    fn write(&self, data: &[u8], files: &mut Vec<File>, from: &Address) -> Result<usize> {
+    fn write(
+        &self,
+        data: &[u8],
+        files: &mut Vec<File>,
+        from: &Address,
+        sender: Peer,
+    ) -> Result<usize> {
         let mut state = self.state.lock();
         if state.has_no_reader {
             return Err(match self.kind {
@@ -208,6 +219,7 @@ impl Queue {
             self.kind == Kind::Stream
                 && files.is_empty()
                 && last.files.is_empty()
+                && last.sender == sender
                 && last.data.len() + count <= JOINED_SIZE
         });
         if let Some(last) = joined {
@@ -227,6 +239,7 @@ impl Queue {
                 start: 0,
                 files: mem::take(files),
                 from: from.clone(),
+                sender,
             };
             state.used += message.cost();
             state.messages.push_back(message);
@@ -237,7 +250,7 @@ impl Queue {
     }
 
     /// Takes data. With `peek` it stays, and files do not come along.
-    fn read(&self, output: &mut [u8], peek: bool) -> Result<Received> {
+    fn read(&self, output: &mut [u8], peek: bool, wants_sender: bool) -> Result<Received> {
         let mut state = self.state.lock();
         if state.messages.is_empty() {
             return if state.has_no_writer || state.has_no_reader {
@@ -247,8 +260,8 @@ impl Queue {
             };
         }
         let received = match (self.kind, peek) {
-            (Kind::Stream, false) => state.read_stream(output),
-            (Kind::Stream, true) => state.peek_stream(output),
+            (Kind::Stream, false) => state.read_stream(output, wants_sender),
+            (Kind::Stream, true) => state.peek_stream(output, wants_sender),
             (_, true) => {
                 let message = &state.messages[0];
                 let len = copy(output, &message.data);
@@ -257,6 +270,7 @@ impl Queue {
                     full_len: message.data.len(),
                     files: Vec::new(),
                     from: message.from.clone(),
+                    sender: Some(message.sender),
                 }
             }
             (_, false) => {
@@ -266,6 +280,7 @@ impl Queue {
                     full_len: message.data.len(),
                     files: message.files,
                     from: message.from,
+                    sender: Some(message.sender),
                 }
             }
         };
@@ -298,16 +313,19 @@ impl Queue {
 
 impl QueueState {
     /// Data of several messages, but the files of only one.
-    fn read_stream(&mut self, output: &mut [u8]) -> Received {
+    fn read_stream(&mut self, output: &mut [u8], separates: bool) -> Received {
         let mut received = Received::default();
         while received.len < output.len() {
             let Some(message) = self.messages.front_mut() else {
                 break;
             };
             let has_files = !message.files.is_empty();
-            if has_files && received.len > 0 {
+            let sender = Some(message.sender);
+            let is_other = separates && sender != received.sender;
+            if (has_files || is_other) && received.len > 0 {
                 break;
             }
+            received.sender = received.sender.or(sender);
             let count = copy(&mut output[received.len..], &message.data[message.start..]);
             message.start += count;
             received.len += count;
@@ -324,14 +342,19 @@ impl QueueState {
         received
     }
 
-    fn peek_stream(&self, output: &mut [u8]) -> Received {
+    fn peek_stream(&self, output: &mut [u8], separates: bool) -> Received {
         let mut len = 0;
+        let sender = self.messages.front().map(|message| message.sender);
         for message in &self.messages {
+            if separates && Some(message.sender) != sender {
+                break;
+            }
             len += copy(&mut output[len..], &message.data[message.start..]);
         }
         Received {
             len,
             full_len: len,
+            sender,
             ..Received::default()
         }
     }
@@ -358,6 +381,7 @@ impl Socket {
                 maker: None,
                 status,
                 can_send: true,
+                wants_senders: false,
                 timeouts: (None, None),
             }),
         })
@@ -518,6 +542,7 @@ impl Socket {
         let own_address = self.address();
         let socket = Self::with_status(self.kind, own_address.clone(), status);
         let incoming = Arc::clone(&socket.incoming);
+        socket.set_wants_senders(self.wants_senders());
         let mut state = self.state.lock();
         let result = match &mut state.status {
             Status::Listening {
@@ -567,6 +592,7 @@ impl Socket {
         data: &[u8],
         files: &mut Vec<File>,
         target: Option<&Arc<Self>>,
+        sender: Peer,
     ) -> Result<usize> {
         let (queue, from) = {
             let state = self.state.lock();
@@ -602,20 +628,27 @@ impl Socket {
             return Err(SocketError::NotPermitted);
         }
         if files.is_empty() {
-            return queue.write(data, files, &from);
+            return queue.write(data, files, &from, sender);
         }
         let _passing = PASSING.lock();
         check_files(files, &queue)?;
-        queue.write(data, files, &from)
+        queue.write(data, files, &from, sender)
     }
 
     pub fn receive(&self, output: &mut [u8], peek: bool) -> Result<Received> {
-        if self.kind != Kind::Datagram
-            && !matches!(self.state.lock().status, Status::Connected { .. })
-        {
-            return Err(SocketError::NotConnected);
+        let wants_sender = {
+            let state = self.state.lock();
+            let is_connected = matches!(state.status, Status::Connected { .. });
+            if self.kind != Kind::Datagram && !is_connected {
+                return Err(SocketError::NotConnected);
+            }
+            state.wants_senders
+        };
+        let mut received = self.incoming.read(output, peek, wants_sender)?;
+        if !wants_sender {
+            received.sender = None;
         }
-        self.incoming.read(output, peek)
+        Ok(received)
     }
 
     pub fn shut_down(&self, reading: bool, writing: bool) -> Result<()> {
@@ -650,6 +683,14 @@ impl Socket {
         }
     }
 
+    pub fn wants_senders(&self) -> bool {
+        self.state.lock().wants_senders
+    }
+
+    pub fn set_wants_senders(&self, wants: bool) {
+        self.state.lock().wants_senders = wants;
+    }
+
     pub fn address(&self) -> Address {
         self.state.lock().address.clone()
     }
@@ -659,6 +700,22 @@ impl Socket {
             Status::Connected { address, peer, .. } => Some((address.clone(), *peer)),
             _ => None,
         }
+    }
+
+    /// What the next message has, or for a stream all that is there. A listener has none.
+    pub fn readable_bytes(&self) -> Option<usize> {
+        if self.is_listening() {
+            return None;
+        }
+        let state = self.incoming.state.lock();
+        let mut sizes = state
+            .messages
+            .iter()
+            .map(|message| message.data.len() - message.start);
+        Some(match self.kind {
+            Kind::Stream => sizes.sum(),
+            _ => sizes.next().unwrap_or(0),
+        })
     }
 
     pub fn poll(&self) -> PollReady {

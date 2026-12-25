@@ -326,6 +326,10 @@ impl Connection {
         self.state == State::Closed || self.can_send() && self.room() >= CAPACITY / 4
     }
 
+    pub fn readable_bytes(&self) -> usize {
+        self.input.len()
+    }
+
     pub fn is_readable(&self) -> bool {
         !self.input.is_empty() || self.has_input_end || self.state == State::Closed
     }

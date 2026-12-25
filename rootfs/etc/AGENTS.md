@@ -43,8 +43,9 @@ nodejs npm`. Ask for that with `request`.
 - **Node, Perl, and Ruby.** Use `python3`, a small Rust program, or `linux`.
 - **`apt`, `dnf`, and `brew`.** `pkg` lists what is installed, but there is no server with more.
 - **`docker`.** Use `sandbox`.
-- **A browser.** `xdg-open ADDRESS` shows a link with a QR code, so that people can open it on
-  their phone. `curl` fetches pages.
+- **A browser,** unless somebody has installed one: `sudo linux install firefox-esr` after
+  `sudo linux add alpine`. `xdg-open ADDRESS` opens a link with it, or shows a QR code, so that
+  people can open the link on their phone. `curl` fetches pages.
 - **`cargo test`** does not work yet, because programs cannot unwind after a panic. Write
   checks as a program that ends with a status, and run that. Cargo cannot use crates.io yet,
   either: use `path` dependencies or `--offline` with what is there.

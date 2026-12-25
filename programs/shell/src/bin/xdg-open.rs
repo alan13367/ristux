@@ -1,5 +1,5 @@
-//! `xdg-open FILE|ADDRESS`: opens a file with the program for its kind. There is no browser yet, so
-//! an address appears in a window, with a code that a phone can read, or in the terminal.
+//! `xdg-open FILE|ADDRESS`: opens a file with the program for its kind, and an address with a browser.
+//! Without one, it appears in a window, with a code that a phone can read, or in the terminal.
 
 use std::{
     env,
@@ -141,6 +141,12 @@ fn open_address(address: &str) -> ExitCode {
         return fail(WRONG_USE, &"the address has control characters");
     }
     if env::var_os("WAYLAND_DISPLAY").is_some() {
+        match start::open_address(&applications::with_hidden(), address) {
+            Some(Ok(())) => return ExitCode::SUCCESS,
+            // The code still helps.
+            Some(Err(error)) => complain(NAME, &error),
+            None => {}
+        }
         let command = [NAME, WINDOW, address].map(str::to_owned);
         return match start::start(&command, None) {
             Ok(()) => ExitCode::SUCCESS,
@@ -156,7 +162,7 @@ fn open_address(address: &str) -> ExitCode {
     if let Some(code) = Code::new(address) {
         print!("{}", code.text());
     }
-    println!("There is no browser here yet. Open this on another device:\n{address}");
+    println!("There is no browser for the terminal. Open this on another device:\n{address}");
     ExitCode::SUCCESS
 }
 
@@ -179,8 +185,8 @@ fn main() -> ExitCode {
         ["--help"] => {
             println!(
                 "usage: xdg-open FILE|ADDRESS\n\n\
-                 Opens a file with the program for its kind. There is no browser yet, so an\n\
-                 address is shown with a code that a phone can read."
+                 Opens a file with the program for its kind, and an address with the browser. If\n\
+                 there is none, the address is shown with a code that a phone can read."
             );
             ExitCode::SUCCESS
         }

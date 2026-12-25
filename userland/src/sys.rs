@@ -78,6 +78,7 @@ pub const NR_SYSINFO: usize = 99;
 pub const NR_TIMES: usize = 100;
 pub const NR_STATFS: usize = 137;
 pub const NR_FSTATFS: usize = 138;
+pub const NR_PRCTL: usize = 157;
 pub const NR_ARCH_PRCTL: usize = 158;
 pub const NR_SETRLIMIT: usize = 160;
 pub const NR_MOUNT: usize = 165;
@@ -1526,7 +1527,7 @@ fn message(
     control: &mut Control,
     control_len: usize,
     call: impl FnOnce(usize) -> isize,
-) -> (isize, i32) {
+) -> (isize, i32, usize) {
     let part = [data, len];
     let mut header = [0usize; 7];
     header[2] = part.as_ptr() as usize;
@@ -1536,20 +1537,30 @@ fn message(
         header[5] = control_len;
     }
     let result = call(header.as_mut_ptr() as usize);
-    control.len = header[5].min(control.len);
-    (result, header[6] as i32)
+    let all = header[5];
+    control.len = all.min(control.len);
+    (result, header[6] as i32, all)
 }
 
 /// Sends data together with open files.
 pub fn send_files(fd: i32, data: &[u8], files: &[i32], flags: i32) -> isize {
+    send_control(fd, data, 1, files, flags)
+}
+
+/// Says who sends the data: a process, a user, and a group.
+pub fn send_as(fd: i32, data: &[u8], who: [i32; 3]) -> isize {
+    send_control(fd, data, 2, &who, 0)
+}
+
+fn send_control(fd: i32, data: &[u8], kind: i32, numbers: &[i32], flags: i32) -> isize {
     let mut control = Control {
-        len: 16 + files.len() * 4,
+        len: 16 + numbers.len() * 4,
         level: 1,
-        kind: 1,
+        kind,
         files: [-1; MAX_SENT_FILES],
     };
-    control.files[..files.len()].copy_from_slice(files);
-    let control_len = if files.is_empty() { 0 } else { control.len };
+    control.files[..numbers.len()].copy_from_slice(numbers);
+    let control_len = if numbers.is_empty() { 0 } else { control.len };
     message(
         data.as_ptr() as usize,
         data.len(),
@@ -1567,6 +1578,18 @@ pub fn receive_files(
     room: usize,
     flags: i32,
 ) -> (isize, alloc::vec::Vec<i32>, i32) {
+    let (result, numbers, own, flags) = receive_control(fd, data, room, flags);
+    (result, numbers[..own].to_vec(), flags)
+}
+
+/// The same, but with all numbers after the first header, also those of a second one. The third
+/// result says how many belong to the first.
+pub fn receive_control(
+    fd: i32,
+    data: &mut [u8],
+    room: usize,
+    flags: i32,
+) -> (isize, alloc::vec::Vec<i32>, usize, i32) {
     let mut control = Control {
         len: 0,
         level: 0,
@@ -1574,15 +1597,16 @@ pub fn receive_files(
         files: [-1; MAX_SENT_FILES],
     };
     let control_len = if room == 0 { 0 } else { 16 + room * 4 };
-    let (result, flags) = message(
+    let (result, flags, all) = message(
         data.as_mut_ptr() as usize,
         data.len(),
         &mut control,
         control_len,
         |header| unsafe { syscall3(NR_RECVMSG, fd as usize, header, flags as usize) },
     );
-    let count = control.len.saturating_sub(16) / 4;
-    (result, control.files[..count].to_vec(), flags)
+    let count = |len: usize| len.saturating_sub(16) / 4;
+    let numbers = control.files[..count(all)].to_vec();
+    (result, numbers, count(control.len), flags)
 }
 
 #[inline]
@@ -1981,6 +2005,10 @@ pub fn setsid() -> isize {
 #[inline]
 pub fn setpgid(pid: usize, pgid: usize) -> isize {
     unsafe { syscall2(NR_SETPGID, pid, pgid) }
+}
+
+pub fn prctl(what: i32, args: [usize; 4]) -> isize {
+    unsafe { syscall5(NR_PRCTL, what as usize, args[0], args[1], args[2], args[3]) }
 }
 
 #[inline]

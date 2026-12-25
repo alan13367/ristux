@@ -74,10 +74,6 @@ pub(super) fn ioctl(file: &File, request: u64, argp: usize) -> Option<Result<u64
             with(file, |terminal| terminal.window).and_then(|window| write_bytes(argp, &window))
         }
         TIOCSWINSZ => set_window(file, argp),
-        FIONREAD => file
-            .readable_bytes()
-            .map_err(files::errno)
-            .and_then(|count| write_bytes(argp, &(count as u32).to_le_bytes())),
         TIOCOUTQ => write_bytes(argp, &[0; 4]),
         TIOCGPTN => match terminal {
             Terminal::Pty(number) if file.is_pty_master() => {

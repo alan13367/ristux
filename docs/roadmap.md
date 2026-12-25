@@ -317,8 +317,8 @@ QEMU has no Intel GPU to test with, and because 3D is more work than all the res
 ### Programs for Linux
 
 Programs that were compiled for Linux run without changes, for what nobody will write again.
-[linux.md](linux.md) has the design, what works, and what comes next: programs with
-windows, and a browser. The command `linux` gets and runs them. The system itself stays free of C.
+[linux.md](linux.md) has the design, what works, and what comes next. Programs with windows
+appear in the launcher, and Firefox works. The command `linux` gets and runs them. The system itself stays free of C.
 
 ### The agent track
 

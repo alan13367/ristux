@@ -85,7 +85,11 @@ pub fn icon(kind: Option<&str>) -> &'static str {
 
 /// The program that opens a kind. All text can be opened by one for plain text.
 pub fn opener<'a>(programs: &'a [Application], kind: &str) -> Option<&'a Application> {
-    let find = |kind: &str| programs.iter().find(|app| app.opens(kind));
+    // Programs for Linux open many kinds, but start slowly.
+    let find = |kind: &str| {
+        let all = || programs.iter().filter(|app| app.opens(kind));
+        all().find(|app| app.is_own()).or_else(|| all().next())
+    };
     find(kind).or_else(|| find("text/plain").filter(|_| kind.starts_with("text/")))
 }
 

@@ -11,7 +11,7 @@ mod system_files;
 
 use super::node::{DirectoryEntry, FsResult, Ino, NodeInfo, NodeKind, VfsError, VolumeStats};
 use crate::{
-    process::{self, OpenPlace, Pid},
+    process::{self, OpenPlace, Pid, Task},
     security::FileMetadata,
 };
 use process_files::ProcessFile;
@@ -25,11 +25,16 @@ const FIRST_ENTRY: Ino = 3;
 const PROCESS_SPACE: Ino = 128;
 /// The place of the directory `fd` after the process.
 const DESCRIPTORS: Ino = PROCESS_SPACE - 1;
+/// The place of the directory `task` with its threads.
+const THREADS: Ino = PROCESS_SPACE - 2;
+/// A thread has its directory at `FIRST_THREAD + tid * PROCESS_SPACE`, and its files after it.
+const FIRST_THREAD: Ino = 1 << 50;
 /// The links in it have the numbers `FIRST_DESCRIPTOR + pid * MOST_DESCRIPTORS + number`.
 const FIRST_DESCRIPTOR: Ino = 1 << 60;
 const MOST_DESCRIPTORS: Ino = 1 << 24;
 
 const _: () = assert!(FIRST_ENTRY as usize + ENTRIES.len() <= PROCESS_SPACE as usize);
+const _: () = assert!(process_files::FILES.len() < THREADS as usize);
 
 /// What a file or directory outside those of the processes contains.
 enum Content {
@@ -43,11 +48,31 @@ enum Node {
     /// A link to the process that asks.
     Current,
     Entry(&'static Entry),
-    Process(Pid),
-    ProcessFile(Pid, &'static ProcessFile),
+    /// A process, or a thread in the directory of one.
+    Process(Task),
+    /// The directory with the threads of a process.
+    Threads(Pid),
+    ProcessFile(Task, &'static ProcessFile),
     /// The directory with the open files of a process.
     Descriptors(Pid),
     Descriptor(Pid, usize),
+}
+
+/// The directory of a process or thread, or a file in it.
+fn of_task(task: Task, index: Ino) -> Option<Node> {
+    if index == 0 {
+        return Some(Node::Process(task));
+    }
+    let file = process_files::FILES.get(index as usize - 1)?;
+    Some(Node::ProcessFile(task, file))
+}
+
+/// The number of that directory.
+fn directory_of(task: Task) -> Ino {
+    match task.thread {
+        Some(tid) => FIRST_THREAD + tid * PROCESS_SPACE,
+        None => task.pid * PROCESS_SPACE,
+    }
 }
 
 fn node(ino: Ino) -> FsResult<Node> {
@@ -57,12 +82,17 @@ fn node(ino: Ino) -> FsResult<Node> {
             return None;
         }
         match ino % PROCESS_SPACE {
-            0 => Some(Node::Process(pid)),
             DESCRIPTORS => Some(Node::Descriptors(pid)),
-            index => process_files::FILES
-                .get(index as usize - 1)
-                .map(|file| Node::ProcessFile(pid, file)),
+            THREADS => Some(Node::Threads(pid)),
+            index => of_task(pid.into(), index),
         }
+    };
+    let of_thread = |ino: Ino| {
+        let tid = ino / PROCESS_SPACE;
+        let pid = process::process_of(tid)?;
+        let thread = Some(tid);
+        let is_visible = process::process_exists(pid);
+        is_visible.then(|| of_task(Task { pid, thread }, ino % PROCESS_SPACE))?
     };
     match ino {
         ROOT => Some(Node::Root),
@@ -73,6 +103,7 @@ fn node(ino: Ino) -> FsResult<Node> {
             let number = (ino % MOST_DESCRIPTORS) as usize;
             process::has_file(pid, number).then_some(Node::Descriptor(pid, number))
         }
+        FIRST_THREAD.. => of_thread(ino - FIRST_THREAD),
         _ => of_process(ino),
     }
     .ok_or(VfsError::NotFound)
@@ -101,8 +132,9 @@ pub fn info(ino: Ino) -> FsResult<NodeInfo> {
             Content::Directory => (NodeKind::Directory, 0o555, None),
             _ => (NodeKind::File, 0o444, None),
         },
-        Node::Process(pid) => (NodeKind::Directory, 0o555, Some(pid)),
-        Node::ProcessFile(pid, file) => (file.kind(), file.mode, Some(pid)),
+        Node::Process(task) => (NodeKind::Directory, 0o555, Some(task.pid)),
+        Node::Threads(pid) => (NodeKind::Directory, 0o555, Some(pid)),
+        Node::ProcessFile(task, file) => (file.kind(), file.mode, Some(task.pid)),
         Node::Descriptors(pid) => (NodeKind::Directory, 0o500, Some(pid)),
         Node::Descriptor(pid, _) => (NodeKind::Symlink, 0o700, Some(pid)),
     };
@@ -160,16 +192,28 @@ pub fn lookup(directory: Ino, name: &str) -> FsResult<Option<Ino>> {
             ".." => Some(own.directory()),
             _ => entry(),
         }),
-        (Node::Process(_) | Node::Descriptors(_), ".") => Ok(Some(directory)),
-        (Node::Process(_), "..") => Ok(Some(ROOT)),
-        (Node::Process(_), "fd") => Ok(Some(directory + DESCRIPTORS)),
+        (Node::Process(_) | Node::Descriptors(_) | Node::Threads(_), ".") => Ok(Some(directory)),
+        (Node::Process(task), "..") => Ok(Some(match task.thread {
+            Some(_) => task.pid * PROCESS_SPACE + THREADS,
+            None => ROOT,
+        })),
+        (Node::Process(Task { thread: None, .. }), "fd") => Ok(Some(directory + DESCRIPTORS)),
+        (Node::Process(Task { thread: None, .. }), "task") => Ok(Some(directory + THREADS)),
         (Node::Process(_), _) => {
             let index = process_files::FILES
                 .iter()
                 .position(|file| file.name == name);
             Ok(index.map(|index| directory + 1 + index as Ino))
         }
-        (Node::Descriptors(pid), "..") => Ok(Some(pid * PROCESS_SPACE)),
+        (Node::Threads(pid), _) if name != ".." => Ok(number(name)
+            .filter(|tid| process::thread_numbers(pid).contains(tid))
+            .map(|tid| {
+                directory_of(Task {
+                    pid,
+                    thread: Some(tid),
+                })
+            })),
+        (Node::Descriptors(pid) | Node::Threads(pid), "..") => Ok(Some(pid * PROCESS_SPACE)),
         (Node::Descriptors(pid), _) => Ok(number(name)
             .filter(|number| process::has_file(pid, *number))
             .map(|number| descriptor(pid, number))),
@@ -202,10 +246,22 @@ pub fn list(directory: Ino) -> FsResult<Vec<DirectoryEntry>> {
             }
         }
         Node::Entry(own) if matches!(own.content, Content::Directory) => {}
-        Node::Process(_) => {
-            found.push(entry("fd", directory + DESCRIPTORS, NodeKind::Directory));
+        Node::Process(task) => {
+            if task.thread.is_none() {
+                found.push(entry("fd", directory + DESCRIPTORS, NodeKind::Directory));
+                found.push(entry("task", directory + THREADS, NodeKind::Directory));
+            }
             for (ino, file) in (directory + 1..).zip(process_files::FILES) {
                 found.push(entry(file.name, ino, file.kind()));
+            }
+        }
+        Node::Threads(pid) => {
+            for tid in process::thread_numbers(pid) {
+                let ino = directory_of(Task {
+                    pid,
+                    thread: Some(tid),
+                });
+                found.push(entry(&tid.to_string(), ino, NodeKind::Directory));
             }
         }
         Node::Descriptors(pid) => {
@@ -225,7 +281,7 @@ pub fn read_link(ino: Ino) -> FsResult<Vec<u8>> {
         Node::Current => process::current_pid()
             .map(|pid| pid.to_string().into_bytes())
             .ok_or(VfsError::NotFound),
-        Node::ProcessFile(pid, file) if file.is_program() => {
+        Node::ProcessFile(Task { pid, .. }, file) if file.is_program() => {
             if !process::may_examine(pid) {
                 return Err(VfsError::PermissionDenied);
             }
@@ -245,7 +301,7 @@ fn descriptor(pid: Pid, number: usize) -> Ino {
 pub fn open_place(ino: Ino) -> FsResult<Option<OpenPlace>> {
     match node(ino)? {
         Node::Descriptor(pid, number) => Ok(Some(OpenPlace::Descriptor(pid, number))),
-        Node::ProcessFile(pid, file) => Ok(file.open_place(pid)),
+        Node::ProcessFile(task, file) => Ok(file.open_place(task.pid)),
         _ => Ok(None),
     }
 }
@@ -257,6 +313,11 @@ pub enum MountList {
     Short,
     /// As in `/proc/self/mountinfo`.
     Full,
+}
+
+/// Whether this is a link to a path in the whole system, also for programs with another root.
+pub fn leads_to_program(ino: Ino) -> bool {
+    matches!(node(ino), Ok(Node::ProcessFile(_, file)) if file.is_program())
 }
 
 /// How a file lists the mounts, if it does.
@@ -276,8 +337,10 @@ pub fn text(ino: Ino) -> FsResult<Vec<u8>> {
             Content::Directory => Err(VfsError::IsDirectory),
             Content::Mounts => Err(VfsError::Invalid),
         },
-        Node::ProcessFile(pid, file) => file.text(pid),
+        Node::ProcessFile(task, file) => file.text(task),
         Node::Current | Node::Descriptor(..) => Err(VfsError::Invalid),
-        Node::Root | Node::Process(_) | Node::Descriptors(_) => Err(VfsError::IsDirectory),
+        Node::Root | Node::Process(_) | Node::Threads(_) | Node::Descriptors(_) => {
+            Err(VfsError::IsDirectory)
+        }
     }
 }

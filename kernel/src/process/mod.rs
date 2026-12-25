@@ -85,6 +85,8 @@ pub enum ExitReason {
 /// A thread of a process.
 struct ThreadEntry {
     tid: Pid,
+    /// If it has another one than its process.
+    name: Option<String>,
     /// Nothing once it has ended. Only the first thread stays in the list then.
     handle: Option<Arc<Thread>>,
     /// Signals that only this thread got.
@@ -239,6 +241,7 @@ impl ThreadEntry {
     fn new(handle: Arc<Thread>, mask: u64, clear_tid: usize) -> Self {
         Self {
             tid: handle.id(),
+            name: None,
             handle: Some(handle),
             pending: Pending::new(),
             mask,

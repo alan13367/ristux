@@ -830,6 +830,17 @@ pub(super) fn sync() -> Result<u64, i64> {
     done(fs::sync())
 }
 
+pub(super) fn readahead(fd: usize) -> Result<u64, i64> {
+    let file = file(fd)?;
+    if !file.rights().read {
+        return Err(EBADF);
+    }
+    if file.special().is_some() || !can_seek(&file) {
+        return Err(EINVAL);
+    }
+    Ok(0)
+}
+
 pub(super) fn fadvise(fd: usize, offset: i64, advice: i32) -> Result<u64, i64> {
     if !(0..=5).contains(&advice) || offset < 0 {
         return Err(EINVAL);

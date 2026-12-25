@@ -49,7 +49,8 @@ pub(crate) enum Kind<M> {
         wraps: bool,
     },
     Icon(&'static str, i32, Paint),
-    Picture(Rc<Picture>),
+    /// With a size for icons. Others are drawn as they are.
+    Picture(Rc<Picture>, Option<i32>),
     Field {
         value: String,
         hint: String,
@@ -353,7 +354,12 @@ pub fn icon<M>(name: &str, size: i32) -> Element<M> {
 }
 
 pub fn picture<M>(picture: Rc<Picture>) -> Element<M> {
-    Element::new(Kind::Picture(picture))
+    Element::new(Kind::Picture(picture, None))
+}
+
+/// An icon with colors of its own, in any size.
+pub fn icon_picture<M>(picture: Rc<Picture>, size: i32) -> Element<M> {
+    Element::new(Kind::Picture(picture, Some(size)))
 }
 
 pub fn scroll<M>(child: Element<M>) -> Element<M> {

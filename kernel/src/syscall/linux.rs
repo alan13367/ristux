@@ -11,6 +11,7 @@ mod files;
 mod input;
 mod interfaces;
 mod netlink;
+mod rights;
 mod sandboxes;
 mod scheduling;
 mod signals;
@@ -33,6 +34,7 @@ use crate::{
         uaccess,
     },
     process::{self, MapSource, Place},
+    security::LAST_CAPABILITY,
     signal::Signal,
     sync::spinlock::SpinLock,
 };
@@ -63,6 +65,7 @@ pub const NR_pipe: u64 = 22;
 pub const NR_select: u64 = 23;
 pub const NR_sched_yield: u64 = 24;
 pub const NR_msync: u64 = 26;
+pub const NR_mincore: u64 = 27;
 pub const NR_madvise: u64 = 28;
 pub const NR_dup: u64 = 32;
 pub const NR_dup2: u64 = 33;
@@ -75,6 +78,10 @@ pub const NR_setreuid: u64 = 113;
 pub const NR_setregid: u64 = 114;
 pub const NR_getpgid: u64 = 121;
 pub const NR_getsid: u64 = 124;
+pub const NR_capget: u64 = 125;
+pub const NR_capset: u64 = 126;
+pub const NR_unshare: u64 = 272;
+pub const NR_membarrier: u64 = 324;
 pub const NR_rt_sigtimedwait: u64 = 128;
 pub const NR_rt_sigsuspend: u64 = 130;
 pub const NR_sigaltstack: u64 = 131;
@@ -218,6 +225,7 @@ pub const NR_sched_setaffinity: u64 = 203;
 pub const NR_sched_getaffinity: u64 = 204;
 pub const NR_getdents64: u64 = 217;
 pub const NR_set_tid_address: u64 = 218;
+pub const NR_readahead: u64 = 187;
 pub const NR_fadvise64: u64 = 221;
 pub const NR_clock_gettime: u64 = 228;
 pub const NR_clock_getres: u64 = 229;
@@ -504,6 +512,7 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
             Ok(0)
         }
         NR_msync => linux_msync(a0 as usize, a1 as usize, a2 as i32),
+        NR_mincore => linux_mincore(a0 as usize, a1 as usize, a2 as usize),
         NR_madvise => linux_madvise(a0 as usize, a1 as usize, a2 as i32),
         NR_dup => files::dup(a0 as usize),
         NR_dup2 => files::dup2(a0 as usize, a1 as usize),
@@ -668,7 +677,11 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_statfs => files::statfs(a0 as usize, a1 as usize),
         NR_fstatfs => files::fstatfs(a0 as usize, a1 as usize),
         NR_arch_prctl => linux_arch_prctl(a0 as i32, a1 as usize),
-        NR_prctl => linux_prctl(a0 as i32, a1),
+        NR_prctl => linux_prctl(a0 as i32, [a1, a2, a3, a4]),
+        NR_capget => rights::capget(a0 as usize, a1 as usize),
+        NR_capset => rights::capset(a0 as usize, a1 as usize),
+        NR_unshare => rights::unshare(a0),
+        NR_membarrier => rights::membarrier(a0 as i32, a1 as u32),
         NR_setxattr | NR_getxattr | NR_removexattr => files::no_attribute(a0 as usize, true),
         NR_lsetxattr | NR_lgetxattr | NR_lremovexattr => files::no_attribute(a0 as usize, false),
         NR_fsetxattr | NR_fgetxattr | NR_fremovexattr => files::no_open_attribute(a0 as usize),
@@ -788,6 +801,7 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_sched_setaffinity => scheduling::sched_setaffinity(a0 as i32, a1 as usize, a2 as usize),
         NR_sched_getaffinity => scheduling::sched_getaffinity(a0 as i32, a1 as usize, a2 as usize),
         NR_set_tid_address => linux_set_tid_address(a0 as usize),
+        NR_readahead => files::readahead(a0 as usize),
         NR_fadvise64 => files::fadvise(a0 as usize, a1 as i64, a3 as i32),
         NR_set_robust_list => linux_set_robust_list(a0 as usize, a1 as usize),
         NR_get_robust_list => linux_get_robust_list(a0 as i32 as i64, a1 as usize, a2 as usize),
@@ -949,13 +963,17 @@ fn report_unknown_call(number: u64, rip: u64) {
     }
 }
 
-fn linux_prctl(what: i32, value: u64) -> Result<u64, i64> {
+fn linux_prctl(what: i32, args: [u64; 4]) -> Result<u64, i64> {
     const PR_SET_PDEATHSIG: i32 = 1;
     const PR_GET_PDEATHSIG: i32 = 2;
     const PR_SET_NAME: i32 = 15;
     const PR_GET_NAME: i32 = 16;
+    const PR_CAPBSET_READ: i32 = 23;
+    const PR_SET_NO_NEW_PRIVS: i32 = 38;
+    const PR_GET_NO_NEW_PRIVS: i32 = 39;
     /// With the zero at the end.
     const NAME_LEN: usize = 16;
+    let value = args[0];
     match what {
         PR_SET_PDEATHSIG => {
             let signal = u8::try_from(value).map_err(|_| EINVAL)?;
@@ -993,6 +1011,12 @@ fn linux_prctl(what: i32, value: u64) -> Result<u64, i64> {
             uaccess::write_bytes(value as usize, &bytes)?;
             Ok(0)
         }
+        PR_CAPBSET_READ if value <= LAST_CAPABILITY => Ok(1),
+        PR_SET_NO_NEW_PRIVS if args == [1, 0, 0, 0] => {
+            process::keep_rights();
+            Ok(0)
+        }
+        PR_GET_NO_NEW_PRIVS if args == [0; 4] => Ok(files::user().keeps_rights.into()),
         _ => Err(EINVAL),
     }
 }
@@ -1042,6 +1066,9 @@ fn linux_clone(
         child: if_wanted(CLONE_CHILD_SETTID, child_tid),
         cleared: if_wanted(CLONE_CHILD_CLEARTID, child_tid),
     };
+    if flags & rights::NAMESPACES != 0 {
+        return Err(EPERM);
+    }
     let is_thread = flags & CLONE_THREAD != 0;
     let is_possible = if is_thread {
         // Two threads on one stack would destroy what the other one has there.
@@ -1598,6 +1625,23 @@ fn linux_madvise(addr: usize, len: usize, advice: i32) -> Result<u64, i64> {
         .map_err(map_mmap_error)
 }
 
+fn linux_mincore(addr: usize, len: usize, output: usize) -> Result<u64, i64> {
+    const PAGES_AT_ONCE: usize = 4096;
+    if addr % FRAME_SIZE != 0 {
+        return Err(EINVAL);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    let end = addr.checked_add(page_aligned_len(len)?).ok_or(ENOMEM)?;
+    for (index, start) in (addr..end).step_by(PAGES_AT_ONCE * FRAME_SIZE).enumerate() {
+        let part = start..end.min(start + PAGES_AT_ONCE * FRAME_SIZE);
+        let present = process::mincore(part).map_err(map_mmap_error)?;
+        uaccess::write_bytes(output.saturating_add(index * PAGES_AT_ONCE), &present)?;
+    }
+    Ok(0)
+}
+
 fn mmap_protection(prot: i32) -> Result<UserProtection, i64> {
     if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
         return Err(EINVAL);
@@ -1810,7 +1854,7 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
     }
     let is_console = matches!(file.terminal(), Some(fs::Terminal::Console(_)));
     match request {
-        terminals::FIONREAD if file.special().is_some() => {
+        terminals::FIONREAD => {
             let count = file.readable_bytes().map_err(files::errno)?;
             uaccess::write_bytes(argp, &(count as u32).to_le_bytes())?;
             Ok(0)

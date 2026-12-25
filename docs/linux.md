@@ -31,6 +31,30 @@ their package managers get from their servers:
   makes also runs outside of the directory.
 - **Debian, with glibc:** Bash, Perl, `apt` and `dpkg` with signatures and scripts, Python, and
   `gcc` with threads.
+- **Windows:** `foot`, the demos of GTK 3 and 4, and Firefox 153 ESR, all from Alpine. Firefox loads
+  pages over HTTPS, scrolls, searches, and opens links of other programs as tabs.
+
+## Programs with windows
+
+```sh
+sudo linux add alpine
+sudo linux install firefox-esr        # it is in the launcher then
+```
+
+- **They are programs of the desktop like all others.** The launcher and the panel read the
+  `.desktop` files of all systems, with icons from there (PNG, not SVG), and start the programs
+  with `linux run`. Those of the usual system count more than others with the same name.
+- **`xdg-open` opens addresses with a browser** if a system has one. For files, the programs of
+  Ristux come first. One for Linux gets the file that it opens, and nothing beside it.
+- **They see the socket for windows and nothing else of the session.** `sandbox run --windows` gives
+  this socket in an otherwise empty `XDG_RUNTIME_DIR`. The compositor lets such a program neither
+  read what is typed elsewhere nor see other windows.
+- **Each system has a D-Bus** for each session, because a second start of a browser asks the first
+  one over it to open a page. `linux run` starts `dbus-daemon` of the system when it is needed, in
+  a sandbox, and it ends with the desktop. Programs of Ristux do not use D-Bus.
+- **`linux install` adds what they need but do not ask for:** `dbus`, and a font, without which all
+  letters are boxes.
+- **Everything is drawn by the CPU,** also inside the programs, because there is no 3D yet.
 
 ## Python
 
@@ -87,16 +111,21 @@ linux shell
 ## What is next
 
 1. **Commands without `linux run`,** for programs that somebody uses all the time.
-2. **Programs with windows.** They need `memfd`, passing files through sockets, and Wayland,
-   which are all there, but nobody has tried it with GTK.
-3. **A browser.** Its own sandbox needs `seccomp` and name spaces, and it uses more kinds of
-   memory and threads than anything else.
+2. **`seccomp`, and an own `bwrap`** that makes sandboxes of Ristux. Until then, a browser cannot
+   build walls between its own processes: a page that breaks out of Firefox reaches what Firefox
+   can reach, which is its system, its home directory, and the network. Chromium does not start
+   without them, unless one turns them off.
+3. **More of the desktop:** downloads in the directory of the user, dialogs that let a program ask
+   for one file (portals), sound, and the protocols of Wayland for scaling and for input methods.
+4. **HTTP/3.** Its libraries need the options of UDP for ECN and for the address of a packet.
+   Firefox uses HTTP/2 instead.
 
 ## What is different from Linux
 
 - `futex` has no operations with priorities and no `FUTEX_WAKE_OP`. Moving threads from one
   futex to another wakes them instead. Programs have to expect that.
-- `clone3`, `rseq`, `membarrier`, `io_uring`, `capget`, `seccomp`, name spaces, and System V IPC
-  are missing. The C libraries and Node do without the first five.
+- `clone3`, `rseq`, `io_uring`, `seccomp`, and System V IPC are missing. The C libraries, Node, and
+  Firefox do without them. Name spaces are refused with `EPERM`, as Linux does where they are
+  turned off, so GTK reads its icons without a sandbox of its own inside of ours.
 - When the first thread of a program ends by itself, all others end, too.
 - Addresses are not random yet.

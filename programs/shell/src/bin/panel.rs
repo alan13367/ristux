@@ -99,7 +99,9 @@ impl Panel {
     }
 
     fn program(&self, id: &str) -> Option<&Application> {
-        self.programs.iter().find(|app| app.id == id)
+        let all = || self.programs.iter();
+        let by_window = || all().find(|app| !app.window.is_empty() && app.window == id);
+        all().find(|app| app.id == id).or_else(by_window)
     }
 
     fn set_menu(&mut self, menu: Option<Menu>, window: &mut Window) {
@@ -141,14 +143,17 @@ impl Panel {
         let windows = || self.windows.iter().filter(|it| it.name == id);
         let is_active = windows().any(|it| it.is_active);
         let count = windows().count() as i32;
-        let picture = self.program(id).map_or("app-window", |app| &app.icon);
+        let picture = match self.program(id) {
+            Some(app) => app.icon(22),
+            None => icon("app-window", 22),
+        };
         let mark = match (count, is_active) {
             (0, _) => space().size(4, 3),
             (_, true) => space().size(18, 3).radius(1).fill(Paint::Accent),
             _ => space().size(6, 3).radius(1).fill(Paint::Dim),
         };
         let looks = layers([
-            row([icon(picture, 22)]).centered().fill_all(),
+            row([picture]).centered().fill_all(),
             row([mark]).wide().along(Align::Middle),
         ])
         .along(Align::End)
@@ -378,7 +383,22 @@ impl Program for Panel {
             }
             Message::Program(id) => self.show_program(&id, window),
             Message::Another(id) => self.start(&id),
-            Message::Others => self.windows = window.others(),
+            Message::Others => {
+                let known = |programs: &Self, it: &Other| programs.program(&it.name).is_some();
+                let is_new = |it: &Other| self.windows.iter().all(|old| old.name != it.name);
+                let mut windows = window.others();
+                // It may have been installed after the panel has started.
+                if windows.iter().any(|it| is_new(it) && !known(self, it)) {
+                    self.programs = applications::with_hidden();
+                }
+                // Some windows do not have the name of their program.
+                for window in &mut windows {
+                    if let Some(app) = self.program(&window.name) {
+                        window.name.clone_from(&app.id);
+                    }
+                }
+                self.windows = windows;
+            }
             Message::Tick => {
                 self.time = Time::now();
                 self.network = Network::read();

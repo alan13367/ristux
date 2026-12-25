@@ -976,6 +976,20 @@ impl AddressSpace {
         unsafe { paging::get_pte_mut(self.p4, page) }.filter(|entry| paging::is_present(**entry))
     }
 
+    /// Whether each page of a range is in memory for this program, as numbers for `mincore`.
+    /// Nothing if a part is not mapped.
+    pub fn present(&self, range: Range<usize>) -> Option<Vec<u8>> {
+        if !self.has_all(range.start, range.len()) {
+            return None;
+        }
+        let pages = range.step_by(FRAME_SIZE);
+        Some(
+            pages
+                .map(|page| self.entry(page).is_some().into())
+                .collect(),
+        )
+    }
+
     /// Puts a page where none is yet.
     fn put(&mut self, addr: usize, page: Page, flags: PageFlags) -> Result<(), PagingError> {
         // SAFETY: the address is unused, and the page table gets the reference below.

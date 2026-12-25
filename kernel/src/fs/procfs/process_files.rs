@@ -7,13 +7,13 @@ use super::MountList;
 use crate::{
     fs::{FsResult, NodeKind, Terminal, VfsError},
     memory::{address_space::UserProtection, frame_allocator::FRAME_SIZE},
-    process::{self, OpenPlace, Pid, Report, Resource, State, UNLIMITED},
+    process::{self, OpenPlace, Pid, Report, Resource, State, Task, UNLIMITED},
 };
 
 /// Times are in units of 10 ms.
 const TICK: u64 = 10_000_000;
 
-type Text = fn(Pid) -> Option<Vec<u8>>;
+type Text = fn(Task) -> Option<Vec<u8>>;
 
 pub struct ProcessFile {
     pub name: &'static str,
@@ -33,18 +33,20 @@ enum Content {
 
 pub const FILES: &[ProcessFile] = &[
     ProcessFile::public("status", status),
-    ProcessFile::public("cmdline", |pid| Some(process::arguments(pid)?.to_vec())),
+    ProcessFile::public("cmdline", |task| {
+        Some(process::arguments(task.pid)?.to_vec())
+    }),
     ProcessFile::public("stat", stat),
     ProcessFile::public("statm", statm),
-    ProcessFile::public("comm", |pid| {
-        Some(format!("{}\n", process::report(pid)?.name).into_bytes())
+    ProcessFile::public("comm", |task| {
+        Some(format!("{}\n", process::report(task)?.name).into_bytes())
     }),
     ProcessFile::public("cgroup", |_| Some(b"0::/\n".to_vec())),
     ProcessFile::public("limits", limits),
     ProcessFile::public("oom_score_adj", |_| Some(b"0\n".to_vec())),
     ProcessFile::private("maps", 0o444, maps),
-    ProcessFile::private("environ", 0o400, |pid| {
-        Some(process::environment(pid)?.to_vec())
+    ProcessFile::private("environ", 0o400, |task| {
+        Some(process::environment(task.pid)?.to_vec())
     }),
     ProcessFile::new("mounts", 0o444, Content::Mounts(MountList::Short)),
     ProcessFile::new("mountinfo", 0o444, Content::Mounts(MountList::Full)),
@@ -95,14 +97,14 @@ impl ProcessFile {
         }
     }
 
-    pub fn text(&self, pid: Pid) -> FsResult<Vec<u8>> {
+    pub fn text(&self, task: Task) -> FsResult<Vec<u8>> {
         let text = match self.content {
             Content::Public(text) => text,
-            Content::Private(text) if process::may_examine(pid) => text,
+            Content::Private(text) if process::may_examine(task.pid) => text,
             Content::Private(_) => return Err(VfsError::PermissionDenied),
             _ => return Err(VfsError::Invalid),
         };
-        text(pid).ok_or(VfsError::NotFound)
+        text(task).ok_or(VfsError::NotFound)
     }
 }
 
@@ -144,8 +146,8 @@ fn priorities(report: &Report) -> (i32, u8) {
     }
 }
 
-fn stat(pid: Pid) -> Option<Vec<u8>> {
-    let report = process::report(pid)?;
+fn stat(task: Task) -> Option<Vec<u8>> {
+    let report = process::report(task)?;
     let sizes = report.sizes();
     let terminal = report.terminal.map_or(0, terminal_number);
     let foreground = report.terminal.and_then(crate::fs::foreground_group);
@@ -153,7 +155,8 @@ fn stat(pid: Pid) -> Option<Vec<u8>> {
     let (priority, real_time_priority) = priorities(&report);
     let policy = report.parameters.policy.number();
     let mut text = format!(
-        "{pid} ({}) {} {} {} {} {terminal} {foreground} 4194304 0 0 0 0 {} 0 {} 0 {priority} {} {} 0 {} {} {}",
+        "{} ({}) {} {} {} {} {terminal} {foreground} 4194304 0 0 0 0 {} 0 {} 0 {priority} {} {} 0 {} {} {}",
+        task.thread.unwrap_or(task.pid),
         report.name,
         report.state.letter(),
         report.parent.unwrap_or(0),
@@ -182,8 +185,8 @@ fn stat(pid: Pid) -> Option<Vec<u8>> {
     Some(text.into_bytes())
 }
 
-fn statm(pid: Pid) -> Option<Vec<u8>> {
-    let sizes = process::report(pid)?.sizes();
+fn statm(task: Task) -> Option<Vec<u8>> {
+    let sizes = process::report(task)?.sizes();
     let text = format!(
         "{} {} 0 {} 0 {} 0\n",
         sizes.all,
@@ -194,8 +197,8 @@ fn statm(pid: Pid) -> Option<Vec<u8>> {
     Some(text.into_bytes())
 }
 
-fn status(pid: Pid) -> Option<Vec<u8>> {
-    let report = process::report(pid)?;
+fn status(task: Task) -> Option<Vec<u8>> {
+    let report = process::report(task)?;
     let user = &report.credentials;
     let mut text = String::new();
     let mut line = |name: &str, value: core::fmt::Arguments| {
@@ -209,9 +212,9 @@ fn status(pid: Pid) -> Option<Vec<u8>> {
         "State",
         format_args!("{} ({})", state.letter(), state.name()),
     );
-    line("Tgid", format_args!("{pid}"));
+    line("Tgid", format_args!("{}", task.pid));
     line("Ngid", format_args!("0"));
-    line("Pid", format_args!("{pid}"));
+    line("Pid", format_args!("{}", task.thread.unwrap_or(task.pid)));
     line("PPid", format_args!("{}", report.parent.unwrap_or(0)));
     line("TracerPid", format_args!("0"));
     let [uid, euid, suid] = [user.uid, user.euid, user.suid];
@@ -247,13 +250,19 @@ fn status(pid: Pid) -> Option<Vec<u8>> {
     line("SigIgn", format_args!("{:016x}", report.ignored));
     line("SigCgt", format_args!("{:016x}", report.caught));
     // Root may do everything, and others nothing special.
-    let rights: u64 = if euid == 0 { (1 << 41) - 1 } else { 0 };
+    let rights = user.capabilities();
     line("CapInh", format_args!("{:016x}", 0));
     line("CapPrm", format_args!("{rights:016x}"));
     line("CapEff", format_args!("{rights:016x}"));
-    line("CapBnd", format_args!("{:016x}", (1u64 << 41) - 1));
+    line(
+        "CapBnd",
+        format_args!("{:016x}", crate::security::ALL_CAPABILITIES),
+    );
     line("CapAmb", format_args!("{:016x}", 0));
-    line("NoNewPrivs", format_args!("0"));
+    line(
+        "NoNewPrivs",
+        format_args!("{}", u8::from(user.keeps_rights)),
+    );
     line("Seccomp", format_args!("0"));
     let cpus = report.allowed_cpus & crate::sched::online_cpus();
     line("Cpus_allowed", format_args!("{cpus:x}"));
@@ -280,9 +289,9 @@ fn ranges(bits: u64) -> String {
     text
 }
 
-fn maps(pid: Pid) -> Option<Vec<u8>> {
+fn maps(task: Task) -> Option<Vec<u8>> {
     let mut text = String::new();
-    for mapping in process::mappings(pid)? {
+    for mapping in process::mappings(task.pid)? {
         let rights = match mapping.protection {
             UserProtection::None => "---",
             UserProtection::ReadOnly => "r--",
@@ -300,7 +309,10 @@ fn maps(pid: Pid) -> Option<Vec<u8>> {
             mapping.offset
         );
         let (place, name) = match &mapping.file {
-            Some(file) => (file.place().unwrap_or((0, 0)), file.path().ok()),
+            Some(file) => {
+                let path = file.path().map(crate::fs::seen);
+                (file.place().unwrap_or((0, 0)), path.ok())
+            }
             None if mapping.is_heap => ((0, 0), Some(String::from("[heap]"))),
             None if mapping.is_stack => ((0, 0), Some(String::from("[stack]"))),
             None => ((0, 0), None),
@@ -315,12 +327,12 @@ fn maps(pid: Pid) -> Option<Vec<u8>> {
     Some(text.into_bytes())
 }
 
-fn limits(pid: Pid) -> Option<Vec<u8>> {
+fn limits(task: Task) -> Option<Vec<u8>> {
     let mut text = format!(
         "{:<25} {:<20} {:<20} {:<10}\n",
         "Limit", "Soft Limit", "Hard Limit", "Units"
     );
-    for (resource, limit) in process::limit_values(pid)? {
+    for (resource, limit) in process::limit_values(task.pid)? {
         let (name, unit) = match resource {
             Resource::CpuTime => ("Max cpu time", "seconds"),
             Resource::FileSize => ("Max file size", "bytes"),

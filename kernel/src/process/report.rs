@@ -2,7 +2,10 @@
 
 use alloc::{string::String, sync::Arc, vec::Vec};
 
-use super::{ExitReason, Limits, Pid, Process, ProcessState, current_credentials, with_table};
+use super::{
+    ExitReason, Limits, Pid, Process, ProcessState, ThreadEntry, current_credentials,
+    with_current_thread, with_table,
+};
 use crate::{
     fs::{File, FsResult, Terminal, VfsError},
     memory::address_space::{Mapping, Sizes},
@@ -10,6 +13,19 @@ use crate::{
     sched::{self, Parameters},
     security::Credentials,
 };
+
+/// A process, or one of its threads.
+#[derive(Clone, Copy)]
+pub struct Task {
+    pub pid: Pid,
+    pub thread: Option<Pid>,
+}
+
+impl From<Pid> for Task {
+    fn from(pid: Pid) -> Self {
+        Self { pid, thread: None }
+    }
+}
 
 pub struct Report {
     pub name: String,
@@ -59,8 +75,26 @@ impl Report {
     }
 }
 
-pub fn report(pid: Pid) -> Option<Report> {
-    with_table(|table| table.get(pid).map(Process::report))
+pub fn report(task: Task) -> Option<Report> {
+    with_table(|table| table.get(task.pid)?.report(task.thread))
+}
+
+/// The process that has a thread, which has to run.
+pub fn process_of(thread: Pid) -> Option<Pid> {
+    with_table(|table| {
+        let mut processes = table.processes.iter();
+        let process = processes.find(|process| process.live_thread(thread).is_some())?;
+        Some(process.pid)
+    })
+}
+
+/// The numbers of the threads of a process. One that has ended still has the first.
+pub fn thread_numbers(pid: Pid) -> Vec<Pid> {
+    with_table(|table| {
+        let threads = table.get(pid).map(|process| process.threads.iter());
+        let threads = threads.into_iter().flatten();
+        threads.map(|thread| thread.tid).collect()
+    })
 }
 
 /// When it began, in nanoseconds after the start of the system.
@@ -144,7 +178,16 @@ impl OpenPlace {
 }
 
 impl Process {
-    fn report(&self) -> Report {
+    fn live_thread(&self, tid: Pid) -> Option<&ThreadEntry> {
+        self.threads.iter().find(|thread| thread.tid == tid)
+    }
+
+    /// What is different for each thread is that of the first one, unless `thread` names another.
+    fn report(&self, thread: Option<Pid>) -> Option<Report> {
+        let only = match thread {
+            Some(tid) => Some(self.live_thread(tid)?),
+            None => None,
+        };
         let threads = || {
             let threads = self.threads.iter();
             threads.filter_map(|thread| thread.handle.as_ref())
@@ -157,14 +200,29 @@ impl Process {
                 (State::Zombie, u32::from(signal))
             }
             ProcessState::Stopped(_) => (State::Stopped, 0),
-            _ if threads().all(|thread| thread.is_asleep()) => (State::Sleeping, 0),
-            _ => (State::Running, 0),
+            _ => {
+                let own = only.and_then(|entry| entry.handle.as_ref());
+                let is_asleep = match own {
+                    Some(thread) => thread.is_asleep(),
+                    None => threads().all(|thread| thread.is_asleep()),
+                };
+                let state = if is_asleep {
+                    State::Sleeping
+                } else {
+                    State::Running
+                };
+                (state, 0)
+            }
         };
-        let first = threads().next();
-        let entry = self.threads.first();
+        let entry = only.or(self.threads.first());
+        let first = match only {
+            Some(entry) => entry.handle.as_ref(),
+            None => threads().next(),
+        };
         let (ignored, caught) = self.actions.sets();
-        Report {
-            name: self.name.clone(),
+        let name = only.and_then(|entry| entry.name.as_ref());
+        Some(Report {
+            name: name.unwrap_or(&self.name).clone(),
             state,
             parent: self.parent,
             group: self.pgrp,
@@ -174,7 +232,10 @@ impl Process {
             umask: self.umask,
             threads: threads().count(),
             started: self.started,
-            runtime: self.runtime(),
+            runtime: match only {
+                Some(entry) => entry.handle.as_deref().map_or(0, sched::runtime),
+                None => self.runtime(),
+            },
             children_runtime: self.children_runtime,
             parameters: first.map_or(Parameters::DEFAULT, sched::parameters),
             cpu: first.map_or(0, |thread| thread.last_cpu()),
@@ -187,20 +248,28 @@ impl Process {
             file_slots: self.files.slots(),
             wait_status,
             memory: self.memory.clone(),
-        }
+        })
     }
 }
 
-/// The name of the current process.
+/// The name of the current thread.
 pub fn name() -> Option<String> {
-    super::with_current(|process| process.name.clone())
+    with_current_thread(|process, index| {
+        let own = process.threads[index].name.as_ref();
+        own.unwrap_or(&process.name).clone()
+    })
 }
 
-/// Names the current process, if its first thread asks. Others have no names of their own.
+/// Names the current thread, and with the first one the process.
 pub fn set_name(name: &str) {
-    if super::current_tid() == super::current_pid() {
-        super::with_current(|process| process.name = String::from(name));
-    }
+    let _ = with_current_thread(|process, index| {
+        let name = String::from(name);
+        if process.threads[index].tid == process.pid {
+            process.name = name;
+        } else {
+            process.threads[index].name = Some(name);
+        }
+    });
 }
 
 /// All sockets of the network that programs have open, their numbers as files, and the

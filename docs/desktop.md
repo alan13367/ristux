@@ -117,6 +117,7 @@ Each line only knows the one below it. The kernel knows nothing about windows.
   needed. `scripts/make_icons.py` makes `programs/drawing/src/icons.rs` from them.
 - **Programs are found by `.desktop` files** in `/usr/share/applications` and
   `~/.local/share/applications`, as on other systems, also for the kinds of files that they open.
+  Those in the systems of the command `linux` are found, too; see [linux.md](linux.md).
 - **Two families of fonts,** Inter for what people read and JetBrains Mono for terminals, both under
   the Open Font License. `scripts/fetch_fonts.sh` fetches them for the image and compares their
   checksums. They have Latin, Greek, and Cyrillic. Chinese, Japanese, Korean, and pictures are
@@ -153,9 +154,10 @@ Each one works alone, has its tests, and leaves a system that can be used.
    - `settings`: colors, sizes, the background, the panel, the mouse, and sound.
    - `files`: copies, moves, renames, and deletes, with a trash as other desktops have it.
    - `pictures`: PNG and JPEG files, and the arrow keys for those beside it.
-   - `xdg-open`: opens a file with the program for its kind, as on other systems. There is no
-     browser, so an address appears with a QR code for the camera of a phone: in a window on the
-     desktop, and as text in a terminal without one. This is how programs log in, such as `yawl`.
+   - `xdg-open`: opens a file with the program for its kind, as on other systems, and an address
+     with a browser for Linux, if there is one. Otherwise, the address appears with a QR code for
+     the camera of a phone: in a window on the desktop, and as text in a terminal without one.
+     This is how programs log in, such as `yawl`.
    *Check:* `scripts/quick_fixture.sh shell`, and the panels in `desktop_check`.
 6. **The way in.** Done: a login with windows, the desktop while trying the system from a stick, and
    the question of the installer what comes first.

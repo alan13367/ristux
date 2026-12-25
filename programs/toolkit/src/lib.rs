@@ -17,8 +17,8 @@ use std::{
 };
 
 pub use element::{
-    Align, Element, Length, button, column, field, icon, icon_button, layers, line, list,
-    main_button, picture, row, scroll, slider, space, switch, text, title,
+    Align, Element, Length, button, column, field, icon, icon_button, icon_picture, layers, line,
+    list, main_button, picture, row, scroll, slider, space, switch, text, title,
 };
 use fields::{Cursor, Step};
 pub use ristux_drawing as drawing;

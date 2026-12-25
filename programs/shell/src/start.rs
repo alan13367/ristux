@@ -1,9 +1,9 @@
 //! Starts programs that go on without the one that has started them.
 
 use std::{
-    io,
+    env, io,
     os::unix::process::CommandExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -36,7 +36,25 @@ pub fn start(command: &[String], directory: Option<&Path>) -> io::Result<()> {
 }
 
 pub fn application(app: &Application) -> io::Result<()> {
-    start(&app.command(&[]), None)
+    start(&app.command(&[]), home(app).as_deref())
+}
+
+/// Opens an address with a program for it. `None` if there is no such program.
+pub fn open_address(programs: &[Application], address: &str) -> Option<io::Result<()>> {
+    let (scheme, _) = address.split_once(':')?;
+    let kind = format!("x-scheme-handler/{}", scheme.to_ascii_lowercase());
+    let app = kinds::opener(programs, &kind)?;
+    Some(start(
+        &app.command_for_address(address),
+        home(app).as_deref(),
+    ))
+}
+
+/// Programs for Linux can change the directory that they start in, unless it is the home
+/// directory. So they start there.
+fn home(app: &Application) -> Option<PathBuf> {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    home.filter(|_| !app.is_own())
 }
 
 /// Opens a file with a program for its kind.
@@ -44,5 +62,7 @@ pub fn open(programs: &[Application], path: &Path) -> io::Result<()> {
     let kind = kinds::of(path);
     let app = kinds::opener(programs, kind)
         .ok_or_else(|| io::Error::other(format!("no program opens files of the kind {kind}")))?;
-    start(&app.command(&[path.to_path_buf()]), path.parent())
+    let home = home(app);
+    let directory = home.as_deref().or_else(|| path.parent());
+    start(&app.command(&[path.to_path_buf()]), directory)
 }

@@ -524,11 +524,10 @@ fn check_descriptors(checks: &mut Checks) {
     let _ = sys::close(sandbox);
 }
 
-/// A program that takes over the rights of root, unless it is in a sandbox.
-fn check_setuid(checks: &mut Checks) {
-    let program = format!("{PLACE}/other/sandbox_check");
+/// Puts a copy of this program somewhere.
+fn copy_itself(place: &str) {
     let from = open("/bin/sandbox_check", READ_ONLY) as i32;
-    let to = open(&program, WRITE_ONLY | CREATE | TRUNCATE) as i32;
+    let to = open(place, WRITE_ONLY | CREATE | TRUNCATE) as i32;
     let mut data = vec![0; 64 * 1024];
     loop {
         let len = sys::read(from, &mut data).max(0) as usize;
@@ -539,6 +538,12 @@ fn check_setuid(checks: &mut Checks) {
     }
     let _ = sys::close(from);
     let _ = sys::close(to);
+}
+
+/// A program that takes over the rights of root, unless it is in a sandbox.
+fn check_setuid(checks: &mut Checks) {
+    let program = format!("{PLACE}/other/sandbox_check");
+    copy_itself(&program);
     let _ = chmod(&program, 0o4755);
     let text = cstr(program.as_bytes());
     let args = [text.as_ptr(), c"rights".as_ptr().cast(), ptr::null()];
@@ -551,6 +556,15 @@ fn check_setuid(checks: &mut Checks) {
     };
     let outside = wait(spawn(become_user_and_run), 0).1;
     checks.is("setuid outside", outside as isize, exited(10) as isize);
+    let without = wait(
+        spawn(|| match sys::prctl(38, [1, 0, 0, 0]) {
+            0 => become_user_and_run(),
+            _ => 125,
+        }),
+        0,
+    );
+    let is_kept = without.1 == exited(11);
+    checks.that("setuid without new rights", is_kept);
     let sandbox = usual();
     let inside = status_in(sandbox, become_user_and_run);
     checks.is("setuid inside", inside as isize, exited(11) as isize);
@@ -1792,6 +1806,17 @@ fn check_root(checks: &mut Checks) {
         i32::from(same != 0) + 2 * i32::from(deeper != 0)
     });
     checks.is("in another sandbox", status as isize, 0);
+
+    // A program there finds itself.
+    let program = own("system/program");
+    copy_itself(&program);
+    let _ = chmod(&program, 0o755);
+    let status = status_in(first, || {
+        let path: *const u8 = c"/program".as_ptr().cast();
+        let args = [path, c"place".as_ptr().cast(), ptr::null()];
+        -sys::execve(path, args.as_ptr(), args[2..].as_ptr()) as i32
+    });
+    checks.is("the place of a program", status as isize, 0);
     let _ = sys::close(first);
 
     let other = create();
@@ -1910,6 +1935,15 @@ fn check_errors(checks: &mut Checks) {
 fn main(args: &[&[u8]]) -> i32 {
     if args.get(1) == Some(&&b"rights"[..]) {
         return if sys::geteuid() == 0 { 10 } else { 11 };
+    }
+    if args.get(1) == Some(&&b"place"[..]) {
+        let mut path = [0; 64];
+        let len = sys::readlink(c"/proc/self/exe".as_ptr().cast(), &mut path).max(0);
+        let is_named = &path[..len as usize] == b"/program";
+        let is_found = try_open("/proc/self/exe", READ_ONLY) == 0;
+        let maps = String::from_utf8(contents("/proc/self/maps")).unwrap_or_default();
+        let is_mapped = maps.lines().any(|line| line.ends_with(" /program"));
+        return i32::from(!is_named) + 2 * i32::from(!is_found) + 4 * i32::from(!is_mapped);
     }
     let is_verbose = args.get(1) == Some(&&b"verbose"[..]);
     let mut checks = Checks::new("sandbox_check", is_verbose);

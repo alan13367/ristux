@@ -47,6 +47,7 @@ const SO_SNDBUF: i32 = 7;
 const SO_RCVBUF: i32 = 8;
 const SO_KEEPALIVE: i32 = 9;
 const SO_LINGER: i32 = 13;
+const SO_PASSCRED: i32 = 16;
 const SO_PEERCRED: i32 = 17;
 const SO_RCVTIMEO: i32 = 20;
 const SO_SNDTIMEO: i32 = 21;
@@ -62,16 +63,19 @@ const MSG_WAITALL: i32 = 0x100;
 const MSG_NOSIGNAL: i32 = 0x4000;
 const MSG_WAITFORONE: i32 = 0x1_0000;
 const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
-const SEND_FLAGS: i32 = MSG_DONTWAIT | MSG_NOSIGNAL;
-const RECEIVE_FLAGS: i32 =
-    MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT | MSG_WAITALL | MSG_NOSIGNAL | MSG_CMSG_CLOEXEC;
+const MSG_OOB: i32 = 0x1;
+const MSG_ERRQUEUE: i32 = 0x2000;
+const MSG_FASTOPEN: i32 = 0x2000_0000;
 
 /// Kind of a control message that contains descriptors.
 const SCM_RIGHTS: i32 = 1;
+const SCM_CREDENTIALS: i32 = 2;
 /// Most files in one message, as on Linux.
 const MAX_FILES: usize = 253;
 /// Length, level, and kind of a control message.
 const CONTROL_HEADER: usize = 16;
+/// Three numbers of 32 bits.
+const PEER_SIZE: usize = 12;
 
 /// Most data that one call moves.
 const MAX_TRANSFER: usize = 256 * 1024;
@@ -94,6 +98,8 @@ struct Sent {
     files: Vec<File>,
     target: Option<Address>,
     flags: i32,
+    /// Who it says that it is, if it does.
+    sender: Option<unix::Peer>,
 }
 
 struct Received {
@@ -102,6 +108,8 @@ struct Received {
     from: Option<Address>,
     /// How many more routers the message could have passed, if the program wants to know.
     hops: Option<u8>,
+    /// Who sent it, if the program wants to know.
+    sender: Option<unix::Peer>,
     files: Vec<File>,
 }
 
@@ -644,7 +652,8 @@ fn total_len(parts: &[Part]) -> Result<usize, i64> {
 }
 
 fn send(file: &File, data: Data, sent: Sent) -> Result<u64, i64> {
-    if sent.flags & !SEND_FLAGS != 0 {
+    // Linux ignores the flags that it does not know, and others are only hints.
+    if sent.flags & (MSG_OOB | MSG_FASTOPEN) != 0 {
         return Err(EOPNOTSUPP);
     }
     let result = send_all(file, data, &sent);
@@ -671,7 +680,7 @@ fn send_all(file: &File, source: Data, sent: &Sent) -> Result<u64, i64> {
                 Some(_) => return Err(EAFNOSUPPORT),
                 None => None,
             };
-            if !sent.files.is_empty() {
+            if !sent.files.is_empty() || sent.sender.is_some() {
                 return Err(EINVAL);
             }
             if socket.kind() == SocketType::Stream {
@@ -693,8 +702,9 @@ fn send_all(file: &File, source: Data, sent: &Sent) -> Result<u64, i64> {
                 None => None,
             };
             let mut files = sent.files.clone();
+            let sender = sent.sender.unwrap_or_else(caller);
             let mut send = |data: &[u8]| {
-                let mut operation = || socket.send(data, &mut files, target.as_ref());
+                let mut operation = || socket.send(data, &mut files, target.as_ref(), sender);
                 match (operation(), &target) {
                     (Err(SocketError::WouldBlock), Some(target)) if !is_impatient => {
                         let events = [target.event()];
@@ -793,9 +803,9 @@ pub(super) fn sendto(
         _ => Some(read_address(addr, addr_len)?),
     };
     let sent = Sent {
-        files: Vec::new(),
         target,
         flags,
+        ..Sent::default()
     };
     send(&file, Data::Parts(&[(buf, len)]), sent)
 }
@@ -834,10 +844,12 @@ pub(super) fn sendmsg(fd: usize, message: usize, flags: i32) -> Result<u64, i64>
         0 => None,
         name => Some(read_address(name, header.name_len)?),
     };
+    let (files, sender) = read_control(header.control, header.control_len)?;
     let sent = Sent {
-        files: read_control(header.control, header.control_len)?,
+        files,
         target,
         flags,
+        sender,
     };
     send(&file, Data::Parts(&header.parts), sent)
 }
@@ -920,11 +932,30 @@ pub(super) fn recvmmsg(
     Ok(received)
 }
 
-/// The files that a program sends along.
-fn read_control(ptr: usize, len: usize) -> Result<Vec<File>, i64> {
+/// Process, user, and group as programs exchange them.
+fn peer_bytes(peer: &unix::Peer) -> [u8; PEER_SIZE] {
+    let mut bytes = [0; PEER_SIZE];
+    bytes[..4].copy_from_slice(&(peer.pid as u32).to_le_bytes());
+    bytes[4..8].copy_from_slice(&peer.uid.to_le_bytes());
+    bytes[8..].copy_from_slice(&peer.gid.to_le_bytes());
+    bytes
+}
+
+/// Whether a program may say that it is this one. Only root may use the names of others.
+fn may_be(peer: &unix::Peer) -> bool {
+    let user = files::user();
+    let is_own = Some(peer.pid) == process::current_pid()
+        && [user.uid, user.euid, user.suid].contains(&peer.uid)
+        && [user.gid, user.egid, user.sgid].contains(&peer.gid);
+    is_own || user.may_administer()
+}
+
+/// The files that a program sends along, and who it says that it is.
+fn read_control(ptr: usize, len: usize) -> Result<(Vec<File>, Option<unix::Peer>), i64> {
     let mut sent = Vec::new();
+    let mut sender = None;
     if ptr == 0 || len == 0 {
-        return Ok(sent);
+        return Ok((sent, sender));
     }
     if len > 2 * (CONTROL_HEADER + MAX_FILES * 4) {
         return Err(EINVAL);
@@ -940,8 +971,24 @@ fn read_control(ptr: usize, len: usize) -> Result<Vec<File>, i64> {
         if size < CONTROL_HEADER || size > len - start {
             return Err(EINVAL);
         }
-        if (number(start + 8), number(start + 12)) != (SOL_SOCKET, SCM_RIGHTS) {
-            return Err(EINVAL);
+        let next = start + size.next_multiple_of(8);
+        match (number(start + 8), number(start + 12)) {
+            (SOL_SOCKET, SCM_RIGHTS) => {}
+            (SOL_SOCKET, SCM_CREDENTIALS) if size == CONTROL_HEADER + PEER_SIZE => {
+                let [pid, uid, gid] = [0, 4, 8].map(|at| number(start + CONTROL_HEADER + at));
+                let peer = unix::Peer {
+                    pid: u64::from(pid as u32),
+                    uid: uid as u32,
+                    gid: gid as u32,
+                };
+                if !may_be(&peer) {
+                    return Err(EPERM);
+                }
+                sender = Some(peer);
+                start = next;
+                continue;
+            }
+            _ => return Err(EINVAL),
         }
         for at in (start + CONTROL_HEADER..start + size - 3).step_by(4) {
             if sent.len() == MAX_FILES {
@@ -951,9 +998,9 @@ fn read_control(ptr: usize, len: usize) -> Result<Vec<File>, i64> {
                 usize::try_from(number(at)).map_err(|_| EBADF)?,
             )?);
         }
-        start += size.next_multiple_of(8);
+        start = next;
     }
-    Ok(sent)
+    Ok((sent, sender))
 }
 
 // Receiving
@@ -969,8 +1016,12 @@ fn scatter(parts: &[Part], mut data: &[u8]) -> Result<(), i64> {
 }
 
 fn receive(file: &File, parts: &[Part], flags: i32) -> Result<Received, i64> {
-    if flags & !RECEIVE_FLAGS != 0 {
+    if flags & MSG_OOB != 0 {
         return Err(EOPNOTSUPP);
+    }
+    if flags & MSG_ERRQUEUE != 0 {
+        // Sockets hear of no errors from the network, so this is always empty.
+        return Err(EAGAIN);
     }
     let len = total_len(parts)?.min(MAX_TRANSFER);
     for (start, len) in parts {
@@ -985,6 +1036,7 @@ fn receive(file: &File, parts: &[Part], flags: i32) -> Result<Received, i64> {
         full_len: 0,
         from: None,
         hops: None,
+        sender: None,
         files: Vec::new(),
     };
     let is_stream = match file.special() {
@@ -1002,11 +1054,12 @@ fn receive(file: &File, parts: &[Part], flags: i32) -> Result<Received, i64> {
             Err(_) if total.len > 0 => break,
             Err(err) => return Err(err),
         };
-        let is_over = part.len == 0 || !part.files.is_empty();
+        let is_over = part.len == 0 || !part.files.is_empty() || part.sender.is_some();
         total.len += part.len;
         total.full_len += part.full_len;
         total.from = part.from;
         total.hops = part.hops;
+        total.sender = part.sender;
         total.files.extend(part.files);
         let waits_for_all = flags & MSG_WAITALL != 0 && is_stream && !peek;
         if !waits_for_all || is_over || total.len == len {
@@ -1032,6 +1085,7 @@ fn receive_once(
             full_len,
             from: Some(Address::Netlink(0)),
             hops: None,
+            sender: None,
             files: Vec::new(),
         });
     }
@@ -1044,6 +1098,7 @@ fn receive_once(
             full_len: received.full_len,
             from: received.peer.map(Address::Internet),
             hops: received.hops,
+            sender: None,
             files: Vec::new(),
         }),
         socket => repeat(file, is_impatient, timeout, || socket.receive(output, peek))
@@ -1052,6 +1107,7 @@ fn receive_once(
                 full_len: received.full_len,
                 from: Some(Address::Unix(received.from)),
                 hops: None,
+                sender: received.sender,
                 files: received.files,
             }),
     )
@@ -1113,7 +1169,24 @@ pub(super) fn recvmsg(fd: usize, message: usize, flags: i32) -> Result<u64, i64>
     } else {
         header.control_len
     };
-    let (mut control_len, stored) = write_control(header.control, room, files, flags)?;
+    let mut control_len = 0;
+    if let Some(sender) = &received.sender {
+        const LEN: usize = CONTROL_HEADER + PEER_SIZE;
+        if room >= LEN {
+            let mut message = [0; LEN];
+            message[..8].copy_from_slice(&(LEN as u64).to_le_bytes());
+            message[8..12].copy_from_slice(&SOL_SOCKET.to_le_bytes());
+            message[12..16].copy_from_slice(&SCM_CREDENTIALS.to_le_bytes());
+            message[CONTROL_HEADER..].copy_from_slice(&peer_bytes(sender));
+            uaccess::write_bytes(header.control, &message)?;
+            control_len = LEN.next_multiple_of(8).min(room);
+        } else {
+            result_flags |= MSG_CTRUNC;
+        }
+    }
+    let place = header.control.wrapping_add(control_len);
+    let (files_len, stored) = write_control(place, room - control_len, files, flags)?;
+    control_len += files_len;
     if stored < count {
         result_flags |= MSG_CTRUNC;
     }
@@ -1237,6 +1310,12 @@ pub(super) fn setsockopt(
                 socket.set_hops(hops?).map_err(errno)?;
             }
         }
+        (SOL_SOCKET, SO_PASSCRED) => {
+            let Some(Special::Unix(socket)) = file.special() else {
+                return Err(EOPNOTSUPP);
+            };
+            socket.set_wants_senders(is_on);
+        }
         // The size of buffers is fixed.
         (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => {}
         // These change nothing yet, but programs can ask for them.
@@ -1339,12 +1418,12 @@ pub(super) fn getsockopt(
                 return Err(ENOPROTOOPT);
             };
             let (_, peer) = socket.peer().ok_or(ENOTCONN)?;
-            let mut bytes = [0; 12];
-            bytes[..4].copy_from_slice(&(peer.pid as u32).to_le_bytes());
-            bytes[4..8].copy_from_slice(&peer.uid.to_le_bytes());
-            bytes[8..].copy_from_slice(&peer.gid.to_le_bytes());
-            return write(&bytes);
+            return write(&peer_bytes(&peer));
         }
+        (SOL_SOCKET, SO_PASSCRED) => match file.special() {
+            Some(Special::Unix(socket)) => socket.wants_senders().into(),
+            _ => return Err(EOPNOTSUPP),
+        },
         (SOL_SOCKET, SO_REUSEADDR) => on_socket!(file,
             socket => socket.is_shared().map(i32::from).map_err(errno)?,
             _socket => 0,

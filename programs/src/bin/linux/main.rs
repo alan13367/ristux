@@ -3,6 +3,7 @@
 
 mod source;
 mod users;
+mod windows;
 
 use std::{
     env,
@@ -90,9 +91,20 @@ struct Wanted {
     words: Vec<OsString>,
 }
 
+/// Before packages are installed. Programs ask for this number on D-Bus.
+const NUMBER: &str = "[ -s /etc/machine-id ] ||
+    echo \"$(od -An -N16 -tx1 /dev/urandom | tr -d ' \\n')\" > /etc/machine-id;";
+
 fn main() -> ExitCode {
     let mut args = args::all().into_iter();
     let word = args.next().unwrap_or_default();
+    if word == windows::KEEP_BUS {
+        let root = args.next().unwrap_or_default();
+        return match windows::keep_bus(&path(&root)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     let result = parse(args).and_then(|wanted| match (&*word, wanted) {
         (b"-h" | b"--help" | b"help", _) | (_, None) => {
             print!("{HELP}");
@@ -310,7 +322,7 @@ fn sandbox(root: &Path, has_network: bool) -> Command {
 }
 
 /// Runs one of the managers of packages, which may change the system.
-fn manage(wanted: &Wanted, alpine: &str, debian: &str) -> Result<()> {
+fn manage(wanted: &Wanted, words: &[OsString], alpine: &str, debian: &str) -> Result<()> {
     let root = system(wanted)?;
     users::add_all(&root)?;
     let script = if root.join("sbin/apk").exists() {
@@ -329,8 +341,8 @@ fn manage(wanted: &Wanted, alpine: &str, debian: &str) -> Result<()> {
     let mut command = sandbox(&root, true);
     command
         .arg(right)
-        .args(["--", "/bin/sh", "-c", script, "sh"]);
-    command.args(&wanted.words).current_dir("/");
+        .args(["--", "/bin/sh", "-c", &format!("{NUMBER} {script}"), "sh"]);
+    command.args(words).current_dir("/");
     let status = command.status();
     let status = status.map_err(|err| format!("sandbox: {}", describe(&err)))?;
     match status.success() {
@@ -349,8 +361,20 @@ fn install(wanted: &Wanted) -> Result<()> {
         .map(|word| word.to_string_lossy())
         .collect();
     check_root(&format!("install {}", words.join(" ")))?;
+    add_packages(wanted, &wanted.words)?;
+    let missing = windows::missing(&system(wanted)?);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    println!("Programs with windows also need {}:", missing.join(" and "));
+    let missing: Vec<_> = missing.into_iter().map(OsString::from).collect();
+    add_packages(wanted, &missing)
+}
+
+fn add_packages(wanted: &Wanted, names: &[OsString]) -> Result<()> {
     manage(
         wanted,
+        names,
         "exec apk add --update-cache \"$@\"",
         "export DEBIAN_FRONTEND=noninteractive; apt-get -q update &&
          exec apt-get -q -y --no-install-recommends install \"$@\"",
@@ -364,6 +388,7 @@ fn upgrade(wanted: &Wanted) -> Result<()> {
     check_root("upgrade")?;
     manage(
         wanted,
+        &[],
         "exec apk upgrade --update-cache",
         "export DEBIAN_FRONTEND=noninteractive; apt-get -q update &&
          exec apt-get -q -y upgrade",
@@ -399,6 +424,13 @@ fn run(wanted: &Wanted) -> Result<()> {
     let mut home = OsString::from("--home=");
     home.push(own_home(&root)?);
     command.arg(home);
+    if windows::desktop().is_some() {
+        command.arg("--windows");
+        if let Err(err) = windows::add_bus(&root, &mut command) {
+            // Nearly all programs do without it.
+            eprintln!("linux: {err}");
+        }
+    }
     match project() {
         Some(place) => {
             let mut right = OsString::from("--write=");

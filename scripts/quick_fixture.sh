@@ -924,7 +924,8 @@ case "$SCENARIO" in
     EXPECTS=("^the desktop ended with 0$" "^0$" "^1$")
     ;;
   links)
-    # Links have a window with a code for phones, because there is no browser. Files have a program.
+    # Links have a window with a code for phones, or a browser for Linux if there is one. Files have
+    # a program. The browser here is a program of Ristux in a system of its own.
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.2}"
     TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-240}"
     COMMANDS=(
@@ -932,12 +933,21 @@ case "$SCENARIO" in
       "xdg-open https://example.org/there" "__prompt"
       "xdg-open https://example.org | cat; echo \"no desktop: \${PIPESTATUS[0]}\"" "__prompt"
       "xdg-open \$'https://a/\\e[2J'; echo \"control: \$?\"" "__prompt"
+      "new=/var/lib/linux/.new; mkdir -p \$new/{bin,dev,etc,home,proc,run,tmp,usr/share/applications}"
+      "cp /bin/xdg-open \$new/bin/browse; cp -r /usr/share/fonts \$new/usr/share"
+      "printf '[Desktop Entry]\\nName=Browse\\nExec=browse --window %%u\\nMimeType=x-scheme-handler/https;\\n' > \$new/usr/share/applications/web.desktop"
+      "chmod 777 /var/lib/linux; chown -R alice \$new"
       "touch /tmp/said; chmod 666 /tmp/said; tail -f /tmp/said &"
       "seat -f alice" "__wait 4" "__sendkey ctrl-alt-t" "__wait 2"
       "say() { echo \"\$@\" >> /tmp/said; }"
       "links() { say \"\$1: \$(pgrep -cf xdg-open.--window) \$(pgrep -cx edit)\"; }"
       "xdg-open 'https://example.org/device?a=b'; sleep 1; links link" "__expect link: 1 0"
       "__sendkey esc" "__wait 0.5" "links closed" "__expect closed: 0 0"
+      # With a browser, it is the one that opens a link, in its sandbox.
+      "mv /var/lib/linux/.new /var/lib/linux/test; ln -s test /var/lib/linux/default"
+      "browsers() { say \"\$1: \$(pgrep -cx browse) \$(pgrep -cf xdg-open.--window)\"; }"
+      "xdg-open 'https://example.org/page'; sleep 2; browsers browser" "__expect browser: 1 0"
+      "__sendkey esc" "__wait 0.5" "browsers ended" "__expect ended: 0 0"
       "xdg-open none.png; say status \$?" "__expect status 2"
       "echo text > note.txt; xdg-open note.txt; sleep 1; links file" "__expect file: 0 1"
       "__sendkey alt-f4" "__wait 0.5" "__sendkey ctrl-alt-backspace" "__prompt"

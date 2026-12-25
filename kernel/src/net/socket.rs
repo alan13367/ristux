@@ -324,6 +324,18 @@ impl Socket {
         self.is_stream() && with_network(|network, _| network.tcp.is_listening(self.id))
     }
 
+    /// What the next message has, or for a stream all that is there. A listener has none.
+    pub fn readable_bytes(&self) -> Option<usize> {
+        with_network(|network, now| {
+            network.run(now);
+            if self.is_stream() {
+                network.tcp.readable_bytes(self.id)
+            } else {
+                Some(network.datagrams.readable_bytes(self.id))
+            }
+        })
+    }
+
     pub fn poll(&self) -> PollReady {
         let options = *self.options.lock();
         let mut ready = with_network(|network, now| {

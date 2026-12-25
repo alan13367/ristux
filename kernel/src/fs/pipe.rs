@@ -21,6 +21,11 @@ pub struct Pipe {
 }
 
 impl Pipe {
+    /// How much one can read.
+    pub fn readable_bytes(&self) -> usize {
+        self.buffer.len()
+    }
+
     /// Without open ends.
     pub fn new() -> Self {
         Self {

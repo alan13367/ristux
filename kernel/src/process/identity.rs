@@ -1,6 +1,7 @@
 //! User, groups, and limits of the current process.
 
 use super::{Pid, current_pid, with_current, with_current_read, with_table};
+use crate::security::Credentials;
 
 pub fn current_uid() -> u32 {
     with_current_read(|p| p.credentials.uid).unwrap_or(0)
@@ -24,6 +25,11 @@ pub fn current_resuid() -> Option<(u32, u32, u32)> {
 
 pub fn current_resgid() -> Option<(u32, u32, u32)> {
     with_current_read(|p| (p.credentials.gid, p.credentials.egid, p.credentials.sgid))
+}
+
+/// From now on, setuid programs do not get the rights of their owner. This cannot be undone.
+pub fn keep_rights() {
+    let _ = with_current(|process| process.credentials.keeps_rights = true);
 }
 
 pub fn set_current_uid(uid: u32) -> Result<(), ()> {
@@ -141,6 +147,10 @@ pub fn set_current_regid(real: Option<u32>, effective: Option<u32>) -> Result<()
 }
 
 /// Process group and session of a process, or of the current one.
+pub fn credentials_of(pid: Pid) -> Option<Credentials> {
+    with_table(|table| Some(table.get_visible(pid)?.credentials))
+}
+
 pub fn group_and_session(pid: Pid) -> Option<(Pid, Pid)> {
     let pid = if pid == 0 { current_pid()? } else { pid };
     with_table(|table| {

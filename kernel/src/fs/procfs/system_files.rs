@@ -120,6 +120,9 @@ pub const ENTRIES: &[Entry] = &[
         format!("{}\n", config::SYSTEM_NAME)
     }),
     Entry::text("sys/kernel", "pid_max", || String::from("4194304\n")),
+    // Whom files belong to whose owner has no number here.
+    Entry::text("sys/kernel", "overflowuid", || String::from("65534\n")),
+    Entry::text("sys/kernel", "overflowgid", || String::from("65534\n")),
     Entry::text("sys/kernel", "version", || format!("{}\n", config::VERSION)),
     Entry::directory_in("sys/kernel", "random"),
     Entry::text("sys/kernel/random", "boot_id", || {

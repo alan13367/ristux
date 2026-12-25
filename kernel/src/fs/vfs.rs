@@ -438,6 +438,10 @@ impl Volume {
         }
     }
 
+    fn leads_to_program(&self, ino: Ino) -> bool {
+        matches!(self, Self::Proc) && procfs::leads_to_program(ino)
+    }
+
     fn link(&mut self, directory: Ino, name: &str, ino: Ino) -> FsResult<()> {
         volume!(self, fs => fs.link(directory, name, ino), Err(VfsError::ReadOnly))
     }
@@ -780,7 +784,7 @@ impl Vfs {
                     reach = self.reach(&fences, here)?;
                     continue;
                 }
-                let target = self.volume(node)?.read_link(node.ino)?;
+                let target = self.target(node, root, user)?;
                 let target = str::from_utf8(&target).map_err(|_| VfsError::Utf8)?;
                 if target.is_empty() {
                     return Err(VfsError::NotFound);
@@ -839,6 +843,32 @@ impl Vfs {
     /// Finds an existing file.
     fn find(&self, at: At, follow: bool, user: Credentials) -> FsResult<NodeRef> {
         self.walk(at, follow, user)?.node.ok_or(VfsError::NotFound)
+    }
+
+    /// Where a symbolic link leads for a program with this root.
+    fn target(&self, link: NodeRef, root: NodeRef, user: Credentials) -> FsResult<Vec<u8>> {
+        let volume = self.volume(link)?;
+        let target = volume.read_link(link.ino)?;
+        if root == self.root || !volume.leads_to_program(link.ino) {
+            return Ok(target);
+        }
+        let path = String::from_utf8(target).map_err(|_| VfsError::Utf8)?;
+        Ok(self.seen_from(root, path, user).into_bytes())
+    }
+
+    /// What a program with this root calls something. What it cannot reach keeps its path.
+    fn seen_from(&self, root: NodeRef, path: String, user: Credentials) -> String {
+        if root == self.root {
+            return path;
+        }
+        let Ok(above) = self.directory_path(root, self.root, user) else {
+            return path;
+        };
+        match path.strip_prefix(&above) {
+            Some("") => String::from("/"),
+            Some(rest) if rest.starts_with('/') => String::from(rest),
+            _ => path,
+        }
     }
 
     /// The present path of a directory below `root`, even if it was renamed.
@@ -2993,13 +3023,19 @@ impl File {
         })
     }
 
-    /// How many bytes a program can read from a terminal or a list of notices without waiting.
+    /// How many bytes a program can read without waiting. For a file, those until its end.
     pub fn readable_bytes(&self) -> FsResult<usize> {
         if let Some(special) = self.special() {
             return special.readable_bytes();
         }
         let waiting = with_vfs(|vfs| match vfs.file(self)?.object {
-            Object::PtyMaster(pty) => Ok::<_, VfsError>(Some(vfs.pty(pty)?.output_len())),
+            Object::PtyMaster(pty) => Ok(Some(vfs.pty(pty)?.output_len())),
+            Object::Pipe(pipe) => Ok(Some(vfs.pipe_mut(pipe)?.readable_bytes())),
+            Object::Node(_, NodeKind::File) => {
+                let size = vfs.stat_open(self)?.info.size;
+                let rest = size.saturating_sub(vfs.file(self)?.offset);
+                Ok::<_, VfsError>(Some(usize::try_from(rest).unwrap_or(usize::MAX)))
+            }
             _ => Ok(None),
         })?;
         waiting.map_or_else(|| self.with_terminal(|terminal| terminal.available()), Ok)
@@ -3261,16 +3297,31 @@ pub fn read_link(at: At, user: Credentials) -> FsResult<Vec<u8>> {
         let volume = vfs.volume(node)?;
         match volume.open_place(node.ino)? {
             Some(place) => Err(VfsError::IsOpen(place)),
-            None => volume.read_link(node.ino),
+            None => {
+                let root = at.root.map_or(Ok(vfs.root), |root| vfs.open_node(root))?;
+                vfs.target(node, root, user)
+            }
         }
     });
     match result {
         Err(VfsError::IsOpen(place)) => Ok(match place.file()? {
-            Some(file) => describe(&file)?.into_bytes(),
+            Some(file) => seen(describe(&file)?).into_bytes(),
             None => b"/".to_vec(),
         }),
         result => result,
     }
+}
+
+/// What the current program calls something that has this path in the whole system.
+pub fn seen(path: String) -> String {
+    let context = process::file_context();
+    let Some(root) = context.root else {
+        return path;
+    };
+    with_vfs(|vfs| match vfs.open_node(&root) {
+        Ok(root) => vfs.seen_from(root, path, context.credentials),
+        Err(_) => path,
+    })
 }
 
 /// What `/proc/self/fd` says about an open file: its path, or a number for what has none.

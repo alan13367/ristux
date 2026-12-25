@@ -516,6 +516,12 @@ pub fn madvise(addr: usize, len: usize, discards: bool) -> Result<(), MmapError>
     Ok(())
 }
 
+/// Whether each page of a range is in memory for the program.
+pub fn mincore(range: Range<usize>) -> Result<Vec<u8>, MmapError> {
+    let present = current()?.space.lock().present(range);
+    present.ok_or(MmapError::OutOfMemory)
+}
+
 pub fn munmap(addr: usize, len: usize) -> Result<(), MmapError> {
     current()?.replace_range(addr, len, |space| space.unmap(addr, len))
 }

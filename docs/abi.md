@@ -223,6 +223,7 @@ The current Linux-like syscall surface is:
 | 24 | `sched_yield` | Yields to the scheduler. |
 | 25 | `mremap` | Changes the length of a mapping, with `MREMAP_MAYMOVE` and `MREMAP_FIXED`. The range must be in one mapping. An old length of 0 and `MREMAP_DONTUNMAP` give `EINVAL`. |
 | 26 | `msync` | Writes dirty `MAP_SHARED` file-backed pages back to the mapped file. |
+| 27 | `mincore` | Says for each page whether the program has it in memory. `ENOMEM` for what is not mapped. |
 | 28 | `madvise` | `MADV_DONTNEED` and `MADV_FREE` give the memory back; it is zero, or as the file is, when it is used again. Hints have no effect. `EINVAL` for advice that would change what a program sees: `MADV_REMOVE`, `MADV_DONTFORK`, `MADV_WIPEONFORK`, and `MADV_POPULATE_*`. |
 | 32 | `dup` | Duplicates a descriptor to the next free slot. |
 | 33 | `dup2` | Duplicates a descriptor to a requested slot. |
@@ -248,7 +249,7 @@ The current Linux-like syscall surface is:
 | 53 | `socketpair` | Two connected UNIX sockets. |
 | 54 | `setsockopt` | Supports the options listed under Networking. |
 | 55 | `getsockopt` | Supports the options listed under Networking. |
-| 56 | `clone` | Process-style children only; see above. `CLONE_VM` only together with `CLONE_VFORK`. |
+| 56 | `clone` | Process-style children only; see above. `CLONE_VM` only together with `CLONE_VFORK`. A child in a new name space is not permitted (`EPERM`), as on a Linux where users may not make any. |
 | 57 | `fork` | Copy-on-write user address-space clone. |
 | 58 | `vfork` | The child has the memory of its parent, which waits until the child runs a program or ends. |
 | 59 | `execve` | Replaces image, preserves descriptors, and supports `#!` interpreter scripts. Arguments and the environment can have any bytes, while names of files have to be UTF-8 (`EILSEQ`). |
@@ -305,6 +306,8 @@ The current Linux-like syscall surface is:
 | 120 | `getresgid` | Reads real/effective/saved gid. |
 | 121 | `getpgid` | Process group of a process. |
 | 124 | `getsid` | Session of a process. |
+| 125 | `capget` | The rights of a process: all for root, and none for others. |
+| 126 | `capset` | Only accepts the rights that the program has, because rights depend on its user (`EPERM`). |
 | 127 | `rt_sigpending` | Reads the current pending signal mask. |
 | 128 | `rt_sigtimedwait` | Takes a blocked signal, or waits for it. |
 | 130 | `rt_sigsuspend` | Waits for a signal with another mask. |
@@ -322,7 +325,7 @@ The current Linux-like syscall surface is:
 | 146 | `sched_get_priority_max` | 99 for the real-time policies, otherwise 0. |
 | 147 | `sched_get_priority_min` | 1 for the real-time policies, otherwise 0. |
 | 148 | `sched_rr_get_interval` | 100 ms for `SCHED_RR`, 3 ms for normal threads. |
-| 157 | `prctl` | Only `PR_SET_PDEATHSIG` and `PR_GET_PDEATHSIG`: a signal for when the parent ends. |
+| 157 | `prctl` | `PR_SET_PDEATHSIG` and `PR_GET_PDEATHSIG`: a signal for when the parent ends. `PR_SET_NAME` and `PR_GET_NAME`. `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`: setuid programs do not get the rights of their owner. `PR_CAPBSET_READ` says that every right is possible. |
 | 158 | `arch_prctl` | `ARCH_SET_FS`, `ARCH_GET_FS`, `ARCH_SET_GS`, and `ARCH_GET_GS`. |
 | 160 | `setrlimit` | See "Limits". |
 | 161 | `chroot` | Only root. As on Linux, it does not confine root: files that were open before still lead out. |
@@ -333,6 +336,7 @@ The current Linux-like syscall surface is:
 | 169 | `reboot` | Restart, halt, and power off. Power-off uses ACPI and first empties the drive's cache. |
 | 170 | `sethostname` | Root-only host nodename update used by `uname` and `hostname`. |
 | 186 | `gettid` | Current thread id. |
+| 187 | `readahead` | Accepted as a hint without effect, for files that one can read at any position. |
 | 188 | `setxattr` | Files have no extended attributes: `EOPNOTSUPP`. |
 | 189 | `lsetxattr` | Files have no extended attributes: `EOPNOTSUPP`. |
 | 190 | `fsetxattr` | Files have no extended attributes: `EOPNOTSUPP`. |
@@ -387,6 +391,7 @@ The current Linux-like syscall surface is:
 | 269 | `faccessat` | `access` semantics relative to `AT_FDCWD` or a directory descriptor. |
 | 270 | `pselect6` | `select` with nanoseconds and a signal mask. |
 | 271 | `ppoll` | `poll` with nanoseconds and a signal mask. |
+| 272 | `unshare` | Nothing can be taken apart. A new name space is not permitted (`EPERM`). |
 | 273 | `set_robust_list` | Checks its arguments; robust futexes are not implemented. |
 | 274 | `get_robust_list` | Companion of `set_robust_list`. |
 | 275 | `splice` | Moves up to 64 KiB between a pipe and a file, a socket, or another pipe. What does not fit stays in the pipe. Offsets for files, and `SPLICE_F_NONBLOCK`. |
@@ -418,6 +423,7 @@ The current Linux-like syscall surface is:
 | 318 | `getrandom` | Kernel entropy bytes. |
 | 319 | `memfd_create` | A file in memory without a name, with `MFD_CLOEXEC`, `MFD_ALLOW_SEALING`, `MFD_NOEXEC_SEAL`, and `MFD_EXEC`. `fcntl` has `F_ADD_SEALS` and `F_GET_SEALS` for it. |
 | 322 | `execveat` | `execve` below an open directory, or of an open file with `AT_EMPTY_PATH`. A script learns its name as `/dev/fd/N`. |
+| 324 | `membarrier` | `MEMBARRIER_CMD_PRIVATE_EXPEDITED`, also without registering before, and the question for what there is. |
 | 326 | `copy_file_range` | Copies between regular files; flags must be 0. |
 | 327 | `preadv2` | `preadv`, or `readv` for the position -1. Any flag gives `EOPNOTSUPP`. |
 | 328 | `pwritev2` | `pwritev`, or `writev` for the position -1. Any flag gives `EOPNOTSUPP`. |
@@ -534,6 +540,8 @@ The rest of the interface that user programs rely on:
   `TIOCGWINSZ`, `TIOCSWINSZ`, `FIONREAD`, `TIOCOUTQ`, `TIOCGPTN`, `TIOCSPTLCK`,
   and `TCGETS2` with its three partners. As on Linux, the settings have 36 bytes, or 44 with
   the speeds as numbers, and not the 60 of `struct termios` in the C libraries.
+- `FIONREAD` also works for files, pipes, sockets, and `inotify`. For sockets that keep
+  messages apart, it is the size of the next one.
 - Flow control: with `IXON`, which is on at first, Ctrl+S holds the output of a terminal and
   Ctrl+Q lets it go on. `tcflow` does the same for programs.
 - Sessions: a terminal belongs to one session. Its leader gets it with `TIOCSCTTY`, or
@@ -622,8 +630,8 @@ The rest of the interface that user programs rely on:
 - UNIX sockets: names are files in the tree or abstract, and `bind` without a name chooses an
   abstract one. Connecting needs write
   permission for the file. A message can carry up to 253 open files.
-  `SO_PEERCRED` says who is at the other end. The credentials of single messages
-  (`SCM_CREDENTIALS`) do not exist.
+  `SO_PEERCRED` says who is at the other end. After `SO_PASSCRED`, each message comes with who
+  sent it (`SCM_CREDENTIALS`). Only root can send one in the name of somebody else.
 - All sockets: the flags `MSG_PEEK`, `MSG_TRUNC`, `MSG_DONTWAIT`, `MSG_WAITALL`, and
   `MSG_NOSIGNAL`, and the options `SO_ERROR`, `SO_TYPE`, `SO_DOMAIN`, `SO_PROTOCOL`,
   `SO_ACCEPTCONN`, `SO_REUSEADDR`, `SO_RCVTIMEO`, `SO_SNDTIMEO`,

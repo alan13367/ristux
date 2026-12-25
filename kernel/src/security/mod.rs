@@ -26,7 +26,13 @@ pub struct Credentials {
     pub group_count: usize,
     /// The innermost sandbox in which the program is. It can be gone.
     pub sandbox: Option<SandboxId>,
+    /// Setuid programs that it starts do not get the rights of their owner.
+    pub keeps_rights: bool,
 }
+
+/// `CAP_CHECKPOINT_RESTORE` is the last one.
+pub const LAST_CAPABILITY: u64 = 40;
+pub const ALL_CAPABILITIES: u64 = (1 << (LAST_CAPABILITY + 1)) - 1;
 
 pub const SETUID: u16 = 0o4000;
 /// On a directory: new files belong to the directory's group.
@@ -63,6 +69,7 @@ impl Credentials {
             groups: [ROOT_GID; MAX_GROUPS],
             group_count: 1,
             sandbox: None,
+            keeps_rights: false,
         }
     }
 
@@ -77,11 +84,21 @@ impl Credentials {
             groups: [gid; MAX_GROUPS],
             group_count: 1,
             sandbox: None,
+            keeps_rights: false,
         }
     }
 
     pub const fn is_superuser(&self) -> bool {
         self.euid == ROOT_UID
+    }
+
+    /// The rights of root in the numbers of Linux. Others have none of them.
+    pub const fn capabilities(&self) -> u64 {
+        if self.is_superuser() {
+            ALL_CAPABILITIES
+        } else {
+            0
+        }
     }
 
     /// Whether the program may change the system itself, and not only files. In a sandbox

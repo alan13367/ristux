@@ -111,6 +111,8 @@ impl Special {
     pub fn readable_bytes(&self) -> FsResult<usize> {
         match self {
             Self::Notices(notices) => Ok(notices.readable_bytes()),
+            Self::Internet(socket) => socket.readable_bytes().ok_or(VfsError::Invalid),
+            Self::Unix(socket) => socket.readable_bytes().ok_or(VfsError::Invalid),
             _ => Err(VfsError::NotTerminal),
         }
     }

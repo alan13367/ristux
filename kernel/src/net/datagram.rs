@@ -276,6 +276,12 @@ impl Datagrams {
         Ok(result)
     }
 
+    /// The size of the next message.
+    pub fn readable_bytes(&self, id: usize) -> usize {
+        let next = self.get(id).ok().and_then(|socket| socket.inbox.front());
+        next.map_or(0, |message| message.payload.len())
+    }
+
     pub fn poll(&self, id: usize) -> PollReady {
         PollReady {
             read: self.get(id).is_ok_and(|socket| !socket.inbox.is_empty()),

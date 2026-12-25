@@ -457,6 +457,15 @@ impl TcpStack {
         self.get_mut(id).ok()?.connection_mut()?.take_error()
     }
 
+    /// Nothing for a listener.
+    pub fn readable_bytes(&self, id: usize) -> Option<usize> {
+        match &self.get(id).ok()?.role {
+            Role::Listener(_) => None,
+            Role::Connection(connection) => Some(connection.readable_bytes()),
+            _ => Some(0),
+        }
+    }
+
     pub fn poll(&self, id: usize) -> PollReady {
         match self.get(id).map(|socket| &socket.role) {
             Ok(Role::Listener(listener)) => PollReady {

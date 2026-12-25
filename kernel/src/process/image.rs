@@ -214,7 +214,7 @@ pub fn load(
         args = script_args;
     };
     // In a sandbox nobody gets more rights.
-    let is_free = credentials.sandbox.is_none();
+    let is_free = credentials.sandbox.is_none() && !credentials.keeps_rights;
     if is_free && metadata.mode.0 & security::SETUID != 0 {
         credentials.euid = metadata.owner;
     }

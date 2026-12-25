@@ -1746,6 +1746,107 @@ fn option(fd: i32, level: i32, name: i32) -> Option<i32> {
 }
 
 /// Options of sockets, and what they change.
+/// Messages that come with who has sent them.
+fn check_senders(checks: &mut Checks) {
+    const PASSCRED: i32 = 16;
+    const ROOM: usize = 3;
+    let own = [sys::getpid() as i32, 0, 0];
+    let on = 1i32.to_le_bytes();
+    let mut data = [0; 64];
+    for kind in [STREAM, DATAGRAM, PACKETS] {
+        let [a, b] = pair(kind);
+        checks.that("nobody asked", option(b, 1, PASSCRED) == Some(0));
+        checks.is("a plain one", write(a, b"plain"), 5);
+        let (_, found, flags) = sys::receive_files(b, &mut data, ROOM, 0);
+        checks.that("says nothing", found.is_empty() && flags == 0);
+        checks.is("SO_PASSCRED", set_option(b, 1, PASSCRED, &on), 0);
+        checks.that("is on", option(b, 1, PASSCRED) == Some(1));
+        let _ = write(a, b"mine");
+        let (len, found, flags) = sys::receive_files(b, &mut data, ROOM, PEEK);
+        checks.that("peek at the sender", (len, flags) == (4, 0) && found == own);
+        let (_, found, flags) = sys::receive_files(b, &mut data, 1, PEEK);
+        checks.that(
+            "no room for it",
+            found.is_empty() && flags & CONTROL_TRUNCATED != 0,
+        );
+        // The data of a child does not mix with that before.
+        let child = spawn(|| {
+            let _ = sys::setgid(7);
+            let _ = sys::setuid(1000);
+            let own = sys::getpid() as i32;
+            let refused = [[1, 1000, 7], [own, 0, 7], [own, 1000, 0]];
+            let is_refused = refused
+                .iter()
+                .all(|who| sys::send_as(a, b"false", *who) == EPERM);
+            let is_sent = sys::send_as(a, b"child", [own, 1000, 7]) == 5;
+            i32::from(!is_refused || !is_sent)
+        });
+        checks.is("only what is true", wait(child, 0).1 as isize, 0);
+        let (len, found, _) = sys::receive_files(b, &mut data, ROOM, 0);
+        checks.that("the first one", len == 4 && found == own);
+        let (len, found, _) = sys::receive_files(b, &mut data, ROOM, 0);
+        checks.that("the child", len == 5 && found == [child as i32, 1000, 7]);
+        checks.is("root may say more", sys::send_as(a, b"x", [1, 5, 6]), 1);
+        let (_, found, _) = sys::receive_files(b, &mut data, ROOM, 0);
+        checks.that("and is believed", found == [1, 5, 6]);
+        // The sender comes before the files.
+        let _ = sys::send_files(a, b"file", &[a], 0);
+        let (_, found, ..) = sys::receive_control(b, &mut data, 9, 0);
+        let is_right = found.len() == 9 && found[..3] == own && found[6..8] == [1, 1];
+        checks.that("with a file", is_right);
+        close([a, b]);
+        let _ = sys::close(found.last().copied().unwrap_or(-1));
+    }
+    let internet = socket(AF_INET, STREAM);
+    let result = set_option(internet, 1, PASSCRED, &on);
+    checks.is("not on the internet", result, EOPNOTSUPP);
+    let _ = sys::close(internet);
+}
+
+/// How much one can read, with `FIONREAD`, and flags that change nothing.
+fn check_amounts(checks: &mut Checks) {
+    let count = |fd: i32| {
+        let mut count = [0u8; 4];
+        match sys::ioctl(fd, 0x541b, count.as_mut_ptr() as usize) {
+            0 => i32::from_le_bytes(count) as isize,
+            err => err,
+        }
+    };
+    for (kind, expected) in [(STREAM, 5), (DATAGRAM, 2), (PACKETS, 2)] {
+        let [a, b] = pair(kind);
+        checks.is("nothing to read", count(b), 0);
+        let _ = write(a, b"ab");
+        let _ = write(a, b"cde");
+        checks.is("what waits", count(b), expected);
+        close([a, b]);
+    }
+    let [output, input] = pipe();
+    let _ = write(input, b"four");
+    checks.is("in a pipe", count(output), 4);
+    close([output, input]);
+    let file = open("/bin/ipc_check", 0) as i32;
+    let all = count(file);
+    let _ = sys::read(file, &mut [0; 100]);
+    checks.that("in a file", all > 100 && count(file) == all - 100);
+    let _ = sys::close(file);
+
+    let receiver = socket(AF_INET, DATAGRAM);
+    let _ = sys::bind(receiver, &local(18_207));
+    let sender = socket(AF_INET, DATAGRAM);
+    let _ = sys::connect(sender, &local(18_207));
+    let _ = write(sender, b"message");
+    checks.is("on the internet", count(receiver), 7);
+    close([receiver, sender]);
+
+    let [a, b] = pair(STREAM);
+    for flag in [0x4, 0x80, 0x800, 0x8000, 0x4000_0000] {
+        checks.is("a hint", sys::send_files(a, b"x", &[], flag), 1);
+    }
+    checks.is("urgent data", sys::send_files(a, b"x", &[], 1), EOPNOTSUPP);
+    checks.is("no errors wait", receive(b, 0x2000), EAGAIN);
+    close([a, b]);
+}
+
 fn check_options(checks: &mut Checks) {
     const ENOPROTOOPT: isize = -92;
     let port = 18_203;
@@ -2039,6 +2140,8 @@ fn main(args: &[&[u8]]) -> i32 {
         check_datagrams,
         check_passing,
         check_options,
+        check_senders,
+        check_amounts,
         check_teams,
         check_internet,
         check_load,

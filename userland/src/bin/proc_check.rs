@@ -9,7 +9,7 @@
 extern crate alloc;
 extern crate ristux_userland;
 
-use alloc::{format, vec, vec::Vec};
+use alloc::{format, string::String, vec, vec::Vec};
 use core::{
     arch::{asm, global_asm},
     ptr,
@@ -1534,6 +1534,14 @@ fn check_borrowed_memory(checks: &mut Checks) {
     checks.that("at once", millis() - start < 500);
 }
 
+fn text(path: &str) -> String {
+    let fd = sys::open(cstr(path.as_bytes()).as_ptr(), 0, 0) as i32;
+    let mut data = vec![0; 4096];
+    let len = sys::read(fd, &mut data).max(0) as usize;
+    let _ = sys::close(fd);
+    String::from_utf8_lossy(&data[..len]).into_owned()
+}
+
 fn check_threads(checks: &mut Checks) {
     check_stubs(checks);
     let pid = sys::getpid();
@@ -1553,6 +1561,37 @@ fn check_threads(checks: &mut Checks) {
     );
     checks.is("a thread knows its tid", status as isize, thread.tid);
     checks.is("nobody waits for threads", wait(thread.tid, 0).0, ECHILD);
+
+    // Each has a name and a directory of its own.
+    static IS_NAMED: AtomicUsize = AtomicUsize::new(0);
+    let own = sys::getpid();
+    let thread = Thread::new(
+        |_| {
+            let _ = sys::prctl(15, [c"worker".as_ptr() as usize, 0, 0, 0]);
+            IS_NAMED.store(1, Ordering::SeqCst);
+            while IS_NAMED.load(Ordering::SeqCst) == 1 {
+                let _ = sleep(1);
+            }
+            0
+        },
+        0,
+    );
+    while IS_NAMED.load(Ordering::SeqCst) == 0 {
+        let _ = sleep(1);
+    }
+    let of = |tid: isize, file: &str| text(&format!("/proc/{own}/task/{tid}/{file}"));
+    checks.that("its name", of(thread.tid, "comm") == "worker\n");
+    checks.that("not that of others", of(own, "comm") == "proc_check\n");
+    let numbers = format!("Tgid:\t{own}\nNgid:\t0\nPid:\t{}\n", thread.tid);
+    checks.that("its numbers", of(thread.tid, "status").contains(&numbers));
+    let start = format!("{} (worker) ", thread.tid);
+    checks.that("its times", of(thread.tid, "stat").starts_with(&start));
+    checks.that("a thread of others", {
+        text(&format!("/proc/1/task/{}/comm", thread.tid)).is_empty()
+    });
+    IS_NAMED.store(2, Ordering::SeqCst);
+    let _ = thread.join();
+    checks.that("it goes with it", of(thread.tid, "comm").is_empty());
     checks.is("threads are no children", wait(-1, NO_HANG).0, ECHILD);
 
     // Files and the directory belong to all threads.

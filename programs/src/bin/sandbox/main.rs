@@ -51,6 +51,7 @@ const KNOWN: Known = Known {
         ("record=", 'o'),
         ("model=", 'M'),
         ("requests", 'Q'),
+        ("windows", 'D'),
         ("tokens=", 'T'),
         ("with=", 'W'),
         ("root=", 'R'),
@@ -99,6 +100,7 @@ with it, or at the latest with this program.
       --tokens=N       the most tokens that it can use for that
       --requests       let it ask for something as root with 'request'. The person at the
                        computer decides, and what they allow runs outside of the sandbox.
+      --windows        let it open windows on the desktop that this is started from
       --with=PROCESS   put all commands that say this into the same sandbox. What they leave
                        running goes on until the process with this number ends, and so
                        does the home directory. Not with -l, -o, -t, -u, or a model.
@@ -189,6 +191,7 @@ struct Wanted {
     model: Option<String>,
     tokens: Option<u64>,
     has_requests: bool,
+    windows: Option<Windows>,
     shows_usage: bool,
     command: Vec<OsString>,
 }
@@ -285,6 +288,7 @@ fn parse(args: impl IntoIterator<Item = Vec<u8>>) -> Result<Option<Wanted>> {
             'e' => wanted.variables.push(path(&value).into_os_string()),
             'o' => wanted.record = Some(path(&value)),
             'Q' => wanted.has_requests = true,
+            'D' => wanted.windows = Some(Windows::find()?),
             'W' => wanted.with = Some(text.parse().map_err(|_| wrong("not a process"))?),
             'M' => wanted.model = Some(text.into_owned()),
             'T' => wanted.tokens = Some(text.parse().map_err(|_| wrong("not a number"))?),
@@ -557,6 +561,13 @@ fn prepare(wanted: &Wanted, replaced: &Replaced, layer: Option<&Layer>) -> Resul
         let place = Path::new("/run/requests.sock");
         allow(&sandbox, place, READ | WRITE).map_err(failed(place))?;
     }
+    if let Some(windows) = &wanted.windows {
+        if let Some(own) = replaced.inside(&windows.directory) {
+            let mode = fs::Permissions::from_mode(0o700);
+            fs::set_permissions(&own, mode).map_err(failed(&own))?;
+        }
+        give(&sandbox, root, replaced, &windows.socket, READ | WRITE)?;
+    }
     if wanted.model.is_some() && !wanted.has_network {
         let place = Path::new(PASS_SOCKET);
         allow(&sandbox, place, READ | WRITE).map_err(failed(place))?;
@@ -758,6 +769,24 @@ fn find_layer(wanted: &mut Wanted) -> Result<Option<Layer>> {
     Ok(Some(layer))
 }
 
+/// Where programs talk to the desktop.
+struct Windows {
+    /// `XDG_RUNTIME_DIR`, of which the command gets one of its own.
+    directory: PathBuf,
+    socket: PathBuf,
+}
+
+impl Windows {
+    fn find() -> Result<Self> {
+        let find = || {
+            let directory = fs::canonicalize(env::var_os("XDG_RUNTIME_DIR")?).ok()?;
+            let socket = directory.join(env::var_os("WAYLAND_DISPLAY")?);
+            socket.exists().then_some(Self { directory, socket })
+        };
+        find().ok_or_else(|| "there is no desktop here that could show windows".into())
+    }
+}
+
 /// The directories that the command does not get, but others in the place of them.
 fn replaced(wanted: &Wanted) -> Vec<Replacement> {
     let given = wanted.paths.iter().filter(|(_, rights)| *rights != 0);
@@ -778,6 +807,13 @@ fn replaced(wanted: &Wanted) -> Vec<Replacement> {
         real,
         own: wanted.home.clone(),
     }));
+    // Programs with windows keep sockets of their own there.
+    all.extend(
+        wanted
+            .windows
+            .iter()
+            .map(|windows| new(windows.directory.clone())),
+    );
     if let Some(root) = &wanted.root {
         // The directories above the home and what is given, and not what this system has there.
         let is_there = |place: &&Path| within(root, place).is_dir();
@@ -868,6 +904,8 @@ fn command(wanted: &Wanted, replaced: &Replaced, sandbox: &Sandbox) -> Result<Co
             command.env_remove(name);
         }
     }
+    // It names an open file, and the command gets none of these.
+    command.env_remove("WAYLAND_SOCKET");
     let here = env::current_dir().and_then(fs::canonicalize);
     let start = match here {
         Ok(here) if is_visible(wanted, replaced, &here) => here,
