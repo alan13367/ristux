@@ -200,7 +200,7 @@ def set_up(computer, disk, is_cancelled, is_beside, has_desktop):
     computer.type("\n")
     computer.expect("Where should Ristux go")
     if is_beside:
-        computer.expect("Free space on .*Has Ubuntu.*All of")
+        computer.expect("Free space on .*?Has Ubuntu.*?All of")
     computer.expect(re.escape(f"({disk})"))
     computer.picture("4-disk")
     computer.type("\n")

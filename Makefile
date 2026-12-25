@@ -31,6 +31,9 @@ RUN_DISK_IMAGE := build/ristux-run.img
 RUN_DISK_SIZE ?= 17179869184
 INSTALLER_ISO_DIR := build/installer-iso
 LIVE_IMAGE := build/installer/root.img
+# The same, packed for the boot loader, which puts all of it into memory.
+PACKED_IMAGE := build/installer/root.pack
+IMAGE_PACKER := build/pack_image
 INSTALLER_ISO_IMAGE := build/ristux-installer.iso
 INSTALLED_GRUB_CFG := build/install/grub.cfg
 INSTALLED_BOOT_INITRD := build/install/boot-initrd.bin
@@ -115,10 +118,17 @@ FONTS := build/fonts
 FONTS_STAMP := build/fonts.stamp
 PYTHON := build/python
 PYTHON_STAMP := build/python.stamp
+# Firefox in a small system for Linux. Ristux itself gets and installs it, in a virtual machine.
+FIREFOX := build/firefox
+FIREFOX_SYSTEM := $(FIREFOX)/system.tar.gz
+FIREFOX_MANIFEST := rootfs/firefox-manifest.txt
 # How Cargo talks to other computers with Git.
 ROOTFS_INPUTS := $(ROOTFS_MANIFEST) $(wildcard rootfs/etc/* rootfs/share/* rootfs/share/tools/* rootfs/share/systemd/* rootfs/share/ssh/* rootfs/share/licenses/* docs/*.md) rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO) $(RUST_STD_PROBE_ELF) $(RUST_STD_CHECK_ELF) $(RUST_STD_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS) $(PROGRAMS_STAMP) $(PORTS_STAMP) $(CA_CERTIFICATES) $(TIME_ZONES_STAMP) $(FONTS_STAMP) $(PYTHON_STAMP)
 
-.PHONY: all programs ports update-port build check-rust-version rootfs disk check-multiboot iso run-iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-installed run-headless run-ssh smoke quick quick-% rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 debug test clean
+# What the image has besides Firefox.
+BASE_INPUTS = $(ISO_KERNEL) $(USERLAND_RS_STAMP) $(INSTALLED_BOOT_INITRD) $(EXT2_DISK_BUILDER) $(INSTALLED_GRUB_CFG) $(ROOTFS_MANIFEST) $(RUST_SYSROOT_STAMP) $(ROOTFS_INPUTS)
+
+.PHONY: all programs ports update-port update-firefox build check-rust-version rootfs disk check-multiboot iso run-iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-installed run-headless run-ssh smoke quick quick-% rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 debug test clean
 
 all: build
 
@@ -217,6 +227,18 @@ $(PYTHON_STAMP): scripts/fetch_python.sh
 	scripts/fetch_python.sh $(PYTHON)
 	touch $@
 
+# What the machine needs is needed for the image anyway, but newer files there are no reason to get
+# Firefox again. `make update-firefox` does that.
+$(FIREFOX_SYSTEM): scripts/build_firefox.sh | $(BASE_INPUTS) $(ISO_INITRD) $(VM_DISK_BUILDER)
+	mkdir -p $(FIREFOX)
+	$(EXT2_DISK_BUILDER) $(FIREFOX)/base.img $(ROOTFS_MANIFEST) $(ISO_KERNEL) $(INSTALLED_BOOT_INITRD) $(INSTALLED_GRUB_CFG)
+	$(GRUB_MKRESCUE) -o $(FIREFOX)/ristux.iso $(ISO_DIR)
+	QEMU="$(QEMU)" scripts/build_firefox.sh $(FIREFOX) $(VM_DISK_BUILDER)
+
+update-firefox:
+	rm -f $(FIREFOX_SYSTEM)
+	$(MAKE) $(FIREFOX_SYSTEM)
+
 $(FONTS_STAMP): scripts/fetch_fonts.sh
 	scripts/fetch_fonts.sh $(FONTS)
 	touch $@
@@ -287,8 +309,8 @@ $(INSTALLED_BOOT_INITRD): $(ROOTFS_BUILDER) $(INSTALLED_BOOT_INITRD_MANIFEST)
 	mkdir -p $(@D)
 	$(ROOTFS_BUILDER) $@ $(INSTALLED_BOOT_INITRD_MANIFEST)
 
-$(DISK_IMAGE): $(ISO_KERNEL) $(USERLAND_RS_STAMP) $(INSTALLED_BOOT_INITRD) $(EXT2_DISK_BUILDER) $(INSTALLED_GRUB_CFG) $(ROOTFS_MANIFEST) $(RUST_SYSROOT_STAMP) $(ROOTFS_INPUTS)
-	$(EXT2_DISK_BUILDER) $(DISK_IMAGE) $(ROOTFS_MANIFEST) $(ISO_KERNEL) $(INSTALLED_BOOT_INITRD) $(INSTALLED_GRUB_CFG)
+$(DISK_IMAGE): $(BASE_INPUTS) $(FIREFOX_SYSTEM) $(FIREFOX_MANIFEST) rootfs/share/firefox/policies.json
+	$(EXT2_DISK_BUILDER) $(DISK_IMAGE) $(ROOTFS_MANIFEST) $(ISO_KERNEL) $(INSTALLED_BOOT_INITRD) $(INSTALLED_GRUB_CFG) $(FIREFOX_MANIFEST)
 
 disk rootfs: $(DISK_IMAGE)
 
@@ -321,7 +343,14 @@ $(ESP_IMAGE): scripts/build_esp_image.sh
 # The system on installation media, which also has GRUB for the disks.
 $(LIVE_IMAGE): $(DISK_IMAGE) $(LIVE_ROOTFS_MANIFEST) $(GRUB_BOOT_IMG) $(GRUB_CORE_IMG) $(ESP_IMAGE)
 	mkdir -p $(@D)
-	$(EXT2_DISK_BUILDER) $@ $(ROOTFS_MANIFEST) $(ISO_KERNEL) $(INSTALLED_BOOT_INITRD) $(INSTALLED_GRUB_CFG) $(LIVE_ROOTFS_MANIFEST)
+	$(EXT2_DISK_BUILDER) $@ $(ROOTFS_MANIFEST) $(ISO_KERNEL) $(INSTALLED_BOOT_INITRD) $(INSTALLED_GRUB_CFG) $(FIREFOX_MANIFEST) $(LIVE_ROOTFS_MANIFEST)
+
+$(IMAGE_PACKER): tools/pack_image.rs kernel/src/storage/packed.rs Makefile
+	mkdir -p build
+	$(RUSTC) $(HOST_TOOL_RUSTFLAGS) $< -o $@
+
+$(PACKED_IMAGE): $(IMAGE_PACKER) $(LIVE_IMAGE)
+	$(IMAGE_PACKER) $(LIVE_IMAGE) $@
 
 $(INSTALLER_GRUB_CFG): Makefile
 	mkdir -p $(@D)
@@ -334,7 +363,7 @@ $(INSTALLER_GRUB_CFG): Makefile
 	  '    echo "Loading Ristux into memory..."' \
 	  '    multiboot2 /boot/ristux.elf ristux.mode=live' \
 	  '    module2 /boot/initrd.bin initrd' \
-	  '    module2 /boot/root.img rootdisk' \
+	  '    module2 /boot/root.pack rootdisk' \
 	  '}' > $@
 
 check-multiboot: $(ISO_KERNEL)
@@ -352,17 +381,17 @@ run-iso: check-multiboot $(ISO_INITRD) $(DISK_IMAGE)
 	sed 's/ log=input//' $(ISO_DIR)/boot/grub/grub.cfg > $(RUN_ISO_DIR)/boot/grub/grub.cfg
 	$(GRUB_MKRESCUE) -o $(RUN_ISO_IMAGE) $(RUN_ISO_DIR)
 
-installer-iso: check-multiboot $(INSTALLED_BOOT_INITRD) $(INSTALLER_GRUB_CFG) $(LIVE_IMAGE)
+installer-iso: check-multiboot $(INSTALLED_BOOT_INITRD) $(INSTALLER_GRUB_CFG) $(PACKED_IMAGE)
 	rm -rf $(INSTALLER_ISO_DIR)
 	mkdir -p $(INSTALLER_ISO_DIR)/boot/grub
 	cp $(ISO_KERNEL) $(INSTALLER_ISO_DIR)/boot/ristux.elf
 	cp $(INSTALLED_BOOT_INITRD) $(INSTALLER_ISO_DIR)/boot/initrd.bin
-	cp $(LIVE_IMAGE) $(INSTALLER_ISO_DIR)/boot/root.img
+	cp $(PACKED_IMAGE) $(INSTALLER_ISO_DIR)/boot/root.pack
 	cp $(INSTALLER_GRUB_CFG) $(INSTALLER_ISO_DIR)/boot/grub/grub.cfg
 	$(GRUB_MKRESCUE) -o $(INSTALLER_ISO_IMAGE) $(INSTALLER_ISO_DIR)
 
-usb-image: check-multiboot $(INSTALLED_BOOT_INITRD) $(LIVE_IMAGE)
-	GRUB_MKIMAGE="$(GRUB_MKIMAGE)" GRUB_EFI_DIR="$(GRUB_EFI_DIR)" scripts/build_usb_image.sh $(USB_IMAGE) $(ISO_KERNEL) $(INSTALLED_BOOT_INITRD) $(LIVE_IMAGE)
+usb-image: check-multiboot $(INSTALLED_BOOT_INITRD) $(PACKED_IMAGE)
+	GRUB_MKIMAGE="$(GRUB_MKIMAGE)" GRUB_EFI_DIR="$(GRUB_EFI_DIR)" scripts/build_usb_image.sh $(USB_IMAGE) $(ISO_KERNEL) $(INSTALLED_BOOT_INITRD) $(PACKED_IMAGE)
 
 vm-blank:
 	mkdir -p build

@@ -925,7 +925,8 @@ case "$SCENARIO" in
     ;;
   links)
     # Links have a window with a code for phones, or a browser for Linux if there is one. Files have
-    # a program. The browser here is a program of Ristux in a system of its own.
+    # a program. The first browser here is a program of Ristux in a system of its own, and the last one
+    # is Firefox.
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.2}"
     TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-240}"
     COMMANDS=(
@@ -933,6 +934,7 @@ case "$SCENARIO" in
       "xdg-open https://example.org/there" "__prompt"
       "xdg-open https://example.org | cat; echo \"no desktop: \${PIPESTATUS[0]}\"" "__prompt"
       "xdg-open \$'https://a/\\e[2J'; echo \"control: \$?\"" "__prompt"
+      "cd /var/lib/linux; rm default; mv alpine .alpine; cd"
       "new=/var/lib/linux/.new; mkdir -p \$new/{bin,dev,etc,home,proc,run,tmp,usr/share/applications}"
       "cp /bin/xdg-open \$new/bin/browse; cp -r /usr/share/fonts \$new/usr/share"
       "printf '[Desktop Entry]\\nName=Browse\\nExec=browse --window %%u\\nMimeType=x-scheme-handler/https;\\n' > \$new/usr/share/applications/web.desktop"
@@ -950,9 +952,28 @@ case "$SCENARIO" in
       "__sendkey esc" "__wait 0.5" "browsers ended" "__expect ended: 0 0"
       "xdg-open none.png; say status \$?" "__expect status 2"
       "echo text > note.txt; xdg-open note.txt; sleep 1; links file" "__expect file: 0 1"
-      "__sendkey alt-f4" "__wait 0.5" "__sendkey ctrl-alt-backspace" "__prompt"
+      "__sendkey alt-f4" "__wait 0.5"
+      "cd /var/lib/linux; mv test .test; mv .alpine alpine; ln -sfn alpine default; cd"
+      "xdg-open https://example.org; n=0; until pgrep -x firefox-esr || [ \$n = 40 ]; do sleep 1; n=\$((n + 1)); done > /dev/null"
+      "say firefox: \$(pgrep -cx firefox-esr) \$(pgrep -cf xdg-open.--window)" "__expect firefox: 1 0"
+      "__sendkey ctrl-alt-backspace" "__prompt"
     )
     EXPECTS=("^https://example.org/there$" "^no desktop: 3$" "^control: 1$")
+    ;;
+  get-firefox)
+    # For scripts/build_firefox.sh, which has an image without Firefox and a second, empty disk.
+    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.2}"
+    TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-900}"
+    COMMANDS=(
+      "linux add alpine" "__prompt"
+      "linux install firefox-esr" "__prompt"
+      "rm -f /var/lib/linux/alpine/var/cache/apk/*"
+      "sed -i '/^alice:/d' /var/lib/linux/alpine/etc/passwd /var/lib/linux/alpine/etc/group"
+      ": > /var/lib/linux/alpine/etc/machine-id"
+      "test -x /var/lib/linux/alpine/usr/bin/firefox-esr && tar -cf /dev/vdb -C /var/lib/linux alpine && sync && echo 'written: yes'"
+      "__prompt"
+    )
+    EXPECTS=("^written: yes$")
     ;;
   shutdown-timer)
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-2}"
@@ -1552,6 +1573,7 @@ send_text() {
       "'") printf 'sendkey minus\n' ;;
       '"') printf 'sendkey shift-2\n' ;;
       '`') printf 'sendkey bracket_left\nsendkey spc\n' ;;
+      '^') printf 'sendkey shift-bracket_left\nsendkey spc\n' ;;
       '#') printf 'sendkey alt-3\n' ;;
       '!') printf 'sendkey shift-1\n' ;;
       '.') printf 'sendkey dot\n' ;;
@@ -1735,7 +1757,10 @@ run_machine() {
     -serial "file:$CURRENT_LOG" -monitor stdio >"$CURRENT_LOG.monitor" &
   local qemu_pid=$!
   (
-    sleep "$TIMEOUT_SECONDS"
+    # `sleep` ends with this, or `make` would wait for it.
+    sleep "$TIMEOUT_SECONDS" &
+    trap 'kill $!' TERM
+    wait $! || exit 0
     if kill -0 "$qemu_pid" 2>/dev/null; then
       echo "quick_fixture: timed out after ${TIMEOUT_SECONDS}s" >&2
       : >"$CURRENT_LOG.late"
@@ -1806,6 +1831,12 @@ else
   QEMU_ARGS+=(
     -drive "file=$DISK_IMAGE,if=none,id=hd0,format=raw"
     -device "virtio-blk-pci,drive=hd0"
+  )
+fi
+if [[ -n "${RISTUX_ARCHIVE_DISK:-}" ]]; then
+  QEMU_ARGS+=(
+    -drive "file=$RISTUX_ARCHIVE_DISK,if=none,id=archive,format=raw"
+    -device "virtio-blk-pci,drive=archive"
   )
 fi
 if [[ -n "${QEMU_NETWORK:-}" ]]; then

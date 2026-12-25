@@ -149,7 +149,8 @@ lights of keyboards, and gamepads.
 Programs open `/dev/dsp`, the interface of OSS: set rate, format, and channels with `ioctl`,
 then `write` samples. It is small and needs no library, while that of ALSA is only documented
 by its C library. The kernel converts the rate and mixes all programs, so nobody blocks the
-sound for others. `/dev/mixer` has the volume.
+sound for others. `/dev/mixer` has the volume. Programs for Linux get there through ALSA; see
+[linux.md](linux.md).
 
 One thread mixes everything, about 20 ms before it is heard. A driver only implements `Player`
 or `Recorder` in `kernel/src/sound/`: it takes or gives periods of some milliseconds, and says how

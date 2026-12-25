@@ -28,14 +28,16 @@ different. People can read it, too.
 - `python3` is Python 3.14 with `pip` and `venv`. Packages with compiled parts work if there is
   a wheel for `musllinux`. Without a C compiler, `pip` cannot build others.
 - `linux` runs programs that were made for Linux, in a system of their own. See below.
+- `xdg-open ADDRESS` opens a page in Firefox on the desktop. Without a desktop, it shows a QR code, so
+  that people can open the link on their phone. `curl` fetches pages.
 
 ## Programs for Linux
 
 `linux list` shows which systems are here, such as Alpine or Debian. `linux run node x.js`
 runs a program of one. It sees the working directory and a home directory of its own, but no
-commands or other files of Ristux. Go to the directory of the project first. If there is no
-system, or a program is missing, only root can add it: `linux add alpine`, `linux install
-nodejs npm`. Ask for that with `request`.
+commands or other files of Ristux. Go to the directory of the project first. An Alpine system with
+Firefox comes with Ristux. If a program is missing, only root can add it: `linux install nodejs
+npm`, or `linux add debian` for another system. Ask for that with `request`.
 
 ## What is missing outside of these systems
 
@@ -43,9 +45,6 @@ nodejs npm`. Ask for that with `request`.
 - **Node, Perl, and Ruby.** Use `python3`, a small Rust program, or `linux`.
 - **`apt`, `dnf`, and `brew`.** `pkg` lists what is installed, but there is no server with more.
 - **`docker`.** Use `sandbox`.
-- **A browser,** unless somebody has installed one: `sudo linux install firefox-esr` after
-  `sudo linux add alpine`. `xdg-open ADDRESS` opens a link with it, or shows a QR code, so that
-  people can open the link on their phone. `curl` fetches pages.
 - **`cargo test`** does not work yet, because programs cannot unwind after a panic. Write
   checks as a program that ends with a status, and run that. Cargo cannot use crates.io yet,
   either: use `path` dependencies or `--offline` with what is there.

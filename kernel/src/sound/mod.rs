@@ -338,6 +338,7 @@ impl SoundFile {
         };
         if let Some(stream) = &self.recording
             && !stream.is_running()
+            && !stream.is_held()
         {
             // Whoever waits for something to read wants to record.
             stream.run();
@@ -359,8 +360,12 @@ impl SoundFile {
 impl Drop for SoundFile {
     fn drop(&mut self) {
         if let Some(stream) = &self.playing {
-            // The rest is still played, but nobody waits for it.
-            stream.end();
+            // The rest is still played, but nobody waits for it. What was stopped stays silent.
+            if stream.is_held() {
+                stream.reset();
+            } else {
+                stream.end();
+            }
         }
         wake();
     }

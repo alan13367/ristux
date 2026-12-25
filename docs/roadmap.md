@@ -14,8 +14,8 @@ Two rules hold throughout:
 
 - The kernel and userland build with stable Rust, and the compiler shipped in
   the OS is the same release (`toolchain/rust-version`).
-- Ristux contains no C code. The image has one program that does: Python, which
-  nothing else needs. See [linux.md](linux.md).
+- Ristux contains no C code. The image has two programs that do: Python, and
+  Firefox in a small system for Linux. Nothing else needs them. See [linux.md](linux.md).
 
 ## Where the project is
 
@@ -318,7 +318,7 @@ QEMU has no Intel GPU to test with, and because 3D is more work than all the res
 
 Programs that were compiled for Linux run without changes, for what nobody will write again.
 [linux.md](linux.md) has the design, what works, and what comes next. Programs with windows
-appear in the launcher, and Firefox works. The command `linux` gets and runs them. The system itself stays free of C.
+appear in the launcher and can play sound, and Firefox is in the image as the browser. The command `linux` gets and runs them. The system itself stays free of C.
 
 ### The agent track
 

@@ -36,6 +36,7 @@ known problems are in `docs/roadmap.md`. The special strength is to be coding ag
 | Run with a port that leads to the SSH server | `make run-ssh` |
 | Smoke test (QEMU + log assertions) | `scripts/smoke_test.sh` |
 | QEMU with GDB stub (port 1234) | `scripts/debug_qemu.sh` |
+| Get the newest Firefox for the image | `make update-firefox` |
 | Clean everything | `make clean` |
 
 **Required order:** `cargo build` (or `make build`) → `make check-multiboot` → `make iso` → run/smoke.
@@ -80,7 +81,7 @@ known problems are in `docs/roadmap.md`. The special strength is to be coding ag
 - All of the network is one `Network` behind the spin lock `net::NETWORK`. Drivers only pass frames on: they never invent answers, and there is no fixed address when DHCP does not answer.
 - A file needs an execute bit to run, also for root. Images give it to everything below a `bin` or `sbin` directory.
 - Do not add std-dependent crates to the kernel; it is `#![no_std]`.
-- Python is the only thing in the default rootfs with C code, with the loader of musl that starts it: `scripts/fetch_python.sh` gets both, and `scripts/quick_fixture.sh python` checks them. Nothing of Ristux may need Python. Otherwise there is no C, also not inside crates: no `ring`, jemalloc, or `onig`. Do not add C userland, TinyCC, Newlib, or Dropbear artifacts back.
+- Python is the only thing in the default rootfs with C code, with the loader of musl that starts it: `scripts/fetch_python.sh` gets both, and `scripts/quick_fixture.sh python` checks them. Nothing of Ristux may need Python. The other exception is Firefox, in a system for Linux of its own below `/var/lib/linux/alpine`: `scripts/build_firefox.sh` makes it in a virtual machine, and `make update-firefox` makes it again. Everything has to work without it, too. Otherwise there is no C, also not inside crates: no `ring`, jemalloc, or `onig`. Do not add C userland, TinyCC, Newlib, or Dropbear artifacts back.
 - `make iso` depends on `check-multiboot`, the initrd, and the disk image. If the sources of programs or of the rootfs change, `make iso` will rebuild them.
 - Ristux boots in QEMU with BIOS and VirtIO, and with UEFI from memory or a SATA (AHCI) disk. Physical hardware is the target but is untested; see `docs/roadmap.md` for the missing drivers.
 - A disk image passed as the boot module `rootdisk` is always used instead of the computer's disks. Keep it that way: a live system must not write to them. The installer writes nothing until the user types the name of the disk; keep that too.

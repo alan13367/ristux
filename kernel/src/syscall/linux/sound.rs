@@ -129,9 +129,8 @@ fn stream(sound: &Arc<SoundFile>, request: u64, argp: usize) -> Result<u64, i64>
             let parts = [waiting / room.part, room.count, room.part, waiting];
             answer(argp, &parts.map(|number| number as u32))
         }
-        // What it can do: both directions at once, and say where it is
-        0x8004_500f => answer(argp, &[1 | 0x100 | 0x200]),
-        // Start and stop: only starting exists
+        // What it can do: both directions at once, say where it is, and start and stop
+        0x8004_500f => answer(argp, &[1 | 0x100 | 0x200 | 0x1000]),
         0x8004_5010 => {
             let is_on = |stream: &Option<Arc<Stream>>| {
                 stream.as_ref().is_some_and(|stream| stream.is_running())
@@ -141,11 +140,13 @@ fn stream(sound: &Arc<SoundFile>, request: u64, argp: usize) -> Result<u64, i64>
         }
         0x4004_5010 => {
             let bits = read_number(argp)?;
-            if bits & 1 != 0 {
-                recording()?.run();
-            }
-            if bits & 2 != 0 {
-                playing()?.run();
+            for (bit, stream) in [(1, &sound.recording), (2, &sound.playing)] {
+                match stream {
+                    Some(stream) if bits & bit != 0 => stream.run(),
+                    Some(stream) => stream.hold(),
+                    None if bits & bit != 0 => return Err(EINVAL),
+                    None => {}
+                }
             }
             Ok(0)
         }

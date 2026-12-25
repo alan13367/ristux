@@ -160,6 +160,8 @@ struct State {
     data: VecDeque<u8>,
     /// Whether the card takes data. Playing starts when a good part has been written.
     is_running: bool,
+    /// Whether the program has stopped it. Then it only goes on when the program says so.
+    is_held: bool,
     /// Whether the program has said that nothing more comes for now.
     is_ending: bool,
     /// When the last of it can be heard, if nothing is left here.
@@ -193,6 +195,7 @@ impl Stream {
                 has_chosen_room: false,
                 data: VecDeque::new(),
                 is_running: false,
+                is_held: false,
                 is_ending: false,
                 silent_at: None,
                 moved: 0,
@@ -273,7 +276,8 @@ impl Stream {
         state.data.extend(&input[..count]);
         state.is_ending = false;
         state.silent_at = None;
-        if !state.is_running && state.data.len() >= state.room.len() / 2 {
+        let is_enough = state.data.len() >= state.room.len() / 2;
+        if !state.is_running && !state.is_held && is_enough {
             state.is_running = true;
             drop(state);
             super::wake();
@@ -284,7 +288,7 @@ impl Stream {
     pub fn read(&self, output: &mut [u8]) -> FsResult<usize> {
         let mut state = self.state.lock();
         state.check()?;
-        if !state.is_running {
+        if !state.is_running && !state.is_held {
             state.is_running = true;
             sched::notify(Event::Sound);
         }
@@ -314,16 +318,34 @@ impl Stream {
         }
     }
 
-    /// Starts to record before the first `read`.
+    /// Starts before enough has been written, or before the first `read`, or after `hold`.
     pub fn run(&self) {
-        self.state.lock().is_running = true;
+        let mut state = self.state.lock();
+        state.is_held = false;
+        state.is_running = true;
+        drop(state);
         super::wake();
+    }
+
+    /// Stops at once, and keeps what waits here for `run`.
+    pub fn hold(&self) {
+        let mut state = self.state.lock();
+        state.is_held = true;
+        state.is_running = false;
+        state.silent_at = None;
+        drop(state);
+        super::wake();
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.state.lock().is_held
     }
 
     /// Plays what there is, even if it is little.
     pub fn end(&self) {
         let mut state = self.state.lock();
         state.is_ending = true;
+        state.is_held = false;
         if !state.data.is_empty() {
             state.is_running = true;
         }
@@ -344,6 +366,7 @@ impl Stream {
         let mut state = self.state.lock();
         state.data.clear();
         state.is_running = false;
+        state.is_held = false;
         state.is_ending = false;
         state.silent_at = None;
         state.moved = 0;

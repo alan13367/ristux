@@ -1,6 +1,6 @@
 # Programs for Linux
 
-Ristux itself has no C, and it stays that way. But there is a lot of software that nobody will
+Ristux itself has no C, and it stays that way: only Python and the browser in the image do. But there is a lot of software that nobody will
 write again, such as Node, `gcc`, or a browser. This document says how programs that were
 compiled for Linux run here, without changes.
 
@@ -37,8 +37,7 @@ their package managers get from their servers:
 ## Programs with windows
 
 ```sh
-sudo linux add alpine
-sudo linux install firefox-esr        # it is in the launcher then
+sudo linux install foot               # it is in the launcher then
 ```
 
 - **They are programs of the desktop like all others.** The launcher and the panel read the
@@ -52,9 +51,36 @@ sudo linux install firefox-esr        # it is in the launcher then
 - **Each system has a D-Bus** for each session, because a second start of a browser asks the first
   one over it to open a page. `linux run` starts `dbus-daemon` of the system when it is needed, in
   a sandbox, and it ends with the desktop. Programs of Ristux do not use D-Bus.
-- **`linux install` adds what they need but do not ask for:** `dbus`, and a font, without which all
-  letters are boxes.
+- **`linux install` adds what they need but do not ask for:** `dbus`, a font, without which all
+  letters are boxes, and the plugin of ALSA for sound.
+- **They are heard through `/dev/dsp`,** like all other programs, and the kernel mixes them. ALSA has a
+  plugin for this interface, and `linux add` writes `/etc/asound.conf`, which selects it. So there
+  is no server for sound. The sandbox only lets them write to the device: they cannot record.
+  Programs that know nothing but PulseAudio or PipeWire stay silent.
+- **`~/Downloads` is the one of the user.** It is the only directory of the home directory that they
+  share, and is created when it is missing. Everything else that they save stays in
+  `~/.local/share/linux/NAME`.
 - **Everything is drawn by the CPU,** also inside the programs, because there is no 3D yet.
+
+## Firefox
+
+The image has Firefox (the ESR edition) as the usual browser, in a small Alpine system. It is
+in the panel, and `xdg-open` uses it.
+
+- **Ristux makes this system itself.** `scripts/build_firefox.sh` starts an image without Firefox in a
+  virtual machine and runs `linux add alpine` and `linux install firefox-esr` there. The packages
+  are thus checked as for everybody, and the result is a usual system that can be updated. There
+  are no fixed checksums, because Alpine deletes old versions from its servers. The result stays in
+  `build/firefox/`, and `make update-firefox` gets a new one.
+- **Updates are up to people:** `sudo linux upgrade`. A browser needs them often. Nothing reminds
+  anybody yet.
+- **`rootfs/share/firefox/policies.json`** turns off telemetry, studies, and the pages of the first start.
+- **It takes about 460 MB on a disk,** and 200 MB on an installation medium. `rootfs/firefox-manifest.txt`
+  adds it to the image, and nothing else needs it.
+- **Licenses.** Firefox is under the MPL, and other packages are under the GPL, the LGPL, and others.
+  `apk info --license` shows them, and the sources are those that
+  [aports](https://gitlab.alpinelinux.org/alpine/aports) names for each version. Whoever passes an
+  image on has to offer the sources of these packages, too.
 
 ## Python
 
@@ -103,20 +129,20 @@ linux shell
   same paths there. For something in `/usr` or `/var`, there is no place, because these belong to
   the system.
 - **People have the same names inside.** `linux add` and `linux install` write them into its
-  `/etc/passwd`.
+  `/etc/passwd`, and `sandbox` shows a copy with the names of those who came later.
+- **It has the `/etc/machine-id` of the computer,** which `init` makes at the first start.
 - **It needs room.** Debian with Python and `gcc` has about 400 MB. The disk of `make run` can
-  grow to 16 GB, and the image `build/disk.img`, which is also the live system, has almost
-  nothing left.
+  grow to 16 GB. The image `build/disk.img`, which is also the live system, has about 300 MB left.
 
 ## What is next
 
 1. **Commands without `linux run`,** for programs that somebody uses all the time.
 2. **`seccomp`, and an own `bwrap`** that makes sandboxes of Ristux. Until then, a browser cannot
    build walls between its own processes: a page that breaks out of Firefox reaches what Firefox
-   can reach, which is its system, its home directory, and the network. Chromium does not start
-   without them, unless one turns them off.
-3. **More of the desktop:** downloads in the directory of the user, dialogs that let a program ask
-   for one file (portals), sound, and the protocols of Wayland for scaling and for input methods.
+   can reach, which is its system, its home directory, `~/Downloads`, and the network. Chromium
+   does not start without them, unless one turns them off.
+3. **More of the desktop:** dialogs that let a program ask for one file (portals), microphones after
+   a question, and the protocols of Wayland for scaling and for input methods.
 4. **HTTP/3.** Its libraries need the options of UDP for ECN and for the address of a packet.
    Firefox uses HTTP/2 instead.
 
@@ -124,7 +150,7 @@ linux shell
 
 - `futex` has no operations with priorities and no `FUTEX_WAKE_OP`. Moving threads from one
   futex to another wakes them instead. Programs have to expect that.
-- `clone3`, `rseq`, `io_uring`, `seccomp`, and System V IPC are missing. The C libraries, Node, and
+- `clone3`, `rseq`, `io_uring`, `pidfd_open`, `seccomp`, and System V IPC are missing. The C libraries, Node, and
   Firefox do without them. Name spaces are refused with `EPERM`, as Linux does where they are
   turned off, so GTK reads its icons without a sandbox of its own inside of ours.
 - When the first thread of a program ends by itself, all others end, too.

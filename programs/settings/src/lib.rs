@@ -29,7 +29,7 @@ pub const TEMPLATE: &str = "\
 # side = bottom           # or top
 # height = 44
 # floating = no
-# programs = \"terminal, files, settings\"
+# programs = \"org.mozilla.firefox-esr, terminal, files, settings\"
 
 [clock]
 # seconds = no
@@ -106,7 +106,9 @@ impl Default for Desktop {
             panel_side: Side::Bottom,
             panel_height: 44,
             is_panel_floating: false,
-            panel_programs: ["terminal", "files", "settings"].map(String::from).into(),
+            panel_programs: ["org.mozilla.firefox-esr", "terminal", "files", "settings"]
+                .map(String::from)
+                .into(),
             has_seconds: false,
             has_24_hours: true,
             terminal_text_size: 15.0,

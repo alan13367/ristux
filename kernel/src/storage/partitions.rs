@@ -3,6 +3,7 @@
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 
 use super::block::{self, Disk};
+use super::packed::crc32;
 
 const SECTOR: usize = 512;
 /// MBR entry type that only says: this disk uses GPT.
@@ -145,14 +146,6 @@ pub fn parse_guid(text: &str) -> Option<Guid> {
         guid[index] = (digits.next()?? << 4 | digits.next()??) as u8;
     }
     digits.next().is_none().then_some(guid)
-}
-
-fn crc32(bytes: &[u8]) -> u32 {
-    !bytes.iter().fold(u32::MAX, |crc, byte| {
-        (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
-            crc >> 1 ^ 0xedb8_8320 * (crc & 1)
-        })
-    })
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {

@@ -42,6 +42,10 @@ not needed.
   as the module `rootdisk`, with `ristux.mode=live` on the command line. `init` then runs
   `ristux-setup` instead of `login`. If that ends with status 10, `init` opens a session of
   the sample user, and afterwards the setup again.
+- **The image is packed.** `tools/pack_image.rs` packs it in blocks of 128 KiB with LZ4 and a checksum
+  each, and `kernel/src/storage/packed.rs` unpacks those that are read, and keeps the last ones. So
+  1.5 GiB take about 430 MiB on the medium and in memory, and trying Firefox works with 2 GiB. A
+  damaged header stops the start, since the computer's disks must not be used instead.
 - **The image in memory never changes.** `kernel/src/storage/block.rs` keeps what the running
   system writes beside it. `/dev/ram0` is the running system, and `/dev/ram1` the image as it
   was made, which is what gets installed. So installing also works after trying things out.

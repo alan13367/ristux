@@ -30,7 +30,7 @@ use ristux_programs::{
     args::{self, Known},
     describe,
     models::{self, PASS_SOCKET},
-    path,
+    path, people,
     sandbox::{self, Limit, READ, RUN, Sandbox, WRITE},
 };
 use serde_json::json;
@@ -100,7 +100,8 @@ with it, or at the latest with this program.
       --tokens=N       the most tokens that it can use for that
       --requests       let it ask for something as root with 'request'. The person at the
                        computer decides, and what they allow runs outside of the sandbox.
-      --windows        let it open windows on the desktop that this is started from
+      --windows        let it open windows on the desktop that this is started from, and
+                       play sound, but not record it
       --with=PROCESS   put all commands that say this into the same sandbox. What they leave
                        running goes on until the process with this number ends, and so
                        does the home directory. Not with -l, -o, -t, -u, or a model.
@@ -134,12 +135,19 @@ const SECRETS: [&str; 5] = [
     "/var/log/journal",
     "/run/services.sock",
 ];
-/// What a system in another directory gets from this one, to find other computers.
-const NAMES: [&str; 3] = ["/etc/resolv.conf", "/etc/hosts", "/etc/hostname"];
+/// What a system in another directory gets from this one, to know itself and find others.
+const NAMES: [&str; 4] = [
+    "/etc/resolv.conf",
+    "/etc/hosts",
+    "/etc/hostname",
+    "/etc/machine-id",
+];
 /// Where such a system can have directories from outside. In others, it has its own files.
 const PLACES: [&str; 5] = ["/home", "/root", "/srv", "/mnt", "/media"];
 /// Where such a system has its programs.
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// Plays sound, and records it for those who may read it.
+const PLAYER: &str = "/dev/dsp";
 const DEVICES: [&str; 8] = [
     "/dev/null",
     "/dev/zero",
@@ -355,8 +363,16 @@ struct Replaced(Vec<(PathBuf, PathBuf)>);
 
 struct Replacement {
     real: PathBuf,
-    /// If there is none, a new directory, or a copy of the file.
-    own: Option<PathBuf>,
+    own: Own,
+}
+
+enum Own {
+    /// This directory, which stays.
+    Known(PathBuf),
+    /// A new directory, or a copy of the file.
+    New,
+    /// A file with this text.
+    Text(String),
 }
 
 /// The directories that are other ones in the sandbox, and go with it.
@@ -374,8 +390,13 @@ impl Temporary {
         };
         for Replacement { real, own } in replaced {
             let own = match own {
-                Some(own) => own,
-                None => {
+                Own::Known(own) => own,
+                Own::Text(text) => {
+                    let own = temporary.place.join(temporary.own.0.len().to_string());
+                    fs::write(&own, text).map_err(failed(&own))?;
+                    own
+                }
+                Own::New => {
                     let own = temporary.place.join(temporary.own.0.len().to_string());
                     if real.is_file() {
                         // A real copy, because programs do not read files in `/proc` whose size
@@ -567,6 +588,13 @@ fn prepare(wanted: &Wanted, replaced: &Replaced, layer: Option<&Layer>) -> Resul
             fs::set_permissions(&own, mode).map_err(failed(&own))?;
         }
         give(&sandbox, root, replaced, &windows.socket, READ | WRITE)?;
+        // They can be heard, but hear nothing. Without a sound card, there is no such device.
+        match allow(&sandbox, Path::new(PLAYER), WRITE) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                return Err(failed(Path::new(PLAYER))(err));
+            }
+            _ => {}
+        }
     }
     if wanted.model.is_some() && !wanted.has_network {
         let place = Path::new(PASS_SOCKET);
@@ -800,12 +828,15 @@ fn replaced(wanted: &Wanted) -> Vec<Replacement> {
         is_usual && !given.iter().any(|place| home.starts_with(place))
     });
     let common = Some(common).filter(|common| !given.contains(common));
-    let new = |real: PathBuf| Replacement { real, own: None };
+    let new = |real: PathBuf| Replacement {
+        real,
+        own: Own::New,
+    };
     let shared = Some(PathBuf::from(SHARED)).filter(|shared| !given.contains(shared));
     let mut all: Vec<_> = common.into_iter().chain(shared).map(new).collect();
     all.extend(home.map(|real| Replacement {
         real,
-        own: wanted.home.clone(),
+        own: wanted.home.clone().map_or(Own::New, Own::Known),
     }));
     // Programs with windows keep sockets of their own there.
     all.extend(
@@ -824,6 +855,15 @@ fn replaced(wanted: &Wanted) -> Vec<Replacement> {
         let others = NAMES.map(Path::new).into_iter();
         let others = others.filter(|place| place.is_file() && within(root, place).is_file());
         all.extend(others.map(PathBuf::from).map(new));
+        // Everybody has a name there. Who may change the system does that with its own files.
+        let is_changed = given.iter().any(|place| root.starts_with(place));
+        let names = people::missing(root).unwrap_or_default().into_iter();
+        let names =
+            names.filter(|(file, _)| !is_changed && within(root, Path::new(file)).is_file());
+        all.extend(names.map(|(file, text)| Replacement {
+            real: file.into(),
+            own: Own::Text(text),
+        }));
         let run = Path::new("/run");
         all.extend(within(root, run).is_dir().then(|| new(run.into())));
     }

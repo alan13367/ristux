@@ -4,7 +4,7 @@
 extern crate alloc;
 extern crate ristux_userland;
 
-use alloc::format;
+use alloc::{format, vec::Vec};
 use core::{ffi::CStr, ptr};
 use ristux_userland::{installer_support as inst, installer_support::cstr, sys};
 
@@ -330,6 +330,29 @@ fn mount_run() {
     }
 }
 
+/// Gives a new system its number, by which programs tell computers apart. It is not in the image.
+fn set_number() {
+    const PLACE: &[u8] = b"/etc/machine-id";
+    if inst::read_file(PLACE).is_some_and(|known| known.len() >= 32) {
+        return;
+    }
+    let mut number = [0; 16];
+    if sys::getrandom(&mut number, 0) != 16 {
+        return;
+    }
+    // As a random UUID, of which it has the form.
+    number[6] = number[6] & 0x0f | 0x40;
+    number[8] = number[8] & 0x3f | 0x80;
+    let digit = |half: u8| b"0123456789abcdef"[usize::from(half)];
+    let digits = number
+        .iter()
+        .flat_map(|it| [digit(it >> 4), digit(it & 15)]);
+    let text: Vec<u8> = digits.chain([b'\n']).collect();
+    if !inst::write_file(PLACE, &text, 0o444) {
+        let _ = sys::write(2, b"init: /etc/machine-id cannot be written\n");
+    }
+}
+
 /// Gives network cards the addresses that somebody has chosen. The kernel asks for the others.
 fn set_up_network() {
     const PROGRAM: &CStr = c"/bin/ifup";
@@ -359,6 +382,7 @@ fn main(_args: &[&[u8]]) -> i32 {
         let _ = sys::sethostname(name.as_ptr(), name.len());
     }
 
+    set_number();
     set_up_network();
     let others = &mut Others::new();
     if is_live() {

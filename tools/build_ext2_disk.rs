@@ -8,8 +8,10 @@ use std::{
 mod manifest_vars;
 mod package_archive;
 
+use package_archive::Content;
+
 const BLOCK_SIZE: usize = 4096;
-const DISK_SIZE: usize = 896 * 1024 * 1024;
+const DISK_SIZE: usize = 1536 * 1024 * 1024;
 const BLOCKS_COUNT: u32 = (DISK_SIZE / BLOCK_SIZE) as u32;
 const BLOCKS_PER_GROUP: u32 = 32768;
 const INODES_PER_GROUP: u32 = 2048;
@@ -61,12 +63,17 @@ enum EntryKind {
     Link,
 }
 
+/// Longer paths of links are in a block instead of the inode.
+const SHORT_LINK: usize = 60;
+
 struct Entry {
     kind: EntryKind,
     data: Vec<u8>,
     mode: u16,
     uid: u16,
     gid: u16,
+    /// When it was changed, in seconds since 1970.
+    time: u32,
     inode: u32,
     data_blocks: Vec<u32>,
     indirect_block: Option<u32>,
@@ -82,6 +89,7 @@ impl Entry {
             mode,
             uid,
             gid,
+            time: 1,
             inode: 0,
             data_blocks: Vec::new(),
             indirect_block: None,
@@ -92,7 +100,7 @@ impl Entry {
 
     fn link(target: &str) -> Self {
         assert!(
-            target.len() < 60,
+            target.len() < BLOCK_SIZE,
             "the target of a link is too long: {target}"
         );
         Self {
@@ -108,6 +116,7 @@ impl Entry {
             mode,
             uid,
             gid,
+            time: 1,
             inode: 0,
             data_blocks: Vec::new(),
             indirect_block: None,
@@ -206,6 +215,22 @@ impl Builder {
         self.entries.insert(String::from(path), Entry::link(target));
     }
 
+    /// Adds what an archive has, with its owners, rights, and times.
+    fn add_archive(&mut self, prefix: &str, source: &Path) {
+        for member in package_archive::members(source) {
+            let path = format!("{}/{}", prefix.trim_end_matches('/'), member.path);
+            self.ensure_dir(&parent_path(&path), 0o755, 0, 0);
+            let (mode, uid, gid) = (member.mode, member.uid, member.gid);
+            let mut entry = match member.content {
+                Content::File(data) => Entry::file(data, mode, uid, gid),
+                Content::Directory => Entry::directory(mode, uid, gid),
+                Content::Link(target) => Entry::link(&target),
+            };
+            entry.time = member.time;
+            self.entries.insert(path, entry);
+        }
+    }
+
     fn assign_inodes(&mut self) {
         if let Some(root) = self.entries.get_mut("/") {
             root.inode = ROOT_INODE;
@@ -246,8 +271,8 @@ impl Builder {
         let paths = self.entries.keys().cloned().collect::<Vec<_>>();
         for path in paths {
             let kind = self.entries[&path].kind;
-            // The target of a link is in the inode.
-            if kind == EntryKind::Link {
+            // The target of a short link is in the inode.
+            if kind == EntryKind::Link && self.entries[&path].data.len() < SHORT_LINK {
                 continue;
             }
             let mut directory_data = Vec::new();
@@ -603,7 +628,8 @@ impl Builder {
             let uid = entry.uid;
             let gid = entry.gid;
             let data_blocks = entry.data_blocks.clone();
-            let is_link = entry.kind == EntryKind::Link;
+            let is_link = entry.kind == EntryKind::Link && entry.data.len() < SHORT_LINK;
+            let time = entry.time;
             let indirect_block = entry.indirect_block;
             let double_indirect_block = entry.double_indirect_block;
             let triple_indirect_block = entry.triple_indirect_block;
@@ -612,9 +638,9 @@ impl Builder {
             put_u16(inode, 0, mode);
             put_u16(inode, 2, uid);
             put_u32(inode, 4, size);
-            put_u32(inode, 8, 1);
-            put_u32(inode, 12, 1);
-            put_u32(inode, 16, 1);
+            put_u32(inode, 8, time);
+            put_u32(inode, 12, time);
+            put_u32(inode, 16, time);
             put_u16(inode, 24, gid);
             put_u16(inode, 26, links);
             put_u32(inode, 28, sectors);
@@ -670,9 +696,9 @@ impl Builder {
 
 fn main() {
     let args = env::args().collect::<Vec<_>>();
-    if !matches!(args.len(), 3 | 6 | 7) {
+    if !matches!(args.len(), 3 | 6..) {
         eprintln!(
-            "usage: build_ext2_disk <output-disk> <manifest> [kernel initrd grub-cfg [manifest]]"
+            "usage: build_ext2_disk <output-disk> <manifest> [kernel initrd grub-cfg [manifest]...]"
         );
         std::process::exit(2);
     }
@@ -682,8 +708,8 @@ fn main() {
     let manifest_dir = manifest_path.parent().unwrap_or(Path::new("."));
     let mut manifest = fs::read_to_string(&manifest_path).expect("read rootfs manifest");
     // More files, whose paths are relative to the first manifest.
-    if let Some(more) = args.get(6) {
-        manifest.push_str(&fs::read_to_string(more).expect("read the second manifest"));
+    for more in args.iter().skip(6) {
+        manifest.push_str(&fs::read_to_string(more).expect("read another manifest"));
     }
 
     let mut builder = Builder::new();
@@ -722,6 +748,9 @@ fn main() {
                     init_data = Some(data.clone());
                 }
                 add_manifest_file(&mut builder, &mut installed_file_checksums, path, data);
+            }
+            ["archive", path, source] => {
+                builder.add_archive(path, &manifest_dir.join(source));
             }
             ["link", path, target] => {
                 builder.add_link(path, target);

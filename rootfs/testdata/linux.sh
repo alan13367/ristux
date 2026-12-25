@@ -23,6 +23,10 @@ has() {
 }
 as() { su "$1" -c "cd $2 && $3" 2>&1; }
 
+# The system with Firefox is somewhere else meanwhile.
+away=/var/lib/linux.away
+if [ -d /var/lib/linux ]; then mv /var/lib/linux "$away" || exit 1; fi
+
 useradd -m tux
 mkdir -p tree/bin tree/etc tree/home tree/tmp tree/run tree/opt project /home/tux/work /home/tux/.ssh
 cp /bin/sh /bin/coreutils tree/bin/
@@ -70,6 +74,8 @@ is "servers for names" "$(linux run cat /etc/resolv.conf)" "$(cat /etc/resolv.co
 linux run touch /etc/new 2> /dev/null; is "the system stays as it is" $? 1
 
 is "the name of a user" "$(as tux /home/tux/work 'linux run id -un')" tux
+useradd -m gnu; is "somebody new" "$(as gnu /home/gnu 'linux run id -un')" gnu; userdel -r gnu
+is "the number of the computer" "$(linux run cat /etc/machine-id)" "$(cat /etc/machine-id)"
 is "below the home directory" "$(as tux /home/tux/work 'linux run sh -c "pwd; cat file"')" "/home/tux/work
 work"
 is "but nothing else there" "$(as tux /home/tux/work 'linux run sh -c "cat ~/.ssh/key 2> /dev/null || echo no"')" no
@@ -87,16 +93,28 @@ linux install none 2> /dev/null; is "a package that is missing" $? 1
 has "only root installs" "$(as tux / 'linux install one')" "sudo linux install one"
 linux upgrade; is "upgrade" "$(linux run cat /opt/installed)" "upgrade --update-cache"
 
+# What packages leave there must not lead to files of this system.
+echo root:x:0: > "$place/ours"
+ln -sf "$place/ours" /var/lib/linux/small/etc/group
+linux install one; is "a link to a file" "$? $(cat "$place/ours")" "0 root:x:0:"
+rm /var/lib/linux/small/etc/passwd
+ln -s "$place/new" /var/lib/linux/small/etc/passwd
+linux install one; is "a link to nothing" "$? $(ls "$place/new" 2>&1)" "0 ls: cannot access '$place/new': No such file or directory"
+
 cd "$place" || exit 1
+mkdir -p bad/bin ours.d && ln -s "$place/ours.d" bad/etc && tar -cf bad.tar -C bad .
+has "a link to a directory" "$(linux add --from=bad.tar bad 2>&1)" "is a link, but has to be a directory"
+is "nothing got there" "$(ls -A ours.d)" ""
 linux add --from=small.tar other > /dev/null
 is "the first stays the usual one" "$(linux list | cut -c1-7)" "  other
 * small"
 linux use other; is "another one" "$(linux list | cut -c1-7)" "* other
   small"
-is "by its name" "$(linux run -s small cat /opt/installed)" "upgrade --update-cache"
+is "by its name" "$(linux run -s small cat /opt/installed)" "add --update-cache one"
 echo n | linux remove small > /dev/null 2>&1; is "not removed" "$? $(ls /var/lib/linux/small/opt)" "1 installed"
 linux remove -y other; is "remove" "$(linux list)" "* small        Small System 7"
 echo y | linux remove small > /dev/null; is "remove the last" "$(ls -A /var/lib/linux)" ""
 
+rmdir /var/lib/linux && if [ -d "$away" ]; then mv "$away" /var/lib/linux; fi
 cd / && rm -r "$place" && userdel -r tux
 echo "linux.sh: $passed passed, $failed failed"

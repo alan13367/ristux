@@ -38,6 +38,8 @@ const OUTPUT_SPACE: usize = 0x8010_500c;
 const INPUT_SPACE: usize = 0x8010_500d;
 const INPUT_PLACE: usize = 0x800c_5011;
 const OUTPUT_PLACE: usize = 0x800c_5012;
+const TRIGGER: usize = 0x4004_5010;
+const IS_TRIGGERED: usize = 0x8004_5010;
 const DELAY: usize = 0x8004_5017;
 
 const MIXER_READ: usize = 0x8004_4d00;
@@ -192,6 +194,27 @@ fn check_playing(checks: &mut Checks, dsp: &str) {
     let [delay] = sound.get(DELAY);
     checks.is("nothing is left", delay as isize, 0);
     checks.is("an end without a sound", sound.call(SYNC), 0);
+
+    checks.is("forget it", sound.call(RESET), 0);
+    checks.is("stop it before the start", sound.set(TRIGGER, 0), 0);
+    let count = sound.write(&silence);
+    sleep(60);
+    let [played, ..] = sound.get::<3>(OUTPUT_PLACE);
+    checks.is("it does not start by itself", played as isize, 0);
+    checks.is("start both directions", sound.set(TRIGGER, 3), EINVAL);
+    checks.is("start it", sound.set(TRIGGER, 2), 2);
+    checks.is("it says so", sound.get::<1>(IS_TRIGGERED)[0] as isize, 2);
+    sleep(60);
+    checks.is("stop it", sound.set(TRIGGER, 0), 0);
+    let [before, ..] = sound.get::<3>(OUTPUT_PLACE);
+    sleep(60);
+    let [after, ..] = sound.get::<3>(OUTPUT_PLACE);
+    checks.that("a part was played", before > 0 && (before as isize) < count);
+    checks.is("it stays where it is", after as isize, before as isize);
+    checks.is("go on", sound.set(TRIGGER, 2), 2);
+    checks.is("until the end", sound.call(SYNC), 0);
+    let [played, ..] = sound.get::<3>(OUTPUT_PLACE);
+    checks.is("nothing was lost", played as isize, count);
 }
 
 fn check_time(checks: &mut Checks, dsp: &str) {

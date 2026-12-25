@@ -28,6 +28,28 @@ use crate::{Result, failed, own_home, sandbox};
 
 /// How this program is started when it takes care of the bus.
 pub const KEEP_BUS: &[u8] = b"--keep-bus";
+/// Where programs find out how to play sound. ALSA has a part for the interface of Ristux, so they
+/// need no server for it, and what several play is mixed by the kernel.
+pub const SOUND_SETTINGS: (&str, &str) = (
+    "etc/asound.conf",
+    "# Written by the command linux of Ristux.
+pcm.!default {
+    type plug
+    slave.pcm {
+        type oss
+        device /dev/dsp
+    }
+}
+ctl.!default {
+    type oss
+    device /dev/mixer
+}
+",
+);
+const SOUND_LIBRARY: &str = "libasound.so.2";
+const SOUND_PLUGIN: &str = "alsa-lib/libasound_module_pcm_oss.so";
+/// Where Alpine and Debian have libraries.
+const LIBRARIES: [&str; 2] = ["usr/lib", "usr/lib/x86_64-linux-gnu"];
 const DAEMON: &str = "usr/bin/dbus-daemon";
 const MOST_WAITING: Duration = Duration::from_secs(5);
 
@@ -36,6 +58,13 @@ pub fn desktop() -> Option<PathBuf> {
     let directory = PathBuf::from(env::var_os("XDG_RUNTIME_DIR")?);
     let socket = directory.join(env::var_os("WAYLAND_DISPLAY")?);
     socket.exists().then_some(socket)
+}
+
+/// The directory for downloads of the user, which programs with windows share.
+pub fn downloads() -> Option<PathBuf> {
+    let place = Path::new(&env::var_os("HOME")?).join("Downloads");
+    fs::create_dir_all(&place).ok()?;
+    fs::canonicalize(place).ok()
 }
 
 /// The directory that holds the socket of the bus. Other users cannot look into it.
@@ -144,7 +173,7 @@ pub fn keep_bus(root: &Path) -> Result<()> {
 }
 
 /// The packages that programs with windows need, but do not ask for. Without fonts, they show
-/// boxes instead of letters.
+/// boxes instead of letters, and without the plugin they are silent.
 pub fn missing(root: &Path) -> Vec<&'static str> {
     let is_alpine = root.join("sbin/apk").exists();
     let has_some =
@@ -161,6 +190,17 @@ pub fn missing(root: &Path) -> Vec<&'static str> {
             "font-dejavu"
         } else {
             "fonts-dejavu-core"
+        });
+    }
+    let has = |name: &str| {
+        let mut places = LIBRARIES.iter();
+        places.any(|place| root.join(place).join(name).exists())
+    };
+    if has(SOUND_LIBRARY) && !has(SOUND_PLUGIN) {
+        missing.push(if is_alpine {
+            "alsa-plugins"
+        } else {
+            "libasound2-plugins"
         });
     }
     missing
@@ -186,6 +226,9 @@ mod tests {
         assert_eq!(missing(&root), ["dbus", "font-dejavu"]);
         make(DAEMON);
         make("usr/share/fonts/a.ttf");
+        make("usr/lib/libasound.so.2");
+        assert_eq!(missing(&root), ["alsa-plugins"]);
+        make("usr/lib/alsa-lib/libasound_module_pcm_oss.so");
         assert!(missing(&root).is_empty());
         fs::remove_dir_all(root).unwrap();
     }

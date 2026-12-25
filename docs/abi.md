@@ -504,7 +504,8 @@ The rest of the interface that user programs rely on:
     `GETISPACE`, `GETCAPS`, `GETTRIGGER`, `SETTRIGGER`, `GETIPTR`, `GETOPTR`, and `GETODELAY` work
     as in OSS. `mmap` does not.
   - Playing starts when half of the room is full, or with `SYNC`, `POST`, or `close`, which does
-    not wait for the end.
+    not wait for the end. `SETTRIGGER` starts and stops each direction. What was stopped keeps its
+    data until it is started again; `close` then drops it.
   - The mixer has `SOUND_MIXER_VOLUME`, which is also `PCM`, and `RECLEV` with 0 to 100 for the left
     side and for the right side in the second byte, `DEVMASK` and its relatives, and
     `SOUND_MIXER_INFO`. `SOUND_MIXER_MUTE` has a bit for playing and one for recording.

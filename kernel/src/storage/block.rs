@@ -12,11 +12,15 @@ use alloc::{
 use core::{
     iter,
     ops::Range,
-    ptr,
+    slice,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use super::{cache::Cache, partitions};
+use super::{
+    cache::Cache,
+    packed::{self, Packed},
+    partitions,
+};
 use crate::{
     fs::node::BlockDevice,
     memory::paging::phys_to_virt,
@@ -236,26 +240,34 @@ pub fn init(boot_info: &BootInfo) {
         for disk in all() {
             disk.set_read_only(true);
         }
-        // The frame allocator keeps module memory reserved.
-        let image = Image {
-            base: phys_to_virt(module.start as usize),
+        // SAFETY: the frame allocator keeps the memory of modules reserved, it stays mapped, and
+        // nobody changes it.
+        let data = unsafe {
+            slice::from_raw_parts(
+                phys_to_virt(module.start as usize) as *const u8,
+                module.size(),
+            )
         };
+        let Some((image, size)) = Image::new(data) else {
+            // Never go on with a disk of the computer instead.
+            panic!("the image of the system is damaged: write the stick or disc again");
+        };
+        let sectors = size / SECTOR as u64;
         let add_memory = |model: &str, driver| {
             add(Found {
                 bus: Bus::Memory,
-                sectors: (module.size() / SECTOR) as u64,
+                sectors,
                 model: model.into(),
                 identity: None,
                 driver,
             });
         };
-        let (sectors, changes) = ((module.size() / SECTOR) as u64, BTreeMap::new());
         add_memory(
             "Running system",
             Box::new(MemoryDisk {
-                image,
+                image: image.clone(),
                 sectors,
-                changes,
+                changes: BTreeMap::new(),
             }),
         );
         // As it was made, so that it can be installed at any time.
@@ -267,16 +279,83 @@ pub fn init(boot_info: &BootInfo) {
 }
 
 /// The disk image that the boot loader has put into memory.
-#[derive(Clone, Copy)]
-struct Image {
-    base: usize,
+#[derive(Clone)]
+enum Image {
+    Plain(&'static [u8]),
+    Packed(Unpacker),
+}
+
+impl Image {
+    /// Also returns how many bytes the image has, or nothing if it is damaged.
+    fn new(data: &'static [u8]) -> Option<(Self, u64)> {
+        if !packed::is_packed(data) {
+            return Some((Self::Plain(data), data.len() as u64));
+        }
+        let image = Packed::new(data).ok()?;
+        let unpacker = Unpacker {
+            image,
+            blocks: Vec::new(),
+        };
+        Some((Self::Packed(unpacker), image.size))
+    }
+}
+
+/// How many unpacked blocks are kept. The cache above has what programs read again.
+const KEPT_BLOCKS: usize = 32;
+
+/// Unpacks the parts of an image that are read.
+#[derive(Clone)]
+struct Unpacker {
+    image: Packed<'static>,
+    /// The last ones with their numbers. That which was used last is at the end.
+    blocks: Vec<(usize, Box<[u8; packed::BLOCK]>)>,
+}
+
+impl Unpacker {
+    fn block(&mut self, number: usize) -> Result<&[u8; packed::BLOCK], BlockError> {
+        let known = self.blocks.iter().position(|(known, _)| *known == number);
+        if let Some(place) = known {
+            self.blocks[place..].rotate_left(1);
+        } else {
+            let mut block = if self.blocks.len() < KEPT_BLOCKS {
+                let mut new = Vec::new();
+                new.try_reserve_exact(packed::BLOCK)
+                    .map_err(|_| BlockError::IoError)?;
+                new.resize(packed::BLOCK, 0);
+                let new = new.into_boxed_slice().try_into();
+                new.map_err(|_| BlockError::IoError)?
+            } else {
+                self.blocks.remove(0).1
+            };
+            if self.image.read(number, &mut block).is_err() {
+                crate::println!("Block {} of the image of the system is damaged.", number);
+                return Err(BlockError::IoError);
+            }
+            self.blocks.push((number, block));
+        }
+        let (_, block) = self.blocks.last().ok_or(BlockError::IoError)?;
+        Ok(block)
+    }
 }
 
 impl Driver for Image {
     fn read(&mut self, sector: u64, output: &mut [u8]) -> Result<(), BlockError> {
-        let source = (self.base + sector as usize * SECTOR) as *const u8;
-        // SAFETY: the sectors are inside of the image, which stays mapped, and nobody changes it.
-        unsafe { ptr::copy_nonoverlapping(source, output.as_mut_ptr(), output.len()) };
+        let mut at = sector as usize * SECTOR;
+        match self {
+            Self::Plain(data) => output.copy_from_slice(&data[at..at + output.len()]),
+            Self::Packed(unpacker) => {
+                let mut output = output;
+                while !output.is_empty() {
+                    let block = unpacker.block(at / packed::BLOCK)?;
+                    let rest = &block[at % packed::BLOCK..];
+                    let count = rest.len().min(output.len());
+                    let (now, later) = output.split_at_mut(count);
+                    now.copy_from_slice(&rest[..count]);
+                    output = later;
+                    at += count;
+                }
+            }
+        }
         Ok(())
     }
 

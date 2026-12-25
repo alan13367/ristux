@@ -17,6 +17,7 @@ pub mod markdown;
 pub mod models;
 pub mod pack;
 pub mod peer;
+pub mod people;
 pub mod processes;
 pub mod sandbox;
 pub mod signals;

@@ -2,7 +2,6 @@
 //! `docs/linux.md` has the design.
 
 mod source;
-mod users;
 mod windows;
 
 use std::{
@@ -20,7 +19,7 @@ use std::{
 
 use ristux_programs::{
     args::{self, Known},
-    describe, path,
+    describe, path, people,
 };
 
 const KNOWN: Known = Known {
@@ -90,10 +89,6 @@ struct Wanted {
     is_sure: bool,
     words: Vec<OsString>,
 }
-
-/// Before packages are installed. Programs ask for this number on D-Bus.
-const NUMBER: &str = "[ -s /etc/machine-id ] ||
-    echo \"$(od -An -N16 -tx1 /dev/urandom | tr -d ' \\n')\" > /etc/machine-id;";
 
 fn main() -> ExitCode {
     let mut args = args::all().into_iter();
@@ -276,17 +271,22 @@ fn fill(new: &Path, name: &str, archive: Option<&Path>) -> Result<()> {
         let dir = system.join(dir);
         fs::create_dir_all(&dir).map_err(failed(&dir))?;
     }
-    for file in ["etc/resolv.conf", "etc/hosts", "etc/hostname"] {
-        let file = system.join(file);
+    for file in [
+        "etc/resolv.conf",
+        "etc/hosts",
+        "etc/hostname",
+        "etc/machine-id",
+    ] {
         // A link leads somewhere in the other system, where the sandbox can cover nothing.
-        if fs::symlink_metadata(&file).is_ok_and(|data| data.is_symlink()) {
-            fs::remove_file(&file).map_err(failed(&file))?;
-        }
-        if !file.exists() {
-            fs::write(&file, "").map_err(failed(&file))?;
+        if !people::is_inside(&system, file) || !system.join(file).exists() {
+            put(&system, file, "")?;
         }
     }
-    users::add_all(&system)?;
+    let (place, text) = windows::SOUND_SETTINGS;
+    if fs::symlink_metadata(system.join(place)).is_err() {
+        put(&system, place, text)?;
+    }
+    add_people(&system)?;
     // Nothing in an archive can have replaced this directory itself.
     for entry in fs::read_dir(&system).map_err(failed(&system))? {
         let entry = entry.map_err(failed(&system))?;
@@ -321,10 +321,41 @@ fn sandbox(root: &Path, has_network: bool) -> Command {
     command
 }
 
+/// Writes a file of a system, for good. A link there is replaced and not followed, because it
+/// could lead to a file of Ristux.
+fn put(root: &Path, file: &str, text: &str) -> Result<()> {
+    let place = root.join(file.trim_start_matches('/'));
+    let dir = place.parent().unwrap_or(root);
+    let inside = dir.strip_prefix(root).unwrap_or(dir).to_string_lossy();
+    if !people::is_inside(root, &inside) {
+        return Err(format!(
+            "{} is a link, but has to be a directory",
+            dir.display()
+        ));
+    }
+    let new = dir.join(".new-by-ristux");
+    match fs::remove_file(&new) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(failed(&new)(err)),
+        _ => {}
+    }
+    fs::File::create_new(&new)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .and_then(|()| fs::rename(&new, &place))
+        .map_err(failed(&place))
+}
+
+/// Writes the names of people into the system, where scripts of packages may add others.
+fn add_people(root: &Path) -> Result<()> {
+    for (file, text) in people::missing(root).map_err(failed(root))? {
+        put(root, file, &text)?;
+    }
+    Ok(())
+}
+
 /// Runs one of the managers of packages, which may change the system.
 fn manage(wanted: &Wanted, words: &[OsString], alpine: &str, debian: &str) -> Result<()> {
     let root = system(wanted)?;
-    users::add_all(&root)?;
+    add_people(&root)?;
     let script = if root.join("sbin/apk").exists() {
         alpine
     } else if root.join("usr/bin/apt-get").exists() {
@@ -341,7 +372,7 @@ fn manage(wanted: &Wanted, words: &[OsString], alpine: &str, debian: &str) -> Re
     let mut command = sandbox(&root, true);
     command
         .arg(right)
-        .args(["--", "/bin/sh", "-c", &format!("{NUMBER} {script}"), "sh"]);
+        .args(["--", "/bin/sh", "-c", script, "sh"]);
     command.args(words).current_dir("/");
     let status = command.status();
     let status = status.map_err(|err| format!("sandbox: {}", describe(&err)))?;
@@ -366,7 +397,7 @@ fn install(wanted: &Wanted) -> Result<()> {
     if missing.is_empty() {
         return Ok(());
     }
-    println!("Programs with windows also need {}:", missing.join(" and "));
+    println!("Programs with windows also need {}:", missing.join(", "));
     let missing: Vec<_> = missing.into_iter().map(OsString::from).collect();
     add_packages(wanted, &missing)
 }
@@ -431,7 +462,15 @@ fn run(wanted: &Wanted) -> Result<()> {
             eprintln!("linux: {err}");
         }
     }
-    match project() {
+    let project = project();
+    // What a browser loads should be where people look for it.
+    let shared = windows::desktop().and_then(|_| windows::downloads());
+    if let Some(place) = shared.filter(|place| project.as_ref() != Some(place)) {
+        let mut right = OsString::from("--write=");
+        right.push(place);
+        command.arg(right);
+    }
+    match project {
         Some(place) => {
             let mut right = OsString::from("--write=");
             right.push(place);

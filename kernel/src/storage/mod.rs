@@ -1,5 +1,6 @@
 pub mod block;
 mod cache;
+mod packed;
 pub mod partitions;
 pub mod ramdisk;
 

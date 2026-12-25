@@ -1,24 +1,35 @@
-//! Tells another system about the people who use this computer, so that its programs find
-//! their names. They have no passwords there.
+//! Tells a system for Linux about the people who use this computer, so that its programs find their
+//! names. They have no passwords there.
 
-use std::{collections::HashSet, fs, path::Path};
-
-use super::{Result, failed};
+use std::{collections::HashSet, fs, io, path::Path};
 
 /// The numbers that people have, and not services.
 const PEOPLE: std::ops::Range<u32> = 1000..60_000;
 
-pub fn add_all(root: &Path) -> Result<()> {
-    for (file, end) in [("etc/passwd", ":/bin/sh"), ("etc/group", ":")] {
-        let own = Path::new("/").join(file);
-        let place = root.join(file);
-        let own = fs::read_to_string(&own).map_err(failed(&own))?;
-        let theirs = fs::read_to_string(&place).unwrap_or_default();
-        if let Some(text) = merged(&own, &theirs, end) {
-            fs::write(&place, text).map_err(failed(&place))?;
+/// The files with names, and what the last field of a person is there.
+const FILES: [(&str, &str); 2] = [("/etc/passwd", ":/bin/sh"), ("/etc/group", ":")];
+
+/// Whether nothing at this path leads out of the system. Packages can put links there, and what
+/// `root` reads or writes for them must not be a file of this system.
+pub fn is_inside(root: &Path, file: &str) -> bool {
+    let is_link = |place: &Path| fs::symlink_metadata(place).is_ok_and(|data| data.is_symlink());
+    let place = root.join(file.trim_start_matches('/'));
+    let mut parts = place.ancestors().take_while(|part| *part != root);
+    !parts.any(is_link)
+}
+
+/// The files that the other system needs instead of its own, with their paths there.
+pub fn missing(root: &Path) -> io::Result<Vec<(&'static str, String)>> {
+    let mut missing = Vec::new();
+    for (file, end) in FILES {
+        if !is_inside(root, file) {
+            continue;
         }
+        let own = fs::read_to_string(file)?;
+        let theirs = fs::read_to_string(root.join(&file[1..])).unwrap_or_default();
+        missing.extend(merged(&own, &theirs, end).map(|text| (file, text)));
     }
-    Ok(())
+    Ok(missing)
 }
 
 /// The accounts or groups of another system with those of ours that it does not have, if there
@@ -62,6 +73,25 @@ fn number(line: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_are_noticed() {
+        let root = std::env::temp_dir().join(format!("people-{}", std::process::id()));
+        fs::create_dir_all(root.join("etc")).unwrap();
+        let link = |to: &str, from: &str| std::os::unix::fs::symlink(to, root.join(from)).unwrap();
+        link("/etc/passwd", "etc/passwd");
+        link("/etc", "other");
+        assert!(is_inside(&root, "/etc/group"));
+        assert!(!is_inside(&root, "/etc/passwd"));
+        assert!(!is_inside(&root, "other/group"));
+        assert!(
+            missing(&root)
+                .unwrap()
+                .iter()
+                .all(|(file, _)| *file != "/etc/passwd")
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn people_are_added_once() {

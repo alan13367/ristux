@@ -2,7 +2,7 @@
 # Builds a USB stick image for 64-bit UEFI PCs. It runs the system from memory, where
 # `ristux-setup` offers to try or to install it.
 #
-# Usage: build_usb_image.sh <output> <kernel> <initrd> <root image>
+# Usage: build_usb_image.sh <output> <kernel> <initrd> <packed root image>
 # Needs mtools and GRUB with the x86_64-efi platform.
 set -euo pipefail
 
@@ -32,7 +32,7 @@ menuentry "Ristux" {
   # Only after the line above, which sets it as well.
   set gfxpayload=1920x1080x32,auto
   module2 /initrd.bin initrd
-  module2 /root.img rootdisk
+  module2 /root.pack rootdisk
 }
 CFG
 "$grub_mkimage" -O x86_64-efi -d "$efi_dir" -p /EFI/BOOT \
@@ -67,7 +67,7 @@ mcopy -i "$fat" "$work/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$fat" "$work/grub.cfg" ::/EFI/BOOT/grub.cfg
 mcopy -i "$fat" "$kernel" ::/ristux.elf
 mcopy -i "$fat" "$initrd" ::/initrd.bin
-mcopy -i "$fat" "$root_image" ::/root.img
+mcopy -i "$fat" "$root_image" ::/root.pack
 
 mkdir -p "$(dirname "$output")"
 mv -f "$image" "$output"

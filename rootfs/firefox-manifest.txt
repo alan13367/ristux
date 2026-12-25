@@ -1,0 +1,5 @@
+# Firefox, in a small system for Linux of its own (Alpine), which the command `linux` runs. With it,
+# the image has everything; `scripts/build_firefox.sh` needs an image without it.
+archive /var/lib/linux ../build/firefox/system.tar.gz
+link /var/lib/linux/default alpine
+file /var/lib/linux/alpine/usr/lib/firefox-esr/distribution/policies.json share/firefox/policies.json
