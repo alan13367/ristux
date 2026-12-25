@@ -51,6 +51,9 @@ pub fn remember_crash(frame: &TrapFrame, signal: Signal, cause: Cause) {
     if let Cause::Error { addr, .. } = cause {
         let _ = writeln!(text, "address: {addr:#x}");
     }
+    if let Cause::Refused { call, .. } = cause {
+        let _ = writeln!(text, "call: {call}");
+    }
     let registers = [
         ("rip", frame.rip),
         ("rsp", frame.rsp),

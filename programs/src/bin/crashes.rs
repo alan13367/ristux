@@ -95,7 +95,10 @@ fn explain(crash: &str, shows_registers: bool, programs: &mut HashMap<String, Sy
         field("crash"),
         field("pid"),
         moment(time),
-        reason(field("signal"), field("address")),
+        match field("call") {
+            "" => reason(field("signal"), field("address")),
+            call => format!("SIGSYS: it made system call {call}, which its filter forbids"),
+        },
     );
     let mut last = String::new();
     for (name, value) in &fields {

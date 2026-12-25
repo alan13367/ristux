@@ -495,9 +495,11 @@ case "$SCENARIO" in
     ;;
   sandboxes)
     COMMANDS=("sandbox_check" "__expect sandbox_check: " "__prompt"
+      "filter_check" "__expect filter_check: " "__prompt"
       "sandbox_command_check" "__expect sandbox.sh: " "__prompt"
       "linux_check" "__expect linux.sh: " "__prompt")
-    EXPECTS=("^sandbox_check: [0-9]* passed, 0 failed$" "^sandbox.sh: [0-9]* passed, 0 failed$"
+    EXPECTS=("^sandbox_check: [0-9]* passed, 0 failed$" "^filter_check: [0-9]* passed, 0 failed$"
+      "^sandbox.sh: [0-9]* passed, 0 failed$"
       "^linux.sh: [0-9]* passed, 0 failed$")
     ;;
   power-cuts)

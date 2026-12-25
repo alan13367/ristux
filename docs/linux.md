@@ -72,6 +72,10 @@ in the panel, and `xdg-open` uses it.
   are thus checked as for everybody, and the result is a usual system that can be updated. There
   are no fixed checksums, because Alpine deletes old versions from its servers. The result stays in
   `build/firefox/`, and `make update-firefox` gets a new one.
+- **It protects itself with `seccomp`.** The processes that show pages, decode pictures and sound, or
+  talk to the network give up most system calls, and ask the main process for files. So a page
+  that breaks out of one of them is still behind a second wall, and the sandbox of `linux run` is
+  the third. Only what needs name spaces is missing, because Ristux has none.
 - **Updates are up to people:** `sudo linux upgrade`. A browser needs them often. Nothing reminds
   anybody yet.
 - **`rootfs/share/firefox/policies.json`** turns off telemetry, studies, and the pages of the first start.
@@ -137,10 +141,9 @@ linux shell
 ## What is next
 
 1. **Commands without `linux run`,** for programs that somebody uses all the time.
-2. **`seccomp`, and an own `bwrap`** that makes sandboxes of Ristux. Until then, a browser cannot
-   build walls between its own processes: a page that breaks out of Firefox reaches what Firefox
-   can reach, which is its system, its home directory, `~/Downloads`, and the network. Chromium
-   does not start without them, unless one turns them off.
+2. **An own `bwrap`** that makes sandboxes of Ristux, for programs that start others in a sandbox, such
+   as the readers of pictures in GTK. Chromium needs name spaces, or has to run without its
+   sandbox.
 3. **More of the desktop:** dialogs that let a program ask for one file (portals), microphones after
    a question, and the protocols of Wayland for scaling and for input methods.
 4. **HTTP/3.** Its libraries need the options of UDP for ECN and for the address of a packet.
@@ -150,7 +153,7 @@ linux shell
 
 - `futex` has no operations with priorities and no `FUTEX_WAKE_OP`. Moving threads from one
   futex to another wakes them instead. Programs have to expect that.
-- `clone3`, `rseq`, `io_uring`, `pidfd_open`, `seccomp`, and System V IPC are missing. The C libraries, Node, and
+- `clone3`, `rseq`, `io_uring`, `pidfd_open`, and System V IPC are missing. The C libraries, Node, and
   Firefox do without them. Name spaces are refused with `EPERM`, as Linux does where they are
   turned off, so GTK reads its icons without a sandbox of its own inside of ours.
 - When the first thread of a program ends by itself, all others end, too.

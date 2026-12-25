@@ -46,6 +46,8 @@ pub struct Report {
     /// The CPU that it ran on last, and those that it may use, as bits.
     pub cpu: usize,
     pub allowed_cpus: u64,
+    /// The mode of its first thread, and how many it has.
+    pub filters: (u8, usize),
     /// Sets of signals. The first bit is that of signal 1.
     pub pending: u64,
     pub shared_pending: u64,
@@ -240,6 +242,7 @@ impl Process {
             parameters: first.map_or(Parameters::DEFAULT, sched::parameters),
             cpu: first.map_or(0, |thread| thread.last_cpu()),
             allowed_cpus: first.map_or(0, |thread| sched::allowed_cpus(thread)),
+            filters: first.map_or((0, 0), |thread| super::filter_mode(thread)),
             pending: entry.map_or(0, |entry| entry.pending.set()),
             shared_pending: self.pending.set(),
             blocked: entry.map_or(0, |entry| entry.mask >> 1),

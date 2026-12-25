@@ -263,7 +263,9 @@ fn status(task: Task) -> Option<Vec<u8>> {
         "NoNewPrivs",
         format_args!("{}", u8::from(user.keeps_rights)),
     );
-    line("Seccomp", format_args!("0"));
+    let (mode, filters) = report.filters;
+    line("Seccomp", format_args!("{mode}"));
+    line("Seccomp_filters", format_args!("{filters}"));
     let cpus = report.allowed_cpus & crate::sched::online_cpus();
     line("Cpus_allowed", format_args!("{cpus:x}"));
     line("Cpus_allowed_list", format_args!("{}", ranges(cpus)));

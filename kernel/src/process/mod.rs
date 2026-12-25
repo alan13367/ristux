@@ -8,6 +8,7 @@ mod alarms;
 mod broken;
 mod crashes;
 mod files;
+mod filters;
 mod identity;
 mod image;
 mod limits;
@@ -40,6 +41,7 @@ pub use alarms::{
 pub use broken::{BREAK_CALL, break_call, is_broken};
 pub use crashes::{crashes, remember_crash};
 pub use files::*;
+pub use filters::*;
 pub use identity::*;
 use image::Program;
 pub use image::{ExecError, MAX_ARGUMENT_BYTES, NO_THREAD_DATA, SIGNAL_RESTORER, Start};
@@ -742,6 +744,8 @@ pub fn fork(
         if table.has_too_many_threads(&child) || table.is_sandbox_full(&child) {
             return Err((child, ForkError::TooMany));
         }
+        // With the lock, so that a thread which gives filters to all others cannot miss it.
+        handle.set_filter(thread.filter());
         table
             .add(child)
             .map_err(|child| (child, ForkError::OutOfMemory))
@@ -814,6 +818,7 @@ pub fn create_thread(
         if is_ending || process.threads.try_reserve(1).is_err() {
             return Err(ForkError::OutOfMemory);
         }
+        handle.set_filter(current.filter());
         process
             .threads
             .push(ThreadEntry::new(Arc::clone(&handle), mask, places.cleared));
@@ -944,6 +949,17 @@ pub fn exit_group(reason: ExitReason) -> ! {
         }
     });
     exit_thread(0)
+}
+
+/// Ends the current thread because of a signal, and the program if it is the first or last one.
+pub fn end_thread(signal: Signal) -> ! {
+    let is_only = with_current_thread(|process, index| {
+        index == 0 || process.threads.iter().filter(|it| !it.has_ended()).count() == 1
+    });
+    if is_only == Some(false) {
+        exit_thread(0);
+    }
+    exit_group(ExitReason::Signaled(signal.number()))
 }
 
 /// Ends the current thread, and the program if it is the first or last one.

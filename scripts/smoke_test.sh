@@ -388,7 +388,7 @@ set +e
   sleep 1
   printf 'sendkey ret\n'
   sleep 3
-  for check in "command_check /usr/share/testdata/commands/*.txt" fs_check perm_check tty_check input_check display_check mem_check sys_check net_check sandbox_check sandbox_command_check linux_check python_check documentation_check \
+  for check in "command_check /usr/share/testdata/commands/*.txt" fs_check perm_check tty_check input_check display_check mem_check sys_check net_check sandbox_check filter_check sandbox_command_check linux_check python_check documentation_check \
     "net_check outside 10.0.2.100 7" proc_check ipc_check std_check "fs_check keep"; do
     # The end of the last one, whose name can be the beginning of this one.
     finished="$(grep -Ec "$CHECK_END" "$SERIAL_LOG" || true)"
@@ -601,6 +601,7 @@ grep -Eq "^display_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^mem_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^sys_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^sandbox_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
+grep -Eq "^filter_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^sandbox.sh: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^documentation.sh: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -q "^fs_check: left files for the next start$" "$SERIAL_LOG"

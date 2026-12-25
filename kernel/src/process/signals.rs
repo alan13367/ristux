@@ -90,6 +90,12 @@ pub enum Cause {
         code: i32,
         addr: u64,
     },
+    /// A filter of the program did not let it make a call, and says so with a number.
+    Refused {
+        number: u16,
+        addr: u64,
+        call: u32,
+    },
 }
 
 /// Signals that were sent, but not handled yet.
@@ -522,6 +528,12 @@ pub fn raise(signal: Signal) {
 /// The same for an error in the program, which cannot avoid the signal.
 pub fn raise_error(signal: Signal, code: i32, addr: u64) {
     raise_with(signal, Cause::Error { code, addr }, true);
+}
+
+/// The same for a call that a filter refused at this address.
+pub fn raise_refused(number: u16, addr: u64, call: u32) {
+    let cause = Cause::Refused { number, addr, call };
+    raise_with(Signal::Sys, cause, true);
 }
 
 fn raise_with(signal: Signal, cause: Cause, is_error: bool) {

@@ -851,6 +851,8 @@ fn check_ports(checks: &mut Checks) {
     };
     let bind = || {
         let socket = sys::socket(2, 1, 0) as i32;
+        // Connections of the last run can still be there.
+        let _ = sys::setsockopt(socket, 1, 2, 1i32.to_ne_bytes().as_ptr(), 4);
         let result = sys::bind(socket, &address(LOOPBACK, PORT));
         (socket, result.min(sys::listen(socket, 5)))
     };

@@ -126,13 +126,14 @@ pub(super) fn siginfo(signal: Signal, cause: Cause) -> [u8; SIGINFO_SIZE] {
     const SI_USER: i32 = 0;
     const SI_KERNEL: i32 = 0x80;
     const SI_TIMER: i32 = -2;
+    const SYS_SECCOMP: i32 = 1;
     const SI_TKILL: i32 = -6;
     const CLD_EXITED: i32 = 1;
     const CLD_KILLED: i32 = 2;
     const CLD_STOPPED: i32 = 5;
     const CLD_CONTINUED: i32 = 6;
 
-    let mut fourth = 0;
+    let (mut error, mut fourth) = (0, 0);
     let (code, first, second, third) = match cause {
         Cause::Timer {
             number,
@@ -146,6 +147,10 @@ pub(super) fn siginfo(signal: Signal, cause: Cause) -> [u8; SIGINFO_SIZE] {
         Cause::Process { pid, uid } => (SI_USER, pid as u32, uid, 0),
         Cause::Thread { pid, uid } => (SI_TKILL, pid as u32, uid, 0),
         Cause::Error { code, addr } => (code, addr as u32, (addr >> 32) as u32, 0),
+        Cause::Refused { number, addr, call } => {
+            (error, fourth) = (number.into(), process::ARCHITECTURE);
+            (SYS_SECCOMP, addr as u32, (addr >> 32) as u32, call)
+        }
         Cause::Child(ChildChange {
             pid, uid, status, ..
         }) => {
@@ -161,6 +166,7 @@ pub(super) fn siginfo(signal: Signal, cause: Cause) -> [u8; SIGINFO_SIZE] {
     let mut bytes = [0; SIGINFO_SIZE];
     let fields = [
         (0, signal.number().into()),
+        (4, error),
         (8, code as u32),
         (16, first),
         (20, second),
@@ -198,6 +204,7 @@ pub fn signal_record(signal: Signal, cause: Cause) -> [u8; 128] {
             copy(24, 48, 8);
         }
         Cause::Error { .. } => copy(16, 72, 8),
+        Cause::Refused { .. } => copy(4, 4, 4),
     }
     record
 }

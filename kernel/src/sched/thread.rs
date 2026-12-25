@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     arch::x86_64::{fpu::FpuState, idt::TrapFrame},
-    process::{Memory, Pid},
+    process::{Filter, Memory, Pid},
     sync::{mutex::Rank, spinlock::SpinLock},
 };
 
@@ -111,6 +111,10 @@ pub struct Thread {
     /// Physical address of the page tables, or 0 for a thread of the kernel.
     pub(super) root: AtomicUsize,
     memory: SpinLock<Option<Arc<Memory>>>,
+    /// Decides about its calls. Changes only with the lock of the process table.
+    filter: SpinLock<Option<Arc<Filter>>>,
+    /// Whether there is one, which every call asks.
+    has_filter: AtomicBool,
     pub(super) fs_base: AtomicU64,
     pub(super) gs_base: AtomicU64,
     pub(super) stack: Option<KernelStack>,
@@ -172,6 +176,8 @@ impl Thread {
             mutexes: AtomicU32::new(0),
             root: AtomicUsize::new(memory.as_ref().map_or(0, |memory| memory.root())),
             memory: SpinLock::new(memory),
+            filter: SpinLock::new(None),
+            has_filter: AtomicBool::new(false),
             fs_base: AtomicU64::new(0),
             gs_base: AtomicU64::new(0),
             stack,
@@ -227,6 +233,20 @@ impl Thread {
         let thread = Self::new(0, 0, None, None, context);
         thread.on_cpu.store(true, Ordering::Relaxed);
         thread
+    }
+
+    pub fn filter(&self) -> Option<Arc<Filter>> {
+        if !self.has_filter.load(Ordering::Acquire) {
+            return None;
+        }
+        self.filter.lock().clone()
+    }
+
+    pub fn set_filter(&self, filter: Option<Arc<Filter>>) {
+        let is_some = filter.is_some();
+        let old = core::mem::replace(&mut *self.filter.lock(), filter);
+        self.has_filter.store(is_some, Ordering::Release);
+        drop(old);
     }
 
     pub fn id(&self) -> Pid {

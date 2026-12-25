@@ -325,7 +325,7 @@ The current Linux-like syscall surface is:
 | 146 | `sched_get_priority_max` | 99 for the real-time policies, otherwise 0. |
 | 147 | `sched_get_priority_min` | 1 for the real-time policies, otherwise 0. |
 | 148 | `sched_rr_get_interval` | 100 ms for `SCHED_RR`, 3 ms for normal threads. |
-| 157 | `prctl` | `PR_SET_PDEATHSIG` and `PR_GET_PDEATHSIG`: a signal for when the parent ends. `PR_SET_NAME` and `PR_GET_NAME`. `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`: setuid programs do not get the rights of their owner. `PR_CAPBSET_READ` says that every right is possible. |
+| 157 | `prctl` | `PR_SET_PDEATHSIG` and `PR_GET_PDEATHSIG`: a signal for when the parent ends. `PR_SET_NAME` and `PR_GET_NAME`. `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`: setuid programs do not get the rights of their owner. `PR_SET_SECCOMP` and `PR_GET_SECCOMP`: see "Filters". `PR_CAPBSET_READ` says that every right is possible. |
 | 158 | `arch_prctl` | `ARCH_SET_FS`, `ARCH_GET_FS`, `ARCH_SET_GS`, and `ARCH_GET_GS`. |
 | 160 | `setrlimit` | See "Limits". |
 | 161 | `chroot` | Only root. As on Linux, it does not confine root: files that were open before still lead out. |
@@ -420,6 +420,7 @@ The current Linux-like syscall surface is:
 | 307 | `sendmmsg` | Several times `sendmsg`. |
 | 309 | `getcpu` | The CPU that runs the caller. The node is always 0. |
 | 316 | `renameat2` | Supports no flags or `RENAME_NOREPLACE`. |
+| 317 | `seccomp` | `SECCOMP_SET_MODE_FILTER` with `TSYNC` and `TSYNC_ESRCH`, `SECCOMP_SET_MODE_STRICT`, and `SECCOMP_GET_ACTION_AVAIL`. See "Filters". |
 | 318 | `getrandom` | Kernel entropy bytes. |
 | 319 | `memfd_create` | A file in memory without a name, with `MFD_CLOEXEC`, `MFD_ALLOW_SEALING`, `MFD_NOEXEC_SEAL`, and `MFD_EXEC`. `fcntl` has `F_ADD_SEALS` and `F_GET_SEALS` for it. |
 | 322 | `execveat` | `execve` below an open directory, or of an open file with `AT_EMPTY_PATH`. A script learns its name as `/dev/fd/N`. |
@@ -836,6 +837,29 @@ Not counted are page tables, the buffers of pipes and sockets, and what the kern
 writes to gaps in a file that is mapped and shared. There is no limit for the share of the
 processors, and no list of addresses for the network. Port numbers of UDP are shared with the
 programs outside.
+
+## Filters
+
+A thread can put a small program between itself and the kernel, which says for each call what
+happens with it. This is `seccomp` of Linux, and browsers use it to give up what the part that
+shows pages does not need. For everything else, a sandbox is easier, and it knows paths and
+addresses, which a filter cannot see. Both work together.
+
+- A filter is written in classic BPF and reads `struct seccomp_data`. The kernel refuses one that
+  has a mistake with `EINVAL`: jumps only go forward, and it ends with an answer. One filter has at
+  most 4096 instructions, and all of a thread 32768, where each filter counts four more (`ENOMEM`).
+- A thread needs `PR_SET_NO_NEW_PRIVS` for it, or has to be root outside of a sandbox (`EACCES`).
+- Filters cannot be removed. New threads, children, and programs have the same ones. All of them
+  are asked, and the strictest answer counts.
+- `SECCOMP_FILTER_FLAG_TSYNC` gives a filter to all threads. If one has another filter, nothing
+  changes, and the call returns its number, or `ESRCH` with `TSYNC_ESRCH`.
+- The answers are `ALLOW`, `LOG`, which allows without a log, `ERRNO`, `TRAP`, which sends `SIGSYS`
+  with the number and the address of the call, `KILL_THREAD`, and `KILL_PROCESS`. The first
+  thread ends the whole program, as always here. `TRACE` and `USER_NOTIF` give `ENOSYS`, because
+  nobody can be asked, and `SECCOMP_GET_ACTION_AVAIL` says so.
+- `/proc/PID/status` has `Seccomp` and `Seccomp_filters` of the first thread, and `crashes` shows the
+  call for which a filter ended a program.
+- `filter_check` has the checks.
 
 ## Current Limits
 

@@ -8,6 +8,7 @@
 
 mod display;
 mod files;
+mod filters;
 mod input;
 mod interfaces;
 mod netlink;
@@ -276,6 +277,7 @@ pub const NR_close_range: u64 = 436;
 pub const NR_faccessat2: u64 = 439;
 pub const NR_ristux_thread_create: u64 = 451;
 // Far above those of Linux, which adds new ones all the time.
+pub const NR_seccomp: u64 = 317;
 pub const NR_sandbox_create: u64 = 4096;
 pub const NR_sandbox_limit: u64 = 4097;
 pub const NR_sandbox_allow: u64 = 4098;
@@ -455,6 +457,12 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
     let a3 = frame.r10;
     let a4 = frame.r8;
     let a5 = frame.r9;
+
+    let verdict = process::ask_filters(frame);
+    if verdict != process::Verdict::Allow {
+        filters::refuse(frame, verdict);
+        return;
+    }
 
     // Numbers of processes and requests have 32 bits, and C libraries leave anything in the
     // other half of the register: glibc has -1 as 0xffff_ffff there.
@@ -678,6 +686,7 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_fstatfs => files::fstatfs(a0 as usize, a1 as usize),
         NR_arch_prctl => linux_arch_prctl(a0 as i32, a1 as usize),
         NR_prctl => linux_prctl(a0 as i32, [a1, a2, a3, a4]),
+        NR_seccomp => filters::seccomp(a0 as u32, a1 as u32, a2 as usize),
         NR_capget => rights::capget(a0 as usize, a1 as usize),
         NR_capset => rights::capset(a0 as usize, a1 as usize),
         NR_unshare => rights::unshare(a0),
@@ -969,6 +978,8 @@ fn linux_prctl(what: i32, args: [u64; 4]) -> Result<u64, i64> {
     const PR_SET_NAME: i32 = 15;
     const PR_GET_NAME: i32 = 16;
     const PR_CAPBSET_READ: i32 = 23;
+    const PR_GET_SECCOMP: i32 = 21;
+    const PR_SET_SECCOMP: i32 = 22;
     const PR_SET_NO_NEW_PRIVS: i32 = 38;
     const PR_GET_NO_NEW_PRIVS: i32 = 39;
     /// With the zero at the end.
@@ -1012,6 +1023,8 @@ fn linux_prctl(what: i32, args: [u64; 4]) -> Result<u64, i64> {
             Ok(0)
         }
         PR_CAPBSET_READ if value <= LAST_CAPABILITY => Ok(1),
+        PR_GET_SECCOMP => Ok(filters::mode()),
+        PR_SET_SECCOMP => filters::set_mode(value, args[1] as usize),
         PR_SET_NO_NEW_PRIVS if args == [1, 0, 0, 0] => {
             process::keep_rights();
             Ok(0)
