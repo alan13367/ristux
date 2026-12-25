@@ -14,7 +14,7 @@ virtual consoles and the screen for programs are built yet.
  compositor: windows, input, what goes where          (one for each session)
              a list of shapes and pictures  ->  renderer: CPU now, GPU later
                                    |
- seat:       gives the session in front its screen, keyboard, and mouse
+ seat:       starts the compositor as the user, and gives it the screen, keyboard, and mouse
                                    |
  kernel:     /dev/dri/card0     /dev/input/event*     /dev/tty1 ... tty7
 ```
@@ -41,14 +41,24 @@ Each line only knows the one below it. The kernel knows nothing about windows.
 - **Who is in front gets the input.** An open `/dev/input` file belongs to a console, and is quiet
   while another one is in front. A key that is held while switching is released for the one that
   loses it.
-- **A seat program**, small and with the rights of root, opens these devices for the session in
-  front and hands them over a socket. The compositor and everything above it runs as the user.
+- **A seat program**, small and with the rights of root, is the session on `/dev/tty7`, as `login`
+  is on a terminal. It finds out who the user is, opens the screen and all input devices, which
+  belong to its console because it does, and starts the compositor as that user. The two have a
+  private pair of sockets, over which the open files go, also those of devices that are plugged in
+  later. Nothing listens anywhere, so nobody else can ask for them.
+  Giving the devices to the user, as `login` does with terminals, would be simpler, but then any
+  program of that user could read what is typed on another console, such as passwords.
 - **A compositor of our own** in Rust, without C, like the rest of the system. It speaks Wayland
   with the stable protocols `xdg-shell`, `layer-shell` for panels, and `wl_shm` for pictures.
 - **Panel, launcher, and notifications are ordinary programs** that the compositor starts, and
   starts again when they crash.
 - **All settings are text files** in `~/.config/ristux/`, which apply when they are saved. A mistake
   in one keeps the settings from before and says where the mistake is.
+
+- **Crates instead of a framework.** `wayland-server` speaks the protocol without any C,
+  `tiny-skia` draws shapes, and `cosmic-text` with `swash` lays out and draws text. `smithay` has
+  far more than this needs, and its own way to handle devices. Each of the crates is behind an
+  interface of ours, so that it can be replaced.
 
 ## Steps
 
