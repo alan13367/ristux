@@ -42,6 +42,9 @@ pub enum Event {
     Clock,
     /// A disk has answered.
     Disk,
+    /// Something for the thread that saves files, and what it has done.
+    Saving,
+    Saved,
     /// Something for the network thread: from the card, or a time that is due earlier.
     Network,
     /// The same for the threads that repeat keys, handle events of USB, and set up what is
@@ -80,6 +83,8 @@ impl Event {
             Self::UsbPorts => (14, 4),
             Self::Sound => (14, 5),
             Self::Screen => (14, 6),
+            Self::Saving => (14, 7),
+            Self::Saved => (14, 8),
             Self::Special(id) => (11, id),
             Self::Memory(pid) => (12, pid as usize),
         };

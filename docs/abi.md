@@ -307,7 +307,7 @@ The current Linux-like syscall surface is:
 | 161 | `chroot` | Only root. As on Linux, it does not confine root: files that were open before still lead out. |
 | 162 | `sync` | `fsync` for all filesystems and disks. |
 | 164 | `settimeofday` | `clock_settime` with microseconds. A time zone gives `EINVAL`. |
-| 165 | `mount` | Root only. `ext2` from a disk or partition, `tmpfs`, and `efivarfs` with the variables of UEFI, where only `BootOrder`, `BootNext`, and `Boot####` can change, each with one `write`. The flags and options are ignored. |
+| 165 | `mount` | Root only. `ext2` from a disk or partition, also with the journal of ext3, `tmpfs`, and `efivarfs` with the variables of UEFI, where only `BootOrder`, `BootNext`, and `Boot####` can change, each with one `write`. The flags and options are ignored. |
 | 166 | `umount2` | Root only, without flags. `EBUSY` while a file on it is open or a program works in it. |
 | 169 | `reboot` | Restart, halt, and power off. Power-off uses ACPI and first empties the drive's cache. |
 | 170 | `sethostname` | Root-only host nodename update used by `uname` and `hostname`. |

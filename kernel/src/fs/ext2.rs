@@ -3,13 +3,22 @@
 //! Files are known by their inode number here. Paths, permissions, and open
 //! files are the business of `vfs`.
 //!
-//! There is no journal, so changes reach the disk in an order that keeps other
+//! With a journal, changes are kept in memory for some time, and an operation is
+//! on the disk either completely or not at all; see `journal`. The volume with the
+//! system gets one when it is mounted for the first time.
+//!
+//! Without a journal, changes go to the disk at once, in an order that keeps other
 //! files safe if the power fails: new data before the pointers to it, and
 //! removed pointers before their blocks can be used again. What can be left
 //! behind is space that belongs to no file, and a wrong count of free blocks,
 //! which the next mount corrects.
 
+pub mod journal;
+
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
+use core::cell::RefCell;
+
+use journal::{Journal, Progress, Work};
 
 use super::node::{
     DirectoryEntry, FsResult, Ino, NAME_MAX, NewContent, NewNode, NewTimes, NodeInfo, NodeKind,
@@ -17,9 +26,13 @@ use super::node::{
 };
 use crate::{
     security::{FileMetadata, FileMode},
-    storage::block::{BlockError, Disk},
+    storage::block::{BlockError, Bus, Disk},
 };
 
+/// There is a journal, which makes it ext3.
+const COMPAT_JOURNAL: u32 = 0x4;
+/// The journal may have something that is not in its place.
+const INCOMPAT_RECOVER: u32 = 0x4;
 /// Directory entries that store the type of the file.
 const INCOMPAT_FILETYPE: u32 = 0x2;
 /// Sparse superblock copies.
@@ -29,6 +42,13 @@ const RO_COMPAT_LARGE_FILE: u32 = 0x2;
 const MAGIC: u16 = 0xEF53;
 const STATE_CLEAN: u16 = 1;
 const ROOT: Ino = 2;
+/// The inode that is reserved for the journal.
+const JOURNAL: u32 = 8;
+/// Volumes with fewer blocks do not get a journal.
+const MIN_FOR_JOURNAL: u32 = 16 * 1024;
+/// How many blocks a new journal has: a part of the volume in these bounds.
+const JOURNAL_BLOCKS: (u32, u32) = (1024, 8192);
+const JOURNAL_SHARE: u32 = 64;
 const DIRECT: usize = 12;
 const POINTERS: usize = 15;
 const DESCRIPTOR: usize = 32;
@@ -39,6 +59,12 @@ const EXTRA_BYTES: u16 = 32;
 const CTIME_EXTRA: usize = 132;
 const MTIME_EXTRA: usize = 136;
 const ATIME_EXTRA: usize = 140;
+/// The time at which it was deleted. Until then, the next inode in the list of those that
+/// have no name any more.
+const DELETED_AT: usize = 20;
+const FLAGS: usize = 32;
+/// The directory has an index, which is wrong once a name is added without it.
+const FLAG_INDEX: u32 = 0x1000;
 const NANOS: u64 = 1_000_000_000;
 const MAX_LINKS: u16 = 32000;
 /// A larger file would overflow the count of its sectors.
@@ -55,9 +81,16 @@ const S_IFREG: u16 = 0o100000;
 const S_IFLNK: u16 = 0o120000;
 const S_IFSOCK: u16 = 0o140000;
 
-pub struct Ext2Fs {
+/// Where a volume is.
+#[derive(Clone)]
+pub struct Place {
     disk: Arc<Disk>,
     start_sector: u64,
+    block_size: usize,
+}
+
+pub struct Ext2Fs {
+    place: Place,
     block_size: usize,
     blocks_count: u32,
     /// Where the first group starts: 1 with 1 KiB blocks, otherwise 0.
@@ -69,6 +102,13 @@ pub struct Ext2Fs {
     /// Whether directory entries store the type of the file.
     typed_entries: bool,
     large_files: bool,
+    /// Whether there is a journal on the disk, also one that is not used now.
+    has_journal: bool,
+    /// Nobody uses it for longer than one call.
+    journal: Option<RefCell<Journal>>,
+    /// Files that have no name any more but are still open. The disk has them as a list from
+    /// the last to the first, so that the next mount can delete them after a crash.
+    nameless: Vec<u32>,
     groups: Vec<BlockGroup>,
     /// First and last group whose counts differ from the disk.
     changed_groups: Option<(usize, usize)>,
@@ -214,8 +254,49 @@ fn failed(error: BlockError) -> VfsError {
 }
 
 impl Ext2Fs {
-    /// Opens the filesystem that starts at a sector of a disk and may use `sectors`.
-    pub fn mount(disk: Arc<Disk>, start_sector: u64, sectors: u64) -> FsResult<Self> {
+    /// Opens the filesystem that starts at a sector of a disk and may use `sectors`. With
+    /// `adds_journal`, it gets a journal if it has none.
+    pub fn mount(
+        disk: Arc<Disk>,
+        start_sector: u64,
+        sectors: u64,
+        adds_journal: bool,
+    ) -> FsResult<Self> {
+        let is_memory = disk.bus == Bus::Memory;
+        let (mut fs, mut superblock) = Self::open(disk.clone(), start_sector, sectors)?;
+        let mut journal = None;
+        if fs.has_journal {
+            if le_u32(&superblock, 224) != JOURNAL {
+                crate::println!("Ext2: the journal is somewhere else.");
+                return Err(VfsError::Invalid);
+            }
+            journal = Some(Journal::open(&fs.place, fs.journal_blocks()?)?);
+            // What was in the journal can have changed everything.
+            (fs, superblock) = Self::open(disk, start_sector, sectors)?;
+        }
+        if !fs.read_inode(ROOT as u32)?.is_dir() {
+            crate::println!("Ext2: the root directory is damaged.");
+            return Err(VfsError::Invalid);
+        }
+        if !fs.has_journal && le_u16(&superblock, 58) & STATE_CLEAN == 0 {
+            crate::println!("Ext2: not unmounted last time; counting free blocks and files.");
+            fs.recount()?;
+        }
+        if !fs.has_journal && adds_journal && !is_memory && le_u32(&superblock, 76) >= 1 {
+            journal = fs.add_journal()?;
+        }
+        if fs.has_journal {
+            fs.read_nameless(le_u32(&superblock, 232))?;
+        }
+        fs.write_superblock(false)?;
+        fs.place.flush()?;
+        fs.journal = journal.map(RefCell::new);
+        fs.delete_nameless()?;
+        Ok(fs)
+    }
+
+    /// Reads the superblock and the groups.
+    fn open(disk: Arc<Disk>, start_sector: u64, sectors: u64) -> FsResult<(Self, [u8; 1024])> {
         let mut superblock = [0u8; 1024];
         disk.read_sectors(start_sector + 2, &mut superblock)
             .map_err(|_| VfsError::Io)?;
@@ -236,14 +317,15 @@ impl Ext2Fs {
         let block_size = 1024usize << log_block_size;
         // A bitmap fills one block at most.
         let bits_per_block = block_size as u32 * 8;
-        let (inode_size, incompat, ro_compat) = if revision >= 1 {
+        let (inode_size, compat, incompat, ro_compat) = if revision >= 1 {
             (
                 usize::from(le_u16(&superblock, 88)),
+                le_u32(&superblock, 92),
                 le_u32(&superblock, 96),
                 le_u32(&superblock, 100),
             )
         } else {
-            (INODE_BYTES, 0, 0)
+            (INODE_BYTES, 0, 0, 0)
         };
         if !(1..=bits_per_block).contains(&blocks_per_group)
             || !(1..=bits_per_block).contains(&inodes_per_group)
@@ -258,7 +340,7 @@ impl Ext2Fs {
         }
         // Writing to a filesystem with unknown features, such as ext4, would
         // damage it.
-        if incompat & !INCOMPAT_FILETYPE != 0
+        if incompat & !(INCOMPAT_FILETYPE | INCOMPAT_RECOVER) != 0
             || ro_compat & !(RO_COMPAT_SPARSE_SUPER | RO_COMPAT_LARGE_FILE) != 0
         {
             crate::println!("Ext2: the filesystem uses unsupported features; not mounted.");
@@ -266,8 +348,11 @@ impl Ext2Fs {
         }
 
         let mut fs = Self {
-            disk,
-            start_sector,
+            place: Place {
+                disk,
+                start_sector,
+                block_size,
+            },
             block_size,
             blocks_count,
             first_block,
@@ -277,22 +362,187 @@ impl Ext2Fs {
             inode_size,
             typed_entries: incompat & INCOMPAT_FILETYPE != 0,
             large_files: ro_compat & RO_COMPAT_LARGE_FILE != 0,
+            has_journal: compat & COMPAT_JOURNAL != 0,
+            journal: None,
+            nameless: Vec::new(),
             groups: Vec::new(),
             changed_groups: None,
             open: BTreeMap::new(),
             deleted: Vec::new(),
         };
         fs.read_groups()?;
-        if !fs.read_inode(ROOT as u32)?.is_dir() {
-            crate::println!("Ext2: the root directory is damaged.");
-            return Err(VfsError::Invalid);
+        Ok((fs, superblock))
+    }
+
+    // The journal
+
+    /// Where the blocks of the journal are.
+    fn journal_blocks(&self) -> FsResult<Vec<u32>> {
+        let inode = self.read_inode(JOURNAL)?;
+        let count = inode.size / self.block_size as u64;
+        let mut blocks = Vec::new();
+        while (blocks.len() as u64) < count {
+            let left = usize::try_from(count).unwrap_or(usize::MAX) - blocks.len();
+            let run = self.find_run(&inode, blocks.len() as u64, left)?;
+            if !self.holds(run.first, run.count) {
+                crate::println!("Ext2: the journal is damaged.");
+                return Err(VfsError::Invalid);
+            }
+            blocks
+                .try_reserve(run.count)
+                .map_err(|_| VfsError::OutOfMemory)?;
+            blocks.extend(run.first..run.first + run.count as u32);
         }
-        if le_u16(&superblock, 58) & STATE_CLEAN == 0 {
-            crate::println!("Ext2: not unmounted last time; counting free blocks and files.");
-            fs.recount()?;
+        Ok(blocks)
+    }
+
+    /// Makes a journal if there is room for it. The superblock then says that there is one.
+    fn add_journal(&mut self) -> FsResult<Option<Journal>> {
+        let (least, most) = JOURNAL_BLOCKS;
+        let count = (self.blocks_count / JOURNAL_SHARE).clamp(least, most);
+        let size = u64::from(count) * self.block_size as u64;
+        if self.blocks_count < MIN_FOR_JOURNAL {
+            return Ok(None);
         }
-        fs.write_superblock(false)?;
-        Ok(fs)
+        let mut inode = self.read_inode(JOURNAL)?;
+        // One that is there was not finished the last time.
+        if inode.mode == 0 && inode.blocks == [0; POINTERS] {
+            if self.free_blocks() / 4 < count {
+                return Ok(None);
+            }
+            inode = Inode::new(&NewNode {
+                content: NewContent::File,
+                owner: 0,
+                group: 0,
+                mode: 0o600,
+            });
+            let mut index = 0;
+            while index < u64::from(count) {
+                let left = (u64::from(count) - index) as usize;
+                let gap = self.find_run(&inode, index, left)?;
+                let goal = self.goal(ROOT as u32, &inode, index)?;
+                let run = self.allocate_run(goal, gap.count)?;
+                self.link_run(&mut inode, index, run)?;
+                index += run.count as u64;
+            }
+            inode.size = size;
+            self.write_inode(JOURNAL, &inode)?;
+        } else if !inode.is_file() || inode.size != size {
+            return Ok(None);
+        }
+        self.save_counts()?;
+        let blocks = self.journal_blocks()?;
+        Journal::create(&self.place, &blocks)?;
+        self.has_journal = true;
+        crate::println!("Ext2: added a journal of {} MiB.", size >> 20);
+        Journal::open(&self.place, blocks).map(Some)
+    }
+
+    /// Reads the list of files that were open, but had no name, when the computer stopped.
+    fn read_nameless(&mut self, mut next: u32) -> FsResult<()> {
+        while next != 0 && !self.nameless.contains(&next) {
+            let (block, offset) = self.inode_place(next)?;
+            let mut data = buffer(self.block_size)?;
+            self.read_block(block, &mut data)?;
+            self.nameless.push(next);
+            next = le_u32(&data[offset..], DELETED_AT);
+        }
+        self.nameless.reverse();
+        Ok(())
+    }
+
+    fn delete_nameless(&mut self) -> FsResult<()> {
+        while let Some(ino) = self.nameless.last().copied() {
+            let inode = self.read_inode(ino)?;
+            if inode.mode != 0 && inode.links == 0 {
+                self.destroy(ino, inode)?;
+            } else {
+                // Linux also has files here that it was cutting off.
+                self.remove_nameless(ino)?;
+                self.set_next_nameless(ino, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds a file to the list of those without a name.
+    fn add_nameless(&mut self, ino: u32) -> FsResult<()> {
+        if self.has_journal {
+            self.set_next_nameless(ino, self.nameless.last().copied())?;
+            self.nameless.push(ino);
+        }
+        Ok(())
+    }
+
+    fn remove_nameless(&mut self, ino: u32) -> FsResult<()> {
+        let Some(place) = self.nameless.iter().rposition(|other| *other == ino) else {
+            return Ok(());
+        };
+        self.nameless.remove(place);
+        match self.nameless.get(place) {
+            Some(later) => {
+                let earlier = place.checked_sub(1).map(|place| self.nameless[place]);
+                self.set_next_nameless(*later, earlier)
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn set_next_nameless(&self, ino: u32, next: Option<u32>) -> FsResult<()> {
+        let (block, offset) = self.inode_place(ino)?;
+        let mut data = buffer(self.block_size)?;
+        self.read_block(block, &mut data)?;
+        put_u32(&mut data[offset..], DELETED_AT, next.unwrap_or(0));
+        self.write_blocks(block, &data)
+    }
+
+    /// With a journal, how to find out that a transaction is safe, and the number of the one
+    /// with the last change.
+    pub fn progress(&self) -> Option<(Arc<Progress>, u64)> {
+        let journal = self.journal.as_ref()?.borrow();
+        Some((journal.progress(), journal.last_change()))
+    }
+
+    /// Whether `finish_saving` has not been called yet.
+    pub fn is_saving(&self) -> bool {
+        let journal = self.journal.as_ref();
+        journal.is_some_and(|journal| journal.borrow().is_saving())
+    }
+
+    /// Ends the running transaction. The work that it returns must be done, without having
+    /// this volume, and then given to `finish_saving`.
+    pub fn begin_saving(&mut self) -> FsResult<Option<Work>> {
+        let Some(journal) = &self.journal else {
+            return Ok(None);
+        };
+        let can_begin = {
+            let journal = journal.borrow();
+            journal.has_running() && !journal.is_saving()
+        };
+        if !can_begin {
+            return Ok(None);
+        }
+        self.save_counts()?;
+        self.write_superblock(false)?;
+        let journal = self.journal.as_ref();
+        Ok(journal.and_then(|journal| journal.borrow_mut().begin()))
+    }
+
+    /// The same for the work that puts everything from the journal in its place.
+    pub fn begin_emptying(&mut self) -> Option<Work> {
+        self.journal.as_ref()?.borrow_mut().empty()
+    }
+
+    pub fn finish_saving(&mut self, work: Work, result: FsResult<()>) {
+        if let Some(journal) = &self.journal {
+            journal.borrow_mut().finish(work, result);
+        }
+    }
+
+    /// Whether there may be more room once the running transaction is safe.
+    pub fn has_held_blocks(&self) -> bool {
+        let journal = self.journal.as_ref();
+        journal.is_some_and(|journal| journal.borrow().has_freed())
     }
 
     fn read_groups(&mut self) -> FsResult<()> {
@@ -360,11 +610,27 @@ impl Ext2Fs {
     }
 
     /// Brings the disk up to date. With `clean`, the filesystem is not used any
-    /// more after this.
+    /// more after this, and must not be saving. Otherwise, one with a journal is saved with
+    /// `begin_saving` instead.
     pub fn sync(&mut self, clean: bool) -> FsResult<()> {
+        if self.journal.is_some() {
+            if !clean {
+                return Ok(());
+            }
+            let works = [self.begin_saving()?, None];
+            for mut work in works {
+                work = work.or_else(|| self.begin_emptying());
+                if let Some(work) = work {
+                    let result = work.run();
+                    self.finish_saving(work, result.clone());
+                    result?;
+                }
+            }
+            self.journal = None;
+        }
         self.save_counts()?;
         self.write_superblock(clean)?;
-        self.disk.flush().map_err(|_| VfsError::Io)
+        self.place.flush()
     }
 
     pub fn root(&self) -> Ino {
@@ -573,7 +839,7 @@ impl Ext2Fs {
         let data = &mut scratch[..run.count * self.block_size];
         let count = input.len().min(data.len() - skip);
         let result = self
-            .fill_blocks(run, is_new, skip, &input[..count], data)
+            .fill_blocks(run, is_new, !inode.is_file(), skip, &input[..count], data)
             .and_then(|()| {
                 if is_new {
                     self.link_run(inode, index, run)
@@ -595,6 +861,7 @@ impl Ext2Fs {
         &self,
         run: Run,
         is_new: bool,
+        is_metadata: bool,
         skip: usize,
         input: &[u8],
         data: &mut [u8],
@@ -613,7 +880,7 @@ impl Ext2Fs {
             }
         }
         data[skip..end].copy_from_slice(input);
-        self.write_blocks(run.first, data)
+        self.put_blocks(run.first, data, is_metadata)
     }
 
     /// Cuts a file off, or makes it longer without using space.
@@ -636,7 +903,8 @@ impl Ext2Fs {
                     let mut data = buffer(self.block_size)?;
                     self.read_block(run.first, &mut data)?;
                     data[skip..].fill(0);
-                    self.write_blocks(run.first, &data)?;
+                    // With a journal, this happens together with the new size.
+                    self.put_blocks(run.first, &data, true)?;
                 }
             }
             unused = self.cut(&mut inode, size.div_ceil(self.block_size as u64))?;
@@ -672,7 +940,7 @@ impl Ext2Fs {
             run = self.allocate_run(goal, run.count)?;
             let empty = buffer(run.count * self.block_size)?;
             let result = self
-                .write_blocks(run.first, &empty)
+                .put_blocks(run.first, &empty, false)
                 .and_then(|()| self.link_run(&mut inode, index, run));
             if let Err(err) = result {
                 let _ = self.free((0..run.count as u32).map(|i| run.first + i).collect());
@@ -710,7 +978,7 @@ impl Ext2Fs {
                 let mut data = buffer(self.block_size)?;
                 self.read_block(run.first, &mut data)?;
                 data[skip..skip + (stop - start) as usize].fill(0);
-                self.write_blocks(run.first, &data)?;
+                self.put_blocks(run.first, &data, false)?;
             }
             inode.touch();
             self.write_inode(ino, &inode)?;
@@ -1369,11 +1637,16 @@ impl Ext2Fs {
             return self.destroy(ino, inode);
         }
         inode.ctime = now();
-        self.write_inode(ino, &inode)
+        self.write_inode(ino, &inode)?;
+        match inode.links {
+            0 => self.add_nameless(ino),
+            _ => Ok(()),
+        }
     }
 
     fn destroy(&mut self, ino: u32, mut inode: Inode) -> FsResult<()> {
         self.deleted.push(ino.into());
+        self.remove_nameless(ino)?;
         let blocks = self.cut(&mut inode, 0);
         // Checking tools take an inode with links for a lost file.
         self.clear_inode(ino)?;
@@ -1449,6 +1722,10 @@ impl Ext2Fs {
         }
         if inode.is_file() {
             put_u32(raw, 108, (inode.size >> 32) as u32);
+        }
+        if inode.is_dir() {
+            let flags = le_u32(raw, FLAGS) & !FLAG_INDEX;
+            put_u32(raw, FLAGS, flags);
         }
         put_u16(raw, 120, (inode.uid >> 16) as u16);
         put_u16(raw, 122, (inode.gid >> 16) as u16);
@@ -1539,11 +1816,21 @@ impl Ext2Fs {
             } else {
                 0
             };
-            let Some(first) = clear_bit(&bitmap, from, bits) else {
+            let mut held;
+            let mut in_use = &bitmap;
+            if let Some(journal) = &self.journal
+                && journal.borrow().has_freed()
+            {
+                held = buffer(self.block_size)?;
+                held.copy_from_slice(&bitmap);
+                journal.borrow().hold_freed(index, &mut held);
+                in_use = &held;
+            }
+            let Some(first) = clear_bit(in_use, from, bits) else {
                 continue;
             };
             let end = (first..bits.min(first + wanted.max(1)))
-                .find(|bit| is_set(&bitmap, *bit))
+                .find(|bit| is_set(in_use, *bit))
                 .unwrap_or(bits.min(first + wanted.max(1)));
             for bit in first..end {
                 set_bit(&mut bitmap, bit, true);
@@ -1578,6 +1865,9 @@ impl Ext2Fs {
                 if is_set(&bitmap, bit) {
                     set_bit(&mut bitmap, bit, false);
                     freed += 1;
+                    if let Some(journal) = &self.journal {
+                        journal.borrow_mut().free(*block, index, bit)?;
+                    }
                 }
             }
             self.write_blocks(bitmap_block, &bitmap)?;
@@ -1629,26 +1919,46 @@ impl Ext2Fs {
     }
 
     fn write_superblock(&self, clean: bool) -> FsResult<()> {
-        let sector = self.start_sector + 2;
-        let mut superblock = [0u8; 1024];
-        self.disk
-            .read_sectors(sector, &mut superblock)
-            .map_err(|_| VfsError::Io)?;
-        put_u32(&mut superblock, 12, self.free_blocks());
-        put_u32(&mut superblock, 16, self.free_inodes());
-        put_u32(&mut superblock, 48, (now() / NANOS) as u32);
-        let state = le_u16(&superblock, 58);
-        let state = if clean {
+        let mut data = buffer(self.block_size)?;
+        self.read_any(self.first_block, &mut data)?;
+        let superblock = &mut data[1024 % self.block_size..][..1024];
+        put_u32(superblock, 12, self.free_blocks());
+        put_u32(superblock, 16, self.free_inodes());
+        put_u32(superblock, 48, (now() / NANOS) as u32);
+        let state = le_u16(superblock, 58);
+        // With a journal, there is never anything wrong that only a check would find.
+        let state = if clean || self.has_journal {
             state | STATE_CLEAN
         } else {
             state & !STATE_CLEAN
         };
-        put_u16(&mut superblock, 58, state);
-        if self.large_files && le_u32(&superblock, 76) >= 1 {
-            let features = le_u32(&superblock, 100) | RO_COMPAT_LARGE_FILE;
-            put_u32(&mut superblock, 100, features);
+        put_u16(superblock, 58, state);
+        if self.has_journal {
+            let compat = le_u32(superblock, 92) | COMPAT_JOURNAL;
+            put_u32(superblock, 92, compat);
+            let incompat = le_u32(superblock, 96);
+            let incompat = match clean {
+                true => incompat & !INCOMPAT_RECOVER,
+                false => incompat | INCOMPAT_RECOVER,
+            };
+            put_u32(superblock, 96, incompat);
+            if le_u32(superblock, 224) == 0 {
+                put_u32(superblock, 224, JOURNAL);
+                // A copy of what says where it is.
+                let inode = self.read_inode(JOURNAL)?;
+                superblock[253] = 1;
+                for (index, block) in inode.blocks.iter().enumerate() {
+                    put_u32(superblock, 268 + index * 4, *block);
+                }
+                put_u32(superblock, 268 + 16 * 4, inode.size as u32);
+            }
+            put_u32(superblock, 232, self.nameless.last().copied().unwrap_or(0));
         }
-        self.disk.write_sectors(sector, &superblock).map_err(failed)
+        if self.large_files && le_u32(superblock, 76) >= 1 {
+            let features = le_u32(superblock, 100) | RO_COMPAT_LARGE_FILE;
+            put_u32(superblock, 100, features);
+        }
+        self.write_any(self.first_block, &data, true)
     }
 
     // The disk
@@ -1663,23 +1973,41 @@ impl Ext2Fs {
     }
 
     fn read_blocks(&self, first: u32, output: &mut [u8]) -> FsResult<()> {
-        let sector = self.sector(first, output.len())?;
-        self.disk
-            .read_sectors(sector, output)
-            .map_err(|_| VfsError::Io)
+        self.check(first, output.len())?;
+        self.read_any(first, output)
     }
 
-    /// `input` must be kernel memory: a disk controller reads it.
+    /// Changes what belongs to the filesystem itself. `input` must be kernel memory: a disk
+    /// controller can read it.
     fn write_blocks(&self, first: u32, input: &[u8]) -> FsResult<()> {
-        let sector = self.sector(first, input.len())?;
-        self.disk.write_sectors(sector, input).map_err(failed)
+        self.put_blocks(first, input, true)
     }
 
-    fn sector(&self, first: u32, len: usize) -> FsResult<u64> {
-        if len % self.block_size != 0 || !self.holds(first, len / self.block_size) {
-            return Err(VfsError::Io);
+    /// The same, also for the contents of files.
+    fn put_blocks(&self, first: u32, input: &[u8], is_metadata: bool) -> FsResult<()> {
+        self.check(first, input.len())?;
+        self.write_any(first, input, is_metadata)
+    }
+
+    fn check(&self, first: u32, len: usize) -> FsResult<()> {
+        match len % self.block_size == 0 && self.holds(first, len / self.block_size) {
+            true => Ok(()),
+            false => Err(VfsError::Io),
         }
-        Ok(self.start_sector + u64::from(first) * u64::from(self.sectors_per_block()))
+    }
+
+    fn read_any(&self, first: u32, output: &mut [u8]) -> FsResult<()> {
+        match &self.journal {
+            Some(journal) => journal.borrow().read(first, output),
+            None => self.place.read(first, output),
+        }
+    }
+
+    fn write_any(&self, first: u32, input: &[u8], is_metadata: bool) -> FsResult<()> {
+        match &self.journal {
+            Some(journal) => journal.borrow_mut().write(first, input, is_metadata),
+            None => self.place.write(first, input),
+        }
     }
 }
 

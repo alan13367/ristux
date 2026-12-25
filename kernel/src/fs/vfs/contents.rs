@@ -11,7 +11,7 @@ use core::ops::Range;
 use super::{
     Access, At, Credentials, File, FileMetadata, FsResult, Mount, NodeInfo, NodeKind, NodeRef,
     Object, OpenFile, SEAL_GROWING, SEAL_LATER_WRITES, SEAL_SHRINKING, SEAL_WRITES, Vfs, VfsError,
-    Volume, buffer, is_program, notices, with_vfs,
+    Volume, buffer, is_program, notices, saving, with_vfs,
 };
 use crate::{
     memory::{
@@ -111,7 +111,7 @@ impl MappedFile {
 
     /// Writes changes that programs made through mappings to the volume.
     pub fn write_back(&self, pages: Range<u64>) -> FsResult<()> {
-        with_vfs(|vfs| vfs.write_back(self.node, pages))
+        saving::with_space(|vfs| vfs.write_back(self.node, pages.clone()))
     }
 }
 
@@ -461,7 +461,9 @@ impl Vfs {
 
 /// Writes all that programs have changed through mappings.
 pub fn write_changes() -> FsResult<()> {
-    with_vfs(|vfs| vfs.write_back_all(None))
+    with_vfs(|vfs| vfs.write_back_all(None))?;
+    // Then the memory with the changes is free, too.
+    saving::wait_for_changes(None)
 }
 
 /// Prepares an open file for being mapped. Only what has contents on a volume can be.

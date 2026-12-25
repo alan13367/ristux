@@ -438,6 +438,10 @@ case "$SCENARIO" in
       "sandbox_command_check" "__expect sandbox.sh: " "__prompt")
     EXPECTS=("^sandbox_check: [0-9]* passed, 0 failed$" "^sandbox.sh: [0-9]* passed, 0 failed$")
     ;;
+  power-cuts)
+    COMMANDS=("power_cut_work ${POWER_CUT_WORK:-1}" "__expect power_cut_work: done" "__prompt")
+    EXPECTS=("^power_cut_work: done$")
+    ;;
   ipc)
     COMMANDS=("ipc_check" "__expect ipc_check: " "__prompt")
     EXPECTS=("^ipc_check: [0-9]* passed, 0 failed$")
@@ -1691,10 +1695,21 @@ fi
 
 QEMU_ARGS=(-cdrom "$ISO_IMAGE")
 QEMU_ARGS+=($QEMU_FLAGS)
-QEMU_ARGS+=(
-  -drive "file=$DISK_IMAGE,if=none,id=hd0,format=raw"
-  -device "virtio-blk-pci,drive=hd0"
-)
+if [[ -n "${DISK_LOG:-}" ]]; then
+  # All that is written to the disk goes to this file, too, in the order of the writes.
+  : >"$DISK_LOG"
+  QEMU_ARGS+=(
+    -blockdev "driver=file,filename=$DISK_IMAGE,node-name=image"
+    -blockdev "driver=file,filename=$DISK_LOG,node-name=log"
+    -blockdev "driver=blklogwrites,file=image,log=log,node-name=hd0"
+    -device "virtio-blk-pci,drive=hd0,write-cache=on"
+  )
+else
+  QEMU_ARGS+=(
+    -drive "file=$DISK_IMAGE,if=none,id=hd0,format=raw"
+    -device "virtio-blk-pci,drive=hd0"
+  )
+fi
 if [[ -n "${QEMU_NETWORK:-}" ]]; then
   QEMU_ARGS+=(-netdev "$QEMU_NETWORK" -device "virtio-net-pci,netdev=net0")
 fi

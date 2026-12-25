@@ -20,6 +20,7 @@ use alloc::{
 mod contents;
 mod fences;
 mod notices;
+pub mod saving;
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -1546,21 +1547,8 @@ impl Vfs {
         }
     }
 
-    /// Writes, and waits for the disk if the file was opened with `O_SYNC` or `O_DSYNC`.
-    fn write_and_sync(&mut self, handle: &File, at: Option<u64>, input: &[u8]) -> FsResult<usize> {
-        const O_DSYNC: u32 = 0o10000;
-
-        let count = self.write(handle, at, input)?;
-        let file = self.file(handle)?;
-        if let Object::Node(node, NodeKind::File) = file.object
-            && file.flags & O_DSYNC != 0
-        {
-            self.sync_file(node)?;
-        }
-        Ok(count)
-    }
-
-    /// Makes sure that a file survives a power cut.
+    /// Makes sure that a file survives a power cut. If the volume has a journal, the caller has
+    /// to wait for the changes after this.
     fn sync_file(&mut self, node: NodeRef) -> FsResult<()> {
         self.write_back(node, 0..u64::MAX)?;
         self.volume_mut(node)?.sync(false)
@@ -2279,7 +2267,7 @@ pub fn mount_root() {
     // `root=` may name a disk that this machine does not have.
     for device in [root_device(), whole_disk()].into_iter().flatten() {
         let mounted = with_vfs(|vfs| {
-            let mount = ext2_mount(vfs, &device)?;
+            let mount = ext2_mount(vfs, &device, true)?;
             vfs.mount_as_root(mount);
             Ok::<_, VfsError>(())
         });
@@ -2297,10 +2285,12 @@ pub fn mount_root() {
     crate::println!("WARNING: no root filesystem found; only boot files are available.");
 }
 
-fn ext2_mount(vfs: &Vfs, source: &str) -> FsResult<Mount> {
+/// The volume with the system gets a journal. Others stay as they are.
+fn ext2_mount(vfs: &Vfs, source: &str, is_root: bool) -> FsResult<Mount> {
     let device = vfs.block_device(source)?;
     vfs.check_device_unused(device)?;
-    let fs = Ext2Fs::mount(device.disk()?, device.start_sector, device.sector_count)?;
+    let (start, count) = (device.start_sector, device.sector_count);
+    let fs = Ext2Fs::mount(device.disk()?, start, count, is_root)?;
     Ok(Mount {
         id: 0,
         volume: Volume::Ext2(Box::new(fs)),
@@ -2316,7 +2306,7 @@ fn ext2_mount(vfs: &Vfs, source: &str) -> FsResult<Mount> {
 pub fn mount(source: &str, target: At, kind: &str) -> FsResult<()> {
     with_vfs(|vfs| {
         let mount = match kind {
-            "ext2" => ext2_mount(vfs, source)?,
+            "ext2" | "ext3" => ext2_mount(vfs, source, false)?,
             "tmpfs" => memory_mount("tmpfs", 0o1777),
             "efivarfs" => Mount {
                 volume: Volume::Firmware(EfiVars::mount()?),
@@ -2331,12 +2321,22 @@ pub fn mount(source: &str, target: At, kind: &str) -> FsResult<()> {
 }
 
 pub fn unmount(target: At) -> FsResult<()> {
-    with_vfs(|vfs| vfs.unmount(target))
+    // Most of it is done without stopping others.
+    let _ = saving::wait_for_changes(None);
+    saving::between_savings(|vfs| {
+        let found = vfs.find(target, true, Credentials::root());
+        let is_saving = |node: NodeRef| vfs.is_saving(Some(node.mount));
+        match found.is_ok_and(is_saving) {
+            true => None,
+            false => Some(vfs.unmount(target)),
+        }
+    })
 }
 
 /// Returns once everything written so far would survive a power cut.
 pub fn sync() -> FsResult<()> {
     with_vfs(|vfs| vfs.sync(false))?;
+    saving::wait_for_changes(None)?;
     // Also what was written to the disk itself, past any filesystem.
     flush_disk()
 }
@@ -2347,7 +2347,12 @@ fn flush_disk() -> FsResult<()> {
 
 /// The last call before the computer stops.
 pub fn shut_down() {
-    if let Err(err) = with_vfs(|vfs| vfs.sync(true)) {
+    let _ = saving::wait_for_changes(None);
+    let result = saving::between_savings(|vfs| match vfs.is_saving(None) {
+        true => None,
+        false => Some(vfs.sync(true)),
+    });
+    if let Err(err) = result {
         crate::println!("Cannot save all files: {}.", err);
     }
     block::stop_all();
@@ -2374,7 +2379,7 @@ pub fn refresh_block_devices() {
 }
 
 pub fn open(at: At, options: OpenOptions, user: Credentials) -> FsResult<File> {
-    match with_vfs(|vfs| vfs.open(at, options, user)) {
+    match saving::with_space(|vfs| vfs.open(at, options, user)) {
         Err(VfsError::IsOpen(place)) => open_again(place, options),
         Err(VfsError::IsInput(number)) => {
             // Those that belong to no console hear everything.
@@ -2594,12 +2599,41 @@ impl File {
         if let Some(special) = self.special() {
             return special.write(input);
         }
-        with_vfs(|vfs| vfs.write_and_sync(self, None, input))
+        self.write_to_volume(None, input)
     }
 
     pub fn write_at(&self, offset: u64, input: &[u8]) -> FsResult<usize> {
         self.check_has_position()?;
-        with_vfs(|vfs| vfs.write_and_sync(self, Some(offset), input))
+        self.write_to_volume(Some(offset), input)
+    }
+
+    /// Writes, and waits for the disk if the file was opened with `O_SYNC` or `O_DSYNC`, or if
+    /// too much waits for it.
+    fn write_to_volume(&self, at: Option<u64>, input: &[u8]) -> FsResult<usize> {
+        const O_DSYNC: u32 = 0o10000;
+
+        let (count, volume, is_sync) = saving::with_space(|vfs| {
+            let count = vfs.write(self, at, input)?;
+            let file = vfs.file(self)?;
+            let is_sync = file.flags & O_DSYNC != 0;
+            let volume = match file.object {
+                Object::Node(node, NodeKind::File) => {
+                    if is_sync {
+                        vfs.sync_file(node)?;
+                    }
+                    Some(vfs.mount_ref(node.mount)?.id)
+                }
+                _ => None,
+            };
+            Ok((count, volume, is_sync))
+        })?;
+        if volume.is_some() {
+            match is_sync {
+                true => saving::wait_for_changes(volume)?,
+                false => saving::wait_for_room(),
+            }
+        }
+        Ok(count)
     }
 
     pub fn seek(&self, offset: i64, whence: u32) -> FsResult<u64> {
@@ -2608,18 +2642,24 @@ impl File {
     }
 
     pub fn truncate(&self, size: u64) -> FsResult<()> {
-        with_vfs(|vfs| vfs.truncate(self, size))
+        saving::with_space(|vfs| vfs.truncate(self, size))
     }
 
     /// Makes sure that the file survives a power cut.
     pub fn sync(&self) -> FsResult<()> {
-        with_vfs(|vfs| {
+        let volume = with_vfs(|vfs| {
             let node = vfs.open_node(self)?;
             if matches!(vfs.info(node)?.kind, NodeKind::Device(DeviceKind::Block(_))) {
-                return flush_disk();
+                flush_disk()?;
+                return Ok::<_, VfsError>(None);
             }
-            vfs.sync_file(node)
-        })
+            vfs.sync_file(node)?;
+            Ok(Some(vfs.mount_ref(node.mount)?.id))
+        })?;
+        match volume {
+            Some(_) => saving::wait_for_changes(volume),
+            None => Ok(()),
+        }
     }
 
     /// Takes a lock, or gives it back.
@@ -2815,7 +2855,7 @@ impl File {
         let mut position = start;
         while position < end {
             // Others can use the files in between.
-            position = with_vfs(|vfs| vfs.reserve(self, position, end, is_hole))?;
+            position = saving::with_space(|vfs| vfs.reserve(self, position, end, is_hole))?;
         }
         Ok(())
     }
@@ -3015,7 +3055,7 @@ pub fn read_file(path: &str) -> FsResult<Vec<u8>> {
 }
 
 pub fn create_directory(at: At, mode: u16, user: Credentials) -> FsResult<()> {
-    with_vfs(|vfs| vfs.create(at, NewContent::Directory, mode, user))
+    saving::change_names(|vfs| vfs.create(at, NewContent::Directory, mode, user))
 }
 
 /// Creates the name of a socket.
@@ -3045,11 +3085,11 @@ pub fn release_records(process: Pid, file: Option<&File>) {
 
 /// Creates something without contents.
 pub fn create_node(at: At, content: NewContent, mode: u16, user: Credentials) -> FsResult<()> {
-    with_vfs(|vfs| vfs.create(at, content, mode, user))
+    saving::change_names(|vfs| vfs.create(at, content, mode, user))
 }
 
 pub fn create_symlink(target: &str, at: At, user: Credentials) -> FsResult<()> {
-    with_vfs(|vfs| vfs.create(at, NewContent::Symlink(target), 0o777, user))
+    saving::change_names(|vfs| vfs.create(at, NewContent::Symlink(target), 0o777, user))
 }
 
 pub fn read_link(at: At, user: Credentials) -> FsResult<Vec<u8>> {
@@ -3106,19 +3146,19 @@ fn describe(file: &File) -> FsResult<String> {
 }
 
 pub fn link(old: At, new: At, follow: bool, user: Credentials) -> FsResult<()> {
-    with_vfs(|vfs| vfs.link(old, new, follow, user))
+    saving::change_names(|vfs| vfs.link(old, new, follow, user))
 }
 
 pub fn unlink(at: At, user: Credentials) -> FsResult<()> {
-    with_vfs(|vfs| vfs.unlink(at, user))
+    saving::change_names(|vfs| vfs.unlink(at, user))
 }
 
 pub fn remove_directory(at: At, user: Credentials) -> FsResult<()> {
-    with_vfs(|vfs| vfs.remove_directory(at, user))
+    saving::change_names(|vfs| vfs.remove_directory(at, user))
 }
 
 pub fn rename(from: At, to: At, may_replace: bool, user: Credentials) -> FsResult<()> {
-    with_vfs(|vfs| vfs.rename(from, to, may_replace, user))
+    saving::change_names(|vfs| vfs.rename(from, to, may_replace, user))
 }
 
 pub fn set_mode(at: At, mode: u16, user: Credentials) -> FsResult<()> {

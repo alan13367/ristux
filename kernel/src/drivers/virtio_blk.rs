@@ -19,6 +19,7 @@ pub const LEGACY_DEVICE: u16 = 0x1001;
 
 const READ: u32 = 0;
 const WRITE: u32 = 1;
+const FLUSH: u32 = 4;
 const STATUS_OK: u8 = 0;
 
 const ACKNOWLEDGE: u8 = 1;
@@ -26,6 +27,7 @@ const DRIVER: u8 = 2;
 const DRIVER_OK: u8 = 4;
 
 // Registers.
+const DEVICE_FEATURES: u16 = 0x00;
 const DRIVER_FEATURES: u16 = 0x04;
 const QUEUE_ADDRESS: u16 = 0x08;
 const QUEUE_SIZE: u16 = 0x0c;
@@ -35,6 +37,9 @@ const DEVICE_STATUS: u16 = 0x12;
 const CAPACITY: u16 = 0x14;
 /// Only while the device sends messages: which one is for the selected queue.
 const QUEUE_MESSAGE: u16 = 0x16;
+
+/// The device can keep writes for some time, until it is told to save them.
+const FEATURE_FLUSH: u32 = 1 << 9;
 
 const HAS_NEXT: u16 = 1;
 /// The device writes to this buffer, and the driver reads it.
@@ -77,6 +82,7 @@ struct Disk {
     sectors: u64,
     shared: Box<Shared>,
     has_interrupts: bool,
+    has_flush: bool,
     /// The device did not answer. It could still change the shared memory at any time.
     is_lost: bool,
 }
@@ -114,10 +120,12 @@ impl block::Driver for Disk {
         Ok(())
     }
 
-    /// The driver does not accept the feature for a write cache, so the host has to save each
-    /// write before it reports it as done.
+    /// A device that does not know this saves each write before it reports it as done.
     fn flush(&mut self) -> Result<(), BlockError> {
-        Ok(())
+        match self.has_flush {
+            true => self.request(FLUSH, 0, 0),
+            false => Ok(()),
+        }
     }
 }
 
@@ -129,15 +137,16 @@ impl Disk {
         pci::enable_bus_master(device);
         let io = (device.bar0 & !0x3) as u16;
         // SAFETY: the ports belong to this device.
-        let (queue_size, sectors) = unsafe {
+        let (queue_size, sectors, features) = unsafe {
             port::outb(io + DEVICE_STATUS, 0);
             port::outb(io + DEVICE_STATUS, ACKNOWLEDGE);
             port::outb(io + DEVICE_STATUS, ACKNOWLEDGE | DRIVER);
-            port::outl(io + DRIVER_FEATURES, 0);
+            let features = port::inl(io + DEVICE_FEATURES) & FEATURE_FLUSH;
+            port::outl(io + DRIVER_FEATURES, features);
             port::outw(io + QUEUE_SELECT, 0);
             let sectors =
                 u64::from(port::inl(io + CAPACITY)) | u64::from(port::inl(io + CAPACITY + 4)) << 32;
-            (port::inw(io + QUEUE_SIZE), sectors)
+            (port::inw(io + QUEUE_SIZE), sectors, features)
         };
         if !(3..=MAX_QUEUE).contains(&queue_size) || !queue_size.is_power_of_two() {
             return Err("the size of its queue is not supported");
@@ -158,6 +167,7 @@ impl Disk {
             sectors,
             shared,
             has_interrupts,
+            has_flush: features != 0,
             is_lost: false,
         };
         if !has_interrupts {
@@ -178,7 +188,7 @@ impl Disk {
         Ok(disk)
     }
 
-    /// Moves `bytes` between the disk and `shared.data`.
+    /// Moves `bytes` between the disk and `shared.data`, if there are any.
     fn request(&mut self, kind: u32, sector: u64, bytes: usize) -> Result<(), BlockError> {
         if self.is_lost {
             return Err(BlockError::IoError);
@@ -200,8 +210,12 @@ impl Disk {
             HAS_NEXT
         };
         self.describe(0, request, size_of::<Request>(), HAS_NEXT);
-        self.describe(1, data, bytes, data_flags);
-        self.describe(2, status, 1, DEVICE_WRITES);
+        let mut last = 1;
+        if bytes > 0 {
+            self.describe(1, data, bytes, data_flags);
+            last = 2;
+        }
+        self.describe(last, status, 1, DEVICE_WRITES);
 
         // The ring of the driver: flags, how many requests there were, and the first
         // descriptor of each.

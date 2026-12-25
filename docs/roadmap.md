@@ -41,7 +41,7 @@ Ristux has not been tried on physical hardware.
 
 | Area | Problem |
 | --- | --- |
-| Power cuts | Everything that `fsync` confirmed survives. Without a journal, a cut in the middle of other work can leave lost blocks, which only `e2fsck` on another system repairs. |
+| Power cuts | Everything that `fsync` confirmed survives, and changes that are older than about five seconds. The file system is always in order. Other volumes than that with the system get no journal, so a cut there can leave lost blocks, which only `e2fsck` on another system repairs. |
 | User memory | When memory runs out, the program that has the most is stopped. There is no swap. At most 4 GiB of files stay in memory. |
 | Network | No IPv6. Split packets are ignored, and TCP has no selective acknowledgments or keep-alive. |
 | CPU use | At most eight CPUs. All devices interrupt the first one. The process table and the file system have one lock each. |
@@ -109,8 +109,12 @@ from the finer locks of the scheduler, which wait for measurements.
    can have holes, directories grow and move, and `umount`, `sync`, and `flock`
    work. An open file is tied to its inode, not to its name. `fs_check` runs over
    450 checks, on the disk and in memory. In QEMU, 100 MiB are written in 1.1 s and
-   read back in 0.4 s. After 80 simulated power cuts, with up to 9,960 unflushed
-   writes lost, the file saved with `fsync` was always intact.
+   read back in 0.4 s. The volume with the system has the journal of ext3, which it gets
+   at the first start. Changes wait up to five seconds in memory, and then become one
+   transaction, so an operation is on the disk completely or not at all. In QEMU this made
+   writing in small blocks six times as fast. `scripts/power_cuts.py` cuts the power at any
+   time in work with files, and loses any of the writes that were not flushed: `e2fsck` finds
+   nothing wrong, and all files have the right contents.
 3. **Scheduler.** See below.
 4. **Missing interfaces.** Done: timers, `timerfd`, `eventfd`, `epoll`, `ppoll`,
    `pselect`, `sigaltstack`, `sigsuspend`, `waitid`, named pipes, record locks,
@@ -257,7 +261,8 @@ powers off cleanly.
 ### Phase 4: Solid under load
 
 1. Randomize addresses.
-2. Recover from crashes: a filesystem check first, then journaling.
+2. Recover from crashes. Done with the journal; see Phase 1.
+3. A heap of the kernel that grows and shrinks, instead of 512 MiB that are always taken.
 
 **Done when:** parallel builds and network transfers run for 24 hours on the
 N150 without a panic, leak, or filesystem error.
