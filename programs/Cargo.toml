@@ -16,7 +16,9 @@ lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", 
 memchr = "2"
 pulldown-cmark = { version = "0.13", default-features = false }
 rustc-demangle = "0.1"
+ristux-fat = { path = "../fat" }
 ristux-regex = { path = "regex" }
+ristux-volumes = { path = "volumes" }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12"] }
 rustls-graviola = "0.4.6"
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -35,4 +37,4 @@ strip = true
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("ristux"))'] }
 
 [workspace]
-members = ["desktop", "drawing", "git", "pty", "regex", "settings", "shell", "ssh", "terminal", "tmux", "toolkit", "window"]
+members = ["desktop", "drawing", "git", "pty", "regex", "settings", "shell", "ssh", "terminal", "tmux", "toolkit", "volumes", "window"]

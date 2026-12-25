@@ -18,6 +18,18 @@ pub struct Found {
     pub rest: Vec<Vec<u8>>,
 }
 
+impl Found {
+    pub fn has(&self, letter: char) -> bool {
+        self.options.iter().any(|(other, _)| *other == letter)
+    }
+
+    /// The value of the last option with this letter.
+    pub fn value(&self, letter: char) -> Option<&[u8]> {
+        let mut options = self.options.iter().rev();
+        options.find(|(other, _)| *other == letter)?.1.as_deref()
+    }
+}
+
 /// The arguments of this program, without its name.
 pub fn all() -> Vec<Vec<u8>> {
     env::args_os().skip(1).map(OsStringExt::into_vec).collect()

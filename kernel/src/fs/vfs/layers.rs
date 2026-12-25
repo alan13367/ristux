@@ -284,7 +284,7 @@ impl Vfs {
     /// Creates something. Nothing has the name yet.
     pub(super) fn make(&mut self, dir: NodeRef, name: &str, node: &NewNode) -> FsResult<NodeRef> {
         if !self.is_layer(dir) {
-            let ino = self.volume_mut(dir)?.create(dir.ino, name, node)?;
+            let ino = self.volume_to_change(dir)?.create(dir.ino, name, node)?;
             return Ok(NodeRef { ino, ..dir });
         }
         let above = self.ensure_above(dir)?;
@@ -297,7 +297,7 @@ impl Vfs {
 
     pub(super) fn remove_name(&mut self, dir: NodeRef, name: &str) -> FsResult<()> {
         if !self.is_layer(dir) {
-            return self.volume_mut(dir)?.unlink(dir.ino, name);
+            return self.volume_to_change(dir)?.unlink(dir.ino, name);
         }
         let node = self.lookup(dir, name)?.ok_or(VfsError::NotFound)?;
         if self.is_layer(node) {
@@ -314,7 +314,7 @@ impl Vfs {
 
     pub(super) fn remove_empty(&mut self, dir: NodeRef, name: &str) -> FsResult<()> {
         if !self.is_layer(dir) {
-            return self.volume_mut(dir)?.remove_directory(dir.ino, name);
+            return self.volume_to_change(dir)?.remove_directory(dir.ino, name);
         }
         let node = self.lookup(dir, name)?.ok_or(VfsError::NotFound)?;
         if !self.is_layer(node) {
@@ -359,7 +359,7 @@ impl Vfs {
         if dir.mount != node.mount {
             return Err(VfsError::CrossDevice);
         }
-        self.volume_mut(dir)?.link(dir.ino, name, node.ino)
+        self.volume_to_change(dir)?.link(dir.ino, name, node.ino)
     }
 
     /// Moves something in a volume or in a layer. The caller has called `own` for a file.
@@ -372,7 +372,7 @@ impl Vfs {
             return Err(VfsError::CrossDevice);
         }
         if !self.is_layer(from) {
-            let volume = self.volume_mut(from)?;
+            let volume = self.volume_to_change(from)?;
             return volume.rename((from.ino, from_name), (to.ino, to_name));
         }
         let node = self.lookup(from, from_name)?.ok_or(VfsError::NotFound)?;
@@ -409,7 +409,7 @@ impl Vfs {
             let above = self.ensure_above(node)?;
             return self.put_mode(above, mode);
         }
-        self.volume_mut(node)?.set_mode(node.ino, mode)
+        self.volume_to_change(node)?.set_mode(node.ino, mode)
     }
 
     pub(super) fn put_owner(&mut self, node: NodeRef, owner: u32, group: u32) -> FsResult<()> {
@@ -417,7 +417,8 @@ impl Vfs {
             let above = self.ensure_above(node)?;
             return self.put_owner(above, owner, group);
         }
-        self.volume_mut(node)?.set_owner(node.ino, owner, group)
+        self.volume_to_change(node)?
+            .set_owner(node.ino, owner, group)
     }
 
     pub(super) fn put_times(&mut self, node: NodeRef, times: NewTimes) -> FsResult<()> {
@@ -425,7 +426,7 @@ impl Vfs {
             let above = self.ensure_above(node)?;
             return self.put_times(above, times);
         }
-        self.volume_mut(node)?.set_times(node.ino, times)
+        self.volume_to_change(node)?.set_times(node.ino, times)
     }
 
     pub(super) fn retain(&mut self, node: NodeRef) -> FsResult<()> {

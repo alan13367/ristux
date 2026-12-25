@@ -20,7 +20,7 @@ use crate::{
         page_cache::{self, FileKey},
         paging::PagingError,
     },
-    process,
+    process, security,
 };
 
 const PAGE: u64 = FRAME_SIZE as u64;
@@ -159,7 +159,10 @@ impl Vfs {
     /// Whether files are kept in the cache when nobody has them mapped. A volume in memory
     /// would only have everything twice.
     fn uses_cache(&self, node: NodeRef) -> FsResult<bool> {
-        Ok(matches!(self.volume(node)?, Volume::Ext2(_)))
+        Ok(matches!(
+            self.volume(node)?,
+            Volume::Ext2(_) | Volume::Fat(_)
+        ))
     }
 
     pub(super) fn read_file(
@@ -259,7 +262,9 @@ impl Vfs {
             }
             input = &input[..input.len().min(room)];
         }
-        let count = self.volume_mut(node)?.write(node.ino, offset, input)?;
+        let count = self
+            .volume_to_change(node)?
+            .write(node.ino, offset, input)?;
         self.has_grown(node, old_size)?;
         let key = self.key(node)?;
         let uses_cache = self.uses_cache(node)?;
@@ -295,7 +300,7 @@ impl Vfs {
         } else if size < old_size {
             self.check_seals(node, SEAL_SHRINKING)?;
         }
-        self.volume_mut(node)?.set_size(node.ino, size)?;
+        self.volume_to_change(node)?.set_size(node.ino, size)?;
         if size >= old_size {
             return self.has_grown(node, old_size);
         }
@@ -319,7 +324,7 @@ impl Vfs {
         if end.saturating_sub(start) > self.room(node) {
             return Err(VfsError::NoSpace);
         }
-        let result = self.volume_mut(node)?.allocate(node.ino, start, end);
+        let result = self.volume_to_change(node)?.allocate(node.ino, start, end);
         self.has_grown(node, old_size)?;
         result
     }
@@ -327,7 +332,7 @@ impl Vfs {
     /// Turns a part of a file into a hole.
     pub(super) fn punch_file(&mut self, node: NodeRef, start: u64, end: u64) -> FsResult<u64> {
         self.check_seals(node, SEAL_WRITES | SEAL_LATER_WRITES)?;
-        let done = self.volume_mut(node)?.punch(node.ino, start, end)?;
+        let done = self.volume_to_change(node)?.punch(node.ino, start, end)?;
         page_cache::clear(self.key(node)?, start..done);
         Ok(done)
     }
@@ -413,9 +418,15 @@ impl Vfs {
         let volume = self.volume_mut(node)?;
         let mut done = 0;
         while done < data.len() {
-            done += match volume.write(node.ino, offset + done as u64, &data[done..])? {
-                0 => return Err(VfsError::NoSpace),
-                count => count,
+            done += match volume.write(node.ino, offset + done as u64, &data[done..]) {
+                Ok(0) => return Err(VfsError::NoSpace),
+                Ok(count) => count,
+                // Only files that another system has made can have this.
+                Err(VfsError::Gap(end)) => {
+                    volume.allocate(node.ino, 0, end)?;
+                    0
+                }
+                Err(err) => return Err(err),
             };
         }
         Ok(())
@@ -537,8 +548,13 @@ fn find_program(at: At, user: Credentials) -> FsResult<(FileMetadata, Arc<Mapped
             || !info.metadata.can_access(user, Access::Execute)
             || !reach.allows(super::fences::RUN)
             || matches!(vfs.volume(node)?, Volume::Proc)
+            || vfs.mount_ref(vfs.storage(node).mount)?.forbids_programs
         {
             return Err(VfsError::PermissionDenied);
+        }
+        let mut metadata = info.metadata;
+        if vfs.mount_ref(vfs.storage(node).mount)?.ignores_setuid {
+            metadata.mode.0 &= !(security::SETUID | security::SETGID);
         }
         let is_written = |file: &OpenFile| {
             file.write && matches!(file.object, Object::Node(other, _) if other == node)
@@ -559,6 +575,6 @@ fn find_program(at: At, user: Credentials) -> FsResult<(FileMetadata, Arc<Mapped
             ..OpenFile::new(Object::Node(node, info.kind), false)
         });
         let file = MappedFile::new(vfs, File::new(index), node, key, true);
-        Ok((info.metadata, file))
+        Ok((metadata, file))
     })
 }

@@ -23,6 +23,7 @@ pub mod sandbox;
 pub mod signals;
 pub mod symbols;
 pub mod terminal;
+pub mod volumes;
 pub use ristux_regex as regex;
 
 use std::{io, path::PathBuf};

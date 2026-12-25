@@ -1,180 +1,96 @@
-//! Reads the directories of FAT volumes, such as the EFI system partition.
+//! Volumes with FAT and exFAT on a disk or in a file, for programs that read, make, and check
+//! them. The kernel mounts them with the same crate.
 
-use std::{fs::File, os::unix::fs::FileExt};
+use std::{cell::RefCell, fs::File, io, os::unix::fs::FileExt, sync::Arc};
 
-const ENTRY: usize = 32;
-/// A directory with more than this is not one of a boot loader.
-const MOST_CLUSTERS: usize = 64;
+pub use ristux_fat::{Error, Kind, Report, Wanted, make};
 
-pub struct Volume<'a> {
-    file: &'a File,
-    /// 12, 16, or 32 bits for each cluster.
-    bits: u32,
-    cluster_bytes: usize,
-    table: u64,
-    /// Where cluster 2 is.
-    data: u64,
-    clusters: u32,
-    root: Root,
+/// A disk, a partition, or an image in a file.
+pub struct Disk {
+    file: File,
+    len: u64,
+    /// The crate only knows that something went wrong.
+    problem: RefCell<Option<io::Error>>,
 }
 
-#[derive(Clone, Copy)]
-enum Root {
-    /// Where it is, and its size, on small volumes.
-    Fixed(u64, usize),
-    Cluster(u32),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Entry {
-    pub name: String,
-    pub is_directory: bool,
-    cluster: u32,
-}
-
-fn number(bytes: &[u8]) -> u32 {
-    let bytes = bytes.iter().rev();
-    bytes.fold(0, |value, byte| value << 8 | u32::from(*byte))
-}
-
-impl<'a> Volume<'a> {
-    pub fn open(file: &'a File) -> Option<Self> {
-        let mut boot = [0; 512];
-        file.read_exact_at(&mut boot, 0).ok()?;
-        let field = |at: usize, len: usize| number(&boot[at..at + len]);
-        let (sector, per_cluster) = (field(11, 2), field(13, 1));
-        let is_sound = matches!(sector, 512 | 1024 | 2048 | 4096)
-            && per_cluster.is_power_of_two()
-            && matches!(field(16, 1), 1 | 2)
-            && boot[510..] == [0x55, 0xaa];
-        if !is_sound {
-            return None;
-        }
-        let either = |small: u32, large: u32| if small != 0 { small } else { large };
-        let table_sectors = either(field(22, 2), field(36, 4));
-        let sectors = either(field(19, 2), field(32, 4));
-        let root_bytes = field(17, 2) * ENTRY as u32;
-        let root_start =
-            u64::from(field(14, 2)) + u64::from(field(16, 1)) * u64::from(table_sectors);
-        let data = root_start + u64::from(root_bytes.div_ceil(sector));
-        let clusters = u64::from(sectors).checked_sub(data)? / u64::from(per_cluster);
-        let bits = match clusters {
-            0..4085 => 12,
-            4085..65525 => 16,
-            _ => 32,
-        };
-        let sector_bytes = u64::from(sector);
-        Some(Self {
+impl Disk {
+    pub fn new(file: File) -> io::Result<Self> {
+        use std::io::Seek;
+        // This also works for devices, which have no length.
+        let len = (&file).seek(io::SeekFrom::End(0))?;
+        Ok(Self {
             file,
-            bits,
-            cluster_bytes: (sector * per_cluster) as usize,
-            table: u64::from(field(14, 2)) * sector_bytes,
-            data: data * sector_bytes,
-            clusters: clusters as u32,
-            root: match bits {
-                32 => Root::Cluster(field(44, 4)),
-                _ => Root::Fixed(root_start * sector_bytes, root_bytes as usize),
-            },
+            len,
+            problem: RefCell::default(),
         })
     }
 
-    fn after(&self, cluster: u32) -> Option<u32> {
-        let bit = u64::from(cluster) * u64::from(self.bits);
-        let mut bytes = [0; 4];
-        let count = if self.bits == 32 { 4 } else { 2 };
-        let at = self.table + bit / 8;
-        self.file.read_exact_at(&mut bytes[..count], at).ok()?;
-        let value = number(&bytes[..count]) >> (bit % 8);
-        // The upper four bits of 32 mean nothing.
-        Some(value & ((1u64 << self.bits.min(28)) - 1) as u32)
+    pub fn problem(&self) -> Option<io::Error> {
+        self.problem.take()
     }
 
-    fn read(&self, start: Root) -> Option<Vec<u8>> {
-        let mut cluster = match start {
-            Root::Fixed(at, len) => {
-                let mut data = vec![0; len];
-                self.file.read_exact_at(&mut data, at).ok()?;
-                return Some(data);
-            }
-            Root::Cluster(cluster) => cluster,
-        };
-        let mut data = Vec::new();
-        for _ in 0..MOST_CLUSTERS {
-            // Anything else is the end.
-            if !(2..self.clusters + 2).contains(&cluster) {
-                break;
-            }
-            let start = data.len();
-            data.resize(start + self.cluster_bytes, 0);
-            let at = self.data + u64::from(cluster - 2) * self.cluster_bytes as u64;
-            self.file.read_exact_at(&mut data[start..], at).ok()?;
-            cluster = self.after(cluster)?;
-        }
-        Some(data)
-    }
-
-    /// What is in a directory, such as `EFI/ubuntu`. Capital letters make no difference.
-    pub fn list(&self, path: &str) -> Option<Vec<Entry>> {
-        let mut entries = entries(&self.read(self.root)?);
-        for part in path.split('/').filter(|part| !part.is_empty()) {
-            let is_it =
-                |entry: &&Entry| entry.is_directory && entry.name.eq_ignore_ascii_case(part);
-            let cluster = entries.iter().find(is_it)?.cluster;
-            entries = self::entries(&self.read(Root::Cluster(cluster))?);
-        }
-        Some(entries)
+    fn done(&self, result: io::Result<()>) -> ristux_fat::Result<()> {
+        result.map_err(|err| {
+            self.problem.replace(Some(err));
+            Error::Disk
+        })
     }
 }
 
-/// The entries in the bytes of a directory.
-fn entries(data: &[u8]) -> Vec<Entry> {
-    const LONG_NAME: u8 = 0x0f;
-    const IS_LABEL: u8 = 0x08;
-    const IS_DIRECTORY: u8 = 0x10;
-    const LAST: u8 = 0x40;
-    let mut found = Vec::new();
-    // Parts of a long name come before the entry, the last one first.
-    let mut long: Vec<u16> = Vec::new();
-    for entry in data.as_chunks::<ENTRY>().0 {
-        match (entry[0], entry[11]) {
-            (0, _) => break,
-            (0xe5, _) => long.clear(),
-            (order, LONG_NAME) => {
-                if order & LAST != 0 {
-                    long.clear();
-                }
-                let places = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
-                let part = places.map(|at| u16::from_le_bytes([entry[at], entry[at + 1]]));
-                long.splice(0..0, part);
-            }
-            (b'.', _) => long.clear(),
-            (_, kind) if kind & IS_LABEL != 0 => long.clear(),
-            (_, kind) => {
-                let end = long.iter().position(|unit| *unit == 0);
-                let name = match long.is_empty() {
-                    true => short_name(entry),
-                    false => String::from_utf16_lossy(&long[..end.unwrap_or(long.len())]),
-                };
-                long.clear();
-                found.push(Entry {
-                    name,
-                    is_directory: kind & IS_DIRECTORY != 0,
-                    cluster: number(&entry[20..22]) << 16 | number(&entry[26..28]),
-                });
-            }
-        }
+impl ristux_fat::Disk for Disk {
+    fn len(&self) -> u64 {
+        self.len
     }
-    found
+
+    fn read(&self, place: u64, output: &mut [u8]) -> ristux_fat::Result<()> {
+        self.done(self.file.read_exact_at(output, place))
+    }
+
+    fn write(&self, place: u64, input: &[u8]) -> ristux_fat::Result<()> {
+        self.done(self.file.write_all_at(input, place))
+    }
+
+    fn flush(&self) -> ristux_fat::Result<()> {
+        self.done(self.file.sync_all())
+    }
 }
 
-fn short_name(entry: &[u8; ENTRY]) -> String {
-    let part = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim_end().to_lowercase();
-    let (name, end) = (part(&entry[..8]), part(&entry[8..11]));
-    if end.is_empty() {
-        name
-    } else {
-        format!("{name}.{end}")
+pub struct Page(Box<[u8; ristux_fat::PAGE]>);
+
+impl ristux_fat::Page for Page {
+    fn new() -> Option<Self> {
+        Some(Self(Box::new([0; _])))
     }
+
+    fn read(&self, start: usize, output: &mut [u8]) {
+        output.copy_from_slice(&self.0[start..start + output.len()]);
+    }
+
+    fn write(&mut self, start: usize, input: &[u8]) {
+        self.0[start..start + input.len()].copy_from_slice(input);
+    }
+}
+
+pub type Volume = ristux_fat::Volume<Disk, Page>;
+
+/// Opens a volume only to look at it.
+pub fn open(file: File) -> Option<Volume> {
+    let disk = Arc::new(Disk::new(file).ok()?);
+    Volume::open(disk, true, 0).ok()
+}
+
+/// The names in a directory, such as `EFI/BOOT`, or nothing if there is none.
+pub fn names(volume: &Volume, path: &str) -> Vec<String> {
+    let parts = path.split('/').filter(|part| !part.is_empty());
+    let directory = parts.fold(Some(ristux_fat::ROOT), |directory, name| {
+        volume.lookup(directory?, name).ok()?
+    });
+    let entries = directory.and_then(|directory| volume.list(directory).ok());
+    let entries = entries.unwrap_or_default().into_iter();
+    entries
+        .map(|(name, ..)| name)
+        .filter(|name| name != "." && name != "..")
+        .collect()
 }
 
 #[cfg(test)]
@@ -182,31 +98,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_of_entries() {
-        let mut data = Vec::new();
-        let mut long = [0u8; ENTRY];
-        (long[0], long[11]) = (0x41, 0x0f);
-        let places = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
-        for (at, unit) in places.into_iter().zip("Microsoft\0".encode_utf16()) {
-            long[at..at + 2].copy_from_slice(&unit.to_le_bytes());
-        }
-        data.extend(long);
-        let mut short = *b"MICROS~1   \x10\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x07\0\0\0\0\0";
-        data.extend(short);
-        short[..12].copy_from_slice(b"BOOTX64 EFI\x20");
-        data.extend(short);
-        data.extend([0; ENTRY]);
-        data.extend(short);
-        let found = entries(&data);
-        assert_eq!(found.len(), 2);
+    fn directories() {
+        let path = std::env::temp_dir().join(format!("fat-{}", std::process::id()));
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(40 << 20).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(open(file.try_clone().unwrap()).is_none());
+        let wanted = Wanted {
+            kind: Some(Kind::Fat32),
+            cluster_bytes: Some(512),
+            label: "START",
+            serial: 0x1234_5678,
+            sector: 512,
+            hidden: 2048,
+            now: 0,
+            ahead: 0,
+        };
+        let disk = Disk::new(file.try_clone().unwrap()).unwrap();
+        make(&disk, &wanted).unwrap();
+        let mut volume = Volume::open(Arc::new(disk), false, 0).unwrap();
+        let efi = volume.create(ristux_fat::ROOT, "EFI", true, 0).unwrap();
+        volume.create(efi, "Microsoft", true, 0).unwrap();
+        volume.create(efi, "ubuntu", true, 0).unwrap();
+        volume.save().unwrap();
+
+        let volume = open(file.try_clone().unwrap()).unwrap();
+        assert_eq!(names(&volume, ""), ["EFI"]);
+        assert_eq!(names(&volume, "efi"), ["Microsoft", "ubuntu"]);
+        assert!(names(&volume, "EFI/debian").is_empty());
+        let content = crate::disks::content(&file).unwrap();
         assert_eq!(
-            (&*found[0].name, found[0].is_directory),
-            ("Microsoft", true)
-        );
-        assert_eq!(found[0].cluster, 7);
-        assert_eq!(
-            (&*found[1].name, found[1].is_directory),
-            ("bootx64.efi", false)
+            [content.kind, content.version, content.uuid, content.label],
+            ["vfat", "FAT32", "1234-5678", "START"]
         );
     }
 }

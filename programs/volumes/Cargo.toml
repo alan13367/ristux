@@ -1,0 +1,7 @@
+[package]
+name = "ristux-volumes"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# How programs talk to the service that opens sticks and memory cards.

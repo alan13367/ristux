@@ -130,6 +130,11 @@ impl MemFs {
         ROOT
     }
 
+    /// The files that were deleted since the last call.
+    pub fn take_deleted(&mut self) -> Vec<Ino> {
+        core::mem::take(&mut self.deleted)
+    }
+
     pub fn is_in_use(&self) -> bool {
         self.nodes.iter().flatten().any(|node| node.opens > 0)
     }

@@ -93,8 +93,9 @@ fn is_medium(path: &str) -> bool {
     };
     match disks::content(&file) {
         Some(content) if content.kind == "vfat" => {
-            let entries = fat::Volume::open(&file).and_then(|volume| volume.list(""));
-            let has = |name: &str| entries.iter().flatten().any(|entry| entry.name == name);
+            let volume = fat::open(file);
+            let names = volume.map_or_else(Vec::new, |volume| fat::names(&volume, ""));
+            let has = |wanted: &str| names.iter().any(|name| name == wanted);
             has("root.pack") && has("ristux.elf")
         }
         Some(content) => content.kind == "iso9660",
@@ -110,9 +111,9 @@ fn look_at(disk: &disks::Device, parts: &[&disks::Device]) -> Disk {
             continue;
         };
         let content = disks::content(&file);
-        if let Some(volume) = fat::Volume::open(&file) {
-            let found = volume.list("EFI").unwrap_or_default();
-            systems.extend(found.iter().filter_map(|entry| system_name(&entry.name)));
+        if let Some(volume) = fat::open(file) {
+            let found = fat::names(&volume, "EFI");
+            systems.extend(found.iter().filter_map(|name| system_name(name)));
         }
         let Some(content) = content else { continue };
         if content.label == "Ristux" || is_ristux(&part.name) {

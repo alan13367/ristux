@@ -1,0 +1,10 @@
+[package]
+name = "ristux-fat"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Volumes with FAT and exFAT, as sticks and memory cards have them. The kernel mounts them with it,
+# and the programs that make and check such volumes use it, too.
+
+[dependencies]

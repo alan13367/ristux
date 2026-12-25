@@ -481,6 +481,59 @@ case "$SCENARIO" in
       "^at the end: 3 0$"
     )
     ;;
+  volumes)
+    # Disks to make volumes on, with FAT and exFAT.
+    COMMANDS=("volumes_check vdb vdc" "__expect volumes.sh: " "__prompt")
+    EXPECTS=("^volumes.sh: [0-9]* passed, 0 failed$")
+    ;;
+  automount)
+    # Sticks that open by themselves, are ejected, and are pulled out.
+    COMMANDS=(
+      "mkfs.vfat -F 32 -n DATA /dev/sda; mkfs.exfat -q -L FOTOS /dev/sdb"
+      "__prompt"
+      "su alice -c 'udisksctl monitor' > /tmp/monitor &"
+      "__wait 2"
+      "su alice -c 'cp /etc/passwd /media/alice/DATA; echo two > /media/alice/FOTOS/two'"
+      "ls -ld /media/alice /media/alice/*"
+      "mount | grep media"
+      "su alice -c 'eject /dev/sda'; echo eject ended with \$?"
+      "__expect eject ended with 0"
+      "fsck.fat -n /dev/sda; echo fsck ended with \$?"
+      "__expect fsck ended with 0"
+      "__monitor device_del one"
+      "__expect Disk /dev/sda removed."
+      "__monitor device_add usb-storage,bus=usb.0,port=1,id=again,drive=one"
+      "__wait 3"
+      'echo "again: $(cmp /etc/passwd /media/alice/DATA/passwd && echo the same)"'
+      "su alice -c 'cd /media/alice/FOTOS; eject FOTOS'; echo busy ended with \$?"
+      "__expect busy ended with 1"
+      "su alice -c 'cat > /media/alice/FOTOS/x' &"
+      "__wait 1"
+      "__monitor device_del two"
+      "__expect Disk /dev/sdb removed."
+      "__wait 2"
+      'echo "left: $(ls /media/alice)"'
+      "su alice -c 'udisksctl unmount -b /dev/sda; udisksctl mount -b /dev/sda; udisksctl status'"
+      "su alice -c 'umount /media/alice/DATA; mount /dev/sda'; echo mount ended with \$?"
+      "__expect mount ended with 0"
+      "__prompt"
+      "cat /tmp/monitor"
+      "__prompt"
+    )
+    EXPECTS=(
+      "^drwxr-x--- .* root *alice .* /media/alice$"
+      "^drwxr-xr-x .* alice *alice .* /media/alice/DATA$"
+      "^/dev/sda on /media/alice/DATA type vfat (rw,nosuid,uid=1000,gid=1000,fmask=0022,dmask=0022)$"
+      "^again: the same$"
+      "^eject: it is used by .*[(][0-9]*[)]$"
+      "^left: DATA$"
+      "^Unmounted /dev/sda.$"
+      "^Mounted /dev/sda at /media/alice/DATA$"
+      "^sdb: FOTOS: open at /media/alice/FOTOS$"
+      "^sda: DATA: closed$"
+      "^sdb: removed$"
+    )
+    ;;
   sandboxes)
     COMMANDS=("sandbox_check" "__expect sandbox_check: " "__prompt"
       "filter_check" "__expect filter_check: " "__prompt"
@@ -1840,6 +1893,30 @@ if [[ "$SCENARIO" == sticks ]]; then
     -device "scsi-hd,bus=reader.0,lun=1,drive=fourth"
     -device "scsi-cd,bus=reader.0,lun=2,drive=cd"
   )
+fi
+
+if [[ "$SCENARIO" == automount ]]; then
+  SCRATCH="$(mktemp -d)"
+  trap 'rm -rf "$SCRATCH"' EXIT
+  QEMU_ARGS+=(-boot d -device "qemu-xhci,id=usb")
+  number=0
+  for disk in one two; do
+    number=$((number + 1))
+    dd if=/dev/zero of="$SCRATCH/$disk" bs=1048576 count=0 seek=300 2>/dev/null
+    QEMU_ARGS+=(
+      -blockdev "driver=raw,node-name=$disk,file.driver=file,file.filename=$SCRATCH/$disk"
+      -device "usb-storage,bus=usb.0,port=$number,id=$disk,drive=$disk"
+    )
+  done
+fi
+
+if [[ "$SCENARIO" == volumes ]]; then
+  SCRATCH="$(mktemp -d)"
+  trap 'rm -rf "$SCRATCH"' EXIT
+  for size in 40 300; do
+    dd if=/dev/zero of="$SCRATCH/$size" bs=1048576 count=0 seek=$size 2>/dev/null
+    QEMU_ARGS+=(-drive "file=$SCRATCH/$size,format=raw,if=virtio")
+  done
 fi
 
 if [[ "$SCENARIO" == sd-cards ]]; then

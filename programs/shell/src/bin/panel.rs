@@ -1,7 +1,10 @@
 //! `panel`: the bar at an edge of the screen, with the programs, the clock, and the state of the
 //! computer. The desktop starts it.
 
-use std::time::{Duration, SystemTime};
+use std::{
+    os::fd::{AsFd, BorrowedFd},
+    time::{Duration, SystemTime},
+};
 
 use ristux_shell::{
     Wish,
@@ -19,6 +22,7 @@ use ristux_toolkit::{
     title,
     window::{Action, Key, Keys, Layer, Other, Place, Window},
 };
+use ristux_volumes::{Volume as Stick, Watch};
 
 /// Between a panel that does not touch the edges and the edges.
 const FREE: i32 = 8;
@@ -46,6 +50,8 @@ enum Message {
     Louder(i32),
     Mute,
     Ask(Wish),
+    /// Sticks came, went, or were opened.
+    Sticks,
 }
 
 struct Panel {
@@ -60,6 +66,10 @@ struct Panel {
     volume: Option<Volume>,
     /// When the message about updates that was shown last is from.
     reminded: Option<SystemTime>,
+    /// What the service for sticks says. While this program listens, they open by themselves.
+    watch: Option<Watch>,
+    /// Nothing until it has said something.
+    sticks: Option<Vec<Stick>>,
 }
 
 fn panel_place(settings: &Desktop, screen: (i32, i32), has_menu: bool) -> Place {
@@ -87,6 +97,31 @@ fn panel_place(settings: &Desktop, screen: (i32, i32), has_menu: bool) -> Place 
     }
 }
 
+/// What to tell about sticks: a title, a text, and an icon.
+fn stick_news(before: &[Stick], now: &[Stick]) -> Vec<(String, String, &'static str)> {
+    let mut news = Vec::new();
+    for stick in now {
+        let old = before.iter().find(|old| old.name == stick.name);
+        let was_open = old.is_some_and(|old| old.place.is_some());
+        let had_problem = old.is_some_and(|old| old.problem == stick.problem);
+        if stick.place.is_some() && !was_open {
+            let body = "You find it at the side of Files.";
+            news.push((format!("{} is open", stick.title), body.into(), "usb"));
+        } else if !stick.problem.is_empty() && !had_problem {
+            let title = format!("{} cannot be opened", stick.title);
+            news.push((title, stick.problem.clone(), "triangle-alert"));
+        }
+    }
+    let is_lost =
+        |old: &&Stick| old.place.is_some() && now.iter().all(|stick| stick.name != old.name);
+    for stick in before.iter().filter(is_lost) {
+        let title = format!("{} was pulled out", stick.title);
+        let body = "Use the button in Files first the next time, so that nothing gets lost.";
+        news.push((title, body.into(), "triangle-alert"));
+    }
+    news
+}
+
 impl Panel {
     fn new() -> Self {
         let time = Time::now();
@@ -100,6 +135,8 @@ impl Panel {
             network: Network::read(),
             volume: Volume::read(),
             reminded: None,
+            watch: Watch::new().ok(),
+            sticks: None,
         }
     }
 
@@ -120,6 +157,33 @@ impl Panel {
         };
         if let Err(error) = notice.send() {
             complain("panel", &error);
+        }
+    }
+
+    /// Tells what has happened to sticks.
+    fn look_at_sticks(&mut self) {
+        let sticks = match self.watch.as_mut().map(Watch::news) {
+            Some(Ok(Some(sticks))) => sticks,
+            // The service has ended. `Tick` tries it again.
+            Some(Err(_)) => {
+                self.watch = None;
+                return;
+            }
+            _ => return,
+        };
+        let Some(before) = self.sticks.replace(sticks.clone()) else {
+            return;
+        };
+        for (title, body, icon) in stick_news(&before, &sticks) {
+            let notice = Notice {
+                title,
+                body,
+                icon: icon.into(),
+                ..Notice::default()
+            };
+            if let Err(error) = notice.send() {
+                complain("panel", &error);
+            }
         }
     }
 
@@ -429,7 +493,11 @@ impl Program for Panel {
                 self.network = Network::read();
                 self.volume = Volume::read();
                 self.remind();
+                if self.watch.is_none() {
+                    self.watch = Watch::new().ok();
+                }
             }
+            Message::Sticks => self.look_at_sticks(),
             Message::Toggle(menu) => {
                 let menu = Some(menu).filter(|menu| self.menu != Some(*menu));
                 self.set_menu(menu, window);
@@ -459,6 +527,13 @@ impl Program for Panel {
 
     fn others(&self) -> Option<Message> {
         Some(Message::Others)
+    }
+
+    fn files(&self) -> Vec<(BorrowedFd<'_>, Message)> {
+        let watch = self.watch.iter();
+        watch
+            .map(|watch| (watch.as_fd(), Message::Sticks))
+            .collect()
     }
 
     fn timer(&self) -> Option<(Duration, Message)> {
@@ -493,5 +568,35 @@ fn main() {
     if let Err(error) = result {
         complain("panel", &error);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sticks_come_and_go() {
+        let stick = |place: Option<&str>, problem: &str| Stick {
+            name: "sdb1".into(),
+            title: "DATA".into(),
+            place: place.map(Into::into),
+            problem: problem.into(),
+            ..Stick::default()
+        };
+        let titles = |before: &[Stick], now: &[Stick]| {
+            let news = stick_news(before, now).into_iter();
+            news.map(|(title, ..)| title).collect::<Vec<_>>()
+        };
+        let (closed, open) = (stick(None, ""), stick(Some("/media/a/DATA"), ""));
+        let broken = stick(None, "it is damaged");
+        assert_eq!(titles(&[], &[closed.clone()]), [""; 0]);
+        assert_eq!(titles(&[closed.clone()], &[open.clone()]), ["DATA is open"]);
+        assert_eq!(titles(&[], &[broken.clone()]), ["DATA cannot be opened"]);
+        assert_eq!(titles(&[broken.clone()], &[broken]), [""; 0]);
+        // It was closed first, or not.
+        assert_eq!(titles(&[open.clone()], &[closed.clone()]), [""; 0]);
+        assert_eq!(titles(&[closed], &[]), [""; 0]);
+        assert_eq!(titles(&[open], &[]), ["DATA was pulled out"]);
     }
 }

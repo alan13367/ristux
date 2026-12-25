@@ -131,7 +131,7 @@ how the root can be on a USB disk. `mount_root` gives such a disk 10 seconds to 
 
 When a device is unplugged, its pipes are closed first. Whoever waits for one gets an error, and
 only then its drivers are told to `detach`. A disk disappears from `/dev`; what is mounted from it
-gives errors until it is unmounted. Hubs of USB 3 follow the specification, but QEMU has none to
+gives errors until `volumes.service` or somebody else unmounts it. Hubs of USB 3 follow the specification, but QEMU has none to
 try. Requests that a device does not answer end after a second, and those to a disk after 20.
 
 ### Input

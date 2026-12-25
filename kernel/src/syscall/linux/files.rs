@@ -209,7 +209,8 @@ pub(super) fn errno(err: VfsError) -> i64 {
         VfsError::TooManySymlinks => ELOOP,
         VfsError::NameTooLong => ENAMETOOLONG,
         VfsError::NoSpace => ENOSPC,
-        VfsError::TooLarge => EFBIG,
+        VfsError::TooLarge | VfsError::Gap(_) => EFBIG,
+        VfsError::Unsupported => EOPNOTSUPP,
         VfsError::OverLimit => {
             process::raise(crate::signal::Signal::Xfsz);
             EFBIG
@@ -1690,14 +1691,38 @@ fn write_statfs(buf: usize, stats: &VolumeStats) -> Result<u64, i64> {
 
 // Mounts
 
-pub(super) fn mount(source_ptr: usize, target_ptr: usize, kind_ptr: usize) -> Result<u64, i64> {
+pub(super) fn mount(
+    source_ptr: usize,
+    target_ptr: usize,
+    kind_ptr: usize,
+    flags: u64,
+    data_ptr: usize,
+) -> Result<u64, i64> {
+    const READ_ONLY: u64 = 1;
+    const NO_SETUID: u64 = 2;
+    const NO_PROGRAMS: u64 = 8;
+    /// No files for devices, times of the last use, and messages. None of them matters here.
+    const WITHOUT_EFFECT: u64 = 4 | 0x400 | 0x800 | 0x8000 | 0x20_0000;
     if !user().may_administer() {
         return Err(EPERM);
     }
+    if flags & !(READ_ONLY | NO_SETUID | NO_PROGRAMS | WITHOUT_EFFECT) != 0 {
+        return Err(EINVAL);
+    }
+    let data = match data_ptr {
+        0 => String::new(),
+        ptr => read_user_cstr_errno(ptr)?,
+    };
+    let options = fs::MountOptions {
+        is_read_only: flags & READ_ONLY != 0,
+        ignores_setuid: flags & NO_SETUID != 0,
+        forbids_programs: flags & NO_PROGRAMS != 0,
+        data: &data,
+    };
     let source = read_user_cstr_errno(source_ptr)?;
     let kind = read_user_cstr_errno(kind_ptr)?;
     let target = target(AT_FDCWD, target_ptr, 0)?;
-    fs::mount(&source, target.at(), &kind)
+    fs::mount(&source, target.at(), &kind, &options)
         .map(|()| 0)
         .map_err(|err| match err {
             VfsError::NoDevice => ENODEV,
@@ -1709,8 +1734,15 @@ pub(super) fn umount(target_ptr: usize, flags: i32) -> Result<u64, i64> {
     if !user().may_administer() {
         return Err(EPERM);
     }
-    check_flags(flags, 0)?;
-    done(fs::unmount(target(AT_FDCWD, target_ptr, 0)?.at()))
+    const DETACH: i32 = 2;
+    const NO_FOLLOW: i32 = 8;
+    check_flags(flags, DETACH | NO_FOLLOW)?;
+    let follow = match flags & NO_FOLLOW != 0 {
+        true => AT_SYMLINK_NOFOLLOW,
+        false => 0,
+    };
+    let target = target(AT_FDCWD, target_ptr, follow)?;
+    done(fs::unmount(target.at(), flags & DETACH != 0))
 }
 
 // Programs

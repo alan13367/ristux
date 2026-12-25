@@ -1369,12 +1369,37 @@ pub fn utimensat(dirfd: i32, path: *const u8, times: *const Timespec, flags: i32
 
 #[inline]
 pub fn mount(source: *const u8, target: *const u8, fstype: *const u8) -> isize {
-    unsafe { syscall3(NR_MOUNT, source as usize, target as usize, fstype as usize) }
+    mount_with(source, target, fstype, 0, core::ptr::null())
+}
+
+#[inline]
+pub fn mount_with(
+    source: *const u8,
+    target: *const u8,
+    fstype: *const u8,
+    flags: usize,
+    data: *const u8,
+) -> isize {
+    unsafe {
+        syscall5(
+            NR_MOUNT,
+            source as usize,
+            target as usize,
+            fstype as usize,
+            flags,
+            data as usize,
+        )
+    }
 }
 
 #[inline]
 pub fn umount(target: *const u8) -> isize {
-    unsafe { syscall2(NR_UMOUNT2, target as usize, 0) }
+    umount_with(target, 0)
+}
+
+#[inline]
+pub fn umount_with(target: *const u8, flags: usize) -> isize {
+    unsafe { syscall2(NR_UMOUNT2, target as usize, flags) }
 }
 
 #[inline]

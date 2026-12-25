@@ -332,8 +332,8 @@ The current Linux-like syscall surface is:
 | 161 | `chroot` | Only root. As on Linux, it does not confine root: files that were open before still lead out. |
 | 162 | `sync` | `fsync` for all filesystems and disks. |
 | 164 | `settimeofday` | `clock_settime` with microseconds. A time zone says which time the clock of the hardware has. The first one without a time corrects the clock, which has begun with that. |
-| 165 | `mount` | Root only. `ext2` from a disk or partition, also with the journal of ext3, `tmpfs`, and `efivarfs` with the variables of UEFI, where only `BootOrder`, `BootNext`, and `Boot####` can change, each with one `write`. The flags and options are ignored. |
-| 166 | `umount2` | Root only, without flags. `EBUSY` while a file on it is open or a program works in it. |
+| 165 | `mount` | Root only. `ext2` from a disk or partition, also with the journal of ext3, `vfat`, `exfat`, `tmpfs`, and `efivarfs` with the variables of UEFI, where only `BootOrder`, `BootNext`, and `Boot####` can change, each with one `write`. `MS_RDONLY`, `MS_NOSUID`, and `MS_NOEXEC` work, those about times and devices have no effect, and others give `EINVAL`. `vfat` and `exfat` know the options `uid`, `gid`, `umask`, `fmask`, `dmask`, and `time_offset`; other volumes have none. |
+| 166 | `umount2` | Root only. `EBUSY` while a file on it is open or a program works in it. With `MNT_DETACH`, the path goes away at once, and the volume when nobody uses it any more. |
 | 169 | `reboot` | Restart, halt, and power off. Power-off uses ACPI and first empties the drive's cache. |
 | 170 | `sethostname` | Root-only host nodename update used by `uname` and `hostname`. |
 | 186 | `gettid` | Current thread id. |

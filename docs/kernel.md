@@ -31,7 +31,24 @@ have holes, and directories grow and move. An open file is tied to its inode, no
   the right contents.
 - **One cache.** `read`, `write`, and mappings use the same pages; see [Memory](#memory).
 
-`fs_check` tests files on the disk and in memory.
+- **Sticks and cards.** The crate `fat/` reads and writes FAT12, FAT16, FAT32, and exFAT, for the
+  kernel and for programs such as `mkfs.fat` and `fsck.fat`. These volumes have no journal, so the
+  order of writing protects them: a mark that the volume is in use, contents, the table of clusters,
+  and names, with a flush of the disk between them. After a power cut, clusters can be lost, but no
+  file has clusters of another one, and what was saved before stays. After a second without changes,
+  the mark goes away, so that a stick that is pulled out then is complete.
+- **Rights there.** The volumes have no owners. `mount` says whose all files are, and only the right
+  to write can change, as on Linux. There are no links, and a file cannot leave out a part: the
+  kernel writes zeros first, in small steps, and without holding up others.
+- **Slow sticks.** They have a thread and a limit of 16 MiB of their own, so that a program that
+  writes to one waits for it, and nobody else does. A volume opens before the lock of the file
+  system is taken, because reading its table can take a while.
+- **Volumes that are pulled out** give errors. `umount -l` takes away their path at once, and they
+  end when nobody has a file there any more.
+
+`fs_check` tests files on the disk and in memory, and `fat_check` those on FAT and exFAT. The tests of
+`fat/` compare a volume with a model through many changes, cut the power at any time, and repair
+random damage. They run on the host with `cargo test`, like those of `terminal/`.
 
 ## Memory
 
@@ -132,7 +149,7 @@ first three.
 | Locks | The process table and the file system have one lock each. Split them where measurements show that CPUs wait. |
 | Security | Addresses are not random. The memory of the kernel itself is not divided into code and data, so all of it can be written and run. There are no measures against attacks such as Spectre and Meltdown. |
 | Rights | A process is root or it is not: no capabilities, ACLs, extended attributes, or `/etc/gshadow`. |
-| Other volumes | Only the volume with the system gets a journal. After a power cut, others can have lost blocks, which only `e2fsck` on another system repairs. |
+| Other volumes | Only the volume with the system gets a journal. After a power cut, others with ext2 can have lost blocks, which only `e2fsck` on another system repairs. ext4 and NTFS cannot be read. |
 | Signals | No real-time signals. |
 | Debugging | No `ptrace`, and no log of the kernel that programs can read. |
 | Network | No IPv6. Split packets are ignored. TCP has no selective acknowledgments or keep-alive. |

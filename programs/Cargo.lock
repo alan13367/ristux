@@ -1922,6 +1922,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ristux-fat"
+version = "0.1.0"
+
+[[package]]
 name = "ristux-git"
 version = "0.1.0"
 dependencies = [
@@ -1948,7 +1952,9 @@ dependencies = [
  "lzma-rust2",
  "memchr",
  "pulldown-cmark",
+ "ristux-fat",
  "ristux-regex",
+ "ristux-volumes",
  "rustc-demangle",
  "rustls",
  "rustls-graviola",
@@ -1987,6 +1993,7 @@ dependencies = [
  "libc",
  "qrcodegen",
  "ristux-toolkit",
+ "ristux-volumes",
 ]
 
 [[package]]
@@ -2038,6 +2045,10 @@ dependencies = [
  "ristux-settings",
  "ristux-window",
 ]
+
+[[package]]
+name = "ristux-volumes"
+version = "0.1.0"
 
 [[package]]
 name = "ristux-window"

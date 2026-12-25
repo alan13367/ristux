@@ -33,6 +33,7 @@ file /bin/tmux_check testdata/tmux.sh
 file /bin/services_check testdata/services.sh
 file /bin/clock_check testdata/clock.sh
 file /bin/ip_check testdata/ip.sh
+file /bin/volumes_check testdata/volumes.sh
 file /bin/power_cut_work testdata/power-cuts.sh
 file /bin/edit ../build/userland/edit.elf
 file /bin/vi ../build/userland/edit.elf
@@ -41,8 +42,6 @@ file /bin/seat ../build/userland/seat.elf
 file /bin/fdisk ../build/userland/fdisk.elf
 file /bin/loopback_check ../build/userland/loopback_check.elf
 file /bin/make ../build/userland/make.elf
-file /bin/mount ../build/userland/mount.elf
-file /bin/umount ../build/userland/umount.elf
 file /bin/loadkeys ../build/userland/loadkeys.elf
 file /bin/ip ../build/programs/out/ip
 link /bin/ifup ip
@@ -79,6 +78,7 @@ file /bin/sys_check ../build/userland/sys_check.elf
 file /bin/break_check ../build/userland/break_check.elf
 file /bin/perm_check ../build/userland/perm_check.elf
 file /bin/disk_check ../build/userland/disk_check.elf
+file /bin/fat_check ../build/userland/fat_check.elf
 file /bin/su ../build/userland/su.elf
 file /bin/sudo ../build/userland/sudo.elf
 file /bin/passwd ../build/userland/passwd.elf
@@ -114,6 +114,8 @@ file /bin/systemctl ../build/programs/out/systemctl
 link /bin/journalctl systemctl
 link /bin/logger systemctl
 link /bin/service systemctl
+file /usr/lib/systemd/system/volumes.service share/systemd/volumes.service
+link /etc/systemd/system/multi-user.target.wants/volumes.service /usr/lib/systemd/system/volumes.service
 file /usr/lib/systemd/system/updates.service share/systemd/updates.service
 link /etc/systemd/system/multi-user.target.wants/updates.service /usr/lib/systemd/system/updates.service
 file /usr/lib/systemd/system/timesync.service share/systemd/timesync.service
@@ -186,6 +188,22 @@ link /bin/top small
 link /bin/tree small
 link /bin/watch small
 file /bin/tar ../build/programs/out/tar
+file /bin/volumes ../build/programs/out/volumes
+link /bin/fsck volumes
+link /bin/fsck.exfat volumes
+link /bin/fsck.fat volumes
+link /bin/fsck.msdos volumes
+link /bin/fsck.vfat volumes
+link /bin/mkdosfs volumes
+link /bin/mkfs volumes
+link /bin/mkfs.exfat volumes
+link /bin/mkfs.fat volumes
+link /bin/mkfs.msdos volumes
+link /bin/mkfs.vfat volumes
+link /bin/mount volumes
+link /bin/umount volumes
+link /bin/eject volumes
+link /bin/udisksctl volumes
 file /bin/sandbox ../build/programs/out/sandbox
 file /bin/linux ../build/programs/out/linux
 file /bin/time ../build/programs/out/time

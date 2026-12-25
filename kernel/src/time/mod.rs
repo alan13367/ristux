@@ -196,6 +196,11 @@ pub fn save_to_hardware() {
     }
 }
 
+/// What the clock of the hardware is ahead of UTC, in seconds.
+pub fn hardware_ahead() -> i64 {
+    HARDWARE_AHEAD.load(Ordering::Relaxed)
+}
+
 /// Says that the hardware has a local time, which is ahead of UTC by some seconds.
 pub fn keep_hardware_ahead(seconds: i64) {
     HARDWARE_AHEAD.store(seconds, Ordering::Relaxed);

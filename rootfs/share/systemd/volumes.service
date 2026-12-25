@@ -1,0 +1,10 @@
+[Unit]
+Description=Opens sticks and memory cards
+
+[Service]
+ExecStart=/bin/volumes serve
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

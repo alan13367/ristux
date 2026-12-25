@@ -314,7 +314,7 @@ pub fn make_room() -> bool {
         return true;
     }
     // With only a few pages, the programs would lose at once what they need next.
-    let has_changes = || page_cache::stats().dirty > 0 || fs::waiting_blocks() > 0;
+    let has_changes = || page_cache::stats().dirty > 0 || fs::waiting_pages() > 0;
     if release() < 2 * ENOUGH && has_changes() && fs::write_changes().is_ok() {
         release();
     }

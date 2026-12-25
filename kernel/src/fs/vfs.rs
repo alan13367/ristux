@@ -28,6 +28,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use super::{
     efivars::{self, EfiVars},
     ext2::Ext2Fs,
+    fat::{self, FatFs},
     memfs::MemFs,
     node::{
         BlockDevice, DeviceKind, DirectoryEntry, FsResult, Ino, NAME_MAX, NewContent, NewNode,
@@ -159,10 +160,30 @@ struct Mount {
     kind: &'static str,
     /// The part of the disk that it uses.
     device: Option<BlockDevice>,
+    is_read_only: bool,
+    /// Programs do not get the rights of their owner.
+    ignores_setuid: bool,
+    /// Nothing there can be started.
+    forbids_programs: bool,
+    /// What else was asked for, as `/proc/mounts` shows it.
+    options: String,
+    /// No path leads there any more. It goes away once nobody has a file open.
+    is_detached: bool,
+}
+
+/// What `mount` can ask for.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MountOptions<'a> {
+    pub is_read_only: bool,
+    pub ignores_setuid: bool,
+    pub forbids_programs: bool,
+    /// For the volume, such as `uid=1000,umask=077`.
+    pub data: &'a str,
 }
 
 enum Volume {
     Ext2(Box<Ext2Fs>),
+    Fat(Box<FatFs>),
     Memory(MemFs),
     Firmware(EfiVars),
     Proc,
@@ -372,6 +393,7 @@ macro_rules! volume {
     ($self:expr, $fs:ident => $call:expr, $proc:expr) => {
         match $self {
             Volume::Ext2($fs) => $call,
+            Volume::Fat($fs) => $call,
             Volume::Memory($fs) => $call,
             Volume::Firmware($fs) => $call,
             Volume::Proc => $proc,
@@ -488,12 +510,13 @@ impl Volume {
 
     /// The files that were deleted since the last call.
     fn take_deleted(&mut self) -> Vec<Ino> {
-        volume!(self, fs => core::mem::take(&mut fs.deleted), Vec::new())
+        volume!(self, fs => fs.take_deleted(), Vec::new())
     }
 
     fn sync(&mut self, clean: bool) -> FsResult<()> {
         match self {
             Self::Ext2(fs) => fs.sync(clean),
+            Self::Fat(fs) => fs.sync(clean),
             Self::Memory(_) | Self::Firmware(_) | Self::Proc => Ok(()),
         }
     }
@@ -546,6 +569,14 @@ impl Vfs {
             .and_then(Option::as_mut)
             .map(|mount| &mut mount.volume)
             .ok_or(VfsError::NotFound)
+    }
+
+    /// The same for something that changes what is on the volume.
+    fn volume_to_change(&mut self, node: NodeRef) -> FsResult<&mut Volume> {
+        match self.mount_ref(node.mount)?.is_read_only {
+            true => Err(VfsError::ReadOnly),
+            false => self.volume_mut(node),
+        }
     }
 
     fn add_mount(&mut self, mut mount: Mount) -> NodeRef {
@@ -628,7 +659,8 @@ impl Vfs {
         if is_used { Err(VfsError::Busy) } else { Ok(()) }
     }
 
-    fn unmount(&mut self, target: At) -> FsResult<()> {
+    /// With `detaches`, files that are open stay so.
+    fn unmount(&mut self, target: At, detaches: bool) -> FsResult<()> {
         let node = self.find(target, true, Credentials::root())?;
         if !self.is_mount_root(node) {
             return Err(VfsError::Invalid);
@@ -638,19 +670,45 @@ impl Vfs {
                 .covers
                 .is_some_and(|covers| covers.mount == node.mount)
         });
-        if node == self.root || contains_mount || self.volume(node)?.is_in_use() {
+        let is_in_use = self.volume(node)?.is_in_use();
+        if node == self.root || contains_mount || is_in_use && !detaches {
             return Err(VfsError::Busy);
         }
-        let device = self.mounts[node.mount]
-            .as_ref()
-            .and_then(|mount| mount.device);
-        // What was not saved before a disk was unplugged is lost.
-        if device.is_none_or(|device| device.disk().is_ok()) {
-            self.write_back_all(Some(node.mount))?;
-            self.volume_mut(node)?.sync(true)?;
+        if is_in_use && let Some(mount) = &mut self.mounts[node.mount] {
+            mount.covers = None;
+            mount.is_detached = true;
+            saving::note_detached();
+            return Ok(());
         }
-        self.remove_mount(node.mount);
+        self.close_mount(node.mount)
+    }
+
+    /// Saves what is on a volume that nobody uses, and forgets it.
+    fn close_mount(&mut self, index: usize) -> FsResult<()> {
+        let Some(mount) = &self.mounts[index] else {
+            return Ok(());
+        };
+        // What was not saved before a disk was unplugged is lost.
+        if mount.device.is_none_or(|device| device.disk().is_ok()) {
+            self.write_back_all(Some(index))?;
+            if let Some(mount) = &mut self.mounts[index] {
+                mount.volume.sync(true)?;
+            }
+        }
+        self.remove_mount(index);
         Ok(())
+    }
+
+    /// Closes the volumes to which no path leads, and that nobody uses any more.
+    fn close_detached(&mut self) {
+        for index in 0..self.mounts.len() {
+            let is_over = |mount: &Mount| mount.is_detached && !mount.volume.is_in_use();
+            let is_over = self.mounts[index].as_ref().is_some_and(is_over);
+            if is_over && !self.is_saving(Some(index)) && self.close_mount(index).is_err() {
+                // There is nobody whom this could help.
+                self.remove_mount(index);
+            }
+        }
     }
 
     fn remove_mount(&mut self, index: usize) {
@@ -677,6 +735,7 @@ impl Vfs {
             mounts
                 .filter(move |(index, _)| Some(*index) != nameless)
                 .filter_map(|(index, mount)| Some((index, mount.as_ref()?)))
+                .filter(|(_, mount)| !mount.is_detached)
         };
         for (index, mount) in mounts()
             .filter(is_root)
@@ -685,13 +744,36 @@ impl Vfs {
             let Mount {
                 source, path, kind, ..
             } = mount;
+            // A space would end the field.
+            let path = path.replace('\\', "\\134").replace(' ', "\\040");
+            let access = if mount.is_read_only { "ro" } else { "rw" };
+            let mut options = String::from(access);
+            for (name, is_set) in [
+                ("nosuid", mount.ignores_setuid),
+                ("noexec", mount.forbids_programs),
+            ] {
+                if is_set {
+                    options = options + "," + name;
+                }
+            }
+            let own = match &*mount.options {
+                "" => String::from(access),
+                own => format!("{access},{own}"),
+            };
             text += &match list {
-                MountList::Short => format!("{source} {path} {kind} rw 0 0\n"),
+                MountList::Short if mount.options.is_empty() => {
+                    format!("{source} {path} {kind} {options} 0 0\n")
+                }
+                MountList::Short => {
+                    format!("{source} {path} {kind} {options},{} 0 0\n", mount.options)
+                }
                 MountList::Full => {
                     // The number of the mount is also that of its device.
                     let number = index + 1;
                     let parent = mount.covers.map_or(0, |below| below.mount as usize + 1);
-                    format!("{number} {parent} 0:{number} / {path} rw - {kind} {source} rw\n")
+                    format!(
+                        "{number} {parent} 0:{number} / {path} {options} - {kind} {source} {own}\n"
+                    )
                 }
             };
         }
@@ -1198,6 +1280,9 @@ impl Vfs {
             NodeKind::Fifo | NodeKind::File | NodeKind::Device(_) => {}
         }
         let changes = options.write || options.truncate;
+        if changes && info.kind == NodeKind::File && self.is_read_only(node) {
+            return Err(VfsError::ReadOnly);
+        }
         if changes && !place.reach.allows(fences::WRITE) {
             return Err(VfsError::ReadOnly);
         }
@@ -1273,6 +1358,12 @@ impl Vfs {
             is_below,
             ..OpenFile::new(object, options.append)
         }))
+    }
+
+    /// Whether a file is on a volume that nobody may change.
+    fn is_read_only(&self, node: NodeRef) -> bool {
+        let mount = self.mount_ref(self.storage(node).mount);
+        mount.is_ok_and(|mount| mount.is_read_only)
     }
 
     /// Opens a named pipe. `File::has_peer` says when the other end is open too.
@@ -2248,6 +2339,11 @@ fn memory_mount(source: &str, mode: u16) -> Mount {
             _ => "tmpfs",
         },
         device: None,
+        is_read_only: false,
+        ignores_setuid: false,
+        forbids_programs: false,
+        options: String::new(),
+        is_detached: false,
     }
 }
 
@@ -2265,6 +2361,7 @@ fn with_vfs<T>(f: impl FnOnce(&mut Vfs) -> T) -> T {
     let result = f(vfs);
     vfs.settle();
     vfs.forget_deleted();
+    saving::announce(vfs);
     if let Some((id, before)) = counted {
         let after = vfs.used();
         id.add_files(after.0 - before.0, after.1 - before.1);
@@ -2305,11 +2402,9 @@ fn set_up(vfs: &mut Vfs, initrd: &Initrd) -> FsResult<()> {
     let proc = Mount {
         id: 0,
         volume: Volume::Proc,
-        covers: None,
-        path: String::new(),
         source: String::from("proc"),
         kind: "proc",
-        device: None,
+        ..memory_mount("proc", 0o555)
     };
     vfs.mount("/proc".into(), proc)?;
     vfs.nameless = Some(vfs.add_mount(memory_mount("memfd", 0o700)));
@@ -2404,20 +2499,102 @@ fn ext2_mount(vfs: &Vfs, source: &str, is_root: bool) -> FsResult<Mount> {
     let (start, count) = (device.start_sector, device.sector_count);
     let fs = Ext2Fs::mount(device.disk()?, start, count, is_root)?;
     Ok(Mount {
-        id: 0,
         volume: Volume::Ext2(Box::new(fs)),
-        covers: None,
-        path: String::from("/"),
         source: String::from(source),
         kind: "ext2",
         device: Some(device),
+        ..memory_mount("tmpfs", 0o755)
+    })
+}
+
+/// Reads the options of FAT, such as `uid=1000,umask=077`.
+fn fat_rights(options: &MountOptions) -> FsResult<fat::Rights> {
+    let mut rights = fat::Rights {
+        owner: security::ROOT_UID,
+        group: security::ROOT_GID,
+        file_mask: 0o022,
+        directory_mask: 0o022,
+        ahead: crate::time::hardware_ahead(),
+        is_read_only: options.is_read_only,
+    };
+    for option in options.data.split(',').filter(|option| !option.is_empty()) {
+        let (name, value) = option.split_once('=').unwrap_or((option, ""));
+        let number = |radix| u32::from_str_radix(value, radix).map_err(|_| VfsError::Invalid);
+        let mask = || match number(8)? {
+            mask @ 0..=0o777 => Ok(mask as u16),
+            _ => Err(VfsError::Invalid),
+        };
+        match name {
+            "uid" => rights.owner = number(10)?,
+            "gid" => rights.group = number(10)?,
+            "umask" => (rights.file_mask, rights.directory_mask) = (mask()?, mask()?),
+            "fmask" => rights.file_mask = mask()?,
+            "dmask" => rights.directory_mask = mask()?,
+            // The minutes that the local time is ahead of UTC.
+            "time_offset" => {
+                let minutes = value.parse().map_err(|_| VfsError::Invalid)?;
+                match minutes {
+                    -1440i64..=1440 => rights.ahead = minutes * 60,
+                    _ => return Err(VfsError::Invalid),
+                }
+            }
+            // What these ask for is always so.
+            "utf8" | "iocharset" | "codepage" | "shortname" | "flush" | "errors" => {}
+            _ => return Err(VfsError::Invalid),
+        }
+    }
+    Ok(rights)
+}
+
+/// Opens a volume of FAT without stopping others, because a large one takes a while.
+fn fat_mount(source: &str, kind: &str, options: &MountOptions) -> FsResult<Mount> {
+    let rights = fat_rights(options)?;
+    let device = with_vfs(|vfs| {
+        let device = vfs.block_device(source)?;
+        vfs.check_device_unused(device)?;
+        Ok::<_, VfsError>(device)
+    })?;
+    let (start, count) = (device.start_sector, device.sector_count);
+    let fs = FatFs::mount(device.disk()?, start, count, rights)?;
+    let found = fs.kind();
+    if (found == "exfat") != (kind == "exfat") {
+        return Err(VfsError::Invalid);
+    }
+    let fat::Rights {
+        owner,
+        group,
+        file_mask,
+        directory_mask,
+        ..
+    } = rights;
+    Ok(Mount {
+        volume: Volume::Fat(Box::new(fs)),
+        source: String::from(source),
+        kind: found,
+        device: Some(device),
+        options: format!(
+            "uid={owner},gid={group},fmask={file_mask:04o},dmask={directory_mask:04o}"
+        ),
+        ..memory_mount("tmpfs", 0o755)
     })
 }
 
 /// Mounts a filesystem on a directory. The caller has checked that the user may.
-pub fn mount(source: &str, target: At, kind: &str) -> FsResult<()> {
+pub fn mount(source: &str, target: At, kind: &str, options: &MountOptions) -> FsResult<()> {
+    let mut fat = match kind {
+        "vfat" | "msdos" | "exfat" => Some(fat_mount(source, kind, options)?),
+        _ if !options.data.is_empty() => return Err(VfsError::Invalid),
+        _ => None,
+    };
     with_vfs(|vfs| {
         let mount = match kind {
+            _ if let Some(mount) = fat.take() => {
+                // Somebody else can have been faster.
+                mount
+                    .device
+                    .map_or(Ok(()), |device| vfs.check_device_unused(device))?;
+                mount
+            }
             "ext2" | "ext3" => ext2_mount(vfs, source, false)?,
             "tmpfs" => memory_mount("tmpfs", 0o1777),
             "efivarfs" => Mount {
@@ -2428,11 +2605,18 @@ pub fn mount(source: &str, target: At, kind: &str) -> FsResult<()> {
             },
             _ => return Err(VfsError::NoDevice),
         };
+        let mount = Mount {
+            is_read_only: options.is_read_only,
+            ignores_setuid: options.ignores_setuid,
+            forbids_programs: options.forbids_programs,
+            ..mount
+        };
         vfs.mount(target, mount)
     })
 }
 
-pub fn unmount(target: At) -> FsResult<()> {
+/// With `detaches`, only the path goes away while files are open.
+pub fn unmount(target: At, detaches: bool) -> FsResult<()> {
     // Most of it is done without stopping others.
     let _ = saving::wait_for_changes(None);
     saving::between_savings(|vfs| {
@@ -2440,7 +2624,7 @@ pub fn unmount(target: At) -> FsResult<()> {
         let is_saving = |node: NodeRef| vfs.is_saving(Some(node.mount));
         match found.is_ok_and(is_saving) {
             true => None,
-            false => Some(vfs.unmount(target)),
+            false => Some(vfs.unmount(target, detaches)),
         }
     })
 }
@@ -2740,7 +2924,7 @@ impl File {
     fn write_to_volume(&self, at: Option<u64>, input: &[u8]) -> FsResult<usize> {
         const O_DSYNC: u32 = 0o10000;
 
-        let (count, volume, is_sync) = saving::with_space(|vfs| {
+        let (count, volume, is_sync) = self.without_gaps(|vfs| {
             let count = vfs.write(self, at, input)?;
             let file = vfs.file(self)?;
             let is_sync = file.flags & O_DSYNC != 0;
@@ -2749,16 +2933,17 @@ impl File {
                     if is_sync {
                         vfs.sync_file(node)?;
                     }
-                    Some(vfs.mount_ref(node.mount)?.id)
+                    let mount = vfs.mount_ref(node.mount)?;
+                    Some((mount.id, matches!(mount.volume, Volume::Fat(_))))
                 }
                 _ => None,
             };
             Ok((count, volume, is_sync))
         })?;
-        if volume.is_some() {
+        if let Some((volume, is_fat)) = volume {
             match is_sync {
-                true => saving::wait_for_changes(volume)?,
-                false => saving::wait_for_room(),
+                true => saving::wait_for_changes(Some(volume))?,
+                false => saving::wait_for_room(is_fat),
             }
         }
         Ok(count)
@@ -2788,7 +2973,27 @@ impl File {
     }
 
     pub fn truncate(&self, size: u64) -> FsResult<()> {
-        saving::with_space(|vfs| vfs.truncate(self, size))
+        self.without_gaps(|vfs| vfs.truncate(self, size))
+    }
+
+    /// Repeats something once what is missing before it in the file has been written, on volumes
+    /// that cannot leave out a part of a file.
+    fn without_gaps<T>(&self, mut f: impl FnMut(&mut Vfs) -> FsResult<T>) -> FsResult<T> {
+        loop {
+            let end = match saving::with_space(&mut f) {
+                Err(VfsError::Gap(end)) => end,
+                result => return result,
+            };
+            // With pauses, in which others can use the files, and the disk can follow.
+            let mut position = 0;
+            while position < end {
+                position = saving::with_space(|vfs| vfs.reserve(self, position, end, false))?;
+                saving::wait_for_room(true);
+                if process::must_end() {
+                    return Err(VfsError::WouldBlock);
+                }
+            }
+        }
     }
 
     /// Makes sure that the file survives a power cut.

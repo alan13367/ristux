@@ -61,7 +61,7 @@ USERLAND_RS_SRC := \
 	$(wildcard userland/src/*.rs) \
 	$(wildcard userland/src/bin/*.rs) \
 	targets/x86_64-unknown-ristux.json
-USERLAND_RS_BINS := init sh cat echo mount umount loadkeys login seat fdisk fs_check disk_check perm_check proc_check sandbox_check filter_check ipc_check tty_check input_check display_check sound_check net_check mem_check sys_check break_check su sudo passwd users shutdown loopback_check pty_shell_check sig_demo edit ansi_demo ar pkgconf make toolchain rustc cargo rustdoc ristux_ld rust_host_probe rustc_metadata_probe ls pwd udp
+USERLAND_RS_BINS := init sh cat echo loadkeys login seat fdisk fs_check disk_check fat_check perm_check proc_check sandbox_check filter_check ipc_check tty_check input_check display_check sound_check net_check mem_check sys_check break_check su sudo passwd users shutdown loopback_check pty_shell_check sig_demo edit ansi_demo ar pkgconf make toolchain rustc cargo rustdoc ristux_ld rust_host_probe rustc_metadata_probe ls pwd udp
 USERLAND_RS_STAMP := build/userland/.rust-stamp
 ROOTFS_BUILDER := build/build_rootfs
 EXT2_DISK_BUILDER := build/build_ext2_disk

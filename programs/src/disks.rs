@@ -256,14 +256,20 @@ fn serial(number: u64) -> String {
     format!("{:04X}-{:04X}", number >> 16, number & 0xffff)
 }
 
+/// The label, which is in the first directory.
+fn label(file: &File) -> Option<String> {
+    let volume = crate::fat::open(file.try_clone().ok()?)?;
+    volume.label().ok()?
+}
+
 fn exfat(file: &File) -> Option<Content> {
     let block = Bytes::read(file, 0, 512)?;
     block.has(3, b"EXFAT   ").then(|| Content {
         kind: "exfat".to_owned(),
         version: format!("{}.{}", block.0[105], block.0[104]),
         uuid: serial(block.little(100, 4)),
+        label: label(file).unwrap_or_default(),
         block_size: 1u32.checked_shl(block.0[108].into()),
-        ..Content::default()
     })
 }
 

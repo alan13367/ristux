@@ -58,9 +58,8 @@ matters to some.
 
 | Gap | Weight | What it takes |
 | --- | --- | --- |
-| Only ext2 and ext3 can be mounted | Blocks | FAT and exFAT, because USB sticks and cards have them; then reading ext4 and NTFS |
-| Sticks do not open by themselves | Hurts | A service that mounts them, and a button to remove them |
-| No check or repair of a volume | Hurts | An own `fsck`. Today it needs another system. |
+| No ext4 and NTFS | Hurts | Reading them, for the disks of other systems |
+| No check or repair of ext2 | Hurts | An own `fsck.ext2`. Today it needs another system. FAT and exFAT have one. |
 | No encryption | Hurts, above all on laptops | Encrypted partitions, and a page in the installer |
 | No swap, backups, or snapshots | Later | |
 
@@ -123,7 +122,8 @@ with a check that can be run.
    and goes back when the new one does not start, a reminder for Firefox, and a clock that is right.
    *Check:* an installed system goes from one version to the next without losing files, and a broken
    version ends in the old one.
-2. **Sticks and cards.** FAT and exFAT, mounted by themselves on the desktop, and an own `fsck`.
+2. **Sticks and cards.** FAT and exFAT, mounted by themselves on the desktop, are done. An own `fsck`
+   for ext2 is not.
    *Check:* files go to and from a computer with Windows on a stick, and pulling it out harms nothing
    that was saved.
 3. **Rust projects.** Unwinding, HTTPS in Cargo, and common crates.

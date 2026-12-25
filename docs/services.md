@@ -27,6 +27,28 @@ Everybody can ask the manager through `/run/services.sock` how services are, but
 change something. Sandboxes do not get this socket, since the services run outside of
 them.
 
+## Sticks and memory cards
+
+`volumes.service` runs `/bin/volumes serve`. It watches `/dev`, and finds volumes on what can be taken
+away: USB and cards. It leaves alone what the system runs from, the stick that it was started from,
+and partitions of boot loaders.
+
+- **Opening.** A volume opens by itself while a program of a user watches, which the panel of the
+  desktop does all the time and `udisksctl monitor` on a console. Then it is at `/media/USER/NAME`,
+  its files belong to this user, and programs on it get no more rights (`nosuid`). Without anybody
+  there, nothing opens. `mount /dev/sdb1`, `udisksctl mount -b /dev/sdb1`, and a click in Files open
+  it, too.
+- **Closing.** The button in Files, `eject`, and `umount` save everything first. If a program still
+  uses the volume, the message says which one. What was pulled out without that disappears, and the
+  panel says so.
+- **Who may.** The socket `/run/volumes` takes requests of everybody, and the kernel says who that
+  is. Only root and people with a desktop or on a console of the computer can open and close.
+- **No tricks.** The directory `/media/USER` belongs to root, so nobody can put a link where the
+  service mounts something, and a label cannot lead to another directory.
+
+The crate `programs/volumes` has the few lines that programs need to talk to it. The scenario
+`automount` plugs sticks in and pulls them out.
+
 ## The time
 
 `timesync.service` is `timedatectl --service` (`programs/src/bin/timedatectl`). It asks a server of

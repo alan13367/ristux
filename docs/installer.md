@@ -53,7 +53,7 @@ not needed.
   for the disk whose name was typed.
 - `ristux-setup` is in `programs/`, with the standard library, so it shares code with
   other commands: `devices.rs` with `lspci`, `disks.rs` with `lsblk`, and `fat.rs`, which reads
-  the EFI system partition, where the boot files of other systems have their names.
+  the EFI system partition with the crate `fat/`. The boot files of other systems have their names there.
 - The pages are data: a title, a text, and fields. One loop in `pages.rs` draws and handles
   them all. Only `screen.rs` knows the terminal, so pages can be tested without one.
 - `userland/src/disk_install/` writes the disk: GPT, GRUB for UEFI and BIOS, ext2 that fills

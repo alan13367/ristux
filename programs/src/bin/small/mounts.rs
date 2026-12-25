@@ -5,6 +5,7 @@ use std::fs;
 use ristux_programs::{
     args::{Found, Known},
     format::width_of,
+    volumes::{self, Mount},
 };
 use serde_json::{Map, Value, json};
 
@@ -66,39 +67,6 @@ const COLUMNS: [&str; 8] = [
     "TARGET", "SOURCE", "FSTYPE", "OPTIONS", "SIZE", "USED", "AVAIL", "USE%",
 ];
 
-struct Mount {
-    source: String,
-    target: String,
-    kind: String,
-    options: String,
-}
-
-/// Names in `/proc/mounts` have some letters as octal numbers.
-fn unescape(text: &str) -> String {
-    let codes = [
-        ("\\040", " "),
-        ("\\011", "\t"),
-        ("\\012", "\n"),
-        ("\\134", "\\"),
-    ];
-    codes.iter().fold(text.to_owned(), |text, (code, letter)| {
-        text.replace(code, letter)
-    })
-}
-
-fn parse(text: &str) -> Vec<Mount> {
-    let mounts = text.lines().filter_map(|line| {
-        let mut fields = line.split(' ').map(unescape);
-        Some(Mount {
-            source: fields.next()?,
-            target: fields.next()?,
-            kind: fields.next()?,
-            options: fields.next()?,
-        })
-    });
-    mounts.collect()
-}
-
 /// Whether a path is a directory or something in it.
 fn is_below(path: &str, directory: &str) -> bool {
     let rest = path.strip_prefix(directory.trim_end_matches('/'));
@@ -131,7 +99,12 @@ fn parents(mounts: &[Mount]) -> Vec<Option<usize>> {
     mounts.iter().enumerate().map(parent).collect()
 }
 
-impl Mount {
+trait Columns {
+    fn value(&self, column: &str, in_bytes: bool) -> String;
+    fn to_json(&self, columns: &[&str], in_bytes: bool) -> Map<String, Value>;
+}
+
+impl Columns for Mount {
     fn value(&self, column: &str, in_bytes: bool) -> String {
         let space = || space(&self.target).filter(|space| space[0] != 0);
         let size = |index: usize| match (space(), in_bytes) {
@@ -250,7 +223,7 @@ pub fn findmnt() -> Outcome {
         columns.push(*known.ok_or_else(|| (1, format!("unknown column: {name}")))?);
     }
     let text = fs::read_to_string("/proc/mounts").map_err(|err| (1, err.to_string()))?;
-    let mut mounts = parse(&text);
+    let mut mounts = volumes::parse(&text);
     let real = |path: &str| match fs::canonicalize(path) {
         Ok(real) => real.to_string_lossy().into_owned(),
         Err(_) => path.to_owned(),
@@ -381,7 +354,7 @@ mod tests {
 
     #[test]
     fn mounts_make_a_tree() {
-        let mounts = parse(MOUNTS);
+        let mounts = volumes::parse(MOUNTS);
         assert_eq!(mounts[3].target, "/mnt/my disk");
         let parents = parents(&mounts);
         assert_eq!(parents, [None, Some(0), Some(0), Some(0), Some(2)]);
@@ -404,7 +377,7 @@ mod tests {
 
     #[test]
     fn files_are_on_the_nearest() {
-        let mounts = parse(MOUNTS);
+        let mounts = volumes::parse(MOUNTS);
         let on = |path: &str| place_of(&mounts, path).map(|index| &*mounts[index].target);
         assert_eq!(on("/run/user/1/x"), Some("/run/user/1"));
         assert_eq!(on("/running"), Some("/"));

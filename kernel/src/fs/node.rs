@@ -204,6 +204,11 @@ pub enum VfsError {
     NameTooLong,
     NoSpace,
     TooLarge,
+    /// What is before this place in the file has to be written first, because the volume cannot
+    /// leave it out.
+    Gap(u64),
+    /// The volume cannot do this.
+    Unsupported,
     /// Larger than the process may make a file (`RLIMIT_FSIZE`).
     OverLimit,
     OutOfMemory,
@@ -276,6 +281,8 @@ impl fmt::Display for VfsError {
             Self::IsBelow => "is below a layer",
             Self::Gone => "device was removed",
             Self::IsText(_) => "is made by the kernel",
+            Self::Gap(_) => "something before is missing",
+            Self::Unsupported => "not supported",
             Self::NoDevice => "no such device",
             Self::TextBusy => "program is in use",
             Self::Io => "input/output error",

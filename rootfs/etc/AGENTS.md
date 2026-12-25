@@ -118,6 +118,8 @@ use one, also without a network; `OPENAI_BASE_URL` and `OPENAI_API_KEY` are set 
 
 - `/tmp` is in memory and empty after a restart.
 - Changes reach the disk within five seconds, or at once with `sync`.
+- Sticks and cards are at `/media/USER/NAME` when somebody uses the desktop. `udisksctl status` lists
+  them, `udisksctl mount -b /dev/sdb1` opens one, and `eject /dev/sdb` makes it safe to pull it out.
 - Root's password and `sudo` are for the user. `sudo` asks each time.
 - The console is `/dev/tty1` to `/dev/tty6`, and the desktop is on the seventh.
   `chvt 7` or Ctrl+Alt+F7 goes there.

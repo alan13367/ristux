@@ -552,7 +552,7 @@ impl Vfs {
             let used = stats.blocks.saturating_sub(stats.blocks_free) * stats.block_size;
             match mount.volume {
                 super::Volume::Memory(_) => memory += used as i64,
-                super::Volume::Ext2(_) => disk += used as i64,
+                super::Volume::Ext2(_) | super::Volume::Fat(_) => disk += used as i64,
                 _ => {}
             }
         }

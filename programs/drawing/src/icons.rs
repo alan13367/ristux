@@ -2,7 +2,7 @@
 // Their license is in `programs/drawing/icons/LICENSE`.
 
 /// The names, and lines and curves in a square of 24. They are drawn with a pen of 2.
-pub const ICONS: [(&str, &str); 84] = [
+pub const ICONS: [(&str, &str); 85] = [
     (
         "app-window",
         "M4 4L20 4C21.1 4 22 4.9 22 6L22 18C22 19.1 21.1 20 20 20L4 20C2.9 20 2 19.1 2 18L2 6C2 4.9 2.9 4 4 4ZM14 4L14 8M18 4L18 8M2 8L22 8",
@@ -15,6 +15,7 @@ pub const ICONS: [(&str, &str); 84] = [
     ("arrow-left", "M12 19L5 12L12 5M19 12L5 12"),
     ("arrow-right", "M5 12L19 12M12 5L19 12L12 19"),
     ("arrow-up", "M5 12L12 5L19 12M12 19L12 5"),
+    ("arrow-up-from-line", "M18 9L12 3L6 9M12 3L12 17M5 21L19 21"),
     (
         "battery",
         "M22 14L22 10M4 6L16 6C17.1 6 18 6.9 18 8L18 16C18 17.1 17.1 18 16 18L4 18C2.9 18 2 17.1 2 16L2 8C2 6.9 2.9 6 4 6Z",

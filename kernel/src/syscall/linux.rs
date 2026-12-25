@@ -708,7 +708,7 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         ),
         NR_tee => files::tee(a0 as usize, a1 as usize, a2 as usize, a3 as u32),
         NR_vmsplice => files::vmsplice(a0 as usize, a1 as usize, a2 as usize, a3 as u32),
-        NR_mount => files::mount(a0 as usize, a1 as usize, a2 as usize),
+        NR_mount => files::mount(a0 as usize, a1 as usize, a2 as usize, a3, a4 as usize),
         NR_kill => signals::kill(a0 as i32 as i64, a1),
         NR_tkill => signals::tgkill(None, a0 as i32, a1),
         NR_tgkill => signals::tgkill(Some(a0 as i32), a1 as i32, a2),

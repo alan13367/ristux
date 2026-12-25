@@ -181,7 +181,6 @@ Each one works alone, has its tests, and leaves a system that can be used.
 - **Settings** for the network, users, the keyboard, date and time, and updates. Commands do these now.
 - **Programs:** an editor with windows of its own, a player for video and music, a calculator, and
   pictures of the screen. `edit` runs in a terminal.
-- **Sticks** that open by themselves when they are plugged in.
 - **For programs for Linux:** file dialogs and microphones (portals), scaling, input methods, and
   windows of X11.
 - **Letters** of East Asia, and emoji.

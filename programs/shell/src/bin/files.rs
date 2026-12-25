@@ -34,6 +34,7 @@ use ristux_toolkit::{
     title,
     window::{Held, Key, Options, Selection, Window},
 };
+use ristux_volumes::{Volume, Watch};
 
 const ROW: i32 = 34;
 /// How long letters belong together that look for a name.
@@ -96,10 +97,29 @@ enum Message {
     /// Something in the directory has changed.
     Changed,
     Stop,
+    /// Sticks came, went, or were opened.
+    Sticks,
+    /// Opens the stick with this name.
+    OpenStick(String),
+    /// Makes it possible to pull out the disk with this name.
+    Eject(String),
+}
+
+/// Where a click at the side leads.
+struct Place {
+    icon: &'static str,
+    label: String,
+    /// Nothing for a stick that is not open.
+    path: Option<PathBuf>,
+    stick: Option<Volume>,
 }
 
 /// What the thread says.
 enum News {
+    /// The service has opened a stick at this place, or has not.
+    Opened(Result<PathBuf, String>),
+    /// A stick can be pulled out, or not.
+    Ejected(String, Result<(), String>),
     Total(u64),
     Done(u64),
     Problem(Problem),
@@ -147,7 +167,10 @@ struct Files {
     watcher: Option<Watcher>,
     search: (String, Instant),
     programs: Vec<Application>,
-    places: Vec<(&'static str, String, PathBuf)>,
+    places: Vec<Place>,
+    /// What the service for sticks says, if it runs.
+    watch: Option<Watch>,
+    sticks: Vec<Volume>,
     now: Time,
 }
 
@@ -236,10 +259,16 @@ fn sort(entries: &mut [Entry], (order, is_backwards): (Order, bool)) {
 }
 
 /// The places at the side: those of the user, and all disks.
-fn find_places() -> Vec<(&'static str, String, PathBuf)> {
+fn find_places(sticks: &[Volume]) -> Vec<Place> {
     let mut places = Vec::new();
+    let place = |icon, label: String, path: PathBuf| Place {
+        icon,
+        label,
+        path: Some(path),
+        stick: None,
+    };
     if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        places.push(("house", "Home".into(), home.clone()));
+        places.push(place("house", "Home".into(), home.clone()));
         let own = [
             ("app-window", "Desktop"),
             ("file-text", "Documents"),
@@ -250,11 +279,11 @@ fn find_places() -> Vec<(&'static str, String, PathBuf)> {
         for (icon, name) in own {
             let path = home.join(name);
             if path.is_dir() {
-                places.push((icon, name.into(), path));
+                places.push(place(icon, name.into(), path));
             }
         }
     }
-    places.push(("hard-drive", "System".into(), "/".into()));
+    places.push(place("hard-drive", "System".into(), "/".into()));
     let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
     for mount in mounts.lines() {
         let mut words = mount.split(' ');
@@ -263,12 +292,21 @@ fn find_places() -> Vec<(&'static str, String, PathBuf)> {
             && !matches!(path, "/" | "/boot" | "/boot/efi")
         {
             let path = PathBuf::from(path.replace("\\040", " "));
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            places.push(("usb", name.into_owned(), path.clone()));
+            let is_stick = |stick: &Volume| stick.place.as_ref() == Some(&path);
+            if !sticks.iter().any(is_stick) {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                places.push(place("usb", name.into_owned(), path.clone()));
+            }
         }
     }
+    places.extend(sticks.iter().map(|stick| Place {
+        icon: "usb",
+        label: stick.title.clone(),
+        path: stick.place.clone(),
+        stick: Some(stick.clone()),
+    }));
     if let Some(trash) = work::trash() {
-        places.push(("trash-2", "Trash".into(), trash.join("files")));
+        places.push(place("trash-2", "Trash".into(), trash.join("files")));
     }
     places
 }
@@ -298,7 +336,9 @@ impl Files {
             watcher: None,
             search: (String::new(), Instant::now()),
             programs: applications::with_hidden(),
-            places: find_places(),
+            places: find_places(&[]),
+            watch: Watch::new().ok(),
+            sticks: Vec::new(),
             now: Time::now(),
         };
         if !files.show(directory) {
@@ -478,6 +518,71 @@ impl Files {
         });
     }
 
+    /// The service has news about sticks.
+    fn look_at_sticks(&mut self) {
+        match self.watch.as_mut().map(Watch::news) {
+            Some(Ok(Some(sticks))) => {
+                self.sticks = sticks;
+                self.places = find_places(&self.sticks);
+                if !self.directory.is_dir() {
+                    self.reload();
+                }
+            }
+            // The service has ended.
+            Some(Err(_)) => {
+                self.watch = None;
+                self.sticks.clear();
+                self.places = find_places(&[]);
+            }
+            _ => {}
+        }
+    }
+
+    /// Asks the service for something, which can take a while.
+    fn ask(&self, work: impl FnOnce() -> News + Send + 'static) {
+        let Ok(bell) = self.bell.1.try_clone() else {
+            return;
+        };
+        let news = self.news.0.clone();
+        thread::spawn(move || {
+            let _ = news.send(work());
+            let _ = io::Write::write_all(&mut &bell, b".");
+        });
+    }
+
+    fn open_stick(&mut self, name: String) {
+        self.problem = None;
+        self.ask(move || {
+            let result = ristux_volumes::ask("mount", &name);
+            let result = result.unwrap_or_else(|error| Err(error.to_string()));
+            News::Opened(result.map(PathBuf::from))
+        });
+    }
+
+    fn eject(&mut self, disk: String) {
+        let sticks = || self.sticks.iter().filter(|stick| stick.disk == disk);
+        let titles: Vec<&str> = sticks().map(|stick| &*stick.title).collect();
+        let title = titles.join(" and ");
+        let is_here = |place: &PathBuf| self.directory.starts_with(place);
+        let is_here = sticks().any(|stick| stick.place.as_ref().is_some_and(is_here));
+        // What this window shows would be in use.
+        if is_here && !self.leave() {
+            return;
+        }
+        self.problem = Some(format!("Saving everything on {title}…"));
+        self.ask(move || {
+            let result = ristux_volumes::ask("eject", &disk);
+            let result = result.unwrap_or_else(|error| Err(error.to_string()));
+            News::Ejected(title, result.map(|_| ()))
+        });
+    }
+
+    /// Goes home.
+    fn leave(&mut self) -> bool {
+        let home = env::var_os("HOME").map_or_else(|| "/".into(), PathBuf::from);
+        self.show(home) || self.show("/".into())
+    }
+
     /// Files were pulled to a directory.
     fn drop(&mut self, target: PathBuf, mut paths: Vec<PathBuf>, is_move: bool) {
         if self.question.is_some() {
@@ -503,6 +608,14 @@ impl Files {
         while matches!(io::Read::read(&mut &self.bell.0, &mut bytes), Ok(1..)) {}
         while let Ok(news) = self.news.1.try_recv() {
             match news {
+                News::Opened(Ok(place)) => self.go(place),
+                News::Opened(Err(problem)) => self.problem = Some(problem),
+                News::Ejected(name, result) => {
+                    self.problem = Some(match result {
+                        Ok(()) => format!("{name} can be pulled out now"),
+                        Err(problem) => format!("{name} is still needed: {problem}"),
+                    });
+                }
                 News::Total(total) => {
                     if let Some(busy) = &mut self.busy {
                         busy.total = total;
@@ -680,19 +793,37 @@ impl Files {
     }
 
     fn side(&self) -> Element<Message> {
-        let places = self.places.iter().map(|(name, label, path)| {
-            let place = row([icon(name, 18), text(&**label).wide()])
+        let places = self.places.iter().map(|place| {
+            let label = text(&*place.label).wide();
+            let mut parts = vec![icon(place.icon, 18), label];
+            if let Some(Volume {
+                disk,
+                place: Some(_),
+                ..
+            }) = &place.stick
+            {
+                let button = icon_button("arrow-up-from-line", Message::Eject(disk.clone()));
+                parts.push(button.size(26, 26).name("eject"));
+            }
+            let row = row(parts)
                 .gap(12)
                 .wide()
                 .height(Length::Fixed(36))
                 .padding(0, 12)
-                .radius(8)
-                .on_click(Message::Go(path.clone()))
-                .on_files(dropped_in(path.clone()));
-            if *path == self.directory {
-                place.fill(Paint::Chosen)
-            } else {
-                place
+                .radius(8);
+            match (&place.path, &place.stick) {
+                (Some(path), _) => {
+                    let row = row
+                        .on_click(Message::Go(path.clone()))
+                        .on_files(dropped_in(path.clone()));
+                    if *path == self.directory {
+                        row.fill(Paint::Chosen)
+                    } else {
+                        row
+                    }
+                }
+                (_, Some(stick)) => row.on_click(Message::OpenStick(stick.name.clone())),
+                _ => row,
             }
         });
         column(places)
@@ -1031,7 +1162,7 @@ impl Program for Files {
                 }
             }
             Message::Reload => {
-                self.places = find_places();
+                self.places = find_places(&self.sticks);
                 self.problem = None;
                 self.reload();
             }
@@ -1157,6 +1288,9 @@ impl Program for Files {
                     self.reload();
                 }
             }
+            Message::Sticks => self.look_at_sticks(),
+            Message::OpenStick(name) => self.open_stick(name),
+            Message::Eject(disk) => self.eject(disk),
             Message::Stop => {
                 if let Some(busy) = &self.busy {
                     busy.stop.store(true, Ordering::Relaxed);
@@ -1219,11 +1353,13 @@ impl Program for Files {
     }
 
     fn files(&self) -> Vec<(BorrowedFd<'_>, Message)> {
+        let watch = self.watch.iter();
         let watcher = self.watcher.iter();
         let watcher = watcher.map(|watcher| (watcher.as_fd(), Message::Changed));
         [(self.bell.0.as_fd(), Message::News)]
             .into_iter()
             .chain(watcher)
+            .chain(watch.map(|watch| (watch.as_fd(), Message::Sticks)))
             .collect()
     }
 }
