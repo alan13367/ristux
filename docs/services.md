@@ -27,6 +27,20 @@ Everybody can ask the manager through `/run/services.sock` how services are, but
 change something. Sandboxes do not get this socket, since the services run outside of
 them.
 
+## The time
+
+`timesync.service` is `timedatectl --service` (`programs/src/bin/timedatectl`). It asks a server of
+`/etc/systemd/timesyncd.conf`, at first each minute and then twice an hour, with the simple form of
+NTP. A clock that is wrong by more than 0.4 seconds is set at once. Less than that goes away slowly,
+so that no program sees a time twice. An answer counts only if it has a random number from the
+question, but the protocol has no signatures: who controls the network can move the clock, as on
+other systems.
+
+The clock never begins before the time when the system was made, or before the last time that was
+right, even with an empty battery. The hardware has UTC. After `timedatectl set-local-rtc 1` it has
+the local time, as Windows wants it. A system that is only tried does not change the clock of the
+hardware.
+
 Missing: timers, activation by sockets, `Type=notify` (it counts as `exec`) and
 `Type=forking`, services of single users, limits for memory and CPU, and running `ExecStop`
 when the computer is turned off.

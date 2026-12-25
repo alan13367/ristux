@@ -3,6 +3,7 @@
 use std::{
     fs::{self, File},
     os::fd::AsRawFd,
+    time::SystemTime,
 };
 
 pub const MONTHS: [&str; 12] = [
@@ -182,6 +183,14 @@ impl Network {
         }
         network
     }
+}
+
+/// What `pkg` says about updates, and when it has said that. Nothing if there are none.
+pub fn updates() -> Option<(SystemTime, String)> {
+    const PLACE: &str = "/run/updates";
+    let time = fs::metadata(PLACE).ok()?.modified().ok()?;
+    let text = fs::read_to_string(PLACE).ok()?;
+    Some((time, text.trim().to_owned()))
 }
 
 /// Some facts about the computer, with their names.

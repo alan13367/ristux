@@ -31,6 +31,7 @@ file /bin/models_check testdata/models.sh
 file /bin/requests_check testdata/requests.sh
 file /bin/tmux_check testdata/tmux.sh
 file /bin/services_check testdata/services.sh
+file /bin/clock_check testdata/clock.sh
 file /bin/ip_check testdata/ip.sh
 file /bin/power_cut_work testdata/power-cuts.sh
 file /bin/edit ../build/userland/edit.elf
@@ -47,7 +48,7 @@ file /bin/ip ../build/programs/out/ip
 link /bin/ifup ip
 link /bin/ifdown ip
 link /bin/ifquery ip
-file /bin/pkg ../build/userland/pkg.elf
+file /bin/pkg ../build/programs/out/pkg
 file /bin/pkgconf ../build/userland/pkgconf.elf
 file /bin/pty_shell_check ../build/userland/pty_shell_check.elf
 file /bin/ristux-ld ../build/userland/ristux_ld.elf
@@ -113,6 +114,13 @@ file /bin/systemctl ../build/programs/out/systemctl
 link /bin/journalctl systemctl
 link /bin/logger systemctl
 link /bin/service systemctl
+file /usr/lib/systemd/system/updates.service share/systemd/updates.service
+link /etc/systemd/system/multi-user.target.wants/updates.service /usr/lib/systemd/system/updates.service
+file /usr/lib/systemd/system/timesync.service share/systemd/timesync.service
+link /usr/lib/systemd/system/systemd-timesyncd.service timesync.service
+link /etc/systemd/system/multi-user.target.wants/timesync.service /usr/lib/systemd/system/timesync.service
+file /etc/systemd/timesyncd.conf etc/timesyncd.conf
+file /bin/timedatectl ../build/programs/out/timedatectl
 file /usr/lib/systemd/system/models.service share/systemd/models.service
 link /etc/systemd/system/multi-user.target.wants/models.service /usr/lib/systemd/system/models.service
 file /bin/desktop ../build/programs/out/desktop
@@ -304,7 +312,8 @@ link /bin/jq jaq
 link /usr/bin/env /bin/env
 
 # Whom to trust about the names of servers.
-file /etc/ssl/certs/ca-certificates.crt ../build/ca-certificates.crt
+file /usr/share/ca-certificates/ca-certificates.crt ../build/ca-certificates.crt
+link /etc/ssl/certs/ca-certificates.crt ../../../usr/share/ca-certificates/ca-certificates.crt
 link /etc/ssl/cert.pem certs/ca-certificates.crt
 package-tree tzdata 2026f ../build/zoneinfo /usr/share/zoneinfo
 package-tree python 3.14.11 ../build/python/tree /
@@ -317,10 +326,13 @@ package-tree fonts-inter 4.1 ../build/fonts/fonts/inter /usr/share/fonts/inter
 package-tree fonts-jetbrains-mono 2.304 ../build/fonts/fonts/jetbrains-mono /usr/share/fonts/jetbrains-mono
 link /etc/localtime /usr/share/zoneinfo/Etc/UTC
 
-file /etc/os-release etc/os-release
+link /etc/os-release ../usr/lib/os-release
+file /etc/profile etc/profile
+file /etc/ristux/updates.conf etc/ristux/updates.conf
 file /etc/hosts etc/hosts
 file /etc/services etc/services
-file /etc/AGENTS.md etc/AGENTS.md
+file /usr/share/ristux/AGENTS.md etc/AGENTS.md
+link /etc/AGENTS.md ../usr/share/ristux/AGENTS.md
 # What `man` shows, and what the shell says about commands that are missing.
 file /usr/share/doc/ristux/abi.md ../docs/abi.md
 file /usr/share/doc/ristux/agents.md ../docs/agents.md
@@ -334,6 +346,7 @@ file /usr/share/doc/ristux/roadmap.md ../docs/roadmap.md
 file /usr/share/doc/ristux/services.md ../docs/services.md
 file /usr/share/doc/ristux/ssh.md ../docs/ssh.md
 file /usr/share/doc/ristux/toolchain.md ../docs/toolchain.md
+file /usr/share/doc/ristux/updates.md ../docs/updates.md
 file /usr/share/ristux/missing-commands share/missing-commands
 file /usr/share/ristux/tools/system_request.json share/tools/system_request.json
 file /usr/share/ristux/tools/system_network.json share/tools/system_network.json
@@ -346,10 +359,10 @@ link /etc/mtab /proc/self/mounts
 file /usr/lib/pkgconfig/ristux.pc usr/lib/pkgconfig/ristux.pc
 file /usr/lib/rustlib/ristux-rust-manifest.toml ../build/ristux-rust-manifest.toml
 file /usr/lib/rustlib/x86_64-unknown-ristux/target.json ../targets/x86_64-unknown-ristux.json
-package-tree rust-core-libs @RUST_VERSION@ ../build/rustlib /usr/lib/rustlib deps=rustc
 package-tree rust-std-libs @RUST_VERSION@ ../build/rust-std-sysroot /usr/lib/rustlib deps=rustc,ristux-ld,rust-ristux-overlays
 package-tree rust-ristux-overlays @RUST_VERSION@ ../toolchain/rust-overlay /usr/lib/rustlib/src/ristux-overlays deps=rustc,ristux-ld
 file /usr/share/misc/pci.ids usr/share/misc/pci.ids
+package pci-ids 2026.12 /usr/share/misc/pci.ids
 file /usr/share/testdata/gzip-dynamic.txt.gz ../build/testdata/gzip-dynamic.txt.gz
 file /usr/share/testdata/ristuxpkg-0.1.tar.gz ../build/testdata/ristuxpkg-0.1.tar.gz
 file /usr/share/testdata/ristuxpkg.patch testdata/ristuxpkg.patch
@@ -390,121 +403,13 @@ file /usr/share/testdata/commands/zones.txt testdata/commands/zones.txt
 file /usr/share/testdata/ssh-smoke-id_ed25519 testdata/ssh-smoke-id_ed25519
 file /usr/share/testdata/ssh-smoke-id_ed25519.pub testdata/ssh-smoke-id_ed25519.pub
 package-archive base-files 0.1.0 ../build/packages/base-files.tar.gz /
-package ansi_demo 0.1.0 /bin/ansi_demo
-package ar 0.1.0 /bin/ar
 package cargo @RUST_VERSION@ /bin/cargo deps=rustc,rust-std-libs
-package git 0.1.0 /bin/git
-package tmux 0.1.0 /bin/tmux
-package systemctl 0.1.0 /bin/systemctl
-package desktop 0.1.0 /bin/desktop
-package desktop_check 0.1.0 /bin/desktop_check
-package terminal 0.1.0 /bin/terminal
-package panel 0.1.0 /bin/panel
-package launcher 0.1.0 /bin/launcher
-package greeter 0.1.0 /bin/greeter
-package notices 0.1.0 /bin/notices
-package notify-send 0.1.0 /bin/notify-send
-package settings 0.1.0 /bin/settings
-package files 0.1.0 /bin/files
-package pictures 0.1.0 /bin/pictures
-package xdg-open 0.1.0 /bin/xdg-open
-package ssh 0.1.0 /bin/ssh
-package sshd 0.1.0 /bin/sshd
-package scp 0.1.0 /bin/scp
-package sftp 0.1.0 /bin/sftp
-package sftp-server 0.1.0 /bin/sftp-server
-package ssh-keygen 0.1.0 /bin/ssh-keygen
-package ssh-copy-id 0.1.0 /bin/ssh-copy-id
-package edit 0.1.0 /bin/edit
-package vi 0.1.0 /bin/vi deps=edit
-package free 0.1.0 /bin/free
-package init 0.1.0 /bin/init
-package login 0.1.0 /bin/login
-package seat 0.1.0 /bin/seat
-package fdisk 0.1.0 /bin/fdisk
-package loopback_check 0.1.0 /bin/loopback_check
-package make 0.1.0 /bin/make
-package mount 0.1.0 /bin/mount
-package umount 0.1.0 /bin/umount
-package loadkeys 0.1.0 /bin/loadkeys
-package ping 0.1.0 /bin/ping
-package ip 0.1.0 /bin/ip
-package pkg 0.1.0 /bin/pkg
-package pkgconf 0.1.0 /bin/pkgconf
-package ps 0.1.0 /bin/ps
-package pty_shell_check 0.1.0 /bin/pty_shell_check
 package ristux-ld 0.3.0-bootstrap /bin/ristux-ld
 package ristux-ld 0.3.0-bootstrap /usr/lib/rustlib/x86_64-unknown-ristux/bin/ristux-ld
-package rust-host-probe 0.1.0 /bin/rust_host_probe deps=rustc,cargo,rustdoc,ristux-ld
-package rustc-metadata-probe 0.1.0 /bin/rustc_metadata_probe deps=rustc,ristux-ld
-package std_check 0.1.0 /bin/std_check
-package rust-std-probe 0.1.0 /bin/rust_std_probe deps=rustc,ristux-ld
 package rustc @RUST_VERSION@ /bin/rustc deps=ristux-ld
 package rustc @RUST_VERSION@ /usr/lib/rustlib/ristux-rust-manifest.toml deps=ristux-ld
 package rustc @RUST_VERSION@ /usr/lib/rustlib/x86_64-unknown-ristux/target.json deps=ristux-ld
 package rustdoc @RUST_VERSION@ /bin/rustdoc deps=rustc
-package shutdown 0.1.0 /bin/shutdown
-package shutdown 0.1.0 /bin/poweroff
-package shutdown 0.1.0 /bin/halt
-package shutdown 0.1.0 /bin/reboot
-package sig_demo 0.1.0 /bin/sig_demo
-package fs_check 0.1.0 /bin/fs_check
-package proc_check 0.1.0 /bin/proc_check
-package ipc_check 0.1.0 /bin/ipc_check
-package sandbox_check 0.1.0 /bin/sandbox_check
-package filter_check 0.1.0 /bin/filter_check
-package tty_check 0.1.0 /bin/tty_check
-package input_check 0.1.0 /bin/input_check
-package display_check 0.1.0 /bin/display_check
-package sound_check 0.1.0 /bin/sound_check
-package net_check 0.1.0 /bin/net_check
-package mem_check 0.1.0 /bin/mem_check
-package sys_check 0.1.0 /bin/sys_check
-package break_check 0.1.0 /bin/break_check
-package perm_check 0.1.0 /bin/perm_check
-package disk_check 0.1.0 /bin/disk_check
-package su 0.1.0 /bin/su
-package sudo 0.1.0 /bin/sudo
-package passwd 0.1.0 /bin/passwd
-package users 0.1.0 /bin/useradd
-package users 0.1.0 /bin/userdel
-package users 0.1.0 /bin/usermod
-package users 0.1.0 /bin/groupadd
-package users 0.1.0 /bin/groupdel
-package udp 0.1.0 /bin/udp
-package uptime 0.1.0 /bin/uptime
-package ristux-pc 0.1.0 /usr/lib/pkgconfig/ristux.pc post-install=/bin/uname
-package sh 0.1.0 /bin/sh
-package awk 0.1.0 /bin/awk
-package bc 0.1.0 /bin/bc
-package cmp 0.1.0 /bin/cmp
-package column 0.1.0 /bin/column
-package man 0.1.0 /bin/man
-package md 0.1.0 /bin/md
-package models 0.1.0 /bin/models
-package request 0.1.0 /bin/request
-package crashes 0.1.0 /bin/crashes
-package curl 0.1.0 /bin/curl
-package diff 0.1.0 /bin/diff
-package file 0.1.0 /bin/file
-package grep 0.1.0 /bin/grep
-package gzip 0.1.0 /bin/gzip
-package hexdump 0.1.0 /bin/hexdump
-package less 0.1.0 /bin/less
-package patch 0.1.0 /bin/patch
-package pgrep 0.1.0 /bin/pgrep
-package rev 0.1.0 /bin/rev
-package sed 0.1.0 /bin/sed
-package ristux-setup 0.1.0 /bin/ristux-setup
-package small 0.1.0 /bin/small
-package tar 0.1.0 /bin/tar
-package sandbox 0.1.0 /bin/sandbox
-package linux 0.1.0 /bin/linux
-package time 0.1.0 /bin/time
-package tput 0.1.0 /bin/tput
-package which 0.1.0 /bin/which
-package xxd 0.1.0 /bin/xxd
-package command_check 0.1.0 /bin/command_check
 package coreutils 0.13.0 /bin/coreutils
 package ripgrep 16.0.0 /bin/rg
 package yawl 0.3.4 /bin/yawl
@@ -513,4 +418,4 @@ package fd 10.5.2 /bin/fd
 package findutils 0.11.0 /bin/find
 package findutils 0.11.0 /bin/xargs
 package jaq 3.2.0 /bin/jaq
-package ca-certificates 0.1.0 /etc/ssl/certs/ca-certificates.crt
+package ca-certificates 2026.12 /usr/share/ca-certificates/ca-certificates.crt

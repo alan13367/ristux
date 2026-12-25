@@ -9,8 +9,8 @@ It has an installer, a desktop with Firefox as the browser, a shell that follows
 commands of Linux, Git, Python, SSH, and sandboxes for programs that nobody trusts. Programs that were
 compiled for Linux run without changes.
 
-**So far it has only run in virtual machines.** There is no Wi-Fi, no way to update an installed
-system, and no FAT, which most USB sticks have. [The roadmap](docs/roadmap.md) lists what
+**So far it has only run in virtual machines.** There is no Wi-Fi, no server for updates yet, and
+no FAT, which most USB sticks have. [The roadmap](docs/roadmap.md) lists what
 works, everything that is missing for general use, and the order of work.
 
 | Document | Contents |
@@ -22,6 +22,7 @@ works, everything that is missing for general use, and the order of work.
 | [docs/commands.md](docs/commands.md) | Where the commands come from, and how they are compared with Linux |
 | [docs/linux.md](docs/linux.md) | Programs for Linux, Firefox, and Python |
 | [docs/agents.md](docs/agents.md) | What makes Ristux a safe place for coding agents |
+| [docs/updates.md](docs/updates.md) | Versions of the system, packages, updates, and how to make a server for them |
 | [docs/services.md](docs/services.md), [docs/ssh.md](docs/ssh.md) | Programs in the background, and SSH |
 | [docs/kernel.md](docs/kernel.md) | How the kernel is built, and its limits |
 | [docs/abi.md](docs/abi.md) | System calls and the interface for user programs |

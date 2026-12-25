@@ -126,7 +126,16 @@ be made, 126 if the command could not be started, and 127 if it was not found.
 ";
 
 /// What every command can read, as far as it is there.
-const SYSTEM: [&str; 7] = ["/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc", "/proc"];
+const SYSTEM: [&str; 8] = [
+    "/bin",
+    "/sbin",
+    "/usr",
+    "/lib",
+    "/lib64",
+    "/etc",
+    "/proc",
+    "/system/current",
+];
 /// Not even root needs these in a sandbox.
 const SECRETS: [&str; 5] = [
     "/etc/shadow",

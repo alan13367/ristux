@@ -48,7 +48,7 @@ until_is "its main program" sleep cat /proc/$main/comm
 is "its user" "$(stat -c %U /proc/$main)" alice
 is "its own directory" "$(stat -c '%U %a' /run/check-one)" "alice 755"
 until_is "what it has said" "before
-in /usr/share with 7x 7 a b as alice
+in $(realpath /usr/share) with 7x 7 a b as alice
 wrong" sh -c "journalctl --no-pager -o json -u check-one | jq -r 'select(.name == \"sh\") | .message'"
 has "warnings" "$(said check-one)" "ProtectSystem in [Service] is not supported"
 status=$(systemctl status check-one); is "the status" $? 0

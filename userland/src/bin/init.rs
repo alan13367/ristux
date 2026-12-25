@@ -373,8 +373,74 @@ fn set_up_network() {
     let _ = sys::wait4(pid, ptr::null_mut(), 0, 0);
 }
 
-fn main(_args: &[&[u8]]) -> i32 {
+/// The version of the system that the boot loader has chosen. It starts
+/// `/system/VERSION/bin/init`, or only `/bin/init` if it does not know about versions.
+fn chosen_version(program: &[u8]) -> Option<&[u8]> {
+    let version = program
+        .strip_prefix(b"/system/")?
+        .strip_suffix(b"/bin/init")?;
+    (!version.contains(&b'/')).then_some(version)
+}
+
+/// Lets `pkg` make the chosen version the one that is used, if another one was used before.
+/// Nothing runs yet, so nobody sees half of each.
+fn go_to_version(version: &[u8]) {
+    let program = [b"/system/", version, b"/bin/pkg"].concat();
+    let (program, version) = (cstr(&program), cstr(version));
+    let pid = sys::fork();
+    if pid == 0 {
+        let argv = [
+            program.as_ptr().cast(),
+            c"start".as_ptr().cast(),
+            version.as_ptr().cast(),
+            ptr::null(),
+        ];
+        let _ = sys::execve(argv[0], argv.as_ptr(), [ptr::null()].as_ptr());
+        sys::exit(127);
+    }
+    let mut status = 0;
+    let _ = sys::wait4(pid, &raw mut status, 0, 0);
+    if status != 0 {
+        let _ = sys::write(2, b"init: cannot go to the version that was chosen\n");
+    }
+}
+
+/// Once the system has run for a while, a new version may start from now on. If it does not get
+/// this far, the boot loader takes the old one the next time. `docs/updates.md` has more.
+///
+/// Returns the process that waits, which must not go on if something is wrong.
+fn confirm_later() -> Option<i32> {
+    const SECONDS: i64 = 30;
+    if sys::access(c"/var/lib/pkg/trial".as_ptr().cast(), 0) != 0 {
+        return None;
+    }
+    match sys::fork() {
+        0 => {}
+        pid => return i32::try_from(pid).ok().filter(|pid| *pid > 0),
+    }
+    let _ = sys::rt_sigprocmask(SIG_SETMASK, &0, ptr::null_mut(), 8);
+    let _ = sys::setsid();
+    let _ = sys::nanosleep(&sys::Timespec {
+        tv_sec: SECONDS,
+        tv_nsec: 0,
+    });
+    let null = sys::open(c"/dev/null".as_ptr().cast(), 1, 0) as i32;
+    let _ = sys::dup2(null, 1);
+    let argv = [
+        c"/bin/pkg".as_ptr().cast(),
+        c"confirm".as_ptr().cast(),
+        ptr::null(),
+    ];
+    let _ = sys::execve(argv[0], argv.as_ptr(), [ptr::null()].as_ptr());
+    sys::exit(127);
+}
+
+fn main(args: &[&[u8]]) -> i32 {
     let _ = sys::rt_sigprocmask(SIG_SETMASK, &SIGNALS, ptr::null_mut(), 8);
+    let version = args.first().and_then(|program| chosen_version(program));
+    if let Some(version) = version {
+        go_to_version(version);
+    }
     mount_run();
     inst::load_console_settings();
     if let Some(name) = inst::read_file(b"/etc/hostname") {
@@ -389,13 +455,21 @@ fn main(_args: &[&[u8]]) -> i32 {
         run_live(others);
     }
 
+    let mut confirmation = version.and_then(|_| confirm_later());
     let _ = sys::write(1, b"init: spawning /bin/login\n");
     if starts_with_desktop() {
         go_to(DESKTOP);
     }
 
     loop {
-        let _ = run_session(&[c"/bin/login"], others);
+        /// What `start_session` returns if there is no such program, or it cannot run.
+        const NOT_STARTED: i32 = 127;
+        let status = run_session(&[c"/bin/login"], others);
+        if status == Some(NOT_STARTED)
+            && let Some(process) = confirmation.take()
+        {
+            let _ = sys::kill(process as _, sys::SIGKILL);
+        }
         let _ = sys::write(1, b"init: /bin/login exited; respawning\n");
     }
 }

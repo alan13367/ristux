@@ -8,3 +8,5 @@ file /etc/ristux/desktop.conf etc/ristux/live-desktop.conf
 package grub 2.12 /usr/lib/ristux-setup/boot.img
 package grub 2.12 /usr/lib/ristux-setup/core.img
 package grub 2.12 /usr/lib/ristux-setup/esp.img
+package live 1 /usr/share/applications/install.desktop
+package live 1 /etc/ristux/desktop.conf

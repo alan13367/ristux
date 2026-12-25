@@ -6,6 +6,7 @@
 
 #![allow(non_upper_case_globals)]
 
+mod clock;
 mod display;
 mod files;
 mod filters;
@@ -262,6 +263,8 @@ pub const NR_statx: u64 = 332;
 pub const NR_mremap: u64 = 25;
 pub const NR_settimeofday: u64 = 164;
 pub const NR_clock_settime: u64 = 227;
+pub const NR_adjtimex: u64 = 159;
+pub const NR_clock_adjtime: u64 = 305;
 pub const NR_inotify_init: u64 = 253;
 pub const NR_inotify_add_watch: u64 = 254;
 pub const NR_inotify_rm_watch: u64 = 255;
@@ -755,6 +758,11 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_clock_gettime => linux_clock_gettime(a0 as i32, a1 as usize),
         NR_settimeofday => linux_settimeofday(a0 as usize, a1 as usize),
         NR_clock_settime => linux_clock_settime(a0 as i32, a1 as usize),
+        NR_adjtimex => clock::adjust(a0 as usize),
+        NR_clock_adjtime => match a0 as i32 {
+            0 => clock::adjust(a1 as usize),
+            _ => Err(EINVAL),
+        },
         NR_clock_getres => linux_clock_getres(a0 as i32, a1 as usize),
         NR_utimes => files::utimes(AT_FDCWD, a0 as usize, a1 as usize),
         NR_getrandom => linux_getrandom(a0 as usize, a1 as usize, a2 as u32),
@@ -1699,9 +1707,11 @@ fn linux_gettimeofday(tv: usize, tz: usize) -> Result<u64, i64> {
 }
 
 fn linux_settimeofday(tv: usize, tz: usize) -> Result<u64, i64> {
+    if tz != 0 {
+        clock::set_zone_of_hardware(tz, tv != 0)?;
+    }
     if tv == 0 {
-        // Time zones are none of the kernel's business.
-        return if tz == 0 { Ok(0) } else { Err(EINVAL) };
+        return Ok(0);
     }
     set_wall_clock(waiting::read_duration(tv, 1_000_000)?)
 }

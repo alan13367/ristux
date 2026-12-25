@@ -76,8 +76,8 @@ in the panel, and `xdg-open` uses it.
   talk to the network give up most system calls, and ask the main process for files. So a page
   that breaks out of one of them is still behind a second wall, and the sandbox of `linux run` is
   the third. Only what needs name spaces is missing, because Ristux has none.
-- **Updates are up to people:** `sudo linux upgrade`. A browser needs them often. Nothing reminds
-  anybody yet.
+- **Updates are up to people:** `sudo linux upgrade`. A browser needs them often, so a service looks
+  once a day and reminds people ([updates.md](updates.md)).
 - **`rootfs/share/firefox/policies.json`** turns off telemetry, studies, and the pages of the first start.
 - **It takes about 460 MB on a disk,** and 200 MB on an installation medium. `rootfs/firefox-manifest.txt`
   adds it to the image, and nothing else needs it.

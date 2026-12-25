@@ -43,7 +43,7 @@ npm`, or `linux add debian` for another system. Ask for that with `request`.
 
 - **C.** There is no `gcc`, `cc`, or `clang`, and no header files. Crates that compile C code do not build.
 - **Node, Perl, and Ruby.** Use `python3`, a small Rust program, or `linux`.
-- **`apt`, `dnf`, and `brew`.** `pkg` lists what is installed, but there is no server with more.
+- **`apt`, `dnf`, and `brew`.** `pkg` does what they do, but there is no public server with more yet.
 - **`docker`.** Use `sandbox`.
 - **`cargo test`** does not work yet, because programs cannot unwind after a panic. Write
   checks as a program that ends with a status, and run that. Cargo cannot use crates.io yet,

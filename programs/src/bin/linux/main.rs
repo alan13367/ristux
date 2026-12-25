@@ -40,6 +40,7 @@ const HELP: &str = "\
 Usage: linux add [--from=ARCHIVE] NAME
        linux install [-s NAME] PACKAGE...
        linux upgrade [-s NAME]
+       linux outdated [-s NAME]
        linux run [OPTION]... COMMAND [ARGUMENT]...
        linux shell [OPTION]...
        linux list
@@ -51,6 +52,7 @@ a directory and changes nothing outside.
   add        get a system: 'alpine', which is small, or 'debian', for which there is more
   install    add packages to it, such as python3 or nodejs
   upgrade    get the newest version of its packages
+  outdated   show the packages for which there is a newer version, in all systems
   run        run one of its programs
   shell      the same with its shell
   list       show the systems that are here
@@ -68,7 +70,7 @@ A program can use the working directory, unless that is the home directory itsel
 belongs to the system. It has another home directory, which stays, and nothing else of
 yours. 'sandbox run --root=/var/lib/linux/NAME' has more options.
 
-Only root can use add, install, upgrade, use, and remove.
+Only root can use add, install, upgrade, outdated, use, and remove.
 ";
 
 const PLACE: &str = "/var/lib/linux";
@@ -108,13 +110,14 @@ fn main() -> ExitCode {
         (b"add", Some(wanted)) => add(&wanted),
         (b"install", Some(wanted)) => install(&wanted),
         (b"upgrade", Some(wanted)) => upgrade(&wanted),
+        (b"outdated", Some(wanted)) => outdated(&wanted),
         (b"run", Some(wanted)) => run(&wanted),
         (b"shell", Some(wanted)) => shell(wanted),
         (b"list", Some(_)) => list(),
         (b"use", Some(wanted)) => choose(&wanted),
         (b"remove", Some(wanted)) => remove(&wanted),
         _ => Err(
-            "this needs add, install, upgrade, run, shell, list, use, or remove. \
+            "this needs add, install, upgrade, outdated, run, shell, list, use, or remove. \
                   Try 'linux --help'"
                 .into(),
         ),
@@ -352,29 +355,32 @@ fn add_people(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Runs one of the managers of packages, which may change the system.
-fn manage(wanted: &Wanted, words: &[OsString], alpine: &str, debian: &str) -> Result<()> {
-    let root = system(wanted)?;
-    add_people(&root)?;
+/// A command that runs one of the managers of packages, which may change the system.
+fn manager(root: &Path, words: &[OsString], alpine: &str, debian: &str) -> Result<Command> {
+    add_people(root)?;
     let script = if root.join("sbin/apk").exists() {
         alpine
     } else if root.join("usr/bin/apt-get").exists() {
         debian
     } else {
-        let name = title(&root);
+        let name = title(root);
         return Err(format!(
             "{name} has neither apk nor apt. Use its own program in 'linux shell -w {}'",
             root.display()
         ));
     };
     let mut right = OsString::from("--write=");
-    right.push(&root);
-    let mut command = sandbox(&root, true);
+    right.push(root);
+    let mut command = sandbox(root, true);
     command
         .arg(right)
         .args(["--", "/bin/sh", "-c", script, "sh"]);
     command.args(words).current_dir("/");
-    let status = command.status();
+    Ok(command)
+}
+
+fn manage(wanted: &Wanted, words: &[OsString], alpine: &str, debian: &str) -> Result<()> {
+    let status = manager(&system(wanted)?, words, alpine, debian)?.status();
     let status = status.map_err(|err| format!("sandbox: {}", describe(&err)))?;
     match status.success() {
         true => Ok(()),
@@ -495,17 +501,71 @@ fn shell(mut wanted: Wanted) -> Result<()> {
     run(&wanted)
 }
 
-fn list() -> Result<()> {
-    let all = Path::new(PLACE);
-    let usual = fs::read_link(all.join(USUAL)).unwrap_or_default();
+/// Shows which packages are not the newest, for `pkg`, which reminds people.
+fn outdated(wanted: &Wanted) -> Result<()> {
+    check_root("outdated")?;
+    let roots = match wanted.system {
+        Some(_) => vec![system(wanted)?],
+        None => names()
+            .iter()
+            .map(|name| Path::new(PLACE).join(name))
+            .collect(),
+    };
+    for root in roots {
+        let command = manager(
+            &root,
+            &[],
+            "apk update -q && exec apk version -l '<'",
+            "apt-get -q -q update && exec apt-get -q -q -s upgrade",
+        );
+        // One without packages is up to its owner.
+        let Ok(mut command) = command else { continue };
+        let output = command.stderr(Stdio::inherit()).output();
+        let output = output.map_err(|err| format!("sandbox: {}", describe(&err)))?;
+        if !output.status.success() {
+            return Err(format!("{} did not say what is new", title(&root)));
+        }
+        for name in old_packages(&String::from_utf8_lossy(&output.stdout)) {
+            println!("{name}");
+        }
+    }
+    Ok(())
+}
+
+/// Finds the names in what `apk version` prints, such as `musl-1.2.5-r9  < 1.2.5-r10`, and in what
+/// `apt-get -s upgrade` prints, such as `Inst libc6 [2.41-1] (2.41-2 Debian:13)`.
+fn old_packages(text: &str) -> Vec<&str> {
+    let name = |line| {
+        let mut words = str::split_whitespace(line);
+        let first = words.next()?;
+        let second = words.next()?;
+        match (first, second) {
+            ("Inst", name) => Some(name),
+            // The version and the number of the package follow the name.
+            (package, "<") => Some(package.rsplitn(3, '-').last().unwrap_or(package)),
+            _ => None,
+        }
+    };
+    text.lines().filter_map(name).collect()
+}
+
+/// All systems that are here.
+fn names() -> Vec<String> {
     let mut names = Vec::new();
-    for entry in fs::read_dir(all).into_iter().flatten().flatten() {
+    for entry in fs::read_dir(PLACE).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name != USUAL && !name.starts_with('.') {
             names.push(name);
         }
     }
     names.sort();
+    names
+}
+
+fn list() -> Result<()> {
+    let all = Path::new(PLACE);
+    let usual = fs::read_link(all.join(USUAL)).unwrap_or_default();
+    let names = names();
     for name in &names {
         let mark = if Path::new(name) == usual { "*" } else { " " };
         println!("{mark} {name:<12} {}", title(&all.join(name)));
@@ -578,5 +638,18 @@ fn output(program: &str, args: &[&OsStr]) -> Result<String> {
     match output.status.success() {
         true => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
         false => Err(format!("{program} did not work")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_old() {
+        let apk = "Installed:      Available:\nmusl-1.2.5-r9    < 1.2.5-r10\nfirefox-esr-140.1.0-r0 < 140.2.0-r0\n";
+        assert_eq!(old_packages(apk), ["musl", "firefox-esr"]);
+        let apt = "NOTE: This is only a simulation!\nInst libc6 [2.41-1] (2.41-2 Debian:13 [amd64])\nConf libc6 (2.41-2)\n";
+        assert_eq!(old_packages(apt), ["libc6"]);
     }
 }

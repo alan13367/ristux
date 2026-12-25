@@ -327,10 +327,11 @@ The current Linux-like syscall surface is:
 | 148 | `sched_rr_get_interval` | 100 ms for `SCHED_RR`, 3 ms for normal threads. |
 | 157 | `prctl` | `PR_SET_PDEATHSIG` and `PR_GET_PDEATHSIG`: a signal for when the parent ends. `PR_SET_NAME` and `PR_GET_NAME`. `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`: setuid programs do not get the rights of their owner. `PR_SET_SECCOMP` and `PR_GET_SECCOMP`: see "Filters". `PR_CAPBSET_READ` says that every right is possible. |
 | 158 | `arch_prctl` | `ARCH_SET_FS`, `ARCH_GET_FS`, `ARCH_SET_GS`, and `ARCH_GET_GS`. |
+| 159 | `adjtimex` | Moves the wall clock slowly with `ADJ_OFFSET_SINGLESHOT`, by half a millisecond in each second, or at once with `ADJ_SETOFFSET`. Keeps the errors, and in the status only whether somebody compares the clock. Its frequency cannot be changed: `EINVAL`. |
 | 160 | `setrlimit` | See "Limits". |
 | 161 | `chroot` | Only root. As on Linux, it does not confine root: files that were open before still lead out. |
 | 162 | `sync` | `fsync` for all filesystems and disks. |
-| 164 | `settimeofday` | `clock_settime` with microseconds. A time zone gives `EINVAL`. |
+| 164 | `settimeofday` | `clock_settime` with microseconds. A time zone says which time the clock of the hardware has. The first one without a time corrects the clock, which has begun with that. |
 | 165 | `mount` | Root only. `ext2` from a disk or partition, also with the journal of ext3, `tmpfs`, and `efivarfs` with the variables of UEFI, where only `BootOrder`, `BootNext`, and `Boot####` can change, each with one `write`. The flags and options are ignored. |
 | 166 | `umount2` | Root only, without flags. `EBUSY` while a file on it is open or a program works in it. |
 | 169 | `reboot` | Restart, halt, and power off. Power-off uses ACPI and first empties the drive's cache. |
@@ -416,6 +417,7 @@ The current Linux-like syscall surface is:
 | 296 | `pwritev` | `writev` at a position. |
 | 299 | `recvmmsg` | Several times `recvmsg`, with `MSG_WAITFORONE`. The time counts only between messages. |
 | 302 | `prlimit64` | See "Limits". |
+| 305 | `clock_adjtime` | The same as `adjtimex`, for `CLOCK_REALTIME`. |
 | 306 | `syncfs` | The same as `sync`. |
 | 307 | `sendmmsg` | Several times `sendmsg`. |
 | 309 | `getcpu` | The CPU that runs the caller. The node is always 0. |

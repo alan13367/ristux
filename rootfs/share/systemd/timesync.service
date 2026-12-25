@@ -1,0 +1,11 @@
+[Unit]
+Description=The right time, from a server
+
+[Service]
+ExecStart=/bin/timedatectl --service
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
+Alias=systemd-timesyncd.service

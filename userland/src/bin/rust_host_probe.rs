@@ -445,82 +445,34 @@ fn check_target_spec() -> bool {
 }
 
 fn check_package_index() -> bool {
-    let Some(index) = read_file(b"/pkg/packages.txt") else {
+    let Some(index) = read_file(b"/usr/share/pkg/packages.json") else {
         return fail(b"package index");
     };
-    if !contains(
-        &index,
-        concat!("rustc ", env!("RISTUX_RUST_VERSION"), " /bin/rustc").as_bytes(),
-    ) || !contains(
-        &index,
-        concat!("cargo ", env!("RISTUX_RUST_VERSION"), " /bin/cargo").as_bytes(),
-    ) || !contains(
-        &index,
-        concat!("rustdoc ", env!("RISTUX_RUST_VERSION"), " /bin/rustdoc").as_bytes(),
-    ) || !contains(&index, b"ristux-ld 0.3.0-bootstrap /bin/ristux-ld")
-        || !contains(
-            &index,
-            b"ristux-ld 0.3.0-bootstrap /usr/lib/rustlib/x86_64-unknown-ristux/bin/ristux-ld",
-        )
-        || !contains(&index, b"rust-host-probe 0.1.0 /bin/rust_host_probe")
-        || !contains(
-            &index,
-            b"rustc-metadata-probe 0.1.0 /bin/rustc_metadata_probe",
-        )
-        || !contains(
-            &index,
+    macro_rules! package {
+        ($name:literal) => {
             concat!(
-                "rust-ristux-overlays ",
+                "\"name\":\"",
+                $name,
+                "\",\"version\":\"",
                 env!("RISTUX_RUST_VERSION"),
-                " /usr/lib/rustlib/src/ristux-overlays/"
+                "\""
             )
-            .as_bytes(),
-        )
-        || !contains(
-            &index,
-            concat!(
-                "rust-core-libs ",
-                env!("RISTUX_RUST_VERSION"),
-                " /usr/lib/rustlib/x86_64-unknown-ristux/lib/libcore-"
-            )
-            .as_bytes(),
-        )
-        || !contains(
-            &index,
-            concat!(
-                "rust-core-libs ",
-                env!("RISTUX_RUST_VERSION"),
-                " /usr/lib/rustlib/x86_64-unknown-ristux/lib/liballoc-"
-            )
-            .as_bytes(),
-        )
-        || !contains(
-            &index,
-            concat!(
-                "rust-core-libs ",
-                env!("RISTUX_RUST_VERSION"),
-                " /usr/lib/rustlib/x86_64-unknown-ristux/lib/libcompiler_builtins-"
-            )
-            .as_bytes(),
-        )
-        || !contains(
-            &index,
-            concat!(
-                "rust-std-libs ",
-                env!("RISTUX_RUST_VERSION"),
-                " /usr/lib/rustlib/x86_64-unknown-ristux/lib/libstd-"
-            )
-            .as_bytes(),
-        )
-        || !contains(
-            &index,
-            concat!(
-                "rust-std-libs ",
-                env!("RISTUX_RUST_VERSION"),
-                " /usr/lib/rustlib/x86_64-unknown-ristux/lib/libpanic_abort-"
-            )
-            .as_bytes(),
-        )
+        };
+    }
+    const EXPECTED: [&str; 9] = [
+        package!("rustc"),
+        package!("cargo"),
+        package!("rustdoc"),
+        package!("rust-std-libs"),
+        "\"name\":\"ristux-ld\",\"version\":\"0.3.0-bootstrap\"",
+        "\\tusr/lib/rustlib/x86_64-unknown-ristux/bin/ristux-ld\"",
+        "\\tusr/lib/rustlib/x86_64-unknown-ristux/lib/libcompiler_builtins-",
+        "\\tusr/lib/rustlib/x86_64-unknown-ristux/lib/libstd-",
+        "\\tusr/lib/rustlib/x86_64-unknown-ristux/lib/libpanic_abort-",
+    ];
+    if EXPECTED
+        .iter()
+        .any(|text| !contains(&index, text.as_bytes()))
     {
         return fail(b"package index");
     }

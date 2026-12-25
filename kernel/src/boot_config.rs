@@ -17,7 +17,16 @@ pub fn contains(flag: &str) -> bool {
 }
 
 pub fn value(name: &str) -> Option<&'static str> {
-    command_line()?.split_whitespace().find_map(|part| {
+    find(command_line()?, name)
+}
+
+/// For an error of the kernel, which may have happened while this was locked.
+pub fn value_without_lock(name: &str) -> Option<&'static str> {
+    find((*CMDLINE.try_lock()?)?, name)
+}
+
+fn find(line: &'static str, name: &str) -> Option<&'static str> {
+    line.split_whitespace().find_map(|part| {
         let (key, value) = part.split_once('=')?;
         (key == name).then_some(value)
     })

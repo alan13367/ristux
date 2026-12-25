@@ -83,6 +83,19 @@ threads on one CPU get equal time within 5%, that `nice` gives the ratios of Lin
 press reaches a waiting program within 10 ms while all CPUs are busy. `proc_check stress 3600` runs a
 mix of `fork`, pipes, signals, and file work for an hour, on as many CPUs as the computer has.
 
+## Start, clock, and errors
+
+- **Boot options** that the kernel reads are `root=`, `init=PATH` for the first program, and
+  `panic=SECONDS`. With the last one, the computer restarts that long after an error of the kernel, or
+  after `init` ended, which counts as one. A new version of the system starts like this once
+  ([updates.md](updates.md)). Without it, the error stays on the screen.
+- **The clock** starts with the one of the hardware, but never before the month in which this kernel
+  was made, because an empty battery says something from long ago. `adjtimex` moves it slowly, by at
+  most 0.5 ms in a second, so programs never see a time twice. `timedatectl` has the service that
+  asks time servers.
+- **The hardware can have the local time,** as Windows wants it. The third line of `/etc/adjtime` says
+  so, and `settimeofday` tells the kernel by how much. A system that is only tried never sets it.
+
 ## Between programs
 
 Pipes, named pipes, UNIX sockets that can pass open files, `epoll`, timers, `eventfd`, `signalfd`,

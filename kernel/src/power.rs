@@ -233,6 +233,24 @@ fn restart() -> ! {
     crate::sched::halt_others();
     crate::console::draw_without_thread();
     let power = *POWER.lock();
+    restart_now(power);
+    crate::println!("This computer did not restart itself. It is now safe to do it by hand.");
+    halt_forever()
+}
+
+/// Restarts the computer after an error of the kernel, if `panic=SECONDS` asks for that. Anything
+/// may be locked or damaged, so this uses as little as possible.
+pub fn restart_after_panic() {
+    let seconds =
+        crate::boot_config::value_without_lock("panic").and_then(|text| text.parse().ok());
+    let Some(seconds @ 1u64..) = seconds else {
+        return;
+    };
+    tsc::delay_us(seconds.min(3600) * 1_000_000);
+    restart_now(POWER.try_lock().and_then(|power| *power));
+}
+
+fn restart_now(power: Option<Power>) {
     if let Some(reset) = power.and_then(|power| power.reset) {
         // SAFETY: the firmware says that this write restarts the computer.
         unsafe { port::outb(reset.port, reset.value) };
@@ -247,8 +265,6 @@ fn restart() -> ! {
         port::outb(0x64, 0xfe);
     }
     tsc::delay_us(100_000);
-    crate::println!("This computer did not restart itself. It is now safe to do it by hand.");
-    halt_forever()
 }
 
 fn save_disk() {

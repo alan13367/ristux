@@ -29,7 +29,7 @@ cat > "$work/grub.cfg" <<'CFG'
 insmod all_video
 regexp --set=1:boot_disk --set=2:own_part '^([^,]*),gpt([0-9]+)$' $root
 for part in $(PARTS); do
-  if [ "$part" -gt "$own_part" -a -f "($boot_disk,gpt$part)/boot/ristux.elf" ]; then
+  if [ "$part" -gt "$own_part" -a -f "($boot_disk,gpt$part)/system/current/boot/ristux.elf" ]; then
     set root=$boot_disk,gpt$part
     probe --set=ristux_root --part-uuid $root
     export ristux_root
@@ -44,7 +44,7 @@ sed -i.old "s/\$(PARTS)/$(seq -s ' ' 2 128)/" "$work/grub.cfg"
 "$grub_mkimage" -O x86_64-efi -d "$efi_dir" -p /EFI/BOOT \
   -o "$work/BOOTX64.EFI" \
   part_gpt fat ext2 regexp probe multiboot2 all_video efi_gop video \
-  normal configfile echo sleep test
+  normal configfile echo sleep test loadenv keystatus
 
 # FAT32 needs at least 33 MiB.
 mib=40

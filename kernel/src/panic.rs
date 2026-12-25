@@ -13,5 +13,8 @@ fn panic(info: &PanicInfo<'_>) -> ! {
         crate::sched::halt_others();
         console::write_fmt(format_args!("\nkernel panic: {info}\n"));
     }
+    if is_first {
+        crate::power::restart_after_panic();
+    }
     crate::halt_loop()
 }

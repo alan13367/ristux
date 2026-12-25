@@ -128,7 +128,8 @@ def libraries():
 
 
 def json_place():
-    return f"/usr/lib/python3.{sys.version_info.minor}/json/__init__.py"
+    # /usr leads to the version of the system.
+    return os.path.realpath(f"/usr/lib/python3.{sys.version_info.minor}/json/__init__.py")
 
 
 def environments():

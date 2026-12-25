@@ -352,6 +352,9 @@ fn calls_that_read(things: &Things) -> Vec<Case> {
         ("signalfd", vec![usize::MAX, BAD, 8]),
         ("signalfd4", vec![usize::MAX, BAD, 8, 0]),
         ("settimeofday", vec![BAD, 0]),
+        ("settimeofday", vec![0, BAD]),
+        ("adjtimex", vec![BAD]),
+        ("clock_adjtime", vec![0, BAD]),
         ("clock_settime", vec![0, BAD]),
         ("nanosleep", vec![BAD, 0]),
         ("clock_nanosleep", vec![1, 0, BAD, 0]),
@@ -1334,6 +1337,126 @@ fn setting_the_clock(checks: &mut Checks) {
         i32::from(sys::clock_settime(0, &before) != -1 || sys::settimeofday(&back) != -1)
     });
     checks.is("a user", wait(user, 0).1 as isize, 0);
+    move_slowly(checks);
+}
+
+/// `adjtimex` and the time zone of the hardware.
+fn move_slowly(checks: &mut Checks) {
+    const ADJTIMEX: usize = 159;
+    const SETTIMEOFDAY: usize = 164;
+    const CLOCK_ADJTIME: usize = 305;
+    const SLOWLY: u32 = 0x8001;
+    /// The status with "nobody compares it", and what the call returns then.
+    const NOT_COMPARED: i64 = 0x40;
+    const ERROR: isize = 5;
+    /// Where the values are, as numbers of eight bytes.
+    const OFFSET: usize = 1;
+    const LARGEST_ERROR: usize = 3;
+    const STATUS: usize = 5;
+    const SECONDS: usize = 9;
+    let adjust = |modes: u32, values: &[(usize, i64)]| {
+        let mut data = [0i64; 26];
+        data[0] = i64::from(modes);
+        for (index, value) in values {
+            data[*index] = *value;
+        }
+        let result = call_with(ADJTIMEX, &[data.as_mut_ptr() as usize]);
+        (result, data)
+    };
+    let now = || {
+        let mut time = sys::Timespec::default();
+        let _ = sys::clock_gettime(0, &mut time);
+        time.tv_sec * 1000 + time.tv_nsec / 1_000_000
+    };
+
+    let (first, data) = adjust(0, &[]);
+    let was_compared = first == 0;
+    checks.that("adjtimex", (data[SECONDS] - now() / 1000).abs() <= 1);
+    let (result, _) = adjust(0x10, &[(STATUS, NOT_COMPARED)]);
+    checks.is("nobody compares it", result, ERROR);
+    let (result, data) = adjust(0x14, &[(STATUS, 0), (LARGEST_ERROR, 1234)]);
+    checks.is("somebody does", result, 0);
+    checks.that("the error", data[LARGEST_ERROR] == 1234);
+    let mut data = [0i64; 26];
+    let result = call_with(CLOCK_ADJTIME, &[0, data.as_mut_ptr() as usize]);
+    checks.that("clock_adjtime", result == 0 && data[LARGEST_ERROR] == 1234);
+    checks.is(
+        "another clock",
+        call_with(CLOCK_ADJTIME, &[1, data.as_mut_ptr() as usize]),
+        EINVAL,
+    );
+
+    // A tenth of a second takes 200.
+    let _ = adjust(SLOWLY, &[(OFFSET, 100_000)]);
+    let _ = sleep(100);
+    let (_, data) = adjust(0xa001, &[]);
+    let left = data[OFFSET];
+    checks.that(
+        &format!("moves slowly ({left} us left)"),
+        (98_000..99_970).contains(&left),
+    );
+    let (_, data) = adjust(SLOWLY, &[]);
+    checks.that("ends that", (98_000..=left).contains(&data[OFFSET]));
+    let (_, data) = adjust(0, &[]);
+    checks.that("nothing is left", data[OFFSET] == 0);
+
+    let before = now();
+    let _ = adjust(0x100, &[(SECONDS, 100)]);
+    let far = now() - before;
+    checks.that(
+        &format!("adds a time ({far} ms)"),
+        (100_000..101_000).contains(&far),
+    );
+    let _ = adjust(0x2100, &[(SECONDS, -101), (SECONDS + 1, 999_999_999)]);
+    let far = now() - before;
+    checks.that(
+        &format!("takes it away ({far} ms)"),
+        (-1..1000).contains(&far),
+    );
+
+    for (what, modes, values) in [
+        ("the frequency", 2, &[][..]),
+        (
+            "too many microseconds",
+            0x100,
+            &[(SECONDS + 1, 1_000_000)][..],
+        ),
+        ("before 1970", 0x100, &[(SECONDS, i64::MIN / 2)][..]),
+        ("too far", SLOWLY, &[(OFFSET, i64::MAX)][..]),
+    ] {
+        checks.is(what, adjust(modes, values).0, EINVAL);
+    }
+    let set_zone = |time: usize, west: i32| {
+        let zone = [west, 0];
+        call_with(SETTIMEOFDAY, &[time, zone.as_ptr() as usize])
+    };
+    let user = spawn(|| {
+        let _ = sys::setuid(1000);
+        let may = adjust(0, &[]).0 >= 0;
+        let may_not = adjust(SLOWLY, &[]).0 == EPERM && set_zone(0, 0) == EPERM;
+        i32::from(!may || !may_not)
+    });
+    checks.is("a user may only look", wait(user, 0).1 as isize, 0);
+    checks.is("a zone that is nowhere", set_zone(0, 5000), EINVAL);
+
+    // With a time, the zone only counts for the hardware.
+    let before = now();
+    let time = [before / 1000, before % 1000 * 1000];
+    checks.is(
+        "a zone with a time",
+        set_zone(time.as_ptr() as usize, -60),
+        0,
+    );
+    let far = now() - before;
+    checks.that(
+        &format!("the time is that ({far} ms)"),
+        (0..1000).contains(&far),
+    );
+    let time = [now() / 1000, now() % 1000 * 1000];
+    checks.is("without a zone", set_zone(time.as_ptr() as usize, 0), 0);
+    if !was_compared {
+        let _ = adjust(0x10, &[(STATUS, NOT_COMPARED)]);
+    }
 }
 
 /// Files have no extended attributes, and data moves only through programs.
@@ -2840,7 +2963,10 @@ fn process_files(checks: &mut Checks) {
         let len = sys::readlink(cstr(path.as_bytes()).as_ptr(), &mut target).max(0) as usize;
         String::from_utf8_lossy(&target[..len]).into_owned()
     };
-    checks.that("the program", link("/proc/self/exe") == "/bin/sys_check");
+    checks.that("the program", {
+        let program = link("/proc/self/exe");
+        program.starts_with("/system/") && program.ends_with("/bin/sys_check")
+    });
     checks.that("the root", link("/proc/self/root") == "/");
     let _ = sys::mkdir(c"/tmp/of proc".as_ptr().cast(), 0o755);
     let _ = sys::chdir(c"/tmp/of proc".as_ptr().cast());

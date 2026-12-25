@@ -30,6 +30,8 @@ DISK_IMAGE := build/disk.img
 RUN_DISK_IMAGE := build/ristux-run.img
 RUN_DISK_SIZE ?= 17179869184
 INSTALLER_ISO_DIR := build/installer-iso
+HOST_PKG := build/host/pkg
+PACKAGES_LIST := build/packages-for-release/packages.json
 LIVE_IMAGE := build/installer/root.img
 # The same, packed for the boot loader, which puts all of it into memory.
 PACKED_IMAGE := build/installer/root.pack
@@ -59,7 +61,7 @@ USERLAND_RS_SRC := \
 	$(wildcard userland/src/*.rs) \
 	$(wildcard userland/src/bin/*.rs) \
 	targets/x86_64-unknown-ristux.json
-USERLAND_RS_BINS := init sh cat echo mount umount loadkeys login seat fdisk fs_check disk_check perm_check proc_check sandbox_check filter_check ipc_check tty_check input_check display_check sound_check net_check mem_check sys_check break_check su sudo passwd users shutdown loopback_check pty_shell_check sig_demo edit ansi_demo pkg ar pkgconf make toolchain rustc cargo rustdoc ristux_ld rust_host_probe rustc_metadata_probe ls pwd udp
+USERLAND_RS_BINS := init sh cat echo mount umount loadkeys login seat fdisk fs_check disk_check perm_check proc_check sandbox_check filter_check ipc_check tty_check input_check display_check sound_check net_check mem_check sys_check break_check su sudo passwd users shutdown loopback_check pty_shell_check sig_demo edit ansi_demo ar pkgconf make toolchain rustc cargo rustdoc ristux_ld rust_host_probe rustc_metadata_probe ls pwd udp
 USERLAND_RS_STAMP := build/userland/.rust-stamp
 ROOTFS_BUILDER := build/build_rootfs
 EXT2_DISK_BUILDER := build/build_ext2_disk
@@ -126,9 +128,9 @@ FIREFOX_MANIFEST := rootfs/firefox-manifest.txt
 ROOTFS_INPUTS := $(ROOTFS_MANIFEST) $(wildcard rootfs/etc/* rootfs/share/* rootfs/share/tools/* rootfs/share/systemd/* rootfs/share/ssh/* rootfs/share/licenses/* docs/*.md) rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO) $(RUST_STD_PROBE_ELF) $(RUST_STD_CHECK_ELF) $(RUST_STD_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS) $(PROGRAMS_STAMP) $(PORTS_STAMP) $(CA_CERTIFICATES) $(TIME_ZONES_STAMP) $(FONTS_STAMP) $(PYTHON_STAMP)
 
 # What the image has besides Firefox.
-BASE_INPUTS = $(ISO_KERNEL) $(USERLAND_RS_STAMP) $(INSTALLED_BOOT_INITRD) $(EXT2_DISK_BUILDER) $(INSTALLED_GRUB_CFG) $(ROOTFS_MANIFEST) $(RUST_SYSROOT_STAMP) $(ROOTFS_INPUTS)
+BASE_INPUTS = $(ISO_KERNEL) $(USERLAND_RS_STAMP) $(INSTALLED_BOOT_INITRD) $(EXT2_DISK_BUILDER) $(INSTALLED_GRUB_CFG) $(ROOTFS_MANIFEST) rootfs/release $(ROOTFS_INPUTS)
 
-.PHONY: all programs ports update-port update-firefox build check-rust-version rootfs disk check-multiboot iso run-iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-installed run-headless run-ssh smoke quick quick-% rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 debug test clean
+.PHONY: all host-pkg packages release check-updates programs ports update-port update-firefox build check-rust-version rootfs disk check-multiboot iso run-iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-installed run-headless run-ssh smoke quick quick-% rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 debug test clean
 
 all: build
 
@@ -248,7 +250,7 @@ $(ROOTFS_BUILDER): tools/build_rootfs.rs tools/package_archive.rs tools/manifest
 	mkdir -p build
 	$(RUSTC) $(HOST_TOOL_RUSTFLAGS) $< -o $@
 
-$(EXT2_DISK_BUILDER): tools/build_ext2_disk.rs tools/package_archive.rs tools/manifest_vars.rs Makefile
+$(EXT2_DISK_BUILDER): tools/build_ext2_disk.rs tools/packages.rs tools/package_archive.rs tools/manifest_vars.rs Makefile
 	mkdir -p build
 	$(RUSTC) $(HOST_TOOL_RUSTFLAGS) $< -o $@
 
@@ -293,17 +295,9 @@ $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE): $(ROOTFS_CARGO_GIT_FIXTURE_TAR)
 $(ISO_INITRD): $(INSTALLED_BOOT_INITRD)
 	cp $< $@
 
-$(INSTALLED_GRUB_CFG): Makefile
+$(INSTALLED_GRUB_CFG): rootfs/grub.cfg
 	mkdir -p $(@D)
-	printf '%s\n' \
-	  'set timeout=0' \
-	  '' \
-	  'menuentry "Ristux" {' \
-	  '    multiboot2 /boot/ristux.elf root=PARTUUID=$$ristux_root' \
-	  '    # Firmware does not say which mode it prefers.' \
-	  '    if [ "$$grub_platform" = efi ]; then set gfxpayload=1920x1080x32,auto; fi' \
-	  '    module2 /boot/initrd.bin initrd' \
-	  '}' > $@
+	cp rootfs/grub.cfg $@
 
 $(INSTALLED_BOOT_INITRD): $(ROOTFS_BUILDER) $(INSTALLED_BOOT_INITRD_MANIFEST)
 	mkdir -p $(@D)
@@ -313,6 +307,31 @@ $(DISK_IMAGE): $(BASE_INPUTS) $(FIREFOX_SYSTEM) $(FIREFOX_MANIFEST) rootfs/share
 	$(EXT2_DISK_BUILDER) $(DISK_IMAGE) $(ROOTFS_MANIFEST) $(ISO_KERNEL) $(INSTALLED_BOOT_INITRD) $(INSTALLED_GRUB_CFG) $(FIREFOX_MANIFEST)
 
 disk rootfs: $(DISK_IMAGE)
+
+# `pkg` for this computer, which makes the files for a server (docs/updates.md).
+$(HOST_PKG): $(PROGRAMS_INPUTS)
+	mkdir -p $(@D)
+	$(CARGO) build --quiet --locked --release --manifest-path programs/Cargo.toml --target-dir build/programs/host \
+		--target "$$($(RUSTC) --print host-tuple)" --bin pkg
+	cp "build/programs/host/$$($(RUSTC) --print host-tuple)/release/pkg" $@
+
+host-pkg: $(HOST_PKG)
+
+# What a server for updates needs: an archive for each package, and their list.
+$(PACKAGES_LIST): $(DISK_IMAGE)
+	mkdir -p $(@D)
+	RISTUX_PACKAGES_DIR=$(@D) $(EXT2_DISK_BUILDER) /dev/null $(ROOTFS_MANIFEST) $(ISO_KERNEL) $(INSTALLED_BOOT_INITRD) $(INSTALLED_GRUB_CFG)
+
+packages: $(PACKAGES_LIST)
+
+# Signs the packages with KEY, for the server that /etc/ristux/updates.conf names.
+release: $(HOST_PKG) $(PACKAGES_LIST)
+	@test -n "$(KEY)" || { echo "make release needs KEY=FILE; '$(HOST_PKG) key FILE' makes one" >&2; exit 1; }
+	$(HOST_PKG) release --key="$(KEY)" --from=$(dir $(PACKAGES_LIST)) --output=build/release --date=$$(date +%Y-%m-%d)
+
+check-updates: $(HOST_PKG) $(PACKAGES_LIST) $(VM_IMAGE)
+	scripts/check_updates.py good $(VM_IMAGE) $(dir $(PACKAGES_LIST)) $(HOST_PKG)
+	scripts/check_updates.py bad $(VM_IMAGE) $(dir $(PACKAGES_LIST)) $(HOST_PKG)
 
 $(RUN_DISK_IMAGE): $(VM_DISK_BUILDER) $(DISK_IMAGE)
 	$(VM_DISK_BUILDER) --volume $@ $(RUN_DISK_SIZE) $(DISK_IMAGE)
@@ -335,7 +354,7 @@ $(GRUB_EMBEDDED_CFG): Makefile
 
 $(GRUB_CORE_IMG): $(GRUB_EMBEDDED_CFG)
 	mkdir -p $(@D)
-	$(GRUB_MKIMAGE) -O i386-pc -o $@ -p /boot/grub -c $(GRUB_EMBEDDED_CFG) biosdisk part_gpt ext2 regexp probe multiboot2 normal configfile echo test
+	$(GRUB_MKIMAGE) -O i386-pc -o $@ -p /boot/grub -c $(GRUB_EMBEDDED_CFG) biosdisk part_gpt ext2 regexp probe multiboot2 normal configfile echo test loadenv sleep keystatus
 
 $(ESP_IMAGE): scripts/build_esp_image.sh
 	GRUB_MKIMAGE="$(GRUB_MKIMAGE)" GRUB_EFI_DIR="$(GRUB_EFI_DIR)" scripts/build_esp_image.sh $@

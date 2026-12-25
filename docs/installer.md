@@ -76,6 +76,9 @@ not needed.
 - **Time zones** are the files of the IANA in `/usr/share/zoneinfo`, which come from the crate
   `jiff-tzdb`. `/etc/localtime` is a link to one of them, as on Linux. The C library reads it
   (`zones.rs` in `toolchain/rust-overlay/libc`), and so do programs with code of their own.
+- If the computer keeps Windows, the new system leaves the clock of the hardware in local time, as
+  Windows wants it (`/etc/adjtime`).
+- What only a medium needs is in the package `live`, which the new system does not get.
 - The names of the layouts, their titles, and their time zones are in
   `userland/src/keyboards.rs`, which `scripts/make_keyboard_layouts.py` makes together with the
   tables of the kernel.
@@ -126,11 +129,7 @@ saves pictures of all pages.
 
 1. **Wi-Fi**, with the driver for it.
 2. **Making room**: shrinking partitions of Windows or Linux that fill the disk.
-3. **The clock of computers with Windows**, which keeps local time where Ristux and Linux
-   expect UTC. Asking a time server would solve this for all.
-4. **Layouts for other letters**, such as Greek and Cyrillic, which need a key to switch.
+3. **Layouts for other letters**, such as Greek and Cyrillic, which need a key to switch.
    Guessing the layout from a keyboard that says its country helps little: most say none.
-5. **Other languages** for its own texts, which are in English.
-6. **Encryption** of the new system.
-7. **Updating** an installed system. Installing again erases it; see the
-   [roadmap](roadmap.md#keeping-it-running).
+4. **Other languages** for its own texts, which are in English.
+5. **Encryption** of the new system.

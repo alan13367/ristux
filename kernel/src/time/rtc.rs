@@ -56,17 +56,6 @@ fn days_of_month(year: u16, month: u8) -> u8 {
 }
 
 impl RtcTime {
-    pub const fn zero() -> Self {
-        Self {
-            year: 1970,
-            month: 1,
-            day: 1,
-            hour: 0,
-            minute: 0,
-            second: 0,
-        }
-    }
-
     pub fn from_unix_seconds(seconds: u64) -> Self {
         let mut days = seconds / SECONDS_PER_DAY;
         let rest = seconds % SECONDS_PER_DAY;

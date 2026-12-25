@@ -3,7 +3,7 @@
 gcc cc clang g++ c++ tcc	There is no C compiler on Ristux itself. Rust programs are built with 'cargo' and 'rustc'. For C, see 'linux --help': 'linux run gcc'.
 node npm npx yarn pnpm bun deno	There is no JavaScript on Ristux itself. Use that of Linux: 'linux run node', after 'sudo linux add alpine' and 'sudo linux install nodejs npm'.
 perl ruby php lua java go	This language is not on Ristux itself. Use 'python3', or that of Linux. See 'linux --help'.
-apt apt-get dpkg yum dnf rpm pacman apk brew snap	Ristux has no server for packages. 'pkg list' shows what is installed. 'sudo linux install' gets programs that were made for Linux.
+apt apt-get dpkg yum dnf rpm pacman apk brew snap	'pkg' has the packages of Ristux: 'pkg list' shows them, and 'sudo pkg upgrade' gets new versions. 'sudo linux install' gets programs that were made for Linux.
 docker podman	Use 'sandbox run' to run a command that reaches only what you give it.
 vim nvim nano emacs	Use 'edit FILE' to edit a file.
 wget	Use 'curl -O ADDRESS'.

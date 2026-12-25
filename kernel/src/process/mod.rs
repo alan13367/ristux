@@ -1023,8 +1023,7 @@ fn finish_process(pid: Pid) {
     let forgotten = with_table(|table| table.finish(pid));
     drop(forgotten);
     if pid == INIT_PID {
-        crate::println!("init exited unexpectedly; halting.");
-        crate::halt_loop();
+        panic!("init ended");
     }
 }
 

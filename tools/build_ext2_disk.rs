@@ -7,8 +7,10 @@ use std::{
 
 mod manifest_vars;
 mod package_archive;
+mod packages;
 
 use package_archive::Content;
+use packages::Package;
 
 const BLOCK_SIZE: usize = 4096;
 const DISK_SIZE: usize = 1536 * 1024 * 1024;
@@ -133,14 +135,6 @@ struct Builder {
     block_used: Vec<bool>,
     inode_used: Vec<bool>,
     next_free_block: usize,
-}
-
-struct PackageEntry {
-    name: String,
-    version: String,
-    path: String,
-    dependencies: Vec<String>,
-    post_install: String,
 }
 
 impl Builder {
@@ -694,6 +688,128 @@ impl Builder {
     }
 }
 
+/// Puts what a manifest names into the directory of the version, or into `/etc`.
+struct System {
+    builder: Builder,
+    /// `/system/VERSION`.
+    dir: String,
+    /// Paths below it, and the packages that manifests say.
+    named: BTreeMap<String, String>,
+    packages: BTreeMap<String, Package>,
+}
+
+impl System {
+    fn new(release: &str) -> Self {
+        let mut builder = Builder::new();
+        let dir = format!("/system/{release}");
+        for name in ["bin", "etc", "lib", "usr", "boot"] {
+            builder.ensure_dir(&format!("{dir}/{name}"), 0o755, 0, 0);
+        }
+        // What people install themselves stays when the system is replaced.
+        builder.add_link(&format!("{dir}/usr/local"), "../../../var/local");
+        for name in ["bin", "lib", "share"] {
+            builder.ensure_dir(&format!("/var/local/{name}"), 0o755, 0, 0);
+        }
+        builder.add_link("/system/current", release);
+        for (link, target) in packages::LINKS {
+            builder.add_link(link, &format!("system/current/{target}"));
+        }
+        Self {
+            builder,
+            dir,
+            named: BTreeMap::new(),
+            packages: BTreeMap::new(),
+        }
+    }
+
+    /// Where a file goes, and where its first contents stay, for settings.
+    fn places(&self, path: &str) -> Vec<String> {
+        match packages::place(path) {
+            Some(place) => vec![format!("{}/{place}", self.dir)],
+            None if path.starts_with("/etc/") => vec![path.to_owned(), format!("{}{path}", self.dir)],
+            None => vec![path.to_owned()],
+        }
+    }
+
+    fn add_file(&mut self, path: &str, data: Vec<u8>) {
+        let mode = manifest_file_mode(path);
+        for place in self.places(path) {
+            self.builder.add_file(&place, data.clone(), mode, 0, 0);
+        }
+    }
+
+    fn add_link(&mut self, path: &str, target: &str) {
+        for place in self.places(path) {
+            self.builder.add_link(&place, target);
+        }
+    }
+
+    /// Notes to which package a file belongs.
+    fn name(&mut self, path: &str, package: &str, version: &str, needs: &[String]) {
+        let place = packages::place(path).unwrap_or_else(|| path.trim_start_matches('/').to_owned());
+        assert!(
+            self.builder.entries.contains_key(&format!("{}/{place}", self.dir)),
+            "package {package} references missing {path}"
+        );
+        self.named.insert(place, package.to_owned());
+        let new = Package {
+            version: version.to_owned(),
+            needs: needs.to_vec(),
+        };
+        let known = self.packages.entry(package.to_owned()).or_insert(new.clone());
+        assert!(
+            known.version == new.version && known.needs == new.needs,
+            "package {package} has two versions, or needs different ones"
+        );
+    }
+
+    /// Writes down which packages there are.
+    fn describe(&mut self, release: &str) {
+        let output = env::var_os("RISTUX_PACKAGES_DIR").map(PathBuf::from);
+        let start = format!("{}/", self.dir);
+        let entries = self.builder.entries.iter();
+        let items = entries
+            .filter_map(|(path, entry)| {
+                let kind = match entry.kind {
+                    EntryKind::File => packages::Kind::File(entry.mode),
+                    EntryKind::Link => packages::Kind::Link,
+                    EntryKind::Directory => return None,
+                };
+                Some(packages::Item {
+                    path: path.strip_prefix(&start)?,
+                    kind,
+                    data: &entry.data,
+                })
+            })
+            .collect();
+        let sorted = packages::sort(items, &self.named);
+        let text = packages::describe(release, &sorted, &self.packages, output.as_deref())
+            .expect("write the packages");
+        if let Some(dir) = output {
+            fs::write(dir.join("packages.json"), &text).expect("write the list of packages");
+        }
+        let place = format!("{}/usr/share/pkg/packages.json", self.dir);
+        self.builder.add_file(&place, text.into_bytes(), 0o644, 0, 0);
+    }
+}
+
+const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash
+greeter:x:60:60:Login screen:/:/bin/false
+models:x:61:61:Model service:/:/bin/false
+sshd:x:62:62:SSH connections:/:/bin/false
+";
+const GROUP: &str = "root:x:0:
+adm:x:4:
+sudo:x:27:
+audio:x:29:
+shadow:x:42:
+greeter:x:60:
+models:x:61:
+sshd:x:62:
+";
+/// The groups of the first user.
+const GROUPS_OF_ALICE: [&str; 3] = ["adm", "sudo", "audio"];
+
 fn main() {
     let args = env::args().collect::<Vec<_>>();
     if !matches!(args.len(), 3 | 6..) {
@@ -712,25 +828,22 @@ fn main() {
         manifest.push_str(&fs::read_to_string(more).expect("read another manifest"));
     }
 
-    let mut builder = Builder::new();
-    builder.ensure_dir("/bin", 0o755, 0, 0);
-    builder.ensure_dir("/sbin", 0o755, 0, 0);
+    let release = fs::read_to_string(manifest_dir.join("release")).expect("read the release");
+    let release = release.trim();
+    let mut system = System::new(release);
+    let builder = &mut system.builder;
     builder.ensure_dir("/etc", 0o755, 0, 0);
     builder.ensure_dir("/home", 0o755, 0, 0);
     builder.ensure_dir("/home/alice", 0o755, 1000, 1000);
     builder.ensure_dir("/root", 0o700, 0, 0);
     builder.ensure_dir("/tmp", 0o777, 0, 0);
     builder.ensure_dir("/dev", 0o755, 0, 0);
-    builder.ensure_dir("/pkg", 0o755, 0, 0);
     builder.ensure_dir("/proc", 0o755, 0, 0);
     builder.ensure_dir("/sys", 0o755, 0, 0);
     builder.ensure_dir("/initrd", 0o755, 0, 0);
     builder.ensure_dir("/boot", 0o755, 0, 0);
     builder.ensure_dir("/boot/grub", 0o755, 0, 0);
 
-    let mut init_data = None;
-    let mut installed_file_checksums = BTreeMap::new();
-    let mut packages = Vec::new();
     for (line_index, line) in manifest.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -744,114 +857,71 @@ fn main() {
                 let data = fs::read(&source).unwrap_or_else(|err| {
                     panic!("read rootfs source {}: {}", source.display(), err)
                 });
-                if *path == "/bin/init" {
-                    init_data = Some(data.clone());
-                }
-                add_manifest_file(&mut builder, &mut installed_file_checksums, path, data);
+                system.add_file(path, data);
             }
             ["archive", path, source] => {
-                builder.add_archive(path, &manifest_dir.join(source));
+                system.builder.add_archive(path, &manifest_dir.join(source));
             }
-            ["link", path, target] => {
-                builder.add_link(path, target);
-            }
+            ["link", path, target] => system.add_link(path, target),
             ["package", name, version, path, options @ ..] => {
-                let (dependencies, post_install) = parse_package_options(options);
-                packages.push(PackageEntry {
-                    name: (*name).to_owned(),
-                    version: (*version).to_owned(),
-                    path: (*path).to_owned(),
-                    dependencies,
-                    post_install,
-                });
+                system.name(path, name, version, &needs(options));
             }
-            [
-                "package-archive",
-                name,
-                version,
-                source,
-                prefix,
-                options @ ..,
-            ] => {
-                let (dependencies, post_install) = parse_package_options(options);
+            ["package-archive", name, version, source, prefix, options @ ..] => {
                 let source = manifest_dir.join(source);
                 for file in package_archive::extract_package_archive(&source, prefix) {
-                    let path = file.path;
-                    let data = file.data;
-                    add_manifest_file(&mut builder, &mut installed_file_checksums, &path, data);
-                    packages.push(PackageEntry {
-                        name: (*name).to_owned(),
-                        version: (*version).to_owned(),
-                        path,
-                        dependencies: dependencies.clone(),
-                        post_install: post_install.clone(),
-                    });
+                    system.add_file(&file.path, file.data);
+                    system.name(&file.path, name, version, &needs(options));
                 }
             }
             ["package-tree", name, version, source, prefix, options @ ..] => {
-                let (dependencies, post_install) = parse_package_options(options);
                 let source = manifest_dir.join(source);
                 for (path, data) in collect_tree_files(&source, prefix) {
-                    add_manifest_file(&mut builder, &mut installed_file_checksums, &path, data);
-                    packages.push(PackageEntry {
-                        name: (*name).to_owned(),
-                        version: (*version).to_owned(),
-                        path,
-                        dependencies: dependencies.clone(),
-                        post_install: post_install.clone(),
-                    });
+                    system.add_file(&path, data);
+                    system.name(&path, name, version, &needs(options));
                 }
             }
             _ => panic!("invalid rootfs manifest line {}: {}", line_index + 1, line),
         }
     }
 
-    builder.add_file(
-        "/pkg/packages.txt",
-        package_index(&packages, &installed_file_checksums).into_bytes(),
-        0o644,
-        0,
-        0,
+    let about = format!(
+        "NAME=\"Ristux\"\nVERSION={release}\nVERSION_ID={release}\nID=ristux\nPRETTY_NAME=\"Ristux {release}\"\n"
     );
-    add_package_metadata(&mut builder, &packages);
-    if let Some(data) = init_data {
-        builder.add_file("/sbin/init", data, 0o755, 0, 0);
+    system.add_file("/usr/lib/os-release", about.into_bytes());
+    // The accounts that the system itself needs, for updates that bring new ones.
+    system.add_file("/usr/share/ristux/passwd", PASSWD.into());
+    system.add_file("/usr/share/ristux/group", GROUP.into());
+    if args.len() >= 6 {
+        for (name, source) in [("ristux.elf", &args[3]), ("initrd.bin", &args[4])] {
+            let place = format!("{}/boot/{name}", system.dir);
+            let data = fs::read(source).expect("read the kernel and its first files");
+            system.builder.add_file(&place, data, 0o644, 0, 0);
+        }
     }
-    builder.add_file(
-        "/etc/passwd",
-        b"root:x:0:0:root:/root:/bin/bash\ngreeter:x:60:60:Login screen:/:/bin/false\nmodels:x:61:61:Model service:/:/bin/false\nsshd:x:62:62:SSH connections:/:/bin/false\nalice:x:1000:1000:Alice:/home/alice:/bin/bash\n"
-            .to_vec(),
-        0o644,
-        0,
-        0,
-    );
-    builder.add_file(
-        "/etc/group",
-        b"root:x:0:\nadm:x:4:alice\nsudo:x:27:alice\naudio:x:29:alice\nshadow:x:42:\ngreeter:x:60:\nmodels:x:61:\nsshd:x:62:\nalice:x:1000:\n".to_vec(),
-        0o644,
-        0,
-        0,
-    );
-    builder.add_file(
-        "/etc/shadow",
-        b"root:::0:99999:7:::\ngreeter:!::0:99999:7:::\nmodels:!::0:99999:7:::\nsshd:!::0:99999:7:::\nalice:::0:99999:7:::\n".to_vec(),
-        0o640,
-        0,
-        42,
-    );
+    system.describe(release);
+
+    let mut builder = system.builder;
+    let passwd = format!("{PASSWD}alice:x:1000:1000:Alice:/home/alice:/bin/bash\n");
+    let group: String = GROUP
+        .lines()
+        .map(|line| match GROUPS_OF_ALICE.contains(&line.split(':').next().unwrap_or("")) {
+            true => format!("{line}alice\n"),
+            false => format!("{line}\n"),
+        })
+        .collect();
+    let shadow: String = passwd
+        .lines()
+        .map(|line| line.split(':').next().unwrap_or(""))
+        .map(|name| match name {
+            "root" | "alice" => format!("{name}:::0:99999:7:::\n"),
+            _ => format!("{name}:!::0:99999:7:::\n"),
+        })
+        .collect();
+    let group = format!("{group}alice:x:1000:\n");
+    builder.add_file("/etc/passwd", passwd.into_bytes(), 0o644, 0, 0);
+    builder.add_file("/etc/group", group.into_bytes(), 0o644, 0, 0);
+    builder.add_file("/etc/shadow", shadow.into_bytes(), 0o640, 0, 42);
     builder.add_file("/etc/hostname", b"ristux\n".to_vec(), 0o644, 0, 0);
-    builder.add_file(
-        "/etc/profile",
-        b"# Ristux system profile\nexport system_profile=profile-system\n\
-          export YAWL_SHELL=/bin/agent-sh\n\
-          # What people install for themselves, such as with pip.\n\
-          [ \"$HOME\" = / ] || PATH=\"$HOME/.local/bin:$PATH\"\n\
-          alias ls='ls --color=auto' grep='grep --color=auto'\n"
-            .to_vec(),
-        0o644,
-        0,
-        0,
-    );
     builder.add_file(
         "/root/.profile",
         b"# Ristux root profile\nexport user_profile=profile-root\n".to_vec(),
@@ -867,41 +937,16 @@ fn main() {
         1000,
     );
     if args.len() >= 6 {
-        builder.add_file(
-            "/boot/ristux.elf",
-            fs::read(&args[3]).expect("read installed kernel"),
-            0o644,
-            0,
-            0,
-        );
-        builder.add_file(
-            "/boot/initrd.bin",
-            fs::read(&args[4]).expect("read installed initrd"),
-            0o644,
-            0,
-            0,
-        );
-        builder.add_file(
-            "/boot/grub/grub.cfg",
-            fs::read(&args[5]).expect("read installed grub cfg"),
-            0o644,
-            0,
-            0,
-        );
+        let menu = fs::read(&args[5]).expect("read installed grub cfg");
+        builder.add_file("/boot/grub/grub.cfg", menu, 0o644, 0, 0);
+        // What GRUB and `pkg` tell each other: which version starts. GRUB can only write to a file
+        // that has its size already.
+        let mut state = format!("# GRUB Environment Block\nsaved={release}\n").into_bytes();
+        state.resize(1024, b'#');
+        builder.add_file("/boot/grub/grubenv", state, 0o644, 0, 0);
     }
 
     builder.finish(&output);
-}
-
-fn add_manifest_file(
-    builder: &mut Builder,
-    installed_file_checksums: &mut BTreeMap<String, u64>,
-    path: &str,
-    data: Vec<u8>,
-) {
-    let mode = manifest_file_mode(path);
-    installed_file_checksums.insert(String::from(path), checksum(&data));
-    builder.add_file(path, data, mode, 0, 0);
 }
 
 fn manifest_file_mode(path: &str) -> u16 {
@@ -979,121 +1024,14 @@ fn metadata_block_count(entry: &Entry) -> usize {
     single + double + double_children + triple + triple_double_children + triple_indirect_children
 }
 
-fn parse_package_options(options: &[&str]) -> (Vec<String>, String) {
-    let mut dependencies = Vec::new();
-    let mut post_install = String::new();
+fn needs(options: &[&str]) -> Vec<String> {
+    let mut needs = Vec::new();
     for option in options {
-        if let Some(value) = option.strip_prefix("deps=") {
-            dependencies = value
-                .split(',')
-                .filter(|dep| !dep.is_empty())
-                .map(str::to_owned)
-                .collect();
-        } else if let Some(value) = option.strip_prefix("post-install=") {
-            post_install = value.to_owned();
-        } else {
-            panic!("unknown package option {}", option);
-        }
+        let names = option.strip_prefix("deps=");
+        let names = names.unwrap_or_else(|| panic!("unknown package option {option}"));
+        needs.extend(names.split(',').map(str::to_owned));
     }
-    (dependencies, post_install)
-}
-
-fn add_package_metadata(builder: &mut Builder, packages: &[PackageEntry]) {
-    let mut names = packages
-        .iter()
-        .map(|package| package.name.clone())
-        .collect::<Vec<_>>();
-    names.sort();
-    names.dedup();
-
-    for name in names {
-        let mut entries = packages
-            .iter()
-            .filter(|package| package.name == name)
-            .collect::<Vec<_>>();
-        entries.sort_by(|a, b| a.path.cmp(&b.path));
-        let first = entries[0];
-        let version = &first.version;
-        let dependencies = &first.dependencies;
-        let post_install = &first.post_install;
-
-        let mut file_list = String::new();
-        for entry in &entries {
-            if entry.version != *version {
-                panic!("package {} has mixed versions", name);
-            }
-            if entry.dependencies != *dependencies {
-                panic!("package {} has mixed dependencies", name);
-            }
-            if entry.post_install != *post_install {
-                panic!("package {} has mixed post-install hooks", name);
-            }
-            file_list.push_str(&entry.path);
-            file_list.push('\n');
-        }
-
-        let mut dependency_list = String::new();
-        for dependency in dependencies {
-            dependency_list.push_str(dependency);
-            dependency_list.push('\n');
-        }
-
-        let base = format!("/pkg/db/{}", name);
-        builder.add_file(
-            &format!("{}/version", base),
-            format!("{}\n", version).into_bytes(),
-            0o644,
-            0,
-            0,
-        );
-        builder.add_file(
-            &format!("{}/files", base),
-            file_list.into_bytes(),
-            0o644,
-            0,
-            0,
-        );
-        builder.add_file(
-            &format!("{}/dependencies", base),
-            dependency_list.into_bytes(),
-            0o644,
-            0,
-            0,
-        );
-        builder.add_file(
-            &format!("{}/post-install", base),
-            format!("{}\n", post_install).into_bytes(),
-            0o644,
-            0,
-            0,
-        );
-    }
-}
-
-fn package_index(packages: &[PackageEntry], files: &BTreeMap<String, u64>) -> String {
-    let mut output = String::from("# name version path checksum\n");
-    for package in packages {
-        let checksum = files.get(&package.path).unwrap_or_else(|| {
-            panic!(
-                "package {} references missing {}",
-                package.name, package.path
-            )
-        });
-        output.push_str(&format!(
-            "{} {} {} {:016x}\n",
-            package.name, package.version, package.path, *checksum
-        ));
-    }
-    output
-}
-
-fn checksum(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in bytes {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x100_0000_01b3);
-    }
-    hash
+    needs
 }
 
 fn put_u16(buf: &mut [u8], offset: usize, value: u16) {

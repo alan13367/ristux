@@ -122,9 +122,11 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     sound::start();
     drivers::input::start();
     arch::x86_64::hardware_errors::start_watch();
-    println!("init: spawning /bin/init");
-    if let Err(err) = process::start_init("/bin/init") {
-        panic!("cannot run /bin/init: {:?}", err);
+    // An installed disk can have several versions of the system, and the boot loader chooses one.
+    let first = boot_config::value("init").unwrap_or("/bin/init");
+    println!("init: spawning {}", first);
+    if let Err(err) = process::start_init(first) {
+        panic!("cannot run {}: {:?}", first, err);
     }
     // From here on this is what the CPU does when no program wants it.
     sched::idle();

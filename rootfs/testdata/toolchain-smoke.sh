@@ -50,10 +50,5 @@ fi
 check_local_git
 HOME=/root rustc_metadata_probe --direct || exit 1
 HOME=/root rustc_metadata_probe --hosted || exit 1
-pkg info rustc
-pkg info cargo
-pkg info rustdoc
-pkg info rust-host-probe
-pkg info rustc-metadata-probe
-pkg info rust-core-libs
+pkg info rustc cargo rustdoc rust-std-libs
 echo toolchain-smoke: done

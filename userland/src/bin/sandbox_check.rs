@@ -200,7 +200,13 @@ fn status_in(sandbox: i32, run: impl FnOnce() -> i32) -> i32 {
 
 /// One that allows what most of the checks need.
 fn usual() -> i32 {
+    /// `AT_SYMLINK_NOFOLLOW`
+    const LINK_ITSELF: i32 = 0x100;
     let sandbox = create();
+    // The way to the programs leads over these.
+    for link in [c"/bin", c"/system/current"] {
+        let _ = sys::sandbox_allow(sandbox, HERE, link.as_ptr().cast(), READ, LINK_ITSELF);
+    }
     for (path, rights) in [
         ("/bin", READ | RUN),
         ("/etc", READ),
@@ -383,7 +389,10 @@ fn check_files(checks: &mut Checks) {
             "a directory on the way shows what leads on",
             names(PLACE) == "open other read tmp",
         );
-        checks.that("so does the root", names("/") == "bin dev etc proc tmp var");
+        checks.that(
+            "so does the root",
+            names("/") == "bin dev etc proc system tmp var",
+        );
         checks.that(
             "a directory shows no hidden files",
             names(".") == "absolute dir file keep reading relative up",

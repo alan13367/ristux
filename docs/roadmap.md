@@ -68,10 +68,8 @@ matters to some.
 
 | Gap | Weight | What it takes |
 | --- | --- | --- |
-| **No updates.** A new version means a new installation | Blocks | Signed packages on a server, and a way back when a new system does not start |
-| No software to add, apart from programs for Linux | Blocks | The same server; `pkg` only knows what is installed |
-| Nothing says that Firefox needs an update | Hurts | A check in the background, and a message |
-| The clock is never set | Hurts | A time server. The clock is wrong beside Windows, and HTTPS fails when it is far off. |
+| **No server for updates.** [Updates](updates.md) work, but only from a server of your own | Blocks | A place for the files, and the key that signs them |
+| No software to add, apart from programs for Linux | Hurts | Packages on that server. `pkg install` is there |
 | Timers for services, limits for them, stopping them in order | Later | See [services.md](services.md) |
 
 ### Security

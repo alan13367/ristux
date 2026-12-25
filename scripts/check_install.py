@@ -34,7 +34,8 @@ KEYS = {
     " ": "spc", "\n": "ret", "\t": "tab", "-": "minus", "/": "slash", ".": "dot", ";": "semicolon",
     "|": "shift-backslash", "_": "shift-minus", "=": "equal", "'": "apostrophe",
     "%": "shift-5", "*": "shift-8", "$": "shift-4", "?": "shift-slash", "\\": "backslash",
-    "(": "shift-9", ")": "shift-0", "+": "shift-equal",
+    "(": "shift-9", ")": "shift-0", "+": "shift-equal", ">": "shift-dot", "<": "shift-comma",
+    ":": "shift-semicolon", "&": "shift-7", ",": "comma",
 }
 ESCAPES = re.compile(r"\x1b(\[[0-9;?]*[A-Za-z]|[78=>c])")
 # A computer without help from the processor of this one is slow.
@@ -49,12 +50,12 @@ OTHERS = [(1, 40, "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"), (41, 100, "0fc63daf-8
 
 
 def add_other_system(path, size, work):
-    """Makes a partition table, a boot partition of Ubuntu, and one with files."""
+    """Makes a partition table, a boot partition of Ubuntu and Windows, and one with files."""
     volume = work / "other-esp"
     with open(volume, "wb") as file:
         file.truncate(OTHERS[0][1] * MIB)
     subprocess.run(["mformat", "-F", "-i", volume, "::"], check=True)
-    subprocess.run(["mmd", "-i", volume, "::/EFI", "::/EFI/ubuntu"], check=True)
+    subprocess.run(["mmd", "-i", volume, "::/EFI", "::/EFI/ubuntu", "::/EFI/Microsoft"], check=True)
     entries = b""
     for start, length, kind in OTHERS:
         first, last = start * MIB // SECTOR, (start + length) * MIB // SECTOR - 1
@@ -200,7 +201,7 @@ def set_up(computer, disk, is_cancelled, is_beside, has_desktop):
     computer.type("\n")
     computer.expect("Where should Ristux go")
     if is_beside:
-        computer.expect("Free space on .*?Has Ubuntu.*?All of")
+        computer.expect("Free space on .*?Has Ubuntu and Windows.*?All of")
     computer.expect(re.escape(f"({disk})"))
     time.sleep(1)
     page = computer.text().rsplit("Where should Ristux go", 1)[1]
@@ -231,7 +232,7 @@ def set_up(computer, disk, is_cancelled, is_beside, has_desktop):
     computer.type("\n")
     computer.expect("Ready to install")
     if is_beside:
-        computer.expect("Kept.*Ubuntu, and all partitions")
+        computer.expect("Kept.*Ubuntu, Windows, and all partitions")
     computer.picture("6-summary")
     if is_cancelled:
         computer.type("yes\n")
@@ -374,7 +375,7 @@ def check_boot_menu(computer, own):
     computer.expect(r"\$ ")
 
 
-def use(work, arguments, is_uefi, has_desktop, pictures):
+def use(work, arguments, is_uefi, is_beside, has_desktop, pictures):
     computer = Computer(work, "first", arguments, pictures)
     try:
         if has_desktop:
@@ -387,6 +388,10 @@ def use(work, arguments, is_uefi, has_desktop, pictures):
         computer.expect(r"uid=1000\(bob\).*sudo")
         computer.expect("/home/bob\n(.*\n)*?ristux\nus\nThere are: (.*\n)*?bob\nkept\n")
         # `date` finds the zone by itself, and `bash` asks the C library.
+        # Windows wants the hardware to have the local time.
+        is_local = "yes" if is_beside else "no"
+        computer.type("timedatectl | tail -1\n")
+        computer.expect(f"\n *RTC in local TZ: {is_local}\n")
         computer.type("date +%Z; printf '%(%Z)T\\n' -1; readlink /etc/localtime\n")
         computer.expect("\n(CES?T)\n\\1\n/usr/share/zoneinfo/Europe/Madrid\n")
         computer.picture("9-first-start")
@@ -502,7 +507,7 @@ def main():
         finally:
             computer.stop()
         if mode != "cancel":
-            use(work, [*always, *disks], mode != "bios", has_desktop, pictures)
+            use(work, [*always, *disks], mode != "bios", is_beside, has_desktop, pictures)
             check_files(disk)
         if is_beside and others(disk) != before:
             raise Failed("the other system on the disk has changed")

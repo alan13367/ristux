@@ -449,6 +449,8 @@ fn sleep_until_wall_time(end: u64) -> Result<u64, i64> {
         let has_changed = || (crate::time::wall_clock_changes() != changes).then_some(());
         match sched::wait_for(&[Event::Clock], Some(deadline), has_changed) {
             Ok(()) => {}
+            // The clock can have become slower meanwhile.
+            Err(WaitError::TimedOut) if crate::time::now_nanos() < end => {}
             Err(WaitError::TimedOut) => return Ok(0),
             Err(err) => return Err(wait_errno(err, Some(deadline), EAGAIN)),
         }

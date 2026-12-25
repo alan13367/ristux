@@ -75,7 +75,7 @@ The disk has a GPT partition table and starts on both UEFI and BIOS computers.
 | 3 | ext2 root filesystem, up to 4 TiB |
 
 GRUB finds partition 3 on its own disk, and tells the kernel its identifier with
-`root=PARTUUID=`. The disk may therefore be called `sda` or `vda`. Boot options are
-in `/boot/grub/grub.cfg`.
+`root=PARTUUID=`. The disk may therefore be called `sda` or `vda`. Updates never touch
+`/boot/grub/grub.cfg`, which finds the versions of the system. See [updates.md](updates.md).
 
 There is no swap or encryption.

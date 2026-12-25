@@ -104,23 +104,6 @@ case "$SCENARIO" in
     COMMANDS=("fs_check keep" "__expect fs_check: ")
     EXPECTS=("^fs_check: left files for the next start$")
     ;;
-  pkg-reboot)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "echo persistent package payload > /home/pkg_reboot_payload"
-      "echo /home/pkg_reboot_payload > /home/pkg_reboot.files"
-      "pkg register reboot-pkg 1.0 /home/pkg_reboot.files"
-      "pkg verify reboot-pkg"
-      "pkg info reboot-pkg"
-    )
-    EXPECTS=(
-      "^registered reboot-pkg 1\\.0$"
-      "^verified reboot-pkg$"
-      "^name: reboot-pkg$"
-      "^version: 1\\.0$"
-      "^  /home/pkg_reboot_payload$"
-    )
-    ;;
   commands)
     # What ordinary commands do, compared with Linux. See docs/commands.md.
     COMMANDS=("command_check /usr/share/testdata/commands/*.txt" "__expect  passed, " "__prompt")
@@ -172,6 +155,11 @@ case "$SCENARIO" in
     # Services with the files of systemd, and the journal.
     COMMANDS=("services_check" "__expect services.sh: " "__prompt")
     EXPECTS=("^services.sh: [0-9]* passed, 0 failed$")
+    ;;
+  clock)
+    # The clock, with a time server of its own.
+    COMMANDS=("clock_check" "__expect clock.sh: " "__prompt")
+    EXPECTS=("^clock.sh: [0-9]* passed, 0 failed$")
     ;;
   ssh)
     # The server and all clients of SSH, on one computer.
@@ -621,15 +609,12 @@ case "$SCENARIO" in
       "__sendkey ret"
       "cat /tmp/editcheck.txt"
       "which vi"
-      "pkg info vi"
     )
     EXPECTS=(
       "^alpha$"
       "^beta$"
       "^gamma$"
       "^/bin/vi$"
-      "^name: vi$"
-      "^  edit$"
       "^  /bin/vi$"
     )
     ;;
@@ -1026,31 +1011,52 @@ case "$SCENARIO" in
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
     COMMANDS=(
       "udp 127.0.0.1 9000 ristux"
-      "pkg info udp"
     )
     EXPECTS=(
       "^udp recv: ristux$"
-      "^name: udp$"
-      "^  /bin/udp$"
     )
     ;;
   pkg)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-2}"
+    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
     COMMANDS=(
       "pkg list"
-      "pkg info tar"
-      "pkg files tar"
+      "pkg info cargo"
+      "pkg files findutils"
+      "pkg deps rust-std-libs"
+      "pkg owner /bin/tar /bin/ls /usr/bin/none /etc/motd"
+      "pkg info none; echo status-\$?"
+      "pkg verify"
+      "__expect yawl: "
+      "echo more >> /usr/share/misc/pci.ids; rm /bin/rg; chmod 700 /bin/fd"
+      "pkg verify ripgrep fd pci-ids findutils; echo status-\$?"
+      "pkg versions"
+      "pkg remove fd; pkg upgrade; pkg rollback"
+      "ls -l /bin | cat"
     )
     EXPECTS=(
-      "^ar 0.1.0$"
-      "^tar 0.1.0$"
-      "^name: tar$"
-      "^version: 0.1.0$"
-      "^files:$"
-      "^  /bin/tar$"
-      "^dependencies:$"
-      "^post-install:$"
-      "^/bin/tar$"
+      "^tzdata 20[0-9]*[a-z]$"
+      "^name: cargo$"
+      "^version: $RUST_VERSION_RE$"
+      "^needs: rustc rust-std-libs$"
+      "^/bin/xargs$"
+      "^ristux-ld$"
+      "^ristux$"
+      "^coreutils$"
+      "^pkg: /usr/bin/none belongs to no package$"
+      "^base-files$"
+      "^pkg: none is not installed$"
+      "^python: all [0-9]* files are right$"
+      "^ristux: all [0-9]* files are right$"
+      "^/usr/share/misc/pci.ids: has changed$"
+      "^/bin/rg: is missing$"
+      "^/bin/fd: has changed$"
+      "^findutils: all 2 files are right$"
+      "^status-1$"
+      "^[0-9.]*  runs now$"
+      "^pkg: fd belongs to the system and cannot be removed$"
+      "^pkg: no server is set; add"
+      "^pkg: there is no older version here$"
+      " /bin -> system/current/bin$"
     )
     ;;
   ar)
@@ -1084,26 +1090,10 @@ case "$SCENARIO" in
       "pkgconf --print-requires ristux"
       "pkgconf --cflags ristux"
       "pkgconf --libs ristux"
-      "pkg info ristux-pc"
     )
     EXPECTS=(
       "^pkgconf 0.1.0$"
       "^0.1.0$"
-      "^name: ristux-pc$"
-      "^  /bin/uname$"
-    )
-    ;;
-  pkg-hook)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "pkg hook ristux-pc"
-      "pkg run-hook ristux-pc"
-      "echo hook-status-\$?"
-    )
-    EXPECTS=(
-      "^/bin/uname$"
-      "^Linux$"
-      "^hook-status-0$"
     )
     ;;
   make)
@@ -1129,7 +1119,6 @@ case "$SCENARIO" in
       "cd /"
       "make -s -C /tmp/makeopts VALUE=cli"
       "cat /tmp/makeopts/out"
-      "pkg info make"
     )
     EXPECTS=(
       "^built-ristux$"
@@ -1137,9 +1126,7 @@ case "$SCENARIO" in
       "^cli$"
       "^cli$"
       "^make$"
-      "^name: make$"
       "^version: 0.1.0$"
-      "^  /bin/make$"
     )
     ;;
   toolchain)
@@ -1171,21 +1158,10 @@ case "$SCENARIO" in
       "rust_host_probe"
       "__prompt"
       "__expect rust_host_probe: done"
-      "pkg info rustc"
+      "pkg verify rustc cargo rustdoc ristux-ld rust-std-libs rust-ristux-overlays"
       "__prompt"
-      "pkg info cargo"
-      "__prompt"
-      "pkg info rustdoc"
-      "__prompt"
-      "pkg info ristux-ld"
-      "__prompt"
-      "pkg info rust-host-probe"
-      "__prompt"
-      "pkg info rust-core-libs"
-      "__prompt"
-      "pkg info rust-std-libs"
-      "__prompt"
-      "pkg info rust-ristux-overlays"
+      "__expect rustdoc: all "
+      "pkg files rust-std-libs"
       "__prompt"
     )
     EXPECTS=(
@@ -1221,48 +1197,13 @@ case "$SCENARIO" in
       "^rust_host_probe: exit group threads ok$"
       "^rust_host_probe: synchronization ok$"
       "^rust_host_probe: done$"
-      "^name: rustc$"
-      "^  ristux-ld$"
-      "^  /bin/rustc$"
-      "^  /usr/lib/rustlib/ristux-rust-manifest\\.toml$"
-      "^  /usr/lib/rustlib/x86_64-unknown-ristux/target\\.json$"
-      "^name: cargo$"
-      "^  rustc$"
-      "^  /bin/cargo$"
-      "^name: rustdoc$"
-      "^  /bin/rustdoc$"
-      "^name: ristux-ld$"
-      "^version: 0\\.3\\.0-bootstrap$"
-      "^  /bin/ristux-ld$"
-      "^  /usr/lib/rustlib/x86_64-unknown-ristux/bin/ristux-ld$"
-      "^name: rust-host-probe$"
-      "^  rustc$"
-      "^  cargo$"
-      "^  rustdoc$"
-      "^  /bin/rust_host_probe$"
-      "^name: rust-core-libs$"
-      "^version: $RUST_VERSION_RE$"
-      "^  /usr/lib/rustlib/x86_64-unknown-ristux/lib/libcore-.*\\.rlib$"
-      "^  /usr/lib/rustlib/x86_64-unknown-ristux/lib/liballoc-.*\\.rlib$"
-      "^  /usr/lib/rustlib/x86_64-unknown-ristux/lib/libcompiler_builtins-.*\\.rlib$"
-      "^name: rust-std-libs$"
-      "^version: $RUST_VERSION_RE$"
-      "^  /usr/lib/rustlib/x86_64-unknown-ristux/lib/libstd-.*\\.rlib$"
-      "^  /usr/lib/rustlib/x86_64-unknown-ristux/lib/libstd-.*\\.rmeta$"
-      "^  /usr/lib/rustlib/x86_64-unknown-ristux/lib/libpanic_abort-.*\\.rlib$"
-      "^  /usr/lib/rustlib/x86_64-unknown-ristux/lib/liblibc-.*\\.rlib$"
-      "^  rustc$"
-      "^  ristux-ld$"
-      "^  rust-ristux-overlays$"
-      "^name: rust-ristux-overlays$"
-      "^version: $RUST_VERSION_RE$"
-      "^  /usr/lib/rustlib/src/ristux-overlays/README\\.md$"
-      "^  /usr/lib/rustlib/src/ristux-overlays/libc/src/unix/ristux/alloc\\.rs$"
-      "^  /usr/lib/rustlib/src/ristux-overlays/probe/restricted_main\\.rs$"
-      "^  /usr/lib/rustlib/src/ristux-overlays/rust-src/library/std/src/sys/alloc/ristux\\.rs$"
-      "^  /usr/lib/rustlib/src/ristux-overlays/rust-src/library/std/src/sys/sync/futex/ristux\\.rs$"
-      "^  rustc$"
-      "^  ristux-ld$"
+      "^rustc: all [0-9]* files are right$"
+      "^cargo: all [0-9]* files are right$"
+      "^ristux-ld: all [0-9]* files are right$"
+      "^rust-std-libs: all [0-9]* files are right$"
+      "^rust-ristux-overlays: all [0-9]* files are right$"
+      "^/usr/lib/rustlib/x86_64-unknown-ristux/lib/libcore-.*\\.rlib$"
+      "^/usr/lib/rustlib/x86_64-unknown-ristux/lib/libstd-.*\\.rmeta$"
     )
     ;;
   cargo-local)
@@ -1403,21 +1344,10 @@ case "$SCENARIO" in
       "__expect std_check: "
       "__prompt"
       "rust_std_probe"
-      "pkg info rust-std-probe"
-      "pkg info rust-ristux-overlays"
     )
     EXPECTS=(
       "^std_check: [0-9]* passed, 0 failed$"
       "^hello from Ristux std thread 42$"
-      "^name: rust-std-probe$"
-      "^version: 0\\.1\\.0$"
-      "^  rustc$"
-      "^  ristux-ld$"
-      "^  /bin/rust_std_probe$"
-      "^name: rust-ristux-overlays$"
-      "^version: $RUST_VERSION_RE$"
-      "^  /usr/lib/rustlib/src/ristux-overlays/README\\.md$"
-      "^  /usr/lib/rustlib/src/ristux-overlays/probe/restricted_main\\.rs$"
     )
     ;;
   sysinfo)
@@ -1432,8 +1362,6 @@ case "$SCENARIO" in
       "free"
       "cat /proc/uptime"
       "cat /proc/meminfo"
-      "pkg info uptime"
-      "pkg info free"
     )
     EXPECTS=(
       "^ [0-9:]* up [0-9][0-9]* min,  1 user,  load average: [0-9]*\\.[0-9][0-9], [0-9]*\\.[0-9][0-9], [0-9]*\\.[0-9][0-9]$"
@@ -1452,10 +1380,6 @@ case "$SCENARIO" in
       "^MemAvailable:"
       "^HeapUsed:"
       "^HeapFree:"
-      "^name: uptime$"
-      "^  /bin/uptime$"
-      "^name: free$"
-      "^  /bin/free$"
     )
     ;;
   ps)
@@ -1467,7 +1391,6 @@ case "$SCENARIO" in
       "ls /proc | cat"
       "cat /proc/self/status"
       "sleep 100 & sleep 1; pgrep -a sleep; pkill -e sleep"
-      "pkg info pgrep"
     )
     EXPECTS=(
       "^    PID TTY          TIME CMD$"
@@ -1482,8 +1405,6 @@ case "$SCENARIO" in
       "^State:.R (running)$"
       "^[0-9]* sleep 100$"
       "^sleep killed (pid [0-9]*)$"
-      "^name: pgrep$"
-      "^  /bin/pgrep$"
     )
     ;;
   df)
@@ -2005,21 +1926,6 @@ if [[ "$SCENARIO" == disks ]]; then
   check_log "$REBOOT_SERIAL_LOG" \
     "Ext2 mounted from /dev/nvme0n1 as /" \
     "^fs_check: [0-9]* passed, 0 failed$"
-fi
-
-if [[ "$SCENARIO" == "pkg-reboot" ]]; then
-  REBOOT_SERIAL_LOG="${RISTUX_QUICK_REBOOT_SERIAL_LOG:-/tmp/ristux-quick-pkg-reboot-second.log}"
-  run_machine "$REBOOT_SERIAL_LOG" \
-    "pkg info reboot-pkg" "pkg files reboot-pkg" "pkg verify reboot-pkg" \
-    "cat /home/pkg_reboot_payload" "__prompt"
-  check_log "$REBOOT_SERIAL_LOG" \
-    "Kernel self-test harness passed" \
-    "Ext2 mounted from /dev/vda as / with devfs, procfs, and tmpfs overlays." \
-    "^name: reboot-pkg$" \
-    "^version: 1\\.0$" \
-    "^/home/pkg_reboot_payload$" \
-    "^verified reboot-pkg$" \
-    "^persistent package payload$"
 fi
 
 echo "ristux quick fixture '$SCENARIO' passed: $SERIAL_LOG${REBOOT_SERIAL_LOG:+ $REBOOT_SERIAL_LOG}"

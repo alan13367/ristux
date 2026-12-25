@@ -22,6 +22,7 @@ use ristux_programs::{
 };
 
 use crate::{
+    computer::{self, Disk},
     disk_install::{self, BootImages, Installed, RANDOM_BYTES, Source, TABLE_BYTES},
     zones,
 };
@@ -31,11 +32,8 @@ const BOOT_FILES: &str = "/usr/lib/ristux-setup";
 const MOUNT_POINT: &str = "/tmp/ristux-setup";
 /// The user of the system that is only tried.
 const SAMPLE_USER: &str = "alice";
-/// What only a system on installation media needs.
-const LIVE_FILES: [&str; 2] = [
-    "etc/ristux/desktop.conf",
-    "usr/share/applications/install.desktop",
-];
+/// The package with what only a system on installation media needs.
+const LIVE: &str = "live";
 
 /// Where GRUB is on its partition. Firmware also looks there without an entry in its menu.
 const LOADER: &str = r"\EFI\BOOT\BOOTX64.EFI";
@@ -298,6 +296,15 @@ impl Drop for Mounted {
     }
 }
 
+/// Whether the computer still has Windows after the installation.
+fn keeps_windows(settings: &Settings) -> bool {
+    let is_erased = |disk: &Disk| disk.name == settings.disk && settings.space.is_none();
+    let has_windows = |disk: &Disk| disk.systems.iter().any(|name| name == "Windows");
+    computer::disks()
+        .iter()
+        .any(|disk| has_windows(disk) && !is_erased(disk))
+}
+
 /// Makes the copy the system of its user, with its own commands.
 fn personalize(settings: &Settings, root: &Path) -> Result {
     let write = |path: &str, text: String| {
@@ -318,14 +325,11 @@ fn personalize(settings: &Settings, root: &Path) -> Result {
         "etc/ristux/system.conf",
         format!("# What comes first after the start: desktop or terminal.\nstart = {first}\n"),
     )?;
-    for path in LIVE_FILES {
-        match fs::remove_file(root.join(path)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                return Err(failed("cannot take the setup away")(error));
-            }
-            _ => {}
-        }
+    if keeps_windows(settings) {
+        // It wants the clock of the computer to have the local time. See `timedatectl`.
+        write("etc/adjtime", "0.0 0 0.0\n0\nLOCAL\n".to_owned())?;
     }
+    run(root, &["pkg", "remove", LIVE], "")?;
     let clock = root.join("etc/localtime");
     fs::remove_file(&clock)
         .and_then(|()| symlink(Path::new(zones::DIRECTORY).join(&settings.zone), &clock))

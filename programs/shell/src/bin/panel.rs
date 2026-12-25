@@ -1,13 +1,15 @@
 //! `panel`: the bar at an edge of the screen, with the programs, the clock, and the state of the
 //! computer. The desktop starts it.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use ristux_shell::{
     Wish,
     applications::{self, Application},
-    ask, complain, start,
-    status::{DAYS, MONTHS, Network, Time, Volume, month},
+    ask, complain,
+    notices::Notice,
+    start,
+    status::{self, DAYS, MONTHS, Network, Time, Volume, month},
 };
 use ristux_toolkit::{
     Align, Element, Length, Program, column, icon, icon_button, keys, layers, line, row, run_panel,
@@ -56,6 +58,8 @@ struct Panel {
     shown: (i32, i32),
     network: Network,
     volume: Option<Volume>,
+    /// When the message about updates that was shown last is from.
+    reminded: Option<SystemTime>,
 }
 
 fn panel_place(settings: &Desktop, screen: (i32, i32), has_menu: bool) -> Place {
@@ -95,6 +99,27 @@ impl Panel {
             shown: (time.year, time.month),
             network: Network::read(),
             volume: Volume::read(),
+            reminded: None,
+        }
+    }
+
+    /// Shows what is new, once in a session.
+    fn remind(&mut self) {
+        let Some((time, body)) = status::updates() else {
+            return;
+        };
+        if self.reminded.replace(time) == Some(time) {
+            return;
+        }
+        let notice = Notice {
+            title: "There are updates".into(),
+            body,
+            icon: "download".into(),
+            millis: Some(20_000),
+            ..Notice::default()
+        };
+        if let Err(error) = notice.send() {
+            complain("panel", &error);
         }
     }
 
@@ -403,6 +428,7 @@ impl Program for Panel {
                 self.time = Time::now();
                 self.network = Network::read();
                 self.volume = Volume::read();
+                self.remind();
             }
             Message::Toggle(menu) => {
                 let menu = Some(menu).filter(|menu| self.menu != Some(*menu));

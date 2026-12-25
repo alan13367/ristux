@@ -1,0 +1,8 @@
+# Ristux system profile
+export system_profile=profile-system
+export YAWL_SHELL=/bin/agent-sh
+# What people install for themselves, such as with pip.
+[ "$HOME" = / ] || PATH="$HOME/.local/bin:$PATH"
+# What 'pkg' has found out, for people.
+if [ -t 1 ] && [ -s /run/updates ]; then cat /run/updates; fi
+alias ls='ls --color=auto' grep='grep --color=auto'
