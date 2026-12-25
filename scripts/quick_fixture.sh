@@ -717,12 +717,12 @@ case "$SCENARIO" in
     # and the shell behind the desktop shows it. A place for a character has 9x20 pixels.
     COMMANDS=(
       "touch /tmp/said; chmod 666 /tmp/said; tail -f /tmp/said &"
-      "seat -f alice /bin/desktop" "__wait 4"
+      "seat -f alice /bin/desktop" "__wait 4" "__sendkey ctrl-alt-t" "__wait 2"
       "stty size >> /tmp/said" "__expect 26 90"
       'echo "$(id -un) $TERM $(tty)" >> /tmp/said' "__expect alice xterm-256color /dev/pts/"
       # A double click marks a word, and the middle button types it.
       "clear" "cat >> /tmp/said" "a copied-word" "__expect a copied-word"
-      "__monitor mouse_move -600 -400" "__monitor mouse_move 260 185"
+      "__monitor mouse_move -600 -400" "__monitor mouse_move 260 163"
       "__click 1 2" "__wait 0.5"
       "__sendkey x" "__click 4 1" "__wait 0.5"
       "__sendkey ret" "__expect xcopied-word"
@@ -735,7 +735,7 @@ case "$SCENARIO" in
       "seq 1 200000; echo done >> /tmp/said" "__expect done"
       # A double click on the title makes the window as large as the screen.
       "__monitor mouse_move 200 -50" "__click 1 2" "__wait 1"
-      "stty size >> /tmp/said" "__expect 37 140"
+      "stty size >> /tmp/said" "__expect 35 140"
       # Another terminal, and one that ends with its shell.
       "__sendkey ctrl-alt-t" "__wait 2" "tty >> /tmp/said; exit" "__expect /dev/pts/1" "__wait 1"
       # A program in the terminal hears that its window has closed.
@@ -745,11 +745,53 @@ case "$SCENARIO" in
       'echo "the desktop ended with $?"' "__prompt"
       # Its own console asks who is there.
       "__sendkey ctrl-alt-f7" "__wait 1" "root" "__wait 1" "root" "__wait 4"
+      "__sendkey ctrl-alt-t" "__wait 2"
       'echo "now $(id -un)" >> /tmp/said' "__expect now root"
       "__sendkey ctrl-alt-backspace" "__wait 1" "__sendkey ctrl-alt-f1" "__wait 1"
       "ps | grep -c [t]erminal" "__prompt"
     )
     EXPECTS=("^the desktop ended with 0$" "^0$")
+    ;;
+  shell)
+    # The panel, the launcher, the settings, and the files, as a user has them.
+    COMMANDS=(
+      "touch /tmp/said; chmod 666 /tmp/said; tail -f /tmp/said &"
+      "seat -f alice" "__wait 4"
+      # The launcher finds the settings, whose button makes everything light.
+      "__sendkey meta_l" "__wait 1" "settings" "__wait 2"
+      "__monitor mouse_move 336 -212" "__click 1 1" "__wait 1" "__sendkey alt-f4" "__wait 0.5"
+      "__sendkey meta_l" "__wait 1" "terminal" "__wait 2"
+      'echo "here is $(id -un)" >> /tmp/said' "__expect here is alice"
+      "cat .config/ristux/desktop.conf >> /tmp/said" "__expect style = light"
+      # The same key closes the launcher, and what comes then goes to the window again.
+      "__sendkey meta_l" "__wait 1" "__sendkey meta_l" "__wait 1"
+      "echo typed again >> /tmp/said" "__expect typed again"
+      # Other programs hear nothing about windows, and cannot cover them.
+      "panel 2>> /tmp/said" "__expect only the desktop itself can start this"
+      # The button of a program hides its window, and shows it again.
+      "__monitor mouse_move -500 300" "__monitor mouse_move -400 266" "__click 1 1" "__wait 1"
+      "echo hidden >> /tmp/said" "__wait 0.5" "__click 1 1" "__wait 1"
+      "echo shown >> /tmp/said" "__expect shown"
+      # A panel that crashes comes back.
+      "kill -9 \$(pgrep -x panel); sleep 2; echo panels: \$(pgrep -cx panel) >> /tmp/said"
+      "__expect panels: 1"
+      # Nothing happens while nothing happens.
+      "ticks() { cat /proc/\$(pgrep -x panel)/stat /proc/\$(pgrep -x desktop)/stat | awk '{n += \$14 + \$15} END {print n}'; }"
+      "sleep 1; a=\$(ticks); sleep 4; b=\$(ticks); echo idle: \$((b - a < 3)) >> /tmp/said"
+      "__expect idle: 1"
+      # The files: a directory, another name for it, and the trash.
+      "echo text > old; files & sleep 2" "__wait 2.5"
+      "__sendkey ctrl-n" "__wait 0.5" "made here" "__wait 0.5"
+      "__sendkey f2" "__wait 0.5" "__sendkey ctrl-a" "renamed" "__wait 0.5"
+      "__sendkey o" "__sendkey delete" "__wait 1" "__sendkey alt-f4" "__wait 1"
+      "ls -d renamed made* old .local/share/Trash/files/old >> /tmp/said 2>&1; echo listed >> /tmp/said"
+      "__expect .local/share/Trash/files/old" "__expect listed"
+      "__sendkey meta_l" "__wait 1" "log out" "__prompt"
+      'echo "the desktop ended with $?"' "__prompt"
+      "grep -c hidden /tmp/said; grep -c renamed /tmp/said" "__prompt"
+      "ps | grep -cE '[p]anel|[l]auncher|[t]erminal'" "__prompt"
+    )
+    EXPECTS=("^the desktop ended with 0$" "^0$" "^1$")
     ;;
   shutdown-timer)
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-2}"

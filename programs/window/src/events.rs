@@ -14,6 +14,7 @@ use wayland_client::{
         wl_callback::{self, WlCallback},
         wl_compositor::WlCompositor,
         wl_keyboard::{self, KeyState, WlKeyboard},
+        wl_output::{self, WlOutput},
         wl_pointer::{self, Axis, ButtonState, WlPointer},
         wl_registry::{self, WlRegistry},
         wl_seat::WlSeat,
@@ -34,7 +35,12 @@ use wayland_protocols::xdg::{
     },
 };
 
-use crate::{Event, Events, Held, Key, Pointer, clipboard::Clipboard};
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::ZwlrLayerShellV1,
+    zwlr_layer_surface_v1::{Event as Placed, ZwlrLayerSurfaceV1},
+};
+
+use crate::{Event, Events, Held, Key, Pointer, clipboard::Clipboard, others::Other};
 
 /// A second click counts as one until then, if it is close enough.
 const SECOND_CLICK_MILLIS: u32 = 400;
@@ -86,6 +92,10 @@ pub struct State {
     wheel_steps: i32,
     wheel_way: f64,
     last_click: Option<Click>,
+
+    pub others: Vec<Other>,
+    /// The size of the screen in pixels.
+    pub screen: (i32, i32),
 }
 
 impl State {
@@ -112,6 +122,8 @@ impl State {
             wheel_steps: 0,
             wheel_way: 0.0,
             last_click: None,
+            others: Vec::new(),
+            screen: (0, 0),
         }
     }
 
@@ -237,6 +249,12 @@ dispatch!(WlRegistry, wl_registry::Event, |state, _registry, event| {
     }
 });
 
+dispatch!(WlOutput, wl_output::Event, |state, _output, event| {
+    if let wl_output::Event::Mode { width, height, .. } = event {
+        state.screen = (width, height);
+    }
+});
+
 dispatch!(XdgWmBase, xdg_wm_base::Event, |_state, base, event| {
     if let xdg_wm_base::Event::Ping { serial } = event {
         base.pong(serial);
@@ -246,6 +264,21 @@ dispatch!(XdgWmBase, xdg_wm_base::Event, |_state, base, event| {
 dispatch!(XdgSurface, xdg_surface::Event, |state, _surface, event| {
     if let xdg_surface::Event::Configure { serial } = event {
         state.configured = Some((serial, state.size));
+    }
+});
+
+dispatch!(ZwlrLayerSurfaceV1, Placed, |state, _panel, event| {
+    match event {
+        Placed::Configure {
+            serial,
+            width,
+            height,
+        } => {
+            state.size = (width.max(1) as i32, height.max(1) as i32);
+            state.configured = Some((serial, state.size));
+        }
+        Placed::Closed => state.events.push_back(Event::Close),
+        _ => {}
     }
 });
 
@@ -271,6 +304,12 @@ dispatch!(
                 };
                 if !state.is_fullscreen && !has(xdg_toplevel::State::Maximized) {
                     state.own_size = state.size;
+                }
+            }
+            xdg_toplevel::Event::ConfigureBounds { width, height } => {
+                let own = &mut state.own_size;
+                if width > 0 && height > 0 {
+                    *own = (own.0.min(width), own.1.min(height));
                 }
             }
             xdg_toplevel::Event::Close => state.events.push_back(Event::Close),
@@ -386,6 +425,7 @@ dispatch!(WlPointer, wl_pointer::Event, |state, _pointer, event| {
 });
 
 delegate_noop!(State: WlCompositor);
+delegate_noop!(State: ZwlrLayerShellV1);
 delegate_noop!(State: WlShmPool);
 delegate_noop!(State: ZxdgDecorationManagerV1);
 delegate_noop!(State: ignore WlShm);

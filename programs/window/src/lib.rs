@@ -6,6 +6,7 @@
 
 mod clipboard;
 mod events;
+mod others;
 mod system;
 
 use std::{
@@ -26,11 +27,13 @@ use ristux_drawing::{
 };
 pub use ristux_keyboard::Typed;
 use wayland_client::{
-    Connection, EventQueue, QueueHandle,
+    Connection, DispatchError, EventQueue, QueueHandle,
+    backend::WaylandError,
     protocol::{
         wl_buffer::WlBuffer,
         wl_compositor::WlCompositor,
         wl_data_device_manager::WlDataDeviceManager,
+        wl_output::WlOutput,
         wl_registry::WlRegistry,
         wl_seat::WlSeat,
         wl_shm::{Format, WlShm},
@@ -46,9 +49,17 @@ use wayland_protocols::{
         },
     },
 };
+use wayland_protocols_wlr::{
+    foreign_toplevel::v1::client::zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1,
+    layer_shell::v1::client::{
+        zwlr_layer_shell_v1::{self, ZwlrLayerShellV1},
+        zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
+    },
+};
 
 pub use clipboard::Selection;
 use events::State;
+pub use others::{Action, Other};
 pub use system::Watch;
 
 /// The keys that are held while something happens.
@@ -101,6 +112,8 @@ pub enum Event {
     Pointer(Pointer, (f64, f64), Held),
     /// What `Window::paste` has asked for.
     Pasted(Vec<u8>),
+    /// There is something new about the windows of others.
+    Others,
 }
 
 pub struct Options<'a> {
@@ -109,6 +122,58 @@ pub struct Options<'a> {
     pub name: &'a str,
     pub size: (i32, i32),
     pub smallest: (i32, i32),
+}
+
+/// Something of the desktop itself, at an edge of the screen or in its middle. Only programs that
+/// the desktop starts may have it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place {
+    pub layer: Layer,
+    /// Zeros are for as much as there is between two sides.
+    pub size: (i32, i32),
+    /// The edges that it touches: top, right, bottom, and left.
+    pub sides: [bool; 4],
+    /// The distances from these edges, in the same order.
+    pub margin: [i32; 4],
+    /// How much room windows leave for it.
+    pub room: i32,
+    pub keys: Keys,
+}
+
+pub use zwlr_layer_shell_v1::Layer;
+
+/// When something of the desktop gets the keyboard.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Keys {
+    #[default]
+    Never,
+    /// As long as it is there.
+    Always,
+    /// After a click.
+    AfterClick,
+}
+
+enum Role {
+    Window(XdgSurface, XdgToplevel),
+    Panel(ZwlrLayerSurfaceV1),
+}
+
+fn apply_place(panel: &ZwlrLayerSurfaceV1, place: &Place) {
+    let mut at = Anchor::empty();
+    let sides = [Anchor::Top, Anchor::Right, Anchor::Bottom, Anchor::Left];
+    for (side, _) in sides.into_iter().zip(place.sides).filter(|it| it.1) {
+        at |= side;
+    }
+    panel.set_size(place.size.0 as u32, place.size.1 as u32);
+    panel.set_anchor(at);
+    let [top, right, bottom, left] = place.margin;
+    panel.set_margin(top, right, bottom, left);
+    panel.set_exclusive_zone(place.room);
+    panel.set_keyboard_interactivity(match place.keys {
+        Keys::Never => KeyboardInteractivity::None,
+        Keys::Always => KeyboardInteractivity::Exclusive,
+        Keys::AfterClick => KeyboardInteractivity::OnDemand,
+    });
 }
 
 /// Memory that the desktop reads.
@@ -124,9 +189,11 @@ pub struct Window {
     queue: EventQueue<State>,
     state: State,
     surface: WlSurface,
-    toplevel: XdgToplevel,
-    shell: XdgSurface,
+    role: Role,
+    seat: WlSeat,
     shm: WlShm,
+    /// Parts of the picture are not opaque.
+    is_transparent: bool,
     picture: Picture,
     buffers: Vec<Buffer>,
     title: String,
@@ -136,13 +203,52 @@ pub struct Window {
 const MOST_BUFFERS: usize = 3;
 
 impl Window {
+    /// A window with a frame, which the user can move and close.
     pub fn new(options: &Options) -> Result<Self, Box<dyn Error>> {
+        Self::open(options.title, options.size, |globals, surface, handle| {
+            let shell = globals.shell.get_xdg_surface(surface, handle, ());
+            let toplevel = shell.get_toplevel(handle, ());
+            toplevel.set_title(options.title.into());
+            toplevel.set_app_id(options.name.into());
+            toplevel.set_min_size(options.smallest.0, options.smallest.1);
+            if let Some(frames) = &globals.frames {
+                frames.get_toplevel_decoration(&toplevel, handle, ());
+            }
+            Ok(Role::Window(shell, toplevel))
+        })
+    }
+
+    /// A part of the desktop, which may be transparent.
+    pub fn new_panel(name: &str, place: &Place) -> Result<Self, Box<dyn Error>> {
+        let mut window = Self::open(name, (1, 1), |globals, surface, handle| {
+            let panels = globals
+                .panels
+                .as_ref()
+                .ok_or("only the desktop itself can start this")?;
+            let layer = place.layer;
+            let panel = panels.get_layer_surface(surface, None, layer, name.into(), handle, ());
+            apply_place(&panel, place);
+            Ok(Role::Panel(panel))
+        })?;
+        window.is_transparent = true;
+        Ok(window)
+    }
+
+    fn open(
+        title: &str,
+        size: (i32, i32),
+        give_role: impl FnOnce(
+            &Globals,
+            &WlSurface,
+            &QueueHandle<State>,
+        ) -> Result<Role, Box<dyn Error>>,
+    ) -> Result<Self, Box<dyn Error>> {
         let connection = Connection::connect_to_env()
             .map_err(|error| format!("there is no desktop to show a window on: {error}"))?;
         let mut queue = connection.new_event_queue();
         let handle = queue.handle();
         let registry = connection.display().get_registry(&handle, ());
-        let mut state = State::new(options.size);
+        let mut state = State::new(size);
         queue.roundtrip(&mut state)?;
         let find = |name: &str| {
             let globals = &mut state.globals.iter();
@@ -152,30 +258,27 @@ impl Window {
         let globals = Globals::bind(&registry, &handle, find)?;
         globals.seat.get_keyboard(&handle, ());
         globals.seat.get_pointer(&handle, ());
-        state
-            .clipboard
-            .connect(globals.clipboard, globals.primary, &globals.seat, &handle);
+        state.clipboard.connect(
+            globals.clipboard.clone(),
+            globals.primary.clone(),
+            &globals.seat,
+            &handle,
+        );
         let surface = globals.compositor.create_surface(&handle, ());
-        let shell = globals.shell.get_xdg_surface(&surface, &handle, ());
-        let toplevel = shell.get_toplevel(&handle, ());
-        toplevel.set_title(options.title.into());
-        toplevel.set_app_id(options.name.into());
-        toplevel.set_min_size(options.smallest.0, options.smallest.1);
-        if let Some(frames) = globals.frames {
-            frames.get_toplevel_decoration(&toplevel, &handle, ());
-        }
+        let role = give_role(&globals, &surface, &handle)?;
         surface.commit();
         let mut window = Self {
             connection,
             queue,
             state,
             surface,
-            toplevel,
-            shell,
+            role,
+            seat: globals.seat,
             shm: globals.shm,
+            is_transparent: false,
             picture: Picture::default(),
             buffers: Vec::new(),
-            title: options.title.into(),
+            title: title.into(),
         };
         // The desktop answers with a size, or leaves it to the program.
         while window.state.configured.is_none() {
@@ -189,6 +292,11 @@ impl Window {
         (self.picture.width, self.picture.height)
     }
 
+    /// The size of the screen, which is only known after a while.
+    pub fn screen(&self) -> (i32, i32) {
+        self.state.screen
+    }
+
     pub fn has_focus(&self) -> bool {
         self.state.has_focus
     }
@@ -196,7 +304,9 @@ impl Window {
     pub fn set_title(&mut self, title: &str) {
         if self.title != title {
             self.title = title.into();
-            self.toplevel.set_title(title.into());
+            if let Role::Window(_, toplevel) = &self.role {
+                toplevel.set_title(title.into());
+            }
         }
     }
 
@@ -205,10 +315,31 @@ impl Window {
     }
 
     pub fn set_fullscreen(&mut self, is_wanted: bool) {
+        let Role::Window(_, toplevel) = &self.role else {
+            return;
+        };
         match is_wanted {
-            true => self.toplevel.set_fullscreen(None),
-            false => self.toplevel.unset_fullscreen(),
+            true => toplevel.set_fullscreen(None),
+            false => toplevel.unset_fullscreen(),
         }
+    }
+
+    /// Moves a part of the desktop, or changes its size.
+    pub fn set_place(&mut self, place: &Place) {
+        if let Role::Panel(panel) = &self.role {
+            apply_place(panel, place);
+            panel.set_layer(place.layer);
+            self.surface.commit();
+        }
+    }
+
+    /// The windows that a panel shows, the oldest one first.
+    pub fn others(&self) -> Vec<Other> {
+        self.state.known_others().cloned().collect()
+    }
+
+    pub fn act(&self, other: &Other, action: Action) {
+        other.act(action, &self.seat);
     }
 
     /// What the window looks like. Changes are only seen after `show`.
@@ -267,7 +398,10 @@ impl Window {
         let file = system::memory(len as u64)?;
         let handle = self.queue.handle();
         let pool = self.shm.create_pool(file.as_fd(), len, &handle, ());
-        let format = Format::Xrgb8888;
+        let format = match self.is_transparent {
+            true => Format::Argb8888,
+            false => Format::Xrgb8888,
+        };
         let buffer = pool.create_buffer(0, width, height, width * 4, format, &handle, ());
         pool.destroy();
         let mut missing = Region::default();
@@ -285,7 +419,10 @@ impl Window {
         let Some((serial, size)) = self.state.configured.take() else {
             return;
         };
-        self.shell.ack_configure(serial);
+        match &self.role {
+            Role::Window(shell, _) => shell.ack_configure(serial),
+            Role::Panel(panel) => panel.ack_configure(serial),
+        }
         if size != self.size() {
             self.picture = Picture::new(size.0, size.1);
             self.buffers
@@ -334,9 +471,8 @@ impl Window {
             if let Some(guard) = guard.filter(|_| is_ready.connection) {
                 match guard.read() {
                     Ok(_) => {}
-                    Err(wayland_client::backend::WaylandError::Io(error))
-                        if error.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(error) => return Err(io::Error::other(error)),
+                    Err(WaylandError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => return Err(plain(error)),
                 }
             }
             let pasted = self.state.clipboard.transfer(&is_ready.transfers);
@@ -351,17 +487,30 @@ impl Window {
     fn dispatch(&mut self) -> io::Result<()> {
         self.queue
             .dispatch_pending(&mut self.state)
-            .map_err(io::Error::other)?;
+            .map_err(|error| match error {
+                DispatchError::Backend(error) => plain(error),
+                error => io::Error::other(error),
+            })?;
         self.apply_size();
         match self.connection.flush() {
-            Err(wayland_client::backend::WaylandError::Io(error))
-                if error.kind() == io::ErrorKind::WouldBlock =>
-            {
-                Ok(())
-            }
-            result => result.map_err(io::Error::other),
+            Err(WaylandError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            result => result.map_err(plain),
         }
     }
+}
+
+fn plain(error: WaylandError) -> io::Error {
+    match error {
+        WaylandError::Io(error) => error,
+        error => io::Error::other(error),
+    }
+}
+
+/// The desktop has ended, and with it the window. Nobody has to hear of that.
+pub fn is_end(error: &(dyn Error + 'static)) -> bool {
+    use io::ErrorKind::{BrokenPipe, ConnectionReset};
+    let error = error.downcast_ref::<io::Error>();
+    error.is_some_and(|error| matches!(error.kind(), BrokenPipe | ConnectionReset))
 }
 
 /// What the desktop offers.
@@ -373,6 +522,7 @@ struct Globals {
     clipboard: WlDataDeviceManager,
     primary: Option<ZwpPrimarySelectionDeviceManagerV1>,
     frames: Option<ZxdgDecorationManagerV1>,
+    panels: Option<ZwlrLayerShellV1>,
 }
 
 impl Globals {
@@ -390,14 +540,18 @@ impl Globals {
                 bind!($name, $most).ok_or(concat!("the desktop has no ", $name))?
             };
         }
+        // They tell of the screen and of all windows from now on.
+        let _: Option<WlOutput> = bind!("wl_output", 2);
+        let _: Option<ZwlrForeignToplevelManagerV1> = bind!("zwlr_foreign_toplevel_manager_v1", 3);
         Ok(Self {
             compositor: bind!("wl_compositor", 5, needed),
             shm: bind!("wl_shm", 1, needed),
-            shell: bind!("xdg_wm_base", 3, needed),
+            shell: bind!("xdg_wm_base", 4, needed),
             seat: bind!("wl_seat", 7, needed),
             clipboard: bind!("wl_data_device_manager", 3, needed),
             primary: bind!("zwp_primary_selection_device_manager_v1", 1),
             frames: bind!("zxdg_decoration_manager_v1", 1),
+            panels: bind!("zwlr_layer_shell_v1", 4),
         })
     }
 }

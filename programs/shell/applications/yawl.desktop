@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Yawl
+Comment=A coding agent in the terminal
+Comment[es]=Un agente de programación en la terminal
+Exec=/bin/yawl
+Terminal=true
+Icon=bot
+Keywords=agent;ai;code;chat;agente;

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Name[es]=Terminal
+Comment=Commands and programs with text
+Comment[es]=Comandos y programas de texto
+Exec=/bin/terminal
+Icon=square-terminal
+Keywords=shell;console;command;consola;

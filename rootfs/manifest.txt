@@ -79,6 +79,11 @@ file /bin/git ../build/programs/out/git
 file /bin/desktop ../build/programs/out/desktop
 file /bin/desktop_check ../build/programs/out/desktop_check
 file /bin/terminal ../build/programs/out/terminal
+file /bin/panel ../build/programs/out/panel
+file /bin/launcher ../build/programs/out/launcher
+file /bin/settings ../build/programs/out/settings
+file /bin/files ../build/programs/out/files
+file /bin/pictures ../build/programs/out/pictures
 link /bin/git-receive-pack git
 link /bin/git-upload-pack git
 link /bin/gunzip gzip
@@ -274,6 +279,13 @@ file /usr/share/testdata/gzip-dynamic.txt.gz ../build/testdata/gzip-dynamic.txt.
 file /usr/share/testdata/ristuxpkg-0.1.tar.gz ../build/testdata/ristuxpkg-0.1.tar.gz
 file /usr/share/testdata/ristuxpkg.patch testdata/ristuxpkg.patch
 file /usr/share/testdata/screen.txt testdata/screen.txt
+file /usr/share/applications/terminal.desktop ../programs/shell/applications/terminal.desktop
+file /usr/share/applications/settings.desktop ../programs/shell/applications/settings.desktop
+file /usr/share/applications/files.desktop ../programs/shell/applications/files.desktop
+file /usr/share/applications/edit.desktop ../programs/shell/applications/edit.desktop
+file /usr/share/applications/pictures.desktop ../programs/shell/applications/pictures.desktop
+file /usr/share/applications/yawl.desktop ../programs/shell/applications/yawl.desktop
+file /usr/share/licenses/lucide/LICENSE ../programs/drawing/icons/LICENSE
 file /usr/share/licenses/spleen/LICENSE ../kernel/fonts/LICENSE
 file /usr/share/testdata/accounts.txt testdata/accounts.txt
 file /usr/share/testdata/cargo-workspace/Cargo.toml testdata/cargo-workspace/Cargo.toml
@@ -309,6 +321,11 @@ package git 0.1.0 /bin/git
 package desktop 0.1.0 /bin/desktop
 package desktop_check 0.1.0 /bin/desktop_check
 package terminal 0.1.0 /bin/terminal
+package panel 0.1.0 /bin/panel
+package launcher 0.1.0 /bin/launcher
+package settings 0.1.0 /bin/settings
+package files 0.1.0 /bin/files
+package pictures 0.1.0 /bin/pictures
 package ssh 0.1.0 /bin/ssh
 package edit 0.1.0 /bin/edit
 package vi 0.1.0 /bin/vi deps=edit

@@ -2,7 +2,8 @@
 
 What it should be is in the [roadmap](roadmap.md#desktop): customisable like KDE, light, fast, and
 robust, with the terminal as a complete system beside it. This is how it gets there. The
-virtual consoles, the screen for programs, `seat`, and the core of the compositor are built.
+virtual consoles, the screen for programs, `seat`, the compositor, the terminal, and the panel with its
+programs are built.
 
 ## The parts
 
@@ -57,10 +58,21 @@ Each line only knows the one below it. The kernel knows nothing about windows.
 - **A list of what is on the screen** is made for each picture and compared with the last one. Only
   what differs is drawn, and nothing at all while nothing changes.
 - **Panel, launcher, and notifications are ordinary programs** that the compositor starts, and
-  starts again when they crash.
+  starts again when they crash. After five crashes in a row, a program stays away.
+  - They use `wlr-layer-shell` for their places and `wlr-foreign-toplevel-management` for the list
+    of windows, as on other compositors. Only programs that the compositor starts itself, over a
+    connection of their own, find these two. Any other program could cover the screen, take the
+    keyboard, ask for a password, and read the titles of all windows.
+  - What they want of the session, such as the launcher or turning off, are lines on their standard
+    input, which is a socket. The compositor asks `seat` to turn off or restart, because whoever
+    sits at the computer could press its button as well.
+  - The launcher is started anew each time, so it needs no memory while nobody looks for anything.
 - **All settings are text files** in `~/.config/ristux/`, which apply when they are saved. A mistake
-  in one keeps the settings from before and says where the mistake is.
-
+  in one line leaves out only that line, and the settings say where it is. `programs/settings` reads
+  and writes them; changing one value keeps the comments and the order of the rest. The program with
+  buttons for them, `settings`, does nothing that an editor could not do.
+- **What programs complain about** is in `~/.local/state/ristux/desktop.log`, and that of the session
+  before in `desktop.log.old`.
 - **Crates instead of a framework.** `wayland-server` speaks the protocol without any C,
   `tiny-skia` draws shapes, and `swash` lays out and draws text. `smithay` has far more than this
   needs, and its own way to handle devices. Each of the crates is behind an interface of ours, so
@@ -71,6 +83,17 @@ Each line only knows the one below it. The kernel knows nothing about windows.
   windows, so a program behaves the same on both, and a mistake is only repaired once.
 - **What programs with windows share** is in `programs/drawing` (areas, pictures, text), which the
   compositor uses, too, and in `programs/window` (a window, its events, the clipboard).
+- **A toolkit of our own,** `programs/toolkit`. A program makes a tree of elements from what it knows,
+  after every change, and the toolkit compares what that looks like with the last one and draws only
+  the difference. So a program never has to say what it has changed, and cannot forget it. Rows of
+  long lists are only made when they can be seen. `iced` or `egui` would bring a graphics card, their
+  own fonts, and ten times the size.
+- **One number for all sizes.** `text-size` makes everything else grow with it, so it is also the
+  setting for screens with many small pixels. The titles of windows do not follow yet.
+- **Icons are lines,** from Lucide under the ISC license, and are drawn in the size and color that is
+  needed. `scripts/make_icons.py` makes `programs/drawing/src/icons.rs` from them.
+- **Programs are found by `.desktop` files** in `/usr/share/applications` and
+  `~/.local/share/applications`, as on other systems, also for the kinds of files that they open.
 - **Two families of fonts,** Inter for what people read and JetBrains Mono for terminals, both under
   the Open Font License. `scripts/fetch_fonts.sh` fetches them for the image and compares their
   checksums. They have Latin, Greek, and Cyrillic. Chinese, Japanese, Korean, and pictures are
@@ -98,10 +121,20 @@ Each one works alone, has its tests, and leaves a system that can be used.
 4. **The terminal** of the desktop, with fonts that scale. Done: `/bin/terminal`, in
    `programs/terminal`. It has 10,000 lines of history, marks words and lines, tells programs about
    the mouse, and changes the size of its text. The desktop starts on `/dev/tty7`, after the name
-   and the password, and opens one; `Ctrl+Alt+T` and `Super+Enter` open more.
+   and the password. `Ctrl+Alt+T` and `Super+Enter` open a terminal.
    *Check:* `scripts/quick_fixture.sh window`.
-5. **A toolkit, and with it the panel, launcher, settings, and files**, and the question of the installer whether the desktop or
-   the terminal comes first.
+5. **A toolkit, and with it the panel, launcher, settings, and files.** Done, in `programs/shell`:
+   - `panel`: programs and their windows, the network, the volume, a calendar, and turning off. A
+     click shows or hides a window, and the right button opens another one.
+   - `launcher`, with the Super key: programs, commands for a terminal, and ending the session.
+   - `settings`: colors, sizes, the background, the panel, the mouse, and sound.
+   - `files`: copies, moves, renames, and deletes, with a trash as other desktops have it.
+   - `pictures`: PNG and JPEG files, and the arrow keys for those beside it.
+   *Check:* `scripts/quick_fixture.sh shell`, and the panels in `desktop_check`.
+6. **The way in:** a login with windows, a desktop while trying the system from a stick, and the
+   question of the installer whether the desktop or the terminal comes first.
+7. **What is still missing:** notifications, pulling things from one window to another, other shapes
+   of the pointer, a lock for the screen, and windows at the halves of the screen.
 
 Known limits until there is a driver for the display: one resolution, chosen by the firmware, and
 moving pictures can tear.

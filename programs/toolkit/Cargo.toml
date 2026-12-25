@@ -1,0 +1,12 @@
+[package]
+name = "ristux-toolkit"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Buttons, lists, fields, and whatever else a window is made of.
+
+[dependencies]
+ristux-drawing = { path = "../drawing" }
+ristux-settings = { path = "../settings" }
+ristux-window = { path = "../window" }

@@ -8,7 +8,10 @@ mod desktop;
 mod devices;
 mod input;
 mod keymap;
+mod lists;
+mod panels;
 mod screen;
+mod session;
 mod shell;
 mod surfaces;
 mod system;
@@ -18,29 +21,45 @@ use std::{
     env,
     error::Error,
     ffi::OsString,
-    io::{self, Read, Write},
-    os::{
-        fd::{AsFd, FromRawFd, OwnedFd},
-        unix::{net::UnixStream, process::CommandExt},
-    },
-    process::{Command, ExitCode},
+    io,
+    ops::Range,
+    os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd},
+    process::ExitCode,
     sync::Arc,
-    thread,
+    time::Instant,
 };
 
 use wayland_server::{
-    Display, ListeningSocket,
+    Client, Display, ListeningSocket,
     backend::{ClientData, ClientId, DisconnectReason},
 };
 
 use ristux_drawing::{geometry, paint, text};
+use ristux_settings::Watcher;
 
-use crate::{desktop::Desktop, devices::Device, paint::CpuPainter, screen::Screen};
+use crate::{
+    desktop::Desktop,
+    devices::Device,
+    paint::CpuPainter,
+    screen::Screen,
+    session::{Session, Wish},
+};
 
-/// What opens with Ctrl+Alt+T, and when the desktop starts.
+/// What opens with Ctrl+Alt+T.
 const TERMINAL: &str = "/bin/terminal";
 
-struct Program;
+/// The other end of a connection.
+pub struct Program {
+    /// The desktop has started it, and it may see the windows of others.
+    is_trusted: bool,
+}
+
+impl Program {
+    pub fn is_trusted(client: &Client) -> bool {
+        let program = client.get_data::<Self>();
+        program.is_some_and(|program| program.is_trusted)
+    }
+}
 
 impl ClientData for Program {
     fn initialized(&self, _: ClientId) {}
@@ -69,18 +88,14 @@ fn seat() -> Result<OwnedFd, Box<dyn Error>> {
     Ok(socket)
 }
 
-/// Starts a program that finds this desktop, and gives something to read from when it has ended.
-fn start(command: &[OsString]) -> io::Result<UnixStream> {
-    let (ours, mut theirs) = UnixStream::pair()?;
-    let mut child = Command::new(&command[0])
-        .args(&command[1..])
-        .process_group(0)
-        .spawn()?;
-    thread::spawn(move || {
-        let status = child.wait().ok().and_then(|status| status.code());
-        let _ = theirs.write_all(&[status.unwrap_or(1) as u8]);
-    });
-    Ok(ours)
+/// Adds files to wait for, and returns their numbers.
+fn add<'a>(
+    files: &mut Vec<BorrowedFd<'a>>,
+    new: impl IntoIterator<Item = BorrowedFd<'a>>,
+) -> Range<usize> {
+    let first = files.len();
+    files.extend(new);
+    first..files.len()
 }
 
 fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
@@ -104,12 +119,19 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
         );
         env::remove_var("RISTUX_SEAT");
     }
-    let mut program = match command {
+    let watcher = Watcher::new(&ristux_settings::path()).ok();
+    desktop.apply_settings(ristux_settings::Desktop::read());
+    let mut handle = display.handle();
+    let handle = &mut handle;
+    let (mut session, program) = match command {
         [] => {
-            desktop.wants_terminal = true;
-            None
+            // Without it, everything goes where the errors of `seat` go.
+            if let Ok(log) = session::open_log() {
+                system::redirect_output(&log)?;
+            }
+            (Some(Session::new()), None)
         }
-        command => Some(start(command)?),
+        command => (None, Some(session::start(command, Some(handle), false)?)),
     };
     let mut devices: Vec<Device> = Vec::new();
     let mut inputs = Vec::new();
@@ -117,9 +139,16 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
 
     while !desktop.is_over {
         if std::mem::take(&mut desktop.wants_terminal)
-            && let Err(error) = start(&[TERMINAL.into()])
+            && let Err(error) = session::start(&[TERMINAL.into()], None, false)
         {
             eprintln!("desktop: {TERMINAL}: {error}");
+        }
+        let mut next = None;
+        if let Some(session) = &mut session {
+            if std::mem::take(&mut desktop.wants_launcher) {
+                session.toggle_launcher(handle);
+            }
+            next = session.tend(handle);
         }
         if desktop.wants_frame
             && !screen.is_busy()
@@ -127,6 +156,7 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
         {
             screen.show(&damage)?;
         }
+        desktop.tell_lists();
         // A program that does not read loses its connection, and nothing else happens.
         let _ = display.flush_clients();
 
@@ -136,19 +166,25 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
             screen.as_fd(),
             seat.as_fd(),
         ];
-        files.extend(program.as_ref().map(|program| program.as_fd()));
-        let count = files.len();
-        files.extend(devices.iter().map(|device| device.as_fd()));
-        let ready = system::wait(&files, None)?;
+        let of_program = add(&mut files, program.iter().map(|program| program.end()));
+        let of_settings = add(&mut files, watcher.iter().map(|watcher| watcher.as_fd()));
+        let of_session = add(
+            &mut files,
+            session.iter().flat_map(|session| session.files()),
+        );
+        let of_devices = add(&mut files, devices.iter().map(|device| device.as_fd()));
+        let timeout = next.map(|next| {
+            let rest = next.saturating_duration_since(Instant::now());
+            // Rounded up, so that it is not asked for again and again at the end.
+            rest.as_millis() as u32 + 1
+        });
+        let ready = system::wait(&files, timeout)?;
 
         if ready[2] && screen.read() {
             desktop.is_shown();
         }
-        let mut number = count;
-        devices.retain_mut(|device| {
-            number += 1;
-            !ready[number - 1] || device.read(&mut inputs)
-        });
+        let mut is_ready = ready[of_devices].iter();
+        devices.retain_mut(|device| is_ready.next() != Some(&true) || device.read(&mut inputs));
         for (time, input) in inputs.drain(..) {
             desktop.input(time, input);
         }
@@ -163,16 +199,29 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
         }
         if ready[1] {
             while let Some(stream) = listener.accept()? {
-                let _ = display.handle().insert_client(stream, Arc::new(Program));
+                let program = Arc::new(Program { is_trusted: false });
+                let _ = display.handle().insert_client(stream, program);
             }
         }
         if ready[0] {
             display.dispatch_clients(&mut desktop)?;
         }
-        if count > 4 && ready[4] {
-            let mut status = [1];
-            let _ = program.take().map(|mut program| program.read(&mut status));
-            return Ok(status[0]);
+        if ready[of_settings].contains(&true) {
+            watcher.iter().for_each(Watcher::clear);
+            desktop.apply_settings(ristux_settings::Desktop::read());
+        }
+        if ready[of_session].contains(&true) {
+            for wish in session.iter_mut().flat_map(Session::look) {
+                match wish {
+                    Wish::Launcher => desktop.wants_launcher = true,
+                    Wish::LogOut => desktop.is_over = true,
+                    Wish::PowerOff => system::send(&seat, b"power-off")?,
+                    Wish::Restart => system::send(&seat, b"restart")?,
+                }
+            }
+        }
+        if ready[of_program].contains(&true) {
+            return Ok(program.map_or(1, |mut program| program.status()));
         }
     }
     Ok(0)

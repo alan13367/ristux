@@ -77,12 +77,12 @@ impl Font {
 
 /// How much of each pixel a character covers.
 #[derive(Debug, Default)]
-struct Shape {
-    left: i32,
+pub(crate) struct Shape {
+    pub left: i32,
     /// Above the line on which the characters stand.
-    top: i32,
-    width: usize,
-    covered: Vec<u8>,
+    pub top: i32,
+    pub width: usize,
+    pub covered: Vec<u8>,
 }
 
 /// The size of a font in pixels, from the line on which the characters stand.
@@ -100,6 +100,7 @@ pub struct Metrics {
 #[derive(Clone, Debug, Default)]
 pub struct Line {
     pieces: Vec<Piece>,
+    stops: Vec<(usize, f32)>,
     size: f32,
     pub width: f32,
 }
@@ -235,6 +236,7 @@ impl Fonts {
             }
         }
         for (style, range) in parts {
+            let start = range.start;
             let text = &text[range];
             let script = text.chars().map(|it| it.script()).find(|it| it.is_real());
             let Some(Some(font)) = &self.fonts[style as usize] else {
@@ -247,6 +249,8 @@ impl Fonts {
             let mut shaper = shaper.build();
             shaper.add_str(text);
             shaper.shape_with(|cluster| {
+                let source = cluster.source.start as usize;
+                line.stops.push((start + source, line.width));
                 for glyph in cluster.glyphs {
                     line.pieces.push(Piece {
                         style,
@@ -354,6 +358,14 @@ impl Fonts {
     }
 }
 
+impl Line {
+    /// Where each cluster of characters starts, for a cursor: its place in the text and in pixels.
+    /// The end of the text is not among them.
+    pub fn stops(&self) -> &[(usize, f32)] {
+        &self.stops
+    }
+}
+
 /// A color with only a part of its opacity.
 pub fn fade(color: u32, part: u8) -> u32 {
     let part = u32::from(part);
@@ -364,7 +376,13 @@ pub fn fade(color: u32, part: u8) -> u32 {
     scale(0) | scale(8) | scale(16) | scale(24)
 }
 
-fn draw_shape(picture: &mut Picture, clip: Rect, shape: &Shape, (x, y): (i32, i32), color: u32) {
+pub(crate) fn draw_shape(
+    picture: &mut Picture,
+    clip: Rect,
+    shape: &Shape,
+    (x, y): (i32, i32),
+    color: u32,
+) {
     if shape.width == 0 {
         return;
     }
@@ -440,6 +458,10 @@ mod tests {
         assert!(width(&mut fonts, "AV") < apart - 0.5);
         assert!((width(&mut fonts, "e\u{301}") - width(&mut fonts, "é")).abs() < 0.1);
         assert!(width(&mut fonts, "Wide") > width(&mut fonts, "ill") * 1.5);
+        let stops = fonts.line(Style::Plain, 20.0, "añ→b");
+        let places: Vec<usize> = stops.stops().iter().map(|it| it.0).collect();
+        assert_eq!(places, [0, 1, 3, 6]);
+        assert!(stops.stops().is_sorted_by(|a, b| a.1 < b.1));
         let short = fonts.fitting_line(Style::Plain, 20.0, "A long title of a window", 100.0);
         assert!((70.0..=100.0).contains(&short.width), "{}", short.width);
         let metrics = fonts.metrics(Style::Mono, 15.0);

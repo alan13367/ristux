@@ -6,24 +6,73 @@ use tiny_skia::{
     Color, FillRule, LineCap, Paint, Path, PathBuilder, Pixmap, Rect as Area, Stroke, Transform,
 };
 
+use ristux_drawing::{pictures, shapes};
+use ristux_settings::{Background, Desktop as Settings};
+
 use crate::{
     paint::Picture,
     text::{Fonts, Style},
 };
 
-pub const BACKGROUND: u32 = 0xff1f_2937;
 pub const TITLE_HEIGHT: i32 = 34;
 /// Each of the three buttons of a window, from the right.
 pub const BUTTON_WIDTH: i32 = 40;
 const ROUNDING: f32 = 9.0;
 
-const ACTIVE: u32 = 0xff2d_333f;
-const INACTIVE: u32 = 0xff23_2833;
-const SIGN: u32 = 0xffd5_dae3;
-const INACTIVE_TEXT: u32 = 0xff8b_93a3;
 const TEXT_SIZE: f32 = 14.0;
-const HOVERED: u32 = 0xff43_4b5b;
 const CLOSING: u32 = 0xffd4_3d4c;
+
+/// The colors of titles.
+pub struct Colors {
+    active: u32,
+    inactive: u32,
+    /// The text, and the signs on the buttons.
+    sign: u32,
+    inactive_text: u32,
+    hovered: u32,
+}
+
+impl Colors {
+    pub fn new(is_dark: bool) -> Self {
+        match is_dark {
+            true => Self {
+                active: 0xff2d_333f,
+                inactive: 0xff23_2833,
+                sign: 0xffd5_dae3,
+                inactive_text: 0xff8b_93a3,
+                hovered: 0xff43_4b5b,
+            },
+            false => Self {
+                active: 0xffe1_e5ec,
+                inactive: 0xffee_f0f4,
+                sign: 0xff2a_303b,
+                inactive_text: 0xff7a_8291,
+                hovered: 0xffcb_d1dc,
+            },
+        }
+    }
+}
+
+/// What is behind all windows.
+pub fn background(settings: &Settings, (width, height): (i32, i32)) -> Rc<Picture> {
+    let (top, bottom) = match &settings.background {
+        Background::Colors(top, bottom) => (*top, *bottom),
+        Background::Picture(path) => match pictures::read(path) {
+            Ok(picture) => {
+                let mut picture = pictures::covering(&picture, width, height);
+                // Whatever is transparent has black behind it.
+                picture.pixels.iter_mut().for_each(|it| *it |= 0xff00_0000);
+                picture.is_opaque = true;
+                return Rc::new(picture);
+            }
+            Err(error) => {
+                eprintln!("desktop: {}: {error}", path.display());
+                (0x2b_3a_55, 0x15_1b_29)
+            }
+        },
+    };
+    Rc::new(shapes::gradient(width, height, top, bottom))
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Button {
@@ -102,13 +151,17 @@ pub fn arrow() -> Rc<Picture> {
 }
 
 /// The bar above a window.
-pub fn title(title: &Title, fonts: &mut Fonts) -> Rc<Picture> {
+pub fn title(title: &Title, colors: &Colors, fonts: &mut Fonts) -> Rc<Picture> {
     let (width, height) = (title.width as f32, TITLE_HEIGHT as f32);
     let Some(mut pixmap) = Pixmap::new(title.width.max(1) as u32, TITLE_HEIGHT as u32) else {
         return Rc::default();
     };
     let same = Transform::identity();
-    let color = if title.is_active { ACTIVE } else { INACTIVE };
+    let color = if title.is_active {
+        colors.active
+    } else {
+        colors.inactive
+    };
     // The curve of a quarter of a circle.
     let round = if title.is_maximized {
         0.0
@@ -143,7 +196,7 @@ pub fn title(title: &Title, fonts: &mut Fonts) -> Rc<Picture> {
             let color = if button == Button::Close {
                 CLOSING
             } else {
-                HOVERED
+                colors.hovered
             };
             pixmap.fill_rect(area, &paint(color), same, mask.as_ref());
         }
@@ -168,17 +221,17 @@ pub fn title(title: &Title, fonts: &mut Fonts) -> Rc<Picture> {
         for (points, is_closed) in signs {
             if let Some(path) = lines(points, *is_closed) {
                 let place = Transform::from_translate(x, y);
-                pixmap.stroke_path(&path, &paint(SIGN), &pen, place, None);
+                pixmap.stroke_path(&path, &paint(colors.sign), &pen, place, None);
             }
         }
     }
     let mut picture = finish(&pixmap);
-    draw_text(&mut picture, title, fonts);
+    draw_text(&mut picture, title, colors, fonts);
     Rc::new(picture)
 }
 
 /// The text is in the middle of the title, or as close to it as the buttons leave room for.
-fn draw_text(picture: &mut Picture, title: &Title, fonts: &mut Fonts) {
+fn draw_text(picture: &mut Picture, title: &Title, colors: &Colors, fonts: &mut Fonts) {
     const EDGE: f32 = 12.0;
     let buttons = (BUTTONS.len() as i32 * BUTTON_WIDTH) as f32;
     let room = title.width as f32 - buttons - 2.0 * EDGE;
@@ -186,8 +239,8 @@ fn draw_text(picture: &mut Picture, title: &Title, fonts: &mut Fonts) {
         return;
     }
     let (style, color) = match title.is_active {
-        true => (Style::Strong, SIGN),
-        false => (Style::Plain, INACTIVE_TEXT),
+        true => (Style::Strong, colors.sign),
+        false => (Style::Plain, colors.inactive_text),
     };
     let line = fonts.fitting_line(style, TEXT_SIZE, &title.text, room);
     let middle = (title.width as f32 - line.width) / 2.0;
@@ -204,6 +257,7 @@ mod tests {
 
     #[test]
     fn titles_have_round_corners_and_buttons() {
+        let colors = Colors::new(true);
         let mut fonts = Fonts::from_directory("/nowhere");
         let mut look = Title {
             text: String::from("A window"),
@@ -212,21 +266,24 @@ mod tests {
             is_maximized: false,
             hovered: None,
         };
-        let plain = title(&look, &mut fonts);
+        let plain = title(&look, &colors, &mut fonts);
         let at = |picture: &Picture, x: usize, y: usize| picture.pixels[y * 300 + x];
         assert_eq!((at(&plain, 0, 0), at(&plain, 299, 0)), (0, 0));
-        assert_eq!((at(&plain, 0, 33), at(&plain, 150, 0)), (ACTIVE, ACTIVE));
+        assert_eq!(
+            (at(&plain, 0, 33), at(&plain, 150, 0)),
+            (colors.active, colors.active)
+        );
         // A line through the middle of the button on the left.
-        assert_ne!(at(&plain, 300 - 100, 17), ACTIVE);
+        assert_ne!(at(&plain, 300 - 100, 17), colors.active);
         look.hovered = Some(Button::Close);
         look.is_maximized = true;
-        let hovered = title(&look, &mut fonts);
+        let hovered = title(&look, &colors, &mut fonts);
         assert_eq!(
             (at(&hovered, 299, 0), at(&hovered, 0, 0)),
-            (CLOSING, ACTIVE)
+            (CLOSING, colors.active)
         );
         look.width = 1;
-        assert_eq!(title(&look, &mut fonts).width, 1);
+        assert_eq!(title(&look, &colors, &mut fonts).width, 1);
     }
 
     #[test]

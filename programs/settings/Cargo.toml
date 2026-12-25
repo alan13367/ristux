@@ -1,0 +1,10 @@
+[package]
+name = "ristux-settings"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# The text files with what the user wants, and what they mean for the desktop.
+
+[dependencies]
+libc = "0.2"

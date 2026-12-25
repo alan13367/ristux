@@ -61,6 +61,23 @@ pub fn map(file: &impl AsRawFd, offset: u64, len: usize) -> io::Result<&'static 
     }
 }
 
+/// Everything that this program and those that it starts complain about goes into a file.
+pub fn redirect_output(file: &impl AsRawFd) -> io::Result<()> {
+    let fd = file.as_raw_fd();
+    for output in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        // SAFETY: both numbers stay what they are, and only point to another file.
+        checked(|| unsafe { libc::dup2(fd, output) as isize })?;
+    }
+    Ok(())
+}
+
+/// Sends a message to `seat`.
+pub fn send(socket: &impl AsRawFd, message: &[u8]) -> io::Result<()> {
+    let (fd, start, len) = (socket.as_raw_fd(), message.as_ptr().cast(), message.len());
+    // SAFETY: the message is there until the call returns.
+    checked(|| unsafe { libc::send(fd, start, len, libc::MSG_NOSIGNAL) }).map(|_| ())
+}
+
 /// Reads whole numbers, and returns how many there were.
 pub fn read_words(file: &impl AsRawFd, words: &mut [u64]) -> io::Result<usize> {
     let (fd, len) = (file.as_raw_fd(), size_of_val(words));

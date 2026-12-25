@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Pictures
+Name[es]=Imágenes
+Comment=Shows PNG and JPEG files
+Comment[es]=Muestra archivos PNG y JPEG
+Exec=/bin/pictures %f
+Icon=image
+MimeType=image/png;image/jpeg;
+NoDisplay=true

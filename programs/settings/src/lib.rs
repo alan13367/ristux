@@ -1,0 +1,281 @@
+//! What the user wants, from `~/.config/ristux/desktop.conf`.
+//!
+//! Every program of the desktop reads the same file, and hears when it changes. A value that makes
+//! no sense is as if it were not there, and `Desktop::problems` says so.
+
+mod file;
+mod watch;
+
+use std::path::{Path, PathBuf};
+
+pub use file::{Problem, Settings, directory};
+pub use watch::Watcher;
+
+/// All there is, for people who write the file themselves. Everything is as it is without the file.
+pub const TEMPLATE: &str = "\
+# The settings of the desktop. They apply when this file is saved.
+# Take the hash away in front of what should be different.
+
+[appearance]
+# style = dark            # or light
+# accent = \"#4c8dff\"
+# text-size = 14          # everything grows with it
+
+[background]
+# colors = \"#2b3a55, #151b29\"
+# picture = /home/me/picture.png
+
+[panel]
+# side = bottom           # or top
+# height = 44
+# floating = no
+# programs = \"terminal, files, settings\"
+
+[clock]
+# seconds = no
+# 24-hours = yes
+
+[mouse]
+# natural-scrolling = no
+
+[terminal]
+# text-size = 15
+";
+
+/// For all users, below what each of them wants.
+const SYSTEM: &str = "/etc/ristux/desktop.conf";
+
+/// The settings of the desktop.
+pub fn path() -> PathBuf {
+    directory().join("desktop.conf")
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Side {
+    #[default]
+    Bottom,
+    Top,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Background {
+    /// From this color at the top to that one at the bottom.
+    Colors(u32, u32),
+    Picture(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Desktop {
+    pub is_dark: bool,
+    /// For what is chosen or important, as red, green, and blue.
+    pub accent: u32,
+    pub text_size: f32,
+    pub background: Background,
+    /// The middle button of the mouse and the wheel stay as they are, and content follows the wheel.
+    pub has_natural_scrolling: bool,
+    pub panel_side: Side,
+    pub panel_height: i32,
+    /// It does not touch the edges of the screen.
+    pub is_panel_floating: bool,
+    /// Programs that can be started from the panel, by the names of their files.
+    pub panel_programs: Vec<String>,
+    pub has_seconds: bool,
+    pub has_24_hours: bool,
+    pub terminal_text_size: f32,
+    pub problems: Vec<Problem>,
+}
+
+impl Default for Desktop {
+    fn default() -> Self {
+        Self {
+            is_dark: true,
+            accent: 0x4c_8d_ff,
+            text_size: 14.0,
+            background: Background::Colors(0x2b_3a_55, 0x15_1b_29),
+            has_natural_scrolling: false,
+            panel_side: Side::Bottom,
+            panel_height: 44,
+            is_panel_floating: false,
+            panel_programs: ["terminal", "files", "settings"].map(String::from).into(),
+            has_seconds: false,
+            has_24_hours: true,
+            terminal_text_size: 15.0,
+            problems: Vec::new(),
+        }
+    }
+}
+
+/// `#rrggbb`, as red, green, and blue.
+pub fn color(text: &str) -> Option<u32> {
+    let digits = text.strip_prefix('#')?;
+    let is_hexadecimal = digits.bytes().all(|digit| digit.is_ascii_hexdigit());
+    (digits.len() == 6 && is_hexadecimal)
+        .then(|| u32::from_str_radix(digits, 16).ok())
+        .flatten()
+}
+
+pub fn color_name(color: u32) -> String {
+    format!("#{color:06x}")
+}
+
+pub fn list(text: &str) -> Vec<String> {
+    let parts = text.split([',', ' ']).filter(|part| !part.is_empty());
+    parts.map(String::from).collect()
+}
+
+/// Puts a value where it belongs if it makes sense.
+fn put<T>(place: &mut T, value: Option<T>) -> bool {
+    match value {
+        Some(value) => {
+            *place = value;
+            true
+        }
+        None => false,
+    }
+}
+
+fn is_on(text: &str) -> Option<bool> {
+    match text {
+        "yes" | "true" | "on" => Some(true),
+        "no" | "false" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn between<T: std::str::FromStr + PartialOrd>(text: &str, first: T, last: T) -> Option<T> {
+    let number = text.parse().ok();
+    number.filter(|number| *number >= first && *number <= last)
+}
+
+impl Desktop {
+    pub fn read() -> Self {
+        Self::read_from(&[Path::new(SYSTEM), &path()])
+    }
+
+    pub fn read_from(paths: &[&Path]) -> Self {
+        let mut desktop = Self::default();
+        for path in paths {
+            match Settings::read(path) {
+                Ok(settings) => desktop.apply(&settings),
+                Err(error) => desktop.problems.push(Problem {
+                    line: 0,
+                    text: format!("{}: {error}", path.display()),
+                }),
+            }
+        }
+        desktop
+    }
+
+    fn apply(&mut self, settings: &Settings) {
+        self.problems.extend(settings.problems.iter().cloned());
+        for (line, section, name, value) in settings.values() {
+            let is_good = match (section, name) {
+                ("appearance", "style") => put(
+                    &mut self.is_dark,
+                    match value {
+                        "dark" => Some(true),
+                        "light" => Some(false),
+                        _ => None,
+                    },
+                ),
+                ("appearance", "accent") => put(&mut self.accent, color(value)),
+                ("appearance", "text-size") => put(&mut self.text_size, between(value, 9.0, 32.0)),
+                ("background", "colors") => {
+                    let colors: Option<Vec<u32>> = list(value).iter().map(|it| color(it)).collect();
+                    let colors = match colors.as_deref() {
+                        Some([one]) => Some(Background::Colors(*one, *one)),
+                        Some([one, two]) => Some(Background::Colors(*one, *two)),
+                        _ => None,
+                    };
+                    put(&mut self.background, colors)
+                }
+                ("background", "picture") => {
+                    let picture = Background::Picture(value.into());
+                    put(&mut self.background, (!value.is_empty()).then_some(picture))
+                }
+                ("mouse", "natural-scrolling") => {
+                    put(&mut self.has_natural_scrolling, is_on(value))
+                }
+                ("panel", "side") => put(
+                    &mut self.panel_side,
+                    match value {
+                        "top" => Some(Side::Top),
+                        "bottom" => Some(Side::Bottom),
+                        _ => None,
+                    },
+                ),
+                ("panel", "height") => put(&mut self.panel_height, between(value, 24, 96)),
+                ("panel", "floating") => put(&mut self.is_panel_floating, is_on(value)),
+                ("panel", "programs") => put(&mut self.panel_programs, Some(list(value))),
+                ("clock", "seconds") => put(&mut self.has_seconds, is_on(value)),
+                ("clock", "24-hours") => put(&mut self.has_24_hours, is_on(value)),
+                ("terminal", "text-size") => {
+                    put(&mut self.terminal_text_size, between(value, 7.0, 48.0))
+                }
+                _ => {
+                    self.problems.push(Problem {
+                        line,
+                        text: format!("there is no `{name}` in [{section}]"),
+                    });
+                    continue;
+                }
+            };
+            if !is_good {
+                self.problems.push(Problem {
+                    line,
+                    text: format!("`{name}` cannot be `{value}`"),
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_get_a_meaning() {
+        let mut desktop = Desktop::default();
+        desktop.apply(&Settings::parse(
+            "[appearance]\nstyle = light\naccent = \"#ff8000\"\ntext-size = 200\n\
+             [background]\ncolors = \"#000000, #ffffff\"\n[panel]\nside = top\nsize = 3\n\
+             programs = \"terminal files\"\n[clock]\nseconds = maybe\n",
+        ));
+        assert!(!desktop.is_dark && desktop.accent == 0xff8000);
+        assert_eq!(desktop.background, Background::Colors(0, 0xffffff));
+        assert_eq!(desktop.panel_side, Side::Top);
+        assert_eq!(desktop.panel_programs, ["terminal", "files"]);
+        assert_eq!(desktop.text_size, Desktop::default().text_size);
+        let lines: Vec<usize> = desktop.problems.iter().map(|it| it.line).collect();
+        assert_eq!(lines, [4, 9, 12]);
+    }
+
+    #[test]
+    fn the_template_has_what_is_usual() {
+        let text = TEMPLATE.replace("\n# ", "\n");
+        let lines = text
+            .lines()
+            .filter(|line| line.starts_with('[') || line.contains(" = "));
+        let mut lines: Vec<&str> = lines.collect();
+        lines.retain(|line| !line.starts_with("picture"));
+        let settings = Settings::parse(&lines.join("\n"));
+        assert_eq!(settings.values().count(), 12);
+        let mut desktop = Desktop::default();
+        desktop.apply(&settings);
+        assert_eq!(desktop, Desktop::default());
+        let mut desktop = Desktop::default();
+        desktop.apply(&Settings::parse(TEMPLATE));
+        assert_eq!(desktop, Desktop::default());
+    }
+
+    #[test]
+    fn colors_have_names() {
+        assert_eq!(color("#12aBff"), Some(0x12abff));
+        assert_eq!(
+            (color("#123"), color("red"), color("#+12345")),
+            (None, None, None)
+        );
+        assert_eq!(color_name(0xff), "#0000ff");
+    }
+}

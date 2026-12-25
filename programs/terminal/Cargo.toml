@@ -13,5 +13,6 @@ path = "src/main.rs"
 [dependencies]
 libc = "0.2"
 ristux-drawing = { path = "../drawing" }
+ristux-settings = { path = "../settings" }
 ristux-terminal = { path = "../../terminal" }
 ristux-window = { path = "../window" }

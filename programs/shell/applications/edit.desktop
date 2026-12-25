@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Text editor
+Name[es]=Editor de texto
+Comment=Writes text files, with the keys of vi
+Comment[es]=Edita texto, con las teclas de vi
+Exec=/bin/edit %f
+Terminal=true
+Icon=pencil
+MimeType=text/plain;
+Keywords=vi;write;notes;edit;notas;

@@ -83,6 +83,7 @@ pub enum Role {
     /// A part of another surface.
     Part(Key),
     Cursor,
+    Panel,
 }
 
 pub struct Surface {
@@ -341,6 +342,7 @@ impl Desktop {
             }
         }
         self.shell_has_new_contents(key);
+        self.panel_has_new_contents(key);
     }
 
     /// Gives a surface its purpose, which it keeps. Returns false if it has another one.
@@ -502,6 +504,7 @@ impl Dispatch<WlSurface, Key> for Desktop {
 
     fn destroyed(desktop: &mut Self, _: ClientId, _: &WlSurface, key: &Key) {
         desktop.forget_shell(*key);
+        desktop.forget_panel(*key);
         desktop.forget_focus(*key);
         let removed = desktop.surfaces.remove(key);
         if let Some(Role::Part(parent)) = removed.map(|surface| surface.role)

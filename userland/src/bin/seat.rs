@@ -208,12 +208,15 @@ fn run(account: &Account, command: &[&[u8]]) -> i32 {
     };
     seat.send(b"screen", screen);
     seat.look_for_inputs();
+    let mut is_open = true;
     loop {
         let mut status = 0;
         if sys::wait4(child, &raw mut status, WNOHANG, 0) == child {
             return sys::exit_code(status);
         }
-        let mut files = [signals, notices].map(|fd| sys::PollFd {
+        // A socket that is closed at the other end would always be ready.
+        let socket = if is_open { seat.socket } else { -1 };
+        let mut files = [signals, notices, socket].map(|fd| sys::PollFd {
             fd,
             events: POLLIN,
             revents: 0,
@@ -223,6 +226,16 @@ fn run(account: &Account, command: &[&[u8]]) -> i32 {
         if files[1].revents != 0 {
             while sys::read(notices, &mut buffer) > 0 {}
             seat.look_for_inputs();
+        }
+        if files[2].revents != 0 {
+            let len = sys::read(seat.socket, &mut buffer);
+            is_open = len > 0;
+            // Whoever sits at the computer could press its button as well.
+            match &buffer[..len.max(0) as usize] {
+                b"power-off" => _ = sys::kill(1, sys::SIGUSR2),
+                b"restart" => _ = sys::kill(1, sys::SIGTERM),
+                _ => {}
+            }
         }
         // The first number of each entry is the signal.
         let len = sys::read(signals, &mut buffer).max(0) as usize;

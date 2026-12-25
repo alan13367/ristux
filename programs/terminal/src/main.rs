@@ -13,12 +13,14 @@ use std::{
     env,
     error::Error,
     ffi::OsString,
+    os::fd::AsFd,
     path::PathBuf,
     process::ExitCode,
     time::{Duration, Instant},
 };
 
 use ristux_drawing::text::Fonts;
+use ristux_settings::{Desktop, Watcher};
 use ristux_terminal::{Mouse, Terminal};
 use ristux_window::{
     Event, Held, Key, LEFT_BUTTON, MIDDLE_BUTTON, Options, Pointer, Selection, Window, watch,
@@ -31,7 +33,6 @@ use crate::{
 };
 
 const USAGE: &str = "usage: terminal [-d DIRECTORY] [-t TITLE] [-e PROGRAM [ARGUMENT...]]";
-const TEXT_SIZE: f32 = 15.0;
 /// How many lines stay after they have left the screen.
 const MOST_HISTORY: usize = 10_000;
 /// How far a step of the wheel goes.
@@ -102,6 +103,9 @@ impl Decoder {
 
 struct App {
     window: Window,
+    settings: Desktop,
+    /// Without it, changes of the settings are seen at the next start.
+    watcher: Option<Watcher>,
     terminal: Terminal,
     shell: Shell,
     view: View,
@@ -120,7 +124,8 @@ struct App {
 
 impl App {
     fn new(wishes: Wishes) -> Result<Self, Box<dyn Error>> {
-        let view = View::new(Fonts::default(), TEXT_SIZE);
+        let settings = Desktop::read();
+        let view = View::new(Fonts::default(), settings.terminal_text_size);
         let name = wishes.title.as_deref().unwrap_or("Terminal");
         let window = Window::new(&Options {
             title: name,
@@ -137,6 +142,8 @@ impl App {
             .map_err(|error| format!("{}: {error}", wishes.command[0].display()))?;
         Ok(Self {
             window,
+            settings,
+            watcher: Watcher::new(&ristux_settings::path()).ok(),
             terminal,
             shell,
             view,
@@ -162,14 +169,24 @@ impl App {
                 return Ok(0);
             }
             let timeout = self.draw()?;
-            let mut files = [
+            let mut files = vec![
                 watch(self.shell.terminal(), false),
                 watch(self.shell.end(), false),
-                watch(self.shell.terminal(), true),
             ];
-            let count = if self.shell.has_input() { 3 } else { 2 };
-            self.window.wait(&mut files[..count], timeout)?;
-            let [output, end, input] = files.map(|file| file.is_ready);
+            let has_input = self.shell.has_input();
+            files.extend(has_input.then(|| watch(self.shell.terminal(), true)));
+            let watcher = self.watcher.as_ref();
+            files.extend(watcher.map(|watcher| watch(watcher.as_fd(), false)));
+            self.window.wait(&mut files, timeout)?;
+            let ready: Vec<bool> = files.iter().map(|file| file.is_ready).collect();
+            drop(files);
+            let (output, end, input) = (ready[0], ready[1], has_input && ready[2]);
+            if let Some(watcher) = watcher
+                && ready.last() == Some(&true)
+            {
+                watcher.clear();
+                self.apply_settings()?;
+            }
             if input {
                 self.shell.write();
             }
@@ -180,6 +197,16 @@ impl App {
                 return Ok(self.shell.status());
             }
         }
+    }
+
+    fn apply_settings(&mut self) -> Result<(), Box<dyn Error>> {
+        let before = self.settings.terminal_text_size;
+        self.settings = Desktop::read();
+        // Who has chosen another size for this window keeps it.
+        if self.view.size == before && self.settings.terminal_text_size != before {
+            self.zoom(self.settings.terminal_text_size - before)?;
+        }
+        Ok(())
     }
 
     /// Shows what is new, or says how long that can wait.
@@ -266,6 +293,7 @@ impl App {
                 let text = keys::pasted(&text, &self.terminal.modes);
                 self.shell.type_text(&text);
             }
+            Event::Others => {}
         }
         Ok(())
     }
@@ -327,7 +355,9 @@ impl App {
             (true, true, false, _) if sign == 'v' => self.window.paste(Selection::Clipboard)?,
             (true, _, false, _) if matches!(sign, '+' | '=') => self.zoom(1.0)?,
             (true, false, false, _) if sign == '-' => self.zoom(-1.0)?,
-            (true, false, false, _) if sign == '0' => self.zoom(TEXT_SIZE - self.view.size)?,
+            (true, false, false, _) if sign == '0' => {
+                self.zoom(self.settings.terminal_text_size - self.view.size)?
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -432,6 +462,7 @@ fn main() -> ExitCode {
     let result = App::new(wishes).and_then(|mut app| app.run());
     match result {
         Ok(status) => ExitCode::from(status),
+        Err(error) if ristux_window::is_end(&*error) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("terminal: {error}");
             ExitCode::FAILURE

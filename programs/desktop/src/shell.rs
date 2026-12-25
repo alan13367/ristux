@@ -21,6 +21,7 @@ use wayland_server::{
 };
 
 use crate::{
+    Program,
     desktop::Desktop,
     geometry::{Point, Rect},
     surfaces::{Key, Role, key_of},
@@ -266,6 +267,9 @@ impl Desktop {
 
     /// The part of a window or menu that counts, on the screen.
     pub fn area(&self, key: Key) -> Rect {
+        if let Some(panel) = self.panels.get(&key) {
+            return panel.area;
+        }
         let Some(shell) = self.shells.get(&key) else {
             return Rect::default();
         };
@@ -281,6 +285,9 @@ impl Desktop {
 
     /// Where the surface itself starts, which may be more than what counts.
     pub fn origin(&self, key: Key) -> Point {
+        if let Some(panel) = self.panels.get(&key) {
+            return panel.area.place();
+        }
         let place = self
             .shells
             .get(&key)
@@ -288,14 +295,49 @@ impl Desktop {
         place - self.geometry(key).place()
     }
 
-    /// The window that a menu, or a menu of a menu, belongs to.
-    pub fn window_of(&self, key: Key) -> Option<Key> {
+    /// The window or panel that a menu, or a menu of a menu, belongs to.
+    pub fn root_of(&self, key: Key) -> Key {
         let mut key = key;
         // This ends, because `is_within` was asked when it got its parent.
         while let Some(popup) = self.popup(key) {
             key = popup.parent;
         }
-        self.window(key).map(|_| key)
+        key
+    }
+
+    pub fn window_of(&self, key: Key) -> Option<Key> {
+        let root = self.root_of(key);
+        self.window(root).map(|_| root)
+    }
+
+    /// The menu of a panel gets its parent later than others.
+    pub fn set_popup_parent(&mut self, popup: &XdgPopup, parent: Key) {
+        let Some(data) = popup.data::<PopupData>() else {
+            return;
+        };
+        if let Some(shell) = self.shells.get_mut(&data.key)
+            && let Kind::Popup(popup) = &mut shell.kind
+            && !shell.is_configured
+        {
+            popup.parent = parent;
+        }
+    }
+
+    /// Gives a maximized window all of the room again.
+    pub fn place_maximized(&mut self, key: Key) {
+        let work = self.work;
+        let Some(shell) = self.shells.get_mut(&key) else {
+            return;
+        };
+        let Kind::Window(window) = &mut shell.kind else {
+            return;
+        };
+        let title = window.title_height();
+        window.wanted = (work.width, work.height - title);
+        shell.place = work.place() + Point::new(0, title);
+        if shell.is_configured {
+            self.configure(key);
+        }
     }
 
     /// Whether a menu is another one, or was opened from it.
@@ -332,6 +374,12 @@ impl Desktop {
             .flat_map(|(_, state)| u32::from(state).to_ne_bytes())
             .collect();
         let (width, height) = window.wanted;
+        if !shell.is_configured && window.resource.version() >= 4 {
+            // The program chooses the size, but not more than there is room for.
+            let title = window.title_height();
+            let room = (self.work.width, self.work.height - title);
+            window.resource.configure_bounds(room.0, room.1);
+        }
         window.resource.configure(width, height, states);
         shell.resource.configure(serial);
         shell.is_configured = true;
@@ -385,7 +433,7 @@ impl Desktop {
 
     fn show_shell(&mut self, key: Key) {
         let geometry = self.geometry(key);
-        let work = self.work_area();
+        let work = self.work;
         let count = self.stack.len() as i32;
         let Some(shell) = self.shells.get_mut(&key) else {
             return;
@@ -495,7 +543,7 @@ impl Desktop {
     }
 
     pub fn change_size(&mut self, key: Key, size: Size) {
-        let (area, work, screen) = (self.area(key), self.work_area(), self.size);
+        let (area, work, screen) = (self.area(key), self.work, self.size);
         let Some(shell) = self.shells.get_mut(&key) else {
             return;
         };
@@ -730,7 +778,7 @@ pub struct PopupData {
 impl Dispatch<XdgSurface, Key> for Desktop {
     fn request(
         desktop: &mut Self,
-        _: &Client,
+        client: &Client,
         resource: &XdgSurface,
         request: xdg_surface::Request,
         key: &Key,
@@ -785,12 +833,15 @@ impl Dispatch<XdgSurface, Key> for Desktop {
                     resource.post_error(error, "it has a role already");
                     return;
                 }
+                // Panels are no parents of this kind. They say later that it is theirs.
+                let is_for_panel = parent.is_none() && Program::is_trusted(client);
                 let parent = parent.and_then(|parent| parent.data::<Key>().copied());
                 let parent = parent.filter(|parent| {
                     let shell = desktop.shells.get(parent);
                     shell.is_some_and(|it| !matches!(it.kind, Kind::None))
                         && !desktop.is_within(*parent, *key)
                 });
+                let parent = if is_for_panel { Some(0) } else { parent };
                 let (Some(parent), true) = (parent, positioner.is_complete()) else {
                     let error = xdg_surface::Error::NotConstructed;
                     resource.post_error(error, "a menu needs a parent and a place");

@@ -118,6 +118,8 @@ pub struct Keyboard {
     used: Vec<u16>,
     locked: u32,
     sent: (u32, u32),
+    /// Nothing else happened since this key was pressed, so it opens the launcher.
+    is_super_alone: bool,
 }
 
 impl Pointer {
@@ -170,6 +172,7 @@ impl Keyboard {
             // As on the consoles.
             locked: NUM,
             sent: (0, NUM),
+            is_super_alone: false,
         }
     }
 
@@ -215,7 +218,7 @@ impl Desktop {
         match self.pointer.drag {
             Drag::Move(key, at) => {
                 // The title stays where it can be taken again.
-                let work = self.work_area();
+                let work = self.work;
                 let mut new = place - at;
                 new.y = new.y.clamp(work.y, work.bottom() - 1);
                 if let Some(shell) = self.shells.get_mut(&key) {
@@ -271,8 +274,12 @@ impl Desktop {
                 return Target::Surface(key, origin);
             }
         }
-        for key in self.stack.iter().rev().copied() {
-            let Some(window) = self.window(key).filter(|window| !window.is_minimized) else {
+        for key in self.order().into_iter().rev() {
+            let Some(window) = self.window(key) else {
+                // A panel
+                if let Some((key, origin)) = self.part_at(key, self.origin(key), at) {
+                    return Target::Surface(key, origin);
+                }
                 continue;
             };
             let area = self.area(key);
@@ -370,6 +377,7 @@ impl Desktop {
 
     fn button(&mut self, time: u32, code: u16, is_pressed: bool) {
         let is_first = self.pointer.held.is_empty();
+        self.keyboard.is_super_alone = false;
         if is_pressed {
             self.pointer.held.push(code);
         } else {
@@ -420,6 +428,9 @@ impl Desktop {
             && self.keyboard_window() != Some(key)
         {
             self.activate(key);
+        }
+        if let Some(key) = popup {
+            self.click_panel(key);
         }
         if code != LEFT {
             return;
@@ -476,7 +487,8 @@ impl Desktop {
         while let Role::Part(parent) = self.surfaces.get(&key)?.role {
             key = parent;
         }
-        self.shells.contains_key(&key).then_some(key)
+        let is_known = self.shells.contains_key(&key) || self.panels.contains_key(&key);
+        is_known.then_some(key)
     }
 
     /// The user pulls a window, which only makes sense with a button held.
@@ -571,6 +583,10 @@ impl Desktop {
         self.keyboard.focus == Some(key)
     }
 
+    pub fn keyboard_key(&self) -> Option<Key> {
+        self.keyboard.focus
+    }
+
     /// The window that is active, also while one of its menus has the keys.
     pub fn keyboard_window(&self) -> Option<Key> {
         self.keyboard.focus.and_then(|key| self.window_of(key))
@@ -583,7 +599,12 @@ impl Desktop {
 
     pub fn focus_keyboard(&mut self, key: Option<Key>) {
         let before = self.keyboard.focus;
-        if before == key {
+        let is_kept = self.panel_with_keys().is_some_and(|panel| {
+            let root = key.map(|key| self.root_of(key));
+            // Another one of this kind may be above it.
+            root != Some(panel) && !root.is_some_and(|root| self.panels.contains_key(&root))
+        });
+        if before == key || is_kept {
             return;
         }
         let window = self.keyboard_window();
@@ -636,6 +657,11 @@ impl Desktop {
 
     fn key(&mut self, time: u32, code: u16, is_pressed: bool) {
         let keyboard = &mut self.keyboard;
+        let is_super = modifier(code) == SUPER;
+        if !is_pressed && is_super && keyboard.is_super_alone {
+            self.wants_launcher = true;
+        }
+        keyboard.is_super_alone = is_pressed && is_super && keyboard.held.is_empty();
         if is_pressed {
             keyboard.held.push(code);
             keyboard.locked ^= match code {

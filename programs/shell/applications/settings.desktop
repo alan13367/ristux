@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+Name[es]=Ajustes
+Comment=Colors, the panel, sound, and more
+Comment[es]=Colores, panel, sonido y más
+Exec=/bin/settings
+Icon=settings
+Keywords=preferences;theme;dark;light;background;volume;configuración;fondo;tema;

@@ -28,4 +28,4 @@ opt-level = 3
 strip = true
 
 [workspace]
-members = ["desktop", "drawing", "git", "regex", "terminal", "window"]
+members = ["desktop", "drawing", "git", "regex", "settings", "shell", "terminal", "toolkit", "window"]

@@ -50,6 +50,16 @@ use wayland_protocols::xdg::{
         xdg_wm_base::{self, XdgWmBase},
     },
 };
+use wayland_protocols_wlr::{
+    foreign_toplevel::v1::client::{
+        zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
+        zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
+    },
+    layer_shell::v1::client::{
+        zwlr_layer_shell_v1::{self, ZwlrLayerShellV1},
+        zwlr_layer_surface_v1::{self, Anchor as Side, ZwlrLayerSurfaceV1},
+    },
+};
 
 const TITLE_HEIGHT: i32 = 34;
 
@@ -74,6 +84,10 @@ struct Heard {
     selections: usize,
     cancelled: usize,
     is_keymap_safe: bool,
+    /// The sizes of panels, in the order in which they came.
+    panels: Vec<(u32, u32)>,
+    /// The windows in the list, by their titles, with their states.
+    others: Vec<(ZwlrForeignToplevelHandleV1, String, Vec<u32>)>,
     is_talking: bool,
     /// The surfaces by window.
     surfaces: Vec<WlSurface>,
@@ -381,6 +395,72 @@ impl Dispatch<WlDataSource, ()> for Heard {
     }
 }
 
+impl Dispatch<ZwlrLayerSurfaceV1, ()> for Heard {
+    fn event(
+        heard: &mut Self,
+        panel: &ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_layer_surface_v1::Event::Configure {
+            serial,
+            width,
+            height,
+        } = event
+        {
+            panel.ack_configure(serial);
+            heard.panels.push((width, height));
+        }
+    }
+}
+
+impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for Heard {
+    fn event(
+        heard: &mut Self,
+        _: &ZwlrForeignToplevelManagerV1,
+        event: zwlr_foreign_toplevel_manager_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } = event {
+            heard.others.push((toplevel, String::new(), Vec::new()));
+        }
+    }
+
+    event_created_child!(Heard, ZwlrForeignToplevelManagerV1, [
+        zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (ZwlrForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for Heard {
+    fn event(
+        heard: &mut Self,
+        handle: &ZwlrForeignToplevelHandleV1,
+        event: zwlr_foreign_toplevel_handle_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use zwlr_foreign_toplevel_handle_v1::Event;
+        let Some(place) = heard.others.iter().position(|other| other.0 == *handle) else {
+            return;
+        };
+        match event {
+            Event::Title { title } => heard.others[place].1 = title,
+            Event::State { state } => {
+                let states = state.as_chunks::<4>().0.iter();
+                heard.others[place].2 = states.map(|it| u32::from_ne_bytes(*it)).collect();
+            }
+            Event::Closed => drop(heard.others.remove(place)),
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(Heard: ZwlrLayerShellV1);
 delegate_noop!(Heard: WlDataDeviceManager);
 delegate_noop!(Heard: WlCompositor);
 delegate_noop!(Heard: WlSubcompositor);
@@ -939,6 +1019,99 @@ fn show(program: &mut Program) {
     }
 }
 
+/// Panels, and what they know of windows. Only this program may have them, because the desktop has
+/// started it.
+fn check_panels(checks: &mut Checks, program: &mut Program) {
+    use zwlr_foreign_toplevel_handle_v1::State;
+    let handle = program.queue.handle();
+    let registry = program.connection.display().get_registry(&handle, ());
+    let find = |heard: &Heard, wanted: &str| {
+        let global = heard.globals.iter().find(|(_, name, _)| name == wanted);
+        global.map(|(name, ..)| *name)
+    };
+    let names = ["zwlr_layer_shell_v1", "zwlr_foreign_toplevel_manager_v1"];
+    let [Some(panels), Some(windows)] = names.map(|name| find(&program.heard, name)) else {
+        checks.that("a program of the desktop may have panels", false);
+        return;
+    };
+    let other = Program::new();
+    let is_hidden =
+        other.is_some_and(|it| names.iter().all(|name| find(&it.heard, name).is_none()));
+    checks.that("others do not know that there are panels", is_hidden);
+    let panels: ZwlrLayerShellV1 = registry.bind(panels, 4, &handle, ());
+    let screen = program.heard.screen;
+
+    let window = program.window(2, "Beside a panel");
+    let buffer = program.buffer((300, 200), Format::Xrgb8888, |_, _| 0x40_40_40);
+    program.sync();
+    program.show(&window.surface, &buffer);
+    window.toplevel.set_maximized();
+    let whole = (screen.0, screen.1 - 34);
+    let is_whole = program.until(|heard| heard.sizes[2] == whole);
+    checks.that("a window can have all of the screen", is_whole);
+
+    let surface = program.surface();
+    let layer = zwlr_layer_shell_v1::Layer::Top;
+    let panel = panels.get_layer_surface(&surface, None, layer, "check".into(), &handle, ());
+    panel.set_size(0, 50);
+    panel.set_anchor(Side::Bottom | Side::Left | Side::Right);
+    panel.set_exclusive_zone(50);
+    surface.commit();
+    let is_wide = program.until(|heard| heard.panels == [(screen.0 as u32, 50)]);
+    checks.that("a panel is as wide as the screen", is_wide);
+    let smaller = (whole.0, whole.1 - 50);
+    let is_smaller = program.until(|heard| heard.sizes[2] == smaller);
+    checks.that("a large window leaves room for it", is_smaller);
+    let buffer = program.buffer((screen.0, 50), Format::Argb8888, |_, _| 0x80_00_00_00);
+    program.show(&surface, &buffer);
+    panel.set_layer(zwlr_layer_shell_v1::Layer::Bottom);
+    panel.set_exclusive_zone(20);
+    surface.commit();
+    let is_larger = program.until(|heard| heard.sizes[2] == (whole.0, whole.1 - 20));
+    checks.that("a panel can take less room later", is_larger);
+
+    let manager: ZwlrForeignToplevelManagerV1 = registry.bind(windows, 3, &handle, ());
+    let title = "Beside a panel";
+    let has = |heard: &Heard, state: State, is_so: bool| {
+        let other = heard.others.iter().find(|other| other.1 == title);
+        other.is_some_and(|other| other.2.contains(&(state as u32)) == is_so)
+    };
+    let is_known = program.until(|heard| has(heard, State::Maximized, true));
+    checks.that("the list has the window and its state", is_known);
+    let others = program.heard.others.iter();
+    let known = others
+        .clone()
+        .find(|other| other.1 == title)
+        .map(|other| other.0.clone());
+    if let Some(known) = known {
+        known.set_minimized();
+        let is_so = program.until(|heard| has(heard, State::Minimized, true));
+        checks.that("a panel can hide a window", is_so);
+        known.activate(&program.seat);
+        let is_so = program.until(|heard| {
+            has(heard, State::Minimized, false) && has(heard, State::Activated, true)
+        });
+        checks.that("a panel can show it again", is_so);
+        window.toplevel.set_title("Another".into());
+        let is_so = program.until(|heard| heard.others.iter().any(|it| it.1 == "Another"));
+        checks.that("a panel hears of new titles", is_so);
+        known.close();
+        let is_so = program.until(|heard| heard.closed.contains(&2));
+        checks.that("a panel can ask a window to close", is_so);
+    }
+    let count = program.heard.others.len();
+    window.toplevel.destroy();
+    window.shell.destroy();
+    window.surface.destroy();
+    let is_gone = program.until(|heard| heard.others.len() == count - 1);
+    checks.that("a window that is gone leaves the list", is_gone);
+    manager.stop();
+    panel.destroy();
+    surface.destroy();
+    program.heard.closed.clear();
+    checks.that("a panel can go", program.sync());
+}
+
 fn main() -> ExitCode {
     let Some(mut program) = Program::new() else {
         println!("desktop_check: there is no desktop");
@@ -954,6 +1127,7 @@ fn main() -> ExitCode {
         failed: 0,
     };
     check_windows(&mut checks, &mut program);
+    check_panels(&mut checks, &mut program);
     check_clipboard(&mut checks);
     check_errors(&mut checks);
     checks.that("the desktop is still there", program.sync());

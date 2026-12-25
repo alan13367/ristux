@@ -22,22 +22,31 @@ use wayland_server::{
     },
 };
 
+use ristux_settings::Desktop as Settings;
+use wayland_protocols_wlr::{
+    foreign_toplevel::v1::server::zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1,
+    layer_shell::v1::server::zwlr_layer_shell_v1::ZwlrLayerShellV1,
+};
+
 use crate::{
     clipboard::Clipboard,
     geometry::{Point, Rect, Region},
     input::{Cursor, Keyboard, Pointer, Target},
-    paint::{Canvas, Content, Item, Painter, Picture},
+    lists::Lists,
+    paint::{Canvas, Item, Painter, Picture},
+    panels::{Layer, Panel},
     shell::{Shell, Size},
     surfaces::{Key, Surfaces},
     text::{Fonts, Style},
-    theme::{self, BACKGROUND, Title},
+    theme::{self, Colors, Title},
 };
 
 /// What an item on the screen is. If it is the same in the next picture, only its new contents
 /// have to be drawn.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Identity {
-    Background,
+    /// With the number of times that it has changed.
+    Background(u32),
     Surface(Key),
     /// A title, and how often its look has changed.
     Title(Key, u32),
@@ -53,6 +62,10 @@ pub struct Desktop {
     pub shells: HashMap<Key, Shell>,
     /// The windows from the bottom to the top, also the minimized ones.
     pub stack: Vec<Key>,
+    pub panels: HashMap<Key, Panel>,
+    /// The part of the screen that panels leave to windows.
+    pub work: Rect,
+    pub lists: Lists,
     /// The menus, the last one at the end.
     pub popups: Vec<Key>,
     pub pointer: Pointer,
@@ -60,9 +73,15 @@ pub struct Desktop {
     /// Something may look different now.
     pub wants_frame: bool,
     /// The user wants to end the session.
+    pub settings: Settings,
+    colors: Colors,
+    /// It changes when its number does.
+    background: (u32, Rc<Picture>),
     pub is_over: bool,
     /// The user wants a new terminal.
     pub wants_terminal: bool,
+    /// The user wants the launcher, or no longer.
+    pub wants_launcher: bool,
     titles: HashMap<Key, (Title, u32, Rc<Picture>)>,
     fonts: Fonts,
     /// What the screen shows.
@@ -91,8 +110,10 @@ impl Desktop {
         display.create_global::<Self, WlSubcompositor, ()>(1, ());
         display.create_global::<Self, WlShm, ()>(1, ());
         display.create_global::<Self, WlOutput, ()>(4, ());
+        display.create_global::<Self, ZwlrLayerShellV1, ()>(4, ());
+        display.create_global::<Self, ZwlrForeignToplevelManagerV1, ()>(3, ());
         display.create_global::<Self, WlSeat, ()>(7, ());
-        display.create_global::<Self, XdgWmBase, ()>(3, ());
+        display.create_global::<Self, XdgWmBase, ()>(4, ());
         display.create_global::<Self, ZxdgDecorationManagerV1, ()>(1, ());
         display.create_global::<Self, WlDataDeviceManager, ()>(3, ());
         display.create_global::<Self, ZwpPrimarySelectionDeviceManagerV1, ()>(1, ());
@@ -104,12 +125,19 @@ impl Desktop {
             surfaces: HashMap::new(),
             shells: HashMap::new(),
             stack: Vec::new(),
+            panels: HashMap::new(),
+            work: Rect::at(Point::default(), size),
+            lists: Lists::default(),
             popups: Vec::new(),
             pointer: Pointer::new(theme::arrow(), size),
             keyboard: Keyboard::new(),
             wants_frame: true,
+            settings: Settings::default(),
+            colors: Colors::new(true),
+            background: (0, theme::background(&Settings::default(), size)),
             is_over: false,
             wants_terminal: false,
+            wants_launcher: false,
             titles: HashMap::new(),
             fonts: load_fonts(),
             last: Vec::new(),
@@ -130,23 +158,55 @@ impl Desktop {
         self.last_serial
     }
 
-    /// The part of the screen for windows.
-    pub fn work_area(&self) -> Rect {
-        Rect::at(Point::default(), self.size)
+    /// Takes what the user has changed.
+    pub fn apply_settings(&mut self, settings: Settings) {
+        for problem in &settings.problems {
+            eprintln!(
+                "desktop: line {} of the settings: {}",
+                problem.line, problem.text
+            );
+        }
+        if settings.background != self.settings.background {
+            let version = self.background.0.wrapping_add(1);
+            self.background = (version, theme::background(&settings, self.size));
+        }
+        self.colors = Colors::new(settings.is_dark);
+        self.settings = settings;
+        // They are drawn with the new colors, and with new numbers.
+        for (look, ..) in self.titles.values_mut() {
+            look.width = 0;
+        }
+        self.wants_frame = true;
+    }
+
+    /// All panels and windows that can be seen, from the bottom to the top.
+    pub fn order(&self) -> Vec<Key> {
+        let is_visible = |key: &Key| self.window(*key).is_some_and(|it| !it.is_minimized);
+        let windows = self.stack.iter().copied().filter(is_visible);
+        let is_covered = self
+            .uppermost()
+            .and_then(|key| self.window(key))
+            .is_some_and(|window| window.size == Size::Fullscreen);
+        let mut order = self.panels_in(Layer::Background..=Layer::Bottom);
+        let above = self.panels_in(Layer::Top..=Layer::Top);
+        if is_covered {
+            order.extend(&above);
+        }
+        order.extend(windows);
+        if !is_covered {
+            order.extend(&above);
+        }
+        order.extend(self.panels_in(Layer::Overlay..=Layer::Overlay));
+        order
     }
 
     /// All that is on the screen, from the bottom to the top.
     fn scene(&mut self) -> Vec<(Identity, Item)> {
-        let background = Item {
-            area: Rect::at(Point::default(), self.size),
-            content: Content::Color(BACKGROUND),
-        };
-        let mut scene = vec![(Identity::Background, background)];
-        for key in self.stack.clone() {
-            let window = self.window(key).filter(|window| !window.is_minimized);
-            let Some(title_height) = window.map(|window| window.title_height()) else {
-                continue;
-            };
+        let (version, picture) = &self.background;
+        let item = Item::picture(picture, Point::default());
+        let mut scene = vec![(Identity::Background(*version), item)];
+        for key in self.order() {
+            let title_height = self.window(key).map_or(0, |window| window.title_height());
             if title_height > 0 {
                 let place = self.area(key).place() - Point::new(0, title_height);
                 let (version, picture) = self.title(key);
@@ -157,7 +217,7 @@ impl Desktop {
             }
             self.add_tree(key, self.origin(key), &mut scene);
             for popup in self.popups.iter().copied() {
-                if self.window_of(popup) == Some(key) {
+                if self.root_of(popup) == key {
                     self.add_tree(popup, self.origin(popup), &mut scene);
                 }
             }
@@ -205,7 +265,7 @@ impl Desktop {
             return (*version, Rc::clone(picture));
         }
         let version = last.map_or(0, |(_, version, _)| version.wrapping_add(1));
-        let picture = theme::title(&look, &mut self.fonts);
+        let picture = theme::title(&look, &self.colors, &mut self.fonts);
         self.titles
             .insert(key, (look, version, Rc::clone(&picture)));
         (version, picture)
@@ -325,7 +385,7 @@ mod tests {
 
     #[test]
     fn only_what_changes_is_drawn() {
-        let background = (Identity::Background, Rect::new(0, 0, 1000, 1000));
+        let background = (Identity::Background(0), Rect::new(0, 0, 1000, 1000));
         let one = (Identity::Surface(1), Rect::new(0, 0, 10, 10));
         let two = (Identity::Surface(2), Rect::new(20, 0, 10, 10));
         let moved = (Identity::Surface(2), Rect::new(30, 0, 10, 10));

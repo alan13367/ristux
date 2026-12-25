@@ -1,0 +1,279 @@
+//! What the panel and the settings show of the computer.
+
+use std::{
+    fs::{self, File},
+    os::fd::AsRawFd,
+};
+
+pub const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+/// The first one is that of `tm_wday`.
+pub const DAYS: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
+
+/// The time where the user is.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Time {
+    pub year: i32,
+    /// From 0.
+    pub month: i32,
+    pub day: i32,
+    pub weekday: i32,
+    pub hour: i32,
+    pub minute: i32,
+    pub second: i32,
+}
+
+impl Time {
+    pub fn now() -> Self {
+        // SAFETY: without a place for the time, it is only returned.
+        Self::at(unsafe { libc::time(std::ptr::null_mut()) })
+    }
+
+    /// The time some seconds after the start of 1970.
+    pub fn at(time: i64) -> Self {
+        // SAFETY: the call gets a place for what it writes, and zeros are a time.
+        let parts = unsafe {
+            let mut parts = std::mem::zeroed();
+            libc::localtime_r(&time, &mut parts);
+            parts
+        };
+        Self {
+            year: parts.tm_year + 1900,
+            month: parts.tm_mon,
+            day: parts.tm_mday,
+            weekday: parts.tm_wday,
+            hour: parts.tm_hour,
+            minute: parts.tm_min,
+            second: parts.tm_sec,
+        }
+    }
+
+    pub fn clock(&self, has_24_hours: bool, has_seconds: bool) -> String {
+        let (hour, half) = match (has_24_hours, self.hour) {
+            (true, hour) => (hour, ""),
+            (false, hour) => ((hour + 11) % 12 + 1, if hour < 12 { " AM" } else { " PM" }),
+        };
+        let seconds = match has_seconds {
+            true => format!(":{:02}", self.second),
+            false => String::new(),
+        };
+        match has_24_hours {
+            true => format!("{hour:02}:{:02}{seconds}{half}", self.minute),
+            false => format!("{hour}:{:02}{seconds}{half}", self.minute),
+        }
+    }
+}
+
+/// How many days a month has, and the day of the week of its first one, from 0 for Monday.
+pub fn month(year: i32, month: i32) -> (i32, i32) {
+    let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 if is_leap => 29,
+        1 => 28,
+        3 | 5 | 8 | 10 => 30,
+        _ => 31,
+    };
+    // The days before this month, with March as the first month of a year.
+    let shifted = (month + 10) % 12;
+    let year = if month < 2 { year - 1 } else { year };
+    let before = 365 * year + year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400);
+    let before = before + (shifted * 153 + 2) / 5;
+    (days, (before + 2).rem_euclid(7))
+}
+
+/// The volume of the usual sound card.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Volume {
+    /// From 0 to 1.
+    pub level: f32,
+    pub is_muted: bool,
+}
+
+const READ: u32 = 0x8004_4d00;
+const WRITE: u32 = 0xc004_4d00;
+const LEVEL: u32 = 0;
+const MUTE: u32 = 28;
+
+fn ask(request: u32, value: u32) -> Option<u32> {
+    let mixer = File::open("/dev/mixer").ok()?;
+    let mut value = value;
+    // SAFETY: these requests read and write one number.
+    let result = unsafe { libc::ioctl(mixer.as_raw_fd(), request as _, &raw mut value) };
+    (result >= 0).then_some(value)
+}
+
+impl Volume {
+    /// Nothing without a card, or if the user may not use it.
+    pub fn read() -> Option<Self> {
+        let sides = ask(READ | LEVEL, 0)?;
+        let level = (sides & 0xff).max(sides >> 8 & 0xff);
+        Some(Self {
+            level: level.min(100) as f32 / 100.0,
+            is_muted: ask(READ | MUTE, 0)? & 1 != 0,
+        })
+    }
+
+    pub fn set(self) {
+        let level = (self.level.clamp(0.0, 1.0) * 100.0).round() as u32;
+        ask(WRITE | LEVEL, level | level << 8);
+        // The other bit is for recording.
+        let others = ask(READ | MUTE, 0).unwrap_or(0) & !1;
+        ask(WRITE | MUTE, others | u32::from(self.is_muted));
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self.level {
+            _ if self.is_muted => "volume-x",
+            ..0.01 => "volume",
+            ..0.5 => "volume-1",
+            _ => "volume-2",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Network {
+    /// The first interface with an address, and the address.
+    pub address: Option<(String, String)>,
+    /// There is a way to other networks.
+    pub is_online: bool,
+}
+
+impl Network {
+    pub fn read() -> Self {
+        Self::parse(&fs::read_to_string("/proc/netinfo").unwrap_or_default())
+    }
+
+    fn parse(text: &str) -> Self {
+        let mut network = Self::default();
+        for part in text.split("\n\n") {
+            let find = |name: &str| {
+                let mut lines = part.lines();
+                let value = lines.find_map(|line| line.strip_prefix(name)?.strip_prefix(": "));
+                value.filter(|value| *value != "none")
+            };
+            if let Some(address) = find("IP Address")
+                && network.address.is_none()
+            {
+                let name = find("Interface").unwrap_or_default();
+                network.address = Some((name.into(), address.into()));
+            }
+            network.is_online |= find("Default Gateway").is_some();
+        }
+        network
+    }
+}
+
+/// Some facts about the computer, with their names.
+pub fn facts() -> Vec<(&'static str, String)> {
+    let read = |path: &str| fs::read_to_string(path).unwrap_or_default();
+    let value = |text: &str, name: &str| {
+        let mut lines = text.lines();
+        let value = lines.find_map(|line| line.strip_prefix(name)?.split_once(':'));
+        value.map(|(_, value)| value.trim().to_string())
+    };
+    let processors = read("/proc/cpuinfo");
+    let count = processors
+        .lines()
+        .filter(|line| line.starts_with("processor"))
+        .count();
+    let model = value(&processors, "model name").unwrap_or_default();
+    let memory = read("/proc/meminfo");
+    let amount = |name| {
+        let amount = value(&memory, name)?;
+        let kib: f64 = amount.split(' ').next()?.parse().ok()?;
+        Some(kib / 1024.0 / 1024.0)
+    };
+    let total = amount("MemTotal").unwrap_or(0.0);
+    let used = total - amount("MemAvailable").unwrap_or(total);
+    let network = Network::read();
+    let address = network
+        .address
+        .map(|(name, address)| format!("{address} ({name})"));
+    let minutes = read("/proc/uptime")
+        .split(' ')
+        .next()
+        .and_then(|it| it.parse::<f64>().ok())
+        .unwrap_or(0.0) as u64
+        / 60;
+    vec![
+        ("Computer", read("/proc/sys/kernel/hostname").trim().into()),
+        (
+            "System",
+            format!("Ristux {}", read("/proc/sys/kernel/osrelease").trim()),
+        ),
+        ("Processor", format!("{model}, {count} threads")),
+        ("Memory", format!("{used:.1} of {total:.1} GiB in use")),
+        ("Network", address.unwrap_or_else(|| "not connected".into())),
+        (
+            "Running for",
+            format!("{} h {} min", minutes / 60, minutes % 60),
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn months_start_on_the_right_day() {
+        // A Tuesday, a Saturday, a Thursday, and a Friday.
+        assert_eq!(month(2026, 11), (31, 1));
+        assert_eq!(month(2000, 0), (31, 5));
+        assert_eq!(month(2024, 1), (29, 3));
+        assert_eq!(month(1999, 9), (31, 4));
+        // Every month starts where the one before has ended.
+        let mut next = month(1970, 0).1;
+        assert_eq!(next, 3);
+        for number in 0..12 * 200 {
+            let (days, first) = month(1970 + number / 12, number % 12);
+            assert_eq!(first, next, "{number}");
+            next = (first + days) % 7;
+        }
+    }
+
+    #[test]
+    fn clocks_have_two_ways() {
+        let mut time = Time {
+            minute: 5,
+            second: 9,
+            ..Time::default()
+        };
+        assert_eq!(time.clock(true, false), "00:05");
+        assert_eq!(time.clock(false, true), "12:05:09 AM");
+        time.hour = 13;
+        assert_eq!(time.clock(false, false), "1:05 PM");
+        assert!(Time::now().year > 2000);
+    }
+
+    #[test]
+    fn the_network_is_understood() {
+        let none = "Interface: eth0\nIP Address: none\nDefault Gateway: none\n";
+        let one = "Interface: eth1\nIP Address: 10.0.2.15\nDefault Gateway: 10.0.2.2\n";
+        assert_eq!(Network::parse(none), Network::default());
+        let network = Network::parse(&format!("{none}\n{one}"));
+        assert!(network.is_online);
+        assert_eq!(network.address, Some(("eth1".into(), "10.0.2.15".into())));
+    }
+}

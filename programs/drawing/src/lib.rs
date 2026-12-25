@@ -1,5 +1,8 @@
 //! Pictures, shapes, and text, for the compositor and for programs with windows.
 
 pub mod geometry;
+mod icons;
 pub mod paint;
+pub mod pictures;
+pub mod shapes;
 pub mod text;

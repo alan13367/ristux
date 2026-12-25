@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+Name[es]=Archivos
+Comment=Looks at directories, and copies and moves what is in them
+Comment[es]=Muestra carpetas, y copia y mueve su contenido
+Exec=/bin/files %f
+Icon=folder
+MimeType=inode/directory;
+Keywords=folder;directory;explorer;browser;carpetas;

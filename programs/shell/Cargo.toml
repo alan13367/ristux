@@ -1,0 +1,12 @@
+[package]
+name = "ristux-shell"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# The programs that make a desktop of the compositor: the panel, the launcher, the settings, and
+# the files.
+
+[dependencies]
+libc = "0.2"
+ristux-toolkit = { path = "../toolkit" }
