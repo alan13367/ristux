@@ -40,7 +40,7 @@ SECTIONS
         *(.got .got.*)
     }
 
-    .bss ALIGN(4K) : AT(ADDR(.bss) - 0xffffffff80000000)
+    .bss ALIGN(64K) : AT(ADDR(.bss) - 0xffffffff80000000)
     {
         *(COMMON)
         *(.bss .bss.*)

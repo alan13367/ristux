@@ -1,285 +1,373 @@
+//! The memory of the kernel itself.
+//!
+//! Whole pages come in blocks of a power of two, which are split and joined again. Small
+//! objects share pages with others of the same size, in slabs. Both take the same time
+//! however much is in use.
+
 use alloc::{boxed::Box, vec::Vec};
 use core::{
     alloc::{GlobalAlloc, Layout},
     cell::UnsafeCell,
     ptr,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use crate::{config, sync::spinlock::SpinLock};
+use crate::{config::KERNEL_HEAP_SIZE, sync::spinlock::SpinLock};
 
-#[repr(C, align(4096))]
-struct HeapSpace(UnsafeCell<[u8; config::KERNEL_HEAP_SIZE]>);
+const PAGE: usize = 4096;
+const PAGES: usize = KERNEL_HEAP_SIZE / PAGE;
+/// The largest block has all pages.
+const ORDERS: usize = PAGES.ilog2() as usize + 1;
+const NONE: u32 = u32::MAX;
 
-unsafe impl Sync for HeapSpace {}
+/// The sizes of small objects, and how many pages their slabs have, as a power of two.
+const CLASSES: [(usize, u32); 14] = [
+    (16, 0),
+    (32, 0),
+    (48, 0),
+    (64, 0),
+    (96, 0),
+    (128, 0),
+    (192, 0),
+    (256, 0),
+    (384, 0),
+    (512, 0),
+    (768, 1),
+    (1024, 1),
+    (1536, 2),
+    (2048, 2),
+];
 
-static HEAP_SPACE: HeapSpace = HeapSpace(UnsafeCell::new([0; config::KERNEL_HEAP_SIZE]));
+const MAX_ALIGN: usize = align_of::<Space>();
+
+const _: () = assert!(PAGES.is_power_of_two());
+
+// The alignment is `MAX_ALIGN`.
+#[repr(C, align(65536))]
+struct Space(UnsafeCell<[u8; KERNEL_HEAP_SIZE]>);
+
+// SAFETY: The parts of it belong to whoever allocated them.
+unsafe impl Sync for Space {}
+
+static SPACE: Space = Space(UnsafeCell::new([0; KERNEL_HEAP_SIZE]));
+
+/// What is known about the first page of a block or slab.
+#[derive(Clone, Copy)]
+struct Info {
+    /// The neighbours in the list that it is in.
+    next: u32,
+    previous: u32,
+    /// For a slab, the first free object and how many are in use.
+    free: u16,
+    used: u16,
+    /// For a free block, its order plus one. Otherwise 0.
+    free_order: u8,
+}
+
+struct Table(UnsafeCell<[Info; PAGES]>);
+
+// SAFETY: An entry belongs to the lock of the list that its block or slab can be in: `BLOCKS`,
+// or that of a class.
+unsafe impl Sync for Table {}
+
+// Zeros keep it out of the kernel file.
+static TABLE: Table = Table(UnsafeCell::new(
+    [Info {
+        next: 0,
+        previous: 0,
+        free: 0,
+        used: 0,
+        free_order: 0,
+    }; PAGES],
+));
+
+/// # Safety
+///
+/// The caller has the lock that the page belongs to, and no other reference to this entry.
+unsafe fn info<'a>(page: u32) -> &'a mut Info {
+    assert!((page as usize) < PAGES);
+    // SAFETY: The entry exists, and the caller has it alone.
+    unsafe { &mut *TABLE.0.get().cast::<Info>().add(page as usize) }
+}
+
+/// Pages that are linked with each other, by the first one.
+struct List(u32);
+
+impl List {
+    /// # Safety
+    ///
+    /// As for `info`, for all pages in the list and the new one, which is in no list.
+    unsafe fn add(&mut self, page: u32) {
+        // SAFETY: Passed on to the caller. A page is not its own neighbour.
+        unsafe {
+            info(page).next = self.0;
+            info(page).previous = NONE;
+            if self.0 != NONE {
+                info(self.0).previous = page;
+            }
+        }
+        self.0 = page;
+    }
+
+    /// # Safety
+    ///
+    /// As for `info`, for all pages in the list. The page is one of them.
+    unsafe fn remove(&mut self, page: u32) {
+        // SAFETY: As in `add`.
+        unsafe {
+            let Info { next, previous, .. } = *info(page);
+            match previous {
+                NONE => self.0 = next,
+                previous => info(previous).next = next,
+            }
+            if next != NONE {
+                info(next).previous = previous;
+            }
+        }
+    }
+}
+
+/// Free pages, by the order of their blocks.
+struct Blocks {
+    lists: [List; ORDERS],
+    free_pages: usize,
+}
+
+static BLOCKS: SpinLock<Blocks> = SpinLock::new(Blocks {
+    lists: [const { List(NONE) }; ORDERS],
+    free_pages: 0,
+});
+
+impl Blocks {
+    /// Takes pages that follow each other. The number of the first one is a multiple of
+    /// `align`, which is a power of two.
+    fn take(&mut self, count: usize, align: usize) -> Option<u32> {
+        let wanted = count.max(align).checked_next_power_of_two()?;
+        let order = (wanted.ilog2() as usize..ORDERS).find(|order| self.lists[*order].0 != NONE)?;
+        let page = self.lists[order].0;
+        // SAFETY: These pages belong to this lock, and the block is in this list.
+        unsafe {
+            self.lists[order].remove(page);
+            info(page).free_order = 0;
+        }
+        self.free_pages -= 1 << order;
+        self.give(page as usize + count, (1 << order) - count);
+        Some(page)
+    }
+
+    /// Takes back any pages that follow each other.
+    fn give(&mut self, mut first: usize, mut count: usize) {
+        self.free_pages += count;
+        while count > 0 {
+            let order = (first.trailing_zeros()).min(count.ilog2());
+            self.add_block(first, order as usize);
+            first += 1 << order;
+            count -= 1 << order;
+        }
+    }
+
+    fn add_block(&mut self, mut page: usize, mut order: usize) {
+        // SAFETY: These pages belong to this lock. A block with this mark is in the list of its
+        // order, and the new one is in none.
+        unsafe {
+            while order + 1 < ORDERS {
+                let other = page ^ 1 << order;
+                if usize::from(info(other as u32).free_order) != order + 1 {
+                    break;
+                }
+                self.lists[order].remove(other as u32);
+                info(other as u32).free_order = 0;
+                page &= !(1 << order);
+                order += 1;
+            }
+            info(page as u32).free_order = order as u8 + 1;
+            self.lists[order].add(page as u32);
+        }
+    }
+}
+
+/// Slabs with free objects of one size.
+struct Class {
+    size: usize,
+    order: u32,
+    slabs: List,
+}
+
+static CLASS_LISTS: [SpinLock<Class>; CLASSES.len()] = {
+    let mut lists = [const {
+        SpinLock::new(Class {
+            size: 0,
+            order: 0,
+            slabs: List(NONE),
+        })
+    }; CLASSES.len()];
+    let mut index = 0;
+    while index < CLASSES.len() {
+        let (size, order) = CLASSES[index];
+        lists[index] = SpinLock::new(Class {
+            size,
+            order,
+            slabs: List(NONE),
+        });
+        index += 1;
+    }
+    lists
+};
+
+impl Class {
+    fn object(&self, slab: u32, index: u16) -> *mut u8 {
+        address(slab).wrapping_add(usize::from(index) * self.size)
+    }
+
+    fn capacity(&self) -> u16 {
+        ((PAGE << self.order) / self.size) as u16
+    }
+
+    fn allocate(&mut self) -> Option<*mut u8> {
+        if self.slabs.0 == NONE {
+            self.add_slab()?;
+        }
+        let slab = self.slabs.0;
+        // SAFETY: The slab belongs to this lock. A free object has the number of the next one.
+        unsafe {
+            let object = self.object(slab, info(slab).free);
+            info(slab).free = object.cast::<u16>().read();
+            info(slab).used += 1;
+            if info(slab).used == self.capacity() {
+                self.slabs.remove(slab);
+            }
+            Some(object)
+        }
+    }
+
+    fn add_slab(&mut self) -> Option<()> {
+        let count = 1 << self.order;
+        let slab = BLOCKS.lock().take(count, count)?;
+        for index in 0..self.capacity() {
+            // SAFETY: The objects are in the new slab, and large enough.
+            unsafe { self.object(slab, index).cast::<u16>().write(index + 1) };
+        }
+        // SAFETY: The pages now belong to this lock.
+        unsafe {
+            info(slab).free = 0;
+            info(slab).used = 0;
+            self.slabs.add(slab);
+        }
+        Some(())
+    }
+
+    /// # Safety
+    ///
+    /// The object came from `allocate`, and nobody uses it any more.
+    unsafe fn free(&mut self, object: *mut u8) {
+        let offset = object as usize - address(0) as usize;
+        let slab = offset / PAGE & !((1 << self.order) - 1);
+        let index = (offset - slab * PAGE) / self.size;
+        let slab = slab as u32;
+        // SAFETY: The slab belongs to this lock, and the object is now free.
+        unsafe {
+            let is_full = info(slab).used == self.capacity();
+            object.cast::<u16>().write(info(slab).free);
+            info(slab).free = index as u16;
+            info(slab).used -= 1;
+            if is_full {
+                self.slabs.add(slab);
+            }
+            // One that is empty stays if it is the only one, because the next object often
+            // comes soon.
+            let is_only_one = info(slab).next == NONE && info(slab).previous == NONE;
+            if info(slab).used == 0 && !is_only_one {
+                self.slabs.remove(slab);
+                BLOCKS.lock().give(slab as usize, 1 << self.order);
+            }
+        }
+    }
+}
+
+fn address(page: u32) -> *mut u8 {
+    SPACE
+        .0
+        .get()
+        .cast::<u8>()
+        .wrapping_add(page as usize * PAGE)
+}
+
+/// Where something is that is allocated.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    Class(usize),
+    Pages(usize),
+}
+
+impl Place {
+    fn of(layout: Layout) -> Self {
+        // A slab starts with a page, so objects are aligned to what their size is a multiple of.
+        let fits = |(size, _): &(usize, u32)| *size >= layout.size() && size % layout.align() == 0;
+        match CLASSES.iter().position(fits) {
+            Some(class) => Self::Class(class),
+            None => Self::Pages(layout.size().div_ceil(PAGE).max(1)),
+        }
+    }
+}
+
+struct Heap;
 
 #[global_allocator]
-static ALLOCATOR: LinkedListAllocator = LinkedListAllocator::new();
+static HEAP: Heap = Heap;
 
-const HEADER_SIZE: usize = core::mem::size_of::<FreeBlock>();
-
-#[repr(C)]
-struct FreeBlock {
-    size: usize,
-    next: *mut FreeBlock,
-}
-
-pub struct LinkedListAllocator {
-    head: SpinLock<*mut FreeBlock>,
-    start: AtomicUsize,
-    end: AtomicUsize,
-    initialized: AtomicBool,
-}
-
-unsafe impl Sync for LinkedListAllocator {}
-
-impl LinkedListAllocator {
-    pub const fn new() -> Self {
-        Self {
-            head: SpinLock::new(core::ptr::null_mut()),
-            start: AtomicUsize::new(0),
-            end: AtomicUsize::new(0),
-            initialized: AtomicBool::new(false),
-        }
-    }
-
-    unsafe fn init_free_list(&self, start: usize, size: usize) {
-        let head = start as *mut FreeBlock;
-        unsafe {
-            (*head).size = size;
-            (*head).next = ptr::null_mut();
-        }
-        *self.head.lock() = head;
-    }
-
-    unsafe fn alloc_from_free_list(&self, layout: Layout) -> *mut u8 {
-        unsafe {
-            let size = layout.size();
-            let align = layout.align();
-            let alloc_size = align_up(HEADER_SIZE + size, core::mem::align_of::<FreeBlock>());
-
-            let mut head_ptr = self.head.lock();
-            let mut current = *head_ptr;
-            let mut prev: *mut FreeBlock = ptr::null_mut();
-
-            while !current.is_null() {
-                let block_size = (*current).size;
-                let block_start = current as usize;
-                let mut alloc_start = align_up(block_start + HEADER_SIZE, align) - HEADER_SIZE;
-                if alloc_start > block_start && alloc_start - block_start < HEADER_SIZE {
-                    alloc_start = align_up(block_start + HEADER_SIZE * 2, align) - HEADER_SIZE;
-                }
-                let prefix = alloc_start - block_start;
-                let total = prefix + alloc_size;
-
-                if block_size >= total {
-                    let remainder = block_size - total;
-                    let used_size = if remainder >= HEADER_SIZE {
-                        alloc_size
-                    } else {
-                        alloc_size + remainder
-                    };
-                    let alloc_ptr = alloc_start as *mut FreeBlock;
-                    let remainder_ptr = (alloc_start + used_size) as *mut FreeBlock;
-
-                    if remainder >= HEADER_SIZE {
-                        (*remainder_ptr).size = remainder;
-                        (*remainder_ptr).next = (*current).next;
-                    }
-
-                    if prefix >= HEADER_SIZE {
-                        (*current).size = prefix;
-                        if remainder >= HEADER_SIZE {
-                            (*current).next = remainder_ptr;
-                        }
-                    } else if remainder >= HEADER_SIZE {
-                        if prev.is_null() {
-                            *head_ptr = remainder_ptr;
-                        } else {
-                            (*prev).next = remainder_ptr;
-                        }
-                    } else if prev.is_null() {
-                        *head_ptr = (*current).next;
-                    } else {
-                        (*prev).next = (*current).next;
-                    }
-
-                    (*alloc_ptr).size = used_size;
-                    return (alloc_start as *mut u8).add(HEADER_SIZE);
-                }
-
-                prev = current;
-                current = (*current).next;
-            }
-
-            ptr::null_mut()
-        }
-    }
-
-    unsafe fn dealloc_to_free_list(&self, ptr: *mut u8, layout: Layout) {
-        unsafe {
-            let _ = layout;
-            let block = ptr.sub(HEADER_SIZE) as *mut FreeBlock;
-            let block_size = (*block).size;
-
-            (*block).size = block_size;
-            (*block).next = ptr::null_mut();
-
-            let mut head_ptr = self.head.lock();
-            if (*head_ptr).is_null() || block < *head_ptr {
-                (*block).next = *head_ptr;
-                *head_ptr = block;
-            } else {
-                let mut current = *head_ptr;
-                while !(*current).next.is_null() && (*current).next < block {
-                    current = (*current).next;
-                }
-                (*block).next = (*current).next;
-                (*current).next = block;
-            }
-            *head_ptr = self.coalesce_head(*head_ptr);
-        }
-    }
-
-    unsafe fn coalesce_head(&self, head: *mut FreeBlock) -> *mut FreeBlock {
-        if head.is_null() {
-            return head;
-        }
-
-        let mut current = head;
-        while !unsafe { (*current).next.is_null() } {
-            let end = current as usize + unsafe { (*current).size };
-            let next = unsafe { (*current).next };
-            if end == next as usize {
-                unsafe {
-                    (*current).size += (*next).size;
-                    (*current).next = (*next).next;
-                }
-            } else {
-                current = next;
-            }
-        }
-
-        head
-    }
-
-    fn used_bytes(&self) -> usize {
-        let start = self.start.load(Ordering::Relaxed);
-        let end = self.end.load(Ordering::Relaxed);
-        end.saturating_sub(start).saturating_sub(self.free_bytes())
-    }
-
-    fn free_bytes(&self) -> usize {
-        let head = *self.head.lock();
-        let mut current = head;
-        let mut free = 0;
-
-        while !current.is_null() {
-            free += unsafe { (*current).size };
-            current = unsafe { (*current).next };
-        }
-
-        free
-    }
-}
-
-unsafe impl GlobalAlloc for LinkedListAllocator {
+// SAFETY: Each part of the space is given out once until it comes back.
+unsafe impl GlobalAlloc for Heap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if !self.initialized.load(Ordering::Acquire) {
-            return ptr::null_mut();
-        }
-
-        unsafe { self.alloc_from_free_list(layout) }
+        let found = match Place::of(layout) {
+            Place::Class(class) => CLASS_LISTS[class].lock().allocate(),
+            Place::Pages(_) if layout.align() > MAX_ALIGN => None,
+            Place::Pages(count) => {
+                let align = layout.align().div_ceil(PAGE);
+                BLOCKS.lock().take(count, align).map(address)
+            }
+        };
+        found.unwrap_or(ptr::null_mut())
     }
 
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if !self.initialized.load(Ordering::Acquire) || ptr.is_null() {
-            return;
+    unsafe fn dealloc(&self, object: *mut u8, layout: Layout) {
+        match Place::of(layout) {
+            // SAFETY: The caller says that it came from `alloc` with the same layout.
+            Place::Class(class) => unsafe { CLASS_LISTS[class].lock().free(object) },
+            Place::Pages(count) => BLOCKS.lock().give(page_of(object), count),
         }
+    }
 
+    unsafe fn realloc(&self, object: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: The caller says that the size is not too large.
+        let new = unsafe { Layout::from_size_align_unchecked(size, layout.align()) };
+        match (Place::of(layout), Place::of(new)) {
+            (old, new) if old == new => return object,
+            (Place::Pages(old), Place::Pages(new)) if new < old => {
+                BLOCKS.lock().give(page_of(object) + new, old - new);
+                return object;
+            }
+            _ => {}
+        }
+        // SAFETY: Both are different places with at least so many bytes.
         unsafe {
-            self.dealloc_to_free_list(ptr, layout);
+            let copy = self.alloc(new);
+            if !copy.is_null() {
+                ptr::copy_nonoverlapping(object, copy, layout.size().min(size));
+                self.dealloc(object, layout);
+            }
+            copy
         }
     }
 }
 
+fn page_of(object: *mut u8) -> usize {
+    (object as usize - address(0) as usize) / PAGE
+}
+
+/// Before this, there is no memory at all.
 pub fn init() {
-    let start = HEAP_SPACE.0.get() as *mut u8 as usize;
-    let end = start + config::KERNEL_HEAP_SIZE;
-
-    ALLOCATOR.start.store(start, Ordering::Relaxed);
-    ALLOCATOR.end.store(end, Ordering::Relaxed);
-    unsafe {
-        ALLOCATOR.init_free_list(start, config::KERNEL_HEAP_SIZE);
-    }
-    ALLOCATOR.initialized.store(true, Ordering::Release);
-
-    crate::println!("Kernel heap: {:#x}..{:#x}", start, end);
-}
-
-pub fn stats() -> HeapStats {
-    HeapStats {
-        start: ALLOCATOR.start.load(Ordering::Relaxed),
-        end: ALLOCATOR.end.load(Ordering::Relaxed),
-        used_bytes: ALLOCATOR.used_bytes(),
-        free_bytes: ALLOCATOR.free_bytes(),
-    }
-}
-
-pub fn self_test() {
-    let value = Box::new(42_u64);
-    let mut list: Vec<Box<u64>> = Vec::new();
-    list.push(value);
-
-    if *list[0] != 42 {
-        panic!("Box/Vec heap self-test returned unexpected value");
-    }
-
-    let mut bytes = Vec::new();
-    for byte in 0_u8..32 {
-        bytes.push(byte);
-    }
-
-    if bytes.len() != 32 || bytes[31] != 31 {
-        panic!("Vec heap growth self-test failed");
-    }
-
-    let layout = Layout::from_size_align(64, 8).unwrap();
-    let first = unsafe { ALLOCATOR.alloc(layout) };
-    if first.is_null() {
-        panic!("heap reuse self-test alloc failed");
-    }
-    unsafe {
-        ALLOCATOR.dealloc(first, layout);
-    }
-    let second = unsafe { ALLOCATOR.alloc(layout) };
-    if second.is_null() {
-        panic!("heap reuse self-test re-alloc failed");
-    }
-    unsafe {
-        ALLOCATOR.dealloc(second, layout);
-    }
-
-    let aligned = Layout::from_size_align(512, 16).unwrap();
-    let aligned_ptr = unsafe { ALLOCATOR.alloc(aligned) };
-    if aligned_ptr.is_null() || (aligned_ptr as usize) & 0xf != 0 {
-        panic!("heap alignment self-test failed");
-    }
-    unsafe {
-        ALLOCATOR.dealloc(aligned_ptr, aligned);
-    }
-
-    for _ in 0..64 {
-        let mut v: Vec<u64> = Vec::new();
-        for i in 0..32 {
-            v.push(i);
-        }
-        drop(v);
-    }
-
-    crate::println!("Kernel heap self-test passed with Box, Vec, and free/reuse.");
+    BLOCKS.lock().give(0, PAGES);
+    let start = address(0) as usize;
+    crate::println!("Kernel heap: {:#x}..{:#x}", start, start + KERNEL_HEAP_SIZE);
 }
 
 #[derive(Clone, Copy)]
@@ -287,9 +375,60 @@ pub struct HeapStats {
     pub start: usize,
     pub end: usize,
     pub used_bytes: usize,
+    /// In whole pages.
     pub free_bytes: usize,
 }
 
-const fn align_up(value: usize, align: usize) -> usize {
-    (value + align - 1) & !(align - 1)
+pub fn stats() -> HeapStats {
+    let start = address(0) as usize;
+    let free_bytes = BLOCKS.lock().free_pages * PAGE;
+    HeapStats {
+        start,
+        end: start + KERNEL_HEAP_SIZE,
+        used_bytes: KERNEL_HEAP_SIZE - free_bytes,
+        free_bytes,
+    }
+}
+
+pub fn self_test() {
+    let free = || BLOCKS.lock().free_pages;
+    // What stays when a class is used for the first time.
+    drop(Box::new([0_u8; 24]));
+    let before = free();
+
+    // Many sizes at once, each filled with its own number.
+    let sizes = [1, 16, 17, 100, 512, 513, 2048, 2049, 4096, 4097, 70_000];
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    for round in 0..200 {
+        parts.push(alloc::vec![round as u8; sizes[round % sizes.len()]]);
+    }
+    // Every third one goes, and others take the place.
+    for index in (0..200).step_by(3) {
+        parts[index] = alloc::vec![index as u8; sizes[(index + 5) % sizes.len()]];
+    }
+    for (index, part) in parts.iter().enumerate() {
+        assert!(part.iter().all(|byte| *byte == index as u8));
+    }
+    drop(parts);
+    // One empty slab stays for each class.
+    let kept: usize = CLASSES.iter().map(|(_, order)| 1 << order).sum();
+    assert!(before - free() <= kept, "the heap lost pages");
+
+    for shift in 0..=MAX_ALIGN.ilog2() {
+        let layout = Layout::from_size_align(24, 1 << shift).expect("a power of two");
+        // SAFETY: The size is not 0, and the object is freed once.
+        unsafe {
+            let object = HEAP.alloc(layout);
+            assert!(!object.is_null() && object as usize % layout.align() == 0);
+            HEAP.dealloc(object, layout);
+        }
+    }
+    let mut grown = Vec::new();
+    grown.extend(0..100_000_u32);
+    grown.truncate(1000);
+    grown.shrink_to_fit();
+    assert!(grown.iter().copied().eq(0..1000));
+    let too_much = Vec::<u8>::new().try_reserve_exact(KERNEL_HEAP_SIZE + 1);
+    assert!(too_much.is_err());
+    crate::println!("Kernel heap self-test passed with slabs and blocks of pages.");
 }
