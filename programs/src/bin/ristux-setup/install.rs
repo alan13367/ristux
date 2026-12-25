@@ -333,7 +333,7 @@ fn personalize(settings: &Settings, root: &Path) -> Result {
     run(root, &["userdel", "-r", SAMPLE_USER], "")?;
     run(
         root,
-        &["useradd", "-m", "-G", "sudo,audio", &settings.user],
+        &["useradd", "-m", "-G", "adm,sudo,audio", &settings.user],
         "",
     )?;
     let password = format!("{0}\n{0}\n", settings.password);

@@ -159,6 +159,11 @@ case "$SCENARIO" in
     COMMANDS=("models_check" "__expect models.sh: " "__prompt")
     EXPECTS=("^models.sh: [0-9]* passed, 0 failed$")
     ;;
+  services)
+    # Services with the files of systemd, and the journal.
+    COMMANDS=("services_check" "__expect services.sh: " "__prompt")
+    EXPECTS=("^services.sh: [0-9]* passed, 0 failed$")
+    ;;
   sessions)
     # Terminals that stay, with one tmux that looks at another.
     COMMANDS=(

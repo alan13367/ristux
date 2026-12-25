@@ -1,5 +1,6 @@
 //! What the programs here share.
 
+pub mod accounts;
 pub mod args;
 pub mod boot_entries;
 pub mod dates;

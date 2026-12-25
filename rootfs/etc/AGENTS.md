@@ -31,7 +31,6 @@ different. People can read it, too.
 - **Python, Node, Perl, and Ruby.** Write scripts with `bash`, `awk`, `sed`, and `jq`, or a
   small Rust program.
 - **`apt`, `dnf`, and `brew`.** `pkg` lists what is installed, but there is no server with more.
-- **`systemd`.** There is no `systemctl` and no `journalctl`. `/bin/init` starts what is needed.
 - **`docker`.** Use `sandbox`.
 - **`cargo test`** does not work yet, because programs cannot unwind after a panic. Write
   checks as a program that ends with a status, and run that. Cargo cannot use crates.io yet,
@@ -78,6 +77,19 @@ tmux new-session -d -s app -x 100 -y 30 'edit notes.txt'
 tmux send-keys -t app 'Hello' Enter C-s    # keys by their names, and text
 tmux capture-pane -p -t app                # the screen as text
 tmux kill-session -t app
+```
+
+## Services
+
+`systemctl` and `journalctl` work with the unit files of systemd in `/etc/systemd/system`. The
+usual settings of `[Service]` are there; others, such as `ProtectSystem`, are named as warnings in
+`systemctl status`. There are no timers, sockets, or services of single users, and `Type=forking` does
+not work. Everybody can look, but only root can change something.
+
+```sh
+systemctl status models            # what runs, with its last messages
+sudo systemctl enable --now web    # now, and with every start of the system
+journalctl -u web -n 50 --no-pager
 ```
 
 ## Language models

@@ -113,7 +113,13 @@ be made, 126 if the command could not be started, and 127 if it was not found.
 /// What every command can read, as far as it is there.
 const SYSTEM: [&str; 7] = ["/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc", "/proc"];
 /// Not even root needs these in a sandbox.
-const SECRETS: [&str; 3] = ["/etc/shadow", "/etc/ssh", "/var/lib/models"];
+const SECRETS: [&str; 5] = [
+    "/etc/shadow",
+    "/etc/ssh",
+    "/var/lib/models",
+    "/var/log/journal",
+    "/run/services.sock",
+];
 const DEVICES: [&str; 8] = [
     "/dev/null",
     "/dev/zero",

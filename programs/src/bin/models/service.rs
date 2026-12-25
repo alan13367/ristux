@@ -153,7 +153,8 @@ fn become_user() -> Result<bool, String> {
 pub fn serve() -> Result<(), String> {
     if !become_user()? {
         eprintln!("models: there is no user '{USER}', so there is no service");
-        return Ok(());
+        // The unit says that this is not to be tried again.
+        std::process::exit(78);
     }
     let state = State {
         config: Config::load()?,

@@ -1,0 +1,13 @@
+[Unit]
+Description=Language models for programs
+
+[Service]
+ExecStart=/bin/models serve
+Restart=always
+RestartSec=1
+# There is no user for it.
+SuccessExitStatus=78
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=multi-user.target

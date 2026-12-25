@@ -61,8 +61,8 @@ const SIGNALS: u64 = {
 /// system asks whether something may be done as root.
 struct Others {
     sessions: [isize; 7],
-    /// The one of the models, or -1 if this system does without.
-    service: isize,
+    /// What starts services, or -1 if this system has none.
+    services: isize,
 }
 
 const DESKTOP: usize = 7;
@@ -72,13 +72,13 @@ impl Others {
     const fn new() -> Self {
         Self {
             sessions: [0; 7],
-            service: 0,
+            services: 0,
         }
     }
 
     fn start(&mut self) {
-        if self.service == 0 {
-            self.service = start_service();
+        if self.services == 0 {
+            self.services = start_services();
         }
         for (process, number) in self.sessions.iter_mut().zip(2..) {
             if *process <= 0 {
@@ -105,9 +105,8 @@ fn reap(wanted: isize, others: &mut Others) -> (bool, Option<i32>) {
             pid if pid < 0 => return (false, result),
             pid if pid == wanted => result = Some(status),
             pid => {
-                if pid == others.service {
-                    // It ends well if it has nothing to do here.
-                    others.service = if status == 0 { -1 } else { 0 };
+                if pid == others.services {
+                    others.services = 0;
                 }
                 if let Some(process) = others.sessions.iter_mut().find(|process| **process == pid) {
                     *process = 0;
@@ -240,13 +239,12 @@ fn start_session(command: &[&CStr], number: usize) -> isize {
     pid
 }
 
-/// Starts what passes the questions of programs on to language models. It gives up the rights
-/// of root itself.
-fn start_service() -> isize {
-    const SERVICE: &CStr = c"/bin/models";
-    const LOG: &CStr = c"/run/models.log";
+/// Starts the program that takes care of all services (`programs/src/bin/systemctl`).
+fn start_services() -> isize {
+    const PROGRAM: &CStr = c"/bin/systemctl";
+    const LOG: &CStr = c"/run/services.log";
     const WRITE_CREATE_APPEND: i32 = 0o2101;
-    if sys::access(SERVICE.as_ptr().cast(), 1) != 0 {
+    if sys::access(PROGRAM.as_ptr().cast(), 1) != 0 {
         return -1;
     }
     let pid = sys::fork();
@@ -254,26 +252,28 @@ fn start_service() -> isize {
         return pid;
     }
     // If it has just failed, it would do so again at once.
-    let _ = sys::nanosleep(&sys::Timespec {
-        tv_sec: 1,
-        tv_nsec: 0,
-    });
+    if sys::access(LOG.as_ptr().cast(), 0) == 0 {
+        let _ = sys::nanosleep(&sys::Timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        });
+    }
     let _ = sys::rt_sigprocmask(SIG_SETMASK, &0, ptr::null_mut(), 8);
     let _ = sys::setsid();
     let input = sys::open(c"/dev/null".as_ptr().cast(), 0, 0) as i32;
-    let output = sys::open(LOG.as_ptr().cast(), WRITE_CREATE_APPEND, 0o644) as i32;
+    let output = sys::open(LOG.as_ptr().cast(), WRITE_CREATE_APPEND, 0o600) as i32;
     for (file, place) in [(input, 0), (output, 1), (output, 2)] {
         let _ = sys::dup2(file, place);
     }
     let _ = sys::close(input);
     let _ = sys::close(output);
     let argv = [
-        SERVICE.as_ptr().cast(),
-        c"serve".as_ptr().cast(),
+        PROGRAM.as_ptr().cast(),
+        c"--manager".as_ptr().cast(),
         ptr::null(),
     ];
     let _ = sys::execve(
-        SERVICE.as_ptr().cast(),
+        PROGRAM.as_ptr().cast(),
         argv.as_ptr(),
         [ptr::null()].as_ptr(),
     );

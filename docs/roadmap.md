@@ -271,7 +271,8 @@ N150 without a panic, leak, or filesystem error.
 
 1. The remaining toolchain work in [toolchain.md](toolchain.md): unwinding, common
    crates, and HTTPS access to crates.io.
-2. An SSH server, package downloads, and system updates.
+2. An SSH server, package downloads, and system updates. Services that start with the
+   system are done: `systemctl` and `journalctl`, see [services.md](services.md).
 3. A desktop, after the installer. See below.
 
 **Done when:** Ristux can fetch, build, and run a project from crates.io, and
