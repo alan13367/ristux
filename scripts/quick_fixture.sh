@@ -164,6 +164,11 @@ case "$SCENARIO" in
     COMMANDS=("services_check" "__expect services.sh: " "__prompt")
     EXPECTS=("^services.sh: [0-9]* passed, 0 failed$")
     ;;
+  ssh)
+    # The server and all clients of SSH, on one computer.
+    COMMANDS=("ssh_check" "__expect ssh.sh: " "__prompt")
+    EXPECTS=("^ssh.sh: [0-9]* passed, 0 failed$")
+    ;;
   sessions)
     # Terminals that stay, with one tmux that looks at another.
     COMMANDS=(
@@ -1453,13 +1458,6 @@ case "$SCENARIO" in
       "loopback_check: done"
     )
     ;;
-  ssh-banner)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=("ssh_banner")
-    EXPECTS=(
-      "^ssh_banner: no SSH daemon installed in pure-Rust profile$"
-    )
-    ;;
   command)
     shift
     if [[ $# -eq 0 ]]; then
@@ -1475,7 +1473,7 @@ case "$SCENARIO" in
     fi
     ;;
   *)
-    echo "unknown scenario '$SCENARIO' (try boot, toolchain, rust-std, make, pkgconf, loopback, ssh-banner, or command)" >&2
+    echo "unknown scenario '$SCENARIO' (try boot, toolchain, rust-std, make, pkgconf, loopback, or command)" >&2
     exit 2
     ;;
 esac

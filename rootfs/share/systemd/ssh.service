@@ -1,0 +1,16 @@
+[Unit]
+Description=Secure Shell server
+
+[Service]
+ExecStartPre=/bin/ssh-keygen -A
+ExecStartPre=/bin/sshd -t
+ExecStart=/bin/sshd -D
+# Those who are logged in stay when it stops.
+KillMode=process
+Restart=on-failure
+# There is no user for it.
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=multi-user.target
+Alias=sshd.service

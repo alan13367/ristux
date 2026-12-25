@@ -1,0 +1,18 @@
+[package]
+name = "ristux-ssh"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# SSH: the protocol, a client, a server, and what belongs to them. See docs/ssh.md.
+
+[dependencies]
+# Only for private keys with a password.
+aes = "0.9.1"
+bcrypt-pbkdf = { version = "0.11.0", default-features = false, features = ["alloc"] }
+ctr = "0.10.1"
+graviola = "0.4.6"
+libc = "0.2"
+ristux-programs = { path = ".." }
+ristux-pty = { path = "../pty" }
+sha1 = "0.11.0"

@@ -41,7 +41,7 @@ brew install i686-elf-grub xorriso mtools qemu e2fsprogs
 make iso            # build/ristux.iso and everything in it
 make run            # build and run in a QEMU window
 make run-headless   # run without a window, with a serial log
-make run-ssh        # run headless with host port 10022 forwarded
+make run-ssh        # run headless; port 10022 of the host leads to the SSH server
 ```
 
 The first `make iso` also downloads the Rust source and builds the in-OS
@@ -82,7 +82,7 @@ turn: it breaks one system call after the other, and one of them has to fail eac
 | `kernel/` | The kernel, including the Multiboot2 boot code |
 | `programs/` | The shell and commands that use the standard library |
 | `userland/` | System tools, linker, and checks, without the standard library |
-| `toolchain/` | Changes to Rust's `std`, `libc`, and Cargo, the SSH and Git helpers, and programs of others (`ports/`) |
+| `toolchain/` | Changes to Rust's `std`, `libc`, and Cargo, and programs of others (`ports/`) |
 | `rootfs/` | Files and manifests for the system image |
 | `tools/` | Image builders that run on the host |
 | `scripts/` | Build, run, and test scripts |

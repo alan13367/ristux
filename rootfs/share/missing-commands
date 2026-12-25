@@ -13,7 +13,7 @@ route	Use 'ip route'.
 netstat	Use 'ss'.
 strace ltrace gdb lldb	Programs cannot be traced on Ristux yet.
 dig nslookup host	Use 'getent hosts NAME'.
-rsync	Use 'cp -a', or 'tar' and 'ssh'.
+rsync	Use 'cp -a', or 'scp -rp' to another computer.
 unzip zip	Use 'tar' with 'gzip', 'bzip2', or 'xz'. Archives of zip cannot be read yet.
 screen	Use 'tmux'.
 htop	Use 'top'.

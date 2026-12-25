@@ -4,7 +4,20 @@ file /bin/init ../build/userland/init.elf
 file /bin/ansi_demo ../build/userland/ansi_demo.elf
 file /bin/ar ../build/userland/ar.elf
 file /bin/cargo ../build/official-rust/bin/cargo
-file /bin/ssh ../build/transports/out/ssh
+file /bin/ssh ../build/programs/out/ssh
+file /bin/sshd ../build/programs/out/sshd
+file /bin/scp ../build/programs/out/scp
+file /bin/sftp ../build/programs/out/sftp
+file /bin/sftp-server ../build/programs/out/sftp-server
+file /bin/ssh-keygen ../build/programs/out/ssh-keygen
+link /bin/ssh-keyscan ssh-keygen
+file /bin/ssh-copy-id share/ssh/ssh-copy-id
+file /etc/ssh/ssh_config share/ssh/ssh_config
+file /etc/ssh/sshd_config share/ssh/sshd_config
+file /usr/lib/systemd/system/ssh.service share/systemd/ssh.service
+link /usr/lib/systemd/system/sshd.service ssh.service
+file /bin/ssh_check testdata/ssh.sh
+file /bin/agent-sh share/agent-sh
 file /bin/tc testdata/toolchain-smoke.sh
 file /bin/tcf testdata/toolchain-fast-smoke.sh
 file /bin/tcp testdata/proc-macro-smoke.sh
@@ -70,7 +83,6 @@ file /bin/userdel ../build/userland/users.elf
 file /bin/usermod ../build/userland/users.elf
 file /bin/groupadd ../build/userland/users.elf
 file /bin/groupdel ../build/userland/users.elf
-file /bin/ssh_banner ../build/userland/ssh_banner.elf
 file /bin/udp ../build/userland/udp.elf
 
 # Written for Ristux, with the standard library, in `programs/`.
@@ -294,6 +306,7 @@ link /etc/localtime /usr/share/zoneinfo/Etc/UTC
 
 file /etc/os-release etc/os-release
 file /etc/hosts etc/hosts
+file /etc/services etc/services
 file /etc/AGENTS.md etc/AGENTS.md
 # What `man` shows, and what the shell says about commands that are missing.
 file /usr/share/doc/ristux/abi.md ../docs/abi.md
@@ -303,6 +316,8 @@ file /usr/share/doc/ristux/desktop.md ../docs/desktop.md
 file /usr/share/doc/ristux/drivers.md ../docs/drivers.md
 file /usr/share/doc/ristux/installer.md ../docs/installer.md
 file /usr/share/doc/ristux/roadmap.md ../docs/roadmap.md
+file /usr/share/doc/ristux/services.md ../docs/services.md
+file /usr/share/doc/ristux/ssh.md ../docs/ssh.md
 file /usr/share/doc/ristux/toolchain.md ../docs/toolchain.md
 file /usr/share/ristux/missing-commands share/missing-commands
 file /usr/share/ristux/tools/system_request.json share/tools/system_request.json
@@ -378,6 +393,12 @@ package settings 0.1.0 /bin/settings
 package files 0.1.0 /bin/files
 package pictures 0.1.0 /bin/pictures
 package ssh 0.1.0 /bin/ssh
+package sshd 0.1.0 /bin/sshd
+package scp 0.1.0 /bin/scp
+package sftp 0.1.0 /bin/sftp
+package sftp-server 0.1.0 /bin/sftp-server
+package ssh-keygen 0.1.0 /bin/ssh-keygen
+package ssh-copy-id 0.1.0 /bin/ssh-copy-id
 package edit 0.1.0 /bin/edit
 package vi 0.1.0 /bin/vi deps=edit
 package free 0.1.0 /bin/free
@@ -433,7 +454,6 @@ package users 0.1.0 /bin/userdel
 package users 0.1.0 /bin/usermod
 package users 0.1.0 /bin/groupadd
 package users 0.1.0 /bin/groupdel
-package ssh_banner 0.1.0 /bin/ssh_banner
 package udp 0.1.0 /bin/udp
 package uptime 0.1.0 /bin/uptime
 package ristux-pc 0.1.0 /usr/lib/pkgconfig/ristux.pc post-install=/bin/uname

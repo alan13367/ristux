@@ -11,7 +11,7 @@ the `x86_64-unknown-ristux` target. The project-wide plan is in
 | `/bin/rustc` | Official stage2 compiler with the Cranelift backend, no LLVM or LLD |
 | `/bin/cargo` | Upstream Cargo with the Ristux patches below |
 | `/bin/ristux-ld` | Ristux's own linker, in Rust (`userland/src/bin/ristux_ld.rs`) |
-| `/bin/ssh`, `/bin/git-upload-pack` | How Cargo reaches Git repositories; the second is a link to our `git` |
+| `/bin/ssh`, `/bin/git-upload-pack` | How Cargo reaches Git repositories: our own [SSH](ssh.md), and a link to our `git` |
 | `/bin/rustdoc` | A stub that only reports its version |
 
 The sysroot is in `/usr/lib/rustlib/x86_64-unknown-ristux`, and the Ristux

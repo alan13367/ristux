@@ -16,6 +16,7 @@ echo cargo-local-git-ok
 
 mkdir -p /root/.ssh || exit 1
 cp /usr/share/testdata/ssh-smoke-id_ed25519 /root/.ssh/id_ed25519 || exit 1
+chmod 600 /root/.ssh/id_ed25519 || exit 1
 printf "[10.0.2.2]:$2 " >/root/.ssh/known_hosts || exit 1
 cat /usr/share/testdata/ssh-smoke-id_ed25519.pub >>/root/.ssh/known_hosts || exit 1
 cp -r /usr/share/testdata/cargo-git-consumer /tmp/cargo-ssh-git-consumer || exit 1

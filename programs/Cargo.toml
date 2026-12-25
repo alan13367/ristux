@@ -34,4 +34,4 @@ strip = true
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("ristux"))'] }
 
 [workspace]
-members = ["desktop", "drawing", "git", "pty", "regex", "settings", "shell", "terminal", "tmux", "toolkit", "window"]
+members = ["desktop", "drawing", "git", "pty", "regex", "settings", "shell", "ssh", "terminal", "tmux", "toolkit", "window"]

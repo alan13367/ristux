@@ -1,0 +1,41 @@
+#!/bin/sh
+# ssh-copy-id: lets a key of this computer into an account on another one.
+usage() {
+    echo "usage: ssh-copy-id [-f] [-i identity_file] [-p port] [-o ssh_option] [user@]host" >&2
+    exit 1
+}
+
+key= port= force= config=
+set_option() { options="$options -o '$(printf %s "$1" | sed "s/'/'\\\\''/g")'"; }
+options=
+while getopts fi:p:o:F: option; do
+    case $option in
+    f) force=yes ;;
+    i) key=${OPTARG%.pub}.pub ;;
+    p) port=$OPTARG ;;
+    o) set_option "$OPTARG" ;;
+    F) config=$OPTARG ;;
+    *) usage ;;
+    esac
+done
+shift $((OPTIND - 1))
+[ $# -eq 1 ] || usage
+
+if [ -z "$key" ]; then
+    for name in ed25519 ecdsa rsa; do
+        [ -f "$HOME/.ssh/id_$name.pub" ] && key=$HOME/.ssh/id_$name.pub && break
+    done
+fi
+if [ ! -f "$key" ]; then
+    echo "ssh-copy-id: ERROR: No identities found. 'ssh-keygen' makes one." >&2
+    exit 1
+fi
+eval "set -- $options ${port:+-p '$port'} ${config:+-F '$config'} -- '$1'"
+echo "ssh-copy-id: INFO: Source of key(s) to be installed: \"$key\"" >&2
+if [ -z "$force" ] && ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i "${key%.pub}" "$@" true 2>/dev/null; then
+    echo "ssh-copy-id: WARNING: The key already exists on the remote system." >&2
+    exit 0
+fi
+ssh "$@" 'umask 077; mkdir -p ~/.ssh && file=~/.ssh/authorized_keys &&
+    { [ ! -s "$file" ] || [ -z "$(tail -c 1 "$file")" ] || echo >>"$file"; } && cat >>"$file"' <"$key" || exit 1
+echo "Number of key(s) added: 1" >&2

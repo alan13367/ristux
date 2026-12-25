@@ -271,8 +271,9 @@ N150 without a panic, leak, or filesystem error.
 
 1. The remaining toolchain work in [toolchain.md](toolchain.md): unwinding, common
    crates, and HTTPS access to crates.io.
-2. An SSH server, package downloads, and system updates. Services that start with the
-   system are done: `systemctl` and `journalctl`, see [services.md](services.md).
+2. Package downloads, and system updates. Services that start with the system are done:
+   `systemctl` and `journalctl`, see [services.md](services.md). So is SSH, as server and
+   client, see [ssh.md](ssh.md).
 3. A desktop, after the installer. See below.
 
 **Done when:** Ristux can fetch, build, and run a project from crates.io, and
@@ -354,8 +355,7 @@ other phases except where noted. Each step is useful without the next one.
    *Check:* an agent changes the network settings after the user agreed, and cannot do
    so, or answer the question itself, without that.
 8. **Unattended work.** Terminals that stay and can be read as text, `inotify`, and
-   sessions that continue after logging out. Done with `tmux`, except for remote use,
-   which needs the SSH server of Phase 5.
+   sessions that continue after logging out. Done with `tmux` and `sshd`.
    *Check:* a task started over SSH is finished, with its record, after the connection
    was cut.
 

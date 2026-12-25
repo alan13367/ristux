@@ -76,7 +76,7 @@ impl ServerCertVerifier for Anybody {
 }
 
 /// Whether the processor has what the algorithms need.
-fn is_supported() -> bool {
+pub fn is_supported() -> bool {
     #[cfg(target_arch = "x86_64")]
     return is_x86_feature_detected!("avx2")
         && is_x86_feature_detected!("aes")

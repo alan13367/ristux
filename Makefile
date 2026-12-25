@@ -51,7 +51,7 @@ USERLAND_RS_SRC := \
 	$(wildcard userland/src/*.rs) \
 	$(wildcard userland/src/bin/*.rs) \
 	targets/x86_64-unknown-ristux.json
-USERLAND_RS_BINS := init sh cat echo mount umount loadkeys login seat fdisk fs_check disk_check perm_check proc_check sandbox_check ipc_check tty_check input_check display_check sound_check net_check mem_check sys_check break_check su sudo passwd users shutdown loopback_check ssh_banner pty_shell_check sig_demo edit ansi_demo pkg ar pkgconf make toolchain rustc cargo rustdoc ristux_ld rust_host_probe rustc_metadata_probe ls pwd udp
+USERLAND_RS_BINS := init sh cat echo mount umount loadkeys login seat fdisk fs_check disk_check perm_check proc_check sandbox_check ipc_check tty_check input_check display_check sound_check net_check mem_check sys_check break_check su sudo passwd users shutdown loopback_check pty_shell_check sig_demo edit ansi_demo pkg ar pkgconf make toolchain rustc cargo rustdoc ristux_ld rust_host_probe rustc_metadata_probe ls pwd udp
 USERLAND_RS_STAMP := build/userland/.rust-stamp
 ROOTFS_BUILDER := build/build_rootfs
 EXT2_DISK_BUILDER := build/build_ext2_disk
@@ -109,9 +109,7 @@ TIME_ZONES_STAMP := build/zoneinfo.stamp
 FONTS := build/fonts
 FONTS_STAMP := build/fonts.stamp
 # How Cargo talks to other computers with Git.
-TRANSPORTS_STAMP := build/transports.stamp
-TRANSPORTS_INPUTS := $(shell find toolchain/ristux-ssh -type f 2>/dev/null)
-ROOTFS_INPUTS := $(ROOTFS_MANIFEST) $(wildcard rootfs/etc/* rootfs/share/* rootfs/share/tools/* rootfs/share/systemd/* docs/*.md) rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO) $(RUST_STD_PROBE_ELF) $(RUST_STD_CHECK_ELF) $(RUST_STD_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS) $(PROGRAMS_STAMP) $(PORTS_STAMP) $(TRANSPORTS_STAMP) $(CA_CERTIFICATES) $(TIME_ZONES_STAMP) $(FONTS_STAMP)
+ROOTFS_INPUTS := $(ROOTFS_MANIFEST) $(wildcard rootfs/etc/* rootfs/share/* rootfs/share/tools/* rootfs/share/systemd/* rootfs/share/ssh/* docs/*.md) rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO) $(RUST_STD_PROBE_ELF) $(RUST_STD_CHECK_ELF) $(RUST_STD_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS) $(PROGRAMS_STAMP) $(PORTS_STAMP) $(CA_CERTIFICATES) $(TIME_ZONES_STAMP) $(FONTS_STAMP)
 
 .PHONY: all programs ports update-port build check-rust-version rootfs disk check-multiboot iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-installed run-headless run-ssh smoke quick quick-% rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 debug test clean
 
@@ -195,10 +193,6 @@ update-port:
 	$(MAKE) disk iso
 	scripts/quick_fixture.sh commands
 	if [ "$(NAME)" = yawl ]; then scripts/quick_fixture.sh yawl; fi
-
-$(TRANSPORTS_STAMP): $(TRANSPORTS_INPUTS) $(FOR_RISTUX_INPUTS) $(RISTUX_STD_STAMP)
-	scripts/build_for_ristux.sh toolchain/ristux-ssh build/transports/ssh build/transports/out
-	touch $@
 
 $(CA_CERTIFICATES): programs/examples/ca_certificates.rs programs/Cargo.lock
 	mkdir -p $(@D)

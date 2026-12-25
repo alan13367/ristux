@@ -51,7 +51,7 @@ QEMU_ARGS+=(
 if [[ "$ENABLE_NET" == "1" || -n "$SSH_FORWARD_PORT" ]]; then
   NETDEV="user,id=net0"
   if [[ -n "$SSH_FORWARD_PORT" ]]; then
-    NETDEV+=",hostfwd=tcp:127.0.0.1:${SSH_FORWARD_PORT}-10.0.2.15:2222"
+    NETDEV+=",hostfwd=tcp:127.0.0.1:${SSH_FORWARD_PORT}-:22"
   fi
   QEMU_ARGS+=(-netdev "$NETDEV" -device "virtio-net-pci,netdev=net0")
 fi
@@ -61,8 +61,10 @@ if [[ "$HEADLESS" == "1" ]]; then
     cat <<EOF
 Ristux is booting headless with SSH forwarded to localhost:${SSH_FORWARD_PORT}.
 
-Leave this QEMU monitor running. In another terminal, connect with:
-  ssh -tt -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PreferredAuthentications=none -p ${SSH_FORWARD_PORT} root@127.0.0.1
+Leave this QEMU monitor running. The console of Ristux is on the serial port: turn the server
+on there with 'systemctl enable --now ssh', and give alice a password with 'passwd alice'.
+Then, in another terminal, connect with:
+  ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p ${SSH_FORWARD_PORT} alice@127.0.0.1
 
 Type 'quit' in this QEMU monitor to stop the VM.
 EOF

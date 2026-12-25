@@ -1,0 +1,3 @@
+# Settings of ssh for all users. Those in ~/.ssh/config come first.
+Host *
+    SendEnv LANG LC_* COLORTERM

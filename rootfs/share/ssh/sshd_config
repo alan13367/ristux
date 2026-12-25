@@ -1,0 +1,15 @@
+# Settings of sshd. After a change: sudo systemctl restart ssh
+
+#Port 22
+#ListenAddress 0.0.0.0
+
+# root can only come in with a key.
+#PermitRootLogin prohibit-password
+#PubkeyAuthentication yes
+#PasswordAuthentication yes
+
+#AllowTcpForwarding yes
+#Banner none
+
+AcceptEnv LANG LC_* COLORTERM
+Subsystem sftp /bin/sftp-server
