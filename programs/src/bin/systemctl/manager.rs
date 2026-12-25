@@ -1234,7 +1234,8 @@ fn title(unit: &Unit) -> String {
 /// Ends what the first process of a service has left behind.
 fn clear(main: u32, signal: i32) {
     let until = Instant::now() + LEFTOVER_TIME;
-    let mut is_told = false;
+    // More can appear, when one starts another just before its signal arrives.
+    let mut told = BTreeSet::new();
     loop {
         // The first one may only wait for its parent to take its result.
         let left: Vec<_> = members(main)
@@ -1245,11 +1246,12 @@ fn clear(main: u32, signal: i32) {
             return;
         }
         let is_late = Instant::now() > until;
-        if is_late || !is_told {
-            let signal = if is_late { libc::SIGKILL } else { signal };
-            left.iter()
-                .for_each(|process| send_signal(process.pid, signal));
-            is_told = true;
+        for process in &left {
+            if is_late {
+                send_signal(process.pid, libc::SIGKILL);
+            } else if told.insert(process.pid) {
+                send_signal(process.pid, signal);
+            }
         }
         if is_late || signal == libc::SIGKILL {
             return;

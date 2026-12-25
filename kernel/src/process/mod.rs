@@ -313,19 +313,20 @@ impl ProcessTable {
             }
         }
         let mut groups = Vec::new();
-        let mut has_ended_child = false;
-        for process in &mut self.processes {
+        for index in 0..self.processes.len() {
+            let process = &mut self.processes[index];
             if process.parent != Some(pid) {
                 continue;
             }
             process.parent = Some(INIT_PID);
-            has_ended_child |= matches!(process.state, ProcessState::Zombie(_));
-            if !groups.contains(&process.pgrp) && groups.try_reserve(1).is_ok() {
-                groups.push(process.pgrp);
+            let (child, group) = (process.pid, process.pgrp);
+            if !groups.contains(&group) && groups.try_reserve(1).is_ok() {
+                groups.push(group);
             }
-        }
-        if has_ended_child {
-            sched::notify(Event::Child(INIT_PID));
+            // Init has not heard of those that had ended before it got them.
+            if matches!(process.state, ProcessState::Zombie(_)) {
+                self.tell_parent(child, false);
+            }
         }
         // Nobody would continue a stopped job any more.
         for group in groups {

@@ -221,6 +221,25 @@ fn check_processes(checks: &mut Checks) {
     checks.is("init adopts orphans", byte[0].into(), 1);
     close(ends);
 
+    // One that has ended already, but whose parent has never asked
+    let ends = pipe();
+    let child = spawn(|| {
+        let ended = spawn(|| 0);
+        let _ = sleep(20);
+        let _ = sys::write(ends[1], &(ended as i32).to_ne_bytes());
+        0
+    });
+    let _ = wait(child, 0);
+    let mut number = [0; 4];
+    let _ = sys::read(ends[0], &mut number);
+    let ended = i32::from_ne_bytes(number) as isize;
+    let start = millis();
+    while sys::kill(ended, 0) == 0 && millis() < start + 1000 {
+        let _ = sleep(1);
+    }
+    checks.is("init asks for those as well", sys::kill(ended, 0), ESRCH);
+    close(ends);
+
     let mut ok = true;
     for round in 0..150 {
         ok &= status_of(|| round) == exited(round);

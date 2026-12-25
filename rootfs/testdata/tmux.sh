@@ -175,7 +175,9 @@ is "the rest counts" "$(tmux -L conf lsw -F '#I')" 1
 has "a key" "$(tmux -L conf list-keys r)" 'source-file ~/.tmux.conf \; display again'
 tmux -L conf kill-server
 
+tmux new-session -d -s last 'sleep 4321'; until pgrep -f '^sleep 432[1]' > /dev/null; do sleep 0.1; done
 tmux kill-server; is "the end" "$(tmux ls 2>&1)" "no server running on $socket"
 is "nothing is left" "$(pgrep -f 'tmux: server')" ""
+is "programs end with their terminal" "$(sleep 0.3; pgrep -a -f '^sleep 432[1]')" ""
 rm -rf /tmp/tmux-check
 echo "tmux.sh: $passed passed, $failed failed"

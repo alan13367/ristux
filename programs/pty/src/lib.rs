@@ -38,7 +38,7 @@ fn checked(result: libc::c_int) -> io::Result<libc::c_int> {
 }
 
 /// Both ends of a new pseudo terminal, and the path of the one for programs.
-fn open() -> io::Result<(File, File, String)> {
+pub fn open() -> io::Result<(File, File, String)> {
     let mut path = [0; 64];
     // SAFETY: the number is that of a new file, and the path has a zero at the end if there is no
     // error.
@@ -118,6 +118,11 @@ impl Shell {
         // there.
         unsafe {
             program.pre_exec(|| {
+                // What this program ignores is not for the other one, which has to end with
+                // its terminal.
+                for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM] {
+                    libc::signal(signal, libc::SIG_DFL);
+                }
                 checked(libc::setsid())?;
                 checked(libc::ioctl(0, libc::TIOCSCTTY as _, 0)).map(|_| ())
             });

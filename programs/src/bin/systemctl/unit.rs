@@ -182,8 +182,22 @@ fn truth(text: &str) -> Option<bool> {
     }
 }
 
-/// The whole name, where `.service` can be left out.
+/// The whole name, where `.service` can be left out. A link with another name stands for the
+/// unit that it leads to.
 pub fn whole_name(name: &str) -> String {
+    let name = with_kind(name);
+    let target = find(&name).and_then(|(path, _)| fs::read_link(path).ok());
+    let target = target
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str());
+    match target.filter(|target| !name.contains('@') && is_name(target) && find(target).is_some()) {
+        Some(target) => target.to_owned(),
+        None => name,
+    }
+}
+
+fn with_kind(name: &str) -> String {
     const KINDS: [&str; 6] = [
         ".service", ".target", ".socket", ".timer", ".mount", ".path",
     ];
