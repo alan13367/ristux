@@ -7,6 +7,11 @@
 //! and passes the open files over a socket, which has the number in `$RISTUX_SEAT`. Each message
 //! is one file with its name: `screen`, or `input event3`, also when a device is plugged in later.
 //! When the program ends, all of these files become useless, whoever has them then.
+//!
+//! Without a user, it first does the same with `/bin/greeter`, as a user who has nothing. That
+//! program shows who can log in, and sends what somebody types over a second socket, with the
+//! number in `$RISTUX_LOGIN`. Only this program looks at passwords. When there is no `greeter`, or
+//! it does not work, the terminal asks instead.
 
 #![no_std]
 #![no_main]
@@ -17,15 +22,19 @@ extern crate ristux_userland;
 use alloc::{format, vec::Vec};
 
 use ristux_userland::{
-    accounts::{self, Account, Environment, PASSWD, find_account, run_as},
+    accounts::{self, Account, Environment, PASSWD, Refusal, Shadow, find_account, run_as},
     installer_support::{chmod, chown, cstr, eprint, read_file},
     sys,
 };
 
 const DESKTOP: &[u8] = b"/bin/desktop";
+const GREETER: &[u8] = b"/bin/greeter";
+/// The user that the greeter runs as.
+const NOBODY: &[u8] = b"greeter";
 const DEVICES: &[u8] = b"/dev/input";
 /// The number of the socket in the program.
 const SEAT: i32 = 3;
+const LOGIN: i32 = 4;
 
 const O_RDWR: i32 = 2;
 const O_NONBLOCK: i32 = 0o4000;
@@ -100,6 +109,7 @@ impl Drop for Seat {
     fn drop(&mut self) {
         for (_, file) in &self.inputs {
             let _ = sys::ioctl(*file, REVOKE, 0);
+            let _ = sys::close(*file);
         }
         let _ = sys::ioctl(self.screen, DROP_MASTER, 0);
     }
@@ -152,15 +162,19 @@ fn make_runtime_directory(account: &Account) -> Option<Vec<u8>> {
 }
 
 /// Becomes the program of the user.
-fn start(account: &Account, socket: i32, runtime: &[u8], command: &[&[u8]]) {
-    const F_SETFD: i32 = 2;
+fn start(account: &Account, sockets: Sockets, runtime: &[u8], command: &[&[u8]]) {
+    const F_DUPFD: i32 = 0;
     let _ = sys::rt_sigprocmask(SIG_SETMASK, &0, core::ptr::null_mut(), 8);
-    if socket == SEAT {
-        let _ = sys::fcntl(SEAT, F_SETFD, 0);
-    } else {
-        let _ = sys::dup2(socket, SEAT);
+    // First out of the way of each other.
+    let seat = sys::fcntl(sockets.seat, F_DUPFD, 16) as i32;
+    let login = sockets.login.map(|it| sys::fcntl(it, F_DUPFD, 16) as i32);
+    let _ = sys::dup2(seat, SEAT);
+    let mut first_other = SEAT + 1;
+    if let Some(login) = login {
+        let _ = sys::dup2(login, LOGIN);
+        first_other = LOGIN + 1;
     }
-    let _ = sys::close_range(SEAT as u32 + 1, u32::MAX, 0);
+    let _ = sys::close_range(first_other as u32, u32::MAX, 0);
     if !accounts::enter(account, &account.home) {
         let _ = sys::chdir(c"/".as_ptr().cast());
     }
@@ -168,22 +182,77 @@ fn start(account: &Account, socket: i32, runtime: &[u8], command: &[&[u8]]) {
     environment.set_user(account);
     environment.set_home(account);
     environment.set(b"RISTUX_SEAT", b"3");
+    if login.is_some() {
+        environment.set(b"RISTUX_LOGIN", b"4");
+    }
     environment.set(b"XDG_RUNTIME_DIR", runtime);
     environment.set(b"XDG_SESSION_TYPE", b"wayland");
     run_as(account, command[0], command, &environment);
 }
 
-/// Runs the program and returns its status.
-fn run(account: &Account, command: &[&[u8]]) -> i32 {
+/// The ends that the program gets.
+#[derive(Clone, Copy)]
+struct Sockets {
+    seat: i32,
+    login: Option<i32>,
+}
+
+/// Whoever sits at the computer could press its button as well.
+fn turn_off(wish: &[u8]) -> bool {
+    let signal = match wish {
+        b"power-off" => sys::SIGUSR2,
+        b"restart" => sys::SIGTERM,
+        _ => return false,
+    };
+    let _ = sys::kill(1, signal);
+    true
+}
+
+/// Looks at what somebody has typed: a name, a password, and maybe a new password, with zeros
+/// between them. Returns the user, or what the greeter should say.
+fn log_in(request: &[u8]) -> Result<Account, &'static [u8]> {
+    let mut parts = request.split(|byte| *byte == 0);
+    let (name, password) = (parts.next().unwrap_or(b""), parts.next().unwrap_or(b""));
+    let account = find_account(&read_file(PASSWD).unwrap_or_default(), name);
+    let entry = account.and_then(|account| Some((Shadow::find(&account.name)?, account)));
+    // It takes as long with a name that nobody has.
+    let result = entry.ok_or(Refusal::WrongPassword);
+    let result = result
+        .and_then(|(entry, account)| Ok((accounts::check_password(entry, password)?, account)));
+    let (mut entry, account) = result.map_err(|refusal| match refusal {
+        Refusal::Closed => &b"closed"[..],
+        _ => {
+            accounts::wait_after_mistake();
+            b"wrong"
+        }
+    })?;
+    if entry.needs_new_password() {
+        match parts.next() {
+            None => return Err(b"old"),
+            Some(new) if new.is_empty() || new == password => return Err(b"refused"),
+            Some(new) if !entry.set_password(new) => return Err(b"refused"),
+            Some(_) => {}
+        }
+    }
+    Ok(account)
+}
+
+/// Runs the program, and returns its status, and who has logged in if it `asks` for that.
+fn run(account: &Account, command: &[&[u8]], asks: bool) -> (i32, Option<Account>) {
+    let failed = |what: &[u8]| (fail(what), None);
     let Some(runtime) = make_runtime_directory(account) else {
-        return fail(b"cannot make a directory in /run/user");
+        return failed(b"cannot make a directory in /run/user");
     };
     let Some(screen) = open(b"/dev/dri/card0", O_RDWR | O_NONBLOCK) else {
-        return fail(b"cannot open the screen");
+        return failed(b"cannot open the screen");
     };
     let mut ends = [0; 2];
     if sys::socketpair(SOCK_SEQPACKET | O_CLOEXEC, &mut ends) < 0 {
-        return fail(b"cannot make a socket");
+        return failed(b"cannot make a socket");
+    }
+    let mut login = [-1; 2];
+    if asks && sys::socketpair(SOCK_SEQPACKET | O_CLOEXEC, &mut login) < 0 {
+        return failed(b"cannot make a socket");
     }
     let _ = sys::rt_sigprocmask(SIG_SETMASK, &SIGNALS, core::ptr::null_mut(), 8);
     let signals = sys::signalfd(-1, SIGNALS, O_CLOEXEC | O_NONBLOCK) as i32;
@@ -193,14 +262,19 @@ fn run(account: &Account, command: &[&[u8]]) -> i32 {
 
     let child = sys::fork();
     if child == 0 {
-        start(account, ends[1], &runtime, command);
+        let sockets = Sockets {
+            seat: ends[1],
+            login: asks.then_some(login[1]),
+        };
+        start(account, sockets, &runtime, command);
         fail(&[b"cannot start ", command[0]].concat());
         sys::exit_group(127);
     }
     if child < 0 {
-        return fail(b"cannot start a process");
+        return failed(b"cannot start a process");
     }
     let _ = sys::close(ends[1]);
+    let _ = sys::close(login[1]);
     let mut seat = Seat {
         socket: ends[0],
         screen,
@@ -209,14 +283,16 @@ fn run(account: &Account, command: &[&[u8]]) -> i32 {
     seat.send(b"screen", screen);
     seat.look_for_inputs();
     let mut is_open = true;
-    loop {
+    let mut login = login[0];
+    let mut user = None;
+    let status = loop {
         let mut status = 0;
         if sys::wait4(child, &raw mut status, WNOHANG, 0) == child {
-            return sys::exit_code(status);
+            break sys::exit_code(status);
         }
         // A socket that is closed at the other end would always be ready.
         let socket = if is_open { seat.socket } else { -1 };
-        let mut files = [signals, notices, socket].map(|fd| sys::PollFd {
+        let mut files = [signals, notices, socket, login].map(|fd| sys::PollFd {
             fd,
             events: POLLIN,
             revents: 0,
@@ -230,12 +306,24 @@ fn run(account: &Account, command: &[&[u8]]) -> i32 {
         if files[2].revents != 0 {
             let len = sys::read(seat.socket, &mut buffer);
             is_open = len > 0;
-            // Whoever sits at the computer could press its button as well.
-            match &buffer[..len.max(0) as usize] {
-                b"power-off" => _ = sys::kill(1, sys::SIGUSR2),
-                b"restart" => _ = sys::kill(1, sys::SIGTERM),
-                _ => {}
+            turn_off(&buffer[..len.max(0) as usize]);
+        }
+        if files[3].revents != 0 {
+            let len = sys::read(login, &mut buffer);
+            if len <= 0 {
+                let _ = sys::close(login);
+                login = -1;
+            } else if !turn_off(&buffer[..len as usize]) && user.is_none() {
+                let answer = match log_in(&buffer[..len as usize]) {
+                    Ok(account) => {
+                        user = Some(account);
+                        b"welcome"
+                    }
+                    Err(answer) => answer,
+                };
+                let _ = sys::write(login, answer);
             }
+            buffer.fill(0);
         }
         // The first number of each entry is the signal.
         let len = sys::read(signals, &mut buffer).max(0) as usize;
@@ -244,6 +332,30 @@ fn run(account: &Account, command: &[&[u8]]) -> i32 {
                 let _ = sys::kill(child, entry[0]);
             }
         }
+    };
+    // There may be another session after this one.
+    for file in [signals, notices, seat.socket, login] {
+        let _ = sys::close(file);
+    }
+    drop(seat);
+    let _ = sys::rt_sigprocmask(SIG_SETMASK, &0, core::ptr::null_mut(), 8);
+    let _ = sys::close(screen);
+    (status, user)
+}
+
+/// Shows who can log in. Returns nothing if that ends without an answer, and an error if it does
+/// not work.
+fn greet() -> Result<Option<Account>, ()> {
+    let passwd = read_file(PASSWD).unwrap_or_default();
+    let account = find_account(&passwd, NOBODY).ok_or(())?;
+    // Nothing should be seen between the pictures.
+    let _ = sys::write(1, b"\x1b[H\x1b[2J\x1b[?25l");
+    let (status, user) = run(&account, &[DESKTOP, GREETER], true);
+    let _ = sys::write(1, b"\x1b[?25h");
+    match (user, status) {
+        (Some(user), _) => Ok(Some(user)),
+        (None, 0) => Ok(None),
+        (None, _) => Err(()),
     }
 }
 
@@ -261,7 +373,12 @@ fn main(args: &[&[u8]]) -> i32 {
     }
     let account = match name {
         Some(name) => find_account(&read_file(PASSWD).unwrap_or_default(), name),
-        None => accounts::log_in(),
+        None => match greet() {
+            Ok(Some(account)) => Some(account),
+            // It starts again.
+            Ok(None) => return 0,
+            Err(()) => accounts::log_in(),
+        },
     };
     let Some(account) = account else {
         return fail(b"there is no such user");
@@ -274,7 +391,9 @@ fn main(args: &[&[u8]]) -> i32 {
         } else {
             command
         },
+        false,
     )
+    .0
 }
 
 ristux_userland::program_main!(main);

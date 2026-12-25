@@ -81,6 +81,7 @@ file /bin/desktop_check ../build/programs/out/desktop_check
 file /bin/terminal ../build/programs/out/terminal
 file /bin/panel ../build/programs/out/panel
 file /bin/launcher ../build/programs/out/launcher
+file /bin/greeter ../build/programs/out/greeter
 file /bin/settings ../build/programs/out/settings
 file /bin/files ../build/programs/out/files
 file /bin/pictures ../build/programs/out/pictures
@@ -323,6 +324,7 @@ package desktop_check 0.1.0 /bin/desktop_check
 package terminal 0.1.0 /bin/terminal
 package panel 0.1.0 /bin/panel
 package launcher 0.1.0 /bin/launcher
+package greeter 0.1.0 /bin/greeter
 package settings 0.1.0 /bin/settings
 package files 0.1.0 /bin/files
 package pictures 0.1.0 /bin/pictures

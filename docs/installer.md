@@ -8,8 +8,8 @@ list [below](#what-is-missing).
 
 The stick starts Ristux in memory, and then a page that fills the screen, without a login:
 
-1. **Welcome.** *Install Ristux*, *Try Ristux*, *Restart*, or *Turn off*. Trying opens a
-   shell; logging out comes back here. Nothing is written to a disk by trying it.
+1. **Welcome.** *Install Ristux*, *Try the desktop*, *Try the terminal*, *Restart*, or *Turn
+   off*. Logging out comes back here. Nothing is written to a disk by trying it.
 2. **Keyboard.** The layout changes at once, and a field shows what the keys type. This comes
    first, because passwords depend on it.
 3. **Time zone.** A list of places that a few letters make short, with the time that it is
@@ -24,7 +24,8 @@ The stick starts Ristux in memory, and then a page that fills the screen, withou
    Ubuntu. Those in the computer come before those on USB. The medium itself is not offered.
    If a disk has other systems and enough free space, using only that space is offered first.
 7. **You.** Name, name of the computer, and password, typed twice. Whoever installs may use
-   `sudo`; root is locked.
+   `sudo`; root is locked. Then, whether the desktop or the terminal comes first; both are always
+   there.
 8. **Summary.** Everything on one page, and what will be erased, in words. Until here,
    nothing has been written. **The name of the disk has to be typed**, whether it is erased or not.
 9. **Installation**, with a bar, the current step, and the remaining time. If it fails, the
@@ -74,7 +75,8 @@ not needed.
   tables of the kernel.
 - `ristux-setup --answers FILE` installs without questions, for many computers. The file has a
   line for each answer, and `erase=` has to repeat the name of the disk. With `beside=` instead,
-  only the free space is used. Without `zone=`, the clock shows UTC:
+  only the free space is used. Without `zone=`, the clock shows UTC, and without `start=`, the
+  desktop comes first:
 
   ```
   keyboard=es
@@ -82,6 +84,7 @@ not needed.
   disk=nvme0n1
   erase=nvme0n1
   user=ana
+  start=desktop
   host=desk
   password=...
   then=restart

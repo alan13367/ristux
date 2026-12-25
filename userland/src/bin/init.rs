@@ -218,12 +218,34 @@ fn start_session(command: &[&CStr], number: usize) -> isize {
     pid
 }
 
+/// Whether the desktop should come first, instead of the terminal. It needs a screen.
+fn starts_with_desktop() -> bool {
+    let settings = inst::read_file(b"/etc/ristux/system.conf").unwrap_or_default();
+    let mut lines = settings.split(|byte| *byte == b'\n');
+    let is_wanted = lines.any(|line| {
+        let mut parts = line.splitn(2, |byte| *byte == b'=').map(<[u8]>::trim_ascii);
+        parts.next() == Some(b"start") && parts.next() == Some(b"desktop")
+    });
+    is_wanted && sys::access(c"/dev/dri/card0".as_ptr().cast(), 0) == 0
+}
+
+/// Shows another terminal.
+fn go_to(number: usize) {
+    const VT_ACTIVATE: usize = 0x5606;
+    let _ = sys::ioctl(0, VT_ACTIVATE, number);
+}
+
 /// Offers to install the system or to try it, again and again.
 fn run_live(others: &mut Others) -> ! {
     /// What `ristux-setup` returns if the user wants to try the system.
     const TRY: i32 = 10;
+    const TRY_DESKTOP: i32 = 11;
     loop {
         let status = run_session(&[c"/bin/ristux-setup"], others);
+        if status == Some(TRY_DESKTOP) {
+            let _ = run_session(&[c"/bin/seat", c"-f", c"alice"], others);
+            continue;
+        }
         if status != Some(TRY) && status != Some(0) {
             let _ = sys::write(
                 1,
@@ -261,6 +283,9 @@ fn main(_args: &[&[u8]]) -> i32 {
     }
 
     let _ = sys::write(1, b"init: spawning /bin/login\n");
+    if starts_with_desktop() {
+        go_to(DESKTOP);
+    }
 
     loop {
         let _ = run_session(&[c"/bin/login"], others);

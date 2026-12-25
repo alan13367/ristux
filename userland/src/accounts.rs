@@ -464,21 +464,36 @@ pub enum Source {
 /// used.
 pub fn check(name: &[u8], prompt: &[u8], source: Source) -> Result<Shadow, Refusal> {
     let entry = Shadow::find(name).ok_or(Refusal::WrongPassword)?;
-    if !entry.hash.is_empty() {
-        let password = ask(prompt, source)?;
-        if !password::verify(&entry.hash, &password) {
-            let _ = sys::nanosleep(&sys::Timespec {
-                tv_sec: 2,
-                tv_nsec: 0,
-            });
-            return Err(Refusal::WrongPassword);
-        }
+    let password = match entry.hash.is_empty() {
+        true => Vec::new(),
+        false => ask(prompt, source)?,
+    };
+    let result = check_password(entry, &password);
+    match result {
+        Err(Refusal::Closed) => eprint(b"This account has expired.\n"),
+        Err(_) => wait_after_mistake(),
+        Ok(_) => {}
+    }
+    result
+}
+
+/// The same with a password that somebody has already typed, and without a pause.
+pub fn check_password(entry: Shadow, password: &[u8]) -> Result<Shadow, Refusal> {
+    if !entry.hash.is_empty() && !password::verify(&entry.hash, password) {
+        return Err(Refusal::WrongPassword);
     }
     if entry.is_closed() {
-        eprint(b"This account has expired.\n");
         return Err(Refusal::Closed);
     }
     Ok(entry)
+}
+
+/// So that nobody can try many passwords.
+pub fn wait_after_mistake() {
+    let _ = sys::nanosleep(&sys::Timespec {
+        tv_sec: 2,
+        tv_nsec: 0,
+    });
 }
 
 /// The program may have its input and output connected to files, so this talks to the terminal

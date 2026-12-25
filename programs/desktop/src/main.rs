@@ -119,6 +119,8 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
         );
         env::remove_var("RISTUX_SEAT");
     }
+    // Nobody has logged in yet, so nothing but the program for that may start.
+    let is_locked = env::var_os("RISTUX_LOGIN").is_some();
     let watcher = Watcher::new(&ristux_settings::path()).ok();
     desktop.apply_settings(ristux_settings::Desktop::read());
     let mut handle = display.handle();
@@ -139,6 +141,7 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
 
     while !desktop.is_over {
         if std::mem::take(&mut desktop.wants_terminal)
+            && !is_locked
             && let Err(error) = session::start(&[TERMINAL.into()], None, false)
         {
             eprintln!("desktop: {TERMINAL}: {error}");

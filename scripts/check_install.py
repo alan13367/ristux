@@ -7,7 +7,7 @@ Usage: check_install.py uefi|beside|bios|cancel|answers|answers-beside MEDIUM [P
 same, but the disk has another system, and Ristux goes into the free space after it. `bios` starts
 from the ISO, with a VirtIO disk. `cancel` stops at the last question. `answers` tries the system
 first, and then installs it from there, with a file that has all answers. `answers-beside` is the
-same on the disk of `beside`. The other disk, and all of them after `cancel`, must be as before. PICTURES is a directory for pictures of all pages.
+same on the disk of `beside`. With `uefi` and `answers-beside`, the desktop comes first. The other disk, and all of them after `cancel`, must be as before. PICTURES is a directory for pictures of all pages.
 """
 
 import os
@@ -173,7 +173,7 @@ class Computer:
         self.process.wait()
 
 
-def set_up(computer, disk, is_cancelled, is_beside):
+def set_up(computer, disk, is_cancelled, is_beside, has_desktop):
     computer.expect("Welcome to Ristux")
     computer.picture("1-welcome")
     computer.type("\n")
@@ -220,6 +220,11 @@ def set_up(computer, disk, is_cancelled, is_beside):
     computer.type("secret")
     computer.picture("5-you")
     computer.type("\n")
+    computer.expect("What should come first")
+    computer.picture("5-first")
+    if not has_desktop:
+        computer.key("down")
+    computer.type("\n")
     computer.expect("Ready to install")
     if is_beside:
         computer.expect("Kept.*Ubuntu, and all partitions")
@@ -227,10 +232,13 @@ def set_up(computer, disk, is_cancelled, is_beside):
     if is_cancelled:
         computer.type("yes\n")
         computer.expect(f"Type {disk} to go on")
-        for _ in range(7):
+        for _ in range(8):
             computer.key("esc")
             time.sleep(0.3)
         computer.expect("Welcome to Ristux")
+        try_desktop(computer)
+        computer.expect("Welcome to Ristux")
+        computer.key("down")
         computer.key("down")
         computer.type("\n")
         computer.expect(r"alice@.*\$ ")
@@ -252,9 +260,47 @@ def set_up(computer, disk, is_cancelled, is_beside):
     computer.wait_for_end()
 
 
+def try_desktop(computer):
+    """Starts the desktop from the first page, and comes back."""
+    computer.key("down")
+    computer.type("\n")
+    time.sleep(6)
+    computer.picture("0-desktop")
+    computer.key("ctrl-alt-backspace")
+
+
+def use_desktop(computer):
+    """Logs in where the desktop is, which came first, and goes on in the terminal."""
+    computer.expect("login: ")
+    time.sleep(6)
+    computer.picture("9-login")
+    # There is only one user.
+    computer.type("wrong\n")
+    time.sleep(4)
+    computer.picture("9-wrong")
+    computer.type("secret\n")
+    time.sleep(5)
+    computer.key("ctrl-alt-t")
+    time.sleep(3)
+    computer.type("id -un | tee seen\n")
+    time.sleep(1)
+    computer.picture("9-desktop")
+    computer.key("ctrl-alt-f1")
+    time.sleep(1)
+    # The question of the terminal has already been there.
+    computer.type("bob\n")
+    computer.expect("assword: ")
+    computer.type("secret\n")
+    computer.expect(r"\$ ")
+    computer.type("cat seen; pgrep -c greeter\n")
+    computer.expect("\nbob\n0\n")
+    computer.type("exit\n")
+
+
 def answer(computer, disk, is_beside):
     """Installs without the pages, from a system that has changed since it was started."""
     computer.expect("Welcome to Ristux")
+    computer.key("down")
     computer.key("down")
     computer.type("\n")
     computer.expect(r"alice@.*\$ ")
@@ -265,7 +311,7 @@ def answer(computer, disk, is_beside):
     computer.expect(r"alice@.*\$ ")
     how = "beside" if is_beside else "erase"
     answers = ["keyboard=us", "zone=Europe/Madrid", f"disk={disk}", f"{how}=sdz", "user=bob", "host=ristux",
-               "password=secret", "then=poweroff"]
+               "password=secret", *([] if is_beside else ["start=terminal"]), "then=poweroff"]
     computer.type(f"printf '%s\\n' {' '.join(answers)} | tee answers\n")
     computer.expect(r"then=poweroff\n")
     computer.type("sudo ristux-setup --answers answers\n")
@@ -318,9 +364,11 @@ def check_boot_menu(computer, own):
     computer.expect(r"\$ ")
 
 
-def use(work, arguments, is_uefi):
-    computer = Computer(work, "first", arguments, None)
+def use(work, arguments, is_uefi, has_desktop, pictures):
+    computer = Computer(work, "first", arguments, pictures)
     try:
+        if has_desktop:
+            use_desktop(computer)
         log_in(computer, "wrong")
         computer.expect("failed")
         log_in(computer)
@@ -354,7 +402,15 @@ def use(work, arguments, is_uefi):
         computer.stop()
     computer = Computer(work, "second", arguments, None)
     try:
-        log_in(computer)
+        if has_desktop:
+            computer.expect("login: ")
+            computer.key("ctrl-alt-f1")
+            time.sleep(1)
+            computer.type("bob\n")
+            computer.expect("assword: ")
+            computer.type("secret\n")
+        else:
+            log_in(computer)
         computer.expect(r"\$ ")
         computer.picture("10-second-start")
         computer.type("cat note\n")
@@ -399,6 +455,7 @@ def main():
                 file.write(precious)
                 file.truncate(size)
         is_beside = mode.endswith("beside")
+        has_desktop = mode in ("uefi", "answers-beside")
         if is_beside:
             add_other_system(disk, 64 << 30, work)
         before = others(disk)
@@ -428,11 +485,11 @@ def main():
             if mode.startswith("answers"):
                 answer(computer, name, is_beside)
             else:
-                set_up(computer, name, mode == "cancel", is_beside)
+                set_up(computer, name, mode == "cancel", is_beside, has_desktop)
         finally:
             computer.stop()
         if mode != "cancel":
-            use(work, [*always, *disks], mode != "bios")
+            use(work, [*always, *disks], mode != "bios", has_desktop, pictures)
             check_files(disk)
         if is_beside and others(disk) != before:
             raise Failed("the other system on the disk has changed")

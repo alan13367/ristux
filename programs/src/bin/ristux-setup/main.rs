@@ -34,7 +34,8 @@ Try or install Ristux, on a computer that was started from the installer.
 
       --answers FILE  install without questions. The file has lines with
                       keyboard=, zone=, disk=, erase= with the name of the disk again,
-                      user=, host=, password=, and then=restart or poweroff.
+                      user=, host=, password=, start=desktop or terminal, and
+                      then=restart or poweroff.
                       beside=, with the name of the disk instead of erase=,
                       uses only its free space
       --help          display this help and exit
@@ -43,6 +44,7 @@ Try or install Ristux, on a computer that was started from the installer.
 
 /// Tells `init` to start a session, instead of this program again.
 const TRY: u8 = 10;
+const TRY_DESKTOP: u8 = 11;
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -97,6 +99,7 @@ fn follow(path: &str) -> Result<u8, String> {
         ..Settings::default()
     };
     let (mut erase, mut beside, mut then) = (String::new(), String::new(), String::new());
+    let mut start = String::new();
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -111,11 +114,13 @@ fn follow(path: &str) -> Result<u8, String> {
             "user" => &mut settings.user,
             "host" => &mut settings.host,
             "password" => &mut settings.password,
+            "start" => &mut start,
             "then" => &mut then,
             _ => return Err(format!("unknown question: {name}")),
         };
         value.clone_into(place);
     }
+    settings.has_desktop = start != "terminal" && has_screen();
     let disks = computer::disks();
     let is_beside = !beside.is_empty();
     // Only places that the pages would offer, too.
@@ -136,6 +141,8 @@ fn follow(path: &str) -> Result<u8, String> {
         "no such keyboard"
     } else if !zones::all().contains(&settings.zone) {
         "no such time zone"
+    } else if !matches!(&*start, "" | "desktop" | "terminal") {
+        "start= has to be desktop or terminal"
     } else if !install::is_user_name(&settings.user) || settings.user == "root" {
         "user= has no name for a user"
     } else if !install::is_host_name(&settings.host) {
@@ -202,6 +209,11 @@ fn set_keyboard(name: &str) {
     bytes[..name.len()].copy_from_slice(name.as_bytes());
     // SAFETY: the kernel reads 16 bytes.
     unsafe { libc::ioctl(0, SET_KEYBOARD as _, bytes.as_ptr()) };
+}
+
+/// Whether a desktop can be shown here.
+fn has_screen() -> bool {
+    fs::exists("/dev/dri/card0").unwrap_or(false)
 }
 
 /// All answers so far, so that going back shows them again.
@@ -290,6 +302,7 @@ fn talk() -> Result<u8, String> {
         settings: Settings {
             keyboard: keyboard().unwrap_or_default(),
             host: "ristux".to_owned(),
+            has_desktop: has_screen(),
             ..Settings::default()
         },
         repeated: String::new(),
@@ -298,8 +311,9 @@ fn talk() -> Result<u8, String> {
     loop {
         match talk.welcome() {
             0 => talk.install(),
-            1 => return Ok(TRY),
-            2 => leave("reboot"),
+            1 => return Ok(TRY_DESKTOP),
+            2 => return Ok(TRY),
+            3 => leave("reboot"),
             _ => leave("poweroff"),
         }
     }
@@ -307,6 +321,14 @@ fn talk() -> Result<u8, String> {
 
 impl Talk {
     fn welcome(&mut self) -> usize {
+        let problem = "There is no screen that Ristux can use for it.";
+        let desktop = Item {
+            problem: (!has_screen()).then(|| problem.to_owned()),
+            ..item(
+                "Try the desktop",
+                "Log out to come back here. All changes are lost.",
+            )
+        };
         let mut page = Page {
             title: "Welcome to Ristux".to_owned(),
             text: "This computer runs Ristux from memory now. Nothing has been changed on its \
@@ -319,9 +341,10 @@ impl Talk {
                         "Install Ristux",
                         "Asks a few questions. Nothing is written before the last one.",
                     ),
+                    desktop,
                     item(
-                        "Try Ristux",
-                        "Opens a shell. Log out to come back here. All changes are lost.",
+                        "Try the terminal",
+                        "Opens a shell. Its command exit comes back here.",
                     ),
                     item("Restart", ""),
                     item("Turn off", ""),
@@ -344,6 +367,7 @@ impl Talk {
             Self::check_network,
             Self::ask_disk,
             Self::ask_user,
+            Self::ask_start,
             Self::confirm,
             Self::run,
         ];
@@ -604,6 +628,26 @@ impl Talk {
         direction
     }
 
+    fn ask_start(&mut self, direction: Direction) -> Direction {
+        if !has_screen() {
+            return direction;
+        }
+        let items = vec![
+            item("The desktop", "Windows, a panel, and a mouse."),
+            item("The terminal", "Text only, and a little faster."),
+        ];
+        let chosen = usize::from(!self.settings.has_desktop);
+        let mut page = Self::page(
+            5,
+            "What should come first?",
+            "Both are always there. Ctrl+Alt+F7 shows the desktop, and Ctrl+Alt+F1 the terminal.",
+            vec![choice(items, chosen)],
+        );
+        let direction = ask(&mut self.screen, &mut page, |_, _| {});
+        self.settings.has_desktop = page.chosen(0) == 0;
+        direction
+    }
+
     fn confirm(&mut self, _: Direction) -> Direction {
         let settings = &self.settings;
         let disk = self.disks.iter().find(|disk| disk.name == settings.disk);
@@ -616,6 +660,10 @@ impl Talk {
             name: name.to_owned(),
             detail: detail.to_owned(),
         };
+        let first = match settings.has_desktop {
+            true => "The desktop",
+            false => "The terminal",
+        };
         let mut rows = vec![
             row(
                 Mark::None,
@@ -625,6 +673,7 @@ impl Talk {
             row(Mark::None, "Time zone", &zones::title(&settings.zone)),
             row(Mark::None, "User", &settings.user),
             row(Mark::None, "Computer", &settings.host),
+            row(Mark::None, "Comes first", first),
             row(Mark::None, "Disk", &disk.title()),
         ];
         let name = disk.name.clone();

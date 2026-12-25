@@ -51,6 +51,8 @@ pub struct Settings {
     pub user: String,
     pub host: String,
     pub password: String,
+    /// Whether the desktop comes first, and not the terminal.
+    pub has_desktop: bool,
 }
 
 type Result<T = ()> = std::result::Result<T, String>;
@@ -300,6 +302,16 @@ fn personalize(settings: &Settings, root: &Path) -> Result {
     write(
         "etc/vconsole.conf",
         format!("KEYMAP={}\n", settings.keyboard),
+    )?;
+    fs::create_dir_all(root.join("etc/ristux")).map_err(failed("cannot save the settings"))?;
+    let first = if settings.has_desktop {
+        "desktop"
+    } else {
+        "terminal"
+    };
+    write(
+        "etc/ristux/system.conf",
+        format!("# What comes first after the start: desktop or terminal.\nstart = {first}\n"),
     )?;
     let clock = root.join("etc/localtime");
     fs::remove_file(&clock)

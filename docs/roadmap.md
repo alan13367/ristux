@@ -275,7 +275,7 @@ can be updated without reinstalling.
 #### Desktop
 
 The terminal stays a complete system of its own. The desktop is another virtual console:
-`Ctrl+Alt+F1` and so on switch, and the installer will ask which one comes first. It has a
+`Ctrl+Alt+F1` and so on switch, and the installer asks which one comes first. It has a
 panel, a launcher, settings, files, and a terminal: press `Ctrl+Alt+F7` and log in. The design is in [desktop.md](desktop.md).
 
 What it must be:
@@ -294,7 +294,8 @@ What it must be:
    What it draws is a list of simple shapes and pictures, as GPUs want it. The first part that
    draws such a list uses the CPU, and one for a GPU can take its place.
 3. **The desktop itself:** panel, launcher, files, settings, and a terminal, with a toolkit that draws
-   without a GPU. Done, except for a login with windows and what [desktop.md](desktop.md) lists.
+   without a GPU. Done, except for what
+   [desktop.md](desktop.md) lists.
 4. **A display driver for Intel:** resolution, several monitors, and pictures without tearing.
    Until then the firmware chooses the resolution.
 5. **Acceleration.** It needs a driver for the GPU in the kernel and one for Vulkan in programs.

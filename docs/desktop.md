@@ -50,6 +50,14 @@ Each line only knows the one below it. The kernel knows nothing about windows.
   revokes them, so that a program that is left cannot read the password of the next user.
   Giving the devices to the user, as `login` does with terminals, would be simpler, but then any
   program of that user could read what is typed on another console, such as passwords.
+- **Only `seat` looks at passwords.** Before somebody has logged in, it runs the compositor with
+  `/bin/greeter` as the user `greeter`, who owns nothing. The greeter sends what was typed over a
+  socket that only it has, and hears whether that was right. When it has ended, `seat` starts the
+  desktop of the user, with a new connection to the devices. No shortcut starts a program before
+  that. Without the greeter, or when it does not work, the same terminal asks with text.
+- **What comes first** is `start = desktop` or `start = terminal` in `/etc/ristux/system.conf`. `init`
+  shows the console of the desktop then, if there is a screen for it. The first terminal always
+  has its login, so a desktop that is broken keeps nobody out.
 - **A compositor of our own** in Rust, without C, like the rest of the system. It speaks Wayland
   with the stable protocols `xdg-shell`, `layer-shell` for panels, and `wl_shm` for pictures.
 - **The memory of programs is read, never mapped.** A program can cut off a file at any time, and
@@ -131,8 +139,9 @@ Each one works alone, has its tests, and leaves a system that can be used.
    - `files`: copies, moves, renames, and deletes, with a trash as other desktops have it.
    - `pictures`: PNG and JPEG files, and the arrow keys for those beside it.
    *Check:* `scripts/quick_fixture.sh shell`, and the panels in `desktop_check`.
-6. **The way in:** a login with windows, a desktop while trying the system from a stick, and the
-   question of the installer whether the desktop or the terminal comes first.
+6. **The way in.** Done: a login with windows, the desktop while trying the system from a stick, and
+   the question of the installer what comes first.
+   *Check:* `scripts/quick_fixture.sh window`, and `scripts/check_install.py uefi` and `cancel`.
 7. **What is still missing:** notifications, pulling things from one window to another, other shapes
    of the pointer, a lock for the screen, and windows at the halves of the screen.
 

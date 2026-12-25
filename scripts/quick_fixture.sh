@@ -744,13 +744,28 @@ case "$SCENARIO" in
       "__sendkey ctrl-alt-backspace" "__prompt"
       'echo "the desktop ended with $?"' "__prompt"
       # Its own console asks who is there.
-      "__sendkey ctrl-alt-f7" "__wait 1" "root" "__wait 1" "root" "__wait 4"
+      # Before somebody has logged in, no shortcut starts a program.
+      "__sendkey ctrl-alt-f7" "__wait 4" "__sendkey ctrl-alt-t" "__sendkey meta_l" "__wait 1"
+      "__sendkey down" "__wait 1" "root" "__wait 4"
       "__sendkey ctrl-alt-t" "__wait 2"
       'echo "now $(id -un)" >> /tmp/said' "__expect now root"
       "__sendkey ctrl-alt-backspace" "__wait 1" "__sendkey ctrl-alt-f1" "__wait 1"
       "ps | grep -c [t]erminal" "__prompt"
+      # The next user is asked in the same way, by a program that may do nothing.
+      "__sendkey ctrl-alt-f7" "__wait 4" "__sendkey ctrl-alt-t" "__wait 2" "__sendkey ctrl-alt-f1" "__wait 1"
+      "ps aux | grep greeter | grep -oE '/bin/[a-z]+' | sort | uniq -c" "__prompt"
+      # A password that is too old has to be replaced, and both new ones have to be the same.
+      "echo first1 > /tmp/p; echo first1 >> /tmp/p; passwd alice < /tmp/p; passwd -e alice" "__prompt"
+      "__sendkey ctrl-alt-f7" "__wait 1" "first1" "__wait 2" "second2" "__wait 1" "__sendkey tab"
+      "second2" "__wait 4" "__sendkey ctrl-alt-t" "__wait 2"
+      'echo "then $(id -un)" >> /tmp/said' "__expect then alice"
+      # Without the greeter, the terminal asks.
+      "__sendkey ctrl-alt-f1" "__wait 1" "mv /bin/greeter /bin/away" "__prompt"
+      "__sendkey ctrl-alt-f7" "__sendkey ctrl-alt-backspace" "__wait 3" "root" "__wait 4"
+      "__sendkey ctrl-alt-t" "__wait 2" 'echo "last $(id -un)" >> /tmp/said' "__expect last root"
+      "__sendkey ctrl-alt-f1" "__wait 1" "mv /bin/away /bin/greeter" "__prompt"
     )
-    EXPECTS=("^the desktop ended with 0$" "^0$")
+    EXPECTS=("^the desktop ended with 0$" "^0$" "^ *1 /bin/desktop$" "^ *[1-9] /bin/greeter$")
     ;;
   shell)
     # The panel, the launcher, the settings, and the files, as a user has them.
