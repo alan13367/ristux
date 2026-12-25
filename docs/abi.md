@@ -730,7 +730,9 @@ Inside, these rules hold for everybody, also for root and for setuid programs:
   and UDP (`ENETUNREACH`, `ECONNREFUSED`). They have TCP ports of their own, so the same one
   can be in use outside. Programs outside still reach a port in a sandbox, unless one of
   their own has the same number. Local sockets in the file system follow the rules
-  for files and need the right to write. Abstract names are separate for each sandbox.
+  for files and need the right to write. One that was made outside also needs a rule for itself,
+  because who answers there is not in the sandbox (`EACCES`); a rule for its directory is not
+  enough. Abstract names are separate for each sandbox.
 - Setuid and setgid bits have no effect and cannot be set. Mounting, `chroot`, raw sockets, and
   settings of the whole computer are refused, also to root.
 - Too many threads give `EAGAIN`, and a full disk or files in memory `ENOSPC`. When the programs

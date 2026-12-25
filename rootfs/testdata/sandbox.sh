@@ -151,5 +151,30 @@ sandbox run sleep 20 & sleep 1
 kill $!; wait $!; is "told to end" $? 143
 is "nothing is left in /tmp" "$(ls -d /tmp/sandbox-* 2>/dev/null)" ""
 
+# One for all commands of a program, and the shell for agents that uses it
+mkdir -p "$place/agent/work" "$place/agent/.ssh" && cd "$place/agent/work" || exit 1
+echo key > ../.ssh/id
+cat > ../agent <<'END'
+agent-sh -c 'echo file > new; echo mine > ~/mine; tmux new-session -d -s job "sleep 1; echo done > job; sleep 100"'
+agent-sh -c 'cat new ~/mine ~/.ssh/id; tmux ls -F "#S"; agent-sh -c "echo inside"; exit 3' 2>&1; echo $?
+TMUX_TMPDIR= tmux new-session -d -s outside 'sleep 100'
+agent-sh -c 'TMUX_TMPDIR= tmux ls' 2>&1
+TMUX_TMPDIR= tmux kill-server
+{ for i in 1 2 3 4 5; do agent-sh -c 'sleep 0.1; echo x' & done; wait; } | wc -l
+sleep 1; cat job; pgrep -c -x sleep
+END
+is "commands of an agent" "$(unset XDG_STATE_HOME; HOME="$place/agent" bash ../agent)" "file
+mine
+cat: $place/agent/.ssh/id: No such file or directory
+job
+inside
+3
+error connecting to /tmp/tmux-0/default (Permission denied)
+5
+done
+1"
+sleep 2; is "they end with it" "$(pgrep -x -a sleep; ls -A ../.local/state/sandbox)" ".lock"
+for i in 1 999999; do sandbox run --with $i true 2>/dev/null; is "nobody to belong to" $? 125; done
+
 cd / && rm -r "$place" "$common"
 echo "sandbox.sh: $passed passed, $failed failed"

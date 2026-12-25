@@ -63,7 +63,7 @@ fn failed(place: &Path) -> impl Fn(io::Error) -> String {
 }
 
 /// The directory of all layers.
-fn home() -> Result<PathBuf> {
+pub fn home() -> Result<PathBuf> {
     let set = |name| {
         env::var_os(name)
             .map(PathBuf::from)

@@ -24,6 +24,8 @@ pub const RUN: u8 = 4;
 pub const ALL: u8 = READ | WRITE | RUN;
 /// The programs can go through, but no more.
 const PASS: u8 = 8;
+/// A rule is for exactly this, and not for something above it.
+const NAMED: u8 = 16;
 
 const MOST_RULES: usize = 1024;
 
@@ -294,7 +296,11 @@ impl Vfs {
                 ),
                 None => (self.rule(fence, dir, name, node), above.levels[level]),
             };
-            let rights = rule.map_or(inherited & ALL, |rule| rule.rights);
+            let rights = match rule {
+                Some(rule) if rule.rights != 0 => rule.rights | NAMED,
+                Some(_) => 0,
+                None => inherited & ALL,
+            };
             let is_way = node.is_some_and(|node| self.is_way(fence, node));
             reach.levels[level] = if is_way { rights | PASS } else { rights };
         }
@@ -577,6 +583,25 @@ pub fn remove_fence(id: SandboxId) {
             let _ = vfs.release(node);
         }
     });
+}
+
+/// Whether programs in a sandbox may use a socket with this path that `maker` has made. If
+/// that was outside, whoever answers there is not bound by the sandbox. So it takes a rule
+/// for the socket itself: one for its directory is meant for files.
+pub fn may_connect(at: At, maker: Option<SandboxId>, user: Credentials) -> FsResult<bool> {
+    with_vfs(|vfs| {
+        let reach = vfs.walk(at, true, user)?.reach;
+        let mut around = Vec::new();
+        let mut next = user.sandbox;
+        while let Some(id) = next {
+            around.push(id);
+            next = vfs.fences.get(&id).ok_or(VfsError::NotFound)?.outer;
+        }
+        let mut levels = around.into_iter().rev().zip(reach.levels);
+        Ok(levels.all(|(id, level)| {
+            level & NAMED != 0 || maker.is_some_and(|maker| maker.is_within(id))
+        }))
+    })
 }
 
 /// Sets what the programs of a sandbox may do with a file or directory, and with

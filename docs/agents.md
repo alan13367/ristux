@@ -85,9 +85,25 @@ The kernel makes the record, so programs inside cannot avoid it.
 [Yawl](https://github.com/alan13367/yawl) is the harness that ships with Ristux. It
 is written in Rust, uses blocking I/O, and calls about 20 functions of `libc`, so
 porting it is realistic. It has no permission layer, and says so. Here the system
-supplies one: Yawl starts all commands in one place, which can put them into a
-sandbox. That needs a small change in Yawl, which is not made yet. Until then, all of Yawl
-can run in one, where its commands can reach the network and its keys, but no other files:
+supplies one: Yawl runs all commands with the program that `YAWL_SHELL` names, instead of
+`sh`. `/etc/profile` sets that to `/bin/agent-sh`, a script of a few lines that starts a shell
+in a sandbox. In there, commands
+
+- can change the working directory, `/tmp`, and what Cargo keeps in `~/.cargo`;
+- can read the settings of Git, but not the keys in `~/.ssh` and `~/.yawl`, or anything else
+  of the home directory: theirs is another one, which starts empty;
+- reach the network, because agents download things all the time, and can ask with `request`.
+
+All commands of one agent are in the same sandbox, so a server or a `tmux` session that one of
+them starts is there for the next ones, and ends with the agent. `sandbox run --with=PROCESS`
+does this: the first command leaves a process outside that holds the sandbox and gives it to
+the others (`programs/src/bin/sandbox/shared.rs`). `tmux` and other programs outside cannot be
+reached through their sockets in `/tmp`, because a socket needs a rule of its own.
+
+What Yawl itself does, such as editing files and talking to the model, stays outside.
+`unset YAWL_SHELL` turns this off, and other harnesses can use `agent-sh` as their shell, too.
+This needs Yawl 0.3.2; older versions ignore the variable. To keep all of a harness in a
+sandbox, start it in one:
 
 ```sh
 sandbox run --write . --write ~/.yawl --net all -- yawl
@@ -215,7 +231,7 @@ belong to part 4.
 
 - **Virtual consoles**, so that an agent works on one and the user on another.
 - **Terminals that stay.** Sessions survive logging out, and can be watched and taken
-  over, also through SSH.
+  over, also through [SSH](ssh.md).
 - **A terminal as text.** A program can start another one in a terminal of a given
   size, read the screen as text, and press keys. Agents can then test programs with a
   full-screen interface.
@@ -247,8 +263,8 @@ belong to part 4.
 1. **One sandbox object of our own**, not the interfaces of Linux. It is simpler, needs no
    root, and has one set of rules to get right. Harnesses use it through the `sandbox`
    command, so they only have to put it in front of what they run.
-2. **Yawl runs its commands in a sandbox by default.** They can write to the project and to
-   temporary files, and changes to the project apply at once. A layer that is looked at
+2. **Yawl runs its commands in a sandbox by default.** They can write to the project, to
+   temporary files, and to what Cargo keeps, and changes to the project apply at once. A layer that is looked at
    first is used when asked for.
 3. **No exception for `ring`.** Yawl gets a cryptography provider without C code before it
    ships with Ristux.

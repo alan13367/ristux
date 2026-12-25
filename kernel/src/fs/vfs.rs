@@ -58,7 +58,7 @@ use crate::{
 
 pub use contents::{MappedFile, map_file, open_program, write_changes};
 use fences::Reach;
-pub use fences::{ALL, add_fence, allow, cover, remove_fence, swap};
+pub use fences::{ALL, add_fence, allow, cover, may_connect, remove_fence, swap};
 pub use notices::Notices;
 use notices::{Name, Watcher};
 
@@ -1317,6 +1317,8 @@ impl Vfs {
         let file = self.file(handle)?;
         match (file.object, file.fifo) {
             (Object::Node(node, _), _) | (_, Some(Fifo { node, .. })) => Ok(node),
+            // Whoever starts a program in a terminal gives the terminal to its user.
+            (Object::PtySlave(pty), _) => self.pty_node(pty),
             _ => Err(VfsError::Invalid),
         }
     }
@@ -1441,6 +1443,12 @@ impl Vfs {
             devices.unlink(dir, &index.to_string())?;
         }
         Ok(())
+    }
+
+    /// The file of a pseudo terminal, which is there as long as somebody has the other end.
+    fn pty_node(&self, index: usize) -> FsResult<NodeRef> {
+        let path = format!("/dev/pts/{index}");
+        self.find(path.as_str().into(), true, Credentials::root())
     }
 
     fn pty(&self, index: usize) -> FsResult<&Pty> {
@@ -1789,13 +1797,10 @@ impl Vfs {
             Object::Node(node, _) => return self.stat(node),
             Object::Pipe(pipe) => (pipe, NodeKind::Fifo),
             Object::PtyMaster(pty) => (pty, NodeKind::Device(DeviceKind::Ptmx)),
-            Object::PtySlave(pty) => {
-                let path = format!("/dev/pts/{pty}");
-                match self.find(path.as_str().into(), true, Credentials::root()) {
-                    Ok(node) => return self.stat(node),
-                    Err(_) => (pty, NodeKind::Device(DeviceKind::PtySlave(pty))),
-                }
-            }
+            Object::PtySlave(pty) => match self.pty_node(pty) {
+                Ok(node) => return self.stat(node),
+                Err(_) => (pty, NodeKind::Device(DeviceKind::PtySlave(pty))),
+            },
         };
         Ok(stat_stream(ino + 1, kind))
     }

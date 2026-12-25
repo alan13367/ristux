@@ -5,7 +5,7 @@ use std::{
     fs::File,
     io,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
         unix::ffi::OsStrExt,
     },
     path::Path,
@@ -209,6 +209,19 @@ pub fn close_for_next_program(first: u32) -> io::Result<()> {
     const CLOSE_ON_EXEC: usize = 4;
     let last = u32::MAX as usize;
     call(CLOSE_RANGE, [first as usize, last, CLOSE_ON_EXEC, 0, 0]).map(drop)
+}
+
+impl AsFd for Sandbox {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+/// One that another process has made. Calls give errors if it is none.
+impl From<OwnedFd> for Sandbox {
+    fn from(file: OwnedFd) -> Self {
+        Self(file)
+    }
 }
 
 impl AsRawFd for Sandbox {

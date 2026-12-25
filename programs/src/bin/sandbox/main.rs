@@ -2,6 +2,7 @@
 
 mod layers;
 mod record;
+mod shared;
 
 use std::{
     env,
@@ -51,6 +52,7 @@ const KNOWN: Known = Known {
         ("model=", 'M'),
         ("requests", 'Q'),
         ("tokens=", 'T'),
+        ("with=", 'W'),
         ("usage", 'u'),
         ("help", 'h'),
     ],
@@ -95,6 +97,9 @@ with it, or at the latest with this program.
       --tokens=N       the most tokens that it can use for that
       --requests       let it ask for something as root with 'request'. The person at the
                        computer decides, and what they allow runs outside of the sandbox.
+      --with=PROCESS   put all commands that say this into the same sandbox. What they leave
+                       running goes on until the process with this number ends, and so
+                       does the home directory. Not with -l, -o, -t, -u, or a model.
   -u, --usage          say at the end what it has used
 
 It can always read the programs and settings of the system. It has a /tmp and a home
@@ -154,6 +159,8 @@ struct Wanted {
     /// Paths with their rights, in the order in which they were given.
     paths: Vec<(PathBuf, usize)>,
     layer: Option<String>,
+    /// The process whose commands share one sandbox.
+    with: Option<u32>,
     has_network: bool,
     memory: Option<u64>,
     disk: Option<u64>,
@@ -260,6 +267,7 @@ fn parse(args: impl IntoIterator<Item = Vec<u8>>) -> Result<Option<Wanted>> {
             'e' => wanted.variables.push(path(&value).into_os_string()),
             'o' => wanted.record = Some(path(&value)),
             'Q' => wanted.has_requests = true,
+            'W' => wanted.with = Some(text.parse().map_err(|_| wrong("not a process"))?),
             'M' => wanted.model = Some(text.into_owned()),
             'T' => wanted.tokens = Some(text.parse().map_err(|_| wrong("not a number"))?),
             'u' => wanted.shows_usage = true,
@@ -304,11 +312,14 @@ fn duration(text: &str) -> Option<Duration> {
     Duration::try_from_secs_f64(digits.parse::<f64>().ok()? * unit).ok()
 }
 
+/// Directories of the system, and what the sandbox has there.
+#[derive(Default)]
+struct Replaced(Vec<(PathBuf, PathBuf)>);
+
 /// The directories that are other ones in the sandbox, and go with it.
 struct Temporary {
     place: PathBuf,
-    /// Those of the system, and what the sandbox has there.
-    own: Vec<(PathBuf, PathBuf)>,
+    own: Replaced,
 }
 
 impl Temporary {
@@ -316,20 +327,14 @@ impl Temporary {
         let place = Self::make_place()?;
         let mut temporary = Self {
             place,
-            own: Vec::new(),
+            own: Replaced::default(),
         };
         for (name, real) in replaced {
             let own = temporary.place.join(name);
             fs::create_dir(&own).map_err(|err| format!("{}: {}", own.display(), describe(&err)))?;
-            temporary.own.push((real.clone(), own));
+            temporary.own.0.push((real.clone(), own));
         }
         Ok(temporary)
-    }
-
-    /// Where the sandbox has a place, if that is not where it is outside.
-    fn inside(&self, real: &Path) -> Option<PathBuf> {
-        let mut own = self.own.iter();
-        own.find_map(|(replaced, own)| Some(own.join(real.strip_prefix(replaced).ok()?)))
     }
 
     fn make_place() -> Result<PathBuf> {
@@ -345,6 +350,14 @@ impl Temporary {
                 Err(err) => return Err(format!("{}: {}", place.display(), describe(&err))),
             }
         }
+    }
+}
+
+impl Replaced {
+    /// Where the sandbox has a place, if that is not where it is outside.
+    fn inside(&self, real: &Path) -> Option<PathBuf> {
+        let mut own = self.0.iter();
+        own.find_map(|(replaced, own)| Some(own.join(real.strip_prefix(replaced).ok()?)))
     }
 }
 
@@ -380,7 +393,30 @@ fn allow(sandbox: &Sandbox, place: &Path, rights: usize) -> io::Result<()> {
     sandbox.allow(place, rights, true)
 }
 
-fn prepare(wanted: &Wanted, temporary: &Temporary, layer: Option<&Layer>) -> Result<Sandbox> {
+fn failed(place: &Path) -> impl Fn(io::Error) -> String + use<> {
+    let place = place.display().to_string();
+    move |err| format!("{place}: {}", describe(&err))
+}
+
+/// Lets the programs use what somebody has named.
+fn give(sandbox: &Sandbox, replaced: &Replaced, place: &Path, rights: usize) -> Result<()> {
+    allow(sandbox, place, rights).map_err(failed(place))?;
+    // What is hidden needs not exist. Its directory does, so this cannot fail now.
+    if rights == 0 {
+        return Ok(());
+    }
+    keep_link(replaced, place).map_err(failed(place))?;
+    let real = fs::canonicalize(place).map_err(failed(place))?;
+    // What is in a directory that is another one inside needs a place there.
+    if let Some(own) = replaced.inside(&real) {
+        make_place(&own, real.is_dir())
+            .and_then(|()| sandbox.replace(&own, &real))
+            .map_err(failed(place))?;
+    }
+    Ok(())
+}
+
+fn prepare(wanted: &Wanted, replaced: &Replaced, layer: Option<&Layer>) -> Result<Sandbox> {
     let sandbox = Sandbox::new().map_err(|err| describe(&err))?;
     let usual = SYSTEM.iter().map(|place| (*place, READ | RUN));
     let usual = usual.chain(DEVICES.iter().map(|place| (*place, READ | WRITE)));
@@ -396,35 +432,15 @@ fn prepare(wanted: &Wanted, temporary: &Temporary, layer: Option<&Layer>) -> Res
             _ => {}
         }
     }
-    let failed = |place: &Path| {
-        let place = place.display().to_string();
-        move |err: io::Error| format!("{place}: {}", describe(&err))
-    };
     let all = READ | WRITE | RUN;
-    for (replaced, own) in &temporary.own {
+    for (place, own) in &replaced.0 {
         sandbox
-            .replace(replaced, own)
+            .replace(place, own)
             .and_then(|()| sandbox.allow(own, all, true))
-            .map_err(failed(replaced))?;
+            .map_err(failed(place))?;
     }
     for (place, rights) in &wanted.paths {
-        allow(&sandbox, place, *rights).map_err(failed(place))?;
-        if *rights != 0 {
-            keep_link(temporary, place).map_err(failed(place))?;
-        }
-        // What is hidden needs not exist. Its directory does, so this cannot fail now.
-        let Ok(real) = fs::canonicalize(place) else {
-            continue;
-        };
-        // What is in a directory that is another one inside needs a place there.
-        if let Some(own) = temporary.inside(&real)
-            && *rights != 0
-        {
-            let result = make_place(&own, real.is_dir());
-            result
-                .and_then(|()| sandbox.replace(&own, &real))
-                .map_err(failed(place))?;
-        }
+        give(&sandbox, replaced, place, *rights)?;
     }
     if wanted.has_requests {
         let place = Path::new("/run/requests.sock");
@@ -456,7 +472,7 @@ fn prepare(wanted: &Wanted, temporary: &Temporary, layer: Option<&Layer>) -> Res
 }
 
 /// A symbolic link that was given also has to be where the sandbox has another directory.
-fn keep_link(temporary: &Temporary, place: &Path) -> io::Result<()> {
+fn keep_link(replaced: &Replaced, place: &Path) -> io::Result<()> {
     let (Ok(target), Some(name)) = (fs::read_link(place), place.file_name()) else {
         return Ok(());
     };
@@ -464,7 +480,7 @@ fn keep_link(temporary: &Temporary, place: &Path) -> io::Result<()> {
         Some(above) if !above.as_os_str().is_empty() => above,
         _ => Path::new("."),
     };
-    let Some(own) = temporary.inside(&fs::canonicalize(above)?.join(name)) else {
+    let Some(own) = replaced.inside(&fs::canonicalize(above)?.join(name)) else {
         return Ok(());
     };
     make_place(own.parent().unwrap_or(&own), true)?;
@@ -487,8 +503,8 @@ fn make_place(place: &Path, is_directory: bool) -> io::Result<()> {
 }
 
 /// Whether the command can see a directory.
-fn is_visible(wanted: &Wanted, temporary: &Temporary, place: &Path) -> bool {
-    if temporary.own.iter().any(|(replaced, _)| replaced == place) {
+fn is_visible(wanted: &Wanted, replaced: &Replaced, place: &Path) -> bool {
+    if replaced.0.iter().any(|(covered, _)| covered == place) {
         return true;
     }
     let usual = SYSTEM.iter().map(|place| (PathBuf::from(place), READ));
@@ -505,9 +521,9 @@ fn is_visible(wanted: &Wanted, temporary: &Temporary, place: &Path) -> bool {
         })
         .is_some_and(|(rule, rights)| {
             // What is given above /tmp does not include what is in it.
-            let mut replaced = temporary.own.iter().map(|(replaced, _)| replaced);
+            let mut covered = replaced.0.iter().map(|(covered, _)| covered);
             let is_other =
-                replaced.any(|replaced| place.starts_with(replaced) && !rule.starts_with(replaced));
+                covered.any(|covered| place.starts_with(covered) && !rule.starts_with(covered));
             rights != 0 && !is_other
         })
 }
@@ -703,11 +719,61 @@ fn start_relay(sandbox: &Sandbox) -> Result<()> {
     Ok(())
 }
 
+/// The command with everything but what a model needs. It enters the sandbox when it starts,
+/// which has to live until then.
+fn command(wanted: &Wanted, replaced: &Replaced, sandbox: &Sandbox) -> Result<Command> {
+    let mut command = Command::new(&wanted.command[0]);
+    command.args(&wanted.command[1..]);
+    if replaced.inside(Path::new(COMMON)).is_some() {
+        command.env("TMPDIR", COMMON);
+    }
+    for (name, _) in env::vars_os() {
+        if is_secret(&name) && !wanted.variables.contains(&name) {
+            command.env_remove(name);
+        }
+    }
+    let here = env::current_dir().and_then(fs::canonicalize);
+    let start = match here {
+        Ok(here) if is_visible(wanted, replaced, &here) => here,
+        _ => PathBuf::from(COMMON),
+    };
+    let start = std::ffi::CString::new(start.into_os_string().into_encoded_bytes())
+        .map_err(|_| "a bad working directory")?;
+    let entered = std::ptr::from_ref(sandbox) as usize;
+    // SAFETY: This only makes system calls.
+    unsafe {
+        command.pre_exec(move || {
+            // Files that this program got by mistake are not for the command.
+            sandbox::close_for_next_program(3)?;
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            (*(entered as *const Sandbox)).enter()?;
+            match libc::chdir(start.as_ptr()) {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            }
+        });
+    }
+    Ok(command)
+}
+
+/// Says why, and gives the status for it.
+fn cannot_run(wanted: &Wanted, err: &io::Error) -> u8 {
+    let name = wanted.command[0].to_string_lossy();
+    eprintln!("sandbox: cannot run {name}: {}", describe(err));
+    match err.kind() {
+        io::ErrorKind::NotFound => NOT_FOUND,
+        _ => NOT_STARTED,
+    }
+}
+
 fn run(mut wanted: Wanted) -> Result<u8> {
+    if let Some(process) = wanted.with {
+        return shared::run(&wanted, process);
+    }
     let layer = find_layer(&mut wanted)?;
     let wanted = &wanted;
     let temporary = Temporary::new(&replaced(wanted))?;
-    let sandbox = prepare(wanted, &temporary, layer.as_ref())?;
+    let sandbox = prepare(wanted, &temporary.own, layer.as_ref())?;
     let pass = match &wanted.model {
         Some(model) => Some(Pass::new(model, wanted, &sandbox)?),
         None => None,
@@ -720,51 +786,15 @@ fn run(mut wanted: Wanted) -> Result<u8> {
         }
         None => None,
     };
-    let mut command = Command::new(&wanted.command[0]);
-    command.args(&wanted.command[1..]);
-    if temporary.inside(Path::new(COMMON)).is_some() {
-        command.env("TMPDIR", COMMON);
-    }
-    for (name, _) in env::vars_os() {
-        if is_secret(&name) && !wanted.variables.contains(&name) {
-            command.env_remove(name);
-        }
-    }
+    let mut command = command(wanted, &temporary.own, &sandbox)?;
     for (name, value) in pass.iter().flat_map(Pass::variables) {
         command.env(name, value);
     }
-    let here = env::current_dir().and_then(fs::canonicalize);
-    let start = match here {
-        Ok(here) if is_visible(wanted, &temporary, &here) => here,
-        _ => PathBuf::from(COMMON),
-    };
-    let start = std::ffi::CString::new(start.into_os_string().into_encoded_bytes())
-        .map_err(|_| "a bad working directory")?;
     let start_time = Instant::now();
-    // SAFETY: This only makes system calls.
-    let child = unsafe {
-        let entered = &raw const sandbox as usize;
-        command.pre_exec(move || {
-            // Files that this program got by mistake are not for the command.
-            sandbox::close_for_next_program(3)?;
-            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-            (*(entered as *const Sandbox)).enter()?;
-            match libc::chdir(start.as_ptr()) {
-                0 => Ok(()),
-                _ => Err(io::Error::last_os_error()),
-            }
-        });
-        command.spawn()
-    };
-    let child = match child {
+    let child = match command.spawn() {
         Ok(child) => child,
         Err(err) => {
-            let name = wanted.command[0].to_string_lossy();
-            eprintln!("sandbox: cannot run {name}: {}", describe(&err));
-            return Ok(match err.kind() {
-                io::ErrorKind::NotFound => NOT_FOUND,
-                _ => NOT_STARTED,
-            });
+            return Ok(cannot_run(wanted, &err));
         }
     };
     // The command decides what keys such as Ctrl-C do.

@@ -113,6 +113,7 @@ pub struct Socket {
 
 struct State {
     address: Address,
+    maker: Option<SandboxId>,
     status: Status,
     /// Whether the program has not yet given up sending.
     can_send: bool,
@@ -351,6 +352,7 @@ impl Socket {
             incoming: Queue::new(kind),
             state: SpinLock::new(State {
                 address,
+                maker: None,
                 status,
                 can_send: true,
                 timeouts: (None, None),
@@ -388,7 +390,12 @@ impl Socket {
     }
 
     /// Gives the socket a name. The caller has created the file for it.
-    pub fn bind(self: &Arc<Self>, key: Key, address: Address) -> Result<()> {
+    pub fn bind(
+        self: &Arc<Self>,
+        key: Key,
+        address: Address,
+        maker: Option<SandboxId>,
+    ) -> Result<()> {
         // What the list held of closed sockets goes after its lock.
         let is_taken = {
             let mut names = NAMES.lock();
@@ -407,7 +414,9 @@ impl Socket {
         if is_taken {
             return Err(SocketError::AddressInUse);
         }
-        self.state.lock().address = address;
+        let mut state = self.state.lock();
+        state.address = address;
+        state.maker = maker;
         Ok(())
     }
 
@@ -442,6 +451,11 @@ impl Socket {
             _ => return Err(SocketError::Invalid),
         }
         Ok(())
+    }
+
+    /// The sandbox in which it got its name.
+    pub fn maker(&self) -> Option<SandboxId> {
+        self.state.lock().maker
     }
 
     pub fn is_listening(&self) -> bool {

@@ -278,10 +278,11 @@ fn read_length(ptr: usize) -> Result<usize, i64> {
 
 /// The socket with a certain name, if the caller may use it.
 fn find_unix(address: &unix::Address) -> Result<Arc<unix::Socket>, i64> {
-    let key = match address {
-        unix::Address::Unnamed => return Err(EINVAL),
+    match address {
+        unix::Address::Unnamed => Err(EINVAL),
         unix::Address::Abstract(name) => {
-            unix::Key::Abstract(process::current_sandbox(), name.clone())
+            let key = unix::Key::Abstract(process::current_sandbox(), name.clone());
+            unix::Socket::find(&key).ok_or(ECONNREFUSED)
         }
         unix::Address::Path(path) => {
             let target = files::Target::relative(path.clone());
@@ -296,10 +297,15 @@ fn find_unix(address: &unix::Address) -> Result<Arc<unix::Socket>, i64> {
                     err => files::errno(err),
                 },
             )?;
-            unix::Key::Node(stat.device, stat.info.ino)
+            let key = unix::Key::Node(stat.device, stat.info.ino);
+            let socket = unix::Socket::find(&key).ok_or(ECONNREFUSED)?;
+            let may_connect = fs::may_connect(target.at(), socket.maker(), files::user());
+            match may_connect.map_err(files::errno)? {
+                true => Ok(socket),
+                false => Err(EACCES),
+            }
         }
-    };
-    unix::Socket::find(&key).ok_or(ECONNREFUSED)
+    }
 }
 
 // Creating and connecting
@@ -409,7 +415,8 @@ fn bind_unix(socket: &Arc<unix::Socket>, address: unix::Address) -> Result<(), i
             unix::Key::Node(stat.device, stat.info.ino)
         }
     };
-    socket.bind(key, address).map_err(errno)
+    let maker = process::current_sandbox();
+    socket.bind(key, address, maker).map_err(errno)
 }
 
 pub(super) fn listen(fd: usize, backlog: i32) -> Result<u64, i64> {

@@ -49,7 +49,9 @@ sandbox changes --diff try                     # look at them
 sandbox apply try                              # or: sandbox drop try
 ```
 
-You can be in such a sandbox yourself. Then files outside of it do not exist
+You can be in such a sandbox yourself. The commands of Yawl always are: they can change the
+working directory, `/tmp`, and what Cargo keeps, and what they leave running goes on until Yawl
+ends. Then files outside of it do not exist
 (`No such file or directory`), others can only be read (`Read-only file system`), and the
 network can be unreachable. That is a decision of the user. Tell them what you need instead of
 looking for a way around it.

@@ -1,0 +1,31 @@
+#!/bin/sh
+# The shell for the commands of agents, in a sandbox. Yawl uses it because /etc/profile sets
+# YAWL_SHELL; 'unset YAWL_SHELL' turns that off.
+#
+# Commands can change the working directory, /tmp, and what Cargo keeps. They reach the network,
+# and can ask with 'request'. Keys and other files of the user do not exist for them, and their
+# home directory is another one. All commands of an agent are in the same sandbox, so what they
+# leave running, also in 'tmux', goes on until the agent ends.
+
+# Commands of commands are in it already.
+[ "$AGENT_SANDBOX" ] && exec sh "$@"
+export AGENT_SANDBOX=1
+agent=$PPID
+
+# Outside of the sandbox, this tmux is 'tmux -S /tmp/agent-NUMBER/tmux-USER/default'.
+export TMUX_TMPDIR=/tmp/agent-$agent
+unset TMUX
+mkdir -m 700 "$TMUX_TMPDIR" 2>/dev/null
+
+set -- -- sh "$@"
+for path in .ssh .git-credentials .yawl/config.json .cargo/credentials.toml; do
+    [ -e "$HOME/$path" ] && set -- --hide "$HOME/$path" "$@"
+done
+for path in .gitconfig .config/git .yawl/tools .yawl/skills .yawl/artifacts; do
+    [ -e "$HOME/$path" ] && set -- --read "$HOME/$path" "$@"
+done
+[ -d "$HOME/.cargo" ] && set -- --write "$HOME/.cargo" "$@"
+[ -S /run/requests.sock ] && set -- --requests "$@"
+# Whoever has started this can be gone already.
+[ "$agent" -gt 1 ] && set -- --with "$agent" "$@"
+exec sandbox run --write . --write /tmp --net all "$@"

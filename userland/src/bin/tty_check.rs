@@ -529,6 +529,22 @@ fn read_byte(fd: i32) -> Option<u8> {
     }
 }
 
+/// Programs that let others in give them the terminal.
+fn check_owners(checks: &mut Checks) {
+    let terminal = Terminal::new();
+    let program = terminal.open(O_RDWR | O_NOCTTY);
+    let mut stat = [0u32; 36];
+    let is_changed = sys::fchown(program, 1234, 1235) == 0 && sys::fchmod(program, 0o600) == 0;
+    let is_seen = sys::fstat(program, stat.as_mut_ptr().cast()) == 0;
+    // The mode, the user, and the group come after three numbers of 64 bits.
+    let is_right = stat[6] & 0o777 == 0o600 && stat[7] == 1234 && stat[8] == 1235;
+    checks.that(
+        "a terminal can be given away by its descriptor",
+        sys::geteuid() != 0 || is_changed && is_seen && is_right,
+    );
+    let _ = sys::close(program);
+}
+
 fn check_ends(checks: &mut Checks) {
     // The window is closed.
     let terminal = Terminal::new();
@@ -781,6 +797,7 @@ fn main(args: &[&[u8]]) -> i32 {
     check_background(checks);
     check_keys(checks);
     check_ends(checks);
+    check_owners(checks);
     check_layouts(checks);
     check_consoles(checks);
     checks.finish()
