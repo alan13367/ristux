@@ -44,9 +44,9 @@ matters to some.
 | Gap | Weight | What it takes |
 | --- | --- | --- |
 | Never tried on a real computer | Blocks | A start from a USB stick, with the permission of the owner. Expect faults that QEMU cannot show, mostly in firmware, interrupts, and USB. |
-| Wi-Fi | Blocks | A driver, WPA, and settings. Its chips need firmware of their makers, which [drivers.md](drivers.md#rules) rules out so far. |
+| Wi-Fi | Blocks | A driver, WPA, and settings. Its chips need firmware of their makers, as an optional package. |
 | Resolution, several monitors, brightness | Blocks on laptops, hurts elsewhere | Drivers for the display part of graphics chips, Intel first |
-| Suspend, battery, lid, touchpads on I2C | Blocks on laptops | An interpreter for the bytecode in ACPI tables, and an I2C driver |
+| Suspend, battery, lid, touchpads on I2C | Nice to have; blocks on laptops | An interpreter for the bytecode in ACPI tables, and an I2C driver |
 | Acceleration for 3D and video | Hurts | A driver for the GPU in the kernel. The processor draws everything now, so video is slow. |
 | Other wired cards | Hurts | Realtek RTL8125, which many new boards have; the Intel I226 driver was never tried |
 | Bluetooth, sound over HDMI, cameras, printers, gamepads | Hurts | A driver or a service for each |
@@ -118,31 +118,29 @@ matters to some.
 
 ## The order
 
-First what decides whether everything else is right, then what every user needs. Each step ends with a
-check that can be run.
+The first start on a real computer waits until everything else is complete and robust. Each step ends
+with a check that can be run.
 
-1. **A real computer.** Start the USB image on the SOYO M4 Mini. Trying it writes nothing to its disk.
-   Then fix what does not work, and test the parts that QEMU does not have: the Realtek card with
-   interrupts, the headphone jack, and turning off.
-   *Check:* login, keyboard, network, and sound work from the stick, and it turns off. This needs the
-   permission of the owner.
-2. **Updates and packages.** Signed packages, an own server, a system that is replaced as a whole and
-   goes back when the new one does not start, a reminder for Firefox, and a clock that is right.
+1. **Updates and packages.** Signed packages, a server for them, a system that is replaced as a whole
+   and goes back when the new one does not start, a reminder for Firefox, and a clock that is right.
    *Check:* an installed system goes from one version to the next without losing files, and a broken
    version ends in the old one.
-3. **Sticks and cards.** FAT and exFAT, mounted by themselves on the desktop, and an own `fsck`.
+2. **Sticks and cards.** FAT and exFAT, mounted by themselves on the desktop, and an own `fsck`.
    *Check:* files go to and from a computer with Windows on a stick, and pulling it out harms nothing
    that was saved.
-4. **Rust projects.** Unwinding, HTTPS in Cargo, and common crates.
+3. **Rust projects.** Unwinding, HTTPS in Cargo, and common crates.
    *Check:* Ristux fetches, builds, and tests `ripgrep`, and Yawl fixes a planted bug in a project whose
    tests pass afterwards.
-5. **Protection.** Random addresses, a kernel whose code cannot be changed, measures for processors, a
+4. **Protection.** Random addresses, a kernel whose code cannot be changed, measures for processors, a
    firewall, and then encrypted disks.
-6. **IPv6**, several addresses, and routes.
-7. **A display driver for Intel**, tested on the target: resolutions and several monitors.
-   Then Wi-Fi, with the decision about firmware, and then acceleration.
-8. **Laptops.** ACPI bytecode, battery, lid, touchpads, and suspend.
-9. **The rest of the desktop**, from the table above, and languages.
+5. **IPv6**, several addresses, and routes.
+6. **The rest of the desktop**, from the table above, and languages.
+7. **Drivers that QEMU cannot test**: the display of Intel, Wi-Fi with its firmware as a package of its
+   own, and other wired cards. They are written from documents, and say that they are untried.
+8. **A real computer.** Start the USB image on the SOYO M4 Mini, with the permission of its owner. Trying
+   it writes nothing to its disk. Then fix what does not work.
+   *Check:* login, keyboard, network, and sound work from the stick, and it turns off.
+9. **Nice to have: laptops.** ACPI bytecode, battery, lid, touchpads, and suspend.
 
 Between these: anything that a check finds, `ptrace`, and missing commands. Before Ristux is given to
 others, it also has to run for 24 hours under load on the target, with parallel builds and network
@@ -151,12 +149,11 @@ transfers, without a panic, a leak, or an error in the file system.
 **Tests** run by hand on one computer. GitHub only starts them for pull requests, and changes go
 directly to `main`, so nothing there has run since May 2026. That should change before others contribute.
 
-### Decisions that are still open
+### Decisions
 
-- **Firmware for Wi-Fi and Bluetooth.** Without files of the makers, no common chip works. The proposal
-  is to allow them as a package of its own, as with Firefox: the files run on the chip and not on the
-  processor, and everything else works without them.
-- **Acceleration.** It needs a driver for the GPU in the kernel and one for Vulkan or OpenGL in programs.
+- **Firmware for Wi-Fi and Bluetooth** is allowed as a package of its own, as with Firefox: the files run on
+  the chip and not on the processor, and everything else works without them.
+- **Acceleration** is still open. It needs a driver for the GPU in the kernel and one for Vulkan or OpenGL in programs.
   Mesa has the second one, but is C and C++. Programs for Linux could bring it with them, if the
   kernel has the calls of Linux for the GPU. The desktop could stay without it.
 

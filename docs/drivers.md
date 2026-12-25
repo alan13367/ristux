@@ -23,9 +23,8 @@ order they are written. [roadmap.md](roadmap.md) has the plan for the whole syst
 - **Tested in QEMU where QEMU has the device**, with a scenario in
   `scripts/quick_fixture.sh`. Where it has not, the driver is as close as possible to one
   that is tested, and this document says that it is untried.
-- No firmware files that only the maker can read and change. This rules out Wi-Fi and
-  Bluetooth chips for now, all of which need them. The [roadmap](roadmap.md#decisions-that-are-still-open)
-  proposes to allow them as a package of its own.
+- Firmware files that only the maker can read and change are not part of the system. Wi-Fi and
+  Bluetooth chips need them, so they come as a package of its own, and everything else works without it.
 
 ## Devices
 

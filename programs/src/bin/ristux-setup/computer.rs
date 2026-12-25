@@ -95,7 +95,7 @@ fn is_medium(path: &str) -> bool {
         Some(content) if content.kind == "vfat" => {
             let entries = fat::Volume::open(&file).and_then(|volume| volume.list(""));
             let has = |name: &str| entries.iter().flatten().any(|entry| entry.name == name);
-            has("root.img") && has("ristux.elf")
+            has("root.pack") && has("ristux.elf")
         }
         Some(content) => content.kind == "iso9660",
         None => false,

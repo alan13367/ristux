@@ -202,6 +202,10 @@ def set_up(computer, disk, is_cancelled, is_beside, has_desktop):
     if is_beside:
         computer.expect("Free space on .*?Has Ubuntu.*?All of")
     computer.expect(re.escape(f"({disk})"))
+    time.sleep(1)
+    page = computer.text().rsplit("Where should Ristux go", 1)[1]
+    if len(set(re.findall(r"\((?:sd|nvme|vd|sr)\w+\)", page))) != 2:
+        raise Failed("the page with the disks has others than the two of the computer")
     computer.picture("4-disk")
     computer.type("\n")
     computer.expect("Who will use this computer")
