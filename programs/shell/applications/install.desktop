@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Install Ristux
+Name[es]=Instalar Ristux
+Comment=Puts the system on a disk of this computer
+Comment[es]=Pone el sistema en un disco de este ordenador
+Exec=/bin/sudo /bin/ristux-setup
+Terminal=true
+Icon=hard-drive
+Keywords=setup;disk;instalar;disco;

@@ -41,12 +41,12 @@ use crate::{
     geometry::{Point, Rect, Region},
     input::{Cursor, Keyboard, Pointer, Target},
     lists::Lists,
-    paint::{Canvas, Item, Painter, Picture},
+    paint::{Canvas, Content, Item, Painter, Picture},
     panels::{Layer, Panel},
     shell::{Shell, Size},
     surfaces::{Key, Surfaces},
     text::{Fonts, Style},
-    theme::{self, Colors, Shape, Title},
+    theme::{self, Colors, Shape, Sizes, Title},
 };
 
 /// What an item on the screen is. If it is the same in the next picture, only its new contents
@@ -58,6 +58,8 @@ enum Identity {
     Surface(Key),
     /// A title, and how often its look has changed.
     Title(Key, u32),
+    /// Where a window goes.
+    Goal,
     Pointer(Shape),
 }
 
@@ -83,6 +85,7 @@ pub struct Desktop {
     /// The user wants to end the session.
     pub settings: Settings,
     colors: Colors,
+    pub sizes: Sizes,
     /// It changes when its number does.
     background: (u32, Rc<Picture>),
     pub is_over: bool,
@@ -148,6 +151,7 @@ impl Desktop {
             wants_frame: true,
             settings: Settings::default(),
             colors: Colors::new(true),
+            sizes: Sizes::new(14.0),
             background: (0, theme::background(&Settings::default(), size)),
             is_over: false,
             wants_terminal: false,
@@ -188,7 +192,15 @@ impl Desktop {
             self.background = (version, theme::background(&settings, self.size));
         }
         self.colors = Colors::new(settings.is_dark);
+        self.sizes = Sizes::new(settings.text_size);
         self.settings = settings;
+        for key in self.stack.clone() {
+            let height = self.sizes.title;
+            if let Some(window) = self.window_mut(key) {
+                window.frame_height = height;
+            }
+            self.place_again(key);
+        }
         // They are drawn with the new colors, and with new numbers.
         for (look, ..) in self.titles.values_mut() {
             look.width = 0;
@@ -278,6 +290,10 @@ impl Desktop {
                 }
             }
         }
+        if let Some(area) = self.goal() {
+            let content = Content::Color(theme::see_through(self.settings.accent));
+            scene.push((Identity::Goal, Item { area, content }));
+        }
         let place = self.pointer.place();
         if let Some(shape) = self.pointer.shape() {
             let (picture, point) = self.pointer.picture(shape);
@@ -319,7 +335,7 @@ impl Desktop {
             return (*version, Rc::clone(picture));
         }
         let version = last.map_or(0, |(_, version, _)| version.wrapping_add(1));
-        let picture = theme::title(&look, &self.colors, &mut self.fonts);
+        let picture = theme::title(&look, self.sizes, &self.colors, &mut self.fonts);
         self.titles
             .insert(key, (look, version, Rc::clone(&picture)));
         (version, picture)

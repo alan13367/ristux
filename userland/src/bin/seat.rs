@@ -224,10 +224,12 @@ fn turn_off(wish: &[u8]) -> bool {
 
 /// Looks at what somebody has typed: a name, a password, and maybe a new password, with zeros
 /// between them. Returns the user, or what the greeter should say.
-fn log_in(request: &[u8]) -> Result<Account, &'static [u8]> {
+/// With `only`, nobody learns anything about the password of another user.
+fn log_in(request: &[u8], only: Option<&Account>) -> Result<Account, &'static [u8]> {
     let mut parts = request.split(|byte| *byte == 0);
     let (name, password) = (parts.next().unwrap_or(b""), parts.next().unwrap_or(b""));
     let account = find_account(&read_file(PASSWD).unwrap_or_default(), name);
+    let account = account.filter(|it| only.is_none_or(|only| only.uid == it.uid));
     let entry = account.and_then(|account| Some((Shadow::find(&account.name)?, account)));
     // It takes as long with a name that nobody has.
     let result = entry.ok_or(Refusal::WrongPassword);
@@ -274,11 +276,14 @@ fn run(account: &Account, command: &[&[u8]], asks: Asks) -> (i32, Option<Account
     let notices = sys::inotify_init(O_CLOEXEC | O_NONBLOCK) as i32;
     let _ = sys::inotify_add_watch(notices, cstr(DEVICES).as_ptr(), IN_CREATE | IN_DELETE);
 
+    let may_ask = asks == Asks::Everybody
+        || Shadow::find(&account.name).is_some_and(|entry| entry.has_password());
     let child = sys::fork();
     if child == 0 {
         let sockets = Sockets {
             seat: ends[1],
-            login: Some(login[1]),
+            // Without a password, there is nothing that could be locked.
+            login: may_ask.then_some(login[1]),
             name: match asks {
                 Asks::Everybody => b"RISTUX_LOGIN",
                 Asks::User => b"RISTUX_UNLOCK",
@@ -332,11 +337,9 @@ fn run(account: &Account, command: &[&[u8]], asks: Asks) -> (i32, Option<Account
                 let _ = sys::close(login);
                 login = -1;
             } else if !turn_off(&buffer[..len as usize]) && user.is_none() {
-                let answer = match log_in(&buffer[..len as usize]) {
-                    Ok(found) if asks == Asks::User => match found.uid == account.uid {
-                        true => &b"welcome"[..],
-                        false => b"wrong",
-                    },
+                let only = (asks == Asks::User).then_some(account);
+                let answer = match log_in(&buffer[..len as usize], only) {
+                    Ok(_) if asks == Asks::User => &b"welcome"[..],
                     Ok(account) => {
                         user = Some(account);
                         b"welcome"

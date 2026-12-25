@@ -1,8 +1,10 @@
 # What the system on installation media has in addition to manifest.txt: the boot loader for
-# the disks on which `ristux-setup` puts it.
+# the disks on which `ristux-setup` puts it, and the button that starts it on the desktop.
 file /usr/lib/ristux-setup/boot.img ../build/grub/boot.img
 file /usr/lib/ristux-setup/core.img ../build/grub/core.img
 file /usr/lib/ristux-setup/esp.img ../build/grub/esp.img
+file /usr/share/applications/install.desktop ../programs/shell/applications/install.desktop
+file /etc/ristux/desktop.conf etc/ristux/live-desktop.conf
 package grub 2.12 /usr/lib/ristux-setup/boot.img
 package grub 2.12 /usr/lib/ristux-setup/core.img
 package grub 2.12 /usr/lib/ristux-setup/esp.img

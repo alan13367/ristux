@@ -9,7 +9,8 @@ list [below](#what-is-missing).
 The stick starts Ristux in memory, and then a page that fills the screen, without a login:
 
 1. **Welcome.** *Install Ristux*, *Try the desktop*, *Try the terminal*, *Restart*, or *Turn
-   off*. Logging out comes back here. Nothing is written to a disk by trying it.
+   off*. Logging out comes back here. Nothing is written to a disk by trying it. The desktop has
+   a button for the setup, too, which then runs in a window.
 2. **Keyboard.** The layout changes at once, and a field shows what the keys type. This comes
    first, because passwords depend on it.
 3. **Time zone.** A list of places that a few letters make short, with the time that it is
@@ -52,7 +53,8 @@ not needed.
 - The pages are data: a title, a text, and fields. One loop in `pages.rs` draws and handles
   them all. Only `screen.rs` knows the terminal, so pages can be tested without one.
 - `userland/src/disk_install/` writes the disk: GPT, GRUB for UEFI and BIOS, ext2 that fills
-  its partition. `rootfs/live-manifest.txt` adds GRUB's files to the system on the medium.
+  its partition. `rootfs/live-manifest.txt` adds GRUB's files to the system on the medium, and a
+  button that starts the setup on its desktop. The setup takes that away from the new system.
 - **Beside other systems** it adds two partitions to the table: an EFI system partition of its
   own, and the system. It refuses tables that are damaged or unusual, and checks the places
   against all entries. The numbers of the others stay, and so does the boot sector. This needs

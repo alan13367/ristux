@@ -266,6 +266,12 @@ def try_desktop(computer):
     computer.type("\n")
     time.sleep(6)
     computer.picture("0-desktop")
+    # The setup can also be started from there.
+    computer.key("meta_l")
+    time.sleep(1)
+    computer.type("install\n")
+    time.sleep(3)
+    computer.picture("0-install")
     computer.key("ctrl-alt-backspace")
 
 
@@ -413,6 +419,9 @@ def use(work, arguments, is_uefi, has_desktop, pictures):
             log_in(computer)
         computer.expect(r"\$ ")
         computer.picture("10-second-start")
+        # What is only for the system on the medium has gone.
+        computer.type("ls /usr/share/applications | grep -c -e install -e files\n")
+        computer.expect("\n1\n")
         computer.type("cat note\n")
         computer.expect("\nkept\n")
         computer.monitor.sendall(b"system_powerdown\n")

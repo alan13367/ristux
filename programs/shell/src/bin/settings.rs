@@ -275,6 +275,11 @@ impl Preferences {
                     toggle("clock", "24-hours", desktop.has_24_hours),
                 ),
             ]),
+            group([setting(
+                "Do not disturb",
+                "Only important messages are shown",
+                toggle("messages", "quiet", desktop.is_quiet),
+            )]),
         ])
     }
 

@@ -295,6 +295,23 @@ fn places(disks: &[Disk]) -> Vec<Place> {
         .collect()
 }
 
+/// What to do on the first page.
+#[derive(Clone, Copy)]
+enum First {
+    Install,
+    Desktop,
+    Terminal,
+    Later,
+    Restart,
+    TurnOff,
+}
+
+/// The user tries the system already, and has started this there.
+fn is_in_window() -> bool {
+    let terminal = std::fs::read_link("/proc/self/fd/0");
+    terminal.is_ok_and(|path| path.starts_with("/dev/pts"))
+}
+
 fn talk() -> Result<u8, String> {
     let screen = Screen::open().map_err(|err| describe(&err))?;
     let mut talk = Talk {
@@ -310,18 +327,23 @@ fn talk() -> Result<u8, String> {
     };
     loop {
         match talk.welcome() {
-            0 => talk.install(),
-            1 => return Ok(TRY_DESKTOP),
-            2 => return Ok(TRY),
-            3 => leave("reboot"),
-            _ => leave("poweroff"),
+            First::Install => talk.install(),
+            First::Desktop => return Ok(TRY_DESKTOP),
+            First::Terminal => return Ok(TRY),
+            First::Later => return Ok(0),
+            First::Restart => leave("reboot"),
+            First::TurnOff => leave("poweroff"),
         }
     }
 }
 
 impl Talk {
-    fn welcome(&mut self) -> usize {
+    fn welcome(&mut self) -> First {
         let problem = "There is no screen that Ristux can use for it.";
+        let install = item(
+            "Install Ristux",
+            "Asks a few questions. Nothing is written before the last one.",
+        );
         let desktop = Item {
             problem: (!has_screen()).then(|| problem.to_owned()),
             ..item(
@@ -329,32 +351,32 @@ impl Talk {
                 "Log out to come back here. All changes are lost.",
             )
         };
+        let terminal = item(
+            "Try the terminal",
+            "Opens a shell. Its command exit comes back here.",
+        );
+        let mut choices = vec![(First::Install, install)];
+        if is_in_window() {
+            choices.push((First::Later, item("Not now", "Closes this window.")));
+        } else {
+            choices.extend([(First::Desktop, desktop), (First::Terminal, terminal)]);
+        }
+        choices.extend([
+            (First::Restart, item("Restart", "")),
+            (First::TurnOff, item("Turn off", "")),
+        ]);
+        let (firsts, items): (Vec<First>, Vec<Item>) = choices.into_iter().unzip();
         let mut page = Page {
             title: "Welcome to Ristux".to_owned(),
             text: "This computer runs Ristux from memory now. Nothing has been changed on its \
                    disks."
                 .to_owned(),
             next: "Continue".to_owned(),
-            fields: vec![choice(
-                vec![
-                    item(
-                        "Install Ristux",
-                        "Asks a few questions. Nothing is written before the last one.",
-                    ),
-                    desktop,
-                    item(
-                        "Try the terminal",
-                        "Opens a shell. Its command exit comes back here.",
-                    ),
-                    item("Restart", ""),
-                    item("Turn off", ""),
-                ],
-                0,
-            )],
+            fields: vec![choice(items, 0)],
             ..Page::default()
         };
         ask(&mut self.screen, &mut page, |_, _| {});
-        page.chosen(0)
+        firsts[page.chosen(0)]
     }
 
     /// One page after the other, until the system is installed or the user goes back to the

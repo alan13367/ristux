@@ -156,8 +156,9 @@ Each one works alone, has its tests, and leaves a system that can be used.
 6. **The way in.** Done: a login with windows, the desktop while trying the system from a stick, and
    the question of the installer what comes first.
    *Check:* `scripts/quick_fixture.sh window`, and `scripts/check_install.py uefi` and `cancel`.
-7. **What is still missing:** pictures of what is pulled, and of where a window goes.
-   Done: pulling files between windows, a lock for the screen, messages at the corner of the screen, the shapes of the pointer (`wp_cursor_shape_v1`), and
+7. **What is still missing:** a picture of what is pulled.
+   Done: a preview of where a window goes, titles that grow with the text, `quiet` for messages, a
+   button for the installation on the live desktop, pulling files between windows, a lock for the screen, messages at the corner of the screen, the shapes of the pointer (`wp_cursor_shape_v1`), and
    windows that fill half of the screen, with Super and an arrow, or when they are pulled to its
    edge.
 

@@ -78,6 +78,9 @@ impl Notices {
             let Some(notice) = Notice::from_text(&text) else {
                 continue;
             };
+            if self.settings.is_quiet && !notice.is_critical {
+                continue;
+            }
             self.last_number += 1;
             self.all.push(Shown {
                 number: self.last_number,

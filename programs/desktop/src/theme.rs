@@ -14,13 +14,42 @@ use crate::{
     text::{Fonts, Style},
 };
 
-pub const TITLE_HEIGHT: i32 = 34;
+const TITLE_HEIGHT: i32 = 34;
+/// The size of text for which these sizes are.
+const USUAL_TEXT: f32 = 14.0;
 /// Each of the three buttons of a window, from the right.
-pub const BUTTON_WIDTH: i32 = 40;
+const BUTTON_WIDTH: i32 = 40;
 const ROUNDING: f32 = 9.0;
 
 const TEXT_SIZE: f32 = 14.0;
 const CLOSING: u32 = 0xffd4_3d4c;
+
+/// A color through which one can see what is below it.
+pub fn see_through(color: u32) -> u32 {
+    const OPACITY: u32 = 90;
+    let part = |shift: u32| ((color >> shift & 0xff) * OPACITY / 255) << shift;
+    OPACITY << 24 | part(16) | part(8) | part(0)
+}
+
+/// The sizes of titles, which grow with the size of the text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sizes {
+    scale: f32,
+    pub title: i32,
+    pub button: i32,
+}
+
+impl Sizes {
+    pub fn new(text_size: f32) -> Self {
+        let scale = text_size / USUAL_TEXT;
+        let pixels = |length: i32| (length as f32 * scale).round() as i32;
+        Self {
+            scale,
+            title: pixels(TITLE_HEIGHT),
+            button: pixels(BUTTON_WIDTH),
+        }
+    }
+}
 
 /// The colors of titles.
 pub struct Colors {
@@ -270,9 +299,10 @@ fn outlined(points: &[(f32, f32)]) -> Rc<Picture> {
 }
 
 /// The bar above a window.
-pub fn title(title: &Title, colors: &Colors, fonts: &mut Fonts) -> Rc<Picture> {
-    let (width, height) = (title.width as f32, TITLE_HEIGHT as f32);
-    let Some(mut pixmap) = Pixmap::new(title.width.max(1) as u32, TITLE_HEIGHT as u32) else {
+pub fn title(title: &Title, sizes: Sizes, colors: &Colors, fonts: &mut Fonts) -> Rc<Picture> {
+    let (width, height) = (title.width as f32, sizes.title as f32);
+    let button_width = sizes.button as f32;
+    let Some(mut pixmap) = Pixmap::new(title.width.max(1) as u32, sizes.title as u32) else {
         return Rc::default();
     };
     let same = Transform::identity();
@@ -285,7 +315,7 @@ pub fn title(title: &Title, colors: &Colors, fonts: &mut Fonts) -> Rc<Picture> {
     let round = if title.is_maximized {
         0.0
     } else {
-        ROUNDING.min(width / 2.0)
+        (ROUNDING * sizes.scale).min(width / 2.0)
     };
     let bend = round * 0.4477;
     let mut path = PathBuilder::new();
@@ -305,12 +335,12 @@ pub fn title(title: &Title, colors: &Colors, fonts: &mut Fonts) -> Rc<Picture> {
         mask.fill_path(&shape, FillRule::Winding, true, same);
     }
     for (index, button) in BUTTONS.into_iter().enumerate() {
-        let left = width - (index as f32 + 1.0) * BUTTON_WIDTH as f32;
+        let left = width - (index as f32 + 1.0) * button_width;
         if left < 0.0 {
             break;
         }
         if title.hovered == Some(button)
-            && let Some(area) = Area::from_xywh(left, 0.0, BUTTON_WIDTH as f32, height)
+            && let Some(area) = Area::from_xywh(left, 0.0, button_width, height)
         {
             let color = if button == Button::Close {
                 CLOSING
@@ -319,7 +349,7 @@ pub fn title(title: &Title, colors: &Colors, fonts: &mut Fonts) -> Rc<Picture> {
             };
             pixmap.fill_rect(area, &paint(color), same, mask.as_ref());
         }
-        let (x, y) = (left + BUTTON_WIDTH as f32 / 2.0, height / 2.0);
+        let (x, y) = (left + button_width / 2.0, height / 2.0);
         let signs: &[(&[(f32, f32)], bool)] = match button {
             Button::Close => &[
                 (&[(-4.5, -4.5), (4.5, 4.5)], false),
@@ -339,33 +369,40 @@ pub fn title(title: &Title, colors: &Colors, fonts: &mut Fonts) -> Rc<Picture> {
         };
         for (points, is_closed) in signs {
             if let Some(path) = lines(points, *is_closed) {
-                let place = Transform::from_translate(x, y);
+                let scale = sizes.scale;
+                let place = Transform::from_row(scale, 0.0, 0.0, scale, x, y);
                 pixmap.stroke_path(&path, &paint(colors.sign), &pen, place, None);
             }
         }
     }
     let mut picture = finish(&pixmap);
-    draw_text(&mut picture, title, colors, fonts);
+    draw_text(&mut picture, title, sizes, colors, fonts);
     Rc::new(picture)
 }
 
 /// The text is in the middle of the title, or as close to it as the buttons leave room for.
-fn draw_text(picture: &mut Picture, title: &Title, colors: &Colors, fonts: &mut Fonts) {
-    const EDGE: f32 = 12.0;
-    let buttons = (BUTTONS.len() as i32 * BUTTON_WIDTH) as f32;
-    let room = title.width as f32 - buttons - 2.0 * EDGE;
-    if room < TEXT_SIZE || title.text.is_empty() {
+fn draw_text(
+    picture: &mut Picture,
+    title: &Title,
+    sizes: Sizes,
+    colors: &Colors,
+    fonts: &mut Fonts,
+) {
+    let (edge, text_size) = (12.0 * sizes.scale, TEXT_SIZE * sizes.scale);
+    let buttons = (BUTTONS.len() as i32 * sizes.button) as f32;
+    let room = title.width as f32 - buttons - 2.0 * edge;
+    if room < text_size || title.text.is_empty() {
         return;
     }
     let (style, color) = match title.is_active {
         true => (Style::Strong, colors.sign),
         false => (Style::Plain, colors.inactive_text),
     };
-    let line = fonts.fitting_line(style, TEXT_SIZE, &title.text, room);
+    let line = fonts.fitting_line(style, text_size, &title.text, room);
     let middle = (title.width as f32 - line.width) / 2.0;
-    let left = middle.min(EDGE + room - line.width).max(EDGE);
-    let metrics = fonts.metrics(style, TEXT_SIZE);
-    let base = (TITLE_HEIGHT as f32 + metrics.above - metrics.below) / 2.0;
+    let left = middle.min(edge + room - line.width).max(edge);
+    let metrics = fonts.metrics(style, text_size);
+    let base = (sizes.title as f32 + metrics.above - metrics.below) / 2.0;
     let area = picture.area();
     fonts.draw(picture, area, &line, (left.round(), base.round()), color);
 }
@@ -385,7 +422,7 @@ mod tests {
             is_maximized: false,
             hovered: None,
         };
-        let plain = title(&look, &colors, &mut fonts);
+        let plain = title(&look, Sizes::new(14.0), &colors, &mut fonts);
         let at = |picture: &Picture, x: usize, y: usize| picture.pixels[y * 300 + x];
         assert_eq!((at(&plain, 0, 0), at(&plain, 299, 0)), (0, 0));
         assert_eq!(
@@ -396,13 +433,13 @@ mod tests {
         assert_ne!(at(&plain, 300 - 100, 17), colors.active);
         look.hovered = Some(Button::Close);
         look.is_maximized = true;
-        let hovered = title(&look, &colors, &mut fonts);
+        let hovered = title(&look, Sizes::new(14.0), &colors, &mut fonts);
         assert_eq!(
             (at(&hovered, 299, 0), at(&hovered, 0, 0)),
             (CLOSING, colors.active)
         );
         look.width = 1;
-        assert_eq!(title(&look, &colors, &mut fonts).width, 1);
+        assert_eq!(title(&look, Sizes::new(14.0), &colors, &mut fonts).width, 1);
     }
 
     #[test]

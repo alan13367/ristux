@@ -27,7 +27,7 @@ use crate::{
     pull::Pulled,
     shell::Size,
     surfaces::{Key, Role, key_of},
-    theme::{self, BUTTON_WIDTH, BUTTONS, Button, Shape},
+    theme::{self, BUTTONS, Button, Shape},
 };
 
 const LEFT: u16 = 0x110;
@@ -368,7 +368,7 @@ impl Desktop {
                 if window.size == Size::Normal && at.y < whole.y + 3 {
                     return Target::Border(key, TOP);
                 }
-                let index = (area.right() - 1 - at.x) / BUTTON_WIDTH;
+                let index = (area.right() - 1 - at.x) / self.sizes.button;
                 return match BUTTONS.get(index as usize) {
                     Some(button) => Target::Button(key, *button),
                     None => Target::Title(key),
@@ -612,12 +612,8 @@ impl Desktop {
 
     /// A window that is left at an edge of the screen fills it, or its half.
     fn drop_at_edge(&mut self, key: Key, start: Point) {
-        let place = self.pointer.place();
-        let size = match (place.x, place.y) {
-            (0, _) => Size::LeftHalf,
-            (x, _) if x == self.size.0 - 1 => Size::RightHalf,
-            (_, 0) => Size::Maximized,
-            _ => return,
+        let Some(size) = self.size_at_edge() else {
+            return;
         };
         let shell = self.shells.get_mut(&key);
         // Without a move, this was only a click.
@@ -625,6 +621,27 @@ impl Desktop {
             shell.place = start;
             self.change_size(key, size);
         }
+    }
+
+    /// What a window gets when it is let go here.
+    fn size_at_edge(&self) -> Option<Size> {
+        let place = self.pointer.place();
+        match (place.x, place.y) {
+            (0, _) => Some(Size::LeftHalf),
+            (x, _) if x == self.size.0 - 1 => Some(Size::RightHalf),
+            (_, 0) => Some(Size::Maximized),
+            _ => None,
+        }
+    }
+
+    /// Where the window goes that the user moves now, if it is let go.
+    pub fn goal(&self) -> Option<Rect> {
+        let Drag::Move { key, start, .. } = self.pointer.drag else {
+            return None;
+        };
+        let is_moved = self.shells.get(&key).is_some_and(|it| it.place != start);
+        let size = self.size_at_edge().filter(|_| is_moved);
+        size.and_then(|size| self.room(size))
     }
 
     pub fn start_resize(&mut self, key: Key, sides: u32) {

@@ -31,6 +31,11 @@ const BOOT_FILES: &str = "/usr/lib/ristux-setup";
 const MOUNT_POINT: &str = "/tmp/ristux-setup";
 /// The user of the system that is only tried.
 const SAMPLE_USER: &str = "alice";
+/// What only a system on installation media needs.
+const LIVE_FILES: [&str; 2] = [
+    "etc/ristux/desktop.conf",
+    "usr/share/applications/install.desktop",
+];
 
 /// Where GRUB is on its partition. Firmware also looks there without an entry in its menu.
 const LOADER: &str = r"\EFI\BOOT\BOOTX64.EFI";
@@ -313,6 +318,14 @@ fn personalize(settings: &Settings, root: &Path) -> Result {
         "etc/ristux/system.conf",
         format!("# What comes first after the start: desktop or terminal.\nstart = {first}\n"),
     )?;
+    for path in LIVE_FILES {
+        match fs::remove_file(root.join(path)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(failed("cannot take the setup away")(error));
+            }
+            _ => {}
+        }
+    }
     let clock = root.join("etc/localtime");
     fs::remove_file(&clock)
         .and_then(|()| symlink(Path::new(zones::DIRECTORY).join(&settings.zone), &clock))

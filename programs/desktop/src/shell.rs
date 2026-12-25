@@ -25,7 +25,6 @@ use crate::{
     desktop::Desktop,
     geometry::{Point, Rect},
     surfaces::{Key, Role, key_of},
-    theme::TITLE_HEIGHT,
 };
 
 /// How far a new window is from the one before.
@@ -69,6 +68,8 @@ pub struct Window {
     decoration: Option<ZxdgToplevelDecorationV1>,
     /// The desktop draws its title, and not the program.
     pub has_frame: bool,
+    /// How high the title is, if there is one.
+    pub frame_height: i32,
     pub size: Size,
     /// Where it was before it became large.
     normal: Option<Rect>,
@@ -225,7 +226,7 @@ impl Positioner {
 impl Window {
     pub fn title_height(&self) -> i32 {
         let has_title = self.has_frame && self.size != Size::Fullscreen;
-        if has_title { TITLE_HEIGHT } else { 0 }
+        if has_title { self.frame_height } else { 0 }
     }
 
     /// The nearest size that the program allows.
@@ -354,7 +355,7 @@ impl Desktop {
     }
 
     /// The place of a window that does not choose it itself, together with its title.
-    fn room(&self, size: Size) -> Option<Rect> {
+    pub fn room(&self, size: Size) -> Option<Rect> {
         let work = self.work;
         let left = work.width / 2;
         Some(match size {
@@ -829,6 +830,7 @@ impl Dispatch<XdgSurface, Key> for Desktop {
                         app: String::new(),
                         decoration: None,
                         has_frame: false,
+                        frame_height: desktop.sizes.title,
                         size: Size::Normal,
                         normal: None,
                         wanted: (0, 0),

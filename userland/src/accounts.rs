@@ -354,6 +354,11 @@ impl Shadow {
         })
     }
 
+    /// Whether there is a password that opens it, and one is needed.
+    pub fn has_password(&self) -> bool {
+        self.hash.starts_with(b"$")
+    }
+
     pub fn find(name: &[u8]) -> Option<Self> {
         read_file(SHADOW)?
             .split(|byte| *byte == b'\n')
