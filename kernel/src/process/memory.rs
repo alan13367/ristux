@@ -556,6 +556,11 @@ pub fn msync(addr: usize, len: usize) -> Result<(), MmapError> {
     is_covered.then_some(()).ok_or(MmapError::OutOfMemory)
 }
 
+/// Whether the current program can have memory that is writable and executable.
+pub fn may_write_code() -> bool {
+    current().is_ok_and(|memory| memory.space.lock().allows_new_code)
+}
+
 pub fn mprotect(addr: usize, len: usize, protection: UserProtection) -> Result<(), MmapError> {
     let memory = current()?;
     if protection.allows_write() {

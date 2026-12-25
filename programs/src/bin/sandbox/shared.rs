@@ -64,9 +64,14 @@ pub fn run(wanted: &Wanted, pid: u32) -> Result<u8> {
         || wanted.record.is_some()
         || wanted.time.is_some()
         || wanted.model.is_some()
+        || wanted.root.is_some()
+        || wanted.home.is_some()
         || wanted.shows_usage;
     if is_alone {
-        return Err("--with cannot be used with a layer, a record, a time, a model, or -u".into());
+        return Err(
+            "--with cannot be used with a layer, a root, a home, a record, a time, a model, or -u"
+                .into(),
+        );
     }
     // Processes whose parent has ended get this one, and it never ends.
     if pid == 1 {
@@ -96,7 +101,7 @@ pub fn run(wanted: &Wanted, pid: u32) -> Result<u8> {
         Err(_) => {
             let _ = fs::remove_file(&place);
             let listener = UnixListener::bind(&place).map_err(failed)?;
-            let temporary = Temporary::new(&replaced(wanted))?;
+            let temporary = Temporary::new(replaced(wanted))?;
             let sandbox = prepare(wanted, &temporary.own, None)?;
             // Nothing inside may talk to the holder, even if the home directory was given.
             let hidden = sandbox.allow(&home, 0, true);
@@ -240,7 +245,7 @@ impl Holder {
             {
                 continue;
             }
-            if let Err(text) = give(&self.sandbox, &self.temporary.own, &path, rights) {
+            if let Err(text) = give(&self.sandbox, None, &self.temporary.own, &path, rights) {
                 return link::send(client, PROBLEM, text.as_bytes(), &[]);
             }
             self.rules.push((path, rights));

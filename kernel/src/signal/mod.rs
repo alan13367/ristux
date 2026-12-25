@@ -30,6 +30,8 @@ pub enum Signal {
     Winch,
     Io,
     Pwr,
+    /// Nothing sends it, but programs ask what each signal does.
+    Stkflt,
     Sys,
     Quit,
     Child,
@@ -53,6 +55,7 @@ impl Signal {
             13 => Some(Self::Pipe),
             14 => Some(Self::Alarm),
             15 => Some(Self::Term),
+            16 => Some(Self::Stkflt),
             17 => Some(Self::Child),
             18 => Some(Self::Cont),
             19 => Some(Self::Stop),
@@ -103,6 +106,7 @@ impl Signal {
             Self::Winch => 28,
             Self::Io => 29,
             Self::Pwr => 30,
+            Self::Stkflt => 16,
             Self::Sys => 31,
         }
     }

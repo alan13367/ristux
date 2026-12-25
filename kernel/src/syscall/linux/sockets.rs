@@ -22,12 +22,16 @@ const SOCK_SEQPACKET: i32 = 5;
 const SOCK_TYPE_MASK: i32 = 0xf;
 const IPPROTO_IP: i32 = 0;
 const IP_TTL: i32 = 2;
+const IP_RECVERR: i32 = 11;
 const IP_RECVTTL: i32 = 12;
 
 const IPPROTO_ICMP: i32 = 1;
 const IPPROTO_TCP: i32 = 6;
 const IPPROTO_UDP: i32 = 17;
 const TCP_NODELAY: i32 = 1;
+const TCP_KEEPIDLE: i32 = 4;
+const TCP_KEEPINTVL: i32 = 5;
+const TCP_KEEPCNT: i32 = 6;
 
 const SOL_SOCKET: i32 = 1;
 const SO_REUSEADDR: i32 = 2;
@@ -50,6 +54,7 @@ const MSG_TRUNC: i32 = 0x20;
 const MSG_DONTWAIT: i32 = 0x40;
 const MSG_WAITALL: i32 = 0x100;
 const MSG_NOSIGNAL: i32 = 0x4000;
+const MSG_WAITFORONE: i32 = 0x1_0000;
 const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
 const SEND_FLAGS: i32 = MSG_DONTWAIT | MSG_NOSIGNAL;
 const RECEIVE_FLAGS: i32 =
@@ -768,6 +773,84 @@ pub(super) fn sendmsg(fd: usize, message: usize, flags: i32) -> Result<u64, i64>
     send(&file, Data::Parts(&header.parts), sent)
 }
 
+/// Most messages that one call sends or receives. More are not an error.
+const MOST_MESSAGES: u32 = 1024;
+
+/// Calls `pass` for each message of a list, and writes the length of each behind it. An error
+/// only counts for the first one, because the program has to hear about the others.
+fn each_message(
+    list: usize,
+    count: u32,
+    mut pass: impl FnMut(usize) -> Result<u64, i64>,
+) -> Result<u64, i64> {
+    /// The length has 32 bits, and as many are unused.
+    const ENTRY: usize = Header::SIZE + 8;
+    let mut done = 0;
+    while done < u64::from(count.min(MOST_MESSAGES)) {
+        let place = list
+            .checked_add(done as usize * ENTRY)
+            .filter(|place| place.checked_add(ENTRY).is_some())
+            .ok_or(EFAULT)?;
+        let result = pass(place).and_then(|len| {
+            uaccess::write_bytes(place + Header::SIZE, &(len as u32).to_le_bytes())?;
+            Ok(())
+        });
+        match result {
+            Ok(()) => done += 1,
+            Err(err) if done == 0 => return Err(err),
+            Err(_) => break,
+        }
+    }
+    Ok(done)
+}
+
+pub(super) fn sendmmsg(fd: usize, list: usize, count: u32, flags: i32) -> Result<u64, i64> {
+    socket_file(fd)?;
+    each_message(list, count, |message| sendmsg(fd, message, flags))
+}
+
+/// As on Linux, the time only counts between two messages, and not while waiting for one.
+pub(super) fn recvmmsg(
+    fd: usize,
+    list: usize,
+    count: u32,
+    flags: i32,
+    timeout: usize,
+) -> Result<u64, i64> {
+    const NANOS: u64 = 1_000_000_000;
+    socket_file(fd)?;
+    let end = match timeout {
+        0 => None,
+        place => {
+            uaccess::check_write(place, 16)?;
+            let nanos = waiting::read_duration(place, NANOS)?;
+            Some(crate::time::uptime_nanos().saturating_add(nanos))
+        }
+    };
+    let is_over = || end.is_some_and(|end| crate::time::uptime_nanos() >= end);
+    let mut own_flags = flags & !MSG_WAITFORONE;
+    let mut is_first = true;
+    let received = each_message(list, count, |message| {
+        if !is_first && is_over() {
+            return Err(EAGAIN);
+        }
+        let len = recvmsg(fd, message, own_flags)?;
+        is_first = false;
+        if flags & MSG_WAITFORONE != 0 {
+            own_flags |= MSG_DONTWAIT;
+        }
+        Ok(len)
+    })?;
+    if let Some(end) = end {
+        waiting::write_duration(
+            timeout,
+            end.saturating_sub(crate::time::uptime_nanos()),
+            NANOS,
+        )?;
+    }
+    Ok(received)
+}
+
 /// The files that a program sends along.
 fn read_control(ptr: usize, len: usize) -> Result<Vec<File>, i64> {
     let mut sent = Vec::new();
@@ -1054,6 +1137,16 @@ pub(super) fn setsockopt(
         }
         // The size of buffers is fixed, and the others change nothing yet.
         (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF | SO_KEEPALIVE | SO_BROADCAST) => {}
+        // Sockets hear of no errors from the network. glibc looks up no names without this.
+        (IPPROTO_IP, IP_RECVERR) if matches!(file.special(), Some(Special::Internet(_))) => {}
+        // Nobody asks yet whether the other side is still there, as with `SO_KEEPALIVE`.
+        (IPPROTO_TCP, TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT) => {
+            let most = if name == TCP_KEEPCNT { 127 } else { 32_767 };
+            let number = i32::from_le_bytes(uaccess::read_array::<4>(value)?);
+            if !(1..=most).contains(&number) {
+                return Err(EINVAL);
+            }
+        }
         (IPPROTO_TCP, TCP_NODELAY) => {
             let Some(Special::Internet(socket)) = file.special() else {
                 return Err(EOPNOTSUPP);
@@ -1143,6 +1236,7 @@ pub(super) fn getsockopt(
         .into(),
         (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => BUFFER_SIZE,
         (SOL_SOCKET, SO_KEEPALIVE | SO_BROADCAST) => 0,
+        (IPPROTO_IP, IP_RECVERR) if matches!(file.special(), Some(Special::Internet(_))) => 0,
         (IPPROTO_IP, IP_TTL | IP_RECVTTL) => {
             let Some(Special::Internet(socket)) = file.special() else {
                 return Err(EOPNOTSUPP);
@@ -1154,6 +1248,9 @@ pub(super) fn getsockopt(
             };
             number.map_err(errno)?
         }
+        (IPPROTO_TCP, TCP_KEEPIDLE) => 7200,
+        (IPPROTO_TCP, TCP_KEEPINTVL) => 75,
+        (IPPROTO_TCP, TCP_KEEPCNT) => 9,
         (IPPROTO_TCP, TCP_NODELAY) => {
             let Some(Special::Internet(socket)) = file.special() else {
                 return Err(EOPNOTSUPP);

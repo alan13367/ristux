@@ -38,6 +38,9 @@ const TIOCNOTTY: usize = 0x5422;
 const TIOCGSID: usize = 0x5429;
 const TIOCGPTN: usize = 0x8004_5430;
 const TIOCSPTLCK: usize = 0x4004_5431;
+const TCGETS2: usize = 0x802c_542a;
+const TCSETS2: usize = 0x402c_542b;
+const TCSETSF2: usize = 0x402c_542d;
 
 const EPERM: isize = -1;
 const ESRCH: isize = -3;
@@ -65,6 +68,9 @@ const POLLIN: i16 = 1;
 const POLLOUT: i16 = 4;
 const POLLHUP: i16 = 0x10;
 
+/// What the kernel of Linux has, while the structure of the C libraries is larger.
+const TERMIOS_SIZE: usize = 36;
+const CFLAG: usize = 8;
 const LFLAG: usize = 12;
 const KEYS: usize = 17;
 const VTIME: usize = KEYS + 5;
@@ -133,18 +139,18 @@ fn set_foreground(fd: i32, group: isize) -> isize {
     sys::ioctl(fd, TIOCSPGRP, &(group as i32) as *const i32 as usize)
 }
 
-fn settings(fd: i32) -> [u8; 60] {
-    let mut termios = [0; 60];
+fn settings(fd: i32) -> [u8; TERMIOS_SIZE] {
+    let mut termios = [0; TERMIOS_SIZE];
     let _ = sys::ioctl(fd, TCGETS, termios.as_mut_ptr() as usize);
     termios
 }
 
-fn set_settings(fd: i32, request: usize, termios: &[u8; 60]) -> isize {
+fn set_settings(fd: i32, request: usize, termios: &[u8; TERMIOS_SIZE]) -> isize {
     sys::ioctl(fd, request, termios.as_ptr() as usize)
 }
 
 /// Settings without lines and echo.
-fn raw_settings(fd: i32, minimum: u8, tenths: u8) -> [u8; 60] {
+fn raw_settings(fd: i32, minimum: u8, tenths: u8) -> [u8; TERMIOS_SIZE] {
     let mut termios = settings(fd);
     termios[LFLAG] &= !(ICANON | ECHO);
     termios[VMIN] = minimum;
@@ -250,6 +256,70 @@ fn check_editing(checks: &mut Checks) {
     checks.is("does not wait", read_one(slave), EAGAIN);
     let _ = sys::fcntl(slave, F_SETFL, O_RDWR as isize);
     let _ = sys::close(slave);
+}
+
+/// C libraries for Linux pass exactly the room that the kernel of Linux needs.
+fn check_settings(checks: &mut Checks) {
+    const FULL: usize = 44;
+    const SPEED: usize = 36;
+    const UNTOUCHED: u8 = 0xa5;
+    let terminal = Terminal::new();
+    let slave = terminal.open(O_RDWR | O_NOCTTY);
+    let get = |request, len: usize| {
+        let mut bytes = [UNTOUCHED; 80];
+        let result = sys::ioctl(slave, request, bytes.as_mut_ptr() as usize);
+        let is_exact = bytes[len - 1] != UNTOUCHED && bytes[len..] == [UNTOUCHED; 80][len..];
+        (bytes, result == 0 && is_exact)
+    };
+    let (_, is_exact) = get(TCGETS, TERMIOS_SIZE);
+    checks.that("the settings have 36 bytes", is_exact);
+    let (mut full, is_exact) = get(TCGETS2, FULL);
+    checks.that("and 44 with the speeds", is_exact);
+    let speeds = || {
+        let (bytes, _) = get(TCGETS2, FULL);
+        [SPEED, SPEED + 4].map(|at| {
+            let number = [0, 1, 2, 3].map(|index| bytes[at + index]);
+            u32::from_le_bytes(number)
+        })
+    };
+    checks.that("the speed", speeds() == [38_400; 2]);
+
+    let mut old = settings(slave);
+    let mut set_code = |code: u16| {
+        old[CFLAG] = old[CFLAG] & 0xf0 | code as u8;
+        old[CFLAG + 1] = (code >> 8) as u8;
+        set_settings(slave, TCSETS, &old)
+    };
+    for (code, speed) in [(0xd, 9600), (0x1002, 115_200), (0x100f, 4_000_000)] {
+        checks.is("a speed", set_code(code), 0);
+        checks.that("is a number, too", speeds() == [speed; 2]);
+    }
+    // The code for any speed, which only the new request can tell.
+    checks.is("no speed", set_code(0x1000), 0);
+    checks.that("keeps the last one", speeds() == [4_000_000; 2]);
+    full[CFLAG] &= 0xf0;
+    full[CFLAG + 1] = 0x10;
+    full[SPEED..SPEED + 4].copy_from_slice(&12_345u32.to_le_bytes());
+    full[SPEED + 4..FULL].copy_from_slice(&54_321u32.to_le_bytes());
+    full[VTIME] = 7;
+    for request in [TCSETS2, TCSETSF2] {
+        checks.is(
+            "set all",
+            sys::ioctl(slave, request, full.as_ptr() as usize),
+            0,
+        );
+        checks.that("any speed", speeds() == [12_345, 54_321]);
+    }
+    checks.that("and the keys", settings(slave)[VTIME] == 7);
+    for request in [TCGETS, TCGETS2, TCSETS, TCSETS2] {
+        checks.is("no room", sys::ioctl(slave, request, 8), EFAULT);
+    }
+    let [end, other] = pipe();
+    let place = full.as_mut_ptr() as usize;
+    checks.is("not a terminal", sys::ioctl(end, TCGETS2, place), ENOTTY);
+    for fd in [end, other, slave] {
+        let _ = sys::close(fd);
+    }
 }
 
 fn check_limits(checks: &mut Checks) {
@@ -791,6 +861,7 @@ fn main(args: &[&[u8]]) -> i32 {
     }
     let checks = &mut Checks::new("tty_check", args.len() > 1);
     check_editing(checks);
+    check_settings(checks);
     check_limits(checks);
     check_times(checks);
     check_sessions(checks);

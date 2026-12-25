@@ -76,16 +76,16 @@ impl PageFlags {
         Self(PRESENT | USER | nx_bit(executable))
     }
 
-    pub fn user_writable() -> Self {
-        Self(PRESENT | WRITABLE | USER | nx_bit(false))
+    pub fn user_writable(executable: bool) -> Self {
+        Self(PRESENT | WRITABLE | USER | nx_bit(executable))
     }
 
-    /// The entry of a page table that leads to a frame.
     /// The flags that an entry has.
     pub fn of(entry: u64) -> Self {
         Self(entry & !ADDR_MASK)
     }
 
+    /// The entry of a page table that leads to a frame.
     pub fn entry(self, frame: Frame) -> u64 {
         frame.start as u64 | self.0
     }
@@ -556,8 +556,12 @@ fn self_test() {
     let user_frame =
         frame_allocator::allocate_frame().expect("user paging self-test frame allocation failed");
     unsafe {
-        map_page(0x4010_0000, user_frame.start, PageFlags::user_writable())
-            .unwrap_or_else(|err| panic!("user paging map self-test failed: {}", err));
+        map_page(
+            0x4010_0000,
+            user_frame.start,
+            PageFlags::user_writable(false),
+        )
+        .unwrap_or_else(|err| panic!("user paging map self-test failed: {}", err));
         let unmapped = unmap_page(0x4010_0000)
             .unwrap_or_else(|err| panic!("user paging unmap self-test failed: {}", err));
         if unmapped != user_frame.start {

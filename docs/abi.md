@@ -7,10 +7,11 @@ listed here is supported, and it can still change between versions.
 ## Target
 
 - Architecture: x86_64.
-- Executable format: statically linked ELF64 ET_EXEC. The kernel has no program
-  interpreter. The `libc` overlay has its own `dlopen` for shared objects, which
-  `rustc` uses to load procedural macros.
-- Code model: freestanding, non-PIE, no red zone.
+- Executable format: ELF64. Programs for Ristux are linked statically, as ET_EXEC. The
+  `libc` overlay has its own `dlopen` for shared objects, which `rustc` uses to load
+  procedural macros. Programs for Linux can also be ET_DYN and have a loader; see
+  "Process Startup" and [linux.md](linux.md).
+- Code model of our own programs: freestanding, non-PIE, no red zone.
 - Calling convention: System V AMD64 for Rust `extern "C"` and raw ABI entry
   points.
 - Syscall convention: Linux x86_64 `syscall` instruction.
@@ -30,14 +31,16 @@ Two Rust targets produce Ristux programs:
 
 | Range | Use |
 | --- | --- |
-| `0x40000000` | Small functions of the kernel; see "Processes and Threads" |
+| from `0x10000` | Program images for Linux that have fixed addresses |
+| `0x40000000` | Small functions of the kernel, only for our own programs; see "Processes and Threads" |
 | `0x40100000` | Program image of in-tree tools |
 | up to `0x100000000000` | Program images, wherever they are linked to |
+| from `0x80000000000` | Programs for Linux that can be anywhere |
 | from `0x70000000`, or the end of a larger program | `brk` heap, which ends at the next mapping |
 | from `0x100000000000` | Mappings for which the program does not choose the address |
 | before `0x7ffffffff000` | Stack, 16 MiB unless `RLIMIT_STACK` says otherwise |
 
-A program can map anything between `0x40000000` and `0x7ffffffff000`. Lower addresses,
+A program can map anything between `0x10000` and `0x7ffffffff000`. Lower addresses,
 such as 0, always give a page fault.
 
 Memory is given out when it is first used, so a program may ask for more than it needs.
@@ -47,8 +50,21 @@ gives `ENOMEM`. When memory runs out later, the program that has the most memory
 
 ## Process Startup
 
-The kernel enters a program at the ELF entry point with the initial process
-arguments in registers:
+The stack begins as on Linux: `argc`, the pointers of `argv` and a null pointer, those of
+`envp` and a null pointer, and then pairs of a number and a value (`auxv`) that end with 0.
+There are the table of segments of the program (`AT_PHDR`, `AT_PHENT`, `AT_PHNUM`), the
+addresses of its start and of its loader (`AT_ENTRY`, `AT_BASE`), its user and group and
+whether it has more rights than they have (`AT_SECURE`), 16 random bytes (`AT_RANDOM`), the
+path (`AT_EXECFN`), and `AT_PAGESZ`, `AT_CLKTCK`, `AT_PLATFORM`, `AT_HWCAP`, and `AT_FLAGS`.
+`AT_PHDR` is 0 if no segment contains the table.
+
+There are two ways to enter a program. One for Linux starts at a stack pointer that leads to
+`argc`, with zeros in the registers. If it names a loader (`PT_INTERP`), that is loaded as
+well, behind `0x100000000000`, and starts instead of it. A file counts as a program for Linux
+if it is ET_DYN, has a loader, or begins below `0x40000000`, where our own programs never are.
+
+The kernel enters our own programs with the arguments also in registers, and 8 bytes more on
+the stack, as if somebody had called a function:
 
 - `rdi`: `argc`
 - `rsi`: `argv`
@@ -65,7 +81,7 @@ pipes, sockets, timers, and counters all use the same table, with 1024 entries a
 first and 4096 at most (`RLIMIT_NOFILE`).
 
 `execve` checks a program before it replaces the old one. `ENOEXEC` means that the file
-is no program for this system: not `ET_EXEC`, for another machine, damaged, or shorter
+is no program for this system: an object file, for another machine, damaged, or shorter
 than its headers say. Scripts can name other scripts, up to five times; after that, the
 result is `ELOOP`.
 
@@ -134,11 +150,14 @@ and signal handlers. Each thread has its own signal mask, FS base, and GS base.
 except in the first thread. A program ends when its last thread ends, or when any
 thread calls `exit_group`. `execve` ends the other threads.
 
-`clone` creates processes, not threads. It accepts `SIGCHLD` with an optional
-`CLONE_SETTLS`, which sets the child's FS base. Flags that share state, such as
-`CLONE_VM` and `CLONE_THREAD`, return `EINVAL`.
+`clone` creates a process with `SIGCHLD`, which can borrow the memory of its parent with
+`CLONE_VM` and `CLONE_VFORK` together. It creates a thread with `CLONE_VM`, `CLONE_FS`,
+`CLONE_FILES`, `CLONE_SIGHAND`, and `CLONE_THREAD`, and a stack. Sharing only a part gives
+`EINVAL`. Both can have `CLONE_SETTLS`, `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID`, and
+`CLONE_CHILD_CLEARTID`. Arguments without their flag are ignored. This is how the C libraries of
+Linux make threads.
 
-Threads are created with the Ristux-specific `ristux_thread_create` call. Its
+Our own programs create threads with the Ristux-specific `ristux_thread_create` call. Its
 arguments are the entry point, one argument for it, the stack top, the FS base,
 and an address where the kernel stores the id of the thread, and which it clears
 and wakes when the thread exits. As on Linux, nothing else remains of a thread, and
@@ -185,9 +204,9 @@ The current Linux-like syscall surface is:
 | 5 | `fstat` | Descriptor metadata. |
 | 6 | `lstat` | Symlink metadata without final-target traversal. |
 | 7 | `poll` | Readiness for regular files, TTY, pipes, and sockets, up to 4096 descriptors. |
-| 8 | `lseek` | `SEEK_SET`, `SEEK_CUR`, and `SEEK_END`. Descriptors made by `dup` and `fork` share the position. `ESPIPE` for pipes and terminals. |
-| 9 | `mmap` | Anonymous and file-backed mappings, private or shared. Children have the same shared memory. `MAP_FIXED` and `MAP_FIXED_NOREPLACE`; other flags are ignored. Memory cannot be writable and executable at once (`EINVAL`). |
-| 10 | `mprotect` | Changes the rights of pages: none, read, read and write, or read and execute. |
+| 8 | `lseek` | `SEEK_SET`, `SEEK_CUR`, `SEEK_END`, and, for files, `SEEK_DATA` and `SEEK_HOLE`, which go by the blocks that a file has. Descriptors made by `dup` and `fork` share the position. `ESPIPE` for pipes and terminals. |
+| 9 | `mmap` | Anonymous and file-backed mappings, private or shared. Children have the same shared memory. `MAP_FIXED` and `MAP_FIXED_NOREPLACE`; other flags are ignored. Only programs for Linux can have memory that is writable and executable at once; others get `EINVAL`. |
+| 10 | `mprotect` | Changes the rights of pages: none, read, read and write, or read and execute. For everything at once, see `mmap`. |
 | 11 | `munmap` | Unmaps page-aligned mmap ranges, and writes changes of shared files. |
 | 12 | `brk` | Sets the heap break. Threads share it, and lowering it unmaps memory, so callers must serialize their calls. |
 | 13 | `rt_sigaction` | See [Signals](#signals). Unknown flags are left out. |
@@ -250,6 +269,7 @@ The current Linux-like syscall surface is:
 | 82 | `rename` | Replaces the target in one step; directories can move to another parent. `EXDEV` between filesystems. |
 | 83 | `mkdir` | Creates directories. |
 | 84 | `rmdir` | Removes empty directories. |
+| 85 | `creat` | `open` with `O_CREAT`, `O_WRONLY`, and `O_TRUNC`. |
 | 86 | `link` | Hard links within one filesystem. |
 | 87 | `unlink` | Removes a name. The file stays until nothing has it open. |
 | 88 | `symlink` | Creates symbolic links. |
@@ -258,6 +278,7 @@ The current Linux-like syscall surface is:
 | 91 | `fchmod` | Updates mode bits through an open descriptor. |
 | 92 | `chown` | Updates owner and group. |
 | 93 | `fchown` | Updates owner and group through an open descriptor. |
+| 94 | `lchown` | The same for a symbolic link itself. |
 | 95 | `umask` | Sets the process mask and returns the previous mask. |
 | 96 | `gettimeofday` | Wall-clock time to the microsecond. |
 | 97 | `getrlimit` | See "Limits". |
@@ -326,7 +347,7 @@ The current Linux-like syscall surface is:
 | 199 | `fremovexattr` | Files have no extended attributes: `EOPNOTSUPP`. |
 | 200 | `tkill` | Signal for one thread. |
 | 201 | `time` | Seconds since Unix epoch. |
-| 202 | `futex` | `FUTEX_WAIT` with optional timeout, and `FUTEX_WAKE`. Works between processes that share the memory. |
+| 202 | `futex` | `FUTEX_WAIT`, `FUTEX_WAKE`, both with `_BITSET`, `FUTEX_REQUEUE`, and `FUTEX_CMP_REQUEUE`. Works between processes that share the memory. Bits only choose between waking as many as asked for and waking all, and threads that should move to another futex wake up instead. |
 | 203 | `sched_setaffinity` | CPUs that a thread may use. At least one must exist. |
 | 204 | `sched_getaffinity` | CPUs that a thread may use and that exist. |
 | 213 | `epoll_create` | See `epoll_create1`. The size must be positive, and has no effect. |
@@ -388,7 +409,10 @@ The current Linux-like syscall surface is:
 | 294 | `inotify_init1` | Notices about changes of files, with `IN_NONBLOCK` and `IN_CLOEXEC`. |
 | 295 | `preadv` | `readv` at a position. |
 | 296 | `pwritev` | `writev` at a position. |
+| 299 | `recvmmsg` | Several times `recvmsg`, with `MSG_WAITFORONE`. The time counts only between messages. |
 | 302 | `prlimit64` | See "Limits". |
+| 306 | `syncfs` | The same as `sync`. |
+| 307 | `sendmmsg` | Several times `sendmsg`. |
 | 309 | `getcpu` | The CPU that runs the caller. The node is always 0. |
 | 316 | `renameat2` | Supports no flags or `RENAME_NOREPLACE`. |
 | 318 | `getrandom` | Kernel entropy bytes. |
@@ -400,6 +424,7 @@ The current Linux-like syscall surface is:
 | 436 | `close_range` | Closes descriptors, or marks them with `CLOSE_RANGE_CLOEXEC`. |
 | 439 | `faccessat2` | `faccessat` with `AT_EACCESS`, `AT_SYMLINK_NOFOLLOW`, and `AT_EMPTY_PATH`. |
 | 451 | `ristux_thread_create` | Ristux-specific thread creation; see above. |
+| 452 | `fchmodat2` | `fchmodat` with `AT_SYMLINK_NOFOLLOW`, which gives `EOPNOTSUPP` for a link, and `AT_EMPTY_PATH`. |
 | 4096 | `sandbox_create` | See "Sandboxes", also for the next ones. |
 | 4097 | `sandbox_limit` | Limits memory, disk, threads, or the network. |
 | 4098 | `sandbox_allow` | Says what the programs may do with a file or directory. |
@@ -409,6 +434,7 @@ The current Linux-like syscall surface is:
 | 4102 | `sandbox_usage` | What the programs inside use. |
 | 4103 | `sandbox_layer` | Keeps changes to a directory somewhere else. |
 | 4104 | `sandbox_record` | Tells what the programs inside do. |
+| 4105 | `sandbox_root` | Gives the programs another root. |
 
 Unlisted syscall numbers return `-ENOSYS`.
 
@@ -504,7 +530,9 @@ The rest of the interface that user programs rely on:
   handler delivery, and `rt_sigreturn`.
 - Terminal ioctl: `ioctl` with `TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF`, `TCSBRK`,
   `TCFLSH`, `TIOCSCTTY`, `TIOCNOTTY`, `TIOCGSID`, `TIOCGPGRP`, `TIOCSPGRP`,
-  `TIOCGWINSZ`, `TIOCSWINSZ`, `FIONREAD`, `TIOCOUTQ`, `TIOCGPTN`, and `TIOCSPTLCK`.
+  `TIOCGWINSZ`, `TIOCSWINSZ`, `FIONREAD`, `TIOCOUTQ`, `TIOCGPTN`, `TIOCSPTLCK`,
+  and `TCGETS2` with its three partners. As on Linux, the settings have 36 bytes, or 44 with
+  the speeds as numbers, and not the 60 of `struct termios` in the C libraries.
 - Sessions: a terminal belongs to one session. Its leader gets it with `TIOCSCTTY`, or
   by opening the slave of a pseudoterminal without `O_NOCTTY`. A group in the
   background gets `SIGTTIN` when it reads, and `SIGTTOU` when it changes the terminal or,
@@ -596,7 +624,8 @@ The rest of the interface that user programs rely on:
   `MSG_NOSIGNAL`, and the options `SO_ERROR`, `SO_TYPE`, `SO_DOMAIN`, `SO_PROTOCOL`,
   `SO_ACCEPTCONN`, `SO_REUSEADDR`, `SO_RCVTIMEO`, `SO_SNDTIMEO`, and `TCP_NODELAY`,
   and for datagrams and ICMP also `IP_TTL` and `IP_RECVTTL`.
-  `SO_KEEPALIVE`, `SO_BROADCAST`, `SO_RCVBUF`, and `SO_SNDBUF` are accepted, and
+  `SO_KEEPALIVE`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`, `IP_RECVERR`,
+  `SO_BROADCAST`, `SO_RCVBUF`, and `SO_SNDBUF` are accepted, and
   change nothing.
 - Waiting: a list made by `epoll_create1` cannot contain another such list
   (`EINVAL`).
@@ -703,6 +732,10 @@ their numbers are far above those of Linux. Programs normally use the command `s
   hidden as well. `flags` can be `AT_SYMLINK_NOFOLLOW`.
 - `sandbox_replace(fd, path, by)` shows the programs another file or directory under a path,
   such as an empty `/tmp`. The other one needs a rule, too.
+- `sandbox_root(fd, path)` makes a directory the root of everybody who enters from then on, and
+  the directory in which they start. It needs a rule as well. Together with `sandbox_replace`,
+  which can put `/dev` or `/proc` there, a sandbox can hold a whole other system. Unlike
+  `chroot`, any user can do this.
 - `sandbox_layer(fd, path, changes)` lets the programs see and change the directory `path`, but
   keeps what they change in the directory `changes`, which has to belong to the caller and be
   closed to the writes of others (`EPERM`). Neither may be inside the other one (`EINVAL`).
@@ -795,6 +828,6 @@ These are explicit non-guarantees of the current ABI:
   only regular files and `/dev/zero` can be mapped.
 - A program that runs cannot be opened for writing, and a file that is open for writing
   cannot be run. Both give `ETXTBSY`. Replacing the file under its name works.
-- There is no dynamic linking at program start.
+- Our own programs have no dynamic linking at their start.
 - TCP has no selective acknowledgments, timestamps, or keep-alive, and there is no
   IPv6.

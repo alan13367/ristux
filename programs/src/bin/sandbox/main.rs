@@ -12,7 +12,7 @@ use std::{
     os::{
         fd::{AsRawFd, IntoRawFd},
         unix::{
-            fs::DirBuilderExt,
+            fs::{DirBuilderExt, PermissionsExt},
             net::UnixStream,
             process::{CommandExt, ExitStatusExt},
         },
@@ -53,6 +53,8 @@ const KNOWN: Known = Known {
         ("requests", 'Q'),
         ("tokens=", 'T'),
         ("with=", 'W'),
+        ("root=", 'R'),
+        ("home=", 'H'),
         ("usage", 'u'),
         ("help", 'h'),
     ],
@@ -100,6 +102,10 @@ with it, or at the latest with this program.
       --with=PROCESS   put all commands that say this into the same sandbox. What they leave
                        running goes on until the process with this number ends, and so
                        does the home directory. Not with -l, -o, -t, -u, or a model.
+      --root=DIRECTORY use the whole system in this directory instead of this one, with the
+                       devices, the processes, and a /run of the sandbox. What else is given
+                       to it has the same path there. Not with -l or --with.
+      --home=DIRECTORY keep its home directory in this one
   -u, --usage          say at the end what it has used
 
 It can always read the programs and settings of the system. It has a /tmp and a home
@@ -125,6 +131,12 @@ const SECRETS: [&str; 5] = [
     "/var/log/journal",
     "/run/services.sock",
 ];
+/// What a system in another directory gets from this one, to find other computers.
+const NAMES: [&str; 3] = ["/etc/resolv.conf", "/etc/hosts", "/etc/hostname"];
+/// Where such a system can have directories from outside. In others, it has its own files.
+const PLACES: [&str; 5] = ["/home", "/root", "/srv", "/mnt", "/media"];
+/// Where such a system has its programs.
+const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const DEVICES: [&str; 8] = [
     "/dev/null",
     "/dev/zero",
@@ -168,6 +180,9 @@ struct Wanted {
     time: Option<Duration>,
     variables: Vec<OsString>,
     record: Option<PathBuf>,
+    /// Where the system of the command is, if it is another one.
+    root: Option<PathBuf>,
+    home: Option<PathBuf>,
     model: Option<String>,
     tokens: Option<u64>,
     has_requests: bool,
@@ -270,6 +285,8 @@ fn parse(args: impl IntoIterator<Item = Vec<u8>>) -> Result<Option<Wanted>> {
             'W' => wanted.with = Some(text.parse().map_err(|_| wrong("not a process"))?),
             'M' => wanted.model = Some(text.into_owned()),
             'T' => wanted.tokens = Some(text.parse().map_err(|_| wrong("not a number"))?),
+            'R' => wanted.root = Some(directory(&value)?),
+            'H' => wanted.home = Some(directory(&value)?),
             'u' => wanted.shows_usage = true,
             _ => return Ok(None),
         }
@@ -282,7 +299,20 @@ fn parse(args: impl IntoIterator<Item = Vec<u8>>) -> Result<Option<Wanted>> {
     if wanted.tokens.is_some() && wanted.model.is_none() {
         return Err("--tokens needs --model".into());
     }
+    if wanted.root.is_some() && wanted.layer.is_some() {
+        return Err("--root cannot be used with a layer".into());
+    }
     Ok(Some(wanted))
+}
+
+/// The real path of a directory that has to exist.
+fn directory(value: &[u8]) -> Result<PathBuf> {
+    let place = path(value);
+    let real = fs::canonicalize(&place).map_err(failed(&place))?;
+    match real.is_dir() {
+        true => Ok(real),
+        false => Err(format!("{}: not a directory", place.display())),
+    }
 }
 
 /// Bytes, with K, M, G, or T for powers of 1024.
@@ -312,9 +342,15 @@ fn duration(text: &str) -> Option<Duration> {
     Duration::try_from_secs_f64(digits.parse::<f64>().ok()? * unit).ok()
 }
 
-/// Directories of the system, and what the sandbox has there.
+/// Directories of the system, and what the sandbox has there. The first that fits counts.
 #[derive(Default)]
 struct Replaced(Vec<(PathBuf, PathBuf)>);
+
+struct Replacement {
+    real: PathBuf,
+    /// If there is none, a new directory, or a copy of the file.
+    own: Option<PathBuf>,
+}
 
 /// The directories that are other ones in the sandbox, and go with it.
 struct Temporary {
@@ -323,16 +359,35 @@ struct Temporary {
 }
 
 impl Temporary {
-    fn new(replaced: &[(&str, PathBuf)]) -> Result<Self> {
+    fn new(replaced: Vec<Replacement>) -> Result<Self> {
         let place = Self::make_place()?;
         let mut temporary = Self {
             place,
             own: Replaced::default(),
         };
-        for (name, real) in replaced {
-            let own = temporary.place.join(name);
-            fs::create_dir(&own).map_err(|err| format!("{}: {}", own.display(), describe(&err)))?;
-            temporary.own.0.push((real.clone(), own));
+        for Replacement { real, own } in replaced {
+            let own = match own {
+                Some(own) => own,
+                None => {
+                    let own = temporary.place.join(temporary.own.0.len().to_string());
+                    if real.is_file() {
+                        // A real copy, because programs do not read files in `/proc` whose size
+                        // is 0, and `/etc/resolv.conf` is a link to one.
+                        let text = fs::read(&real).map_err(failed(&real))?;
+                        fs::write(&own, text).map_err(failed(&own))?;
+                        temporary.own.0.push((real, own));
+                        continue;
+                    }
+                    fs::create_dir(&own).map_err(failed(&own))?;
+                    if real == Path::new(COMMON) {
+                        // As usual, everybody in the sandbox can use it.
+                        let mode = fs::Permissions::from_mode(0o1777);
+                        fs::set_permissions(&own, mode).map_err(failed(&own))?;
+                    }
+                    own
+                }
+            };
+            temporary.own.0.push((real, own));
         }
         Ok(temporary)
     }
@@ -374,7 +429,6 @@ impl Drop for Temporary {
 }
 
 fn open_directories(place: &Path) {
-    use std::os::unix::fs::PermissionsExt;
     if !fs::symlink_metadata(place).is_ok_and(|data| data.is_dir()) {
         return;
     }
@@ -399,7 +453,13 @@ fn failed(place: &Path) -> impl Fn(io::Error) -> String + use<> {
 }
 
 /// Lets the programs use what somebody has named.
-fn give(sandbox: &Sandbox, replaced: &Replaced, place: &Path, rights: usize) -> Result<()> {
+fn give(
+    sandbox: &Sandbox,
+    root: Option<&Path>,
+    replaced: &Replaced,
+    place: &Path,
+    rights: usize,
+) -> Result<()> {
     allow(sandbox, place, rights).map_err(failed(place))?;
     // What is hidden needs not exist. Its directory does, so this cannot fail now.
     if rights == 0 {
@@ -407,18 +467,49 @@ fn give(sandbox: &Sandbox, replaced: &Replaced, place: &Path, rights: usize) -> 
     }
     keep_link(replaced, place).map_err(failed(place))?;
     let real = fs::canonicalize(place).map_err(failed(place))?;
+    // A part of the other system is already where it belongs.
+    if root.is_some_and(|root| real.starts_with(root)) {
+        return Ok(());
+    }
     // What is in a directory that is another one inside needs a place there.
     if let Some(own) = replaced.inside(&real) {
         make_place(&own, real.is_dir())
             .and_then(|()| sandbox.replace(&own, &real))
             .map_err(failed(place))?;
+    } else if let Some(root) = root {
+        let cover = within(root, &real);
+        if !cover.exists() {
+            let place = place.display();
+            return Err(format!("{place}: the other system has no place for this"));
+        }
+        sandbox.replace(&cover, &real).map_err(failed(place))?;
     }
     Ok(())
 }
 
+/// The path that something has in another system.
+fn within(root: &Path, place: &Path) -> PathBuf {
+    root.join(place.strip_prefix("/").unwrap_or(place))
+}
+
+/// Shows what every system needs of this one in another.
+fn furnish(sandbox: &Sandbox, root: &Path) -> Result<()> {
+    allow(sandbox, root, READ | RUN).map_err(failed(root))?;
+    allow(sandbox, Path::new("/proc"), READ).map_err(failed(Path::new("/proc")))?;
+    for place in ["/proc", "/dev"].map(Path::new) {
+        let cover = within(root, place);
+        if place.exists() && cover.exists() {
+            sandbox.replace(&cover, place).map_err(failed(place))?;
+        }
+    }
+    sandbox.set_root(root).map_err(failed(root))
+}
+
 fn prepare(wanted: &Wanted, replaced: &Replaced, layer: Option<&Layer>) -> Result<Sandbox> {
     let sandbox = Sandbox::new().map_err(|err| describe(&err))?;
-    let usual = SYSTEM.iter().map(|place| (*place, READ | RUN));
+    let root = wanted.root.as_deref();
+    let system = if root.is_some() { &[][..] } else { &SYSTEM[..] };
+    let usual = system.iter().map(|place| (*place, READ | RUN));
     let usual = usual.chain(DEVICES.iter().map(|place| (*place, READ | WRITE)));
     let usual = usual.chain(SECRETS.iter().map(|place| (*place, 0)));
     let usual = usual.map(|(place, rights)| (place, allow(&sandbox, Path::new(place), rights)));
@@ -433,14 +524,27 @@ fn prepare(wanted: &Wanted, replaced: &Replaced, layer: Option<&Layer>) -> Resul
         }
     }
     let all = READ | WRITE | RUN;
-    for (place, own) in &replaced.0 {
+    if let Some(root) = root {
+        furnish(&sandbox, root)?;
+    }
+    for (index, (place, own)) in replaced.0.iter().enumerate() {
+        // It can be in one of the others, and otherwise it is where the system has it.
+        let above = Replaced(replaced.0[index + 1..].to_vec());
+        let covered = match (above.inside(place), root) {
+            (Some(covered), _) => {
+                make_place(&covered, true).map_err(failed(place))?;
+                covered
+            }
+            (None, Some(root)) => within(root, place),
+            (None, None) => place.clone(),
+        };
         sandbox
-            .replace(place, own)
+            .replace(&covered, own)
             .and_then(|()| sandbox.allow(own, all, true))
             .map_err(failed(place))?;
     }
     for (place, rights) in &wanted.paths {
-        give(&sandbox, replaced, place, *rights)?;
+        give(&sandbox, root, replaced, place, *rights)?;
     }
     if wanted.has_requests {
         let place = Path::new("/run/requests.sock");
@@ -507,7 +611,12 @@ fn is_visible(wanted: &Wanted, replaced: &Replaced, place: &Path) -> bool {
     if replaced.0.iter().any(|(covered, _)| covered == place) {
         return true;
     }
-    let usual = SYSTEM.iter().map(|place| (PathBuf::from(place), READ));
+    let system = if wanted.root.is_some() {
+        &[][..]
+    } else {
+        &SYSTEM[..]
+    };
+    let usual = system.iter().map(|place| (PathBuf::from(place), READ));
     let given = wanted.paths.iter();
     let given = given.filter_map(|(path, rights)| Some((fs::canonicalize(path).ok()?, *rights)));
     // The nearest rule counts, and the last one of these.
@@ -643,7 +752,7 @@ fn find_layer(wanted: &mut Wanted) -> Result<Option<Layer>> {
 }
 
 /// The directories that the command does not get, but others in the place of them.
-fn replaced(wanted: &Wanted) -> Vec<(&'static str, PathBuf)> {
+fn replaced(wanted: &Wanted) -> Vec<Replacement> {
     let given = wanted.paths.iter().filter(|(_, rights)| *rights != 0);
     let given: Vec<_> = given
         .filter_map(|(place, _)| fs::canonicalize(place).ok())
@@ -655,10 +764,26 @@ fn replaced(wanted: &Wanted) -> Vec<(&'static str, PathBuf)> {
         is_usual && !given.iter().any(|place| home.starts_with(place))
     });
     let common = Some(common).filter(|common| !given.contains(common));
-    let all = [("tmp", common), ("home", home)];
-    all.into_iter()
-        .filter_map(|(name, real)| Some((name, real?)))
-        .collect()
+    let new = |real: PathBuf| Replacement { real, own: None };
+    let mut all: Vec<_> = common.map(new).into_iter().collect();
+    all.extend(home.map(|real| Replacement {
+        real,
+        own: wanted.home.clone(),
+    }));
+    if let Some(root) = &wanted.root {
+        // The directories above the home and what is given, and not what this system has there.
+        let is_there = |place: &&Path| within(root, place).is_dir();
+        let places = PLACES.map(Path::new).into_iter().filter(is_there);
+        let places = places.filter(|place| !all.iter().any(|known| known.real == *place));
+        let places: Vec<_> = places.map(PathBuf::from).collect();
+        all.extend(places.into_iter().map(new));
+        let others = NAMES.map(Path::new).into_iter();
+        let others = others.filter(|place| place.is_file() && within(root, place).is_file());
+        all.extend(others.map(PathBuf::from).map(new));
+        let run = Path::new("/run");
+        all.extend(within(root, run).is_dir().then(|| new(run.into())));
+    }
+    all
 }
 
 /// What lets the programs use a model.
@@ -727,6 +852,9 @@ fn command(wanted: &Wanted, replaced: &Replaced, sandbox: &Sandbox) -> Result<Co
     if replaced.inside(Path::new(COMMON)).is_some() {
         command.env("TMPDIR", COMMON);
     }
+    if wanted.root.is_some() {
+        command.env("PATH", PATH).env("SHELL", "/bin/sh");
+    }
     for (name, _) in env::vars_os() {
         if is_secret(&name) && !wanted.variables.contains(&name) {
             command.env_remove(name);
@@ -772,7 +900,7 @@ fn run(mut wanted: Wanted) -> Result<u8> {
     }
     let layer = find_layer(&mut wanted)?;
     let wanted = &wanted;
-    let temporary = Temporary::new(&replaced(wanted))?;
+    let temporary = Temporary::new(replaced(wanted))?;
     let sandbox = prepare(wanted, &temporary.own, layer.as_ref())?;
     let pass = match &wanted.model {
         Some(model) => Some(Pass::new(model, wanted, &sandbox)?),

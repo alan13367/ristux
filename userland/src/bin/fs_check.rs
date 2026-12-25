@@ -24,6 +24,7 @@ const ENOENT: isize = -2;
 const EBADF: isize = -9;
 const EAGAIN: isize = -11;
 const EACCES: isize = -13;
+const ENXIO: isize = -6;
 const EBUSY: isize = -16;
 const EEXIST: isize = -17;
 const EXDEV: isize = -18;
@@ -742,6 +743,55 @@ fn mappings(checks: &mut Checks) {
     let _ = (sys::close(fd), one(sys::unlink, "map"));
 }
 
+/// Goes through a file as `cp` does, which copies only what is not in a hole.
+fn find_holes(checks: &mut Checks, fd: i32, expected: &[u8]) {
+    const DATA: usize = 3;
+    const HOLE: usize = 4;
+    let len = expected.len() as isize;
+    let seek = |fd: i32, place: isize, whence| sys::lseek(fd, place as usize, whence);
+    let (mut place, mut parts, mut held) = (0, 0, 0);
+    let mut holes_are_empty = true;
+    loop {
+        let start = seek(fd, place, DATA);
+        let is_last = start == ENXIO;
+        let next = if is_last { len } else { start };
+        let Some(hole) = expected.get(place as usize..next as usize) else {
+            break;
+        };
+        holes_are_empty &= hole.iter().all(|byte| *byte == 0);
+        if is_last {
+            break;
+        }
+        place = seek(fd, start, HOLE);
+        if place <= start {
+            break;
+        }
+        held += place - start;
+        parts += 1;
+    }
+    checks.that("nothing is in the holes", holes_are_empty);
+    checks.that("there are several parts", parts >= 2);
+    checks.that("and real holes", held < len - 600_000);
+    checks.is("the position", seek(fd, 100_000, DATA), seek(fd, 0, 1));
+    checks.is("in a hole", seek(fd, 100_001, HOLE), 100_001);
+    checks.is("a hole behind the end", seek(fd, len, HOLE), ENXIO);
+    checks.is("data before the start", seek(fd, -1, DATA), ENXIO);
+    checks.is("no such way", seek(fd, 0, 5), EINVAL);
+    let directory = open(".", RDONLY);
+    checks.is("not in a directory", seek(directory, 0, DATA), EINVAL);
+    let _ = sys::close(directory);
+
+    let fd = open("hole", RDWR | CREATE | TRUNCATE);
+    checks.is("a file without data", sys::ftruncate(fd, 1 << 33), 0);
+    checks.is("has none", seek(fd, 5, DATA), ENXIO);
+    checks.is("only a hole", seek(fd, 5, HOLE), 5);
+    checks.is("write far behind", sys::pwrite64(fd, b"x", 5 << 30), 1);
+    checks.is("is found", seek(fd, 5, DATA), 5 << 30);
+    let end = seek(fd, 5 << 30, HOLE) - (5 << 30);
+    checks.that("and its end", (1..=4096).contains(&end));
+    let _ = (sys::close(fd), one(sys::unlink, "hole"));
+}
+
 /// Space that is reserved, and holes.
 fn space(checks: &mut Checks) {
     const KEEP_SIZE: i32 = 1;
@@ -780,6 +830,7 @@ fn space(checks: &mut Checks) {
     let found = fstat(fd);
     checks.that("the size stays", found.size == LEN as u64);
     checks.that("the space is free", found.sectors < sectors(LEN - 600_000));
+    find_holes(checks, fd, &expected);
     let far = sys::fallocate(fd, HOLE, LEN as i64 - 10, 1 << 40);
     checks.is("a hole behind the end", far, 0);
     checks.is("fill the holes", sys::fallocate(fd, 0, 0, LEN as i64), 0);

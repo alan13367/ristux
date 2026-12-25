@@ -209,6 +209,8 @@ pub enum VfsError {
     OutOfMemory,
     BrokenPipe,
     NotSeekable,
+    /// There is nothing more to find in a file.
+    NoMoreData,
     CrossDevice,
     ReadOnly,
     Busy,
@@ -262,6 +264,7 @@ impl fmt::Display for VfsError {
             Self::OutOfMemory => "out of memory",
             Self::BrokenPipe => "broken pipe",
             Self::NotSeekable => "illegal seek",
+            Self::NoMoreData => "no more data",
             Self::CrossDevice => "not on the same filesystem",
             Self::ReadOnly => "read-only filesystem",
             Self::Busy => "in use",

@@ -26,6 +26,9 @@ ISO_IMAGE := build/ristux.iso
 RUN_ISO_DIR := build/run-iso
 RUN_ISO_IMAGE := build/ristux-run.iso
 DISK_IMAGE := build/disk.img
+# The same system with more room, for `make run`. Changes to it stay until the system is built again.
+RUN_DISK_IMAGE := build/ristux-run.img
+RUN_DISK_SIZE ?= 17179869184
 INSTALLER_ISO_DIR := build/installer-iso
 LIVE_IMAGE := build/installer/root.img
 INSTALLER_ISO_IMAGE := build/ristux-installer.iso
@@ -283,6 +286,9 @@ $(DISK_IMAGE): $(ISO_KERNEL) $(USERLAND_RS_STAMP) $(INSTALLED_BOOT_INITRD) $(EXT
 
 disk rootfs: $(DISK_IMAGE)
 
+$(RUN_DISK_IMAGE): $(VM_DISK_BUILDER) $(DISK_IMAGE)
+	$(VM_DISK_BUILDER) --volume $@ $(RUN_DISK_SIZE) $(DISK_IMAGE)
+
 $(GRUB_BOOT_IMG):
 	@test -n "$(GRUB_BIOS_DIR)" || { echo "GRUB i386-pc boot.img not found; set GRUB_BIOS_DIR" >&2; exit 1; }
 	mkdir -p $(@D)
@@ -364,18 +370,18 @@ vm-image: $(VM_IMAGE)
 vm-qcow2: $(VM_IMAGE)
 	$(QEMU_IMG) convert -f raw -O qcow2 $(VM_IMAGE) $(VM_QCOW2_IMAGE)
 
-run: run-iso disk
-	QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" QEMU_DISPLAY="$(QEMU_DISPLAY)" QEMU_KEYMAP="$(QEMU_KEYMAP)" QEMU_WINDOW_BOUNDS="$(QEMU_WINDOW_BOUNDS)" QEMU_WINDOW_TITLE="$(QEMU_WINDOW_TITLE)" ISO_IMAGE="$(RUN_ISO_IMAGE)" DISK_IMAGE="$(DISK_IMAGE)" scripts/run_qemu_display.sh
+run: run-iso $(RUN_DISK_IMAGE)
+	QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" QEMU_DISPLAY="$(QEMU_DISPLAY)" QEMU_KEYMAP="$(QEMU_KEYMAP)" QEMU_WINDOW_BOUNDS="$(QEMU_WINDOW_BOUNDS)" QEMU_WINDOW_TITLE="$(QEMU_WINDOW_TITLE)" ISO_IMAGE="$(RUN_ISO_IMAGE)" DISK_IMAGE="$(RUN_DISK_IMAGE)" scripts/run_qemu_display.sh
 
 # Starts a disk that the installer wrote. Changes to it stay.
 run-installed:
 	QEMU="$(QEMU)" QEMU_FLAGS="$(QEMU_FLAGS)" QEMU_DISPLAY="$(QEMU_DISPLAY)" QEMU_KEYMAP="$(QEMU_KEYMAP)" QEMU_WINDOW_BOUNDS="$(QEMU_WINDOW_BOUNDS)" QEMU_WINDOW_TITLE="$(QEMU_WINDOW_TITLE)" ISO_IMAGE= DISK_IMAGE="$(INSTALLED_DISK)" scripts/run_qemu_display.sh
 
-run-headless: run-iso
-	ISO_IMAGE="$(RUN_ISO_IMAGE)" scripts/run_qemu.sh --headless
+run-headless: run-iso $(RUN_DISK_IMAGE)
+	ISO_IMAGE="$(RUN_ISO_IMAGE)" DISK_IMAGE="$(RUN_DISK_IMAGE)" scripts/run_qemu.sh --headless
 
-run-ssh: run-iso disk
-	ISO_IMAGE="$(RUN_ISO_IMAGE)" scripts/run_qemu.sh --headless --ssh-forward=10022
+run-ssh: run-iso $(RUN_DISK_IMAGE)
+	ISO_IMAGE="$(RUN_ISO_IMAGE)" DISK_IMAGE="$(RUN_DISK_IMAGE)" scripts/run_qemu.sh --headless --ssh-forward=10022
 
 smoke:
 	scripts/smoke_test.sh

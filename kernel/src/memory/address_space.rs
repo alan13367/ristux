@@ -15,8 +15,9 @@ use super::{
 };
 use crate::{fs::MappedFile, security::sandbox::Place, sync::spinlock::SpinLock};
 
-/// Programs can use the addresses from here to `USER_END`.
-const USER_START: usize = 0x4000_0000;
+/// Programs can use the addresses from here to `USER_END`. As on Linux, those before it stay
+/// empty, so that wrong pointers do not lead anywhere.
+const USER_START: usize = 0x1_0000;
 /// The last page is left out, because some CPUs get confused when a program makes a
 /// system call right at the end of its half of the address space.
 pub const USER_END: usize = 0x7fff_ffff_f000;
@@ -45,18 +46,24 @@ pub enum UserProtection {
     ReadOnly,
     ReadExecute,
     ReadWrite,
+    /// Only for programs that write their own code while they run, and were made for Linux.
+    Everything,
 }
 
 impl UserProtection {
     pub const fn allows_write(self) -> bool {
-        matches!(self, Self::ReadWrite)
+        matches!(self, Self::ReadWrite | Self::Everything)
+    }
+
+    pub const fn allows_execute(self) -> bool {
+        matches!(self, Self::ReadExecute | Self::Everything)
     }
 
     const fn allows(self, access: UserAccess) -> bool {
         match access {
             UserAccess::Read => !matches!(self, Self::None),
-            UserAccess::Write => matches!(self, Self::ReadWrite),
-            UserAccess::Execute => matches!(self, Self::ReadExecute),
+            UserAccess::Write => self.allows_write(),
+            UserAccess::Execute => self.allows_execute(),
         }
     }
 
@@ -64,9 +71,8 @@ impl UserProtection {
     fn page_flags(self, is_own: bool) -> PageFlags {
         match self {
             Self::None => PageFlags::user_no_access(),
-            Self::ReadExecute => PageFlags::user_readable(true),
-            Self::ReadWrite if is_own => PageFlags::user_writable(),
-            Self::ReadOnly | Self::ReadWrite => PageFlags::user_readable(false),
+            _ if is_own && self.allows_write() => PageFlags::user_writable(self.allows_execute()),
+            _ => PageFlags::user_readable(self.allows_execute()),
         }
     }
 }
@@ -357,6 +363,8 @@ pub struct AddressSpace {
     pub limits: MemoryLimits,
     /// The sandbox for which new pages count.
     pub sandbox: Place,
+    /// Whether memory can be writable and executable at the same time.
+    pub allows_new_code: bool,
     /// How many pages it has now, also those that others have too.
     resident: usize,
     /// What was behind regions that are gone. Closing a file takes the lock of the file
@@ -395,6 +403,7 @@ impl AddressSpace {
             stack_start: USER_STACK_TOP,
             limits: MemoryLimits::NONE,
             sandbox: 0,
+            allows_new_code: false,
             resident: 0,
             removed: Vec::new(),
         })
@@ -563,7 +572,7 @@ impl AddressSpace {
     }
 
     /// The first gap that is large enough.
-    fn find_gap(&self, len: usize) -> Option<usize> {
+    pub fn find_gap(&self, len: usize) -> Option<usize> {
         let mut start = MMAP_START;
         for region in &self.regions[self.first_after(MMAP_START)..] {
             if region.start.saturating_sub(start) >= len {
@@ -1044,6 +1053,7 @@ impl AddressSpace {
     /// Makes an existing page writable. Returns false if it has to be read again.
     fn make_writable(&mut self, addr: usize) -> Result<bool, PagingError> {
         let region = self.region_at(addr).ok_or(PagingError::NotMapped)?;
+        let flags = region.protection.page_flags(true);
         if let Backing::File {
             file,
             offset,
@@ -1055,20 +1065,18 @@ impl AddressSpace {
                 return Ok(false);
             }
             let entry = self.entry(addr).ok_or(PagingError::NotMapped)?;
-            let flags = UserProtection::ReadWrite.page_flags(true);
             *entry = flags.entry(paging::frame_of(*entry));
             // CPUs that still know the old entry only fault once more.
             paging::flush(addr);
             return Ok(true);
         }
-        self.make_own(addr)?;
+        self.make_own(addr, flags)?;
         Ok(true)
     }
 
     /// Gives this program its own copy of a page, if it does not have the only one.
-    fn make_own(&mut self, addr: usize) -> Result<(), PagingError> {
+    fn make_own(&mut self, addr: usize, flags: PageFlags) -> Result<(), PagingError> {
         let entry = self.entry(addr).ok_or(PagingError::NotMapped)?;
-        let flags = UserProtection::ReadWrite.page_flags(true);
         // SAFETY: the entry has this reference. It gets it back, or a new one.
         let old = unsafe { Page::from_frame(paging::frame_of(*entry)) };
         if old.is_only_one() {
@@ -1191,6 +1199,7 @@ impl AddressSpace {
         copy.heap_break = self.heap_break;
         copy.stack_start = self.stack_start;
         copy.limits = self.limits;
+        copy.allows_new_code = self.allows_new_code;
         copy.sandbox = self.sandbox;
         copy.reserve_regions(self.regions.len())?;
         for region in &self.regions {
@@ -1428,7 +1437,7 @@ fn test_pages() {
         assert_eq!(space.prepare(huge, 1, UserAccess::Write).is_ok(), can_write);
         assert_eq!(read_number(&mut space, huge), Ok(0xaaa1));
         let can_run = flags(&space).is_some_and(|flags| flags & paging::NX_FLAG == 0);
-        assert!(!paging::nx_enabled() || can_run == (kind == UserProtection::ReadExecute));
+        assert!(!paging::nx_enabled() || can_run == kind.allows_execute());
     }
     assert_eq!(flags(&space), writable);
     space

@@ -7,7 +7,7 @@ use crate::{
     process::{ForegroundError, Pid, TerminalUse},
     sched::{self, Event},
     signal::Signal,
-    tty::{self, Discipline, TERMIOS_SIZE, WINDOW_SIZE},
+    tty::{self, Discipline, OLD_TERMIOS_SIZE, TERMIOS_SIZE, WINDOW_SIZE},
 };
 
 const TCGETS: u64 = 0x5401;
@@ -27,6 +27,10 @@ const TIOCNOTTY: u64 = 0x5422;
 const TIOCGSID: u64 = 0x5429;
 const TIOCGPTN: u64 = 0x8004_5430;
 const TIOCSPTLCK: u64 = 0x4004_5431;
+const TCGETS2: u64 = 0x802c_542a;
+const TCSETS2: u64 = 0x402c_542b;
+const TCSETSW2: u64 = 0x402c_542c;
+const TCSETSF2: u64 = 0x402c_542d;
 const VT_OPENQRY: u64 = 0x5600;
 const VT_GETSTATE: u64 = 0x5603;
 const VT_ACTIVATE: u64 = 0x5606;
@@ -37,8 +41,15 @@ pub(super) fn ioctl(file: &File, request: u64, argp: usize) -> Option<Result<u64
     let terminal = file.terminal()?;
     let result = match request {
         TCGETS => with(file, |terminal| terminal.termios())
+            .and_then(|termios| write_bytes(argp, &termios[..OLD_TERMIOS_SIZE])),
+        TCGETS2 => with(file, |terminal| terminal.termios())
             .and_then(|termios| write_bytes(argp, &termios)),
-        TCSETS | TCSETSW | TCSETSF => set_settings(file, terminal, argp, request == TCSETSF),
+        TCSETS | TCSETSW | TCSETSF => uaccess::read_array::<OLD_TERMIOS_SIZE>(argp)
+            .map_err(i64::from)
+            .and_then(|new| set_settings(file, terminal, &new, request == TCSETSF)),
+        TCSETS2 | TCSETSW2 | TCSETSF2 => uaccess::read_array::<TERMIOS_SIZE>(argp)
+            .map_err(i64::from)
+            .and_then(|new| set_settings(file, terminal, &new, request == TCSETSF2)),
         // Output never waits here, so there is nothing to finish.
         TCSBRK => with(file, |_| 0),
         TCFLSH => flush(file, terminal, argp),
@@ -160,17 +171,19 @@ fn change<T>(
     result.and_then(|result| result).map_err(files::errno)
 }
 
+/// Changes the settings to `new`, and keeps what that does not have.
 fn set_settings(
     file: &File,
     terminal: Terminal,
-    argp: usize,
+    new: &[u8],
     forgets_input: bool,
 ) -> Result<u64, i64> {
-    let termios = uaccess::read_array::<TERMIOS_SIZE>(argp)?;
     change(file, terminal, |terminal| {
         if forgets_input {
             terminal.flush();
         }
+        let mut termios = terminal.termios();
+        termios[..new.len()].copy_from_slice(new);
         terminal.set_termios(&termios);
         0
     })

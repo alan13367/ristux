@@ -88,6 +88,7 @@ known problems are in `docs/roadmap.md`. The special strength is to be coding ag
 - `scripts/make_icons.py` makes `programs/drawing/src/icons.rs`. Add names there, not in the file.
 - `scripts/make_keyboard_layouts.py` makes `keyboard/src/layouts.rs` and `userland/src/keyboards.rs`. Change the script, not these files.
 - The lists in `rootfs/testdata/commands/` say what Linux does. Record them on Debian, never on Ristux.
+- `docs/linux.md` says how programs that were compiled for Linux run. `process/image.rs` tells them from our own, which start differently; `sys_check` checks both. `linux` gets and runs them; `scripts/quick_fixture.sh sandboxes` checks it.
 - `docs/ssh.md` holds the design of the SSH programs. What reads data of strangers runs in `sshd --protocol`, which may not get more rights; `sshd --connection` decides, and must not trust what the other one says.
 - `docs/services.md` holds the design of `systemctl`. A program that runs in the background gets a unit in `rootfs/share/systemd/`; `init` starts nothing else.
 - `docs/drivers.md` and `docs/installer.md` hold the design of the drivers and of the installer, and the order of the work.

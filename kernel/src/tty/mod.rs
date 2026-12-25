@@ -8,7 +8,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
-pub use discipline::{Discipline, Input, ReadOutcome, TERMIOS_SIZE, WINDOW_SIZE};
+pub use discipline::{Discipline, Input, OLD_TERMIOS_SIZE, ReadOutcome, TERMIOS_SIZE, WINDOW_SIZE};
 pub use ristux_keyboard::Layout;
 use ristux_keyboard::{Keyboard, Typed};
 

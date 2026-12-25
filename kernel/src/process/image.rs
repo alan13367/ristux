@@ -1,10 +1,11 @@
 //! Turns the file of a program into memory that is ready to run.
 
 use alloc::{string::String, sync::Arc, vec::Vec};
-use core::ops::Range;
+use core::{arch::x86_64::__cpuid, ops::Range};
 
 use super::{Memory, Unusable, limits::Limits};
 use crate::{
+    entropy,
     fs::{self, At, MappedFile, VfsError},
     memory::{
         address_space::{
@@ -102,10 +103,19 @@ impl From<VfsError> for ExecError {
     }
 }
 
+/// Where programs go that can be anywhere. There is a lot of room for the heap behind them.
+const MOVABLE_PROGRAM: usize = 0x0800_0000_0000;
+/// Programs for Ristux are never below this address, and those for Linux usually are.
+const FIRST_OWN_ADDRESS: usize = 0x4000_0000;
+/// The longest path of a program that loads others.
+const MAX_INTERPRETER_LEN: usize = 4096;
+
 /// What the registers of the program must contain at its start.
 #[derive(Clone, Copy)]
 pub struct Start {
     pub entry: u64,
+    /// It finds everything on the stack, and not in registers.
+    pub is_for_linux: bool,
     pub stack_top: usize,
     pub argc: usize,
     pub argv_ptr: usize,
@@ -113,10 +123,18 @@ pub struct Start {
 }
 
 struct StackSetup {
-    stack_top: usize,
-    argc: usize,
+    top: usize,
     argv_ptr: usize,
     envp_ptr: usize,
+}
+
+/// What a program can learn about itself from the end of its stack.
+struct Facts {
+    table: usize,
+    entry_len: usize,
+    entry_count: usize,
+    interpreter_base: usize,
+    entry: usize,
 }
 
 /// What `/proc` says about the program that a process runs.
@@ -207,7 +225,20 @@ pub fn load(
     if let Some(sandbox) = credentials.sandbox {
         memory.join(sandbox.place());
     }
-    let start = fill(&memory, &file, &args, env, limits.stack_len())?;
+    let start = fill(
+        &memory,
+        &file,
+        &Given {
+            place: At {
+                path: &path,
+                ..program
+            },
+            args: &args,
+            env,
+            credentials,
+            stack_len: limits.stack_len(),
+        },
+    )?;
     Ok(Image {
         // A script has its own name, and not that of the program that runs it.
         name: short_name(program.path),
@@ -222,42 +253,149 @@ pub fn load(
     })
 }
 
-fn fill(
-    memory: &Memory,
-    file: &Arc<MappedFile>,
-    args: &[String],
-    env: &[String],
+/// What a program gets from the one that starts it.
+struct Given<'a> {
+    /// The file that is loaded, which is not the script that names it.
+    place: At<'a>,
+    args: &'a [String],
+    env: &'a [String],
+    credentials: Credentials,
     stack_len: usize,
-) -> Result<Start, ExecError> {
-    let mut header = [0; elf::HEADER_LEN];
-    read_exactly(file, 0, &mut header)?;
-    let header = elf::Header::parse(&header)?;
-    let mut table = Vec::new();
-    table
-        .try_reserve_exact(header.table_len)
-        .map_err(|_| ExecError::OutOfMemory)?;
-    table.resize(header.table_len, 0);
-    read_exactly(file, header.table_offset, &mut table)?;
-    let file_size = file.size()?;
-    let mut end = 0;
-    for segment in header.segments(&table) {
-        let segment = segment?;
-        // Otherwise the program would fail later, when it uses what is missing.
-        if (segment.file_offset + segment.file_len) as u64 > file_size {
+}
+
+/// The headers of a file, and what follows from them.
+struct Headers {
+    header: elf::Header,
+    table: Vec<u8>,
+}
+
+impl Headers {
+    fn read(file: &MappedFile) -> Result<Self, ExecError> {
+        let mut start = [0; elf::HEADER_LEN];
+        read_exactly(file, 0, &mut start)?;
+        let header = elf::Header::parse(&start)?;
+        let mut table = Vec::new();
+        table
+            .try_reserve_exact(header.table_len)
+            .map_err(|_| ExecError::OutOfMemory)?;
+        table.resize(header.table_len, 0);
+        read_exactly(file, header.table_offset, &mut table)?;
+        Ok(Self { header, table })
+    }
+
+    /// The first address, and the one after the last.
+    fn range(&self) -> Result<Range<usize>, ExecError> {
+        let mut range = usize::MAX..0;
+        for segment in self.header.segments(&self.table) {
+            let segment = segment?;
+            range.start = range.start.min(segment.addr);
+            range.end = range.end.max(segment.addr + segment.mem_len);
+        }
+        if range.is_empty() {
             return Err(ExecError::InvalidImage);
         }
-        map_segment(memory, file, &segment)?;
-        end = end.max(segment.addr + segment.mem_len);
+        Ok(range)
     }
+
+    /// The program that has to load this one, if it uses libraries.
+    fn interpreter(&self, file: &MappedFile) -> Result<Option<String>, ExecError> {
+        let Some((offset, len)) = self.header.interpreter(&self.table) else {
+            return Ok(None);
+        };
+        if len > MAX_INTERPRETER_LEN {
+            return Err(ExecError::InvalidImage);
+        }
+        let mut path = Vec::new();
+        path.try_reserve_exact(len)
+            .map_err(|_| ExecError::OutOfMemory)?;
+        path.resize(len, 0);
+        read_exactly(file, offset, &mut path)?;
+        let path = path.strip_suffix(&[0]).ok_or(ExecError::InvalidImage)?;
+        let path = core::str::from_utf8(path).map_err(|_| ExecError::InvalidImage)?;
+        try_exec_string(path).map(Some)
+    }
+
+    /// Loads all segments, `base` further up than they say and not after `most`. Returns where
+    /// they end, and where the table of segments is.
+    fn load(
+        &self,
+        memory: &Memory,
+        file: &Arc<MappedFile>,
+        base: usize,
+        most: usize,
+    ) -> Result<(usize, usize), ExecError> {
+        let file_size = file.size()?;
+        let (mut end, mut table) = (0, 0);
+        for segment in self.header.segments(&self.table) {
+            let segment = segment?.moved(base)?;
+            // Otherwise the program would fail later, when it uses what is missing.
+            if (segment.file_offset + segment.file_len) as u64 > file_size {
+                return Err(ExecError::InvalidImage);
+            }
+            map_segment(memory, file, &segment, most)?;
+            end = end.max(segment.addr + segment.mem_len);
+            let offset = self.header.table_offset as usize;
+            if (segment.file_offset..segment.file_offset + segment.file_len).contains(&offset) {
+                table = segment.addr + (offset - segment.file_offset);
+            }
+        }
+        Ok((end, table))
+    }
+}
+
+/// Puts a program into new memory, with the one that loads its libraries if it needs that.
+fn fill(memory: &Memory, file: &Arc<MappedFile>, given: &Given) -> Result<Start, ExecError> {
+    let headers = Headers::read(file)?;
+    let range = headers.range()?;
+    let interpreter = headers.interpreter(file)?;
+    let is_movable = headers.header.is_movable;
+    let is_for_linux = is_movable || interpreter.is_some() || range.start < FIRST_OWN_ADDRESS;
+    memory.change(|space| space.allows_new_code = is_for_linux);
+    let base = if is_movable { MOVABLE_PROGRAM } else { 0 };
+    let (end, table) = headers.load(memory, file, base, MMAP_START)?;
     memory.change(|space| space.start_heap_after(end));
-    map_syscall_trampoline(memory)?;
+
+    let own_entry = headers.header.entry.wrapping_add(base);
+    let mut entry = own_entry;
+    let mut interpreter_base = 0;
+    if let Some(path) = interpreter {
+        let place = At {
+            path: &path,
+            ..given.place
+        };
+        let (_, file) = fs::open_program(place, given.credentials)?;
+        let headers = Headers::read(&file)?;
+        if headers.header.is_movable {
+            let len = headers.range()?.end;
+            let gap = memory.change(|space| Ok::<_, PagingError>(space.find_gap(len)))?;
+            interpreter_base = gap.ok_or(ExecError::InvalidImage)?;
+        }
+        headers.load(memory, &file, interpreter_base, usize::MAX)?;
+        entry = headers.header.entry.wrapping_add(interpreter_base);
+    }
+    if !is_for_linux {
+        map_syscall_trampoline(memory)?;
+    }
     // Without any segment, there is nothing at this address either.
-    memory.prepare(header.entry, 1, UserAccess::Execute)?;
-    let stack = set_up_stack(memory, args, env, stack_len)?;
+    memory.prepare(entry, 1, UserAccess::Execute)?;
+    let facts = Facts {
+        table,
+        entry_len: headers.header.entry_len,
+        entry_count: headers.header.table_len / headers.header.entry_len,
+        interpreter_base,
+        entry: own_entry,
+    };
+    let stack = set_up_stack(memory, given, &facts)?;
     Ok(Start {
-        entry: header.entry as u64,
-        stack_top: stack.stack_top,
-        argc: stack.argc,
+        entry: entry as u64,
+        is_for_linux,
+        // Our own programs begin like a function that was called.
+        stack_top: if is_for_linux {
+            stack.top
+        } else {
+            stack.top - size_of::<usize>()
+        },
+        argc: given.args.len(),
         argv_ptr: stack.argv_ptr,
         envp_ptr: stack.envp_ptr,
     })
@@ -359,62 +497,104 @@ fn parse_shebang(
     Ok(Some((try_exec_string(interpreter)?, script_args)))
 }
 
-fn set_up_stack(
-    memory: &Memory,
-    args: &[String],
-    env: &[String],
-    stack_len: usize,
-) -> Result<StackSetup, ExecError> {
-    let texts = args.iter().chain(env);
+/// Puts on the stack what Linux has there: the number of arguments, pointers to them and to the
+/// environment, and pairs of numbers with facts. The texts follow after that.
+fn set_up_stack(memory: &Memory, given: &Given, facts: &Facts) -> Result<StackSetup, ExecError> {
+    let texts = given.args.iter().chain(given.env);
     let bytes: usize = texts.map(|text| text.len() + 1 + size_of::<usize>()).sum();
     // As on Linux, the program keeps at least three quarters of its stack.
-    if bytes > MAX_ARGUMENT_BYTES.min(stack_len / 4) {
+    if bytes > MAX_ARGUMENT_BYTES.min(given.stack_len / 4) {
         return Err(ExecError::TooManyArguments);
     }
-    memory.change(|space| space.map_stack(stack_len))?;
+    memory.change(|space| space.map_stack(given.stack_len))?;
 
     let mut sp = USER_STACK_TOP;
-    let mut push_all = |texts: &[String]| {
-        let mut pointers = Vec::new();
-        pointers
-            .try_reserve_exact(texts.len())
-            .map_err(|_| ExecError::OutOfMemory)?;
-        for text in texts {
-            pointers.push(push_stack_string(memory, &mut sp, text)?);
-        }
-        Ok::<_, ExecError>(pointers)
-    };
-    let arg_ptrs = push_all(args)?;
-    let env_ptrs = push_all(env)?;
-    sp &= !0xf;
-    let envp_ptr = push_stack_pointers(memory, &mut sp, &env_ptrs)?;
-    let argv_ptr = push_stack_pointers(memory, &mut sp, &arg_ptrs)?;
+    let path = push_stack_string(memory, &mut sp, given.place.path)?;
+    let platform = push_stack_string(memory, &mut sp, "x86_64")?;
+    let mut random = [0; 16];
+    entropy::fill_random(&mut random);
+    sp -= random.len();
+    memory.write(sp, &random)?;
+    let random = sp;
 
-    sp = (sp & !0xf).checked_sub(8).ok_or(ExecError::OutOfMemory)?;
+    let facts = facts.pairs(&given.credentials, path, platform, random);
+    let mut words = Vec::new();
+    // The number of arguments, and a zero after each of the two lists.
+    let count = 3 + given.args.len() + given.env.len() + 2 * facts.len();
+    words
+        .try_reserve_exact(count)
+        .map_err(|_| ExecError::OutOfMemory)?;
+    words.push(given.args.len());
+    // The texts follow each other in this order, because programs that show another name in the
+    // list of processes write over all of them at once.
+    let texts = given.args.iter().chain(given.env);
+    sp -= texts.map(|text| text.len() + 1).sum::<usize>();
+    let mut place = sp;
+    for list in [given.args, given.env] {
+        for text in list {
+            // The byte after it is already zero, because the stack is new.
+            memory.write(place, text.as_bytes())?;
+            words.push(place);
+            place += text.len() + 1;
+        }
+        words.push(0);
+    }
+    words.extend(facts.into_iter().flatten());
+
+    let top = sp
+        .checked_sub(words.len() * size_of::<usize>())
+        .ok_or(ExecError::OutOfMemory)?
+        & !0xf;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(words.len() * size_of::<usize>())
+        .map_err(|_| ExecError::OutOfMemory)?;
+    bytes.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+    memory.write(top, &bytes)?;
+    let argv_ptr = top + size_of::<usize>();
     Ok(StackSetup {
-        stack_top: sp,
-        argc: args.len(),
+        top,
         argv_ptr,
-        envp_ptr,
+        envp_ptr: argv_ptr + (given.args.len() + 1) * size_of::<usize>(),
     })
 }
 
-/// Puts a list that ends with a null pointer on the stack.
-fn push_stack_pointers(
-    memory: &Memory,
-    sp: &mut usize,
-    pointers: &[usize],
-) -> Result<usize, ExecError> {
-    let bytes = (pointers.len() + 1) * size_of::<usize>();
-    *sp = sp.checked_sub(bytes).ok_or(ExecError::OutOfMemory)?;
-    let mut list = Vec::new();
-    list.try_reserve_exact(bytes)
-        .map_err(|_| ExecError::OutOfMemory)?;
-    for pointer in pointers.iter().chain(&[0]) {
-        list.extend_from_slice(&pointer.to_le_bytes());
+impl Facts {
+    /// With the numbers that Linux has for them, and a zero at the end.
+    fn pairs(
+        &self,
+        credentials: &Credentials,
+        path: usize,
+        platform: usize,
+        random: usize,
+    ) -> [[usize; 2]; 18] {
+        /// The unit of times in `/proc` and of `times`.
+        const TICKS_PER_SECOND: usize = 100;
+        let user = |id: u32| id as usize;
+        // Then the C library ignores variables that could make it run something else.
+        let has_more_rights =
+            credentials.euid != credentials.uid || credentials.egid != credentials.gid;
+        [
+            [3, self.table],
+            [4, self.entry_len],
+            [5, self.entry_count],
+            [6, FRAME_SIZE],
+            [7, self.interpreter_base],
+            [8, 0],
+            [9, self.entry],
+            [11, user(credentials.uid)],
+            [12, user(credentials.euid)],
+            [13, user(credentials.gid)],
+            [14, user(credentials.egid)],
+            [15, platform],
+            [16, __cpuid(1).edx as usize],
+            [17, TICKS_PER_SECOND],
+            [23, has_more_rights.into()],
+            [25, random],
+            [31, path],
+            [0, 0],
+        ]
     }
-    memory.write(*sp, &list)?;
-    Ok(*sp)
 }
 
 fn push_stack_string(memory: &Memory, sp: &mut usize, text: &str) -> Result<usize, ExecError> {
@@ -450,11 +630,13 @@ fn map_segment(
     memory: &Memory,
     file: &Arc<MappedFile>,
     segment: &Segment,
+    most: usize,
 ) -> Result<(), ExecError> {
     if segment.mem_len == 0 {
         return Ok(());
     }
     let protection = match (segment.is_writable, segment.is_executable) {
+        (true, true) if memory.change(|space| space.allows_new_code) => UserProtection::Everything,
         (true, true) => return Err(ExecError::InvalidImage),
         (true, false) => UserProtection::ReadWrite,
         (false, true) => UserProtection::ReadExecute,
@@ -465,7 +647,7 @@ fn map_segment(
     let file_end = segment.addr + segment.file_len;
     let zeros_start = paging::align_up(file_end, FRAME_SIZE);
     let end = paging::checked_align_up(segment.addr + segment.mem_len, FRAME_SIZE)
-        .filter(|end| *end <= MMAP_START)
+        .filter(|end| *end <= most)
         .ok_or(ExecError::InvalidImage)?;
     // Only whole pages of the file can be mapped, and what follows in the last one must be
     // overwritten with zeros.

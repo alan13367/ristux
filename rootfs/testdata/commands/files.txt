@@ -340,3 +340,10 @@ $ test fruits.txt -ef link.txt; echo $?; [ -h link.txt ] && echo link; [ -w / ] 
   1
   own
   empty
+
+# Holes, which are not copied as data, but are zeros for everyone who reads them.
+$ mkdir h; cd h; printf start > a; truncate -s 3M a; printf middle >> a; truncate -s 9M a; for how in auto always never; do cp --sparse=$how a b; cmp a b && stat -c %s b; done; cp a c; cat a | cmp - c; tar -cf t.tar a; mkdir u; tar -xf t.tar -C u; cmp a u/a; [ $(stat -c %b c) -lt 200 ] && echo small; cd ..; rm -r h
+  9437184
+  9437184
+  9437184
+  small

@@ -5,12 +5,15 @@ use alloc::{collections::VecDeque, vec::Vec};
 
 use crate::{fs::pipe, process::Pid, signal::Signal};
 
-pub const TERMIOS_SIZE: usize = 60;
+/// The settings as `struct termios2` of Linux. The C libraries have larger ones of their own.
+pub const TERMIOS_SIZE: usize = 44;
+/// How much of it `struct termios` has, which is everything but the speeds as numbers.
+pub const OLD_TERMIOS_SIZE: usize = 36;
 /// Rows, columns, and the size in pixels.
 pub const WINDOW_SIZE: usize = 8;
 /// Most bytes in the line that is being typed, and in those that wait for a reader.
 const CAPACITY: usize = 4096;
-const NCCS: usize = 32;
+const NCCS: usize = 19;
 
 const VINTR: usize = 0;
 const VQUIT: usize = 1;
@@ -36,8 +39,32 @@ const OPOST: u32 = 0x1;
 const ONLCR: u32 = 0x4;
 const CREAD: u32 = 0x80;
 const CS8: u32 = 0x30;
-/// The speed, which programs also look for here.
+/// The speed as a code: an index in `SPEEDS`, or in `HIGH_SPEEDS` with `HIGH_SPEED`.
+const CBAUD: u32 = 0x100f;
+const HIGH_SPEED: u32 = 0x1000;
 const B38400: u32 = 0xf;
+const SPEEDS: [u32; 16] = [
+    0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19_200, 38_400,
+];
+/// The first one stands for any other speed.
+const HIGH_SPEEDS: [Option<u32>; 16] = [
+    None,
+    Some(57_600),
+    Some(115_200),
+    Some(230_400),
+    Some(460_800),
+    Some(500_000),
+    Some(576_000),
+    Some(921_600),
+    Some(1_000_000),
+    Some(1_152_000),
+    Some(1_500_000),
+    Some(2_000_000),
+    Some(2_500_000),
+    Some(3_000_000),
+    Some(3_500_000),
+    Some(4_000_000),
+];
 const ISIG: u32 = 0x1;
 const ICANON: u32 = 0x2;
 const ECHO: u32 = 0x8;
@@ -104,8 +131,8 @@ impl Settings {
             (4, self.oflag),
             (8, self.cflag),
             (12, self.lflag),
-            (52, self.input_speed),
-            (56, self.output_speed),
+            (36, self.input_speed),
+            (40, self.output_speed),
         ];
         for (at, number) in numbers {
             out[at..at + 4].copy_from_slice(&number.to_le_bytes());
@@ -121,15 +148,22 @@ impl Settings {
         };
         let mut keys = [0; NCCS];
         keys.copy_from_slice(&bytes[17..17 + NCCS]);
+        let cflag = number(8);
+        let code = (cflag & CBAUD & !HIGH_SPEED) as usize;
+        let speed = if cflag & HIGH_SPEED == 0 {
+            Some(SPEEDS[code])
+        } else {
+            HIGH_SPEEDS[code]
+        };
         Self {
             iflag: number(0),
             oflag: number(4),
-            cflag: number(8),
+            cflag,
             lflag: number(12),
             line: bytes[16],
             keys,
-            input_speed: number(52),
-            output_speed: number(56),
+            input_speed: speed.unwrap_or(number(36)),
+            output_speed: speed.unwrap_or(number(40)),
         }
     }
 }

@@ -7,10 +7,7 @@ use core::fmt::Write;
 use super::{Cause, current_credentials, memory, with_current};
 use crate::{
     arch::x86_64::idt::TrapFrame,
-    memory::{
-        address_space::{Mapping, UserProtection},
-        uaccess,
-    },
+    memory::{address_space::Mapping, uaccess},
     security::sandbox::SandboxId,
     signal::Signal,
     sync::spinlock::SpinLock,
@@ -102,9 +99,8 @@ pub fn remember_crash(frame: &TrapFrame, signal: Signal, cause: Cause) {
 }
 
 fn code_at(mappings: &[Mapping], addr: usize) -> Option<&Mapping> {
-    let is_here = |mapping: &&Mapping| {
-        mapping.range.contains(&addr) && mapping.protection == UserProtection::ReadExecute
-    };
+    let is_here =
+        |mapping: &&Mapping| mapping.range.contains(&addr) && mapping.protection.allows_execute();
     mappings.iter().find(is_here)
 }
 

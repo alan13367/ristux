@@ -1,10 +1,10 @@
 # What to use instead of commands that are not here. The shell shows this after "command not
 # found". Each line has names, a tab, and the text.
-gcc cc clang g++ c++ tcc	There is no C compiler on Ristux. Rust programs are built with 'cargo' and 'rustc'.
-python python3 pip pip3	There is no Python on Ristux. Use 'bash', 'awk', and 'jq', or a Rust program.
-node npm npx yarn pnpm bun deno	There is no JavaScript on Ristux. Use 'bash', 'awk', and 'jq', or a Rust program.
-perl ruby php lua java go	This language is not on Ristux. Use 'bash', 'awk', and 'jq', or a Rust program.
-apt apt-get dpkg yum dnf rpm pacman apk brew snap	Ristux has no server for packages. 'pkg list' shows what is installed.
+gcc cc clang g++ c++ tcc	There is no C compiler on Ristux itself. Rust programs are built with 'cargo' and 'rustc'. For C, see 'linux --help': 'linux run gcc'.
+python python3 pip pip3	There is no Python on Ristux itself. Use 'bash', 'awk', and 'jq', or that of Linux: 'linux run python3', after 'sudo linux add alpine' and 'sudo linux install python3'.
+node npm npx yarn pnpm bun deno	There is no JavaScript on Ristux itself. Use that of Linux: 'linux run node', after 'sudo linux add alpine' and 'sudo linux install nodejs npm'.
+perl ruby php lua java go	This language is not on Ristux itself. Use 'bash', 'awk', and 'jq', or that of Linux. See 'linux --help'.
+apt apt-get dpkg yum dnf rpm pacman apk brew snap	Ristux has no server for packages. 'pkg list' shows what is installed. 'sudo linux install' gets programs that were made for Linux.
 docker podman	Use 'sandbox run' to run a command that reaches only what you give it.
 vim nvim nano emacs	Use 'edit FILE' to edit a file.
 wget	Use 'curl -O ADDRESS'.

@@ -39,7 +39,7 @@ brew install i686-elf-grub xorriso mtools qemu e2fsprogs
 
 ```sh
 make iso            # build/ristux.iso and everything in it
-make run            # build and run in a QEMU window
+make run            # build and run in a QEMU window; its disk is build/ristux-run.img
 make run-headless   # run without a window, with a serial log
 make run-ssh        # run headless; port 10022 of the host leads to the SSH server
 ```

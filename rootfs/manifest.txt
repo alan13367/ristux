@@ -24,6 +24,7 @@ file /bin/tcp testdata/proc-macro-smoke.sh
 file /bin/tcg testdata/cargo-git-smoke.sh
 file /bin/tcgs testdata/cargo-ssh-git-smoke.sh
 file /bin/sandbox_command_check testdata/sandbox.sh
+file /bin/linux_check testdata/linux.sh
 file /bin/documentation_check testdata/documentation.sh
 file /bin/models_check testdata/models.sh
 file /bin/requests_check testdata/requests.sh
@@ -176,6 +177,7 @@ link /bin/tree small
 link /bin/watch small
 file /bin/tar ../build/programs/out/tar
 file /bin/sandbox ../build/programs/out/sandbox
+file /bin/linux ../build/programs/out/linux
 file /bin/time ../build/programs/out/time
 file /bin/tput ../build/programs/out/tput
 link /bin/clear tput
@@ -318,6 +320,7 @@ file /usr/share/doc/ristux/commands.md ../docs/commands.md
 file /usr/share/doc/ristux/desktop.md ../docs/desktop.md
 file /usr/share/doc/ristux/drivers.md ../docs/drivers.md
 file /usr/share/doc/ristux/installer.md ../docs/installer.md
+file /usr/share/doc/ristux/linux.md ../docs/linux.md
 file /usr/share/doc/ristux/roadmap.md ../docs/roadmap.md
 file /usr/share/doc/ristux/services.md ../docs/services.md
 file /usr/share/doc/ristux/ssh.md ../docs/ssh.md
@@ -486,6 +489,7 @@ package ristux-setup 0.1.0 /bin/ristux-setup
 package small 0.1.0 /bin/small
 package tar 0.1.0 /bin/tar
 package sandbox 0.1.0 /bin/sandbox
+package linux 0.1.0 /bin/linux
 package time 0.1.0 /bin/time
 package tput 0.1.0 /bin/tput
 package which 0.1.0 /bin/which

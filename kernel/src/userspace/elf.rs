@@ -1,14 +1,17 @@
-//! Reads the headers of programs: statically linked 64-bit ELF files for x86-64.
+//! Reads the headers of programs: 64-bit ELF files for x86-64.
 
 const PT_LOAD: u32 = 1;
-/// A program that has fixed addresses, unlike an object file or a library.
+const PT_INTERP: u32 = 3;
+/// A program that has fixed addresses.
 const ET_EXEC: u16 = 2;
+/// One that can be anywhere, or a library, which looks the same.
+const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 0x3e;
 
 /// Bytes at the start of the file that `Header::parse` needs.
 pub const HEADER_LEN: usize = 64;
 /// The least that an entry of the table of segments has.
-const SEGMENT_LEN: usize = 56;
+pub const SEGMENT_LEN: usize = 56;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct InvalidElf;
@@ -19,7 +22,9 @@ pub struct Header {
     pub entry: usize,
     pub table_offset: u64,
     pub table_len: usize,
-    entry_len: usize,
+    pub entry_len: usize,
+    /// All addresses count from wherever the program is put.
+    pub is_movable: bool,
 }
 
 /// A part of the file that belongs into memory.
@@ -37,10 +42,10 @@ impl Header {
     pub fn parse(data: &[u8]) -> Result<Self, InvalidElf> {
         let is_known = data.starts_with(b"\x7fELF")
             && data.get(4..6) == Some(&[2, 1])
-            && read_u16(data, 16)? == ET_EXEC
             && read_u16(data, 18)? == EM_X86_64;
+        let kind = read_u16(data, 16)?;
         let entry_len = usize::from(read_u16(data, 54)?);
-        if !is_known || entry_len < SEGMENT_LEN {
+        if !is_known || !matches!(kind, ET_EXEC | ET_DYN) || entry_len < SEGMENT_LEN {
             return Err(InvalidElf);
         }
         Ok(Self {
@@ -48,7 +53,16 @@ impl Header {
             table_offset: read_u64(data, 32)?,
             table_len: entry_len * usize::from(read_u16(data, 56)?),
             entry_len,
+            is_movable: kind == ET_DYN,
         })
+    }
+
+    /// Where in the file the name of the program is that has to load this one, and its length.
+    pub fn interpreter(&self, table: &[u8]) -> Option<(u64, usize)> {
+        let entry = table
+            .chunks_exact(self.entry_len)
+            .find(|entry| read_u32(entry, 0) == Ok(PT_INTERP))?;
+        Some((read_u64(entry, 8).ok()?, read_usize(entry, 32).ok()?))
     }
 
     /// The segments to load, from the table that the header describes.
@@ -61,6 +75,13 @@ impl Header {
 }
 
 impl Segment {
+    /// The same segment in a program that is `base` further up.
+    pub fn moved(self, base: usize) -> Result<Self, InvalidElf> {
+        let addr = self.addr.checked_add(base).ok_or(InvalidElf)?;
+        addr.checked_add(self.mem_len).ok_or(InvalidElf)?;
+        Ok(Self { addr, ..self })
+    }
+
     fn parse(entry: &[u8]) -> Result<Self, InvalidElf> {
         const EXECUTE: u32 = 1;
         const WRITE: u32 = 2;

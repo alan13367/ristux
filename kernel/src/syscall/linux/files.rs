@@ -214,6 +214,7 @@ pub(super) fn errno(err: VfsError) -> i64 {
         VfsError::OutOfMemory => ENOMEM,
         VfsError::BrokenPipe => EPIPE,
         VfsError::NotSeekable => ESPIPE,
+        VfsError::NoMoreData => ENXIO,
         VfsError::CrossDevice => EXDEV,
         VfsError::ReadOnly => EROFS,
         VfsError::Busy => EBUSY,
@@ -246,13 +247,16 @@ fn write_errno(err: VfsError) -> i64 {
 // Reading and writing
 
 pub(super) fn read(fd: usize, buf: usize, len: usize) -> Result<u64, i64> {
+    const WRITE_ONLY: u32 = 1;
+    let file = file(fd)?;
     if len == 0 {
-        check_open(fd)?;
-        return Ok(0);
+        return match file.status_flags() & O_ACCMODE {
+            WRITE_ONLY => Err(EBADF),
+            _ => Ok(0),
+        };
     }
     let len = len.min(MAX_TRANSFER);
     uaccess::check_write(buf, len)?;
-    let file = file(fd)?;
     if file.is_socket() {
         return sockets::read(&file, buf, len);
     }
@@ -282,10 +286,6 @@ pub(super) fn read(fd: usize, buf: usize, len: usize) -> Result<u64, i64> {
             Err(err) => return Err(errno(err)),
         }
     }
-}
-
-fn check_open(fd: usize) -> Result<(), i64> {
-    file(fd).map(|_| ())
 }
 
 pub(super) fn write(fd: usize, buf: usize, len: usize) -> Result<u64, i64> {
@@ -1185,8 +1185,15 @@ pub(super) fn access(dirfd: i32, path_ptr: usize, mode: i32, flags: i32) -> Resu
     done(fs::check_access(target.at(), &wanted, follow, user))
 }
 
-pub(super) fn chmod(dirfd: i32, path_ptr: usize, mode: u32) -> Result<u64, i64> {
-    let target = target(dirfd, path_ptr, 0)?;
+pub(super) fn chmod(dirfd: i32, path_ptr: usize, mode: u32, flags: i32) -> Result<u64, i64> {
+    check_flags(flags, AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)?;
+    let target = target(dirfd, path_ptr, flags)?;
+    if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        let stat = fs::stat(target.at(), false, user()).map_err(errno)?;
+        if stat.info.kind == NodeKind::Symlink {
+            return Err(EOPNOTSUPP);
+        }
+    }
     done(fs::set_mode(target.at(), mode as u16, user()))
 }
 
@@ -1212,11 +1219,7 @@ pub(super) fn fchown(fd: usize, uid: u64, gid: u64) -> Result<u64, i64> {
 
 fn change_owner(target: Target, follow: bool, uid: u64, gid: u64) -> Result<u64, i64> {
     // -1 keeps an owner or a group.
-    let id = |id: u64| match id {
-        u64::MAX => Ok(u32::MAX),
-        id => parse_id_arg(id),
-    };
-    let (uid, gid) = (id(uid)?, id(gid)?);
+    let (uid, gid) = (uid as u32, gid as u32);
     done(fs::set_owner(target.at(), follow, uid, gid, user()))
 }
 

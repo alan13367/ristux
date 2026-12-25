@@ -20,6 +20,7 @@ const END: usize = 4101;
 const USAGE: usize = 4102;
 const LAYER: usize = 4103;
 const RECORD: usize = 4104;
+const ROOT: usize = 4105;
 const CLOSE_RANGE: usize = 436;
 
 pub const READ: usize = 1;
@@ -90,6 +91,12 @@ impl Sandbox {
     /// Keeps what the programs change in a directory in another one.
     pub fn layer(&self, path: &Path, changes: &Path) -> io::Result<()> {
         self.put(LAYER, path, changes)
+    }
+
+    /// Makes a directory what the programs know as `/`.
+    pub fn set_root(&self, path: &Path) -> io::Result<()> {
+        let path = text(path)?;
+        call(ROOT, [self.number(), path.as_ptr() as usize, 0, 0, 0]).map(drop)
     }
 
     fn put(&self, number: usize, path: &Path, by: &Path) -> io::Result<()> {

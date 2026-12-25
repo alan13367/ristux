@@ -11,10 +11,11 @@ use super::{
     Process, ProcessState, ProcessTable, current_sandbox, record, with_current, with_table,
 };
 use crate::{
-    fs::{self, PollReady, special::new_id},
+    fs::{self, File, PollReady, special::new_id},
     sched::{self, Event},
     security::sandbox::{DEEPEST, SandboxId, UNLIMITED},
     signal::Signal,
+    sync::spinlock::SpinLock,
 };
 
 pub struct Sandbox {
@@ -31,6 +32,8 @@ pub struct Sandbox {
     /// Nanoseconds on a CPU of the processes that have ended.
     ended_runtime: AtomicU64,
     pub(super) record: record::Slot,
+    /// What is `/` for the programs, if it is not the same as outside.
+    root: SpinLock<Option<File>>,
 }
 
 /// What a program has open that created a sandbox.
@@ -102,6 +105,7 @@ impl Holder {
             most_threads: AtomicU64::new(0),
             ended_runtime: AtomicU64::new(0),
             record: record::Slot::new(None),
+            root: SpinLock::new(None),
         })))
     }
 
@@ -122,6 +126,11 @@ impl Holder {
         self.0.thread_limit.store(limit, Relaxed);
     }
 
+    /// Gives those who enter from now on another root.
+    pub fn set_root(&self, directory: File) {
+        let _old = self.0.root.lock().replace(directory);
+    }
+
     /// Puts the current process inside, from where there is no way back.
     pub fn enter(&self) -> Result<(), SandboxError> {
         let id = self.id()?;
@@ -138,6 +147,11 @@ impl Holder {
         drop(old);
         if let Some(memory) = sched::current().and_then(sched::Thread::memory) {
             memory.join(id.place());
+        }
+        let root = self.0.root.lock().clone();
+        if let Some(root) = root {
+            super::set_root(root.clone());
+            super::set_cwd(root);
         }
         Ok(())
     }

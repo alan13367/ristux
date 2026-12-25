@@ -332,6 +332,27 @@ impl Vfs {
         Ok(done)
     }
 
+    /// Whether a part of a file before its end is data and not a hole, and up to where at least.
+    pub(super) fn file_extent(
+        &self,
+        node: NodeRef,
+        place: u64,
+        size: u64,
+    ) -> FsResult<(bool, u64)> {
+        let (is_data, end) = self.volume(node)?.extent(node.ino, place)?;
+        let end = end.min(size);
+        if is_data {
+            return Ok((true, end));
+        }
+        // What a mapping has written there is not on the volume yet.
+        let pages = place / PAGE..end.div_ceil(PAGE);
+        Ok(match page_cache::next_dirty(self.key(node)?, pages) {
+            Some(index) if index * PAGE <= place => (true, end.min((index + 1) * PAGE)),
+            Some(index) => (false, index * PAGE),
+            None => (false, end),
+        })
+    }
+
     /// Makes programs fault when they next write to pages of a file, or use them at all if
     /// they are gone.
     fn restrict_mappings(

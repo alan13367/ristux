@@ -86,6 +86,8 @@ pub const NR_ppoll: u64 = 271;
 pub const NR_getpid: u64 = 39;
 pub const NR_sendmsg: u64 = 46;
 pub const NR_recvmsg: u64 = 47;
+pub const NR_recvmmsg: u64 = 299;
+pub const NR_sendmmsg: u64 = 307;
 pub const NR_socketpair: u64 = 53;
 pub const NR_epoll_create: u64 = 213;
 pub const NR_epoll_wait: u64 = 232;
@@ -142,7 +144,11 @@ pub const NR_symlink: u64 = 88;
 pub const NR_readlink: u64 = 89;
 pub const NR_chmod: u64 = 90;
 pub const NR_fchmod: u64 = 91;
+pub const NR_creat: u64 = 85;
 pub const NR_chown: u64 = 92;
+pub const NR_lchown: u64 = 94;
+pub const NR_syncfs: u64 = 306;
+pub const NR_fchmodat2: u64 = 452;
 pub const NR_fchown: u64 = 93;
 pub const NR_umask: u64 = 95;
 pub const NR_gettimeofday: u64 = 96;
@@ -269,6 +275,7 @@ pub const NR_sandbox_end: u64 = 4101;
 pub const NR_sandbox_usage: u64 = 4102;
 pub const NR_sandbox_layer: u64 = 4103;
 pub const NR_sandbox_record: u64 = 4104;
+pub const NR_sandbox_root: u64 = 4105;
 
 /// `siginfo_t`.
 const SIGINFO_SIZE: usize = 128;
@@ -384,10 +391,14 @@ const CLONE_SETTLS: u64 = 0x0008_0000;
 const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 const CLONE_VFORK: u64 = 0x0000_4000;
-const SUPPORTED_CLONE_FLAGS: u64 = CLONE_SETTLS | CLONE_VM | CLONE_VFORK;
-const UNSUPPORTED_SHARED_CLONE_FLAGS: u64 = CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
-const UNSUPPORTED_TID_CLONE_FLAGS: u64 =
-    CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
+const CLONE_VFORK_VM: u64 = CLONE_VFORK | CLONE_VM;
+/// Nothing here has semaphores that change back when a process ends, and nobody waits for threads.
+const IGNORED_CLONE_FLAGS: u64 = 0x0044_0000;
+/// What every new thread or process can have.
+const COMMON_CLONE_FLAGS: u64 =
+    CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
+/// What the threads of a process always share. Processes cannot share only a part.
+const THREAD_CLONE_FLAGS: u64 = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
 const MS_ASYNC: i32 = 0x1;
 const MS_INVALIDATE: i32 = 0x2;
 const MS_SYNC: i32 = 0x4;
@@ -433,6 +444,8 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
     let a4 = frame.r8;
     let a5 = frame.r9;
 
+    // Numbers of processes and requests have 32 bits, and C libraries leave anything in the
+    // other half of the register: glibc has -1 as 0xffff_ffff there.
     let result: Result<u64, i64> = match nr {
         #[cfg(feature = "broken-calls")]
         process::BREAK_CALL => {
@@ -461,6 +474,10 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_readv => files::readv(a0 as usize, a1 as usize, a2 as usize, None),
         NR_writev => files::writev(a0 as usize, a1 as usize, a2 as usize, None),
         NR_open => files::open(AT_FDCWD, a0 as usize, a1 as i32, a2 as u32),
+        NR_creat => {
+            let flags = O_CREAT | O_TRUNC | 1;
+            files::open(AT_FDCWD, a0 as usize, flags as i32, a1 as u32)
+        }
         NR_close => files::close(a0 as usize),
         NR_close_range => files::close_range(a0 as u32, a1 as u32, a2 as u32),
         NR_memfd_create => files::memfd_create(a0 as usize, a1 as u32),
@@ -510,6 +527,10 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         ),
         NR_sendmsg => sockets::sendmsg(a0 as usize, a1 as usize, a2 as i32),
         NR_recvmsg => sockets::recvmsg(a0 as usize, a1 as usize, a2 as i32),
+        NR_sendmmsg => sockets::sendmmsg(a0 as usize, a1 as usize, a2 as u32, a3 as i32),
+        NR_recvmmsg => {
+            sockets::recvmmsg(a0 as usize, a1 as usize, a2 as u32, a3 as i32, a4 as usize)
+        }
         NR_shutdown => sockets::shutdown(a0 as usize, a1 as i32),
         NR_bind => sockets::bind(a0 as usize, a1 as usize, a2 as usize),
         NR_listen => sockets::listen(a0 as usize, a1 as i32),
@@ -560,24 +581,27 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_sandbox_replace => sandboxes::replace(a0 as usize, a1 as usize, a2 as usize),
         NR_sandbox_layer => sandboxes::layer(a0 as usize, a1 as usize, a2 as usize),
         NR_sandbox_record => sandboxes::record(a0 as usize),
+        NR_sandbox_root => sandboxes::root(a0 as usize, a1 as usize),
         NR_sandbox_enter => sandboxes::enter(a0 as usize),
         NR_sandbox_end => sandboxes::end(a0 as usize),
         NR_sandbox_usage => sandboxes::usage(a0 as usize, a1 as usize, a2 as usize),
-        NR_fork => clone_fork_child(frame, frame.rsp, None, false, false),
-        NR_vfork => clone_fork_child(frame, frame.rsp, None, true, true),
+        NR_fork => clone_fork_child(frame, frame.rsp, None, false, false, Default::default()),
+        NR_vfork => clone_fork_child(frame, frame.rsp, None, true, true, Default::default()),
         NR_execve => linux_execve(frame, a0 as usize, a1 as usize, a2 as usize),
         NR_exit => process::exit_thread(a0 as i32),
         NR_exit_group => process::exit_group(process::ExitReason::Exited(a0 as i32)),
-        NR_wait4 => waiting::wait4(a0 as i64, a1 as usize, a2 as i32, a3 as usize),
+        NR_wait4 => waiting::wait4(a0 as i32 as i64, a1 as usize, a2 as i32, a3 as usize),
         NR_uname => linux_uname(a0 as usize),
         NR_fcntl => files::fcntl(a0 as usize, a1 as i32, a2),
         NR_fsync | NR_fdatasync => files::fsync(a0 as usize),
         NR_sync => files::sync(),
+        // Everything is saved together.
+        NR_syncfs => files::file(a0 as usize).and_then(|_| files::sync()),
         NR_truncate => files::truncate(a0 as usize, a1 as i64),
         NR_ftruncate => files::ftruncate(a0 as usize, a1 as i64),
         NR_getdents => files::getdents(a0 as usize, a1 as usize, a2 as usize, true),
         NR_getdents64 => files::getdents(a0 as usize, a1 as usize, a2 as usize, false),
-        NR_setpgid => linux_setpgid(a0 as i64, a1 as i64),
+        NR_setpgid => linux_setpgid(a0 as i32 as i64, a1 as i32 as i64),
         NR_getpgrp => Ok(process::current_pgrp().unwrap_or(0)),
         NR_setsid => linux_setsid(),
         NR_getgroups => linux_getgroups(a0 as usize, a1 as usize),
@@ -593,9 +617,10 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_unlink => files::unlink(AT_FDCWD, a0 as usize, 0),
         NR_symlink => files::symlink(a0 as usize, AT_FDCWD, a1 as usize),
         NR_readlink => files::readlink(AT_FDCWD, a0 as usize, a1 as usize, a2 as usize),
-        NR_chmod => files::chmod(AT_FDCWD, a0 as usize, a1 as u32),
+        NR_chmod => files::chmod(AT_FDCWD, a0 as usize, a1 as u32, 0),
         NR_fchmod => files::fchmod(a0 as usize, a1 as u32),
         NR_chown => files::chown(AT_FDCWD, a0 as usize, a1, a2, 0),
+        NR_lchown => files::chown(AT_FDCWD, a0 as usize, a1, a2, AT_SYMLINK_NOFOLLOW),
         NR_fchown => files::fchown(a0 as usize, a1, a2),
         NR_umask => Ok(process::set_current_umask(a0 as u16) as u64),
         NR_getrlimit => linux_getrlimit(a0 as i32, a1 as usize),
@@ -642,7 +667,7 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         // Linux says so for files that cannot do it. Programs then read and write.
         NR_splice | NR_tee | NR_vmsplice => Err(EINVAL),
         NR_mount => files::mount(a0 as usize, a1 as usize, a2 as usize),
-        NR_kill => signals::kill(a0 as i64, a1),
+        NR_kill => signals::kill(a0 as i32 as i64, a1),
         NR_tkill => signals::tgkill(None, a0 as i32, a1),
         NR_tgkill => signals::tgkill(Some(a0 as i32), a1 as i32, a2),
         NR_pause => signals::pause(),
@@ -708,7 +733,9 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_linkat => files::link(a0 as i32, a1 as usize, a2 as i32, a3 as usize, a4 as i32),
         NR_symlinkat => files::symlink(a0 as usize, a1 as i32, a2 as usize),
         NR_readlinkat => files::readlink(a0 as i32, a1 as usize, a2 as usize, a3 as usize),
-        NR_fchmodat => files::chmod(a0 as i32, a1 as usize, a2 as u32),
+        // As `faccessat`, this one has no flags.
+        NR_fchmodat => files::chmod(a0 as i32, a1 as usize, a2 as u32, 0),
+        NR_fchmodat2 => files::chmod(a0 as i32, a1 as usize, a2 as u32, a3 as i32),
         // This one has no flags. Programs can have anything in the register.
         NR_faccessat => files::access(a0 as i32, a1 as usize, a2 as i32, 0),
         NR_faccessat2 => files::access(a0 as i32, a1 as usize, a2 as i32, a3 as i32),
@@ -746,7 +773,7 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_set_tid_address => linux_set_tid_address(a0 as usize),
         NR_fadvise64 => files::fadvise(a0 as usize, a1 as i64, a3 as i32),
         NR_set_robust_list => linux_set_robust_list(a0 as usize, a1 as usize),
-        NR_get_robust_list => linux_get_robust_list(a0 as i64, a1 as usize, a2 as usize),
+        NR_get_robust_list => linux_get_robust_list(a0 as i32 as i64, a1 as usize, a2 as usize),
         NR_prlimit64 => linux_prlimit64(a0 as i32, a1 as i32, a2 as usize, a3 as usize),
         NR_getcpu => linux_getcpu(a0 as usize, a1 as usize),
         NR_copy_file_range => files::copy_file_range(
@@ -760,7 +787,14 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_reboot => linux_reboot(a0 as u32, a1 as u32, a2 as u32),
         NR_sethostname => linux_sethostname(a0 as usize, a1 as usize),
         NR_gettid => Ok(process::current_tid().unwrap_or(0)),
-        NR_futex => waiting::futex(a0 as usize, a1 as i32, a2 as i32, a3 as usize),
+        NR_futex => waiting::futex(
+            a0 as usize,
+            a1 as i32,
+            a2 as i32,
+            a3 as usize,
+            a4 as usize,
+            a5 as u32,
+        ),
         NR_fchdir => files::fchdir(a0 as usize),
         NR_umount2 => files::umount(a0 as usize, a1 as i32),
         _ => {
@@ -984,34 +1018,43 @@ fn linux_clone(
     child_tid: usize,
     tls: usize,
 ) -> Result<u64, i64> {
-    let sigchld = Signal::Child.number() as u64;
-    let exit_signal = flags & CLONE_SIGNAL_MASK;
-    let option_flags = flags & !CLONE_SIGNAL_MASK;
-    // Only a parent that waits can lend its memory.
-    let shares_alone = flags & (CLONE_VM | CLONE_VFORK) == CLONE_VM;
-    if exit_signal != sigchld
-        || shares_alone
-        || option_flags & (UNSUPPORTED_SHARED_CLONE_FLAGS | UNSUPPORTED_TID_CLONE_FLAGS) != 0
-        || option_flags & !SUPPORTED_CLONE_FLAGS != 0
-        || parent_tid != 0
-        || child_tid != 0
-        || (tls != 0 && option_flags & CLONE_SETTLS == 0)
-    {
+    let options = flags & !(CLONE_SIGNAL_MASK | IGNORED_CLONE_FLAGS | COMMON_CLONE_FLAGS);
+    let if_wanted = |flag: u64, addr: usize| if flags & flag == 0 { 0 } else { addr };
+    let places = process::NumberPlaces {
+        parent: if_wanted(CLONE_PARENT_SETTID, parent_tid),
+        child: if_wanted(CLONE_CHILD_SETTID, child_tid),
+        cleared: if_wanted(CLONE_CHILD_CLEARTID, child_tid),
+    };
+    let is_thread = flags & CLONE_THREAD != 0;
+    let is_possible = if is_thread {
+        // Two threads on one stack would destroy what the other one has there.
+        options == THREAD_CLONE_FLAGS && child_stack != 0
+    } else {
+        // Only a parent that waits can lend its memory.
+        flags & CLONE_SIGNAL_MASK == Signal::Child.number() as u64
+            && matches!(options, 0 | CLONE_VFORK | CLONE_VFORK_VM)
+    };
+    if !is_possible {
         return Err(EINVAL);
     }
 
     let child_rsp = validate_clone_child_stack(frame.rsp, child_stack)?;
-    let child_fs_base = if option_flags & CLONE_SETTLS != 0 {
+    let child_fs_base = if flags & CLONE_SETTLS != 0 {
         Some(validate_clone_tls_base(tls)?)
     } else {
         None
     };
+    if is_thread {
+        let child = child_frame(frame, child_rsp);
+        return process::create_thread(&child, child_fs_base, places).map_err(map_fork_error);
+    }
     clone_fork_child(
         frame,
         child_rsp,
         child_fs_base,
         flags & CLONE_VM != 0,
         flags & CLONE_VFORK != 0,
+        places,
     )
 }
 
@@ -1038,20 +1081,25 @@ fn validate_clone_tls_base(tls: usize) -> Result<u64, i64> {
     Ok(tls as u64)
 }
 
+/// The child continues after the call, with 0 as its result.
+fn child_frame(frame: &TrapFrame, rsp: u64) -> TrapFrame {
+    TrapFrame {
+        rax: 0,
+        rsp,
+        ..*frame
+    }
+}
+
 fn clone_fork_child(
     frame: &TrapFrame,
     child_rsp: u64,
     child_fs_base: Option<u64>,
     lends_memory: bool,
     waits: bool,
+    places: process::NumberPlaces,
 ) -> Result<u64, i64> {
-    // The child continues after the call, with 0 as its result.
-    let child = TrapFrame {
-        rax: 0,
-        rsp: child_rsp,
-        ..*frame
-    };
-    let pid = process::fork(&child, child_fs_base, lends_memory).map_err(map_fork_error)?;
+    let child = child_frame(frame, child_rsp);
+    let pid = process::fork(&child, child_fs_base, lends_memory, places).map_err(map_fork_error)?;
     if waits {
         process::wait_for_memory(pid);
     }
@@ -1075,7 +1123,12 @@ fn linux_ristux_thread_create(
         rdi: arg as u64,
         ..TrapFrame::for_program(entry as u64, child_rsp)
     };
-    process::create_thread(&frame, child_fs_base, clear_child_tid).map_err(map_fork_error)
+    let places = process::NumberPlaces {
+        parent: 0,
+        child: clear_child_tid,
+        cleared: clear_child_tid,
+    };
+    process::create_thread(&frame, Some(child_fs_base), places).map_err(map_fork_error)
 }
 
 fn map_fork_error(err: process::ForkError) -> i64 {
@@ -1135,12 +1188,12 @@ fn linux_setsid() -> Result<u64, i64> {
 }
 
 fn linux_setuid(uid: u64) -> Result<u64, i64> {
-    let uid = parse_id_arg(uid)?;
+    let uid = parse_res_id_arg(uid)?.ok_or(EINVAL)?;
     process::set_current_uid(uid).map(|_| 0).map_err(|_| EPERM)
 }
 
 fn linux_setgid(gid: u64) -> Result<u64, i64> {
-    let gid = parse_id_arg(gid)?;
+    let gid = parse_res_id_arg(gid)?.ok_or(EINVAL)?;
     process::set_current_gid(gid).map(|_| 0).map_err(|_| EPERM)
 }
 
@@ -1185,15 +1238,10 @@ fn linux_setresgid(rgid: u64, egid: u64, sgid: u64) -> Result<u64, i64> {
         .map_err(|_| EPERM)
 }
 
-fn parse_id_arg(id: u64) -> Result<u32, i64> {
-    u32::try_from(id).map_err(|_| EINVAL)
-}
-
 fn parse_res_id_arg(id: u64) -> Result<Option<u32>, i64> {
-    if id == u64::MAX || id == u32::MAX as u64 {
-        Ok(None)
-    } else {
-        parse_id_arg(id).map(Some)
+    match id as u32 {
+        u32::MAX => Ok(None),
+        id => Ok(Some(id)),
     }
 }
 
@@ -1406,9 +1454,7 @@ fn linux_mmap(
         match file.stat().map_err(files::errno)?.info.kind {
             // This is the same as no file.
             NodeKind::Device(DeviceKind::Zero) => MapSource::Zeros,
-            NodeKind::Device(DeviceKind::Display)
-                if shared && protection != UserProtection::ReadExecute =>
-            {
+            NodeKind::Device(DeviceKind::Display) if shared && !protection.allows_execute() => {
                 let Some(fs::special::Special::Display(display)) = file.special() else {
                     return Err(ENODEV);
                 };
@@ -1524,7 +1570,8 @@ fn mmap_protection(prot: i32) -> Result<UserProtection, i64> {
         return Err(EINVAL);
     }
     match (prot & PROT_WRITE != 0, prot & PROT_EXEC != 0) {
-        // Memory is never writable and executable at the same time.
+        // Engines for JavaScript and others need this. Our own programs do without it.
+        (true, true) if process::may_write_code() => Ok(UserProtection::Everything),
         (true, true) => Err(EINVAL),
         (true, false) => Ok(UserProtection::ReadWrite),
         (false, true) => Ok(UserProtection::ReadExecute),
@@ -1648,7 +1695,10 @@ fn linux_clock_getres(clock_id: i32, tp: usize) -> Result<u64, i64> {
 }
 
 fn linux_getrandom(buf: usize, len: usize, flags: u32) -> Result<u64, i64> {
-    if flags & !(GRND_NONBLOCK | GRND_RANDOM) != 0 {
+    // There are always enough random numbers, so all kinds are the same.
+    const GRND_INSECURE: u32 = 4;
+    let is_both = flags & GRND_RANDOM != 0 && flags & GRND_INSECURE != 0;
+    if flags & !(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE) != 0 || is_both {
         return Err(EINVAL);
     }
     uaccess::check_write(buf, len)?;

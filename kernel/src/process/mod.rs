@@ -25,7 +25,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::{
     arch::x86_64::{fpu, idt::TrapFrame},
     fs::{self, At, File, OpenOptions, Terminal, VfsError},
-    memory::{paging::PagingError, uaccess},
+    memory::{address_space::is_user_range, paging::PagingError, uaccess},
     sched::{self, Event, Thread},
     security::{Credentials, sandbox::SandboxId},
     signal::Signal,
@@ -611,15 +611,47 @@ fn init_files() -> FileTable {
 /// The registers with which a program starts.
 fn start_frame(start: &Start) -> TrapFrame {
     let mut frame = TrapFrame::for_program(start.entry, start.stack_top as u64);
+    if start.is_for_linux {
+        return frame;
+    }
     frame.rdi = start.argc as u64;
     frame.rsi = start.argv_ptr as u64;
     frame.rdx = start.envp_ptr as u64;
     frame
 }
 
+/// Where in memory the number of a new thread is stored. An address of 0 stands for nowhere.
+#[derive(Clone, Copy, Default)]
+pub struct NumberPlaces {
+    /// In the memory of the thread that asks for the new one.
+    pub parent: usize,
+    /// In the memory of the new one.
+    pub child: usize,
+    /// It becomes 0 when the new thread ends, and whoever waits there wakes up.
+    pub cleared: usize,
+}
+
+impl NumberPlaces {
+    /// As on Linux, nobody hears about an address that cannot be used.
+    fn store(self, number: Pid, memory: &Memory) {
+        let bytes = (number as u32).to_le_bytes();
+        if self.parent != 0 {
+            let _ = uaccess::write_bytes(self.parent, &bytes);
+        }
+        if self.child != 0 && is_user_range(self.child, bytes.len()) {
+            let _ = memory.write(self.child, &bytes);
+        }
+    }
+}
+
 /// Starts a copy of the current process with the given registers. With `lends_memory` it
 /// has the same memory, and the caller must then call `wait_for_memory`.
-pub fn fork(frame: &TrapFrame, fs_base: Option<u64>, lends_memory: bool) -> Result<Pid, ForkError> {
+pub fn fork(
+    frame: &TrapFrame,
+    fs_base: Option<u64>,
+    lends_memory: bool,
+    places: NumberPlaces,
+) -> Result<Pid, ForkError> {
     let thread = sched::current().ok_or(ForkError::NoSuchProcess)?;
     let parent = current_pid().ok_or(ForkError::NoSuchProcess)?;
     let pid = next_id();
@@ -643,6 +675,7 @@ pub fn fork(frame: &TrapFrame, fs_base: Option<u64>, lends_memory: bool) -> Resu
             _ => ForkError::NoSuchProcess,
         })?
     };
+    places.store(pid, &memory);
     let mut registers = fpu::initial_state();
     fpu::save(&mut registers);
     let fs_base = fs_base.unwrap_or(thread.fs_base());
@@ -653,7 +686,7 @@ pub fn fork(frame: &TrapFrame, fs_base: Option<u64>, lends_memory: bool) -> Resu
     threads.try_reserve(1).map_err(|_| ForkError::OutOfMemory)?;
     threads.push(ThreadEntry {
         signal_stack: signal_stack(),
-        ..ThreadEntry::new(Arc::clone(&handle), mask, 0)
+        ..ThreadEntry::new(Arc::clone(&handle), mask, places.cleared)
     });
     let child = with_current(|process| {
         Some(Process {
@@ -748,17 +781,20 @@ fn return_memory() {
 }
 
 /// Starts another thread of the current process with the given registers.
-pub fn create_thread(frame: &TrapFrame, fs_base: u64, clear_tid: usize) -> Result<Pid, ForkError> {
+pub fn create_thread(
+    frame: &TrapFrame,
+    fs_base: Option<u64>,
+    places: NumberPlaces,
+) -> Result<Pid, ForkError> {
     let current = sched::current().ok_or(ForkError::NoSuchProcess)?;
     let memory = current.memory().ok_or(ForkError::NoSuchProcess)?;
     let pid = current_pid().ok_or(ForkError::NoSuchProcess)?;
     let tid = next_id();
     let registers = fpu::initial_state();
+    let fs_base = fs_base.unwrap_or(current.fs_base());
+    places.store(tid, &memory);
     let handle = Thread::for_program(tid, pid, memory, frame, fs_base, registers)
         .ok_or(ForkError::OutOfMemory)?;
-    if clear_tid != 0 && uaccess::write_bytes(clear_tid, &(tid as u32).to_le_bytes()).is_err() {
-        return Err(ForkError::NoSuchProcess);
-    }
     let mask = signal_mask();
     with_table(|table| {
         let process = table.get(pid).ok_or(ForkError::NoSuchProcess)?;
@@ -773,7 +809,7 @@ pub fn create_thread(frame: &TrapFrame, fs_base: u64, clear_tid: usize) -> Resul
         }
         process
             .threads
-            .push(ThreadEntry::new(Arc::clone(&handle), mask, clear_tid));
+            .push(ThreadEntry::new(Arc::clone(&handle), mask, places.cleared));
         Ok(())
     })?;
     sched::start(handle);

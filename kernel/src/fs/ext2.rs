@@ -963,6 +963,18 @@ impl Ext2Fs {
         Ok(stop)
     }
 
+    /// Whether a part of a file has blocks, and where that can change next.
+    pub fn extent(&self, ino: Ino, offset: u64) -> FsResult<(bool, u64)> {
+        let inode = self.read_inode(ino as u32)?;
+        if !inode.is_file() {
+            return Err(VfsError::Invalid);
+        }
+        let index = offset / self.block_size as u64;
+        let run = self.find_run(&inode, index, self.pointers_per_block() as usize)?;
+        let end = (index + run.count as u64) * self.block_size as u64;
+        Ok((run.first != 0, end))
+    }
+
     /// Takes the blocks away from a part of a file. Returns where it stopped.
     pub fn punch(&mut self, ino: Ino, start: u64, end: u64) -> FsResult<u64> {
         let ino = ino as u32;

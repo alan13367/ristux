@@ -166,6 +166,10 @@ fn layer(sandbox: i32, path: &str, changes: &str) -> isize {
     sys::sandbox_layer(sandbox, path.as_ptr(), changes.as_ptr())
 }
 
+fn set_root(sandbox: i32, path: &str) -> isize {
+    sys::sandbox_root(sandbox, cstr(path.as_bytes()).as_ptr())
+}
+
 fn usage(sandbox: i32) -> SandboxUsage {
     let mut usage = SandboxUsage::default();
     let _ = sys::sandbox_usage(sandbox, &mut usage);
@@ -1708,6 +1712,107 @@ fn deepest(count: i32) -> i32 {
     status_in(sandbox as i32, || deepest(count + 1)) >> 8
 }
 
+/// A directory as `/`, with directories from outside in it, also for users without rights.
+fn check_root(checks: &mut Checks) {
+    const USER: u32 = 1000;
+    let own = |path: &str| format!("{PLACE}/{path}");
+    for dir in ["system", "system/etc", "system/proc", "system/work"] {
+        let _ = mkdir(&own(dir));
+    }
+    put(&own("system/etc/name"), b"inside");
+    let _ = two(sys::symlink, "/etc/name", &own("system/link"));
+    let _ = two(sys::symlink, "../../../../etc/name", &own("system/etc/up"));
+    let sandbox = || {
+        let sandbox = create();
+        for (path, rights) in [
+            (own("system"), READ | RUN),
+            (own("read"), READ),
+            (String::from("/proc"), READ),
+        ] {
+            let _ = allow(sandbox, &path, rights);
+        }
+        let _ = replace(sandbox, &own("system/proc"), "/proc");
+        let _ = replace(sandbox, &own("system/work"), &own("read"));
+        sandbox
+    };
+    let look = || {
+        let has = |path: &str, text: &str| contents(path) == text.as_bytes();
+        let is_at = |path: &str| {
+            let mut place = [0; 64];
+            let len = sys::getcwd(place.as_mut_ptr(), place.len()).max(1) as usize;
+            &place[..len - 1] == path.as_bytes()
+        };
+        let go = |path: &str| one(sys::chdir, path) == 0;
+        let steps = [
+            is_at("/"),
+            has("/etc/name", "inside"),
+            has("etc/name", "inside"),
+            has("/link", "inside"),
+            has("/etc/up", "inside"),
+            names("/") == names("/work/.."),
+            // Out of what comes from outside, and not to where that really is.
+            has("/work/file", "read/file") && has("/work/../etc/name", "inside"),
+            go("/work/dir") && is_at("/work/dir") && has("../../etc/name", "inside"),
+            go("..") && go("..") && go("..") && is_at("/"),
+            has("/proc/self/root/etc/name", "inside"),
+            exists("/bin") == ENOENT && exists(&own("read")) == ENOENT,
+            exists("/proc/self/status") == 0,
+            open("/etc/new", READ_WRITE | CREATE) == EROFS,
+            one(sys::chroot, "/work") < 0,
+        ];
+        steps
+            .iter()
+            .position(|is_right| !is_right)
+            .map_or(0, |step| step as i32 + 1)
+    };
+    let first = sandbox();
+    checks.is("set a root", set_root(first, &own("system")), 0);
+    checks.is(
+        "a system in a directory",
+        status_in(first, look) as isize,
+        0,
+    );
+    checks.is("the root outside stays", exists("/bin"), 0);
+    // One inside of it keeps that root, and finds its own from there.
+    let status = status_in(first, || {
+        let inner = |place: Option<&str>| {
+            let sandbox = create();
+            let _ = allow(sandbox, "/", READ);
+            if let Some(place) = place {
+                let _ = set_root(sandbox, place);
+            }
+            sandbox
+        };
+        let same = status_in(inner(None), || {
+            i32::from(contents("/etc/name") != b"inside")
+        });
+        let deeper = status_in(inner(Some("/etc")), || {
+            i32::from(contents("/name") != b"inside")
+        });
+        i32::from(same != 0) + 2 * i32::from(deeper != 0)
+    });
+    checks.is("in another sandbox", status as isize, 0);
+    let _ = sys::close(first);
+
+    let other = create();
+    let _ = set_root(other, &own("system"));
+    let status = status_in(other, || i32::from(exists("/etc/name") != ENOENT));
+    checks.is("a root needs a rule", status as isize, 0);
+    let _ = sys::close(other);
+
+    let user = spawn(|| {
+        if sys::setgroups(&[]) != 0 || sys::setgid(USER) != 0 || sys::setuid(USER) != 0 {
+            return 98;
+        }
+        let sandbox = sandbox();
+        match set_root(sandbox, &own("system")) {
+            0 => status_in(sandbox, look) >> 8,
+            _ => 97,
+        }
+    });
+    checks.is("any user can do this", (wait(user, 0).1 >> 8) as isize, 0);
+}
+
 fn check_errors(checks: &mut Checks) {
     let sandbox = create();
     checks.that("create", sandbox >= 0);
@@ -1719,6 +1824,7 @@ fn check_errors(checks: &mut Checks) {
         checks.is("replace", replace(fd, "/tmp", "/var"), error);
         checks.is("layer", layer(fd, "/tmp", "/var"), error);
         checks.is("record", sys::sandbox_record(fd), error);
+        checks.is("root", set_root(fd, "/tmp"), error);
         checks.is("enter", sys::sandbox_enter(fd), error);
         checks.is("end", sys::sandbox_end(fd), error);
         checks.is("usage", sys::sandbox_usage(fd, &mut found), error);
@@ -1747,6 +1853,13 @@ fn check_errors(checks: &mut Checks) {
     checks.is("a bad path to replace", found, EFAULT);
     let found = sys::sandbox_layer(sandbox, root, bad);
     checks.is("a bad path for a layer", found, EFAULT);
+    checks.is(
+        "a bad path for a root",
+        sys::sandbox_root(sandbox, bad),
+        EFAULT,
+    );
+    checks.is("a root that is missing", set_root(sandbox, "/none"), ENOENT);
+    checks.is("a file as root", set_root(sandbox, "/etc/passwd"), ENOTDIR);
     checks.is("replace the root", replace(sandbox, "/", "/tmp"), EINVAL);
     checks.is("by itself", replace(sandbox, "/tmp", "/tmp"), EINVAL);
     checks.is(
@@ -1804,6 +1917,7 @@ fn main(args: &[&[u8]]) -> i32 {
     let _ = chmod("/bin/sandbox_check", 0o755);
     put(&format!("{PLACE}/read/program"), b"#!/bin/true\n");
     let _ = chmod(&format!("{PLACE}/read/program"), 0o755);
+    check_root(&mut checks);
     check_errors(&mut checks);
     check_files(&mut checks);
     check_descriptors(&mut checks);

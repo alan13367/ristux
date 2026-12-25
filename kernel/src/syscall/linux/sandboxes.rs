@@ -82,6 +82,16 @@ pub(super) fn layer(fd: usize, path_ptr: usize, changes_ptr: usize) -> Result<u6
     with_paths(fd, path_ptr, changes_ptr, fs::cover)
 }
 
+/// Unlike `chroot`, any user can do this, because setuid programs have no rights inside.
+pub(super) fn root(fd: usize, path_ptr: usize) -> Result<u64, i64> {
+    let holder = holder(fd)?;
+    holder.id().map_err(errno)?;
+    let target = files::target(AT_FDCWD, path_ptr, 0)?;
+    let root = fs::enter_directory(target.at(), files::user()).map_err(files::errno)?;
+    holder.set_root(root);
+    Ok(0)
+}
+
 fn with_paths(
     fd: usize,
     path_ptr: usize,

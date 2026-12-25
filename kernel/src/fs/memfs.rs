@@ -385,6 +385,21 @@ impl MemFs {
         result
     }
 
+    /// Whether a part of a file has pages, and where that can change next.
+    pub fn extent(&self, ino: Ino, offset: u64) -> FsResult<(bool, u64)> {
+        let pages = match &self.node(ino)?.content {
+            Content::File { pages, .. } => pages,
+            Content::Boot(_) => return Ok((true, u64::MAX)),
+            _ => return Err(VfsError::Invalid),
+        };
+        let first = page_of(offset).0;
+        Ok(match pages.range(first..).next() {
+            Some((index, _)) if *index == first => (true, (first + 1) * PAGE as u64),
+            Some((index, _)) => (false, index * PAGE as u64),
+            None => (false, u64::MAX),
+        })
+    }
+
     /// Gives back the pages of a part of a file. Returns where it stopped.
     pub fn punch(&mut self, ino: Ino, start: u64, end: u64) -> FsResult<u64> {
         self.make_writable(ino)?;

@@ -12,7 +12,10 @@ extern crate alloc;
 extern crate ristux_userland;
 
 use alloc::{format, string::String, vec, vec::Vec};
-use core::ptr;
+use core::{
+    ptr,
+    sync::atomic::{AtomicU32, Ordering},
+};
 use ristux_userland::{
     checks::{self, Checks, duration, exited, millis, print, sleep, spawn, status_of, wait},
     installer_support::cstr,
@@ -82,7 +85,13 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
         in_child(&mut checks, "other calls", other_calls);
         limits(&mut checks);
         devices(&mut checks);
+        start_facts(&mut checks, argc, argv);
         clones(&mut checks);
+        threads_of_clone(&mut checks);
+        futexes(&mut checks);
+        many_messages(&mut checks);
+        socket_options(&mut checks);
+        small_numbers(&mut checks);
         failed_calls_leave_nothing(&mut checks);
         process_files(&mut checks);
         if is_complete {
@@ -292,6 +301,8 @@ fn calls_that_read(things: &Things) -> Vec<Case> {
         ("readlink", vec![BAD, m, 10]),
         ("chmod", vec![BAD, 0o777]),
         ("chown", vec![BAD, 0, 0]),
+        ("lchown", vec![BAD, 0, 0]),
+        ("creat", vec![BAD, 0]),
         ("mknod", vec![BAD, 0o010666, 0]),
         ("statfs", vec![BAD, m]),
         ("chroot", vec![BAD]),
@@ -317,6 +328,7 @@ fn calls_that_read(things: &Things) -> Vec<Case> {
         ("symlinkat", vec![p, d, BAD]),
         ("readlinkat", vec![d, BAD, m, 10]),
         ("fchmodat", vec![d, BAD, 0o777]),
+        ("fchmodat2", vec![d, BAD, 0o777, 0]),
         ("faccessat", vec![d, BAD, 0]),
         ("utimensat", vec![d, BAD, 0, 0]),
         ("utimensat", vec![d, p, BAD, 0]),
@@ -327,6 +339,7 @@ fn calls_that_read(things: &Things) -> Vec<Case> {
         ("writev", vec![f, BAD, 1]),
         ("sendto", vec![end, BAD, 10, 0, 0, 0]),
         ("sendmsg", vec![end, BAD, 0]),
+        ("sendmmsg", vec![end, BAD, 1, 0]),
         ("connect", vec![s, BAD, 16]),
         ("bind", vec![s, BAD, 16]),
         ("setsockopt", vec![s, 1, 2, BAD, 4]),
@@ -364,6 +377,7 @@ fn calls_that_read(things: &Things) -> Vec<Case> {
         ("preadv", vec![f, BAD, 1, 0]),
         ("preadv2", vec![f, BAD, 1, 0, 0, 0]),
         ("recvmsg", vec![end, BAD, 0]),
+        ("recvmmsg", vec![end, BAD, 1, 0, 0]),
         ("sendfile", vec![f, f, BAD, 1]),
         ("copy_file_range", vec![f, BAD, f, 0, 1, 0]),
     ]
@@ -754,6 +768,8 @@ struct Elf {
     entry_len: u16,
     /// Flags, position in the file, address, and lengths in the file and in memory.
     segments: Vec<[u64; 5]>,
+    /// What has to load it, with the zero at the end.
+    interpreter: Option<&'static [u8]>,
     len: usize,
 }
 
@@ -772,6 +788,7 @@ impl Elf {
             table: 64,
             entry_len: 56,
             segments: vec![[READ | EXECUTE, 0, CODE, 0x1000, 0x1000]],
+            interpreter: None,
             len: 0x1000,
         }
     }
@@ -786,7 +803,8 @@ impl Elf {
         put(24, &self.entry.to_le_bytes());
         put(32, &self.table.to_le_bytes());
         put(54, &self.entry_len.to_le_bytes());
-        put(56, &(self.segments.len() as u16).to_le_bytes());
+        let count = self.segments.len() + usize::from(self.interpreter.is_some());
+        put(56, &(count as u16).to_le_bytes());
         for (index, [flags, offset, address, in_file, in_memory]) in
             self.segments.iter().enumerate()
         {
@@ -799,8 +817,34 @@ impl Elf {
             put(at + 40, &in_memory.to_le_bytes());
             put(at + 48, &0x1000u64.to_le_bytes());
         }
+        if let Some(path) = self.interpreter {
+            let at = 64 + 56 * self.segments.len();
+            put(at, &3u32.to_le_bytes());
+            put(at + 8, &0xe00u64.to_le_bytes());
+            put(at + 32, &(path.len() as u64).to_le_bytes());
+            put(0xe00, path);
+        }
+        // Ends with the number at the start of the stack.
+        // mov rdi, [rsp]; mov eax, 60; syscall
+        put(
+            0xa00,
+            &[0x48, 0x8b, 0x3c, 0x24, 0xb8, 60, 0, 0, 0, 0x0f, 0x05],
+        );
         // mov eax, 60; mov edi, 42; syscall
         put(0x800, &[0xb8, 60, 0, 0, 0, 0xbf, 42, 0, 0, 0, 0x0f, 0x05]);
+        // Gets memory for everything, writes a function that returns 1 there, calls it, changes
+        // that to 41, calls it again, and ends with the sum. Without the memory, it ends with
+        // the error.
+        put(
+            0xb00,
+            &[
+                0xb8, 9, 0, 0, 0, 0x31, 0xff, 0xbe, 0, 0x10, 0, 0, 0xba, 7, 0, 0, 0, 0x41, 0xba,
+                0x22, 0, 0, 0, 0x49, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, 0x45, 0x31, 0xc9, 0x0f,
+                0x05, 0x48, 0x85, 0xc0, 0x78, 0x1e, 0x48, 0x89, 0xc3, 0xc7, 0x03, 0xb8, 1, 0, 0,
+                0x66, 0xc7, 0x43, 4, 0, 0xc3, 0xff, 0xd3, 0x89, 0xc5, 0xc6, 0x43, 1, 41, 0xff,
+                0xd3, 0x8d, 0x3c, 0x28, 0xeb, 2, 0x89, 0xc7, 0xb8, 60, 0, 0, 0, 0x0f, 0x05,
+            ],
+        );
         // Ends with the sum of the first and last byte of what must be zero.
         // mov rsi, CODE + 0x3000; movzx edi, [rsi - 0x1000]; add dil, [rsi - 1]; syscall
         let zero_test: &[u8] = &[
@@ -925,6 +969,8 @@ fn programs(checks: &mut Checks) {
         change(&mut elf);
         try_bytes(name, &elf.to_bytes(), expected);
     }
+
+    linux_programs(checks);
 
     checks.is("a directory", result_of("/tmp", &["tmp"]), EACCES);
     checks.is(
@@ -1495,6 +1541,15 @@ fn names_in_directories(checks: &mut Checks) {
 
     let link = call_with(266, &[two, directory, three]);
     checks.is("symlinkat", link, 0);
+    const NO_FOLLOW: usize = 0x100;
+    let changed = call_with(452, &[directory, one, 0o640, NO_FOLLOW]);
+    checks.is("fchmodat2", changed, 0);
+    let _ = call_with(262, &[directory, one, output, 0]);
+    checks.is("its mode", number(&stat, 24) as isize, 0o100640);
+    let on_link = call_with(452, &[directory, three, 0o600, NO_FOLLOW]);
+    checks.is("not on a link", on_link, -95);
+    let wrong = call_with(452, &[directory, one, 0o600, 1]);
+    checks.is("a flag that is unknown", wrong, EINVAL);
     let mut text = [0u8; 16];
     let place = text.as_mut_ptr() as usize;
     let len = call_with(267, &[directory, three, place, 16]);
@@ -1997,6 +2052,13 @@ fn devices(checks: &mut Checks) {
         let _ = sys::getrandom(part, 0);
     }
     checks.that("getrandom", numbers[0] != numbers[1]);
+    let place = numbers.as_mut_ptr() as usize;
+    checks.is("hurried ones", call_with(318, &[place, 8, 4]), 8);
+    checks.is(
+        "both good and hurried",
+        call_with(318, &[place, 8, 6]),
+        EINVAL,
+    );
     let mut counts = [0u32; 256];
     let mut data = vec![0; 1 << 20];
     for part in data.chunks_mut(4096) {
@@ -2013,6 +2075,524 @@ fn devices(checks: &mut Checks) {
         sys::getrandom(&mut numbers[0], 0x80),
         EINVAL,
     );
+}
+
+/// Programs as they are made for Linux: anywhere, at low addresses, or with a loader.
+fn linux_programs(checks: &mut Checks) {
+    const FINE: isize = 42 << 8;
+    let path = format!("{PLACE}/linux");
+    let loader = format!("{PLACE}/loader");
+    let movable = |entry| Elf {
+        kind: 3,
+        entry,
+        segments: vec![[READ | EXECUTE, 0, 0, 0x1000, 0x1000]],
+        ..Elf::new()
+    };
+    let low = |address| Elf {
+        entry: address + 0x800,
+        segments: vec![[READ | EXECUTE, 0, address, 0x1000, 0x1000]],
+        ..Elf::new()
+    };
+    write_file(&loader, &movable(0xa00).to_bytes(), 0o755);
+    let with = |interpreter: &'static [u8]| Elf {
+        interpreter: Some(interpreter),
+        ..movable(0x800)
+    };
+    for (name, elf, expected) in [
+        ("a program that can be anywhere", movable(0x800), FINE),
+        ("finds its arguments on the stack", movable(0xa00), 3 << 8),
+        ("a program at a low address", low(0x40_0000), FINE),
+        ("at the lowest address", low(0x1_0000), FINE),
+        ("too low", low(0xf000), ENOEXEC),
+        ("writes its own code", movable(0xb00), FINE),
+        (
+            "has a segment for everything",
+            Elf {
+                segments: vec![[READ | WRITE | EXECUTE, 0, 0, 0x1000, 0x1000]],
+                ..movable(0x800)
+            },
+            FINE,
+        ),
+        (
+            "our own programs cannot do that",
+            Elf {
+                entry: CODE + 0xb00,
+                ..Elf::new()
+            },
+            (EINVAL & 0xff) << 8,
+        ),
+        // The loader ends with the number of arguments, and not with 42.
+        (
+            "a program with a loader",
+            with(b"/tmp/sys_check/loader\0"),
+            3 << 8,
+        ),
+        ("a loader that is missing", with(b"/none\0"), ENOENT),
+        (
+            "a loader that is no program",
+            with(b"/etc/passwd\0"),
+            EACCES,
+        ),
+        (
+            "a name without an end",
+            with(b"/tmp/sys_check/loader"),
+            ENOEXEC,
+        ),
+        (
+            "a start before everything",
+            movable(0u64.wrapping_sub(0x1000)),
+            ENOEXEC,
+        ),
+    ] {
+        let _ = sys::unlink(cstr(path.as_bytes()).as_ptr());
+        write_file(&path, &elf.to_bytes(), 0o755);
+        checks.is(name, result_of(&path, &["linux", "a", "b"]), expected);
+    }
+}
+
+/// What the kernel puts behind the environment.
+fn start_facts(checks: &mut Checks, argc: usize, argv: *const *const u8) {
+    let mut facts = Vec::new();
+    // SAFETY: the kernel puts these lists behind each other, and each ends with a zero.
+    unsafe {
+        let mut place = argv.add(argc + 1);
+        while !place.read().is_null() {
+            place = place.add(1);
+        }
+        let mut place = place.add(1).cast::<[usize; 2]>();
+        while place.read()[0] != 0 {
+            facts.push(place.read());
+            place = place.add(1);
+        }
+    }
+    // Programs that change the name under which they are listed count on this.
+    // SAFETY: as above, and the texts end with a zero.
+    let follow_each_other = unsafe {
+        let mut texts = Vec::new();
+        for list in [argv, argv.add(argc + 1)] {
+            let all = (0..).map(|index| list.add(index).read());
+            texts.extend(all.take_while(|text| !text.is_null()));
+        }
+        let end = |text: *const u8| {
+            let text = core::ffi::CStr::from_ptr(text.cast());
+            text.as_ptr().add(text.count_bytes() + 1).cast()
+        };
+        texts.windows(2).all(|pair| end(pair[0]) == pair[1])
+    };
+    checks.that("the order of the texts", follow_each_other);
+    let fact = |number: usize| {
+        let mut all = facts.iter();
+        all.find(|[known, _]| *known == number)
+            .map_or(-1, |[_, value]| *value as isize)
+    };
+    checks.is("the size of pages", fact(6), PAGE as isize);
+    checks.is("ticks of a second", fact(17), 100);
+    checks.is("the user", fact(11), 0);
+    checks.is("the group", fact(14), 0);
+    checks.is("no more rights than the user", fact(23), 0);
+    checks.is("the start", fact(9), _start as *const () as isize);
+    checks.is("the size of a segment", fact(4), 56);
+    // SAFETY: the pointers in these facts lead to memory that stays.
+    unsafe {
+        // It is 0 if the linker has left the table out of all segments.
+        let table = fact(3) as *const u32;
+        let has_code = |index| table.byte_offset(index * 56).read() == 1;
+        let is_there = table.is_null() || (0..fact(5)).any(has_code);
+        checks.that("the table of segments", is_there);
+        let random = (fact(25) as *const [u64; 2]).read_unaligned();
+        checks.that("random numbers", random[0] != 0 && random[0] != random[1]);
+        let platform = core::ffi::CStr::from_ptr((fact(15) as *const u8).cast());
+        checks.that("the platform", platform == c"x86_64");
+        let path = core::ffi::CStr::from_ptr((fact(31) as *const u8).cast());
+        checks.that("its own path", path.to_bytes().ends_with(b"sys_check"));
+    }
+}
+
+/// Starts a thread as C libraries do. `work` gets a pointer.
+fn clone_thread(
+    flags: usize,
+    stack: &mut [usize],
+    numbers: [&AtomicU32; 2],
+    work: extern "C" fn(*const AtomicU32),
+    argument: &AtomicU32,
+) -> isize {
+    let [.., function, pointer] = stack else {
+        return EINVAL;
+    };
+    *function = work as usize;
+    *pointer = core::ptr::from_ref(argument) as usize;
+    let top = core::ptr::from_ref(function) as usize;
+    let result: isize;
+    // SAFETY: the new thread only uses the stack that it gets, and never leaves this code.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            "test rax, rax",
+            "jnz 2f",
+            "pop rax",
+            "pop rdi",
+            "and rsp, -16",
+            "call rax",
+            "xor edi, edi",
+            "mov eax, 60",
+            "syscall",
+            "2:",
+            inlateout("rax") 56usize => result,
+            in("rdi") flags,
+            in("rsi") top,
+            in("rdx") numbers[0].as_ptr(),
+            in("r10") numbers[1].as_ptr(),
+            in("r8") 0usize,
+            lateout("rcx") _,
+            lateout("r11") _,
+        );
+    }
+    result
+}
+
+const FUTEX: usize = 202;
+/// What the C libraries of Linux ask for, apart from the data of the thread.
+const LINUX_THREAD: usize = 0x5_0f00;
+const TELL_PARENT: usize = 0x10_0000;
+const CLEAR_NUMBER: usize = 0x20_0000;
+
+/// Waits until a number has another value, and gives up after a second.
+fn wait_while(word: &AtomicU32, value: u32) -> bool {
+    for _ in 0..100 {
+        if word.load(Ordering::SeqCst) != value {
+            return true;
+        }
+        let time = [0i64, 10_000_000];
+        let _ = call_with(
+            FUTEX,
+            &[
+                word.as_ptr() as usize,
+                0,
+                value as usize,
+                time.as_ptr() as usize,
+            ],
+        );
+    }
+    false
+}
+
+extern "C" fn add_one(word: *const AtomicU32) {
+    // SAFETY: the word is there until the thread has ended.
+    unsafe { &*word }.fetch_add(1, Ordering::SeqCst);
+}
+
+fn threads_of_clone(checks: &mut Checks) {
+    let word = AtomicU32::new(5);
+    let [first, second] = [const { AtomicU32::new(0) }; 2];
+    let mut stack = vec![0usize; 4096];
+    let flags = LINUX_THREAD | TELL_PARENT | 0x100_0000 | CLEAR_NUMBER;
+    let tid = clone_thread(flags, &mut stack, [&first, &second], add_one, &word);
+    checks.that("a thread of clone", tid > 0);
+    checks.is(
+        "tells its number",
+        first.load(Ordering::SeqCst) as isize,
+        tid,
+    );
+    checks.that("clears it at the end", wait_while(&second, tid as u32));
+    checks.is("has worked", word.load(Ordering::SeqCst) as isize, 6);
+    checks.is("and is no child", wait(-1, 1).0, -10);
+    let none = clone_thread(0x100 | 17, &mut stack, [&first, &second], add_one, &word);
+    checks.is("half a thread", none, EINVAL);
+}
+
+/// Sleeps on a futex that has 0, and then adds one to the number after it.
+extern "C" fn sleep_once(words: *const AtomicU32) {
+    // SAFETY: there are two words, until the thread has ended.
+    let (word, count) = unsafe { (&*words, &*words.add(1)) };
+    let all = u32::MAX as usize;
+    let _ = call_with(FUTEX, &[word.as_ptr() as usize, 0x89, 0, 0, 0, all]);
+    count.fetch_add(1, Ordering::SeqCst);
+}
+
+fn nanos() -> i64 {
+    let mut time = [0i64; 2];
+    let _ = call_with(228, &[1, time.as_mut_ptr() as usize]);
+    time[0] * 1_000_000_000 + time[1]
+}
+
+/// What other than waiting and waking a futex can do.
+fn futexes(checks: &mut Checks) {
+    const EAGAIN: isize = -11;
+    const ETIMEDOUT: isize = -110;
+    const WAIT_BITS: usize = 0x89;
+    const REALTIME: usize = 0x100;
+    let words = [const { AtomicU32::new(0) }; 2];
+    let place = words[0].as_ptr() as usize;
+    let all = u32::MAX as usize;
+    let wait_until = |clock: i32, option: usize, more: i64| {
+        let mut end = [0i64; 2];
+        let _ = call_with(228, &[clock as usize, end.as_mut_ptr() as usize]);
+        end[1] += more;
+        if end[1] >= 1_000_000_000 {
+            end = [end[0] + 1, end[1] - 1_000_000_000];
+        }
+        let start = nanos();
+        let result = call_with(
+            FUTEX,
+            &[place, WAIT_BITS | option, 0, end.as_ptr() as usize, 0, all],
+        );
+        (result, nanos() - start)
+    };
+    for (name, clock, option) in [("a time", 1, 0), ("a time of day", 0, REALTIME)] {
+        let (result, nanos) = wait_until(clock, option, 20_000_000);
+        checks.is(name, result, ETIMEDOUT);
+        checks.that("is an end", (10_000_000..1_000_000_000).contains(&nanos));
+    }
+    let past = [1i64, 0];
+    let past = past.as_ptr() as usize;
+    for (name, op, value, time, extra, expected) in [
+        ("a time that is over", WAIT_BITS, 0, past, all, ETIMEDOUT),
+        ("another value", WAIT_BITS, 1, 0, all, EAGAIN),
+        ("no bits to wait for", WAIT_BITS, 0, 0, 0, EINVAL),
+        ("no bits to wake", 0x8a, 1, 0, 0, EINVAL),
+        ("waking nobody", 0x8a, 1, 0, all, 0),
+        ("moving nobody", 0x83, 1, 1, 0, 0),
+        ("moving after a change", 0x84, 1, 1, 7, EAGAIN),
+        ("an unknown operation", 0x8c, 0, 0, 0, ENOSYS),
+        ("a clock for waking", 0x181, 1, 0, 0, ENOSYS),
+    ] {
+        let result = call_with(FUTEX, &[place, op, value, time, place + 4, extra]);
+        checks.is(name, result, expected);
+    }
+    let result = call_with(FUTEX, &[place, 0x83, 1, 1, KERNEL, 0]);
+    checks.is("moving to the kernel", result, EFAULT);
+
+    // Whoever wakes up has to look again, so more than asked for is fine, but nobody may be lost.
+    for (name, op, value, more, extra) in [
+        ("waking all", 0x8a, i32::MAX as usize, 0, all),
+        ("waking some bits", 0x8a, 1, 0, 1),
+        ("moving threads", 0x83, 1, i32::MAX as usize, 0),
+        ("moving with a value", 0x84, 1, i32::MAX as usize, 0),
+    ] {
+        words[1].store(0, Ordering::SeqCst);
+        let ends = [const { AtomicU32::new(1) }; 3];
+        let mut stacks = vec![vec![0usize; 2048]; ends.len()];
+        for (stack, end) in stacks.iter_mut().zip(&ends) {
+            let flags = LINUX_THREAD | 0x100_0000 | CLEAR_NUMBER;
+            let _ = clone_thread(flags, stack, [end, end], sleep_once, &words[0]);
+        }
+        let mut woken = 0;
+        for _ in 0..200 {
+            let _ = checks::sleep(5);
+            woken += call_with(FUTEX, &[place, op, value, more, place + 4, extra]).max(0);
+            if words[1].load(Ordering::SeqCst) == 3 {
+                break;
+            }
+        }
+        checks.is(name, woken, 3);
+        let have_ended = ends.iter().all(|end| {
+            let number = end.load(Ordering::SeqCst);
+            number == 0 || wait_while(end, number)
+        });
+        checks.that("they go on", have_ended);
+    }
+}
+
+/// Old calls that newer ones contain, and numbers with 32 bits as C libraries pass them.
+fn small_numbers(checks: &mut Checks) {
+    const ANY: usize = 0xffff_ffff;
+    const GARBAGE: usize = 0x1234_5678 << 32;
+    let path = format!("{PLACE}/created");
+    let link = format!("{PLACE}/created-link");
+    let (file, name) = (cstr(path.as_bytes()), cstr(link.as_bytes()));
+    let [file, name] = [&file, &name].map(|path| path.as_ptr() as usize);
+    let own = |path: usize, follows: bool| {
+        let mut stat = [0u32; 64];
+        let flags = if follows { 0 } else { 0x100 };
+        let _ = call_with(262, &[0, path, stat.as_mut_ptr() as usize, flags]);
+        [stat[7], stat[8]]
+    };
+    let fd = call_with(85, &[file, 0o600]);
+    checks.that("creat", fd >= 0);
+    let fd = fd as usize;
+    checks.is("only for writing", call_with(0, &[fd, file, 0]), -9);
+    checks.is("syncfs", call_with(306, &[fd]), 0);
+    checks.is("without a file", call_with(306, &[ANY]), -9);
+    let _ = call_with(3, &[fd]);
+    let _ = call_with(88, &[file, name]);
+    checks.is("lchown", call_with(94, &[name, 5, 6]), 0);
+    checks.that("changes the link", own(name, false) == [5, 6]);
+    checks.that("and not the file", own(name, true) == [0, 0]);
+    let kept = call_with(94, &[name, ANY, GARBAGE | 7]);
+    checks.is("-1 with 32 bits", kept, 0);
+    checks.that("keeps the owner", own(name, false) == [5, 7]);
+    for path in [file, name] {
+        let _ = call_with(87, &[path]);
+    }
+
+    let mut action = [0usize; 4];
+    let action = action.as_mut_ptr() as usize;
+    let is_known = |signal: &usize| call_with(13, &[*signal, 0, action, 8]) == 0;
+    checks.that(
+        "all signals up to 31",
+        (1..32).all(|signal| is_known(&signal)),
+    );
+    let child = spawn(|| call_with(62, &[sys::getpid() as usize, 16]) as i32);
+    checks.is("SIGSTKFLT ends a program", wait(child, 0).1 as isize, 16);
+
+    let mut ends = [0i32; 2];
+    let _ = call_with(293, &[ends.as_mut_ptr() as usize, 0o4000]);
+    let flags = ends.map(|end| call_with(72, &[end as usize, 3]));
+    checks.that("the directions of a pipe", flags == [0o4000, 0o4001]);
+    for end in ends {
+        let _ = sys::close(end);
+    }
+
+    checks.is("nobody is -1", call_with(105, &[ANY]), EINVAL);
+    checks.is("no group, too", call_with(106, &[ANY]), EINVAL);
+    let child = spawn(|| 3);
+    let mut status = 0i32;
+    let place = &raw mut status as usize;
+    checks.is(
+        "wait for any child",
+        call_with(61, &[ANY, place, 0, 0]),
+        child,
+    );
+    let child = spawn(|| {
+        let _ = call_with(109, &[GARBAGE, GARBAGE]);
+        loop {
+            let _ = call_with(34, &[]);
+        }
+    });
+    let mut is_leader = false;
+    for _ in 0..200 {
+        is_leader = call_with(121, &[child as usize]) == child;
+        if is_leader {
+            break;
+        }
+        let _ = checks::sleep(5);
+    }
+    checks.that("a group of its own", is_leader);
+    let group = (-(child as i32)) as u32 as usize;
+    checks.is("a signal for the group", call_with(62, &[group, 9]), 0);
+    checks.is("reaches it", call_with(61, &[group, place, 0, 0]), child);
+    checks.is("with the signal", status as isize & 0x7f, 9);
+}
+
+/// Options of sockets that programs for Linux do not go on without.
+fn socket_options(checks: &mut Checks) {
+    const ENOPROTOOPT: isize = -92;
+    let socket = |kind| call_with(41, &[2, kind, 0]) as usize;
+    let [stream, datagram] = [1, 2].map(socket);
+    for (name, fd, level, option, value, expected) in [
+        ("errors of the network", datagram, 0, 11, 1, 0),
+        ("the time before the first probe", stream, 6, 4, 60, 0),
+        ("the time between two", stream, 6, 5, 1, 0),
+        ("how many", stream, 6, 6, 127, 0),
+        ("too many", stream, 6, 6, 128, EINVAL),
+        ("no time", stream, 6, 4, 0, EINVAL),
+        ("too much time", stream, 6, 5, 32_768, EINVAL),
+        ("an option that is unknown", stream, 6, 99, 1, ENOPROTOOPT),
+    ] {
+        let value = value as i32;
+        let place = &raw const value as usize;
+        let result = call_with(54, &[fd, level, option, place, 4]);
+        checks.is(name, result, expected);
+    }
+    for (level, option, expected) in [(6, 4, 7200), (6, 5, 75), (6, 6, 9)] {
+        let (mut value, mut len) = (0i32, 4u32);
+        let [place, size] = [&raw mut value as usize, &raw mut len as usize];
+        let _ = call_with(55, &[stream, level, option, place, size]);
+        checks.is("the usual value", value as isize, expected);
+    }
+    for fd in [stream, datagram] {
+        let _ = call_with(3, &[fd]);
+    }
+}
+
+/// Several messages with one call.
+fn many_messages(checks: &mut Checks) {
+    const SEND: usize = 307;
+    const RECEIVE: usize = 299;
+    const EAGAIN: isize = -11;
+    const EBADF: isize = -9;
+    const ENOTSOCK: isize = -88;
+    const DONT_WAIT: usize = 0x40;
+    const WAIT_FOR_ONE: usize = 0x1_0000;
+    let mut ends = [0i32; 2];
+    // Local datagrams.
+    let _ = call_with(53, &[1, 2, 0, ends.as_mut_ptr() as usize]);
+    let [first, second] = ends.map(|end| end as usize);
+    let texts = [b"one".as_slice(), b"three", b"seven77"];
+    let mut buffers = [[0u8; 16]; 4];
+    let list = |parts: &[[usize; 2]]| -> Vec<[usize; 8]> {
+        let entry = |part: &[usize; 2]| [0, 0, part.as_ptr() as usize, 1, 0, 0, 0, 0];
+        parts.iter().map(entry).collect()
+    };
+    let out = texts.map(|text| [text.as_ptr() as usize, text.len()]);
+    let mut out = list(&out);
+    let into = buffers
+        .each_mut()
+        .map(|buffer| [buffer.as_mut_ptr() as usize, 16]);
+    let mut into = list(&into);
+    let send = |out: &mut [[usize; 8]], count| {
+        call_with(SEND, &[first, out.as_mut_ptr() as usize, count, 0])
+    };
+    let receive = |into: &mut [[usize; 8]], count, flags, time: usize| {
+        let place = into.as_mut_ptr() as usize;
+        call_with(RECEIVE, &[second, place, count, flags, time])
+    };
+    checks.is("send three messages", send(&mut out, 3), 3);
+    let sizes = |list: &[[usize; 8]]| [0, 1, 2].map(|index| list[index][7]);
+    checks.that("tells their sizes", sizes(&out) == [3, 5, 7]);
+    checks.is("receive two", receive(&mut into, 2, 0, 0), 2);
+    checks.is("what is there", receive(&mut into[2..], 2, DONT_WAIT, 0), 1);
+    checks.that("and their sizes", sizes(&into) == [3, 5, 7]);
+    let is_right = texts
+        .iter()
+        .zip(&buffers)
+        .all(|(text, buffer)| buffer.starts_with(text));
+    checks.that("each in its place", is_right);
+    checks.is("nothing", receive(&mut into, 2, DONT_WAIT, 0), EAGAIN);
+    let _ = send(&mut out, 2);
+    checks.is(
+        "wait only for the first",
+        receive(&mut into, 4, WAIT_FOR_ONE, 0),
+        2,
+    );
+
+    let _ = send(&mut out, 3);
+    let mut time = [0usize; 2];
+    let place = time.as_mut_ptr() as usize;
+    checks.is(
+        "no time for a second one",
+        receive(&mut into, 3, 0, place),
+        1,
+    );
+    time[0] = 100;
+    checks.is(
+        "much time",
+        receive(&mut into, 2, 0, time.as_mut_ptr() as usize),
+        2,
+    );
+    checks.that("tells the rest", time[0] == 99);
+    time = [0, 1_000_000_000];
+    checks.is(
+        "a wrong time",
+        receive(&mut into, 1, 0, time.as_mut_ptr() as usize),
+        EINVAL,
+    );
+
+    // One after the last that is right.
+    out[1][2] = KERNEL;
+    checks.is("an error after the first", send(&mut out, 3), 1);
+    checks.is("an error in the first", send(&mut out[1..], 2), EFAULT);
+    checks.is("no messages", send(&mut out, 0), 0);
+    let place = into.as_mut_ptr() as usize;
+    checks.is(
+        "no such file",
+        call_with(RECEIVE, &[99, place, 1, 0, 0]),
+        EBADF,
+    );
+    checks.is("no socket", call_with(SEND, &[0, place, 1, 0]), ENOTSOCK);
+    for end in ends {
+        let _ = sys::close(end);
+    }
 }
 
 /// The options of `clone` that a new process can have.
@@ -2048,12 +2628,26 @@ fn clones(checks: &mut Checks) {
     ] {
         checks.is(name, clone(flags, [0, 0]), EINVAL);
     }
-    checks.is("numbers", clone(0x100000 | SIGCHLD, [place, 0]), EINVAL);
-    checks.is(
-        "numbers without the option",
-        clone(SIGCHLD, [place, 0]),
-        EINVAL,
-    );
+    let read = || {
+        // SAFETY: the variable lives until the end of this function.
+        unsafe { (place as *const u32).read_volatile() as isize }
+    };
+    // Programs leave anything in the arguments that they do not use.
+    for (name, options, is_told) in [
+        ("numbers", 0x10_0000, [true, false]),
+        ("a number for the child", 0x100_0000, [false, true]),
+        ("numbers without the option", 0, [false, false]),
+    ] {
+        // SAFETY: as above.
+        unsafe { (place as *mut u32).write_volatile(0) };
+        let pid = clone(options | SIGCHLD, [place, place]);
+        if pid == 0 {
+            sys::exit_group(i32::from(read() == sys::getpid() as isize));
+        }
+        let child = wait(pid, 0).1 as isize == exited(1) as isize;
+        checks.that(name, (read() == pid) == is_told[0]);
+        checks.that("in the child", child == is_told[1]);
+    }
     let kernel = call_with(CLONE, &[0x80000 | SIGCHLD, 0, 0, 0, KERNEL]);
     checks.is("data of the kernel", kernel, EINVAL);
     let stack = call_with(CLONE, &[LEND_MEMORY | SIGCHLD, KERNEL, 0, 0, 0]);

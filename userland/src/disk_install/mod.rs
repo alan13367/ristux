@@ -13,7 +13,7 @@
 use alloc::{vec, vec::Vec};
 use core::ops::Range;
 
-mod ext2;
+pub mod ext2;
 mod gpt;
 
 pub const SECTOR: u64 = 512;

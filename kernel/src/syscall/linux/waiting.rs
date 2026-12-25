@@ -405,7 +405,7 @@ pub(super) fn read_duration(addr: usize, parts: u64) -> Result<u64, i64> {
         .saturating_add(rest * (NANOS / parts)))
 }
 
-fn write_duration(addr: usize, nanos: u64, parts: u64) -> Result<(), i64> {
+pub(super) fn write_duration(addr: usize, nanos: u64, parts: u64) -> Result<(), i64> {
     let mut bytes = [0; 16];
     bytes[..8].copy_from_slice(&(nanos / NANOS).to_le_bytes());
     bytes[8..].copy_from_slice(&(nanos % NANOS / (NANOS / parts)).to_le_bytes());
@@ -466,11 +466,24 @@ fn sleep(deadline: u64, remaining: usize) -> Result<u64, i64> {
         .map_err(|err| wait_errno(err, Some(deadline), EAGAIN))
 }
 
-pub(super) fn futex(addr: usize, op: i32, value: i32, timeout: usize) -> Result<u64, i64> {
+/// `timeout` is a number for the calls that wake threads, and `other` and `extra` are only for some.
+pub(super) fn futex(
+    addr: usize,
+    op: i32,
+    value: i32,
+    timeout: usize,
+    other: usize,
+    extra: u32,
+) -> Result<u64, i64> {
     const FUTEX_WAIT: i32 = 0;
     const FUTEX_WAKE: i32 = 1;
+    const FUTEX_REQUEUE: i32 = 3;
+    const FUTEX_CMP_REQUEUE: i32 = 4;
+    const FUTEX_WAIT_BITSET: i32 = 9;
+    const FUTEX_WAKE_BITSET: i32 = 10;
     /// The kernel finds out itself whether other programs have the same memory.
     const FUTEX_PRIVATE_FLAG: i32 = 0x80;
+    const FUTEX_CLOCK_REALTIME: i32 = 0x100;
 
     if addr % 4 != 0 {
         return Err(EINVAL);
@@ -482,13 +495,54 @@ pub(super) fn futex(addr: usize, op: i32, value: i32, timeout: usize) -> Result<
     // This also makes sure that the page exists.
     read()?;
     let event = memory.futex(addr);
-    match op & !FUTEX_PRIVATE_FLAG {
-        FUTEX_WAKE => {
-            let limit = usize::try_from(value).map_err(|_| EINVAL)?;
+    let command = op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
+    let is_realtime = op & FUTEX_CLOCK_REALTIME != 0;
+    if is_realtime && !matches!(command, FUTEX_WAIT | FUTEX_WAIT_BITSET) {
+        return Err(ENOSYS);
+    }
+    let has_bits = matches!(command, FUTEX_WAIT_BITSET | FUTEX_WAKE_BITSET);
+    if has_bits && extra == 0 {
+        return Err(EINVAL);
+    }
+    let count = |number: i32| usize::try_from(number).map_err(|_| EINVAL);
+    match command {
+        FUTEX_WAKE => Ok(sched::notify_some(event, count(value)?) as u64),
+        // Nobody keeps the bits of those who wait. Waking one too many is always allowed, because
+        // everybody has to look at the value again, but one too few is not.
+        FUTEX_WAKE_BITSET => {
+            let limit = match extra {
+                u32::MAX => count(value)?,
+                _ => usize::MAX,
+            };
             Ok(sched::notify_some(event, limit) as u64)
         }
-        FUTEX_WAIT => {
-            let deadline = read_deadline(timeout, NANOS)?;
+        // For the same reason, those who should wait at another address from now on can as well
+        // wake up, and go there themselves.
+        FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
+            let limit = count(value)?.saturating_add(count(timeout as i32)?);
+            if other % 4 != 0 {
+                return Err(EINVAL);
+            }
+            uaccess::check_read(other, 4)?;
+            if command == FUTEX_CMP_REQUEUE && read()? != extra as i32 {
+                return Err(EAGAIN);
+            }
+            Ok(sched::notify_some(event, limit) as u64)
+        }
+        FUTEX_WAIT | FUTEX_WAIT_BITSET => {
+            let deadline = match command {
+                FUTEX_WAIT => read_deadline(timeout, NANOS)?,
+                _ if timeout == 0 => None,
+                // The time when it ends, and not how long it takes.
+                _ => {
+                    let end = read_duration(timeout, NANOS)?;
+                    Some(if is_realtime {
+                        deadline_after(end.saturating_sub(crate::time::now_nanos()))
+                    } else {
+                        end
+                    })
+                }
+            };
             let result = sched::wait_to_be_chosen(event, deadline, || match read() {
                 Ok(current) if current == value => None,
                 Ok(_) => Some(EAGAIN),

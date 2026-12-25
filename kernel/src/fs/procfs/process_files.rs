@@ -288,6 +288,7 @@ fn maps(pid: Pid) -> Option<Vec<u8>> {
             UserProtection::ReadOnly => "r--",
             UserProtection::ReadWrite => "rw-",
             UserProtection::ReadExecute => "r-x",
+            UserProtection::Everything => "rwx",
         };
         let start = text.len();
         let _ = write!(

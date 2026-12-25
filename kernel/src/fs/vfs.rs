@@ -419,6 +419,10 @@ impl Volume {
         volume!(self, fs => fs.punch(ino, start, end), Err(VfsError::ReadOnly))
     }
 
+    fn extent(&self, ino: Ino, offset: u64) -> FsResult<(bool, u64)> {
+        volume!(self, fs => fs.extent(ino, offset), Ok((true, u64::MAX)))
+    }
+
     fn create(&mut self, directory: Ino, name: &str, node: &NewNode) -> FsResult<Ino> {
         volume!(self, fs => fs.create(directory, name, node), Err(VfsError::ReadOnly))
     }
@@ -1385,7 +1389,8 @@ impl Vfs {
             self.add_open(OpenFile {
                 read,
                 write: !read,
-                flags,
+                // The lowest bit is `O_WRONLY`.
+                flags: flags | u32::from(!read),
                 ..OpenFile::new(Object::Pipe(pipe), false)
             })
         });
@@ -1704,6 +1709,41 @@ impl Vfs {
             file.entries = None;
         }
         Ok(target)
+    }
+
+    /// Goes on with the search for data or a hole from `place`. Without an end, `Err` has the
+    /// place to go on from.
+    fn seek_extent(
+        &mut self,
+        handle: &File,
+        mut place: u64,
+        wants_data: bool,
+    ) -> FsResult<Result<u64, u64>> {
+        /// So many are looked at with the lock held.
+        const STEPS: usize = 32;
+
+        let Object::Node(node, _) = self.file(handle)?.object else {
+            return Err(VfsError::NotSeekable);
+        };
+        let info = self.info(node)?;
+        if info.kind != NodeKind::File {
+            return Err(VfsError::Invalid);
+        }
+        for _ in 0..STEPS {
+            if place >= info.size {
+                // Every file has a hole behind its end.
+                return match wants_data {
+                    true => Err(VfsError::NoMoreData),
+                    false => self.seek(handle, info.size as i64, 0).map(Ok),
+                };
+            }
+            let (is_data, end) = self.file_extent(node, place, info.size)?;
+            if is_data == wants_data {
+                return self.seek(handle, place as i64, 0).map(Ok);
+            }
+            place = end;
+        }
+        Ok(Err(place))
     }
 
     fn truncate(&mut self, handle: &File, size: u64) -> FsResult<()> {
@@ -2665,8 +2705,26 @@ impl File {
     }
 
     pub fn seek(&self, offset: i64, whence: u32) -> FsResult<u64> {
+        const SEEK_DATA: u32 = 3;
+        const SEEK_HOLE: u32 = 4;
+
         self.check_has_position()?;
-        with_vfs(|vfs| vfs.seek(self, offset, whence))
+        if !matches!(whence, SEEK_DATA | SEEK_HOLE) {
+            return with_vfs(|vfs| vfs.seek(self, offset, whence));
+        }
+        let mut place = u64::try_from(offset).map_err(|_| VfsError::NoMoreData)?;
+        if place >= self.stat()?.info.size {
+            return match self.stat()?.info.kind {
+                NodeKind::File => Err(VfsError::NoMoreData),
+                _ => Err(VfsError::Invalid),
+            };
+        }
+        loop {
+            match with_vfs(|vfs| vfs.seek_extent(self, place, whence == SEEK_DATA))? {
+                Ok(found) => return Ok(found),
+                Err(next) => place = next,
+            }
+        }
     }
 
     pub fn truncate(&self, size: u64) -> FsResult<()> {
