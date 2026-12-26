@@ -240,14 +240,16 @@ case "$SCENARIO" in
     ;;
   cpus)
     # The most CPUs the kernel uses: the self-tests meet on every one of them at
-    # boot, and proc_check runs its checks on as many as the computer has.
+    # boot, programs see 64, and proc_check pins a thread to each in turn.
     QEMU_FLAGS="-m 2048M -smp 64 -cpu max"
-    TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-300}"
-    COMMANDS=("proc_check" "__expect proc_check: " "__prompt")
+    TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-600}"
+    COMMANDS=("nproc" "proc_check cpus" "__expect proc_check: " "__prompt")
     EXPECTS=(
       "Kernel self-test harness passed"
-      "SMP self-test passed: 64 CPU(s) at the same time."
+      "CPUs: 64 found (ACPI MADT), 64 used at most."
       "CPUs: 64 in use."
+      "SMP self-test passed: 64 CPU(s) at the same time."
+      "^64$"
       "^proc_check: [0-9]* passed, 0 failed$"
     )
     ;;

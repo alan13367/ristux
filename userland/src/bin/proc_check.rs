@@ -1,7 +1,7 @@
 //! Checks processes, threads, signals, and waiting against what Linux does.
 //!
-//! `proc_check` runs all checks, `proc_check verbose` also shows those that pass, and
-//! `proc_check speed` measures the scheduler.
+//! `proc_check` runs all checks, `proc_check cpus` only those of the CPUs, and `proc_check
+//! verbose` also shows those that pass. `proc_check speed` measures the scheduler.
 
 #![no_std]
 #![no_main]
@@ -2252,7 +2252,8 @@ fn set_attributes(values: &mut [u32; 14]) -> isize {
     unsafe { sys::syscall6(314, 0, values.as_mut_ptr() as usize, 0, 0, 0, 0) }
 }
 
-fn check_settings(checks: &mut Checks) {
+/// A thread may choose any CPU, and children inherit its choice.
+fn check_cpus(checks: &mut Checks) {
     let all = cpus();
     checks.that("there is a CPU", all != 0);
     let mut ok = true;
@@ -2274,6 +2275,10 @@ fn check_settings(checks: &mut Checks) {
         sys::sched_setaffinity(99_999, 1),
         ESRCH,
     );
+}
+
+fn check_settings(checks: &mut Checks) {
+    check_cpus(checks);
 
     checks.is("nice value", sys::getpriority(0, 0), 20);
     let status = status_of(|| {
@@ -2565,6 +2570,12 @@ fn stress(seconds: u64) -> i32 {
     0
 }
 
+fn run_cpus() -> i32 {
+    let mut checks = Checks::new("proc_check", false);
+    check_cpus(&mut checks);
+    checks.finish()
+}
+
 fn run_all(is_verbose: bool) -> i32 {
     let mut checks = Checks::new("proc_check", is_verbose);
     for check in [
@@ -2643,6 +2654,7 @@ fn main(args: &[&[u8]]) -> i32 {
     match args.get(1).copied() {
         None => run_all(false),
         Some(b"verbose") => run_all(true),
+        Some(b"cpus") => run_cpus(),
         Some(b"speed") => measure(),
         Some(b"stress") => {
             let seconds = args.get(2).and_then(|text| str::from_utf8(text).ok());
@@ -2651,7 +2663,7 @@ fn main(args: &[&[u8]]) -> i32 {
         // Used by the checks themselves.
         Some(b"pid") => (sys::getpid() & 0x7f) as i32,
         Some(_) => {
-            print("usage: proc_check [speed|verbose|stress <seconds>]\n");
+            print("usage: proc_check [cpus|speed|verbose|stress [seconds]]\n");
             2
         }
     }
