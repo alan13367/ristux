@@ -22,6 +22,8 @@ SECTIONS
 
     /* Transition VMA to higher-half, keeping LMA contiguous */
     . = . + 0xffffffff80000000;
+    /* The kernel sets how its own pages may be used, so it has to start with one. */
+    . = ALIGN(4K);
     __kernel_start = .;
 
     .text ALIGN(4K) : AT(ADDR(.text) - 0xffffffff80000000)

@@ -193,6 +193,11 @@ pub fn protect_kernel() {
     let code = ptr::addr_of!(__kernel_start) as usize..ptr::addr_of!(__kernel_code_end) as usize;
     let end = ptr::addr_of!(__kernel_constants_end) as usize;
     let fixed = virt_to_phys(code.start)..virt_to_phys(end);
+    // The low bits of an address mean something else in an entry, such as not to use the caches.
+    assert!(
+        fixed.start.is_multiple_of(FRAME_SIZE) && fixed.end.is_multiple_of(FRAME_SIZE),
+        "the kernel does not start and end with a page"
+    );
     // SAFETY: nothing writes to these, and only the code is run.
     unsafe {
         // The other CPUs start at a low address, whose tables are the same until now.
@@ -316,6 +321,33 @@ pub fn is_protected() -> bool {
     // SAFETY: as above.
     let entries = unsafe { &(&(*boot_root_table()).entries)[KERNEL_P4_START..] };
     !nx_enabled() || entries.iter().all(|entry| unsafe { is_fine(*entry, 3) })
+}
+
+/// Whether the caches are used for all memory of the kernel. It works without them, too, but a
+/// hundred times slower, and QEMU does not show that.
+pub fn is_cached() -> bool {
+    unsafe fn is_fine(entry: u64, level: usize) -> bool {
+        if entry & PRESENT == 0 {
+            return true;
+        }
+        if entry & (WRITE_THROUGH | CACHE_DISABLE) != 0 {
+            return false;
+        }
+        if level == 0 || entry & HUGE_PAGE != 0 {
+            return true;
+        }
+        let table = phys_to_virt((entry & ADDR_MASK) as usize) as *const PageTable;
+        // SAFETY: tables of the kernel are never freed.
+        unsafe {
+            let entries = &(*table).entries;
+            entries.iter().all(|entry| is_fine(*entry, level - 1))
+        }
+    }
+    // Devices have addresses of their own.
+    [KERNEL_HIGH_BASE, PHYSMAP_BASE].iter().all(|base| {
+        // SAFETY: as above.
+        unsafe { is_fine((*boot_root_table()).entries[p4_index(*base)], 3) }
+    })
 }
 
 /// Removes the low addresses, which only the start of the CPUs needs. A null pointer in the kernel
@@ -558,12 +590,12 @@ pub unsafe fn map_page_at(
         if (*entry & ADDR_MASK) as usize == phys {
             return Err(PagingError::AlreadyMapped);
         }
-        *entry = phys as u64 | flags.0;
+        *entry = phys as u64 & ADDR_MASK | flags.0;
         flush(virt);
         return Ok(());
     }
 
-    *entry = phys as u64 | flags.0;
+    *entry = phys as u64 & ADDR_MASK | flags.0;
     flush(virt);
     Ok(())
 }

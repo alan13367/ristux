@@ -38,6 +38,10 @@ fn run() {
         "memory of the kernel can be both written and run",
     );
     ensure(
+        memory::paging::is_cached(),
+        "memory of the kernel is used without the caches",
+    );
+    ensure(
         crate::drivers::usb::self_test(),
         "USB self-test failed: input reports or network blocks",
     );
