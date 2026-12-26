@@ -248,7 +248,7 @@ first three.
 
 | Area | Limit |
 | --- | --- |
-| Processors | At most eight. All devices interrupt the first one. |
+| Processors | At most 64. All devices interrupt the first one. |
 | Memory | At most 64 GiB. At most 4 GiB of files stay in memory. No swap, and no large pages for programs. |
 | Kernel heap | 512 MiB that are always taken. The system stops when it is full. They are part of the kernel image, which must fit in one free range of low memory. |
 | Locks | The process table and the file system have one lock each. Programs that only read files share that one, but whoever writes, creates, or deletes has it alone. |

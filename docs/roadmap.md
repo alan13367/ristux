@@ -24,7 +24,7 @@ desktop, the network, and the compiler. It was not installed there.
 
 | Area | State | Details |
 | --- | --- | --- |
-| Kernel | Users and permissions, processes and threads on up to eight CPUs, a fair scheduler, virtual memory, files with a journal, IPv4 and IPv6 | [kernel.md](kernel.md) |
+| Kernel | Users and permissions, processes and threads on up to 64 CPUs, a fair scheduler, virtual memory, files with a journal, IPv4 and IPv6 | [kernel.md](kernel.md) |
 | Interface for programs | About 240 system calls of Linux; programs compiled for Linux run unchanged | [abi.md](abi.md), [linux.md](linux.md) |
 | Devices | SATA, NVMe, SD, eMMC, and USB disks; wired network; USB and PS/2 input; sound | [drivers.md](drivers.md) |
 | Installer | Whole disks, or beside another system; detects the hardware; no command line | [installer.md](installer.md) |
@@ -54,7 +54,7 @@ matters to some.
 | Pictures on a TV that cuts off the edges | Later | A margin in the settings, for TVs that cannot turn it off |
 | Bluetooth, cameras, printers, gamepads | Hurts | A driver or a service for each |
 | Processors without AVX2, such as Pentium and Celeron up to about 2020 | Later | `curl` with HTTPS, SSH, and Yawl need it for their cryptography |
-| Large computers | Later | More than eight CPUs, more than 64 GiB, disks with sectors of 4 KiB |
+| Large computers | Later | More than 64 CPUs, more than 64 GiB, disks with sectors of 4 KiB |
 | Secure Boot | Later | A signed boot loader. It has to be turned off now. |
 
 ### Files and disks

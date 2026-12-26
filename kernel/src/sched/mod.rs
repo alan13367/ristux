@@ -44,7 +44,8 @@ use crate::{
     sync::spinlock::{SpinLock, SpinLockGuard, is_panicking},
 };
 
-pub const MAX_CPUS: usize = 8;
+/// The most CPUs the kernel uses. CPU sets are `u64` bitmasks, so this cannot exceed 64.
+pub const MAX_CPUS: usize = 64;
 /// Interrupts that CPUs send each other.
 pub const FLUSH_VECTOR: u8 = 0xf0;
 pub const RESCHEDULE_VECTOR: u8 = 0xf1;

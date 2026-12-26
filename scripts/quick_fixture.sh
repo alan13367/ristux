@@ -238,6 +238,19 @@ case "$SCENARIO" in
     COMMANDS=("proc_check" "__expect proc_check: " "__prompt")
     EXPECTS=("^proc_check: [0-9]* passed, 0 failed$")
     ;;
+  cpus)
+    # The most CPUs the kernel uses: the self-tests meet on every one of them at
+    # boot, and proc_check runs its checks on as many as the computer has.
+    QEMU_FLAGS="-m 2048M -smp 64 -cpu max"
+    TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-300}"
+    COMMANDS=("proc_check" "__expect proc_check: " "__prompt")
+    EXPECTS=(
+      "Kernel self-test harness passed"
+      "SMP self-test passed: 64 CPU(s) at the same time."
+      "CPUs: 64 in use."
+      "^proc_check: [0-9]* passed, 0 failed$"
+    )
+    ;;
   hardware)
     # What the hardware reports about itself: an NMI, an error that memory has corrected,
     # and one that ends the system.

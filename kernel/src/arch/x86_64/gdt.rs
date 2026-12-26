@@ -1,12 +1,13 @@
 use core::{arch::asm, mem, ptr};
 
+use crate::sched::MAX_CPUS;
+
 const KERNEL_CODE_SELECTOR: u16 = 0x08;
 const KERNEL_DATA_SELECTOR: u16 = 0x10;
 const TSS_SELECTOR: u16 = 0x18;
 const USER_DATA_SELECTOR: u16 = 0x28 | 3;
 const USER_CODE_SELECTOR: u16 = 0x30 | 3;
 const STACK_SIZE: usize = 4096 * 5;
-const MAX_CPUS: usize = 8;
 
 #[repr(C, packed)]
 struct DescriptorTablePointer {

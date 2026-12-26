@@ -142,7 +142,7 @@ yescrypt (`$y$`), the default of some distributions, is not supported.
 
 ## Scheduling and Threads
 
-Programs run on all CPUs, up to eight. The boot option `maxcpus=<n>` uses fewer.
+Programs run on all CPUs, up to 64. The boot option `maxcpus=<n>` uses fewer.
 They are preempted by timer interrupts and may also yield with `sched_yield`.
 
 Threads share a CPU by weight, which follows from the `nice` value as on Linux: 0 gets
