@@ -1,0 +1,11 @@
+[package]
+name = "ristux-http"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Connections, requests, and answers, for our programs and for Cargo.
+
+[dependencies]
+rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12"] }
+rustls-graviola = "0.4.6"

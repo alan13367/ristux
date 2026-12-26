@@ -1,5 +1,5 @@
 use crate::spec::{
-    Arch, Cc, LinkerFlavor, Lld, Os, PanicStrategy, RelocModel, Target, TargetMetadata,
+    Arch, Cc, LinkerFlavor, Lld, Os, RelocModel, Target, TargetMetadata,
     TargetOptions, cvs,
 };
 
@@ -14,7 +14,6 @@ pub(crate) fn target() -> Target {
         linker: Some("ristux-ld".into()),
         dynamic_linking: true,
         disable_redzone: true,
-        panic_strategy: PanicStrategy::Abort,
         relocation_model: RelocModel::Static,
         ..Default::default()
     };

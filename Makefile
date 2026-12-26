@@ -61,7 +61,7 @@ USERLAND_RS_SRC := \
 	$(wildcard userland/src/*.rs) \
 	$(wildcard userland/src/bin/*.rs) \
 	targets/x86_64-unknown-ristux.json
-USERLAND_RS_BINS := init sh cat echo loadkeys login seat fdisk fs_check disk_check fat_check perm_check proc_check sandbox_check filter_check ipc_check tty_check input_check display_check sound_check net_check mem_check sys_check break_check su sudo passwd users shutdown loopback_check pty_shell_check sig_demo edit ansi_demo ar pkgconf make toolchain rustc cargo rustdoc ristux_ld rust_host_probe rustc_metadata_probe ls pwd udp
+USERLAND_RS_BINS := init sh cat echo loadkeys login seat fdisk fs_check disk_check fat_check perm_check proc_check sandbox_check filter_check ipc_check tty_check input_check display_check sound_check net_check mem_check sys_check break_check su sudo passwd users shutdown loopback_check pty_shell_check sig_demo edit ansi_demo ar pkgconf make toolchain ristux_ld rust_host_probe rustc_metadata_probe ls pwd udp
 USERLAND_RS_STAMP := build/userland/.rust-stamp
 ROOTFS_BUILDER := build/build_rootfs
 EXT2_DISK_BUILDER := build/build_ext2_disk
@@ -85,28 +85,25 @@ ROOTFS_CARGO_GIT_FIXTURE_DIR := build/testdata/cargo-git-dependency
 ROOTFS_CARGO_GIT_FIXTURE_STAMP := build/testdata/cargo-git-dependency.stamp
 ROOTFS_CARGO_GIT_FIXTURE_TAR := build/testdata/cargo-git-dependency.tar
 ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE := build/testdata/cargo-git-dependency.tar.gz
-RUST_SYSROOT_TREE := build/rustlib
-RUST_SYSROOT_LIBDIR := $(RUST_SYSROOT_TREE)/x86_64-unknown-ristux/lib
-RUST_SYSROOT_STAMP := build/rustlib.stamp
-RUST_STD_PROBE_ELF := build/userland/rust_std_probe.elf
-RUST_STD_CHECK_ELF := build/userland/std_check.elf
-RUST_STD_SYSROOT_TREE := build/rust-std-sysroot
-RUST_STD_SYSROOT_STAMP := build/rust-std-sysroot.stamp
-RUST_PANIC_RUNTIME_SRC := toolchain/ristux-panic-runtime.rs
-RUST_PANIC_RUNTIME_RLIB := $(RUST_STD_SYSROOT_TREE)/x86_64-unknown-ristux/lib/libristux_panic.rlib
-RUST_OFFICIAL_RUSTC := build/official-rust/bin/rustc
-RUST_OFFICIAL_CARGO := build/official-rust/bin/cargo
-RUST_OFFICIAL_TOOLS_STAMP := build/official-rust/tools.stamp
-RUST_OFFICIAL_SYSROOT_TREE := build/official-rust/rustlib
-RUST_OFFICIAL_SYSROOT_STAMP := build/official-rust/rustlib.stamp
+RUST_STD_PROBE_ELF := build/userland/std_probe
+RUST_STD_CHECK_ELF := build/userland/std_check
+# The compiler inside Ristux, which is also rustdoc, and Cargo.
+RUSTC_PROGRAM := build/official-rust/bin/rustc
+CARGO_PROGRAM := build/official-rust/bin/cargo
+# The changed source of the library, and the linker for this computer.
+RUST_STAMP := build/rust.stamp
 RUST_OVERLAY_TREE := toolchain/rust-overlay
 RUST_MANIFEST_TEMPLATE := rootfs/usr/lib/rustlib/ristux-rust-manifest.toml.in
 RUST_MANIFEST := build/ristux-rust-manifest.toml
-# What the compiler and std are built from. The probes are only built with them.
-RUST_OVERLAY_INPUTS := $(shell find $(RUST_OVERLAY_TREE) -type f -not -path '*/probe/*' -not -name '*.md' 2>/dev/null) $(wildcard scripts/lib/*.py)
-# The standard library and programs that are built on this computer, with LLVM.
+# What std is built from. The probes are only built with it.
+RUST_OVERLAY_INPUTS := $(shell find $(RUST_OVERLAY_TREE) -type f -not -path '*/probe/*' -not -name '*.md' 2>/dev/null) scripts/lib/ristux_libc_patch.py scripts/lib/ristux_std_patch.py scripts/lib/ristux_vendor.py
+CARGO_INPUTS := scripts/build_cargo.sh scripts/lib/ristux_cargo_patch.py $(shell find toolchain/cargo programs/http -type f 2>/dev/null)
+# The standard library for the programs that come with the system.
 RISTUX_STD_DIR := build/ristux-std
 RISTUX_STD_STAMP := build/ristux-std.stamp
+# The one for programs that are compiled inside Ristux, and for the compiler.
+RUST_SYSROOT_DIR := build/rust-sysroot
+RUST_SYSROOT_STAMP := build/rust-sysroot.stamp
 PROGRAMS_STAMP := build/programs.stamp
 PROGRAMS_INPUTS := userland/src/keyboards.rs $(shell find programs keyboard terminal userland/src/disk_install -type f -not -path 'programs/target/*' 2>/dev/null)
 PORTS_STAMP := build/ports.stamp
@@ -125,12 +122,12 @@ FIREFOX := build/firefox
 FIREFOX_SYSTEM := $(FIREFOX)/system.tar.gz
 FIREFOX_MANIFEST := rootfs/firefox-manifest.txt
 # How Cargo talks to other computers with Git.
-ROOTFS_INPUTS := $(ROOTFS_MANIFEST) $(wildcard rootfs/etc/* rootfs/share/* rootfs/share/tools/* rootfs/share/systemd/* rootfs/share/ssh/* rootfs/share/licenses/* docs/*.md) rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO) $(RUST_STD_PROBE_ELF) $(RUST_STD_CHECK_ELF) $(RUST_STD_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS) $(PROGRAMS_STAMP) $(PORTS_STAMP) $(CA_CERTIFICATES) $(TIME_ZONES_STAMP) $(FONTS_STAMP) $(PYTHON_STAMP)
+ROOTFS_INPUTS := $(ROOTFS_MANIFEST) $(wildcard rootfs/etc/* rootfs/share/* rootfs/share/tools/* rootfs/share/systemd/* rootfs/share/ssh/* rootfs/share/licenses/* docs/*.md) rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUSTC_PROGRAM) $(CARGO_PROGRAM) $(RUST_STD_PROBE_ELF) $(RUST_STD_CHECK_ELF) $(RUST_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS) $(PROGRAMS_STAMP) $(PORTS_STAMP) $(CA_CERTIFICATES) $(TIME_ZONES_STAMP) $(FONTS_STAMP) $(PYTHON_STAMP)
 
 # What the image has besides Firefox.
 BASE_INPUTS = $(ISO_KERNEL) $(USERLAND_RS_STAMP) $(INSTALLED_BOOT_INITRD) $(EXT2_DISK_BUILDER) $(INSTALLED_GRUB_CFG) $(ROOTFS_MANIFEST) rootfs/release $(ROOTFS_INPUTS)
 
-.PHONY: all host-pkg packages release check-updates programs ports update-port update-firefox build check-rust-version rootfs disk check-multiboot iso run-iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-installed run-headless run-ssh smoke quick quick-% rust-std-probe-binary rust-std-sysroot rust-official-rustc rust-official-cargo rust-official-target-probe rust-official-bootstrap-std rust-official-bootstrap-stage2 debug test clean
+.PHONY: all host-pkg packages release check-updates programs ports update-port update-firefox build check-rust-version rootfs disk check-multiboot iso run-iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-installed run-headless run-ssh smoke quick quick-% rustc cargo debug test clean
 
 all: build
 
@@ -157,42 +154,35 @@ $(RUST_MANIFEST): $(RUST_MANIFEST_TEMPLATE) toolchain/rust-version
 	mkdir -p $(dir $@)
 	sed 's/@RUST_VERSION@/$(RUST_VERSION)/g' $< > $@
 
-$(RUST_OFFICIAL_SYSROOT_STAMP): $(RUST_OFFICIAL_RUSTC) scripts/package_official_rust_sysroot.sh
-	RISTUX_RUSTC_OUTPUT=$(RUST_OFFICIAL_RUSTC) scripts/package_official_rust_sysroot.sh $(RUST_OFFICIAL_SYSROOT_TREE) full
+$(RUST_STAMP): scripts/prepare_rust.sh toolchain/rust-version userland/src/bin/ristux_ld.rs $(RUST_OVERLAY_INPUTS)
+	scripts/prepare_rust.sh
 	touch $@
 
-$(RUST_SYSROOT_STAMP): $(RUST_OFFICIAL_SYSROOT_STAMP) scripts/package_official_rust_sysroot.sh
-	RISTUX_RUSTC_OUTPUT=$(RUST_OFFICIAL_RUSTC) scripts/package_official_rust_sysroot.sh $(RUST_SYSROOT_TREE) core
-	touch $@
-
-$(RUST_STD_SYSROOT_STAMP): scripts/build_official_rust_std_probe.sh scripts/package_official_rust_sysroot.sh scripts/build_ristux_panic_runtime.sh $(RUST_PANIC_RUNTIME_SRC) targets/x86_64-unknown-ristux.json userland/src/bin/ristux_ld.rs $(RUST_OVERLAY_INPUTS) $(RUST_OFFICIAL_SYSROOT_STAMP)
-	scripts/build_official_rust_std_probe.sh $(RUST_STD_PROBE_ELF)
-	RISTUX_RUSTC_OUTPUT=$(RUST_OFFICIAL_RUSTC) scripts/package_official_rust_sysroot.sh $(RUST_STD_SYSROOT_TREE) full
-	scripts/build_ristux_panic_runtime.sh $(RUST_PANIC_RUNTIME_RLIB)
-	touch $@
-
-$(RUST_STD_PROBE_ELF): $(RUST_STD_SYSROOT_STAMP)
-	@test -f $@
-
-$(RUST_STD_CHECK_ELF): $(RUST_OVERLAY_TREE)/probe/std_check.rs $(RUST_STD_SYSROOT_STAMP)
-	scripts/build_official_rust_std_probe.sh $@ $<
-
-# One run builds both, because they share a build directory.
-$(RUST_OFFICIAL_TOOLS_STAMP): scripts/probe_rust_bootstrap_stage2.sh scripts/probe_rust_target.sh toolchain/rust-version userland/src/bin/ristux_ld.rs $(RUST_OVERLAY_INPUTS)
-	RISTUX_RUSTC_OUTPUT=$(RUST_OFFICIAL_RUSTC) RISTUX_CARGO_OUTPUT=$(RUST_OFFICIAL_CARGO) scripts/probe_rust_bootstrap_stage2.sh
-	touch $@
-	touch $(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO)
-
-$(RUST_OFFICIAL_RUSTC) $(RUST_OFFICIAL_CARGO): $(RUST_OFFICIAL_TOOLS_STAMP)
-	@test -f $@ || { echo "$@ is missing; remove $< to build it again" >&2; exit 1; }
-
-rust-official-rustc: $(RUST_OFFICIAL_RUSTC)
-
-rust-official-cargo: $(RUST_OFFICIAL_CARGO)
-
-$(RISTUX_STD_STAMP): scripts/build_ristux_std.sh targets/x86_64-unknown-ristux.json $(RUST_OFFICIAL_TOOLS_STAMP)
+$(RISTUX_STD_STAMP): scripts/build_ristux_std.sh targets/x86_64-unknown-ristux.json $(RUST_STAMP)
 	scripts/build_ristux_std.sh $(RISTUX_STD_DIR)
 	touch $@
+
+$(RUST_SYSROOT_STAMP): scripts/build_ristux_std.sh targets/x86_64-unknown-ristux.json $(RUST_STAMP)
+	scripts/build_ristux_std.sh $(RUST_SYSROOT_DIR) unwind
+	touch $@
+
+$(RUST_STD_PROBE_ELF): $(RUST_OVERLAY_TREE)/probe/main.rs scripts/build_probe.sh $(RUST_SYSROOT_STAMP)
+	scripts/build_probe.sh $< $@
+
+$(RUST_STD_CHECK_ELF): $(RUST_OVERLAY_TREE)/probe/std_check.rs scripts/build_probe.sh $(RUST_SYSROOT_STAMP)
+	scripts/build_probe.sh $< $@
+
+$(RUSTC_PROGRAM): scripts/build_rustc.sh scripts/lib/ristux_rustc_patch.py scripts/lib/ristux_vendor.py $(RUST_OVERLAY_INPUTS) $(FOR_RISTUX_INPUTS) $(RUST_SYSROOT_STAMP)
+	RISTUX_STD_DIR=$(RUST_SYSROOT_DIR) scripts/build_rustc.sh build/rustc $(dir $@)
+	touch $@
+
+$(CARGO_PROGRAM): $(CARGO_INPUTS) $(FOR_RISTUX_INPUTS) $(RISTUX_STD_STAMP)
+	scripts/build_cargo.sh build/cargo $(dir $@)
+	touch $@
+
+rustc: $(RUSTC_PROGRAM)
+
+cargo: $(CARGO_PROGRAM)
 
 $(PROGRAMS_STAMP): $(PROGRAMS_INPUTS) $(FOR_RISTUX_INPUTS) $(RISTUX_STD_STAMP)
 	scripts/build_for_ristux.sh programs build/programs/target build/programs/out --workspace --bins
@@ -445,19 +435,6 @@ quick:
 
 quick-%:
 	scripts/quick_fixture.sh $*
-
-rust-std-probe-binary: $(RUST_STD_PROBE_ELF)
-
-rust-std-sysroot: $(RUST_STD_SYSROOT_STAMP)
-
-rust-official-target-probe: scripts/probe_rust_target.sh $(RUST_OVERLAY_TREE)/rust-src/compiler/rustc_target/src/spec/targets/x86_64_unknown_ristux.rs
-	scripts/probe_rust_target.sh
-
-rust-official-bootstrap-std: scripts/probe_rust_bootstrap_std.sh scripts/probe_rust_target.sh $(RUST_OVERLAY_INPUTS)
-	scripts/probe_rust_bootstrap_std.sh
-
-rust-official-bootstrap-stage2: scripts/probe_rust_bootstrap_stage2.sh scripts/probe_rust_target.sh userland/src/bin/ristux_ld.rs $(RUST_OVERLAY_INPUTS)
-	scripts/probe_rust_bootstrap_stage2.sh
 
 debug: iso
 	scripts/debug_qemu.sh

@@ -45,9 +45,6 @@ npm`, or `linux add debian` for another system. Ask for that with `request`.
 - **Node, Perl, and Ruby.** Use `python3`, a small Rust program, or `linux`.
 - **`apt`, `dnf`, and `brew`.** `pkg` does what they do, but there is no public server with more yet.
 - **`docker`.** Use `sandbox`.
-- **`cargo test`** does not work yet, because programs cannot unwind after a panic. Write
-  checks as a program that ends with a status, and run that. Cargo cannot use crates.io yet,
-  either: use `path` dependencies or `--offline` with what is there.
 - **IPv6**, swap, and `ptrace`, so also `strace` and `gdb`.
 
 ## Work safely
@@ -77,7 +74,9 @@ command, and say what it is for. The status is 125 if they refused or did not an
 again, but talk to them. In a sandbox, it only works with `sandbox run --requests`.
 
 Network settings: `ip` changes them until the next start, and `/etc/network/interfaces` with
-`ifup` for good. A card has one address, and without settings it uses DHCP.
+`ifup` for good. A card has one address, and without settings it uses DHCP. The firewall only lets
+SSH in from outside: `sudo ufw allow 8080/tcp` opens a port, and `ufw status verbose` shows whom it
+has refused.
 
 `ip -j`, `ps --json`, `findmnt --json`, `lsblk --json`, and `pkg list --json` print JSON.
 

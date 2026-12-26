@@ -256,9 +256,8 @@ The tests are names for `scripts/quick_fixture.sh`.
 
 ## What is missing
 
-1. **`cargo test`**, so that an agent can check its own work in Rust; see [toolchain.md](toolchain.md).
-   *Check:* inside Ristux, Yawl finds and fixes a planted bug in a small Cargo project, and the
-   project's tests pass afterwards.
+1. **A test with a real model**: inside Ristux, Yawl finds and fixes a planted bug in a small Cargo
+   project, and the project's tests pass afterwards. `cargo test` itself works.
 2. **A way back** after a change that `request` allowed.
 3. **For sandboxes:** a share of the processors, lists of addresses for the network, and own ports for
    UDP.

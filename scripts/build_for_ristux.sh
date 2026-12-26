@@ -22,8 +22,7 @@ shift 3
 rust_version="$(cat toolchain/rust-version)"
 target="x86_64-unknown-ristux"
 sysroot="$root/${RISTUX_STD_DIR:-build/ristux-std}"
-bootstrap_dir="${RISTUX_RUST_BOOTSTRAP_STAGE2_DIR:-/tmp/ristux-rust-bootstrap-stage2}"
-linker="$bootstrap_dir/host-tools/ristux-ld"
+linker="$root/build/rust/ristux-ld"
 rustc="$(rustup which rustc --toolchain "$rust_version")"
 
 if [[ ! -f "$sysroot/$target.json" ]]; then
@@ -31,14 +30,16 @@ if [[ ! -f "$sysroot/$target.json" ]]; then
   exit 1
 fi
 if [[ ! -x "$linker" ]]; then
-  echo "the linker of Ristux was not found under $bootstrap_dir; build it with: make rust-official-rustc" >&2
+  echo "the linker of Ristux was not found; build it with: scripts/prepare_rust.sh" >&2
   exit 1
 fi
 
 scripts/drop_stale_rust_target.sh "$target_dir" "$rustc" "$sysroot/lib/rustlib/$target/lib" "$linker"
 
 export CARGO_TARGET_DIR="$target_dir"
-export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_PANIC=abort
+export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-fat}"
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}"
+export CARGO_PROFILE_RELEASE_PANIC="${CARGO_PROFILE_RELEASE_PANIC:-abort}"
 export CARGO_PROFILE_RELEASE_STRIP=true CARGO_PROFILE_RELEASE_DEBUG=false
 export CARGO_TARGET_X86_64_UNKNOWN_RISTUX_RUSTFLAGS="--sysroot $sysroot --cfg target_os=\"linux\" --cfg target_env=\"musl\" --cfg rustix_use_libc -Aexplicit_builtin_cfgs_in_flags"
 # No C and no assembly of others: a package that wants to compile some fails.

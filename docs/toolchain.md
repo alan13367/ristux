@@ -1,6 +1,6 @@
 # Rust toolchain in Ristux
 
-Ristux ships its own `rustc` and Cargo, built from the official Rust source for
+Ristux ships its own `rustc`, `rustdoc`, and Cargo, built from the official Rust source for
 the `x86_64-unknown-ristux` target. The project-wide plan is in
 [roadmap.md](roadmap.md); this document covers only the toolchain.
 
@@ -8,11 +8,11 @@ the `x86_64-unknown-ristux` target. The project-wide plan is in
 
 | Program | Source |
 | --- | --- |
-| `/bin/rustc` | Official stage2 compiler with the Cranelift backend, no LLVM or LLD |
-| `/bin/cargo` | Upstream Cargo with the Ristux patches below |
-| `/bin/ristux-ld` | Ristux's own linker, in Rust (`userland/src/bin/ristux_ld.rs`) |
-| `/bin/ssh`, `/bin/git-upload-pack` | How Cargo reaches Git repositories: our own [SSH](ssh.md), and a link to our `git` |
-| `/bin/rustdoc` | A stub that only reports its version |
+| `/bin/rustc`, `/bin/rustdoc` | The official compiler with Cranelift instead of LLVM: one program, which looks at the name it is started with |
+| `/bin/cargo` | The official Cargo, with our own HTTP and Git below it |
+| `/bin/ristux-as`, `/bin/as` | Our own assembler, in Rust (`programs/assembler`) |
+| `/bin/ristux-ld` | Our own linker, in Rust (`userland/src/bin/ristux_ld.rs`) |
+| `/bin/ssh`, `/bin/git-upload-pack` | How Cargo reaches Git repositories over SSH: our own [SSH](ssh.md), and a link to our `git` |
 
 The sysroot is in `/usr/lib/rustlib/x86_64-unknown-ristux`, and the Ristux
 changes to `std` and `libc` are installed as source in
@@ -24,53 +24,90 @@ release.
 
 ## Two code generators
 
-The compiler inside Ristux generates code with Cranelift, because LLVM is C++. The
-programs that come with the system and use `std` ([commands.md](commands.md)) are built on
-the development computer, by the ordinary compiler of rustup, and that one has LLVM. They
-are 3 to 13 times smaller this way, and faster. Both use the same release, the same source
-of `std`, and the same linker, `ristux-ld`.
+The compiler inside Ristux generates code with Cranelift, because LLVM is C++. Everything
+that comes with the system is built on the development computer, by the ordinary compiler of
+rustup, and that one has LLVM. This includes `rustc` and Cargo themselves. Both compilers use
+the same release, the same source of `std`, and the same linker, `ristux-ld`.
 
-- `scripts/build_ristux_std.sh` builds `std` with LLVM into `build/ristux-std`.
-- `scripts/build_for_ristux.sh` builds a package against it. `make programs`,
-  `make ports`, and the build of `ssh` use it.
+The library exists twice:
 
-These scripts set `RUSTC_BOOTSTRAP=1` for two things that stable Rust does not offer:
-building `std` itself, and describing a target in a JSON file. The programs use only
-stable features.
+| Directory | For | A panic | Instructions |
+| --- | --- | --- | --- |
+| `build/ristux-std` | The programs that come with the system | Ends the program | `std` finds out what the processor has |
+| `build/rust-sysroot` | Programs that are compiled inside Ristux, and `rustc` | Unwinds | `std` says that there is only SSE2 |
 
-The compiler inside Ristux cannot do some things yet: inline assembly, link-time
-optimization, and the detection of processor features in `std`, which needs assembly.
-It also lacks some vector instructions: a crate that asks the processor for AVX2 itself, such
-as `chacha20`, compiles, but stops with "not yet supported" when it runs. That is the same
-with Cranelift on Linux. Crates that ask `std` are told that there is no AVX2.
-Compiling `rustc` itself with LLVM should make it faster; this has not been tried.
+The second one says so because Cranelift lacks some vector instructions. Crates that ask `std`
+then take another way. A crate that asks the processor itself, such as `chacha20`, compiles,
+but stops with "not yet supported" when it uses such an instruction. That is the same with
+Cranelift on Linux. Link-time optimization is not possible with Cranelift either.
+
+## How a target is like Linux
+
+Crates ask for the name of the system, and few know Ristux. It has the system calls,
+numbers, and structures of Linux with musl, so the compiler says both: `target_os` is
+`"ristux"` and also `"linux"`, and `target_env` is `"musl"`. Build scripts see `linux` in
+`CARGO_CFG_TARGET_OS`. `rustix_use_libc` is set as well, because `rustix` would make its own
+system calls otherwise. `scripts/lib/ristux_rustc.sh` does the same for programs that the host
+builds. So crates need no changes, and what is meant only for Ristux asks for
+`target_os = "ristux"` first.
+
+## Unwinding
+
+The crate `unwinding` finds the tables of a program and goes back through its functions.
+`ristux-ld` keeps `.eh_frame`, and makes the index for it, only in programs that can unwind.
+`-C panic=abort` leaves all of that out.
+
+## The assembler
+
+Cranelift gives everything in `asm!`, `global_asm!`, and `naked_asm!` to an assembler.
+`ristux-as` reads the syntax of AT&T and the one of Intel, as the assembler of GNU does, with
+macros, conditions, sections, and tables for unwinding. It takes the instructions from the
+tables of [iced](https://github.com/icedland/iced), so it knows all that processors have.
+`tests/forms.rs` writes each form in both syntaxes and reads it again, and `tests/programs.rs`
+has whole programs. Messages have the form of the ones of GNU, with the line. Debug
+information (`.loc`) is accepted and ignored, and there is only code for 64 bits.
+
+## Cargo
+
+Cargo wants curl and libgit2, which are C. `toolchain/cargo/` has crates with the same names:
+
+- `curl` offers the part of the interface that Cargo uses, on top of `programs/http`, the
+  client that our `curl` command uses. It speaks HTTP/1.1 with up to six connections to a
+  server. Proxies are not supported.
+- `git2` is on top of gix, which also does what Cargo asks of Git.
+
+The database that remembers when a download was last used is left out, because SQLite is C, so
+Cargo never cleans up `~/.cargo` by itself.
 
 ## Building it
 
-`make iso` builds the compiler when `build/official-rust/bin` is missing or out
-of date. The main steps can also be run on their own:
+`make iso` builds what is missing or out of date. The steps can also be run on their own:
 
 | Command | Result |
 | --- | --- |
-| `make rust-official-target-probe` | Applies the target patches and checks them with dry runs |
-| `make rust-official-bootstrap-std` | Builds stage1 `std` for Ristux |
-| `make rust-official-rustc` | Builds the Ristux-hosted compiler |
-| `make rust-official-cargo` | Builds the compiler and Cargo |
+| `scripts/prepare_rust.sh` | The source in `build/rust/library`, with our changes, and `ristux-ld` for the host |
+| `scripts/build_ristux_std.sh` | The two libraries, in less than a minute |
+| `make rustc` | `rustc` for Ristux, in a few minutes |
+| `make cargo` | Cargo for Ristux |
 
-The source is cached in `~/.cache/ristux/rust-src`, and the build tree is
-`/tmp/ristux-rust-bootstrap-stage2`. `RISTUX_RUST_BOOTSTRAP_JOBS` sets the
-number of parallel jobs (default 4).
+The untouched source is cached in `~/.cache/ristux/rust-src`. There is no bootstrap with
+`x.py`: the compiler is built like any other package, by `scripts/build_for_ristux.sh`, which
+`make programs` and `make ports` use as well.
 
-How it is put together:
+These scripts set `RUSTC_BOOTSTRAP=1` for what stable Rust does not offer: building `std` and
+the compiler, and describing a target in a JSON file. The programs use only stable features.
 
-- `scripts/probe_rust_target.sh` registers the target in the compiler.
-- `scripts/lib/ristux_libc_patch.py` gives the `libc` crate the definitions of Linux with
-  musl, and `std` a C library written in Rust. `toolchain/rust-overlay/README.md`
-  describes it. `scripts/lib/ristux_std_patch.py` connects `std` to it.
-- `scripts/probe_rust_bootstrap_stage2.sh` builds the tools. Before that,
-  `scripts/lib/ristux_tools_patch.py` links Cranelift statically into
-  `rustc` and patches Cargo. Cargo's curl and libgit2 code is replaced by Rust
-  stubs, Git goes through gix, and the SQLite cache tracker is disabled.
+What is changed in the official source:
+
+- `scripts/lib/ristux_std_patch.py` connects `std` to our C library in Rust, and
+  `scripts/lib/ristux_libc_patch.py` gives the `libc` crate the definitions of Linux with
+  musl. `toolchain/rust-overlay/README.md` describes the library.
+- `scripts/lib/ristux_rustc_patch.py` adds the target to the compiler, and links Cranelift
+  into it.
+- `scripts/lib/ristux_cargo_patch.py` makes Cargo use gix, and the crates in
+  `toolchain/cargo/`.
+
+Each change names the text that it replaces, so one that does not fit is an error.
 
 ## Testing it
 
@@ -78,33 +115,15 @@ How it is put together:
 files, the network, and signals.
 
 `scripts/quick_fixture.sh <name>` boots the image and runs one check. The
-toolchain checks are `toolchain`, `rust-native-std`, `rust-thread-codegen`,
-`cargo-local`, `cargo-std`, `cargo-path`, and `cargo-workspace`.
+toolchain checks are `cargo-tests`, `toolchain`, `rust-std`, `rust-native-std`,
+`rust-thread-codegen`, `cargo-local`, `cargo-std`, `cargo-path`, and `cargo-workspace`.
+`cargo-tests` has `cargo test`, `cargo doc`, panics, and assembly.
 
 Inside the OS, `tc` runs the full toolchain test, `tcp` tests procedural
 macros, `tcg` tests Cargo with a local Git dependency and one over SSH, and
 `tcgs` tests only the SSH one. `scripts/smoke_test.sh` runs one of them when
 `RISTUX_SMOKE_TOOLCHAIN_ONLY=1` is set, chosen with
 `RISTUX_SMOKE_TOOLCHAIN_COMMAND`.
-
-## Limits and next steps
-
-In suggested order. The [roadmap](roadmap.md#the-order) says when.
-
-1. **No unwinding.** The target uses `panic = "abort"`, so `cargo test`,
-   `#[should_panic]`, and `catch_unwind` do not work, and a panicking
-   procedural macro stops the compiler.
-2. **Third-party crates.** Ristux is like Linux with musl, but crates ask for the name
-   of the system. The copies that the compiler and Cargo use are patched, mostly by one
-   rule (`treat_as` in `scripts/lib/ristux_vendor.py`). Programs that are built in
-   Ristux need the same for `libc`, `mio`, `socket2`, `getrandom`, and `rustix`: ship
-   patched copies first, then propose the target upstream. The programs of others that
-   come with Ristux are compiled as if for Linux with musl instead
-   (`scripts/lib/ristux_rustc.sh`), without changes to the crates. Cargo inside Ristux
-   could do the same.
-3. **`rustdoc` is a stub**, so documentation and doctests do not work.
-4. **No HTTPS.** Cargo cannot reach crates.io. TLS in Rust exists now, in the `curl`
-   command. Cargo needs it as an HTTP backend behind the curl stub.
 
 ## Bumping Rust
 
@@ -117,24 +136,14 @@ assertions all derive from it.
    `rust-toolchain.toml`. `make check-rust-version` fails if they differ: the
    host and in-OS compilers are always the same stable release.
 2. Run `rustup toolchain install` to install it with the pinned components.
-3. `scripts/probe_rust_target.sh --prepare-only` downloads and verifies
+3. `scripts/prepare_rust.sh --source-only` downloads and verifies
    `rustc-<version>-src.tar.xz` into `~/.cache/ristux/rust-src`.
-4. `scripts/dry_run_rust_patches.sh` applies every std, compiler, Cargo, and
-   vendored-crate patch to a scratch copy and lists all failures at once.
-   - std patches live in `scripts/lib/ristux_std_patch.py`; each edit asserts
-     its anchor, so a failure names the moved upstream code.
-   - Compiler, Cargo, and crate patches live in `scripts/lib/ristux_tools_patch.py`. Cargo's gix crates are
-     resolved from `src/tools/cargo/Cargo.lock`, so version-only bumps of
-     those crates need no path edits.
-5. `RISTUX_RUST_BOOTSTRAP_PATCH_ONLY=1 scripts/probe_rust_bootstrap_stage2.sh`
-   type-checks Cargo with the `ristux-offline` feature on the host. API drift
-   in the `toolchain/rust-overlay/cargo-offline-stubs` (git2, curl) shows up
-   here; the real upstream crates are vendored in the Rust source for
-   reference, and stub versions must satisfy Cargo's requirements.
-6. `scripts/probe_rust_target.sh` checks `rustc_target`, bootstrap, and the
-   bootstrap dry runs.
-7. `make iso`, then `scripts/smoke_test.sh` and the toolchain smoke
-   (`RISTUX_SMOKE_TOOLCHAIN_ONLY=1`).
+4. `scripts/dry_run_rust_patches.sh` applies the changes for `std`, the compiler, and Cargo to
+   copies, and says which of them do not fit. Each script stops at its first problem.
+5. `cargo test` in `toolchain/cargo/curl` shows whether the interface of curl is still the one
+   that Cargo wants. The versions of the crates there must satisfy Cargo's requirements.
+6. `make rustc cargo`, then `make iso`, `scripts/quick_fixture.sh cargo-tests`,
+   `scripts/smoke_test.sh`, and the toolchain smoke (`RISTUX_SMOKE_TOOLCHAIN_ONLY=1`).
 
 Notes from 1.99.0 → 1.100.1:
 

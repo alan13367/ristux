@@ -1,0 +1,21 @@
+[package]
+name = "ristux-assembler"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# `as`: turns assembly for x86-64 into an object file. The compiler inside Ristux needs it for
+# `asm!`, because its code generator only knows the instructions that it makes itself.
+
+[lib]
+name = "ristux_assembler"
+
+[[bin]]
+name = "ristux-as"
+path = "src/main.rs"
+
+[dependencies]
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "encoder", "op_code_info"] }
+
+[dev-dependencies]
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "encoder", "op_code_info", "decoder", "gas", "intel"] }

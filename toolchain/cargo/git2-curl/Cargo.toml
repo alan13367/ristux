@@ -1,0 +1,9 @@
+[package]
+name = "git2-curl"
+version = "0.22.0"
+edition = "2024"
+[dependencies]
+curl = { path = "../curl" }
+git2 = { path = "../git2" }
+[lib]
+path = "lib.rs"

@@ -26,6 +26,7 @@ file /bin/tcgs testdata/cargo-ssh-git-smoke.sh
 file /bin/sandbox_command_check testdata/sandbox.sh
 file /bin/linux_check testdata/linux.sh
 file /bin/python_check testdata/python.py
+file /bin/cargo_tests testdata/cargo_tests.sh
 file /bin/documentation_check testdata/documentation.sh
 file /bin/models_check testdata/models.sh
 file /bin/requests_check testdata/requests.sh
@@ -33,6 +34,7 @@ file /bin/tmux_check testdata/tmux.sh
 file /bin/services_check testdata/services.sh
 file /bin/clock_check testdata/clock.sh
 file /bin/ip_check testdata/ip.sh
+file /bin/firewall_check testdata/firewall.sh
 file /bin/volumes_check testdata/volumes.sh
 file /bin/power_cut_work testdata/power-cuts.sh
 file /bin/edit ../build/userland/edit.elf
@@ -50,14 +52,16 @@ link /bin/ifquery ip
 file /bin/pkg ../build/programs/out/pkg
 file /bin/pkgconf ../build/userland/pkgconf.elf
 file /bin/pty_shell_check ../build/userland/pty_shell_check.elf
+file /bin/ristux-as ../build/programs/out/ristux-as
+link /bin/as ristux-as
 file /bin/ristux-ld ../build/userland/ristux_ld.elf
 file /usr/lib/rustlib/x86_64-unknown-ristux/bin/ristux-ld ../build/userland/ristux_ld.elf
 file /bin/rust_host_probe ../build/userland/rust_host_probe.elf
 file /bin/rustc_metadata_probe ../build/userland/rustc_metadata_probe.elf
-file /bin/rust_std_probe ../build/userland/rust_std_probe.elf
-file /bin/std_check ../build/userland/std_check.elf
+file /bin/rust_std_probe ../build/userland/std_probe
+file /bin/std_check ../build/userland/std_check
 file /bin/rustc ../build/official-rust/bin/rustc
-file /bin/rustdoc ../build/userland/rustdoc.elf
+link /bin/rustdoc rustc
 file /bin/sig_demo ../build/userland/sig_demo.elf
 file /bin/shutdown ../build/userland/shutdown.elf
 file /bin/poweroff ../build/userland/shutdown.elf
@@ -217,6 +221,7 @@ file /bin/tput ../build/programs/out/tput
 link /bin/clear tput
 link /bin/reset tput
 file /bin/uptime ../build/programs/out/uptime
+file /bin/ufw ../build/programs/out/ufw
 file /bin/which ../build/programs/out/which
 file /bin/xxd ../build/programs/out/xxd
 file /bin/command_check ../build/programs/out/command_check
@@ -383,7 +388,7 @@ link /etc/mtab /proc/self/mounts
 file /usr/lib/pkgconfig/ristux.pc usr/lib/pkgconfig/ristux.pc
 file /usr/lib/rustlib/ristux-rust-manifest.toml ../build/ristux-rust-manifest.toml
 file /usr/lib/rustlib/x86_64-unknown-ristux/target.json ../targets/x86_64-unknown-ristux.json
-package-tree rust-std-libs @RUST_VERSION@ ../build/rust-std-sysroot /usr/lib/rustlib deps=rustc,ristux-ld,rust-ristux-overlays
+package-tree rust-std-libs @RUST_VERSION@ ../build/rust-sysroot/lib/rustlib /usr/lib/rustlib deps=rustc,ristux-ld,rust-ristux-overlays
 package-tree rust-ristux-overlays @RUST_VERSION@ ../toolchain/rust-overlay /usr/lib/rustlib/src/ristux-overlays deps=rustc,ristux-ld
 file /usr/share/misc/pci.ids usr/share/misc/pci.ids
 package pci-ids 2026.12 /usr/share/misc/pci.ids
@@ -409,6 +414,16 @@ file /usr/share/testdata/cargo-proc-macro/app/Cargo.toml testdata/cargo-proc-mac
 file /usr/share/testdata/cargo-proc-macro/app/src/main.rs testdata/cargo-proc-macro/app/src/main.rs
 file /usr/share/testdata/cargo-proc-macro/identity-macro/Cargo.toml testdata/cargo-proc-macro/identity-macro/Cargo.toml
 file /usr/share/testdata/cargo-proc-macro/identity-macro/src/lib.rs testdata/cargo-proc-macro/identity-macro/src/lib.rs
+file /usr/share/testdata/cargo-tests/Cargo.toml testdata/cargo-tests/Cargo.toml
+file /usr/share/testdata/cargo-tests/app/Cargo.toml testdata/cargo-tests/app/Cargo.toml
+file /usr/share/testdata/cargo-tests/app/src/lib.rs testdata/cargo-tests/app/src/lib.rs
+file /usr/share/testdata/cargo-tests/app/tests/outside.rs testdata/cargo-tests/app/tests/outside.rs
+file /usr/share/testdata/cargo-tests/macros/Cargo.toml testdata/cargo-tests/macros/Cargo.toml
+file /usr/share/testdata/cargo-tests/macros/src/lib.rs testdata/cargo-tests/macros/src/lib.rs
+file /usr/share/testdata/std_check.rs ../toolchain/rust-overlay/probe/std_check.rs
+file /usr/share/testdata/unwind_check.rs ../toolchain/rust-overlay/probe/unwind_check.rs
+file /usr/share/testdata/asm_check.rs ../toolchain/rust-overlay/probe/asm_check.rs
+file /usr/share/testdata/asm_check.s ../toolchain/rust-overlay/probe/asm_check.s
 file /usr/share/testdata/cargo-git-dependency.tar.gz ../build/testdata/cargo-git-dependency.tar.gz
 file /usr/share/testdata/cargo-git-consumer/Cargo.toml testdata/cargo-git-consumer/Cargo.toml
 file /usr/share/testdata/cargo-git-consumer/src/main.rs testdata/cargo-git-consumer/src/main.rs
@@ -428,12 +443,14 @@ file /usr/share/testdata/ssh-smoke-id_ed25519 testdata/ssh-smoke-id_ed25519
 file /usr/share/testdata/ssh-smoke-id_ed25519.pub testdata/ssh-smoke-id_ed25519.pub
 package-archive base-files 0.1.0 ../build/packages/base-files.tar.gz /
 package cargo @RUST_VERSION@ /bin/cargo deps=rustc,rust-std-libs
+package ristux-as 0.1.0 /bin/ristux-as
+package ristux-as 0.1.0 /bin/as
 package ristux-ld 0.3.0-bootstrap /bin/ristux-ld
 package ristux-ld 0.3.0-bootstrap /usr/lib/rustlib/x86_64-unknown-ristux/bin/ristux-ld
-package rustc @RUST_VERSION@ /bin/rustc deps=ristux-ld
-package rustc @RUST_VERSION@ /usr/lib/rustlib/ristux-rust-manifest.toml deps=ristux-ld
-package rustc @RUST_VERSION@ /usr/lib/rustlib/x86_64-unknown-ristux/target.json deps=ristux-ld
-package rustdoc @RUST_VERSION@ /bin/rustdoc deps=rustc
+package rustc @RUST_VERSION@ /bin/rustc deps=ristux-as,ristux-ld
+package rustc @RUST_VERSION@ /usr/lib/rustlib/ristux-rust-manifest.toml deps=ristux-as,ristux-ld
+package rustc @RUST_VERSION@ /usr/lib/rustlib/x86_64-unknown-ristux/target.json deps=ristux-as,ristux-ld
+package rustc @RUST_VERSION@ /bin/rustdoc deps=ristux-as,ristux-ld
 package coreutils 0.13.0 /bin/coreutils
 package ripgrep 16.0.0 /bin/rg
 package yawl 0.3.4 /bin/yawl

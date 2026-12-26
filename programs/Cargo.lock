@@ -1484,6 +1484,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "iced-x86"
+version = "1.22.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c23ad4d19dca41180e835ef6fbd2c1ee655777eca086ad80dd517e0513322879"
+dependencies = [
+ "lazy_static",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1569,6 +1578,12 @@ checksum = "dc65b284afcfa8f6cf189c7274c805505314a7ab975c60e1f548bff56525420e"
 dependencies = [
  "jiff-tzdb",
 ]
+
+[[package]]
+name = "lazy_static"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libbz2-rs-sys"
@@ -1897,6 +1912,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ristux-assembler"
+version = "0.1.0"
+dependencies = [
+ "iced-x86",
+]
+
+[[package]]
 name = "ristux-desktop"
 version = "0.1.0"
 dependencies = [
@@ -1937,6 +1959,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ristux-http"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "rustls-graviola",
+]
+
+[[package]]
 name = "ristux-keyboard"
 version = "0.1.0"
 
@@ -1953,11 +1983,10 @@ dependencies = [
  "memchr",
  "pulldown-cmark",
  "ristux-fat",
+ "ristux-http",
  "ristux-regex",
  "ristux-volumes",
  "rustc-demangle",
- "rustls",
- "rustls-graviola",
  "ruzstd",
  "serde_json",
  "webpki-root-certs",

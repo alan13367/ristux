@@ -1,0 +1,20 @@
+[package]
+name = "curl"
+version = "0.4.50"
+edition = "2024"
+license = "MIT"
+
+# What Cargo and gix use of the crate `curl`, on the HTTP client of our own programs instead
+# of on the library in C.
+
+[features]
+default = []
+force-system-lib-on-osx = []
+http2 = []
+ssl = []
+static-curl = []
+static-ssl = []
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+ristux-http = { path = "../../../programs/http" }

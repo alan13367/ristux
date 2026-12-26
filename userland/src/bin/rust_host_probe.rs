@@ -388,7 +388,7 @@ fn check_manifest() -> bool {
         )
         || !contains(
             &manifest,
-            b"sysroot_libraries = \"core,alloc,std,panic_abort,compiler_builtins\"",
+            b"sysroot_libraries = \"core,alloc,std,proc_macro,test,panic_unwind,panic_abort,compiler_builtins\"",
         )
         || !contains(
             &manifest,
@@ -405,22 +405,6 @@ fn check_manifest() -> bool {
         || !contains(&manifest, b"std_probe = \"/bin/rust_std_probe\"")
         || !contains(&manifest, b"linker = \"/bin/ristux-ld\"")
         || !contains(&manifest, b"linker_version = \"0.3.0-bootstrap\"")
-        || !contains(
-            &manifest,
-            b"official_stage1_std_bootstrap = \"proven by make rust-official-bootstrap-std\"",
-        )
-        || !contains(
-            &manifest,
-            b"official_stage2_static_driver_probe = \"builds static upstream Cargo with the pure-Rust Ristux-offline feature graph\"",
-        )
-        || !contains(
-            &manifest,
-            b"native_codegen = \"official stage2 rustc compile, ristux-ld link, and static ELF execution verified\"",
-        )
-        || !contains(
-            &manifest,
-            b"cargo_build_execution = \"upstream Cargo binary/library build, check, and run supported for editions 2015/2018/2021/2024 with recursive path dependencies, workspaces, and build scripts; pure-Rust local Git import plus SSH and upload-pack transports are installed; full guest Cargo Git metadata, authenticated SSH Git, registry HTTPS, and proc macros pending\"",
-        )
     {
         return fail(b"manifest");
     }
@@ -434,7 +418,7 @@ fn check_target_spec() -> bool {
     };
     if !contains(&spec, b"\"os\": \"ristux\"")
         || !contains(&spec, b"\"target-family\": \"unix\"")
-        || !contains(&spec, b"\"panic-strategy\": \"abort\"")
+        || !contains(&spec, b"\"panic-strategy\": \"unwind\"")
         || !contains(&spec, b"\"disable-redzone\": true")
         || !contains(&spec, b"\"linker\": \"ristux-ld\"")
     {
@@ -462,8 +446,8 @@ fn check_package_index() -> bool {
     const EXPECTED: [&str; 9] = [
         package!("rustc"),
         package!("cargo"),
-        package!("rustdoc"),
         package!("rust-std-libs"),
+        "\"name\":\"ristux-as\"",
         "\"name\":\"ristux-ld\",\"version\":\"0.3.0-bootstrap\"",
         "\\tusr/lib/rustlib/x86_64-unknown-ristux/bin/ristux-ld\"",
         "\\tusr/lib/rustlib/x86_64-unknown-ristux/lib/libcompiler_builtins-",
@@ -1119,17 +1103,17 @@ fn check_dir_traversal() -> bool {
 fn check_sysroot_libraries() -> bool {
     let libdir = b"/usr/lib/rustlib/x86_64-unknown-ristux/lib";
     if !dir_contains_matching(libdir, b"libcore-", b".rlib")
-        || !dir_contains_matching(libdir, b"libcore-", b".rmeta")
+        || !dir_contains_matching(libdir, b"libcore-", b".rlib")
         || !dir_contains_matching(libdir, b"liballoc-", b".rlib")
-        || !dir_contains_matching(libdir, b"liballoc-", b".rmeta")
+        || !dir_contains_matching(libdir, b"liballoc-", b".rlib")
         || !dir_contains_matching(libdir, b"libcompiler_builtins-", b".rlib")
-        || !dir_contains_matching(libdir, b"libcompiler_builtins-", b".rmeta")
+        || !dir_contains_matching(libdir, b"libcompiler_builtins-", b".rlib")
         || !dir_contains_matching(libdir, b"libstd-", b".rlib")
-        || !dir_contains_matching(libdir, b"libstd-", b".rmeta")
+        || !dir_contains_matching(libdir, b"libstd-", b".rlib")
         || !dir_contains_matching(libdir, b"libpanic_abort-", b".rlib")
-        || !dir_contains_matching(libdir, b"libpanic_abort-", b".rmeta")
+        || !dir_contains_matching(libdir, b"libpanic_abort-", b".rlib")
         || !dir_contains_matching(libdir, b"liblibc-", b".rlib")
-        || !dir_contains_matching(libdir, b"liblibc-", b".rmeta")
+        || !dir_contains_matching(libdir, b"liblibc-", b".rlib")
     {
         return fail(b"sysroot libs");
     }

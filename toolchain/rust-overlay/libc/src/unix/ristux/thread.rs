@@ -18,6 +18,7 @@ use core::{
 
 use super::{
     alloc::{self, Cache, Store},
+    bytes_of, calls,
     environment::Environment,
     error_of, kernel_code, process,
     signals::AllBlocked,
@@ -29,9 +30,11 @@ const SYS_THREAD_CREATE: usize = 451;
 const PAGE: usize = 4096;
 const DEFAULT_STACK: usize = 8 * 1024 * 1024;
 const SMALLEST_STACK: usize = 16 * 1024;
-/// The stack of the first thread, which the kernel made. See `docs/abi.md`.
+/// The size of the stack that the kernel has made for the first thread, unless a limit says
+/// something else.
 const FIRST_STACK: usize = 16 * 1024 * 1024;
-const FIRST_STACK_END: usize = 0x7fff_ffff_f000;
+/// Where it ends, which is somewhere else each time.
+static FIRST_STACK_END: AtomicUsize = AtomicUsize::new(0);
 
 const KEYS: usize = 1024;
 const KEYS_PER_BLOCK: usize = 32;
@@ -343,6 +346,25 @@ pub unsafe extern "C" fn pthread_attr_getstack(
     0
 }
 
+/// Finds the end of the first stack. After the variables of the environment come pairs of a number
+/// and a value, up to one with 0. One of them is the address of the path, which ends on the last
+/// page.
+pub unsafe fn note_first_stack(environment: *const *mut c_char) {
+    const AT_EXECFN: usize = 31;
+    let mut place = environment.cast::<usize>();
+    while *place != 0 {
+        place = place.add(1);
+    }
+    let mut pair = place.add(1).cast::<[usize; 2]>();
+    while (*pair)[0] != 0 {
+        if (*pair)[0] == AT_EXECFN {
+            let end = (*pair)[1] + bytes_of((*pair)[1] as *const c_char).len() + 1;
+            FIRST_STACK_END.store(end.next_multiple_of(PAGE), Relaxed);
+        }
+        pair = pair.add(1);
+    }
+}
+
 /// Tells where the stack of a thread is.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pthread_getattr_np(
@@ -352,8 +374,13 @@ pub unsafe extern "C" fn pthread_getattr_np(
     let thread = &*thread.cast::<Thread>();
     let mut found = Attributes::DEFAULT;
     if thread.is_first() {
-        found.stack_start = FIRST_STACK_END - FIRST_STACK;
-        found.stack_len = FIRST_STACK;
+        let mut limit: rlimit = core::mem::zeroed();
+        let len = match calls::getrlimit(RLIMIT_STACK, &mut limit) {
+            0 if limit.rlim_cur != RLIM_INFINITY => limit.rlim_cur as usize / PAGE * PAGE,
+            _ => FIRST_STACK,
+        };
+        found.stack_start = FIRST_STACK_END.load(Relaxed).saturating_sub(len);
+        found.stack_len = len;
         found.guard_len = 0;
     } else {
         let start = thread.mapping as usize + thread.guard_len;

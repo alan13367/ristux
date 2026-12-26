@@ -479,6 +479,8 @@ fn run_direct_probe() -> i32 {
             b"x86_64-unknown-ristux",
             b"--sysroot",
             b"/usr",
+            // Without std, nobody could clean up while a panic goes up the stack.
+            b"-Cpanic=abort",
             source_path,
             b"-o",
             output_path,

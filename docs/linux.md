@@ -153,8 +153,7 @@ linux shell
 
 - `futex` has no operations with priorities and no `FUTEX_WAKE_OP`. Moving threads from one
   futex to another wakes them instead. Programs have to expect that.
-- `clone3`, `rseq`, `io_uring`, `pidfd_open`, and System V IPC are missing. The C libraries, Node, and
+- `clone3`, `rseq`, `io_uring`, and System V IPC are missing. The C libraries, Node, and
   Firefox do without them. Name spaces are refused with `EPERM`, as Linux does where they are
   turned off, so GTK reads its icons without a sandbox of its own inside of ours.
 - When the first thread of a program ends by itself, all others end, too.
-- Addresses are not random yet.

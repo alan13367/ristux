@@ -7,3 +7,4 @@
 /programs/regex/target/
 .DS_Store
 __pycache__/
+/toolchain/cargo/*/Cargo.lock

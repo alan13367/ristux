@@ -122,13 +122,13 @@ replace(
 for path in sorted([std / "os/net/mod.rs", *(std / "os/unix/net").glob("*.rs"), std / "sys/net/connection/socket/unix.rs"]):
     path.write_text(like(path.read_text(), "linux"))
 
-# Finding out what the processor can do needs assembly. Cranelift has none, so programs that
-# are compiled in Ristux use what all processors can do. `scripts/build_ristux_std.sh` builds
-# with LLVM, and says so.
+# Crates ask what the processor can do, and use such instructions then. Cranelift, the code
+# generator inside Ristux, lacks some of them, so programs that are compiled there only use what
+# all processors have. `scripts/build_ristux_std.sh` tells the library which kind it is for.
 replace(
     source / "library/std_detect/src/detect/mod.rs",
     '    any(target_arch = "x86", target_arch = "x86_64") => {',
-    '    all(any(target_arch = "x86", target_arch = "x86_64"), any(not(target_os = "ristux"), ristux_has_assembly)) => {',
+    '    all(any(target_arch = "x86", target_arch = "x86_64"), any(not(target_os = "ristux"), ristux_all_instructions)) => {',
 )
 
 add_os_after(std / "sys/args/unix.rs", "linux", region=r'(target_os = "linux",\n\s*target_os = "android",)')
@@ -232,6 +232,35 @@ replace(
     "    any(target_family = \"unix\",",
 )
 
+# After a panic, the crate `unwinding` goes back through the calls. It is in Rust, and the one
+# that Xous uses. The linker says where the frames are. When a panic ends the program, there is
+# nothing to do, and the C library has what `std` still refers to.
+unwind = source / "library/unwind"
+replace(
+    unwind / "Cargo.toml",
+    "[target.'cfg(target_os = \"xous\")'.dependencies]\n",
+    "[target.'cfg(target_os = \"ristux\")'.dependencies]\n"
+    "unwinding = { version = \"0.2.7\", features = ['rustc-dep-of-std', 'unwinder', 'fde-gnu-eh-frame-hdr'], default-features = false }\n\n"
+    "[target.'cfg(target_os = \"xous\")'.dependencies]\n",
+)
+replace(
+    unwind / "src/lib.rs",
+    "extern crate libc as _;\n",
+    "extern crate libc as _;\n"
+    '#[cfg(all(target_os = "ristux", panic = "unwind"))]\nextern crate unwinding as _;\n',
+)
+
+# Backtraces find the names of functions in the file of the program. A shared object has none.
+backtrace = source / "library/backtrace/src/symbolize"
+add_os_after(backtrace / "gimli.rs", "linux", region=r'(target_os = "linux",\n\s*target_os = "openbsd",\n\s*target_os = "solaris",)')
+install_overlay("library/backtrace/src/symbolize/gimli/libs_ristux.rs")
+replace(
+    backtrace / "gimli.rs",
+    '    } else if #[cfg(target_env = "libnx")] {\n        mod libs_libnx;',
+    '    } else if #[cfg(target_os = "ristux")] {\n        mod libs_ristux;\n        use libs_ristux::native_libraries;\n'
+    '    } else if #[cfg(target_env = "libnx")] {\n        mod libs_libnx;',
+)
+
 # Ristux is a supported std target, not restricted_std.
 replace(
     source / "library/std/build.rs",
@@ -245,31 +274,6 @@ replace(
     "    unix,\n    all(target_family",
     '    all(unix, not(target_os = "ristux")),\n    all(target_family',
 )
-
-# compiler_builtins' default `arch` feature selects inline-asm/SIMD routines.
-# This tree is built entirely by Cranelift (including the host std), which
-# cannot assemble them, so every target uses the generic implementations
-# (formerly the `no-asm` std feature). `any()` is always false.
-builtins = source / "library/compiler-builtins"
-arch_gates = 0
-for path in sorted(
-    list((builtins / "compiler-builtins/src").rglob("*.rs")) + list((builtins / "libm/src").rglob("*.rs"))
-):
-    text = path.read_text()
-    patched = text.replace('feature = "arch"', 'all(feature = "arch", any())')
-    if patched != text:
-        arch_gates += text.count('feature = "arch"')
-        path.write_text(patched)
-if arch_gates == 0:
-    fail('no `feature = "arch"` gates found in compiler_builtins')
-
-# Ristux does not require probestack asm (see the target spec).
-probestack = source / "library/compiler-builtins/compiler-builtins/src/probestack.rs"
-text = read(probestack)
-first_cfg = re.search(r"^#!\[cfg\(", text, re.M)
-if first_cfg is None:
-    fail("no inner #![cfg] in compiler_builtins probestack.rs")
-probestack.write_text(text[: first_cfg.start()] + '#![cfg(not(target_os = "ristux"))]\n' + text[first_cfg.start() :])
 
 # Ristux stays on OS-key TLS.
 thread_local = read(std / "sys/thread_local/mod.rs")

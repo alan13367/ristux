@@ -59,6 +59,7 @@ mod sync;
 mod terminals;
 mod text;
 mod thread;
+#[cfg(panic = "abort")]
 mod unwind;
 mod users;
 mod zones;

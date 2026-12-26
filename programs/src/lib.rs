@@ -12,7 +12,6 @@ pub mod format;
 pub mod frames;
 pub mod glob;
 pub mod highlight;
-pub mod http;
 pub mod link;
 pub mod markdown;
 pub mod models;
@@ -25,24 +24,16 @@ pub mod signals;
 pub mod symbols;
 pub mod terminal;
 pub mod volumes;
+pub use ristux_http::{self as http, describe};
 pub use ristux_regex as regex;
 
-use std::{io, path::PathBuf};
+use std::path::PathBuf;
 
 /// Ends quietly when nobody reads the output any more, as other programs do. The standard
 /// library turns this off.
 pub fn end_with_reader() {
     // SAFETY: This only sets how a signal is handled, before other threads exist.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
-}
-
-/// The message of an error without the number that the standard library adds.
-pub fn describe(err: &io::Error) -> String {
-    let text = err.to_string();
-    match text.rfind(" (os error ") {
-        Some(end) => text[..end].to_owned(),
-        None => text,
-    }
 }
 
 /// The port of a service such as `ssh`, for `tcp` or `udp`.

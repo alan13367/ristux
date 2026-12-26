@@ -572,6 +572,13 @@ case "$SCENARIO" in
       "^ip.sh: [0-9]* passed, 0 failed$"
     )
     ;;
+  firewall)
+    # What the system sends to this port of the host comes back to it from outside.
+    PORT=$((20000 + $$ % 20000))
+    QEMU_NETWORK="user,id=net0,hostfwd=tcp:127.0.0.1:$PORT-:8081"
+    COMMANDS=("firewall_check $PORT" "__expect firewall.sh: " "__prompt")
+    EXPECTS=("^firewall.sh: [0-9]* passed, 0 failed$")
+    ;;
   terminals)
     # A program that stays after its session must not read what the next user types.
     COMMANDS=(
@@ -1211,9 +1218,9 @@ case "$SCENARIO" in
       "rust_host_probe"
       "__prompt"
       "__expect rust_host_probe: done"
-      "pkg verify rustc cargo rustdoc ristux-ld rust-std-libs rust-ristux-overlays"
+      "pkg verify rustc cargo ristux-ld rust-std-libs rust-ristux-overlays"
       "__prompt"
-      "__expect rustdoc: all "
+      "__expect rust-ristux-overlays: all "
       "pkg files rust-std-libs"
       "__prompt"
     )
@@ -1225,7 +1232,7 @@ case "$SCENARIO" in
       "^  \"linker\": \"ristux-ld\",$"
       "^  \"target-family\": \"unix\",$"
       "^cargo $RUST_VERSION_RE "
-      "^rustdoc $RUST_VERSION_RE (ristux official-bootstrap stage0)$"
+      "^rustdoc $RUST_VERSION_RE ("
       "^ristux-ld 0\\.3\\.0-bootstrap$"
       "^ristux-ld: self-test linked static ELF64 ET_EXEC$"
       "^ristux-ld: self-test linked archive/rlib input$"
@@ -1256,7 +1263,7 @@ case "$SCENARIO" in
       "^rust-std-libs: all [0-9]* files are right$"
       "^rust-ristux-overlays: all [0-9]* files are right$"
       "^/usr/lib/rustlib/x86_64-unknown-ristux/lib/libcore-.*\\.rlib$"
-      "^/usr/lib/rustlib/x86_64-unknown-ristux/lib/libstd-.*\\.rmeta$"
+      "^/usr/lib/rustlib/x86_64-unknown-ristux/lib/libstd-.*\\.rlib$"
     )
     ;;
   cargo-local)
@@ -1357,6 +1364,13 @@ case "$SCENARIO" in
       '^Hello, world!$'
       '^cargo-path-ok$'
     )
+    ;;
+  cargo-tests)
+    # `cargo test`, `cargo doc`, and programs that go on after a panic.
+    TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-1200}"
+    EXPECT_TIMEOUT="${RISTUX_QUICK_EXPECT_TIMEOUT:-1000}"
+    COMMANDS=("cargo_tests" "__expect  passed, " "__prompt")
+    EXPECTS=("^cargo_tests.sh: [0-9]* passed, 0 failed$")
     ;;
   cargo-workspace)
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-2}"

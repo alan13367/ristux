@@ -35,12 +35,22 @@ const STT_FUNC: u8 = 2;
 const SYMBOL_SIZE: usize = 24;
 const SHT_RELA: u32 = 4;
 const SHT_NOBITS: u32 = 8;
+const SHT_SYMTAB_SHNDX: u32 = 18;
+/// What LLVM calls the sections with frames. Others say that they are ordinary ones.
+const SHT_X86_64_UNWIND: u32 = 0x7000_0001;
 
 const SHF_WRITE: u64 = 0x1;
 const SHF_ALLOC: u64 = 0x2;
 const SHF_EXECINSTR: u64 = 0x4;
-const SHN_UNDEF: u16 = 0;
-const SHN_ABS: u16 = 0xfff1;
+const SHF_COMPRESSED: u64 = 0x800;
+const SHN_UNDEF: u32 = 0;
+/// Numbers of sections from here on have a meaning of their own. In our copy of a symbol they are
+/// so high that no section can have them.
+const SHN_LORESERVE: u16 = 0xff00;
+const SHN_RESERVED: u32 = 0xffff_0000;
+const SHN_ABS: u32 = SHN_RESERVED | 0xfff1;
+/// The number is elsewhere, because it is too large.
+const SHN_XINDEX: u16 = 0xffff;
 
 const STB_GLOBAL: u8 = 1;
 const STB_WEAK: u8 = 2;
@@ -52,6 +62,8 @@ const R_X86_64_GOTPCREL: u32 = 9;
 const R_X86_64_32: u32 = 10;
 const R_X86_64_32S: u32 = 11;
 const R_X86_64_PLT32: u32 = 4;
+
+const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
 
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
@@ -88,17 +100,21 @@ struct Section {
     out_addr: u64,
     segment: Option<SegmentKind>,
     live: bool,
+    /// Its contents say how to leave functions, and are laid out apart from others.
+    has_frames: bool,
 }
 
 struct Symbol {
     name: Vec<u8>,
     info: u8,
-    shndx: u16,
+    shndx: u32,
     value: u64,
     size: u64,
 }
 
 struct Object {
+    /// For each section those that say what its addresses are.
+    relocations: Vec<Vec<usize>>,
     bytes: Vec<u8>,
     sections: Vec<Section>,
     shstrtab: Vec<u8>,
@@ -110,6 +126,61 @@ struct Global {
     value: u64,
     weak: bool,
 }
+
+#[derive(Default)]
+struct Globals {
+    list: Vec<Global>,
+    places: BTreeMap<Vec<u8>, usize>,
+}
+
+impl Globals {
+    fn get(&self, name: &[u8]) -> Option<&Global> {
+        self.places.get(name).map(|place| &self.list[*place])
+    }
+
+    fn add(&mut self, name: &[u8], value: u64, weak: bool) -> Result<(), &'static str> {
+        if let Some(place) = self.places.get(name) {
+            let existing = &mut self.list[*place];
+            if existing.weak && !weak {
+                existing.value = value;
+                existing.weak = false;
+            } else if !existing.weak && !weak {
+                return Err("ristux-ld: duplicate global symbol");
+            }
+            return Ok(());
+        }
+        self.places.insert(name.to_vec(), self.list.len());
+        self.list.push(Global {
+            name: name.to_vec(),
+            value,
+            weak,
+        });
+        Ok(())
+    }
+}
+
+/// The program or shared object can say how to leave its functions, which a panic needs. This is
+/// where it is.
+struct Frames {
+    start: u64,
+    /// After the last record, there is an empty one.
+    end: u64,
+    /// The sorted list of functions.
+    header: u64,
+    count: usize,
+}
+
+impl Frames {
+    fn header_len(&self) -> u64 {
+        12 + 8 * self.count as u64
+    }
+}
+
+/// What programs call it, like those that other linkers make. It is there only if something asks
+/// for it, so a program that ends with a panic does not become larger.
+const FRAMES_HEADER: &[u8] = b"__GNU_EH_FRAME_HDR";
+const CODE_START: &[u8] = b"__executable_start";
+const CODE_END: &[u8] = b"__etext";
 
 struct Segment {
     kind: SegmentKind,
@@ -131,6 +202,8 @@ struct LinkOptions<'a> {
     export_roots: Vec<Vec<u8>>,
     /// Leaves out the names of functions.
     strips_all: bool,
+    /// Leaves out debug information.
+    strips_debug: bool,
 }
 
 struct ArchiveMember {
@@ -387,10 +460,17 @@ fn parse_object(bytes: Vec<u8>) -> Result<Object, &'static str> {
 
     let shoff = read_u64(&bytes, 40)? as usize;
     let shentsize = read_u16(&bytes, 58)? as usize;
-    let shnum = read_u16(&bytes, 60)? as usize;
-    let shstrndx = read_u16(&bytes, 62)? as usize;
+    let mut shnum = read_u16(&bytes, 60)? as usize;
+    let mut shstrndx = read_u16(&bytes, 62)? as usize;
     if shentsize < 64 {
         return Err("ristux-ld: invalid section header size");
+    }
+    // With more than 65279 sections, the first header has the numbers.
+    if shnum == 0 && shoff != 0 {
+        shnum = read_u64(&bytes, shoff.saturating_add(32))? as usize;
+    }
+    if shstrndx == usize::from(SHN_XINDEX) {
+        shstrndx = read_u32(&bytes, shoff.saturating_add(40))? as usize;
     }
 
     let mut sections = Vec::new();
@@ -414,6 +494,7 @@ fn parse_object(bytes: Vec<u8>) -> Result<Object, &'static str> {
             out_addr: 0,
             segment: None,
             live: false,
+            has_frames: false,
         });
     }
 
@@ -432,8 +513,18 @@ fn parse_object(bytes: Vec<u8>) -> Result<Object, &'static str> {
         .ok_or("ristux-ld: section-name table outside input")?
         .to_vec();
 
+    let mut relocations = Vec::new();
+    relocations.resize_with(sections.len(), Vec::new);
+    for (index, section) in sections.iter().enumerate() {
+        if section.typ == SHT_RELA
+            && let Some(found) = relocations.get_mut(section.info as usize)
+        {
+            found.push(index);
+        }
+    }
     let mut object = Object {
         bytes,
+        relocations,
         sections,
         shstrtab,
         symbols: Vec::new(),
@@ -488,17 +579,29 @@ fn parse_symbols(object: &mut Object, symtab_index: usize) -> Result<(), &'stati
     let strings = section_bytes(object, &strtab)?.to_vec();
     let entsize = symtab.entsize.max(24) as usize;
     let data = section_bytes(object, &symtab)?.to_vec();
-    for entry in data.chunks(entsize) {
+    let is_for_large = |section: &&Section| {
+        section.typ == SHT_SYMTAB_SHNDX && section.link as usize == symtab_index
+    };
+    let large = match object.sections.iter().find(is_for_large) {
+        Some(section) => section_bytes(object, section)?.to_vec(),
+        None => Vec::new(),
+    };
+    for (index, entry) in data.chunks(entsize).enumerate() {
         if entry.len() < 24 {
             break;
         }
+        let shndx = match u16::from_le_bytes([entry[6], entry[7]]) {
+            SHN_XINDEX => read_u32(&large, index * 4)?,
+            number @ SHN_LORESERVE.. => SHN_RESERVED | u32::from(number),
+            number => u32::from(number),
+        };
         object.symbols.push(Symbol {
             name: strtab_get(
                 &strings,
                 u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]),
             ),
             info: entry[4],
-            shndx: u16::from_le_bytes([entry[6], entry[7]]),
+            shndx,
             value: u64::from_le_bytes([
                 entry[8], entry[9], entry[10], entry[11], entry[12], entry[13], entry[14],
                 entry[15],
@@ -512,13 +615,37 @@ fn parse_symbols(object: &mut Object, symtab_index: usize) -> Result<(), &'stati
     Ok(())
 }
 
-fn layout_sections(objects: &mut [Object], base: u64) {
+/// The frames come after all other data that only gets read, one after the other.
+fn layout_sections(
+    objects: &mut [Object],
+    base: u64,
+    frame_count: Option<usize>,
+) -> Option<Frames> {
     let mut cursor = base;
     cursor = layout_kind(objects, SegmentKind::Text, cursor);
     cursor = align(cursor, PAGE);
     cursor = layout_kind(objects, SegmentKind::Rodata, cursor);
+    let frames = frame_count.map(|count| {
+        let start = align(cursor, 8);
+        let mut end = start;
+        let sections = objects.iter_mut().flat_map(|object| &mut object.sections);
+        for section in sections.filter(|section| section.has_frames) {
+            section.out_addr = end;
+            section.segment = Some(SegmentKind::Rodata);
+            end += section.size;
+        }
+        let frames = Frames {
+            start,
+            end,
+            header: align(end + 4, 8),
+            count,
+        };
+        cursor = frames.header + frames.header_len();
+        frames
+    });
     cursor = align(cursor, PAGE);
     let _ = layout_kind(objects, SegmentKind::Data, cursor);
+    frames
 }
 
 fn layout_kind(objects: &mut [Object], kind: SegmentKind, mut cursor: u64) -> u64 {
@@ -528,6 +655,7 @@ fn layout_kind(objects: &mut [Object], kind: SegmentKind, mut cursor: u64) -> u6
                 continue;
             };
             if !section.live
+                || section.has_frames
                 || section_kind != kind
                 || (section.typ != SHT_PROGBITS && section.typ != SHT_NOBITS)
             {
@@ -542,7 +670,7 @@ fn layout_kind(objects: &mut [Object], kind: SegmentKind, mut cursor: u64) -> u6
     cursor
 }
 
-fn symbol_value(object: &Object, symbol: &Symbol, globals: &[Global]) -> Result<u64, &'static str> {
+fn symbol_value(object: &Object, symbol: &Symbol, globals: &Globals) -> Result<u64, &'static str> {
     if symbol.shndx == SHN_ABS {
         return Ok(symbol.value);
     }
@@ -559,10 +687,8 @@ fn symbol_value(object: &Object, symbol: &Symbol, globals: &[Global]) -> Result<
         }
         return Ok(section.out_addr.saturating_add(symbol.value));
     }
-    for global in globals {
-        if global.name == symbol.name {
-            return Ok(global.value);
-        }
+    if let Some(global) = globals.get(&symbol.name) {
+        return Ok(global.value);
     }
     print_err_with_bytes(b"ristux-ld: undefined symbol: ", &symbol.name);
     Err("ristux-ld: undefined symbol")
@@ -572,8 +698,9 @@ fn symbol_needs_load_bias(symbol: &Symbol) -> bool {
     symbol.shndx != SHN_ABS && !(symbol.shndx == SHN_UNDEF && symbol.info >> 4 == STB_WEAK)
 }
 
-fn collect_globals(objects: &[Object]) -> Result<Vec<Global>, &'static str> {
-    let mut globals = Vec::new();
+fn collect_globals(objects: &[Object]) -> Result<Globals, &'static str> {
+    let mut globals = Globals::default();
+    let none = Globals::default();
     for object in objects {
         for symbol in &object.symbols {
             let bind = symbol.info >> 4;
@@ -592,34 +719,16 @@ fn collect_globals(objects: &[Object]) -> Result<Vec<Global>, &'static str> {
                     continue;
                 }
             }
-            let value = symbol_value(object, symbol, &[])?;
-            let weak = bind == STB_WEAK;
-            if let Some(existing) = globals
-                .iter_mut()
-                .find(|global: &&mut Global| global.name == symbol.name)
-            {
-                if existing.weak && !weak {
-                    existing.value = value;
-                    existing.weak = false;
-                } else if !existing.weak && !weak {
-                    return Err("ristux-ld: duplicate global symbol");
-                }
-                continue;
-            }
-            globals.push(Global {
-                name: symbol.name.clone(),
-                value,
-                weak,
-            });
+            let value = symbol_value(object, symbol, &none)?;
+            globals.add(&symbol.name, value, bind == STB_WEAK)?;
         }
     }
     Ok(globals)
 }
 
-fn find_entry(globals: &[Global], entry_name: &[u8]) -> Result<u64, &'static str> {
+fn find_entry(globals: &Globals, entry_name: &[u8]) -> Result<u64, &'static str> {
     globals
-        .iter()
-        .find(|global| global.name == entry_name)
+        .get(entry_name)
         .map(|global| global.value)
         .ok_or("ristux-ld: entry symbol not found")
 }
@@ -659,14 +768,6 @@ fn collect_defined_names(objects: &[Object]) -> BTreeSet<Vec<u8>> {
                 insert_name(&mut names, &symbol.name);
             }
         }
-    }
-    names
-}
-
-fn collect_global_names(globals: &[Global]) -> BTreeSet<Vec<u8>> {
-    let mut names = BTreeSet::new();
-    for global in globals {
-        insert_name(&mut names, &global.name);
     }
     names
 }
@@ -817,16 +918,23 @@ fn mark_live_sections(objects: &mut [Object], roots: &[Vec<u8>]) -> Result<(), &
     for root in roots {
         mark_symbol_by_name(objects, &defined_sections, root, &mut work);
     }
+    mark_used_sections(objects, &defined_sections, work)
+}
+
+/// Marks everything that the sections in `work` refer to.
+fn mark_used_sections(
+    objects: &mut [Object],
+    defined_sections: &BTreeMap<Vec<u8>, (usize, usize, bool)>,
+    mut work: Vec<(usize, usize)>,
+) -> Result<(), &'static str> {
     while let Some((object_index, live_section_index)) = work.pop() {
         let mut symbol_indices = Vec::new();
         {
             let object = objects
                 .get(object_index)
                 .ok_or("ristux-ld: live object index outside input")?;
-            for section in &object.sections {
-                if section.typ != SHT_RELA || section.info as usize != live_section_index {
-                    continue;
-                }
+            for index in &object.relocations[live_section_index] {
+                let section = &object.sections[*index];
                 let rela_data = section_bytes(object, section)?;
                 for rela in rela_data.chunks(section.entsize.max(24) as usize) {
                     if rela.len() < 16 {
@@ -846,7 +954,7 @@ fn mark_live_sections(objects: &mut [Object], roots: &[Vec<u8>]) -> Result<(), &
         for symbol_index in symbol_indices {
             mark_relocation_target(
                 objects,
-                &defined_sections,
+                defined_sections,
                 object_index,
                 symbol_index,
                 &mut work,
@@ -854,6 +962,310 @@ fn mark_live_sections(objects: &mut [Object], roots: &[Vec<u8>]) -> Result<(), &
         }
     }
     Ok(())
+}
+
+/// A record in a section with frames: either what several functions have in common, or a function.
+struct Record {
+    start: usize,
+    len: usize,
+    /// For a function: where the record is with what it has in common with others.
+    common: Option<usize>,
+    is_kept: bool,
+}
+
+/// The frames of an object, while it is not clear yet which of them are needed.
+struct FrameSection {
+    object: usize,
+    section: usize,
+    /// The section that says what the addresses in the records are.
+    relocations: usize,
+    records: Vec<Record>,
+}
+
+/// An entry of a section with relocations: where it applies, and to which symbol.
+fn relocation_at(bytes: &[u8], at: usize) -> Result<(usize, usize), &'static str> {
+    let symbol = read_u64(bytes, at + 8)? >> 32;
+    Ok((read_u64(bytes, at)? as usize, symbol as usize))
+}
+
+fn find_frame_sections(objects: &[Object]) -> Result<Vec<FrameSection>, &'static str> {
+    let mut found = Vec::new();
+    for (object_index, object) in objects.iter().enumerate() {
+        for (index, section) in object.sections.iter().enumerate() {
+            let is_kind = section.typ == SHT_PROGBITS || section.typ == SHT_X86_64_UNWIND;
+            if !is_kind || strtab_get(&object.shstrtab, section.name_offset) != b".eh_frame" {
+                continue;
+            }
+            let is_for_it = |other: &Section| other.typ == SHT_RELA && other.info as usize == index;
+            let Some(relocations) = object.sections.iter().position(is_for_it) else {
+                continue;
+            };
+            let data = section_bytes(object, section)?;
+            let mut records = Vec::new();
+            let mut start = 0;
+            while start + 8 <= data.len() {
+                let len = read_u32(data, start)? as usize;
+                if len == 0 {
+                    break;
+                }
+                let end = start + 4 + len;
+                if len % 4 != 0 || end > data.len() {
+                    return Err("ristux-ld: damaged record in .eh_frame");
+                }
+                let back = read_u32(data, start + 4)? as usize;
+                let common = match back {
+                    0 => None,
+                    _ => Some(
+                        (start + 4)
+                            .checked_sub(back)
+                            .ok_or("ristux-ld: damaged .eh_frame")?,
+                    ),
+                };
+                records.push(Record {
+                    start,
+                    len: 4 + len,
+                    common,
+                    is_kept: false,
+                });
+                start = end;
+            }
+            found.push(FrameSection {
+                object: object_index,
+                section: index,
+                relocations,
+                records,
+            });
+        }
+    }
+    Ok(found)
+}
+
+/// Finds the frames of all functions that are used, and marks what they need, such as the tables
+/// that say where to go on after a panic. That can be more functions, with frames of their own.
+/// Returns how many functions there are.
+fn keep_frames(objects: &mut [Object]) -> Result<usize, &'static str> {
+    let defined_sections = collect_defined_symbol_sections(objects);
+    let mut sections = find_frame_sections(objects)?;
+    loop {
+        let mut work = Vec::new();
+        for frames in &mut sections {
+            // In the order of their places: where each applies, and to which symbol.
+            let object = &objects[frames.object];
+            let relocations = object.sections[frames.relocations];
+            let data = section_bytes(object, &relocations)?;
+            let mut places = Vec::new();
+            for at in (0..data.len()).step_by(24) {
+                places.push(relocation_at(data, at)?);
+            }
+            places.sort_unstable();
+            let between = |start: usize, len: usize| {
+                let first = places.partition_point(|(place, _)| *place < start);
+                let end = places.partition_point(|(place, _)| *place < start + len);
+                &places[first..end]
+            };
+            let mut symbols = Vec::new();
+            for index in 0..frames.records.len() {
+                let record = &frames.records[index];
+                let Some(common) = record.common.filter(|_| !record.is_kept) else {
+                    continue;
+                };
+                let of_record = between(record.start, record.len);
+                // The first one is the address of the function.
+                let function = of_record
+                    .iter()
+                    .find(|(place, _)| *place == record.start + 8)
+                    .and_then(|(_, symbol)| object.symbols.get(*symbol));
+                let is_live = function
+                    .and_then(|symbol| object.sections.get(symbol.shndx as usize))
+                    .is_some_and(|section| section.live && symbol_is_here(function));
+                if !is_live {
+                    continue;
+                }
+                symbols.extend(of_record.iter().map(|(_, symbol)| *symbol));
+                let first = frames
+                    .records
+                    .binary_search_by_key(&common, |record| record.start)
+                    .map_err(|_| "ristux-ld: damaged .eh_frame")?;
+                if !frames.records[first].is_kept {
+                    let record = &mut frames.records[first];
+                    record.is_kept = true;
+                    let of_common = between(record.start, record.len);
+                    symbols.extend(of_common.iter().map(|(_, symbol)| *symbol));
+                }
+                frames.records[index].is_kept = true;
+            }
+            for symbol in symbols {
+                mark_relocation_target(
+                    objects,
+                    &defined_sections,
+                    frames.object,
+                    symbol,
+                    &mut work,
+                )?;
+            }
+        }
+        if work.is_empty() {
+            break;
+        }
+        mark_used_sections(objects, &defined_sections, work)?;
+    }
+    let mut count = 0;
+    for frames in &sections {
+        count += put_frames(&mut objects[frames.object], frames)?;
+    }
+    Ok(count)
+}
+
+fn symbol_is_here(symbol: Option<&Symbol>) -> bool {
+    symbol.is_some_and(|symbol| symbol.shndx != SHN_UNDEF && symbol.shndx != SHN_ABS)
+}
+
+/// Replaces the frames of an object with those that are kept.
+fn put_frames(object: &mut Object, frames: &FrameSection) -> Result<usize, &'static str> {
+    let old = section_bytes(object, &object.sections[frames.section])?;
+    let old_relocations = section_bytes(object, &object.sections[frames.relocations])?;
+    let mut data = Vec::new();
+    let mut count = 0;
+    // Where records were, and where they are now.
+    let mut moved = Vec::new();
+    for record in frames.records.iter().filter(|record| record.is_kept) {
+        let start = data.len();
+        data.extend_from_slice(&old[record.start..record.start + record.len]);
+        if let Some(common) = record.common {
+            // It says how far back the other one is, which comes first.
+            let place = moved.partition_point(|(old, _, _)| *old < common);
+            let (_, new, _) = moved.get(place).ok_or("ristux-ld: damaged .eh_frame")?;
+            put_u32(&mut data, start + 4, (start + 4 - new) as u32);
+            count += 1;
+        }
+        moved.push((record.start, start, record.len));
+    }
+    let mut relocations = Vec::new();
+    for at in (0..old_relocations.len()).step_by(24) {
+        let (place, _) = relocation_at(old_relocations, at)?;
+        let index = moved.partition_point(|(old, _, _)| *old <= place);
+        let Some((old, new, len)) = index.checked_sub(1).map(|index| moved[index]) else {
+            continue;
+        };
+        if place < old + len {
+            let start = relocations.len();
+            relocations.extend_from_slice(&old_relocations[at..at + 24]);
+            put_u64(&mut relocations, start, (place - old + new) as u64);
+        }
+    }
+    for (index, bytes) in [(frames.section, data), (frames.relocations, relocations)] {
+        let section = &mut object.sections[index];
+        section.offset = object.bytes.len() as u64;
+        section.size = bytes.len() as u64;
+        object.bytes.extend_from_slice(&bytes);
+    }
+    let section = &mut object.sections[frames.section];
+    section.typ = SHT_PROGBITS;
+    section.live = true;
+    section.has_frames = true;
+    Ok(count)
+}
+
+/// How a record writes the address of its function.
+fn address_format(common: &[u8]) -> Result<u8, &'static str> {
+    const DAMAGED: &str = "ristux-ld: damaged record in .eh_frame";
+    let text_end = common.iter().skip(9).position(|byte| *byte == 0);
+    let text_end = 9 + text_end.ok_or(DAMAGED)?;
+    let text = &common[9..text_end];
+    if text.first() != Some(&b'z') {
+        return Ok(0);
+    }
+    let mut at = text_end + 1;
+    let mut skip_number = |common: &[u8]| {
+        while common.get(at).is_some_and(|byte| byte & 0x80 != 0) {
+            at += 1;
+        }
+        at += 1;
+    };
+    // The steps of code and data, the register with the return address, and the length.
+    (0..4).for_each(|_| skip_number(common));
+    let read = |at: usize| common.get(at).copied().ok_or(DAMAGED);
+    for letter in &text[1..] {
+        match letter {
+            b'R' => return read(at),
+            b'L' => at += 1,
+            b'P' => {
+                at += match read(at)? & 0xf {
+                    0x0 | 0x4 | 0xc => 9,
+                    0x3 | 0xb => 5,
+                    _ => return Err(DAMAGED),
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(0)
+}
+
+/// Writes the list in which the frame of an address is found quickly.
+fn write_frame_header(segment: &mut Segment, frames: &Frames) -> Result<(), &'static str> {
+    let place = |address: u64| (address - segment.vaddr) as usize;
+    let data = &segment.bytes;
+    let (mut at, end) = (place(frames.start), place(frames.end));
+    let mut found = Vec::new();
+    while at < end {
+        let len = read_u32(data, at)? as usize;
+        let back = read_u32(data, at + 4)? as usize;
+        if back != 0 {
+            let common = at + 4 - back;
+            let common_len = 4 + read_u32(data, common)? as usize;
+            let address = segment.vaddr + at as u64 + 8;
+            let function = match address_format(&data[common..common + common_len])? {
+                0x1b => address.wrapping_add_signed(i64::from(read_u32(data, at + 8)? as i32)),
+                0x00 | 0x04 | 0x0c => read_u64(data, at + 8)?,
+                0x03 | 0x0b => u64::from(read_u32(data, at + 8)?),
+                _ => return Err("ristux-ld: unknown kind of address in .eh_frame"),
+            };
+            found.push((function, address - 8));
+        }
+        at += 4 + len;
+    }
+    found.sort_unstable();
+    let header = place(frames.header);
+    let out = &mut segment.bytes;
+    // The version, and how the numbers are written: relative to their place, as such, and relative
+    // to this header.
+    out[header..header + 4].copy_from_slice(&[1, 0x1b, 0x03, 0x3b]);
+    let relative = |to: u64, from: u64| to.wrapping_sub(from) as u32;
+    put_u32(out, header + 4, relative(frames.start, frames.header + 4));
+    put_u32(out, header + 8, found.len() as u32);
+    for (index, (function, record)) in found.into_iter().enumerate() {
+        let entry = header + 12 + index * 8;
+        put_u32(out, entry, relative(function, frames.header));
+        put_u32(out, entry + 4, relative(record, frames.header));
+    }
+    Ok(())
+}
+
+/// Whether something that is used refers to this symbol, which no object has.
+fn is_wanted(objects: &[Object], name: &[u8]) -> Result<bool, &'static str> {
+    for object in objects {
+        let has_name = |symbol: &Symbol| symbol.shndx == SHN_UNDEF && symbol.name == name;
+        let Some(wanted) = object.symbols.iter().position(has_name) else {
+            continue;
+        };
+        for section in &object.sections {
+            let is_used = object
+                .sections
+                .get(section.info as usize)
+                .is_some_and(|section| section.live);
+            if section.typ != SHT_RELA || !is_used {
+                continue;
+            }
+            let data = section_bytes(object, section)?;
+            for at in (0..data.len()).step_by(24) {
+                if relocation_at(data, at)?.1 == wanted {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn segment_bounds(objects: &[Object], kind: SegmentKind) -> Option<(u64, u64)> {
@@ -874,16 +1286,22 @@ fn segment_bounds(objects: &[Object], kind: SegmentKind) -> Option<(u64, u64)> {
     }
 }
 
-fn build_segments(objects: &[Object]) -> Result<Vec<Segment>, &'static str> {
+fn build_segments(
+    objects: &[Object],
+    frames: Option<&Frames>,
+) -> Result<Vec<Segment>, &'static str> {
     let mut segments = Vec::new();
     for (kind, flags) in [
         (SegmentKind::Text, PF_R | PF_X),
         (SegmentKind::Rodata, PF_R),
         (SegmentKind::Data, PF_R | PF_W),
     ] {
-        let Some((start, end)) = segment_bounds(objects, kind) else {
+        let Some((start, mut end)) = segment_bounds(objects, kind) else {
             continue;
         };
+        if let Some(frames) = frames.filter(|_| kind == SegmentKind::Rodata) {
+            end = frames.header + frames.header_len();
+        }
         let mut bytes = Vec::new();
         bytes.resize((end - start) as usize, 0);
         for object in objects {
@@ -907,8 +1325,7 @@ fn build_segments(objects: &[Object]) -> Result<Vec<Segment>, &'static str> {
     Ok(segments)
 }
 
-fn report_undefined_symbols(objects: &[Object], globals: &[Global]) -> Result<(), &'static str> {
-    let global_names = collect_global_names(globals);
+fn report_undefined_symbols(objects: &[Object], globals: &Globals) -> Result<(), &'static str> {
     let mut undefined = BTreeSet::new();
     for object in objects {
         for section in &object.sections {
@@ -937,9 +1354,7 @@ fn report_undefined_symbols(objects: &[Object], globals: &[Global]) -> Result<()
                     .symbols
                     .get((r_info >> 32) as usize)
                     .ok_or("ristux-ld: relocation symbol index outside symtab")?;
-                if symbol_is_strong_undefined(symbol)
-                    && !name_set_contains(&global_names, &symbol.name)
-                {
+                if symbol_is_strong_undefined(symbol) && globals.get(&symbol.name).is_none() {
                     insert_name(&mut undefined, &symbol.name);
                 }
             }
@@ -991,7 +1406,7 @@ fn append_static_got_entry(segments: &mut Vec<Segment>, value: u64, base: u64) -
 
 fn apply_relocations(
     objects: &[Object],
-    globals: &[Global],
+    globals: &Globals,
     segments: &mut Vec<Segment>,
     mode: LinkMode,
     base: u64,
@@ -1113,8 +1528,9 @@ fn write_elf(
     relocations: &[u64],
     globals: &[Global],
     rustc_metadata: &[u8],
+    frames: Option<&Frames>,
 ) -> Vec<u8> {
-    let phnum = segments.len();
+    let phnum = segments.len() + usize::from(frames.is_some());
     let mut offset = align(64 + (phnum as u64) * 56, PAGE);
     for segment in segments.iter_mut() {
         offset = align(offset, PAGE);
@@ -1165,6 +1581,24 @@ fn write_elf(
         let end = start + segment.bytes.len();
         out[start..end].copy_from_slice(&segment.bytes);
     }
+    let rodata = segments
+        .iter()
+        .find(|segment| segment.kind == SegmentKind::Rodata);
+    if let (Some(frames), Some(rodata)) = (frames, rodata) {
+        let ph = 64 + segments.len() * 56;
+        put_u32(&mut out, ph, PT_GNU_EH_FRAME);
+        put_u32(&mut out, ph + 4, PF_R);
+        put_u64(
+            &mut out,
+            ph + 8,
+            rodata.offset + frames.header - rodata.vaddr,
+        );
+        put_u64(&mut out, ph + 16, frames.header);
+        put_u64(&mut out, ph + 24, frames.header);
+        put_u64(&mut out, ph + 32, frames.header_len());
+        put_u64(&mut out, ph + 40, frames.header_len());
+        put_u64(&mut out, ph + 48, 4);
+    }
     if mode == LinkMode::Shared && !rustc_metadata.is_empty() {
         let rustc_offset = align(out.len() as u64, 8) as usize;
         out.resize(rustc_offset, 0);
@@ -1213,15 +1647,104 @@ fn write_elf(
     out
 }
 
-/// Adds the names of the functions, so that a crash can be explained.
-fn append_symbols(out: &mut Vec<u8>, objects: &[Object], segments: &[Segment]) {
+/// Information for debuggers and backtraces, such as the lines of functions: the names of the
+/// sections, and their contents.
+type DebugSections = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Puts the sections with the same name from all objects together.
+fn collect_debug_sections(
+    objects: &[Object],
+    globals: &Globals,
+) -> Result<DebugSections, &'static str> {
+    let mut found: DebugSections = Vec::new();
+    // For each section of an object, the one that it is in now, and where.
+    let mut places: Vec<BTreeMap<usize, (usize, usize)>> = Vec::new();
+    for object in objects {
+        let mut own = BTreeMap::new();
+        for (index, section) in object.sections.iter().enumerate() {
+            let name = strtab_get(&object.shstrtab, section.name_offset);
+            let is_wanted = name.starts_with(b".debug_")
+                && section.typ == SHT_PROGBITS
+                && section.flags & (SHF_ALLOC | SHF_COMPRESSED) == 0;
+            if !is_wanted {
+                continue;
+            }
+            let output = match found.iter().position(|(other, _)| *other == name) {
+                Some(output) => output,
+                None => {
+                    found.push((name, Vec::new()));
+                    found.len() - 1
+                }
+            };
+            let bytes = &mut found[output].1;
+            bytes.resize(align(bytes.len() as u64, section.addralign) as usize, 0);
+            own.insert(index, (output, bytes.len()));
+            bytes.extend_from_slice(section_bytes(object, section)?);
+        }
+        places.push(own);
+    }
+    for (object, own) in objects.iter().zip(&places) {
+        for section in &object.sections {
+            let Some((output, base)) = own.get(&(section.info as usize)).copied() else {
+                continue;
+            };
+            if section.typ != SHT_RELA {
+                continue;
+            }
+            let (name, bytes) = &mut found[output];
+            // A pair of zeros ends such a list, so what is not in the program is at 1 there.
+            let nowhere = u64::from(name == b".debug_ranges" || name == b".debug_loc");
+            let data = section_bytes(object, section)?;
+            for at in (0..data.len()).step_by(24) {
+                let (place, symbol) = relocation_at(data, at)?;
+                let symbol = object
+                    .symbols
+                    .get(symbol)
+                    .ok_or("ristux-ld: relocation symbol index outside symtab")?;
+                let addend = read_u64(data, at + 16)?;
+                let target = object.sections.get(symbol.shndx as usize);
+                let value = if let Some((_, base)) = own.get(&(symbol.shndx as usize)) {
+                    (*base as u64 + symbol.value).wrapping_add(addend)
+                } else if symbol.shndx == SHN_ABS {
+                    symbol.value.wrapping_add(addend)
+                } else if symbol.shndx == SHN_UNDEF {
+                    let global = globals.get(&symbol.name);
+                    global.map_or(nowhere, |global| global.value.wrapping_add(addend))
+                } else {
+                    let address = |section: &Section| section.out_addr + symbol.value;
+                    target
+                        .filter(|section| section.live && section.segment.is_some())
+                        .map_or(nowhere, |section| address(section).wrapping_add(addend))
+                };
+                let len = match read_u32(data, at + 8)? {
+                    R_X86_64_64 => 8,
+                    R_X86_64_32 | R_X86_64_32S => 4,
+                    R_X86_64_NONE => continue,
+                    _ => return Err("ristux-ld: unsupported relocation in debug information"),
+                };
+                bytes
+                    .get_mut(base + place..base + place + len)
+                    .ok_or("ristux-ld: relocation outside of debug information")?
+                    .copy_from_slice(&value.to_le_bytes()[..len]);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Adds the names of the functions, so that a crash can be explained, and debug information.
+fn append_symbols(
+    out: &mut Vec<u8>,
+    objects: &[Object],
+    segments: &[Segment],
+    debug: &DebugSections,
+) {
     let Some(text) = segments
         .iter()
         .find(|segment| segment.kind == SegmentKind::Text)
     else {
         return;
     };
-    let names = b"\0.text\0.symtab\0.strtab\0.shstrtab\0";
     // The first symbol and the first name are empty.
     let mut symbols = Vec::new();
     symbols.resize(SYMBOL_SIZE, 0);
@@ -1248,69 +1771,50 @@ fn append_symbols(out: &mut Vec<u8>, objects: &[Object], segments: &[Segment]) {
             strings.push(0);
         }
     }
-    let count = (symbols.len() / SYMBOL_SIZE) as u32;
-    let symbols_at = align(out.len() as u64, 8);
-    out.resize(symbols_at as usize, 0);
-    out.extend_from_slice(&symbols);
-    let strings_at = out.len() as u64;
-    out.extend_from_slice(&strings);
-    let names_at = out.len() as u64;
-    out.extend_from_slice(names);
+    const SYMTAB: usize = 2;
+    const STRTAB: u32 = 3;
+    const NAMES: usize = 4;
+    let mut names = b"\0.text\0.symtab\0.strtab\0.shstrtab\0".to_vec();
+    let count = NAMES + 1 + debug.len();
+    // For each section: its name, its type, and where it is.
+    let mut sections = Vec::new();
+    sections.push((0, 0, 0, 0));
+    sections.push((1, SHT_PROGBITS, text.offset, text.bytes.len() as u64));
+    let mut debug_names = Vec::new();
+    for (name, _) in debug {
+        debug_names.push(names.len() as u32);
+        names.extend_from_slice(name);
+        names.push(0);
+    }
+    let mut append = |name: u32, kind: u32, bytes: &[u8]| {
+        let at = align(out.len() as u64, 8);
+        out.resize(at as usize, 0);
+        out.extend_from_slice(bytes);
+        sections.push((name, kind, at, bytes.len() as u64));
+    };
+    append(7, SHT_SYMTAB, &symbols);
+    append(15, SHT_STRTAB, &strings);
+    append(23, SHT_STRTAB, &names);
+    for (name, (_, bytes)) in debug_names.into_iter().zip(debug) {
+        append(name, SHT_PROGBITS, bytes);
+    }
     let headers = align(out.len() as u64, 8);
-    out.resize(headers as usize + 5 * 64, 0);
+    out.resize(headers as usize + count * 64, 0);
     put_u64(out, 40, headers);
     put_u16(out, 58, 64);
-    put_u16(out, 60, 5);
-    put_u16(out, 62, 4);
-    let (symbols_len, strings_len) = (symbols.len() as u64, strings.len() as u64);
-    let text_len = text.bytes.len() as u64;
-    write_shdr(
-        out,
-        headers,
-        1,
-        1,
-        SHT_PROGBITS,
-        6,
-        text.offset,
-        text_len,
-        0,
-        0,
-        16,
-        0,
-    );
+    put_u16(out, 60, count as u16);
+    put_u16(out, 62, NAMES as u16);
+    for (index, (name, kind, at, len)) in sections.into_iter().enumerate().skip(1) {
+        let (flags, link, info, alignment, entry) = match index {
+            1 => (SHF_ALLOC | SHF_EXECINSTR, 0, 0, 16, 0),
+            SYMTAB => (0, STRTAB, (symbols.len() / SYMBOL_SIZE) as u32, 8, 24),
+            _ => (0, 0, 0, 1, 0),
+        };
+        write_shdr(
+            out, headers, index, name, kind, flags, at, len, link, info, alignment, entry,
+        );
+    }
     put_u64(out, headers as usize + 64 + 16, text.vaddr);
-    write_shdr(
-        out,
-        headers,
-        2,
-        7,
-        SHT_SYMTAB,
-        0,
-        symbols_at,
-        symbols_len,
-        3,
-        count,
-        8,
-        24,
-    );
-    write_shdr(
-        out,
-        headers,
-        3,
-        15,
-        SHT_STRTAB,
-        0,
-        strings_at,
-        strings_len,
-        0,
-        0,
-        1,
-        0,
-    );
-    let names_len = names.len() as u64;
-    write_shdr(
-        out, headers, 4, 23, SHT_STRTAB, 0, names_at, names_len, 0, 0, 1, 0,
-    );
 }
 
 fn archive_member_payload<'a>(name: &[u8], data: &'a [u8]) -> Result<&'a [u8], &'static str> {
@@ -1434,27 +1938,43 @@ fn link_objects(inputs: Vec<Vec<u8>>, options: &LinkOptions<'_>) -> Result<Vec<u
         }
     }
     mark_live_sections(&mut objects, &roots)?;
+    let frame_count = match is_wanted(&objects, FRAMES_HEADER)? {
+        true => Some(keep_frames(&mut objects)?),
+        false => None,
+    };
     let base = if options.mode == LinkMode::Shared {
         DYN_BASE
     } else {
         BASE
     };
-    layout_sections(&mut objects, base);
-    let globals = collect_globals(&objects)?;
+    let frames = layout_sections(&mut objects, base, frame_count);
+    let mut globals = collect_globals(&objects)?;
+    let (start, end) = segment_bounds(&objects, SegmentKind::Text).unwrap_or_default();
+    globals.add(CODE_START, start, true)?;
+    globals.add(CODE_END, end, true)?;
+    if let Some(frames) = &frames {
+        globals.add(FRAMES_HEADER, frames.header, true)?;
+    }
     let entry = if options.mode == LinkMode::Shared {
         0
     } else {
         find_entry(&globals, options.entry)?
     };
-    let mut segments = build_segments(&objects)?;
+    let mut segments = build_segments(&objects, frames.as_ref())?;
     let rustc_metadata = collect_rustc_metadata(&objects)?;
     report_undefined_symbols(&objects, &globals)?;
     let relocations = apply_relocations(&objects, &globals, &mut segments, options.mode, base)?;
     if segments.is_empty() {
         return Err("ristux-ld: no loadable sections");
     }
+    if let Some(frames) = &frames {
+        let rodata = segment_mut(&mut segments, SegmentKind::Rodata)
+            .ok_or("ristux-ld: frames without a segment")?;
+        write_frame_header(rodata, frames)?;
+    }
     let exported_globals = if options.mode == LinkMode::Shared {
         globals
+            .list
             .iter()
             .filter(|global| roots.iter().any(|root| root == &global.name))
             .map(|global| Global {
@@ -1473,16 +1993,36 @@ fn link_objects(inputs: Vec<Vec<u8>>, options: &LinkOptions<'_>) -> Result<Vec<u
         &relocations,
         &exported_globals,
         &rustc_metadata,
+        frames.as_ref(),
     );
     if options.mode == LinkMode::Executable && !options.strips_all {
-        append_symbols(&mut output, &objects, &segments);
+        let debug = match options.strips_debug {
+            true => Vec::new(),
+            false => collect_debug_sections(&objects, &globals)?,
+        };
+        append_symbols(&mut output, &objects, &segments, &debug);
     }
     Ok(output)
+}
+
+fn is_strip_debug(arg: &[u8]) -> bool {
+    matches!(
+        arg,
+        b"--strip-debug" | b"-S" | b"-Wl,--strip-debug" | b"-Wl,-S"
+    )
 }
 
 /// Also as `rustc` passes it through a compiler for C.
 fn is_strip_all(arg: &[u8]) -> bool {
     matches!(arg, b"--strip-all" | b"-s" | b"-Wl,--strip-all" | b"-Wl,-s")
+}
+
+/// Libraries that belong to the one for C on Linux. The functions of all of them are in `std`.
+fn is_part_of_std(library: &[u8]) -> bool {
+    matches!(
+        library,
+        b"c" | b"m" | b"dl" | b"pthread" | b"rt" | b"util" | b"gcc" | b"gcc_s" | b"gcc_eh"
+    )
 }
 
 fn is_ignored_flag(arg: &[u8]) -> bool {
@@ -1621,7 +2161,11 @@ fn parse_args<'a>(
             version_script = Some(path);
         } else if arg == b"--no-undefined-version" {
             // The Ristux linker validates requested exports itself.
-        } else if is_strip_all(arg) || is_ignored_flag(arg) || is_ignored_wl_flag(arg) {
+        } else if is_strip_all(arg)
+            || is_strip_debug(arg)
+            || is_ignored_flag(arg)
+            || is_ignored_wl_flag(arg)
+        {
             // rustc emits GNU linker mode flags even for our static-only
             // linker. They do not change the current Ristux output model.
         } else if let Some(option) = option_value_name(arg) {
@@ -1633,7 +2177,17 @@ fn parse_args<'a>(
             })?;
         } else if arg.starts_with(b"-L") || arg.starts_with(b"-z") || arg.starts_with(b"-T") {
             // Joined spellings such as -L/path, -znoexecstack, and -Tlinker.ld.
+        } else if let Some(name) = arg.strip_prefix(b"-l") {
+            if !is_part_of_std(name) {
+                write_all(2, b"ristux-ld: there is no library called ");
+                write_all(2, name);
+                write_all(2, b"\n");
+                return Err("ristux-ld: only libraries in Rust can be linked");
+            }
         } else if arg.starts_with(b"-") {
+            write_all(2, b"ristux-ld: ");
+            write_all(2, arg);
+            write_all(2, b"\n");
             return Err("ristux-ld: unsupported option");
         } else {
             inputs.push(arg);
@@ -1684,6 +2238,7 @@ fn run_link(args: &[&[u8]]) -> i32 {
         entry,
         export_roots,
         strips_all: args.iter().any(|arg| is_strip_all(arg)),
+        strips_debug: args.iter().any(|arg| is_strip_debug(arg)),
     };
     let image = match link_objects(inputs, &options) {
         Ok(image) => image,
@@ -1765,7 +2320,7 @@ fn make_crt0_object(has_library: bool) -> Vec<u8> {
         push_u32(&mut out, name as u32);
         out.push(0x10);
         out.push(0);
-        push_u16(&mut out, SHN_UNDEF);
+        push_u16(&mut out, SHN_UNDEF as u16);
         push_u64(&mut out, 0);
         push_u64(&mut out, 0);
         while strtab[name] != 0 {
@@ -1986,6 +2541,7 @@ fn self_test() -> i32 {
         entry: b"_start",
         export_roots: Vec::new(),
         strips_all: false,
+        strips_debug: false,
     };
     let image = match link_objects(objects, &options) {
         Ok(image) => image,
@@ -2015,6 +2571,7 @@ fn archive_self_test() -> i32 {
         entry: b"_start",
         export_roots: Vec::new(),
         strips_all: false,
+        strips_debug: false,
     };
     let image = match link_objects(inputs, &options) {
         Ok(image) => image,
@@ -2043,6 +2600,7 @@ fn shared_self_test() -> i32 {
         entry: b"",
         export_roots,
         strips_all: false,
+        strips_debug: false,
     };
     let mut inputs = Vec::new();
     inputs.push(make_selftest_object());

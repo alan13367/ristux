@@ -48,7 +48,7 @@ fn main() {
     println!("{}", wanted_function(8));
 }
 END
-rustc crash.rs || exit 1
+rustc -C panic=abort crash.rs || exit 1
 ./crash 2>/dev/null; is "status of a crash" $? 139
 text=$(crashes)
 has "the program" "$text" "/crash (process"
@@ -58,6 +58,9 @@ has "main" "$text" "from crash::main"
 has "registers" "$(crashes -r)" "rip "
 ./crash 1 2>/dev/null; is "status of a panic" $? 134
 has "a panic" "$(crashes)" "from crash::main"
+rustc -o unwinds crash.rs || exit 1
+has "a trace" "$(RUST_BACKTRACE=1 ./unwinds 1 2>&1)" ": crash::main"
+./unwinds 1 2>/dev/null; is "status after unwinding" $? 101
 is "only the last" "$(crashes | grep -c '(process')" 1
 is "all of them" "$(crashes -a | grep -c '/crash (process')" 2
 useradd reader

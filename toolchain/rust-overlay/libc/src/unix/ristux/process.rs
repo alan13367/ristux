@@ -29,6 +29,7 @@ pub unsafe extern "C" fn ristux_start(
     main: Main,
 ) -> ! {
     environment::environ = environment;
+    thread::note_first_stack(environment);
     exit(main(count, arguments, environment.cast_const().cast()))
 }
 

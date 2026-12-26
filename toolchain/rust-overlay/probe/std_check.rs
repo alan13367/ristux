@@ -443,7 +443,7 @@ fn check_memory(checks: &mut Checks) {
         let zeros = c::calloc(100, 10);
         checks.that("calloc", (0..1000).all(|index| *zeros.add(index) == 0));
         c::free(zeros);
-        checks.that("calloc with too much", c::calloc(usize::MAX, 16).is_null());
+        checks.that("calloc with too much", black_box(c::calloc(usize::MAX, 16)).is_null());
         let mut aligned = ptr::null_mut();
         let error = c::posix_memalign(&mut aligned, 65536, 10);
         checks.that(
@@ -460,7 +460,8 @@ fn check_memory(checks: &mut Checks) {
     let huge = Layout::from_size_align(1 << 46, 8).unwrap();
     // SAFETY: the size is not zero.
     let block = unsafe { alloc(black_box(huge)) };
-    checks.that("more memory than there is", block.is_null());
+    // A compiler may assume that it worked when nobody looks at the address.
+    checks.that("more memory than there is", black_box(block).is_null());
 }
 
 extern "C" fn double(argument: *mut c_void) -> *mut c_void {
@@ -1012,7 +1013,7 @@ fn check_processes(checks: &mut Checks) {
     let (status, _, errors) = output(&mut start("panic"));
     checks.that(
         "a panic",
-        status.signal() == Some(6) && errors.contains("on purpose"),
+        status.code() == Some(101) && errors.contains("on purpose"),
     );
     for (name, arg, thread) in [
         ("the first thread", None, "main"),

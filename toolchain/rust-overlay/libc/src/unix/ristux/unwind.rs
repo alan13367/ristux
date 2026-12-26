@@ -1,5 +1,6 @@
-//! What `std` needs to build without unwinding. A panic ends the program here, so there is
-//! nothing to unwind, and backtraces are empty.
+//! What `std` refers to when it is built for programs that end with a panic, such as those that
+//! come with the system. There is nothing to unwind then, and backtraces are empty. Otherwise the
+//! crate `unwinding` has these functions.
 
 use crate::{c_int, c_void};
 
