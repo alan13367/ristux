@@ -6,8 +6,9 @@ Unix-like operating system in Rust for x86_64, booted by GRUB via Multiboot2.
 hardware target is a SOYO M4 Mini with an Intel N150 (UEFI, SATA/AHCI disk,
 xHCI USB keyboard, Realtek RTL8168 network). QEMU is the development environment, not the product, so do not
 add new dependencies on QEMU-only devices, addresses, or ports. `docs/roadmap.md` has what is
-missing and the plan, and `docs/kernel.md` the design of the kernel and its limits. The special
-strength is to be coding agents, which `docs/agents.md` describes.
+missing, the plan, and where the work stands, and `docs/kernel.md` the design of the kernel and its limits. The special
+strength is to be coding agents, which `docs/agents.md` describes. `rootfs/etc/AGENTS.md` is the guide for agents that work inside of
+Ristux: correct it when a command, a limit, or a missing part that it names changes.
 
 ## Build
 
@@ -50,19 +51,19 @@ strength is to be coding agents, which `docs/agents.md` describes.
 - **Shared with programs:** `terminal/` (what sequences do to a grid), `keyboard/` (what keys type), `fat/` (volumes with FAT and exFAT), and `foreign/` (reads ext4 and NTFS) are `no_std` crates that the kernel and programs use. Test them with `cargo test` from a directory outside of the repository, whose settings are for the kernel.
 - **Core subsystems:** process/scheduler/signals, x86_64 paging and address spaces, VFS/ext2/initrd, TTY/PTY, IPC, security credentials, sockets/TCP/UDP, VirtIO block/net, PCI, framebuffer/VGA/serial/keyboard.
 - **Userspace ABI:** Linux-like x86_64 `syscall` ABI documented in `docs/abi.md`; statically linked ELF64 ET_EXEC is the supported baseline.
-- **Commands:** `programs/` holds those that use `std`, such as the shell (`bash`, also as `sh`), `grep`, `curl`, and `git` (`programs/git`). `toolchain/ports/ports.txt` names those of others: ripgrep, fd, coreutils, findutils, jaq, and Yawl. Both are compiled on the host with LLVM for `x86_64-unknown-ristux`. See `docs/commands.md`.
+- **Commands:** `programs/` holds those that use `std`, such as the shell (`bash`, also as `sh`), `grep`, `curl`, and `git` (`programs/git`). `toolchain/ports/ports.txt` names those of others: ripgrep, fd, coreutils, findutils, jaq, Yawl, and nibble. Both are compiled on the host with LLVM for `x86_64-unknown-ristux`. See `docs/commands.md`.
 - **Userland:** system tools and the checks in `userland/src/bin/`, without `std`; built by the Makefile for `x86_64-unknown-none`. A new command belongs in `programs/`.
 - **Installer:** `programs/src/bin/ristux-setup/`. Media start the whole system in memory with `ristux.mode=live`, and `init` runs the setup there. `/dev/ram1` is the untouched image that gets installed. Run `scripts/quick_fixture.sh install` after changing it, `init`, `disk_install`, or `kernel/src/firmware.rs`.
 - **In-OS toolchain:** the rootfs ships `rustc` and Cargo built from the official source at the release in `toolchain/rust-version`, plus our own linker `ristux-ld` and assembler `ristux-as` (`programs/assembler`). Cargo gets curl and libgit2 from `toolchain/cargo/`, which has no C. Run `scripts/quick_fixture.sh cargo-tests` after changing any of these. See `docs/toolchain.md`.
 - **Rootfs:** `tools/build_rootfs.rs` turns a manifest into an initrd, and `tools/build_ext2_disk.rs` turns `rootfs/manifest.txt` into the disk image with the whole system; package metadata is also manifest-driven. `rootfs/live-manifest.txt` adds the boot loader to the image on installation media. The ISO and installed systems boot with a tiny `/boot/initrd.bin` and mount the partition named by `root=PARTUUID=`.
 - **Persistent storage:** `userland/src/disk_install/` lays out an installed disk (GPT, GRUB for BIOS and UEFI, ext2 grown to the partition); the installer and `tools/build_vm_disk.rs` share it. Check images with `e2fsck -fn`.
-- **No `cargo test`:** verification is done via the QEMU smoke test and the kernel’s built-in self-test harness.
+- **No `cargo test` for the kernel:** the QEMU smoke test, the scenarios of `scripts/quick_fixture.sh`, and the kernel’s built-in self-test harness check it. The shared crates and many programs have unit tests that run on the host.
 
 ## Testing & Verification
 
 - **Smoke test:** boots QEMU headless, injects keys, and asserts on serial log output. Serial log is written to `/tmp/ristux-smoke-serial.log`.
 - **Passing boot signs:** `Kernel self-test harness passed.`, Rust userland/probe output, keyboard scancodes, `TTY canonical line ready: ...`, ring-3 program exits, no `kernel panic`.
-- **CI:** runs on `macos-latest`; installs `i686-elf-grub`, `xorriso`, `mtools`, `qemu` via Homebrew.
+- **CI:** runs only for pull requests, on `macos-latest`; installs `i686-elf-grub`, `xorriso`, `mtools`, `qemu` via Homebrew.
 
 ## Gotchas
 

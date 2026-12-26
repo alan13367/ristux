@@ -19,10 +19,12 @@ different. People can read it, too.
 
 - `bash` is our own shell, with the syntax of Bash 5. `sh` is the same program.
 - The usual commands have the options and the output of GNU: coreutils, `find`, `grep`, `sed`,
-  `awk`, `diff`, `patch`, `tar`, `gzip`, `curl`, `less`, and others. `rg`, `fd`, and `jq`
-  are installed.
+  `awk`, `diff`, `patch`, `tar`, `gzip`, `zip`, `zstd`, `make`, `curl`, `wget`, `rsync`, `less`, and
+  others. `rg`, `fd`, and `jq` are installed.
 - `git` does the everyday work: commits, branches, merges, rebases, stashes, and remotes.
 - `cargo` and `rustc` compile Rust programs. This is the only compiler here.
+- `strace` shows the system calls of a program, `lsof` its open files, and `crashes` where the last
+  one crashed. `objdump`, `readelf`, and `nm` look into compiled files.
 - `edit FILE` is the editor. `yawl` is a harness for coding agents.
 
 - `python3` is Python 3.14 with `pip` and `venv`. Packages with compiled parts work if there is
@@ -45,7 +47,8 @@ npm`, or `linux add debian` for another system. Ask for that with `request`.
 - **Node, Perl, and Ruby.** Use `python3`, a small Rust program, or `linux`.
 - **`apt`, `dnf`, and `brew`.** `pkg` does what they do, but there is no public server with more yet.
 - **`docker`.** Use `sandbox`.
-- **Swap** and `ptrace`, so also `strace` and `gdb`.
+- **`gdb` and `lldb`.** Use `strace -f`, `crashes`, and `RUST_BACKTRACE=1`.
+- **Swap.** When memory runs out, the program that uses the most is ended.
 
 ## Work safely
 
@@ -58,6 +61,8 @@ sandbox run --layer try --write . -- sh fix.sh # keep the changes apart
 sandbox changes --diff try                     # look at them
 sandbox apply try                              # or: sandbox drop try
 ```
+
+`bwrap` takes the options of bubblewrap, for scripts and programs that use that.
 
 You can be in such a sandbox yourself. The commands of Yawl always are: they can change the
 working directory, `/tmp`, and what Cargo keeps, and what they leave running goes on until Yawl
@@ -98,7 +103,7 @@ tmux kill-session -t app
 `systemctl` and `journalctl` work with the unit files of systemd in `/etc/systemd/system`. The
 usual settings of `[Service]` are there; others, such as `ProtectSystem`, are named as warnings in
 `systemctl status`. There are no timers, sockets, or services of single users, and `Type=forking` does
-not work. Everybody can look, but only root can change something.
+not work. For work at fixed times, there is `crontab -e`, whose output is in `journalctl -u cron`. Everybody can look, but only root can change something.
 
 ```sh
 systemctl status models            # what runs, with its last messages
@@ -119,6 +124,7 @@ use one, also without a network; `OPENAI_BASE_URL` and `OPENAI_API_KEY` are set 
 - Changes reach the disk within five seconds, or at once with `sync`.
 - Sticks and cards are at `/media/USER/NAME` when somebody uses the desktop. `udisksctl status` lists
   them, `udisksctl mount -b /dev/sdb1` opens one, and `eject /dev/sdb` makes it safe to pull it out.
+  Disks with ext4 and NTFS can only be read.
 - Root's password and `sudo` are for the user. `sudo` asks each time.
 - The console is `/dev/tty1` to `/dev/tty6`, and the desktop is on the seventh.
   `chvt 7` or Ctrl+Alt+F7 goes there.

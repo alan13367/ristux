@@ -59,7 +59,8 @@ sandbox run --write . --memory 4G --time 10m -- cargo test
 It can read the programs and settings of the system, and nothing of the home directory
 unless that is given. It has an empty `/tmp` and an empty home directory of its own, so
 that tools such as Cargo work, no network, and no variables that look like keys. Everything that the command started ends with it. Starting it takes a few
-milliseconds. `sandbox --help` has the options.
+milliseconds. `sandbox --help` has the options. Harnesses and programs that know only `bwrap` of Linux
+get such a sandbox, too: ours takes the same options, and [linux.md](linux.md) says what differs.
 
 Changes can wait until somebody has looked at them:
 
@@ -76,7 +77,8 @@ Layers are in `~/.local/state/sandbox`.
 
 `--record=FILE` writes down which programs the command starts and how they end, which other
 computers they talk to, and what is different in the layer, as a JSON object on each line.
-The kernel makes the record, so programs inside cannot avoid it.
+The kernel makes the record, so programs inside cannot avoid it. For every single system call, there is
+`strace -f`, which also works inside.
 
 ### 2. Yawl, built in
 
@@ -277,7 +279,7 @@ The tests are names for `scripts/quick_fixture.sh`.
 
 1. **One sandbox object of our own**, not the interfaces of Linux. It is simpler, needs no
    root, and has one set of rules to get right. Harnesses use it through the `sandbox`
-   command, so they only have to put it in front of what they run.
+   command, so they only have to put it in front of what they run, or through `bwrap`.
 2. **Yawl runs its commands in a sandbox by default.** They can write to the project, to
    temporary files, and to what Cargo keeps, and changes to the project apply at once. A layer that is looked at
    first is used when asked for.
