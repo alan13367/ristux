@@ -23,7 +23,7 @@ use super::{
 };
 use crate::{
     fs::node::BlockDevice,
-    memory::paging::phys_to_virt,
+    memory::{page::Page, paging::phys_to_virt},
     multiboot::BootInfo,
     sync::{
         mutex::{Mutex, Rank},
@@ -401,7 +401,46 @@ type Piece = [u8; PIECE_SECTORS as usize * SECTOR];
 struct MemoryDisk {
     image: Image,
     sectors: u64,
-    changes: BTreeMap<u64, Box<Piece>>,
+    changes: BTreeMap<u64, Changed>,
+}
+
+/// A piece of the image that was written.
+enum Changed {
+    Page(Page),
+    /// From the memory of the kernel, when all other is used. Losing a change would break the
+    /// file system.
+    Reserve(Box<Piece>),
+}
+
+impl Changed {
+    fn new() -> Result<Self, BlockError> {
+        if let Ok(page) = Page::new() {
+            return Ok(Self::Page(page));
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(size_of::<Piece>())
+            .map_err(|_| BlockError::IoError)?;
+        bytes.resize(size_of::<Piece>(), 0);
+        let bytes = bytes.into_boxed_slice().try_into();
+        bytes.map(Self::Reserve).map_err(|_| BlockError::IoError)
+    }
+
+    fn read(&self, offset: usize, output: &mut [u8]) {
+        match self {
+            Self::Page(page) => page.read(offset, output),
+            Self::Reserve(bytes) => {
+                output.copy_from_slice(&bytes[offset..offset + output.len()]);
+            }
+        }
+    }
+
+    fn write(&mut self, offset: usize, input: &[u8]) {
+        match self {
+            Self::Page(page) => page.write(offset, input),
+            Self::Reserve(bytes) => bytes[offset..offset + input.len()].copy_from_slice(input),
+        }
+    }
 }
 
 /// The pieces that some sectors are in: their numbers, where the sectors start in them, and which
@@ -424,7 +463,7 @@ impl Driver for MemoryDisk {
         for (piece, skip, part) in pieces(sector, output.len()) {
             let output = &mut output[part];
             match self.changes.get(&piece) {
-                Some(changed) => output.copy_from_slice(&changed[skip..skip + output.len()]),
+                Some(changed) => changed.read(skip, output),
                 None => {
                     let first = piece * PIECE_SECTORS + (skip / SECTOR) as u64;
                     self.image.read(first, output)?;
@@ -439,21 +478,21 @@ impl Driver for MemoryDisk {
             let changed = match self.changes.entry(piece) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
-                    let mut old = Vec::new();
                     // Programs can write more than there is memory.
-                    old.try_reserve_exact(size_of::<Piece>())
-                        .map_err(|_| BlockError::IoError)?;
-                    old.resize(size_of::<Piece>(), 0);
-                    // The image can end in the middle of the last piece.
-                    let first = piece * PIECE_SECTORS;
-                    let left = self.sectors.saturating_sub(first) as usize * SECTOR;
-                    let there = left.min(size_of::<Piece>());
-                    self.image.read(first, &mut old[..there])?;
-                    let old = old.into_boxed_slice().try_into();
-                    entry.insert(old.map_err(|_| BlockError::IoError)?)
+                    let mut changed = Changed::new()?;
+                    if part.len() < size_of::<Piece>() {
+                        // The image can end in the middle of the last piece.
+                        let first = piece * PIECE_SECTORS;
+                        for at in 0..PIECE_SECTORS.min(self.sectors.saturating_sub(first)) {
+                            let mut old = [0; SECTOR];
+                            self.image.read(first + at, &mut old)?;
+                            changed.write(at as usize * SECTOR, &old);
+                        }
+                    }
+                    entry.insert(changed)
                 }
             };
-            changed[skip..skip + part.len()].copy_from_slice(&input[part]);
+            changed.write(skip, &input[part]);
         }
         Ok(())
     }

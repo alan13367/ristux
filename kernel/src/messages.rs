@@ -168,6 +168,22 @@ fn room() -> FsResult<Vec<u8>> {
     Ok(room)
 }
 
+/// Passes on all messages with their times. This is for a kernel that stops, so it takes no memory.
+pub fn for_each_kept(mut use_message: impl FnMut(u64, &[u8])) {
+    let log = LOG.lock();
+    let mut at = log.start;
+    let mut text = [0; LONGEST];
+    for _ in log.first..log.next {
+        let len = (log.len_at(at) as usize).min(LONGEST);
+        let from = at + HEAD as u64;
+        for (index, byte) in text[..len].iter_mut().enumerate() {
+            *byte = log.bytes[((from + index as u64) % SIZE as u64) as usize];
+        }
+        use_message(u64::from_le_bytes(log.get(at + 3)), &text[..len]);
+        at = from + len as u64;
+    }
+}
+
 /// How many bytes are new since `clear`.
 pub fn unread() -> usize {
     let log = LOG.lock();

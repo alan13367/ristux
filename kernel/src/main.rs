@@ -20,6 +20,7 @@ mod firmware;
 mod fs;
 mod initrd;
 mod ipc;
+mod last_words;
 mod log;
 mod memory;
 mod messages;
@@ -97,6 +98,7 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
         initrd::Initrd::from_boot_info(&boot_info).unwrap_or_else(|message| panic!("{}", message));
     initrd.print_summary();
     firmware::init(&boot_info);
+    last_words::show();
     fs::init(&initrd);
     dynamic_linker::init();
     userspace::init();

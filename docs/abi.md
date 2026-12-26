@@ -545,6 +545,8 @@ The rest of the interface that user programs rely on:
     and their drivers, `/proc/mapped` with a line for each encrypted disk that is open (device, name, the device below, first
     sector there, sectors, bytes that are encrypted together), and `/proc/crashes` with the last
     programs that crashed.
+  - Writing `c` to `/proc/sysrq-trigger` stops the kernel with an error, as on Linux. Only root can, and
+    there are no other commands.
 - `uname` answers `Linux`, a version such as `6.12.0-ristux`, and `Ristux` in the text after
   it, because scripts and build tools choose by the first name what they do, and the calls
   here are those of Linux. `/etc/os-release` has `ID=ristux`.

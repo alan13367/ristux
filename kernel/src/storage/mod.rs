@@ -1,7 +1,7 @@
 pub mod block;
 mod cache;
 pub mod encrypted;
-mod packed;
+pub mod packed;
 pub mod partitions;
 pub mod ramdisk;
 

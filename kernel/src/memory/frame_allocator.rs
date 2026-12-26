@@ -81,6 +81,10 @@ impl FrameAllocator {
             self.mark_range(module.start as usize, module.end as usize, true);
         }
 
+        if let Some(place) = crate::last_words::reserve(boot_info) {
+            self.mark_range(place.start, place.end, true);
+        }
+
         if let Some(framebuffer) = boot_info.framebuffer() {
             let size = framebuffer.pitch as usize * framebuffer.height as usize;
             self.mark_range(

@@ -238,19 +238,32 @@ fn restart() -> ! {
     halt_forever()
 }
 
-/// Restarts the computer after an error of the kernel, if `panic=SECONDS` asks for that. Anything
-/// may be locked or damaged, so this uses as little as possible.
+/// Restarts the computer after an error of the kernel, so that a server is there again, and the next
+/// start can tell what happened. `panic=SECONDS` says how soon, and 0 that it stays as it is.
+/// Anything may be locked or damaged, so this uses as little as possible.
 pub fn restart_after_panic() {
-    let seconds =
-        crate::boot_config::value_without_lock("panic").and_then(|text| text.parse().ok());
-    let Some(seconds @ 1u64..) = seconds else {
+    /// Somebody may want to read the screen.
+    const USUAL: u64 = 30;
+    /// An error this soon after the start would come again and again.
+    const SOON: u64 = 60 * 1_000_000_000;
+
+    let wanted = crate::boot_config::value_without_lock("panic").and_then(|text| text.parse().ok());
+    let is_soon = crate::time::uptime_nanos() < SOON;
+    let seconds = wanted.unwrap_or(if is_soon { 0 } else { USUAL });
+    if seconds == 0 {
         return;
-    };
-    tsc::delay_us(seconds.min(3600) * 1_000_000);
+    }
+    let seconds = seconds.min(3600);
+    crate::console::write_fmt(format_args!(
+        "This computer restarts in {seconds} seconds. `sudo dmesg` can show this again then.\n"
+    ));
+    tsc::delay_us(seconds * 1_000_000);
     restart_now(POWER.try_lock().and_then(|power| *power));
 }
 
 fn restart_now(power: Option<Power>) {
+    // SAFETY: only this function still runs, and it needs no data of the kernel.
+    unsafe { crate::memory::paging::clear_for_firmware() };
     if let Some(reset) = power.and_then(|power| power.reset) {
         // SAFETY: the firmware says that this write restarts the computer.
         unsafe { port::outb(reset.port, reset.value) };

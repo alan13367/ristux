@@ -27,7 +27,7 @@ use core::{
 
 pub use load::{loads, running};
 pub use queue::{Parameters, Policy, ROUND_ROBIN_SLICE, SLICE};
-pub use stack::PAGES as STACK_FRAMES;
+pub use stack::{PAGES as STACK_FRAMES, end_of as end_of_stack};
 pub use thread::Thread;
 pub use wait::{
     Event, WaitError, changes, notify, notify_one, notify_some, pause, sleep_until, wait_for,

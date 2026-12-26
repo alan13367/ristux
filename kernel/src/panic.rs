@@ -1,6 +1,8 @@
 use core::panic::PanicInfo;
 
-use crate::{arch::x86_64::instructions, console, drivers::serial, sync::spinlock::start_panic};
+use crate::{
+    arch::x86_64::instructions, console, drivers::serial, last_words, sync::spinlock::start_panic,
+};
 
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
@@ -11,9 +13,8 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     serial::write_without_lock(format_args!("\nkernel panic: {info}\n"));
     if is_first {
         crate::sched::halt_others();
+        last_words::keep(&format_args!("kernel panic: {info}"));
         console::write_fmt(format_args!("\nkernel panic: {info}\n"));
-    }
-    if is_first {
         crate::power::restart_after_panic();
     }
     crate::halt_loop()

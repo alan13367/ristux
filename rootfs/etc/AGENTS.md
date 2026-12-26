@@ -41,6 +41,10 @@ commands or other files of Ristux. Go to the directory of the project first. An 
 Firefox comes with Ristux. If a program is missing, only root can add it: `linux install nodejs
 npm`, or `linux add debian` for another system. Ask for that with `request`.
 
+Scripts that install a program for Linux (`curl … | bash`) usually bring one for glibc, which does not
+start with the Alpine system. Take the file for musl instead, and start it with `linux run`. For example,
+`opencode-linux-x64-musl.tar.gz` from the releases of opencode works as `linux run ./opencode`.
+
 ## What is missing outside of these systems
 
 - **C.** There is no `gcc`, `cc`, or `clang`, and no header files. Crates that compile C code do not build.
@@ -121,6 +125,7 @@ use one, also without a network; `OPENAI_BASE_URL` and `OPENAI_API_KEY` are set 
 ## Good to know
 
 - `/tmp` is in memory and empty after a restart.
+- After an error of the kernel, the computer restarts, and `sudo dmesg` shows what it said before.
 - Changes reach the disk within five seconds, or at once with `sync`.
 - Sticks and cards are at `/media/USER/NAME` when somebody uses the desktop. `udisksctl status` lists
   them, `udisksctl mount -b /dev/sdb1` opens one, and `eject /dev/sdb` makes it safe to pull it out.

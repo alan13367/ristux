@@ -93,14 +93,16 @@ random damage. `scripts/make_test_volumes.sh` makes the images.
 - **Access to programs.** The kernel copies data from and to programs in one place, where a thread
   that unmaps the memory meanwhile gives an error instead of a crash. SMEP, SMAP, and UMIP make the
   CPU stop any other access.
-- **When memory runs out**, the program that has the most is stopped.
+- **When memory runs out**, the program that has the most is stopped. Files in `/tmp` and the changes to
+  a system that runs from a stick use the same memory as programs, not the heap of the kernel. Each
+  `tmpfs` gets half of it at most, and the last sixteenth stays for programs.
 - **Places that nobody can guess.** The stack, the mappings, the heap, and programs for Linux that
   can be anywhere get random addresses at each start, over as much room as on Linux. The boot
   option `norandmaps` turns that off, for looking for errors.
 - **The kernel protects itself.** Its code and constants cannot be written, and nothing else can be
   run, also not through the map of all physical memory. The low addresses are gone once all CPUs
   have started, so a null pointer in the kernel is an error. A test at each start goes through all
-  page tables.
+  page tables, and also makes sure that the caches are used everywhere.
 - **Processors that guess wrong** leave traces of what they should not have read (Spectre, Meltdown,
   and others). `speculation.rs` asks the processor which flaws it has, and turns on what helps, so
   that new ones lose little time: programs run with page tables that have only the entry code of the
@@ -142,9 +144,16 @@ mix of `fork`, pipes, signals, and file work for an hour, on as many CPUs as the
 ## Start, clock, and errors
 
 - **Boot options** that the kernel reads are `root=`, `init=PATH` for the first program,
-  `rdinit=PATH`, and `panic=SECONDS`. With the last one, the computer restarts that long after an error of the kernel, or
-  after `init` ended, which counts as one. A new version of the system starts like this once
-  ([updates.md](updates.md)). Without it, the error stays on the screen.
+  `rdinit=PATH`, and `panic=SECONDS`. The last one says how long after an error of the kernel the
+  computer restarts. The end of `init` counts as one, too. Usually these are 30 seconds, but an error in the first
+  minute stays on the screen, because it would come again and again. So does each with `panic=0`.
+  A new version of the system starts with 10 seconds once ([updates.md](updates.md)).
+- **After such an error,** the next start puts the last messages of the kernel and the addresses of
+  the calls into its own messages, so `sudo dmesg` shows them (`last_words.rs`). They are kept in a reserved
+  piece of memory, and the last 4000 bytes also in a variable of UEFI, which is removed when it was
+  read: some firmware overwrites all memory at a restart, such as that of the mini PC. Disks are not
+  used, because the error may be in what they need. Without UEFI, and with such a firmware, nothing is kept.
+  Root can cause an error with `echo c > /proc/sysrq-trigger`.
 - **A system on an encrypted disk** starts with `rdinit=/bin/unlock`. Then the kernel mounts nothing,
   and starts this program from the few files that the boot loader has brought. It asks for the
   passphrase, opens the disk, mounts the system at `/`, which replaces those files, and becomes the
@@ -224,12 +233,12 @@ first three.
 | --- | --- |
 | Processors | At most eight. All devices interrupt the first one. |
 | Memory | At most 64 GiB. At most 4 GiB of files stay in memory. No swap, and no large pages for programs. |
-| Kernel heap | 512 MiB that are always taken. They are part of the kernel image, which must fit in one free range of low memory. |
+| Kernel heap | 512 MiB that are always taken. The system stops when it is full. They are part of the kernel image, which must fit in one free range of low memory. |
 | Locks | The process table and the file system have one lock each. Split them where measurements show that CPUs wait. |
 | Security | The kernel and our own programs are always at the same address; only what they use is at random ones. Threads on the same core can watch each other, and the microcode is the one that the firmware has loaded. |
 | Rights | A process is root or it is not: no capabilities, ACLs, extended attributes, or `/etc/gshadow`. |
-| Other volumes | Only the volume with the system gets a journal by itself. Others have one after `mkfs.ext3`. After a power cut, those without can have lost blocks, and need `fsck.ext2`. ext4 and NTFS cannot be read. |
+| Other volumes | Only the volume with the system gets a journal by itself. Others have one after `mkfs.ext3`. After a power cut, those without can have lost blocks, and need `fsck.ext2`. ext4 and NTFS can only be read. |
 | Signals | No real-time signals. |
 | Debugging | No breakpoints of the processor and no counters for profilers. |
 | Network | No DHCPv6, no groups that programs join, and packets are not passed on to others. TCP has no selective acknowledgments or keep-alive. |
-| Processor features | No AVX-512, and no control of speed or temperature. |
+| Processor features | No AVX-512, and no control of speed or temperature: the N150 stays at the 2.9 GHz that the firmware chose, and could reach 3.6. |

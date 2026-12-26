@@ -17,6 +17,8 @@ pub const PAGES: usize = 16;
 pub const SIZE: usize = PAGES * FRAME_SIZE;
 /// The page below each stack stays empty, so that an overflow is noticed.
 const STRIDE: usize = 2 * SIZE;
+/// More stacks than there can be.
+const POOL_LIMIT: usize = 1 << 20;
 /// Shows how much of a stack was ever used.
 const UNUSED: u64 = 0x5afe_57ac_5afe_57ac;
 
@@ -59,6 +61,15 @@ impl KernelStack {
 
     pub fn top(&self) -> usize {
         self.bottom + SIZE
+    }
+}
+
+/// Up to where the stack goes that has this address. For one that is not of a thread, only
+/// its page is known.
+pub fn end_of(addr: usize) -> usize {
+    match addr.checked_sub(REGION) {
+        Some(offset) if offset < STRIDE * POOL_LIMIT => REGION + (offset / STRIDE + 1) * STRIDE,
+        _ => addr.next_multiple_of(FRAME_SIZE),
     }
 }
 

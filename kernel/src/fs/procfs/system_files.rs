@@ -85,6 +85,11 @@ pub const ENTRIES: &[Entry] = &[
     Entry::text("", "swaps", || {
         String::from("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n")
     }),
+    Entry::setting("", "sysrq-trigger", String::new, |command| match command {
+        // To try what happens after an error of the kernel
+        [b'c', ..] => panic!("somebody asked for it with /proc/sysrq-trigger"),
+        _ => Err(VfsError::Invalid),
+    }),
     Entry::text("", "uptime", uptime),
     Entry::text("", "vmstat", vmstat),
     Entry::text("", "version", || {

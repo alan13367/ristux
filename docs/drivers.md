@@ -52,8 +52,10 @@ order they are written. [roadmap.md](roadmap.md) has the plan for the whole syst
 | Screen | The framebuffer that the firmware sets up | yes | Done |
 | Power | Power button, power-off, restart | yes | Done, unless only bytecode describes the button |
 
-Everything that says *Done* was tested in QEMU, and the Realtek card on the real chip through a
-virtual machine. Nothing else has met real hardware yet.
+Everything that says *Done* was tested in QEMU. These have also run on a real computer, the
+[mini PC](roadmap.md#the-target-machine) with an Intel N150: SATA (only reading), a USB stick, the Realtek
+cards, USB keyboards and mice with wireless receivers, USB audio, the framebuffer, restart, and the
+variables of UEFI.
 
 Missing: Wi-Fi and Bluetooth (firmware), sound over HDMI, other resolutions, and several monitors
 (all need a driver for the graphics chip), touchpads on I2C, battery, lid, and suspend (all need an

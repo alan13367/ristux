@@ -1,7 +1,7 @@
 # Running and Installing Ristux
 
-This guide uses virtual machines, for example UTM on a Mac. The same media are
-meant for PCs, but Ristux has not been tried on physical hardware yet.
+This guide uses virtual machines, for example UTM on a Mac. The same media work on PCs: see
+[A stick for a PC](#a-stick-for-a-pc). So far, one real computer has run Ristux, from a stick.
 
 | Medium | For | What it does |
 | --- | --- | --- |
@@ -80,3 +80,22 @@ GRUB finds partition 3 on its own disk, and tells the kernel its identifier with
 
 There is no swap. The installer can also encrypt a disk, and then adds a partition for GRUB; see
 [installer.md](installer.md).
+
+## A stick for a PC
+
+The computer needs 64-bit UEFI, 4 GiB of memory, and Secure Boot turned off. Trying Ristux writes
+nothing to its disks. Everything on the stick is lost.
+
+- **On Linux:** `sudo dd if=build/ristux-usb.img of=/dev/sdX bs=4M conv=fsync`. Look twice at the name
+  of the disk (`lsblk`).
+- **On macOS, without `sudo`:** find the stick with `diskutil list external`, and then copy the files,
+  which is all that UEFI needs:
+
+  ```sh
+  diskutil partitionDisk diskN MBR FAT32 RISTUX 4G free none 0
+  mcopy -s -i build/ristux-usb.img@@1M '::/*' /Volumes/RISTUX/
+  diskutil eject diskN
+  ```
+
+Most firmware shows a menu for the start with F7, F11, or F12, and some prefers the stick by itself.
+On a TV that cuts off the edges, turn that off in its settings ("Just Scan", "Screen Fit", or 1:1).

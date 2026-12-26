@@ -58,6 +58,7 @@ unsafe extern "C" {
     static __kernel_start: u8;
     static __kernel_code_end: u8;
     static __kernel_constants_end: u8;
+    static __kernel_end: u8;
     static __entry_code_start: u8;
     static __entry_code_end: u8;
     static __entry_data_start: u8;
@@ -190,7 +191,7 @@ pub fn init_physmap(limit: usize) {
 /// Lets nobody write to the code and the constants of the kernel, and nobody run anything but the
 /// code. Before, all memory allows both. Runs on the first CPU, before there are others.
 pub fn protect_kernel() {
-    let code = ptr::addr_of!(__kernel_start) as usize..ptr::addr_of!(__kernel_code_end) as usize;
+    let code = kernel_code();
     let end = ptr::addr_of!(__kernel_constants_end) as usize;
     let fixed = virt_to_phys(code.start)..virt_to_phys(end);
     // The low bits of an address mean something else in an entry, such as not to use the caches.
@@ -299,6 +300,27 @@ pub fn isolate() {
 /// Whether programs run with page tables of their own.
 pub fn is_isolated() -> bool {
     ENTRY_TABLES.load(Ordering::Relaxed) != 0
+}
+
+/// Where the code of the kernel is.
+pub fn kernel_code() -> Range<usize> {
+    ptr::addr_of!(__kernel_start) as usize..ptr::addr_of!(__kernel_code_end) as usize
+}
+
+/// Clears the memory in which the UEFI firmware of virtual machines (OVMF) keeps its first tables.
+/// After a restart, it takes what is there for a map of the memory, and stops if it makes no sense.
+///
+/// # Safety
+///
+/// This is data of the kernel, so nothing may use any of it afterwards.
+pub unsafe fn clear_for_firmware() {
+    const TABLES: Range<usize> = 0x80_0000..0x84_0000;
+    let data = virt_to_phys(ptr::addr_of!(__kernel_constants_end) as usize)
+        ..virt_to_phys(ptr::addr_of!(__kernel_end) as usize);
+    if data.start <= TABLES.start && TABLES.end <= data.end {
+        // SAFETY: the range is data of the kernel, which the caller has given up.
+        unsafe { ptr::write_bytes(phys_to_virt(TABLES.start) as *mut u8, 0, TABLES.len()) };
+    }
 }
 
 /// Whether no page of the kernel can be both written and run.

@@ -9,8 +9,9 @@ It has an installer, a desktop with Firefox as the browser, a shell that follows
 commands of Linux, Git, Python, SSH, and sandboxes for programs that nobody trusts. Programs that were
 compiled for Linux run without changes.
 
-**So far it has only run in virtual machines.** There is no Wi-Fi, and
-no server for updates yet. [The roadmap](docs/roadmap.md) lists what
+**It runs on a real computer,** a mini PC with an Intel N150, from a USB stick and with the desktop.
+Nobody has installed it on one yet, and other computers are untried. There is no Wi-Fi, no sound over
+HDMI, and no server for updates yet. [The roadmap](docs/roadmap.md) lists what
 works, everything that is missing for general use, and the order of work.
 
 | Document | Contents |

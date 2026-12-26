@@ -1,7 +1,6 @@
 //! Files in memory: `/tmp`, `/dev`, and the files of the boot image.
 
 use alloc::{
-    boxed::Box,
     collections::{BTreeMap, btree_map::Entry},
     string::String,
     vec::Vec,
@@ -11,7 +10,10 @@ use super::node::{
     DeviceKind, DirectoryEntry, FsResult, Ino, NAME_MAX, NewContent, NewNode, NewTimes, NodeInfo,
     NodeKind, VfsError, VolumeStats, buffer,
 };
-use crate::security::{FileMetadata, FileMode};
+use crate::{
+    memory::page::Page,
+    security::{FileMetadata, FileMode},
+};
 
 const PAGE: usize = 4096;
 /// Most pages to reserve at a time.
@@ -42,7 +44,7 @@ enum Content {
     /// Pages that were never written are missing, and read as zeros.
     File {
         size: u64,
-        pages: BTreeMap<u64, Box<[u8; PAGE]>>,
+        pages: BTreeMap<u64, Page>,
     },
     /// A file that the boot loader put into memory.
     Boot(&'static [u8]),
@@ -139,12 +141,19 @@ impl MemFs {
         self.nodes.iter().flatten().any(|node| node.opens > 0)
     }
 
+    /// How many more pages files may use. They can take no memory that programs need, because
+    /// ending a program would not give it back.
+    fn pages_free(&self) -> usize {
+        let left = self.pages_limit.saturating_sub(self.pages_used);
+        left.min(crate::memory::spare_pages())
+    }
+
     pub fn stats(&self) -> VolumeStats {
         VolumeStats {
             magic: 0x0102_1994,
             block_size: PAGE as u64,
             blocks: self.pages_limit as u64,
-            blocks_free: self.pages_limit.saturating_sub(self.pages_used) as u64,
+            blocks_free: self.pages_free() as u64,
             files: 0,
             files_free: 0,
         }
@@ -266,7 +275,7 @@ impl MemFs {
                     let count = (PAGE - skip).min(len - done);
                     let part = &mut output[done..done + count];
                     match pages.get(&index) {
-                        Some(page) => part.copy_from_slice(&page[skip..skip + count]),
+                        Some(page) => page.read(skip, part),
                         None => part.fill(0),
                     }
                     done += count;
@@ -283,7 +292,7 @@ impl MemFs {
             return Ok(0);
         }
         self.make_writable(ino)?;
-        let mut free = self.pages_limit.saturating_sub(self.pages_used);
+        let mut free = self.pages_free();
         let free_before = free;
         let node = self.node_mut(ino)?;
         let Content::File { size, pages } = &mut node.content else {
@@ -300,14 +309,14 @@ impl MemFs {
             let page = match pages.entry(index) {
                 Entry::Occupied(page) => page.into_mut(),
                 Entry::Vacant(place) => {
-                    let Some(page) = (free > 0).then(empty_page).flatten() else {
+                    let Some(page) = (free > 0).then(|| Page::new().ok()).flatten() else {
                         break;
                     };
                     free -= 1;
                     place.insert(page)
                 }
             };
-            page[skip..skip + count].copy_from_slice(&input[done..done + count]);
+            page.write(skip, &input[done..done + count]);
             done += count;
         }
         if done > 0 {
@@ -338,9 +347,9 @@ impl MemFs {
             let (index, skip) = page_of(new_size);
             // The rest of the last page must read as zeros if the file grows.
             if skip > 0
-                && let Some(page) = pages.get_mut(&index)
+                && let Some(page) = pages.get(&index)
             {
-                page[skip..].fill(0);
+                page.clear(skip, PAGE - skip);
             }
             pages.split_off(&(index + u64::from(skip > 0))).len()
         } else {
@@ -358,7 +367,7 @@ impl MemFs {
             return Err(VfsError::TooLarge);
         }
         self.make_writable(ino)?;
-        let free = self.pages_limit.saturating_sub(self.pages_used);
+        let free = self.pages_free();
         let node = self.node_mut(ino)?;
         let Content::File { size, pages } = &mut node.content else {
             return Err(VfsError::Invalid);
@@ -374,7 +383,7 @@ impl MemFs {
         let mut result = Ok(end.min((stop + 1) * PAGE as u64));
         for index in first..=stop {
             if let Entry::Vacant(place) = pages.entry(index) {
-                let Some(page) = (added < free).then(empty_page).flatten() else {
+                let Some(page) = (added < free).then(|| Page::new().ok()).flatten() else {
                     result = Err(VfsError::NoSpace);
                     break;
                 };
@@ -413,18 +422,18 @@ impl MemFs {
             return Err(VfsError::Invalid);
         };
         let ((first, skip), (last, rest)) = (page_of(start), page_of(end));
-        let mut clear = |index: u64, from: usize, to: usize| {
-            if let Some(page) = pages.get_mut(&index) {
-                page[from..to].fill(0);
+        let clear = |pages: &BTreeMap<u64, Page>, index: u64, from: usize, to: usize| {
+            if let Some(page) = pages.get(&index) {
+                page.clear(from, to - from);
             }
         };
         if first == last {
-            clear(first, skip, rest);
+            clear(pages, first, skip, rest);
             node.touch();
             return Ok(end);
         }
-        clear(first, skip, if skip > 0 { PAGE } else { 0 });
-        clear(last, 0, rest);
+        clear(pages, first, skip, if skip > 0 { PAGE } else { 0 });
+        clear(pages, last, 0, rest);
         let mut after = pages.split_off(&(first + u64::from(skip > 0)));
         let mut kept = after.split_off(&last);
         pages.append(&mut kept);
@@ -440,13 +449,13 @@ impl MemFs {
             Content::File { .. } => return Ok(()),
             _ => return Err(VfsError::Invalid),
         };
-        if self.pages_used + bytes.len().div_ceil(PAGE) > self.pages_limit {
+        if bytes.len().div_ceil(PAGE) > self.pages_free() {
             return Err(VfsError::NoSpace);
         }
         let mut pages = BTreeMap::new();
         for (index, part) in bytes.chunks(PAGE).enumerate() {
-            let mut page = empty_page().ok_or(VfsError::OutOfMemory)?;
-            page[..part.len()].copy_from_slice(part);
+            let page = Page::new().map_err(|_| VfsError::OutOfMemory)?;
+            page.write(0, part);
             pages.insert(index as u64, page);
         }
         self.pages_used += pages.len();
@@ -674,10 +683,6 @@ impl MemFs {
 
 fn page_of(offset: u64) -> (u64, usize) {
     (offset / PAGE as u64, (offset % PAGE as u64) as usize)
-}
-
-fn empty_page() -> Option<Box<[u8; PAGE]>> {
-    buffer(PAGE).ok()?.into_boxed_slice().try_into().ok()
 }
 
 fn now() -> u64 {

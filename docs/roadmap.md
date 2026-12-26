@@ -18,8 +18,9 @@ Two rules hold throughout:
 
 ## What works
 
-All of this runs in virtual machines, with UEFI and BIOS. **Ristux has not been started on a real
-computer yet.**
+All of this runs in virtual machines, with UEFI and BIOS. **On 26 December 2026, Ristux ran on a real
+computer for the first time:** from a USB stick on the [target machine](#the-target-machine), with the
+desktop, the network, and the compiler. It was not installed there.
 
 | Area | State | Details |
 | --- | --- | --- |
@@ -43,13 +44,16 @@ matters to some.
 
 | Gap | Weight | What it takes |
 | --- | --- | --- |
-| Never tried on a real computer | Blocks | A start from a USB stick, with the permission of the owner. Expect faults that QEMU cannot show, mostly in firmware, interrupts, and USB. |
+| Tried on one real computer only, and never installed on one | Blocks | Starts on others, and an installation with the permission of the owner. The first start showed two faults that QEMU had not: a kernel without caches, and a full kernel heap. |
 | Wi-Fi | Blocks | A driver, WPA, and settings. Its chips need firmware of their makers, as an optional package. |
 | Resolution, several monitors, brightness | Blocks on laptops, hurts elsewhere | Drivers for the display part of graphics chips, Intel first |
 | Suspend, battery, lid, touchpads on I2C | Nice to have; blocks on laptops | An interpreter for the bytecode in ACPI tables, and an I2C driver |
 | Acceleration for 3D and video | Hurts | A driver for the GPU in the kernel. The processor draws everything now, so video is slow. |
 | Other wired cards | Hurts | Realtek RTL8125, which many new boards have; the Intel I226 driver was never tried |
-| Bluetooth, sound over HDMI, cameras, printers, gamepads | Hurts | A driver or a service for each |
+| Sound over HDMI | Hurts | The part of a driver for Intel graphics that turns sound on for the monitor or TV. Many mini PCs are used with a TV. |
+| Pictures on a TV that cuts off the edges | Later | A margin in the settings, for TVs that cannot turn it off |
+| The speed of the processor | Hurts | Asking for the highest one (HWP). The N150 stays at 2.9 GHz of 3.6 now. |
+| Bluetooth, cameras, printers, gamepads | Hurts | A driver or a service for each |
 | Processors without AVX2, such as Pentium and Celeron up to about 2020 | Later | `curl` with HTTPS, SSH, and Yawl need it for their cryptography |
 | Large computers | Later | More than eight CPUs, more than 64 GiB, disks with sectors of 4 KiB |
 | Secure Boot | Later | A signed boot loader. It has to be turned off now. |
@@ -108,8 +112,7 @@ matters to some.
 
 ## The order
 
-The first start on a real computer waits until everything else is complete and robust. Each step ends
-with a check that can be run.
+Each step ends with a check that can be run.
 
 1. **Updates and packages.** Signed packages, a server for them, a system that is replaced as a whole
    and goes back when the new one does not start, a reminder for Firefox, and a clock that is right.
@@ -128,8 +131,9 @@ with a check that can be run.
 6. **The rest of the desktop**, from the table above, and languages.
 7. **Drivers that QEMU cannot test**: the display of Intel, Wi-Fi with its firmware as a package of its
    own, and other wired cards. They are written from documents, and say that they are untried.
-8. **A real computer.** Start the USB image on the SOYO M4 Mini, with the permission of its owner. Trying
-   it writes nothing to its disk. Then fix what does not work.
+8. **A real computer.** The USB image starts on the SOYO M4 Mini. Screen, keyboard, mouse, network, disk, and
+   restart work. Still to do there: hear the sound, turn it off, Gigabit, the second network card, a day
+   under load, and an installation when the owner wants it.
    *Check:* login, keyboard, network, and sound work from the stick, and it turns off.
 9. **Nice to have: laptops.** ACPI bytecode, battery, lid, touchpads, and suspend.
 
@@ -143,7 +147,7 @@ directly to `main`, so nothing there has run since May 2026. That should change 
 ### Where the work stands
 
 On 26 December 2026, steps 1 to 5 are done except for a public server for updates. The next pieces
-of work, none of which needs new hardware:
+of work, none of which needs new hardware, besides what step 8 still lacks:
 
 1. **Updates of microcode**, as a package with the files of Intel and AMD that the boot loader hands over.
 2. **Position-independent programs of our own,** and then a kernel that moves itself.
@@ -161,12 +165,17 @@ Known small faults:
   `SHLVL` after `exec`, lengths of texts with `LC_ALL=C`, `GLOBIGNORE` with names that begin with a
   dot, and the output of `fg`.
 - `unlock` cannot use a TPM, and BitLocker is not known.
+- All time on a processor counts as time of the program (`user`), and none as time of the kernel (`sys`).
+- `/proc/interrupts` is missing, and `lspci` has no names for two devices of the N150 (`54e8`, `54c4`).
+- The live system chooses the keyboard by the language. Somebody who reads Spanish on an American
+  keyboard has to change it in the settings, or with `sudo loadkeys us`.
+- A live system says that its disk has 640 MB free, however much memory there is.
 - The report of Ctrl+Scroll Lock shows a huge time for the timer of an idle CPU.
 
 Things that no check covers: choosing fonts and moving tiles with the mouse on the desktop, copying from the
 terminal to Firefox, and choosing several files or directories in the dialog for programs for Linux.
 
-What only the owner can decide: the first start on the mini PC, and whether checks on GitHub should run for each push.
+What only the owner can decide: an installation on the mini PC, and whether checks on GitHub should run for each push.
 
 ### Decisions
 
@@ -185,19 +194,40 @@ Read from Linux on the SOYO M4 Mini in December 2026:
 
 | Part | Detail | Ristux |
 | --- | --- | --- |
-| Firmware | 64-bit UEFI, Secure Boot off | `make usb-image` |
+| Firmware | 64-bit UEFI (AMI), Secure Boot off | Starts from the stick. `efibootmgr` changes the order of the start. It overwrites all memory at a restart. |
 | Memory | 12 GiB: about 1.7 GiB below 4 GiB, 10 GiB above | All of it is used |
-| Disk | 512 GB SATA SSD on Intel AHCI `8086:54d3` | The driver is tested in QEMU |
-| Network | Two Realtek RTL8111/8168 `10ec:8168` rev 15, on PCI buses 1 and 2 | Tried on this chip through a virtual machine, at 100 Mbit/s and without interrupts. Gigabit is untested, because the cable did not carry it. |
-| USB | Intel xHCI `8086:54ed` and `8086:464e` | The driver is tested in QEMU |
-| Sound | The headphone jack is a USB audio chip of class 1. Intel HD Audio only leads to HDMI. | The driver finds the right settings in its descriptors, but has never played on it |
-| Graphics | Intel, in the processor | The picture of the firmware, in its resolution |
+| Disk | 512 GB SATA SSD on Intel AHCI `8086:54d3` | Reads 409 MB/s. Never written to, because a system from a stick does not. |
+| Network | Two Realtek RTL8111/8168 `10ec:8168` rev 15, on PCI buses 1 and 2 | Both are found, with interrupts. One was used, with DHCP, IPv6, HTTPS, and SSH, at 25 MB/s from a computer on Wi-Fi, where Linux gets 32 to 40. The other had no cable. |
+| USB | Intel xHCI `8086:54ed` and `8086:464e` | Two wireless receivers for keyboard and mouse, the sound chip, and the stick, which reads 87 MB/s |
+| Sound | The headphone jack is a USB audio chip of class 1. Intel HD Audio only leads to HDMI. | `sound_check` plays and records on it. Nobody has listened yet. |
+| Graphics | Intel, in the processor | The picture of the firmware, 1920x1080 on a TV |
 | Wi-Fi, Bluetooth | Intel `8086:54f0`, and `8087:0aaa` on USB | Not supported |
 | Timers | 806.4 MHz invariant TSC with deadline mode; Linux disables the HPET as unreliable | The kernel uses the TSC and the local APIC, not the HPET |
 | Processor | Four cores; SMEP, SMAP, UMIP, and AVX2 | Used |
 
-This machine runs Linux and other services. Ristux is not to be installed on it, or booted from it,
-until its owner says so.
+This machine runs Linux and other services. Ristux is not to be installed on it until its owner says
+so. Starting it from a stick stops those services meanwhile.
+
+### What was measured there
+
+On 26 December 2026, with the system in memory and all measures against Spectre:
+
+| | |
+| --- | --- |
+| From the start of the kernel to the first program | 0.9 s |
+| The shortest system call (`getppid`) | 0.31 µs |
+| Starting a program from the shell | under 1 ms |
+| Opening a file in memory | 5 µs |
+| Writing and reading 1 MiB in `/tmp` | 0.28 ms and 0.18 ms |
+| Random numbers from the kernel | 140 MB/s |
+| Compiling a program of one line with `rustc -O` | 2.7 s the first time, then 0.34 s |
+
+`sys_check`, `proc_check`, `ipc_check`, `mem_check`, `fs_check`, `perm_check`, `sandbox_check`,
+`filter_check`, `trace_check`, `tty_check`, `ipv6_check`, `sound_check`, and `clock_check` pass there.
+The hardware reported no errors.
+
+After the first start, the system stopped when a large program was installed, because the changes to
+the disk in memory filled the heap of the kernel. That is fixed.
 
 ## How to test hardware work
 

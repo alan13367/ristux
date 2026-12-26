@@ -17,7 +17,7 @@ use alloc::{
     vec::Vec,
 };
 use core::ptr;
-use ristux_userland::{installer_support::cstr, sys};
+use ristux_userland::{checks::memory_info, installer_support::cstr, sys};
 
 const EPERM: isize = -1;
 const ENOENT: isize = -2;
@@ -1159,6 +1159,7 @@ fn run_all() -> i32 {
             mappings,
             space,
             sending,
+            kernel_memory,
         ] {
             group(&mut checks);
         }
@@ -1176,6 +1177,24 @@ fn run_all() -> i32 {
         checks.passed, checks.failed
     ));
     i32::from(checks.failed != 0)
+}
+
+/// What is in files must not fill the memory that the kernel has for itself: the system stops
+/// without it.
+fn kernel_memory(checks: &mut Checks) {
+    const SIZE: usize = 32 * MIB;
+    let used = || memory_info("HeapUsed:");
+    let before = used();
+    checks.that("write a large file", write_pattern("large", SIZE));
+    let fd = open("large", 0);
+    checks.is("save it", sys::fsync(fd), 0);
+    let _ = sys::close(fd);
+    let taken = used().saturating_sub(before);
+    checks.that(
+        &format!("the kernel keeps its memory ({taken} KiB)"),
+        taken < SIZE / 1024 / 8,
+    );
+    checks.is("remove it", one(sys::unlink, "large"), 0);
 }
 
 /// The time must grow with the size, not faster.

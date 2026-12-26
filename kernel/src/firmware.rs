@@ -8,7 +8,7 @@
 use alloc::{vec, vec::Vec};
 use core::{
     arch::global_asm,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use crate::{
@@ -112,6 +112,24 @@ struct Runtime {
 
 static RUNTIME: Mutex<Option<Runtime>> = Mutex::new(Rank::Firmware, None);
 static IS_UEFI: AtomicBool = AtomicBool::new(false);
+/// The page tables and the function for a kernel that stops, which cannot wait for the lock.
+static LAST_CALL: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// It stays when the power goes off, and the firmware and the system can both use it.
+const USUAL_ATTRIBUTES: u32 = 7;
+const LAST_WORDS: &[u16] = &{
+    let text = b"RistuxLastWords\0";
+    let mut name = [0; 16];
+    let mut index = 0;
+    while index < name.len() {
+        name[index] = text[index] as u16;
+        index += 1;
+    }
+    name
+};
+const RISTUX: Vendor = [
+    0x36, 0xc0, 0xe0, 0xc0, 0xc1, 0xca, 0x18, 0x4f, 0x85, 0x9b, 0x0f, 0xb0, 0xe1, 0x07, 0xa3, 0xa1,
+];
 
 pub type Vendor = [u8; 16];
 
@@ -132,7 +150,11 @@ pub fn init(boot_info: &BootInfo) {
     };
     IS_UEFI.store(true, Ordering::Relaxed);
     match find_services(boot_info, table) {
-        Ok(runtime) => *RUNTIME.lock() = Some(runtime),
+        Ok(runtime) => {
+            LAST_CALL[0].store(runtime.root, Ordering::Relaxed);
+            LAST_CALL[1].store(runtime.set_variable, Ordering::Relaxed);
+            *RUNTIME.lock() = Some(runtime);
+        }
         Err(reason) => crate::println!("WARNING: the firmware cannot be used: {}.", reason),
     }
 }
@@ -307,6 +329,38 @@ pub fn set_variable(
         ];
         check(call(runtime.root, runtime.set_variable, arguments))
     })
+}
+
+/// Keeps a text for the next start, when the kernel stops with an error. No other CPU runs then.
+pub fn keep_last_words(text: &[u8]) {
+    let [root, function] = [0, 1].map(|index: usize| LAST_CALL[index].load(Ordering::Relaxed));
+    // SAFETY: only this CPU runs.
+    let is_running = unsafe { (&raw const FIRMWARE_STACK).read_volatile() } != 0;
+    if function == 0 || is_running {
+        return;
+    }
+    let arguments = [
+        LAST_WORDS.as_ptr() as usize,
+        RISTUX.as_ptr() as usize,
+        USUAL_ATTRIBUTES as usize,
+        text.len(),
+        text.as_ptr() as usize,
+    ];
+    // SAFETY: as in `call`. No program runs any more that could miss its registers.
+    unsafe { sched::with_tables(root, || firmware_call(function, arguments.as_ptr())) };
+}
+
+/// The text that a kernel left which stopped with an error. The firmware forgets it.
+pub fn take_last_words() -> Option<Vec<u8>> {
+    let name = VariableName {
+        name: LAST_WORDS.to_vec(),
+        vendor: RISTUX,
+    };
+    let (attributes, text) = variable(&name).ok()?;
+    if set_variable(&name, attributes, &[]).is_err() {
+        crate::println!("WARNING: the firmware does not forget the last error.");
+    }
+    Some(text)
 }
 
 /// Whether a fault in the firmware only ends the call.

@@ -45,7 +45,7 @@ use crate::{
     arch::x86_64::aes,
     console, drivers, firmware,
     initrd::Initrd,
-    memory::page_cache,
+    memory::{frame_allocator::FRAME_SIZE, page_cache},
     process::{self, OpenPlace, Pid, TerminalUse},
     sched::{self, Event},
     security,
@@ -75,8 +75,8 @@ pub const SEAL_GROWING: u32 = 0x4;
 /// All writing, and new mappings that allow it.
 pub const SEAL_WRITES: u32 = 0x8;
 pub const SEAL_LATER_WRITES: u32 = 0x10;
-/// Files in memory may use this part of the kernel's heap.
-const MEMORY_SHARE: usize = 3;
+/// Each file system in memory may use this part of it.
+const MEMORY_SHARE: usize = 2;
 
 static VFS: Mutex<Option<Vfs>> = Mutex::new(Rank::FileSystem, None);
 
@@ -2349,8 +2349,7 @@ fn device_metadata(kind: DeviceKind) -> FileMetadata {
 
 fn memory_mount(source: &str, mode: u16) -> Mount {
     let root = FileMetadata::new(security::ROOT_UID, security::ROOT_GID, mode);
-    let heap = crate::memory::stats().heap;
-    let limit = (heap.used_bytes + heap.free_bytes) / MEMORY_SHARE;
+    let limit = crate::memory::stats().frames.total_frames * FRAME_SIZE / MEMORY_SHARE;
     Mount {
         id: 0,
         volume: Volume::Memory(MemFs::new(root, limit)),
