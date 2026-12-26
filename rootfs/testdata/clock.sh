@@ -43,7 +43,7 @@ real() { python3 -c 'import time; print(int(time.clock_gettime(time.CLOCK_MONOTO
 echo 0 > ahead
 python3 server.py & server=$!
 printf '[Time]\nNTP=127.0.0.1\nFallbackNTP=127.0.0.1\n' > $settings
-ask() { rm -f /run/timesync; systemctl restart timesync; }
+ask() { rm -f /run/timesync; systemctl reset-failed timesync; systemctl restart timesync; }
 
 # A clock that is far off
 date -s '2031-05-06 07:08:09' > /dev/null

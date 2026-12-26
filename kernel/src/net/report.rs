@@ -226,6 +226,11 @@ pub fn tcp() -> String {
     table(SocketType::Stream, "", rest, sockets.collect())
 }
 
+pub fn firewall() -> String {
+    let now = crate::time::uptime_millis();
+    NETWORK.lock().firewall.describe(now)
+}
+
 pub fn udp() -> String {
     const UNCONNECTED: u8 = 7;
     const CONNECTED: u8 = 1;

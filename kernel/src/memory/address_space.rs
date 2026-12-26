@@ -25,8 +25,14 @@ pub const USER_END: usize = 0x7fff_ffff_f000;
 const USER_HEAP_START: usize = 0x7000_0000;
 /// Where mappings go for which the program does not choose the address.
 pub const MMAP_START: usize = 0x1000_0000_0000;
-const MMAP_END: usize = USER_STACK_TOP - MAX_STACK - STACK_GAP;
-pub const USER_STACK_TOP: usize = USER_END;
+const MMAP_END: usize = USER_END - MOST_ABOVE_STACK - MAX_STACK - STACK_GAP;
+/// How much is above the stack at most, so that its address cannot be guessed.
+const MOST_ABOVE_STACK: usize = 16 << 30;
+/// How far mappings begin after `MMAP_START` at most, and a program that can be anywhere after its
+/// first possible address.
+const MOST_BEFORE_MAPPINGS: usize = 1 << 40;
+/// How far the heap is from the program at most.
+const MOST_BEFORE_HEAP: usize = 32 << 20;
 pub const MAX_STACK: usize = 1024 * 1024 * 1024;
 /// Nothing is put directly below the stack, so that a stack that is too deep ends in an
 /// error and not in other data.
@@ -358,8 +364,13 @@ pub struct AddressSpace {
     regions: Vec<Region>,
     heap_start: usize,
     pub heap_break: usize,
-    /// Where the first stack begins, which ends at `USER_STACK_TOP`.
+    /// Where the first stack begins, which ends at `stack_top`.
     stack_start: usize,
+    stack_top: usize,
+    /// Mappings without an address go into the first gap after this.
+    mappings_start: usize,
+    /// Whether addresses are chosen so that nobody can guess them.
+    is_random: bool,
     pub limits: MemoryLimits,
     /// The sandbox for which new pages count.
     pub sandbox: Place,
@@ -378,6 +389,13 @@ unsafe impl Send for AddressSpace {}
 /// Whether all of a range is in the part of the address space that programs use.
 pub fn is_user_range(addr: usize, len: usize) -> bool {
     addr >= USER_START && addr.checked_add(len).is_some_and(|end| end <= USER_END)
+}
+
+/// A random number of pages, in bytes, that is less than `most`, which is a power of two.
+fn random_distance(most: usize) -> usize {
+    let mut bytes = [0; size_of::<usize>()];
+    crate::entropy::fill_random(&mut bytes);
+    usize::from_ne_bytes(bytes) % most & !(FRAME_SIZE - 1)
 }
 
 /// The pages in which a range lies.
@@ -400,13 +418,32 @@ impl AddressSpace {
             regions: Vec::new(),
             heap_start: USER_HEAP_START,
             heap_break: USER_HEAP_START,
-            stack_start: USER_STACK_TOP,
+            stack_top: USER_END,
+            stack_start: USER_END,
+            mappings_start: MMAP_START,
+            is_random: false,
             limits: MemoryLimits::NONE,
             sandbox: 0,
             allows_new_code: false,
             resident: 0,
             removed: Vec::new(),
         })
+    }
+
+    /// Puts everything that comes later at addresses that nobody can guess.
+    pub fn randomize(&mut self) {
+        self.is_random = true;
+        self.stack_top -= random_distance(MOST_ABOVE_STACK);
+        self.stack_start = self.stack_top;
+        self.mappings_start += random_distance(MOST_BEFORE_MAPPINGS);
+    }
+
+    /// Where a program that can be anywhere goes, if `first` is the first possible address.
+    pub fn program_base(&self, first: usize) -> usize {
+        match self.is_random {
+            true => first + random_distance(MOST_BEFORE_MAPPINGS),
+            false => first,
+        }
     }
 
     pub fn p4_phys(&self) -> usize {
@@ -573,8 +610,8 @@ impl AddressSpace {
 
     /// The first gap that is large enough.
     pub fn find_gap(&self, len: usize) -> Option<usize> {
-        let mut start = MMAP_START;
-        for region in &self.regions[self.first_after(MMAP_START)..] {
+        let mut start = self.mappings_start;
+        for region in &self.regions[self.first_after(start)..] {
             if region.start.saturating_sub(start) >= len {
                 break;
             }
@@ -629,18 +666,30 @@ impl AddressSpace {
 
     /// Adds the first stack.
     pub fn map_stack(&mut self, len: usize) -> Result<(), PagingError> {
-        let start = USER_STACK_TOP - len;
+        let start = self.stack_top - len;
         self.stack_start = start;
         self.map_new(
-            start..USER_STACK_TOP,
+            start..self.stack_top,
             UserProtection::ReadWrite,
             Backing::Private,
         )
     }
 
+    /// Where the first stack may begin to grow: at its end, or a bit before, so that the place
+    /// within a page cannot be guessed either.
+    pub fn first_stack_pointer(&self) -> usize {
+        match self.is_random {
+            true => self.stack_top - random_distance(FRAME_SIZE * 256) / 256,
+            false => self.stack_top,
+        }
+    }
+
     /// Lets the heap begin after a program that ends here.
     pub fn start_heap_after(&mut self, end: usize) {
         self.heap_start = USER_HEAP_START.max(paging::align_up(end, FRAME_SIZE));
+        if self.is_random {
+            self.heap_start += random_distance(MOST_BEFORE_HEAP);
+        }
         self.heap_break = self.heap_start;
     }
 
@@ -1211,7 +1260,10 @@ impl AddressSpace {
     fn copy_to(&self, copy: &mut Self) -> Result<(), PagingError> {
         copy.heap_start = self.heap_start;
         copy.heap_break = self.heap_break;
+        copy.stack_top = self.stack_top;
         copy.stack_start = self.stack_start;
+        copy.mappings_start = self.mappings_start;
+        copy.is_random = self.is_random;
         copy.limits = self.limits;
         copy.allows_new_code = self.allows_new_code;
         copy.sandbox = self.sandbox;
@@ -1503,7 +1555,7 @@ fn test_limits() {
         .expect("in place of the old");
     // The stack is not part of it, also when something joins it.
     space
-        .map_fixed(USER_STACK_TOP - PAGE, PAGE, ro, Backing::Private)
+        .map_fixed(USER_END - PAGE, PAGE, ro, Backing::Private)
         .expect("in the stack");
     assert!(space.set_heap_break(USER_HEAP_START + 1).is_err());
     space.unmap(fixed, PAGE).expect("unmapping failed");

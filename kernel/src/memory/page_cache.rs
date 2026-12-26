@@ -373,7 +373,11 @@ pub fn reclaim(wanted: usize) -> usize {
         let mut cache = CACHE.lock();
         for _ in 0..STEP {
             let place = cache.oldest;
-            if place == NONE || left == 0 || freed == wanted {
+            if place == NONE {
+                // Other CPUs have freed the rest meanwhile.
+                return freed;
+            }
+            if left == 0 || freed == wanted {
                 break;
             }
             left -= 1;

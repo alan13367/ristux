@@ -175,6 +175,9 @@ multiboot_magic:
     .skip 4
 multiboot_info_addr:
     .skip 4
+.global ap_efer_bits
+ap_efer_bits:
+    .skip 4
 
 .align 16
 .global boot_stack_bottom
@@ -227,6 +230,8 @@ ap_protected:
     mov ecx, 0xc0000080
     rdmsr
     or eax, 1 << 8
+    /* Whether page tables can forbid to run something, which they do already. */
+    or eax, dword ptr [ap_efer_bits]
     wrmsr
 
     mov eax, cr0

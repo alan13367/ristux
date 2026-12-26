@@ -10,7 +10,7 @@ use core::{
 
 use crate::{
     acpi,
-    arch::x86_64::{apic, interrupts, tsc},
+    arch::x86_64::{apic, interrupts, speculation, tsc},
     boot_config,
     memory::{frame_allocator::FRAME_SIZE, paging},
     sched::{self, MAX_CPUS},
@@ -27,11 +27,15 @@ unsafe extern "C" {
     static __ap_trampoline_end: u8;
 }
 
+/// The first stack of each CPU, for a moment. One starts after the other.
 #[repr(C, align(16))]
-pub struct ApBootStack([u8; 4096]);
+pub struct ApBootStack(UnsafeCell<[u8; 4096]>);
+
+// SAFETY: only `ap_long_mode` uses it, on one CPU at a time.
+unsafe impl Sync for ApBootStack {}
 
 #[unsafe(no_mangle)]
-pub static SMP_AP_BOOT_STACK: ApBootStack = ApBootStack([0; 4096]);
+pub static SMP_AP_BOOT_STACK: ApBootStack = ApBootStack(UnsafeCell::new([0; 4096]));
 
 const AP_STACK_SIZE: usize = 16 * 1024;
 
@@ -281,6 +285,7 @@ pub extern "C" fn smp_ap_start() -> ! {
 
 extern "C" fn run_ap(cpu_id: usize) -> ! {
     paging::init_cpu();
+    speculation::init_cpu();
     apic::init_ap();
     crate::arch::x86_64::gdt::init_ap(cpu_id);
     sched::init_cpu(cpu_id);

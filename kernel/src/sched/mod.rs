@@ -21,7 +21,7 @@ use alloc::sync::Arc;
 use core::{
     arch::asm,
     cell::UnsafeCell,
-    ptr,
+    mem, ptr,
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence},
 };
 
@@ -37,7 +37,7 @@ pub use wait::{
 use queue::{Entity, RunQueue};
 
 use crate::{
-    arch::x86_64::{apic, fpu, gdt, instructions, interrupts},
+    arch::x86_64::{apic, fpu, gdt, instructions, interrupts, speculation},
     memory::paging,
     process::{Memory, Pid},
     sync::spinlock::{SpinLock, SpinLockGuard, is_panicking},
@@ -70,6 +70,13 @@ struct Cpu {
     address: AtomicPtr<Cpu>,
     user_stack: AtomicU64,
     kernel_stack: AtomicUsize,
+    /// The page tables of the thread, and those with which its program runs if that has some of
+    /// its own, or 0.
+    kernel_root: AtomicUsize,
+    user_root: AtomicUsize,
+    /// For one register on the way back to a program.
+    kept: AtomicU64,
+    entry_stack: AtomicUsize,
     /// The thread that runs, as an `Arc` that belongs to the CPU.
     current: AtomicPtr<Thread>,
     /// The thread that ran before, until its stack is no longer in use.
@@ -91,6 +98,8 @@ struct Cpu {
     balance_rounds: AtomicU64,
     /// The page tables in use, as in `Thread::root`.
     root: AtomicUsize,
+    /// Of the last program that ran, as in `Thread::domain`.
+    domain: AtomicU64,
     /// How often others asked this CPU to forget addresses, and up to which of these
     /// requests it has done so.
     flushes_wanted: AtomicU64,
@@ -103,6 +112,17 @@ struct Cpu {
     queue: SpinLock<RunQueue>,
 }
 
+// What the entry code expects, see `arch/x86_64/idt.rs`.
+const _: () = {
+    assert!(mem::offset_of!(Cpu, address) == 0);
+    assert!(mem::offset_of!(Cpu, user_stack) == 8);
+    assert!(mem::offset_of!(Cpu, kernel_stack) == 16);
+    assert!(mem::offset_of!(Cpu, kernel_root) == 24);
+    assert!(mem::offset_of!(Cpu, user_root) == 32);
+    assert!(mem::offset_of!(Cpu, kept) == 40);
+    assert!(mem::offset_of!(Cpu, entry_stack) == 48);
+};
+
 // SAFETY: only the CPU itself uses `previous`, with interrupts off.
 unsafe impl Sync for Cpu {}
 
@@ -112,6 +132,10 @@ impl Cpu {
             address: AtomicPtr::new(ptr::null_mut()),
             user_stack: AtomicU64::new(0),
             kernel_stack: AtomicUsize::new(0),
+            kernel_root: AtomicUsize::new(0),
+            user_root: AtomicUsize::new(0),
+            kept: AtomicU64::new(0),
+            entry_stack: AtomicUsize::new(0),
             current: AtomicPtr::new(ptr::null_mut()),
             previous: UnsafeCell::new(None),
             idle: AtomicPtr::new(ptr::null_mut()),
@@ -126,6 +150,7 @@ impl Cpu {
             balance_at: AtomicU64::new(0),
             balance_rounds: AtomicU64::new(0),
             root: AtomicUsize::new(0),
+            domain: AtomicU64::new(0),
             flushes_wanted: AtomicU64::new(0),
             flushes_done: AtomicU64::new(0),
             load: AtomicU64::new(0),
@@ -184,7 +209,9 @@ impl Cpu {
         // In this order, so that `flush_others` does not miss this CPU.
         self.root.store(root, Ordering::SeqCst);
         // SAFETY: see the caller.
-        unsafe { paging::load_root(root) };
+        let (kernel, user) = unsafe { paging::load_root(root) };
+        self.kernel_root.store(kernel, Ordering::Relaxed);
+        self.user_root.store(user, Ordering::Relaxed);
     }
 
     /// Interrupts the CPU, unless it is the one that runs this.
@@ -206,6 +233,7 @@ impl Cpu {
     }
 }
 
+#[unsafe(link_section = ".data.entry")]
 static CPUS: [Cpu; MAX_CPUS] = [const { Cpu::new() }; MAX_CPUS];
 /// Whether the GS register of the first CPU is set.
 static IS_READY: AtomicBool = AtomicBool::new(false);
@@ -277,6 +305,8 @@ fn start_cpu(index: usize, apic_id: u32) {
     cpu.index.store(index, Ordering::Relaxed);
     cpu.apic_id.store(apic_id, Ordering::Relaxed);
     cpu.idle.store(idle, Ordering::Relaxed);
+    cpu.entry_stack
+        .store(gdt::entry_stack(index), Ordering::Relaxed);
     // One `Arc` for `idle` and one for `current`.
     // SAFETY: it comes from `Arc::into_raw`.
     unsafe { Arc::increment_strong_count(idle) };
@@ -318,8 +348,9 @@ pub fn current() -> Option<&'static Thread> {
     // change of the CPU does not matter.
     unsafe {
         asm!(
-            "mov {}, gs:24",
-            out(reg) thread,
+            "mov {thread}, gs:[{current}]",
+            current = const mem::offset_of!(Cpu, current),
+            thread = out(reg) thread,
             options(nostack, preserves_flags, readonly)
         );
         thread.as_ref()
@@ -812,7 +843,15 @@ fn switch_to(cpu: &'static Cpu, next: Arc<Thread>) {
         }
         if let Some(stack) = &new.stack {
             cpu.kernel_stack.store(stack.top(), Ordering::Relaxed);
-            gdt::set_kernel_stack(cpu.index(), stack.top());
+            let top = match paging::is_isolated() {
+                true => cpu.entry_stack.load(Ordering::Relaxed),
+                false => stack.top(),
+            };
+            gdt::set_kernel_stack(cpu.index(), top);
+        }
+        let domain = new.domain.load(Ordering::Relaxed);
+        if domain != 0 && cpu.domain.swap(domain, Ordering::Relaxed) != domain {
+            speculation::separate_programs();
         }
         cpu.load_root(root);
         cpu.switches.fetch_add(1, Ordering::Relaxed);
@@ -1034,8 +1073,10 @@ pub fn flush_others(root: usize) {
         let mut tickets = [0; MAX_CPUS];
         // A CPU that starts to use `root` after this reads the changed page tables.
         fence(Ordering::SeqCst);
-        for (cpu, ticket) in CPUS.iter().zip(&mut tickets) {
-            if !ptr::eq(cpu, this) && cpu.root.load(Ordering::SeqCst) == root {
+        let online = online_cpus();
+        for (number, (cpu, ticket)) in CPUS.iter().zip(&mut tickets).enumerate() {
+            let runs = online & 1 << number != 0 && cpu.root.load(Ordering::SeqCst) == root;
+            if !ptr::eq(cpu, this) && runs {
                 *ticket = cpu.flushes_wanted.fetch_add(1, Ordering::SeqCst) + 1;
                 cpu.send(FLUSH_VECTOR);
             }

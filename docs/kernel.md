@@ -75,6 +75,21 @@ random damage. They run on the host with `cargo test`, like those of `terminal/`
   that unmaps the memory meanwhile gives an error instead of a crash. SMEP, SMAP, and UMIP make the
   CPU stop any other access.
 - **When memory runs out**, the program that has the most is stopped.
+- **Places that nobody can guess.** The stack, the mappings, the heap, and programs for Linux that
+  can be anywhere get random addresses at each start, over as much room as on Linux. The boot
+  option `norandmaps` turns that off, for looking for errors.
+- **The kernel protects itself.** Its code and constants cannot be written, and nothing else can be
+  run, also not through the map of all physical memory. The low addresses are gone once all CPUs
+  have started, so a null pointer in the kernel is an error. A test at each start goes through all
+  page tables.
+- **Processors that guess wrong** leave traces of what they should not have read (Spectre, Meltdown,
+  and others). `speculation.rs` asks the processor which flaws it has, and turns on what helps, so
+  that new ones lose little time: programs run with page tables that have only the entry code of the
+  kernel, guesses about jumps are kept apart, the buffers are emptied on the way to a program, and
+  the processor forgets about jumps when a program of another user or sandbox comes. Numbers from
+  programs are limited in guesses, too. The first messages say what was chosen, and
+  `/proc/cpuinfo` has the flaws. `mitigations=off` turns it off, and `pti=on` or `pti=off` decides
+  about the page tables.
 
 The tools in `userland/` have an allocator that frees, and `std` has a C library in Rust inside,
 whose allocator gives memory back and uses all CPUs. `mem_check` and `std_check` test this, and
@@ -132,6 +147,15 @@ the background, notices the cable, and renews the address. Drivers only pass fra
 invent answers. A thread of the kernel does the work when the card interrupts, or when something is
 due.
 
+**The firewall** decides who may begin to talk to this computer (`net/firewall.rs`). Answers to what
+programs here have asked always arrive, for UDP for three minutes, and so does everything within the
+computer. The first rule that fits decides. From the start, only SSH is allowed, which nobody serves
+until it is turned on. So a server that a program starts for itself is not open to everybody in a
+café, and `sudo ufw allow 8080/tcp` opens it. `ufw` works like that of Ubuntu, and keeps the rules in
+`/etc/ufw/rules`; `init` hands them over before the network is set up. When this file has a mistake,
+nobody gets in. `ufw status verbose` shows whom the firewall has refused. What programs may reach
+outside is a matter of sandboxes, and there are no rules for that.
+
 At every start the kernel tests this with two simulated computers and a bad wire between them.
 `net_check` tests what programs see.
 
@@ -152,7 +176,7 @@ first three.
 | Memory | At most 64 GiB. At most 4 GiB of files stay in memory. No swap, and no large pages for programs. |
 | Kernel heap | 512 MiB that are always taken. They are part of the kernel image, which must fit in one free range of low memory. |
 | Locks | The process table and the file system have one lock each. Split them where measurements show that CPUs wait. |
-| Security | Addresses are not random. The memory of the kernel itself is not divided into code and data, so all of it can be written and run. There are no measures against attacks such as Spectre and Meltdown. |
+| Security | The kernel and our own programs are always at the same address; only what they use is at random ones. Threads on the same core can watch each other, and the microcode is the one that the firmware has loaded. |
 | Rights | A process is root or it is not: no capabilities, ACLs, extended attributes, or `/etc/gshadow`. |
 | Other volumes | Only the volume with the system gets a journal by itself. Others have one after `mkfs.ext3`. After a power cut, those without can have lost blocks, and need `fsck.ext2`. ext4 and NTFS cannot be read. |
 | Signals | No real-time signals. |

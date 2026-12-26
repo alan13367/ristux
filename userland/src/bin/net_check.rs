@@ -13,6 +13,7 @@ extern crate ristux_userland;
 use alloc::{format, string::String, vec, vec::Vec};
 use ristux_userland::{
     checks::{Checks, micros, millis, print, sleep, spawn, status_of, wait},
+    installer_support::read_file,
     net,
     sys::{self, EpollEvent, SockAddrIn},
 };
@@ -20,7 +21,9 @@ use ristux_userland::{
 const EPERM: isize = -1;
 const EINTR: isize = -4;
 const EAGAIN: isize = -11;
+const E2BIG: isize = -7;
 const EACCES: isize = -13;
+const EFAULT: isize = -14;
 const EINVAL: isize = -22;
 const EPIPE: isize = -32;
 const EDESTADDRREQ: isize = -89;
@@ -1160,6 +1163,56 @@ fn received_ttl(fd: i32, room: usize) -> (Option<i32>, i32) {
     (is_ttl.then_some(control[2] as i32), header[6] as i32)
 }
 
+/// The text that the kernel takes. What the rules do is checked by `firewall_check`.
+fn check_firewall(checks: &mut Checks) {
+    let shown = || {
+        let text = read_file(b"/proc/net/firewall").unwrap_or_default();
+        String::from_utf8(text).unwrap_or_default()
+    };
+    let set = |text: &str| sys::firewall(text.as_ptr(), text.len());
+    let before = shown();
+    let rules = "default reject\nallow tcp 22,5000-5010 from 10.0.0.0/8 to 10.0.0.1/32 on eth0\n\
+                 limit any # everything else\n";
+    checks.is("rules", set(rules), 0);
+    let text = shown();
+    let is_there = |line| text.lines().any(|shown| shown.starts_with(line));
+    checks.that(
+        "all are there",
+        is_there("default reject # 0")
+            && is_there("allow tcp 22,5000-5010 from 10.0.0.0/8 to 10.0.0.1/32 on eth0 # 0")
+            && is_there("limit any # 0"),
+    );
+    for bad in [
+        "allow tcp 22",
+        "default maybe",
+        "default deny\nallow tcp 0",
+        "default deny\nallow tcp 70000",
+        "default deny\nallow sctp 1",
+        "default deny\nallow tcp from 10.0.0.256",
+        "\0",
+    ] {
+        checks.is(&format!("wrong: {bad:?}"), set(bad), EINVAL);
+    }
+    let many = "allow any\n".repeat(1025);
+    checks.is("too many", set(&format!("default deny\n{many}")), EINVAL);
+    checks.is("not text", sys::firewall([0xff_u8].as_ptr(), 1), EINVAL);
+    checks.is("too long", sys::firewall(rules.as_ptr(), 1 << 20), E2BIG);
+    checks.is("a bad address", sys::firewall(8 as *const u8, 9), EFAULT);
+    let status = status_of(|| {
+        let _ = sys::setuid(1000);
+        i32::from(set("") != EPERM)
+    });
+    checks.is("only for root", status as isize, 0);
+    checks.is(
+        "nothing has changed",
+        shown().len() as isize,
+        text.len() as isize,
+    );
+    checks.is("off", set(""), 0);
+    checks.that("it is off", shown() == "# off\n");
+    checks.is("as before", set(&before), 0);
+}
+
 fn check_icmp(checks: &mut Checks) {
     let ping = sys::socket(INET, DATAGRAM, ICMP) as i32;
     let here = at(HERE, 0);
@@ -1321,12 +1374,14 @@ fn check_load(checks: &mut Checks) {
     let victims: Vec<isize> = (0..20)
         .map(|_| {
             let victim = spawn(|| {
+                // `transfer` has a program for the other direction, which ends as well.
+                let _ = sys::setpgid(0, 0);
                 let fd = connected(port);
                 let _ = transfer(fd, fd, 100 << 20);
                 0
             });
             let _ = sleep(20);
-            let _ = sys::kill(victim, SIGKILL);
+            let _ = sys::kill(-victim, SIGKILL);
             victim
         })
         .collect();
@@ -1389,7 +1444,7 @@ fn main(args: &[&[u8]]) -> i32 {
             .and_then(|host| net::lookup_or_say("net_check", host));
         let port = args.get(3).and_then(|port| net::parse_port(port));
         let (Some(host), Some(port)) = (host, port) else {
-            print("usage: net_check [verbose | outside HOST PORT [verbose]]\n");
+            print("usage: net_check [verbose | firewall | outside HOST PORT [verbose]]\n");
             return 2;
         };
         let mut checks = Checks::new("net_check outside", args.get(4).is_some());
@@ -1398,6 +1453,10 @@ fn main(args: &[&[u8]]) -> i32 {
     }
     let is_verbose = args.get(1) == Some(&b"verbose".as_slice());
     let mut checks = Checks::new("net_check", is_verbose);
+    if args.contains(&&b"firewall"[..]) {
+        check_firewall(&mut checks);
+        return checks.finish();
+    }
     for check in [
         check_addresses,
         check_interfaces,
@@ -1411,6 +1470,7 @@ fn main(args: &[&[u8]]) -> i32 {
         check_readiness,
         check_datagrams,
         check_icmp,
+        check_firewall,
         check_names,
         check_leaks,
         check_load,

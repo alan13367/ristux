@@ -1528,3 +1528,19 @@ fn read_timeout(ptr: usize, len: usize) -> Result<Option<u64>, i64> {
         .ok_or(EINVAL)?;
     Ok((millis > 0).then_some(millis))
 }
+
+/// Gives the firewall all of its rules, as text; see `net/firewall.rs`.
+pub(super) fn firewall(text: usize, len: usize) -> Result<u64, i64> {
+    if !files::user().may_administer() {
+        return Err(EPERM);
+    }
+    if len > crate::net::LONGEST_FIREWALL {
+        return Err(E2BIG);
+    }
+    let text = uaccess::read_vec(text, len)?;
+    let text = core::str::from_utf8(&text).map_err(|_| EINVAL)?;
+    match crate::net::set_firewall(text) {
+        true => Ok(0),
+        false => Err(EINVAL),
+    }
+}

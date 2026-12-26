@@ -40,6 +40,10 @@ Two Rust targets produce Ristux programs:
 | from `0x100000000000` | Mappings for which the program does not choose the address |
 | before `0x7ffffffff000` | Stack, 16 MiB unless `RLIMIT_STACK` says otherwise |
 
+The stack ends up to 16 GiB earlier, the mappings begin up to 1 TiB later, and the heap up to
+32 MiB, by a random distance that is another one at each start. The boot option `norandmaps` turns
+that off.
+
 A program can map anything between `0x10000` and `0x7ffffffff000`. Lower addresses,
 such as 0, always give a page fault.
 
@@ -164,9 +168,9 @@ and wakes when the thread exits. As on Linux, nothing else remains of a thread, 
 `wait4` does not know threads. The `pthread_create` and `pthread_join` functions in the
 `libc` overlay, and so `std::thread`, are built on it.
 
-Compilers without an assembler cannot make system calls or read FS themselves. So the
-kernel puts some functions with the usual C calling convention into every program,
-0x20 bytes apart from each other:
+Our C library in Rust does not make system calls or read FS itself. For it, the kernel puts
+some functions with the usual C calling convention into every program, 0x20 bytes apart from
+each other:
 
 | Address | Function |
 | --- | --- |
@@ -373,7 +377,7 @@ The current Linux-like syscall surface is:
 | 233 | `epoll_ctl` | Adds, changes, and removes files, with `EPOLLET` and `EPOLLONESHOT`. |
 | 234 | `tgkill` | Signal for one thread of a process. |
 | 235 | `utimes` | Sets access and modification time from `struct timeval[2]`, or to now. |
-| 247 | `waitid` | `P_ALL`, `P_PID`, and `P_PGID`, with `WNOWAIT`. |
+| 247 | `waitid` | `P_ALL`, `P_PID`, `P_PGID`, and `P_PIDFD`, with `WNOWAIT`. |
 | 253 | `inotify_init` | See `inotify_init1`. |
 | 254 | `inotify_add_watch` | See "Notices about files". |
 | 255 | `inotify_rm_watch` | Ends a watch, which gives `IN_IGNORED`. |
@@ -431,6 +435,8 @@ The current Linux-like syscall surface is:
 | 327 | `preadv2` | `preadv`, or `readv` for the position -1. Any flag gives `EOPNOTSUPP`. |
 | 328 | `pwritev2` | `pwritev`, or `writev` for the position -1. Any flag gives `EOPNOTSUPP`. |
 | 332 | `statx` | Extended file metadata. |
+| 424 | `pidfd_send_signal` | `kill` for the process of a file. Flags must be 0. |
+| 434 | `pidfd_open` | A file that stands for a process, and can be read when that has ended. With `PIDFD_NONBLOCK`. |
 | 436 | `close_range` | Closes descriptors, or marks them with `CLOSE_RANGE_CLOEXEC`. |
 | 439 | `faccessat2` | `faccessat` with `AT_EACCESS`, `AT_SYMLINK_NOFOLLOW`, and `AT_EMPTY_PATH`. |
 | 451 | `ristux_thread_create` | Ristux-specific thread creation; see above. |
@@ -445,6 +451,7 @@ The current Linux-like syscall surface is:
 | 4103 | `sandbox_layer` | Keeps changes to a directory somewhere else. |
 | 4104 | `sandbox_record` | Tells what the programs inside do. |
 | 4105 | `sandbox_root` | Gives the programs another root. |
+| 4106 | `firewall` | Replaces all rules of the firewall by a text, for root. `EINVAL` if a line is wrong; then nothing changes. An empty text turns it off. `/proc/net/firewall` shows the rules. |
 
 Unlisted syscall numbers return `-ENOSYS`.
 
@@ -522,7 +529,8 @@ The rest of the interface that user programs rely on:
     `root`. `environ`, `maps`, and the links are only for the user of the process and root.
     `task/TID` has the same files, apart from `fd`, for each thread.
   - Fields that Ristux knows nothing about, such as page faults, are 0.
-  - Its own are `/proc/netinfo`, for `ip`, `/proc/net/sockets`, `/proc/devices.txt` with all devices
+  - Its own are `/proc/netinfo`, for `ip`, `/proc/net/sockets`, `/proc/net/firewall` with the rules
+    and whom they have refused, `/proc/devices.txt` with all devices
     and their drivers, and `/proc/crashes` with the last programs that crashed.
 - `uname` answers `Linux`, a version such as `6.12.0-ristux`, and `Ristux` in the text after
   it, because scripts and build tools choose by the first name what they do, and the calls

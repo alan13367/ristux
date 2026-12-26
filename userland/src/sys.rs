@@ -131,6 +131,7 @@ pub const NR_SANDBOX_USAGE: usize = 4102;
 pub const NR_SANDBOX_LAYER: usize = 4103;
 pub const NR_SANDBOX_RECORD: usize = 4104;
 pub const NR_SANDBOX_ROOT: usize = 4105;
+pub const NR_FIREWALL: usize = 4106;
 pub const NR_GETUID: usize = 102;
 pub const NR_GETGID: usize = 104;
 pub const NR_SETUID: usize = 105;
@@ -186,6 +187,8 @@ pub const NR_SIGALTSTACK: usize = 131;
 pub const NR_CLOCK_NANOSLEEP: usize = 230;
 pub const NR_TGKILL: usize = 234;
 pub const NR_WAITID: usize = 247;
+pub const NR_PIDFD_SEND_SIGNAL: usize = 424;
+pub const NR_PIDFD_OPEN: usize = 434;
 pub const NR_PPOLL: usize = 271;
 pub const NR_GETPRIORITY: usize = 140;
 pub const NR_SETPRIORITY: usize = 141;
@@ -2206,6 +2209,23 @@ pub fn memfd_create(name: *const u8, flags: u32) -> isize {
 }
 
 #[inline]
+pub fn pidfd_open(pid: isize, flags: u32) -> isize {
+    unsafe { syscall2(NR_PIDFD_OPEN, pid as usize, flags as usize) }
+}
+
+/// `info` can be null.
+pub fn pidfd_send_signal(fd: isize, signal: u8, info: *const [i32; 32], flags: u32) -> isize {
+    unsafe {
+        syscall4(
+            NR_PIDFD_SEND_SIGNAL,
+            fd as usize,
+            signal.into(),
+            info as usize,
+            flags as usize,
+        )
+    }
+}
+
 pub fn close_range(first: u32, last: u32, flags: u32) -> isize {
     unsafe {
         syscall3(
@@ -2267,6 +2287,11 @@ pub fn sandbox_layer(fd: i32, path: *const u8, changes: *const u8) -> isize {
 
 pub fn sandbox_record(fd: i32) -> isize {
     unsafe { syscall1(NR_SANDBOX_RECORD, fd as usize) }
+}
+
+/// Gives the firewall all of its rules, as text.
+pub fn firewall(text: *const u8, len: usize) -> isize {
+    unsafe { syscall2(NR_FIREWALL, text as usize, len) }
 }
 
 pub fn sandbox_root(fd: i32, path: *const u8) -> isize {

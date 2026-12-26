@@ -7,6 +7,7 @@
 
 mod datagram;
 mod dhcp;
+mod firewall;
 mod interface;
 mod links;
 pub mod questions;
@@ -21,6 +22,7 @@ use core::fmt;
 
 use self::{
     datagram::Datagrams,
+    firewall::{Action, Attempt, Firewall, Plan, Protocol},
     interface::{Content, Packet},
     links::Links,
     tcp::{Route, TcpStack},
@@ -37,6 +39,7 @@ const ICMP_ECHO_REQUEST: u8 = 8;
 const MAX_PACKETS: usize = 256;
 const MAX_ROUNDS: usize = 64;
 
+pub use firewall::LONGEST_TEXT as LONGEST_FIREWALL;
 pub use interface::USUAL_HOPS;
 pub use links::{Card, Change, ChangeError};
 
@@ -176,6 +179,7 @@ struct Network {
     links: Links,
     tcp: TcpStack,
     datagrams: Datagrams,
+    firewall: Firewall,
 }
 
 impl Network {
@@ -185,6 +189,7 @@ impl Network {
             links: Links::new(),
             tcp: TcpStack::new(),
             datagrams: Datagrams::new(),
+            firewall: Firewall::new(),
         }
     }
 
@@ -308,7 +313,15 @@ impl Network {
                         port: segment.source,
                     },
                 };
-                self.tcp.receive(route, &segment, card.is_none(), now);
+                let action = match self.tcp.has(route) {
+                    true => Action::Allow,
+                    false => self.ask_firewall(card, Protocol::Tcp, route.remote, route.local, now),
+                };
+                match action {
+                    Action::Allow => self.tcp.receive(route, &segment, card.is_none(), now),
+                    Action::Reject => self.tcp.refuse(route, &segment),
+                    _ => {}
+                }
             }
             Content::Udp {
                 from: source,
@@ -333,11 +346,50 @@ impl Network {
                     ip: to,
                     port: destination,
                 };
+                match self.ask_firewall(card, Protocol::Udp, from, to, now) {
+                    Action::Allow => {}
+                    Action::Reject if !is_for_all => {
+                        let message = firewall::no_such_port(from, to, payload.len());
+                        self.links.send(
+                            Packet {
+                                from: to.ip,
+                                to: from.ip,
+                                hops: USUAL_HOPS,
+                                content: Content::Icmp(message),
+                            },
+                            now,
+                        );
+                        return;
+                    }
+                    _ => return,
+                }
                 self.datagrams
                     .receive_udp(from, to, is_for_all, card.is_none(), hops, &payload);
             }
             Content::Icmp(_) => {}
         }
+    }
+
+    /// Whether somebody may begin to talk to this computer. What comes from itself always may.
+    fn ask_firewall(
+        &mut self,
+        card: Option<usize>,
+        protocol: Protocol,
+        from: SocketAddress,
+        to: SocketAddress,
+        now: u64,
+    ) -> Action {
+        let Some(index) = card else {
+            return Action::Allow;
+        };
+        let name = self.links.at(index).name();
+        let attempt = Attempt {
+            protocol,
+            from,
+            to,
+            card: &name,
+        };
+        self.firewall.decide(attempt, now)
     }
 
     fn receive_icmp(&mut self, packet: &Packet, message: &[u8], now: u64) {
@@ -370,6 +422,15 @@ fn with_network<T>(f: impl FnOnce(&mut Network, u64) -> T) -> T {
         wake();
     }
     result
+}
+
+/// Gives the firewall other rules, see `firewall`. Returns whether the text was understood.
+pub fn set_firewall(text: &str) -> bool {
+    let Some(plan) = Plan::parse(text) else {
+        return false;
+    };
+    with_network(|network, _| network.firewall.change(plan));
+    true
 }
 
 /// Lets the network thread look at the card and the time. Interrupts may call this.

@@ -7,7 +7,7 @@ use alloc::{
 use core::{
     mem::ManuallyDrop,
     ops::Range,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 use super::MmapError;
@@ -24,7 +24,10 @@ use crate::{
         paging::PagingError,
     },
     sched::{self, Event},
-    security::sandbox::{self, Place as SandboxPlace, SandboxId},
+    security::{
+        Credentials,
+        sandbox::{self, Place as SandboxPlace, SandboxId},
+    },
     signal::Signal,
     sync::mutex::{Mutex, Rank},
 };
@@ -35,6 +38,9 @@ pub struct Memory {
     space: Mutex<ManuallyDrop<AddressSpace>>,
     /// How many processes run in it.
     processes: AtomicUsize,
+    /// Stands for the user and the sandbox of the program. A processor that goes from one to
+    /// another forgets what it has learned about jumps.
+    domain: AtomicU64,
 }
 
 impl Drop for Memory {
@@ -93,7 +99,22 @@ impl Memory {
             root: space.p4_phys(),
             space: Mutex::new(Rank::AddressSpace, ManuallyDrop::new(space)),
             processes: AtomicUsize::new(1),
+            domain: AtomicU64::new(1),
         })
+    }
+
+    /// Notes for whom the program runs, before it does.
+    pub fn belong_to(&self, credentials: &Credentials) {
+        let sandbox = credentials
+            .sandbox
+            .map_or(0, |sandbox| sandbox.place() as u64 + 1);
+        let domain = sandbox << 33 | u64::from(credentials.euid) << 1 | 1;
+        self.domain.store(domain, Ordering::Relaxed);
+    }
+
+    /// Never 0.
+    pub fn domain(&self) -> u64 {
+        self.domain.load(Ordering::Relaxed)
     }
 
     /// New pages count for a sandbox from now on, if only one process has this memory.
@@ -124,11 +145,19 @@ impl Memory {
     /// A copy for a new process. If there is no memory for it, no other program has to end,
     /// because this one can be told.
     pub fn copy(&self) -> Result<Arc<Self>, PagingError> {
-        let mut patience = Patience::default();
+        // Its page tables alone can need more than what is enough otherwise.
+        let mut patience = Patience {
+            needed: self.resident_pages() / 256,
+            ..Patience::default()
+        };
         loop {
             let copy = self.space.lock().copy();
             match copy {
-                Ok(space) => return Ok(Self::new(space)),
+                Ok(space) => {
+                    let copy = Self::new(space);
+                    copy.domain.store(self.domain(), Ordering::Relaxed);
+                    return Ok(copy);
+                }
                 Err(PagingError::OutOfFrames) if patience.try_again() => {}
                 Err(err) => return Err(err),
             }
@@ -263,6 +292,8 @@ const ENOUGH: usize = 128;
 /// Tries to get memory for a thread again and again when it is short.
 #[derive(Default)]
 struct Patience {
+    /// How many pages it wants at once, besides the usual ones.
+    needed: usize,
     tries: usize,
     waits: usize,
     forced: usize,
@@ -275,7 +306,7 @@ impl Patience {
         if self.tries > MAX_TRIES {
             return false;
         }
-        if make_room() {
+        if make_room(self.needed) {
             return true;
         }
         self.waits += 1;
@@ -298,31 +329,32 @@ impl Patience {
 }
 
 /// Frees memory when nothing is left that can simply go: programs lose the pages of files,
-/// and what they changed is written. Returns whether there is memory now.
-pub fn make_room() -> bool {
+/// and what they changed is written. Returns whether there is memory now, for `needed` pages and
+/// some more.
+pub fn make_room(needed: usize) -> bool {
     static LOCK: Mutex<()> = Mutex::new(Rank::Shortage, ());
 
     let release = || {
         for memory in super::memories() {
             memory.space.lock().release_files();
         }
-        page_cache::reclaim(2 * ENOUGH)
+        page_cache::reclaim(2 * (ENOUGH + needed))
     };
     // Whoever had the lock before has often freed enough for all.
     let _guard = LOCK.lock();
-    if has_enough() {
+    if has_enough(needed) {
         return true;
     }
     // With only a few pages, the programs would lose at once what they need next.
     let has_changes = || page_cache::stats().dirty > 0 || fs::waiting_pages() > 0;
-    if release() < 2 * ENOUGH && has_changes() && fs::write_changes().is_ok() {
+    if release() < 2 * (ENOUGH + needed) && has_changes() && fs::write_changes().is_ok() {
         release();
     }
-    has_enough()
+    has_enough(needed)
 }
 
-fn has_enough() -> bool {
-    frame_allocator::stats().free_frames >= ENOUGH
+fn has_enough(needed: usize) -> bool {
+    frame_allocator::stats().free_frames >= ENOUGH + needed
 }
 
 /// Ends the program that has the most memory, and waits until that is free. It is most
@@ -344,7 +376,7 @@ fn end_largest() -> bool {
             now < *limit && memory.is_some_and(|memory| memory.resident_pages() > 0)
         });
         // Only now, because looking at its memory waits until that is free.
-        if has_enough() {
+        if has_enough(0) {
             return true;
         }
         if !is_going {
@@ -542,7 +574,7 @@ pub fn mremap(addr: usize, len: usize, new_len: usize, target: Target) -> Result
             Ok(addr) => return Ok(addr),
             Err(RemapError::NoMapping) => return Err(MmapError::NoMapping),
             Err(RemapError::Paging(PagingError::OutOfFrames))
-                if !has_enough() && patience.try_again() => {}
+                if !has_enough(0) && patience.try_again() => {}
             Err(RemapError::Paging(err)) => return Err(err.into()),
         }
     }

@@ -13,7 +13,7 @@ use core::{
 };
 
 use super::address_space::{self, UserAccess};
-use crate::{process::Unusable, sched};
+use crate::{arch::x86_64::speculation, process::Unusable, sched};
 
 const CR4_UMIP: u64 = 1 << 11;
 const CR4_SMEP: u64 = 1 << 20;
@@ -120,6 +120,7 @@ pub fn after_fault() -> u64 {
 /// The memory at one of the two pointers belongs to the program, and was checked to
 /// be in its part of the address space.
 unsafe fn copy(target: *mut u8, source: *const u8, len: usize) -> UserResult<()> {
+    speculation::barrier();
     permit();
     // SAFETY: the caller passes one pointer to kernel memory of this size. Faults at
     // the other one end the copy.

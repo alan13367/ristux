@@ -570,13 +570,21 @@ impl TcpStack {
             Some(id) if segment.is_syn && segment.ack.is_none() && !segment.is_reset => {
                 self.receive_request(id, route, segment, now);
             }
-            _ => {
-                if self.refusals.len() < MAX_REFUSALS
-                    && let Some(refusal) = segment.refusal()
-                {
-                    self.refusals.push((route, refusal));
-                }
-            }
+            _ => self.refuse(route, segment),
+        }
+    }
+
+    /// Whether there is a connection between these two.
+    pub fn has(&self, route: Route) -> bool {
+        self.routes.contains_key(&route)
+    }
+
+    /// Answers that nobody listens.
+    pub fn refuse(&mut self, route: Route, segment: &Segment) {
+        if self.refusals.len() < MAX_REFUSALS
+            && let Some(refusal) = segment.refusal()
+        {
+            self.refusals.push((route, refusal));
         }
     }
 

@@ -26,22 +26,38 @@ SECTIONS
 
     .text ALIGN(4K) : AT(ADDR(.text) - 0xffffffff80000000)
     {
+        __entry_code_start = .;
+        *(.text.entry)
+        . = ALIGN(4K);
+        __entry_code_end = .;
         *(.text .text.*)
+        . = ALIGN(4K);
     }
+    __kernel_code_end = .;
 
     .rodata ALIGN(4K) : AT(ADDR(.rodata) - 0xffffffff80000000)
     {
         *(.rodata .rodata.*)
+        . = ALIGN(4K);
     }
+    __kernel_constants_end = .;
 
     .data ALIGN(4K) : AT(ADDR(.data) - 0xffffffff80000000)
     {
+        __entry_data_start = .;
+        *(.data.entry)
+        . = ALIGN(4K);
+        __entry_data_end = .;
         *(.data .data.*)
         *(.got .got.*)
     }
 
     .bss ALIGN(64K) : AT(ADDR(.bss) - 0xffffffff80000000)
     {
+        __entry_stacks_start = .;
+        *(.bss.entry)
+        . = ALIGN(4K);
+        __entry_stacks_end = .;
         *(COMMON)
         *(.bss .bss.*)
     }

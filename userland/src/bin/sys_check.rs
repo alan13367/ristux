@@ -3068,6 +3068,7 @@ fn process_files(checks: &mut Checks) {
         "a processor",
         names.contains("model name\t: ") && names.contains(" sse2 "),
     );
+    checks.that("its flaws", names.contains("\nbugs\t\t:"));
     checks.that("mounts", text("/proc/mounts").contains(" /proc proc "));
     let file = open("/proc/uptime", READ_WRITE);
     checks.that("cannot be changed", sys::write(file, b"1") < 0);

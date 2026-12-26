@@ -9,6 +9,7 @@ mod broken;
 mod crashes;
 mod files;
 mod filters;
+mod handle;
 mod identity;
 mod image;
 mod limits;
@@ -42,6 +43,7 @@ pub use broken::{BREAK_CALL, break_call, is_broken};
 pub use crashes::{crashes, remember_crash};
 pub use files::*;
 pub use filters::*;
+pub use handle::ProcessHandle;
 pub use identity::*;
 use image::Program;
 pub use image::{ExecError, MAX_ARGUMENT_BYTES, NO_THREAD_DATA, SIGNAL_RESTORER, Start};
@@ -356,6 +358,7 @@ impl ProcessTable {
         let reason = process.ending.unwrap_or(ExitReason::Exited(0));
         process.state = ProcessState::Zombie(reason);
         let parent = process.parent;
+        sched::notify(Event::Ended(pid));
         self.leave_sandbox(&self.processes[index]);
         let is_forgotten = parent
             .and_then(|parent| self.get(parent))

@@ -5,12 +5,10 @@ use core::{arch::x86_64::__cpuid, ops::Range};
 
 use super::{Memory, Unusable, limits::Limits};
 use crate::{
-    entropy,
+    boot_config, entropy,
     fs::{self, At, MappedFile, VfsError},
     memory::{
-        address_space::{
-            AddressSpace, Backing, MMAP_START, USER_STACK_TOP, UserAccess, UserProtection,
-        },
+        address_space::{AddressSpace, Backing, MMAP_START, UserAccess, UserProtection},
         frame_allocator::FRAME_SIZE,
         paging::{self, PagingError},
     },
@@ -225,7 +223,14 @@ pub fn load(
     credentials.sgid = credentials.egid;
 
     let memory = Memory::new(AddressSpace::new().map_err(|_| ExecError::OutOfMemory)?);
-    memory.change(|space| space.limits = limits.memory());
+    memory.change(|space| {
+        space.limits = limits.memory();
+        // As on Linux, one can turn this off for looking for errors.
+        if !boot_config::contains("norandmaps") {
+            space.randomize();
+        }
+    });
+    memory.belong_to(&credentials);
     if let Some(sandbox) = credentials.sandbox {
         memory.join(sandbox.place());
     }
@@ -356,7 +361,10 @@ fn fill(memory: &Memory, file: &Arc<MappedFile>, given: &Given) -> Result<Start,
     let is_movable = headers.header.is_movable;
     let is_for_linux = is_movable || interpreter.is_some() || range.start < FIRST_OWN_ADDRESS;
     memory.change(|space| space.allows_new_code = is_for_linux);
-    let base = if is_movable { MOVABLE_PROGRAM } else { 0 };
+    let base = match is_movable {
+        true => memory.change(|space| space.program_base(MOVABLE_PROGRAM)),
+        false => 0,
+    };
     let (end, table) = headers.load(memory, file, base, MMAP_START)?;
     memory.change(|space| space.start_heap_after(end));
 
@@ -516,9 +524,10 @@ fn set_up_stack(memory: &Memory, given: &Given, facts: &Facts) -> Result<StackSe
     if bytes > MAX_ARGUMENT_BYTES.min(given.stack_len / 4) {
         return Err(ExecError::TooManyArguments);
     }
-    memory.change(|space| space.map_stack(given.stack_len))?;
-
-    let mut sp = USER_STACK_TOP;
+    let mut sp = memory.change(|space| {
+        space.map_stack(given.stack_len)?;
+        Ok::<_, PagingError>(space.first_stack_pointer())
+    })?;
     let path = push_stack_string(memory, &mut sp, given.place.path)?;
     let platform = push_stack_string(memory, &mut sp, "x86_64")?;
     let mut random = [0; 16];

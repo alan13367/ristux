@@ -5,7 +5,7 @@ use core::fmt::Write;
 
 use super::{Content, FIRST_ENTRY, Ino, ROOT};
 use crate::{
-    arch::x86_64::{processor, tsc},
+    arch::x86_64::{processor, speculation, tsc},
     config, process, sched, storage,
 };
 
@@ -86,6 +86,7 @@ pub const ENTRIES: &[Entry] = &[
     Entry::directory_in("", "net"),
     Entry::text("net", "arp", crate::net::report::neighbors),
     Entry::text("net", "dev", crate::net::report::interfaces),
+    Entry::text("net", "firewall", crate::net::report::firewall),
     Entry::text("net", "pnp", crate::net::report::resolver),
     Entry::text("net", "route", crate::net::report::routes),
     Entry::text("net", "sockets", crate::net::report::sockets),
@@ -193,6 +194,7 @@ fn cpuinfo() -> String {
              cpuid level\t: {}\n\
              wp\t\t: yes\n\
              flags\t\t: {}\n\
+             bugs\t\t: {}\n\
              bogomips\t: {megahertz}\n\
              clflush size\t: {}\n\
              address sizes\t: {} bits physical, {} bits virtual\n\n",
@@ -203,6 +205,7 @@ fn cpuinfo() -> String {
             processor.stepping,
             processor.highest_leaf,
             processor.features,
+            speculation::flaw_names(),
             processor.cache_line,
             processor.physical_bits,
             processor.virtual_bits,
@@ -237,7 +240,7 @@ fn meminfo() -> String {
         ("SwapTotal", 0),
         ("SwapFree", 0),
         ("Dirty", kib(stats.cache.dirty)),
-        ("Writeback", 0),
+        ("Writeback", kib(crate::fs::waiting_pages())),
         ("Shmem", 0),
         ("Slab", heap),
         ("SReclaimable", 0),

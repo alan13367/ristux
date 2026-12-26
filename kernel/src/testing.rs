@@ -26,6 +26,14 @@ fn run() {
     );
     ensure(stats.heap.used_bytes > 0, "heap self-test did not allocate");
     ensure(
+        crate::arch::x86_64::speculation::self_test(),
+        "limits for guesses of the processor are wrong",
+    );
+    ensure(
+        memory::paging::is_protected(),
+        "memory of the kernel can be both written and run",
+    );
+    ensure(
         crate::drivers::usb::self_test(),
         "USB self-test failed: input reports or network blocks",
     );

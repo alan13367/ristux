@@ -421,7 +421,7 @@ fn with_free_blocks<T>(mut f: impl FnMut(&mut Vfs) -> FsResult<T>) -> FsResult<T
         });
         match result {
             // What waits for the disk may have all of it.
-            Err(VfsError::OutOfMemory) if tries < MOST_TRIES && process::make_room() => tries += 1,
+            Err(VfsError::OutOfMemory) if tries < MOST_TRIES && process::make_room(0) => tries += 1,
             _ => break (result, may_repeat),
         }
     };

@@ -52,10 +52,26 @@ pub enum OwnStack {
 }
 
 const OWN_STACKS: usize = 3;
+#[unsafe(link_section = ".bss.entry")]
 static mut STACKS: [[Stack; OWN_STACKS]; MAX_CPUS] =
     [const { [const { Stack([0; STACK_SIZE]) }; OWN_STACKS] }; MAX_CPUS];
+#[unsafe(link_section = ".data.entry")]
 static mut CPU_TSS: [TaskStateSegment; MAX_CPUS] = [const { TaskStateSegment::new() }; MAX_CPUS];
+#[unsafe(link_section = ".data.entry")]
 static mut CPU_GDT: [[u64; 7]; MAX_CPUS] = [[0; 7]; MAX_CPUS];
+
+/// What interrupts of a program use until the page tables of the kernel are loaded.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct EntryStack([u8; 256]);
+
+#[unsafe(link_section = ".bss.entry")]
+static mut ENTRY_STACKS: [EntryStack; MAX_CPUS] = [EntryStack([0; 256]); MAX_CPUS];
+
+pub fn entry_stack(cpu_id: usize) -> usize {
+    // SAFETY: only the address is taken.
+    unsafe { ptr::addr_of!(ENTRY_STACKS[cpu_id]) as usize + mem::size_of::<EntryStack>() }
+}
 
 pub fn init() {
     init_cpu(0);

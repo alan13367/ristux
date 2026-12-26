@@ -17,9 +17,12 @@ const USER_INTERRUPT_GATE: u16 = 0xee00;
 /// Trap, interrupt, direction, I/O privilege, nested task, and alignment check.
 const SYSCALL_CLEARED_FLAGS: u64 = 0x4_7700;
 
+// All of this is also in the page tables with which programs run on processors with Meltdown, see
+// `paging::isolate`. Until the kernel has loaded its own, it can only use `sched::Cpu`, the stack
+// for entries, and what the processor itself needs. Offsets in `gs` are those of `sched::Cpu`.
 global_asm!(
     r#"
-.text
+.section .text.entry, "ax"
 .macro push_registers
     push r15
     push r14
@@ -57,13 +60,50 @@ global_asm!(
     add rsp, 8                       // the error code
 .endm
 
+// Goes from the small stack for entries to the one of the thread, with the page tables of the
+// kernel. An error code is on the stack.
+.macro leave_entry_stack
+    push rax
+    mov rax, gs:[24]
+    mov cr3, rax
+    mov rax, rsp
+    mov rsp, gs:[16]
+    push qword ptr [rax + 48]        // ss
+    push qword ptr [rax + 40]        // rsp
+    push qword ptr [rax + 32]        // rflags
+    push qword ptr [rax + 24]        // cs
+    push qword ptr [rax + 16]        // rip
+    push qword ptr [rax + 8]         // error code
+    mov rax, [rax]
+.endm
+
+// Makes the processor forget where jumps went that the program has done, on those that have to be
+// told each time. The registers are saved already.
+.macro distrust_jumps
+    test byte ptr [rip + distrusts_each_time], 1
+    jz 8f
+    mov ecx, 0x48                    // IA32_SPEC_CTRL
+    mov eax, 1
+    xor edx, edx
+    wrmsr
+8:
+.endm
+
 // The stack already holds an error code. The registers on it form a `TrapFrame`.
 .macro enter_kernel dispatch
     test byte ptr [rsp + 16], 3      // cs: did this interrupt a program?
     jz 1f
     swapgs
+    cmp qword ptr gs:[32], 0
+    je 1f
+    leave_entry_stack
 1:
+    lfence                           // no guess about `gs` goes further
     push_registers
+    test byte ptr [rsp + 136], 3
+    jz 1f
+    distrust_jumps
+1:
     pushfq                           // clears the direction and alignment flags;
     and dword ptr [rsp], ~0x40400    // the latter would allow access to programs
     popfq
@@ -84,22 +124,39 @@ global_asm!(
     jz 1f
     // A program was interrupted, so its thread can go on on its own kernel stack.
     swapgs
+    cmp qword ptr gs:[32], 0
+    je 4f
+    mov rsi, gs:[24]
+    mov cr3, rsi
+4:
+    lfence
     mov rsi, rsp
     mov rsp, gs:[16]
     sub rsp, 168                     // the size of a `TrapFrame`
     mov rdi, rsp
     mov ecx, 21
     rep movsq
+    distrust_jumps
     xor ebx, ebx
+    xor r12d, r12d
     jmp 2f
 1:  // Addresses of the kernel are in the upper half.
     mov ecx, 0xc0000101
     rdmsr
     xor ebx, ebx
     test edx, edx
-    js 2f
+    js 5f
     swapgs
     mov ebx, 1
+5:
+    lfence
+    // The page tables can be those of the program as well.
+    xor r12d, r12d
+    cmp qword ptr gs:[32], 0
+    je 2f
+    mov r12, cr3
+    mov rcx, gs:[24]
+    mov cr3, rcx
 2:
     pushfq
     and dword ptr [rsp], ~0x40400
@@ -110,6 +167,10 @@ global_asm!(
     add rsp, 8
     test byte ptr [rsp + 136], 3
     jnz return_to_user
+    test r12, r12
+    jz 6f
+    mov cr3, r12
+6:
     test ebx, ebx
     jz 3f
     swapgs
@@ -132,14 +193,52 @@ return_to_user:
     sub rsp, 8
     call before_return_to_user
     add rsp, 8
+    test byte ptr [rip + distrusts_each_time], 1
+    jz 1f
+    mov ecx, 0x48
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+1:
     pop_registers
+    // What follows only touches what the program knows.
+    test byte ptr [rip + clears_buffers], 1
+    jz 2f
+    verw word ptr [rip + buffer_selector]
+2:
+    cmp qword ptr gs:[32], 0
+    jne 3f
     swapgs
     iretq
+3:
+    mov gs:[40], rax
+    mov rax, rsp
+    mov rsp, gs:[48]
+    push qword ptr [rax + 32]        // ss
+    push qword ptr [rax + 24]        // rsp
+    push qword ptr [rax + 16]        // rflags
+    push qword ptr [rax + 8]         // cs
+    push qword ptr [rax]             // rip
+    push qword ptr gs:[40]
+    mov rax, gs:[32]
+    mov cr3, rax
+    pop rax
+    swapgs
+    iretq
+
+.balign 8
+buffer_selector:
+    .word 0x10                       // any segment that can be written
 
 .global linux_syscall_entry
 linux_syscall_entry:
     swapgs
     mov gs:[8], rsp                  // see `sched::Cpu`
+    cmp qword ptr gs:[32], 0
+    je 1f
+    mov rsp, gs:[24]
+    mov cr3, rsp
+1:
     mov rsp, gs:[16]
     push 0x2b                        // ss
     push qword ptr gs:[8]            // rsp
@@ -148,6 +247,7 @@ linux_syscall_entry:
     push rcx                         // rip
     push 0                           // error code
     push_registers
+    distrust_jumps
     mov rdi, rsp
     sub rsp, 8
     call linux_syscall_dispatch_frame
@@ -279,6 +379,8 @@ reschedule_interrupt_stub:
 halt_interrupt_stub:
     push 0
     enter_kernel halt_interrupt_dispatch
+
+.text                                // for the assembly code of other modules
 "#
 );
 
@@ -436,6 +538,7 @@ impl TrapFrame {
     }
 }
 
+#[unsafe(link_section = ".data.entry")]
 static mut IDT: InterruptDescriptorTable = InterruptDescriptorTable::new();
 
 pub fn init() {

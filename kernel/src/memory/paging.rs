@@ -2,7 +2,7 @@ use core::{
     fmt,
     ops::Range,
     ptr,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use super::frame_allocator::{self, FRAME_SIZE, Frame};
@@ -50,7 +50,26 @@ pub struct PageTable {
 
 unsafe extern "C" {
     static mut boot_p4_table: PageTable;
+    /// What the other CPUs put into `IA32_EFER` when they start.
+    static mut ap_efer_bits: u32;
+    // Places in the image of the kernel; see `linker.ld`.
+    static __kernel_start: u8;
+    static __kernel_code_end: u8;
+    static __kernel_constants_end: u8;
+    static __entry_code_start: u8;
+    static __entry_code_end: u8;
+    static __entry_data_start: u8;
+    static __entry_data_end: u8;
+    static __entry_stacks_start: u8;
+    static __entry_stacks_end: u8;
 }
+
+/// The entry for the image of the kernel in the page tables of programs, or 0 if these have all
+/// of the kernel.
+static ENTRY_TABLES: AtomicU64 = AtomicU64::new(0);
+/// The place in the first table of a program where the address of the other one is, with which it
+/// runs. The processor takes it for something that does not exist.
+const USER_ROOT_SLOT: usize = 300;
 
 #[derive(Clone, Copy)]
 pub struct PageFlags(u64);
@@ -166,6 +185,146 @@ pub fn init_physmap(limit: usize) {
     );
 }
 
+/// Lets nobody write to the code and the constants of the kernel, and nobody run anything but the
+/// code. Before, all memory allows both. Runs on the first CPU, before there are others.
+pub fn protect_kernel() {
+    let code = ptr::addr_of!(__kernel_start) as usize..ptr::addr_of!(__kernel_code_end) as usize;
+    let end = ptr::addr_of!(__kernel_constants_end) as usize;
+    let fixed = virt_to_phys(code.start)..virt_to_phys(end);
+    // SAFETY: nothing writes to these, and only the code is run.
+    unsafe {
+        // The other CPUs start at a low address, whose tables are the same until now.
+        let p4 = boot_root_table();
+        let p3 = next_table(p4, &mut (*p4).entries[0]).expect("mapped before");
+        let shared = next_table(p4, &mut (*p3).entries[0]).expect("mapped before");
+        let own = frame_allocator::allocate_frame().expect("memory for page tables");
+        ptr::copy_nonoverlapping(shared, phys_to_virt(own.start) as *mut PageTable, 1);
+        (*p3).entries[0] = own.start as u64 | PRESENT | WRITABLE;
+
+        restrict_large(KERNEL_HIGH_BASE, 2 * GIB, &fixed);
+        restrict_large(PHYSMAP_BASE, physical_end(), &fixed);
+        for virt in (code.start..end).step_by(FRAME_SIZE) {
+            let flags = if code.contains(&virt) {
+                0
+            } else {
+                nx_bit(false)
+            };
+            let phys = virt_to_phys(virt);
+            for (virt, flags) in [(virt, flags), (phys_to_virt(phys), nx_bit(false))] {
+                let entry = get_pte_mut(boot_root_table(), virt).expect("split before");
+                *entry = phys as u64 | PRESENT | flags;
+            }
+        }
+    }
+    flush_all();
+}
+
+/// Makes a range of large pages data, and small pages of those that `fixed` is in.
+unsafe fn restrict_large(base: usize, len: usize, fixed: &Range<usize>) {
+    const LARGE: usize = 2 << 20;
+    let touches = |start: usize, len| start < fixed.end && fixed.start < start + len;
+    let p4 = boot_root_table();
+    // SAFETY: the tables belong to the kernel, and no other CPU runs.
+    unsafe {
+        let p3 = next_table(p4, &mut (*p4).entries[p4_index(base)]).expect("mapped before");
+        for phys in (0..len).step_by(GIB) {
+            let p3_entry = &mut (*p3).entries[p3_index(base + phys)];
+            if *p3_entry & HUGE_PAGE != 0 {
+                if !touches(phys, GIB) {
+                    *p3_entry |= nx_bit(false);
+                    continue;
+                }
+                split_p3_huge_page(p3_entry).expect("memory for page tables");
+            }
+            let p2 = next_table(p4, p3_entry).expect("mapped before");
+            for (slot, p2_entry) in (*p2).entries.iter_mut().enumerate() {
+                *p2_entry |= nx_bit(false);
+                if touches(phys + slot * LARGE, LARGE) {
+                    split_p2_huge_page(p2_entry, false).expect("memory for page tables");
+                }
+            }
+        }
+    }
+}
+
+/// Gives programs page tables without the kernel from now on, except for the few pages that a
+/// processor needs to get there. Some can guess what is in memory that a program may not read, as
+/// long as it has an address (Meltdown). Runs before there are programs.
+pub fn isolate() {
+    let frame = || {
+        let frame = frame_allocator::allocate_frame().expect("memory for page tables");
+        let table = phys_to_virt(frame.start) as *mut PageTable;
+        // SAFETY: the frame is new.
+        unsafe { ptr::write_bytes(table as *mut u8, 0, FRAME_SIZE) };
+        table
+    };
+    let range = |start: *const u8, end: *const u8| start as usize..end as usize;
+    let data = PageFlags::kernel_data();
+    let root = frame();
+    for (pages, flags) in [
+        (
+            range(&raw const __entry_code_start, &raw const __entry_code_end),
+            PageFlags(PRESENT),
+        ),
+        (
+            range(&raw const __entry_data_start, &raw const __entry_data_end),
+            data,
+        ),
+        (
+            range(
+                &raw const __entry_stacks_start,
+                &raw const __entry_stacks_end,
+            ),
+            data,
+        ),
+    ] {
+        for virt in pages.step_by(FRAME_SIZE) {
+            // SAFETY: nobody uses these tables yet.
+            unsafe { map_page_at(root, virt, virt_to_phys(virt), flags) }
+                .expect("cannot map the entry of the kernel");
+        }
+    }
+    // SAFETY: as above.
+    let entry = unsafe { (*root).entries[p4_index(KERNEL_HIGH_BASE)] };
+    ENTRY_TABLES.store(entry, Ordering::Relaxed);
+}
+
+/// Whether programs run with page tables of their own.
+pub fn is_isolated() -> bool {
+    ENTRY_TABLES.load(Ordering::Relaxed) != 0
+}
+
+/// Whether no page of the kernel can be both written and run.
+pub fn is_protected() -> bool {
+    /// `level` is 1 for the tables that lead to pages.
+    unsafe fn is_fine(entry: u64, level: usize) -> bool {
+        if entry & PRESENT == 0 {
+            return true;
+        }
+        if level == 0 || entry & HUGE_PAGE != 0 {
+            return entry & WRITABLE == 0 || entry & NX != 0;
+        }
+        let table = phys_to_virt((entry & ADDR_MASK) as usize) as *const PageTable;
+        // SAFETY: tables of the kernel are never freed.
+        unsafe {
+            let entries = &(*table).entries;
+            entries.iter().all(|entry| is_fine(*entry, level - 1))
+        }
+    }
+    // SAFETY: as above.
+    let entries = unsafe { &(&(*boot_root_table()).entries)[KERNEL_P4_START..] };
+    !nx_enabled() || entries.iter().all(|entry| unsafe { is_fine(*entry, 3) })
+}
+
+/// Removes the low addresses, which only the start of the CPUs needs. A null pointer in the kernel
+/// is an error from now on, also where no program is.
+pub fn forget_low_addresses() {
+    // SAFETY: everything else uses the high ones.
+    unsafe { (&mut (*boot_root_table()).entries)[..KERNEL_P4_START].fill(0) };
+    crate::sched::flush_others(0);
+    flush_all();
+}
+
 /// Allocates a zeroed page table that is reachable through the boot identity map.
 unsafe fn boot_table_frame() -> *mut PageTable {
     let frame = frame_allocator::allocate_frame().expect("no memory for the physical map");
@@ -206,6 +365,17 @@ pub fn init_cpu() {
     if core::arch::x86_64::__cpuid(1).edx & (1 << 16) != 0 {
         write_msr(IA32_PAT, PAT_LAYOUT);
     }
+    // The kernel cannot write to pages without `WRITABLE` either.
+    // SAFETY: all that is written has this flag.
+    unsafe {
+        core::arch::asm!(
+            "mov {0}, cr0",
+            "or {0}, 1 << 16",
+            "mov cr0, {0}",
+            out(reg) _,
+            options(nostack)
+        );
+    }
     super::uaccess::init_cpu();
 }
 
@@ -240,6 +410,11 @@ fn enable_nx_if_supported() -> bool {
     let efer = read_msr(IA32_EFER);
     write_msr(IA32_EFER, efer | EFER_NXE);
     NX_ENABLED.store(true, Ordering::Relaxed);
+    // SAFETY: all CPUs store the same, and only those that start later read it.
+    unsafe {
+        let bits = (ptr::addr_of_mut!(ap_efer_bits) as usize + KERNEL_HIGH_BASE) as *mut u32;
+        ptr::write_volatile(bits, EFER_NXE as u32);
+    }
     true
 }
 
@@ -322,8 +497,8 @@ pub unsafe fn switch_cr3(p4_phys: usize) {
 }
 
 /// Uses other page tables, unless they are in use already. 0 stands for those of the
-/// kernel alone.
-pub unsafe fn load_root(root: usize) {
+/// kernel alone. Returns their address, and that of the tables for the program or 0.
+pub unsafe fn load_root(root: usize) -> (usize, usize) {
     let root = match root {
         0 => virt_to_phys(boot_root_table() as usize),
         root => root,
@@ -334,7 +509,14 @@ pub unsafe fn load_root(root: usize) {
         if current != root {
             switch_cr3(root);
         }
+        (root, user_root(phys_to_virt(root) as *const PageTable))
     }
+}
+
+/// The address of the tables with which a program runs, or 0 if they are the same.
+unsafe fn user_root(p4: *const PageTable) -> usize {
+    // SAFETY: the table is valid.
+    unsafe { (*p4).entries[USER_ROOT_SLOT] as usize }
 }
 
 pub unsafe fn map_page(virt: usize, phys: usize, flags: PageFlags) -> Result<(), PagingError> {
@@ -349,6 +531,17 @@ pub unsafe fn map_page_at(
 ) -> Result<(), PagingError> {
     let is_user = p4_index(virt) < KERNEL_P4_START;
     let p3 = unsafe { next_table_or_create(p4, &mut (*p4).entries[p4_index(virt)], is_user)? };
+    if is_user {
+        // Both share all other tables.
+        // SAFETY: the tables of the program are valid.
+        unsafe {
+            let user = user_root(p4);
+            if user != 0 {
+                let user = phys_to_virt(user) as *mut PageTable;
+                (*user).entries[p4_index(virt)] = (*p4).entries[p4_index(virt)];
+            }
+        }
+    }
     let p2 = unsafe { next_table_or_create(p4, &mut (*p3).entries[p3_index(virt)], is_user)? };
     let p2_entry = unsafe { &mut (*p2).entries[p2_index(virt)] };
     if *p2_entry & HUGE_PAGE != 0 {
@@ -435,6 +628,17 @@ pub unsafe fn create_p4_table() -> Result<Frame, PagingError> {
         for index in KERNEL_P4_START..ENTRY_COUNT {
             (*p4).entries[index] = (*boot).entries[index];
         }
+        let entry_tables = ENTRY_TABLES.load(Ordering::Relaxed);
+        if entry_tables != 0 {
+            let Some(frame) = frame_allocator::allocate_frame() else {
+                frame_allocator::free_frame(p4_frame);
+                return Err(PagingError::OutOfFrames);
+            };
+            let user = phys_to_virt(frame.start) as *mut PageTable;
+            ptr::write_bytes(user as *mut u8, 0, FRAME_SIZE);
+            (*user).entries[p4_index(KERNEL_HIGH_BASE)] = entry_tables;
+            (*p4).entries[USER_ROOT_SLOT] = frame.start as u64;
+        }
 
         Ok(p4_frame)
     }
@@ -450,6 +654,12 @@ pub unsafe fn free_user_page_tables(p4: *mut PageTable) {
     unsafe {
         for entry in &mut (&mut (*p4).entries)[..KERNEL_P4_START] {
             free_tables(entry, 3);
+        }
+        let user = core::mem::take(&mut (*p4).entries[USER_ROOT_SLOT]);
+        if user != 0 {
+            frame_allocator::free_frame(Frame {
+                start: user as usize,
+            });
         }
     }
 }
@@ -606,6 +816,21 @@ fn physmap_self_test() {
 /// what a program may do.
 const fn table_flags(is_user: bool) -> u64 {
     if is_user { USER } else { 0 }
+}
+
+unsafe fn split_p3_huge_page(entry: &mut u64) -> Result<(), PagingError> {
+    let frame = frame_allocator::allocate_frame().ok_or(PagingError::OutOfFrames)?;
+    let start = *entry & ADDR_MASK;
+    let flags = *entry & !ADDR_MASK;
+    // SAFETY: the frame is new, and means the same as the entry before.
+    unsafe {
+        let p2 = phys_to_virt(frame.start) as *mut PageTable;
+        for (index, entry) in (*p2).entries.iter_mut().enumerate() {
+            *entry = start + (index << 21) as u64 | flags;
+        }
+    }
+    *entry = frame.start as u64 | PRESENT | WRITABLE;
+    Ok(())
 }
 
 unsafe fn split_p2_huge_page(entry: &mut u64, is_user: bool) -> Result<(), PagingError> {

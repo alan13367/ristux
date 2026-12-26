@@ -49,13 +49,20 @@ unsafe extern "C" {
 /// overflow would otherwise corrupt memory mappings unnoticed.
 const BOOT_STACK_CANARY: u64 = 0x5afe_57ac_b007_c0de;
 
+/// Where the mark is. The linker knows a low address, which goes away.
+fn boot_stack_end() -> *mut u64 {
+    (&raw mut boot_stack_bottom).wrapping_byte_add(memory::paging::KERNEL_HIGH_BASE)
+}
+
 fn boot_stack_intact() -> bool {
-    unsafe { core::ptr::read_volatile(&raw const boot_stack_bottom) == BOOT_STACK_CANARY }
+    // SAFETY: the stack is always there.
+    unsafe { core::ptr::read_volatile(boot_stack_end()) == BOOT_STACK_CANARY }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) -> ! {
-    unsafe { core::ptr::write_volatile(&raw mut boot_stack_bottom, BOOT_STACK_CANARY) };
+    // SAFETY: the stack is not that full yet.
+    unsafe { core::ptr::write_volatile(boot_stack_end(), BOOT_STACK_CANARY) };
     log::init();
 
     println!("{}", config::KERNEL_HELLO);
@@ -108,7 +115,10 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
         arch::x86_64::interrupts::timer_ticks()
     );
 
+    memory::paging::protect_kernel();
+    arch::x86_64::speculation::init();
     smp::init();
+    memory::paging::forget_low_addresses();
     testing::run_kernel_self_tests();
     assert!(boot_stack_intact(), "the boot stack overflowed");
 

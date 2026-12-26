@@ -7,6 +7,7 @@ pub mod instructions;
 pub mod interrupts;
 pub mod port;
 pub mod processor;
+pub mod speculation;
 pub mod tsc;
 
 pub fn init() {

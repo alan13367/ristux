@@ -11,7 +11,7 @@ use super::{
 use crate::{
     drivers::{display::Display, input::Reader},
     net::{questions::Questions, socket, unix},
-    process::{Holder, Record, SignalFile},
+    process::{Holder, ProcessHandle, Record, SignalFile},
     sched::Event,
     sound::SoundFile,
 };
@@ -31,6 +31,7 @@ pub enum Special {
     Display(Arc<Display>),
     Sandbox(Arc<Holder>),
     Record(Arc<Record>),
+    Process(Arc<ProcessHandle>),
 }
 
 /// A number for something that threads wait for with `Event::Special`.
@@ -55,7 +56,8 @@ impl Special {
             | Self::Unix(_)
             | Self::Questions(_)
             | Self::Watch(_)
-            | Self::Sandbox(_) => Err(VfsError::Invalid),
+            | Self::Sandbox(_)
+            | Self::Process(_) => Err(VfsError::Invalid),
         }
     }
 
@@ -81,6 +83,7 @@ impl Special {
             Self::Display(display) => display.poll(),
             Self::Sandbox(holder) => holder.poll(),
             Self::Record(record) => record.poll(),
+            Self::Process(process) => process.poll(),
             Self::Watch(watch) => PollReady {
                 read: watch.has_ready(),
                 ..PollReady::default()
@@ -104,6 +107,7 @@ impl Special {
             Self::Watch(watch) => watch.add_events(events),
             Self::Sandbox(holder) => events.push(holder.event()),
             Self::Record(record) => events.push(record.event()),
+            Self::Process(process) => events.push(process.event()),
         }
     }
 

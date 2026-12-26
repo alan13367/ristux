@@ -6,6 +6,7 @@ use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 
 use super::{
     Card, EthernetFrame, Ipv4Addr, MacAddr, Network, SocketAddress, datagram, dhcp,
+    firewall::{self, Plan},
     interface::{Content, Packet, Settings},
     socket::SocketError,
     tcp::segment,
@@ -282,6 +283,47 @@ fn refusals() -> bool {
         && matches!(nobody, Some((Err(SocketError::Unreachable), time)) if is_quick(time))
 }
 
+/// A firewall lets some in, and says no or nothing to the others.
+fn protection() -> bool {
+    let mut wire = Wire::new(Trouble::default());
+    let Some(plan) = Plan::parse("default deny\nallow tcp 80\nreject tcp 81") else {
+        return false;
+    };
+    wire.ends[1].firewall.change(plan);
+    let is_let_in = wire.connect(80).is_some();
+    let mut result = |port| {
+        let to = SocketAddress {
+            ip: address(2),
+            port,
+        };
+        let id = wire.ends[0].tcp.open(None).ok()?;
+        wire.ends[0].tcp.connect(id, address(1), to).ok()?;
+        let mut result = Err(SocketError::WouldBlock);
+        wire.wait(10, |wire| {
+            result = wire.ends[0].tcp.connected(id);
+            result != Err(SocketError::WouldBlock)
+        });
+        Some(result)
+    };
+    let hears_no = result(81) == Some(Err(SocketError::Refused));
+    let hears_nothing = result(82) == Some(Err(SocketError::WouldBlock));
+    // What it begins itself works.
+    wire.ends.swap(0, 1);
+    wire.cables.swap(0, 1);
+    let Ok(id) = wire.ends[0].tcp.open(None) else {
+        return false;
+    };
+    let to = SocketAddress {
+        ip: address(1),
+        port: 9,
+    };
+    let has_begun = wire.ends[0].tcp.connect(id, address(2), to).is_ok();
+    let is_answered = wire.wait(10, |wire| {
+        wire.ends[0].tcp.connected(id) == Err(SocketError::Refused)
+    });
+    is_let_in && hears_no && hears_nothing && has_begun && is_answered
+}
+
 /// The other end disappears in the middle of a connection.
 fn silence() -> bool {
     let mut wire = Wire::new(Trouble::default());
@@ -423,12 +465,14 @@ pub fn run() {
         repeated: 40,
         delayed: 10,
     };
-    let checks: [(&str, fn() -> bool); 6] = [
+    let checks: [(&str, fn() -> bool); 8] = [
         ("segments", segment::self_test),
         ("DHCP", dhcp::self_test),
         ("packets", packets),
         ("several cards", routes),
         ("refused connections", refusals),
+        ("rules of the firewall", firewall::self_test),
+        ("a firewall", protection),
         ("a silent end", silence),
     ];
     for (name, check) in checks {

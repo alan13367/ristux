@@ -74,10 +74,9 @@ matters to some.
 
 | Gap | Weight | What it takes |
 | --- | --- | --- |
-| Addresses are the same in each run | Hurts | Random places for programs, libraries, stacks, and the kernel |
-| Memory of the kernel can be written and run | Hurts | Separate code, constants, and data in the page tables |
-| Nothing against Spectre, Meltdown, and the like | Hurts | Separate page tables on old processors, and barriers. Updates of microcode, too. |
-| No firewall | Hurts | Rules for incoming connections. Nothing listens to others until somebody turns it on. |
+| The kernel and our own programs have fixed addresses | Later | Position-independent programs, and a kernel that moves itself |
+| Two threads of one core can watch each other | Later | Run only programs of one user on a core at a time. The N150 has one thread for each core. |
+| No updates of microcode | Hurts | A package with the files of Intel and AMD, and loading them at the start |
 | Nobody else has looked at the code | Later | A review of the kernel, `sshd`, `seat`, and `sudo` |
 
 ### Network
@@ -93,8 +92,6 @@ matters to some.
 
 | Gap | Weight | What it takes |
 | --- | --- | --- |
-| `cargo test` | Blocks work on Rust projects | Unwinding; see [toolchain.md](toolchain.md) |
-| Crates from crates.io | Blocks work on Rust projects | HTTPS in Cargo, and crates that know the target |
 | Debuggers, `strace`, profilers | Hurts | `ptrace`, and counters of the processor |
 | Containers | Later | Name spaces, or an own `podman` on sandboxes |
 | Missing commands | Later | `zip`, `rsync`, `wget`, `lsof`, `dmesg`, `sysctl`, a full `make`, and others; the shell says what to use instead |
@@ -125,11 +122,11 @@ with a check that can be run.
    checks and repairs of them and of ext2. Reading ext4 and NTFS is not.
    *Check:* files go to and from a computer with Windows on a stick, and pulling it out harms nothing
    that was saved.
-3. **Rust projects.** Unwinding, HTTPS in Cargo, and common crates.
+3. **Rust projects.** Done: unwinding, `cargo test`, HTTPS in Cargo, assembly, and common crates.
    *Check:* Ristux fetches, builds, and tests `ripgrep`, and Yawl fixes a planted bug in a project whose
    tests pass afterwards.
-4. **Protection.** Random addresses, a kernel whose code cannot be changed, measures for processors, a
-   firewall, and then encrypted disks.
+4. **Protection.** Random addresses, a kernel whose code cannot be changed, measures for
+   processors, and a firewall are done. Encrypted disks are next.
 5. **IPv6**, several addresses, and routes.
 6. **The rest of the desktop**, from the table above, and languages.
 7. **Drivers that QEMU cannot test**: the display of Intel, Wi-Fi with its firmware as a package of its

@@ -801,6 +801,55 @@ fn run(path: &str, argument: &str) -> i32 {
     })
 }
 
+const PLACES: &str = "/tmp/mem_check.places";
+
+/// Writes down where the stack, a mapping, and the heap of this program are.
+fn save_places() -> bool {
+    let local = 0;
+    let stack = &raw const local as usize;
+    let area = map_file(-1, PAGE, READ | WRITE, PRIVATE | ANONYMOUS);
+    let heap = sys::brk(0) as usize;
+    let places: Vec<u8> = [stack, area, heap]
+        .into_iter()
+        .flat_map(usize::to_ne_bytes)
+        .collect();
+    let fd = open(PLACES, READ_WRITE | CREATE | TRUNCATE);
+    write_at(fd, &places, 0)
+}
+
+/// Nobody can guess where the parts of a program are.
+fn check_places(checks: &mut Checks) {
+    let mut seen: [Vec<usize>; 3] = Default::default();
+    for _ in 0..8 {
+        checks.is(
+            "a program that says where it is",
+            run("/bin/mem_check", "places") as isize,
+            0,
+        );
+        let fd = open(PLACES, 0);
+        let places = read_at(fd, 0, 24);
+        let _ = sys::close(fd);
+        for (list, place) in seen.iter_mut().zip(places.chunks_exact(8)) {
+            list.push(usize::from_ne_bytes(place.try_into().unwrap()));
+        }
+    }
+    unlink(PLACES);
+    for (what, list) in ["stack", "mapping", "heap"].iter().zip(&mut seen) {
+        list.sort_unstable();
+        let far = list.last().unwrap_or(&0) - list.first().unwrap_or(&0);
+        list.dedup();
+        // One of the heap's 8192 places can come twice, but hardly another one as well.
+        checks.that(
+            &format!("place of the {what}"),
+            list.len() >= 7 && far > 1 << 20,
+        );
+    }
+    let children: Vec<usize> = (0..2)
+        .map(|_| status_of(|| (sys::brk(0) as usize >> 12 & 0x7f) as i32) as usize)
+        .collect();
+    checks.that("a copy has the same places", children[0] == children[1]);
+}
+
 fn check_programs(checks: &mut Checks, place: &str) {
     let path = format!("{place}/mem_check.program");
     let source = open("/bin/mem_check", 0);
@@ -858,16 +907,20 @@ fn check_saving(checks: &mut Checks, fd: i32, len: usize) {
                     put(area + page, old ^ 0x55);
                     put(area + page + 1, change);
                 });
-                if sys::msync(area + start, STEP, 4) != 0 {
-                    return 1;
+                let result = sys::msync(area + start, STEP, 4);
+                if result != 0 {
+                    return -result as i32;
                 }
             }
         }
         0
     };
     let children = [0, 1].map(|half| spawn(|| save(half)));
-    let is_saved = children.map(|child| wait(child, 0).1 == 0) == [true; 2];
-    checks.that("save without room for all of it", is_saved);
+    let results = children.map(|child| wait(child, 0).1);
+    checks.that(
+        &format!("save without room for all of it {results:x?}"),
+        results == [0; 2],
+    );
     let area = map_file(fd, len, READ | WRITE, SHARED);
     let is_right = (0..len).step_by(PAGE).all(|page| {
         let is_zero = get(area + page + 1) == 0;
@@ -963,6 +1016,9 @@ fn check_shortage(checks: &mut Checks, path: &str) {
         .for_each(|index| put(area + index, file_byte(index)));
     let _ = sys::munmap(area, LEN);
     checks.is("nothing is dirty", memory_info("Dirty:") as isize, 0);
+    // What waits for the disk takes memory of its own, which would be free in the middle of this.
+    let _ = sys::sync();
+    checks.is("nothing waits", memory_info("Writeback:") as isize, 0);
     let cached = memory_info("Cached:");
     checks.that("it is in memory", cached >= LEN / 1024);
 
@@ -1214,6 +1270,7 @@ fn main(args: &[&[u8]]) -> i32 {
     // What `check_programs` starts
     match args.get(1).copied() {
         Some(b"quit") => return 42,
+        Some(b"places") => return i32::from(!save_places()),
         Some(b"wait") => {
             let _ = sleep(400);
             return 42;
@@ -1226,6 +1283,7 @@ fn main(args: &[&[u8]]) -> i32 {
         check_allocator,
         check_requests,
         check_mappings,
+        check_places,
         check_amounts,
         check_remapping,
         check_sharing,

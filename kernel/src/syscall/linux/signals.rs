@@ -7,7 +7,8 @@ use crate::{
     arch::x86_64::fpu::FpuState,
     fs::special::Special,
     process::{
-        Action, Cause, ChildChange, Delivery, ExitReason, Pid, SignalFile, SignalStack, WaitStatus,
+        Action, Cause, ChildChange, Delivery, ExitReason, Pid, ProcessHandle, SignalFile,
+        SignalStack, WaitStatus,
     },
     sched::{self, WaitError},
     signal::Signal,
@@ -423,6 +424,45 @@ pub(super) fn kill(pid: i64, signal: u64) -> Result<u64, i64> {
         return Err(EPERM);
     }
     Ok(0)
+}
+
+/// Opens a file that stands for a process.
+pub(super) fn pidfd_open(pid: i32, flags: i32) -> Result<u64, i64> {
+    if pid <= 0 || flags & !(O_NONBLOCK as i32) != 0 {
+        return Err(EINVAL);
+    }
+    let handle = ProcessHandle::new(pid as u64).ok_or(ESRCH)?;
+    let flags = flags | O_CLOEXEC as i32;
+    files::add_special(Special::Process(Arc::new(handle)), flags)
+}
+
+/// The process that a file stands for, unless it is gone.
+pub(super) fn process_of(file: &File) -> Result<Option<process::Pid>, i64> {
+    match file.special() {
+        Some(Special::Process(handle)) => Ok(handle.pid()),
+        _ => Err(EBADF),
+    }
+}
+
+pub(super) fn pidfd_send_signal(
+    fd: usize,
+    signal: u64,
+    info: usize,
+    flags: u32,
+) -> Result<u64, i64> {
+    if flags != 0 {
+        return Err(EINVAL);
+    }
+    if info != 0 {
+        // As with `rt_sigqueueinfo`, the first number has to be the signal.
+        let mut number = [0; 4];
+        uaccess::read_bytes(info, &mut number)?;
+        if u64::from(u32::from_ne_bytes(number)) != signal {
+            return Err(EINVAL);
+        }
+    }
+    let pid = process_of(&files::file(fd)?)?.ok_or(ESRCH)?;
+    kill(pid as i64, signal)
 }
 
 pub(super) fn rt_sigaction(

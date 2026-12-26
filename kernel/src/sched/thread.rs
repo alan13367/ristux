@@ -110,6 +110,8 @@ pub struct Thread {
     mutexes: AtomicU32,
     /// Physical address of the page tables, or 0 for a thread of the kernel.
     pub(super) root: AtomicUsize,
+    /// Whom the program belongs to, as in `Memory::domain`, or 0 for a thread of the kernel.
+    pub(super) domain: AtomicU64,
     memory: SpinLock<Option<Arc<Memory>>>,
     /// Decides about its calls. Changes only with the lock of the process table.
     filter: SpinLock<Option<Arc<Filter>>>,
@@ -175,6 +177,7 @@ impl Thread {
             resume_deadline: AtomicU64::new(0),
             mutexes: AtomicU32::new(0),
             root: AtomicUsize::new(memory.as_ref().map_or(0, |memory| memory.root())),
+            domain: AtomicU64::new(memory.as_ref().map_or(0, |memory| memory.domain())),
             memory: SpinLock::new(memory),
             filter: SpinLock::new(None),
             has_filter: AtomicBool::new(false),
@@ -350,8 +353,10 @@ impl Thread {
 
     pub(super) fn replace_memory(&self, memory: Option<Arc<Memory>>) -> Option<Arc<Memory>> {
         let root = memory.as_ref().map_or(0, |memory| memory.root());
+        let domain = memory.as_ref().map_or(0, |memory| memory.domain());
         let mut current = self.memory.lock();
         self.root.store(root, Ordering::Relaxed);
+        self.domain.store(domain, Ordering::Relaxed);
         core::mem::replace(&mut current, memory)
     }
 

@@ -1150,6 +1150,93 @@ fn waitid(kind: i32, id: isize, options: i32) -> (isize, [i32; 3]) {
     (result, [info[2], info[4], info[6]])
 }
 
+/// Files that stand for a process.
+fn check_handles(checks: &mut Checks) {
+    const HANDLE: i32 = 3;
+    const EXITED: i32 = 4;
+    const NONBLOCK: u32 = 0o4000;
+    const EAGAIN: isize = -11;
+    const EBADF: isize = -9;
+    let is_ready = |fd: isize, timeout| {
+        let mut files = [sys::PollFd {
+            fd: fd as i32,
+            events: 1,
+            revents: 0,
+        }];
+        sys::poll(files.as_mut_ptr(), 1, timeout) == 1 && files[0].revents == 1
+    };
+    let child = spawn(|| {
+        let _ = sleep(100);
+        7
+    });
+    let file = sys::pidfd_open(child, 0);
+    checks.that("a file for a process", file >= 0 && !is_ready(file, 0));
+    checks.is("reading it", sys::read(file as i32, &mut [0; 8]), EINVAL);
+    checks.is(
+        "a signal that does nothing",
+        sys::pidfd_send_signal(file, 0, ptr::null(), 0),
+        0,
+    );
+    let start = micros();
+    checks.that("it tells when the process ends", is_ready(file, 5000));
+    checks.that("and not later", micros() - start < 1_000_000);
+    checks.that(
+        "waiting with it",
+        waitid(HANDLE, file, EXITED) == (0, [1, child as i32, 7]),
+    );
+    checks.that("still ready afterwards", is_ready(file, 0));
+    checks.is(
+        "no signal afterwards",
+        sys::pidfd_send_signal(file, 0, ptr::null(), 0),
+        ESRCH,
+    );
+    checks.is("waiting again", waitid(HANDLE, file, EXITED).0, ECHILD);
+    let _ = sys::close(file as i32);
+
+    let child = spawn(|| {
+        let _ = sleep(10_000);
+        0
+    });
+    let file = sys::pidfd_open(child, NONBLOCK);
+    checks.is("not waiting", waitid(HANDLE, file, EXITED).0, EAGAIN);
+    let mut info = [0; 32];
+    checks.is(
+        "another signal",
+        sys::pidfd_send_signal(file, SIGKILL, &info, 0),
+        EINVAL,
+    );
+    checks.is(
+        "wrong flags",
+        sys::pidfd_send_signal(file, SIGKILL, ptr::null(), 1),
+        EINVAL,
+    );
+    info[0] = SIGKILL.into();
+    checks.is(
+        "a signal",
+        sys::pidfd_send_signal(file, SIGKILL, &info, 0),
+        0,
+    );
+    checks.that(
+        "ended by it",
+        is_ready(file, 5000)
+            && waitid(HANDLE, file, EXITED) == (0, [2, child as i32, SIGKILL.into()]),
+    );
+    let _ = sys::close(file as i32);
+    checks.is("no such process", sys::pidfd_open(99_999, 0), ESRCH);
+    checks.is("no number of a process", sys::pidfd_open(0, 0), EINVAL);
+    checks.is("unknown flags", sys::pidfd_open(1, 1), EINVAL);
+    checks.is(
+        "another file",
+        sys::pidfd_send_signal(1, 0, ptr::null(), 0),
+        EBADF,
+    );
+    checks.is(
+        "waiting with another file",
+        waitid(HANDLE, 1, EXITED).0,
+        EBADF,
+    );
+}
+
 fn check_waitid(checks: &mut Checks) {
     const PID: i32 = 1;
     const STOPPED: i32 = 2;
@@ -2422,6 +2509,7 @@ fn run_all(is_verbose: bool) -> i32 {
         check_timers,
         check_starting_open_files,
         check_waitid,
+        check_handles,
         check_stops,
         check_threads,
         check_borrowed_memory,

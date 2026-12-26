@@ -353,18 +353,27 @@ fn set_number() {
     }
 }
 
-/// Gives network cards the addresses that somebody has chosen. The kernel asks for the others.
+/// Turns the firewall on, and gives network cards the addresses that somebody has chosen. The kernel
+/// asks for the others.
 fn set_up_network() {
-    const PROGRAM: &CStr = c"/bin/ifup";
-    if sys::access(c"/etc/network/interfaces".as_ptr().cast(), 0) != 0 {
-        return;
+    run(c"/bin/ufw", c"init");
+    if sys::access(c"/etc/network/interfaces".as_ptr().cast(), 0) == 0 {
+        run(c"/bin/ifup", c"-a");
     }
+}
+
+/// Runs a program to its end.
+fn run(program: &CStr, argument: &CStr) {
     let pid = sys::fork();
     if pid == 0 {
         let _ = sys::rt_sigprocmask(SIG_SETMASK, &0, ptr::null_mut(), 8);
-        let argv = [PROGRAM.as_ptr().cast(), c"-a".as_ptr().cast(), ptr::null()];
+        let argv = [
+            program.as_ptr().cast(),
+            argument.as_ptr().cast(),
+            ptr::null(),
+        ];
         let _ = sys::execve(
-            PROGRAM.as_ptr().cast(),
+            program.as_ptr().cast(),
             argv.as_ptr(),
             [ptr::null()].as_ptr(),
         );

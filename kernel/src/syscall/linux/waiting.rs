@@ -637,6 +637,7 @@ pub(super) fn waitid(
     const P_ALL: i32 = 0;
     const P_PID: i32 = 1;
     const P_PGID: i32 = 2;
+    const P_PIDFD: i32 = 3;
     const WNOHANG: i32 = 1;
     const WSTOPPED: i32 = 2;
     const WEXITED: i32 = 4;
@@ -647,11 +648,17 @@ pub(super) fn waitid(
     if options & !(CHANGES | WNOHANG | WNOWAIT) != 0 || options & CHANGES == 0 {
         return Err(EINVAL);
     }
+    let mut is_impatient = false;
     let selector = match (kind, id) {
         (P_ALL, _) => process::WaitSelector::Any,
         (P_PID, 1..) => process::WaitSelector::Pid(id as u64),
         (P_PGID, 0) => process::WaitSelector::ProcessGroup(process::current_pgrp().ok_or(ESRCH)?),
         (P_PGID, 1..) => process::WaitSelector::ProcessGroup(id as u64),
+        (P_PIDFD, 0..) => {
+            let file = files::file(id as usize)?;
+            is_impatient = file.status_flags() & O_NONBLOCK != 0;
+            process::WaitSelector::Pid(signals::process_of(&file)?.ok_or(ECHILD)?)
+        }
         _ => return Err(EINVAL),
     };
     for (addr, len) in [(info, SIGINFO_SIZE), (rusage, RUSAGE_SIZE)] {
@@ -665,7 +672,11 @@ pub(super) fn waitid(
         continued: options & WCONTINUED != 0,
         keep: options & WNOWAIT != 0,
     };
-    let child = wait_for_child(selector, wanted, options & WNOHANG != 0)?;
+    let has_time = options & WNOHANG == 0;
+    let child = wait_for_child(selector, wanted, is_impatient || !has_time)?;
+    if child.is_none() && has_time {
+        return Err(EAGAIN);
+    }
     if info != 0 {
         uaccess::write_bytes(
             info,

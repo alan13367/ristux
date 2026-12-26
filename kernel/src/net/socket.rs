@@ -582,6 +582,9 @@ impl Network {
             hops: self.datagrams.hops(id)?,
             content,
         };
+        if matches!(packet.content, Content::Udp { .. }) && !self.links.is_own(to.ip) {
+            self.firewall.note_question(local.port, to, now);
+        }
         self.links.send(packet, now);
         Ok(data.len())
     }

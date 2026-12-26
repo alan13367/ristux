@@ -27,6 +27,8 @@ pub enum Event {
     FileLock,
     /// A child or a thread of this process ended, stopped, or continued.
     Child(Pid),
+    /// This process has ended.
+    Ended(Pid),
     /// This process may go on after a stop.
     Continue(Pid),
     /// The child of a `vfork` no longer uses the memory of its parent.
@@ -87,6 +89,7 @@ impl Event {
             Self::Saved => (14, 8),
             Self::Special(id) => (11, id),
             Self::Memory(pid) => (12, pid as usize),
+            Self::Ended(pid) => (3, pid as usize),
         };
         let hash = (value * 16 + kind).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         hash >> (usize::BITS - BUCKETS.ilog2())

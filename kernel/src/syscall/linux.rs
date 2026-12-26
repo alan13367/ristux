@@ -28,7 +28,7 @@ use alloc::{string::String, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
-    arch::x86_64::idt::TrapFrame,
+    arch::x86_64::{idt::TrapFrame, speculation},
     fs::{self, DeviceKind, File, NodeKind, VfsError},
     memory::{
         address_space::{Target, USER_END, UserProtection},
@@ -276,6 +276,8 @@ pub const NR_pwritev: u64 = 296;
 pub const NR_memfd_create: u64 = 319;
 pub const NR_preadv2: u64 = 327;
 pub const NR_pwritev2: u64 = 328;
+pub const NR_pidfd_send_signal: u64 = 424;
+pub const NR_pidfd_open: u64 = 434;
 pub const NR_close_range: u64 = 436;
 pub const NR_faccessat2: u64 = 439;
 pub const NR_ristux_thread_create: u64 = 451;
@@ -291,6 +293,7 @@ pub const NR_sandbox_usage: u64 = 4102;
 pub const NR_sandbox_layer: u64 = 4103;
 pub const NR_sandbox_record: u64 = 4104;
 pub const NR_sandbox_root: u64 = 4105;
+pub const NR_firewall: u64 = 4106;
 
 /// `siginfo_t`.
 const SIGINFO_SIZE: usize = 128;
@@ -453,7 +456,12 @@ static HOSTNAME: SpinLock<HostnameState> = SpinLock::new(HostnameState {
 extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
     // The registers of the program are safe now.
     crate::arch::x86_64::instructions::enable_interrupts();
-    let nr = frame.rax;
+    // The call is found with a table. No guess may look behind its end.
+    const CALLS: usize = 512;
+    let nr = match frame.rax as usize {
+        nr if nr < CALLS => speculation::limit(nr, CALLS) as u64,
+        _ => frame.rax,
+    };
     let a0 = frame.rdi;
     let a1 = frame.rsi;
     let a2 = frame.rdx;
@@ -606,6 +614,7 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_sandbox_layer => sandboxes::layer(a0 as usize, a1 as usize, a2 as usize),
         NR_sandbox_record => sandboxes::record(a0 as usize),
         NR_sandbox_root => sandboxes::root(a0 as usize, a1 as usize),
+        NR_firewall => sockets::firewall(a0 as usize, a1 as usize),
         NR_sandbox_enter => sandboxes::enter(a0 as usize),
         NR_sandbox_end => sandboxes::end(a0 as usize),
         NR_sandbox_usage => sandboxes::usage(a0 as usize, a1 as usize, a2 as usize),
@@ -744,6 +753,8 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_clock_nanosleep => {
             waiting::clock_nanosleep(a0 as i32, a1 as i32, a2 as usize, a3 as usize)
         }
+        NR_pidfd_open => signals::pidfd_open(a0 as i32, a1 as i32),
+        NR_pidfd_send_signal => signals::pidfd_send_signal(a0 as usize, a1, a2 as usize, a3 as u32),
         NR_waitid => waiting::waitid(a0 as i32, a1 as i32, a2 as usize, a3 as i32, a4 as usize),
         NR_getpgid => group_and_session(a0 as i32).map(|(group, _)| group),
         NR_getsid => group_and_session(a0 as i32).map(|(_, session)| session),
