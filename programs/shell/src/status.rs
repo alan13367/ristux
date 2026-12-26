@@ -1,35 +1,53 @@
 //! What the panel and the settings show of the computer.
 
+use ristux_language::{later, tr, translate};
 use std::{
     fs::{self, File},
     os::fd::AsRawFd,
     time::SystemTime,
 };
 
-pub const MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
+const MONTHS: [&str; 12] = [
+    later!("January"),
+    later!("February"),
+    later!("March"),
+    later!("April"),
+    later!("May"),
+    later!("June"),
+    later!("July"),
+    later!("August"),
+    later!("September"),
+    later!("October"),
+    later!("November"),
+    later!("December"),
 ];
 /// The first one is that of `tm_wday`.
-pub const DAYS: [&str; 7] = [
-    "Sunday",
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
+const DAYS: [&str; 7] = [
+    later!("Sunday"),
+    later!("Monday"),
+    later!("Tuesday"),
+    later!("Wednesday"),
+    later!("Thursday"),
+    later!("Friday"),
+    later!("Saturday"),
 ];
+
+/// The name of a month, which counts from 0, in the language of the user.
+pub fn month_name(month: i32) -> &'static str {
+    translate(MONTHS[month.rem_euclid(12) as usize])
+}
+
+/// The name of a day of the week, where 0 is Sunday.
+pub fn day_name(day: i32) -> &'static str {
+    translate(DAYS[day.rem_euclid(7) as usize])
+}
+
+/// The first three letters.
+pub fn short(name: &str) -> &str {
+    name.char_indices()
+        .nth(3)
+        .map_or(name, |(end, _)| &name[..end])
+}
 
 /// The time where the user is.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -226,17 +244,30 @@ pub fn facts() -> Vec<(&'static str, String)> {
         .unwrap_or(0.0) as u64
         / 60;
     vec![
-        ("Computer", read("/proc/sys/kernel/hostname").trim().into()),
         (
-            "System",
-            format!("Ristux {}", read("/proc/sys/kernel/osrelease").trim()),
+            tr!("Computer"),
+            read("/proc/sys/kernel/hostname").trim().into(),
         ),
-        ("Processor", format!("{model}, {count} threads")),
-        ("Memory", format!("{used:.1} of {total:.1} GiB in use")),
-        ("Network", address.unwrap_or_else(|| "not connected".into())),
         (
-            "Running for",
-            format!("{} h {} min", minutes / 60, minutes % 60),
+            tr!("System"),
+            tr!("Ristux {}", read("/proc/sys/kernel/osrelease").trim()),
+        ),
+        (tr!("Processor"), tr!("{}, {} threads", model, count)),
+        (
+            tr!("Memory"),
+            tr!(
+                "{} of {} GiB in use",
+                format_args!("{used:.1}"),
+                format_args!("{total:.1}")
+            ),
+        ),
+        (
+            tr!("Network"),
+            address.unwrap_or_else(|| tr!("not connected").into()),
+        ),
+        (
+            tr!("Running for"),
+            tr!("{} h {} min", minutes / 60, minutes % 60),
         ),
     ]
 }

@@ -9,6 +9,7 @@ mod keyboards;
 mod pages;
 mod system;
 
+use ristux_language::{LANGUAGES, later, tr, translate};
 use std::{os::fd::BorrowedFd, time::Duration};
 
 use ristux_shell::{
@@ -33,6 +34,7 @@ enum Page {
     Panel,
     Input,
     Keyboard,
+    Language,
     Terminal,
     Sound,
     Network,
@@ -43,19 +45,20 @@ enum Page {
     About,
 }
 
-const PAGES: [(Page, &str, &str); 12] = [
-    (Page::Look, "palette", "Appearance"),
-    (Page::Panel, "panel-bottom", "Panel and clock"),
-    (Page::Input, "mouse", "Mouse"),
-    (Page::Keyboard, "keyboard", "Keyboard"),
-    (Page::Terminal, "square-terminal", "Terminal"),
-    (Page::Sound, "volume-2", "Sound"),
-    (Page::Network, "ethernet-port", "Network"),
-    (Page::Firewall, "shield", "Firewall"),
-    (Page::Users, "users", "Users"),
-    (Page::Time, "clock", "Date and time"),
-    (Page::Updates, "refresh-cw", "Updates"),
-    (Page::About, "info", "About this computer"),
+const PAGES: [(Page, &str, &str); 13] = [
+    (Page::Look, "palette", later!("Appearance")),
+    (Page::Panel, "panel-bottom", later!("Panel and clock")),
+    (Page::Input, "mouse", later!("Mouse")),
+    (Page::Keyboard, "keyboard", later!("Keyboard")),
+    (Page::Language, "languages", later!("Language")),
+    (Page::Terminal, "square-terminal", later!("Terminal")),
+    (Page::Sound, "volume-2", later!("Sound")),
+    (Page::Network, "ethernet-port", later!("Network")),
+    (Page::Firewall, "shield", later!("Firewall")),
+    (Page::Users, "users", later!("Users")),
+    (Page::Time, "clock", later!("Date and time")),
+    (Page::Updates, "refresh-cw", later!("Updates")),
+    (Page::About, "info", later!("About this computer")),
 ];
 
 const ACCENTS: [u32; 8] = [
@@ -205,8 +208,8 @@ impl Preferences {
         let desktop = &self.desktop;
         let style = |name: &str| Message::Set("appearance", "style", name.into());
         let style = choices([
-            ("Dark", desktop.is_dark, style("dark")),
-            ("Light", !desktop.is_dark, style("light")),
+            (tr!("Dark"), desktop.is_dark, style("dark")),
+            (tr!("Light"), !desktop.is_dark, style("light")),
         ]);
         let accents = ACCENTS.map(|accent| {
             let is_chosen = accent == desktop.accent;
@@ -225,7 +228,7 @@ impl Preferences {
         });
         let own = field(&*self.accent, "#rrggbb", Message::Accent).width(Length::Fixed(100));
         let accents = column([
-            row([text("Accent color").wide(), own]).wide(),
+            row([text(tr!("Accent color")).wide(), own]).wide(),
             row(accents).gap(10),
         ]);
         let size = number(desktop.text_size, (10.0, 24.0), "px", |size| {
@@ -249,27 +252,31 @@ impl Preferences {
         let picture = row([
             field(
                 &*self.picture,
-                "Path of a PNG or JPEG file",
+                tr!("Path of a PNG or JPEG file"),
                 Message::Picture,
             )
             .submit(Message::UsePicture),
-            button("Use", Message::UsePicture),
+            button(tr!("Use"), Message::UsePicture),
         ])
         .gap(8)
         .wide();
-        let background = column([text("Background"), row(backgrounds).gap(8), picture]);
+        let background = column([text(tr!("Background")), row(backgrounds).gap(8), picture]);
         let minutes = number(desktop.lock_minutes as f32, (0.0, 60.0), "min", |minutes| {
             Message::Set("lock", "minutes", format!("{minutes}"))
         });
-        let lock = "When nobody is there, after this time. 0 is for never.";
+        let lock = tr!("When nobody is there, after this time. 0 is for never.");
         column([
             group([
-                setting("Style", "", style),
+                setting(tr!("Style"), "", style),
                 accents.gap(12).wide().padding(12, 16),
-                setting("Size", "Of text, and of everything around it", size),
+                setting(
+                    tr!("Size"),
+                    tr!("Of text, and of everything around it"),
+                    size,
+                ),
             ]),
             group([background.gap(12).wide().padding(12, 16)]),
-            group([setting("Lock the screen", lock, minutes)]),
+            group([setting(tr!("Lock the screen"), lock, minutes)]),
         ])
     }
 
@@ -278,8 +285,8 @@ impl Preferences {
         let side = |name: &str| Message::Set("panel", "side", name.into());
         let is_top = desktop.panel_side == Side::Top;
         let side = choices([
-            ("Top", is_top, side("top")),
-            ("Bottom", !is_top, side("bottom")),
+            (tr!("Top"), is_top, side("top")),
+            (tr!("Bottom"), !is_top, side("bottom")),
         ]);
         let height = number(desktop.panel_height as f32, (28.0, 72.0), "px", |height| {
             Message::Set("panel", "height", format!("{height}"))
@@ -289,29 +296,29 @@ impl Preferences {
         };
         column([
             group([
-                setting("Side of the screen", "", side),
-                setting("Height", "", height),
+                setting(tr!("Side of the screen"), "", side),
+                setting(tr!("Height"), "", height),
                 setting(
-                    "Floating",
-                    "It does not touch the edges of the screen",
+                    tr!("Floating"),
+                    tr!("It does not touch the edges of the screen"),
                     toggle("panel", "floating", desktop.is_panel_floating),
                 ),
             ]),
             group([
                 setting(
-                    "Seconds",
+                    tr!("Seconds"),
                     "",
                     toggle("clock", "seconds", desktop.has_seconds),
                 ),
                 setting(
-                    "24 hours",
+                    tr!("24 hours"),
                     "",
                     toggle("clock", "24-hours", desktop.has_24_hours),
                 ),
             ]),
             group([setting(
-                "Do not disturb",
-                "Only important messages are shown",
+                tr!("Do not disturb"),
+                tr!("Only important messages are shown"),
                 toggle("messages", "quiet", desktop.is_quiet),
             )]),
         ])
@@ -321,8 +328,8 @@ impl Preferences {
         let is_on = self.desktop.has_natural_scrolling;
         let message = Message::Set("mouse", "natural-scrolling", yes_or_no(!is_on));
         group([setting(
-            "Natural scrolling",
-            "The content follows the wheel, as on a phone",
+            tr!("Natural scrolling"),
+            tr!("The content follows the wheel, as on a phone"),
             switch(is_on, message),
         )])
     }
@@ -340,24 +347,49 @@ impl Preferences {
         let rate = number(desktop.repeat_rate as f32, (0.0, 60.0), "/ s", |rate| {
             Message::Set("keyboard", "repeat-rate", format!("{rate}"))
         });
-        let comment = "The layout here is only for your desktop. The login and the consoles have one for everybody.";
+        let comment = tr!(
+            "The layout here is only for your desktop. The login and the consoles have one for everybody."
+        );
         let use_there = Message::Computer(Wish::ConsoleLayout(chosen.into()));
         let is_same = chosen == console;
-        let everybody = button("Use there, too", use_there).off(is_same);
+        let everybody = button(tr!("Use there, too"), use_there).off(is_same);
         column([
             group([
-                setting("Try it here", "", self.trial()),
-                setting("A key repeats after", "", delay),
-                setting("How often", "0 is for never", rate),
+                setting(tr!("Try it here"), "", self.trial()),
+                setting(tr!("A key repeats after"), "", delay),
+                setting(tr!("How often"), tr!("0 is for never"), rate),
             ]),
-            group([setting("Login and consoles", comment, everybody)]),
+            group([setting(tr!("Login and consoles"), comment, everybody)]),
             pages::layouts(chosen),
+        ])
+    }
+
+    fn language(&self) -> Element<Message> {
+        let system = self.computer.system_language;
+        let own = self.desktop.language.as_deref();
+        let chosen = own.and_then(ristux_language::find).unwrap_or(system);
+        let list = group(LANGUAGES.iter().map(|language| {
+            let is_chosen = language.code == chosen.code;
+            let sign = is_chosen.then(|| icon("check", 18).paint(Paint::Accent));
+            row([text(language.name).wide()].into_iter().chain(sign))
+                .wide()
+                .padding(10, 16)
+                .on_click(Message::Set("language", "name", language.code.into()))
+        }));
+        let use_there = Message::Computer(Wish::SystemLanguage(chosen.locale));
+        let everybody = button(tr!("Use there, too"), use_there).off(chosen.code == system.code);
+        let own = tr!("Of your desktop. Programs use it when they start again.");
+        let others = tr!("The login, and users who have not chosen one");
+        column([
+            group([setting(tr!("Language"), own, space())]),
+            list,
+            group([setting(tr!("Everybody"), others, everybody)]),
         ])
     }
 
     /// A field that keeps nothing.
     fn trial(&self) -> Element<Message> {
-        field(&*self.typed, "Type something", Message::Typed).width(Length::Fixed(240))
+        field(&*self.typed, tr!("Type something"), Message::Typed).width(Length::Fixed(240))
     }
 
     fn terminal(&self) -> Element<Message> {
@@ -365,16 +397,16 @@ impl Preferences {
             Message::Set("terminal", "text-size", format!("{size}"))
         });
         group([setting(
-            "Size of the text",
-            "Ctrl and + or - change it in one window",
+            tr!("Size of the text"),
+            tr!("Ctrl and + or - change it in one window"),
             size,
         )])
     }
 
     fn sound(&self) -> Element<Message> {
         let Some(volume) = self.volume else {
-            let comment = "There is none, or your account is not in the group `audio`";
-            return group([setting("No sound card", comment, space())]);
+            let comment = tr!("There is none, or your account is not in the group `audio`");
+            return group([setting(tr!("No sound card"), comment, space())]);
         };
         let level = row([
             slider(volume.level, Message::Level)
@@ -385,8 +417,8 @@ impl Preferences {
                 .along(Align::End),
         ]);
         group([
-            setting("Sound", "", switch(!volume.is_muted, Message::Mute)),
-            setting("Volume", "", level.gap(8)),
+            setting(tr!("Sound"), "", switch(!volume.is_muted, Message::Mute)),
+            setting(tr!("Volume"), "", level.gap(8)),
         ])
     }
 
@@ -406,7 +438,7 @@ impl Program for Preferences {
 
     fn view(&self, _: (i32, i32)) -> Element<Message> {
         let pages = PAGES.map(|(page, picture, name)| {
-            let entry = row([icon(picture, 18), text(name).wide()])
+            let entry = row([icon(picture, 18), text(translate(name)).wide()])
                 .gap(12)
                 .wide()
                 .height(Length::Fixed(38))
@@ -419,7 +451,7 @@ impl Program for Preferences {
                 entry
             }
         });
-        let edit = row([icon("file-text", 18), text("Edit as text").wide()])
+        let edit = row([icon("file-text", 18), text(tr!("Edit as text")).wide()])
             .gap(12)
             .wide()
             .height(Length::Fixed(38))
@@ -440,6 +472,7 @@ impl Program for Preferences {
             Page::Panel => self.panel(),
             Page::Input => self.input(),
             Page::Keyboard => self.keyboard(),
+            Page::Language => self.language(),
             Page::Terminal => self.terminal(),
             Page::Sound => self.sound(),
             Page::About => self.about(),
@@ -450,7 +483,7 @@ impl Program for Preferences {
             self.desktop
                 .problems
                 .iter()
-                .map(|problem| format!("Line {} of the settings: {}", problem.line, problem.text)),
+                .map(|problem| tr!("Line {} of the settings: {}", problem.line, problem.text)),
         );
         let problems = problems.into_iter().map(|problem| {
             row([
@@ -464,7 +497,7 @@ impl Program for Preferences {
             .border(Paint::Danger)
         });
         let name = PAGES.iter().find(|(page, ..)| *page == self.page);
-        let name = title(name.map_or("", |(_, _, name)| *name)).text_size(20.0);
+        let name = title(name.map_or("", |(_, _, name)| translate(name))).text_size(20.0);
         let all = [name].into_iter().chain(problems).chain([content.gap(16)]);
         let content = column(all).gap(16).wide().padding(20, 24);
         let all = row([
@@ -561,7 +594,14 @@ impl Program for Preferences {
                     }
                 });
                 let path = settings::path().to_string_lossy().into_owned();
-                let words = ["/bin/terminal", "-t", "Settings", "-e", "/bin/edit", &path];
+                let words = [
+                    "/bin/terminal",
+                    "-t",
+                    tr!("Settings"),
+                    "-e",
+                    "/bin/edit",
+                    &path,
+                ];
                 if let Err(error) = start::start(&words.map(String::from), None) {
                     self.problem = Some(error.to_string());
                 }
@@ -591,7 +631,7 @@ fn main() {
     let result = run(Preferences::new(), |desktop| {
         let px = |length| ristux_toolkit::pixels(desktop, length);
         Window::new(&Options {
-            title: "Settings",
+            title: tr!("Settings"),
             name: "settings",
             size: (px(820), px(600)),
             smallest: (px(560), px(320)),

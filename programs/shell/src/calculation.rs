@@ -1,5 +1,6 @@
 //! What the calculator and the launcher understand, such as `2 (3 + 4)^2`.
 
+use ristux_language::tr;
 use std::f64::consts::{E, PI};
 
 /// More digits than these are the noise of numbers with a point.
@@ -25,10 +26,10 @@ pub fn calculate(text: &str, last: f64) -> Result {
     let value = reader.sum()?;
     match reader.peek() {
         None if value.is_finite() => Ok(value),
-        None if value.is_nan() => Err("this has no result".into()),
-        None => Err("this is too large".into()),
+        None if value.is_nan() => Err(tr!("this has no result").into()),
+        None => Err(tr!("this is too large").into()),
         Some(')') => Err("a ( is missing".into()),
-        Some(sign) => Err(format!("{sign} does not fit here")),
+        Some(sign) => Err(tr!("{} does not fit here", sign)),
     }
 }
 
@@ -62,7 +63,7 @@ impl Reader<'_> {
             } else if self.take(&['/', '÷', ':']).is_some() {
                 let other = self.signed()?;
                 if other == 0.0 {
-                    return Err("nothing can be divided by 0".into());
+                    return Err(tr!("nothing can be divided by 0").into());
                 }
                 value /= other;
             } else if self
@@ -96,7 +97,7 @@ impl Reader<'_> {
     fn deeper(&mut self, read: impl FnOnce(&mut Self) -> Result) -> Result {
         self.depth += 1;
         if self.depth > DEEPEST {
-            return Err("this has too many brackets".into());
+            return Err(tr!("this has too many brackets").into());
         }
         let value = read(self);
         self.depth -= 1;
@@ -133,20 +134,20 @@ impl Reader<'_> {
             return match self.peek() {
                 None => Ok(value),
                 _ if self.take(&[')']).is_some() => Ok(value),
-                Some(sign) => Err(format!("{sign} does not fit here")),
+                Some(sign) => Err(tr!("{} does not fit here", sign)),
             };
         }
         if self.take(&['√']).is_some() {
             return Ok(self.deeper(Self::power)?.sqrt());
         }
         let Some(first) = self.peek() else {
-            return Err("something is missing at the end".into());
+            return Err(tr!("something is missing at the end").into());
         };
         if first.is_ascii_digit() || matches!(first, '.' | ',') {
             return self.number();
         }
         if !first.is_alphabetic() {
-            return Err(format!("{first} does not fit here"));
+            return Err(tr!("{} does not fit here", first));
         }
         let word = self.word().to_owned();
         self.rest = &self.rest[word.len()..];
@@ -170,7 +171,7 @@ impl Reader<'_> {
             "ceil" => f64::ceil,
             "deg" => f64::to_degrees,
             "rad" => f64::to_radians,
-            _ => return Err(format!("{word} is not known")),
+            _ => return Err(tr!("{} is not known", word)),
         };
         Ok(function(self.deeper(Self::power)?))
     }
@@ -186,7 +187,7 @@ impl Reader<'_> {
             self.rest = rest;
             return value
                 .map(|value| value as f64)
-                .map_err(|_| format!("{start}{digits} is no number"));
+                .map_err(|_| tr!("{}{} is no number", start, digits));
         }
         let is_digit = |it: char| it.is_ascii_digit() || matches!(it, '.' | ',');
         let mut end = self
@@ -208,7 +209,7 @@ impl Reader<'_> {
         self.rest = rest;
         // Half of the world writes a comma.
         let number = number.replace(',', ".");
-        number.parse().map_err(|_| format!("{number} is no number"))
+        number.parse().map_err(|_| tr!("{} is no number", number))
     }
 }
 
@@ -217,7 +218,7 @@ fn factorial(value: f64) -> Result {
         return Err("! needs a whole number".into());
     }
     if value > 170.0 {
-        return Err("this is too large".into());
+        return Err(tr!("this is too large").into());
     }
     Ok((1..=value as u32).map(f64::from).product())
 }

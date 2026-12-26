@@ -3,17 +3,19 @@
 use crate::screen::{
     ACCENT, BAD, FIELD, GOOD, GROUND, Key, PANEL, QUIET, Screen, Style, TEXT, WARNING, bold, style,
 };
+use ristux_language::{later, tr, translate};
 
 /// The steps at the side.
-pub const STEPS: [&str; 8] = [
-    "Keyboard",
-    "Time zone",
-    "This computer",
-    "Network",
-    "Disk",
-    "You",
-    "Summary",
-    "Installation",
+pub const STEPS: [&str; 9] = [
+    later!("Language"),
+    later!("Keyboard"),
+    later!("Time zone"),
+    later!("This computer"),
+    later!("Network"),
+    later!("Disk"),
+    later!("You"),
+    later!("Summary"),
+    later!("Installation"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -357,13 +359,13 @@ fn frame(screen: &mut Screen, step: Option<usize>) -> Area {
                 _ => (" ", ground),
             };
             screen.text(top + 4 + index * 2, left + 2, mark, look);
-            screen.text(top + 4 + index * 2, left + 4, name, look);
+            screen.text(top + 4 + index * 2, left + 4, translate(name), look);
         }
     }
     let left = left + side;
     screen.fill(top, left, height, width, style(TEXT, PANEL));
     if !has_side && let Some(step) = step {
-        let place = format!("{} of {}", step + 1, STEPS.len());
+        let place = tr!("{} of {}", step + 1, STEPS.len());
         let column = left + width - place.len() - 3;
         screen.text(top + 1, column, &place, style(QUIET, PANEL));
     }
@@ -445,12 +447,12 @@ fn draw(screen: &mut Screen, page: &Page, focus: Focus) {
         column += text.chars().count() + 6;
     };
     if page.has_back {
-        button("Back", focus == Focus::Back);
+        button(tr!("Back"), focus == Focus::Back);
     }
     button(&page.next, focus == Focus::Next);
-    let help = "Tab ↑ ↓ move   Enter goes on";
+    let help = tr!("Tab ↑ ↓ move   Enter goes on");
     let help = match page.has_back {
-        true => format!("{help}   Esc goes back"),
+        true => tr!("{}   Esc goes back", help),
         false => help.to_owned(),
     };
     let start = area.left + area.width - help.chars().count();
@@ -481,7 +483,7 @@ fn draw_field(
                 row += 1;
             }
             if hidden > 0 {
-                let more = format!("and {} more", hidden + 1);
+                let more = tr!("and {} more", hidden + 1);
                 screen.text(row, area.left + 2, &more, style(QUIET, PANEL));
                 row += 1;
             }

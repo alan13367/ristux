@@ -1,0 +1,1327 @@
+# Each English text is followed by its translation; see ../src/lib.rs.
+
+, connected with USB
+, conectado por USB
+
+0 is for never
+0 es para nunca
+
+1 item
+1 elemento
+
+24 hours
+24 horas
+
+8080/tcp, or a service such as http
+8080/tcp, o un servicio como http
+
+A few seconds left
+Quedan unos segundos
+
+A key repeats after
+Una tecla se repite tras
+
+About a minute left
+Queda un minuto más o menos
+
+About this computer
+Este ordenador
+
+About {} minutes left
+Quedan unos {} minutos
+
+About {} seconds left
+Quedan unos {} segundos
+
+Accent color
+Color de acento
+
+Add
+Añadir
+
+Add the user {}
+Añadir el usuario {}
+
+Address
+Dirección
+
+Addresses
+Direcciones
+
+Administrator
+Administrador
+
+Administrator, who may change the system
+Administrador, que puede cambiar el sistema
+
+After the / comes a number, such as 24.
+Tras la / va un número, como 24.
+
+All
+Todo
+
+All of {}
+Todo {}
+
+All partitions that are there
+Todas las particiones que hay
+
+Allow
+Permitir
+
+Another program has changed this file, and you have, too.
+Otro programa ha cambiado este archivo, y tú también.
+
+Another user
+Otro usuario
+
+Appearance
+Apariencia
+
+April
+abril
+
+Asks a few questions. Nothing is written before the last one.
+Hace unas preguntas. No se escribe nada antes de la última.
+
+August
+agosto
+
+Automatic
+Automática
+
+Back
+Atrás
+
+Background
+Fondo
+
+Both are always there. Ctrl+Alt+F7 shows the desktop, and Ctrl+Alt+F1 the terminal.
+Los dos están siempre. Ctrl+Alt+F7 muestra el escritorio, y Ctrl+Alt+F1 el terminal.
+
+Bottom
+Abajo
+
+By hand
+A mano
+
+Calculator
+Calculadora
+
+Cancel
+Cancelar
+
+Change
+Cambiar
+
+Change how {} is connected
+Cambiar cómo se conecta {}
+
+Change the password of {}
+Cambiar la contraseña de {}
+
+Changed
+Modificado
+
+Choose
+Elegir
+
+Choose a directory
+Elegir una carpeta
+
+Choose a new password.
+Elige una contraseña nueva.
+
+Choose a password.
+Elige una contraseña.
+
+Choose a place from the list.
+Elige un lugar de la lista.
+
+Choose all
+Seleccionar todo
+
+Choose another new password.
+Elige otra contraseña nueva.
+
+Choose the language of the system.
+Elige el idioma del sistema.
+
+Close
+Cerrar
+
+Closes this window.
+Cierra esta ventana.
+
+Comes first
+Sale primero
+
+Computer
+Ordenador
+
+Connected
+Conectada
+
+Connected, without an address yet
+Conectada, aún sin dirección
+
+Connected. This computer has the address {}.
+Hay conexión. Este ordenador tiene la dirección {}.
+
+Continue
+Continuar
+
+Continue without
+Seguir sin red
+
+Copied
+Copiado
+
+Copy
+Copiar
+
+Copy the path
+Copiar la ruta
+
+Copying
+Copiando
+
+Copying the system
+Copiando el sistema
+
+Ctrl and + or - change it in one window
+Ctrl y + o - lo cambian en una ventana
+
+Cut
+Cortar
+
+Dark
+Oscuro
+
+Date and time
+Fecha y hora
+
+December
+diciembre
+
+Delete
+Borrar
+
+Delete `{}` for ever?
+¿Borrar «{}» para siempre?
+
+Delete {} items for ever?
+¿Borrar {} elementos para siempre?
+
+Deleting
+Borrando
+
+Desktop
+Escritorio
+
+Device
+Dispositivo
+
+Disk
+Disco
+
+Do not disturb
+No molestar
+
+Do not encrypt it
+No cifrarlo
+
+Documents
+Documentos
+
+Done
+Hecho
+
+Downloads
+Descargas
+
+Each start asks for the passphrase. If you forget it, all is lost.
+Cada arranque pide la frase de paso. Si la olvidas, se pierde todo.
+
+Edit as text
+Editar como texto
+
+Empty
+Vacío
+
+Encrypt it
+Cifrarlo
+
+Encrypted
+Cifrado
+
+Ends all programs and turns the computer off
+Cierra todos los programas y apaga el ordenador
+
+Ends all programs of the desktop
+Cierra todos los programas del escritorio
+
+Erased
+Se borra
+
+Erases everything. {}
+Borra todo. {}
+
+Everybody
+Todos
+
+Everything in this computer works.
+Todo funciona en este ordenador.
+
+Everything on {}
+Todo lo que hay en {}
+
+February
+febrero
+
+Files
+Archivos
+
+Find
+Buscar
+
+Firewall
+Cortafuegos
+
+Floating
+Flotante
+
+For when the new version does not do what it should. Your files stay as they are.
+Por si la versión nueva no hace lo que debe. Tus archivos se quedan como están.
+
+Free space on {}
+Espacio libre en {}
+
+Friday
+viernes
+
+Get the new version of the system
+Obtener la versión nueva del sistema
+
+Go
+Ir
+
+Go back
+Volver
+
+Go back to the version before, with the next start
+Volver a la versión anterior en el próximo arranque
+
+Go on in the calculator
+Seguir en la calculadora
+
+Has a file system ({})
+Tiene un sistema de archivos ({})
+
+Has one partition
+Tiene una partición
+
+Has {} partitions
+Tiene {} particiones
+
+Has {}{}
+Tiene {}{}
+
+Height
+Altura
+
+Hides everything until you type your password
+Oculta todo hasta que escribas tu contraseña
+
+Home
+Personal
+
+How often
+Con qué frecuencia
+
+In a terminal
+En un terminal
+
+Input
+Entrada
+
+Install
+Instalar
+
+Install Ristux
+Instalar Ristux
+
+Installation
+Instalación
+
+Installing Ristux
+Instalando Ristux
+
+It does not touch the edges of the screen
+No toca los bordes de la pantalla
+
+January
+enero
+
+July
+julio
+
+June
+junio
+
+Keep mine
+Conservar la mía
+
+Kept
+Se conserva
+
+Keyboard
+Teclado
+
+Language
+Idioma
+
+Let others reach {}
+Dejar que otros lleguen a {}
+
+Light
+Claro
+
+Line {} of the settings: {}
+Línea {} de los ajustes: {}
+
+Line {}, column {}
+Línea {}, columna {}
+
+Lock
+Bloquear
+
+Lock the screen
+Bloquear la pantalla
+
+Log in
+Entrar
+
+Log out
+Cerrar sesión
+
+Log out to come back here. All changes are lost.
+Cierra la sesión para volver aquí. Se pierden todos los cambios.
+
+Login and consoles
+Inicio de sesión y consolas
+
+Look for updates
+Buscar actualizaciones
+
+Look now
+Buscar ahora
+
+March
+marzo
+
+May
+mayo
+
+Memory
+Memoria
+
+Monday
+lunes
+
+Mouse
+Ratón
+
+Move to the trash
+Mover a la papelera
+
+Moving
+Moviendo
+
+Moving to the trash
+Moviendo a la papelera
+
+Name
+Nombre
+
+Name of the computer
+Nombre del ordenador
+
+Name of the file
+Nombre del archivo
+
+Name servers
+Servidores DNS
+
+Natural scrolling
+Desplazamiento natural
+
+Network
+Red
+
+New directory
+Carpeta nueva
+
+New password
+Contraseña nueva
+
+New password again
+Contraseña nueva otra vez
+
+New text
+Texto nuevo
+
+No disk is large enough.
+Ningún disco es lo bastante grande.
+
+No disk was found. Plug one in, or go back.
+No se encontró ningún disco. Conecta uno, o vuelve atrás.
+
+No network card
+Sin tarjeta de red
+
+No place has this name
+Ningún lugar se llama así
+
+No sound card
+Sin tarjeta de sonido
+
+Not connected
+Sin conexión
+
+Not now
+Ahora no
+
+Nothing
+Nada
+
+Nothing is written before you confirm it on the last page.
+No se escribe nada antes de que lo confirmes en la última página.
+
+Nothing new is known
+No se conoce nada nuevo
+
+November
+noviembre
+
+Now
+Ahora
+
+Number of the line
+Número de línea
+
+October
+octubre
+
+Of text, and of everything around it
+Del texto y de todo lo que lo rodea
+
+Of your desktop. Programs use it when they start again.
+De tu escritorio. Los programas lo usan cuando se abren de nuevo.
+
+One moment
+Un momento
+
+One moment...
+Un momento...
+
+Only important messages are shown
+Solo se muestran los mensajes importantes
+
+Open
+Abrir
+
+Open a file
+Abrir un archivo
+
+Open a link
+Abrir un enlace
+
+Open files
+Abrir archivos
+
+Open in a terminal
+Abrir en un terminal
+
+Open music from the files, or with `player FILE`.
+Abre música desde los archivos, o con `player ARCHIVO`.
+
+Opens a shell. Its command exit comes back here.
+Abre un shell. Su comando exit vuelve aquí.
+
+Other
+Otros
+
+Others only reach what is listed here. What this computer asks for always works.
+Otros solo llegan a lo que aparece aquí. Lo que pide este ordenador siempre funciona.
+
+Panel and clock
+Panel y reloj
+
+Passphrase
+Frase de paso
+
+Passphrase again
+Frase de paso otra vez
+
+Password
+Contraseña
+
+Password again
+Contraseña otra vez
+
+Password now
+Contraseña actual
+
+Paste
+Pegar
+
+Path of a PNG or JPEG file
+Ruta de un archivo PNG o JPEG
+
+Picture of the screen
+Captura de pantalla
+
+Pictures
+Imágenes
+
+Player
+Música
+
+Processor
+Procesador
+
+Projects
+Proyectos
+
+Pull over a part, or press Enter for all. Escape cancels.
+Arrastra sobre una parte, o pulsa Intro para todo. Escape cancela.
+
+Read it again
+Leerlo de nuevo
+
+Ready to install
+Listo para instalar
+
+Remove a rule of the firewall
+Quitar una regla del cortafuegos
+
+Remove the stick or disc, and then restart. Log in as {}.
+Quita la memoria USB o el disco, y reinicia. Entra como {}.
+
+Remove the user {}, but not their files
+Quitar el usuario {}, pero no sus archivos
+
+Rename
+Cambiar nombre
+
+Replace
+Reemplazar
+
+Replace with
+Reemplazar por
+
+Replaced {}
+{} reemplazados
+
+Restart
+Reiniciar
+
+Ristux has no driver yet for what is marked below. The rest works.
+Ristux aún no tiene controlador para lo que está marcado abajo. El resto funciona.
+
+Ristux is installed
+Ristux está instalado
+
+Ristux needs a disk.
+Ristux necesita un disco.
+
+Ristux starts first now. To start another system, choose it in the boot menu of the computer, which has a key such as F7, F11, or F12.
+Ahora Ristux arranca primero. Para arrancar otro sistema, elígelo en el menú de arranque del ordenador, que tiene una tecla como F7, F11 o F12.
+
+Ristux {}
+Ristux {}
+
+Router
+Router
+
+Run `{}`
+Ejecutar `{}`
+
+Running for
+Encendido desde hace
+
+Saturday
+sábado
+
+Save
+Guardar
+
+Save as
+Guardar como
+
+Saved
+Guardado
+
+Saving
+Guardando
+
+Saving everything on {}…
+Guardando todo en {}…
+
+Screen
+Pantalla
+
+Search
+Buscar
+
+Search for a city
+Busca una ciudad
+
+Search programs, or type a command
+Busca programas, o escribe un comando
+
+Seconds
+Segundos
+
+September
+septiembre
+
+Set
+Poner
+
+Set the time
+Poner la hora
+
+Set the time by hand
+Poner la hora a mano
+
+Setting up your account
+Preparando tu cuenta
+
+Settings
+Ajustes
+
+Should the disk be encrypted?
+¿Cifrar el disco?
+
+Side of the screen
+Lado de la pantalla
+
+Size
+Tamaño
+
+Size of the text
+Tamaño del texto
+
+Somebody else
+Otra persona
+
+Something does not work. You can install Ristux without it.
+Algo no funciona. Puedes instalar Ristux sin ello.
+
+Something else is still going on
+Todavía hay otra cosa en marcha
+
+Sound
+Sonido
+
+Starts the computer again
+Vuelve a arrancar el ordenador
+
+Storage
+Almacenamiento
+
+Style
+Estilo
+
+Summary
+Resumen
+
+Sunday
+domingo
+
+System
+Sistema
+
+Tab ↑ ↓ move   Enter goes on
+Tab ↑ ↓ mover   Intro sigue
+
+Take the time from the network
+Tomar la hora de la red
+
+Terminal
+Terminal
+
+Text only, and a little faster.
+Solo texto, y un poco más rápido.
+
+The address looks like 192.168.1.10/24.
+La dirección es como 192.168.1.10/24.
+
+The computer did not accept a new entry in its boot menu. Choose the disk there, with a key such as F7, F11, or F12.
+El ordenador no aceptó una entrada nueva en su menú de arranque. Elige allí el disco, con una tecla como F7, F11 o F12.
+
+The content follows the wheel, as on a phone
+El contenido sigue a la rueda, como en un móvil
+
+The desktop
+El escritorio
+
+The disk has no system now.
+El disco se ha quedado sin sistema.
+
+The file has changed, and was read again
+El archivo ha cambiado, y se ha leído de nuevo
+
+The file is no longer there
+El archivo ya no está
+
+The installation did not work
+La instalación no ha funcionado
+
+The layout changes at once. A letter goes to the next name that starts with it. Type something below to see whether it is right.
+La distribución cambia al momento. Una letra salta al siguiente nombre que empieza por ella. Escribe algo abajo para ver si es la correcta.
+
+The layout here is only for your desktop. The login and the consoles have one for everybody.
+Esta distribución es solo para tu escritorio. El inicio de sesión y las consolas tienen una para todos.
+
+The login, and users who have not chosen one
+El inicio de sesión y los usuarios que no han elegido uno
+
+The name has small letters and digits, and begins with a letter.
+El nombre lleva minúsculas y cifras, y empieza por una letra.
+
+The name of the computer needs letters, digits, or hyphens.
+El nombre del ordenador lleva letras, cifras o guiones.
+
+The name or the password is wrong.
+El nombre o la contraseña no son correctos.
+
+The new passwords are not the same.
+Las contraseñas nuevas no son iguales.
+
+The passphrases are not the same.
+Las frases de paso no son iguales.
+
+The password is empty.
+La contraseña está vacía.
+
+The passwords are not the same.
+Las contraseñas no son iguales.
+
+The reason: {}.
+El motivo: {}.
+
+The router needs an address such as 192.168.1.1.
+El router necesita una dirección como 192.168.1.1.
+
+The same again
+Lo mismo otra vez
+
+The terminal
+El terminal
+
+The two passwords are not the same.
+Las dos contraseñas no son iguales.
+
+The user name needs small letters, digits, - or _, and starts with a letter.
+El nombre de usuario lleva minúsculas, cifras, - o _, y empieza por una letra.
+
+The version before
+La versión anterior
+
+There are changes that are not saved.
+Hay cambios sin guardar.
+
+There are updates
+Hay actualizaciones
+
+There is no `{}` here
+Aquí no está «{}»
+
+There is no browser here yet. Open this on another device:
+Aquí no hay navegador todavía. Abre esto en otro dispositivo:
+
+There is no browser here yet. Read this with the camera of your phone:
+Aquí no hay navegador todavía. Lee esto con la cámara del móvil:
+
+There is no connection yet. Plug in a cable, or an adapter for USB, or share the connection of a phone with a cable. Ristux can also be installed without a network.
+Todavía no hay conexión. Enchufa un cable o un adaptador USB, o comparte la conexión de un móvil con un cable. Ristux también se puede instalar sin red.
+
+There is no picture of the screen
+No hay captura de pantalla
+
+There is no screen that Ristux can use for it.
+No hay ninguna pantalla que Ristux pueda usar para ello.
+
+There is none, or your account is not in the group `audio`
+No hay ninguna, o tu cuenta no está en el grupo `audio`
+
+There is nothing here
+Aquí no hay nada
+
+They will not be in the trash.
+No estarán en la papelera.
+
+This account has expired.
+Esta cuenta ha caducado.
+
+This computer
+Este ordenador
+
+This computer has none, or there is no driver for it
+Este ordenador no tiene, o no hay controlador para ella
+
+This computer runs Ristux from memory now. Nothing has been changed on its disks.
+Este ordenador ejecuta ahora Ristux desde la memoria. No se ha cambiado nada en sus discos.
+
+This is not your password.
+Esta no es tu contraseña.
+
+This is the last question. Nothing has been written yet.
+Esta es la última pregunta. Todavía no se ha escrito nada.
+
+This needs a port such as 8080/tcp, or a service such as http.
+Hace falta un puerto como 8080/tcp, o un servicio como http.
+
+This password cannot be typed at the login.
+Esta contraseña no se puede escribir al iniciar sesión.
+
+This protects your files when somebody takes the computer or the disk. Several words are better than one.
+Esto protege tus archivos si alguien se lleva el ordenador o el disco. Varias palabras son mejor que una.
+
+This user can also change the system, with the command sudo.
+Este usuario también puede cambiar el sistema, con el comando sudo.
+
+Throw them away
+Descartarlos
+
+Thursday
+jueves
+
+Time from the network
+Hora de la red
+
+Time zone
+Zona horaria
+
+Too small: Ristux needs {}
+Demasiado pequeño: Ristux necesita {}
+
+Top
+Arriba
+
+Trash
+Papelera
+
+Try a larger city nearby.
+Prueba con una ciudad más grande cercana.
+
+Try again
+Intentar de nuevo
+
+Try it here
+Pruébalo aquí
+
+Try the desktop
+Probar el escritorio
+
+Try the terminal
+Probar el terminal
+
+Tuesday
+martes
+
+Turn off
+Apagar
+
+Turn the firewall off, so that others reach everything
+Apagar el cortafuegos, para que otros lleguen a todo
+
+Turn the firewall on
+Encender el cortafuegos
+
+Type a part of a name to search. There it is {} now.
+Escribe parte de un nombre para buscar. Allí son ahora las {}.
+
+Type a passphrase, or choose not to encrypt the disk.
+Escribe una frase de paso, o elige no cifrar el disco.
+
+Type something
+Escribe algo
+
+Type your user name.
+Escribe tu nombre de usuario.
+
+Type {} to erase this disk
+Escribe {} para borrar este disco
+
+Type {} to go on, or go back.
+Escribe {} para seguir, o vuelve atrás.
+
+Type {} to install on this disk
+Escribe {} para instalar en este disco
+
+USB device {}
+Dispositivo USB {}
+
+Unlock
+Desbloquear
+
+Update
+Actualizar
+
+Updates
+Actualizaciones
+
+Use
+Usar
+
+Use at least 8 characters.
+Usa al menos 8 caracteres.
+
+Use the button in Files first the next time, so that nothing gets lost.
+La próxima vez usa antes el botón de Archivos, para que no se pierda nada.
+
+Use the time of {}
+Usar la hora de {}
+
+Use there, too
+Usar allí también
+
+Use this language for everybody
+Usar este idioma para todos
+
+Use this layout for everybody
+Usar esta distribución para todos
+
+User
+Usuario
+
+User name
+Nombre de usuario
+
+Users
+Usuarios
+
+Uses
+Usa
+
+Uses {}, and keeps all else. {}
+Usa {}, y conserva lo demás. {}
+
+Volume
+Volumen
+
+Wednesday
+miércoles
+
+Welcome to Ristux
+Te damos la bienvenida a Ristux
+
+What is in the file will be gone.
+Lo que hay en el archivo se perderá.
+
+What should come first?
+¿Qué debe salir primero?
+
+What was on the disk before is still there.
+Lo que había antes en el disco sigue ahí.
+
+When nobody is there, after this time. 0 is for never.
+Si no hay nadie, tras este tiempo. 0 es para nunca.
+
+Where are you?
+¿Dónde estás?
+
+Where should Ristux go?
+¿Dónde instalar Ristux?
+
+Which keyboard do you have?
+¿Qué teclado tienes?
+
+Who has the disk can read all files.
+Quien tenga el disco puede leer todos los archivos.
+
+Who will use this computer?
+¿Quién va a usar este ordenador?
+
+Windows, a panel, and a mouse.
+Ventanas, un panel y un ratón.
+
+With files of their own
+Con sus propios archivos
+
+Write over `{}`?
+¿Escribir encima de «{}»?
+
+Write over it
+Escribir encima
+
+Yes. Do not forget the passphrase.
+Sí. No olvides la frase de paso.
+
+You
+Tú
+
+You can try again, also with another disk.
+Puedes intentarlo de nuevo, también con otro disco.
+
+You find it at the side of Files.
+Está en el lateral de Archivos.
+
+You, and an administrator
+Tú, y administrador
+
+Your own password, as for sudo
+Tu propia contraseña, como con sudo
+
+Your password has expired. Choose a new one.
+Tu contraseña ha caducado. Elige una nueva.
+
+Your user name
+Tu nombre de usuario
+
+`{}` cannot be a name
+«{}» no puede ser un nombre
+
+a directory cannot go into itself
+una carpeta no cabe en sí misma
+
+a large city, such as Madrid
+una ciudad grande, como Madrid
+
+and {} more
+y {} más
+
+cannot find the new partitions
+no se encuentran las particiones nuevas
+
+cannot list the disks
+no se pueden ver los discos
+
+cannot make the partition for the boot loader
+no se puede crear la partición del cargador de arranque
+
+cannot open the disk
+no se puede abrir el disco
+
+cannot open the new system
+no se puede abrir el sistema nuevo
+
+cannot read the boot loader
+no se puede leer el cargador de arranque
+
+cannot read the disk
+no se puede leer el disco
+
+cannot read the system to install
+no se puede leer el sistema que se instala
+
+cannot save the settings
+no se pueden guardar los ajustes
+
+cannot set the time zone
+no se puede poner la zona horaria
+
+cannot write to the disk
+no se puede escribir en el disco
+
+data of Windows
+datos de Windows
+
+for example: @ # - _ / \ | ~ ñ
+por ejemplo: @ # - _ / \ | ~ ñ
+
+no program opens files of the kind {}
+ningún programa abre archivos del tipo {}
+
+no reason
+sin motivo
+
+not connected
+sin conexión
+
+nothing can be divided by 0
+no se puede dividir entre 0
+
+root is the name of the administrator. Choose another one.
+root es el nombre del administrador. Elige otro.
+
+small letters
+minúsculas
+
+small letters, such as ana
+minúsculas, como ana
+
+something is missing at the end
+falta algo al final
+
+the address has control characters
+la dirección tiene caracteres de control
+
+the command is empty
+el comando está vacío
+
+the disk cannot be encrypted
+no se puede cifrar el disco
+
+the disk did not save everything
+el disco no lo guardó todo
+
+the disk is gone
+el disco ya no está
+
+the disk reported an error while writing
+el disco dio un error al escribir
+
+the encrypted disk cannot be opened
+no se puede abrir el disco cifrado
+
+the format of the sound makes no sense
+el formato del sonido no tiene sentido
+
+the installer is incomplete
+el instalador está incompleto
+
+the sound card does not know this format
+la tarjeta de sonido no conoce este formato
+
+there are no random numbers
+no hay números aleatorios
+
+there is no decoder for the sound in this file
+no hay decodificador para el sonido de este archivo
+
+there is no desktop to show {}
+no hay escritorio para mostrar {}
+
+there is no home directory
+no hay carpeta personal
+
+there is no sound in this file
+no hay sonido en este archivo
+
+there is no such place
+no existe ese lugar
+
+this computer has no sound card
+este ordenador no tiene tarjeta de sonido
+
+this format is not known
+este formato no se conoce
+
+this has no name
+esto no tiene nombre
+
+this has no result
+esto no tiene resultado
+
+this has too many brackets
+tiene demasiados paréntesis
+
+this is no area
+esto no es una zona
+
+this is no file
+esto no es un archivo
+
+this is not a usual file
+esto no es un archivo normal
+
+this is too large
+esto es demasiado grande
+
+you have no trash
+no tienes papelera
+
+{}   Esc goes back
+{}   Esc vuelve
+
+{} can be pulled out now
+{} ya se puede quitar
+
+{} cannot be opened
+{} no se puede abrir
+
+{} did not work: {}
+{} no ha funcionado: {}
+
+{} does not fit here
+{} no encaja aquí
+
+{} ended with {}
+{} terminó con {}
+
+{} files
+{} archivos
+
+{} h {} min
+{} h {} min
+
+{} is in Pictures, and can be pasted
+{} está en Imágenes, y se puede pegar
+
+{} is no file
+{} no es un archivo
+
+{} is no number
+{} no es un número
+
+{} is not an address.
+{} no es una dirección.
+
+{} is not known
+{} no se conoce
+
+{} is not text
+{} no es texto
+
+{} is open
+{} está abierto
+
+{} is still needed: {}
+{} todavía se usa: {}
+
+{} is too large to be edited
+{} es demasiado grande para editarlo
+
+{} items
+{} elementos
+
+{} of {}
+{} de {}
+
+{} of {} GiB in use
+{} de {} GiB en uso
+
+{} on {}
+{} en {}
+
+{} that are free
+{} que están libres
+
+{} was pulled out
+{} se ha quitado
+
+{}, and all files on {}
+{}, y todos los archivos de {}
+
+{}, and all partitions
+{}, y todas las particiones
+
+{}, {} cores
+{}, {} núcleos
+
+{}, {} threads
+{}, {} hilos
+
+{}: done
+{}: hecho
+
+{}: no driver yet
+{}: aún sin controlador
+
+{}{} is no number
+{}{} no es un número

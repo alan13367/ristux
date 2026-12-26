@@ -11,6 +11,7 @@ name = "terminal"
 path = "src/main.rs"
 
 [dependencies]
+ristux-language = { path = "../language" }
 ristux-drawing = { path = "../drawing" }
 ristux-pty = { path = "../pty" }
 ristux-settings = { path = "../settings" }

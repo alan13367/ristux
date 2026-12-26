@@ -178,7 +178,19 @@ class Computer:
 PASSPHRASE = "correct horse"
 
 
+def choose_language(computer):
+    computer.expect("Choose the language")
+    computer.key("down")
+    computer.key("down")
+    computer.expect("Elige el idioma")
+    computer.picture("0-language")
+    computer.key("home")
+    computer.expect("Choose the language")
+    computer.type("\n")
+
+
 def set_up(computer, disk, is_cancelled, is_beside, has_desktop, is_encrypted):
+    choose_language(computer)
     computer.expect("Welcome to Ristux")
     computer.picture("1-welcome")
     computer.type("\n")
@@ -205,7 +217,7 @@ def set_up(computer, disk, is_cancelled, is_beside, has_desktop, is_encrypted):
     computer.type("\n")
     computer.expect("Where should Ristux go")
     if is_beside:
-        computer.expect("Free space on .*?Has Ubuntu and Windows.*?All of")
+        computer.expect("Free space on .*?Has Ubuntu, Windows.*?All of")
     computer.expect(re.escape(f"({disk})"))
     time.sleep(1)
     page = computer.text().rsplit("Where should Ristux go", 1)[1]
@@ -330,6 +342,7 @@ def use_desktop(computer):
 
 def answer(computer, disk, is_beside, is_encrypted):
     """Installs without the pages, from a system that has changed since it was started."""
+    choose_language(computer)
     computer.expect("Welcome to Ristux")
     computer.key("down")
     computer.key("down")
@@ -341,7 +354,7 @@ def answer(computer, disk, is_beside, is_encrypted):
     computer.type("sudo touch /home/changed /etc/nologin\n")
     computer.expect(r"alice@.*\$ ")
     how = "beside" if is_beside else "erase"
-    answers = ["keyboard=us", "zone=Europe/Madrid", f"disk={disk}", f"{how}=sdz", "user=bob", "host=ristux",
+    answers = ["language=es", "keyboard=us", "zone=Europe/Madrid", f"disk={disk}", f"{how}=sdz", "user=bob", "host=ristux",
                "password=secret", *([] if is_beside else ["start=terminal"]),
                *([f"'passphrase={PASSPHRASE}'"] if is_encrypted else []), "then=poweroff"]
     computer.type(f"printf '%s\\n' {' '.join(answers)} | tee answers\n")
@@ -421,6 +434,8 @@ def use(work, arguments, is_uefi, is_beside, has_desktop, is_encrypted, pictures
         computer.type("id; pwd; hostname; loadkeys; ls /home; echo kept | tee note\n")
         computer.expect(r"uid=1000\(bob\).*sudo")
         computer.expect("/home/bob\n(.*\n)*?ristux\nus\nThere are: (.*\n)*?bob\nkept\n")
+        computer.type("echo $LANG $(localectl | head -1)\n")
+        computer.expect("\n(en_US|es_ES).UTF-8 System Locale: LANG=\\1.UTF-8\n")
         # `date` finds the zone by itself, and `bash` asks the C library.
         # Windows wants the hardware to have the local time.
         is_local = "yes" if is_beside else "no"

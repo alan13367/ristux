@@ -38,6 +38,9 @@ pub const TEMPLATE: &str = "\
 [mouse]
 # natural-scrolling = no
 
+[language]
+# name = es               # or de, en, fr; without it, that of the system
+
 [keyboard]
 # layout = es             # as in `loadkeys`; without it, that of the consoles
 # repeat-delay = 400      # milliseconds until a key repeats
@@ -84,6 +87,8 @@ pub struct Desktop {
     pub background: Background,
     /// The middle button of the mouse and the wheel stay as they are, and content follows the wheel.
     pub has_natural_scrolling: bool,
+    /// Two letters. Without them, the desktop has the language of the system.
+    pub language: Option<String>,
     /// A name for `loadkeys`. Without one, the desktop has the layout of the consoles.
     pub keyboard_layout: Option<String>,
     /// How many milliseconds a key is held before it repeats.
@@ -114,6 +119,7 @@ impl Default for Desktop {
             text_size: 14.0,
             background: Background::Colors(0x2b_3a_55, 0x15_1b_29),
             has_natural_scrolling: false,
+            language: None,
             keyboard_layout: None,
             repeat_delay: 400,
             repeat_rate: 30,
@@ -224,6 +230,11 @@ impl Desktop {
                 ("mouse", "natural-scrolling") => {
                     put(&mut self.has_natural_scrolling, is_on(value))
                 }
+                ("language", "name") => {
+                    let is_code =
+                        value.len() == 2 && value.bytes().all(|it| it.is_ascii_lowercase());
+                    put(&mut self.language, is_code.then(|| Some(value.into())))
+                }
                 ("keyboard", "layout") => {
                     let layout = (!value.is_empty()).then(|| Some(value.into()));
                     put(&mut self.keyboard_layout, layout)
@@ -296,7 +307,11 @@ mod tests {
             .lines()
             .filter(|line| line.starts_with('[') || line.contains(" = "));
         let mut lines: Vec<&str> = lines.collect();
-        lines.retain(|line| !line.starts_with("picture") && !line.starts_with("layout"));
+        lines.retain(|line| {
+            !["picture", "layout", "name"]
+                .iter()
+                .any(|it| line.starts_with(it))
+        });
         let settings = Settings::parse(&lines.join("\n"));
         assert_eq!(settings.values().count(), 16);
         let mut desktop = Desktop::default();

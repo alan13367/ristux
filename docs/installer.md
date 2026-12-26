@@ -8,30 +8,32 @@ list [below](#what-is-missing).
 
 The stick starts Ristux in memory, and then a page that fills the screen, without a login:
 
-1. **Welcome.** *Install Ristux*, *Try the desktop*, *Try the terminal*, *Restart*, or *Turn
+1. **Language.** English, German, Spanish, or French, for these pages, the desktop, and what is
+   installed. Everything changes at once, and the keyboard follows until somebody chooses another.
+2. **Welcome.** *Install Ristux*, *Try the desktop*, *Try the terminal*, *Restart*, or *Turn
    off*. Logging out comes back here. Nothing is written to a disk by trying it. The desktop has
    a button for the setup, too, which then runs in a window.
-2. **Keyboard.** The layout changes at once, and a field shows what the keys type. This comes
-   first, because passwords depend on it.
-3. **Time zone.** A list of places that a few letters make short, with the time that it is
+3. **Keyboard.** The layout changes at once, and a field shows what the keys type. This comes
+   early, because passwords depend on it.
+4. **Time zone.** A list of places that a few letters make short, with the time that it is
    there. The place where most keyboards of this kind are is chosen already. The setup does not
    ask the network, because that would tell somebody where the computer is.
-4. **This computer.** What was found: processor, memory, disks, network, sound, and screen,
+5. **This computer.** What was found: processor, memory, disks, network, sound, and screen,
    each with a mark that says whether it works. What has no driver is named here, before
    anything is installed. What is plugged in now appears by itself.
-5. **Network.** Only shown if no cable gave an address. It can be skipped, and goes on
+6. **Network.** Only shown if no cable gave an address. It can be skipped, and goes on
    noticing cables and adapters.
-6. **Disk.** Each disk with its product name, size, and the systems on it, such as Windows or
+7. **Disk.** Each disk with its product name, size, and the systems on it, such as Windows or
    Ubuntu. Those in the computer come before those on USB. The medium itself is not offered.
    If a disk has other systems and enough free space, using only that space is offered first.
-7. **Encryption.** Whether the disk should be encrypted, and the passphrase for it, typed twice.
+8. **Encryption.** Whether the disk should be encrypted, and the passphrase for it, typed twice.
    Not shown if the processor has no instructions for AES.
-8. **You.** Name, name of the computer, and password, typed twice. Whoever installs may use
+9. **You.** Name, name of the computer, and password, typed twice. Whoever installs may use
    `sudo`; root is locked. Then, whether the desktop or the terminal comes first; both are always
    there.
-9. **Summary.** Everything on one page, and what will be erased, in words. Until here,
+10. **Summary.** Everything on one page, and what will be erased, in words. Until here,
    nothing has been written. **The name of the disk has to be typed**, whether it is erased or not.
-10. **Installation**, with a bar, the current step, and the remaining time. If it fails, the
+11. **Installation**, with a bar, the current step, and the remaining time. If it fails, the
    page says why, and it can be tried again.
 11. **Done.** Remove the stick, and restart.
 
@@ -95,6 +97,7 @@ not needed.
   desktop comes first:
 
   ```
+  language=es
   keyboard=es
   zone=Europe/Madrid
   disk=nvme0n1
@@ -140,5 +143,5 @@ saves pictures of all pages.
 2. **Making room**: shrinking partitions of Windows or Linux that fill the disk.
 3. **Layouts for other letters**, such as Greek and Cyrillic, which need a key to switch.
    Guessing the layout from a keyboard that says its country helps little: most say none.
-4. **Other languages** for its own texts, which are in English.
+4. **More languages.** A file with all texts is enough; see [desktop.md](desktop.md#languages).
 5. **Unlocking with the hardware** (TPM), without a passphrase at each start.

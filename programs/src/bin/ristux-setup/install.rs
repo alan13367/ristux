@@ -1,5 +1,6 @@
 //! Puts the system on a disk, and makes it that of its user.
 
+use ristux_language::tr;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
@@ -48,6 +49,8 @@ const READ_PARTITIONS: libc::c_ulong = 0x125f;
 
 #[derive(Clone, Debug, Default)]
 pub struct Settings {
+    /// Two letters.
+    pub language: String,
     pub keyboard: String,
     /// Such as `Europe/Madrid`.
     pub zone: String,
@@ -66,7 +69,7 @@ pub struct Settings {
 
 type Result<T = ()> = std::result::Result<T, String>;
 
-fn failed(what: &str) -> impl Fn(io::Error) -> String {
+fn failed(what: &'static str) -> impl Fn(io::Error) -> String {
     move |err| format!("{what}: {}", describe(&err))
 }
 
@@ -87,14 +90,14 @@ pub fn is_host_name(name: &str) -> bool {
 
 /// The system in memory as it was made, whatever has happened since then.
 fn image() -> Result<File> {
-    let all = disks::all().map_err(failed("cannot list the disks"))?;
+    let all = disks::all().map_err(failed(tr!("cannot list the disks")))?;
     let is_it =
         |device: &&disks::Device| device.bus == "memory" && device.model == "System to install";
     let found = all
         .iter()
         .find(is_it)
         .ok_or("this computer was not started from the installer")?;
-    File::open(found.path()).map_err(failed("cannot read the system to install"))
+    File::open(found.path()).map_err(failed(tr!("cannot read the system to install")))
 }
 
 /// How much the system needs on a disk.
@@ -173,7 +176,7 @@ impl disk_install::Disk for Files<'_> {
             }
             _ => self.disk.write_all_at(data, offset),
         };
-        result.map_err(|_| "the disk reported an error while writing")
+        result.map_err(|_| tr!("the disk reported an error while writing"))
     }
 
     fn read(
@@ -187,7 +190,7 @@ impl disk_install::Disk for Files<'_> {
             Source::Root => &self.image,
         };
         let result = file.read_exact_at(buffer, offset);
-        result.map_err(|_| "the installer is incomplete")
+        result.map_err(|_| tr!("the installer is incomplete"))
     }
 
     fn progress(&mut self, done: u64, total: u64) {
@@ -213,14 +216,14 @@ impl disk_install::Disk for Files<'_> {
         let made = Derivation::measured(luks::EFFORT).and_then(|derivation| {
             Header::create(&part, bytes, NAME, vault.passphrase.as_bytes(), derivation)
         });
-        let (_, mut volume) = made.map_err(|_| "the disk cannot be encrypted")?;
+        let (_, mut volume) = made.map_err(|_| tr!("the disk cannot be encrypted"))?;
         // The kernel does not know the partition yet.
         let usable = bytes - volume.start;
         (volume.start, volume.size) = (start + volume.start, Some(usable));
         let opened = Opened::new(&self.disk, &volume);
-        let opened = opened.map_err(|_| "the encrypted disk cannot be opened")?;
+        let opened = opened.map_err(|_| tr!("the encrypted disk cannot be opened"))?;
         let file = OpenOptions::new().read(true).write(true).open(&opened.0);
-        let file = file.map_err(|_| "the encrypted disk cannot be opened")?;
+        let file = file.map_err(|_| tr!("the encrypted disk cannot be opened"))?;
         volume.start -= start;
         vault.place = Some((start..start + bytes, file, opened, volume));
         Ok(usable)
@@ -232,23 +235,24 @@ impl disk_install::Disk for Files<'_> {
 pub fn install(settings: &Settings, report: &mut dyn FnMut(&str, u64)) -> Result<bool> {
     let path = format!("/dev/{}", settings.disk);
     let boot_file = |name: &str| {
-        fs::read(Path::new(BOOT_FILES).join(name)).map_err(failed("cannot read the boot loader"))
+        fs::read(Path::new(BOOT_FILES).join(name))
+            .map_err(failed(tr!("cannot read the boot loader")))
     };
     let (boot_sector, core) = (boot_file("boot.img")?, boot_file("core.img")?);
     let esp = File::open(Path::new(BOOT_FILES).join("esp.img"))
-        .map_err(failed("cannot read the boot loader"))?;
+        .map_err(failed(tr!("cannot read the boot loader")))?;
     let esp_bytes = esp
         .metadata()
-        .map_err(failed("cannot read the boot loader"))?;
+        .map_err(failed(tr!("cannot read the boot loader")))?;
     let image = image()?;
     let mut random = [0; RANDOM_BYTES];
     File::open("/dev/urandom")
         .and_then(|file| file.read_exact_at(&mut random, 0))
-        .map_err(failed("there are no random numbers"))?;
+        .map_err(failed(tr!("there are no random numbers")))?;
 
     let open = || OpenOptions::new().read(true).write(true).open(&path);
-    let disk = open().map_err(failed("cannot open the disk"))?;
-    let bytes = disk_bytes(&settings.disk).ok_or("the disk is gone")?;
+    let disk = open().map_err(failed(tr!("cannot open the disk")))?;
+    let bytes = disk_bytes(&settings.disk).ok_or(tr!("the disk is gone"))?;
     // A system that was started from a stick cannot write to disks unless somebody says so.
     let is_read_only: libc::c_int = 0;
     // SAFETY: the request reads one number.
@@ -260,12 +264,12 @@ pub fn install(settings: &Settings, report: &mut dyn FnMut(&str, u64)) -> Result
         )
     } < 0
     {
-        return Err(failed("cannot write to the disk")(
+        return Err(failed(tr!("cannot write to the disk"))(
             io::Error::last_os_error(),
         ));
     }
 
-    let mut report_copy = |percent| report("Copying the system", percent * 95 / 100);
+    let mut report_copy = |percent| report(tr!("Copying the system"), percent * 95 / 100);
     let mut files = Files {
         disk,
         vault: (!settings.passphrase.is_empty()).then_some(Vault {
@@ -289,33 +293,33 @@ pub fn install(settings: &Settings, report: &mut dyn FnMut(&str, u64)) -> Result
             files
                 .disk
                 .read_exact_at(&mut table, 0)
-                .map_err(failed("cannot read the disk"))?;
+                .map_err(failed(tr!("cannot read the disk")))?;
             let (space, esp) = (space.clone(), images.esp_bytes);
             disk_install::install_beside(&mut files, bytes, &table, space, esp, &random)?
         }
     };
     let place = files.vault.and_then(|vault| vault.place);
     let disk = files.disk;
-    report("Saving", 95);
+    report(tr!("Saving"), 95);
     // It is opened again with the partition that the kernel knows then.
     let volume = match place {
         Some((_, file, _opened, volume)) => {
             file.sync_all()
-                .map_err(failed("the disk did not save everything"))?;
+                .map_err(failed(tr!("the disk did not save everything")))?;
             Some(volume)
         }
         None => None,
     };
     disk.sync_all()
-        .map_err(failed("the disk did not save everything"))?;
+        .map_err(failed(tr!("the disk did not save everything")))?;
     // SAFETY: the request has no argument.
     if unsafe { libc::ioctl(disk.as_raw_fd(), READ_PARTITIONS as _, 0) } < 0 {
-        return Err(failed("cannot find the new partitions")(
+        return Err(failed(tr!("cannot find the new partitions"))(
             io::Error::last_os_error(),
         ));
     }
 
-    report("Setting up your account", 97);
+    report(tr!("Setting up your account"), 97);
     let between = match settings.disk.ends_with(|end: char| end.is_ascii_digit()) {
         true => "p",
         false => "",
@@ -324,9 +328,9 @@ pub fn install(settings: &Settings, report: &mut dyn FnMut(&str, u64)) -> Result
     let root = part(installed.root.number);
     let opened = match &volume {
         Some(volume) => {
-            let device = File::open(&root).map_err(failed("cannot open the new system"))?;
+            let device = File::open(&root).map_err(failed(tr!("cannot open the new system")))?;
             let opened = Opened::new(&device, volume);
-            Some(opened.map_err(failed("cannot open the new system"))?)
+            Some(opened.map_err(failed(tr!("cannot open the new system")))?)
         }
         None => None,
     };
@@ -343,12 +347,12 @@ pub fn install(settings: &Settings, report: &mut dyn FnMut(&str, u64)) -> Result
     let _ = fs::remove_dir(MOUNT_POINT);
     result?;
     drop(opened);
-    report("Saving", 99);
+    report(tr!("Saving"), 99);
     disk.sync_all()
-        .map_err(failed("the disk did not save everything"))?;
+        .map_err(failed(tr!("the disk did not save everything")))?;
     // Without it the system still starts from a disk of its own.
     let has_entry = boot_entries::is_uefi() && add_to_menu(&installed).is_ok();
-    report("Done", 100);
+    report(tr!("Done"), 100);
     Ok(has_entry)
 }
 
@@ -420,7 +424,7 @@ impl Drop for Mounted {
 /// Moves what GRUB needs from the new system to a partition that GRUB can read, and mounts it
 /// there. `docs/updates.md` says what is where.
 fn separate_boot(settings: &Settings, device: &str, installed: &Installed) -> Result<Mounted> {
-    let problem = || failed("cannot make the partition for the boot loader");
+    let problem = || failed(tr!("cannot make the partition for the boot loader"));
     let file = OpenOptions::new().read(true).write(true).open(device);
     let disk = file.and_then(ext2::Disk::new).map_err(problem())?;
     let mut uuid = [0; 16];
@@ -498,14 +502,17 @@ fn keeps_windows(settings: &Settings) -> bool {
 /// Makes the copy the system of its user, with its own commands.
 fn personalize(settings: &Settings, root: &Path) -> Result {
     let write = |path: &str, text: String| {
-        fs::write(root.join(path), text).map_err(failed("cannot save the settings"))
+        fs::write(root.join(path), text).map_err(failed(tr!("cannot save the settings")))
     };
     write("etc/hostname", format!("{}\n", settings.host))?;
+    if let Some(language) = ristux_language::find(&settings.language) {
+        write("etc/locale.conf", format!("LANG={}\n", language.locale))?;
+    }
     write(
         "etc/vconsole.conf",
         format!("KEYMAP={}\n", settings.keyboard),
     )?;
-    fs::create_dir_all(root.join("etc/ristux")).map_err(failed("cannot save the settings"))?;
+    fs::create_dir_all(root.join("etc/ristux")).map_err(failed(tr!("cannot save the settings")))?;
     let first = if settings.has_desktop {
         "desktop"
     } else {
@@ -523,7 +530,7 @@ fn personalize(settings: &Settings, root: &Path) -> Result {
     let clock = root.join("etc/localtime");
     fs::remove_file(&clock)
         .and_then(|()| symlink(Path::new(zones::DIRECTORY).join(&settings.zone), &clock))
-        .map_err(failed("cannot set the time zone"))?;
+        .map_err(failed(tr!("cannot set the time zone")))?;
     run(root, &["userdel", "-r", SAMPLE_USER], "")?;
     run(
         root,
@@ -559,7 +566,7 @@ fn run(root: &Path, command: &[&str], input: &str) -> Result {
 /// Gives a command its input, and waits until it has worked.
 fn finish(command: &mut Command, input: &str) -> Result {
     let name = command.get_program().to_string_lossy().into_owned();
-    let problem = |detail: &str| format!("{name} did not work: {detail}");
+    let problem = |detail: &str| tr!("{} did not work: {}", name, detail);
     let failed = |err: io::Error| problem(&describe(&err));
     command
         .stdin(Stdio::piped())
@@ -575,7 +582,9 @@ fn finish(command: &mut Command, input: &str) -> Result {
         return Ok(());
     }
     let text = String::from_utf8_lossy(&output.stderr);
-    Err(problem(text.trim().lines().last().unwrap_or("no reason")))
+    Err(problem(
+        text.trim().lines().last().unwrap_or(tr!("no reason")),
+    ))
 }
 
 #[cfg(test)]

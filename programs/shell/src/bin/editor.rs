@@ -3,6 +3,7 @@
 //! Other programs change files, too, above all agents. So it looks whether the file on the disk is
 //! still the one that it has read, takes a new one if nothing was changed here, and asks otherwise.
 
+use ristux_language::tr;
 use std::{
     cell::RefCell,
     env,
@@ -67,17 +68,17 @@ fn read(path: &Path) -> Result<(String, Breaks, Stamp), String> {
     let mut file = File::open(path).map_err(wrong)?;
     let data = file.metadata().map_err(wrong)?;
     if !data.is_file() {
-        return Err(format!("{} is no file", path.display()));
+        return Err(tr!("{} is no file", path.display()));
     }
     if data.len() > MOST_BYTES {
-        return Err(format!("{} is too large to be edited", path.display()));
+        return Err(tr!("{} is too large to be edited", path.display()));
     }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(wrong)?;
     let text = String::from_utf8(bytes)
         .ok()
         .filter(|it| !it.contains('\0'));
-    let text = text.ok_or_else(|| format!("{} is not text", path.display()))?;
+    let text = text.ok_or_else(|| tr!("{} is not text", path.display()))?;
     // Files with both kinds keep what they have.
     let breaks = text.matches('\n').count();
     if breaks > 0 && text.matches("\r\n").count() == breaks {
@@ -283,7 +284,7 @@ impl Editor {
             Ok(stamp) => {
                 self.stamp = Some(stamp);
                 self.document.borrow_mut().set_saved();
-                self.note = Some(("Saved".into(), false));
+                self.note = Some((tr!("Saved").into(), false));
                 if matches!(self.bar, Some(Bar::Changed | Bar::Lost(_))) {
                     self.bar = None;
                 }
@@ -382,7 +383,7 @@ impl Editor {
             // What is here is all that is left.
             self.stamp = None;
             self.document.borrow_mut().set_unsaved();
-            self.note = Some(("The file is no longer there".into(), true));
+            self.note = Some((tr!("The file is no longer there").into(), true));
         } else if self.is_changed() {
             self.bar = Some(Bar::Changed);
         } else {
@@ -403,7 +404,10 @@ impl Editor {
                 document.renew(&text);
                 document.set_saved();
                 self.bar = None;
-                self.note = Some(("The file has changed, and was read again".into(), false));
+                self.note = Some((
+                    tr!("The file has changed, and was read again").into(),
+                    false,
+                ));
             }
             Err(problem) => {
                 // It says so only once.
@@ -427,7 +431,7 @@ impl Editor {
 
     fn title(&self) -> String {
         let name = self.path.as_ref().and_then(|path| path.file_name());
-        let name = name.map_or("New text".into(), |it| it.to_string_lossy());
+        let name = name.map_or(tr!("New text").into(), |it| it.to_string_lossy());
         match self.is_changed() {
             true => format!("• {name}"),
             false => name.into(),
@@ -465,12 +469,12 @@ impl Editor {
                 let document = self.document.borrow();
                 let count = match (self.count, document.wanted()) {
                     (_, "") => String::new(),
-                    ((0, _), _) => "Nothing".into(),
+                    ((0, _), _) => tr!("Nothing").into(),
                     ((count, Some(at)), _) => format!("{at} of {count}"),
                     ((count, None), _) => count.to_string(),
                 };
                 vec![
-                    field(document.wanted(), "Find", Message::Wanted)
+                    field(document.wanted(), tr!("Find"), Message::Wanted)
                         .submit(Message::Next(true))
                         .focused()
                         .wide(),
@@ -480,32 +484,34 @@ impl Editor {
                         .width(Length::Fixed(60)),
                     icon_button("chevron-up", Message::Next(false)),
                     icon_button("chevron-down", Message::Next(true)),
-                    field(&*self.with, "Replace with", Message::With)
+                    field(&*self.with, tr!("Replace with"), Message::With)
                         .submit(Message::Replace)
                         .wide(),
-                    small(button("Replace", Message::Replace)),
-                    small(button("All", Message::ReplaceAll)),
+                    small(button(tr!("Replace"), Message::Replace)),
+                    small(button(tr!("All"), Message::ReplaceAll)),
                     icon_button("x", Message::CloseBar),
                 ]
             }
             Bar::Line(number) => vec![
-                field(&**number, "Number of the line", Message::Line)
+                field(&**number, tr!("Number of the line"), Message::Line)
                     .submit(Message::GoToLine)
                     .focused()
                     .wide(),
-                small(main_button("Go", Message::GoToLine)),
+                small(main_button(tr!("Go"), Message::GoToLine)),
                 icon_button("x", Message::CloseBar),
             ],
             Bar::Changed => vec![
-                label("Another program has changed this file, and you have, too."),
-                small(button("Keep mine", Message::Keep)),
-                small(main_button("Read it again", Message::Reload)),
+                label(tr!(
+                    "Another program has changed this file, and you have, too."
+                )),
+                small(button(tr!("Keep mine"), Message::Keep)),
+                small(main_button(tr!("Read it again"), Message::Reload)),
             ],
             Bar::Lost(_) => vec![
-                label("There are changes that are not saved."),
-                small(button("Cancel", Message::CloseBar)),
-                small(button("Throw them away", Message::Discard)),
-                small(main_button("Save", Message::SaveFirst)),
+                label(tr!("There are changes that are not saved.")),
+                small(button(tr!("Cancel"), Message::CloseBar)),
+                small(button(tr!("Throw them away"), Message::Discard)),
+                small(main_button(tr!("Save"), Message::SaveFirst)),
             ],
         };
         // Another name for each kind, so that the keyboard goes to the first field.
@@ -532,7 +538,7 @@ impl Editor {
             Some((note, false)) => small(note.clone()),
             None => small(String::new()),
         };
-        let place = format!(
+        let place = tr!(
             "Line {}, column {}",
             document.cursor().line + 1,
             document.column()
@@ -604,7 +610,7 @@ impl Program for Editor {
             Message::ReplaceAll => {
                 let count = self.document.borrow_mut().replace_all(&self.with);
                 self.count = self.document.borrow().count();
-                self.note = Some((format!("Replaced {count}"), false));
+                self.note = Some((tr!("Replaced {}", count), false));
             }
             Message::AskLine => self.bar = Some(Bar::Line(String::new())),
             Message::Line(number) => {

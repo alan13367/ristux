@@ -51,16 +51,6 @@ pub struct Application {
     is_hidden: bool,
 }
 
-/// The first two letters of the language of the user, such as `es`.
-fn language() -> Option<String> {
-    let set = |name| env::var(name).ok().filter(|value| !value.is_empty());
-    let value = set("LC_ALL")
-        .or_else(|| set("LC_MESSAGES"))
-        .or_else(|| set("LANG"))?;
-    let language = value.split(['_', '.', '@']).next()?;
-    (language.len() == 2).then(|| language.into())
-}
-
 impl Application {
     fn parse(id: &str, text: &str, language: Option<&str>) -> Option<Self> {
         let mut app = Self {
@@ -317,7 +307,7 @@ pub fn all() -> Vec<Application> {
 
 /// Also those that only open files.
 pub fn with_hidden() -> Vec<Application> {
-    let language = language();
+    let language = ristux_language::code();
     let language = language.as_deref();
     let mut found = BTreeMap::new();
     for root in systems(Path::new(SYSTEMS)) {

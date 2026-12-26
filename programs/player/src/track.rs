@@ -1,5 +1,6 @@
 //! Reads music from a file.
 
+use ristux_language::tr;
 use std::{
     error::Error,
     fs::File,
@@ -82,7 +83,7 @@ impl Track {
     pub fn open(path: &Path) -> Result<Self, Box<dyn Error>> {
         let file = File::open(path)?;
         if !file.metadata()?.is_file() {
-            return Err("this is no file".into());
+            return Err(tr!("this is no file").into());
         }
         let stream = MediaSourceStream::new(Box::new(file), Default::default());
         let mut hint = Hint::new();
@@ -97,7 +98,7 @@ impl Track {
                 MetadataOptions::default(),
             )
             .map_err(|error| match error {
-                Problem::Unsupported(_) => "this format is not known".into(),
+                Problem::Unsupported(_) => tr!("this format is not known").into(),
                 error => Box::<dyn Error>::from(error),
             })?;
         let mut about = About::default();
@@ -110,12 +111,12 @@ impl Track {
             about.add(revision);
         }
         let track = format.default_track(TrackType::Audio);
-        let track = track.ok_or("there is no sound in this file")?;
+        let track = track.ok_or(tr!("there is no sound in this file"))?;
         let parameters = track.codec_params.as_ref().and_then(|it| it.audio());
-        let parameters = parameters.ok_or("there is no sound in this file")?;
+        let parameters = parameters.ok_or(tr!("there is no sound in this file"))?;
         let decoder = symphonia::default::get_codecs()
             .make_audio_decoder(parameters, &AudioDecoderOptions::default())
-            .map_err(|_| "there is no decoder for the sound in this file")?;
+            .map_err(|_| tr!("there is no decoder for the sound in this file"))?;
         let rate = parameters.sample_rate;
         let length = match (track.time_base, track.duration, track.num_frames, rate) {
             (Some(base), Some(duration), ..) => base.calc_duration(duration),
@@ -140,7 +141,7 @@ impl Track {
         };
         // Only the first samples say how many of them a second has.
         if track.read()?.is_empty() {
-            return Err("there is no sound in this file".into());
+            return Err(tr!("there is no sound in this file").into());
         }
         Ok(track)
     }
@@ -177,7 +178,7 @@ impl Track {
                     let spec = sound.spec();
                     let (rate, channels) = (spec.rate(), spec.channels().count());
                     if !(1000..=768_000).contains(&rate) || channels == 0 {
-                        return Err("the format of the sound makes no sense".into());
+                        return Err(tr!("the format of the sound makes no sense").into());
                     }
                     self.rate = rate;
                     sound.copy_to_vec_interleaved(&mut self.samples);
@@ -211,7 +212,7 @@ impl Track {
         let end = self.about.length.unwrap_or(f64::MAX);
         let time = Time::try_from_secs_f64(seconds.clamp(0.0, (end - 0.1).max(0.0)));
         let to = SeekTo::Time {
-            time: time.ok_or("there is no such place")?,
+            time: time.ok_or(tr!("there is no such place"))?,
             track_id: Some(self.number),
         };
         self.format.seek(SeekMode::Accurate, to)?;

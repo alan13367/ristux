@@ -1,5 +1,6 @@
 //! Plays in a thread of its own, so that a busy window causes no gaps.
 
+use ristux_language::tr;
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Write},
@@ -47,14 +48,16 @@ impl Output {
     pub fn new(rate: u32) -> io::Result<Self> {
         let file = OpenOptions::new().write(true).open("/dev/dsp");
         let file = file.map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => io::Error::other("this computer has no sound card"),
+            io::ErrorKind::NotFound => io::Error::other(tr!("this computer has no sound card")),
             _ => error,
         })?;
         for (request, wanted) in [(FORMAT, S32), (CHANNELS, 2), (SPEED, rate as i32)] {
             let mut value = wanted;
             ask(&file, request, &mut value)?;
             if value != wanted {
-                return Err(io::Error::other("the sound card does not know this format"));
+                return Err(io::Error::other(tr!(
+                    "the sound card does not know this format"
+                )));
             }
         }
         Ok(Self {

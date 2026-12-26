@@ -999,14 +999,14 @@ case "$SCENARIO" in
       "echo first1 > /tmp/p; echo first1 >> /tmp/p; passwd alice < /tmp/p" "__expect password updated" "__prompt"
       "seat -f alice /bin/desktop /bin/settings" "__wait 5"
       # Users: one more, who is an administrator. A wrong password does nothing.
-      "__monitor mouse_move -300 68" "__wait 0.3" "__click 1 1" "__wait 1"
-      "__monitor mouse_move 320 -100" "__monitor mouse_move 320 -95" "__wait 0.3" "__click 1 1" "__wait 1"
+      "__monitor mouse_move -300 108" "__wait 0.3" "__click 1 1" "__wait 1"
+      "__monitor mouse_move 320 -120" "__monitor mouse_move 320 -115" "__wait 0.3" "__click 1 1" "__wait 1"
       "__text bob" "__sendkey tab" "__text second2" "__sendkey tab" "__text second2"
       "__sendkey tab" "__sendkey spc" "__sendkey tab" "__sendkey ret" "__wait 2"
       "wrong" "__wait 4" "first1" "__wait 5"
       # The network: an address by hand.
-      "__monitor mouse_move -320 60" "__monitor mouse_move -320 55" "__wait 0.3" "__click 1 1" "__wait 1.5"
-      "__monitor mouse_move 325 -100" "__monitor mouse_move 300 -77" "__wait 0.3" "__click 1 1" "__wait 1"
+      "__monitor mouse_move -320 80" "__monitor mouse_move -320 75" "__wait 0.3" "__click 1 1" "__wait 1.5"
+      "__monitor mouse_move 325 -120" "__monitor mouse_move 300 -97" "__wait 0.3" "__click 1 1" "__wait 1"
       "__sendkey ctrl-a" "__text 10.0.2.77" "__sendkey tab" "__sendkey tab" "__sendkey tab" "__sendkey ret"
       "__wait 2" "first1" "__wait 6"
       # The keyboard: another layout, which applies at once.

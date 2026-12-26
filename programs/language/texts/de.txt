@@ -1,0 +1,1327 @@
+# Each English text is followed by its translation; see ../src/lib.rs.
+
+, connected with USB
+, über USB verbunden
+
+0 is for never
+0 heißt nie
+
+1 item
+1 Eintrag
+
+24 hours
+24 Stunden
+
+8080/tcp, or a service such as http
+8080/tcp oder ein Dienst wie http
+
+A few seconds left
+Noch ein paar Sekunden
+
+A key repeats after
+Eine Taste wiederholt sich nach
+
+About a minute left
+Noch etwa eine Minute
+
+About this computer
+Dieser Computer
+
+About {} minutes left
+Noch etwa {} Minuten
+
+About {} seconds left
+Noch etwa {} Sekunden
+
+Accent color
+Akzentfarbe
+
+Add
+Hinzufügen
+
+Add the user {}
+Benutzer {} hinzufügen
+
+Address
+Adresse
+
+Addresses
+Adressen
+
+Administrator
+Verwalter
+
+Administrator, who may change the system
+Verwalter, der das System ändern darf
+
+After the / comes a number, such as 24.
+Nach dem / kommt eine Zahl wie 24.
+
+All
+Alle
+
+All of {}
+{} ganz
+
+All partitions that are there
+Alle vorhandenen Partitionen
+
+Allow
+Erlauben
+
+Another program has changed this file, and you have, too.
+Ein anderes Programm hat diese Datei geändert, und Sie auch.
+
+Another user
+Anderer Benutzer
+
+Appearance
+Aussehen
+
+April
+April
+
+Asks a few questions. Nothing is written before the last one.
+Stellt ein paar Fragen. Vor der letzten wird nichts geschrieben.
+
+August
+August
+
+Automatic
+Automatisch
+
+Back
+Zurück
+
+Background
+Hintergrund
+
+Both are always there. Ctrl+Alt+F7 shows the desktop, and Ctrl+Alt+F1 the terminal.
+Beide sind immer da. Strg+Alt+F7 zeigt den Schreibtisch und Strg+Alt+F1 das Terminal.
+
+Bottom
+Unten
+
+By hand
+Von Hand
+
+Calculator
+Rechner
+
+Cancel
+Abbrechen
+
+Change
+Ändern
+
+Change how {} is connected
+Ändern, wie {} verbunden ist
+
+Change the password of {}
+Passwort von {} ändern
+
+Changed
+Geändert
+
+Choose
+Auswählen
+
+Choose a directory
+Ordner auswählen
+
+Choose a new password.
+Wählen Sie ein neues Passwort.
+
+Choose a password.
+Wählen Sie ein Passwort.
+
+Choose a place from the list.
+Wählen Sie einen Ort aus der Liste.
+
+Choose all
+Alles auswählen
+
+Choose another new password.
+Wählen Sie ein anderes neues Passwort.
+
+Choose the language of the system.
+Wählen Sie die Sprache des Systems.
+
+Close
+Schließen
+
+Closes this window.
+Schließt dieses Fenster.
+
+Comes first
+Kommt zuerst
+
+Computer
+Computer
+
+Connected
+Verbunden
+
+Connected, without an address yet
+Verbunden, noch ohne Adresse
+
+Connected. This computer has the address {}.
+Verbunden. Dieser Computer hat die Adresse {}.
+
+Continue
+Weiter
+
+Continue without
+Ohne weiter
+
+Copied
+Kopiert
+
+Copy
+Kopieren
+
+Copy the path
+Pfad kopieren
+
+Copying
+Wird kopiert
+
+Copying the system
+Das System wird kopiert
+
+Ctrl and + or - change it in one window
+Strg und + oder - ändern sie in einem Fenster
+
+Cut
+Ausschneiden
+
+Dark
+Dunkel
+
+Date and time
+Datum und Uhrzeit
+
+December
+Dezember
+
+Delete
+Löschen
+
+Delete `{}` for ever?
+„{}“ für immer löschen?
+
+Delete {} items for ever?
+{} Einträge für immer löschen?
+
+Deleting
+Wird gelöscht
+
+Desktop
+Schreibtisch
+
+Device
+Gerät
+
+Disk
+Laufwerk
+
+Do not disturb
+Nicht stören
+
+Do not encrypt it
+Nicht verschlüsseln
+
+Documents
+Dokumente
+
+Done
+Fertig
+
+Downloads
+Downloads
+
+Each start asks for the passphrase. If you forget it, all is lost.
+Jeder Start fragt nach der Passphrase. Wenn Sie sie vergessen, ist alles verloren.
+
+Edit as text
+Als Text bearbeiten
+
+Empty
+Leer
+
+Encrypt it
+Verschlüsseln
+
+Encrypted
+Verschlüsselt
+
+Ends all programs and turns the computer off
+Beendet alle Programme und schaltet den Computer aus
+
+Ends all programs of the desktop
+Beendet alle Programme der Oberfläche
+
+Erased
+Gelöscht
+
+Erases everything. {}
+Löscht alles. {}
+
+Everybody
+Alle
+
+Everything in this computer works.
+Alles in diesem Computer funktioniert.
+
+Everything on {}
+Alles auf {}
+
+February
+Februar
+
+Files
+Dateien
+
+Find
+Suchen
+
+Firewall
+Firewall
+
+Floating
+Schwebend
+
+For when the new version does not do what it should. Your files stay as they are.
+Falls die neue Version nicht tut, was sie soll. Ihre Dateien bleiben, wie sie sind.
+
+Free space on {}
+Freier Platz auf {}
+
+Friday
+Freitag
+
+Get the new version of the system
+Neue Version des Systems holen
+
+Go
+Los
+
+Go back
+Zurück
+
+Go back to the version before, with the next start
+Mit dem nächsten Start zurück zur vorigen Version
+
+Go on in the calculator
+Im Rechner weiterrechnen
+
+Has a file system ({})
+Hat ein Dateisystem ({})
+
+Has one partition
+Hat eine Partition
+
+Has {} partitions
+Hat {} Partitionen
+
+Has {}{}
+Hat {}{}
+
+Height
+Höhe
+
+Hides everything until you type your password
+Verbirgt alles, bis Sie Ihr Passwort eingeben
+
+Home
+Persönlich
+
+How often
+Wie oft
+
+In a terminal
+In einem Terminal
+
+Input
+Eingabe
+
+Install
+Installieren
+
+Install Ristux
+Ristux installieren
+
+Installation
+Installation
+
+Installing Ristux
+Ristux wird installiert
+
+It does not touch the edges of the screen
+Sie berührt den Rand des Bildschirms nicht
+
+January
+Januar
+
+July
+Juli
+
+June
+Juni
+
+Keep mine
+Meine behalten
+
+Kept
+Bleibt
+
+Keyboard
+Tastatur
+
+Language
+Sprache
+
+Let others reach {}
+Andere {} erreichen lassen
+
+Light
+Hell
+
+Line {} of the settings: {}
+Zeile {} der Einstellungen: {}
+
+Line {}, column {}
+Zeile {}, Spalte {}
+
+Lock
+Sperren
+
+Lock the screen
+Bildschirm sperren
+
+Log in
+Anmelden
+
+Log out
+Abmelden
+
+Log out to come back here. All changes are lost.
+Melden Sie sich ab, um hierher zurückzukommen. Alle Änderungen gehen verloren.
+
+Login and consoles
+Anmeldung und Konsolen
+
+Look for updates
+Nach Aktualisierungen suchen
+
+Look now
+Jetzt suchen
+
+March
+März
+
+May
+Mai
+
+Memory
+Arbeitsspeicher
+
+Monday
+Montag
+
+Mouse
+Maus
+
+Move to the trash
+In den Papierkorb
+
+Moving
+Wird verschoben
+
+Moving to the trash
+Wird in den Papierkorb gelegt
+
+Name
+Name
+
+Name of the computer
+Name des Computers
+
+Name of the file
+Name der Datei
+
+Name servers
+Nameserver
+
+Natural scrolling
+Natürliches Scrollen
+
+Network
+Netzwerk
+
+New directory
+Neuer Ordner
+
+New password
+Neues Passwort
+
+New password again
+Neues Passwort noch einmal
+
+New text
+Neuer Text
+
+No disk is large enough.
+Kein Laufwerk ist groß genug.
+
+No disk was found. Plug one in, or go back.
+Kein Laufwerk gefunden. Schließen Sie eines an oder gehen Sie zurück.
+
+No network card
+Keine Netzwerkkarte
+
+No place has this name
+Kein Ort heißt so
+
+No sound card
+Keine Soundkarte
+
+Not connected
+Nicht verbunden
+
+Not now
+Jetzt nicht
+
+Nothing
+Nichts
+
+Nothing is written before you confirm it on the last page.
+Es wird nichts geschrieben, bevor Sie es auf der letzten Seite bestätigen.
+
+Nothing new is known
+Nichts Neues bekannt
+
+November
+November
+
+Now
+Jetzt
+
+Number of the line
+Nummer der Zeile
+
+October
+Oktober
+
+Of text, and of everything around it
+Von Text und allem darum herum
+
+Of your desktop. Programs use it when they start again.
+Ihrer Oberfläche. Programme verwenden sie nach einem Neustart.
+
+One moment
+Einen Moment
+
+One moment...
+Einen Moment …
+
+Only important messages are shown
+Nur wichtige Meldungen werden gezeigt
+
+Open
+Öffnen
+
+Open a file
+Datei öffnen
+
+Open a link
+Link öffnen
+
+Open files
+Dateien öffnen
+
+Open in a terminal
+In einem Terminal öffnen
+
+Open music from the files, or with `player FILE`.
+Öffnen Sie Musik in den Dateien oder mit `player DATEI`.
+
+Opens a shell. Its command exit comes back here.
+Öffnet eine Shell. Ihr Befehl exit führt hierher zurück.
+
+Other
+Anderes
+
+Others only reach what is listed here. What this computer asks for always works.
+Andere erreichen nur, was hier steht. Was dieser Computer anfragt, geht immer.
+
+Panel and clock
+Leiste und Uhr
+
+Passphrase
+Passphrase
+
+Passphrase again
+Passphrase noch einmal
+
+Password
+Passwort
+
+Password again
+Passwort noch einmal
+
+Password now
+Bisheriges Passwort
+
+Paste
+Einfügen
+
+Path of a PNG or JPEG file
+Pfad einer PNG- oder JPEG-Datei
+
+Picture of the screen
+Bild des Bildschirms
+
+Pictures
+Bilder
+
+Player
+Musik
+
+Processor
+Prozessor
+
+Projects
+Projekte
+
+Pull over a part, or press Enter for all. Escape cancels.
+Ziehen Sie über einen Teil oder drücken Sie Enter für alles. Escape bricht ab.
+
+Read it again
+Neu lesen
+
+Ready to install
+Bereit zur Installation
+
+Remove a rule of the firewall
+Regel der Firewall entfernen
+
+Remove the stick or disc, and then restart. Log in as {}.
+Entfernen Sie den Stick oder die Disc und starten Sie dann neu. Melden Sie sich als {} an.
+
+Remove the user {}, but not their files
+Benutzer {} entfernen, aber nicht die Dateien
+
+Rename
+Umbenennen
+
+Replace
+Ersetzen
+
+Replace with
+Ersetzen durch
+
+Replaced {}
+{} ersetzt
+
+Restart
+Neu starten
+
+Ristux has no driver yet for what is marked below. The rest works.
+Für das unten Markierte hat Ristux noch keinen Treiber. Der Rest funktioniert.
+
+Ristux is installed
+Ristux ist installiert
+
+Ristux needs a disk.
+Ristux braucht ein Laufwerk.
+
+Ristux starts first now. To start another system, choose it in the boot menu of the computer, which has a key such as F7, F11, or F12.
+Ristux startet jetzt zuerst. Ein anderes System wählen Sie im Startmenü des Computers, das eine Taste wie F7, F11 oder F12 hat.
+
+Ristux {}
+Ristux {}
+
+Router
+Router
+
+Run `{}`
+`{}` ausführen
+
+Running for
+Läuft seit
+
+Saturday
+Samstag
+
+Save
+Speichern
+
+Save as
+Speichern unter
+
+Saved
+Gespeichert
+
+Saving
+Wird gespeichert
+
+Saving everything on {}…
+Alles wird auf {} gespeichert …
+
+Screen
+Bildschirm
+
+Search
+Suchen
+
+Search for a city
+Stadt suchen
+
+Search programs, or type a command
+Programme suchen oder Befehl eingeben
+
+Seconds
+Sekunden
+
+September
+September
+
+Set
+Stellen
+
+Set the time
+Uhr stellen
+
+Set the time by hand
+Uhr von Hand stellen
+
+Setting up your account
+Ihr Konto wird eingerichtet
+
+Settings
+Einstellungen
+
+Should the disk be encrypted?
+Soll das Laufwerk verschlüsselt werden?
+
+Side of the screen
+Seite des Bildschirms
+
+Size
+Größe
+
+Size of the text
+Größe des Textes
+
+Somebody else
+Jemand anderes
+
+Something does not work. You can install Ristux without it.
+Etwas funktioniert nicht. Sie können Ristux ohne es installieren.
+
+Something else is still going on
+Etwas anderes läuft noch
+
+Sound
+Ton
+
+Starts the computer again
+Startet den Computer neu
+
+Storage
+Speicher
+
+Style
+Stil
+
+Summary
+Übersicht
+
+Sunday
+Sonntag
+
+System
+System
+
+Tab ↑ ↓ move   Enter goes on
+Tab ↑ ↓ bewegen   Enter weiter
+
+Take the time from the network
+Uhrzeit aus dem Netzwerk nehmen
+
+Terminal
+Terminal
+
+Text only, and a little faster.
+Nur Text und etwas schneller.
+
+The address looks like 192.168.1.10/24.
+Die Adresse sieht aus wie 192.168.1.10/24.
+
+The computer did not accept a new entry in its boot menu. Choose the disk there, with a key such as F7, F11, or F12.
+Der Computer hat keinen neuen Eintrag in seinem Startmenü angenommen. Wählen Sie dort das Laufwerk, mit einer Taste wie F7, F11 oder F12.
+
+The content follows the wheel, as on a phone
+Der Inhalt folgt dem Rad wie auf einem Telefon
+
+The desktop
+Der Schreibtisch
+
+The disk has no system now.
+Das Laufwerk hat jetzt kein System.
+
+The file has changed, and was read again
+Die Datei hat sich geändert und wurde neu gelesen
+
+The file is no longer there
+Die Datei ist nicht mehr da
+
+The installation did not work
+Die Installation hat nicht funktioniert
+
+The layout changes at once. A letter goes to the next name that starts with it. Type something below to see whether it is right.
+Die Belegung ändert sich sofort. Ein Buchstabe springt zum nächsten Namen, der damit beginnt. Schreiben Sie unten etwas, um zu sehen, ob sie stimmt.
+
+The layout here is only for your desktop. The login and the consoles have one for everybody.
+Diese Belegung gilt nur für Ihre Oberfläche. Anmeldung und Konsolen haben eine für alle.
+
+The login, and users who have not chosen one
+Die Anmeldung und Benutzer, die keine gewählt haben
+
+The name has small letters and digits, and begins with a letter.
+Der Name hat Kleinbuchstaben und Ziffern und beginnt mit einem Buchstaben.
+
+The name of the computer needs letters, digits, or hyphens.
+Der Name des Computers braucht Buchstaben, Ziffern oder Bindestriche.
+
+The name or the password is wrong.
+Der Name oder das Passwort ist falsch.
+
+The new passwords are not the same.
+Die neuen Passwörter sind nicht gleich.
+
+The passphrases are not the same.
+Die Passphrasen sind nicht gleich.
+
+The password is empty.
+Das Passwort ist leer.
+
+The passwords are not the same.
+Die Passwörter sind nicht gleich.
+
+The reason: {}.
+Der Grund: {}.
+
+The router needs an address such as 192.168.1.1.
+Der Router braucht eine Adresse wie 192.168.1.1.
+
+The same again
+Noch einmal dasselbe
+
+The terminal
+Das Terminal
+
+The two passwords are not the same.
+Die beiden Passwörter sind nicht gleich.
+
+The user name needs small letters, digits, - or _, and starts with a letter.
+Der Benutzername braucht Kleinbuchstaben, Ziffern, - oder _ und beginnt mit einem Buchstaben.
+
+The version before
+Die vorige Version
+
+There are changes that are not saved.
+Es gibt ungespeicherte Änderungen.
+
+There are updates
+Es gibt Aktualisierungen
+
+There is no `{}` here
+„{}“ gibt es hier nicht
+
+There is no browser here yet. Open this on another device:
+Hier gibt es noch keinen Browser. Öffnen Sie dies auf einem anderen Gerät:
+
+There is no browser here yet. Read this with the camera of your phone:
+Hier gibt es noch keinen Browser. Lesen Sie dies mit der Kamera Ihres Telefons:
+
+There is no connection yet. Plug in a cable, or an adapter for USB, or share the connection of a phone with a cable. Ristux can also be installed without a network.
+Es gibt noch keine Verbindung. Schließen Sie ein Kabel oder einen USB-Adapter an, oder teilen Sie die Verbindung eines Telefons mit einem Kabel. Ristux lässt sich auch ohne Netzwerk installieren.
+
+There is no picture of the screen
+Es gibt kein Bild des Bildschirms
+
+There is no screen that Ristux can use for it.
+Es gibt keinen Bildschirm, den Ristux dafür verwenden kann.
+
+There is none, or your account is not in the group `audio`
+Es gibt keine, oder Ihr Konto ist nicht in der Gruppe `audio`
+
+There is nothing here
+Hier ist nichts
+
+They will not be in the trash.
+Sie kommen nicht in den Papierkorb.
+
+This account has expired.
+Dieses Konto ist abgelaufen.
+
+This computer
+Dieser Computer
+
+This computer has none, or there is no driver for it
+Dieser Computer hat keine, oder es gibt keinen Treiber dafür
+
+This computer runs Ristux from memory now. Nothing has been changed on its disks.
+Dieser Computer führt Ristux jetzt aus dem Arbeitsspeicher aus. Auf seinen Laufwerken wurde nichts geändert.
+
+This is not your password.
+Das ist nicht Ihr Passwort.
+
+This is the last question. Nothing has been written yet.
+Dies ist die letzte Frage. Es wurde noch nichts geschrieben.
+
+This needs a port such as 8080/tcp, or a service such as http.
+Hier fehlt ein Port wie 8080/tcp oder ein Dienst wie http.
+
+This password cannot be typed at the login.
+Dieses Passwort lässt sich bei der Anmeldung nicht eingeben.
+
+This protects your files when somebody takes the computer or the disk. Several words are better than one.
+Das schützt Ihre Dateien, wenn jemand den Computer oder das Laufwerk mitnimmt. Mehrere Wörter sind besser als eines.
+
+This user can also change the system, with the command sudo.
+Dieser Benutzer kann auch das System ändern, mit dem Befehl sudo.
+
+Throw them away
+Verwerfen
+
+Thursday
+Donnerstag
+
+Time from the network
+Uhrzeit aus dem Netzwerk
+
+Time zone
+Zeitzone
+
+Too small: Ristux needs {}
+Zu klein: Ristux braucht {}
+
+Top
+Oben
+
+Trash
+Papierkorb
+
+Try a larger city nearby.
+Versuchen Sie eine größere Stadt in der Nähe.
+
+Try again
+Noch einmal versuchen
+
+Try it here
+Hier ausprobieren
+
+Try the desktop
+Schreibtisch ausprobieren
+
+Try the terminal
+Terminal ausprobieren
+
+Tuesday
+Dienstag
+
+Turn off
+Ausschalten
+
+Turn the firewall off, so that others reach everything
+Firewall ausschalten, sodass andere alles erreichen
+
+Turn the firewall on
+Firewall einschalten
+
+Type a part of a name to search. There it is {} now.
+Geben Sie einen Teil des Namens ein, um zu suchen. Dort ist es jetzt {}.
+
+Type a passphrase, or choose not to encrypt the disk.
+Geben Sie eine Passphrase ein oder verschlüsseln Sie das Laufwerk nicht.
+
+Type something
+Schreiben Sie etwas
+
+Type your user name.
+Geben Sie Ihren Benutzernamen ein.
+
+Type {} to erase this disk
+Geben Sie {} ein, um dieses Laufwerk zu löschen
+
+Type {} to go on, or go back.
+Geben Sie {} ein, um fortzufahren, oder gehen Sie zurück.
+
+Type {} to install on this disk
+Geben Sie {} ein, um auf diesem Laufwerk zu installieren
+
+USB device {}
+USB-Gerät {}
+
+Unlock
+Entsperren
+
+Update
+Aktualisieren
+
+Updates
+Aktualisierungen
+
+Use
+Verwenden
+
+Use at least 8 characters.
+Verwenden Sie mindestens 8 Zeichen.
+
+Use the button in Files first the next time, so that nothing gets lost.
+Drücken Sie nächstes Mal erst den Knopf in den Dateien, damit nichts verloren geht.
+
+Use the time of {}
+Zeit von {} verwenden
+
+Use there, too
+Auch dort verwenden
+
+Use this language for everybody
+Diese Sprache für alle verwenden
+
+Use this layout for everybody
+Diese Belegung für alle verwenden
+
+User
+Benutzer
+
+User name
+Benutzername
+
+Users
+Benutzer
+
+Uses
+Verwendet
+
+Uses {}, and keeps all else. {}
+Verwendet {} und behält alles andere. {}
+
+Volume
+Lautstärke
+
+Wednesday
+Mittwoch
+
+Welcome to Ristux
+Willkommen bei Ristux
+
+What is in the file will be gone.
+Was in der Datei steht, geht verloren.
+
+What should come first?
+Was soll zuerst kommen?
+
+What was on the disk before is still there.
+Was vorher auf dem Laufwerk war, ist noch da.
+
+When nobody is there, after this time. 0 is for never.
+Wenn niemand da ist, nach dieser Zeit. 0 heißt nie.
+
+Where are you?
+Wo sind Sie?
+
+Where should Ristux go?
+Wohin soll Ristux?
+
+Which keyboard do you have?
+Welche Tastatur haben Sie?
+
+Who has the disk can read all files.
+Wer das Laufwerk hat, kann alle Dateien lesen.
+
+Who will use this computer?
+Wer wird diesen Computer benutzen?
+
+Windows, a panel, and a mouse.
+Fenster, eine Leiste und eine Maus.
+
+With files of their own
+Mit eigenen Dateien
+
+Write over `{}`?
+„{}“ überschreiben?
+
+Write over it
+Überschreiben
+
+Yes. Do not forget the passphrase.
+Ja. Vergessen Sie die Passphrase nicht.
+
+You
+Sie
+
+You can try again, also with another disk.
+Sie können es noch einmal versuchen, auch mit einem anderen Laufwerk.
+
+You find it at the side of Files.
+Sie finden ihn an der Seite der Dateien.
+
+You, and an administrator
+Sie, ein Verwalter
+
+Your own password, as for sudo
+Ihr eigenes Passwort, wie bei sudo
+
+Your password has expired. Choose a new one.
+Ihr Passwort ist abgelaufen. Wählen Sie ein neues.
+
+Your user name
+Ihr Benutzername
+
+`{}` cannot be a name
+„{}“ kann kein Name sein
+
+a directory cannot go into itself
+ein Ordner kann nicht in sich selbst
+
+a large city, such as Madrid
+eine große Stadt, wie Berlin
+
+and {} more
+und {} weitere
+
+cannot find the new partitions
+die neuen Partitionen sind nicht zu finden
+
+cannot list the disks
+die Laufwerke lassen sich nicht auflisten
+
+cannot make the partition for the boot loader
+die Partition für den Bootloader lässt sich nicht anlegen
+
+cannot open the disk
+das Laufwerk lässt sich nicht öffnen
+
+cannot open the new system
+das neue System lässt sich nicht öffnen
+
+cannot read the boot loader
+der Bootloader lässt sich nicht lesen
+
+cannot read the disk
+das Laufwerk lässt sich nicht lesen
+
+cannot read the system to install
+das zu installierende System lässt sich nicht lesen
+
+cannot save the settings
+die Einstellungen lassen sich nicht speichern
+
+cannot set the time zone
+die Zeitzone lässt sich nicht einstellen
+
+cannot write to the disk
+auf das Laufwerk lässt sich nicht schreiben
+
+data of Windows
+Daten von Windows
+
+for example: @ # - _ / \ | ~ ñ
+zum Beispiel: @ # - _ / \ | ~ ß
+
+no program opens files of the kind {}
+kein Programm öffnet Dateien der Art {}
+
+no reason
+kein Grund
+
+not connected
+nicht verbunden
+
+nothing can be divided by 0
+durch 0 lässt sich nicht teilen
+
+root is the name of the administrator. Choose another one.
+root ist der Name des Verwalters. Wählen Sie einen anderen.
+
+small letters
+Kleinbuchstaben
+
+small letters, such as ana
+Kleinbuchstaben, wie ana
+
+something is missing at the end
+am Ende fehlt etwas
+
+the address has control characters
+die Adresse hat Steuerzeichen
+
+the command is empty
+der Befehl ist leer
+
+the disk cannot be encrypted
+das Laufwerk lässt sich nicht verschlüsseln
+
+the disk did not save everything
+das Laufwerk hat nicht alles gespeichert
+
+the disk is gone
+das Laufwerk ist weg
+
+the disk reported an error while writing
+das Laufwerk meldete beim Schreiben einen Fehler
+
+the encrypted disk cannot be opened
+das verschlüsselte Laufwerk lässt sich nicht öffnen
+
+the format of the sound makes no sense
+das Format des Tons ergibt keinen Sinn
+
+the installer is incomplete
+das Installationsprogramm ist unvollständig
+
+the sound card does not know this format
+die Soundkarte kennt dieses Format nicht
+
+there are no random numbers
+es gibt keine Zufallszahlen
+
+there is no decoder for the sound in this file
+für den Ton in dieser Datei gibt es keinen Decoder
+
+there is no desktop to show {}
+es gibt keine Oberfläche, die {} zeigt
+
+there is no home directory
+es gibt keinen persönlichen Ordner
+
+there is no sound in this file
+in dieser Datei ist kein Ton
+
+there is no such place
+diese Stelle gibt es nicht
+
+this computer has no sound card
+dieser Computer hat keine Soundkarte
+
+this format is not known
+dieses Format ist nicht bekannt
+
+this has no name
+dies hat keinen Namen
+
+this has no result
+dafür gibt es kein Ergebnis
+
+this has too many brackets
+das sind zu viele Klammern
+
+this is no area
+das ist kein Bereich
+
+this is no file
+das ist keine Datei
+
+this is not a usual file
+das ist keine gewöhnliche Datei
+
+this is too large
+das ist zu groß
+
+you have no trash
+Sie haben keinen Papierkorb
+
+{}   Esc goes back
+{}   Esc zurück
+
+{} can be pulled out now
+{} kann jetzt abgezogen werden
+
+{} cannot be opened
+{} lässt sich nicht öffnen
+
+{} did not work: {}
+{} hat nicht funktioniert: {}
+
+{} does not fit here
+{} passt hier nicht
+
+{} ended with {}
+{} endete mit {}
+
+{} files
+{} Dateien
+
+{} h {} min
+{} Std. {} Min.
+
+{} is in Pictures, and can be pasted
+{} ist in den Bildern und kann eingefügt werden
+
+{} is no file
+{} ist keine Datei
+
+{} is no number
+{} ist keine Zahl
+
+{} is not an address.
+{} ist keine Adresse.
+
+{} is not known
+{} ist nicht bekannt
+
+{} is not text
+{} ist kein Text
+
+{} is open
+{} ist offen
+
+{} is still needed: {}
+{} wird noch gebraucht: {}
+
+{} is too large to be edited
+{} ist zu groß zum Bearbeiten
+
+{} items
+{} Einträge
+
+{} of {}
+{} von {}
+
+{} of {} GiB in use
+{} von {} GiB belegt
+
+{} on {}
+{} über {}
+
+{} that are free
+{} freier Platz
+
+{} was pulled out
+{} wurde abgezogen
+
+{}, and all files on {}
+{} und alle Dateien auf {}
+
+{}, and all partitions
+{} und alle Partitionen
+
+{}, {} cores
+{}, {} Kerne
+
+{}, {} threads
+{}, {} Threads
+
+{}: done
+{}: fertig
+
+{}: no driver yet
+{}: noch kein Treiber
+
+{}{} is no number
+{}{} ist keine Zahl

@@ -66,6 +66,13 @@ const MOST_CONNECTS: usize = 32;
 const PAUSE: Duration = Duration::from_secs(1);
 const SAFE_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
+/// What `localectl` has set for everybody.
+fn system_language() -> Option<String> {
+    let text = fs::read_to_string("/etc/locale.conf").ok()?;
+    let value = text.lines().find_map(|line| line.strip_prefix("LANG="))?;
+    (!value.is_empty() && !value.contains('\0')).then(|| value.to_owned())
+}
+
 pub fn account() -> Option<Account> {
     Account::by_name(USER)
 }
@@ -714,6 +721,10 @@ impl Program<'_> {
         };
         let nul = |text: &str| text.contains('\0');
         command.env_clear();
+        // Unless the other side says something else.
+        if let Some(language) = system_language() {
+            command.env("LANG", language);
+        }
         let environment = self.request.environment.iter();
         for (name, value) in
             environment.filter(|(name, value)| !nul(name) && !nul(value) && !name.contains('='))

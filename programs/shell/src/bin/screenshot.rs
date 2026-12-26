@@ -4,6 +4,7 @@
 //! The picture goes into `~/Pictures` and to the clipboard. What is copied belongs to the program
 //! that has it, so this one stays, without a window, until something else is copied.
 
+use ristux_language::tr;
 use std::{
     env,
     error::Error,
@@ -31,7 +32,6 @@ use ristux_toolkit::{
 const PICTURE: &str = "RISTUX_PICTURE";
 /// Whoever pulls less than this has only clicked.
 const SMALLEST: i32 = 4;
-const HELP: &str = "Pull over a part, or press Enter for all. Escape cancels.";
 
 /// `1280x800`
 fn size(text: &str) -> Option<(i32, i32)> {
@@ -106,7 +106,7 @@ impl Chooser<'_> {
                 shapes::frame(target, whole, line, 0.0, 1.0, accent);
                 format!("{} x {}", it.width, it.height)
             }
-            None => HELP.into(),
+            None => tr!("Pull over a part, or press Enter for all. Escape cancels.").into(),
         };
         let size = self.desktop.text_size;
         let line = self.fonts.line(Style::Plain, size, &words);
@@ -173,7 +173,7 @@ fn choose(picture: &Picture, window: &mut Window) -> Result<Option<Rect>, Box<dy
 
 /// `~/Pictures/Screenshot 2026-12-26 18.30.05.png`, or with a number behind it.
 fn free_path() -> Result<PathBuf, Box<dyn Error>> {
-    let home = env::var_os("HOME").ok_or("there is no home directory")?;
+    let home = env::var_os("HOME").ok_or(tr!("there is no home directory"))?;
     let directory = PathBuf::from(home).join("Pictures");
     fs::create_dir_all(&directory)?;
     let time = Time::now();
@@ -193,7 +193,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     let words: Vec<String> = env::args().skip(1).collect();
     let size = words.first().and_then(|word| size(word));
     let picture = read_picture(size.unwrap_or((1, 1)))?;
-    let known = words.get(1).map(|word| part(word).ok_or("this is no area"));
+    let known = words
+        .get(1)
+        .map(|word| part(word).ok_or(tr!("this is no area")));
     let known = known.transpose()?;
     let place = match known {
         // Something has to be there for the clipboard.
@@ -230,8 +232,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     window.copy_png(png);
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let notice = Notice {
-        title: "Picture of the screen".into(),
-        body: format!("{name} is in Pictures, and can be pasted"),
+        title: tr!("Picture of the screen").into(),
+        body: tr!("{} is in Pictures, and can be pasted", name),
         icon: "image".into(),
         ..Notice::default()
     };
@@ -251,7 +253,7 @@ fn main() {
         Err(error) if !ristux_toolkit::window::is_end(&*error) => {
             complain("screenshot", &error);
             let notice = Notice {
-                title: "There is no picture of the screen".into(),
+                title: tr!("There is no picture of the screen").into(),
                 body: error.to_string(),
                 icon: "triangle-alert".into(),
                 ..Notice::default()

@@ -1,6 +1,7 @@
 //! `panel`: the bar at an edge of the screen, with the programs, the clock, and the state of the
 //! computer. The desktop starts it.
 
+use ristux_language::tr;
 use std::{
     os::fd::{AsFd, BorrowedFd},
     time::{Duration, SystemTime},
@@ -12,7 +13,7 @@ use ristux_shell::{
     ask, complain,
     notices::Notice,
     start,
-    status::{self, DAYS, MONTHS, Network, Time, Volume, month},
+    status::{self, Network, Time, Volume, day_name, month, month_name, short},
 };
 use ristux_toolkit::{
     Align, Element, Length, Program, column, icon, icon_button, keys, layers, line, row, run_panel,
@@ -105,18 +106,18 @@ fn stick_news(before: &[Stick], now: &[Stick]) -> Vec<(String, String, &'static 
         let was_open = old.is_some_and(|old| old.place.is_some());
         let had_problem = old.is_some_and(|old| old.problem == stick.problem);
         if stick.place.is_some() && !was_open {
-            let body = "You find it at the side of Files.";
-            news.push((format!("{} is open", stick.title), body.into(), "usb"));
+            let body = tr!("You find it at the side of Files.");
+            news.push((tr!("{} is open", stick.title), body.into(), "usb"));
         } else if !stick.problem.is_empty() && !had_problem {
-            let title = format!("{} cannot be opened", stick.title);
+            let title = tr!("{} cannot be opened", stick.title);
             news.push((title, stick.problem.clone(), "triangle-alert"));
         }
     }
     let is_lost =
         |old: &&Stick| old.place.is_some() && now.iter().all(|stick| stick.name != old.name);
     for stick in before.iter().filter(is_lost) {
-        let title = format!("{} was pulled out", stick.title);
-        let body = "Use the button in Files first the next time, so that nothing gets lost.";
+        let title = tr!("{} was pulled out", stick.title);
+        let body = tr!("Use the button in Files first the next time, so that nothing gets lost.");
         news.push((title, body.into(), "triangle-alert"));
     }
     news
@@ -149,7 +150,7 @@ impl Panel {
             return;
         }
         let notice = Notice {
-            title: "There are updates".into(),
+            title: tr!("There are updates").into(),
             body,
             icon: "download".into(),
             millis: Some(20_000),
@@ -305,8 +306,8 @@ impl Panel {
         });
         let settings = &self.settings;
         let clock = self.time.clock(settings.has_24_hours, settings.has_seconds);
-        let day = &DAYS[self.time.weekday.rem_euclid(7) as usize][..3];
-        let name = &MONTHS[self.time.month.rem_euclid(12) as usize][..3];
+        let day = short(day_name(self.time.weekday));
+        let name = short(month_name(self.time.month));
         let date = format!("{day} {} {name}", self.time.day);
         let clock = match settings.panel_height {
             40.. => column([
@@ -346,8 +347,8 @@ impl Panel {
         let (year, number) = self.shown;
         let (days, first) = month(year, number);
         let cell = |label: String| text(label).wide().along(Align::Middle);
-        let head = DAYS.iter().cycle().skip(1).take(7);
-        let head = row(head.map(|day| cell(day[..2].into()).text_size(12.0).paint(Paint::Dim)));
+        let head = (1..=7).map(|day| day_name(day).chars().take(2).collect());
+        let head = row(head.map(|day| cell(day).text_size(12.0).paint(Paint::Dim)));
         let weeks = (0..6).map(|week| {
             row((0..7).map(move |weekday| {
                 let day = week * 7 + weekday - first + 1;
@@ -373,7 +374,7 @@ impl Panel {
                 }
             }))
         });
-        let name = format!("{} {year}", MONTHS[number as usize]);
+        let name = format!("{} {year}", month_name(number as i32));
         let bar = row([
             title(name).wide().text_size(15.0),
             icon_button("chevron-left", Message::Month(-1)),
@@ -395,7 +396,7 @@ impl Panel {
             text(label).width(Length::Fixed(46)),
         ]);
         let mute = row([
-            text("Sound").wide(),
+            text(tr!("Sound")).wide(),
             switch(!volume.is_muted, Message::Mute),
         ]);
         column([mute.wide(), level.gap(10)])
@@ -414,11 +415,11 @@ impl Panel {
                 .on_click(Message::Ask(wish))
         };
         column([
-            entry("lock", "Lock", Wish::Lock),
-            entry("log-out", "Log out", Wish::LogOut),
+            entry("lock", tr!("Lock"), Wish::Lock),
+            entry("log-out", tr!("Log out"), Wish::LogOut),
             line(),
-            entry("rotate-cw", "Restart", Wish::Restart),
-            entry("power", "Turn off", Wish::PowerOff),
+            entry("rotate-cw", tr!("Restart"), Wish::Restart),
+            entry("power", tr!("Turn off"), Wish::PowerOff),
         ])
         .gap(4)
         .width(Length::Fixed(200))

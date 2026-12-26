@@ -1,5 +1,6 @@
 //! Starts programs that go on without the one that has started them.
 
+use ristux_language::tr;
 use std::{
     env, io,
     os::unix::process::CommandExt,
@@ -13,8 +14,11 @@ use crate::{applications::Application, kinds};
 pub fn start(command: &[String], directory: Option<&Path>) -> io::Result<()> {
     let (name, arguments) = command
         .split_first()
-        .ok_or_else(|| io::Error::other("the command is empty"))?;
+        .ok_or_else(|| io::Error::other(tr!("the command is empty")))?;
     let mut program = Command::new(name);
+    if let Some(language) = ristux_language::chosen() {
+        program.env("LANG", language.locale);
+    }
     program.args(arguments).stdin(Stdio::null());
     if let Some(directory) = directory {
         program.current_dir(directory);
@@ -61,7 +65,7 @@ fn home(app: &Application) -> Option<PathBuf> {
 pub fn open(programs: &[Application], path: &Path) -> io::Result<()> {
     let kind = kinds::of(path);
     let app = kinds::opener(programs, kind)
-        .ok_or_else(|| io::Error::other(format!("no program opens files of the kind {kind}")))?;
+        .ok_or_else(|| io::Error::other(tr!("no program opens files of the kind {}", kind)))?;
     let home = home(app);
     let directory = home.as_deref().or_else(|| path.parent());
     start(&app.command(&[path.to_path_buf()]), directory)

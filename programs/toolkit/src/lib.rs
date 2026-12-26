@@ -674,6 +674,7 @@ fn run_on<P: Program>(
     open: impl FnOnce(&Desktop) -> Result<Window, Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
     let mut desktop = Desktop::read();
+    ristux_language::choose(desktop.language.as_deref());
     // Without it, changes are seen at the next start.
     let watcher = Watcher::new(&settings::path()).ok();
     let mut window = open(&desktop)?;
@@ -820,6 +821,7 @@ fn run_on<P: Program>(
         if let Some(watcher) = watcher.as_ref().filter(|_| ready.last() == Some(&true)) {
             watcher.clear();
             let new = Desktop::read();
+            ristux_language::choose(new.language.as_deref());
             if new != desktop {
                 desktop = new;
                 ui.drawer.theme = Theme::new(&desktop);

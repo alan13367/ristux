@@ -21,6 +21,7 @@ ristux-highlight = { path = "highlight" }
 ristux-http = { path = "http" }
 ristux-luks = { path = "luks" }
 ristux-regex = { path = "regex" }
+ristux-language = { path = "language" }
 ristux-settings = { path = "settings" }
 ristux-volumes = { path = "volumes" }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -39,4 +40,4 @@ strip = true
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("ristux"))'] }
 
 [workspace]
-members = ["assembler", "desktop", "drawing", "git", "highlight", "http", "luks", "player", "pty", "regex", "settings", "shell", "ssh", "terminal", "tmux", "toolkit", "volumes", "window"]
+members = ["assembler", "desktop", "drawing", "git", "highlight", "http", "language", "luks", "player", "pty", "regex", "settings", "shell", "ssh", "terminal", "tmux", "toolkit", "volumes", "window"]

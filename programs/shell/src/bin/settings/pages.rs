@@ -1,5 +1,6 @@
 //! The pages about the whole computer, and the question before something changes there.
 
+use ristux_language::{Language, tr};
 use std::{
     io::{Read, Write},
     os::{
@@ -65,6 +66,8 @@ pub enum Wish {
     AutomaticTime(bool),
     SetTime,
     ConsoleLayout(String),
+    /// A value for `LANG`.
+    SystemLanguage(&'static str),
     LookForUpdates,
     Update,
     GoBack,
@@ -122,6 +125,7 @@ pub struct Computer {
     versions: Vec<String>,
     /// The layout of the consoles.
     pub console_layout: String,
+    pub system_language: &'static Language,
     entries: [String; ENTRIES],
     question: Option<Question>,
     /// What was wrong with what somebody typed, or what has worked.
@@ -181,6 +185,7 @@ impl Computer {
             zones: Vec::new(),
             versions: Vec::new(),
             console_layout: String::from("us"),
+            system_language: ristux_language::of_system(),
             entries: Default::default(),
             question: None,
             note: None,
@@ -203,6 +208,7 @@ impl Computer {
             }
             Page::Updates => self.versions = system::versions(),
             Page::Keyboard => self.console_layout = system::console_layout(),
+            Page::Language => self.system_language = ristux_language::of_system(),
             _ => {}
         }
     }
@@ -273,8 +279,8 @@ impl Computer {
 
     fn network(&self) -> Element<Message> {
         if self.cards.is_empty() {
-            let comment = "This computer has none, or there is no driver for it";
-            return group([setting("No network card", comment, space())]);
+            let comment = tr!("This computer has none, or there is no driver for it");
+            return group([setting(tr!("No network card"), comment, space())]);
         }
         column(self.cards.iter().map(|card| self.card(card)))
             .gap(16)
@@ -283,32 +289,39 @@ impl Computer {
 
     fn card(&self, card: &Card) -> Element<Message> {
         let state = match (card.is_up, card.addresses.is_empty()) {
-            (false, _) => "Not connected",
-            (true, true) => "Connected, without an address yet",
-            (true, false) => "Connected",
+            (false, _) => tr!("Not connected"),
+            (true, true) => tr!("Connected, without an address yet"),
+            (true, false) => tr!("Connected"),
         };
         let is_edited = self.by_hand.as_ref() == Some(&card.name);
         let is_by_hand = is_edited || card.fixed.is_some();
         let choose = |is_by_hand| wish(Wish::ByHand(card.name.clone(), is_by_hand));
         let how = choices([
-            ("Automatic", !is_by_hand, choose(false)),
-            ("By hand", is_by_hand, choose(true)),
+            (tr!("Automatic"), !is_by_hand, choose(false)),
+            (tr!("By hand"), is_by_hand, choose(true)),
         ]);
         let mut parts = vec![setting(&card.name, state, how)];
         if !card.addresses.is_empty() {
-            parts.push(setting("Addresses", &card.addresses.join("\n"), space()));
+            parts.push(setting(
+                tr!("Addresses"),
+                &card.addresses.join("\n"),
+                space(),
+            ));
         }
         if is_edited {
             parts.push(block(vec![
                 self.labelled(
-                    "Address",
+                    tr!("Address"),
                     self.field(Entry::Address, "192.168.1.10/24").focused(),
                 ),
-                self.labelled("Router", self.field(Entry::Router, "192.168.1.1")),
-                self.labelled("Name servers", self.field(Entry::Names, "1.1.1.1 9.9.9.9")),
+                self.labelled(tr!("Router"), self.field(Entry::Router, "192.168.1.1")),
+                self.labelled(
+                    tr!("Name servers"),
+                    self.field(Entry::Names, "1.1.1.1 9.9.9.9"),
+                ),
                 row([
                     space().wide(),
-                    main_button("Use", wish(Wish::SetCard(card.name.clone()))),
+                    main_button(tr!("Use"), wish(Wish::SetCard(card.name.clone()))),
                 ])
                 .wide(),
             ]));
@@ -319,9 +332,9 @@ impl Computer {
     fn firewall(&self) -> Element<Message> {
         let is_on = self.firewall.is_on;
         let comment =
-            "Others only reach what is listed here. What this computer asks for always works.";
+            tr!("Others only reach what is listed here. What this computer asks for always works.");
         let mut parts = vec![setting(
-            "Firewall",
+            tr!("Firewall"),
             comment,
             switch(is_on, wish(Wish::Firewall(!is_on))),
         )];
@@ -331,9 +344,9 @@ impl Computer {
             setting(rule, remark.trim_matches('\''), remove)
         }));
         let add = row([
-            self.field(Entry::Port, "8080/tcp, or a service such as http")
+            self.field(Entry::Port, tr!("8080/tcp, or a service such as http"))
                 .submit(wish(Wish::Allow)),
-            button("Allow", wish(Wish::Allow)),
+            button(tr!("Allow"), wish(Wish::Allow)),
         ]);
         parts.push(add.gap(8).wide().padding(12, 16));
         group(parts)
@@ -341,8 +354,8 @@ impl Computer {
 
     fn passwords(&self) -> [Element<Message>; 2] {
         [
-            (Entry::NewPassword, "New password"),
-            (Entry::AgainPassword, "The same again"),
+            (Entry::NewPassword, tr!("New password")),
+            (Entry::AgainPassword, tr!("The same again")),
         ]
         .map(|(entry, label)| self.labelled(label, self.field(entry, "").secret()))
     }
@@ -351,13 +364,13 @@ impl Computer {
         let mut parts = Vec::new();
         for person in &self.people {
             let kind = match (person.is_me, person.is_administrator) {
-                (true, true) => "You, and an administrator",
-                (true, false) => "You",
-                (false, true) => "Administrator",
+                (true, true) => tr!("You, and an administrator"),
+                (true, false) => tr!("You"),
+                (false, true) => tr!("Administrator"),
                 (false, false) => "",
             };
             let ask = wish(Wish::AskPassword(person.name.clone()));
-            let mut buttons = vec![button("Password", ask)];
+            let mut buttons = vec![button(tr!("Password"), ask)];
             if !person.is_me {
                 let remove = wish(Wish::RemovePerson(person.name.clone()));
                 buttons.push(icon_button("trash-2", remove));
@@ -367,27 +380,34 @@ impl Computer {
                 let mut fields = Vec::new();
                 if person.is_me {
                     let old = self.field(Entry::OldPassword, "").secret().focused();
-                    fields.push(self.labelled("Password now", old));
+                    fields.push(self.labelled(tr!("Password now"), old));
                 }
                 fields.extend(self.passwords());
-                let set = main_button("Change", wish(Wish::SetPassword));
+                let set = main_button(tr!("Change"), wish(Wish::SetPassword));
                 fields.push(row([space().wide(), set]).wide());
                 parts.push(block(fields));
             }
         }
         if self.people_form == People::List {
-            let add = button("Add", wish(Wish::NewPerson));
-            parts.push(setting("Somebody else", "With files of their own", add));
+            let add = button(tr!("Add"), wish(Wish::NewPerson));
+            parts.push(setting(
+                tr!("Somebody else"),
+                tr!("With files of their own"),
+                add,
+            ));
             return group(parts);
         }
-        let name = self.labelled("Name", self.field(Entry::Person, "small letters").focused());
+        let name = self.labelled(
+            tr!("Name"),
+            self.field(Entry::Person, tr!("small letters")).focused(),
+        );
         let [password, again] = self.passwords();
         let is_administrator = switch(self.makes_administrator, wish(Wish::Administrator));
         let administrator = row([
-            text("Administrator, who may change the system").wide(),
+            text(tr!("Administrator, who may change the system")).wide(),
             is_administrator,
         ]);
-        let add = main_button("Add", wish(Wish::AddPerson));
+        let add = main_button(tr!("Add"), wish(Wish::AddPerson));
         parts.push(block(vec![
             name,
             password,
@@ -405,25 +425,29 @@ impl Computer {
         let now = format!(
             "{} {} {}, {}",
             now.day,
-            status::MONTHS[now.month as usize],
+            status::month_name(now.month),
             now.year,
             now.clock(true, false)
         );
         let mut parts = vec![
-            setting("Time from the network", "", toggle),
-            setting("Now", "", text(now).paint(Paint::Dim)),
+            setting(tr!("Time from the network"), "", toggle),
+            setting(tr!("Now"), "", text(now).paint(Paint::Dim)),
         ];
         if !is_on {
             let set = row([
                 self.field(Entry::Time, "2027-01-31 18:30")
                     .submit(wish(Wish::SetTime)),
-                button("Set", wish(Wish::SetTime)),
+                button(tr!("Set"), wish(Wish::SetTime)),
             ]);
             parts.push(set.gap(8).wide().padding(12, 16));
         }
         let mut zone = vec![
-            setting("Time zone", "", text(&*self.clock.zone).paint(Paint::Dim)),
-            block(vec![self.field(Entry::Zone, "Search for a city")]),
+            setting(
+                tr!("Time zone"),
+                "",
+                text(&*self.clock.zone).paint(Paint::Dim),
+            ),
+            block(vec![self.field(Entry::Zone, tr!("Search for a city"))]),
         ];
         zone.extend(self.found_zones().into_iter().map(|name| {
             row([text(&*name).wide()])
@@ -451,21 +475,22 @@ impl Computer {
     fn updates(&self) -> Element<Message> {
         let news = match status::updates() {
             Some((_, text)) => text,
-            None => "Nothing new is known".into(),
+            None => tr!("Nothing new is known").into(),
         };
-        let look = button("Look now", wish(Wish::LookForUpdates));
-        let get = main_button("Update", wish(Wish::Update));
-        let mut parts = vec![setting("Updates", &news, row([look, get]).gap(8))];
+        let look = button(tr!("Look now"), wish(Wish::LookForUpdates));
+        let get = main_button(tr!("Update"), wish(Wish::Update));
+        let mut parts = vec![setting(tr!("Updates"), &news, row([look, get]).gap(8))];
         for version in &self.versions {
             let (number, state) = version.split_once("  ").unwrap_or((version, ""));
             let state = text(state.trim()).paint(Paint::Dim);
-            parts.push(setting(&format!("Ristux {number}"), "", state));
+            parts.push(setting(&tr!("Ristux {}", number), "", state));
         }
         if self.versions.len() > 1 {
-            let comment =
-                "For when the new version does not do what it should. Your files stay as they are.";
-            let back = button("Go back", wish(Wish::GoBack));
-            parts.push(setting("The version before", comment, back));
+            let comment = tr!(
+                "For when the new version does not do what it should. Your files stay as they are."
+            );
+            let back = button(tr!("Go back"), wish(Wish::GoBack));
+            parts.push(setting(tr!("The version before"), comment, back));
         }
         group(parts)
     }
@@ -483,21 +508,21 @@ impl Computer {
         if let Some(problem) = &question.problem {
             parts.push(text(&**problem).paint(Paint::Danger).wrapped().wide());
         }
-        let cancel = button("Cancel", wish(Wish::Cancel));
+        let cancel = button(tr!("Cancel"), wish(Wish::Cancel));
         match question.stage {
             Stage::Looking => parts.push(row([space().wide(), cancel]).wide()),
             Stage::Asks { needs_password } => {
                 if needs_password {
-                    parts.push(dim("Your own password, as for sudo"));
-                    let password = self.field(Entry::Password, "Password").secret();
+                    parts.push(dim(tr!("Your own password, as for sudo")));
+                    let password = self.field(Entry::Password, tr!("Password")).secret();
                     parts.push(password.submit(wish(Wish::Confirm)).focused());
                 }
-                let go = main_button("Continue", wish(Wish::Confirm));
+                let go = main_button(tr!("Continue"), wish(Wish::Confirm));
                 parts.push(row([space().wide(), cancel, go]).gap(8).wide());
             }
             Stage::Works => {
                 let line = match question.line.is_empty() {
-                    true => "One moment...",
+                    true => tr!("One moment..."),
                     false => &*question.line,
                 };
                 parts.push(dim(line));
@@ -601,7 +626,7 @@ impl Computer {
                     let line = std::mem::take(&mut question.line);
                     let done = match question.change.has_answer && !line.is_empty() {
                         true => line,
-                        false => format!("{}: done", question.change.title),
+                        false => tr!("{}: done", question.change.title),
                     };
                     self.question = None;
                     self.show(page);
@@ -656,9 +681,9 @@ impl Computer {
             }
             Wish::Firewall(is_on) => {
                 let (title, word) = match is_on {
-                    true => ("Turn the firewall on", "enable"),
+                    true => (tr!("Turn the firewall on"), "enable"),
                     false => (
-                        "Turn the firewall off, so that others reach everything",
+                        tr!("Turn the firewall off, so that others reach everything"),
                         "disable",
                     ),
                 };
@@ -704,6 +729,7 @@ impl Computer {
             Wish::AutomaticTime(is_on) => self.ask(Ok(system::set_automatic(is_on))),
             Wish::SetTime => self.ask(system::set_time(self.entry(Entry::Time))),
             Wish::ConsoleLayout(name) => self.ask(Ok(system::set_console_layout(&name))),
+            Wish::SystemLanguage(locale) => self.ask(Ok(system::set_language(locale))),
             Wish::LookForUpdates => self.ask(Ok(system::look_for_updates())),
             Wish::Update => self.ask(Ok(system::update())),
             Wish::GoBack => self.ask(Ok(system::go_back())),

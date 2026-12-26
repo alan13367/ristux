@@ -7,6 +7,7 @@ license = "MIT"
 # Buttons, lists, fields, and whatever else a window is made of.
 
 [dependencies]
+ristux-language = { path = "../language" }
 ristux-drawing = { path = "../drawing" }
 ristux-highlight = { path = "../highlight" }
 ristux-settings = { path = "../settings" }

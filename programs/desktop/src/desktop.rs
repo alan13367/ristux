@@ -195,6 +195,7 @@ impl Desktop {
 
     /// Takes what the user has changed.
     pub fn apply_settings(&mut self, settings: Settings) {
+        ristux_language::choose(settings.language.as_deref());
         for problem in &settings.problems {
             eprintln!(
                 "desktop: line {} of the settings: {}",

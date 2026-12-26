@@ -2,6 +2,7 @@
 //! as a user of its own, who may do nothing, and before anybody has logged in. With `--lock`, it is
 //! what the desktop shows while the screen is locked, and asks only for the password of its user.
 
+use ristux_language::tr;
 use std::{
     env, fs, io,
     os::{
@@ -14,7 +15,7 @@ use std::{
 
 use ristux_shell::{
     Wish, ask, complain,
-    status::{DAYS, MONTHS, Time},
+    status::{Time, day_name, month_name},
 };
 use ristux_toolkit::{
     Align, Element, Length, Program, column, field, icon, icon_button, keys, layers, main_button,
@@ -166,15 +167,15 @@ impl Greeter {
             None => self.name.trim(),
         };
         if name.is_empty() {
-            return Err("Type your user name.");
+            return Err(tr!("Type your user name."));
         }
         let mut request = [name.as_bytes(), b"\0", self.password.as_bytes()].concat();
         if self.needs_new {
             if self.new.is_empty() {
-                return Err("Choose a new password.");
+                return Err(tr!("Choose a new password."));
             }
             if self.new != self.repeated {
-                return Err("The new passwords are not the same.");
+                return Err(tr!("The new passwords are not the same."));
             }
             request.push(0);
             request.extend(self.new.as_bytes());
@@ -210,20 +211,20 @@ impl Greeter {
             }
             Some(Answer::Old) => {
                 self.needs_new = true;
-                Some("Your password has expired. Choose a new one.")
+                Some(tr!("Your password has expired. Choose a new one."))
             }
             Some(Answer::Refused) => {
                 self.new.clear();
                 self.repeated.clear();
-                Some("Choose another new password.")
+                Some(tr!("Choose another new password."))
             }
             Some(Answer::Closed) => {
                 self.forget();
-                Some("This account has expired.")
+                Some(tr!("This account has expired."))
             }
             Some(Answer::Wrong) | None => {
                 self.forget();
-                Some("The name or the password is wrong.")
+                Some(tr!("The name or the password is wrong."))
             }
         };
     }
@@ -231,7 +232,7 @@ impl Greeter {
     fn user(&self, number: usize) -> Element<Message> {
         let (sign, name) = match self.users.get(number) {
             Some(user) => ("user", &*user.title),
-            None => ("pencil", "Another user"),
+            None => ("pencil", tr!("Another user")),
         };
         let row = row([icon(sign, 20), title(name).wide()])
             .gap(12)
@@ -253,7 +254,7 @@ impl Greeter {
         parts.push(space().height(Length::Fixed(6)));
         let is_typed = self.chosen == self.users.len();
         if is_typed {
-            let name = field(&*self.name, "User name", Message::Name).name("name");
+            let name = field(&*self.name, tr!("User name"), Message::Name).name("name");
             parts.push(name.submit(Message::Send).focused());
         }
         // Each user has a field of their own, so that it gets the keyboard.
@@ -264,9 +265,9 @@ impl Greeter {
                 .submit(Message::Send)
         };
         if self.needs_new {
-            let new = secret(&self.new, "New password", "new".into(), Message::New);
+            let new = secret(&self.new, tr!("New password"), "new".into(), Message::New);
             parts.push(new.focused());
-            let again = "New password again";
+            let again = tr!("New password again");
             parts.push(secret(
                 &self.repeated,
                 again,
@@ -275,7 +276,7 @@ impl Greeter {
             ));
         } else {
             let name = format!("password {}", self.chosen);
-            let password = secret(&self.password, "Password", name, Message::Password);
+            let password = secret(&self.password, tr!("Password"), name, Message::Password);
             parts.push(match is_typed {
                 true => password,
                 false => password.focused(),
@@ -285,9 +286,9 @@ impl Greeter {
             parts.push(text(problem).wrapped().wide());
         }
         let label = match (self.is_waiting, self.is_lock) {
-            (true, _) => "One moment",
-            (false, true) => "Unlock",
-            (false, false) => "Log in",
+            (true, _) => tr!("One moment"),
+            (false, true) => tr!("Unlock"),
+            (false, false) => tr!("Log in"),
         };
         let button = main_button(label, Message::Send).wide();
         parts.push(button.off(self.is_waiting));
@@ -309,9 +310,9 @@ impl Program for Greeter {
         let now = Time::now();
         let date = format!(
             "{}, {} {}",
-            DAYS[now.weekday.clamp(0, 6) as usize],
+            day_name(now.weekday),
             now.day,
-            MONTHS[now.month.clamp(0, 11) as usize]
+            month_name(now.month)
         );
         let clock = now.clock(self.has_24_hours, false);
         let clock = column([title(clock).text_size(44.0), text(date).text_size(16.0)])

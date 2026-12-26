@@ -5,6 +5,7 @@
 mod engine;
 mod track;
 
+use ristux_language::tr;
 use std::{
     cell::RefCell,
     env,
@@ -124,7 +125,7 @@ impl Player {
         let about = self.state.about.as_ref();
         let title = about.and_then(|about| about.title.clone());
         let name = || self.paths.get(self.current).map(|path| name_of(path));
-        title.or_else(name).unwrap_or("Player".into())
+        title.or_else(name).unwrap_or(tr!("Player").into())
     }
 
     fn cover(&self) -> Element<Message> {
@@ -234,7 +235,7 @@ impl Program for Player {
         });
         let mut parts = vec![top];
         if self.paths.is_empty() {
-            let hint = "Open music from the files, or with `player FILE`.";
+            let hint = tr!("Open music from the files, or with `player FILE`.");
             parts.push(row([text(hint).paint(Paint::Dim)]).wide().centered());
         } else if !is_alone {
             parts.extend([line(), rows.padding(8, 8)]);

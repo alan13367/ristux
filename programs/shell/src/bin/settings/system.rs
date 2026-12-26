@@ -2,6 +2,7 @@
 //! change it. The settings have no rights of their own. `sudo` runs each command after the user
 //! typed their password, so all of this can be done in a terminal as well.
 
+use ristux_language::tr;
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -78,7 +79,7 @@ impl Change {
             let words = ["-S", "-p", "", "-v"].map(String::from);
             run("/bin/sudo", &words, password, &mut |_| {}).map_err(|problem| {
                 match problem.contains("incorrect password") {
-                    true => String::from("This is not your password."),
+                    true => String::from(tr!("This is not your password.")),
                     false => problem,
                 }
             })?;
@@ -154,7 +155,7 @@ fn run(
         .filter(|line| !line.is_empty())
         .collect();
     Err(match lines.is_empty() {
-        true if said.is_empty() => format!("{program} ended with {status}"),
+        true if said.is_empty() => tr!("{} ended with {}", program, status),
         true => said,
         false => lines.join("\n"),
     })
@@ -190,18 +191,18 @@ impl Fixed {
             .split_once('/')
             .unwrap_or((&self.address, "24"));
         if address.parse::<Ipv4Addr>().is_err() || len.parse().is_ok_and(|len: u8| len > 32) {
-            return Some("The address looks like 192.168.1.10/24.".into());
+            return Some(tr!("The address looks like 192.168.1.10/24.").into());
         }
         if len.parse::<u8>().is_err() {
-            return Some("After the / comes a number, such as 24.".into());
+            return Some(tr!("After the / comes a number, such as 24.").into());
         }
         if !self.router.is_empty() && self.router.parse::<Ipv4Addr>().is_err() {
-            return Some("The router needs an address such as 192.168.1.1.".into());
+            return Some(tr!("The router needs an address such as 192.168.1.1.").into());
         }
         let mut names = self.names.split([' ', ',']).filter(|it| !it.is_empty());
         names
             .find(|name| name.parse::<IpAddr>().is_err())
-            .map(|name| format!("{name} is not an address."))
+            .map(|name| tr!("{} is not an address.", name))
     }
 }
 
@@ -335,7 +336,7 @@ pub fn set_card(card: &str, fixed: Option<&Fixed>) -> Result<Change, String> {
     }
     let text = fs::read_to_string(INTERFACES).unwrap_or_default();
     Ok(Change::new(
-        format!("Change how {card} is connected"),
+        tr!("Change how {} is connected", card),
         [
             Step::new(["mkdir", "-p", "/etc/network"]),
             Step::new(["tee", INTERFACES]).with(with_card(&text, card, fixed)),
@@ -372,10 +373,10 @@ pub fn allow(what: &str) -> Result<Change, String> {
     let what = what.trim();
     let is_word = |byte: u8| byte.is_ascii_alphanumeric() || b"/:,-".contains(&byte);
     if what.is_empty() || what.starts_with('-') || !what.bytes().all(is_word) {
-        return Err("This needs a port such as 8080/tcp, or a service such as http.".into());
+        return Err(tr!("This needs a port such as 8080/tcp, or a service such as http.").into());
     }
     Ok(Change::new(
-        format!("Let others reach {what}"),
+        tr!("Let others reach {}", what),
         [Step::new(["ufw", "allow", what])],
     ))
 }
@@ -388,7 +389,7 @@ pub fn remove_rule(rule: &str) -> Change {
     }
     let mut step = Step::new(["ufw", "delete"]);
     step.words.extend(words);
-    Change::new("Remove a rule of the firewall", [step])
+    Change::new(tr!("Remove a rule of the firewall"), [step])
 }
 
 /// The words of a line, where one can stand in quotes.
@@ -445,13 +446,13 @@ fn twice(password: &str) -> String {
 
 fn check_password(password: &str, again: &str) -> Result<(), String> {
     if password.is_empty() {
-        return Err("The password is empty.".into());
+        return Err(tr!("The password is empty.").into());
     }
     if password != again {
-        return Err("The two passwords are not the same.".into());
+        return Err(tr!("The two passwords are not the same.").into());
     }
     if password.contains(char::is_control) {
-        return Err("This password cannot be typed at the login.".into());
+        return Err(tr!("This password cannot be typed at the login.").into());
     }
     Ok(())
 }
@@ -465,7 +466,7 @@ pub fn add_person(
     let is_good = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_';
     let starts_well = name.starts_with(|first: char| first.is_ascii_lowercase());
     if !starts_well || !name.bytes().all(|byte| is_good(byte) || byte == b'-') || name.len() > 32 {
-        return Err("The name has small letters and digits, and begins with a letter.".into());
+        return Err(tr!("The name has small letters and digits, and begins with a letter.").into());
     }
     check_password(password, again)?;
     let mut steps = vec![
@@ -475,13 +476,13 @@ pub fn add_person(
     if is_administrator {
         steps.push(Step::new(["usermod", "-aG", ADMINISTRATORS, name]));
     }
-    Ok(Change::new(format!("Add the user {name}"), steps))
+    Ok(Change::new(tr!("Add the user {}", name), steps))
 }
 
 /// The files of the user stay.
 pub fn remove_person(name: &str) -> Change {
     Change::new(
-        format!("Remove the user {name}, but not their files"),
+        tr!("Remove the user {}, but not their files", name),
         [Step::new(["userdel", name])],
     )
 }
@@ -489,7 +490,7 @@ pub fn remove_person(name: &str) -> Change {
 /// Users change their own password with the old one, and administrators that of others.
 pub fn set_password(person: &Person, old: &str, new: &str, again: &str) -> Result<Change, String> {
     check_password(new, again)?;
-    let title = format!("Change the password of {}", person.name);
+    let title = tr!("Change the password of {}", person.name);
     if !person.is_me {
         let step = Step::new(["passwd", &person.name]).with(twice(new));
         return Ok(Change::new(title, [step]));
@@ -539,13 +540,13 @@ pub fn zones() -> Vec<String> {
 
 pub fn set_zone(zone: &str) -> Change {
     let step = Step::new(["timedatectl", "set-timezone", zone]);
-    Change::new(format!("Use the time of {zone}"), [step])
+    Change::new(tr!("Use the time of {}", zone), [step])
 }
 
 pub fn set_automatic(is_on: bool) -> Change {
     let title = match is_on {
-        true => "Take the time from the network",
-        false => "Set the time by hand",
+        true => tr!("Take the time from the network"),
+        false => tr!("Set the time by hand"),
     };
     let word = if is_on { "true" } else { "false" };
     Change::new(title, [Step::new(["timedatectl", "set-ntp", word])])
@@ -558,7 +559,7 @@ pub fn set_time(text: &str) -> Result<Change, String> {
         return Err("A time looks like 2027-01-31 18:30, or 18:30.".into());
     }
     let step = Step::new(["timedatectl", "set-time", text]);
-    Ok(Change::new("Set the time", [step]))
+    Ok(Change::new(tr!("Set the time"), [step]))
 }
 
 // Updates
@@ -570,12 +571,12 @@ pub fn versions() -> Vec<String> {
 }
 
 pub fn look_for_updates() -> Change {
-    Change::new("Look for updates", [Step::new(["pkg", "check"])]).with_answer()
+    Change::new(tr!("Look for updates"), [Step::new(["pkg", "check"])]).with_answer()
 }
 
 pub fn update() -> Change {
     Change::new(
-        "Get the new version of the system",
+        tr!("Get the new version of the system"),
         [
             Step::new(["pkg", "update"]),
             Step::new(["pkg", "upgrade", "-y"]),
@@ -586,7 +587,11 @@ pub fn update() -> Change {
 
 pub fn go_back() -> Change {
     let step = Step::new(["pkg", "rollback", "-y"]);
-    Change::new("Go back to the version before, with the next start", [step]).with_answer()
+    Change::new(
+        tr!("Go back to the version before, with the next start"),
+        [step],
+    )
+    .with_answer()
 }
 
 /// The layout that the consoles have, which `loadkeys` says before all that there are.
@@ -598,8 +603,17 @@ pub fn console_layout() -> String {
 /// For the login and the consoles, also after the next start.
 pub fn set_console_layout(name: &str) -> Change {
     Change::new(
-        "Use this layout for everybody",
+        tr!("Use this layout for everybody"),
         [Step::new(["loadkeys", name])],
+    )
+}
+
+/// For the login, and for users who have not chosen one.
+pub fn set_language(locale: &str) -> Change {
+    let locale = format!("LANG={locale}");
+    Change::new(
+        tr!("Use this language for everybody"),
+        [Step::new(["localectl", "set-locale", &locale])],
     )
 }
 

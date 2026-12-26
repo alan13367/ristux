@@ -98,6 +98,9 @@ pub fn start(command: &[OsString], given: Given) -> io::Result<Running> {
     if let Some(home) = env::var_os("HOME") {
         program.current_dir(home);
     }
+    if let Some(language) = ristux_language::chosen() {
+        program.env("LANG", language.locale);
+    }
     let mut control = None;
     if given.has_wishes {
         let (ours, theirs) = UnixStream::pair()?;

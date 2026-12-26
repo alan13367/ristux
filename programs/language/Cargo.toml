@@ -1,0 +1,10 @@
+[package]
+name = "ristux-language"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# The texts of the desktop in other languages. English is in the programs themselves.
+
+[dependencies]
+ristux-settings = { path = "../settings" }

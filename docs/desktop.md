@@ -199,6 +199,21 @@ Each one works alone, has its tests, and leaves a system that can be used.
    windows that fill half of the screen, with Super and an arrow, or when they are pulled to its
    edge.
 
+## Languages
+
+The desktop and the installer speak English, German, Spanish, and French.
+
+- **English is in the programs,** and is the key for the other languages: `tr!("Log out")`, or
+  `tr!("{} of {}", a, b)` with values. What has no translation shows in English.
+- **`programs/language/texts/` has a file for each language,** with an English line and its translation
+  in turn. A test of the crate reads the sources and names every text that a file lacks or has too
+  much. For another language, add its file and a line in `LANGUAGES`.
+- **Each user can choose one in the settings,** and open windows change at once. The desktop puts it
+  into `LANG` for what it starts, so programs for Linux use it if they have it.
+- **`/etc/locale.conf` is for everybody else,** and for the login. `localectl set-locale LANG=es_ES.UTF-8`
+  sets it, and so does the installer. Logins in terminals and through SSH get it as `LANG`.
+- **Commands speak English,** because scripts and agents read what they say.
+
 ## What is missing
 
 - **Until there is a driver for the display:** one resolution, chosen by the firmware, one monitor, and
@@ -208,7 +223,7 @@ Each one works alone, has its tests, and leaves a system that can be used.
   windows of X11.
 - **Typing** Chinese, Japanese, and Korean takes input methods. Text from right to left is not laid
   out yet.
-- **Languages:** all texts are in English.
+- **Languages:** Firefox stays in English until one adds its language in its own settings.
 - **Accessibility:** a screen reader, a magnifier, and keys that stay down.
 - **Customising** has far to go. There are colors, sizes, the background, and the panel at the top or
   bottom with its programs. Fonts, shortcuts, widgets, more than one panel, and windows that arrange

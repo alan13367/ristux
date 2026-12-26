@@ -132,6 +132,7 @@ link /usr/lib/systemd/system/systemd-timesyncd.service timesync.service
 link /etc/systemd/system/multi-user.target.wants/timesync.service /usr/lib/systemd/system/timesync.service
 file /etc/systemd/timesyncd.conf etc/timesyncd.conf
 file /bin/timedatectl ../build/programs/out/timedatectl
+file /bin/localectl ../build/programs/out/localectl
 file /usr/lib/systemd/system/models.service share/systemd/models.service
 link /etc/systemd/system/multi-user.target.wants/models.service /usr/lib/systemd/system/models.service
 file /bin/desktop ../build/programs/out/desktop

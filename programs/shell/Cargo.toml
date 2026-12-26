@@ -8,6 +8,7 @@ license = "MIT"
 # the files.
 
 [dependencies]
+ristux-language = { path = "../language" }
 libc = "0.2"
 qrcodegen = "1.8"
 ristux-toolkit = { path = "../toolkit" }

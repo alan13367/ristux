@@ -1,5 +1,6 @@
 //! Copying, moving, and deleting files, in a thread of its own.
 
+use ristux_language::tr;
 use std::{
     ffi::{OsStr, OsString},
     fmt::Write as _,
@@ -88,7 +89,7 @@ pub fn copy(
         return Ok(());
     }
     if !kind.is_file() {
-        return Err(problem(io::Error::other("this is not a usual file")));
+        return Err(problem(io::Error::other(tr!("this is not a usual file"))));
     }
     copy_content(from, to, stop, done)?;
     fs::set_permissions(to, about.permissions()).map_err(|error| (to.into(), error))

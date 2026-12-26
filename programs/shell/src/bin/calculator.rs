@@ -1,5 +1,6 @@
 //! `calculator`: calculates what somebody types, and shows the result while they do.
 
+use ristux_language::tr;
 use ristux_shell::{
     calculation::{calculate, shown},
     complain,
@@ -163,7 +164,7 @@ fn main() {
     };
     let result = run(calculator, |desktop| {
         Window::new(&Options {
-            title: "Calculator",
+            title: tr!("Calculator"),
             name: "calculator",
             size: (pixels(desktop, 360), pixels(desktop, 500)),
             smallest: (pixels(desktop, 300), pixels(desktop, 400)),

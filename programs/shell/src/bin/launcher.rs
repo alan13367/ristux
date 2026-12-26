@@ -1,6 +1,7 @@
 //! `launcher`: finds programs by what the user types, and starts them. The desktop starts it with
 //! the Super key, and ends it with the same key.
 
+use ristux_language::tr;
 use ristux_shell::{
     Wish,
     applications::{self, Application},
@@ -90,32 +91,32 @@ fn find(programs: &[Application], wanted: &str) -> Vec<Choice> {
         let result = format!("= {result}");
         choices.insert(
             0,
-            choice("calculator", &result, "Go on in the calculator", act),
+            choice("calculator", &result, tr!("Go on in the calculator"), act),
         );
     }
     let wishes = [
         (
             "lock",
-            "Lock",
-            "Hides everything until you type your password",
+            tr!("Lock"),
+            tr!("Hides everything until you type your password"),
             Wish::Lock,
         ),
         (
             "log-out",
-            "Log out",
-            "Ends all programs of the desktop",
+            tr!("Log out"),
+            tr!("Ends all programs of the desktop"),
             Wish::LogOut,
         ),
         (
             "rotate-cw",
-            "Restart",
-            "Starts the computer again",
+            tr!("Restart"),
+            tr!("Starts the computer again"),
             Wish::Restart,
         ),
         (
             "power",
-            "Turn off",
-            "Ends all programs and turns the computer off",
+            tr!("Turn off"),
+            tr!("Ends all programs and turns the computer off"),
             Wish::PowerOff,
         ),
     ];
@@ -134,11 +135,11 @@ fn find(programs: &[Application], wanted: &str) -> Vec<Choice> {
         }
     }
     let command = wanted.trim();
-    let name = format!("Run `{command}`");
+    let name = tr!("Run `{}`", command);
     choices.push(choice(
         "terminal",
         &name,
-        "In a terminal",
+        tr!("In a terminal"),
         Act::Run(command.into()),
     ));
     choices
@@ -196,7 +197,7 @@ impl Program for Launcher {
             icon("search", 20).paint(Paint::Dim),
             field(
                 &*self.wanted,
-                "Search programs, or type a command",
+                tr!("Search programs, or type a command"),
                 Message::Text,
             )
             .fill(Paint::Own(0))

@@ -114,6 +114,16 @@ fn become_user(account: &Account) -> bool {
         && sys::setuid(account.uid) >= 0
 }
 
+/// What `localectl` has set for everybody.
+fn system_language() -> Option<Vec<u8>> {
+    let text = read_file(b"/etc/locale.conf")?;
+    let mut lines = text.split(|byte| *byte == b'\n');
+    let value = lines.find_map(|line| line.strip_prefix(b"LANG="))?;
+    let is_harmless = |it: &u8| it.is_ascii_alphanumeric() || b"_.-@".contains(it);
+    let is_good = !value.is_empty() && value.len() < 32 && value.iter().all(is_harmless);
+    is_good.then(|| value.to_vec())
+}
+
 /// A list of `NAME=value`, for a program that somebody else will run.
 pub struct Environment(Vec<Vec<u8>>);
 
@@ -146,6 +156,11 @@ impl Environment {
             is_known && is_harmless && value.len() < 4096
         });
         environment.set(b"PATH", SAFE_PATH);
+        if environment.get(b"LANG").is_none()
+            && let Some(language) = system_language()
+        {
+            environment.set(b"LANG", &language);
+        }
         environment
     }
 

@@ -8,6 +8,7 @@ mod keys;
 mod marked;
 mod view;
 
+use ristux_language::tr;
 use std::{
     env,
     error::Error,
@@ -100,8 +101,9 @@ struct App {
 impl App {
     fn new(wishes: Wishes) -> Result<Self, Box<dyn Error>> {
         let settings = Desktop::read();
+        ristux_language::choose(settings.language.as_deref());
         let view = View::new(Fonts::default(), settings.terminal_text_size);
-        let name = wishes.title.as_deref().unwrap_or("Terminal");
+        let name = wishes.title.as_deref().unwrap_or(tr!("Terminal"));
         let window = Window::new(&Options {
             title: name,
             name: "terminal",
@@ -177,6 +179,7 @@ impl App {
     fn apply_settings(&mut self) -> Result<(), Box<dyn Error>> {
         let before = self.settings.terminal_text_size;
         self.settings = Desktop::read();
+        ristux_language::choose(self.settings.language.as_deref());
         // Who has chosen another size for this window keeps it.
         if self.view.size == before && self.settings.terminal_text_size != before {
             self.zoom(self.settings.terminal_text_size - before)?;
@@ -209,7 +212,7 @@ impl App {
         self.window.show(&changes)?;
         if self.title.is_none() {
             let title = match self.terminal.title() {
-                "" => "Terminal",
+                "" => tr!("Terminal"),
                 title => title,
             };
             self.window.set_title(title);
@@ -225,7 +228,7 @@ impl App {
         if self.window.has_focus() {
             return;
         }
-        let title = [&*title, self.terminal.title(), "Terminal"]
+        let title = [&*title, self.terminal.title(), tr!("Terminal")]
             .into_iter()
             .find(|it| !it.is_empty());
         let notice = Notice {

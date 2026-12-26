@@ -1,5 +1,5 @@
 #!/bin/bash
-# Checks 'timedatectl' and the service that keeps the clock right, with a time server of its own.
+# Checks 'timedatectl', 'localectl', and the service that keeps the clock right, with a time server of its own.
 passed=0 failed=0
 is() {
     if [ "$2" = "$3" ]; then passed=$((passed + 1)); else
@@ -106,5 +106,21 @@ kill $server
 cp kept.conf $settings
 timedatectl set-ntp yes
 is "on again" "$(systemctl is-active timesync)" active
+
+# The language of the system
+[ -e /etc/locale.conf ] && cp /etc/locale.conf .
+localectl set-locale es_ES.UTF-8 LC_TIME=de_DE.UTF-8
+is "the file" "$(cat /etc/locale.conf)" $'LANG=es_ES.UTF-8\nLC_TIME=de_DE.UTF-8'
+has "status of the language" "$(localectl)" "System Locale: LANG=es_ES.UTF-8"
+is "a login gets it" "$(env -u LANG su -l alice -c 'echo $LANG')" es_ES.UTF-8
+is "unless it has one" "$(LANG=fr_FR.UTF-8 su -l alice -c 'echo $LANG')" fr_FR.UTF-8
+for wrong in es LC_ALL=es_ES.UTF-8 'LANG=a;b.UTF-8' ../x.UTF-8; do
+    localectl set-locale "$wrong" 2> /dev/null; is "not $wrong" $? 1
+done
+is "nothing has changed" "$(localectl | grep -c es_ES)" 1
+has "not everybody" "$(su alice -c 'localectl set-locale C.UTF-8' 2>&1)" "Permission denied"
+is "languages" "$(localectl list-locales | grep -c -x -e C.UTF-8 -e fr_FR.UTF-8)" 2
+is "keyboards" "$(localectl list-keymaps | grep -c -x -e us -e es)" 2
+rm /etc/locale.conf; [ -e locale.conf ] && cp locale.conf /etc
 cd /; rm -r $work
 echo "clock.sh: $passed passed, $failed failed"

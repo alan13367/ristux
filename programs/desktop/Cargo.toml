@@ -16,6 +16,7 @@ name = "desktop_check"
 path = "src/check.rs"
 
 [dependencies]
+ristux-language = { path = "../language" }
 libc = "0.2"
 ristux-drawing = { path = "../drawing" }
 ristux-settings = { path = "../settings" }

@@ -5,6 +5,7 @@
 //! with a zero between their paths, and `--title=TITLE` says what they are for. Without a choice the
 //! status is 1.
 
+use ristux_language::tr;
 use std::{
     collections::BTreeSet,
     env,
@@ -28,7 +29,7 @@ use std::{
 use ristux_shell::{
     applications::{self, Application},
     complain, kinds, start,
-    status::{MONTHS, Time},
+    status::{Time, month_name, short},
     work::{self, Problem, Work},
 };
 use ristux_toolkit::{
@@ -218,7 +219,7 @@ fn size_text(size: u64) -> String {
 
 fn time_text(modified: i64, now: &Time) -> String {
     let time = Time::at(modified);
-    let month = &MONTHS[time.month.rem_euclid(12) as usize][..3];
+    let month = short(month_name(time.month));
     match () {
         _ if (time.year, time.month, time.day) == (now.year, now.month, now.day) => {
             format!("{:02}:{:02}", time.hour, time.minute)
@@ -295,22 +296,22 @@ fn find_places(sticks: &[Volume]) -> Vec<Place> {
         stick: None,
     };
     if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        places.push(place("house", "Home".into(), home.clone()));
+        places.push(place("house", tr!("Home").into(), home.clone()));
         let own = [
-            ("app-window", "Desktop"),
-            ("file-text", "Documents"),
-            ("download", "Downloads"),
-            ("image", "Pictures"),
-            ("file-code", "Projects"),
+            ("app-window", "Desktop", tr!("Desktop")),
+            ("file-text", "Documents", tr!("Documents")),
+            ("download", "Downloads", tr!("Downloads")),
+            ("image", "Pictures", tr!("Pictures")),
+            ("file-code", "Projects", tr!("Projects")),
         ];
-        for (icon, name) in own {
+        for (icon, name, label) in own {
             let path = home.join(name);
             if path.is_dir() {
-                places.push(place(icon, name.into(), path));
+                places.push(place(icon, label.into(), path));
             }
         }
     }
-    places.push(place("hard-drive", "System".into(), "/".into()));
+    places.push(place("hard-drive", tr!("System").into(), "/".into()));
     let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
     for mount in mounts.lines() {
         let mut words = mount.split(' ');
@@ -333,7 +334,7 @@ fn find_places(sticks: &[Volume]) -> Vec<Place> {
         stick: Some(stick.clone()),
     }));
     if let Some(trash) = work::trash() {
-        places.push(place("trash-2", "Trash".into(), trash.join("files")));
+        places.push(place("trash-2", tr!("Trash").into(), trash.join("files")));
     }
     places
 }
@@ -541,7 +542,7 @@ impl Files {
         } else if is_save || path.exists() {
             answer(&[path]);
         } else {
-            self.problem = Some(format!("There is no `{name}` here"));
+            self.problem = Some(tr!("There is no `{}` here", name));
         }
     }
 
@@ -565,15 +566,15 @@ impl Files {
             return;
         }
         if self.busy.is_some() {
-            self.problem = Some("Something else is still going on".into());
+            self.problem = Some(tr!("Something else is still going on").into());
             return;
         }
         let stop = Arc::new(AtomicBool::new(false));
         let label = match work {
-            Work::Copy => "Copying",
-            Work::Move => "Moving",
-            Work::Throw => "Moving to the trash",
-            Work::Delete => "Deleting",
+            Work::Copy => tr!("Copying"),
+            Work::Move => tr!("Moving"),
+            Work::Throw => tr!("Moving to the trash"),
+            Work::Delete => tr!("Deleting"),
         };
         let Ok(bell) = self.bell.1.try_clone() else {
             return;
@@ -669,7 +670,7 @@ impl Files {
         if is_here && !self.leave() {
             return;
         }
-        self.problem = Some(format!("Saving everything on {title}…"));
+        self.problem = Some(tr!("Saving everything on {}…", title));
         self.ask(move || {
             let result = ristux_volumes::ask("eject", &disk);
             let result = result.unwrap_or_else(|error| Err(error.to_string()));
@@ -712,8 +713,8 @@ impl Files {
                 News::Opened(Err(problem)) => self.problem = Some(problem),
                 News::Ejected(name, result) => {
                     self.problem = Some(match result {
-                        Ok(()) => format!("{name} can be pulled out now"),
-                        Err(problem) => format!("{name} is still needed: {problem}"),
+                        Ok(()) => tr!("{} can be pulled out now", name),
+                        Err(problem) => tr!("{} is still needed: {}", name, problem),
                     });
                 }
                 News::Total(total) => {
@@ -767,7 +768,7 @@ impl Files {
         };
         let name = name.trim();
         if name.is_empty() || name.contains('/') || matches!(name, "." | "..") {
-            self.problem = Some(format!("`{name}` cannot be a name"));
+            self.problem = Some(tr!("`{}` cannot be a name", name));
             return;
         }
         let new = self.directory.join(name);
@@ -825,16 +826,16 @@ fn act(
     match work {
         Work::Delete => work::delete(path),
         Work::Throw => {
-            let trash = work::trash().ok_or_else(|| problem("you have no trash"))?;
+            let trash = work::trash().ok_or_else(|| problem(tr!("you have no trash")))?;
             work::throw(path, &trash, time)
         }
         Work::Copy | Work::Move => {
             if work::is_within(target, path) {
-                return Err(problem("a directory cannot go into itself"));
+                return Err(problem(tr!("a directory cannot go into itself")));
             }
             let name = path
                 .file_name()
-                .ok_or_else(|| problem("this has no name"))?;
+                .ok_or_else(|| problem(tr!("this has no name")))?;
             if work == Work::Move && path.parent() == Some(target) {
                 return Ok(());
             }
@@ -950,11 +951,11 @@ impl Files {
                 .on_click(Message::Sort(order))
         };
         let head = row([
-            head("Name", Order::Name).wide(),
-            head("Size", Order::Size)
+            head(tr!("Name"), Order::Name).wide(),
+            head(tr!("Size"), Order::Size)
                 .width(Length::Fixed(80))
                 .along(Align::End),
-            head("Changed", Order::Time)
+            head(tr!("Changed"), Order::Time)
                 .width(Length::Fixed(120))
                 .along(Align::End),
         ])
@@ -1024,7 +1025,7 @@ impl Files {
             if *is_cut { row.border(Paint::Dim) } else { row }
         });
         let empty = self.entries.is_empty().then(|| {
-            column([text("There is nothing here").paint(Paint::Dim)])
+            column([text(tr!("There is nothing here")).paint(Paint::Dim)])
                 .centered()
                 .fill_all()
         });
@@ -1042,7 +1043,7 @@ impl Files {
     fn foot(&self) -> Element<Message> {
         let mut parts = Vec::new();
         if let Some(chooser) = &self.chooser {
-            let name = field(&*chooser.name, "Name of the file", Message::ChosenName)
+            let name = field(&*chooser.name, tr!("Name of the file"), Message::ChosenName)
                 .submit(Message::Choose)
                 .wide();
             let several = self.several().len();
@@ -1050,19 +1051,19 @@ impl Files {
             let name = match chooser.choice {
                 Choice::Save => name.focused(),
                 Choice::Directory => text(self.directory.to_string_lossy()).wide(),
-                _ if several > 0 => text(format!("{several} files")).wide(),
+                _ if several > 0 => text(tr!("{} files", several)).wide(),
                 _ => name,
             };
             let label = match chooser.choice {
-                Choice::Save => "Save",
-                Choice::Directory => "Choose",
-                _ => "Open",
+                Choice::Save => tr!("Save"),
+                Choice::Directory => tr!("Choose"),
+                _ => tr!("Open"),
             };
             let problem = self.problem.iter();
             parts.extend(problem.map(|it| text(&**it).text_size(13.0).paint(Paint::Danger)));
             parts.extend([
                 name,
-                button("Cancel", Message::Escape),
+                button(tr!("Cancel"), Message::Escape),
                 main_button(label, Message::Choose).off(!self.has_choice()),
             ]);
             return row(parts)
@@ -1080,8 +1081,8 @@ impl Files {
             let files = sizes.filter(|entry| !entry.is_directory);
             let size: u64 = files.map(|entry| entry.size).sum();
             let count = |count: usize| match count {
-                1 => String::from("1 item"),
-                count => format!("{count} items"),
+                1 => tr!("1 item").into(),
+                count => tr!("{} items", count),
             };
             let label = match self.marked.len() {
                 0 => count(self.entries.len()),
@@ -1119,40 +1120,41 @@ impl Files {
             .on_click(message)
         };
         let has_taken = self.taken.is_some();
-        let paste = entry("clipboard-paste", "Paste", "Ctrl+V", Message::Paste).off(!has_taken);
+        let paste =
+            entry("clipboard-paste", tr!("Paste"), "Ctrl+V", Message::Paste).off(!has_taken);
         let parts = match self.marked.is_empty() {
             true => vec![
                 paste,
                 entry(
                     "folder-plus",
-                    "New directory",
+                    tr!("New directory"),
                     "Ctrl+N",
                     Message::NewDirectory,
                 ),
                 entry(
                     "square-terminal",
-                    "Open in a terminal",
+                    tr!("Open in a terminal"),
                     "",
                     Message::Terminal,
                 ),
-                entry("check", "Choose all", "Ctrl+A", Message::MarkAll),
+                entry("check", tr!("Choose all"), "Ctrl+A", Message::MarkAll),
             ],
             false => vec![
-                entry("external-link", "Open", "Enter", Message::Open),
+                entry("external-link", tr!("Open"), "Enter", Message::Open),
                 line(),
-                entry("copy", "Copy", "Ctrl+C", Message::Take(false)),
-                entry("scissors", "Cut", "Ctrl+X", Message::Take(true)),
+                entry("copy", tr!("Copy"), "Ctrl+C", Message::Take(false)),
+                entry("scissors", tr!("Cut"), "Ctrl+X", Message::Take(true)),
                 paste,
-                entry("file-text", "Copy the path", "", Message::CopyPath),
+                entry("file-text", tr!("Copy the path"), "", Message::CopyPath),
                 line(),
-                entry("pencil", "Rename", "F2", Message::Rename).off(self.marked.len() > 1),
+                entry("pencil", tr!("Rename"), "F2", Message::Rename).off(self.marked.len() > 1),
                 entry(
                     "trash-2",
-                    "Move to the trash",
+                    tr!("Move to the trash"),
                     "Del",
                     Message::Work(Work::Throw),
                 ),
-                entry("x", "Delete", "Shift+Del", Message::AskToDelete),
+                entry("x", tr!("Delete"), "Shift+Del", Message::AskToDelete),
             ],
         };
         column(parts)
@@ -1175,16 +1177,16 @@ impl Files {
                 let what = match paths.as_slice() {
                     [path] => {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        format!("Delete `{name}` for ever?")
+                        tr!("Delete `{}` for ever?", name)
                     }
-                    paths => format!("Delete {} items for ever?", paths.len()),
+                    paths => tr!("Delete {} items for ever?", paths.len()),
                 };
-                let delete = main_button("Delete", Message::Work(Work::Delete));
+                let delete = main_button(tr!("Delete"), Message::Work(Work::Delete));
                 vec![
                     title(what).wrapped(),
-                    text("They will not be in the trash.").paint(Paint::Dim),
+                    text(tr!("They will not be in the trash.")).paint(Paint::Dim),
                     row([
-                        button("Cancel", Message::Escape),
+                        button(tr!("Cancel"), Message::Escape),
                         delete.fill(Paint::Danger),
                     ]),
                 ]
@@ -1192,27 +1194,27 @@ impl Files {
             Question::Replace(path) => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 vec![
-                    title(format!("Write over `{name}`?")).wrapped(),
-                    text("What is in the file will be gone.").paint(Paint::Dim),
+                    title(tr!("Write over `{}`?", name)).wrapped(),
+                    text(tr!("What is in the file will be gone.")).paint(Paint::Dim),
                     row([
-                        button("Cancel", Message::Escape),
-                        main_button("Write over it", Message::Choose),
+                        button(tr!("Cancel"), Message::Escape),
+                        main_button(tr!("Write over it"), Message::Choose),
                     ]),
                 ]
             }
             Question::Name(path, name) => {
                 let label = if path.is_some() {
-                    "Rename"
+                    tr!("Rename")
                 } else {
-                    "New directory"
+                    tr!("New directory")
                 };
                 vec![
                     title(label),
-                    field(&**name, "Name", Message::Name)
+                    field(&**name, tr!("Name"), Message::Name)
                         .submit(Message::HasName)
                         .focused(),
                     row([
-                        button("Cancel", Message::Escape),
+                        button(tr!("Cancel"), Message::Escape),
                         main_button("OK", Message::HasName),
                     ]),
                 ]
@@ -1568,11 +1570,11 @@ fn main() {
     // Without links and points, so that the way up is right.
     let directory = fs::canonicalize(&directory).unwrap_or(directory);
     let title = title.as_deref().unwrap_or(match choice {
-        None => "Files",
-        Some(Choice::Open) => "Open a file",
-        Some(Choice::OpenMany) => "Open files",
-        Some(Choice::Save) => "Save as",
-        Some(Choice::Directory) => "Choose a directory",
+        None => tr!("Files"),
+        Some(Choice::Open) => tr!("Open a file"),
+        Some(Choice::OpenMany) => tr!("Open files"),
+        Some(Choice::Save) => tr!("Save as"),
+        Some(Choice::Directory) => tr!("Choose a directory"),
     });
     let result = Files::new(directory).map_err(Into::into).and_then(|files| {
         let chooser = choice.map(|choice| Chooser { choice, name });

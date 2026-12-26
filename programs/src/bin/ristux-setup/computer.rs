@@ -1,5 +1,6 @@
 //! What the computer has, and whether it works.
 
+use ristux_language::tr;
 use std::{fs, fs::File, ops::Range, path::Path};
 
 use ristux_programs::{
@@ -31,7 +32,7 @@ impl Disk {
     /// What it is, for people.
     pub fn title(&self) -> String {
         let model = match self.model.is_empty() {
-            true => "Disk",
+            true => tr!("Disk"),
             false => &self.model,
         };
         format!("{model}, {} ({})", size(self.bytes), self.name)
@@ -44,12 +45,12 @@ impl Disk {
 
     pub fn holds(&self) -> String {
         let place = match self.is_external {
-            true => ", connected with USB",
+            true => tr!(", connected with USB"),
             false => "",
         };
         match self.systems.is_empty() {
             true => format!("{}{place}", self.content),
-            false => format!("Has {}{place}", self.systems.join(" and ")),
+            false => tr!("Has {}{}", self.systems.join(", "), place),
         }
     }
 }
@@ -124,7 +125,7 @@ fn look_at(disk: &disks::Device, parts: &[&disks::Device]) -> Disk {
         kinds.push(content.kind);
     }
     if systems.is_empty() && kinds.iter().any(|kind| kind == "ntfs") {
-        systems.push("data of Windows".to_owned());
+        systems.push(tr!("data of Windows").to_owned());
     }
     systems.sort();
     systems.dedup();
@@ -142,11 +143,11 @@ fn look_at(disk: &disks::Device, parts: &[&disks::Device]) -> Disk {
             .as_ref()
             .and_then(disks::content)
         {
-            Some(content) => format!("Has a file system ({})", content.kind),
-            None => "Empty".to_owned(),
+            Some(content) => tr!("Has a file system ({})", content.kind),
+            None => tr!("Empty").to_owned(),
         },
-        1 => "Has one partition".to_owned(),
-        count => format!("Has {count} partitions"),
+        1 => tr!("Has one partition").to_owned(),
+        count => tr!("Has {} partitions", count),
     };
     Disk {
         name: disk.name.clone(),
@@ -219,7 +220,7 @@ pub fn address() -> Option<String> {
         match line.split_once(": ") {
             Some(("Interface", name)) => card = name,
             Some(("IP Address", address)) if address != "none" => {
-                return Some(format!("{address} on {card}"));
+                return Some(tr!("{} on {}", address, card));
             }
             _ => {}
         }
@@ -262,7 +263,7 @@ fn describe(names: &Names, device: &Device) -> String {
             format!("{maker} {} ({:04x})", class.to_lowercase(), device.product)
         }
         _ => {
-            let class = names.class(device.class).unwrap_or("Device");
+            let class = names.class(device.class).unwrap_or(tr!("Device"));
             format!("{class} ({:04x}:{:04x})", device.vendor, device.product)
         }
     }
@@ -273,15 +274,15 @@ pub fn report(disks: &[Disk]) -> Vec<Row> {
     let mut rows = Vec::new();
     let processor = value("/proc/cpuinfo", "model name").unwrap_or_default();
     let cores = std::thread::available_parallelism().map_or(1, |count| count.get());
-    let detail = format!("{}, {cores} cores", short(&processor));
-    rows.push(row(Mark::Good, "Processor", detail));
+    let detail = tr!("{}, {} cores", short(&processor), cores);
+    rows.push(row(Mark::Good, tr!("Processor"), detail));
     let memory = value("/proc/meminfo", "MemTotal").unwrap_or_default();
     let kib: u64 = memory.trim_end_matches(" kB").parse().unwrap_or(0);
     let tenths = (kib * 10).div_ceil(1 << 20);
     let detail = format!("{}.{} GiB", tenths / 10, tenths % 10);
-    rows.push(row(Mark::Good, "Memory", detail));
+    rows.push(row(Mark::Good, tr!("Memory"), detail));
     for disk in disks {
-        rows.push(row(Mark::Good, "Disk", disk.title()));
+        rows.push(row(Mark::Good, tr!("Disk"), disk.title()));
     }
 
     let names = Names::read(NAMES);
@@ -289,17 +290,17 @@ pub fn report(disks: &[Disk]) -> Vec<Row> {
     let mut unknown = Vec::new();
     for device in &devices {
         let kind = match device.class >> 8 {
-            0x0200 | 0x0280 | 0x0d00..=0x0dff => "Network",
-            0x0300..=0x03ff => "Screen",
-            0x0401 | 0x0403 => "Sound",
+            0x0200 | 0x0280 | 0x0d00..=0x0dff => tr!("Network"),
+            0x0300..=0x03ff => tr!("Screen"),
+            0x0401 | 0x0403 => tr!("Sound"),
             // Disks have lines of their own, unless their controller has a problem.
             0x0100..=0x01ff | 0x0805 | 0x0c03 if device.is_working && device.is_supported => {
                 continue;
             }
-            0x0100..=0x01ff | 0x0805 => "Storage",
+            0x0100..=0x01ff | 0x0805 => tr!("Storage"),
             0x0c03 => "USB",
             // Nobody misses a driver for the rest, such as for a sensor of the mainboard.
-            _ if device.is_supported && !device.is_working => "Other",
+            _ if device.is_supported && !device.is_working => tr!("Other"),
             _ => continue,
         };
         let name = describe(&names, device);
@@ -308,7 +309,7 @@ pub fn report(disks: &[Disk]) -> Vec<Row> {
             (true, false) => {
                 rows.push(row(Mark::Bad, kind, format!("{name}: {}", device.detail)));
             }
-            (false, _) => unknown.push(row(Mark::Warning, kind, format!("{name}: no driver yet"))),
+            (false, _) => unknown.push(row(Mark::Warning, kind, tr!("{}: no driver yet", name))),
         }
     }
     let text = fs::read_to_string("/proc/devices.txt").unwrap_or_default();
@@ -335,20 +336,20 @@ pub fn report(disks: &[Disk]) -> Vec<Row> {
         }
         let name = format!("{maker} {product}");
         let name = match name.trim() {
-            "" => format!("USB device {number}"),
+            "" => tr!("USB device {}", number),
             name => name.to_owned(),
         };
         let kind = match &class[..2] {
-            "03" => "Input",
-            "01" => "Sound",
-            "02" | "0a" | "e0" => "Network",
-            "08" => "Storage",
+            "03" => tr!("Input"),
+            "01" => tr!("Sound"),
+            "02" | "0a" | "e0" => tr!("Network"),
+            "08" => tr!("Storage"),
             _ => "USB",
         };
         match state {
             "ok" => rows.push(row(Mark::Good, kind, name)),
             "failed" => rows.push(row(Mark::Bad, kind, format!("{name}: {problem}"))),
-            _ => unknown.push(row(Mark::Warning, kind, format!("{name}: no driver yet"))),
+            _ => unknown.push(row(Mark::Warning, kind, tr!("{}: no driver yet", name))),
         }
     }
     rows.extend(unknown);

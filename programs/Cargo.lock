@@ -2063,6 +2063,7 @@ dependencies = [
  "libc",
  "ristux-drawing",
  "ristux-keyboard",
+ "ristux-language",
  "ristux-settings",
  "tiny-skia",
  "wayland-client",
@@ -2114,6 +2115,13 @@ name = "ristux-keyboard"
 version = "0.1.0"
 
 [[package]]
+name = "ristux-language"
+version = "0.1.0"
+dependencies = [
+ "ristux-settings",
+]
+
+[[package]]
 name = "ristux-luks"
 version = "0.1.0"
 dependencies = [
@@ -2131,6 +2139,7 @@ name = "ristux-player"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "ristux-language",
  "ristux-shell",
  "ristux-toolkit",
  "symphonia",
@@ -2151,6 +2160,7 @@ dependencies = [
  "ristux-fat",
  "ristux-highlight",
  "ristux-http",
+ "ristux-language",
  "ristux-luks",
  "ristux-regex",
  "ristux-settings",
@@ -2190,6 +2200,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "qrcodegen",
+ "ristux-language",
  "ristux-toolkit",
  "ristux-volumes",
 ]
@@ -2217,6 +2228,7 @@ name = "ristux-terminal-window"
 version = "0.1.0"
 dependencies = [
  "ristux-drawing",
+ "ristux-language",
  "ristux-pty",
  "ristux-settings",
  "ristux-shell",
@@ -2241,6 +2253,7 @@ version = "0.1.0"
 dependencies = [
  "ristux-drawing",
  "ristux-highlight",
+ "ristux-language",
  "ristux-settings",
  "ristux-window",
 ]
