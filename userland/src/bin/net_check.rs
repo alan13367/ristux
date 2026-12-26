@@ -1097,6 +1097,55 @@ fn check_datagrams(checks: &mut Checks) {
     close([server, client, stranger]);
 }
 
+/// A number in `/proc/net/snmp`, whose lines come in pairs of names and values.
+fn counted(kind: &str, name: &str) -> i64 {
+    let text =
+        String::from_utf8(read_file(b"/proc/net/snmp").unwrap_or_default()).unwrap_or_default();
+    let mut lines = text.lines().filter_map(|line| line.split_once(':'));
+    let mut next = || lines.find(|line| line.0 == kind).map_or("", |line| line.1);
+    let (names, values) = (next(), next());
+    let mut pairs = names.split_whitespace().zip(values.split_whitespace());
+    let value = pairs.find(|pair| pair.0 == name).map(|pair| pair.1);
+    value.and_then(|value| value.parse().ok()).unwrap_or(-1)
+}
+
+fn check_counters(checks: &mut Checks) {
+    const COUNTED: [(&str, &str); 9] = [
+        ("Udp", "InDatagrams"),
+        ("Udp", "OutDatagrams"),
+        ("Udp", "NoPorts"),
+        ("Tcp", "ActiveOpens"),
+        ("Tcp", "PassiveOpens"),
+        ("Tcp", "AttemptFails"),
+        ("Tcp", "OutRsts"),
+        ("Ip", "InReceives"),
+        ("Icmp", "OutMsgs"),
+    ];
+    let all = || COUNTED.map(|(kind, name)| counted(kind, name));
+    let before = all();
+    checks.that(
+        "all of them are there",
+        before.iter().all(|value| *value >= 0),
+    );
+    let (server, _) = bound(DATAGRAM, HERE, 0);
+    let client = socket(DATAGRAM);
+    let _ = send_to(client, b"x", &at(HERE, port_of(server)));
+    let _ = send_to(client, b"x", &at(HERE, 1));
+    let established = counted("Tcp", "CurrEstab");
+    let both = pair();
+    // Something else may connect or end at the same time.
+    let now = counted("Tcp", "CurrEstab");
+    checks.that("a connection from both ends", now >= established + 2);
+    let refused = socket(STREAM);
+    let _ = sys::connect(refused, &at(HERE, 1));
+    let after = all();
+    for ((_, name), (before, after)) in COUNTED.iter().zip(before.iter().zip(&after)) {
+        checks.that(name, after > before);
+    }
+    close([server, client, refused]);
+    close(both);
+}
+
 /// Reads until a signal with a handler comes.
 fn interrupted_read(fd: i32) -> isize {
     extern "C" fn handle(_signal: i32) {}
@@ -1474,6 +1523,7 @@ fn main(args: &[&[u8]]) -> i32 {
         check_latency,
         check_readiness,
         check_datagrams,
+        check_counters,
         check_icmp,
         check_firewall,
         check_names,

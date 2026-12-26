@@ -1,5 +1,6 @@
 //! SSH, for `ssh`, `sshd`, and the programs around them. See docs/ssh.md.
 
+pub mod agent;
 pub mod config;
 pub mod connection;
 pub mod keys;

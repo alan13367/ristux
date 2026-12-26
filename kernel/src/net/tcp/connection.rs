@@ -8,7 +8,7 @@
 use alloc::{collections::VecDeque, vec::Vec};
 
 use super::segment::{Segment, Seq};
-use crate::net::socket::SocketError;
+use crate::net::{counters::TCP, socket::SocketError};
 
 /// Most bytes that wait to be sent or acknowledged, and most that wait to be read.
 pub const CAPACITY: usize = 256 * 1024;
@@ -401,6 +401,9 @@ impl Connection {
     }
 
     pub fn end(&mut self, error: Option<SocketError>) {
+        if error.is_some() && self.is_opening() {
+            TCP.failed.note();
+        }
         self.state = State::Closed;
         self.error = error.or(self.error);
         self.output = VecDeque::new();
@@ -501,6 +504,9 @@ impl Connection {
                 } else {
                     Some(SocketError::ConnectionReset)
                 };
+                if matches!(self.state, State::Established | State::CloseWait) {
+                    TCP.reset.note();
+                }
                 // What came before can still be read, and then the program gets the error.
                 self.end(error);
             } else {
@@ -816,8 +822,9 @@ impl Connection {
                 if self.next == self.first && !self.is_held {
                     self.next = self.first.after(1);
                     self.sent = self.next;
-                    if self.attempts == 0 {
-                        self.timed = Some((self.next, now));
+                    match self.attempts {
+                        0 => self.timed = Some((self.next, now)),
+                        _ => TCP.resent.note(),
                     }
                     send(self.first_segment());
                     self.timer.get_or_insert(now + self.timeout);
@@ -938,6 +945,9 @@ impl Connection {
         let is_fin = self.owes_end() && len == unsent;
         if len == 0 && !is_fin {
             return None;
+        }
+        if is_resent {
+            TCP.resent.note();
         }
         let mut segment = self.segment(start);
         segment.is_fin = is_fin;

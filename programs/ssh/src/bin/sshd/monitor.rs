@@ -3,18 +3,19 @@
 
 use std::{
     collections::HashMap,
-    env, fs,
+    env,
+    fs::{self, DirBuilder},
     io::{self, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     os::{
         fd::{AsFd, BorrowedFd, OwnedFd},
         unix::{
-            fs::MetadataExt,
-            net::UnixStream,
+            fs::{DirBuilderExt, MetadataExt},
+            net::{UnixListener, UnixStream},
             process::{CommandExt, ExitStatusExt},
         },
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
@@ -29,7 +30,7 @@ use ristux_ssh::{
     modes,
     relay::{IN, Polls},
     transport::message,
-    wire::{Put, Reader},
+    wire::{Put, Reader, random},
 };
 
 use crate::{
@@ -55,6 +56,8 @@ pub mod kind {
     // What has no answer, or a later one
     pub const SIGNAL: u8 = 7;
     pub const CONNECT: u8 = 8;
+    /// Like the first ones: a place where programs find the agent of the client.
+    pub const AGENT: u8 = 9;
     /// The first byte says whether it is done.
     pub const ANSWER: u8 = 16;
     pub const EXITED: u8 = 17;
@@ -109,6 +112,37 @@ struct Entered {
     rights: Rights,
 }
 
+/// Where programs reach the agent at the other side. It goes with the connection.
+struct AgentSocket(PathBuf);
+
+/// Only root can change something here, so a path stays what it was.
+const AGENTS: &str = "/run/sshd-agents";
+
+impl AgentSocket {
+    fn new(account: &Account) -> io::Result<(Self, UnixListener)> {
+        match DirBuilder::new().mode(0o711).create(AGENTS) {
+            Err(err) if err.kind() != io::ErrorKind::AlreadyExists => return Err(err),
+            _ => {}
+        }
+        let bytes: [u8; 8] = random().map_err(|err| io::Error::other(err.to_string()))?;
+        let path = Path::new(AGENTS).join(format!("{:016x}", u64::from_ne_bytes(bytes)));
+        // SAFETY: This only changes the mask of new files.
+        let mask = unsafe { libc::umask(0o177) };
+        let listener = UnixListener::bind(&path);
+        // SAFETY: As above.
+        unsafe { libc::umask(mask) };
+        let (listener, own) = (listener?, Self(path));
+        std::os::unix::fs::chown(&own.0, Some(account.user), Some(account.group))?;
+        Ok((own, listener))
+    }
+}
+
+impl Drop for AgentSocket {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 struct Monitor {
     settings: Settings,
     keys: Vec<PrivateKey>,
@@ -123,6 +157,7 @@ struct Monitor {
     /// The programs that run, with the numbers of their channels.
     running: Arc<Mutex<HashMap<u32, u32>>>,
     connects: Arc<Mutex<usize>>,
+    agent: Option<AgentSocket>,
 }
 
 type Outcome = Result<(bool, Vec<u8>, Vec<OwnedFd>), String>;
@@ -203,6 +238,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
         entered: None,
         running: Arc::default(),
         connects: Arc::default(),
+        agent: None,
     };
     let result = monitor.run(&link);
     let _ = protocol.kill();
@@ -267,6 +303,7 @@ impl Monitor {
             (kind::KEY, false) => self.check_key(&mut reader, true),
             (kind::START, true) => self.start(&mut reader),
             (kind::LISTEN, true) => self.listen(&mut reader),
+            (kind::AGENT, true) => self.listen_for_agent(),
             (kind::SIGNAL, true) => return self.signal(&mut reader).map(|()| None),
             (kind::CONNECT, true) => return self.connect(&mut reader).map(|()| None),
             _ => Err("a message that does not belong here came".into()),
@@ -479,6 +516,7 @@ impl Monitor {
             from: self.from,
             here: self.here,
             request: &request,
+            agent: self.agent.as_ref().map(|agent| &*agent.0),
         };
         match program.start() {
             Ok((mut child, files)) => {
@@ -575,6 +613,21 @@ impl Monitor {
             *locked(&connects) -= 1;
         });
         Ok(())
+    }
+
+    fn listen_for_agent(&mut self) -> Outcome {
+        let entered = self.entered.as_ref();
+        let entered = entered.filter(|it| it.rights.can_use_agent && self.settings.allows_agents);
+        let Some(entered) = entered.filter(|_| self.agent.is_none()) else {
+            return no("not allowed");
+        };
+        match AgentSocket::new(&entered.account) {
+            Ok((socket, listener)) => {
+                self.agent = Some(socket);
+                Ok((true, Vec::new(), vec![listener.into()]))
+            }
+            Err(err) => no(describe(&err)),
+        }
     }
 
     fn listen(&self, reader: &mut Reader) -> Outcome {
@@ -706,6 +759,7 @@ struct Program<'a> {
     from: SocketAddr,
     here: SocketAddr,
     request: &'a Request,
+    agent: Option<&'a Path>,
 }
 
 impl Program<'_> {
@@ -752,6 +806,9 @@ impl Program<'_> {
                     here.port()
                 ),
             );
+        if let Some(agent) = self.agent {
+            command.env("SSH_AUTH_SOCK", agent);
+        }
         if let Some(original) = self.original.filter(|original| !nul(original)) {
             command.env("SSH_ORIGINAL_COMMAND", original);
         }

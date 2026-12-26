@@ -6,7 +6,7 @@ use core::cmp::Reverse;
 use super::{
     EthernetFrame, MacAddr,
     address::{Block, IpAddr, Ipv4Addr, Ipv6Addr, prefix_of},
-    dhcp,
+    counters, dhcp,
     discovery::{self, Message, RouterMessage},
     interface::{Claim, FOREVER, Interface, Origin, Own},
     packet::{Content, MAX_PACKET, Packet, SMALLEST_MTU, header_len},
@@ -609,6 +609,7 @@ impl Links {
 
     /// Sends a packet. One that cannot be sent is lost, like on the wire.
     pub fn send(&mut self, packet: Packet, now: u64) {
+        counters::note_sent(&packet);
         if self.is_own(packet.to) {
             if self.looped.len() < MAX_LOOPED {
                 self.looped.push_back(packet);
@@ -622,8 +623,12 @@ impl Links {
                 let mtu = self.narrow.iter().find(|(ip, ..)| *ip == packet.to);
                 interface.send(packet, way.hop, mtu.map(|(_, mtu, _)| *mtu), now);
             }
-            None if !self.unreachable.contains(&packet.to) => self.unreachable.push(packet.to),
-            None => {}
+            None => {
+                counters::of(packet.to.is_v6()).lost.note();
+                if !self.unreachable.contains(&packet.to) {
+                    self.unreachable.push(packet.to);
+                }
+            }
         }
     }
 

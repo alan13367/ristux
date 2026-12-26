@@ -8,7 +8,10 @@ use std::{
 };
 
 use ristux_programs::accounts::Account;
-use ristux_ssh::config::{self, Line};
+use ristux_ssh::{
+    agent,
+    config::{self, Line},
+};
 
 /// Connections to one side that go on from the other one.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -75,6 +78,14 @@ pub struct Options {
     pub wants_v6: Option<bool>,
     pub direct: Option<(String, u16)>,
     pub proxy: Option<String>,
+    /// Where `ssh-agent` listens.
+    pub agent: Option<PathBuf>,
+    /// The agent that programs at the other side can use.
+    pub forwarded_agent: Option<PathBuf>,
+    /// Whether an agent may only offer the keys that are named here.
+    pub only_own_keys: bool,
+    /// Whether keys go to the agent after their password was typed, how long, and with questions.
+    pub adds_keys: Option<(Option<u32>, bool)>,
 }
 
 pub const USAGE: &str = "\
@@ -172,8 +183,13 @@ impl Arguments {
             'g' => self.others_can_use = true,
             '4' => self.wants_v6 = Some(false),
             '6' => self.wants_v6 = Some(true),
+            'A' | 'a' => self.lines.push(Line {
+                number: 0,
+                keyword: "forwardagent".into(),
+                values: vec![if letter == 'A' { "yes" } else { "no" }.into()],
+            }),
             // There is nothing to turn on or off for these.
-            'A' | 'a' | 'C' | 'K' | 'k' | 'X' | 'x' | 'Y' | 'y' => {}
+            'C' | 'K' | 'k' | 'X' | 'x' | 'Y' | 'y' => {}
             _ => return Err(format!("unknown option -- {letter}\n{USAGE}")),
         }
         Ok(())
@@ -387,10 +403,10 @@ pub fn users_name() -> String {
 }
 
 /// Settings of OpenSSH that have no effect here, which is no problem.
-const HARMLESS: &str = " addkeystoagent canonicaldomains canonicalizehostname checkhostip \
-ciphers compression controlmaster controlpath controlpersist enableescapecommandline forwardagent \
+const HARMLESS: &str = " canonicaldomains canonicalizehostname checkhostip \
+ciphers compression controlmaster controlpath controlpersist enableescapecommandline \
 forwardx11 forwardx11trusted gssapiauthentication gssapidelegatecredentials hostbasedauthentication \
-hostkeyalgorithms identityagent ipqos kexalgorithms loglevel macs permitlocalcommand localcommand \
+hostkeyalgorithms ipqos kexalgorithms loglevel macs permitlocalcommand localcommand \
 pubkeyacceptedalgorithms pubkeyacceptedkeytypes rekeylimit syslogfacility tcpkeepalive tag \
 updatehostkeys usekeychain visualhostkey verifyhostkeydns warnweakcrypto xauthlocation ignoreunknown \
 streamlocalbindmask streamlocalbindunlink fingerprinthash certificatefile casignaturealgorithms \
@@ -495,6 +511,10 @@ impl Options {
             wants_v6: arguments.wants_v6,
             direct: None,
             proxy: None,
+            agent: agent::socket(),
+            forwarded_agent: None,
+            only_own_keys: false,
+            adds_keys: None,
         };
         options.read(&finder.lines)?;
         match (arguments.terminals, arguments.no_terminal) {
@@ -530,6 +550,7 @@ impl Options {
             self.host = line.value()?.replace("%h", &self.name).replace("%%", "%");
         }
         let (mut jump, mut known, mut switches) = (None, None, [None; 2]);
+        let mut forwards = None;
         for line in lines {
             let keyword = line.keyword.as_str();
             const LISTS: [&str; 6] = [
@@ -598,8 +619,30 @@ impl Options {
                 "passwordauthentication"
                 | "kbdinteractiveauthentication"
                 | "challengeresponseauthentication"
-                | "pubkeyauthentication"
-                | "identitiesonly" => {}
+                | "pubkeyauthentication" => {}
+                "identitiesonly" => self.only_own_keys = line.is_yes()?,
+                "identityagent" => {
+                    self.agent = match line.value()? {
+                        "none" => None,
+                        agent::VARIABLE => agent::socket(),
+                        value => self.place(value),
+                    }
+                }
+                "forwardagent" => {
+                    forwards = Some(line.value()?.to_owned()).filter(|value| value != "no")
+                }
+                "addkeystoagent" => {
+                    let mut values = line.values.iter().map(String::as_str).peekable();
+                    self.adds_keys =
+                        match values.next_if(|it| ["yes", "no", "ask", "confirm"].contains(it)) {
+                            Some("no") => None,
+                            Some("ask" | "confirm") => Some((None, true)),
+                            _ => Some((None, false)),
+                        };
+                    if let (Some(text), Some(adds)) = (values.next(), &mut self.adds_keys) {
+                        adds.0 = Some(agent::seconds(text).ok_or_else(wrong)?);
+                    }
+                }
                 "connecttimeout" => {
                     self.connect_timeout = Some(line.time()?).filter(|time| *time > 0)
                 }
@@ -683,6 +726,11 @@ impl Options {
         {
             (self.local, self.remote) = (Vec::new(), Vec::new());
         }
+        self.forwarded_agent = match forwards.as_deref() {
+            None => None,
+            Some("yes") => self.agent.clone(),
+            Some(value) => self.place(value),
+        };
         for method in switches.into_iter().flatten() {
             self.methods.retain(|own| own != method);
         }
@@ -706,6 +754,14 @@ impl Options {
         }
         self.proxy = self.proxy.as_ref().map(|proxy| self.expand(proxy));
         Ok(())
+    }
+
+    /// The path of a socket, which `$NAME` takes from the environment.
+    fn place(&self, value: &str) -> Option<PathBuf> {
+        match value.strip_prefix('$') {
+            Some(name) => env::var_os(name).map(PathBuf::from),
+            None => Some(self.expand(value).into()),
+        }
     }
 
     /// Fills in names of the user and the computers.

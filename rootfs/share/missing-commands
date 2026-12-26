@@ -6,12 +6,7 @@ perl ruby php lua java go	This language is not on Ristux itself. Use 'python3', 
 apt apt-get dpkg yum dnf rpm pacman apk brew snap	'pkg' has the packages of Ristux: 'pkg list' shows them, and 'sudo pkg upgrade' gets new versions. 'sudo linux install' gets programs that were made for Linux.
 docker podman	Use 'sandbox run' to run a command that reaches only what you give it.
 vim nvim nano emacs	Use 'edit FILE' to edit a file.
-wget	Use 'curl -O ADDRESS'.
-ifconfig	Use 'ip addr'.
-route	Use 'ip route'.
-netstat	Use 'ss'.
 strace ltrace gdb lldb	Programs cannot be traced on Ristux yet.
-dig nslookup host	Use 'getent hosts NAME'.
 rsync	Use 'cp -a', or 'scp -rp' to another computer.
 screen	Use 'tmux'.
 htop	Use 'top'.

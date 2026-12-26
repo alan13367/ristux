@@ -20,7 +20,7 @@ when it does not.
 | [Yawl](https://github.com/alan13367/yawl) | `yawl`, the harness for coding agents; see [agents.md](agents.md) |
 | [CPython](https://www.python.org) | `python3`, `pip`, and `pydoc`, the only ones that are not compiled here; see [linux.md](linux.md) |
 | [nibble-rs](https://github.com/alan13367/nibble-rs) | `nibble`, which runs language models on this computer; `models add` uses it |
-| `programs/` in this repository, with the standard library | `bash` and `sh`, `git`, `tmux`, `ssh`, `sshd`, `scp`, `sftp`, `ssh-keygen`, `systemctl`, `journalctl`, `service`, `localectl`, `logger`, `make`, `grep`, `sed`, `awk`, `diff`, `diff3`, `sdiff`, `cmp`, `patch`, `tar`, `gzip`, `bzip2`, `xz`, `zstd`, `zip`, `unzip`, `iconv`, `crashes`, `curl`, `less`, `man`, `md`, `models`, `request`, `linux`, `ip`, `cryptsetup`, `bc`, `dc`, `file`, `free`, `ping`, `ps`, `pgrep`, `pkill`, `pidof`, `sandbox`, `ufw`, `uptime`, `xxd`, `hexdump`, `column`, `rev`, `tput`, `time`, `which`, and one program for the small ones: `amixer`, `aplay`, `arecord`, `blkid`, `blockdev`, `cal`, `chrt`, `chvt`, `dmesg`, `efibootmgr`, `envsubst`, `fallocate`, `findmnt`, `flock`, `fuser`, `getent`, `getopt`, `hostnamectl`, `ionice`, `killall`, `locale`, `lsblk`, `lscpu`, `lsof`, `lspci`, `lsusb`, `mountpoint`, `namei`, `nc`, `pmap`, `prlimit`, `pstree`, `pwdx`, `rename`, `renice`, `run-parts`, `runuser`, `script`, `scriptreplay`, `setpriv`, `setsid`, `speaker-test`, `ss`, `stdbuf`, `strings`, `sysctl`, `taskset`, `top`, `tree`, `uuidgen`, `vmstat`, `watch`, `whereis`, `who`, `users`, `w`, and those such as `zgrep`, `zdiff`, and `zless`, also for the other formats. One is for objects and programs: `nm`, `objdump`, `objcopy`, `readelf`, `size`, `strip`, `ranlib`, `addr2line`, `c++filt`, and `ldd`. One is for volumes: `mount`, `umount`, `eject`, `udisksctl`, `mkfs`, `mkfs.fat`, `mkfs.exfat`, `mkfs.ext2`, `mkfs.ext3`, `fsck`, `fsck.fat`, `fsck.exfat`, `fsck.ext2` |
+| `programs/` in this repository, with the standard library | `bash` and `sh`, `git`, `tmux`, `ssh`, `sshd`, `scp`, `sftp`, `ssh-keygen`, `ssh-agent`, `ssh-add`, `cron`, `crontab`, `systemctl`, `journalctl`, `service`, `localectl`, `logger`, `make`, `grep`, `sed`, `awk`, `diff`, `diff3`, `sdiff`, `cmp`, `patch`, `tar`, `gzip`, `bzip2`, `xz`, `zstd`, `zip`, `unzip`, `iconv`, `crashes`, `curl`, `less`, `man`, `md`, `models`, `request`, `linux`, `ip`, `cryptsetup`, `bc`, `dc`, `file`, `free`, `ping`, `ps`, `pgrep`, `pkill`, `pidof`, `sandbox`, `ufw`, `uptime`, `xxd`, `hexdump`, `column`, `rev`, `tput`, `time`, `which`, and one program for the small ones: `amixer`, `aplay`, `arecord`, `blkid`, `blockdev`, `cal`, `chrt`, `chvt`, `dmesg`, `efibootmgr`, `envsubst`, `fallocate`, `findmnt`, `flock`, `fuser`, `getent`, `getopt`, `hostnamectl`, `ionice`, `killall`, `locale`, `lsblk`, `lscpu`, `lsof`, `lspci`, `lsusb`, `mountpoint`, `namei`, `nc`, `pmap`, `prlimit`, `pstree`, `pwdx`, `rename`, `renice`, `run-parts`, `runuser`, `script`, `scriptreplay`, `setpriv`, `setsid`, `speaker-test`, `ss`, `stdbuf`, `strings`, `sysctl`, `taskset`, `top`, `tree`, `uuidgen`, `vmstat`, `watch`, `whereis`, `who`, `users`, `w`, and those such as `zgrep`, `zdiff`, and `zless`, also for the other formats. One is for objects and programs: `nm`, `objdump`, `objcopy`, `readelf`, `size`, `strip`, `ranlib`, `addr2line`, `c++filt`, and `ldd`. One is for the network: `arp`, `dig`, `dnsdomainname`, `host`, `ifconfig`, `netstat`, `nslookup`, `route`, and `wget`. One is for accounts: `useradd`, `usermod`, `userdel`, `groupadd`, `groupmod`, `groupdel`, `gpasswd`, `chpasswd`, `chage`, `chsh`, `adduser`, `addgroup`, `deluser`, `delgroup`, and `nologin`. One is for volumes: `mount`, `umount`, `eject`, `udisksctl`, `mkfs`, `mkfs.fat`, `mkfs.exfat`, `mkfs.ext2`, `mkfs.ext3`, `fsck`, `fsck.fat`, `fsck.exfat`, `fsck.ext2` |
 | `programs/desktop` and `programs/terminal` | `desktop` and `terminal`; see [desktop.md](desktop.md) |
 | `programs/shell` | `panel`, `launcher`, `settings`, `files`, `editor`, `calculator`, `pictures`, `screenshot`, `notify-send`, `xdg-open`, and others, the programs of the desktop |
 | `programs/player` | `player`, which plays music, also in a terminal with `--no-window`. Its decoders are Symphonia, which is under the MPL-2.0; the source is at `https://github.com/pdeljanov/Symphonia` |
@@ -132,7 +132,7 @@ The shell itself only builds on Linux and Ristux.
 - `date -d '12:00 +2 hours'` adds two hours. GNU `date` takes the `+2` as a time zone.
   When the clock shows an hour twice, `date -d '02:30 CET'` takes the first one.
 - `find -printf %TZ` writes the offset, such as `+05:30`, and not the name of the zone.
-- `ss` shows queues of 0 for sockets that wait for connections, and has no Unix sockets.
+- `ss` shows queues of 0 for sockets that wait for connections, and not what the other end of a Unix socket is.
 - `find` has no `-used`, and `xargs` no `--show-limits` or `--process-slot-var`.
 - `tar` stores the files of a directory sorted by name.
 - `tar` has no incremental archives (`-g`).
@@ -153,6 +153,14 @@ The shell itself only builds on Linux and Ristux.
   in addresses, and does not read `~/.curlrc`.
 - `jq` is `jaq`, which [describes its own differences](https://github.com/01mf02/jaq#differences-between-jq-and-jaq).
 - `ip` and `ping` have only a few options so far.
+- `ifconfig` cannot change the address of a card or the length of its packets, and `arp` changes
+  nothing. `netstat -s` has the counters of `/proc/net/snmp` only.
+- `wget` speaks HTTP and HTTPS. It has no FTP, no proxies, no digest authentication, and no WARC
+  files, and does not read `~/.wgetrc`.
+- `dig` sends no cookies and checks no signatures.
+- New users get `/bin/bash` and not `/bin/sh`, unless `/etc/default/useradd` says something else,
+  and a home directory that their own group can read. Groups have no passwords, `chsh` needs
+  `sudo`, and `chage` asks no questions.
 - `make` is like GNU `make` 4.4, without archives as targets, `load`, and Guile.
 - `ps`, `pgrep`, and the like show no single threads, and `ps -l` never says what a process
   waits for.
@@ -168,6 +176,6 @@ The shell itself only builds on Linux and Ristux.
   `blame` ignores `-M` and `-C`, renamed directories are not recognized in merges, and
   output never goes to a pager by itself. `apply -N` keeps the other entries of the index,
   and `apply -R` restores the mode of a deleted program, which Git does not.
-- Of the usual commands, these and some others are missing: `wget`, `rsync`, `strace`, `gdb`,
-  `crontab`, `dig`, and `ssh-agent`. For many of them, the shell says what to use instead:
+- Of the usual commands, these and some others are missing: `rsync`, `strace`,
+  and `gdb`. For many of them, the shell says what to use instead:
   `rootfs/share/missing-commands` has the list.

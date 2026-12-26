@@ -14,6 +14,7 @@ use std::{
 
 use ristux_programs::describe;
 use ristux_ssh::{
+    agent::Agent,
     keys::{BadFile, PrivateKey, PublicKey},
     known,
     prompt::ask,
@@ -277,6 +278,7 @@ impl Wire {
 struct Candidate {
     path: String,
     public: Option<PublicKey>,
+    is_in_agent: bool,
 }
 
 struct Login<'a> {
@@ -437,7 +439,11 @@ impl Login<'_> {
                     let mut words = text.split_whitespace();
                     PublicKey::from_text(words.next()?, words.next()?)
                 });
-            found.push(Candidate { path, public });
+            found.push(Candidate {
+                path,
+                public,
+                is_in_agent: false,
+            });
         }
         found
     }
@@ -493,8 +499,49 @@ impl Login<'_> {
         key
     }
 
+    /// Puts the keys of an agent before those in files: first the ones that are named here.
+    fn with_agent(&self, files: Vec<Candidate>, agent: Option<&mut Agent>) -> Vec<Candidate> {
+        let keys = agent.and_then(|agent| match agent.keys() {
+            Ok(keys) => Some(keys),
+            Err(err) => {
+                self.debug(&format!("the agent does not answer: {err}"));
+                None
+            }
+        });
+        let mut keys = keys.unwrap_or_default();
+        let is_named = |key: &PublicKey| files.iter().any(|it| it.public.as_ref() == Some(key));
+        // `false` comes first.
+        keys.sort_by_key(|(key, _)| !is_named(key));
+        if self.options.only_own_keys {
+            keys.retain(|(key, _)| is_named(key));
+        }
+        let mut found: Vec<_> = keys
+            .into_iter()
+            .map(|(key, comment)| {
+                let file = files.iter().find(|it| it.public.as_ref() == Some(&key));
+                Candidate {
+                    path: file.map_or(comment, |file| file.path.clone()),
+                    public: Some(key),
+                    is_in_agent: true,
+                }
+            })
+            .collect();
+        for file in files {
+            let is_there = |it: &Candidate| it.public.is_some() && it.public == file.public;
+            if !found.iter().any(is_there) {
+                found.push(file);
+            }
+        }
+        found
+    }
+
     fn try_keys(&mut self) -> Result<bool> {
-        for candidate in self.candidates() {
+        let mut agent = self.options.agent.as_deref().and_then(|path| {
+            Agent::connect(path)
+                .inspect_err(|err| self.debug(&format!("no agent: {}", describe(err))))
+                .ok()
+        });
+        for candidate in self.with_agent(self.candidates(), agent.as_mut()) {
             let mut private = None;
             let public = match candidate.public {
                 Some(public) => public,
@@ -506,9 +553,10 @@ impl Login<'_> {
             };
             let kind = public.short_kind();
             self.debug(&format!(
-                "Offering public key: {} {kind} {}",
+                "Offering public key: {} {kind} {}{}",
                 candidate.path,
-                public.fingerprint()
+                public.fingerprint(),
+                if candidate.is_in_agent { " agent" } else { "" }
             ));
             for way in public.signatures() {
                 let mut request = self.request("publickey");
@@ -528,12 +576,15 @@ impl Login<'_> {
                     candidate.path,
                     public.fingerprint()
                 ));
-                if private.is_none() {
+                if private.is_none() && !candidate.is_in_agent {
                     private = self.load(&candidate.path);
+                    if let (Some(key), Some((life, confirms)), Some(agent)) =
+                        (&private, self.options.adds_keys, &mut agent)
+                        && let Err(err) = agent.add(key, life, confirms)
+                    {
+                        self.debug(&format!("the key was not added to the agent: {err}"));
+                    }
                 }
-                let Some(key) = private.as_ref().filter(|key| key.public == public) else {
-                    break;
-                };
                 let mut request = self.request("publickey");
                 request.put_bool(true);
                 request.put_text(way);
@@ -541,7 +592,24 @@ impl Login<'_> {
                 let mut signed = Vec::new();
                 signed.put_bytes(&self.session);
                 signed.extend(&request);
-                request.put_bytes(&key.sign(way, &signed)?);
+                let signature = match (&private, &mut agent) {
+                    (Some(key), _) if key.public == public => key.sign(way, &signed),
+                    (None, Some(agent)) if candidate.is_in_agent => {
+                        agent.sign(&public, way, &signed)
+                    }
+                    _ => break,
+                };
+                let signature = match signature {
+                    Ok(signature) => signature,
+                    Err(err) => {
+                        let path = &candidate.path;
+                        eprintln!(
+                            "sign_and_send_pubkey: signing failed for {kind} \"{path}\": {err}"
+                        );
+                        break;
+                    }
+                };
+                request.put_bytes(&signature);
                 self.wire.transport.send(request)?;
                 if self.is_done()? {
                     return Ok(true);

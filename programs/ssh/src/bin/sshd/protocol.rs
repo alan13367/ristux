@@ -7,7 +7,7 @@ use std::{
     net::{TcpListener, TcpStream},
     os::{
         fd::{AsFd, OwnedFd},
-        unix::net::UnixStream,
+        unix::net::{UnixListener, UnixStream},
     },
     rc::Rc,
     time::{Duration, Instant},
@@ -144,6 +144,8 @@ struct Server {
     relays: Relays,
     /// Where the client wants to get connections from, as it has named the place.
     listeners: Vec<(TcpListener, String, u32)>,
+    /// Where programs here look for the agent of the client.
+    agent: Option<UnixListener>,
 }
 
 pub fn run() -> std::result::Result<(), String> {
@@ -175,6 +177,7 @@ fn serve() -> Result<()> {
         sessions: HashMap::new(),
         relays: Relays::default(),
         listeners: Vec::new(),
+        agent: None,
     };
     let result = server
         .log_in(&mut socket)
@@ -351,6 +354,9 @@ impl Server {
             self.listeners
                 .iter()
                 .for_each(|(listener, ..)| polls.add(listener, IN));
+            if let Some(agent) = &self.agent {
+                polls.add(agent, IN);
+            }
             self.relays.add_polls(&self.connection, &mut polls);
             // What a program that has ended has written to its terminal is there already.
             let is_drained = |id: &u32| self.connection.room(*id) > 0;
@@ -426,6 +432,15 @@ impl Server {
 
     /// Takes connections for the client.
     fn accept(&mut self, polls: &Polls) -> Result<()> {
+        if let Some(agent) = self
+            .agent
+            .as_ref()
+            .filter(|agent| polls.is_ready(*agent, IN))
+            && let Ok((stream, _)) = agent.accept()
+        {
+            let id = self.connection.open("auth-agent@openssh.com", &[])?;
+            self.relays.0.insert(id, Relay::of_socket(stream)?);
+        }
         for (listener, address, port) in &self.listeners {
             if !polls.is_ready(listener, IN) {
                 continue;
@@ -557,6 +572,15 @@ impl Server {
                 relay.stop_reading(false);
             }
             return Ok(true);
+        }
+        if kind == "auth-agent-req@openssh.com" && self.sessions.contains_key(&id) {
+            let (is_done, _, files) = self.link.borrow_mut().ask(kind::AGENT, &[])?;
+            if let Some(file) = files.into_iter().next().filter(|_| is_done) {
+                let listener = UnixListener::from(file);
+                listener.set_nonblocking(true)?;
+                self.agent = Some(listener);
+            }
+            return Ok(self.agent.is_some());
         }
         let Some(session) = self.sessions.get_mut(&id) else {
             return Ok(false);

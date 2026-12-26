@@ -1,0 +1,11 @@
+[Unit]
+Description=Commands at certain times, from crontab
+
+[Service]
+ExecStart=/bin/cron -f
+# What it has started goes on.
+KillMode=process
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

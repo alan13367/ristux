@@ -8,6 +8,7 @@ use alloc::{collections::VecDeque, vec::Vec};
 use super::{
     ICMP_ECHO_REPLY, ICMP_V6_ECHO_REPLY,
     address::{IpAddr, Ipv4Addr, Place, SocketAddress},
+    counters,
     packet::Packet,
     socket::SocketError,
     unused_port,
@@ -111,6 +112,8 @@ impl Socket {
                 payload: Vec::from(payload),
             });
             sched::notify(self.event);
+        } else {
+            counters::of(from.ip.is_v6()).no_room.note();
         }
     }
 }

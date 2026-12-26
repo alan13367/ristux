@@ -1,13 +1,12 @@
 //! `ip` like that of iproute2, for what the network here can do, and `ifup`, `ifdown`, and
 //! `ifquery` for settings that stay.
 
-mod cards;
 mod settings;
 mod show;
 
 use std::{env, io, net::IpAddr, path::Path, process::ExitCode};
 
-use cards::{Card, Family, Kernel, PERMANENT, Route};
+use ristux_programs::cards::{self, Card, Family, Kernel, PERMANENT, Route};
 use ristux_programs::describe;
 use show::Style;
 

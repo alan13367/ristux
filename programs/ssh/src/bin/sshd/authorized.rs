@@ -13,6 +13,7 @@ pub struct Rights {
     pub command: Option<String>,
     pub has_terminal: bool,
     pub can_forward: bool,
+    pub can_use_agent: bool,
     pub environment: Vec<(String, String)>,
 }
 
@@ -22,6 +23,7 @@ impl Default for Rights {
             command: None,
             has_terminal: true,
             can_forward: true,
+            can_use_agent: true,
             environment: Vec::new(),
         }
     }
@@ -55,19 +57,19 @@ impl Rights {
                 }
             }
             match name.to_lowercase().as_str() {
-                "restrict" => (rights.has_terminal, rights.can_forward) = (false, false),
+                "restrict" => {
+                    (rights.has_terminal, rights.can_forward) = (false, false);
+                    rights.can_use_agent = false;
+                }
                 "pty" => rights.has_terminal = true,
                 "no-pty" => rights.has_terminal = false,
                 "port-forwarding" => rights.can_forward = true,
+                "agent-forwarding" => rights.can_use_agent = true,
+                "no-agent-forwarding" => rights.can_use_agent = false,
                 "no-port-forwarding" => rights.can_forward = false,
                 "command" => rights.command = Some(value),
                 // They are about things that do not exist here.
-                "no-agent-forwarding"
-                | "no-x11-forwarding"
-                | "no-user-rc"
-                | "agent-forwarding"
-                | "x11-forwarding"
-                | "user-rc" => {}
+                "no-x11-forwarding" | "no-user-rc" | "x11-forwarding" | "user-rc" => {}
                 _ => return None,
             }
             match rest.strip_prefix(',') {

@@ -3,6 +3,8 @@
 pub mod accounts;
 pub mod args;
 pub mod boot_entries;
+pub mod cards;
+pub mod cookies;
 pub mod dates;
 pub mod devices;
 pub mod disks;
@@ -22,6 +24,7 @@ pub mod people;
 pub mod processes;
 pub mod sandbox;
 pub mod signals;
+pub mod sockets;
 pub mod symbols;
 pub mod terminal;
 pub mod volumes;

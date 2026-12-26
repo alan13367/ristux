@@ -199,6 +199,14 @@ pub struct PrivateKey {
     pub public: PublicKey,
     pub comment: String,
     secret: Secret,
+    /// Its name and its numbers, as they are in files and as an agent gets them.
+    fields: Vec<u8>,
+}
+
+impl Drop for PrivateKey {
+    fn drop(&mut self) {
+        forget(&mut self.fields);
+    }
 }
 
 /// What is wrong with a file that should have a private key.
@@ -273,8 +281,12 @@ impl PrivateKey {
         let secret = Ed25519SigningKey::generate().map_err(failed)?;
         let mut blob = Vec::new();
         blob.put_text(ED25519);
-        blob.put_bytes(&secret.public_key().as_bytes());
+        let public = secret.public_key().as_bytes();
+        blob.put_bytes(&public);
+        let mut fields = blob.clone();
+        fields.put_bytes(&[secret.as_seed(), public].concat());
         Ok(Self {
+            fields,
             public: PublicKey(blob),
             comment: comment.to_owned(),
             secret: Secret::Ed25519(secret),
@@ -363,13 +375,15 @@ impl PrivateKey {
                 BROKEN
             });
         }
-        let key = Self::read(&mut reader)
+        let key = Self::from_wire(&mut reader)
             .map_err(|_| BadFile::NotSupported("this kind of key is not supported"));
         forget(&mut secret);
         key
     }
 
-    fn read(reader: &mut Reader) -> Result<Self> {
+    /// Reads a key and its comment, as they are in files and in messages for an agent.
+    pub fn from_wire(reader: &mut Reader) -> Result<Self> {
+        let all = reader.0;
         let kind = reader.text()?;
         let mut blob = Vec::new();
         blob.put_text(kind);
@@ -414,6 +428,7 @@ impl PrivateKey {
             _ => return Err(BAD_KEY),
         };
         Ok(Self {
+            fields: all[..all.len() - reader.0.len()].to_vec(),
             public: PublicKey::parse(&blob)?,
             comment: reader.text()?.to_owned(),
             secret,
@@ -422,18 +437,11 @@ impl PrivateKey {
 
     /// The file for this key. Only new ones are written, so it is one of Ed25519.
     pub fn to_file(&self, password: &str) -> Result<String> {
-        let Secret::Ed25519(key) = &self.secret else {
-            return Err(BAD_KEY);
-        };
         let mut secret = Vec::new();
         let check = u32::from_be_bytes(random()?);
         secret.put_u32(check);
         secret.put_u32(check);
-        secret.put_text(ED25519);
-        let public = key.public_key().as_bytes();
-        secret.put_bytes(&public);
-        secret.put_bytes(&[key.as_seed(), public].concat());
-        secret.put_text(&self.comment);
+        secret.extend(self.to_wire());
         let block = if password.is_empty() { 8 } else { 16 };
         secret.extend((1..).take(secret.len().next_multiple_of(block) - secret.len()));
 
@@ -456,6 +464,13 @@ impl PrivateKey {
             let _ = writeln!(text, "{}", String::from_utf8_lossy(line));
         }
         Ok(text + TAIL + "\n")
+    }
+
+    /// What `from_wire` reads.
+    pub fn to_wire(&self) -> Vec<u8> {
+        let mut data = self.fields.clone();
+        data.put_text(&self.comment);
+        data
     }
 }
 
@@ -495,7 +510,7 @@ mod tests {
             .split_once(' ')
             .map(|(a, b)| (a.to_owned(), b.to_owned()))
             .unwrap();
-        assert_eq!(PublicKey::from_text(&kind, &data), Some(key.public));
+        assert_eq!(PublicKey::from_text(&kind, &data), Some(key.public.clone()));
         assert_eq!(PublicKey::from_text("ssh-rsa", &data), None);
     }
 

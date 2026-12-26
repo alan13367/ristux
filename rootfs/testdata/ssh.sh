@@ -123,6 +123,37 @@ kill $tunnel; wait $tunnel 2>/dev/null
 is "through another one" "$(ssh -o "ProxyCommand=ssh $SSH -W %h:%p $here" $here echo through)" through
 has "a port that nobody has" "$(ssh -W 127.0.0.1:1 $here 2>&1)" "stdio forwarding failed: Connection refused"
 
+# Keys in memory
+eval "$(ssh-agent)" > /dev/null; agent="-F none -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentityFile=none"
+is "an agent" "$(stat -c '%a %F' "$SSH_AUTH_SOCK" "$(dirname "$SSH_AUTH_SOCK")"; ssh-add -l; echo $?)" "600 socket
+700 directory
+The agent has no identities.
+1"
+is "a key for it" "$(ssh-add key 2>&1; ssh-add -L)" "Identity added: key (me@here)
+$(cat key.pub)"
+is "it opens the server" "$(command ssh $agent $here echo in 2>&1)" in
+is "and only it" "$(command ssh $agent -o IdentityAgent=none $here true 2>&1)" "$here: $no"
+is "the key at the other side" "$(command ssh $agent -A $here 'ssh-add -L; ssh -o StrictHostKeyChecking=accept-new 127.0.0.1 echo two 2> /dev/null')" "$(cat key.pub)
+two"
+is "nobody else can use it" "$(command ssh $agent -A $here 'stat -c "%U %a" $SSH_AUTH_SOCK; su nobody -s /bin/sh -c "ssh-add -l" < /dev/null 2>&1 | grep -c 256')" "alice 600
+0"
+is "it is gone afterwards" "$(ls /run/sshd-agents)" ""
+is "nothing without -A" "$(command ssh $agent $here 'ssh-add -l' 2>&1; echo $?)" "Could not open a connection to your authentication agent.
+2"
+chmod 755 "$(dirname "$SSH_AUTH_SOCK")"; chmod 666 "$SSH_AUTH_SOCK"
+has "other users get nothing" "$(su nobody -s /bin/sh -c 'ssh-add -l' 2>&1)" "error fetching identities"
+ssh-add -q -t 1 locked 2> /dev/null; is "for a second" "$(ssh-add -l | wc -l; sleep 1.2; ssh-add -l | wc -l)" "2
+1"
+is "with a question that nobody answers" "$(ssh-add -qc key; ssh-add -T key.pub 2>&1; echo $?)" "Agent signature failed for key.pub: agent refused operation
+1"
+is "it ends" "$(ssh-agent -k; sleep 0.2; ls "$SSH_AUTH_SOCK" 2>&1 | grep -c 'No such')" "unset SSH_AUTH_SOCK;
+unset SSH_AGENT_PID;
+echo Agent pid $SSH_AGENT_PID killed;
+1"
+unset SSH_AUTH_SOCK SSH_AGENT_PID
+is "for one command" "$(ssh-agent sh -c 'ssh-add -q key; ssh-add -l | wc -l; echo $SSH_AGENT_PID > agent'; sleep 0.3; kill -0 "$(cat agent)" 2>/dev/null; echo $?)" "1
+1"
+
 # What a key may do
 { printf 'command="echo only $SSH_ORIGINAL_COMMAND",restrict '; cat key.pub; } > /home/alice/.ssh/authorized_keys
 is "one command" "$(ssh $here ls -l)" "only ls -l"

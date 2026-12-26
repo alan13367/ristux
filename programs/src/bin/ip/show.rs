@@ -4,7 +4,7 @@ use std::{fs, net::IpAddr, os::unix::fs::MetadataExt};
 
 use serde_json::{Value, json};
 
-use crate::cards::{
+use ristux_programs::cards::{
     Address, Card, DEPRECATED, FAILED, FOREVER, Family, NEARBY, Neighbor, PERMANENT, Route,
     TENTATIVE, THIS_COMPUTER,
 };

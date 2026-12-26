@@ -5,6 +5,7 @@ use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use super::{
     Card, EthernetFrame, MacAddr, Traffic,
     address::{Block, IpAddr, Ipv4Addr, Ipv6Addr, mask},
+    counters,
     discovery::{self, Message},
     packet::{Content, MTU, Packet, Parsed, SMALLEST_MTU},
     parcels::Parcels,
@@ -661,7 +662,11 @@ impl Interface {
                         None => continue,
                     }
                 }
-                _ => continue,
+                Some(Parsed::Part(_)) => continue,
+                None => {
+                    counters::of(is_v6).broken.note();
+                    continue;
+                }
             };
             if packet.to.is_v6() == is_v6 && self.is_for_this(&packet, is_own) {
                 return Some(packet);

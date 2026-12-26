@@ -946,7 +946,7 @@ fn main() {
 }
 
 fn manifest_file_mode(path: &str) -> u16 {
-    if ["/bin/su", "/bin/sudo", "/bin/passwd"].contains(&path) {
+    if ["/bin/su", "/bin/sudo", "/bin/passwd", "/bin/newgrp", "/bin/sg"].contains(&path) {
         0o4755
     } else if path.contains("/bin/")
         || path.contains("/sbin/")

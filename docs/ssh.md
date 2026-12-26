@@ -1,7 +1,7 @@
 # SSH
 
 `programs/ssh` has `ssh`, `sshd`, `scp`, `sftp`, `sftp-server`, `ssh-keygen`, `ssh-keyscan`,
-and `ssh-copy-id`. They have the options, files, and messages of OpenSSH, because people,
+`ssh-copy-id`, `ssh-agent`, and `ssh-add`. They have the options, files, and messages of OpenSSH, because people,
 Git, Cargo, and coding agents know those already.
 
 ```sh
@@ -33,6 +33,23 @@ each since version 6.5. Computers that only allow `chacha20-poly1305` or AES-CTR
 have a key of another kind, cannot be reached. `ssh-keygen` only makes Ed25519 keys. It can
 use the others, also with a password.
 
+## Keys in memory
+
+`ssh-agent` keeps keys whose passwords were typed once, and `ssh-add` gives them to it. Programs
+get signatures from the agent, and never a key. It only answers its own user and root.
+
+```sh
+eval "$(ssh-agent)"
+ssh-add                          # asks for the password of ~/.ssh/id_ed25519
+ssh -A alice@server              # programs there can use the agent, too
+```
+
+`AddKeysToAgent yes` in `~/.ssh/config` gives a key to the agent when `ssh` has asked for its
+password. With `-A`, root of the other computer can use the keys as long as the connection is
+there, so it is off unless somebody asks for it. The place at the other side is in
+`/run/sshd-agents`, where only root can change something. `ssh-add -c` asks before each use, for
+which `SSH_ASKPASS` has to name a program that can ask.
+
 ## The server
 
 Every connection has two processes, as with OpenSSH, so that a mistake in the code that reads
@@ -49,7 +66,7 @@ what strangers send does not give them the computer:
 
 Keys only count if nobody else can write `authorized_keys`, `~/.ssh`, or the home directory.
 A wrong name takes as long as a wrong password, and gets the same answer. `command=`,
-`restrict`, `no-pty`, and `no-port-forwarding` work in `authorized_keys`; a line with an
+`restrict`, `no-pty`, `no-port-forwarding`, and `no-agent-forwarding` work in `authorized_keys`; a line with an
 option that is not known does not count at all.
 
 `ssh.service` stops only the listener, so that nobody is thrown out by a new setting. What was
@@ -69,7 +86,7 @@ that a server sends cannot lead out of the directory that was asked for.
 
 ## Missing
 
-`ssh-agent`, shared connections (`ControlMaster`), forwarding of Unix sockets, X11, tunnels,
+Shared connections (`ControlMaster`), forwarding of Unix sockets, X11, tunnels,
 `Match` in `sshd_config`, `from=` in `authorized_keys`, certificates, security keys, and
 compression.
 

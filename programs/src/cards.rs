@@ -225,6 +225,7 @@ fn to_route(message: &Message) -> Route {
     const COST: u16 = 6;
     const SOURCE: u16 = 7;
     const LOCAL: u8 = 2;
+    const BROADCAST: u8 = 3;
     let ip = |kind| message.value(ROUTE_HEAD, kind).and_then(to_ip);
     Route {
         to: ip(TO).map(|ip| (ip, message.byte(1))),
@@ -234,7 +235,8 @@ fn to_route(message: &Message) -> Route {
         cost: message.value_number(ROUTE_HEAD, COST),
         origin: message.byte(5),
         scope: message.byte(6),
-        is_local: message.byte(7) == LOCAL,
+        // Also those for everybody in a network
+        is_local: matches!(message.byte(7), LOCAL | BROADCAST),
     }
 }
 
@@ -414,7 +416,10 @@ impl Kernel {
         const IP: u16 = 1;
         const MAC: u16 = 2;
         let all = self.list(NEW_NEIGHBOR, ROUTE_HEAD)?;
-        let all = all.iter().filter_map(|message| {
+        // Some addresses need no question, such as those of groups.
+        const NEEDS_NONE: u32 = 0x40;
+        let all = all.iter().filter(|it| it.number(8) & NEEDS_NONE == 0);
+        let all = all.filter_map(|message| {
             Some(Neighbor {
                 ip: to_ip(message.value(ROUTE_HEAD, IP)?)?,
                 card: message.number(4),

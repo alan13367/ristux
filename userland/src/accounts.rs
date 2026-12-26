@@ -202,6 +202,11 @@ pub fn run_as(account: &Account, program: &[u8], args: &[&[u8]], environment: &E
         eprint(b"cannot change to the user\n");
         return;
     }
+    execute(program, args, environment);
+}
+
+/// Starts a program instead of this one, if it can.
+pub fn execute(program: &[u8], args: &[&[u8]], environment: &Environment) {
     let args: Vec<Vec<u8>> = args.iter().map(|arg| cstr(arg)).collect();
     let mut argv: Vec<*const u8> = args.iter().map(|arg| arg.as_ptr()).collect();
     argv.push(ptr::null());

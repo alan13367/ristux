@@ -6,6 +6,7 @@ use std::{
     io::{self, ErrorKind, IsTerminal, Read, Write},
     net::{TcpListener, TcpStream, ToSocketAddrs},
     os::fd::{AsFd, AsRawFd, OwnedFd, RawFd},
+    os::unix::net::UnixStream,
     sync::atomic::{AtomicI32, Ordering},
     time::{Duration, Instant},
 };
@@ -351,6 +352,9 @@ impl Client<'_> {
     /// Asks for the program, when there is a channel for it.
     fn start_program(&mut self, id: u32) -> Result<()> {
         let connection = &mut self.connection;
+        if self.options.forwarded_agent.is_some() {
+            connection.request(id, "auth-agent-req@openssh.com", false, &[])?;
+        }
         if self.has_terminal {
             let (rows, columns) = terminal::size(0).unwrap_or((24, 80));
             let mut data = Vec::new();
@@ -740,6 +744,17 @@ impl Client<'_> {
 
     /// Somebody has connected at the other side, to a port that we wanted to get.
     fn take_connection(&mut self, id: u32, kind: &str, data: &[u8]) -> Result<()> {
+        if kind == "auth-agent@openssh.com"
+            && let Some(path) = &self.options.forwarded_agent
+        {
+            return match UnixStream::connect(path) {
+                Ok(stream) => {
+                    self.relays.0.insert(id, Relay::of_socket(stream)?);
+                    self.connection.confirm(id)
+                }
+                Err(err) => self.connection.refuse(id, CONNECT_FAILED, &describe(&err)),
+            };
+        }
         if kind != "forwarded-tcpip" {
             return self
                 .connection

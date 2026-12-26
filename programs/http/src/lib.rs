@@ -27,6 +27,8 @@ pub fn describe(err: &io::Error) -> String {
 pub struct Failure {
     pub status: u8,
     pub message: String,
+    /// What the system said, if it was the cause.
+    pub reason: Option<String>,
 }
 
 impl Failure {
@@ -34,8 +36,26 @@ impl Failure {
         Self {
             status,
             message: message.into(),
+            reason: None,
         }
     }
+}
+
+/// The bytes in letters, digits, `+`, and `/`.
+pub fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::new();
+    for chunk in bytes.chunks(3) {
+        let at = |index: usize| u32::from(chunk.get(index).copied().unwrap_or(0));
+        let bits = at(0) << 16 | at(1) << 8 | at(2);
+        for digit in 0..4 {
+            text.push(match digit > chunk.len() {
+                true => '=',
+                false => char::from(DIGITS[(bits >> (18 - 6 * digit) & 63) as usize]),
+            });
+        }
+    }
+    text
 }
 
 /// How to reach a server.
@@ -294,14 +314,16 @@ pub fn connect(
                 io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
             ) =>
         {
-            Err(Failure::new(
+            let failure = Failure::new(
                 7,
                 format!(
                     "Failed to connect to {} port {} after {after} ms: Could not connect to server",
                     url.host,
                     url.port()
                 ),
-            ))
+            );
+            let reason = Some(describe(&err));
+            Err(Failure { reason, ..failure })
         }
         _ => Err(Failure::new(
             28,

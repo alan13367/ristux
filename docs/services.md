@@ -63,6 +63,22 @@ right, even with an empty battery. The hardware has UTC. After `timedatectl set-
 the local time, as Windows wants it. A system that is only tried does not change the clock of the
 hardware.
 
+## Commands at certain times
+
+`cron.service` runs `/bin/cron` (`programs/src/bin/cron`). It reads `/etc/crontab`, `/etc/cron.d`,
+and the tables of the users, whose format and rules are those of Debian. There is no mail: what a
+command says is in `journalctl -u cron`, unless `MAILTO` is empty.
+
+- **`crontab` has no rights.** It sends a table to the socket `/run/cron.sock`, and the kernel says
+  who asks. The tables are in `/var/spool/cron/crontabs`, which only root can read. A program in a
+  sandbox does not reach the socket, so it cannot start something outside.
+- **When the clocks change,** a command with a fixed hour runs once a day: later if its time was left
+  out, and not again if its time comes twice. After a jump of more than three hours, what was in
+  between is left out.
+- **A computer that was off** does not run later what it has missed.
+
+The scenario `cron` sets the clock to check this.
+
 Missing: timers, activation by sockets, `Type=notify` (it counts as `exec`) and
 `Type=forking`, services of single users, limits for memory and CPU, and running `ExecStop`
 when the computer is turned off.

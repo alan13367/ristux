@@ -2,7 +2,7 @@
 
 use std::{fs, io};
 
-use ristux_programs::{dates, http::url::Url, path};
+use crate::{dates, http::url::Url, path};
 
 pub struct Cookie {
     domain: String,

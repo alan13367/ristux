@@ -19,6 +19,7 @@ use self::{
 };
 use super::{
     address::{IpAddr, Place, SocketAddress},
+    counters::TCP,
     random_u32,
     socket::SocketError,
     unused_port,
@@ -428,6 +429,7 @@ impl TcpStack {
         let route = socket.route();
         self.routes.insert(route, id);
         self.enqueue(id);
+        TCP.opened.note();
         Ok(())
     }
 
@@ -676,6 +678,7 @@ impl TcpStack {
             sched::notify(event);
         }
         if is_opened && let Some(owner) = listener {
+            TCP.accepted.note();
             self.make_ready(owner, id);
         }
     }
@@ -876,6 +879,16 @@ impl TcpStack {
     /// How many sockets there are, with those that only finish their work.
     pub fn count(&self) -> usize {
         self.all().count()
+    }
+
+    /// How many connections go both ways now.
+    pub fn established(&self) -> usize {
+        let connections = self.all().filter_map(|(_, socket)| socket.connection());
+        let is_open = |connection: &&Connection| {
+            use connection::State::{CloseWait, Established};
+            matches!(connection.state(), Established | CloseWait)
+        };
+        connections.filter(is_open).count()
     }
 
     /// The number, both ends, and the state of every socket, for `/proc`.

@@ -107,6 +107,8 @@ pub const ENTRIES: &[Entry] = &[
     Entry::text("net", "sockets", crate::net::report::sockets),
     Entry::text("net", "if_inet6", crate::net::report::v6_addresses),
     Entry::text("net", "ipv6_route", crate::net::report::v6_routes),
+    Entry::text("net", "snmp", crate::net::counters::v4),
+    Entry::text("net", "snmp6", crate::net::counters::v6),
     Entry::text("net", "unix", crate::net::report::unix),
     Entry::text("net", "tcp", || crate::net::report::tcp(false)),
     Entry::text("net", "tcp6", || crate::net::report::tcp(true)),

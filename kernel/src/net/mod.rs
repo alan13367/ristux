@@ -6,6 +6,7 @@
 //! regularly in between.
 
 pub mod address;
+pub mod counters;
 pub mod datagram;
 mod dhcp;
 mod discovery;
@@ -238,6 +239,7 @@ impl Network {
 
     /// Handles a packet from the card at a position, or from this computer.
     fn receive(&mut self, card: Option<usize>, packet: Packet, now: u64) {
+        counters::note_received(&packet);
         let about = self.about(card, &packet);
         if let Content::Icmp(message) = &packet.content {
             self.receive_icmp(&packet, about, message, now);
@@ -307,6 +309,9 @@ impl Network {
                     Action::Reject => false,
                     _ => true,
                 };
+                if !is_known {
+                    counters::of(to.ip.is_v6()).no_port.note();
+                }
                 if !is_known && !is_for_all {
                     self.say_no_port(from, to, payload, now);
                 }

@@ -1,6 +1,5 @@
 //! Gets what is at an address, or sends something there.
 
-mod cookies;
 mod options;
 mod show;
 
@@ -14,6 +13,7 @@ use std::{
 };
 
 use ristux_programs::{
+    cookies::{self, Jar},
     describe, end_with_reader,
     http::{
         self, Body, Connection, Failure, Head, Times,
@@ -23,7 +23,6 @@ use ristux_programs::{
 };
 
 use crate::{
-    cookies::Jar,
     options::{Options, remote_name},
     show::Progress,
 };
@@ -65,22 +64,6 @@ fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_secs() as i64)
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut text = String::new();
-    for chunk in bytes.chunks(3) {
-        let at = |index: usize| u32::from(chunk.get(index).copied().unwrap_or(0));
-        let bits = at(0) << 16 | at(1) << 8 | at(2);
-        for digit in 0..4 {
-            text.push(match digit > chunk.len() {
-                true => '=',
-                false => char::from(DIGITS[(bits >> (18 - 6 * digit) & 63) as usize]),
-            });
-        }
-    }
-    text
 }
 
 fn main() -> ExitCode {
@@ -699,7 +682,10 @@ fn request(
         .filter(|_| is_known)
         .or_else(|| url.user.clone());
     let user = user.map(|(name, password)| {
-        format!("Basic {}", base64(format!("{name}:{password}").as_bytes()))
+        format!(
+            "Basic {}",
+            http::base64(format!("{name}:{password}").as_bytes())
+        )
     });
     let bearer = options
         .bearer

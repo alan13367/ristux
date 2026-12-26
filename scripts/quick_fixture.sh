@@ -167,6 +167,11 @@ case "$SCENARIO" in
     COMMANDS=("ssh_check" "__expect ssh.sh: " "__prompt")
     EXPECTS=("^ssh.sh: [0-9]* passed, 0 failed$")
     ;;
+  cron)
+    # Commands at certain times.
+    COMMANDS=("cron_check" "__expect cron.sh: " "__prompt")
+    EXPECTS=("^cron.sh: [0-9]* passed, 0 failed$")
+    ;;
   sessions)
     # Terminals that stay, with one tmux that looks at another.
     COMMANDS=(
@@ -600,6 +605,9 @@ case "$SCENARIO" in
       "ipv6_programs_check"
       "__expect ipv6.sh: "
       "__prompt"
+      "network_tools_check"
+      "__expect network-tools.sh: "
+      "__prompt"
     )
     EXPECTS=(
       "^64 bytes from 10.0.2.2"
@@ -608,6 +616,7 @@ case "$SCENARIO" in
       "^ip.sh: [0-9]* passed, 0 failed$"
       "^ipv6_check: [0-9]* passed, 0 failed$"
       "^ipv6.sh: [0-9]* passed, 0 failed$"
+      "^network-tools.sh: [0-9]* passed, 0 failed$"
     )
     ;;
   firewall)
@@ -676,8 +685,9 @@ case "$SCENARIO" in
       "useradd -m ana; useradd -m bob; usermod -aG sudo ana"
       "for u in ana bob; do yes secret | head -n 2 | passwd \$u; done" "__prompt"
       "command_check /usr/share/testdata/accounts.txt" "__expect  passed, " "__prompt"
+      "accounts_check" "__expect accounts.sh: " "__prompt"
     )
-    EXPECTS=("^command_check: [0-9]* passed, 0 failed$")
+    EXPECTS=("^command_check: [0-9]* passed, 0 failed$" "^accounts.sh: [0-9]* passed, 0 failed$")
     ;;
   pty-shell)
     COMMANDS=("pty_shell_check")

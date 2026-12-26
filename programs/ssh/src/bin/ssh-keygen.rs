@@ -139,7 +139,7 @@ fn keys_in(path: &Path) -> Result<Vec<(PublicKey, String)>, String> {
             return keys_in(&public);
         }
         let key = load(path, None)?;
-        return Ok(vec![(key.public, key.comment)]);
+        return Ok(vec![(key.public.clone(), key.comment.clone())]);
     }
     let mut found = Vec::new();
     for line in text
@@ -345,9 +345,6 @@ fn run_keygen() -> Result<bool, String> {
     if has('p') {
         let path = own_key();
         let key = load(&path, value('P'))?;
-        if key.public.short_kind() != "ED25519" {
-            return Err("only the passphrase of ed25519 keys can be changed on Ristux".into());
-        }
         println!("Key has comment '{}'", key.comment);
         let password = match value('N') {
             Some(password) => password,

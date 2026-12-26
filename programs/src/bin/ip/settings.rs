@@ -11,7 +11,7 @@ use std::{
 
 use ristux_programs::describe;
 
-use crate::cards::{Family, Kernel, NEARBY, PERMANENT, Route};
+use ristux_programs::cards::{Family, Kernel, NEARBY, PERMANENT, Route};
 
 const FILE: &str = "/etc/network/interfaces";
 

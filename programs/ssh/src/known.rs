@@ -149,7 +149,7 @@ mod tests {
     fn computers_are_found_again() {
         let directory = std::env::temp_dir().join(format!("ristux-known-{}", std::process::id()));
         let path = directory.join("deep/known_hosts");
-        let key = PrivateKey::generate("").unwrap().public;
+        let key = PrivateKey::generate("").unwrap().public.clone();
         let find_one = |name: &str| find(std::slice::from_ref(&path), name).len();
         add(&path, &name_of("Example.org", 22), &key, false).unwrap();
         add(&path, &name_of("example.org", 2222), &key, true).unwrap();

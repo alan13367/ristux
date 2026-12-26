@@ -15,6 +15,7 @@ pub struct Settings {
     pub is_strict: bool,
     pub allows_terminals: bool,
     pub allows_forwarding: bool,
+    pub allows_agents: bool,
     /// Whether others can reach what a client listens for here.
     pub is_gateway: bool,
     pub grace: u64,
@@ -57,6 +58,7 @@ impl Default for Settings {
             is_strict: true,
             allows_terminals: true,
             allows_forwarding: true,
+            allows_agents: true,
             is_gateway: false,
             grace: 120,
             most_tries: 6,
@@ -77,7 +79,7 @@ impl Default for Settings {
 }
 
 /// Settings of OpenSSH that change nothing here, and that nobody has to know about.
-const HARMLESS: [&str; 24] = [
+const HARMLESS: [&str; 23] = [
     "protocol",
     "syslogfacility",
     "loglevel",
@@ -91,7 +93,6 @@ const HARMLESS: [&str; 24] = [
     "x11forwarding",
     "x11displayoffset",
     "x11uselocalhost",
-    "allowagentforwarding",
     "allowstreamlocalforwarding",
     "kbdinteractiveauthentication",
     "challengeresponseauthentication",
@@ -181,6 +182,7 @@ impl Settings {
                 "pubkeyauthentication" => settings.has_keys = line.is_yes()?,
                 "strictmodes" => settings.is_strict = line.is_yes()?,
                 "permittty" => settings.allows_terminals = line.is_yes()?,
+                "allowagentforwarding" => settings.allows_agents = line.is_yes()?,
                 "allowtcpforwarding" => {
                     settings.allows_forwarding = match line.value()? {
                         "all" => true,

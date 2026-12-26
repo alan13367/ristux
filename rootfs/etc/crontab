@@ -1,0 +1,16 @@
+# The table of the system. It also names the user of each command, as those in /etc/cron.d do.
+# Your own table, without users, opens with 'crontab -e'.
+
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# minute (0-59)
+# |  hour (0-23)
+# |  |  day of the month (1-31)
+# |  |  |  month (1-12, or jan-dec)
+# |  |  |  |  day of the week (0-7, or sun-sat)
+# |  |  |  |  |
+17 *	* * *	root	cd / && run-parts --report /etc/cron.hourly
+25 6	* * *	root	cd / && run-parts --report /etc/cron.daily
+47 6	* * 7	root	cd / && run-parts --report /etc/cron.weekly
+52 6	1 * *	root	cd / && run-parts --report /etc/cron.monthly

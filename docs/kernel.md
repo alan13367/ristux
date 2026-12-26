@@ -162,7 +162,8 @@ TCP follows RFC 9293, 5681, 6298, and 6582: segments, reordering, windows, retra
 congestion control. It frees closed connections and refuses those that nobody accepts. DHCP runs in
 the background, notices the cable, and renews the address. Drivers only pass frames on, and never
 invent answers. A thread of the kernel does the work when the card interrupts, or when something is
-due.
+due. `net/counters.rs` counts packets, connections, and errors for `/proc/net/snmp`, which `netstat -s`
+shows.
 
 **IPv4 and IPv6** share everything but their headers. `IpAddr` (`net/address.rs`) is either of them,
 `net/packet.rs` reads and writes both, and `net/parcels.rs` puts split packets together again. A

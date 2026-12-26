@@ -3126,6 +3126,8 @@ fn process_files(checks: &mut Checks) {
         "net/arp",
         "net/dev",
         "net/route",
+        "net/snmp",
+        "net/snmp6",
         "net/tcp",
         "net/udp",
         "sys/kernel/hostname",

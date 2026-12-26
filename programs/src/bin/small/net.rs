@@ -2,7 +2,6 @@
 
 use std::{
     collections::HashMap,
-    fs,
     io::{self, Read, Write},
     net::{
         IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
@@ -13,7 +12,11 @@ use std::{
 };
 
 use ristux_programs::{
-    args::Known, describe, format::width_of, processes, terminal::wait_for_input,
+    args::Known,
+    describe,
+    format::width_of,
+    sockets::{self, STATES, Socket, owners, services},
+    terminal::wait_for_input,
 };
 
 use crate::{Outcome, options, shown};
@@ -26,6 +29,7 @@ Show the sockets: those that are connected, unless an option says otherwise.
   -l, --listening  only those that wait for others
   -t, --tcp        only TCP
   -u, --udp        only UDP
+  -x, --unix       only those between programs on this computer
   -4, --ipv4       only IPv4
   -6, --ipv6       only IPv6
   -n, --numeric    numbers instead of names of services
@@ -63,117 +67,6 @@ const SS: Known = Known {
     ],
     stops_early: false,
 };
-
-struct Socket {
-    kind: &'static str,
-    state: &'static str,
-    received: u64,
-    sent: u64,
-    local: SocketAddr,
-    remote: SocketAddr,
-    number: u64,
-}
-
-const STATES: [&str; 12] = [
-    "UNKNOWN",
-    "ESTAB",
-    "SYN-SENT",
-    "SYN-RECV",
-    "FIN-WAIT-1",
-    "FIN-WAIT-2",
-    "TIME-WAIT",
-    "UNCONN",
-    "CLOSE-WAIT",
-    "LAST-ACK",
-    "LISTEN",
-    "CLOSING",
-];
-
-fn address(text: &str) -> Option<SocketAddr> {
-    let (ip, port) = text.split_once(':')?;
-    let port = u16::from_str_radix(port, 16).ok()?;
-    // Each group of four bytes is a number of this processor.
-    let words: Option<Vec<[u8; 4]>> = (0..ip.len() / 8)
-        .map(|index| {
-            let word = ip.get(index * 8..index * 8 + 8)?;
-            Some(u32::from_str_radix(word, 16).ok()?.to_ne_bytes())
-        })
-        .collect();
-    let ip = match words?.as_slice() {
-        [only] => IpAddr::V4(Ipv4Addr::from(*only)),
-        all => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(all.concat()).ok()?)),
-    };
-    Some(SocketAddr::new(ip, port))
-}
-
-fn sockets() -> Vec<Socket> {
-    let mut found = Vec::new();
-    for (kind, file) in [
-        ("udp", "udp"),
-        ("udp", "udp6"),
-        ("tcp", "tcp"),
-        ("tcp", "tcp6"),
-    ] {
-        let text = fs::read_to_string(format!("/proc/net/{file}")).unwrap_or_default();
-        found.extend(text.lines().skip(1).filter_map(|line| {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            let (sent, received) = fields.get(4)?.split_once(':')?;
-            let state = usize::from_str_radix(fields.get(3)?, 16).ok()?;
-            Some(Socket {
-                kind,
-                state: STATES.get(state).copied().unwrap_or(STATES[0]),
-                received: u64::from_str_radix(received, 16).ok()?,
-                sent: u64::from_str_radix(sent, 16).ok()?,
-                local: address(fields.get(1)?)?,
-                remote: address(fields.get(2)?)?,
-                number: fields.get(9)?.parse().ok()?,
-            })
-        }));
-    }
-    found
-}
-
-/// The processes that have each socket open, with the number of the file.
-fn owners() -> HashMap<u64, Vec<(String, i64, u64)>> {
-    let mut found: HashMap<u64, Vec<(String, i64, u64)>> = HashMap::new();
-    for process in processes::all() {
-        let files = fs::read_dir(format!("/proc/{}/fd", process.pid));
-        for file in files.into_iter().flatten().flatten() {
-            let Ok(target) = fs::read_link(file.path()) else {
-                continue;
-            };
-            let target = target.to_string_lossy().into_owned();
-            let number = target.strip_prefix("socket:[");
-            let number = number.and_then(|text| text.strip_suffix(']')?.parse().ok());
-            let file = file.file_name().to_string_lossy().parse().ok();
-            if let (Some(number), Some(file)) = (number, file) {
-                let owner = (process.name.clone(), process.pid, file);
-                found.entry(number).or_default().push(owner);
-            }
-        }
-    }
-    found
-}
-
-/// The names of services with their ports and protocols.
-fn services() -> HashMap<(u16, String), String> {
-    let text = fs::read_to_string("/etc/services").unwrap_or_default();
-    let mut found = HashMap::new();
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or_default();
-        let mut words = line.split_whitespace();
-        let (Some(name), Some(place)) = (words.next(), words.next()) else {
-            continue;
-        };
-        if let Some((port, kind)) = place.split_once('/')
-            && let Ok(port) = port.parse()
-        {
-            let place = (port, kind.to_owned());
-            found.entry(place).or_insert_with(|| name.to_owned());
-        }
-    }
-    found
-}
 
 /// What sockets have to meet, read from the words of a filter.
 struct Filter<'a> {
@@ -289,12 +182,26 @@ impl Filter<'_> {
     }
 }
 
+/// The programs that have a socket open.
+fn process_list(owners: &HashMap<u64, Vec<(String, i64, u64)>>, number: u64) -> String {
+    let users: Vec<String> = owners
+        .get(&number)
+        .into_iter()
+        .flatten()
+        .map(|(name, pid, file)| format!("(\"{name}\",pid={pid},fd={file})"))
+        .collect();
+    match users.is_empty() {
+        true => String::new(),
+        false => format!(" users:({})", users.join(",")),
+    }
+}
+
 pub fn ss() -> Outcome {
     let Some(found) = options(&SS, "ss", SS_HELP)? else {
         return Ok(0);
     };
     let has = |wanted| found.options.iter().any(|(letter, _)| *letter == wanted);
-    let mut all = sockets();
+    let mut all = sockets::all();
     if has('s') {
         let count = |test: &dyn Fn(&Socket) -> bool| all.iter().filter(|one| test(one)).count();
         let of = |kind: &'static str, is_v4: bool| {
@@ -305,7 +212,7 @@ pub fn ss() -> Outcome {
             count(&|one| one.kind == "tcp"),
             count(&|one| one.kind == "udp"),
         );
-        println!("Total: {}", all.len());
+        println!("Total: {}", all.len() + sockets::local().len());
         println!(
             "TCP:   {tcp} (estab {}, closed 0, orphaned 0, timewait {})\n",
             in_state("ESTAB"),
@@ -408,12 +315,6 @@ pub fn ss() -> Outcome {
     for socket in &kept {
         let (local, local_port) = place(socket, socket.local);
         let (remote, remote_port) = place(socket, socket.remote);
-        let users: Vec<String> = owners
-            .get(&socket.number)
-            .into_iter()
-            .flatten()
-            .map(|(name, pid, file)| format!("(\"{name}\",pid={pid},fd={file})"))
-            .collect();
         rows.push(vec![
             socket.kind.to_owned(),
             socket.state.to_owned(),
@@ -423,11 +324,43 @@ pub fn ss() -> Outcome {
             local_port,
             remote,
             remote_port,
-            match users.is_empty() {
-                true => String::new(),
-                false => format!(" users:({})", users.join(",")),
-            },
+            process_list(&owners, socket.number),
         ]);
+    }
+    // Those on this computer have paths instead of ports, and no filter but the state fits them.
+    let with_local = has('x') || !(has('t') || has('u') || has('w') || has('4') || has('6'));
+    for one in sockets::local() {
+        let state = match (one.is_listening, one.is_connected) {
+            (true, _) => "LISTEN",
+            (_, true) => "ESTAB",
+            _ => "UNCONN",
+        };
+        let is_wanted_state = match states.is_empty() {
+            false => states.iter().any(|it| match it.as_str() {
+                "ALL" => true,
+                "CONNECTED" => state == "ESTAB",
+                it => it == state,
+            }),
+            true => has('a') || (state != "ESTAB") == has('l'),
+        };
+        if !with_local || !is_wanted_state || !words.is_empty() {
+            continue;
+        }
+        let kind = match one.kind {
+            "dgram" => "u_dgr",
+            "seqpacket" => "u_seq",
+            _ => "u_str",
+        };
+        let place = if one.place.is_empty() {
+            "*".into()
+        } else {
+            one.place
+        };
+        let zero = String::from("0");
+        let users = process_list(&owners, one.number);
+        let mut row = vec![kind.into(), state.into(), zero.clone(), zero.clone(), place];
+        row.extend([one.number.to_string(), "*".into(), zero, users]);
+        rows.push(row);
     }
     let widths: Vec<usize> = (0..9)
         .map(|column| {
@@ -437,9 +370,18 @@ pub fn ss() -> Outcome {
                 .unwrap_or(0)
         })
         .collect();
-    let has_kind = has('t') == has('u');
+    let has_kind = [has('t'), has('u'), with_local]
+        .iter()
+        .filter(|it| **it)
+        .count()
+        != 1;
     let has_state = states.len() != 1 || states[0] == "ALL" || states[0] == "CONNECTED";
-    for row in &rows {
+    for (index, row) in rows.iter().enumerate() {
+        let between = if row[0].starts_with("u_") && index > 0 {
+            ' '
+        } else {
+            ':'
+        };
         let mut line = String::new();
         for column in 0..4 {
             if column == 0 && !has_kind || column == 1 && !has_state {
@@ -447,9 +389,9 @@ pub fn ss() -> Outcome {
             }
             line += &format!("{:<width$} ", row[column], width = widths[column]);
         }
-        line += &format!("{:>width$}:", row[4], width = widths[4]);
+        line += &format!("{:>width$}{between}", row[4], width = widths[4]);
         line += &format!("{:<width$} ", row[5], width = widths[5]);
-        line += &format!("{:>width$}:", row[6], width = widths[6]);
+        line += &format!("{:>width$}{between}", row[6], width = widths[6]);
         line += &format!("{:<width$}", row[7], width = widths[7]);
         line += &format!("{:<width$}", row[8], width = widths[8]);
         println!("{line}");
