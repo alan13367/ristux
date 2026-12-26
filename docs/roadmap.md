@@ -130,9 +130,9 @@ Each step ends with a check that can be run.
 6. **The rest of the desktop**, from the table above, and languages.
 7. **Drivers that QEMU cannot test**: the display of Intel, Wi-Fi with its firmware as a package of its
    own, and other wired cards. They are written from documents, and say that they are untried.
-8. **A real computer.** The USB image starts on the SOYO M4 Mini. Screen, keyboard, mouse, network, disk, and
-   restart work. Still to do there: hear the sound, turn it off, Gigabit, the second network card, a day
-   under load, and an installation when the owner wants it.
+8. **A real computer.** The USB image starts on the SOYO M4 Mini. Screen, keyboard, mouse, network, disk,
+   restart, and turning it off from the desktop work. Still to do there: hear the sound, Gigabit, the
+   second network card, a day under load, and an installation when the owner wants it.
    *Check:* login, keyboard, network, and sound work from the stick, and it turns off.
 9. **Nice to have: laptops.** ACPI bytecode, battery, lid, touchpads, and suspend.
 
@@ -195,7 +195,7 @@ Read from Linux on the SOYO M4 Mini in December 2026:
 
 | Part | Detail | Ristux |
 | --- | --- | --- |
-| Firmware | 64-bit UEFI (AMI), Secure Boot off | Starts from the stick. `efibootmgr` changes the order of the start. It overwrites all memory at a restart. |
+| Firmware | 64-bit UEFI (AMI), Secure Boot off | Starts from the stick. `efibootmgr` changes the order of the start. It overwrites all memory at a restart. Turning the computer off works, too. |
 | Memory | 12 GiB: about 1.7 GiB below 4 GiB, 10 GiB above | All of it is used |
 | Disk | 512 GB SATA SSD on Intel AHCI `8086:54d3` | Reads 440 MB/s, or files of Linux with 390 to 540 MB/s. Never written to, because a system from a stick does not. |
 | Network | Two Realtek RTL8111/8168 `10ec:8168` rev 15, on PCI buses 1 and 2 | Both are found, with interrupts. One was used, with DHCP, IPv6, HTTPS, and SSH, at 40 to 47 MB/s from a computer on Wi-Fi. The other had no cable. |
