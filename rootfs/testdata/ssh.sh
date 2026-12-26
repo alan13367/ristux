@@ -135,8 +135,14 @@ is "it opens the server" "$(command ssh $agent $here echo in 2>&1)" in
 is "and only it" "$(command ssh $agent -o IdentityAgent=none $here true 2>&1)" "$here: $no"
 is "the key at the other side" "$(command ssh $agent -A $here 'ssh-add -L; ssh -o StrictHostKeyChecking=accept-new 127.0.0.1 echo two 2> /dev/null')" "$(cat key.pub)
 two"
-is "nobody else can use it" "$(command ssh $agent -A $here 'stat -c "%U %a" $SSH_AUTH_SOCK; su nobody -s /bin/sh -c "ssh-add -l" < /dev/null 2>&1 | grep -c 256')" "alice 600
+command ssh $agent -A $here 'echo $SSH_AUTH_SOCK; stat -c "%U %a" $SSH_AUTH_SOCK; sleep 3' > forwarded &
+for i in {1..50}; do [ "$(wc -l < forwarded)" = 2 ] && break; sleep 0.05; done
+socket=$(head -n 1 forwarded)
+is "nobody else can use it" "$(tail -n 1 forwarded; SSH_AUTH_SOCK=$socket ssh-add -l | grep -c 256; su nobody -s /bin/sh -c "id -un; SSH_AUTH_SOCK=$socket ssh-add -l 2>&1 | grep -c 256")" "alice 600
+1
+nobody
 0"
+wait $!
 is "it is gone afterwards" "$(ls /run/sshd-agents)" ""
 is "nothing without -A" "$(command ssh $agent $here 'ssh-add -l' 2>&1; echo $?)" "Could not open a connection to your authentication agent.
 2"
@@ -180,6 +186,7 @@ has "a directory without -r" "$(scp $SSH -q $here:copy . 2>&1; echo $?)" "not a 
 1"
 has "a place without rights" "$(scp $SSH -q tree/a $here:/etc/x 2>&1; echo $?)" "Permission denied
 1"
+is "rsync there and back" "$(rsync -a -e "ssh $SSH" tree $here:synced; rsync -az -e "ssh $SSH" $here:synced/tree/ synced; diff -r tree synced && stat -c %a synced/deep)" 750
 mkfifo answers; mkdir old
 is "older clients" "$(scp -rpf tree < answers | scp -rpt old > answers; echo $?; diff -r tree old/tree && stat -c %a old/tree/deep; date -r old/tree/a +%F)" "0
 750

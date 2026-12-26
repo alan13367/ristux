@@ -7,6 +7,7 @@ file /bin/cargo ../build/official-rust/bin/cargo
 file /bin/ssh ../build/programs/out/ssh
 file /bin/sshd ../build/programs/out/sshd
 file /bin/scp ../build/programs/out/scp
+file /bin/rsync ../build/programs/out/rsync
 file /bin/sftp ../build/programs/out/sftp
 file /bin/sftp-server ../build/programs/out/sftp-server
 file /bin/ssh-keygen ../build/programs/out/ssh-keygen
@@ -40,6 +41,7 @@ file /bin/ipv6_programs_check testdata/ipv6.sh
 file /bin/network_tools_check testdata/network-tools.sh
 file /bin/accounts_check testdata/accounts.sh
 file /bin/cron_check testdata/cron.sh
+file /bin/rsync_check testdata/rsync.sh
 file /bin/portal_check testdata/portal.sh
 file /usr/share/testdata/choose-file.html testdata/choose-file.html
 file /bin/firewall_check testdata/firewall.sh

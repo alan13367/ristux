@@ -167,6 +167,11 @@ case "$SCENARIO" in
     COMMANDS=("ssh_check" "__expect ssh.sh: " "__prompt")
     EXPECTS=("^ssh.sh: [0-9]* passed, 0 failed$")
     ;;
+  rsync)
+    # Copies here, and between two sides.
+    COMMANDS=("rsync_check" "__expect rsync.sh: " "__prompt")
+    EXPECTS=("^rsync.sh: [0-9]* passed, 0 failed, [0-9]* s$")
+    ;;
   cron)
     # Commands at certain times.
     COMMANDS=("cron_check" "__expect cron.sh: " "__prompt")

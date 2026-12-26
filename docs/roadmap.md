@@ -93,7 +93,7 @@ matters to some.
 | --- | --- | --- |
 | Debuggers, `strace`, profilers | Hurts | `ptrace`, and counters of the processor |
 | Containers | Later | Name spaces, or an own `podman` on sandboxes |
-| Missing commands | Later | `rsync`, `strace`, and others; the shell says what to use instead |
+| Missing commands | Later | `strace`, `gdb`, and others; the shell says what to use instead |
 
 ### Desktop
 

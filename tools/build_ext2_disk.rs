@@ -793,6 +793,7 @@ const PASSWD: &str = "root:x:0:0:root:/root:/bin/bash
 greeter:x:60:60:Login screen:/:/bin/false
 models:x:61:61:Model service:/:/bin/false
 sshd:x:62:62:SSH connections:/:/bin/false
+nobody:x:65534:65534:Somebody without rights:/:/bin/false
 ";
 const GROUP: &str = "root:x:0:
 adm:x:4:
@@ -802,6 +803,7 @@ shadow:x:42:
 greeter:x:60:
 models:x:61:
 sshd:x:62:
+nogroup:x:65534:
 ";
 /// The groups of the first user.
 const GROUPS_OF_ALICE: [&str; 3] = ["adm", "sudo", "audio"];

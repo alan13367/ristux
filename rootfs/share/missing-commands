@@ -7,6 +7,5 @@ apt apt-get dpkg yum dnf rpm pacman apk brew snap	'pkg' has the packages of Rist
 docker podman	Use 'sandbox run' to run a command that reaches only what you give it.
 vim nvim nano emacs	Use 'edit FILE' to edit a file.
 strace ltrace gdb lldb	Programs cannot be traced on Ristux yet.
-rsync	Use 'cp -a', or 'scp -rp' to another computer.
 screen	Use 'tmux'.
 htop	Use 'top'.
