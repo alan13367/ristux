@@ -166,11 +166,13 @@ Known small faults:
 Things that no check covers: choosing fonts and moving tiles with the mouse on the desktop, copying from the
 terminal to Firefox, and choosing several files or directories in the dialog for programs for Linux.
 
-What only the owner can decide: the place and the key for a public server of updates, the first start on
-the mini PC, and whether checks on GitHub should run for each push.
+What only the owner can decide: the first start on the mini PC, and whether checks on GitHub should run for each push.
 
 ### Decisions
 
+- **No public server for updates for now,** decided in December 2026. Updates work from a server of
+  one's own, and [updates.md](updates.md) says how to make one. Nobody should set up a public one, or
+  make its key, before the owner asks for it.
 - **Firmware for Wi-Fi and Bluetooth** is allowed as a package of its own, as with Firefox: the files run on
   the chip and not on the processor, and everything else works without them.
 - **Acceleration** is still open. It needs a driver for the GPU in the kernel and one for Vulkan or OpenGL in programs.
