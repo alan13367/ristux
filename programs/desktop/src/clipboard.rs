@@ -27,7 +27,7 @@ use wayland_server::{
     },
 };
 
-use crate::desktop::Desktop;
+use crate::{Program, desktop::Desktop};
 
 /// What a program has.
 #[derive(Default)]
@@ -244,7 +244,8 @@ macro_rules! selection {
         impl Desktop {
             /// Replaces what was there. A program without the keyboard cannot do that.
             fn $replace(&mut self, device: &$device, source: Option<$source>) {
-                if !self.is_active(device) {
+                let is_trusted = device.client().is_some_and(|it| Program::is_trusted(&it));
+                if !self.is_active(device) && !is_trusted {
                     if let Some(source) = source {
                         source.cancelled();
                     }

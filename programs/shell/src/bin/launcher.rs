@@ -4,7 +4,9 @@
 use ristux_shell::{
     Wish,
     applications::{self, Application},
-    ask, complain, start,
+    ask,
+    calculation::{calculate, shown},
+    complain, start,
 };
 use ristux_toolkit::{
     Align, Element, Length, Program, column, field, icon, keys, layers, line, list, row, run_panel,
@@ -31,6 +33,8 @@ enum Act {
     Start(Application),
     /// A command in a terminal.
     Run(String),
+    /// Goes on in the calculator.
+    Calculate(String),
     Ask(Wish),
 }
 
@@ -59,6 +63,14 @@ fn choice(icon: &str, name: &str, comment: &str, act: Act) -> Choice {
     }
 }
 
+/// What comes out if this is something to calculate, and not only a number.
+fn result(wanted: &str) -> Option<String> {
+    let is_number = wanted.trim().parse::<f64>().is_ok();
+    let has_digit = wanted.contains(|it: char| it.is_ascii_digit());
+    let is_wanted = has_digit && !is_number;
+    is_wanted.then(|| calculate(wanted, 0.0).ok().map(shown))?
+}
+
 fn find(programs: &[Application], wanted: &str) -> Vec<Choice> {
     let words = wanted.trim().to_lowercase();
     let ranked = programs
@@ -72,6 +84,14 @@ fn find(programs: &[Application], wanted: &str) -> Vec<Choice> {
         .collect();
     if words.is_empty() {
         return choices;
+    }
+    if let Some(result) = result(wanted) {
+        let act = Act::Calculate(wanted.trim().into());
+        let result = format!("= {result}");
+        choices.insert(
+            0,
+            choice("calculator", &result, "Go on in the calculator", act),
+        );
     }
     let wishes = [
         (
@@ -156,6 +176,9 @@ impl Launcher {
                     &script,
                 ];
                 start::start(&words.map(String::from), None)
+            }
+            Act::Calculate(typed) => {
+                start::start(&["/bin/calculator", "--", typed].map(String::from), None)
             }
             Act::Ask(wish) => ask(*wish),
         };
@@ -295,5 +318,8 @@ mod tests {
         assert_eq!(names("reb"), ["Restart", "Run `reb`"]);
         assert_eq!(names("shut"), ["Turn off", "Run `shut`"]);
         assert_eq!(names("log"), ["Log out", "Run `log`"]);
+        assert_eq!(names("2 * 21"), ["= 42", "Run `2 * 21`"]);
+        assert_eq!(names("2048"), ["Run `2048`"]);
+        assert_eq!(names("7z x"), ["Run `7z x`"]);
     }
 }

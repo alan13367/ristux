@@ -126,6 +126,8 @@ pub enum Event {
     Dropped(Dropped),
     /// There is something new about the windows of others.
     Others,
+    /// Somebody has copied something else, so what `Window::copy_png` offered is not needed.
+    Replaced,
 }
 
 pub struct Options<'a> {
@@ -463,6 +465,19 @@ impl Window {
         let handle = self.queue.handle();
         let serial = self.state.serial;
         self.state.clipboard.copy(selection, text, serial, &handle);
+    }
+
+    /// Puts a picture there, as the contents of a PNG file. It is gone when this program ends.
+    pub fn copy_png(&mut self, png: Vec<u8>) {
+        let handle = self.queue.handle();
+        let serial = self.state.serial;
+        self.state.clipboard.copy_png(png, serial, &handle);
+    }
+
+    /// Takes the window from the screen, for a program that only stays for others.
+    pub fn hide(&mut self) {
+        self.surface.attach(None, 0, 0);
+        self.surface.commit();
     }
 
     /// Asks for the text there, which comes with an event.

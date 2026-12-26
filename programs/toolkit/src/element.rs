@@ -1,13 +1,13 @@
 //! What a program wants to show. It makes all of it again after every change, and only what looks
 //! different is drawn.
 
-use std::{path::PathBuf, rc::Rc};
+use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use ristux_drawing::{paint::Picture, shapes, text::Style};
 
 use ristux_window::Held;
 
-use crate::theme::Paint;
+use crate::{document::Document, theme::Paint};
 
 /// The size on one axis.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -58,6 +58,8 @@ pub(crate) enum Kind<M> {
         submit: Option<M>,
         is_secret: bool,
     },
+    /// Text with many lines. The message tells that it is another one.
+    Editor(Rc<RefCell<Document>>, M),
     /// A value from 0 to 1.
     Slider(f32, Change<f32, M>),
     Scroll(Box<Element<M>>),
@@ -401,6 +403,11 @@ pub fn field<M>(
     .radius(8)
     .fill(Paint::Field)
     .border(Paint::Border)
+}
+
+/// Text with many lines, which the user edits. It fills its place.
+pub fn editor<M>(document: &Rc<RefCell<Document>>, changed: M) -> Element<M> {
+    Element::new(Kind::Editor(Rc::clone(document), changed)).fill_all()
 }
 
 pub fn slider<M>(value: f32, change: impl Fn(f32) -> M + 'static) -> Element<M> {

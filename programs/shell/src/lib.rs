@@ -1,6 +1,7 @@
 //! What the programs of the desktop share.
 
 pub mod applications;
+pub mod calculation;
 pub mod code;
 pub mod kinds;
 pub mod notices;

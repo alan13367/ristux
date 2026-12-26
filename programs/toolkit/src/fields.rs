@@ -95,7 +95,7 @@ impl Cursor {
     }
 }
 
-fn next(text: &str, at: usize, is_forward: bool, step: Step) -> usize {
+pub(crate) fn next(text: &str, at: usize, is_forward: bool, step: Step) -> usize {
     let (before, after) = text.split_at(at);
     let is_word = |it: char| it.is_alphanumeric() || it == '_';
     match (step, is_forward) {

@@ -1,0 +1,352 @@
+//! Reads music from a file.
+
+use std::{
+    error::Error,
+    fs::File,
+    path::{Path, PathBuf},
+};
+
+use ristux_toolkit::drawing::{paint::Picture, pictures};
+use symphonia::core::{
+    codecs::audio::{AudioDecoder, AudioDecoderOptions},
+    errors::Error as Problem,
+    formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType, probe::Hint},
+    io::MediaSourceStream,
+    meta::{MetadataOptions, MetadataRevision, StandardTag, StandardVisualKey},
+    units::{Time, TimeBase},
+};
+
+/// How many damaged packets may follow each other.
+const MOST_DAMAGED: u32 = 200;
+
+/// What the file says about itself.
+#[derive(Default)]
+pub struct About {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub cover: Option<Picture>,
+    /// In seconds, if it is known.
+    pub length: Option<f64>,
+}
+
+pub struct Track {
+    path: PathBuf,
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn AudioDecoder>,
+    number: u32,
+    base: Option<TimeBase>,
+    pub about: About,
+    pub rate: u32,
+    samples: Vec<f32>,
+    /// Two channels, one after the other.
+    pairs: Vec<[f32; 2]>,
+    /// Not all readers can go back after the end.
+    has_ended: bool,
+    /// Where the next samples are, in seconds.
+    pub position: f64,
+}
+
+impl About {
+    fn add(&mut self, revision: &MetadataRevision) {
+        for tag in revision
+            .media
+            .tags
+            .iter()
+            .filter_map(|tag| tag.std.as_ref())
+        {
+            let (place, text) = match tag {
+                StandardTag::TrackTitle(text) => (&mut self.title, text),
+                StandardTag::Artist(text) => (&mut self.artist, text),
+                StandardTag::Album(text) => (&mut self.album, text),
+                _ => continue,
+            };
+            let text: String = text.chars().filter(|it| !it.is_control()).collect();
+            if !text.trim().is_empty() {
+                *place = Some(text.trim().into());
+            }
+        }
+        if self.cover.is_none() {
+            let visuals = &revision.media.visuals;
+            let is_front = |it: &&_| {
+                let it: &symphonia::core::meta::Visual = it;
+                it.usage == Some(StandardVisualKey::FrontCover)
+            };
+            let cover = visuals.iter().find(is_front).or(visuals.first());
+            self.cover = cover.and_then(|it| pictures::from_bytes(&it.data).ok());
+        }
+    }
+}
+
+impl Track {
+    pub fn open(path: &Path) -> Result<Self, Box<dyn Error>> {
+        let file = File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err("this is no file".into());
+        }
+        let stream = MediaSourceStream::new(Box::new(file), Default::default());
+        let mut hint = Hint::new();
+        if let Some(ending) = path.extension().and_then(|it| it.to_str()) {
+            hint.with_extension(ending);
+        }
+        let mut format = symphonia::default::get_probe()
+            .probe(
+                &hint,
+                stream,
+                FormatOptions::default(),
+                MetadataOptions::default(),
+            )
+            .map_err(|error| match error {
+                Problem::Unsupported(_) => "this format is not known".into(),
+                error => Box::<dyn Error>::from(error),
+            })?;
+        let mut about = About::default();
+        let mut metadata = format.metadata();
+        // The last one is the newest.
+        while let Some(revision) = metadata.pop() {
+            about.add(&revision);
+        }
+        if let Some(revision) = metadata.current() {
+            about.add(revision);
+        }
+        let track = format.default_track(TrackType::Audio);
+        let track = track.ok_or("there is no sound in this file")?;
+        let parameters = track.codec_params.as_ref().and_then(|it| it.audio());
+        let parameters = parameters.ok_or("there is no sound in this file")?;
+        let decoder = symphonia::default::get_codecs()
+            .make_audio_decoder(parameters, &AudioDecoderOptions::default())
+            .map_err(|_| "there is no decoder for the sound in this file")?;
+        let rate = parameters.sample_rate;
+        let length = match (track.time_base, track.duration, track.num_frames, rate) {
+            (Some(base), Some(duration), ..) => base.calc_duration(duration),
+            (_, _, Some(frames), Some(rate)) if rate > 0 => {
+                Time::try_from_secs_f64(frames as f64 / f64::from(rate))
+            }
+            _ => None,
+        };
+        about.length = length.map(|it| it.as_secs_f64()).filter(|it| *it > 0.0);
+        let mut track = Self {
+            path: path.into(),
+            has_ended: false,
+            number: track.id,
+            base: track.time_base,
+            decoder,
+            about,
+            rate: 0,
+            samples: Vec::new(),
+            pairs: Vec::new(),
+            position: 0.0,
+            format,
+        };
+        // Only the first samples say how many of them a second has.
+        if track.read()?.is_empty() {
+            return Err("there is no sound in this file".into());
+        }
+        Ok(track)
+    }
+
+    /// The samples that were read last.
+    pub fn pairs(&self) -> &[[f32; 2]] {
+        &self.pairs
+    }
+
+    /// Reads the next samples. Without any, this was the end.
+    pub fn read(&mut self) -> Result<&[[f32; 2]], Box<dyn Error>> {
+        self.pairs.clear();
+        let mut damaged = 0;
+        while self.pairs.is_empty() {
+            let packet = match self.format.next_packet() {
+                Ok(Some(packet)) => packet,
+                Ok(None) => break,
+                // A file that was cut off ends there.
+                Err(Problem::IoError(error))
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    break;
+                }
+                // Some files do not say where they end.
+                Err(Problem::DecodeError(_)) if self.position > 0.0 => break,
+                Err(error) => return Err(error.into()),
+            };
+            if packet.track_id != self.number {
+                continue;
+            }
+            let start = self.base.and_then(|base| base.calc_time(packet.pts));
+            match self.decoder.decode(&packet) {
+                Ok(sound) => {
+                    let spec = sound.spec();
+                    let (rate, channels) = (spec.rate(), spec.channels().count());
+                    if !(1000..=768_000).contains(&rate) || channels == 0 {
+                        return Err("the format of the sound makes no sense".into());
+                    }
+                    self.rate = rate;
+                    sound.copy_to_vec_interleaved(&mut self.samples);
+                    let frames = self.samples.chunks_exact(channels);
+                    self.pairs.extend(frames.map(pair));
+                    damaged = 0;
+                }
+                Err(Problem::DecodeError(why)) => {
+                    damaged += 1;
+                    if damaged > MOST_DAMAGED {
+                        return Err(why.into());
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+            if let Some(start) = start {
+                self.position = start.as_secs_f64().max(0.0);
+            }
+        }
+        self.has_ended = self.pairs.is_empty();
+        Ok(&self.pairs)
+    }
+
+    /// Goes on somewhere else.
+    pub fn seek(&mut self, seconds: f64) -> Result<(), Box<dyn Error>> {
+        if self.has_ended {
+            let about = std::mem::take(&mut self.about);
+            *self = Self::open(&self.path)?;
+            self.about = about;
+        }
+        let end = self.about.length.unwrap_or(f64::MAX);
+        let time = Time::try_from_secs_f64(seconds.clamp(0.0, (end - 0.1).max(0.0)));
+        let to = SeekTo::Time {
+            time: time.ok_or("there is no such place")?,
+            track_id: Some(self.number),
+        };
+        self.format.seek(SeekMode::Accurate, to)?;
+        self.decoder.reset();
+        self.pairs.clear();
+        self.position = seconds.max(0.0);
+        Ok(())
+    }
+}
+
+/// What two speakers play of all channels: front left, front right, center, low, and the sides.
+fn pair(frame: &[f32]) -> [f32; 2] {
+    const HALF: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    match *frame {
+        [one] => [one, one],
+        [left, right] => [left, right],
+        [left, right, ref rest @ ..] => {
+            let at = |number: usize| rest.get(number).copied().unwrap_or(0.0) * HALF;
+            let sum = 1.0 + 2.0 * HALF;
+            [(left + at(0) + at(2)) / sum, (right + at(0) + at(3)) / sum]
+        }
+        [] => [0.0; 2],
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// A file with a tone of so many seconds, and with a title.
+    pub fn wave(name: &str, seconds: u32) -> PathBuf {
+        const RATE: u32 = 8000;
+        let mut data = Vec::new();
+        for frame in 0..RATE * seconds {
+            let value = (frame as f32 * 0.3).sin() * 16000.0;
+            data.extend((value as i16).to_le_bytes());
+            data.extend(0_i16.to_le_bytes());
+        }
+        // The title is in a tag before the music, as in MP3 files.
+        let mut file = Vec::from(*b"ID3\x03\0\0\0\0\0\x0fTIT2\0\0\0\x05\0\0\0Tone");
+        file.extend(b"RIFF");
+        file.extend((4 + 24 + 8 + data.len() as u32).to_le_bytes());
+        file.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+        file.extend(RATE.to_le_bytes());
+        file.extend((RATE * 4).to_le_bytes());
+        file.extend(b"\x04\0\x10\0");
+        file.extend(b"data");
+        file.extend((data.len() as u32).to_le_bytes());
+        file.extend(data);
+        let path = std::env::temp_dir().join(format!("{name}-{}.wav", std::process::id()));
+        std::fs::write(&path, file).unwrap();
+        path
+    }
+
+    #[test]
+    fn files_are_read() {
+        let path = wave("track", 3);
+        let mut track = Track::open(&path).unwrap();
+        assert_eq!(track.rate, 8000);
+        assert_eq!(track.about.title.as_deref(), Some("Tone"));
+        assert!((track.about.length.unwrap() - 3.0).abs() < 0.01);
+        let mut count = track.pairs().len();
+        assert_eq!(track.pairs()[0], [0.0; 2]);
+        assert!(track.pairs()[5][0].abs() > 0.1 && track.pairs()[5][1] == 0.0);
+        loop {
+            match track.read().unwrap().len() {
+                0 => break,
+                more => count += more,
+            }
+        }
+        assert_eq!(count, 24000);
+        track.seek(2.5).unwrap();
+        let mut rest = 0;
+        loop {
+            match track.read().unwrap().len() {
+                0 => break,
+                more => rest += more,
+            }
+        }
+        assert!((3500..=5200).contains(&rest), "{rest}");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// All of these have a tone of 1000 Hz for 2 seconds.
+    #[test]
+    fn all_formats_are_decoded() {
+        for ending in ["mp3", "flac", "m4a", "ogg"] {
+            let path = format!("{}/testdata/tone.{ending}", env!("CARGO_MANIFEST_DIR"));
+            let mut track = Track::open(Path::new(&path)).unwrap();
+            let length = track.about.length.unwrap();
+            assert!((length - 2.0).abs() < 0.1, "{ending}: {length}");
+            if ending != "m4a" {
+                assert_eq!(track.about.title.as_deref(), Some("Tone"), "{ending}");
+                assert_eq!(track.about.artist.as_deref(), Some("Ristux"), "{ending}");
+            }
+            assert_eq!(track.about.cover.is_some(), ending == "mp3");
+            let mut left = Vec::new();
+            while !track.pairs().is_empty() {
+                left.extend(track.pairs().iter().map(|pair| pair[0]));
+                track.read().unwrap();
+            }
+            let rate = track.rate as usize;
+            assert!(left.len().abs_diff(2 * rate) < rate / 10, "{ending}");
+            // The tone goes up through zero 1000 times in a second.
+            let middle = &left[rate / 2..rate / 2 + rate];
+            let ups = middle.windows(2).filter(|it| it[0] <= 0.0 && it[1] > 0.0);
+            assert!(ups.count().abs_diff(1000) < 5, "{ending}");
+            let loudest = middle.iter().fold(0.0_f32, |most, it| most.max(it.abs()));
+            assert!((loudest - 0.49).abs() < 0.06, "{ending}: {loudest}");
+            track.seek(1.0).unwrap();
+            assert!(!track.read().unwrap().is_empty(), "{ending}");
+            assert!((track.position - 1.0).abs() < 0.2, "{ending}");
+        }
+    }
+
+    #[test]
+    fn other_files_are_refused() {
+        let path = std::env::temp_dir().join(format!("no-track-{}", std::process::id()));
+        for bytes in [&b""[..], b"text\n", &[0xff; 9000]] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(Track::open(&path).is_err());
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(Track::open(&path).is_err());
+    }
+
+    #[test]
+    fn all_channels_are_heard() {
+        assert_eq!(pair(&[0.5]), [0.5; 2]);
+        assert_eq!(pair(&[0.5, 0.2]), [0.5, 0.2]);
+        for channel in [0, 1, 2, 4, 5] {
+            let mut frame = [0.0; 6];
+            frame[channel] = 1.0;
+            assert!(pair(&frame).iter().any(|it| *it > 0.2), "{channel}");
+        }
+        assert!(pair(&[1.0; 8]).iter().all(|it| *it <= 1.0));
+    }
+}

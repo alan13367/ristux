@@ -27,6 +27,12 @@ pub enum Paint {
     /// The panel and the menus of the desktop, which let a little through.
     Panel,
     Danger,
+    /// Words of a programming language, texts in it, and numbers.
+    Keyword,
+    Literal,
+    Number,
+    /// Behind what was looked for.
+    Found,
     /// With opacity, red, green, and blue.
     Own(u32),
 }
@@ -96,6 +102,10 @@ impl Theme {
             }
             Paint::Panel => pick(0xeb18_1c24, 0xf0f7_f8fa),
             Paint::Danger => pick(0xffe5_5561, 0xffc9_2f3d),
+            Paint::Keyword => pick(0xffc7_9bf2, 0xff83_35b0),
+            Paint::Literal => pick(0xff95_cc87, 0xff2c_762f),
+            Paint::Number => pick(0xffe3_ac70, 0xff9c_5200),
+            Paint::Found => pick(0x55ff_c83d, 0x66ff_c21a),
             Paint::Own(color) => color,
         };
         multiplied(color)
@@ -122,7 +132,9 @@ mod tests {
                 assert!(differ(Paint::OnAccent, Paint::Accent) > 0.35);
                 for below in [Paint::Window, Paint::Raised, Paint::Field] {
                     assert!(differ(Paint::Text, below) > 0.6);
-                    assert!(differ(Paint::Dim, below) > 0.35);
+                    for paint in [Paint::Dim, Paint::Keyword, Paint::Literal, Paint::Number] {
+                        assert!(differ(paint, below) > 0.35, "{paint:?}");
+                    }
                 }
                 assert!(differ(Paint::Text, Paint::Chosen) > 0.3);
             }

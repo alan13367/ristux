@@ -1,0 +1,17 @@
+[package]
+name = "ristux-player"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Plays music. The decoders are Symphonia, which is written in Rust. Its license is MPL-2.0.
+
+[dependencies]
+libc = "0.2"
+ristux-shell = { path = "../shell" }
+ristux-toolkit = { path = "../toolkit" }
+symphonia = { version = "0.6.1", default-features = false, features = ["aac", "adpcm", "aiff", "alac", "all-meta", "flac", "isomp4", "mkv", "mp2", "mp3", "ogg", "opt-simd-avx", "opt-simd-sse", "pcm", "vorbis", "wav"] }
+
+[[bin]]
+name = "player"
+path = "src/main.rs"

@@ -11,7 +11,6 @@ pub mod fat;
 pub mod format;
 pub mod frames;
 pub mod glob;
-pub mod highlight;
 pub mod link;
 pub mod markdown;
 pub mod models;

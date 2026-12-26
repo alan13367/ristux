@@ -16,12 +16,13 @@ import xml.etree.ElementTree as xml
 
 NAMES = """
 app-window archive arrow-down arrow-left arrow-right arrow-up arrow-up-from-line battery bell bluetooth bot
-calendar check chevron-down chevron-left chevron-right chevron-up circle-check circle-x clipboard-paste clock copy cpu
-download ellipsis ellipsis-vertical ethernet-port external-link eye eye-off file file-code file-text film
-folder folder-open folder-plus globe hard-drive house image info keyboard languages layout-grid list lock
-log-out maximize memory-stick menu minimize minus monitor moon mouse music package palette panel-bottom
-pencil plus power refresh-cw rotate-cw scissors search settings shield sparkles square-terminal star sun terminal
-trash-2 triangle-alert usb user users volume volume-1 volume-2 volume-x wifi wifi-off x
+calculator calendar check chevron-down chevron-left chevron-right chevron-up circle-check circle-x
+clipboard-paste clock copy cpu download ellipsis ellipsis-vertical ethernet-port external-link eye eye-off
+file file-code file-text film folder folder-open folder-plus globe hard-drive house image info keyboard
+languages layout-grid list lock log-out maximize memory-stick menu minimize minus monitor moon mouse music
+package palette panel-bottom pause pencil play plus power redo-2 refresh-cw rotate-cw save scissors search
+settings shield skip-back skip-forward sparkles square-terminal star sun terminal trash-2 triangle-alert
+undo-2 usb user users volume volume-1 volume-2 volume-x wifi wifi-off x
 """.split()
 
 

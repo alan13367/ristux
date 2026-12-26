@@ -599,9 +599,9 @@ impl Computer {
                 }
                 News::End(Ok(())) => {
                     let line = std::mem::take(&mut question.line);
-                    let done = match line.is_empty() {
-                        true => format!("{}: done", question.change.title),
-                        false => line,
+                    let done = match question.change.has_answer && !line.is_empty() {
+                        true => line,
+                        false => format!("{}: done", question.change.title),
                     };
                     self.question = None;
                     self.show(page);

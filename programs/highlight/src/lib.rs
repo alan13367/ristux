@@ -1,13 +1,33 @@
 //! Gives code colours. This knows words, texts, numbers, and comments, but no grammar.
 
-const KEYWORD: &str = "35";
-const TEXT: &str = "32";
-const NUMBER: &str = "33";
-const COMMENT: &str = "2";
-const ADDED: &str = "32";
-const REMOVED: &str = "31";
-const PLACE: &str = "36";
-const PLAIN: &str = "";
+/// What a piece of code is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Plain,
+    Keyword,
+    Text,
+    Number,
+    Comment,
+    Added,
+    Removed,
+    /// Where a difference is.
+    Place,
+}
+
+impl Kind {
+    /// How terminals show it.
+    fn style(self) -> &'static str {
+        match self {
+            Self::Plain => "",
+            Self::Keyword => "35",
+            Self::Text | Self::Added => "32",
+            Self::Number => "33",
+            Self::Comment => "2",
+            Self::Removed => "31",
+            Self::Place => "36",
+        }
+    }
+}
 
 struct Language {
     names: &'static [&'static str],
@@ -121,7 +141,9 @@ const LANGUAGES: [Language; 6] = [
         quotes: "\"'",
     },
     Language {
-        names: &["sh", "bash", "shell", "zsh", "console", "make", "makefile"],
+        names: &[
+            "sh", "bash", "shell", "zsh", "console", "make", "makefile", "mk",
+        ],
         keywords: &[
             "case", "do", "done", "elif", "else", "esac", "exit", "export", "fi", "for",
             "function", "if", "in", "local", "return", "then", "until", "while",
@@ -131,7 +153,7 @@ const LANGUAGES: [Language; 6] = [
         quotes: "\"'",
     },
     Language {
-        names: &["toml", "yaml", "yml", "ini", "conf"],
+        names: &["toml", "yaml", "yml", "ini", "conf", "service", "desktop"],
         keywords: &["true", "false", "null"],
         comments: &["#", ";"],
         has_blocks: false,
@@ -146,35 +168,67 @@ const LANGUAGES: [Language; 6] = [
     },
 ];
 
+/// Knows one language.
+#[derive(Clone, Copy)]
+pub struct Highlighter(Option<&'static Language>);
+
+impl Highlighter {
+    /// By a name such as `rust`, or by the ending of a file such as `rs`.
+    pub fn new(name: &str) -> Option<Self> {
+        let name = name.to_ascii_lowercase();
+        if matches!(&*name, "diff" | "patch") {
+            return Some(Self(None));
+        }
+        let mut known = LANGUAGES.iter();
+        let known = known.find(|known| known.names.contains(&&*name));
+        known.map(|known| Self(Some(known)))
+    }
+
+    /// The pieces of a line with their lengths. A comment may have begun in a line before it.
+    pub fn line(self, line: &str, is_in_comment: &mut bool) -> Vec<(usize, Kind)> {
+        match self.0 {
+            Some(language) => language.line(line, is_in_comment),
+            None => vec![(line.len(), of_difference(line))],
+        }
+    }
+}
+
 /// The lines of some code, each as pieces with their style.
 pub fn lines(language: &str, code: &str) -> Vec<Vec<(String, &'static str)>> {
-    let name = language.to_ascii_lowercase();
-    let known = LANGUAGES.iter().find(|known| known.names.contains(&&*name));
+    let known = Highlighter::new(language);
     let mut is_in_comment = false;
     let code = code.lines().map(|line| line.replace('\t', "    "));
-    code.map(|line| match (known, &*name) {
-        (Some(known), _) => known.line(&line, &mut is_in_comment),
-        (None, "diff" | "patch") => vec![(line.clone(), of_difference(&line))],
-        _ => vec![(line, PLAIN)],
+    code.map(|line| {
+        let Some(known) = known else {
+            return vec![(line, "")];
+        };
+        let mut rest = &*line;
+        let pieces = known.line(&line, &mut is_in_comment).into_iter();
+        let pieces = pieces.map(|(len, kind)| {
+            let (piece, after) = rest.split_at(len);
+            rest = after;
+            (piece.into(), kind.style())
+        });
+        pieces.collect()
     })
     .collect()
 }
 
-fn of_difference(line: &str) -> &'static str {
+fn of_difference(line: &str) -> Kind {
     match line.as_bytes().first() {
-        Some(b'+') => ADDED,
-        Some(b'-') => REMOVED,
-        Some(b'@') => PLACE,
-        _ => PLAIN,
+        Some(b'+') => Kind::Added,
+        Some(b'-') => Kind::Removed,
+        Some(b'@') => Kind::Place,
+        _ => Kind::Plain,
     }
 }
 
 impl Language {
-    fn line(&self, line: &str, is_in_comment: &mut bool) -> Vec<(String, &'static str)> {
-        let mut found: Vec<(String, &'static str)> = Vec::new();
-        let mut add = |text: &str, style| match found.last_mut() {
-            Some((last, old)) if *old == style => last.push_str(text),
-            _ => found.push((text.into(), style)),
+    fn line(&self, line: &str, is_in_comment: &mut bool) -> Vec<(usize, Kind)> {
+        let mut found: Vec<(usize, Kind)> = Vec::new();
+        let mut add = |len: usize, kind| match found.last_mut() {
+            Some((last, old)) if *old == kind => *last += len,
+            _ => found.push((len, kind)),
         };
         let mut rest = line;
         let mut before = ' ';
@@ -183,26 +237,26 @@ impl Language {
             // In a shell, `$#` and `a#b` are no comments.
             let is_comment =
                 |mark: &&str| rest.starts_with(*mark) && !is_word(before) && before != '$';
-            let (len, style) = if *is_in_comment || self.has_blocks && rest.starts_with("/*") {
+            let (len, kind) = if *is_in_comment || self.has_blocks && rest.starts_with("/*") {
                 let end = rest.find("*/");
                 *is_in_comment = end.is_none();
-                (end.map_or(rest.len(), |end| end + 2), COMMENT)
+                (end.map_or(rest.len(), |end| end + 2), Kind::Comment)
             } else if self.comments.iter().any(|mark| is_comment(&mark)) {
-                (rest.len(), COMMENT)
+                (rest.len(), Kind::Comment)
             } else if self.quotes.contains(first) {
-                (end_of_text(rest, first), TEXT)
+                (end_of_text(rest, first), Kind::Text)
             } else if is_word(first) {
                 let len = rest.find(|char| !is_word(char)).unwrap_or(rest.len());
-                let style = match first.is_ascii_digit() {
-                    true => NUMBER,
-                    false if self.keywords.contains(&&rest[..len]) => KEYWORD,
-                    false => PLAIN,
+                let kind = match first.is_ascii_digit() {
+                    true => Kind::Number,
+                    false if self.keywords.contains(&&rest[..len]) => Kind::Keyword,
+                    false => Kind::Plain,
                 };
-                (len, style)
+                (len, kind)
             } else {
-                (first.len_utf8(), PLAIN)
+                (first.len_utf8(), Kind::Plain)
             };
-            add(&rest[..len], style);
+            add(len, kind);
             before = rest[..len].chars().last().unwrap_or(' ');
             rest = &rest[len..];
         }

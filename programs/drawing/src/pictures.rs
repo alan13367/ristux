@@ -1,13 +1,20 @@
 //! Pictures from files, and in other sizes.
 
-use std::{fs::File, io::BufReader, path::Path};
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, Cursor, Seek},
+    path::Path,
+};
 
 use zune_jpeg::{
     JpegDecoder,
     zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
 };
 
-use crate::paint::{Picture, over};
+use crate::{
+    geometry::Rect,
+    paint::{Picture, over},
+};
 
 /// More would only fill the memory.
 const MOST_PIXELS: u64 = 100_000_000;
@@ -20,10 +27,42 @@ pub fn read(path: &Path) -> Result<Picture, Error> {
     let is_read = std::io::Read::read_exact(&mut File::open(path)?, &mut start);
     is_read.map_err(|_| "this is not a picture")?;
     match start {
-        [0x89, b'P', b'N'] => read_png(path),
-        [0xff, 0xd8, 0xff] => read_jpeg(path),
+        // Large ones are read piece by piece.
+        [0x89, b'P', b'N'] => read_png(BufReader::new(File::open(path)?)),
+        _ => from_bytes(&std::fs::read(path)?),
+    }
+}
+
+/// The same for a file that is in memory, such as the cover of an album.
+pub fn from_bytes(bytes: &[u8]) -> Result<Picture, Error> {
+    match bytes {
+        [0x89, b'P', b'N', ..] => read_png(Cursor::new(bytes)),
+        [0xff, 0xd8, 0xff, ..] => read_jpeg(bytes),
         _ => Err("this is neither PNG nor JPEG".into()),
     }
+}
+
+/// The part of a picture as the contents of a PNG file, without its opacity.
+pub fn to_png(picture: &Picture, part: Rect) -> Result<Vec<u8>, Error> {
+    let part = part.intersection(picture.area());
+    let part = part.ok_or("this is outside of the picture")?;
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, part.width as u32, part.height as u32);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    let mut colors = Vec::with_capacity(part.width as usize * part.height as usize * 3);
+    for y in part.y..part.bottom() {
+        let start = y as usize * picture.width as usize + part.x as usize;
+        let row = &picture.pixels[start..start + part.width as usize];
+        colors.extend(row.iter().flat_map(|pixel| {
+            let [_, red, green, blue] = pixel.to_be_bytes();
+            [red, green, blue]
+        }));
+    }
+    writer.write_image_data(&colors)?;
+    writer.finish()?;
+    Ok(bytes)
 }
 
 fn check(width: u32, height: u32) -> Result<(), Error> {
@@ -43,8 +82,8 @@ fn pixel(red: u8, green: u8, blue: u8, opacity: u8) -> u32 {
     }
 }
 
-fn read_png(path: &Path) -> Result<Picture, Error> {
-    let mut decoder = png::Decoder::new(BufReader::new(File::open(path)?));
+fn read_png(input: impl BufRead + Seek) -> Result<Picture, Error> {
+    let mut decoder = png::Decoder::new(input);
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info()?;
     let (width, height) = (reader.info().width, reader.info().height);
@@ -76,10 +115,9 @@ fn read_png(path: &Path) -> Result<Picture, Error> {
     finish(width, height, pixels)
 }
 
-fn read_jpeg(path: &Path) -> Result<Picture, Error> {
-    let bytes = std::fs::read(path)?;
+fn read_jpeg(bytes: &[u8]) -> Result<Picture, Error> {
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(&bytes[..]), options);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
     decoder.decode_headers()?;
     let (width, height) = decoder.dimensions().ok_or("the picture has no size")?;
     let (width, height) = (width as u32, height as u32);

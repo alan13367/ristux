@@ -8,5 +8,6 @@ license = "MIT"
 
 [dependencies]
 ristux-drawing = { path = "../drawing" }
+ristux-highlight = { path = "../highlight" }
 ristux-settings = { path = "../settings" }
 ristux-window = { path = "../window" }

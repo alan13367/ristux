@@ -99,7 +99,6 @@ matters to some.
 
 | Gap | Weight | What it takes |
 | --- | --- | --- |
-| Programs for every day | Hurts | An editor with windows, a player for video and music, a calculator, screenshots. Those of Linux can fill in. |
 | File dialogs of programs for Linux, and microphones | Hurts | Portals; today such a program only sees `~/Downloads` |
 | Customising like KDE | Hurts | Fonts, shortcuts, widgets, several panels, and tiled windows; see [desktop.md](desktop.md#what-is-missing) |
 | Chinese, Japanese, Korean, and emoji | Hurts, blocks for some | Fonts as a package, and input methods |

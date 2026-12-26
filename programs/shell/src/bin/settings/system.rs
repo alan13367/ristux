@@ -45,6 +45,8 @@ pub struct Change {
     pub steps: Vec<Step>,
     /// The user may do this alone.
     pub is_own: bool,
+    /// What the last command says at its end is worth reading.
+    pub has_answer: bool,
 }
 
 impl Change {
@@ -53,7 +55,13 @@ impl Change {
             title: title.into(),
             steps: steps.into(),
             is_own: false,
+            has_answer: false,
         }
+    }
+
+    fn with_answer(mut self) -> Self {
+        self.has_answer = true;
+        self
     }
 
     /// The commands, as somebody would type them.
@@ -562,7 +570,7 @@ pub fn versions() -> Vec<String> {
 }
 
 pub fn look_for_updates() -> Change {
-    Change::new("Look for updates", [Step::new(["pkg", "check"])])
+    Change::new("Look for updates", [Step::new(["pkg", "check"])]).with_answer()
 }
 
 pub fn update() -> Change {
@@ -573,11 +581,12 @@ pub fn update() -> Change {
             Step::new(["pkg", "upgrade", "-y"]),
         ],
     )
+    .with_answer()
 }
 
 pub fn go_back() -> Change {
     let step = Step::new(["pkg", "rollback", "-y"]);
-    Change::new("Go back to the version before, with the next start", [step])
+    Change::new("Go back to the version before, with the next start", [step]).with_answer()
 }
 
 /// The layout that the consoles have, which `loadkeys` says before all that there are.

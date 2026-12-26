@@ -5,7 +5,7 @@ use std::{fs::File, io::Read, path::Path};
 use crate::applications::Application;
 
 /// By the endings of names, in small letters.
-const KINDS: [(&str, &str); 24] = [
+const KINDS: [(&str, &str); 34] = [
     ("png", "image/png"),
     ("jpg", "image/jpeg"),
     ("jpeg", "image/jpeg"),
@@ -24,6 +24,16 @@ const KINDS: [(&str, &str); 24] = [
     ("log", "text/plain"),
     ("wav", "audio/wav"),
     ("mp3", "audio/mpeg"),
+    ("flac", "audio/flac"),
+    ("ogg", "audio/ogg"),
+    ("oga", "audio/ogg"),
+    ("m4a", "audio/mp4"),
+    ("aac", "audio/aac"),
+    ("aiff", "audio/aiff"),
+    ("mka", "audio/x-matroska"),
+    ("mp4", "video/mp4"),
+    ("webm", "video/webm"),
+    ("mkv", "video/x-matroska"),
     ("zip", "application/zip"),
     ("gz", "application/gzip"),
     ("tgz", "application/gzip"),
@@ -90,7 +100,13 @@ pub fn opener<'a>(programs: &'a [Application], kind: &str) -> Option<&'a Applica
         let all = || programs.iter().filter(|app| app.opens(kind));
         all().find(|app| app.is_own()).or_else(|| all().next())
     };
-    find(kind).or_else(|| find("text/plain").filter(|_| kind.starts_with("text/")))
+    let other = match kind.split_once('/') {
+        Some(("text", _)) => "text/plain",
+        // Browsers have the decoders for them.
+        Some(("video", _)) => "text/html",
+        _ => return find(kind),
+    };
+    find(kind).or_else(|| find(other))
 }
 
 #[cfg(test)]

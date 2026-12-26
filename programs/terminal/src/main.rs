@@ -300,7 +300,7 @@ impl App {
                 let text = keys::pasted(text.as_bytes(), &self.terminal.modes);
                 self.shell.type_text(&text);
             }
-            Event::Gone | Event::Others => {}
+            Event::Gone | Event::Others | Event::Replaced => {}
         }
         Ok(())
     }

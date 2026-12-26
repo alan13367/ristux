@@ -446,6 +446,30 @@ case "$SCENARIO" in
       "^176444$"
     )
     ;;
+  music)
+    # The player, first without a window, and then in one. check_tone.py listens to it.
+    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.6}"
+    COMMANDS=(
+      "amixer -q sset Master 100%; file /usr/share/sounds/tone.mp3"
+      'player --no-window /usr/share/sounds/tone.mp3; echo "played: $?"'
+      "__expect played: "
+      "__prompt"
+      'player -n /etc/passwd; echo "refused: $?"'
+      "__prompt"
+      "cp /usr/share/sounds/tone.mp3 /home/alice/a.mp3; cp /usr/share/sounds/tone.mp3 /home/alice/b.mp3"
+      "chown alice /home/alice/*.mp3; usermod -aG audio alice; seat -f alice" "__wait 4"
+      "__sendkey ctrl-alt-t" "__wait 3" "player a.mp3 &" "__wait 1"
+      "__sendkey spc" "__wait 1" "__sendkey spc" "__wait 5"
+      "__sendkey ctrl-alt-backspace"
+      "__prompt"
+    )
+    EXPECTS=(
+      "^Ristux – Tone (0:02)$"
+      "^played: 0$"
+      "^player: /etc/passwd: this format is not known$"
+      "^refused: 1$"
+    )
+    ;;
   sticks)
     # USB sticks and a card reader with two disks and a CD, which are pulled out in the middle
     # of the work.
@@ -689,7 +713,7 @@ case "$SCENARIO" in
       "^beta$"
       "^gamma$"
       "^/bin/vi$"
-      "^  /bin/vi$"
+      "^/bin/vi$"
     )
     ;;
   editor-arrows)
@@ -910,6 +934,62 @@ case "$SCENARIO" in
     )
     EXPECTS=("^the desktop ended with 0$" "^0$" "^ *1 /bin/desktop$" "^ *[1-9] /bin/greeter$")
     ;;
+  writing)
+    # Writes text in a window, while another program changes the file, and calculates something.
+    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.6}"
+    TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-180}"
+    COMMANDS=(
+      "seat -f alice" "__wait 4" "__sendkey ctrl-alt-t" "__wait 3"
+      'printf "one\ntwo\n" > a.txt; chmod 640 a.txt; editor a.txt & sleep 1; clear' "__wait 3"
+      "__sendkey 1" "__sendkey spc" "__sendkey ctrl-s" "__wait 1"
+      "__sendkey alt-tab" "__wait 1" "cp -p a.txt first; echo agent >> a.txt; sleep 3; clear" "__wait 4"
+      "__sendkey alt-tab" "__wait 1" "__sendkey ctrl-end" "__sendkey 2" "__sendkey ctrl-s" "__wait 1"
+      # What is not saved is not lost, and can be saved then.
+      "__sendkey 3" "__sendkey ctrl-w" "__wait 1" "__sendkey esc" "__wait 1" "__sendkey ctrl-s" "__wait 1"
+      "__sendkey ctrl-w" "__wait 1"
+      "__sendkey meta_l" "__wait 2" "__sendkey 6" "__sendkey spc" "__sendkey 7" "__sendkey shift-1"
+      "__sendkey backspace" "__sendkey backspace" "__sendkey backspace" "__sendkey shift-5"
+      "__sendkey ret" "__wait 2"
+      "__sendkey alt-tab" "__wait 1"
+      '{ pgrep -c editor; pgrep -a calculator; } > said 2>&1; clear' "__wait 1"
+      "__sendkey ctrl-alt-backspace" "__prompt"
+      "cd /home/alice; cat said; stat -c 'mode %a' a.txt; paste -sd, first; paste -sd, a.txt; cd" "__prompt"
+    )
+    EXPECTS=(
+      "^0$"
+      "calculator -- 6%"
+      "^mode 640$"
+      "^1 one,two$"
+      "^1 one,two,agent,23$"
+    )
+    ;;
+  screenshots)
+    # Pictures of the screen: all of it, one window, and a part that is pulled with the mouse.
+    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.6}"
+    TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-180}"
+    COMMANDS=(
+      "seat -f alice" "__wait 4" "__sendkey ctrl-alt-t" "__wait 3"
+      "__sendkey print" "__wait 2" "__sendkey ret" "__wait 3"
+      "__sendkey alt-print" "__wait 3"
+      "__sendkey meta_l-shift-s" "__wait 2" "__monitor mouse_move -200 -100" "__wait 0.3"
+      "__monitor mouse_button 1" "__wait 0.3" "__monitor mouse_move 150 60" "__monitor mouse_move 150 60"
+      "__wait 0.5" "__monitor mouse_button 0" "__wait 3"
+      # Escape leaves nothing behind.
+      "__sendkey print" "__wait 2" "__sendkey esc" "__wait 1"
+      # Only the last one stays, for the clipboard. A program cannot take pictures itself.
+      'echo "there are $(pgrep -cx screenshot)" > /tmp/said; screenshot 2>> /tmp/said; echo "status $?" >> /tmp/said'
+      "__wait 1" "__sendkey ctrl-alt-backspace" "__prompt"
+      "cat /tmp/said; file /home/alice/Pictures/*.png | cut -d: -f2" "__prompt"
+    )
+    EXPECTS=(
+      "^there are 1$"
+      "^screenshot: press Print"
+      "^status 1$"
+      "^ PNG image data, 1280 x 800"
+      "^ PNG image data, 8[0-9]* x 5"
+      "^ PNG image data, 300 x 120"
+    )
+    ;;
   settings)
     # The pages of the settings that change the whole computer, with the password of a user.
     # The pointer starts in the middle. QEMU loses what is left of moves over 600.
@@ -1043,7 +1123,7 @@ case "$SCENARIO" in
       "touch /tmp/said; chmod 666 /tmp/said; tail -f /tmp/said &"
       "seat -f alice" "__wait 4" "__sendkey ctrl-alt-t" "__wait 2"
       "say() { echo \"\$@\" >> /tmp/said; }"
-      "links() { say \"\$1: \$(pgrep -cf xdg-open.--window) \$(pgrep -cx edit)\"; }"
+      "links() { say \"\$1: \$(pgrep -cf xdg-open.--window) \$(pgrep -cx editor)\"; }"
       "xdg-open 'https://example.org/device?a=b'; sleep 1; links link" "__expect link: 1 0"
       "__sendkey esc" "__wait 0.5" "links closed" "__expect closed: 0 0"
       # With a browser, it is the one that opens a link, in its sandbox.
@@ -1924,6 +2004,15 @@ if [[ "$SCENARIO" == adapter ]]; then
   )
 fi
 
+if [[ "$SCENARIO" == music ]]; then
+  SCRATCH="$(mktemp -d)"
+  trap 'rm -rf "$SCRATCH"' EXIT
+  QEMU_ARGS+=(
+    -audiodev "wav,id=music,path=$SCRATCH/music.wav"
+    -device intel-hda -device "hda-output,audiodev=music"
+  )
+fi
+
 if [[ "$SCENARIO" == sound ]]; then
   SCRATCH="$(mktemp -d)"
   trap 'rm -rf "$SCRATCH"' EXIT
@@ -2056,6 +2145,11 @@ fi
 
 run_machine "$SERIAL_LOG" "${COMMANDS[@]}"
 check_log "$SERIAL_LOG" "${EXPECTS[@]}"
+
+if [[ "$SCENARIO" == music ]]; then
+  # The file once, and then two in the window, with a break in between.
+  scripts/check_tone.py "$SCRATCH/music.wav" 1000 6 --runs
+fi
 
 if [[ "$SCENARIO" == sound ]]; then
   scripts/check_tone.py "$SCRATCH/usb.wav" 1000 3 --other 400

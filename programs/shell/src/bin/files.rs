@@ -1,10 +1,14 @@
 //! `files [DIRECTORY]`: shows what is in directories, and copies, moves, and deletes it.
+//!
+//! With `--choose open` or `--choose save`, the user only chooses a file for another program, which
+//! gets its path from the standard output. Without a choice the status is 1.
 
 use std::{
     collections::BTreeSet,
     env,
     ffi::OsString,
-    fs, io,
+    fs,
+    io::{self, Write},
     os::{
         fd::{AsFd, BorrowedFd},
         unix::{fs::PermissionsExt, net::UnixStream},
@@ -91,6 +95,9 @@ enum Message {
     NewDirectory,
     Name(String),
     HasName,
+    /// The name of the file that is chosen for another program, and whether that is it.
+    ChosenName(String),
+    Choose,
     Escape,
     /// The thread has said something.
     News,
@@ -134,9 +141,17 @@ struct Busy {
     stop: Arc<AtomicBool>,
 }
 
+/// What another program wants to know.
+struct Chooser {
+    is_save: bool,
+    name: String,
+}
+
 /// A question that has to be answered first.
 enum Question {
     Delete(Vec<PathBuf>),
+    /// Whether another program may write over a file.
+    Replace(PathBuf),
     /// Another name for something, or a new directory.
     Name(Option<PathBuf>, String),
 }
@@ -172,6 +187,7 @@ struct Files {
     watch: Option<Watch>,
     sticks: Vec<Volume>,
     now: Time,
+    chooser: Option<Chooser>,
 }
 
 fn size_text(size: u64) -> String {
@@ -340,6 +356,7 @@ impl Files {
             watch: Watch::new().ok(),
             sticks: Vec::new(),
             now: Time::now(),
+            chooser: None,
         };
         if !files.show(directory) {
             files.show("/".into());
@@ -445,6 +462,10 @@ impl Files {
             self.go(path.clone());
             return;
         }
+        if self.chooser.is_some() {
+            self.choose();
+            return;
+        }
         for path in paths {
             let result = match path.is_dir() {
                 true => start::start(
@@ -456,6 +477,43 @@ impl Files {
             if let Err(error) = result {
                 self.problem = Some(format!("{}: {error}", path.display()));
             }
+        }
+    }
+
+    /// Answers the program that asked, unless the user has to be asked first.
+    fn choose(&mut self) {
+        let Some(chooser) = &mut self.chooser else {
+            return;
+        };
+        let name = chooser.name.trim();
+        if name.is_empty() {
+            return;
+        }
+        // A whole path can be typed, too.
+        let path = self.directory.join(name);
+        if path.is_dir() {
+            chooser.name.clear();
+            self.go(path);
+        } else if chooser.is_save && path.exists() {
+            self.question = Some(Question::Replace(path));
+        } else if chooser.is_save || path.exists() {
+            answer(&path);
+        } else {
+            self.problem = Some(format!("There is no `{name}` here"));
+        }
+    }
+
+    /// The name of the marked file goes into the field.
+    fn follow_mark(&mut self) {
+        let marked = match self.marked.iter().next() {
+            Some(at) if self.marked.len() == 1 => self.entries.get(*at),
+            _ => None,
+        };
+        let name = marked
+            .filter(|it| !it.is_directory)
+            .map(|it| it.name.clone());
+        if let (Some(chooser), Some(name)) = (&mut self.chooser, name) {
+            chooser.name = name.to_string_lossy().into_owned();
         }
     }
 
@@ -941,6 +999,31 @@ impl Files {
 
     fn foot(&self) -> Element<Message> {
         let mut parts = Vec::new();
+        if let Some(chooser) = &self.chooser {
+            let name = field(&*chooser.name, "Name of the file", Message::ChosenName)
+                .submit(Message::Choose)
+                .wide();
+            // To open something, most people use the list.
+            let name = if chooser.is_save {
+                name.focused()
+            } else {
+                name
+            };
+            let label = if chooser.is_save { "Save" } else { "Open" };
+            let problem = self.problem.iter();
+            parts.extend(problem.map(|it| text(&**it).text_size(13.0).paint(Paint::Danger)));
+            parts.extend([
+                name,
+                button("Cancel", Message::Escape),
+                main_button(label, Message::Choose).off(chooser.name.trim().is_empty()),
+            ]);
+            return row(parts)
+                .gap(8)
+                .wide()
+                .height(Length::Fixed(52))
+                .padding(8, 16)
+                .across(Align::Middle);
+        }
         if let Some(problem) = &self.problem {
             parts.push(icon("triangle-alert", 16).paint(Paint::Danger));
             parts.push(text(&**problem).text_size(13.0).wide());
@@ -1058,6 +1141,17 @@ impl Files {
                     ]),
                 ]
             }
+            Question::Replace(path) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                vec![
+                    title(format!("Write over `{name}`?")).wrapped(),
+                    text("What is in the file will be gone.").paint(Paint::Dim),
+                    row([
+                        button("Cancel", Message::Escape),
+                        main_button("Write over it", Message::Choose),
+                    ]),
+                ]
+            }
             Question::Name(path, name) => {
                 let label = if path.is_some() {
                     "Rename"
@@ -1138,7 +1232,18 @@ impl Program for Files {
 
     fn update(&mut self, message: Message, window: &mut Window) {
         self.menu = None;
+        let marked = self.marked.clone();
         match message {
+            Message::ChosenName(name) => {
+                self.problem = None;
+                if let Some(chooser) = &mut self.chooser {
+                    chooser.name = name;
+                }
+            }
+            Message::Choose => match &self.question {
+                Some(Question::Replace(path)) => answer(path),
+                _ => self.choose(),
+            },
             Message::Go(directory) => self.go(directory),
             Message::Back => {
                 let last = self.directory.clone();
@@ -1276,6 +1381,9 @@ impl Program for Files {
                 }
             }
             Message::HasName => self.has_name(),
+            Message::Escape if self.chooser.is_some() && self.question.is_none() => {
+                std::process::exit(1);
+            }
             Message::Escape => {
                 self.question = None;
                 self.problem = None;
@@ -1297,6 +1405,12 @@ impl Program for Files {
                 }
             }
         }
+        if marked != self.marked {
+            self.follow_mark();
+        }
+        if self.chooser.is_some() {
+            return;
+        }
         let name = self
             .directory
             .file_name()
@@ -1316,7 +1430,11 @@ impl Program for Files {
         }
         if self.question.is_some() {
             let is_enter = [keys::ENTER, keys::KEYPAD_ENTER].contains(&key.code);
-            return is_enter.then_some(Message::Work(Work::Delete));
+            let is_yes = match self.question {
+                Some(Question::Replace(_)) => Message::Choose,
+                _ => Message::Work(Work::Delete),
+            };
+            return is_enter.then_some(is_yes);
         }
         Some(match key.code {
             keys::UP if alt => Message::Up,
@@ -1364,17 +1482,43 @@ impl Program for Files {
     }
 }
 
+/// Tells another program what was chosen, and ends.
+fn answer(path: &Path) -> ! {
+    let mut output = io::stdout();
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let result = output.write_all(bytes).and_then(|()| output.flush());
+    std::process::exit(i32::from(result.is_err()));
+}
+
 fn main() {
+    let mut words = env::args_os().skip(1).peekable();
+    let is_save = words.next_if(|it| it == "--choose").map(|_| {
+        let what = words.next();
+        what.is_some_and(|it| it == "save")
+    });
     let home = || env::var_os("HOME").map(PathBuf::from);
-    let wanted = env::args_os().nth(1).map(PathBuf::from).or_else(home);
-    let directory = wanted.unwrap_or_else(|| "/".into());
+    let wanted = words.next().map(PathBuf::from).or_else(home);
+    let wanted = wanted.unwrap_or_else(|| "/".into());
+    // A file to choose may not be there yet.
+    let (directory, name) = match (is_save, wanted.parent(), wanted.file_name()) {
+        (Some(_), Some(parent), Some(name)) if !wanted.is_dir() => {
+            (parent.to_path_buf(), name.to_string_lossy().into_owned())
+        }
+        _ => (wanted, String::new()),
+    };
     // Without links and points, so that the way up is right.
     let directory = fs::canonicalize(&directory).unwrap_or(directory);
+    let title = match is_save {
+        None => "Files",
+        Some(false) => "Open a file",
+        Some(true) => "Save as",
+    };
     let result = Files::new(directory).map_err(Into::into).and_then(|files| {
-        run(files, |desktop| {
+        let chooser = is_save.map(|is_save| Chooser { is_save, name });
+        run(Files { chooser, ..files }, |desktop| {
             let px = |length| ristux_toolkit::pixels(desktop, length);
             Window::new(&Options {
-                title: "Files",
+                title,
                 name: "files",
                 size: (px(860), px(560)),
                 smallest: (px(520), px(260)),
@@ -1385,6 +1529,8 @@ fn main() {
         complain("files", &error);
         std::process::exit(1);
     }
+    // The window was closed without a choice.
+    std::process::exit(i32::from(is_save.is_some()));
 }
 
 #[cfg(test)]

@@ -23,7 +23,7 @@ use std::{
 
 use wayland_server::DisplayHandle;
 
-use crate::Program;
+use crate::{Program, geometry::Rect, keymap, paint::Picture};
 
 /// Who lives longer has not crashed because of something that is always there.
 const LONG: Duration = Duration::from_secs(20);
@@ -335,6 +335,32 @@ impl Session {
             Some(running) => running.stop(),
             None => self.launcher.start(display, None),
         }
+    }
+
+    /// Gives a picture of the screen to the program that saves it. No other program can see one.
+    pub fn take_picture(
+        &mut self,
+        display: &mut DisplayHandle,
+        picture: &Picture,
+        part: Option<Rect>,
+    ) -> io::Result<()> {
+        let mut file = keymap::memory(c"screen")?;
+        let bytes: Vec<u8> = picture
+            .pixels
+            .iter()
+            .flat_map(|it| it.to_ne_bytes())
+            .collect();
+        file.write_all(&bytes)?;
+        let mut command = vec!["/bin/screenshot".to_owned()];
+        command.push(format!("{}x{}", picture.width, picture.height));
+        command.extend(part.map(|it| format!("{},{},{},{}", it.x, it.y, it.width, it.height)));
+        let command: Vec<OsString> = command.into_iter().map(OsString::from).collect();
+        let given = Given {
+            display: Some(display),
+            file: Some(("RISTUX_PICTURE", file.as_fd())),
+            ..Given::default()
+        };
+        start(&command, given).map(drop)
     }
 
     /// What to wait for.

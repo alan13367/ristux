@@ -21,7 +21,7 @@ use wayland_server::{
 use ristux_keyboard::Layout;
 
 use crate::{
-    desktop::Desktop,
+    desktop::{Desktop, Shot},
     devices::Input,
     geometry::{Point, Rect},
     keymap,
@@ -54,6 +54,10 @@ const KEY_T: u16 = 20;
 const KEY_ESCAPE: u16 = 1;
 const KEY_ENTER: u16 = 28;
 const KEY_L: u16 = 38;
+const KEY_S: u16 = 31;
+const KEY_PRINT: u16 = 99;
+/// Old keyboards have another number for it while Alt is held.
+const KEY_PRINT_WITH_ALT: u16 = 84;
 const KEY_F4: u16 = 62;
 const KEY_UP: u16 = 103;
 const KEY_LEFT: u16 = 105;
@@ -929,6 +933,12 @@ impl Desktop {
                 }
             }
             (SUPER, KEY_L) => self.wants_lock = true,
+            (0, KEY_PRINT) => self.wants_shot = Some(Shot::Part),
+            (modifiers, KEY_S) if modifiers == SUPER | SHIFT => {
+                self.wants_shot = Some(Shot::Part);
+            }
+            (SHIFT, KEY_PRINT) => self.wants_shot = Some(Shot::Screen),
+            (ALT, KEY_PRINT | KEY_PRINT_WITH_ALT) => self.wants_shot = Some(Shot::Window),
             (modifiers, KEY_BACKSPACE) if modifiers == CTRL | ALT => self.is_over = true,
             (modifiers, KEY_T) if modifiers == CTRL | ALT => self.wants_terminal = true,
             (SUPER, KEY_ENTER) => self.wants_terminal = true,

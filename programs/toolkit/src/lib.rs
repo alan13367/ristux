@@ -4,6 +4,7 @@
 //! does something with an element, its message goes to `update`, and the tree is made again. Only
 //! what looks different then is drawn, so nothing has to say what it has changed.
 
+pub mod document;
 mod element;
 mod fields;
 pub mod theme;
@@ -17,13 +18,14 @@ use std::{
 };
 
 pub use element::{
-    Align, Element, Length, button, column, field, icon, icon_button, icon_picture, layers, line,
-    list, main_button, picture, row, scroll, slider, space, switch, text, title,
+    Align, Element, Length, button, column, editor, field, icon, icon_button, icon_picture, layers,
+    line, list, main_button, picture, row, scroll, slider, space, switch, text, title,
 };
 use fields::{Cursor, Step};
 pub use ristux_drawing as drawing;
 pub use ristux_drawing::text::Style;
 use ristux_drawing::{geometry::Point, paint::Picture, text::Fonts};
+pub use ristux_highlight as highlight;
 pub use ristux_settings as settings;
 use ristux_settings::{Desktop, Watcher};
 pub use ristux_window as window;
@@ -188,7 +190,7 @@ impl<M: Clone> Ui<M> {
 
     fn is_typing(&self) -> bool {
         let zone = self.zone(self.doing.focus);
-        zone.is_some_and(|zone| matches!(zone.act, Act::Field { .. }))
+        zone.is_some_and(|zone| matches!(zone.act, Act::Field { .. } | Act::Editor { .. }))
     }
 
     fn set_focus(&mut self, id: Option<Id>, is_marked: bool) {
@@ -233,7 +235,8 @@ impl<M: Clone> Ui<M> {
                 outcome.messages.extend(click.map(|click| click(place)));
             }
             Pointer::Press(MIDDLE_BUTTON, _) => {
-                let is_field = |zone: &Zone<M>| matches!(zone.act, Act::Field { .. });
+                let is_field =
+                    |zone: &Zone<M>| matches!(zone.act, Act::Field { .. } | Act::Editor { .. });
                 if self.zone(hovered).is_some_and(is_field) {
                     self.press(at, 1, held, &mut outcome);
                     self.doing.pressed = None;
@@ -259,6 +262,10 @@ impl<M: Clone> Ui<M> {
                         let text = value[marked].to_string();
                         outcome.asks.push(Ask::Copy(Selection::Primary, text));
                     }
+                    Act::Editor { document, .. } if document.borrow().has_marked() => {
+                        let text = document.borrow().marked_text();
+                        outcome.asks.push(Ask::Copy(Selection::Primary, text));
+                    }
                     _ => {}
                 }
             }
@@ -276,6 +283,10 @@ impl<M: Clone> Ui<M> {
             }
             if let Some(change) = &zone.wheel {
                 outcome.messages.push(change(steps));
+                return;
+            }
+            if let Act::Editor { document, .. } = &zone.act {
+                document.borrow_mut().scroll(steps as isize * 3);
                 return;
             }
             if let Act::Scroll { most } = zone.act {
@@ -330,6 +341,24 @@ impl<M: Clone> Ui<M> {
                         from: place,
                     },
                 });
+            }
+            Act::Editor {
+                document,
+                start,
+                cell,
+                ..
+            } => {
+                let mut document = document.borrow_mut();
+                let place = document.place_at(
+                    (at.y - start.y).div_euclid(cell.1) as isize,
+                    (at.x - start.x) as f32 / cell.0,
+                );
+                match count % 3 {
+                    2 => document.mark_around(place, false),
+                    0 => document.mark_around(place, true),
+                    _ => document.go(place, held.shift),
+                }
+                cursor = Some(Cursor::default());
             }
             Act::Bar {
                 scroll,
@@ -407,6 +436,22 @@ impl<M: Clone> Ui<M> {
                 let place = view::place_at(value, line, *is_secret, (at.x - start) as f32);
                 self.doing.cursor.at = place;
             }
+            Act::Editor {
+                document,
+                start,
+                cell,
+                ..
+            } => {
+                let mut document = document.borrow_mut();
+                let place = document.place_at(
+                    (at.y - start.y).div_euclid(cell.1) as isize,
+                    (at.x - start.x) as f32 / cell.0,
+                );
+                // Words that were marked with two clicks stay marked until the mouse moves.
+                if at != self.pressed_at {
+                    document.go(place, true);
+                }
+            }
             Act::Slider(value, change) => {
                 let knob = view::pixels(&self.drawer.theme, 16);
                 let room = (zone.area.width - knob).max(1);
@@ -433,7 +478,9 @@ impl<M: Clone> Ui<M> {
 
     fn key(&mut self, key: &Key) -> Outcome<M> {
         let mut outcome = Outcome::default();
-        if key.code == keys::TAB && !key.held.ctrl && !key.held.alt {
+        let is_editor = |zone: &Zone<M>| matches!(zone.act, Act::Editor { .. });
+        let is_text = self.zone(self.doing.focus).is_some_and(is_editor);
+        if key.code == keys::TAB && !key.held.ctrl && !key.held.alt && !is_text {
             self.go_on(key.held.shift);
             return outcome;
         }
@@ -476,6 +523,20 @@ impl<M: Clone> Ui<M> {
                     outcome.messages.push(change(value.clone()));
                 }
             }
+            Act::Editor {
+                document, changed, ..
+            } => {
+                let mut wishes = Vec::new();
+                if document.borrow_mut().key(key, &mut wishes) {
+                    outcome.messages.push(changed.clone());
+                }
+                outcome
+                    .asks
+                    .extend(wishes.into_iter().map(|wish| match wish {
+                        document::Wish::Copy(text) => Ask::Copy(Selection::Clipboard, text),
+                        document::Wish::Paste => Ask::Paste(Selection::Clipboard),
+                    }));
+            }
             Act::Scroll { .. } | Act::Bar { .. } => {}
         }
         outcome
@@ -486,7 +547,14 @@ impl<M: Clone> Ui<M> {
         let mut outcome = Outcome::default();
         let focus = self.doing.focus;
         let zone = self.zones.iter_mut().find(|zone| Some(zone.id) == focus);
-        if let Some(Act::Field { value, change, .. }) = zone.map(|zone| &mut zone.act) {
+        let act = zone.map(|zone| &mut zone.act);
+        if let Some(Act::Editor {
+            document, changed, ..
+        }) = act
+        {
+            document.borrow_mut().insert(&text.replace("\r\n", "\n"));
+            outcome.messages.push(changed.clone());
+        } else if let Some(Act::Field { value, change, .. }) = act {
             self.doing.cursor = self.doing.cursor.within(value);
             let text = text.trim_end_matches('\n').replace('\n', " ");
             self.doing.cursor.insert(value, &text);
@@ -499,7 +567,7 @@ impl<M: Clone> Ui<M> {
     fn shape(&self) -> Shape {
         let zone = self.zone(self.doing.pressed.or(self.doing.hovered));
         match zone.map(|zone| &zone.act) {
-            Some(Act::Field { .. }) => Shape::Text,
+            Some(Act::Field { .. } | Act::Editor { .. }) => Shape::Text,
             _ => Shape::Default,
         }
     }
@@ -678,6 +746,7 @@ fn run_on<P: Program>(
                     Outcome::default()
                 }
                 Event::Dropped(dropped) => ui.drop_files(dropped),
+                Event::Replaced => Outcome::default(),
                 Event::Others => Outcome {
                     messages: program.others().into_iter().collect(),
                     ..Outcome::default()
@@ -823,6 +892,39 @@ mod tests {
 
     fn block(number: usize) -> Element<Message> {
         space().size(20, 20).on_click(Message::Click(number))
+    }
+
+    #[test]
+    fn long_text_is_edited() {
+        let mut bench = Bench::new();
+        let document = document::Document::new("one\ntwo\nthree");
+        let document = std::rc::Rc::new(std::cell::RefCell::new(document));
+        let root = editor(&document, Message::Done);
+        bench.draw(&root);
+        assert_eq!(bench.point(Pointer::Press(LEFT_BUTTON, 1), 150, 30), []);
+        assert!(bench.0.is_typing());
+        assert_eq!(document.borrow().cursor(), document::Place::new(1, 3));
+        // Far below the text is its end.
+        bench.point(Pointer::Move, 150, 95);
+        assert_eq!(document.borrow().marked_text(), "\nthree");
+        let outcome = bench
+            .0
+            .pointer(Pointer::Release(LEFT_BUTTON), at(150, 95), Held::default());
+        assert_eq!(
+            outcome.asks,
+            [Ask::Copy(Selection::Primary, "\nthree".into())]
+        );
+        assert_eq!(bench.type_key(keys::BACKSPACE, false), [Message::Done]);
+        assert_eq!(bench.type_key(keys::TAB, false), [Message::Done]);
+        assert_eq!(bench.0.insert("a\r\nb").messages, [Message::Done]);
+        assert_eq!(document.borrow().text(), "one\ntwo a\nb");
+        assert_eq!(bench.type_key(keys::UP, false), []);
+        bench.point(Pointer::Press(LEFT_BUTTON, 2), 60, 10);
+        bench.point(Pointer::Release(LEFT_BUTTON), 60, 10);
+        assert_eq!(document.borrow().marked_text(), "one");
+        bench.draw(&root);
+        // Nothing has changed, so nothing is drawn.
+        assert_eq!(bench.draw(&root), []);
     }
 
     #[test]

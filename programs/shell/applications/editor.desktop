@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Text editor
+Name[es]=Editor de texto
+Comment=Writes text and code
+Comment[es]=Edita texto y código
+Exec=/bin/editor %f
+Icon=file-text
+MimeType=text/plain;
+Keywords=write;notes;edit;code;notas;escribir;

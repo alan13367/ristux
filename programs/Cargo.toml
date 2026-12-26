@@ -17,6 +17,7 @@ memchr = "2"
 pulldown-cmark = { version = "0.13", default-features = false }
 rustc-demangle = "0.1"
 ristux-fat = { path = "../fat" }
+ristux-highlight = { path = "highlight" }
 ristux-http = { path = "http" }
 ristux-luks = { path = "luks" }
 ristux-regex = { path = "regex" }
@@ -37,4 +38,4 @@ strip = true
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("ristux"))'] }
 
 [workspace]
-members = ["assembler", "desktop", "drawing", "git", "http", "luks", "pty", "regex", "settings", "shell", "ssh", "terminal", "tmux", "toolkit", "volumes", "window"]
+members = ["assembler", "desktop", "drawing", "git", "highlight", "http", "luks", "player", "pty", "regex", "settings", "shell", "ssh", "terminal", "tmux", "toolkit", "volumes", "window"]

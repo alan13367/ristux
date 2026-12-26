@@ -1,0 +1,9 @@
+[package]
+name = "ristux-highlight"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Colors for code, for `md` and for the editor.
+
+[dependencies]

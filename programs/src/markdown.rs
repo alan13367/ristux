@@ -4,7 +4,9 @@ use std::mem;
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-use crate::{format::width_of, highlight};
+use ristux_highlight as highlight;
+
+use crate::format::width_of;
 
 /// How something looks, as numbers for the terminal.
 pub const PLAIN: &str = "";

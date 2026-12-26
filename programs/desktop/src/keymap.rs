@@ -273,19 +273,30 @@ pub fn current() -> String {
     String::from_utf8_lossy(name).into_owned()
 }
 
+/// A file in memory that can be sealed.
+#[cfg(target_os = "linux")]
+pub fn memory(name: &std::ffi::CStr) -> io::Result<File> {
+    // SAFETY: the name ends with a zero, and the number is that of a new file.
+    unsafe {
+        let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
+        match libc::memfd_create(name.as_ptr(), flags) {
+            ..0 => Err(io::Error::last_os_error()),
+            fd => Ok(File::from_raw_fd(fd)),
+        }
+    }
+}
+
+/// Only the tests run elsewhere.
+#[cfg(not(target_os = "linux"))]
+pub fn memory(_: &std::ffi::CStr) -> io::Result<File> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// Puts a description where all programs can read it and none can change it. Returns the file
 /// and its length, with the zero at the end that belongs to it.
 #[cfg(target_os = "linux")]
 pub fn share(text: &str) -> io::Result<(File, u32)> {
-    // SAFETY: the name ends with a zero, and the number is that of a new file.
-    let mut file = unsafe {
-        let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
-        let fd = libc::memfd_create(c"keymap".as_ptr(), flags);
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        File::from_raw_fd(fd)
-    };
+    let mut file = memory(c"keymap")?;
     file.write_all(text.as_bytes())?;
     file.write_all(&[0])?;
     let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL;

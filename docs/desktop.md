@@ -121,6 +121,15 @@ Each line only knows the one below it. The kernel knows nothing about windows.
   message is not lost when several come at once. `notify-send` works as on other systems, where it
   uses D-Bus, which Ristux does not have. Programs in a terminal use the sequences `OSC 9` and
   `OSC 777`, which also work over SSH. They are shown when the window is not in front.
+- **No program can see the screen.** For a picture of it, the compositor draws everything once more
+  without the pointer, and gives that to `/bin/screenshot`, which it starts itself when the user
+  presses the key. The picture is in memory that only this program gets. While the screen is locked,
+  the key does nothing.
+- **Long text is an element of the toolkit.** `editor()` shows a `Document`, which belongs to the
+  program and knows the lines, the cursor, and what can be undone. Only the rows that can be seen are
+  laid out. All characters are as wide as each other, and long lines go on in the next row.
+- **Choosing a file** is a mode of `files`: `files --choose open` and `--choose save` write the path to
+  the standard output. So there is one list of files for everything.
 - **Icons are lines,** from Lucide under the ISC license, and are drawn in the size and color that is
   needed. `scripts/make_icons.py` makes `programs/drawing/src/icons.rs` from them.
 - **Programs are found by `.desktop` files** in `/usr/share/applications` and
@@ -166,11 +175,20 @@ Each one works alone, has its tests, and leaves a system that can be used.
      can see the words of a command.
    - `files`: copies, moves, renames, and deletes, with a trash as other desktops have it.
    - `pictures`: PNG and JPEG files, and the arrow keys for those beside it.
+   - `editor`: text and code with colors, what was looked for marked everywhere, and as many steps
+     back as somebody wants. It notices when another program has changed the file: without changes
+     of the user it reads it again, and asks otherwise. Agents and people often work on the same file.
+   - `calculator`, which calculates while somebody types. The launcher does so, too.
+   - `player`: MP3, AAC, ALAC, FLAC, Vorbis, and WAV, with the decoders of Symphonia, which are in
+     Rust. `player --no-window FILE` plays in a terminal. Videos open in Firefox, because there are no
+     such decoders in Rust for what most of them use.
+   - `screenshot`: Print for a part or all of the screen, Shift+Print for all of it, and Alt+Print for
+     the window in front. The picture goes into `~/Pictures` and to the clipboard.
    - `xdg-open`: opens a file with the program for its kind, as on other systems, and an address
      with the browser, which is Firefox for Linux. Without one, the address appears with a QR code for
      the camera of a phone: in a window on the desktop, and as text in a terminal without one.
      This is how programs log in, such as `yawl`.
-   *Check:* `scripts/quick_fixture.sh shell`, and the panels in `desktop_check`.
+   *Check:* `scripts/quick_fixture.sh shell`, `settings`, `writing`, `screenshots`, and `music`, and the panels in `desktop_check`.
 6. **The way in.** Done: a login with windows, the desktop while trying the system from a stick, and
    the question of the installer what comes first.
    *Check:* `scripts/quick_fixture.sh window`, and `scripts/check_install.py uefi` and `cancel`.
@@ -183,8 +201,7 @@ Each one works alone, has its tests, and leaves a system that can be used.
 
 - **Until there is a driver for the display:** one resolution, chosen by the firmware, one monitor, and
   moving pictures can tear.
-- **Programs:** an editor with windows of its own, a player for video and music, a calculator, and
-  pictures of the screen. `edit` runs in a terminal.
+- **Programs:** an own player for videos, and music in Opus. Firefox plays both.
 - **For programs for Linux:** file dialogs and microphones (portals), scaling, input methods, and
   windows of X11.
 - **Letters** of East Asia, and emoji.

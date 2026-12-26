@@ -2,6 +2,7 @@
 //! can do something.
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
     hash::{BuildHasher, Hash, Hasher, RandomState},
     path::PathBuf,
@@ -9,14 +10,17 @@ use std::{
 };
 
 use ristux_drawing::{
-    geometry::{Rect, Region},
+    geometry::{Point, Rect, Region},
     paint::{Picture, over},
     pictures,
     shapes::{self, Icons},
     text::{Fonts, Line, Style, fade},
 };
 
+use ristux_highlight::Kind as Code;
+
 use crate::{
+    document::{Document, Place, width_from},
     element::{Align, Change, Element, Kind, Length, Press},
     fields::Cursor,
     theme::{Paint, Theme},
@@ -76,6 +80,13 @@ pub(crate) enum Act<M> {
         /// Where the text starts.
         start: i32,
     },
+    Editor {
+        document: Rc<RefCell<Document>>,
+        changed: M,
+        /// Where the text starts, and the size of a character.
+        start: Point,
+        cell: (f32, i32),
+    },
     Slider(f32, Change<f32, M>),
     Scroll {
         /// How far it can go.
@@ -110,7 +121,7 @@ impl<M> Zone<M> {
     pub fn takes_focus(&self) -> bool {
         match self.act {
             Act::Button => self.click.is_some(),
-            Act::Field { .. } | Act::Slider(..) => true,
+            Act::Field { .. } | Act::Editor { .. } | Act::Slider(..) => true,
             Act::Scroll { .. } | Act::Bar { .. } => false,
         }
     }
@@ -514,6 +525,7 @@ impl<M: Clone> Layout<'_, M> {
             Kind::Picture(picture, None) => (picture.width, picture.height),
             Kind::Picture(_, Some(size)) => (self.px(*size), self.px(*size)),
             Kind::Field { .. } => (self.px(160), self.line_height(USUAL_TEXT)),
+            Kind::Editor(..) => (self.px(160), self.line_height(USUAL_TEXT) * 4),
             Kind::Slider(..) => (self.px(120), self.px(20)),
             Kind::Scroll(child) => self.size(child, room),
             Kind::List { count, height, .. } => {
@@ -744,6 +756,9 @@ impl<M: Clone> Layout<'_, M> {
                 self.add(area, |_| shape, Paint::Text);
             }
             Kind::Field { .. } => self.place_field(element, area, inner, id),
+            Kind::Editor(document, changed) => {
+                self.place_editor(element, inner, id, document, changed);
+            }
             Kind::Slider(value, change) => {
                 let change = Rc::clone(change);
                 let knob = self.px(16);
@@ -896,6 +911,152 @@ impl<M: Clone> Layout<'_, M> {
             self.place(child, place, child_id(id, number, child));
             start += length + self.px(element.gap);
         }
+    }
+
+    fn place_editor(
+        &mut self,
+        element: &Element<M>,
+        area: Rect,
+        id: Id,
+        document: &Rc<RefCell<Document>>,
+        changed: &M,
+    ) {
+        let mut text = document.borrow_mut();
+        let font = (Style::Mono, self.text_size(USUAL_TEXT));
+        let height = self.line_height(USUAL_TEXT).max(1);
+        let width = self.fonts.metrics(font.0, font.1).width.max(1.0);
+        let gap = self.px(8);
+        let bar = self.px(12);
+        // The numbers of the lines have some room for more of them.
+        let digits = text.lines().len().to_string().len().max(3);
+        let numbers = (digits as f32 * width).ceil() as i32;
+        let start = Point::new(area.x + numbers + 2 * gap, area.y + self.px(4));
+        let room = (area.right() - bar - start.x).max(0);
+        let columns = (room as f32 / width) as usize;
+        let count = ((area.bottom() - start.y) / height).max(1) as usize;
+
+        // The bar counts lines, because nobody knows how many rows there are.
+        let line_count = text.lines().len();
+        let unit = height.min(i32::MAX / 4 / line_count.max(1) as i32).max(1);
+        let offset = self.doing.offsets.get(&id).copied();
+        if let Some(offset) = offset.filter(|it| it / unit != text.top_line() as i32)
+            && self.doing.pressed == Some(id ^ 1)
+        {
+            text.scroll_to((offset / unit) as usize);
+        }
+        let rows = text.rows(columns, count);
+        let offset = text.top_line() as i32 * unit;
+        // More could be scrolled than there are lines, if the last one is very long.
+        let most = text.last_top().0.max(text.top_line()) as i32 * unit;
+        self.doing.offsets.insert(id, offset);
+
+        let outside = self.clip;
+        self.clip = self.clip.intersection(area).unwrap_or_default();
+        let has_focus = !self.is_off && self.doing.focus == Some(id);
+        let cursor = text.cursor();
+        let marked = text.marked();
+        let has_marked = text.has_marked();
+        for (number, row) in rows.iter().enumerate() {
+            let y = start.y + number as i32 * height;
+            let line = text.lines()[row.line].clone();
+            let is_last = row.part.end == line.len();
+            let shown = &line[row.part.clone()];
+            // The places in this row where something of the line starts and ends.
+            let x = |at: usize| {
+                let at = at.clamp(row.part.start, row.part.end) - row.part.start;
+                start.x + (width_from(&shown[..at], 0) as f32 * width).round() as i32
+            };
+            if row.line == cursor.line && has_focus && !has_marked {
+                let area = Rect::new(area.x, y, area.width - bar, height);
+                self.add(area, |color| Shape::Fill(0, color), Paint::Hovered);
+            }
+            for part in text.found_in(row.line) {
+                if part.end > row.part.start && part.start < row.part.end {
+                    let area = Rect::new(x(part.start), y, x(part.end) - x(part.start), height);
+                    self.add(area, |color| Shape::Fill(3, color), Paint::Found);
+                }
+            }
+            let (from, to) = (
+                Place::new(row.line, row.part.start),
+                Place::new(row.line, row.part.end),
+            );
+            if has_marked && marked.start <= to && marked.end >= from {
+                let left = if marked.start < from {
+                    start.x
+                } else {
+                    x(marked.start.at)
+                };
+                let right = match marked.end > to {
+                    // The break between two lines is marked, too.
+                    true if is_last => x(row.part.end) + width as i32 / 2,
+                    true => x(row.part.end),
+                    false => x(marked.end.at),
+                };
+                let area = Rect::new(left, y, (right - left).max(0), height);
+                self.add(area, |color| Shape::Fill(2, color), Paint::Chosen);
+            }
+            if row.part.start == 0 {
+                let number = (row.line + 1).to_string();
+                let line =
+                    Rc::clone(&self.texts.get(self.fonts, font, &number, i32::MAX, false)[0]);
+                let left = area.x + gap + numbers - line.width as i32;
+                self.text(&line, font, Rect::new(left, y, numbers, height), Paint::Dim);
+            }
+
+            // Pieces with one color each. Characters that a font may not have stand alone, so that
+            // what is after them is at its place.
+            let mut at = 0;
+            for (len, kind) in text.colors(row.line) {
+                let piece = at.max(row.part.start)..(at + len).min(row.part.end);
+                at += len;
+                if piece.is_empty() {
+                    continue;
+                }
+                let paint = match kind {
+                    Code::Plain => Paint::Text,
+                    Code::Keyword => Paint::Keyword,
+                    Code::Text | Code::Added => Paint::Literal,
+                    Code::Number => Paint::Number,
+                    Code::Comment => Paint::Dim,
+                    Code::Removed => Paint::Danger,
+                    Code::Place => Paint::Accent,
+                };
+                let mut place = piece.start;
+                let rest = &line[piece];
+                let is_usual = |it: char| (' '..='~').contains(&it);
+                for part in rest.split_inclusive(|it| !is_usual(it)) {
+                    let usual = part.trim_end_matches(|it| !is_usual(it));
+                    for part in [usual, &part[usual.len()..]] {
+                        if !part.trim().is_empty() {
+                            let laid_out = self.texts.get(self.fonts, font, part, i32::MAX, false);
+                            let area = Rect::new(x(place), y, room, height);
+                            self.text(&laid_out[0], font, area, paint);
+                        }
+                        place += part.len();
+                    }
+                }
+            }
+            // At the end of a row that goes on, the cursor is at the start of the next one.
+            let is_here = row.line == cursor.line
+                && row.part.start <= cursor.at
+                && (cursor.at < row.part.end || is_last && cursor.at == row.part.end);
+            if has_focus && is_here {
+                let area = Rect::new(x(cursor.at), y, self.px(2).max(1), height);
+                self.add(area, |color| Shape::Fill(0, color), Paint::Accent);
+            }
+        }
+        drop(text);
+        self.clip = outside;
+        if !self.is_off {
+            let act = Act::Editor {
+                document: Rc::clone(document),
+                changed: changed.clone(),
+                start,
+                cell: (width, height),
+            };
+            self.zone(element, area, id, act);
+        }
+        self.bar(element, area, id, offset, most);
     }
 
     fn place_field(&mut self, element: &Element<M>, area: Rect, inner: Rect, id: Id) {

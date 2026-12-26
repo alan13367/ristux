@@ -63,6 +63,15 @@ enum Identity {
     Pointer(Shape),
 }
 
+/// Which picture of the screen the user wants to have.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Shot {
+    /// A part that is chosen with the mouse.
+    Part,
+    Screen,
+    Window,
+}
+
 pub struct Desktop {
     pub display: DisplayHandle,
     pub clipboard: Clipboard,
@@ -93,6 +102,9 @@ pub struct Desktop {
     pub wants_terminal: bool,
     /// The user wants the launcher, or no longer.
     pub wants_launcher: bool,
+    pub wants_shot: Option<Shot>,
+    /// How many parts of the scene belong to the pointer.
+    above: usize,
     pub wants_lock: bool,
     /// Only the program that asks for the password can be seen and used.
     pub is_locked: bool,
@@ -156,6 +168,8 @@ impl Desktop {
             is_over: false,
             wants_terminal: false,
             wants_launcher: false,
+            wants_shot: None,
+            above: 0,
             wants_lock: false,
             is_locked: false,
             last_input: Instant::now(),
@@ -269,6 +283,33 @@ impl Desktop {
             .flatten()
     }
 
+    /// The whole screen as it is now, but without the pointer.
+    pub fn picture(&mut self, painter: &mut dyn Painter) -> Picture {
+        let mut scene = self.scene();
+        scene.truncate(scene.len() - self.above);
+        let items: Vec<Item> = scene.into_iter().map(|(_, item)| item).collect();
+        let mut picture = Picture::new(self.size.0, self.size.1);
+        let mut all = Region::default();
+        all.add(picture.area());
+        let mut canvas = Canvas {
+            width: picture.width,
+            height: picture.height,
+            row: picture.width as usize,
+            pixels: &mut picture.pixels,
+        };
+        painter.paint(&mut canvas, &items, &all);
+        picture
+    }
+
+    /// The window that the keyboard writes into, with its title, as far as it can be seen.
+    pub fn active_area(&self) -> Option<Rect> {
+        let key = self.keyboard_window()?;
+        let title = self.window(key)?.title_height();
+        let area = self.area(key);
+        let all = Rect::new(area.x, area.y - title, area.width, area.height + title);
+        all.intersection(Rect::new(0, 0, self.size.0, self.size.1))
+    }
+
     /// All that is on the screen, from the bottom to the top.
     fn scene(&mut self) -> Vec<(Identity, Item)> {
         let (version, picture) = &self.background;
@@ -295,6 +336,7 @@ impl Desktop {
             let content = Content::Color(theme::see_through(self.settings.accent));
             scene.push((Identity::Goal, Item { area, content }));
         }
+        let below = scene.len();
         let place = self.pointer.place();
         if let Some(shape) = self.pointer.shape() {
             let (picture, point) = self.pointer.picture(shape);
@@ -303,6 +345,7 @@ impl Desktop {
         } else if let Cursor::Surface(key, point) = self.pointer.cursor {
             self.add_tree(key, place - point, &mut scene);
         }
+        self.above = scene.len() - below;
         scene
     }
 

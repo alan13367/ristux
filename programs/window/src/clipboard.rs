@@ -73,6 +73,7 @@ const TEXT: [&str; 4] = [
     "text/plain",
     "TEXT",
 ];
+const PNG: &str = "image/png";
 /// More does not get pasted.
 const MOST: usize = 16 << 20;
 
@@ -110,6 +111,9 @@ pub struct Files {
     addresses: Arc<str>,
     lines: Arc<str>,
 }
+
+/// A picture that was copied, as a file.
+pub struct Png(Arc<[u8]>);
 
 /// Something above this window.
 struct Above {
@@ -150,7 +154,7 @@ impl Coming {
 enum Transfer {
     Receive(File, Vec<u8>, Option<Coming>),
     /// With how much has been sent.
-    Send(File, Arc<str>, usize),
+    Send(File, Arc<[u8]>, usize),
 }
 
 impl Transfer {
@@ -165,7 +169,7 @@ impl Transfer {
                         len == 0 || text.len() > MOST
                     })
                 }
-                Self::Send(file, text, sent) => file.write(&text.as_bytes()[*sent..]).map(|len| {
+                Self::Send(file, text, sent) => file.write(&text[*sent..]).map(|len| {
                     *sent += len;
                     len == 0 || *sent == text.len()
                 }),
@@ -233,6 +237,14 @@ impl Clipboard {
                     device.set_selection(Some(&source), serial);
                 }
             }
+        }
+    }
+
+    pub fn copy_png(&mut self, png: Vec<u8>, serial: u32, handle: &QueueHandle<State>) {
+        if let Some(((manager, _), device)) = self.managers.as_ref().zip(self.device.as_ref()) {
+            let source = manager.create_data_source(handle, Png(png.into()));
+            source.offer(PNG.into());
+            device.set_selection(Some(&source), serial);
         }
     }
 
@@ -321,8 +333,14 @@ impl Clipboard {
 
     fn send(&mut self, kind: &str, text: &Arc<str>, file: OwnedFd) {
         let is_known = kind == FILES || TEXT.iter().any(|it| it.eq_ignore_ascii_case(kind));
-        if is_known && !text.is_empty() && system::never_wait(&file).is_ok() {
-            let transfer = Transfer::Send(File::from(file), Arc::clone(text), 0);
+        if is_known {
+            self.send_bytes(Arc::clone(text).into(), file);
+        }
+    }
+
+    fn send_bytes(&mut self, bytes: Arc<[u8]>, file: OwnedFd) {
+        if !bytes.is_empty() && system::never_wait(&file).is_ok() {
+            let transfer = Transfer::Send(File::from(file), bytes, 0);
             self.transfers.push(transfer);
         }
     }
@@ -492,6 +510,23 @@ dispatch!(
                 state.clipboard.send(&mime_type, text, fd);
             }
             wl_data_source::Event::Cancelled => source.destroy(),
+            _ => {}
+        }
+    }
+);
+dispatch!(
+    WlDataSource,
+    wl_data_source::Event,
+    Png,
+    |state, source, event, png| {
+        match event {
+            wl_data_source::Event::Send { mime_type, fd } if mime_type == PNG => {
+                state.clipboard.send_bytes(Arc::clone(&png.0), fd);
+            }
+            wl_data_source::Event::Cancelled => {
+                source.destroy();
+                state.events.push_back(Event::Replaced);
+            }
             _ => {}
         }
     }

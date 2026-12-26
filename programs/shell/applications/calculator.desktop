@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Calculator
+Name[es]=Calculadora
+Comment=Calculates while you type
+Comment[es]=Calcula mientras escribes
+Exec=/bin/calculator
+Icon=calculator
+Keywords=calculate;math;sum;percent;calcular;cuentas;suma;

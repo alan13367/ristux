@@ -39,8 +39,9 @@ use ristux_drawing::{geometry, paint, text};
 use ristux_settings::Watcher;
 
 use crate::{
-    desktop::Desktop,
+    desktop::{Desktop, Shot},
     devices::Device,
+    geometry::Rect,
     paint::CpuPainter,
     screen::Screen,
     session::{Given, Session, Wish},
@@ -171,6 +172,20 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
         if let Some(session) = &mut session {
             if std::mem::take(&mut desktop.wants_launcher) {
                 session.toggle_launcher(handle);
+            }
+            if let Some(shot) = desktop.wants_shot.take() {
+                let part = match shot {
+                    Shot::Part => None,
+                    Shot::Screen => Some(Rect::new(0, 0, size.0, size.1)),
+                    Shot::Window => desktop.active_area(),
+                };
+                let is_wanted = part.is_some() || shot == Shot::Part;
+                let picture = is_wanted.then(|| desktop.picture(&mut painter));
+                if let Some(picture) = picture
+                    && let Err(error) = session.take_picture(handle, &picture, part)
+                {
+                    eprintln!("desktop: no picture of the screen: {error}");
+                }
             }
             let lock_at = desktop.lock_at().filter(|_| session.can_lock());
             desktop.wants_lock |= lock_at.is_some_and(|at| at <= Instant::now());

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Checks what QEMU recorded from a sound card with `-audiodev wav`.
 
-check_tone.py FILE PITCH SECONDS [--other PITCH] [--right PITCH]
+check_tone.py FILE PITCH SECONDS [--other PITCH] [--right PITCH] [--runs]
 
 The file must have a tone of this pitch for about this long, on both sides, without gaps and
 jumps. `--other` is a second tone that is there at the same time, and `--right` the tone of the
-right side, if it has another one.
+right side, if it has another one. With `--runs` there may be silence between parts, and the length
+is that of all parts together.
 """
 
 import argparse
@@ -22,6 +23,7 @@ def main():
     parser.add_argument("seconds", type=float)
     parser.add_argument("--other", type=float)
     parser.add_argument("--right", type=float)
+    parser.add_argument("--runs", action="store_true")
     options = parser.parse_args()
 
     with open(options.file, "rb") as file:
@@ -39,10 +41,34 @@ def main():
     pitches = [options.pitch, options.right or options.pitch]
     for side, pitch in enumerate(pitches):
         name = ("left", "right")[side]
-        problems += check(samples[side::2], rate, pitch, options, name)
+        parts = [samples[side::2]]
+        if options.runs:
+            parts = split(parts[0], rate)
+            total = sum(map(len, parts)) / rate
+            print(f"{name}: {len(parts)} parts, {total:.2f} s")
+            if abs(total - options.seconds) > 0.3:
+                problems.append(f"{name}: all parts last {total:.2f} s, not {options.seconds:.2f} s")
+        for part in parts:
+            problems += check(part, rate, pitch, options, name)
     for problem in problems:
         print(problem)
     sys.exit(1 if problems else 0)
+
+
+def split(samples, rate):
+    """The parts between which there is silence for some milliseconds. QEMU does not record longer breaks."""
+    # A wave is never that quiet for so long.
+    parts, first, last = [], None, None
+    for index, value in enumerate(samples):
+        if abs(value) <= 300:
+            continue
+        if last is not None and index - last > rate // 200:
+            parts.append(samples[first : last + 1])
+            first = None
+        first, last = index if first is None else first, index
+    if first is not None:
+        parts.append(samples[first : last + 1])
+    return parts
 
 
 def check(samples, rate, pitch, options, name):
@@ -54,7 +80,7 @@ def check(samples, rate, pitch, options, name):
     first, last = loud[0], loud[-1]
     seconds = (last - first) / rate
     problems = []
-    if abs(seconds - options.seconds) > (0.15 if options.other else 0.05):
+    if not options.runs and abs(seconds - options.seconds) > (0.15 if options.other else 0.05):
         problems.append(f"{name}: it lasts {seconds:.2f} s, not {options.seconds:.2f} s")
 
     def strength(start, wanted):
