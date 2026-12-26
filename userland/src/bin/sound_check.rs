@@ -178,7 +178,15 @@ fn check_playing(checks: &mut Checks, dsp: &str) {
     while let count @ 1.. = sound.write(&silence) {
         total += count;
     }
-    checks.is("it is full", sound.write(&silence), EAGAIN);
+    // A piece can end just now.
+    let last = match sound.write(&silence) {
+        count @ 1.. => {
+            total += count;
+            sound.write(&silence)
+        }
+        result => result,
+    };
+    checks.is("it is full", last, EAGAIN);
     checks.is("poll says so", sound.poll(POLLOUT, 0).into(), 0);
     let start = millis();
     checks.is("until there is room", sound.poll(POLLOUT, 2000).into(), 4);

@@ -1223,7 +1223,9 @@ fn check_no_memory(checks: &mut Checks) {
 
     // The one that asks is not the one that took it.
     let ready = pipe();
-    let left = free_memory().saturating_sub(SMALL / 4);
+    let free = free_memory();
+    // Page tables need memory, too: 8 bytes for each page.
+    let left = free.saturating_sub(free / 256 + SMALL / 4);
     let large = spawn(|| {
         take(left);
         let _ = sys::write(ready[1], b"x");

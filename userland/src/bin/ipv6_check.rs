@@ -1,7 +1,7 @@
 //! Checks sockets with IPv6 against what Linux does, and the settings that belong to it.
 //!
 //! `ipv6_check` runs all checks, and `ipv6_check verbose` also shows those that pass. All of them
-//! stay within this computer, apart from the settings of `eth0`.
+//! stay within this computer, apart from the settings of a card.
 
 #![no_std]
 #![no_main]
@@ -547,7 +547,7 @@ fn change(kind: u16, flags: u16, body: &[u8], attributes: &[(u16, &[u8])]) -> is
     }
 }
 
-/// Addresses and routes of `eth0`, as `ip` changes them.
+/// Addresses and routes of a card, as `ip` changes them.
 fn check_settings(checks: &mut Checks) {
     const NEW_ADDRESS: u16 = 20;
     const OLD_ADDRESS: u16 = 21;
@@ -559,14 +559,25 @@ fn check_settings(checks: &mut Checks) {
     const GATEWAY: u16 = 5;
     const COST: u16 = 6;
 
+    const GET_FLAGS: usize = 0x8913;
+    const GET_INDEX: usize = 0x8933;
+    const RUNNING: u8 = 0x40;
+
+    // The first one with a cable. Without one, no address can be used.
     let mut request = [0u8; 40];
-    request[..4].copy_from_slice(b"eth0");
     let fd = socket(DATAGRAM);
-    let has_card = sys::ioctl(fd, 0x8933, request.as_mut_ptr() as usize) == 0;
+    let name = (b'0'..=b'9')
+        .map(|digit| [b'e', b't', b'h', digit])
+        .find(|name| {
+            request[..4].copy_from_slice(name);
+            sys::ioctl(fd, GET_FLAGS, request.as_mut_ptr() as usize) == 0
+                && request[16] & RUNNING != 0
+        });
+    let has_card = sys::ioctl(fd, GET_INDEX, request.as_mut_ptr() as usize) == 0;
     close([fd]);
-    if !has_card {
+    let Some(name) = name.filter(|_| has_card) else {
         return;
-    }
+    };
     let card = u32::from_le_bytes([request[16], request[17], request[18], request[19]]);
     let index = card.to_le_bytes();
     let info = |family: i32, prefix: u8| [&[family as u8, prefix, 0, 0][..], &index].concat();
@@ -663,9 +674,10 @@ fn check_settings(checks: &mut Checks) {
     );
     let text = ristux_userland::installer_support::read_file(b"/proc/net/route");
     let text = text.unwrap_or_default();
-    let has_line = text
-        .split(|byte| *byte == b'\n')
-        .any(|line| line.starts_with(b"eth0\t00004E0A\t00000000\t0001\t"));
+    let has_line = text.split(|byte| *byte == b'\n').any(|line| {
+        line.strip_prefix(&name)
+            .is_some_and(|rest| rest.starts_with(b"\t00004E0A\t00000000\t0001\t"))
+    });
     checks.that("it is in the table", has_line);
     checks.is("remove one", change(OLD_ROUTE, 0, &to_network, ways), 0);
     checks.is(

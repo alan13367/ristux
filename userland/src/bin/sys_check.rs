@@ -1508,13 +1508,12 @@ fn no_attributes(checks: &mut Checks, file: &[u8], link: &[u8]) {
     checks.is("llistxattr of nothing", call_with(195, &[nothing]), ENOENT);
     checks.is("flistxattr", call_with(196, &[descriptor]), 0);
     checks.is("flistxattr of nothing", call_with(196, &[9999]), EBADF);
-    for number in [275, 276] {
+    for (number, arguments) in [
+        (275, [descriptor, 0, descriptor, 0, 1]),
+        (276, [descriptor, descriptor, 1, 0, 0]),
+    ] {
         let what = format!("call {number} for data without programs");
-        checks.is(
-            &what,
-            call_with(number, &[descriptor, 0, descriptor, 0, 1]),
-            EINVAL,
-        );
+        checks.is(&what, call_with(number, &arguments), EINVAL);
     }
     let _ = sys::close(descriptor as i32);
 }
