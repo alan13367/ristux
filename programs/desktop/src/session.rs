@@ -199,6 +199,9 @@ struct Part {
     next: Option<Instant>,
 }
 
+/// One program for each of them, so that a mistake in one leaves the others alone.
+const PANELS: [&[&str]; 3] = [&["/bin/panel"], &["/bin/panel", "2"], &["/bin/panel", "3"]];
+
 impl Part {
     fn new(command: &'static [&'static str], is_always_there: bool) -> Self {
         let now = Instant::now();
@@ -281,7 +284,7 @@ pub fn open_notices(display: &OsStr) -> io::Result<UnixDatagram> {
 }
 
 pub struct Session {
-    panel: Part,
+    panels: [Part; PANELS.len()],
     launcher: Part,
     /// It only runs while there is something to show.
     notices: Part,
@@ -294,7 +297,7 @@ pub struct Session {
 impl Session {
     pub fn new(socket: Option<UnixDatagram>, unlock: Option<OwnedFd>) -> Self {
         Self {
-            panel: Part::new(&["/bin/panel"], true),
+            panels: PANELS.map(|command| Part::new(command, false)),
             launcher: Part::new(&["/bin/launcher"], false),
             notices: Part::new(NOTICES, false),
             socket,
@@ -316,20 +319,37 @@ impl Session {
         }
     }
 
+    /// Starts the panels that are wanted now, and stops the others.
+    pub fn choose_panels(&mut self, wanted: [bool; PANELS.len()]) {
+        for (panel, is_wanted) in self.panels.iter_mut().zip(wanted) {
+            if panel.is_always_there == is_wanted {
+                continue;
+            }
+            panel.is_always_there = is_wanted;
+            panel.failures = 0;
+            panel.next = is_wanted.then(Instant::now);
+            if let Some(running) = &panel.running {
+                // If it is wanted again, it comes back once this one has ended.
+                running.stop();
+                panel.next = None;
+            }
+        }
+    }
+
     /// Starts what is due, and returns when something is due again.
     pub fn tend(&mut self, display: &mut DisplayHandle) -> Option<Instant> {
         let now = Instant::now();
-        if self.panel.next.is_some_and(|next| next <= now) {
-            self.panel.start(display, None);
+        for panel in &mut self.panels {
+            if panel.next.is_some_and(|next| next <= now) {
+                panel.start(display, None);
+            }
         }
         if self.locker.next.is_some_and(|next| next <= now) {
             let unlock = self.unlock.as_ref().map(|it| ("RISTUX_LOGIN", it.as_fd()));
             self.locker.start(display, unlock);
         }
-        [self.panel.next, self.locker.next]
-            .into_iter()
-            .flatten()
-            .min()
+        let panels = self.panels.iter().map(|panel| panel.next);
+        panels.chain([self.locker.next]).flatten().min()
     }
 
     /// The launcher comes, or goes if it is there.
@@ -368,8 +388,10 @@ impl Session {
 
     /// What to wait for.
     pub fn files(&self) -> Vec<BorrowedFd<'_>> {
-        let running = [&self.panel, &self.launcher, &self.notices, &self.locker]
-            .into_iter()
+        let running = self
+            .panels
+            .iter()
+            .chain([&self.launcher, &self.notices, &self.locker])
             .filter_map(|part| part.running.as_ref());
         let files = running.flat_map(|running| {
             let control = running.control.as_ref().map(|control| control.as_fd());
@@ -400,13 +422,8 @@ impl Session {
         }
         let mut wishes = Vec::new();
         let mut has_failed = false;
-        let parts = [
-            &mut self.panel,
-            &mut self.launcher,
-            &mut self.notices,
-            &mut self.locker,
-        ];
-        for part in parts {
+        let parts = [&mut self.launcher, &mut self.notices, &mut self.locker];
+        for part in self.panels.iter_mut().chain(parts) {
             let Some(running) = &mut part.running else {
                 continue;
             };

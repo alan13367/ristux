@@ -7,19 +7,24 @@
 #[path = "../../../../../userland/src/keyboards.rs"]
 mod keyboards;
 mod pages;
+mod shortcuts;
 mod system;
 
 use ristux_language::{LANGUAGES, later, tr, translate};
-use std::{os::fd::BorrowedFd, time::Duration};
+use std::{os::fd::BorrowedFd, path::Path, time::Duration};
 
 use ristux_shell::{
     complain, start,
     status::{self, Volume},
 };
 use ristux_toolkit::{
-    Align, Element, Length, Program, button, column, field, icon, keys, layers, line, row, run,
-    scroll,
-    settings::{self, Background, Desktop, Settings, Side, color, color_name},
+    Align, Element, Length, Program, button, column,
+    drawing::families::{self, Family},
+    field, icon, keys, layers, line, row, run, scroll,
+    settings::{
+        self, Background, Desktop, Settings, Side, color, color_name,
+        panels::{self, Part, SECTIONS},
+    },
     slider, space, switch, text,
     theme::{Paint, brightness},
     title,
@@ -27,11 +32,14 @@ use ristux_toolkit::{
 };
 
 use pages::{Computer, Wish};
+use shortcuts::Edit;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Page {
     Look,
     Panel,
+    Windows,
+    Shortcuts,
     Input,
     Keyboard,
     Language,
@@ -45,9 +53,11 @@ enum Page {
     About,
 }
 
-const PAGES: [(Page, &str, &str); 13] = [
+const PAGES: [(Page, &str, &str); 15] = [
     (Page::Look, "palette", later!("Appearance")),
     (Page::Panel, "panel-bottom", later!("Panel and clock")),
+    (Page::Windows, "app-window", later!("Windows")),
+    (Page::Shortcuts, "command", later!("Shortcuts")),
     (Page::Input, "mouse", later!("Mouse")),
     (Page::Keyboard, "keyboard", later!("Keyboard")),
     (Page::Language, "languages", later!("Language")),
@@ -59,6 +69,39 @@ const PAGES: [(Page, &str, &str); 13] = [
     (Page::Time, "clock", later!("Date and time")),
     (Page::Updates, "refresh-cw", later!("Updates")),
     (Page::About, "info", later!("About this computer")),
+];
+
+/// For `settings PAGE`.
+const NAMES: [(&str, Page); 15] = [
+    ("appearance", Page::Look),
+    ("panel", Page::Panel),
+    ("windows", Page::Windows),
+    ("shortcuts", Page::Shortcuts),
+    ("mouse", Page::Input),
+    ("keyboard", Page::Keyboard),
+    ("language", Page::Language),
+    ("terminal", Page::Terminal),
+    ("sound", Page::Sound),
+    ("network", Page::Network),
+    ("firewall", Page::Firewall),
+    ("users", Page::Users),
+    ("time", Page::Time),
+    ("updates", Page::Updates),
+    ("about", Page::About),
+];
+
+/// What a panel can have. The room between its two ends is always there.
+const PARTS: [(Part, &str); 10] = [
+    (Part::Launcher, later!("Launcher")),
+    (Part::Programs, later!("Programs")),
+    (Part::Title, later!("Title of the window")),
+    (Part::Workspaces, later!("Workspaces")),
+    (Part::Processor, later!("Load of the processors")),
+    (Part::Memory, later!("Used memory")),
+    (Part::Network, later!("Network")),
+    (Part::Sound, later!("Sound")),
+    (Part::Clock, later!("Clock")),
+    (Part::Power, later!("Turn off")),
 ];
 
 const ACCENTS: [u32; 8] = [
@@ -83,7 +126,10 @@ enum Message {
     Accent(String),
     Background(u32, u32),
     Picture(String),
+    /// Which one the page is about.
+    Panel(usize),
     Typed(String),
+    Shortcut(shortcuts::Edit),
     UsePicture,
     Level(f32),
     Mute,
@@ -95,12 +141,16 @@ enum Message {
 
 struct Preferences {
     page: Page,
+    panel: usize,
+    /// The fonts that there are.
+    families: Vec<Family>,
     desktop: Desktop,
     /// What the user types, which is only used when it makes sense.
     accent: String,
     picture: String,
     /// What is typed to try the keyboard.
     typed: String,
+    shortcuts: shortcuts::Shortcuts,
     volume: Option<Volume>,
     computer: Computer,
     problem: Option<String>,
@@ -179,16 +229,47 @@ fn number(
     .gap(8)
 }
 
+/// The families that can be chosen. The usual one stands in the file as nothing.
+fn fonts(
+    families: &[Family],
+    chosen: Option<&str>,
+    (usual, is_mono): (&str, bool),
+    choose: impl Fn(String) -> Message,
+) -> Element<Message> {
+    let families = families.iter().filter(|it| it.is_mono || !is_mono);
+    let is_usual = chosen.is_none();
+    group(families.map(|family| {
+        let is_it = family.name == usual;
+        let is_chosen = chosen == Some(&*family.name) || is_it && is_usual;
+        let sign = is_chosen.then(|| icon("check", 18).paint(Paint::Accent));
+        let name = if is_it {
+            String::new()
+        } else {
+            family.name.clone()
+        };
+        row([text(family.name.clone()).wide()].into_iter().chain(sign))
+            .wide()
+            .padding(10, 16)
+            .on_click(choose(name))
+    }))
+}
+
 impl Preferences {
-    fn new() -> Self {
+    fn new(page: Page) -> Self {
+        let mut computer = Computer::new();
+        computer.show(page);
+        let families = families::families(Path::new("/usr/share/fonts"));
         Self {
-            page: Page::Look,
+            page,
+            panel: 0,
+            families,
             desktop: Desktop::default(),
             accent: String::new(),
             picture: String::new(),
             typed: String::new(),
+            shortcuts: shortcuts::Shortcuts::default(),
             volume: Volume::read(),
-            computer: Computer::new(),
+            computer,
             problem: None,
         }
     }
@@ -277,33 +358,60 @@ impl Preferences {
             ]),
             group([background.gap(12).wide().padding(12, 16)]),
             group([setting(tr!("Lock the screen"), lock, minutes)]),
+            setting(
+                tr!("Font"),
+                tr!("Files in ~/.local/share/fonts are fonts, too"),
+                space(),
+            ),
+            fonts(
+                &self.families,
+                desktop.font.as_deref(),
+                ("Inter", false),
+                |name| Message::Set("appearance", "font", name),
+            ),
         ])
     }
 
     fn panel(&self) -> Element<Message> {
         let desktop = &self.desktop;
-        let side = |name: &str| Message::Set("panel", "side", name.into());
-        let is_top = desktop.panel_side == Side::Top;
+        let (section, look) = (SECTIONS[self.panel], &desktop.panels[self.panel]);
+        let which = choices([0, 1, 2].map(|number| {
+            let name = [tr!("First"), tr!("Second"), tr!("Third")][number];
+            (name, number == self.panel, Message::Panel(number))
+        }));
+        let side = |name: &str| Message::Set(section, "side", name.into());
+        let is_top = look.side == Side::Top;
         let side = choices([
             (tr!("Top"), is_top, side("top")),
             (tr!("Bottom"), !is_top, side("bottom")),
         ]);
-        let height = number(desktop.panel_height as f32, (28.0, 72.0), "px", |height| {
-            Message::Set("panel", "height", format!("{height}"))
+        let height = number(look.height as f32, (24.0, 72.0), "px", move |height| {
+            Message::Set(section, "height", format!("{height}"))
         });
         let toggle = |section, name, is_on: bool| {
             switch(is_on, Message::Set(section, name, yes_or_no(!is_on)))
         };
+        let parts = PARTS.iter().map(|(part, name)| {
+            let parts = panels::names(&look.toggle(*part));
+            let is_there = look.parts.contains(part);
+            let part = switch(is_there, Message::Set(section, "parts", parts));
+            row([text(translate(name)).wide(), part])
+                .wide()
+                .padding(8, 16)
+        });
         column([
             group([
+                setting(tr!("Panel"), "", which),
+                setting(tr!("Shown"), "", toggle(section, "shown", look.is_shown)),
                 setting(tr!("Side of the screen"), "", side),
                 setting(tr!("Height"), "", height),
                 setting(
                     tr!("Floating"),
                     tr!("It does not touch the edges of the screen"),
-                    toggle("panel", "floating", desktop.is_panel_floating),
+                    toggle(section, "floating", look.is_floating),
                 ),
             ]),
+            group(parts),
             group([
                 setting(
                     tr!("Seconds"),
@@ -320,6 +428,30 @@ impl Preferences {
                 tr!("Do not disturb"),
                 tr!("Only important messages are shown"),
                 toggle("messages", "quiet", desktop.is_quiet),
+            )]),
+        ])
+    }
+
+    fn windows(&self) -> Element<Message> {
+        let desktop = &self.desktop;
+        let is_on = desktop.is_tiled;
+        let tiled = Message::Set("windows", "tiled", yes_or_no(!is_on));
+        let gap = number(desktop.gap as f32, (0.0, 64.0), "px", |gap| {
+            Message::Set("windows", "gap", format!("{gap}"))
+        });
+        let count = number(desktop.workspaces as f32, (1.0, 9.0), "", |count| {
+            Message::Set("windows", "workspaces", format!("{count}"))
+        });
+        let help = tr!("New windows share the screen. Super+T changes it for one workspace.");
+        column([
+            group([
+                setting(tr!("Arrange side by side"), help, switch(is_on, tiled)),
+                setting(tr!("Space between them"), "", gap),
+            ]),
+            group([setting(
+                tr!("Workspaces"),
+                tr!("Each one has its own windows. The panel shows them if there are several."),
+                count,
             )]),
         ])
     }
@@ -350,6 +482,13 @@ impl Preferences {
         let comment = tr!(
             "The layout here is only for your desktop. The login and the consoles have one for everybody."
         );
+        let is_sticky = desktop.has_sticky_keys;
+        let sticky = Message::Set("keyboard", "sticky", yes_or_no(!is_sticky));
+        let sticky = setting(
+            tr!("Sticky keys"),
+            tr!("Shift, Ctrl, and Alt wait for the next key. Pressed twice, they stay."),
+            switch(is_sticky, sticky),
+        );
         let use_there = Message::Computer(Wish::ConsoleLayout(chosen.into()));
         let is_same = chosen == console;
         let everybody = button(tr!("Use there, too"), use_there).off(is_same);
@@ -358,6 +497,7 @@ impl Preferences {
                 setting(tr!("Try it here"), "", self.trial()),
                 setting(tr!("A key repeats after"), "", delay),
                 setting(tr!("How often"), tr!("0 is for never"), rate),
+                sticky,
             ]),
             group([setting(tr!("Login and consoles"), comment, everybody)]),
             pages::layouts(chosen),
@@ -396,11 +536,24 @@ impl Preferences {
         let size = number(self.desktop.terminal_text_size, (9.0, 32.0), "px", |size| {
             Message::Set("terminal", "text-size", format!("{size}"))
         });
-        group([setting(
-            tr!("Size of the text"),
-            tr!("Ctrl and + or - change it in one window"),
-            size,
-        )])
+        column([
+            group([setting(
+                tr!("Size of the text"),
+                tr!("Ctrl and + or - change it in one window"),
+                size,
+            )]),
+            setting(
+                tr!("Font"),
+                tr!("Files in ~/.local/share/fonts are fonts, too"),
+                space(),
+            ),
+            fonts(
+                &self.families,
+                self.desktop.terminal_font.as_deref(),
+                ("JetBrains Mono", true),
+                |name| Message::Set("terminal", "font", name),
+            ),
+        ])
     }
 
     fn sound(&self) -> Element<Message> {
@@ -470,6 +623,8 @@ impl Program for Preferences {
         let content = match self.page {
             Page::Look => self.look(),
             Page::Panel => self.panel(),
+            Page::Windows => self.windows(),
+            Page::Shortcuts => self.shortcuts.view(&self.desktop),
             Page::Input => self.input(),
             Page::Keyboard => self.keyboard(),
             Page::Language => self.language(),
@@ -569,6 +724,17 @@ impl Program for Preferences {
                 let colors = format!("{}, {}", color_name(top), color_name(bottom));
                 file.set("background", "colors", &colors);
             }),
+            Message::Shortcut(edit) => {
+                let is_typing = matches!(edit, Edit::Keys(_) | Edit::Does(_));
+                let mut shortcuts = std::mem::take(&mut self.shortcuts);
+                if is_typing {
+                    shortcuts.update(edit, &mut Settings::default());
+                } else {
+                    self.change(|file| shortcuts.update(edit, file));
+                }
+                self.shortcuts = shortcuts;
+            }
+            Message::Panel(number) => self.panel = number,
             Message::Typed(text) => self.typed = text,
             Message::Computer(wish) => self.computer.update(wish, self.page),
             Message::Later => {
@@ -628,7 +794,15 @@ impl Preferences {
 }
 
 fn main() {
-    let result = run(Preferences::new(), |desktop| {
+    let name = std::env::args().nth(1);
+    let page = NAMES.iter().find(|(it, _)| Some(*it) == name.as_deref());
+    if name.is_some() && page.is_none() {
+        let names = NAMES.map(|(name, _)| name).join(", ");
+        eprintln!("usage: settings [PAGE]\nThe pages are {names}.");
+        std::process::exit(2);
+    }
+    let page = page.map_or(Page::Look, |(_, page)| *page);
+    let result = run(Preferences::new(page), |desktop| {
         let px = |length| ristux_toolkit::pixels(desktop, length);
         Window::new(&Options {
             title: tr!("Settings"),

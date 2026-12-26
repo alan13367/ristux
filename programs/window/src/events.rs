@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ristux_keyboard::{Keyboard, Layout, scancodes};
+use ristux_keyboard::{Keyboard, Layout, Typed, scancodes};
 use wayland_client::{
     Connection, Dispatch, QueueHandle, WEnum, delegate_noop,
     protocol::{
@@ -44,7 +44,12 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_surface_v1::{Event as Placed, ZwlrLayerSurfaceV1},
 };
 
-use crate::{Event, Events, Held, Key, Pointer, clipboard::Clipboard, others::Other};
+use crate::{
+    Event, Events, Held, Key, Pointer,
+    clipboard::Clipboard,
+    others::{Other, Workspace},
+};
+use wayland_protocols::ext::workspace::v1::client::ext_workspace_manager_v1::ExtWorkspaceManagerV1;
 
 /// A second click counts as one until then, if it is close enough.
 const SECOND_CLICK_MILLIS: u32 = 400;
@@ -85,6 +90,8 @@ pub struct State {
     pub busy: Vec<WlBuffer>,
 
     keyboard: Keyboard,
+    /// The keys like Shift that count now, and those like Caps Lock.
+    modifiers: (u32, u32),
     layout: Layout,
     held: Held,
     repeat: Option<Repeat>,
@@ -103,6 +110,8 @@ pub struct State {
     last_click: Option<Click>,
 
     pub others: Vec<Other>,
+    pub workspaces: Vec<Workspace>,
+    pub workspace_manager: Option<ExtWorkspaceManagerV1>,
     /// The size of the screen in pixels.
     pub screen: (i32, i32),
 }
@@ -122,6 +131,7 @@ impl State {
             waits_for_frame: false,
             busy: Vec::new(),
             keyboard: Keyboard::new(),
+            modifiers: (0, 0),
             layout: Layout::US,
             held: Held::default(),
             repeat: None,
@@ -135,6 +145,8 @@ impl State {
             wheel_way: 0.0,
             last_click: None,
             others: Vec::new(),
+            workspaces: Vec::new(),
+            workspace_manager: None,
             screen: (0, 0),
         }
     }
@@ -167,15 +179,25 @@ impl State {
         }
     }
 
+    /// Only the desktop knows what counts: a key like Shift may do so after it was released.
+    fn type_key(&mut self, code: u16, is_pressed: bool) -> Option<Typed> {
+        let typed = self.keyboard.press(code, is_pressed, self.layout);
+        self.keyboard
+            .set_modifiers(self.modifiers.0, self.modifiers.1);
+        typed
+    }
+
     fn key(&mut self, code: u16, is_pressed: bool) {
         if !is_pressed {
-            self.keyboard.press(code, false, self.layout);
+            self.type_key(code, false);
             if self.repeat.as_ref().is_some_and(|it| it.key.code == code) {
                 self.repeat = None;
             }
             return;
         }
-        let typed = self.keyboard.press(code, true, self.layout);
+        let typed = self.type_key(code, true);
+        // With this key, others stand for something, and type nothing.
+        let typed = typed.filter(|_| !self.held.logo);
         let scancode = match scancodes(code, true) {
             [Some(scancode), None] => scancode,
             _ => 0,
@@ -385,17 +407,20 @@ dispatch!(WlKeyboard, wl_keyboard::Event, |state, _keyboard, event| {
         }
         wl_keyboard::Event::Modifiers {
             mods_depressed,
+            mods_latched,
             mods_locked,
             ..
         } => {
-            let has = |mask: u32| mods_depressed & mask != 0;
+            let held = mods_depressed | mods_latched;
+            let has = |mask: u32| held & mask != 0;
             state.held = Held {
                 shift: has(1),
                 ctrl: has(4),
                 alt: has(8),
                 logo: has(64),
             };
-            state.keyboard.set_modifiers(mods_depressed, mods_locked);
+            state.modifiers = (held, mods_locked);
+            state.keyboard.set_modifiers(held, mods_locked);
         }
         wl_keyboard::Event::RepeatInfo { rate, delay } => {
             state.delay = Duration::from_millis(u64::try_from(delay).unwrap_or(0));
@@ -493,6 +518,11 @@ mod tests {
         state.key(42, true);
         assert_eq!(typed(&mut state).0, b"");
         assert!(state.next_repeat().is_none());
+        // Shift may wait for the next key.
+        state.modifiers = (1, 0);
+        state.key(42, false);
+        state.key(39, true);
+        assert_eq!(typed(&mut state).0, "Ñ".as_bytes());
     }
 
     #[test]

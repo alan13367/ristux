@@ -934,6 +934,49 @@ case "$SCENARIO" in
     )
     EXPECTS=("^the desktop ended with 0$" "^0$" "^ *1 /bin/desktop$" "^ *[1-9] /bin/greeter$")
     ;;
+  spaces)
+    # Workspaces, windows that share the screen, shortcuts of the user, keys that stay for the next
+    # one, and the magnifier. Each terminal says what size it has.
+    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.8}"
+    TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-240}"
+    COMMANDS=(
+      "touch /tmp/said; chmod 666 /tmp/said; tail -f /tmp/said &"
+      "printf '#!/bin/sh\necho \"\$1: \$(stty size)\" >> /tmp/said\n' > /tmp/s; chmod 755 /tmp/s"
+      "c=/home/alice/.config/ristux; mkdir -p \$c; cd \$c"
+      "echo '[shortcuts]' > desktop.conf; echo 'super+e = run echo mine >> /tmp/said' >> desktop.conf"
+      "echo 'super+q = none' >> desktop.conf; echo '[keyboard]' >> desktop.conf; echo 'sticky = yes' >> desktop.conf"
+      "chown -R alice:alice /home/alice/.config; cd; seat -f alice" "__wait 4"
+      "__sendkey ctrl-alt-t" "__wait 2" "/tmp/s alone" "__expect alone: 26 90"
+      # The first window has the left side, and the others are on the right.
+      "__sendkey meta_l-t" "__wait 1" "/tmp/s one" "__expect one: 34 139"
+      "__sendkey ctrl-alt-t" "__wait 2" "/tmp/s two" "__expect two: 34 68"
+      "__sendkey ctrl-alt-t" "__wait 2" "/tmp/s three" "__expect three: 16 68"
+      "__sendkey meta_l-left" "__sendkey meta_l-left" "__wait 1" "/tmp/s first" "__expect first: 34 68"
+      "__sendkey meta_l-ctrl-equal" "__sendkey meta_l-ctrl-equal" "__wait 1" "/tmp/s larger" "__expect larger: 34 82"
+      # A workspace has its own windows, and one can be taken there.
+      "__sendkey meta_l-2" "__wait 1" "/tmp/s nobody" "__sendkey ctrl-alt-t" "__wait 2"
+      "/tmp/s other" "__expect other: 26 90"
+      "__sendkey meta_l-shift-1" "__wait 1" "/tmp/s fourth" "__expect fourth: 9 54"
+      "__sendkey ctrl-alt-right" "__wait 1" "/tmp/s nobody" "__sendkey meta_l-pgup" "__wait 1"
+      "/tmp/s back" "__expect back: 9 54"
+      # The panel shows them, too.
+      "__monitor mouse_move -640 -400" "__monitor mouse_move 530 389" "__monitor mouse_move 530 389"
+      "__click 1 1" "__wait 1" "/tmp/s nobody" "__sendkey ctrl-alt-left" "__wait 1"
+      # Without sharing, all have the size back that they had.
+      "__sendkey meta_l-t" "__wait 1" "/tmp/s own" "__expect own: 26 90"
+      # A shortcut of the user, and one that was taken away.
+      "__sendkey meta_l-e" "__expect mine" "__sendkey meta_l-q" "__wait 1" "/tmp/s still" "__expect still: 26 90"
+      # Shift waits for one key, and stays after the second time.
+      "__text echo " "__sendkey shift" "__text ab" "__sendkey shift" "__sendkey shift" "__text cd"
+      "__sendkey shift" "__text e" "__text  >> /" "tmp/said" "__expect AbCDe"
+      # Pictures of the screen while a part of it is large.
+      "__sendkey meta_l-equal" "__sendkey meta_l-equal" "__wait 1" "/tmp/s zoomed" "__expect zoomed: 26 90"
+      "__sendkey meta_l-minus" "__sendkey meta_l-minus" "__wait 0.5"
+      "grep -c nobody /tmp/said >> /tmp/said" "__expect 0"
+      "__sendkey ctrl-alt-backspace" "__prompt" 'echo "the desktop ended with $?"' "__prompt"
+    )
+    EXPECTS=("^the desktop ended with 0$")
+    ;;
   writing)
     # Writes text in a window, while another program changes the file, and calculates something.
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.6}"
@@ -997,22 +1040,26 @@ case "$SCENARIO" in
     TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-240}"
     COMMANDS=(
       "echo first1 > /tmp/p; echo first1 >> /tmp/p; passwd alice < /tmp/p" "__expect password updated" "__prompt"
-      "seat -f alice /bin/desktop /bin/settings" "__wait 5"
       # Users: one more, who is an administrator. A wrong password does nothing.
-      "__monitor mouse_move -300 108" "__wait 0.3" "__click 1 1" "__wait 1"
-      "__monitor mouse_move 320 -120" "__monitor mouse_move 320 -115" "__wait 0.3" "__click 1 1" "__wait 1"
+      "seat -f alice /bin/desktop /bin/settings users" "__wait 5"
+      "__monitor mouse_move 340 -127" "__wait 0.3" "__click 1 1" "__wait 1"
       "__text bob" "__sendkey tab" "__text second2" "__sendkey tab" "__text second2"
       "__sendkey tab" "__sendkey spc" "__sendkey tab" "__sendkey ret" "__wait 2"
-      "wrong" "__wait 4" "first1" "__wait 5"
+      "wrong" "__wait 4" "first1" "__wait 5" "__sendkey ctrl-alt-backspace" "__prompt"
       # The network: an address by hand.
-      "__monitor mouse_move -320 80" "__monitor mouse_move -320 75" "__wait 0.3" "__click 1 1" "__wait 1.5"
-      "__monitor mouse_move 325 -120" "__monitor mouse_move 300 -97" "__wait 0.3" "__click 1 1" "__wait 1"
+      "seat -f alice /bin/desktop /bin/settings network" "__wait 5"
+      "__monitor mouse_move 325 -189" "__wait 0.3" "__click 1 1" "__wait 1"
       "__sendkey ctrl-a" "__text 10.0.2.77" "__sendkey tab" "__sendkey tab" "__sendkey tab" "__sendkey ret"
-      "__wait 2" "first1" "__wait 6"
-      # The keyboard: another layout, which applies at once.
-      "__monitor mouse_move -325 30" "__monitor mouse_move -300 27" "__wait 0.3" "__click 1 1" "__wait 1"
-      "__monitor mouse_move 360 418" "__wait 0.3" "__click 1 1" "__wait 1"
+      "__wait 2" "first1" "__wait 6" "__sendkey ctrl-alt-backspace" "__prompt"
+      # A new shortcut.
+      "seat -f alice /bin/desktop /bin/settings shortcuts" "__wait 5"
+      "__monitor mouse_move -84 -157" "__wait 0.3" "__click 1 1" "__wait 0.5"
+      "__text super+e" "__sendkey tab" "__text files" "__sendkey ret" "__wait 1"
       "__sendkey ctrl-alt-backspace" "__prompt"
+      # The keyboard: another layout, which applies at once.
+      "seat -f alice /bin/desktop /bin/settings keyboard" "__wait 5"
+      "__monitor mouse_move 60 249" "__wait 0.3" "__click 1 1" "__wait 1"
+      "__sendkey ctrl-alt-backspace" "__prompt" "settings nowhere" "__expect usage: settings"
       'echo "groups: $(id -Gn bob)"; ls -ld /home/bob'
       "su bob -c 'echo I am \$(id -un)' < /dev/null"
       'echo "address: $(ip -br address show eth0 | grep -c " 10.0.2.77/24 ")"'
@@ -1026,7 +1073,8 @@ case "$SCENARIO" in
       "^I am bob$"
       "^address: 1$"
       "^in the file: 1$"
-      "^layout = gb$"
+      "^layout = dk$"
+      "^super.e = .run files.$"
       "^found: [12]$"
     )
     ;;

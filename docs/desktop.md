@@ -84,9 +84,9 @@ Each line only knows the one below it. The kernel knows nothing about windows.
   what differs is drawn, and nothing at all while nothing changes.
 - **Panel, launcher, and notifications are ordinary programs** that the compositor starts, and
   starts again when they crash. After five crashes in a row, a program stays away.
-  - They use `wlr-layer-shell` for their places and `wlr-foreign-toplevel-management` for the list
-    of windows, as on other compositors. Only programs that the compositor starts itself, over a
-    connection of their own, find these two. Any other program could cover the screen, take the
+  - They use `wlr-layer-shell` for their places, `wlr-foreign-toplevel-management` for the list
+    of windows, and `ext-workspace` for the workspaces, as on other compositors. Only programs that
+    the compositor starts itself, over a connection of their own, find these. Any other program could cover the screen, take the
     keyboard, ask for a password, and read the titles of all windows.
   - What they want of the session, such as the launcher or turning off, are lines on their standard
     input, which is a socket. The compositor asks `seat` to turn off or restart, because whoever
@@ -135,7 +135,8 @@ Each line only knows the one below it. The kernel knows nothing about windows.
 - **Programs are found by `.desktop` files** in `/usr/share/applications` and
   `~/.local/share/applications`, as on other systems, also for the kinds of files that they open.
   Those in the systems of the command `linux` are found, too; see [linux.md](linux.md).
-- **Two families of fonts,** Inter for what people read and JetBrains Mono for terminals. What they do
+- **Two families of fonts,** Inter for what people read and JetBrains Mono for terminals. Users can
+  choose others, and put more into `~/.local/share/fonts`. What a font does
   not have comes from any other font below `/usr/share/fonts`: Noto Sans CJK for Chinese, Japanese,
   and Korean, and Twemoji for emoji, in color. `scripts/fetch_fonts.sh` fetches them for the image and
   compares their checksums. The kernel maps them, so all programs share one copy in memory. `LANG`
@@ -199,6 +200,31 @@ Each one works alone, has its tests, and leaves a system that can be used.
    windows that fill half of the screen, with Super and an arrow, or when they are pulled to its
    edge.
 
+## Windows and shortcuts
+
+- **Workspaces** have their own windows. There are four, or as many as the settings say. `Super` with a
+  digit shows one, `Super+Shift` with a digit takes the window along, and so does a window that the
+  mouse holds. Dialogs stay with their window, and nothing takes the user to another workspace unasked.
+- **Windows can share a workspace** instead of lying above each other: the first one has the left side,
+  and the others are below each other on the right. `Super+T` changes it for one workspace, and the
+  settings for all. `Super` with an arrow or the mouse gives a window another place, and
+  `Super+Ctrl` with `+` or `-` another share. Dialogs and windows of a fixed size stay above.
+- **Places are worked out anew before each picture** (`spaces.rs`), from what windows there are. So
+  nothing that opens, closes, or hides a window has to think of the others.
+- **Shortcuts are lines in the settings:** `super+e = run files`. The combination comes first, so none can
+  have two meanings, and `none` gives one back to the programs. A letter means the key that types it.
+  On keyboards without Latin letters, or with signs where others have digits, a key also has the meaning
+  that it has on a keyboard from the US. `programs/settings/src/shortcuts.rs` has the usual ones.
+- **Up to three panels,** with the parts and the order that `parts` in the settings says. Each is a
+  process of its own. Only the first one tells of sticks and updates.
+- **The magnifier** (`Super` with `+` and `-`) draws the screen as always, but into memory, and shows the part
+  around the pointer larger. The pointer stays where it would be without it, so it reaches every edge.
+  It also works while the screen is locked.
+- **Sticky keys:** Shift, Ctrl, and Alt count for the next key when they are pressed alone, and until they
+  are pressed again after the second time. The compositor does this, so all programs have it.
+  Super alone still opens the launcher.
+  *Check:* `scripts/quick_fixture.sh spaces`.
+
 ## Languages
 
 The desktop and the installer speak English, German, Spanish, and French.
@@ -224,10 +250,9 @@ The desktop and the installer speak English, German, Spanish, and French.
 - **Typing** Chinese, Japanese, and Korean takes input methods. Text from right to left is not laid
   out yet.
 - **Languages:** Firefox stays in English until one adds its language in its own settings.
-- **Accessibility:** a screen reader, a magnifier, and keys that stay down.
-- **Customising** has far to go. There are colors, sizes, the background, and the panel at the top or
-  bottom with its programs. Fonts, shortcuts, widgets, more than one panel, and windows that arrange
-  themselves as tiles cannot be chosen yet.
+- **Accessibility:** a screen reader.
+- **Customising:** panels at the left and right side, parts of panels from others, and the look of the frames
+  of windows.
 - A picture of what is pulled.
 
 The CPU draws everything, because every PC, virtual machine, and rescue system can do that, because QEMU

@@ -24,6 +24,7 @@ use swash::{
 };
 
 use crate::{
+    families::{families, files, own_directory},
     geometry::Rect,
     paint::{Picture, over},
 };
@@ -43,6 +44,14 @@ pub enum Style {
 
 impl Style {
     const COUNT: usize = 6;
+    const ALL: [Self; Self::COUNT] = [
+        Self::Plain,
+        Self::Strong,
+        Self::Mono,
+        Self::MonoBold,
+        Self::MonoItalic,
+        Self::MonoBoldItalic,
+    ];
 
     fn file(self) -> &'static str {
         match self {
@@ -73,35 +82,69 @@ const AS_PICTURE: char = '\u{fe0f}';
 /// Where a character comes from.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Face {
+    /// The user has chosen it.
+    Chosen(Style),
     Own(Style),
     /// Its place in the list of all others.
     Other(usize),
 }
 
-struct Font {
-    /// Fonts of East Asia are large, and all programs share what is mapped.
-    data: Mmap,
+/// Fonts of East Asia are large, and all programs share what is mapped. But only files of the system
+/// never become shorter while somebody uses them.
+enum Data {
+    Mapped(Mmap),
+    Read(Vec<u8>),
+}
+
+impl std::ops::Deref for Data {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Mapped(data) => data,
+            Self::Read(data) => data,
+        }
+    }
+}
+
+pub(crate) struct Font {
+    data: Data,
     offset: u32,
     key: CacheKey,
+    /// For fonts that have all weights in one file.
+    pub weight: Option<f32>,
 }
 
 impl Font {
-    fn read(path: &Path) -> Option<Self> {
-        let file = File::open(path).ok()?;
-        // SAFETY: fonts belong to the system, whose files are replaced and never changed.
-        let data = unsafe { Mmap::map(&file) }.ok()?;
+    pub fn read(path: &Path) -> Option<Self> {
+        let data = if path.starts_with(DIRECTORY) {
+            let file = File::open(path).ok()?;
+            // SAFETY: these belong to the system, whose files are replaced and never changed.
+            Data::Mapped(unsafe { Mmap::map(&file) }.ok()?)
+        } else {
+            Data::Read(fs::read(path).ok()?)
+        };
         // Files with several fonts have one for each language.
         let count = FontDataRef::new(&data)?.len();
         let index = language().filter(|index| *index < count).unwrap_or(0);
         let FontRef { offset, key, .. } = FontRef::from_index(&data, index)?;
-        Some(Self { data, offset, key })
+        Some(Self {
+            data,
+            offset,
+            key,
+            weight: None,
+        })
     }
 
     fn has_colors(&self) -> bool {
         self.get().color_palettes().next().is_some()
     }
 
-    fn get(&self) -> FontRef<'_> {
+    fn variations(&self) -> impl Iterator<Item = (&'static str, f32)> {
+        self.weight.into_iter().map(|weight| ("wght", weight))
+    }
+
+    pub fn get(&self) -> FontRef<'_> {
         FontRef {
             data: &self.data,
             offset: self.offset,
@@ -129,25 +172,15 @@ fn language() -> Option<usize> {
     })
 }
 
-/// The fonts besides our own, in the order of their names.
+/// The fonts besides our own, first those of the user.
 fn others(directory: &Path) -> Vec<Font> {
-    let list = |path: &Path| {
-        let entries = fs::read_dir(path).into_iter().flatten().flatten();
-        let mut paths: Vec<PathBuf> = entries.map(|entry| entry.path()).collect();
-        paths.sort();
-        paths
-    };
-    let is_font = |path: &PathBuf| {
-        let ending = path.extension().and_then(|it| it.to_str());
-        ending.is_some_and(|it| ["ttf", "otf", "ttc"].contains(&it))
-    };
-    let directories = list(directory).into_iter();
-    directories
-        .filter(|path| !OWN.iter().any(|own| path.ends_with(own)))
-        .flat_map(|path| list(&path))
-        .filter(is_font)
-        .filter_map(|path| Font::read(&path))
-        .collect()
+    let own = own_directory().map(|path| files(&path)).unwrap_or_default();
+    let of_system = files(directory).into_iter().filter(|path| {
+        let name = path.strip_prefix(directory).unwrap_or(path);
+        !OWN.iter().any(|own| name.starts_with(own))
+    });
+    let all = own.into_iter().chain(of_system);
+    all.filter_map(|path| Font::read(&path)).collect()
 }
 
 /// How much of each pixel a character covers, or its colors.
@@ -196,6 +229,9 @@ pub struct Fonts {
     directory: PathBuf,
     /// They are read when somebody needs them.
     fonts: [Option<Option<Font>>; Style::COUNT],
+    /// The families that the user wants, for text and for terminals, and their fonts.
+    wanted: [Option<String>; 2],
+    chosen: [Option<Font>; Style::COUNT],
     others: Option<Vec<Font>>,
     layout: ShapeContext,
     scale: ScaleContext,
@@ -220,12 +256,41 @@ impl Fonts {
         Self {
             directory: directory.into(),
             fonts: [const { None }; Style::COUNT],
+            wanted: [None, None],
+            chosen: [const { None }; Style::COUNT],
             others: None,
             layout: ShapeContext::new(),
             scale: ScaleContext::new(),
             shapes: HashMap::new(),
             places: HashMap::new(),
         }
+    }
+
+    /// Takes other families for text and for terminals, or our own ones. Returns whether something
+    /// looks different now. A family that is not there changes nothing.
+    pub fn choose(&mut self, text: Option<&str>, mono: Option<&str>) -> bool {
+        let wanted = [text, mono].map(|name| name.map(String::from));
+        if wanted == self.wanted {
+            return false;
+        }
+        let all = if wanted == [None, None] {
+            Vec::new()
+        } else {
+            families(&self.directory)
+        };
+        let find = |is_mono: bool| {
+            let name = wanted[usize::from(is_mono)].as_ref()?;
+            let mut all = all.iter();
+            all.find(|it| it.name == *name && (it.is_mono || !is_mono))
+        };
+        self.chosen = Style::ALL.map(|style| {
+            let is_mono = !matches!(style, Style::Plain | Style::Strong);
+            find(is_mono).and_then(|family| family.font(style))
+        });
+        self.wanted = wanted;
+        self.shapes.clear();
+        self.places.clear();
+        true
     }
 
     /// Says what is wrong if a font is missing. Everything else goes on without its characters.
@@ -247,7 +312,9 @@ impl Fonts {
     }
 
     pub fn metrics(&mut self, style: Style, size: f32) -> Metrics {
-        let Some(font) = self.load(style) else {
+        self.load(style);
+        let chosen = self.font(Face::Chosen(style));
+        let Some(font) = chosen.or_else(|| self.font(Face::Own(style))) else {
             return Metrics::default();
         };
         let font = font.get();
@@ -263,6 +330,7 @@ impl Fonts {
 
     fn font(&self, face: Face) -> Option<&Font> {
         match face {
+            Face::Chosen(style) => self.chosen[style as usize].as_ref(),
             Face::Own(style) => self.fonts[style as usize].as_ref()?.as_ref(),
             Face::Other(index) => self.others.as_ref()?.get(index),
         }
@@ -288,8 +356,16 @@ impl Fonts {
             Some((Face::Own(style), glyph))
         };
         let own = number(style);
+        let chosen = self.font(Face::Chosen(style)).and_then(|font| {
+            let glyph = font.get().charmap().map(character);
+            (glyph != 0).then_some((Face::Chosen(style), glyph))
+        });
         let known = own.filter(|(_, glyph)| *glyph != 0);
-        let known = known.or_else(|| number(style.other()).filter(|(_, glyph)| *glyph != 0));
+        let known = chosen.or(known);
+        let known = known.or_else(|| {
+            let glyph = self.load(style.other())?.get().charmap().map(character);
+            (glyph != 0).then_some((Face::Own(style.other()), glyph))
+        });
         let place = match known {
             Some(known) if !as_picture => known,
             _ => self.in_others(character, as_picture).or(known).or(own)?,
@@ -339,6 +415,7 @@ impl Fonts {
             let script = text.chars().map(|it| it.script()).find(|it| it.is_real());
             // Not `self.font`, because the layout changes at the same time.
             let font = match face {
+                Face::Chosen(style) => self.chosen[style as usize].as_ref(),
                 Face::Own(style) => self.fonts[style as usize].as_ref().and_then(Option::as_ref),
                 Face::Other(index) => self.others.as_ref().and_then(|others| others.get(index)),
             };
@@ -346,6 +423,7 @@ impl Fonts {
                 continue;
             };
             let mut shaper = self.layout.builder(font.get()).size(size);
+            shaper = shaper.variations(font.variations());
             if let Some(script) = script {
                 shaper = shaper.script(script);
             }
@@ -411,10 +489,12 @@ impl Fonts {
 
     fn draw_shape(&mut self, face: Face, size: f32, glyph: GlyphId, x: f32) -> Option<Shape> {
         let font = match face {
+            Face::Chosen(style) => self.chosen[style as usize].as_ref()?,
             Face::Own(style) => self.fonts[style as usize].as_ref()?.as_ref()?,
             Face::Other(index) => self.others.as_ref()?.get(index)?,
         };
-        let mut scaler = self.scale.builder(font.get()).size(size).build();
+        let scaler = self.scale.builder(font.get()).size(size);
+        let mut scaler = scaler.variations(font.variations()).build();
         let image = Render::new(&[Source::ColorOutline(0), Source::Outline])
             .format(Format::Alpha)
             .offset(Vector::new(x, 0.0))
@@ -453,7 +533,7 @@ impl Fonts {
     /// Whether our own fonts have a character, which then fits into a grid.
     pub fn is_own(&mut self, style: Style, character: char) -> bool {
         let place = self.find(style, character, false);
-        matches!(place, Some((Face::Own(_), glyph)) if glyph != 0)
+        matches!(place, Some((Face::Own(_) | Face::Chosen(_), glyph)) if glyph != 0)
     }
 
     /// Draws one character alone, for grids whose places are this wide. Returns whether a font
@@ -674,6 +754,27 @@ mod tests {
         }
         let heart = fonts.line(Style::Mono, 20.0, "❤").pieces[0].face;
         assert!(matches!(heart, Face::Own(_)));
+        // The user can choose others, which take what they do not have from ours.
+        let names = |fonts: &Fonts| families(&fonts.directory);
+        let all: Vec<(String, bool)> = names(&fonts)
+            .into_iter()
+            .map(|it| (it.name, it.is_mono))
+            .collect();
+        assert!(all.contains(&("Inter".into(), false)), "{all:?}");
+        assert!(all.contains(&("JetBrains Mono".into(), true)), "{all:?}");
+        assert!(
+            !all.iter().any(|(name, _)| name.contains("moji")),
+            "{all:?}"
+        );
+        let width = |fonts: &mut Fonts| fonts.line(Style::Strong, 20.0, "will").width;
+        let before = width(&mut fonts);
+        assert!(!fonts.choose(None, None));
+        assert!(fonts.choose(Some("JetBrains Mono"), Some("Inter")));
+        assert!(width(&mut fonts) > before + 5.0);
+        let face = fonts.line(Style::MonoBold, 20.0, "a").pieces[0].face;
+        assert_eq!(face, Face::Own(Style::MonoBold));
+        assert!(fonts.choose(Some("Nowhere"), None));
+        assert_eq!(width(&mut fonts), before);
         let mut picture = Picture::new(40, 40);
         let area = picture.area();
         let font = (Style::Mono, 30.0);

@@ -34,7 +34,10 @@ pub struct Lists(Vec<List>);
 
 impl Desktop {
     fn known(&self, key: Key) -> Option<Known> {
-        let window = self.window(key)?;
+        // The other workspaces have their own.
+        let window = self
+            .window(key)
+            .filter(|it| it.space == self.spaces.current)?;
         let is_active = self.keyboard_window() == Some(key);
         let states = [
             (window.size == Size::Maximized, State::Maximized),

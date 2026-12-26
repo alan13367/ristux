@@ -7,6 +7,7 @@ use std::{
 };
 
 use wayland_protocols::{
+    ext::workspace::v1::server::ext_workspace_manager_v1::ExtWorkspaceManagerV1,
     wp::{
         cursor_shape::v1::server::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
         primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
@@ -41,9 +42,11 @@ use crate::{
     geometry::{Point, Rect, Region},
     input::{Cursor, Keyboard, Pointer, Target},
     lists::Lists,
+    pager::Pagers,
     paint::{Canvas, Content, Item, Painter, Picture},
     panels::{Layer, Panel},
     shell::{Shell, Size},
+    spaces::Spaces,
     surfaces::{Key, Surfaces},
     text::{Fonts, Style},
     theme::{self, Colors, Shape, Sizes, Title},
@@ -85,6 +88,10 @@ pub struct Desktop {
     /// The part of the screen that panels leave to windows.
     pub work: Rect,
     pub lists: Lists,
+    pub spaces: Spaces,
+    pub pagers: Pagers,
+    /// How many times larger the part around the pointer is shown.
+    pub zoom: i32,
     /// The menus, the last one at the end.
     pub popups: Vec<Key>,
     pub pointer: Pointer,
@@ -100,6 +107,8 @@ pub struct Desktop {
     pub is_over: bool,
     /// The user wants a new terminal.
     pub wants_terminal: bool,
+    /// Commands for the shell.
+    pub wants_commands: Vec<String>,
     /// The user wants the launcher, or no longer.
     pub wants_launcher: bool,
     pub wants_shot: Option<Shot>,
@@ -140,6 +149,7 @@ impl Desktop {
         display.create_global::<Self, WlOutput, ()>(4, ());
         display.create_global::<Self, ZwlrLayerShellV1, ()>(4, ());
         display.create_global::<Self, ZwlrForeignToplevelManagerV1, ()>(3, ());
+        display.create_global::<Self, ExtWorkspaceManagerV1, ()>(1, ());
         display.create_global::<Self, WlSeat, ()>(7, ());
         display.create_global::<Self, XdgWmBase, ()>(4, ());
         display.create_global::<Self, WpCursorShapeManagerV1, ()>(1, ());
@@ -157,6 +167,9 @@ impl Desktop {
             panels: HashMap::new(),
             work: Rect::at(Point::default(), size),
             lists: Lists::default(),
+            spaces: Spaces::default(),
+            pagers: Pagers::default(),
+            zoom: 1,
             popups: Vec::new(),
             pointer: Pointer::new(size),
             keyboard: Keyboard::new(),
@@ -167,6 +180,7 @@ impl Desktop {
             background: (0, theme::background(&Settings::default(), size)),
             is_over: false,
             wants_terminal: false,
+            wants_commands: Vec::new(),
             wants_launcher: false,
             wants_shot: None,
             above: 0,
@@ -208,8 +222,12 @@ impl Desktop {
         }
         self.colors = Colors::new(settings.is_dark);
         self.sizes = Sizes::new(settings.text_size);
+        let mono = settings.terminal_font.as_deref();
+        self.fonts.choose(settings.font.as_deref(), mono);
+        let was_tiled = self.settings.is_tiled;
         self.settings = settings;
         self.apply_keyboard_settings();
+        self.apply_space_settings(was_tiled);
         for key in self.stack.clone() {
             let height = self.sizes.title;
             if let Some(window) = self.window_mut(key) {
@@ -231,8 +249,8 @@ impl Desktop {
             panels.retain(|key| self.is_of_locker(*key));
             return panels;
         }
-        let is_visible = |key: &Key| self.window(*key).is_some_and(|it| !it.is_minimized);
-        let windows = self.stack.iter().copied().filter(is_visible);
+        let windows = self.stack.iter().copied();
+        let windows = windows.filter(|key| self.is_visible(*key));
         let is_covered = self
             .uppermost()
             .and_then(|key| self.window(key))
@@ -309,6 +327,12 @@ impl Desktop {
         let area = self.area(key);
         let all = Rect::new(area.x, area.y - title, area.width, area.height + title);
         all.intersection(Rect::new(0, 0, self.size.0, self.size.1))
+    }
+
+    /// Nothing that the screen shows now counts any more.
+    pub fn draw_all(&mut self) {
+        self.last.clear();
+        self.wants_frame = true;
     }
 
     /// All that is on the screen, from the bottom to the top.

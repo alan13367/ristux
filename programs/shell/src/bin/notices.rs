@@ -112,7 +112,7 @@ impl Notices {
 
     fn place(&self) -> Place {
         let px = |length| pixels(&self.settings, length);
-        let is_below = self.settings.panel_side == Side::Top;
+        let is_below = self.settings.panels[0].side == Side::Top;
         Place {
             layer: Layer::Overlay,
             size: (px(WIDTH), px(self.height())),

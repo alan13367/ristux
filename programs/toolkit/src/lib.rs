@@ -683,6 +683,7 @@ fn run_on<P: Program>(
         None => Fonts::default(),
     };
     let mut ui = Ui::new(Theme::new(&desktop), fonts);
+    ui.drawer.choose_fonts(&desktop);
     program.settings(&desktop, &mut window);
     let mut is_dirty = true;
     let mut due: Option<Instant> = None;
@@ -825,6 +826,7 @@ fn run_on<P: Program>(
             if new != desktop {
                 desktop = new;
                 ui.drawer.theme = Theme::new(&desktop);
+                ui.drawer.choose_fonts(&desktop);
                 program.settings(&desktop, &mut window);
                 is_dirty = true;
             }

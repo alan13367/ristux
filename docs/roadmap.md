@@ -100,10 +100,10 @@ matters to some.
 | Gap | Weight | What it takes |
 | --- | --- | --- |
 | Microphones for programs for Linux | Hurts | A question to the user, and a sandbox that can record then |
-| Customising like KDE | Hurts | Fonts, shortcuts, widgets, several panels, and tiled windows; see [desktop.md](desktop.md#what-is-missing) |
+| Customising like KDE | Later | Panels at the sides, and widgets of others; see [desktop.md](desktop.md#what-is-missing) |
 | Typing Chinese, Japanese, and Korean, and text from right to left | Blocks for some | Input methods, and the order of characters in a line |
 | More languages than English, German, Spanish, and French | Hurts for some | A file with the texts for each |
-| Accessibility | Blocks for some | A screen reader, a magnifier, and keys that stay down |
+| Accessibility | Blocks for some | A screen reader, with a voice |
 | Scaling, and programs that only know X11 | Later | The protocols of Wayland for it, and an X server for programs for Linux |
 
 ## The order

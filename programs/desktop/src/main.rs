@@ -9,11 +9,14 @@ mod devices;
 mod input;
 mod keymap;
 mod lists;
+mod magnifier;
+mod pager;
 mod panels;
 mod pull;
 mod screen;
 mod session;
 mod shell;
+mod spaces;
 mod surfaces;
 mod system;
 mod theme;
@@ -42,7 +45,7 @@ use crate::{
     desktop::{Desktop, Shot},
     devices::Device,
     geometry::Rect,
-    paint::CpuPainter,
+    paint::{Canvas, CpuPainter, Picture},
     screen::Screen,
     session::{Given, Session, Wish},
 };
@@ -160,6 +163,8 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
     let mut devices: Vec<Device> = Vec::new();
     let mut inputs = Vec::new();
     let mut painter = CpuPainter;
+    // The screen in its real size, while a part of it is shown larger.
+    let mut whole: Option<Picture> = None;
 
     while !desktop.is_over {
         if std::mem::take(&mut desktop.wants_terminal)
@@ -168,8 +173,16 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
         {
             eprintln!("desktop: {TERMINAL}: {error}");
         }
+        for command in desktop.wants_commands.drain(..).filter(|_| !is_login) {
+            let words = ["/bin/sh", "-c", &command].map(OsString::from);
+            if let Err(error) = session::start(&words, Given::default()) {
+                eprintln!("desktop: {command}: {error}");
+            }
+        }
+        desktop.arrange_tiles();
         let mut next = None;
         if let Some(session) = &mut session {
+            session.choose_panels(desktop.settings.panels.each_ref().map(|it| it.is_shown));
             if std::mem::take(&mut desktop.wants_launcher) {
                 session.toggle_launcher(handle);
             }
@@ -197,13 +210,33 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
             let lock_at = lock_at.filter(|_| !desktop.is_locked);
             next = session.tend(handle).into_iter().chain(lock_at).min();
         }
-        if desktop.wants_frame
-            && !screen.is_busy()
-            && let Some(damage) = desktop.draw(&mut screen.canvas(), &mut painter)
-        {
-            screen.show(&damage)?;
+        if desktop.wants_frame && !screen.is_busy() {
+            let damage = if desktop.zoom > 1 {
+                let whole = whole.get_or_insert_with(|| Picture::new(size.0, size.1));
+                let mut canvas = Canvas {
+                    width: whole.width,
+                    height: whole.height,
+                    row: whole.width as usize,
+                    pixels: &mut whole.pixels,
+                };
+                let mut damage = desktop.draw(&mut canvas, &mut painter);
+                if let Some(damage) = damage.as_mut().filter(|damage| !damage.is_empty()) {
+                    let mut canvas = screen.canvas();
+                    let place = desktop.pointer.place();
+                    magnifier::magnify(whole, &mut canvas, place, desktop.zoom);
+                    damage.add(canvas.area());
+                }
+                damage
+            } else {
+                whole = None;
+                desktop.draw(&mut screen.canvas(), &mut painter)
+            };
+            if let Some(damage) = damage {
+                screen.show(&damage)?;
+            }
         }
         desktop.tell_lists();
+        desktop.tell_pagers();
         // A program that does not read loses its connection, and nothing else happens.
         let _ = display.flush_clients();
 

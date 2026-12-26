@@ -81,6 +81,15 @@ impl View {
         view
     }
 
+    /// Returns whether the characters have another size now.
+    pub fn choose_font(&mut self, name: Option<&str>) -> bool {
+        let is_new = self.fonts.choose(None, name);
+        if is_new {
+            self.set_text_size(self.size);
+        }
+        is_new
+    }
+
     pub fn set_text_size(&mut self, size: f32) {
         self.size = size.clamp(SMALLEST_SIZE, LARGEST_SIZE);
         let metrics = self.fonts.metrics(Style::Mono, self.size);

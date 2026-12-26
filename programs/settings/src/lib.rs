@@ -4,12 +4,17 @@
 //! no sense is as if it were not there, and `Desktop::problems` says so.
 
 mod file;
+pub mod panels;
+pub mod shortcuts;
 mod watch;
 
 use std::path::{Path, PathBuf};
 
 pub use file::{Problem, Settings, directory};
 pub use watch::Watcher;
+
+use panels::{Panel, Part, SECTIONS};
+use shortcuts::{Action, Combination, MOST_WORKSPACES, Shortcuts};
 
 /// All there is, for people who write the file themselves. Everything is as it is without the file.
 pub const TEMPLATE: &str = "\
@@ -20,6 +25,7 @@ pub const TEMPLATE: &str = "\
 # style = dark            # or light
 # accent = \"#4c8dff\"
 # text-size = 14          # everything grows with it
+# font = Inter            # see the settings program for others
 
 [background]
 # colors = \"#2b3a55, #151b29\"
@@ -30,6 +36,11 @@ pub const TEMPLATE: &str = "\
 # height = 44
 # floating = no
 # programs = \"org.mozilla.firefox-esr, terminal, files, settings\"
+# parts = \"launcher, programs, space, workspaces, network, sound, clock, power\"
+
+[panel 2]
+# shown = no              # and [panel 3], both with the same values as the first
+# parts = \"title, space, processor, memory, clock\"
 
 [clock]
 # seconds = no
@@ -45,9 +56,23 @@ pub const TEMPLATE: &str = "\
 # layout = es             # as in `loadkeys`; without it, that of the consoles
 # repeat-delay = 400      # milliseconds until a key repeats
 # repeat-rate = 30        # how often in a second, or 0 for never
+# sticky = no             # Shift, Ctrl, and Alt stay for the next key
+
+[windows]
+# tiled = no              # or yes: they share the screen, until Super+T
+# gap = 8                 # between those that share it
+# workspaces = 4          # up to 9
+
+[shortcuts]
+# super+e = \"run files\"  # or any other command
+# super+q = none          # programs get these keys
+#   close, next-window, left, right, up, down, tile, larger, smaller, zoom-in, zoom-out,
+#   lock, log-out, terminal, screenshot, screenshot-all, screenshot-window, workspace-1, move-to-1,
+#   previous-workspace, next-workspace, move-to-previous, move-to-next
 
 [terminal]
 # text-size = 15
+# font = \"JetBrains Mono\"
 
 [messages]
 # quiet = no              # or only important ones
@@ -84,6 +109,9 @@ pub struct Desktop {
     /// For what is chosen or important, as red, green, and blue.
     pub accent: u32,
     pub text_size: f32,
+    /// The names of families. Without one, the desktop has its own.
+    pub font: Option<String>,
+    pub terminal_font: Option<String>,
     pub background: Background,
     /// The middle button of the mouse and the wheel stay as they are, and content follows the wheel.
     pub has_natural_scrolling: bool,
@@ -95,12 +123,14 @@ pub struct Desktop {
     pub repeat_delay: i32,
     /// How often it repeats in a second, or 0 for never.
     pub repeat_rate: i32,
-    pub panel_side: Side,
-    pub panel_height: i32,
-    /// It does not touch the edges of the screen.
-    pub is_panel_floating: bool,
-    /// Programs that can be started from the panel, by the names of their files.
-    pub panel_programs: Vec<String>,
+    /// Shift and the like count for the next key when they are pressed alone.
+    pub has_sticky_keys: bool,
+    pub is_tiled: bool,
+    /// Between windows that arrange themselves.
+    pub gap: i32,
+    pub workspaces: usize,
+    pub shortcuts: Shortcuts,
+    pub panels: [Panel; SECTIONS.len()],
     pub has_seconds: bool,
     pub has_24_hours: bool,
     pub terminal_text_size: f32,
@@ -117,18 +147,20 @@ impl Default for Desktop {
             is_dark: true,
             accent: 0x4c_8d_ff,
             text_size: 14.0,
+            font: None,
+            terminal_font: None,
             background: Background::Colors(0x2b_3a_55, 0x15_1b_29),
             has_natural_scrolling: false,
             language: None,
             keyboard_layout: None,
             repeat_delay: 400,
             repeat_rate: 30,
-            panel_side: Side::Bottom,
-            panel_height: 44,
-            is_panel_floating: false,
-            panel_programs: ["org.mozilla.firefox-esr", "terminal", "files", "settings"]
-                .map(String::from)
-                .into(),
+            has_sticky_keys: false,
+            is_tiled: false,
+            gap: 8,
+            workspaces: 4,
+            shortcuts: shortcuts::usual(),
+            panels: std::array::from_fn(Panel::usual),
             has_seconds: false,
             has_24_hours: true,
             terminal_text_size: 15.0,
@@ -243,17 +275,64 @@ impl Desktop {
                     put(&mut self.repeat_delay, between(value, 100, 2000))
                 }
                 ("keyboard", "repeat-rate") => put(&mut self.repeat_rate, between(value, 0, 100)),
-                ("panel", "side") => put(
-                    &mut self.panel_side,
-                    match value {
-                        "top" => Some(Side::Top),
-                        "bottom" => Some(Side::Bottom),
-                        _ => None,
-                    },
-                ),
-                ("panel", "height") => put(&mut self.panel_height, between(value, 24, 96)),
-                ("panel", "floating") => put(&mut self.is_panel_floating, is_on(value)),
-                ("panel", "programs") => put(&mut self.panel_programs, Some(list(value))),
+                ("appearance", "font") => {
+                    self.font = Some(value.to_string()).filter(|name| !name.is_empty());
+                    true
+                }
+                ("terminal", "font") => {
+                    self.terminal_font = Some(value.to_string()).filter(|name| !name.is_empty());
+                    true
+                }
+                ("keyboard", "sticky") => put(&mut self.has_sticky_keys, is_on(value)),
+                ("windows", "tiled") => put(&mut self.is_tiled, is_on(value)),
+                ("windows", "gap") => put(&mut self.gap, between(value, 0, 64)),
+                ("windows", "workspaces") => {
+                    put(&mut self.workspaces, between(value, 1, MOST_WORKSPACES))
+                }
+                ("shortcuts", keys) => match Combination::parse(keys) {
+                    Some(keys) => {
+                        let action = Action::parse(value);
+                        let is_known = action.is_some();
+                        self.shortcuts.extend(action.map(|action| (keys, action)));
+                        is_known
+                    }
+                    None => {
+                        self.problems.push(Problem {
+                            line,
+                            text: format!("`{keys}` is no combination of keys"),
+                        });
+                        continue;
+                    }
+                },
+                (section, name) if SECTIONS.contains(&section) => {
+                    let number = SECTIONS.iter().position(|it| *it == section);
+                    let panel = &mut self.panels[number.unwrap_or(0)];
+                    match name {
+                        "shown" => put(&mut panel.is_shown, is_on(value)),
+                        "side" => put(
+                            &mut panel.side,
+                            match value {
+                                "top" => Some(Side::Top),
+                                "bottom" => Some(Side::Bottom),
+                                _ => None,
+                            },
+                        ),
+                        "height" => put(&mut panel.height, between(value, 24, 96)),
+                        "floating" => put(&mut panel.is_floating, is_on(value)),
+                        "programs" => {
+                            panel.programs = list(value);
+                            true
+                        }
+                        "parts" => put(&mut panel.parts, Part::list(value)),
+                        _ => {
+                            self.problems.push(Problem {
+                                line,
+                                text: format!("there is no `{name}` in [{section}]"),
+                            });
+                            continue;
+                        }
+                    }
+                }
                 ("clock", "seconds") => put(&mut self.has_seconds, is_on(value)),
                 ("clock", "24-hours") => put(&mut self.has_24_hours, is_on(value)),
                 ("terminal", "text-size") => {
@@ -293,11 +372,27 @@ mod tests {
         ));
         assert!(!desktop.is_dark && desktop.accent == 0xff8000);
         assert_eq!(desktop.background, Background::Colors(0, 0xffffff));
-        assert_eq!(desktop.panel_side, Side::Top);
-        assert_eq!(desktop.panel_programs, ["terminal", "files"]);
+        assert_eq!(desktop.panels[0].side, Side::Top);
+        assert_eq!(desktop.panels[0].programs, ["terminal", "files"]);
         assert_eq!(desktop.text_size, Desktop::default().text_size);
         let lines: Vec<usize> = desktop.problems.iter().map(|it| it.line).collect();
         assert_eq!(lines, [4, 9, 12]);
+    }
+
+    #[test]
+    fn panels_have_parts() {
+        let mut desktop = Desktop::default();
+        desktop.apply(&Settings::parse(
+            "[panel 2]\nshown = yes\nparts = \"clock, space, power\"\n[panel]\nparts = nothing\n",
+        ));
+        assert_eq!(desktop.problems.len(), 1);
+        assert_eq!(desktop.panels[0], Desktop::default().panels[0]);
+        let panel = &desktop.panels[1];
+        assert!(panel.is_shown && panel.side == Side::Top);
+        assert_eq!(panels::names(&panel.parts), "clock, space, power");
+        assert_eq!(panels::names(&panel.toggle(Part::Clock)), "space, power");
+        let more = panel.toggle(Part::Launcher);
+        assert_eq!(panels::names(&more), "launcher, clock, space, power");
     }
 
     #[test]
@@ -308,12 +403,12 @@ mod tests {
             .filter(|line| line.starts_with('[') || line.contains(" = "));
         let mut lines: Vec<&str> = lines.collect();
         lines.retain(|line| {
-            !["picture", "layout", "name"]
+            !["picture", "layout", "name", "super", "font"]
                 .iter()
                 .any(|it| line.starts_with(it))
         });
         let settings = Settings::parse(&lines.join("\n"));
-        assert_eq!(settings.values().count(), 16);
+        assert_eq!(settings.values().count(), 23);
         let mut desktop = Desktop::default();
         desktop.apply(&settings);
         assert_eq!(desktop, Desktop::default());

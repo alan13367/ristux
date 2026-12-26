@@ -15,6 +15,9 @@
 8080/tcp, or a service such as http
 8080/tcp, o un servicio como http
 
+A command, or a click below
+Una orden, o un clic abajo
+
 A few seconds left
 Quedan unos segundos
 
@@ -80,6 +83,12 @@ Apariencia
 
 April
 abril
+
+Arrange side by side
+Poner lado a lado
+
+Arrange windows side by side
+Poner las ventanas lado a lado
 
 Asks a few questions. Nothing is written before the last one.
 Hace unas preguntas. No se escribe nada antes de la última.
@@ -147,8 +156,14 @@ Elige otra contraseña nueva.
 Choose the language of the system.
 Elige el idioma del sistema.
 
+Clock
+Reloj
+
 Close
 Cerrar
+
+Close the window
+Cerrar la ventana
 
 Closes this window.
 Cierra esta ventana.
@@ -240,6 +255,9 @@ Hecho
 Downloads
 Descargas
 
+Each one has its own windows. The panel shows them if there are several.
+Cada uno tiene sus ventanas. El panel los muestra si hay varios.
+
 Each start asks for the passphrase. If you forget it, all is lost.
 Cada arranque pide la frase de paso. Si la olvidas, se pierde todo.
 
@@ -282,14 +300,23 @@ febrero
 Files
 Archivos
 
+Files in ~/.local/share/fonts are fonts, too
+Los archivos de ~/.local/share/fonts también sirven
+
 Find
 Buscar
 
 Firewall
 Cortafuegos
 
+First
+Primero
+
 Floating
 Flotante
+
+Font
+Tipo de letra
 
 For when the new version does not do what it should. Your files stay as they are.
 Por si la versión nueva no hace lo que debe. Tus archivos se quedan como están.
@@ -299,6 +326,9 @@ Espacio libre en {}
 
 Friday
 viernes
+
+Full size, or forward
+Tamaño completo, o adelante
 
 Get the new version of the system
 Obtener la versión nueva del sistema
@@ -381,6 +411,15 @@ Teclado
 Language
 Idioma
 
+Larger window
+Ventana más grande
+
+Launcher
+Lanzador
+
+Left half, or forward
+Mitad izquierda, o adelante
+
 Let others reach {}
 Dejar que otros lleguen a {}
 
@@ -392,6 +431,9 @@ Línea {} de los ajustes: {}
 
 Line {}, column {}
 Línea {}, columna {}
+
+Load of the processors
+Carga de los procesadores
 
 Lock
 Bloquear
@@ -416,6 +458,12 @@ Buscar actualizaciones
 
 Look now
 Buscar ahora
+
+Magnify it less
+Ampliarla menos
+
+Magnify the screen
+Ampliar la pantalla
 
 March
 marzo
@@ -468,8 +516,20 @@ Contraseña nueva
 New password again
 Contraseña nueva otra vez
 
+New shortcut
+Atajo nuevo
+
 New text
 Texto nuevo
+
+New windows share the screen. Super+T changes it for one workspace.
+Las ventanas nuevas comparten la pantalla. Super+T lo cambia en un espacio de trabajo.
+
+Next window
+Ventana siguiente
+
+Next workspace
+Espacio de trabajo siguiente
 
 No disk is large enough.
 Ningún disco es lo bastante grande.
@@ -537,6 +597,9 @@ Abrir un archivo
 Open a link
 Abrir un enlace
 
+Open a terminal
+Abrir un terminal
+
 Open files
 Abrir archivos
 
@@ -554,6 +617,12 @@ Otros
 
 Others only reach what is listed here. What this computer asks for always works.
 Otros solo llegan a lo que aparece aquí. Lo que pide este ordenador siempre funciona.
+
+Own size, minimize, or back
+Su tamaño, minimizar, o atrás
+
+Panel
+Panel
 
 Panel and clock
 Panel y reloj
@@ -579,8 +648,14 @@ Pegar
 Path of a PNG or JPEG file
 Ruta de un archivo PNG o JPEG
 
+Picture of a part of the screen
+Captura de una parte de la pantalla
+
 Picture of the screen
 Captura de pantalla
+
+Picture of the window
+Captura de la ventana
 
 Pictures
 Imágenes
@@ -588,8 +663,14 @@ Imágenes
 Player
 Música
 
+Previous workspace
+Espacio de trabajo anterior
+
 Processor
 Procesador
+
+Programs
+Programas
 
 Projects
 Proyectos
@@ -626,6 +707,9 @@ Replaced {}
 
 Restart
 Reiniciar
+
+Right half, or back
+Mitad derecha, o atrás
 
 Ristux has no driver yet for what is marked below. The rest works.
 Ristux aún no tiene controlador para lo que está marcado abajo. El resto funciona.
@@ -681,6 +765,9 @@ Busca una ciudad
 Search programs, or type a command
 Busca programas, o escribe un comando
 
+Second
+Segundo
+
 Seconds
 Segundos
 
@@ -702,8 +789,20 @@ Preparando tu cuenta
 Settings
 Ajustes
 
+Shift, Ctrl, and Alt wait for the next key. Pressed twice, they stay.
+Mayús, Ctrl y Alt esperan a la tecla siguiente. Pulsadas dos veces, se quedan.
+
+Shortcuts
+Atajos
+
 Should the disk be encrypted?
 ¿Cifrar el disco?
+
+Show a workspace
+Mostrar un espacio de trabajo
+
+Shown
+Visible
 
 Side of the screen
 Lado de la pantalla
@@ -713,6 +812,9 @@ Tamaño
 
 Size of the text
 Tamaño del texto
+
+Smaller window
+Ventana más pequeña
 
 Somebody else
 Otra persona
@@ -726,8 +828,14 @@ Todavía hay otra cosa en marcha
 Sound
 Sonido
 
+Space between them
+Espacio entre ellas
+
 Starts the computer again
 Vuelve a arrancar el ordenador
+
+Sticky keys
+Teclas especiales
 
 Storage
 Almacenamiento
@@ -749,6 +857,15 @@ Tab ↑ ↓ mover   Intro sigue
 
 Take the time from the network
 Tomar la hora de la red
+
+Take the window there
+Llevar la ventana allí
+
+Take the window to the next one
+Llevar la ventana al siguiente
+
+Take the window to the previous one
+Llevar la ventana al anterior
 
 Terminal
 Terminal
@@ -864,6 +981,9 @@ Aquí no hay nada
 They will not be in the trash.
 No estarán en la papelera.
 
+Third
+Tercero
+
 This account has expired.
 Esta cuenta ha caducado.
 
@@ -905,6 +1025,9 @@ Hora de la red
 
 Time zone
 Zona horaria
+
+Title of the window
+Título de la ventana
 
 Too small: Ristux needs {}
 Demasiado pequeño: Ristux necesita {}
@@ -996,6 +1119,9 @@ Usar este idioma para todos
 Use this layout for everybody
 Usar esta distribución para todos
 
+Used memory
+Memoria usada
+
 User
 Usuario
 
@@ -1047,11 +1173,17 @@ Quien tenga el disco puede leer todos los archivos.
 Who will use this computer?
 ¿Quién va a usar este ordenador?
 
+Windows
+Ventanas
+
 Windows, a panel, and a mouse.
 Ventanas, un panel y un ratón.
 
 With files of their own
 Con sus propios archivos
+
+Workspaces
+Espacios de trabajo
 
 Write over `{}`?
 ¿Escribir encima de «{}»?

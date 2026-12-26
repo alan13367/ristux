@@ -21,7 +21,7 @@ use wayland_server::{
 use ristux_keyboard::Layout;
 
 use crate::{
-    desktop::{Desktop, Shot},
+    desktop::Desktop,
     devices::Input,
     geometry::{Point, Rect},
     keymap,
@@ -47,22 +47,7 @@ const BOTTOM: u32 = 2;
 const ON_LEFT: u32 = 4;
 const ON_RIGHT: u32 = 8;
 
-const KEY_Q: u16 = 16;
-const KEY_TAB: u16 = 15;
-const KEY_BACKSPACE: u16 = 14;
-const KEY_T: u16 = 20;
 const KEY_ESCAPE: u16 = 1;
-const KEY_ENTER: u16 = 28;
-const KEY_L: u16 = 38;
-const KEY_S: u16 = 31;
-const KEY_PRINT: u16 = 99;
-/// Old keyboards have another number for it while Alt is held.
-const KEY_PRINT_WITH_ALT: u16 = 84;
-const KEY_F4: u16 = 62;
-const KEY_UP: u16 = 103;
-const KEY_LEFT: u16 = 105;
-const KEY_RIGHT: u16 = 106;
-const KEY_DOWN: u16 = 108;
 
 pub const SHIFT: u32 = 1;
 const CAPS: u32 = 2;
@@ -147,8 +132,12 @@ pub struct Keyboard {
     used: Vec<u16>,
     locked: u32,
     sent: (u32, u32),
-    /// Nothing else happened since this key was pressed, so it opens the launcher.
-    is_super_alone: bool,
+    /// Nothing else happened since this key was pressed. So Super opens the launcher, and others
+    /// may stay for the next key.
+    alone: Option<u16>,
+    /// Those that count for the next key, and those that count until they are pressed again.
+    waiting: u32,
+    kept: u32,
 }
 
 impl Pointer {
@@ -236,7 +225,9 @@ impl Keyboard {
             // As on the consoles.
             locked: NUM,
             sent: (0, NUM),
-            is_super_alone: false,
+            alone: None,
+            waiting: 0,
+            kept: 0,
         }
     }
 
@@ -248,7 +239,24 @@ impl Keyboard {
     }
 
     pub fn pressed(&self) -> u32 {
-        self.held.iter().fold(0, |all, code| all | modifier(*code))
+        let held = self.held.iter().fold(0, |all, code| all | modifier(*code));
+        held | self.waiting | self.kept
+    }
+
+    pub fn layout(&self) -> &str {
+        &self.layout
+    }
+
+    /// A key like Shift was pressed alone: it waits for the next key, then stays, and then goes.
+    fn stick(&mut self, modifier: u32) {
+        if self.kept & modifier != 0 {
+            self.kept &= !modifier;
+        } else if self.waiting & modifier != 0 {
+            self.waiting &= !modifier;
+            self.kept |= modifier;
+        } else {
+            self.waiting |= modifier;
+        }
     }
 }
 
@@ -277,6 +285,10 @@ impl Desktop {
         }
         for keyboard in &self.keyboard.resources {
             self.tell_repeat(keyboard);
+        }
+        if !self.settings.has_sticky_keys {
+            (self.keyboard.waiting, self.keyboard.kept) = (0, 0);
+            self.tell_modifiers();
         }
     }
 
@@ -490,7 +502,7 @@ impl Desktop {
 
     fn button(&mut self, time: u32, code: u16, is_pressed: bool) {
         let is_first = self.pointer.held.is_empty();
-        self.keyboard.is_super_alone = false;
+        self.keyboard.alone = None;
         if is_pressed {
             self.pointer.held.push(code);
         } else {
@@ -512,6 +524,8 @@ impl Desktop {
             });
         }
         if self.pointer.held.is_empty() {
+            self.keyboard.waiting = 0;
+            self.tell_modifiers();
             let pressed = self.pointer.pressed.take();
             self.end_drag();
             self.look_below_pointer();
@@ -629,6 +643,12 @@ impl Desktop {
             return;
         }
         let large = self.area(key);
+        // While it moves, it does not share the screen.
+        self.pointer.drag = Drag::Move {
+            key,
+            at: from - large.place(),
+            start: large.place(),
+        };
         self.change_size(key, Size::Normal);
         let Some(shell) = self.shells.get(&key) else {
             self.pointer.drag = Drag::None;
@@ -647,6 +667,9 @@ impl Desktop {
 
     /// A window that is left at an edge of the screen fills it, or its half.
     fn drop_at_edge(&mut self, key: Key, start: Point) {
+        if self.is_tile(key) {
+            return self.drop_tile(key);
+        }
         let Some(size) = self.size_at_edge() else {
             return;
         };
@@ -675,6 +698,9 @@ impl Desktop {
             return None;
         };
         let is_moved = self.shells.get(&key).is_some_and(|it| it.place != start);
+        if let Some((_, tile)) = self.tile_below_pointer(key).filter(|_| is_moved) {
+            return Some(tile);
+        }
         let size = self.size_at_edge().filter(|_| is_moved);
         size.and_then(|size| self.room(size))
     }
@@ -723,6 +749,21 @@ impl Desktop {
             Drag::Resize { key, .. } => self.configure(key),
             Drag::Move { key, start, .. } => self.drop_at_edge(key, start),
             Drag::Pull(..) | Drag::None => {}
+        }
+    }
+
+    /// The window that the mouse moves now.
+    pub fn moved_window(&self) -> Option<Key> {
+        match self.pointer.drag {
+            Drag::Move { key, .. } => Some(key),
+            _ => None,
+        }
+    }
+
+    /// The mouse no longer moves or resizes anything.
+    pub fn let_go(&mut self) {
+        if let Drag::Resize { key, .. } = std::mem::take(&mut self.pointer.drag) {
+            self.configure(key);
         }
     }
 
@@ -843,11 +884,16 @@ impl Desktop {
 
     fn key(&mut self, time: u32, code: u16, is_pressed: bool) {
         let keyboard = &mut self.keyboard;
-        let is_super = modifier(code) == SUPER;
-        if !is_pressed && is_super && keyboard.is_super_alone {
-            self.wants_launcher = !self.is_locked;
+        let own = modifier(code);
+        if !is_pressed && keyboard.alone == Some(code) {
+            if own == SUPER {
+                self.wants_launcher = !self.is_locked;
+            } else if self.settings.has_sticky_keys {
+                keyboard.stick(own);
+            }
         }
-        keyboard.is_super_alone = is_pressed && is_super && keyboard.held.is_empty();
+        let is_alone = is_pressed && own != 0 && keyboard.held.is_empty();
+        keyboard.alone = is_alone.then_some(code);
         if is_pressed {
             keyboard.held.push(code);
             keyboard.locked ^= match code {
@@ -862,89 +908,47 @@ impl Desktop {
         self.choose_action();
         let keyboard = &mut self.keyboard;
         keyboard.used.retain(|used| *used != code);
-        if is_pressed && self.shortcut(code) {
+        if is_pressed
+            && ((code == KEY_ESCAPE && !self.is_locked && self.cancel_pull())
+                || self.shortcut(code))
+        {
             self.keyboard.used.push(code);
+            self.keyboard.waiting = 0;
+            self.tell_modifiers();
+            return;
+        }
+        let serial = self.new_serial();
+        let state = if is_pressed {
+            KeyState::Pressed
+        } else {
+            KeyState::Released
+        };
+        let surface = self.keyboard.focus.and_then(|key| self.surfaces.get(&key));
+        if let Some(surface) = surface.filter(|_| !was_used) {
+            for keyboard in of_same_client(&self.keyboard.resources, &surface.resource) {
+                keyboard.key(serial, time, code.into(), state);
+            }
+        }
+        if is_pressed && own == 0 {
+            self.keyboard.waiting = 0;
+        }
+        self.tell_modifiers();
+    }
+
+    /// Tells the program that has the keyboard which keys like Shift count now.
+    fn tell_modifiers(&mut self) {
+        let modifiers = (self.keyboard.pressed(), self.keyboard.locked);
+        if modifiers == self.keyboard.sent {
             return;
         }
         let serial = self.new_serial();
         let Some(surface) = self.keyboard.focus.and_then(|key| self.surfaces.get(&key)) else {
             return;
         };
-        let state = if is_pressed {
-            KeyState::Pressed
-        } else {
-            KeyState::Released
-        };
-        let modifiers = (self.keyboard.pressed(), self.keyboard.locked);
         for keyboard in of_same_client(&self.keyboard.resources, &surface.resource) {
-            if !was_used {
-                keyboard.key(serial, time, code.into(), state);
-            }
-            if modifiers != self.keyboard.sent {
-                keyboard.modifiers(serial, modifiers.0, 0, modifiers.1, 0);
-            }
+            keyboard.modifiers(serial, modifiers.0, 0, modifiers.1, 0);
         }
         self.keyboard.sent = modifiers;
-    }
-
-    /// Does what a combination of keys stands for, and returns whether it does.
-    /// The Super key with an arrow. The one back takes a window to its own size first.
-    fn arrange(&mut self, key: Key, code: u16) {
-        let Some(size) = self.window(key).map(|window| window.size) else {
-            return;
-        };
-        let size = match (code, size) {
-            (KEY_DOWN, Size::Normal) => return self.minimize(key),
-            (KEY_DOWN, _) | (KEY_LEFT, Size::RightHalf) | (KEY_RIGHT, Size::LeftHalf) => {
-                Size::Normal
-            }
-            (KEY_LEFT, _) => Size::LeftHalf,
-            (KEY_RIGHT, _) => Size::RightHalf,
-            _ => Size::Maximized,
-        };
-        self.change_size(key, size);
-    }
-
-    fn shortcut(&mut self, code: u16) -> bool {
-        if self.is_locked {
-            return false;
-        }
-        if code == KEY_ESCAPE && self.cancel_pull() {
-            return true;
-        }
-        let active = self.keyboard_window();
-        match (self.keyboard.pressed(), code) {
-            (ALT, KEY_F4) | (SUPER, KEY_Q) => {
-                if let Some(window) = active.and_then(|key| self.window(key)) {
-                    window.close();
-                }
-            }
-            // The one that was in front longest ago comes next.
-            (ALT | SUPER, KEY_TAB) => {
-                self.close_popups(None);
-                if let Some(next) = self.stack.first().copied() {
-                    self.activate(next);
-                }
-            }
-            (SUPER, KEY_LEFT | KEY_RIGHT | KEY_UP | KEY_DOWN) => {
-                self.close_popups(None);
-                if let Some(key) = active {
-                    self.arrange(key, code);
-                }
-            }
-            (SUPER, KEY_L) => self.wants_lock = true,
-            (0, KEY_PRINT) => self.wants_shot = Some(Shot::Part),
-            (modifiers, KEY_S) if modifiers == SUPER | SHIFT => {
-                self.wants_shot = Some(Shot::Part);
-            }
-            (SHIFT, KEY_PRINT) => self.wants_shot = Some(Shot::Screen),
-            (ALT, KEY_PRINT | KEY_PRINT_WITH_ALT) => self.wants_shot = Some(Shot::Window),
-            (modifiers, KEY_BACKSPACE) if modifiers == CTRL | ALT => self.is_over = true,
-            (modifiers, KEY_T) if modifiers == CTRL | ALT => self.wants_terminal = true,
-            (SUPER, KEY_ENTER) => self.wants_terminal = true,
-            _ => return false,
-        }
-        true
     }
 
     /// Whether the pointer is on something of the program that this belongs to.

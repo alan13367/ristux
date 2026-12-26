@@ -102,7 +102,8 @@ impl App {
     fn new(wishes: Wishes) -> Result<Self, Box<dyn Error>> {
         let settings = Desktop::read();
         ristux_language::choose(settings.language.as_deref());
-        let view = View::new(Fonts::default(), settings.terminal_text_size);
+        let mut view = View::new(Fonts::default(), settings.terminal_text_size);
+        view.choose_font(settings.terminal_font.as_deref());
         let name = wishes.title.as_deref().unwrap_or(tr!("Terminal"));
         let window = Window::new(&Options {
             title: name,
@@ -180,6 +181,12 @@ impl App {
         let before = self.settings.terminal_text_size;
         self.settings = Desktop::read();
         ristux_language::choose(self.settings.language.as_deref());
+        if self
+            .view
+            .choose_font(self.settings.terminal_font.as_deref())
+        {
+            self.resize()?;
+        }
         // Who has chosen another size for this window keeps it.
         if self.view.size == before && self.settings.terminal_text_size != before {
             self.zoom(self.settings.terminal_text_size - before)?;

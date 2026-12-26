@@ -42,6 +42,7 @@ use wayland_client::{
         wl_surface::WlSurface,
     },
 };
+use wayland_protocols::ext::workspace::v1::client::ext_workspace_manager_v1::ExtWorkspaceManagerV1;
 use wayland_protocols::{
     wp::{
         cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
@@ -64,7 +65,7 @@ use wayland_protocols_wlr::{
 
 pub use clipboard::{Dropped, Selection, Things, Wish};
 use events::State;
-pub use others::{Action, Other};
+pub use others::{Action, Other, Workspace};
 pub use system::Watch;
 pub use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 
@@ -359,6 +360,15 @@ impl Window {
         self.state.known_others().cloned().collect()
     }
 
+    /// The workspaces that a panel shows, in their order.
+    pub fn workspaces(&self) -> Vec<Workspace> {
+        self.state.workspaces.clone()
+    }
+
+    pub fn show_workspace(&self, workspace: &Workspace) {
+        workspace.show(&self.state);
+    }
+
     pub fn act(&self, other: &Other, action: Action) {
         other.act(action, &self.seat);
     }
@@ -589,6 +599,7 @@ impl Globals {
         }
         // They tell of the screen and of all windows from now on.
         let _: Option<WlOutput> = bind!("wl_output", 2);
+        let _: Option<ExtWorkspaceManagerV1> = bind!("ext_workspace_manager_v1", 1);
         let _: Option<ZwlrForeignToplevelManagerV1> = bind!("zwlr_foreign_toplevel_manager_v1", 3);
         Ok(Self {
             compositor: bind!("wl_compositor", 5, needed),

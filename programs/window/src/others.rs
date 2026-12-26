@@ -10,7 +10,29 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     zwlr_foreign_toplevel_manager_v1::{self as manager, ZwlrForeignToplevelManagerV1 as Manager},
 };
 
+use wayland_protocols::ext::workspace::v1::client::{
+    ext_workspace_group_handle_v1::{self as group, ExtWorkspaceGroupHandleV1 as Group},
+    ext_workspace_handle_v1::{self as space, ExtWorkspaceHandleV1 as Space},
+    ext_workspace_manager_v1::{self as spaces, ExtWorkspaceManagerV1 as Spaces},
+};
+
 use crate::{Event, State};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Workspace {
+    handle: Space,
+    pub name: String,
+    pub is_active: bool,
+}
+
+impl Workspace {
+    pub(crate) fn show(&self, state: &State) {
+        self.handle.activate();
+        if let Some(manager) = &state.workspace_manager {
+            manager.commit();
+        }
+    }
+}
 
 /// A window, maybe of another program.
 #[derive(Clone, Debug, PartialEq)]
@@ -118,6 +140,76 @@ impl Dispatch<Handle, ()> for State {
                 handle.destroy();
                 state.others.remove(number);
                 state.events.push_back(Event::Others);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<Spaces, ()> for State {
+    fn event(
+        state: &mut Self,
+        manager: &Spaces,
+        event: spaces::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            spaces::Event::Workspace { workspace } => {
+                state.workspace_manager = Some(manager.clone());
+                state.workspaces.push(Workspace {
+                    handle: workspace,
+                    name: String::new(),
+                    is_active: false,
+                });
+            }
+            spaces::Event::Done => state.events.push_back(Event::Others),
+            _ => {}
+        }
+    }
+
+    event_created_child!(State, Spaces, [
+        spaces::EVT_WORKSPACE_GROUP_OPCODE => (Group, ()),
+        spaces::EVT_WORKSPACE_OPCODE => (Space, ()),
+    ]);
+}
+
+impl Dispatch<Group, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &Group,
+        _: group::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<Space, ()> for State {
+    fn event(
+        state: &mut Self,
+        handle: &Space,
+        event: space::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(at) = state.workspaces.iter().position(|it| it.handle == *handle) else {
+            return;
+        };
+        match event {
+            space::Event::Name { name } => state.workspaces[at].name = name,
+            space::Event::State { state: now } => {
+                let is_active = now
+                    .into_result()
+                    .is_ok_and(|now| now.contains(space::State::Active));
+                state.workspaces[at].is_active = is_active;
+            }
+            space::Event::Removed => {
+                handle.destroy();
+                state.workspaces.remove(at);
             }
             _ => {}
         }

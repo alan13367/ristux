@@ -59,6 +59,8 @@ pub enum Size {
     Fullscreen,
     LeftHalf,
     RightHalf,
+    /// It shares the workspace with others.
+    Tiled,
 }
 
 pub struct Window {
@@ -78,7 +80,11 @@ pub struct Window {
     smallest: (i32, i32),
     largest: (i32, i32),
     pub is_minimized: bool,
-    parent: Option<Key>,
+    /// The workspace, from 0.
+    pub space: usize,
+    /// Its place, together with the title, while it shares the workspace.
+    pub tile: Rect,
+    pub parent: Option<Key>,
     /// The corner that stays where it is while the size changes: the right side, and the bottom.
     pub anchor: (Option<i32>, Option<i32>),
 }
@@ -241,6 +247,12 @@ impl Window {
         )
     }
 
+    /// Dialogs stay above, and so do windows that have only one size.
+    pub fn can_be_tile(&self) -> bool {
+        let is_fixed = self.largest.0 > 0 && self.largest == self.smallest;
+        self.parent.is_none() && !is_fixed
+    }
+
     pub fn close(&self) {
         self.resource.close();
     }
@@ -344,7 +356,7 @@ impl Desktop {
 
     /// Gives a large window all of its room again.
     pub fn place_again(&mut self, key: Key) {
-        let room = self.window(key).and_then(|window| self.room(window.size));
+        let room = self.room_of(key, self.window(key).map(|it| it.size));
         let Some((shell, room)) = self.shells.get_mut(&key).zip(room) else {
             return;
         };
@@ -354,12 +366,19 @@ impl Desktop {
         }
     }
 
+    fn room_of(&self, key: Key, size: Option<Size>) -> Option<Rect> {
+        match size? {
+            Size::Tiled => self.window(key).map(|window| window.tile),
+            size => self.room(size),
+        }
+    }
+
     /// The place of a window that does not choose it itself, together with its title.
     pub fn room(&self, size: Size) -> Option<Rect> {
         let work = self.work;
         let left = work.width / 2;
         Some(match size {
-            Size::Normal => return None,
+            Size::Normal | Size::Tiled => return None,
             Size::Maximized => work,
             Size::Fullscreen => Rect::at(Point::default(), self.size),
             Size::LeftHalf => Rect::new(work.x, work.y, left, work.height),
@@ -391,7 +410,7 @@ impl Desktop {
             return;
         };
         // The sides that touch something, for programs that would draw a shadow there.
-        let is_half = matches!(window.size, Size::LeftHalf | Size::RightHalf)
+        let is_half = matches!(window.size, Size::LeftHalf | Size::RightHalf | Size::Tiled)
             && window.resource.version() >= 2;
         let states = [
             (is_half, State::TiledTop),
@@ -468,7 +487,14 @@ impl Desktop {
     fn show_shell(&mut self, key: Key) {
         let geometry = self.geometry(key);
         let work = self.work;
-        let room = self.window(key).and_then(|window| self.room(window.size));
+        let room = self.room_of(key, self.window(key).map(|it| it.size));
+        // Dialogs come where their window is.
+        let parent = self.window(key).and_then(|window| window.parent);
+        let space = parent.and_then(|parent| self.window(parent));
+        let space = space.map_or(self.spaces.current, |parent| parent.space);
+        if let Some(window) = self.window_mut(key) {
+            window.space = space;
+        }
         let count = self.stack.len() as i32;
         let Some(shell) = self.shells.get_mut(&key) else {
             return;
@@ -493,7 +519,10 @@ impl Desktop {
                 Some(room) => shell.place = room.place() + Point::new(0, title),
             }
             self.stack.push(key);
-            self.activate(key);
+            // Nothing takes the user to another workspace unasked.
+            if space == self.spaces.current {
+                self.activate(key);
+            }
         } else {
             self.popups.push(key);
             if self.popup(key).is_some_and(|popup| popup.has_grab) {
@@ -528,17 +557,13 @@ impl Desktop {
 
     /// The last window that the user sees.
     pub fn uppermost(&self) -> Option<Key> {
-        let is_visible = |key: &&Key| self.window(**key).is_some_and(|it| !it.is_minimized);
+        let is_visible = |key: &&Key| self.is_visible(**key);
         self.stack.iter().rev().find(is_visible).copied()
     }
 
-    /// Brings a window to the front, together with those that belong to it, and gives it the keys.
-    pub fn activate(&mut self, key: Key) {
-        if let Some(window) = self.window_mut(key) {
-            window.is_minimized = false;
-        }
+    /// A window and those that belong to it, from the bottom to the top.
+    pub fn family(&self, key: Key) -> Vec<Key> {
         let mut front = vec![key];
-        // Dialogs stay above their window.
         let mut at = 0;
         while at < front.len() {
             let parent = front[at];
@@ -549,6 +574,19 @@ impl Desktop {
             front.extend(children.collect::<Vec<_>>());
             at += 1;
         }
+        front
+    }
+
+    /// Brings a window to the front, together with those that belong to it, and gives it the keys.
+    pub fn activate(&mut self, key: Key) {
+        if let Some(window) = self.window_mut(key) {
+            window.is_minimized = false;
+        }
+        if let Some(space) = self.window(key).map(|window| window.space) {
+            self.show_space(space);
+        }
+        // Dialogs stay above their window.
+        let mut front = self.family(key);
         self.stack.retain(|other| !front.contains(other));
         self.stack.append(&mut front);
         self.focus_keyboard(Some(key));
@@ -577,7 +615,12 @@ impl Desktop {
     }
 
     pub fn change_size(&mut self, key: Key, size: Size) {
-        let (area, room) = (self.area(key), self.room(size));
+        let size = if size == Size::Normal && self.is_tile(key) {
+            Size::Tiled
+        } else {
+            size
+        };
+        let (area, room) = (self.area(key), self.room_of(key, Some(size)));
         let Some(shell) = self.shells.get_mut(&key) else {
             return;
         };
@@ -837,6 +880,8 @@ impl Dispatch<XdgSurface, Key> for Desktop {
                         smallest: (0, 0),
                         largest: (0, 0),
                         is_minimized: false,
+                        space: 0,
+                        tile: Rect::default(),
                         parent: None,
                         anchor: (None, None),
                     });

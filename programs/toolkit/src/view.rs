@@ -18,6 +18,7 @@ use ristux_drawing::{
 };
 
 use ristux_highlight::Kind as Code;
+use ristux_settings::Desktop;
 
 use crate::{
     document::{Document, Place, width_from},
@@ -262,6 +263,14 @@ impl Drawer {
             texts: Texts::default(),
             items: Vec::new(),
             last: None,
+        }
+    }
+
+    pub fn choose_fonts(&mut self, desktop: &Desktop) {
+        let (text, mono) = (desktop.font.as_deref(), desktop.terminal_font.as_deref());
+        if self.fonts.choose(text, mono) {
+            self.texts = Texts::default();
+            self.last = None;
         }
     }
 

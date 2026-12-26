@@ -203,6 +203,48 @@ impl Network {
     }
 }
 
+/// How busy the processors are.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Load {
+    /// The time that they worked, and all of it, when this was read last.
+    last: (u64, u64),
+    pub share: f32,
+}
+
+impl Load {
+    pub fn read(&mut self) {
+        let text = fs::read_to_string("/proc/stat").unwrap_or_default();
+        let line = text.lines().next().unwrap_or_default();
+        let times: Vec<u64> = line
+            .split_whitespace()
+            .skip(1)
+            .filter_map(|it| it.parse().ok())
+            .collect();
+        let all: u64 = times.iter().sum();
+        // The time without work, and that of waiting for disks.
+        let idle: u64 = times.iter().skip(3).take(2).sum();
+        let now = (all - idle, all);
+        let passed = now.1.saturating_sub(self.last.1);
+        if passed > 0 && self.last.1 > 0 {
+            self.share = now.0.saturating_sub(self.last.0) as f32 / passed as f32;
+        }
+        self.last = now;
+    }
+}
+
+/// How much of the memory is used, from 0 to 1.
+pub fn used_memory() -> f32 {
+    let text = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let find = |name: &str| {
+        let line = text.lines().find_map(|line| line.strip_prefix(name))?;
+        line.split_whitespace().next()?.parse::<f32>().ok()
+    };
+    match (find("MemTotal:"), find("MemAvailable:")) {
+        (Some(all), Some(free)) if all > 0.0 => (1.0 - free / all).clamp(0.0, 1.0),
+        _ => 0.0,
+    }
+}
+
 /// What `pkg` says about updates, and when it has said that. Nothing if there are none.
 pub fn updates() -> Option<(SystemTime, String)> {
     const PLACE: &str = "/run/updates";

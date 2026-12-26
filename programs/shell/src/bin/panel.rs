@@ -13,15 +13,18 @@ use ristux_shell::{
     ask, complain,
     notices::Notice,
     start,
-    status::{self, Network, Time, Volume, day_name, month, month_name, short},
+    status::{self, Load, Network, Time, Volume, day_name, month, month_name, short},
 };
 use ristux_toolkit::{
     Align, Element, Length, Program, column, icon, icon_button, keys, layers, line, row, run_panel,
-    settings::{Desktop, Side},
+    settings::{
+        Desktop, Side,
+        panels::{Panel as Look, Part, SECTIONS},
+    },
     slider, space, switch, text,
     theme::Paint,
     title,
-    window::{Action, Key, Keys, Layer, Other, Place, Window},
+    window::{Action, Key, Keys, Layer, Other, Place, Window, Workspace},
 };
 use ristux_volumes::{Volume as Stick, Watch};
 
@@ -43,6 +46,10 @@ enum Message {
     /// Starts it once more.
     Another(String),
     Others,
+    /// Shows a workspace, from 0.
+    Workspace(usize),
+    /// The one so many steps further.
+    Along(i32),
     Tick,
     Toggle(Menu),
     Close,
@@ -56,9 +63,15 @@ enum Message {
 }
 
 struct Panel {
+    /// Which one of several, from 0.
+    number: usize,
     settings: Desktop,
+    load: Load,
+    /// How much of the memory is used.
+    memory: f32,
     programs: Vec<Application>,
     windows: Vec<Other>,
+    workspaces: Vec<Workspace>,
     menu: Option<Menu>,
     time: Time,
     /// What the calendar shows.
@@ -73,15 +86,12 @@ struct Panel {
     sticks: Option<Vec<Stick>>,
 }
 
-fn panel_place(settings: &Desktop, screen: (i32, i32), has_menu: bool) -> Place {
+fn panel_place(settings: &Desktop, number: usize, screen: (i32, i32), has_menu: bool) -> Place {
+    let look = &settings.panels[number];
     let px = |length| ristux_toolkit::pixels(settings, length);
-    let height = px(settings.panel_height);
-    let free = if settings.is_panel_floating {
-        px(FREE)
-    } else {
-        0
-    };
-    let is_top = settings.panel_side == Side::Top;
+    let height = px(look.height);
+    let free = if look.is_floating { px(FREE) } else { 0 };
+    let is_top = look.side == Side::Top;
     // A menu gets all of the screen, so that a click beside it closes it.
     let own = if has_menu {
         (screen.1 - free).max(height)
@@ -124,25 +134,46 @@ fn stick_news(before: &[Stick], now: &[Stick]) -> Vec<(String, String, &'static 
 }
 
 impl Panel {
-    fn new() -> Self {
+    fn new(number: usize) -> Self {
         let time = Time::now();
         Self {
+            number,
             settings: Desktop::default(),
+            load: Load::default(),
+            memory: 0.0,
             programs: applications::with_hidden(),
             windows: Vec::new(),
+            workspaces: Vec::new(),
             menu: None,
             time,
             shown: (time.year, time.month),
             network: Network::read(),
             volume: Volume::read(),
             reminded: None,
-            watch: Watch::new().ok(),
+            watch: None,
             sticks: None,
         }
     }
 
+    fn look(&self) -> &Look {
+        &self.settings.panels[self.number]
+    }
+
+    /// Whether this one tells of sticks and updates. One of them is enough.
+    fn is_first(&self) -> bool {
+        let mut panels = self.settings.panels.iter();
+        panels.position(|it| it.is_shown) == Some(self.number)
+    }
+
+    fn shows(&self, part: Part) -> bool {
+        self.look().parts.contains(&part)
+    }
+
     /// Shows what is new, once in a session.
     fn remind(&mut self) {
+        if !self.is_first() {
+            return;
+        }
         let Some((time, body)) = status::updates() else {
             return;
         };
@@ -199,6 +230,7 @@ impl Panel {
         self.shown = (self.time.year, self.time.month);
         window.set_place(&panel_place(
             &self.settings,
+            self.number,
             window.screen(),
             menu.is_some(),
         ));
@@ -266,19 +298,65 @@ impl Panel {
         }
     }
 
-    fn bar(&self) -> Element<Message> {
-        let mut ids: Vec<&str> = self
-            .settings
-            .panel_programs
-            .iter()
-            .map(|it| &**it)
-            .collect();
+    /// One button for each workspace, if there are several.
+    fn pager(&self) -> Option<Element<Message>> {
+        let buttons = self.workspaces.iter().enumerate().map(|(index, it)| {
+            let label = text(it.name.clone()).text_size(12.0);
+            let label = match it.is_active {
+                true => label.paint(Paint::OnAccent),
+                false => label.paint(Paint::Dim),
+            };
+            let button = row([label])
+                .centered()
+                .size(22, 22)
+                .radius(6)
+                .name(&format!("workspace-{}", it.name))
+                .on_click(Message::Workspace(index))
+                .on_wheel(Message::Along);
+            match it.is_active {
+                true => button.fill(Paint::Accent),
+                false => button,
+            }
+        });
+        let pager = row(buttons).gap(2).height(Length::Fill).padding(0, 6);
+        (self.workspaces.len() > 1).then_some(pager)
+    }
+
+    fn programs(&self) -> Element<Message> {
+        let mut ids: Vec<&str> = self.look().programs.iter().map(|it| &**it).collect();
         ids.retain(|id| self.program(id).is_some() || self.windows.iter().any(|it| it.name == *id));
         for window in &self.windows {
             if !ids.contains(&&*window.name) {
                 ids.push(&window.name);
             }
         }
+        let buttons = ids.into_iter().map(|id| self.program_button(id));
+        row(buttons).gap(4).height(Length::Fill)
+    }
+
+    fn clock(&self) -> Element<Message> {
+        let settings = &self.settings;
+        let clock = self.time.clock(settings.has_24_hours, settings.has_seconds);
+        let day = short(day_name(self.time.weekday));
+        let name = short(month_name(self.time.month));
+        let date = format!("{day} {} {name}", self.time.day);
+        let clock = match self.look().height {
+            40.. => column([
+                title(clock).text_size(13.0),
+                text(date).text_size(11.0).paint(Paint::Dim),
+            ])
+            .centered(),
+            _ => row([title(clock), text(date).paint(Paint::Dim)]).gap(8),
+        };
+        row([clock])
+            .centered()
+            .height(Length::Fill)
+            .padding(0, 10)
+            .radius(9)
+            .on_click(Message::Toggle(Menu::Calendar))
+    }
+
+    fn part(&self, part: Part) -> Option<Element<Message>> {
         let small = |name: &str, message| {
             row([icon(name, 18)])
                 .centered()
@@ -287,57 +365,59 @@ impl Panel {
                 .radius(9)
                 .on_click(message)
         };
-        let launcher = row([icon("layout-grid", 22).paint(Paint::Accent)])
-            .centered()
-            .width(Length::Fixed(44))
-            .height(Length::Fill)
-            .radius(9)
-            .on_click(Message::Launcher);
-        let network = match self.network.is_online {
-            true => "ethernet-port",
-            false => "globe",
+        let share = |name: &str, share: f32| {
+            let label = text(format!("{:.0} %", share * 100.0)).width(Length::Fixed(38));
+            row([icon(name, 16), label])
+                .gap(6)
+                .centered()
+                .height(Length::Fill)
+                .padding(0, 6)
         };
-        let network = row([icon(network, 18)])
-            .centered()
-            .width(Length::Fixed(30))
-            .off(!self.network.is_online);
-        let volume = self.volume.map(|volume| {
-            small(volume.icon(), Message::Toggle(Menu::Sound)).on_wheel(|by| Message::Louder(-by))
-        });
-        let settings = &self.settings;
-        let clock = self.time.clock(settings.has_24_hours, settings.has_seconds);
-        let day = short(day_name(self.time.weekday));
-        let name = short(month_name(self.time.month));
-        let date = format!("{day} {} {name}", self.time.day);
-        let clock = match settings.panel_height {
-            40.. => column([
-                title(clock).text_size(13.0),
-                text(date).text_size(11.0).paint(Paint::Dim),
-            ])
-            .centered(),
-            _ => row([title(clock), text(date).paint(Paint::Dim)]).gap(8),
-        };
-        let clock = row([clock])
-            .centered()
-            .height(Length::Fill)
-            .padding(0, 10)
-            .radius(9)
-            .on_click(Message::Toggle(Menu::Calendar));
-        let power = small("power", Message::Toggle(Menu::Power));
+        Some(match part {
+            Part::Launcher => row([icon("layout-grid", 22).paint(Paint::Accent)])
+                .centered()
+                .width(Length::Fixed(44))
+                .height(Length::Fill)
+                .radius(9)
+                .on_click(Message::Launcher),
+            Part::Programs => self.programs(),
+            Part::Title => {
+                let active = self.windows.iter().find(|it| it.is_active);
+                let name = active.map_or_else(String::new, |it| it.title.clone());
+                row([text(name)]).height(Length::Fill).padding(0, 8)
+            }
+            Part::Space => space().wide(),
+            Part::Workspaces => self.pager()?,
+            Part::Processor => share("cpu", self.load.share),
+            Part::Memory => share("memory-stick", self.memory),
+            Part::Network => {
+                let network = match self.network.is_online {
+                    true => "ethernet-port",
+                    false => "globe",
+                };
+                row([icon(network, 18)])
+                    .centered()
+                    .width(Length::Fixed(30))
+                    .height(Length::Fill)
+                    .off(!self.network.is_online)
+            }
+            Part::Sound => small(self.volume?.icon(), Message::Toggle(Menu::Sound))
+                .on_wheel(|by| Message::Louder(-by)),
+            Part::Clock => self.clock(),
+            Part::Power => small("power", Message::Toggle(Menu::Power)),
+        })
+    }
 
-        let programs = ids.into_iter().map(|id| self.program_button(id));
-        let start = [launcher].into_iter().chain(programs);
-        let start = row(start).gap(4).height(Length::Fill);
-        let status = [Some(network), volume, Some(clock), Some(power)];
-        let status = row(status.into_iter().flatten())
-            .gap(2)
-            .height(Length::Fill);
-        let bar = row([start, space().wide(), status])
+    fn bar(&self) -> Element<Message> {
+        let look = self.look();
+        let parts = look.parts.iter().filter_map(|part| self.part(*part));
+        let bar = row(parts)
+            .gap(4)
             .wide()
-            .height(Length::Fixed(settings.panel_height))
-            .padding(4, 6)
+            .height(Length::Fixed(look.height))
+            .padding(if look.height < 36 { 2 } else { 4 }, 6)
             .fill(Paint::Panel);
-        match settings.is_panel_floating {
+        match look.is_floating {
             true => bar.radius(12).border(Paint::Border),
             false => bar,
         }
@@ -432,7 +512,7 @@ impl Program for Panel {
     fn view(&self, (_, height): (i32, i32)) -> Element<Message> {
         let content = match self.menu {
             // It is drawn as soon as there is room for it.
-            Some(menu) if height > self.settings.panel_height => match menu {
+            Some(menu) if height > self.look().height => match menu {
                 Menu::Calendar => self.calendar(),
                 Menu::Sound => self.sound(),
                 Menu::Power => self.power(),
@@ -448,7 +528,7 @@ impl Program for Panel {
             // Clicks between the buttons do not close it.
             .on_second_click(|_| Message::Tick)
             .name("menu");
-        let is_top = self.settings.panel_side == Side::Top;
+        let is_top = self.look().side == Side::Top;
         let side = if is_top { Align::Start } else { Align::End };
         let around = layers([
             space().fill_all().on_click(Message::Close).quiet(),
@@ -488,13 +568,32 @@ impl Program for Panel {
                     }
                 }
                 self.windows = windows;
+                self.workspaces = window.workspaces();
+            }
+            Message::Workspace(index) => {
+                if let Some(workspace) = self.workspaces.get(index) {
+                    window.show_workspace(workspace);
+                }
+            }
+            Message::Along(by) => {
+                let current = self.workspaces.iter().position(|it| it.is_active);
+                let next = current.map(|at| at.saturating_add_signed(by.signum() as isize));
+                if let Some(workspace) = next.and_then(|at| self.workspaces.get(at)) {
+                    window.show_workspace(workspace);
+                }
             }
             Message::Tick => {
                 self.time = Time::now();
                 self.network = Network::read();
                 self.volume = Volume::read();
+                if self.shows(Part::Processor) {
+                    self.load.read();
+                }
+                if self.shows(Part::Memory) {
+                    self.memory = status::used_memory();
+                }
                 self.remind();
-                if self.watch.is_none() {
+                if self.watch.is_none() && self.is_first() {
                     self.watch = Watch::new().ok();
                 }
             }
@@ -540,6 +639,7 @@ impl Program for Panel {
     fn timer(&self) -> Option<(Duration, Message)> {
         let seconds = match self.settings.has_seconds {
             true => 1,
+            false if self.shows(Part::Processor) || self.shows(Part::Memory) => 2,
             // The network is looked at more often than the clock changes.
             false => (60 - self.time.second.clamp(0, 59) as u64).min(10),
         };
@@ -548,6 +648,12 @@ impl Program for Panel {
 
     fn settings(&mut self, settings: &Desktop, window: &mut Window) {
         self.settings = settings.clone();
+        if !self.is_first() {
+            self.watch = None;
+        } else if self.watch.is_none() {
+            self.watch = Watch::new().ok();
+        }
+        self.memory = status::used_memory();
         self.set_menu(None, window);
     }
 }
@@ -563,8 +669,11 @@ impl Panel {
 }
 
 fn main() {
-    let result = run_panel(Panel::new(), |settings| {
-        Window::new_panel("panel", &panel_place(settings, (0, 0), false))
+    // `panel 2` is the second one.
+    let number = std::env::args().nth(1).and_then(|it| it.parse().ok());
+    let number: usize = number.unwrap_or(1).clamp(1, SECTIONS.len()) - 1;
+    let result = run_panel(Panel::new(number), |settings| {
+        Window::new_panel("panel", &panel_place(settings, number, (0, 0), false))
     });
     if let Err(error) = result {
         complain("panel", &error);

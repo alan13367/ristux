@@ -16,7 +16,7 @@ import xml.etree.ElementTree as xml
 
 NAMES = """
 app-window archive arrow-down arrow-left arrow-right arrow-up arrow-up-from-line battery bell bluetooth bot
-calculator calendar check chevron-down chevron-left chevron-right chevron-up circle-check circle-x
+calculator calendar check chevron-down chevron-left chevron-right chevron-up circle-check circle-x command
 clipboard-paste clock copy cpu download ellipsis ellipsis-vertical ethernet-port external-link eye eye-off
 file file-code file-text film folder folder-open folder-plus globe hard-drive house image info keyboard
 languages layout-grid list lock log-out maximize memory-stick menu minimize minus monitor moon mouse music
