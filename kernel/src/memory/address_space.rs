@@ -1339,8 +1339,30 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Writes inside one page, also if the program may only read it. It must be there already.
+    /// Fails for memory that others share.
+    pub fn write_forced(&mut self, addr: usize, bytes: &[u8]) -> Result<(), PagingError> {
+        let region = self.region_at(addr).ok_or(PagingError::NotMapped)?;
+        if region.protection.allows_write() {
+            return self.write(addr, bytes);
+        }
+        if region.backing.is_shared() {
+            return Err(PagingError::NotMapped);
+        }
+        let page = paging::align_down(addr, FRAME_SIZE);
+        let flags = region.protection.page_flags(true);
+        self.make_own(page, flags)?;
+        let (target, len) = self.kernel_address(addr)?;
+        if bytes.len() > len {
+            return Err(PagingError::NotMapped);
+        }
+        // SAFETY: the frame belongs only to this address space, and `len` ends in it.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), target, bytes.len()) };
+        Ok(())
+    }
+
     /// Reads from this address space, as `write` writes.
-    fn read(&mut self, addr: usize, output: &mut [u8]) -> Result<(), PagingError> {
+    pub fn read(&mut self, addr: usize, output: &mut [u8]) -> Result<(), PagingError> {
         if self
             .prepare(addr, output.len(), UserAccess::Read)?
             .is_some()

@@ -161,7 +161,7 @@ impl Vfs {
     fn uses_cache(&self, node: NodeRef) -> FsResult<bool> {
         Ok(matches!(
             self.volume(node)?,
-            Volume::Ext2(_) | Volume::Fat(_)
+            Volume::Ext2(_) | Volume::Fat(_) | Volume::Foreign(_)
         ))
     }
 

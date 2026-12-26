@@ -58,7 +58,7 @@ matters to some.
 
 | Gap | Weight | What it takes |
 | --- | --- | --- |
-| No ext4 and NTFS | Hurts | Reading them, for the disks of other systems |
+| ext4 and NTFS can only be read | Later | Writing to them is a risk for the data of others |
 | No swap, backups, or snapshots | Later | |
 
 ### Keeping it running
@@ -91,9 +91,9 @@ matters to some.
 
 | Gap | Weight | What it takes |
 | --- | --- | --- |
-| Debuggers, `strace`, profilers | Hurts | `ptrace`, and counters of the processor |
+| A debugger, profilers | Later | Breakpoints and variables of our own programs; counters of the processor. `ptrace` and `strace` are there |
 | Containers | Later | Name spaces, or an own `podman` on sandboxes |
-| Missing commands | Later | `strace`, `gdb`, and others; the shell says what to use instead |
+| Missing commands | Later | `gdb` and others; the shell says what to use instead |
 
 ### Desktop
 
@@ -116,7 +116,7 @@ with a check that can be run.
    *Check:* an installed system goes from one version to the next without losing files, and a broken
    version ends in the old one.
 2. **Sticks and cards.** FAT and exFAT, mounted by themselves on the desktop, are done, and so are
-   checks and repairs of them and of ext2. Reading ext4 and NTFS is not.
+   checks and repairs of them and of ext2. So is reading ext4 and NTFS.
    *Check:* files go to and from a computer with Windows on a stick, and pulling it out harms nothing
    that was saved.
 3. **Rust projects.** Done: unwinding, `cargo test`, HTTPS in Cargo, assembly, and common crates.
@@ -133,12 +133,41 @@ with a check that can be run.
    *Check:* login, keyboard, network, and sound work from the stick, and it turns off.
 9. **Nice to have: laptops.** ACPI bytecode, battery, lid, touchpads, and suspend.
 
-Between these: anything that a check finds, `ptrace`, and missing commands. Before Ristux is given to
+Between these: anything that a check finds, and missing commands. Before Ristux is given to
 others, it also has to run for 24 hours under load on the target, with parallel builds and network
 transfers, without a panic, a leak, or an error in the file system.
 
 **Tests** run by hand on one computer. GitHub only starts them for pull requests, and changes go
 directly to `main`, so nothing there has run since May 2026. That should change before others contribute.
+
+### Where the work stands
+
+On 26 December 2026, steps 1 to 5 are done except for a public server for updates. The next pieces
+of work, none of which needs new hardware:
+
+1. **Updates of microcode**, as a package with the files of Intel and AMD that the boot loader hands over.
+2. **Position-independent programs of our own,** and then a kernel that moves itself.
+3. **Timers and limits for services,** which `cron` and `sandbox` could share their parts with.
+4. **The network:** joining groups, then mDNS; HTTP/2 and proxies in `curl`; keep-alive and
+   selective acknowledgements in TCP.
+5. **The desktop:** microphones for programs for Linux, scaling, input methods, and text from right to
+   left, together with the protocols of Wayland that they need (`text-input`, fractional scale,
+   `xdg-activation`, `xdg-foreign`).
+6. **A debugger.** `ptrace` is there; whether the `gdb` of Linux runs with it has not been tried.
+
+Known small faults:
+
+- The shell differs from `bash` in rare cases: `declare -c`, `local -`, `BASH_COMMAND`, `BASH_ARGV0`,
+  `SHLVL` after `exec`, lengths of texts with `LC_ALL=C`, `GLOBIGNORE` with names that begin with a
+  dot, and the output of `fg`.
+- `unlock` cannot use a TPM, and BitLocker is not known.
+- The report of Ctrl+Scroll Lock shows a huge time for the timer of an idle CPU.
+
+Things that no check covers: choosing fonts and moving tiles with the mouse on the desktop, copying from the
+terminal to Firefox, and choosing several files or directories in the dialog for programs for Linux.
+
+What only the owner can decide: the place and the key for a public server of updates, the first start on
+the mini PC, and whether checks on GitHub should run for each push.
 
 ### Decisions
 

@@ -343,8 +343,7 @@ impl Ext2Fs {
         if incompat & !(INCOMPAT_FILETYPE | INCOMPAT_RECOVER) != 0
             || ro_compat & !(RO_COMPAT_SPARSE_SUPER | RO_COMPAT_LARGE_FILE) != 0
         {
-            crate::println!("Ext2: the filesystem uses unsupported features; not mounted.");
-            return Err(VfsError::Invalid);
+            return Err(VfsError::Unsupported);
         }
 
         let mut fs = Self {

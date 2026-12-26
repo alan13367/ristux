@@ -2141,6 +2141,10 @@ name = "ristux-fat"
 version = "0.1.0"
 
 [[package]]
+name = "ristux-foreign"
+version = "0.1.0"
+
+[[package]]
 name = "ristux-git"
 version = "0.1.0"
 dependencies = [
@@ -2215,6 +2219,7 @@ dependencies = [
  "memchr",
  "pulldown-cmark",
  "ristux-fat",
+ "ristux-foreign",
  "ristux-highlight",
  "ristux-http",
  "ristux-language",
@@ -2226,6 +2231,7 @@ dependencies = [
  "rustc-demangle",
  "ruzstd",
  "serde_json",
+ "sha2",
  "twox-hash",
  "webpki-root-certs",
 ]

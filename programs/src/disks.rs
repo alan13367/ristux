@@ -259,11 +259,18 @@ fn luks(file: &File) -> Option<Content> {
     })
 }
 
+/// The label, which is in one of the files that describe the volume.
+fn ntfs_label(file: &File) -> Option<String> {
+    let volume = crate::foreign::open(file.try_clone().ok()?, crate::foreign::Format::Ntfs);
+    volume.ok()?.label().ok()
+}
+
 fn ntfs(file: &File) -> Option<Content> {
     let block = Bytes::read(file, 0, 512)?;
     block.has(3, b"NTFS    ").then(|| Content {
         kind: "ntfs".to_owned(),
         uuid: format!("{:016X}", block.little(72, 8)),
+        label: ntfs_label(file).unwrap_or_default(),
         block_size: Some(block.little(11, 2) as u32),
         ..Content::default()
     })

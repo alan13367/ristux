@@ -176,6 +176,8 @@ pub struct Image {
     pub memory: Arc<Memory>,
     pub start: Start,
     pub credentials: Credentials,
+    /// Others of the same user may not look into it.
+    pub is_private: bool,
 }
 
 /// Loads a program with the rights of a user, which setuid and setgid can change.
@@ -212,11 +214,17 @@ pub fn load(
         args = script_args;
     };
     // In a sandbox nobody gets more rights.
-    let is_free = credentials.sandbox.is_none() && !credentials.keeps_rights;
+    // Nor does a program into which a user can look.
+    let is_free =
+        credentials.sandbox.is_none() && !credentials.keeps_rights && !super::is_watched_by_user();
+    // A copy of the program in memory would show what the user may not read.
+    let mut is_private = !metadata.can_access(credentials, security::Access::Read);
     if is_free && metadata.mode.0 & security::SETUID != 0 {
+        is_private |= credentials.euid != metadata.owner;
         credentials.euid = metadata.owner;
     }
     if is_free && metadata.mode.0 & security::SETGID != 0 {
+        is_private |= credentials.egid != metadata.group;
         credentials.egid = metadata.group;
     }
     credentials.suid = credentials.euid;
@@ -256,6 +264,7 @@ pub fn load(
             arguments: joined(&args),
             environment: joined(env),
         },
+        is_private,
         memory,
         start,
         credentials,

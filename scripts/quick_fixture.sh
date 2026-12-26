@@ -172,6 +172,14 @@ case "$SCENARIO" in
     COMMANDS=("rsync_check" "__expect rsync.sh: " "__prompt")
     EXPECTS=("^rsync.sh: [0-9]* passed, 0 failed, [0-9]* s$")
     ;;
+  tracing)
+    # Programs that watch others.
+    COMMANDS=(
+      "trace_check" "__expect trace_check: " "__prompt"
+      "strace_check" "__expect strace.sh: " "__prompt"
+    )
+    EXPECTS=("^trace_check: [0-9]* passed, 0 failed$" "^strace.sh: [0-9]* passed, 0 failed, [0-9]* s$")
+    ;;
   cron)
     # Commands at certain times.
     COMMANDS=("cron_check" "__expect cron.sh: " "__prompt")
@@ -578,9 +586,10 @@ case "$SCENARIO" in
     COMMANDS=("sandbox_check" "__expect sandbox_check: " "__prompt"
       "filter_check" "__expect filter_check: " "__prompt"
       "sandbox_command_check" "__expect sandbox.sh: " "__prompt"
+      "bwrap_check" "__expect bwrap.sh: " "__prompt"
       "linux_check" "__expect linux.sh: " "__prompt")
     EXPECTS=("^sandbox_check: [0-9]* passed, 0 failed$" "^filter_check: [0-9]* passed, 0 failed$"
-      "^sandbox.sh: [0-9]* passed, 0 failed$"
+      "^sandbox.sh: [0-9]* passed, 0 failed$" "^bwrap.sh: [0-9]* passed, 0 failed, [0-9]* s$"
       "^linux.sh: [0-9]* passed, 0 failed$")
     ;;
   power-cuts)

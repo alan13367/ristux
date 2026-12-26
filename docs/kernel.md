@@ -37,6 +37,15 @@ have holes, and directories grow and move. An open file is tied to its inode, no
   and names, with a flush of the disk between them. After a power cut, clusters can be lost, but no
   file has clusters of another one, and what was saved before stays. After a second without changes,
   the mark goes away, so that a stick that is pulled out then is complete.
+- **Disks of other systems.** The crate `foreign/` reads ext4 and NTFS, and has nothing that could
+  write. Without the option `ro`, the kernel refuses them as Linux refuses a disk with a switch
+  against writing, and `mount` and the desktop try again with it. A volume of ext4 that was not
+  unmounted is right all the same: the changes in its journal stay where they are, and reading a
+  block gives the newer copy. `ext2` and `ext3` with things that the own driver does not know come
+  here, too. Compressed files of NTFS work. Files that are encrypted, only in a cloud, or
+  compressed for "Compact OS" give an error instead of wrong contents, and the log of NTFS is not
+  read: after a crash, or while Windows only sleeps, its last changes can be missing. Everything
+  read there is checked, because such a disk can be made to do harm.
 - **Repairs.** `programs/src/ext2/` checks and repairs ext2 and ext3 for `fsck.ext2`, also after a
   power cut, when it brings the journal to its place. It believes inodes first, then the names in
   directories; what is free follows from both. Files without a name come to `lost+found`. It goes
@@ -61,7 +70,9 @@ have holes, and directories grow and move. An open file is tied to its inode, no
 
 `fs_check` tests files on the disk and in memory, and `fat_check` those on FAT and exFAT. The tests of
 `fat/` compare a volume with a model through many changes, cut the power at any time, and repair
-random damage. They run on the host with `cargo test`, like those of `terminal/`.
+random damage. They run on the host with `cargo test`, like those of `terminal/`. For `foreign/`, `cargo test` in
+`programs` compares images that Linux has made with what Linux finds there, and reads them with
+random damage. `scripts/make_test_volumes.sh` makes the images.
 
 ## Memory
 
@@ -156,6 +167,12 @@ Pipes, named pipes, UNIX sockets that can pass open files, `epoll`, timers, `eve
 `inotify`, `memfd_create`, record locks, sessions that own a terminal, and signals with all their
 information work as on Linux. `ipc_check`, `proc_check`, and `tty_check` test them.
 
+`ptrace` (`process/tracing.rs`) lets one program stop the threads of another one. A thread that stops
+puts a copy of its registers into its entry of the process table, tells the other program, and
+sleeps. That one changes the copy, and the thread takes it back when it goes on. So nobody touches
+the registers of a thread that runs, and everything stays under the lock of the table. The other
+program is found by its process, and whoever ends lets all of its threads go.
+
 ## Network
 
 TCP follows RFC 9293, 5681, 6298, and 6582: segments, reordering, windows, retransmission, and
@@ -213,6 +230,6 @@ first three.
 | Rights | A process is root or it is not: no capabilities, ACLs, extended attributes, or `/etc/gshadow`. |
 | Other volumes | Only the volume with the system gets a journal by itself. Others have one after `mkfs.ext3`. After a power cut, those without can have lost blocks, and need `fsck.ext2`. ext4 and NTFS cannot be read. |
 | Signals | No real-time signals. |
-| Debugging | No `ptrace`, and no log of the kernel that programs can read. |
+| Debugging | No breakpoints of the processor and no counters for profilers. |
 | Network | No DHCPv6, no groups that programs join, and packets are not passed on to others. TCP has no selective acknowledgments or keep-alive. |
 | Processor features | No AVX-512, and no control of speed or temperature. |

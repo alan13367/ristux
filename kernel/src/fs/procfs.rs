@@ -386,6 +386,14 @@ pub fn mount_list(ino: Ino) -> Option<MountList> {
     }
 }
 
+/// The process whose memory a file has.
+pub fn memory_owner(ino: Ino) -> Option<Pid> {
+    match node(ino).ok()? {
+        Node::ProcessFile(task, file) if file.is_memory() => Some(task.pid),
+        _ => None,
+    }
+}
+
 /// The contents of a file. The caller must not hold the lock of the file system.
 pub fn text(ino: Ino) -> FsResult<Vec<u8>> {
     match node(ino)? {

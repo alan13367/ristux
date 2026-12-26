@@ -1,0 +1,9 @@
+[package]
+name = "ristux-foreign"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Reads the volumes of other systems: ext4 of Linux and NTFS of Windows. It never writes to them.
+
+[dependencies]

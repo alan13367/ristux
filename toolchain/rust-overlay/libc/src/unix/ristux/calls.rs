@@ -16,7 +16,6 @@ calls! {
     pwritev(fd: c_int, parts: *const iovec, count: c_int, at: off_t) -> ssize_t = SYS_pwritev;
     // The mode is only there when a file is created. In a call with a variable number of
     // arguments it is in the same register.
-    open(path: *const c_char, flags: c_int, mode: mode_t) -> c_int = SYS_open;
     openat(dir: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int = SYS_openat;
     close(fd: c_int) -> c_int = SYS_close;
     close_range(first: c_uint, last: c_uint, flags: c_int) -> c_int = SYS_close_range;
@@ -187,6 +186,14 @@ calls! {
     prlimit(pid: pid_t, what: c_int, new: *const rlimit, old: *mut rlimit) -> c_int
         = SYS_prlimit64;
     getrusage(whose: c_int, usage: *mut rusage) -> c_int = SYS_getrusage;
+    process_vm_readv(
+        pid: pid_t, to: *const iovec, to_count: c_ulong, from: *const iovec, from_count: c_ulong,
+        flags: c_ulong
+    ) -> ssize_t = SYS_process_vm_readv;
+    process_vm_writev(
+        pid: pid_t, from: *const iovec, from_count: c_ulong, to: *const iovec, to_count: c_ulong,
+        flags: c_ulong
+    ) -> ssize_t = SYS_process_vm_writev;
     setpriority(which: c_int, who: id_t, value: c_int) -> c_int = SYS_setpriority;
     sched_yield() -> c_int = SYS_sched_yield;
     sched_getcpu_raw(cpu: *mut c_uint, node: *mut c_uint, unused: usize) -> c_int = SYS_getcpu;
@@ -384,6 +391,12 @@ pub unsafe extern "C" fn fchmodat(
     super::finish(syscall!(SYS_fchmodat, dir, path, mode)) as c_int
 }
 
+/// People who look at a program with `strace` expect this call, because glibc uses it, too.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
+    openat(AT_FDCWD, path, flags, mode)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mkfifo(path: *const c_char, mode: mode_t) -> c_int {
     mknod(path, S_IFIFO | mode & 0o7777, 0)
@@ -468,6 +481,22 @@ pub unsafe extern "C" fn pselect(
         time,
         mask.as_ptr()
     )) as c_int
+}
+
+/// The system call stores what it reads from the other program. This function returns it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ptrace(request: c_int, pid: pid_t, addr: usize, data: usize) -> c_long {
+    if !matches!(request, PTRACE_PEEKTEXT | PTRACE_PEEKDATA | PTRACE_PEEKUSER) {
+        return super::finish(syscall!(SYS_ptrace, request, pid, addr, data)) as c_long;
+    }
+    let mut word: c_long = 0;
+    match super::finish(syscall!(SYS_ptrace, request, pid, addr, &raw mut word)) {
+        -1 => -1,
+        _ => {
+            *__errno_location() = 0;
+            word
+        }
+    }
 }
 
 /// Any system call, for programs that know the number.

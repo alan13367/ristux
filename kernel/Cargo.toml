@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 ristux-fat = { path = "../fat" }
+ristux-foreign = { path = "../foreign" }
 ristux-keyboard = { path = "../keyboard" }
 ristux-terminal = { path = "../terminal" }
 

@@ -117,6 +117,8 @@ pub struct Thread {
     filter: SpinLock<Option<Arc<Filter>>>,
     /// Whether there is one, which every call asks.
     has_filter: AtomicBool,
+    /// Whether another program wants to hear when a call begins or ends.
+    stops_at_calls: AtomicBool,
     pub(super) fs_base: AtomicU64,
     pub(super) gs_base: AtomicU64,
     pub(super) stack: Option<KernelStack>,
@@ -181,6 +183,7 @@ impl Thread {
             memory: SpinLock::new(memory),
             filter: SpinLock::new(None),
             has_filter: AtomicBool::new(false),
+            stops_at_calls: AtomicBool::new(false),
             fs_base: AtomicU64::new(0),
             gs_base: AtomicU64::new(0),
             stack,
@@ -250,6 +253,14 @@ impl Thread {
         let old = core::mem::replace(&mut *self.filter.lock(), filter);
         self.has_filter.store(is_some, Ordering::Release);
         drop(old);
+    }
+
+    pub fn stops_at_calls(&self) -> bool {
+        self.stops_at_calls.load(Ordering::Relaxed)
+    }
+
+    pub fn set_stops_at_calls(&self, stops: bool) {
+        self.stops_at_calls.store(stops, Ordering::Relaxed);
     }
 
     pub fn id(&self) -> Pid {

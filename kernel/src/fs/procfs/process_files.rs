@@ -30,6 +30,8 @@ enum Content {
     /// For the user of the process.
     Private(Text),
     Mounts(MountList),
+    /// What is in the memory of the process, at its addresses.
+    Memory,
     Program,
     Place(fn(Pid) -> OpenPlace),
 }
@@ -53,6 +55,7 @@ pub const FILES: &[ProcessFile] = &[
     ProcessFile::private("environ", 0o400, |task| {
         Some(process::environment(task.pid)?.to_vec())
     }),
+    ProcessFile::new("mem", 0o600, Content::Memory),
     ProcessFile::new("mounts", 0o444, Content::Mounts(MountList::Short)),
     ProcessFile::new("mountinfo", 0o444, Content::Mounts(MountList::Full)),
     ProcessFile::new("cwd", 0o777, Content::Place(OpenPlace::Directory)),
@@ -86,6 +89,10 @@ impl ProcessFile {
 
     pub fn is_program(&self) -> bool {
         matches!(self.content, Content::Program)
+    }
+
+    pub fn is_memory(&self) -> bool {
+        matches!(self.content, Content::Memory)
     }
 
     pub fn open_place(&self, pid: Pid) -> Option<OpenPlace> {
@@ -221,7 +228,8 @@ fn status(task: Task) -> Option<Vec<u8>> {
     line("Ngid", format_args!("0"));
     line("Pid", format_args!("{}", task.thread.unwrap_or(task.pid)));
     line("PPid", format_args!("{}", report.parent.unwrap_or(0)));
-    line("TracerPid", format_args!("0"));
+    let tracer = process::tracer_of(task.thread.unwrap_or(task.pid));
+    line("TracerPid", format_args!("{}", tracer.unwrap_or(0)));
     let [uid, euid, suid] = [user.uid, user.euid, user.suid];
     line("Uid", format_args!("{uid}\t{euid}\t{suid}\t{euid}"));
     let [gid, egid, sgid] = [user.gid, user.egid, user.sgid];

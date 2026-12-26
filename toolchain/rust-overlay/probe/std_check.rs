@@ -169,6 +169,15 @@ mod c {
         pub fn memfd_create(name: *const c_char, flags: u32) -> c_int;
         pub fn preadv(fd: c_int, parts: *const Part, count: c_int, at: i64) -> isize;
         pub fn pwritev(fd: c_int, parts: *const Part, count: c_int, at: i64) -> isize;
+        pub fn process_vm_readv(
+            pid: c_int,
+            to: *const Part,
+            to_count: usize,
+            from: *const Part,
+            from_count: usize,
+            flags: usize,
+        ) -> isize;
+        pub fn ptrace(request: c_int, pid: c_int, addr: usize, data: usize) -> isize;
         pub fn faccessat(dir: c_int, path: *const c_char, mode: c_int, flags: c_int) -> c_int;
         pub fn inotify_init() -> c_int;
         pub fn inotify_add_watch(fd: c_int, path: *const c_char, wanted: u32) -> c_int;
@@ -1646,6 +1655,15 @@ fn check_calls_of_linux(checks: &mut Checks) {
         let read = c::preadv(fd, parts.as_ptr(), 2, 5);
         checks.that("preadv and pwritev", (written, read) == (4, 4));
         checks.that("in both parts", &one == b"cd" && &two == b"78");
+        let mut copy = [0u8; 2];
+        let to = c::Part {
+            data: copy.as_mut_ptr(),
+            len: 2,
+        };
+        let read = c::process_vm_readv(c::getpid(), &to, 1, parts.as_ptr(), 1, 0);
+        checks.that("process_vm_readv", (read, &copy) == (2, b"cd"));
+        let result = c::ptrace(2, c::getpid(), 0, 0);
+        checks.is("ptrace", (result, c::errno()), (-1, 3));
         let link = fs::read_link(format!("/proc/self/fd/{fd}")).unwrap_or_default();
         checks.that("memfd_create", link == Path::new("/memfd:box (deleted)"));
 

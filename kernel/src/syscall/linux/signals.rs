@@ -33,11 +33,11 @@ fn mask_from_program(mask: u64) -> u64 {
     mask << 1
 }
 
-fn mask_for_program(mask: u64) -> u64 {
+pub(super) fn mask_for_program(mask: u64) -> u64 {
     mask >> 1
 }
 
-fn read_mask(addr: usize, size: usize) -> Result<u64, i64> {
+pub(super) fn read_mask(addr: usize, size: usize) -> Result<u64, i64> {
     if size != MASK_SIZE {
         return Err(EINVAL);
     }
@@ -131,6 +131,7 @@ pub(super) fn siginfo(signal: Signal, cause: Cause) -> [u8; SIGINFO_SIZE] {
     const SI_TKILL: i32 = -6;
     const CLD_EXITED: i32 = 1;
     const CLD_KILLED: i32 = 2;
+    const CLD_TRAPPED: i32 = 4;
     const CLD_STOPPED: i32 = 5;
     const CLD_CONTINUED: i32 = 6;
 
@@ -159,6 +160,7 @@ pub(super) fn siginfo(signal: Signal, cause: Cause) -> [u8; SIGINFO_SIZE] {
                 WaitStatus::Exited(status) => (CLD_EXITED, status as u32 & 0xff),
                 WaitStatus::Signaled(signal) => (CLD_KILLED, signal.into()),
                 WaitStatus::Stopped(signal) => (CLD_STOPPED, signal.into()),
+                WaitStatus::Traced(status) => (CLD_TRAPPED, status),
                 WaitStatus::Continued => (CLD_CONTINUED, Signal::Cont.number().into()),
             };
             (code, pid as u32, uid, status)
@@ -233,7 +235,19 @@ pub(super) fn signalfd(fd: i32, mask: usize, size: usize, flags: i32) -> Result<
 pub fn handle_signals(frame: &mut TrapFrame, mut restart: Option<Restart>) {
     const SYSCALL_LEN: u64 = 2;
     loop {
-        match process::next_delivery() {
+        let mut delivery = process::next_delivery();
+        if let Delivery::Traced(reason) = delivery {
+            let mut restarts = restart.is_some();
+            let next = process::stop_traced(frame, &mut restarts, reason);
+            restart = restart.filter(|_| restarts);
+            let Some(next) = next else {
+                continue;
+            };
+            delivery = next;
+        }
+        match delivery {
+            // The first thing that is asked for cannot be this again.
+            Delivery::Traced(_) => {}
             Delivery::Nothing => {
                 // With the old mask there can be something to do after all.
                 if process::restore_signal_mask() {
@@ -311,7 +325,11 @@ fn call_handler(
     }
     words[RSP] = frame.rsp;
     words[RIP] = frame.rip;
-    words[RFLAGS] = frame.rflags;
+    // The handler does the next instruction, and what was interrupted goes on without steps.
+    words[RFLAGS] = match process::is_stepping() {
+        true => frame.rflags & !process::SINGLE_STEP,
+        false => frame.rflags,
+    };
     words[SELECTORS] = frame.cs | frame.ss << 48;
     if let Cause::Error { addr, .. } = cause {
         words[FAULT_ADDRESS] = addr;

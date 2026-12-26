@@ -25,9 +25,10 @@ const SIGKILL: u8 = 9;
 const PATIENCE: u64 = 120_000;
 
 /// The programs, with those first that notice most calls soon.
-const PROGRAMS: [&[&str]; 11] = [
+const PROGRAMS: [&[&str]; 12] = [
     &["sys_check", "-f"],
     &["filter_check"],
+    &["trace_check"],
     &["fs_check"],
     &["perm_check"],
     &["mem_check"],

@@ -50,6 +50,14 @@ impl FpuState {
         state
     }
 
+    /// The parts that `xsave` saves, as bits, or 0 without it.
+    pub fn parts() -> u64 {
+        match HAS_XSAVE.load(Ordering::Relaxed) {
+            true => PARTS.into(),
+            false => 0,
+        }
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }

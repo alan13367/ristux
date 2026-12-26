@@ -2,6 +2,7 @@ pub mod counter;
 pub mod efivars;
 pub mod ext2;
 pub mod fat;
+pub mod foreign;
 pub mod memfs;
 pub mod node;
 pub mod pipe;

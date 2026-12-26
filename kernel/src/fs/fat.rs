@@ -31,6 +31,11 @@ pub struct Part {
 }
 
 impl Part {
+    /// `start` is a sector, and `len` is in bytes.
+    pub fn new(disk: Arc<Disk>, start: u64, len: u64) -> Self {
+        Self { disk, start, len }
+    }
+
     fn sector(&self, place: u64, len: usize) -> ristux_fat::Result<u64> {
         let end = place.checked_add(len as u64);
         let is_right = place % SECTOR == 0 && end.is_some_and(|end| end <= self.len);
@@ -136,11 +141,7 @@ impl FatFs {
     /// Reads which clusters are free, which takes a while on a large volume.
     pub fn mount(disk: Arc<Disk>, start: u64, sectors: u64, rights: Rights) -> FsResult<Self> {
         let is_read_only = rights.is_read_only || disk.is_read_only();
-        let part = Part {
-            disk,
-            start,
-            len: sectors * SECTOR,
-        };
+        let part = Part::new(disk, start, sectors * SECTOR);
         let volume = Volume::open(Arc::new(part), is_read_only, rights.ahead);
         let volume = volume.map_err(|err| match err {
             Error::Damaged => {

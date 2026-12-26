@@ -113,7 +113,7 @@ impl Pending {
     }
 
     /// If the signal is there already, the first cause counts.
-    fn add(&mut self, signal: Signal, cause: Cause) {
+    pub(super) fn add(&mut self, signal: Signal, cause: Cause) {
         if self.signals & bit(signal) == 0 {
             self.signals |= bit(signal);
             self.causes[signal.number() as usize] = cause;
@@ -148,7 +148,7 @@ impl Actions {
         Self([DEFAULT; ACTIONS])
     }
 
-    fn get(&self, signal: Signal) -> Action {
+    pub(super) fn get(&self, signal: Signal) -> Action {
         self.0[signal.number() as usize]
     }
 
@@ -218,6 +218,8 @@ pub enum Delivery {
     Crash(Signal, Cause),
     /// Another thread ended or replaced the program.
     EndThread,
+    /// Tell whoever watches the program, and wait for the answer.
+    Traced(super::TraceStop),
 }
 
 impl ThreadEntry {
@@ -281,6 +283,7 @@ impl ProcessTable {
                 process.state = ProcessState::Alive;
                 process.is_stop_reported = false;
                 process.is_continue_reported = false;
+                process.end_group_stop();
                 sched::notify(Event::Continue(pid));
                 self.tell_parent(pid, true);
             }
@@ -294,7 +297,7 @@ impl ProcessTable {
             .threads
             .first()
             .is_some_and(|thread| thread.mask & bit(signal) != 0);
-        if process.actions.ignore(signal) && !is_blocked {
+        if process.actions.ignore(signal) && !is_blocked && !process.is_traced() {
             return true;
         }
         process.pending.add(signal, cause);
@@ -352,9 +355,6 @@ impl ProcessTable {
 
     /// Takes the next signal of a thread that something has to be done for.
     fn take_signal(&mut self, pid: Pid, tid: Pid) -> Delivery {
-        let is_orphaned = self
-            .get(pid)
-            .is_some_and(|process| self.is_group_orphaned(process.pgrp));
         let Some(process) = self.get_mut(pid) else {
             return Delivery::EndThread;
         };
@@ -365,13 +365,19 @@ impl ProcessTable {
         if process.must_end() {
             return Delivery::EndProgram(ExitReason::Signaled(Signal::Kill.number()));
         }
-        if matches!(process.state, ProcessState::Stopped(_)) {
-            return Delivery::Stop;
-        }
         let Some(index) = process.threads.iter().position(|thread| thread.tid == tid) else {
             return Delivery::EndThread;
         };
+        if let Some(delivery) = process.trace_stop(index) {
+            return delivery;
+        }
+        if matches!(process.state, ProcessState::Stopped(_)) && !process.ignores_group_stop(index) {
+            return Delivery::Stop;
+        }
         loop {
+            let Some(process) = self.get_mut(pid) else {
+                return Delivery::EndThread;
+            };
             let thread = &mut process.threads[index];
             if thread.deliverable(process.pending.signals) == 0 {
                 if let Some(handle) = &thread.handle {
@@ -384,45 +390,71 @@ impl ProcessTable {
             let Some((signal, cause)) = taken else {
                 continue;
             };
-            if process.actions.ignore(signal) {
-                continue;
+            if process.threads[index].is_traced() {
+                return Delivery::Traced(super::TraceStop::Signal(signal, cause));
             }
-            let action = process.actions.get(signal);
-            if action.handler != DEFAULT_HANDLER && bit(signal) & UNBLOCKABLE == 0 {
-                if action.flags & SIGNAL_FLAG_RESETHAND != 0 {
-                    process.actions.0[signal.number() as usize] = DEFAULT;
-                }
-                return Delivery::Handler(signal, action, cause);
+            if let Some(delivery) = self.act_on(pid, tid, signal, cause) {
+                return delivery;
             }
-            if !signal.has_stop_default() {
-                let is_crash = match cause {
-                    Cause::Error { .. } => true,
-                    Cause::Process { pid: sender, .. } | Cause::Thread { pid: sender, .. } => {
-                        signal == Signal::Abrt && sender == pid
-                    }
-                    _ => false,
-                };
-                return match is_crash {
-                    true => Delivery::Crash(signal, cause),
-                    false => Delivery::EndProgram(ExitReason::Signaled(signal.number())),
-                };
-            }
-            // Nobody could continue an orphaned group.
-            if signal != Signal::Stop && is_orphaned {
-                continue;
-            }
-            process.state = ProcessState::Stopped(signal.number());
-            process.is_stop_reported = false;
-            process.is_continue_reported = true;
-            // The other threads stop too.
-            for thread in &process.threads {
-                if thread.tid != tid {
-                    thread.interrupt();
-                }
-            }
-            self.tell_parent(pid, true);
-            return Delivery::Stop;
         }
+    }
+
+    /// What a thread has to do for a signal that it has got. `None` if that is nothing.
+    pub(super) fn act_on(
+        &mut self,
+        pid: Pid,
+        tid: Pid,
+        signal: Signal,
+        cause: Cause,
+    ) -> Option<Delivery> {
+        let is_orphaned = self
+            .get(pid)
+            .is_some_and(|process| self.is_group_orphaned(process.pgrp));
+        let process = self.get_mut(pid)?;
+        let thread = process.threads.iter_mut().find(|it| it.tid == tid)?;
+        if thread.mask & bit(signal) != 0 {
+            // Whoever watches the program has chosen one that it does not want now.
+            thread.pending.add(signal, cause);
+            return None;
+        }
+        if process.actions.ignore(signal) {
+            return None;
+        }
+        let action = process.actions.get(signal);
+        if action.handler != DEFAULT_HANDLER && bit(signal) & UNBLOCKABLE == 0 {
+            if action.flags & SIGNAL_FLAG_RESETHAND != 0 {
+                process.actions.0[signal.number() as usize] = DEFAULT;
+            }
+            return Some(Delivery::Handler(signal, action, cause));
+        }
+        if !signal.has_stop_default() {
+            let is_crash = match cause {
+                Cause::Error { .. } => true,
+                Cause::Process { pid: sender, .. } | Cause::Thread { pid: sender, .. } => {
+                    signal == Signal::Abrt && sender == pid
+                }
+                _ => false,
+            };
+            return Some(match is_crash {
+                true => Delivery::Crash(signal, cause),
+                false => Delivery::EndProgram(ExitReason::Signaled(signal.number())),
+            });
+        }
+        // Nobody could continue an orphaned group.
+        if signal != Signal::Stop && is_orphaned {
+            return None;
+        }
+        process.state = ProcessState::Stopped(signal.number());
+        process.is_stop_reported = false;
+        process.is_continue_reported = true;
+        // The other threads stop too.
+        for thread in &process.threads {
+            if thread.tid != tid {
+                thread.interrupt();
+            }
+        }
+        self.tell_parent(pid, true);
+        Some(Delivery::Stop)
     }
 }
 
@@ -447,13 +479,15 @@ pub fn next_delivery() -> Delivery {
 
 /// Waits until the current process is told to continue, or to end.
 pub fn wait_while_stopped() {
-    let Some(pid) = super::current_pid() else {
+    let (Some(pid), Some(tid)) = (super::current_pid(), super::current_tid()) else {
         return;
     };
     // Without memory for this, `next_delivery` asks for it again.
     let _ = sched::wait_without_signals(&[Event::Continue(pid)], None, || {
         let goes_on = with_current(|process| {
-            !matches!(process.state, ProcessState::Stopped(_)) || process.must_end()
+            !matches!(process.state, ProcessState::Stopped(_))
+                || process.must_end()
+                || process.leaves_group_stop(tid)
         });
         goes_on.unwrap_or(true).then_some(())
     });
@@ -542,7 +576,7 @@ fn raise_with(signal: Signal, cause: Cause, is_error: bool) {
         if is_error && (is_blocked || process.actions.ignore(signal)) {
             process.actions.0[signal.number() as usize] = DEFAULT;
             process.threads[index].mask &= !bit(signal);
-        } else if process.actions.ignore(signal) && !is_blocked {
+        } else if process.actions.ignore(signal) && !is_blocked && !process.is_traced() {
             return;
         }
         process.threads[index].pending.add(signal, cause);

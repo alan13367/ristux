@@ -569,7 +569,10 @@ pub(super) fn wait4(
     const WNOHANG: i32 = 1;
     const WUNTRACED: i32 = 2;
     const WCONTINUED: i32 = 8;
-    if options & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
+    // All threads of this process have the same children, and all children count.
+    const WNOTHREAD: i32 = 0x2000_0000;
+    const WALL: i32 = 0x4000_0000;
+    if options & !(WNOHANG | WUNTRACED | WCONTINUED | WNOTHREAD | WALL) != 0 {
         return Err(EINVAL);
     }
     let selector = match pid {
@@ -599,6 +602,7 @@ pub(super) fn wait4(
             process::WaitStatus::Signaled(signal) => signal.into(),
             process::WaitStatus::Stopped(signal) => i32::from(signal) << 8 | 0x7f,
             process::WaitStatus::Continued => 0xffff,
+            process::WaitStatus::Traced(status) => (status << 8 | 0x7f) as i32,
         };
         uaccess::write_bytes(status_ptr, &status.to_le_bytes())?;
     }
@@ -645,7 +649,9 @@ pub(super) fn waitid(
     const WNOWAIT: i32 = 0x0100_0000;
     const CHANGES: i32 = WSTOPPED | WEXITED | WCONTINUED;
 
-    if options & !(CHANGES | WNOHANG | WNOWAIT) != 0 || options & CHANGES == 0 {
+    const WNOTHREAD: i32 = 0x2000_0000;
+    const WALL: i32 = 0x4000_0000;
+    if options & !(CHANGES | WNOHANG | WNOWAIT | WNOTHREAD | WALL) != 0 || options & CHANGES == 0 {
         return Err(EINVAL);
     }
     let mut is_impatient = false;

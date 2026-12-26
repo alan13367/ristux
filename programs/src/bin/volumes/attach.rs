@@ -206,8 +206,19 @@ pub fn mount(name: &str) -> Outcome {
     if found.has('m') {
         fs::create_dir_all(target).map_err(|err| problem(describe(&err)))?;
     }
-    let options = volumes::Options::new(&kind, wanted.iter().map(String::as_str));
-    let result = volumes::mount(&from, target, &kind, &options);
+    let try_it = |wanted: &[String]| {
+        let options = volumes::Options::new(&kind, wanted.iter().map(String::as_str));
+        volumes::mount(&from, target, &kind, &options)
+    };
+    let mut result = try_it(&wanted);
+    let is_protected = matches!(&result, Err(err) if err.raw_os_error() == Some(libc::EROFS));
+    if is_protected && !found.has('w') {
+        wanted.push("ro".to_owned());
+        result = try_it(&wanted);
+        if result.is_ok() {
+            eprintln!("mount: {target}: WARNING: source write-protected, mounted read-only.");
+        }
+    }
     result.map_err(|err| problem(mount_problem(&err, &from, &kind)))?;
     if found.has('v') {
         println!("mount: {from} mounted on {target}.");

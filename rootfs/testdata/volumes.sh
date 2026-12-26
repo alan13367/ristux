@@ -106,5 +106,31 @@ is "blocks of 1024" "$(status mke2fs -t ext3 -b 1024 -m 0 $small; status mount $
 is "room" "$(cp /etc/passwd $at; umount $at; status fsck -f $small)" 0
 is "a wrong size of blocks" "$(status mkfs.ext2 -b 1000 $small)" 1
 is "no ext4" "$(status mke2fs -t ext4 $small)" 1
+
+# Volumes of other systems, with a list of what Linux finds on them
+list() { (cd $at; find . -mindepth 1 -printf '%P\t%y\t%m\t%U\t%G\t%s\t%T@\t%n\t%l\n' | grep -v '^lost+found' | sort |
+    while IFS= read -r line; do file=${line%%$'\t'*} sum=-
+        [ -f "$file" ] && [ ! -h "$file" ] && sum=$(sha256sum < "$file")
+        printf '%s\t%s\n' "$line" "${sum:0:16}"; done); }
+for name in new old cut win; do
+    xz -dc /usr/share/testdata/volumes/$name.img.xz > $small
+    kind=ext4 label=$name; [ $name = win ] && kind=ntfs label=Fenster
+    is "label of $name" "$(blkid -o value -s LABEL $small)" $label
+    is "$name can only be read" "$(status mount -w $small $at)" 32
+    is "mount $name" "$(status mount $small $at; cat /tmp/volumes.out)" "0
+mount: $at: WARNING: source write-protected, mounted read-only."
+    is "kind of $name" "$(findmnt -no FSTYPE,OPTIONS $at | cut -d, -f1 | tr -s ' ')" "$kind ro"
+    [ $name = old ] || is "room of $name" "$(($(stat -fc '%f < %b && %f > 0' $at)))" 1
+    list > /tmp/volumes.list
+    is "files of $name" "$(wc -l < /tmp/volumes.list)" "$(head -n 1 /usr/share/testdata/volumes/$name.list | cut -d ' ' -f 2)"
+    # Devices of other systems mean nothing here, and NTFS has no rights that Ristux knows.
+    same='/^disk/d'; [ $name = win ] && same=$'s/^([^\t]*\t.\t)[0-7]*/\\1/; s/(\td\t\t0\t0\t)[0-9]*/\\1/'
+    is "what is on $name" "$(diff <(grep -v $'^many/[^\t]*[^7]\tf' /tmp/volumes.list | sed -E "$same") \
+        <(sed -E "1d; $same" /usr/share/testdata/volumes/$name.list) | head -n 6)" ""
+    is "no changes on $name" "$(status touch $at/x; status rm $at/small; status cp /etc/passwd $at/deep)" "1
+1
+1"
+    is "umount $name" "$(status umount $at)" 0
+done
 rmdir $at
 echo "volumes.sh: $passed passed, $failed failed"

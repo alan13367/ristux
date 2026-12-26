@@ -290,6 +290,7 @@ The current Linux-like syscall surface is:
 | 98 | `getrusage` | Time on a CPU, all counted as user time, for the process, its children, or the thread. The other fields are 0. |
 | 99 | `sysinfo` | Uptime, load, memory, and the number of threads. |
 | 100 | `times` | Time on a CPU of the process and its children, all counted as user time, in units of 10 ms. |
+| 101 | `ptrace` | Watches and changes another program. See "Watching other programs". |
 | 102 | `getuid` | Real uid. |
 | 103 | `syslog` | Reads and clears the messages of the kernel, for root. `/dev/kmsg` also waits for new ones. |
 | 104 | `getgid` | Real gid. |
@@ -330,7 +331,7 @@ The current Linux-like syscall surface is:
 | 146 | `sched_get_priority_max` | 99 for the real-time policies, otherwise 0. |
 | 147 | `sched_get_priority_min` | 1 for the real-time policies, otherwise 0. |
 | 148 | `sched_rr_get_interval` | 100 ms for `SCHED_RR`, 3 ms for normal threads. |
-| 157 | `prctl` | `PR_SET_PDEATHSIG` and `PR_GET_PDEATHSIG`: a signal for when the parent ends. `PR_SET_NAME` and `PR_GET_NAME`. `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`: setuid programs do not get the rights of their owner. `PR_SET_SECCOMP` and `PR_GET_SECCOMP`: see "Filters". `PR_CAPBSET_READ` says that every right is possible. |
+| 157 | `prctl` | `PR_SET_PDEATHSIG` and `PR_GET_PDEATHSIG`: a signal for when the parent ends. `PR_SET_NAME` and `PR_GET_NAME`. `PR_SET_DUMPABLE` with 0 keeps others of the same user out of the process, and `PR_GET_DUMPABLE` asks for it. `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`: setuid programs do not get the rights of their owner. `PR_SET_SECCOMP` and `PR_GET_SECCOMP`: see "Filters". `PR_CAPBSET_READ` says that every right is possible. |
 | 158 | `arch_prctl` | `ARCH_SET_FS`, `ARCH_GET_FS`, `ARCH_SET_GS`, and `ARCH_GET_GS`. |
 | 159 | `adjtimex` | Moves the wall clock slowly with `ADJ_OFFSET_SINGLESHOT`, by half a millisecond in each second, or at once with `ADJ_SETOFFSET`. Keeps the errors, and in the status only whether somebody compares the clock. Its frequency cannot be changed: `EINVAL`. |
 | 160 | `setrlimit` | See "Limits". |
@@ -428,6 +429,8 @@ The current Linux-like syscall surface is:
 | 306 | `syncfs` | The same as `sync`. |
 | 307 | `sendmmsg` | Several times `sendmsg`. |
 | 309 | `getcpu` | The CPU that runs the caller. The node is always 0. |
+| 310 | `process_vm_readv` | Copies from the memory of another process, up to the first page that is missing. Same rights as `ptrace`. |
+| 311 | `process_vm_writev` | Copies there, where that program itself may write. |
 | 314 | `sched_setattr` | Policy, nice value, priority, and for ordinary threads the time that they want at once, from 0.1 to 100 ms. No `SCHED_DEADLINE` and no limits for the use. |
 | 315 | `sched_getattr` | The same values. |
 | 316 | `renameat2` | Supports no flags or `RENAME_NOREPLACE`. |
@@ -889,6 +892,39 @@ addresses, which a filter cannot see. Both work together.
 - `/proc/PID/status` has `Seccomp` and `Seccomp_filters` of the first thread, and `crashes` shows the
   call for which a filter ended a program.
 - `filter_check` has the checks.
+
+## Watching other programs
+
+`ptrace` works as on Linux, so that `strace` and debuggers can use it:
+
+- `PTRACE_TRACEME`, `ATTACH`, and `SEIZE` begin it, and `DETACH` ends it. A process that watches is one
+  for all of its threads, unlike on Linux. When it ends, the others go on, or end with
+  `PTRACE_O_EXITKILL`.
+- A thread stops for each signal, except `SIGKILL`, and also for those that it ignores. With
+  `PTRACE_SYSCALL` it stops when a call begins and ends, with `PTRACE_SINGLESTEP` after an
+  instruction, and with the options `TRACEFORK`, `TRACEVFORK`, `TRACEVFORKDONE`, `TRACECLONE`, and
+  `TRACEEXEC` for these events. New threads and processes are watched from their beginning then.
+  `PTRACE_INTERRUPT` and `PTRACE_LISTEN` need `PTRACE_SEIZE`.
+- `wait4` and `waitid` report the stops, also for those that are not children. `__WALL` and
+  `__WNOTHREAD` are allowed and change nothing.
+- While a thread has stopped: `PEEKTEXT`, `PEEKDATA`, `PEEKUSER`, and the same with `POKE`, `GETREGS`,
+  `SETREGS`, `GETFPREGS`, `SETFPREGS`, `GETREGSET` and `SETREGSET` for `NT_PRSTATUS`, `NT_PRFPREG`, and
+  `NT_X86_XSTATE`, `GETSIGINFO`, `GETSIGMASK`, `SETSIGMASK`, `GETEVENTMSG`, and
+  `GET_SYSCALL_INFO`. The number of a call can be changed when it begins, or be -1 to leave it out, and
+  the result when it ends. What is written to code belongs only to that process.
+- Not there: breakpoints of the processor (they are always 0), `PTRACE_SETSIGINFO`,
+  `PTRACE_PEEKSIGINFO`, `PTRACE_O_TRACEEXIT`, and `PTRACE_O_TRACESECCOMP`. They give `EIO` or `EINVAL`.
+
+`/proc/PID/mem` is the memory of a process as a file, and `TracerPid` in `/proc/PID/status` says who
+watches it.
+
+All of this needs the same user and group as the other process, or root, and init is out of reach.
+A sandbox can only watch what is inside of it. Also out of reach for users, as well as private files
+in `/proc/PID`, are processes that have changed their user or group since their last `execve`,
+that run a program which the user cannot read, or that asked for it with `PR_SET_DUMPABLE`. A
+setuid program that a user watches does not get the rights of its owner.
+
+`trace_check` has the checks.
 
 ## Current Limits
 

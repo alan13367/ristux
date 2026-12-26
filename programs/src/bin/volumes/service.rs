@@ -37,7 +37,7 @@ const SETTLE: Duration = Duration::from_millis(300);
 const PATIENCE: Duration = Duration::from_secs(5);
 const MOST_CLIENTS: usize = 64;
 /// What the kernel can open, by the names of `blkid`.
-const KNOWN: [&str; 4] = ["vfat", "exfat", "ext2", "ext3"];
+const KNOWN: [&str; 6] = ["vfat", "exfat", "ext2", "ext3", "ext4", "ntfs"];
 /// Partitions that belong to a system, and not to a person.
 const HIDDEN: [&str; 4] = [
     "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
@@ -201,13 +201,13 @@ fn open(volume: &Volume, user: u32) -> Result<PathBuf, String> {
     let device = format!("/dev/{}", volume.name);
     let mount = |access| {
         let mut words = vec!["nosuid", "nodev", access];
-        if matches!(volume.kind.as_str(), "vfat" | "exfat") {
+        if matches!(volume.kind.as_str(), "vfat" | "exfat" | "ntfs") {
             words.push(&owner);
         }
         let options = Options::new(&volume.kind, words);
         volumes::mount(&device, &place.to_string_lossy(), &volume.kind, &options)
     };
-    // Some sticks have a switch against writing.
+    // Some sticks have a switch against writing, and those of other systems can only be read.
     let result = match mount("rw") {
         Err(err) if err.raw_os_error() == Some(libc::EROFS) => mount("ro"),
         result => result,

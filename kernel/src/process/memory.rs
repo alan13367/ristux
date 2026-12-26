@@ -235,6 +235,55 @@ impl Memory {
         Ok(self.space.lock().write(addr, bytes)?)
     }
 
+    /// Reads from this memory, also when the program of the current thread has another.
+    pub fn read(&self, addr: usize, output: &mut [u8]) -> Result<(), Unusable> {
+        self.repeat(|| {
+            self.prepare(addr, output.len(), UserAccess::Read)?;
+            Ok(self.space.lock().read(addr, output)?)
+        })
+    }
+
+    /// Writes also where the program itself may only read, which a debugger needs for its
+    /// breakpoints. The program gets its own copy of what it has from a file.
+    pub fn write_forced(&self, addr: usize, bytes: &[u8]) -> Result<(), Unusable> {
+        let mut done = 0;
+        while done < bytes.len() {
+            let start = addr.checked_add(done).ok_or(Unusable::Forbidden)?;
+            let len = (frame_allocator::FRAME_SIZE - start % frame_allocator::FRAME_SIZE)
+                .min(bytes.len() - done);
+            let part = &bytes[done..done + len];
+            self.repeat(|| {
+                self.prepare(start, len, UserAccess::Read)?;
+                Ok(self.space.lock().write_forced(start, part)?)
+            })?;
+            done += len;
+        }
+        Ok(())
+    }
+
+    /// How much of a range can be copied at once: all of it, or up to the end of a page if
+    /// something behind that is missing.
+    pub fn whole_part(&self, addr: usize, len: usize) -> usize {
+        let has_all = addr
+            .checked_add(len)
+            .is_some_and(|_| self.space.lock().has_all(addr, len));
+        match has_all {
+            true => len,
+            false => len.min(frame_allocator::FRAME_SIZE - addr % frame_allocator::FRAME_SIZE),
+        }
+    }
+
+    /// Tries again when a page has gone between its preparation and its use.
+    fn repeat(&self, mut f: impl FnMut() -> Result<(), Unusable>) -> Result<(), Unusable> {
+        const TRIES: usize = 8;
+        for _ in 1..TRIES {
+            if f().is_ok() {
+                return Ok(());
+            }
+        }
+        f()
+    }
+
     /// What tells the futex at an address apart from all others. Programs that share the
     /// memory get the same.
     pub fn futex(&self, addr: usize) -> Event {

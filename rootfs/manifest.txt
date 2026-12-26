@@ -8,6 +8,8 @@ file /bin/ssh ../build/programs/out/ssh
 file /bin/sshd ../build/programs/out/sshd
 file /bin/scp ../build/programs/out/scp
 file /bin/rsync ../build/programs/out/rsync
+file /bin/strace ../build/programs/out/strace
+file /bin/bwrap ../build/programs/out/bwrap
 file /bin/sftp ../build/programs/out/sftp
 file /bin/sftp-server ../build/programs/out/sftp-server
 file /bin/ssh-keygen ../build/programs/out/ssh-keygen
@@ -42,10 +44,20 @@ file /bin/network_tools_check testdata/network-tools.sh
 file /bin/accounts_check testdata/accounts.sh
 file /bin/cron_check testdata/cron.sh
 file /bin/rsync_check testdata/rsync.sh
+file /bin/strace_check testdata/strace.sh
+file /bin/bwrap_check testdata/bwrap.sh
 file /bin/portal_check testdata/portal.sh
 file /usr/share/testdata/choose-file.html testdata/choose-file.html
 file /bin/firewall_check testdata/firewall.sh
 file /bin/volumes_check testdata/volumes.sh
+file /usr/share/testdata/volumes/cut.img.xz testdata/volumes/cut.img.xz
+file /usr/share/testdata/volumes/cut.list testdata/volumes/cut.list
+file /usr/share/testdata/volumes/new.img.xz testdata/volumes/new.img.xz
+file /usr/share/testdata/volumes/new.list testdata/volumes/new.list
+file /usr/share/testdata/volumes/old.img.xz testdata/volumes/old.img.xz
+file /usr/share/testdata/volumes/old.list testdata/volumes/old.list
+file /usr/share/testdata/volumes/win.img.xz testdata/volumes/win.img.xz
+file /usr/share/testdata/volumes/win.list testdata/volumes/win.list
 file /bin/encryption_check testdata/encryption.sh
 file /bin/power_cut_work testdata/power-cuts.sh
 file /bin/edit ../build/userland/edit.elf
@@ -83,6 +95,7 @@ file /bin/proc_check ../build/userland/proc_check.elf
 file /bin/ipc_check ../build/userland/ipc_check.elf
 file /bin/sandbox_check ../build/userland/sandbox_check.elf
 file /bin/filter_check ../build/userland/filter_check.elf
+file /bin/trace_check ../build/userland/trace_check.elf
 file /bin/tty_check ../build/userland/tty_check.elf
 file /bin/input_check ../build/userland/input_check.elf
 file /bin/display_check ../build/userland/display_check.elf

@@ -149,15 +149,19 @@ linux shell
 - **People have the same names inside.** `linux add` and `linux install` write them into its
   `/etc/passwd`, and `sandbox` shows a copy with the names of those who came later.
 - **It has the `/etc/machine-id` of the computer,** which `init` makes at the first start.
+- **`bwrap` is our own.** Programs such as the readers of pictures in GTK start others with it. The
+  original needs name spaces, so `sandbox` shows `/bin/bwrap` of Ristux in its place, when the
+  system has the package `bubblewrap`. It takes the same options and makes a sandbox inside of
+  the other one. Three things differ: everything that the command has started ends with it,
+  `--uid` and `--gid` can only name the user, and an overlay has one directory below. Options
+  that need something else, such as `--userns`, are refused, not ignored.
 - **It needs room.** Debian with Python and `gcc` has about 400 MB. The disk of `make run` can
   grow to 16 GB. The image `build/disk.img`, which is also the live system, has about 300 MB left.
 
 ## What is next
 
 1. **Commands without `linux run`,** for programs that somebody uses all the time.
-2. **An own `bwrap`** that makes sandboxes of Ristux, for programs that start others in a sandbox, such
-   as the readers of pictures in GTK. Chromium needs name spaces, or has to run without its
-   sandbox.
+2. **Chromium.** It needs name spaces, or has to run without its sandbox.
 3. **More of the desktop:** dialogs that let a program ask for one file (portals), microphones after
    a question, and the protocols of Wayland for scaling and for input methods.
 4. **HTTP/3.** Its libraries need the options of UDP for ECN and for the address of a packet.

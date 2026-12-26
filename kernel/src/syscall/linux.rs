@@ -21,6 +21,7 @@ mod signals;
 mod sockets;
 mod sound;
 mod terminals;
+mod tracing;
 mod waiting;
 
 pub use signals::{handle_signals, signal_record};
@@ -177,6 +178,7 @@ pub const NR_setgid: u64 = 106;
 pub const NR_geteuid: u64 = 107;
 pub const NR_getegid: u64 = 108;
 pub const NR_setpgid: u64 = 109;
+pub const NR_ptrace: u64 = 101;
 pub const NR_getppid: u64 = 110;
 pub const NR_getpgrp: u64 = 111;
 pub const NR_setsid: u64 = 112;
@@ -289,6 +291,8 @@ pub const NR_close_range: u64 = 436;
 pub const NR_faccessat2: u64 = 439;
 pub const NR_ristux_thread_create: u64 = 451;
 // Far above those of Linux, which adds new ones all the time.
+pub const NR_process_vm_readv: u64 = 310;
+pub const NR_process_vm_writev: u64 = 311;
 pub const NR_seccomp: u64 = 317;
 pub const NR_sandbox_create: u64 = 4096;
 pub const NR_sandbox_limit: u64 = 4097;
@@ -466,6 +470,21 @@ static HOSTNAME: SpinLock<HostnameState> = SpinLock::new(HostnameState {
 extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
     // The registers of the program are safe now.
     crate::arch::x86_64::instructions::enable_interrupts();
+    let restart = if process::stops_at_calls() {
+        tracing::watched_call(frame, run_call)
+    } else {
+        let number = frame.rax;
+        let restart = run_call(frame);
+        tracing::stop_at_end(frame, number, restart)
+    };
+    if let Some(restart) = restart {
+        handle_signals(frame, Some(restart));
+    }
+}
+
+/// Returns something if a signal has interrupted the call. Its number is still in the register
+/// for the result then.
+fn run_call(frame: &mut TrapFrame) -> Option<signals::Restart> {
     // The call is found with a table. No guess may look behind its end.
     const CALLS: usize = 512;
     let nr = match frame.rax as usize {
@@ -482,7 +501,7 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
     let verdict = process::ask_filters(frame);
     if verdict != process::Verdict::Allow {
         filters::refuse(frame, verdict);
-        return;
+        return None;
     }
 
     // Numbers of processes and requests have 32 bits, and C libraries leave anything in the
@@ -632,8 +651,8 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_sandbox_enter => sandboxes::enter(a0 as usize),
         NR_sandbox_end => sandboxes::end(a0 as usize),
         NR_sandbox_usage => sandboxes::usage(a0 as usize, a1 as usize, a2 as usize),
-        NR_fork => clone_fork_child(frame, frame.rsp, None, false, false, Default::default()),
-        NR_vfork => clone_fork_child(frame, frame.rsp, None, true, true, Default::default()),
+        NR_fork => fork_child(frame, false),
+        NR_vfork => fork_child(frame, true),
         NR_execve => linux_execve(frame, a0 as usize, a1 as usize, a2 as usize),
         NR_execveat => linux_execveat(
             frame,
@@ -713,6 +732,14 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_fstatfs => files::fstatfs(a0 as usize, a1 as usize),
         NR_arch_prctl => linux_arch_prctl(a0 as i32, a1 as usize),
         NR_prctl => linux_prctl(a0 as i32, [a1, a2, a3, a4]),
+        NR_ptrace => tracing::ptrace(a0 as i64, a1 as i32 as i64, a2 as usize, a3 as usize),
+        NR_process_vm_readv | NR_process_vm_writev => tracing::copy_memory(
+            a0 as i32 as i64,
+            (a1 as usize, a2 as usize),
+            (a3 as usize, a4 as usize),
+            a5,
+            nr == NR_process_vm_writev,
+        ),
         NR_seccomp => filters::seccomp(a0 as u32, a1 as u32, a2 as usize),
         NR_capget => rights::capget(a0 as usize, a1 as usize),
         NR_capset => rights::capset(a0 as usize, a1 as usize),
@@ -883,19 +910,13 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         }
     };
 
-    let restart = match result {
-        Ok(value) => {
-            frame.rax = value;
-            return;
-        }
-        Err(RESTART) => signals::Restart::IfAsked,
-        Err(RESTART_WITHOUT_HANDLER) => signals::Restart::WithoutHandler,
-        Err(errno) => {
-            frame.rax = errno as u64;
-            return;
-        }
-    };
-    handle_signals(frame, Some(restart));
+    match result {
+        Ok(value) => frame.rax = value,
+        Err(RESTART) => return Some(signals::Restart::IfAsked),
+        Err(RESTART_WITHOUT_HANDLER) => return Some(signals::Restart::WithoutHandler),
+        Err(errno) => frame.rax = errno as u64,
+    }
+    None
 }
 
 fn normalize_fd_flags(flags: u64) -> u32 {
@@ -1025,6 +1046,8 @@ fn report_unknown_call(number: u64, rip: u64) {
 fn linux_prctl(what: i32, args: [u64; 4]) -> Result<u64, i64> {
     const PR_SET_PDEATHSIG: i32 = 1;
     const PR_GET_PDEATHSIG: i32 = 2;
+    const PR_GET_DUMPABLE: i32 = 3;
+    const PR_SET_DUMPABLE: i32 = 4;
     const PR_SET_NAME: i32 = 15;
     const PR_GET_NAME: i32 = 16;
     const PR_CAPBSET_READ: i32 = 23;
@@ -1073,6 +1096,11 @@ fn linux_prctl(what: i32, args: [u64; 4]) -> Result<u64, i64> {
             Ok(0)
         }
         PR_CAPBSET_READ if value <= LAST_CAPABILITY => Ok(1),
+        PR_GET_DUMPABLE => Ok((!process::is_private()).into()),
+        PR_SET_DUMPABLE if value <= 1 => {
+            process::set_private(value == 0);
+            Ok(0)
+        }
         PR_GET_SECCOMP => Ok(filters::mode()),
         PR_SET_SECCOMP => filters::set_mode(value, args[1] as usize),
         PR_SET_NO_NEW_PRIVS if args == [1, 0, 0, 0] => {
@@ -1115,7 +1143,7 @@ fn linux_get_robust_list(pid: i64, head_ptr: usize, len_ptr: usize) -> Result<u6
 }
 
 fn linux_clone(
-    frame: &TrapFrame,
+    frame: &mut TrapFrame,
     flags: u64,
     child_stack: usize,
     parent_tid: usize,
@@ -1153,7 +1181,9 @@ fn linux_clone(
     };
     if is_thread {
         let child = child_frame(frame, child_rsp);
-        return process::create_thread(&child, child_fs_base, places).map_err(map_fork_error);
+        let tid = process::create_thread(&child, child_fs_base, places).map_err(map_fork_error)?;
+        process::stop_after_making(frame, process::Making::Clone, tid);
+        return Ok(tid);
     }
     clone_fork_child(
         frame,
@@ -1188,17 +1218,25 @@ fn validate_clone_tls_base(tls: usize) -> Result<u64, i64> {
     Ok(tls as u64)
 }
 
-/// The child continues after the call, with 0 as its result.
+/// `fork`, or `vfork` if the parent waits and lends its memory.
+fn fork_child(frame: &mut TrapFrame, waits: bool) -> Result<u64, i64> {
+    let rsp = frame.rsp;
+    clone_fork_child(frame, rsp, None, waits, waits, Default::default())
+}
+
+/// The child continues after the call, with 0 as its result. Whoever lets the parent do one
+/// instruction after the other does not mean the child.
 fn child_frame(frame: &TrapFrame, rsp: u64) -> TrapFrame {
     TrapFrame {
         rax: 0,
         rsp,
+        rflags: frame.rflags & !process::SINGLE_STEP,
         ..*frame
     }
 }
 
 fn clone_fork_child(
-    frame: &TrapFrame,
+    frame: &mut TrapFrame,
     child_rsp: u64,
     child_fs_base: Option<u64>,
     lends_memory: bool,
@@ -1206,9 +1244,17 @@ fn clone_fork_child(
     places: process::NumberPlaces,
 ) -> Result<u64, i64> {
     let child = child_frame(frame, child_rsp);
-    let pid = process::fork(&child, child_fs_base, lends_memory, places).map_err(map_fork_error)?;
+    let making = if waits {
+        process::Making::Vfork
+    } else {
+        process::Making::Fork
+    };
+    let pid = process::fork(&child, child_fs_base, lends_memory, places, making)
+        .map_err(map_fork_error)?;
+    process::stop_after_making(frame, making, pid);
     if waits {
         process::wait_for_memory(pid);
+        process::stop_after_vfork(frame, pid);
     }
     Ok(pid)
 }

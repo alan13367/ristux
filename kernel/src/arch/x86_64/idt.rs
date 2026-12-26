@@ -693,7 +693,9 @@ fn raise_or_panic(frame: &TrapFrame, exception: &str, signal: Signal, code: i32,
         return;
     }
     crate::process::raise_error(signal, code, addr);
-    if crate::process::signal_action(signal).handler == crate::signal::DEFAULT_HANDLER {
+    let has_handler =
+        crate::process::signal_action(signal).handler != crate::signal::DEFAULT_HANDLER;
+    if !has_handler && !crate::process::is_watched() {
         crate::println!(
             "Process pid {} terminated by {} at {:#x}, error code {:#x}",
             crate::process::current_pid().unwrap_or(0),

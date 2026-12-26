@@ -158,6 +158,7 @@ pub fn may_examine(pid: Pid) -> bool {
             table.get(pid).is_some_and(|process| {
                 let other = &process.credentials;
                 [other.uid, other.euid, other.suid] == [own.uid; 3]
+                    && (!process.is_private || super::current_pid() == Some(pid))
             })
         })
 }

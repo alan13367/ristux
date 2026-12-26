@@ -6,6 +6,7 @@ perl ruby php lua java go	This language is not on Ristux itself. Use 'python3', 
 apt apt-get dpkg yum dnf rpm pacman apk brew snap	'pkg' has the packages of Ristux: 'pkg list' shows them, and 'sudo pkg upgrade' gets new versions. 'sudo linux install' gets programs that were made for Linux.
 docker podman	Use 'sandbox run' to run a command that reaches only what you give it.
 vim nvim nano emacs	Use 'edit FILE' to edit a file.
-strace ltrace gdb lldb	Programs cannot be traced on Ristux yet.
+ltrace	Use 'strace' to see the calls that a program makes to the kernel.
+gdb lldb	Use 'strace -f PROGRAM' to see what a program does, 'crashes' for where one crashed, and 'RUST_BACKTRACE=1' for a panic.
 screen	Use 'tmux'.
 htop	Use 'top'.

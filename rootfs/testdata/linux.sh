@@ -38,6 +38,8 @@ ln -s ../run/resolv.conf tree/etc/resolv.conf
 mkdir tree/sbin
 printf '#!/bin/sh\necho "$@" > /opt/installed\n[ "$3" != none ]\n' > tree/sbin/apk
 chmod 755 tree/sbin/apk
+mkdir -p tree/usr/bin tree/proc tree/dev
+echo "the one that needs name spaces" > tree/usr/bin/bwrap
 tar -cf small.tar -C tree .
 echo inside > project/file
 echo secret > /home/tux/.ssh/key
@@ -74,6 +76,8 @@ is "servers for names" "$(linux run cat /etc/resolv.conf)" "$(cat /etc/resolv.co
 linux run touch /etc/new 2> /dev/null; is "the system stays as it is" $? 1
 
 is "the name of a user" "$(as tux /home/tux/work 'linux run id -un')" tux
+is "a sandbox inside" "$(linux run /usr/bin/bwrap --ro-bind / / --proc /proc --dev /dev --tmpfs /opt sh -c 'ls /opt; echo in; touch /x 2> /dev/null || echo no' 2>&1)" "in
+no"
 useradd -m gnu; is "somebody new" "$(as gnu /home/gnu 'linux run id -un')" gnu; userdel -r gnu
 is "the number of the computer" "$(linux run cat /etc/machine-id)" "$(cat /etc/machine-id)"
 is "below the home directory" "$(as tux /home/tux/work 'linux run sh -c "pwd; cat file"')" "/home/tux/work

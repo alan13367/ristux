@@ -548,6 +548,17 @@ fn furnish(sandbox: &Sandbox, root: &Path) -> Result<()> {
             sandbox.replace(&cover, place).map_err(failed(place))?;
         }
     }
+    // The one of the other system needs name spaces, which are not there.
+    let place = Path::new("/bin/bwrap");
+    let cover = within(root, Path::new("/usr/bin/bwrap"));
+    if cover.is_file()
+        && let Ok(own) = fs::canonicalize(place)
+    {
+        sandbox
+            .allow(&own, READ | RUN, true)
+            .and_then(|()| sandbox.replace(&cover, &own))
+            .map_err(failed(place))?;
+    }
     sandbox.set_root(root).map_err(failed(root))
 }
 

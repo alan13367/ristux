@@ -103,7 +103,7 @@ impl Volume {
         match self {
             Self::Ext2(_) => Some(&JOURNALS),
             Self::Fat(_) => Some(&STICKS),
-            Self::Memory(_) | Self::Firmware(_) | Self::Proc => None,
+            Self::Foreign(_) | Self::Memory(_) | Self::Firmware(_) | Self::Proc => None,
         }
     }
 

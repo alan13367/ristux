@@ -29,6 +29,7 @@ use super::{
     efivars::{self, EfiVars},
     ext2::Ext2Fs,
     fat::{self, FatFs},
+    foreign::{self, ForeignFs},
     memfs::MemFs,
     node::{
         BlockDevice, DeviceKind, DirectoryEntry, FsResult, Ino, NAME_MAX, NewContent, NewNode,
@@ -191,6 +192,8 @@ pub struct MountOptions<'a> {
 enum Volume {
     Ext2(Box<Ext2Fs>),
     Fat(Box<FatFs>),
+    /// Another system wrote it, and here it can only be read.
+    Foreign(Box<ForeignFs>),
     Memory(MemFs),
     Firmware(EfiVars),
     Proc,
@@ -401,6 +404,7 @@ macro_rules! volume {
         match $self {
             Volume::Ext2($fs) => $call,
             Volume::Fat($fs) => $call,
+            Volume::Foreign($fs) => $call,
             Volume::Memory($fs) => $call,
             Volume::Firmware($fs) => $call,
             Volume::Proc => $proc,
@@ -524,7 +528,7 @@ impl Volume {
         match self {
             Self::Ext2(fs) => fs.sync(clean),
             Self::Fat(fs) => fs.sync(clean),
-            Self::Memory(_) | Self::Firmware(_) | Self::Proc => Ok(()),
+            Self::Foreign(_) | Self::Memory(_) | Self::Firmware(_) | Self::Proc => Ok(()),
         }
     }
 }
@@ -2572,20 +2576,43 @@ fn fat_rights(options: &MountOptions) -> FsResult<fat::Rights> {
     Ok(rights)
 }
 
-/// Opens a volume of FAT without stopping others, because a large one takes a while.
-fn fat_mount(source: &str, kind: &str, options: &MountOptions) -> FsResult<Mount> {
-    let rights = fat_rights(options)?;
-    let device = with_vfs(|vfs| {
+fn unused_device(source: &str) -> FsResult<BlockDevice> {
+    with_vfs(|vfs| {
         let device = vfs.block_device(source)?;
         vfs.check_device_unused(device)?;
-        Ok::<_, VfsError>(device)
-    })?;
-    let (start, count) = (device.start_sector, device.sector_count);
-    let fs = FatFs::mount(device.disk()?, start, count, rights)?;
-    let found = fs.kind();
-    if (found == "exfat") != (kind == "exfat") {
-        return Err(VfsError::Invalid);
+        Ok(device)
+    })
+}
+
+/// Opens a volume of another system, also without stopping others.
+fn foreign_mount(source: &str, kind: &str, options: &MountOptions) -> FsResult<Mount> {
+    let format = match kind {
+        "ext4" if options.data.is_empty() => foreign::Format::Ext4,
+        "ext4" => return Err(VfsError::Invalid),
+        _ => foreign::Format::Ntfs,
+    };
+    let rights = fat_rights(options)?;
+    // As with a disk that has a switch against writing.
+    if !options.is_read_only {
+        return Err(VfsError::ReadOnly);
     }
+    let device = unused_device(source)?;
+    let (start, count) = (device.start_sector, device.sector_count);
+    let fs = ForeignFs::mount(device.disk()?, start, count, format, rights)?;
+    Ok(Mount {
+        source: String::from(source),
+        kind: fs.kind(),
+        device: Some(device),
+        options: match format {
+            foreign::Format::Ext4 => String::new(),
+            foreign::Format::Ntfs => rights_text(&rights),
+        },
+        volume: Volume::Foreign(Box::new(fs)),
+        ..memory_mount("tmpfs", 0o755)
+    })
+}
+
+fn rights_text(rights: &fat::Rights) -> String {
     let fat::Rights {
         owner,
         group,
@@ -2593,26 +2620,38 @@ fn fat_mount(source: &str, kind: &str, options: &MountOptions) -> FsResult<Mount
         directory_mask,
         ..
     } = rights;
+    format!("uid={owner},gid={group},fmask={file_mask:04o},dmask={directory_mask:04o}")
+}
+
+/// Opens a volume of FAT without stopping others, because a large one takes a while.
+fn fat_mount(source: &str, kind: &str, options: &MountOptions) -> FsResult<Mount> {
+    let rights = fat_rights(options)?;
+    let device = unused_device(source)?;
+    let (start, count) = (device.start_sector, device.sector_count);
+    let fs = FatFs::mount(device.disk()?, start, count, rights)?;
+    let found = fs.kind();
+    if (found == "exfat") != (kind == "exfat") {
+        return Err(VfsError::Invalid);
+    }
     Ok(Mount {
         volume: Volume::Fat(Box::new(fs)),
         source: String::from(source),
         kind: found,
         device: Some(device),
-        options: format!(
-            "uid={owner},gid={group},fmask={file_mask:04o},dmask={directory_mask:04o}"
-        ),
+        options: rights_text(&rights),
         ..memory_mount("tmpfs", 0o755)
     })
 }
 
 /// Mounts a filesystem on a directory. The caller has checked that the user may.
 pub fn mount(source: &str, target: At, kind: &str, options: &MountOptions) -> FsResult<()> {
-    let mut fat = match kind {
+    let mut opened = match kind {
         "vfat" | "msdos" | "exfat" => Some(fat_mount(source, kind, options)?),
+        "ext4" | "ntfs" | "ntfs3" => Some(foreign_mount(source, kind, options)?),
         _ if !options.data.is_empty() => return Err(VfsError::Invalid),
         _ => None,
     };
-    with_vfs(|vfs| {
+    let result = with_vfs(|vfs| {
         // `unlock` runs from the boot files, and puts the system in their place.
         if matches!(kind, "ext2" | "ext3")
             && matches!(vfs.volume(vfs.root)?, Volume::Memory(_))
@@ -2623,7 +2662,7 @@ pub fn mount(source: &str, target: At, kind: &str, options: &MountOptions) -> Fs
             return Ok(());
         }
         let mount = match kind {
-            _ if let Some(mount) = fat.take() => {
+            _ if let Some(mount) = opened.take() => {
                 // Somebody else can have been faster.
                 mount
                     .device
@@ -2647,7 +2686,14 @@ pub fn mount(source: &str, target: At, kind: &str, options: &MountOptions) -> Fs
             ..mount
         };
         vfs.mount(target, mount)
-    })
+    });
+    match result {
+        // It has something that only ext4 knows.
+        Err(VfsError::Unsupported) if matches!(kind, "ext2" | "ext3") => {
+            mount(source, target, "ext4", options)
+        }
+        result => result,
+    }
 }
 
 /// Makes a view of a part of a device that is encrypted. See `storage::encrypted`.
@@ -2938,6 +2984,9 @@ impl File {
 
     /// Reads a file in `/proc`. Making its text can need any lock, so none is held.
     fn read_made_text(&self, ino: Ino, at: Option<u64>, output: &mut [u8]) -> FsResult<usize> {
+        if let Some(pid) = procfs::memory_owner(ino) {
+            return self.use_memory(at, |addr| process::read_memory(pid, addr, output));
+        }
         let text = procfs::text(ino)?;
         with_vfs(|vfs| {
             let file = vfs.file_mut(self)?;
@@ -2948,6 +2997,33 @@ impl File {
             }
             Ok(count)
         })
+    }
+
+    /// Reads or writes the memory of a process, at the position or at another address.
+    fn use_memory(
+        &self,
+        at: Option<u64>,
+        work: impl FnOnce(usize) -> Option<usize>,
+    ) -> FsResult<usize> {
+        let position: FsResult<_> = with_vfs(|vfs| Ok(vfs.file_mut(self)?.offset));
+        let addr = at.map_or(position, Ok)?;
+        let count = work(addr as usize).ok_or(VfsError::Io)?;
+        if at.is_none() {
+            with_vfs(|vfs| {
+                let file = vfs.file_mut(self)?;
+                file.offset = addr.saturating_add(count as u64);
+                FsResult::Ok(())
+            })?;
+        }
+        Ok(count)
+    }
+
+    /// Writes to a file in `/proc`.
+    fn write_made(&self, ino: Ino, at: Option<u64>, input: &[u8]) -> FsResult<usize> {
+        match procfs::memory_owner(ino) {
+            Some(pid) => self.use_memory(at, |addr| process::write_memory(pid, addr, input)),
+            None => procfs::write(ino, input),
+        }
     }
 
     /// The number that `stat` gives for what is not in the tree.
@@ -2986,14 +3062,17 @@ impl File {
             return special.write(input);
         }
         match self.write_to_volume(None, input) {
-            Err(VfsError::IsText(ino)) => procfs::write(ino, input),
+            Err(VfsError::IsText(ino)) => self.write_made(ino, None, input),
             result => result,
         }
     }
 
     pub fn write_at(&self, offset: u64, input: &[u8]) -> FsResult<usize> {
         self.check_has_position()?;
-        self.write_to_volume(Some(offset), input)
+        match self.write_to_volume(Some(offset), input) {
+            Err(VfsError::IsText(ino)) => self.write_made(ino, Some(offset), input),
+            result => result,
+        }
     }
 
     /// Writes, and waits for the disk if the file was opened with `O_SYNC` or `O_DSYNC`, or if

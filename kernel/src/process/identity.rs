@@ -1,6 +1,6 @@
 //! User, groups, and limits of the current process.
 
-use super::{Pid, current_pid, with_current, with_current_read, with_table};
+use super::{Pid, Process, current_pid, with_current, with_current_read, with_table};
 use crate::security::Credentials;
 
 pub fn current_uid() -> u32 {
@@ -33,7 +33,7 @@ pub fn keep_rights() {
 }
 
 pub fn set_current_uid(uid: u32) -> Result<(), ()> {
-    with_current(|p| {
+    change_ids(|p| {
         if p.credentials.is_superuser() {
             p.credentials.uid = uid;
             p.credentials.euid = uid;
@@ -46,11 +46,10 @@ pub fn set_current_uid(uid: u32) -> Result<(), ()> {
         }
         Err(())
     })
-    .unwrap_or(Err(()))
 }
 
 pub fn set_current_gid(gid: u32) -> Result<(), ()> {
-    with_current(|p| {
+    change_ids(|p| {
         if p.credentials.is_superuser() {
             p.credentials.gid = gid;
             p.credentials.egid = gid;
@@ -63,7 +62,6 @@ pub fn set_current_gid(gid: u32) -> Result<(), ()> {
         }
         Err(())
     })
-    .unwrap_or(Err(()))
 }
 
 pub fn set_current_resuid(
@@ -71,7 +69,7 @@ pub fn set_current_resuid(
     euid: Option<u32>,
     suid: Option<u32>,
 ) -> Result<(), ()> {
-    with_current(|p| {
+    change_ids(|p| {
         let old = p.credentials;
         let allowed =
             |uid: u32| old.is_superuser() || uid == old.uid || uid == old.euid || uid == old.suid;
@@ -101,6 +99,21 @@ pub fn set_current_resuid(
         }
         Ok(())
     })
+}
+
+/// Changes who the current process is. What it knows from before, others with its new user may
+/// not see.
+fn change_ids(f: impl FnOnce(&mut Process) -> Result<(), ()>) -> Result<(), ()> {
+    with_current(|process| {
+        let ids = |process: &Process| {
+            let it = &process.credentials;
+            (it.uid, it.euid, it.gid, it.egid)
+        };
+        let old = ids(process);
+        let result = f(process);
+        process.is_private |= old != ids(process);
+        result
+    })
     .unwrap_or(Err(()))
 }
 
@@ -127,23 +140,21 @@ fn set_real_and_effective(
 }
 
 pub fn set_current_reuid(real: Option<u32>, effective: Option<u32>) -> Result<(), ()> {
-    with_current(|process| {
+    change_ids(|process| {
         let ids = &mut process.credentials;
         let is_superuser = ids.is_superuser();
         let all = (&mut ids.uid, &mut ids.euid, &mut ids.suid);
         set_real_and_effective(all, real, effective, is_superuser)
     })
-    .unwrap_or(Err(()))
 }
 
 pub fn set_current_regid(real: Option<u32>, effective: Option<u32>) -> Result<(), ()> {
-    with_current(|process| {
+    change_ids(|process| {
         let ids = &mut process.credentials;
         let is_superuser = ids.is_superuser();
         let all = (&mut ids.gid, &mut ids.egid, &mut ids.sgid);
         set_real_and_effective(all, real, effective, is_superuser)
     })
-    .unwrap_or(Err(()))
 }
 
 /// Process group and session of a process, or of the current one.
@@ -164,7 +175,7 @@ pub fn set_current_resgid(
     egid: Option<u32>,
     sgid: Option<u32>,
 ) -> Result<(), ()> {
-    with_current(|p| {
+    change_ids(|p| {
         let old = p.credentials;
         let allowed =
             |gid: u32| old.is_superuser() || gid == old.gid || gid == old.egid || gid == old.sgid;
@@ -194,7 +205,6 @@ pub fn set_current_resgid(
         }
         Ok(())
     })
-    .unwrap_or(Err(()))
 }
 
 pub fn set_current_groups(groups: &[u32]) -> Result<(), ()> {

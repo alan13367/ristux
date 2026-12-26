@@ -20,6 +20,7 @@ mod sandbox;
 mod scheduling;
 mod signals;
 mod terminals;
+mod tracing;
 
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -57,6 +58,7 @@ pub use scheduling::*;
 use signals::Pending;
 pub use signals::*;
 pub use terminals::*;
+pub use tracing::*;
 
 static PROCESS_TABLE: SpinLock<ProcessTable> = SpinLock::new(ProcessTable {
     processes: Vec::new(),
@@ -105,6 +107,8 @@ struct ThreadEntry {
     signal_stack: Option<SignalStack>,
     /// Where to write 0 when the thread ends.
     clear_tid: usize,
+    /// Whoever watches it with `ptrace`.
+    trace: Option<tracing::Trace>,
 }
 
 pub struct Process {
@@ -156,6 +160,10 @@ pub struct Process {
     ended_runtime: u64,
     /// The same for children that were waited for.
     children_runtime: u64,
+    /// Threads that it watched, have ended, and are not its children. It does not know yet.
+    ended_tracees: Vec<ChildChange>,
+    /// Others of the same user may not look into it.
+    is_private: bool,
     /// The first one stays for as long as the process exists.
     threads: Vec<ThreadEntry>,
 }
@@ -171,6 +179,8 @@ pub enum WaitStatus {
     Signaled(u8),
     Stopped(u8),
     Continued,
+    /// For whoever watches it: the signal, and an event in the next byte.
+    Traced(u32),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -253,6 +263,7 @@ impl ThreadEntry {
             awaited: 0,
             signal_stack: None,
             clear_tid,
+            trace: None,
         }
     }
 
@@ -358,6 +369,16 @@ impl ProcessTable {
         let reason = process.ending.unwrap_or(ExitReason::Exited(0));
         process.state = ProcessState::Zombie(reason);
         let parent = process.parent;
+        if !self.is_watched_by_parent(index) {
+            let process = &mut self.processes[index];
+            let change = tracing::end_of(process, pid, 0);
+            let trace = process
+                .threads
+                .first_mut()
+                .and_then(|first| first.trace.take());
+            self.end_trace(trace, change);
+        }
+        self.end_tracing_by(pid);
         sched::notify(Event::Ended(pid));
         self.leave_sandbox(&self.processes[index]);
         let is_forgotten = parent
@@ -374,8 +395,17 @@ impl ProcessTable {
         selector: WaitSelector,
         options: WaitOptions,
     ) -> (WaitOutcome, Option<Process>) {
-        let mut outcome = WaitOutcome::NoChildren;
+        let (watches, change) = self.take_trace_change(pid, selector, options);
+        if let Some(change) = change {
+            return (WaitOutcome::Found(change), None);
+        }
+        let mut outcome = match watches {
+            true => WaitOutcome::NothingYet,
+            false => WaitOutcome::NoChildren,
+        };
         for index in 0..self.processes.len() {
+            // Its stops were reported above.
+            let is_watched = self.is_watched_by_parent(index);
             let process = &mut self.processes[index];
             if process.parent != Some(pid) || !selector.matches(process) {
                 continue;
@@ -404,11 +434,15 @@ impl ProcessTable {
                     }
                     return (found, Some(process));
                 }
-                ProcessState::Stopped(signal) if options.stopped && !process.is_stop_reported => {
+                ProcessState::Stopped(signal)
+                    if options.stopped && !process.is_stop_reported && !is_watched =>
+                {
                     process.is_stop_reported = !options.keep;
                     return (change(process, WaitStatus::Stopped(signal)), None);
                 }
-                ProcessState::Alive if options.continued && !process.is_continue_reported => {
+                ProcessState::Alive
+                    if options.continued && !process.is_continue_reported && !is_watched =>
+                {
                     process.is_continue_reported = !options.keep;
                     return (change(process, WaitStatus::Continued), None);
                 }
@@ -592,6 +626,8 @@ pub fn start_init(path: &str) -> Result<(), ExecError> {
         parent_death_signal: None,
         ended_runtime: 0,
         children_runtime: 0,
+        ended_tracees: Vec::new(),
+        is_private: false,
         threads: Vec::from([ThreadEntry::new(Arc::clone(&handle), 0, 0)]),
     };
     if with_table(|table| table.add(process)).is_err() {
@@ -662,6 +698,7 @@ pub fn fork(
     fs_base: Option<u64>,
     lends_memory: bool,
     places: NumberPlaces,
+    making: Making,
 ) -> Result<Pid, ForkError> {
     let thread = sched::current().ok_or(ForkError::NoSuchProcess)?;
     let parent = current_pid().ok_or(ForkError::NoSuchProcess)?;
@@ -699,7 +736,8 @@ pub fn fork(
         signal_stack: signal_stack(),
         ..ThreadEntry::new(Arc::clone(&handle), mask, places.cleared)
     });
-    let child = with_current(|process| {
+    threads[0].watch(tracing::trace_for_new(making));
+    let mut child = with_current(|process| {
         Some(Process {
             pid,
             parent: Some(parent),
@@ -734,6 +772,8 @@ pub fn fork(
             parent_death_signal: None,
             ended_runtime: 0,
             children_runtime: 0,
+            ended_tracees: Vec::new(),
+            is_private: process.is_private,
             threads,
         })
     })
@@ -747,6 +787,7 @@ pub fn fork(
         if table.has_too_many_threads(&child) || table.is_sandbox_full(&child) {
             return Err((child, ForkError::TooMany));
         }
+        table.check_trace(&mut child.threads[0]);
         // With the lock, so that a thread which gives filters to all others cannot miss it.
         handle.set_filter(thread.filter());
         table
@@ -809,8 +850,10 @@ pub fn create_thread(
     places.store(tid, &memory);
     let handle = Thread::for_program(tid, pid, memory, frame, fs_base, registers)
         .ok_or(ForkError::OutOfMemory)?;
-    let mask = signal_mask();
+    let mut entry = ThreadEntry::new(Arc::clone(&handle), signal_mask(), places.cleared);
+    entry.watch(tracing::trace_for_new(Making::Clone));
     with_table(|table| {
+        table.check_trace(&mut entry);
         let process = table.get(pid).ok_or(ForkError::NoSuchProcess)?;
         if table.has_too_many_threads(process) || table.is_sandbox_full(process) {
             return Err(ForkError::TooMany);
@@ -822,9 +865,7 @@ pub fn create_thread(
             return Err(ForkError::OutOfMemory);
         }
         handle.set_filter(current.filter());
-        process
-            .threads
-            .push(ThreadEntry::new(Arc::clone(&handle), mask, places.cleared));
+        process.threads.push(entry);
         Ok(())
     })?;
     sched::start(handle);
@@ -847,6 +888,7 @@ pub fn exec(
 ) -> Result<(), ExecError> {
     let limits = with_current(|process| process.limits).ok_or(ExecError::OutOfMemory)?;
     let start_entry = record::describe_start(name, &args);
+    let old_tid = current_tid().unwrap_or(0);
     let image = image::load(program, name, args, env, current_credentials(), &limits)?;
     let start = image.start;
     let memory = image.memory;
@@ -866,6 +908,7 @@ pub fn exec(
         process.actions.reset_for_new_program();
         alarms::forget_timers(process);
         process.sole_thread = None;
+        process.is_private = image.is_private;
         #[cfg(feature = "broken-calls")]
         process.broken.start_program();
         (
@@ -889,6 +932,7 @@ pub fn exec(
         record::add_start(&entry);
     }
     *frame = start_frame(&start);
+    tracing::stop_after_exec(frame, old_tid);
     Ok(())
 }
 
@@ -911,6 +955,8 @@ fn end_other_threads() -> bool {
     if is_first != Some(true) {
         return false;
     }
+    // Some can wait for whoever watches them.
+    sched::notify(Event::Continue(pid));
     let others_ended = || {
         with_current(|process| {
             process
@@ -950,6 +996,7 @@ pub fn exit_group(reason: ExitReason) -> ! {
         for thread in &process.threads {
             thread.interrupt();
         }
+        sched::notify(Event::Continue(process.pid));
     });
     exit_thread(0)
 }
@@ -986,14 +1033,19 @@ pub fn exit_thread(status: i32) -> ! {
         let handle = process.threads[index].handle.take();
         process.ended_runtime += handle.as_deref().map_or(0, sched::runtime);
         let is_last = process.threads.iter().all(ThreadEntry::has_ended);
+        let change = tracing::end_of(process, process.threads[index].tid, status);
         // Nobody asks for the others any more.
-        if index != 0 {
-            process.threads.remove(index);
-        }
-        (is_last, process.pid, handle)
+        let trace = match index {
+            0 => None,
+            _ => process.threads.remove(index).trace,
+        };
+        (is_last, process.pid, handle, trace, change)
     });
-    if let Some((is_last, pid, handle)) = ended {
+    if let Some((is_last, pid, handle, trace, change)) = ended {
         drop(handle);
+        if trace.is_some() {
+            with_table(|table| table.end_trace(trace, change));
+        }
         if is_last {
             finish_process(pid);
         } else {

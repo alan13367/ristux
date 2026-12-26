@@ -10,6 +10,7 @@ pub mod devices;
 pub mod disks;
 pub mod ext2;
 pub mod fat;
+pub mod foreign;
 pub mod format;
 pub mod frames;
 pub mod glob;
