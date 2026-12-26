@@ -624,7 +624,8 @@ impl Tree {
     }
 }
 
-fn mode_text(mode: u32) -> String {
+/// Such as `drwxr-xr-x`.
+pub fn mode_text(mode: u32) -> String {
     let kind = match mode & 0o170_000 {
         0o040_000 => 'd',
         0o120_000 => 'l',

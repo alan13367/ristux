@@ -1,5 +1,6 @@
 //! Calculates with numbers of any length.
 
+mod dc;
 mod number;
 mod parse;
 
@@ -77,8 +78,21 @@ struct Machine {
     names: Vec<String>,
 }
 
+/// How many digits a line can have, or zero for all.
+fn line_width() -> usize {
+    env::var("BC_LINE_LENGTH")
+        .or_else(|_| env::var("DC_LINE_LENGTH"))
+        .ok()
+        .and_then(|text| text.parse::<usize>().ok())
+        .map_or(69, |width| width.saturating_sub(1))
+}
+
 fn main() -> ExitCode {
     end_with_reader();
+    let called = env::args_os().next().unwrap_or_default();
+    if called.to_string_lossy().rsplit('/').next() == Some("dc") {
+        return dc::main();
+    }
     let found = match KNOWN.parse(args::all()) {
         Ok(found) => found,
         Err(message) => {
@@ -95,10 +109,6 @@ fn main() -> ExitCode {
         println!("bc (ristux) {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
-    let width = env::var("BC_LINE_LENGTH")
-        .ok()
-        .and_then(|text| text.parse::<usize>().ok())
-        .map_or(69, |width| width.saturating_sub(1));
     let mut machine = Machine {
         variables: HashMap::new(),
         arrays: HashMap::new(),
@@ -108,7 +118,7 @@ fn main() -> ExitCode {
         output_base: Num::from(10),
         last: Num::default(),
         has_library: has('l'),
-        width,
+        width: line_width(),
         depth: 0,
         names: Vec::new(),
     };

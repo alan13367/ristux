@@ -9,6 +9,8 @@ use super::frame_allocator::{self, FRAME_SIZE, Frame};
 
 const ENTRY_COUNT: usize = 512;
 const PRESENT: u64 = 1 << 0;
+/// The processor sets this one.
+const DIRTY: u64 = 1 << 6;
 const WRITABLE: u64 = 1 << 1;
 const USER: u64 = 1 << 2;
 const WRITE_THROUGH: u64 = 1 << 3;
@@ -731,6 +733,11 @@ pub const fn frame_of(entry: u64) -> Frame {
 
 pub const fn is_present(entry: u64) -> bool {
     entry & PRESENT != 0
+}
+
+/// Whether something was written there since the page exists.
+pub const fn is_dirty(entry: u64) -> bool {
+    entry & DIRTY != 0
 }
 
 pub const fn is_writable(entry: u64) -> bool {

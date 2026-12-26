@@ -22,6 +22,7 @@ pub fn init() {
 
 pub fn _print(args: fmt::Arguments<'_>) {
     instructions::without_interrupts(|| {
+        crate::messages::keep(args);
         let _ = drivers::serial::write_fmt(args);
         console::write_fmt(args);
     });

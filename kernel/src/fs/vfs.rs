@@ -23,7 +23,7 @@ mod layers;
 mod notices;
 pub mod saving;
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use super::{
     efivars::{self, EfiVars},
@@ -87,8 +87,13 @@ pub struct File(Arc<Handle>);
 enum Handle {
     /// Index in `Vfs::open`.
     Tree(usize),
-    /// Together with its status flags.
-    Special(Special, AtomicU32),
+    Special(Special, SpecialStatus),
+}
+
+struct SpecialStatus {
+    flags: AtomicU32,
+    /// What `stat` says, which nothing else has had.
+    number: u64,
 }
 
 impl Handle {
@@ -1335,6 +1340,7 @@ impl Vfs {
                 return Err(VfsError::IsSound(device));
             }
             NodeKind::Device(DeviceKind::Display) => return Err(VfsError::IsDisplay),
+            NodeKind::Device(DeviceKind::Messages) => return Err(VfsError::IsMessages),
             NodeKind::Device(DeviceKind::Tty) => match options.terminal {
                 Some(Terminal::Console(number)) => {
                     Object::Node(node, NodeKind::Device(DeviceKind::Virtual(number)))
@@ -1663,7 +1669,7 @@ impl Vfs {
             return volume.read(node.ino, offset, output);
         };
         match device {
-            DeviceKind::Zero => {
+            DeviceKind::Zero | DeviceKind::Full => {
                 output.fill(0);
                 Ok(output.len())
             }
@@ -1701,6 +1707,7 @@ impl Vfs {
             DeviceKind::Null
             | DeviceKind::Serial
             | DeviceKind::Display
+            | DeviceKind::Messages
             | DeviceKind::Ptmx
             | DeviceKind::PtySlave(_) => Ok(0),
         }
@@ -1758,6 +1765,10 @@ impl Vfs {
             Object::Node(_, NodeKind::Device(device)) => {
                 self.write_device(device, offset, input)?
             }
+            // `File::write` goes on with these without the lock.
+            Object::Node(node, NodeKind::File) if matches!(self.volume(node)?, Volume::Proc) => {
+                return Err(VfsError::IsText(node.ino));
+            }
             Object::Node(node, _) => self.write_file(node, offset, input)?,
             _ if at.is_some() => return Err(VfsError::NotSeekable),
             Object::Pipe(pipe) => self.pipe_mut(pipe)?.write(input)?,
@@ -1810,6 +1821,7 @@ impl Vfs {
             DeviceKind::Null | DeviceKind::Zero | DeviceKind::Random | DeviceKind::URandom => {
                 Ok(input.len())
             }
+            DeviceKind::Full => Err(VfsError::NoSpace),
             // Opening these gives something else.
             DeviceKind::Front
             | DeviceKind::Tty
@@ -1817,6 +1829,7 @@ impl Vfs {
             | DeviceKind::Input(_)
             | DeviceKind::Sound(_)
             | DeviceKind::Display
+            | DeviceKind::Messages
             | DeviceKind::Ptmx
             | DeviceKind::PtySlave(_) => Err(VfsError::Invalid),
         }
@@ -2320,7 +2333,9 @@ fn device_metadata(kind: DeviceKind) -> FileMetadata {
         | DeviceKind::Front
         | DeviceKind::Keyboard
         | DeviceKind::Input(_)
-        | DeviceKind::Display => 0o600,
+        | DeviceKind::Display
+        // They say where the kernel is in memory, among other things.
+        | DeviceKind::Messages => 0o600,
         // A log that everyone may add to.
         DeviceKind::Serial => 0o622,
         _ => 0o666,
@@ -2423,6 +2438,8 @@ fn set_up(vfs: &mut Vfs, initrd: &Initrd) -> FsResult<()> {
     for (name, kind) in [
         ("null", DeviceKind::Null),
         ("zero", DeviceKind::Zero),
+        ("full", DeviceKind::Full),
+        ("kmsg", DeviceKind::Messages),
         ("random", DeviceKind::Random),
         ("urandom", DeviceKind::URandom),
         ("console", DeviceKind::Console),
@@ -2746,6 +2763,10 @@ pub fn open(at: At, options: OpenOptions, user: Credentials) -> FsResult<File> {
             let display = drivers::display::open(current_console())?;
             Ok(File::from_special(Special::Display(display), options.flags))
         }
+        Err(VfsError::IsMessages) => {
+            let reader = crate::messages::open();
+            Ok(File::from_special(Special::Messages(reader), options.flags))
+        }
         result => result.map(File::new),
     }
 }
@@ -2869,7 +2890,12 @@ impl File {
     }
 
     pub fn from_special(special: Special, flags: u32) -> Self {
-        Self(Arc::new(Handle::Special(special, AtomicU32::new(flags))))
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let status = SpecialStatus {
+            flags: AtomicU32::new(flags),
+            number: NEXT.fetch_add(1, Ordering::Relaxed),
+        };
+        Self(Arc::new(Handle::Special(special, status)))
     }
 
     pub fn special(&self) -> Option<&Special> {
@@ -2926,7 +2952,10 @@ impl File {
 
     /// The number that `stat` gives for what is not in the tree.
     pub fn number(&self) -> Option<u64> {
-        self.special().map(|_| Arc::as_ptr(&self.0) as usize as u64)
+        match &*self.0 {
+            Handle::Tree(_) => None,
+            Handle::Special(_, status) => Some(status.number),
+        }
     }
 
     pub fn internet_socket(&self) -> Option<Arc<crate::net::socket::Socket>> {
@@ -2956,7 +2985,10 @@ impl File {
         if let Some(special) = self.special() {
             return special.write(input);
         }
-        self.write_to_volume(None, input)
+        match self.write_to_volume(None, input) {
+            Err(VfsError::IsText(ino)) => procfs::write(ino, input),
+            result => result,
+        }
     }
 
     pub fn write_at(&self, offset: u64, input: &[u8]) -> FsResult<usize> {
@@ -2998,6 +3030,9 @@ impl File {
         const SEEK_DATA: u32 = 3;
         const SEEK_HOLE: u32 = 4;
 
+        if let Some(Special::Messages(reader)) = self.special() {
+            return reader.seek(offset, whence);
+        }
         self.check_has_position()?;
         if !matches!(whence, SEEK_DATA | SEEK_HOLE) {
             return with_vfs(|vfs| vfs.seek(self, offset, whence));
@@ -3108,15 +3143,15 @@ impl File {
     }
 
     pub fn status_flags(&self) -> u32 {
-        if let Handle::Special(_, flags) = &*self.0 {
-            return flags.load(Ordering::Relaxed);
+        if let Handle::Special(_, status) = &*self.0 {
+            return status.flags.load(Ordering::Relaxed);
         }
         with_vfs(|vfs| vfs.file(self).map_or(0, |file| file.flags))
     }
 
     pub fn set_status_flags(&self, flags: u32, append: bool) {
-        if let Handle::Special(_, old) = &*self.0 {
-            old.store(flags, Ordering::Relaxed);
+        if let Handle::Special(_, status) = &*self.0 {
+            status.flags.store(flags, Ordering::Relaxed);
             return;
         }
         with_vfs(|vfs| {
@@ -3167,9 +3202,8 @@ impl File {
     }
 
     pub fn stat(&self) -> FsResult<Stat> {
-        if let Some(special) = self.special() {
-            // The address is a number that nothing else has meanwhile.
-            return Ok(stat_stream(Arc::as_ptr(&self.0) as usize, special.kind()));
+        if let Handle::Special(special, status) = &*self.0 {
+            return Ok(stat_stream(status.number as usize, special.kind()));
         }
         with_vfs(|vfs| vfs.stat_open(self))
     }
@@ -3592,6 +3626,7 @@ fn describe(file: &File) -> FsResult<String> {
             return Ok(format!("/dev/input/event{number}"));
         }
         NodeKind::Device(DeviceKind::Display) => return Ok(String::from("/dev/dri/card0")),
+        NodeKind::Device(DeviceKind::Messages) => return Ok(String::from("/dev/kmsg")),
         NodeKind::Device(DeviceKind::Sound(device)) => {
             return Ok(format!("/dev/{}", device.name()));
         }

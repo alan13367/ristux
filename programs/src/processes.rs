@@ -1,10 +1,6 @@
 //! The processes, as `/proc` describes them.
 
-use std::{
-    collections::{HashMap, HashSet},
-    fs,
-    path::Path,
-};
+use std::{collections::HashMap, fs, path::Path};
 
 use crate::dates;
 
@@ -248,16 +244,7 @@ pub fn summary() -> String {
         0 => format!("{minutes} min, "),
         _ => format!("{hours:2}:{minutes:02}, "),
     };
-    // Whoever logged in leads a session with a terminal. The others wait for somebody.
-    let waits = |process: &Process| process.name.ends_with("getty") || process.name == "login";
-    let sessions = all().into_iter();
-    let sessions = sessions.filter(|process| {
-        process.terminal != 0 && process.pid == process.session && !waits(process)
-    });
-    let users = sessions
-        .map(|process| process.terminal)
-        .collect::<HashSet<_>>()
-        .len();
+    let users = crate::logins::all().len();
     text += &format!("{users:2} user{}, ", if users == 1 { "" } else { "s" });
     let loads = fs::read_to_string("/proc/loadavg").unwrap_or_default();
     let loads: Vec<&str> = loads.split_whitespace().take(3).collect();

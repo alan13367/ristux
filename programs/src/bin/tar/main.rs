@@ -43,7 +43,7 @@ The archive:
   -z, --gzip                packed with gzip
   -j, --bzip2               packed with bzip2
   -J, --xz                  packed with xz
-      --zstd                packed with zstd, only for reading
+      --zstd                packed with zstd
   -a, --auto-compress       packed as the name of the archive says
   -I, --use-compress-program=COMMAND  packed with COMMAND
                             When reading, the format is always found out.

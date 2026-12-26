@@ -145,6 +145,11 @@ mix of `fork`, pipes, signals, and file work for an hour, on as many CPUs as the
 - **The hardware can have the local time,** as Windows wants it. The third line of `/etc/adjtime` says
   so, and `settimeofday` tells the kernel by how much. A system that is only tried never sets it.
 
+The kernel keeps its last 128 KiB of messages in memory (`messages.rs`). `dmesg` reads them from
+`/dev/kmsg`, which root can also write to, or with the call `syslog`. A message can be written with
+any lock held, so storing one allocates nothing and wakes nobody at once: the timer wakes those who
+wait for new ones.
+
 ## Between programs
 
 Pipes, named pipes, UNIX sockets that can pass open files, `epoll`, timers, `eventfd`, `signalfd`,

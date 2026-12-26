@@ -1361,36 +1361,21 @@ case "$SCENARIO" in
     )
     ;;
   make)
+    # Most checks are in the list `make.txt` of the scenario `commands`.
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
     COMMANDS=(
       "mkdir /tmp/makecheck"
       "cd /tmp/makecheck"
-      "echo '.PHONY: all' > Makefile"
-      "echo 'NAME = ristux' >> Makefile"
-      "echo 'all: stamp' >> Makefile"
-      "echo 'stamp:' >> Makefile"
-      "echo '  echo built-\$(NAME) > stamp' >> Makefile"
-      "echo '  echo target-\$@ >> stamp' >> Makefile"
+      "printf '.PHONY: all\nNAME = ristux\nall: stamp\n' > Makefile"
+      "printf 'stamp:\n\techo built-\$(NAME) > \$@\n\techo target-\$@ >> \$@\n' >> Makefile"
       "make -s"
       "cat stamp"
-      "mkdir /tmp/makeopts"
-      "echo '.PHONY: all' > /tmp/makeopts/Makefile"
-      "echo 'VALUE = makefile' >> /tmp/makeopts/Makefile"
-      "echo 'all:' >> /tmp/makeopts/Makefile"
-      "echo '  echo \$(VALUE) > out' >> /tmp/makeopts/Makefile"
-      "echo '  echo \$\$VALUE >> out' >> /tmp/makeopts/Makefile"
-      "echo '  echo \$(MAKE) >> out' >> /tmp/makeopts/Makefile"
-      "cd /"
-      "make -s -C /tmp/makeopts VALUE=cli"
-      "cat /tmp/makeopts/out"
+      "make NAME=other -B -j4 && cat stamp"
     )
     EXPECTS=(
       "^built-ristux$"
       "^target-stamp$"
-      "^cli$"
-      "^cli$"
-      "^make$"
-      "^version: 0.1.0$"
+      "^built-other$"
     )
     ;;
   toolchain)

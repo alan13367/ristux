@@ -228,7 +228,8 @@ pub(super) fn errno(err: VfsError) -> i64 {
         | VfsError::IsInput(_)
         | VfsError::IsSound(_)
         | VfsError::IsBelow
-        | VfsError::IsDisplay => EINVAL,
+        | VfsError::IsDisplay
+        | VfsError::IsMessages => EINVAL,
         VfsError::Gone => ENODEV,
         VfsError::TextBusy => ETXTBSY,
         VfsError::Deadlock => EDEADLK,
@@ -1582,6 +1583,8 @@ fn device_number(kind: NodeKind) -> (u32, u32) {
     match device {
         DeviceKind::Null => (1, 3),
         DeviceKind::Zero => (1, 5),
+        DeviceKind::Full => (1, 7),
+        DeviceKind::Messages => (1, 11),
         DeviceKind::Random => (1, 8),
         DeviceKind::URandom => (1, 9),
         DeviceKind::Serial => (4, 64),

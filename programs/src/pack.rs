@@ -1,10 +1,14 @@
 //! Packs and unpacks data in the usual formats.
 
+pub mod zstd;
+
 use std::io::{self, BufRead, BufReader, Read, Write};
 
 use bzip2::{read::MultiBzDecoder, write::BzEncoder};
 use flate2::{Compression, GzBuilder, bufread::MultiGzDecoder, write::GzEncoder};
 use lzma_rust2::{XzOptions, XzReader, XzWriter};
+
+use zstd::ZstdWriter;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Format {
@@ -55,19 +59,45 @@ impl<R: BufRead> Read for Frames<R> {
                     self.input = Some(input);
                     return Ok(0);
                 }
-                let frame = Frame::new(input).map_err(|err| io::Error::other(err.to_string()))?;
+                let frame = Frame::new(input).map_err(|err| broken(&err.to_string()))?;
                 self.current = Some(Box::new(frame));
             }
             let Some(frame) = &mut self.current else {
                 return Ok(0);
             };
-            let len = frame.read(buffer)?;
+            let len = frame.read(buffer).map_err(|err| broken(&err.to_string()))?;
+            if len == 0 && !buffer.is_empty() {
+                let sums = &frame.decoder;
+                let (expected, sum) = (
+                    sums.get_checksum_from_data(),
+                    sums.get_calculated_checksum(),
+                );
+                if expected.is_some() && expected != sum {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "the checksum is wrong",
+                    ));
+                }
+            }
             if len > 0 || buffer.is_empty() {
                 return Ok(len);
             }
             self.input = self.current.take().map(|frame| frame.into_inner());
         }
     }
+}
+
+/// Says in few words what is wrong with a frame. The library tells it only as text.
+fn broken(text: &str) -> io::Error {
+    if text.contains("UnexpectedEof") || text.contains("fill whole buffer") {
+        return io::Error::new(io::ErrorKind::UnexpectedEof, "premature end");
+    }
+    let text = if text.contains("MagicNumber") {
+        "unsupported format"
+    } else {
+        "corrupted data"
+    };
+    io::Error::new(io::ErrorKind::InvalidData, text)
 }
 
 /// Reads a file that may be packed in any of the formats.
@@ -85,6 +115,7 @@ pub enum Packer<W: Write> {
     Gzip(GzEncoder<W>),
     Bzip2(BzEncoder<W>),
     Xz(Box<XzWriter<W>>),
+    Zstd(ZstdWriter<W>),
 }
 
 /// The name and the time of the original, which only `gzip` keeps.
@@ -112,7 +143,7 @@ impl<W: Write> Packer<W> {
             Some(Format::Xz) => {
                 Self::Xz(Box::new(XzWriter::new(out, XzOptions::with_preset(level))?))
             }
-            Some(Format::Zstd) => return Err(io::Error::other("zstd can only be unpacked")),
+            Some(Format::Zstd) => Self::Zstd(ZstdWriter::new(out, level, None)),
         })
     }
 
@@ -122,6 +153,7 @@ impl<W: Write> Packer<W> {
             Self::Gzip(packer) => packer.finish(),
             Self::Bzip2(packer) => packer.finish(),
             Self::Xz(packer) => packer.finish(),
+            Self::Zstd(packer) => packer.finish(),
         }
     }
 }
@@ -133,6 +165,7 @@ impl<W: Write> Write for Packer<W> {
             Self::Gzip(packer) => packer.write(data),
             Self::Bzip2(packer) => packer.write(data),
             Self::Xz(packer) => packer.write(data),
+            Self::Zstd(packer) => packer.write(data),
         }
     }
 
@@ -142,7 +175,7 @@ impl<W: Write> Write for Packer<W> {
             Self::Gzip(packer) => packer.flush(),
             Self::Bzip2(packer) => packer.flush(),
             // A part of it cannot be written earlier without packing it worse.
-            Self::Xz(_) => Ok(()),
+            Self::Xz(_) | Self::Zstd(_) => Ok(()),
         }
     }
 }

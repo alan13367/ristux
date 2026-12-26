@@ -1,7 +1,9 @@
 //! Shows how files and directories differ.
 
 mod compare;
+mod diff3;
 mod output;
+mod sdiff;
 
 use std::{
     borrow::Cow,
@@ -102,6 +104,7 @@ const KNOWN: Known = Known {
         ("unified=?", '\u{2}'),
         ("context=?", '\u{3}'),
         ("side-by-side", 'y'),
+        ("sdiff-merge-assist", '\u{1f}'),
         ("width=", 'W'),
         ("left-column", '\u{4}'),
         ("suppress-common-lines", '\u{5}'),
@@ -206,6 +209,15 @@ fn stop(message: &str) -> ExitCode {
 
 fn main() -> ExitCode {
     end_with_reader();
+    let called = std::env::args_os().next().unwrap_or_default();
+    match std::path::Path::new(&called)
+        .file_name()
+        .and_then(|it| it.to_str())
+    {
+        Some("diff3") => return diff3::main(),
+        Some("sdiff") => return sdiff::main(),
+        _ => {}
+    }
     let given = args::all();
     let found = match KNOWN.parse(given.iter().cloned()) {
         Ok(found) => found,
@@ -223,6 +235,7 @@ fn main() -> ExitCode {
             left_column: false,
             hides_common: false,
             hides_blanks: false,
+            is_for_merging: false,
             has_color: false,
             heading: None,
         },
@@ -420,6 +433,7 @@ impl Program {
                     self.choose(Style::Own)?;
                     self.format.groups[letter as usize - 0x14] = Some(text);
                 }
+                '\u{1f}' => self.format.is_for_merging = true,
                 'W' => match number("width")? {
                     0 => return Err(format!("invalid width '{shown}'")),
                     width => self.format.width = width,

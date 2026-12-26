@@ -61,6 +61,11 @@ pub struct Parameters {
     pub priority: u8,
     /// Children start with `DEFAULT`.
     pub resets_on_fork: bool,
+    /// What `ioprio_set` has said.
+    pub disk_priority: u16,
+    /// Nanoseconds that it wants at a time, unless it is a real-time one. Less gets it
+    /// earlier, but not more of the time.
+    pub slice: u64,
 }
 
 impl Policy {
@@ -82,6 +87,8 @@ impl Parameters {
         nice: 0,
         priority: 0,
         resets_on_fork: false,
+        disk_priority: 0,
+        slice: SLICE,
     };
 
     pub fn is_real_time(&self) -> bool {
@@ -157,7 +164,7 @@ impl Entity {
     }
 
     fn next_deadline(&self) -> i64 {
-        self.vruntime + self.parameters.virtual_time(SLICE)
+        self.vruntime + self.parameters.virtual_time(self.parameters.slice)
     }
 
     /// Its demand now, if it is in a queue.
@@ -333,7 +340,8 @@ impl<T> RunQueue<T> {
         }
         entity.vruntime = self.average - lag as i64;
         // A short first turn, so that it starts soon. It does not get more for that.
-        entity.deadline = entity.vruntime + entity.parameters.virtual_time(SLICE / 4);
+        entity.deadline =
+            entity.vruntime + entity.parameters.virtual_time(entity.parameters.slice / 4);
     }
 
     fn is_preempted_by(&self, new: &Entity) -> bool {

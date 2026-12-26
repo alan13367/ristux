@@ -1,0 +1,248 @@
+# Commands for archives and packed files, and others about texts.
+
+# zip and unzip
+$ export TZ=UTC; mkdir d; cp fruits.txt d/a.txt; printf 'xyz' > d/b; touch -d '2024-05-06 07:08:10' d d/a.txt d/b; zip -r a.zip d | sed 's/([a-z]* [0-9]*%)//' | sort; unzip -l a.zip | sort; unzip -Z1 a.zip | sort; rm -r d; unzip -q a.zip; find d | sort; stat -c '%Y %s' d/a.txt
+    adding: d/ 
+    adding: d/a.txt 
+    adding: d/b 
+          0  2024-05-06 07:08   d/
+          3  2024-05-06 07:08   d/b
+         46  2024-05-06 07:08   d/a.txt
+         49                     3 files
+    Length      Date    Time    Name
+  ---------                     -------
+  ---------  ---------- -----   ----
+  Archive:  a.zip
+  d/
+  d/a.txt
+  d/b
+  d
+  d/a.txt
+  d/b
+  1714979290 46
+$ zip -q a.zip fruits.txt numbers.txt; zip -d a.zip numbers.txt; echo $?; unzip -p a.zip fruits.txt | head -2; unzip -l a.zip nosuch; echo $?; unzip -tq a.zip; zip a.zip nosuch 2> /dev/null; echo $?
+  deleting: numbers.txt
+  0
+  apple
+  banana
+  Archive:  a.zip
+    Length      Date    Time    Name
+  ---------  ---------- -----   ----
+  ---------                     -------
+          0                     0 files
+  11
+  No errors detected in compressed data of a.zip.
+  	zip warning: name not matched: nosuch
+  
+  zip error: Nothing to do! (a.zip)
+  12
+$ zip -qj a.zip fruits.txt; mkdir o; unzip -o -d o a.zip; unzip -n a.zip -d o; unzip -qc a.zip | md5sum; unzip nosuch.zip 2> /dev/null; echo $?
+  Archive:  a.zip
+    inflating: o/fruits.txt            
+  Archive:  a.zip
+  fe966f17048ff889def95fdbd759f738  -
+  9
+$ echo one > one; echo two > two; zip -q x.zip one two; echo 1 > one; zip -u x.zip one two; zip -qm x.zip two; ls; unzip -p x.zip; zip -q -x one -r y.zip one two fruits.txt; unzip -Z1 y.zip
+  access.log
+  binary
+  crlf.txt
+  data.json
+  empty
+  empty-dir
+  fruits.txt
+  link.txt
+  new.txt
+  no-newline
+  numbers.txt
+  old.txt
+  one
+  passwd
+  people.csv
+  project
+  script.sh
+  utf8.txt
+  with space.txt
+  words.txt
+  x.zip
+  one
+  two
+  fruits.txt
+$ printf 'fruits.txt\n' | zip -q -@ l.zip; unzip -Z1 l.zip; cat fruits.txt | zip -q - - > p.zip; unzip -p p.zip | head -1; zip -q0 s.zip fruits.txt; unzip -v s.zip | awk 'NR == 4 {print $1, $2, $3, $4}'
+  fruits.txt
+  apple
+  46 Stored 46 0%
+
+# zstd
+$ zstd -q fruits.txt; ls fruits*; zstd -t fruits.txt.zst 2>&1 | tr -d '\r' | sed 's/ *$//'; zstdcat fruits.txt.zst | cmp - fruits.txt; unzstd -q -c fruits.txt.zst | tail -1; zstd -dq fruits.txt.zst; echo $?
+  fruits.txt
+  fruits.txt.zst
+  fruits.txt.zst      : 46 bytes
+  grape
+  1
+$ seq 200000 > n; for l in 1 3 9 19; do zstd -q -$l -c n | zstd -dc | cmp - n || echo $l; done; zstd -q --rm n; ls; zstdgrep -c 99 n.zst; tar --zstd -cf t.tar.zst fruits.txt; tar -tf t.tar.zst; zstd -dc t.tar.zst | tar -t
+  access.log
+  binary
+  crlf.txt
+  data.json
+  empty
+  empty-dir
+  fruits.txt
+  link.txt
+  n.zst
+  new.txt
+  no-newline
+  numbers.txt
+  old.txt
+  passwd
+  people.csv
+  project
+  script.sh
+  utf8.txt
+  with space.txt
+  words.txt
+  7382
+  fruits.txt
+  fruits.txt
+
+# gzip and others through the commands that search
+$ gzip -k fruits.txt; xz -k fruits.txt; bzip2 -k fruits.txt; zgrep an fruits.txt.gz; zgrep -c an fruits.txt.gz fruits.txt; xzgrep -n fig fruits.txt.xz; bzgrep -l fig fruits.txt.bz2; zgrep nosuch fruits.txt.gz; echo $?; zgrep -h fig fruits.txt.gz fruits.txt
+  banana
+  fruits.txt.gz:1
+  fruits.txt:1
+  6:fig
+  fruits.txt.bz2
+  1
+  fig
+  fig
+$ cp fruits.txt f2; echo hazel >> f2; gzip -k fruits.txt; gzip f2; zdiff fruits.txt.gz f2.gz; echo $?; zcmp fruits.txt.gz fruits.txt; echo $?; zless fruits.txt.gz | head -2
+  7a8
+  > hazel
+  1
+  0
+  apple
+  banana
+
+# diff3 and sdiff
+$ printf '1\n2\n3\n4\n5\n' > o; sed 's/2/two/' o > a; sed 's/4/four/' o > b; sed 's/2/zwei/' o > c; diff3 a o b; echo $?; diff3 -m a o b; echo $?; diff3 -m a o c; echo $?; diff3 -e a o b
+  ====1
+  1:2c
+    two
+  2:2c
+  3:2c
+    2
+  ====3
+  1:4c
+  2:4c
+    4
+  3:4c
+    four
+  0
+  1
+  two
+  3
+  four
+  5
+  0
+  1
+  <<<<<<< a
+  two
+  ||||||| o
+  2
+  =======
+  zwei
+  >>>>>>> c
+  3
+  4
+  5
+  1
+  4c
+  four
+  .
+$ printf '1\n2\n3\n' > a; printf '1\nzwei\n3\n4\n' > b; sdiff -w 30 a b; echo $?; sdiff -s -w 30 a b; sdiff -l -w 30 a b
+  1		1
+  2	      |	zwei
+  3		3
+  	      >	4
+  1
+  2	      |	zwei
+  	      >	4
+  1	      (
+  2	      |	zwei
+  3	      (
+  	      >	4
+= 1
+
+# dc
+$ echo '2 3 + p 10 * p 7 / p' | dc; dc -e '5 k 2 v p 1 3 / p'; dc -e '16 o 255 p 2 i 1010 p'; dc -e '[lalb+dsbp la1-dsa0<m]sm 5sa0sb lmx'; dc -e '2 100 ^ p'
+  5
+  50
+  7
+  1.41421
+  .33333
+  FF
+  A
+  5
+  9
+  12
+  14
+  15
+  1267650600228229401496703205376
+
+# iconv
+$ printf 'gr\303\274n \342\202\254\n' | iconv -f UTF-8 -t ISO-8859-15 | od -An -tx1; printf 'caf\351' | iconv -f latin1; echo; echo 'a€b' | iconv -t ASCII//TRANSLIT; echo 'aé' | iconv -c -t ASCII; echo hi | iconv -t UTF-16LE | od -An -tx1; echo 'é' | iconv -t ASCII 2> /dev/null; echo $?
+   67 72 fc 6e 20 a4 0a
+  café
+  aEURb
+  a
+   68 00 69 00 0a 00
+  1
+
+# envsubst, rename, whereis, namei, run-parts
+$ export A=one B='two words'; echo 'x $A ${B} $C $' | envsubst; echo '$A $B' | envsubst '$A'; envsubst -v '$A ${B}'
+  x one two words  $
+  one $B
+  A
+  B
+$ touch a.txt b.txt; rename 's/txt$/md/' *.md a.txt b.txt; ls [ab]*; rename.ul md text a.md; ls [ab]*; rename -n 's/b/c/' b.md; ls [ab]*
+  a.md
+  access.log
+  b.md
+  binary
+  a.text
+  access.log
+  b.md
+  binary
+  rename(b.md, c.md)
+  a.text
+  access.log
+  b.md
+  binary
+$ mkdir r; for n in 10-a 20-b x.sh; do printf '#!/bin/sh\necho %s $1\n' $n > r/$n; chmod +x r/$n; done; run-parts r; run-parts --test r; run-parts -a hi r; run-parts --regex 'sh$' r
+  10-a
+  20-b
+  r/10-a
+  r/20-b
+  10-a hi
+  20-b hi
+  x.sh
+$ mkdir -p k/l; ln -s l k/m; namei k/./m/..; namei -m /etc/nosuch 2>&1 | tail -1; fallocate -l 5000 z; stat -c %s z; cal 2 2024; cal 9 1752 | head -4
+  f: k/./m/..
+   d k
+   d .
+   l m -> l
+     d l
+   d ..
+               nosuch - No such file or directory
+  5000
+     February 2024      
+  Su Mo Tu We Th Fr Sa  
+               1  2  3  
+   4  5  6  7  8  9 10  
+  11 12 13 14 15 16 17  
+  18 19 20 21 22 23 24  
+  25 26 27 28 29        
+                        
+     September 1752     
+  Su Mo Tu We Th Fr Sa  
+         1  2 14 15 16  
+  17 18 19 20 21 22 23  

@@ -137,6 +137,11 @@ impl Memory {
         self.space.lock().mappings()
     }
 
+    /// How many pages of a range are in memory, and how many of them were changed.
+    pub fn used_pages(&self, range: core::ops::Range<usize>) -> (usize, usize) {
+        self.space.lock().used_pages(range)
+    }
+
     /// How many pages of memory it takes now.
     pub fn resident_pages(&self) -> usize {
         self.space.lock().resident_pages()

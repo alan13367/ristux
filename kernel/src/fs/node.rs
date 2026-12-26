@@ -31,6 +31,8 @@ pub enum NodeKind {
 pub enum DeviceKind {
     Null,
     Zero,
+    /// Like `Zero`, but it never has space.
+    Full,
     Random,
     URandom,
     /// The first of the virtual consoles.
@@ -50,6 +52,8 @@ pub enum DeviceKind {
     PtySlave(usize),
     /// `/dev/dri/card0`, the screen.
     Display,
+    /// `/dev/kmsg`, the messages of the kernel.
+    Messages,
 }
 
 /// `/dev/dsp` and `/dev/mixer`, with the number of a card or without.
@@ -229,6 +233,8 @@ pub enum VfsError {
     IsSound(SoundDevice),
     /// The file stands for the screen, which also makes something new for each `open`.
     IsDisplay,
+    /// The messages of the kernel, which are opened without the lock.
+    IsMessages,
     /// The file is below a layer, and has to be copied before it can be changed.
     IsBelow,
     /// The device was unplugged.
@@ -278,6 +284,7 @@ impl fmt::Display for VfsError {
             Self::IsInput(_) => "is an input device",
             Self::IsSound(_) => "is a sound device",
             Self::IsDisplay => "is the screen",
+            Self::IsMessages => "is the messages of the kernel",
             Self::IsBelow => "is below a layer",
             Self::Gone => "device was removed",
             Self::IsText(_) => "is made by the kernel",

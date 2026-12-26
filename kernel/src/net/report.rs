@@ -10,6 +10,7 @@ use super::{
     links::Link,
     routes::Route,
     socket::SocketType,
+    unix::{Address, Kind},
 };
 
 /// Addresses are in the order of the network, but shown as numbers of this processor.
@@ -390,6 +391,35 @@ fn table(
             end(remote, is_v6)
         );
         let _ = writeln!(text, "{line:<149}");
+    }
+    text
+}
+
+pub fn unix() -> String {
+    let mut text = String::from("Num       RefCount Protocol Flags    Type St Inode Path\n");
+    for (socket, number) in crate::process::open_unix_sockets() {
+        let (is_listening, is_connected, address) = socket.report();
+        let kind = match socket.kind() {
+            Kind::Stream => 1,
+            Kind::Datagram => 2,
+            Kind::Packets => 5,
+        };
+        // A program that waits for connections is not connected itself.
+        let (flags, state) = match (is_listening, is_connected) {
+            (true, _) => (0x10000, 1),
+            (_, true) => (0, 3),
+            _ => (0, 1),
+        };
+        let _ = write!(
+            text,
+            "{:016x}: 00000002 00000000 {flags:08X} {kind:04X} {state:02X} {number:5}",
+            0
+        );
+        let _ = match address {
+            Address::Unnamed => writeln!(text),
+            Address::Path(path) => writeln!(text, " {path}"),
+            Address::Abstract(name) => writeln!(text, " @{}", String::from_utf8_lossy(&name)),
+        };
     }
     text
 }

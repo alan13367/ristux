@@ -33,6 +33,8 @@ const ENOTDIR: isize = -20;
 const EINVAL: isize = -22;
 const ESRCH: isize = -3;
 const ESPIPE: isize = -29;
+const ENOSPC: isize = -28;
+const EAGAIN: isize = -11;
 const ENOSYS: isize = -38;
 const ENOTSOCK: isize = -88;
 
@@ -86,6 +88,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
         in_child(&mut checks, "other calls", other_calls);
         limits(&mut checks);
         devices(&mut checks);
+        messages(&mut checks);
         start_facts(&mut checks, argc, argv);
         clones(&mut checks);
         threads_of_clone(&mut checks);
@@ -371,6 +374,7 @@ fn calls_that_read(things: &Things) -> Vec<Case> {
         ("sethostname", vec![BAD, 4]),
         ("sched_setparam", vec![0, BAD]),
         ("sched_setscheduler", vec![0, 0, BAD]),
+        ("sched_setattr", vec![0, BAD, 0]),
         ("sched_setaffinity", vec![0, 8, BAD]),
         // These read a list, and write to it afterwards.
         ("poll", vec![BAD, 1, 0]),
@@ -432,6 +436,7 @@ fn calls_that_write(things: &Things) -> Vec<Case> {
         ("clock_gettime", vec![1, BAD]),
         ("clock_getres", vec![1, BAD]),
         ("sysinfo", vec![BAD]),
+        ("syslog", vec![3, BAD, 4096]),
         ("getrusage", vec![0, BAD]),
         ("getrlimit", vec![7, BAD]),
         ("prlimit64", vec![0, 7, 0, BAD]),
@@ -1126,6 +1131,22 @@ fn about_the_system(checks: &mut Checks) {
     checks.is("the longest one", set_name(&longest), 0);
     checks.that("is complete", names()[1] == longest);
     let _ = set_name(&name);
+    let setting = open("/proc/sys/kernel/hostname", 1);
+    let put = |text: &str| sys::write(setting, text.as_bytes());
+    checks.is("the name as a file", put("by-file\n"), 8);
+    checks.that("the name that it got", names()[1] == "by-file");
+    checks.is(
+        "a name in a file that is too long",
+        put(&longest.repeat(2)),
+        EINVAL,
+    );
+    let _ = sys::close(setting);
+    let _ = set_name(&name);
+    let status = status_of(|| {
+        let _ = sys::setuid(NOBODY);
+        i32::from(open("/proc/sys/kernel/hostname", 1) != EACCES as i32)
+    });
+    checks.is("others cannot write there", status as isize, 0);
     let status = status_of(|| {
         let _ = sys::setuid(NOBODY);
         i32::from(set_name("mine") != EPERM)
@@ -2254,6 +2275,11 @@ fn devices(checks: &mut Checks) {
     checks.that("/dev/null", len == 0 && written == 10);
     let (len, data, written) = read("/dev/zero");
     checks.that("/dev/zero", len == 64 && data == [0; 64] && written == 10);
+    let (len, data, written) = read("/dev/full");
+    checks.that(
+        "/dev/full",
+        len == 64 && data == [0; 64] && written == ENOSPC,
+    );
     let zeros = sys::open(c"/dev/zero".as_ptr().cast(), 0, 0) as i32;
     let mut much = vec![1u8; 1 << 20];
     let count = sys::read(zeros, &mut much);
@@ -2293,6 +2319,64 @@ fn devices(checks: &mut Checks) {
         sys::getrandom(&mut numbers[0], 0x80),
         EINVAL,
     );
+}
+
+/// The messages of the kernel, as `dmesg` reads them.
+fn messages(checks: &mut Checks) {
+    const ALL: usize = 3;
+    const ALL_AND_CLEAR: usize = 4;
+    const EPIPE: isize = -32;
+    const O_NONBLOCK: i32 = 0o4000;
+
+    let syslog = |action: usize, data: &mut [u8]| {
+        call_with(103, &[action, data.as_mut_ptr() as usize, data.len()])
+    };
+    let has = |data: &[u8], text: &str| data.windows(text.len()).any(|it| it == text.as_bytes());
+    let fd = open("/dev/kmsg", READ_WRITE | O_NONBLOCK);
+    let mut line = [0; 2048];
+    let len = sys::read(fd, &mut line);
+    checks.that("the first message", len > 0 && has(&line[..32], ",-;"));
+    checks.is("too little room", sys::read(fd, &mut [0; 4]), EINVAL);
+    checks.is("behind the last one", sys::lseek(fd, 0, 2), 0);
+    checks.is("nothing is new", sys::read(fd, &mut line), EAGAIN);
+    checks.is("add one", sys::write(fd, b"<3>sys_check\\ was here\n"), 23);
+    let len = sys::read(fd, &mut line).max(0) as usize;
+    let is_right = line.starts_with(b"11,") && has(&line[..len], ";sys_check\\x5c was here\n");
+    checks.that("read it", is_right);
+    checks.is(
+        "one that is too long",
+        sys::write(fd, &[b'a'; 1000]),
+        EINVAL,
+    );
+    checks.is("another place", sys::lseek(fd, 5, 0), ESPIPE);
+
+    let mut all = vec![0; 1 << 17];
+    let len = syslog(ALL, &mut all).max(0) as usize;
+    checks.that("syslog", has(&all[..len], "] sys_check\\ was here\n"));
+    let len = syslog(ALL, &mut all[..200]).max(0) as usize;
+    let is_end = len <= 200 && has(&all[..len], "was here\n") && all[0] == b'<';
+    checks.that("only the end", is_end);
+    checks.is("its size", syslog(10, &mut []), 1 << 17);
+    checks.is("an unknown action", syslog(11, &mut []), EINVAL);
+    checks.that("read and clear", syslog(ALL_AND_CLEAR, &mut all) > 0);
+    checks.that("fewer are left", syslog(9, &mut []) < 1000);
+    checks.is("those since then", sys::lseek(fd, 0, 3), 0);
+    checks.is("all of them", sys::lseek(fd, 0, 0), 0);
+    checks.that("they are still there", sys::read(fd, &mut line) > 0);
+    // The oldest ones go when there is no space for new ones.
+    for _ in 0..200 {
+        let _ = sys::write(fd, &[b'x'; 900]);
+    }
+    checks.is("some are lost", sys::read(fd, &mut line), EPIPE);
+    checks.that("the next one is there", sys::read(fd, &mut line) > 0);
+    let _ = sys::close(fd);
+    let pid = sys::fork();
+    if pid == 0 {
+        let _ = sys::setuid(1000);
+        let is_open = open("/dev/kmsg", 0) >= 0;
+        sys::exit(i32::from(is_open || syslog(ALL, &mut line) != EPERM));
+    }
+    checks.is("not for users", wait(pid, 0).1 as isize, 0);
 }
 
 /// Programs as they are made for Linux: anywhere, at low addresses, or with a loader.

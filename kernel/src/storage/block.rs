@@ -13,7 +13,7 @@ use core::{
     iter,
     ops::Range,
     slice,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use super::{
@@ -38,6 +38,19 @@ const MAX_TRANSFER: usize = 64 * 1024;
 /// Also those that were unplugged, as long as something still uses them.
 static DISKS: SpinLock<Vec<Arc<Disk>>> = SpinLock::new(Vec::new());
 static NEXT_INDEX: AtomicUsize = AtomicUsize::new(0);
+
+/// How many sectors were read from all disks, and written to them.
+static SECTORS_READ: AtomicU64 = AtomicU64::new(0);
+static SECTORS_WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+fn count(counter: &AtomicU64, bytes: &[u8]) {
+    counter.fetch_add((bytes.len() / SECTOR) as u64, Ordering::Relaxed);
+}
+
+pub fn moved_sectors() -> (u64, u64) {
+    let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+    (get(&SECTORS_READ), get(&SECTORS_WRITTEN))
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum BlockError {
@@ -491,9 +504,13 @@ impl Disk {
         let Work { driver, cache } = &mut *work;
         match cache {
             Some(cache) => cache.read(sector, output, self.sectors, |sector, output| {
+                count(&SECTORS_READ, output);
                 driver.read(sector, output)
             }),
-            None => driver.read(sector, output),
+            None => {
+                count(&SECTORS_READ, output);
+                driver.read(sector, output)
+            }
         }
     }
 
@@ -504,6 +521,7 @@ impl Disk {
             return Err(BlockError::ReadOnly);
         }
         let mut work = self.work.lock();
+        count(&SECTORS_WRITTEN, input);
         let result = work.driver.write(sector, input);
         if let Some(cache) = &mut work.cache {
             match result {
@@ -517,6 +535,7 @@ impl Disk {
     /// Reads without keeping anything in memory, because the caller does that.
     pub fn read_directly(&self, sector: u64, output: &mut [u8]) -> Result<(), BlockError> {
         self.check(sector, output.len())?;
+        count(&SECTORS_READ, output);
         self.work.lock().driver.read(sector, output)
     }
 
@@ -530,6 +549,7 @@ impl Disk {
         if let Some(cache) = &mut work.cache {
             cache.discard(sector, input.len() / SECTOR);
         }
+        count(&SECTORS_WRITTEN, input);
         work.driver.write(sector, input)
     }
 

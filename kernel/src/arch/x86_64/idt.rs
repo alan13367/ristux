@@ -1,6 +1,7 @@
 use core::{
     arch::{asm, global_asm},
     mem, ptr,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use super::{
@@ -835,6 +836,19 @@ extern "C" fn before_return_to_user(frame: &mut TrapFrame) {
 
 /// Lets a more urgent thread run although the kernel was interrupted, and not a program.
 /// That one is taken care of on the way back to it.
+/// How many interrupts all CPUs have had from devices and timers.
+static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
+
+pub fn interrupt_count() -> u64 {
+    INTERRUPTS.load(Ordering::Relaxed)
+}
+
+/// Does the work of an interrupt.
+fn handle(work: impl FnOnce()) {
+    INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+    crate::sched::in_interrupt(work);
+}
+
 fn switch_if_needed(frame: &TrapFrame) {
     if !frame.is_user() {
         crate::sched::preempt();
@@ -843,26 +857,26 @@ fn switch_if_needed(frame: &TrapFrame) {
 
 #[unsafe(no_mangle)]
 extern "C" fn timer_interrupt_dispatch(frame: &mut TrapFrame) {
-    crate::sched::in_interrupt(super::interrupts::timer_interrupt);
+    handle(super::interrupts::timer_interrupt);
     switch_if_needed(frame);
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn keyboard_interrupt_dispatch(frame: &mut TrapFrame) {
-    crate::sched::in_interrupt(super::interrupts::keyboard_interrupt);
+    handle(super::interrupts::keyboard_interrupt);
     switch_if_needed(frame);
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn device_interrupt_dispatch(frame: &mut TrapFrame) {
     let index = frame.error_code as usize;
-    crate::sched::in_interrupt(|| super::interrupts::device_interrupt(index));
+    handle(|| super::interrupts::device_interrupt(index));
     switch_if_needed(frame);
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn serial_interrupt_dispatch(frame: &mut TrapFrame) {
-    crate::sched::in_interrupt(super::interrupts::serial_interrupt);
+    handle(super::interrupts::serial_interrupt);
     switch_if_needed(frame);
 }
 

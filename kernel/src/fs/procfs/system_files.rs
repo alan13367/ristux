@@ -3,7 +3,7 @@
 use alloc::{format, string::String};
 use core::fmt::Write;
 
-use super::{Content, FIRST_ENTRY, Ino, ROOT};
+use super::{Content, FIRST_ENTRY, FsResult, Ino, ROOT, VfsError};
 use crate::{
     arch::x86_64::{processor, speculation, tsc},
     config, process, sched, storage,
@@ -32,6 +32,19 @@ impl Entry {
             name,
             parent,
             content: Content::Text(text),
+        }
+    }
+
+    const fn setting(
+        parent: &'static str,
+        name: &'static str,
+        text: fn() -> String,
+        set: fn(&[u8]) -> FsResult<()>,
+    ) -> Self {
+        Self {
+            name,
+            parent,
+            content: Content::Setting(text, set),
         }
     }
 
@@ -73,6 +86,7 @@ pub const ENTRIES: &[Entry] = &[
         String::from("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n")
     }),
     Entry::text("", "uptime", uptime),
+    Entry::text("", "vmstat", vmstat),
     Entry::text("", "version", || {
         format!(
             "{} version {} (ristux@ristux) {}\n",
@@ -93,6 +107,7 @@ pub const ENTRIES: &[Entry] = &[
     Entry::text("net", "sockets", crate::net::report::sockets),
     Entry::text("net", "if_inet6", crate::net::report::v6_addresses),
     Entry::text("net", "ipv6_route", crate::net::report::v6_routes),
+    Entry::text("net", "unix", crate::net::report::unix),
     Entry::text("net", "tcp", || crate::net::report::tcp(false)),
     Entry::text("net", "tcp6", || crate::net::report::tcp(true)),
     Entry::text("net", "udp", || crate::net::report::udp(false)),
@@ -116,9 +131,12 @@ pub const ENTRIES: &[Entry] = &[
     }),
     Entry::directory_in("sys", "kernel"),
     Entry::text("sys/kernel", "cap_last_cap", || String::from("40\n")),
-    Entry::text("sys/kernel", "hostname", || {
-        format!("{}\n", crate::syscall::linux::host_name())
-    }),
+    Entry::setting(
+        "sys/kernel",
+        "hostname",
+        || format!("{}\n", crate::syscall::linux::host_name()),
+        |name| crate::syscall::linux::set_host_name(name).map_err(|_| VfsError::Invalid),
+    ),
     Entry::text("sys/kernel", "osrelease", || {
         format!("{}\n", config::RELEASE)
     }),
@@ -271,6 +289,17 @@ fn partitions() -> String {
     text
 }
 
+fn vmstat() -> String {
+    let memory = crate::memory::stats();
+    let (read, written) = storage::block::moved_sectors();
+    format!(
+        "nr_free_pages {}\npgpgin {}\npgpgout {}\npswpin 0\npswpout 0\n",
+        memory.frames.free_frames,
+        read / 2,
+        written / 2
+    )
+}
+
 fn stat() -> String {
     let uptime = crate::time::uptime_nanos();
     let ticks = |nanos: u64| nanos / NANOS_PER_TICK;
@@ -290,10 +319,11 @@ fn stat() -> String {
     }
     let started = crate::time::now_nanos().saturating_sub(uptime) / 1_000_000_000;
     format!(
-        "cpu  {} 0 0 {} 0 0 0 0 0 0\n{lines}intr 0\nctxt {switches}\nbtime {started}\n\
+        "cpu  {} 0 0 {} 0 0 0 0 0 0\n{lines}intr {}\nctxt {switches}\nbtime {started}\n\
          processes {}\nprocs_running {}\nprocs_blocked 0\n",
         ticks(busy),
         ticks(idle),
+        crate::arch::x86_64::idt::interrupt_count(),
         process::last_id(),
         sched::running()
     )

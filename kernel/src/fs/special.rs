@@ -10,6 +10,7 @@ use super::{
 };
 use crate::{
     drivers::{display::Display, input::Reader},
+    messages,
     net::{questions::Questions, socket, unix},
     process::{Holder, ProcessHandle, Record, SignalFile},
     sched::Event,
@@ -29,6 +30,7 @@ pub enum Special {
     Input(Arc<Reader>),
     Sound(Arc<SoundFile>, SoundDevice),
     Display(Arc<Display>),
+    Messages(Arc<messages::Reader>),
     Sandbox(Arc<Holder>),
     Record(Arc<Record>),
     Process(Arc<ProcessHandle>),
@@ -50,6 +52,7 @@ impl Special {
             Self::Input(reader) => reader.read(output),
             Self::Sound(file, _) => file.read(output),
             Self::Display(display) => display.read(output),
+            Self::Messages(reader) => reader.read(output),
             Self::Record(record) => record.read(output),
             // The system calls use the functions of sockets.
             Self::Internet(_)
@@ -65,6 +68,7 @@ impl Special {
         match self {
             Self::Counter(counter) => counter.write(input),
             Self::Sound(file, _) => file.write(input),
+            Self::Messages(reader) => reader.write(input),
             _ => Err(VfsError::Invalid),
         }
     }
@@ -81,6 +85,7 @@ impl Special {
             Self::Input(reader) => reader.poll(),
             Self::Sound(file, _) => file.poll(),
             Self::Display(display) => display.poll(),
+            Self::Messages(reader) => reader.poll(),
             Self::Sandbox(holder) => holder.poll(),
             Self::Record(record) => record.poll(),
             Self::Process(process) => process.poll(),
@@ -104,6 +109,7 @@ impl Special {
             Self::Input(reader) => events.push(Event::Special(reader.id)),
             Self::Sound(file, _) => file.add_events(events),
             Self::Display(display) => events.push(Event::Special(display.id)),
+            Self::Messages(reader) => events.push(Event::Special(reader.id)),
             Self::Watch(watch) => watch.add_events(events),
             Self::Sandbox(holder) => events.push(holder.event()),
             Self::Record(record) => events.push(record.event()),
@@ -131,6 +137,7 @@ impl Special {
             Self::Input(reader) => NodeKind::Device(DeviceKind::Input(reader.source.number)),
             Self::Sound(_, device) => NodeKind::Device(DeviceKind::Sound(*device)),
             Self::Display(_) => NodeKind::Device(DeviceKind::Display),
+            Self::Messages(_) => NodeKind::Device(DeviceKind::Messages),
             _ => NodeKind::Fifo,
         }
     }

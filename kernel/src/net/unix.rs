@@ -404,6 +404,14 @@ impl Socket {
         self.kind
     }
 
+    /// Whether it waits for connections or has one, and its name, for `/proc`.
+    pub fn report(&self) -> (bool, bool, Address) {
+        let state = self.state.lock();
+        let is_listening = matches!(state.status, Status::Listening { .. });
+        let is_connected = matches!(state.status, Status::Connected { .. });
+        (is_listening, is_connected, state.address.clone())
+    }
+
     /// Changes when something arrives, or when a connection waits.
     pub fn event(&self) -> Event {
         Event::Special(self.incoming.id)

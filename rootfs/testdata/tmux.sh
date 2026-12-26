@@ -39,9 +39,9 @@ tmux send-keys -t work 'cat' C-m; tmux send-keys -t work -l 'Enter ; $HOME'; tmu
 shows "text without meaning" "Enter ; \$HOME
 Enter ; \$HOME" work
 until_has "the program in front" cat tmux display -p -t work '#{pane_current_command}'
-tmux send-keys -t work C-c; tmux send-keys -t work 'clear; cd /usr/share; echo in-$PWD' Enter
-shows "Ctrl+C ends it" "in-/usr/share" work
-is "the directory" "$(tmux display-message -p -t work '#{pane_current_path}')" /usr/share
+tmux send-keys -t work C-c; tmux send-keys -t work 'clear; cd /var/log; echo in-$PWD' Enter
+shows "Ctrl+C ends it" "in-/var/log" work
+is "the directory" "$(tmux display-message -p -t work '#{pane_current_path}')" /var/log
 is "a format" "$(tmux display -p -t work '#S:#I.#P #{pane_width}x#{pane_height} #{?pane_dead,dead,alive}')" "work:0.0 120x40 alive"
 has "the list" "$(tmux ls)" "work: 1 windows (created "
 is "a list with a format" "$(tmux ls -F '#{session_name} #{session_attached}')" "work 0"

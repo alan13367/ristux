@@ -1,0 +1,97 @@
+//! The names of relocations.
+
+const X86_64: [&str; 43] = [
+    "NONE",
+    "64",
+    "PC32",
+    "GOT32",
+    "PLT32",
+    "COPY",
+    "GLOB_DAT",
+    "JUMP_SLOT",
+    "RELATIVE",
+    "GOTPCREL",
+    "32",
+    "32S",
+    "16",
+    "PC16",
+    "8",
+    "PC8",
+    "DTPMOD64",
+    "DTPOFF64",
+    "TPOFF64",
+    "TLSGD",
+    "TLSLD",
+    "DTPOFF32",
+    "GOTTPOFF",
+    "TPOFF32",
+    "PC64",
+    "GOTOFF64",
+    "GOTPC32",
+    "GOT64",
+    "GOTPCREL64",
+    "GOTPC64",
+    "GOTPLT64",
+    "PLTOFF64",
+    "SIZE32",
+    "SIZE64",
+    "GOTPC32_TLSDESC",
+    "TLSDESC_CALL",
+    "TLSDESC",
+    "IRELATIVE",
+    "RELATIVE64",
+    "PC32_BND",
+    "PLT32_BND",
+    "GOTPCRELX",
+    "REX_GOTPCRELX",
+];
+
+const I386: [&str; 12] = [
+    "NONE",
+    "32",
+    "PC32",
+    "GOT32",
+    "PLT32",
+    "COPY",
+    "GLOB_DAT",
+    "JUMP_SLOT",
+    "RELATIVE",
+    "GOTOFF",
+    "GOTPC",
+    "32PLT",
+];
+
+pub fn name(machine: u16, kind: u32) -> Option<String> {
+    let index = kind as usize;
+    match machine {
+        super::elf::X86_64 => X86_64.get(index).map(|it| format!("R_X86_64_{it}")),
+        3 => I386.get(index).map(|it| format!("R_386_{it}")),
+        183 => {
+            let name = match kind {
+                0 => "NONE",
+                257 => "ABS64",
+                258 => "ABS32",
+                261 => "PREL32",
+                275 => "ADR_PREL_PG_HI21",
+                277 => "ADD_ABS_LO12_NC",
+                278 => "LDST8_ABS_LO12_NC",
+                282 => "JUMP26",
+                283 => "CALL26",
+                284 => "LDST16_ABS_LO12_NC",
+                285 => "LDST32_ABS_LO12_NC",
+                286 => "LDST64_ABS_LO12_NC",
+                299 => "LDST128_ABS_LO12_NC",
+                311 => "ADR_GOT_PAGE",
+                312 => "LD64_GOT_LO12_NC",
+                1024 => "COPY",
+                1025 => "GLOB_DAT",
+                1026 => "JUMP_SLOT",
+                1027 => "RELATIVE",
+                1032 => "IRELATIVE",
+                _ => return None,
+            };
+            Some(format!("R_AARCH64_{name}"))
+        }
+        _ => None,
+    }
+}

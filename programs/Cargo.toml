@@ -8,8 +8,11 @@ license = "MIT"
 # it, because they also have to run where there is little room, such as in the installer.
 
 [dependencies]
+addr2line = { version = "0.27.1", default-features = false, features = ["std"] }
 bzip2 = "0.6.1"
+cpp_demangle = { version = "0.5", default-features = false, features = ["std"] }
 graviola = "0.4.6"
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "gas", "intel"] }
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 libc = "0.2"
 lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "encoder", "xz"] }
@@ -20,12 +23,15 @@ ristux-fat = { path = "../fat" }
 ristux-highlight = { path = "highlight" }
 ristux-http = { path = "http" }
 ristux-luks = { path = "luks" }
+ristux-pty = { path = "pty" }
 ristux-regex = { path = "regex" }
 ristux-language = { path = "language" }
 ristux-settings = { path = "settings" }
 ristux-volumes = { path = "volumes" }
 serde_json = { version = "1", features = ["preserve_order"] }
-ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
+encoding_rs = "0.8"
+ruzstd = { version = "0.9.1", default-features = false, features = ["hash", "std"] }
+twox-hash = { version = "2", default-features = false, features = ["xxhash64"] }
 
 [dev-dependencies]
 jiff-tzdb = "1"

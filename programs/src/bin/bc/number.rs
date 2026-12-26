@@ -226,6 +226,11 @@ impl Num {
         self.is_negative
     }
 
+    /// The number of digits after the point.
+    pub fn scale(&self) -> usize {
+        self.scale
+    }
+
     /// The number of digits, as `length` counts them.
     pub fn len(&self) -> usize {
         if self.is_zero() {

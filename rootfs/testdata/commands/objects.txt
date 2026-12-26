@@ -1,0 +1,33 @@
+# Commands for objects and programs. The one here has two functions for x86.
+
+% base64 -d <<X | xz -d > a.o
+> /Td6WFoAAATm1rRGBMDRBKgPIQEcAAAAAAAAAGJNyjTgB6cCSV0AP5FFhGg9iabanKasLivL0A891FP48xb0mmC+tU89G+mo
+> 378yytdDIALGLswzXY4CBwh5MnRqxjoIMpXYeVIrludDZsnpqaxG9WhTm0eNijTroO5yThb3e6TnmXGePZjSbQkSGgKHn4l3
+> YcjvWuJl8TqFzLoODPNrFOwIGNOKNc1zgbmM7e5mFSQlmB9tRUR9y+kfZbZRGWvz0YKsG8cvRl8BZyKtF/dVE9GJIXGrUsKZ
+> llYtxvMiVFvu9Js6Q3lDY6X+dVyCNu2znSgRmRGnB4J1F+FZeQBv2foKjriIXw+rQdN6vigT+kIvGg7gY/zqhBbuysMiR6rU
+> qCoE14x9gNr14puoZqNkjchOF+XMWTP0/dHLd6U25fzEPNewAbyCjLMOaON/1OlaWDBr0e3DqrOCRHXVrDgABcgHjBP8wVL9
+> LeJ5GvpNsHXOcPFFr8xqaY1YBZWtiHEo40N4/F9BdardKFLC9pXAyWht2SXpEsgzKtY4j7BQ1mAnAfuUekWSDY0iWrPreDuK
+> cqs+Jn2ha6wDmy2ndBXz9ct7t37filIpsBtAVxjkjFS0qfZTi8Jq7JOslIEwx/mExEj1ywaqjUaY1DAYrALziwRgq8e31GOX
+> MJNDZfbj4QqfkRh0j8VZePd192MQS2C/vKUwyTeYS9+ZtXja+DPWyzLtmQrhdXCYh8CN6IKt7T86YcbSbMAxLXRbBvAqelBO
+> mU9G9yxtyOu8jGT2KN17QX6o74JO+1ehQQbijkWnrOUOY2qPzJGRY4V9XCQmtk+4AAAAALaHISJwqmTEAAHtBKgPAACWDIwf
+> scRn+wIAAAAABFla
+> X
+
+$ nm a.o; nm -S --size-sort a.o; nm -u a.o; nm -P -g a.o; nm nosuch; echo $?; nm fruits.txt; echo $?
+= 2
+$ size a.o; size -A -x a.o; size -t a.o a.o
+= 2
+$ readelf -h a.o; readelf -S a.o
+= 2
+$ readelf -s a.o; readelf -r a.o; readelf -W -S a.o | tail -8; readelf -p .rodata.str1.1 a.o; readelf -x .data a.o
+= 2
+$ objdump -d a.o
+= 2
+$ objdump -dr -M intel a.o; objdump -d --no-show-raw-insn --disassemble=twice a.o
+= 2
+$ objdump -h a.o; objdump -t a.o; objdump -r a.o; objdump -s -j .data a.o; objdump -f a.o
+= 2
+$ strip -g -o b.o a.o; nm b.o; strip --strip-unneeded b.o; nm b.o; objcopy --redefine-sym main=start -L twice a.o c.o; nm c.o; objcopy -O binary -j .text a.o t; objdump -D -b binary -m i386:x86-64 t | head -12
+= 2
+$ ar rc l.a a.o; ranlib l.a; nm -s l.a | head -5; size l.a; c++filt _ZN3foo3barEiPKc _RNvCs1234_7mycrate3foo; echo 'at _ZN3foo3barEv+4' | c++filt
+= 2

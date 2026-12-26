@@ -106,11 +106,17 @@ impl Decoder {
 impl Shell {
     /// Starts a program in a terminal with this number of rows and columns.
     pub fn start(mut program: Command, size: (usize, usize)) -> io::Result<Self> {
+        program
+            .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor");
+        Self::start_as_is(program, size)
+    }
+
+    /// The same for a program that finds the kind of terminal in its environment already.
+    pub fn start_as_is(mut program: Command, size: (usize, usize)) -> io::Result<Self> {
         let (terminal, theirs, path) = open()?;
         let (end, mut other_end) = UnixStream::pair()?;
         program
-            .env("TERM", "xterm-256color")
-            .env("COLORTERM", "truecolor")
             .stdin(Stdio::from(theirs.try_clone()?))
             .stdout(Stdio::from(theirs.try_clone()?))
             .stderr(Stdio::from(theirs));

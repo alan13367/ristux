@@ -6,7 +6,10 @@ use core::fmt::Write;
 use super::MountList;
 use crate::{
     fs::{FsResult, NodeKind, Terminal, VfsError},
-    memory::{address_space::UserProtection, frame_allocator::FRAME_SIZE},
+    memory::{
+        address_space::{Mapping, UserProtection},
+        frame_allocator::FRAME_SIZE,
+    },
     process::{self, OpenPlace, Pid, Report, Resource, State, Task, UNLIMITED},
 };
 
@@ -45,6 +48,8 @@ pub const FILES: &[ProcessFile] = &[
     ProcessFile::public("limits", limits),
     ProcessFile::public("oom_score_adj", |_| Some(b"0\n".to_vec())),
     ProcessFile::private("maps", 0o444, maps),
+    ProcessFile::private("smaps", 0o444, smaps),
+    ProcessFile::private("smaps_rollup", 0o444, smaps_rollup),
     ProcessFile::private("environ", 0o400, |task| {
         Some(process::environment(task.pid)?.to_vec())
     }),
@@ -294,6 +299,112 @@ fn ranges(bits: u64) -> String {
 fn maps(task: Task) -> Option<Vec<u8>> {
     let mut text = String::new();
     for mapping in process::mappings(task.pid)? {
+        put_mapping(&mut text, &mapping);
+    }
+    Some(text.into_bytes())
+}
+
+/// How much of a part is in memory, in pages.
+#[derive(Default)]
+struct Use {
+    all: usize,
+    clean: [usize; 2],
+    dirty: [usize; 2],
+    anonymous: usize,
+}
+
+impl Use {
+    fn add(&mut self, mapping: &Mapping, present: usize, changed: usize) {
+        let kind = usize::from(mapping.is_shared);
+        self.all += mapping.range.len() / FRAME_SIZE;
+        self.clean[kind] += present - changed;
+        self.dirty[kind] += changed;
+        if mapping.file.is_none() {
+            self.anonymous += present;
+        }
+    }
+
+    fn put(&self, text: &mut String) {
+        let [private_clean, shared_clean] = self.clean;
+        let [private_dirty, shared_dirty] = self.dirty;
+        let resident = private_clean + shared_clean + private_dirty + shared_dirty;
+        for (name, pages) in [
+            ("Rss", resident),
+            ("Pss", resident),
+            ("Pss_Dirty", private_dirty + shared_dirty),
+            ("Shared_Clean", shared_clean),
+            ("Shared_Dirty", shared_dirty),
+            ("Private_Clean", private_clean),
+            ("Private_Dirty", private_dirty),
+            ("Referenced", resident),
+            ("Anonymous", self.anonymous),
+            ("Swap", 0),
+            ("Locked", 0),
+        ] {
+            let name = format!("{name}:");
+            let _ = writeln!(text, "{name:16}{:8} kB", pages * FRAME_SIZE / 1024);
+        }
+    }
+}
+
+fn smaps(task: Task) -> Option<Vec<u8>> {
+    let mut text = String::new();
+    for (mapping, present, changed) in process::used_mappings(task.pid)? {
+        put_mapping(&mut text, &mapping);
+        let mut used = Use::default();
+        used.add(&mapping, present, changed);
+        for (name, size) in [
+            ("Size:", mapping.range.len()),
+            ("KernelPageSize:", FRAME_SIZE),
+            ("MMUPageSize:", FRAME_SIZE),
+        ] {
+            let _ = writeln!(text, "{name:16}{:8} kB", size / 1024);
+        }
+        used.put(&mut text);
+    }
+    Some(text.into_bytes())
+}
+
+/// The sums of `smaps`.
+fn smaps_rollup(task: Task) -> Option<Vec<u8>> {
+    let mut used = Use::default();
+    let (mut start, mut end) = (0, 0);
+    for (mapping, present, changed) in process::used_mappings(task.pid)? {
+        if used.all == 0 {
+            start = mapping.range.start;
+        }
+        end = mapping.range.end;
+        used.add(&mapping, present, changed);
+    }
+    let mut text = format!("{start:08x}-{end:08x} ---p 00000000 00:00 0 ");
+    let _ = writeln!(
+        text,
+        "{:>1$}[rollup]",
+        "",
+        73usize.saturating_sub(text.len())
+    );
+    used.put(&mut text);
+    Some(text.into_bytes())
+}
+
+/// What a process has open under a number, for `fdinfo`.
+pub fn descriptor(pid: Pid, number: usize) -> FsResult<Vec<u8>> {
+    if !process::may_examine(pid) {
+        return Err(VfsError::PermissionDenied);
+    }
+    let file = OpenPlace::Descriptor(pid, number)
+        .with_file(|file| file.cloned())?
+        .ok_or(VfsError::NotFound)?;
+    // Sockets and pipes have no position.
+    let position = file.seek(0, 1).unwrap_or(0);
+    let ino = file.stat()?.info.ino;
+    let flags = file.status_flags();
+    Ok(format!("pos:\t{position}\nflags:\t0{flags:o}\nmnt_id:\t0\nino:\t{ino}\n").into_bytes())
+}
+
+/// Adds the line for a part of the memory.
+fn put_mapping(text: &mut String, mapping: &Mapping) {
+    {
         let rights = match mapping.protection {
             UserProtection::None => "---",
             UserProtection::ReadOnly => "r--",
@@ -326,7 +437,6 @@ fn maps(task: Task) -> Option<Vec<u8>> {
         }
         text.push('\n');
     }
-    Some(text.into_bytes())
 }
 
 fn limits(task: Task) -> Option<Vec<u8>> {

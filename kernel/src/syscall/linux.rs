@@ -36,6 +36,7 @@ use crate::{
         frame_allocator::FRAME_SIZE,
         uaccess,
     },
+    messages,
     process::{self, MapSource, Place},
     security::LAST_CAPABILITY,
     signal::Signal,
@@ -169,6 +170,7 @@ pub const NR_getrusage: u64 = 98;
 pub const NR_sysinfo: u64 = 99;
 pub const NR_times: u64 = 100;
 pub const NR_getuid: u64 = 102;
+pub const NR_syslog: u64 = 103;
 pub const NR_getgid: u64 = 104;
 pub const NR_setuid: u64 = 105;
 pub const NR_setgid: u64 = 106;
@@ -215,6 +217,10 @@ pub const NR_sethostname: u64 = 170;
 pub const NR_gettid: u64 = 186;
 pub const NR_time: u64 = 201;
 pub const NR_futex: u64 = 202;
+pub const NR_sched_setattr: u64 = 314;
+pub const NR_sched_getattr: u64 = 315;
+pub const NR_ioprio_set: u64 = 251;
+pub const NR_ioprio_get: u64 = 252;
 pub const NR_getpriority: u64 = 140;
 pub const NR_setpriority: u64 = 141;
 pub const NR_sched_setparam: u64 = 142;
@@ -674,6 +680,7 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_getrlimit => linux_getrlimit(a0 as i32, a1 as usize),
         NR_getrusage => scheduling::getrusage(a0 as i32, a1 as usize),
         NR_sysinfo => linux_sysinfo(a0 as usize),
+        NR_syslog => linux_syslog(a0 as i32, a1 as usize, a2 as i32),
         NR_times => scheduling::times(a0 as usize),
         NR_brk => linux_brk(a0 as usize),
         NR_ioctl =>
@@ -823,6 +830,12 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_utime => files::utime(a0 as usize, a1 as usize),
         NR_rt_sigreturn => signals::rt_sigreturn(frame),
         NR_setrlimit => linux_setrlimit(a0 as i32, a1 as usize),
+        NR_sched_setattr => scheduling::sched_setattr(a0 as i32, a1 as usize, a2 as u32),
+        NR_sched_getattr => {
+            scheduling::sched_getattr(a0 as i32, a1 as usize, a2 as usize, a3 as u32)
+        }
+        NR_ioprio_set => scheduling::ioprio_set(a0 as i32, a1 as i32, a2 as i32),
+        NR_ioprio_get => scheduling::ioprio_get(a0 as i32, a1 as i32),
         NR_getpriority => scheduling::getpriority(a0 as i32, a1 as i32),
         NR_setpriority => scheduling::setpriority(a0 as i32, a1 as i32, a2 as i32),
         NR_sched_setparam => scheduling::sched_setscheduler(a0 as i32, None, a1 as usize),
@@ -933,11 +946,21 @@ fn linux_sethostname(name_ptr: usize, len: usize) -> Result<u64, i64> {
     }
     let mut name = [0; HOSTNAME_MAX];
     uaccess::read_bytes(name_ptr, &mut name[..len])?;
+    set_host_name(&name[..len])?;
+    Ok(0)
+}
+
+/// Changes the name of the computer. A line end at the end does not belong to it.
+pub fn set_host_name(name: &[u8]) -> Result<(), i64> {
+    let name = name.strip_suffix(b"\n").unwrap_or(name);
+    if name.is_empty() || name.len() > HOSTNAME_MAX {
+        return Err(EINVAL);
+    }
     let mut hostname = HOSTNAME.lock();
     hostname.bytes.fill(0);
-    hostname.bytes[..len].copy_from_slice(&name[..len]);
-    hostname.len = len;
-    Ok(0)
+    hostname.bytes[..name.len()].copy_from_slice(name);
+    hostname.len = name.len();
+    Ok(())
 }
 
 fn linux_reboot(magic1: u32, magic2: u32, cmd: u32) -> Result<u64, i64> {
@@ -1472,6 +1495,46 @@ fn linux_sysinfo(info_ptr: usize) -> Result<u64, i64> {
     out[104..108].copy_from_slice(&1u32.to_le_bytes());
     uaccess::write_bytes(info_ptr, &out)?;
     Ok(0)
+}
+
+/// The messages of the kernel, which `dmesg` shows.
+fn linux_syslog(action: i32, buffer: usize, size: i32) -> Result<u64, i64> {
+    const READ_ALL: i32 = 3;
+    const READ_CLEAR: i32 = 4;
+    const CLEAR: i32 = 5;
+    const SIZE_UNREAD: i32 = 9;
+    const SIZE_BUFFER: i32 = 10;
+
+    if !(0..=SIZE_BUFFER).contains(&action) {
+        return Err(EINVAL);
+    }
+    if !files::user().may_administer() {
+        return Err(EPERM);
+    }
+    match action {
+        READ_ALL | READ_CLEAR => {
+            let size = usize::try_from(size).map_err(|_| EINVAL)?;
+            if buffer == 0 {
+                return Err(EINVAL);
+            }
+            let text = messages::text(size).map_err(files::errno)?;
+            uaccess::write_bytes(buffer, text.as_bytes())?;
+            if action == READ_CLEAR {
+                messages::clear();
+            }
+            Ok(text.len() as u64)
+        }
+        CLEAR => {
+            messages::clear();
+            Ok(0)
+        }
+        SIZE_UNREAD => Ok(messages::unread() as u64),
+        SIZE_BUFFER => Ok(messages::SIZE as u64),
+        // Opening and closing do nothing. The console always shows everything.
+        0 | 1 | 6 | 7 | 8 => Ok(0),
+        // Nobody waits here: `/dev/kmsg` is for that.
+        _ => Err(EINVAL),
+    }
 }
 
 fn read_rlimit(rlim_ptr: usize) -> Result<process::Limit, i64> {

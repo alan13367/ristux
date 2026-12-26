@@ -146,6 +146,7 @@ extern "C" fn serve(_: usize) {
         let _ = sched::wait_without_signals(&[Event::Screen], Some(deadline), || {
             HAS_CHANGED.load(Ordering::Acquire).then_some(())
         });
+        crate::messages::tell();
         if !HAS_CHANGED.swap(false, Ordering::AcqRel) {
             continue;
         }

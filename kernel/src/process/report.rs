@@ -110,6 +110,17 @@ pub fn mappings(pid: Pid) -> Option<Vec<Mapping>> {
     Some(memory.mappings())
 }
 
+/// The same, each with the pages that are in memory, and those of them that were changed.
+pub fn used_mappings(pid: Pid) -> Option<Vec<(Mapping, usize, usize)>> {
+    let memory = with_table(|table| table.get(pid)?.memory.clone())?;
+    let mappings = memory.mappings().into_iter();
+    let with_use = |mapping: Mapping| {
+        let (present, changed) = memory.used_pages(mapping.range.clone());
+        (mapping, present, changed)
+    };
+    Some(mappings.map(with_use).collect())
+}
+
 /// The arguments of its program, each with a zero at the end.
 pub fn arguments(pid: Pid) -> Option<Arc<[u8]>> {
     with_table(|table| Some(Arc::clone(&table.get(pid)?.program.arguments)))
@@ -275,10 +286,9 @@ pub fn set_name(name: &str) {
     });
 }
 
-/// All sockets of the network that programs have open, their numbers as files, and the
-/// users of these programs.
-pub fn open_sockets() -> Vec<(Arc<crate::net::socket::Socket>, u64, u32)> {
-    let files: Vec<(File, u32)> = with_table(|table| {
+/// All open files, and the users of the programs that have them.
+fn all_files() -> Vec<(File, u32)> {
+    with_table(|table| {
         let processes = table.processes.iter();
         processes
             .flat_map(|process| {
@@ -286,7 +296,29 @@ pub fn open_sockets() -> Vec<(Arc<crate::net::socket::Socket>, u64, u32)> {
                 process.files.iter().map(move |file| (file.clone(), user))
             })
             .collect()
-    });
+    })
+}
+
+/// All sockets for programs of the same computer that are open, with their numbers as files.
+pub fn open_unix_sockets() -> Vec<(Arc<crate::net::unix::Socket>, u64)> {
+    let mut found = Vec::new();
+    for (file, _) in &all_files() {
+        if let Some(crate::fs::special::Special::Unix(socket)) = file.special()
+            && let Some(number) = file.number()
+        {
+            found.push((Arc::clone(socket), number));
+        }
+    }
+    // Several programs can have the same one.
+    found.sort_by_key(|(_, number)| *number);
+    found.dedup_by_key(|(_, number)| *number);
+    found
+}
+
+/// All sockets of the network that programs have open, their numbers as files, and the
+/// users of these programs.
+pub fn open_sockets() -> Vec<(Arc<crate::net::socket::Socket>, u64, u32)> {
+    let files = all_files();
     let sockets = files.iter();
     sockets
         .filter_map(|(file, user)| Some((file.internet_socket()?, file.number()?, *user)))

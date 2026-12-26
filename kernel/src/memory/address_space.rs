@@ -498,6 +498,20 @@ impl AddressSpace {
         self.regions.iter().map(mapping).collect()
     }
 
+    /// How many pages of a range are in memory, and how many of them were changed.
+    pub fn used_pages(&self, range: Range<usize>) -> (usize, usize) {
+        let (mut present, mut changed) = (0, 0);
+        // SAFETY: the tables belong to this address space, and are only read.
+        unsafe {
+            paging::for_each_page(self.p4, range, |_, entry| {
+                present += 1;
+                changed += usize::from(paging::is_dirty(*entry));
+                true
+            });
+        }
+        (present, changed)
+    }
+
     /// Removes all regions, for the end of the program.
     pub fn remove_all(&mut self) -> Vec<Region> {
         self.clear(USER_START..USER_END);

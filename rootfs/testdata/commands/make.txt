@@ -1,0 +1,810 @@
+# What `make` does, compared with version 4.4.1 of GNU.
+
+% mkdir m; cd m; export LC_ALL=C
+
+# basic
+$ cat > makefile <<'M'
+> all: a b
+> 	@echo done
+> a: ; echo x > a
+> b: a
+> 	cp a b
+> c:
+> .PHONY: all
+> M
+> (make; sleep 0.02; make; sleep 0.02; make c; sleep 0.02; make zz; sleep 0.02; make -s; sleep 0.02; make c) 2>&1 | sed "s#$PWD#W#g"
+  echo x > a
+  cp a b
+  done
+  done
+  make: Nothing to be done for 'c'.
+  make: *** No rule to make target 'zz'.  Stop.
+  done
+  make: Nothing to be done for 'c'.
+
+# vars
+$ cat > makefile <<'M'
+> A = $(B) x
+> B := 1
+> B += 2
+> A += y
+> C ?= c
+> Z ?= z
+> D := $(shell echo a; echo b)
+> define two
+> echo one $@
+> @echo two
+> endef
+> E = $(A:x=y) $(patsubst %.c,%.o,a.c b.c d.h) $(C:c=cc) $(subst a,b,banana)
+> $(info info $(A) $(origin A) $(origin C) $(origin Z) $(origin PATH) $(origin CC) $(flavor A) $(flavor B) $(flavor nn))
+> $(warning warn $(value A))
+> all:
+> 	@echo '$(A)|$(B)|$(C)|$(D)|$(E)|$(Z)|$$HOME'
+> 	$(two)
+> 	@echo $(words a b c) $(word 2,a b c) $(wordlist 2,3,a b c d) $(firstword x y) $(lastword x y)
+> 	@echo $(filter %.c a%,x.c ab d) $(filter-out %.c,x.c y) $(sort b a b) $(findstring a,cat)
+> 	@echo $(dir a/b c) $(notdir a/b c) $(suffix a.c b/d.x e) $(basename a.c b/d.x) $(addprefix p,a b) $(join a b,1 2 3)
+> 	@echo '$(if ,y,n)$(if x,y,n) $(or ,,q) $(and a,b) $(foreach i,1 2,<$i>) $(strip  a   b )'
+> 	@echo '$(let a b,1 2 3,$a-$b) $(intcmp 1,2,l,e,g) $(abspath /a/../b/./c)'
+> M
+> (make A=5; Z=9 make) 2>&1 | sed "s#$PWD#W#g"
+  info 5 command line file file environment default recursive simple undefined
+  makefile:14: warn 5
+  5|1 2|c|a b|5 a.o b.o d.h cc bbnbnb|z|$HOME
+  echo one all
+  one all
+  two
+  3 b b c x y
+  x.c ab y a b a
+  a/ ./ b c .c .x a b/d pa pb a1 b2 3
+  ny q b <1> <2> a b
+  1-2 3 l /b/c
+  info 1 2 x y file file environment environment default recursive simple undefined
+  makefile:14: warn $(B) x y
+  1 2 x y|1 2|c|a b|1 2 y y a.o b.o d.h cc bbnbnb|9|$HOME
+  echo one all
+  one all
+  two
+  3 b b c x y
+  x.c ab y a b a
+  a/ ./ b c .c .x a b/d pa pb a1 b2 3
+  ny q b <1> <2> a b
+  1-2 3 l /b/c
+
+# call
+$ cat > makefile <<'M'
+> rev = $(2) $(1) [$(3)]
+> nest = $(call rev,$(1),x)
+> map = $(foreach a,$(2),$(call $(1),$(a)))
+> o = $(call map,origin,o map MAKE)
+> all: ; @echo '$(call rev,a,b)' '$(call nest,q)' '$(o)' '$(call subst,a,b,aa$$)'
+> M
+> (make) 2>&1 | sed "s#$PWD#W#g"
+  b a [] x q [] file file default bb$
+
+# cond
+$ cat > makefile <<'M'
+> ifeq ($(X),1)
+>   $(info x is 1)
+> else ifeq "$(Y)" ''
+>   $(info no y)
+> else
+>   $(info other)
+> endif
+> ifdef X
+> V = d
+> else
+> V = u
+> endif
+> ifndef X
+> ifneq (a,b)
+> V += n
+> endif
+> endif
+> all:
+> ifeq ($(X),1)
+> 	@echo has x $(V)
+> else
+> 	@echo no x $(V)
+> endif
+> M
+> (make; sleep 0.02; make X=1) 2>&1 | sed "s#$PWD#W#g"
+  no y
+  no x u n
+  x is 1
+  has x d
+
+# pattern
+$ mkdir s; echo 1 > s/a.c; echo 2 > b.c
+> cat > makefile <<'M'
+> O = s/a.o b.o
+> p: $(O)
+> 	cat $^ > $@ # $< $? $* $(@D) $(<F)
+> %.o: %.c
+> 	cp $< $@
+> 	@echo stem $* dir $(@D) $(*F)
+> M
+> (make; sleep 0.02; make; sleep 0.02; touch s/a.c; sleep 0.02; make; sleep 0.02; make -n -W b.c; sleep 0.02; rm b.o; sleep 0.02; make -k) 2>&1 | sed "s#$PWD#W#g"
+  cp s/a.c s/a.o
+  stem s/a dir s a
+  cp b.c b.o
+  stem b dir . b
+  cat s/a.o b.o > p # s/a.o s/a.o b.o  . a.o
+  make: 'p' is up to date.
+  cp s/a.c s/a.o
+  stem s/a dir s a
+  cat s/a.o b.o > p # s/a.o s/a.o  . a.o
+  cp b.c b.o
+  echo stem b dir . b
+  cat s/a.o b.o > p # s/a.o b.o  . a.o
+  cp b.c b.o
+  stem b dir . b
+  cat s/a.o b.o > p # s/a.o b.o  . a.o
+
+# static
+$ cat > makefile <<'M'
+> MAKEFLAGS += -r
+> all: x.o y.o
+> x.o y.o: %.o: %.c | d
+> 	echo $@ $< $* $| > $@
+> d: ; mkdir $@
+> %.c: ; echo $* > $@
+> M
+> (make) 2>&1 | sed "s#$PWD#W#g"
+  echo x > x.c
+  mkdir d
+  echo x.o x.c x d > x.o
+  echo y > y.c
+  echo y.o y.c y d > y.o
+
+# chain
+$ echo a > m.z
+> cat > makefile <<'M'
+> %.y: %.z ; cp $< $@
+> %: %.y ; cp $< $@
+> M
+> (make m; sleep 0.02; make m; sleep 0.02; touch m.z; sleep 0.02; make m; ls) 2>&1 | sed "s#$PWD#W#g"
+  cp m.z m.y
+  cp m.y m
+  rm m.y
+  make: 'm' is up to date.
+  cp m.z m.y
+  cp m.y m
+  rm m.y
+  m
+  m.z
+  makefile
+
+# errors
+$ cat > makefile <<'M'
+> all: a b g
+> a: ; false
+> b: ; -exit 3
+> 	exit 4
+> c: ; nosuchthing x
+> d: ; false | cat; exit 9
+> e: ; @kill -9 $$$$
+> f: ; echo x > f; false
+> g: nofile
+> .DELETE_ON_ERROR:
+> M
+> (make a; sleep 0.02; make b; sleep 0.02; make c; sleep 0.02; make -k all; sleep 0.02; make d; sleep 0.02; make e; sleep 0.02; make f; sleep 0.02; make g) 2>&1 | sed "s#$PWD#W#g"
+  false
+  make: *** [makefile:2: a] Error 1
+  exit 3
+  make: [makefile:3: b] Error 3 (ignored)
+  exit 4
+  make: *** [makefile:4: b] Error 4
+  nosuchthing x
+  make: nosuchthing: No such file or directory
+  make: *** [makefile:5: c] Error 127
+  false
+  make: *** [makefile:2: a] Error 1
+  exit 3
+  make: [makefile:3: b] Error 3 (ignored)
+  exit 4
+  make: *** [makefile:4: b] Error 4
+  make: *** No rule to make target 'nofile', needed by 'g'.
+  make: Target 'all' not remade because of errors.
+  false | cat; exit 9
+  make: *** [makefile:6: d] Error 9
+  make: *** [makefile:7: e] Killed
+  echo x > f; false
+  make: *** [makefile:8: f] Error 1
+  make: *** Deleting file 'f'
+  make: *** No rule to make target 'nofile', needed by 'g'.  Stop.
+
+# recursive
+$ mkdir s; printf "all:\n\t@echo sub \$(V) \$(W) \$(MAKELEVEL) [\$(MAKEFLAGS)]\n\t@false\n" > s/makefile
+> cat > makefile <<'M'
+> export V = 1
+> W = 1
+> all:
+> 	$(MAKE) -C s
+> 	echo after
+> M
+> (make; sleep 0.02; make -s; sleep 0.02; make W=2 --no-print-directory; sleep 0.02; make -k; sleep 0.02; make -C s; sleep 0.02; make -n) 2>&1 | sed "s#$PWD#W#g"
+  make -C s
+  make[1]: Entering directory 'W/s'
+  sub 1 1 []
+  make[1]: *** [makefile:3: all] Error 1
+  make[1]: Leaving directory 'W/s'
+  make: *** [makefile:4: all] Error 2
+  sub 1 1 [s]
+  make[1]: *** [makefile:3: all] Error 1
+  make: *** [makefile:4: all] Error 2
+  make -C s
+  sub 1 2 1 [ --no-print-directory -- W=2]
+  make[1]: *** [makefile:3: all] Error 1
+  make: *** [makefile:4: all] Error 2
+  make -C s
+  make[1]: Entering directory 'W/s'
+  sub 1 1 [k]
+  make[1]: *** [makefile:3: all] Error 1
+  make[1]: Leaving directory 'W/s'
+  make: *** [makefile:4: all] Error 2
+  make: Entering directory 'W/s'
+  sub 0 []
+  make: *** [makefile:3: all] Error 1
+  make: Leaving directory 'W/s'
+  make -C s
+  make[1]: Entering directory 'W/s'
+  echo sub 1  1 [n]
+  false
+  make[1]: Leaving directory 'W/s'
+  echo after
+
+# double
+$ cat > makefile <<'M'
+> all:: ; echo 1
+> all:: x ; echo 2
+> x: ; touch x
+> M
+> (make; sleep 0.02; make) 2>&1 | sed "s#$PWD#W#g"
+  echo 1
+  1
+  touch x
+  echo 2
+  2
+  echo 1
+  1
+  echo 2
+  2
+
+# mistakes
+$ printf 'all:\n        echo x\n' > a.mk; printf 'ifeq (a,b)\nall:\n' > b.mk; printf 'foo bar\n' > c.mk; printf 'endif\n' > d.mk; printf 'include zz.mk\nall:\n' > e.mk; printf 'A = $(A)\nall: ; echo $(A)\n' > f.mk; printf 'all: ; echo $(foo\n$(error bad $(shell echo y))\n' > g.mk
+> (for i in a b c d no e f g; do echo "== $i"; make -f $i.mk; echo rc=$?; done) 2>&1 | sed "s#$PWD#W#g"
+  == a
+  a.mk:2: *** missing separator (did you mean TAB instead of 8 spaces?).  Stop.
+  rc=2
+  == b
+  b.mk:3: *** missing 'endif'.  Stop.
+  rc=2
+  == c
+  c.mk:1: *** missing separator.  Stop.
+  rc=2
+  == d
+  d.mk:1: *** extraneous 'endif'.  Stop.
+  rc=2
+  == no
+  make: no.mk: No such file or directory
+  make: *** No rule to make target 'no.mk'.  Stop.
+  rc=2
+  == e
+  e.mk:1: zz.mk: No such file or directory
+  make: *** No rule to make target 'zz.mk'.  Stop.
+  rc=2
+  == f
+  f.mk:1: *** Recursive variable 'A' references itself (eventually).  Stop.
+  rc=2
+  == g
+  g.mk:2: *** bad y.  Stop.
+  rc=2
+
+# include
+$ cat > makefile <<'M'
+> all: ; @echo $(G) $(MAKEFILE_LIST)
+> include gen.mk
+> -include none.mk
+> gen.mk: ; echo G = 7 > $@
+> M
+> (make; sleep 0.02; make; sleep 0.02; make -f o.mk) 2>&1 | sed "s#$PWD#W#g"
+  echo G = 7 > gen.mk
+  7 makefile gen.mk
+  7 makefile gen.mk
+  make: o.mk: No such file or directory
+  make: *** No rule to make target 'o.mk'.  Stop.
+
+# target vars
+$ cat > makefile <<'M'
+> V = g
+> W = w
+> all: V = t
+> all: private W = p
+> all: export X := $(V)x
+> all: dep ; @echo $@ $(V) $(W) $$X
+> dep: V += more
+> dep: ; @echo $@ $(V) $(W) $$X
+> %p: Q = pat
+> M
+> (make; sleep 0.02; make V=c) 2>&1 | sed "s#$PWD#W#g"
+  dep t more w tx
+  all t p tx
+  dep c w cx
+  all c p cx
+
+# secondexp
+$ touch a.c b.c
+> cat > makefile <<'M'
+> .SECONDEXPANSION:
+> P_SRC = a.c b.c
+> all: p
+> p: $$($$(shell echo P)_SRC) ; @echo $^
+> p: S = x
+> M
+> (make) 2>&1 | sed "s#$PWD#W#g"
+  a.c b.c
+
+# define eval
+$ cat > makefile <<'M'
+> define rule
+> $(1): $(2)
+> 	@echo making $$@ from $$^ $(1)
+> endef
+> $(foreach t,a b,$(eval $(call rule,$(t),c)))
+> $(eval N := 3)
+> c: ; @echo c $(N)
+> .DEFAULT_GOAL := b
+> M
+> (make) 2>&1 | sed "s#$PWD#W#g"
+  c 3
+  making b from c b
+
+# vpath
+$ mkdir src; echo 1 > src/a.c; echo h > src/a.h
+> cat > makefile <<'M'
+> VPATH = src
+> vpath %.h src
+> a.o: a.c a.h ; cat $^ > $@; echo $^
+> M
+> (make; ls; sleep 0.02; make) 2>&1 | sed "s#$PWD#W#g"
+  cat src/a.c src/a.h > a.o; echo src/a.c src/a.h
+  src/a.c src/a.h
+  a.o
+  makefile
+  src
+  make: 'a.o' is up to date.
+
+# multi
+$ cat > makefile <<'M'
+> MAKEFLAGS += -r
+> all: a.x a.y g1 g2
+> %.x %.y: ; touch $*.x $*.y
+> g1 g2 &: ; touch g1 g2; echo $@
+> M
+> (make; ls; sleep 0.02; make -B) 2>&1 | sed "s#$PWD#W#g"
+  touch a.x a.y
+  touch g1 g2; echo g1
+  g1
+  a.x
+  a.y
+  g1
+  g2
+  makefile
+  touch a.x a.y
+  touch g1 g2; echo g1
+  g1
+
+# options
+$ cat > makefile <<'M'
+> a: ; echo hi
+> b: x y ; echo b
+> x: ; sleep 0.1; echo x
+> y: ; sleep 0.3; echo y
+> M
+> (make -q a; echo $?; sleep 0.02; make -t a; ls a; sleep 0.02; make -q a; echo $?; sleep 0.02; make --bogus 2>&1 | head -1; sleep 0.02; make -j2 b; sleep 0.02; make a; sleep 0.02; make -n a -B; sleep 0.02; make -v | head -1; sleep 0.02; make -f - <<< "z: ; echo \$@"; sleep 0.02; make -rR -p | grep -c CC) 2>&1 | sed "s#$PWD#W#g"
+  1
+  touch a
+  a
+  0
+  make: unrecognized option '--bogus'
+  sleep 0.1; echo x
+  sleep 0.3; echo y
+  x
+  y
+  echo b
+  b
+  make: 'a' is up to date.
+  echo hi
+  GNU Make 4.4.1
+  echo z
+  z
+  0
+
+# oneshell
+$ cat > makefile <<'M'
+> .ONESHELL:
+> all:
+> 	@x=1
+> 	echo $$x
+> 	cd /
+> 	pwd
+> M
+> (make) 2>&1 | sed "s#$PWD#W#g"
+  1
+  /
+
+# continued
+$ cat > makefile <<'M'
+> A = a \
+>     b \
+>   c
+> L = x # comment
+> H = a\#b
+> all: dep1 \
+>   dep2 ; @echo "$(A)|$(L)|$(H)"
+> 	echo one \
+> 	  two; \
+> 	echo three
+> dep1 dep2: ; @:
+> M
+> (make) 2>&1 | sed "s#$PWD#W#g"
+  a b c|x |a#b
+  echo one \
+    two; \
+  echo three
+  one two
+  three
+
+# suffix
+$ echo q > a.q
+> cat > makefile <<'M'
+> .SUFFIXES: .q .r
+> .q.r: ; cp $< $@; echo $*
+> b: a.r a.r ; echo $+ $^
+> M
+> (make a.r; sleep 0.02; make b) 2>&1 | sed "s#$PWD#W#g"
+  cp a.q a.r; echo a
+  a
+  echo a.r a.r a.r
+  a.r a.r a.r
+
+# circular
+$ cat > makefile <<'M'
+> a: b ; @echo a
+> b: a ; @echo b
+> M
+> (make) 2>&1 | sed "s#$PWD#W#g"
+  make: Circular b <- a dependency dropped.
+  b
+  a
+
+# override
+$ cat > makefile <<'M'
+> override A += x
+> B = 3
+> .PHONY: all
+> all: ; @echo $(A) $(B) $(origin A) $(origin B) $(MAKEOVERRIDES)
+> M
+> (make A=1 B=2) 2>&1 | sed "s#$PWD#W#g"
+  1 x 2 override command line B=2 A=1
+
+# wild
+$ touch b.c a.c; mkdir d; touch d/z.c
+> cat > makefile <<'M'
+> all: *.c $(wildcard d/*.c nope*) ; @echo $^; echo $(wildcard */ *.c) $(wildcard ./*.c)
+> M
+> (make) 2>&1 | sed "s#$PWD#W#g"
+  a.c b.c d/z.c
+  d/ a.c b.c ./a.c ./b.c
+
+# builtin
+$ echo x > h.sh; echo "int main(){}" > n.c
+> cat > makefile <<'M'
+> M
+> (make h; sleep 0.02; make -n n; sleep 0.02; make -n n.o CFLAGS=-O2; sleep 0.02; make n.c; sleep 0.02; make Q) 2>&1 | sed "s#$PWD#W#g"
+  cat h.sh >h 
+  chmod a+x h
+  cc     n.c   -o n
+  cc -O2   -c -o n.o n.c
+  make: Nothing to be done for 'n.c'.
+  make: *** No rule to make target 'Q'.  Stop.
+
+# silent
+$ cat > makefile <<'M'
+> .SILENT: a
+> all: a b
+> a: ; echo a
+> b: ; echo b
+> f: ; false
+> 	+echo go
+> j: ; @echo "$(MAKECMDGOALS) $(CURDIR)" | grep -c w
+> M
+> (make; sleep 0.02; make -i f; sleep 0.02; make j) 2>&1 | sed "s#$PWD#W#g"
+  a
+  echo b
+  b
+  false
+  make: [makefile:5: f] Error 1 (ignored)
+  echo go
+  go
+  1
+
+# undefined
+$ cat > makefile <<'M'
+> F = file
+> e: ; @echo $(E) $(F) $(NOPE)
+> M
+> (make --warn-undefined-variables; sleep 0.02; make --trace; sleep 0.02; make --eval "E = 5" e; sleep 0.02; make -e PATH2=1; F=env make -e e) 2>&1 | sed "s#$PWD#W#g"
+  makefile:2: warning: undefined variable 'E'
+  makefile:2: warning: undefined variable 'NOPE'
+  file
+  makefile:2: update target 'e' due to: target does not exist
+  echo  file 
+  file
+  5 file
+  file
+  env
+
+# parallel
+$ cat > makefile <<'M'
+> all: 1 2 3
+> 1: ; @sleep 0.3; echo 1
+> 2: ; @sleep 0.2; echo 2
+> 3: ; @sleep 0.1; echo 3
+> bad: f 1 never
+> 	echo no
+> f: ; @sleep 0.15; exit 5
+> never: 1 ; @echo late
+> M
+> (make -j3; sleep 0.02; make -j3 bad; sleep 0.02; make -j4 -k bad all) 2>&1 | sed "s#$PWD#W#g"
+  3
+  2
+  1
+  make: *** [makefile:7: f] Error 5
+  make: *** Waiting for unfinished jobs....
+  1
+  3
+  make: *** [makefile:7: f] Error 5
+  2
+  1
+  late
+  make: Target 'bad' not remade because of errors.
+
+# file
+$ cat > makefile <<'M'
+> $(file >o,line one)
+> $(file >>o,line two)
+> $(info $(file <o))
+> all: ; @cat o
+> A != echo hi
+> $(info $(A) $(.SHELLSTATUS))
+> B ::= x
+> $(info $(B))
+> undefine B
+> $(info [$(B)])
+> M
+> (make) 2>&1 | sed "s#$PWD#W#g"
+  line one
+  line two
+  hi 0
+  x
+  []
+  line one
+  line two
+
+# order
+$ echo a > a.c; echo h > a.h; echo i > i
+> cat > makefile <<'M'
+> a.o: a.h i
+> %.o: %.c i ; echo $^ '|' $< '|' $+ > $@; cat $@
+> M
+> (make; sleep 0.02; make -t; sleep 0.02; rm a.o; sleep 0.02; make -t) 2>&1 | sed "s#$PWD#W#g"
+  echo a.c i a.h '|' a.c '|' a.c i a.h i > a.o; cat a.o
+  a.c i a.h | a.c | a.c i a.h i
+  make: 'a.o' is up to date.
+  touch a.o
+
+# libs
+$ touch libq.a; mkdir -p x; touch x/libr.a
+> cat > makefile <<'M'
+> vpath %.a x
+> all: -lq -lr ; @echo $^
+> sub/deep/%.o: ; @echo A $@ $*
+> %.o: ; @echo B $@ $* $(*D) $(*F) $(@D) $(@F)
+> M
+> (make; sleep 0.02; make sub/deep/n.o; sleep 0.02; make sub/n.o) 2>&1 | sed "s#$PWD#W#g"
+  libq.a x/libr.a
+  A sub/deep/n.o n
+  B sub/n.o sub/n sub n sub n.o
+
+# export
+$ cat > makefile <<'M'
+> export
+> unexport U
+> E = file$(Q)
+> Q = 5
+> all: ; @echo $$E $$Q $$MAKELEVEL
+> x: ; @env | grep '^[UQE]=' | sort
+> M
+> (E=env make; E=env U=1 make x) 2>&1 | sed "s#$PWD#W#g"
+  file5 5 1
+  E=file5
+  Q=5
+
+# ignore
+$ cat > makefile <<'M'
+> define many
+> false
+> echo two
+> exit 1
+> endef
+> all:
+> 	-$(many)
+> 	@-$(many)
+> lines: ; @echo a; \
+>   echo 'b \
+>   c'
+> 	@echo "x\
+> 	y"
+> 	# shown
+> 	@# not shown
+> 	@echo '#' \# $$((1+2))
+> M
+> (make; sleep 0.02; make lines) 2>&1 | sed "s#$PWD#W#g"
+  false
+  make: [makefile:7: all] Error 1 (ignored)
+  echo two
+  two
+  exit 1
+  make: [makefile:7: all] Error 1 (ignored)
+  make: [makefile:8: all] Error 1 (ignored)
+  two
+  make: [makefile:8: all] Error 1 (ignored)
+  a
+  b \
+    c
+  xy
+  # shown
+  # # 3
+
+# shellvar
+$ cat > makefile <<'M'
+> SHELL = /bin/bash
+> .SHELLFLAGS = -e -c
+> all:
+> 	[[ a == a ]] && echo yes
+> 	false; echo no
+> M
+> (make) 2>&1 | sed "s#$PWD#W#g"
+  [[ a == a ]] && echo yes
+  yes
+  false; echo no
+  make: *** [makefile:5: all] Error 1
+
+# touchinc
+$ echo "V=1" > c.in
+> cat > makefile <<'M'
+> all: ; @echo $(V) $(MAKE_RESTARTS)
+> include c.mk
+> c.mk: c.in ; cp $< $@
+> M
+> (make; sleep 0.02; make; sleep 0.02; touch c.in; sleep 0.02; echo V=2 > c.in; sleep 0.02; make) 2>&1 | sed "s#$PWD#W#g"
+  cp c.in c.mk
+  1 1
+  1
+  cp c.in c.mk
+  2 1
+
+# wait
+$ cat > makefile <<'M'
+> all: a .WAIT b ; @echo $^
+> a: ; @sleep 0.2; echo a
+> b: ; @echo b
+> M
+> (make -j4) 2>&1 | sed "s#$PWD#W#g"
+  a
+  b
+  a b
+
+# cancel
+$ cat > makefile <<'M'
+> %.q: %.p ; echo first
+> %.q: %.p
+> %.p: ; @echo $@
+> M
+> (make -r x.p; sleep 0.02; make -r y.q) 2>&1 | sed "s#$PWD#W#g"
+  x.p
+  make: *** No rule to make target 'y.q'.  Stop.
+
+# nested
+$ cat > makefile <<'M'
+> ifdef NO
+> ifeq (bad
+> endif
+> else ifndef NO
+> A = 1
+> ifeq ($(A),1)
+> A = 2
+> else
+> A = 3
+> endif
+> else
+> A = 4
+> endif
+> define D
+> ifdef X
+> yes
+> else
+> no
+> endif
+> define E
+> endef
+> endef
+> $(info $(D))
+> all: ; @echo '$(A)'
+> M
+> (make) 2>&1 | sed "s#$PWD#W#g"
+  ifdef X
+  yes
+  else
+  no
+  endif
+  define E
+  endef
+  2
+
+# jobs
+$ cat > makefile <<'M'
+> all: a b
+> 	@echo $(filter -j%,$(MAKEFLAGS)) end
+> a b: ; +$(MAKE) $@1 $@2
+> a1 a2 b1 b2: ; @sleep 0.0$(patsubst a%,%,$(patsubst b%,%,$@)); echo $@
+> M
+> (make -j3 2>&1 | sort; sleep 0.02; make -j2 -s 2>&1 | sort) 2>&1 | sed "s#$PWD#W#g"
+  -j3 end
+  a1
+  a2
+  b1
+  b2
+  make a1 a2
+  make b1 b2
+  make[1]: Entering directory 'W'
+  make[1]: Entering directory 'W'
+  make[1]: Leaving directory 'W'
+  make[1]: Leaving directory 'W'
+  -j2 end
+  a1
+  a2
+  b1
+  b2
+
+# mistakes
+$ printf 'a: b: c\n' >a; printf 'define x\n' >b; printf '\techo x\n' >c; printf 'all:\n\techo $(word 0,a)\n' >d; printf 'a: b\na:: c\n' >e; printf 'a: ; echo 1\na: ; echo 2\n' >f; printf 'ifeq a b\nendif\n' >g; printf '= 3\n' >h
+> (for i in a b c d e f g h; do echo "== $i"; make -r -f $i a; echo rc=$?; done) 2>&1 | sed "s#$PWD#W#g"
+  == a
+  a:1: *** target pattern contains no '%'.  Stop.
+  rc=2
+  == b
+  b:1: *** missing 'endef', unterminated 'define'.  Stop.
+  rc=2
+  == c
+  c:1: *** recipe commences before first target.  Stop.
+  rc=2
+  == d
+  make: Nothing to be done for 'a'.
+  rc=0
+  == e
+  e:2: *** target file 'a' has both : and :: entries.  Stop.
+  rc=2
+  == f
+  f:2: warning: overriding recipe for target 'a'
+  f:1: warning: ignoring old recipe for target 'a'
+  make: 'a' is up to date.
+  rc=0
+  == g
+  g:1: *** invalid syntax in conditional.  Stop.
+  rc=2
+  == h
+  h:1: *** empty variable name.  Stop.
+  rc=2

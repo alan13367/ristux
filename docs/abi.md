@@ -291,6 +291,7 @@ The current Linux-like syscall surface is:
 | 99 | `sysinfo` | Uptime, load, memory, and the number of threads. |
 | 100 | `times` | Time on a CPU of the process and its children, all counted as user time, in units of 10 ms. |
 | 102 | `getuid` | Real uid. |
+| 103 | `syslog` | Reads and clears the messages of the kernel, for root. `/dev/kmsg` also waits for new ones. |
 | 104 | `getgid` | Real gid. |
 | 105 | `setuid` | Credential update with permission checks. |
 | 106 | `setgid` | Credential update with permission checks. |
@@ -378,6 +379,8 @@ The current Linux-like syscall surface is:
 | 234 | `tgkill` | Signal for one thread of a process. |
 | 235 | `utimes` | Sets access and modification time from `struct timeval[2]`, or to now. |
 | 247 | `waitid` | `P_ALL`, `P_PID`, `P_PGID`, and `P_PIDFD`, with `WNOWAIT`. |
+| 251 | `ioprio_set` | Kept for each thread and inherited, but without an effect: the disks have no order of their own. |
+| 252 | `ioprio_get` | The most urgent one of the threads, processes, or users. |
 | 253 | `inotify_init` | See `inotify_init1`. |
 | 254 | `inotify_add_watch` | See "Notices about files". |
 | 255 | `inotify_rm_watch` | Ends a watch, which gives `IN_IGNORED`. |
@@ -425,6 +428,8 @@ The current Linux-like syscall surface is:
 | 306 | `syncfs` | The same as `sync`. |
 | 307 | `sendmmsg` | Several times `sendmsg`. |
 | 309 | `getcpu` | The CPU that runs the caller. The node is always 0. |
+| 314 | `sched_setattr` | Policy, nice value, priority, and for ordinary threads the time that they want at once, from 0.1 to 100 ms. No `SCHED_DEADLINE` and no limits for the use. |
+| 315 | `sched_getattr` | The same values. |
 | 316 | `renameat2` | Supports no flags or `RENAME_NOREPLACE`. |
 | 317 | `seccomp` | `SECCOMP_SET_MODE_FILTER` with `TSYNC` and `TSYNC_ESRCH`, `SECCOMP_SET_MODE_STRICT`, and `SECCOMP_GET_ACTION_AVAIL`. See "Filters". |
 | 318 | `getrandom` | Kernel entropy bytes. |
@@ -481,7 +486,7 @@ The rest of the interface that user programs rely on:
   have up to 255 bytes and paths up to 4095.
 - Files have times to the nanosecond on disks with 256-byte inodes. Access times
   are kept only when a program sets them.
-- Devices currently include `/dev/null`, `/dev/zero`, `/dev/random`,
+- Devices currently include `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/kmsg`, `/dev/random`,
   `/dev/urandom`, `/dev/tty`, `/dev/tty0` to `/dev/tty8`, `/dev/console`, `/dev/keyboard`, `/dev/ptmx`,
   `/dev/pts/N`, `/dev/dri/card0`, `/dev/serial`, `/dev/fd`, `/dev/input/eventN`, `/dev/dsp`,
   `/dev/mixer`, and those of disks, such as `/dev/vda`.
@@ -523,13 +528,14 @@ The rest of the interface that user programs rely on:
     `SOUND_MIXER_INFO`. `SOUND_MIXER_MUTE` has a bit for playing and one for recording.
 - `/proc` has the names and formats of Linux, so that programs which read it work:
   - about the system `bus/input/devices`, `cmdline`, `cpuinfo`, `filesystems`, `loadavg`, `meminfo`, `mounts`,
-    `partitions`, `stat`, `swaps`, `uptime`, and `version`; about the network `net/arp`,
-    `net/dev`, `net/route`, `net/tcp`, and `net/udp`; and some of `sys/fs`, `sys/kernel`,
-    `sys/net`, and `sys/vm`, which can only be read;
+    `partitions`, `stat`, `swaps`, `uptime`, `version`, and `vmstat`; about the network `net/arp`,
+    `net/dev`, `net/route`, `net/tcp`, `net/udp`, and `net/unix`; and some of `sys/fs`, `sys/kernel`,
+    `sys/net`, and `sys/vm`, which can only be read, apart from
+    `sys/kernel/hostname`;
   - about each process `cgroup`, `cmdline`, `comm`, `environ`, `limits`, `maps`, `mountinfo`,
-    `mounts`, `oom_score_adj`, `stat`, `statm`, and `status`, and the links `cwd`, `exe`, and
-    `root`. `environ`, `maps`, and the links are only for the user of the process and root.
-    `task/TID` has the same files, apart from `fd`, for each thread.
+    `mounts`, `oom_score_adj`, `smaps`, `smaps_rollup`, `stat`, `statm`, and `status`, and the links `cwd`, `exe`, and
+    `root`. `environ`, `maps`, `smaps`, and the links are only for the user of the process and root.
+    `task/TID` has the same files, apart from `fd` and `fdinfo`, for each thread.
   - Fields that Ristux knows nothing about, such as page faults, are 0.
   - Its own are `/proc/netinfo`, for `ip`, `/proc/net/sockets`, `/proc/net/firewall` with the rules
     and whom they have refused, `/proc/devices.txt` with all devices
@@ -539,7 +545,7 @@ The rest of the interface that user programs rely on:
 - `uname` answers `Linux`, a version such as `6.12.0-ristux`, and `Ristux` in the text after
   it, because scripts and build tools choose by the first name what they do, and the calls
   here are those of Linux. `/etc/os-release` has `ID=ristux`.
-- `/proc/<pid>/fd` lists the open files. A program can open and examine only its own
+- `/proc/<pid>/fd` lists the open files, and `fdinfo` has their positions and flags. A program can open and examine only its own
   there, also as `/dev/fd/N`, `/dev/stdin`, `/dev/stdout`, and `/dev/stderr`. That gives
   the same open file again, with the same position, as on BSD. The links show the path of
   the file, with ` (deleted)` if it has no name any more, or what it is, such as a pipe. `/proc/net/pnp` says who

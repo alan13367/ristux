@@ -176,8 +176,7 @@ fn align_up(value: usize, align: usize) -> usize {
 }
 
 fn self_test() {
-    let package_index =
-        fs::read_file("/pkg/packages.txt").expect("cannot read the package index");
+    let package_index = fs::read_file("/pkg/packages.txt").expect("cannot read the package index");
     if !package_index.starts_with(b"# name version path checksum\n") {
         panic!("package index fixture is invalid");
     }

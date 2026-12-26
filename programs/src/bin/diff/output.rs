@@ -32,6 +32,8 @@ pub struct Format {
     pub left_column: bool,
     pub hides_common: bool,
     pub hides_blanks: bool,
+    /// Says before each group how many lines it has on both sides, for `sdiff`.
+    pub is_for_merging: bool,
     pub has_color: bool,
     /// Says which lines begin a function.
     pub heading: Option<Regex>,
@@ -520,6 +522,9 @@ impl<W: Write> Printer<'_, W> {
         // Changes that do not count are shown as if both sides were the same there.
         let changes = changes.iter().filter(|(_, is_ignored)| !is_ignored);
         for (change, _) in changes.chain([&(end, false)]) {
+            if self.format.is_for_merging && (old < change.old || new < change.new) {
+                writeln!(self.out, "i{},{}", change.old - old, change.new - new)?;
+            }
             if !self.format.hides_common {
                 while old < change.old || new < change.new {
                     let left = (old < change.old).then(|| self.old.lines[old]);
@@ -536,6 +541,9 @@ impl<W: Write> Printer<'_, W> {
                 }
             }
             (old, new) = (change.old + change.removed, change.new + change.added);
+            if self.format.is_for_merging && change.removed + change.added > 0 {
+                writeln!(self.out, "c{},{}", change.removed, change.added)?;
+            }
             for at in 0..change.removed.max(change.added) {
                 let left = (at < change.removed).then(|| self.old.lines[change.old + at]);
                 let right = (at < change.added).then(|| self.new.lines[change.new + at]);

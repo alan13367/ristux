@@ -2229,6 +2229,29 @@ fn check_scheduling(checks: &mut Checks) {
     );
 }
 
+fn ioprio_set(which: usize, who: usize, value: usize) -> isize {
+    // SAFETY: the call takes only numbers.
+    unsafe { sys::syscall6(251, which, who, value, 0, 0, 0) }
+}
+
+fn ioprio_get(which: usize, who: usize) -> isize {
+    // SAFETY: as above.
+    unsafe { sys::syscall6(252, which, who, 0, 0, 0, 0) }
+}
+
+/// Size, policy, flags, nice value, priority, and times, as numbers of 32 bits.
+fn attributes() -> [u32; 14] {
+    let mut found = [0; 14];
+    // SAFETY: the array has the size that is given.
+    let _ = unsafe { sys::syscall6(315, 0, found.as_mut_ptr() as usize, 56, 0, 0, 0) };
+    found
+}
+
+fn set_attributes(values: &mut [u32; 14]) -> isize {
+    // SAFETY: the kernel reads the array, and writes the first number if it is wrong.
+    unsafe { sys::syscall6(314, 0, values.as_mut_ptr() as usize, 0, 0, 0, 0) }
+}
+
 fn check_settings(checks: &mut Checks) {
     let all = cpus();
     checks.that("there is a CPU", all != 0);
@@ -2265,6 +2288,47 @@ fn check_settings(checks: &mut Checks) {
         0,
     );
     checks.is("wrong kind of priority", sys::getpriority(3, 0), EINVAL);
+    checks.is("no priority for disks yet", ioprio_get(1, 0), 0);
+    const SLOW: usize = 2 << 13 | 6;
+    let status = status_of(|| {
+        let is_set = ioprio_set(1, 0, SLOW) == 0 && ioprio_get(1, 0) == SLOW as isize;
+        let inherited = status_of(|| i32::from(ioprio_get(1, 0) != SLOW as isize));
+        // The most urgent one of the whole group counts.
+        let _ = sys::setpgid(0, 0);
+        let of_group = ioprio_get(2, 0) == SLOW as isize;
+        i32::from(!(is_set && of_group && inherited == 0))
+    });
+    checks.is("a priority for disks", status as isize, 0);
+    let status = status_of(|| {
+        let mut own = attributes();
+        let is_usual = own[0] == 56 && own[1] == 0 && own[6] == 3_000_000;
+        (own[1], own[4], own[6]) = (3, 7, 5_000_000);
+        let is_set = set_attributes(&mut own) == 0 && attributes() == own;
+        let is_seen = sys::sched_getscheduler(0) == 3 && sys::getpriority(0, 0) == 13;
+        // 0x18 keeps both the policy and the rest.
+        (own[1], own[2], own[4]) = (1, 0x18, 9);
+        let is_kept = set_attributes(&mut own) == 0 && sys::getpriority(0, 0) == 13;
+        i32::from(!(is_usual && is_set && is_seen && is_kept))
+    });
+    checks.is("all settings at once", status as isize, 0);
+    let mut wrong = attributes();
+    wrong[1] = 6;
+    checks.is("an unknown policy", set_attributes(&mut wrong), EINVAL);
+    wrong[0] = 40;
+    checks.is(
+        "settings that are too short",
+        set_attributes(&mut wrong),
+        -7,
+    );
+    checks.is("the size that is known", wrong[0] as isize, 56);
+    checks.is("a wrong class", ioprio_set(1, 0, 4 << 13), EINVAL);
+    checks.is("a wrong level", ioprio_set(1, 0, 2 << 13 | 8), EINVAL);
+    checks.is("a wrong kind of thread", ioprio_get(0, 0), EINVAL);
+    checks.is(
+        "a thread that is not there",
+        ioprio_set(1, 99_999, SLOW),
+        ESRCH,
+    );
     checks.is("policy", sys::sched_getscheduler(0), 0);
     checks.is("wrong policy", sys::sched_setscheduler(0, 9, 0), EINVAL);
     checks.is("wrong priority", sys::sched_setscheduler(0, 0, 1), EINVAL);
@@ -2275,7 +2339,8 @@ fn check_settings(checks: &mut Checks) {
             let faster = sys::setpriority(0, 0, -1) == EACCES;
             let slower = sys::setpriority(0, 0, 3) == 0;
             let others = sys::setpriority(0, 1, 5) == EPERM;
-            i32::from(!(user && real_time && faster && slower && others))
+            let disk = ioprio_set(1, 0, 1 << 13) == EPERM && ioprio_set(1, 1, SLOW) == EPERM;
+            i32::from(!(user && real_time && faster && slower && others && disk))
         });
         checks.is("what normal users may change", status as isize, 0);
     }

@@ -1,0 +1,89 @@
+# Commands about running programs, their limits, and their files.
+
+$ taskset -c 0 taskset -p $$ | sed 's/pid [0-9]*//'; taskset 1 nproc; taskset zz true; echo $?; taskset 1 nosuch
+  's current affinity mask: f
+  1
+  1
+= 127
+$ taskset -c 0 taskset -c 0 grep Cpus_allowed_list /proc/self/status
+  Cpus_allowed_list:	0
+$ chrt -T 5000000 -b 0 chrt -p 0 | sed 's/pid [0-9]*//'; chrt 200 true; echo $?; chrt -i 0 echo idle
+  's current scheduling policy: SCHED_BATCH
+  's current scheduling priority: 0
+  's current runtime parameter: 5000000
+  1
+  idle
+$ ionice; ionice -c 3 ionice; ionice -c 2 -n 3 ionice; ionice -c idle ionice; ionice -c foo true
+  none: prio 0
+  idle
+  best-effort: prio 3
+  idle
+= 1
+$ prlimit --nofile=100:200 bash -c 'ulimit -n; ulimit -Hn'; prlimit -n=50:60 prlimit -n --raw --noheadings -o SOFT,HARD
+  100
+  200
+  50 60
+$ prlimit --core=0 prlimit --core; prlimit --nofile=300:200 true; echo $?; prlimit -o FOO
+  RESOURCE DESCRIPTION        SOFT HARD UNITS
+  CORE     max core file size    0    0 bytes
+  1
+= 1
+$ sleep 9 & p=$!; renice -n 5 -p $p | sed "s/$p/P/"; renice 7 $p | sed "s/$p/P/"; kill $p
+  P (process ID) old priority 0, new priority 5
+  P (process ID) old priority 5, new priority 7
+$ renice 3 999999; echo $?; renice 1 foo
+  1
+= 1
+$ sleep 9 < fruits.txt & p=$!; sleep 0.1; fuser fruits.txt 2>&1 | sed "s/$p/P/;s#/.*/#/#;s/  */ /g"; fuser -v fruits.txt 2>&1 | sed "s/$p/P/;s/$(id -un) */U /;s#/.*/#/#;s/  */ /g"; fuser -k -TERM fruits.txt > /dev/null 2>&1; wait $p; echo $?
+  /fruits.txt: P
+   USER PID ACCESS COMMAND
+  /fruits.txt:
+   U P f.... sleep
+  143
+$ fuser /nosuch; echo $?; fuser empty; echo $?; fuser -s empty; echo $?; fuser -l
+  1
+  1
+  1
+  HUP INT QUIT ILL TRAP ABRT BUS FPE KILL USR1 SEGV USR2 PIPE ALRM TERM STKFLT
+  CHLD CONT STOP TSTP TTIN TTOU URG XCPU XFSZ VTALRM PROF WINCH POLL PWR SYS
+$ sleep 9 < fruits.txt & p=$!; sleep 0.1; lsof -t fruits.txt | sed "s/$p/P/"; lsof -p $p -a -d 0 -F fn | sed "s/$p/P/;s#/.*/#/#"; kill $p
+  P
+  pP
+  f0
+  n/fruits.txt
+$ lsof /nosuch; echo $?; lsof -t empty; echo $?
+  1
+  1
+$ pwdx $$ | sed 's/^[0-9]*//;s#/.*/#/#'; pwdx 999999; echo $?
+  : /work
+  1
+$ pmap 999999; echo $?; pmap $$ | tail -1 | sed 's/ *[0-9]\+/ N/'; pmap -x $$ | sed -n 2p
+  42
+   total NK
+  Address           Kbytes     RSS   Dirty Mode  Mapping
+$ sysctl kernel.ostype; sysctl -n kernel.ostype; sysctl nosuch; echo $?; sysctl -N kernel.hostname; sysctl kernel/ostype
+  kernel.ostype = Linux
+  Linux
+  1
+  kernel.hostname
+  kernel.ostype = Linux
+$ dmesg -l foo; echo $?; dmesg -f foo; echo $?
+  1
+  1
+$ vmstat | head -2; vmstat -t | sed -n 2p | cut -c1-20; vmstat x; echo $?
+  procs -----------memory---------- ---swap-- -----io---- -system-- -------cpu-------
+   r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st gu
+   r  b   swpd   free 
+  1
+$ stdbuf -oL echo a; stdbuf -i0 -o0 -e0 cat fruits.txt | head -1; setpriv --dump > /dev/null; echo $?; whereis -b nosuch; uuidgen | grep -cE '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+  a
+  apple
+  0
+  nosuch:
+  1
+$ script -qc 'echo hi; exit 3' -e log; echo $?; grep -c hi log; script -q -c 'printf "a\nb\n"' /dev/null | od -c | head -2
+  hi
+  3
+  2
+  0000000   a  \r  \n   b  \r  \n
+  0000006

@@ -20,11 +20,11 @@ when it does not.
 | [Yawl](https://github.com/alan13367/yawl) | `yawl`, the harness for coding agents; see [agents.md](agents.md) |
 | [CPython](https://www.python.org) | `python3`, `pip`, and `pydoc`, the only ones that are not compiled here; see [linux.md](linux.md) |
 | [nibble-rs](https://github.com/alan13367/nibble-rs) | `nibble`, which runs language models on this computer; `models add` uses it |
-| `programs/` in this repository, with the standard library | `bash` and `sh`, `git`, `tmux`, `ssh`, `sshd`, `scp`, `sftp`, `ssh-keygen`, `systemctl`, `journalctl`, `service`, `localectl`, `logger`, `grep`, `sed`, `awk`, `diff`, `cmp`, `patch`, `tar`, `gzip`, `bzip2`, `xz`, `crashes`, `curl`, `less`, `man`, `md`, `models`, `request`, `linux`, `ip`, `cryptsetup`, `bc`, `file`, `free`, `ping`, `ps`, `pgrep`, `pkill`, `pidof`, `sandbox`, `ufw`, `uptime`, `xxd`, `hexdump`, `column`, `rev`, `tput`, `time`, `which`, and one program for the small ones: `amixer`, `aplay`, `arecord`, `blkid`, `chvt`, `efibootmgr`, `flock`, `getent`, `getopt`, `killall`, `lsblk`, `lscpu`, `lspci`, `lsusb`, `mountpoint`, `nc`, `pstree`, `setsid`, `speaker-test`, `ss`, `strings`, `top`, `tree`, `watch`, and one for volumes: `mount`, `umount`, `eject`, `udisksctl`, `mkfs`, `mkfs.fat`, `mkfs.exfat`, `mkfs.ext2`, `mkfs.ext3`, `fsck`, `fsck.fat`, `fsck.exfat`, `fsck.ext2` |
+| `programs/` in this repository, with the standard library | `bash` and `sh`, `git`, `tmux`, `ssh`, `sshd`, `scp`, `sftp`, `ssh-keygen`, `systemctl`, `journalctl`, `service`, `localectl`, `logger`, `make`, `grep`, `sed`, `awk`, `diff`, `diff3`, `sdiff`, `cmp`, `patch`, `tar`, `gzip`, `bzip2`, `xz`, `zstd`, `zip`, `unzip`, `iconv`, `crashes`, `curl`, `less`, `man`, `md`, `models`, `request`, `linux`, `ip`, `cryptsetup`, `bc`, `dc`, `file`, `free`, `ping`, `ps`, `pgrep`, `pkill`, `pidof`, `sandbox`, `ufw`, `uptime`, `xxd`, `hexdump`, `column`, `rev`, `tput`, `time`, `which`, and one program for the small ones: `amixer`, `aplay`, `arecord`, `blkid`, `blockdev`, `cal`, `chrt`, `chvt`, `dmesg`, `efibootmgr`, `envsubst`, `fallocate`, `findmnt`, `flock`, `fuser`, `getent`, `getopt`, `hostnamectl`, `ionice`, `killall`, `locale`, `lsblk`, `lscpu`, `lsof`, `lspci`, `lsusb`, `mountpoint`, `namei`, `nc`, `pmap`, `prlimit`, `pstree`, `pwdx`, `rename`, `renice`, `run-parts`, `runuser`, `script`, `scriptreplay`, `setpriv`, `setsid`, `speaker-test`, `ss`, `stdbuf`, `strings`, `sysctl`, `taskset`, `top`, `tree`, `uuidgen`, `vmstat`, `watch`, `whereis`, `who`, `users`, `w`, and those such as `zgrep`, `zdiff`, and `zless`, also for the other formats. One is for objects and programs: `nm`, `objdump`, `objcopy`, `readelf`, `size`, `strip`, `ranlib`, `addr2line`, `c++filt`, and `ldd`. One is for volumes: `mount`, `umount`, `eject`, `udisksctl`, `mkfs`, `mkfs.fat`, `mkfs.exfat`, `mkfs.ext2`, `mkfs.ext3`, `fsck`, `fsck.fat`, `fsck.exfat`, `fsck.ext2` |
 | `programs/desktop` and `programs/terminal` | `desktop` and `terminal`; see [desktop.md](desktop.md) |
 | `programs/shell` | `panel`, `launcher`, `settings`, `files`, `editor`, `calculator`, `pictures`, `screenshot`, `notify-send`, `xdg-open`, and others, the programs of the desktop |
 | `programs/player` | `player`, which plays music, also in a terminal with `--no-window`. Its decoders are Symphonia, which is under the MPL-2.0; the source is at `https://github.com/pdeljanov/Symphonia` |
-| `userland/` in this repository, without it | What belongs to this system, such as `init`, `login`, `su`, `sudo`, `passwd`, `edit`, and `make` |
+| `userland/` in this repository, without it | What belongs to this system, such as `init`, `login`, `su`, `sudo`, `passwd`, `edit`, and `ar` |
 
 `userland/` also has a small `sh`, `ls`, `cat`, `echo`, and `pwd` from the time before `programs/`. No
 image contains them any more.
@@ -135,8 +135,14 @@ The shell itself only builds on Linux and Ristux.
 - `ss` shows queues of 0 for sockets that wait for connections, and has no Unix sockets.
 - `find` has no `-used`, and `xargs` no `--show-limits` or `--process-slot-var`.
 - `tar` stores the files of a directory sorted by name.
-- `tar` can read archives packed with `zstd`, but not write them, and has no incremental
-  archives (`-g`).
+- `tar` has no incremental archives (`-g`).
+- `zstd` packs with code of our own (`programs/src/pack/zstd.rs`), which is slower than the original
+  and packs up to a tenth worse at the highest levels. It has no dictionaries.
+- `zip` cannot encrypt. `unzip` opens files with the old encryption, but not with AES.
+- `iconv` knows Unicode and the encodings that the web uses, and those of DOS for archives.
+- `objdump` shows the code of processors with x86 only, and nothing of what debuggers need (`-W`),
+  which `readelf` does not show either. `objcopy` writes ELF and `-O binary`, no S-records.
+- `ldd` finds the libraries itself. It does not run the program, so it shows no addresses.
 - `awk` has no `|&`, `@include`, `@load`, or `SYMTAB`, and `for (key in array)` visits the
   elements in the order in which they were added.
 - `grep -P` has no conditions `(?(1)...)`, no recursion `(?R)`, and no verbs like `(*SKIP)`.
@@ -146,7 +152,8 @@ The shell itself only builds on Linux and Ristux.
 - `curl` speaks HTTP/1.1, HTTP/1.0, and `file:`. It has no HTTP/2, no proxies, no patterns
   in addresses, and does not read `~/.curlrc`.
 - `jq` is `jaq`, which [describes its own differences](https://github.com/01mf02/jaq#differences-between-jq-and-jaq).
-- `ip`, `ping`, and `make` have only a few options so far.
+- `ip` and `ping` have only a few options so far.
+- `make` is like GNU `make` 4.4, without archives as targets, `load`, and Guile.
 - `ps`, `pgrep`, and the like show no single threads, and `ps -l` never says what a process
   waits for.
 - `git` has the commands and options that people and agents use every day, and says the same
@@ -161,6 +168,6 @@ The shell itself only builds on Linux and Ristux.
   `blame` ignores `-M` and `-C`, renamed directories are not recognized in merges, and
   output never goes to a pager by itself. `apply -N` keeps the other entries of the index,
   and `apply -R` restores the mode of a deleted program, which Git does not.
-- Of the usual commands, these and some others are missing: `zip`, `unzip`, `zstd`, `zgrep`, `wget`,
-  `rsync`, `lsof`, `dmesg`, `sysctl`, `who`, `dc`, `iconv`, `strace`, `gdb`, and `crontab`. For many of
-  them, the shell says what to use instead: `rootfs/share/missing-commands` has the list.
+- Of the usual commands, these and some others are missing: `wget`, `rsync`, `strace`, `gdb`,
+  `crontab`, `dig`, and `ssh-agent`. For many of them, the shell says what to use instead:
+  `rootfs/share/missing-commands` has the list.

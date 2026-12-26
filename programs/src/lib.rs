@@ -11,7 +11,9 @@ pub mod fat;
 pub mod format;
 pub mod frames;
 pub mod glob;
+pub mod letters;
 pub mod link;
+pub mod logins;
 pub mod markdown;
 pub mod models;
 pub mod pack;
@@ -35,8 +37,11 @@ pub fn end_with_reader() {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
 }
 
-/// The port of a service such as `ssh`, for `tcp` or `udp`.
+/// The port of a service such as `ssh`, for `tcp` or `udp`, or of a number.
 pub fn port_of(service: &str, kind: &str) -> Option<u16> {
+    if let Ok(port) = service.parse() {
+        return Some(port);
+    }
     let text = std::fs::read_to_string("/etc/services").ok()?;
     text.lines().find_map(|line| {
         let mut words = line.split('#').next()?.split_whitespace();

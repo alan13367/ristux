@@ -22,6 +22,7 @@ mod initrd;
 mod ipc;
 mod log;
 mod memory;
+mod messages;
 mod multiboot;
 mod net;
 mod panic;
