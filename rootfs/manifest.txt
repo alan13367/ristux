@@ -35,6 +35,8 @@ file /bin/services_check testdata/services.sh
 file /bin/clock_check testdata/clock.sh
 file /bin/ip_check testdata/ip.sh
 file /bin/ipv6_programs_check testdata/ipv6.sh
+file /bin/portal_check testdata/portal.sh
+file /usr/share/testdata/choose-file.html testdata/choose-file.html
 file /bin/firewall_check testdata/firewall.sh
 file /bin/volumes_check testdata/volumes.sh
 file /bin/encryption_check testdata/encryption.sh
@@ -146,6 +148,7 @@ file /bin/editor ../build/programs/out/editor
 file /bin/files ../build/programs/out/files
 file /bin/pictures ../build/programs/out/pictures
 file /bin/player ../build/programs/out/player
+file /bin/portal ../build/programs/out/portal
 file /usr/share/sounds/tone.mp3 ../programs/player/testdata/tone.mp3
 file /bin/screenshot ../build/programs/out/screenshot
 file /bin/xdg-open ../build/programs/out/xdg-open
@@ -362,6 +365,8 @@ link /usr/bin/pydoc pydoc3
 file /usr/share/licenses/musl/COPYRIGHT share/licenses/musl
 package-tree fonts-inter 4.1 ../build/fonts/fonts/inter /usr/share/fonts/inter
 package-tree fonts-jetbrains-mono 2.304 ../build/fonts/fonts/jetbrains-mono /usr/share/fonts/jetbrains-mono
+package-tree fonts-noto-cjk 2.004 ../build/fonts/fonts/noto-cjk /usr/share/fonts/noto-cjk
+package-tree fonts-twemoji 0.7.0 ../build/fonts/fonts/twemoji /usr/share/fonts/twemoji
 link /etc/localtime /usr/share/zoneinfo/Etc/UTC
 
 link /etc/os-release ../usr/lib/os-release

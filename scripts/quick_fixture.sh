@@ -1141,6 +1141,28 @@ case "$SCENARIO" in
     )
     EXPECTS=("^https://example.org/there$" "^no desktop: 3$" "^control: 1$")
     ;;
+  portal)
+    # What programs for Linux ask of the desktop. Firefox lets somebody choose a file.
+    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.2}"
+    TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-240}"
+    COMMANDS=(
+      "seat -f alice /bin/desktop /bin/portal_check" "__expect portal: click"
+      "__monitor mouse_move 9 9" "__wait 0.5" "__monitor mouse_button 1" "__wait 0.3" "__monitor mouse_button 0"
+      "__wait 3" "__sendkey end" "__wait 0.5" "__sendkey ret"
+      "__expect portal: got: " "__wait 1" "__sendkey ctrl-alt-backspace" "__prompt"
+    )
+    EXPECTS=(
+      "^portal: dark: (<uint32 1>,)$"
+      "^portal: version: (<uint32 3>,)$"
+      "^portal: refused: NotAllowed$"
+      "^portal: unknown: UnknownMethod$"
+      "^portal: message: (uint32 1,)$"
+      "^portal: asked: 1$"
+      "^portal: left: 0$"
+      "^portal: hidden: 1$"
+      "^portal: got: in the file$"
+    )
+    ;;
   get-firefox)
     # For scripts/build_firefox.sh, which has an image without Firefox and a second, empty disk.
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.2}"

@@ -135,10 +135,12 @@ Each line only knows the one below it. The kernel knows nothing about windows.
 - **Programs are found by `.desktop` files** in `/usr/share/applications` and
   `~/.local/share/applications`, as on other systems, also for the kinds of files that they open.
   Those in the systems of the command `linux` are found, too; see [linux.md](linux.md).
-- **Two families of fonts,** Inter for what people read and JetBrains Mono for terminals, both under
-  the Open Font License. `scripts/fetch_fonts.sh` fetches them for the image and compares their
-  checksums. They have Latin, Greek, and Cyrillic. Chinese, Japanese, Korean, and pictures are
-  boxes until there is a package for them, because such a font is larger than the desktop.
+- **Two families of fonts,** Inter for what people read and JetBrains Mono for terminals. What they do
+  not have comes from any other font below `/usr/share/fonts`: Noto Sans CJK for Chinese, Japanese,
+  and Korean, and Twemoji for emoji, in color. `scripts/fetch_fonts.sh` fetches them for the image and
+  compares their checksums. The kernel maps them, so all programs share one copy in memory. `LANG`
+  decides which shape a character has that differs between countries. In a terminal, characters keep
+  their one or two columns, so an emoji made of several shows each of them.
 - **A terminal keeps the size of its lines.** When a window gets narrower, long lines are cut off
   and not wrapped again. Programs on the whole screen draw themselves again anyway.
 
@@ -202,9 +204,10 @@ Each one works alone, has its tests, and leaves a system that can be used.
 - **Until there is a driver for the display:** one resolution, chosen by the firmware, one monitor, and
   moving pictures can tear.
 - **Programs:** an own player for videos, and music in Opus. Firefox plays both.
-- **For programs for Linux:** file dialogs and microphones (portals), scaling, input methods, and
+- **For programs for Linux:** microphones, scaling, input methods, and
   windows of X11.
-- **Letters** of East Asia, and emoji.
+- **Typing** Chinese, Japanese, and Korean takes input methods. Text from right to left is not laid
+  out yet.
 - **Languages:** all texts are in English.
 - **Accessibility:** a screen reader, a magnifier, and keys that stay down.
 - **Customising** has far to go. There are colors, sizes, the background, and the panel at the top or

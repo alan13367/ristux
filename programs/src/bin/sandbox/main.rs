@@ -10,7 +10,7 @@ use std::{
     fs,
     io::{self, BufRead, BufReader},
     os::{
-        fd::{AsRawFd, IntoRawFd},
+        fd::{AsFd, AsRawFd, IntoRawFd},
         unix::{
             fs::{DirBuilderExt, PermissionsExt},
             net::UnixStream,
@@ -28,7 +28,7 @@ use layers::Layer;
 use record::Recorder;
 use ristux_programs::{
     args::{self, Known},
-    describe,
+    describe, link,
     models::{self, PASS_SOCKET},
     path, people,
     sandbox::{self, Limit, READ, RUN, Sandbox, WRITE},
@@ -52,6 +52,7 @@ const KNOWN: Known = Known {
         ("model=", 'M'),
         ("requests", 'Q'),
         ("windows", 'D'),
+        ("portal=", 'P'),
         ("tokens=", 'T'),
         ("with=", 'W'),
         ("root=", 'R'),
@@ -102,6 +103,8 @@ with it, or at the latest with this program.
                        computer decides, and what they allow runs outside of the sandbox.
       --windows        let it open windows on the desktop that this is started from, and
                        play sound, but not record it
+      --portal=SOCKET  let the program that listens there give it more files later. 'linux'
+                       uses this for files that somebody chooses in a window
       --with=PROCESS   put all commands that say this into the same sandbox. What they leave
                        running goes on until the process with this number ends, and so
                        does the home directory. Not with -l, -o, -t, -u, or a model.
@@ -151,6 +154,7 @@ const NAMES: [&str; 4] = [
     "/etc/hostname",
     "/etc/machine-id",
 ];
+const FONTS: &str = "/usr/share/fonts";
 /// Where such a system can have directories from outside. In others, it has its own files.
 const PLACES: [&str; 5] = ["/home", "/root", "/srv", "/mnt", "/media"];
 /// Where such a system has its programs.
@@ -209,6 +213,7 @@ struct Wanted {
     tokens: Option<u64>,
     has_requests: bool,
     windows: Option<Windows>,
+    portal: Option<PathBuf>,
     shows_usage: bool,
     command: Vec<OsString>,
 }
@@ -306,6 +311,7 @@ fn parse(args: impl IntoIterator<Item = Vec<u8>>) -> Result<Option<Wanted>> {
             'o' => wanted.record = Some(path(&value)),
             'Q' => wanted.has_requests = true,
             'D' => wanted.windows = Some(Windows::find()?),
+            'P' => wanted.portal = Some(path(&value)),
             'W' => wanted.with = Some(text.parse().map_err(|_| wrong("not a process"))?),
             'M' => wanted.model = Some(text.into_owned()),
             'T' => wanted.tokens = Some(text.parse().map_err(|_| wrong("not a number"))?),
@@ -597,6 +603,9 @@ fn prepare(wanted: &Wanted, replaced: &Replaced, layer: Option<&Layer>) -> Resul
             fs::set_permissions(&own, mode).map_err(failed(&own))?;
         }
         give(&sandbox, root, replaced, &windows.socket, READ | WRITE)?;
+        if root.is_some() {
+            show_fonts(&sandbox, replaced)?;
+        }
         // They can be heard, but hear nothing. Without a sound card, there is no such device.
         match allow(&sandbox, Path::new(PLAYER), WRITE) {
             Err(err) if err.kind() != io::ErrorKind::NotFound => {
@@ -628,6 +637,21 @@ fn prepare(wanted: &Wanted, replaced: &Replaced, layer: Option<&Layer>) -> Resul
         }
     }
     Ok(sandbox)
+}
+
+/// Shows the fonts of this system to the programs of another one, which has few. They look for some
+/// in the home directory.
+fn show_fonts(sandbox: &Sandbox, replaced: &Replaced) -> Result<()> {
+    let home = env::var_os("HOME").and_then(|home| fs::canonicalize(home).ok());
+    let place = home.map(|home| home.join(".local/share/fonts/ristux"));
+    let own = place.and_then(|place| replaced.inside(&place));
+    let (Some(own), Ok(fonts)) = (own, fs::canonicalize(FONTS)) else {
+        return Ok(());
+    };
+    make_place(&own, true)
+        .and_then(|()| sandbox.replace(&own, &fonts))
+        .and_then(|()| sandbox.allow(&fonts, READ, true))
+        .map_err(failed(&own))
 }
 
 /// A symbolic link that was given also has to be where the sandbox has another directory.
@@ -997,6 +1021,16 @@ fn run(mut wanted: Wanted) -> Result<u8> {
     let wanted = &wanted;
     let temporary = Temporary::new(replaced(wanted))?;
     let sandbox = prepare(wanted, &temporary.own, layer.as_ref())?;
+    // The other program gives the sandbox back when this connection ends.
+    let _portal = match &wanted.portal {
+        Some(socket) => {
+            let failed = |err: io::Error| format!("{}: {}", socket.display(), describe(&err));
+            let stream = UnixStream::connect(socket).map_err(failed)?;
+            link::send(&stream, 0, &[], &[sandbox.as_fd()]).map_err(failed)?;
+            Some(stream)
+        }
+        None => None,
+    };
     let pass = match &wanted.model {
         Some(model) => Some(Pass::new(model, wanted, &sandbox)?),
         None => None,

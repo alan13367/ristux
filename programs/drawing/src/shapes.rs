@@ -197,6 +197,7 @@ fn shape_of(commands: &str, size: i32) -> Option<Shape> {
         top: 0,
         width: size as usize,
         covered: mask.take(),
+        colors: Vec::new(),
     })
 }
 

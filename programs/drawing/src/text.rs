@@ -1,13 +1,23 @@
 //! Text in fonts that scale: Inter for what people read, and JetBrains Mono for terminals.
 //!
-//! Text goes from left to right. A character that a font does not have comes from the other one,
-//! and if that has none either, there is a box.
+//! Text goes from left to right. A character that a font does not have comes from the other one, or
+//! from any other font that is installed, such as those for East Asia and for emoji. If none has it,
+//! there is a box.
 
-use std::{collections::HashMap, fs, io, ops::Range, path::PathBuf, rc::Rc};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io,
+    ops::Range,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+
+use memmap2::Mmap;
 
 use swash::{
-    CacheKey, FontRef, GlyphId,
-    scale::{Render, ScaleContext, Source},
+    CacheKey, FontDataRef, FontRef, GlyphId,
+    scale::{Render, ScaleContext, Source, image::Content},
     shape::ShapeContext,
     text::{ClusterBreak, Codepoint},
     zeno::{Format, Vector},
@@ -55,27 +65,92 @@ impl Style {
     }
 }
 
+/// The directories with the fonts of `Style`.
+const OWN: [&str; 2] = ["inter", "jetbrains-mono"];
+/// As a character after another one: it is a picture with colors.
+const AS_PICTURE: char = '\u{fe0f}';
+
+/// Where a character comes from.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Face {
+    Own(Style),
+    /// Its place in the list of all others.
+    Other(usize),
+}
+
 struct Font {
-    data: Vec<u8>,
+    /// Fonts of East Asia are large, and all programs share what is mapped.
+    data: Mmap,
+    offset: u32,
     key: CacheKey,
 }
 
 impl Font {
-    fn new(data: Vec<u8>) -> Option<Self> {
-        let key = FontRef::from_index(&data, 0)?.key;
-        Some(Self { data, key })
+    fn read(path: &Path) -> Option<Self> {
+        let file = File::open(path).ok()?;
+        // SAFETY: fonts belong to the system, whose files are replaced and never changed.
+        let data = unsafe { Mmap::map(&file) }.ok()?;
+        // Files with several fonts have one for each language.
+        let count = FontDataRef::new(&data)?.len();
+        let index = language().filter(|index| *index < count).unwrap_or(0);
+        let FontRef { offset, key, .. } = FontRef::from_index(&data, index)?;
+        Some(Self { data, offset, key })
+    }
+
+    fn has_colors(&self) -> bool {
+        self.get().color_palettes().next().is_some()
     }
 
     fn get(&self) -> FontRef<'_> {
         FontRef {
             data: &self.data,
-            offset: 0,
+            offset: self.offset,
             key: self.key,
         }
     }
 }
 
-/// How much of each pixel a character covers.
+/// The font for the language of the user in Noto Sans CJK. The same character often looks different
+/// in Japan, Korea, and China.
+fn language() -> Option<usize> {
+    let names = ["LC_ALL", "LC_CTYPE", "LANG"];
+    let name = names.iter().find_map(|name| {
+        let value = std::env::var(name).ok()?;
+        (!value.is_empty()).then_some(value)
+    });
+    let name = name.unwrap_or_default();
+    Some(match name.split(['.', '@']).next()? {
+        name if name.starts_with("ja") => 0,
+        name if name.starts_with("ko") => 1,
+        "zh_HK" | "zh_MO" => 4,
+        "zh_TW" => 3,
+        // Most people who write such characters.
+        _ => 2,
+    })
+}
+
+/// The fonts besides our own, in the order of their names.
+fn others(directory: &Path) -> Vec<Font> {
+    let list = |path: &Path| {
+        let entries = fs::read_dir(path).into_iter().flatten().flatten();
+        let mut paths: Vec<PathBuf> = entries.map(|entry| entry.path()).collect();
+        paths.sort();
+        paths
+    };
+    let is_font = |path: &PathBuf| {
+        let ending = path.extension().and_then(|it| it.to_str());
+        ending.is_some_and(|it| ["ttf", "otf", "ttc"].contains(&it))
+    };
+    let directories = list(directory).into_iter();
+    directories
+        .filter(|path| !OWN.iter().any(|own| path.ends_with(own)))
+        .flat_map(|path| list(&path))
+        .filter(is_font)
+        .filter_map(|path| Font::read(&path))
+        .collect()
+}
+
+/// How much of each pixel a character covers, or its colors.
 #[derive(Debug, Default)]
 pub(crate) struct Shape {
     pub left: i32,
@@ -83,6 +158,8 @@ pub(crate) struct Shape {
     pub top: i32,
     pub width: usize,
     pub covered: Vec<u8>,
+    /// Pixels like those of a picture. Then nothing is covered.
+    pub colors: Vec<u32>,
 }
 
 /// The size of a font in pixels, from the line on which the characters stand.
@@ -107,23 +184,24 @@ pub struct Line {
 
 #[derive(Clone, Copy, Debug)]
 struct Piece {
-    style: Style,
+    face: Face,
     glyph: GlyphId,
     x: f32,
     y: f32,
 }
 
-type ShapeKey = (Style, u32, GlyphId, u8);
+type ShapeKey = (Face, u32, GlyphId, u8);
 
 pub struct Fonts {
     directory: PathBuf,
     /// They are read when somebody needs them.
     fonts: [Option<Option<Font>>; Style::COUNT],
+    others: Option<Vec<Font>>,
     layout: ShapeContext,
     scale: ScaleContext,
     shapes: HashMap<ShapeKey, Rc<Shape>>,
     /// Where characters come from.
-    places: HashMap<(Style, char), (Style, GlyphId)>,
+    places: HashMap<(Style, char, bool), (Face, GlyphId)>,
 }
 
 /// Then all shapes are made again.
@@ -142,6 +220,7 @@ impl Fonts {
         Self {
             directory: directory.into(),
             fonts: [const { None }; Style::COUNT],
+            others: None,
             layout: ShapeContext::new(),
             scale: ScaleContext::new(),
             shapes: HashMap::new(),
@@ -163,7 +242,7 @@ impl Fonts {
     fn load(&mut self, style: Style) -> Option<&Font> {
         let path = self.directory.join(style.file());
         self.fonts[style as usize]
-            .get_or_insert_with(|| Font::new(fs::read(path).ok()?))
+            .get_or_insert_with(|| Font::read(&path))
             .as_ref()
     }
 
@@ -182,27 +261,43 @@ impl Fonts {
         }
     }
 
+    fn font(&self, face: Face) -> Option<&Font> {
+        match face {
+            Face::Own(style) => self.fonts[style as usize].as_ref()?.as_ref(),
+            Face::Other(index) => self.others.as_ref()?.get(index),
+        }
+    }
+
+    fn in_others(&mut self, character: char, has_colors: bool) -> Option<(Face, GlyphId)> {
+        let directory = &self.directory;
+        let others = self.others.get_or_insert_with(|| others(directory));
+        others.iter().enumerate().find_map(|(index, font)| {
+            let glyph = font.get().charmap().map(character);
+            (glyph != 0 && (!has_colors || font.has_colors()))
+                .then_some((Face::Other(index), glyph))
+        })
+    }
+
     /// The font that has a character, and its number there.
-    fn find(&mut self, style: Style, character: char) -> Option<(Style, GlyphId)> {
-        if let Some(place) = self.places.get(&(style, character)) {
+    fn find(&mut self, style: Style, character: char, as_picture: bool) -> Option<(Face, GlyphId)> {
+        if let Some(place) = self.places.get(&(style, character, as_picture)) {
             return Some(*place);
         }
         let mut number = |style| {
-            let font = self.load(style)?;
-            Some(font.get().charmap().map(character))
+            let glyph = self.load(style)?.get().charmap().map(character);
+            Some((Face::Own(style), glyph))
         };
         let own = number(style);
-        let place = match own {
-            Some(0) | None => match number(style.other()) {
-                Some(0) | None => own.map(|glyph| (style, glyph)),
-                Some(glyph) => Some((style.other(), glyph)),
-            },
-            Some(glyph) => Some((style, glyph)),
-        }?;
+        let known = own.filter(|(_, glyph)| *glyph != 0);
+        let known = known.or_else(|| number(style.other()).filter(|(_, glyph)| *glyph != 0));
+        let place = match known {
+            Some(known) if !as_picture => known,
+            _ => self.in_others(character, as_picture).or(known).or(own)?,
+        };
         if self.places.len() >= MOST_SHAPES {
             self.places.clear();
         }
-        self.places.insert((style, character), place);
+        self.places.insert((style, character, as_picture), place);
         Some(place)
     }
 
@@ -213,9 +308,12 @@ impl Fonts {
             ..Line::default()
         };
         // Parts whose characters come from the same font.
-        let mut parts: Vec<(Style, Range<usize>)> = Vec::new();
-        for (start, character) in text.char_indices() {
-            let end = start + character.len_utf8();
+        let mut parts: Vec<(Face, Range<usize>)> = Vec::new();
+        let mut characters = text.char_indices().peekable();
+        while let Some((start, character)) = characters.next() {
+            let as_picture = characters.next_if(|(_, next)| *next == AS_PICTURE);
+            let mark = as_picture.map_or(0, |(_, mark)| mark.len_utf8());
+            let end = start + character.len_utf8() + mark;
             let last = parts.last_mut();
             // What changes the character before has to stay with it.
             let joins = character.is_whitespace()
@@ -227,7 +325,7 @@ impl Fonts {
                 range.end = end;
                 continue;
             }
-            let Some((found, _)) = self.find(style, character) else {
+            let Some((found, _)) = self.find(style, character, as_picture.is_some()) else {
                 continue;
             };
             match parts.last_mut().filter(|(last, _)| *last == found) {
@@ -235,11 +333,16 @@ impl Fonts {
                 None => parts.push((found, start..end)),
             }
         }
-        for (style, range) in parts {
+        for (face, range) in parts {
             let start = range.start;
             let text = &text[range];
             let script = text.chars().map(|it| it.script()).find(|it| it.is_real());
-            let Some(Some(font)) = &self.fonts[style as usize] else {
+            // Not `self.font`, because the layout changes at the same time.
+            let font = match face {
+                Face::Own(style) => self.fonts[style as usize].as_ref().and_then(Option::as_ref),
+                Face::Other(index) => self.others.as_ref().and_then(|others| others.get(index)),
+            };
+            let Some(font) = font else {
                 continue;
             };
             let mut shaper = self.layout.builder(font.get()).size(size);
@@ -253,7 +356,7 @@ impl Fonts {
                 line.stops.push((start + source, line.width));
                 for glyph in cluster.glyphs {
                     line.pieces.push(Piece {
-                        style,
+                        face,
                         glyph: glyph.id,
                         x: line.width + glyph.x,
                         y: glyph.y,
@@ -292,12 +395,12 @@ impl Fonts {
         }
     }
 
-    fn shape(&mut self, style: Style, size: f32, glyph: GlyphId, step: u8) -> Rc<Shape> {
-        let key = (style, size.to_bits(), glyph, step);
+    fn shape(&mut self, face: Face, size: f32, glyph: GlyphId, step: u8) -> Rc<Shape> {
+        let key = (face, size.to_bits(), glyph, step);
         if let Some(shape) = self.shapes.get(&key) {
             return Rc::clone(shape);
         }
-        let shape = self.draw_shape(style, size, glyph, f32::from(step) / STEPS);
+        let shape = self.draw_shape(face, size, glyph, f32::from(step) / STEPS);
         let shape = Rc::new(shape.unwrap_or_default());
         if self.shapes.len() >= MOST_SHAPES {
             self.shapes.clear();
@@ -306,20 +409,28 @@ impl Fonts {
         shape
     }
 
-    fn draw_shape(&mut self, style: Style, size: f32, glyph: GlyphId, x: f32) -> Option<Shape> {
-        self.load(style)?;
-        let font = self.fonts[style as usize].as_ref()?.as_ref()?;
+    fn draw_shape(&mut self, face: Face, size: f32, glyph: GlyphId, x: f32) -> Option<Shape> {
+        let font = match face {
+            Face::Own(style) => self.fonts[style as usize].as_ref()?.as_ref()?,
+            Face::Other(index) => self.others.as_ref()?.get(index)?,
+        };
         let mut scaler = self.scale.builder(font.get()).size(size).build();
-        let image = Render::new(&[Source::Outline])
+        let image = Render::new(&[Source::ColorOutline(0), Source::Outline])
             .format(Format::Alpha)
             .offset(Vector::new(x, 0.0))
             .render(&mut scaler, glyph)?;
-        Some(Shape {
+        let mut shape = Shape {
             left: image.placement.left,
             top: image.placement.top,
             width: image.placement.width as usize,
-            covered: image.data,
-        })
+            ..Shape::default()
+        };
+        if image.content == Content::Color {
+            shape.colors = image.data.chunks_exact(4).map(pixel).collect();
+        } else {
+            shape.covered = image.data;
+        }
+        Some(shape)
     }
 
     /// Draws a line whose characters stand at this height. Nothing outside of `clip` changes.
@@ -334,25 +445,48 @@ impl Fonts {
         for piece in &line.pieces {
             let (x, y) = (x + piece.x, (y - piece.y).round() as i32);
             let step = ((x - x.floor()) * STEPS) as u8;
-            let shape = self.shape(piece.style, line.size, piece.glyph, step);
+            let shape = self.shape(piece.face, line.size, piece.glyph, step);
             draw_shape(picture, clip, &shape, (x.floor() as i32, y), color);
         }
     }
 
-    /// Draws one character alone, for grids. Returns whether a font has it.
+    /// Whether our own fonts have a character, which then fits into a grid.
+    pub fn is_own(&mut self, style: Style, character: char) -> bool {
+        let place = self.find(style, character, false);
+        matches!(place, Some((Face::Own(_), glyph)) if glyph != 0)
+    }
+
+    /// Draws one character alone, for grids whose places are this wide. Returns whether a font
+    /// has it.
     pub fn draw_character(
         &mut self,
         picture: &mut Picture,
         clip: Rect,
-        (style, size): (Style, f32),
+        (style, mut size): (Style, f32),
         character: char,
-        place: (i32, i32),
+        (mut place, width): ((i32, i32), i32),
         color: u32,
     ) -> bool {
-        let Some((style, glyph)) = self.find(style, character) else {
+        let Some((face, glyph)) = self.find(style, character, false) else {
             return false;
         };
-        let shape = self.shape(style, size, glyph, 0);
+        // Our fonts for terminals fit. Others stand in the middle.
+        if let Face::Other(_) = face
+            && let Some(font) = self.font(face)
+        {
+            let own = font
+                .get()
+                .glyph_metrics(&[])
+                .scale(size)
+                .advance_width(glyph);
+            let room = width as f32;
+            if own > room {
+                size *= room / own;
+            } else {
+                place.0 += ((room - own) / 2.0).round() as i32;
+            }
+        }
+        let shape = self.shape(face, size, glyph, 0);
         draw_shape(picture, clip, &shape, place, color);
         glyph != 0
     }
@@ -376,6 +510,14 @@ pub fn fade(color: u32, part: u8) -> u32 {
     scale(0) | scale(8) | scale(16) | scale(24)
 }
 
+/// A pixel from its red, green, blue, and opacity.
+fn pixel(bytes: &[u8]) -> u32 {
+    let [red, green, blue, opacity] = *bytes else {
+        return 0;
+    };
+    u32::from_be_bytes([opacity, red, green, blue])
+}
+
 pub(crate) fn draw_shape(
     picture: &mut Picture,
     clip: Rect,
@@ -386,7 +528,7 @@ pub(crate) fn draw_shape(
     if shape.width == 0 {
         return;
     }
-    let height = shape.covered.len() / shape.width;
+    let height = shape.covered.len().max(shape.colors.len()) / shape.width;
     let area = Rect::new(
         x.saturating_add(shape.left),
         y.saturating_sub(shape.top),
@@ -401,6 +543,13 @@ pub(crate) fn draw_shape(
         let from = (row - area.y) as usize * shape.width + (part.x - area.x) as usize;
         let to = row as usize * picture.width as usize + part.x as usize;
         let width = part.width as usize;
+        if let Some(colors) = shape.colors.get(from..from + width) {
+            for (pixel, own) in picture.pixels[to..to + width].iter_mut().zip(colors) {
+                // The opacity of the text is that of the whole picture.
+                *pixel = over(fade(*own, (color >> 24) as u8), *pixel);
+            }
+            continue;
+        }
         let covered = &shape.covered[from..from + width];
         for (pixel, covered) in picture.pixels[to..to + width].iter_mut().zip(covered) {
             match covered {
@@ -487,8 +636,49 @@ mod tests {
         assert!(!inked(&picture, Rect::new(14, 0, 46, 40)));
         assert!(!inked(&picture, Rect::new(0, 31, 60, 9)));
         let place = (picture.area(), (Style::Mono, 15.0));
-        assert!(fonts.draw_character(&mut picture, place.0, place.1, 'x', (30, 20), !0));
-        assert!(!fonts.draw_character(&mut picture, place.0, place.1, '日', (30, 20), !0));
+        assert!(fonts.draw_character(&mut picture, place.0, place.1, 'x', ((30, 20), 9), !0));
+        assert!(!fonts.draw_character(
+            &mut picture,
+            place.0,
+            place.1,
+            '\u{10fffd}',
+            ((30, 20), 18),
+            !0
+        ));
         assert!(inked(&picture, Rect::new(30, 5, 20, 16)));
+    }
+
+    #[test]
+    fn other_fonts_have_the_rest() {
+        let Some(mut fonts) = fonts() else {
+            return;
+        };
+        // Each is as wide as high.
+        let line = fonts.line(Style::Plain, 20.0, "a漢字かな한글");
+        let wide = line
+            .pieces
+            .iter()
+            .filter(|it| matches!(it.face, Face::Other(_)));
+        assert_eq!(wide.count(), 6);
+        assert!(line.pieces.iter().all(|it| it.glyph != 0));
+        // Several characters that are one picture, and one that is text without a mark.
+        for (text, count) in [("👩‍👩‍👧", 1), ("🇪🇸🇯🇵", 2), ("👍🏽", 1), ("❤\u{fe0f}", 1)]
+        {
+            let line = fonts.line(Style::Strong, 20.0, text);
+            assert_eq!(
+                line.pieces.iter().filter(|it| it.glyph != 0).count(),
+                count,
+                "{text}"
+            );
+            assert!(matches!(line.pieces[0].face, Face::Other(_)), "{text}");
+        }
+        let heart = fonts.line(Style::Mono, 20.0, "❤").pieces[0].face;
+        assert!(matches!(heart, Face::Own(_)));
+        let mut picture = Picture::new(40, 40);
+        let area = picture.area();
+        let font = (Style::Mono, 30.0);
+        assert!(fonts.draw_character(&mut picture, area, font, '🔴', ((0, 30), 36), !0));
+        let [_, red, green, blue] = picture.pixels[20 * 40 + 18].to_be_bytes();
+        assert!(red > 180 && green < 90 && blue < 90, "{red} {green} {blue}");
     }
 }

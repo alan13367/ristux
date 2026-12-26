@@ -1,0 +1,14 @@
+<!doctype html>
+<title>Choose a file</title>
+<!-- For portal.sh: a click anywhere asks for a file, and what is in it gets saved. -->
+<input type="file" id="file" style="position: fixed; inset: 0; width: 100%; height: 100%">
+<script>
+  const save = (name, text) => {
+    const link = document.createElement("a");
+    link.download = name;
+    link.href = URL.createObjectURL(new Blob([text]));
+    link.click();
+  };
+  file.onchange = async () => save("got.txt", await file.files[0].text());
+  onload = () => save("ready.txt", "ready");
+</script>

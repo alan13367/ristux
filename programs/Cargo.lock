@@ -2075,6 +2075,7 @@ dependencies = [
 name = "ristux-drawing"
 version = "0.1.0"
 dependencies = [
+ "memmap2",
  "png",
  "swash",
  "tiny-skia",
@@ -2152,6 +2153,7 @@ dependencies = [
  "ristux-http",
  "ristux-luks",
  "ristux-regex",
+ "ristux-settings",
  "ristux-volumes",
  "rustc-demangle",
  "ruzstd",

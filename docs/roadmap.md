@@ -99,9 +99,9 @@ matters to some.
 
 | Gap | Weight | What it takes |
 | --- | --- | --- |
-| File dialogs of programs for Linux, and microphones | Hurts | Portals; today such a program only sees `~/Downloads` |
+| Microphones for programs for Linux | Hurts | A question to the user, and a sandbox that can record then |
 | Customising like KDE | Hurts | Fonts, shortcuts, widgets, several panels, and tiled windows; see [desktop.md](desktop.md#what-is-missing) |
-| Chinese, Japanese, Korean, and emoji | Hurts, blocks for some | Fonts as a package, and input methods |
+| Typing Chinese, Japanese, and Korean, and text from right to left | Blocks for some | Input methods, and the order of characters in a line |
 | One language | Hurts | All texts are in English |
 | Accessibility | Blocks for some | A screen reader, a magnifier, and keys that stay down |
 | Scaling, and programs that only know X11 | Later | The protocols of Wayland for it, and an X server for programs for Linux |

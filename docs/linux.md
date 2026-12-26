@@ -51,6 +51,20 @@ sudo linux install foot               # it is in the launcher then
 - **Each system has a D-Bus** for each session, because a second start of a browser asks the first
   one over it to open a page. `linux run` starts `dbus-daemon` of the system when it is needed, in
   a sandbox, and it ends with the desktop. Programs of Ristux do not use D-Bus.
+- **The portal** (`programs/src/bin/portal/`) answers there for the desktop, as `xdg-desktop-portal` does
+  on other systems. It is a program of Ristux outside of the sandbox, so what it reads from programs
+  has strict limits. It lets people choose files, opens addresses of pages, says whether the desktop
+  is dark, and shows messages.
+- **People give files to programs by choosing them.** The dialog is that of Ristux
+  (`files --choose`), and the program gets only what was chosen, in a numbered directory of
+  `~/.local/share/linux/NAME.documents`, which is emptied when the next session starts:
+  - *To open* a file or a directory, the kernel shows the real one there (`sandbox_replace`), which
+    the program can read but not change. For this, `sandbox run --portal` gives the portal the
+    descriptor of the sandbox.
+  - *To save*, the program gets an empty directory. When the file in it is complete, the portal gives
+    it a second name at the place that the user chose, or copies it to another volume. So it does not
+    matter how a program saves. It keeps access to this file until the session ends.
+- **They have the fonts of Ristux,** in `~/.local/share/fonts/ristux` of their home directory.
 - **`linux install` adds what they need but do not ask for:** `dbus`, a font, without which all
   letters are boxes, and the plugin of ALSA for sound.
 - **They are heard through `/dev/dsp`,** like all other programs, and the kernel mixes them. ALSA has a

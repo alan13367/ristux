@@ -2,7 +2,8 @@
 //!
 //! A second start of a browser asks the first one over D-Bus to open the page. Each system has such
 //! a bus, for each session on the desktop. It starts with the first program and ends with the
-//! desktop. Programs of Ristux do not use it.
+//! desktop. Programs of Ristux do not use it, but `portal` answers there for the desktop: it lets
+//! people choose files for these programs, among others.
 
 use std::{
     env,
@@ -51,6 +52,12 @@ const SOUND_PLUGIN: &str = "alsa-lib/libasound_module_pcm_oss.so";
 /// Where Alpine and Debian have libraries.
 const LIBRARIES: [&str; 2] = ["usr/lib", "usr/lib/x86_64-linux-gnu"];
 const DAEMON: &str = "usr/bin/dbus-daemon";
+const PORTAL: &str = "/bin/portal";
+/// So that toolkits ask the portal, which they otherwise only do in sandboxes that they know.
+const USE_PORTAL: [(&str, &str); 2] = [
+    ("GTK_USE_PORTAL", "1"),
+    ("QT_QPA_PLATFORMTHEME", "xdgdesktopportal"),
+];
 const MOST_WAITING: Duration = Duration::from_secs(5);
 
 /// The socket of the desktop that can show windows, if there is one.
@@ -79,6 +86,34 @@ fn directory(root: &Path) -> Result<PathBuf> {
     }
 }
 
+/// The socket of the portal, which is not in the directory of the bus because the programs could
+/// change that, and the directory with the files that people choose.
+fn portal(root: &Path) -> Result<(PathBuf, PathBuf)> {
+    let mut socket = directory(root)?.into_os_string();
+    socket.push(".portal");
+    let mut documents = own_home(root)?.into_os_string();
+    documents.push(".documents");
+    Ok((socket.into(), documents.into()))
+}
+
+fn option(name: &str, value: impl AsRef<OsStr>) -> OsString {
+    let mut option = OsString::from(name);
+    option.push(value);
+    option
+}
+
+/// Waits until somebody listens at a socket.
+fn wait_for(socket: &Path) -> bool {
+    let start = Instant::now();
+    while UnixStream::connect(socket).is_err() {
+        if start.elapsed() > MOST_WAITING {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
 fn address(directory: &Path) -> OsString {
     let mut address = OsString::from("unix:path=");
     address.push(directory.join("bus"));
@@ -91,13 +126,18 @@ pub fn add_bus(root: &Path, command: &mut Command) -> Result<()> {
         return Ok(());
     }
     let directory = directory(root)?;
-    let is_there = || UnixStream::connect(directory.join("bus")).is_ok();
-    if !is_there() {
+    let bus = directory.join("bus");
+    let (socket, documents) = portal(root)?;
+    if UnixStream::connect(&bus).is_err() {
+        // One from before would be a sign that the new one is ready.
+        let _ = fs::remove_file(&socket);
         let mut keeper = Command::new("/bin/linux");
         keeper
             .arg(OsStr::from_bytes(KEEP_BUS))
             .arg(root)
             .current_dir("/")
+            // It is the connection of one program, and what this starts needs others.
+            .env_remove("WAYLAND_SOCKET")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -109,20 +149,23 @@ pub fn add_bus(root: &Path, command: &mut Command) -> Result<()> {
             });
         }
         keeper.spawn().map_err(failed(Path::new("/bin/linux")))?;
-        let start = Instant::now();
-        while !is_there() {
-            if start.elapsed() > MOST_WAITING {
-                return Err("D-Bus did not start".into());
-            }
-            thread::sleep(Duration::from_millis(10));
+        if !wait_for(&bus) {
+            return Err("D-Bus did not start".into());
         }
     }
-    let mut right = OsString::from("--write=");
     // Only the socket: a rule for its directory would be for files.
-    right.push(directory.join("bus"));
     command
-        .arg(right)
+        .arg(option("--write=", bus))
         .env("DBUS_SESSION_BUS_ADDRESS", address(&directory));
+    if !wait_for(&socket) {
+        return Err(
+            "programs cannot let you choose files, because the portal did not start".into(),
+        );
+    }
+    command
+        .arg(option("--portal=", socket))
+        .arg(option("--read=", documents))
+        .envs(USE_PORTAL);
     Ok(())
 }
 
@@ -146,20 +189,28 @@ pub fn keep_bus(root: &Path) -> Result<()> {
     let mut desktop = UnixStream::connect(&socket).map_err(failed(&socket))?;
 
     let mut command = sandbox(root, true);
-    for (option, value) in [("--home=", &own_home(root)?), ("--write=", &directory)] {
-        let mut option = OsString::from(option);
-        option.push(value);
-        command.arg(option);
+    for (name, value) in [("--home=", &own_home(root)?), ("--write=", &directory)] {
+        command.arg(option(name, value));
     }
-    let mut option = OsString::from("--address=");
-    option.push(address(&directory));
     command
         .args(["--windows", "--"])
         .arg(Path::new("/").join(DAEMON))
         .args(["--session", "--nofork", "--nopidfile", "--nosyslog"])
-        .arg(option)
+        .arg(option("--address=", address(&directory)))
         .env("DBUS_SESSION_BUS_ADDRESS", address(&directory));
     let mut child = command.spawn().map_err(failed(Path::new("/bin/sandbox")))?;
+    let bus = directory.join("bus");
+    if wait_for(&bus) {
+        let (socket, documents) = portal(root)?;
+        let portal = Command::new(PORTAL)
+            .arg(option("--bus=", bus))
+            .arg(option("--socket=", socket))
+            .arg(option("--documents=", documents))
+            .spawn();
+        // It ends with the bus.
+        let mut portal = portal.map_err(failed(Path::new(PORTAL)))?;
+        thread::spawn(move || portal.wait());
+    }
     let pid = child.id() as libc::pid_t;
     thread::spawn(move || {
         // The desktop says nothing to somebody who asks for nothing, so this waits for its end.

@@ -7,6 +7,7 @@ license = "MIT"
 # Pictures, shapes, and text, for the compositor and for programs with windows.
 
 [dependencies]
+memmap2 = "0.9"
 png = "0.18"
 swash = { version = "0.2", default-features = false, features = ["std", "scale", "render"] }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }

@@ -1,7 +1,9 @@
 //! `files [DIRECTORY]`: shows what is in directories, and copies, moves, and deletes it.
 //!
-//! With `--choose open` or `--choose save`, the user only chooses a file for another program, which
-//! gets its path from the standard output. Without a choice the status is 1.
+//! With `--choose open`, `--choose save`, or `--choose directory`, the user only chooses something
+//! for another program, which gets its path from the standard output. `--many` allows several files,
+//! with a zero between their paths, and `--title=TITLE` says what they are for. Without a choice the
+//! status is 1.
 
 use std::{
     collections::BTreeSet,
@@ -141,9 +143,18 @@ struct Busy {
     stop: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Choice {
+    Open,
+    /// One or several files.
+    OpenMany,
+    Save,
+    Directory,
+}
+
 /// What another program wants to know.
 struct Chooser {
-    is_save: bool,
+    choice: Choice,
     name: String,
 }
 
@@ -480,11 +491,42 @@ impl Files {
         }
     }
 
+    /// The files of the list that the other program would get, if there are several.
+    fn several(&self) -> Vec<PathBuf> {
+        let is_many = self.chooser.as_ref().map(|it| it.choice) == Some(Choice::OpenMany);
+        let paths = if is_many && self.marked.len() > 1 {
+            self.marked_paths()
+        } else {
+            Vec::new()
+        };
+        paths.into_iter().filter(|path| !path.is_dir()).collect()
+    }
+
+    /// Whether there is something to answer.
+    fn has_choice(&self) -> bool {
+        let chooser = self.chooser.as_ref();
+        chooser.is_some_and(|it| it.choice == Choice::Directory || !it.name.trim().is_empty())
+            || !self.several().is_empty()
+    }
+
     /// Answers the program that asked, unless the user has to be asked first.
     fn choose(&mut self) {
+        let several = self.several();
+        let marked = self.marked_paths();
         let Some(chooser) = &mut self.chooser else {
             return;
         };
+        let is_save = chooser.choice == Choice::Save;
+        if chooser.choice == Choice::Directory {
+            // The one that is marked, or that of the window.
+            match marked.as_slice() {
+                [path] if path.is_dir() => answer(&[path.clone()]),
+                _ => answer(&[self.directory.clone()]),
+            }
+        }
+        if !several.is_empty() {
+            answer(&several);
+        }
         let name = chooser.name.trim();
         if name.is_empty() {
             return;
@@ -494,10 +536,10 @@ impl Files {
         if path.is_dir() {
             chooser.name.clear();
             self.go(path);
-        } else if chooser.is_save && path.exists() {
+        } else if is_save && path.exists() {
             self.question = Some(Question::Replace(path));
-        } else if chooser.is_save || path.exists() {
-            answer(&path);
+        } else if is_save || path.exists() {
+            answer(&[path]);
         } else {
             self.problem = Some(format!("There is no `{name}` here"));
         }
@@ -1003,19 +1045,25 @@ impl Files {
             let name = field(&*chooser.name, "Name of the file", Message::ChosenName)
                 .submit(Message::Choose)
                 .wide();
+            let several = self.several().len();
             // To open something, most people use the list.
-            let name = if chooser.is_save {
-                name.focused()
-            } else {
-                name
+            let name = match chooser.choice {
+                Choice::Save => name.focused(),
+                Choice::Directory => text(self.directory.to_string_lossy()).wide(),
+                _ if several > 0 => text(format!("{several} files")).wide(),
+                _ => name,
             };
-            let label = if chooser.is_save { "Save" } else { "Open" };
+            let label = match chooser.choice {
+                Choice::Save => "Save",
+                Choice::Directory => "Choose",
+                _ => "Open",
+            };
             let problem = self.problem.iter();
             parts.extend(problem.map(|it| text(&**it).text_size(13.0).paint(Paint::Danger)));
             parts.extend([
                 name,
                 button("Cancel", Message::Escape),
-                main_button(label, Message::Choose).off(chooser.name.trim().is_empty()),
+                main_button(label, Message::Choose).off(!self.has_choice()),
             ]);
             return row(parts)
                 .gap(8)
@@ -1241,7 +1289,7 @@ impl Program for Files {
                 }
             }
             Message::Choose => match &self.question {
-                Some(Question::Replace(path)) => answer(path),
+                Some(Question::Replace(path)) => answer(&[path.clone()]),
                 _ => self.choose(),
             },
             Message::Go(directory) => self.go(directory),
@@ -1483,24 +1531,35 @@ impl Program for Files {
 }
 
 /// Tells another program what was chosen, and ends.
-fn answer(path: &Path) -> ! {
+fn answer(paths: &[PathBuf]) -> ! {
     let mut output = io::stdout();
-    let bytes = path.as_os_str().as_encoded_bytes();
+    let paths = paths.iter().map(|it| it.as_os_str().as_encoded_bytes());
+    let bytes = &paths.collect::<Vec<_>>().join(&0)[..];
     let result = output.write_all(bytes).and_then(|()| output.flush());
     std::process::exit(i32::from(result.is_err()));
 }
 
 fn main() {
     let mut words = env::args_os().skip(1).peekable();
-    let is_save = words.next_if(|it| it == "--choose").map(|_| {
-        let what = words.next();
-        what.is_some_and(|it| it == "save")
+    let mut choice = words.next_if(|it| it == "--choose").map(|_| {
+        let what = words.next().unwrap_or_default();
+        match what.to_str() {
+            Some("save") => Choice::Save,
+            Some("directory") => Choice::Directory,
+            _ => Choice::Open,
+        }
     });
+    if words.next_if(|it| it == "--many").is_some() && choice == Some(Choice::Open) {
+        choice = Some(Choice::OpenMany);
+    }
+    let start = "--title=";
+    let title = words.next_if(|it| it.to_string_lossy().starts_with(start));
+    let title = title.map(|it| it.to_string_lossy()[start.len()..].to_string());
     let home = || env::var_os("HOME").map(PathBuf::from);
     let wanted = words.next().map(PathBuf::from).or_else(home);
     let wanted = wanted.unwrap_or_else(|| "/".into());
     // A file to choose may not be there yet.
-    let (directory, name) = match (is_save, wanted.parent(), wanted.file_name()) {
+    let (directory, name) = match (choice, wanted.parent(), wanted.file_name()) {
         (Some(_), Some(parent), Some(name)) if !wanted.is_dir() => {
             (parent.to_path_buf(), name.to_string_lossy().into_owned())
         }
@@ -1508,13 +1567,15 @@ fn main() {
     };
     // Without links and points, so that the way up is right.
     let directory = fs::canonicalize(&directory).unwrap_or(directory);
-    let title = match is_save {
+    let title = title.as_deref().unwrap_or(match choice {
         None => "Files",
-        Some(false) => "Open a file",
-        Some(true) => "Save as",
-    };
+        Some(Choice::Open) => "Open a file",
+        Some(Choice::OpenMany) => "Open files",
+        Some(Choice::Save) => "Save as",
+        Some(Choice::Directory) => "Choose a directory",
+    });
     let result = Files::new(directory).map_err(Into::into).and_then(|files| {
-        let chooser = is_save.map(|is_save| Chooser { is_save, name });
+        let chooser = choice.map(|choice| Chooser { choice, name });
         run(Files { chooser, ..files }, |desktop| {
             let px = |length| ristux_toolkit::pixels(desktop, length);
             Window::new(&Options {
@@ -1530,7 +1591,7 @@ fn main() {
         std::process::exit(1);
     }
     // The window was closed without a choice.
-    std::process::exit(i32::from(is_save.is_some()));
+    std::process::exit(i32::from(choice.is_some()));
 }
 
 #[cfg(test)]

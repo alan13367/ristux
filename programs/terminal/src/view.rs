@@ -267,10 +267,14 @@ impl View {
         let place = (area.x, area.y + self.base);
         let font = (look.style, self.size);
         let fonts = &mut self.fonts;
-        let is_known = fonts.draw_character(picture, clip, font, look.character, place, color);
-        if !is_known {
-            let similar = ristux_terminal::similar(look.character).unwrap_or('□');
-            fonts.draw_character(picture, clip, font, similar, place, color);
+        // One that our fonts have looks better than a picture that has to be small.
+        let columns = ristux_terminal::columns(look.character);
+        let similar = ristux_terminal::similar(look.character)
+            .filter(|_| columns < 2 && !fonts.is_own(font.0, look.character));
+        let character = similar.unwrap_or(look.character);
+        let place = (place, area.width * columns.max(1) as i32);
+        if !fonts.draw_character(picture, clip, font, character, place, color) {
+            fonts.draw_character(picture, clip, font, '□', place, color);
         }
     }
 
