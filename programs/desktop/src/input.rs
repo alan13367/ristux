@@ -18,6 +18,8 @@ use wayland_server::{
     },
 };
 
+use ristux_keyboard::Layout;
+
 use crate::{
     desktop::Desktop,
     devices::Input,
@@ -39,8 +41,6 @@ const BORDER: i32 = 6;
 const STEP: f64 = 15.0;
 /// Two clicks within this time are a double one.
 const DOUBLE_CLICK_MILLIS: u32 = 400;
-const REPEATS_PER_SECOND: i32 = 30;
-const REPEAT_DELAY_MILLIS: i32 = 400;
 
 const TOP: u32 = 1;
 const BOTTOM: u32 = 2;
@@ -135,6 +135,7 @@ pub struct Pointer {
 pub struct Keyboard {
     /// What the keys type, and how long this is.
     keymap: Option<(File, u32)>,
+    layout: String,
     resources: Vec<WlKeyboard>,
     focus: Option<Key>,
     held: Vec<u16>,
@@ -221,9 +222,9 @@ fn modifier(code: u16) -> u32 {
 
 impl Keyboard {
     pub fn new() -> Self {
-        let text = keymap::describe(&keymap::current());
         Self {
-            keymap: keymap::share(&text).ok(),
+            keymap: None,
+            layout: String::new(),
             resources: Vec::new(),
             focus: None,
             held: Vec::new(),
@@ -232,6 +233,13 @@ impl Keyboard {
             locked: NUM,
             sent: (0, NUM),
             is_super_alone: false,
+        }
+    }
+
+    /// Tells a program what the keys type.
+    fn describe_to(&self, keyboard: &WlKeyboard) {
+        if let Some((file, len)) = &self.keymap {
+            keyboard.keymap(KeymapFormat::XkbV1, file.as_fd(), *len);
         }
     }
 
@@ -251,6 +259,29 @@ fn of_same_client<'a, T: Resource + 'a>(
 }
 
 impl Desktop {
+    /// Takes the layout and how keys repeat from the settings, and tells all programs.
+    pub fn apply_keyboard_settings(&mut self) {
+        let wanted = self.settings.keyboard_layout.clone();
+        let is_known = |name: &String| Layout::from_name(name).is_some();
+        let layout = wanted.filter(is_known).unwrap_or_else(keymap::current);
+        if layout != self.keyboard.layout {
+            self.keyboard.keymap = keymap::share(&keymap::describe(&layout)).ok();
+            self.keyboard.layout = layout;
+            for keyboard in &self.keyboard.resources {
+                self.keyboard.describe_to(keyboard);
+            }
+        }
+        for keyboard in &self.keyboard.resources {
+            self.tell_repeat(keyboard);
+        }
+    }
+
+    fn tell_repeat(&self, keyboard: &WlKeyboard) {
+        if keyboard.version() >= 4 {
+            keyboard.repeat_info(self.settings.repeat_rate, self.settings.repeat_delay);
+        }
+    }
+
     /// Nobody gets anything from the keyboard and the mouse any more, whatever is held.
     pub fn stop_input(&mut self) {
         self.cancel_pull();
@@ -975,12 +1006,8 @@ impl Dispatch<WlSeat, ()> for Desktop {
             }
             wl_seat::Request::GetKeyboard { id } => {
                 let keyboard = data.init(id, ());
-                if let Some((file, len)) = &desktop.keyboard.keymap {
-                    keyboard.keymap(KeymapFormat::XkbV1, file.as_fd(), *len);
-                }
-                if keyboard.version() >= 4 {
-                    keyboard.repeat_info(REPEATS_PER_SECOND, REPEAT_DELAY_MILLIS);
-                }
+                desktop.keyboard.describe_to(&keyboard);
+                desktop.tell_repeat(&keyboard);
                 let focus = desktop.keyboard.focus;
                 let surface = focus.and_then(|key| desktop.surfaces.get(&key));
                 let is_there = surface

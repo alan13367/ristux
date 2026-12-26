@@ -1,35 +1,60 @@
-//! `settings`: changes how the desktop looks and works. Everything here is a line of
-//! `~/.config/ristux/desktop.conf`, which people can edit as well.
+//! `settings`: changes how the desktop looks and works, and what belongs to the whole computer.
+//! What is about one user is a line of `~/.config/ristux/desktop.conf`, which people can edit as
+//! well. For the rest, `sudo` runs the same commands that somebody would type.
+
+/// The names of the keyboards that the kernel has.
+#[allow(dead_code)]
+#[path = "../../../../../userland/src/keyboards.rs"]
+mod keyboards;
+mod pages;
+mod system;
+
+use std::{os::fd::BorrowedFd, time::Duration};
 
 use ristux_shell::{
     complain, start,
     status::{self, Volume},
 };
 use ristux_toolkit::{
-    Align, Element, Length, Program, button, column, field, icon, line, row, run, scroll,
+    Align, Element, Length, Program, button, column, field, icon, keys, layers, line, row, run,
+    scroll,
     settings::{self, Background, Desktop, Settings, Side, color, color_name},
     slider, space, switch, text,
     theme::{Paint, brightness},
     title,
-    window::{Options, Window},
+    window::{Key, Options, Window},
 };
+
+use pages::{Computer, Wish};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Page {
     Look,
     Panel,
     Input,
+    Keyboard,
     Terminal,
     Sound,
+    Network,
+    Firewall,
+    Users,
+    Time,
+    Updates,
     About,
 }
 
-const PAGES: [(Page, &str, &str); 6] = [
+const PAGES: [(Page, &str, &str); 12] = [
     (Page::Look, "palette", "Appearance"),
     (Page::Panel, "panel-bottom", "Panel and clock"),
     (Page::Input, "mouse", "Mouse"),
+    (Page::Keyboard, "keyboard", "Keyboard"),
     (Page::Terminal, "square-terminal", "Terminal"),
     (Page::Sound, "volume-2", "Sound"),
+    (Page::Network, "ethernet-port", "Network"),
+    (Page::Firewall, "shield", "Firewall"),
+    (Page::Users, "users", "Users"),
+    (Page::Time, "clock", "Date and time"),
+    (Page::Updates, "refresh-cw", "Updates"),
     (Page::About, "info", "About this computer"),
 ];
 
@@ -55,10 +80,14 @@ enum Message {
     Accent(String),
     Background(u32, u32),
     Picture(String),
+    Typed(String),
     UsePicture,
     Level(f32),
     Mute,
     Edit,
+    Computer(Wish),
+    /// Some time has passed, and what is shown may be old.
+    Later,
 }
 
 struct Preferences {
@@ -67,7 +96,10 @@ struct Preferences {
     /// What the user types, which is only used when it makes sense.
     accent: String,
     picture: String,
+    /// What is typed to try the keyboard.
+    typed: String,
     volume: Option<Volume>,
+    computer: Computer,
     problem: Option<String>,
 }
 
@@ -138,7 +170,7 @@ fn number(
     row([
         slider.width(Length::Fixed(180)),
         text(format!("{value:.0} {unit}"))
-            .width(Length::Fixed(48))
+            .width(Length::Fixed(60))
             .along(Align::End),
     ])
     .gap(8)
@@ -151,7 +183,9 @@ impl Preferences {
             desktop: Desktop::default(),
             accent: String::new(),
             picture: String::new(),
+            typed: String::new(),
             volume: Volume::read(),
+            computer: Computer::new(),
             problem: None,
         }
     }
@@ -293,6 +327,39 @@ impl Preferences {
         )])
     }
 
+    fn keyboard(&self) -> Element<Message> {
+        let desktop = &self.desktop;
+        let console = &self.computer.console_layout;
+        let chosen = desktop.keyboard_layout.as_deref().unwrap_or(console);
+        let delay = number(
+            desktop.repeat_delay as f32,
+            (100.0, 1000.0),
+            "ms",
+            |delay| Message::Set("keyboard", "repeat-delay", format!("{delay}")),
+        );
+        let rate = number(desktop.repeat_rate as f32, (0.0, 60.0), "/ s", |rate| {
+            Message::Set("keyboard", "repeat-rate", format!("{rate}"))
+        });
+        let comment = "The layout here is only for your desktop. The login and the consoles have one for everybody.";
+        let use_there = Message::Computer(Wish::ConsoleLayout(chosen.into()));
+        let is_same = chosen == console;
+        let everybody = button("Use there, too", use_there).off(is_same);
+        column([
+            group([
+                setting("Try it here", "", self.trial()),
+                setting("A key repeats after", "", delay),
+                setting("How often", "0 is for never", rate),
+            ]),
+            group([setting("Login and consoles", comment, everybody)]),
+            pages::layouts(chosen),
+        ])
+    }
+
+    /// A field that keeps nothing.
+    fn trial(&self) -> Element<Message> {
+        field(&*self.typed, "Type something", Message::Typed).width(Length::Fixed(240))
+    }
+
     fn terminal(&self) -> Element<Message> {
         let size = number(self.desktop.terminal_text_size, (9.0, 32.0), "px", |size| {
             Message::Set("terminal", "text-size", format!("{size}"))
@@ -372,9 +439,11 @@ impl Program for Preferences {
             Page::Look => self.look(),
             Page::Panel => self.panel(),
             Page::Input => self.input(),
+            Page::Keyboard => self.keyboard(),
             Page::Terminal => self.terminal(),
             Page::Sound => self.sound(),
             Page::About => self.about(),
+            page => self.computer.view(page),
         };
         let mut problems: Vec<String> = self.problem.iter().cloned().collect();
         problems.extend(
@@ -398,15 +467,52 @@ impl Program for Preferences {
         let name = title(name.map_or("", |(_, _, name)| *name)).text_size(20.0);
         let all = [name].into_iter().chain(problems).chain([content.gap(16)]);
         let content = column(all).gap(16).wide().padding(20, 24);
-        row([
-            side,
+        let all = row([
+            scroll(side).width(Length::Fixed(210)),
             space()
                 .width(Length::Fixed(1))
                 .height(Length::Fill)
                 .fill(Paint::Border),
             scroll(content),
         ])
-        .fill_all()
+        .fill_all();
+        let question = self.computer.question().map(|question| {
+            let shade = space().fill_all().fill(Paint::Own(0x6000_0000));
+            [
+                shade.quiet().on_press(|_, _| Message::Computer(Wish::News)),
+                question,
+            ]
+        });
+        layers([all].into_iter().chain(question.into_iter().flatten()))
+            .fill_all()
+            .along(Align::Middle)
+            .across(Align::Middle)
+    }
+
+    fn key(&self, key: &Key, is_typing: bool) -> Option<Message> {
+        if !self.computer.has_question() {
+            return None;
+        }
+        match key.code {
+            keys::ESCAPE => Some(Message::Computer(Wish::Cancel)),
+            keys::ENTER | keys::KEYPAD_ENTER if !is_typing && !key.is_repeated => {
+                Some(Message::Computer(Wish::Confirm))
+            }
+            _ => None,
+        }
+    }
+
+    fn files(&self) -> Vec<(BorrowedFd<'_>, Message)> {
+        let bell = self.computer.file();
+        bell.into_iter()
+            .map(|bell| (bell, Message::Computer(Wish::News)))
+            .collect()
+    }
+
+    fn timer(&self) -> Option<(Duration, Message)> {
+        // Cables are plugged in, and the time goes on.
+        matches!(self.page, Page::Network | Page::Time)
+            .then_some((Duration::from_secs(3), Message::Later))
     }
 
     fn update(&mut self, message: Message, _: &mut Window) {
@@ -414,6 +520,7 @@ impl Program for Preferences {
             Message::Show(page) => {
                 self.page = page;
                 self.volume = Volume::read();
+                self.computer.show(page);
             }
             Message::Set(section, name, value) => {
                 self.change(|file| file.set(section, name, &value));
@@ -429,6 +536,13 @@ impl Program for Preferences {
                 let colors = format!("{}, {}", color_name(top), color_name(bottom));
                 file.set("background", "colors", &colors);
             }),
+            Message::Typed(text) => self.typed = text,
+            Message::Computer(wish) => self.computer.update(wish, self.page),
+            Message::Later => {
+                if !self.computer.has_question() {
+                    self.computer.read(self.page);
+                }
+            }
             Message::Picture(path) => self.picture = path,
             Message::UsePicture => {
                 let path = self.picture.trim().to_string();

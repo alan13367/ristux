@@ -38,6 +38,11 @@ pub const TEMPLATE: &str = "\
 [mouse]
 # natural-scrolling = no
 
+[keyboard]
+# layout = es             # as in `loadkeys`; without it, that of the consoles
+# repeat-delay = 400      # milliseconds until a key repeats
+# repeat-rate = 30        # how often in a second, or 0 for never
+
 [terminal]
 # text-size = 15
 
@@ -79,6 +84,12 @@ pub struct Desktop {
     pub background: Background,
     /// The middle button of the mouse and the wheel stay as they are, and content follows the wheel.
     pub has_natural_scrolling: bool,
+    /// A name for `loadkeys`. Without one, the desktop has the layout of the consoles.
+    pub keyboard_layout: Option<String>,
+    /// How many milliseconds a key is held before it repeats.
+    pub repeat_delay: i32,
+    /// How often it repeats in a second, or 0 for never.
+    pub repeat_rate: i32,
     pub panel_side: Side,
     pub panel_height: i32,
     /// It does not touch the edges of the screen.
@@ -103,6 +114,9 @@ impl Default for Desktop {
             text_size: 14.0,
             background: Background::Colors(0x2b_3a_55, 0x15_1b_29),
             has_natural_scrolling: false,
+            keyboard_layout: None,
+            repeat_delay: 400,
+            repeat_rate: 30,
             panel_side: Side::Bottom,
             panel_height: 44,
             is_panel_floating: false,
@@ -210,6 +224,14 @@ impl Desktop {
                 ("mouse", "natural-scrolling") => {
                     put(&mut self.has_natural_scrolling, is_on(value))
                 }
+                ("keyboard", "layout") => {
+                    let layout = (!value.is_empty()).then(|| Some(value.into()));
+                    put(&mut self.keyboard_layout, layout)
+                }
+                ("keyboard", "repeat-delay") => {
+                    put(&mut self.repeat_delay, between(value, 100, 2000))
+                }
+                ("keyboard", "repeat-rate") => put(&mut self.repeat_rate, between(value, 0, 100)),
                 ("panel", "side") => put(
                     &mut self.panel_side,
                     match value {
@@ -274,9 +296,9 @@ mod tests {
             .lines()
             .filter(|line| line.starts_with('[') || line.contains(" = "));
         let mut lines: Vec<&str> = lines.collect();
-        lines.retain(|line| !line.starts_with("picture"));
+        lines.retain(|line| !line.starts_with("picture") && !line.starts_with("layout"));
         let settings = Settings::parse(&lines.join("\n"));
-        assert_eq!(settings.values().count(), 14);
+        assert_eq!(settings.values().count(), 16);
         let mut desktop = Desktop::default();
         desktop.apply(&settings);
         assert_eq!(desktop, Desktop::default());

@@ -194,6 +194,7 @@ impl Desktop {
         self.colors = Colors::new(settings.is_dark);
         self.sizes = Sizes::new(settings.text_size);
         self.settings = settings;
+        self.apply_keyboard_settings();
         for key in self.stack.clone() {
             let height = self.sizes.title;
             if let Some(window) = self.window_mut(key) {
