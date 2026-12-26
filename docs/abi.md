@@ -216,7 +216,7 @@ The current Linux-like syscall surface is:
 | 13 | `rt_sigaction` | See [Signals](#signals). Unknown flags are left out. |
 | 14 | `rt_sigprocmask` | Reads and updates the signal mask of the thread. |
 | 15 | `rt_sigreturn` | Returns from a delivered signal frame. |
-| 16 | `ioctl` | Terminal requests, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `BLKGETSIZE64`, `BLKSSZGET`, `BLKRRPART`, `BLKROGET`, `BLKROSET`, and `HDIO_GET_IDENTITY` (SATA only) on disks. On sockets, `SIOCGIFCONF`, `SIOCGIFADDR`, and the others that ask about network interfaces, and for root `SIOCSIFADDR`, `SIOCSIFNETMASK`, `SIOCSIFFLAGS` (only `IFF_UP`), and `SIOCADDRT` and `SIOCDELRT` for the default route. An address turns DHCP off for that interface; `0x89f0`, which only exists here, turns it on again, and `0x89f1` sets who looks up names. An interface has one address. On `/dev/input/eventN`, `EVIOCGVERSION`, `EVIOCGID`, `EVIOCGREP`, `EVIOCGNAME`, `EVIOCGPHYS`, `EVIOCGUNIQ`, `EVIOCGPROP`, `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSND`, `EVIOCGSW`, `EVIOCGBIT`, `EVIOCGABS`, `EVIOCGRAB`, `EVIOCREVOKE`, and `EVIOCSCLOCKID`. On `/dev/dsp` and `/dev/mixer`, those listed below. Others give `ENOTTY`. |
+| 16 | `ioctl` | Terminal requests, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `BLKGETSIZE64`, `BLKSSZGET`, `BLKRRPART`, `BLKROGET`, `BLKROSET`, and `HDIO_GET_IDENTITY` (SATA only) on disks. On sockets, `SIOCGIFCONF`, `SIOCGIFADDR`, and the others that ask about network interfaces, and for root `SIOCSIFADDR`, `SIOCSIFNETMASK`, `SIOCSIFFLAGS` (only `IFF_UP`), and `SIOCADDRT` and `SIOCDELRT`. They know only IPv4 and the first address of an interface; netlink sockets know all. `SIOCSIFADDR` turns DHCP off for that interface. Some only exist here: `0x89f0` turns DHCP on again, `0x89f1` sets who looks up names instead of those from the network, `0x89f2` adds one more (the family, two bytes, and the address), and `0x89f3` takes 32 secret bytes for making addresses. On `/dev/input/eventN`, `EVIOCGVERSION`, `EVIOCGID`, `EVIOCGREP`, `EVIOCGNAME`, `EVIOCGPHYS`, `EVIOCGUNIQ`, `EVIOCGPROP`, `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSND`, `EVIOCGSW`, `EVIOCGBIT`, `EVIOCGABS`, `EVIOCGRAB`, `EVIOCREVOKE`, and `EVIOCSCLOCKID`. On `/dev/dsp` and `/dev/mixer`, those listed below. Others give `ENOTTY`. |
 | 17 | `pread64` | Positioned file read without changing descriptor offset. |
 | 18 | `pwrite64` | Positioned file write without changing descriptor offset. |
 | 19 | `readv` | Scatter read over regular descriptors and sockets. |
@@ -238,7 +238,7 @@ The current Linux-like syscall surface is:
 | 38 | `setitimer` | All three timers. `ITIMER_VIRTUAL` and `ITIMER_PROF` both count all of the time that a program spends on CPUs, to about 2 ms. |
 | 39 | `getpid` | Current process id. |
 | 40 | `sendfile` | Copies from a file or disk to anything that can be written, except with `O_APPEND`. |
-| 41 | `socket` | `AF_INET` streams, datagrams, and ICMP, `AF_UNIX` streams, datagrams, and packets, and `AF_NETLINK` for questions about the network. `SOCK_NONBLOCK` and `SOCK_CLOEXEC`. |
+| 41 | `socket` | `AF_INET` and `AF_INET6` streams, datagrams, and ICMP, `AF_UNIX` streams, datagrams, and packets, and `AF_NETLINK` for questions about the network. `SOCK_NONBLOCK` and `SOCK_CLOEXEC`. |
 | 42 | `connect` | Connects a socket. |
 | 43 | `accept` | Takes the next connection. |
 | 44 | `sendto` | Socket send. |
@@ -452,6 +452,8 @@ The current Linux-like syscall surface is:
 | 4104 | `sandbox_record` | Tells what the programs inside do. |
 | 4105 | `sandbox_root` | Gives the programs another root. |
 | 4106 | `firewall` | Replaces all rules of the firewall by a text, for root. `EINVAL` if a line is wrong; then nothing changes. An empty text turns it off. `/proc/net/firewall` shows the rules. |
+| 4107 | `encrypted_open` | Shows the contents of a part of an encrypted disk as a new one, for root: the disk, its first sector, the number of sectors or 0 for all that follow, the sectors that are encrypted together (1 or 8), 64 bytes of key for AES-256-XTS, and a name. Returns N of `/dev/dm-N`. `EBUSY` if something uses the disk, `EOPNOTSUPP` if the processor has no instructions for AES. |
+| 4108 | `encrypted_close` | Takes the one with this name away, and forgets its key. `EBUSY` while it is mounted. |
 
 Unlisted syscall numbers return `-ENOSYS`.
 
@@ -531,7 +533,9 @@ The rest of the interface that user programs rely on:
   - Fields that Ristux knows nothing about, such as page faults, are 0.
   - Its own are `/proc/netinfo`, for `ip`, `/proc/net/sockets`, `/proc/net/firewall` with the rules
     and whom they have refused, `/proc/devices.txt` with all devices
-    and their drivers, and `/proc/crashes` with the last programs that crashed.
+    and their drivers, `/proc/mapped` with a line for each encrypted disk that is open (device, name, the device below, first
+    sector there, sectors, bytes that are encrypted together), and `/proc/crashes` with the last
+    programs that crashed.
 - `uname` answers `Linux`, a version such as `6.12.0-ristux`, and `Ristux` in the text after
   it, because scripts and build tools choose by the first name what they do, and the calls
   here are those of Linux. `/etc/os-release` has `ID=ristux`.
@@ -622,7 +626,7 @@ The rest of the interface that user programs rely on:
   buffer, supports normal/insert/command modes, and accepts commands such as
   `:w`, `:q`, `:q!`, and `:wq` on the bottom command line.
 - Build tools: see [toolchain.md](toolchain.md).
-- Internet sockets: IPv4 with TCP and UDP, over network cards and within the
+- Internet sockets: IPv4 and IPv6 with TCP and UDP, over network cards and within the
   computer. A failed connection is reported once, by the next call or by
   `SO_ERROR`; after that, sending gives `EPIPE`.
 - Names: the kernel does not look up names. `ristux_userland::net::lookup` does it
@@ -634,11 +638,18 @@ The rest of the interface that user programs rely on:
   queue of a listener is full, further requests wait for `accept`. A computer that
   does not answer gives `EHOSTUNREACH` after three seconds if it is in the same
   network, and `ETIMEDOUT` after about two minutes otherwise.
-- UDP: one message has up to 65507 bytes within the computer, and 1472 bytes over
-  the network (`EMSGSIZE`), because packets are neither split nor put together.
-- ICMP: `SOCK_DGRAM` with `IPPROTO_ICMP` is for `ping`, and everybody can use it. It only
+- UDP: one message has up to 65507 bytes with IPv4 and 65527 bytes with IPv6. Large ones are
+  split, unless `IP_MTU_DISCOVER` or `IPV6_MTU_DISCOVER` forbids it (`EMSGSIZE`).
+- IPv6: a socket bound to `::` also takes IPv4, whose addresses look like `::ffff:10.0.0.1`,
+  unless `IPV6_V6ONLY` is set before `bind`. An address that only means something on one network
+  (`fe80::`) needs the number of the interface in `sin6_scope_id`; without it, the only card is
+  meant. Options are `IPV6_UNICAST_HOPS`, `IPV6_MULTICAST_HOPS`, `IPV6_MULTICAST_IF`, and
+  `IPV6_TCLASS`, and `IPV6_RECVPKTINFO`, `IPV6_RECVHOPLIMIT`, and `IPV6_RECVTCLASS` ask for
+  control messages, which `sendmsg` takes as well. Programs cannot join groups yet
+  (`ENOPROTOOPT`).
+- ICMP: `SOCK_DGRAM` with `IPPROTO_ICMP` or `IPPROTO_ICMPV6` is for `ping`, and everybody can use it. It only
   sends echo requests, whose identifier the kernel sets, and gets the answers to them.
-  `SOCK_RAW` is only for root (`EPERM`), and gets all ICMP messages with their IP header.
+  `SOCK_RAW` is only for root (`EPERM`), and gets all ICMP messages, with their IP header for IPv4.
   Errors that routers report are only seen there.
 - UNIX sockets: names are files in the tree or abstract, and `bind` without a name chooses an
   abstract one. Connecting needs write
@@ -657,9 +668,10 @@ The rest of the interface that user programs rely on:
   wait, and the rest is sent in the background as always.
 - `SO_REUSEPORT` lets sockets of one user share a port, also those that listen. The address of
   the other end decides which of them gets a connection or message.
-- Netlink: sockets with `NETLINK_ROUTE` answer `RTM_GETLINK`, `RTM_GETADDR`, and `RTM_GETROUTE`,
-  as `getifaddrs` and `if_nameindex` need them. They change nothing, and do not tell about
-  changes.
+- Netlink: sockets with `NETLINK_ROUTE` answer `RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE` (also
+  the way to one address), and `RTM_GETNEIGH`. With `RTM_NEWADDR`, `RTM_DELADDR`, `RTM_NEWROUTE`,
+  and `RTM_DELROUTE`, root changes addresses and routes of both kinds. There is one table of
+  routes. They do not tell about changes.
 - Waiting: a list made by `epoll_create1` cannot contain another such list
   (`EINVAL`).
 - Memory/string/io: `mmap`, `munmap`, `mprotect`, `msync`, and `brk` are kernel
@@ -885,5 +897,4 @@ These are explicit non-guarantees of the current ABI:
 - A program that runs cannot be opened for writing, and a file that is open for writing
   cannot be run. Both give `ETXTBSY`. Replacing the file under its name works.
 - Our own programs have no dynamic linking at their start.
-- TCP has no selective acknowledgments, timestamps, or keep-alive, and there is no
-  IPv6.
+- TCP has no selective acknowledgments, timestamps, or keep-alive.

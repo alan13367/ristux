@@ -4,7 +4,7 @@
 
 use alloc::vec::Vec;
 
-use super::{Ipv4Addr, MacAddr, interface::Settings};
+use super::{MacAddr, address::Ipv4Addr};
 
 pub const CLIENT_PORT: u16 = 68;
 pub const SERVER_PORT: u16 = 67;
@@ -39,6 +39,16 @@ const REQUEST_ATTEMPTS: u32 = 4;
 const PROBE_TIME: u64 = 500;
 const DECLINE_PAUSE: u64 = 10_000;
 const DEFAULT_LEASE: u64 = 3600;
+
+/// What this computer needs to know to use a network.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Settings {
+    pub ip: Ipv4Addr,
+    pub mask: Ipv4Addr,
+    pub gateway: Option<Ipv4Addr>,
+    /// The computers that look up names.
+    pub names: [Option<Ipv4Addr>; 3],
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Lease {
@@ -213,6 +223,14 @@ impl Client {
         self.next_at = now;
     }
 
+    /// Until when the address counts, if nobody prolongs it.
+    pub fn ends_at(&self) -> Option<u64> {
+        match self.state {
+            State::Bound { lease, since } => lease.length.map(|length| since + length),
+            _ => None,
+        }
+    }
+
     fn bind(&mut self, lease: Lease, now: u64) {
         self.state = State::Bound { lease, since: now };
         self.next_at = lease.length.map_or(u64::MAX, |length| now + length / 2);
@@ -313,7 +331,7 @@ fn parse(from: Ipv4Addr, bytes: &[u8], number: u32, mac: MacAddr) -> Option<(u8,
         ip: Ipv4Addr([header[16], header[17], header[18], header[19]]),
         mask: Ipv4Addr([255, 255, 255, 0]),
         gateway: None,
-        names: None,
+        names: [None; 3],
     };
     let mut server = from;
     let mut seconds = DEFAULT_LEASE as u32;
@@ -339,7 +357,12 @@ fn parse(from: Ipv4Addr, bytes: &[u8], number: u32, mac: MacAddr) -> Option<(u8,
             (OPTION_KIND, _) => kind = value.first().copied(),
             (OPTION_MASK, Some(word)) => settings.mask = Ipv4Addr(word),
             (OPTION_ROUTER, Some(word)) => settings.gateway = Some(Ipv4Addr(word)),
-            (OPTION_NAMES, Some(word)) => settings.names = Some(Ipv4Addr(word)),
+            (OPTION_NAMES, Some(_)) => {
+                let (words, _) = value.as_chunks::<4>();
+                for (name, word) in settings.names.iter_mut().zip(words) {
+                    *name = Some(Ipv4Addr(*word));
+                }
+            }
             (OPTION_SERVER, Some(word)) => server = Ipv4Addr(word),
             (OPTION_LEASE, Some(word)) => seconds = u32::from_be_bytes(word),
             _ => {}
@@ -372,7 +395,7 @@ pub fn self_test() -> bool {
         ip: Ipv4Addr([10, 0, 2, 15]),
         mask: Ipv4Addr([255, 255, 255, 0]),
         gateway: Some(SERVER),
-        names: Some(Ipv4Addr([10, 0, 2, 3])),
+        names: [Some(Ipv4Addr([10, 0, 2, 3])), None, None],
     };
     let answer = |kind: u8| {
         let mut message = Message::new(kind, 7, MAC);

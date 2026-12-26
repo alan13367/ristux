@@ -16,9 +16,10 @@ use std::{
     process::{Command, Stdio},
 };
 
+use ristux_luks::{self as luks, Derivation, Header, Storage, Volume};
 use ristux_programs::{
     boot_entries::{self, Entry, Menu, Partition},
-    describe, disks,
+    describe, disks, ext2,
 };
 
 use crate::{
@@ -30,6 +31,9 @@ use crate::{
 /// GRUB, for the disk that it goes to.
 const BOOT_FILES: &str = "/usr/lib/ristux-setup";
 const MOUNT_POINT: &str = "/tmp/ristux-setup";
+const BOOT_MOUNT_POINT: &str = "/tmp/ristux-setup/boot";
+/// What an encrypted disk is called while the system goes there.
+const OPENED: &str = "ristux-setup";
 /// The user of the system that is only tried.
 const SAMPLE_USER: &str = "alice";
 /// The package with what only a system on installation media needs.
@@ -56,6 +60,8 @@ pub struct Settings {
     pub password: String,
     /// Whether the desktop comes first, and not the terminal.
     pub has_desktop: bool,
+    /// Encrypts the disk, if there is one.
+    pub passphrase: String,
 }
 
 type Result<T = ()> = std::result::Result<T, String>;
@@ -100,8 +106,58 @@ pub fn needed_bytes() -> u64 {
     sectors * 512 + (512 << 20)
 }
 
+/// Whether this computer can encrypt a disk.
+pub fn can_encrypt() -> bool {
+    let text = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let flags = text.lines().find(|line| line.starts_with("flags"));
+    flags.is_some_and(|flags| flags.split_whitespace().any(|flag| flag == "aes"))
+}
+
+/// A partition that is not in the table of the disk yet.
+struct Part<'a> {
+    disk: &'a File,
+    start: u64,
+}
+
+impl Storage for Part<'_> {
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+        self.disk.read_exact_at(buffer, self.start + offset)
+    }
+
+    fn write_at(&self, data: &[u8], offset: u64) -> io::Result<()> {
+        self.disk.write_all_at(data, self.start + offset)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.disk.sync_all()
+    }
+}
+
+/// The view of an encrypted partition, until this is dropped.
+struct Opened(String);
+
+impl Opened {
+    fn new(device: &File, volume: &Volume) -> io::Result<Self> {
+        luks::open(device, volume, OPENED).map(Self)
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        let _ = luks::close(OPENED);
+    }
+}
+
+/// The root partition of a disk that is encrypted.
+struct Vault<'a> {
+    passphrase: &'a str,
+    /// Once it is known where it goes: the bytes on the disk, and what is encrypted there.
+    place: Option<(Range<u64>, File, Opened, Volume)>,
+}
+
 struct Files<'a> {
     disk: File,
+    vault: Option<Vault<'a>>,
     esp: File,
     image: File,
     report: &'a mut dyn FnMut(u64),
@@ -110,7 +166,13 @@ struct Files<'a> {
 
 impl disk_install::Disk for Files<'_> {
     fn write(&mut self, offset: u64, data: &[u8]) -> std::result::Result<(), &'static str> {
-        let result = self.disk.write_all_at(data, offset);
+        let place = self.vault.as_ref().and_then(|vault| vault.place.as_ref());
+        let result = match place {
+            Some((range, file, ..)) if range.contains(&offset) => {
+                file.write_all_at(data, offset - range.start)
+            }
+            _ => self.disk.write_all_at(data, offset),
+        };
         result.map_err(|_| "the disk reported an error while writing")
     }
 
@@ -134,6 +196,34 @@ impl disk_install::Disk for Files<'_> {
             self.percent = percent;
             (self.report)(percent);
         }
+    }
+
+    fn is_encrypted(&self) -> bool {
+        self.vault.is_some()
+    }
+
+    fn prepare_root(&mut self, start: u64, bytes: u64) -> std::result::Result<u64, &'static str> {
+        let Some(vault) = &mut self.vault else {
+            return Ok(bytes);
+        };
+        let part = Part {
+            disk: &self.disk,
+            start,
+        };
+        let made = Derivation::measured(luks::EFFORT).and_then(|derivation| {
+            Header::create(&part, bytes, NAME, vault.passphrase.as_bytes(), derivation)
+        });
+        let (_, mut volume) = made.map_err(|_| "the disk cannot be encrypted")?;
+        // The kernel does not know the partition yet.
+        let usable = bytes - volume.start;
+        (volume.start, volume.size) = (start + volume.start, Some(usable));
+        let opened = Opened::new(&self.disk, &volume);
+        let opened = opened.map_err(|_| "the encrypted disk cannot be opened")?;
+        let file = OpenOptions::new().read(true).write(true).open(&opened.0);
+        let file = file.map_err(|_| "the encrypted disk cannot be opened")?;
+        volume.start -= start;
+        vault.place = Some((start..start + bytes, file, opened, volume));
+        Ok(usable)
     }
 }
 
@@ -178,6 +268,10 @@ pub fn install(settings: &Settings, report: &mut dyn FnMut(&str, u64)) -> Result
     let mut report_copy = |percent| report("Copying the system", percent * 95 / 100);
     let mut files = Files {
         disk,
+        vault: (!settings.passphrase.is_empty()).then_some(Vault {
+            passphrase: &settings.passphrase,
+            place: None,
+        }),
         esp,
         image,
         report: &mut report_copy,
@@ -200,8 +294,18 @@ pub fn install(settings: &Settings, report: &mut dyn FnMut(&str, u64)) -> Result
             disk_install::install_beside(&mut files, bytes, &table, space, esp, &random)?
         }
     };
+    let place = files.vault.and_then(|vault| vault.place);
     let disk = files.disk;
     report("Saving", 95);
+    // It is opened again with the partition that the kernel knows then.
+    let volume = match place {
+        Some((_, file, _opened, volume)) => {
+            file.sync_all()
+                .map_err(failed("the disk did not save everything"))?;
+            Some(volume)
+        }
+        None => None,
+    };
     disk.sync_all()
         .map_err(failed("the disk did not save everything"))?;
     // SAFETY: the request has no argument.
@@ -216,10 +320,29 @@ pub fn install(settings: &Settings, report: &mut dyn FnMut(&str, u64)) -> Result
         true => "p",
         false => "",
     };
-    let mounted = Mounted::new(&format!("{path}{between}{}", installed.root.number))?;
+    let part = |number: u32| format!("{path}{between}{number}");
+    let root = part(installed.root.number);
+    let opened = match &volume {
+        Some(volume) => {
+            let device = File::open(&root).map_err(failed("cannot open the new system"))?;
+            let opened = Opened::new(&device, volume);
+            Some(opened.map_err(failed("cannot open the new system"))?)
+        }
+        None => None,
+    };
+    let _ = fs::create_dir(MOUNT_POINT);
+    let device = opened.as_ref().map_or(&root, |opened| &opened.0);
+    let mounted = Mounted::new(device, MOUNT_POINT)?;
+    let boot = match &installed.boot {
+        Some(boot) => Some(separate_boot(settings, &part(boot.number), &installed)?),
+        None => None,
+    };
     let result = personalize(settings, Path::new(MOUNT_POINT));
+    boot.map_or(Ok(()), Mounted::end)?;
     mounted.end()?;
+    let _ = fs::remove_dir(MOUNT_POINT);
     result?;
+    drop(opened);
     report("Saving", 99);
     disk.sync_all()
         .map_err(failed("the disk did not save everything"))?;
@@ -268,32 +391,99 @@ fn disk_bytes(name: &str) -> Option<u64> {
     Some(disk.sectors * 512)
 }
 
-/// The new system, until this is dropped.
-struct Mounted(bool);
+/// A volume of the new system, until this is dropped.
+struct Mounted(Option<&'static str>);
 
 impl Mounted {
-    fn new(device: &str) -> Result<Self> {
-        let _ = fs::create_dir(MOUNT_POINT);
-        finish(
-            Command::new("mount").args(["-t", "ext2", device, MOUNT_POINT]),
-            "",
-        )?;
-        Ok(Self(true))
+    fn new(device: &str, place: &'static str) -> Result<Self> {
+        let mut command = Command::new("mount");
+        finish(command.args(["-t", "ext2", device, place]), "")?;
+        Ok(Self(Some(place)))
     }
 
     fn end(mut self) -> Result {
-        self.0 = false;
-        finish(Command::new("umount").arg(MOUNT_POINT), "")?;
-        fs::remove_dir(MOUNT_POINT).map_err(failed("cannot close the new system"))
+        match self.0.take() {
+            Some(place) => finish(Command::new("umount").arg(place), ""),
+            None => Ok(()),
+        }
     }
 }
 
 impl Drop for Mounted {
     fn drop(&mut self) {
-        if self.0 {
-            let _ = finish(Command::new("umount").arg(MOUNT_POINT), "");
+        if let Some(place) = self.0.take() {
+            let _ = finish(Command::new("umount").arg(place), "");
         }
     }
+}
+
+/// Moves what GRUB needs from the new system to a partition that GRUB can read, and mounts it
+/// there. `docs/updates.md` says what is where.
+fn separate_boot(settings: &Settings, device: &str, installed: &Installed) -> Result<Mounted> {
+    let problem = || failed("cannot make the partition for the boot loader");
+    let file = OpenOptions::new().read(true).write(true).open(device);
+    let disk = file.and_then(ext2::Disk::new).map_err(problem())?;
+    let mut uuid = [0; 16];
+    File::open("/dev/urandom")
+        .and_then(|file| file.read_exact_at(&mut uuid, 0))
+        .map_err(problem())?;
+    let wanted = ext2::make::Wanted {
+        block: Some(4096),
+        bytes_per_inode: None,
+        label: format!("{NAME} boot"),
+        uuid,
+        has_journal: false,
+        reserved: 0,
+    };
+    ext2::make::make(&disk, &wanted).map_err(problem())?;
+    drop(disk);
+
+    let root = Path::new(MOUNT_POINT);
+    let version = fs::read_link(root.join("system/current")).map_err(problem())?;
+    let mut files = Vec::new();
+    for (from, to) in [
+        (
+            Path::new("boot/grub").to_owned(),
+            Path::new("grub").to_owned(),
+        ),
+        (
+            Path::new("system").join(&version).join("boot"),
+            Path::new("system").join(&version).join("boot"),
+        ),
+    ] {
+        let entries = fs::read_dir(root.join(&from)).map_err(problem())?;
+        for entry in entries.flatten() {
+            let data = fs::read(entry.path()).map_err(problem())?;
+            files.push((to.join(entry.file_name()), data));
+        }
+    }
+    fs::remove_dir_all(root.join("boot/grub")).map_err(problem())?;
+    let mounted = Mounted::new(device, BOOT_MOUNT_POINT)?;
+    let place = Path::new(BOOT_MOUNT_POINT);
+    for (path, mut data) in files {
+        let path = place.join(path);
+        if path.ends_with("grub/grubenv") {
+            let id = boot_entries::guid(&installed.root.id);
+            let more = format!("locked={id}\nkeyboard={}\n", settings.keyboard);
+            add_to_menu_settings(&mut data, &more);
+        }
+        if let Some(above) = path.parent() {
+            fs::create_dir_all(above).map_err(problem())?;
+        }
+        fs::write(&path, data).map_err(problem())?;
+    }
+    // GRUB sees `/boot/grub` on both kinds of disks.
+    symlink(".", place.join("boot")).map_err(problem())?;
+    Ok(mounted)
+}
+
+/// The file has a fixed size, and `#` where nothing is.
+fn add_to_menu_settings(data: &mut Vec<u8>, more: &str) {
+    let len = data.len();
+    let end = data.iter().rposition(|byte| *byte != b'#');
+    data.truncate(end.map_or(0, |end| end + 1));
+    data.extend(more.as_bytes());
+    data.resize(len.max(data.len()), b'#');
 }
 
 /// Whether the computer still has Windows after the installation.
@@ -391,6 +581,15 @@ fn finish(command: &mut Command, input: &str) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_settings() {
+        let mut data = b"# GRUB Environment Block\nsaved=1\n".to_vec();
+        data.resize(1024, b'#');
+        add_to_menu_settings(&mut data, "locked=x\n");
+        assert_eq!(data.len(), 1024);
+        assert!(data.starts_with(b"# GRUB Environment Block\nsaved=1\nlocked=x\n#####"));
+    }
 
     #[test]
     fn names() {

@@ -986,6 +986,7 @@ fn check_writing(checks: &mut Checks, path: &str) {
         })
     });
     for child in children {
+        checks.that(&format!("start a writer ({child})"), child > 0);
         checks.is("write without room", wait(child, 0).1 as isize, 0);
     }
 }
@@ -1023,9 +1024,9 @@ fn check_shortage(checks: &mut Checks, path: &str) {
     checks.that("it is in memory", cached >= LEN / 1024);
 
     let available = free_memory();
-    // What stays for other programs, and for the page tables of this one and its two
+    // What stays for other programs, and for the page tables of this one and its up to four
     // children, in KiB.
-    let reserve = (4 << 10) + 3 * available / 512;
+    let reserve = (4 << 10) + 5 * available / 512;
     if available > MOST {
         checks.that("too much memory for the rest", true);
     } else {

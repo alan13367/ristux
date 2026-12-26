@@ -12,6 +12,8 @@ pub struct Device {
     pub sectors: u64,
     /// The name of the disk that a partition is on.
     pub parent: Option<String>,
+    /// The name of the encrypted device whose contents this one shows.
+    pub below: Option<String>,
     /// How the disk is connected, such as `sata`.
     pub bus: String,
     pub model: String,
@@ -21,6 +23,11 @@ pub struct Device {
 impl Device {
     pub fn path(&self) -> String {
         format!("/dev/{}", self.name)
+    }
+
+    /// The device that this one is a part or a view of.
+    pub fn above(&self) -> Option<&String> {
+        self.parent.as_ref().or(self.below.as_ref())
     }
 
     /// The number at the end of the name of a partition.
@@ -45,6 +52,7 @@ pub fn all() -> io::Result<Vec<Device>> {
                 number: (major.parse().ok()?, minor.parse().ok()?),
                 sectors: sectors.parse().ok()?,
                 parent: None,
+                below: None,
                 bus: bus.to_owned(),
                 model: model.to_owned(),
                 is_read_only: state == "ro",
@@ -69,6 +77,16 @@ pub fn all() -> io::Result<Vec<Device>> {
                 model: String::new(),
                 ..disk.clone()
             });
+        }
+    }
+    let views = fs::read_to_string("/proc/mapped").unwrap_or_default();
+    for line in views.lines() {
+        let mut words = line.split(' ');
+        let (Some(name), Some(below)) = (words.next(), words.nth(1)) else {
+            continue;
+        };
+        if let Some(device) = found.iter_mut().find(|device| device.name == name) {
+            device.below = Some(below.to_owned());
         }
     }
     Ok(found)

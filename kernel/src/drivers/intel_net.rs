@@ -75,6 +75,8 @@ const PHY_POWER_DOWN: u32 = 1 << 11;
 const PHY_NEGOTIATE: u32 = 1 << 12 | 1 << 9;
 
 const ENABLE: u32 = 1 << 1;
+/// All groups, because IPv6 finds its neighbors that way. The network sorts out the rest.
+const ACCEPT_MULTICAST: u32 = 1 << 4;
 const ACCEPT_BROADCAST: u32 = 1 << 15;
 const STRIP_CHECKSUM: u32 = 1 << 26;
 const PAD_SHORT: u32 = 1 << 3;
@@ -315,7 +317,8 @@ impl Nic {
         if self.is_new {
             self.write(rx + BUFFER_KIND, ONE_BUFFER);
         }
-        self.write(RX_CONTROL, ENABLE | ACCEPT_BROADCAST | STRIP_CHECKSUM);
+        let accepted = ACCEPT_BROADCAST | ACCEPT_MULTICAST;
+        self.write(RX_CONTROL, ENABLE | accepted | STRIP_CHECKSUM);
         if self.is_new {
             for queue in [rx, tx] {
                 let control = self.read(queue + QUEUE_CONTROL);

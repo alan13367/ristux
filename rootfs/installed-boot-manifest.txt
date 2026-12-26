@@ -2,4 +2,6 @@
 #
 # The kernel currently requires a syntactically valid initrd module at boot.
 # Installed systems mount their root partition as / before launching /bin/init, so the
-# full OS rootfs does not need to be duplicated inside /boot/initrd.bin.
+# full OS rootfs does not need to be duplicated inside /boot/initrd.bin. If the disk is encrypted,
+# this program asks for the passphrase and mounts the system.
+file /bin/unlock ../build/programs/out/unlock

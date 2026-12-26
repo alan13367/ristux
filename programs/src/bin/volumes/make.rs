@@ -111,6 +111,10 @@ pub fn open_unused(target: &str) -> Result<File, String> {
             mount.target
         ));
     }
+    let mut views = devices.iter().filter_map(|device| device.below.as_ref());
+    if views.any(|below| is_it(&format!("/dev/{below}"))) {
+        return Err(format!("{target} is in use: it is encrypted, and open"));
+    }
     File::options()
         .read(true)
         .write(true)

@@ -132,6 +132,8 @@ pub const NR_SANDBOX_LAYER: usize = 4103;
 pub const NR_SANDBOX_RECORD: usize = 4104;
 pub const NR_SANDBOX_ROOT: usize = 4105;
 pub const NR_FIREWALL: usize = 4106;
+pub const NR_ENCRYPTED_OPEN: usize = 4107;
+pub const NR_ENCRYPTED_CLOSE: usize = 4108;
 pub const NR_GETUID: usize = 102;
 pub const NR_GETGID: usize = 104;
 pub const NR_SETUID: usize = 105;
@@ -2292,6 +2294,18 @@ pub fn sandbox_record(fd: i32) -> isize {
 /// Gives the firewall all of its rules, as text.
 pub fn firewall(text: *const u8, len: usize) -> isize {
     unsafe { syscall2(NR_FIREWALL, text as usize, len) }
+}
+
+/// Shows the contents of a part of an encrypted disk as a new one. `place` has the first sector,
+/// how many there are, and how many are encrypted together. The key has 64 bytes.
+pub fn encrypted_open(disk: i32, place: [usize; 3], key: *const u8, name: *const u8) -> isize {
+    let [start, sectors, unit] = place;
+    let (disk, key, name) = (disk as usize, key as usize, name as usize);
+    unsafe { syscall6(NR_ENCRYPTED_OPEN, disk, start, sectors, unit, key, name) }
+}
+
+pub fn encrypted_close(name: *const u8) -> isize {
+    unsafe { syscall1(NR_ENCRYPTED_CLOSE, name as usize) }
 }
 
 pub fn sandbox_root(fd: i32, path: *const u8) -> isize {

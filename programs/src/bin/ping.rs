@@ -2,11 +2,11 @@
 
 use std::{
     collections::BTreeMap,
-    ffi::CStr,
+    ffi::{CStr, CString},
     fs,
     io::{self, Write},
     mem,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, ToSocketAddrs, UdpSocket},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     process::{self, ExitCode},
     ptr,
@@ -50,6 +50,9 @@ IPv4 options:
   -4                 use IPv4
   -b                 allow pinging broadcast
 
+IPv6 options:
+  -6                 use IPv6
+
 For more details see ping(8).
 ";
 
@@ -60,13 +63,22 @@ const KNOWN: Known = Known {
 };
 
 // These have the same values as on Linux.
+const IP: libc::c_int = 0;
 const IP_TTL: libc::c_int = 2;
 const IP_RECVTTL: libc::c_int = 12;
+const IPV6: libc::c_int = 41;
+const IPV6_UNICAST_HOPS: libc::c_int = 16;
+const IPV6_RECVHOPLIMIT: libc::c_int = 51;
+const IPV6_HOPLIMIT: libc::c_int = 52;
+const ICMP: libc::c_int = 1;
+const ICMPV6: libc::c_int = 58;
+const AF_INET6: libc::c_int = 10;
 
 /// ICMP header: kind, code, checksum, identity, and number.
 const HEADER: usize = 8;
 const IP_HEADER: usize = 20;
 const ECHO_REQUEST: u8 = 8;
+const ECHO_REQUEST_V6: u8 = 128;
 /// Ping only tells times when a question has room for one.
 const TIME_SIZE: usize = 16;
 /// Shorter pauses are only for root.
@@ -93,6 +105,8 @@ fn wrong_usage(message: &str) -> ! {
 }
 
 struct Options {
+    /// Whether only IPv6 is allowed, or only IPv4.
+    is_v6: Option<bool>,
     rings: bool,
     is_adaptive: bool,
     is_flood: bool,
@@ -155,6 +169,7 @@ fn read_options() -> (Options, String) {
         .parse(args::all())
         .unwrap_or_else(|message| wrong_usage(&message));
     let mut options = Options {
+        is_v6: None,
         rings: false,
         is_adaptive: false,
         is_flood: false,
@@ -210,7 +225,13 @@ fn read_options() -> (Options, String) {
                 let wait = seconds("linger time", &value);
                 options.wait = (!wait.is_zero()).then_some(wait);
             }
-            '6' => fail(2, "IPv6 is not supported"),
+            '4' | '6' => {
+                let is_v6 = letter == '6';
+                if options.is_v6.is_some_and(|old| old != is_v6) {
+                    fail(2, "only one -4 or -6 option may be specified");
+                }
+                options.is_v6 = Some(is_v6);
+            }
             // These change nothing here.
             _ => {}
         }
@@ -254,28 +275,66 @@ fn numeric(text: &str) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::from(high | last))
 }
 
-fn look_up(target: &str) -> Ipv4Addr {
-    if let Some(ip) = numeric(target) {
-        return ip;
+/// An address of IPv6 as such, which may have the name or number of a card after it.
+fn numeric_v6(text: &str) -> Option<SocketAddr> {
+    let (ip, card) = match text.split_once('%') {
+        Some((ip, card)) => (ip, Some(card)),
+        None => (text, None),
+    };
+    let ip: Ipv6Addr = ip.parse().ok()?;
+    let card = card.map_or(Some(0), |card| card.parse().ok().or_else(|| index_of(card)))?;
+    Some(SocketAddrV6::new(ip, 0, 0, card).into())
+}
+
+fn index_of(card: &str) -> Option<u32> {
+    let name = CString::new(card).ok()?;
+    // SAFETY: the name ends with a zero.
+    match unsafe { libc::if_nametoindex(name.as_ptr()) } {
+        0 => None,
+        index => Some(index),
     }
-    let mut found = match (target, 0).to_socket_addrs() {
-        Ok(found) => found,
-        Err(err) => {
+}
+
+fn name_of_card(index: u32) -> Option<String> {
+    let mut name = [0; libc::IF_NAMESIZE];
+    // SAFETY: there is as much room as the call may use, and what it writes ends with a zero.
+    unsafe {
+        let name = libc::if_indextoname(index, name.as_mut_ptr());
+        (!name.is_null()).then(|| CStr::from_ptr(name).to_string_lossy().into_owned())
+    }
+}
+
+/// An address, with the card for those that only mean something there.
+fn shown(address: SocketAddr) -> String {
+    let card = match address {
+        SocketAddr::V6(address) if address.scope_id() != 0 => name_of_card(address.scope_id()),
+        _ => None,
+    };
+    let card = card.map_or(String::new(), |card| format!("%{card}"));
+    format!("{}{card}", address.ip())
+}
+
+fn as_number(text: &str) -> Option<SocketAddr> {
+    let v4 = numeric(text).map(|ip| SocketAddr::new(ip.into(), 0));
+    v4.or_else(|| numeric_v6(text))
+}
+
+fn look_up(target: &str, is_v6: Option<bool>) -> SocketAddr {
+    let fits = |address: &SocketAddr| is_v6.is_none_or(|is_v6| address.is_ipv6() == is_v6);
+    let mut found = match as_number(target) {
+        Some(address) => vec![address].into_iter(),
+        None => (target, 0).to_socket_addrs().unwrap_or_else(|err| {
             let text = describe(&err);
             let reason = text.rsplit(": ").next().unwrap_or(&text);
             fail(2, &format!("{target}: {reason}"));
-        }
+        }),
     };
-    let four = found.find_map(|address| match address {
-        SocketAddr::V4(address) => Some(*address.ip()),
-        SocketAddr::V6(_) => None,
-    });
     let message = format!("{target}: Address family for hostname not supported");
-    four.unwrap_or_else(|| fail(2, &message))
+    found.find(fits).unwrap_or_else(|| fail(2, &message))
 }
 
 /// The name that `/etc/hosts` has for an address.
-fn name_of(ip: Ipv4Addr) -> Option<String> {
+fn name_of(ip: IpAddr) -> Option<String> {
     let hosts = fs::read_to_string("/etc/hosts").ok()?;
     hosts.lines().find_map(|line| {
         let mut words = line.split('#').next()?.split_whitespace();
@@ -284,94 +343,139 @@ fn name_of(ip: Ipv4Addr) -> Option<String> {
     })
 }
 
-/// The address of a network card.
-fn address_of(device: &str) -> Option<Ipv4Addr> {
+/// The address of a network card that fits to one of others.
+fn address_of(device: &str, to: SocketAddr) -> Option<SocketAddr> {
     let mut first = ptr::null_mut();
     // SAFETY: `first` is a valid place for the list.
     if unsafe { libc::getifaddrs(&mut first) } != 0 {
         return None;
     }
     let mut next = first;
-    let mut found = None;
-    // SAFETY: The list, its names, and its addresses are valid until it is freed below, and an
-    // address with the family of IPv4 is a `sockaddr_in`.
+    let mut all = Vec::new();
+    // SAFETY: The list, its names, and its addresses are valid until it is freed below, and the
+    // addresses are as long as their family says.
     unsafe {
         while let Some(entry) = next.as_ref() {
             let is_wanted = CStr::from_ptr(entry.ifa_name).to_bytes() == device.as_bytes();
-            let address = entry.ifa_addr;
-            if is_wanted && !address.is_null() && i32::from((*address).sa_family) == libc::AF_INET {
-                let address = address.cast::<libc::sockaddr_in>().read_unaligned();
-                found = Some(Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)));
-                break;
+            if is_wanted && !entry.ifa_addr.is_null() {
+                let len = match i32::from((*entry.ifa_addr).sa_family) {
+                    libc::AF_INET => V4_SIZE,
+                    AF_INET6 => SIZE,
+                    _ => 0,
+                };
+                let mut bytes = [0; SIZE];
+                ptr::copy_nonoverlapping(entry.ifa_addr.cast(), bytes.as_mut_ptr(), len);
+                all.extend(from_bytes(&bytes));
             }
             next = entry.ifa_next;
         }
         libc::freeifaddrs(first);
     }
-    found
+    let is_near = |address: &SocketAddr| match address.ip() {
+        IpAddr::V6(ip) => ip.is_unicast_link_local(),
+        IpAddr::V4(_) => false,
+    };
+    all.retain(|address| address.is_ipv6() == to.is_ipv6());
+    all.sort_by_key(|address| is_near(address) != is_near(&to));
+    all.first().copied()
 }
 
-fn socket_address(ip: Ipv4Addr) -> libc::sockaddr_in {
-    // SAFETY: All fields are numbers, for which zero is valid.
-    let mut address: libc::sockaddr_in = unsafe { mem::zeroed() };
-    address.sin_family = libc::AF_INET as libc::sa_family_t;
-    address.sin_addr.s_addr = u32::from(ip).to_be();
-    address
+/// The sizes of `struct sockaddr_in6` and `struct sockaddr_in`.
+const SIZE: usize = 28;
+const V4_SIZE: usize = 16;
+
+/// An address as the kernel has it.
+fn to_bytes(address: SocketAddr) -> ([u8; SIZE], libc::socklen_t) {
+    let mut bytes = [0; SIZE];
+    let len = match address {
+        SocketAddr::V4(address) => {
+            bytes[0] = libc::AF_INET as u8;
+            bytes[4..8].copy_from_slice(&address.ip().octets());
+            V4_SIZE
+        }
+        SocketAddr::V6(address) => {
+            bytes[0] = AF_INET6 as u8;
+            bytes[8..24].copy_from_slice(&address.ip().octets());
+            bytes[24..].copy_from_slice(&address.scope_id().to_ne_bytes());
+            SIZE
+        }
+    };
+    (bytes, len as libc::socklen_t)
 }
 
-const ADDRESS_LEN: libc::socklen_t = mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+fn from_bytes(bytes: &[u8; SIZE]) -> Option<SocketAddr> {
+    let part = |at: usize| [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]];
+    match i32::from(bytes[0]) {
+        libc::AF_INET => Some(SocketAddr::new(part(4).into(), 0)),
+        AF_INET6 => {
+            let ip: [u8; 16] = bytes[8..24].try_into().ok()?;
+            let card = u32::from_ne_bytes(part(24));
+            Some(SocketAddrV6::new(ip.into(), 0, 0, card).into())
+        }
+        _ => None,
+    }
+}
 
 struct Answer {
-    from: Ipv4Addr,
+    from: SocketAddr,
     hops: u8,
     len: usize,
     number: u16,
 }
 
 /// A socket for questions and their answers.
-struct Socket(OwnedFd);
+struct Socket {
+    fd: OwnedFd,
+    is_v6: bool,
+}
 
 impl Socket {
-    fn new() -> io::Result<Self> {
-        let kind = libc::SOCK_DGRAM;
+    fn new(is_v6: bool) -> io::Result<Self> {
+        let (family, protocol) = match is_v6 {
+            true => (AF_INET6, ICMPV6),
+            false => (libc::AF_INET, ICMP),
+        };
         // SAFETY: This has no pointers, and nobody else has the new descriptor.
         unsafe {
-            match libc::socket(libc::AF_INET, kind, 1) {
+            match libc::socket(family, libc::SOCK_DGRAM, protocol) {
                 -1 => Err(io::Error::last_os_error()),
-                fd => Ok(Self(OwnedFd::from_raw_fd(fd))),
+                fd => Ok(Self {
+                    fd: OwnedFd::from_raw_fd(fd),
+                    is_v6,
+                }),
             }
         }
     }
 
-    fn bind(&self, ip: Ipv4Addr) -> io::Result<()> {
-        let address = socket_address(ip);
+    fn bind(&self, address: SocketAddr) -> io::Result<()> {
+        let (address, len) = to_bytes(address);
         // SAFETY: The address is valid and has this length.
-        let result =
-            unsafe { libc::bind(self.0.as_raw_fd(), (&raw const address).cast(), ADDRESS_LEN) };
+        let result = unsafe { libc::bind(self.fd.as_raw_fd(), address.as_ptr().cast(), len) };
         check(result as isize).map(drop)
     }
 
-    fn set(&self, name: libc::c_int, value: libc::c_int) -> io::Result<()> {
+    fn set(&self, v4: libc::c_int, v6: libc::c_int, value: libc::c_int) -> io::Result<()> {
+        let (level, name) = if self.is_v6 { (IPV6, v6) } else { (IP, v4) };
         let len = mem::size_of_val(&value) as libc::socklen_t;
         // SAFETY: The value is valid and has this length.
         let result = unsafe {
             let value = (&raw const value).cast();
-            libc::setsockopt(self.0.as_raw_fd(), 0, name, value, len)
+            libc::setsockopt(self.fd.as_raw_fd(), level, name, value, len)
         };
         check(result as isize).map(drop)
     }
 
-    fn send(&self, message: &[u8], to: Ipv4Addr) -> io::Result<()> {
-        let address = socket_address(to);
+    fn send(&self, message: &[u8], to: SocketAddr) -> io::Result<()> {
+        let (address, len) = to_bytes(to);
         // SAFETY: The message and the address are valid and have these lengths.
         let result = unsafe {
             libc::sendto(
-                self.0.as_raw_fd(),
+                self.fd.as_raw_fd(),
                 message.as_ptr().cast(),
                 message.len(),
                 0,
-                (&raw const address).cast(),
-                ADDRESS_LEN,
+                address.as_ptr().cast(),
+                len,
             )
         };
         check(result).map(drop)
@@ -381,7 +485,7 @@ impl Socket {
     fn receive(&self, buffer: &mut [u8]) -> io::Result<Answer> {
         const CONTROL_WORDS: usize = 8;
         let mut control = [0u64; CONTROL_WORDS];
-        let mut from = socket_address(Ipv4Addr::UNSPECIFIED);
+        let mut from = [0; SIZE];
         let mut part = libc::iovec {
             iov_base: buffer.as_mut_ptr().cast(),
             iov_len: buffer.len(),
@@ -390,20 +494,24 @@ impl Socket {
         // to live values with these lengths.
         let len = unsafe {
             let mut message: libc::msghdr = mem::zeroed();
-            message.msg_name = (&raw mut from).cast();
-            message.msg_namelen = ADDRESS_LEN;
+            message.msg_name = from.as_mut_ptr().cast();
+            message.msg_namelen = SIZE as libc::socklen_t;
             message.msg_iov = &raw mut part;
             message.msg_iovlen = 1;
             message.msg_control = control.as_mut_ptr().cast();
             message.msg_controllen = mem::size_of_val(&control) as _;
-            let len = libc::recvmsg(self.0.as_raw_fd(), &raw mut message, libc::MSG_DONTWAIT);
+            let len = libc::recvmsg(self.fd.as_raw_fd(), &raw mut message, libc::MSG_DONTWAIT);
             check(len)?
         };
         // Its length, the level and the name of the option in one word, and the value.
-        let is_hops = control[0] >= 20 && control[1] == (IP_TTL as u64) << 32;
+        let kinds = [(IP, IP_TTL), (IPV6, IPV6_HOPLIMIT)];
+        let mut kinds = kinds
+            .map(|(level, name)| level as u64 | (name as u64) << 32)
+            .into_iter();
+        let is_hops = control[0] >= 20 && kinds.any(|kind| kind == control[1]);
         let short = |at| u16::from_be_bytes([buffer[at], buffer[at + 1]]);
         Ok(Answer {
-            from: Ipv4Addr::from(u32::from_be(from.sin_addr.s_addr)),
+            from: from_bytes(&from).ok_or(io::ErrorKind::InvalidData)?,
             hops: if is_hops { control[2] as u8 } else { 0 },
             len,
             number: if len >= HEADER { short(6) } else { 0 },
@@ -413,7 +521,7 @@ impl Socket {
     /// Waits until there is an answer, or for some time.
     fn wait(&self, time: Duration) {
         let mut poll = libc::pollfd {
-            fd: self.0.as_raw_fd(),
+            fd: self.fd.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
@@ -525,18 +633,20 @@ fn milliseconds(micros: u64) -> String {
 }
 
 /// The address that packets to another one come from.
-fn own_address(ip: Ipv4Addr) -> io::Result<Ipv4Addr> {
-    let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-    probe.connect(SocketAddrV4::new(ip, 1025))?;
-    match probe.local_addr()? {
-        SocketAddr::V4(address) => Ok(*address.ip()),
-        SocketAddr::V6(_) => Ok(ip),
-    }
+fn own_address(mut to: SocketAddr) -> io::Result<IpAddr> {
+    let any: IpAddr = match to.is_ipv6() {
+        true => Ipv6Addr::UNSPECIFIED.into(),
+        false => Ipv4Addr::UNSPECIFIED.into(),
+    };
+    to.set_port(1025);
+    let probe = UdpSocket::bind((any, 0))?;
+    probe.connect(to)?;
+    probe.local_addr().map(|address| address.ip())
 }
 
-fn question(number: u16, options: &Options) -> Vec<u8> {
+fn question(number: u16, options: &Options, is_v6: bool) -> Vec<u8> {
     let mut message = vec![0; HEADER + options.size];
-    message[0] = ECHO_REQUEST;
+    message[0] = if is_v6 { ECHO_REQUEST_V6 } else { ECHO_REQUEST };
     message[6..8].copy_from_slice(&number.to_be_bytes());
     for (index, byte) in message[HEADER..].iter_mut().enumerate() {
         *byte = match options.pattern.as_slice() {
@@ -550,7 +660,7 @@ fn question(number: u16, options: &Options) -> Vec<u8> {
 struct Run<'a> {
     options: &'a Options,
     socket: Socket,
-    ip: Ipv4Addr,
+    address: SocketAddr,
     name: Option<String>,
     start: Instant,
     /// When each question without an answer was sent, by its number.
@@ -567,9 +677,9 @@ impl Run<'_> {
         {
             println!("{}no answer yet for icmp_seq={}", self.date(), number - 1);
         }
-        let message = question(number as u16, self.options);
+        let message = question(number as u16, self.options, self.address.is_ipv6());
         let now = Instant::now();
-        let result = self.socket.send(&message, self.ip);
+        let result = self.socket.send(&message, self.address);
         self.statistics.sent = number;
         self.statistics.last = now - self.start;
         match result {
@@ -637,8 +747,10 @@ impl Run<'_> {
                 continue;
             }
             let from = match &self.name {
-                Some(name) if answer.from == self.ip => format!("{name} ({})", answer.from),
-                _ => answer.from.to_string(),
+                Some(name) if answer.from.ip() == self.address.ip() => {
+                    format!("{name} ({})", shown(answer.from))
+                }
+                _ => shown(answer.from),
             };
             let mut line = format!(
                 "{}{} bytes from {from}: icmp_seq={} ttl={}",
@@ -726,10 +838,11 @@ impl Run<'_> {
 }
 
 fn main() -> ExitCode {
+    ristux_programs::end_with_reader();
     let (options, target) = read_options();
-    let known = numeric(&target);
-    let mut ip = look_up(&target);
-    if ip.is_broadcast() {
+    let is_number = as_number(&target).is_some();
+    let mut address = look_up(&target, options.is_v6);
+    if address.ip() == IpAddr::V4(Ipv4Addr::BROADCAST) {
         if !options.may_ask_all {
             fail(
                 2,
@@ -738,20 +851,21 @@ fn main() -> ExitCode {
         }
         eprintln!("WARNING: pinging broadcast address");
     }
-    let own = match own_address(ip) {
+    let own = match own_address(address) {
         Ok(own) => own,
         Err(err) => fail(2, &format!("connect: {}", describe(&err))),
     };
-    if ip.is_unspecified() {
-        ip = own;
+    if address.ip().is_unspecified() {
+        address.set_ip(own);
     }
+    let is_v6 = address.is_ipv6();
     let socket =
-        Socket::new().unwrap_or_else(|err| fail(2, &format!("socket: {}", describe(&err))));
+        Socket::new(is_v6).unwrap_or_else(|err| fail(2, &format!("socket: {}", describe(&err))));
     let mut shown_source = String::new();
     if let Some(source) = &options.source {
-        let (own, device) = match numeric(source) {
+        let (own, device) = match as_number(source) {
             Some(own) => (own, ""),
-            None => match address_of(source) {
+            None => match address_of(source, address) {
                 Some(own) => (own, source.as_str()),
                 None => fail(2, &format!("SO_BINDTODEVICE {source}: No such device")),
             },
@@ -759,10 +873,10 @@ fn main() -> ExitCode {
         if let Err(err) = socket.bind(own) {
             fail(2, &format!("bind: {}", describe(&err)));
         }
-        shown_source = format!(" from {own} {device}:");
+        shown_source = format!(" from {} {device}:", own.ip());
     }
     if let Some(hops) = options.hops
-        && let Err(err) = socket.set(IP_TTL, hops)
+        && let Err(err) = socket.set(IP_TTL, IPV6_UNICAST_HOPS, hops)
     {
         fail(
             2,
@@ -770,7 +884,7 @@ fn main() -> ExitCode {
         );
     }
     // Without it, only the TTL is missing.
-    let _ = socket.set(IP_RECVTTL, 1);
+    let _ = socket.set(IP_RECVTTL, IPV6_RECVHOPLIMIT, 1);
     if !options.pattern.is_empty() {
         let digits: String = options
             .pattern
@@ -779,11 +893,14 @@ fn main() -> ExitCode {
             .collect();
         println!("PATTERN: 0x{digits}");
     }
-    println!(
-        "PING {target} ({ip}){shown_source} {}({}) bytes of data.",
-        options.size,
-        options.size + HEADER + IP_HEADER
-    );
+    let size = match is_v6 {
+        true => format!("{} data bytes", options.size),
+        false => {
+            let whole = options.size + HEADER + IP_HEADER;
+            format!("{}({whole}) bytes of data.", options.size)
+        }
+    };
+    println!("PING {target} ({}){shown_source} {size}", shown(address));
     // SAFETY: This has no arguments.
     if options.pause < SHORTEST_PAUSE && unsafe { libc::getuid() } != 0 {
         fail(
@@ -798,14 +915,14 @@ fn main() -> ExitCode {
         libc::sigaction(libc::SIGINT, &action, ptr::null_mut());
     }
     let mut run = Run {
-        name: if options.is_numeric || known.is_some() {
+        name: if options.is_numeric || is_number {
             None
         } else {
-            name_of(ip)
+            name_of(address.ip())
         },
         options: &options,
         socket,
-        ip,
+        address,
         start: Instant::now(),
         open: BTreeMap::new(),
         statistics: Statistics::default(),
@@ -843,6 +960,17 @@ mod tests {
         ] {
             assert_eq!(numeric(text), expected.map(Ipv4Addr::from), "{text}");
         }
+    }
+
+    #[test]
+    fn addresses_of_the_kernel() {
+        let v6 = as_number("fe80::2%3").unwrap();
+        assert_eq!(v6.to_string(), "[fe80::2%3]:0");
+        assert!(as_number("fe80::2%nosuch").is_none());
+        let (bytes, len) = to_bytes(as_number("10.0.2.2").unwrap());
+        assert_eq!((from_bytes(&bytes), len), (as_number("10.0.2.2"), 16));
+        let (bytes, len) = to_bytes(v6);
+        assert_eq!((from_bytes(&bytes), len), (Some(v6), 28));
     }
 
     #[test]

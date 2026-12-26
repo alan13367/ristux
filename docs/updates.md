@@ -20,6 +20,12 @@ share it with a hard link, so a new one needs only the room for what is differen
 ask for their real path see `/system/VERSION/bin/...`; paths that are written down should begin
 with `/bin` or `/usr`, because old versions are removed.
 
+If the disk is encrypted, `/boot` is a partition of its own, which GRUB can read. It has the menu,
+`grubenv`, and for each version a copy of `/system/VERSION/boot`, which `pkg` makes before a start and
+removes with the version. `grubenv` then also has `locked`, the partition with the system, and
+`keyboard`, the layout for its passphrase. `pkg start` brings the latter up to date from
+`/etc/vconsole.conf`, so another layout counts for the passphrase from the second start on.
+
 ## Updates
 
 ```
@@ -124,7 +130,8 @@ The sum of the contents is that of sorted lines, `f MODE SHA256 PATH` for a file
 
 `make check-updates` starts an installed disk through GRUB. With BIOS, a version arrives and stays,
 and the way back works; wrong signatures and damaged packages change nothing. With UEFI, versions
-arrive whose kernel cannot be loaded, whose `init` ends, and where nobody can log in. The scenario
+arrive whose kernel cannot be loaded, whose `init` ends, and where nobody can log in. With
+`RISTUX_ENCRYPTED=1`, `scripts/check_updates.py` does the same on an encrypted disk. The scenario
 `pkg` checks the commands, and `cargo test --bin pkg` how settings and accounts are merged.
 
 ## Limits

@@ -435,7 +435,7 @@ pub fn start(
             }),
         });
         if facts.is_protected {
-            block::protect(&name);
+            block::set_read_only(&name, true);
         }
         names.push(name);
     }

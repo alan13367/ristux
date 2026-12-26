@@ -2,7 +2,7 @@
 
 use std::{
     io,
-    net::{TcpStream, ToSocketAddrs, UdpSocket},
+    net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket},
     os::{fd::IntoRawFd, unix::fs::PermissionsExt},
     rc::Rc,
     time::Instant,
@@ -80,10 +80,17 @@ impl Connection {
             .map_err(|_| invalid(format!("{}: Name or service not known", self.host)))?
             .collect();
         let connected = match self.is_udp {
-            true => UdpSocket::bind("0.0.0.0:0").and_then(|socket| {
-                socket.connect(&*addresses)?;
-                Ok(socket.into_raw_fd())
-            }),
+            true => {
+                let connect = |to: &SocketAddr| {
+                    let own = if to.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+                    let socket = UdpSocket::bind(own)?;
+                    socket.connect(to)?;
+                    Ok(socket.into_raw_fd())
+                };
+                let none = Err(io::ErrorKind::NotFound.into());
+                let addresses = addresses.iter();
+                addresses.fold(none, |last, to| last.or_else(|_| connect(to)))
+            }
             false => TcpStream::connect(&*addresses).map(IntoRawFd::into_raw_fd),
         };
         connected.map_err(|err| {

@@ -76,6 +76,7 @@ const TX_SETTINGS: u32 = 3 << 24 | 7 << 8 | 1 << 7;
 /// Several descriptors per fetch, unlimited DMA bursts, no early reports.
 const RX_SETTINGS: u32 = 1 << 15 | 1 << 14 | 1 << 11 | 7 << 8;
 const ACCEPT_BROADCAST: u32 = 1 << 3;
+const ACCEPT_MULTICAST: u32 = 1 << 2;
 const ACCEPT_OWN: u32 = 1 << 1;
 /// Starts an indirect write, or marks an indirect read as finished.
 const FLAG: u32 = 1 << 31;
@@ -255,9 +256,11 @@ impl Nic {
 
         self.write8(COMMAND, TX_ENABLE | RX_ENABLE);
         self.write32(TX_CONFIG, TX_SETTINGS);
-        self.write32(MULTICAST, 0);
-        self.write32(MULTICAST + 4, 0);
-        self.write32(RX_CONFIG, RX_SETTINGS | ACCEPT_BROADCAST | ACCEPT_OWN);
+        // All groups, because IPv6 finds its neighbors that way. The network sorts out the rest.
+        self.write32(MULTICAST, u32::MAX);
+        self.write32(MULTICAST + 4, u32::MAX);
+        let accepted = ACCEPT_BROADCAST | ACCEPT_MULTICAST | ACCEPT_OWN;
+        self.write32(RX_CONFIG, RX_SETTINGS | accepted);
     }
 
     /// Settings for this chip version, from the Linux driver.

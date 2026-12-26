@@ -30,6 +30,10 @@ fn run() {
         "limits for guesses of the processor are wrong",
     );
     ensure(
+        crate::arch::x86_64::aes::self_test(),
+        "the processor encrypts wrongly",
+    );
+    ensure(
         memory::paging::is_protected(),
         "memory of the kernel can be both written and run",
     );

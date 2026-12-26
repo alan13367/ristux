@@ -2,7 +2,10 @@
 
 use alloc::vec::Vec;
 
-use crate::net::{Ipv4Addr, interface::content_checksum};
+use crate::net::{
+    address::{IpAddr, Ipv4Addr},
+    packet::content_checksum,
+};
 
 const HEADER: usize = 20;
 const PROTOCOL: u8 = 6;
@@ -101,7 +104,7 @@ impl Segment {
     }
 
     /// Reads a segment. One with a wrong checksum counts as lost.
-    pub fn parse(from: Ipv4Addr, to: Ipv4Addr, bytes: &[u8]) -> Option<Self> {
+    pub fn parse(from: IpAddr, to: IpAddr, bytes: &[u8]) -> Option<Self> {
         let (header, _) = bytes.split_first_chunk::<HEADER>()?;
         let start = usize::from(header[12] >> 4) * 4;
         if start < HEADER || bytes.len() < start {
@@ -157,7 +160,7 @@ impl Segment {
         }
     }
 
-    pub fn to_bytes(&self, from: Ipv4Addr, to: Ipv4Addr) -> Vec<u8> {
+    pub fn to_bytes(&self, from: IpAddr, to: IpAddr) -> Vec<u8> {
         let mut options = Vec::new();
         if let Some(size) = self.max_size {
             let [high, low] = size.to_be_bytes();
@@ -197,7 +200,7 @@ impl Segment {
 }
 
 pub fn self_test() -> bool {
-    let (from, to) = (Ipv4Addr([10, 0, 2, 15]), Ipv4Addr([10, 0, 2, 2]));
+    let [from, to] = [15, 2].map(|number| IpAddr::V4(Ipv4Addr([10, 0, 2, number])));
     let segment = Segment {
         ack: Some(Seq(7)),
         is_syn: true,

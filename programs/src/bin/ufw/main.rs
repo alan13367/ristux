@@ -244,6 +244,11 @@ fn rule(action: Action, words: &[String]) -> Result<Rule> {
         }
         last = word;
     }
+    if let (Some(from), Some(to)) = (rule.from, rule.to)
+        && from.is_v6() != to.is_v6()
+    {
+        return Err(String::from("Mixed IP versions for 'from' and 'to'"));
+    }
     if !is_about_something && rule.card.is_none() {
         return Err(String::from("Need 'to' or 'from' clause"));
     }
@@ -621,6 +626,12 @@ mod tests {
                 "allow proto udp from 10.0.0.0/8",
                 "allow udp from 10.0.0.0/8",
             ),
+            (
+                "allow from 2001:db8::7/32 to any port 22 proto tcp",
+                "allow tcp 22 from 2001:db8::/32",
+            ),
+            ("deny from fe80::1", "deny any from fe80::1"),
+            ("deny from 0.0.0.0/0", "deny any from 0.0.0.0/0"),
         ] {
             let rule = typed(command).unwrap();
             assert_eq!(rule.line(), line, "{command}");
@@ -644,6 +655,11 @@ mod tests {
                 "Must specify 'tcp' or 'udp' with multiple ports",
             ),
             ("allow from 1.2.3", "Bad source address"),
+            ("allow from 2001:db8::1/129", "Bad source address"),
+            (
+                "allow from 2001:db8::1 to 10.0.0.1",
+                "Mixed IP versions for 'from' and 'to'",
+            ),
             ("allow from any to 1.2.3.4/33", "Bad destination address"),
             ("allow proto tcp", "Need 'to' or 'from' clause"),
             (

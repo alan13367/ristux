@@ -41,6 +41,7 @@ use super::{
     special::Special,
 };
 use crate::{
+    arch::x86_64::aes,
     console, drivers, firmware,
     initrd::Initrd,
     memory::page_cache,
@@ -51,6 +52,7 @@ use crate::{
     sound,
     storage::{
         block::{self, BlockError},
+        encrypted::{self, MappingError},
         partitions,
     },
     sync::mutex::{Mutex, Rank},
@@ -656,7 +658,10 @@ impl Vfs {
                     && other.start_sector < end
             })
         });
-        if is_used { Err(VfsError::Busy) } else { Ok(()) }
+        if is_used || encrypted::uses(device) {
+            return Err(VfsError::Busy);
+        }
+        Ok(())
     }
 
     /// With `detaches`, files that are open stay so.
@@ -2471,6 +2476,10 @@ fn whole_disk() -> Option<String> {
 }
 
 pub fn mount_root() {
+    if let Some(program) = crate::boot_config::value("rdinit") {
+        crate::println!("{} will mount the system.", program);
+        return;
+    }
     // `root=` may name a disk that this machine does not have.
     for device in [root_device(), whole_disk()].into_iter().flatten() {
         let mounted = with_vfs(|vfs| {
@@ -2587,6 +2596,15 @@ pub fn mount(source: &str, target: At, kind: &str, options: &MountOptions) -> Fs
         _ => None,
     };
     with_vfs(|vfs| {
+        // `unlock` runs from the boot files, and puts the system in their place.
+        if matches!(kind, "ext2" | "ext3")
+            && matches!(vfs.volume(vfs.root)?, Volume::Memory(_))
+            && vfs.find(target, true, Credentials::root())? == vfs.root
+        {
+            let mount = ext2_mount(vfs, source, true)?;
+            vfs.mount_as_root(mount);
+            return Ok(());
+        }
         let mount = match kind {
             _ if let Some(mount) = fat.take() => {
                 // Somebody else can have been faster.
@@ -2613,6 +2631,33 @@ pub fn mount(source: &str, target: At, kind: &str, options: &MountOptions) -> Fs
         };
         vfs.mount(target, mount)
     })
+}
+
+/// Makes a view of a part of a device that is encrypted. See `storage::encrypted`.
+pub fn open_encrypted(
+    device: BlockDevice,
+    start: u64,
+    sectors: u64,
+    unit: u64,
+    key: &[u8; aes::KEY_BYTES],
+    name: &str,
+) -> FsResult<String> {
+    with_vfs(|vfs| vfs.check_device_unused(device))?;
+    encrypted::open(device, start, sectors, unit, key, name).map_err(|err| match err {
+        MappingError::NoInstructions => VfsError::Unsupported,
+        MappingError::Invalid => VfsError::Invalid,
+        MappingError::NameTaken => VfsError::AlreadyExists,
+        MappingError::NotFound => VfsError::NoDevice,
+        MappingError::OutOfMemory => VfsError::OutOfMemory,
+    })
+}
+
+/// Forgets such a view, unless somebody uses it.
+pub fn close_encrypted(name: &str) -> FsResult<()> {
+    let device = encrypted::find(name).ok_or(VfsError::NoDevice)?;
+    with_vfs(|vfs| vfs.check_device_unused(device))?;
+    device.disk()?.flush().map_err(|_| VfsError::Io)?;
+    encrypted::close(name).map_err(|_| VfsError::NoDevice)
 }
 
 /// With `detaches`, only the path goes away while files are open.

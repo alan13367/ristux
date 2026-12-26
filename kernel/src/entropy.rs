@@ -107,36 +107,55 @@ impl EntropyPool {
     }
 
     fn block(&self) -> [u8; 64] {
-        let constants = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
-        let mut state = [0u32; 16];
-        state[0..4].copy_from_slice(&constants);
-        state[4..12].copy_from_slice(&self.key);
-        state[12] = self.counter as u32;
-        state[13] = (self.counter >> 32) as u32;
-        state[14] = self.nonce[0];
-        state[15] = self.nonce[1];
-
-        let original = state;
-        for _ in 0..10 {
-            quarter_round(&mut state, 0, 4, 8, 12);
-            quarter_round(&mut state, 1, 5, 9, 13);
-            quarter_round(&mut state, 2, 6, 10, 14);
-            quarter_round(&mut state, 3, 7, 11, 15);
-            quarter_round(&mut state, 0, 5, 10, 15);
-            quarter_round(&mut state, 1, 6, 11, 12);
-            quarter_round(&mut state, 2, 7, 8, 13);
-            quarter_round(&mut state, 3, 4, 9, 14);
-        }
-        for i in 0..16 {
-            state[i] = state[i].wrapping_add(original[i]);
-        }
-
-        let mut out = [0u8; 64];
-        for i in 0..16 {
-            out[i * 4..i * 4 + 4].copy_from_slice(&state[i].to_le_bytes());
-        }
-        out
+        let input = [
+            self.counter as u32,
+            (self.counter >> 32) as u32,
+            self.nonce[0],
+            self.nonce[1],
+        ];
+        chacha(&self.key, &input)
     }
+}
+
+/// Something that looks random, but is always the same for the same input. Without the secret,
+/// nobody can guess it.
+pub fn keyed(secret: &[u8; 32], input: &[u8; 16]) -> [u8; 64] {
+    let words = |bytes: &[u8], index: usize| {
+        let bytes = bytes[index * 4..].first_chunk();
+        bytes.map_or(0, |bytes| u32::from_le_bytes(*bytes))
+    };
+    let key = [0, 1, 2, 3, 4, 5, 6, 7].map(|index| words(secret, index));
+    let input = [0, 1, 2, 3].map(|index| words(input, index));
+    chacha(&key, &input)
+}
+
+fn chacha(key: &[u32; 8], input: &[u32; 4]) -> [u8; 64] {
+    let constants = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
+    let mut state = [0u32; 16];
+    state[0..4].copy_from_slice(&constants);
+    state[4..12].copy_from_slice(key);
+    state[12..].copy_from_slice(input);
+
+    let original = state;
+    for _ in 0..10 {
+        quarter_round(&mut state, 0, 4, 8, 12);
+        quarter_round(&mut state, 1, 5, 9, 13);
+        quarter_round(&mut state, 2, 6, 10, 14);
+        quarter_round(&mut state, 3, 7, 11, 15);
+        quarter_round(&mut state, 0, 5, 10, 15);
+        quarter_round(&mut state, 1, 6, 11, 12);
+        quarter_round(&mut state, 2, 7, 8, 13);
+        quarter_round(&mut state, 3, 4, 9, 14);
+    }
+    for i in 0..16 {
+        state[i] = state[i].wrapping_add(original[i]);
+    }
+
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&state[i].to_le_bytes());
+    }
+    out
 }
 
 pub fn init() {

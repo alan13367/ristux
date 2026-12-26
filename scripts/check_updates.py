@@ -4,7 +4,8 @@
 Usage: check_updates.py good|bad IMAGE PACKAGES PKG
 
 IMAGE is an installed disk (`make vm-image`), PACKAGES what `make packages` writes, and PKG the
-program `pkg` for this computer (`make host-pkg`). The disk is copied first.
+program `pkg` for this computer (`make host-pkg`). The disk is copied first. With RISTUX_ENCRYPTED=1,
+IMAGE is one that `check_install.py bios-encrypted` has left with RISTUX_KEEP_DISK=IMAGE.
 
 `good` starts with BIOS: a new version arrives, starts, and stays, and `pkg rollback` goes back. The
 settings in /etc come along, but not those that somebody has changed. Packages can be added. A list
@@ -28,8 +29,9 @@ import threading
 import time
 
 sys.dont_write_bytecode = True
-from check_install import FIRMWARE, Computer, Failed
+from check_install import FIRMWARE, Computer, Failed, unlock
 
+IS_ENCRYPTED = os.environ.get("RISTUX_ENCRYPTED") == "1"
 PROMPT = r"(^|\n)[^\n]*# $"
 
 
@@ -118,11 +120,26 @@ class Session:
 
     def __init__(self, work, name, arguments, pictures):
         self.computer = Computer(work, name, arguments, pictures)
+        if IS_ENCRYPTED:
+            unlock(self.computer, False)
 
     def __enter__(self):
         try:
-            self.computer.expect("login: ")
-            self.computer.type("root\n")
+            if IS_ENCRYPTED:
+                # The desktop may come first.
+                self.computer.expect("login: ")
+                self.computer.key("ctrl-alt-f1")
+                time.sleep(1)
+                self.computer.type("bob\n")
+                self.computer.expect("assword: ")
+                self.computer.type("secret\n")
+                self.computer.expect(r"\$ ")
+                self.computer.type("sudo -s\n")
+                self.computer.expect("assword")
+                self.computer.type("secret\n")
+            else:
+                self.computer.expect("login: ")
+                self.computer.type("root\n")
             self.computer.expect(PROMPT)
             self.run("loadkeys us")
         except Failed:
@@ -199,7 +216,7 @@ def good(server, start):
         run("pkg versions", f"\n{old}\n{new}  runs now\n")
         run("cat /etc/motd /etc/ristux/added.conf /etc/hosts", "This is the new one\nadded\nown\n")
         run("hello; pkg info base-files; pkg verify | grep -vc right", f"good day\n(.*\n)*version: {new}(.*\n)*0\n")
-        run("cat /boot/grub/grubenv | head -4", f"saved={old}\n")
+        run("cat /boot/grub/grubenv | head -5", f"saved={old}\n")
         for _ in range(30):
             if (session.computer.text().count("trial-gone")) > 2:
                 break

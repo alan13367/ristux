@@ -1,3 +1,4 @@
+pub mod aes;
 pub mod apic;
 pub mod fpu;
 pub mod gdt;

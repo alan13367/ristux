@@ -6,8 +6,9 @@ use crate::security::sandbox::{self, SandboxId};
 use alloc::{collections::VecDeque, vec::Vec};
 
 use super::{
-    ICMP_ECHO_REPLY, Ipv4Addr, SocketAddress,
-    interface::{Packet, USUAL_HOPS},
+    ICMP_ECHO_REPLY, ICMP_V6_ECHO_REPLY,
+    address::{IpAddr, Ipv4Addr, Place, SocketAddress},
+    packet::Packet,
     socket::SocketError,
     unused_port,
 };
@@ -32,15 +33,45 @@ pub enum Kind {
 
 pub struct Message {
     pub from: SocketAddress,
+    /// What was known about it besides its data.
+    pub about: About,
+    pub payload: Vec<u8>,
+}
+
+/// How a message arrived.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct About {
+    pub to: IpAddr,
+    /// The own address of IPv4 to answer from, which is another one if everybody was meant.
+    pub answers_from: Ipv4Addr,
+    /// The number of the card that it came through. This computer itself is 1.
+    pub card: u16,
     /// How many more routers it could have passed.
     pub hops: u8,
-    pub payload: Vec<u8>,
+    pub class: u8,
+}
+
+/// How to send messages. `Option` is for what one message can have different from the others.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Manner {
+    pub from: Option<IpAddr>,
+    pub card: Option<u16>,
+    pub hops: Option<u8>,
+    /// The same for what a whole group hears.
+    pub group_hops: Option<u8>,
+    pub class: Option<u8>,
+    /// Rather fail than send a message in several pieces.
+    pub is_whole: bool,
 }
 
 struct Socket {
     kind: Kind,
     /// Without an address it is for all, and port 0 means that it has none yet.
     local: SocketAddress,
+    /// The program speaks of addresses of IPv6. Those of IPv4 are among them, unless it does not
+    /// want that.
+    is_v6: bool,
+    is_v6_only: bool,
     /// The only one to receive from, and the usual one to send to.
     remote: Option<SocketAddress>,
     inbox: VecDeque<Message>,
@@ -48,28 +79,35 @@ struct Socket {
     can_share: bool,
     /// The user whose sockets may all have the same port, if this one takes part in that.
     team: Option<u32>,
-    /// How many routers its messages may pass.
-    hops: u8,
-    /// Whether the program wants to know this of the messages that it receives.
-    tells_hops: bool,
+    /// How to send, unless a message says something else.
+    manner: Manner,
+    /// Somebody said that a message did not arrive.
+    error: Option<SocketError>,
     event: Event,
     /// Where the program is that opened it.
     sandbox: Option<SandboxId>,
 }
 
 impl Socket {
-    fn accepts(&self, from: SocketAddress, to: SocketAddress) -> bool {
-        self.local.overlaps(to) && self.remote.is_none_or(|remote| remote == from)
+    fn place(&self) -> Place {
+        Place {
+            address: self.local,
+            is_v6_only: self.is_v6_only,
+        }
     }
 
-    fn receive(&mut self, from: SocketAddress, hops: u8, payload: &[u8]) {
+    fn accepts(&self, from: SocketAddress, to: SocketAddress) -> bool {
+        self.place().has(to) && self.remote.is_none_or(|remote| remote == from)
+    }
+
+    fn receive(&mut self, from: SocketAddress, about: About, payload: &[u8]) {
         let cost = MESSAGE_COST + payload.len();
         // Too many are lost, as everybody who uses UDP has to expect.
         if self.used + cost <= CAPACITY && self.inbox.try_reserve(1).is_ok() {
             self.used += cost;
             self.inbox.push_back(Message {
                 from,
-                hops,
+                about,
                 payload: Vec::from(payload),
             });
             sched::notify(self.event);
@@ -88,7 +126,7 @@ impl Datagrams {
         }
     }
 
-    pub fn open(&mut self, kind: Kind, sandbox: Option<SandboxId>) -> Result<usize> {
+    pub fn open(&mut self, kind: Kind, is_v6: bool, sandbox: Option<SandboxId>) -> Result<usize> {
         let id = match self.sockets.iter().position(Option::is_none) {
             Some(id) => id,
             None => {
@@ -101,14 +139,20 @@ impl Datagrams {
         };
         self.sockets[id] = Some(Socket {
             kind,
-            local: SocketAddress::NONE,
+            local: match is_v6 {
+                true => SocketAddress::NONE_V6,
+                false => SocketAddress::NONE,
+            },
+            is_v6,
+            // The messages of ICMP are not the same for both.
+            is_v6_only: is_v6 && kind != Kind::Udp,
             remote: None,
             inbox: VecDeque::new(),
             used: 0,
             can_share: false,
             team: None,
-            hops: USUAL_HOPS,
-            tells_hops: false,
+            manner: Manner::default(),
+            error: None,
             event: Event::Special(crate::fs::special::new_id()),
             sandbox,
         });
@@ -166,23 +210,49 @@ impl Datagrams {
         Ok(self.get(id)?.can_share)
     }
 
-    /// How many routers the messages of a socket may pass.
-    pub fn hops(&self, id: usize) -> Result<u8> {
-        Ok(self.get(id)?.hops)
+    pub fn is_v6(&self, id: usize) -> bool {
+        self.get(id).is_ok_and(|socket| socket.is_v6)
     }
 
-    pub fn set_hops(&mut self, id: usize, hops: u8) -> Result<()> {
-        self.get_mut(id)?.hops = hops;
+    pub fn is_v6_only(&self, id: usize) -> bool {
+        self.get(id).is_ok_and(|socket| socket.is_v6_only)
+    }
+
+    /// Whether `::` is without the addresses of IPv4. This has to be clear before the socket has a
+    /// port.
+    pub fn set_v6_only(&mut self, id: usize, is_v6_only: bool) -> Result<()> {
+        let socket = self.get_mut(id)?;
+        if socket.local.port != 0 || !socket.is_v6 || socket.kind != Kind::Udp {
+            return Err(SocketError::Invalid);
+        }
+        socket.is_v6_only = is_v6_only;
         Ok(())
     }
 
-    pub fn tells_hops(&self, id: usize) -> Result<bool> {
-        Ok(self.get(id)?.tells_hops)
+    /// How a socket sends its messages.
+    pub fn manner(&self, id: usize) -> Result<Manner> {
+        Ok(self.get(id)?.manner)
     }
 
-    pub fn set_tells_hops(&mut self, id: usize, tells_hops: bool) -> Result<()> {
-        self.get_mut(id)?.tells_hops = tells_hops;
+    pub fn change_manner(&mut self, id: usize, change: impl FnOnce(&mut Manner)) -> Result<()> {
+        change(&mut self.get_mut(id)?.manner);
         Ok(())
+    }
+
+    /// Forgets the error that it returns.
+    pub fn take_error(&mut self, id: usize) -> Option<SocketError> {
+        self.get_mut(id).ok()?.error.take()
+    }
+
+    /// Somebody says that a message did not arrive. Only a program that has chosen the other end
+    /// can know what is meant.
+    pub fn fail(&mut self, local: SocketAddress, remote: SocketAddress, error: SocketError) {
+        for socket in self.sockets.iter_mut().flatten() {
+            if socket.kind == Kind::Udp && socket.local == local && socket.remote == Some(remote) {
+                socket.error = Some(error);
+                sched::notify(socket.event);
+            }
+        }
     }
 
     pub fn set_team(&mut self, id: usize, owner: Option<u32>) -> Result<()> {
@@ -201,6 +271,10 @@ impl Datagrams {
             Ok(socket) if is_chosen => (socket.can_share, socket.team),
             _ => (false, None),
         };
+        let place = Place {
+            address,
+            is_v6_only: self.is_v6_only(own),
+        };
         let kind = self.get(own).map(|socket| socket.kind);
         let sandbox = self.get(own).map(|socket| socket.sandbox);
         let sockets = self.sockets.iter().enumerate();
@@ -208,7 +282,7 @@ impl Datagrams {
             other.as_ref().is_some_and(|other| {
                 Ok(other.kind) == kind
                     && other.local.port == address.port
-                    && other.local.overlaps(address)
+                    && other.place().overlaps(place)
                     && (team.is_none() || other.team != team)
                     && !(can_share && other.can_share && sandbox == Ok(other.sandbox))
             })
@@ -231,13 +305,14 @@ impl Datagrams {
         Ok(())
     }
 
+    /// Receives from everybody again.
+    pub fn disconnect(&mut self, id: usize) -> Result<()> {
+        self.get_mut(id)?.remote = None;
+        Ok(())
+    }
+
     /// Chooses the other end. `source` is the address of this computer that reaches it.
-    pub fn connect(
-        &mut self,
-        id: usize,
-        source: Ipv4Addr,
-        mut remote: SocketAddress,
-    ) -> Result<()> {
+    pub fn connect(&mut self, id: usize, source: IpAddr, mut remote: SocketAddress) -> Result<()> {
         self.ensure_port(id)?;
         let socket = self.get_mut(id)?;
         if socket.kind != Kind::Udp {
@@ -267,6 +342,9 @@ impl Datagrams {
         read: impl FnOnce(&Message) -> T,
     ) -> Result<T> {
         let socket = self.get_mut(id)?;
+        if let Some(error) = socket.error.take() {
+            return Err(error);
+        }
         let message = socket.inbox.front().ok_or(SocketError::WouldBlock)?;
         let result = read(message);
         if !peeks {
@@ -284,28 +362,31 @@ impl Datagrams {
 
     pub fn poll(&self, id: usize) -> PollReady {
         PollReady {
-            read: self.get(id).is_ok_and(|socket| !socket.inbox.is_empty()),
+            read: self
+                .get(id)
+                .is_ok_and(|socket| !socket.inbox.is_empty() || socket.error.is_some()),
             write: true,
+            error: self.get(id).is_ok_and(|socket| socket.error.is_some()),
             ..PollReady::default()
         }
     }
 
     /// Gives a UDP message to the socket that fits best, or to all if it is for all.
-    /// `is_local` says that it comes from this computer.
+    /// `is_local` says that it comes from this computer. Returns whether there was one.
     pub fn receive_udp(
         &mut self,
         from: SocketAddress,
         to: SocketAddress,
         is_for_all: bool,
         is_local: bool,
-        hops: u8,
+        about: About,
         payload: &[u8],
-    ) {
+    ) -> bool {
         let senders: Vec<_> = self
             .sockets
             .iter()
             .flatten()
-            .filter(|socket| is_local && socket.kind == Kind::Udp && socket.local.overlaps(from))
+            .filter(|socket| is_local && socket.kind == Kind::Udp && socket.place().has(from))
             .map(|socket| socket.sandbox)
             .collect();
         let is_allowed = |own| match is_local {
@@ -321,11 +402,13 @@ impl Datagrams {
             .filter(|(_, socket)| is_allowed(socket.sandbox));
         if is_for_all {
             for (_, socket) in fitting {
-                if socket.remote.is_none_or(|remote| remote == from) {
-                    socket.receive(from, hops, payload);
+                let has_kind = socket.is_v6 == from.ip.is_v6() || !socket.is_v6_only;
+                let can_hear = has_kind && (socket.is_v6 || !from.ip.is_v6());
+                if can_hear && socket.remote.is_none_or(|remote| remote == from) {
+                    socket.receive(from, about, payload);
                 }
             }
-            return;
+            return true;
         }
         let best = fitting
             .filter(|(_, socket)| socket.accepts(from, to))
@@ -334,19 +417,29 @@ impl Datagrams {
                 // Those of a team are chosen by who sends.
                 (socket.remote.is_some(), is_exact, super::turn(*id, from))
             });
-        if let Some((_, socket)) = best {
-            socket.receive(from, hops, payload);
-        }
+        let Some((_, socket)) = best else {
+            return false;
+        };
+        socket.receive(from, about, payload);
+        true
     }
 
-    pub fn receive_icmp(&mut self, packet: &Packet, message: &[u8]) {
+    pub fn receive_icmp(&mut self, packet: &Packet, about: About, message: &[u8]) {
         let from = SocketAddress {
             ip: packet.from,
             port: 0,
         };
+        let is_v6 = packet.from.is_v6();
+        let answer = if is_v6 {
+            ICMP_V6_ECHO_REPLY
+        } else {
+            ICMP_ECHO_REPLY
+        };
         // Kind, code, checksum, and the number that the question had.
         let answered = match *message {
-            [ICMP_ECHO_REPLY, 0, _, _, high, low, ..] => Some(u16::from_be_bytes([high, low])),
+            [kind, 0, _, _, high, low, ..] if kind == answer => {
+                Some(u16::from_be_bytes([high, low]))
+            }
             _ => None,
         };
         for socket in self.sockets.iter_mut().flatten() {
@@ -354,14 +447,13 @@ impl Datagrams {
                 ip: packet.to,
                 port: socket.local.port,
             };
-            if !socket.accepts(from, to) {
+            let is_for_all = packet.to.is_group();
+            if socket.is_v6 != is_v6 || !is_for_all && !socket.accepts(from, to) {
                 continue;
             }
             match socket.kind {
-                Kind::Ping if answered == Some(to.port) => {
-                    socket.receive(from, packet.hops, message)
-                }
-                Kind::RawIcmp => socket.receive(from, packet.hops, &packet.raw_icmp(message)),
+                Kind::Ping if answered == Some(to.port) => socket.receive(from, about, message),
+                Kind::RawIcmp => socket.receive(from, about, &packet.raw_icmp(message)),
                 _ => {}
             }
         }

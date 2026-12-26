@@ -18,6 +18,7 @@ pulldown-cmark = { version = "0.13", default-features = false }
 rustc-demangle = "0.1"
 ristux-fat = { path = "../fat" }
 ristux-http = { path = "http" }
+ristux-luks = { path = "luks" }
 ristux-regex = { path = "regex" }
 ristux-volumes = { path = "volumes" }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -36,4 +37,4 @@ strip = true
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("ristux"))'] }
 
 [workspace]
-members = ["assembler", "desktop", "drawing", "git", "http", "pty", "regex", "settings", "shell", "ssh", "terminal", "tmux", "toolkit", "volumes", "window"]
+members = ["assembler", "desktop", "drawing", "git", "http", "luks", "pty", "regex", "settings", "shell", "ssh", "terminal", "tmux", "toolkit", "volumes", "window"]

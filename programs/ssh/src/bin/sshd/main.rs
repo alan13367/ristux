@@ -18,8 +18,11 @@ use std::{
     env,
     fs::File,
     io::{self, PipeReader, Read},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    os::{fd::OwnedFd, unix::process::CommandExt},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::process::CommandExt,
+    },
     process::{Child, Command, ExitCode, Stdio},
 };
 
@@ -97,7 +100,7 @@ impl Server {
         let same = self
             .starts
             .iter()
-            .filter(|start| start.from == from.ip())
+            .filter(|start| start.from == household(from.ip()))
             .count();
         if self.starts.len() >= self.settings.most_starts || same >= MOST_STARTS_FROM_ONE {
             eprintln!("drop connection from {from}: too many are waiting");
@@ -117,7 +120,7 @@ impl Server {
             .stdout(Stdio::from(OwnedFd::from(theirs)))
             .spawn()?;
         self.children.insert(child.id(), child);
-        let from = from.ip();
+        let from = household(from.ip());
         self.starts.push(Start { from, notice });
         Ok(())
     }
@@ -161,9 +164,61 @@ impl Server {
     }
 }
 
+/// A socket for one address. One for all addresses of IPv6 leaves those of IPv4 to another one,
+/// so that everybody has the address that they really have.
+fn listen_at(place: SocketAddr) -> io::Result<TcpListener> {
+    let SocketAddr::V6(place) = place else {
+        return TcpListener::bind(place);
+    };
+    const BACKLOG: i32 = 128;
+    let check = |result: i32| match result {
+        -1 => Err(io::Error::last_os_error()),
+        result => Ok(result),
+    };
+    // SAFETY: nobody else has the new descriptor, and the pointers and sizes belong to values
+    // that live until the calls end.
+    unsafe {
+        let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+        let fd = OwnedFd::from_raw_fd(check(libc::socket(libc::AF_INET6, kind, 0))?);
+        for (level, name) in [
+            (libc::SOL_SOCKET, libc::SO_REUSEADDR),
+            (libc::IPPROTO_IPV6, libc::IPV6_V6ONLY),
+        ] {
+            let on = 1_i32;
+            let size = size_of_val(&on) as libc::socklen_t;
+            let value = (&raw const on).cast();
+            check(libc::setsockopt(fd.as_raw_fd(), level, name, value, size))?;
+        }
+        let mut address: libc::sockaddr_in6 = std::mem::zeroed();
+        address.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+        address.sin6_port = place.port().to_be();
+        address.sin6_addr.s6_addr = place.ip().octets();
+        address.sin6_scope_id = place.scope_id();
+        let size = size_of_val(&address) as libc::socklen_t;
+        check(libc::bind(
+            fd.as_raw_fd(),
+            (&raw const address).cast(),
+            size,
+        ))?;
+        check(libc::listen(fd.as_raw_fd(), BACKLOG))?;
+        Ok(fd.into())
+    }
+}
+
+/// Whoever has one address of IPv6 usually has all with the same first half.
+fn household(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() >> 64 << 64).into(),
+        ip => ip,
+    }
+}
+
 fn listen(settings: &Settings) -> Result<Vec<TcpListener>, String> {
     let mut places = Vec::new();
-    let everywhere = [(IpAddr::V4(Ipv4Addr::UNSPECIFIED), None)];
+    let everywhere = [
+        (IpAddr::V4(Ipv4Addr::UNSPECIFIED), None),
+        (IpAddr::V6(Ipv6Addr::UNSPECIFIED), None),
+    ];
     let addresses = if settings.addresses.is_empty() {
         &everywhere[..]
     } else {
@@ -182,7 +237,7 @@ fn listen(settings: &Settings) -> Result<Vec<TcpListener>, String> {
     }
     let mut listeners = Vec::new();
     for place in places {
-        let listener = TcpListener::bind(place).and_then(|listener| {
+        let listener = listen_at(place).and_then(|listener| {
             listener.set_nonblocking(true)?;
             Ok(listener)
         });

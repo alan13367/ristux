@@ -71,6 +71,8 @@ pub struct Options {
     pub remote: Vec<Forward>,
     pub needs_forwards: bool,
     pub others_can_use: bool,
+    /// Whether only IPv6 is allowed, or only IPv4.
+    pub wants_v6: Option<bool>,
     pub direct: Option<(String, u16)>,
     pub proxy: Option<String>,
 }
@@ -100,6 +102,7 @@ pub struct Arguments {
     is_quiet: bool,
     verbose: u8,
     others_can_use: bool,
+    wants_v6: Option<bool>,
     direct: Option<String>,
     pub only_shows: bool,
     pub shows_version: bool,
@@ -167,8 +170,10 @@ impl Arguments {
             'V' => self.shows_version = true,
             'G' => self.only_shows = true,
             'g' => self.others_can_use = true,
+            '4' => self.wants_v6 = Some(false),
+            '6' => self.wants_v6 = Some(true),
             // There is nothing to turn on or off for these.
-            '4' | '6' | 'A' | 'a' | 'C' | 'K' | 'k' | 'X' | 'x' | 'Y' | 'y' => {}
+            'A' | 'a' | 'C' | 'K' | 'k' | 'X' | 'x' | 'Y' | 'y' => {}
             _ => return Err(format!("unknown option -- {letter}\n{USAGE}")),
         }
         Ok(())
@@ -382,7 +387,7 @@ pub fn users_name() -> String {
 }
 
 /// Settings of OpenSSH that have no effect here, which is no problem.
-const HARMLESS: &str = " addkeystoagent addressfamily canonicaldomains canonicalizehostname checkhostip \
+const HARMLESS: &str = " addkeystoagent canonicaldomains canonicalizehostname checkhostip \
 ciphers compression controlmaster controlpath controlpersist enableescapecommandline forwardagent \
 forwardx11 forwardx11trusted gssapiauthentication gssapidelegatecredentials hostbasedauthentication \
 hostkeyalgorithms identityagent ipqos kexalgorithms loglevel macs permitlocalcommand localcommand \
@@ -487,6 +492,7 @@ impl Options {
             remote: Vec::new(),
             needs_forwards: false,
             others_can_use: arguments.others_can_use,
+            wants_v6: arguments.wants_v6,
             direct: None,
             proxy: None,
         };
@@ -619,6 +625,15 @@ impl Options {
                     .push(Forward::parse(&line.values, true).ok_or_else(wrong)?),
                 "clearallforwardings" => {}
                 "exitonforwardfailure" => self.needs_forwards = line.is_yes()?,
+                "addressfamily" if self.wants_v6.is_none() => {
+                    self.wants_v6 = match line.value()?.to_lowercase().as_str() {
+                        "any" => None,
+                        "inet" => Some(false),
+                        "inet6" => Some(true),
+                        _ => return Err(wrong()),
+                    };
+                }
+                "addressfamily" => {}
                 "gatewayports" => self.others_can_use |= line.is_yes()?,
                 "requesttty" => {
                     self.terminal = match line.value()?.to_lowercase().as_str() {

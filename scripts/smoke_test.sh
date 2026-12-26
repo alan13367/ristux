@@ -388,7 +388,7 @@ set +e
   sleep 1
   printf 'sendkey ret\n'
   sleep 3
-  for check in "command_check /usr/share/testdata/commands/*.txt" fs_check perm_check tty_check input_check display_check mem_check sys_check net_check sandbox_check filter_check sandbox_command_check linux_check python_check documentation_check \
+  for check in "command_check /usr/share/testdata/commands/*.txt" fs_check perm_check tty_check input_check display_check mem_check sys_check net_check ipv6_check sandbox_check filter_check sandbox_command_check linux_check python_check documentation_check \
     "net_check outside 10.0.2.100 7" proc_check ipc_check std_check "fs_check keep"; do
     # The end of the last one, whose name can be the beginning of this one.
     finished="$(grep -Ec "$CHECK_END" "$SERIAL_LOG" || true)"
@@ -476,7 +476,7 @@ grep -q "userspace CPU(s)" "$SERIAL_LOG"
 grep -q "AP 1 entering scheduler idle loop" "$SERIAL_LOG"
 grep -q "Linux syscall ABI ready" "$SERIAL_LOG"
 grep -Eq "Ext2 mounted (from [^[:space:]]+ )?as / with devfs, procfs, and tmpfs overlays\\." "$SERIAL_LOG"
-grep -q "Networking self-test passed: DHCP, ARP, ICMP, UDP, TCP with losses." "$SERIAL_LOG"
+grep -q "Networking self-test passed: DHCP, ARP, IPv6, ICMP, UDP, TCP with losses." "$SERIAL_LOG"
 grep -Eq "Framebuffer console self-test passed|No linear framebuffer; the console uses VGA text mode" "$SERIAL_LOG"
 grep -q "Console self-test passed\\." "$SERIAL_LOG"
 grep -q "Kernel self-test harness passed" "$SERIAL_LOG"
@@ -597,6 +597,7 @@ grep -Eq "^documentation.sh: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -q "^fs_check: left files for the next start$" "$SERIAL_LOG"
 grep -Eq "^std_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^net_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
+grep -Eq "^ipv6_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^net_check outside: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -q "Kernel self-test harness passed" "$REBOOT_SERIAL_LOG"
 grep -Eq "Ext2 mounted (from [^[:space:]]+ )?as / with devfs, procfs, and tmpfs overlays\\." "$REBOOT_SERIAL_LOG"

@@ -34,8 +34,10 @@ file /bin/tmux_check testdata/tmux.sh
 file /bin/services_check testdata/services.sh
 file /bin/clock_check testdata/clock.sh
 file /bin/ip_check testdata/ip.sh
+file /bin/ipv6_programs_check testdata/ipv6.sh
 file /bin/firewall_check testdata/firewall.sh
 file /bin/volumes_check testdata/volumes.sh
+file /bin/encryption_check testdata/encryption.sh
 file /bin/power_cut_work testdata/power-cuts.sh
 file /bin/edit ../build/userland/edit.elf
 file /bin/vi ../build/userland/edit.elf
@@ -77,6 +79,7 @@ file /bin/input_check ../build/userland/input_check.elf
 file /bin/display_check ../build/userland/display_check.elf
 file /bin/sound_check ../build/userland/sound_check.elf
 file /bin/net_check ../build/userland/net_check.elf
+file /bin/ipv6_check ../build/userland/ipv6_check.elf
 file /bin/mem_check ../build/userland/mem_check.elf
 file /bin/sys_check ../build/userland/sys_check.elf
 file /bin/break_check ../build/userland/break_check.elf
@@ -222,6 +225,7 @@ link /bin/clear tput
 link /bin/reset tput
 file /bin/uptime ../build/programs/out/uptime
 file /bin/ufw ../build/programs/out/ufw
+file /bin/cryptsetup ../build/programs/out/cryptsetup
 file /bin/which ../build/programs/out/which
 file /bin/xxd ../build/programs/out/xxd
 file /bin/command_check ../build/programs/out/command_check

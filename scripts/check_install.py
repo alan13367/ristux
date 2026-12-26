@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Installs Ristux on a virtual computer with keys, as a user would, and starts it.
 
-Usage: check_install.py uefi|beside|bios|cancel|answers|answers-beside MEDIUM [PICTURES]
+Usage: check_install.py uefi|beside|bios|cancel|answers|answers-beside[-encrypted] MEDIUM [PICTURES]
 
 `uefi` starts from the image of a USB stick, with an NVMe disk beside another one. `beside` is the
 same, but the disk has another system, and Ristux goes into the free space after it. `bios` starts
 from the ISO, with a VirtIO disk. `cancel` stops at the last question. `answers` tries the system
 first, and then installs it from there, with a file that has all answers. `answers-beside` is the
-same on the disk of `beside`. With `uefi` and `answers-beside`, the desktop comes first. The other disk, and all of them after `cancel`, must be as before. PICTURES is a directory for pictures of all pages.
+same on the disk of `beside`. With `-encrypted` after any of these, the system is on an encrypted
+partition. With `uefi` and `answers-beside`, the desktop comes first. The other disk, and all of them after `cancel`, must be as before. PICTURES is a directory for pictures of all pages.
 """
 
 import os
@@ -174,7 +175,10 @@ class Computer:
         self.process.wait()
 
 
-def set_up(computer, disk, is_cancelled, is_beside, has_desktop):
+PASSPHRASE = "correct horse"
+
+
+def set_up(computer, disk, is_cancelled, is_beside, has_desktop, is_encrypted):
     computer.expect("Welcome to Ristux")
     computer.picture("1-welcome")
     computer.type("\n")
@@ -208,6 +212,22 @@ def set_up(computer, disk, is_cancelled, is_beside, has_desktop):
     if len(set(re.findall(r"\((?:sd|nvme|vd|sr)\w+\)", page))) != 2:
         raise Failed("the page with the disks has others than the two of the computer")
     computer.picture("4-disk")
+    computer.type("\n")
+    computer.expect("Should the disk be encrypted")
+    if is_encrypted:
+        computer.key("down")
+        computer.type("\nshort\nshort\n")
+        computer.expect("at least 8 characters")
+        computer.key("shift-tab")
+        for _ in range(5):
+            computer.key("backspace")
+        computer.type(f"{PASSPHRASE}\n")
+        computer.type("\n")
+        computer.expect("passphrases are not the same")
+        for _ in range(5):
+            computer.key("backspace")
+        computer.type(PASSPHRASE)
+    computer.picture("4-encryption")
     computer.type("\n")
     computer.expect("Who will use this computer")
     # The answers have to be right before it goes on.
@@ -308,7 +328,7 @@ def use_desktop(computer):
     computer.type("exit\n")
 
 
-def answer(computer, disk, is_beside):
+def answer(computer, disk, is_beside, is_encrypted):
     """Installs without the pages, from a system that has changed since it was started."""
     computer.expect("Welcome to Ristux")
     computer.key("down")
@@ -322,7 +342,8 @@ def answer(computer, disk, is_beside):
     computer.expect(r"alice@.*\$ ")
     how = "beside" if is_beside else "erase"
     answers = ["keyboard=us", "zone=Europe/Madrid", f"disk={disk}", f"{how}=sdz", "user=bob", "host=ristux",
-               "password=secret", *([] if is_beside else ["start=terminal"]), "then=poweroff"]
+               "password=secret", *([] if is_beside else ["start=terminal"]),
+               *([f"'passphrase={PASSPHRASE}'"] if is_encrypted else []), "then=poweroff"]
     computer.type(f"printf '%s\\n' {' '.join(answers)} | tee answers\n")
     computer.expect(r"then=poweroff\n")
     computer.type("sudo ristux-setup --answers answers\n")
@@ -340,6 +361,17 @@ def answer(computer, disk, is_beside):
     computer.expect("Copying the system")
     computer.expect("Ristux is installed on")
     computer.wait_for_end()
+
+
+def unlock(computer, pictures):
+    """Opens the encrypted disk at the start."""
+    computer.expect("Passphrase: ")
+    if pictures:
+        computer.type("wrong\n")
+        computer.expect("This is not right")
+        computer.expect("Passphrase: ")
+        computer.picture("9-passphrase")
+    computer.type(f"{PASSPHRASE}\n")
 
 
 def log_in(computer, password="secret"):
@@ -375,9 +407,11 @@ def check_boot_menu(computer, own):
     computer.expect(r"\$ ")
 
 
-def use(work, arguments, is_uefi, is_beside, has_desktop, pictures):
+def use(work, arguments, is_uefi, is_beside, has_desktop, is_encrypted, pictures):
     computer = Computer(work, "first", arguments, pictures)
     try:
+        if is_encrypted:
+            unlock(computer, True)
         if has_desktop:
             use_desktop(computer)
         log_in(computer, "wrong")
@@ -399,6 +433,11 @@ def use(work, arguments, is_uefi, is_beside, has_desktop, pictures):
         computer.expect("assword")
         computer.type("secret\n")
         computer.expect("\n0\n")
+        if is_encrypted:
+            computer.type("lsblk -o NAME,TYPE,MOUNTPOINT\n")
+            computer.expect("part +/boot\n.*part *\n.*root *crypt /\n")
+            computer.type("ls /boot /boot/system/*/boot\n")
+            computer.expect("grub.*system\n(.*\n)*initrd.bin.*ristux.elf\n")
         if is_uefi:
             # The firmware has used the new entry.
             computer.type("sudo efibootmgr\n")
@@ -417,6 +456,8 @@ def use(work, arguments, is_uefi, is_beside, has_desktop, pictures):
         computer.stop()
     computer = Computer(work, "second", arguments, None)
     try:
+        if is_encrypted:
+            unlock(computer, False)
         if has_desktop:
             computer.expect("login: ")
             computer.key("ctrl-alt-f1")
@@ -439,8 +480,10 @@ def use(work, arguments, is_uefi, is_beside, has_desktop, pictures):
         computer.stop()
 
 
-def check_files(disk):
+def check_files(disk, is_encrypted):
     """Looks for mistakes in the file system, if this computer has a tool for it."""
+    if is_encrypted:
+        check_secrecy(disk)
     tool = os.environ.get("E2FSCK") or shutil.which("e2fsck")
     if not tool:
         print("e2fsck was not found; the file system was not checked", file=sys.stderr)
@@ -449,18 +492,34 @@ def check_files(disk):
         file.seek(1024)
         table = file.read(128 * 128)
     entries = [table[start : start + 128] for start in range(0, len(table), 128)]
-    root = next(entry for entry in entries if "Ristux root".encode("utf-16-le") in entry)
+    name = "Ristux boot" if is_encrypted else "Ristux root"
+    root = next(entry for entry in entries if name.encode("utf-16-le") in entry)
     offset = int.from_bytes(root[32:40], "little") * SECTOR
     result = subprocess.run([tool, "-fn", f"{disk}?offset={offset}"], capture_output=True, text=True)
     if result.returncode != 0:
         raise Failed(f"e2fsck: {result.stdout}{result.stderr}")
 
 
+def check_secrecy(disk):
+    """Nothing that is in every system may be readable, except for what GRUB needs."""
+    before = b""
+    with open(disk, "rb") as file:
+        for _ in range(4096):
+            data = file.read(1 << 20)
+            if not data:
+                break
+            for text in (b"root:x:0:0:", b"This program is free software", b"/home/bob", PASSPHRASE.encode()):
+                if text in before + data:
+                    raise Failed(f"{text} can be read on the encrypted disk")
+            before = data[-64:]
+
+
 def main():
     modes = ("uefi", "beside", "bios", "cancel", "answers", "answers-beside")
-    if len(sys.argv) not in (3, 4) or sys.argv[1] not in modes:
+    if len(sys.argv) not in (3, 4) or sys.argv[1].removesuffix("-encrypted") not in modes:
         sys.exit(__doc__)
-    mode, medium = sys.argv[1], pathlib.Path(sys.argv[2]).resolve()
+    is_encrypted = sys.argv[1].endswith("-encrypted")
+    mode, medium = sys.argv[1].removesuffix("-encrypted"), pathlib.Path(sys.argv[2]).resolve()
     pictures = pathlib.Path(sys.argv[3]).resolve() if len(sys.argv) == 4 else None
     if pictures:
         pictures.mkdir(parents=True, exist_ok=True)
@@ -501,21 +560,23 @@ def main():
         computer = Computer(work, "setup", [*always, *disks, *start], pictures)
         try:
             if mode.startswith("answers"):
-                answer(computer, name, is_beside)
+                answer(computer, name, is_beside, is_encrypted)
             else:
-                set_up(computer, name, mode == "cancel", is_beside, has_desktop)
+                set_up(computer, name, mode == "cancel", is_beside, has_desktop, is_encrypted)
         finally:
             computer.stop()
         if mode != "cancel":
-            use(work, [*always, *disks], mode != "bios", is_beside, has_desktop, pictures)
-            check_files(disk)
+            use(work, [*always, *disks], mode != "bios", is_beside, has_desktop, is_encrypted, pictures)
+            check_files(disk, is_encrypted)
+            if kept := os.environ.get("RISTUX_KEEP_DISK"):
+                shutil.move(disk, kept)
         if is_beside and others(disk) != before:
             raise Failed("the other system on the disk has changed")
         for path in (other, disk) if mode == "cancel" else (other,):
             with open(path, "rb") as file:
                 if file.read(len(precious)) != precious or any(file.read(64 << 20)):
                     raise Failed(f"{path.name}: a disk that nobody chose has changed")
-    print(f"check_install: {mode} passed")
+    print(f"check_install: {sys.argv[1]} passed")
 
 
 if __name__ == "__main__":

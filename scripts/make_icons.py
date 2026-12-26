@@ -20,7 +20,7 @@ calendar check chevron-down chevron-left chevron-right chevron-up circle-check c
 download ellipsis ellipsis-vertical ethernet-port external-link eye eye-off file file-code file-text film
 folder folder-open folder-plus globe hard-drive house image info keyboard languages layout-grid list lock
 log-out maximize memory-stick menu minimize minus monitor moon mouse music package palette panel-bottom
-pencil plus power refresh-cw rotate-cw scissors search settings sparkles square-terminal star sun terminal
+pencil plus power refresh-cw rotate-cw scissors search settings shield sparkles square-terminal star sun terminal
 trash-2 triangle-alert usb user users volume volume-1 volume-2 volume-x wifi wifi-off x
 """.split()
 

@@ -1389,7 +1389,7 @@ fn check_network(checks: &mut Checks) {
     checks.is(
         "the name of this computer",
         find("localhost").ok(),
-        Some(vec!["127.0.0.1:80".into()]),
+        Some(vec!["[::1]:80".into(), "127.0.0.1:80".into()]),
     );
     checks.is(
         "an address as a name",

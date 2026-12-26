@@ -51,6 +51,14 @@ have holes, and directories grow and move. An open file is tied to its inode, no
 - **Volumes that are pulled out** give errors. `umount -l` takes away their path at once, and they
   end when nobody has a file there any more.
 
+- **Encrypted disks.** `storage/encrypted.rs` shows a part of a disk as another one, `/dev/dm-N`,
+  and encrypts what goes through it with AES-256-XTS, for which the processor needs instructions of
+  its own. The kernel knows nothing else about it. Passphrases, and how the header of the disk keeps
+  the key, are the business of programs: the crate `programs/luks` has the format of Linux, LUKS2, so
+  each system opens the disks of the other one. Its commands are those of `cryptsetup`. In QEMU,
+  reading is about a quarter slower than without. Encryption protects a disk that somebody takes
+  away, but not from somebody who changes it and brings it back.
+
 `fs_check` tests files on the disk and in memory, and `fat_check` those on FAT and exFAT. The tests of
 `fat/` compare a volume with a model through many changes, cut the power at any time, and repair
 random damage. They run on the host with `cargo test`, like those of `terminal/`.
@@ -122,10 +130,14 @@ mix of `fork`, pipes, signals, and file work for an hour, on as many CPUs as the
 
 ## Start, clock, and errors
 
-- **Boot options** that the kernel reads are `root=`, `init=PATH` for the first program, and
-  `panic=SECONDS`. With the last one, the computer restarts that long after an error of the kernel, or
+- **Boot options** that the kernel reads are `root=`, `init=PATH` for the first program,
+  `rdinit=PATH`, and `panic=SECONDS`. With the last one, the computer restarts that long after an error of the kernel, or
   after `init` ended, which counts as one. A new version of the system starts like this once
   ([updates.md](updates.md)). Without it, the error stays on the screen.
+- **A system on an encrypted disk** starts with `rdinit=/bin/unlock`. Then the kernel mounts nothing,
+  and starts this program from the few files that the boot loader has brought. It asks for the
+  passphrase, opens the disk, mounts the system at `/`, which replaces those files, and becomes the
+  program in `init=`.
 - **The clock** starts with the one of the hardware, but never before the month in which this kernel
   was made, because an empty battery says something from long ago. `adjtimex` moves it slowly, by at
   most 0.5 ms in a second, so programs never see a time twice. `timedatectl` has the service that
@@ -146,6 +158,21 @@ congestion control. It frees closed connections and refuses those that nobody ac
 the background, notices the cable, and renews the address. Drivers only pass frames on, and never
 invent answers. A thread of the kernel does the work when the card interrupts, or when something is
 due.
+
+**IPv4 and IPv6** share everything but their headers. `IpAddr` (`net/address.rs`) is either of them,
+`net/packet.rs` reads and writes both, and `net/parcels.rs` puts split packets together again. A
+socket for `::` also gets what comes with IPv4, unless the program sets `IPV6_V6ONLY`. A card has
+any number of addresses (`net/interface.rs`), and `net/routes.rs` holds the table of routes: the
+longest prefix decides, then the cost, and a card without its cable comes last.
+
+With IPv6, each card first gives itself an address for its own network (`fe80::`), and asks for
+routers. `net/discovery.rs` reads what they announce: networks, routes, the size of packets, and who
+looks up names. From each network the card makes one address, which stays the same there but tells
+nobody which computer it is in other networks: it is computed from the network and 32 secret bytes,
+which `init` keeps in `/var/lib/network/secret` (RFC 7217). Before an address is used, the card asks
+whether somebody else has it. The address `fe80::1` can exist in the network of every card, so inside
+the kernel the number of the card is part of such an address (`IpAddr::on_card`), and programs see it
+as `sin6_scope_id`. A way on which only smaller packets fit is remembered for ten minutes.
 
 **The firewall** decides who may begin to talk to this computer (`net/firewall.rs`). Answers to what
 programs here have asked always arrive, for UDP for three minutes, and so does everything within the
@@ -181,5 +208,5 @@ first three.
 | Other volumes | Only the volume with the system gets a journal by itself. Others have one after `mkfs.ext3`. After a power cut, those without can have lost blocks, and need `fsck.ext2`. ext4 and NTFS cannot be read. |
 | Signals | No real-time signals. |
 | Debugging | No `ptrace`, and no log of the kernel that programs can read. |
-| Network | No IPv6. Split packets are ignored. TCP has no selective acknowledgments or keep-alive. |
+| Network | No DHCPv6, no groups that programs join, and packets are not passed on to others. TCP has no selective acknowledgments or keep-alive. |
 | Processor features | No AVX-512, and no control of speed or temperature. |

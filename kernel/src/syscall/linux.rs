@@ -12,6 +12,7 @@ mod files;
 mod filters;
 mod input;
 mod interfaces;
+mod internet;
 mod netlink;
 mod rights;
 mod sandboxes;
@@ -294,6 +295,8 @@ pub const NR_sandbox_layer: u64 = 4103;
 pub const NR_sandbox_record: u64 = 4104;
 pub const NR_sandbox_root: u64 = 4105;
 pub const NR_firewall: u64 = 4106;
+pub const NR_encrypted_open: u64 = 4107;
+pub const NR_encrypted_close: u64 = 4108;
 
 /// `siginfo_t`.
 const SIGINFO_SIZE: usize = 128;
@@ -330,6 +333,7 @@ const EBUSY: i64 = -16;
 const ETXTBSY: i64 = -26;
 const EXDEV: i64 = -18;
 const ENODEV: i64 = -19;
+const ENOTBLK: i64 = -15;
 const EFBIG: i64 = -27;
 const ESPIPE: i64 = -29;
 const EROFS: i64 = -30;
@@ -614,6 +618,10 @@ extern "C" fn linux_syscall_dispatch_frame(frame: &mut TrapFrame) {
         NR_sandbox_layer => sandboxes::layer(a0 as usize, a1 as usize, a2 as usize),
         NR_sandbox_record => sandboxes::record(a0 as usize),
         NR_sandbox_root => sandboxes::root(a0 as usize, a1 as usize),
+        NR_encrypted_open => {
+            files::encrypted_open(a0 as usize, [a1, a2, a3], a4 as usize, a5 as usize)
+        }
+        NR_encrypted_close => files::encrypted_close(a0 as usize),
         NR_firewall => sockets::firewall(a0 as usize, a1 as usize),
         NR_sandbox_enter => sandboxes::enter(a0 as usize),
         NR_sandbox_end => sandboxes::end(a0 as usize),

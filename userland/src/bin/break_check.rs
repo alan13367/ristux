@@ -25,7 +25,7 @@ const SIGKILL: u8 = 9;
 const PATIENCE: u64 = 120_000;
 
 /// The programs, with those first that notice most calls soon.
-const PROGRAMS: [&[&str]; 10] = [
+const PROGRAMS: [&[&str]; 11] = [
     &["sys_check", "-f"],
     &["filter_check"],
     &["fs_check"],
@@ -37,6 +37,8 @@ const PROGRAMS: [&[&str]; 10] = [
     &["sandbox_check"],
     // The rest of it needs a network card.
     &["net_check", "firewall"],
+    // An empty disk, which `quick_fixture.sh` adds.
+    &["disk_check", "-", "vdb"],
 ];
 
 fn start(args: &[&str], number: usize, output: [i32; 2]) -> isize {

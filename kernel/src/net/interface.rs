@@ -1,24 +1,22 @@
-//! One network card with its address, and the way of packets to other computers.
+//! One network card with its addresses, and the way of packets to other computers nearby.
 
 use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 
-use super::{Card, EthernetFrame, Ipv4Addr, MacAddr, Traffic, random_u32, tcp::segment::Segment};
+use super::{
+    Card, EthernetFrame, MacAddr, Traffic,
+    address::{Block, IpAddr, Ipv4Addr, Ipv6Addr, mask},
+    discovery::{self, Message},
+    packet::{Content, MTU, Packet, Parsed, SMALLEST_MTU},
+    parcels::Parcels,
+    random_u32,
+};
 
 const ETHERTYPE_IPV4: u16 = 0x0800;
+const ETHERTYPE_IPV6: u16 = 0x86dd;
 const ETHERTYPE_ARP: u16 = 0x0806;
 const ARP_REQUEST: u16 = 1;
 const ARP_REPLY: u16 = 2;
 const ARP_LEN: usize = 28;
-const ICMP: u8 = 1;
-const TCP: u8 = 6;
-const UDP: u8 = 17;
-/// How many routers a packet may pass, unless a program wants something else.
-pub const USUAL_HOPS: u8 = 64;
-pub const IP_HEADER: usize = 20;
-const UDP_HEADER: usize = 8;
-/// Largest IP packet in a frame, and largest one at all.
-pub const MTU: usize = 1500;
-pub const MAX_PACKET: usize = u16::MAX as usize;
 
 /// How long a hardware address is used without asking again, and how long at all.
 const FRESH: u64 = 60_000;
@@ -33,90 +31,158 @@ const MAX_WAITING: usize = 64;
 const MAX_OUTGOING: usize = 1024;
 /// How many interrupts may get lost before nobody waits for them any more.
 const MOST_LOST: usize = 3;
+/// How long others have time to say that they have an address already.
+const CLAIM_TIME: u64 = 1000;
+/// Most addresses of a card.
+const MOST_ADDRESSES: usize = 64;
+/// For times: never.
+pub const FOREVER: u64 = u64::MAX;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Packet {
-    pub from: Ipv4Addr,
-    pub to: Ipv4Addr,
-    /// How many more routers it may pass.
-    pub hops: u8,
-    pub content: Content,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Content {
-    /// With its header and checksum.
-    Icmp(Vec<u8>),
-    Tcp(Segment),
-    Udp {
-        from: u16,
-        to: u16,
-        payload: Vec<u8>,
-    },
-}
-
-/// What this computer needs to know to use a network.
+/// Who has set something.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Settings {
-    pub ip: Ipv4Addr,
-    pub mask: Ipv4Addr,
-    pub gateway: Option<Ipv4Addr>,
-    /// The computer that looks up names.
-    pub names: Option<Ipv4Addr>,
+pub enum Origin {
+    /// It follows from something else, or from the card.
+    Kernel,
+    /// Somebody here.
+    Manual,
+    Dhcp,
+    /// A router with IPv6 said so.
+    Router,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Claim {
+    /// Nobody knows yet whether somebody else has it. With the time when that is clear, once the
+    /// others were asked.
+    Asking(Option<u64>),
+    Ready,
+    /// Somebody else has it.
+    Taken,
+}
+
+/// An address of this computer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Own {
+    pub ip: IpAddr,
+    /// How many bits it has in common with the others there.
+    pub prefix: u8,
+    pub origin: Origin,
+    /// Whether these others can be reached without a router.
+    pub has_neighbors: bool,
+    pub claim: Claim,
+    /// Until when it should be used for something new, and at all.
+    pub preferred_until: u64,
+    pub until: u64,
+}
+
+impl Own {
+    pub fn new(ip: IpAddr, prefix: u8, origin: Origin) -> Self {
+        Self {
+            ip,
+            prefix,
+            origin,
+            has_neighbors: true,
+            claim: match ip {
+                IpAddr::V4(_) => Claim::Ready,
+                IpAddr::V6(_) => Claim::Asking(None),
+            },
+            preferred_until: FOREVER,
+            until: FOREVER,
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.claim == Claim::Ready
+    }
+
+    pub fn block(&self) -> Option<Block> {
+        Block::around(self.ip, self.prefix)
+    }
+
+    /// The address that everybody on the network hears.
+    pub fn everybody(&self) -> Option<Ipv4Addr> {
+        let IpAddr::V4(ip) = self.ip else {
+            return None;
+        };
+        // Networks of one or two computers have no such address.
+        if self.prefix > 30 {
+            return None;
+        }
+        let bits = u32::from_be_bytes(ip.0) | !u32::from_be_bytes(mask(self.prefix).0);
+        Some(Ipv4Addr(bits.to_be_bytes()))
+    }
 }
 
 struct Neighbor {
-    ip: Ipv4Addr,
+    ip: IpAddr,
     state: Reach,
     last_asked: u64,
 }
 
 enum Reach {
-    Known { mac: MacAddr, since: u64 },
-    Asking { attempts: u32, waiting: Vec<Packet> },
+    Known {
+        mac: MacAddr,
+        since: u64,
+    },
+    Asking {
+        attempts: u32,
+        waiting: Vec<(Packet, Option<usize>)>,
+    },
 }
 
 pub struct Interface {
     card: Box<dyn Card>,
+    /// What tells the networks of the cards apart. See `Ipv6Addr::card`.
+    number: u16,
     /// Whether it may be used at all.
     is_on: bool,
     /// Whether there was a cable when somebody looked last.
     is_up: bool,
     /// How often in a row a frame was there without an interrupt.
     lost_interrupts: usize,
-    settings: Option<Settings>,
+    own: Vec<Own>,
     neighbors: Vec<Neighbor>,
+    parcels: Parcels,
+    /// Largest packet with IPv6 that everybody there can take.
+    v6_mtu: usize,
     /// Frames for which the card had no room yet.
     outgoing: VecDeque<EthernetFrame>,
     /// Where packets could not be delivered to.
-    unreachable: Vec<Ipv4Addr>,
+    unreachable: Vec<IpAddr>,
     /// An address that may belong to somebody else, and whether it does.
     probe: Option<(Ipv4Addr, bool)>,
-    next_id: u16,
+    next_id: u32,
     pub received: Traffic,
     pub sent: Traffic,
 }
 
 impl Interface {
-    pub fn new(card: Box<dyn Card>) -> Self {
+    pub fn new(card: Box<dyn Card>, number: u16) -> Self {
         Self {
             is_on: true,
             is_up: card.has_link(),
             card,
+            number,
             lost_interrupts: 0,
-            settings: None,
+            own: Vec::new(),
             neighbors: Vec::new(),
+            parcels: Parcels::new(),
+            v6_mtu: MTU,
             outgoing: VecDeque::new(),
             unreachable: Vec::new(),
             probe: None,
-            next_id: 0,
+            next_id: random_u32(),
             received: Traffic::NONE,
             sent: Traffic::NONE,
         }
     }
 
+    pub fn number(&self) -> u16 {
+        self.number
+    }
+
     /// Those that have answered.
-    pub fn known_neighbors(&self) -> Vec<(Ipv4Addr, MacAddr)> {
+    pub fn known_neighbors(&self) -> Vec<(IpAddr, MacAddr)> {
         let neighbors = self.neighbors.iter();
         neighbors
             .filter_map(|neighbor| match neighbor.state {
@@ -144,7 +210,7 @@ impl Interface {
         self.is_on
     }
 
-    /// Turned off, it keeps its address, but nothing goes in or out.
+    /// Turned off, it keeps its addresses, but nothing goes in or out.
     pub fn turn(&mut self, is_on: bool) {
         self.is_on = is_on;
         self.neighbors.clear();
@@ -152,16 +218,66 @@ impl Interface {
         self.check_link();
     }
 
-    pub fn settings(&self) -> Option<Settings> {
-        self.settings
+    /// Largest packet for this network.
+    pub fn mtu(&self, is_v6: bool) -> usize {
+        if is_v6 { self.v6_mtu } else { MTU }
     }
 
-    pub fn configure(&mut self, settings: Option<Settings>) {
-        if self.settings != settings {
-            self.neighbors.clear();
-            self.settings = settings;
-            self.next_id = random_u32() as u16;
+    /// What a router says about it.
+    pub fn set_v6_mtu(&mut self, mtu: usize) {
+        if mtu >= SMALLEST_MTU {
+            self.v6_mtu = mtu.min(MTU);
         }
+    }
+
+    // Addresses
+
+    /// All addresses, also those that cannot be used yet.
+    pub fn addresses(&self) -> &[Own] {
+        &self.own
+    }
+
+    /// The usual address of IPv4.
+    pub fn first_v4(&self) -> Option<(Ipv4Addr, &Own)> {
+        self.own.iter().find_map(|own| match own.ip {
+            IpAddr::V4(ip) => Some((ip, own)),
+            IpAddr::V6(_) => None,
+        })
+    }
+
+    pub fn has(&self, ip: IpAddr) -> bool {
+        self.own.iter().any(|own| own.ip == ip && own.is_ready())
+    }
+
+    /// Adds an address, or changes what is known about one. Returns whether it is new.
+    pub fn add_address(&mut self, new: Own) -> bool {
+        if let Some(old) = self.own.iter_mut().find(|old| old.ip == new.ip) {
+            *old = Own {
+                claim: old.claim,
+                ..new
+            };
+            return false;
+        }
+        let has_room = self.own.len() < MOST_ADDRESSES;
+        if has_room {
+            self.own.push(new);
+        }
+        has_room
+    }
+
+    /// Adds the usual address, which comes first.
+    pub fn add_first(&mut self, new: Own) {
+        self.own.insert(0, new);
+    }
+
+    pub fn remove_addresses(&mut self, mut is_unwanted: impl FnMut(&Own) -> bool) {
+        self.own.retain(|own| !is_unwanted(own));
+        let own = &self.own;
+        // Who was only near because of these addresses is not any more.
+        self.neighbors.retain(|neighbor| {
+            let mut own = own.iter();
+            own.any(|own| own.ip.is_v6() == neighbor.ip.is_v6())
+        });
     }
 
     pub fn neighbor_count(&self) -> usize {
@@ -178,35 +294,114 @@ impl Interface {
         matches!(self.probe.take(), Some((_, true)))
     }
 
+    /// Goes on with the addresses of IPv6 that nobody else may have. Returns those that somebody
+    /// has, once.
+    fn check_claims(&mut self, now: u64) {
+        if !self.is_up {
+            return;
+        }
+        let mut asks_for = Vec::new();
+        for own in &mut self.own {
+            let IpAddr::V6(ip) = own.ip else {
+                continue;
+            };
+            match own.claim {
+                Claim::Asking(None) => {
+                    own.claim = Claim::Asking(Some(now + CLAIM_TIME));
+                    asks_for.push(ip);
+                }
+                Claim::Asking(Some(end)) if now >= end => own.claim = Claim::Ready,
+                _ => {}
+            }
+        }
+        if asks_for.is_empty() {
+            return;
+        }
+        // Without this, switches may keep the answers.
+        self.report_groups();
+        for target in asks_for {
+            let message = Message::Solicitation { target, mac: None };
+            let group = target.solicited_group().on_card(self.number);
+            self.send_message(Ipv6Addr::NONE, group, message.to_bytes());
+        }
+    }
+
+    /// The groups that this computer listens to besides the one of all.
+    fn groups(&self) -> Vec<Ipv6Addr> {
+        let mut groups = Vec::new();
+        for own in &self.own {
+            if let IpAddr::V6(ip) = own.ip
+                && own.claim != Claim::Taken
+            {
+                let group = ip.solicited_group().on_card(self.number);
+                if !groups.contains(&group) {
+                    groups.push(group);
+                }
+            }
+        }
+        groups
+    }
+
+    fn report_groups(&mut self) {
+        let groups = self.groups();
+        if !groups.is_empty() {
+            let from = self.link_local().unwrap_or(Ipv6Addr::NONE);
+            let to = discovery::REPORT_GROUP.on_card(self.number);
+            let report = Packet {
+                hops: 1,
+                ..Packet::new(
+                    from.into(),
+                    to.into(),
+                    Content::Icmp(discovery::group_report(&groups)),
+                )
+            };
+            self.send_to(mac_of_group(to.into()), &report, None);
+        }
+    }
+
+    /// The own address that only counts on this network.
+    pub fn link_local(&self) -> Option<Ipv6Addr> {
+        self.own.iter().find_map(|own| match own.ip {
+            IpAddr::V6(ip) if ip.is_link_local() && own.is_ready() => Some(ip),
+            _ => None,
+        })
+    }
+
+    /// Asks the routers for what they know.
+    pub fn ask_routers(&mut self) {
+        let from = self.link_local();
+        let message = discovery::router_solicitation(from.map(|_| self.mac()));
+        let to = Ipv6Addr::ALL_ROUTERS.on_card(self.number);
+        self.send_message(from.unwrap_or(Ipv6Addr::NONE), to, message);
+    }
+
+    fn send_message(&mut self, from: Ipv6Addr, to: Ipv6Addr, message: Vec<u8>) {
+        let packet = Packet {
+            hops: discovery::HOPS,
+            ..Packet::new(from.into(), to.into(), Content::Icmp(message))
+        };
+        self.send_to(mac_of_group(to.into()), &packet, None);
+    }
+
     /// Addresses that did not answer since the last call.
-    pub fn take_unreachable(&mut self) -> Vec<Ipv4Addr> {
+    pub fn take_unreachable(&mut self) -> Vec<IpAddr> {
         core::mem::take(&mut self.unreachable)
     }
 
     // Sending
 
-    /// Sends a packet, or keeps it until the hardware address is known. A packet that
-    /// cannot be sent is lost, like on the wire.
-    pub fn send(&mut self, packet: Packet, now: u64) {
-        if packet.to.is_broadcast() {
-            self.send_to(MacAddr::BROADCAST, &packet);
+    /// Sends a packet to a computer nearby, which may be a router, or keeps it until the hardware
+    /// address is known. A packet that cannot be sent is lost, like on the wire. `largest` says
+    /// what fits on the way after this network.
+    pub fn send(&mut self, packet: Packet, hop: IpAddr, largest: Option<usize>, now: u64) {
+        if hop.is_broadcast() || self.is_everybody(hop) {
+            self.send_to(MacAddr::BROADCAST, &packet, largest);
             return;
         }
-        let Some(settings) = self.settings else {
-            return;
-        };
-        if packet.to == settings.broadcast() {
-            self.send_to(MacAddr::BROADCAST, &packet);
+        if hop.is_group() {
+            self.send_to(mac_of_group(hop), &packet, largest);
             return;
         }
-        let hop = if settings.is_near(packet.to) {
-            packet.to
-        } else {
-            match settings.gateway {
-                Some(gateway) => gateway,
-                None => return self.lose(packet.to),
-            }
-        };
         let mut place = self.neighbors.iter().position(|other| other.ip == hop);
         if let Some(index) = place
             && let Reach::Known { since, .. } = self.neighbors[index].state
@@ -215,32 +410,66 @@ impl Interface {
             self.neighbors.swap_remove(index);
             place = None;
         }
+        let from = packet.from;
         let Some(neighbor) = place.map(|index| &mut self.neighbors[index]) else {
             self.make_room();
             self.neighbors.push(Neighbor {
                 ip: hop,
                 state: Reach::Asking {
                     attempts: 1,
-                    waiting: Vec::from([packet]),
+                    waiting: Vec::from([(packet, largest)]),
                 },
                 last_asked: now,
             });
-            self.send_arp(ARP_REQUEST, settings.ip, None, hop);
+            self.ask_for(hop, Some(from));
             return;
         };
         match &mut neighbor.state {
             Reach::Asking { waiting, .. } => {
                 if waiting.len() < MAX_WAITING {
-                    waiting.push(packet);
+                    waiting.push((packet, largest));
                 }
             }
             Reach::Known { mac, since } => {
                 let mac = *mac;
                 if now >= *since + FRESH && now >= neighbor.last_asked + ASK_PAUSE {
                     neighbor.last_asked = now;
-                    self.send_arp(ARP_REQUEST, settings.ip, None, hop);
+                    self.ask_for(hop, Some(from));
                 }
-                self.send_to(mac, &packet);
+                self.send_to(mac, &packet, largest);
+            }
+        }
+    }
+
+    /// Whether everybody on the network hears an address.
+    pub fn is_everybody(&self, ip: IpAddr) -> bool {
+        let IpAddr::V4(ip) = ip else {
+            return false;
+        };
+        ip.is_broadcast() || self.own.iter().any(|own| own.everybody() == Some(ip))
+    }
+
+    /// Asks for a hardware address. The other one also hears who asks, preferably with the address
+    /// that it will hear more from.
+    fn ask_for(&mut self, ip: IpAddr, from: Option<IpAddr>) {
+        let from = from.filter(|from| self.has(*from));
+        match ip {
+            IpAddr::V4(ip) => {
+                let own = match from {
+                    Some(IpAddr::V4(own)) => own,
+                    _ => self.first_v4().map_or(Ipv4Addr::NONE, |(own, _)| own),
+                };
+                self.send_arp(ARP_REQUEST, own, None, ip);
+            }
+            IpAddr::V6(target) => {
+                let own = match from {
+                    Some(IpAddr::V6(own)) => Some(own),
+                    _ => self.link_local(),
+                };
+                let mac = own.map(|_| self.mac());
+                let message = Message::Solicitation { target, mac };
+                let group = target.solicited_group().on_card(self.number);
+                self.send_message(own.unwrap_or(Ipv6Addr::NONE), group, message.to_bytes());
             }
         }
     }
@@ -261,7 +490,7 @@ impl Interface {
         }
     }
 
-    fn lose(&mut self, ip: Ipv4Addr) {
+    fn lose(&mut self, ip: IpAddr) {
         if !self.unreachable.contains(&ip) {
             self.unreachable.push(ip);
         }
@@ -277,7 +506,11 @@ impl Interface {
             .iter()
             .filter(|neighbor| matches!(neighbor.state, Reach::Asking { .. }))
             .map(|neighbor| neighbor.last_asked + ASK_PAUSE);
-        asking.chain(sending).min()
+        let claims = self.own.iter().filter_map(|own| match own.claim {
+            Claim::Asking(end) => self.is_up.then_some(end.unwrap_or(now)),
+            _ => (own.until != FOREVER).then_some(own.until),
+        });
+        asking.chain(claims).chain(sending).min()
     }
 
     /// Turns the interrupts off. `was_woken` says whether there was one, of any card.
@@ -308,9 +541,8 @@ impl Interface {
     /// Asks again for hardware addresses, and gives up at some point. To be called
     /// regularly.
     pub fn check_time(&mut self, now: u64) {
-        let Some(settings) = self.settings else {
-            return;
-        };
+        self.own.retain(|own| now < own.until);
+        self.check_claims(now);
         let mut index = 0;
         while let Some(neighbor) = self.neighbors.get_mut(index) {
             index += 1;
@@ -324,30 +556,37 @@ impl Interface {
                 *attempts += 1;
                 neighbor.last_asked = now;
                 let ip = neighbor.ip;
-                self.send_arp(ARP_REQUEST, settings.ip, None, ip);
+                let from = waiting.first().map(|(packet, _)| packet.from);
+                self.ask_for(ip, from);
                 continue;
             }
             let waiting = core::mem::take(waiting);
             index -= 1;
             self.neighbors.swap_remove(index);
-            for packet in waiting {
+            for (packet, _) in waiting {
                 self.lose(packet.to);
             }
         }
     }
 
-    fn send_to(&mut self, mac: MacAddr, packet: &Packet) {
-        let own = self.mac();
+    fn send_to(&mut self, mac: MacAddr, packet: &Packet, largest: Option<usize>) {
+        let src = self.mac();
         self.next_id = self.next_id.wrapping_add(1);
-        let Some(payload) = packet.to_bytes(self.next_id) else {
-            return;
-        };
-        self.transmit(EthernetFrame {
-            dst: mac,
-            src: own,
-            ethertype: ETHERTYPE_IPV4,
-            payload,
-        });
+        let is_v6 = packet.to.is_v6();
+        let mtu = self.mtu(is_v6);
+        let mtu = largest.map_or(mtu, |largest| largest.min(mtu));
+        for payload in packet.to_bytes(self.next_id, mtu) {
+            self.transmit(EthernetFrame {
+                dst: mac,
+                src,
+                ethertype: if is_v6 {
+                    ETHERTYPE_IPV6
+                } else {
+                    ETHERTYPE_IPV4
+                },
+                payload,
+            });
+        }
     }
 
     fn send_arp(&mut self, opcode: u16, from: Ipv4Addr, to: Option<MacAddr>, ip: Ipv4Addr) {
@@ -401,39 +640,65 @@ impl Interface {
             }
             self.received.count(frame.len());
             let is_own = frame.dst == self.mac();
-            if !is_own && frame.dst != MacAddr::BROADCAST {
+            // Groups are sorted out by their addresses.
+            if !is_own && frame.dst.0[0] & 1 == 0 {
                 continue;
             }
-            match frame.ethertype {
-                ETHERTYPE_ARP => self.receive_arp(&frame.payload, now),
-                ETHERTYPE_IPV4 => {
-                    if let Some(packet) = Packet::parse(&frame.payload)
-                        && self.is_for_this(&packet, is_own)
-                    {
-                        return Some(packet);
+            if frame.ethertype == ETHERTYPE_ARP {
+                self.receive_arp(&frame.payload, now);
+                continue;
+            }
+            let is_v6 = match frame.ethertype {
+                ETHERTYPE_IPV4 => false,
+                ETHERTYPE_IPV6 => true,
+                _ => continue,
+            };
+            let packet = match Packet::parse(&frame.payload, self.number) {
+                Some(Parsed::Whole(packet)) => packet,
+                Some(Parsed::Part(part)) if self.may_receive(part.key.from, part.key.to) => {
+                    match self.parcels.add(part, now) {
+                        Some(packet) => packet,
+                        None => continue,
                     }
                 }
-                _ => {}
+                _ => continue,
+            };
+            if packet.to.is_v6() == is_v6 && self.is_for_this(&packet, is_own) {
+                return Some(packet);
             }
         }
         None
     }
 
-    fn is_for_this(&self, packet: &Packet, is_own_frame: bool) -> bool {
+    fn may_receive(&self, from: IpAddr, to: IpAddr) -> bool {
         // These never come from outside, unless somebody wants to deceive this one.
-        if packet.from.is_loopback() || packet.to.is_loopback() || packet.from.is_broadcast() {
+        if from.is_loopback() || to.is_loopback() || from.is_broadcast() || from.is_group() {
             return false;
         }
-        let is_datagram = matches!(packet.content, Content::Udp { .. });
-        match self.settings {
-            // An offer of an address may already be sent to that address.
-            None => is_datagram && (is_own_frame || packet.to.is_broadcast()),
-            Some(settings) => {
-                let is_broadcast = packet.to.is_broadcast() || packet.to == settings.broadcast();
-                packet.from != settings.ip
-                    && (packet.to == settings.ip || is_broadcast && is_datagram)
+        match to {
+            IpAddr::V4(_) => self.has(to) || self.is_everybody(to),
+            IpAddr::V6(ip) if ip.is_group() => {
+                ip == Ipv6Addr::ALL_NODES.on_card(self.number) || self.groups().contains(&ip)
             }
+            IpAddr::V6(_) => self.has(to),
         }
+    }
+
+    fn is_for_this(&self, packet: &Packet, is_own_frame: bool) -> bool {
+        let is_datagram = matches!(packet.content, Content::Udp { .. });
+        if !packet.to.is_v6() && self.first_v4().is_none() {
+            // An offer of an address may already be sent to that address.
+            return is_datagram
+                && (is_own_frame || packet.to.is_broadcast())
+                && !packet.from.is_loopback()
+                && !packet.to.is_loopback();
+        }
+        let is_for_one = self.has(packet.to);
+        let is_message = matches!(packet.content, Content::Icmp(_)) && packet.to.is_v6();
+        // Somebody else may say that an address is taken that this computer wanted.
+        self.may_receive(packet.from, packet.to)
+            && !self.has(packet.from)
+            && (is_for_one || is_datagram || is_message)
     }
 
     fn receive_arp(&mut self, payload: &[u8], now: u64) {
@@ -452,21 +717,97 @@ impl Interface {
         {
             *is_taken = true;
         }
-        let Some(settings) = self.settings else {
-            return;
-        };
         let is_request = payload[6..8] == ARP_REQUEST.to_be_bytes();
-        let is_for_this = to == settings.ip;
-        if settings.is_near(from) && from != settings.ip && !from.is_unspecified() {
-            self.learn(from, mac, is_request && is_for_this, now);
+        let is_for_this = self.has(to.into());
+        let is_near = self.own.iter().any(|own| {
+            let block = own.block().filter(|_| own.has_neighbors);
+            block.is_some_and(|block| block.has(from.into()))
+        });
+        if is_near && !self.has(from.into()) && !from.is_unspecified() {
+            self.learn(from.into(), mac, is_request && is_for_this, now);
         }
         if is_request && is_for_this {
-            self.send_arp(ARP_REPLY, settings.ip, Some(mac), from);
+            self.send_arp(ARP_REPLY, to, Some(mac), from);
+        }
+    }
+
+    /// Handles a message about neighbors. `is_known_router` says whether the sender is one.
+    pub fn receive_message(&mut self, packet: &Packet, message: &Message, now: u64) {
+        let IpAddr::V6(from) = packet.from else {
+            return;
+        };
+        match message {
+            Message::Solicitation { target, mac } => {
+                let target = target.on_card(self.number);
+                if from.is_unspecified() {
+                    // Somebody wants to have this address.
+                    self.contest(target);
+                }
+                if !self.has(target.into()) {
+                    return;
+                }
+                let answer = Message::Advertisement {
+                    target,
+                    mac: Some(self.mac()),
+                    is_router: false,
+                    is_answer: !from.is_unspecified(),
+                    overrides: true,
+                };
+                if from.is_unspecified() {
+                    let everybody = Ipv6Addr::ALL_NODES.on_card(self.number);
+                    self.send_message(target, everybody, answer.to_bytes());
+                    return;
+                }
+                if let Some(mac) = mac.filter(|mac| is_for_one(*mac)) {
+                    self.learn(from.into(), mac, true, now);
+                }
+                let answer = Packet {
+                    hops: discovery::HOPS,
+                    ..Packet::new(target.into(), from.into(), Content::Icmp(answer.to_bytes()))
+                };
+                self.send(answer, from.into(), None, now);
+            }
+            Message::Advertisement {
+                target,
+                mac,
+                is_answer,
+                overrides,
+                ..
+            } => {
+                let target = target.on_card(self.number);
+                self.contest(target);
+                let Some(mac) = mac.filter(|mac| is_for_one(*mac)) else {
+                    return;
+                };
+                let known = self
+                    .neighbors
+                    .iter()
+                    .find(|other| other.ip == target.into());
+                let is_other = matches!(
+                    known.map(|known| &known.state),
+                    Some(Reach::Known { mac: old, .. }) if *old != mac
+                );
+                // Only what somebody has asked for is new.
+                if known.is_some() && (*overrides || !is_other) && (*is_answer || !is_other) {
+                    self.learn(target.into(), mac, false, now);
+                }
+            }
+            Message::GroupQuery => self.report_groups(),
+            Message::Router(_) => {}
+        }
+    }
+
+    /// Somebody else uses an address. If this one also wanted it, it has to do without.
+    fn contest(&mut self, ip: Ipv6Addr) {
+        let own = self.own.iter_mut().find(|own| own.ip == ip.into());
+        if let Some(own) = own.filter(|own| matches!(own.claim, Claim::Asking(_))) {
+            own.claim = Claim::Taken;
+            crate::serial_println!("Network: somebody else has the address {} already.", ip);
         }
     }
 
     /// Remembers a hardware address. A new one only if it will be needed.
-    fn learn(&mut self, ip: Ipv4Addr, mac: MacAddr, is_needed: bool, now: u64) {
+    pub fn learn(&mut self, ip: IpAddr, mac: MacAddr, is_needed: bool, now: u64) {
         let state = Reach::Known { mac, since: now };
         let known = self.neighbors.iter_mut().find(|other| other.ip == ip);
         let Some(neighbor) = known else {
@@ -481,153 +822,21 @@ impl Interface {
             return;
         };
         if let Reach::Asking { waiting, .. } = core::mem::replace(&mut neighbor.state, state) {
-            for packet in waiting {
-                self.send_to(mac, &packet);
+            for (packet, largest) in waiting {
+                self.send_to(mac, &packet, largest);
             }
         }
     }
 }
 
-impl Settings {
-    /// Whether an address is on the same network, so that no router is needed.
-    pub fn is_near(&self, ip: Ipv4Addr) -> bool {
-        let mask = u32::from_be_bytes(self.mask.0);
-        u32::from_be_bytes(self.ip.0) & mask == u32::from_be_bytes(ip.0) & mask
-    }
-
-    fn broadcast(&self) -> Ipv4Addr {
-        let mask = u32::from_be_bytes(self.mask.0);
-        // Networks of one or two computers have no such address.
-        if mask.count_zeros() < 2 {
-            return Ipv4Addr::BROADCAST;
-        }
-        Ipv4Addr((u32::from_be_bytes(self.ip.0) | !mask).to_be_bytes())
-    }
+fn is_for_one(mac: MacAddr) -> bool {
+    mac.0[0] & 1 == 0
 }
 
-impl Packet {
-    /// The header in front of a body of some length.
-    fn header(&self, id: u16, protocol: u8, body: usize) -> [u8; IP_HEADER] {
-        let [total_high, total_low] = ((IP_HEADER + body) as u16).to_be_bytes();
-        // Routers may split it, because this computer would not notice if they had to.
-        let [id_high, id_low] = id.to_be_bytes();
-        let mut header = [0; IP_HEADER];
-        header[..10].copy_from_slice(&[
-            0x45, 0, total_high, total_low, id_high, id_low, 0, 0, self.hops, protocol,
-        ]);
-        header[12..16].copy_from_slice(&self.from.0);
-        header[16..].copy_from_slice(&self.to.0);
-        let sum = checksum(&[&header]);
-        header[10..12].copy_from_slice(&sum.to_be_bytes());
-        header
+/// Where frames for a group go.
+fn mac_of_group(ip: IpAddr) -> MacAddr {
+    match ip {
+        IpAddr::V4(Ipv4Addr([_, b, c, d])) => MacAddr([1, 0, 0x5e, b & 0x7f, c, d]),
+        IpAddr::V6(Ipv6Addr([.., a, b, c, d])) => MacAddr([0x33, 0x33, a, b, c, d]),
     }
-
-    /// An ICMP message as raw sockets get it, with the header in front.
-    pub fn raw_icmp(&self, message: &[u8]) -> Vec<u8> {
-        let mut bytes = Vec::from(self.header(0, ICMP, message.len()));
-        bytes.extend_from_slice(message);
-        bytes
-    }
-
-    fn to_bytes(&self, id: u16) -> Option<Vec<u8>> {
-        let (protocol, body) = match &self.content {
-            Content::Icmp(bytes) => (ICMP, bytes.clone()),
-            Content::Tcp(segment) => (TCP, segment.to_bytes(self.from, self.to)),
-            Content::Udp { from, to, payload } => {
-                let len = u16::try_from(UDP_HEADER + payload.len()).ok()?;
-                let mut bytes = Vec::with_capacity(usize::from(len));
-                bytes.extend_from_slice(&from.to_be_bytes());
-                bytes.extend_from_slice(&to.to_be_bytes());
-                bytes.extend_from_slice(&len.to_be_bytes());
-                bytes.extend_from_slice(&[0; 2]);
-                bytes.extend_from_slice(payload);
-                // 0 would mean that there is no checksum.
-                let sum = match content_checksum(self.from, self.to, UDP, &bytes) {
-                    0 => u16::MAX,
-                    sum => sum,
-                };
-                bytes[6..8].copy_from_slice(&sum.to_be_bytes());
-                (UDP, bytes)
-            }
-        };
-        let total = IP_HEADER + body.len();
-        if total > MTU {
-            return None;
-        }
-        let mut bytes = Vec::with_capacity(total);
-        bytes.extend_from_slice(&self.header(id, protocol, body.len()));
-        bytes.extend_from_slice(&body);
-        Some(bytes)
-    }
-
-    fn parse(bytes: &[u8]) -> Option<Self> {
-        let header = bytes.first_chunk::<IP_HEADER>()?;
-        let start = usize::from(header[0] & 0xf) * 4;
-        let total = usize::from(u16::from_be_bytes([header[2], header[3]]));
-        let is_valid = header[0] >> 4 == 4 && start >= IP_HEADER && start <= total;
-        if !is_valid || total > bytes.len() || checksum(&[&bytes[..start]]) != 0 {
-            return None;
-        }
-        // Only a part of a packet. Nobody puts them together yet.
-        if u16::from_be_bytes([header[6], header[7]]) & 0x3fff != 0 {
-            return None;
-        }
-        let from = Ipv4Addr([header[12], header[13], header[14], header[15]]);
-        let to = Ipv4Addr([header[16], header[17], header[18], header[19]]);
-        let body = &bytes[start..total];
-        let content = match header[9] {
-            ICMP if body.len() >= 4 && checksum(&[body]) == 0 => Content::Icmp(Vec::from(body)),
-            TCP => Content::Tcp(Segment::parse(from, to, body)?),
-            UDP => {
-                let header = body.first_chunk::<UDP_HEADER>()?;
-                let short = |at: usize| u16::from_be_bytes([header[at], header[at + 1]]);
-                let body = body.get(..usize::from(short(4)))?;
-                if short(6) != 0 && content_checksum(from, to, UDP, body) != 0 {
-                    return None;
-                }
-                Content::Udp {
-                    from: short(0),
-                    to: short(2),
-                    payload: Vec::from(body.get(UDP_HEADER..)?),
-                }
-            }
-            _ => return None,
-        };
-        Some(Self {
-            from,
-            to,
-            hops: header[8],
-            content,
-        })
-    }
-}
-
-/// Puts the checksum into an ICMP message, which has at least its header.
-pub fn set_icmp_checksum(message: &mut [u8]) {
-    message[2..4].fill(0);
-    let sum = checksum(&[message]);
-    message[2..4].copy_from_slice(&sum.to_be_bytes());
-}
-
-/// The checksum of the internet protocols over several parts, of which only the last
-/// may have an odd length. 0 if they already contain the right one.
-pub fn checksum(parts: &[&[u8]]) -> u16 {
-    let mut sum = 0u64;
-    for part in parts {
-        let (pairs, last) = part.as_chunks::<2>();
-        for pair in pairs {
-            sum += u64::from(u16::from_be_bytes(*pair));
-        }
-        sum += last.first().map_or(0, |byte| u64::from(*byte) << 8);
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-/// The checksum of TCP and UDP, which also covers the addresses.
-pub fn content_checksum(from: Ipv4Addr, to: Ipv4Addr, protocol: u8, body: &[u8]) -> u16 {
-    let len = (body.len() as u16).to_be_bytes();
-    checksum(&[&from.0, &to.0, &[0, protocol], &len, body])
 }

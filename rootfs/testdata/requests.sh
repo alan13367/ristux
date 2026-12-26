@@ -37,7 +37,7 @@ has "a sandbox cannot ask" "$(as alice 'sandbox run -- request id')" "sandbox ru
 # A person allows it
 echo "ready 1"
 is "an address" "$(as alice 'request -r "a fixed address" ip address replace 10.0.2.77/24 dev eth0; echo $?' | tail -n 1)" 0
-is "the address is there" "$(ip -br a show eth0 | awk '{ print $3 }')" 10.0.2.77/24
+is "the address is there" "$(ip -br a show eth0 | grep -c ' 10.0.2.77/24')" 1
 is "the screen is back" "$(cat /sys/class/tty/tty0/active 2>/dev/null || echo tty1)" tty1
 
 # A person refuses it

@@ -29,7 +29,7 @@ cat > "$work/grub.cfg" <<'CFG'
 insmod all_video
 regexp --set=1:boot_disk --set=2:own_part '^([^,]*),gpt([0-9]+)$' $root
 for part in $(PARTS); do
-  if [ "$part" -gt "$own_part" -a -f "($boot_disk,gpt$part)/system/current/boot/ristux.elf" ]; then
+  if [ "$part" -gt "$own_part" -a -f "($boot_disk,gpt$part)/boot/grub/grub.cfg" ]; then
     set root=$boot_disk,gpt$part
     probe --set=ristux_root --part-uuid $root
     export ristux_root

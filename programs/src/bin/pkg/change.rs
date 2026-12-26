@@ -24,6 +24,9 @@ const MENU_SIZE: usize = 1024;
 const MENU_HEAD: &str = "# GRUB Environment Block\n";
 /// The version that is tried, until it has shown that it works.
 const TRIAL: &str = "/var/lib/pkg/trial";
+/// Where GRUB finds the kernels if the system is on an encrypted partition, which it cannot read.
+const LOADABLE: &str = "/boot/system";
+const KEYBOARD: &str = "/etc/vconsole.conf";
 const LOG: &str = "/var/log/pkg.log";
 
 fn failed(place: &Path) -> impl Fn(io::Error) -> String + use<> {
@@ -238,6 +241,7 @@ pub fn choose(version: &str) -> Result<()> {
         return Ok(());
     }
     let mut menu = Menu::read().ok_or_else(|| format!("{MENU} cannot be read"))?;
+    make_loadable(version)?;
     menu.set("next", version);
     server::make_dir(STATE)?;
     write_whole(Path::new(TRIAL), format!("{version}\n").as_bytes(), 0o644)?;
@@ -248,6 +252,39 @@ pub fn choose(version: &str) -> Result<()> {
         System::current()?
     );
     Ok(())
+}
+
+/// Copies what GRUB loads to its own partition, if there is one.
+fn make_loadable(version: &str) -> Result<()> {
+    if !Path::new(LOADABLE).is_dir() {
+        return Ok(());
+    }
+    let from = System::dir(version).join("boot");
+    let place = Path::new(LOADABLE).join(version).join("boot");
+    fs::create_dir_all(&place).map_err(failed(&place))?;
+    for entry in fs::read_dir(&from).map_err(failed(&from))? {
+        let entry = entry.map_err(failed(&from))?;
+        let to = place.join(entry.file_name());
+        fs::copy(entry.path(), &to).map_err(failed(&to))?;
+    }
+    // SAFETY: this has no arguments.
+    unsafe { libc::sync() };
+    Ok(())
+}
+
+/// The passphrase of an encrypted disk is asked for with the keyboard of the last start.
+fn keep_keyboard() -> Option<()> {
+    let mut menu = Menu::read().filter(|menu| menu.0.contains_key("locked"))?;
+    let text = fs::read_to_string(KEYBOARD).ok()?;
+    let layout = text.lines().find_map(|line| line.strip_prefix("KEYMAP="))?;
+    let layout = layout.trim().trim_matches('"');
+    let is_plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
+    let is_new = menu.0.get("keyboard").is_none_or(|old| old != layout);
+    if is_new && !layout.is_empty() && layout.bytes().all(is_plain) {
+        menu.set("keyboard", layout);
+        menu.save().ok()?;
+    }
+    Some(())
 }
 
 /// The version that starts next, or that has started but not shown yet that it works.
@@ -274,6 +311,7 @@ fn trial() -> Option<String> {
 
 /// The first program calls this at each start, before anything else.
 pub fn start(version: &str) -> Result<()> {
+    keep_keyboard();
     if let Some(tried) = trial()
         && tried != version
     {
@@ -334,6 +372,7 @@ pub fn clean(previous: Option<&str>) {
                 println!("Removing Ristux {name}");
             }
             let _ = fs::remove_dir_all(entry.path());
+            let _ = fs::remove_dir_all(Path::new(LOADABLE).join(&name));
         }
     }
 }

@@ -73,6 +73,8 @@ pub enum Bus {
     Usb,
     /// An SD card or eMMC.
     Card,
+    /// A view of another disk, see `encrypted`.
+    Mapped,
 }
 
 impl Bus {
@@ -84,6 +86,7 @@ impl Bus {
             Self::Nvme { .. } => "nvme",
             Self::Usb => "usb",
             Self::Card => "mmc",
+            Self::Mapped => "mapped",
         }
     }
 }
@@ -132,6 +135,7 @@ pub fn add(found: Found) -> String {
         Bus::VirtIo => (format!("vd{}", letters(place)), (254, place * 16)),
         Bus::Sata | Bus::Usb => (format!("sd{}", letters(place)), (8, place * 16)),
         Bus::Card => (format!("mmcblk{place}"), (179, place * 16)),
+        Bus::Mapped => (format!("dm-{place}"), (252, place)),
         Bus::Nvme {
             controller,
             namespace,
@@ -167,7 +171,10 @@ pub fn add(found: Found) -> String {
         is_read_only: AtomicBool::new(is_live),
         is_gone: AtomicBool::new(false),
         work: Mutex::new(
-            Rank::DiskCache,
+            match found.bus {
+                Bus::Mapped => Rank::MappedDisk,
+                _ => Rank::DiskCache,
+            },
             Work {
                 driver: found.driver,
                 cache,
@@ -192,15 +199,16 @@ pub fn remove(name: &str) {
         if disk.name == name {
             disk.is_gone.store(true, Ordering::Relaxed);
             crate::println!("Disk /dev/{} removed.", name);
+            super::encrypted::forget_above(disk.index);
         }
     }
 }
 
-/// Nobody can write to this disk, because it has a switch for that.
-pub fn protect(name: &str) {
+/// Says whether programs may write to a disk.
+pub fn set_read_only(name: &str, is_read_only: bool) {
     for disk in all() {
         if disk.name == name {
-            disk.set_read_only(true);
+            disk.set_read_only(is_read_only);
         }
     }
 }
@@ -222,7 +230,11 @@ pub fn get(index: usize) -> Option<Arc<Disk>> {
 pub fn first() -> Option<Arc<Disk>> {
     let disks = all();
     let memory = disks.iter().find(|disk| disk.bus == Bus::Memory);
-    memory.or(disks.first()).cloned()
+    let disks: Vec<_> = disks
+        .iter()
+        .filter(|disk| disk.bus != Bus::Mapped)
+        .collect();
+    memory.or(disks.first().copied()).cloned()
 }
 
 /// Whether the system runs from an image in memory.
@@ -502,6 +514,25 @@ impl Disk {
         result
     }
 
+    /// Reads without keeping anything in memory, because the caller does that.
+    pub fn read_directly(&self, sector: u64, output: &mut [u8]) -> Result<(), BlockError> {
+        self.check(sector, output.len())?;
+        self.work.lock().driver.read(sector, output)
+    }
+
+    /// Writes like `write_sectors`, but does not keep it either.
+    pub fn write_directly(&self, sector: u64, input: &[u8]) -> Result<(), BlockError> {
+        self.check(sector, input.len())?;
+        if self.is_read_only() {
+            return Err(BlockError::ReadOnly);
+        }
+        let mut work = self.work.lock();
+        if let Some(cache) = &mut work.cache {
+            cache.discard(sector, input.len() / SECTOR);
+        }
+        work.driver.write(sector, input)
+    }
+
     pub fn flush(&self) -> Result<(), BlockError> {
         self.work.lock().driver.flush()
     }
@@ -567,6 +598,9 @@ pub fn devices() -> Vec<(String, BlockDevice)> {
     let mut found = Vec::new();
     for disk in all() {
         found.push((disk.name.clone(), BlockDevice::whole(&disk)));
+        if disk.bus == Bus::Mapped {
+            continue;
+        }
         for partition in partitions::read(&disk) {
             let name = disk.partition_name(partition.number);
             found.push((name, BlockDevice::partition(&disk, &partition)));

@@ -9,6 +9,9 @@
 //!
 //! In free space beside other systems, only the last two are added, because the boot sector
 //! belongs to the others.
+//!
+//! GRUB cannot read an encrypted root. Then there is another small partition before it, for the
+//! files that GRUB needs. Who installs fills it.
 
 use alloc::{vec, vec::Vec};
 use core::ops::Range;
@@ -23,7 +26,9 @@ const BIOS_BOOT_START: u64 = ALIGNMENT;
 const ESP_START: u64 = 2 * ALIGNMENT;
 /// Random bytes for the identifiers of the disk, its partitions, and the root
 /// filesystem.
-pub const RANDOM_BYTES: usize = 5 * 16;
+pub const RANDOM_BYTES: usize = 6 * 16;
+/// For a few kernels.
+pub const BOOT_BYTES: u64 = 256 << 20;
 
 /// Images that are too large to keep in memory.
 #[derive(Clone, Copy)]
@@ -40,6 +45,16 @@ pub trait Disk {
     /// Fills the whole buffer.
     fn read(&mut self, from: Source, offset: u64, buffer: &mut [u8]) -> Result<(), &'static str>;
     fn progress(&mut self, done: u64, total: u64);
+    /// Whether the root is encrypted, and needs a partition for GRUB's files before it.
+    fn is_encrypted(&self) -> bool {
+        false
+    }
+    /// Hears where the root goes, before anything is written there. Returns how many bytes the
+    /// filesystem can have. What is written there from now on belongs to the filesystem, which
+    /// starts at the same offset.
+    fn prepare_root(&mut self, _start: u64, bytes: u64) -> Result<u64, &'static str> {
+        Ok(bytes)
+    }
 }
 
 pub struct BootImages<'a> {
@@ -63,6 +78,8 @@ pub struct Partition {
 pub struct Installed {
     /// With GRUB for UEFI.
     pub esp: Partition,
+    /// With the files for GRUB, if it cannot read the root.
+    pub boot: Option<Partition>,
     pub root: Partition,
 }
 
@@ -82,21 +99,30 @@ pub fn install_beside(
 ) -> Result<Installed, &'static str> {
     let sectors = disk_bytes / SECTOR;
     let esp_start = space.start.next_multiple_of(ALIGNMENT);
-    let root_start = (esp_start + esp_bytes.div_ceil(SECTOR)).next_multiple_of(ALIGNMENT);
+    let boot_start = (esp_start + esp_bytes.div_ceil(SECTOR)).next_multiple_of(ALIGNMENT);
     let root_end = space.end / ALIGNMENT * ALIGNMENT;
-    if root_end <= root_start {
-        return Err("the free space is too small");
-    }
-    let partitions = partitions(random, esp_start, root_start, root_end);
+    let partitions = partitions(random, esp_start, boot_start, root_end, disk.is_encrypted());
+    let partitions = partitions.ok_or("the free space is too small")?;
     let (tables, number) = gpt::add(sectors, old, &partitions)?;
-    let mut root = ext2::Image::open(disk, (root_end - root_start) * SECTOR)?;
 
-    root.copy_to(disk, root_start * SECTOR, id(random, 4))?;
+    copy_root(disk, &partitions, random)?;
     copy_esp(disk, esp_start, esp_bytes)?;
     disk.write((sectors - gpt::BACKUP_SECTORS) * SECTOR, &tables.backup)?;
     // The boot sector is not ours.
     disk.write(SECTOR, &tables.primary[SECTOR as usize..])?;
     Ok(installed(&partitions, number))
+}
+
+/// The last partition gets the root filesystem.
+fn copy_root(
+    disk: &mut impl Disk,
+    partitions: &[gpt::Partition],
+    random: &[u8; RANDOM_BYTES],
+) -> Result<(), &'static str> {
+    let root = partitions.last().ok_or("there is no partition")?;
+    let start = root.first * SECTOR;
+    let bytes = disk.prepare_root(start, (root.end - root.first) * SECTOR)?;
+    ext2::Image::open(disk, bytes)?.copy_to(disk, start, id(random, 4))
 }
 
 /// What `install_beside` needs to know of the disk.
@@ -110,37 +136,53 @@ fn id(random: &[u8; RANDOM_BYTES], index: usize) -> gpt::Guid {
 fn partitions(
     random: &[u8; RANDOM_BYTES],
     esp_start: u64,
-    root_start: u64,
+    boot_start: u64,
     root_end: u64,
-) -> [gpt::Partition; 2] {
-    [
-        gpt::Partition {
-            kind: gpt::EFI_SYSTEM,
-            id: id(random, 2),
-            first: esp_start,
-            end: root_start,
-            name: "Ristux EFI system",
-        },
-        gpt::Partition {
+    is_encrypted: bool,
+) -> Option<Vec<gpt::Partition>> {
+    let mut all = vec![gpt::Partition {
+        kind: gpt::EFI_SYSTEM,
+        id: id(random, 2),
+        first: esp_start,
+        end: boot_start,
+        name: "Ristux EFI system",
+    }];
+    let mut root_start = boot_start;
+    if is_encrypted {
+        root_start += BOOT_BYTES / SECTOR;
+        all.push(gpt::Partition {
             kind: gpt::LINUX_DATA,
-            id: id(random, 3),
-            first: root_start,
-            end: root_end,
-            name: "Ristux root",
+            id: id(random, 5),
+            first: boot_start,
+            end: root_start,
+            name: "Ristux boot",
+        });
+    }
+    all.push(gpt::Partition {
+        kind: match is_encrypted {
+            true => gpt::ENCRYPTED,
+            false => gpt::LINUX_DATA,
         },
-    ]
+        id: id(random, 3),
+        first: root_start,
+        end: root_end,
+        name: "Ristux root",
+    });
+    (root_start < root_end).then_some(all)
 }
 
-fn installed(partitions: &[gpt::Partition; 2], number: u32) -> Installed {
+fn installed(partitions: &[gpt::Partition], number: u32) -> Installed {
     let part = |index: usize| Partition {
         number: number + index as u32,
         first: partitions[index].first,
         sectors: partitions[index].end - partitions[index].first,
         id: partitions[index].id,
     };
+    let last = partitions.len() - 1;
     Installed {
         esp: part(0),
-        root: part(1),
+        boot: (last == 2).then(|| part(1)),
+        root: part(last),
     }
 }
 
@@ -155,23 +197,23 @@ pub fn install(
     random: &[u8; RANDOM_BYTES],
 ) -> Result<Installed, &'static str> {
     let sectors = disk_bytes / SECTOR;
-    let root_start = (ESP_START + images.esp_bytes.div_ceil(SECTOR)).next_multiple_of(ALIGNMENT);
+    let boot_start = (ESP_START + images.esp_bytes.div_ceil(SECTOR)).next_multiple_of(ALIGNMENT);
     let root_end = sectors.saturating_sub(gpt::BACKUP_SECTORS) / ALIGNMENT * ALIGNMENT;
-    if root_end <= root_start {
-        return Err("the disk is too small");
+    let others = partitions(random, ESP_START, boot_start, root_end, disk.is_encrypted());
+    let others = others.ok_or("the disk is too small")?;
+    if let Some(root) = others.last() {
+        // This finds out whether the image is right, while the disk is still as before.
+        ext2::Image::open(disk, (root.end - root.first) * SECTOR)?;
     }
-    let root_bytes = (root_end - root_start) * SECTOR;
     if images.bios_core.len() as u64 > (ESP_START - BIOS_BOOT_START) * SECTOR {
         return Err("GRUB does not fit in its partition");
     }
-    let mut root = ext2::Image::open(disk, root_bytes)?;
 
     disk.write(0, &vec![0; (gpt::PRIMARY_SECTORS * SECTOR) as usize])?;
-    root.copy_to(disk, root_start * SECTOR, id(random, 4))?;
+    copy_root(disk, &others, random)?;
     copy_esp(disk, ESP_START, images.esp_bytes)?;
     disk.write(BIOS_BOOT_START * SECTOR, &patched_core(images.bios_core)?)?;
 
-    let [esp, root] = partitions(random, ESP_START, root_start, root_end);
     let bios = gpt::Partition {
         kind: gpt::BIOS_BOOT,
         id: id(random, 1),
@@ -179,13 +221,13 @@ pub fn install(
         end: ESP_START,
         name: "Ristux BIOS boot",
     };
-    let all = [bios, esp, root];
+    let mut all = vec![bios];
+    all.extend(others);
     let boot_code = patched_boot_sector(images.bios_boot_sector)?;
     let tables = gpt::tables(sectors, id(random, 0), &all, &boot_code);
     disk.write((sectors - gpt::BACKUP_SECTORS) * SECTOR, &tables.backup)?;
     disk.write(0, &tables.primary)?;
-    let [_, esp, root] = all;
-    Ok(installed(&[esp, root], 2))
+    Ok(installed(&all[1..], 2))
 }
 
 fn copy_esp(disk: &mut impl Disk, start: u64, bytes: u64) -> Result<(), &'static str> {

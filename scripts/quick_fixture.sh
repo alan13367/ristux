@@ -28,6 +28,7 @@ if [[ "$SCENARIO" == install ]]; then
   status=0
   # Three at a time, because each has four CPUs.
   printf '%s\n' "uefi usb.img" "beside usb.img" "bios installer.iso" "cancel usb.img" \
+    "bios-encrypted installer.iso" \
     "answers usb.img" "answers-beside usb.img" |
     xargs -L 1 -P 3 sh -c 'python3 -I scripts/check_install.py "$0" "build/ristux-$1"' || status=1
   exit "$status"
@@ -486,6 +487,11 @@ case "$SCENARIO" in
     COMMANDS=("volumes_check vdb vdc" "__expect volumes.sh: " "__prompt")
     EXPECTS=("^volumes.sh: [0-9]* passed, 0 failed$")
     ;;
+  encryption)
+    # Encrypted disks, one of them made by Linux.
+    COMMANDS=("encryption_check vdb vdc" "__expect encryption_check: " "__prompt")
+    EXPECTS=("^encryption_check: [0-9]* passed, 0 failed$")
+    ;;
   automount)
     # Sticks that open by themselves, are ejected, and are pulled out.
     COMMANDS=(
@@ -564,12 +570,20 @@ case "$SCENARIO" in
       "ip_check"
       "__expect ip.sh: "
       "__prompt"
+      "ipv6_check"
+      "__expect ipv6_check: "
+      "__prompt"
+      "ipv6_programs_check"
+      "__expect ipv6.sh: "
+      "__prompt"
     )
     EXPECTS=(
       "^64 bytes from 10.0.2.2"
       "^net_check: [0-9]* passed, 0 failed$"
       "^net_check outside: [0-9]* passed, 0 failed$"
       "^ip.sh: [0-9]* passed, 0 failed$"
+      "^ipv6_check: [0-9]* passed, 0 failed$"
+      "^ipv6.sh: [0-9]* passed, 0 failed$"
     )
     ;;
   firewall)
@@ -895,6 +909,46 @@ case "$SCENARIO" in
       "__sendkey ctrl-alt-f1" "__wait 1" "mv /bin/away /bin/greeter" "__prompt"
     )
     EXPECTS=("^the desktop ended with 0$" "^0$" "^ *1 /bin/desktop$" "^ *[1-9] /bin/greeter$")
+    ;;
+  settings)
+    # The pages of the settings that change the whole computer, with the password of a user.
+    # The pointer starts in the middle. QEMU loses what is left of moves over 600.
+    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.6}"
+    TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-240}"
+    COMMANDS=(
+      "echo first1 > /tmp/p; echo first1 >> /tmp/p; passwd alice < /tmp/p" "__expect password updated" "__prompt"
+      "seat -f alice /bin/desktop /bin/settings" "__wait 5"
+      # Users: one more, who is an administrator. A wrong password does nothing.
+      "__monitor mouse_move -300 68" "__wait 0.3" "__click 1 1" "__wait 1"
+      "__monitor mouse_move 320 -100" "__monitor mouse_move 320 -95" "__wait 0.3" "__click 1 1" "__wait 1"
+      "__text bob" "__sendkey tab" "__text second2" "__sendkey tab" "__text second2"
+      "__sendkey tab" "__sendkey spc" "__sendkey tab" "__sendkey ret" "__wait 2"
+      "wrong" "__wait 4" "first1" "__wait 5"
+      # The network: an address by hand.
+      "__monitor mouse_move -320 60" "__monitor mouse_move -320 55" "__wait 0.3" "__click 1 1" "__wait 1.5"
+      "__monitor mouse_move 325 -100" "__monitor mouse_move 300 -77" "__wait 0.3" "__click 1 1" "__wait 1"
+      "__sendkey ctrl-a" "__text 10.0.2.77" "__sendkey tab" "__sendkey tab" "__sendkey tab" "__sendkey ret"
+      "__wait 2" "first1" "__wait 6"
+      # The keyboard: another layout, which applies at once.
+      "__monitor mouse_move -325 30" "__monitor mouse_move -300 27" "__wait 0.3" "__click 1 1" "__wait 1"
+      "__monitor mouse_move 360 418" "__wait 0.3" "__click 1 1" "__wait 1"
+      "__sendkey ctrl-alt-backspace" "__prompt"
+      'echo "groups: $(id -Gn bob)"; ls -ld /home/bob'
+      "su bob -c 'echo I am \$(id -un)' < /dev/null"
+      'echo "address: $(ip -br address show eth0 | grep -c " 10.0.2.77/24 ")"'
+      'echo "in the file: $(grep -c "address 10.0.2.77" /etc/network/interfaces)"'
+      'cat /home/alice/.config/ristux/desktop.conf'
+      'grep second2 /home/alice/.local/state/ristux/desktop.log; echo "found: $?"' "__prompt"
+    )
+    EXPECTS=(
+      "^groups: bob sudo$"
+      "^drwx.* bob *bob .*/home/bob$"
+      "^I am bob$"
+      "^address: 1$"
+      "^in the file: 1$"
+      "^layout = gb$"
+      "^found: [12]$"
+    )
     ;;
   shell)
     # The panel, the launcher, the settings, and the files, as a user has them.
@@ -1933,6 +1987,16 @@ if [[ "$SCENARIO" == volumes ]]; then
   done
 fi
 
+if [[ "$SCENARIO" == encryption ]]; then
+  SCRATCH="$(mktemp -d)"
+  trap 'rm -rf "$SCRATCH"' EXIT
+  dd if=/dev/zero of="$SCRATCH/empty" bs=1048576 count=0 seek=300 2>/dev/null
+  gunzip -c rootfs/testdata/encrypted-by-linux.img.gz > "$SCRATCH/linux"
+  for disk in empty linux; do
+    QEMU_ARGS+=(-drive "file=$SCRATCH/$disk,format=raw,if=virtio")
+  done
+fi
+
 if [[ "$SCENARIO" == sd-cards ]]; then
   cp -c "$DISK_IMAGE" "$SCRATCH/copy" 2>/dev/null || cp "$DISK_IMAGE" "$SCRATCH/copy"
   # The sizes of cards are powers of two. Those over 2 GiB count in sectors.
@@ -1955,6 +2019,17 @@ if [[ "$SCENARIO" == sd-cards ]]; then
     -device "emmc,bus=/i440FX-pcihost/pci.0/sd2/sd-bus,drive=chip"
     -device "sdhci-pci,id=sd3"
     -device "sd-card,bus=/i440FX-pcihost/pci.0/sd3/sd-bus,drive=slot"
+  )
+fi
+
+if [[ "$SCENARIO" == break-calls ]]; then
+  # For disk_check.
+  SCRATCH="$(mktemp -d)"
+  trap 'rm -rf "$SCRATCH"' EXIT
+  dd if=/dev/zero of="$SCRATCH/empty" bs=1048576 count=0 seek=64 2>/dev/null
+  QEMU_ARGS+=(
+    -drive "file=$SCRATCH/empty,if=none,id=empty,format=raw"
+    -device "virtio-blk-pci,drive=empty"
   )
 fi
 

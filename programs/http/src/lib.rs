@@ -4,6 +4,7 @@ pub mod tls;
 pub mod url;
 
 use std::{
+    collections::VecDeque,
     io::{self, BufRead, BufReader, Read, Write},
     net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
     os::unix::net::UnixStream,
@@ -202,7 +203,16 @@ pub fn connect(
     }
     let limit = way.connect_time.unwrap_or(Duration::from_secs(300));
     let mut last = None;
-    for address in &addresses {
+    // Some networks lose everything that goes to addresses of one kind. A first round does not
+    // wait long for any of them, so that one that works is found soon.
+    const FIRST_ROUND: Duration = Duration::from_secs(2);
+    let first_time = match addresses.len() {
+        1 => limit,
+        _ => FIRST_ROUND,
+    };
+    let first_round = addresses.iter().map(|address| (*address, first_time));
+    let mut waiting: VecDeque<_> = first_round.collect();
+    while let Some((address, time)) = waiting.pop_front() {
         let mut left = limit.saturating_sub(begin.elapsed());
         if let Some(end) = end {
             left = left.min(end.saturating_duration_since(Instant::now()));
@@ -214,11 +224,14 @@ pub fn connect(
         if way.is_verbose {
             eprintln!("*   Trying {address}...");
         }
-        let stream = match TcpStream::connect_timeout(address, left) {
+        let stream = match TcpStream::connect_timeout(&address, left.min(time)) {
             Ok(stream) => stream,
             Err(err) => {
                 if way.is_verbose {
                     eprintln!("* connect to {address} failed: {}", describe(&err));
+                }
+                if err.kind() == io::ErrorKind::TimedOut && time < limit {
+                    waiting.push_back((address, limit));
                 }
                 last = Some(err);
                 continue;

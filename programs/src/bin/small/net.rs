@@ -265,13 +265,17 @@ impl Filter<'_> {
                 None => (host, 128),
             };
             let host = host.trim_start_matches('[').trim_end_matches(']');
-            is_there = match (host.parse().map_err(|_| wrong())?, end.ip()) {
+            // The end may have an address of IPv4 on a socket for both kinds.
+            is_there = match (host.parse().map_err(|_| wrong())?, end.ip().to_canonical()) {
                 (IpAddr::V4(wanted), IpAddr::V4(ip)) => {
-                    let ignored = 32 - length.min(32);
-                    let start = |ip: Ipv4Addr| u64::from(ip.to_bits()) >> ignored;
-                    start(wanted) == start(ip)
+                    let different = wanted.to_bits() ^ ip.to_bits();
+                    different.leading_zeros() >= length.min(32)
                 }
-                (wanted, ip) => wanted == ip,
+                (IpAddr::V6(wanted), IpAddr::V6(ip)) => {
+                    let different = wanted.to_bits() ^ ip.to_bits();
+                    different.leading_zeros() >= length.min(128)
+                }
+                _ => false,
             };
         }
         Ok(match compare.as_str() {
@@ -641,11 +645,12 @@ pub fn nc() -> Outcome {
     let words: Vec<String> = found.rest.iter().map(|word| shown(word)).collect();
     let failed = |err: io::Error| (1, describe(&err));
     if has('l') {
+        let everywhere = if has('6') { "::" } else { "0.0.0.0" };
         let (host, port) = match (words.as_slice(), value('p')) {
             ([host, port], _) => (host.clone(), port.clone()),
             ([host], Some(port)) => (host.clone(), port),
-            ([port], None) => (String::from("0.0.0.0"), port.clone()),
-            ([], Some(port)) => (String::from("0.0.0.0"), port),
+            ([port], None) => (String::from(everywhere), port.clone()),
+            ([], Some(port)) => (String::from(everywhere), port),
             _ => return Err(usage()),
         };
         let (port, _) = ports(&port, kind).map_err(|err| (1, err))?;

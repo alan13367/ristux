@@ -4,14 +4,14 @@
 use std::{
     collections::BTreeSet,
     fs,
-    net::Ipv4Addr,
+    net::IpAddr,
     path::{Path, PathBuf},
     process::Command,
 };
 
 use ristux_programs::describe;
 
-use crate::cards::Kernel;
+use crate::cards::{Family, Kernel, NEARBY, PERMANENT, Route};
 
 const FILE: &str = "/etc/network/interfaces";
 
@@ -37,11 +37,14 @@ A fixed address looks like this in the file:
       dns-nameservers 192.168.1.1
 
 With 'inet dhcp' instead, the network decides, as it does for cards that are not in the file.
+'iface eth0 inet6 static' has an address of IPv6 in the same way. Those that a router announces
+are there, too; 'inet6 auto' only says so.
 ";
 
-#[derive(Debug, Default, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct Stanza {
     name: String,
+    family: Family,
     method: String,
     options: Vec<(String, String)>,
 }
@@ -55,10 +58,9 @@ pub struct Settings {
 /// What a stanza means for a card with a fixed address.
 #[derive(Debug, Eq, PartialEq)]
 struct Fixed {
-    ip: Ipv4Addr,
+    ip: IpAddr,
     len: u8,
-    gateway: Option<Ipv4Addr>,
-    names: Option<Ipv4Addr>,
+    gateway: Option<IpAddr>,
 }
 
 impl Stanza {
@@ -69,32 +71,46 @@ impl Stanza {
             .map(|(_, value)| &**value)
     }
 
+    /// An address of the family that this is about.
+    fn parse(&self, name: &str, text: &str) -> Result<IpAddr, String> {
+        let ip = text.parse().ok();
+        ip.filter(|ip| Family::of(*ip) == self.family)
+            .ok_or_else(|| format!("{name} '{text}' is not an address"))
+    }
+
     fn fixed(&self) -> Result<Fixed, String> {
-        let wrong = |name: &str, value: &str| format!("{name} '{value}' is not an address");
         let one = |name: &str| self.all(&[name]).last().map(str::to_owned);
-        let ip = |name: &str| {
-            let text = one(name);
-            let first = text
-                .as_deref()
-                .and_then(|text| text.split_whitespace().next());
-            first
-                .map(|text| text.parse().map_err(|_| wrong(name, text)))
-                .transpose()
-        };
         let text = one("address").ok_or("an address is missing")?;
         let (address, len) = match text.split_once('/') {
             Some((address, len)) => (address.to_owned(), Some(len.to_owned())),
             None => (text, one("netmask")),
         };
+        let usual = match self.family {
+            Family::V4 => 24,
+            Family::V6 => 64,
+        };
+        let parse_len = |len: String| {
+            super::parse_len(&len, self.family)
+                .ok_or_else(|| format!("netmask '{len}' is not an address"))
+        };
         Ok(Fixed {
-            ip: address.parse().map_err(|_| wrong("address", &address))?,
-            len: match len {
-                Some(len) => super::parse_len(&len).ok_or_else(|| wrong("netmask", &len))?,
-                None => 24,
+            ip: self.parse("address", &address)?,
+            len: len.map_or(Ok(usual), parse_len)?,
+            gateway: match one("gateway") {
+                Some(text) => Some(self.parse("gateway", &text)?),
+                None => None,
             },
-            gateway: ip("gateway")?,
-            names: ip("dns-nameservers")?,
         })
+    }
+
+    /// Who looks up names, which can be of either family.
+    fn names(&self) -> Result<Vec<IpAddr>, String> {
+        let words = self.all(&["dns-nameservers", "dns-nameserver"]);
+        let words = words.flat_map(str::split_whitespace);
+        let wrong = |text| format!("dns-nameservers '{text}' is not an address");
+        words
+            .map(|text| text.parse().map_err(|_| wrong(text)))
+            .collect()
     }
 }
 
@@ -161,15 +177,23 @@ impl Settings {
                     let [name, family, method] = words[..] else {
                         return Err((at + 1, "a card, a family, and a method belong here".into()));
                     };
-                    let is_known = ["loopback", "static", "dhcp", "manual"].contains(&method);
-                    if family == "inet" && !is_known {
+                    let family = match family {
+                        "inet" => Family::V4,
+                        "inet6" => Family::V6,
+                        _ => return Err((at + 1, format!("unknown family '{family}'"))),
+                    };
+                    let is_known = match family {
+                        Family::V4 => ["loopback", "static", "dhcp", "manual"].contains(&method),
+                        Family::V6 => ["loopback", "static", "auto", "manual"].contains(&method),
+                    };
+                    if !is_known {
                         return Err((at + 1, format!("unknown method '{method}'")));
                     }
                     is_inside = true;
                     settings.stanzas.push(Stanza {
                         name: name.into(),
-                        // There is no IPv6 yet.
-                        method: if family == "inet" { method } else { "skip" }.into(),
+                        family,
+                        method: method.into(),
                         options: Vec::new(),
                     });
                 }
@@ -189,9 +213,7 @@ impl Settings {
 
     fn of<'a>(&'a self, name: &'a str) -> Vec<&'a Stanza> {
         let stanzas = self.stanzas.iter();
-        stanzas
-            .filter(|stanza| stanza.name == name && stanza.method != "skip")
-            .collect()
+        stanzas.filter(|stanza| stanza.name == name).collect()
     }
 }
 
@@ -245,7 +267,10 @@ impl Change<'_> {
             self.step(command, |_| {
                 let mut shell = Command::new("/bin/sh");
                 shell.args(["-c", command]).env("IFACE", &stanza.name);
-                let status = shell.env("METHOD", &stanza.method).status()?;
+                let status = shell
+                    .env("METHOD", &stanza.method)
+                    .env("ADDRFAM", stanza.family.name())
+                    .status()?;
                 match status.success() {
                     true => Ok(()),
                     false => Err(std::io::Error::other(status.to_string())),
@@ -255,53 +280,81 @@ impl Change<'_> {
         Ok(())
     }
 
+    /// Removes the addresses that somebody has set by hand, or that DHCP has found.
+    fn flush(&self, name: &str, family: Family) -> Result<(), String> {
+        let option = if family == Family::V6 { "-6 " } else { "" };
+        self.step(&format!("ip {option}addr flush dev {name}"), |kernel| {
+            if family == Family::V4 {
+                kernel.end_dhcp(name)?;
+            }
+            let cards = kernel.cards()?;
+            for card in cards.iter().filter(|card| card.name == name) {
+                let own = card.addresses.iter().filter(|own| {
+                    Family::of(own.ip) == family
+                        && own.flags & PERMANENT != 0
+                        && (family == Family::V4 || own.scope != NEARBY)
+                });
+                for own in own {
+                    kernel.remove_address(card.index, (own.ip, own.len))?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn up(&self, stanza: &Stanza) -> Result<(), String> {
-        let name = &*stanza.name;
+        let (name, family) = (&*stanza.name, stanza.family);
+        let option = if family == Family::V6 { "-6 " } else { "" };
         self.run(stanza, &["pre-up"])?;
+        if !["loopback", "manual"].contains(&&*stanza.method) {
+            self.step(&format!("ip link set {name} up"), |kernel| {
+                kernel.turn(name, true)
+            })?;
+        }
         match &*stanza.method {
             "static" => {
-                let Fixed {
-                    ip,
-                    len,
-                    gateway,
-                    names,
-                } = stanza.fixed()?;
-                self.step(&format!("ip link set {name} up"), |kernel| {
-                    kernel.turn(name, true)
-                })?;
+                let Fixed { ip, len, gateway } = stanza.fixed()?;
+                let card = |kernel: &Kernel| {
+                    let mut cards = kernel.cards()?.into_iter();
+                    let card = cards.find(|card| card.name == name);
+                    card.map(|card| card.index)
+                        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENODEV))
+                };
                 // Nothing of the settings from before may stay.
-                self.step(&format!("ip addr flush dev {name}"), |kernel| {
-                    kernel.remove_address(name)
-                })?;
-                self.step(&format!("ip addr add {ip}/{len} dev {name}"), |kernel| {
-                    kernel.set_address(name, ip, len)
+                self.flush(name, family)?;
+                let what = format!("ip {option}addr add {ip}/{len} dev {name}");
+                self.step(&what, |kernel| {
+                    kernel.add_address(card(kernel)?, (ip, len), true)
                 })?;
                 if let Some(gateway) = gateway {
-                    let what = format!("ip route add default via {gateway} dev {name}");
+                    let what = format!("ip {option}route replace default via {gateway} dev {name}");
                     self.step(&what, |kernel| {
-                        kernel.set_route(true, Some(gateway), Some(name))
-                    })?;
-                }
-                if let Some(names) = names {
-                    self.step(&format!("names are looked up by {names}"), |kernel| {
-                        kernel.set_names(name, names)
+                        let route = Route {
+                            gateway: Some(gateway),
+                            card: Some(card(kernel)?),
+                            ..Route::default()
+                        };
+                        kernel.add_route(family, &route, true)
                     })?;
                 }
             }
             "dhcp" => {
-                self.step(&format!("ip link set {name} up"), |kernel| {
-                    kernel.turn(name, true)
-                })?;
-                self.step(&format!("DHCP on {name}"), |kernel| {
-                    kernel.set_automatic(name)
-                })?;
+                self.step(&format!("DHCP on {name}"), |kernel| kernel.start_dhcp(name))?;
             }
-            "manual" => {
-                self.step(&format!("ip addr flush dev {name}"), |kernel| {
-                    kernel.remove_address(name)
-                })?;
-            }
+            "manual" => self.flush(name, family)?,
             _ => {}
+        }
+        let names = stanza.names()?;
+        if family == Family::V4 && !names.is_empty() {
+            // Those of IPv6 come later, and in addition.
+            self.step(&format!("nobody looks up names on {name}"), |kernel| {
+                kernel.forget_names(name)
+            })?;
+        }
+        for ip in names {
+            self.step(&format!("names are looked up by {ip}"), |kernel| {
+                kernel.add_name(name, ip)
+            })?;
         }
         self.run(stanza, &["up", "post-up"])
     }
@@ -310,9 +363,7 @@ impl Change<'_> {
         let name = &*stanza.name;
         self.run(stanza, &["down", "pre-down"])?;
         if stanza.method != "loopback" {
-            self.step(&format!("ip addr flush dev {name}"), |kernel| {
-                kernel.remove_address(name)
-            })?;
+            self.flush(name, stanza.family)?;
             self.step(&format!("ip link set {name} down"), |kernel| {
                 kernel.turn(name, false)
             })?;
@@ -407,19 +458,28 @@ mod tests {
         let text = "# comment\nsource /etc/network/interfaces.d/*\n\nauto lo eth0\n\
             iface lo inet loopback\n\nallow-hotplug eth1\niface eth0 inet static\n\
             \taddress 192.168.1.10/24\n  gateway 192.168.1.1\n  dns-nameservers 9.9.9.9 \\\n 1.1.1.1\n\
-            iface eth0 inet6 auto\n  up nothing\niface eth1 inet dhcp\n";
+            iface eth0 inet6 static\n  address 2001:db8::5\n  gateway fe80::1\n\
+            iface eth1 inet dhcp\niface eth1 inet6 auto\n";
         let settings = parse(text).unwrap();
         assert_eq!(settings.automatic, ["lo", "eth0", "eth1"]);
-        let [eth0] = settings.of("eth0")[..] else {
-            panic!("one stanza");
+        let [eth0, v6] = settings.of("eth0")[..] else {
+            panic!("two stanzas");
         };
         let fixed = Fixed {
-            ip: Ipv4Addr::new(192, 168, 1, 10),
+            ip: "192.168.1.10".parse().unwrap(),
             len: 24,
-            gateway: Some(Ipv4Addr::new(192, 168, 1, 1)),
-            names: Some(Ipv4Addr::new(9, 9, 9, 9)),
+            gateway: Some("192.168.1.1".parse().unwrap()),
         };
         assert_eq!(eth0.fixed(), Ok(fixed));
+        let names: [IpAddr; 2] = [[9, 9, 9, 9].into(), [1, 1, 1, 1].into()];
+        assert_eq!(eth0.names().unwrap(), names);
+        let fixed = Fixed {
+            ip: "2001:db8::5".parse().unwrap(),
+            len: 64,
+            gateway: Some("fe80::1".parse().unwrap()),
+        };
+        assert_eq!(v6.fixed(), Ok(fixed));
+        assert_eq!(settings.of("eth1").len(), 2);
         assert_eq!(settings.of("eth1")[0].method, "dhcp");
     }
 
@@ -437,10 +497,13 @@ mod tests {
         assert_eq!(fixed("address 10.0.0.1").unwrap().len, 24);
         assert!(fixed("").is_err());
         assert!(fixed("address 10.0.0").is_err());
+        assert!(fixed("address ::1").is_err());
         assert!(fixed("address 10.0.0.1/33").is_err());
         assert!(fixed("address 10.0.0.1\nnetmask 255.0.255.0").is_err());
         assert_eq!(parse("address 10.0.0.1").unwrap_err().0, 1);
         assert_eq!(parse("\niface eth0 inet").unwrap_err().0, 2);
         assert_eq!(parse("iface eth0 inet magic").unwrap_err().0, 1);
+        assert_eq!(parse("iface eth0 inet6 dhcp").unwrap_err().0, 1);
+        assert_eq!(parse("iface eth0 ipx static").unwrap_err().0, 1);
     }
 }

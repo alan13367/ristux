@@ -18,6 +18,10 @@ use ristux_userland::{
 };
 
 const EPERM: isize = -1;
+const ENXIO: isize = -6;
+const EBADF: isize = -9;
+const EFAULT: isize = -14;
+const ENOTBLK: isize = -15;
 const EBUSY: isize = -16;
 const EINVAL: isize = -22;
 const ENOTTY: isize = -25;
@@ -39,18 +43,20 @@ fn main(args: &[&[u8]]) -> i32 {
         .map(|name| String::from_utf8_lossy(name).into_owned())
         .collect();
     let Some((copy, disks)) = names.split_first() else {
-        print("usage: disk_check <copy of the system> <disk to destroy>...\n");
+        print("usage: disk_check <copy of the system, or -> <disk to destroy>...\n");
         return 2;
     };
     let mut checks = Checks::new("disk_check", false);
     let devices = text("/proc/devices.txt");
-    for name in &names {
+    for name in names.iter().filter(|name| *name != "-") {
         let is_listed = devices
             .lines()
             .any(|line| line.starts_with(&format!("disk\t{name}\t")));
         checks.that(&format!("{name}: in /proc/devices.txt"), is_listed);
     }
-    second_system(&mut checks, copy);
+    if copy != "-" {
+        second_system(&mut checks, copy);
+    }
     for name in disks {
         let Some(disk) = inst::open(format!("/dev/{name}").as_bytes(), inst::O_RDWR) else {
             checks.that(&format!("{name}: open"), false);
@@ -59,6 +65,7 @@ fn main(args: &[&[u8]]) -> i32 {
         bytes(&mut checks, name, disk);
         requests(&mut checks, name, disk);
         partitions(&mut checks, name, disk);
+        encrypted(&mut checks, name, disk);
         let _ = sys::close(disk);
     }
     at_the_same_time(&mut checks, disks);
@@ -271,6 +278,106 @@ fn mount(name: &str) -> isize {
 
 fn unmount() -> isize {
     sys::umount(cstr(POINT.as_bytes()).as_ptr())
+}
+
+/// A part of the disk that is encrypted, and what must not work.
+fn encrypted(checks: &mut Checks, name: &str, disk: i32) {
+    const START: usize = 16;
+    const SECTORS: usize = 4096;
+    const NAME: *const u8 = c"disk_check".as_ptr().cast();
+    let title = |what: &str| format!("{name}: encrypted: {what}");
+    let key = pattern(64, 5);
+    let view = |number: isize| {
+        let path = format!("/dev/dm-{number}");
+        inst::open(path.as_bytes(), inst::O_RDWR).unwrap_or(-1)
+    };
+    for unit in [1, 8] {
+        let title = |what: &str| title(&format!("{what} ({unit})"));
+        let place = [START, SECTORS, unit];
+        let number = sys::encrypted_open(disk, place, key.as_ptr(), NAME);
+        checks.that(&title("open"), number >= 0);
+        let part = view(number);
+        let size = inst::block_size_bytes(part).unwrap_or(0) as usize;
+        checks.that(&title("size"), size == SECTORS * SECTOR);
+        let data = pattern(300_000, unit);
+        // At the start of a sector and in the middle of one, in units that are shared.
+        for at in [0, 700_001] {
+            checks.is(
+                &title("write"),
+                write_at(part, at, &data),
+                data.len() as isize,
+            );
+        }
+        checks.is(&title("save"), sys::fsync(part), 0);
+        checks.that(&title("read"), read_at(part, 700_001, data.len()) == data);
+        checks.that(
+            &title("the disk has something else"),
+            read_at(disk, START * SECTOR, 4096) != data[..4096],
+        );
+        let again = |place| sys::encrypted_open(disk, place, key.as_ptr(), NAME);
+        checks.is(&title("the same part again"), again(place), EBUSY);
+        let _ = sys::close(part);
+        checks.is(&title("close"), sys::encrypted_close(NAME), 0);
+        checks.is(&title("close again"), sys::encrypted_close(NAME), ENXIO);
+        // Now nothing of it is in memory.
+        let part = view(again(place));
+        checks.that(
+            &title("read after opening again"),
+            read_at(part, 0, data.len()) == data && read_at(part, 700_001, data.len()) == data,
+        );
+        let _ = sys::close(part);
+        let _ = sys::encrypted_close(NAME);
+        let other = pattern(64, 6);
+        let part = view(sys::encrypted_open(disk, place, other.as_ptr(), NAME));
+        checks.that(&title("another key"), read_at(part, 0, 512) != data[..512]);
+        let _ = sys::close(part);
+        let _ = sys::encrypted_close(NAME);
+    }
+
+    let try_it = |fd, place, key: *const u8, name: &core::ffi::CStr| {
+        let result = sys::encrypted_open(fd, place, key, name.as_ptr().cast());
+        if result >= 0 {
+            let _ = sys::encrypted_close(name.as_ptr().cast());
+        }
+        result
+    };
+    let (place, right) = ([START, SECTORS, 1], key.as_ptr());
+    for (what, place) in [
+        ("a unit of 3 sectors", [START, SECTORS, 3]),
+        ("behind the end", [usize::MAX / SECTOR, 0, 1]),
+        ("too much", [START, usize::MAX, 1]),
+    ] {
+        checks.is(&title(what), try_it(disk, place, right, c"other"), EINVAL);
+    }
+    for wrong in [c"", c"a/b", c".."] {
+        checks.is(
+            &title("a wrong name"),
+            try_it(disk, place, right, wrong),
+            EINVAL,
+        );
+    }
+    checks.is(
+        &title("a wrong address"),
+        try_it(disk, place, 8 as *const u8, c"other"),
+        EFAULT,
+    );
+    checks.is(&title("no file"), try_it(-1, place, right, c"other"), EBADF);
+    let null = inst::open(b"/dev/null", inst::O_RDWR).unwrap_or(-1);
+    checks.is(
+        &title("no disk"),
+        try_it(null, place, right, c"other"),
+        ENOTBLK,
+    );
+    let _ = sys::close(null);
+    let first = sys::encrypted_open(disk, place, right, NAME);
+    checks.that(&title("for the last ones"), first >= 0);
+    let status = checks::status_of(|| {
+        let _ = sys::setuid(1000);
+        let opened = sys::encrypted_open(disk, [START, 8, 1], right, c"other".as_ptr().cast());
+        i32::from(opened != EPERM || sys::encrypted_close(NAME) != EPERM)
+    });
+    checks.is(&title("only for root"), status as isize, 0);
+    let _ = sys::encrypted_close(NAME);
 }
 
 /// Two filesystems of the same kind, each on its own disk.

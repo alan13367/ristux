@@ -553,7 +553,7 @@ pub fn start_init(path: &str) -> Result<(), ExecError> {
         pid,
         Arc::clone(&memory),
         &frame,
-        0,
+        NO_THREAD_DATA as u64,
         fpu::initial_state(),
     )
     .ok_or(ExecError::OutOfMemory)?;

@@ -672,6 +672,19 @@ impl Connection {
         self.timed = None;
     }
 
+    /// Larger segments do not arrive. What is under way is sent again in smaller ones.
+    pub fn narrow(&mut self, size: usize) {
+        if size >= self.max_size {
+            return;
+        }
+        self.max_size = size.max(64);
+        if self.sent.is_after(self.acknowledged) && !self.is_opening() {
+            self.next = self.acknowledged;
+            self.ignores_until = Some(self.sent);
+            self.timed = None;
+        }
+    }
+
     fn measure(&mut self, time: u64) {
         self.round_trip = Some(match self.round_trip {
             None => (time, time / 2),

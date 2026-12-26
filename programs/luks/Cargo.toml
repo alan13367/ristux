@@ -1,0 +1,15 @@
+[package]
+name = "ristux-luks"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Reads and writes the headers of encrypted disks (LUKS2)"
+
+[dependencies]
+aes = "0.9"
+argon2 = { version = "0.6.0-rc.8", default-features = false, features = ["alloc", "parallel", "zeroize"] }
+libc = "0.2"
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha1 = "0.11"
+sha2 = "0.11"

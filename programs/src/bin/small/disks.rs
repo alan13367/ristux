@@ -186,7 +186,7 @@ fn rows() -> Result<Vec<Row>, (u8, String)> {
     })?;
     let mounts = mounts();
     let mut last = Table::default();
-    Ok(devices
+    let rows: Vec<Row> = devices
         .into_iter()
         .map(|device| {
             let file = File::open(device.path()).ok();
@@ -219,7 +219,20 @@ fn rows() -> Result<Vec<Row>, (u8, String)> {
                 device,
             }
         })
-        .collect())
+        .collect();
+    // What shows the contents of another device comes after it.
+    let (views, mut rows): (Vec<Row>, Vec<Row>) =
+        rows.into_iter().partition(|row| row.device.below.is_some());
+    for view in views {
+        let is_below = |row: &Row| Some(&row.device.name) == view.device.below.as_ref();
+        let place = rows.iter().position(is_below);
+        rows.insert(place.map_or(rows.len(), |place| place + 1), view);
+    }
+    Ok(rows)
+}
+
+fn is_above(above: &Row, row: &Row) -> bool {
+    row.device.above() == Some(&above.device.name)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -249,15 +262,21 @@ impl Style {
             false => name.to_owned(),
         };
         let is_partition = device.parent.is_some();
+        let is_view = device.bus == "mapped";
         let some = |value: u64| match value {
             0 => String::new(),
             value => value.to_string(),
         };
         let file = || fs::metadata(device.path()).ok();
         match column {
+            "NAME" if is_view => named(&match self.has_paths {
+                true => format!("mapper/{}", device.model),
+                false => device.model.clone(),
+            }),
+            "PATH" if is_view => format!("/dev/mapper/{}", device.model),
             "NAME" | "KNAME" => named(&device.name),
             "PATH" => device.path(),
-            "PKNAME" => device.parent.as_deref().map(named).unwrap_or_default(),
+            "PKNAME" => device.above().map(|name| named(name)).unwrap_or_default(),
             "MAJ:MIN" => format!("{:>3}:{:<3}", device.number.0, device.number.1),
             "FSAVAIL" => size(row.space.map(|space| space[2])),
             "FSSIZE" => size(row.space.map(|space| space[0])),
@@ -285,6 +304,7 @@ impl Style {
             "START" => some(row.entry.start),
             "RO" => u8::from(device.is_read_only).to_string(),
             "RM" | "HOTPLUG" => u8::from(device.bus == "usb").to_string(),
+            "MODEL" | "TRAN" if is_view => String::new(),
             "MODEL" => device.model.clone(),
             "SIZE" => size(Some(device.sectors * 512)),
             "OWNER" => file()
@@ -305,6 +325,7 @@ impl Style {
                 .unwrap_or_default(),
             "LOG-SEC" | "PHY-SEC" => String::from("512"),
             "TYPE" if is_partition => String::from("part"),
+            "TYPE" if is_view => String::from("crypt"),
             "TYPE" => String::from("disk"),
             "TRAN" if device.bus == "memory" => String::new(),
             "TRAN" => device.bus.clone(),
@@ -427,14 +448,19 @@ pub fn lsblk() -> Outcome {
             // Some were found, and some were not.
             status = 64;
         }
-        rows.retain(|row| {
-            let parent = row.device.parent.as_ref();
-            wanted.contains(&row.device.name)
-                || has_partitions && parent.is_some_and(|name| wanted.contains(name))
-        });
+        if has_partitions {
+            // Each comes after the one that it is a part of.
+            for row in &rows {
+                let above = row.device.above();
+                if above.is_some_and(|name| wanted.contains(name)) {
+                    wanted.push(row.device.name.clone());
+                }
+            }
+        }
+        rows.retain(|row| wanted.contains(&row.device.name));
     }
     if !has_partitions {
-        rows.retain(|row| row.device.parent.is_none() || !found.rest.is_empty());
+        rows.retain(|row| row.device.above().is_none() || !found.rest.is_empty());
     }
     if let Some((column, kind)) = order {
         let exact = Style {
@@ -499,17 +525,18 @@ fn print_table(
         lines.push(columns.iter().map(|(name, _)| (*name).to_owned()).collect());
     }
     for (index, row) in rows.iter().enumerate() {
-        let parent = &row.device.parent;
-        let in_tree = |other: &Row| parent.is_some() && other.device.parent == *parent;
-        let is_last = !rows.get(index + 1).is_some_and(in_tree);
-        let has_disk = rows
-            .iter()
-            .any(|other| Some(&other.device.name) == parent.as_ref());
-        let [mark, below] = match (has_disk, is_last) {
-            (false, _) => ["", ""],
-            (true, false) => [marks[0], marks[2]],
-            (true, true) => [marks[1], marks[3]],
-        };
+        let (mut mark, mut below) = (String::new(), String::new());
+        let mut at = index;
+        while let Some(above) = rows.iter().position(|other| is_above(other, &rows[at])) {
+            let is_last = !rows[at + 1..].iter().any(|row| is_above(&rows[above], row));
+            let [own, rest] = match is_last {
+                false => [marks[0], marks[2]],
+                true => [marks[1], marks[3]],
+            };
+            mark.insert_str(0, if at == index { own } else { rest });
+            below.insert_str(0, rest);
+            at = above;
+        }
         let values: Vec<String> = columns
             .iter()
             .map(|(name, _)| style.value(row, name))
@@ -520,7 +547,7 @@ fn print_table(
                 let part = value.split('\n').nth(number).unwrap_or_default();
                 match (*name, number) {
                     ("NAME", 0) => format!("{mark}{part}"),
-                    ("NAME", _) => below.to_owned(),
+                    ("NAME", _) => below.clone(),
                     _ => part.to_owned(),
                 }
             });
@@ -564,6 +591,22 @@ fn quoted(text: &str) -> String {
     out + "\""
 }
 
+/// A device with everything that is on it. `object` writes one, given the text of the others.
+fn branch(
+    rows: &[Row],
+    row: &Row,
+    depth: usize,
+    object: &dyn Fn(&Row, usize, Option<String>) -> String,
+) -> String {
+    let children: Vec<String> = rows
+        .iter()
+        .filter(|other| is_above(row, other))
+        .map(|other| branch(rows, other, depth + 6, object))
+        .collect();
+    let children = (!children.is_empty()).then(|| children.join(","));
+    object(row, depth, children)
+}
+
 fn json(rows: &[Row], columns: &[(&'static str, Kind)], style: &Style) {
     let object = |row: &Row, depth: usize, children: Option<String>| {
         let pad = " ".repeat(depth);
@@ -596,22 +639,11 @@ fn json(rows: &[Row], columns: &[(&'static str, Kind)], style: &Style) {
         }
         format!("{{\n{}\n{pad}}}", fields.join(",\n"))
     };
-    let is_child = |row: &&Row| {
-        rows.iter()
-            .any(|disk| Some(&disk.device.name) == row.device.parent.as_ref())
-    };
+    let tree = |row: &Row, depth: usize| branch(rows, row, depth, &object);
     let disks: Vec<String> = rows
         .iter()
-        .filter(|row| !is_child(row))
-        .map(|disk| {
-            let children: Vec<String> = rows
-                .iter()
-                .filter(|row| row.device.parent.as_ref() == Some(&disk.device.name))
-                .map(|row| object(row, 12, None))
-                .collect();
-            let children = (!children.is_empty()).then(|| children.join(","));
-            object(disk, 6, children)
-        })
+        .filter(|row| !rows.iter().any(|other| is_above(other, row)))
+        .map(|disk| tree(disk, 6))
         .collect();
     println!(
         "{{\n   \"blockdevices\": [\n      {}\n   ]\n}}",

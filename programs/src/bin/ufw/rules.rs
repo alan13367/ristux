@@ -1,6 +1,10 @@
 //! The rules, as they are in the file and as people type them.
 
-use std::{fmt, net::Ipv4Addr, str::FromStr};
+use std::{
+    fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    str::FromStr,
+};
 
 /// What the kernel takes at most.
 const MOST_PORTS: usize = 16;
@@ -50,38 +54,54 @@ impl fmt::Display for Action {
 /// Addresses that begin with the same bits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Block {
-    address: Ipv4Addr,
+    address: IpAddr,
     bits: u32,
 }
 
 impl Block {
-    /// `None` within stands for all addresses.
+    /// `None` within stands for all addresses, of both kinds.
     pub fn parse(text: &str) -> Option<Option<Self>> {
-        if matches!(text, "any" | "0.0.0.0/0") {
+        if text == "any" {
             return Some(None);
         }
-        let (address, bits) = text.split_once('/').unwrap_or((text, "32"));
-        let address: Ipv4Addr = address.parse().ok()?;
-        let bits = match bits.parse::<Ipv4Addr>() {
-            // 255.255.255.0
-            Ok(mask) if (!mask.to_bits()).wrapping_add(1).is_power_of_two() => {
-                mask.to_bits().count_ones()
-            }
-            Ok(mask) if mask.to_bits() == 0 => 0,
-            Ok(_) => return None,
-            Err(_) => bits.parse().ok().filter(|bits| *bits <= 32)?,
+        let (address, bits) = match text.split_once('/') {
+            Some((address, bits)) => (address, Some(bits)),
+            None => (text, None),
         };
-        let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
-        let address = Ipv4Addr::from_bits(address.to_bits() & mask);
-        Some((bits > 0).then_some(Self { address, bits }))
+        let address: IpAddr = address.parse().ok()?;
+        let most = if address.is_ipv4() { 32 } else { 128 };
+        let bits = match bits.map(|bits| (bits, bits.parse::<Ipv4Addr>())) {
+            None => most,
+            // 255.255.255.0
+            Some((_, Ok(mask))) if address.is_ipv4() => {
+                let mask = mask.to_bits();
+                Some(mask.count_ones()).filter(|bits| *bits == mask.leading_ones())?
+            }
+            Some((bits, _)) => bits.parse().ok().filter(|bits| *bits <= most)?,
+        };
+        let address = match address {
+            IpAddr::V4(ip) => {
+                let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
+                Ipv4Addr::from_bits(ip.to_bits() & mask).into()
+            }
+            IpAddr::V6(ip) => {
+                let mask = u128::MAX.checked_shl(128 - bits).unwrap_or(0);
+                Ipv6Addr::from_bits(ip.to_bits() & mask).into()
+            }
+        };
+        Some(Some(Self { address, bits }))
+    }
+
+    pub fn is_v6(&self) -> bool {
+        self.address.is_ipv6()
     }
 }
 
 impl fmt::Display for Block {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.bits {
-            32 => write!(f, "{}", self.address),
-            bits => write!(f, "{}/{bits}", self.address),
+        match (self.address, self.bits) {
+            (IpAddr::V4(_), 32) | (IpAddr::V6(_), 128) => write!(f, "{}", self.address),
+            (_, bits) => write!(f, "{}/{bits}", self.address),
         }
     }
 }

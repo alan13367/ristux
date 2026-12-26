@@ -2,7 +2,6 @@
 //! `strings`.
 
 use std::{
-    collections::BTreeSet,
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     net::{IpAddr, ToSocketAddrs},
@@ -517,7 +516,13 @@ fn show_host(database: &str, key: &str, hosts: &str) -> bool {
         }
     }
     let found = (key, 0).to_socket_addrs().into_iter().flatten();
-    let ips: BTreeSet<IpAddr> = found.map(|place| place.ip()).filter(is_wanted).collect();
+    let mut ips: Vec<IpAddr> = Vec::new();
+    for ip in found.map(|place| place.ip()).filter(is_wanted) {
+        // The first ones are the best.
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
     for (index, ip) in ips.iter().enumerate() {
         let ip = ip.to_string();
         if database == "hosts" {

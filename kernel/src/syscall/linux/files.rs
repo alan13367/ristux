@@ -1730,6 +1730,37 @@ pub(super) fn mount(
         })
 }
 
+/// Makes a view of an encrypted part of a device: where it starts, how many sectors it has, and how
+/// many are encrypted together. Returns the number N of `/dev/dm-N`.
+pub(super) fn encrypted_open(
+    fd: usize,
+    [start, sectors, unit]: [u64; 3],
+    key: usize,
+    name: usize,
+) -> Result<u64, i64> {
+    if !user().may_administer() {
+        return Err(EPERM);
+    }
+    let device = file(fd)?.block_device().ok_or(ENOTBLK)?;
+    let name = read_user_cstr_errno(name)?;
+    let mut key = uaccess::read_array(key)?;
+    let result = fs::open_encrypted(device, start, sectors, unit, &key, &name);
+    // Does not stay on the stack of the kernel.
+    // SAFETY: this is ordinary memory. The compiler may not leave this out.
+    unsafe { (&raw mut key).write_volatile([0; _]) };
+    let disk = result.map_err(errno)?;
+    let number = disk.trim_start_matches(|c: char| !c.is_ascii_digit());
+    number.parse().map_err(|_| EINVAL)
+}
+
+pub(super) fn encrypted_close(name: usize) -> Result<u64, i64> {
+    if !user().may_administer() {
+        return Err(EPERM);
+    }
+    let name = read_user_cstr_errno(name)?;
+    fs::close_encrypted(&name).map(|()| 0).map_err(errno)
+}
+
 pub(super) fn umount(target_ptr: usize, flags: i32) -> Result<u64, i64> {
     if !user().may_administer() {
         return Err(EPERM);

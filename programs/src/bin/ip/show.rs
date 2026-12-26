@@ -1,10 +1,13 @@
 //! What `ip` prints, in the formats of iproute2.
 
-use std::{fs, net::Ipv4Addr};
+use std::{fs, net::IpAddr, os::unix::fs::MetadataExt};
 
 use serde_json::{Value, json};
 
-use crate::cards::{Card, IS_RUNNING, broadcast, network};
+use crate::cards::{
+    Address, Card, DEPRECATED, FAILED, FOREVER, Family, NEARBY, Neighbor, PERMANENT, Route,
+    TENTATIVE, THIS_COMPUTER,
+};
 
 /// How to print.
 #[derive(Clone, Copy, Default)]
@@ -18,7 +21,7 @@ pub struct Style {
 }
 
 impl Style {
-    pub fn print(self, value: &Value) {
+    fn print(self, value: &Value) {
         if self.is_pretty {
             println!(
                 "{}",
@@ -33,27 +36,31 @@ impl Style {
     fn print_lines(self, lines: &[String]) {
         println!("{}", lines.join(if self.is_short { "\\" } else { "\n" }));
     }
+
+    /// One line for each thing.
+    fn print_list(self, list: Vec<(String, Value)>) {
+        if self.is_json {
+            return self.print(&list.into_iter().map(|(_, value)| value).collect());
+        }
+        list.iter().for_each(|(line, _)| println!("{line}"));
+    }
 }
 
 fn flags(card: &Card) -> Vec<&'static str> {
-    let is_running = card.flags & IS_RUNNING != 0;
     let names = [
-        ("NO-CARRIER", card.is_up() && !is_running),
+        ("NO-CARRIER", card.is_up() && !card.has_link()),
         ("LOOPBACK", card.is_loopback()),
         ("BROADCAST", !card.is_loopback()),
         ("MULTICAST", !card.is_loopback()),
         ("UP", card.is_up()),
-        ("LOWER_UP", card.is_up() && is_running),
+        ("LOWER_UP", card.is_up() && card.has_link()),
     ];
     let set = names.into_iter().filter(|(_, is_set)| *is_set);
     set.map(|(name, _)| name).collect()
 }
 
 fn state(card: &Card) -> &'static str {
-    match (
-        card.is_loopback(),
-        card.is_up() && card.flags & IS_RUNNING != 0,
-    ) {
+    match (card.is_loopback(), card.is_up() && card.has_link()) {
         (true, _) => "UNKNOWN",
         (_, true) => "UP",
         _ => "DOWN",
@@ -76,8 +83,24 @@ fn hardware(card: &Card) -> (&'static str, &'static str) {
     }
 }
 
-fn scope(card: &Card) -> &'static str {
-    if card.is_loopback() { "host" } else { "global" }
+pub fn scope(number: u8) -> &'static str {
+    match number {
+        NEARBY => "link",
+        THIS_COMPUTER => "host",
+        _ => "global",
+    }
+}
+
+/// Who has made a route.
+fn origin(number: u8) -> &'static str {
+    match number {
+        2 => "kernel",
+        3 => "boot",
+        4 => "static",
+        9 => "ra",
+        16 => "dhcp",
+        _ => "unspec",
+    }
 }
 
 fn head(card: &Card, more: &str) -> String {
@@ -157,183 +180,204 @@ pub fn links(cards: &[Card], style: Style) {
     }
 }
 
-pub fn addresses(cards: &[Card], style: Style) {
+/// What is special about an address, in the order of iproute2.
+fn marks(address: &Address) -> Vec<&'static str> {
+    let has = |flag| address.flags & flag != 0;
+    let names = [
+        ("dadfailed", has(FAILED)),
+        ("deprecated", has(DEPRECATED)),
+        ("tentative", has(TENTATIVE)),
+        ("dynamic", !has(PERMANENT)),
+    ];
+    let set = names.into_iter().filter(|(_, is_set)| *is_set);
+    set.map(|(name, _)| name).collect()
+}
+
+fn address_to_json(card: &Card, address: &Address) -> Value {
+    let family = Family::of(address.ip);
+    let mut info = json!({
+        "family": family.name(),
+        "local": address.ip.to_string(),
+        "prefixlen": address.len,
+        "scope": scope(address.scope),
+        "valid_life_time": address.valid,
+        "preferred_life_time": address.preferred,
+    });
+    if let Some(everybody) = address.everybody {
+        info["broadcast"] = everybody.to_string().into();
+    }
+    if family == Family::V4 {
+        info["label"] = card.name.clone().into();
+    }
+    for mark in marks(address) {
+        info[mark] = true.into();
+    }
+    info
+}
+
+fn address_lines(card: &Card, address: &Address) -> [String; 2] {
+    let family = Family::of(address.ip);
+    let everybody = address.everybody.map(|ip| format!(" brd {ip}"));
+    let mut line = format!(
+        "{} {}/{}{} scope {} ",
+        family.name(),
+        address.ip,
+        address.len,
+        everybody.unwrap_or_default(),
+        scope(address.scope)
+    );
+    for mark in marks(address) {
+        line += mark;
+        line.push(' ');
+    }
+    if family == Family::V4 {
+        line += &card.name;
+    }
+    let time = |seconds| match seconds {
+        FOREVER => "forever".to_owned(),
+        seconds => format!("{seconds}sec"),
+    };
+    let (valid, preferred) = (time(address.valid), time(address.preferred));
+    [
+        line,
+        format!("       valid_lft {valid} preferred_lft {preferred}"),
+    ]
+}
+
+/// The cards with their addresses. Without `has_links`, it is only about the addresses.
+pub fn addresses(cards: &[Card], style: Style, has_links: bool) {
     if style.is_json {
         let mut list = Vec::new();
         for card in cards {
             let mut value = to_json(card, style);
-            let info = card.address.map(|(ip, len)| {
-                let mut info = json!({"family": "inet", "local": ip.to_string(), "prefixlen": len});
-                if !card.is_loopback() {
-                    info["broadcast"] = broadcast(ip, len).to_string().into();
-                }
-                info["scope"] = scope(card).into();
-                if card.is_automatic {
-                    info["dynamic"] = true.into();
-                }
-                info["label"] = card.name.clone().into();
-                info["valid_life_time"] = u32::MAX.into();
-                info["preferred_life_time"] = u32::MAX.into();
-                info
-            });
-            value["addr_info"] = info.into_iter().collect();
+            let info = card.addresses.iter();
+            value["addr_info"] = info.map(|address| address_to_json(card, address)).collect();
             list.push(value);
         }
         return style.print(&Value::Array(list));
     }
     for card in cards {
         if style.is_brief {
-            let ip = card.address.map(|(ip, len)| format!("{ip}/{len} "));
-            let (name, state) = (&card.name, state(card));
-            println!("{name:<16} {state:<14} {}", ip.unwrap_or_default());
+            print!("{:<16} {:<14} ", card.name, state(card));
+            for address in &card.addresses {
+                print!("{}/{} ", address.ip, address.len);
+            }
+            println!();
             continue;
         }
-        let address = card.address.map(|(ip, len)| {
-            let everybody = match card.is_loopback() {
-                true => String::new(),
-                false => format!(" brd {}", broadcast(ip, len)),
-            };
-            let origin = if card.is_automatic { " dynamic" } else { "" };
-            let (scope, name) = (scope(card), &card.name);
-            [
-                format!("inet {ip}/{len}{everybody} scope {scope}{origin} {name}"),
-                "       valid_lft forever preferred_lft forever".into(),
-            ]
-        });
+        let addresses = card.addresses.iter();
+        let addresses = addresses.map(|address| address_lines(card, address));
         if style.is_short {
-            // Only what has an address, with its card in front.
-            if let Some([address, rest]) = address {
+            // Only the addresses, with their card in front.
+            for [address, rest] in addresses {
                 println!("{}: {}    {address}\\{rest}", card.index, card.name);
             }
             continue;
         }
-        let (kind, everybody) = hardware(card);
-        let mut lines = vec![
-            head(card, ""),
-            format!("    link/{kind} {} brd {everybody}", card.mac),
-        ];
+        let mut lines = vec![head(card, "")];
+        if has_links {
+            let (kind, everybody) = hardware(card);
+            lines.push(format!("    link/{kind} {} brd {everybody}", card.mac));
+        }
         if style.has_numbers {
             lines.extend(numbers(card));
         }
-        if let Some([address, rest]) = address {
-            lines.extend([format!("    {address}"), rest]);
-        }
+        lines.extend(addresses.flat_map(|[address, rest]| [format!("    {address}"), rest]));
         style.print_lines(&lines);
     }
 }
 
-/// The routes, in the order in which they are used. The kernel makes them from the addresses.
-pub fn routes(cards: &[Card], style: Style) {
-    let mut list = Vec::new();
-    let used = || {
-        cards
-            .iter()
-            .filter(|card| card.is_up() && !card.is_loopback())
-    };
-    let origin = |card: &Card, own| if card.is_automatic { "dhcp" } else { own };
-    for card in used() {
-        let (Some((ip, _)), Some(gateway)) = (card.address, card.gateway) else {
-            continue;
-        };
-        let protocol = origin(card, "static");
-        list.push((
-            format!(
-                "default via {gateway} dev {} proto {protocol} src {ip} ",
-                card.name
-            ),
-            json!({
-                "dst": "default", "gateway": gateway.to_string(), "dev": card.name,
-                "protocol": protocol, "prefsrc": ip.to_string(), "flags": [],
-            }),
-        ));
-    }
-    for card in used() {
-        let Some((ip, len)) = card.address else {
-            continue;
-        };
-        let to = format!("{}/{len}", network(ip, len));
-        let is_down = card.flags & IS_RUNNING == 0;
-        let end = if is_down { "linkdown " } else { "" };
-        list.push((
-            format!(
-                "{to} dev {} proto kernel scope link src {ip} {end}",
-                card.name
-            ),
-            json!({
-                "dst": to, "dev": card.name, "protocol": "kernel", "scope": "link",
-                "prefsrc": ip.to_string(),
-                "flags": if is_down { vec!["linkdown"] } else { Vec::new() },
-            }),
-        ));
-    }
-    if style.is_json {
-        return style.print(&list.into_iter().map(|(_, value)| value).collect());
-    }
-    list.iter().for_each(|(line, _)| println!("{line}"));
+fn name_of(cards: &[Card], index: Option<u32>) -> &str {
+    let card = cards.iter().find(|card| Some(card.index) == index);
+    card.map_or("?", |card| &card.name)
 }
 
-/// Which way packets to an address take. Returns whether there is one.
-pub fn route_to(all: &[Card], to: Ipv4Addr, style: Style) -> bool {
-    let is_own = |card: &&Card| {
-        card.address.is_some_and(|(ip, _)| ip == to) || card.is_loopback() && to.is_loopback()
-    };
-    let user =
-        fs::metadata("/proc/self").map_or(0, |meta| std::os::unix::fs::MetadataExt::uid(&meta));
-    let has_cable = |card: &&Card| card.flags & IS_RUNNING != 0;
-    let mut cards: Vec<&Card> = all.iter().filter(|card| !card.is_loopback()).collect();
-    cards.sort_by_key(|card| !has_cable(card));
-    let (kind, gateway, card, from) = if all.iter().any(|card| is_own(&card)) {
-        ("local ", None, "lo", Some(to))
-    } else {
-        let near = cards.iter().find(|card| card.is_near(to));
-        let found = near.or_else(|| {
-            let mut cards = cards.iter();
-            cards.find(|card| card.gateway.is_some() && card.is_up())
-        });
-        let Some(card) = found else {
-            return false;
+/// Where a route leads, as text.
+pub fn goal(route: &Route) -> String {
+    match route.to {
+        None => "default".into(),
+        Some((ip, len)) if len == Family::of(ip).bits() => ip.to_string(),
+        Some((ip, len)) => format!("{ip}/{len}"),
+    }
+}
+
+pub fn routes(cards: &[Card], routes: &[(Family, Route)], style: Style) {
+    let list = routes.iter().map(|(family, route)| {
+        let (to, card) = (goal(route), name_of(cards, route.card));
+        let mut line = format!("{to} ");
+        let mut value = json!({"dst": to, "dev": card, "flags": []});
+        let mut add = |name: &str, key: &str, text: String| {
+            line += &format!("{name} {text} ");
+            value[key] = text.into();
         };
-        let gateway = card.gateway.filter(|_| near.is_none());
-        ("", gateway, &*card.name, card.address.map(|(ip, _)| ip))
-    };
-    let from = from.unwrap_or(to);
+        if let Some(gateway) = route.gateway {
+            add("via", "gateway", gateway.to_string());
+        }
+        add("dev", "dev", card.into());
+        if origin(route.origin) != "boot" {
+            add("proto", "protocol", origin(route.origin).into());
+        }
+        if route.scope != 0 {
+            add("scope", "scope", scope(route.scope).into());
+        }
+        if let Some(source) = route.source {
+            add("src", "prefsrc", source.to_string());
+        }
+        if let Some(cost) = route.cost {
+            line += &format!("metric {cost} ");
+            value["metric"] = cost.into();
+        }
+        let mut cards = cards.iter();
+        if cards.any(|card| Some(card.index) == route.card && !card.has_link()) {
+            line += "linkdown ";
+            value["flags"] = json!(["linkdown"]);
+        }
+        if *family == Family::V6 {
+            line += "pref medium";
+            value["pref"] = "medium".into();
+        }
+        (line, value)
+    });
+    style.print_list(list.collect());
+}
+
+/// Which way packets to an address take.
+pub fn route_to(cards: &[Card], to: IpAddr, route: &Route, style: Style) {
+    let user = fs::metadata("/proc/self").map_or(0, |meta| meta.uid());
+    let card = name_of(cards, route.card);
+    let is_v6 = to.is_ipv6();
+    let from = route.source.unwrap_or(to);
     if style.is_json {
         let mut value = json!({"dst": to.to_string(), "dev": card, "prefsrc": from.to_string(),
             "flags": [], "uid": user, "cache": []});
-        if let Some(gateway) = gateway {
+        if let Some(gateway) = route.gateway {
             value["gateway"] = gateway.to_string().into();
         }
-        if !kind.is_empty() {
+        if route.is_local {
             value["type"] = "local".into();
         }
-        style.print(&json!([value]));
-        return true;
+        return style.print(&json!([value]));
     }
-    let way = gateway
-        .map(|gateway| format!("via {gateway} "))
-        .unwrap_or_default();
-    println!("{kind}{to} {way}dev {card} src {from} uid {user} \n    cache ");
-    true
+    let kind = if route.is_local { "local " } else { "" };
+    // IPv6 can also have routes that depend on who sends something.
+    let anybody = if is_v6 { "from :: " } else { "" };
+    let way = route.gateway.map(|gateway| format!("via {gateway} "));
+    let way = way.unwrap_or_default();
+    let end = if is_v6 {
+        "pref medium".into()
+    } else {
+        format!("uid {user} \n    cache ")
+    };
+    println!("{kind}{to} {anybody}{way}dev {card} src {from} {end}");
 }
 
-pub fn neighbors(only: Option<&str>, style: Style) {
-    let text = fs::read_to_string("/proc/net/arp").unwrap_or_default();
-    let mut list = Vec::new();
-    for line in text.lines().skip(1) {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        let [ip, _, _, mac, _, card] = fields[..] else {
-            continue;
-        };
-        if only.is_some_and(|only| only != card) {
-            continue;
-        }
-        list.push((
+pub fn neighbors(cards: &[Card], neighbors: &[Neighbor], style: Style) {
+    let list = neighbors.iter().map(|Neighbor { ip, card, mac }| {
+        let card = name_of(cards, Some(*card));
+        (
             format!("{ip} dev {card} lladdr {mac} REACHABLE "),
-            json!({"dst": ip, "dev": card, "lladdr": mac, "state": ["REACHABLE"]}),
-        ));
-    }
-    if style.is_json {
-        return style.print(&list.into_iter().map(|(_, value)| value).collect());
-    }
-    list.iter().for_each(|(line, _)| println!("{line}"));
+            json!({"dst": ip.to_string(), "dev": card, "lladdr": mac, "state": ["REACHABLE"]}),
+        )
+    });
+    style.print_list(list.collect());
 }

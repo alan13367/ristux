@@ -158,7 +158,12 @@ Each one works alone, has its tests, and leaves a system that can be used.
    - `panel`: programs and their windows, the network, the volume, a calendar, and turning off. A
      click shows or hides a window, and the right button opens another one.
    - `launcher`, with the Super key: programs, commands for a terminal, and ending the session.
-   - `settings`: colors, sizes, the background, the panel, the mouse, and sound.
+   - `settings`: colors, sizes, the background, the panel, the mouse, the keyboard, and sound. The
+     pages for the network, the firewall, users, date and time, and updates belong to the whole
+     computer. The program has no rights for them: it shows the commands that it wants to run, asks
+     for the user's password, and gives it to `sudo`. So a terminal can do all of it as well, and
+     nothing else has to be trusted. New passwords go to `passwd` through a pipe, because everybody
+     can see the words of a command.
    - `files`: copies, moves, renames, and deletes, with a trash as other desktops have it.
    - `pictures`: PNG and JPEG files, and the arrow keys for those beside it.
    - `xdg-open`: opens a file with the program for its kind, as on other systems, and an address
@@ -178,7 +183,6 @@ Each one works alone, has its tests, and leaves a system that can be used.
 
 - **Until there is a driver for the display:** one resolution, chosen by the firmware, one monitor, and
   moving pictures can tear.
-- **Settings** for the network, users, the keyboard, date and time, and updates. Commands do these now.
 - **Programs:** an editor with windows of its own, a player for video and music, a calculator, and
   pictures of the screen. `edit` runs in a terminal.
 - **For programs for Linux:** file dialogs and microphones (portals), scaling, input methods, and

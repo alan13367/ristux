@@ -68,7 +68,9 @@ pub fn size(bytes: u64) -> String {
 /// before small ones, because the first one is suggested.
 pub fn disks() -> Vec<Disk> {
     let all = disks::all().unwrap_or_default();
-    let is_disk = |device: &&disks::Device| device.parent.is_none() && device.bus != "memory";
+    let is_disk = |device: &&disks::Device| {
+        device.parent.is_none() && !matches!(device.bus.as_str(), "memory" | "mapped")
+    };
     let mut found: Vec<Disk> = all
         .iter()
         .filter(is_disk)

@@ -1,17 +1,22 @@
-//! The network: IPv4 with ICMP, UDP, and TCP, over network cards and within this computer, and
-//! UNIX sockets.
+//! The network: IPv4 and IPv6 with ICMP, UDP, and TCP, over network cards and within this
+//! computer, and UNIX sockets.
 //!
 //! Everything about internet sockets is in one `Network` behind one lock. `run` handles
 //! what has arrived and sends what is due. It runs with every call of a program and
 //! regularly in between.
 
-mod datagram;
+pub mod address;
+pub mod datagram;
 mod dhcp;
+mod discovery;
 mod firewall;
-mod interface;
+pub mod interface;
 mod links;
+mod packet;
+mod parcels;
 pub mod questions;
 pub mod report;
+pub mod routes;
 pub mod socket;
 mod tcp;
 mod test;
@@ -21,10 +26,13 @@ use alloc::{boxed::Box, string::String, vec::Vec};
 use core::fmt;
 
 use self::{
-    datagram::Datagrams,
+    address::{Block, IpAddr, Ipv4Addr, SocketAddress},
+    datagram::{About, Datagrams},
     firewall::{Action, Attempt, Firewall, Plan, Protocol},
-    interface::{Content, Packet},
     links::Links,
+    packet::{Content, Packet, Quoted},
+    routes::Route as Way,
+    socket::SocketError,
     tcp::{Route, TcpStack},
 };
 use crate::{
@@ -34,21 +42,29 @@ use crate::{
 
 const ICMP_ECHO_REPLY: u8 = 0;
 const ICMP_ECHO_REQUEST: u8 = 8;
+const ICMP_UNREACHABLE: u8 = 3;
+const ICMP_V6_UNREACHABLE: u8 = 1;
+const ICMP_V6_TOO_BIG: u8 = 2;
+const ICMP_V6_ECHO_REQUEST: u8 = 128;
+const ICMP_V6_ECHO_REPLY: u8 = 129;
+/// How many errors to tell others in a second. Somebody who sends a lot of nonsense does not get as
+/// much back.
+const MOST_ERRORS: u32 = 100;
 /// Most packets to handle in a row, and most rounds. The rest waits for the next time,
 /// so that a flood cannot keep a CPU for ever.
 const MAX_PACKETS: usize = 256;
 const MAX_ROUNDS: usize = 64;
 
 pub use firewall::LONGEST_TEXT as LONGEST_FIREWALL;
-pub use interface::USUAL_HOPS;
+pub use interface::{FOREVER, Origin};
 pub use links::{Card, Change, ChangeError};
+pub use packet::USUAL_HOPS;
 
 /// Spreads what arrives over the sockets that share a port: the one with the best number gets it,
 /// which always is the same one for the same sender.
 fn turn(id: usize, from: SocketAddress) -> u32 {
-    let [a, b, c, d] = from.ip.0;
-    let [e, f] = from.port.to_be_bytes();
-    let bytes = [a, b, c, d, e, f].into_iter().chain(id.to_le_bytes());
+    let ip = from.ip.bytes().iter().copied();
+    let bytes = ip.chain(from.port.to_be_bytes()).chain(id.to_le_bytes());
     let mixed = bytes.fold(0x811c_9dc5_u32, |hash, byte| {
         (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
     });
@@ -69,75 +85,6 @@ impl fmt::Display for MacAddr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let [a, b, c, d, e, g] = self.0;
         write!(f, "{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{g:02x}")
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct Ipv4Addr(pub [u8; 4]);
-
-impl Ipv4Addr {
-    pub const NONE: Self = Self([0; 4]);
-    pub const LOOPBACK: Self = Self([127, 0, 0, 1]);
-    pub const BROADCAST: Self = Self([255; 4]);
-
-    pub fn is_loopback(self) -> bool {
-        self.0[0] == 127
-    }
-
-    /// Whether it can belong to one computer in a network.
-    pub fn is_for_one(self) -> bool {
-        const FIRST_GROUP: u8 = 224;
-        !self.is_loopback() && self.0[0] != 0 && self.0[0] < FIRST_GROUP
-    }
-
-    /// The mask that an address had before there were masks.
-    pub fn usual_mask(self) -> Self {
-        match self.0[0] {
-            0..128 => Self([255, 0, 0, 0]),
-            128..192 => Self([255, 255, 0, 0]),
-            _ => Self([255, 255, 255, 0]),
-        }
-    }
-
-    pub fn is_unspecified(self) -> bool {
-        self == Self::NONE
-    }
-
-    pub fn is_broadcast(self) -> bool {
-        self == Self::BROADCAST
-    }
-}
-
-impl fmt::Display for Ipv4Addr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let [a, b, c, d] = self.0;
-        write!(f, "{a}.{b}.{c}.{d}")
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct SocketAddress {
-    pub ip: Ipv4Addr,
-    pub port: u16,
-}
-
-impl SocketAddress {
-    /// All addresses of this computer, and no port yet.
-    pub const NONE: Self = Self {
-        ip: Ipv4Addr::NONE,
-        port: 0,
-    };
-
-    /// Whether packets could be for both.
-    pub fn overlaps(self, other: Self) -> bool {
-        let is_for_all = self.ip.is_unspecified() || other.ip.is_unspecified();
-        self.port == other.port && (is_for_all || self.ip == other.ip)
-    }
-}
-
-impl fmt::Display for SocketAddress {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.ip, self.port)
     }
 }
 
@@ -180,6 +127,8 @@ struct Network {
     tcp: TcpStack,
     datagrams: Datagrams,
     firewall: Firewall,
+    /// How many errors were told in which second.
+    errors: (u64, u32),
 }
 
 impl Network {
@@ -190,6 +139,7 @@ impl Network {
             tcp: TcpStack::new(),
             datagrams: Datagrams::new(),
             firewall: Firewall::new(),
+            errors: (0, 0),
         }
     }
 
@@ -199,7 +149,7 @@ impl Network {
             .links
             .iter()
             .flat_map(|link| [link.interface.deadline(now), link.dhcp.deadline()]);
-        let all = cards.chain([self.tcp.deadline()]);
+        let all = cards.chain([self.tcp.deadline(), self.links.deadline()]);
         all.flatten().min().unwrap_or(u64::MAX)
     }
 
@@ -218,13 +168,8 @@ impl Network {
             }
             let links = &mut self.links;
             self.tcp.transmit(now, &mut |route, segment| {
-                let packet = Packet {
-                    from: route.local.ip,
-                    to: route.remote.ip,
-                    hops: USUAL_HOPS,
-                    content: Content::Tcp(segment),
-                };
-                links.send(packet, now);
+                let (from, to) = (route.local.ip, route.remote.ip);
+                links.send(Packet::new(from, to, Content::Tcp(segment)), now);
             });
             for address in self.links.take_unreachable() {
                 self.tcp.fail_opening(address);
@@ -239,6 +184,7 @@ impl Network {
     /// Does what becomes due without a packet. To be called regularly.
     fn check_time(&mut self, now: u64) {
         self.tcp.check_time(now);
+        self.links.check_time(now);
         for index in 0..self.links.len() {
             let link = self.links.at(index);
             let interface = &mut link.interface;
@@ -253,7 +199,6 @@ impl Network {
 
     /// Does what the search for an address needs, for the card at a position.
     fn act(&mut self, index: usize, actions: Vec<dhcp::Action>, now: u64) {
-        let link = self.links.at(index);
         for action in actions {
             match action {
                 dhcp::Action::Send(from, to, payload) => {
@@ -262,18 +207,20 @@ impl Network {
                         to: dhcp::SERVER_PORT,
                         payload,
                     };
-                    let packet = Packet {
-                        from,
-                        to,
-                        hops: USUAL_HOPS,
-                        content,
+                    let (from, to) = (IpAddr::V4(from), IpAddr::V4(to));
+                    // Its way is not in the table yet, or not any more.
+                    let hop = match self.links.way(Some(from), to) {
+                        Some(way) if way.index == index => way.hop,
+                        _ => to,
                     };
-                    link.interface.send(packet, now);
+                    let link = self.links.at(index);
+                    let packet = Packet::new(from, to, content);
+                    link.interface.send(packet, hop, None, now);
                 }
-                dhcp::Action::Probe(ip) => link.interface.start_probe(ip),
+                dhcp::Action::Probe(ip) => self.links.at(index).interface.start_probe(ip),
                 dhcp::Action::Configure(settings) => {
-                    link.interface.configure(settings);
-                    let name = link.name();
+                    self.links.configure(index, settings);
+                    let name = self.links.at(index).name();
                     match settings {
                         Some(settings) => crate::serial_println!(
                             "Network: this computer is {} on {}.",
@@ -291,15 +238,13 @@ impl Network {
 
     /// Handles a packet from the card at a position, or from this computer.
     fn receive(&mut self, card: Option<usize>, packet: Packet, now: u64) {
+        let about = self.about(card, &packet);
         if let Content::Icmp(message) = &packet.content {
-            self.receive_icmp(&packet, message, now);
+            self.receive_icmp(&packet, about, message, now);
             return;
         }
         let Packet {
-            from,
-            to,
-            hops,
-            content,
+            from, to, content, ..
         } = packet;
         match content {
             Content::Tcp(segment) => {
@@ -318,7 +263,14 @@ impl Network {
                     false => self.ask_firewall(card, Protocol::Tcp, route.remote, route.local, now),
                 };
                 match action {
-                    Action::Allow => self.tcp.receive(route, &segment, card.is_none(), now),
+                    Action::Allow => {
+                        let size = match segment.is_syn {
+                            true => self.largest_payload(from),
+                            false => 0,
+                        };
+                        let is_local = card.is_none();
+                        self.tcp.receive(route, &segment, is_local, size, now);
+                    }
                     Action::Reject => self.tcp.refuse(route, &segment),
                     _ => {}
                 }
@@ -329,7 +281,7 @@ impl Network {
                 payload,
             } => {
                 if (source, destination) == (dhcp::SERVER_PORT, dhcp::CLIENT_PORT)
-                    && let Some(index) = card
+                    && let (Some(index), IpAddr::V4(from)) = (card, from)
                 {
                     let link = self.links.at(index);
                     let mac = link.interface.mac();
@@ -346,25 +298,18 @@ impl Network {
                     ip: to,
                     port: destination,
                 };
-                match self.ask_firewall(card, Protocol::Udp, from, to, now) {
-                    Action::Allow => {}
-                    Action::Reject if !is_for_all => {
-                        let message = firewall::no_such_port(from, to, payload.len());
-                        self.links.send(
-                            Packet {
-                                from: to.ip,
-                                to: from.ip,
-                                hops: USUAL_HOPS,
-                                content: Content::Icmp(message),
-                            },
-                            now,
-                        );
-                        return;
+                let is_known = match self.ask_firewall(card, Protocol::Udp, from, to, now) {
+                    Action::Allow => {
+                        let is_local = card.is_none();
+                        self.datagrams
+                            .receive_udp(from, to, is_for_all, is_local, about, &payload)
                     }
-                    _ => return,
+                    Action::Reject => false,
+                    _ => true,
+                };
+                if !is_known && !is_for_all {
+                    self.say_no_port(from, to, payload, now);
                 }
-                self.datagrams
-                    .receive_udp(from, to, is_for_all, card.is_none(), hops, &payload);
             }
             Content::Icmp(_) => {}
         }
@@ -392,21 +337,140 @@ impl Network {
         self.firewall.decide(attempt, now)
     }
 
-    fn receive_icmp(&mut self, packet: &Packet, message: &[u8], now: u64) {
-        self.datagrams.receive_icmp(packet, message);
-        if message.first() != Some(&ICMP_ECHO_REQUEST) {
+    /// Largest payload of TCP to an address.
+    fn largest_payload(&self, to: IpAddr) -> usize {
+        self.links.largest_content(to) - tcp::HEADER
+    }
+
+    /// Tells the sender of a message of UDP that nobody listens there.
+    fn say_no_port(&mut self, from: SocketAddress, to: SocketAddress, payload: Vec<u8>, now: u64) {
+        /// Everybody can take that much back, with the headers around it.
+        const MOST: usize = 548;
+        if from.ip.is_group() || from.ip.is_unspecified() || from.ip.is_broadcast() {
             return;
         }
-        let mut answer = Vec::from(message);
-        answer[0] = ICMP_ECHO_REPLY;
-        interface::set_icmp_checksum(&mut answer);
-        let answer = Packet {
-            from: packet.to,
-            to: packet.from,
-            hops: USUAL_HOPS,
-            content: Content::Icmp(answer),
+        let second = now / 1000;
+        if self.errors.0 != second {
+            self.errors = (second, 0);
+        }
+        if self.errors.1 >= MOST_ERRORS {
+            return;
+        }
+        self.errors.1 += 1;
+        let content = Content::Udp {
+            from: from.port,
+            to: to.port,
+            payload,
         };
+        let packet = Packet::new(from.ip, to.ip, content);
+        let quoted = packet.to_bytes(0, packet::MAX_PACKET);
+        let quoted = quoted
+            .first()
+            .map_or(&[][..], |bytes| &bytes[..bytes.len().min(MOST)]);
+        const NO_PORT: u8 = 3;
+        const NO_PORT_V6: u8 = 4;
+        let start = match from.ip.is_v6() {
+            true => [ICMP_V6_UNREACHABLE, NO_PORT_V6, 0, 0, 0, 0, 0, 0],
+            false => [ICMP_UNREACHABLE, NO_PORT, 0, 0, 0, 0, 0, 0],
+        };
+        let mut message = [&start[..], quoted].concat();
+        if !from.ip.is_v6() {
+            packet::set_icmp_checksum(&mut message);
+        }
+        let answer = Packet::new(to.ip, from.ip, Content::Icmp(message));
         self.links.send(answer, now);
+    }
+
+    /// What programs can ask about a message besides its data.
+    fn about(&mut self, card: Option<usize>, packet: &Packet) -> About {
+        /// How programs call this computer itself.
+        const HERE: u16 = 1;
+        let answers_from = match packet.to {
+            IpAddr::V4(to) if !self.links.is_own(packet.to) => {
+                match self.links.source_for(packet.from) {
+                    Some(IpAddr::V4(own)) => own,
+                    _ => to,
+                }
+            }
+            IpAddr::V4(to) => to,
+            IpAddr::V6(_) => Ipv4Addr::NONE,
+        };
+        About {
+            to: packet.to,
+            answers_from,
+            card: card.map_or(HERE, |index| self.links.at(index).interface.number()),
+            hops: packet.hops,
+            class: packet.class,
+        }
+    }
+
+    fn receive_icmp(&mut self, packet: &Packet, about: About, message: &[u8], now: u64) {
+        self.datagrams.receive_icmp(packet, about, message);
+        let is_v6 = packet.from.is_v6();
+        let answer = match message.first() {
+            Some(&ICMP_ECHO_REQUEST) if !is_v6 => ICMP_ECHO_REPLY,
+            Some(&ICMP_V6_ECHO_REQUEST) if is_v6 => ICMP_V6_ECHO_REPLY,
+            Some(_) => return self.receive_error(about.card, is_v6, message, now),
+            None => return,
+        };
+        let from = match packet.to.is_group() {
+            // Everybody was asked.
+            true => self.links.source_for(packet.from),
+            false => Some(packet.to),
+        };
+        let Some(from) = from.filter(|_| !packet.from.is_unspecified()) else {
+            return;
+        };
+        let mut message = Vec::from(message);
+        message[0] = answer;
+        if !is_v6 {
+            packet::set_icmp_checksum(&mut message);
+        }
+        let answer = Packet::new(from, packet.from, Content::Icmp(message));
+        self.links.send(answer, now);
+    }
+
+    /// Somebody says that a packet of this computer did not arrive.
+    fn receive_error(&mut self, card: u16, is_v6: bool, message: &[u8], now: u64) {
+        let Some((header, quoted)) = message.split_first_chunk::<8>() else {
+            return;
+        };
+        // Those about routers come and go. The others would not have come without the packet.
+        let is_no_port = matches!(
+            (is_v6, header[0], header[1]),
+            (false, ICMP_UNREACHABLE, 3) | (true, ICMP_V6_UNREACHABLE, 4)
+        );
+        let is_too_big = is_v6 && header[0] == ICMP_V6_TOO_BIG;
+        if !is_no_port && !is_too_big {
+            return;
+        }
+        let Some(quoted) = Quoted::parse(quoted, card) else {
+            return;
+        };
+        let (source, destination) = quoted.ports();
+        let (local, remote) = (
+            SocketAddress::new(quoted.from, source),
+            SocketAddress::new(quoted.to, destination),
+        );
+        if quoted.from.is_v6() != is_v6 || !self.links.is_own(quoted.from) {
+            return;
+        }
+        if is_no_port {
+            if quoted.protocol == packet::UDP {
+                self.datagrams.fail(local, remote, SocketError::Refused);
+            }
+            return;
+        }
+        // Everybody could say this, so that it has to be about something that is going on.
+        let is_real = match quoted.protocol {
+            packet::TCP => self.tcp.has(Route { local, remote }),
+            _ => self.firewall.has_asked(source, remote, now) || quoted.protocol == packet::ICMP_V6,
+        };
+        let mtu = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        if is_real && self.links.note_narrow(quoted.to, mtu, now) {
+            let size = self.largest_payload(quoted.to);
+            self.tcp.narrow(quoted.to, size);
+        }
     }
 }
 
@@ -479,6 +543,49 @@ pub fn change_card(name: &str, change: Change) -> Result<(), ChangeError> {
     let result = NETWORK.lock().links.change(name, change);
     wake();
     result
+}
+
+/// Adds a way to other networks, or changes the one that is there.
+pub fn add_route(route: Way, replaces: bool) -> Result<(), ChangeError> {
+    let result = NETWORK.lock().links.add_route(route, replaces);
+    wake();
+    result
+}
+
+/// Removes a way. What is not known here fits always, also card 0.
+pub fn remove_route(
+    to: Block,
+    gateway: Option<IpAddr>,
+    card: u16,
+    cost: Option<u32>,
+) -> Result<(), ChangeError> {
+    let result = NETWORK.lock().links.remove_route(to, gateway, card, cost);
+    wake();
+    result
+}
+
+/// The way that a packet would take: the number of the card, the router if there is one, and the own
+/// address.
+pub fn way_to(to: IpAddr) -> Option<(u16, Option<IpAddr>, IpAddr)> {
+    let network = NETWORK.lock();
+    let source = network.links.source_for(to)?;
+    if network.links.is_own(to) {
+        return Some((1, None, source));
+    }
+    let way = network.links.way(None, to)?;
+    let number = network.links.iter().nth(way.index)?.interface.number();
+    Some((number, Some(way.hop).filter(|hop| *hop != to), source))
+}
+
+/// What makes the own addresses with IPv6 the same at each start, and different for each network.
+pub fn set_secret(secret: [u8; 32]) {
+    NETWORK.lock().links.set_secret(secret);
+    wake();
+}
+
+/// The number of the card that is meant when somebody names none, if there is only one.
+pub fn only_card() -> Option<u16> {
+    NETWORK.lock().links.only_card()
 }
 
 /// Forgets a card that was unplugged.

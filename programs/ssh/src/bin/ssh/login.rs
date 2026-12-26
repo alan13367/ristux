@@ -39,7 +39,14 @@ fn connect(options: &Options) -> std::result::Result<TcpStream, String> {
             options.host
         )
     };
-    let addresses: Vec<_> = addresses.map_err(unknown)?.collect();
+    let addresses: Vec<_> = addresses
+        .map_err(unknown)?
+        .filter(|address| {
+            options
+                .wants_v6
+                .is_none_or(|is_v6| is_v6 == address.is_ipv6())
+        })
+        .collect();
     let mut last = format!(
         "Could not resolve hostname {}: Name or service not known",
         options.host

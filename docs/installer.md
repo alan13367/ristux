@@ -24,14 +24,16 @@ The stick starts Ristux in memory, and then a page that fills the screen, withou
 6. **Disk.** Each disk with its product name, size, and the systems on it, such as Windows or
    Ubuntu. Those in the computer come before those on USB. The medium itself is not offered.
    If a disk has other systems and enough free space, using only that space is offered first.
-7. **You.** Name, name of the computer, and password, typed twice. Whoever installs may use
+7. **Encryption.** Whether the disk should be encrypted, and the passphrase for it, typed twice.
+   Not shown if the processor has no instructions for AES.
+8. **You.** Name, name of the computer, and password, typed twice. Whoever installs may use
    `sudo`; root is locked. Then, whether the desktop or the terminal comes first; both are always
    there.
-8. **Summary.** Everything on one page, and what will be erased, in words. Until here,
+9. **Summary.** Everything on one page, and what will be erased, in words. Until here,
    nothing has been written. **The name of the disk has to be typed**, whether it is erased or not.
-9. **Installation**, with a bar, the current step, and the remaining time. If it fails, the
+10. **Installation**, with a bar, the current step, and the remaining time. If it fails, the
    page says why, and it can be tried again.
-10. **Done.** Remove the stick, and restart.
+11. **Done.** Remove the stick, and restart.
 
 Every page has *Back* and works with only the arrow keys, Tab, Enter, and Escape. A mouse is
 not needed.
@@ -64,13 +66,18 @@ not needed.
   against all entries. The numbers of the others stay, and so does the boot sector. This needs
   UEFI, because a BIOS starts only one system for each disk. The free space has to exist
   already: the setup does not make other partitions smaller.
+- **An encrypted system** has a partition more, *Ristux boot*, with 256 MiB before that of the system.
+  GRUB cannot read encrypted disks, so its menu and the kernels are there, and only they can be read
+  by everybody. The setup opens the encrypted partition before the table of the disk says where it
+  is, and `disk_install` writes through it. [kernel.md](kernel.md) says how such a system starts, and
+  [updates.md](updates.md) how it gets new kernels.
 - **The boot menu of the firmware** gets an entry *Ristux*, which comes first. The kernel calls
   the services of UEFI for that (`kernel/src/firmware.rs`), but only when a program asks. They
   run with page tables of their own, and a fault in the firmware ends the call, not the kernel.
   `/sys/firmware/efi/efivars` shows the variables as on Linux once it is mounted, and only
   those of the boot menu can be changed. `efibootmgr` works as on Linux. If the firmware
   refuses, a whole disk still starts through the standard path `EFI/BOOT/BOOTX64.EFI`.
-- GRUB on the EFI partition takes the first partition after its own that has Ristux.
+- GRUB on the EFI partition takes the first partition after its own that has the menu of Ristux.
 - Then the setup mounts the new system and runs its own commands inside it: `userdel`,
   `useradd`, and `passwd`. It has no code of its own for accounts.
 - **Time zones** are the files of the IANA in `/usr/share/zoneinfo`, which come from the crate
@@ -84,7 +91,7 @@ not needed.
   tables of the kernel.
 - `ristux-setup --answers FILE` installs without questions, for many computers. The file has a
   line for each answer, and `erase=` has to repeat the name of the disk. With `beside=` instead,
-  only the free space is used. Without `zone=`, the clock shows UTC, and without `start=`, the
+  only the free space is used. With `passphrase=`, the disk is encrypted. Without `zone=`, the clock shows UTC, and without `start=`, the
   desktop comes first:
 
   ```
@@ -110,7 +117,7 @@ not needed.
 
 ## Tests
 
-`scripts/quick_fixture.sh install` runs `scripts/check_install.py` six times. It goes through
+`scripts/quick_fixture.sh install` runs `scripts/check_install.py` seven times. It goes through
 all pages with keys, as a user would, also with wrong answers:
 
 - `uefi`: from the image of a USB stick to an NVMe disk, and then changes the boot menu;
@@ -118,6 +125,8 @@ all pages with keys, as a user would, also with wrong answers:
 - `bios`: from the ISO to a VirtIO disk;
 - `cancel`: goes back from the last question, tries the system, and turns the computer off;
 - `answers`: tries and changes the system, and installs it from there with a file of answers;
+- `bios-encrypted`: on an encrypted disk, which may not show anything of the system afterwards. All
+  others can have `-encrypted`, too;
 - `answers-beside`: the same with `beside=`, on a disk that has another system.
 
 After installing, the new system starts twice without the medium, and somebody logs in, uses
@@ -132,4 +141,4 @@ saves pictures of all pages.
 3. **Layouts for other letters**, such as Greek and Cyrillic, which need a key to switch.
    Guessing the layout from a keyboard that says its country helps little: most say none.
 4. **Other languages** for its own texts, which are in English.
-5. **Encryption** of the new system.
+5. **Unlocking with the hardware** (TPM), without a passphrase at each start.

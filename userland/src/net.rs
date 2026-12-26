@@ -1,7 +1,7 @@
 //! Addresses and names of computers.
 
 use alloc::{string::String, vec::Vec};
-use core::fmt;
+use core::{fmt, net::IpAddr};
 
 use crate::sys;
 
@@ -9,8 +9,28 @@ use crate::sys;
 #[path = "../../toolchain/rust-overlay/libc/src/unix/ristux/names.rs"]
 pub mod names;
 
-use names::{Answer, Question};
-pub use names::{parse_address as parse_ipv4, parse_number as parse_port};
+pub use names::parse_number as parse_port;
+use names::{Address, Addresses, Answer, Kind, Question};
+
+/// These programs do not look for the names of cards.
+fn no_cards(_: &[u8]) -> Option<u32> {
+    None
+}
+
+pub fn parse_ipv4(text: &[u8]) -> Option<[u8; 4]> {
+    names::parse_address(text, &no_cards).and_then(octets)
+}
+
+fn octets(address: Address) -> Option<[u8; 4]> {
+    match address.ip {
+        IpAddr::V4(ip) => Some(ip.octets()),
+        IpAddr::V6(_) => None,
+    }
+}
+
+fn first(found: &Addresses) -> Option<[u8; 4]> {
+    found.as_slice().iter().copied().find_map(octets)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LookupError {
@@ -34,38 +54,37 @@ impl fmt::Display for LookupError {
     }
 }
 
-/// The address of a computer, given as such or by name.
+/// The address of a computer with IPv4, given as such or by name.
 pub fn lookup(host: &[u8]) -> Result<[u8; 4], LookupError> {
     if let Some(ip) = parse_ipv4(host) {
         return Ok(ip);
     }
     let host = host.strip_suffix(b".").unwrap_or(host);
-    if Question::new(host).is_none() {
+    if Question::new(host, Kind::V4).is_none() {
         return Err(LookupError::Invalid);
     }
-    let known = names::find_in_hosts(&read_file(c"/etc/hosts"), host);
-    if let Some(ip) = known.as_slice().first() {
-        return Ok(*ip);
+    let known = names::find_in_hosts(&read_file(c"/etc/hosts"), host, &no_cards);
+    if let Some(ip) = first(&known) {
+        return Ok(ip);
     }
-    let servers = names::servers(&read_file(c"/etc/resolv.conf"));
+    let servers = names::servers(&read_file(c"/etc/resolv.conf"), &no_cards);
+    let servers = servers.as_slice().iter().copied().filter_map(octets);
     let servers: Vec<_> = servers
-        .as_slice()
-        .iter()
-        .map(|ip| sys::SockAddrIn::new(*ip, names::PORT))
+        .map(|ip| sys::SockAddrIn::new(ip, names::PORT))
         .collect();
     ask_servers(&servers, host)
 }
 
 /// Asks servers for the address of a name, one after the other.
 pub fn ask_servers(servers: &[sys::SockAddrIn], host: &[u8]) -> Result<[u8; 4], LookupError> {
-    let mut question = Question::new(host).ok_or(LookupError::Invalid)?;
+    let mut question = Question::new(host, Kind::V4).ok_or(LookupError::Invalid)?;
     if servers.is_empty() {
         return Err(LookupError::NoServer);
     }
     for _ in 0..names::ATTEMPTS {
         for server in servers {
             match ask(server, &mut question) {
-                Some(Answer::Found(found)) => return Ok(found.as_slice()[0]),
+                Some(Answer::Found(found)) => return first(&found).ok_or(LookupError::Unknown),
                 Some(Answer::Unknown) => return Err(LookupError::Unknown),
                 None => {}
             }
@@ -125,10 +144,13 @@ fn ask(server: &sys::SockAddrIn, question: &mut Question) -> Option<Answer> {
 
 /// Checks the parts that need no network. Used by `net_check`.
 pub fn self_check() -> Result<(), &'static str> {
-    let mut question = Question::new(b"www.example.org").ok_or("a normal name")?;
+    let mut question = Question::new(b"www.example.org", Kind::V4).ok_or("a normal name")?;
     question.set_id([7, 9]);
     let wrong = [b"a..b".as_slice(), &[b'a'; 64], b"", b"a b", &[b'.'; 300]];
-    if wrong.iter().any(|name| Question::new(name).is_some()) {
+    if wrong
+        .iter()
+        .any(|name| Question::new(name, Kind::V4).is_some())
+    {
         return Err("names that cannot exist");
     }
     // An alias first, and then two addresses of the other name.
@@ -140,9 +162,16 @@ pub fn self_check() -> Result<(), &'static str> {
         message.extend_from_slice(&[1, b'x', 0xc0, 16, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 1, 2, 3]);
         message.push(last);
     }
-    let found = |message: &[u8]| match question.read_answer(message) {
-        Some(Answer::Found(found)) => Vec::from(found.as_slice()),
-        _ => Vec::new(),
+    let found = |message: &[u8]| -> Vec<[u8; 4]> {
+        match question.read_answer(message) {
+            Some(Answer::Found(found)) => found
+                .as_slice()
+                .iter()
+                .copied()
+                .filter_map(octets)
+                .collect(),
+            _ => Vec::new(),
+        }
     };
     if found(&message) != [[1, 2, 3, 4], [1, 2, 3, 5]] {
         return Err("an answer with an alias");
@@ -166,15 +195,64 @@ pub fn self_check() -> Result<(), &'static str> {
     if question.read_answer(&message) != Some(Answer::Unknown) {
         return Err("an unknown name");
     }
-    let hosts = b"# names\n127.0.0.1 localhost # this one\n10.0.0.7\tprinter Printer.home\n";
-    if names::find_in_hosts(hosts, b"printer.HOME").as_slice() != [[10, 0, 0, 7]]
-        || !names::find_in_hosts(hosts, b"names").as_slice().is_empty()
+    let v6 = |text: &str| Some(Address::from(IpAddr::V6(text.parse().ok()?)));
+    let mut question = Question::new(b"a", Kind::V6).ok_or("a short name")?;
+    question.set_id([1, 2]);
+    let mut message = Vec::from([1, 2, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+    message.extend_from_slice(&question.message()[message.len()..]);
+    message.extend_from_slice(&[
+        0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 9, 0, 16, 0x20, 1, 0x0d, 0xb8,
+    ]);
+    message.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5]);
+    let Some(Answer::Found(found)) = question.read_answer(&message) else {
+        return Err("an answer with IPv6");
+    };
+    if found.as_slice().first().copied() != v6("2001:db8::5") {
+        return Err("the address of IPv6");
+    }
+    let hosts = b"# names\n127.0.0.1 localhost # this one\n10.0.0.7\tprinter Printer.home\n\
+        fe80::7%2 printer.home\n";
+    let printer = names::find_in_hosts(hosts, b"printer.HOME", &no_cards);
+    if first(&printer) != Some([10, 0, 0, 7])
+        || printer.as_slice()[1..]
+            != [Address {
+                card: 2,
+                ..v6("fe80::7").ok_or("")?
+            }]
+        || !names::find_in_hosts(hosts, b"names", &no_cards)
+            .as_slice()
+            .is_empty()
     {
         return Err("the file with names");
     }
-    let servers = names::servers(b"#nameserver 1.1.1.1\nsearch home\nnameserver 10.0.2.3\n");
-    if servers.as_slice() != [[10, 0, 2, 3]] {
+    let text = b"#nameserver 1.1.1.1\nsearch home\nnameserver 10.0.2.3\nnameserver fe80::1%x\n";
+    let servers = names::servers(text, &|name| (name == b"x").then_some(3));
+    if first(&servers) != Some([10, 0, 2, 3]) || servers.as_slice()[1].card != 3 {
         return Err("the file with servers");
+    }
+    // Whoever cannot be reached comes last, and otherwise IPv6 comes first.
+    let mut all = Addresses::default();
+    let some = ["2001:db8::5", "10.0.0.7", "2002::1"]
+        .map(|text| text.parse::<IpAddr>().map(Address::from));
+    some.into_iter()
+        .flatten()
+        .for_each(|address| all.push(address));
+    let own = |to: &Address, has_v6: bool| match to.ip {
+        IpAddr::V4(_) => Some(IpAddr::from([10, 0, 0, 2])),
+        IpAddr::V6(_) => v6("2001:db8::9").map(|own| own.ip).filter(|_| has_v6),
+    };
+    for (has_v6, expected) in [
+        (true, ["2001:db8::5", "10.0.0.7", "2002::1"]),
+        (false, ["10.0.0.7", "2001:db8::5", "2002::1"]),
+    ] {
+        all.sort(|to| names::rank(to.ip, own(to, has_v6)));
+        let order = all.as_slice().iter().map(|address| address.ip);
+        if !order.eq(expected
+            .into_iter()
+            .filter_map(|text| text.parse::<IpAddr>().ok()))
+        {
+            return Err("the order of addresses");
+        }
     }
     let wrong = [
         b"1.2.3".as_slice(),

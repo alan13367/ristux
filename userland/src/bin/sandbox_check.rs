@@ -904,6 +904,20 @@ fn check_ports(checks: &mut Checks) {
     let _ = sys::close(outside);
 }
 
+fn try_connect_v6(ip: [u8; 16], port: u16) -> isize {
+    // `struct sockaddr_in6`
+    let mut address = [0u8; 28];
+    address[0] = 10;
+    address[2..4].copy_from_slice(&port.to_be_bytes());
+    address[8..24].copy_from_slice(&ip);
+    let socket = sys::socket(10, 1, 0);
+    let place = address.as_ptr() as usize;
+    // SAFETY: the address is as long as this says.
+    let result = unsafe { sys::syscall3(sys::NR_CONNECT, socket as usize, place, address.len()) };
+    let _ = sys::close(socket as i32);
+    result
+}
+
 fn check_network(checks: &mut Checks) {
     const OUTSIDE: u16 = 7101;
     const INSIDE: u16 = 7102;
@@ -955,6 +969,19 @@ fn check_network(checks: &mut Checks) {
             ECONNREFUSED,
         );
         checks.is("a program inside", try_connect(LOOPBACK, INSIDE), 0);
+        let far = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let near = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        checks.is(
+            "another one with IPv6",
+            try_connect_v6(far, 80),
+            ENETUNREACH,
+        );
+        checks.is(
+            "IPv6 to outside",
+            try_connect_v6(near, OUTSIDE),
+            ECONNREFUSED,
+        );
+        checks.is("IPv6 to inside", try_connect_v6(near, INSIDE), ECONNREFUSED);
         let socket = sys::socket(2, 2, 0) as i32;
         let far = sys::connect(socket, &address([10, 0, 2, 3], 53));
         checks.is("a datagram to another computer", far, ENETUNREACH);

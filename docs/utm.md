@@ -78,4 +78,5 @@ GRUB finds partition 3 on its own disk, and tells the kernel its identifier with
 `root=PARTUUID=`. The disk may therefore be called `sda` or `vda`. Updates never touch
 `/boot/grub/grub.cfg`, which finds the versions of the system. See [updates.md](updates.md).
 
-There is no swap or encryption.
+There is no swap. The installer can also encrypt a disk, and then adds a partition for GRUB; see
+[installer.md](installer.md).

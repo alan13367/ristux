@@ -23,7 +23,7 @@ computer yet.**
 
 | Area | State | Details |
 | --- | --- | --- |
-| Kernel | Users and permissions, processes and threads on up to eight CPUs, a fair scheduler, virtual memory, files with a journal, IPv4 | [kernel.md](kernel.md) |
+| Kernel | Users and permissions, processes and threads on up to eight CPUs, a fair scheduler, virtual memory, files with a journal, IPv4 and IPv6 | [kernel.md](kernel.md) |
 | Interface for programs | About 240 system calls of Linux; programs compiled for Linux run unchanged | [abi.md](abi.md), [linux.md](linux.md) |
 | Devices | SATA, NVMe, SD, eMMC, and USB disks; wired network; USB and PS/2 input; sound | [drivers.md](drivers.md) |
 | Installer | Whole disks, or beside another system; detects the hardware; no command line | [installer.md](installer.md) |
@@ -59,7 +59,6 @@ matters to some.
 | Gap | Weight | What it takes |
 | --- | --- | --- |
 | No ext4 and NTFS | Hurts | Reading them, for the disks of other systems |
-| No encryption | Hurts, above all on laptops | Encrypted partitions, and a page in the installer |
 | No swap, backups, or snapshots | Later | |
 
 ### Keeping it running
@@ -83,9 +82,9 @@ matters to some.
 
 | Gap | Weight | What it takes |
 | --- | --- | --- |
-| IPv6 | Hurts, blocks where there is nothing else | Addresses, neighbors, and routes beside those of IPv4 |
-| One address for each card, and no table of routes | Hurts | Needed for VPNs, containers, and bridges |
-| VPN, shared folders (SMB, NFS), names in the local network (mDNS) | Later | |
+| VPN, bridges, and virtual cards for containers | Later | Cards that are a program, and passing packets on |
+| Shared folders (SMB, NFS), names in the local network (mDNS) | Later | Joining groups comes first |
+| DHCPv6, and addresses of IPv6 that change by themselves | Later | Networks that announce no addresses, and more privacy |
 | HTTP/2 and proxies in `curl`; HTTP/3 in Firefox | Later | |
 
 ### Coding
@@ -101,7 +100,6 @@ matters to some.
 | Gap | Weight | What it takes |
 | --- | --- | --- |
 | Programs for every day | Hurts | An editor with windows, a player for video and music, a calculator, screenshots. Those of Linux can fill in. |
-| Settings for network, users, keyboard, date, and updates | Hurts | Pages in `settings`, which ask for the password |
 | File dialogs of programs for Linux, and microphones | Hurts | Portals; today such a program only sees `~/Downloads` |
 | Customising like KDE | Hurts | Fonts, shortcuts, widgets, several panels, and tiled windows; see [desktop.md](desktop.md#what-is-missing) |
 | Chinese, Japanese, Korean, and emoji | Hurts, blocks for some | Fonts as a package, and input methods |
@@ -126,8 +124,8 @@ with a check that can be run.
    *Check:* Ristux fetches, builds, and tests `ripgrep`, and Yawl fixes a planted bug in a project whose
    tests pass afterwards.
 4. **Protection.** Random addresses, a kernel whose code cannot be changed, measures for
-   processors, and a firewall are done. Encrypted disks are next.
-5. **IPv6**, several addresses, and routes.
+   processors, a firewall, and encrypted disks are done.
+5. **IPv6**, several addresses for each card, and routes are done.
 6. **The rest of the desktop**, from the table above, and languages.
 7. **Drivers that QEMU cannot test**: the display of Intel, Wi-Fi with its firmware as a package of its
    own, and other wired cards. They are written from documents, and say that they are untried.

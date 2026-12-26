@@ -34,7 +34,8 @@ Try or install Ristux, on a computer that was started from the installer.
 
       --answers FILE  install without questions. The file has lines with
                       keyboard=, zone=, disk=, erase= with the name of the disk again,
-                      user=, host=, password=, start=desktop or terminal, and
+                      user=, host=, password=, start=desktop or terminal,
+                      passphrase= to encrypt the disk, and
                       then=restart or poweroff.
                       beside=, with the name of the disk instead of erase=,
                       uses only its free space
@@ -114,6 +115,7 @@ fn follow(path: &str) -> Result<u8, String> {
             "user" => &mut settings.user,
             "host" => &mut settings.host,
             "password" => &mut settings.password,
+            "passphrase" => &mut settings.passphrase,
             "start" => &mut start,
             "then" => &mut then,
             _ => return Err(format!("unknown question: {name}")),
@@ -149,6 +151,8 @@ fn follow(path: &str) -> Result<u8, String> {
         "host= has no name for a computer"
     } else if settings.password.is_empty() {
         "password= is missing"
+    } else if !settings.passphrase.is_empty() && !install::can_encrypt() {
+        "this processor has no instructions to encrypt a disk"
     } else {
         ""
     };
@@ -221,6 +225,7 @@ struct Talk {
     screen: Screen,
     settings: Settings,
     repeated: String,
+    repeated_passphrase: String,
     disks: Vec<Disk>,
 }
 
@@ -323,6 +328,7 @@ fn talk() -> Result<u8, String> {
             ..Settings::default()
         },
         repeated: String::new(),
+        repeated_passphrase: String::new(),
         disks: Vec::new(),
     };
     loop {
@@ -388,6 +394,7 @@ impl Talk {
             Self::show_computer,
             Self::check_network,
             Self::ask_disk,
+            Self::ask_passphrase,
             Self::ask_user,
             Self::ask_start,
             Self::confirm,
@@ -607,6 +614,60 @@ impl Talk {
         direction
     }
 
+    fn ask_passphrase(&mut self, direction: Direction) -> Direction {
+        if !install::can_encrypt() {
+            return direction;
+        }
+        let old = &self.settings.passphrase;
+        let items = vec![
+            item("Do not encrypt it", "Who has the disk can read all files."),
+            item(
+                "Encrypt it",
+                "Each start asks for the passphrase. If you forget it, all is lost.",
+            ),
+        ];
+        let questions = [
+            Field::secret("Passphrase", old),
+            Field::secret("Passphrase again", &self.repeated_passphrase),
+        ];
+        let mut fields = vec![choice(items, usize::from(!old.is_empty()))];
+        if !old.is_empty() {
+            fields.extend(questions.clone());
+        }
+        let text = "This protects your files when somebody takes the computer or the disk. Several \
+                    words are better than one.";
+        let mut page = Self::page(4, "Should the disk be encrypted?", text, fields);
+        let direction = ask(&mut self.screen, &mut page, |page, event| match event {
+            Event::Changed(0) => {
+                page.fields.truncate(1);
+                if page.chosen(0) == 1 {
+                    page.fields.extend(questions.clone());
+                }
+            }
+            Event::Next if page.chosen(0) == 1 => {
+                let problem = match page.typed(1) {
+                    "" => "Type a passphrase, or choose not to encrypt the disk.",
+                    typed if typed.chars().count() < 8 => "Use at least 8 characters.",
+                    typed if typed != page.typed(2) => "The passphrases are not the same.",
+                    _ => return,
+                };
+                page.problem = Some(problem.to_owned());
+            }
+            _ => {}
+        });
+        let is_wanted = page.chosen(0) == 1;
+        for (index, place) in [
+            (1, &mut self.settings.passphrase),
+            (2, &mut self.repeated_passphrase),
+        ] {
+            place.clear();
+            if is_wanted {
+                place.push_str(page.typed(index));
+            }
+        }
+        direction
+    }
+
     fn ask_user(&mut self, _: Direction) -> Direction {
         let settings = &self.settings;
         let mut page = Self::page(
@@ -698,6 +759,10 @@ impl Talk {
             row(Mark::None, "Comes first", first),
             row(Mark::None, "Disk", &disk.title()),
         ];
+        if !settings.passphrase.is_empty() {
+            let detail = "Yes. Do not forget the passphrase.";
+            rows.push(row(Mark::None, "Encrypted", detail));
+        }
         let name = disk.name.clone();
         let question = match &settings.space {
             Some(_) => {

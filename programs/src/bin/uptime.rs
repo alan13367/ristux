@@ -55,6 +55,7 @@ fn pretty(seconds: u64) -> String {
 }
 
 fn main() -> ExitCode {
+    ristux_programs::end_with_reader();
     let found = match KNOWN.parse(args::all()) {
         Ok(found) => found,
         Err(message) => {

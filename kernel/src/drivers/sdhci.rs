@@ -247,7 +247,7 @@ fn add_disk(slot: &Arc<Mutex<Slot>>, card: Card, generation: u64) -> String {
         }),
     });
     if card.is_protected {
-        block::protect(&name);
+        block::set_read_only(&name, true);
     }
     name
 }

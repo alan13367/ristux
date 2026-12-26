@@ -11,6 +11,7 @@
 //! default deny
 //! limit tcp 22
 //! allow udp 53,5000-5010 from 192.168.0.0/24 to 192.168.0.7 on eth0
+//! allow tcp 8080 from 2001:db8::/32
 //! ```
 
 use alloc::{
@@ -20,7 +21,7 @@ use alloc::{
 };
 use core::fmt::{self, Write};
 
-use super::{Ipv4Addr, SocketAddress};
+use super::address::{Block, IpAddr, Ipv4Addr, SocketAddress};
 
 /// Most rules, and longest text of all of them.
 const MOST_RULES: usize = 1024;
@@ -53,13 +54,6 @@ pub enum Action {
 pub enum Protocol {
     Tcp,
     Udp,
-}
-
-/// Addresses that begin with the same bits.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Block {
-    address: u32,
-    mask: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -99,14 +93,18 @@ pub struct Firewall {
     default_count: u64,
     rules: Vec<Rule>,
     /// The own port and the other end of messages of UDP, and when the last one was sent.
-    questions: BTreeMap<(u16, u32, u16), u64>,
+    questions: BTreeMap<(u16, SocketAddress), u64>,
     /// Who has tried, with the number of the rule and the time.
-    attempts: VecDeque<(u32, usize, u64)>,
+    attempts: VecDeque<(Block, usize, u64)>,
     refused: VecDeque<Refused>,
 }
 
-fn number(address: Ipv4Addr) -> u32 {
-    u32::from_be_bytes(address.0)
+/// What one computer can have. With IPv6 it usually has the choice between all addresses of its
+/// network.
+fn household(address: IpAddr) -> Block {
+    const NETWORK: u8 = 64;
+    let prefix = if address.is_v6() { NETWORK } else { 32 };
+    Block::around(address, prefix).unwrap_or(Block { address, prefix })
 }
 
 impl Action {
@@ -138,38 +136,6 @@ impl fmt::Display for Protocol {
             Self::Tcp => "tcp",
             Self::Udp => "udp",
         })
-    }
-}
-
-impl Block {
-    /// `192.168.0.0/24`, or one address.
-    fn parse(text: &str) -> Option<Self> {
-        let (address, bits) = match text.split_once('/') {
-            Some((address, bits)) => (address, bits.parse().ok()?),
-            None => (text, 32),
-        };
-        let mut parts = address.split('.').map(|part| part.parse::<u8>().ok());
-        let bytes = [(); 4].map(|()| parts.next().flatten());
-        let [Some(a), Some(b), Some(c), Some(d)] = bytes else {
-            return None;
-        };
-        if bits > 32 || parts.next().is_some() {
-            return None;
-        }
-        let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
-        let address = u32::from_be_bytes([a, b, c, d]) & mask;
-        Some(Self { address, mask })
-    }
-
-    fn has(self, address: Ipv4Addr) -> bool {
-        number(address) & self.mask == self.address
-    }
-}
-
-impl fmt::Display for Block {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let address = Ipv4Addr(self.address.to_be_bytes());
-        write!(f, "{address}/{}", self.mask.count_ones())
     }
 }
 
@@ -205,8 +171,8 @@ impl Rule {
         while let Some(word) = words.next() {
             let value = words.next()?;
             match word {
-                "from" if rule.from.is_none() => rule.from = Some(Block::parse(value)?),
-                "to" if rule.to.is_none() => rule.to = Some(Block::parse(value)?),
+                "from" if rule.from.is_none() => rule.from = Some(value.parse().ok()?),
+                "to" if rule.to.is_none() => rule.to = Some(value.parse().ok()?),
                 "on" if rule.card.is_none() => rule.card = Some(String::from(value)),
                 _ => return None,
             }
@@ -219,8 +185,12 @@ impl Rule {
         self.protocol
             .is_none_or(|protocol| protocol == attempt.protocol)
             && (self.ports.is_empty() || self.ports.iter().any(is_there))
-            && self.from.is_none_or(|block| block.has(attempt.from.ip))
-            && self.to.is_none_or(|block| block.has(attempt.to.ip))
+            && self
+                .from
+                .is_none_or(|block| block.has(attempt.from.ip.outside()))
+            && self
+                .to
+                .is_none_or(|block| block.has(attempt.to.ip.outside()))
             && self.card.as_ref().is_none_or(|card| card == attempt.card)
     }
 }
@@ -320,7 +290,7 @@ impl Firewall {
 
     /// A program sends a message of UDP to another computer, which may answer.
     pub fn note_question(&mut self, port: u16, to: SocketAddress, now: u64) {
-        let question = (port, number(to.ip), to.port);
+        let question = (port, to);
         if self.questions.len() >= MOST_QUESTIONS && !self.questions.contains_key(&question) {
             self.questions
                 .retain(|_, last| now.saturating_sub(*last) < PATIENCE);
@@ -334,25 +304,26 @@ impl Firewall {
         self.questions.insert(question, now);
     }
 
+    /// Whether a program has sent a message of UDP from this port to somebody lately.
+    pub fn has_asked(&self, port: u16, to: SocketAddress, now: u64) -> bool {
+        let last = self.questions.get(&(port, to));
+        last.is_some_and(|last| now.saturating_sub(*last) < PATIENCE)
+    }
+
     fn is_answer(&self, attempt: &Attempt, now: u64) -> bool {
-        let question = (attempt.to.port, number(attempt.from.ip), attempt.from.port);
-        attempt.protocol == Protocol::Udp
-            && self
-                .questions
-                .get(&question)
-                .is_some_and(|last| now.saturating_sub(*last) < PATIENCE)
+        attempt.protocol == Protocol::Udp && self.has_asked(attempt.to.port, attempt.from, now)
     }
 
     /// Whether somebody has tried too often. Counts this time.
-    fn is_impatient(&mut self, from: Ipv4Addr, rule: usize, now: u64) -> bool {
+    fn is_impatient(&mut self, from: IpAddr, rule: usize, now: u64) -> bool {
         self.attempts
             .retain(|(_, _, time)| now.saturating_sub(*time) < LIMIT_TIME);
         if self.attempts.len() >= MOST_ATTEMPTS {
             self.attempts.pop_front();
         }
-        self.attempts.push_back((number(from), rule, now));
-        let same =
-            |(address, index, _): &&(u32, usize, u64)| (*address, *index) == (number(from), rule);
+        let from = household(from);
+        self.attempts.push_back((from, rule, now));
+        let same = |(address, index, _): &&(Block, usize, u64)| (*address, *index) == (from, rule);
         self.attempts.iter().filter(same).count() >= LIMIT_ATTEMPTS
     }
 
@@ -422,12 +393,10 @@ impl Firewall {
         for refused in self.refused.iter().rev() {
             let _ = writeln!(
                 text,
-                "# refused {} {}:{} to {}:{} on {}, {} times, {} s ago",
+                "# refused {} {} to {} on {}, {} times, {} s ago",
                 refused.protocol,
-                refused.from.ip,
-                refused.from.port,
-                refused.to.ip,
-                refused.to.port,
+                refused.from,
+                refused.to,
                 refused.card,
                 refused.count,
                 now.saturating_sub(refused.last) / 1000
@@ -437,34 +406,9 @@ impl Firewall {
     }
 }
 
-/// The start of a message that says that nobody listens at a port, as the answer to one of UDP.
-/// It has the headers of the message.
-pub fn no_such_port(from: SocketAddress, to: SocketAddress, len: usize) -> Vec<u8> {
-    let total = (28 + len.min(1400)) as u16;
-    let mut header = [0; 20];
-    header[0] = 0x45;
-    header[2..4].copy_from_slice(&total.to_be_bytes());
-    header[8] = super::USUAL_HOPS;
-    header[9] = 17;
-    header[12..16].copy_from_slice(&from.ip.0);
-    header[16..20].copy_from_slice(&to.ip.0);
-    let sum = super::interface::checksum(&[&header]);
-    header[10..12].copy_from_slice(&sum.to_be_bytes());
-    let mut message = Vec::from([3, 3, 0, 0, 0, 0, 0, 0]);
-    message.extend(header);
-    for part in [from.port, to.port, total - 20, 0] {
-        message.extend(part.to_be_bytes());
-    }
-    super::interface::set_icmp_checksum(&mut message);
-    message
-}
-
 /// Tests of the rules, which run at each start.
 pub fn self_test() -> bool {
-    let end = |address: [u8; 4], port| SocketAddress {
-        ip: Ipv4Addr(address),
-        port,
-    };
+    let end = |address: [u8; 4], port| SocketAddress::new(Ipv4Addr(address), port);
     let own = [192, 168, 0, 7];
     let attempt = |protocol, from: [u8; 4], port| Attempt {
         protocol,
@@ -497,7 +441,9 @@ pub fn self_test() -> bool {
                 allow udp 99,5000-5010 from 192.168.0.0/24 to 192.168.0.7/32 on eth0\n\
                 reject tcp 25\n\
                 limit tcp 22\n\
-                allow tcp 90 on eth1\n";
+                allow tcp 90 on eth1\n\
+                allow tcp 91 from 2001:db8::/32\n\
+                limit tcp 92\n";
     let mut firewall = Firewall::new();
     let before = firewall.decide(attempt(tcp, [10, 0, 0, 1], 1), 0);
     let Some(plan) = Plan::parse(text) else {
@@ -525,16 +471,25 @@ pub fn self_test() -> bool {
     let (allow, reject) = (Action::Allow, Action::Reject);
     let is_limited = limited(0) == [allow, allow, allow, allow, allow, reject, reject]
         && limited(LIMIT_TIME)[0] == allow;
+    // Those with IPv6 are known by their network.
+    let v6 = |text: &str, port| Attempt {
+        from: SocketAddress::new(text.parse().unwrap_or(IpAddr::V4(Ipv4Addr::NONE)), 40_000),
+        ..attempt(tcp, [0; 4], port)
+    };
+    let knows_v6 = firewall.decide(v6("2001:db8:5::1", 91), 0) == allow
+        && firewall.decide(v6("2001:db9:5::1", 91), 0) == Action::Deny
+        && ["1::1", "1::2", "1::3", "1::4", "1::5"]
+            .iter()
+            .all(|from| firewall.decide(v6(from, 92), 0) == allow)
+        && firewall.decide(v6("1::6", 92), 0) == reject
+        && firewall.decide(v6("1:0:0:1::6", 92), 0) == allow;
     let answer = attempt(udp, [8, 8, 8, 8], 1234);
     let unasked = firewall.decide(answer, 0);
     firewall.note_question(1234, answer.from, 0);
     let answered = firewall.decide(answer, PATIENCE - 1);
     let too_late = firewall.decide(answer, PATIENCE);
     (0..2 * MOST_QUESTIONS as u32).for_each(|address| {
-        let to = SocketAddress {
-            ip: Ipv4Addr(address.to_be_bytes()),
-            port: 1,
-        };
+        let to = SocketAddress::new(Ipv4Addr(address.to_be_bytes()), 1);
         firewall.note_question(1, to, 0);
     });
     let is_bounded = firewall.questions.len() == MOST_QUESTIONS;
@@ -544,6 +499,7 @@ pub fn self_test() -> bool {
     before == Action::Allow
         && decides
         && is_limited
+        && knows_v6
         && (unasked, answered, too_late) == (Action::Deny, Action::Allow, Action::Deny)
         && is_bounded
         && same

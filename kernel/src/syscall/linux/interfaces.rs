@@ -4,7 +4,12 @@
 use super::*;
 use crate::{
     fs::File,
-    net::{self, Change, ChangeError, Ipv4Addr, report},
+    net::{
+        self, Change, ChangeError, Origin,
+        address::{Block, IpAddr, Ipv4Addr, Ipv6Addr, mask, prefix_of},
+        report,
+        routes::Route,
+    },
 };
 
 const SIOCADDRT: u64 = 0x890b;
@@ -27,6 +32,11 @@ const SIOCGIFINDEX: u64 = 0x8933;
 /// again, and the next one says who looks up names.
 const AUTOMATIC: u64 = 0x89f0;
 const NAMES: u64 = 0x89f1;
+/// One more of those that look up names, of any kind: the family in two bytes, two more, and the
+/// address.
+const ADD_NAME: u64 = 0x89f2;
+/// 32 bytes that nobody else knows, from which own addresses with IPv6 are made.
+const SECRET: u64 = 0x89f3;
 
 const IFF_UP: u16 = 1;
 const IFF_BROADCAST: u16 = 2;
@@ -51,7 +61,7 @@ pub(super) struct Interface {
     pub hardware: u16,
     pub mac: [u8; 6],
     pub mtu: u32,
-    /// The address, its mask, and the address of everybody there.
+    /// The usual address of IPv4, its mask, and the address of everybody there.
     pub addresses: Option<[Ipv4Addr; 3]>,
 }
 
@@ -72,8 +82,7 @@ impl Interface {
             ]),
         };
         let cards = report::cards().into_iter().map(|card| Self {
-            index: Self::index_of(&card),
-            name: card.name,
+            index: card.index.into(),
             flags: if card.is_on { IFF_UP } else { 0 }
                 | IFF_BROADCAST
                 | IFF_MULTICAST
@@ -81,20 +90,13 @@ impl Interface {
             hardware: ARPHRD_ETHER,
             mac: card.mac.0,
             mtu: 1500,
-            addresses: card.settings.map(|settings| {
-                let mut everybody = settings.ip;
-                for (byte, mask) in everybody.0.iter_mut().zip(settings.mask.0) {
-                    *byte |= !mask;
-                }
-                [settings.ip, settings.mask, everybody]
+            addresses: card.first_v4().map(|(ip, own)| {
+                let everybody = own.everybody().unwrap_or(Ipv4Addr::BROADCAST);
+                [ip, mask(own.prefix), everybody]
             }),
+            name: card.name,
         });
         core::iter::once(local).chain(cards)
-    }
-
-    /// The first number is that of this computer itself.
-    pub fn index_of(card: &report::Card) -> u32 {
-        2 + card.number
     }
 
     pub fn is_local(&self) -> bool {
@@ -131,7 +133,10 @@ pub(super) fn ioctl(file: &File, request: u64, argp: usize) -> Option<Result<u64
         | SIOCGIFNETMASK | SIOCGIFMETRIC | SIOCGIFMTU | SIOCGIFHWADDR | SIOCGIFINDEX => {
             Some(describe(request, argp))
         }
-        SIOCSIFFLAGS | SIOCSIFADDR | SIOCSIFNETMASK | AUTOMATIC | NAMES => Some(set(request, argp)),
+        SIOCSIFFLAGS | SIOCSIFADDR | SIOCSIFNETMASK | AUTOMATIC | NAMES | ADD_NAME => {
+            Some(set(request, argp))
+        }
+        SECRET => Some(set_secret(argp)),
         SIOCADDRT | SIOCDELRT => Some(set_route(request == SIOCADDRT, argp)),
         _ => None,
     }
@@ -147,15 +152,19 @@ fn change(name: &[u8], change: Change) -> Result<u64, i64> {
             _ => Err(EOPNOTSUPP),
         };
     }
-    net::change_card(name, change).map_err(|err| match err {
+    net::change_card(name, change).map(|()| 0).map_err(errno)
+}
+
+pub(super) fn errno(err: ChangeError) -> i64 {
+    match err {
         ChangeError::NoCard => ENODEV,
         ChangeError::NoAddress => EADDRNOTAVAIL,
         ChangeError::Invalid => EINVAL,
         ChangeError::Exists => EEXIST,
         ChangeError::Missing => ESRCH,
         ChangeError::TooFar => ENETUNREACH,
-    })?;
-    Ok(0)
+        ChangeError::NoRoom => ENOBUFS,
+    }
 }
 
 /// The address in a `struct sockaddr_in`.
@@ -183,55 +192,83 @@ fn set(request: u64, argp: usize) -> Result<u64, i64> {
         AUTOMATIC => Change::Automatic,
         SIOCSIFADDR => Change::Address(some(address(value)?)),
         SIOCSIFNETMASK => Change::Mask(address(value)?),
-        _ => Change::Names(some(address(value)?)),
+        ADD_NAME => {
+            const FAMILY_V6: u16 = 10;
+            let ip = match u16::from_le_bytes([value[0], value[1]]) {
+                FAMILY_V6 => Ipv6Addr(*input[NAME + 4..].first_chunk().ok_or(EINVAL)?).into(),
+                AF_INET => IpAddr::from(address(value)?),
+                _ => return Err(EAFNOSUPPORT),
+            };
+            Change::AddName(ip)
+        }
+        _ => Change::Names(some(address(value)?).map(IpAddr::V4)),
     };
     change(name, wanted)
 }
 
-/// Sets the way to all other networks. There are no other routes to set.
+fn set_secret(argp: usize) -> Result<u64, i64> {
+    if !files::user().may_administer() {
+        return Err(EPERM);
+    }
+    net::set_secret(uaccess::read_array(argp)?);
+    Ok(0)
+}
+
+/// Adds or removes a way to other networks.
 fn set_route(is_new: bool, argp: usize) -> Result<u64, i64> {
     /// The size of `struct rtentry`, and where its parts are.
     const ROUTE: usize = 120;
     const TO: usize = 8;
     const GATEWAY: usize = 24;
+    const MASK: usize = 40;
+    const FLAGS: usize = 56;
+    const COST: usize = 80;
     const CARD: usize = 88;
+    const IS_COMPUTER: u16 = 4;
 
     if !files::user().may_administer() {
         return Err(EPERM);
     }
     let input = uaccess::read_array::<ROUTE>(argp)?;
     let part = |at: usize| input[at..].first_chunk::<16>().ok_or(EINVAL);
-    let gateway = some(address(part(GATEWAY)?)?);
-    if some(address(part(TO)?)?).is_some() || is_new && gateway.is_none() {
-        return Err(EOPNOTSUPP);
-    }
-    let place = input[CARD..].first_chunk().ok_or(EINVAL)?;
-    let name = match usize::from_le_bytes(*place) {
-        0 => {
-            let mut cards = report::cards().into_iter();
-            let fits = |card: &report::Card| {
-                card.settings
-                    .is_some_and(|settings| match (is_new, gateway) {
-                        (true, Some(gateway)) => settings.is_near(gateway),
-                        (_, None) => settings.gateway.is_some(),
-                        _ => settings.gateway == gateway,
-                    })
-            };
-            let missing = if is_new { ENETUNREACH } else { ESRCH };
-            cards.find(fits).ok_or(missing)?.name
-        }
-        place => read_user_cstr_errno(place)?,
+    let short = |at: usize| u16::from_le_bytes([input[at], input[at + 1]]);
+    let to = address(part(TO)?)?;
+    let gateway = address(part(GATEWAY)?).ok().and_then(some);
+    let prefix = if short(FLAGS) & IS_COMPUTER != 0 {
+        32
+    } else {
+        prefix_of(address(part(MASK)?).unwrap_or(Ipv4Addr::NONE)).ok_or(EINVAL)?
     };
-    if is_new {
-        return change(name.as_bytes(), Change::Gateway(gateway));
-    }
-    let mut cards = report::cards().into_iter();
-    let card = cards.find(|card| card.name == name).ok_or(ENODEV)?;
-    let old = card.settings.and_then(|settings| settings.gateway);
-    if gateway.is_some() && gateway != old {
-        return Err(ESRCH);
-    }
-    change(name.as_bytes(), Change::Gateway(None))
+    let to = Block::around(to.into(), prefix).filter(|block| block.address == to.into());
+    let to = to.ok_or(EINVAL)?;
+    // One more than the cost, so that nothing means nothing.
+    let cost = u32::from(short(COST)).checked_sub(1);
+    let place = input[CARD..].first_chunk().ok_or(EINVAL)?;
+    let card = match usize::from_le_bytes(*place) {
+        0 => 0,
+        place => {
+            let name = read_user_cstr_errno(place)?;
+            let mut cards = report::cards().into_iter();
+            cards.find(|card| card.name == name).ok_or(ENODEV)?.index
+        }
+    };
+    let gateway = gateway.map(IpAddr::V4);
+    let result = match is_new {
+        true => net::add_route(
+            Route {
+                to,
+                gateway,
+                card,
+                source: None,
+                cost: cost.unwrap_or(0),
+                origin: Origin::Manual,
+                until: net::FOREVER,
+            },
+            false,
+        ),
+        false => net::remove_route(to, gateway, card, cost),
+    };
+    result.map(|()| 0).map_err(errno)
 }
 
 /// Lists the interfaces that have an address, as many as there is room for.

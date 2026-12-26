@@ -2,8 +2,10 @@
 //! UDP, or ICMP, with a few settings that only matter here.
 
 use super::{
-    ICMP_ECHO_REQUEST, Ipv4Addr, Network, SocketAddress, datagram,
-    interface::{Content, Packet, USUAL_HOPS, set_icmp_checksum},
+    ICMP_ECHO_REQUEST, ICMP_V6_ECHO_REQUEST, Network,
+    address::{IpAddr, SocketAddress},
+    datagram::{self, About, Manner},
+    packet::{Content, MAX_PACKET, Packet, UDP_HEADER, USUAL_HOPS, header_len, set_icmp_checksum},
     with_network,
 };
 use crate::security::sandbox::{self, SandboxId};
@@ -12,8 +14,6 @@ use crate::{
     sched::{self, Event},
     sync::spinlock::SpinLock,
 };
-
-const UDP_HEADER: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SocketType {
@@ -62,8 +62,8 @@ pub struct SocketRecv {
     /// The length of the datagram, of which the rest is lost.
     pub full_len: usize,
     pub peer: Option<SocketAddress>,
-    /// How many more routers the message could have passed, if the program wants to know.
-    pub hops: Option<u8>,
+    /// How it arrived, unless this is a stream.
+    pub about: Option<About>,
 }
 
 /// How to find out whether the other end is still there: seconds, and how many tries. Nobody uses
@@ -85,8 +85,19 @@ impl Default for Probes {
     }
 }
 
+/// What a program wants to know about the messages that it receives.
+#[derive(Clone, Copy, Default)]
+pub struct Details {
+    /// The own address that it was sent to, and the card.
+    pub place: bool,
+    pub hops: bool,
+    pub class: bool,
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Options {
+    /// For messages of IPv4 and of IPv6.
+    pub wanted: [Details; 2],
     /// In milliseconds.
     receive_timeout: Option<u64>,
     send_timeout: Option<u64>,
@@ -108,6 +119,7 @@ pub struct Options {
 /// An open socket, which closes when it is dropped.
 pub struct Socket {
     kind: SocketType,
+    is_v6: bool,
     id: usize,
     event: Event,
     options: SpinLock<Options>,
@@ -116,10 +128,10 @@ pub struct Socket {
 }
 
 impl Socket {
-    pub fn new(kind: SocketType, sandbox: Option<SandboxId>) -> Result<Self> {
+    pub fn new(kind: SocketType, is_v6: bool, sandbox: Option<SandboxId>) -> Result<Self> {
         let (id, event) = with_network(|network, _| {
             if kind == SocketType::Stream {
-                let id = network.tcp.open(sandbox)?;
+                let id = network.tcp.open(is_v6, sandbox)?;
                 return Ok((id, network.tcp.event(id)?));
             }
             let kind = match kind {
@@ -127,11 +139,12 @@ impl Socket {
                 SocketType::RawIcmp => datagram::Kind::RawIcmp,
                 _ => datagram::Kind::Udp,
             };
-            let id = network.datagrams.open(kind, sandbox)?;
+            let id = network.datagrams.open(kind, is_v6, sandbox)?;
             Ok((id, network.datagrams.event(id)?))
         })?;
         Ok(Self {
             kind,
+            is_v6,
             id,
             event,
             options: SpinLock::new(Options::default()),
@@ -148,6 +161,34 @@ impl Socket {
         self.kind
     }
 
+    /// Whether the program speaks of addresses of IPv6.
+    pub fn is_v6(&self) -> bool {
+        self.is_v6
+    }
+
+    /// Whether addresses of IPv4 are not among them.
+    pub fn is_v6_only(&self) -> bool {
+        with_network(|network, _| match self.is_stream() {
+            true => network.tcp.is_v6_only(self.id),
+            false => network.datagrams.is_v6_only(self.id),
+        })
+    }
+
+    pub fn set_v6_only(&self, is_v6_only: bool) -> Result<()> {
+        with_network(|network, _| match self.is_stream() {
+            true => network.tcp.set_v6_only(self.id, is_v6_only),
+            false => network.datagrams.set_v6_only(self.id, is_v6_only),
+        })
+    }
+
+    /// Whether the socket can speak with an address at all.
+    fn check_kind(&self, to: IpAddr) -> Result<()> {
+        match self.is_v6 && !to.is_v6() && self.is_v6_only() {
+            true => Err(SocketError::NoNetwork),
+            false => Ok(()),
+        }
+    }
+
     /// What tells about changes of `poll`.
     pub fn event(&self) -> Event {
         self.event
@@ -158,6 +199,9 @@ impl Socket {
     }
 
     pub fn bind(&self, address: SocketAddress) -> Result<()> {
+        if self.is_v6 && !address.ip.is_v6() && self.is_v6_only() {
+            return Err(SocketError::Invalid);
+        }
         with_network(|network, _| {
             let ip = address.ip;
             if !ip.is_unspecified() && !ip.is_broadcast() && !network.links.is_own(ip) {
@@ -178,11 +222,20 @@ impl Socket {
         with_network(|network, _| network.tcp.listen(self.id, backlog))
     }
 
+    /// Forgets whom messages go to if nobody is named.
+    pub fn disconnect(&self) -> Result<()> {
+        if self.is_stream() {
+            return Err(SocketError::NotSupported);
+        }
+        with_network(|network, _| network.datagrams.disconnect(self.id))
+    }
+
     /// Starts a connection, or tells how it goes: `WouldBlock` for one that was just
     /// started, and `InProgress` for an older one.
     pub fn connect(&self, mut to: SocketAddress) -> Result<()> {
+        self.check_kind(to.ip)?;
         if to.ip.is_unspecified() {
-            to.ip = Ipv4Addr::LOOPBACK;
+            to.ip = to.ip.loopback();
         }
         let is_connecting = self.options.lock().is_connecting;
         let result = with_network(|network, now| {
@@ -192,11 +245,12 @@ impl Socket {
             if !self.is_stream() {
                 return network.datagrams.connect(self.id, source, to);
             }
-            if to.port == 0 || to.ip.is_broadcast() {
+            if to.port == 0 || to.ip.is_broadcast() || to.ip.is_group() {
                 return Err(SocketError::Refused);
             }
             if !is_connecting {
-                network.tcp.connect(self.id, source, to)?;
+                let size = network.largest_payload(to.ip);
+                network.tcp.connect(self.id, source, to, size)?;
             }
             network.run(now);
             match network.tcp.connected(self.id) {
@@ -226,6 +280,7 @@ impl Socket {
         let options = *self.options.lock();
         Ok(Self {
             kind: self.kind,
+            is_v6: self.is_v6,
             id,
             event,
             options: SpinLock::new(Options {
@@ -237,14 +292,21 @@ impl Socket {
         })
     }
 
-    /// Sends a message, or the first part of the data of a stream.
-    pub fn send(&self, to: Option<SocketAddress>, data: &[u8]) -> Result<usize> {
+    /// Sends a message, or the first part of the data of a stream. `manner` has what is different
+    /// for this message.
+    pub fn send(&self, to: Option<SocketAddress>, data: &[u8], manner: Manner) -> Result<usize> {
+        if let Some(to) = to.filter(|_| !self.is_stream()) {
+            self.check_kind(to.ip)?;
+        }
         if self.options.lock().is_output_shut {
             return Err(SocketError::Broken);
         }
         let result = with_network(|network, now| match self.kind {
             SocketType::Stream => network.tcp.write(self.id, data),
-            kind => network.send_datagram(self.id, kind, to, data, self.sandbox, now),
+            kind => {
+                let place = (self.id, self.sandbox);
+                network.send_datagram(place, kind, to, data, manner, now)
+            }
         });
         if let Some(to) = to.filter(|_| !self.is_stream()) {
             self.note_connection(to, &result);
@@ -272,10 +334,9 @@ impl Socket {
                     len,
                     full_len: len,
                     peer,
-                    hops: None,
+                    about: None,
                 });
             }
-            let tells_hops = network.datagrams.tells_hops(self.id)?;
             network.datagrams.read(self.id, peeks, |message| {
                 let len = message.payload.len().min(output.len());
                 output[..len].copy_from_slice(&message.payload[..len]);
@@ -283,7 +344,7 @@ impl Socket {
                     len,
                     full_len: message.payload.len(),
                     peer: Some(message.from),
-                    hops: tells_hops.then_some(message.hops),
+                    about: Some(message.about),
                 }
             })
         });
@@ -292,7 +353,7 @@ impl Socket {
                 len: 0,
                 full_len: 0,
                 peer: None,
-                hops: None,
+                about: None,
             }),
             result => result,
         }
@@ -306,7 +367,10 @@ impl Socket {
                 network.datagrams.local(self.id)
             }
         });
-        local.unwrap_or(SocketAddress::NONE)
+        local.unwrap_or(match self.is_v6 {
+            true => SocketAddress::NONE_V6,
+            false => SocketAddress::NONE,
+        })
     }
 
     pub fn peer(&self) -> Option<SocketAddress> {
@@ -420,34 +484,20 @@ impl Socket {
         })
     }
 
-    /// How many routers its messages may pass. Those of streams always may the usual number.
-    pub fn hops(&self) -> Result<u8> {
+    /// How its messages are sent. Those of streams always go the usual way.
+    pub fn manner(&self) -> Manner {
         if self.is_stream() {
-            return Ok(USUAL_HOPS);
+            return Manner::default();
         }
-        with_network(|network, _| network.datagrams.hops(self.id))
+        let manner = with_network(|network, _| network.datagrams.manner(self.id));
+        manner.unwrap_or_default()
     }
 
-    pub fn set_hops(&self, hops: u8) -> Result<()> {
+    pub fn change_manner(&self, change: impl FnOnce(&mut Manner)) -> Result<()> {
         if self.is_stream() {
             return Err(SocketError::NotSupported);
         }
-        with_network(|network, _| network.datagrams.set_hops(self.id, hops))
-    }
-
-    /// Whether received messages say how many routers they could still have passed.
-    pub fn tells_hops(&self) -> Result<bool> {
-        if self.is_stream() {
-            return Ok(false);
-        }
-        with_network(|network, _| network.datagrams.tells_hops(self.id))
-    }
-
-    pub fn set_tells_hops(&self, tells_hops: bool) -> Result<()> {
-        if self.is_stream() {
-            return Err(SocketError::NotSupported);
-        }
-        with_network(|network, _| network.datagrams.set_tells_hops(self.id, tells_hops))
+        with_network(|network, _| network.datagrams.change_manner(self.id, change))
     }
 
     /// Makes a stream send small pieces at once.
@@ -483,7 +533,7 @@ impl Socket {
     /// An error that nobody has heard of yet.
     pub fn take_error(&self) -> Option<SocketError> {
         if !self.is_stream() {
-            return None;
+            return with_network(|network, _| network.datagrams.take_error(self.id));
         }
         let error = with_network(|network, _| network.tcp.take_error(self.id));
         if error.is_some() {
@@ -511,7 +561,7 @@ impl Drop for Socket {
 impl Network {
     /// A sandbox without a network only has this computer. Which of its sockets can be
     /// reached is decided where the packet arrives.
-    fn check_reach(&self, sandbox: Option<SandboxId>, to: Ipv4Addr) -> Result<()> {
+    fn check_reach(&self, sandbox: Option<SandboxId>, to: IpAddr) -> Result<()> {
         let is_here = to.is_loopback() || self.links.is_own(to);
         if is_here || !sandbox::is_offline(sandbox) {
             Ok(())
@@ -522,48 +572,77 @@ impl Network {
 
     fn send_datagram(
         &mut self,
-        id: usize,
+        (id, sandbox): (usize, Option<SandboxId>),
         kind: SocketType,
         to: Option<SocketAddress>,
         data: &[u8],
-        sandbox: Option<SandboxId>,
+        manner: Manner,
         now: u64,
     ) -> Result<usize> {
+        if let Some(error) = self.datagrams.take_error(id) {
+            return Err(error);
+        }
         let to = match to {
             Some(to) => Some(to),
             None => self.datagrams.remote(id)?,
         };
         let mut to = to.ok_or(SocketError::NoDestination)?;
         if to.ip.is_unspecified() {
-            to.ip = Ipv4Addr::LOOPBACK;
+            to.ip = to.ip.loopback();
         }
         self.check_reach(sandbox, to.ip)?;
-        let source = self.links.source_for(to.ip);
-        let source = source.ok_or(SocketError::NoNetwork)?;
+        let usual = self.datagrams.manner(id)?;
         self.datagrams.ensure_port(id)?;
         let local = self.datagrams.local(id)?;
-        let from = if local.ip.is_unspecified() {
-            source
-        } else {
-            local.ip
+        let card = manner.card.or(usual.card).filter(|_| to.ip.is_group());
+        if let Some(card) = card {
+            to.ip = to.ip.on_card(card);
+        }
+        let chosen = manner.from.or(usual.from);
+        let chosen = chosen.or((!local.ip.is_unspecified()).then_some(local.ip));
+        let from = match chosen {
+            Some(from) if from.is_v6() != to.ip.is_v6() => return Err(SocketError::Invalid),
+            Some(from) if manner.from == Some(from) && !self.links.is_own(from) => {
+                return Err(SocketError::NotOwnAddress);
+            }
+            Some(from) => from,
+            None => {
+                let source = self.links.source_for(to.ip);
+                source.ok_or(SocketError::NoNetwork)?
+            }
         };
+        if !self.links.is_own(to.ip) && self.links.way(Some(from), to.ip).is_none() {
+            return Err(SocketError::NoNetwork);
+        }
         let header = if kind == SocketType::Datagram {
             UDP_HEADER
         } else {
             0
         };
-        if header + data.len() > self.links.largest_content(to.ip) {
+        // The header of IPv6 does not count in the length that it has.
+        let most = match to.ip.is_v6() {
+            true => MAX_PACKET,
+            false => MAX_PACKET - header_len(false),
+        };
+        if header + data.len() > most {
             return Err(SocketError::TooLong);
         }
+        let question = match to.ip.is_v6() {
+            true => ICMP_V6_ECHO_REQUEST,
+            false => ICMP_ECHO_REQUEST,
+        };
         let content = match kind {
             SocketType::Ping => {
                 let mut message = data.to_vec();
-                let [ICMP_ECHO_REQUEST, 0, _, _, high, low, _, _, ..] = message.as_mut_slice()
-                else {
-                    return Err(SocketError::Invalid);
-                };
-                [*high, *low] = local.port.to_be_bytes();
-                set_icmp_checksum(&mut message);
+                match message.as_mut_slice() {
+                    [kind, 0, _, _, high, low, _, _, ..] if *kind == question => {
+                        [*high, *low] = local.port.to_be_bytes();
+                    }
+                    _ => return Err(SocketError::Invalid),
+                }
+                if !to.ip.is_v6() {
+                    set_icmp_checksum(&mut message);
+                }
                 Content::Icmp(message)
             }
             // Kind, code, and checksum.
@@ -576,11 +655,18 @@ impl Network {
                 payload: data.to_vec(),
             },
         };
+        // What everybody hears stays on the network, unless the program says something else.
+        let usual_hops = match to.ip.is_group() {
+            true => usual.group_hops.unwrap_or(1),
+            false => usual.hops.unwrap_or(USUAL_HOPS),
+        };
+        if usual.is_whole && header + data.len() > self.links.largest_content(to.ip) {
+            return Err(SocketError::TooLong);
+        }
         let packet = Packet {
-            from,
-            to: to.ip,
-            hops: self.datagrams.hops(id)?,
-            content,
+            hops: manner.hops.unwrap_or(usual_hops),
+            class: manner.class.or(usual.class).unwrap_or(0),
+            ..Packet::new(from, to.ip, content)
         };
         if matches!(packet.content, Content::Udp { .. }) && !self.links.is_own(to.ip) {
             self.firewall.note_question(local.port, to, now);

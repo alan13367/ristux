@@ -143,6 +143,7 @@ fn reset() {
 }
 
 fn main() -> ExitCode {
+    ristux_programs::end_with_reader();
     let mut args: Vec<String> = env::args_os()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();

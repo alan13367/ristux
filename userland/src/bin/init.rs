@@ -353,6 +353,29 @@ fn set_number() {
     }
 }
 
+/// Tells the kernel what makes the own addresses with IPv6: always the same in one network, but
+/// different in each, and nobody can guess them. A new system makes it first.
+fn set_network_secret() {
+    const PLACE: &[u8] = b"/var/lib/network/secret";
+    const SET_SECRET: usize = 0x89f3;
+    const AF_INET: i32 = 2;
+    const DATAGRAMS: i32 = 2;
+    let known = inst::read_file(PLACE).and_then(|known| <[u8; 32]>::try_from(known).ok());
+    let mut secret = known.unwrap_or_default();
+    if known.is_none() {
+        if sys::getrandom(&mut secret, 0) != 32 {
+            return;
+        }
+        let _ = sys::mkdir(c"/var/lib/network".as_ptr().cast(), 0o755);
+        if !inst::write_file(PLACE, &secret, 0o600) {
+            let _ = sys::write(2, b"init: /var/lib/network/secret cannot be written\n");
+        }
+    }
+    let socket = sys::socket(AF_INET, DATAGRAMS, 0) as i32;
+    let _ = sys::ioctl(socket, SET_SECRET, secret.as_ptr() as usize);
+    let _ = sys::close(socket);
+}
+
 /// Turns the firewall on, and gives network cards the addresses that somebody has chosen. The kernel
 /// asks for the others.
 fn set_up_network() {
@@ -458,6 +481,7 @@ fn main(args: &[&[u8]]) -> i32 {
     }
 
     set_number();
+    set_network_secret();
     set_up_network();
     let others = &mut Others::new();
     if is_live() {

@@ -6,7 +6,7 @@ use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use super::{ExitReason, Holder, Pid, Process, Sandbox, SandboxError, sandbox, with_current};
 use crate::{
     fs::{FsResult, PollReady, VfsError, special::new_id},
-    net::SocketAddress,
+    net::address::SocketAddress,
     sched::{self, Event},
     sync::spinlock::SpinLock,
     time,

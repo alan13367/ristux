@@ -64,6 +64,7 @@ pub const ENTRIES: &[Entry] = &[
         )
     }),
     Entry::text("", "loadavg", loadavg),
+    Entry::text("", "mapped", crate::storage::encrypted::describe),
     Entry::text("", "meminfo", meminfo),
     Entry::text("", "netinfo", crate::net::report::describe),
     Entry::text("", "partitions", partitions),
@@ -90,8 +91,12 @@ pub const ENTRIES: &[Entry] = &[
     Entry::text("net", "pnp", crate::net::report::resolver),
     Entry::text("net", "route", crate::net::report::routes),
     Entry::text("net", "sockets", crate::net::report::sockets),
-    Entry::text("net", "tcp", crate::net::report::tcp),
-    Entry::text("net", "udp", crate::net::report::udp),
+    Entry::text("net", "if_inet6", crate::net::report::v6_addresses),
+    Entry::text("net", "ipv6_route", crate::net::report::v6_routes),
+    Entry::text("net", "tcp", || crate::net::report::tcp(false)),
+    Entry::text("net", "tcp6", || crate::net::report::tcp(true)),
+    Entry::text("net", "udp", || crate::net::report::udp(false)),
+    Entry::text("net", "udp6", || crate::net::report::udp(true)),
     Entry::directory_in("", "sys"),
     Entry::directory_in("sys", "fs"),
     Entry::text("sys/fs", "file-max", || {

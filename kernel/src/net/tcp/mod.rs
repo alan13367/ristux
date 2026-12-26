@@ -17,16 +17,19 @@ use self::{
     connection::Connection,
     segment::{Segment, Seq},
 };
-use super::{Ipv4Addr, SocketAddress, random_u32, socket::SocketError, unused_port};
+use super::{
+    address::{IpAddr, Place, SocketAddress},
+    random_u32,
+    socket::SocketError,
+    unused_port,
+};
 use crate::{
     fs::PollReady,
     sched::{self, Event},
 };
 
-/// Largest payload of an Ethernet frame, without the headers of IP and TCP.
-const ETHERNET_SIZE: usize = 1460;
-/// Within the computer there are no frames, so that fewer and larger segments do.
-const LOCAL_SIZE: usize = 65_495;
+/// What a segment has in front of its payload.
+pub const HEADER: usize = 20;
 /// Most connections that wait for `accept`.
 const MAX_BACKLOG: usize = 1024;
 /// Most connections of a listener whose other end has not answered yet. If somebody
@@ -60,6 +63,10 @@ enum Role {
 struct Socket {
     /// Without an address it is for all, and port 0 means that it has none yet.
     local: SocketAddress,
+    /// The program speaks of addresses of IPv6. Those of IPv4 are among them, unless it does not
+    /// want that.
+    is_v6: bool,
+    is_v6_only: bool,
     remote: SocketAddress,
     role: Role,
     event: Event,
@@ -79,6 +86,8 @@ impl Socket {
     fn new(role: Role) -> Self {
         Self {
             local: SocketAddress::NONE,
+            is_v6: false,
+            is_v6_only: false,
             remote: SocketAddress::NONE,
             role,
             event: Event::Special(crate::fs::special::new_id()),
@@ -88,6 +97,13 @@ impl Socket {
             listener: None,
             is_queued: false,
             sandbox: None,
+        }
+    }
+
+    fn place(&self) -> Place {
+        Place {
+            address: self.local,
+            is_v6_only: self.is_v6_only,
         }
     }
 
@@ -174,8 +190,13 @@ impl TcpStack {
 
     // What programs do
 
-    pub fn open(&mut self, sandbox: Option<SandboxId>) -> Result<usize> {
+    pub fn open(&mut self, is_v6: bool, sandbox: Option<SandboxId>) -> Result<usize> {
         self.add(Socket {
+            local: match is_v6 {
+                true => SocketAddress::NONE_V6,
+                false => SocketAddress::NONE,
+            },
+            is_v6,
             sandbox,
             ..Socket::new(Role::Idle)
         })
@@ -193,6 +214,25 @@ impl TcpStack {
         let socket = self.get(id)?;
         let is_open = socket.connection().is_some_and(Connection::is_open);
         Ok(is_open.then_some(socket.remote))
+    }
+
+    pub fn is_v6(&self, id: usize) -> bool {
+        self.get(id).is_ok_and(|socket| socket.is_v6)
+    }
+
+    pub fn is_v6_only(&self, id: usize) -> bool {
+        self.get(id).is_ok_and(|socket| socket.is_v6_only)
+    }
+
+    /// Whether `::` is without the addresses of IPv4. This has to be clear before the socket has a
+    /// port.
+    pub fn set_v6_only(&mut self, id: usize, is_v6_only: bool) -> Result<()> {
+        let socket = self.get_mut(id)?;
+        if socket.local.port != 0 || !socket.is_v6 {
+            return Err(SocketError::Invalid);
+        }
+        socket.is_v6_only = is_v6_only;
+        Ok(())
     }
 
     pub fn is_listening(&self, id: usize) -> bool {
@@ -246,6 +286,10 @@ impl TcpStack {
     /// chosen can be shared.
     fn is_taken(&self, own: usize, address: SocketAddress, is_chosen: bool) -> bool {
         let network = self.network(own);
+        let place = Place {
+            address,
+            is_v6_only: self.is_v6_only(own),
+        };
         let (can_share, team) = match self.get(own) {
             Ok(socket) if is_chosen => (socket.can_share, socket.team),
             _ => (false, None),
@@ -255,7 +299,7 @@ impl TcpStack {
                 && other.local.port == address.port
                 && sandbox::network(other.sandbox) == network;
             is_other
-                && other.local.overlaps(address)
+                && other.place().overlaps(place)
                 && (team.is_none() || other.team != team)
                 && match &other.role {
                     Role::Idle => !(can_share && other.can_share),
@@ -268,7 +312,7 @@ impl TcpStack {
         })
     }
 
-    fn free_port(&self, own: usize, address: Ipv4Addr) -> Result<u16> {
+    fn free_port(&self, own: usize, address: IpAddr) -> Result<u16> {
         unused_port(|port| self.is_taken(own, SocketAddress { ip: address, port }, false))
             .ok_or(SocketError::AddressInUse)
     }
@@ -299,6 +343,7 @@ impl TcpStack {
             Role::Idle => {}
         }
         let mut local = socket.local;
+        let place = socket.place();
         let team = socket.team;
         if local.port == 0 {
             local.port = self.free_port(id, local.ip)?;
@@ -310,7 +355,7 @@ impl TcpStack {
                 other_id != id
                     && matches!(other.role, Role::Listener(_))
                     && other.local.port == local.port
-                    && other.local.overlaps(local)
+                    && other.place().overlaps(place)
                     && (team.is_none() || other.team != team)
                     && sandbox::network(other.sandbox) == network
             });
@@ -328,8 +373,15 @@ impl TcpStack {
         Ok(())
     }
 
-    /// Starts a connection. `source` is the address of this computer that reaches it.
-    pub fn connect(&mut self, id: usize, source: Ipv4Addr, remote: SocketAddress) -> Result<()> {
+    /// Starts a connection. `source` is the address of this computer that reaches it, and `size` the
+    /// largest payload that fits in one piece.
+    pub fn connect(
+        &mut self,
+        id: usize,
+        source: IpAddr,
+        remote: SocketAddress,
+        size: usize,
+    ) -> Result<()> {
         let socket = self.get(id)?;
         match &socket.role {
             Role::Idle => {}
@@ -367,7 +419,7 @@ impl TcpStack {
         }
         let ports = (local.port, remote.port);
         let first = Seq(random_u32());
-        let mut connection = Connection::open(ports, first, largest_payload(remote.ip));
+        let mut connection = Connection::open(ports, first, size);
         let socket = self.get_mut(id)?;
         connection.set_prompt(socket.is_prompt);
         socket.local = local;
@@ -537,8 +589,16 @@ impl TcpStack {
 
     // What the network does
 
-    /// `is_local` says that the segment comes from this computer.
-    pub fn receive(&mut self, route: Route, segment: &Segment, is_local: bool, now: u64) {
+    /// `is_local` says that the segment comes from this computer, and `size` is the largest payload
+    /// for the other one.
+    pub fn receive(
+        &mut self,
+        route: Route,
+        segment: &Segment,
+        is_local: bool,
+        size: usize,
+        now: u64,
+    ) {
         if let Some(id) = self.routes.get(&route).copied() {
             let Some(connection) = self.connection_mut(id) else {
                 return;
@@ -568,7 +628,7 @@ impl TcpStack {
             is_allowed,
         ) {
             Some(id) if segment.is_syn && segment.ack.is_none() && !segment.is_reset => {
-                self.receive_request(id, route, segment, now);
+                self.receive_request(id, route, segment, size, now);
             }
             _ => self.refuse(route, segment),
         }
@@ -650,26 +710,35 @@ impl TcpStack {
         self.all()
             .filter(|(_, socket)| {
                 matches!(socket.role, Role::Listener(_))
-                    && socket.local.port == address.port
-                    && socket.local.overlaps(address)
+                    && socket.place().has(address)
                     && is_allowed(socket.sandbox)
             })
             .min_by_key(|(id, socket)| {
                 let is_far = sandbox::network(socket.sandbox) != network;
                 // Those of a team are chosen by who asks.
                 let turn = super::turn(*id, remote);
-                (is_far, socket.local.ip.is_unspecified(), turn)
+                let ip = socket.local.ip;
+                let is_other_kind = ip.is_v6() != address.ip.is_v6();
+                (is_far, ip.is_unspecified(), is_other_kind, turn)
             })
             .map(|(id, _)| id)
     }
 
-    fn receive_request(&mut self, owner: usize, route: Route, segment: &Segment, now: u64) {
+    fn receive_request(
+        &mut self,
+        owner: usize,
+        route: Route,
+        segment: &Segment,
+        size: usize,
+        now: u64,
+    ) {
         let Ok(socket) = self.get(owner) else {
             return;
         };
         let (is_prompt, can_share) = (socket.is_prompt, socket.can_share);
         let team = socket.team;
         let sandbox = socket.sandbox;
+        let (is_v6, is_v6_only) = (socket.is_v6, socket.is_v6_only);
         let has_room = self.has_room(owner);
         let Some(listener) = self.listener_mut(owner) else {
             return;
@@ -682,7 +751,6 @@ impl TcpStack {
         if let Some(id) = oldest {
             self.give_up(id, now);
         }
-        let size = largest_payload(route.remote.ip);
         let mut connection = Connection::accept(segment, Seq(random_u32()), size);
         connection.set_prompt(is_prompt);
         if !has_room {
@@ -690,6 +758,8 @@ impl TcpStack {
         }
         let socket = Socket {
             local: route.local,
+            is_v6,
+            is_v6_only,
             remote: route.remote,
             is_prompt,
             can_share,
@@ -710,7 +780,7 @@ impl TcpStack {
     }
 
     /// An address does not answer at all, so that attempts to connect to it fail.
-    pub fn fail_opening(&mut self, address: Ipv4Addr) {
+    pub fn fail_opening(&mut self, address: IpAddr) {
         for id in 0..self.sockets.len() {
             let Ok(socket) = self.get_mut(id) else {
                 continue;
@@ -723,6 +793,19 @@ impl TcpStack {
                 connection.end(Some(SocketError::Unreachable));
                 self.enqueue(id);
                 sched::notify(event);
+            }
+        }
+    }
+
+    /// Larger segments do not get to an address any more.
+    pub fn narrow(&mut self, address: IpAddr, size: usize) {
+        for id in 0..self.sockets.len() {
+            if let Ok(socket) = self.get_mut(id)
+                && socket.remote.ip == address
+                && let Some(connection) = socket.connection_mut()
+            {
+                connection.narrow(size);
+                self.enqueue(id);
             }
         }
     }
@@ -807,13 +890,5 @@ impl TcpStack {
                 (id, socket.route(), state)
             })
             .collect()
-    }
-}
-
-fn largest_payload(remote: Ipv4Addr) -> usize {
-    if remote.is_loopback() {
-        LOCAL_SIZE
-    } else {
-        ETHERNET_SIZE
     }
 }

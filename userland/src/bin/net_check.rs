@@ -417,9 +417,9 @@ fn check_settings(checks: &mut Checks) {
         EEXIST,
     );
     checks.is(
-        "a route to one network",
+        "a route without its mask",
         route(ADD_ROUTE, [10, 1, 0, 0], [10, 9, 8, 2], any),
-        EOPNOTSUPP,
+        EINVAL,
     );
     checks.is("who looks up names", set(NAMES, [10, 9, 8, 3]), 0);
     checks.that(
@@ -640,7 +640,12 @@ fn check_questions(checks: &mut Checks) {
         }),
     );
     let other = ask(fd, 22, LIST, &[10, 0, 0, 0, 0, 0, 0, 0]);
-    checks.that("none of IPv6", other.len() == 1 && other[0].0 == 3);
+    checks.that(
+        "those of IPv6",
+        other.first().is_some_and(|(kind, address)| {
+            *kind == 20 && address[..8] == [10, 128, 0x80, 254, 1, 0, 0, 0]
+        }),
+    );
     let routes = ask(fd, 26, LIST, &[2; 12]);
     checks.that(
         "routes",

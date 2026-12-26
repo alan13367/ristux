@@ -26,6 +26,8 @@ pub enum Rank {
     Shortage,
     FileSystem,
     AddressSpace,
+    /// A view of another disk.
+    MappedDisk,
     DiskCache,
     DiskDriver,
     /// What a sound card plays and records.
