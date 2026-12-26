@@ -2,7 +2,8 @@
 //!
 //! Whole pages come in blocks of a power of two, which are split and joined again. Small
 //! objects share pages with others of the same size, in slabs. Both take the same time
-//! however much is in use.
+//! however much is in use. Each CPU keeps some free objects for itself, so that CPUs rarely wait
+//! for each other here.
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{
@@ -11,7 +12,10 @@ use core::{
     ptr,
 };
 
-use crate::{config::KERNEL_HEAP_SIZE, sync::spinlock::SpinLock};
+use crate::{
+    arch::x86_64::instructions, config::KERNEL_HEAP_SIZE, memory::paging::virt_to_phys, sched,
+    sync::spinlock::SpinLock,
+};
 
 const PAGE: usize = 4096;
 const PAGES: usize = KERNEL_HEAP_SIZE / PAGE;
@@ -283,6 +287,94 @@ impl Class {
     }
 }
 
+/// The most free objects of one size that a CPU keeps.
+const MOST_KEPT: usize = 16;
+
+/// Free objects of one size that a CPU keeps for itself. For their slabs, they are in use.
+struct Kept {
+    count: usize,
+    objects: [*mut u8; MOST_KEPT],
+}
+
+/// The objects of all sizes, for one CPU.
+#[repr(align(64))]
+struct Near(UnsafeCell<[Kept; CLASSES.len()]>);
+
+// SAFETY: Only `with_kept` uses it.
+unsafe impl Sync for Near {}
+
+static NEAR: [Near; sched::MAX_CPUS] = [const {
+    Near(UnsafeCell::new(
+        [const {
+            Kept {
+                count: 0,
+                objects: [ptr::null_mut(); MOST_KEPT],
+            }
+        }; CLASSES.len()],
+    ))
+}; sched::MAX_CPUS];
+
+/// Uses what the current CPU keeps of a size. `f` must not allocate.
+fn with_kept<T>(class: usize, f: impl FnOnce(&mut Kept) -> T) -> T {
+    let has_interrupts = instructions::interrupts_enabled();
+    if has_interrupts {
+        instructions::disable_interrupts();
+    }
+    // SAFETY: Without interrupts, nothing else runs on this CPU, and others have their own.
+    let kept = unsafe { &mut (*NEAR[sched::current_cpu()].0.get())[class] };
+    let result = f(kept);
+    if has_interrupts {
+        instructions::enable_interrupts();
+    }
+    result
+}
+
+/// How many objects of a size a CPU keeps. It exchanges half of them at a time.
+const fn most_kept(class: usize) -> usize {
+    match CLASSES[class].0 {
+        ..=256 => MOST_KEPT,
+        ..=1024 => MOST_KEPT / 2,
+        _ => MOST_KEPT / 4,
+    }
+}
+
+fn allocate(class: usize) -> Option<*mut u8> {
+    with_kept(class, |kept| {
+        if kept.count == 0 {
+            let mut list = CLASS_LISTS[class].lock();
+            while kept.count < most_kept(class) / 2
+                && let Some(object) = list.allocate()
+            {
+                kept.objects[kept.count] = object;
+                kept.count += 1;
+            }
+        }
+        kept.count = kept.count.checked_sub(1)?;
+        Some(kept.objects[kept.count])
+    })
+}
+
+/// # Safety
+///
+/// The object came from `allocate` for the same class, and nobody uses it any more.
+unsafe fn free(class: usize, object: *mut u8) {
+    with_kept(class, |kept| {
+        if kept.count == most_kept(class) {
+            let half = kept.count / 2;
+            let mut list = CLASS_LISTS[class].lock();
+            // Those that were used last can still be in the cache, so they stay.
+            for object in &kept.objects[..half] {
+                // SAFETY: Passed on to the caller, who gave it back earlier.
+                unsafe { list.free(*object) };
+            }
+            kept.objects.copy_within(half.., 0);
+            kept.count -= half;
+        }
+        kept.objects[kept.count] = object;
+        kept.count += 1;
+    });
+}
+
 fn address(page: u32) -> *mut u8 {
     SPACE
         .0
@@ -318,7 +410,7 @@ static HEAP: Heap = Heap;
 unsafe impl GlobalAlloc for Heap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let found = match Place::of(layout) {
-            Place::Class(class) => CLASS_LISTS[class].lock().allocate(),
+            Place::Class(class) => allocate(class),
             Place::Pages(_) if layout.align() > MAX_ALIGN => None,
             Place::Pages(count) => {
                 let align = layout.align().div_ceil(PAGE);
@@ -331,7 +423,7 @@ unsafe impl GlobalAlloc for Heap {
     unsafe fn dealloc(&self, object: *mut u8, layout: Layout) {
         match Place::of(layout) {
             // SAFETY: The caller says that it came from `alloc` with the same layout.
-            Place::Class(class) => unsafe { CLASS_LISTS[class].lock().free(object) },
+            Place::Class(class) => unsafe { free(class, object) },
             Place::Pages(count) => BLOCKS.lock().give(page_of(object), count),
         }
     }
@@ -361,6 +453,15 @@ unsafe impl GlobalAlloc for Heap {
 
 fn page_of(object: *mut u8) -> usize {
     (object as usize - address(0) as usize) / PAGE
+}
+
+/// The physical address of something if all of it is in the heap. Its parts follow each other there,
+/// below 4 GiB, so every device can use it.
+pub fn physical_address(bytes: &[u8]) -> Option<usize> {
+    let start = address(0) as usize;
+    let at = bytes.as_ptr() as usize;
+    let is_inside = at >= start && at + bytes.len() <= start + KERNEL_HEAP_SIZE;
+    is_inside.then(|| virt_to_phys(at))
 }
 
 /// Before this, there is no memory at all.
@@ -410,8 +511,11 @@ pub fn self_test() {
         assert!(part.iter().all(|byte| *byte == index as u8));
     }
     drop(parts);
-    // One empty slab stays for each class.
-    let kept: usize = CLASSES.iter().map(|(_, order)| 1 << order).sum();
+    // One empty slab stays for each class, and those of the objects that this CPU keeps.
+    let classes = CLASSES.iter().enumerate();
+    let kept: usize = classes
+        .map(|(class, (_, order))| (1 + most_kept(class)) << order)
+        .sum();
     assert!(before - free() <= kept, "the heap lost pages");
 
     for shift in 0..=MAX_ALIGN.ilog2() {

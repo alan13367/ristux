@@ -45,6 +45,7 @@ macro_rules! calls {
 mod alloc;
 mod attributes;
 mod calls;
+mod clock;
 mod dates;
 mod dylib;
 mod environment;

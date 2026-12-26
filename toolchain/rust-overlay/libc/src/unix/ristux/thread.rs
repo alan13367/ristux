@@ -18,7 +18,7 @@ use core::{
 
 use super::{
     alloc::{self, Cache, Store},
-    bytes_of, calls,
+    bytes_of, calls, clock,
     environment::Environment,
     error_of, kernel_code, process,
     signals::AllBlocked,
@@ -346,11 +346,12 @@ pub unsafe extern "C" fn pthread_attr_getstack(
     0
 }
 
-/// Finds the end of the first stack. After the variables of the environment come pairs of a number
-/// and a value, up to one with 0. One of them is the address of the path, which ends on the last
-/// page.
-pub unsafe fn note_first_stack(environment: *const *mut c_char) {
+/// Reads what the kernel says after the variables of the environment: pairs of a number and a value,
+/// up to one with 0. One of them is the address of the path, which ends on the last page of the
+/// first stack.
+pub unsafe fn note_facts(environment: *const *mut c_char) {
     const AT_EXECFN: usize = 31;
+    const AT_SYSINFO_EHDR: usize = 33;
     let mut place = environment.cast::<usize>();
     while *place != 0 {
         place = place.add(1);
@@ -360,6 +361,9 @@ pub unsafe fn note_first_stack(environment: *const *mut c_char) {
         if (*pair)[0] == AT_EXECFN {
             let end = (*pair)[1] + bytes_of((*pair)[1] as *const c_char).len() + 1;
             FIRST_STACK_END.store(end.next_multiple_of(PAGE), Relaxed);
+        }
+        if (*pair)[0] == AT_SYSINFO_EHDR {
+            clock::note_library((*pair)[1]);
         }
         pair = pair.add(1);
     }

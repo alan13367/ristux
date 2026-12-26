@@ -744,6 +744,114 @@ fn mappings(checks: &mut Checks) {
 }
 
 /// Goes through a file as `cp` does, which copies only what is not in a hole.
+/// Several processes that look at the file system at the same time, while others change it.
+fn sharing(checks: &mut Checks) {
+    const READERS: usize = 4;
+    const SIZE: usize = 4 * MIB;
+    const PIECE: usize = 4096;
+    checks.that("write 4 MiB", write_pattern("shared", SIZE));
+
+    // They share the position, so each piece goes to exactly one of them.
+    let fd = open("shared", RDONLY);
+    let mut results = [0; 2];
+    let _ = sys::pipe(results.as_mut_ptr());
+    let read_pieces = || {
+        let mut bytes = [0_u8; PIECE];
+        let mut expected = [0_u8; PIECE];
+        let mut count = 0_u32;
+        while sys::read(fd, &mut bytes) == PIECE as isize {
+            // The first word says which piece it is.
+            let word = u64::from_le_bytes(bytes[..8].try_into().unwrap_or_default());
+            // The inverse of the factor in `fill`
+            let place = word.wrapping_mul(0xf1de_83e1_9937_733d) as usize * 8;
+            fill(&mut expected, place);
+            if place >= SIZE || !place.is_multiple_of(PIECE) || bytes != expected {
+                return 1;
+            }
+            count += 1;
+            let _ = sys::write(results[1], &((place / PIECE) as u32).to_le_bytes());
+        }
+        i32::from(count == 0)
+    };
+    let readers: Vec<isize> = (0..READERS)
+        .map(|_| match sys::fork() {
+            0 => sys::exit(read_pieces()),
+            pid => pid,
+        })
+        .collect();
+    let _ = sys::close(results[1]);
+    let mut seen = vec![0; SIZE / PIECE];
+    let mut place = [0; 4];
+    while sys::read(results[0], &mut place) == 4 {
+        if let Some(count) = seen.get_mut(u32::from_le_bytes(place) as usize) {
+            *count += 1;
+        }
+    }
+    let results_ok = readers.iter().filter(|pid| wait(**pid) == 0).count();
+    checks.is(
+        "each reader gets pieces",
+        results_ok as isize,
+        READERS as isize,
+    );
+    checks.that(
+        "each piece comes once",
+        seen.iter().all(|count| *count == 1),
+    );
+    checks.is("the end", seek(fd, 0, CURRENT), SIZE as isize);
+    let _ = sys::close(results[0]);
+    let _ = sys::close(fd);
+
+    // One changes the name all the time, and others open whatever is there.
+    let changer = sys::fork();
+    if changer == 0 {
+        let is_fine = (0..300).all(|_| {
+            create("new", b"text")
+                && two(sys::rename, "new", "name") == 0
+                && one(sys::unlink, "name") == 0
+        });
+        sys::exit(i32::from(!is_fine));
+    }
+    let openers: Vec<isize> = (0..READERS)
+        .map(|_| match sys::fork() {
+            0 => {
+                let is_fine = (0..1000).all(|_| match open("name", RDONLY) {
+                    fd if fd as isize == ENOENT => true,
+                    fd if fd >= 0 => {
+                        let mut text = [0; 8];
+                        let count = sys::read(fd, &mut text);
+                        let _ = sys::close(fd);
+                        count == 4 && text.starts_with(b"text")
+                    }
+                    _ => false,
+                });
+                sys::exit(i32::from(!is_fine));
+            }
+            pid => pid,
+        })
+        .collect();
+    checks.is("change names", wait(changer) as isize, 0);
+    let fine = openers.iter().filter(|pid| wait(**pid) == 0).count();
+    checks.is("open them meanwhile", fine as isize, READERS as isize);
+
+    // What is read ahead must not come back after the file has become another one.
+    let fd = open("shared", RDWR);
+    let mut half = vec![0; MIB];
+    checks.is("read a part", sys::read(fd, &mut half), MIB as isize);
+    checks.is(
+        "read more",
+        sys::read(fd, &mut half[..PIECE]),
+        PIECE as isize,
+    );
+    checks.is("make it short", sys::ftruncate(fd, PIECE as i64), 0);
+    checks.is("make it long", sys::ftruncate(fd, SIZE as i64), 0);
+    let _ = seek(fd, PIECE as i64, SET);
+    let is_empty = (1..SIZE / MIB)
+        .all(|_| sys::read(fd, &mut half) == MIB as isize && half.iter().all(|byte| *byte == 0));
+    checks.that("the rest is gone", is_empty);
+    let _ = sys::close(fd);
+    let _ = one(sys::unlink, "shared");
+}
+
 fn find_holes(checks: &mut Checks, fd: i32, expected: &[u8]) {
     const DATA: usize = 3;
     const HOLE: usize = 4;
@@ -1157,6 +1265,7 @@ fn run_all() -> i32 {
             times,
             locks,
             mappings,
+            sharing,
             space,
             sending,
             kernel_memory,

@@ -288,13 +288,18 @@ pub fn contains(file: FileKey, index: u64) -> bool {
 }
 
 /// Adds a page that is not there yet.
-pub fn insert(file: FileKey, index: u64, page: Page) -> Result<(), PagingError> {
+/// If somebody else was faster, that page stays. Returns the one that is there.
+pub fn insert(file: FileKey, index: u64, page: Page) -> Result<Page, PagingError> {
     if CACHE.lock().count >= MAX_PAGES && reclaim(BATCH) == 0 {
         return Err(PagingError::OutOfFrames);
     }
     let mut cache = CACHE.lock();
-    debug_assert!(cache.find(file, index).is_none());
-    cache.insert(file, index, page)
+    if let Some(known) = cache.get(file, index)? {
+        return Ok(known);
+    }
+    let own = page.share()?;
+    cache.insert(file, index, page)?;
+    Ok(own)
 }
 
 /// Remembers that a page has to be written to its file. Returns false if it is not there.

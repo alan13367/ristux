@@ -8,7 +8,7 @@ use core::{
 
 use super::{
     alloc::{free, malloc},
-    bytes_of, calls, environment, error_of, fail, finish, set_errno,
+    bytes_of, calls, clock, environment, error_of, fail, finish, set_errno,
     signals::AllBlocked,
     sync::Lock,
     thread,
@@ -29,7 +29,7 @@ pub unsafe extern "C" fn ristux_start(
     main: Main,
 ) -> ! {
     environment::environ = environment;
-    thread::note_first_stack(environment);
+    thread::note_facts(environment);
     exit(main(count, arguments, environment.cast_const().cast()))
 }
 
@@ -390,7 +390,7 @@ pub unsafe extern "C" fn time(result: *mut time_t) -> time_t {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    calls::clock_gettime(CLOCK_REALTIME, &mut now);
+    clock::clock_gettime(CLOCK_REALTIME, &mut now);
     if !result.is_null() {
         *result = now.tv_sec;
     }

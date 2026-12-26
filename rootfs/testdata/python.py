@@ -124,7 +124,7 @@ def libraries():
     check("readline", run(sys.executable, "-c", "import readline"), "")
     curses.setupterm("xterm-256color")
     check("curses", curses.tigetnum("colors"), 256)
-    check("a user", run(sys.executable, "-c", "import getpass; print(getpass.getuser())"), "root")
+    check("a user", run(sys.executable, "-c", "import getpass; print(getpass.getuser())", env={}), "root")
 
 
 def json_place():

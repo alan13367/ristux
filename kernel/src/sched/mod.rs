@@ -12,6 +12,7 @@
 
 mod load;
 mod queue;
+pub mod rest;
 pub mod stack;
 mod thread;
 mod timer;
@@ -96,6 +97,7 @@ struct Cpu {
     /// When it looks at the other CPUs again, and how often it has done so.
     balance_at: AtomicU64,
     balance_rounds: AtomicU64,
+    rest: rest::Rest,
     /// The page tables in use, as in `Thread::root`.
     root: AtomicUsize,
     /// Of the last program that ran, as in `Thread::domain`.
@@ -149,6 +151,7 @@ impl Cpu {
             timer: AtomicU64::new(u64::MAX),
             balance_at: AtomicU64::new(0),
             balance_rounds: AtomicU64::new(0),
+            rest: rest::Rest::new(),
             root: AtomicUsize::new(0),
             domain: AtomicU64::new(0),
             flushes_wanted: AtomicU64::new(0),
@@ -496,9 +499,11 @@ fn choose_cpu(thread: &Thread, home: usize) -> &'static Cpu {
         return home;
     }
     let load = |cpu: &Cpu| cpu.load.load(Ordering::Relaxed);
+    // Waking one that sleeps deeply takes longer, and slows the others down.
+    let is_deep = |cpu: &Cpu| cpu.rest.is_deep.load(Ordering::Relaxed);
     let Some(best) = allowed
         .by_ref()
-        .min_by_key(|cpu| (!cpu.is_free(), load(cpu)))
+        .min_by_key(|cpu| (!cpu.is_free(), is_deep(cpu), load(cpu)))
     else {
         // No CPU that it may use exists.
         return home;
@@ -983,7 +988,7 @@ fn run_or_halt() {
     schedule();
     // An interrupt that comes from here on ends the halt.
     if !needs_schedule() {
-        instructions::halt_until_interrupt();
+        rest::wait(this_cpu());
     }
 }
 

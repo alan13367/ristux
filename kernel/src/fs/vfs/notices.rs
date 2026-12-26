@@ -339,6 +339,13 @@ impl Vfs {
         self.tell(node, what & !EXCEPT_UNLINKED, 0, "");
     }
 
+    /// Whether somebody watches a file, or its directory.
+    pub(super) fn is_watched(&self, node: NodeRef, name: Option<&Name>) -> bool {
+        let is_watched = |node| self.watchers.contains_key(node);
+        !self.watchers.is_empty()
+            && (is_watched(&node) || name.is_some_and(|name| is_watched(&name.dir)))
+    }
+
     /// The same for an open file.
     pub(super) fn tell_open(&mut self, handle: &File, what: u32) {
         if self.watchers.is_empty() {
@@ -379,7 +386,8 @@ impl Vfs {
     /// Tells about a move, and gives the open files their new name.
     pub(super) fn tell_move(&mut self, moved: NodeRef, is_dir: bool, from: &Place, to: &Place) {
         let is_from = |name: &Name| name.dir == from.dir && name.name == from.name;
-        for file in self.open.iter_mut().flatten() {
+        for cell in self.open.all() {
+            let file = cell.get_mut(self);
             if file.name.as_ref().is_some_and(is_from) {
                 file.name = Name::of(to);
             }

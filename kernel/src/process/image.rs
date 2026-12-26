@@ -133,6 +133,7 @@ struct Facts {
     entry_count: usize,
     interpreter_base: usize,
     entry: usize,
+    clock: usize,
 }
 
 /// What `/proc` says about the program that a process runs.
@@ -406,6 +407,7 @@ fn fill(memory: &Memory, file: &Arc<MappedFile>, given: &Given) -> Result<Start,
         entry_count: headers.header.table_len / headers.header.entry_len,
         interpreter_base,
         entry: own_entry,
+        clock: memory.change(AddressSpace::map_clock)?,
     };
     let stack = set_up_stack(memory, given, &facts)?;
     Ok(Start {
@@ -595,7 +597,7 @@ impl Facts {
         path: usize,
         platform: usize,
         random: usize,
-    ) -> [[usize; 2]; 18] {
+    ) -> [[usize; 2]; 19] {
         /// The unit of times in `/proc` and of `times`.
         const TICKS_PER_SECOND: usize = 100;
         let user = |id: u32| id as usize;
@@ -620,6 +622,7 @@ impl Facts {
             [23, has_more_rights.into()],
             [25, random],
             [31, path],
+            [33, self.clock],
             [0, 0],
         ]
     }

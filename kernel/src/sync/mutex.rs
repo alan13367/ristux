@@ -11,7 +11,10 @@ use core::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use crate::sched::{self, Event};
+use crate::{
+    arch::x86_64::tsc,
+    sched::{self, Event},
+};
 
 /// The order in which a thread takes mutexes. It may only take one that comes after
 /// all those it holds, so that no two threads wait for each other.
@@ -25,6 +28,8 @@ pub enum Rank {
     /// Making room when memory is short.
     Shortage,
     FileSystem,
+    /// A volume that has to change something inside while programs only look at it.
+    Volume,
     AddressSpace,
     /// A view of another disk.
     MappedDisk,
@@ -72,7 +77,8 @@ impl<T> Mutex<T> {
         if let Some(thread) = sched::current() {
             thread.add_mutex(self.rank);
         }
-        if !self.try_take() {
+        let take = || self.try_take();
+        if !take() && !try_for_a_moment(take) {
             self.wait();
         }
         MutexGuard {
@@ -105,6 +111,23 @@ impl<T> Mutex<T> {
     fn event(&self) -> Event {
         Event::Mutex(ptr::from_ref(&self.is_locked) as usize)
     }
+}
+
+/// Tries for some microseconds to get a lock that another CPU has. Most are given back by then, and
+/// going to sleep takes longer than that.
+pub(super) fn try_for_a_moment(take: impl Fn() -> bool) -> bool {
+    /// In parts of a second.
+    const MOMENT: u64 = 200_000;
+    if !sched::online_cpus().is_power_of_two() {
+        let end = tsc::read() + tsc::hz().unwrap_or(0) / MOMENT;
+        while tsc::read() < end {
+            core::hint::spin_loop();
+            if take() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub struct MutexGuard<'a, T> {

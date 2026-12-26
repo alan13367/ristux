@@ -1,5 +1,6 @@
 //! Read cache for a disk. A miss reads a whole line, so sequential reads
-//! need few disk requests. Writes go straight to the disk as well.
+//! need few disk requests. Larger reads go past it: whoever wants so much at once rarely
+//! wants it again. Writes go straight to the disk as well.
 
 use alloc::{boxed::Box, vec, vec::Vec};
 
@@ -55,6 +56,18 @@ impl Cache {
         while next < end {
             let number = next / LINE_SECTORS;
             let first = number * LINE_SECTORS;
+            let missing = match next == first {
+                true => (number..end / LINE_SECTORS)
+                    .take_while(|number| self.find(*number).is_none())
+                    .count(),
+                false => 0,
+            };
+            if missing > 1 {
+                let to = (next - sector) as usize * SECTOR;
+                fill(next, &mut output[to..to + missing * LINE_BYTES])?;
+                next += missing as u64 * LINE_SECTORS;
+                continue;
+            }
             let slot = match self.find(number) {
                 Some(slot) => slot,
                 None => {

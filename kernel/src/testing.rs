@@ -67,6 +67,10 @@ fn run() {
         "a fault of the firmware was not noticed",
     );
     ensure(crate::sync::mutex::self_test(), "mutex self-test failed");
+    ensure(
+        crate::sync::shared_mutex::self_test(),
+        "shared mutex self-test failed",
+    );
     let processes = process::stats();
     let storage = storage::stats();
     ensure(storage.files >= 1, "storage layer did not persist files");

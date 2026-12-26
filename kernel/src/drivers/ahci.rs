@@ -5,15 +5,20 @@ use core::{mem, ptr};
 
 use super::pci;
 use crate::{
-    memory::paging::{self, DeviceMemory, virt_to_phys},
+    memory::{
+        heap,
+        paging::{self, DeviceMemory, virt_to_phys},
+    },
     sched::{self, Event},
     storage::block::{self, BlockError, Bus, Found, SECTOR},
     sync::spinlock::SpinLock,
 };
 
 const REGISTERS_SIZE: usize = 0x1100;
-/// Largest transfer in one command.
-const MAX_SECTORS: usize = 128;
+/// Largest transfer in one command, if the disk uses the memory of the caller.
+const MAX_BYTES: usize = 1024 * 1024;
+/// The same for other memory, whose contents are copied.
+const MAX_COPIED: usize = 64 * 1024;
 
 const GLOBAL_CONTROL: usize = 0x04;
 const GLOBAL_INTERRUPT_STATUS: usize = 0x08;
@@ -79,7 +84,7 @@ struct PortMemory {
     command_list: [u32; 256],
     received_fis: [u8; 256],
     table: CommandTable,
-    data: [u8; MAX_SECTORS * SECTOR],
+    data: [u8; MAX_COPIED],
 }
 
 #[repr(C, align(128))]
@@ -129,37 +134,53 @@ struct Disk {
     /// The position in `SIGNALS`.
     index: usize,
     memory: Box<PortMemory>,
+    device: pci::PciDevice,
     sectors: u64,
     has_interrupts: bool,
     identity: [u8; SECTOR],
 }
 
+/// The physical address of memory that a disk can use itself. It wants an even one.
+fn address_for_disk(bytes: &[u8]) -> Option<usize> {
+    heap::physical_address(bytes).filter(|address| address.is_multiple_of(2))
+}
+
 impl block::Driver for Disk {
     fn read(&mut self, sector: u64, output: &mut [u8]) -> Result<(), BlockError> {
-        for (index, chunk) in output.chunks_mut(MAX_SECTORS * SECTOR).enumerate() {
-            let first = sector + (index * MAX_SECTORS) as u64;
-            self.command(ATA_READ, first, chunk.len(), false)?;
-            chunk.copy_from_slice(&self.memory.data[..chunk.len()]);
+        let is_direct = address_for_disk(output).is_some();
+        let size = if is_direct { MAX_BYTES } else { MAX_COPIED };
+        for (index, chunk) in output.chunks_mut(size).enumerate() {
+            let first = sector + (index * size / SECTOR) as u64;
+            let own = address_for_disk(chunk);
+            self.command(ATA_READ, first, chunk.len(), own, false)?;
+            if own.is_none() {
+                chunk.copy_from_slice(&self.memory.data[..chunk.len()]);
+            }
         }
         Ok(())
     }
 
     fn write(&mut self, sector: u64, input: &[u8]) -> Result<(), BlockError> {
-        for (index, chunk) in input.chunks(MAX_SECTORS * SECTOR).enumerate() {
-            let first = sector + (index * MAX_SECTORS) as u64;
-            self.memory.data[..chunk.len()].copy_from_slice(chunk);
-            self.command(ATA_WRITE, first, chunk.len(), true)?;
+        let is_direct = address_for_disk(input).is_some();
+        let size = if is_direct { MAX_BYTES } else { MAX_COPIED };
+        for (index, chunk) in input.chunks(size).enumerate() {
+            let first = sector + (index * size / SECTOR) as u64;
+            let own = address_for_disk(chunk);
+            if own.is_none() {
+                self.memory.data[..chunk.len()].copy_from_slice(chunk);
+            }
+            self.command(ATA_WRITE, first, chunk.len(), own, true)?;
         }
         Ok(())
     }
 
     fn flush(&mut self) -> Result<(), BlockError> {
-        self.command(ATA_FLUSH_CACHE, 0, 0, false)
+        self.command(ATA_FLUSH_CACHE, 0, 0, None, false)
     }
 
     fn stop(&mut self) {
         // A disk that refuses only counts one more sudden end.
-        let _ = self.command(ATA_STANDBY, 0, 0, false);
+        let _ = self.command(ATA_STANDBY, 0, 0, None, false);
     }
 }
 
@@ -184,7 +205,7 @@ pub fn start(device: &pci::PciDevice) -> Result<String, &'static str> {
     wake(ports.iter().map(|(port, _)| *port));
     let mut disks: Vec<(Disk, String)> = ports
         .iter()
-        .filter_map(|(port, number)| Disk::open(*port, *number))
+        .filter_map(|(port, number)| Disk::open(device, *port, *number))
         .collect();
     let has_interrupts = !disks.is_empty() && device.enable_messages(interrupt);
     if has_interrupts {
@@ -265,7 +286,7 @@ fn stop(port: usize) -> bool {
 
 impl Disk {
     /// Starts the disk at a port, and also returns its model.
-    fn open(port: usize, number: usize) -> Option<(Self, String)> {
+    fn open(device: &pci::PciDevice, port: usize, number: usize) -> Option<(Self, String)> {
         if read(port + SATA_STATUS) & DETECTION != DEVICE_PRESENT {
             return None;
         }
@@ -282,6 +303,7 @@ impl Disk {
             port,
             index,
             memory: unsafe { Box::<PortMemory>::new_zeroed().assume_init() },
+            device: *device,
             sectors: 0,
             has_interrupts: false,
             identity: [0; SECTOR],
@@ -323,7 +345,7 @@ impl Disk {
 
     /// Reads the size and the model name.
     fn identify(&mut self) -> Option<String> {
-        self.command(ATA_IDENTIFY, 0, SECTOR, false).ok()?;
+        self.command(ATA_IDENTIFY, 0, SECTOR, None, false).ok()?;
         let word = |index: usize| {
             u16::from_le_bytes([self.memory.data[index * 2], self.memory.data[index * 2 + 1]])
         };
@@ -345,12 +367,14 @@ impl Disk {
         (sectors != 0).then(|| String::from(model.trim()))
     }
 
-    /// Runs one command that moves `bytes` between the disk and `memory.data`.
+    /// Runs one command that moves `bytes` between the disk and `memory.data`, or memory of the
+    /// caller at a physical address. The disk does not use that any more after this.
     fn command(
         &mut self,
         command: u8,
         sector: u64,
         bytes: usize,
+        memory: Option<usize>,
         to_disk: bool,
     ) -> Result<(), BlockError> {
         let sectors = (bytes / SECTOR) as u16;
@@ -365,7 +389,8 @@ impl Disk {
         fis[8..11].copy_from_slice(&lba[3..6]);
         fis[12..14].copy_from_slice(&sectors.to_le_bytes());
 
-        let data = virt_to_phys(self.memory.data.as_ptr() as usize);
+        let own = || virt_to_phys(self.memory.data.as_ptr() as usize);
+        let data = memory.unwrap_or_else(own);
         let last_byte = (bytes as u32).saturating_sub(1);
         self.memory.table.region = [data as u32, (data >> 32) as u32, 0, last_byte];
         let table = virt_to_phys(&raw const self.memory.table as usize);
@@ -431,7 +456,12 @@ impl Disk {
     }
 
     fn restart(&self) {
-        self.stop();
+        if !self.stop() {
+            // It may still use memory that soon belongs to somebody else.
+            crate::println!("A SATA controller does not stop, so it is turned off.");
+            pci::disable_bus_master(&self.device);
+            return;
+        }
         self.start(1_000);
     }
 }

@@ -10,15 +10,18 @@
 //! here, but whoever changes a file has to call `own` before. That one asks for a copy, which
 //! is made without the lock of the file system.
 
-use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
-use core::{cell::RefCell, iter};
+use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec};
+use core::iter;
 
 use super::{
     At, Credentials, DirectoryEntry, File, FsResult, Ino, Name, NewContent, NewNode, NewTimes,
-    NodeInfo, NodeKind, NodeRef, Object, OpenFile, Vfs, VfsError, fences, notices, put, saving,
-    with_vfs,
+    NodeInfo, NodeKind, NodeRef, Object, OpenCell, OpenFile, Vfs, VfsError, fences, notices, put,
+    saving, with_vfs,
 };
-use crate::security::{Access, UserId};
+use crate::{
+    security::{Access, UserId},
+    sync::spinlock::SpinLock,
+};
 
 /// Numbers of layers begin here, instead of those of mounts.
 const FIRST: usize = 1 << 16;
@@ -39,7 +42,7 @@ pub(super) struct Layer {
     changes: NodeRef,
     new: NodeRef,
     maker: UserId,
-    names: RefCell<Names>,
+    names: SpinLock<Names>,
     /// How often each directory is in use. The layer goes with the last one.
     handles: BTreeMap<Ino, usize>,
 }
@@ -109,7 +112,7 @@ impl Names {
 
 impl Layer {
     fn dir(&self, ino: Ino) -> FsResult<Dir> {
-        let names = self.names.borrow();
+        let names = self.names.lock();
         names.dirs.get(&ino).cloned().ok_or(VfsError::NotFound)
     }
 }
@@ -120,7 +123,7 @@ pub(super) struct Copy {
     node: NodeRef,
     keeps_contents: bool,
     /// An open file that refers to it, and has to refer to the copy.
-    handle: Option<usize>,
+    handle: Option<Arc<OpenCell>>,
 }
 
 /// Finds names and changes them, in volumes and in layers.
@@ -141,7 +144,7 @@ impl Vfs {
 
     /// What a directory in a layer is without that.
     fn below(&self, node: NodeRef) -> Option<NodeRef> {
-        self.layer(node)?.names.borrow().dirs.get(&node.ino)?.below
+        self.layer(node)?.names.lock().dirs.get(&node.ino)?.below
     }
 
     /// Whether this is a directory, or that directory in a layer.
@@ -229,7 +232,7 @@ impl Vfs {
             (None, None) => return Ok(None),
             (_, above) => (below_dir, above),
         };
-        let ino = layer.names.borrow_mut().number(Dir {
+        let ino = layer.names.lock().number(Dir {
             parent: dir.ino,
             name: String::from(name),
             below,
@@ -340,7 +343,7 @@ impl Vfs {
             None => self.touch(above)?,
         }
         let layer = self.layer_mut(node)?;
-        let mut names = layer.names.borrow_mut();
+        let mut names = layer.names.lock();
         names.numbers.remove(&(own.below, own.above));
         if let Some(dir) = names.dirs.get_mut(&node.ino) {
             dir.is_removed = true;
@@ -639,14 +642,14 @@ impl Vfs {
             name,
             node,
             keeps_contents,
-            handle: handle.map(|handle| handle.0.index()).transpose()?,
+            handle: handle.map(|handle| handle.0.cell().cloned()).transpose()?,
         });
         Err(VfsError::IsBelow)
     }
 
     /// Creates the copy under a name that is only for this. Returns that, and both files if there
     /// are contents to copy.
-    fn start_copy(&mut self, copy: &Copy) -> FsResult<(String, Option<[usize; 2]>)> {
+    fn start_copy(&mut self, copy: &Copy) -> FsResult<(String, Option<[Arc<OpenCell>; 2]>)> {
         let info = self.info(copy.node)?;
         let layer = self.layer_mut(copy.name.dir)?;
         let new = layer.new;
@@ -714,11 +717,11 @@ impl Vfs {
         let before = self.info(above)?;
         self.move_name((new, place), (above, &name.name))?;
         self.put_times(above, times(&before))?;
-        let Some(index) = copy.handle else {
+        let Some(cell) = &copy.handle else {
             return Ok(());
         };
         self.retain(made)?;
-        let file = self.open[index].as_mut().ok_or(VfsError::BadFd)?;
+        let file = cell.get_mut(self);
         file.object = Object::Node(made, info.kind);
         file.is_below = false;
         self.release(*node)
@@ -794,7 +797,7 @@ impl Vfs {
             changes,
             new,
             maker: user.euid,
-            names: RefCell::new(names),
+            names: SpinLock::new(names),
             handles: BTreeMap::new(),
         };
         let index = put(&mut self.layers, layer);

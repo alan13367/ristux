@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::port;
-use crate::acpi;
+use crate::{acpi, time::NANOS};
 
 const PM_TIMER_HZ: u64 = 3_579_545;
 const PIT_HZ: u64 = 1_193_182;
@@ -15,6 +15,9 @@ const MAX_POLLS: usize = 5_000_000;
 
 static HZ: AtomicU64 = AtomicU64::new(0);
 static START: AtomicU64 = AtomicU64::new(0);
+/// Nanoseconds for each tick, times 2 to the power of `SHIFT`. 0 if that is not possible.
+static FACTOR: AtomicU64 = AtomicU64::new(0);
+pub const SHIFT: u32 = 60;
 
 pub fn read() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
@@ -32,6 +35,8 @@ pub fn init() -> bool {
         crate::println!("TSC frequency unknown.");
         return false;
     };
+    let factor = (u128::from(NANOS) << SHIFT) / u128::from(hz);
+    FACTOR.store(u64::try_from(factor).unwrap_or(0), Ordering::Relaxed);
     START.store(read(), Ordering::Relaxed);
     HZ.store(hz, Ordering::Release);
     crate::println!("TSC clock: {} kHz, from the {}.", hz / 1000, source);
@@ -48,12 +53,31 @@ pub fn elapsed(rate: u64) -> Option<u64> {
     Some((u128::from(ticks) * u128::from(rate) / u128::from(hz)) as u64)
 }
 
-/// Waits without interrupts. Falls back to a rough loop before `init`.
+/// Nanoseconds since `init`. Programs calculate the same with the code in `time/shared.rs`.
+pub fn nanos() -> Option<u64> {
+    match FACTOR.load(Ordering::Relaxed) {
+        0 => elapsed(NANOS),
+        factor => {
+            let ticks = read().saturating_sub(START.load(Ordering::Relaxed));
+            Some((u128::from(ticks) * u128::from(factor) >> SHIFT) as u64)
+        }
+    }
+}
+
+/// The tick at which the clock has started, and the factor for `SHIFT`.
+pub fn scale() -> (u64, u64) {
+    (
+        START.load(Ordering::Relaxed),
+        FACTOR.load(Ordering::Relaxed),
+    )
+}
+
 /// How fast it counts, if that is known.
 pub fn hz() -> Option<u64> {
     Some(HZ.load(Ordering::Acquire)).filter(|hz| *hz != 0)
 }
 
+/// Waits without interrupts. Falls back to a rough loop before `init`.
 pub fn delay_us(us: u64) {
     let hz = match HZ.load(Ordering::Acquire) {
         0 => 1_000_000_000,

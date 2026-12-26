@@ -47,6 +47,9 @@ pub enum Event {
     /// Something for the thread that saves files, and what it has done.
     Saving,
     Saved,
+    /// Something for the thread that reads files ahead, and what it has done.
+    ReadAhead,
+    HasReadAhead,
     /// Something for the network thread: from the card, or a time that is due earlier.
     Network,
     /// The same for the threads that repeat keys, handle events of USB, and set up what is
@@ -87,6 +90,8 @@ impl Event {
             Self::Screen => (14, 6),
             Self::Saving => (14, 7),
             Self::Saved => (14, 8),
+            Self::ReadAhead => (14, 9),
+            Self::HasReadAhead => (14, 10),
             Self::Special(id) => (11, id),
             Self::Memory(pid) => (12, pid as usize),
             Self::Ended(pid) => (3, pid as usize),

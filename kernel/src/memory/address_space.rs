@@ -13,7 +13,7 @@ use super::{
     paging::{self, PageFlags, PageTable, PagingError},
     refcount,
 };
-use crate::{fs::MappedFile, security::sandbox::Place, sync::spinlock::SpinLock};
+use crate::{fs::MappedFile, security::sandbox::Place, sync::spinlock::SpinLock, time};
 
 /// Programs can use the addresses from here to `USER_END`. As on Linux, those before it stay
 /// empty, so that wrong pointers do not lead anywhere.
@@ -355,6 +355,8 @@ pub struct Mapping {
     pub file: Option<Arc<MappedFile>>,
     pub is_heap: bool,
     pub is_stack: bool,
+    /// What it is, if the kernel has put it there.
+    pub name: Option<&'static str>,
 }
 
 pub struct AddressSpace {
@@ -369,6 +371,8 @@ pub struct AddressSpace {
     stack_top: usize,
     /// Mappings without an address go into the first gap after this.
     mappings_start: usize,
+    /// Where the two pages are with which programs read the clock.
+    clock: usize,
     /// Whether addresses are chosen so that nobody can guess them.
     is_random: bool,
     pub limits: MemoryLimits,
@@ -421,6 +425,7 @@ impl AddressSpace {
             stack_top: USER_END,
             stack_start: USER_END,
             mappings_start: MMAP_START,
+            clock: USER_END,
             is_random: false,
             limits: MemoryLimits::NONE,
             sandbox: 0,
@@ -493,6 +498,11 @@ impl AddressSpace {
                 file,
                 is_heap: region.start == self.heap_start,
                 is_stack: region.end > self.stack_start,
+                name: match region.start.wrapping_sub(self.clock) {
+                    0 => Some("[vvar]"),
+                    FRAME_SIZE => Some("[vdso]"),
+                    _ => None,
+                },
             }
         };
         self.regions.iter().map(mapping).collect()
@@ -763,6 +773,25 @@ impl AddressSpace {
         self.reserve_regions(1)?;
         self.insert(range, protection, backing);
         Ok(())
+    }
+
+    /// Adds the pages with which programs read the clock, and returns where the functions are.
+    pub fn map_clock(&mut self) -> Result<usize, PagingError> {
+        let pages = time::shared::pages()?;
+        let len = pages.len() * FRAME_SIZE;
+        let start = self.find_gap(len).ok_or(PagingError::OutOfFrames)?;
+        let functions = start + FRAME_SIZE;
+        let (state, code) = (UserProtection::ReadOnly, UserProtection::ReadExecute);
+        self.map_new(start..functions, state, Backing::Private)?;
+        self.map_new(functions..start + len, code, Backing::Private)?;
+        self.clock = start;
+        // Others have the same pages, so whoever writes gets a copy.
+        for ((page, protection), addr) in
+            pages.into_iter().zip([state, code]).zip([start, functions])
+        {
+            self.put(addr, page, protection.page_flags(false))?;
+        }
+        Ok(functions)
     }
 
     pub fn unmap(&mut self, addr: usize, len: usize) -> Result<(), PagingError> {
@@ -1277,6 +1306,7 @@ impl AddressSpace {
         copy.stack_top = self.stack_top;
         copy.stack_start = self.stack_start;
         copy.mappings_start = self.mappings_start;
+        copy.clock = self.clock;
         copy.is_random = self.is_random;
         copy.limits = self.limits;
         copy.allows_new_code = self.allows_new_code;

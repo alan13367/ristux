@@ -1,4 +1,5 @@
 mod rtc;
+pub mod shared;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -121,11 +122,15 @@ pub fn init() {
     let is_date = (1..=12).contains(&rtc.month) && (1..=31).contains(&rtc.day);
     let known = if is_date { rtc.unix_seconds() } else { 0 };
     let boot_unix_time = known.max(EARLIEST);
-    *TIMEKEEPER.lock() = Timekeeper {
+    shared::init();
+    let mut state = TIMEKEEPER.lock();
+    *state = Timekeeper {
         boot_unix_time,
         clock_start: boot_unix_time * NANOS - clock_nanos(),
         ..Timekeeper::empty()
     };
+    shared::publish(&state);
+    drop(state);
     crate::println!(
         "RTC wall clock: {:04}-{:02}-{:02} {:02}:{:02}:{:02}",
         rtc.year,
@@ -148,10 +153,9 @@ pub fn set_wall_clock(nanos: u64) -> bool {
             return false;
         };
         state.end_correction(clock);
-        (
-            core::mem::replace(&mut state.clock_start, clock_start),
-            clock_start,
-        )
+        let old = core::mem::replace(&mut state.clock_start, clock_start);
+        shared::publish(&state);
+        (old, clock_start)
     };
     save_to_hardware();
     CHANGES.fetch_add(1, Ordering::SeqCst);
@@ -172,6 +176,7 @@ pub fn correct_wall_clock(nanos: i64) -> i64 {
         let rest = state.end_correction(clock);
         state.correction = nanos;
         state.corrected_since = clock;
+        shared::publish(&state);
         rest
     };
     if nanos < 0 {
@@ -262,8 +267,7 @@ pub fn now_nanos() -> u64 {
 }
 
 fn clock_nanos() -> u64 {
-    tsc::elapsed(NANOS)
-        .unwrap_or_else(|| monotonic_ticks() * (NANOS / config::PIT_TARGET_HZ as u64))
+    tsc::nanos().unwrap_or_else(|| monotonic_ticks() * (NANOS / config::PIT_TARGET_HZ as u64))
 }
 
 pub fn stats() -> TimeStats {

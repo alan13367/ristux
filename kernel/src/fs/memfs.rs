@@ -5,6 +5,7 @@ use alloc::{
     string::String,
     vec::Vec,
 };
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::node::{
     DeviceKind, DirectoryEntry, FsResult, Ino, NAME_MAX, NewContent, NewNode, NewTimes, NodeInfo,
@@ -33,7 +34,7 @@ struct Node {
     metadata: FileMetadata,
     links: u32,
     /// How often it is open. A deleted file stays until this is 0.
-    opens: usize,
+    opens: AtomicUsize,
     atime: u64,
     mtime: u64,
     ctime: u64,
@@ -91,7 +92,7 @@ impl Node {
         Self {
             metadata,
             links: 1,
-            opens: 0,
+            opens: AtomicUsize::new(0),
             atime: now,
             mtime: now,
             ctime: now,
@@ -138,7 +139,10 @@ impl MemFs {
     }
 
     pub fn is_in_use(&self) -> bool {
-        self.nodes.iter().flatten().any(|node| node.opens > 0)
+        self.nodes
+            .iter()
+            .flatten()
+            .any(|node| node.opens.load(Ordering::Relaxed) > 0)
     }
 
     /// How many more pages files may use. They can take no memory that programs need, because
@@ -185,15 +189,26 @@ impl MemFs {
         Ok(self.nodes.len() as Ino)
     }
 
-    pub fn retain(&mut self, ino: Ino) {
-        if let Ok(node) = self.node_mut(ino) {
-            node.opens += 1;
+    pub fn retain(&self, ino: Ino) {
+        if let Ok(node) = self.node(ino) {
+            node.opens.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// The same as `release`, unless that has to delete the file. Then this returns false.
+    pub fn release_if_kept(&self, ino: Ino) -> FsResult<bool> {
+        let node = self.node(ino)?;
+        if node.links == 0 {
+            return Ok(false);
+        }
+        node.opens.fetch_sub(1, Ordering::Relaxed);
+        Ok(true)
     }
 
     pub fn release(&mut self, ino: Ino) -> FsResult<()> {
         let node = self.node_mut(ino)?;
-        node.opens = node.opens.saturating_sub(1);
+        let opens = node.opens.get_mut();
+        *opens = opens.saturating_sub(1);
         self.remove_if_unused(ino);
         Ok(())
     }
@@ -201,7 +216,7 @@ impl MemFs {
     fn remove_if_unused(&mut self, ino: Ino) {
         if let Ok(node) = self.node(ino)
             && node.links == 0
-            && node.opens == 0
+            && node.opens.load(Ordering::Relaxed) == 0
         {
             self.pages_used -= node.content.pages();
             self.nodes[ino as usize - 1] = None;

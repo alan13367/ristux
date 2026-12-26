@@ -10,7 +10,7 @@ use core::{
 
 use crate::{
     acpi,
-    arch::x86_64::{apic, interrupts, speculation, tsc},
+    arch::x86_64::{apic, interrupts, speculation, speed, tsc},
     boot_config,
     memory::{frame_allocator::FRAME_SIZE, paging},
     sched::{self, MAX_CPUS},
@@ -286,6 +286,7 @@ pub extern "C" fn smp_ap_start() -> ! {
 extern "C" fn run_ap(cpu_id: usize) -> ! {
     paging::init_cpu();
     speculation::init_cpu();
+    speed::init_cpu();
     apic::init_ap();
     crate::arch::x86_64::gdt::init_ap(cpu_id);
     sched::init_cpu(cpu_id);

@@ -114,7 +114,7 @@ impl Volume {
                 Some(Progress::Journal(progress, transaction))
             }
             Self::Fat(fs) => {
-                let (progress, number) = fs.progress();
+                let (progress, number) = fs.lock().progress();
                 Some(Progress::Fat(progress, number))
             }
             _ => None,
@@ -125,8 +125,8 @@ impl Volume {
         match self {
             Self::Ext2(fs) if is_quiet => Ok(fs.begin_emptying().map(Work::Journal)),
             Self::Ext2(fs) => Ok(fs.begin_saving()?.map(Work::Journal)),
-            Self::Fat(fs) if is_quiet => Ok(fs.begin_resting()?.map(Work::Fat)),
-            Self::Fat(fs) => Ok(fs.begin_saving()?.map(Work::Fat)),
+            Self::Fat(fs) if is_quiet => Ok(fs.lock().begin_resting()?.map(Work::Fat)),
+            Self::Fat(fs) => Ok(fs.lock().begin_saving()?.map(Work::Fat)),
             _ => Ok(None),
         }
     }
@@ -135,6 +135,7 @@ impl Volume {
         match (self, work) {
             (Self::Ext2(fs), Work::Journal(work)) => fs.finish_saving(work, result),
             (Self::Fat(fs), Work::Fat(work)) => {
+                let mut fs = fs.lock();
                 fs.finish_saving(work, result.map_err(|_| ristux_fat::Error::Disk));
             }
             _ => {}
@@ -144,7 +145,7 @@ impl Volume {
     fn is_being_saved(&self) -> bool {
         match self {
             Self::Ext2(fs) => fs.is_saving(),
-            Self::Fat(fs) => fs.is_saving(),
+            Self::Fat(fs) => fs.lock().is_saving(),
             _ => false,
         }
     }
@@ -153,7 +154,7 @@ impl Volume {
     fn has_held_blocks(&self) -> bool {
         match self {
             Self::Ext2(fs) => fs.has_held_blocks(),
-            Self::Fat(fs) => fs.has_held_blocks(),
+            Self::Fat(fs) => fs.lock().has_held_blocks(),
             _ => false,
         }
     }
@@ -450,7 +451,7 @@ impl Vfs {
         for mount in self.mounts.iter_mut().flatten() {
             match &mut mount.volume {
                 Volume::Ext2(fs) => fs.prepare()?,
-                Volume::Fat(fs) => fs.prepare()?,
+                Volume::Fat(fs) => fs.lock().prepare()?,
                 _ => {}
             }
         }

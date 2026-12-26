@@ -60,7 +60,10 @@ There are the table of segments of the program (`AT_PHDR`, `AT_PHENT`, `AT_PHNUM
 addresses of its start and of its loader (`AT_ENTRY`, `AT_BASE`), its user and group and
 whether it has more rights than they have (`AT_SECURE`), 16 random bytes (`AT_RANDOM`), the
 path (`AT_EXECFN`), and `AT_PAGESZ`, `AT_CLKTCK`, `AT_PLATFORM`, `AT_HWCAP`, and `AT_FLAGS`.
-`AT_PHDR` is 0 if no segment contains the table.
+`AT_PHDR` is 0 if no segment contains the table. `AT_SYSINFO_EHDR` leads to a small library of the
+kernel, `linux-vdso.so.1`, which reads the clock without a system call: `__vdso_clock_gettime`,
+`__vdso_gettimeofday`, and `__vdso_time`, all with the version `LINUX_2.6`. `/proc/<pid>/maps` names it
+`[vdso]`, and its data `[vvar]`.
 
 There are two ways to enter a program. One for Linux starts at a stack pointer that leads to
 `argc`, with zeros in the registers. If it names a loader (`PT_INTERP`), that is loaded as
@@ -643,7 +646,8 @@ The rest of the interface that user programs rely on:
 - Names: the kernel does not look up names. `ristux_userland::net::lookup` does it
   for the tools here, with `/etc/hosts` and the servers in `/etc/resolv.conf`.
   `getaddrinfo` in the C library of `std` does the same.
-- TCP: up to 256 KiB wait on each side. A closed connection finishes in the
+- TCP: up to 256 KiB wait on each side, and up to 4 MiB when that makes a connection
+  faster. A closed connection finishes in the
   background, and is remembered for a minute. As on Linux, `bind` gives
   `EADDRINUSE` during that time, unless the program sets `SO_REUSEADDR`. When the
   queue of a listener is full, further requests wait for `accept`. A computer that

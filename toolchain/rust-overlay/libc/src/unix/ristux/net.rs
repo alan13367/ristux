@@ -9,7 +9,7 @@ use core::{
 
 use super::{
     alloc::{free, malloc},
-    bytes_of, calls,
+    bytes_of, calls, clock,
     names::{self, Address, Addresses, Answer, Kind, Question},
     users::Text,
 };
@@ -577,6 +577,6 @@ unsafe fn milliseconds() -> u64 {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    calls::clock_gettime(CLOCK_MONOTONIC, &mut now);
+    clock::clock_gettime(CLOCK_MONOTONIC, &mut now);
     now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000
 }

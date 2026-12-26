@@ -11,7 +11,7 @@ use core::ops::Range;
 use super::{
     Access, At, Credentials, File, FileMetadata, FsResult, Mount, NodeInfo, NodeKind, NodeRef,
     Object, OpenFile, SEAL_GROWING, SEAL_LATER_WRITES, SEAL_SHRINKING, SEAL_WRITES, Vfs, VfsError,
-    Volume, buffer, is_program, notices, saving, with_vfs,
+    Volume, ahead, buffer, is_program, look, notices, saving, with_vfs,
 };
 use crate::{
     memory::{
@@ -27,7 +27,7 @@ const PAGE: u64 = FRAME_SIZE as u64;
 /// So many pages are read at once, because programs often need the next ones as well.
 const READ_AHEAD: usize = 16;
 /// The most that is read or written at once.
-const MAX_PAGES: usize = 64;
+pub(super) const MAX_PAGES: usize = 64;
 
 /// How a file is in use besides being open.
 #[derive(Clone, Copy, Default)]
@@ -76,7 +76,7 @@ impl MappedFile {
     /// Whether a shared mapping may change the file.
     pub fn can_write(&self) -> bool {
         self.file.rights().write
-            && with_vfs(|vfs| {
+            && look(|vfs| {
                 let seals = SEAL_WRITES | SEAL_LATER_WRITES;
                 vfs.check_seals(self.node, seals).is_ok()
             })
@@ -87,12 +87,22 @@ impl MappedFile {
     }
 
     pub fn size(&self) -> FsResult<u64> {
-        with_vfs(|vfs| Ok(vfs.info(self.node)?.size))
+        look(|vfs| Ok(vfs.info(self.node)?.size))
     }
 
     /// Makes sure that a page is in the cache, and stays there as long as the caller has
     /// it. Returns `None` for a page after the end of the file.
     pub fn load(&self, index: u64) -> FsResult<Option<Page>> {
+        let known = look(|vfs| {
+            let is_inside = index < vfs.info(self.node)?.size.div_ceil(PAGE);
+            Ok::<_, VfsError>(match is_inside && !page_cache::has_too_many_dirty() {
+                true => page_cache::get(self.key, index)?,
+                false => None,
+            })
+        })?;
+        if known.is_some() {
+            return Ok(known);
+        }
         with_vfs(|vfs| {
             let size = vfs.info(self.node)?.size;
             if index >= size.div_ceil(PAGE) {
@@ -149,7 +159,7 @@ fn split(offset: u64, len: usize) -> impl Iterator<Item = (u64, usize, Range<usi
 }
 
 impl Vfs {
-    fn key(&self, node: NodeRef) -> FsResult<FileKey> {
+    pub(super) fn key(&self, node: NodeRef) -> FsResult<FileKey> {
         Ok(FileKey {
             volume: self.mount_ref(node.mount)?.id,
             ino: node.ino,
@@ -158,7 +168,7 @@ impl Vfs {
 
     /// Whether files are kept in the cache when nobody has them mapped. A volume in memory
     /// would only have everything twice.
-    fn uses_cache(&self, node: NodeRef) -> FsResult<bool> {
+    pub(super) fn uses_cache(&self, node: NodeRef) -> FsResult<bool> {
         Ok(matches!(
             self.volume(node)?,
             Volume::Ext2(_) | Volume::Fat(_) | Volume::Foreign(_)
@@ -205,6 +215,22 @@ impl Vfs {
     /// Reads a page that is not in the cache, and some of those after it.
     fn load(&self, node: NodeRef, first: u64, wanted: usize, size: u64) -> FsResult<Page> {
         let key = self.key(node)?;
+        if ahead::wait_for(key, first)
+            && let Some(page) = page_cache::get(key, first)?
+        {
+            return Ok(page);
+        }
+        self.load_now(node, first, wanted, size)
+    }
+
+    pub(super) fn load_now(
+        &self,
+        node: NodeRef,
+        first: u64,
+        wanted: usize,
+        size: u64,
+    ) -> FsResult<Page> {
+        let key = self.key(node)?;
         let end = size.div_ceil(PAGE);
         let most = wanted.clamp(READ_AHEAD, MAX_PAGES) as u64;
         let count = (first + 1..end.min(first + most))
@@ -216,8 +242,7 @@ impl Vfs {
         let add = |index: u64, bytes: &[u8]| {
             let page = Page::new()?;
             page.write(0, bytes);
-            page_cache::insert(key, index, page.share()?)?;
-            Ok::<_, PagingError>(page)
+            page_cache::insert(key, index, page)
         };
         let mut pages = (first..).zip(data.chunks(FRAME_SIZE));
         let page = pages
@@ -559,7 +584,7 @@ fn find_program(at: At, user: Credentials) -> FsResult<(FileMetadata, Arc<Mapped
         let is_written = |file: &OpenFile| {
             file.write && matches!(file.object, Object::Node(other, _) if other == node)
         };
-        if vfs.open.iter().flatten().any(is_written) {
+        if vfs.open.any(|cell| is_written(cell.get(vfs))) {
             return Err(VfsError::TextBusy);
         }
         let key = vfs.key(node)?;

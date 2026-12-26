@@ -57,7 +57,7 @@ impl Deadline {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        syscall!(SYS_clock_gettime, self.clock, ptr::addr_of_mut!(now));
+        super::clock::clock_gettime(self.clock, &mut now);
         let mut left = timespec {
             tv_sec: self.time.tv_sec.saturating_sub(now.tv_sec),
             tv_nsec: self.time.tv_nsec - now.tv_nsec,

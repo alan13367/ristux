@@ -944,7 +944,8 @@ fn check_amounts(checks: &mut Checks) {
     );
     checks.is("a big write", wait(child, 0).1 as isize, 0);
 
-    // Without a reader there is room for some, and then none.
+    // Without a reader there is room for some, and then none. Both ends have more after so much
+    // work: up to 4 MiB each.
     let _ = sys::fcntl(client, 4, NONBLOCK as isize);
     let data = vec![7; 100_000];
     let mut total = 0;
@@ -958,7 +959,7 @@ fn check_amounts(checks: &mut Checks) {
     checks.is("full", result, EAGAIN);
     checks.that(
         &format!("a sensible amount ({total})"),
-        (100_000..2_000_000).contains(&total),
+        (100_000..9_000_000).contains(&total),
     );
     checks.is("not writable", ready(client, 0).into(), 0);
     let child = spawn(|| {

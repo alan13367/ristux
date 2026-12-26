@@ -16,7 +16,6 @@
 pub mod journal;
 
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
-use core::cell::RefCell;
 
 use journal::{Journal, Progress, Work};
 
@@ -27,6 +26,7 @@ use super::node::{
 use crate::{
     security::{FileMetadata, FileMode},
     storage::block::{BlockError, Bus, Disk},
+    sync::{checked_cell::CheckedCell, spinlock::SpinLock},
 };
 
 /// There is a journal, which makes it ext3.
@@ -105,7 +105,7 @@ pub struct Ext2Fs {
     /// Whether there is a journal on the disk, also one that is not used now.
     has_journal: bool,
     /// Nobody uses it for longer than one call.
-    journal: Option<RefCell<Journal>>,
+    journal: Option<CheckedCell<Journal>>,
     /// Files that have no name any more but are still open. The disk has them as a list from
     /// the last to the first, so that the next mount can delete them after a crash.
     nameless: Vec<u32>,
@@ -114,7 +114,7 @@ pub struct Ext2Fs {
     changed_groups: Option<(usize, usize)>,
     /// How often each file or directory is open. One that is deleted while open
     /// keeps its contents until it is closed.
-    open: BTreeMap<u32, usize>,
+    open: SpinLock<BTreeMap<u32, usize>>,
     /// Files that are gone, for `Vfs` to forget them, too.
     pub deleted: Vec<Ino>,
 }
@@ -290,7 +290,7 @@ impl Ext2Fs {
         }
         fs.write_superblock(false)?;
         fs.place.flush()?;
-        fs.journal = journal.map(RefCell::new);
+        fs.journal = journal.map(CheckedCell::new);
         fs.delete_nameless()?;
         Ok(fs)
     }
@@ -366,7 +366,7 @@ impl Ext2Fs {
             nameless: Vec::new(),
             groups: Vec::new(),
             changed_groups: None,
-            open: BTreeMap::new(),
+            open: SpinLock::new(BTreeMap::new()),
             deleted: Vec::new(),
         };
         fs.read_groups()?;
@@ -650,7 +650,7 @@ impl Ext2Fs {
     }
 
     pub fn is_in_use(&self) -> bool {
-        !self.open.is_empty()
+        !self.open.lock().is_empty()
     }
 
     pub fn stats(&self) -> VolumeStats {
@@ -665,20 +665,38 @@ impl Ext2Fs {
     }
 
     /// Keeps a file until `release`, even if its last name is removed.
-    pub fn retain(&mut self, ino: Ino) {
-        *self.open.entry(ino as u32).or_insert(0) += 1;
+    pub fn retain(&self, ino: Ino) {
+        *self.open.lock().entry(ino as u32).or_insert(0) += 1;
+    }
+
+    /// The same as `release`, unless that has to delete the file. Then this returns false.
+    pub fn release_if_kept(&self, ino: Ino) -> FsResult<bool> {
+        let ino = ino as u32;
+        // This cannot change while others look at the volume.
+        if self.read_inode(ino)?.links == 0 {
+            return Ok(false);
+        }
+        let mut open = self.open.lock();
+        if let Some(count) = open.get_mut(&ino) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&ino);
+            }
+        }
+        Ok(true)
     }
 
     pub fn release(&mut self, ino: Ino) -> FsResult<()> {
         let ino = ino as u32;
-        let Some(count) = self.open.get_mut(&ino) else {
+        let open = self.open.get_mut();
+        let Some(count) = open.get_mut(&ino) else {
             return Ok(());
         };
         *count -= 1;
         if *count > 0 {
             return Ok(());
         }
-        self.open.remove(&ino);
+        open.remove(&ino);
         let inode = self.read_inode(ino)?;
         if inode.links == 0 {
             self.destroy(ino, inode)?;
@@ -1657,7 +1675,7 @@ impl Ext2Fs {
         } else {
             inode.links.saturating_sub(1)
         };
-        if inode.links == 0 && !self.open.contains_key(&ino) {
+        if inode.links == 0 && !self.open.lock().contains_key(&ino) {
             return self.destroy(ino, inode);
         }
         inode.ctime = now();

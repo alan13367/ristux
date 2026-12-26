@@ -622,6 +622,10 @@ if grep -q "kernel panic" "$REBOOT_SERIAL_LOG"; then
   echo "kernel panic found in $REBOOT_SERIAL_LOG" >&2
   exit 1
 fi
+if grep -Eq "^[a-z0-9_. ]+: [0-9]+ passed, [1-9][0-9]* failed" "$SERIAL_LOG" "$REBOOT_SERIAL_LOG"; then
+  echo "failed checks found in $SERIAL_LOG or $REBOOT_SERIAL_LOG" >&2
+  exit 1
+fi
 if grep -Eq "User page fault|userland panic|: (fork|cannot make pipe): " "$SERIAL_LOG" "$REBOOT_SERIAL_LOG"; then
   echo "userspace failure found in $SERIAL_LOG or $REBOOT_SERIAL_LOG" >&2
   exit 1

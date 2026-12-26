@@ -82,6 +82,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
         arguments(&mut checks);
         about_the_system(&mut checks);
         times(&mut checks);
+        reading_the_clock(&mut checks);
         setting_the_clock(&mut checks);
         in_child(&mut checks, "identities", identities);
         in_child(&mut checks, "names in directories", names_in_directories);
@@ -1287,6 +1288,97 @@ fn limit(what: usize) -> [u64; 2] {
     let mut limit = [0; 2];
     let _ = call_with(97, &[what, limit.as_mut_ptr() as usize]);
     limit
+}
+
+/// The library that the kernel puts into each program, with which it reads the clock by itself.
+fn reading_the_clock(checks: &mut Checks) {
+    const PAGE: usize = 4096;
+    type Read = extern "C" fn(i32, *mut sys::Timespec) -> i32;
+    let maps = String::from_utf8_lossy(&read_file("/proc/self/maps")).into_owned();
+    let start_of = |name: &str| {
+        let line = maps.lines().find(|line| line.ends_with(name))?;
+        usize::from_str_radix(line.split('-').next()?, 16).ok()
+    };
+    let (Some(state), Some(library)) = (start_of("[vvar]"), start_of("[vdso]")) else {
+        checks.that("the pages for the clock", false);
+        return;
+    };
+    checks.is(
+        "they follow each other",
+        library as isize,
+        (state + PAGE) as isize,
+    );
+    // SAFETY: the kernel has put the header of a library there.
+    let entry = unsafe {
+        checks.that("a library", *(library as *const [u8; 4]) == *b"\x7fELF");
+        library + *((library + 24) as *const usize)
+    };
+    // SAFETY: its entry point is this function.
+    let read: Read = unsafe { core::mem::transmute(entry) };
+    let nanos = |time: sys::Timespec| time.tv_sec * 1_000_000_000 + time.tv_nsec;
+    let own = move |clock: i32| {
+        let mut time = sys::Timespec::default();
+        let error = read(clock, &mut time);
+        (error as isize, nanos(time))
+    };
+    let asked = |clock: i32| {
+        let mut time = sys::Timespec::default();
+        let error = sys::clock_gettime(clock, &mut time);
+        (error, nanos(time))
+    };
+    let agrees = |clock: i32| {
+        (0..2000).all(|_| {
+            let (before, (error, now), after) = (asked(clock).1, own(clock), asked(clock).1);
+            error == 0 && before <= now && now <= after
+        })
+    };
+    for clock in 0..8 {
+        checks.that(&format!("clock {clock} without the kernel"), agrees(clock));
+    }
+    checks.is("no such clock without the kernel", own(99).0, EINVAL);
+    checks.is("a clock before the first one", own(-1).0, asked(-1).0);
+
+    // While the clock is moved slowly, in both directions, and after that.
+    for by in [300_000i64, -300_000, 0] {
+        let mut data = [0i64; 26];
+        // ADJ_OFFSET_SINGLESHOT, in microseconds.
+        data[0] = 0x8001;
+        data[1] = by;
+        let result = call_with(159, &[data.as_mut_ptr() as usize]);
+        checks.that("moving the clock slowly", result >= 0);
+        checks.that(
+            &format!("it agrees while it moves by {by}"),
+            agrees(0) && agrees(1),
+        );
+    }
+
+    // Who changes the pages gets a copy, and nobody else sees that.
+    let refused = status_of(|| {
+        // SAFETY: this ends the program.
+        unsafe { (state as *mut u64).write_volatile(1) };
+        0
+    });
+    checks.is("the state cannot be written", refused as isize & 0x7f, 11);
+    let spoil = |page: usize| {
+        status_of(|| {
+            if sys::mprotect(page, PAGE, 3) != 0 {
+                return 1;
+            }
+            // SAFETY: the program has this page, and does not need it any more.
+            unsafe { (page as *mut u8).write_bytes(0, PAGE) };
+            0
+        })
+    };
+    checks.is("a program can change its copy", spoil(state) as isize, 0);
+    checks.is("and that of the functions", spoil(library) as isize, 0);
+    checks.that("others do not see that", agrees(0) && agrees(1));
+    let without = status_of(|| {
+        let is_changed = sys::mprotect(state, PAGE, 3) == 0;
+        // SAFETY: as above. Without a factor, the functions ask the kernel.
+        unsafe { (state as *mut u8).write_bytes(0, PAGE) };
+        i32::from(!is_changed || !agrees(0) || !agrees(1))
+    });
+    checks.is("without a state, the kernel answers", without as isize, 0);
 }
 
 /// Sets the clock forward and back, with programs that wait for a time of day.

@@ -6,14 +6,19 @@
 //! an answer comes from RFC 6298. All times are in milliseconds.
 
 use alloc::{collections::VecDeque, vec::Vec};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-use super::segment::{Segment, Seq};
+use super::segment::{MAX_SELECTED, Segment, Seq};
 use crate::net::{counters::TCP, socket::SocketError};
 
-/// Most bytes that wait to be sent or acknowledged, and most that wait to be read.
+/// Most bytes that wait to be sent or acknowledged, and most that wait to be read. No more than this
+/// can be under way, so connections that could be faster with more get it, see `Room`.
 pub const CAPACITY: usize = 256 * 1024;
-/// Shift for the windows that this end announces, so that `CAPACITY` fits.
-const SCALE: u8 = 3;
+const LARGEST_CAPACITY: usize = 4 * 1024 * 1024;
+/// How much all connections together may have beyond `CAPACITY`.
+const MOST_EXTRA: usize = 64 * 1024 * 1024;
+/// Shift for the windows that this end announces, so that `LARGEST_CAPACITY` fits.
+const SCALE: u8 = 7;
 /// What every host accepts, if it does not say more.
 const DEFAULT_SIZE: usize = 536;
 
@@ -34,8 +39,38 @@ const LINGER: u64 = 60_000;
 const COMPLAINT_PAUSE: u64 = 100;
 /// So many acknowledgments of the same data mean that the next segment was lost.
 const DUPLICATES: u32 = 3;
-/// Most pieces to keep that arrived before what comes first.
-const MAX_EARLY: usize = 256;
+/// Most pieces to keep that arrived before what comes first: one for so many bytes of room.
+const EARLY_SHARE: usize = 1024;
+
+static EXTRA: AtomicUsize = AtomicUsize::new(0);
+
+/// How many bytes may wait in one direction of a connection.
+struct Room(usize);
+
+impl Room {
+    /// Doubles it, unless that is too much.
+    fn grow(&mut self) {
+        let more = self.0;
+        let add = |extra: usize| Some(extra + more).filter(|extra| *extra <= MOST_EXTRA);
+        let relaxed = Ordering::Relaxed;
+        if 2 * more <= LARGEST_CAPACITY && EXTRA.try_update(relaxed, relaxed, add).is_ok() {
+            self.0 += more;
+        }
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        EXTRA.fetch_sub(self.0 - CAPACITY, Ordering::Relaxed);
+    }
+}
+
+/// Gives memory back that was only needed once.
+fn forget_space(bytes: &mut VecDeque<u8>) {
+    if bytes.is_empty() && bytes.capacity() > 2 * CAPACITY {
+        *bytes = VecDeque::new();
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
@@ -94,6 +129,7 @@ pub struct Connection {
     /// The end of what was ever sent.
     sent: Seq,
     output: VecDeque<u8>,
+    output_room: Room,
     /// Nothing more comes after `output`.
     is_finished: bool,
     window: usize,
@@ -130,8 +166,15 @@ pub struct Connection {
     allowed: Seq,
     scale: u8,
     input: VecDeque<u8>,
+    input_room: Room,
+    /// How much the program has read since `input_room` has its size.
+    was_read: usize,
     /// Pieces that came too early, in order.
     early: Vec<(Seq, Vec<u8>)>,
+    /// Where the last one of these starts.
+    last_early: Seq,
+    /// Whether the other end wants to know about these.
+    selects: bool,
     input_end: Option<Seq>,
     has_input_end: bool,
     /// Up to here the other end knows what has arrived.
@@ -158,6 +201,7 @@ impl Connection {
             next: first,
             sent: first,
             output: VecDeque::new(),
+            output_room: Room(CAPACITY),
             is_finished: false,
             window: 0,
             largest_window: 0,
@@ -181,7 +225,11 @@ impl Connection {
             allowed: Seq(0),
             scale: SCALE,
             input: VecDeque::new(),
+            input_room: Room(CAPACITY),
+            was_read: 0,
             early: Vec::new(),
+            last_early: Seq(0),
+            selects: true,
             input_end: None,
             has_input_end: false,
             reported: Seq(0),
@@ -229,6 +277,7 @@ impl Connection {
             Some(scale) => self.window_scale = scale,
             None => self.scale = 0,
         }
+        self.selects = segment.can_select;
         self.congestion = 10 * self.max_size;
         self.expected = segment.seq.after(1);
         self.reported = self.expected;
@@ -318,12 +367,12 @@ impl Connection {
     }
 
     fn room(&self) -> usize {
-        CAPACITY.saturating_sub(self.output.len())
+        self.output_room.0.saturating_sub(self.output.len())
     }
 
     /// Whether writing is worth it. Not for each byte that becomes free.
     pub fn is_writable(&self) -> bool {
-        self.state == State::Closed || self.can_send() && self.room() >= CAPACITY / 4
+        self.state == State::Closed || self.can_send() && self.room() >= self.output_room.0 / 4
     }
 
     pub fn readable_bytes(&self) -> usize {
@@ -354,10 +403,18 @@ impl Connection {
         copy(&self.input, 0, &mut output[..count]);
         if !peeks {
             self.input.drain(..count);
+            forget_space(&mut self.input);
+            // A program that reads so much, and as fast as it arrives, may only be waiting for the
+            // way through the network.
+            self.was_read = self.was_read.saturating_add(count);
+            if self.scale > 0 && self.input.is_empty() && self.was_read >= 2 * self.input_room.0 {
+                self.was_read = 0;
+                self.input_room.grow();
+            }
             // The other end stops at a small window, and only this tells it to go on.
             let window = self.allowed.since(self.expected);
-            let free = CAPACITY.saturating_sub(self.input.len());
-            if window <= CAPACITY / 2 && free >= 2 * window + self.own_max_size {
+            let free = self.input_room.0.saturating_sub(self.input.len());
+            if window <= self.input_room.0 / 2 && free >= 2 * window + self.own_max_size {
                 self.acks_now = true;
             }
         }
@@ -580,8 +637,14 @@ impl Connection {
                 self.measure(now - time);
                 self.timed = None;
             }
+            // The program writes more than fits, and all of it is under way.
+            let is_full = 4 * self.output.len() >= 3 * self.output_room.0;
+            if is_full && self.sent.since(self.acknowledged) >= self.output.len() {
+                self.output_room.grow();
+            }
             let data = count.min(self.output.len());
             self.output.drain(..data);
+            forget_space(&mut self.output);
             self.acknowledged = ack;
             self.next = self.next.later(ack);
             self.attempts = 0;
@@ -655,7 +718,7 @@ impl Connection {
             None => self.congestion += (size * size / self.congestion).max(1),
         }
         // More would never be used, but would make a sudden flood possible.
-        self.congestion = self.congestion.min(2 * CAPACITY);
+        self.congestion = self.congestion.min(2 * self.output_room.0);
     }
 
     fn receive_duplicate(&mut self) {
@@ -769,16 +832,49 @@ impl Connection {
     }
 
     fn keep_early(&mut self, start: Seq, data: &[u8]) {
+        self.last_early = start;
         let place = self
             .early
-            .partition_point(|(other, _)| start.is_after(*other));
-        let is_known = self
-            .early
-            .get(place)
-            .is_some_and(|(other, known)| *other == start && known.len() >= data.len());
-        if !is_known && self.early.len() < MAX_EARLY && self.early.try_reserve(1).is_ok() {
+            .partition_point(|(other, _)| !other.is_after(start));
+        // Usually it continues the piece before.
+        if let Some((other, known)) = self.early[..place].last_mut() {
+            let end = other.after(known.len());
+            let is_known = !start.after(data.len()).is_after(end);
+            if is_known || start == end {
+                if !is_known && known.try_reserve(data.len()).is_ok() {
+                    known.extend_from_slice(data);
+                }
+                return;
+            }
+        }
+        let has_room = self.early.len() < self.input_room.0 / EARLY_SHARE;
+        if has_room && self.early.try_reserve(1).is_ok() {
             self.early.insert(place, (start, Vec::from(data)));
         }
+    }
+
+    /// What has arrived too early, so that the other end sends only the rest again. The part with
+    /// the last segment comes first.
+    fn selected(&self) -> Vec<(Seq, Seq)> {
+        let mut parts: Vec<(Seq, Seq)> = Vec::new();
+        if !self.selects {
+            return parts;
+        }
+        for (start, data) in &self.early {
+            let end = start.after(data.len());
+            match parts.last_mut() {
+                Some(last) if !start.is_after(last.1) => last.1 = last.1.later(end),
+                _ => parts.push((*start, end)),
+            }
+        }
+        let has_last = |(start, end): &(Seq, Seq)| {
+            !start.is_after(self.last_early) && end.is_after(self.last_early)
+        };
+        if let Some(place) = parts.iter().position(has_last) {
+            parts[..=place].rotate_right(1);
+        }
+        parts.truncate(MAX_SELECTED);
+        parts
     }
 
     /// Adds the pieces that no longer are too early.
@@ -847,7 +943,9 @@ impl Connection {
             // An old position makes the other end tell its window.
             send(self.segment(self.acknowledged.before(1)));
         } else if self.acks_now || self.ack_by.is_some_and(|time| now >= time) {
-            send(self.segment(self.sent));
+            let mut answer = self.segment(self.sent);
+            answer.selected = self.selected();
+            send(answer);
         }
         let is_under_way = self.sent.is_after(self.acknowledged);
         if !is_under_way && self.output.is_empty() {
@@ -892,6 +990,7 @@ impl Connection {
         segment.max_size = Some(self.own_max_size as u16);
         // An answer may only have it if the request had it.
         segment.scale = (self.scale > 0).then_some(self.scale);
+        segment.can_select = self.selects;
         segment.window = u16::MAX;
         if is_answer {
             segment.ack = Some(self.expected);
@@ -979,9 +1078,9 @@ impl Connection {
     /// The window to tell the other end. It grows only by steps that are worth it.
     fn announce(&mut self) -> u16 {
         let window = self.allowed.since(self.expected);
-        let free = CAPACITY.saturating_sub(self.input.len());
+        let free = self.input_room.0.saturating_sub(self.input.len());
         let step = 1 << self.scale;
-        let units = if free >= window + self.own_max_size.min(CAPACITY / 2) {
+        let units = if free >= window + self.own_max_size.min(self.input_room.0 / 2) {
             free / step
         } else if window.next_multiple_of(step) <= free {
             window.div_ceil(step)

@@ -434,6 +434,7 @@ fn put_mapping(text: &mut String, mapping: &Mapping) {
                 let path = file.path().map(crate::fs::seen);
                 (file.place().unwrap_or((0, 0)), path.ok())
             }
+            None if let Some(name) = mapping.name => ((0, 0), Some(String::from(name))),
             None if mapping.is_heap => ((0, 0), Some(String::from("[heap]"))),
             None if mapping.is_stack => ((0, 0), Some(String::from("[stack]"))),
             None => ((0, 0), None),

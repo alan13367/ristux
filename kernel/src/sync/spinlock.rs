@@ -36,6 +36,15 @@ impl<T> SpinLock<T> {
         }
     }
 
+    /// No lock is necessary if there is only one reference.
+    pub fn get_mut(&mut self) -> &mut T {
+        self.value.get_mut()
+    }
+
+    pub fn into_inner(self) -> T {
+        self.value.into_inner()
+    }
+
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
         let irq_enabled = instructions::interrupts_enabled();
         if irq_enabled {

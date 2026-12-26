@@ -17,13 +17,16 @@ use alloc::{
     vec::Vec,
 };
 
+pub mod ahead;
 mod contents;
 mod fences;
 mod layers;
 mod notices;
+mod open_files;
 pub mod saving;
+mod shared;
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use super::{
     efivars::{self, EfiVars},
@@ -56,7 +59,10 @@ use crate::{
         encrypted::{self, MappingError},
         partitions,
     },
-    sync::mutex::{Mutex, Rank},
+    sync::{
+        mutex::{Mutex, Rank},
+        shared_mutex::SharedMutex,
+    },
     tty::{self, Discipline, ReadOutcome},
 };
 
@@ -65,6 +71,7 @@ use fences::Reach;
 pub use fences::{ALL, add_fence, allow, cover, may_connect, remove_fence, swap};
 pub use notices::Notices;
 use notices::{Name, Watcher};
+use open_files::{Facts, OpenCell, OpenFiles};
 
 const MAX_SYMLINKS: usize = 40;
 const PATH_MAX: usize = 4096;
@@ -78,7 +85,7 @@ pub const SEAL_LATER_WRITES: u32 = 0x10;
 /// Each file system in memory may use this part of it.
 const MEMORY_SHARE: usize = 2;
 
-static VFS: Mutex<Option<Vfs>> = Mutex::new(Rank::FileSystem, None);
+static VFS: SharedMutex<Option<Vfs>> = SharedMutex::new(Rank::FileSystem, None);
 
 /// An open file. Clones share it, with its position, flags, and lock. It closes
 /// when the last one is dropped, so do not drop one inside `with_vfs`.
@@ -86,8 +93,7 @@ static VFS: Mutex<Option<Vfs>> = Mutex::new(Rank::FileSystem, None);
 pub struct File(Arc<Handle>);
 
 enum Handle {
-    /// Index in `Vfs::open`.
-    Tree(usize),
+    Tree(Arc<OpenCell>),
     Special(Special, SpecialStatus),
 }
 
@@ -98,9 +104,9 @@ struct SpecialStatus {
 }
 
 impl Handle {
-    fn index(&self) -> FsResult<usize> {
+    fn cell(&self) -> FsResult<&Arc<OpenCell>> {
         match self {
-            Self::Tree(index) => Ok(*index),
+            Self::Tree(cell) => Ok(cell),
             Self::Special(..) => Err(VfsError::Invalid),
         }
     }
@@ -108,9 +114,14 @@ impl Handle {
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        if let Self::Tree(index) = self
-            && let Err(err) = with_vfs(|vfs| vfs.close(*index))
-        {
+        let Self::Tree(cell) = self else {
+            return;
+        };
+        let result = match look(|vfs| vfs.close_shared(cell)) {
+            Some(result) => result,
+            None => with_vfs(|vfs| vfs.close(cell)),
+        };
+        if let Err(err) = result {
             crate::println!("Cannot close a file: {}.", err);
         }
     }
@@ -191,9 +202,9 @@ pub struct MountOptions<'a> {
 
 enum Volume {
     Ext2(Box<Ext2Fs>),
-    Fat(Box<FatFs>),
+    Fat(Box<Mutex<FatFs>>),
     /// Another system wrote it, and here it can only be read.
-    Foreign(Box<ForeignFs>),
+    Foreign(Box<Mutex<ForeignFs>>),
     Memory(MemFs),
     Firmware(EfiVars),
     Proc,
@@ -232,7 +243,10 @@ struct OpenFile {
     append: bool,
     /// Flags as in the `open` system call.
     flags: u32,
-    offset: u64,
+    offset: AtomicU64,
+    /// Somebody who shares the file system reads at the position and moves it.
+    is_reading: AtomicBool,
+    progress: ahead::Progress,
     lock: Option<LockKind>,
     /// Contents of a directory when reading it began, so that no name is skipped
     /// if others are removed meanwhile.
@@ -372,7 +386,7 @@ pub enum SetTimes {
 pub struct Vfs {
     mounts: Vec<Option<Mount>>,
     root: NodeRef,
-    open: Vec<Option<OpenFile>>,
+    open: OpenFiles,
     pipes: Vec<Option<Pipe>>,
     /// The pipes that have a name and are open.
     fifos: Vec<(NodeRef, usize)>,
@@ -403,8 +417,14 @@ macro_rules! volume {
     ($self:expr, $fs:ident => $call:expr, $proc:expr) => {
         match $self {
             Volume::Ext2($fs) => $call,
-            Volume::Fat($fs) => $call,
-            Volume::Foreign($fs) => $call,
+            Volume::Fat(fs) => {
+                let $fs = &mut *fs.lock();
+                $call
+            }
+            Volume::Foreign(fs) => {
+                let $fs = &mut *fs.lock();
+                $call
+            }
             Volume::Memory($fs) => $call,
             Volume::Firmware($fs) => $call,
             Volume::Proc => $proc,
@@ -527,7 +547,7 @@ impl Volume {
     fn sync(&mut self, clean: bool) -> FsResult<()> {
         match self {
             Self::Ext2(fs) => fs.sync(clean),
-            Self::Fat(fs) => fs.sync(clean),
+            Self::Fat(fs) => fs.lock().sync(clean),
             Self::Foreign(_) | Self::Memory(_) | Self::Firmware(_) | Self::Proc => Ok(()),
         }
     }
@@ -538,7 +558,7 @@ impl Vfs {
         let mut vfs = Self {
             mounts: Vec::new(),
             root: NodeRef { mount: 0, ino: 0 },
-            open: Vec::new(),
+            open: OpenFiles::new(),
             pipes: Vec::new(),
             fifos: Vec::new(),
             records: Records::new(),
@@ -1251,7 +1271,7 @@ impl Vfs {
 
     // Opening and closing
 
-    fn open(&mut self, at: At, options: OpenOptions, user: Credentials) -> FsResult<usize> {
+    fn open(&mut self, at: At, options: OpenOptions, user: Credentials) -> FsResult<Arc<OpenCell>> {
         let follow = !(options.no_follow || options.create && options.exclusive);
         let place = self.walk(at, follow, user)?;
         let (node, is_new) = match place.node {
@@ -1283,34 +1303,12 @@ impl Vfs {
                 ..OpenFile::new(Object::Node(node, info.kind), false)
             }));
         }
-        match info.kind {
-            NodeKind::Directory if options.write || options.create || options.truncate => {
-                return Err(VfsError::IsDirectory);
-            }
-            NodeKind::Directory => {}
-            _ if options.directory => return Err(VfsError::NotDirectory),
-            NodeKind::Symlink => return Err(VfsError::TooManySymlinks),
-            NodeKind::Socket => return Err(VfsError::NoDevice),
-            NodeKind::Fifo | NodeKind::File | NodeKind::Device(_) => {}
-        }
+        self.check_open(node, &info, place.reach, options)?;
         let changes = options.write || options.truncate;
-        if changes && info.kind == NodeKind::File && self.is_read_only(node) {
-            return Err(VfsError::ReadOnly);
-        }
-        if changes && !place.reach.allows(fences::WRITE) {
-            return Err(VfsError::ReadOnly);
-        }
-        // A directory on the way to others shows only these.
-        if options.read && !info.is_dir() && !place.reach.allows(fences::READ) {
-            return Err(VfsError::PermissionDenied);
+        if !is_new {
+            check_open_rights(&info, options, user)?;
         }
         let file = info.metadata;
-        if !is_new
-            && (options.read && !file.can_access(user, Access::Read)
-                || changes && !file.can_access(user, Access::Write))
-        {
-            return Err(VfsError::PermissionDenied);
-        }
         if changes && self.is_running(node) {
             return Err(VfsError::TextBusy);
         }
@@ -1375,6 +1373,38 @@ impl Vfs {
         }))
     }
 
+    /// Whether this kind of file can be opened in this way, in this place.
+    fn check_open(
+        &self,
+        node: NodeRef,
+        info: &NodeInfo,
+        reach: Reach,
+        options: OpenOptions,
+    ) -> FsResult<()> {
+        match info.kind {
+            NodeKind::Directory if options.write || options.create || options.truncate => {
+                return Err(VfsError::IsDirectory);
+            }
+            NodeKind::Directory => {}
+            _ if options.directory => return Err(VfsError::NotDirectory),
+            NodeKind::Symlink => return Err(VfsError::TooManySymlinks),
+            NodeKind::Socket => return Err(VfsError::NoDevice),
+            NodeKind::Fifo | NodeKind::File | NodeKind::Device(_) => {}
+        }
+        let changes = options.write || options.truncate;
+        if changes && info.kind == NodeKind::File && self.is_read_only(node) {
+            return Err(VfsError::ReadOnly);
+        }
+        if changes && !reach.allows(fences::WRITE) {
+            return Err(VfsError::ReadOnly);
+        }
+        // A directory on the way to others shows only these.
+        if options.read && !info.is_dir() && !reach.allows(fences::READ) {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(())
+    }
+
     /// Whether a file is on a volume that nobody may change.
     fn is_read_only(&self, node: NodeRef) -> bool {
         let mount = self.mount_ref(self.storage(node).mount);
@@ -1382,7 +1412,7 @@ impl Vfs {
     }
 
     /// Opens a named pipe. `File::has_peer` says when the other end is open too.
-    fn open_fifo(&mut self, node: NodeRef, options: OpenOptions) -> FsResult<usize> {
+    fn open_fifo(&mut self, node: NodeRef, options: OpenOptions) -> FsResult<Arc<OpenCell>> {
         let OpenOptions { read, write, .. } = options;
         let known = self.fifos.iter().find(|(other, _)| *other == node);
         let index = match known {
@@ -1434,22 +1464,16 @@ impl Vfs {
         })
     }
 
-    fn add_open(&mut self, file: OpenFile) -> usize {
-        put(&mut self.open, file)
+    fn add_open(&self, file: OpenFile) -> Arc<OpenCell> {
+        self.open.add(file)
     }
 
-    fn file(&self, handle: &File) -> FsResult<&OpenFile> {
-        self.open
-            .get(handle.0.index()?)
-            .and_then(Option::as_ref)
-            .ok_or(VfsError::BadFd)
+    fn file<'a>(&'a self, handle: &'a File) -> FsResult<&'a OpenFile> {
+        Ok(handle.0.cell()?.get(self))
     }
 
-    fn file_mut(&mut self, handle: &File) -> FsResult<&mut OpenFile> {
-        self.open
-            .get_mut(handle.0.index()?)
-            .and_then(Option::as_mut)
-            .ok_or(VfsError::BadFd)
+    fn file_mut<'a>(&'a mut self, handle: &'a File) -> FsResult<&'a mut OpenFile> {
+        Ok(handle.0.cell()?.get_mut(self))
     }
 
     /// The file or directory that is open, if it is one.
@@ -1463,32 +1487,36 @@ impl Vfs {
         }
     }
 
-    fn close(&mut self, index: usize) -> FsResult<()> {
-        let file = self.open[index].take().ok_or(VfsError::BadFd)?;
-        let had_records =
-            !self.records.is_empty() && self.records.release(LockOwner::OpenFile(index), None);
+    /// The last one who had it is gone.
+    fn close(&mut self, cell: &OpenCell) -> FsResult<()> {
+        self.open.remove(cell);
+        let owner = LockOwner::OpenFile(cell.number());
+        let had_records = !self.records.is_empty() && self.records.release(owner, None);
+        let file = cell.get_mut(self);
+        let (read, write, object, fifo) = (file.read, file.write, file.object, file.fifo);
+        let name = file.name.take();
         if file.lock.is_some() || had_records {
             sched::notify(Event::FileLock);
         }
-        let event = file.object.event();
-        match file.object {
+        let event = object.event();
+        match object {
             Object::Node(node, _) => {
-                if file.read || file.write {
-                    let what = match file.write {
+                if read || write {
+                    let what = match write {
                         true => notices::CLOSE_WRITE,
                         false => notices::CLOSE_NOWRITE,
                     };
-                    self.tell_all(node, file.name.as_ref(), what);
+                    self.tell_all(node, name.as_ref(), what);
                 }
                 return self.release(node);
             }
             Object::Pipe(index) => {
                 let is_unused = self.pipes[index]
                     .as_mut()
-                    .is_some_and(|pipe| pipe.close(file.read, file.write));
+                    .is_some_and(|pipe| pipe.close(read, write));
                 if is_unused {
                     self.pipes[index] = None;
-                    if let Some(Fifo { node, .. }) = file.fifo {
+                    if let Some(Fifo { node, .. }) = fifo {
                         self.fifos.retain(|(other, _)| *other != node);
                         self.release(node)?;
                     }
@@ -1517,7 +1545,7 @@ impl Vfs {
         Ok(())
     }
 
-    fn create_pipe(&mut self, flags: u32) -> (usize, usize) {
+    fn create_pipe(&mut self, flags: u32) -> [Arc<OpenCell>; 2] {
         let mut pipe = Pipe::new();
         pipe.open(true, true);
         let pipe = put(&mut self.pipes, pipe);
@@ -1530,7 +1558,7 @@ impl Vfs {
                 ..OpenFile::new(Object::Pipe(pipe), false)
             })
         });
-        (ends[0], ends[1])
+        ends
     }
 
     fn add_pty(&mut self, user: Credentials) -> FsResult<usize> {
@@ -1630,7 +1658,7 @@ impl Vfs {
         if !file.read {
             return Err(VfsError::BadFd);
         }
-        let offset = at.unwrap_or(file.offset);
+        let offset = at.unwrap_or(file.offset.load(Ordering::Relaxed));
         let count = match file.object {
             Object::Node(node, kind) => self.read_node(node, kind, offset, output)?,
             _ if at.is_some() => return Err(VfsError::NotSeekable),
@@ -1642,7 +1670,7 @@ impl Vfs {
         let file = self.file_mut(handle)?;
         if matches!(file.object, Object::Node(..)) {
             if at.is_none() {
-                file.offset = offset + count as u64;
+                *file.offset.get_mut() = offset + count as u64;
             }
             if count > 0 {
                 self.tell_open(handle, notices::ACCESS);
@@ -1763,7 +1791,7 @@ impl Vfs {
         let offset = match (at, object) {
             (Some(at), _) => at,
             (None, Object::Node(node, NodeKind::File)) if file.append => self.info(node)?.size,
-            (None, _) => file.offset,
+            (None, _) => file.offset.load(Ordering::Relaxed),
         };
         let count = match object {
             Object::Node(_, NodeKind::Device(device)) => {
@@ -1782,7 +1810,7 @@ impl Vfs {
         let file = self.file_mut(handle)?;
         if matches!(file.object, Object::Node(..)) {
             if at.is_none() {
-                file.offset = offset + count as u64;
+                *file.offset.get_mut() = offset + count as u64;
             }
             if count > 0 {
                 self.tell_open(handle, notices::MODIFY);
@@ -1849,7 +1877,7 @@ impl Vfs {
         }
         let base = match whence {
             0 => 0,
-            1 => file.offset,
+            1 => file.offset.load(Ordering::Relaxed),
             2 => self.info(node)?.size,
             _ => return Err(VfsError::Invalid),
         };
@@ -1858,7 +1886,7 @@ impl Vfs {
             .filter(|target| *target <= i64::MAX as u64)
             .ok_or(VfsError::Invalid)?;
         let file = self.file_mut(handle)?;
-        file.offset = target;
+        *file.offset.get_mut() = target;
         if target == 0 {
             file.entries = None;
         }
@@ -1965,11 +1993,12 @@ impl Vfs {
         }
         let file = self.file_mut(handle)?;
         let entries = file.entries.as_deref().unwrap_or_default();
-        while let Some(entry) = entries.get(usize::try_from(file.offset).unwrap_or(usize::MAX)) {
-            if !visit(entry, file.offset + 1) {
+        let position = file.offset.get_mut();
+        while let Some(entry) = entries.get(usize::try_from(*position).unwrap_or(usize::MAX)) {
+            if !visit(entry, *position + 1) {
                 break;
             }
-            file.offset += 1;
+            *position += 1;
         }
         self.tell_open(handle, notices::ACCESS);
         Ok(())
@@ -2061,20 +2090,16 @@ impl Vfs {
     /// Locks a file for everyone who shares this open file, or unlocks it.
     fn lock(&mut self, handle: &File, wanted: Option<LockKind>) -> FsResult<()> {
         let node = self.open_node(handle)?;
-        let index = handle.0.index()?;
+        let own = handle.0.cell()?;
         if let Some(wanted) = wanted {
-            let is_taken = self.open.iter().enumerate().any(|(other, file)| {
-                other != index
-                    && file.as_ref().is_some_and(|file| {
-                        let locked = match (file.object, file.fifo) {
-                            (Object::Node(node, _), _) | (_, Some(Fifo { node, .. })) => node,
-                            _ => return false,
-                        };
-                        locked == node
-                            && file.lock.is_some_and(|lock| {
-                                wanted == LockKind::Exclusive || lock == LockKind::Exclusive
-                            })
-                    })
+            let is_taken = self.open.any(|other| {
+                let file = other.get(self);
+                let locked = match (file.object, file.fifo) {
+                    (Object::Node(node, _), _) | (_, Some(Fifo { node, .. })) => node,
+                    _ => return false,
+                };
+                let excludes = |lock| wanted == LockKind::Exclusive || lock == LockKind::Exclusive;
+                !Arc::ptr_eq(other, own) && locked == node && file.lock.is_some_and(excludes)
             });
             if is_taken {
                 return Err(VfsError::WouldBlock);
@@ -2222,7 +2247,9 @@ impl OpenFile {
             write: true,
             append,
             flags: 0,
-            offset: 0,
+            offset: AtomicU64::new(0),
+            is_reading: AtomicBool::new(false),
+            progress: ahead::Progress::default(),
             lock: None,
             entries: None,
             fifo: None,
@@ -2231,6 +2258,16 @@ impl OpenFile {
             hangups: object.hangups(),
         }
     }
+}
+
+/// Whether the user may open a file that exists.
+fn check_open_rights(info: &NodeInfo, options: OpenOptions, user: Credentials) -> FsResult<()> {
+    let may = |access| info.metadata.can_access(user, access);
+    let changes = options.write || options.truncate;
+    if options.read && !may(Access::Read) || changes && !may(Access::Write) {
+        return Err(VfsError::PermissionDenied);
+    }
+    Ok(())
 }
 
 /// What has no filesystem gets a device number of its own.
@@ -2372,9 +2409,19 @@ fn memory_mount(source: &str, mode: u16) -> Mount {
 
 // Interface for the rest of the kernel.
 
+/// For what changes nothing. Others can look at the file system at the same time.
+fn look<T>(f: impl FnOnce(&Vfs) -> T) -> T {
+    f(VFS
+        .share()
+        .as_ref()
+        .expect("VFS used before initialization"))
+}
+
 fn with_vfs<T>(f: impl FnOnce(&mut Vfs) -> T) -> T {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().expect("VFS used before initialization");
+    // Those who only looked can have seen new directories of layers.
+    vfs.settle();
     // What it adds to the volumes counts for the sandbox of the program.
     let counted = if vfs.fences.is_empty() {
         None
@@ -2606,7 +2653,7 @@ fn foreign_mount(source: &str, kind: &str, options: &MountOptions) -> FsResult<M
             foreign::Format::Ext4 => String::new(),
             foreign::Format::Ntfs => rights_text(&rights),
         },
-        volume: Volume::Foreign(Box::new(fs)),
+        volume: Volume::Foreign(Box::new(Mutex::new(Rank::Volume, fs))),
         ..memory_mount("tmpfs", 0o755)
     })
 }
@@ -2633,7 +2680,7 @@ fn fat_mount(source: &str, kind: &str, options: &MountOptions) -> FsResult<Mount
         return Err(VfsError::Invalid);
     }
     Ok(Mount {
-        volume: Volume::Fat(Box::new(fs)),
+        volume: Volume::Fat(Box::new(Mutex::new(Rank::Volume, fs))),
         source: String::from(source),
         kind: found,
         device: Some(device),
@@ -2782,7 +2829,11 @@ pub fn refresh_block_devices() {
 }
 
 pub fn open(at: At, options: OpenOptions, user: Credentials) -> FsResult<File> {
-    match saving::with_space(|vfs| vfs.open(at, options, user)) {
+    let result = match look(|vfs| vfs.open_shared(at, options, user)) {
+        Some(result) => result,
+        None => saving::with_space(|vfs| vfs.open(at, options, user)),
+    };
+    match result {
         Err(VfsError::IsOpen(place)) => open_again(place, options),
         Err(VfsError::IsInput(number)) => {
             // Those that belong to no console hear everything.
@@ -2925,13 +2976,17 @@ pub fn create_nameless(name: &str, mode: u16, seals: u32, user: Credentials) -> 
 
 /// Creates a pipe, and returns its ends for reading and writing.
 pub fn create_pipe(flags: u32) -> (File, File) {
-    let (output, input) = with_vfs(|vfs| vfs.create_pipe(flags));
+    let [output, input] = with_vfs(|vfs| vfs.create_pipe(flags));
     (File::new(output), File::new(input))
 }
 
 impl File {
-    fn new(index: usize) -> Self {
-        Self(Arc::new(Handle::Tree(index)))
+    fn new(cell: Arc<OpenCell>) -> Self {
+        Self(Arc::new(Handle::Tree(cell)))
+    }
+
+    fn facts(&self) -> Option<&Facts> {
+        self.0.cell().ok().map(|cell| cell.facts())
     }
 
     pub fn from_special(special: Special, flags: u32) -> Self {
@@ -2963,7 +3018,7 @@ impl File {
     pub fn add_events(&self, events: &mut Vec<Event>) {
         match self.special() {
             Some(special) => special.add_events(events),
-            None => events.extend(with_vfs(|vfs| vfs.file(self).ok()?.object.event())),
+            None => events.extend(self.facts().and_then(|facts| facts.object().event())),
         }
     }
 
@@ -2975,7 +3030,11 @@ impl File {
         if let Some(special) = self.special() {
             return special.read(output);
         }
-        match with_vfs(|vfs| vfs.read(self, None, output)) {
+        let result = match look(|vfs| vfs.read_shared(self, None, output)) {
+            Some(result) => result,
+            None => with_vfs(|vfs| vfs.read(self, None, output)),
+        };
+        match result {
             Err(VfsError::IsText(ino)) => self.read_made_text(ino, None, output),
             result => result,
         }
@@ -2989,10 +3048,10 @@ impl File {
         let text = procfs::text(ino)?;
         with_vfs(|vfs| {
             let file = vfs.file_mut(self)?;
-            let offset = at.unwrap_or(file.offset);
+            let offset = at.unwrap_or(file.offset.load(Ordering::Relaxed));
             let count = read_text(&text, offset, output)?;
             if at.is_none() {
-                file.offset = offset + count as u64;
+                *file.offset.get_mut() = offset + count as u64;
             }
             Ok(count)
         })
@@ -3004,13 +3063,13 @@ impl File {
         at: Option<u64>,
         work: impl FnOnce(usize) -> Option<usize>,
     ) -> FsResult<usize> {
-        let position: FsResult<_> = with_vfs(|vfs| Ok(vfs.file_mut(self)?.offset));
+        let position: FsResult<_> = look(|vfs| Ok(vfs.file(self)?.offset.load(Ordering::Relaxed)));
         let addr = at.map_or(position, Ok)?;
         let count = work(addr as usize).ok_or(VfsError::Io)?;
         if at.is_none() {
             with_vfs(|vfs| {
                 let file = vfs.file_mut(self)?;
-                file.offset = addr.saturating_add(count as u64);
+                *file.offset.get_mut() = addr.saturating_add(count as u64);
                 FsResult::Ok(())
             })?;
         }
@@ -3042,7 +3101,11 @@ impl File {
 
     pub fn read_at(&self, offset: u64, output: &mut [u8]) -> FsResult<usize> {
         self.check_has_position()?;
-        match with_vfs(|vfs| vfs.read(self, Some(offset), output)) {
+        let result = match look(|vfs| vfs.read_shared(self, Some(offset), output)) {
+            Some(result) => result,
+            None => with_vfs(|vfs| vfs.read(self, Some(offset), output)),
+        };
+        match result {
             Err(VfsError::IsText(ino)) => self.read_made_text(ino, Some(offset), output),
             result => result,
         }
@@ -3178,12 +3241,12 @@ impl File {
 
     /// The owner of locks that belong to everyone who shares this open file.
     pub fn as_lock_owner(&self) -> FsResult<LockOwner> {
-        self.0.index().map(LockOwner::OpenFile)
+        Ok(LockOwner::OpenFile(self.0.cell()?.number()))
     }
 
     /// The lock that prevents this one, if any.
     pub fn find_record(&self, wanted: &Record) -> FsResult<Option<Record>> {
-        with_vfs(|vfs| {
+        look(|vfs| {
             let node = vfs.record_node(self, None)?;
             Ok(vfs.records.conflict(node, wanted))
         })
@@ -3224,7 +3287,7 @@ impl File {
         if let Handle::Special(_, status) = &*self.0 {
             return status.flags.load(Ordering::Relaxed);
         }
-        with_vfs(|vfs| vfs.file(self).map_or(0, |file| file.flags))
+        look(|vfs| vfs.file(self).map_or(0, |file| file.flags))
     }
 
     pub fn set_status_flags(&self, flags: u32, append: bool) {
@@ -3247,32 +3310,28 @@ impl File {
                 write: true,
             };
         }
-        with_vfs(|vfs| {
-            vfs.file(self).map_or(FdRights::default(), |file| FdRights {
-                read: file.read,
-                write: file.write,
-            })
-        })
+        self.facts()
+            .map_or(FdRights::default(), |facts| facts.rights)
     }
 
     /// Whether the other end of a named pipe has been opened. Always true for others.
     pub fn has_peer(&self) -> bool {
-        self.special().is_some()
-            || with_vfs(|vfs| vfs.file(self).map_or(true, |file| vfs.has_peer(file)))
+        self.facts().is_none_or(|facts| !facts.came_first)
+            || look(|vfs| vfs.file(self).map_or(true, |file| vfs.has_peer(file)))
     }
 
     pub fn poll(&self) -> FsResult<PollReady> {
         if let Some(special) = self.special() {
             return Ok(special.poll());
         }
-        with_vfs(|vfs| vfs.poll(self))
+        look(|vfs| vfs.poll(self))
     }
 
     /// Path of an open directory, even if somebody has renamed it.
     /// The path of this directory for a program with this root. It has none if it is
     /// not below the root.
     pub fn directory_path(&self, root: Option<&File>) -> FsResult<String> {
-        with_vfs(|vfs| {
+        look(|vfs| {
             let root = root.map_or(Ok(vfs.root), |root| vfs.open_node(root))?;
             let user = process::current_credentials_only();
             vfs.directory_path(vfs.open_node(self)?, root, user)
@@ -3283,24 +3342,24 @@ impl File {
         if let Handle::Special(special, status) = &*self.0 {
             return Ok(stat_stream(status.number as usize, special.kind()));
         }
-        with_vfs(|vfs| vfs.stat_open(self))
+        look(|vfs| vfs.stat_open(self))
     }
 
     pub fn volume_stats(&self) -> FsResult<VolumeStats> {
-        with_vfs(|vfs| Ok(vfs.volume(vfs.storage(vfs.open_node(self)?))?.stats()))
+        look(|vfs| Ok(vfs.volume(vfs.storage(vfs.open_node(self)?))?.stats()))
     }
 
     /// Which disk or partition this is, if it is one.
     pub fn block_device(&self) -> Option<BlockDevice> {
-        with_vfs(|vfs| match vfs.file(self).ok()?.object {
+        match self.facts()?.object() {
             Object::Node(_, NodeKind::Device(DeviceKind::Block(device))) => Some(device),
             _ => None,
-        })
+        }
     }
 
     /// What may no longer happen to this file, if it is one without a name.
     pub fn seals(&self) -> FsResult<u32> {
-        with_vfs(|vfs| {
+        look(|vfs| {
             let node = vfs.open_node(self)?;
             vfs.seals.get(&node).copied().ok_or(VfsError::Invalid)
         })
@@ -3325,7 +3384,7 @@ impl File {
     /// The path with which it was opened, or its new one after a move. The file can also
     /// be gone from there.
     pub fn path(&self) -> FsResult<String> {
-        with_vfs(|vfs| {
+        look(|vfs| {
             let node = vfs.open_node(self)?;
             let Name { dir, name } = vfs.file(self)?.name.as_ref().ok_or(VfsError::NotFound)?;
             if Some(*dir) == vfs.nameless {
@@ -3346,13 +3405,11 @@ impl File {
 
     /// Whether it has a position that moves when it is read.
     pub fn is_seekable(&self) -> bool {
-        with_vfs(|vfs| {
-            vfs.file(self).is_ok_and(|file| {
-                matches!(
-                    file.object,
-                    Object::Node(_, NodeKind::File | NodeKind::Device(DeviceKind::Block(_)))
-                )
-            })
+        self.facts().is_some_and(|facts| {
+            matches!(
+                facts.object(),
+                Object::Node(_, NodeKind::File | NodeKind::Device(DeviceKind::Block(_)))
+            )
         })
     }
 
@@ -3370,7 +3427,7 @@ impl File {
 
     /// The terminal that this is an end of.
     pub fn terminal(&self) -> Option<Terminal> {
-        with_vfs(|vfs| vfs.file(self).ok()?.object.terminal())
+        self.facts()?.object().terminal()
     }
 
     /// Whether this is a terminal as programs see it, not the master of one.
@@ -3379,10 +3436,8 @@ impl File {
     }
 
     pub fn is_pty_master(&self) -> bool {
-        with_vfs(|vfs| {
-            vfs.file(self)
-                .is_ok_and(|file| matches!(file.object, Object::PtyMaster(_)))
-        })
+        self.facts()
+            .is_some_and(|facts| matches!(facts.object(), Object::PtyMaster(_)))
     }
 
     /// How many bytes a program can read without waiting. For a file, those until its end.
@@ -3395,7 +3450,7 @@ impl File {
             Object::Pipe(pipe) => Ok(Some(vfs.pipe_mut(pipe)?.readable_bytes())),
             Object::Node(_, NodeKind::File) => {
                 let size = vfs.stat_open(self)?.info.size;
-                let rest = size.saturating_sub(vfs.file(self)?.offset);
+                let rest = size.saturating_sub(vfs.file(self)?.offset.load(Ordering::Relaxed));
                 Ok::<_, VfsError>(Some(usize::try_from(rest).unwrap_or(usize::MAX)))
             }
             _ => Ok(None),
@@ -3420,10 +3475,8 @@ impl File {
     }
 
     pub fn is_pipe(&self) -> bool {
-        with_vfs(|vfs| {
-            vfs.file(self)
-                .is_ok_and(|file| matches!(file.object, Object::Pipe(_)))
-        })
+        self.facts()
+            .is_some_and(|facts| matches!(facts.object(), Object::Pipe(_)))
     }
 
     /// Forgets the input of a terminal, its output that nobody has read yet, or both, as this
@@ -3550,7 +3603,7 @@ pub fn stat(at: At, follow: bool, user: Credentials) -> FsResult<Stat> {
 fn stat_with_reach(at: At, follow: bool, user: Credentials) -> FsResult<(Stat, Reach)> {
     // `link/` means the directory that the link leads to.
     let follow = follow || must_be_directory(at.path);
-    let result = with_vfs(|vfs| match at.base {
+    let result = look(|vfs| match at.base {
         // Whoever has it open may also ask about it.
         Some(file) if at.path.is_empty() => {
             let reach = vfs.reach_of_open(&vfs.fences(user)?, file);
@@ -3572,7 +3625,7 @@ fn stat_with_reach(at: At, follow: bool, user: Credentials) -> FsResult<(Stat, R
 }
 
 pub fn volume_stats(at: At, user: Credentials) -> FsResult<VolumeStats> {
-    with_vfs(|vfs| Ok(vfs.volume(vfs.storage(vfs.find(at, true, user)?))?.stats()))
+    look(|vfs| Ok(vfs.volume(vfs.storage(vfs.find(at, true, user)?))?.stats()))
 }
 
 /// Checks access without opening the file.
@@ -3608,7 +3661,7 @@ fn is_program(info: &NodeInfo) -> bool {
 
 /// Reads a whole file for the kernel itself.
 pub fn read_file(path: &str) -> FsResult<Vec<u8>> {
-    with_vfs(|vfs| {
+    look(|vfs| {
         let node = vfs.find(path.into(), true, Credentials::root())?;
         let info = vfs.info(node)?;
         vfs.read_all(node, &info)
@@ -3627,6 +3680,10 @@ pub fn end_record_wait(thread: Pid) {
 
 /// Releases the locks that a process has in parts of a file, or of all files.
 pub fn release_records(process: Pid, file: Option<&File>) {
+    // Almost always, and this happens whenever a program closes something.
+    if look(|vfs| vfs.records.is_empty()) {
+        return;
+    }
     with_vfs(|vfs| {
         if vfs.records.is_empty() {
             return;
@@ -3654,7 +3711,7 @@ pub fn create_symlink(target: &str, at: At, user: Credentials) -> FsResult<()> {
 }
 
 pub fn read_link(at: At, user: Credentials) -> FsResult<Vec<u8>> {
-    let result = with_vfs(|vfs| {
+    let result = look(|vfs| {
         let node = vfs.find(at, false, user)?;
         let volume = vfs.volume(node)?;
         match volume.open_place(node.ino)? {
@@ -3680,7 +3737,7 @@ pub fn seen(path: String) -> String {
     let Some(root) = context.root else {
         return path;
     };
-    with_vfs(|vfs| match vfs.open_node(&root) {
+    look(|vfs| match vfs.open_node(&root) {
         Ok(root) => vfs.seen_from(root, path, context.credentials),
         Err(_) => path,
     })

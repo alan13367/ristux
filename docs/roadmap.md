@@ -52,7 +52,6 @@ matters to some.
 | Other wired cards | Hurts | Realtek RTL8125, which many new boards have; the Intel I226 driver was never tried |
 | Sound over HDMI | Hurts | The part of a driver for Intel graphics that turns sound on for the monitor or TV. Many mini PCs are used with a TV. |
 | Pictures on a TV that cuts off the edges | Later | A margin in the settings, for TVs that cannot turn it off |
-| The speed of the processor | Hurts | Asking for the highest one (HWP). The N150 stays at 2.9 GHz of 3.6 now. |
 | Bluetooth, cameras, printers, gamepads | Hurts | A driver or a service for each |
 | Processors without AVX2, such as Pentium and Celeron up to about 2020 | Later | `curl` with HTTPS, SSH, and Yawl need it for their cryptography |
 | Large computers | Later | More than eight CPUs, more than 64 GiB, disks with sectors of 4 KiB |
@@ -170,6 +169,8 @@ Known small faults:
 - The live system chooses the keyboard by the language. Somebody who reads Spanish on an American
   keyboard has to change it in the settings, or with `sudo loadkeys us`.
 - A live system says that its disk has 640 MB free, however much memory there is.
+- `mount -o ro` refuses an ext2 volume on a disk that is only for reading, so a live system cannot look
+  at one before `blockdev --setrw`.
 - The report of Ctrl+Scroll Lock shows a huge time for the timer of an idle CPU.
 
 Things that no check covers: choosing fonts and moving tiles with the mouse on the desktop, copying from the
@@ -196,14 +197,14 @@ Read from Linux on the SOYO M4 Mini in December 2026:
 | --- | --- | --- |
 | Firmware | 64-bit UEFI (AMI), Secure Boot off | Starts from the stick. `efibootmgr` changes the order of the start. It overwrites all memory at a restart. |
 | Memory | 12 GiB: about 1.7 GiB below 4 GiB, 10 GiB above | All of it is used |
-| Disk | 512 GB SATA SSD on Intel AHCI `8086:54d3` | Reads 409 MB/s. Never written to, because a system from a stick does not. |
-| Network | Two Realtek RTL8111/8168 `10ec:8168` rev 15, on PCI buses 1 and 2 | Both are found, with interrupts. One was used, with DHCP, IPv6, HTTPS, and SSH, at 25 MB/s from a computer on Wi-Fi, where Linux gets 32 to 40. The other had no cable. |
+| Disk | 512 GB SATA SSD on Intel AHCI `8086:54d3` | Reads 440 MB/s, or files of Linux with 390 to 540 MB/s. Never written to, because a system from a stick does not. |
+| Network | Two Realtek RTL8111/8168 `10ec:8168` rev 15, on PCI buses 1 and 2 | Both are found, with interrupts. One was used, with DHCP, IPv6, HTTPS, and SSH, at 40 to 47 MB/s from a computer on Wi-Fi. The other had no cable. |
 | USB | Intel xHCI `8086:54ed` and `8086:464e` | Two wireless receivers for keyboard and mouse, the sound chip, and the stick, which reads 87 MB/s |
 | Sound | The headphone jack is a USB audio chip of class 1. Intel HD Audio only leads to HDMI. | `sound_check` plays and records on it. Nobody has listened yet. |
 | Graphics | Intel, in the processor | The picture of the firmware, 1920x1080 on a TV |
 | Wi-Fi, Bluetooth | Intel `8086:54f0`, and `8087:0aaa` on USB | Not supported |
 | Timers | 806.4 MHz invariant TSC with deadline mode; Linux disables the HPET as unreliable | The kernel uses the TSC and the local APIC, not the HPET |
-| Processor | Four cores; SMEP, SMAP, UMIP, and AVX2 | Used |
+| Processor | Four cores; SMEP, SMAP, UMIP, and AVX2. 3.6 GHz with one busy core, 2.9 with four | Used |
 
 This machine runs Linux and other services. Ristux is not to be installed on it until its owner says
 so. Starting it from a stick stops those services meanwhile.
@@ -214,20 +215,37 @@ On 26 December 2026, with the system in memory and all measures against Spectre:
 
 | | |
 | --- | --- |
-| From the start of the kernel to the first program | 0.9 s |
-| The shortest system call (`getppid`) | 0.31 µs |
+| From the start of the kernel to the first program | 1.0 s |
+| The shortest system call (`getppid`) | 0.24 µs |
 | Starting a program from the shell | under 1 ms |
-| Opening a file in memory | 5 µs |
-| Writing and reading 1 MiB in `/tmp` | 0.28 ms and 0.18 ms |
 | Random numbers from the kernel | 140 MB/s |
 | Compiling a program of one line with `rustc -O` | 2.7 s the first time, then 0.34 s |
+
+The same program, linked statically for Linux, ran there on Ristux and on Ubuntu 24.04. Ubuntu had its
+usual services in the background, so its numbers for four threads are too high. Lower is better, except
+for the last two:
+
+| | Ristux | Ubuntu |
+| --- | --- | --- |
+| Calculating, one thread | 84 ms | 87 to 93 ms |
+| Calculating, four threads | 104 ms | 114 to 155 ms |
+| Using 32 MiB of new memory | 8.7 ms | 11.6 to 12.2 ms |
+| System call `getppid` | 0.24 µs | 0.17 µs |
+| Reading the clock | 0.026 µs | 0.021 µs |
+| Starting and joining a thread | 17 µs | 41 to 44 µs |
+| Starting a program until its end | 110 µs | 166 to 177 µs |
+| A byte through a pipe and back | 7.4 µs | 5.6 to 5.8 µs |
+| Writing 16 MiB to a file in memory | 4.9 ms | 5.6 to 6.4 ms |
+| Reading them | 3.4 ms | 2.5 to 2.9 ms |
+| Opening and closing a file | 3.3 to 3.6 µs | 1.3 to 1.6 µs |
+| Creating and deleting one | 9 to 10 µs | 9.4 to 11.2 µs |
+| Four threads that open the same file 2000 times | 14 ms | 5 to 11 ms |
+| Reading the SATA disk itself | 440 MB/s | 525 MB/s |
+| Loading 200 MB from a computer on Wi-Fi | 40 to 47 MB/s | 32 to 40 MB/s |
 
 `sys_check`, `proc_check`, `ipc_check`, `mem_check`, `fs_check`, `perm_check`, `sandbox_check`,
 `filter_check`, `trace_check`, `tty_check`, `ipv6_check`, `sound_check`, and `clock_check` pass there.
 The hardware reported no errors.
-
-After the first start, the system stopped when a large program was installed, because the changes to
-the disk in memory filled the heap of the kernel. That is fixed.
 
 ## How to test hardware work
 

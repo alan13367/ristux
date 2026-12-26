@@ -120,6 +120,8 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
 
     memory::paging::protect_kernel();
     arch::x86_64::speculation::init();
+    arch::x86_64::speed::init();
+    sched::rest::init();
     smp::init();
     memory::paging::forget_low_addresses();
     testing::run_kernel_self_tests();
@@ -130,6 +132,7 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     process::start_alarms();
     net::start();
     fs::saving::init();
+    fs::ahead::start();
     drivers::usb::start();
     drivers::sdhci::watch();
     sound::start();

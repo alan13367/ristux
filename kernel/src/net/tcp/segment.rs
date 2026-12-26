@@ -20,6 +20,10 @@ const OPTION_END: u8 = 0;
 const OPTION_NOTHING: u8 = 1;
 const OPTION_SIZE: u8 = 2;
 const OPTION_SCALE: u8 = 3;
+const OPTION_CAN_SELECT: u8 = 4;
+const OPTION_SELECTED: u8 = 5;
+/// More do not fit.
+pub const MAX_SELECTED: usize = 4;
 
 /// A position in the stream of one direction. It wraps around, so that only positions
 /// that are less than 2 GiB apart can be compared.
@@ -64,6 +68,11 @@ pub struct Segment {
     pub max_size: Option<u16>,
     /// By how many bits the sender's windows are shifted. Only with `is_syn`.
     pub scale: Option<u8>,
+    /// Whether the sender understands `selected`. Only with `is_syn`.
+    pub can_select: bool,
+    /// What has arrived after a gap: where each part starts and ends (RFC 2018). This is only for
+    /// the other end. Nobody reads it here, because losses are found without it.
+    pub selected: Vec<(Seq, Seq)>,
     pub payload: Vec<u8>,
 }
 
@@ -81,6 +90,8 @@ impl Segment {
             window: 0,
             max_size: None,
             scale: None,
+            can_select: false,
+            selected: Vec::new(),
             payload: Vec::new(),
         }
     }
@@ -154,6 +165,7 @@ impl Segment {
                     self.max_size = Some(u16::from_be_bytes([*high, *low]));
                 }
                 (OPTION_SCALE, [scale]) => self.scale = Some((*scale).min(14)),
+                (OPTION_CAN_SELECT, []) => self.can_select = true,
                 _ => {}
             }
             options = &options[len..];
@@ -168,6 +180,17 @@ impl Segment {
         }
         if let Some(scale) = self.scale {
             options.extend_from_slice(&[OPTION_NOTHING, OPTION_SCALE, 3, scale]);
+        }
+        if self.can_select {
+            options.extend_from_slice(&[OPTION_NOTHING, OPTION_NOTHING, OPTION_CAN_SELECT, 2]);
+        }
+        if !self.selected.is_empty() {
+            let len = 2 + 8 * self.selected.len() as u8;
+            options.extend_from_slice(&[OPTION_NOTHING, OPTION_NOTHING, OPTION_SELECTED, len]);
+            for (start, end) in &self.selected {
+                options.extend_from_slice(&start.0.to_be_bytes());
+                options.extend_from_slice(&end.0.to_be_bytes());
+            }
         }
         let start = HEADER + options.len();
         let flags = [
@@ -207,6 +230,7 @@ pub fn self_test() -> bool {
         window: 0x1234,
         max_size: Some(1460),
         scale: Some(3),
+        can_select: true,
         payload: Vec::from(*b"odd"),
         ..Segment::new(49152, 80, Seq(u32::MAX))
     };
@@ -225,5 +249,11 @@ pub fn self_test() -> bool {
     let wraps = Seq(5).since(Seq(u32::MAX)) == 6
         && Seq(u32::MAX).since(Seq(5)) == 0
         && Seq(1).later(Seq(u32::MAX)) == Seq(1);
-    is_same && notices && survives && wraps
+    let mut answer = Segment::new(1, 2, Seq(0));
+    answer.selected = [(Seq(5), Seq(7)); MAX_SELECTED].to_vec();
+    let bytes = answer.to_bytes(from, to);
+    let tells = bytes.len() == HEADER + 4 + 8 * MAX_SELECTED
+        && bytes[HEADER..HEADER + 12] == [1, 1, 5, 34, 0, 0, 0, 5, 0, 0, 0, 7]
+        && Segment::parse(from, to, &bytes).is_some_and(|segment| segment.payload.is_empty());
+    is_same && notices && survives && wraps && tells
 }

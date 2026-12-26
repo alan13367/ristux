@@ -30,6 +30,12 @@ have holes, and directories grow and move. An open file is tied to its inode, no
   any of the writes that were not flushed. `e2fsck` then finds nothing wrong, and all files have
   the right contents.
 - **One cache.** `read`, `write`, and mappings use the same pages; see [Memory](#memory).
+- **Reading ahead.** When a program reads a file from the start to the end, a thread already reads the
+  next 256 KiB while the program works with the last ones (`fs/vfs/ahead.rs`).
+- **Many at once.** What only looks at the file system shares its lock: finding, opening, reading, and
+  closing files that exist (`fs/vfs/shared.rs`). Whoever changes something has the lock alone. If one of
+  the simple ways finds a case that is not simple, such as a file that somebody watches, it does
+  nothing, and the way with the whole lock starts again.
 
 - **Sticks and cards.** The crate `fat/` reads and writes FAT12, FAT16, FAT32, and exFAT, for the
   kernel and for programs such as `mkfs.fat` and `fsck.fat`. These volumes have no journal, so the
@@ -124,7 +130,8 @@ The goal is what Linux offers: fair, quick to react, and using every core.
 - **Wait queues and sleeping locks.** A thread that waits for a pipe, a terminal, the network, a
   child, or a futex is woken by the event itself. The file system, the memory of programs, and the
   disks have locks that sleep, so that interrupts stay on during system calls. The kernel checks
-  the order of these locks each time one is taken.
+  the order of these locks each time one is taken. Before a thread sleeps for a lock, it tries for
+  5 µs, because most are free again by then.
 - **A run queue per CPU.** Earliest eligible virtual deadline first (EEVDF), the method of Linux
   since 6.6, with `nice` levels. An idle CPU takes work from a busy one, and `sched_setaffinity` pins
   a thread to CPUs. Busy CPUs compare their loads every 50 ms. A thread counts what it weighs only
@@ -135,6 +142,10 @@ The goal is what Linux offers: fair, quick to react, and using every core.
 - **A preemptible kernel**, and no timer interrupts on idle CPUs. Each CPU sets its timer for the next
   thing that it has to do. Devices interrupt, and threads of the kernel serve the network and USB.
   Only devices without MSI or MSI-X are asked every 10 ms.
+- **Speed and rest.** Processors from Intel with HWP choose their speed themselves, and
+  `arch/x86_64/speed.rs` allows them all of it, with a preference for speed over saving power. Few cores
+  can be faster than all of them, but only while the others sleep deeply (C6). That takes 0.2 ms to end,
+  so `sched/rest.rs` only does it on a CPU whose breaks were long lately. `idle=halt` turns it off.
 
 `proc_check` checks that four busy programs on four CPUs finish in about the time of one, that equal
 threads on one CPU get equal time within 5%, that `nice` gives the ratios of Linux, and that a key
@@ -162,6 +173,10 @@ mix of `fork`, pipes, signals, and file work for an hour, on as many CPUs as the
   was made, because an empty battery says something from long ago. `adjtimex` moves it slowly, by at
   most 0.5 ms in a second, so programs never see a time twice. `timedatectl` has the service that
   asks time servers.
+- **Programs read the clock without a system call.** The kernel shows each of them two pages: one
+  with the numbers that turn the counter of the processor into a time, and one with the code that does
+  it (`time/shared.rs`). Programs for Linux find it as `linux-vdso.so.1`, and our own C library uses
+  it, too. Without a usable counter, these functions make the system call.
 - **The hardware can have the local time,** as Windows wants it. The third line of `/etc/adjtime` says
   so, and `settimeofday` tells the kernel by how much. A system that is only tried never sets it.
 
@@ -185,7 +200,9 @@ program is found by its process, and whoever ends lets all of its threads go.
 ## Network
 
 TCP follows RFC 9293, 5681, 6298, and 6582: segments, reordering, windows, retransmission, and
-congestion control. It frees closed connections and refuses those that nobody accepts. DHCP runs in
+congestion control. 256 KiB can be under way in each direction, and up to 4 MiB on connections that
+could be faster with more. After a loss, the other end hears what has arrived behind the gap (RFC
+2018), so it does not send that again. It frees closed connections and refuses those that nobody accepts. DHCP runs in
 the background, notices the cable, and renews the address. Drivers only pass frames on, and never
 invent answers. A thread of the kernel does the work when the card interrupts, or when something is
 due. `net/counters.rs` counts packets, connections, and errors for `/proc/net/snmp`, which `netstat -s`
@@ -234,11 +251,11 @@ first three.
 | Processors | At most eight. All devices interrupt the first one. |
 | Memory | At most 64 GiB. At most 4 GiB of files stay in memory. No swap, and no large pages for programs. |
 | Kernel heap | 512 MiB that are always taken. The system stops when it is full. They are part of the kernel image, which must fit in one free range of low memory. |
-| Locks | The process table and the file system have one lock each. Split them where measurements show that CPUs wait. |
+| Locks | The process table and the file system have one lock each. Programs that only read files share that one, but whoever writes, creates, or deletes has it alone. |
 | Security | The kernel and our own programs are always at the same address; only what they use is at random ones. Threads on the same core can watch each other, and the microcode is the one that the firmware has loaded. |
 | Rights | A process is root or it is not: no capabilities, ACLs, extended attributes, or `/etc/gshadow`. |
 | Other volumes | Only the volume with the system gets a journal by itself. Others have one after `mkfs.ext3`. After a power cut, those without can have lost blocks, and need `fsck.ext2`. ext4 and NTFS can only be read. |
 | Signals | No real-time signals. |
 | Debugging | No breakpoints of the processor and no counters for profilers. |
-| Network | No DHCPv6, no groups that programs join, and packets are not passed on to others. TCP has no selective acknowledgments or keep-alive. |
-| Processor features | No AVX-512, and no control of speed or temperature: the N150 stays at the 2.9 GHz that the firmware chose, and could reach 3.6. |
+| Network | No DHCPv6, no groups that programs join, and packets are not passed on to others. TCP has no keep-alive, and does not use the selective acknowledgments that it gets. |
+| Processor features | No AVX-512, and nothing shows the temperature. Without HWP, as on processors from AMD, the speed is the one that the firmware chose. |

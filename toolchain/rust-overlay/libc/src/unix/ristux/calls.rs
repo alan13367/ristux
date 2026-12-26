@@ -135,7 +135,6 @@ calls! {
     // Time
     gettimeofday(time: *mut timeval, zone: *mut c_void) -> c_int = SYS_gettimeofday;
     settimeofday(time: *const timeval, zone: *const timezone) -> c_int = SYS_settimeofday;
-    clock_gettime(clock: clockid_t, time: *mut timespec) -> c_int = SYS_clock_gettime;
     clock_settime(clock: clockid_t, time: *const timespec) -> c_int = SYS_clock_settime;
     clock_getres(clock: clockid_t, time: *mut timespec) -> c_int = SYS_clock_getres;
     timer_settime(timer: timer_t, flags: c_int, new: *const itimerspec, old: *mut itimerspec)

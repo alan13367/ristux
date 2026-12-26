@@ -252,6 +252,13 @@ pub fn enable_bus_master(device: &PciDevice) {
     );
 }
 
+/// Makes a device stop using memory, whatever it was doing.
+pub fn disable_bus_master(device: &PciDevice) {
+    let command = read_config(device.bus, device.slot, device.func, COMMAND);
+    let command = command & !COMMAND_BUS_MASTER;
+    write_config(device.bus, device.slot, device.func, COMMAND, command);
+}
+
 fn read_config32(bus: u8, slot: u8, func: u8, offset: u8) -> u32 {
     u32::from(read_config(bus, slot, func, offset))
         | u32::from(read_config(bus, slot, func, offset + 2)) << 16
