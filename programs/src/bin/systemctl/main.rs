@@ -1,8 +1,12 @@
 //! `systemctl`, `journalctl`, `service`, and `logger`: services with the commands and the files of
 //! systemd, as far as they are here.
 
+mod calendar;
 mod journal;
 mod manager;
+mod program;
+mod service;
+mod timer;
 mod unit;
 
 use std::{
@@ -23,7 +27,7 @@ use serde_json::{Value, json};
 
 use crate::{
     journal::{Filter, Format, PRIORITIES, Reader},
-    unit::{PLACES, Unit, WANTED, file_state, find, whole_name},
+    unit::{PLACES, Unit, file_state, find, wanted_place, whole_name},
 };
 
 const SOCKET: &str = "/run/services.sock";
@@ -35,6 +39,7 @@ const USAGE: &str = "\
 usage: systemctl [OPTION]... COMMAND [UNIT]...
 
   list-units, list-unit-files          show what runs, and what could
+  list-timers                          show what starts when
   status, show, cat UNIT               show one
   start, stop, restart, reload UNIT    also try-restart, reload-or-restart, kill, reset-failed
   enable, disable UNIT                 whether it starts with the system; with --now, also at once
@@ -98,6 +103,14 @@ fn ago(time: i64) -> String {
         (1, ..) => format!("1 day {hours}h ago"),
         _ => format!("{days} days ago"),
     }
+}
+
+/// Such as `2h 5min`, until a time.
+fn left(time: i64) -> String {
+    let now = dates::now();
+    ago(now - (time - now).max(0))
+        .trim_end_matches(" ago")
+        .to_owned()
 }
 
 fn size(bytes: u64) -> String {
@@ -189,6 +202,13 @@ fn show_status(unit: &Value, options: &Options) -> u8 {
         format!(" since {}; {}", date(since), ago(since))
     });
     println!("     Active: {}{since}", options.color(active, &state));
+    if let Some(target) = unit["target"].as_str() {
+        let next = unit["next"].as_i64();
+        let next = next.map_or("n/a".to_owned(), |next| {
+            format!("{}; {} left", date(next), left(next))
+        });
+        println!("    Trigger: {next}\n   Triggers: {target}");
+    }
     if let Some(end) = unit["end"].as_str() {
         println!("    Process: ({end})");
     }
@@ -196,14 +216,21 @@ fn show_status(unit: &Value, options: &Options) -> u8 {
     if let Some(main) = unit["main"].as_u64() {
         let name = fs::read_to_string(format!("/proc/{main}/comm")).unwrap_or_default();
         println!("   Main PID: {main} ({})", name.trim());
-        println!("      Tasks: {}", unit["tasks"]);
+    }
+    if !processes.is_empty() {
+        let number = |name: &str| unit[name].as_u64();
+        let limit = number("most_tasks").map_or(String::new(), |most| format!(" (limit: {most})"));
+        println!("      Tasks: {}{limit}", unit["tasks"]);
+        let most =
+            number("most_memory").map_or(String::new(), |most| format!("max: {}, ", size(most)));
         println!(
-            "     Memory: {}",
-            size(unit["memory"].as_u64().unwrap_or(0))
+            "     Memory: {} ({most}peak: {})",
+            size(number("memory").unwrap_or(0)),
+            size(number("memory_peak").unwrap_or(0))
         );
         println!(
-            "        CPU: {:.2}s",
-            unit["ticks"].as_u64().unwrap_or(0) as f64 / 100.0
+            "        CPU: {:.3}s",
+            number("cpu_nanos").unwrap_or(0) as f64 / 1e9
         );
         for (at, process) in processes.iter().enumerate() {
             let line = if at + 1 == processes.len() {
@@ -338,6 +365,45 @@ fn list_units(options: &Options) -> Result<u8, Failure> {
     Ok(0)
 }
 
+fn list_timers(options: &Options) -> Result<u8, Failure> {
+    let units = ask(&json!({"verb": "status"}))?;
+    let units = units.as_array().into_iter().flatten();
+    let mut timers: Vec<_> = units.filter(|unit| unit["target"].is_string()).collect();
+    // Those without a time come last.
+    timers.sort_by_key(|timer| timer["next"].as_i64().unwrap_or(i64::MAX));
+    if options.get('o').as_deref() == Some("json") {
+        let list = timers.iter().map(|timer| {
+            json!({"next": timer["next"], "last": timer["last"], "unit": timer["name"], "activates": timer["target"]})
+        });
+        println!("{}", list.collect::<Value>());
+        return Ok(0);
+    }
+    let shown = |time: &Value, about: &dyn Fn(i64) -> String| match time.as_i64() {
+        Some(time) => [date(time), about(time)],
+        None => ["-", "-"].map(str::to_owned),
+    };
+    let row = |timer: &&Value| {
+        let [next, until] = shown(&timer["next"], &left);
+        let [last, passed] = shown(&timer["last"], &ago);
+        let (name, target) = (text(timer, "name"), text(timer, "target"));
+        vec![
+            next,
+            until,
+            last,
+            passed,
+            name.to_owned(),
+            target.to_owned(),
+        ]
+    };
+    let rows: Vec<_> = timers.iter().map(row).collect();
+    let head = ["NEXT", "LEFT", "LAST", "PASSED", "UNIT", "ACTIVATES"];
+    table(&head, &rows, !options.has('L'));
+    if !options.has('L') {
+        println!("\n{} timers listed.", rows.len());
+    }
+    Ok(0)
+}
+
 fn list_files(options: &Options) -> Result<u8, Failure> {
     let names = unit::all_names();
     let rows: Vec<_> = names
@@ -370,6 +436,12 @@ fn show_properties(units: &[Value], options: &Options) {
             println!();
         }
         let number = |name: &str| unit[name].as_u64().unwrap_or(0).to_string();
+        let limit = |name: &str| {
+            unit[name]
+                .as_u64()
+                .map_or("infinity".into(), |it| it.to_string())
+        };
+        let moment = |name: &str| unit[name].as_i64().map_or(String::new(), date);
         let own = |name: &str| text(unit, name).to_owned();
         let since = unit["since"]
             .as_i64()
@@ -388,6 +460,13 @@ fn show_properties(units: &[Value], options: &Options) {
             ("NRestarts", number("restarts")),
             ("TasksCurrent", number("tasks")),
             ("MemoryCurrent", number("memory")),
+            ("MemoryPeak", number("memory_peak")),
+            ("MemoryMax", limit("most_memory")),
+            ("TasksMax", limit("most_tasks")),
+            ("CPUUsageNSec", number("cpu_nanos")),
+            ("Triggers", own("target")),
+            ("NextElapseUSecRealtime", moment("next")),
+            ("LastTriggerUSec", moment("last")),
             ("ActiveEnterTimestamp", since.map_or(String::new(), date)),
         ];
         for (name, value) in all {
@@ -457,7 +536,8 @@ fn enable(options: &Options, name: &str, is_on: bool) -> Result<(), Failure> {
     let unit =
         Unit::load(name).map_err(|text| failure(format!("Failed to enable unit: {text}")))?;
     // There is one state of the system with services, whatever a unit calls it.
-    let wanted = own.join(WANTED).join(name);
+    // Timers have a place of their own, as with systemd.
+    let wanted = own.join(wanted_place(name)).join(name);
     let aliases = unit
         .aliases
         .iter()
@@ -470,7 +550,7 @@ fn enable(options: &Options, name: &str, is_on: bool) -> Result<(), Failure> {
             .filter(|alias| alias.is_symlink())
             .try_for_each(|alias| unlink(options, &alias))?;
         // One that belongs to the system starts from there, too.
-        let given = Path::new(PLACES[2]).join(WANTED).join(name);
+        let given = Path::new(PLACES[2]).join(wanted_place(name)).join(name);
         return if given.is_symlink() {
             unlink(options, &given)
         } else {
@@ -595,6 +675,7 @@ fn systemctl(options: &Options) -> Result<u8, Failure> {
     };
     match verb {
         "list-units" => list_units(options),
+        "list-timers" => list_timers(options),
         "list-unit-files" => list_files(options),
         "status" if names.is_empty() => {
             let failed = ask(&json!({"verb": "status"}))?;
@@ -789,6 +870,41 @@ fn service(words: &[String]) -> Result<u8, Failure> {
     }
 }
 
+fn cannot_read(err: io::Error) -> Failure {
+    match err.kind() {
+        ErrorKind::PermissionDenied => {
+            failure("only root and the group 'adm' can read the journal")
+        }
+        _ => failure(format!("{}: {}", journal::PLACE, describe(&err))),
+    }
+}
+
+/// The starts of the system that the journal knows, with the times of their first and last lines.
+fn boots() -> Result<Vec<(String, i64, i64)>, Failure> {
+    let mut found: Vec<(String, i64, i64)> = Vec::new();
+    let take = |entry: Value| {
+        let time = (entry["time"].as_u64().unwrap_or(0) / 1_000_000) as i64;
+        let boot = text(&entry, "boot");
+        match found.last_mut().filter(|last| last.0 == boot) {
+            Some(last) => last.2 = time,
+            None => found.push((boot.to_owned(), time, time)),
+        }
+    };
+    Reader::open(take).map_err(cannot_read)?;
+    Ok(found)
+}
+
+fn list_boots() -> Result<u8, Failure> {
+    let boots = boots()?;
+    println!("IDX BOOT ID                          FIRST ENTRY                 LAST ENTRY");
+    for (index, (boot, first, last)) in boots.iter().enumerate() {
+        let index = index as i64 + 1 - boots.len() as i64;
+        let boot = boot.replace('-', "");
+        println!("{index:>3} {boot} {} {}", date(*first), date(*last));
+    }
+    Ok(0)
+}
+
 fn journalctl(options: &Options) -> Result<u8, Failure> {
     if let Some(word) = options.found.rest.first() {
         return Err(failure(format!(
@@ -825,6 +941,17 @@ fn journalctl(options: &Options) -> Result<u8, Failure> {
             .map(|number| number as u64)
             .ok_or_else(|| failure(format!("Unknown log level {name}")))
     });
+    if options.has('B') {
+        return list_boots();
+    }
+    let boot = match options.get('b') {
+        None => options.has('b').then(journal::boot),
+        Some(which) => Some(journal::boot_of(&which, &boots()?).ok_or_else(|| {
+            failure(format!(
+                "Data from the specified boot ({which}) is not available."
+            ))
+        })?),
+    };
     let filter = Filter {
         units: options
             .all('u')
@@ -832,7 +959,7 @@ fn journalctl(options: &Options) -> Result<u8, Failure> {
             .map(|name| whole_name(name))
             .collect(),
         name: options.get('t'),
-        boot: options.has('b').then(journal::boot),
+        boot,
         since: moment('S')?,
         until: moment('U')?,
         priority: priority.transpose()?,
@@ -857,12 +984,7 @@ fn journalctl(options: &Options) -> Result<u8, Failure> {
             }
         }
     });
-    let mut reader = opened.map_err(|err| match err.kind() {
-        ErrorKind::PermissionDenied => {
-            failure("only root and the group 'adm' can read the journal")
-        }
-        _ => failure(format!("{}: {}", journal::PLACE, describe(&err))),
-    })?;
+    let mut reader = opened.map_err(cannot_read)?;
     if options.has('r') {
         lines = lines.into_iter().rev().collect();
     }
@@ -977,6 +1099,7 @@ const OF_JOURNALCTL: Known = Known {
         ("boot=?", 'b'),
         ("catalog", 'x'),
         ("dmesg", 'k'),
+        ("list-boots", 'B'),
         ("follow", 'f'),
         ("full", 'l'),
         ("grep=", 'g'),
@@ -1011,21 +1134,23 @@ const OF_LOGGER: Known = Known {
     stops_early: true,
 };
 
-/// `-n 20`, whose value getopt would only see without the space.
+/// `-n 20` and `-b -1`, whose values getopt would only see without the space.
 fn join_count(arguments: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     let mut result: Vec<Vec<u8>> = Vec::new();
     for argument in arguments {
-        let is_count =
-            argument == b"all" || !argument.is_empty() && argument.iter().all(u8::is_ascii_digit);
+        let is_number = |text: &[u8]| !text.is_empty() && text.iter().all(u8::is_ascii_digit);
+        let belongs_to = |last: &Vec<u8>| {
+            let is_short = last.starts_with(b"-") && !last.starts_with(b"--");
+            let number = argument.strip_prefix(b"-").unwrap_or(&argument);
+            is_short
+                && match last.last() {
+                    Some(b'n') => argument == b"all" || is_number(&argument),
+                    Some(b'b') => is_number(number),
+                    _ => false,
+                }
+        };
         match result.last_mut() {
-            Some(last)
-                if is_count
-                    && last.starts_with(b"-")
-                    && !last.starts_with(b"--")
-                    && last.ends_with(b"n") =>
-            {
-                last.extend(argument)
-            }
+            Some(last) if belongs_to(last) => last.extend(argument),
             _ => result.push(argument),
         }
     }
@@ -1078,7 +1203,7 @@ fn main() -> ExitCode {
             }
             match name.as_str() {
                 "journalctl" if options.has('h') => {
-                    println!("usage: journalctl [-u UNIT] [-t NAME] [-n LINES] [-f] [-r] [-b] [-p PRIORITY] [-g TEXT]\n                  [-S SINCE] [-U UNTIL] [-o short|short-iso|cat|json] [--no-pager]");
+                    println!("usage: journalctl [-u UNIT] [-t NAME] [-n LINES] [-f] [-r] [-b [-1]] [-p PRIORITY] [-g TEXT]\n                  [-S SINCE] [-U UNTIL] [-o short|short-iso|cat|json] [--no-pager]\n       journalctl --list-boots");
                     Ok(0)
                 }
                 "logger" if options.has('h') => {

@@ -76,6 +76,7 @@ pub const ENTRIES: &[Entry] = &[
             "nodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tsysfs\nnodev\tefivarfs\n\text2\n",
         )
     }),
+    Entry::text("", "interrupts", crate::arch::x86_64::interrupts::describe),
     Entry::text("", "loadavg", loadavg),
     Entry::text("", "mapped", crate::storage::encrypted::describe),
     Entry::text("", "meminfo", meminfo),
@@ -311,26 +312,30 @@ fn stat() -> String {
     let uptime = crate::time::uptime_nanos();
     let ticks = |nanos: u64| nanos / NANOS_PER_TICK;
     let mut lines = String::new();
-    let (mut busy, mut idle, mut switches) = (0, 0, 0);
+    let (mut user, mut system, mut idle, mut switches) = (0, 0, 0, 0);
     for cpu in sched::cpu_use() {
         let own_idle = uptime.saturating_sub(cpu.busy);
-        busy += cpu.busy;
+        let own_user = cpu.busy.saturating_sub(cpu.system);
+        user += own_user;
+        system += cpu.system;
         idle += own_idle;
         switches += cpu.switches;
-        let (own_busy, own_idle) = (ticks(cpu.busy), ticks(own_idle));
+        let (own_user, own_idle) = (ticks(own_user), ticks(own_idle));
+        let own_system = ticks(cpu.system);
         let _ = writeln!(
             lines,
-            "cpu{} {own_busy} 0 0 {own_idle} 0 0 0 0 0 0",
+            "cpu{} {own_user} 0 {own_system} {own_idle} 0 0 0 0 0 0",
             cpu.index
         );
     }
     let started = crate::time::now_nanos().saturating_sub(uptime) / 1_000_000_000;
     format!(
-        "cpu  {} 0 0 {} 0 0 0 0 0 0\n{lines}intr {}\nctxt {switches}\nbtime {started}\n\
+        "cpu  {} 0 {} {} 0 0 0 0 0 0\n{lines}intr {}\nctxt {switches}\nbtime {started}\n\
          processes {}\nprocs_running {}\nprocs_blocked 0\n",
-        ticks(busy),
+        ticks(user),
+        ticks(system),
         ticks(idle),
-        crate::arch::x86_64::idt::interrupt_count(),
+        crate::arch::x86_64::interrupts::count(),
         process::last_id(),
         sched::running()
     )

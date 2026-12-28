@@ -1,10 +1,12 @@
 [Unit]
-Description=Looks for updates once a day
+Description=Looks for updates
+# What is only tried from a stick gets none.
+ConditionKernelCommandLine=!ristux.mode=live
 
 [Service]
-ExecStart=/bin/pkg watch
-Restart=always
-RestartSec=600
-
-[Install]
-WantedBy=multi-user.target
+Type=oneshot
+ExecStart=/bin/pkg check
+# There may be no network yet.
+Restart=on-failure
+RestartSec=1h
+Nice=10

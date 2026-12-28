@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     process::{FoundThread, ThreadSelector},
-    sched::{self, Parameters, Policy, ROUND_ROBIN_SLICE, SLICE},
+    sched::{self, CpuTime, Parameters, Policy, ROUND_ROBIN_SLICE, SLICE},
     time::NANOS,
 };
 
@@ -384,21 +384,23 @@ pub(super) fn getrusage(who: i32, addr: usize) -> Result<u64, i64> {
     const RUSAGE_SELF: i32 = 0;
     const RUSAGE_THREAD: i32 = 1;
 
-    let nanos = match who {
+    let time = match who {
         RUSAGE_SELF => process::cpu_times().own,
         RUSAGE_CHILDREN => process::cpu_times().children,
-        RUSAGE_THREAD => sched::current().map_or(0, sched::runtime),
+        RUSAGE_THREAD => sched::current().map(sched::time_of).unwrap_or_default(),
         _ => return Err(EINVAL),
     };
-    uaccess::write_bytes(addr, &usage(nanos))?;
+    uaccess::write_bytes(addr, &usage(time))?;
     Ok(0)
 }
 
 /// `struct rusage` for this time on a CPU.
-pub(super) fn usage(nanos: u64) -> [u8; RUSAGE_SIZE] {
+pub(super) fn usage(time: CpuTime) -> [u8; RUSAGE_SIZE] {
     let mut out = [0; RUSAGE_SIZE];
-    out[..8].copy_from_slice(&(nanos / NANOS).to_le_bytes());
-    out[8..16].copy_from_slice(&(nanos % NANOS / 1000).to_le_bytes());
+    for (place, nanos) in [(0, time.user()), (16, time.system)] {
+        out[place..place + 8].copy_from_slice(&(nanos / NANOS).to_le_bytes());
+        out[place + 8..place + 16].copy_from_slice(&(nanos % NANOS / 1000).to_le_bytes());
+    }
     out
 }
 
@@ -409,8 +411,15 @@ pub(super) fn times(buffer: usize) -> Result<u64, i64> {
     if buffer != 0 {
         let times = process::cpu_times();
         let mut out = [0; 32];
-        out[..8].copy_from_slice(&ticks(times.own).to_le_bytes());
-        out[16..24].copy_from_slice(&ticks(times.children).to_le_bytes());
+        let numbers = [
+            times.own.user(),
+            times.own.system,
+            times.children.user(),
+            times.children.system,
+        ];
+        for (place, nanos) in out.chunks_exact_mut(8).zip(numbers) {
+            place.copy_from_slice(&ticks(nanos).to_le_bytes());
+        }
         uaccess::write_bytes(buffer, &out)?;
     }
     Ok(ticks(crate::time::uptime_nanos()))

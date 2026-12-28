@@ -36,7 +36,7 @@ sudo pkg rollback     # go back to the version before, with the next start
 pkg versions
 ```
 
-`updates.service` looks once a day with `pkg check`, which also asks for newer packages of the
+`updates.timer` looks once a day with `pkg check`, which also asks for newer packages of the
 systems for Linux, above all Firefox (`linux outdated`). What it finds is in `/run/updates`. A login
 shows it, and the desktop has a message. Nothing is installed without somebody who wants it.
 

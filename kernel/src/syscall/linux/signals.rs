@@ -711,7 +711,7 @@ pub(super) fn tgkill(pid: Option<i32>, tid: i32, signal: u64) -> Result<u64, i64
     Ok(0)
 }
 
-fn parse_signal(number: u64) -> Result<Option<Signal>, i64> {
+pub(super) fn parse_signal(number: u64) -> Result<Option<Signal>, i64> {
     match u8::try_from(number).map_err(|_| EINVAL)? {
         0 => Ok(None),
         number => Ok(Some(Signal::from_number(number).ok_or(EINVAL)?)),

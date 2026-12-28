@@ -279,7 +279,7 @@ fn find_mouse() -> Option<u8> {
 }
 
 fn start_mouse(kind: u8) -> Option<()> {
-    let vector = interrupts::register(interrupt)?;
+    let vector = interrupts::register(interrupt, interrupts::Owner::Named("mouse"))?;
     if !apic::route_isa_irq(MOUSE_IRQ, vector) {
         interrupts::unregister(vector);
         return None;

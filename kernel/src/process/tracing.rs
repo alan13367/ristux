@@ -306,7 +306,7 @@ impl ProcessTable {
     ) -> (bool, Option<ChildChange>) {
         let mut watches = false;
         for process in &mut self.processes {
-            let (uid, runtime) = (process.credentials.uid, process.total_runtime());
+            let (uid, runtime) = (process.credentials.uid, process.total_time());
             let is_in_group =
                 matches!(selector, WaitSelector::ProcessGroup(group) if group == process.pgrp);
             for thread in &mut process.threads {
@@ -746,7 +746,7 @@ fn stop(
         if process.must_end() {
             return None;
         }
-        let (uid, runtime) = (process.credentials.uid, process.total_runtime());
+        let (uid, runtime) = (process.credentials.uid, process.total_time());
         let entry = process.threads.iter_mut().find(|entry| entry.tid == tid)?;
         let trace = entry.trace.as_mut().filter(|trace| !trace.is_over)?;
         trace.stop = Some(Stop {
@@ -977,6 +977,6 @@ pub(super) fn end_of(process: &Process, tid: Pid, status: i32) -> ChildChange {
         pid: tid,
         uid: process.credentials.uid,
         status,
-        runtime: process.total_runtime(),
+        runtime: process.total_time(),
     }
 }

@@ -130,13 +130,16 @@ is better than any window. `screen do TASK` lets a model from `models` do a smal
 
 `systemctl` and `journalctl` work with the unit files of systemd in `/etc/systemd/system`. The
 usual settings of `[Service]` are there; others, such as `ProtectSystem`, are named as warnings in
-`systemctl status`. There are no timers, sockets, or services of single users, and `Type=forking` does
-not work. For work at fixed times, there is `crontab -e`, whose output is in `journalctl -u cron`. Everybody can look, but only root can change something.
+`systemctl status`. `MemoryMax=`, `TasksMax=`, and `AllowedCPUs=` limit all of its
+processes together. There are no sockets or services of single users, and `Type=forking` does not work. For work at
+fixed times, there are `.timer` units (`systemctl list-timers`), and `crontab -e`, whose output is in
+`journalctl -u cron`. Everybody can look, but only root can change something.
 
 ```sh
 systemctl status models            # what runs, with its last messages
 sudo systemctl enable --now web    # now, and with every start of the system
 journalctl -u web -n 50 --no-pager
+journalctl -b -1 -n 50 --no-pager  # the end of the start before this one
 ```
 
 ## Language models

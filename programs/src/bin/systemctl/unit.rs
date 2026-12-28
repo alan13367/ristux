@@ -7,14 +7,18 @@ use std::{
     time::Duration,
 };
 
+use crate::calendar::Calendar;
+
 /// Where they are, the most important place first.
 pub const PLACES: [&str; 3] = [
     "/etc/systemd/system",
     "/run/systemd/system",
     "/usr/lib/systemd/system",
 ];
-/// What starts with the system is linked here.
-pub const WANTED: &str = "multi-user.target.wants";
+/// What starts with the system is linked in one of these.
+const WANTED: [&str; 2] = ["multi-user.target.wants", "timers.target.wants"];
+/// How long a service may take to end, if it does not say so.
+const STOP_TIME: Duration = Duration::from_secs(90);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Kind {
@@ -55,6 +59,24 @@ pub struct Line {
     pub may_fail: bool,
 }
 
+/// When a timer runs out.
+#[derive(Clone, Debug, Default)]
+pub struct Timing {
+    /// After the start of the computer.
+    pub after_boot: Vec<Duration>,
+    /// After the start of the timer.
+    pub after_begin: Vec<Duration>,
+    /// After its unit was started and has ended the last time.
+    pub after_start: Vec<Duration>,
+    pub after_end: Vec<Duration>,
+    pub dates: Vec<Calendar>,
+    /// Counts the time when the computer was off.
+    pub is_persistent: bool,
+    /// Up to so much later, at random.
+    pub delay: Duration,
+    pub target: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Unit {
     pub name: String,
@@ -68,8 +90,12 @@ pub struct Unit {
     pub wants: Vec<String>,
     /// Those without which it does not start.
     pub requires: Vec<String>,
+    /// Those that take it with them when they stop.
+    pub part_of: Vec<String>,
     /// Paths that must exist, or must not after a `!`.
     pub conditions: Vec<String>,
+    /// Words on the command line of the kernel, in the same way.
+    pub boot_conditions: Vec<String>,
     pub kind: Kind,
     pub start: Vec<Line>,
     pub before_start: Vec<Line>,
@@ -80,7 +106,7 @@ pub struct Unit {
     pub restart: Restart,
     pub restart_pause: Duration,
     pub start_time: Option<Duration>,
-    pub stop_time: Duration,
+    pub stop_time: Option<Duration>,
     pub kill: Kill,
     pub signal: i32,
     pub user: Option<String>,
@@ -98,8 +124,18 @@ pub struct Unit {
     /// Those after which it is not started again.
     pub last_statuses: Vec<i32>,
     pub mask: Option<u32>,
+    pub nice: Option<i32>,
+    /// In bytes, for all of its programs together.
+    pub most_memory: Option<u64>,
+    /// Processes and threads.
+    pub most_tasks: Option<u64>,
+    /// As bits.
+    pub cpus: Option<u64>,
+    /// Limits for each process, with their numbers. Nothing stands for no limit.
+    pub limits: Vec<(i32, Option<u64>)>,
     pub most_starts: usize,
     pub starts_within: Duration,
+    pub timer: Timing,
     /// The places that link to it when it is enabled.
     pub wanted_by: Vec<String>,
     pub aliases: Vec<String>,
@@ -172,6 +208,52 @@ pub fn time(text: &str) -> Option<Duration> {
         rest = rest[end..].trim_start();
     }
     Duration::try_from_secs_f64(total).ok()
+}
+
+/// A size such as `512M`, or a part of something such as `20%`. Nothing stands for no limit.
+fn limit(text: &str, all: impl Fn() -> Option<u64>) -> Option<Option<u64>> {
+    if text == "infinity" {
+        return Some(None);
+    }
+    if let Some(part) = text.strip_suffix('%') {
+        let part: f64 = part
+            .parse()
+            .ok()
+            .filter(|part| (0.0..=100.0).contains(part))?;
+        return Some(Some((all()? as f64 * part / 100.0) as u64));
+    }
+    let end = text.find(|letter: char| !letter.is_ascii_digit() && letter != '.');
+    let (number, unit) = text.split_at(end.unwrap_or(text.len()));
+    let unit: u64 = match unit {
+        "" | "B" => 1,
+        "K" => 1 << 10,
+        "M" => 1 << 20,
+        "G" => 1 << 30,
+        "T" => 1 << 40,
+        _ => return None,
+    };
+    let number: f64 = number.parse().ok()?;
+    Some(Some((number * unit as f64) as u64))
+}
+
+fn all_memory() -> Option<u64> {
+    let numbers = ristux_programs::processes::numbers_in("/proc/meminfo").ok()?;
+    numbers.get("MemTotal").map(|size| size * 1024)
+}
+
+/// Processors such as `0-3 5`, as bits.
+fn processors(text: &str) -> Option<u64> {
+    let mut found = 0;
+    let words = text.split(|letter: char| letter == ',' || letter.is_whitespace());
+    for word in words.filter(|word| !word.is_empty()) {
+        let (first, last) = word.split_once('-').unwrap_or((word, word));
+        let (first, last): (u32, u32) = (first.parse().ok()?, last.parse().ok()?);
+        if first > last || last > 63 {
+            return None;
+        }
+        (first..=last).for_each(|cpu| found |= 1 << cpu);
+    }
+    (found != 0).then_some(found)
 }
 
 fn truth(text: &str) -> Option<bool> {
@@ -257,22 +339,33 @@ pub fn all_names() -> Vec<String> {
         .flatten()
         .flatten()
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| name.ends_with(".service"))
+        .filter(|name| is_known_kind(name))
         .collect();
     names.sort();
     names.dedup();
     names
 }
 
+/// The kinds of units that do something here.
+fn is_known_kind(name: &str) -> bool {
+    name.ends_with(".service") || name.ends_with(".timer")
+}
+
+/// Where the link to a unit is that starts with the system.
+pub fn wanted_place(name: &str) -> &'static str {
+    WANTED[usize::from(name.ends_with(".timer"))]
+}
+
 /// Those that start with the system.
 pub fn enabled() -> Vec<String> {
     let mut names: Vec<_> = PLACES
         .iter()
-        .filter_map(|place| fs::read_dir(Path::new(place).join(WANTED)).ok())
+        .flat_map(|place| WANTED.map(|wanted| Path::new(place).join(wanted)))
+        .filter_map(|place| fs::read_dir(place).ok())
         .flatten()
         .flatten()
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| name.ends_with(".service") && is_name(name))
+        .filter(|name| is_known_kind(name) && is_name(name))
         .collect();
     names.sort();
     names.dedup();
@@ -281,16 +374,38 @@ pub fn enabled() -> Vec<String> {
 
 /// `enabled`, `disabled`, `static`, or `masked`.
 pub fn file_state(name: &str) -> Option<&'static str> {
+    file_state_among(name, &enabled())
+}
+
+/// The same for somebody who knows what starts with the system.
+pub fn file_state_among(name: &str, enabled: &[String]) -> Option<&'static str> {
     let (path, _) = find(name)?;
     if fs::read_link(&path).is_ok_and(|target| target == Path::new("/dev/null")) {
         return Some("masked");
     }
-    if enabled().iter().any(|enabled| enabled == name) {
+    if enabled.iter().any(|enabled| enabled == name) {
         return Some("enabled");
     }
     let unit = Unit::load(name).ok()?;
     let has_place = !unit.wanted_by.is_empty() || !unit.aliases.is_empty();
     Some(if has_place { "disabled" } else { "static" })
+}
+
+/// Adds to a list, which an empty value clears.
+fn add<T>(
+    list: &mut Vec<T>,
+    value: &str,
+    read: impl Fn() -> Result<T, String>,
+) -> Result<(), String> {
+    match value {
+        "" => list.clear(),
+        _ => list.push(read()?),
+    }
+    Ok(())
+}
+
+fn span_of(text: &str) -> Option<u64> {
+    time(text).map(|time| time.as_secs())
 }
 
 impl Unit {
@@ -305,7 +420,6 @@ impl Unit {
             output: "journal".into(),
             errors: "inherit".into(),
             restart_pause: Duration::from_millis(100),
-            stop_time: Duration::from_secs(90),
             signal: libc::SIGTERM,
             most_starts: 5,
             starts_within: Duration::from_secs(10),
@@ -323,6 +437,16 @@ impl Unit {
             unit.description = unit.name.clone();
         }
         Ok(unit)
+    }
+
+    /// How long it may take to end. When the computer is turned off, somebody waits for that.
+    pub fn stop_time(&self, is_last: bool) -> Duration {
+        /// The same for those that do not say how much they need.
+        const LAST: Duration = Duration::from_secs(10);
+        match is_last {
+            true => self.stop_time.unwrap_or(LAST).min(STOP_TIME),
+            false => self.stop_time.unwrap_or(STOP_TIME),
+        }
     }
 
     /// Takes the settings of a file. Later ones replace earlier ones, or are added to lists.
@@ -433,13 +557,18 @@ impl Unit {
                 "" => self.conditions.clear(),
                 _ => self.conditions.push(value.to_owned()),
             },
+            ("Unit", "ConditionKernelCommandLine") => match value {
+                "" => self.boot_conditions.clear(),
+                _ => self.boot_conditions.push(value.to_owned()),
+            },
+            ("Unit", "PartOf") => list(&mut self.part_of),
             ("Unit" | "Service", "StartLimitBurst") => {
                 self.most_starts = value.parse().map_err(|_| wrong())?
             }
             ("Unit" | "Service", "StartLimitIntervalSec" | "StartLimitInterval") => {
                 self.starts_within = span()?
             }
-            ("Unit", "Documentation" | "DefaultDependencies" | "PartOf" | "Conflicts") => {}
+            ("Unit", "Documentation" | "DefaultDependencies" | "Conflicts") => {}
             ("Service", "Type") => {
                 self.kind = match value {
                     "simple" | "exec" | "idle" => Kind::Simple,
@@ -475,9 +604,9 @@ impl Unit {
             }
             ("Service", "RestartSec") => self.restart_pause = span()?,
             ("Service", "TimeoutStartSec") => self.start_time = Some(span()?),
-            ("Service", "TimeoutStopSec") => self.stop_time = span()?,
+            ("Service", "TimeoutStopSec") => self.stop_time = Some(span()?),
             ("Service", "TimeoutSec") => {
-                (self.start_time, self.stop_time) = (Some(span()?), span()?)
+                (self.start_time, self.stop_time) = (Some(span()?), Some(span()?))
             }
             ("Service", "KillMode") => {
                 self.kill = match value {
@@ -518,7 +647,64 @@ impl Unit {
             ("Service", "UMask") => {
                 self.mask = Some(u32::from_str_radix(value, 8).map_err(|_| wrong())?)
             }
+            ("Service", "Nice") => {
+                let nice = value.parse().ok().filter(|nice| (-20..=19).contains(nice));
+                self.nice = Some(nice.ok_or_else(wrong)?);
+            }
+            ("Service", "MemoryMax" | "MemoryLimit") => {
+                self.most_memory = limit(value, all_memory).ok_or_else(wrong)?
+            }
+            ("Service", "TasksMax") => {
+                /// So many processes can exist, by the numbers of Linux.
+                const ALL: u64 = 32768;
+                self.most_tasks = limit(value, || Some(ALL)).ok_or_else(wrong)?
+            }
+            ("Service", "AllowedCPUs" | "CPUAffinity") => {
+                self.cpus = match value {
+                    "" => None,
+                    _ => Some(processors(value).ok_or_else(wrong)?),
+                }
+            }
+            (
+                "Service",
+                "LimitCPU" | "LimitFSIZE" | "LimitDATA" | "LimitSTACK" | "LimitCORE"
+                | "LimitNOFILE" | "LimitAS" | "LimitNPROC" | "LimitMEMLOCK",
+            ) => {
+                let what = match key {
+                    "LimitCPU" => libc::RLIMIT_CPU,
+                    "LimitFSIZE" => libc::RLIMIT_FSIZE,
+                    "LimitDATA" => libc::RLIMIT_DATA,
+                    "LimitSTACK" => libc::RLIMIT_STACK,
+                    "LimitCORE" => libc::RLIMIT_CORE,
+                    "LimitNOFILE" => libc::RLIMIT_NOFILE,
+                    "LimitAS" => libc::RLIMIT_AS,
+                    "LimitNPROC" => libc::RLIMIT_NPROC,
+                    _ => libc::RLIMIT_MEMLOCK,
+                } as i32;
+                // The first one of two is only what programs begin with.
+                let value = value.rsplit(':').next().unwrap_or_default();
+                let most = match key {
+                    "LimitCPU" if value != "infinity" => Some(span_of(value).ok_or_else(wrong)?),
+                    _ => limit(value, || None).ok_or_else(wrong)?,
+                };
+                self.limits.retain(|(own, _)| *own != what);
+                self.limits.push((what, most));
+            }
             ("Service", "SyslogIdentifier" | "StandardInput" | "PIDFile") => {}
+            ("Timer", "OnBootSec" | "OnStartupSec") => {
+                add(&mut self.timer.after_boot, value, span)?
+            }
+            ("Timer", "OnActiveSec") => add(&mut self.timer.after_begin, value, span)?,
+            ("Timer", "OnUnitActiveSec") => add(&mut self.timer.after_start, value, span)?,
+            ("Timer", "OnUnitInactiveSec") => add(&mut self.timer.after_end, value, span)?,
+            ("Timer", "OnCalendar") => add(&mut self.timer.dates, value, || {
+                Calendar::read(value).ok_or_else(wrong)
+            })?,
+            ("Timer", "Persistent") => self.timer.is_persistent = truth(value).ok_or_else(wrong)?,
+            ("Timer", "RandomizedDelaySec") => self.timer.delay = span()?,
+            ("Timer", "Unit") => self.timer.target = text().map(|name| with_kind(&name)),
+            // Timers are always exact here, which costs nothing.
+            ("Timer", "AccuracySec" | "RemainAfterElapse") => {}
             ("Install", "WantedBy" | "RequiredBy") => list(&mut self.wanted_by),
             ("Install", "Alias") => list(&mut self.aliases),
             ("Install", _) => {}
@@ -576,6 +762,45 @@ mod tests {
         assert_eq!(unit.start.len(), 1);
         assert_eq!(unit.start[0].words, ["/bin/b"]);
         assert_eq!(unit.problems.len(), 1);
+    }
+
+    #[test]
+    fn limits_are_read() {
+        let unit = read(
+            "[Service]\nMemoryMax=1.5G\nTasksMax=10%\nAllowedCPUs=0-2,5 7\nNice=-5\n\
+             LimitNOFILE=1024:65536\nLimitCORE=infinity\nLimitCPU=1min\n",
+        );
+        assert_eq!(unit.most_memory, Some(3 << 29));
+        assert_eq!(
+            (unit.most_tasks, unit.cpus),
+            (Some(3276), Some(0b1010_0111))
+        );
+        let expected = [
+            (libc::RLIMIT_NOFILE as i32, Some(65536)),
+            (libc::RLIMIT_CORE as i32, None),
+            (libc::RLIMIT_CPU as i32, Some(60)),
+        ];
+        assert_eq!((unit.nice, &unit.limits[..]), (Some(-5), &expected[..]));
+        assert!(unit.problems.is_empty(), "{:?}", unit.problems);
+        let unit = read("[Service]\nMemoryMax=infinity\nTasksMax=many\nAllowedCPUs=3-1\nNice=20");
+        assert_eq!((unit.most_memory, unit.problems.len()), (None, 3));
+        assert_eq!(unit.stop_time(false), Duration::from_secs(90));
+        assert_eq!(unit.stop_time(true), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn timers_are_read() {
+        let unit = read(
+            "[Timer]\nOnBootSec=2min\nOnUnitActiveSec=1h\nOnUnitActiveSec=\nOnUnitActiveSec=1d\n\
+             OnCalendar=Mon 8:00\nOnCalendar=sometimes\nPersistent=yes\nUnit=other\n",
+        );
+        let timer = &unit.timer;
+        assert_eq!(timer.after_boot, [Duration::from_secs(120)]);
+        assert_eq!(timer.after_start, [Duration::from_secs(86400)]);
+        assert!(timer.is_persistent && timer.dates.len() == 1);
+        assert_eq!(timer.target.as_deref(), Some("other.service"));
+        assert_eq!(unit.problems, ["OnCalendar: 'sometimes' is not known"]);
+        assert_eq!(wanted_place("a.timer"), "timers.target.wants");
     }
 
     #[test]

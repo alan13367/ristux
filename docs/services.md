@@ -2,7 +2,7 @@
 
 `init` starts one program for everything that runs in the background:
 `systemctl --manager` (`programs/src/bin/systemctl`). When it crashes, `init` starts it
-again, and it ends what the last one had started before it begins anew.
+again, and what the last one had started has ended by then.
 
 It is not systemd, but it has the files, commands, and messages of systemd, because
 people, packages, and coding agents know those already:
@@ -14,14 +14,77 @@ people, packages, and coding agents know those already:
   `systemctl enable`. `After=` and `Before=` give the order. Other targets count as reached.
 - **What is not supported is said.** A setting that has no effect here, above all one that
   should protect something, is a warning in the journal and in `systemctl status`.
-- **The processes of a service** are those in the session of its first process, and what
-  they start. A process that begins a session of its own and loses its parent is not found
-  any more; there are no groups of processes in the kernel for this yet.
+- **The processes of a service** are all that it has started, also those that begin a session of
+  their own and lose their parent. Each run of a service is a group in the kernel (see
+  [abi.md](abi.md#groups)), which holds, counts, and limits them. When the manager crashes, the
+  kernel ends them, so nothing ever runs twice.
+
+## How it works
+
+The manager is one thread that sleeps until something happens: a program ends, says something, somebody
+asks, or a certain time comes. It never looks again and again, so services that have nothing to do cost
+nothing. `manager.rs` has this loop and the steps of each service, `program.rs` starts programs,
+`service.rs` says where a service is, `timer.rs` and `calendar.rs` are about time, and `unit.rs` reads
+the files. Nothing in the loop may wait for something else.
+
+- **At the start,** all services begin at the same time, except for those that `After=` or `Before=` put
+  behind another one, or `Requires=` lets fail with it. Circles are cut.
+- **At the end,** `init` asks the manager to stop, and only then ends all other programs. Services stop at
+  the same time, but whoever comes after another one at the start ends before it. `ExecStop=` and
+  `ExecStopPost=` run, while the network and the disks are still there. A service has 10 seconds for this, or
+  what `TimeoutStopSec=` says, up to 90. Whoever asks a second time to turn the computer off does not wait.
+- **Stopping one** also stops those that need it (`Requires=`, `BindsTo=`, `PartOf=`).
+
+On 28 December 2026, in QEMU with the five services of the image, this took the place of a manager with a
+thread for each service, which looked every 20 ms:
+
+| | Before | Now |
+| --- | --- | --- |
+| Threads of the manager | 11 | 1 |
+| Its memory | 1360 kB | 912 kB |
+| Its time on a processor in the first 16 to 18 s | 80 ms | 40 ms |
+| From the first service that has started to the last | 40 ms | 12 ms |
+| Processes only to wait for a time | `pkg watch`, 680 kB | none |
+
+## Limits
+
+| Setting | What it does |
+| --- | --- |
+| `MemoryMax=` | The most memory of all processes together, such as `512M` or `20%`. When they need more, the one with the most is ended, and the result is `oom-kill` |
+| `TasksMax=` | The most processes and threads |
+| `AllowedCPUs=` | The processors, such as `0-1` |
+| `Nice=` | How urgent it is |
+| `LimitNOFILE=`, `LimitCORE=`, and so on | The limits of each single process |
+
+`systemctl status` shows what a service uses now and has used at most. Memory is what belongs to it alone, without
+the parts of programs that all share. `CPUQuota=`, `CPUWeight=`, `MemoryHigh=`, and `IOWeight=` have no effect, and
+are named as warnings.
+
+## Timers
+
+A unit `NAME.timer` starts `NAME.service`, or what `Unit=` says. `systemctl enable` links it in
+`timers.target.wants`, and `systemctl list-timers` shows what comes next.
+
+- `OnBootSec=`, `OnStartupSec=`, `OnActiveSec=`, `OnUnitActiveSec=`, and `OnUnitInactiveSec=` count from the start of
+  the computer, of the timer, and of the service, and from its end.
+- `OnCalendar=` takes times such as `Mon..Fri 8:30`, `*-*-01 00:00`, `*:0/15`, `daily`, and with `UTC` at the
+  end. A time that the change of the clocks leaves out comes right after the gap, and one that comes twice counts
+  once. When somebody sets the clock, the kernel says so, and the manager looks again.
+- With `Persistent=yes`, what was missed while the computer was off runs after the start. When a timer ran last
+  is in `/var/lib/systemd/timers`.
+- `RandomizedDelaySec=` waits up to so much longer. Timers are always exact, so `AccuracySec=` changes nothing.
+- A timer waits while its service still runs, and the limit of five starts in ten seconds also counts for it.
+
+`updates.timer` looks for updates once a day. `cron` stays for tables of users.
+
+## The journal
 
 `/var/log/journal/journal.jsonl` has a line of JSON for each line that a service writes.
 After 16 MiB, a new file starts, and only the last old one stays. `journalctl` reads the
 files itself, so their permissions decide who can: root and the group `adm`. `logger` goes
-through the manager, which writes who it was.
+through the manager, which writes who it was. A program can write 10000 lines or 2 MiB in 30 seconds. What
+is more than that is left out, and a line says how much, so that one of them cannot push out what all others
+have said. `journalctl -b -1` shows the start of the system before this one, and `--list-boots` all of them.
 
 Everybody can ask the manager through `/run/services.sock` how services are, but only root can
 change something. Sandboxes do not get this socket, since the services run outside of
@@ -91,8 +154,9 @@ command says is in `journalctl -u cron`, unless `MAILTO` is empty.
 
 The scenario `cron` sets the clock to check this.
 
-Missing: timers, activation by sockets, `Type=notify` (it counts as `exec`) and
-`Type=forking`, services of single users, limits for memory and CPU, and running `ExecStop`
-when the computer is turned off.
+## What is missing
 
-`scripts/quick_fixture.sh services` checks all this.
+Activation by sockets, `Type=notify` (it counts as `exec`) and `Type=forking`, services of single users, and
+shares of the processors (`CPUQuota=`, `CPUWeight=`).
+
+`scripts/quick_fixture.sh services` checks all this, also with a restart of the system.

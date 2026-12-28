@@ -1228,7 +1228,10 @@ pub const CALLS: &[Call] = &[
         &[Directory, Path, Mode, AT_FLAGS],
     ),
     // Those that only Ristux has
-    giving(call(4096, NONE, "sandbox_create", "p", &[]), Gives::File),
+    giving(
+        call(4096, NONE, "sandbox_create", "p", &[Unsigned]),
+        Gives::File,
+    ),
     call(4097, NONE, "sandbox_limit", "p", &[File, Int, Long]),
     call(
         4098,
@@ -1250,6 +1253,14 @@ pub const CALLS: &[Call] = &[
     call(4106, NONE, "firewall", "n", &[Input(1), Unsigned]),
     call(4107, NONE, "encrypted_open", "", &[Pointer, Hex, Hex]),
     call(4108, NONE, "encrypted_close", "", &[Text]),
+    call(4109, NONE, "sandbox_signal", "ps", &[File, SignalNumber]),
+    call(
+        4110,
+        NONE,
+        "sandbox_members",
+        "p",
+        &[File, Pointer, Unsigned],
+    ),
 ];
 
 /// The place in `CALLS` of a call with this number.

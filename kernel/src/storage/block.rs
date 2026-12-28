@@ -520,6 +520,11 @@ impl Disk {
         self.is_gone.load(Ordering::Relaxed)
     }
 
+    /// Whether it is an image that came with the kernel.
+    pub fn is_in_memory(&self) -> bool {
+        self.bus == Bus::Memory
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.is_read_only.load(Ordering::Relaxed)
     }

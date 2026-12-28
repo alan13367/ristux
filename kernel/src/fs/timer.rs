@@ -35,6 +35,9 @@ struct State {
     is_announced: bool,
     /// Whether it runs out at a time of the wall clock, and not after a while.
     is_at_wall_time: bool,
+    /// Whether the readers want to hear when somebody sets the clock.
+    minds_changes: bool,
+    was_clock_set: bool,
 }
 
 impl State {
@@ -68,14 +71,22 @@ impl Timer {
     }
 
     /// Starts it, or turns it off if `next` is 0. Returns the time left and the
-    /// interval from before.
-    pub fn set(&self, next: u64, interval: u64, is_at_wall_time: bool) -> (u64, u64) {
+    /// interval from before. With `minds_changes`, `read` gives an error after the clock was set.
+    pub fn set(
+        &self,
+        next: u64,
+        interval: u64,
+        is_at_wall_time: bool,
+        minds_changes: bool,
+    ) -> (u64, u64) {
         let old = self.get();
         *self.state.lock() = State {
             next,
             interval,
             is_announced: false,
             is_at_wall_time,
+            minds_changes,
+            was_clock_set: false,
         };
         sched::notify(Event::Special(self.id));
         sched::notify(Event::Alarm);
@@ -101,6 +112,9 @@ impl Timer {
         let output = output.get_mut(..SIZE).ok_or(VfsError::Invalid)?;
         let count = {
             let mut state = self.state.lock();
+            if core::mem::take(&mut state.was_clock_set) {
+                return Err(VfsError::ClockSet);
+            }
             let count = state.count(uptime_nanos());
             if count == 0 {
                 return Err(VfsError::WouldBlock);
@@ -118,8 +132,9 @@ impl Timer {
     }
 
     pub fn poll(&self) -> PollReady {
+        let state = *self.state.lock();
         PollReady {
-            read: self.state.lock().count(uptime_nanos()) > 0,
+            read: state.was_clock_set || state.count(uptime_nanos()) > 0,
             ..PollReady::default()
         }
     }
@@ -156,6 +171,10 @@ pub fn move_wall_timers(earlier: i64) {
                 .saturating_add_signed(earlier.saturating_neg())
                 .max(1);
             state.is_announced = false;
+        }
+        if state.minds_changes {
+            state.was_clock_set = true;
+            sched::notify(Event::Special(timer.id));
         }
     }
     sched::notify(Event::Alarm);

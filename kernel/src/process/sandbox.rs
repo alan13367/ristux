@@ -3,23 +3,27 @@
 //! Whoever creates one has it as an open file, and sets it up from outside. Everything is
 //! over when nobody has that file any more. What it may use is in `security::sandbox`,
 //! and which files it sees in `fs`.
+//!
+//! A group is the same without any rules: it only counts, limits, and ends its programs. Root
+//! makes them, for services. They are always around sandboxes, and never inside of one.
 
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use super::{
-    Process, ProcessState, ProcessTable, current_sandbox, record, with_current, with_table,
+    Process, ProcessState, ProcessTable, current_credentials, record, with_current, with_table,
 };
 use crate::{
     fs::{self, File, PollReady, special::new_id},
     sched::{self, Event},
-    security::sandbox::{DEEPEST, SandboxId, UNLIMITED},
+    security::sandbox::{DEEPEST, Place, SandboxId, UNLIMITED},
     signal::Signal,
     sync::spinlock::SpinLock,
 };
 
 pub struct Sandbox {
     id: SandboxId,
+    is_group: bool,
     /// Also keeps that one from going.
     outer: Option<Arc<Sandbox>>,
     /// For the event that tells about its end.
@@ -45,6 +49,10 @@ pub struct Holder(Arc<Sandbox>);
 pub enum SandboxError {
     /// There are as many as the kernel can have, or too many inside of each other.
     TooMany,
+    /// Only root makes groups, and not in a sandbox.
+    NotRoot,
+    /// Groups have no rules.
+    IsGroup,
     /// Only a program directly outside may do this.
     NotOutside,
     IsOver,
@@ -71,6 +79,13 @@ impl Sandbox {
         core::iter::successors(Some(self), |inner| inner.outer.as_deref())
     }
 
+    /// The innermost one with rules.
+    fn fence(&self) -> Option<SandboxId> {
+        self.chain()
+            .find(|level| !level.is_group)
+            .map(|level| level.id)
+    }
+
     /// Those of these CPUs that a thread inside may use, or all that it may use if there are none.
     fn limited(&self, cpus: u64) -> u64 {
         let allowed = self.allowed_cpus();
@@ -90,7 +105,9 @@ impl Sandbox {
 /// Takes the lock of the file system, so it must not be dropped under a lock.
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        fs::remove_fence(self.id);
+        if !self.is_group {
+            fs::remove_fence(self.id);
+        }
         self.id.free();
     }
 }
@@ -102,18 +119,28 @@ impl Drop for Holder {
 }
 
 impl Holder {
-    /// A sandbox inside that of the current program.
-    pub fn new() -> Result<Self, SandboxError> {
+    /// A sandbox or a group inside that of the current program.
+    pub fn new(is_group: bool) -> Result<Self, SandboxError> {
+        // Its programs can be setuid, so nobody else may end or limit them.
+        if is_group && !current_credentials().may_administer() {
+            return Err(SandboxError::NotRoot);
+        }
         let outer = with_current(|process| process.sandbox.clone()).flatten();
-        let depth = outer.as_ref().map_or(0, |outer| outer.chain().count());
+        let depth = outer.as_ref().map_or(0, |outer| {
+            let same = outer.chain().filter(|level| level.is_group == is_group);
+            same.count()
+        });
         if depth >= DEEPEST {
             return Err(SandboxError::TooMany);
         }
         let outer_id = outer.as_ref().map(|outer| outer.id);
-        let id = SandboxId::new(outer_id).ok_or(SandboxError::TooMany)?;
-        fs::add_fence(id, outer_id);
+        let id = SandboxId::new(outer_id, is_group).ok_or(SandboxError::TooMany)?;
+        if !is_group {
+            fs::add_fence(id, outer.as_ref().and_then(|outer| outer.fence()));
+        }
         Ok(Self(Arc::new(Sandbox {
             id,
+            is_group,
             outer,
             event: new_id(),
             is_entered: AtomicBool::new(false),
@@ -129,11 +156,20 @@ impl Holder {
 
     /// Its number, for a program that is directly outside. Others must not change it.
     pub fn id(&self) -> Result<SandboxId, SandboxError> {
-        if current_sandbox() == self.0.outer.as_ref().map(|outer| outer.id) {
+        let own = with_current(|process| Some(process.sandbox.as_ref()?.id)).flatten();
+        if own == self.0.outer.as_ref().map(|outer| outer.id) {
             Ok(self.0.id)
         } else {
             Err(SandboxError::NotOutside)
         }
+    }
+
+    /// The same for what gives it rules.
+    pub fn fence(&self) -> Result<SandboxId, SandboxError> {
+        if self.0.is_group {
+            return Err(SandboxError::IsGroup);
+        }
+        self.id()
     }
 
     pub(super) fn sandbox(&self) -> Arc<Sandbox> {
@@ -170,7 +206,7 @@ impl Holder {
             table.check_room(&self.0, count as u64)?;
             self.0.is_entered.store(true, Relaxed);
             let process = table.get_mut(pid).ok_or(SandboxError::NotOutside)?;
-            process.credentials.sandbox = Some(id);
+            process.credentials.sandbox = self.0.fence();
             let threads = process.threads.iter().filter_map(|it| it.handle.clone());
             let threads: Vec<_> = threads.collect();
             // A setuid program could still have the rights of its owner.
@@ -205,6 +241,21 @@ impl Holder {
         self.0.notify_record();
     }
 
+    /// Gives a signal to all processes inside, also to those that are just being made.
+    pub fn signal(&self, signal: Signal) {
+        with_table(|table| {
+            let members: Vec<_> = table.living_in(self.0.id).map(|it| it.pid).collect();
+            for pid in members {
+                table.post(pid, signal);
+            }
+        });
+    }
+
+    /// The numbers of all processes inside.
+    pub fn members(&self) -> Vec<super::Pid> {
+        with_table(|table| table.living_in(self.0.id).map(|it| it.pid).collect())
+    }
+
     pub fn event(&self) -> Event {
         Event::Special(self.0.event)
     }
@@ -237,6 +288,12 @@ impl Holder {
     }
 }
 
+/// Where the memory of the current process counts.
+pub(super) fn current_place() -> Place {
+    let place = with_current(|process| Some(process.sandbox.as_ref()?.id.place()));
+    place.flatten().unwrap_or(0)
+}
+
 /// The CPUs that the sandbox of a process allows, as bits.
 pub fn sandbox_cpus(pid: super::Pid) -> u64 {
     let sandbox = with_table(|table| table.get(pid)?.sandbox.clone());
@@ -252,8 +309,8 @@ pub(super) fn has_ended(sandbox: &Sandbox) -> bool {
 
 impl Process {
     pub(super) fn is_in(&self, sandbox: SandboxId) -> bool {
-        let own = self.credentials.sandbox;
-        own.is_some_and(|own| own.is_within(sandbox))
+        let own = self.sandbox.as_ref();
+        own.is_some_and(|own| own.id.is_within(sandbox))
     }
 
     /// Whether programs in a sandbox know about this process.

@@ -32,7 +32,7 @@ desktop, the network, and the compiler. It was not installed there.
 | Desktop | Windows, panel, launcher, files, settings, terminal, disks, system monitor, calendar, clocks, notes, archives, software, and Firefox | [desktop.md](desktop.md) |
 | Coding | `rustc`, Cargo, Git, Python, and `tmux`; Node, `gcc`, and others through `linux` | [toolchain.md](toolchain.md) |
 | Agents | Yawl, sandboxes whose changes can be undone, a model service, approval of what needs root, and models that use the desktop when the user allows it | [agents.md](agents.md) |
-| Services | `systemctl`, `journalctl`, and SSH in both directions | [services.md](services.md), [ssh.md](ssh.md) |
+| Services | `systemctl` with timers and limits, `journalctl`, and SSH in both directions | [services.md](services.md), [ssh.md](ssh.md) |
 
 ## What is missing for general use
 
@@ -70,7 +70,7 @@ matters to some.
 | --- | --- | --- |
 | **No server for updates.** [Updates](updates.md) work, but only from a server of your own | Blocks | A place for the files, and the key that signs them |
 | No software to add, apart from programs for Linux | Hurts | Packages on that server. `pkg install` is there |
-| Timers for services, limits for them, stopping them in order | Later | See [services.md](services.md) |
+| Services that start when somebody connects, and shares of the processors for them | Later | See [services.md](services.md#what-is-missing) |
 
 ### Security
 
@@ -160,15 +160,15 @@ this order, because each part makes the next one easier to trust:
 
 General work, none of which needs new hardware:
 
-1. **Updates of microcode**, as a package with the files of Intel and AMD that the boot loader hands over.
-2. **Position-independent programs of our own,** and then a kernel that moves itself.
-3. **Timers and limits for services,** which `cron` and `sandbox` could share their parts with.
-4. **The network:** joining groups, then mDNS; HTTP/2 and proxies in `curl`; keep-alive and
+1. **Position-independent programs of our own,** and then a kernel that moves itself.
+2. **The network:** joining groups, then mDNS; HTTP/2 and proxies in `curl`; keep-alive and
    selective acknowledgements in TCP.
-5. **The desktop:** microphones for programs for Linux, scaling, input methods, and text from right to
+3. **The desktop:** microphones for programs for Linux, scaling, input methods, and text from right to
    left, together with the protocols of Wayland that they need (`text-input`, fractional scale,
    `xdg-activation`, `xdg-foreign`).
-6. **A debugger.** `ptrace` is there; whether the `gdb` of Linux runs with it has not been tried.
+4. **A debugger.** `ptrace` is there; whether the `gdb` of Linux runs with it has not been tried.
+5. **Updates of microcode**, as a package with the files of Intel and AMD that the boot loader hands over. QEMU
+   ignores them, so only the target can show whether this works.
 
 Known small faults:
 
@@ -176,11 +176,11 @@ Known small faults:
   `SHLVL` after `exec`, lengths of texts with `LC_ALL=C`, `GLOBIGNORE` with names that begin with a
   dot, and the output of `fg`.
 - `unlock` cannot use a TPM, and BitLocker is not known.
-- All time on a processor counts as time of the program (`user`), and none as time of the kernel (`sys`).
-- `/proc/interrupts` is missing, and `lspci` has no names for two devices of the N150 (`54e8`, `54c4`).
+- `lspci` has no names for two devices of the N150 (`54e8`, `54c4`).
 - The live system chooses the keyboard by the language. Somebody who reads Spanish on an American
   keyboard has to change it in the settings, or with `sudo loadkeys us`.
-- A live system says that its disk has 640 MB free, however much memory there is.
+- Files in a live system can take 640 MB at most, or what is left of the memory, because its volume does not
+  grow with a larger memory.
 - `mount -o ro` refuses an ext2 volume on a disk that is only for reading, so a live system cannot look
   at one before `blockdev --setrw`.
 - The report of Ctrl+Scroll Lock shows a huge time for the timer of an idle CPU.

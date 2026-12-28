@@ -10,7 +10,7 @@ use crate::{
     fs::{File, FsResult, Terminal, VfsError},
     memory::address_space::{Mapping, Sizes},
     process::{Memory, limits::Resource},
-    sched::{self, Parameters},
+    sched::{self, CpuTime, Parameters},
     security::Credentials,
 };
 
@@ -40,8 +40,8 @@ pub struct Report {
     /// Nanoseconds after the start of the system.
     pub started: u64,
     /// Nanoseconds on a CPU, of itself and of children that it waited for.
-    pub runtime: u64,
-    pub children_runtime: u64,
+    pub time: CpuTime,
+    pub children_time: CpuTime,
     pub parameters: Parameters,
     /// The CPU that it ran on last, and those that it may use, as bits.
     pub cpu: usize,
@@ -246,11 +246,15 @@ impl Process {
             umask: self.umask,
             threads: threads().count(),
             started: self.started,
-            runtime: match only {
-                Some(entry) => entry.handle.as_deref().map_or(0, sched::runtime),
-                None => self.runtime(),
+            time: match only {
+                Some(entry) => entry
+                    .handle
+                    .as_deref()
+                    .map(sched::time_of)
+                    .unwrap_or_default(),
+                None => self.time(),
             },
-            children_runtime: self.children_runtime,
+            children_time: self.children_time,
             parameters: first.map_or(Parameters::DEFAULT, sched::parameters),
             cpu: first.map_or(0, |thread| thread.last_cpu()),
             allowed_cpus: first.map_or(0, |thread| sched::allowed_cpus(thread)),

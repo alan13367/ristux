@@ -2,9 +2,9 @@
 
 mod archive;
 mod change;
+mod notice;
 mod server;
 mod store;
-mod watch;
 
 use std::{
     collections::BTreeSet,
@@ -127,15 +127,7 @@ fn run() -> Result<bool> {
     let command = wanted.words.remove(0);
     let is_alone = matches!(
         &*command,
-        "list"
-            | "update"
-            | "upgrade"
-            | "versions"
-            | "rollback"
-            | "clean"
-            | "confirm"
-            | "check"
-            | "watch"
+        "list" | "update" | "upgrade" | "versions" | "rollback" | "clean" | "confirm" | "check"
     );
     let needs_name = matches!(
         &*command,
@@ -179,9 +171,7 @@ fn run() -> Result<bool> {
             server::forget_downloads();
             Ok(())
         })),
-        "check" => done(as_root(&command, watch::check)),
-        // A service.
-        "watch" => done(watch::watch(|| as_root("watch", watch::check))),
+        "check" => done(as_root(&command, notice::check)),
         // `init` calls these two.
         "start" => done(as_root(&command, || change::start(&wanted.words[0]))),
         "confirm" => done(as_root(&command, change::confirm)),

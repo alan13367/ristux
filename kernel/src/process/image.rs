@@ -240,9 +240,7 @@ pub fn load(
         }
     });
     memory.belong_to(&credentials);
-    if let Some(sandbox) = credentials.sandbox {
-        memory.join(sandbox.place());
-    }
+    memory.join(super::sandbox::current_place());
     let start = fill(
         &memory,
         &file,

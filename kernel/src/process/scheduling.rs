@@ -4,7 +4,7 @@ use alloc::{sync::Arc, vec::Vec};
 
 use super::{Pid, Process, Resource, current_pid, with_current, with_table};
 use crate::{
-    sched::{self, Thread},
+    sched::{self, CpuTime, Thread},
     security::Credentials,
 };
 
@@ -27,28 +27,31 @@ pub struct FoundThread {
     pub best_priority: u64,
 }
 
-/// Time on a CPU in nanoseconds.
 #[derive(Clone, Copy, Default)]
 pub struct CpuTimes {
-    pub own: u64,
+    pub own: CpuTime,
     /// Of children that have ended and were waited for.
-    pub children: u64,
+    pub children: CpuTime,
 }
 
 impl Process {
-    pub(super) fn runtime(&self) -> u64 {
-        let running: u64 = self
+    pub(super) fn time(&self) -> CpuTime {
+        let running: CpuTime = self
             .threads
             .iter()
             .filter_map(|thread| thread.handle.as_deref())
-            .map(sched::runtime)
+            .map(sched::time_of)
             .sum();
-        self.ended_runtime + running
+        self.ended_time + running
+    }
+
+    pub(super) fn runtime(&self) -> u64 {
+        self.time().total
     }
 
     /// What the parent adds to its own numbers.
-    pub(super) fn total_runtime(&self) -> u64 {
-        self.runtime() + self.children_runtime
+    pub(super) fn total_time(&self) -> CpuTime {
+        self.time() + self.children_time
     }
 }
 
@@ -100,8 +103,8 @@ pub fn runtime_of(number: u64, is_thread: bool) -> Option<u64> {
 
 pub fn cpu_times() -> CpuTimes {
     with_current(|process| CpuTimes {
-        own: process.runtime(),
-        children: process.children_runtime,
+        own: process.time(),
+        children: process.children_time,
     })
     .unwrap_or_default()
 }

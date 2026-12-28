@@ -251,6 +251,8 @@ pub enum VfsError {
     /// The file is a program that runs, or somebody writes to it.
     TextBusy,
     Io,
+    /// A timer was for a time of a clock that has been set.
+    ClockSet,
 }
 
 impl fmt::Display for VfsError {
@@ -297,6 +299,7 @@ impl fmt::Display for VfsError {
             Self::NoDevice => "no such device",
             Self::TextBusy => "program is in use",
             Self::Io => "input/output error",
+            Self::ClockSet => "the clock was set",
         })
     }
 }

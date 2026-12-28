@@ -307,6 +307,8 @@ pub const NR_sandbox_root: u64 = 4105;
 pub const NR_firewall: u64 = 4106;
 pub const NR_encrypted_open: u64 = 4107;
 pub const NR_encrypted_close: u64 = 4108;
+pub const NR_sandbox_signal: u64 = 4109;
+pub const NR_sandbox_members: u64 = 4110;
 
 /// `siginfo_t`.
 const SIGINFO_SIZE: usize = 128;
@@ -338,6 +340,7 @@ const EINVAL: i64 = -22;
 const NANOS: u64 = 1_000_000_000;
 const ENXIO: i64 = -6;
 const EDEADLK: i64 = -35;
+const ECANCELED: i64 = -125;
 const EOVERFLOW: i64 = -75;
 const EBUSY: i64 = -16;
 const ETXTBSY: i64 = -26;
@@ -634,7 +637,7 @@ fn run_call(frame: &mut TrapFrame) -> Option<signals::Restart> {
             a3 as usize,
             a4 as usize,
         ),
-        NR_sandbox_create => sandboxes::create(),
+        NR_sandbox_create => sandboxes::create(a0 as u32),
         NR_sandbox_limit => sandboxes::limit(a0 as usize, a1 as u32, a2),
         NR_sandbox_allow => {
             sandboxes::allow(a0 as usize, a1 as i32, a2 as usize, a3 as u32, a4 as i32)
@@ -650,6 +653,8 @@ fn run_call(frame: &mut TrapFrame) -> Option<signals::Restart> {
         NR_firewall => sockets::firewall(a0 as usize, a1 as usize),
         NR_sandbox_enter => sandboxes::enter(a0 as usize),
         NR_sandbox_end => sandboxes::end(a0 as usize),
+        NR_sandbox_signal => sandboxes::signal(a0 as usize, a1),
+        NR_sandbox_members => sandboxes::members(a0 as usize, a1 as usize, a2 as usize),
         NR_sandbox_usage => sandboxes::usage(a0 as usize, a1 as usize, a2 as usize),
         NR_fork => fork_child(frame, false),
         NR_vfork => fork_child(frame, true),
@@ -1912,7 +1917,7 @@ fn linux_clock_gettime(clock_id: i32, tp: usize) -> Result<u64, i64> {
     let nanos = match linux_clock_kind(clock_id).ok_or(EINVAL)? {
         LinuxClockKind::Realtime => crate::time::now_nanos(),
         LinuxClockKind::Monotonic => crate::time::uptime_nanos(),
-        LinuxClockKind::Process => process::cpu_times().own,
+        LinuxClockKind::Process => process::cpu_times().own.total,
         LinuxClockKind::Thread => crate::sched::current().map_or(0, crate::sched::runtime),
     };
     write_seconds_and_rest(tp, nanos / NANOS, nanos % NANOS)?;

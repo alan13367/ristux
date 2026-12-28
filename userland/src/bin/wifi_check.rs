@@ -117,22 +117,42 @@ fn check_requests(checks: &mut Checks, fd: i32) {
         ("a start with more", &[START, 0]),
         ("a name that is too long", &[SEARCH_FOR; 34]),
         ("a connection without an address", &[CONNECT, 1, 2, 3]),
-        ("a channel in the wrong band", &[CONNECT, 2, 0, 0, 0, 1, 1, 1, 6, 100, 0, 1]),
+        (
+            "a channel in the wrong band",
+            &[CONNECT, 2, 0, 0, 0, 1, 1, 1, 6, 100, 0, 1],
+        ),
         ("a number without its flag", &[JOINED, 1, 0]),
         ("a key that is too short", &[USE_KEY, 0, 0, 1, 2, 3]),
-        ("a key at a wrong place", &[USE_KEY, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
+        (
+            "a key at a wrong place",
+            &[
+                USE_KEY, 4, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+            ],
+        ),
     ];
     for (name, request) in wrong {
         let found = sys::write(fd, request);
         // Nothing at all is no request.
-        let expected = if request.is_empty() { [0, EINVAL] } else { [EINVAL; 2] };
+        let expected = if request.is_empty() {
+            [0, EINVAL]
+        } else {
+            [EINVAL; 2]
+        };
         checks.that(name, expected.contains(&found));
     }
     let long = vec![SEND; LONGEST + 1];
     checks.is("a request that is too long", sys::write(fd, &long), EINVAL);
     checks.is("a request from nowhere", write_from(fd, 8, 4), EFAULT);
-    checks.is("nothing is there to read", sys::read(fd, &mut [0; 64]), EAGAIN);
-    checks.is("it takes requests", ready(fd, POLLIN | POLLOUT, 0) as isize, POLLOUT as isize);
+    checks.is(
+        "nothing is there to read",
+        sys::read(fd, &mut [0; 64]),
+        EAGAIN,
+    );
+    checks.is(
+        "it takes requests",
+        ready(fd, POLLIN | POLLOUT, 0) as isize,
+        POLLOUT as isize,
+    );
 }
 
 /// Everything but turning it off fails while it is off.
@@ -147,7 +167,10 @@ fn check_off(checks: &mut Checks, fd: i32) {
         checks.that(name, ask(fd, request) == Some(FAILED));
     }
     checks.that("turning it off twice", ask(fd, &[STOP]) == Some(DONE));
-    checks.that("leaving nothing while it is off", ask(fd, &[LEAVE]) == Some(DONE));
+    checks.that(
+        "leaving nothing while it is off",
+        ask(fd, &[LEAVE]) == Some(DONE),
+    );
 }
 
 fn check_on(checks: &mut Checks, fd: i32) {
@@ -155,7 +178,10 @@ fn check_on(checks: &mut Checks, fd: i32) {
     let started = event(fd);
     checks.that("it starts", started.first() == Some(&STARTED));
     // An address, a country, and two bytes for each channel.
-    checks.that("it knows channels", started.len() > 9 && started.len() % 2 == 1);
+    checks.that(
+        "it knows channels",
+        started.len() > 9 && started.len() % 2 == 1,
+    );
     checks.that("the start is answered", event(fd).first() == Some(&DONE));
     checks.that("it can start again", ask(fd, &[START]) == Some(DONE));
 
@@ -164,21 +190,29 @@ fn check_on(checks: &mut Checks, fd: i32) {
     for (name, request) in [
         ("a frame without a network", &frame[..]),
         ("a login without a network", &[SEND_LOGIN, 1]),
-        ("a key without a network", &[&[USE_KEY, 0, 0][..], &[7; 16]].concat()),
+        (
+            "a key without a network",
+            &[&[USE_KEY, 0, 0][..], &[7; 16]].concat(),
+        ),
         ("a number without a network", &[JOINED, 1, 0, 0]),
         ("opening without a network", &[OPEN]),
         // Channel 14 is only for Japan, and only for the oldest devices.
-        ("a channel that is not allowed", &[CONNECT, 2, 0, 0, 0, 1, 1, 0, 14, 100, 0, 1]),
+        (
+            "a channel that is not allowed",
+            &[CONNECT, 2, 0, 0, 0, 1, 1, 0, 14, 100, 0, 1],
+        ),
     ] {
         checks.that(name, ask(fd, request) == Some(FAILED));
     }
     checks.that("leaving without a network", ask(fd, &[LEAVE]) == Some(DONE));
 
     checks.that("a search begins", ask(fd, &[SEARCH]) == Some(DONE));
-    checks.is("a small buffer loses nothing", sys::read(fd, &mut []), {
-        // Either nothing is there yet, or it does not fit.
-        if ready(fd, POLLIN, 0) & POLLIN == 0 { EAGAIN } else { 0 }
-    });
+    checks.that(
+        "something is found",
+        ready(fd, POLLIN, 15_000) & POLLIN != 0,
+    );
+    checks.is("a small buffer", sys::read(fd, &mut []), 0);
+    checks.that("loses nothing", ready(fd, POLLIN, 0) & POLLIN != 0);
     let start = millis();
     let mut has_ended = false;
     while !has_ended && millis() - start < 15_000 {
@@ -203,7 +237,10 @@ fn check_end(checks: &mut Checks) {
     let fd = open(O_NONBLOCK) as i32;
     checks.that("the radio is free again", fd >= 0);
     checks.that("it was turned off", ask(fd, &[SEARCH]) == Some(FAILED));
-    checks.that("it starts for the next one", ask(fd, &[START]) == Some(DONE));
+    checks.that(
+        "it starts for the next one",
+        ask(fd, &[START]) == Some(DONE),
+    );
     sys::close(fd);
 }
 

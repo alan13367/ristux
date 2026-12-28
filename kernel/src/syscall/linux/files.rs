@@ -239,6 +239,7 @@ pub(super) fn errno(err: VfsError) -> i64 {
         // The signal stops it first.
         VfsError::Background => RESTART,
         VfsError::Io => EIO,
+        VfsError::ClockSet => ECANCELED,
     }
 }
 

@@ -32,6 +32,8 @@ struct Slot {
     outer: AtomicU16,
     /// Only the programs inside can be reached.
     is_offline: AtomicBool,
+    /// It counts and limits, but forbids nothing.
+    is_group: AtomicBool,
     /// Pages that belong to programs, and stay until they are freed.
     pages: AtomicUsize,
     /// Bytes of files that are kept in memory.
@@ -49,6 +51,7 @@ impl Slot {
             id: AtomicU32::new(0),
             outer: AtomicU16::new(0),
             is_offline: AtomicBool::new(false),
+            is_group: AtomicBool::new(false),
             pages: AtomicUsize::new(0),
             files: AtomicU64::new(0),
             most_memory: AtomicU64::new(0),
@@ -73,6 +76,12 @@ fn chain(place: Place) -> impl Iterator<Item = &'static Slot> {
     core::iter::successors(slot(place), move |inner| slot(inner.outer.load(Relaxed)))
 }
 
+/// The same without groups, which are always around sandboxes. Files do not count for groups,
+/// because others can remove them.
+fn fences(place: Place) -> impl Iterator<Item = &'static Slot> {
+    chain(place).take_while(|slot| !slot.is_group.load(Relaxed))
+}
+
 fn add(value: &AtomicU64, change: i64) {
     let _ = value.try_update(Relaxed, Relaxed, |old| {
         Some(old.saturating_add_signed(change))
@@ -89,7 +98,7 @@ fn room(slots: impl Iterator<Item = (u64, u64)>) -> u64 {
 
 impl SandboxId {
     /// Takes a place in the table. `None` if there is none.
-    pub fn new(outer: Option<Self>) -> Option<Self> {
+    pub fn new(outer: Option<Self>, is_group: bool) -> Option<Self> {
         for (place, slot) in SLOTS.iter().enumerate().skip(1) {
             // A page can still wait for the last one that uses it.
             if slot.id.load(Relaxed) != 0 || slot.pages.load(Relaxed) != 0 {
@@ -106,6 +115,7 @@ impl SandboxId {
             }
             slot.outer.store(outer.map_or(0, Self::place), Relaxed);
             slot.is_offline.store(false, Relaxed);
+            slot.is_group.store(is_group, Relaxed);
             slot.files.store(0, Relaxed);
             slot.most_memory.store(0, Relaxed);
             slot.memory_limit.store(UNLIMITED, Relaxed);
@@ -175,8 +185,8 @@ impl SandboxId {
         let memory = |slot: &Slot| (slot.memory(), slot.memory_limit.load(Relaxed));
         let disk = |slot: &Slot| (slot.disk.load(Relaxed), slot.disk_limit.load(Relaxed));
         (
-            room(chain(self.place()).map(memory)),
-            room(chain(self.place()).map(disk)),
+            room(fences(self.place()).map(memory)),
+            room(fences(self.place()).map(disk)),
         )
     }
 
@@ -185,7 +195,7 @@ impl SandboxId {
         if self.slot().is_none() {
             return;
         }
-        for slot in chain(self.place()) {
+        for slot in fences(self.place()) {
             add(&slot.files, memory);
             add(&slot.disk, disk);
             slot.most_memory.fetch_max(slot.memory(), Relaxed);
@@ -248,8 +258,9 @@ pub fn over_limit(place: Place) -> Option<SandboxId> {
 }
 
 pub fn self_test() {
-    let outer = SandboxId::new(None).expect("no place for a sandbox");
-    let inner = SandboxId::new(Some(outer)).expect("no place for a sandbox");
+    let group = SandboxId::new(None, true).expect("no place for a group");
+    let outer = SandboxId::new(Some(group), false).expect("no place for a sandbox");
+    let inner = SandboxId::new(Some(outer), false).expect("no place for a sandbox");
     outer.set_memory_limit(2 * FRAME);
     outer.set_disk_limit(100);
     inner.set_disk_limit(1000);
@@ -263,6 +274,8 @@ pub fn self_test() {
     assert!(over_limit(inner.place()).is_none());
     add_page(inner.place());
     assert!(over_limit(inner.place()) == Some(outer) && inner.usage().memory == 3 * FRAME);
+    group.set_memory_limit(FRAME);
+    assert!(group.usage().memory == 2 * FRAME && over_limit(inner.place()) == Some(group));
     remove_page(inner.place());
     remove_page(inner.place());
     inner.add_files(-10 * FRAME as i64, -10);
@@ -274,5 +287,6 @@ pub fn self_test() {
     inner.free();
     assert!(!inner.is_within(outer) && inner.offline() == Some(inner) && inner.room() == (0, 0));
     outer.free();
+    group.free();
     crate::println!("Sandbox self-test passed.");
 }

@@ -1,16 +1,16 @@
 //! What services have said: one line of JSON for each of their lines, in `/var/log/journal`.
 
 use std::{
+    fmt::Write as _,
     fs::{self, DirBuilder, File},
     io::{self, BufRead, BufReader, Seek, SeekFrom, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, fchown},
     path::Path,
-    sync::{Mutex, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use ristux_programs::{accounts, dates};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 pub const PLACE: &str = "/var/log/journal/journal.jsonl";
 /// Where the older part is.
@@ -43,9 +43,30 @@ struct Output {
     size: u64,
 }
 
+/// The start of the system that somebody means: 0 is this one, -1 the one before it, 1 the first
+/// one that is known, and everything else its name.
+pub fn boot_of(which: &str, boots: &[(String, i64, i64)]) -> Option<String> {
+    let index = match which.parse::<i64>() {
+        Ok(number @ 1..) => number - 1,
+        Ok(number) => boots.len() as i64 - 1 + number,
+        Err(_) => {
+            let names = boots.iter().map(|boot| &boot.0);
+            let is_it = |name: &&String| name.replace('-', "") == which.replace('-', "");
+            return names.rev().find(is_it).cloned();
+        }
+    };
+    let boot = boots.get(usize::try_from(index).ok()?)?;
+    Some(boot.0.clone())
+}
+
+/// How much can wait to be written together.
+const MOST_WAITING: usize = 64 << 10;
+
 pub struct Journal {
     boot: String,
-    output: Mutex<Option<Output>>,
+    output: Option<Output>,
+    /// Lines that are not in the file yet.
+    waiting: String,
 }
 
 fn open() -> io::Result<Output> {
@@ -70,12 +91,14 @@ impl Journal {
     pub fn new() -> Self {
         Self {
             boot: boot(),
-            output: Mutex::new(None),
+            output: None,
+            waiting: String::new(),
         }
     }
 
-    /// Adds a line. A priority can stand at its start, such as `<3>`.
-    pub fn write(&self, unit: Option<&str>, name: &str, process: u32, text: &str) {
+    /// Adds a line, which is in the file after `flush`. A priority can stand at its start, such as
+    /// `<3>`.
+    pub fn write(&mut self, unit: Option<&str>, name: &str, process: u32, text: &str) {
         let marked = text.strip_prefix('<').and_then(|rest| rest.split_once('>'));
         let marked = marked.and_then(|(number, rest)| {
             Some((
@@ -84,30 +107,45 @@ impl Journal {
             ))
         });
         let (priority, text) = marked.unwrap_or((6, text));
-        let entry = json!({
-            "time": micros(),
-            "boot": self.boot,
-            "unit": unit,
-            "name": name,
-            "pid": process,
-            "priority": priority,
-            "message": text,
-        });
-        let mut output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
-        if output.as_ref().is_some_and(|output| output.size > MOST) {
+        let quoted = |text: &str| Value::from(text).to_string();
+        let unit = unit.map_or_else(|| "null".to_owned(), quoted);
+        // The same as with `json!`, without making a map for each line
+        let _ = writeln!(
+            self.waiting,
+            r#"{{"time":{},"boot":"{}","unit":{unit},"name":{},"pid":{process},"priority":{priority},"message":{}}}"#,
+            micros(),
+            self.boot,
+            quoted(name),
+            quoted(text),
+        );
+        if self.waiting.len() > MOST_WAITING {
+            self.flush();
+        }
+    }
+
+    /// Writes all lines to the file, with one call for many of them.
+    pub fn flush(&mut self) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        if self
+            .output
+            .as_ref()
+            .is_some_and(|output| output.size > MOST)
+        {
             let _ = fs::rename(PLACE, BEFORE);
-            *output = None;
+            self.output = None;
         }
-        if output.is_none() {
-            *output = open().ok();
+        if self.output.is_none() {
+            self.output = open().ok();
         }
-        // Without a disk that takes it, the line is lost, but the service goes on.
-        if let Some(output) = &mut *output {
-            let line = format!("{entry}\n");
-            if output.file.write_all(line.as_bytes()).is_ok() {
-                output.size += line.len() as u64;
-            }
+        // Without a disk that takes them, the lines are lost, but the services go on.
+        if let Some(output) = &mut self.output
+            && output.file.write_all(self.waiting.as_bytes()).is_ok()
+        {
+            output.size += self.waiting.len() as u64;
         }
+        self.waiting.clear();
     }
 }
 
@@ -318,6 +356,23 @@ pub fn time(text: &str, now: i64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn starts_of_the_system() {
+        let boots = ["a-1", "b-2", "c-3"].map(|name| (name.to_owned(), 0, 0));
+        for (which, expected) in [
+            ("0", Some("c-3")),
+            ("-1", Some("b-2")),
+            ("-3", None),
+            ("1", Some("a-1")),
+            ("4", None),
+            ("b2", Some("b-2")),
+            ("d", None),
+        ] {
+            assert_eq!(boot_of(which, &boots).as_deref(), expected, "{which}");
+        }
+    }
+    use serde_json::json;
 
     #[test]
     fn times_are_read() {

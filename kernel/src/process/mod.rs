@@ -29,7 +29,7 @@ use crate::{
     arch::x86_64::{fpu, idt::TrapFrame},
     fs::{self, At, File, OpenOptions, Terminal, VfsError},
     memory::{address_space::is_user_range, paging::PagingError, uaccess},
-    sched::{self, Event, Thread},
+    sched::{self, CpuTime, Event, Thread},
     security::{Credentials, sandbox::SandboxId},
     signal::Signal,
     sync::spinlock::SpinLock,
@@ -129,7 +129,8 @@ pub struct Process {
     /// The terminal that `/dev/tty` means.
     terminal: Option<Terminal>,
     credentials: Credentials,
-    /// The same as in `credentials`, and keeps it from going.
+    /// The innermost sandbox or group. `credentials` has the innermost one with rules, and this
+    /// keeps both from going.
     sandbox: Option<Arc<Sandbox>>,
     umask: u16,
     #[cfg(feature = "broken-calls")]
@@ -156,10 +157,10 @@ pub struct Process {
     timers: Vec<alarms::ProgramTimer>,
     /// What it gets when its parent ends.
     parent_death_signal: Option<Signal>,
-    /// Nanoseconds on a CPU of the threads that have ended.
-    ended_runtime: u64,
+    /// Of the threads that have ended.
+    ended_time: CpuTime,
     /// The same for children that were waited for.
-    children_runtime: u64,
+    children_time: CpuTime,
     /// Threads that it watched, have ended, and are not its children. It does not know yet.
     ended_tracees: Vec<ChildChange>,
     /// Others of the same user may not look into it.
@@ -216,8 +217,8 @@ pub struct ChildChange {
     pub pid: Pid,
     pub uid: u32,
     pub status: WaitStatus,
-    /// Nanoseconds that it and its children spent on a CPU.
-    pub runtime: u64,
+    /// Of it and its children.
+    pub runtime: CpuTime,
 }
 
 pub enum WaitOutcome {
@@ -415,7 +416,7 @@ impl ProcessTable {
                     pid: process.pid,
                     uid: process.credentials.uid,
                     status,
-                    runtime: process.total_runtime(),
+                    runtime: process.total_time(),
                 })
             };
             match process.state {
@@ -430,7 +431,7 @@ impl ProcessTable {
                     }
                     let process = self.processes.remove(index);
                     if let Some(parent) = self.get_mut(pid) {
-                        parent.children_runtime += process.total_runtime();
+                        parent.children_time = parent.children_time + process.total_time();
                     }
                     return (found, Some(process));
                 }
@@ -624,8 +625,8 @@ pub fn start_init(path: &str) -> Result<(), ExecError> {
         cpu_alarms: [None; 2],
         timers: Vec::new(),
         parent_death_signal: None,
-        ended_runtime: 0,
-        children_runtime: 0,
+        ended_time: CpuTime::default(),
+        children_time: CpuTime::default(),
         ended_tracees: Vec::new(),
         is_private: false,
         threads: Vec::from([ThreadEntry::new(Arc::clone(&handle), 0, 0)]),
@@ -770,8 +771,8 @@ pub fn fork(
             cpu_alarms: [None; 2],
             timers: Vec::new(),
             parent_death_signal: None,
-            ended_runtime: 0,
-            children_runtime: 0,
+            ended_time: CpuTime::default(),
+            children_time: CpuTime::default(),
             ended_tracees: Vec::new(),
             is_private: process.is_private,
             threads,
@@ -1031,7 +1032,8 @@ pub fn exit_thread(status: i32) -> ! {
     }
     let ended = with_current_thread(|process, index| {
         let handle = process.threads[index].handle.take();
-        process.ended_runtime += handle.as_deref().map_or(0, sched::runtime);
+        let time = handle.as_deref().map(sched::time_of);
+        process.ended_time = process.ended_time + time.unwrap_or_default();
         let is_last = process.threads.iter().all(ThreadEntry::has_ended);
         let change = tracing::end_of(process, process.threads[index].tid, status);
         // Nobody asks for the others any more.

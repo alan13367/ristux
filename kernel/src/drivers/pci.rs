@@ -126,7 +126,10 @@ impl PciDevice {
     /// If it can send several ones, it sends the first. Returns false if it cannot do
     /// this, or the computer cannot.
     pub fn enable_messages(&self, handler: fn()) -> bool {
-        let Some(vector) = interrupts::register(handler) else {
+        let Some(vector) = interrupts::register(
+            handler,
+            interrupts::Owner::Pci(self.bus, self.slot, self.func),
+        ) else {
             return false;
         };
         let is_enabled = self.enable_message(vector) || self.enable_message_table(vector);

@@ -310,9 +310,13 @@ case "$SCENARIO" in
     EXPECTS=("^models.sh: [0-9]* passed, 0 failed$")
     ;;
   services)
-    # Services with the files of systemd, and the journal.
-    COMMANDS=("services_check" "__expect services.sh: " "__prompt")
-    EXPECTS=("^services.sh: [0-9]* passed, 0 failed$")
+    # Services with the files of systemd, timers, and the journal. The second time, it looks at how
+    # they have ended with the system, and started again.
+    COMMANDS=(
+      "services_check" "__expect services.sh: " "__prompt"
+      "poweroff"
+    )
+    EXPECTS=("^services.sh: [0-9]* passed, 0 failed$" "Powering off\\.")
     ;;
   clock)
     # The clock, with a time server of its own.
@@ -2340,7 +2344,7 @@ run_machine() {
     if ! send_commands "$@"; then
       : >"$failed"
       printf 'quit\n'
-    elif [[ "$SCENARIO" != poweroff* ]]; then
+    elif [[ "$SCENARIO" != poweroff* && "${!#}" != poweroff ]]; then
       printf 'quit\n'
     fi
   ) | "$QEMU_BIN" "${QEMU_ARGS[@]}" -display none -no-reboot \
@@ -2659,6 +2663,12 @@ if [[ "$SCENARIO" == "ext2-reboot" || "$SCENARIO" == session ]]; then
     "^fs_check: [0-9]* passed, 0 failed after a restart$" \
     "/dev/vda on / type ext2" \
     "tmpfs on /tmp"
+fi
+
+if [[ "$SCENARIO" == services ]]; then
+  REBOOT_SERIAL_LOG="${SERIAL_LOG%.*}-second.log"
+  run_machine "$REBOOT_SERIAL_LOG" "services_check again" "__expect services.sh again: " "__prompt"
+  check_log "$REBOOT_SERIAL_LOG" "^services.sh again: [0-9]* passed, 0 failed$"
 fi
 
 if [[ "$SCENARIO" == disks ]]; then

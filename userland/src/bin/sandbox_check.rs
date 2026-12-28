@@ -150,7 +150,7 @@ fn names(path: &str) -> String {
 // Sandboxes
 
 fn create() -> i32 {
-    sys::sandbox_create() as i32
+    sys::sandbox_create(0) as i32
 }
 
 fn allow(sandbox: i32, path: &str, rights: u32) -> isize {
@@ -677,6 +677,126 @@ fn check_end(checks: &mut Checks) {
     close(ready);
 }
 
+fn group() -> i32 {
+    const GROUP: u32 = 1;
+    sys::sandbox_create(GROUP) as i32
+}
+
+/// Groups, which hold services: they forbid nothing, but nobody gets out of them.
+fn check_groups(checks: &mut Checks) {
+    let own = group();
+    checks.that("a group", own >= 0);
+    checks.is("without rules", allow(own, "/", READ), EINVAL);
+    checks.is("nor a root", set_root(own, "/tmp"), EINVAL);
+    checks.is(
+        "nor others in a place",
+        replace(own, "/tmp", "/var"),
+        EINVAL,
+    );
+    checks.is("nor a network", sys::sandbox_limit(own, NETWORK, 0), EINVAL);
+    checks.is("nor a disk", sys::sandbox_limit(own, DISK, 1), EINVAL);
+    let status = status_in(own, || {
+        let sees_all = exists("/etc/shadow") == 0 && sys::kill(1, 0) == 0;
+        // Only those who may administer the computer can do this.
+        let name = c"/dev/shm".as_ptr().cast();
+        let kind = c"tmpfs".as_ptr().cast();
+        let _ = sys::mkdir(c"/tmp/group".as_ptr().cast(), 0o755);
+        let place = c"/tmp/group".as_ptr().cast();
+        let may_mount = sys::mount(name, place, kind) == 0;
+        let _ = sys::umount(place);
+        i32::from(!sees_all) + 2 * i32::from(!may_mount)
+    });
+    checks.is("everything is allowed", status as isize, 0);
+
+    // A daemon that leaves its session and its parent is still inside.
+    let ready = pipe();
+    let mut byte = [0];
+    let _ = status_in(own, || daemon(ready));
+    let _ = sys::read(ready[0], &mut byte);
+    let mut members = [0; 4];
+    let mut list = || sys::sandbox_members(own, members.as_mut_ptr(), members.len());
+    // The one that has started it may still be on its way out.
+    let start = millis();
+    while list() > 1 && millis() - start < 2000 {
+        let _ = sleep(5);
+    }
+    checks.is("its members", list(), 1);
+    checks.is("which exist", sys::kill(members[0] as isize, 0), 0);
+    let count = sys::sandbox_members(own, ptr::null_mut(), 0);
+    checks.is("only their number", count, 1);
+    let bad = sys::sandbox_members(own, 8 as *mut u32, 1);
+    checks.is("a bad place for them", bad, EFAULT);
+    checks.is("ask for them", sys::sandbox_signal(own, 0), 0);
+    checks.that("which harms nobody", !is_empty(own, 50));
+    checks.is("a signal for all", sys::sandbox_signal(own, SIGKILL), 0);
+    checks.that("ends them", is_empty(own, 5000));
+    let status = status_in(own, || 7);
+    checks.is("others can come", status as isize, exited(7) as isize);
+
+    // It counts and limits memory and threads, also with a sandbox inside.
+    let _ = sys::sandbox_limit(own, MEMORY, 32 * MIB as u64);
+    let status = status_in(own, || {
+        use_memory(64 * MIB);
+        0
+    });
+    checks.is(
+        "too much memory in a group",
+        status as isize,
+        SIGKILL.into(),
+    );
+    checks.that("counted", usage(own).most_memory as usize >= 32 * MIB);
+    let status = status_in(own, || {
+        let inner = usual();
+        let own_status = status_in(inner, || {
+            i32::from(exists("/etc/hostname") != 0) + 2 * i32::from(exists("/var/log") != ENOENT)
+        });
+        let large = status_in(inner, || {
+            use_memory(64 * MIB);
+            0
+        });
+        own_status + i32::from(large != i32::from(SIGKILL)) * 1024
+    });
+    checks.is("a sandbox in a group", status as isize, 0);
+    let _ = sys::sandbox_limit(own, THREADS, 2);
+    let status = status_in(own, || {
+        let first = spawn(|| sleep(60_000) as i32);
+        let second = spawn(|| 0);
+        let _ = sys::kill(first, SIGKILL);
+        i32::from(first < 0 || second != EAGAIN)
+    });
+    checks.is("too many in a group", status as isize, 0);
+    let _ = sys::close(own);
+
+    let user = spawn(|| {
+        let _ = sys::setuid(1000);
+        i32::from(sys::sandbox_create(1) != EPERM)
+    });
+    checks.is("only root makes groups", wait(user, 0).1 as isize, 0);
+    let sandbox = usual();
+    let status = status_in(sandbox, || i32::from(sys::sandbox_create(1) != EPERM));
+    checks.is("and not in a sandbox", status as isize, 0);
+    let _ = sys::close(sandbox);
+    let _ = sys::rmdir(c"/tmp/group".as_ptr().cast());
+
+    // The service manager has crashed.
+    let own = group();
+    let running = pipe();
+    let _ = status_in(own, || {
+        let _ = sys::close(running[0]);
+        daemon(ready)
+    });
+    let _ = sys::read(ready[0], &mut byte);
+    let _ = sys::close(running[1]);
+    let _ = sys::close(own);
+    checks.is(
+        "without its file, all end",
+        sys::read(running[0], &mut byte),
+        0,
+    );
+    let _ = sys::close(running[0]);
+    close(ready);
+}
+
 fn check_limits(checks: &mut Checks) {
     let sandbox = usual();
     let _ = sys::sandbox_limit(sandbox, THREADS, 4);
@@ -937,7 +1057,11 @@ fn check_cpus(checks: &mut Checks) {
     checks.is("no CPU", sys::sandbox_limit(sandbox, CPUS, 0), EINVAL);
     let offline = 1 << 63;
     if all & offline == 0 {
-        checks.is("one that is not there", sys::sandbox_limit(sandbox, CPUS, offline), EINVAL);
+        checks.is(
+            "one that is not there",
+            sys::sandbox_limit(sandbox, CPUS, offline),
+            EINVAL,
+        );
     }
     checks.is("one CPU", sys::sandbox_limit(sandbox, CPUS, first), 0);
     checks.in_child("processors", |checks| {
@@ -949,7 +1073,11 @@ fn check_cpus(checks: &mut Checks) {
         let child = wait(spawn(|| i32::from(own_cpus() != first)), 0).1;
         checks.is("a child has the same", child as isize, exited(0) as isize);
         let inner = create();
-        checks.is("more inside", sys::sandbox_limit(inner, CPUS, second), EINVAL);
+        checks.is(
+            "more inside",
+            sys::sandbox_limit(inner, CPUS, second),
+            EINVAL,
+        );
         let _ = sys::close(inner);
     });
     let _ = sys::close(sandbox);
@@ -1807,7 +1935,7 @@ fn same_at_random(base: &str, real: &str, seed: u64) -> i32 {
 }
 
 fn deepest(count: i32) -> i32 {
-    let sandbox = sys::sandbox_create();
+    let sandbox = sys::sandbox_create(0);
     if sandbox == EUSERS {
         return count;
     }
@@ -1940,6 +2068,10 @@ fn check_errors(checks: &mut Checks) {
         checks.is("root", set_root(fd, "/tmp"), error);
         checks.is("enter", sys::sandbox_enter(fd), error);
         checks.is("end", sys::sandbox_end(fd), error);
+        checks.is("signal", sys::sandbox_signal(fd, 0), error);
+        let mut none = [0];
+        let count = sys::sandbox_members(fd, none.as_mut_ptr(), 1);
+        checks.is("members", count, error);
         checks.is("usage", sys::sandbox_usage(fd, &mut found), error);
     }
     let _ = sys::close(null);
@@ -1953,6 +2085,8 @@ fn check_errors(checks: &mut Checks) {
         sys::sandbox_limit(sandbox, NETWORK, 1),
         EINVAL,
     );
+    checks.is("an unknown kind", sys::sandbox_create(2), EINVAL);
+    checks.is("a bad signal", sys::sandbox_signal(sandbox, 99), EINVAL);
     checks.is("unknown rights", allow(sandbox, "/", 8), EINVAL);
     let root = c"/".as_ptr().cast();
     let flags = sys::sandbox_allow(sandbox, HERE, root, READ, 1);
@@ -2046,6 +2180,7 @@ fn main(args: &[&[u8]]) -> i32 {
     check_setuid(&mut checks);
     check_processes(&mut checks);
     check_end(&mut checks);
+    check_groups(&mut checks);
     check_limits(&mut checks);
     check_cpus(&mut checks);
     check_network(&mut checks);

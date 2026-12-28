@@ -1,0 +1,10 @@
+[Unit]
+Description=Looks for updates once a day
+
+[Timer]
+# The network has to be there first, and others have more to do right after the start.
+OnBootSec=2min
+OnUnitActiveSec=1d
+
+[Install]
+WantedBy=timers.target

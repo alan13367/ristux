@@ -141,7 +141,7 @@ The goal is what Linux offers: fair, quick to react, and using every core.
   of the time to others.
 - **A preemptible kernel**, and no timer interrupts on idle CPUs. Each CPU sets its timer for the next
   thing that it has to do. Devices interrupt, and threads of the kernel serve the network and USB.
-  Only devices without MSI or MSI-X are asked every 10 ms.
+  Only devices without MSI or MSI-X are asked every 10 ms. `/proc/interrupts` counts them all.
 - **Speed and rest.** Processors from Intel with HWP choose their speed themselves, and
   `arch/x86_64/speed.rs` allows them all of it, with a preference for speed over saving power. Few cores
   can be faster than all of them, but only while the others sleep deeply (C6). That takes 0.2 ms to end,

@@ -14,7 +14,22 @@ until_is() {
 }
 show() { systemctl show -p "$1" --value "$2"; }
 said() { journalctl --no-pager -o cat -u "$1"; }
-units=/etc/systemd/system work=/tmp/services
+units=/etc/systemd/system work=/tmp/services last=/var/lib/check-last
+if [ "$1" = again ]; then
+    # After a restart of the system. Whoever needs another one ended before it, and had all the time.
+    is "the end was in order" "$(cat $last)" "later stops
+later has ended
+first stops
+first has ended"
+    has "the journal has it" "$(journalctl --no-pager -b -1 -o cat -u check-first)" "Stopped check-first.service"
+    is "two starts of the system" "$(journalctl --list-boots | awk 'NR > 1 { print $1 }' | tail -n 2 | tr '\n' ' ')" "-1 0 "
+    has "not one from long ago" "$(journalctl -b -99 2>&1; echo $?)" "is not available"
+    until_is "what belongs to the start" active systemctl is-active check-first
+    is "one after the other" "$(show ActiveState check-later)" active
+    systemctl disable --now check-first check-later 2> /dev/null
+    rm -rf $units/check-* $last
+    echo "services.sh again: $passed passed, $failed failed"; exit
+fi
 rm -rf $work; mkdir -p $work; cd /
 until_is "it runs" running systemctl is-system-running
 is "the models run" "$(systemctl is-active models)" active
@@ -124,6 +139,71 @@ until_is "another one comes" running systemctl is-system-running
 is "nobody runs twice" "$(pgrep -f 'sleep 4000')" ""
 until_is "the models are back" active systemctl is-active models
 
+# At the same time, but in order
+now() { date +%s%N; }
+for name in a b c d; do unit check-slow-$name $'Type=oneshot\nExecStart=/bin/sleep 0.5'; done
+start=$(now); systemctl start check-slow-a check-slow-b check-slow-c check-slow-d; took=$((($(now) - start) / 1000000))
+is "four at the same time ($took ms)" $((took >= 500 && took < 1400)) 1
+printf '[Unit]\nRequires=check-two.service\nAfter=check-two.service\n[Service]\nExecStart=/bin/sh -c "ls %s; exec sleep 100"\n' $work > $units/check-three.service
+printf '[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/sh -c "sleep 0.3; touch %s/two"\n' $work > $units/check-two.service
+systemctl start check-three; until_is "it needs another one" 1 sh -c "journalctl --no-pager -o cat -u check-three | grep -c '^two$'"
+rm $work/two; systemctl restart check-two; until_is "and comes back after it" "active 2" \
+    sh -c "echo \$(systemctl is-active check-three) \$(journalctl --no-pager -o cat -u check-three | grep -c '^two$')"
+systemctl stop check-two; is "and stops with it" "$(systemctl is-active check-three)" inactive
+unit check-two 'ExecStart=/bin/nothing'; sed -i 's/ExecStart=.*/Type=oneshot\nExecStart=\/bin\/false/' $units/check-two.service
+has "not without it" "$(systemctl start check-three 2>&1; echo $?)" "it needs check-two.service, which has failed.
+1"
+systemctl reset-failed
+
+# Whatever a service starts belongs to it, also what leaves its session and its parent
+unit check-daemon $'ExecStart=/bin/sh -c "(setsid sleep 5000 &); exec sleep 6000"'
+systemctl start check-daemon; until_is "both are there" 2 sh -c "pgrep -f 'sleep [56]000$' | wc -l"
+is "and count" "$(show TasksCurrent check-daemon)" 2
+systemctl stop check-daemon; is "both are gone" "$(pgrep -f 'sleep [56]000$')" ""
+unit check-daemon $'KillMode=process\nExecStart=/bin/sh -c "(setsid sleep 5000 &); exec sleep 6000"'
+systemctl start check-daemon; until_is "again both" 2 sh -c "pgrep -f 'sleep [56]000$' | wc -l"
+systemctl stop check-daemon; is "only the main one ends" "$(pgrep -f 'sleep [56]000$' | wc -l)" 1
+pkill -f 'sleep 5000$'
+
+# Limits
+unit check-large $'MemoryMax=32M\nExecStart=/bin/sh -c "x=$(yes | head -c 100M); echo $${#x}; sleep 50"'
+systemctl start check-large; until_is "too much memory" oom-kill show Result check-large
+unit check-loud 'ExecStart=/bin/sh -c "yes | head -n 300000; exec sleep 8000"'
+systemctl start check-loud; until_is "one that says too much" 10001 sh -c "journalctl --no-pager -o cat -u check-loud | grep -c '^y$\|Started'"
+systemctl stop check-loud
+is "the limit" "$(show MemoryMax check-large)" $((32 << 20))
+unit check-many-tasks $'TasksMax=5\nExecStart=/bin/bash -c "for i in 1 2 3 4 5 6 7 8; do sleep 7000 & done; wait"'
+systemctl start check-many-tasks 2> /dev/null; sleep 0.5
+is "not too many programs" "$(($(pgrep -f 'sleep 7000$' | wc -l) < 5))" 1
+systemctl stop check-many-tasks 2> /dev/null
+unit check-limits $'Type=oneshot\nNice=7\nLimitNOFILE=77\nAllowedCPUs=0\nExecStart=/bin/sh -c "ulimit -n; nice; nproc"'
+systemctl start check-limits; is "files, priority, and processors" "$(said check-limits | grep -x '[0-9]*')" "77
+7
+1"
+
+# Timers
+timer() { printf '[Timer]\n%s\n[Install]\nWantedBy=timers.target\n' "$2" > $units/$1.timer; }
+unit check-tick $'Type=oneshot\nExecStart=/bin/sh -c "echo tick >> '$work$'/ticks"'
+timer check-tick $'OnActiveSec=200ms\nOnUnitActiveSec=300ms'
+is "enabled for the timers" "$(systemctl enable --now check-tick.timer 2>&1)" \
+    "Created symlink '$units/timers.target.wants/check-tick.timer' → '$units/check-tick.timer'."
+is "it waits" "$(show SubState check-tick.timer)" waiting
+has "in the list" "$(systemctl list-timers --no-legend)" "check-tick.timer"
+sleep 2; ticks=$(wc -l < $work/ticks); is "again and again ($ticks)" $((ticks >= 3 && ticks <= 8)) 1
+systemctl disable --now check-tick.timer 2> /dev/null; ticks=$(wc -l < $work/ticks); sleep 0.6
+is "until it stops" "$(wc -l < $work/ticks)" "$ticks"
+timer check-tick 'OnCalendar=2098-02-03 04:05'
+# It was started often enough for now.
+systemctl reset-failed check-tick
+systemctl start check-tick.timer
+has "a date" "$(systemctl list-timers --no-legend)" "Mon 2098-02-03 04:05:00"
+rm $work/ticks; before=$(date +%s); date -s '2098-02-03 04:04:59' > /dev/null
+until_is "it comes when the clock is set" tick cat $work/ticks
+date -s "@$((before + 3))" > /dev/null; systemctl stop check-tick.timer
+timer check-tick 'OnCalendar=sometimes'
+has "one that never comes" "$(systemctl start check-tick.timer 2>&1; echo $?)" "does not say when it runs out"
+is "updates have one" "$(systemctl is-active updates.timer)" active
+
 # The journal
 logger -t check -p user.err "a mistake"; echo "from a pipe" | logger -t check
 is "a message" "$(journalctl --no-pager -t check -o cat)" "a mistake
@@ -149,5 +229,21 @@ is "the old way" "$(service models status > /dev/null; echo $?)" 0
 is "which comes first" "$(systemctl get-default)" multi-user.target
 
 systemctl stop check-many@1 check-many@2 2> /dev/null
-rm -rf $units/check-* $work; userdel -r stranger 2> /dev/null
+rm -rf $units/check-* $work; systemctl reset-failed
+# For the restart of the system
+last_unit() {
+    cat > $units/check-$1.service <<END
+[Unit]
+After=$2
+[Service]
+ExecStart=/bin/sh -c "trap 'sleep 0.5; echo $1 has ended >> $last; exit' TERM; while :; do sleep 0.1; done"
+ExecStop=/bin/sh -c "echo $1 stops >> $last"
+[Install]
+WantedBy=multi-user.target
+END
+}
+last_unit first; last_unit later check-first.service
+rm -f $last; systemctl enable --now check-first check-later 2> /dev/null
+is "two for the end" "$(systemctl is-active check-first check-later | sort -u)" active
+userdel -r stranger 2> /dev/null
 echo "services.sh: $passed passed, $failed failed"

@@ -21,6 +21,8 @@ const USAGE: usize = 4102;
 const LAYER: usize = 4103;
 const RECORD: usize = 4104;
 const ROOT: usize = 4105;
+const SIGNAL: usize = 4109;
+const MEMBERS: usize = 4110;
 const CLOSE_RANGE: usize = 436;
 const GET_AFFINITY: usize = 204;
 
@@ -62,6 +64,32 @@ impl Sandbox {
         let fd = call(CREATE, [0; 5])?;
         // SAFETY: The kernel has just made this descriptor for us.
         Ok(Self(unsafe { OwnedFd::from_raw_fd(fd as RawFd) }))
+    }
+
+    /// One that forbids nothing, but holds, counts, and limits its programs. Only for root.
+    pub fn group() -> io::Result<Self> {
+        let fd = call(CREATE, [1, 0, 0, 0, 0])?;
+        // SAFETY: The kernel has just made this descriptor for us.
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd as RawFd) }))
+    }
+
+    /// Gives a signal to all programs inside.
+    pub fn signal(&self, signal: i32) -> io::Result<()> {
+        call(SIGNAL, [self.number(), signal as usize, 0, 0, 0]).map(drop)
+    }
+
+    /// The numbers of all processes inside.
+    pub fn members(&self) -> io::Result<Vec<u32>> {
+        let mut members = vec![0_u32; 16];
+        loop {
+            let place = members.as_mut_ptr() as usize;
+            let count = call(MEMBERS, [self.number(), place, members.len(), 0, 0])?;
+            let is_all = count <= members.len();
+            members.resize(count, 0);
+            if is_all {
+                return Ok(members);
+            }
+        }
     }
 
     fn number(&self) -> usize {
@@ -216,7 +244,10 @@ impl Event {
 /// The processors that this program may use, as bits.
 pub fn own_processors() -> io::Result<u64> {
     let mut set = 0_u64;
-    call(GET_AFFINITY, [0, size_of_val(&set), &raw mut set as usize, 0, 0])?;
+    call(
+        GET_AFFINITY,
+        [0, size_of_val(&set), &raw mut set as usize, 0, 0],
+    )?;
     Ok(set)
 }
 

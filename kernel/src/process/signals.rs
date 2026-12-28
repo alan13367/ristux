@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     fs::{FsResult, PollReady, VfsError},
-    sched::{self, Event, WaitError},
+    sched::{self, CpuTime, Event, WaitError},
     signal::{DEFAULT_HANDLER, IGNORE_HANDLER, Signal},
 };
 
@@ -340,7 +340,7 @@ impl ProcessTable {
                 ProcessState::Zombie(ExitReason::Exited(status)) => WaitStatus::Exited(status),
                 ProcessState::Zombie(ExitReason::Signaled(signal)) => WaitStatus::Signaled(signal),
             },
-            runtime: 0,
+            runtime: CpuTime::default(),
         });
         let wants_signal = self.get(parent).is_some_and(|parent| {
             let flags = parent.actions.get(Signal::Child).flags;

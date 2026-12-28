@@ -145,7 +145,7 @@ pub fn start() {
         return;
     }
     let irq = acpi::read_u16(fadt, 46).and_then(|irq| u8::try_from(irq).ok());
-    let vector = interrupts::register(button_interrupt);
+    let vector = interrupts::register(button_interrupt, interrupts::Owner::Named("power button"));
     let (Some(irq), Some(vector)) = (irq, vector) else {
         crate::println!("Power button: there is no interrupt for it.");
         return;

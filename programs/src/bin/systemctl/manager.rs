@@ -1,786 +1,161 @@
 //! The part that starts services, watches them, and starts them again. `init` runs it as root.
+//!
+//! It is one thread that waits for whatever happens next: the end of a program, a line that one
+//! says, a question, or a certain time. Nothing here may wait for something else. Each service is
+//! at one `Step`, and `Manager::go_on` starts what comes next.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    fs::{self, DirBuilder, File},
-    io::{self, BufRead, BufReader, PipeReader, Read, Write},
-    os::unix::{
-        fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, chown},
-        net::{UnixListener, UnixStream},
-        process::{CommandExt, ExitStatusExt},
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{self, PipeReader, PipeWriter, Read, Write},
+    os::{
+        fd::{AsRawFd, IntoRawFd},
+        unix::net::{UnixListener, UnixStream},
     },
     path::Path,
-    process::{Child, Command, ExitStatus, Stdio},
-    sync::{
-        Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicUsize, Ordering},
-    },
-    thread,
+    rc::Rc,
+    sync::atomic::{AtomicI32, Ordering},
     time::{Duration, Instant},
 };
 
 use ristux_programs::{
-    accounts::{self, Account},
-    dates, describe,
-    peer::Peer,
-    processes::{self, Process},
-    signals,
+    accounts::Account, describe, peer::Peer, processes::Process, sandbox::Sandbox,
 };
 use serde_json::{Value, json};
 
 use crate::{
     SOCKET,
-    journal::{self, Journal},
-    unit::{self, Kill, Kind, Line, Restart, Unit},
+    journal::Journal,
+    program::{self, End, Output, set_nonblocking},
+    service::{self, Phase, Program, Reload, Service, Step, main_commands, send_signal, title},
+    timer::{self, Clock, Next, Timer},
+    unit::{self, Kill, Kind, Unit},
 };
 
-/// What ran before this process, if another one had to take its place.
-const RUNNING: &str = "/run/services.running";
-const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const MOST_CLIENTS: usize = 64;
-const LONGEST_REQUEST: u64 = 64 << 10;
-/// How long what a service leaves behind may take to end.
-const LEFTOVER_TIME: Duration = Duration::from_secs(5);
+const LONGEST_REQUEST: usize = 64 << 10;
+/// How long a client may take to ask, and to read the answer.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// How long processes may take to end after `SIGKILL`.
+const KILL_TIME: Duration = Duration::from_secs(5);
+/// How long what services have left behind may take to end when the computer is turned off.
+const REMAINS_TIME: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum Phase {
-    #[default]
-    Inactive,
-    Activating,
-    Active,
-    Deactivating,
-    /// It waits to be started again.
-    Pausing,
-    Failed,
+/// A status for the command, and what it says.
+type Failure = (u8, String);
+
+/// What a client waits for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Goal {
+    Up,
+    Down,
+    Reloaded,
 }
 
-/// How a run ended.
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum End {
-    Status(i32),
-    Signal(i32),
-    TimeOver,
-    /// It did not run at all, with the status that systemd has for this.
-    NotStarted(i32, String),
+struct Client {
+    stream: UnixStream,
+    peer: Peer,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    goals: Vec<(String, Goal)>,
+    failure: Option<Failure>,
+    /// None while it waits for services, which can take as long as it wants.
+    deadline: Option<Instant>,
+    is_done: bool,
 }
 
-#[derive(Default)]
-struct Entry {
-    unit: Option<Unit>,
-    phase: Phase,
-    /// Somebody wants it to run.
-    is_wanted: bool,
-    /// The thread that takes care of it exists.
-    is_watched: bool,
-    main: Option<u32>,
-    changed: i64,
-    end: Option<End>,
-    is_at_limit: bool,
-    restarts: u32,
-    starts: VecDeque<Instant>,
+/// What `poll` watches. The numbers are places in lists.
+enum Watched {
+    Signals,
+    Requests,
+    Clock,
+    Output(usize),
+    Client(usize),
+    Group(String),
+    Remains(usize),
 }
 
-pub struct Manager {
+struct Manager {
     journal: Journal,
-    entries: Mutex<BTreeMap<String, Entry>>,
-    changed: Condvar,
-    clients: AtomicUsize,
+    services: BTreeMap<String, Service>,
+    timers: BTreeMap<String, Timer>,
+    outputs: Vec<Output>,
+    clients: Vec<Client>,
+    /// Groups of services that have ended, with processes that may go on.
+    remains: Vec<Sandbox>,
+    clock: Clock,
+    boot: Instant,
+    /// The computer is turned off, and this is over then.
+    is_last: bool,
 }
 
-impl End {
-    fn of(status: ExitStatus) -> Self {
-        match (status.code(), status.signal()) {
-            (Some(code), _) => Self::Status(code),
-            (None, signal) => Self::Signal(signal.unwrap_or(0)),
-        }
-    }
+/// The end of a pipe where the handler of signals writes.
+static SIGNALS: AtomicI32 = AtomicI32::new(-1);
 
-    fn is_fine(&self, unit: &Unit) -> bool {
-        match self {
-            Self::Status(code) => *code == 0 || unit.fine_statuses.contains(code),
-            // Whoever sends these means it.
-            Self::Signal(signal) => {
-                unit.kind == Kind::Simple
-                    && [libc::SIGHUP, libc::SIGINT, libc::SIGTERM, libc::SIGPIPE].contains(signal)
-            }
-            _ => false,
-        }
-    }
-
-    fn restarts(&self, unit: &Unit) -> bool {
-        if matches!(self, Self::Status(code) if unit.last_statuses.contains(code)) {
-            return false;
-        }
-        let is_fine = self.is_fine(unit);
-        match unit.restart {
-            Restart::No => false,
-            Restart::Always => true,
-            Restart::OnSuccess => is_fine,
-            Restart::OnFailure => !is_fine,
-            Restart::OnAbnormal => !is_fine && matches!(self, Self::Signal(_) | Self::TimeOver),
-        }
-    }
-
-    /// Such as `code=exited, status=1/FAILURE`.
-    fn text(&self) -> String {
-        match self {
-            Self::Status(0) => "code=exited, status=0/SUCCESS".into(),
-            Self::Status(1) => "code=exited, status=1/FAILURE".into(),
-            Self::Status(code) => format!("code=exited, status={code}/n/a"),
-            Self::Signal(signal) => {
-                format!("code=killed, status={signal}/{}", signal_name(*signal))
-            }
-            Self::TimeOver => "the time was over".into(),
-            Self::NotStarted(code, what) => format!("code=exited, status={code}/{what}"),
-        }
-    }
-
-    fn result(&self) -> &'static str {
-        match self {
-            Self::Status(_) | Self::NotStarted(..) => "exit-code",
-            Self::Signal(_) => "signal",
-            Self::TimeOver => "timeout",
-        }
-    }
+extern "C" fn note_signal(number: libc::c_int) {
+    let byte = number as u8;
+    // SAFETY: The byte is there, and this call may be made in a handler. If the pipe is full,
+    // there is enough in it to wake the loop.
+    unsafe { libc::write(SIGNALS.load(Ordering::Relaxed), (&raw const byte).cast(), 1) };
 }
 
-fn signal_name(number: i32) -> String {
-    let names = [
-        "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2",
-        "PIPE", "ALRM", "TERM",
-    ];
-    let name = names
+fn listen_to_signals() -> io::Result<PipeReader> {
+    let (from, to): (PipeReader, PipeWriter) = io::pipe()?;
+    set_nonblocking(&from)?;
+    set_nonblocking(&to)?;
+    SIGNALS.store(to.into_raw_fd(), Ordering::Relaxed);
+    for signal in [libc::SIGCHLD, libc::SIGTERM] {
+        let handler = note_signal as extern "C" fn(libc::c_int);
+        // SAFETY: The handler only uses what is allowed in one.
+        if unsafe { libc::signal(signal, handler as libc::sighandler_t) } == libc::SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(from)
+}
+
+/// Whether something that waits also waits for itself, over others.
+fn leads_to(
+    from: &str,
+    to: &str,
+    next: &impl Fn(&str) -> Vec<String>,
+    seen: &mut BTreeSet<String>,
+) -> bool {
+    next(from)
         .iter()
-        .find(|name| signals::number(name) == Some(number));
-    name.map_or_else(|| number.to_string(), |name| (*name).to_owned())
-}
-
-fn send_signal(process: i64, signal: i32) {
-    if let Ok(process) = i32::try_from(process)
-        && process > 1
-    {
-        // SAFETY: This takes no pointers.
-        unsafe { libc::kill(process, signal) };
-    }
-}
-
-/// The processes of a service: those in the session of the first one, and what they started.
-fn members(main: u32) -> Vec<Process> {
-    let all = processes::all();
-    let mut own: BTreeSet<_> = all
-        .iter()
-        .filter(|process| process.session == i64::from(main) || process.pid == i64::from(main))
-        .map(|process| process.pid)
-        .collect();
-    loop {
-        let before = own.len();
-        own.extend(
-            all.iter()
-                .filter(|process| own.contains(&process.parent))
-                .map(|process| process.pid)
-                .collect::<Vec<_>>(),
-        );
-        if own.len() == before {
-            break;
-        }
-    }
-    let is_alive = |process: &Process| process.state != 'Z';
-    all.into_iter()
-        .filter(|process| own.contains(&process.pid) && is_alive(process))
-        .collect()
-}
-
-/// Puts the variables of the environment into the words of a command. `$NAME` as a word by itself
-/// becomes several.
-fn fill_in(words: &[String], environment: &[(String, String)]) -> Vec<String> {
-    let value = |name: &str| {
-        let found = environment.iter().rev().find(|(own, _)| own == name);
-        found.map_or("", |(_, value)| value.as_str())
-    };
-    let is_name = |name: &str| {
-        !name.is_empty()
-            && name
-                .chars()
-                .all(|letter| letter.is_ascii_alphanumeric() || letter == '_')
-    };
-    let mut result = Vec::new();
-    for word in words {
-        if let Some(name) = word.strip_prefix('$').filter(|name| is_name(name)) {
-            result.extend(value(name).split_whitespace().map(str::to_owned));
-            continue;
-        }
-        let mut text = String::new();
-        let mut rest = word.as_str();
-        while let Some((before, after)) = rest.split_once('$') {
-            text += before;
-            rest = after;
-            if let Some(after) = rest.strip_prefix('$') {
-                text.push('$');
-                rest = after;
-            } else if let Some((name, after)) =
-                rest.strip_prefix('{').and_then(|rest| rest.split_once('}'))
-                && is_name(name)
-            {
-                text += value(name);
-                rest = after;
-            } else {
-                text.push('$');
-            }
-        }
-        result.push(text + rest);
-    }
-    result
-}
-
-/// The lines of a file with variables, such as those in `/etc/default`.
-fn read_environment(text: &str) -> Vec<(String, String)> {
-    let lines = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with(['#', ';']));
-    let pair = |line: &str| {
-        let (name, value) = line.split_once('=')?;
-        Some((name.trim().to_owned(), unit::words(value).join(" ")))
-    };
-    lines.filter_map(pair).collect()
-}
-
-fn environment_of(unit: &Unit, account: Option<&Account>) -> Result<Vec<(String, String)>, String> {
-    let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
-    let mut environment = vec![pair("PATH", PATH), pair("LANG", "C.UTF-8")];
-    if let Some(account) = account {
-        environment.extend([
-            pair("USER", &account.name),
-            pair("LOGNAME", &account.name),
-            pair("HOME", &account.home),
-            pair("SHELL", &account.shell),
-        ]);
-    }
-    for (name, own) in [
-        ("RUNTIME_DIRECTORY", ("/run", &unit.runtime_directories)),
-        ("STATE_DIRECTORY", ("/var/lib", &unit.state_directories)),
-    ] {
-        if !own.1.is_empty() {
-            let paths: Vec<_> = own
-                .1
-                .iter()
-                .map(|directory| format!("{}/{directory}", own.0))
-                .collect();
-            environment.push((name.to_owned(), paths.join(":")));
-        }
-    }
-    environment.extend(unit.environment.iter().cloned());
-    for path in &unit.environment_files {
-        let (path, may_miss) = path
-            .strip_prefix('-')
-            .map_or((path.as_str(), false), |path| (path, true));
-        match fs::read_to_string(path) {
-            Ok(text) => environment.extend(read_environment(&text)),
-            Err(_) if may_miss => {}
-            Err(err) => return Err(format!("{path}: {}", describe(&err))),
-        }
-    }
-    Ok(environment)
-}
-
-/// Makes the directories in `/run` and `/var/lib` that a service wants, for its user.
-fn make_directories(unit: &Unit, account: Option<&Account>) -> io::Result<()> {
-    let of = |place: &'static str, names: &[String]| {
-        names
-            .iter()
-            .map(|name| Path::new(place).join(name))
-            .collect::<Vec<_>>()
-    };
-    let all = [
-        of("/run", &unit.runtime_directories),
-        of("/var/lib", &unit.state_directories),
-    ]
-    .concat();
-    for path in all {
-        if path.components().any(|part| part.as_os_str() == "..") {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o755)
-            .create(&path)?;
-        if let Some(account) = account {
-            chown(&path, Some(account.user), Some(account.group))?;
-        }
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
-    }
-    Ok(())
+        .any(|name| name == to || seen.insert(name.clone()) && leads_to(name, to, next, seen))
 }
 
 impl Manager {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
-        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    fn tell(&mut self, unit: &str, priority: u8, text: &str) {
+        let text = format!("<{priority}>{text}");
+        self.journal
+            .write(Some(unit), "services", std::process::id(), &text);
     }
 
-    fn wait<'a>(
-        &self,
-        entries: MutexGuard<'a, BTreeMap<String, Entry>>,
-        time: Duration,
-    ) -> MutexGuard<'a, BTreeMap<String, Entry>> {
-        let result = self.changed.wait_timeout(entries, time);
-        result.unwrap_or_else(PoisonError::into_inner).0
-    }
-
-    fn tell(&self, unit: &Unit, priority: u8, text: &str) {
-        self.journal.write(
-            Some(&unit.name),
-            "services",
-            std::process::id(),
-            &format!("<{priority}>{text}"),
-        );
-    }
-
-    fn set(&self, name: &str, change: impl FnOnce(&mut Entry)) {
-        let mut entries = self.lock();
-        let entry = entries.entry(name.to_owned()).or_default();
-        let before = entry.phase;
-        change(entry);
-        if entry.phase != before {
-            entry.changed = dates::now();
-        }
-        // For the next one, if this process should crash
-        let line = |main: u32| {
-            let started = Process::read(&main.to_string())?.started;
-            Some(format!("{main} {started}\n"))
-        };
-        let running: String = entries
-            .values()
-            .filter_map(|entry| line(entry.main?))
-            .collect();
-        let _ = fs::write(RUNNING, running);
-        drop(entries);
-        self.changed.notify_all();
-    }
-
-    // Programs of a service
-
-    /// Lets the lines of a program go to the journal.
-    fn collect(&'static self, unit: &Unit, name: String, main: u32, output: PipeReader) {
-        let unit = unit.name.clone();
-        thread::spawn(move || {
-            let mut output = BufReader::new(output);
-            loop {
-                let mut line = Vec::new();
-                match output
-                    .by_ref()
-                    .take(journal::LONGEST as u64)
-                    .read_until(b'\n', &mut line)
-                {
-                    Ok(0) | Err(_) => return,
-                    Ok(_) => {}
-                }
-                let text = String::from_utf8_lossy(&line);
-                self.journal.write(
-                    Some(&unit),
-                    &name,
-                    main,
-                    text.trim_end_matches(['\n', '\r']),
-                );
-            }
-        });
-    }
-
-    fn output(unit: &Unit, setting: &str) -> io::Result<Option<Stdio>> {
-        let Some((way, path)) = setting.split_once(':') else {
-            return Ok((setting == "null").then(Stdio::null));
-        };
-        let mut options = File::options();
-        options.create(true).mode(0o640);
-        match way {
-            "append" => options.append(true),
-            "file" => options.write(true),
-            "truncate" => options.write(true).truncate(true),
-            _ => {
-                return Err(io::Error::other(format!(
-                    "{}: unknown output {setting}",
-                    unit.name
-                )));
-            }
-        };
-        Ok(Some(options.open(path)?.into()))
-    }
-
-    /// Starts a command of a service. Nothing of this process gets into it.
-    fn spawn(
-        &'static self,
-        unit: &Unit,
-        line: &Line,
-        extra: &[(&str, String)],
-    ) -> Result<Child, End> {
-        let not_started = |code: i32, name: &str, text: String| {
-            self.tell(unit, 3, &text);
-            End::NotStarted(code, name.to_owned())
-        };
-        let account = match &unit.user {
-            None => None,
-            Some(name) => {
-                let found = Account::by_name(name).or_else(|| Account::by_id(name.parse().ok()?));
-                Some(
-                    found.ok_or_else(|| {
-                        not_started(217, "USER", format!("There is no user {name}."))
-                    })?,
-                )
-            }
-        };
-        let mut environment = environment_of(unit, account.as_ref()).map_err(|err| {
-            not_started(203, "EXEC", format!("Cannot read the environment: {err}"))
-        })?;
-        environment.extend(
-            extra
-                .iter()
-                .map(|(name, value)| ((*name).to_owned(), value.clone())),
-        );
-        make_directories(unit, account.as_ref()).map_err(|err| {
-            not_started(
-                233,
-                "RUNTIME_DIRECTORY",
-                format!("Cannot make its directories: {}", describe(&err)),
-            )
-        })?;
-
-        let words = fill_in(&line.words, &environment);
-        let Some((program, arguments)) = words.split_first() else {
-            return Err(not_started(203, "EXEC", "There is no command.".into()));
-        };
-        let mut command = Command::new(program);
-        command
-            .args(arguments)
-            .env_clear()
-            .envs(environment)
-            .stdin(Stdio::null());
-        let directory = unit.directory.as_deref().unwrap_or("/");
-        let (directory, may_miss) = directory
-            .strip_prefix('-')
-            .map_or((directory, false), |rest| (rest, true));
-        let directory = match (directory, &account) {
-            ("~", Some(account)) => account.home.as_str(),
-            ("~", None) => "/root",
-            (directory, _) => directory,
-        };
-        if Path::new(directory).is_dir() || !may_miss {
-            command.current_dir(directory);
-        }
-        if !Path::new(directory).is_dir() && !may_miss {
-            return Err(not_started(
-                200,
-                "CHDIR",
-                format!("There is no directory {directory}."),
-            ));
-        }
-        let mut reader = None;
-        let mut pipe = || -> io::Result<Stdio> {
-            let (from, to) = io::pipe()?;
-            reader = Some(from);
-            Ok(to.into())
-        };
-        let outputs = (|| {
-            let output = Self::output(unit, &unit.output)?;
-            let errors = Self::output(unit, &unit.errors)?;
-            Ok(match (output, errors) {
-                (Some(output), Some(errors)) => (output, Some(errors)),
-                (Some(output), None) if unit.errors == "inherit" => (output, None),
-                (Some(output), None) => (output, Some(pipe()?)),
-                (None, errors) => (pipe()?, errors),
-            })
-        })();
-        let (output, errors) = outputs.map_err(|err: io::Error| {
-            not_started(
-                209,
-                "STDOUT",
-                format!("Cannot open its output: {}", describe(&err)),
-            )
-        })?;
-        command.stdout(output);
-        let copies_output = errors.is_none();
-        if let Some(errors) = errors {
-            command.stderr(errors);
-        }
-        let mask = unit.mask.unwrap_or(0o022);
-        // SAFETY: These are system calls, which may be made between `fork` and `exec`.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::setsid() < 0 || copies_output && libc::dup2(1, 2) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                libc::umask(mask as _);
-                Ok(())
-            });
-        }
-        if let Some(name) = &unit.group {
-            let group = accounts::group(name).or_else(|| name.parse().ok());
-            let group = group
-                .ok_or_else(|| not_started(216, "GROUP", format!("There is no group {name}.")))?;
-            let account = account.clone().unwrap_or_else(|| Account {
-                name: "root".into(),
-                user: 0,
-                group: 0,
-                home: "/root".into(),
-                shell: "/bin/sh".into(),
-            });
-            Account { group, ..account }.apply(&mut command);
-        } else if let Some(account) = &account {
-            account.apply(&mut command);
-        }
-        let child = command.spawn();
-        // The ends of the pipe that belong to the program are closed here.
-        drop(command);
-        let child = child.map_err(|err| {
-            not_started(
-                203,
-                "EXEC",
-                format!("Cannot start {program}: {}", describe(&err)),
-            )
-        })?;
-        if let Some(reader) = reader {
-            let name = program.rsplit('/').next().unwrap_or(program).to_owned();
-            self.collect(unit, name, child.id(), reader);
-        }
-        Ok(child)
-    }
-
-    /// Runs commands one after the other, each until its end.
-    fn run_lines(
-        &'static self,
-        unit: &Unit,
-        lines: &[Line],
-        extra: &[(&str, String)],
-        time: Option<Duration>,
-    ) -> Result<(), End> {
-        let until = time.map(|time| Instant::now() + time);
-        for line in lines {
-            let mut child = match self.spawn(unit, line, extra) {
-                Ok(child) => child,
-                Err(_) if line.may_fail => continue,
-                Err(end) => return Err(end),
-            };
-            let is_first = self
-                .lock()
-                .get(&unit.name)
-                .is_some_and(|entry| entry.main.is_none());
-            if is_first {
-                self.set(&unit.name, |entry| entry.main = Some(child.id()));
-            }
-            let end = self.wait_for(&mut child, until);
-            clear(child.id(), libc::SIGTERM);
-            if is_first {
-                self.set(&unit.name, |entry| entry.main = None);
-            }
-            if !end.is_fine(unit) && !line.may_fail {
-                self.tell(unit, 4, &format!("{} ended: {}", line.words[0], end.text()));
-                return Err(end);
-            }
-        }
-        Ok(())
-    }
-
-    fn wait_for(&self, child: &mut Child, until: Option<Instant>) -> End {
-        let Some(until) = until else {
-            return child.wait().map_or(End::Status(1), End::of);
-        };
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return End::of(status),
-                Ok(None) if Instant::now() < until => thread::sleep(Duration::from_millis(20)),
-                _ => {
-                    clear(child.id(), libc::SIGKILL);
-                    let _ = child.wait();
-                    return End::TimeOver;
-                }
-            }
-        }
-    }
-
-    /// Runs a service once, from its start to its end.
-    fn run_once(&'static self, unit: &Unit) -> End {
-        let is_wanted = || {
-            self.lock()
-                .get(&unit.name)
-                .is_some_and(|entry| entry.is_wanted)
-        };
-        let start_time = unit.start_time.or(match unit.kind {
-            Kind::Simple => Some(Duration::from_secs(90)),
-            Kind::Once => None,
-        });
-        if let Err(end) = self.run_lines(unit, &unit.before_start, &[], start_time) {
-            return end;
-        }
-        let end = match unit.kind {
-            Kind::Once => match self.run_lines(unit, &unit.start, &[], start_time) {
-                Err(end) => end,
-                Ok(()) => {
-                    if unit.stays && is_wanted() {
-                        self.set(&unit.name, |entry| entry.phase = Phase::Active);
-                        self.tell(unit, 6, &format!("Finished {}.", title(unit)));
-                        let mut entries = self.lock();
-                        while entries.get(&unit.name).is_some_and(|entry| entry.is_wanted) {
-                            entries = self.wait(entries, Duration::from_secs(3600));
-                        }
-                    }
-                    End::Status(0)
-                }
-            },
-            Kind::Simple => {
-                let line = unit.start.first().cloned().unwrap_or(Line {
-                    words: Vec::new(),
-                    may_fail: false,
-                });
-                let mut child = match self.spawn(unit, &line, &[]) {
-                    Ok(child) => child,
-                    Err(end) => return end,
-                };
-                let main = child.id();
-                self.set(&unit.name, |entry| {
-                    entry.main = Some(main);
-                    if entry.is_wanted {
-                        entry.phase = Phase::Active;
-                    }
-                });
-                self.tell(unit, 6, &format!("Started {}.", title(unit)));
-                let extra = [("MAINPID", main.to_string())];
-                if !unit.after_start.is_empty() {
-                    let _ = self.run_lines(unit, &unit.after_start, &extra, start_time);
-                }
-                let end = child.wait().map_or(End::Status(1), End::of);
-                if unit.kill != Kill::Main && unit.kill != Kill::Nothing {
-                    clear(main, unit.signal);
-                }
-                if line.may_fail { End::Status(0) } else { end }
-            }
-        };
-        self.set(&unit.name, |entry| entry.main = None);
-        let _ = self.run_lines(unit, &unit.after_stop, &[], Some(unit.stop_time));
-        end
-    }
-
-    /// Takes care of a service until nobody wants it any more or it has ended.
-    fn watch(&'static self, unit: &Unit) {
-        loop {
-            let end = self.run_once(unit);
-            let is_fine = end.is_fine(unit);
-            let mut entries = self.lock();
-            let Some(entry) = entries.get_mut(&unit.name) else {
-                return;
-            };
-            let is_wanted = entry.is_wanted;
-            let now = Instant::now();
-            let starts = &mut entry.starts;
-            while starts
-                .front()
-                .is_some_and(|start| now - *start > unit.starts_within)
-            {
-                starts.pop_front();
-            }
-            let restarts = is_wanted && end.restarts(unit);
-            let is_at_limit = restarts && unit.most_starts > 0 && starts.len() >= unit.most_starts;
-            drop(entries);
-            if !is_fine {
-                self.tell(unit, 5, &format!("Its program ended: {}", end.text()));
-            }
-            if restarts && !is_at_limit {
-                self.set(&unit.name, |entry| {
-                    entry.phase = Phase::Pausing;
-                    entry.end = Some(end);
-                    entry.restarts += 1;
-                });
-                let until = Instant::now() + unit.restart_pause;
-                let mut entries = self.lock();
-                while Instant::now() < until
-                    && entries.get(&unit.name).is_some_and(|entry| entry.is_wanted)
-                {
-                    entries = self.wait(entries, until.saturating_duration_since(Instant::now()));
-                }
-                if let Some(entry) = entries.get_mut(&unit.name)
-                    && entry.is_wanted
-                {
-                    entry.starts.push_back(Instant::now());
-                    let count = entry.restarts;
-                    drop(entries);
-                    self.tell(
-                        unit,
-                        6,
-                        &format!("Starting it again, for the {count}. time."),
-                    );
-                    self.set(&unit.name, |entry| entry.phase = Phase::Activating);
-                    continue;
-                }
-                drop(entries);
-                self.finish(unit, None, false);
-                return;
-            }
-            if is_at_limit {
-                self.tell(
-                    unit,
-                    3,
-                    "It ended too often in a short time, and is not started again.",
-                );
-            }
-            // Whoever stops it does not care how it ends, unless it had to be killed.
-            let is_failed =
-                is_at_limit || !is_fine && (is_wanted || end == End::Signal(libc::SIGKILL));
-            if is_failed {
-                self.tell(
-                    unit,
-                    4,
-                    &format!(
-                        "Failed with result '{}'.",
-                        if is_at_limit {
-                            "start-limit-hit"
-                        } else {
-                            end.result()
-                        }
-                    ),
-                );
-            }
-            self.finish(unit, Some(end), is_failed);
-            if is_at_limit {
-                self.set(&unit.name, |entry| entry.is_at_limit = true);
-            }
+    fn go(&mut self, name: &str, step: Step) {
+        let Some(service) = self.services.get_mut(name) else {
             return;
+        };
+        let before = service.phase();
+        service.step = step;
+        if service.phase() != before {
+            service.changed = timer::today();
         }
     }
 
-    fn finish(&self, unit: &Unit, end: Option<End>, is_failed: bool) {
-        let was_wanted = self
-            .lock()
-            .get(&unit.name)
-            .is_some_and(|entry| entry.is_wanted);
-        if !is_failed {
-            let what = if was_wanted && unit.kind == Kind::Once {
-                "Finished"
-            } else if was_wanted {
-                "Ended:"
-            } else {
-                "Stopped"
-            };
-            self.tell(unit, 6, &format!("{what} {}.", title(unit)));
-        }
-        self.set(&unit.name, |entry| {
-            entry.phase = if is_failed {
-                Phase::Failed
-            } else {
-                Phase::Inactive
-            };
-            entry.is_wanted = false;
-            entry.is_watched = false;
-            entry.main = None;
-            entry.end = end.or(entry.end.take());
-        });
-    }
+    // The way of a service
 
-    // What somebody wants
-
-    /// Starts a service with those that it needs. Errors have the status for the command.
-    fn start(&'static self, name: &str, visited: &mut Vec<String>) -> Result<(), (u8, String)> {
+    /// Starts one after those that it needs, once `advance` lets it.
+    fn start(&mut self, name: &str, visited: &mut Vec<String>) -> Result<(), Failure> {
         if visited.iter().any(|other| other == name) {
             return Ok(());
         }
         visited.push(name.to_owned());
         let failed = |text: String| (1, format!("Failed to start {name}: {text}"));
+        if self.is_last {
+            return Err(failed("The computer is being turned off.".into()));
+        }
         if name.ends_with(".target") && unit::find(name).is_none() {
             // They only say when something happens, which is known here without them.
             return Ok(());
@@ -790,18 +165,17 @@ impl Manager {
             false => failed(text),
         })?;
         for problem in &unit.problems {
-            self.tell(&unit, 4, &format!("{}: {problem}", unit.path.display()));
+            let text = format!("{}: {problem}", unit.path.display());
+            self.tell(name, 4, &text);
         }
-        if unit.start.is_empty() && name.ends_with(".service") {
+        let is_service = name.ends_with(".service");
+        if unit.start.is_empty() && is_service {
             return Err(failed(format!(
                 "Unit {name} has a bad unit file setting: there is no ExecStart."
             )));
         }
-        if unit
-            .problems
-            .iter()
-            .any(|problem| problem.starts_with("Type=forking"))
-        {
+        let mut problems = unit.problems.iter();
+        if problems.any(|problem| problem.starts_with("Type=forking")) {
             return Err(failed(
                 "Type=forking is not supported: the program has to stay in front.".into(),
             ));
@@ -812,148 +186,576 @@ impl Manager {
         for other in &unit.wants {
             let _ = self.start(other, visited);
         }
-        if !name.ends_with(".service") {
+        if name.ends_with(".timer") {
+            return self.start_timer(unit).map_err(failed);
+        }
+        if !is_service {
             return Ok(());
         }
-        let mut entries = self.lock();
-        loop {
-            let entry = entries.entry(name.to_owned()).or_default();
-            match entry.phase {
-                Phase::Active | Phase::Activating if entry.is_wanted => break,
-                _ if entry.is_watched && !entry.is_wanted => {
-                    entries = self.wait(entries, Duration::from_millis(500));
-                }
-                _ => break,
+
+        let service = self.services.entry(name.to_owned()).or_default();
+        service.problem = None;
+        match service.step {
+            Step::Idle => {}
+            // Nobody wants to wait for the end of the pause.
+            Step::Pausing => {
+                service.deadline = None;
+                self.go(name, Step::Waiting);
+                return Ok(());
+            }
+            _ => {
+                service.again = service.is_leaving;
+                return Ok(());
             }
         }
-        let entry = entries.entry(name.to_owned()).or_default();
-        if !entry.is_watched {
-            for condition in &unit.conditions {
-                let (path, wanted) = condition
-                    .strip_prefix('!')
-                    .map_or((condition.as_str(), true), |path| (path, false));
-                if Path::new(path).exists() != wanted {
-                    drop(entries);
-                    self.tell(
-                        &unit,
-                        6,
-                        &format!(
-                            "{} was skipped, because of ConditionPathExists={condition}.",
-                            title(&unit)
-                        ),
-                    );
-                    return Ok(());
-                }
-            }
-            let now = Instant::now();
-            while entry
-                .starts
-                .front()
-                .is_some_and(|start| now - *start > unit.starts_within)
-            {
-                entry.starts.pop_front();
-            }
-            if unit.most_starts > 0 && entry.starts.len() >= unit.most_starts {
-                return Err(failed(format!(
-                    "Unit {name} was started too often in a short time. 'systemctl reset-failed {name}' allows it again."
-                )));
-            }
-            entry.starts.push_back(now);
-            entry.unit = Some(unit.clone());
-            entry.is_wanted = true;
-            entry.is_watched = true;
-            entry.is_at_limit = false;
-            entry.restarts = 0;
-            entry.end = None;
-            entry.phase = Phase::Activating;
-            entry.changed = dates::now();
-            thread::spawn(move || self.watch(&unit));
+        let missing = missing_condition(&unit);
+        if let Some(condition) = missing {
+            service.has_failed = false;
+            let text = format!("{} was skipped, because of {condition}.", title(&unit));
+            self.tell(name, 6, &text);
+            return Ok(());
         }
-        // Until it runs, or has ended
-        while let Some(entry) = entries.get(name)
-            && entry.phase == Phase::Activating
-        {
-            entries = self.wait(entries, Duration::from_secs(1));
+        let now = Instant::now();
+        if !service.may_start(&unit, now) {
+            return Err(failed(format!(
+                "Unit {name} was started too often in a short time. 'systemctl reset-failed {name}' allows it again."
+            )));
         }
-        let end = entries
-            .get(name)
-            .filter(|entry| matches!(entry.phase, Phase::Failed | Phase::Pausing));
-        if let Some(end) = end.and_then(|entry| entry.end.as_ref()) {
-            return Err((
-                1,
-                format!(
-                    "Job for {name} failed: {}.\nSee \"systemctl status {name}\" and \"journalctl -xeu {name}\" for details.",
-                    end.text()
-                ),
-            ));
-        }
+        service.starts.push_back(now);
+        service.unit = Rc::new(unit);
+        (service.is_at_limit, service.has_failed) = (false, false);
+        (service.restarts, service.last_end) = (0, None);
+        self.go(name, Step::Waiting);
         Ok(())
     }
 
-    /// Ends a service, and waits for that.
-    fn stop(&'static self, name: &str) -> Result<(), (u8, String)> {
-        let mut entries = self.lock();
-        let Some(entry) = entries.get_mut(name).filter(|entry| entry.is_watched) else {
-            if unit::find(name).is_none() && !entries.contains_key(name) {
+    fn start_timer(&mut self, unit: Unit) -> Result<(), String> {
+        let (name, timing) = (unit.name.clone(), &unit.timer);
+        if self.timers.contains_key(&name) {
+            return Ok(());
+        }
+        let spans = [
+            &timing.after_boot,
+            &timing.after_begin,
+            &timing.after_start,
+            &timing.after_end,
+        ];
+        if timing.dates.is_empty() && spans.iter().all(|spans| spans.is_empty()) {
+            return Err(format!("Unit {name} does not say when it runs out."));
+        }
+        let text = format!("Started {}.", title(&unit));
+        let timer = Timer::new(Rc::new(unit), Instant::now(), timer::today());
+        self.timers.insert(name.clone(), timer);
+        self.tell(&name, 6, &text);
+        Ok(())
+    }
+
+    /// Stops one and those that cannot be without it. With `again`, they come back afterwards.
+    fn stop(&mut self, name: &str, again: bool) -> Result<(), Failure> {
+        if let Some(timer) = self.timers.remove(name) {
+            let text = format!("Stopped {}.", title(&timer.unit));
+            self.tell(name, 6, &text);
+            return Ok(());
+        }
+        let Some(service) = self.services.get_mut(name) else {
+            if unit::find(name).is_none() {
                 return Err((5, format!("Failed to stop {name}: Unit {name} not loaded.")));
             }
             return Ok(());
         };
-        let Some(unit) = entry.unit.clone() else {
+        if service.step == Step::Idle {
             return Ok(());
-        };
-        let was_wanted = entry.is_wanted;
-        entry.is_wanted = false;
-        entry.phase = Phase::Deactivating;
-        entry.changed = dates::now();
-        let main = entry.main;
-        drop(entries);
-        self.changed.notify_all();
-        if let (true, Some(main)) = (was_wanted, main) {
-            self.tell(&unit, 6, &format!("Stopping {}...", title(&unit)));
-            let extra = [("MAINPID", main.to_string())];
-            let _ = self.run_lines(&unit, &unit.stop, &extra, Some(unit.stop_time));
-            match unit.kill {
-                Kill::All => members(main)
-                    .iter()
-                    .for_each(|process| send_signal(process.pid, unit.signal)),
-                Kill::Main | Kill::Mixed => send_signal(main.into(), unit.signal),
-                Kill::Nothing => {}
-            }
         }
-        let until = Instant::now() + unit.stop_time;
-        let mut is_killed = false;
-        let mut entries = self.lock();
-        while entries
-            .get(name)
-            .is_some_and(|entry| entry.is_watched && !entry.is_wanted)
-        {
-            entries = self.wait(entries, Duration::from_millis(500));
-            if Instant::now() > until && !is_killed {
-                is_killed = true;
-                let main = entries.get(name).and_then(|entry| entry.main);
-                drop(entries);
-                self.tell(&unit, 4, "It did not end in time, and is killed.");
-                if let Some(main) = main {
-                    members(main)
-                        .iter()
-                        .for_each(|process| send_signal(process.pid, libc::SIGKILL));
-                }
-                entries = self.lock();
+        service.again = again;
+        if std::mem::replace(&mut service.is_leaving, true) {
+            return Ok(());
+        }
+        let (step, unit) = (service.step, Rc::clone(&service.unit));
+        let needs_it = |other: &Service| {
+            let mut names = other.unit.requires.iter().chain(&other.unit.part_of);
+            other.step != Step::Idle && names.any(|own| own == name)
+        };
+        let others = self.services.iter().filter(|(_, other)| needs_it(other));
+        let others: Vec<_> = others.map(|(other, _)| other.clone()).collect();
+        for other in others {
+            self.stop(&other, again)?;
+        }
+        match step {
+            Step::Waiting | Step::Pausing => {
+                self.tell(name, 6, &format!("Stopped {}.", title(&unit)));
+                self.rest(name, false);
             }
+            Step::Before(_) | Step::Main(_) | Step::After(_) => {
+                self.tell(name, 6, &format!("Stopping {}...", title(&unit)));
+                self.end_programs(name);
+            }
+            Step::Running | Step::Stays => {
+                self.tell(name, 6, &format!("Stopping {}...", title(&unit)));
+                match self.services.get_mut(name) {
+                    // It still reads its settings. Its end goes on when that has ended.
+                    Some(Service {
+                        control: Some(control),
+                        ..
+                    }) => send_signal(control.child.id(), libc::SIGKILL),
+                    _ => self.go(name, Step::Leaving),
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
 
-    fn reload(&'static self, name: &str) -> Result<(), (u8, String)> {
-        let entries = self.lock();
-        let running = entries
-            .get(name)
-            .and_then(|entry| Some((entry.unit.clone()?, entry.main?)));
-        drop(entries);
-        let failed = |text: &str| (1, format!("Failed to reload {name}: {text}"));
-        let (_, main) = running.ok_or_else(|| failed(&format!("Unit {name} is not active.")))?;
-        let unit = Unit::load(name).map_err(|text| failed(&text))?;
+    /// Lets services begin or end whose turn has come.
+    fn advance(&mut self) {
+        loop {
+            let mut has_changed = false;
+            let waiting = self.services.iter();
+            let waiting =
+                waiting.filter(|(_, it)| [Step::Waiting, Step::Leaving].contains(&it.step));
+            let waiting: Vec<_> = waiting.map(|(name, it)| (name.clone(), it.step)).collect();
+            for (name, step) in waiting {
+                // One before it in the list can have changed it.
+                let is_same = self.services.get(&name).is_some_and(|it| it.step == step);
+                if !is_same || self.has_to_wait(&name, step) {
+                    continue;
+                }
+                has_changed = true;
+                if step == Step::Waiting {
+                    self.begin(&name);
+                } else {
+                    self.begin_end(&name);
+                }
+            }
+            if !has_changed {
+                return;
+            }
+        }
+    }
+
+    /// Those that have to be started before a service, or stopped before it.
+    fn before(&self, name: &str, step: Step) -> Vec<String> {
+        let Some(own) = self.services.get(name) else {
+            return Vec::new();
+        };
+        let comes_after = |later: &Unit, earlier: &Unit| {
+            later.after.contains(&earlier.name) || earlier.before.contains(&later.name)
+        };
+        let others = self.services.iter().filter(|(other, _)| *other != name);
+        let others = others.filter(|(_, other)| match step {
+            // Also one that ends now, but only to start again.
+            Step::Waiting => {
+                (other.step.is_starting() || other.again) && comes_after(&own.unit, &other.unit)
+            }
+            _ => {
+                other.is_leaving && other.step != Step::Idle && comes_after(&other.unit, &own.unit)
+            }
+        });
+        others.map(|(other, _)| other.clone()).collect()
+    }
+
+    /// Whether others come first. Circles are cut, or nobody in them would ever begin.
+    fn has_to_wait(&self, name: &str, step: Step) -> bool {
+        let next = |other: &str| match self.services.get(other) {
+            Some(service) if service.step == step => self.before(other, step),
+            _ => Vec::new(),
+        };
+        let others = self.before(name, step);
+        let mut others = others.iter();
+        others.any(|other| !leads_to(other, name, &next, &mut BTreeSet::new()))
+    }
+
+    fn begin(&mut self, name: &str) {
+        let Some(service) = self.services.get(name) else {
+            return;
+        };
+        let unit = Rc::clone(&service.unit);
+        let has_failed = |other: &&String| {
+            let other = self.services.get(*other);
+            other.is_some_and(|other| other.has_failed || other.problem.is_some())
+        };
+        if let Some(other) = unit.requires.iter().find(has_failed) {
+            let text = format!("it needs {other}, which has failed.");
+            self.give_up(name, text);
+            return;
+        }
+        let (group, problems) = match service::make_group(&unit) {
+            Ok(made) => made,
+            Err(err) => {
+                self.give_up(name, format!("there is no group for its processes: {err}"));
+                return;
+            }
+        };
+        for problem in problems {
+            self.tell(name, 4, &problem);
+        }
+        let start_time = unit.start_time.or(match unit.kind {
+            Kind::Simple => Some(Duration::from_secs(90)),
+            Kind::Once => None,
+        });
+        if let Some(service) = self.services.get_mut(name) {
+            service.group = Some(group);
+            service.end = None;
+            service.is_killed = false;
+            service.uses.started = Some(Instant::now());
+            service.deadline = deadline(start_time);
+        }
+        self.go(name, Step::Before(0));
+        self.go_on(name);
+    }
+
+    /// It cannot even begin.
+    fn give_up(&mut self, name: &str, why: String) {
+        let text = format!("Failed to start {name}: {why}");
+        self.tell(name, 3, &text);
+        if let Some(service) = self.services.get_mut(name) {
+            service.problem = Some((1, text));
+        }
+        self.rest(name, true);
+    }
+
+    fn begin_end(&mut self, name: &str) {
+        let is_last = self.is_last;
+        let Some(service) = self.services.get_mut(name) else {
+            return;
+        };
+        service.deadline = deadline(Some(service.unit.stop_time(is_last)));
+        // The commands for the end are for a service that is still there.
+        let has_gone = service.main.is_none() && service.unit.kind == Kind::Simple;
+        if has_gone {
+            self.end_programs(name);
+        } else {
+            self.go(name, Step::Stop(0));
+            self.go_on(name);
+        }
+    }
+
+    /// Starts the command that comes next, or goes to the next step if there is none.
+    fn go_on(&mut self, name: &str) {
+        loop {
+            let Some(service) = self.services.get(name) else {
+                return;
+            };
+            let unit = Rc::clone(&service.unit);
+            let main_count = main_commands(&unit);
+            let (line, following) = match service.step {
+                Step::Before(at) => match unit.before_start.get(at) {
+                    Some(line) => (line, Step::Before(at + 1)),
+                    None => {
+                        self.go(name, Step::Main(0));
+                        continue;
+                    }
+                },
+                Step::Main(at) if at < main_count => (&unit.start[at], Step::Main(at + 1)),
+                Step::Main(_) => {
+                    self.go(name, Step::After(0));
+                    continue;
+                }
+                Step::After(at) => match unit.after_start.get(at) {
+                    Some(line) => (line, Step::After(at + 1)),
+                    None => return self.has_started(name),
+                },
+                Step::Stop(at) => match unit.stop.get(at) {
+                    Some(line) => (line, Step::Stop(at + 1)),
+                    None => return self.end_programs(name),
+                },
+                Step::Cleaning(at) => match unit.after_stop.get(at) {
+                    Some(line) => (line, Step::Cleaning(at + 1)),
+                    None => return self.finish(name),
+                },
+                _ => return,
+            };
+            let is_main = matches!(service.step, Step::Main(_));
+            let is_over = matches!(service.step, Step::Stop(_) | Step::Cleaning(_));
+            match self.start_program(name, &unit, line, is_main) {
+                // The main program of these is there for as long as the service.
+                Ok(()) if is_main && unit.kind == Kind::Simple => self.go(name, Step::After(0)),
+                Ok(()) => return,
+                Err(_) if is_main && unit.kind == Kind::Simple && line.may_fail => {
+                    return self.fail(name, End::Status(0));
+                }
+                Err(_) if line.may_fail || is_over => self.go(name, following),
+                Err(end) => return self.fail(name, end),
+            }
+        }
+    }
+
+    fn start_program(
+        &mut self,
+        name: &str,
+        unit: &Unit,
+        line: &unit::Line,
+        is_main: bool,
+    ) -> Result<(), End> {
+        let Some(service) = self.services.get_mut(name) else {
+            return Err(End::Status(1));
+        };
+        let Some(group) = &service.group else {
+            return Err(End::Status(1));
+        };
+        let main = service.main_number();
+        let extra = main.map(|main| ("MAINPID", main.to_string()));
+        match program::start(unit, line, extra.as_slice(), group) {
+            Ok((child, output)) => {
+                let program = Program {
+                    child,
+                    may_fail: line.may_fail,
+                };
+                if is_main {
+                    service.main = Some(program);
+                } else {
+                    service.control = Some(program);
+                }
+                self.outputs.extend(output);
+                Ok(())
+            }
+            Err((end, text)) => {
+                self.tell(name, 3, &text);
+                Err(end)
+            }
+        }
+    }
+
+    fn has_started(&mut self, name: &str) {
+        let Some(service) = self.services.get_mut(name) else {
+            return;
+        };
+        service.deadline = None;
+        let unit = Rc::clone(&service.unit);
+        match unit.kind {
+            Kind::Simple => {
+                self.go(name, Step::Running);
+                self.tell(name, 6, &format!("Started {}.", title(&unit)));
+            }
+            Kind::Once if unit.stays => {
+                self.go(name, Step::Stays);
+                self.tell(name, 6, &format!("Finished {}.", title(&unit)));
+            }
+            Kind::Once => self.fail(name, End::Status(0)),
+        }
+    }
+
+    /// The run is over, whether that is good or bad.
+    fn fail(&mut self, name: &str, end: End) {
+        if let Some(service) = self.services.get_mut(name) {
+            service.end.get_or_insert(end);
+        }
+        self.end_programs(name);
+    }
+
+    /// Tells the programs to end that are left.
+    fn end_programs(&mut self, name: &str) {
+        let is_last = self.is_last;
+        let Some(service) = self.services.get_mut(name) else {
+            return;
+        };
+        service.deadline = deadline(Some(service.unit.stop_time(is_last)));
+        let signal = service.unit.signal;
+        match service.unit.kill {
+            Kill::All => service.signal_all(signal),
+            Kill::Main | Kill::Mixed => service.signal_own(signal),
+            Kill::Nothing => {}
+        }
+        // One that was stopped would never hear it.
+        service.signal_own(libc::SIGCONT);
+        self.go(name, Step::Ending);
+        self.check_end(name);
+    }
+
+    /// Goes on if nothing is left that has to end first.
+    fn check_end(&mut self, name: &str) {
+        let is_last = self.is_last;
+        let Some(service) = self.services.get_mut(name) else {
+            return;
+        };
+        if service.step != Step::Ending || service.main.is_some() || service.control.is_some() {
+            return;
+        }
+        if service.takes_all() && !service.is_empty() {
+            if service.unit.kill == Kill::Mixed {
+                service.signal_all(libc::SIGKILL);
+            }
+            return;
+        }
+        service.deadline = deadline(Some(service.unit.stop_time(is_last)));
+        self.go(name, Step::Cleaning(0));
+        self.go_on(name);
+    }
+
+    /// Everything has ended. Now it starts again, or rests.
+    fn finish(&mut self, name: &str) {
+        let now = Instant::now();
+        let Some(service) = self.services.get_mut(name) else {
+            return;
+        };
+        let unit = Rc::clone(&service.unit);
+        let mut end = service.end.take().unwrap_or(End::Status(0));
+        if end == End::Signal(libc::SIGKILL) && service.was_too_large() {
+            end = End::TooLarge;
+        }
+        let is_fine = end.is_fine(&unit);
+        let is_wanted = !service.is_leaving;
+        let wants_restart = is_wanted && end.restarts(&unit);
+        let is_at_limit = wants_restart && !service.may_start(&unit, now);
+        let consumption = service.consumption();
+        service.last_end = Some(end.clone());
+        service.uses.ended = Some(now);
+        service.is_at_limit = is_at_limit;
+        // What may stay is not ended with the group.
+        let group = service.group.take();
+        if !service.takes_all()
+            && let Some(group) = group
+        {
+            self.remains.push(group);
+        }
+
+        if !is_fine {
+            self.tell(name, 5, &format!("Its program ended: {}", end.text()));
+        }
+        if let Some(text) = consumption {
+            self.tell(name, 6, &text);
+        }
+        if wants_restart && !is_at_limit {
+            if let Some(service) = self.services.get_mut(name) {
+                service.restarts += 1;
+                service.deadline = now.checked_add(unit.restart_pause);
+            }
+            self.go(name, Step::Pausing);
+            return;
+        }
+        if is_at_limit {
+            let text = "It ended too often in a short time, and is not started again.";
+            self.tell(name, 3, text);
+        }
+        // Whoever stops it does not care how it ends, unless it had to be killed.
+        let has_failed =
+            is_at_limit || !is_fine && (is_wanted || end == End::Signal(libc::SIGKILL));
+        if has_failed {
+            let result = if is_at_limit {
+                "start-limit-hit"
+            } else {
+                end.result()
+            };
+            self.tell(name, 4, &format!("Failed with result '{result}'."));
+        } else {
+            let what = match (is_wanted, unit.kind) {
+                (true, Kind::Once) => "Finished",
+                (true, Kind::Simple) => "Ended:",
+                (false, _) => "Stopped",
+            };
+            self.tell(name, 6, &format!("{what} {}.", title(&unit)));
+        }
+        self.rest(name, has_failed);
+    }
+
+    /// Nothing of it runs any more.
+    fn rest(&mut self, name: &str, has_failed: bool) {
+        let Some(service) = self.services.get_mut(name) else {
+            return;
+        };
+        (service.deadline, service.is_leaving) = (None, false);
+        let again = std::mem::take(&mut service.again);
+        self.go(name, Step::Idle);
+        if let Some(service) = self.services.get_mut(name) {
+            service.has_failed = has_failed;
+        }
+        if again && let Err(failure) = self.start(name, &mut Vec::new()) {
+            self.tell(name, 3, &failure.1);
+            if let Some(service) = self.services.get_mut(name) {
+                service.problem = Some(failure);
+            }
+        }
+    }
+
+    // What happens to its programs
+
+    /// Finds the programs that have ended.
+    fn take_ends(&mut self) {
+        let mut ended = Vec::new();
+        for (name, service) in &mut self.services {
+            for (program, is_main) in [(&mut service.main, true), (&mut service.control, false)] {
+                if let Some(running) = program
+                    && let Some(status) = running.child.try_wait().transpose()
+                {
+                    let end = status.map_or(End::Status(1), End::of);
+                    let may_fail = running.may_fail;
+                    ended.push((name.clone(), running.child.id(), is_main, may_fail, end));
+                    *program = None;
+                }
+            }
+        }
+        for (name, process, is_main, may_fail, end) in ended {
+            // What it has said last belongs before the news of its end.
+            let mut outputs = self.outputs.iter_mut();
+            if let Some(output) = outputs.find(|output| output.process == process) {
+                output.read(&mut self.journal, true);
+            }
+            if is_main {
+                self.main_ended(&name, may_fail, end);
+            } else {
+                self.control_ended(&name, may_fail, end);
+            }
+        }
+    }
+
+    fn main_ended(&mut self, name: &str, may_fail: bool, end: End) {
+        let Some(service) = self.services.get_mut(name) else {
+            return;
+        };
+        let end = if may_fail { End::Status(0) } else { end };
+        match service.step {
+            Step::Main(at) if end.is_fine(&service.unit) => {
+                self.go(name, Step::Main(at + 1));
+                self.go_on(name);
+            }
+            Step::Main(_) | Step::After(_) | Step::Running => self.fail(name, end),
+            _ => {
+                service.end.get_or_insert(end);
+                self.check_end(name);
+            }
+        }
+    }
+
+    fn control_ended(&mut self, name: &str, may_fail: bool, end: End) {
+        let Some(service) = self.services.get_mut(name) else {
+            return;
+        };
+        let (step, unit) = (service.step, Rc::clone(&service.unit));
+        let is_fine = may_fail || end.is_fine(&unit);
+        let (lines, at) = match step {
+            Step::Before(at) => {
+                // Nothing of it may stay when the next one begins.
+                service.signal_all(libc::SIGKILL);
+                (&unit.before_start, at)
+            }
+            Step::After(at) => (&unit.after_start, at),
+            Step::Stop(at) => (&unit.stop, at),
+            Step::Cleaning(at) => (&unit.after_stop, at),
+            Step::Running => return self.reload_ended(name, is_fine.then_some(()).ok_or(end)),
+            _ => return self.check_end(name),
+        };
+        if !is_fine {
+            let text = format!("{} ended: {}", lines[at].words[0], end.text());
+            self.tell(name, 4, &text);
+        }
+        match step {
+            Step::Before(at) if is_fine => self.go(name, Step::Before(at + 1)),
+            Step::After(at) if is_fine => self.go(name, Step::After(at + 1)),
+            Step::Stop(at) => self.go(name, Step::Stop(at + 1)),
+            Step::Cleaning(at) => self.go(name, Step::Cleaning(at + 1)),
+            _ => return self.fail(name, end),
+        }
+        self.go_on(name);
+    }
+
+    fn reload(&mut self, name: &str) -> Result<(), Failure> {
+        let failed = |text: String| (1, format!("Failed to reload {name}: {text}"));
+        let is_running = |service: &&mut Service| service.step == Step::Running;
+        let service = self.services.get_mut(name).filter(is_running);
+        let service = service.ok_or_else(|| failed(format!("Unit {name} is not active.")))?;
+        if service.reload.is_some() {
+            return Ok(());
+        }
+        let unit = Unit::load(name).map_err(failed)?;
         if unit.reload.is_empty() {
             return Err((
                 3,
@@ -962,44 +764,182 @@ impl Manager {
                 ),
             ));
         }
-        let result = self.run_lines(
-            &unit,
-            &unit.reload,
-            &[("MAINPID", main.to_string())],
-            Some(unit.stop_time),
-        );
-        result.map_err(|end| failed(&end.text()))
+        service.deadline = deadline(Some(unit.stop_time(false)));
+        service.reload = Some(Reload {
+            unit: Rc::new(unit),
+            at: 0,
+            error: None,
+        });
+        self.go_on_reload(name);
+        Ok(())
+    }
+
+    fn go_on_reload(&mut self, name: &str) {
+        let Some(service) = self.services.get_mut(name) else {
+            return;
+        };
+        while let Some(reload) = &service.reload
+            && reload.error.is_none()
+        {
+            let (unit, at) = (Rc::clone(&reload.unit), reload.at);
+            let Some(line) = unit.reload.get(at) else {
+                break;
+            };
+            match self.start_program(name, &unit, line, false) {
+                Ok(()) => return,
+                Err(end) => return self.reload_ended(name, line.may_fail.then_some(()).ok_or(end)),
+            }
+        }
+        service.deadline = None;
+    }
+
+    /// A command of `ExecReload=` has ended.
+    fn reload_ended(&mut self, name: &str, result: Result<(), End>) {
+        let Some(service) = self.services.get_mut(name) else {
+            return;
+        };
+        if let Some(reload) = &mut service.reload {
+            reload.at += 1;
+            reload.error = result.err().map(|end| end.text());
+        }
+        if service.is_leaving {
+            self.go(name, Step::Leaving);
+        } else {
+            self.go_on_reload(name);
+        }
+    }
+
+    /// Something has taken too long, or a pause is over.
+    fn time_is_over(&mut self, name: &str) {
+        let is_last = self.is_last;
+        let Some(service) = self.services.get_mut(name) else {
+            return;
+        };
+        service.deadline = None;
+        match service.step {
+            Step::Before(_) | Step::Main(_) | Step::After(_) => {
+                self.tell(name, 4, "It did not start in time.");
+                self.fail(name, End::TimeOver);
+            }
+            Step::Stop(_) | Step::Cleaning(_) | Step::Running => {
+                service.deadline = deadline(Some(service.unit.stop_time(is_last)));
+                if let Some(control) = &service.control {
+                    send_signal(control.child.id(), libc::SIGKILL);
+                }
+            }
+            Step::Ending if !service.is_killed => {
+                service.is_killed = true;
+                service.deadline = deadline(Some(KILL_TIME));
+                if service.takes_all() {
+                    service.signal_all(libc::SIGKILL);
+                } else {
+                    service.signal_own(libc::SIGKILL);
+                }
+                self.tell(name, 4, "It did not end in time, and is killed.");
+            }
+            Step::Ending => {
+                // Only the kernel can keep them now, and others should not wait for that.
+                (service.main, service.control) = (None, None);
+                service.end.get_or_insert(End::Signal(libc::SIGKILL));
+                self.tell(name, 3, "Some of its processes do not end.");
+                self.go(name, Step::Cleaning(0));
+                self.go_on(name);
+            }
+            Step::Pausing => {
+                service.starts.push_back(Instant::now());
+                let text = format!("Starting it again, for the {}. time.", service.restarts);
+                self.go(name, Step::Waiting);
+                self.tell(name, 6, &text);
+            }
+            _ => {}
+        }
+    }
+
+    // Timers
+
+    /// When a timer runs out. Nothing while what it starts is still at work.
+    fn next_of(&self, timer: &Timer) -> Option<Next> {
+        let service = self.services.get(&timer.target);
+        if service.is_some_and(|service| service.step != Step::Idle) {
+            return None;
+        }
+        let uses = service.map(|service| service.uses).unwrap_or_default();
+        Some(timer.next(self.boot, uses))
+    }
+
+    /// Starts what is due. Returns when the next one is.
+    fn run_timers(&mut self) -> Option<Instant> {
+        let (now, date) = (Instant::now(), timer::today());
+        let is_due = |timer: &Timer| {
+            let next = self.next_of(timer);
+            next.is_some_and(|next| next.is_over(now, date))
+        };
+        let due = self.timers.iter().filter(|(_, timer)| is_due(timer));
+        let due: Vec<_> = due.map(|(name, _)| name.clone()).collect();
+        for name in due {
+            let Some(timer) = self.timers.get_mut(&name) else {
+                continue;
+            };
+            timer.note(now, date);
+            let target = timer.target.clone();
+            if let Err((_, text)) = self.start(&target, &mut Vec::new()) {
+                self.tell(&name, 4, text.lines().next().unwrap_or_default());
+            }
+        }
+        let next = self.timers.values().filter_map(|timer| self.next_of(timer));
+        let next: Vec<_> = next.collect();
+        let date = next.iter().filter_map(|next| next.date).min();
+        if let Err(err) = self.clock.set(date) {
+            eprintln!("no timer for dates: {}", describe(&err));
+        }
+        next.iter().filter_map(|next| next.at).min()
     }
 
     // Requests
 
-    fn status(&self, name: &str) -> Value {
+    fn status(&self, name: &str, enabled: &[String]) -> Value {
         let found = Unit::load(name);
-        let entries = self.lock();
-        let none = Entry::default();
-        let entry = entries.get(name).unwrap_or(&none);
-        let unit = found.as_ref().ok().or(entry.unit.as_ref());
-        let own = entry.main.map(members).unwrap_or_default();
-        let list: Vec<_> = own
+        let none = Service::default();
+        let service = self.services.get(name);
+        let timer = self.timers.get(name);
+        let known = service.map(|service| &*service.unit);
+        let known = known.or(timer.map(|timer| &*timer.unit));
+        let service = service.unwrap_or(&none);
+        let unit = found.as_ref().ok().or(known);
+        let numbers = service.members();
+        let processes = numbers
             .iter()
+            .filter_map(|it| Process::read(&it.to_string()));
+        let processes: Vec<_> = processes
             .map(|process| json!({"pid": process.pid, "command": process.command_line()}))
             .collect();
-        let (active, sub) = match entry.phase {
-            Phase::Inactive => ("inactive", "dead"),
-            Phase::Activating => ("activating", "start"),
-            Phase::Active if entry.main.is_some() => ("active", "running"),
-            Phase::Active => ("active", "exited"),
-            Phase::Deactivating => ("deactivating", "stop-sigterm"),
-            Phase::Pausing => ("activating", "auto-restart"),
-            Phase::Failed => ("failed", "failed"),
+        let usage = service.usage();
+        let next = timer.map(|timer| self.next_of(timer));
+        let (active, sub) = match (service.phase(), next) {
+            (_, Some(Some(_))) => ("active", "waiting"),
+            (_, Some(None)) => ("active", "running"),
+            (Phase::Inactive, _) => ("inactive", "dead"),
+            (Phase::Activating, _) => ("activating", "start"),
+            (Phase::Active, _) if service.step == Step::Stays => ("active", "exited"),
+            (Phase::Active, _) => ("active", "running"),
+            (Phase::Deactivating, _) => ("deactivating", "stop-sigterm"),
+            (Phase::Pausing, _) => ("activating", "auto-restart"),
+            (Phase::Failed, _) => ("failed", "failed"),
         };
-        let file = unit::file_state(name);
+        let file = unit::file_state_among(name, enabled);
         let loaded = match &found {
             Ok(_) => "loaded",
             Err(_) if file == Some("masked") => "masked",
             Err(text) if text.ends_with("not found.") => "not-found",
             Err(_) => "error",
         };
+        let result = match (&service.last_end, service.is_at_limit) {
+            (_, true) => "start-limit-hit",
+            (Some(end), _) if service.has_failed => end.result(),
+            _ => "success",
+        };
+        let shown = next.flatten();
+        let shown = shown.and_then(|next| next.shown(Instant::now(), timer::today()));
         json!({
             "name": name,
             "description": unit.map_or(name, |unit| &unit.description),
@@ -1010,35 +950,75 @@ impl Manager {
             "enabled": file,
             "active": active,
             "sub": sub,
-            "result": match (&entry.end, entry.is_at_limit) {
-                (_, true) => "start-limit-hit",
-                (Some(end), _) if entry.phase == Phase::Failed => end.result(),
-                _ => "success",
-            },
-            "end": entry.end.as_ref().map(End::text),
-            "code": match entry.end { Some(End::Status(code) | End::NotStarted(code, _) | End::Signal(code)) => code, _ => 0 },
-            "main": entry.main,
-            "since": entry.changed,
-            "restarts": entry.restarts,
-            "tasks": own.iter().map(|process| process.threads).sum::<u64>(),
-            "memory": own.iter().map(|process| process.resident * 1024).sum::<u64>(),
-            "ticks": own.iter().map(Process::ticks).sum::<u64>(),
-            "processes": list,
+            "result": result,
+            "end": service.last_end.as_ref().map(End::text),
+            "code": service.last_end.as_ref().map_or(0, End::code),
+            "main": service.main_number(),
+            "since": timer.map_or(service.changed, |timer| timer.since),
+            "restarts": service.restarts,
+            "tasks": usage.threads,
+            "most_tasks": service.unit.most_tasks,
+            "memory": usage.memory,
+            "memory_peak": usage.most_memory,
+            "most_memory": service.unit.most_memory,
+            "cpu_nanos": usage.runtime,
+            "processes": processes,
             "problems": unit.map(|unit| unit.problems.clone()),
+            "target": timer.map(|timer| &timer.target),
+            "next": shown,
+            "last": timer.and_then(|timer| timer.last_date),
         })
     }
 
-    fn known(&self) -> Vec<String> {
+    fn known(&self, enabled: &[String]) -> Vec<String> {
         let mut names = unit::all_names();
-        names.extend(self.lock().keys().cloned());
-        names.extend(unit::enabled());
+        names.extend(self.services.keys().cloned());
+        names.extend(self.timers.keys().cloned());
+        names.extend(enabled.iter().cloned());
         names.retain(|name| !name.contains("@."));
         names.sort();
         names.dedup();
         names
     }
 
-    fn answer(&'static self, request: &Value, peer: Peer) -> Result<Value, (u8, String)> {
+    /// Whether what a client waits for is there. `None` if not yet.
+    fn result(&self, name: &str, goal: Goal) -> Option<Result<(), Failure>> {
+        let Some(service) = self.services.get(name) else {
+            return Some(Ok(()));
+        };
+        let is_moving = service.is_leaving || service.again;
+        match goal {
+            Goal::Down => (service.step == Step::Idle || service.again).then_some(Ok(())),
+            Goal::Reloaded => {
+                if service.control.is_some() && service.step == Step::Running {
+                    return None;
+                }
+                let error = service.reload.as_ref().and_then(|it| it.error.as_ref());
+                Some(match error {
+                    Some(text) => Err((1, format!("Failed to reload {name}: {text}"))),
+                    None => Ok(()),
+                })
+            }
+            Goal::Up if is_moving => None,
+            Goal::Up => match (service.step, &service.problem, &service.last_end) {
+                (Step::Idle, Some(problem), _) => Some(Err(problem.clone())),
+                (Step::Idle, _, Some(end)) if service.has_failed => {
+                    Some(Err(job_failed(name, end)))
+                }
+                (Step::Pausing, _, Some(end)) => Some(Err(job_failed(name, end))),
+                (Step::Idle | Step::Running | Step::Stays | Step::Pausing, ..) => Some(Ok(())),
+                _ => None,
+            },
+        }
+    }
+
+    /// Does what somebody asks for. Without an answer, the goals say what to wait for.
+    fn answer(
+        &mut self,
+        request: &Value,
+        peer: Peer,
+        goals: &mut Vec<(String, Goal)>,
+    ) -> Result<Value, Failure> {
         let verb = request["verb"].as_str().unwrap_or_default();
         let units = request["units"].as_array().into_iter().flatten();
         let units: Vec<_> = units.filter_map(Value::as_str).collect();
@@ -1048,31 +1028,17 @@ impl Manager {
         }
         match verb {
             "status" => {
+                let enabled = unit::enabled();
                 let names = if units.is_empty() {
-                    self.known()
+                    self.known(&enabled)
                 } else {
                     units.iter().map(|name| (*name).to_owned()).collect()
                 };
-                return Ok(names.iter().map(|name| self.status(name)).collect());
+                let states = names.iter().map(|name| self.status(name, &enabled));
+                return Ok(states.collect());
             }
             "log" => {
-                let name = request["name"].as_str().filter(|name| !name.is_empty());
-                let user = Account::by_id(peer.user).map(|account| account.name);
-                let name = name
-                    .map(str::to_owned)
-                    .or(user)
-                    .unwrap_or_else(|| peer.user.to_string());
-                let name: String = name
-                    .chars()
-                    .filter(|letter| !letter.is_control())
-                    .take(64)
-                    .collect();
-                let priority = request["priority"].as_u64().unwrap_or(5).min(7);
-                let text = request["text"].as_str().unwrap_or_default();
-                for line in text.lines() {
-                    self.journal
-                        .write(None, &name, peer.process, &format!("<{priority}>{line}"));
-                }
+                self.log(request, peer);
                 return Ok(Value::Null);
             }
             _ => {}
@@ -1090,189 +1056,460 @@ impl Manager {
         }
         let mut last = Ok(Value::Null);
         for name in units {
-            let is_active = || {
-                let entries = self.lock();
-                entries.get(name).is_some_and(|entry| entry.is_wanted)
-            };
-            let restart = || {
-                self.stop(name).or_else(|(status, text)| {
-                    if status == 5 {
-                        Ok(())
-                    } else {
-                        Err((status, text))
-                    }
-                })?;
-                self.start(name, &mut Vec::new())
-            };
+            let is_active = self.timers.contains_key(name)
+                || self.services.get(name).is_some_and(|service| {
+                    service.step != Step::Idle && (!service.is_leaving || service.again)
+                });
+            let has_reload = || Unit::load(name).is_ok_and(|unit| !unit.reload.is_empty());
             let result = match verb {
-                "start" => self.start(name, &mut Vec::new()),
-                "stop" => self.stop(name),
-                "restart" => restart(),
-                "try-restart" => {
-                    if is_active() {
-                        restart()
-                    } else {
-                        Ok(())
-                    }
+                "start" => self.start(name, &mut Vec::new()).map(|()| Some(Goal::Up)),
+                "stop" => self.stop(name, false).map(|()| Some(Goal::Down)),
+                "reload" => self.reload(name).map(|()| Some(Goal::Reloaded)),
+                "reload-or-restart" if is_active && has_reload() => {
+                    self.reload(name).map(|()| Some(Goal::Reloaded))
                 }
-                "reload" => self.reload(name),
-                "reload-or-restart" => {
-                    let has_reload = Unit::load(name).is_ok_and(|unit| !unit.reload.is_empty());
-                    if is_active() && has_reload {
-                        self.reload(name)
-                    } else {
-                        restart()
-                    }
+                "try-restart" if !is_active => Ok(None),
+                "restart" | "try-restart" | "reload-or-restart" => {
+                    self.restart(name).map(|()| Some(Goal::Up))
                 }
                 "reset-failed" => {
-                    self.set(name, |entry| {
-                        entry.starts.clear();
-                        entry.is_at_limit = false;
-                        if entry.phase == Phase::Failed {
-                            entry.phase = Phase::Inactive;
-                        }
-                    });
-                    Ok(())
+                    if let Some(service) = self.services.get_mut(name) {
+                        service.starts.clear();
+                        (service.is_at_limit, service.has_failed) = (false, false);
+                        service.problem = None;
+                    }
+                    Ok(None)
                 }
                 "kill" => {
-                    let main = self.lock().get(name).and_then(|entry| entry.main);
                     let signal = request["signal"].as_i64().unwrap_or(libc::SIGTERM.into()) as i32;
-                    let main = main.ok_or_else(|| {
-                        (1, format!("Failed to kill unit {name}: it does not run."))
-                    })?;
-                    members(main)
-                        .iter()
-                        .for_each(|process| send_signal(process.pid, signal));
-                    Ok(())
+                    let service = self
+                        .services
+                        .get(name)
+                        .filter(|service| !service.is_empty());
+                    match service {
+                        Some(service) => {
+                            service.signal_all(signal);
+                            Ok(None)
+                        }
+                        None => Err((1, format!("Failed to kill unit {name}: it does not run."))),
+                    }
                 }
                 _ => return Err((1, format!("Unknown command verb '{verb}'."))),
             };
-            if let Err(error) = result {
-                last = Err(error);
+            match result {
+                Ok(goal) => goals.extend(goal.map(|goal| (name.to_owned(), goal))),
+                Err(failure) => last = Err(failure),
             }
         }
         last
     }
 
-    fn serve(&'static self, stream: UnixStream) -> io::Result<()> {
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        let peer = Peer::of(&stream).ok_or(io::ErrorKind::NotConnected)?;
-        let mut line = String::new();
-        BufReader::new(&stream)
-            .take(LONGEST_REQUEST)
-            .read_line(&mut line)?;
-        let request: Value = serde_json::from_str(&line).unwrap_or_default();
-        let answer = match self.answer(&request, peer) {
+    fn restart(&mut self, name: &str) -> Result<(), Failure> {
+        // One that cannot start should at least stay as it is.
+        let is_there = unit::find(name).is_some();
+        if is_there && !self.timers.contains_key(name) {
+            let is_up = |service: &Service| service.step != Step::Idle;
+            if self.services.get(name).is_some_and(is_up) {
+                return self.stop(name, true);
+            }
+        }
+        if self.timers.contains_key(name) {
+            self.stop(name, false)?;
+        }
+        self.start(name, &mut Vec::new())
+    }
+
+    fn log(&mut self, request: &Value, peer: Peer) {
+        let name = request["name"].as_str().filter(|name| !name.is_empty());
+        let user = || Account::by_id(peer.user).map(|account| account.name);
+        let name = name
+            .map(str::to_owned)
+            .or_else(user)
+            .unwrap_or_else(|| peer.user.to_string());
+        let name: String = name
+            .chars()
+            .filter(|letter| !letter.is_control())
+            .take(64)
+            .collect();
+        let priority = request["priority"].as_u64().unwrap_or(5).min(7);
+        let text = request["text"].as_str().unwrap_or_default();
+        for line in text.lines() {
+            self.journal
+                .write(None, &name, peer.process, &format!("<{priority}>{line}"));
+        }
+    }
+
+    // Clients
+
+    fn welcome(&mut self, listener: &UnixListener) {
+        while self.clients.len() < MOST_CLIENTS
+            && let Ok((stream, _)) = listener.accept()
+        {
+            let Some(peer) = Peer::of(&stream) else {
+                continue;
+            };
+            if stream.set_nonblocking(true).is_err() {
+                continue;
+            }
+            self.clients.push(Client {
+                stream,
+                peer,
+                input: Vec::new(),
+                output: Vec::new(),
+                goals: Vec::new(),
+                failure: None,
+                deadline: deadline(Some(PATIENCE)),
+                is_done: false,
+            });
+        }
+    }
+
+    /// Something has come from a client: its question, or the news that it is gone.
+    fn hear(&mut self, index: usize) {
+        let client = &mut self.clients[index];
+        let mut data = [0; 4096];
+        loop {
+            match client.stream.read(&mut data) {
+                Ok(0) => {
+                    client.is_done = true;
+                    return;
+                }
+                Ok(len) => client.input.extend_from_slice(&data[..len]),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    client.is_done = true;
+                    return;
+                }
+            }
+            if client.input.len() > LONGEST_REQUEST {
+                client.is_done = true;
+                return;
+            }
+        }
+        let Some(end) = client.input.iter().position(|byte| *byte == b'\n') else {
+            return;
+        };
+        // One question for each connection
+        let has_asked = client.deadline.is_none() || !client.output.is_empty();
+        if has_asked {
+            return;
+        }
+        let request = serde_json::from_slice(&client.input[..end]).unwrap_or_default();
+        let (peer, mut goals) = (client.peer, Vec::new());
+        let result = self.answer(&request, peer, &mut goals);
+        let client = &mut self.clients[index];
+        client.deadline = None;
+        match result {
+            Ok(value) if goals.is_empty() => client.reply(Ok(value)),
+            result => (client.failure, client.goals) = (result.err(), goals),
+        }
+    }
+
+    /// Answers those whose goals are reached.
+    fn answer_clients(&mut self) {
+        let mut clients = std::mem::take(&mut self.clients);
+        for client in clients
+            .iter_mut()
+            .filter(|client| client.deadline.is_none())
+        {
+            let failure = &mut client.failure;
+            client
+                .goals
+                .retain(|(name, goal)| match self.result(name, *goal) {
+                    None => true,
+                    Some(result) => {
+                        *failure = result.err().or(failure.take());
+                        false
+                    }
+                });
+            if client.goals.is_empty() {
+                let result = client.failure.take().map_or(Ok(Value::Null), Err);
+                client.reply(result);
+            }
+        }
+        self.clients = clients;
+        // Goals are reached by now, and the next one starts without them.
+        for service in self.services.values_mut() {
+            if service.reload.is_some() && service.control.is_none() {
+                service.reload = None;
+            }
+        }
+    }
+
+    // The loop
+
+    /// Everything that can be done without waiting. Returns when a timer runs out.
+    fn settle(&mut self) -> Option<Instant> {
+        self.advance();
+        let next = self.run_timers();
+        self.advance();
+        // A question that comes next can be about these lines.
+        self.journal.flush();
+        self.answer_clients();
+        self.clients.iter_mut().for_each(Client::send);
+        self.clients.retain(|client| !client.is_done);
+        next
+    }
+
+    fn run(&mut self, listener: &UnixListener, mut signals: PipeReader) {
+        loop {
+            let next_timer = self.settle();
+            if self.is_last
+                && self
+                    .services
+                    .values()
+                    .all(|service| service.step == Step::Idle)
+            {
+                return;
+            }
+            let (mut files, watched) = self.files(listener, &signals);
+            let deadlines = self
+                .services
+                .values()
+                .filter_map(|service| service.deadline);
+            let patience = self.clients.iter().filter_map(|client| client.deadline);
+            let next = deadlines.chain(patience).chain(next_timer).min();
+            wait(&mut files, next);
+
+            // Lines come before the news of an end, and questions after both.
+            let is_ready = |at: usize| files[at].revents != 0;
+            let mut done = Vec::new();
+            for (at, _) in watched.iter().enumerate().filter(|(at, _)| is_ready(*at)) {
+                if let Watched::Output(index) = watched[at]
+                    && !self.outputs[index].read(&mut self.journal, false)
+                {
+                    done.push(index);
+                }
+            }
+            for index in done.into_iter().rev() {
+                self.outputs.swap_remove(index);
+            }
+            let mut empty = Vec::new();
+            for (at, what) in watched.into_iter().enumerate() {
+                if !is_ready(at) {
+                    continue;
+                }
+                match what {
+                    Watched::Signals => self.take_signals(&mut signals),
+                    Watched::Requests => self.welcome(listener),
+                    Watched::Clock => {
+                        if self.clock.read() {
+                            let date = timer::today();
+                            let timers = self.timers.values_mut();
+                            timers.for_each(|timer| timer.clock_changed(date));
+                        }
+                    }
+                    Watched::Client(index) => self.hear(index),
+                    Watched::Group(name) => self.check_end(&name),
+                    Watched::Remains(index) => empty.push(index),
+                    Watched::Output(_) => {}
+                }
+            }
+            for index in empty.into_iter().rev() {
+                self.remains.swap_remove(index);
+            }
+            let now = Instant::now();
+            let is_over = |deadline: Option<Instant>| deadline.is_some_and(|at| at <= now);
+            let late = self.services.iter().filter(|(_, it)| is_over(it.deadline));
+            let late: Vec<_> = late.map(|(name, _)| name.clone()).collect();
+            late.iter().for_each(|name| self.time_is_over(name));
+            self.clients.retain(|client| !is_over(client.deadline));
+        }
+    }
+
+    /// What can happen next.
+    fn files(
+        &self,
+        listener: &UnixListener,
+        signals: &PipeReader,
+    ) -> (Vec<libc::pollfd>, Vec<Watched>) {
+        let mut files = Vec::new();
+        let mut watched = Vec::new();
+        let mut add = |file: &dyn AsRawFd, what: Watched, events: libc::c_short| {
+            files.push(libc::pollfd {
+                fd: file.as_raw_fd(),
+                events,
+                revents: 0,
+            });
+            watched.push(what);
+        };
+        add(signals, Watched::Signals, libc::POLLIN);
+        if self.clients.len() < MOST_CLIENTS {
+            add(listener, Watched::Requests, libc::POLLIN);
+        }
+        if let Some(clock) = self.clock.file() {
+            add(&clock, Watched::Clock, libc::POLLIN);
+        }
+        for (index, output) in self.outputs.iter().enumerate() {
+            add(&output.pipe, Watched::Output(index), libc::POLLIN);
+        }
+        for (index, client) in self.clients.iter().enumerate() {
+            let events = match client.output.is_empty() {
+                true => libc::POLLIN,
+                false => libc::POLLOUT,
+            };
+            add(&client.stream, Watched::Client(index), events);
+        }
+        for (name, service) in &self.services {
+            if service.waits_for_group()
+                && let Some(group) = &service.group
+            {
+                add(group, Watched::Group(name.clone()), libc::POLLIN);
+            }
+        }
+        for (index, group) in self.remains.iter().enumerate() {
+            add(group, Watched::Remains(index), libc::POLLIN);
+        }
+        (files, watched)
+    }
+
+    fn take_signals(&mut self, signals: &mut PipeReader) {
+        let mut data = [0; 64];
+        let mut wants_end = false;
+        while let Ok(len @ 1..) = signals.read(&mut data) {
+            wants_end |= data[..len].contains(&(libc::SIGTERM as u8));
+        }
+        self.take_ends();
+        if wants_end && !self.is_last {
+            self.stop_all();
+        }
+    }
+
+    /// `init` turns the computer off when this process has ended.
+    fn stop_all(&mut self) {
+        self.is_last = true;
+        self.timers.clear();
+        let names: Vec<_> = self.services.keys().cloned().collect();
+        for name in names {
+            let _ = self.stop(&name, false);
+            let Some(service) = self.services.get_mut(&name) else {
+                continue;
+            };
+            service.again = false;
+            // One that is already ending had more time before.
+            let last = deadline(Some(service.unit.stop_time(true)));
+            service.deadline = service.deadline.min(last).or(service.deadline);
+        }
+    }
+
+    /// Ends what services have left behind, such as sessions of those who came over the network.
+    fn end_remains(&mut self) {
+        let until = Instant::now() + REMAINS_TIME;
+        // Shells only end with the second one.
+        for signal in [libc::SIGTERM, libc::SIGCONT, libc::SIGHUP] {
+            for group in &self.remains {
+                let _ = group.signal(signal);
+            }
+        }
+        while !self.remains.is_empty() && Instant::now() < until {
+            let file = |group: &Sandbox| libc::pollfd {
+                fd: group.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let mut files: Vec<_> = self.remains.iter().map(file).collect();
+            wait(&mut files, Some(until));
+            let mut files = files.iter();
+            self.remains
+                .retain(|_| files.next().is_none_or(|file| file.revents == 0));
+        }
+        // The kernel ends the others together with this process.
+    }
+
+    /// Starts what belongs to the start of the system. `advance` finds the order.
+    fn start_all(&mut self) {
+        for name in unit::enabled() {
+            // The journal has what went wrong, unless there was no unit at all.
+            if let Err((_, text)) = self.start(&name, &mut Vec::new()) {
+                self.tell(&name, 4, text.lines().next().unwrap_or_default());
+            }
+        }
+    }
+}
+
+impl Client {
+    fn reply(&mut self, result: Result<Value, Failure>) {
+        let answer = match result {
             Ok(value) => json!({"result": value}),
             Err((status, text)) => json!({"status": status, "error": text}),
         };
-        (&stream).write_all(format!("{answer}\n").as_bytes())
+        self.output = format!("{answer}\n").into_bytes();
+        self.deadline = deadline(Some(PATIENCE));
     }
 
-    /// Starts what belongs to the start of the system, each after those that it names.
-    fn start_all(&'static self) {
-        let names = unit::enabled();
-        let mut after: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for unit in names.iter().filter_map(|name| Unit::load(name).ok()) {
-            for other in &unit.before {
-                after
-                    .entry(other.clone())
-                    .or_default()
-                    .push(unit.name.clone());
-            }
-            after
-                .entry(unit.name.clone())
-                .or_default()
-                .extend(unit.after);
-        }
-        for name in in_order(&names, &after) {
-            // The journal has what went wrong, unless there was no unit at all.
-            if let Err((_, text)) = self.start(&name, &mut Vec::new()) {
-                self.journal.write(
-                    Some(&name),
-                    "services",
-                    std::process::id(),
-                    &format!("<4>{}", text.lines().next().unwrap_or_default()),
-                );
+    /// Sends as much of the answer as fits.
+    fn send(&mut self) {
+        while !self.output.is_empty() {
+            match self.stream.write(&self.output) {
+                Ok(len) => {
+                    self.output.drain(..len);
+                    self.is_done = self.output.is_empty();
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return,
+                Err(_) => {
+                    self.is_done = true;
+                    return;
+                }
             }
         }
     }
 }
 
-/// Orders names so that each comes after those that it wants to follow. Circles are cut.
-fn in_order(names: &[String], after: &BTreeMap<String, Vec<String>>) -> Vec<String> {
-    fn visit(
-        name: &str,
-        names: &[String],
-        after: &BTreeMap<String, Vec<String>>,
-        seen: &mut BTreeSet<String>,
-        order: &mut Vec<String>,
-    ) {
-        if !names.iter().any(|own| own == name) || !seen.insert(name.to_owned()) {
-            return;
-        }
-        for other in after.get(name).into_iter().flatten() {
-            visit(other, names, after, seen, order);
-        }
-        order.push(name.to_owned());
-    }
-    let mut order = Vec::new();
-    let mut seen = BTreeSet::new();
-    names
-        .iter()
-        .for_each(|name| visit(name, names, after, &mut seen, &mut order));
-    order
+fn job_failed(name: &str, end: &End) -> Failure {
+    (
+        1,
+        format!(
+            "Job for {name} failed: {}.\nSee \"systemctl status {name}\" and \"journalctl -xeu {name}\" for details.",
+            end.text()
+        ),
+    )
 }
 
-fn title(unit: &Unit) -> String {
-    match unit.description == unit.name {
-        true => unit.name.clone(),
-        false => format!("{} - {}", unit.name, unit.description),
+/// The first condition of a unit that is not true.
+fn missing_condition(unit: &Unit) -> Option<String> {
+    let wanted = |condition: &str| match condition.strip_prefix('!') {
+        Some(rest) => (rest.to_owned(), false),
+        None => (condition.to_owned(), true),
+    };
+    let mut paths = unit.conditions.iter();
+    let path = paths.find(|condition| {
+        let (path, wanted) = wanted(condition);
+        Path::new(&path).exists() != wanted
+    });
+    if let Some(path) = path {
+        return Some(format!("ConditionPathExists={path}"));
     }
+    if unit.boot_conditions.is_empty() {
+        return None;
+    }
+    let line = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let mut words = unit.boot_conditions.iter();
+    let word = words.find(|condition| {
+        let (word, wanted) = wanted(condition);
+        let is_it = |own: &str| own == word || own.split('=').next() == Some(&*word);
+        line.split_whitespace().any(is_it) != wanted
+    });
+    word.map(|word| format!("ConditionKernelCommandLine={word}"))
 }
 
-/// Ends what the first process of a service has left behind.
-fn clear(main: u32, signal: i32) {
-    let until = Instant::now() + LEFTOVER_TIME;
-    // More can appear, when one starts another just before its signal arrives.
-    let mut told = BTreeSet::new();
-    loop {
-        // The first one may only wait for its parent to take its result.
-        let left: Vec<_> = members(main)
-            .into_iter()
-            .filter(|process| process.pid != i64::from(main) || signal == libc::SIGKILL)
-            .collect();
-        if left.is_empty() {
-            return;
-        }
-        let is_late = Instant::now() > until;
-        for process in &left {
-            if is_late {
-                send_signal(process.pid, libc::SIGKILL);
-            } else if told.insert(process.pid) {
-                send_signal(process.pid, signal);
-            }
-        }
-        if is_late || signal == libc::SIGKILL {
-            return;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
+/// Nothing for times that never come.
+fn deadline(time: Option<Duration>) -> Option<Instant> {
+    Instant::now().checked_add(time?)
 }
 
-/// Ends what a manager has started that is not there any more.
-fn clear_before() {
-    let text = fs::read_to_string(RUNNING).unwrap_or_default();
-    for line in text.lines() {
-        let Some((process, started)) = line.split_once(' ') else {
-            continue;
-        };
-        let found = Process::read(process).filter(|found| found.started.to_string() == started);
-        if let Some(found) = found {
-            clear(found.pid as u32, libc::SIGKILL);
-        }
-    }
-    let _ = fs::remove_file(RUNNING);
+/// Waits until something happens, or until a certain moment.
+fn wait(files: &mut [libc::pollfd], until: Option<Instant>) {
+    let millis = until.map_or(-1, |until| {
+        let left = until.saturating_duration_since(Instant::now());
+        // Rounded up, or the last part of a millisecond would be many rounds.
+        let millis = left.as_nanos().div_ceil(1_000_000);
+        i32::try_from(millis).unwrap_or(i32::MAX)
+    });
+    // SAFETY: The list is there for as long as the call takes. After an error, such as a signal,
+    // nothing is ready, and the next round looks again.
+    unsafe { libc::poll(files.as_mut_ptr(), files.len() as _, millis) };
 }
 
 pub fn run() -> Result<(), String> {
@@ -1284,28 +1521,28 @@ pub fn run() -> Result<(), String> {
         return Err("it runs already".into());
     }
     let failed = |err: io::Error| format!("{SOCKET}: {}", describe(&err));
-    clear_before();
     let _ = fs::remove_file(SOCKET);
     let listener = UnixListener::bind(SOCKET).map_err(failed)?;
+    listener.set_nonblocking(true).map_err(failed)?;
     // Everybody can ask, and who it is decides what is allowed.
-    fs::set_permissions(SOCKET, fs::Permissions::from_mode(0o666)).map_err(failed)?;
-    let manager: &'static Manager = Box::leak(Box::new(Manager {
+    let everybody = std::os::unix::fs::PermissionsExt::from_mode(0o666);
+    fs::set_permissions(SOCKET, everybody).map_err(failed)?;
+    let signals = listen_to_signals().map_err(|err| format!("signals: {}", describe(&err)))?;
+    let mut manager = Manager {
         journal: Journal::new(),
-        entries: Mutex::default(),
-        changed: Condvar::new(),
-        clients: AtomicUsize::new(0),
-    }));
-    thread::spawn(|| manager.start_all());
-    for stream in listener.incoming().flatten() {
-        if manager.clients.fetch_add(1, Ordering::Relaxed) >= MOST_CLIENTS {
-            manager.clients.fetch_sub(1, Ordering::Relaxed);
-            continue;
-        }
-        thread::spawn(|| {
-            let _ = manager.serve(stream);
-            manager.clients.fetch_sub(1, Ordering::Relaxed);
-        });
-    }
+        services: BTreeMap::new(),
+        timers: BTreeMap::new(),
+        outputs: Vec::new(),
+        clients: Vec::new(),
+        remains: Vec::new(),
+        clock: Clock::default(),
+        boot: timer::boot(),
+        is_last: false,
+    };
+    manager.start_all();
+    manager.run(&listener, signals);
+    manager.end_remains();
+    manager.journal.flush();
     Ok(())
 }
 
@@ -1313,52 +1550,81 @@ pub fn run() -> Result<(), String> {
 mod tests {
     use super::*;
 
-    fn words(list: &[&str]) -> Vec<String> {
-        list.iter().map(|word| (*word).to_owned()).collect()
+    fn manager(units: &[(&str, &[&str], &[&str], Step)]) -> Manager {
+        let list = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        let services = units.iter().map(|(name, after, before, step)| {
+            let unit = Unit {
+                name: (*name).to_owned(),
+                after: list(after),
+                before: list(before),
+                ..Unit::default()
+            };
+            let service = Service {
+                unit: Rc::new(unit),
+                step: *step,
+                is_leaving: *step == Step::Leaving,
+                ..Service::default()
+            };
+            ((*name).to_owned(), service)
+        });
+        Manager {
+            journal: Journal::new(),
+            services: services.collect(),
+            timers: BTreeMap::new(),
+            outputs: Vec::new(),
+            clients: Vec::new(),
+            remains: Vec::new(),
+            clock: Clock::default(),
+            boot: Instant::now(),
+            is_last: false,
+        }
     }
 
-    #[test]
-    fn variables_are_filled_in() {
-        let environment = [
-            ("A".to_owned(), "1 2".to_owned()),
-            ("B".to_owned(), "x".to_owned()),
-        ];
-        let filled = fill_in(
-            &words(&["$A", "${B}y", "a$$b", "$C", "$B-", "${A}"]),
-            &environment,
-        );
-        assert_eq!(filled, ["1", "2", "xy", "a$b", "$B-", "1 2"]);
-        let read = read_environment("# no\nA=\"1 2\"\n B = x # y\n\nnothing\n");
-        assert_eq!(
-            read,
-            [("A".into(), "1 2".into()), ("B".into(), "x # y".into())]
-        );
+    fn ready(manager: &Manager, step: Step) -> Vec<&str> {
+        let names = manager.services.keys().map(String::as_str);
+        names
+            .filter(|name| manager.services[*name].step == step)
+            .filter(|name| !manager.has_to_wait(name, step))
+            .collect()
     }
 
     #[test]
     fn the_order_follows_the_wishes() {
-        let after = [("a", vec!["b", "z"]), ("b", vec!["c"]), ("c", vec!["a"])];
-        let after = after
-            .into_iter()
-            .map(|(name, list)| (name.to_owned(), words(&list)))
-            .collect();
-        assert_eq!(
-            in_order(&words(&["a", "b", "c", "d"]), &after),
-            ["c", "b", "a", "d"]
-        );
+        let units = |step| {
+            manager(&[
+                ("a", &["b"], &[], step),
+                ("b", &["none"], &["c"], step),
+                ("c", &[], &[], step),
+                ("d", &[], &[], step),
+            ])
+        };
+        let mut starting = units(Step::Waiting);
+        assert_eq!(ready(&starting, Step::Waiting), ["b", "d"]);
+        starting.go("b", Step::Before(0));
+        assert_eq!(ready(&starting, Step::Waiting), ["d"]);
+        starting.go("b", Step::Running);
+        assert_eq!(ready(&starting, Step::Waiting), ["a", "c", "d"]);
+        let mut again = units(Step::Waiting);
+        again.go("b", Step::Ending);
+        assert_eq!(ready(&again, Step::Waiting), ["a", "c", "d"]);
+        again.services.get_mut("b").unwrap().again = true;
+        assert_eq!(ready(&again, Step::Waiting), ["d"]);
+        // The end is the other way round.
+        let mut leaving = units(Step::Leaving);
+        assert_eq!(ready(&leaving, Step::Leaving), ["a", "c", "d"]);
+        leaving.go("a", Step::Idle);
+        leaving.go("c", Step::Idle);
+        assert_eq!(ready(&leaving, Step::Leaving), ["b", "d"]);
     }
 
     #[test]
-    fn ends_decide_about_the_next_start() {
-        let mut unit = Unit {
-            restart: Restart::OnFailure,
-            fine_statuses: vec![7],
-            ..Unit::default()
-        };
-        assert!(End::Status(1).restarts(&unit) && End::Signal(libc::SIGSEGV).restarts(&unit));
-        assert!(!End::Status(7).restarts(&unit) && !End::Signal(libc::SIGTERM).restarts(&unit));
-        unit.restart = Restart::OnAbnormal;
-        assert!(!End::Status(1).restarts(&unit) && End::TimeOver.restarts(&unit));
-        assert_eq!(End::Signal(9).text(), "code=killed, status=9/KILL");
+    fn circles_are_cut() {
+        let circle = manager(&[
+            ("a", &["b"], &[], Step::Waiting),
+            ("b", &["c"], &[], Step::Waiting),
+            ("c", &["a"], &[], Step::Waiting),
+            ("d", &["a"], &[], Step::Waiting),
+        ]);
+        assert_eq!(ready(&circle, Step::Waiting), ["a", "b", "c"]);
     }
 }

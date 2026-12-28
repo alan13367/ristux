@@ -8,7 +8,8 @@ is() {
 has() { case "$2" in *"$3"*) passed=$((passed + 1)) ;; *)
     failed=$((failed + 1)); printf 'FAILED: %s: no %q in %q\n' "$1" "$3" "${2:0:600}" ;; esac }
 # Numbers that are different each time
-plain() { sed -E 's/0x[0-9a-f]{5,}/ADDR/g; s/(pid |Process |si_pid=|kill\() *[0-9]+/\1N/g; s/si_[us]time=[0-9]+/T/g'; }
+# Short numbers of processes also get more spaces after them.
+plain() { sed -E 's/0x[0-9a-f]{5,}/ADDR/g; s/(pid |Process |si_pid=|kill\() *[0-9]+/\1N/g; s/si_[us]time=[0-9]+/T/g; s/^(kill\(.*\)) +=/\1 =/'; }
 
 begin=$SECONDS work=/tmp/strace_check; rm -rf $work; mkdir $work; cd $work; umask 022
 echo hello > a
@@ -29,7 +30,7 @@ is "the end" "$(strace -e trace=none sh -c 'exit 3' 2>&1; echo $?)" "+++ exited 
 is "a signal at the end" "$( (strace -e trace=none sh -c 'kill -9 $$'; echo $?) 2>&1 | grep -v Killed)" "+++ killed by SIGKILL +++
 137"
 is "a signal" "$(strace -e trace=kill,rt_sigreturn sh -c 'trap "echo got" USR1; kill -USR1 $$' 2>&1 | plain)" \
-    "kill(N, SIGUSR1)                      = 0
+    "kill(N, SIGUSR1) = 0
 --- SIGUSR1 {si_signo=SIGUSR1, si_code=SI_USER, si_pid=N, si_uid=0} ---
 rt_sigreturn({mask=[]})                 = 0
 got

@@ -653,12 +653,22 @@ impl Ext2Fs {
         !self.open.lock().is_empty()
     }
 
+    /// Free blocks that can also be filled. What a system in memory changes needs more memory.
+    fn usable_blocks(&self) -> u64 {
+        let free = u64::from(self.free_blocks());
+        if !self.place.disk.is_in_memory() {
+            return free;
+        }
+        let pages = crate::memory::spare_pages() as u64;
+        free.min(pages * crate::memory::frame_allocator::FRAME_SIZE as u64 / self.block_size as u64)
+    }
+
     pub fn stats(&self) -> VolumeStats {
         VolumeStats {
             magic: u64::from(MAGIC),
             block_size: self.block_size as u64,
             blocks: u64::from(self.blocks_count),
-            blocks_free: u64::from(self.free_blocks()),
+            blocks_free: self.usable_blocks(),
             files: u64::from(self.inodes_count),
             files_free: u64::from(self.free_inodes()),
         }

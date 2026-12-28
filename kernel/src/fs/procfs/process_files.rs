@@ -167,15 +167,17 @@ fn stat(task: Task) -> Option<Vec<u8>> {
     let (priority, real_time_priority) = priorities(&report);
     let policy = report.parameters.policy.number();
     let mut text = format!(
-        "{} ({}) {} {} {} {} {terminal} {foreground} 4194304 0 0 0 0 {} 0 {} 0 {priority} {} {} 0 {} {} {}",
+        "{} ({}) {} {} {} {} {terminal} {foreground} 4194304 0 0 0 0 {} {} {} {} {priority} {} {} 0 {} {} {}",
         task.thread.unwrap_or(task.pid),
         report.name,
         report.state.letter(),
         report.parent.unwrap_or(0),
         report.group,
         report.session,
-        report.runtime / TICK,
-        report.children_runtime / TICK,
+        report.time.user() / TICK,
+        report.time.system / TICK,
+        report.children_time.user() / TICK,
+        report.children_time.system / TICK,
         report.parameters.nice,
         report.threads.max(1),
         report.started / TICK,

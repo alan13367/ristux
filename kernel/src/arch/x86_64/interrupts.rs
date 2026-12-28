@@ -1,6 +1,10 @@
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use alloc::string::String;
+use core::{
+    fmt::Write,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+};
 
-use crate::{config, sync::spinlock::SpinLock};
+use crate::{config, sched::MAX_CPUS, sync::spinlock::SpinLock};
 
 use super::{apic, instructions, port, tsc};
 
@@ -65,18 +69,21 @@ pub fn set_timer(nanos: u64) {
     }
 }
 
-pub fn timer_interrupt() {
+pub fn timer_interrupt(is_in_kernel: bool) {
+    note(Source::Timer);
     TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
-    crate::sched::handle_timer();
+    crate::sched::handle_timer(is_in_kernel);
     end_of_interrupt(0);
 }
 
 pub fn keyboard_interrupt() {
+    note(Source::Keyboard);
     crate::drivers::ps2::interrupt();
     end_of_interrupt(1);
 }
 
 pub fn serial_interrupt() {
+    note(Source::Serial);
     let mut buffer = [0; 64];
     // The interrupt comes back only if nothing is left.
     loop {
@@ -101,18 +108,107 @@ pub const FIRST_DEVICE_VECTOR: u8 = 0x40;
 pub const DEVICE_VECTOR_COUNT: usize = 16;
 
 type Handler = fn();
-static HANDLERS: SpinLock<[Option<Handler>; DEVICE_VECTOR_COUNT]> =
+/// With whom each is for.
+static HANDLERS: SpinLock<[Option<(Handler, Owner)>; DEVICE_VECTOR_COUNT]> =
     SpinLock::new([None; DEVICE_VECTOR_COUNT]);
+
+#[derive(Clone, Copy)]
+pub enum Owner {
+    /// A device on a PCI bus: its bus, slot, and function.
+    Pci(u8, u8, u8),
+    Named(&'static str),
+}
+
+/// What interrupts a CPU, apart from devices with vectors of their own.
+#[derive(Clone, Copy)]
+pub enum Source {
+    Timer,
+    Keyboard,
+    Serial,
+    /// Another CPU wants this one to choose again who runs.
+    Choice,
+    /// Another CPU has changed page tables.
+    Flush,
+}
+
+const SOURCES: usize = 5;
+
+/// How often each happened on one CPU. Only that one writes here.
+#[repr(align(64))]
+struct Counts([AtomicU64; SOURCES + DEVICE_VECTOR_COUNT]);
+
+static COUNTS: [Counts; MAX_CPUS] =
+    [const { Counts([const { AtomicU64::new(0) }; SOURCES + DEVICE_VECTOR_COUNT]) }; MAX_CPUS];
+
+fn add(index: usize) {
+    let count = &COUNTS[crate::sched::current_cpu()].0[index];
+    // Interrupts are off, so nothing comes in between.
+    count.store(count.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+}
+
+pub fn note(source: Source) {
+    add(source as usize);
+}
+
+/// How many there were from devices and timers.
+pub fn count() -> u64 {
+    let of_cpu = |counts: &Counts| {
+        let counts = counts.0.iter().enumerate();
+        let counts = counts
+            .filter(|(at, _)| ![Source::Choice as usize, Source::Flush as usize].contains(at));
+        counts
+            .map(|(_, count)| count.load(Ordering::Relaxed))
+            .sum::<u64>()
+    };
+    COUNTS.iter().map(of_cpu).sum()
+}
+
+/// The text of `/proc/interrupts`.
+pub fn describe() -> String {
+    let cpus = crate::sched::cpu_count();
+    let mut text = String::from("     ");
+    for cpu in 0..cpus {
+        let _ = write!(text, "{:>11}", alloc::format!("CPU{cpu}"));
+    }
+    text.push('\n');
+    let mut line = |name: &str, index: usize, about: &str| {
+        let _ = write!(text, "{name:>4}:");
+        for counts in &COUNTS[..cpus] {
+            let _ = write!(text, " {:>10}", counts.0[index].load(Ordering::Relaxed));
+        }
+        let _ = writeln!(text, "   {about}");
+    };
+    line("1", Source::Keyboard as usize, "IO-APIC  keyboard");
+    line("4", Source::Serial as usize, "IO-APIC  serial port");
+    let owners = HANDLERS
+        .lock()
+        .map(|handler| handler.map(|(_, owner)| owner));
+    for (index, owner) in owners.into_iter().enumerate() {
+        let Some(owner) = owner else { continue };
+        let about = match owner {
+            Owner::Pci(bus, slot, function) => {
+                alloc::format!("PCI-MSI  0000:{bus:02x}:{slot:02x}.{function}")
+            }
+            Owner::Named(name) => alloc::format!("IO-APIC  {name}"),
+        };
+        let number = usize::from(FIRST_DEVICE_VECTOR) + index;
+        line(&alloc::format!("{number}"), SOURCES + index, &about);
+    }
+    line("LOC", Source::Timer as usize, "Local timer interrupts");
+    line("RES", Source::Choice as usize, "Rescheduling interrupts");
+    line("TLB", Source::Flush as usize, "TLB shootdowns");
+    text
+}
 
 /// Finds a vector for a device. `handler` then runs for each of its interrupts, with
 /// interrupts off. Returns nothing if this computer cannot do that.
-pub fn register(handler: Handler) -> Option<u8> {
+pub fn register(handler: Handler, owner: Owner) -> Option<u8> {
     if !uses_apic() {
         return None;
     }
     let mut handlers = HANDLERS.lock();
     let index = handlers.iter().position(Option::is_none)?;
-    handlers[index] = Some(handler);
+    handlers[index] = Some((handler, owner));
     Some(FIRST_DEVICE_VECTOR + index as u8)
 }
 
@@ -122,8 +218,9 @@ pub fn unregister(vector: u8) {
 }
 
 pub fn device_interrupt(index: usize) {
+    add(SOURCES + index);
     let handler = HANDLERS.lock().get(index).copied().flatten();
-    if let Some(handler) = handler {
+    if let Some((handler, _)) = handler {
         handler();
     }
     apic::end_of_interrupt();

@@ -108,6 +108,8 @@ pub const NR_SANDBOX_ROOT: usize = 4105;
 pub const NR_FIREWALL: usize = 4106;
 pub const NR_ENCRYPTED_OPEN: usize = 4107;
 pub const NR_ENCRYPTED_CLOSE: usize = 4108;
+pub const NR_SANDBOX_SIGNAL: usize = 4109;
+pub const NR_SANDBOX_MEMBERS: usize = 4110;
 pub const NR_GETUID: usize = 102;
 pub const NR_GETGID: usize = 104;
 pub const NR_SETUID: usize = 105;
@@ -1912,8 +1914,18 @@ pub struct SandboxUsage {
     pub runtime: u64,
 }
 
-pub fn sandbox_create() -> isize {
-    unsafe { syscall0(NR_SANDBOX_CREATE) }
+/// With 1, it is a group: without rules, and only for root.
+pub fn sandbox_create(flags: u32) -> isize {
+    unsafe { syscall1(NR_SANDBOX_CREATE, flags as usize) }
+}
+
+pub fn sandbox_signal(fd: i32, signal: u8) -> isize {
+    unsafe { syscall2(NR_SANDBOX_SIGNAL, fd as usize, signal.into()) }
+}
+
+/// Returns how many processes are inside, also if there is no room for all of them.
+pub fn sandbox_members(fd: i32, members: *mut u32, count: usize) -> isize {
+    unsafe { syscall3(NR_SANDBOX_MEMBERS, fd as usize, members as usize, count) }
 }
 
 pub fn sandbox_limit(fd: i32, what: u32, value: u64) -> isize {

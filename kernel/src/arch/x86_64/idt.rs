@@ -1,7 +1,6 @@
 use core::{
     arch::{asm, global_asm},
     mem, ptr,
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use super::{
@@ -838,19 +837,6 @@ extern "C" fn before_return_to_user(frame: &mut TrapFrame) {
 
 /// Lets a more urgent thread run although the kernel was interrupted, and not a program.
 /// That one is taken care of on the way back to it.
-/// How many interrupts all CPUs have had from devices and timers.
-static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
-
-pub fn interrupt_count() -> u64 {
-    INTERRUPTS.load(Ordering::Relaxed)
-}
-
-/// Does the work of an interrupt.
-fn handle(work: impl FnOnce()) {
-    INTERRUPTS.fetch_add(1, Ordering::Relaxed);
-    crate::sched::in_interrupt(work);
-}
-
 fn switch_if_needed(frame: &TrapFrame) {
     if !frame.is_user() {
         crate::sched::preempt();
@@ -859,32 +845,34 @@ fn switch_if_needed(frame: &TrapFrame) {
 
 #[unsafe(no_mangle)]
 extern "C" fn timer_interrupt_dispatch(frame: &mut TrapFrame) {
-    handle(super::interrupts::timer_interrupt);
+    let is_in_kernel = !frame.is_user();
+    crate::sched::in_interrupt(|| super::interrupts::timer_interrupt(is_in_kernel));
     switch_if_needed(frame);
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn keyboard_interrupt_dispatch(frame: &mut TrapFrame) {
-    handle(super::interrupts::keyboard_interrupt);
+    crate::sched::in_interrupt(super::interrupts::keyboard_interrupt);
     switch_if_needed(frame);
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn device_interrupt_dispatch(frame: &mut TrapFrame) {
     let index = frame.error_code as usize;
-    handle(|| super::interrupts::device_interrupt(index));
+    crate::sched::in_interrupt(|| super::interrupts::device_interrupt(index));
     switch_if_needed(frame);
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn serial_interrupt_dispatch(frame: &mut TrapFrame) {
-    handle(super::interrupts::serial_interrupt);
+    crate::sched::in_interrupt(super::interrupts::serial_interrupt);
     switch_if_needed(frame);
 }
 
 /// Another CPU has changed page tables that this one uses.
 #[unsafe(no_mangle)]
 extern "C" fn flush_interrupt_dispatch(_frame: &mut TrapFrame) {
+    super::interrupts::note(super::interrupts::Source::Flush);
     crate::sched::flush_if_wanted();
     super::apic::end_of_interrupt();
 }
@@ -893,6 +881,7 @@ extern "C" fn flush_interrupt_dispatch(_frame: &mut TrapFrame) {
 /// elsewhere, and found on the way back to the program.
 #[unsafe(no_mangle)]
 extern "C" fn reschedule_interrupt_dispatch(frame: &mut TrapFrame) {
+    super::interrupts::note(super::interrupts::Source::Choice);
     super::apic::end_of_interrupt();
     switch_if_needed(frame);
 }

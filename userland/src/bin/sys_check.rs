@@ -1403,6 +1403,11 @@ fn setting_the_clock(checks: &mut Checks) {
     let _ = sys::timerfd_settime(timer, 1, &[off, in_an_hour]);
     let other = sys::timerfd_create(0, 0o4000) as i32;
     let _ = sys::timerfd_settime(other, 0, &[off, duration(HOUR as u64 * 1000)]);
+    let minding = sys::timerfd_create(0, 0o4000) as i32;
+    let tomorrow = later(before, 24 * HOUR);
+    let result = sys::timerfd_settime(minding, 3, &[off, tomorrow]);
+    checks.is("a timer that minds changes", result, 0);
+    checks.is("before them", sys::read(minding, &mut [0; 8]), -11);
     let _ = sleep(30);
     checks.is(
         "set the clock",
@@ -1420,6 +1425,15 @@ fn setting_the_clock(checks: &mut Checks) {
     checks.is("who waits for the time", wait(sleeper, 0).1 as isize, 0);
     checks.is("a timer for the time", sys::read(timer, &mut [0; 8]), 8);
     checks.is("a timer for a while", sys::read(other, &mut [0; 8]), -11);
+    let mut poll = sys::PollFd {
+        fd: minding,
+        events: 1,
+        revents: 0,
+    };
+    checks.is("one that minds is ready", sys::poll(&mut poll, 1, 0), 1);
+    checks.is("and says why", sys::read(minding, &mut [0; 8]), -125);
+    checks.is("only once", sys::read(minding, &mut [0; 8]), -11);
+    let _ = sys::close(minding);
     checks.that("in no time", millis() - start < 2000);
     let _ = (sys::close(timer), sys::close(other));
 
@@ -3272,6 +3286,45 @@ fn process_files(checks: &mut Checks) {
     });
     let used = times(-1) - children;
     checks.that(&format!("{used} ms of a child"), (200..230).contains(&used));
+    // The kernel's part of it, here for zeros again and again.
+    let zero = open("/dev/zero", 0) as i32;
+    let mut zeros = vec![0_u8; 1 << 20];
+    let system = || {
+        let mut usage = [0i64; 18];
+        let _ = call_with(98, &[0, usage.as_mut_ptr() as usize]);
+        usage[2] * 1000 + usage[3] / 1000
+    };
+    let (before, start) = (system(), times(0));
+    while times(0) < start + 300 {
+        let _ = sys::read(zero, &mut zeros);
+    }
+    let used = system() - before;
+    checks.that(
+        &format!("{used} ms in the kernel"),
+        (60..=310).contains(&used),
+    );
+    let (before, start) = (system(), times(0));
+    let mut number = 1_u64;
+    while times(0) < start + 200 {
+        for _ in 0..1_000_000 {
+            number = core::hint::black_box(number.wrapping_mul(3));
+        }
+    }
+    let used = system() - before;
+    checks.that(&format!("{used} ms for numbers"), used < 60);
+    let _ = sys::close(zero);
+    let shown = text("/proc/interrupts");
+    let count = |name: &str| {
+        let line = shown
+            .lines()
+            .find(|line| line.trim_start().starts_with(name));
+        let numbers = line.unwrap_or("").split_whitespace();
+        numbers
+            .filter_map(|word| word.parse::<u64>().ok())
+            .sum::<u64>()
+    };
+    checks.that("interrupts of timers", count("LOC:") > 0);
+    checks.that("and of devices", shown.contains("PCI-MSI  0000:"));
     let place = [0u64; 18].as_mut_ptr() as usize;
     checks.is("nobody", call_with(98, &[7, place]), EINVAL);
 }

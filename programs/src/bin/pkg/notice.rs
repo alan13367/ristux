@@ -1,11 +1,9 @@
 //! Reminds people of updates. A shell shows `/run/updates` at a login, and the panel of the desktop
-//! shows it as a message.
+//! shows it as a message. `updates.timer` runs this once a day.
 
 use std::{
     fs, io,
     process::{Command, Stdio},
-    thread,
-    time::Duration,
 };
 
 use ristux_programs::describe;
@@ -19,11 +17,6 @@ use super::{
 const PLACE: &str = "/run/updates";
 /// Programs for Linux are here, if there are any.
 const LINUX: &str = "/var/lib/linux/default";
-/// The network has to be there first, and others have more to do right after the start.
-const FIRST: Duration = Duration::from_secs(2 * 60);
-const USUAL: Duration = Duration::from_secs(24 * 3600);
-const AFTER_PROBLEM: Duration = Duration::from_secs(3600);
-
 /// Such as "3 packages for Linux are old, also firefox-esr."
 fn about_linux(names: &[&str]) -> Option<String> {
     /// People see these, while all others only help them.
@@ -86,24 +79,6 @@ pub fn check() -> Result<()> {
         }
     }
     problem.map_or(Ok(()), Err)
-}
-
-/// Asks once a day, as long as the computer runs.
-pub fn watch(check: impl Fn() -> Result<()>) -> Result<()> {
-    let line = fs::read_to_string("/proc/cmdline").unwrap_or_default();
-    // What is only tried from a stick gets no updates.
-    let is_live = line
-        .split_whitespace()
-        .any(|word| word == "ristux.mode=live");
-    let mut pause = FIRST;
-    loop {
-        thread::sleep(pause);
-        pause = USUAL;
-        if !is_live && let Err(err) = check() {
-            eprintln!("{err}");
-            pause = AFTER_PROBLEM;
-        }
-    }
 }
 
 #[cfg(test)]

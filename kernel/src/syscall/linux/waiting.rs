@@ -964,8 +964,9 @@ pub(super) fn timerfd_create(clock: i32, flags: i32) -> Result<u64, i64> {
 
 pub(super) fn timerfd_settime(fd: usize, flags: i32, new: usize, old: usize) -> Result<u64, i64> {
     const TFD_TIMER_ABSTIME: i32 = 1;
+    const TFD_TIMER_CANCEL_ON_SET: i32 = 2;
     let timer = timer(fd)?;
-    if flags & !TFD_TIMER_ABSTIME != 0 {
+    if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
         return Err(EINVAL);
     }
     if old != 0 {
@@ -983,7 +984,9 @@ pub(super) fn timerfd_settime(fd: usize, flags: i32, new: usize, old: usize) -> 
         _ => first,
     };
     let is_at_wall_time = timer.is_realtime && flags & TFD_TIMER_ABSTIME != 0;
-    let previous = timer.set(next, interval, is_at_wall_time);
+    // As on Linux, others have no use for it, and do not get an error.
+    let minds_changes = is_at_wall_time && flags & TFD_TIMER_CANCEL_ON_SET != 0;
+    let previous = timer.set(next, interval, is_at_wall_time, minds_changes);
     if old != 0 {
         write_timer(old, previous)?;
     }

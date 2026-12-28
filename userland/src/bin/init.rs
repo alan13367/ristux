@@ -124,22 +124,44 @@ fn wait_for(pid: isize, others: &mut Others) -> i32 {
         }
         others.start();
         match u8::try_from(sys::rt_sigtimedwait(&SIGNALS, None)).unwrap_or(0) {
-            sys::SIGTERM => shut_down(sys::LINUX_REBOOT_CMD_RESTART),
-            sys::SIGUSR1 => shut_down(sys::LINUX_REBOOT_CMD_HALT),
-            sys::SIGUSR2 | sys::SIGPWR => shut_down(sys::LINUX_REBOOT_CMD_POWER_OFF),
+            sys::SIGTERM => shut_down(sys::LINUX_REBOOT_CMD_RESTART, others),
+            sys::SIGUSR1 => shut_down(sys::LINUX_REBOOT_CMD_HALT, others),
+            sys::SIGUSR2 | sys::SIGPWR => shut_down(sys::LINUX_REBOOT_CMD_POWER_OFF, others),
             _ => {}
         }
     }
 }
 
+/// Lets the services end in their order, while everything that they need is still there. What
+/// starts them knows how long each may take, so the time here is only for when it hangs. Whoever
+/// asks for the end a second time does not want to wait.
+fn end_services(others: &mut Others) {
+    const LONGEST_MILLIS: u64 = 120_000;
+    let services = others.services;
+    if services <= 0 || sys::kill(services, sys::SIGTERM) != 0 {
+        return;
+    }
+    let _ = sys::write(1, b"\ninit: ending the services");
+    let end = uptime_millis() + LONGEST_MILLIS;
+    while others.services == services && reap(0, others).0 && others.services == services {
+        let left = end.saturating_sub(uptime_millis());
+        let signal = sys::rt_sigtimedwait(&SIGNALS, Some(&millis_to_time(left)));
+        let is_child = signal == isize::from(sys::SIGCHLD);
+        if left == 0 || signal > 0 && !is_child {
+            break;
+        }
+    }
+}
+
 /// Ends all programs, and then the system. They get some time to save what they do.
-fn shut_down(command: usize) {
+fn shut_down(command: usize, others: &mut Others) {
     const STEPS: [(u8, u64); 3] = [
         (sys::SIGTERM, 300),
         // Shells only end with this one.
         (sys::SIGHUP, 5000),
         (sys::SIGKILL, 1000),
     ];
+    end_services(others);
     let _ = sys::write(1, b"\ninit: ending all programs\n");
     for (signal, millis) in STEPS {
         let _ = sys::kill(-1, signal);
@@ -159,6 +181,13 @@ fn uptime_millis() -> u64 {
     (time.tv_sec * 1000 + time.tv_nsec / 1_000_000) as u64
 }
 
+fn millis_to_time(millis: u64) -> sys::Timespec {
+    sys::Timespec {
+        tv_sec: (millis / 1000) as i64,
+        tv_nsec: (millis % 1000 * 1_000_000) as i64,
+    }
+}
+
 fn all_end_within(millis: u64) -> bool {
     let end = uptime_millis() + millis;
     loop {
@@ -169,11 +198,7 @@ fn all_end_within(millis: u64) -> bool {
         if left == 0 {
             return false;
         }
-        let timeout = sys::Timespec {
-            tv_sec: (left / 1000) as i64,
-            tv_nsec: (left % 1000 * 1_000_000) as i64,
-        };
-        let _ = sys::rt_sigtimedwait(&(1 << (sys::SIGCHLD - 1)), Some(&timeout));
+        let _ = sys::rt_sigtimedwait(&(1 << (sys::SIGCHLD - 1)), Some(&millis_to_time(left)));
     }
 }
 

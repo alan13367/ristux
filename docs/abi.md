@@ -290,9 +290,9 @@ The current Linux-like syscall surface is:
 | 95 | `umask` | Sets the process mask and returns the previous mask. |
 | 96 | `gettimeofday` | Wall-clock time to the microsecond. |
 | 97 | `getrlimit` | See "Limits". |
-| 98 | `getrusage` | Time on a CPU, all counted as user time, for the process, its children, or the thread. The other fields are 0. |
+| 98 | `getrusage` | Time on a CPU, in programs and in the kernel, for the process, its children, or the thread. Where the interrupts of the timer find a thread stands for the time since the one before, so short work in the kernel can count for the program. The other fields are 0. |
 | 99 | `sysinfo` | Uptime, load, memory, and the number of threads. |
-| 100 | `times` | Time on a CPU of the process and its children, all counted as user time, in units of 10 ms. |
+| 100 | `times` | Time on a CPU of the process and its children, as with `getrusage`, in units of 10 ms. |
 | 101 | `ptrace` | Watches and changes another program. See "Watching other programs". |
 | 102 | `getuid` | Real uid. |
 | 103 | `syslog` | Reads and clears the messages of the kernel, for root. `/dev/kmsg` also waits for new ones. |
@@ -415,7 +415,7 @@ The current Linux-like syscall surface is:
 | 283 | `timerfd_create` | A timer as a descriptor. |
 | 284 | `eventfd` | See `eventfd2`. |
 | 285 | `fallocate` | Reserves space, or makes a hole with `FALLOC_FL_PUNCH_HOLE`. Space after the end of a file cannot be reserved without making it longer (`EOPNOTSUPP`), because ext2 has no way to note it. |
-| 286 | `timerfd_settime` | Also with `TFD_TIMER_ABSTIME`. |
+| 286 | `timerfd_settime` | Also with `TFD_TIMER_ABSTIME`, and then with `TFD_TIMER_CANCEL_ON_SET`: when somebody sets the clock, `read` gives `ECANCELED` once. |
 | 287 | `timerfd_gettime` | Time that is left, and the interval. |
 | 288 | `accept4` | `accept` with `SOCK_NONBLOCK` and `SOCK_CLOEXEC`. |
 | 289 | `signalfd4` | Reads signals that are blocked from a descriptor. They are those of the program that reads. |
@@ -465,6 +465,8 @@ The current Linux-like syscall surface is:
 | 4106 | `firewall` | Replaces all rules of the firewall by a text, for root. `EINVAL` if a line is wrong; then nothing changes. An empty text turns it off. `/proc/net/firewall` shows the rules. |
 | 4107 | `encrypted_open` | Shows the contents of a part of an encrypted disk as a new one, for root: the disk, its first sector, the number of sectors or 0 for all that follow, the sectors that are encrypted together (1 or 8), 64 bytes of key for AES-256-XTS, and a name. Returns N of `/dev/dm-N`. `EBUSY` if something uses the disk, `EOPNOTSUPP` if the processor has no instructions for AES. |
 | 4108 | `encrypted_close` | Takes the one with this name away, and forgets its key. `EBUSY` while it is mounted. |
+| 4109 | `sandbox_signal` | Gives a signal to all processes inside. |
+| 4110 | `sandbox_members` | Lists the processes inside. |
 
 Unlisted syscall numbers return `-ENOSYS`.
 
@@ -538,7 +540,7 @@ The rest of the interface that user programs rely on:
     side and for the right side in the second byte, `DEVMASK` and its relatives, and
     `SOUND_MIXER_INFO`. `SOUND_MIXER_MUTE` has a bit for playing and one for recording.
 - `/proc` has the names and formats of Linux, so that programs which read it work:
-  - about the system `bus/input/devices`, `cmdline`, `cpuinfo`, `filesystems`, `loadavg`, `meminfo`, `mounts`,
+  - about the system `bus/input/devices`, `cmdline`, `cpuinfo`, `filesystems`, `interrupts`, `loadavg`, `meminfo`, `mounts`,
     `partitions`, `stat`, `swaps`, `uptime`, `version`, and `vmstat`; about the network `net/arp`,
     `net/dev`, `net/route`, `net/tcp`, `net/udp`, and `net/unix`; and some of `sys/fs`, `sys/kernel`,
     `sys/net`, and `sys/vm`, which can only be read, apart from
@@ -785,8 +787,8 @@ A sandbox holds a process and everything that it starts. What the programs insid
 is what the maker of the sandbox allowed; nothing at first. These calls are not from Linux, so
 their numbers are far above those of Linux. Programs normally use the command `sandbox`.
 
-- `sandbox_create()` returns a descriptor, which is closed when another program starts. Any
-  user can do this. `poll` reports it as readable once programs were inside and all have
+- `sandbox_create(flags)` returns a descriptor, which is closed when another program starts. Any
+  user can do this. The only flag is 1, for a group (see "Groups" below). `poll` reports it as readable once programs were inside and all have
   ended. **When the last descriptor is closed, all programs inside get `SIGKILL`**, so the
   one that made it has to stay outside: it forks, and the child enters.
 - `sandbox_limit(fd, what, value)` sets the most memory (1) and additional space on disks (2)
@@ -814,6 +816,9 @@ their numbers are far above those of Linux. Programs normally use the command `s
 - `sandbox_usage(fd, buffer, length)` writes six numbers of 64 bits: threads now and at most,
   bytes of memory now and at most, bytes that were added to disks, and nanoseconds of
   processor time.
+- `sandbox_signal(fd, signal)` gives a signal to all processes inside, and with 0 only checks the descriptor.
+- `sandbox_members(fd, buffer, count)` writes the numbers of the processes inside, 32 bits each, and
+  returns how many there are, also if the buffer is too small.
 
 Inside, these rules hold for everybody, also for root and for setuid programs:
 
@@ -839,6 +844,14 @@ Inside, these rules hold for everybody, also for root and for setuid programs:
   need more memory than allowed, the one with the most is ended.
 - A sandbox can contain others, eight deep (`EUSERS`). The rules of all of them hold. Only
   programs directly outside of a sandbox can change it (`EPERM`).
+
+### Groups
+
+A group is a sandbox that forbids nothing: its programs see and may do the same as those outside, also as
+root. It only holds them together, counts what they use, and limits memory, threads, and CPUs. The service
+manager has one for each run of a service. Only root outside of sandboxes can make one (`EPERM`). Limits for
+disks and the network, rules, layers, and another root give `EINVAL`. Up to eight can be inside of each
+other, which does not count for sandboxes, so a service can use those as everybody else.
 
 ### Layers
 

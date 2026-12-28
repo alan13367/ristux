@@ -93,6 +93,8 @@ struct Cpu {
     switches: AtomicU64,
     /// Nanoseconds in which it ran threads.
     busy: AtomicU64,
+    /// The part of it in the kernel.
+    system: AtomicU64,
     /// For when the timer of this CPU is set.
     timer: AtomicU64,
     /// When it looks at the other CPUs again, and how often it has done so.
@@ -149,6 +151,7 @@ impl Cpu {
             needs_schedule: AtomicBool::new(false),
             switches: AtomicU64::new(0),
             busy: AtomicU64::new(0),
+            system: AtomicU64::new(0),
             timer: AtomicU64::new(u64::MAX),
             balance_at: AtomicU64::new(0),
             balance_rounds: AtomicU64::new(0),
@@ -198,6 +201,7 @@ impl Cpu {
     fn count_used(&self, current: &Thread, queue: &mut RunQueue) {
         let used = queue.take_used();
         current.runtime.fetch_add(used, Ordering::Relaxed);
+        current.unsampled.fetch_add(used, Ordering::Relaxed);
         self.busy.fetch_add(used, Ordering::Relaxed);
     }
 
@@ -283,6 +287,8 @@ pub struct CpuUse {
     pub index: usize,
     /// Nanoseconds in which it ran threads.
     pub busy: u64,
+    /// The part of it in the kernel.
+    pub system: u64,
     pub switches: u64,
 }
 
@@ -290,6 +296,7 @@ pub fn cpu_use() -> impl Iterator<Item = CpuUse> {
     online().map(|cpu| CpuUse {
         index: cpu.index(),
         busy: cpu.busy.load(Ordering::Relaxed),
+        system: cpu.system.load(Ordering::Relaxed),
         switches: cpu.switches.load(Ordering::Relaxed),
     })
 }
@@ -1007,8 +1014,8 @@ fn set_timer(at: u64) {
     }
 }
 
-/// Called by the timer interrupt of each CPU.
-pub fn handle_timer() {
+/// Called by the timer interrupt of each CPU, which can come while the kernel works for a program.
+pub fn handle_timer(is_in_kernel: bool) {
     if !is_ready() {
         return;
     }
@@ -1020,7 +1027,7 @@ pub fn handle_timer() {
         set_timer(load::update(now));
     }
     if !cpu.is_idle() {
-        check_turn(cpu, now);
+        check_turn(cpu, now, is_in_kernel);
         if now >= cpu.balance_at.load(Ordering::Relaxed) {
             // Not all CPUs at the same time.
             let offset = cpu.index() as u64 * BALANCE_TIME / MAX_CPUS as u64;
@@ -1037,10 +1044,18 @@ pub fn handle_timer() {
 }
 
 /// Looks whether another thread should run on this CPU, or one from here elsewhere.
-fn check_turn(cpu: &Cpu, now: u64) {
+fn check_turn(cpu: &Cpu, now: u64, is_in_kernel: bool) {
     let mut queue = cpu.queue.lock();
     queue.count_time(now);
-    cpu.count_used(cpu.current(), &mut queue);
+    let current = cpu.current();
+    cpu.count_used(current, &mut queue);
+    // Looking at the clock in each call would make all of them slower. So where the thread is now
+    // stands for all of its time since the last look, also from before it waited.
+    let used = current.unsampled.swap(0, Ordering::Relaxed);
+    if is_in_kernel {
+        current.system_time.fetch_add(used, Ordering::Relaxed);
+        cpu.system.fetch_add(used, Ordering::Relaxed);
+    }
     cpu.publish(&queue);
     if queue.is_turn_over() {
         cpu.needs_schedule.store(true, Ordering::Relaxed);
@@ -1053,6 +1068,44 @@ fn check_turn(cpu: &Cpu, now: u64) {
     {
         free.kick();
     }
+}
+
+/// Time on a CPU, in nanoseconds.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CpuTime {
+    pub total: u64,
+    /// The part of it in the kernel.
+    pub system: u64,
+}
+
+impl CpuTime {
+    pub fn user(self) -> u64 {
+        self.total.saturating_sub(self.system)
+    }
+}
+
+impl core::ops::Add for CpuTime {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            total: self.total + other.total,
+            system: self.system + other.system,
+        }
+    }
+}
+
+impl core::iter::Sum for CpuTime {
+    fn sum<I: Iterator<Item = Self>>(times: I) -> Self {
+        times.fold(Self::default(), core::ops::Add::add)
+    }
+}
+
+pub fn time_of(thread: &Thread) -> CpuTime {
+    // In this order, or there could be more of a part than of the whole.
+    let system = thread.system_time.load(Ordering::Relaxed);
+    let total = runtime(thread);
+    CpuTime { total, system }
 }
 
 /// Nanoseconds that a thread has spent on a CPU.

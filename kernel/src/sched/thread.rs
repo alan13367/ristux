@@ -96,6 +96,10 @@ pub struct Thread {
     pub(super) allowed_cpus: AtomicU64,
     /// Nanoseconds on a CPU so far.
     pub(super) runtime: AtomicU64,
+    /// The part of it in the kernel, as far as interrupts of the timer have seen it there.
+    pub(super) system_time: AtomicU64,
+    /// What it has used since the last of them.
+    pub(super) unsampled: AtomicU64,
     /// It is no longer allowed on the CPU that it leaves.
     pub(super) must_move: AtomicBool,
     /// Whether a CPU still uses its stack.
@@ -172,6 +176,8 @@ impl Thread {
             entity: SpinLock::new(Entity::new(Parameters::DEFAULT)),
             allowed_cpus: AtomicU64::new(u64::MAX),
             runtime: AtomicU64::new(0),
+            system_time: AtomicU64::new(0),
+            unsampled: AtomicU64::new(0),
             must_move: AtomicBool::new(false),
             on_cpu: AtomicBool::new(false),
             is_late: AtomicBool::new(false),

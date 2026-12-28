@@ -162,7 +162,8 @@ file /usr/lib/systemd/system/wifi.service share/systemd/wifi.service
 link /etc/systemd/system/multi-user.target.wants/volumes.service /usr/lib/systemd/system/volumes.service
 link /etc/systemd/system/multi-user.target.wants/wifi.service /usr/lib/systemd/system/wifi.service
 file /usr/lib/systemd/system/updates.service share/systemd/updates.service
-link /etc/systemd/system/multi-user.target.wants/updates.service /usr/lib/systemd/system/updates.service
+file /usr/lib/systemd/system/updates.timer share/systemd/updates.timer
+link /etc/systemd/system/timers.target.wants/updates.timer /usr/lib/systemd/system/updates.timer
 file /usr/lib/systemd/system/cron.service share/systemd/cron.service
 link /etc/systemd/system/multi-user.target.wants/cron.service /usr/lib/systemd/system/cron.service
 file /bin/cron ../build/programs/out/cron
