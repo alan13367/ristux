@@ -1,7 +1,7 @@
-# Running and Installing Ristux
+# Running and installing Ristux
 
 This guide uses virtual machines, for example UTM on a Mac. The same media work on PCs: see
-[A stick for a PC](#a-stick-for-a-pc). So far, one real computer has run Ristux, from a stick.
+[A stick for a PC](#a-stick-for-a-pc).
 
 | Medium | For | What it does |
 | --- | --- | --- |
@@ -25,7 +25,7 @@ make vm-qcow2        # the same disk as build/ristux-vm.qcow2
 make vm-blank        # build/ristux-blank.raw, an empty 4 GiB disk
 ```
 
-## Set Up a UEFI Machine in UTM
+## A virtual machine in UTM
 
 1. Create a VM with **Emulate** and **x86_64** architecture, system **Q35**, and
    at least 2 GiB of memory; 4 GiB are better for compiling and for Firefox.
@@ -40,19 +40,12 @@ and changes are lost at power-off.
 For a BIOS machine, turn UEFI Boot off and use `build/ristux-installer.iso` in a
 CD drive instead.
 
-## Install
+## Installing
 
-The setup can use a whole disk, which **erases everything on it**, or only the free space
-beside other systems, if the computer starts with UEFI.
-
-1. Choose *Install Ristux*, then the keyboard, and then the time zone. The next page shows what was found in the
-   computer.
-2. Choose the disk, and enter a user name, a name for the computer, and a password.
-3. The last page shows everything again. Type the name of the disk, for example `sda`, to
-   confirm. Until then nothing is written, and Escape goes back.
-4. Remove the installer medium, and press Enter to restart.
-
-To check the result, log in and run `df` and `rustc --version`.
+Choose *Install Ristux* and follow the pages, which [installer.md](installer.md) describes. The setup can
+use a whole disk, which **erases everything on it**, or only the free space beside other systems, if the
+computer starts with UEFI. Nothing is written until you type the name of the disk on the last page, for
+example `sda`. Then remove the medium, and press Enter to restart.
 
 The installed system keeps the layout of the keyboard. Later, change it with `loadkeys us` as
 root; without a name it lists all layouts. The time zone is the link `/etc/localtime`, as on
@@ -64,7 +57,7 @@ it is connected to the same shell as the screen.
 The setup adds Ristux to the boot menu of a UEFI, before the others. If the computer still does
 not start it, choose Ristux or the disk in that menu. Secure Boot has to be off.
 
-## What Is on the Disk
+## What is on the disk
 
 The disk has a GPT partition table and starts on both UEFI and BIOS computers.
 

@@ -1,8 +1,8 @@
 # The kernel
 
-How the foundation of Ristux is built, and why: users, files, memory, processes, and the
-network. All of it is done, apart from what [Limits](#limits) lists. [abi.md](abi.md) has the
-system calls, [drivers.md](drivers.md) the devices, and [roadmap.md](roadmap.md) what comes next.
+How the kernel is built, and why: users, files, memory, processes, and the network.
+[Limits](#limits) lists what it lacks. [abi.md](abi.md) has the system calls, and
+[drivers.md](drivers.md) the devices.
 
 The rule for all parts is the same: do as Linux does, so that programs, people, and coding
 agents find what they know, and test the error cases, too.
@@ -24,8 +24,7 @@ have holes, and directories grow and move. An open file is tied to its inode, no
 
 - **The journal.** The volume with the system gets one at its first start. Changes wait up to five
   seconds in memory, and then become one transaction, so an operation is on the disk completely or
-  not at all. What `fsync` confirmed survives at once. In QEMU this made writing in small blocks six
-  times as fast.
+  not at all. What `fsync` confirmed survives at once.
 - **Power cuts.** `scripts/power_cuts.py` cuts the power at any time in work with files, and loses
   any of the writes that were not flushed. `e2fsck` then finds nothing wrong, and all files have
   the right contents.
@@ -36,7 +35,6 @@ have holes, and directories grow and move. An open file is tied to its inode, no
   closing files that exist (`fs/vfs/shared.rs`). Whoever changes something has the lock alone. If one of
   the simple ways finds a case that is not simple, such as a file that somebody watches, it does
   nothing, and the way with the whole lock starts again.
-
 - **Sticks and cards.** The crate `fat/` reads and writes FAT12, FAT16, FAT32, and exFAT, for the
   kernel and for programs such as `mkfs.fat` and `fsck.fat`. These volumes have no journal, so the
   order of writing protects them: a mark that the volume is in use, contents, the table of clusters,
@@ -55,8 +53,7 @@ have holes, and directories grow and move. An open file is tied to its inode, no
 - **Repairs.** `programs/src/ext2/` checks and repairs ext2 and ext3 for `fsck.ext2`, also after a
   power cut, when it brings the journal to its place. It believes inodes first, then the names in
   directories; what is free follows from both. Files without a name come to `lost+found`. It goes
-  round by round until nothing is wrong. On thousands of volumes with random damage, `e2fsck` found
-  nothing afterwards, and as many files were left as after its own repair. ext4 is refused.
+  round by round until nothing is wrong. ext4 is refused.
 - **Rights there.** The volumes have no owners. `mount` says whose all files are, and only the right
   to write can change, as on Linux. There are no links, and a file cannot leave out a part: the
   kernel writes zeros first, in small steps, and without holding up others.
@@ -65,7 +62,6 @@ have holes, and directories grow and move. An open file is tied to its inode, no
   system is taken, because reading its table can take a while.
 - **Volumes that are pulled out** give errors. `umount -l` takes away their path at once, and they
   end when nobody has a file there any more.
-
 - **Encrypted disks.** `storage/encrypted.rs` shows a part of a disk as another one, `/dev/dm-N`,
   and encrypts what goes through it with AES-256-XTS, for which the processor needs instructions of
   its own. The kernel knows nothing else about it. Passphrases, and how the header of the disk keeps
@@ -75,10 +71,10 @@ have holes, and directories grow and move. An open file is tied to its inode, no
   away, but not from somebody who changes it and brings it back.
 
 `fs_check` tests files on the disk and in memory, and `fat_check` those on FAT and exFAT. The tests of
-`fat/` compare a volume with a model through many changes, cut the power at any time, and repair
-random damage. They run on the host with `scripts/unit_tests.py`, like those of `terminal/`. For `foreign/`, those of
-`programs` compare images that Linux has made with what Linux finds there, and read them with
-random damage. `scripts/make_test_volumes.sh` makes the images.
+`fat/` compare a volume with a model through many changes, cut the power at any time, and repair random
+damage. They run on the host with `scripts/unit_tests.py`, like those of `terminal/`. For `foreign/`, those
+of `programs` compare images that Linux has made with what Linux finds there, and read them with random
+damage. `scripts/make_test_volumes.sh` makes the images.
 
 ## Memory
 
@@ -154,12 +150,12 @@ mix of `fork`, pipes, signals, and file work for an hour, on as many CPUs as the
 
 ## Start, clock, and errors
 
-- **Boot options** that the kernel reads are `root=`, `init=PATH` for the first program,
-  `rdinit=PATH`, and `panic=SECONDS`. The last one says how long after an error of the kernel the
-  computer restarts. The end of `init` counts as one, too. Usually these are 30 seconds, but an error in the first
-  minute stays on the screen, because it would come again and again. So does each with `panic=0`.
-  For tests there are `pti=on`, `wifi=test`, and `watchdog=off` or `watchdog=test`.
-  A new version of the system starts with 10 seconds once ([updates.md](updates.md)).
+- **Boot options** that the kernel reads are `root=`, `init=PATH` for the first program, `rdinit=PATH`, and
+  `panic=SECONDS`. The last one says how long after an error of the kernel the computer restarts. The end of
+  `init` counts as one, too. Usually these are 30 seconds, but an error in the first minute stays on the
+  screen, because it would come again and again. So does each with `panic=0`. For tests there are `pti=on`,
+  `wifi=test`, and `watchdog=off` or `watchdog=test`. A new version of the system starts with 10 seconds
+  once ([updates.md](updates.md)).
 - **After such an error,** the next start puts the last messages of the kernel and the addresses of
   the calls into its own messages, so `sudo dmesg` shows them (`last_words.rs`). They are kept in a reserved
   piece of memory, and the last 4000 bytes also in a variable of UEFI, which is removed when it was
@@ -203,14 +199,13 @@ program is found by its process, and whoever ends lets all of its threads go.
 
 ## Network
 
-TCP follows RFC 9293, 5681, 6298, and 6582: segments, reordering, windows, retransmission, and
-congestion control. 256 KiB can be under way in each direction, and up to 4 MiB on connections that
-could be faster with more. After a loss, the other end hears what has arrived behind the gap (RFC
-2018), so it does not send that again. It frees closed connections and refuses those that nobody accepts. DHCP runs in
-the background, notices the cable, and renews the address. Drivers only pass frames on, and never
-invent answers. A thread of the kernel does the work when the card interrupts, or when something is
-due. `net/counters.rs` counts packets, connections, and errors for `/proc/net/snmp`, which `netstat -s`
-shows.
+TCP follows RFC 9293, 5681, 6298, and 6582: segments, reordering, windows, retransmission, and congestion
+control. 256 KiB can be under way in each direction, and up to 4 MiB on connections that could be faster
+with more. After a loss, the other end hears what has arrived behind the gap (RFC 2018), so it does not send
+that again. It frees closed connections and refuses those that nobody accepts. DHCP runs in the background,
+notices the cable, and renews the address. Drivers only pass frames on, and never invent answers. A thread
+of the kernel does the work when the card interrupts, or when something is due. `net/counters.rs` counts
+packets, connections, and errors for `/proc/net/snmp`, which `netstat -s` shows.
 
 **IPv4 and IPv6** share everything but their headers. `IpAddr` (`net/address.rs`) is either of them,
 `net/packet.rs` reads and writes both, and `net/parcels.rs` puts split packets together again. A

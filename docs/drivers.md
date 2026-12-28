@@ -1,8 +1,8 @@
 # Drivers
 
 Ristux should start on an ordinary x86-64 PC and find everything in it, without questions.
-This document says which devices that takes, how the drivers fit together, and in which
-order they are written. [roadmap.md](roadmap.md) has the plan for the whole system.
+This document says which devices work and how the drivers fit together.
+[roadmap.md](roadmap.md#computers) has what comes next.
 
 ## Rules
 
@@ -31,46 +31,46 @@ order they are written. [roadmap.md](roadmap.md) has the plan for the whole syst
 
 | Kind | Devices | In QEMU | State |
 | --- | --- | --- | --- |
-| Disks | SATA (AHCI) | yes | Done |
-| | NVMe, with sectors of 512 bytes | yes | Done |
-| | USB sticks, disks, and card readers (bulk-only transport), with sectors of 512 bytes | yes | Done |
-| | SD cards and eMMC (SDHCI), up to 50 MB/s | yes | Done |
-| | VirtIO | yes | Done |
-| Ethernet | Realtek RTL8111/8168 | no | Done for revision 15; others not started |
-| | Realtek RTL8125 (2.5 Gbit/s) | no | Not started |
-| | Intel 8254x, 82574, I217 to I219 (`e1000`, `e1000e`) | yes | Done |
-| | Intel I210, I211, I350, 82576 (`igb`) | yes | Done |
+| Disks | SATA (AHCI) | yes | Works |
+| | NVMe, with sectors of 512 bytes | yes | Works |
+| | USB sticks, disks, and card readers (bulk-only transport), with sectors of 512 bytes | yes | Works |
+| | SD cards and eMMC (SDHCI), up to 50 MB/s | yes | Works |
+| | VirtIO | yes | Works |
+| Ethernet | Realtek RTL8111/8168 | no | Works for revision 15; others are missing |
+| | Realtek RTL8125 (2.5 Gbit/s) | no | Missing |
+| | Intel 8254x, 82574, I217 to I219 (`e1000`, `e1000e`) | yes | Works |
+| | Intel I210, I211, I350, 82576 (`igb`) | yes | Works |
 | | Intel I225, I226 (`igc`, 2.5 Gbit/s) | no | Written from the datasheet, never tried |
-| | USB adapters: CDC Ethernet (ECM) | yes | Done |
+| | USB adapters: CDC Ethernet (ECM) | yes | Works |
 | | USB adapters and phones: CDC NCM | no | Written from the specification, never tried |
-| | VirtIO | yes | Done |
-| Wi-Fi | Intel `8086:54f0` with the radio of the Wireless-AC 9560 | no; the kernel plays the chip | Done with WPA2 and at most 54 Mbit/s. Other chips of Intel need their own firmware and were never tried. |
-| Input | PS/2 keyboards | yes | Done |
-| | USB keyboards, mice, tablets, and media keys by their report descriptors | yes | Done |
-| | PS/2 mice and touchpads that act like one | yes | Done |
-| Sound | USB audio, class 1 | yes | Done |
+| | VirtIO | yes | Works |
+| Wi-Fi | Intel `8086:54f0` with the radio of the Wireless-AC 9560 | no; the kernel plays the chip | Works with WPA2 and at most 54 Mbit/s. Other chips of Intel need their own firmware and were never tried. |
+| Input | PS/2 keyboards | yes | Works |
+| | USB keyboards, mice, tablets, and media keys by their report descriptors | yes | Works |
+| | PS/2 mice and touchpads that act like one | yes | Works |
+| Sound | USB audio, class 1 | yes | Works |
 | | USB audio, class 2, and devices with a clock of their own | no | Written from the specification, never tried |
-| | Intel HD Audio, for speakers, headphones, and microphones | yes | Done |
-| Screen | The framebuffer that the firmware sets up | yes | Done |
-| | Other sizes: the adapter of QEMU and Bochs | yes | Done |
+| | Intel HD Audio, for speakers, headphones, and microphones | yes | Works |
+| Screen | The framebuffer that the firmware sets up | yes | Works |
+| | Other sizes: the adapter of QEMU and Bochs | yes | Works |
 | | Other sizes: Intel N-series (Alder Lake-N), one monitor with HDMI at the first two ports | no | Written after the driver of Linux. It ran on the target, but nobody has looked at its TV yet. |
-| Power | Power button, power-off, restart | yes | Done, unless only bytecode describes the button |
+| Power | Power button, power-off, restart | yes | Works, unless only bytecode describes the button |
 
-Everything that says *Done* was tested in QEMU. These have also run on a real computer, the
+What QEMU has is tested there. These have also run on a real computer, the
 [mini PC](roadmap.md#the-target-machine) with an Intel N150: SATA (only reading), a USB stick, the Realtek
 cards, Wi-Fi, USB keyboards and mice with wireless receivers, USB audio, the framebuffer, other sizes of
 the screen, restart, and the variables of UEFI.
 
 Missing: Bluetooth (firmware), Wi-Fi with other chips, sound over HDMI, several monitors, DisplayPort, and
-other sizes with other graphics chips (all need more drivers for them), touchpads on I2C, battery, lid, and suspend (all need an
-interpreter for the programs in the ACPI tables), 3D, cameras, printers, gamepads, and disks with
-sectors of 4 KiB. The [roadmap](roadmap.md#computers) has their weight and order.
+other sizes with other graphics chips (all need more drivers for them), touchpads on I2C, battery, lid, and
+suspend (all need an interpreter for the programs in the ACPI tables), 3D, cameras, printers, gamepads, and
+disks with sectors of 4 KiB.
 
 ### The first target
 
-The SOYO M4 Mini needs AHCI, Realtek RTL8168 revision 15, and xHCI, which are done. Its
-headphone jack is a USB audio chip (`0573:1573`, class 1, full speed), and its Intel HD
-Audio only leads to HDMI. It also has an SD host controller for eMMC, which is empty.
+The SOYO M4 Mini needs AHCI, Realtek RTL8168 revision 15, and xHCI. Its headphone jack is a USB
+audio chip (`0573:1573`, class 1, full speed), and its Intel HD Audio only leads to HDMI. It also has
+an SD host controller for eMMC, which is empty.
 
 ## How they fit together
 
@@ -135,10 +135,10 @@ card.
   of our own are missing. The login ignores repeated messages (KRACK), and frames that are
   older than the last one, not encrypted, or put together from different ones are dropped.
 
-What the chip does not forgive was found by trying single commands on the target, and is easy to break again.
-It crashes when a queue is removed that still has frames, and when a network is removed whose reserved time on
-the channel has not been cancelled. The counters of its rings go up to 65535, also when the ring is
-shorter. The header before a frame has 4 bytes, and that of all other commands 8.
+The chip does not forgive some mistakes, which only the target shows. It crashes when a queue is removed
+that still has frames, and when a network is removed whose reserved time on the channel has not been
+cancelled. The counters of its rings go up to 65535, also when the ring is shorter. The header before a
+frame has 4 bytes, and that of all other commands 8.
 
 QEMU has no such chip. With the boot option `wifi=test`, `standin.rs` plays one, with three access points.
 It uses the same rings in memory, so `scripts/quick_fixture.sh wifi` checks all but the registers and the
@@ -163,9 +163,9 @@ devices up, removes them, and revives pipes for drivers that ask for it in `Atta
 it may wait. Before threads run, whoever waits for a device looks for the events itself; that is
 how the root can be on a USB disk. `mount_root` gives such a disk 10 seconds to show up.
 
-When a device is unplugged, its pipes are closed first. Whoever waits for one gets an error, and
-only then its drivers are told to `detach`. A disk disappears from `/dev`; what is mounted from it
-gives errors until `volumes.service` or somebody else unmounts it. Hubs of USB 3 follow the specification, but QEMU has none to
+When a device is unplugged, its pipes are closed first. Whoever waits for one gets an error, and only then
+its drivers are told to `detach`. A disk disappears from `/dev`; what is mounted from it gives errors until
+`volumes.service` or somebody else unmounts it. Hubs of USB 3 follow the specification, but QEMU has none to
 try. Requests that a device does not answer end after a second, and those to a disk after 20.
 
 ### Input
@@ -199,8 +199,8 @@ HD Audio chips describe themselves as a graph of converters, mixers, and jacks. 
 the ways through it, so it has no list of products either. Not done: digital outputs, more than
 two channels, and chips that need secret settings of the maker of the computer.
 
-The commands are those of Linux: `aplay`, `arecord`, `amixer`, and `speaker-test`. The output is chosen without asking:
-a headphone jack that is plugged in, then USB, then speakers.
+The commands are those of Linux: `aplay`, `arecord`, `amixer`, and `speaker-test`. The output is chosen
+without asking: a headphone jack that is plugged in, then USB, then speakers.
 
 ## Sizes of the screen
 
@@ -225,8 +225,8 @@ a headphone jack that is plugged in, then USB, then speakers.
 ## Screen and power
 
 The kernel has a terminal, the crate `terminal/`, which only changes a grid of characters.
-`kernel/src/console/` shows it. A thread draws what has changed, at most every 12 ms, so a program with much output
-does not wait for the screen. Messages from before this thread runs, panics, and the report of
+`kernel/src/console/` shows it. A thread draws what has changed, at most every 12 ms, so a program with much
+output does not wait for the screen. Messages from before this thread runs, panics, and the report of
 Ctrl+Scroll Lock are drawn at once.
 
 The font is Spleen, in four sizes from 8x16 to 32x64. `scripts/make_console_font.py` turns new
@@ -251,30 +251,17 @@ its address, because it could be another one. A disk belongs to one card only: w
 card that was pulled out gets errors, also when it is put in again. Each write waits until the
 card has stored it.
 
-## Steps
+## Tests
 
-All are done. Each one ended with something that can be used, and its test in QEMU.
+The scenarios for `scripts/quick_fixture.sh`:
 
-1. **The table, several disks, and NVMe.** Done. `scripts/quick_fixture.sh disks` starts a
-   system on NVMe, and tests disks of each kind side by side with `disk_check`. `lspci` and
-   `lsblk` name everything. USB controllers join the table with their step.
-2. **Several network cards, and those of Intel and Realtek.** Done, except for the other
-   chips of Realtek. `scripts/quick_fixture.sh cards` starts with a card of each kind that
-   QEMU has. All get an address and transfer data, also after their cables were unplugged and
-   plugged in again.
-3. **USB as a layer of its own**, with HID, sticks, and Ethernet. Done. In
-   `scripts/quick_fixture.sh`, `usb` has keyboards and mice behind hubs, `sticks` pulls disks out
-   while they are written and mounted, `adapter` has no other network, and `input` tests the
-   devices of old PCs. `lsusb` names everything.
-4. **Sound**, first USB, then HD Audio. Done. `scripts/quick_fixture.sh sound` plays on three
-   cards. QEMU writes what is played into files, and `scripts/check_tone.py` finds gaps of a few
-   samples in them. `sound_check` has the interface with its errors. A self-test of the kernel
-   has the descriptors of the headphone jack of the first target.
-5. **Screen and power.** Done. `scripts/quick_fixture.sh screen` compares a picture of the
-   screen with the font, pixel by pixel, and `poweroff-button` presses the button while a
-   program has something to save. Yawl looks as on Linux.
-6. **SD cards and eMMC.** Done. `scripts/quick_fixture.sh sd-cards` tests a large card, a small
-   one behind a controller without DMA, and a chip with 8 lines, and pulls a card out while a
-   program uses it.
-
-The installer uses each step as it comes. See [installer.md](installer.md).
+| Scenario | What it does |
+| --- | --- |
+| `disks` | Starts from NVMe, and tests disks of each kind side by side |
+| `sd-cards` | A large card, a small one behind a controller without DMA, and a chip with 8 lines; pulls a card out while it is used |
+| `cards` | A network card of each kind that QEMU has, also after their cables were unplugged |
+| `usb`, `input` | Keyboards and mice behind hubs, and the devices of old PCs |
+| `sticks`, `adapter` | Pulls disks out while they are written, and has no network but a USB adapter |
+| `wifi` | The chip that the kernel plays |
+| `sound` | Plays on three cards. `scripts/check_tone.py` finds gaps of a few samples in what QEMU has heard |
+| `screen`, `sizes`, `poweroff-button` | Compares a picture of the screen with the font, changes its size, and presses the button |

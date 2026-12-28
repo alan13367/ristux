@@ -137,6 +137,5 @@ arrive whose kernel cannot be loaded, whose `init` ends, and where nobody can lo
 ## Limits
 
 - The boot loader itself, in the EFI partition or before the first partition, is not updated.
-- Systems from before 2026.12 have no `/system` and need a new installation.
 - An update replaces packages as a whole. There are no differences between two files.
 - `linux upgrade` renews Firefox and other programs for Linux; `pkg` does not.

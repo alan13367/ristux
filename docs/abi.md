@@ -1,4 +1,4 @@
-# Ristux Userspace ABI
+# The interface for programs
 
 This document describes the interface between the Ristux kernel and user
 programs. It follows Linux x86_64 where that makes porting easier. Only what is
@@ -10,7 +10,7 @@ listed here is supported, and it can still change between versions.
 - Executable format: ELF64. Programs for Ristux are linked statically, as ET_EXEC. The
   `libc` overlay has its own `dlopen` for shared objects, which `rustc` uses to load
   procedural macros. Programs for Linux can also be ET_DYN and have a loader; see
-  "Process Startup" and [linux.md](linux.md).
+  "Process startup" and [linux.md](linux.md).
 - Code model of our own programs: freestanding, non-PIE, no red zone.
 - Calling convention: System V AMD64 for Rust `extern "C"` and raw ABI entry
   points.
@@ -27,12 +27,12 @@ Two Rust targets produce Ristux programs:
   them with a static relocation model, the small code model, and
   `userland/linker.ld`.
 
-## Memory Layout
+## Memory layout
 
 | Range | Use |
 | --- | --- |
 | from `0x10000` | Program images for Linux that have fixed addresses |
-| `0x40000000` | Small functions of the kernel, only for our own programs; see "Processes and Threads" |
+| `0x40000000` | Small functions of the kernel, only for our own programs; see "Scheduling and threads" |
 | `0x40100000` | Program image of in-tree tools |
 | up to `0x100000000000` | Program images, wherever they are linked to |
 | from `0x80000000000` | Programs for Linux that can be anywhere |
@@ -52,7 +52,7 @@ A single request for writable memory that is larger than all memory of the compu
 gives `ENOMEM`. When memory runs out later, the program that has the most memory gets
 `SIGKILL`, and the others go on.
 
-## Process Startup
+## Process startup
 
 The stack begins as on Linux: `argc`, the pointers of `argv` and a null pointer, those of
 `envp` and a null pointer, and then pairs of a number and a value (`auxv`) that end with 0.
@@ -112,7 +112,7 @@ processes of the same user, and for root for all. The shell has `ulimit`.
 | `RLIMIT_RSS`, `RLIMIT_LOCKS`, `RLIMIT_SIGPENDING` | none | Kept, but without effect; the first two are the same on Linux |
 | `RLIMIT_RTTIME` | none | Cannot be set |
 
-## Users and Permissions
+## Users and permissions
 
 The rules are those of Linux without ACLs and capabilities. User 0 passes all
 checks, except that a file needs at least one execute bit before anyone can run
@@ -140,7 +140,7 @@ it.
 are SHA-512 crypt (`$6$`), so an entry can be copied from or to a Linux system.
 yescrypt (`$y$`), the default of some distributions, is not supported.
 
-## Scheduling and Threads
+## Scheduling and threads
 
 Programs run on all CPUs, up to 64. The boot option `maxcpus=<n>` uses fewer.
 They are preempted by timer interrupts and may also yield with `sched_yield`.
@@ -185,7 +185,7 @@ each other:
 When a program starts, FS points to zeros, so the second one returns 0 until the
 program sets FS.
 
-## Syscall ABI
+## Calling the kernel
 
 Ristux follows Linux x86_64 syscall register assignment:
 
@@ -197,7 +197,7 @@ Ristux follows Linux x86_64 syscall register assignment:
 The Rust userland wrappers generally return raw negative syscall values. There
 is no shipped C `errno` translation layer.
 
-## Supported Syscalls
+## System calls
 
 The current Linux-like syscall surface is:
 
@@ -470,55 +470,43 @@ The current Linux-like syscall surface is:
 
 Unlisted syscall numbers return `-ENOSYS`.
 
-## Userland Interfaces
+## Files
 
-The rest of the interface that user programs rely on:
-
-- Process: `exit`, `fork`, `execve`, `wait4`, `getpid`, `gettid`, `getppid`,
-  `setsid`, `uname`, `sethostname`, environment vectors, resource limits,
-  usage accounting, times, and generic syscall entry.
-- Credentials: `getuid`, `geteuid`, `getgid`, `getegid`, `setuid`, `setgid`,
-  `setresuid`, `getresuid`, `setresgid`, `getresgid`, `getgroups`, and
-  `setgroups`; Rust login and credential tools parse `/etc/passwd`,
-  `/etc/group`, and `/etc/shadow` directly.
-- File descriptors: `read`, `write`, `pread`, `pwrite`, `readv`, `writev`,
-  `open`, `close`, `lseek`, `pipe`, `pipe2`, `dup`, `dup2`, `dup3`, `fcntl`,
-  `poll`, `select`, `truncate`, `ftruncate`.
-- Filesystem: `stat`, `fstat`, `lstat`, `mkdir`, `mkdirat`, `unlink`,
-  `unlinkat`, `rmdir`, `rename`, `renameat`, `access`, `openat`, `fstatat`,
-  `faccessat`, `chmod`, `fchmod`, `fchmodat`, `chown`, `fchown`, `fchownat`, `umask`,
-  `getdents64`, `link`, `linkat`, `symlink`, `symlinkat`, `readlink`,
-  `readlinkat`, `chdir`, `getcwd`, `statfs`, and `fstatfs`.
 - A path is followed one name at a time, as on Linux, so `..` after a symbolic link
   leads to the parent of the link's target. At most 40 links are followed. Names
   have up to 255 bytes and paths up to 4095.
 - Files have times to the nanosecond on disks with 256-byte inodes. Access times
   are kept only when a program sets them.
-- Devices currently include `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/kmsg`, `/dev/random`,
+- The arguments and the environment of a program together may take 2 MiB, and one string 128 KiB;
+  more fails with `E2BIG`.
+- A list made by `epoll_create1` cannot contain another such list
+  (`EINVAL`).
+- `uname` answers `Linux`, a version such as `6.12.0-ristux`, and `Ristux` in the text after
+  it, because scripts and build tools choose by the first name what they do, and the calls
+  here are those of Linux. `/etc/os-release` has `ID=ristux`.
+
+## Devices
+
+- There are `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/kmsg`, `/dev/random`,
   `/dev/urandom`, `/dev/tty`, `/dev/tty0` to `/dev/tty8`, `/dev/console`, `/dev/keyboard`, `/dev/ptmx`,
   `/dev/pts/N`, `/dev/dri/card0`, `/dev/serial`, `/dev/fd`, `/dev/input/eventN`, `/dev/dsp`,
-  `/dev/mixer`, and those of disks, such as `/dev/vda`.
-- `/dev/tty1` to `/dev/tty8` are the virtual consoles, `/dev/tty0` is the one in front when it is
-  opened, `/dev/tty7` asks who is there and starts the desktop, `/dev/tty8` is where `request` asks whether something may be done as root, and `/dev/console` is always the first one, which also has the messages of the kernel and
-  the serial port. `Ctrl+Alt+F1` to `F8` switch, and no program can prevent it. Without `Ctrl` they only do so where there is no picture. Of
-  the `ioctl` requests there are `VT_OPENQRY`, `VT_GETSTATE`, `VT_ACTIVATE`, and `VT_WAITACTIVE`.
-  Programs without the rights of root can only switch away from their own console while it is in
-  front (`EPERM`), so that they cannot get what somebody types on another one.
-  `login` gives the terminal to the user, and `init` takes it back.
-- `/dev/dri/card0` is the screen, with the `ioctl` requests of Linux for modes and simple buffers:
-  the version, capabilities, `SET_MASTER` and `DROP_MASTER`, resources, connector, encoder,
-  `GETCRTC`, `SETCRTC`, `ADDFB`, `ADDFB2`, `RMFB`, `PAGE_FLIP`, `DIRTYFB`, and `CREATE_DUMB`,
-  `MAP_DUMB`, and `DESTROY_DUMB`. The first mode is the one of now, and `SETCRTC` can change to
-  another one from the console in front (`EBUSY` otherwise). Without a driver for the graphics chip there is
-  only one. The formats are `XR24` and `AR24`, whose transparency is ignored. Planes, atomic changes, pointers, properties, and sharing of buffers are
-  missing. Only root can open it, and use `SET_MASTER` and `DROP_MASTER`. Unlike on Linux, a picture belongs to the console of its
-  program: while another one is in front, a page flip gets its answer only when the picture is
-  back, and the program does not have to do anything. When it ends, the text comes back.
-- `/dev/input/eventN` is a keyboard, a mouse, or the like, with the events and `ioctl` requests
-  of Linux. Only root can open it. A program on a console hears nothing while another one is in
-  front, and that all keys are released when that happens. A program gets up to 1024 events that it has not read; then
-  they are replaced by one `SYN_DROPPED`. After the device was unplugged, `read` gives `ENODEV`
-  and `poll` gives `POLLHUP`. Writing, for the lights of a keyboard, is not possible.
+  `/dev/mixer`, and those of disks, such as `/dev/vda`. `/dev/random` and `/dev/urandom` have the same
+  generator as `getrandom`.
+- `/dev/dri/card0` is the screen, with the `ioctl` requests of Linux for modes and simple buffers: the
+  version, capabilities, `SET_MASTER` and `DROP_MASTER`, resources, connector, encoder, `GETCRTC`,
+  `SETCRTC`, `ADDFB`, `ADDFB2`, `RMFB`, `PAGE_FLIP`, `DIRTYFB`, and `CREATE_DUMB`, `MAP_DUMB`, and
+  `DESTROY_DUMB`. The first mode is the one of now, and `SETCRTC` can change to another one from the console
+  in front (`EBUSY` otherwise). Without a driver for the graphics chip there is only one. The formats are
+  `XR24` and `AR24`, whose transparency is ignored. Planes, atomic changes, pointers, properties, and
+  sharing of buffers are missing. Only root can open it, and use `SET_MASTER` and `DROP_MASTER`. Unlike on
+  Linux, a picture belongs to the console of its program: while another one is in front, a page flip gets
+  its answer only when the picture is back, and the program does not have to do anything. When it ends, the
+  text comes back.
+- `/dev/input/eventN` is a keyboard, a mouse, or the like, with the events and `ioctl` requests of Linux.
+  Only root can open it. A program on a console hears nothing while another one is in front, and that all
+  keys are released when that happens. A program gets up to 1024 events that it has not read; then they are
+  replaced by one `SYN_DROPPED`. After the device was unplugged, `read` gives `ENODEV` and `poll` gives
+  `POLLHUP`. Writing, for the lights of a keyboard, is not possible.
 - `/dev/wifi` is the radio for networks without a cable, if there is one. It is our own interface, and
   `wireless/src/control.rs` has its messages. Each `write` is one request, and each `read` one event; one that
   does not fit into the buffer stays (`EINVAL`). The kernel answers all requests in their order with `Done` or
@@ -539,40 +527,34 @@ The rest of the interface that user programs rely on:
   - The mixer has `SOUND_MIXER_VOLUME`, which is also `PCM`, and `RECLEV` with 0 to 100 for the left
     side and for the right side in the second byte, `DEVMASK` and its relatives, and
     `SOUND_MIXER_INFO`. `SOUND_MIXER_MUTE` has a bit for playing and one for recording.
+
+## `/proc`
+
 - `/proc` has the names and formats of Linux, so that programs which read it work:
-  - about the system `bus/input/devices`, `cmdline`, `cpuinfo`, `filesystems`, `interrupts`, `loadavg`, `meminfo`, `mounts`,
-    `partitions`, `stat`, `swaps`, `uptime`, `version`, and `vmstat`; about the network `net/arp`,
-    `net/dev`, `net/route`, `net/tcp`, `net/udp`, and `net/unix`; and some of `sys/fs`, `sys/kernel`,
-    `sys/net`, and `sys/vm`, which can only be read, apart from
-    `sys/kernel/hostname`;
-  - about each process `cgroup`, `cmdline`, `comm`, `environ`, `limits`, `maps`, `mountinfo`,
-    `mounts`, `oom_score_adj`, `smaps`, `smaps_rollup`, `stat`, `statm`, and `status`, and the links `cwd`, `exe`, and
+  - about the system `bus/input/devices`, `cmdline`, `cpuinfo`, `filesystems`, `interrupts`, `loadavg`,
+    `meminfo`, `mounts`, `partitions`, `stat`, `swaps`, `uptime`, `version`, and `vmstat`; about the network
+    `net/arp`, `net/dev`, `net/route`, `net/tcp`, `net/udp`, and `net/unix`; and some of `sys/fs`,
+    `sys/kernel`, `sys/net`, and `sys/vm`, which can only be read, apart from `sys/kernel/hostname`;
+  - about each process `cgroup`, `cmdline`, `comm`, `environ`, `limits`, `maps`, `mountinfo`, `mounts`,
+    `oom_score_adj`, `smaps`, `smaps_rollup`, `stat`, `statm`, and `status`, and the links `cwd`, `exe`, and
     `root`. `environ`, `maps`, `smaps`, and the links are only for the user of the process and root.
     `task/TID` has the same files, apart from `fd` and `fdinfo`, for each thread.
   - Fields that Ristux knows nothing about, such as page faults, are 0.
-  - Its own are `/proc/netinfo`, for `ip`, `/proc/net/sockets`, `/proc/net/firewall` with the rules
-    and whom they have refused, `/proc/devices.txt` with all devices
-    and their drivers, `/proc/mapped` with a line for each encrypted disk that is open (device, name, the device below, first
-    sector there, sectors, bytes that are encrypted together), and `/proc/crashes` with the last
-    programs that crashed.
+  - Its own are `/proc/netinfo`, for `ip`, `/proc/net/sockets`, `/proc/net/firewall` with the rules and whom
+    they have refused, `/proc/devices.txt` with all devices and their drivers, `/proc/mapped` with a line
+    for each encrypted disk that is open (device, name, the device below, first sector there, sectors, bytes
+    that are encrypted together), and `/proc/crashes` with the last programs that crashed.
   - Writing `c` to `/proc/sysrq-trigger` stops the kernel with an error, as on Linux. Only root can, and
     there are no other commands.
-- `uname` answers `Linux`, a version such as `6.12.0-ristux`, and `Ristux` in the text after
-  it, because scripts and build tools choose by the first name what they do, and the calls
-  here are those of Linux. `/etc/os-release` has `ID=ristux`.
-- `/proc/<pid>/fd` lists the open files, and `fdinfo` has their positions and flags. A program can open and examine only its own
-  there, also as `/dev/fd/N`, `/dev/stdin`, `/dev/stdout`, and `/dev/stderr`. That gives
-  the same open file again, with the same position, as on BSD. The links show the path of
-  the file, with ` (deleted)` if it has no name any more, or what it is, such as a pipe. `/proc/net/pnp` says who
-  looks up names, in the format of `/etc/resolv.conf`, which is a link to it. `/proc/net/sockets` lists all TCP
-  sockets.
-- Time: `time`, `gettimeofday`, `clock_gettime`, `nanosleep`, `utime`,
-  `utimes`, `futimesat`, `utimensat`, and `futimens`.
-- Entropy: `getrandom`; `/dev/random` and `/dev/urandom` are backed by the
-  same kernel ChaCha DRBG, seeded from CPU/time sources and mixed with keyboard
-  interrupt timing.
-- Signals: `signal`, `raise`, `sigprocmask`, `sigpending`, kernel-backed
-  handler delivery, and `rt_sigreturn`.
+- `/proc/<pid>/fd` lists the open files, and `fdinfo` has their positions and flags. A program can open and
+  examine only its own there, also as `/dev/fd/N`, `/dev/stdin`, `/dev/stdout`, and `/dev/stderr`. That
+  gives the same open file again, with the same position, as on BSD. The links show the path of the file,
+  with ` (deleted)` if it has no name any more, or what it is, such as a pipe. `/proc/net/pnp` says who
+  looks up names, in the format of `/etc/resolv.conf`, which is a link to it. `/proc/net/sockets` lists all
+  TCP sockets.
+
+## Terminals
+
 - Terminal ioctl: `ioctl` with `TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF`, `TCSBRK`,
   `TCXONC`, `TCFLSH`, `TIOCSCTTY`, `TIOCNOTTY`, `TIOCGSID`, `TIOCGPGRP`, `TIOCSPGRP`,
   `TIOCGWINSZ`, `TIOCSWINSZ`, `FIONREAD`, `TIOCOUTQ`, `TIOCGPTN`, `TIOCSPTLCK`,
@@ -580,6 +562,10 @@ The rest of the interface that user programs rely on:
   the speeds as numbers, and not the 60 of `struct termios` in the C libraries.
 - `FIONREAD` also works for files, pipes, sockets, and `inotify`. For sockets that keep
   messages apart, it is the size of the next one.
+- Termios: the console and pseudoterminals share the same rules. They honor `ICANON`,
+  `ISIG`, `IEXTEN`, `NOFLSH`, `TOSTOP`, the flags for echo, `ICRNL`, `INLCR`, `IGNCR`,
+  `ONLCR`, `VMIN`, `VTIME`, and the keys to end input, erase, and send signals. A line
+  has up to 4096 bytes.
 - Flow control: with `IXON`, which is on at first, Ctrl+S holds the output of a terminal and
   Ctrl+Q lets it go on. `tcflow` does the same for programs.
 - Sessions: a terminal belongs to one session. Its leader gets it with `TIOCSCTTY`, or
@@ -590,35 +576,26 @@ The rest of the interface that user programs rely on:
   `SIGCONT`. When the leader ends, the foreground gets them.
 - When a session on the console ends, all files of the console that were open are dead:
   reading returns 0 and writing gives `EIO`. `init` opens it again for the next login.
-- Program arguments: the arguments and the environment of a program together may take
-  2 MiB, and one string 128 KiB; more fails with `E2BIG`. Paths can have 4095 bytes.
-- Termios: the console and pseudoterminals share the same rules. They honor `ICANON`,
-  `ISIG`, `IEXTEN`, `NOFLSH`, `TOSTOP`, the flags for echo, `ICRNL`, `INLCR`, `IGNCR`,
-  `ONLCR`, `VMIN`, `VTIME`, and the keys to end input, erase, and send signals. A line
-  has up to 4096 bytes.
-- Keyboard: there are 34 layouts for Latin letters, whose names `loadkeys` lists. The default
-  is `es` (Spanish); `es-mac` is the same for Apple keyboards that report the `º` and `<`
-  keys the other way around. `scripts/make_keyboard_layouts.py` makes the tables in
-  `keyboard/src/layouts.rs` from the X keyboard database. The kernel option `kbd=` or `keyboard=` chooses the first one; root can
-  change it with `loadkeys`, which also saves it as `KEYMAP=` in
-  `/etc/vconsole.conf` for the next start. Accents are dead keys: press the accent
-  and then the letter, or twice for the accent itself. Before a space, the acute accent and
-  the diaeresis become `'` and `"`, as on Linux. AltGr types the third
-  symbol of a key. The left Alt sends Escape first, as on Linux, but with the Spanish layouts
-  it also types the signs that Apple keyboards have there. Backspace sends `0x7f` and Enter sends a
-  carriage return, which `ICRNL` turns into a newline.
-- Keyboard layout ioctls on the console, only in Ristux: `0x5280` reads and
-  `0x5281` (root only) sets the name of the layout, in a buffer of 16 bytes.
+- Pseudoterminals: each has its own `termios`, size, and foreground group. `poll` reports both ends, also
+  that the other one was closed. With `ISIG`, the keys for signals that are written to the master signal the
+  foreground group and do not arrive as bytes.
+
+## The console
+
+- `/dev/tty1` to `/dev/tty8` are the virtual consoles, `/dev/tty0` is the one in front when it is opened,
+  `/dev/tty7` asks who is there and starts the desktop, `/dev/tty8` is where `request` asks whether
+  something may be done as root, and `/dev/console` is always the first one, which also has the messages of
+  the kernel and the serial port. `Ctrl+Alt+F1` to `F8` switch, and no program can prevent it. Without
+  `Ctrl` they only do so where there is no picture. Of the `ioctl` requests there are `VT_OPENQRY`,
+  `VT_GETSTATE`, `VT_ACTIVATE`, and `VT_WAITACTIVE`. Programs without the rights of root can only switch
+  away from their own console while it is in front (`EPERM`), so that they cannot get what somebody types on
+  another one. `login` gives the terminal to the user, and `init` takes it back.
 - Console text is UTF-8. The font has Latin, Greek, and Cyrillic letters, lines, blocks,
   braille patterns, and common signs. Of the others, some appear as the most similar one,
   and the rest as a box. Those of East Asia take two columns, as on Linux. Its size follows
   the screen, so that there are at least 80 columns and 40 lines: `TIOCGWINSZ` tells how
   many. Without a framebuffer there are 80 columns and 25 lines in the text mode of VGA,
   with its 256 characters and 16 colors.
-- Serial console: input on the first serial port goes to the same terminal as the
-  keyboard. With the kernel option `log=input`, which only the test ISO uses
-  (`build/ristux.iso`, and not that of `make run`), the
-  lines that are typed are also written to the serial log, except while echo is off.
 - Console sequences: `init` starts the login with `TERM=xterm-256color` and
   `COLORTERM=truecolor`, and the console follows xterm: moving the cursor, erasing,
   inserting and deleting lines and characters, lines that scroll (`CSI r`), bold, dim,
@@ -628,31 +605,33 @@ The rest of the interface that user programs rely on:
   `CSI > c`, and `CSI 18 t`, unless the last key came from the serial port, where another
   terminal answers. Titles and unknown sequences show nothing. The mouse, pasting in
   brackets, and lines that have left the screen are missing.
+- Keyboard: there are 34 layouts for Latin letters, whose names `loadkeys` lists. The default is `es`
+  (Spanish); `es-mac` is the same for Apple keyboards that report the `º` and `<` keys the other way around.
+  `scripts/make_keyboard_layouts.py` makes the tables in `keyboard/src/layouts.rs` from the X keyboard
+  database. The kernel option `kbd=` or `keyboard=` chooses the first one; root can change it with
+  `loadkeys`, which also saves it as `KEYMAP=` in `/etc/vconsole.conf` for the next start. Accents are dead
+  keys: press the accent and then the letter, or twice for the accent itself. Before a space, the acute
+  accent and the diaeresis become `'` and `"`, as on Linux. AltGr types the third symbol of a key. The left
+  Alt sends Escape first, as on Linux, but with the Spanish layouts it also types the signs that Apple
+  keyboards have there. Backspace sends `0x7f` and Enter sends a carriage return, which `ICRNL` turns into a
+  newline.
+- Keyboard layout ioctls on the console, only in Ristux: `0x5280` reads and
+  `0x5281` (root only) sets the name of the layout, in a buffer of 16 bytes.
+- Serial console: input on the first serial port goes to the same terminal as the
+  keyboard. With the kernel option `log=input`, which only the test ISO uses
+  (`build/ristux.iso`, and not that of `make run`), the
+  lines that are typed are also written to the serial log, except while echo is off.
 - Turning off: process 1 ends the system. `SIGTERM` restarts the computer, `SIGUSR1` halts it,
   and `SIGUSR2` or `SIGPWR` turns it off, as with the `init` of BusyBox. All programs get
   `SIGTERM`, those that are left `SIGHUP`, and after 5 seconds `SIGKILL`. `shutdown`,
   `reboot`, and `poweroff` do it this way, and call `reboot` themselves only with `-f`. The
   power button sends `SIGPWR`.
-- PTY helpers: `posix_openpt`, `grantpt`, `unlockpt`, and `ptsname`; PTY master
-  and slave descriptors are pollable byte streams with hangup/error readiness
-  when their peer closes. Each PTY stores its own `termios`, window size, and
-  foreground process group for shell and login-session setup. PTY
-  master input honors `ISIG` control characters such as VINTR, VQUIT, and VSUSP
-  by signaling the foreground process group instead of delivering them as bytes,
-  and canonical `ECHO` input is line-buffered before slave reads.
-- Shell: `/bin/bash`, also as `/bin/sh`; see [commands.md](commands.md). A login shell
-  reads `/etc/profile` and `$HOME/.profile`.
-- Editor: `/bin/edit` and `/bin/vi` provide a small full-screen vi-style
-  editor over the ANSI console. It uses raw termios input, displays the file
-  buffer, supports normal/insert/command modes, and accepts commands such as
-  `:w`, `:q`, `:q!`, and `:wq` on the bottom command line.
-- Build tools: see [toolchain.md](toolchain.md).
+
+## The network
+
 - Internet sockets: IPv4 and IPv6 with TCP and UDP, over network cards and within the
   computer. A failed connection is reported once, by the next call or by
   `SO_ERROR`; after that, sending gives `EPIPE`.
-- Names: the kernel does not look up names. `ristux_userland::net::lookup` does it
-  for the tools here, with `/etc/hosts` and the servers in `/etc/resolv.conf`.
-  `getaddrinfo` in the C library of `std` does the same.
 - TCP: up to 256 KiB wait on each side, and up to 4 MiB when that makes a connection
   faster. A closed connection finishes in the
   background, and is remembered for a minute. As on Linux, `bind` gives
@@ -694,15 +673,11 @@ The rest of the interface that user programs rely on:
   the way to one address), and `RTM_GETNEIGH`. With `RTM_NEWADDR`, `RTM_DELADDR`, `RTM_NEWROUTE`,
   and `RTM_DELROUTE`, root changes addresses and routes of both kinds. There is one table of
   routes. They do not tell about changes.
-- Waiting: a list made by `epoll_create1` cannot contain another such list
-  (`EINVAL`).
-- Memory/string/io: `mmap`, `munmap`, `mprotect`, `msync`, and `brk` are kernel
-  interfaces. The tools here take small blocks from the `brk` heap and use them
-  again, and give large ones a mapping of their own (`userland/src/alloc_impl.rs`).
-  The C library in the Rust `std` port does the same with mappings instead of `brk`,
-  and each thread keeps some free blocks for itself.
+- Names: the kernel does not look up names. `ristux_userland::net::lookup` does it
+  for the tools here, with `/etc/hosts` and the servers in `/etc/resolv.conf`.
+  `getaddrinfo` in the C library of `std` does the same.
 
-## Structure Layouts
+## Structures
 
 ### `struct stat`
 
@@ -725,9 +700,6 @@ The kernel writes the 144 bytes of Linux:
 | 88 | 16 | `st_mtim` |
 | 104 | 16 | `st_ctim` |
 | 120 | 24 | unused |
-
-The Rust userland mirrors this layout in small command-local structs and raw
-byte parsers where needed.
 
 ### `struct linux_dirent64`
 
@@ -769,7 +741,7 @@ The registers of SSE and AVX are saved for each thread, and around a handler, wi
 Errors in a program, such as a bad address, always give a signal to the thread that
 caused them, even if it blocks or ignores that signal.
 
-## Notices about Files
+## Notices about files
 
 `inotify` works as on Linux: a watch belongs to a file or directory, and not to its name.
 A directory reports what happens to the files in it, with the name under which they were
@@ -787,10 +759,10 @@ A sandbox holds a process and everything that it starts. What the programs insid
 is what the maker of the sandbox allowed; nothing at first. These calls are not from Linux, so
 their numbers are far above those of Linux. Programs normally use the command `sandbox`.
 
-- `sandbox_create(flags)` returns a descriptor, which is closed when another program starts. Any
-  user can do this. The only flag is 1, for a group (see "Groups" below). `poll` reports it as readable once programs were inside and all have
-  ended. **When the last descriptor is closed, all programs inside get `SIGKILL`**, so the
-  one that made it has to stay outside: it forks, and the child enters.
+- `sandbox_create(flags)` returns a descriptor, which is closed when another program starts. Any user can do
+  this. The only flag is 1, for a group (see "Groups" below). `poll` reports it as readable once programs
+  were inside and all have ended. **When the last descriptor is closed, all programs inside get `SIGKILL`**,
+  so the one that made it has to stay outside: it forks, and the child enters.
 - `sandbox_limit(fd, what, value)` sets the most memory (1) and additional space on disks (2)
   in bytes, or the most threads (3). With 4 and the value 0 there is no network. With 5, the value has a bit for
   each CPU that may be used by those who enter from then on. `sched_setaffinity` cannot add others.
@@ -951,9 +923,7 @@ setuid program that a user watches does not get the rights of its owner.
 
 `trace_check` has the checks.
 
-## Current Limits
-
-These are explicit non-guarantees of the current ABI:
+## What programs cannot rely on
 
 - User stacks start small and grow downward on page faults, up to 16 MiB.
 - Memory is allocated on first access, and files are read then. All mappings of a file,

@@ -12,13 +12,13 @@ commands of Linux, Git, Python, SSH, and sandboxes for programs that nobody trus
 compiled for Linux run without changes.
 
 **It runs on a real computer,** a mini PC with an Intel N150, from a USB stick and with the desktop.
-Nobody has installed it on one yet, and other computers are untried. Wi-Fi works with the chip in this computer, but slowly.
-There is no sound over HDMI and no server for updates yet. [The roadmap](docs/roadmap.md) lists what
-works, everything that is missing for general use, and the order of work.
+Installing is only tried in virtual machines, and other computers are untried. Wi-Fi works with the chip in
+this computer, but slowly. There is no sound over HDMI and no server for updates.
+[The roadmap](docs/roadmap.md) lists what is missing for general use, and the order of work.
 
 | Document | Contents |
 | --- | --- |
-| [docs/roadmap.md](docs/roadmap.md) | Current state, what is missing, the plan, and the target computer |
+| [docs/roadmap.md](docs/roadmap.md) | What is missing, the plan, and the target computer |
 | [docs/utm.md](docs/utm.md) | Running and installing Ristux, for example in UTM |
 | [docs/installer.md](docs/installer.md) | The installer |
 | [docs/desktop.md](docs/desktop.md) | The desktop and its programs |
@@ -28,7 +28,7 @@ works, everything that is missing for general use, and the order of work.
 | [docs/updates.md](docs/updates.md) | Versions of the system, packages, updates, and how to make a server for them |
 | [docs/services.md](docs/services.md), [docs/ssh.md](docs/ssh.md) | Programs in the background, and SSH |
 | [docs/kernel.md](docs/kernel.md) | How the kernel is built, and its limits |
-| [docs/abi.md](docs/abi.md) | System calls and the interface for user programs |
+| [docs/abi.md](docs/abi.md) | System calls, `/dev`, `/proc`, and sandboxes |
 | [docs/drivers.md](docs/drivers.md) | Supported devices, and how drivers work |
 | [docs/toolchain.md](docs/toolchain.md) | The Rust compiler inside Ristux and how to update it |
 
@@ -87,8 +87,8 @@ scripts/debug_qemu.sh            # start paused, with GDB on port 1234
 ```
 
 The first two write the serial logs to `build/checks/`. The
-kernel also tests itself at every boot and prints `Kernel self-test harness
-passed.`
+kernel also tests itself at every boot and prints
+`Kernel self-test harness passed.`
 
 The programs named `*_check` test the kernel from inside the system, for example `sys_check`,
 `fs_check`, `proc_check`, and `net_check`. Run them as root. `scripts/break_calls.sh` tests them in
@@ -99,7 +99,7 @@ turn: it breaks one system call after the other, and one of them has to fail eac
 | Path | Contents |
 | --- | --- |
 | `kernel/` | The kernel, including the Multiboot2 boot code |
-| `terminal/`, `keyboard/` | What the kernel and the desktop share |
+| `terminal/`, `keyboard/`, `fat/`, `foreign/`, `monitor/`, `wireless/` | What the kernel shares with programs |
 | `programs/` | The shell, commands, the desktop, and the installer, which use the standard library |
 | `userland/` | System tools, linker, and checks, without the standard library |
 | `toolchain/` | Changes to Rust's `std`, `libc`, and Cargo, and programs of others (`ports/`) |

@@ -1,8 +1,7 @@
 # Rust toolchain in Ristux
 
 Ristux ships its own `rustc`, `rustdoc`, and Cargo, built from the official Rust source for
-the `x86_64-unknown-ristux` target. The project-wide plan is in
-[roadmap.md](roadmap.md); this document covers only the toolchain.
+the `x86_64-unknown-ristux` target.
 
 ## What ships
 
@@ -145,29 +144,3 @@ assertions all derive from it.
    that Cargo wants. The versions of the crates there must satisfy Cargo's requirements.
 6. `make rustc cargo`, then `make iso`, `scripts/quick_fixture.sh cargo-tests`,
    `scripts/smoke_test.sh`, and the toolchain smoke (`RISTUX_SMOKE_TOOLCHAIN_ONLY=1`).
-
-Notes from 1.99.0 → 1.100.1:
-
-- The kernel and userland moved from nightly to the pinned stable release and
-  the built-in `x86_64-unknown-none` target. Interrupt handlers are assembly
-  stubs instead of `extern "x86-interrupt"`, and allocation failure uses the
-  default panic instead of `alloc_error_handler`.
-- std reformatted the `sys/random` and `sys/alloc` `cfg_select!` arms onto one
-  line; both anchors in `ristux_std_patch.py` were updated.
-- Cargo dropped `cargo_use_gitoxide_instead_of_git2`, so the Ristux gix default
-  is now set in `implicitly_enable_features_if_needed`.
-- The target `x86_64-unknown-ristux` has the usual ABI with SSE registers. It was declared
-  soft-float before, which the compiler contradicted with two warnings on every build.
-
-Notes from 1.96.0 → 1.99.0:
-
-- std moved futexes to `sys/sync/futex/` and made the platform allocator a
-  set of free functions selected in `sys/alloc/mod.rs`; both Ristux overlays
-  are now standalone `cfg_select!` arms instead of wrappers around renamed
-  upstream files.
-- std unified `readdir` handling, so Ristux no longer needs Redox-mirroring
-  gates in `sys/fs/unix.rs`; only `flock` locking and `canonicalize` remain.
-- Cargo 0.100 flattened `src/cargo/*` into `src/*` (`core` became
-  `workspace`), moved to git2 0.21 and gix 0.85, and added an async curl
-  `Easy2` HTTP path. It also offers an `http-transport-reqwest` feature,
-  relevant to HTTPS support.

@@ -1,8 +1,7 @@
 # The installer
 
-Installing Ristux should be as easy as Ubuntu or Debian today: start from a USB stick, answer
-a few questions, and use the computer. `ristux-setup` does this. What is still missing has a
-list [below](#what-is-missing).
+Installing Ristux should be as easy as Ubuntu or Debian: start from a USB stick, answer a few
+questions, and use the computer. `ristux-setup` does this. [utm.md](utm.md) says how to make the stick.
 
 ## What the user sees
 
@@ -32,10 +31,10 @@ The stick starts Ristux in memory, and then a page that fills the screen, withou
    `sudo`; root is locked. Then, whether the desktop or the terminal comes first; both are always
    there.
 10. **Summary.** Everything on one page, and what will be erased, in words. Until here,
-   nothing has been written. **The name of the disk has to be typed**, whether it is erased or not.
+    nothing has been written. **The name of the disk has to be typed**, whether it is erased or not.
 11. **Installation**, with a bar, the current step, and the remaining time. If it fails, the
-   page says why, and it can be tried again.
-11. **Done.** Remove the stick, and restart.
+    page says why, and it can be tried again.
+12. **Done.** Remove the stick, and restart.
 
 Every page has *Back* and works with only the arrow keys, Tab, Enter, and Escape. A mouse is
 not needed.
@@ -91,10 +90,10 @@ not needed.
 - The names of the layouts, their titles, and their time zones are in
   `userland/src/keyboards.rs`, which `scripts/make_keyboard_layouts.py` makes together with the
   tables of the kernel.
-- `ristux-setup --answers FILE` installs without questions, for many computers. The file has a
-  line for each answer, and `erase=` has to repeat the name of the disk. With `beside=` instead,
-  only the free space is used. With `passphrase=`, the disk is encrypted. Without `zone=`, the clock shows UTC, and without `start=`, the
-  desktop comes first:
+- `ristux-setup --answers FILE` installs without questions, for many computers. The file has a line for each
+  answer, and `erase=` has to repeat the name of the disk. With `beside=` instead, only the free space is
+  used. With `passphrase=`, the disk is encrypted. Without `zone=`, the clock shows UTC, and without
+  `start=`, the desktop comes first:
 
   ```
   language=es
@@ -109,7 +108,7 @@ not needed.
   then=restart
   ```
 
-## Rules that stay
+## Rules
 
 - Trying Ristux never writes to a disk.
 - The installer writes nothing before the last page, and nothing on a disk until its name was
@@ -139,7 +138,7 @@ saves pictures of all pages.
 
 ## What is missing
 
-1. **Wi-Fi**, with the driver for it.
+1. **Wi-Fi** in the setup. Joining a network takes the desktop or `wifi join`.
 2. **Making room**: shrinking partitions of Windows or Linux that fill the disk.
 3. **Layouts for other letters**, such as Greek and Cyrillic, which need a key to switch.
    Guessing the layout from a keyboard that says its country helps little: most say none.

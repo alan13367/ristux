@@ -1,8 +1,8 @@
 # Programs for Linux
 
-Ristux itself has no C, and it stays that way: only Python and the browser in the image do. But there is a lot of software that nobody will
-write again, such as Node, `gcc`, or a browser. This document says how programs that were
-compiled for Linux run here, without changes.
+Ristux itself has no C, apart from Python and the browser in the image. But there is a lot of software
+that nobody will write again, such as Node, `gcc`, or a browser. This document says how programs that
+were compiled for Linux run here, without changes.
 
 ## How it works
 
@@ -16,22 +16,22 @@ start such a program as Linux does, and to know the calls that it uses.
 - **Everything of a distribution is in a directory of its own,** which is the root for its programs.
   Nothing of it gets into `/bin` or `/lib` of Ristux, and removing the directory removes it all.
 - **There is no switch.** The kernel sees from the file how a program expects to start; see
-  "Process Startup" in [abi.md](abi.md). All other calls are the same for all programs, so what
+  "Process startup" in [abi.md](abi.md). All other calls are the same for all programs, so what
   is added for one kind also helps the other. Only one rule differs: these programs can have
   memory that is writable and executable at once, because engines for JavaScript need it. Our
   own cannot.
 
 ## What works
 
-Tried with the small root file systems of Alpine 3.25 and Debian 13 for x86-64, and with what
-their package managers get from their servers:
+In the small root file systems of Alpine and Debian for x86-64, with what their package managers get
+from their servers:
 
 - **Alpine, with musl:** BusyBox and its shell, `apk` with HTTPS, Git, Python with threads, child
   processes, and SQLite, Node with timers and `fetch`, and `gcc`. A static program that it
   makes also runs outside of the directory.
 - **Debian, with glibc:** Bash, Perl, `apt` and `dpkg` with signatures and scripts, Python, and
   `gcc` with threads.
-- **Windows:** `foot`, the demos of GTK 3 and 4, and Firefox 153 ESR, all from Alpine. Firefox loads
+- **Windows:** `foot`, the demos of GTK 3 and 4, and Firefox ESR, all from Alpine. Firefox loads
   pages over HTTPS, scrolls, searches, and opens links of other programs as tabs.
 
 ## Programs with windows
@@ -125,8 +125,7 @@ The tests that come with CPython also test the kernel, and pass here. The except
 that need file names that are not UTF-8, which Ristux refuses, and those for modules in C that
 only exist to test CPython itself.
 
-A program in Rust that does the same job would have kept the image free of C, but RustPython
-cannot load the packages that most scripts use.
+RustPython would keep the image free of C, but cannot load the packages that most scripts use.
 
 ## The command
 

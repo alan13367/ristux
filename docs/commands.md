@@ -20,30 +20,45 @@ when it does not.
 | [Yawl](https://github.com/alan13367/yawl) | `yawl`, the harness for coding agents; see [agents.md](agents.md) |
 | [CPython](https://www.python.org) | `python3`, `pip`, and `pydoc`, the only ones that are not compiled here; see [linux.md](linux.md) |
 | [nibble-rs](https://github.com/alan13367/nibble-rs) | `nibble`, which runs language models on this computer; `models add` uses it |
-| `programs/` in this repository, with the standard library | `bash` and `sh`, `git`, `tmux`, `ssh`, `sshd`, `scp`, `sftp`, `rsync`, `strace`, `bwrap`, `ssh-keygen`, `ssh-agent`, `ssh-add`, `cron`, `crontab`, `systemctl`, `journalctl`, `service`, `localectl`, `logger`, `make`, `grep`, `sed`, `awk`, `diff`, `diff3`, `sdiff`, `cmp`, `patch`, `tar`, `gzip`, `bzip2`, `xz`, `zstd`, `zip`, `unzip`, `iconv`, `crashes`, `curl`, `less`, `man`, `md`, `models`, `request`, `screen`, `shutdown` (also as `poweroff`, `reboot`, and `halt`), `linux`, `ip`, `cryptsetup`, `bc`, `dc`, `file`, `free`, `ping`, `ps`, `pgrep`, `pkill`, `pidof`, `sandbox`, `ufw`, `uptime`, `wifi`, `xxd`, `hexdump`, `column`, `rev`, `tput`, `time`, `which`, and one program for the small ones: `amixer`, `aplay`, `arecord`, `blkid`, `blockdev`, `cal`, `chrt`, `chvt`, `dmesg`, `efibootmgr`, `envsubst`, `fallocate`, `findmnt`, `flock`, `fuser`, `getent`, `getopt`, `hostnamectl`, `ionice`, `killall`, `locale`, `lsblk`, `lscpu`, `lsof`, `lspci`, `lsusb`, `mountpoint`, `namei`, `nc`, `pmap`, `prlimit`, `pstree`, `pwdx`, `rename`, `renice`, `run-parts`, `runuser`, `script`, `scriptreplay`, `setpriv`, `setsid`, `speaker-test`, `ss`, `stdbuf`, `strings`, `sysctl`, `taskset`, `top`, `tree`, `uuidgen`, `vmstat`, `watch`, `whereis`, `who`, `users`, `w`, and those such as `zgrep`, `zdiff`, and `zless`, also for the other formats. One is for objects and programs: `ar`, `nm`, `objdump`, `objcopy`, `readelf`, `size`, `strip`, `ranlib`, `addr2line`, `c++filt`, and `ldd`. One is for the network: `arp`, `dig`, `dnsdomainname`, `host`, `ifconfig`, `netstat`, `nslookup`, `route`, and `wget`. One is for accounts: `useradd`, `usermod`, `userdel`, `groupadd`, `groupmod`, `groupdel`, `gpasswd`, `chpasswd`, `chage`, `chsh`, `adduser`, `addgroup`, `deluser`, `delgroup`, and `nologin`. One is for volumes: `mount`, `umount`, `eject`, `udisksctl`, `mkfs`, `mkfs.fat`, `mkfs.exfat`, `mkfs.ext2`, `mkfs.ext3`, `fsck`, `fsck.fat`, `fsck.exfat`, `fsck.ext2`, `parted` |
+| `programs/` in this repository, with `std` | All others of a usual system; see [below](#our-own) |
 | `programs/desktop` and `programs/terminal` | `desktop` and `terminal`; see [desktop.md](desktop.md) |
 | `programs/shell` | `panel`, `launcher`, `settings`, `files`, `editor`, `calculator`, `pictures`, `assistant`, `screenshot`, `notify-send`, `xdg-open`, and others, the programs of the desktop |
 | `programs/player` | `player`, which plays music, also in a terminal with `--no-window`. Its decoders are Symphonia, which is under the MPL-2.0; the source is at `https://github.com/pdeljanov/Symphonia` |
 | `userland/` in this repository, without it | What belongs to this system, such as `init`, `login`, `su`, `sudo`, `passwd`, and `edit` |
 
-Reasons for some choices:
+### Our own
+
+| For | Commands |
+| --- | --- |
+| Shell and text | `bash`, also as `sh`; `grep`, `sed`, `awk`, `diff`, `diff3`, `sdiff`, `cmp`, `patch`, `less`, `column`, `rev`, `xxd`, `hexdump`, `iconv`, `strings`, `envsubst`, `getopt`, `bc`, `dc`, `cal`, `file`, `which`, `whereis`, `tree`, `rename`, `namei`, `tput`, `script`, `scriptreplay`, `watch`, `time` |
+| Help | `man`, `md`, `crashes` |
+| Coding | `git`, `make`, `strace`, `ar`, `nm`, `objdump`, `objcopy`, `readelf`, `size`, `strip`, `ranlib`, `addr2line`, `c++filt`, `ldd` |
+| Archives | `tar`, `gzip`, `bzip2`, `xz`, `zstd`, `zip`, `unzip`, and those such as `zgrep`, `zdiff`, and `zless`, also for the other formats |
+| Processes | `ps`, `top`, `pgrep`, `pkill`, `killall`, `pidof`, `pstree`, `pmap`, `pwdx`, `lsof`, `fuser`, `free`, `vmstat`, `uptime`, `renice`, `ionice`, `chrt`, `taskset`, `prlimit`, `flock`, `setsid`, `setpriv`, `run-parts`, `stdbuf` |
+| Network | `ssh`, `sshd`, `scp`, `sftp`, `ssh-keygen`, `ssh-agent`, `ssh-add`, `rsync`, `curl`, `wget`, `ip`, `ifup`, `ifdown`, `ping`, `ss`, `nc`, `dig`, `host`, `nslookup`, `dnsdomainname`, `netstat`, `ifconfig`, `route`, `arp`, `ufw`, `wifi` |
+| Services and time | `systemctl`, `journalctl`, `service`, `logger`, `cron`, `crontab`, `timedatectl`, `shutdown`, also as `poweroff`, `reboot`, and `halt` |
+| The computer | `lscpu`, `lspci`, `lsusb`, `dmesg`, `sysctl`, `hostnamectl`, `localectl`, `locale`, `chvt`, `efibootmgr`, `uuidgen`, `amixer`, `aplay`, `arecord`, `speaker-test` |
+| Disks | `lsblk`, `blkid`, `blockdev`, `parted`, `cryptsetup`, `findmnt`, `mountpoint`, `mount`, `umount`, `eject`, `udisksctl`, `fallocate`, and `mkfs` and `fsck` for FAT, exFAT, ext2, and ext3 |
+| Accounts | `useradd`, `usermod`, `userdel`, `adduser`, `deluser`, `groupadd`, `groupmod`, `groupdel`, `addgroup`, `delgroup`, `gpasswd`, `chpasswd`, `chage`, `chsh`, `nologin`, `runuser`, `getent`, `who`, `w`, `users` |
+| Agents and sandboxes | `sandbox`, `bwrap`, `request`, `models`, `screen`, `tmux` |
+| Packages | `pkg`, and `linux` for programs for Linux |
+
+Many small ones are one program with a link for each name.
+
+### Reasons for some choices
 
 - **The shell is our own.** It follows `bash`, because that is what scripts and agents
   expect, and `sh` is the same program. The shells in Rust that exist were not close
   enough to `bash`.
 - **`grep`, `sed`, and `awk` are our own**, on one library for regular expressions
-  (`programs/regex`), which has the rules of POSIX and the extensions of GNU. The
-  versions of uutils lacked too much when they were compared.
-- **`git` is our own (`programs/git`), on [gix](https://github.com/GitoxideLabs/gitoxide)**, because the
-  one of Linux is written in C. gix has the difficult parts, is maintained, and is what
-  Cargo uses. In the 5608 changed files of the history of ripgrep, it finds the same
-  changed lines as Git in every one. What it lacks is written here: the index and the
-  working tree, merges and rebases, servers and pushes, and all of what the user sees. [Grit](https://github.com/gitbutlerapp/grit) is a complete
-  copy of Git in Rust, but it was turned down after trying it: its command is no longer
-  maintained, and it was written to pass the tests of Git. On an ordinary repository it
-  printed wrong numbers in `diff --stat`, left shallow clones incomplete, sent a push for
-  another computer to a local directory of the same name, and did not protect a file
-  called `error` in a merge.
+  (`programs/regex`), which has the rules of POSIX and the extensions of GNU. Those of uutils lack
+  too much.
+- **`git` is our own (`programs/git`), on [gix](https://github.com/GitoxideLabs/gitoxide)**, because the one
+  of Linux is written in C. gix has the difficult parts, is maintained, and is what Cargo uses. In the 5608
+  changed files of the history of ripgrep, it finds the same changed lines as Git in every one. What it
+  lacks is written here: the index and the working tree, merges and rebases, servers and pushes, and all of
+  what the user sees. [Grit](https://github.com/gitbutlerapp/grit) is a complete copy of Git in Rust, but
+  nobody maintains its command, and it makes mistakes on ordinary repositories.
 - **TLS without C.** `curl` uses `rustls` with `graviola` for the cryptography, because
   `ring` contains C. It needs a processor with AVX2, AES, PCLMULQDQ, ADX, BMI1, and BMI2,
   which includes the N150. On others, `https:` fails with exit status 35 and says why.
@@ -62,10 +77,10 @@ people (`make usb-image`, `installer-iso`, `vm-image`, `vm-qcow2`, `packages`, a
 programs that are optimized as a whole, which are a tenth smaller and take five times as long to
 build. `OPTIMIZE=full` or `OPTIMIZE=quick` chooses it for any of them.
 
-`toolchain/ports/ports.txt` names the versions with their checksums. Crates often ask for
-the name of the system and do not know Ristux, so they are compiled as if for Linux with
-musl, whose interface our C library in Rust has (`scripts/lib/ristux_rustc.sh`). A build that starts a C compiler
-fails. Patches next to that list change little:
+`toolchain/ports/ports.txt` names the versions with their checksums. Crates often ask for the name of the
+system and do not know Ristux, so they are compiled as if for Linux with musl, whose interface our C library
+in Rust has (`scripts/lib/ristux_rustc.sh`). A build that starts a C compiler fails. Patches next to that
+list change little:
 
 | Patch | Purpose |
 | --- | --- |
@@ -125,10 +140,9 @@ computer: `scripts/unit_tests.py` runs all of them, and `scripts/unit_tests.py d
 
 ## Known differences
 
-- `parted` changes tables of partitions, both GPT and MBR, and nothing inside of them. It asks no questions, also
-  without `-s`. It knows `mklabel`, `mkpart`, `name`, `print`, `resizepart`, `rm`, `set`, and `unit`, and has no
-  prompt of its own. It refuses to touch what is mounted or open.
-
+- `parted` changes tables of partitions, both GPT and MBR, and nothing inside of them. It asks no questions,
+  also without `-s`. It knows `mklabel`, `mkpart`, `name`, `print`, `resizepart`, `rm`, `set`, and `unit`,
+  and has no prompt of its own. It refuses to touch what is mounted or open.
 - Errors have the same meaning and exit status, but not always the same words.
 - `ls` in columns fills the space with other mixtures of tabs and spaces, and `pr -2`
   makes columns of another width.
@@ -156,7 +170,8 @@ computer: `scripts/unit_tests.py` runs all of them, and `scripts/unit_tests.py d
   also without any of them, where Linux would treat text as bytes.
 - `curl` speaks HTTP/1.1, HTTP/1.0, and `file:`. It has no HTTP/2, no proxies, no patterns
   in addresses, and does not read `~/.curlrc`.
-- `jq` is `jaq`, which [describes its own differences](https://github.com/01mf02/jaq#differences-between-jq-and-jaq).
+- `jq` is `jaq`, which [describes its own
+  differences](https://github.com/01mf02/jaq#differences-between-jq-and-jaq).
 - `ip` and `ping` have only a few options so far.
 - `ifconfig` cannot change the address of a card or the length of its packets, and `arp` changes
   nothing. `netstat -s` has the counters of `/proc/net/snmp` only.
@@ -189,5 +204,5 @@ computer: `scripts/unit_tests.py` runs all of them, and `scripts/unit_tests.py d
   Stack traces (`-k`), `-e read=`, `-e write=`, and `-D` are missing. Structures that hardly anybody
   looks at are only addresses, and calls that are only on Linux only numbers.
 - `bwrap` takes the options of bubblewrap; [linux.md](linux.md) says what differs.
-- Of the usual commands, `gdb` and some others are missing. For many of them, the shell says what to use instead:
-  `rootfs/share/missing-commands` has the list.
+- Of the usual commands, `gdb` and some others are missing. For many of them, the shell says what to use
+  instead: `rootfs/share/missing-commands` has the list.

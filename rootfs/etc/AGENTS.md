@@ -28,7 +28,6 @@ different. People can read it, too.
 - `parted -s DISK print` shows partitions, and `lsblk -f` what is on them. Never change a disk that the user
   has not named.
 - `edit FILE` is the editor. `yawl` is a harness for coding agents.
-
 - `python3` is Python 3.14 with `pip` and `venv`. Packages with compiled parts work if there is
   a wheel for `musllinux`. Without a C compiler, `pip` cannot build others.
 - `linux` runs programs that were made for Linux, in a system of their own. See below.
@@ -37,12 +36,12 @@ different. People can read it, too.
 
 ## Programs for Linux
 
-`linux list` shows which systems are here, such as Alpine or Debian. `linux run node x.js`
-runs a program of one. It sees the working directory and a home directory of its own, but no
-commands or other files of Ristux. Go to the directory of the project first. An Alpine system with
-Firefox comes with Ristux. If a program is missing, only root can add it: `linux install nodejs
-npm`, or `linux add debian` for another system. Ask for that with `request`. `linux search WORD` finds
-packages without root, and `linux packages` lists what was added.
+`linux list` shows which systems are here, such as Alpine or Debian. `linux run node x.js` runs a program of
+one. It sees the working directory and a home directory of its own, but no commands or other files of
+Ristux. Go to the directory of the project first. An Alpine system with Firefox comes with Ristux. If a
+program is missing, only root can add it: `linux install nodejs npm`, or `linux add debian` for another
+system. Ask for that with `request`. `linux search WORD` finds packages without root, and `linux packages`
+lists what was added.
 
 Scripts that install a program for Linux (`curl … | bash`) usually bring one for glibc, which does not
 start with the Alpine system. Take the file for musl instead, and start it with `linux run`. For example,
@@ -122,18 +121,19 @@ screen stop                # when you are done
 ```
 
 Look again after each step, because places change. A frame around the screen shows people that a program
-uses it, and Super+Esc ends that. If they refuse or end it, do not ask again, but talk to them. In a sandbox, it only
-works with `sandbox run --screen`. For a program in a terminal, use `tmux`; and a command, when there is one,
-is better than any window. `screen do TASK` lets a model from `models` do a small task by itself.
+uses it, and Super+Esc ends that. If they refuse or end it, do not ask again, but talk to them. In a
+sandbox, it only works with `sandbox run --screen`. For a program in a terminal, use `tmux`; and a command,
+when there is one, is better than any window. `screen do TASK` lets a model from `models` do a small task by
+itself.
 
 ## Services
 
-`systemctl` and `journalctl` work with the unit files of systemd in `/etc/systemd/system`. The
-usual settings of `[Service]` are there; others, such as `ProtectSystem`, are named as warnings in
-`systemctl status`. `MemoryMax=`, `TasksMax=`, and `AllowedCPUs=` limit all of its
-processes together. There are no sockets or services of single users, and `Type=forking` does not work. For work at
-fixed times, there are `.timer` units (`systemctl list-timers`), and `crontab -e`, whose output is in
-`journalctl -u cron`. Everybody can look, but only root can change something.
+`systemctl` and `journalctl` work with the unit files of systemd in `/etc/systemd/system`. The usual
+settings of `[Service]` are there; others, such as `ProtectSystem`, are named as warnings in
+`systemctl status`. `MemoryMax=`, `TasksMax=`, and `AllowedCPUs=` limit all of its processes together. There
+are no sockets or services of single users, and `Type=forking` does not work. For work at fixed times, there
+are `.timer` units (`systemctl list-timers`), and `crontab -e`, whose output is in `journalctl -u cron`.
+Everybody can look, but only root can change something.
 
 ```sh
 systemctl status models            # what runs, with its last messages

@@ -22,10 +22,10 @@ people, packages, and coding agents know those already:
 ## How it works
 
 The manager is one thread that sleeps until something happens: a program ends, says something, somebody
-asks, or a certain time comes. It never looks again and again, so services that have nothing to do cost
-nothing. `manager.rs` has this loop and the steps of each service, `program.rs` starts programs,
-`service.rs` says where a service is, `timer.rs` and `calendar.rs` are about time, and `unit.rs` reads
-the files. Nothing in the loop may wait for something else.
+asks, or a certain time comes. It never polls, so services that have nothing to do cost nothing.
+`manager.rs` has this loop and the steps of each service, `program.rs` starts programs, `service.rs` says
+where a service is, `timer.rs` and `calendar.rs` are about time, and `unit.rs` reads the files. Nothing in
+the loop may wait for something else.
 
 - **At the start,** all services begin at the same time, except for those that `After=` or `Before=` put
   behind another one, or `Requires=` lets fail with it. Circles are cut.
@@ -34,17 +34,6 @@ the files. Nothing in the loop may wait for something else.
   `ExecStopPost=` run, while the network and the disks are still there. A service has 10 seconds for this, or
   what `TimeoutStopSec=` says, up to 90. Whoever asks a second time to turn the computer off does not wait.
 - **Stopping one** also stops those that need it (`Requires=`, `BindsTo=`, `PartOf=`).
-
-On 28 December 2026, in QEMU with the five services of the image, this took the place of a manager with a
-thread for each service, which looked every 20 ms:
-
-| | Before | Now |
-| --- | --- | --- |
-| Threads of the manager | 11 | 1 |
-| Its memory | 1360 kB | 912 kB |
-| Its time on a processor in the first 16 to 18 s | 80 ms | 40 ms |
-| From the first service that has started to the last | 40 ms | 12 ms |
-| Processes only to wait for a time | `pkg watch`, 680 kB | none |
 
 ## Limits
 
@@ -56,20 +45,20 @@ thread for each service, which looked every 20 ms:
 | `Nice=` | How urgent it is |
 | `LimitNOFILE=`, `LimitCORE=`, and so on | The limits of each single process |
 
-`systemctl status` shows what a service uses now and has used at most. Memory is what belongs to it alone, without
-the parts of programs that all share. `CPUQuota=`, `CPUWeight=`, `MemoryHigh=`, and `IOWeight=` have no effect, and
-are named as warnings.
+`systemctl status` shows what a service uses now and has used at most. Memory is what belongs to it alone,
+without the parts of programs that all share. `CPUQuota=`, `CPUWeight=`, `MemoryHigh=`, and `IOWeight=` have
+no effect, and are named as warnings.
 
 ## Timers
 
 A unit `NAME.timer` starts `NAME.service`, or what `Unit=` says. `systemctl enable` links it in
 `timers.target.wants`, and `systemctl list-timers` shows what comes next.
 
-- `OnBootSec=`, `OnStartupSec=`, `OnActiveSec=`, `OnUnitActiveSec=`, and `OnUnitInactiveSec=` count from the start of
-  the computer, of the timer, and of the service, and from its end.
-- `OnCalendar=` takes times such as `Mon..Fri 8:30`, `*-*-01 00:00`, `*:0/15`, `daily`, and with `UTC` at the
-  end. A time that the change of the clocks leaves out comes right after the gap, and one that comes twice counts
-  once. When somebody sets the clock, the kernel says so, and the manager looks again.
+- `OnBootSec=`, `OnStartupSec=`, `OnActiveSec=`, `OnUnitActiveSec=`, and `OnUnitInactiveSec=` count from the
+  start of the computer, of the timer, and of the service, and from its end.
+- `OnCalendar=` takes times such as `Mon..Fri 8:30`, `*-*-01 00:00`, `*:0/15`, `daily`, and with `UTC` at
+  the end. A time that the change of the clocks leaves out comes right after the gap, and one that comes
+  twice counts once. When somebody sets the clock, the kernel says so, and the manager looks again.
 - With `Persistent=yes`, what was missed while the computer was off runs after the start. When a timer ran last
   is in `/var/lib/systemd/timers`.
 - `RandomizedDelaySec=` waits up to so much longer. Timers are always exact, so `AccuracySec=` changes nothing.
@@ -159,4 +148,4 @@ The scenario `cron` sets the clock to check this.
 Activation by sockets, `Type=notify` (it counts as `exec`) and `Type=forking`, services of single users, and
 shares of the processors (`CPUQuota=`, `CPUWeight=`).
 
-`scripts/quick_fixture.sh services` checks all this, also with a restart of the system.
+The scenario `services` checks all this, also with a restart of the system.

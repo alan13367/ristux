@@ -1,8 +1,8 @@
 # SSH
 
-`programs/ssh` has `ssh`, `sshd`, `scp`, `sftp`, `sftp-server`, `ssh-keygen`, `ssh-keyscan`,
-`ssh-copy-id`, `ssh-agent`, and `ssh-add`. They have the options, files, and messages of OpenSSH, because people,
-Git, Cargo, and coding agents know those already.
+`programs/ssh` has `ssh`, `sshd`, `scp`, `sftp`, `sftp-server`, `ssh-keygen`, `ssh-keyscan`, `ssh-copy-id`,
+`ssh-agent`, and `ssh-add`. They have the options, files, and messages of OpenSSH, because people, Git,
+Cargo, and coding agents know those already.
 
 ```sh
 ssh-keygen                       # makes ~/.ssh/id_ed25519
@@ -16,10 +16,10 @@ with an empty password.
 
 ## The protocol
 
-It is our own code, on the cryptography of `graviola`, which `curl` uses as well: neither has
-C code. It needs a processor with AVX2, which most processors for PCs have since about 2015. `programs/ssh/src/transport.rs` has the
-packets and keys, `connection.rs` the channels, and `relay.rs` moves the data. Nothing in them
-waits, so one thread serves a whole connection.
+It is our own code, on the cryptography of `graviola`, which `curl` uses as well: neither has C code. It
+needs a processor with AVX2, which most processors for PCs have since about 2015.
+`programs/ssh/src/transport.rs` has the packets and keys, `connection.rs` the channels, and `relay.rs` moves
+the data. Nothing in them waits, so one thread serves a whole connection.
 
 | Part | Known |
 | --- | --- |
@@ -74,8 +74,7 @@ started in `tmux` goes on when a connection ends; everything in the terminal its
 `SIGHUP`.
 
 `sshd` refuses to start with settings that it does not know, because they could be meant to
-keep somebody out. An installation that is older than the server has no user `sshd`, and
-`journalctl -u ssh` says so.
+keep somebody out.
 
 ## Copying
 

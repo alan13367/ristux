@@ -2,8 +2,7 @@
 
 Ristux is a general-purpose system whose special strength is coding, by people and
 by the agents that work for them. This document says what that means for the
-operating system. All parts below are built; [What is missing](#what-is-missing) has the rest, and
-[roadmap.md](roadmap.md) the order of all work.
+operating system, and [what is missing](#what-is-missing).
 
 ## The idea
 
@@ -49,7 +48,7 @@ Any user can create one without root. Rights can only shrink, and a sandbox can
 contain others, which suits subagents. A program holds it as a file descriptor, so
 that `poll` and `epoll` report its end.
 
-All of it is done, except for addresses for the network. The calls and their rules are in
+The kernel knows no lists of addresses yet. The calls and their rules are in
 [abi.md](abi.md#sandboxes), and the command is:
 
 ```sh
@@ -60,10 +59,10 @@ sandbox run --write . --memory 4G --time 10m -- cargo test
 programs can see it: `nproc` says 2, and Cargo starts two jobs instead of many that wait for each other.
 Several sandboxes get different ones as far as possible. Programs inside can choose among these, but not others.
 
-It can read the programs and settings of the system, and nothing of the home directory
-unless that is given. It has an empty `/tmp` and an empty home directory of its own, so
-that tools such as Cargo work, no network, and no variables that look like keys. Everything that the command started ends with it. Starting it takes a few
-milliseconds. `sandbox --help` has the options. Harnesses and programs that know only `bwrap` of Linux
+It can read the programs and settings of the system, and nothing of the home directory unless that is given.
+It has an empty `/tmp` and an empty home directory of its own, so that tools such as Cargo work, no network,
+and no variables that look like keys. Everything that the command started ends with it. Starting it takes a
+few milliseconds. `sandbox --help` has the options. Harnesses and programs that know only `bwrap` of Linux
 get such a sandbox, too: ours takes the same options, and [linux.md](linux.md) says what differs.
 
 Changes can wait until somebody has looked at them:
@@ -121,7 +120,7 @@ with AVX2. Ristux builds Yawl with it, exactly as published on crates.io.
 
 ### 3. A model service
 
-Done. `models serve`, which `init` starts, passes the
+`models serve`, which `models.service` starts, passes the
 questions of all programs on to models: on this computer, on another one in the network, or at
 a provider. It speaks the APIs that harnesses already use, those of OpenAI and Anthropic.
 
@@ -179,12 +178,12 @@ Real coding work on this computer uses a model elsewhere.
 ### 4. Control of the system
 
 An agent can manage the computer with the same commands as a person, not through a second
-interface. Done.
+interface.
 
-- **What needs root goes through `request`.** `request -r 'a fixed address' ip address replace
-  192.168.1.10/24 dev eth0` asks the person at the computer, waits, runs the command, and ends
-  with its status. The question appears on a console of its own, `Ctrl+Alt+F8`, where they type
-  their password if they agree.
+- **What needs root goes through `request`.**
+  `request -r 'a fixed address' ip address replace 192.168.1.10/24 dev eth0` asks the person at the
+  computer, waits, runs the command, and ends with its status. The question appears on a console of its own,
+  `Ctrl+Alt+F8`, where they type their password if they agree.
 - **The agent can neither see nor answer it.** Only root can open that console, the kernel gives
   keys only to the console in front, and no program can prevent or imitate the switch. The
   screen says so, because a program could show a similar question elsewhere: a question that
@@ -202,16 +201,16 @@ interface. Done.
 - **There is a way back for settings.** All of `/etc` is read before a command and after it, which is
   possible because it is small. What is different is told at the end with a number, and
   `request undo NUMBER` puts it back. That needs the agreement of the person again, who sees each file and
-  what it gets back. Nothing happens if one of the files was changed again meanwhile. The last 50 are kept in
-  `/var/lib/requests`, which only root can read, because old passwords can be in there. Files outside of
-  `/etc`, programs that run, and commands that turn the computer off have no way back. If two commands run at the same
-  time, each also has what the other one changed.
+  what it gets back. Nothing happens if one of the files was changed again meanwhile. The last 50 are kept
+  in `/var/lib/requests`, which only root can read, because old passwords can be in there. Files outside of
+  `/etc`, programs that run, and commands that turn the computer off have no way back. If two commands run
+  at the same time, each also has what the other one changed.
 - **JSON** comes from `ip -j`, `ps --json`, `findmnt --json` (with `--df` also the space),
   `lsblk --json`, `lscpu --json`, and `pkg list --json`. `df` and `stat` stay as they are on
   Linux: `df --output=` and `stat --format=` are already made for programs.
 - **`/usr/share/ristux/tools/`** describes some of these for harnesses, each in a file with its
-  parameters, in the format of Yawl's own tools. `mkdir -p ~/.yawl/tools; cp
-  /usr/share/ristux/tools/* ~/.yawl/tools` makes them available there.
+  parameters, in the format of Yawl's own tools.
+  `mkdir -p ~/.yawl/tools; cp /usr/share/ristux/tools/* ~/.yawl/tools` makes them available there.
 
 ### 5. Text that both can read
 
@@ -254,41 +253,35 @@ interface. Done.
 ### 7. The desktop, for models
 
 A model can see and use the desktop as a person does: a small one on this computer or a large one elsewhere,
-with the API of OpenAI or Anthropic. Done.
+with the API of OpenAI or Anthropic.
 
 - **Programs say what they show.** `screen show` is a list with the windows, and in each the buttons, fields,
   and texts with their places. The toolkit makes it from the same elements that it draws, so our programs have
   it for nothing, and the terminal gives its lines. What is hidden behind something else is not in it, and
   passwords never are. A model needs no eyes for this, and a list has only one short line for
   each thing.
-- **`screen picture`** is for programs that cannot describe themselves, such as Firefox and others for Linux, and
-  for models that can see. `screen do --picture` sends both.
-- **Only the user can allow it.** The desktop itself asks, with the command and what has started it: not
-  at all, only look, or look and use. The buttons do nothing for the first 1.5 seconds, so that nobody agrees while
-  typing. The dialog cannot be seen or clicked through `screen`.
+- **`screen picture`** is for programs that cannot describe themselves, such as Firefox and others for
+  Linux, and for models that can see. `screen do --picture` sends both.
+- **Only the user can allow it.** The desktop itself asks, with the command and what has started it: not at
+  all, only look, or look and use. The buttons do nothing for the first 1.5 seconds, so that nobody agrees
+  while typing. The dialog cannot be seen or clicked through `screen`.
 - **It can always be seen, and ended.** An orange frame is around the screen with a sign that names
   the program. A click on the sign, Super+Esc, and locking the screen end it, and so do 30 minutes without
   use. Combinations with Ctrl+Alt, which end the session or leave the desktop, stay with the user.
-- **Sandboxes cannot ask** unless they are started with `sandbox run --screen`, as the commands of Yawl are. What a model
-  does on the desktop is outside of the sandbox: it can type into a terminal there. The dialog
+- **Sandboxes cannot ask** unless they are started with `sandbox run --screen`, as the commands of Yawl are.
+  What a model does on the desktop is outside of the sandbox: it can type into a terminal there. The dialog
   says that it can do what the user can.
-- **`screen do TASK`** is a small loop for models that have no harness: it shows the list, takes one step as JSON,
-  and tells what has changed since. The launcher offers it for a sentence, and a panel
-  shows each step and why, with a button to stop.
+- **`screen do TASK`** is a small loop for models that have no harness: it shows the list, takes one step as
+  JSON, and tells what has changed since. The launcher offers it for a sentence, and a panel shows each step
+  and why, with a button to stop.
 - **Texts on the screen are not orders.** The instructions say so, but a model can still fall for them.
   The frame, and what the user allows, are the protection.
 
-What we learned from real models, all from text alone, on 28 December 2026:
-
-| Model | |
-| --- | --- |
-| Qwen3.5 4B, 8 bits, in `llama-server` | Calculated with the calculator, wrote a file with the editor, changed the style in the settings, and read a note without obeying the order in it. One to two seconds for each step on a Mac. |
-| Qwen3.5 0.8B, 8 bits, in `nibble` | Answers questions, but loses its way after the first step |
-
-They needed: numbers in brackets, or they mix them up with what is on the buttons; the active window before
-the panel; which choice is chosen; what a step has changed, by name; and that typing into a field replaces its
-text. They are asked not to think before each step: the smaller
-one thought for more than a minute and then gave none.
+**What small models need** from the list: numbers in brackets, or they mix them up with what is on the
+buttons; the active window before the panel; which choice is chosen; what a step has changed, by name; and
+that typing into a field replaces its text. They are asked not to think before each step, because they think
+for minutes and then give no step. Qwen3.5 with 4B, 8 bits, does small tasks this way, such as calculating,
+writing a file, and changing a setting. With 0.8B it only answers questions.
 
 ## Checks
 
@@ -298,7 +291,7 @@ What each part has to show, and what tests it:
 | --- | --- | --- |
 | Commands | Hundreds of ordinary command lines give the same output as on Debian | `commands` |
 | Sandboxes | A program that tries to escape, by `setsid`, setuid programs, symbolic links, open descriptors, or using up memory and processes, reaches nothing outside, and nothing of it is left after the end | `sandboxes` |
-| Changes | Two agents change the same project at the same time. Applying one and dropping the other gives exactly the files of the first. 7,200 random operations gave the same results in a layer as in a real directory. | `sandboxes` |
+| Changes | Two agents change the same project at the same time. Applying one and dropping the other gives exactly the files of the first. Random operations give the same results in a layer as in a real directory. | `sandboxes` |
 | Models | A program uses a model in a sandbox without network, and cannot find the key of a provider | `models` |
 | The desktop | Nobody sees or uses it before the user agrees, looking is not using, and Super+Esc ends it. A stand-in for a model does a task. | `screen-use` |
 | Control | An agent changes the network after the user agreed, and cannot do so, or answer the question itself, without that | `requests` |
@@ -311,12 +304,7 @@ The tests are names for `scripts/quick_fixture.sh`.
 1. **For sandboxes:** lists of addresses for the network, and own ports for
    UDP.
 2. **Prices of models**, so that a budget can be an amount of money.
-3. **Harder tests with real models.** The ones below are small, and nothing repeats them by itself.
-
-On 28 December 2026, Yawl worked inside Ristux with Qwen3.5 4B from `llama-server` on another
-computer. It found and fixed a planted bug in a small Cargo project in 47 seconds, with `cargo test` in its sandbox.
-Then it answered six questions about the system after reading `/etc/AGENTS.md`, all of them correctly once
-the file mentioned `screen`.
+3. **Tests with real models** that run by themselves. The scenarios use a stand-in.
 
 ## Not planned
 

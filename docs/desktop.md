@@ -11,8 +11,6 @@ press `Ctrl+Alt+F7`, and log in. It should be:
 - **Robust.** Panel, launcher, and settings are programs of their own. When one of them crashes,
   windows stay, and it starts again.
 
-All of what follows is built, apart from [what is missing](#what-is-missing).
-
 ## The parts
 
 ```
@@ -39,14 +37,11 @@ Each line only knows the one below it. The kernel knows nothing about windows.
     at any time without asking, and a desktop that hangs cannot keep anybody from a terminal.
   - Reading that memory is very slow. A program with a copy of its own does not have to.
   - A driver for a graphics chip adds more modes behind the same calls. Real page flips are missing.
-  - Compositors in Rust from elsewhere use these calls, too.
-  - `/dev/fb0` would be less work, but none of this is possible with it.
-- **Virtual consoles as on Linux.** `/dev/tty1` to `tty6` are terminals, and the desktop is on
-  `tty7`. `Ctrl+Alt+F1` to `F8` switch, and among terminals also `Alt+F1` to `F6`; so does `chvt 7`. On a Mac with QEMU, that is
-  Fn+Control+Option+F7. The kernel
-  handles these keys before any program sees them, also when one has grabbed the keyboard.
-  `/dev/tty0` is the one in front. Only the first terminal has a login from the start; the others
-  get theirs when somebody goes there.
+- **Virtual consoles as on Linux.** `/dev/tty1` to `tty6` are terminals, and the desktop is on `tty7`.
+  `Ctrl+Alt+F1` to `F8` switch, and among terminals also `Alt+F1` to `F6`; so does `chvt 7`. On a Mac with
+  QEMU, that is Fn+Control+Option+F7. The kernel handles these keys before any program sees them, also when
+  one has grabbed the keyboard. `/dev/tty0` is the one in front. Only the first terminal has a login from
+  the start; the others get theirs when somebody goes there.
 - **Who is in front gets the input.** An open `/dev/input` file belongs to a console, and is quiet
   while another one is in front. A key that is held while switching is released for the one that
   loses it.
@@ -83,10 +78,10 @@ Each line only knows the one below it. The kernel knows nothing about windows.
   what differs is drawn, and nothing at all while nothing changes.
 - **Panel, launcher, and notifications are ordinary programs** that the compositor starts, and
   starts again when they crash. After five crashes in a row, a program stays away.
-  - They use `wlr-layer-shell` for their places, `wlr-foreign-toplevel-management` for the list
-    of windows, and `ext-workspace` for the workspaces, as on other compositors. Only programs that
-    the compositor starts itself, over a connection of their own, find these. Any other program could cover the screen, take the
-    keyboard, ask for a password, and read the titles of all windows.
+  - They use `wlr-layer-shell` for their places, `wlr-foreign-toplevel-management` for the list of windows,
+    and `ext-workspace` for the workspaces, as on other compositors. Only programs that the compositor
+    starts itself, over a connection of their own, find these. Any other program could cover the screen,
+    take the keyboard, ask for a password, and read the titles of all windows.
   - What they want of the session, such as the launcher or turning off, are lines on their standard
     input, which is a socket. The compositor asks `seat` to turn off or restart, because whoever
     sits at the computer could press its button as well.
@@ -113,17 +108,17 @@ Each line only knows the one below it. The kernel knows nothing about windows.
   long lists are only made when they can be seen. `iced` or `egui` would bring a graphics card, their
   own fonts, and ten times the size.
 - **One number for all sizes.** `text-size` makes everything else grow with it, so it is also the
-  setting for screens with many small pixels. The titles of windows do not follow yet.
+  setting for screens with many small pixels.
 - **Messages at the corner of the screen** come over a socket beside the one for windows, as a few
   lines of text (`programs/shell/src/notices.rs`). The compositor holds it, and starts `notices` when
   one arrives; the program ends with the last message. So nothing runs while there are none, and a
   message is not lost when several come at once. `notify-send` works as on other systems, where it
   uses D-Bus, which Ristux does not have. Programs in a terminal use the sequences `OSC 9` and
   `OSC 777`, which also work over SSH. They are shown when the window is not in front.
-- **No program can see the screen,** unless the user [allows it](#programs-that-use-the-desktop). For a picture of it, the compositor draws everything once more
-  without the pointer, and gives that to `/bin/screenshot`, which it starts itself when the user
-  presses the key. The picture is in memory that only this program gets. While the screen is locked,
-  the key does nothing.
+- **No program can see the screen,** unless the user [allows it](#programs-that-use-the-desktop). For a
+  picture of it, the compositor draws everything once more without the pointer, and gives that to
+  `/bin/screenshot`, which it starts itself when the user presses the key. The picture is in memory that
+  only this program gets. While the screen is locked, the key does nothing.
 - **Long text is an element of the toolkit.** `editor()` shows a `Document`, which belongs to the
   program and knows the lines, the cursor, and what can be undone. Only the rows that can be seen are
   laid out. All characters are as wide as each other, and long lines go on in the next row.
@@ -144,76 +139,47 @@ Each line only knows the one below it. The kernel knows nothing about windows.
 - **A terminal keeps the size of its lines.** When a window gets narrower, long lines are cut off
   and not wrapped again. Programs on the whole screen draw themselves again anyway.
 
-## Steps
+## Programs
 
-Each one works alone, has its tests, and leaves a system that can be used.
+`programs/desktop` is the compositor and `programs/terminal` the terminal. The others are in `programs/shell`:
 
-1. **Virtual consoles.** Done. Six terminals, each with its own grid, line editing, and session.
-   *Check:* a program that writes to one in the background shows nothing on the others, and
-   signals and hangups reach only their own session.
-2. **The screen for programs.** Done: `/dev/dri/card0`, input that follows the console in front,
-   and `/bin/seat`, which gives both to a session.
-   *Check:* a test program draws a picture that a screenshot confirms, the terminal comes back
-   unchanged, and it also does so when the program is stopped, hangs, or is killed.
-3. **The compositor** with one program, then windows, pointer, keyboard layouts, and the clipboard.
-   Done: `/bin/desktop`, in `programs/desktop`. The description of the keys is made from the tables of the kernel, and
-   `scripts/check_keymaps.py` compares both with `libxkbcommon`.
-   *Check:* limits for memory, for the time from a key to the screen, and that nothing is drawn
-   while nothing changes.
-4. **The terminal** of the desktop, with fonts that scale. Done: `/bin/terminal`, in
-   `programs/terminal`. It has 10,000 lines of history, marks words and lines, tells programs about
-   the mouse, and changes the size of its text. The desktop starts on `/dev/tty7`, after the name
-   and the password. `Ctrl+Alt+T` and `Super+Enter` open a terminal.
-   *Check:* `scripts/quick_fixture.sh window`.
-5. **A toolkit, and with it the panel, launcher, settings, and files.** Done, in `programs/shell`:
-   - `panel`: programs and their windows, the network, the volume, a calendar, and turning off. A
-     click shows or hides a window, and the right button opens another one.
-   - `launcher`, with the Super key: programs, commands for a terminal, and ending the session.
-   - `settings`: colors, sizes, the background, the panel, the mouse, the keyboard, and sound. The
-     pages for the network, the firewall, users, date and time, and updates belong to the whole
-     computer. The program has no rights for them: it shows the commands that it wants to run, asks
-     for the user's password, and gives it to `sudo`. So a terminal can do all of it as well, and
-     nothing else has to be trusted. New passwords go to `passwd` through a pipe, because everybody
-     can see the words of a command.
-   - `files`: copies, moves, renames, and deletes, with a trash as other desktops have it.
-   - `pictures`: PNG and JPEG files, and the arrow keys for those beside it.
-   - `editor`: text and code with colors, what was looked for marked everywhere, and as many steps
-     back as somebody wants. It notices when another program has changed the file: without changes
-     of the user it reads it again, and asks otherwise. Agents and people often work on the same file.
-   - `calculator`, which calculates while somebody types. The launcher does so, too.
-   - `player`: MP3, AAC, ALAC, FLAC, Vorbis, and WAV, with the decoders of Symphonia, which are in
-     Rust. `player --no-window FILE` plays in a terminal. Videos open in Firefox, because there are no
-     such decoders in Rust for what most of them use.
-   - `screenshot`: Print for a part or all of the screen, Shift+Print for all of it, and Alt+Print for
-     the window in front. The picture goes into `~/Pictures` and to the clipboard.
-   - `xdg-open`: opens a file with the program for its kind, as on other systems, and an address
-     with the browser, which is Firefox for Linux. Without one, the address appears with a QR code for
-     the camera of a phone: in a window on the desktop, and as text in a terminal without one.
-     This is how programs log in, such as `yawl`.
-   - `disks`: partitions, formats, passphrases, checks, and images of disks. It asks `volumes` what is there and
-     lets `parted`, `mkfs`, `cryptsetup`, and `dd` do the work, as the settings do. Whoever erases a disk has to
-     type its name first. What the system runs from cannot be changed.
-   - `system-monitor`: processes, how busy the computer is, and the services of `systemctl`.
-   - `logs`: the messages of all services and of the kernel, with a search.
-   - `clocks`: alarms, timers, a stopwatch, and the time in other places.
-   - `calendar`: a month and its events, in a file with the format of all calendars (iCalendar). What Ristux does
-     not know in a file of others stays in it.
-   - `notes`: each one is a Markdown file in `~/Notes`, and saves itself.
-   - `archives`: looks into archives and unpacks them with `tar` and `unzip`, and makes new ones.
-   - `characters`: signs that no keyboard has.
-   - `disk-usage`: which directories take the room.
-   - `software`: finds, adds, and removes programs for Linux with `linux`, and lists the packages of the system.
-   - **The panel rings** and tells ten minutes before an event begins, so no other program has to run for it. It
-     looks at `alarms` and `calendar.ics` in `~/.local/share/ristux`. Nothing rings while nobody is logged in,
-     while the computer is off, or when all panels are hidden.
-   *Check:* `scripts/quick_fixture.sh shell`, `settings`, `apps`, `writing`, `screenshots`, and `music`, and the panels in `desktop_check`.
-6. **The way in.** Done: a login with windows, the desktop while trying the system from a stick, and
-   the question of the installer what comes first.
-   *Check:* `scripts/quick_fixture.sh window`, and `scripts/check_install.py uefi` and `cancel`.
-7. **Finishing.** Done: a preview of where a window goes, titles that grow with the text, `quiet` for messages, a
-   button for the installation on the live desktop, pulling files between windows, a lock for the screen, messages at the corner of the screen, the shapes of the pointer (`wp_cursor_shape_v1`), and
-   windows that fill half of the screen, with Super and an arrow, or when they are pulled to its
-   edge.
+- `panel`: programs and their windows, the network, the volume, a calendar, and turning off. A click shows or
+  hides a window, and the right button opens another one. It also rings, and tells ten minutes before an event
+  begins, so no other program has to run for `clocks` and `calendar`. Nothing rings while nobody is logged in,
+  while the computer is off, or when all panels are hidden.
+- `launcher`, with the Super key: programs, commands for a terminal, calculations, and ending the session.
+- `terminal`: 10,000 lines of history, marks words and lines, tells programs about the mouse, and changes the
+  size of its text. `Ctrl+Alt+T` and `Super+Enter` open one.
+- `settings`: how the desktop looks and works, and pages for what belongs to the whole computer, such as the
+  network, the firewall, users, date and time, and updates. The program has no rights for these: it shows the
+  commands that it wants to run, asks for the user's password, and gives it to `sudo`. So a terminal can do all
+  of it as well, and nothing else has to be trusted. New passwords go to `passwd` through a pipe, because
+  everybody can see the words of a command.
+- `files`: copies, moves, renames, and deletes, with a trash as other desktops have it.
+- `editor`: text and code with colors, a search, and undoing. When another program has changed the file, it
+  reads it again, or asks if the user has changed it, too: agents and people often work on the same file.
+- `pictures`: PNG and JPEG files, and the arrow keys for those beside it.
+- `player`, in `programs/player`: MP3, AAC, ALAC, FLAC, Vorbis, and WAV, with the decoders of Symphonia.
+  `player --no-window FILE` plays in a terminal. Videos open in Firefox, because there are no decoders in Rust
+  for what most of them use.
+- `screenshot`: Print for a part or all of the screen, Shift+Print for all of it, and Alt+Print for the window
+  in front. The picture goes into `~/Pictures` and to the clipboard.
+- `xdg-open`: opens a file with the program for its kind, and an address with the browser. Without one, it shows
+  the address with a QR code for the camera of a phone, also in a terminal. This is how programs log in, such as
+  `yawl`.
+- `disks`: partitions, formats, passphrases, checks, and images of disks. It asks `volumes` what is there, and
+  lets `parted`, `mkfs`, `cryptsetup`, and `dd` do the work. Whoever erases a disk has to type its name first.
+  What the system runs from cannot be changed.
+- `software`: finds, adds, and removes programs for Linux with `linux`, and lists the packages of the system.
+- `system-monitor`: processes, how busy the computer is, and the services of `systemctl`.
+- `logs`: the messages of all services and of the kernel, with a search.
+- `calendar`: a month and its events, in a file with the format of all calendars (iCalendar). What Ristux does
+  not know in a file of others stays in it.
+- `clocks`: alarms, timers, a stopwatch, and the time in other places.
+- `notes`: each one is a Markdown file in `~/Notes`, and saves itself.
+- `archives`: looks into archives, unpacks them with `tar` and `unzip`, and makes new ones.
+- `calculator`, `characters` with signs that no keyboard has, and `disk-usage`, which shows which directories
+  take the room.
 
 ## Windows and shortcuts
 
@@ -238,7 +204,6 @@ Each one works alone, has its tests, and leaves a system that can be used.
 - **Sticky keys:** Shift, Ctrl, and Alt count for the next key when they are pressed alone, and until they
   are pressed again after the second time. The compositor does this, so all programs have it.
   Super alone still opens the launcher.
-  *Check:* `scripts/quick_fixture.sh spaces`.
 
 ## The look
 
@@ -246,11 +211,13 @@ Each one works alone, has its tests, and leaves a system that can be used.
   that let the desktop draw their frame. A shadow is one small picture whose middle row and column repeat.
   So it costs only the pixels around the window, and nothing for its size.
   The shadow of the active window is larger. A thin line at the edge separates dark windows on dark ones.
-- **Windows that touch the edges of the screen have neither,** and `shadows` and `rounding` in the settings turn them off.
+- **Windows that touch the edges of the screen have neither,** and `shadows` and `rounding` in the settings
+  turn them off.
 - **The background** has two soft lights over its colors, one of them in the accent color. They are
   drawn once, and `lights = no` leaves the plain colors.
-- **More choices in the settings:** the side of the buttons in titles, whether a click or the pointer chooses a window,
-  the speed and size of the pointer, the mouse for left-handed people, and the date in the panel.
+- **More choices in the settings:** the side of the buttons in titles, whether a click or the pointer
+  chooses a window, the speed and size of the pointer, the mouse for left-handed people, and the date in the
+  panel.
 
 ## Programs that use the desktop
 
@@ -258,21 +225,19 @@ Each one works alone, has its tests, and leaves a system that can be used.
 wants to see or use the desktop for the user. `programs/desktop/src/control.rs` has the requests.
 [agents.md](agents.md#7-the-desktop-for-models) says what it is for and who may use it.
 
-- Programs describe themselves with a small protocol of our own (`programs/window/describer.xml`): the compositor
-  asks a window, and the program answers with one line for each thing. The toolkit does it for all of ours.
-  A button is `chosen` if it has the color for that or a check mark, and one that has only an icon gets
-  its name from `Element::label`. A screen reader could use the same.
+- Programs describe themselves with a small protocol of our own (`programs/window/describer.xml`): the
+  compositor asks a window, and the program answers with one line for each thing. The toolkit does it for
+  all of ours. A button is `chosen` if it has the color for that or a check mark, and one that has only an
+  icon gets its name from `Element::label`. A screen reader could use the same.
 - `screen-asker` asks the user, and `assistant` shows the steps of a model. Only the desktop can start them,
   because they are above all windows.
-  *Check:* `scripts/quick_fixture.sh screen-use`.
 
 ## Wi-Fi
 
 - **The panel shows how strong the network is,** and a click opens the page in the settings.
-- **The page lists the networks,** joins them, forgets them, and turns the radio off. The service `wifi` does the
-  work and keeps the passwords. Everybody at the computer may ask it, so no password of the user is needed.
-  [drivers.md](drivers.md) has the chip and its limits.
-  *Check:* `scripts/quick_fixture.sh wifi`.
+- **The page lists the networks,** joins them, forgets them, and turns the radio off. The service `wifi`
+  does the work and keeps the passwords. Everybody at the computer may ask it, so no password of the user is
+  needed. [drivers.md](drivers.md) has the chip and its limits.
 
 ## Languages
 
@@ -303,8 +268,8 @@ The desktop and the installer speak English, German, Spanish, and French.
 
 - **The screen:** one monitor, and moving pictures can tear. Its size can only be changed with the chips in
   [drivers.md](drivers.md#sizes-of-the-screen).
-- **Programs:** an own player for videos, and music in Opus. Firefox plays both, and shows PDF files. There is no
-  program for backups or for recording sound; `rsync` and `arecord` do it in a terminal.
+- **Programs:** an own player for videos, and music in Opus. Firefox plays both, and shows PDF files. There
+  is no program for backups or for recording sound; `rsync` and `arecord` do it in a terminal.
 - **For programs for Linux:** microphones, scaling, input methods, and
   windows of X11.
 - **Typing** Chinese, Japanese, and Korean takes input methods. Text from right to left is not laid
@@ -312,7 +277,15 @@ The desktop and the installer speak English, German, Spanish, and French.
 - **Languages:** Firefox stays in English until one adds its language in its own settings.
 - **Accessibility:** a screen reader. What windows show can be asked already.
 - **Customising:** panels at the left and right side, and parts of panels from others.
-- A picture of what is pulled.
+- **Pulling things:** a picture of what is pulled.
 
 The CPU draws everything, because every PC, virtual machine, and rescue system can do that, because QEMU
 has no Intel GPU to test with, and because 3D is more work than all the rest together.
+
+## Tests
+
+`desktop_check` holds the desktop to limits for memory, start, and the time from a key to the screen, and
+makes sure that nothing is drawn while nothing changes. The scenarios for `scripts/quick_fixture.sh` are
+`desktop`, `window` with the login, `spaces` for tiles and workspaces, `shell`, `settings`, `apps`,
+`writing`, `links`, `screenshots`, `music`, `screen-use`, `sizes`, and `wifi`. `scripts/check_keymaps.py`
+compares the description of the keys with `libxkbcommon`.
