@@ -54,6 +54,8 @@ pub enum DeviceKind {
     Display,
     /// `/dev/kmsg`, the messages of the kernel.
     Messages,
+    /// `/dev/wifi`, the radio for networks.
+    Wireless,
 }
 
 /// `/dev/dsp` and `/dev/mixer`, with the number of a card or without.
@@ -235,6 +237,7 @@ pub enum VfsError {
     IsDisplay,
     /// The messages of the kernel, which are opened without the lock.
     IsMessages,
+    IsWireless,
     /// The file is below a layer, and has to be copied before it can be changed.
     IsBelow,
     /// The device was unplugged.
@@ -285,6 +288,7 @@ impl fmt::Display for VfsError {
             Self::IsSound(_) => "is a sound device",
             Self::IsDisplay => "is the screen",
             Self::IsMessages => "is the messages of the kernel",
+            Self::IsWireless => "is the radio",
             Self::IsBelow => "is below a layer",
             Self::Gone => "device was removed",
             Self::IsText(_) => "is made by the kernel",

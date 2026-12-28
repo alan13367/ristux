@@ -3,7 +3,7 @@
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::fmt::Write;
 
-use super::{ahci, intel_net, nvme, pci, rtl8168, sdhci, virtio_blk, virtio_net};
+use super::{ahci, intel_net, nvme, pci, rtl8168, screens, sdhci, virtio_blk, virtio_net};
 use crate::{net::Card, storage::block, sync::spinlock::SpinLock};
 
 /// How a driver knows its devices.
@@ -24,6 +24,8 @@ enum Start {
     /// Returns the names of the disks, such as `sda sdb`.
     Disks(fn(&pci::PciDevice) -> Result<String, &'static str>),
     Card(fn(&pci::PciDevice) -> Result<Box<dyn Card>, &'static str>),
+    /// Returns the name of the monitor.
+    Screen(fn(&pci::PciDevice) -> Result<String, &'static str>),
 }
 
 /// The disks, in the order in which they are searched for a system.
@@ -79,6 +81,20 @@ const CARD_DRIVERS: &[Driver] = &[
     },
 ];
 
+/// Those that can change the size of the picture.
+const SCREEN_DRIVERS: &[Driver] = &[
+    Driver {
+        name: "intel-display",
+        matches: Match::Products(screens::INTEL_VENDOR, screens::INTEL_DEVICES),
+        start: Start::Screen(screens::start_intel),
+    },
+    Driver {
+        name: "bochs",
+        matches: Match::Products(screens::BOCHS_VENDOR, &[screens::BOCHS_DEVICE]),
+        start: Start::Screen(screens::start_bochs),
+    },
+];
+
 /// What became of a device.
 struct Report {
     device: pci::PciDevice,
@@ -111,6 +127,16 @@ pub fn start_disks() {
     }
 }
 
+/// Finds out which sizes the screen can have.
+pub fn start_screens() {
+    for device in pci::scan_all() {
+        let mut drivers = SCREEN_DRIVERS.iter();
+        if let Some(driver) = drivers.find(|driver| driver.matches.fits(&device)) {
+            driver.start(&device);
+        }
+    }
+}
+
 /// Starts all network cards.
 pub fn start_cards() {
     for device in pci::scan_all() {
@@ -126,7 +152,7 @@ pub fn start_cards() {
 impl Driver {
     fn start(&self, device: &pci::PciDevice) {
         let result = match self.start {
-            Start::Disks(start) => start(device),
+            Start::Disks(start) | Start::Screen(start) => start(device),
             Start::Card(start) => start(device).map(|card| {
                 let (mac, has_interrupts) = (card.mac(), card.has_interrupts());
                 let name = crate::net::add_card(card);

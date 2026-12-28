@@ -506,8 +506,9 @@ The rest of the interface that user programs rely on:
 - `/dev/dri/card0` is the screen, with the `ioctl` requests of Linux for modes and simple buffers:
   the version, capabilities, `SET_MASTER` and `DROP_MASTER`, resources, connector, encoder,
   `GETCRTC`, `SETCRTC`, `ADDFB`, `ADDFB2`, `RMFB`, `PAGE_FLIP`, `DIRTYFB`, and `CREATE_DUMB`,
-  `MAP_DUMB`, and `DESTROY_DUMB`. There is one mode, and the formats are `XR24` and `AR24`, whose
-  transparency is ignored. Planes, atomic changes, pointers, properties, and sharing of buffers are
+  `MAP_DUMB`, and `DESTROY_DUMB`. The first mode is the one of now, and `SETCRTC` can change to
+  another one from the console in front (`EBUSY` otherwise). Without a driver for the graphics chip there is
+  only one. The formats are `XR24` and `AR24`, whose transparency is ignored. Planes, atomic changes, pointers, properties, and sharing of buffers are
   missing. Only root can open it, and use `SET_MASTER` and `DROP_MASTER`. Unlike on Linux, a picture belongs to the console of its
   program: while another one is in front, a page flip gets its answer only when the picture is
   back, and the program does not have to do anything. When it ends, the text comes back.
@@ -516,6 +517,10 @@ The rest of the interface that user programs rely on:
   front, and that all keys are released when that happens. A program gets up to 1024 events that it has not read; then
   they are replaced by one `SYN_DROPPED`. After the device was unplugged, `read` gives `ENODEV`
   and `poll` gives `POLLHUP`. Writing, for the lights of a keyboard, is not possible.
+- `/dev/wifi` is the radio for networks without a cable, if there is one. It is our own interface, and
+  `wireless/src/control.rs` has its messages. Each `write` is one request, and each `read` one event; one that
+  does not fit into the buffer stays (`EINVAL`). The kernel answers all requests in their order with `Done` or
+  `Failed`. Only root can open it, and only one program at a time (`EBUSY`). Closing it turns the radio off.
 - `/dev/dsp` plays what is written and records what is read, with the interface of OSS, and
   `/dev/mixer` has the volumes. These are for the usual card, which is chosen when the file is
   opened; `/dev/dspN` and `/dev/mixerN` are for card N. They exist only while there is a card, and

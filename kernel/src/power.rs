@@ -251,6 +251,7 @@ pub fn restart_after_panic() {
     let is_soon = crate::time::uptime_nanos() < SOON;
     let seconds = wanted.unwrap_or(if is_soon { 0 } else { USUAL });
     if seconds == 0 {
+        crate::drivers::watchdog::stop();
         return;
     }
     let seconds = seconds.min(3600);
@@ -424,6 +425,7 @@ pub fn self_test() -> bool {
 }
 
 fn halt_forever() -> ! {
+    crate::drivers::watchdog::stop();
     instructions::disable_interrupts();
     loop {
         instructions::halt();

@@ -11,7 +11,9 @@ path = "src/main.rs"
 ristux-fat = { path = "../fat" }
 ristux-foreign = { path = "../foreign" }
 ristux-keyboard = { path = "../keyboard" }
+ristux-monitor = { path = "../monitor" }
 ristux-terminal = { path = "../terminal" }
+ristux-wireless = { path = "../wireless" }
 
 [features]
 selftest_shell_script = []

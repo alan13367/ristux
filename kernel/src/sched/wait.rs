@@ -59,6 +59,8 @@ pub enum Event {
     UsbPorts,
     /// Something for the thread for sound: from a card, or from a program.
     Sound,
+    /// Something for the thread for networks without a cable: from the chip, or from a program.
+    Wireless,
     /// A program has written to the console.
     Screen,
     /// A mutex, by its address, was given back.
@@ -92,6 +94,7 @@ impl Event {
             Self::Saved => (14, 8),
             Self::ReadAhead => (14, 9),
             Self::HasReadAhead => (14, 10),
+            Self::Wireless => (14, 11),
             Self::Special(id) => (11, id),
             Self::Memory(pid) => (12, pid as usize),
             Self::Ended(pid) => (3, pid as usize),
@@ -354,6 +357,13 @@ fn wait<T>(
         }
         if is_late() {
             return Err(WaitError::TimedOut);
+        }
+        if thread.is_idle() {
+            // It starts the kernel, and can meet a lock then. It never sleeps: whoever woke it up
+            // would put it into a queue, and a second CPU could run on its stack.
+            schedule();
+            core::hint::spin_loop();
+            continue;
         }
         thread.prepare_to_sleep();
         if registration.take_notified() || is_interrupted() || is_late() {

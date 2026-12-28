@@ -73,6 +73,24 @@ impl Surface {
         })
     }
 
+    /// One with four bytes for a pixel: blue, green, red, and one that means nothing.
+    ///
+    /// # Safety
+    /// All of it must be mapped for ever.
+    pub unsafe fn at(base: usize, pitch: usize, width: usize, height: usize) -> Self {
+        let channel = |shift| Channel { shift, bits: 8 };
+        Self {
+            base,
+            pitch,
+            width,
+            height,
+            bytes_per_pixel: 4,
+            red: channel(16),
+            green: channel(8),
+            blue: channel(0),
+        }
+    }
+
     pub fn bits_per_pixel(&self) -> usize {
         self.bytes_per_pixel * 8
     }

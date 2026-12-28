@@ -27,6 +27,18 @@ Everybody can ask the manager through `/run/services.sock` how services are, but
 change something. Sandboxes do not get this socket, since the services run outside of
 them.
 
+## Wi-Fi
+
+`wifi serve` (`programs/src/bin/wifi`) runs if the computer has a radio (`/dev/wifi`). It joins the best
+network that it knows, looks for another one when that is lost, and keeps what it knows in
+`/etc/wifi.conf`, which only root can read. That file has the key that comes from the password and the name of
+the network, and not the password. `programs/wifi` has its parts, which know neither files nor time, so
+tests can play a whole evening in a moment.
+
+The command `wifi`, the settings, and the panel ask it through `/run/wifi`, one line for each question.
+Everybody may look, but only root and people at the computer may change something, as with sticks. A network
+that nobody has chosen is never joined, also not an open one.
+
 ## Sticks and memory cards
 
 `volumes.service` runs `/bin/volumes serve`. It watches `/dev`, and finds volumes on what can be taken

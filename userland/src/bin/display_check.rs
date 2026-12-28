@@ -1,6 +1,7 @@
 //! Checks `/dev/dri/card0`: buffers, pictures on a console, and who may show them when.
 //!
-//! `display_check show` shows a picture until it is stopped, for a test that looks at the screen.
+//! `display_check show [WIDTHxHEIGHT@RATE]` shows a picture until it is stopped, for a test that
+//! looks at the screen. `display_check sizes` names all sizes.
 //! `display_check seat` waits for a device that is plugged in during a session of the desktop.
 
 #![no_std]
@@ -9,7 +10,7 @@
 extern crate alloc;
 extern crate ristux_userland;
 
-use alloc::format;
+use alloc::{format, vec::Vec};
 use core::{ffi::CStr, ptr, slice};
 
 use ristux_userland::{
@@ -88,8 +89,14 @@ impl Mode {
     }
 }
 
-/// The screen as a program finds it: its parts, and the mode.
+/// The screen as a program finds it: its parts, and the mode that it has.
 fn find(fd: i32) -> Option<(u32, u32, Mode)> {
+    let (crtc, connector, modes) = find_all(fd)?;
+    Some((crtc, connector, *modes.first()?))
+}
+
+/// The same with all modes.
+fn find_all(fd: i32) -> Option<(u32, u32, Vec<Mode>)> {
     let mut lists = [[0u32; 4]; 3];
     let mut words: Words<16> = [0; 16];
     for (index, list) in lists.iter_mut().enumerate() {
@@ -102,13 +109,14 @@ fn find(fd: i32) -> Option<(u32, u32, Mode)> {
         return None;
     }
     let (crtc, connector) = (lists[0][0], lists[1][0]);
-    let mut mode = Mode([0; 17]);
+    let mut modes = [Mode([0; 17]); 64];
     let mut words: Words<20> = [0; 20];
-    [words[2], words[3]] = address(&mut mode);
-    words[8] = 1;
+    [words[2], words[3]] = address(&mut modes);
+    words[8] = modes.len() as u32;
     words[12] = connector;
-    let is_found = ask(fd, GET_CONNECTOR, &mut words) == 0 && words[8] == 1 && words[15] == 1;
-    is_found.then_some((crtc, connector, mode))
+    let is_found = ask(fd, GET_CONNECTOR, &mut words) == 0 && words[15] == 1;
+    let count = words[8] as usize;
+    (is_found && count <= modes.len()).then(|| (crtc, connector, modes[..count].to_vec()))
 }
 
 struct Buffer {
@@ -574,7 +582,7 @@ fn check_masters(checks: &mut Checks, fd: i32, framebuffer: u32, mode: &Mode) {
     checks.is("give up again", sys::ioctl(fd, DROP_MASTER, 0), 0);
     let child = spawn(|| {
         let _ = sys::close(fd);
-        i32::from(show(false).is_none())
+        i32::from(show(false, None).is_none())
     });
     sleep(300);
     checks.is(
@@ -600,7 +608,7 @@ const SEAT: i32 = 3;
 const LEFT_BEHIND: &[u8] = b"/tmp/seat-left";
 
 /// The next file from `seat`, and its name.
-fn receive_device() -> Option<(alloc::vec::Vec<u8>, i32)> {
+fn receive_device() -> Option<(Vec<u8>, i32)> {
     let mut name = [0; 64];
     let (len, files, _) = sys::receive_files(SEAT, &mut name, 1, 0);
     let file = *files.first()?;
@@ -763,9 +771,65 @@ fn check_memory(checks: &mut Checks) {
 
 /// Shows a picture that a test can recognize: a frame of one pixel, and squares in the basic
 /// colors. With `is_verbose` it says so and goes on until somebody stops it.
-fn show(is_verbose: bool) -> Option<()> {
+/// Rows, columns, and pixels of the terminal.
+fn terminal_size() -> [u16; 4] {
+    const TIOCGWINSZ: usize = 0x5413;
+    let mut size = [0u16; 4];
+    sys::ioctl(1, TIOCGWINSZ, size.as_mut_ptr() as usize);
+    size
+}
+
+/// Gives the screen another size and the old one again, if it has more than one.
+fn check_sizes(checks: &mut Checks, fd: i32) {
+    let Some((_, _, modes)) = find_all(fd) else {
+        checks.that("the screen has modes", false);
+        return;
+    };
+    let first = modes[0];
+    let are_there_all = {
+        let mut words: Words<20> = [0; 20];
+        words[12] = 3;
+        // Without room for all there is only the count, as on Linux.
+        ask(fd, GET_CONNECTOR, &mut words) == 0 && words[8] as usize == modes.len()
+    };
+    checks.that("the count of the modes", are_there_all);
+    let Some(other) = modes.iter().find(|mode| mode.size() != first.size()) else {
+        return;
+    };
+    let picture = |mode: &Mode| {
+        let (width, height) = mode.size();
+        let buffer = create(fd, width, height).ok()?;
+        map(fd, &buffer)?.fill(0x40_60_20);
+        let sizes = [width, height, buffer.pitch, 0];
+        u32::try_from(add_framebuffer(fd, buffer.handle, sizes)).ok()
+    };
+    let (Some(of_first), Some(of_other)) = (picture(&first), picture(other)) else {
+        checks.that("framebuffers for both sizes", false);
+        return;
+    };
+    let before = terminal_size();
+    checks.is("another size", set_crtc(fd, of_other, [0, 0], Some(other)), 0);
+    checks.that("it comes first now", find(fd).is_some_and(|it| it.2.0[..8] == other.0[..8]));
+    // Without one, as over the network, there is no size.
+    let pixels = terminal_size();
+    let is_same = (u32::from(pixels[2]), u32::from(pixels[3])) == other.size();
+    checks.that("the terminal has it, too", is_same || before == [0; 4]);
+    checks.is("a picture in it", update(fd, of_other, &[]), 0);
+    let mut unknown = *other;
+    unknown.0[6] = 13;
+    checks.is("an unknown rate", set_crtc(fd, of_other, [0, 0], Some(&unknown)), EINVAL);
+    checks.is("the old size", set_crtc(fd, of_first, [0, 0], Some(&first)), 0);
+    checks.that("the terminal as before", terminal_size() == before);
+    checks.is("no picture", set_crtc(fd, 0, [0, 0], None), 0);
+}
+
+/// `wanted` is a size such as `1920x1080@60`, and otherwise it stays as it is.
+fn show(is_verbose: bool, wanted: Option<&[u8]>) -> Option<()> {
     let fd = open(O_RDWR);
-    let (_, _, mode) = find(fd)?;
+    let (_, _, modes) = find_all(fd)?;
+    let name = |mode: &Mode| format!("{}x{}@{}", mode.size().0, mode.size().1, mode.0[6]);
+    let is_it = |mode: &&Mode| wanted.is_none_or(|wanted| name(mode).as_bytes() == wanted);
+    let mode = *modes.iter().find(is_it)?;
     let (width, height) = mode.size();
     let buffer = create(fd, width, height).ok()?;
     let pixels = map(fd, &buffer)?;
@@ -800,16 +864,24 @@ fn show(is_verbose: bool) -> Option<()> {
 fn main(args: &[&[u8]]) -> i32 {
     match args.get(1).copied() {
         Some(b"show") => {
-            let _ = show(true);
+            let _ = show(true, args.get(2).copied());
             print("display_check: cannot show a picture\n");
             return 1;
+        }
+        Some(b"sizes") => {
+            let modes = find_all(open(O_RDWR)).map_or(Vec::new(), |found| found.2);
+            for mode in &modes {
+                let (width, height) = mode.size();
+                print(&format!("{width}x{height}@{}\n", mode.0[6]));
+            }
+            return i32::from(modes.is_empty());
         }
         Some(b"inside") => return inside(),
         Some(b"plugging") => return plugging(),
         Some(b"seat") => return in_seat(c"plugging"),
         None | Some(b"verbose") => {}
         Some(_) => {
-            print("usage: display_check [verbose|show|seat]\n");
+            print("usage: display_check [verbose|show [SIZE]|sizes|seat]\n");
             return 2;
         }
     }
@@ -820,6 +892,7 @@ fn main(args: &[&[u8]]) -> i32 {
         check_parts(checks, fd);
         check_buffers(checks, fd);
         check_pictures(checks, fd);
+        check_sizes(checks, fd);
         let _ = sys::close(fd);
         check_memory(checks);
         check_seat(checks);

@@ -158,6 +158,7 @@ mix of `fork`, pipes, signals, and file work for an hour, on as many CPUs as the
   `rdinit=PATH`, and `panic=SECONDS`. The last one says how long after an error of the kernel the
   computer restarts. The end of `init` counts as one, too. Usually these are 30 seconds, but an error in the first
   minute stays on the screen, because it would come again and again. So does each with `panic=0`.
+  For tests there are `pti=on`, `wifi=test`, and `watchdog=off` or `watchdog=test`.
   A new version of the system starts with 10 seconds once ([updates.md](updates.md)).
 - **After such an error,** the next start puts the last messages of the kernel and the addresses of
   the calls into its own messages, so `sudo dmesg` shows them (`last_words.rs`). They are kept in a reserved
@@ -165,6 +166,9 @@ mix of `fork`, pipes, signals, and file work for an hour, on as many CPUs as the
   read: some firmware overwrites all memory at a restart, such as that of the mini PC. Disks are not
   used, because the error may be in what they need. Without UEFI, and with such a firmware, nothing is kept.
   Root can cause an error with `echo c > /proc/sysrq-trigger`.
+- **When the kernel is stuck** so badly that it cannot even tell about it, the watchdog in the chipsets of Intel
+  restarts the computer after about a minute (`drivers/watchdog.rs`). A thread winds it up, so it also
+  notices when no thread runs any more. It is turned off before the computer restarts or turns off.
 - **A system on an encrypted disk** starts with `rdinit=/bin/unlock`. Then the kernel mounts nothing,
   and starts this program from the few files that the boot loader has brought. It asks for the
   passphrase, opens the disk, mounts the system at `/`, which replaces those files, and becomes the

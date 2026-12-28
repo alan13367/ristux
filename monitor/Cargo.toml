@@ -1,0 +1,9 @@
+[package]
+name = "ristux-monitor"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# What monitors say about themselves, and the numbers that graphics chips need for them.
+
+[dependencies]

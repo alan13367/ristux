@@ -424,6 +424,33 @@ pub fn map_device(phys: usize, len: usize, kind: DeviceMemory) -> Result<usize, 
     Ok(base + offset)
 }
 
+/// Keeps addresses for a picture in ordinary memory, whose pages come later.
+pub fn reserve_picture(len: usize) -> Result<usize, PagingError> {
+    let base = NEXT_MMIO.fetch_add(len + FRAME_SIZE, Ordering::Relaxed);
+    if base + len > MMIO_END {
+        return Err(PagingError::OutOfFrames);
+    }
+    Ok(base)
+}
+
+/// Adds a page there that a graphics chip reads past the caches. It is not zeroed.
+///
+/// # Safety
+/// The address must be from `reserve_picture`, and the frame must stay the picture's for ever.
+pub unsafe fn add_to_picture(virt: usize, frame: Frame) -> Result<(), PagingError> {
+    // What is in the caches would be written over the picture later.
+    let start = phys_to_virt(frame.start);
+    for line in (start..start + FRAME_SIZE).step_by(64) {
+        // SAFETY: the physical map has this frame, and every x86-64 CPU has the instruction.
+        unsafe { core::arch::x86_64::_mm_clflush(line as *const u8) };
+    }
+    // SAFETY: every load and store before this is done, as the caches must be.
+    unsafe { core::arch::x86_64::_mm_mfence() };
+    let flags = PageFlags(PRESENT | WRITABLE | WRITE_THROUGH | nx_bit(false));
+    // SAFETY: nobody uses this address yet.
+    unsafe { map_page(virt, frame.start, flags) }
+}
+
 /// Per-CPU paging features. Every CPU must agree on these before it uses the
 /// shared page tables.
 pub fn init_cpu() {

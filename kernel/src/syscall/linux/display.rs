@@ -5,21 +5,22 @@
 
 use alloc::vec::Vec;
 
-use super::{EACCES, EINTR, EINVAL, ENOENT, EOPNOTSUPP, files};
+use super::{EACCES, EBUSY, EINTR, EINVAL, EIO, ENOENT, EOPNOTSUPP, files};
 use crate::{
     console::{
         self,
         picture::{self, Area},
     },
-    drivers::display::{CONNECTOR, CRTC, Display, ENCODER, LONGEST},
+    drivers::{
+        display::{CONNECTOR, CRTC, Display, ENCODER, LONGEST},
+        screens::{self, Mode},
+    },
     fs::{File, special::Special},
     memory::uaccess,
     sched::{self, Event},
 };
 
 const KIND: u64 = b'd' as u64;
-/// Pictures in a second, which the thread of the console keeps to.
-const REFRESH: u32 = 60;
 const MODE_SIZE: usize = 68;
 /// Formats with blue, green, red, and a byte that is ignored, also if it is for transparency.
 const FORMATS: [u32; 2] = [u32::from_le_bytes(*b"XR24"), u32::from_le_bytes(*b"AR24")];
@@ -147,7 +148,7 @@ fn answer(display: &Display, waits: bool, request: u64, argp: usize) -> Result<u
             request.set(24, top as u32);
             request.set(28, 0);
             request.set(32, shown.is_some().into());
-            let mode = shown.map_or([0; MODE_SIZE], |_| mode());
+            let mode = shown.map_or([0; MODE_SIZE], |_| bytes_of(&modes().0[0], true));
             request.bytes[36..].copy_from_slice(&mode);
             request.write()
         }
@@ -211,7 +212,7 @@ fn version(argp: usize) -> Result<u64, i64> {
     request.set(8, 0);
     request.text(16, "ristux")?;
     request.text(32, "0")?;
-    request.text(48, "The screen of the firmware")?;
+    request.text(48, "The screen")?;
     request.write()
 }
 
@@ -260,25 +261,45 @@ fn screen_size() -> (usize, usize) {
     console::surface().map_or((0, 0), |surface| (surface.width, surface.height))
 }
 
-/// The only mode. Its times are made up, because the firmware does not tell them.
-fn mode() -> [u8; MODE_SIZE] {
+/// The size and the rate of the screen.
+fn now() -> (usize, usize, u32) {
+    let mode = modes().0[0];
+    (mode.width(), mode.height(), mode.rate())
+}
+
+/// The sizes that the screen can have, with the one that it has now first, and its own size in
+/// millimeters. Without a driver there is only the one that the firmware has chosen, and its times
+/// are made up.
+fn modes() -> (Vec<Mode>, [u32; 2]) {
+    match screens::describe() {
+        Some(screen) => (screen.modes, screen.size),
+        None => {
+            let (width, height) = screen_size();
+            (alloc::vec![Mode::plain(width, height)], [0; 2])
+        }
+    }
+}
+
+fn bytes_of(mode: &Mode, is_first: bool) -> [u8; MODE_SIZE] {
     const PREFERRED: u32 = 1 << 3;
     const DRIVER: u32 = 1 << 6;
-    let (width, height) = screen_size();
-    let mut mode = [0; MODE_SIZE];
-    let clock = (width * height) as u64 * u64::from(REFRESH) / 1000;
-    mode[..4].copy_from_slice(&(clock as u32).to_le_bytes());
-    for (at, value) in [(4, width), (6, width), (8, width), (10, width)]
-        .into_iter()
-        .chain([(14, height), (16, height), (18, height), (20, height)])
-    {
-        mode[at..at + 2].copy_from_slice(&(value as u16).to_le_bytes());
+    let mut bytes = [0; MODE_SIZE];
+    bytes[..4].copy_from_slice(&mode.clock.to_le_bytes());
+    for (at, times) in [(4, &mode.across), (14, &mode.down)] {
+        let times = [times.shown, times.sync, times.sync_end, times.total];
+        for (index, time) in times.iter().enumerate() {
+            bytes[at + index * 2..][..2].copy_from_slice(&time.to_le_bytes());
+        }
     }
-    mode[24..28].copy_from_slice(&REFRESH.to_le_bytes());
-    mode[32..36].copy_from_slice(&(PREFERRED | DRIVER).to_le_bytes());
-    let name = alloc::format!("{width}x{height}");
-    mode[36..36 + name.len()].copy_from_slice(name.as_bytes());
-    mode
+    bytes[24..28].copy_from_slice(&mode.rate().to_le_bytes());
+    // High signals have the bits 0 and 2, and low ones the bits after them.
+    let flags = mode.is_high.map(|is_high| if is_high { 1_u32 } else { 2 });
+    bytes[28..32].copy_from_slice(&(flags[0] | flags[1] << 2).to_le_bytes());
+    let kind = if is_first { PREFERRED | DRIVER } else { DRIVER };
+    bytes[32..36].copy_from_slice(&kind.to_le_bytes());
+    let name = alloc::format!("{}x{}", mode.width(), mode.height());
+    bytes[36..36 + name.len()].copy_from_slice(name.as_bytes());
+    bytes
 }
 
 fn resources(display: &Display, argp: usize) -> Result<u64, i64> {
@@ -301,22 +322,29 @@ fn connector(argp: usize) -> Result<u64, i64> {
     if request.get(48) != CONNECTOR {
         return Err(ENOENT);
     }
-    if request.get(32) >= 1 {
-        uaccess::write_bytes(request.get_long(8) as usize, &mode())?;
+    let (modes, size) = modes();
+    if request.get(32) as usize >= modes.len() {
+        let bytes = modes.iter().enumerate();
+        let bytes: Vec<u8> = bytes.flat_map(|(index, mode)| bytes_of(mode, index == 0)).collect();
+        uaccess::write_bytes(request.get_long(8) as usize, &bytes)?;
     }
-    request.set(32, 1);
+    request.set(32, modes.len() as u32);
     request.set(36, 0);
     request.list(0, 40, &[ENCODER])?;
-    // Nobody knows how large it is, so this is for 96 pixels in an inch.
+    // If the monitor does not say how large it is, this is for 96 pixels in an inch.
     let (width, height) = screen_size();
     let millimeters = |pixels: usize| (pixels * 254 / 960) as u32;
+    let [across, down] = match size {
+        [0, _] | [_, 0] => [millimeters(width), millimeters(height)],
+        size => size,
+    };
     let values = [
         (44, ENCODER),
         (52, 0),
         (56, 1),
         (60, CONNECTED),
-        (64, millimeters(width)),
-        (68, millimeters(height)),
+        (64, across),
+        (68, down),
         (72, UNKNOWN),
         (76, 0),
     ];
@@ -357,14 +385,18 @@ fn set_crtc(display: &Display, argp: usize) -> Result<u64, i64> {
         let wanted = picture::show(display.console, display.id, None).map_err(files::errno)?;
         return wait(display, wanted);
     }
-    let (width, height) = screen_size();
     let size = |at: usize| {
         usize::from(u16::from_le_bytes([
             request.bytes[at],
             request.bytes[at + 1],
         ]))
     };
-    if count != 1 || (size(36 + 4), size(36 + 14)) != (width, height) {
+    let (width, height, rate) = (size(36 + 4), size(36 + 14), request.get(36 + 24));
+    let is_known = modes()
+        .0
+        .iter()
+        .any(|mode| (mode.width(), mode.height(), mode.rate()) == (width, height, rate));
+    if count != 1 || !is_known {
         return Err(EINVAL);
     }
     let connector = uaccess::read_array(request.get_long(0) as usize)?;
@@ -382,6 +414,13 @@ fn set_crtc(display: &Display, argp: usize) -> Result<u64, i64> {
     let (left, top) = (request.get(20) as usize, request.get(24) as usize);
     if left + width > framebuffer.width || top + height > framebuffer.height {
         return Err(files::errno(crate::fs::VfsError::NoSpace));
+    }
+    if (width, height, rate) != now() {
+        // Nobody changes the screen for the user of another console.
+        if console::front() != display.console {
+            return Err(EBUSY);
+        }
+        screens::show(width, height, rate).map_err(|_| EIO)?;
     }
     let picture = Some((framebuffer, left, top));
     let wanted = picture::show(display.console, display.id, picture).map_err(files::errno)?;

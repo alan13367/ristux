@@ -1,0 +1,13 @@
+[package]
+name = "ristux-wifi"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Joins networks without a cable, and tells programs about them"
+
+[dependencies]
+aes = "0.9"
+hmac = "0.13"
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+ristux-wireless = { path = "../../wireless" }
+sha1 = "0.11"

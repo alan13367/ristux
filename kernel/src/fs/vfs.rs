@@ -1343,6 +1343,7 @@ impl Vfs {
             }
             NodeKind::Device(DeviceKind::Display) => return Err(VfsError::IsDisplay),
             NodeKind::Device(DeviceKind::Messages) => return Err(VfsError::IsMessages),
+            NodeKind::Device(DeviceKind::Wireless) => return Err(VfsError::IsWireless),
             NodeKind::Device(DeviceKind::Tty) => match options.terminal {
                 Some(Terminal::Console(number)) => {
                     Object::Node(node, NodeKind::Device(DeviceKind::Virtual(number)))
@@ -1740,6 +1741,7 @@ impl Vfs {
             | DeviceKind::Serial
             | DeviceKind::Display
             | DeviceKind::Messages
+            | DeviceKind::Wireless
             | DeviceKind::Ptmx
             | DeviceKind::PtySlave(_) => Ok(0),
         }
@@ -1862,6 +1864,7 @@ impl Vfs {
             | DeviceKind::Sound(_)
             | DeviceKind::Display
             | DeviceKind::Messages
+            | DeviceKind::Wireless
             | DeviceKind::Ptmx
             | DeviceKind::PtySlave(_) => Err(VfsError::Invalid),
         }
@@ -2376,7 +2379,8 @@ fn device_metadata(kind: DeviceKind) -> FileMetadata {
         | DeviceKind::Input(_)
         | DeviceKind::Display
         // They say where the kernel is in memory, among other things.
-        | DeviceKind::Messages => 0o600,
+        | DeviceKind::Messages
+        | DeviceKind::Wireless => 0o600,
         // A log that everyone may add to.
         DeviceKind::Serial => 0o622,
         _ => 0o666,
@@ -2500,6 +2504,10 @@ fn set_up(vfs: &mut Vfs, initrd: &Initrd) -> FsResult<()> {
         ("ptmx", DeviceKind::Ptmx),
     ] {
         devices.add_device(dir, name, device_metadata(kind), kind)?;
+    }
+    if drivers::wireless::is_there() {
+        let kind = DeviceKind::Wireless;
+        devices.add_device(dir, "wifi", device_metadata(kind), kind)?;
     }
     for number in 0..console::COUNT {
         let kind = DeviceKind::Virtual(number);
@@ -2862,6 +2870,13 @@ pub fn open(at: At, options: OpenOptions, user: Credentials) -> FsResult<File> {
         Err(VfsError::IsMessages) => {
             let reader = crate::messages::open();
             Ok(File::from_special(Special::Messages(reader), options.flags))
+        }
+        Err(VfsError::IsWireless) => {
+            if !user.may_administer() {
+                return Err(VfsError::PermissionDenied);
+            }
+            let control = drivers::wireless::open()?;
+            Ok(File::from_special(Special::Wireless(control), options.flags))
         }
         result => result.map(File::new),
     }
@@ -3762,6 +3777,7 @@ fn describe(file: &File) -> FsResult<String> {
         }
         NodeKind::Device(DeviceKind::Display) => return Ok(String::from("/dev/dri/card0")),
         NodeKind::Device(DeviceKind::Messages) => return Ok(String::from("/dev/kmsg")),
+        NodeKind::Device(DeviceKind::Wireless) => return Ok(String::from("/dev/wifi")),
         NodeKind::Device(DeviceKind::Sound(device)) => {
             return Ok(format!("/dev/{}", device.name()));
         }

@@ -17,7 +17,9 @@ dependencies = [
  "ristux-fat",
  "ristux-foreign",
  "ristux-keyboard",
+ "ristux-monitor",
  "ristux-terminal",
+ "ristux-wireless",
 ]
 
 [[package]]
@@ -25,5 +27,13 @@ name = "ristux-keyboard"
 version = "0.1.0"
 
 [[package]]
+name = "ristux-monitor"
+version = "0.1.0"
+
+[[package]]
 name = "ristux-terminal"
+version = "0.1.0"
+
+[[package]]
+name = "ristux-wireless"
 version = "0.1.0"

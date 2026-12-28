@@ -61,7 +61,7 @@ USERLAND_RS_SRC := \
 	$(wildcard userland/src/*.rs) \
 	$(wildcard userland/src/bin/*.rs) \
 	targets/x86_64-unknown-ristux.json
-USERLAND_RS_BINS := init sh cat echo loadkeys login seat fdisk fs_check disk_check fat_check perm_check proc_check sandbox_check filter_check trace_check ipc_check tty_check input_check display_check sound_check net_check ipv6_check mem_check sys_check break_check su sudo passwd newgrp shutdown loopback_check pty_shell_check sig_demo edit ansi_demo ar pkgconf toolchain ristux_ld rust_host_probe rustc_metadata_probe ls pwd udp
+USERLAND_RS_BINS := init sh cat echo loadkeys login seat fdisk fs_check disk_check fat_check perm_check proc_check sandbox_check filter_check trace_check ipc_check tty_check input_check display_check wifi_check sound_check net_check ipv6_check mem_check sys_check break_check su sudo passwd newgrp shutdown loopback_check pty_shell_check sig_demo edit ansi_demo ar pkgconf toolchain ristux_ld rust_host_probe rustc_metadata_probe ls pwd udp
 USERLAND_RS_STAMP := build/userland/.rust-stamp
 ROOTFS_BUILDER := build/build_rootfs
 EXT2_DISK_BUILDER := build/build_ext2_disk
@@ -105,7 +105,7 @@ RISTUX_STD_STAMP := build/ristux-std.stamp
 RUST_SYSROOT_DIR := build/rust-sysroot
 RUST_SYSROOT_STAMP := build/rust-sysroot.stamp
 PROGRAMS_STAMP := build/programs.stamp
-PROGRAMS_INPUTS := userland/src/keyboards.rs $(shell find programs fat foreign keyboard terminal userland/src/disk_install -type f -not -path 'programs/target/*' 2>/dev/null)
+PROGRAMS_INPUTS := userland/src/keyboards.rs $(shell find programs fat foreign keyboard monitor terminal wireless userland/src/disk_install -type f -not -path 'programs/target/*' 2>/dev/null)
 PORTS_STAMP := build/ports.stamp
 PORTS_INPUTS := $(shell find toolchain/ports programs/regex -type f 2>/dev/null)
 FOR_RISTUX_INPUTS := scripts/build_for_ristux.sh userland/src/bin/ristux_ld.rs scripts/drop_stale_rust_target.sh scripts/lib/ristux_rustc.sh scripts/lib/no_c.sh
@@ -115,6 +115,8 @@ TIME_ZONES_STAMP := build/zoneinfo.stamp
 # Those of the desktop, and what they come from.
 FONTS := build/fonts
 FONTS_STAMP := build/fonts.stamp
+FIRMWARE := build/firmware
+FIRMWARE_STAMP := build/firmware.stamp
 PYTHON := build/python
 PYTHON_STAMP := build/python.stamp
 # Firefox in a small system for Linux. Ristux itself gets and installs it, in a virtual machine.
@@ -122,7 +124,7 @@ FIREFOX := build/firefox
 FIREFOX_SYSTEM := $(FIREFOX)/system.tar.gz
 FIREFOX_MANIFEST := rootfs/firefox-manifest.txt
 # How Cargo talks to other computers with Git.
-ROOTFS_INPUTS := $(ROOTFS_MANIFEST) $(wildcard rootfs/etc/* rootfs/share/* rootfs/share/tools/* rootfs/share/systemd/* rootfs/share/ssh/* rootfs/share/licenses/* docs/*.md) rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUSTC_PROGRAM) $(CARGO_PROGRAM) $(RUST_STD_PROBE_ELF) $(RUST_STD_CHECK_ELF) $(RUST_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS) $(PROGRAMS_STAMP) $(PORTS_STAMP) $(CA_CERTIFICATES) $(TIME_ZONES_STAMP) $(FONTS_STAMP) $(PYTHON_STAMP)
+ROOTFS_INPUTS := $(ROOTFS_MANIFEST) $(wildcard rootfs/etc/* rootfs/share/* rootfs/share/tools/* rootfs/share/systemd/* rootfs/share/ssh/* rootfs/share/licenses/* docs/*.md) rootfs/usr/lib/pkgconfig/ristux.pc $(RUST_MANIFEST) toolchain/rust-version $(ROOTFS_TESTDATA_INPUTS) targets/x86_64-unknown-ristux.json $(ROOTFS_BASE_PACKAGE_ARCHIVE) $(ROOTFS_GZIP_TESTDATA_ARCHIVE) $(ROOTFS_SOURCEPKG_ARCHIVE) $(ROOTFS_CARGO_GIT_FIXTURE_ARCHIVE) $(RUSTC_PROGRAM) $(CARGO_PROGRAM) $(RUST_STD_PROBE_ELF) $(RUST_STD_CHECK_ELF) $(RUST_SYSROOT_STAMP) $(RUST_OVERLAY_INPUTS) $(PROGRAMS_STAMP) $(PORTS_STAMP) $(CA_CERTIFICATES) $(TIME_ZONES_STAMP) $(FONTS_STAMP) $(FIRMWARE_STAMP) $(PYTHON_STAMP)
 
 # What the image has besides Firefox.
 BASE_INPUTS = $(ISO_KERNEL) $(USERLAND_RS_STAMP) $(INSTALLED_BOOT_INITRD) $(EXT2_DISK_BUILDER) $(INSTALLED_GRUB_CFG) $(ROOTFS_MANIFEST) rootfs/release $(ROOTFS_INPUTS)
@@ -233,6 +235,10 @@ update-firefox:
 
 $(FONTS_STAMP): scripts/fetch_fonts.sh
 	scripts/fetch_fonts.sh $(FONTS)
+	touch $@
+
+$(FIRMWARE_STAMP): scripts/fetch_firmware.sh
+	scripts/fetch_firmware.sh $(FIRMWARE)
 	touch $@
 
 

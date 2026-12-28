@@ -229,7 +229,8 @@ pub(super) fn errno(err: VfsError) -> i64 {
         | VfsError::IsSound(_)
         | VfsError::IsBelow
         | VfsError::IsDisplay
-        | VfsError::IsMessages => EINVAL,
+        | VfsError::IsMessages
+        | VfsError::IsWireless => EINVAL,
         VfsError::Gone => ENODEV,
         VfsError::TextBusy => ETXTBSY,
         VfsError::Deadlock => EDEADLK,
@@ -1598,6 +1599,8 @@ fn device_number(kind: NodeKind) -> (u32, u32) {
         DeviceKind::Input(number) => (13, 64 + number as u32),
         DeviceKind::Sound(device) => device.number(),
         DeviceKind::Display => (226, 0),
+        // The number that Linux has for the switches of radios.
+        DeviceKind::Wireless => (10, 242),
         DeviceKind::PtySlave(number) => (136, number as u32),
     }
 }

@@ -19,6 +19,7 @@ lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", 
 memchr = "2"
 pulldown-cmark = { version = "0.13", default-features = false }
 rustc-demangle = "0.1"
+ristux-drawing = { path = "drawing" }
 ristux-fat = { path = "../fat" }
 ristux-foreign = { path = "../foreign" }
 ristux-highlight = { path = "highlight" }
@@ -29,6 +30,8 @@ ristux-regex = { path = "regex" }
 ristux-language = { path = "language" }
 ristux-settings = { path = "settings" }
 ristux-volumes = { path = "volumes" }
+ristux-wifi = { path = "wifi" }
+ristux-wireless = { path = "../wireless" }
 serde_json = { version = "1", features = ["preserve_order"] }
 encoding_rs = "0.8"
 ruzstd = { version = "0.9.1", default-features = false, features = ["hash", "std"] }
@@ -48,4 +51,4 @@ strip = true
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("ristux"))'] }
 
 [workspace]
-members = ["assembler", "desktop", "drawing", "git", "highlight", "http", "language", "luks", "player", "pty", "regex", "settings", "shell", "ssh", "terminal", "tmux", "toolkit", "volumes", "window"]
+members = ["assembler", "desktop", "drawing", "git", "highlight", "http", "language", "luks", "player", "pty", "regex", "settings", "shell", "ssh", "terminal", "tmux", "toolkit", "volumes", "wifi", "window"]

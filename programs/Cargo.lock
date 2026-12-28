@@ -2218,6 +2218,7 @@ dependencies = [
  "lzma-rust2",
  "memchr",
  "pulldown-cmark",
+ "ristux-drawing",
  "ristux-fat",
  "ristux-foreign",
  "ristux-highlight",
@@ -2228,6 +2229,8 @@ dependencies = [
  "ristux-regex",
  "ristux-settings",
  "ristux-volumes",
+ "ristux-wifi",
+ "ristux-wireless",
  "rustc-demangle",
  "ruzstd",
  "serde_json",
@@ -2328,6 +2331,17 @@ name = "ristux-volumes"
 version = "0.1.0"
 
 [[package]]
+name = "ristux-wifi"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "hmac",
+ "pbkdf2",
+ "ristux-wireless",
+ "sha1",
+]
+
+[[package]]
 name = "ristux-window"
 version = "0.1.0"
 dependencies = [
@@ -2338,6 +2352,10 @@ dependencies = [
  "wayland-protocols",
  "wayland-protocols-wlr",
 ]
+
+[[package]]
+name = "ristux-wireless"
+version = "0.1.0"
 
 [[package]]
 name = "rustc-demangle"

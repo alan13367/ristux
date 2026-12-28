@@ -17,7 +17,7 @@ use core::{
 };
 
 use crate::{
-    drivers::framebuffer::Surface,
+    drivers::{framebuffer::Surface, screens},
     multiboot::FramebufferInfo,
     sched::{self, Event},
     sync::spinlock::{self, SpinLock},
@@ -109,9 +109,20 @@ impl Write for Writer {
     }
 }
 
+/// Where the picture of the firmware is in physical memory, or 0 if there is none.
+static FIRMWARE_ADDRESS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn firmware_address() -> Option<usize> {
+    let address = FIRMWARE_ADDRESS.load(Ordering::Relaxed);
+    (address != 0).then_some(address)
+}
+
 /// Sets up the screen that the firmware or the boot loader has left, and shows what was written
 /// so far.
 pub fn init(info: Option<FramebufferInfo>) {
+    if let Some(info) = &info {
+        FIRMWARE_ADDRESS.store(info.addr as usize, Ordering::Relaxed);
+    }
     let screen = Screen::new(info.as_ref());
     let (rows, columns) = screen.size();
     let mut terminal = Terminal::new(rows, columns);
@@ -135,6 +146,26 @@ pub fn init(info: Option<FramebufferInfo>) {
     }
 }
 
+/// Continues on another surface, because the picture has another size now. The terminals get as
+/// many rows and columns as fit.
+pub fn use_surface(surface: Surface) {
+    let screen = Screen::on(Some(surface));
+    let (rows, columns) = screen.size();
+    let _old = {
+        let mut current = SCREEN.lock();
+        let mut writer = WRITER.lock();
+        writer.size = (rows, columns);
+        for terminal in writer.terminals.iter_mut().flatten() {
+            terminal.resize(rows, columns);
+        }
+        current.replace(screen)
+    };
+    // A picture of a program is drawn as a whole then.
+    picture::leave_screen();
+    changed();
+    wake();
+}
+
 /// From now on a thread draws.
 pub fn start() {
     HAS_THREAD.store(sched::start_server(serve), Ordering::Release);
@@ -147,6 +178,7 @@ extern "C" fn serve(_: usize) {
             HAS_CHANGED.load(Ordering::Acquire).then_some(())
         });
         crate::messages::tell();
+        screens::tend();
         if !HAS_CHANGED.swap(false, Ordering::AcqRel) {
             continue;
         }

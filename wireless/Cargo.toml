@@ -1,0 +1,9 @@
+[package]
+name = "ristux-wireless"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Networks without a cable: their frames, and what the chips of Intel want to be told.
+
+[dependencies]

@@ -24,7 +24,8 @@ order they are written. [roadmap.md](roadmap.md) has the plan for the whole syst
   `scripts/quick_fixture.sh`. Where it has not, the driver is as close as possible to one
   that is tested, and this document says that it is untried.
 - Firmware files that only the maker can read and change are not part of the system. Wi-Fi and
-  Bluetooth chips need them, so they come as a package of its own, and everything else works without it.
+  Bluetooth chips need them, so they come as packages of their own, such as `wifi-firmware-intel`, and
+  everything else works without them. `scripts/fetch_firmware.sh` gets the unchanged file with its license.
 
 ## Devices
 
@@ -43,6 +44,7 @@ order they are written. [roadmap.md](roadmap.md) has the plan for the whole syst
 | | USB adapters: CDC Ethernet (ECM) | yes | Done |
 | | USB adapters and phones: CDC NCM | no | Written from the specification, never tried |
 | | VirtIO | yes | Done |
+| Wi-Fi | Intel `8086:54f0` with the radio of the Wireless-AC 9560 | no; the kernel plays the chip | Done with WPA2 and at most 54 Mbit/s. Other chips of Intel need their own firmware and were never tried. |
 | Input | PS/2 keyboards | yes | Done |
 | | USB keyboards, mice, tablets, and media keys by their report descriptors | yes | Done |
 | | PS/2 mice and touchpads that act like one | yes | Done |
@@ -50,15 +52,17 @@ order they are written. [roadmap.md](roadmap.md) has the plan for the whole syst
 | | USB audio, class 2, and devices with a clock of their own | no | Written from the specification, never tried |
 | | Intel HD Audio, for speakers, headphones, and microphones | yes | Done |
 | Screen | The framebuffer that the firmware sets up | yes | Done |
+| | Other sizes: the adapter of QEMU and Bochs | yes | Done |
+| | Other sizes: Intel N-series (Alder Lake-N), one monitor with HDMI at the first two ports | no | Written after the driver of Linux. It ran on the target, but nobody has looked at its TV yet. |
 | Power | Power button, power-off, restart | yes | Done, unless only bytecode describes the button |
 
 Everything that says *Done* was tested in QEMU. These have also run on a real computer, the
 [mini PC](roadmap.md#the-target-machine) with an Intel N150: SATA (only reading), a USB stick, the Realtek
-cards, USB keyboards and mice with wireless receivers, USB audio, the framebuffer, restart, and the
-variables of UEFI.
+cards, Wi-Fi, USB keyboards and mice with wireless receivers, USB audio, the framebuffer, other sizes of
+the screen, restart, and the variables of UEFI.
 
-Missing: Wi-Fi and Bluetooth (firmware), sound over HDMI, other resolutions, and several monitors
-(all need a driver for the graphics chip), touchpads on I2C, battery, lid, and suspend (all need an
+Missing: Bluetooth (firmware), Wi-Fi with other chips, sound over HDMI, several monitors, DisplayPort, and
+other sizes with other graphics chips (all need more drivers for them), touchpads on I2C, battery, lid, and suspend (all need an
 interpreter for the programs in the ACPI tables), 3D, cameras, printers, gamepads, and disks with
 sectors of 4 KiB. The [roadmap](roadmap.md#computers) has their weight and order.
 
@@ -110,6 +114,36 @@ Answers leave through the card where the question came in, and without its cable
 choice. [kernel.md](kernel.md) says how the way of a packet is chosen. A card is a `Box<dyn Card>`: address,
 link, transmit, receive, and interrupts. USB adapters are the same to the network as any other
 card.
+
+### Wi-Fi
+
+- **The kernel moves frames, and a program decides.** `drivers/wireless/` starts the chip, listens for
+  networks, stays on a channel, encrypts, and passes on what comes. Which network to join, the password,
+  and the login with the access point are the matter of the service `wifi` ([services.md](services.md)),
+  so nothing that computes with a password is in the kernel. They talk through `/dev/wifi`
+  ([abi.md](abi.md)). When the program ends, the radio goes off.
+- **The crate `wireless/` has all formats**: the frames in the air, the file with the firmware, and its
+  commands. It touches no hardware, so its tests run on the host. The kernel reads what strangers send only
+  with it.
+- **A network that is joined is a card** with the name `wlan0`, and the rest of the network does not know the
+  difference. With the same cost, a cable is preferred.
+- **The firmware tells which versions of its commands it wants.** If one differs from what is written
+  here, the driver does not start, instead of sending something with another meaning.
+- **It is slow for Wi-Fi.** Frames go one by one with the speeds of 802.11a and g, up to 54 Mbit/s. The target
+  loaded 2.3 MB/s. More needs 802.11n and ac: several frames at once, and wider channels.
+- **WPA2 with a password, or open networks.** WPA3, networks of companies with user names, and access points
+  of our own are missing. The login ignores repeated messages (KRACK), and frames that are
+  older than the last one, not encrypted, or put together from different ones are dropped.
+
+What the chip does not forgive was found by trying single commands on the target, and is easy to break again.
+It crashes when a queue is removed that still has frames, and when a network is removed whose reserved time on
+the channel has not been cancelled. The counters of its rings go up to 65535, also when the ring is
+shorter. The header before a frame has 4 bytes, and that of all other commands 8.
+
+QEMU has no such chip. With the boot option `wifi=test`, `standin.rs` plays one, with three access points.
+It uses the same rings in memory, so `scripts/quick_fixture.sh wifi` checks all but the registers and the
+firmware itself. The login with a password is checked on the host, against an access point in the tests of
+`programs/wifi`.
 
 ### USB
 
@@ -167,6 +201,26 @@ two channels, and chips that need secret settings of the maker of the computer.
 
 The commands are those of Linux: `aplay`, `arecord`, `amixer`, and `speaker-test`. The output is chosen without asking:
 a headphone jack that is plugged in, then USB, then speakers.
+
+## Sizes of the screen
+
+- **The start never depends on a driver.** The picture stays as the firmware has set it up until a
+  program asks for another size, so a mistake cannot take the picture from somebody who starts the
+  computer. After a change that does not work, the driver puts the old size back.
+- **`kernel/src/drivers/screens/` has the list of sizes**, from the EDID of the monitor, and a driver
+  for each chip. A driver gives the EDID, says which sizes it can send, and changes to one. The crate
+  `monitor/` understands EDIDs and calculates the numbers for chips. It touches no hardware, so its tests
+  run on the host, with the EDID of a real TV and the registers that Linux had set for it.
+- **There is one size for all consoles.** Text gets as many rows and columns as fit, and programs hear
+  of it with `SIGWINCH`. Only a program on the console in front can change it.
+- **The Intel driver changes only what it must.** The voltages of the port and the share of the chip's memory
+  stay as the firmware has set them, because they depend on the board. If the monitor already gets the
+  wanted times, and only the picture was enlarged, just the picture changes. A picture of our own is in
+  ordinary memory, in pages from anywhere, which stay for the next size.
+- **A cable that is plugged in again** makes the driver ask the monitor again, and send the size once
+  more. TVs forget how a fast picture is sent when they are off.
+- **It needs one monitor with HDMI or DVI** at the first or second port, and takes no size whose clock
+  is above 594 MHz or between 500 and 533 MHz, which the chip cannot make.
 
 ## Screen and power
 

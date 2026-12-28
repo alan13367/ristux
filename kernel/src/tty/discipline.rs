@@ -229,6 +229,11 @@ impl Discipline {
         }
     }
 
+    pub fn set_size(&mut self, rows: u16, columns: u16) {
+        self.window[..2].copy_from_slice(&rows.to_le_bytes());
+        self.window[2..4].copy_from_slice(&columns.to_le_bytes());
+    }
+
     /// The size of the screen in pixels, for programs that ask.
     pub fn set_pixels(&mut self, width: u16, height: u16) {
         self.window[4..6].copy_from_slice(&width.to_le_bytes());

@@ -1,4 +1,5 @@
 pub mod address_space;
+pub mod block;
 pub mod frame_allocator;
 pub mod heap;
 pub mod page;

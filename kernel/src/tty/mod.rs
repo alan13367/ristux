@@ -64,6 +64,25 @@ pub fn init() {
     self_test();
 }
 
+/// Tells the programs on all consoles that the screen has another size.
+pub fn resize() {
+    let [rows, columns, width, height] = console::size();
+    for console in &CONSOLES {
+        let foreground = {
+            let mut console = console.lock();
+            let Some(discipline) = console.as_mut() else {
+                continue;
+            };
+            discipline.set_size(rows, columns);
+            discipline.set_pixels(width, height);
+            discipline.foreground
+        };
+        if let Some(group) = foreground {
+            crate::process::send_signal_to_group(group, crate::signal::Signal::Winch);
+        }
+    }
+}
+
 /// Uses the terminal of a console. `f` runs with interrupts off.
 pub fn with_console<T>(number: usize, f: impl FnOnce(&mut Discipline) -> T) -> T {
     f(CONSOLES[number]

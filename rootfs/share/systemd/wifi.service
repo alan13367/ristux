@@ -1,0 +1,11 @@
+[Unit]
+Description=Joins networks without a cable
+ConditionPathExists=/dev/wifi
+
+[Service]
+ExecStart=/bin/wifi serve
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -1080,6 +1080,73 @@ case "$SCENARIO" in
       "^ PNG image data, 300 x 120"
     )
     ;;
+  wifi)
+    # Networks without a cable. The kernel plays the chip and some access points (wifi=test).
+    BOOT_OPTIONS="wifi=test ${BOOT_OPTIONS:-}"
+    COMMANDS=(
+      "wifi | sed s/^/one:/" "__prompt"
+      "wifi list | sed s/^/list:/" "__expect   Refuses" "__prompt"
+      "wifi join 'Ristux test'" "__expect Joined Ristux test" "__prompt"
+      "wifi | sed s/^/two:/" "__prompt"
+      "ip addr add 10.9.8.2/24 dev wlan0" "__prompt"
+      "ping -c 3 10.9.8.1" "__expect packet loss" "__prompt"
+      "ping -c 1 -W 1 10.9.8.3; echo nobody: \$?" "__expect nobody: 1" "__prompt"
+      # The access point ends the connection, and the program joins again.
+      "ping -c 1 -W 1 10.9.8.9; echo sent away" "__expect sent away" "__wait 4" "__prompt"
+      "dmesg | grep -c 'wifi: '; wifi | sed s/^/three:/" "__prompt"
+      "wifi leave; wifi | sed s/^/four:/; ip addr show wlan0" "__expect does not exist" "__prompt"
+      "echo | wifi join Refuses; echo refused: \$?" "__expect refused: 1" "__prompt"
+      "echo long-enough | wifi join Locked; echo locked: \$?" "__expect locked: 1" "__prompt"
+      "wifi join Nowhere < /dev/null; echo nowhere: \$?" "__expect nowhere: 1" "__prompt"
+      "wifi off; wifi | sed s/^/five:/" "__prompt"
+      "wifi on; wifi join 'Ristux test'" "__expect Joined Ristux test" "__prompt"
+      "wifi | sed s/^/six:/" "__prompt"
+      "ls -l /dev/wifi /etc/wifi.conf | sed s/^/ls:/" "__prompt"
+      "systemctl stop wifi; wifi_check" "__expect wifi_check: " "__prompt"
+      "systemctl start wifi; wifi join 'Ristux test'" "__expect Joined Ristux test" "__prompt"
+    )
+    EXPECTS=(
+      "^one:No network is joined\."
+      "^list:.*Ristux test"
+      "^list:.*Locked"
+      "^two:Joined Ristux test (channel 6, "
+      "^3 packets transmitted, 3 received, 0% packet loss"
+      "^three:Joined Ristux test"
+      "^four:No network is joined\."
+      "^five:The radio is off\."
+      "^six:Joined Ristux test"
+      "^ls:crw------- .*/dev/wifi"
+      "^ls:-rw------- .*/etc/wifi.conf"
+      "^wifi_check: [0-9]* passed, 0 failed$"
+    )
+    ;;
+  sizes)
+    # The size of the screen: one that nobody confirms goes away again, and one that somebody keeps
+    # is there the next time. check_sizes.py looks at how large the pictures are.
+    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.6}"
+    TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-240}"
+    SCRATCH="$(mktemp -d)"
+    trap 'rm -rf "$SCRATCH"' EXIT
+    COMMANDS=(
+      "echo first1 > /tmp/p; echo first1 >> /tmp/p; passwd alice < /tmp/p" "__expect password updated" "__prompt"
+      "seat -f alice /bin/desktop /bin/settings screen" "__wait 5"
+      "__monitor screendump $SCRATCH/start.ppm" "__wait 0.5"
+      # 1600x1200, and nobody says that it is good.
+      "__monitor mouse_move 342 -114" "__wait 0.3" "__click 1 1" "__wait 4"
+      "__monitor screendump $SCRATCH/tried.ppm" "__wait 15"
+      "__monitor screendump $SCRATCH/back.ppm" "__wait 0.5"
+      # The same again, and the button to keep it.
+      "__click 1 1" "__wait 4" "__monitor mouse_move 0 -111" "__wait 0.3" "__click 1 1" "__wait 16"
+      "__monitor screendump $SCRATCH/kept.ppm" "__wait 0.5"
+      "__sendkey ctrl-alt-backspace" "__prompt" "cat /home/alice/.config/ristux/desktop.conf" "__prompt"
+      # A session starts with what its user has chosen, also when that is smaller.
+      "sed -i s/1600x1200/1024x768/ /home/alice/.config/ristux/desktop.conf"
+      "seat -f alice /bin/desktop /bin/settings screen" "__wait 5"
+      "__monitor screendump $SCRATCH/small.ppm" "__wait 0.5" "__sendkey ctrl-alt-backspace" "__prompt"
+      "stty size"
+    )
+    EXPECTS=("^size = .1600x1200@60.$" "^48 128$")
+    ;;
   settings)
     # The pages of the settings that change the whole computer, with the password of a user.
     # The pointer starts in the middle. QEMU loses what is left of moves over 600.
@@ -2042,6 +2109,17 @@ if [[ "$REBUILD" != "0" || ! -f "$ISO_IMAGE" || ! -f "$DISK_IMAGE" ]]; then
   make iso ISO_IMAGE="$ISO_IMAGE" DISK_IMAGE="$DISK_IMAGE"
 fi
 
+# Options for the kernel, for any scenario: a second ISO has them.
+if [[ -n "${BOOT_OPTIONS:-}" ]]; then
+  OPTIONS_ISO="${SERIAL_LOG%.*}-options.iso"
+  rm -f "$OPTIONS_ISO"
+  sed "s|\(multiboot2 .*\)|\1 $BOOT_OPTIONS|" iso/boot/grub/grub.cfg > "$OPTIONS_ISO.cfg"
+  xorriso -indev "$ISO_IMAGE" -outdev "$OPTIONS_ISO" -boot_image any replay \
+    -map "$OPTIONS_ISO.cfg" /boot/grub/grub.cfg > "$OPTIONS_ISO.log" 2>&1
+  rm -f "$OPTIONS_ISO.cfg" "$OPTIONS_ISO.log"
+  ISO_IMAGE="$OPTIONS_ISO"
+fi
+
 QEMU_ARGS=(-cdrom "$ISO_IMAGE")
 QEMU_ARGS+=($QEMU_FLAGS)
 if [[ -n "${DISK_LOG:-}" ]]; then
@@ -2261,6 +2339,10 @@ fi
 if [[ "$SCENARIO" == screen ]]; then
   scripts/check_screen.py "$SCRATCH/screen.ppm" 160 50
 fi
+if [[ "$SCENARIO" == sizes ]]; then
+  scripts/check_sizes.py 1280x800 "$SCRATCH/start.ppm" 1600x1200 "$SCRATCH/tried.ppm" \
+    1280x800 "$SCRATCH/back.ppm" 1600x1200 "$SCRATCH/kept.ppm" 1024x768 "$SCRATCH/small.ppm"
+fi
 if [[ "$SCENARIO" == "display" ]]; then
   scripts/check_picture.py "$SCRATCH"/{before,picture,other,again,after}.ppm
 fi
@@ -2290,4 +2372,5 @@ if [[ "$SCENARIO" == disks ]]; then
     "^fs_check: [0-9]* passed, 0 failed$"
 fi
 
+[[ -z "${OPTIONS_ISO:-}" ]] || rm -f "$OPTIONS_ISO"
 echo "ristux quick fixture '$SCENARIO' passed: $SERIAL_LOG${REBOOT_SERIAL_LOG:+ $REBOOT_SERIAL_LOG}"

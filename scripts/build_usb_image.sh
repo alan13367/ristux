@@ -28,13 +28,15 @@ insmod all_video
 set timeout=0
 menuentry "Ristux" {
   echo "Loading Ristux into memory..."
-  multiboot2 /ristux.elf ristux.mode=live
+  multiboot2 /ristux.elf ristux.mode=live @OPTIONS@
   # Only after the line above, which sets it as well.
   set gfxpayload=1920x1080x32,auto
   module2 /initrd.bin initrd
   module2 /root.pack rootdisk
 }
 CFG
+# More options for the kernel, for tests such as with `panic=10`.
+sed -i.old "s|@OPTIONS@|${BOOT_OPTIONS:-}|" "$work/grub.cfg"
 "$grub_mkimage" -O x86_64-efi -d "$efi_dir" -p /EFI/BOOT \
   -o "$work/BOOTX64.EFI" \
   part_gpt part_msdos fat multiboot2 all_video efi_gop video echo normal configfile test

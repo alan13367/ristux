@@ -111,6 +111,7 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     power::start();
     net::init();
     storage::init(&boot_info);
+    drivers::devices::start_screens();
     shell::init();
 
     println!(
@@ -137,6 +138,8 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     drivers::sdhci::watch();
     sound::start();
     drivers::input::start();
+    drivers::wireless::start();
+    drivers::watchdog::start();
     arch::x86_64::hardware_errors::start_watch();
     // An installed disk can have several versions of the system, and the boot loader chooses one.
     // If the disk is encrypted, a program from the boot files opens it first.

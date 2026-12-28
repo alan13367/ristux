@@ -75,8 +75,12 @@ impl PciDevice {
         }
     }
 
-    fn read(&self, offset: u8) -> u16 {
+    pub fn read(&self, offset: u8) -> u16 {
         read_config(self.bus, self.slot, self.func, offset)
+    }
+
+    pub fn read32(&self, offset: u8) -> u32 {
+        read_config32(self.bus, self.slot, self.func, offset)
     }
 
     fn write(&self, offset: u8, value: u16) {

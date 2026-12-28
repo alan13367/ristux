@@ -34,7 +34,12 @@ pub struct Screen {
 
 impl Screen {
     pub fn new(info: Option<&FramebufferInfo>) -> Self {
-        let (output, rows, columns) = match info.and_then(Surface::new) {
+        Self::on(info.and_then(Surface::new))
+    }
+
+    /// The same for a surface, or for the text of VGA without one.
+    pub fn on(surface: Option<Surface>) -> Self {
+        let (output, rows, columns) = match surface {
             Some(surface) => {
                 surface.clear();
                 let font = Font::for_screen(surface.width, surface.height);

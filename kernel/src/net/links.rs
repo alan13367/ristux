@@ -31,6 +31,11 @@ const MOST_NARROW: usize = 128;
 pub trait Card: Send {
     fn mac(&self) -> MacAddr;
 
+    /// Whether it has a radio instead of a cable. This decides about its name.
+    fn is_wireless(&self) -> bool {
+        false
+    }
+
     /// Whether there is a cable with something at its other end.
     fn has_link(&self) -> bool;
 
@@ -70,6 +75,8 @@ struct Search {
 pub struct Link {
     /// The number in the name of the card, which never changes.
     pub number: u32,
+    /// Its place among those without a cable, if it is one of them.
+    place: Option<u32>,
     pub interface: Interface,
     pub dhcp: dhcp::Client,
     /// Whether DHCP decides about IPv4, and not somebody here.
@@ -82,7 +89,10 @@ pub struct Link {
 
 impl Link {
     pub fn name(&self) -> String {
-        format!("eth{}", self.number)
+        match self.place {
+            Some(place) => format!("wlan{place}"),
+            None => format!("eth{}", self.number),
+        }
     }
 
     pub fn names(&self) -> &[NameServer] {
@@ -222,8 +232,13 @@ impl Links {
         }
         let is_used = |number: u32| self.list.iter().any(|link| link.number == number);
         let number = (0..).find(|number| !is_used(*number)).unwrap_or(0);
+        let place = card.is_wireless().then(|| {
+            let is_used = |place| self.list.iter().any(|link| link.place == Some(place));
+            (0..).find(|place| !is_used(*place)).unwrap_or(0)
+        });
         let link = Link {
             number,
+            place,
             interface: Interface::new(card, Link::index(number)),
             dhcp: dhcp::Client::new(),
             is_automatic: true,
@@ -509,10 +524,12 @@ impl Links {
             });
         }
         // The smallest wins: a card without a cable is the last choice, then the most exact way
-        // counts, answers go out where the question came in, and then the cost decides.
+        // counts, answers go out where the question came in, and then the cost decides. With the same
+        // cost, a cable is better than a radio.
         let rank = |link: &Link, prefix: u8, cost: u32| {
             let is_other = from.is_some_and(|from| !link.interface.has(from));
-            (!link.interface.is_up(), Reverse(prefix), is_other, cost)
+            let is_wireless = link.place.is_some();
+            (!link.interface.is_up(), Reverse(prefix), is_other, cost, is_wireless)
         };
         let near = self.list.iter().enumerate().flat_map(|(index, link)| {
             let interface = &link.interface;

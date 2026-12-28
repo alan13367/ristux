@@ -37,6 +37,8 @@ pub enum Rank {
     DiskDriver,
     /// What a sound card plays and records.
     Sound,
+    /// The size of the picture on the screen.
+    Screen,
     /// The two pipes of a USB disk, requests to a USB device, and commands to its controller.
     UsbDisk,
     UsbDevice,

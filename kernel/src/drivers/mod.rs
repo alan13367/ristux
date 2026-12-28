@@ -10,12 +10,15 @@ pub mod nvme;
 pub mod pci;
 pub mod ps2;
 pub mod rtl8168;
+pub mod screens;
 pub mod sdhci;
 pub mod serial;
 pub mod usb;
 pub mod vga;
 pub mod virtio_blk;
 pub mod virtio_net;
+pub mod watchdog;
+pub mod wireless;
 
 pub struct DriverInfo {
     pub name: &'static str,
