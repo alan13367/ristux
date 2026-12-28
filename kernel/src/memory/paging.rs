@@ -246,9 +246,18 @@ unsafe fn restrict_large(base: usize, len: usize, fixed: &Range<usize>) {
             }
             let p2 = next_table(p4, p3_entry).expect("mapped before");
             for (slot, p2_entry) in (*p2).entries.iter_mut().enumerate() {
-                *p2_entry |= nx_bit(false);
-                if touches(phys + slot * LARGE, LARGE) {
-                    split_p2_huge_page(p2_entry, false).expect("memory for page tables");
+                let start = phys + slot * LARGE;
+                if !touches(start, LARGE) {
+                    *p2_entry |= nx_bit(false);
+                    continue;
+                }
+                // This code runs in one of these pages, so it may never lose the right to.
+                split_p2_huge_page(p2_entry, false).expect("memory for page tables");
+                let p1 = next_table(p4, p2_entry).expect("split before");
+                for (page, entry) in (*p1).entries.iter_mut().enumerate() {
+                    if !fixed.contains(&(start + page * FRAME_SIZE)) {
+                        *entry |= nx_bit(false);
+                    }
                 }
             }
         }
@@ -383,6 +392,7 @@ pub fn forget_low_addresses() {
 
 /// Allocates a zeroed page table that is reachable through the boot identity map.
 unsafe fn boot_table_frame() -> *mut PageTable {
+    // Until the heap starts, all frames come from below 4 GiB.
     let frame = frame_allocator::allocate_frame().expect("no memory for the physical map");
     assert!(
         frame.start < BOOT_IDENTITY_LIMIT,
@@ -526,8 +536,8 @@ pub const fn phys_to_virt(phys: usize) -> usize {
     phys + PHYSMAP_BASE
 }
 
-/// Physical address of kernel memory: the kernel image (which includes the
-/// heap), the physical map, or the low identity map. Not for user or device
+/// Physical address of kernel memory: the kernel image, the physical map (which
+/// includes the heap), or the low identity map. Not for user or device
 /// mappings.
 ///
 /// Panics for kernel stacks. Their pages are anywhere in physical memory, so a device

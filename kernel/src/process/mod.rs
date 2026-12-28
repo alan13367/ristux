@@ -53,7 +53,7 @@ pub use limits::{Limit, LimitError, Resource, UNLIMITED, file_size_limit, limit,
 pub use memory::*;
 pub use record::{Record, add_connection};
 pub use report::*;
-pub use sandbox::{Holder, Sandbox, SandboxError};
+pub use sandbox::{Holder, Sandbox, SandboxError, sandbox_cpus};
 pub use scheduling::*;
 use signals::Pending;
 pub use signals::*;

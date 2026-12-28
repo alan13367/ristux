@@ -371,6 +371,7 @@ pub(super) fn sched_setaffinity(tid: i32, len: usize, mask: usize) -> Result<u64
     if !thread.is_own {
         return Err(EPERM);
     }
+    let cpus = cpus & process::sandbox_cpus(thread.handle.process());
     if cpus == 0 {
         return Err(EINVAL);
     }

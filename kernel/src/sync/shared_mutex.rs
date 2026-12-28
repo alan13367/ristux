@@ -168,12 +168,24 @@ pub fn self_test() -> bool {
     const THREADS: usize = 4;
     const ROUNDS: usize = 100;
     static PAIR: SharedMutex<(usize, usize)> = SharedMutex::new(Rank::Test, (0, 0));
-    static LOOKING: AtomicUsize = AtomicUsize::new(0);
+    /// How many have shared it at the same time.
     static MOST: AtomicUsize = AtomicUsize::new(0);
     static WRONG: AtomicUsize = AtomicUsize::new(0);
     static ENDED: AtomicUsize = AtomicUsize::new(0);
 
     extern "C" fn work(number: usize) {
+        // All that share it have it at the same time once, before anybody wants it alone.
+        if number.is_multiple_of(2) {
+            while MOST.load(Ordering::SeqCst) < THREADS / 2 {
+                sched::yield_now();
+            }
+        } else {
+            let _pair = PAIR.share();
+            MOST.fetch_add(1, Ordering::SeqCst);
+            while MOST.load(Ordering::SeqCst) < THREADS / 2 {
+                sched::yield_now();
+            }
+        }
         for _ in 0..ROUNDS {
             if number.is_multiple_of(2) {
                 let mut pair = PAIR.lock();
@@ -182,14 +194,11 @@ pub fn self_test() -> bool {
                 pair.1 += 1;
             } else {
                 let pair = PAIR.share();
-                let count = LOOKING.fetch_add(1, Ordering::SeqCst) + 1;
-                MOST.fetch_max(count, Ordering::SeqCst);
                 let first = pair.0;
                 sched::yield_now();
                 if first != pair.1 {
                     WRONG.fetch_add(1, Ordering::SeqCst);
                 }
-                LOOKING.fetch_sub(1, Ordering::SeqCst);
             }
             sched::yield_now();
         }
@@ -199,8 +208,10 @@ pub fn self_test() -> bool {
     let has_ended =
         sched::run_kernel_threads(work, THREADS, || ENDED.load(Ordering::SeqCst) == THREADS);
     let both = THREADS / 2 * ROUNDS;
-    has_ended
-        && WRONG.load(Ordering::SeqCst) == 0
-        && MOST.load(Ordering::SeqCst) > 1
-        && *PAIR.share() == (both, both)
+    let wrong = WRONG.load(Ordering::SeqCst);
+    let is_right = has_ended && wrong == 0 && *PAIR.share() == (both, both);
+    if !is_right {
+        crate::println!("Shared mutex: ended {}, {} half changes seen.", has_ended, wrong);
+    }
+    is_right
 }

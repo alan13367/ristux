@@ -453,7 +453,7 @@ The current Linux-like syscall surface is:
 | 451 | `ristux_thread_create` | Ristux-specific thread creation; see above. |
 | 452 | `fchmodat2` | `fchmodat` with `AT_SYMLINK_NOFOLLOW`, which gives `EOPNOTSUPP` for a link, and `AT_EMPTY_PATH`. |
 | 4096 | `sandbox_create` | See "Sandboxes", also for the next ones. |
-| 4097 | `sandbox_limit` | Limits memory, disk, threads, or the network. |
+| 4097 | `sandbox_limit` | Limits memory, disk, threads, the network, or the CPUs. |
 | 4098 | `sandbox_allow` | Says what the programs may do with a file or directory. |
 | 4099 | `sandbox_replace` | Puts another file or directory in the place of one. |
 | 4100 | `sandbox_enter` | Puts the caller inside. |
@@ -785,7 +785,8 @@ their numbers are far above those of Linux. Programs normally use the command `s
   ended. **When the last descriptor is closed, all programs inside get `SIGKILL`**, so the
   one that made it has to stay outside: it forks, and the child enters.
 - `sandbox_limit(fd, what, value)` sets the most memory (1) and additional space on disks (2)
-  in bytes, or the most threads (3). With 4 and the value 0 there is no network.
+  in bytes, or the most threads (3). With 4 and the value 0 there is no network. With 5, the value has a bit for
+  each CPU that may be used by those who enter from then on. `sched_setaffinity` cannot add others.
 - `sandbox_allow(fd, dirfd, path, rights, flags)` says what the programs may do with a file or
   directory and everything below: read (1), write (2), and run (4), or nothing (0), in which
   case it does not exist for them. The nearest rule counts. A path that does not exist can be

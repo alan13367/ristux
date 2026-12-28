@@ -28,6 +28,8 @@ pub struct Sandbox {
     /// No process or thread can be added.
     is_over: AtomicBool,
     thread_limit: AtomicU64,
+    /// On which CPUs its threads may run, as bits.
+    cpus: AtomicU64,
     most_threads: AtomicU64,
     /// Nanoseconds on a CPU of the processes that have ended.
     ended_runtime: AtomicU64,
@@ -68,6 +70,21 @@ impl Sandbox {
     pub(super) fn chain(&self) -> impl Iterator<Item = &Self> {
         core::iter::successors(Some(self), |inner| inner.outer.as_deref())
     }
+
+    /// Those of these CPUs that a thread inside may use, or all that it may use if there are none.
+    fn limited(&self, cpus: u64) -> u64 {
+        let allowed = self.allowed_cpus();
+        match cpus & allowed & sched::online_cpus() {
+            0 => allowed,
+            both => both,
+        }
+    }
+
+    /// The CPUs that this one and those around it allow.
+    fn allowed_cpus(&self) -> u64 {
+        let levels = self.chain().map(|level| level.cpus.load(Relaxed));
+        levels.fold(u64::MAX, |all, cpus| all & cpus)
+    }
 }
 
 /// Takes the lock of the file system, so it must not be dropped under a lock.
@@ -102,6 +119,7 @@ impl Holder {
             is_entered: AtomicBool::new(false),
             is_over: AtomicBool::new(false),
             thread_limit: AtomicU64::new(UNLIMITED),
+            cpus: AtomicU64::new(u64::MAX),
             most_threads: AtomicU64::new(0),
             ended_runtime: AtomicU64::new(0),
             record: record::Slot::new(None),
@@ -126,6 +144,18 @@ impl Holder {
         self.0.thread_limit.store(limit, Relaxed);
     }
 
+    /// Sets the CPUs for those who enter from now on. Returns whether one of them is online, and
+    /// allowed for the sandboxes around this one.
+    pub fn set_cpus(&self, cpus: u64) -> bool {
+        let outer = self.0.outer.as_ref();
+        let outer = outer.map_or(u64::MAX, |outer| outer.allowed_cpus());
+        let is_possible = cpus & outer & sched::online_cpus() != 0;
+        if is_possible {
+            self.0.cpus.store(cpus, Relaxed);
+        }
+        is_possible
+    }
+
     /// Gives those who enter from now on another root.
     pub fn set_root(&self, directory: File) {
         let _old = self.0.root.lock().replace(directory);
@@ -135,16 +165,21 @@ impl Holder {
     pub fn enter(&self) -> Result<(), SandboxError> {
         let id = self.id()?;
         let pid = super::current_pid().ok_or(SandboxError::NotOutside)?;
-        let old = with_table(|table| {
+        let (old, threads) = with_table(|table| {
             let count = table.get(pid).map_or(0, |process| process.threads.len());
             table.check_room(&self.0, count as u64)?;
             self.0.is_entered.store(true, Relaxed);
             let process = table.get_mut(pid).ok_or(SandboxError::NotOutside)?;
             process.credentials.sandbox = Some(id);
+            let threads = process.threads.iter().filter_map(|it| it.handle.clone());
+            let threads: Vec<_> = threads.collect();
             // A setuid program could still have the rights of its owner.
-            Ok(process.sandbox.replace(Arc::clone(&self.0)))
+            Ok((process.sandbox.replace(Arc::clone(&self.0)), threads))
         })?;
         drop(old);
+        for thread in threads {
+            sched::set_allowed_cpus(&thread, self.0.limited(sched::allowed_cpus(&thread)));
+        }
         if let Some(memory) = sched::current().and_then(sched::Thread::memory) {
             memory.join(id.place());
         }
@@ -200,6 +235,13 @@ impl Holder {
             runtime: running + self.0.ended_runtime.load(Relaxed),
         }
     }
+}
+
+/// The CPUs that the sandbox of a process allows, as bits.
+pub fn sandbox_cpus(pid: super::Pid) -> u64 {
+    let sandbox = with_table(|table| table.get(pid)?.sandbox.clone());
+    // It may be the last one that holds it, so this comes after the lock.
+    sandbox.map_or(u64::MAX, |sandbox| sandbox.allowed_cpus())
 }
 
 /// Whether programs were inside, or can never be, and none is any more.

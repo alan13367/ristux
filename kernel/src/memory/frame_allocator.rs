@@ -5,6 +5,9 @@ pub const FRAME_SIZE: usize = 4096;
 pub(crate) const MAX_PHYSICAL_MEMORY: usize = 64 * 1024 * 1024 * 1024;
 const MAX_FRAMES: usize = MAX_PHYSICAL_MEMORY / FRAME_SIZE;
 const BITMAP_WORDS: usize = MAX_FRAMES / 64;
+/// Every device can reach the frames before this one, and the heap has only such: those below 4 GiB.
+pub const LOW_FRAMES: usize = (4 << 30) / FRAME_SIZE;
+const LOW_WORDS: usize = LOW_FRAMES / 64;
 
 unsafe extern "C" {
     static __kernel_start: u8;
@@ -21,6 +24,7 @@ pub struct Frame {
 #[derive(Clone, Copy)]
 pub struct Stats {
     pub total_frames: usize,
+    /// Without those that only the heap can have.
     pub free_frames: usize,
 }
 
@@ -29,8 +33,16 @@ struct FrameAllocator {
     max_frame: usize,
     total_frames: usize,
     free_frames: usize,
-    /// No free frame exists in a word before this one.
-    first_free_word: usize,
+    /// Those of them below 4 GiB.
+    free_low: usize,
+    /// How many of these are meant for the heap, with those that it has taken since. 0 until it
+    /// has started.
+    reserve: usize,
+    /// How many the heap has now, and how many it had when it started.
+    heap: usize,
+    first_heap: usize,
+    /// No free frame exists in a word before the first one, nor between `LOW_WORDS` and the second.
+    first_free_words: [usize; 2],
     initialized: bool,
 }
 
@@ -42,7 +54,11 @@ impl FrameAllocator {
             max_frame: 0,
             total_frames: 0,
             free_frames: 0,
-            first_free_word: 0,
+            free_low: 0,
+            reserve: 0,
+            heap: 0,
+            first_heap: 0,
+            first_free_words: [0, LOW_WORDS],
             initialized: false,
         }
     }
@@ -52,6 +68,7 @@ impl FrameAllocator {
         self.max_frame = 0;
         self.total_frames = 0;
         self.free_frames = 0;
+        self.free_low = 0;
 
         if let Some(memory_map) = boot_info.memory_map() {
             for entry in memory_map {
@@ -102,26 +119,70 @@ impl FrameAllocator {
             return None;
         }
 
-        let max_word = words_for_frames(self.max_frame).min(BITMAP_WORDS);
-        for word_index in self.first_free_word..max_word {
-            if self.bitmap[word_index] == u64::MAX {
-                continue;
-            }
-            self.first_free_word = word_index;
-
-            let bit = (!self.bitmap[word_index]).trailing_zeros() as usize;
-            let index = word_index * 64 + bit;
-            if index >= self.max_frame {
-                return None;
-            }
-
-            self.set_used(index);
-            return Some(Frame {
-                start: index * FRAME_SIZE,
-            });
+        // Low ones are left for the heap as long as there are others. Before it starts, the
+        // physical map does not exist yet, and only low ones can be used.
+        if self.reserve > 0
+            && let Some(frame) = self.allocate_in(1)
+        {
+            return Some(frame);
         }
+        if self.free_low <= self.kept() {
+            return None;
+        }
+        self.allocate_in(0)
+    }
 
-        None
+    /// How many free frames only the heap can have. What it takes comes from its reserve first, so
+    /// that programs do not lose memory when it grows. The last part of the reserve always stays
+    /// free for it: when the heap needs that, others have to make room.
+    fn kept(&self) -> usize {
+        const LAST: usize = 4;
+        let taken = self.heap.saturating_sub(self.first_heap);
+        self.reserve.saturating_sub(taken).max(self.reserve / LAST)
+    }
+
+    /// Takes the first free frame below 4 GiB (0) or above (1).
+    fn allocate_in(&mut self, half: usize) -> Option<Frame> {
+        let end = [LOW_WORDS, BITMAP_WORDS][half].min(words_for_frames(self.max_frame));
+        let start = self.first_free_words[half];
+        let Some(word) = (start..end).find(|word| self.bitmap[*word] != u64::MAX) else {
+            self.first_free_words[half] = end.max(start);
+            return None;
+        };
+        self.first_free_words[half] = word;
+        let index = word * 64 + self.bitmap[word].trailing_ones() as usize;
+        self.set_used(index);
+        Some(Frame {
+            start: index * FRAME_SIZE,
+        })
+    }
+
+    /// Takes frames below 4 GiB that follow each other, those with the highest addresses. Others
+    /// are taken from the lowest one on, so both rarely mix.
+    fn take_block(&mut self, order: usize) -> Option<usize> {
+        let count = 1 << order;
+        let end = LOW_FRAMES.min(self.max_frame) / 64;
+        let first = if order >= 6 {
+            let words = count / 64;
+            (0..end / words)
+                .rev()
+                .map(|block| block * words)
+                .find(|word| self.bitmap[*word..word + words].iter().all(|bits| *bits == 0))
+                .map(|word| word * 64)
+        } else {
+            let mask = (1 << count) - 1;
+            (0..end).rev().find_map(|word| {
+                let bits = self.bitmap[word];
+                let fits = |bit: &usize| bits >> bit & mask == 0;
+                let bit = (0..64).step_by(count).rev().find(fits)?;
+                Some(word * 64 + bit)
+            })
+        }?;
+        for index in first..first + count {
+            self.set_used(index);
+        }
+        self.heap += count;
+        Some(first)
     }
 
     fn allocate_highest(&mut self) -> Option<Frame> {
@@ -144,7 +205,18 @@ impl FrameAllocator {
     fn stats(&self) -> Stats {
         Stats {
             total_frames: self.total_frames,
-            free_frames: self.free_frames,
+            free_frames: self.free_frames - self.free_low.min(self.kept()),
+        }
+    }
+
+    /// Notes that a frame has become free.
+    fn count_free(&mut self, index: usize) {
+        let word = index / 64;
+        let half = usize::from(index >= LOW_FRAMES);
+        self.first_free_words[half] = self.first_free_words[half].min(word);
+        self.free_frames += 1;
+        if index < LOW_FRAMES {
+            self.free_low += 1;
         }
     }
 
@@ -172,7 +244,10 @@ impl FrameAllocator {
         let mask = 1u64 << bit;
         if word < BITMAP_WORDS && self.bitmap[word] & mask == 0 {
             self.bitmap[word] |= mask;
-            self.free_frames = self.free_frames.saturating_sub(1);
+            self.free_frames -= 1;
+            if index < LOW_FRAMES {
+                self.free_low -= 1;
+            }
         }
     }
 
@@ -182,9 +257,8 @@ impl FrameAllocator {
         let mask = 1u64 << bit;
         if word < BITMAP_WORDS && self.bitmap[word] & mask != 0 {
             self.bitmap[word] &= !mask;
-            self.first_free_word = self.first_free_word.min(word);
             self.total_frames += 1;
-            self.free_frames += 1;
+            self.count_free(index);
         }
     }
 
@@ -194,8 +268,7 @@ impl FrameAllocator {
         let mask = 1u64 << bit;
         if word < BITMAP_WORDS && self.bitmap[word] & mask != 0 {
             self.bitmap[word] &= !mask;
-            self.first_free_word = self.first_free_word.min(word);
-            self.free_frames += 1;
+            self.count_free(index);
         }
     }
 }
@@ -233,6 +306,42 @@ pub fn allocate_highest_frame() -> Option<Frame> {
     let frame = FRAME_ALLOCATOR.lock().allocate_highest()?;
     super::refcount::set(frame.start, 1);
     Some(frame)
+}
+
+/// Takes a power of two of frames below 4 GiB that follow each other, for the heap. The number of
+/// the first one is a multiple of how many there are. It can take from the reserve.
+///
+/// Nothing makes room for it, because the heap can be needed with any lock held. But those
+/// who want single frames find none before the reserve is full again, and they make room.
+pub fn take_block(order: usize) -> Option<usize> {
+    FRAME_ALLOCATOR.lock().take_block(order)
+}
+
+/// Gives back what came from `take_block`, or a part of it.
+pub fn free_block(first: usize, order: usize) {
+    let mut allocator = FRAME_ALLOCATOR.lock();
+    for index in first..first + (1 << order) {
+        allocator.set_free(index);
+    }
+    allocator.heap -= 1 << order;
+}
+
+/// How many frames there can be below 4 GiB.
+pub fn low_frames() -> usize {
+    FRAME_ALLOCATOR.lock().max_frame.min(LOW_FRAMES)
+}
+
+/// Keeps some of the frames for the heap from now on, and says how many.
+pub fn keep_reserve() -> usize {
+    const SHARE: usize = 16;
+    const LEAST: usize = (32 << 20) / FRAME_SIZE;
+    const MOST: usize = (512 << 20) / FRAME_SIZE;
+
+    let mut allocator = FRAME_ALLOCATOR.lock();
+    let wanted = (allocator.total_frames / SHARE).clamp(LEAST, MOST);
+    allocator.first_heap = allocator.heap;
+    allocator.reserve = wanted.min(allocator.free_low / 4).max(1);
+    allocator.reserve
 }
 
 /// End of the highest usable physical memory.

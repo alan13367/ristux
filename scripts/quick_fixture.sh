@@ -479,6 +479,14 @@ case "$SCENARIO" in
       "^176444$"
     )
     ;;
+  load)
+    # Many programs at once that use the processor, files, memory, and the network. Set the seconds with
+    # RISTUX_LOAD_SECONDS; an hour or more finds what grows slowly.
+    seconds="${RISTUX_LOAD_SECONDS:-60}"
+    TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-$((seconds + 300))}"
+    COMMANDS=("load_check $seconds" "__expect load.sh: " "__prompt")
+    EXPECTS=("^load.sh: [0-9]* s, 0 failed$")
+    ;;
   music)
     # The player, first without a window, and then in one. check_tone.py listens to it.
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.6}"

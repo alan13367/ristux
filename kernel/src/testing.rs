@@ -102,10 +102,8 @@ fn run() {
     crate::println!("Console self-test passed.");
 
     crate::println!(
-        "Memory manager stats: {} free frames, heap {:#x}..{:#x}, {} used / {} free bytes",
+        "Memory manager stats: {} free frames, heap {} used / {} free bytes",
         stats.frames.free_frames,
-        stats.heap.start,
-        stats.heap.end,
         stats.heap.used_bytes,
         stats.heap.free_bytes
     );

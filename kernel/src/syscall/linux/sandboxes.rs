@@ -18,6 +18,7 @@ const LIMIT_DISK: u32 = 2;
 const LIMIT_THREADS: u32 = 3;
 /// Only 0 is possible: no network except among the programs inside.
 const LIMIT_NETWORK: u32 = 4;
+const LIMIT_CPUS: u32 = 5;
 
 fn errno(err: SandboxError) -> i64 {
     match err {
@@ -51,6 +52,7 @@ pub(super) fn limit(fd: usize, what: u32, value: u64) -> Result<u64, i64> {
         LIMIT_DISK => id.set_disk_limit(value),
         LIMIT_THREADS => holder.set_thread_limit(value),
         LIMIT_NETWORK if value == 0 => id.set_offline(),
+        LIMIT_CPUS if holder.set_cpus(value) => {}
         _ => return Err(EINVAL),
     }
     Ok(0)

@@ -249,8 +249,8 @@ first three.
 | Area | Limit |
 | --- | --- |
 | Processors | At most 64. All devices interrupt the first one. |
-| Memory | At most 64 GiB. At most 4 GiB of files stay in memory. No swap, and no large pages for programs. |
-| Kernel heap | 512 MiB that are always taken. The system stops when it is full. They are part of the kernel image, which must fit in one free range of low memory. |
+| Memory | At most 64 GiB. Files stay in memory as long as nobody else needs it. No swap, and no large pages for programs. |
+| Kernel heap | It starts with 16 MiB and grows in pieces of 2 MiB, as far as there is free memory below 4 GiB, and gives them back when they are empty. A sixteenth of the memory, from 32 to 512 MiB, is kept free for it: programs and files do not get that. The system stops when nothing is left. |
 | Locks | The process table and the file system have one lock each. Programs that only read files share that one, but whoever writes, creates, or deletes has it alone. |
 | Security | The kernel and our own programs are always at the same address; only what they use is at random ones. Threads on the same core can watch each other, and the microcode is the one that the firmware has loaded. |
 | Rights | A process is root or it is not: no capabilities, ACLs, extended attributes, or `/etc/gshadow`. |

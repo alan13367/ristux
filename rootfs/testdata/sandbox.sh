@@ -27,6 +27,9 @@ sandbox run sh -c 'kill -9 $$'; is "signal" $? 137
 sandbox run no-such-command 2>/dev/null; is "not found" $? 127
 sandbox run /etc/passwd 2>/dev/null; is "not a program" $? 126
 sandbox run --memory x true 2>/dev/null; is "bad size" $? 125
+is "two processors" "$(sandbox run --cpus 2 nproc)" 2
+is "as many as there are" "$(sandbox run --cpus 999 nproc)" "$(nproc)"
+sandbox run --cpus 0 true 2>/dev/null; is "no processors" $? 125
 sandbox run --read /none true 2>/dev/null; is "missing path" $? 125
 sandbox run 2>/dev/null; is "no command" $? 125
 is "own /tmp" "$(sandbox run sh -c 'pwd; ls -A /tmp; echo x > /tmp/x; cat /tmp/x')" "/tmp

@@ -34,6 +34,7 @@ file /bin/python_check testdata/python.py
 file /bin/cargo_tests testdata/cargo_tests.sh
 file /bin/documentation_check testdata/documentation.sh
 file /bin/models_check testdata/models.sh
+file /bin/load_check testdata/load.sh
 file /bin/requests_check testdata/requests.sh
 file /bin/tmux_check testdata/tmux.sh
 file /bin/services_check testdata/services.sh

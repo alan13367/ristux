@@ -54,6 +54,7 @@ const ALL: u32 = READ | WRITE | RUN;
 const MEMORY: u32 = 1;
 const DISK: u32 = 2;
 const THREADS: u32 = 3;
+const CPUS: u32 = 5;
 const NETWORK: u32 = 4;
 
 const SIGKILL: u8 = 9;
@@ -916,6 +917,55 @@ fn try_connect_v6(ip: [u8; 16], port: u16) -> isize {
     let result = unsafe { sys::syscall3(sys::NR_CONNECT, socket as usize, place, address.len()) };
     let _ = sys::close(socket as i32);
     result
+}
+
+/// The CPUs that the current thread may use, as bits.
+fn own_cpus() -> u64 {
+    let mut mask = [0; 8];
+    let _ = sys::sched_getaffinity(0, &mut mask);
+    u64::from_le_bytes(mask)
+}
+
+fn check_cpus(checks: &mut Checks) {
+    let all = own_cpus();
+    if all.count_ones() < 2 {
+        return;
+    }
+    let first = all & all.wrapping_neg();
+    let second = (all & !first) & (all & !first).wrapping_neg();
+    let sandbox = usual();
+    checks.is("no CPU", sys::sandbox_limit(sandbox, CPUS, 0), EINVAL);
+    let offline = 1 << 63;
+    if all & offline == 0 {
+        checks.is("one that is not there", sys::sandbox_limit(sandbox, CPUS, offline), EINVAL);
+    }
+    checks.is("one CPU", sys::sandbox_limit(sandbox, CPUS, first), 0);
+    checks.in_child("processors", |checks| {
+        let _ = sys::sandbox_enter(sandbox);
+        checks.that("only this CPU is left", own_cpus() == first);
+        checks.is("another one", sys::sched_setaffinity(0, second), EINVAL);
+        checks.is("all of them", sys::sched_setaffinity(0, all), 0);
+        checks.that("are still one", own_cpus() == first);
+        let child = wait(spawn(|| i32::from(own_cpus() != first)), 0).1;
+        checks.is("a child has the same", child as isize, exited(0) as isize);
+        let inner = create();
+        checks.is("more inside", sys::sandbox_limit(inner, CPUS, second), EINVAL);
+        let _ = sys::close(inner);
+    });
+    let _ = sys::close(sandbox);
+    // Whoever may only use others before gets those of the sandbox.
+    let sandbox = usual();
+    let _ = sys::sandbox_limit(sandbox, CPUS, first);
+    let status = wait(
+        spawn(|| {
+            let _ = sys::sched_setaffinity(0, second);
+            i32::from(sys::sandbox_enter(sandbox) != 0 || own_cpus() != first)
+        }),
+        0,
+    );
+    checks.is("moved to it", status.1 as isize, exited(0) as isize);
+    let _ = sys::close(sandbox);
+    checks.that("nothing changed outside", own_cpus() == all);
 }
 
 fn check_network(checks: &mut Checks) {
@@ -1997,6 +2047,7 @@ fn main(args: &[&[u8]]) -> i32 {
     check_processes(&mut checks);
     check_end(&mut checks);
     check_limits(&mut checks);
+    check_cpus(&mut checks);
     check_network(&mut checks);
     check_ports(&mut checks);
     check_terminals(&mut checks);

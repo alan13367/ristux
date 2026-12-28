@@ -18,14 +18,14 @@ use alloc::{
 use core::ops::Range;
 
 use super::{
-    frame_allocator::{self, FRAME_SIZE, Frame},
+    frame_allocator::{self, FRAME_SIZE, Frame, MAX_PHYSICAL_MEMORY},
     page::Page,
     paging::PagingError,
 };
 use crate::sync::spinlock::SpinLock;
 
-/// Each page takes about 80 bytes of the kernel's heap, so there is a limit.
-const MAX_PAGES: usize = 1 << 20;
+/// Each page takes about 80 bytes of the kernel's heap. With 64 GiB, that is about 1.3 GiB.
+const MAX_PAGES: usize = MAX_PHYSICAL_MEMORY / FRAME_SIZE;
 const CHUNK: usize = 1024;
 /// So many pages are looked at before others may take the lock.
 const STEP: usize = 128;
