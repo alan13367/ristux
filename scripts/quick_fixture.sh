@@ -1200,7 +1200,8 @@ case "$SCENARIO" in
       "__monitor mouse_move 360 -169" "__wait 0.3" "__click 1 1" "__wait 1"
       "__text bob" "__sendkey tab" "__text second2" "__sendkey tab" "__text second2"
       "__sendkey tab" "__sendkey spc" "__sendkey tab" "__sendkey ret" "__wait 2"
-      "wrong" "__wait 4" "first1" "__wait 5" "__sendkey ctrl-alt-backspace" "__prompt"
+      # Three commands run one after the other then, and the end of the session would stop them.
+      "wrong" "__wait 4" "first1" "__wait 12" "__sendkey ctrl-alt-backspace" "__prompt"
       # The network: an address by hand.
       "seat -f alice /bin/desktop /bin/settings network" "__wait 5"
       "__monitor mouse_move 345 -231" "__wait 0.3" "__click 1 1" "__wait 1"

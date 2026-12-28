@@ -32,7 +32,8 @@ sys.dont_write_bytecode = True
 from check_install import FIRMWARE, Computer, Failed, unlock
 
 IS_ENCRYPTED = os.environ.get("RISTUX_ENCRYPTED") == "1"
-PROMPT = r"(^|\n)[^\n]*# $"
+# The kernel can say something about the network after it.
+PROMPT = r"(^|\n)[^\n]*# (\n*Network: [^\n]*\n*)*$"
 
 
 def archive(files):
