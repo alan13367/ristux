@@ -14,12 +14,10 @@ mod boot_config;
 mod config;
 mod console;
 mod drivers;
-mod dynamic_linker;
 mod entropy;
 mod firmware;
 mod fs;
 mod initrd;
-mod ipc;
 mod last_words;
 mod log;
 mod memory;
@@ -31,7 +29,6 @@ mod power;
 mod process;
 mod sched;
 mod security;
-mod shell;
 mod signal;
 mod smp;
 mod sound;
@@ -100,10 +97,8 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     firmware::init(&boot_info);
     last_words::show();
     fs::init(&initrd);
-    dynamic_linker::init();
     userspace::init();
     process::init();
-    ipc::init();
     security::init();
     tty::init();
     // Drivers ask for their interrupts.
@@ -112,7 +107,6 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     net::init();
     storage::init(&boot_info);
     drivers::devices::start_screens();
-    shell::init();
 
     println!(
         "Initial timer tick count: {}",

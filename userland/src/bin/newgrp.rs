@@ -66,7 +66,11 @@ fn main(args: &[&[u8]]) -> i32 {
         eprint(HELP);
         return 1;
     }
-    let command: Vec<&[u8]> = rest.filter(|word| *word != b"-c").collect();
+    let mut command: Vec<&[u8]> = rest.collect();
+    // Only the first one belongs to `sg`, and others to the command.
+    if command.first() == Some(&&b"-c"[..]) {
+        command.remove(0);
+    }
     let command = command.join(&b' ');
     if name != b"sg" && !command.is_empty() {
         eprint(HELP);

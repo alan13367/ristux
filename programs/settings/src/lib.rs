@@ -515,7 +515,7 @@ mod tests {
                 .any(|it| line.starts_with(it))
         });
         let settings = Settings::parse(&lines.join("\n"));
-        assert_eq!(settings.values().count(), 32);
+        assert_eq!(settings.values().count(), 33);
         let mut desktop = Desktop::default();
         desktop.apply(&settings);
         assert_eq!(desktop, Desktop::default());

@@ -793,13 +793,44 @@ case "$SCENARIO" in
       "__sendkey ret"
       "cat /tmp/editcheck.txt"
       "which vi"
+      # Tabs stay tabs, and the end of a long line can be reached and changed.
+      "printf 'all:\\n%0300d\\n' 7 > /tmp/longcheck.txt"
+      "vi /tmp/longcheck.txt"
+      "__text jA8"
+      "__sendkey esc"
+      "__text O"
+      "__sendkey tab"
+      "__text x"
+      "__sendkey esc"
+      "__text :wq"
+      "__sendkey ret"
+      "od -An -c /tmp/longcheck.txt | head -1"
+      "tail -c 4 /tmp/longcheck.txt"
+      # What cannot be read must not be replaced.
+      "vi /tmp"
+      # Neither may a full disk cost the old contents.
+      "mkdir /root/small && cd /root/small && printf '%04090d\\n' 7 > file"
+      "cksum < file > /tmp/before"
+      "sandbox run -w . -d 1 -- vi file"
+      "__text A0123456789"
+      "__sendkey esc"
+      "__text :wq"
+      "__sendkey ret"
+      "__text :q!"
+      "__sendkey ret"
+      "cksum < file | cmp - /tmp/before && echo contents kept"
+      "cd; rm -r small"
     )
     EXPECTS=(
       "^alpha$"
       "^beta$"
       "^gamma$"
       "^/bin/vi$"
-      "^/bin/vi$"
+      "a   l   l   :  .n  .t   x  .n"
+      "^078$"
+      "^vi: cannot read /tmp: error 21$"
+      "write failed"
+      "^contents kept$"
     )
     ;;
   editor-arrows)
@@ -1427,15 +1458,6 @@ case "$SCENARIO" in
       "^after ctrlz$"
     )
     ;;
-  udp)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
-    COMMANDS=(
-      "udp 127.0.0.1 9000 ristux"
-    )
-    EXPECTS=(
-      "^udp recv: ristux$"
-    )
-    ;;
   pkg)
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
     COMMANDS=(
@@ -1493,12 +1515,22 @@ case "$SCENARIO" in
       "ar x libtiny.a"
       "cat foo.o"
       "cat bar.o"
+      "echo more > a_rather_long_name_of_an_object.o"
+      "ar r libtiny.a a_rather_long_name_of_an_object.o && ranlib libtiny.a"
+      "ar t libtiny.a | wc -l"
+      "ar p libtiny.a a_rather_long_name_of_an_object.o"
+      # A damaged archive is left alone.
+      "head -c 100 libtiny.a > broken.a; ar r broken.a foo.o; wc -c < broken.a"
     )
     EXPECTS=(
       "^foo.o$"
       "^bar.o$"
       "^objone$"
       "^objtwo$"
+      "^3$"
+      "^more$"
+      "^ar: broken.a: file format not recognized$"
+      "^100$"
     )
     ;;
   pkgconf)
@@ -1560,9 +1592,9 @@ case "$SCENARIO" in
       "__prompt"
       "ristux-ld --self-test-archive"
       "__prompt"
-      "rust_host_probe"
+      "toolchain_check files"
       "__prompt"
-      "__expect rust_host_probe: done"
+      "__expect toolchain.sh: "
       "pkg verify rustc cargo ristux-ld rust-std-libs rust-ristux-overlays"
       "__prompt"
       "__expect rust-ristux-overlays: all "
@@ -1581,27 +1613,7 @@ case "$SCENARIO" in
       "^ristux-ld 0\\.3\\.0-bootstrap$"
       "^ristux-ld: self-test linked static ELF64 ET_EXEC$"
       "^ristux-ld: self-test linked archive/rlib input$"
-      "^rust_host_probe: toolchain files ok$"
-      "^rust_host_probe: manifest ok$"
-      "^rust_host_probe: target spec ok$"
-      "^rust_host_probe: package index ok$"
-      "^rust_host_probe: environment ok$"
-      "^rust_host_probe: fd flags ok$"
-      "^rust_host_probe: file io ok$"
-      "^rust_host_probe: std syscalls ok$"
-      "^rust_host_probe: cargo fs syscalls ok$"
-      "^rust_host_probe: process signal syscalls ok$"
-      "^rust_host_probe: tls syscalls ok$"
-      "^rust_host_probe: host runtime syscalls ok$"
-      "^rust_host_probe: host platform syscalls ok$"
-      "^rust_host_probe: dir traversal ok$"
-      "^rust_host_probe: sysroot libs ok$"
-      "^rust_host_probe: process capture ok$"
-      "^rust_host_probe: memory map ok$"
-      "^rust_host_probe: clocks ok$"
-      "^rust_host_probe: exit group threads ok$"
-      "^rust_host_probe: synchronization ok$"
-      "^rust_host_probe: done$"
+      "^toolchain.sh: [0-9]* passed, 0 failed$"
       "^rustc: all [0-9]* files are right$"
       "^cargo: all [0-9]* files are right$"
       "^ristux-ld: all [0-9]* files are right$"
@@ -1639,14 +1651,11 @@ case "$SCENARIO" in
     TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-2200}"
     EXPECT_TIMEOUT="${RISTUX_QUICK_EXPECT_TIMEOUT:-1900}"
     COMMANDS=(
-      "rustc_metadata_probe --hosted"
-      "__expect rustc_metadata_probe: hosted binary run ok"
+      "toolchain_check hosted"
+      "__expect toolchain.sh: "
     )
     EXPECTS=(
-      "^rustc_metadata_probe: hosted source ready$"
-      "^rustc_metadata_probe: hosted status 0$"
-      "^rustc_metadata_probe: hosted binary-bytes [1-9][0-9]*$"
-      "^rustc_metadata_probe: hosted binary run ok$"
+      "^toolchain.sh: [0-9]* passed, 0 failed$"
     )
     ;;
   rust-thread-codegen)
@@ -1654,14 +1663,11 @@ case "$SCENARIO" in
     TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-2200}"
     EXPECT_TIMEOUT="${RISTUX_QUICK_EXPECT_TIMEOUT:-1900}"
     COMMANDS=(
-      "rustc_metadata_probe --thread-codegen"
-      "__expect rustc_metadata_probe: thread codegen ok"
+      "toolchain_check threads"
+      "__expect toolchain.sh: "
     )
     EXPECTS=(
-      "^rustc_metadata_probe: thread codegen source ready$"
-      "^rustc_metadata_probe: thread codegen status 0$"
-      "^rustc_metadata_probe: thread codegen object-bytes [1-9][0-9]*$"
-      "^rustc_metadata_probe: thread codegen ok$"
+      "^toolchain.sh: [0-9]* passed, 0 failed$"
     )
     ;;
   cargo-std)
@@ -1851,16 +1857,6 @@ case "$SCENARIO" in
       "^built-from-source$"
     )
     ;;
-  loopback)
-    COMMANDS=("ping -c 1 127.0.0.1" "loopback_check")
-    EXPECTS=(
-      "^64 bytes from 127.0.0.1"
-      "^1 packets transmitted, 1 received, 0% packet loss"
-      "loopback_check: server received"
-      "loopback_check: client received"
-      "loopback_check: done"
-    )
-    ;;
   command)
     shift
     if [[ $# -eq 0 ]]; then
@@ -1876,7 +1872,7 @@ case "$SCENARIO" in
     fi
     ;;
   *)
-    echo "unknown scenario '$SCENARIO' (try boot, toolchain, rust-std, make, pkgconf, loopback, or command)" >&2
+    echo "unknown scenario '$SCENARIO' (try boot, toolchain, rust-std, make, pkgconf, or command)" >&2
     exit 2
     ;;
 esac

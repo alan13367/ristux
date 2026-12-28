@@ -65,7 +65,6 @@ pub enum Event {
     Screen,
     /// A mutex, by its address, was given back.
     Mutex(usize),
-    #[allow(dead_code)]
     Test(usize),
 }
 

@@ -29,7 +29,7 @@ rustdoc --version || exit 1
 ristux-ld --self-test || exit 1
 ristux-ld --self-test-archive || exit 1
 ristux-ld --self-test-shared || exit 1
-HOME=/root rust_host_probe || exit 1
+toolchain_check files || exit 1
 HOME=/root cargo new /tmp/cargo-smoke || exit 1
 cat /tmp/cargo-smoke/Cargo.toml
 pkg files rust-std-libs
@@ -48,7 +48,6 @@ if [ "$1" = q ]; then
     exit 0
 fi
 check_local_git
-HOME=/root rustc_metadata_probe --direct || exit 1
-HOME=/root rustc_metadata_probe --hosted || exit 1
+toolchain_check direct hosted || exit 1
 pkg info rustc cargo rust-std-libs
 echo toolchain-smoke: done

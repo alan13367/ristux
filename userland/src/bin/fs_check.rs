@@ -17,7 +17,7 @@ use alloc::{
     vec::Vec,
 };
 use core::ptr;
-use ristux_userland::{checks::memory_info, installer_support::cstr, sys};
+use ristux_userland::{checks::memory_info, installer_support::{cstr, write_all}, sys};
 
 const EPERM: isize = -1;
 const ENOENT: isize = -2;
@@ -122,16 +122,6 @@ fn try_open(path: &str, flags: i32) -> isize {
 
 fn seek(fd: i32, offset: i64, from: usize) -> isize {
     sys::lseek(fd, offset as usize, from)
-}
-
-fn write_all(fd: i32, mut bytes: &[u8]) -> bool {
-    while !bytes.is_empty() {
-        match sys::write(fd, bytes) {
-            count if count > 0 => bytes = &bytes[count as usize..],
-            _ => return false,
-        }
-    }
-    true
 }
 
 fn read_all(path: &str) -> Vec<u8> {

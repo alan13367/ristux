@@ -68,7 +68,6 @@ fn open(words: &[String], service: Service) -> Result<(Git, bool)> {
             "--no-strict" => is_strict = false,
             "--stateless-rpc" => {}
             "--advertise-refs" | "--http-backend-info-refs" => advertises = true,
-            "--self-test" => {}
             word if word.starts_with("--timeout=") => {}
             word if word.starts_with('-') && place.is_none() => {
                 return fatal(format!("unknown option '{word}'"));
@@ -290,20 +289,6 @@ impl Wanted {
 pub fn upload(words: &[String]) -> Result {
     let _steady = Steady::new();
     let (git, _) = open(words, Service::Upload)?;
-    if words.iter().any(|word| word == "--self-test") {
-        // The checks of the system look whether a pack can be made.
-        let refs = all_references(&git)?;
-        let wants: Vec<ObjectId> = refs.iter().map(|one| one.1).collect();
-        let objects = git.objects_between(&wants, &[])?;
-        let mut pack = Vec::new();
-        git.write_pack(objects, &mut pack, &Meter::new(false))?;
-        println!(
-            "git-upload-pack-self-test-ok refs={} bytes={}",
-            refs.len(),
-            pack.len()
-        );
-        return Ok(());
-    }
     let mut input = BufReader::with_capacity(1 << 16, io::stdin());
     let mut output = io::BufWriter::with_capacity(1 << 16, io::stdout());
     let protocol = std::env::var("GIT_PROTOCOL").unwrap_or_default();

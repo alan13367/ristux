@@ -357,11 +357,6 @@ pub fn stats() -> Stats {
     FRAME_ALLOCATOR.lock().stats()
 }
 
-#[allow(dead_code)]
-pub fn reserve_range(start: usize, end: usize) {
-    FRAME_ALLOCATOR.lock().mark_range(start, end, true);
-}
-
 pub fn self_test() {
     let before = stats();
     let frame = allocate_frame().expect("physical frame allocation failed");

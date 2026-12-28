@@ -1,5 +1,6 @@
 //! Tools for objects, programs, and libraries, which are one program with several names.
 
+mod ar;
 mod change;
 mod dump;
 mod elf;
@@ -13,7 +14,7 @@ use std::{
     env, fs,
     io::{self, BufRead},
     path::{Path, PathBuf},
-    process::{Command, ExitCode},
+    process::ExitCode,
 };
 
 use ristux_programs::{
@@ -26,12 +27,13 @@ pub type Outcome = Result<u8, (u8, String)>;
 
 const COMMANDS: &[(&str, fn() -> Outcome)] = &[
     ("addr2line", lines::addr2line),
+    ("ar", ar::ar),
     ("c++filt", filt),
     ("ldd", ldd),
     ("nm", nm::nm),
     ("objcopy", change::objcopy),
     ("objdump", dump::objdump),
-    ("ranlib", ranlib),
+    ("ranlib", ar::ranlib),
     ("readelf", readelf::readelf),
     ("size", nm::size),
     ("strip", change::strip),
@@ -81,23 +83,6 @@ fn main() -> ExitCode {
             ExitCode::from(status)
         }
     }
-}
-
-fn ranlib() -> Outcome {
-    let mut files = args::all();
-    files.retain(|it| !it.starts_with(b"-") || it == b"--help");
-    if files.is_empty() || files[0] == b"--help" {
-        println!("Usage: ranlib ARCHIVE...\nMake a new index for archives, the same as `ar s`.");
-        return Ok(u8::from(files.is_empty()));
-    }
-    for file in &files {
-        let status = Command::new("ar").arg("s").arg(path(file)).status();
-        let status = status.map_err(|err| (1, format!("ar: {}", describe(&err))))?;
-        if !status.success() {
-            return Ok(1);
-        }
-    }
-    Ok(0)
 }
 
 const FILT_HELP: &str = "\

@@ -117,7 +117,8 @@ files, the network, and signals.
 `scripts/quick_fixture.sh <name>` boots the image and runs one check. The
 toolchain checks are `cargo-tests`, `toolchain`, `rust-std`, `rust-native-std`,
 `rust-thread-codegen`, `cargo-local`, `cargo-std`, `cargo-path`, and `cargo-workspace`.
-`cargo-tests` has `cargo test`, `cargo doc`, panics, and assembly.
+`cargo-tests` has `cargo test`, `cargo doc`, panics, and assembly. `toolchain_check` looks whether
+all files of the compiler are there, and compiles small programs with `direct`, `hosted`, and `threads`.
 
 Inside the OS, `tc` runs the full toolchain test, `tcp` tests procedural
 macros, `tcg` tests Cargo with a local Git dependency and one over SSH, and

@@ -142,7 +142,6 @@ impl fmt::Display for PagingError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeviceMemory {
     /// Registers: every access reaches the device, in order.
-    #[allow(dead_code)]
     Uncached,
     /// Framebuffers: writes may be batched, reads are slow.
     WriteCombining,

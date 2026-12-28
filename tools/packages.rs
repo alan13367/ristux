@@ -49,16 +49,12 @@ pub struct Package {
 
 /// The package of a file that no manifest names.
 fn usual_package(path: &str) -> &'static str {
-    const TESTS: [&str; 10] = [
+    const TESTS: [&str; 6] = [
         "power_cut_work",
         "tc",
-        "tcf",
         "tcp",
         "tcg",
         "tcgs",
-        "sig_demo",
-        "rust_host_probe",
-        "rustc_metadata_probe",
         "rust_std_probe",
     ];
     let name = path.rsplit('/').next().unwrap_or(path);

@@ -21,11 +21,9 @@ pub const NR_MSYNC: usize = 26;
 pub const NR_BRK: usize = 12;
 pub const NR_RT_SIGACTION: usize = 13;
 pub const NR_RT_SIGPROCMASK: usize = 14;
-pub const NR_RT_SIGRETURN: usize = 15;
 pub const NR_IOCTL: usize = 16;
 pub const NR_PREAD64: usize = 17;
 pub const NR_PWRITE64: usize = 18;
-pub const NR_READV: usize = 19;
 pub const NR_WRITEV: usize = 20;
 pub const NR_ACCESS: usize = 21;
 pub const NR_PIPE: usize = 22;
@@ -52,7 +50,6 @@ pub const NR_EXECVE: usize = 59;
 pub const NR_EXIT: usize = 60;
 pub const NR_WAIT4: usize = 61;
 pub const NR_KILL: usize = 62;
-pub const NR_UNAME: usize = 63;
 pub const NR_FCNTL: usize = 72;
 pub const NR_FSYNC: usize = 74;
 pub const NR_TRUNCATE: usize = 76;
@@ -71,16 +68,9 @@ pub const NR_FCHMOD: usize = 91;
 pub const NR_CHOWN: usize = 92;
 pub const NR_FCHOWN: usize = 93;
 pub const NR_UMASK: usize = 95;
-pub const NR_GETTIMEOFDAY: usize = 96;
-pub const NR_GETRLIMIT: usize = 97;
-pub const NR_GETRUSAGE: usize = 98;
-pub const NR_SYSINFO: usize = 99;
 pub const NR_TIMES: usize = 100;
 pub const NR_STATFS: usize = 137;
-pub const NR_FSTATFS: usize = 138;
 pub const NR_PRCTL: usize = 157;
-pub const NR_ARCH_PRCTL: usize = 158;
-pub const NR_SETRLIMIT: usize = 160;
 pub const NR_MOUNT: usize = 165;
 pub const NR_UMOUNT2: usize = 166;
 pub const NR_FLOCK: usize = 73;
@@ -90,36 +80,20 @@ pub const NR_TIME: usize = 201;
 pub const NR_FUTEX: usize = 202;
 pub const NR_SCHED_GETAFFINITY: usize = 204;
 pub const NR_GETDENTS64: usize = 217;
-pub const NR_SET_TID_ADDRESS: usize = 218;
-pub const NR_FADVISE64: usize = 221;
 pub const NR_CLOCK_GETTIME: usize = 228;
 pub const NR_CLOCK_GETRES: usize = 229;
 pub const NR_EXIT_GROUP: usize = 231;
 pub const NR_OPENAT: usize = 257;
 pub const NR_MKDIRAT: usize = 258;
-pub const NR_FCHOWNAT: usize = 260;
-pub const NR_NEWFSTATAT: usize = 262;
-pub const NR_UNLINKAT: usize = 263;
-pub const NR_RENAMEAT: usize = 264;
-pub const NR_LINKAT: usize = 265;
-pub const NR_SYMLINKAT: usize = 266;
-pub const NR_READLINKAT: usize = 267;
-pub const NR_FCHMODAT: usize = 268;
-pub const NR_FACCESSAT: usize = 269;
-pub const NR_SET_ROBUST_LIST: usize = 273;
-pub const NR_GET_ROBUST_LIST: usize = 274;
 pub const NR_UTIMENSAT: usize = 280;
-pub const NR_DUP3: usize = 292;
 pub const NR_PIPE2: usize = 293;
 pub const NR_PRLIMIT64: usize = 302;
 pub const NR_GETCPU: usize = 309;
-pub const NR_RENAMEAT2: usize = 316;
 pub const NR_GETRANDOM: usize = 318;
 pub const NR_COPY_FILE_RANGE: usize = 326;
 pub const NR_SENDFILE: usize = 40;
 pub const NR_CHROOT: usize = 161;
 pub const NR_FALLOCATE: usize = 285;
-pub const NR_STATX: usize = 332;
 pub const NR_RISTUX_THREAD_CREATE: usize = 451;
 pub const NR_SANDBOX_CREATE: usize = 4096;
 pub const NR_SANDBOX_LIMIT: usize = 4097;
@@ -158,10 +132,8 @@ pub const NR_EVENTFD2: usize = 290;
 pub const NR_MREMAP: usize = 25;
 pub const NR_SETTIMEOFDAY: usize = 164;
 pub const NR_CLOCK_SETTIME: usize = 227;
-pub const NR_INOTIFY_INIT: usize = 253;
 pub const NR_INOTIFY_ADD_WATCH: usize = 254;
 pub const NR_INOTIFY_RM_WATCH: usize = 255;
-pub const NR_SIGNALFD: usize = 282;
 pub const NR_SIGNALFD4: usize = 289;
 pub const NR_INOTIFY_INIT1: usize = 294;
 pub const NR_PREADV: usize = 295;
@@ -170,7 +142,6 @@ pub const NR_MEMFD_CREATE: usize = 319;
 pub const NR_PREADV2: usize = 327;
 pub const NR_PWRITEV2: usize = 328;
 pub const NR_CLOSE_RANGE: usize = 436;
-pub const NR_FACCESSAT2: usize = 439;
 pub const NR_EPOLL_CREATE1: usize = 291;
 pub const NR_PAUSE: usize = 34;
 pub const NR_GETITIMER: usize = 36;
@@ -222,68 +193,12 @@ pub const LINUX_REBOOT_CMD_HALT: usize = 0xcdef_0123;
 pub const LINUX_REBOOT_CMD_POWER_OFF: usize = 0x4321_fedc;
 
 pub const AF_INET: i32 = 2;
-pub const SOCK_STREAM: i32 = 1;
 pub const SOCK_DGRAM: i32 = 2;
-pub const SOL_SOCKET: i32 = 1;
-pub const SO_REUSEADDR: i32 = 2;
-pub const SO_ERROR: i32 = 4;
-pub const SO_RCVTIMEO: i32 = 20;
-pub const SO_SNDTIMEO: i32 = 21;
-pub const IPPROTO_TCP: i32 = 6;
-pub const TCP_NODELAY: i32 = 1;
 pub const O_RDONLY: i32 = 0;
 pub const O_WRONLY: i32 = 1;
 pub const O_RDWR: i32 = 2;
 pub const O_NONBLOCK: i32 = 0o4000;
-pub const O_CLOEXEC: i32 = 0o2000000;
-pub const F_OK: i32 = 0;
-pub const X_OK: i32 = 1;
-pub const W_OK: i32 = 2;
-pub const R_OK: i32 = 4;
-pub const AT_FDCWD: i32 = -100;
-pub const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
-pub const AT_EACCESS: i32 = 0x200;
-pub const AT_REMOVEDIR: i32 = 0x200;
-pub const AT_SYMLINK_FOLLOW: i32 = 0x400;
-pub const AT_NO_AUTOMOUNT: i32 = 0x800;
-pub const AT_EMPTY_PATH: i32 = 0x1000;
-pub const STATX_BASIC_STATS: u32 = 0x0000_07ff;
-pub const RLIMIT_CORE: i32 = 4;
-pub const RLIMIT_NOFILE: i32 = 7;
-pub const RUSAGE_SELF: i32 = 0;
-pub const RUSAGE_CHILDREN: i32 = -1;
-pub const RUSAGE_THREAD: i32 = 1;
-pub const PROT_READ: i32 = 0x1;
-pub const PROT_WRITE: i32 = 0x2;
-pub const MAP_PRIVATE: i32 = 0x02;
-pub const MAP_ANONYMOUS: i32 = 0x20;
-pub const MADV_NORMAL: i32 = 0;
-pub const MADV_RANDOM: i32 = 1;
-pub const MADV_SEQUENTIAL: i32 = 2;
-pub const MADV_WILLNEED: i32 = 3;
-pub const MADV_DONTNEED: i32 = 4;
-pub const POSIX_FADV_NORMAL: i32 = 0;
-pub const POSIX_FADV_DONTNEED: i32 = 4;
-pub const F_GETFD: i32 = 1;
-pub const F_SETFD: i32 = 2;
-pub const F_GETFL: i32 = 3;
-pub const F_SETFL: i32 = 4;
-pub const FD_CLOEXEC: i32 = 1;
-pub const MSG_DONTWAIT: i32 = 0x40;
 pub const POLLIN: i16 = 0x001;
-pub const CLOCK_REALTIME: i32 = 0;
-pub const CLOCK_MONOTONIC: i32 = 1;
-pub const FUTEX_WAIT: i32 = 0;
-pub const FUTEX_WAKE: i32 = 1;
-pub const FUTEX_PRIVATE_FLAG: i32 = 128;
-pub const SIG_BLOCK: i32 = 0;
-pub const SIG_UNBLOCK: i32 = 1;
-pub const SIG_SETMASK: i32 = 2;
-pub const ARCH_SET_GS: i32 = 0x1001;
-pub const ARCH_SET_FS: i32 = 0x1002;
-pub const ARCH_GET_FS: i32 = 0x1003;
-pub const ARCH_GET_GS: i32 = 0x1004;
-pub const RENAME_NOREPLACE: u32 = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -340,26 +255,6 @@ pub struct Tms {
     pub stime: i64,
     pub cutime: i64,
     pub cstime: i64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct SysInfo {
-    /// In seconds.
-    pub uptime: i64,
-    /// Over 1, 5, and 15 minutes, as fractions of 65536.
-    pub loads: [u64; 3],
-    /// Memory, in units of `mem_unit` bytes.
-    pub total_ram: u64,
-    pub free_ram: u64,
-    pub shared_ram: u64,
-    pub buffer_ram: u64,
-    pub total_swap: u64,
-    pub free_swap: u64,
-    pub threads: u16,
-    pub total_high: u64,
-    pub free_high: u64,
-    pub mem_unit: u32,
 }
 
 #[repr(C)]
@@ -606,33 +501,6 @@ pub fn lstat(path: *const u8, buf: *mut u8) -> isize {
 }
 
 #[inline]
-pub fn newfstatat(dirfd: i32, path: *const u8, buf: *mut u8, flags: i32) -> isize {
-    unsafe {
-        syscall4(
-            NR_NEWFSTATAT,
-            dirfd as usize,
-            path as usize,
-            buf as usize,
-            flags as usize,
-        )
-    }
-}
-
-#[inline]
-pub fn statx(dirfd: i32, path: *const u8, flags: i32, mask: u32, buf: *mut u8) -> isize {
-    unsafe {
-        syscall5(
-            NR_STATX,
-            dirfd as usize,
-            path as usize,
-            flags as usize,
-            mask as usize,
-            buf as usize,
-        )
-    }
-}
-
-#[inline]
 pub fn lseek(fd: i32, offset: usize, whence: usize) -> isize {
     unsafe { syscall3(NR_LSEEK, fd as usize, offset, whence) }
 }
@@ -709,18 +577,6 @@ pub fn copy_file_range(
 }
 
 #[inline]
-pub fn readv(fd: i32, iovecs: &mut [Iovec]) -> isize {
-    unsafe {
-        syscall3(
-            NR_READV,
-            fd as usize,
-            iovecs.as_mut_ptr() as usize,
-            iovecs.len(),
-        )
-    }
-}
-
-#[inline]
 pub fn writev(fd: i32, iovecs: &[Iovec]) -> isize {
     unsafe {
         syscall3(
@@ -735,19 +591,6 @@ pub fn writev(fd: i32, iovecs: &[Iovec]) -> isize {
 #[inline]
 pub fn access(path: *const u8, mode: i32) -> isize {
     unsafe { syscall2(NR_ACCESS, path as usize, mode as usize) }
-}
-
-#[inline]
-pub fn faccessat(dirfd: i32, path: *const u8, mode: i32, flags: i32) -> isize {
-    unsafe {
-        syscall4(
-            NR_FACCESSAT2,
-            dirfd as usize,
-            path as usize,
-            mode as usize,
-            flags as usize,
-        )
-    }
 }
 
 #[inline]
@@ -776,19 +619,6 @@ pub fn madvise(addr: usize, len: usize, advice: i32) -> isize {
 }
 
 #[inline]
-pub fn posix_fadvise(fd: i32, offset: i64, len: usize, advice: i32) -> isize {
-    unsafe {
-        syscall4(
-            NR_FADVISE64,
-            fd as usize,
-            offset as usize,
-            len,
-            advice as usize,
-        )
-    }
-}
-
-#[inline]
 pub fn msync(addr: usize, len: usize, flags: i32) -> isize {
     unsafe { syscall3(NR_MSYNC, addr, len, flags as usize) }
 }
@@ -801,11 +631,6 @@ pub fn munmap(addr: usize, len: usize) -> isize {
 #[inline]
 pub fn dup(fd: i32) -> isize {
     unsafe { syscall1(NR_DUP, fd as usize) }
-}
-
-#[inline]
-pub fn dup3(oldfd: i32, newfd: i32, flags: i32) -> isize {
-    unsafe { syscall3(NR_DUP3, oldfd as usize, newfd as usize, flags as usize) }
 }
 
 #[inline]
@@ -953,21 +778,6 @@ pub fn time() -> isize {
 }
 
 #[inline]
-pub fn gettimeofday(tv: *mut Timeval) -> isize {
-    unsafe { syscall2(NR_GETTIMEOFDAY, tv as usize, 0) }
-}
-
-#[inline]
-pub fn getrusage(who: i32, usage: *mut Rusage) -> isize {
-    unsafe { syscall2(NR_GETRUSAGE, who as usize, usage as usize) }
-}
-
-#[inline]
-pub fn sysinfo(info: *mut SysInfo) -> isize {
-    unsafe { syscall1(NR_SYSINFO, info as usize) }
-}
-
-#[inline]
 pub fn times(buf: *mut Tms) -> isize {
     unsafe { syscall1(NR_TIMES, buf as usize) }
 }
@@ -1057,16 +867,6 @@ pub fn ftruncate(fd: i32, len: i64) -> isize {
 }
 
 #[inline]
-pub fn getrlimit(resource: i32, rlim: *mut Rlimit) -> isize {
-    unsafe { syscall2(NR_GETRLIMIT, resource as usize, rlim as usize) }
-}
-
-#[inline]
-pub fn setrlimit(resource: i32, rlim: *const Rlimit) -> isize {
-    unsafe { syscall2(NR_SETRLIMIT, resource as usize, rlim as usize) }
-}
-
-#[inline]
 pub fn prlimit64(
     pid: isize,
     resource: i32,
@@ -1085,16 +885,6 @@ pub fn prlimit64(
 }
 
 #[inline]
-pub fn arch_prctl(code: i32, addr: usize) -> isize {
-    unsafe { syscall2(NR_ARCH_PRCTL, code as usize, addr) }
-}
-
-#[inline]
-pub fn set_tid_address(tidptr: *mut i32) -> isize {
-    unsafe { syscall1(NR_SET_TID_ADDRESS, tidptr as usize) }
-}
-
-#[inline]
 pub fn ristux_thread_create(
     entry: usize,
     arg: usize,
@@ -1110,23 +900,6 @@ pub fn ristux_thread_create(
             child_stack,
             tls,
             clear_child_tid as usize,
-        )
-    }
-}
-
-#[inline]
-pub fn set_robust_list(head: usize, len: usize) -> isize {
-    unsafe { syscall2(NR_SET_ROBUST_LIST, head, len) }
-}
-
-#[inline]
-pub fn get_robust_list(pid: isize, head: *mut usize, len: *mut usize) -> isize {
-    unsafe {
-        syscall3(
-            NR_GET_ROBUST_LIST,
-            pid as usize,
-            head as usize,
-            len as usize,
         )
     }
 }
@@ -1179,61 +952,8 @@ pub fn rename(old_path: *const u8, new_path: *const u8) -> isize {
 }
 
 #[inline]
-pub fn renameat(old_dirfd: i32, old_path: *const u8, new_dirfd: i32, new_path: *const u8) -> isize {
-    unsafe {
-        syscall4(
-            NR_RENAMEAT,
-            old_dirfd as usize,
-            old_path as usize,
-            new_dirfd as usize,
-            new_path as usize,
-        )
-    }
-}
-
-#[inline]
-pub fn renameat2(
-    old_dirfd: i32,
-    old_path: *const u8,
-    new_dirfd: i32,
-    new_path: *const u8,
-    flags: u32,
-) -> isize {
-    unsafe {
-        syscall5(
-            NR_RENAMEAT2,
-            old_dirfd as usize,
-            old_path as usize,
-            new_dirfd as usize,
-            new_path as usize,
-            flags as usize,
-        )
-    }
-}
-
-#[inline]
 pub fn link(old_path: *const u8, new_path: *const u8) -> isize {
     unsafe { syscall2(NR_LINK, old_path as usize, new_path as usize) }
-}
-
-#[inline]
-pub fn linkat(
-    old_dirfd: i32,
-    old_path: *const u8,
-    new_dirfd: i32,
-    new_path: *const u8,
-    flags: i32,
-) -> isize {
-    unsafe {
-        syscall5(
-            NR_LINKAT,
-            old_dirfd as usize,
-            old_path as usize,
-            new_dirfd as usize,
-            new_path as usize,
-            flags as usize,
-        )
-    }
 }
 
 #[inline]
@@ -1242,25 +962,8 @@ pub fn unlink(path: *const u8) -> isize {
 }
 
 #[inline]
-pub fn unlinkat(dirfd: i32, path: *const u8, flags: i32) -> isize {
-    unsafe { syscall3(NR_UNLINKAT, dirfd as usize, path as usize, flags as usize) }
-}
-
-#[inline]
 pub fn symlink(target: *const u8, link_path: *const u8) -> isize {
     unsafe { syscall2(NR_SYMLINK, target as usize, link_path as usize) }
-}
-
-#[inline]
-pub fn symlinkat(target: *const u8, dirfd: i32, link_path: *const u8) -> isize {
-    unsafe {
-        syscall3(
-            NR_SYMLINKAT,
-            target as usize,
-            dirfd as usize,
-            link_path as usize,
-        )
-    }
 }
 
 #[inline]
@@ -1268,19 +971,6 @@ pub fn readlink(path: *const u8, buf: &mut [u8]) -> isize {
     unsafe {
         syscall3(
             NR_READLINK,
-            path as usize,
-            buf.as_mut_ptr() as usize,
-            buf.len(),
-        )
-    }
-}
-
-#[inline]
-pub fn readlinkat(dirfd: i32, path: *const u8, buf: &mut [u8]) -> isize {
-    unsafe {
-        syscall4(
-            NR_READLINKAT,
-            dirfd as usize,
             path as usize,
             buf.as_mut_ptr() as usize,
             buf.len(),
@@ -1299,11 +989,6 @@ pub fn fchmod(fd: i32, mode: u32) -> isize {
 }
 
 #[inline]
-pub fn fchmodat(dirfd: i32, path: *const u8, mode: u32) -> isize {
-    unsafe { syscall3(NR_FCHMODAT, dirfd as usize, path as usize, mode as usize) }
-}
-
-#[inline]
 pub fn chown(path: *const u8, uid: u32, gid: u32) -> isize {
     unsafe { syscall3(NR_CHOWN, path as usize, uid as usize, gid as usize) }
 }
@@ -1311,20 +996,6 @@ pub fn chown(path: *const u8, uid: u32, gid: u32) -> isize {
 #[inline]
 pub fn fchown(fd: i32, uid: u32, gid: u32) -> isize {
     unsafe { syscall3(NR_FCHOWN, fd as usize, uid as usize, gid as usize) }
-}
-
-#[inline]
-pub fn fchownat(dirfd: i32, path: *const u8, uid: u32, gid: u32, flags: i32) -> isize {
-    unsafe {
-        syscall5(
-            NR_FCHOWNAT,
-            dirfd as usize,
-            path as usize,
-            uid as usize,
-            gid as usize,
-            flags as usize,
-        )
-    }
 }
 
 #[inline]
@@ -1352,11 +1023,6 @@ pub fn getdents64(fd: i32, buf: &mut [u8]) -> isize {
 #[inline]
 pub fn statfs(path: *const u8, buf: *mut StatFs) -> isize {
     unsafe { syscall2(NR_STATFS, path as usize, buf as usize) }
-}
-
-#[inline]
-pub fn fstatfs(fd: i32, buf: *mut StatFs) -> isize {
-    unsafe { syscall2(NR_FSTATFS, fd as usize, buf as usize) }
 }
 
 #[inline]
@@ -1415,11 +1081,6 @@ pub fn flock(fd: i32, operation: i32) -> isize {
 #[inline]
 pub fn fchdir(fd: i32) -> isize {
     unsafe { syscall1(NR_FCHDIR, fd as usize) }
-}
-
-#[inline]
-pub fn uname(buf: *mut UtsName) -> isize {
-    unsafe { syscall1(NR_UNAME, buf as usize) }
 }
 
 #[inline]

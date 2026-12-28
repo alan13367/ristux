@@ -11,18 +11,6 @@ path = "src/lib.rs"
 name = "init"
 path = "src/bin/init.rs"
 
-[[bin]]
-name = "sh"
-path = "src/bin/sh.rs"
-
-[[bin]]
-name = "cat"
-path = "src/bin/cat.rs"
-
-[[bin]]
-name = "echo"
-path = "src/bin/echo.rs"
-
 [profile.dev]
 panic = "abort"
 opt-level = 1

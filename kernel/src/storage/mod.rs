@@ -3,7 +3,6 @@ mod cache;
 pub mod encrypted;
 pub mod packed;
 pub mod partitions;
-pub mod ramdisk;
 
 use crate::time::uptime_millis;
 
@@ -13,8 +12,6 @@ pub fn init(boot_info: &crate::multiboot::BootInfo) {
     crate::drivers::usb::init();
     block::init(boot_info);
     crate::fs::refresh_block_devices();
-    ramdisk::init();
-    ramdisk::self_test();
     wait_for_root();
     crate::fs::mount_root();
 }
@@ -28,8 +25,4 @@ fn wait_for_root() {
             break;
         }
     }
-}
-
-pub fn stats() -> ramdisk::StorageStats {
-    ramdisk::stats()
 }

@@ -36,7 +36,6 @@ impl ScancodeBuffer {
         self.len += 1;
     }
 
-    #[allow(dead_code)]
     fn pop(&mut self) -> Option<u8> {
         if self.len == 0 {
             return None;
@@ -83,7 +82,6 @@ pub fn receive(scancode: u8) {
     }
 }
 
-#[allow(dead_code)]
 pub fn pop_scancode() -> Option<u8> {
     SCANCODES.lock().pop()
 }

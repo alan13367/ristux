@@ -331,15 +331,6 @@ pub fn load_console_settings() {
     }
 }
 
-pub fn valid_username(bytes: &[u8]) -> bool {
-    if bytes.is_empty() || bytes.len() > 31 || bytes[0] == b'-' {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
-}
-
 pub fn path_with_name(prefix: &[u8], name: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(prefix.len() + 1 + name.len());
     out.extend_from_slice(prefix);
@@ -350,7 +341,7 @@ pub fn path_with_name(prefix: &[u8], name: &[u8]) -> Vec<u8> {
     out
 }
 
-fn read_u32(buf: &[u8], offset: usize) -> u32 {
+pub fn read_u32(buf: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([
         buf[offset],
         buf[offset + 1],

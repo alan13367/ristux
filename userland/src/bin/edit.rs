@@ -6,12 +6,17 @@ extern crate ristux_userland;
 
 use alloc::string::ToString;
 use alloc::vec::Vec;
-use ristux_userland::sys;
+use ristux_userland::{
+    installer_support::{
+        O_CREAT, O_RDONLY, O_WRONLY, SEEK_END, SEEK_SET, cstr, read_u32, write_all,
+    },
+    sys,
+};
 
-const O_RDONLY: i32 = 0;
-const O_WRONLY: i32 = 1;
-const O_CREAT: i32 = 0o100;
-const O_TRUNC: i32 = 0o1000;
+const ENOENT: isize = -2;
+const ENOSPC: isize = -28;
+/// How many columns a tab takes at most.
+const TAB: usize = 4;
 
 const TCGETS: usize = 0x5401;
 const TCSETS: usize = 0x5402;
@@ -96,6 +101,8 @@ struct Editor {
     cy: usize,
     desired_col: usize,
     row_offset: usize,
+    /// The first column on the screen.
+    column_offset: usize,
     rows: usize,
     cols: usize,
     mode: Mode,
@@ -115,6 +122,7 @@ impl Editor {
             cy: 0,
             desired_col: 0,
             row_offset: 0,
+            column_offset: 0,
             rows: 24,
             cols: 80,
             mode: Mode::Normal,
@@ -252,12 +260,7 @@ impl Editor {
                 self.cx = self.current_line_len();
                 self.desired_col = self.cx;
             }
-            Key::Byte(byte) if byte == b'\t' => {
-                for _ in 0..4 {
-                    self.insert_char(' ');
-                }
-            }
-            Key::Byte(byte) if (0x20..=0x7e).contains(&byte) => self.insert_char(byte.into()),
+            Key::Byte(byte @ (b'\t' | 0x20..=0x7e)) => self.insert_char(byte.into()),
             Key::Char(character) => self.insert_char(character),
             _ => {}
         }
@@ -479,7 +482,7 @@ impl Editor {
             let _ = write_all(1, b"\x1b[2K");
             let file_row = self.row_offset + screen_row;
             if file_row < self.lines.len() {
-                write_characters(&self.lines[file_row], self.cols);
+                write_characters(&self.lines[file_row], self.column_offset, self.cols);
             } else {
                 let _ = write_all(1, b"\x1b[34m~\x1b[0m");
             }
@@ -495,6 +498,21 @@ impl Editor {
         } else if self.cy >= self.row_offset + text_rows {
             self.row_offset = self.cy.saturating_sub(text_rows - 1);
         }
+        let column = self.cursor_column();
+        if column < self.column_offset {
+            self.column_offset = column;
+        } else if column >= self.column_offset + self.cols {
+            self.column_offset = column - (self.cols - 1);
+        }
+    }
+
+    /// The column of the cursor in its line, where some characters take more than one.
+    fn cursor_column(&self) -> usize {
+        let line = self.lines.get(self.cy).map_or(&[][..], Vec::as_slice);
+        let before = &line[..self.cx.min(line.len())];
+        before
+            .iter()
+            .fold(0, |column, character| column + width_at(*character, column))
     }
 
     fn draw_bottom_line(&self) {
@@ -540,29 +558,11 @@ impl Editor {
             Mode::Command => move_cursor(self.rows, self.command.len().saturating_add(2)),
             _ => {
                 let row = self.cy.saturating_sub(self.row_offset).saturating_add(1);
-                let col = self.cx.min(self.cols.saturating_sub(1)).saturating_add(1);
+                let col = self.cursor_column() - self.column_offset + 1;
                 move_cursor(row.min(self.rows.saturating_sub(1).max(1)), col);
             }
         }
     }
-}
-
-fn cstr(s: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len() + 1);
-    out.extend_from_slice(s);
-    out.push(0);
-    out
-}
-
-fn write_all(fd: i32, mut bytes: &[u8]) -> bool {
-    while !bytes.is_empty() {
-        let n = sys::write(fd, bytes);
-        if n <= 0 {
-            return false;
-        }
-        bytes = &bytes[n as usize..];
-    }
-    true
 }
 
 struct Input {
@@ -723,28 +723,33 @@ fn decode_csi_tilde_key(seq: &[u8]) -> Key {
     }
 }
 
-fn load_file(path: &[u8]) -> Vec<Vec<char>> {
+/// The lines of a file, or none if it does not exist yet. A file that cannot be read is an
+/// error, because saving would replace what is in it.
+fn load_file(path: &[u8]) -> Result<Vec<Vec<char>>, isize> {
     let fd = sys::open(cstr(path).as_ptr(), O_RDONLY, 0);
+    if fd == ENOENT {
+        return Ok(Vec::new());
+    }
     if fd < 0 {
-        return Vec::new();
+        return Err(fd);
     }
-
     let mut data = Vec::new();
-    let mut buf = [0u8; 256];
-    loop {
-        let n = sys::read(fd as i32, &mut buf);
-        if n <= 0 {
-            break;
+    let mut buf = [0u8; 4096];
+    let end = loop {
+        match sys::read(fd as i32, &mut buf) {
+            len @ 1.. => data.extend_from_slice(&buf[..len as usize]),
+            end => break end,
         }
-        data.extend_from_slice(&buf[..n as usize]);
-    }
+    };
     let _ = sys::close(fd as i32);
-
-    let text = data.strip_suffix(b"\n").unwrap_or(&data);
-    if data.is_empty() {
-        return Vec::new();
+    if end < 0 {
+        return Err(end);
     }
-    text.split(|byte| *byte == b'\n').map(decode).collect()
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let text = data.strip_suffix(b"\n").unwrap_or(&data);
+    Ok(text.split(|byte| *byte == b'\n').map(decode).collect())
 }
 
 /// First of 256 characters without a meaning, which stand for the bytes of a file
@@ -776,43 +781,63 @@ fn save_file(path: &[u8], lines: &[Vec<char>]) -> bool {
         encode(line, &mut data);
         data.push(b'\n');
     }
-    let fd = sys::open(cstr(path).as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o644) as i32;
+    let fd = sys::open(cstr(path).as_ptr(), O_WRONLY | O_CREAT, 0o644) as i32;
     if fd < 0 {
         return false;
     }
-    let saved = write_all(fd, &data) && sys::fsync(fd) >= 0;
+    let saved = replace_contents(fd, &data) && sys::fsync(fd) >= 0;
     sys::close(fd) >= 0 && saved
 }
 
-fn write_display_line(line: &[u8], width: usize) {
-    write_characters(&decode(line), width);
+/// Gets the space for all of the new contents first, so that a full disk keeps the old ones.
+fn replace_contents(fd: i32, data: &[u8]) -> bool {
+    let len = data.len() as i64;
+    let old_len = sys::lseek(fd, 0, SEEK_END);
+    if old_len >= 0 && sys::lseek(fd, 0, SEEK_SET) < 0 {
+        return false;
+    }
+    // Devices and the like do not know this call, and have no old contents either.
+    if len > 0 && sys::fallocate(fd, 0, 0, len) == ENOSPC {
+        let _ = sys::ftruncate(fd, old_len as i64);
+        return false;
+    }
+    write_all(fd, data) && (old_len <= len as isize || sys::ftruncate(fd, len) >= 0)
 }
 
-fn write_characters(line: &[char], width: usize) {
+fn write_display_line(line: &[u8], width: usize) {
+    write_characters(&decode(line), 0, width);
+}
+
+/// How many columns a character takes that begins at this one.
+fn width_at(character: char, column: usize) -> usize {
+    match character {
+        '\t' => TAB - column % TAB,
+        control if control.is_ascii_control() => 2,
+        _ => 1,
+    }
+}
+
+/// Shows the columns of a line that begin at `start`.
+fn write_characters(line: &[char], start: usize, width: usize) {
     let mut output = Vec::new();
-    let mut written = 0usize;
+    let mut column = 0usize;
     for character in line {
-        let mut shown = [*character, '\0'];
-        let count = match *character {
-            '\t' => {
-                let spaces = (4 - written % 4).min(width - written);
-                output.resize(output.len() + spaces, b' ');
-                written += spaces;
-                continue;
-            }
-            control if control.is_ascii_control() => {
-                shown = ['^', char::from(control as u8 ^ 0x40)];
-                2
-            }
-            _ => 1,
-        };
-        if written + count > width {
+        if column >= start + width {
             break;
         }
-        for character in &shown[..count] {
-            output.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
+        let shown = match *character {
+            '\t' => [' '; TAB],
+            control if control.is_ascii_control() => {
+                ['^', char::from(control as u8 ^ 0x40), ' ', ' ']
+            }
+            other => [other, ' ', ' ', ' '],
+        };
+        for part in &shown[..width_at(*character, column)] {
+            if (start..start + width).contains(&column) {
+                output.extend_from_slice(part.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+            column += 1;
         }
-        written += count;
     }
     let _ = write_all(1, &output);
 }
@@ -825,15 +850,6 @@ fn move_cursor(row: usize, col: usize) {
     let _ = write_all(1, b"H");
 }
 
-fn read_u32(buf: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        buf[offset],
-        buf[offset + 1],
-        buf[offset + 2],
-        buf[offset + 3],
-    ])
-}
-
 fn set_u32(buf: &mut [u8], offset: usize, value: u32) {
     buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
@@ -843,11 +859,25 @@ fn main(args: &[&[u8]]) -> i32 {
         let _ = write_all(2, b"usage: vi FILE\n");
         return 1;
     }
+    let lines = match load_file(args[1]) {
+        Ok(lines) => lines,
+        Err(error) => {
+            let error = (-error).to_string();
+            let message = [
+                b"vi: cannot read ",
+                args[1],
+                b": error ",
+                error.as_bytes(),
+                b"\n",
+            ];
+            let _ = write_all(2, &message.concat());
+            return 1;
+        }
+    };
     let Some(_terminal) = Terminal::enter() else {
         let _ = write_all(2, b"vi: raw terminal setup failed\n");
         return 1;
     };
-    let lines = load_file(args[1]);
     let mut editor = Editor::new(args[1], lines);
     editor.run()
 }

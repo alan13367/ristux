@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::{drivers, dynamic_linker, memory, net, process, smp, storage, time};
+use crate::{drivers, memory, net, process, smp, storage, time};
 
 static FAILURES: AtomicUsize = AtomicUsize::new(0);
 
@@ -57,10 +57,6 @@ fn run() {
         crate::power::self_test(),
         "ACPI power table self-test failed",
     );
-    ensure(
-        !drivers::registered_drivers().is_empty(),
-        "no kernel drivers registered",
-    );
     ensure(crate::sched::self_test(), "scheduler self-test failed");
     ensure(
         crate::firmware::self_test(),
@@ -72,18 +68,11 @@ fn run() {
         "shared mutex self-test failed",
     );
     let processes = process::stats();
-    let storage = storage::stats();
-    ensure(storage.files >= 1, "storage layer did not persist files");
     let net = net::stats();
     let time = time::stats();
     ensure(
         time.boot_unix_time > 0,
         "timekeeper did not read wall clock",
-    );
-    let linker = dynamic_linker::stats();
-    ensure(
-        linker.libraries_loaded >= 1 && linker.relocations_applied >= 4,
-        "dynamic linker did not resolve the Rust runtime shim",
     );
     ensure(smp::self_test(), "SMP self-test failed");
     let sched = crate::sched::stats();
@@ -108,10 +97,6 @@ fn run() {
         stats.heap.free_bytes
     );
 
-    crate::println!("Registered drivers:");
-    for driver in drivers::registered_drivers() {
-        crate::println!("  {} ({})", driver.name, driver.kind);
-    }
     crate::println!("Serial port: {}", drivers::serial::is_present());
 
     crate::println!(
@@ -119,11 +104,6 @@ fn run() {
         processes.process_count
     );
     crate::println!("Process fd stats: {} descriptor(s)", processes.fd_count);
-    crate::println!(
-        "Storage stats: {} byte RAM disk, {} persistent file(s)",
-        storage.bytes,
-        storage.files
-    );
     crate::println!(
         "Network stats: {} rx, {} tx, {} ARP entrie(s), {} TCP and {} other socket(s)",
         net.rx_frames,
@@ -136,12 +116,6 @@ fn run() {
         "Time stats: boot unix {}, uptime {} ms",
         time.boot_unix_time,
         time.uptime_millis
-    );
-    crate::println!(
-        "Dynamic linker stats: {} librar(y/ies), {} symbol(s), {} relocation(s)",
-        linker.libraries_loaded,
-        linker.symbols_exported,
-        linker.relocations_applied
     );
     crate::println!(
         "Scheduler stats: {} userspace CPU(s), {} thread(s), {} switch(es), {} flush(es), {} kernel stack(s), {} in use, {} byte(s) deep",

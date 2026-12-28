@@ -172,6 +172,14 @@ send_text() {
   done
 }
 
+# Types a line, and waits some seconds for what it does.
+enter() {
+  send_text "$1"
+  sleep 1
+  printf 'sendkey ret\n'
+  sleep "${2:-3}"
+}
+
 normalize_serial_noise() {
   local log="$1"
   # A progress bar goes back to the start of its line, where other text can follow.
@@ -186,10 +194,7 @@ set +e
   trap 'printf "quit\\n"' EXIT
   wait_for_serial 'login: ' "${RISTUX_SMOKE_BOOT_WAIT:-180}"
   sleep 2
-  send_text "root"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
+  enter "root"
   if [[ "$TOOLCHAIN_ONLY" == "1" ]]; then
     case "$TOOLCHAIN_COMMAND" in
       tcp) toolchain_line="tcp" ;;
@@ -204,190 +209,55 @@ set +e
     trap - EXIT
     exit 0
   fi
-  send_text "stty -a"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text 'echo $system_profile'
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text 'echo $user_profile'
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "ansi_demo"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "touch /tmp/glob_a"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 2
-  send_text "touch /tmp/glob_b"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 2
-  send_text "echo /tmp/glob_*"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "echo hello"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "export foo=bar"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text 'echo "$foo baz"'
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "echo 'two words'"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "vi /home/note"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "ihello from edit"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 2
+  enter "stty -a"
+  enter 'echo $system_profile'
+  enter 'echo $user_profile'
+  enter "touch /tmp/glob_a" 2
+  enter "touch /tmp/glob_b" 2
+  enter "echo /tmp/glob_*"
+  enter "echo hello"
+  enter "export foo=bar"
+  enter 'echo "$foo baz"'
+  enter "echo 'two words'"
+  enter "vi /home/note"
+  enter "ihello from edit" 2
   printf 'sendkey esc\n'
   sleep 1
-  send_text ":wq"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "cat /home/note"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "echo hello | cat"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 5
-  send_text "cat /etc/motd"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "pkg list"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "touch /home/marker"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 2
-  send_text "echo persisted > /home/marker"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "echo again >> /home/marker"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "cat /home/marker"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "exit"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 4
-  send_text "alice"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "id"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text 'echo $user_profile'
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "touch /etc/foo"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "touch ~/foo"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "su"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 4
-  send_text "id"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "sleep 60 &"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "jobs"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "fg"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 2
+  enter ":wq"
+  enter "cat /home/note"
+  enter "echo hello | cat" 5
+  enter "cat /etc/motd"
+  enter "pkg list"
+  enter "touch /home/marker" 2
+  enter "echo persisted > /home/marker"
+  enter "echo again >> /home/marker"
+  enter "cat /home/marker"
+  enter "exit" 4
+  enter "alice"
+  enter "id"
+  enter 'echo $user_profile'
+  enter "touch /etc/foo"
+  enter "touch ~/foo"
+  enter "su" 4
+  enter "id"
+  enter "sleep 60 &"
+  enter "jobs"
+  enter "fg" 2
   printf 'sendkey ctrl-c\n'
   sleep 4
-  send_text "echo after ctrlc"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "sleep 60"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 2
+  enter "echo after ctrlc"
+  enter "sleep 60" 2
   printf 'sendkey ctrl-z\n'
   sleep 4
-  send_text "jobs"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "bg"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "fg"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 2
+  enter "jobs"
+  enter "bg"
+  enter "fg" 2
   printf 'sendkey ctrl-c\n'
   sleep 4
-  send_text "echo after ctrlz"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "ping -c 1 10.0.2.2"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "ping -c 1 127.0.0.1"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "curl http://10.0.2.100/"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "loopback_check"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "sig_demo"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
+  enter "echo after ctrlz"
+  enter "ping -c 1 10.0.2.2"
+  enter "ping -c 1 127.0.0.1"
+  enter "curl http://10.0.2.100/"
   for check in "command_check /usr/share/testdata/commands/*.txt" fs_check perm_check tty_check input_check display_check mem_check sys_check trace_check net_check ipv6_check sandbox_check filter_check sandbox_command_check linux_check python_check documentation_check \
     "net_check outside 10.0.2.100 7" proc_check ipc_check std_check "fs_check keep"; do
     # The end of the last one, whose name can be the beginning of this one.
@@ -427,7 +297,10 @@ if [[ "$TOOLCHAIN_ONLY" == "1" ]]; then
     grep -q "^cargo-ssh-git-ok$" "$SERIAL_LOG"
   fi
   grep -q "toolchain-smoke: done" "$SERIAL_LOG"
-  ! grep -q "kernel panic" "$SERIAL_LOG"
+  if grep -q "kernel panic" "$SERIAL_LOG"; then
+    echo "kernel panic found in $SERIAL_LOG" >&2
+    exit 1
+  fi
   echo "Ristux toolchain smoke test passed"
   exit 0
 fi
@@ -440,22 +313,10 @@ set +e
   trap 'printf "quit\\n"' EXIT
   wait_for_serial 'login: ' "${RISTUX_SMOKE_BOOT_WAIT:-180}"
   sleep 2
-  send_text "root"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "cat /home/marker"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "fs_check kept"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
-  send_text "mount"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep 3
+  enter "root"
+  enter "cat /home/marker"
+  enter "fs_check kept"
+  enter "mount"
   printf 'quit\n'
   trap - EXIT
 ) | "$QEMU_BIN" "${QEMU_ARGS[@]}" -display none -no-reboot \
@@ -488,12 +349,6 @@ grep -q "speed 38400 baud; rows 50; columns 160;" "$SERIAL_LOG"
 grep -q "isig icanon iexten echo" "$SERIAL_LOG"
 grep -q "profile-system" "$SERIAL_LOG"
 grep -q "profile-root" "$SERIAL_LOG"
-grep -q "ansi_demo: start" "$SERIAL_LOG"
-grep -q "ansi_demo: clear-home" "$SERIAL_LOG"
-grep -q "ansi_demo: red" "$SERIAL_LOG"
-grep -q "ansi_demo: moved" "$SERIAL_LOG"
-grep -q "ansi_demo: alt-screen" "$SERIAL_LOG"
-grep -q "ansi_demo: done" "$SERIAL_LOG"
 grep -q "/tmp/glob_a /tmp/glob_b" "$SERIAL_LOG"
 grep -q "bar baz" "$SERIAL_LOG"
 grep -q "two words" "$SERIAL_LOG"
@@ -507,34 +362,10 @@ grep -Eq "rustdoc $RUST_VERSION_RE \([0-9a-f]+ [0-9]{4}-[0-9]{2}-[0-9]{2}\)" "$S
 grep -q "ristux-ld: self-test linked static ELF64 ET_EXEC" "$SERIAL_LOG"
 grep -q "ristux-ld: self-test linked archive/rlib input" "$SERIAL_LOG"
 grep -q "ristux-ld: self-test linked relocatable ELF64 ET_DYN" "$SERIAL_LOG"
-grep -q "rust_host_probe: toolchain files ok" "$SERIAL_LOG"
-grep -q "rust_host_probe: manifest ok" "$SERIAL_LOG"
-grep -q "rust_host_probe: target spec ok" "$SERIAL_LOG"
-grep -q "rust_host_probe: package index ok" "$SERIAL_LOG"
-grep -q "rust_host_probe: environment ok" "$SERIAL_LOG"
-grep -q "rust_host_probe: fd flags ok" "$SERIAL_LOG"
-grep -q "rust_host_probe: file io ok" "$SERIAL_LOG"
-grep -q "rust_host_probe: std syscalls ok" "$SERIAL_LOG"
-grep -q "rust_host_probe: cargo fs syscalls ok" "$SERIAL_LOG"
-grep -q "rust_host_probe: process signal syscalls ok" "$SERIAL_LOG"
-grep -q "rust_host_probe: tls syscalls ok" "$SERIAL_LOG"
-grep -q "rust_host_probe: host runtime syscalls ok" "$SERIAL_LOG"
-grep -q "rust_host_probe: host platform syscalls ok" "$SERIAL_LOG"
-grep -q "rust_host_probe: dir traversal ok" "$SERIAL_LOG"
-grep -q "rust_host_probe: sysroot libs ok" "$SERIAL_LOG"
-grep -q "rust_host_probe: process capture ok" "$SERIAL_LOG"
-grep -q "rust_host_probe: memory map ok" "$SERIAL_LOG"
-grep -q "rust_host_probe: clocks ok" "$SERIAL_LOG"
-grep -q "rust_host_probe: clear child tid wake ok" "$SERIAL_LOG"
-grep -q "rust_host_probe: exit group threads ok" "$SERIAL_LOG"
-grep -q "rust_host_probe: synchronization ok" "$SERIAL_LOG"
-grep -q "rust_host_probe: done" "$SERIAL_LOG"
-grep -q "rustc_metadata_probe: direct status 0" "$SERIAL_LOG"
-grep -Eq "rustc_metadata_probe: direct binary-bytes [1-9][0-9]*" "$SERIAL_LOG"
-grep -q "rustc_metadata_probe: direct binary run ok" "$SERIAL_LOG"
-grep -q "rustc_metadata_probe: hosted status 0" "$SERIAL_LOG"
-grep -Eq "rustc_metadata_probe: hosted binary-bytes [1-9][0-9]*" "$SERIAL_LOG"
-grep -q "rustc_metadata_probe: hosted binary run ok" "$SERIAL_LOG"
+if [[ "$(grep -Ec "^toolchain.sh: [0-9]+ passed, 0 failed" "$SERIAL_LOG")" != 2 ]]; then
+  echo "toolchain_check did not pass twice in $SERIAL_LOG" >&2
+  exit 1
+fi
 grep -Eq 'Creating binary .*`cargo-smoke` package' "$SERIAL_LOG"
 grep -q '^edition = "2024"$' "$SERIAL_LOG"
 grep -q "Compiling cargo-smoke v0.1.0" "$SERIAL_LOG"
@@ -575,11 +406,6 @@ grep -q "after ctrlz" "$SERIAL_LOG"
 grep -q "1 packets transmitted, 1 received" "$SERIAL_LOG"
 grep -q "64 bytes from 127.0.0.1" "$SERIAL_LOG"
 grep -q "ristux tcp ok" "$SERIAL_LOG"
-grep -q "loopback_check: server received" "$SERIAL_LOG"
-grep -q "loopback_check: client received" "$SERIAL_LOG"
-grep -q "loopback_check: done" "$SERIAL_LOG"
-grep -q "sig_demo: handler ran" "$SERIAL_LOG"
-grep -q "sig_demo: after sigreturn" "$SERIAL_LOG"
 grep -Eq "^command_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^fs_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
 grep -Eq "^perm_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"

@@ -13,7 +13,8 @@ ALL="shell window sandboxes commands toolchain cargo-tests load network files pr
 system permissions terminals sessions services requests yawl models screen-use desktop spaces links
 settings sizes wifi writing screenshots portal music sound screen display input usb sticks adapter disks sd-cards
 volumes apps automount encryption accounts ssh rsync cron tracing clock firewall cards hardware cpus
-documentation python rust-std pkg editor line-edit autocomplete job-control poweroff poweroff-button boot"
+documentation python rust-std pkg editor editor-arrows editor-c ar line-edit autocomplete job-control shutdown-timer poweroff-delay
+poweroff poweroff-button boot"
 
 # Each has four CPUs, which QEMU emulates.
 cores=$(getconf _NPROCESSORS_ONLN)

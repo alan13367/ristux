@@ -788,7 +788,7 @@ fn wrap(data: &[u8], name: &str, format: &str, machine: &str) -> Result<Vec<u8>,
 }
 
 /// Writes an archive with other contents of its files, and an index of their symbols.
-fn archive(members: &[Member], contents: &[Vec<u8>]) -> Vec<u8> {
+pub fn archive(members: &[Member], contents: &[Vec<u8>]) -> Vec<u8> {
     let mut long_names = Vec::new();
     let mut headers = Vec::new();
     for (member, data) in members.iter().zip(contents) {
@@ -870,7 +870,7 @@ fn archive(members: &[Member], contents: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// Puts a new file in the place of the old one at once, so that programs that run keep theirs.
-fn replace(place: &Path, data: &[u8], like: &Path, keeps_times: bool) -> io::Result<()> {
+pub fn replace(place: &Path, data: &[u8], like: &Path, keeps_times: bool) -> io::Result<()> {
     let old = fs::metadata(like)?;
     let target = fs::canonicalize(place).unwrap_or(place.to_owned());
     let now = fs::metadata(&target);

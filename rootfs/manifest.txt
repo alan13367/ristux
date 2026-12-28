@@ -1,8 +1,6 @@
 # Deterministic root filesystem manifest.
 # Paths are archived in sorted order by tools/build_rootfs.rs.
 file /bin/init ../build/userland/init.elf
-file /bin/ansi_demo ../build/userland/ansi_demo.elf
-file /bin/ar ../build/userland/ar.elf
 file /bin/cargo ../build/official-rust/bin/cargo
 file /bin/ssh ../build/programs/out/ssh
 file /bin/sshd ../build/programs/out/sshd
@@ -24,7 +22,6 @@ link /usr/lib/systemd/system/sshd.service ssh.service
 file /bin/ssh_check testdata/ssh.sh
 file /bin/agent-sh share/agent-sh
 file /bin/tc testdata/toolchain-smoke.sh
-file /bin/tcf testdata/toolchain-fast-smoke.sh
 file /bin/tcp testdata/proc-macro-smoke.sh
 file /bin/tcg testdata/cargo-git-smoke.sh
 file /bin/tcgs testdata/cargo-ssh-git-smoke.sh
@@ -33,6 +30,7 @@ file /bin/linux_check testdata/linux.sh
 file /bin/python_check testdata/python.py
 file /bin/cargo_tests testdata/cargo_tests.sh
 file /bin/documentation_check testdata/documentation.sh
+file /bin/toolchain_check testdata/toolchain.sh
 file /bin/models_check testdata/models.sh
 file /bin/load_check testdata/load.sh
 file /bin/screen_check testdata/screen.sh
@@ -68,7 +66,6 @@ file /bin/vi ../build/userland/edit.elf
 file /bin/login ../build/userland/login.elf
 file /bin/seat ../build/userland/seat.elf
 file /bin/fdisk ../build/userland/fdisk.elf
-file /bin/loopback_check ../build/userland/loopback_check.elf
 file /bin/make ../build/programs/out/make
 file /bin/loadkeys ../build/userland/loadkeys.elf
 file /bin/ip ../build/programs/out/ip
@@ -82,17 +79,14 @@ file /bin/ristux-as ../build/programs/out/ristux-as
 link /bin/as ristux-as
 file /bin/ristux-ld ../build/userland/ristux_ld.elf
 file /usr/lib/rustlib/x86_64-unknown-ristux/bin/ristux-ld ../build/userland/ristux_ld.elf
-file /bin/rust_host_probe ../build/userland/rust_host_probe.elf
-file /bin/rustc_metadata_probe ../build/userland/rustc_metadata_probe.elf
 file /bin/rust_std_probe ../build/userland/std_probe
 file /bin/std_check ../build/userland/std_check
 file /bin/rustc ../build/official-rust/bin/rustc
 link /bin/rustdoc rustc
-file /bin/sig_demo ../build/userland/sig_demo.elf
-file /bin/shutdown ../build/userland/shutdown.elf
-file /bin/poweroff ../build/userland/shutdown.elf
-file /bin/halt ../build/userland/shutdown.elf
-file /bin/reboot ../build/userland/shutdown.elf
+file /bin/shutdown ../build/programs/out/shutdown
+link /bin/poweroff shutdown
+link /bin/halt shutdown
+link /bin/reboot shutdown
 file /bin/fs_check ../build/userland/fs_check.elf
 file /bin/proc_check ../build/userland/proc_check.elf
 file /bin/ipc_check ../build/userland/ipc_check.elf
@@ -134,7 +128,6 @@ link /usr/sbin/nologin /bin/nologin
 link /bin/useradd accounts
 link /bin/userdel accounts
 link /bin/usermod accounts
-file /bin/udp ../build/userland/udp.elf
 
 # Written for Ristux, with the standard library, in `programs/`.
 file /bin/sh ../build/programs/out/sh
@@ -231,6 +224,7 @@ link /bin/unxz gzip
 link /bin/xzcat gzip
 file /bin/iconv ../build/programs/out/iconv
 file /bin/objects ../build/programs/out/objects
+link /bin/ar objects
 link /bin/addr2line objects
 link /bin/c++filt objects
 link /bin/ldd objects

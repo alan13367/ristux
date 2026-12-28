@@ -646,13 +646,16 @@ pub struct Member {
     pub owners: (u32, u32),
 }
 
-/// The files in an archive of `ar`, or nothing if it is none.
+/// The files in an archive of `ar`, or nothing if it is none or damaged.
 pub fn members(data: &[u8]) -> Option<Vec<Member>> {
     let mut at = 8;
     data.starts_with(b"!<arch>\n").then_some(())?;
     let mut members = Vec::new();
     let mut long_names: &[u8] = &[];
-    while let Some(header) = data.get(at..at + 60) {
+    while at < data.len() {
+        let header = data
+            .get(at..at + 60)
+            .filter(|it| it.ends_with(b"`\n"))?;
         let field = |from: usize, to: usize| {
             String::from_utf8_lossy(&header[from..to])
                 .trim_end()
@@ -660,7 +663,8 @@ pub fn members(data: &[u8]) -> Option<Vec<Member>> {
         };
         let size: usize = field(48, 58).parse().ok()?;
         let mut start = at + 60;
-        let mut len = size.min(data.len() - start);
+        let mut len = size;
+        data.get(start..start.checked_add(size)?)?;
         at = start + size + size % 2;
         let mut name = field(0, 16);
         match name.as_str() {

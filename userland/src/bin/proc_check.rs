@@ -1427,6 +1427,8 @@ const fn stub(number: usize) -> usize {
 fn check_stubs(checks: &mut Checks) {
     const ARCH_PRCTL: usize = 158;
     const SET_FS: usize = 0x1002;
+    const GET_FS: usize = 0x1003;
+    const GET_GS: usize = 0x1004;
     const LEN: usize = 64 * 1024;
 
     extern "C" fn vanish(stack: usize) -> ! {
@@ -1449,6 +1451,13 @@ fn check_stubs(checks: &mut Checks) {
     let old = 0x4000_0000 + 2048;
     checks.is("set FS", syscall(ARCH_PRCTL, SET_FS, address), 0);
     checks.is("thread data", thread_data() as isize, block[0] as isize);
+    let mut found = [0usize, usize::MAX];
+    let place = found.as_mut_ptr() as usize;
+    checks.is("get FS", syscall(ARCH_PRCTL, GET_FS, place), 0);
+    checks.is("get GS", syscall(ARCH_PRCTL, GET_GS, place + 8), 0);
+    // SAFETY: the kernel has written to it.
+    let found = unsafe { (&raw const found).read_volatile() };
+    checks.that("their values", found == [address, 0]);
     let status = status_of(|| i32::from(thread_data() != address));
     checks.is("a child has it too", status as isize, 0);
     let _ = syscall(ARCH_PRCTL, SET_FS, old);

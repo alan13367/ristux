@@ -5,7 +5,7 @@ extern crate alloc;
 extern crate ristux_userland;
 
 use alloc::vec::Vec;
-use ristux_userland::sys;
+use ristux_userland::installer_support::{read_file, write_all};
 
 #[derive(Clone)]
 struct Var {
@@ -29,57 +29,6 @@ enum Action {
     Cflags,
     Libs,
     Requires,
-}
-
-fn cstr(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len() + 1);
-    out.extend_from_slice(bytes);
-    out.push(0);
-    out
-}
-
-fn write_all(fd: i32, mut bytes: &[u8]) -> bool {
-    while !bytes.is_empty() {
-        let written = sys::write(fd, bytes);
-        if written <= 0 {
-            return false;
-        }
-        bytes = &bytes[written as usize..];
-    }
-    true
-}
-
-fn read_file(path: &[u8]) -> Option<Vec<u8>> {
-    let path = cstr(path);
-    let fd = sys::open(path.as_ptr(), 0, 0);
-    if fd < 0 {
-        return None;
-    }
-    let mut out = Vec::new();
-    let mut buf = [0u8; 512];
-    loop {
-        let read = sys::read(fd as i32, &mut buf);
-        if read < 0 {
-            let _ = sys::close(fd as i32);
-            return None;
-        }
-        if read == 0 {
-            break;
-        }
-        out.extend_from_slice(&buf[..read as usize]);
-    }
-    let _ = sys::close(fd as i32);
-    Some(out)
-}
-
-fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
-    while bytes.first().is_some_and(|byte| byte.is_ascii_whitespace()) {
-        bytes = &bytes[1..];
-    }
-    while bytes.last().is_some_and(|byte| byte.is_ascii_whitespace()) {
-        bytes = &bytes[..bytes.len() - 1];
-    }
-    bytes
 }
 
 fn valid_module_name(name: &[u8]) -> bool {
@@ -123,7 +72,7 @@ fn split_requires(value: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut skip_version = false;
     for token in value.split(|byte| byte.is_ascii_whitespace() || *byte == b',') {
-        let token = trim_ascii(token);
+        let token = token.trim_ascii();
         if token.is_empty() {
             continue;
         }
@@ -155,18 +104,18 @@ fn parse_pc(bytes: &[u8]) -> PcFile {
             .position(|byte| *byte == b'\n')
             .map(|offset| start + offset)
             .unwrap_or(bytes.len());
-        let mut line = trim_ascii(&bytes[start..end]);
+        let mut line = bytes[start..end].trim_ascii();
         if line.ends_with(b"\r") {
-            line = trim_ascii(&line[..line.len() - 1]);
+            line = line[..line.len() - 1].trim_ascii();
         }
         if !line.is_empty() && !line.starts_with(b"#") {
             if let Some(eq) = line.iter().position(|byte| *byte == b'=') {
-                let name = trim_ascii(&line[..eq]).to_vec();
-                let value = expand_vars(trim_ascii(&line[eq + 1..]), &pc.vars);
+                let name = line[..eq].trim_ascii().to_vec();
+                let value = expand_vars(line[eq + 1..].trim_ascii(), &pc.vars);
                 pc.vars.push(Var { name, value });
             } else if let Some(colon) = line.iter().position(|byte| *byte == b':') {
-                let key = trim_ascii(&line[..colon]);
-                let value = expand_vars(trim_ascii(&line[colon + 1..]), &pc.vars);
+                let key = line[..colon].trim_ascii();
+                let value = expand_vars(line[colon + 1..].trim_ascii(), &pc.vars);
                 match key {
                     b"Version" => pc.version = value,
                     b"Cflags" => pc.cflags = value,
@@ -217,7 +166,7 @@ fn contains_word(words: &[u8], needle: &[u8]) -> bool {
 }
 
 fn append_words(out: &mut Vec<u8>, words: &[u8]) {
-    let words = trim_ascii(words);
+    let words = words.trim_ascii();
     if words.is_empty() {
         return;
     }

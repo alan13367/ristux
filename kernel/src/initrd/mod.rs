@@ -57,7 +57,6 @@ impl Initrd {
         Ok(Self { files })
     }
 
-    #[allow(dead_code)]
     pub fn files(&self) -> &[InitrdFile] {
         &self.files
     }
