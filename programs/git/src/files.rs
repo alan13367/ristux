@@ -1,7 +1,8 @@
 //! Changing the files of the working tree.
 
 use std::{
-    collections::BTreeSet,
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
@@ -11,6 +12,7 @@ use gix::{
     ObjectId,
     bstr::{BStr, BString, ByteSlice},
     index::entry::{Stat, stat::Options as StatOptions},
+    worktree::IndexPersistedOrInMemory,
 };
 
 use crate::{
@@ -19,6 +21,17 @@ use crate::{
     repository::Git,
     stop::{About, Result, Stop, fatal},
 };
+
+const NAME: &str = ".gitattributes";
+
+/// What `.gitattributes` says about the files of the directory that was needed last, and the index
+/// that this comes from.
+#[derive(Default)]
+pub struct Attributes {
+    last: Cell<Option<(gix::worktree::Stack, IndexPersistedOrInMemory)>>,
+    /// Whether they are those of files that are still being written.
+    is_target: Cell<bool>,
+}
 
 impl Git {
     pub fn path_of(&self, path: &BStr) -> Result<PathBuf> {
@@ -134,11 +147,38 @@ impl Git {
     pub fn git_to_file(&self, path: &BStr, id: ObjectId) -> Result<Vec<u8>> {
         use io::Read;
         let content = self.repo.find_object(id)?.detach().data;
-        let (mut pipeline, _) = self.repo.filter_pipeline(None)?;
-        let mut changed = pipeline.convert_to_worktree(&content, path, Default::default())?;
-        let mut out = Vec::new();
-        changed.read_to_end(&mut out)?;
-        Ok(out)
+        self.with_filter(|pipeline, _| {
+            let mut changed = pipeline.convert_to_worktree(&content, path, Default::default())?;
+            let mut out = Vec::new();
+            changed.read_to_end(&mut out)?;
+            Ok(out)
+        })
+    }
+
+    /// Does something with what changes the contents of files between the repository and the
+    /// working tree. The attributes stay in memory for the next file.
+    pub fn with_filter<T>(
+        &self,
+        act: impl FnOnce(&mut gix::filter::Pipeline<'_>, &gix::index::State) -> Result<T>,
+    ) -> Result<T> {
+        let (mut pipeline, index) = match self.attributes.last.take() {
+            Some((attributes, index)) => {
+                (gix::filter::Pipeline::new(&self.repo, attributes)?, index)
+            }
+            None => self.repo.filter_pipeline(None)?,
+        };
+        let result = act(&mut pipeline, &index);
+        self.attributes
+            .last
+            .set(Some((pipeline.into_parts().1, index)));
+        result
+    }
+
+    /// Has to be called when a file changes.
+    fn forget_attributes(&self, place: &Path) {
+        if place.ends_with(NAME) && !self.attributes.is_target.get() {
+            self.attributes.last.take();
+        }
     }
 
     /// Writes a file of a commit into the working tree.
@@ -170,6 +210,7 @@ impl Git {
     pub fn make_place(&self, path: &BStr) -> Result<PathBuf> {
         check_name(path)?;
         let place = self.path_of(path)?;
+        self.forget_attributes(&place);
         for above in directories(path) {
             let place = self.path_of(above)?;
             match fs::symlink_metadata(&place) {
@@ -189,6 +230,7 @@ impl Git {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
         // A new file, so that others with the same content through a link stay as they are.
         remove(place)?;
+        self.forget_attributes(place);
         let mode = if mode == 0o100755 { 0o777 } else { 0o666 };
         let mut options = fs::OpenOptions::new();
         let options = options.write(true).create_new(true).mode(mode);
@@ -203,6 +245,7 @@ impl Git {
             return Ok(());
         }
         let place = self.path_of(path)?;
+        self.forget_attributes(&place);
         if place.is_dir() && !place.is_symlink() {
             // A repository inside of this one is only removed when it is empty.
             let _ = fs::remove_dir(&place);
@@ -413,19 +456,48 @@ impl Git {
     }
 
     /// Files that go are first, to make room for others.
-    fn take_steps(&self, index: &mut Index, steps: &[Step]) -> Result {
+    pub fn take_steps(&self, index: &mut Index, steps: &[Step]) -> Result {
         for (path, side) in steps {
             if side.is_none() {
                 index.files.remove(path);
                 self.remove_file(path.as_bstr())?;
             }
         }
-        for (path, side) in steps {
+        self.use_attributes_after(index, steps)?;
+        let result = steps.iter().try_for_each(|(path, side)| {
             if let Some((mode, id)) = side {
                 let entry = self.write_file(path.as_bstr(), *mode, *id)?;
                 index.set(path.as_bstr(), entry);
             }
+            Ok(())
+        });
+        self.attributes.is_target.set(false);
+        self.attributes.last.take();
+        result
+    }
+
+    /// Files get the form that the attributes ask for that come with them, also when those are
+    /// written later.
+    fn use_attributes_after(&self, index: &Index, steps: &[Step]) -> Result {
+        let is_one = |path: &BString| path.rsplit_str("/").next() == Some(NAME.as_bytes());
+        let old = index.files.iter().filter(|(path, _)| is_one(path));
+        let mut all: BTreeMap<&BString, (u32, ObjectId)> = old
+            .map(|(path, entries)| (path, (entries[0].mode, entries[0].id)))
+            .collect();
+        let new = steps.iter().filter(|(path, _)| is_one(path));
+        all.extend(new.filter_map(|(path, side)| Some((path, (*side)?))));
+        let mut state = gix::index::State::new(self.repo.object_hash());
+        for (path, (mode, id)) in all {
+            let mode = gix::index::entry::Mode::from_bits_retain(mode);
+            let flags = gix::index::entry::Flags::empty();
+            state.dangerously_push_entry(Stat::default(), id, flags, mode, path.as_bstr());
         }
+        let source = gix::worktree::stack::state::attributes::Source::IdMappingThenWorktree;
+        let attributes = self.repo.attributes_only(&state, source)?.detach();
+        let file = gix::index::File::from_state(state, self.repo.index_path());
+        let known = (attributes, IndexPersistedOrInMemory::InMemory(file));
+        self.attributes.last.set(Some(known));
+        self.attributes.is_target.set(true);
         Ok(())
     }
 

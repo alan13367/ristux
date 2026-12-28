@@ -77,7 +77,7 @@ Usage: sandbox run [OPTION]... [--] COMMAND [ARGUMENT]...
        sandbox layers
        sandbox changes [--diff] LAYER
        sandbox apply [--force] LAYER
-       sandbox drop LAYER
+       sandbox drop [--force] LAYER
 Run a command that can only use what it was given. Everything that it starts ends
 with it, or at the latest with this program.
 
@@ -90,7 +90,8 @@ with it, or at the latest with this program.
   -n, --net=none|all   without a network, its programs only reach each other. This is
                        the usual setting.
   -m, --memory=SIZE    most memory, as in 512M or 4G
-  -d, --disk=SIZE      how much it may add to the disk
+  -d, --disk=SIZE      how much it may add to the disk, also as in 75% of what is free there
+                       now, for the working directory
   -p, --processes=N    most processes and threads
       --cpus=N         run on N of the processors only, so that others stay free
   -t, --time=TIME      end it after this time, as in 90, 10m, or 2h
@@ -206,7 +207,7 @@ struct Wanted {
     with: Option<u32>,
     has_network: bool,
     memory: Option<u64>,
-    disk: Option<u64>,
+    disk: Option<Space>,
     processes: Option<u64>,
     cpus: Option<u32>,
     time: Option<Duration>,
@@ -270,7 +271,7 @@ fn use_layer(word: &str, args: impl IntoIterator<Item = Vec<u8>>) -> Result<()> 
         print!("{HELP}");
         return Ok(());
     }
-    if has('d') && word != "changes" || has('f') && word != "apply" {
+    if has('d') && word != "changes" || has('f') && !matches!(word, "apply" | "drop") {
         return Err(format!("'{word}' does not have this option"));
     }
     if word == "layers" {
@@ -283,7 +284,7 @@ fn use_layer(word: &str, args: impl IntoIterator<Item = Vec<u8>>) -> Result<()> 
     match word {
         "changes" => layers::show(&name, has('d')),
         "apply" => layers::apply(&name, has('f')),
-        _ => Layer::existing(&name, true)?.delete(),
+        _ => layers::discard(&name, has('f')),
     }
 }
 
@@ -309,7 +310,7 @@ fn parse(args: impl IntoIterator<Item = Vec<u8>>) -> Result<Option<Wanted>> {
                 }
             }
             'm' => wanted.memory = Some(size()?),
-            'd' => wanted.disk = Some(size()?),
+            'd' => wanted.disk = Some(space(&text).ok_or_else(|| wrong("not a size"))?),
             'p' => {
                 let number = text.parse().ok().filter(|number| *number > 0);
                 wanted.processes = Some(number.ok_or_else(|| wrong("not a number"))?);
@@ -370,6 +371,40 @@ fn size(text: &str) -> Option<u64> {
         _ => return None,
     };
     digits.parse::<u64>().ok()?.checked_mul(1 << shift)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Space {
+    Bytes(u64),
+    /// Of what is free, in percent.
+    Share(u64),
+}
+
+fn space(text: &str) -> Option<Space> {
+    match text.strip_suffix('%') {
+        Some(share) => {
+            let share = share.parse().ok()?;
+            (1..=100).contains(&share).then_some(Space::Share(share))
+        }
+        None => size(text).map(Space::Bytes),
+    }
+}
+
+impl Space {
+    fn bytes(self) -> io::Result<u64> {
+        let share = match self {
+            Self::Bytes(bytes) => return Ok(bytes),
+            Self::Share(share) => share,
+        };
+        // SAFETY: Only numbers, for which zero is fine.
+        let mut found: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: The path ends with a zero, and the call fills the structure behind the pointer.
+        if unsafe { libc::statvfs(c".".as_ptr(), &raw mut found) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let free = u128::from(found.f_bavail) * u128::from(found.f_frsize);
+        Ok(u64::try_from(free * u128::from(share) / 100).unwrap_or(u64::MAX))
+    }
 }
 
 /// Seconds, or a number with s, m, h, or d.
@@ -650,9 +685,10 @@ fn prepare(wanted: &Wanted, replaced: &Replaced, layer: Option<&Layer>) -> Resul
             .layer(&part.real, &part.changes)
             .map_err(failed(&part.real))?;
     }
+    let disk = wanted.disk.map(Space::bytes).transpose();
     let mut limits = vec![
         (Limit::Memory, wanted.memory),
-        (Limit::Disk, wanted.disk),
+        (Limit::Disk, disk.map_err(|err| describe(&err))?),
         (Limit::Threads, wanted.processes),
     ];
     if !wanted.has_network {
@@ -1162,6 +1198,12 @@ mod tests {
         assert_eq!(size("1X"), None);
         assert_eq!(size("G"), None);
         assert_eq!(size("99999999T"), None);
+        assert_eq!(space("4K"), Some(Space::Bytes(4096)));
+        assert_eq!(space("75%"), Some(Space::Share(75)));
+        for text in ["0%", "101%", "%", "-1%", "1.5%", "5%%"] {
+            assert_eq!(space(text), None, "{text}");
+        }
+        assert!(Space::Share(1).bytes().unwrap() < Space::Share(100).bytes().unwrap());
         assert_eq!(duration("1.5m"), Some(Duration::from_secs(90)));
         assert_eq!(duration("90"), Some(Duration::from_secs(90)));
         assert_eq!(duration("-1"), None);

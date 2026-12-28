@@ -138,6 +138,7 @@ pub fn stats() -> VolumeStats {
         block_size: 4096,
         blocks: 0,
         blocks_free: 0,
+        blocks_available: 0,
         files: 0,
         files_free: 0,
     }

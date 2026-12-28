@@ -11,7 +11,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # Long ones first, so that none of them is alone at the end.
-ALL="load shell window settings cards wifi requests session toolchain-smoke sandboxes commands toolchain
+ALL="load shell window settings cards wifi requests session toolchain-smoke sandboxes undo damage commands toolchain
 cargo-tests network files processes ipc memory system permissions terminals sessions services yawl
 models screen-use desktop spaces links sizes writing screenshots portal music sound screen display
 input usb sticks adapter disks sd-cards volumes apps automount encryption accounts ssh rsync cron

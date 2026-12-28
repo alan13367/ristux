@@ -69,6 +69,10 @@ sandbox changes --diff try                     # look at them
 sandbox apply try                              # or: sandbox drop try
 ```
 
+`undo run COMMAND` runs a command, and `undo` then puts all files in the working directory back as they were before.
+`undo show --diff` shows what has changed, and `undo -y FILE` is only for one. The user can take back
+what you do in the same way, but this is no reason to be careless: it is only for files in one directory.
+
 `bwrap` takes the options of bubblewrap, for scripts and programs that use that.
 
 You can be in such a sandbox yourself. The commands of Yawl always are: they can change the

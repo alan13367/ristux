@@ -33,11 +33,19 @@ files can have holes, and directories grow and move. An open file is tied to its
 - **One cache.** `read`, `write`, and mappings use the same pages; see [Memory](#memory).
 - **Reading ahead.** When a program reads a file from the start to the end, a thread already reads the
   next 256 KiB while the program works with the last ones (`fs/vfs/ahead.rs`).
-- **Many at once.** What only looks at the file system shares its lock: finding, opening, reading, and
-  closing files that exist (`fs/vfs/shared.rs`). Whoever changes something has the lock alone. If one of
-  the simple ways finds a case that is not simple, such as a file that somebody watches, it does
-  nothing, and the way with the whole lock starts again. Reading and writing pipes, sockets, and terminals
+- **Many at once.** Most programs share the lock of the file system, also when they change something
+  (`fs/vfs/shared.rs`): each file and directory that changes has a lock of its own (`changing.rs`), so only
+  those wait who change the same. The crate `ext2/` has locks for the groups of blocks and inodes. If one of
+  these ways finds a case that is not simple, such as a file that somebody watches, it does nothing, and the
+  way with the whole lock starts again. Reading and writing pipes, sockets, and terminals
   needs only a lock of the open file (`fs/vfs/streams.rs`), so they never wait for work on a disk.
+- **Deleting in steps.** A large file loses its name at once, and its blocks little by little, so nobody waits for
+  that. After a power cut, the rest goes when the volume is mounted.
+- **Space for root.** The last twentieth of a volume with the system, at most 4 GiB, is only for root, so that
+  services go on when a user or an agent has filled the disk.
+- **Restore points.** The kernel can keep the old version of what changes in a directory, for `undo`
+  (`fs/vfs/points.rs`; the calls are in [abi.md](abi.md#restore-points)). Whoever wants to change something first
+  makes a copy without the lock, as for layers, and then tries again.
 - **Sticks and cards.** The crate `fat/` reads and writes FAT12, FAT16, FAT32, and exFAT, for the
   kernel and for programs such as `mkfs.fat` and `fsck.fat`. These volumes have no journal, so the
   order of writing protects them: a mark that the volume is in use, contents, the table of clusters,
@@ -53,6 +61,11 @@ files can have holes, and directories grow and move. An open file is tied to its
   compressed for "Compact OS" give an error instead of wrong contents, and the log of NTFS is not
   read: after a crash, or while Windows only sleeps, its last changes can be missing. Everything
   read there is checked, because such a disk can be made to do harm.
+- **Damage.** When the system finds something on an ext2 volume that cannot be, programs get `EUCLEAN`, the
+  messages say what it was, and the superblock remembers it. A system does not start from such a disk: the
+  kernel leaves it to `/bin/unlock` from the boot files, which repairs it, says what was wrong on the screen and
+  in `dmesg`, and goes on. This needs `root=`, which installed systems have. Other volumes are mounted all the
+  same, and `fsck.ext2` repairs them. Nothing has checksums, so wrong contents of files go unnoticed.
 - **Repairs.** `programs/src/ext2/` checks and repairs ext2 and ext3 for `fsck.ext2`, also after a
   power cut, when it brings the journal to its place. It believes inodes first, then the names in
   directories; what is free follows from both. Files without a name come to `lost+found`. It goes
@@ -73,7 +86,8 @@ files can have holes, and directories grow and move. An open file is tied to its
   reading is about a quarter slower than without. Encryption protects a disk that somebody takes
   away, but not from somebody who changes it and brings it back.
 
-`fs_check` tests files on the disk and in memory, and `fat_check` those on FAT and exFAT. The tests of `fat/`
+`fs_check` tests files on the disk and in memory, `crowd_check` many changes at once and a full disk, and
+`fat_check` files on FAT and exFAT. The tests of `fat/`
 and `ext2/` compare a volume with a model through many changes, cut the power at any time, and read volumes
 with random damage. Those of `ext2/` are in `programs/src/ext2/model.rs`, because `fsck.ext2`, which has code
 of its own, judges the volumes. `ROUNDS=30` does more of it. They run on the host with
@@ -172,8 +186,8 @@ mix of `fork`, pipes, signals, and file work for an hour, on as many CPUs as the
   notices when no thread runs any more. It is turned off before the computer restarts or turns off.
 - **A system on an encrypted disk** starts with `rdinit=/bin/unlock`. Then the kernel mounts nothing,
   and starts this program from the few files that the boot loader has brought. It asks for the
-  passphrase, opens the disk, mounts the system at `/`, which replaces those files, and becomes the
-  program in `init=`.
+  passphrase, opens the disk, repairs it if it is damaged, mounts the system at `/`, which replaces those
+  files, and becomes the program in `init=`.
 - **The clock** starts with the one of the hardware, but never before the month in which this kernel
   was made, because an empty battery says something from long ago. `adjtimex` moves it slowly, by at
   most 0.5 ms in a second, so programs never see a time twice. `timedatectl` has the service that
@@ -269,7 +283,7 @@ first three.
 | Processors | At most 64. All devices interrupt the first one. |
 | Memory | At most 64 GiB. Files stay in memory as long as nobody else needs it. No swap, and no large pages for programs. |
 | Kernel heap | It starts with 16 MiB and grows in pieces of 2 MiB, as far as there is free memory below 4 GiB, and gives them back when they are empty. A sixteenth of the memory, from 32 to 512 MiB, is kept free for it: programs and files do not get that. The system stops when nothing is left. |
-| Locks | The process table and the file system have one lock each. Programs that only read files share that one, but whoever writes, creates, or deletes has it alone. All connections of TCP share one, and one CPU at a time receives. |
+| Locks | The process table has one lock. What is rare in the file system stops everybody else there: mounting, moving a directory to another one, and changing files that somebody watches. All connections of TCP share one, and one CPU at a time receives. |
 | Security | The kernel and our own programs are always at the same address; only what they use is at random ones. Threads on the same core can watch each other, and the microcode is the one that the firmware has loaded. |
 | Rights | A process is root or it is not: no capabilities, ACLs, extended attributes, or `/etc/gshadow`. |
 | Other volumes | Only the volume with the system gets a journal by itself. Others have one after `mkfs.ext3`. After a power cut, those without can have lost blocks, and need `fsck.ext2`. ext4 and NTFS can only be read. |

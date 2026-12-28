@@ -75,8 +75,25 @@ sandbox apply try1          # or: sandbox drop try1
 
 Several agents can so work on the same project at the same time, each in a layer of its own,
 without copying it. A layer stays until it is applied or dropped, and later commands go on in
-it. `apply` refuses when somebody else has changed the same files since the layer was made.
-Layers are in `~/.local/state/sandbox`.
+it. `apply` refuses when somebody else has changed the same files since the layer was made. If it is
+interrupted, also by a power cut, the same command goes on. Layers are in `~/.local/state/sandbox`.
+
+Agents that work without a layer can be undone, too. A restore point keeps the old version of whatever changes in
+a directory, also by other programs, until the command has ended:
+
+```sh
+undo run yawl               # for the working directory; the shell does this for 'yawl' by itself
+undo show                   # what is different since then, or with --diff how
+undo                        # put everything back, after a question; or: undo src/main.rs
+undo                        # once more takes that back
+undo list                   # older ones, for 'undo -n NUMBER'
+```
+
+The changes happen at their normal place and with nearly their normal speed: only the first change of something
+that was there before costs a little more. `agent-sh` makes a restore point with the first command of an agent, for
+harnesses that were started without `undo run`. Agents cannot reach the old versions. What has changed again after
+the end is only undone with `--force`. Old versions are in `~/.local/state/undo`, for two weeks or 20 restore
+points of a directory, and less when the disk gets full.
 
 `--record=FILE` writes down which programs the command starts and how they end, which other
 computers they talk to, and what is different in the layer, as a JSON object on each line.
@@ -95,7 +112,9 @@ in a sandbox. In there, commands
 - can change the working directory, `/tmp`, and what Cargo keeps in `~/.cargo`;
 - can read the settings of Git, but not the keys in `~/.ssh` and `~/.yawl`, or anything else
   of the home directory: theirs is another one, which starts empty;
-- reach the network, because agents download things all the time, and can ask with `request`.
+- reach the network, because agents download things all the time, and can ask with `request`;
+- can add at most 75% of the free space to the disk (`--disk=75%`). The last part of each volume is for root in
+  any case, so the system goes on when a disk is full.
 
 All commands of one agent are in the same sandbox, so a server or a `tmux` session that one of
 them starts is there for the next ones, and ends with the agent. `sandbox run --with=PROCESS`
@@ -292,6 +311,7 @@ What each part has to show, and what tests it:
 | Commands | Hundreds of ordinary command lines give the same output as on Debian | `commands` |
 | Sandboxes | A program that tries to escape, by `setsid`, setuid programs, symbolic links, open descriptors, or using up memory and processes, reaches nothing outside, and nothing of it is left after the end | `sandboxes` |
 | Changes | Two agents change the same project at the same time. Applying one and dropping the other gives exactly the files of the first. Random operations give the same results in a layer as in a real directory. | `sandboxes` |
+| Restore points | After random changes by several threads at once, `undo` gives exactly the files from before, and doing it again those from after | `undo` |
 | Models | A program uses a model in a sandbox without network, and cannot find the key of a provider | `models` |
 | The desktop | Nobody sees or uses it before the user agrees, looking is not using, and Super+Esc ends it. A stand-in for a model does a task. | `screen-use` |
 | Control | An agent changes the network after the user agreed, and cannot do so, or answer the question itself, without that | `requests` |

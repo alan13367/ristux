@@ -5,8 +5,8 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
-    DeviceKind, FsResult, NodeKind, Notices, PollReady, SoundDevice, VfsError, counter::Counter,
-    timer::Timer, watch::Watch,
+    DeviceKind, FsResult, NodeKind, Notices, PollReady, RestorePoint, SoundDevice, VfsError,
+    counter::Counter, timer::Timer, watch::Watch,
 };
 use crate::{
     drivers::{display::Display, input::Reader, wireless},
@@ -35,6 +35,8 @@ pub enum Special {
     Sandbox(Arc<Holder>),
     Record(Arc<Record>),
     Process(Arc<ProcessHandle>),
+    /// Nothing can be done with it but closing it.
+    RestorePoint(#[expect(dead_code, reason = "it ends with the last of these")] Arc<RestorePoint>),
 }
 
 /// A number for something that threads wait for with `Event::Special`.
@@ -62,7 +64,8 @@ impl Special {
             | Self::Questions(_)
             | Self::Watch(_)
             | Self::Sandbox(_)
-            | Self::Process(_) => Err(VfsError::Invalid),
+            | Self::Process(_)
+            | Self::RestorePoint(_) => Err(VfsError::Invalid),
         }
     }
 
@@ -93,6 +96,7 @@ impl Special {
             Self::Sandbox(holder) => holder.poll(),
             Self::Record(record) => record.poll(),
             Self::Process(process) => process.poll(),
+            Self::RestorePoint(_) => PollReady::default(),
             Self::Watch(watch) => PollReady {
                 read: watch.has_ready(),
                 ..PollReady::default()
@@ -119,6 +123,7 @@ impl Special {
             Self::Sandbox(holder) => events.push(holder.event()),
             Self::Record(record) => events.push(record.event()),
             Self::Process(process) => events.push(process.event()),
+            Self::RestorePoint(_) => {}
         }
     }
 

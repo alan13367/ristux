@@ -170,7 +170,7 @@ pub fn file_context() -> FileContext {
 }
 
 pub fn current_credentials() -> Credentials {
-    file_context().credentials
+    current_credentials_only()
 }
 
 /// The same as `current_credentials`, but may be called with the file system locked.

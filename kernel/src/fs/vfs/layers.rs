@@ -3,23 +3,33 @@
 //! A layer has a directory below, which it never changes, and one for the changes. In that
 //! one, `files` has everything that is new or different, `gone` has an empty file for each
 //! name below that must not be seen any more, both with the directories that lead there, and
-//! `new` has files while they are copied. Programs can read all this, and so apply it.
+//! `new` has files while they are copied. `moved` has a symbolic link for each directory that is
+//! below, but has another name now. Its own name is the number of the directory in `files`, and it
+//! leads to the old path. `hidden` has a directory with the same number, which is for the names in
+//! the one that has moved what `gone` is for others. Programs can read all this, and so apply it.
 //!
 //! Only directories belong to the layer itself, with numbers of their own. A file is always the
 //! real one: below, or among the changes. So contents, mappings, and locks need nothing from
 //! here, but whoever changes a file has to call `own` before. That one asks for a copy, which
 //! is made without the lock of the file system.
 
-use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{
+    collections::BTreeMap,
+    format,
+    string::{String, ToString},
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
 use core::iter;
 
 use super::{
     At, Credentials, DirectoryEntry, File, FsResult, Ino, Name, NewContent, NewNode, NewTimes,
-    NodeInfo, NodeKind, NodeRef, Object, OpenCell, OpenFile, Vfs, VfsError, fences, notices, put,
-    saving, with_vfs,
+    NodeInfo, NodeKind, NodeRef, Object, OpenCell, OpenFile, Vfs, VfsError, fences, notices,
+    points, put, saving, with_vfs,
 };
 use crate::{
-    security::{Access, UserId},
+    security::{Access, UserId, sandbox::DEEPEST},
     sync::spinlock::SpinLock,
 };
 
@@ -30,6 +40,8 @@ const OWN_NUMBERS: Ino = 1 << 48;
 const FILES: &str = "files";
 const GONE: &str = "gone";
 const NEW: &str = "new";
+const MOVED: &str = "moved";
+const HIDDEN: &str = "hidden";
 const PAGE: usize = 4096;
 /// How much of a file is copied at a time.
 const CHUNK: usize = 64 * PAGE;
@@ -41,10 +53,42 @@ pub(super) struct Layer {
     /// Where the changes are.
     changes: NodeRef,
     new: NodeRef,
+    moved: NodeRef,
+    hidden: NodeRef,
+    /// For the directories in `files` that have moved.
+    sources: BTreeMap<NodeRef, Source>,
     maker: UserId,
     names: SpinLock<Names>,
     /// How often each directory is in use. The layer goes with the last one.
-    handles: BTreeMap<Ino, usize>,
+    handles: SpinLock<BTreeMap<Ino, usize>>,
+}
+
+/// Something in a layer, and what is below it there, which can be in another layer.
+#[derive(Clone, Copy)]
+pub(super) struct Faces([Option<NodeRef>; DEEPEST + 1]);
+
+impl Faces {
+    pub(super) fn each(&self) -> impl Iterator<Item = NodeRef> {
+        self.0.iter().map_while(|face| *face)
+    }
+
+    pub(super) fn has(&self, node: NodeRef) -> bool {
+        self.each().any(|face| face == node)
+    }
+}
+
+/// Both stay in use.
+#[derive(Clone, Copy)]
+struct Source {
+    /// What it shows from below. Nothing if somebody outside has removed that.
+    below: Option<NodeRef>,
+    gone: NodeRef,
+}
+
+impl Source {
+    fn parts(&self) -> impl Iterator<Item = NodeRef> + use<> {
+        [self.below, Some(self.gone)].into_iter().flatten()
+    }
 }
 
 /// The directories that somebody has seen.
@@ -62,7 +106,7 @@ struct Names {
 #[derive(Clone)]
 struct Dir {
     parent: Ino,
-    name: String,
+    name: Arc<str>,
     below: Option<NodeRef>,
     above: Option<NodeRef>,
     /// Which of its names below must not be seen.
@@ -76,24 +120,41 @@ impl Dir {
     }
 }
 
+/// What a directory consists of.
+#[derive(Clone, Copy)]
+struct Parts {
+    below: Option<NodeRef>,
+    above: Option<NodeRef>,
+    gone: Option<NodeRef>,
+}
+
 impl Names {
     /// The number of a directory, also of one that nobody has seen before.
-    fn number(&mut self, dir: Dir) -> Ino {
-        let key = (dir.below, dir.above);
+    fn number(&mut self, parent: Ino, name: &str, parts: Parts) -> Ino {
+        let Parts { below, above, gone } = parts;
+        let key = (below, above);
         if let Some(ino) = self.numbers.get(&key)
             && let Some(known) = self.dirs.get_mut(ino)
         {
-            known.parent = dir.parent;
-            if known.name != dir.name {
-                known.name = dir.name;
+            known.parent = parent;
+            if *known.name != *name {
+                known.name = Arc::from(name);
             }
-            if known.gone != dir.gone {
+            if known.gone != gone {
                 self.to_release.extend(known.gone);
-                self.to_retain.extend(dir.gone);
-                known.gone = dir.gone;
+                self.to_retain.extend(gone);
+                known.gone = gone;
             }
             return *ino;
         }
+        let dir = Dir {
+            parent,
+            name: Arc::from(name),
+            below,
+            above,
+            gone,
+            is_removed: false,
+        };
         // Programs then see the same number as outside, if it is free.
         let below = dir.below.map(|below| below.ino);
         let ino = match below.filter(|ino| *ino < OWN_NUMBERS && !self.dirs.contains_key(ino)) {
@@ -114,6 +175,22 @@ impl Layer {
     fn dir(&self, ino: Ino) -> FsResult<Dir> {
         let names = self.names.lock();
         names.dirs.get(&ino).cloned().ok_or(VfsError::NotFound)
+    }
+}
+
+/// What the operation that just failed needs first.
+pub(super) enum Wanted {
+    Copy(Copy),
+    /// The old version for a restore point.
+    Old(points::Old),
+}
+
+impl Wanted {
+    pub(super) fn run(&self) -> FsResult<()> {
+        match self {
+            Self::Copy(copy) => copy.run(),
+            Self::Old(old) => old.run(),
+        }
     }
 }
 
@@ -143,13 +220,23 @@ impl Vfs {
     }
 
     /// What a directory in a layer is without that.
-    fn below(&self, node: NodeRef) -> Option<NodeRef> {
+    pub(super) fn below(&self, node: NodeRef) -> Option<NodeRef> {
         self.layer(node)?.names.lock().dirs.get(&node.ino)?.below
     }
 
-    /// Whether this is a directory, or that directory in a layer.
-    pub(super) fn is_same(&self, real: NodeRef, node: NodeRef) -> bool {
-        iter::successors(Some(node), |node| self.below(*node)).any(|node| node == real)
+    /// Where the changes in a directory of a layer are, if there are some.
+    pub(super) fn above(&self, node: NodeRef) -> Option<NodeRef> {
+        self.layer(node)?.names.lock().dirs.get(&node.ino)?.above
+    }
+
+    /// What something is, also without the layers around it.
+    pub(super) fn faces(&self, node: NodeRef) -> Faces {
+        let mut faces = [None; DEEPEST + 1];
+        let all = iter::successors(Some(node), |node| self.below(*node));
+        for (face, node) in faces.iter_mut().zip(all) {
+            *face = Some(node);
+        }
+        Faces(faces)
     }
 
     /// Something on the volume where changes to this are saved.
@@ -218,9 +305,11 @@ impl Vfs {
             Some(mark) if self.is_directory(mark)? => Some(mark),
             _ => None,
         };
-        let below = match mark.is_some() && gone.is_none() {
-            true => None,
-            false => find(own.below)?,
+        let source = above.and_then(|above| layer.sources.get(&above));
+        let (below, gone) = match (source, mark.is_some() && gone.is_none()) {
+            (Some(source), _) => (source.below, Some(source.gone)),
+            (None, true) => (None, None),
+            (None, false) => (find(own.below)?, gone),
         };
         let below_dir = match below {
             Some(below) if self.is_directory(below)? => Some(below),
@@ -232,14 +321,8 @@ impl Vfs {
             (None, None) => return Ok(None),
             (_, above) => (below_dir, above),
         };
-        let ino = layer.names.lock().number(Dir {
-            parent: dir.ino,
-            name: String::from(name),
-            below,
-            above,
-            gone,
-            is_removed: false,
-        });
+        let parts = Parts { below, above, gone };
+        let ino = layer.names.lock().number(dir.ino, name, parts);
         Ok(Some(NodeRef { ino, ..dir }))
     }
 
@@ -276,7 +359,7 @@ impl Vfs {
             let dir = layer.dir(node.ino)?;
             return match dir.is_removed {
                 true => Err(VfsError::NotFound),
-                false => Ok(dir.name),
+                false => Ok(String::from(&*dir.name)),
             };
         }
         let mut entries = self.list(parent)?.into_iter();
@@ -287,19 +370,32 @@ impl Vfs {
     /// Creates something. Nothing has the name yet.
     pub(super) fn make(&mut self, dir: NodeRef, name: &str, node: &NewNode) -> FsResult<NodeRef> {
         if !self.is_layer(dir) {
+            self.keep_names(dir)?;
             let ino = self.volume_to_change(dir)?.create(dir.ino, name, node)?;
-            return Ok(NodeRef { ino, ..dir });
+            let made = NodeRef { ino, ..dir };
+            self.note_made(dir, made, matches!(node.content, NewContent::Directory))?;
+            return Ok(made);
         }
         let above = self.ensure_above(dir)?;
         let made = self.make(above, name, node)?;
         match node.content {
-            NewContent::Directory => self.lookup(dir, name)?.ok_or(VfsError::Io),
+            NewContent::Directory => {
+                self.forget_source(dir, made)?;
+                self.lookup(dir, name)?.ok_or(VfsError::Io)
+            }
             _ => Ok(made),
         }
     }
 
     pub(super) fn remove_name(&mut self, dir: NodeRef, name: &str) -> FsResult<()> {
         if !self.is_layer(dir) {
+            self.keep_names(dir)?;
+            if !self.points.is_empty()
+                && let Some(node) = self.lookup(dir, name)?
+                && !self.is_directory(node)?
+            {
+                self.keep_file(dir, node)?;
+            }
             return self.volume_to_change(dir)?.unlink(dir.ino, name);
         }
         let node = self.lookup(dir, name)?.ok_or(VfsError::NotFound)?;
@@ -317,7 +413,15 @@ impl Vfs {
 
     pub(super) fn remove_empty(&mut self, dir: NodeRef, name: &str) -> FsResult<()> {
         if !self.is_layer(dir) {
-            return self.volume_to_change(dir)?.remove_directory(dir.ino, name);
+            self.keep_names(dir)?;
+            let remove =
+                |vfs: &mut Self| vfs.volume_to_change(dir)?.remove_directory(dir.ino, name);
+            return match self.lookup(dir, name)? {
+                Some(node) if !self.points.is_empty() && self.is_directory(node)? => {
+                    self.removing_directory(node, remove)
+                }
+                _ => remove(self),
+            };
         }
         let node = self.lookup(dir, name)?.ok_or(VfsError::NotFound)?;
         if !self.is_layer(node) {
@@ -331,15 +435,22 @@ impl Vfs {
         let own = self.layer_mut(node)?.dir(node.ino)?;
         if let Some(gone) = own.gone {
             // Everything in it is hidden, and now also the directory.
-            for entry in self.list(gone)? {
-                self.remove_name(gone, &entry.name)?;
+            self.remove_marks(gone)?;
+            let layer = self.layer_mut(node)?;
+            let has_moved = own
+                .above
+                .is_some_and(|own| layer.sources.contains_key(&own));
+            if !has_moved {
+                let marks = self.ensure_gone(dir)?;
+                self.remove_empty(marks, name)?;
             }
-            let marks = self.ensure_gone(dir)?;
-            self.remove_empty(marks, name)?;
         }
         self.hide(dir, name)?;
         match own.above {
-            Some(_) => self.remove_empty(above, name)?,
+            Some(own) => {
+                self.remove_empty(above, name)?;
+                self.forget_source(node, own)?;
+            }
             None => self.touch(above)?,
         }
         let layer = self.layer_mut(node)?;
@@ -362,7 +473,38 @@ impl Vfs {
         if dir.mount != node.mount {
             return Err(VfsError::CrossDevice);
         }
+        self.keep_names(dir)?;
         self.volume_to_change(dir)?.link(dir.ino, name, node.ino)
+    }
+
+    fn move_on_volume(
+        &mut self,
+        (from, from_name): (NodeRef, &str),
+        (to, to_name): (NodeRef, &str),
+    ) -> FsResult<()> {
+        let rename = |vfs: &mut Self| {
+            let volume = vfs.volume_to_change(from)?;
+            volume.rename((from.ino, from_name), (to.ino, to_name))
+        };
+        if self.points.is_empty() {
+            return rename(self);
+        }
+        let node = self.lookup(from, from_name)?.ok_or(VfsError::NotFound)?;
+        let replaced = self.lookup(to, to_name)?;
+        if replaced == Some(node) {
+            return Ok(());
+        }
+        self.keep_move((from, node), (to, replaced))?;
+        match replaced {
+            Some(replaced) if self.is_directory(replaced)? => {
+                self.removing_directory(replaced, rename)?;
+            }
+            _ => rename(self)?,
+        }
+        if from != to && self.is_directory(node)? {
+            self.forget_places();
+        }
+        Ok(())
     }
 
     /// Moves something in a volume or in a layer. The caller has called `own` for a file.
@@ -375,19 +517,21 @@ impl Vfs {
             return Err(VfsError::CrossDevice);
         }
         if !self.is_layer(from) {
-            let volume = self.volume_to_change(from)?;
-            return volume.rename((from.ino, from_name), (to.ino, to_name));
+            return self.move_on_volume((from, from_name), (to, to_name));
         }
         let node = self.lookup(from, from_name)?.ok_or(VfsError::NotFound)?;
         let replaced = self.lookup(to, to_name)?;
         if replaced == Some(node) {
             return Ok(());
         }
-        // What is in it would have to be copied. Programs do that themselves after this error.
-        if self.below(node).is_some() {
+        let is_dir = self.is_layer(node);
+        let is_below = self.below(node).is_some();
+        // In layers inside of others, numbers do not last. What is in the directory would have to be
+        // copied. Programs do that themselves after this error.
+        let layer = self.layer(from).ok_or(VfsError::NotFound)?;
+        if is_below && (self.is_layer(layer.below) || self.is_layer(layer.changes)) {
             return Err(VfsError::CrossDevice);
         }
-        let is_dir = self.is_layer(node);
         match replaced.map(|replaced| self.is_layer(replaced)) {
             Some(false) if is_dir => return Err(VfsError::NotDirectory),
             Some(true) if !is_dir => return Err(VfsError::IsDirectory),
@@ -395,16 +539,173 @@ impl Vfs {
             _ => {}
         }
         let (above, to_above) = (self.ensure_above(from)?, self.ensure_above(to)?);
+        if is_below {
+            self.note_move(node, (from, from_name))?;
+        }
         self.hide(from, from_name)?;
         self.move_name((above, from_name), (to_above, to_name))?;
         if is_dir {
             let layer = self.layer_mut(node)?;
             if let Some(dir) = layer.names.get_mut().dirs.get_mut(&node.ino) {
                 dir.parent = to.ino;
-                dir.name = String::from(to_name);
+                dir.name = Arc::from(to_name);
             }
         }
         Ok(())
+    }
+
+    /// Notes where a directory is below, before it moves for the first time.
+    fn note_move(&mut self, node: NodeRef, (from, name): (NodeRef, &str)) -> FsResult<()> {
+        let above = self.ensure_above(node)?;
+        let layer = self.layer_mut(node)?;
+        if layer.sources.contains_key(&above) {
+            return Ok(());
+        }
+        let own = layer.dir(node.ino)?;
+        let below = own.below.ok_or(VfsError::NotFound)?;
+        let (moved, hidden, top) = (layer.moved, layer.hidden, layer.below);
+        let number = above.ino.to_string();
+        let path = self.path_below(top, below)?;
+        let link = NewNode {
+            content: NewContent::Symlink(&path),
+            ..self.for_layer(node)?
+        };
+        self.make(moved, &number, &link).map_err(|err| match err {
+            VfsError::NoSpace => err,
+            // A volume without links.
+            _ => VfsError::CrossDevice,
+        })?;
+        let gone = match own.gone {
+            Some(gone) => {
+                let from = self.layer_mut(from)?.dir(from.ino)?.gone;
+                let from = from.ok_or(VfsError::NotFound)?;
+                self.move_name((from, name), (hidden, &number))?;
+                gone
+            }
+            None => {
+                let gone = self.make(hidden, &number, &self.for_layer(node)?)?;
+                self.retain(gone)?;
+                gone
+            }
+        };
+        let names = self.layer_mut(node)?.names.get_mut();
+        if let Some(dir) = names.dirs.get_mut(&node.ino) {
+            dir.gone = Some(gone);
+        }
+        self.retain(gone)?;
+        self.retain(below)?;
+        let below = Some(below);
+        let sources = &mut self.layer_mut(node)?.sources;
+        sources.insert(above, Source { below, gone });
+        Ok(())
+    }
+
+    /// A directory that only the kernel needs.
+    fn for_layer(&self, node: NodeRef) -> FsResult<NewNode<'static>> {
+        Ok(NewNode {
+            content: NewContent::Directory,
+            owner: self.layer(node).ok_or(VfsError::NotFound)?.maker,
+            group: 0,
+            mode: 0o700,
+        })
+    }
+
+    /// The path from one directory on a volume down to another one.
+    fn path_below(&self, top: NodeRef, mut node: NodeRef) -> FsResult<String> {
+        let mut names = Vec::new();
+        while node != top {
+            let above = self.lookup(node, "..")?.ok_or(VfsError::NotFound)?;
+            if above == node {
+                return Err(VfsError::CrossDevice);
+            }
+            names.push(self.name_in(above, node)?);
+            node = above;
+        }
+        names.reverse();
+        Ok(names.join("/"))
+    }
+
+    /// Whether this directory has the changes of a layer.
+    pub(super) fn has_changes(&self, node: NodeRef) -> bool {
+        let mut layers = self.layers.iter().flatten();
+        layers.any(|layer| layer.changes == node)
+    }
+
+    /// The directory in `files` is gone, or new. So what had this number before does not count.
+    fn forget_source(&mut self, node: NodeRef, above: NodeRef) -> FsResult<()> {
+        let layer = self.layer_mut(node)?;
+        let (moved, hidden) = (layer.moved, layer.hidden);
+        let Some(source) = layer.sources.remove(&above) else {
+            return Ok(());
+        };
+        let number = above.ino.to_string();
+        self.remove_name(moved, &number)?;
+        self.remove_marks(source.gone)?;
+        self.remove_empty(hidden, &number)?;
+        source.parts().try_for_each(|part| self.release(part))
+    }
+
+    /// Finds again what directories in `files` show that had moved when the layer was used before.
+    /// The user can have written the links, so these must not lead to anything that the user could
+    /// not use without them.
+    fn find_sources(
+        &self,
+        top: NodeRef,
+        moved: NodeRef,
+        user: Credentials,
+    ) -> FsResult<BTreeMap<Ino, Option<NodeRef>>> {
+        let mut found = BTreeMap::new();
+        for entry in self.list(moved)? {
+            let (Ok(ino), NodeKind::Symlink) = (entry.name.parse(), entry.kind) else {
+                return Err(VfsError::Invalid);
+            };
+            if self.is_layer(moved) {
+                return Err(VfsError::CrossDevice);
+            }
+            let path = self.volume(moved)?.read_link(entry.ino)?;
+            let path = str::from_utf8(&path).map_err(|_| VfsError::Utf8)?;
+            found.insert(ino, self.find_source(top, path, user)?);
+        }
+        Ok(found)
+    }
+
+    fn find_source(
+        &self,
+        top: NodeRef,
+        path: &str,
+        user: Credentials,
+    ) -> FsResult<Option<NodeRef>> {
+        let fences = self.fences(user)?;
+        let reach = self.reach(&fences, top)?;
+        let mut here = (top, reach);
+        for name in path.split('/') {
+            if matches!(name, "" | "." | "..") {
+                return Err(VfsError::Invalid);
+            }
+            let info = self.info(here.0)?;
+            if !info.is_dir() {
+                return Ok(None);
+            }
+            if !info.metadata.can_access(user, Access::Execute) {
+                return Err(VfsError::PermissionDenied);
+            }
+            let Some(node) = self.lookup(here.0, name)? else {
+                return Ok(None);
+            };
+            let child = self.child(&fences, here.0, name)?;
+            if child.is_none_or(|child| child.node != node) {
+                // Something else is in front of it.
+                return Err(VfsError::PermissionDenied);
+            }
+            here = (node, self.reach_in(&fences, here, name, child)?);
+            if !here.1.is_visible() {
+                return Ok(None);
+            }
+        }
+        if !here.1.covers(reach) {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(self.is_directory(here.0)?.then_some(here.0))
     }
 
     pub(super) fn put_mode(&mut self, node: NodeRef, mode: u16) -> FsResult<()> {
@@ -432,11 +733,37 @@ impl Vfs {
         self.volume_to_change(node)?.set_times(node.ino, times)
     }
 
+    pub(super) fn retain_in_layer(&self, node: NodeRef) -> FsResult<()> {
+        let layer = self.layer(node).ok_or(VfsError::NotFound)?;
+        *layer.handles.lock().entry(node.ino).or_default() += 1;
+        Ok(())
+    }
+
+    /// Returns false if more than a number has to change.
+    pub(super) fn release_in_layer(&self, node: NodeRef) -> bool {
+        let Some(layer) = self.layer(node) else {
+            return false;
+        };
+        let is_removed = |dir: Dir| dir.is_removed;
+        if layer.dir(node.ino).map_or(true, is_removed) {
+            return false;
+        }
+        let mut handles = layer.handles.lock();
+        let is_last = handles.len() == 1;
+        match handles.get_mut(&node.ino) {
+            Some(count) if *count > 1 => *count -= 1,
+            Some(_) if !is_last => drop(handles.remove(&node.ino)),
+            _ => return false,
+        }
+        true
+    }
+
     pub(super) fn retain(&mut self, node: NodeRef) -> FsResult<()> {
         if self.is_layer(node) {
-            *self.layer_mut(node)?.handles.entry(node.ino).or_default() += 1;
+            self.retain_in_layer(node)?;
         } else {
-            self.volume_mut(node)?.retain(node.ino);
+            let is_there = self.volume_mut(node)?.retain(node.ino);
+            return is_there.then_some(()).ok_or(VfsError::NotFound);
         }
         Ok(())
     }
@@ -445,7 +772,7 @@ impl Vfs {
         if !self.is_layer(node) {
             return self.volume_mut(node)?.release(node.ino);
         }
-        let handles = &mut self.layer_mut(node)?.handles;
+        let handles = self.layer_mut(node)?.handles.get_mut();
         let count = handles.get_mut(&node.ino).ok_or(VfsError::NotFound)?;
         *count -= 1;
         if *count > 0 {
@@ -460,6 +787,9 @@ impl Vfs {
         self.end_watches_of_mount(node.mount);
         let layer = layer.ok_or(VfsError::NotFound)?;
         let mut result = Ok(());
+        for part in layer.sources.values().flat_map(Source::parts) {
+            result = result.and(self.release(part));
+        }
         for dir in layer.names.into_inner().dirs.into_values() {
             for part in dir.parts() {
                 result = result.and(self.release(part));
@@ -467,6 +797,8 @@ impl Vfs {
         }
         result
             .and(self.release(layer.new))
+            .and(self.release(layer.moved))
+            .and(self.release(layer.hidden))
             .and(self.release(layer.changes))
     }
 
@@ -492,7 +824,7 @@ impl Vfs {
     fn forget_removed(&mut self, node: NodeRef) -> FsResult<()> {
         self.settle();
         let layer = self.layer_mut(node)?;
-        let is_used = layer.handles.contains_key(&node.ino);
+        let is_used = layer.handles.get_mut().contains_key(&node.ino);
         let dirs = &mut layer.names.get_mut().dirs;
         if is_used || !dirs.get(&node.ino).is_some_and(|dir| dir.is_removed) {
             return Ok(());
@@ -546,6 +878,7 @@ impl Vfs {
             // Nobody has changed anything yet.
             self.put_times(made, times(&info))?;
             self.put_times(above, times(&parent))?;
+            self.forget_source(*node, made)?;
             self.retain(made)?;
             let names = self.layer_mut(*node)?.names.get_mut();
             names.numbers.remove(&(dir.below, None));
@@ -564,14 +897,9 @@ impl Vfs {
         self.settle();
         let chain = self.chain(node, |dir| dir.gone.is_some())?;
         let layer = self.layer_mut(node)?;
-        let new = NewNode {
-            content: NewContent::Directory,
-            owner: layer.maker,
-            group: 0,
-            mode: 0o700,
-        };
         let first = layer.dir(chain[0].ino)?.gone;
         let mut gone = first.ok_or(VfsError::NotFound)?;
+        let new = self.for_layer(node)?;
         for node in &chain[1..] {
             let name = self.layer_mut(*node)?.dir(node.ino)?.name;
             gone = self.make(gone, &name, &new)?;
@@ -585,6 +913,29 @@ impl Vfs {
         Ok(gone)
     }
 
+    /// Empties a directory for names that must not be seen.
+    fn remove_marks(&mut self, gone: NodeRef) -> FsResult<()> {
+        let mut path = vec![(gone, String::new())];
+        while let Some((dir, _)) = path.last() {
+            let dir = *dir;
+            let mut inside = None;
+            for entry in self.list(dir)? {
+                match entry.kind {
+                    NodeKind::Directory => inside = Some(entry),
+                    _ => self.remove_name(dir, &entry.name)?,
+                }
+            }
+            if let Some(DirectoryEntry { ino, name, .. }) = inside {
+                path.push((NodeRef { ino, ..dir }, name));
+            } else if let Some((_, name)) = path.pop()
+                && let Some((above, _)) = path.last()
+            {
+                self.remove_empty(*above, &name)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Makes sure that a name below is not seen any more.
     fn hide(&mut self, dir: NodeRef, name: &str) -> FsResult<()> {
         let own = self.layer_mut(dir)?.dir(dir.ino)?;
@@ -595,9 +946,8 @@ impl Vfs {
         let gone = self.ensure_gone(dir)?;
         let mark = NewNode {
             content: NewContent::File,
-            owner: self.layer_mut(dir)?.maker,
-            group: 0,
             mode: 0o600,
+            ..self.for_layer(dir)?
         };
         self.make(gone, name, &mark).map(drop)
     }
@@ -638,12 +988,12 @@ impl Vfs {
             };
         }
         let name = name.cloned().ok_or(VfsError::ReadOnly)?;
-        self.wanted = Some(Copy {
+        self.wanted = Some(Wanted::Copy(Copy {
             name,
             node,
             keeps_contents,
             handle: handle.map(|handle| handle.0.cell().cloned()).transpose()?,
-        });
+        }));
         Err(VfsError::IsBelow)
     }
 
@@ -682,16 +1032,19 @@ impl Vfs {
         if info.kind != NodeKind::File || !copy.keeps_contents || info.size == 0 {
             return Ok((place, None));
         }
-        let files = [(copy.node, false), (made, true)].map(|(node, is_new)| {
-            self.retain(node)?;
-            Ok::<_, VfsError>(self.add_open(OpenFile {
-                read: true,
-                write: is_new,
-                ..OpenFile::new(Object::Node(node, NodeKind::File), false)
-            }))
-        });
-        let [from, to] = files;
-        Ok((place, Some([from?, to?])))
+        let from = self.open_to_copy(copy.node, false)?;
+        let to = self.open_to_copy(made, true)?;
+        Ok((place, Some([from, to])))
+    }
+
+    /// Opens a file for `copy_contents`.
+    pub(super) fn open_to_copy(&mut self, node: NodeRef, is_new: bool) -> FsResult<Arc<OpenCell>> {
+        self.retain(node)?;
+        Ok(self.add_open(OpenFile {
+            read: true,
+            write: is_new,
+            ..OpenFile::new(Object::Node(node, NodeKind::File), false)
+        }))
     }
 
     fn finish_copy(&mut self, copy: &Copy, place: &str) -> FsResult<()> {
@@ -757,8 +1110,8 @@ impl Vfs {
                 false => Err(VfsError::Busy),
             };
         }
-        let mut parts = [changes; 3];
-        for (part, name) in parts.iter_mut().zip([FILES, GONE, NEW]) {
+        let mut parts = [changes; 5];
+        for (part, name) in parts.iter_mut().zip([FILES, GONE, NEW, MOVED, HIDDEN]) {
             let node = NewNode {
                 content: NewContent::Directory,
                 owner: user.euid,
@@ -771,7 +1124,16 @@ impl Vfs {
                 None => self.make(changes, name, &node)?,
             };
         }
-        let [files, gone, new] = parts;
+        let [files, gone, new, moved, hidden] = parts;
+        let mut sources = BTreeMap::new();
+        for (ino, below) in self.find_sources(below, moved, user)? {
+            let name = ino.to_string();
+            let gone = match self.lookup(hidden, &name)? {
+                Some(gone) if self.is_directory(gone)? => gone,
+                _ => return Err(VfsError::Invalid),
+            };
+            sources.insert(NodeRef { ino, ..files }, Source { below, gone });
+        }
         // From copies that a power cut has interrupted.
         for entry in self.list(new)? {
             self.remove_name(new, &entry.name)?;
@@ -780,28 +1142,34 @@ impl Vfs {
             dirs: BTreeMap::new(),
             numbers: BTreeMap::new(),
             next: OWN_NUMBERS,
-            to_retain: vec![changes, new],
+            to_retain: vec![changes, new, moved, hidden],
             to_release: Vec::new(),
         };
-        let root = names.number(Dir {
-            parent: 0,
-            name: String::new(),
+        let parts = Parts {
             below: Some(below),
             above: Some(files),
             gone: Some(gone),
-            is_removed: false,
-        });
+        };
+        let root = names.number(0, "", parts);
         let layer = Layer {
             below,
             root,
             changes,
             new,
+            moved,
+            hidden,
+            sources,
             maker: user.euid,
             names: SpinLock::new(names),
-            handles: BTreeMap::new(),
+            handles: SpinLock::new(BTreeMap::new()),
         };
+        for part in layer.sources.values().flat_map(Source::parts) {
+            self.retain(part)?;
+        }
         let index = put(&mut self.layers, layer);
         self.settle();
+        // Restore points are not for what is in there.
+        self.forget_places();
         Ok(NodeRef {
             mount: FIRST + index,
             ino: root,
@@ -811,6 +1179,9 @@ impl Vfs {
     /// What a directory from outside is in the layers around these programs.
     pub(super) fn inside(&self, fences: &fences::Fences, node: NodeRef) -> FsResult<NodeRef> {
         let mut node = node;
+        if fences.is_only_layer(self, node) {
+            return Ok(node);
+        }
         // One that replaces something in a layer is where it belongs.
         while let Some(next) = self.enter_layer(fences, node)?
             && next != node
@@ -848,7 +1219,7 @@ impl Vfs {
 
 impl Copy {
     /// Makes the copy. The caller has no locks.
-    pub(super) fn run(&self) -> FsResult<()> {
+    fn run(&self) -> FsResult<()> {
         let (place, files) = saving::with_space(|vfs| vfs.start_copy(self))?;
         let result = match files {
             Some(files) => copy_contents(files.map(File::new)),
@@ -867,7 +1238,7 @@ impl Copy {
 }
 
 /// Copies what is not zero.
-fn copy_contents([from, to]: [File; 2]) -> FsResult<()> {
+pub(super) fn copy_contents([from, to]: [File; 2]) -> FsResult<()> {
     let size = from.stat()?.info.size;
     to.truncate(size)?;
     let mut buffer = vec![0; CHUNK];
@@ -898,7 +1269,7 @@ fn copy_contents([from, to]: [File; 2]) -> FsResult<()> {
     Ok(())
 }
 
-fn times(info: &NodeInfo) -> NewTimes {
+pub(super) fn times(info: &NodeInfo) -> NewTimes {
     NewTimes {
         atime: Some(info.atime),
         mtime: Some(info.mtime),

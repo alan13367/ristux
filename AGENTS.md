@@ -91,8 +91,8 @@ number wraps around. GitHub runs the unit tests and Clippy. Run those of what yo
 | --- | --- |
 | Processes, signals, scheduler | `processes`, `ipc`, `tracing` |
 | Memory of programs, or of the kernel | `memory`, `load` |
-| Files, paths, permissions | `files`, `permissions`, `sandboxes` |
-| `ext2/`, a disk driver | `unit_tests.py programs`, `disks`, `sd-cards`, `scripts/power_cuts.py` (needs `e2fsprogs`) |
+| Files, paths, permissions | `files`, `permissions`, `sandboxes`, `undo` |
+| `ext2/`, `programs/src/ext2/`, a disk driver | `unit_tests.py programs`, `disks`, `damage`, `sd-cards`, `scripts/power_cuts.py` (needs `e2fsprogs`) |
 | `fat/`, `foreign/`, `volumes` | `volumes`, `automount` |
 | `partitions/`, `disk_install` | `unit_tests.py partitions setup`, `volumes`, `install` |
 | Sandboxes, `seccomp`, `linux`, `bwrap` | `sandboxes`, `portal` |
@@ -105,7 +105,7 @@ number wraps around. GitHub runs the unit tests and Clippy. Run those of what yo
 | USB, input | `usb`, `input`, `sticks`, `adapter` |
 | Sound, urgent threads | `sound`, `music` |
 | Console, screen, power | `terminals`, `screen`, `display`, `sizes`, `poweroff-button` |
-| Encryption, `aes.rs`, `unlock`, `programs/luks` | `encryption`, `scripts/check_install.py uefi-encrypted` |
+| Encryption, `aes.rs`, `unlock`, `programs/luks` | `encryption`, `damage`, `scripts/check_install.py uefi-encrypted` |
 | `init`, installer, `firmware.rs` | `install` |
 | `pkg`, `init`, `rootfs/grub.cfg`, where files are | `pkg`, `make check-updates` |
 | `systemctl`, `cron`, `timedatectl` | `services`, `cron`, `clock` |
@@ -165,11 +165,13 @@ number wraps around. GitHub runs the unit tests and Clippy. Run those of what yo
 - All paths go through `Vfs::walk`, which checks the permissions. Refer to an open file by its `fs::File`,
   never by a path.
 - Use the methods of `Vfs` (`lookup`, `make`, `remove_name`, `move_name`, `put_mode`, ...) instead of those of
-  a volume, and call `own` before changing a file that was found by a path. Layers depend on both.
+  a volume, and call `own` before changing a file that was found by a path, and `keep_contents` or `keep_details`
+  after it. Layers and restore points depend on these.
 - Only `fs/vfs/contents.rs` calls `read`, `write`, and `set_size` of a volume.
-- `with_vfs` has the file system alone, and `look` shares it, for what changes nothing. Pipes, sockets, and
-  terminals need neither (`fs/vfs/streams.rs`). A new case in
-  `fs/vfs/shared.rs` must do the same as the method for the whole lock.
+- `with_vfs` has the file system alone, and `look` shares it. What changes files with `look` first takes the locks
+  of all of them at once with `changing::change`, and then checks again what it has found. Pipes, sockets, and
+  terminals need neither (`fs/vfs/streams.rs`). A new case in `fs/vfs/shared.rs` must do the same as the method
+  for the whole lock, and return `None` before it has changed anything.
 - What one call changes on a volume happens with the file system locked once, through `saving::with_space` or
   `change_names`. Contents go through `put_blocks` as such, and everything else as metadata.
 

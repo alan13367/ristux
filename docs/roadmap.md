@@ -37,7 +37,10 @@ matters to some.
 | Gap | Weight | What it takes |
 | --- | --- | --- |
 | ext4 and NTFS can only be read | Later | Writing to them is a risk for the data of others |
-| No snapshots | Hurts | An own place for old blocks, or a file system that has them |
+| No snapshots of a whole disk. `undo` is for what changes in a directory while a command runs. | Later | An own place for old blocks, or a file system that has them |
+| Nobody notices when a disk returns wrong contents | Later | Checksums, at least of metadata, as ext4 has them |
+| Free space is not reported to SSDs (TRIM), which get slower without it | Later | A call for drivers, and `fstrim` |
+| Names have to be UTF-8, a directory has at most 32,000 others in it, and `RENAME_EXCHANGE`, `O_TMPFILE`, and extended attributes are missing | Later | Few programs need these, and most of them have another way |
 | No swap or backups | Later | |
 
 ### Keeping it running
@@ -98,17 +101,16 @@ In this order, because each part makes the next one easier to trust:
    the owner wants it.
 3. **Faster Wi-Fi.** 802.11n and ac: most people have no cable, and 54 Mbit/s is what they notice first.
 4. **A debugger.** Agents and people find mistakes with it that they otherwise guess at. `ptrace` is there.
-5. **Snapshots.** Going back to how files were an hour ago makes it safe to let an agent work.
-6. **Sound over HDMI.**
-7. **Position-independent programs of our own,** and then a kernel that moves itself.
-8. **The network.** Joining groups, then mDNS; HTTP/2 and proxies in `curl`; keep-alive and selective
+5. **Sound over HDMI.**
+6. **Position-independent programs of our own,** and then a kernel that moves itself.
+7. **The network.** Joining groups, then mDNS; HTTP/2 and proxies in `curl`; keep-alive and selective
    acknowledgments in TCP.
-9. **The desktop.** Microphones for programs for Linux, scaling, input methods, and text from right to left,
+8. **The desktop.** Microphones for programs for Linux, scaling, input methods, and text from right to left,
    with the protocols of Wayland that they need (`text-input`, fractional scale, `xdg-activation`,
    `xdg-foreign`).
-10. **Updates of microcode,** as a package that the boot loader hands over. QEMU ignores them, so only the
-    target can show whether this works.
-11. **Laptops,** which are nice to have: ACPI bytecode, battery, lid, touchpads, and suspend.
+9. **Updates of microcode,** as a package that the boot loader hands over. QEMU ignores them, so only the
+   target can show whether this works.
+10. **Laptops,** which are nice to have: ACPI bytecode, battery, lid, touchpads, and suspend.
 
 What agents still need is in [agents.md](agents.md#what-is-missing).
 

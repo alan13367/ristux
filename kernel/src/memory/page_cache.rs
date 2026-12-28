@@ -6,8 +6,8 @@
 //! first, and get back what they still use (`process::make_room`). A page that a program changed through
 //! a mapping is dirty until it is written to the file. It cannot go before that.
 //!
-//! Only `fs` adds and removes pages, under the lock of the file system. Page faults only
-//! look, so they need no more than the spin lock here. It is taken last, just before
+//! Only `fs` adds and removes pages, with the lock of the file system, which it can share, and that of
+//! the file. Page faults only look, so they need no more than the spin lock here. It is taken last, just before
 //! those of the frames and the heap.
 
 use alloc::{

@@ -137,8 +137,8 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     drivers::watchdog::start();
     arch::x86_64::hardware_errors::start_watch();
     // An installed disk can have several versions of the system, and the boot loader chooses one.
-    // If the disk is encrypted, a program from the boot files opens it first.
-    let first = boot_config::value("rdinit")
+    // If the disk is encrypted or damaged, a program from the boot files comes first.
+    let first = fs::root_helper()
         .or_else(|| boot_config::value("init"))
         .unwrap_or("/bin/init");
     println!("init: spawning {}", first);

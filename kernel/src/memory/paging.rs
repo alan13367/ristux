@@ -16,6 +16,9 @@ const USER: u64 = 1 << 2;
 const WRITE_THROUGH: u64 = 1 << 3;
 const CACHE_DISABLE: u64 = 1 << 4;
 const HUGE_PAGE: u64 = 1 << 7;
+/// The processor ignores this one. The page exists, but nobody can reach it, also not the kernel for
+/// the program.
+const OUT_OF_REACH: u64 = 1 << 9;
 const NX: u64 = 1 << 63;
 pub const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
 const IA32_EFER: u32 = 0xc000_0080;
@@ -91,7 +94,7 @@ impl PageFlags {
     }
 
     pub fn user_no_access() -> Self {
-        Self(PRESENT | nx_bit(false))
+        Self(OUT_OF_REACH)
     }
 
     pub fn user_readable(executable: bool) -> Self {
@@ -659,7 +662,7 @@ pub unsafe fn map_page_at(
     // SAFETY: as above.
     let entry = unsafe { &mut (*p1).entries[p1_index(virt)] };
 
-    if *entry & PRESENT != 0 {
+    if is_page(*entry) {
         if (*entry & ADDR_MASK) as usize == phys {
             return Err(PagingError::AlreadyMapped);
         }
@@ -688,7 +691,7 @@ unsafe fn unmap_page_at(p4: *mut PageTable, virt: usize) -> Result<usize, Paging
     // SAFETY: as above.
     let entry = unsafe { &mut (*p1).entries[p1_index(virt)] };
 
-    if *entry & PRESENT == 0 {
+    if !is_page(*entry) {
         return Err(PagingError::NotMapped);
     }
 
@@ -827,7 +830,7 @@ pub unsafe fn for_each_page(
             if virt >= range.end {
                 break;
             }
-            let goes_on = *entry & PRESENT == 0 || visit(virt, entry);
+            let goes_on = !is_page(*entry) || visit(virt, entry);
             virt += FRAME_SIZE;
             if !goes_on {
                 return virt;
@@ -843,8 +846,9 @@ pub const fn frame_of(entry: u64) -> Frame {
     }
 }
 
-pub const fn is_present(entry: u64) -> bool {
-    entry & PRESENT != 0
+/// Whether an entry of the last level leads to a page.
+pub const fn is_page(entry: u64) -> bool {
+    entry & (PRESENT | OUT_OF_REACH) != 0
 }
 
 /// Whether something was written there since the page exists.

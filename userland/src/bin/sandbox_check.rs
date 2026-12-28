@@ -101,6 +101,20 @@ fn mode(path: &str) -> u32 {
     u32::from_le_bytes([data[24], data[25], data[26], data[27]]) & 0o7777
 }
 
+/// Of the file itself, and not of what a link leads to.
+fn number(path: &str) -> u64 {
+    let mut data = [0; 144];
+    let _ = sys::lstat(cstr(path.as_bytes()).as_ptr(), data.as_mut_ptr());
+    data[8..16].iter().rev().fold(0, |number, byte| number << 8 | u64::from(*byte))
+}
+
+/// The working directory.
+fn here() -> String {
+    let mut path = [0; 128];
+    let len = sys::getcwd(path.as_mut_ptr(), path.len()).max(1) as usize;
+    String::from_utf8_lossy(&path[..len - 1]).into_owned()
+}
+
 fn exists(path: &str) -> isize {
     let mut data = [0; 144];
     sys::stat(cstr(path.as_bytes()).as_ptr(), data.as_mut_ptr())
@@ -1438,8 +1452,11 @@ fn check_layers(checks: &mut Checks) {
         checks.is(
             "move a directory from below",
             two(sys::rename, "dir", "x"),
-            EXDEV,
+            0,
         );
+        checks.is("it is gone there", exists("dir"), ENOENT);
+        checks.that("and here", contents("x/file") == b"dir/file+more");
+        checks.is("move it back", two(sys::rename, "x", "dir"), 0);
         checks.is("move a new directory", two(sys::rename, "full", "new"), 0);
         checks.that("with what is in it", names("new") == "moved");
         checks.is("into itself", two(sys::rename, "new", "new/x"), EINVAL);
@@ -1465,12 +1482,7 @@ fn check_layers(checks: &mut Checks) {
             mode("dir") == 0o700 && mode("empty/x") == 0o600,
         );
         let _ = one(sys::chdir, "dir/deep");
-        let mut path = [0; 128];
-        let len = sys::getcwd(path.as_mut_ptr(), path.len()).max(1) as usize;
-        checks.that(
-            "the path",
-            path[..len - 1] == *format!("{base}/dir/deep").as_bytes(),
-        );
+        checks.that("the path", here() == format!("{base}/dir/deep"));
         checks.is(
             "the way up",
             try_open("../../by_dots", WRITE_ONLY | CREATE),
@@ -1515,6 +1527,165 @@ fn check_layers(checks: &mut Checks) {
     });
     checks.is("a later sandbox goes on with them", status as isize, 0);
     let _ = sys::close(again);
+}
+
+/// Directories from below that move, also when the layer is used again.
+fn check_moves(checks: &mut Checks) {
+    let (base, changes) = prepare_layer();
+    let before = tree(&base);
+    let moved = format!("{changes}/moved");
+    let in_layer = |checks: &mut Checks, name: &str, act: &dyn Fn() -> Vec<bool>| {
+        let sandbox = layered(&base, &changes);
+        let status = status_in(sandbox, || {
+            let _ = one(sys::chdir, &base);
+            let wrong = act().iter().position(|works| !works);
+            wrong.map_or(0, |index| index as i32 + 1)
+        });
+        let _ = sys::close(sandbox);
+        checks.is(name, status as isize, 0);
+    };
+    let is_right = || {
+        contents("dir/deep/file") == b"dir/deep/file"
+            && contents("dir/deep/new") == b"new"
+            && names("dir") == "a b deep"
+            && names("moved").is_empty()
+            && names("full").is_empty()
+            && names(".") == "dir file full link moved other"
+    };
+    in_layer(checks, "move directories", &|| {
+        let old = number("dir/deep");
+        put("dir/deep/new", b"new");
+        let open = open("dir/deep/file", READ_ONLY) as i32;
+        let results = vec![
+            one(sys::unlink, "dir/file") == 0,
+            two(sys::rename, "dir", "moved") == 0,
+            names("moved") == "deep",
+            exists("dir") == ENOENT,
+            mkdir("dir") == 0,
+            names("dir").is_empty(),
+            // Something in it was removed, and the new one has a name that was, too.
+            two(sys::rename, "moved", "dir/x") == 0,
+            names("dir/x") == "deep",
+            two(sys::rename, "dir/x", "moved") == 0,
+            two(sys::rename, "moved", "moved/x") == EINVAL,
+            two(sys::rename, "moved", "full") == -39,
+            two(sys::rename, "file", "moved") == -21,
+            two(sys::rename, "moved", "file") == ENOTDIR,
+            one(sys::chdir, "moved/deep") == 0,
+            two(sys::rename, "../../moved/deep", "../../full/deep") == 0,
+            here() == format!("{base}/full/deep"),
+            contents("file") == b"dir/deep/file",
+            one(sys::chdir, "../..") == 0,
+            two(sys::rename, "full", "dir") == 0,
+            two(sys::rename, "empty", "full") == 0,
+            number("dir/deep") == old,
+            sys::read(open, &mut [0; 32]) == 13,
+            is_right(),
+        ];
+        let _ = sys::close(open);
+        results
+    });
+    in_layer(checks, "after a while", &|| vec![is_right()]);
+    checks.that("nothing has moved below", tree(&base) == before);
+    let count = || names(&moved).split_whitespace().count();
+    checks.that("each move is noted", count() == 4);
+
+    // What was hidden there must not come back when what is in front of it goes.
+    remove(&format!("{base}/empty"));
+    in_layer(checks, "without the old directory", &|| {
+        vec![
+            is_right(),
+            one(sys::rmdir, "full") == 0,
+            exists("full") == ENOENT,
+            mkdir("full") == 0,
+            names("full").is_empty(),
+        ]
+    });
+    in_layer(checks, "remove one that has moved", &|| {
+        remove("dir");
+        vec![
+            exists("dir") == ENOENT,
+            mkdir("dir") == 0,
+            names("dir").is_empty(),
+            one(sys::rmdir, "moved") == 0,
+        ]
+    });
+    checks.that("no notes are left", count() == 0);
+    checks.that("nor marks", names(&format!("{changes}/hidden")).is_empty());
+    in_layer(checks, "and later", &|| {
+        vec![names(".") == "dir file full link other", names("dir").is_empty()]
+    });
+}
+
+/// Writes down a move as the kernel does. Returns the path of the link.
+fn forge(changes: &str, new: &str, old: &str) -> String {
+    let mut place = format!("{changes}/files");
+    let _ = mkdir(&place);
+    for name in new.split('/') {
+        place += &format!("/{name}");
+        let _ = mkdir(&place);
+    }
+    let moved = format!("{changes}/moved");
+    let _ = mkdir(&moved);
+    let hidden = format!("{changes}/hidden");
+    let _ = mkdir(&hidden);
+    let _ = mkdir(&format!("{hidden}/{}", number(&place)));
+    let link = format!("{moved}/{}", number(&place));
+    let _ = two(sys::symlink, old, &link);
+    link
+}
+
+/// Links that programs have written must not lead out of the directory, or around rules.
+fn check_forged_moves(checks: &mut Checks) {
+    let (base, changes) = prepare_layer();
+    for (old, error) in [
+        ("../read", EINVAL),
+        ("dir/../../read", EINVAL),
+        ("/etc", EINVAL),
+        ("dir//deep", EINVAL),
+        ("dir/.", EINVAL),
+    ] {
+        let link = forge(&changes, "x", old);
+        checks.is(old, layer(create(), &base, &changes), error);
+        let _ = one(sys::unlink, &link);
+    }
+    put(&format!("{changes}/moved/x"), b"");
+    checks.is("not a link", layer(create(), &base, &changes), EINVAL);
+    let _ = one(sys::unlink, &format!("{changes}/moved/x"));
+
+    let outer = usual();
+    let _ = allow(outer, &base, ALL);
+    let _ = allow(outer, &changes, ALL);
+    let _ = allow(outer, &format!("{base}/dir"), 0);
+    let _ = allow(outer, &format!("{base}/full"), READ);
+    let status = status_in(outer, || {
+        let attempt = |old: &str| {
+            let link = forge(&changes, "x", old);
+            let sandbox = create();
+            let _ = allow(sandbox, "/", ALL);
+            let result = layer(sandbox, &base, &changes);
+            let mut found = String::new();
+            if result == 0 {
+                let status = status_in(sandbox, || {
+                    i32::from(!names(&format!("{base}/x")).is_empty())
+                });
+                found = format!("{status}");
+            }
+            let _ = sys::close(sandbox);
+            let _ = one(sys::unlink, &link);
+            (result, found)
+        };
+        let results = [
+            // It does not exist for these programs, like the next one, which nobody has.
+            attempt("dir/deep") == (0, String::from("0")),
+            attempt("none/deep") == (0, String::from("0")),
+            attempt("full").0 == EACCES,
+        ];
+        let wrong = results.iter().position(|works| !works);
+        wrong.map_or(0, |index| index as i32 + 1)
+    });
+    let _ = sys::close(outer);
+    checks.is("links around rules", status as isize, 0);
 }
 
 fn check_layer_rules(checks: &mut Checks) {
@@ -1651,6 +1822,8 @@ fn check_layer_rules(checks: &mut Checks) {
                 mkdir("empty") == 0,
                 try_open("dir/deep/new", WRITE_ONLY | CREATE) == 0,
                 chmod("dir/deep", 0o700) == 0,
+                // Programs copy it then.
+                two(sys::rename, "dir/deep", "x") == EXDEV,
                 names(".") == "dir empty file full link",
             ];
             results
@@ -1780,6 +1953,7 @@ fn check_layers_of_users(checks: &mut Checks) {
     let _ = chmod(&format!("{base}/shared"), 0o1777);
     let _ = mkdir(&format!("{base}/secret"));
     put(&format!("{base}/secret/file"), b"secret");
+    let _ = mkdir(&format!("{base}/secret/inner"));
     let _ = chmod(&format!("{base}/secret"), 0o700);
     put(&format!("{base}/shared/program"), b"#!/bin/true\n");
     let _ = chmod(&format!("{base}/shared/program"), 0o4777);
@@ -1798,6 +1972,13 @@ fn check_layers_of_users(checks: &mut Checks) {
         let _ = mkdir(&format!("{own}/files"));
         let _ = mkdir(&format!("{own}/files/secret"));
         let _ = chmod(&format!("{own}/files/secret"), 0o777);
+        let link = forge(&own, "shared/x", "secret/inner");
+        checks.is(
+            "a link into a secret directory",
+            layer(create(), &base, &own),
+            EACCES,
+        );
+        let _ = one(sys::unlink, &link);
         let sandbox = create();
         let _ = allow(sandbox, "/", ALL);
         checks.is("a layer", layer(sandbox, &base, &own), 0);
@@ -1910,10 +2091,6 @@ fn same_at_random(base: &str, real: &str, seed: u64) -> i32 {
             }
         };
         let found = act(base);
-        // Only a directory from below cannot move.
-        if what == 7 && found == EXDEV {
-            continue;
-        }
         let wanted = act(real);
         if found != wanted {
             let _ = sys::write(
@@ -2188,6 +2365,8 @@ fn main(args: &[&[u8]]) -> i32 {
     check_terminals(&mut checks);
     check_nested(&mut checks);
     check_layers(&mut checks);
+    check_moves(&mut checks);
+    check_forged_moves(&mut checks);
     check_layer_rules(&mut checks);
     check_layers_of_users(&mut checks);
     check_same_as_real(&mut checks);

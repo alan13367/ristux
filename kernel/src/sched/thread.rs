@@ -365,6 +365,10 @@ impl Thread {
         self.mutexes.store(held & !rank.bit(), Ordering::Relaxed);
     }
 
+    pub fn has_memory(&self) -> bool {
+        self.root.load(Ordering::Relaxed) != 0
+    }
+
     pub fn memory(&self) -> Option<Arc<Memory>> {
         self.memory.lock().clone()
     }

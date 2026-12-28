@@ -5,7 +5,7 @@ use alloc::{string::String, sync::Arc};
 use super::*;
 use crate::fs::{
     At, ByteRange, File, LockKind, LockOwner, NewContent, NewTimes, NodeKind, Notices, OpenOptions,
-    Record, SetTimes, Stat, VfsError, VolumeStats,
+    Record, RestorePoint, SetTimes, Stat, VfsError, VolumeStats,
     counter::Counter,
     pipe::{self, Pipe},
     special::Special,
@@ -58,6 +58,13 @@ pub(super) fn memfd_create(name_ptr: usize, flags: u32) -> Result<u64, i64> {
 
 pub(super) fn inotify_init(flags: i32) -> Result<u64, i64> {
     add_special(Special::Notices(Arc::new(Notices::new())), flags)
+}
+
+/// Keeps the old versions of what changes in a directory, until the result is closed.
+pub(super) fn restore_point(top: usize, store: usize, flags: i32) -> Result<u64, i64> {
+    check_flags(flags, O_CLOEXEC as i32)?;
+    let point = RestorePoint::new(&file(top)?, &file(store)?, user()).map_err(errno)?;
+    add_special(Special::RestorePoint(Arc::new(point)), flags)
 }
 
 fn notices(fd: usize) -> Result<Arc<Notices>, i64> {
@@ -193,7 +200,7 @@ fn done(result: Result<(), VfsError>) -> Result<u64, i64> {
 
 pub(super) fn errno(err: VfsError) -> i64 {
     match err {
-        VfsError::NotFound => ENOENT,
+        VfsError::NotFound | VfsError::Stale => ENOENT,
         VfsError::NotDirectory => ENOTDIR,
         VfsError::IsDirectory => EISDIR,
         VfsError::NotEmpty => ENOTEMPTY,
@@ -238,6 +245,7 @@ pub(super) fn errno(err: VfsError) -> i64 {
         VfsError::NotTerminal => ENOTTY,
         // The signal stops it first.
         VfsError::Background => RESTART,
+        VfsError::Damaged => EUCLEAN,
         VfsError::Io => EIO,
         VfsError::ClockSet => ECANCELED,
     }
@@ -1688,7 +1696,7 @@ fn write_statfs(buf: usize, stats: &VolumeStats) -> Result<u64, i64> {
         stats.block_size,
         stats.blocks,
         stats.blocks_free,
-        stats.blocks_free,
+        stats.blocks_available,
         stats.files,
         stats.files_free,
         0,

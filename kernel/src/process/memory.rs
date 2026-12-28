@@ -518,6 +518,11 @@ pub fn handle_page_fault(fault_addr: usize, error_code: u64) -> Result<(), Unusa
     memory.prepare(fault_addr, 1, access)
 }
 
+/// Whether there is something at an address, which can forbid what the program has tried.
+pub fn is_mapped(addr: usize) -> bool {
+    current().is_ok_and(|memory| memory.space.lock().is_mapped(addr))
+}
+
 pub fn current_heap_break() -> usize {
     current().map_or(0, |memory| memory.space.lock().heap_break)
 }

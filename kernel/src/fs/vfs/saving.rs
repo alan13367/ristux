@@ -6,7 +6,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use super::{Mount, Vfs, Volume, with_vfs};
+use super::{Mount, Vfs, Volume, look, look_to_change, with_vfs};
 use crate::{
     fs::{
         ext2::{self, HAS_CHANGED, waiting_blocks},
@@ -134,16 +134,18 @@ impl Volume {
         }
     }
 
-    fn finish_saving(&mut self, work: Work, result: FsResult<()>) {
+    /// Returns memory to be dropped when nobody waits for the file system any more.
+    fn finish_saving(&mut self, work: Work, result: FsResult<()>) -> Option<ext2::Unused> {
         match (self, work) {
             (Self::Ext2(fs), Work::Journal(work)) => {
-                fs.finish_saving(work, result.map_err(|_| ristux_ext2::Error::Disk));
+                fs.finish_saving(work, result.map_err(|_| ristux_ext2::Error::Disk))
             }
             (Self::Fat(fs), Work::Fat(work)) => {
                 let mut fs = fs.lock();
                 fs.finish_saving(work, result.map_err(|_| ristux_fat::Error::Disk));
+                None
             }
-            _ => {}
+            _ => None,
         }
     }
 
@@ -224,7 +226,7 @@ impl Saver {
 
     /// Makes all changes safe. With `is_quiet`, the volumes are complete after that.
     fn save_volumes(&self, is_quiet: bool) {
-        let volumes: Vec<u32> = with_vfs(|vfs| {
+        let volumes: Vec<u32> = look(|vfs| {
             let mounts = vfs.mounts.iter().flatten();
             let is_mine = |mount: &&Mount| matches!(mount.volume, Volume::Fat(_)) == self.is_fat;
             mounts.filter(is_mine).map(|mount| mount.id).collect()
@@ -301,7 +303,7 @@ pub(super) fn note_detached() {
 
 /// Closes the volumes to which no path leads, and that nobody uses any more.
 fn close_detached() {
-    let volumes: Vec<(u32, bool)> = with_vfs(|vfs| {
+    let volumes: Vec<(u32, bool)> = look(|vfs| {
         let over = vfs.mounts.iter().flatten().filter(|mount| is_over(mount));
         over.map(|mount| (mount.id, matches!(mount.volume, Volume::Fat(_))))
             .collect()
@@ -342,12 +344,14 @@ fn save(id: u32, is_quiet: bool) {
         }
     };
     let mut done = Some((work, result));
+    let mut unused = None;
     let _ = with_volume(&mut |volume| {
         if let Some((work, result)) = done.take() {
-            volume.finish_saving(work, result);
+            unused = volume.finish_saving(work, result);
         }
         Ok(None)
     });
+    drop(unused);
     sched::notify(Event::Saved);
 }
 
@@ -374,7 +378,7 @@ fn wait_for_those(is_wanted: impl Fn(&Mount) -> bool) -> FsResult<()> {
         let saver = mount.volume.saver();
         saver.is_some_and(|saver| saver.has_thread.load(Ordering::Relaxed))
     };
-    let changes: Vec<Progress> = with_vfs(|vfs| {
+    let changes: Vec<Progress> = look(|vfs| {
         let mounts = vfs.mounts.iter().flatten();
         mounts
             .filter(|mount| is_wanted(mount) && has_thread(mount))
@@ -396,11 +400,11 @@ pub fn wait_for_room(is_fat: bool) {
 /// How often a change waits for memory.
 const MOST_TRIES: usize = 16;
 /// Somebody else could change the same files all the time.
-const MOST_COPIES: usize = 16;
+const MOST_COPIES: usize = 256;
 
 /// Repeats something that failed for want of space, once blocks that were freed shortly before
-/// can be used again, or because files have to be copied into a layer first. The caller has no
-/// locks.
+/// can be used again, or because files have to be copied into a layer first, or their old versions
+/// for a restore point. The caller has no locks.
 pub fn with_space<T>(mut f: impl FnMut(&mut Vfs) -> FsResult<T>) -> FsResult<T> {
     for _ in 0..MOST_COPIES {
         let mut wanted = None;
@@ -410,7 +414,7 @@ pub fn with_space<T>(mut f: impl FnMut(&mut Vfs) -> FsResult<T>) -> FsResult<T> 
             result
         });
         match (result, wanted) {
-            (Err(VfsError::IsBelow), Some(copy)) => copy.run()?,
+            (Err(VfsError::IsBelow), Some(wanted)) => wanted.run()?,
             (result, _) => return result,
         }
     }
@@ -438,9 +442,16 @@ fn with_free_blocks<T>(mut f: impl FnMut(&mut Vfs) -> FsResult<T>) -> FsResult<T
     }
 }
 
-/// The same for a change of names, which waits if there are too many.
-pub fn change_names<T>(f: impl FnMut(&mut Vfs) -> FsResult<T>) -> FsResult<T> {
+/// The same for a change of names, which waits if there are too many. `shared` returns nothing if it
+/// cannot do it.
+pub fn change_names<T>(
+    shared: impl FnOnce(&Vfs) -> Option<FsResult<T>>,
+    f: impl FnMut(&mut Vfs) -> FsResult<T>,
+) -> FsResult<T> {
     JOURNALS.wait_for_room();
+    if let Some(result) = look_to_change(shared) {
+        return result;
+    }
     let waiting = fat::waiting_pages();
     let result = with_space(f);
     // Others should not wait for a slow stick.

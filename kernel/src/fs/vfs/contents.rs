@@ -11,9 +11,10 @@ use core::ops::Range;
 use super::{
     Access, At, Credentials, File, FileMetadata, FsResult, Mount, NodeInfo, NodeKind, NodeRef,
     Object, OpenFile, SEAL_GROWING, SEAL_LATER_WRITES, SEAL_SHRINKING, SEAL_WRITES, Vfs, VfsError,
-    Volume, ahead, buffer, is_program, look, notices, saving, with_vfs,
+    Volume, ahead, buffer, changing, is_program, look, notices, saving, with_vfs,
 };
 use crate::{
+    fs::ext2,
     memory::{
         frame_allocator::FRAME_SIZE,
         page::Page,
@@ -47,10 +48,13 @@ pub struct MappedFile {
 
 impl MappedFile {
     /// Cannot fail, because `file` must not be dropped while `vfs` is locked.
-    fn new(vfs: &mut Vfs, file: File, node: NodeRef, key: FileKey, is_program: bool) -> Arc<Self> {
-        let uses = vfs.uses.entry(node).or_default();
-        uses.mappings += 1;
-        uses.programs += usize::from(is_program);
+    fn new(vfs: &Vfs, file: File, node: NodeRef, key: FileKey, is_program: bool) -> Arc<Self> {
+        {
+            let mut uses = vfs.uses.lock();
+            let uses = uses.entry(node).or_default();
+            uses.mappings += 1;
+            uses.programs += usize::from(is_program);
+        }
         Arc::new(Self {
             file,
             node,
@@ -103,20 +107,11 @@ impl MappedFile {
         if known.is_some() {
             return Ok(known);
         }
-        with_vfs(|vfs| {
-            let size = vfs.info(self.node)?.size;
-            if index >= size.div_ceil(PAGE) {
-                return Ok(None);
-            }
-            if page_cache::has_too_many_dirty() {
-                // An error of another file does not matter here. It stays dirty.
-                let _ = vfs.write_back_all(None);
-            }
-            match page_cache::get(self.key, index)? {
-                Some(page) => Ok(Some(page)),
-                None => vfs.load(self.node, index, 1, size).map(Some),
-            }
-        })
+        if page_cache::has_too_many_dirty() {
+            // An error of another file does not matter here. It stays dirty.
+            let _ = with_vfs(|vfs| vfs.write_back_all(None));
+        }
+        look(|vfs| vfs.load(self.node, index, 1))
     }
 
     /// Writes changes that programs made through mappings to the volume.
@@ -127,12 +122,13 @@ impl MappedFile {
 
 impl Drop for MappedFile {
     fn drop(&mut self) {
-        with_vfs(|vfs| {
-            if let Some(uses) = vfs.uses.get_mut(&self.node) {
+        look(|vfs| {
+            let mut all = vfs.uses.lock();
+            if let Some(uses) = all.get_mut(&self.node) {
                 uses.mappings -= 1;
                 uses.programs -= usize::from(self.is_program);
                 if uses.mappings == 0 {
-                    vfs.uses.remove(&self.node);
+                    all.remove(&self.node);
                 }
             }
         });
@@ -156,6 +152,11 @@ fn split(offset: u64, len: usize) -> impl Iterator<Item = (u64, usize, Range<usi
         done = len.min(start + FRAME_SIZE - skip);
         (start < done).then_some((position / PAGE, skip, start..done))
     })
+}
+
+/// Removes what a mapping can have written after the end of a file.
+fn clear_after(key: FileKey, size: u64) {
+    page_cache::clear(key, size..size.next_multiple_of(PAGE));
 }
 
 impl Vfs {
@@ -191,38 +192,49 @@ impl Vfs {
         let left = usize::try_from(size.saturating_sub(offset)).unwrap_or(usize::MAX);
         let len = output.len().min(left);
         for (index, skip, part) in split(offset, len) {
-            let wanted = (len - part.start + skip).div_ceil(FRAME_SIZE);
+            let start = part.start;
+            let wanted = (len - start + skip).div_ceil(FRAME_SIZE);
             let output = &mut output[part];
             if page_cache::read(key, index, skip, output) {
                 continue;
             }
             if uses_cache {
-                match self.load(node, index, wanted, size) {
-                    Ok(page) => {
+                match self.load(node, index, wanted) {
+                    Ok(Some(page)) => {
                         page.read(skip, output);
                         continue;
                     }
+                    // Somebody has cut it off meanwhile.
+                    Ok(None) => return Ok(start),
                     // It also works without the cache.
                     Err(VfsError::OutOfMemory) => {}
                     Err(err) => return Err(err),
                 }
             }
+            let _held = changing::hold(node);
             volume.read(node.ino, index * PAGE + skip as u64, output)?;
         }
         Ok(len)
     }
 
-    /// Reads a page that is not in the cache, and some of those after it.
-    fn load(&self, node: NodeRef, first: u64, wanted: usize, size: u64) -> FsResult<Page> {
+    /// Reads a page that is not in the cache, and some of those after it. Returns nothing for one
+    /// after the end of the file.
+    fn load(&self, node: NodeRef, first: u64, wanted: usize) -> FsResult<Option<Page>> {
         let key = self.key(node)?;
-        if ahead::wait_for(key, first)
-            && let Some(page) = page_cache::get(key, first)?
-        {
-            return Ok(page);
+        ahead::wait_for(key, first);
+        // Otherwise somebody could change what is on the volume before it is in the cache.
+        let _held = changing::hold(node);
+        if let Some(page) = page_cache::get(key, first)? {
+            return Ok(Some(page));
         }
-        self.load_now(node, first, wanted, size)
+        let size = self.info(node)?.size;
+        if first >= size.div_ceil(PAGE) {
+            return Ok(None);
+        }
+        self.load_now(node, first, wanted, size).map(Some)
     }
 
+    /// The caller holds the file.
     pub(super) fn load_now(
         &self,
         node: NodeRef,
@@ -257,12 +269,8 @@ impl Vfs {
         Ok(page)
     }
 
-    pub(super) fn write_file(
-        &mut self,
-        node: NodeRef,
-        offset: u64,
-        input: &[u8],
-    ) -> FsResult<usize> {
+    /// The caller changes the file, or has the file system alone.
+    pub(super) fn write_file(&self, node: NodeRef, offset: u64, input: &[u8]) -> FsResult<usize> {
         let NodeInfo {
             size: old_size,
             sectors,
@@ -287,35 +295,41 @@ impl Vfs {
             }
             input = &input[..input.len().min(room)];
         }
-        let count = self
-            .volume_to_change(node)?
-            .write(node.ino, offset, input)?;
-        self.has_grown(node, old_size)?;
         let key = self.key(node)?;
         let uses_cache = self.uses_cache(node)?;
-        for (index, skip, part) in split(offset, count) {
-            let input = &input[part];
-            let is_whole = input.len() == FRAME_SIZE || index * PAGE >= old_size;
-            if !page_cache::write(key, index, skip, input) && uses_cache && is_whole {
-                // Without memory for it, the page is read again when somebody needs it.
-                if let Ok(page) = Page::new() {
-                    page.write(skip, input);
-                    let _ = page_cache::insert(key, index, page);
+        let fill_cache = |count: usize| {
+            if offset + count as u64 > old_size {
+                clear_after(key, old_size);
+            }
+            for (index, skip, part) in split(offset, count) {
+                let input = &input[part];
+                let is_whole = input.len() == FRAME_SIZE || index * PAGE >= old_size;
+                if !page_cache::write(key, index, skip, input) && uses_cache && is_whole {
+                    // Without memory for it, the page is read again when somebody needs it.
+                    if let Ok(page) = Page::new() {
+                        page.write(skip, input);
+                        let _ = page_cache::insert(key, index, page);
+                    }
                 }
             }
-        }
-        Ok(count)
-    }
-
-    /// Removes what a mapping can have written after the old end of a file.
-    fn has_grown(&self, node: NodeRef, old_size: u64) -> FsResult<()> {
-        if self.info(node)?.size > old_size {
-            page_cache::clear(self.key(node)?, old_size..old_size.next_multiple_of(PAGE));
-        }
-        Ok(())
+        };
+        let volume = self.volume_to_change(node)?;
+        volume.write(node.ino, offset, input, fill_cache)
     }
 
     pub(super) fn set_file_size(&mut self, node: NodeRef, size: u64) -> FsResult<()> {
+        let old_size = self.info(node)?.size;
+        self.resize(node, size)?;
+        if size >= old_size {
+            return Ok(());
+        }
+        // Programs that still have the pages must not go on with them.
+        self.restrict_mappings(node, size.div_ceil(PAGE)..u64::MAX, true)
+    }
+
+    /// The same for a file that nobody has mapped. The caller changes the file, or has the file
+    /// system alone.
+    pub(super) fn resize(&self, node: NodeRef, size: u64) -> FsResult<()> {
         let old_size = self.info(node)?.size;
         if size > old_size && size > process::file_size_limit() {
             return Err(VfsError::OverLimit);
@@ -325,16 +339,16 @@ impl Vfs {
         } else if size < old_size {
             self.check_seals(node, SEAL_SHRINKING)?;
         }
-        self.volume_to_change(node)?.set_size(node.ino, size)?;
-        if size >= old_size {
-            return self.has_grown(node, old_size);
-        }
         let key = self.key(node)?;
-        let first_gone = size.div_ceil(PAGE);
-        page_cache::remove_from(key, first_gone);
-        page_cache::clear(key, size..size.next_multiple_of(PAGE));
-        // Programs that still have the pages must not go on with them.
-        self.restrict_mappings(node, first_gone..u64::MAX, true)
+        if size > old_size {
+            clear_after(key, old_size);
+        }
+        self.volume_to_change(node)?.set_size(node.ino, size)?;
+        if size < old_size {
+            page_cache::remove_from(key, size.div_ceil(PAGE));
+            clear_after(key, size);
+        }
+        Ok(())
     }
 
     /// Gives blocks to a part of a file.
@@ -349,9 +363,10 @@ impl Vfs {
         if end.saturating_sub(start) > self.room(node) {
             return Err(VfsError::NoSpace);
         }
-        let result = self.volume_to_change(node)?.allocate(node.ino, start, end);
-        self.has_grown(node, old_size)?;
-        result
+        if end > old_size {
+            clear_after(self.key(node)?, old_size);
+        }
+        self.volume_to_change(node)?.allocate(node.ino, start, end)
     }
 
     /// Turns a part of a file into a hole.
@@ -391,7 +406,7 @@ impl Vfs {
         pages: Range<u64>,
         is_gone: bool,
     ) -> FsResult<()> {
-        if !self.uses.contains_key(&node) {
+        if !self.is_mapped(node) {
             return Ok(());
         }
         let key = self.key(node)?;
@@ -440,10 +455,10 @@ impl Vfs {
 
     /// Writes all of `data` to the volume, but not to the cache.
     fn write_volume(&mut self, node: NodeRef, offset: u64, data: &[u8]) -> FsResult<()> {
-        let volume = self.volume_mut(node)?;
+        let volume = self.volume(node)?;
         let mut done = 0;
         while done < data.len() {
-            done += match volume.write(node.ino, offset + done as u64, &data[done..]) {
+            done += match volume.write(node.ino, offset + done as u64, &data[done..], |_| {}) {
                 Ok(0) => return Err(VfsError::NoSpace),
                 Ok(count) => count,
                 // Only files that another system has made can have this.
@@ -478,10 +493,10 @@ impl Vfs {
         result
     }
 
-    /// Forgets the contents of deleted files, before their numbers are used again.
+    /// Forgets deleted files, before their numbers are used again.
     pub(super) fn forget_deleted(&mut self) {
         for index in 0..self.mounts.len() {
-            let Some(mount) = &mut self.mounts[index] else {
+            let Some(mount) = &self.mounts[index] else {
                 continue;
             };
             let volume = mount.id;
@@ -491,6 +506,43 @@ impl Vfs {
                 self.end_watches(node, notices::DELETE_SELF);
                 self.seals.remove(&node);
             }
+        }
+        while let Some(dead) = self.next_dead() {
+            self.end_watches(dead.node, notices::DELETE_SELF);
+            self.dead.push(dead);
+        }
+    }
+
+    /// A file of ext2 that the current thread has deleted.
+    fn next_dead(&self) -> Option<Dead> {
+        if !ext2::has_dead() {
+            return None;
+        }
+        let mut mounts = self.mounts.iter().enumerate();
+        mounts.find_map(|(index, mount)| {
+            let mount = mount.as_ref()?;
+            let Volume::Ext2(fs) = &mount.volume else {
+                return None;
+            };
+            let ino = fs.next_dead()?;
+            Some(Dead {
+                volume: mount.id,
+                node: NodeRef { mount: index, ino },
+            })
+        })
+    }
+
+    /// Frees some of the space of such a file. Returns whether nothing is left to do, or nothing if
+    /// that needs the file system alone.
+    fn bury(&self, dead: &Dead, is_alone: bool) -> Option<FsResult<bool>> {
+        let mount = self.mounts.get(dead.node.mount).and_then(Option::as_ref);
+        match mount.map(|mount| (mount.id, &mount.volume)) {
+            Some((id, Volume::Ext2(fs))) if id == dead.volume => {
+                let can_bury = is_alone || fs.has_journal();
+                can_bury.then(|| fs.prepare().and_then(|()| fs.bury(dead.node.ino)))
+            }
+            // The volume is not there any more. The next one to mount it frees the rest.
+            _ => Some(Ok(true)),
         }
     }
 
@@ -504,7 +556,12 @@ impl Vfs {
 
     /// Whether a program runs from this file.
     pub(super) fn is_running(&self, node: NodeRef) -> bool {
-        self.uses.get(&node).is_some_and(|uses| uses.programs > 0)
+        let uses = self.uses.lock();
+        uses.get(&node).is_some_and(|uses| uses.programs > 0)
+    }
+
+    pub(super) fn is_mapped(&self, node: NodeRef) -> bool {
+        self.uses.lock().contains_key(&node)
     }
 
     pub(super) fn read_all(&self, node: NodeRef, info: &NodeInfo) -> FsResult<Vec<u8>> {
@@ -513,6 +570,47 @@ impl Vfs {
         let count = self.read_node(node, info.kind, 0, &mut data)?;
         data.truncate(count);
         Ok(data)
+    }
+}
+
+/// A file that nobody has any more, but that still has its space.
+pub(super) struct Dead {
+    volume: u32,
+    node: NodeRef,
+}
+
+/// Does the rest for files that the current thread has deleted while it shared the file system.
+pub(super) fn bury_dead() {
+    while let Some(dead) = look(Vfs::next_dead) {
+        if look(|vfs| vfs.is_watched(dead.node, None)) {
+            with_vfs(|vfs| vfs.end_watches(dead.node, notices::DELETE_SELF));
+        }
+        bury(dead);
+    }
+}
+
+/// Frees the memory and the space of a file: a part of a large one at a time, so that others wait only
+/// for that. The caller has no locks.
+pub(super) fn bury(dead: Dead) {
+    let key = FileKey {
+        volume: dead.volume,
+        ino: dead.node.ino,
+    };
+    // Nobody can add pages any more, and the number is not used again before the space is free.
+    page_cache::remove_from(key, 0);
+    loop {
+        let result =
+            look(|vfs| vfs.bury(&dead, false)).or_else(|| with_vfs(|vfs| vfs.bury(&dead, true)));
+        match result {
+            Some(Ok(false)) => {}
+            // Something else has to be saved first.
+            Some(Err(VfsError::OutOfMemory)) if process::make_room(0) => {}
+            Some(Err(err)) => {
+                crate::println!("Cannot free the space of a file: {}.", err);
+                return;
+            }
+            Some(Ok(true)) | None => return,
+        }
     }
 }
 
@@ -536,7 +634,7 @@ pub fn write_changes() -> FsResult<()> {
 
 /// Prepares an open file for being mapped. Only what has contents on a volume can be.
 pub fn map_file(file: &File) -> FsResult<Arc<MappedFile>> {
-    with_vfs(|vfs| {
+    look(|vfs| {
         let Object::Node(node, NodeKind::File) = vfs.file(file)?.object else {
             return Err(VfsError::NoDevice);
         };

@@ -22,8 +22,10 @@ const STEP_PAGES: u64 = 256;
 const ROOT: Ino = 1;
 
 pub struct MemFs {
-    /// File `n` is at index `n - 1`.
-    nodes: Vec<Option<Node>>,
+    /// A number is never used again, because somebody can have looked it up shortly before the file
+    /// was deleted.
+    nodes: BTreeMap<Ino, Node>,
+    last: Ino,
     pages_used: usize,
     pages_limit: usize,
     /// Files that are gone, for `Vfs` to forget them, too.
@@ -122,7 +124,8 @@ impl MemFs {
         );
         node.links = 2;
         Self {
-            nodes: Vec::from([Some(node)]),
+            nodes: BTreeMap::from([(ROOT, node)]),
+            last: ROOT,
             pages_used: 0,
             pages_limit: limit / PAGE,
             deleted: Vec::new(),
@@ -140,8 +143,7 @@ impl MemFs {
 
     pub fn is_in_use(&self) -> bool {
         self.nodes
-            .iter()
-            .flatten()
+            .values()
             .any(|node| node.opens.load(Ordering::Relaxed) > 0)
     }
 
@@ -158,41 +160,43 @@ impl MemFs {
             block_size: PAGE as u64,
             blocks: self.pages_limit as u64,
             blocks_free: self.pages_free() as u64,
+            blocks_available: self.pages_free() as u64,
             files: 0,
             files_free: 0,
         }
     }
 
     fn node(&self, ino: Ino) -> FsResult<&Node> {
-        self.nodes
-            .get((ino as usize).wrapping_sub(1))
-            .and_then(Option::as_ref)
-            .ok_or(VfsError::NotFound)
+        self.nodes.get(&ino).ok_or(VfsError::Stale)
     }
 
     fn node_mut(&mut self, ino: Ino) -> FsResult<&mut Node> {
-        self.nodes
-            .get_mut((ino as usize).wrapping_sub(1))
-            .and_then(Option::as_mut)
-            .ok_or(VfsError::NotFound)
+        self.nodes.get_mut(&ino).ok_or(VfsError::Stale)
     }
 
-    fn add_node(&mut self, node: Node) -> FsResult<Ino> {
-        if let Some(index) = self.nodes.iter().position(Option::is_none) {
-            self.nodes[index] = Some(node);
-            return Ok(index as Ino + 1);
+    fn add_node(&mut self, node: Node) -> Ino {
+        self.last += 1;
+        self.nodes.insert(self.last, node);
+        self.last
+    }
+
+    /// Files have so many pages more, or fewer. That counts for the sandbox of the program.
+    fn count(&mut self, change: isize) {
+        self.pages_used = self.pages_used.saturating_add_signed(change);
+        if change != 0
+            && let Some(sandbox) = crate::process::current_sandbox()
+        {
+            sandbox.add_files((change * PAGE as isize) as i64, 0);
         }
-        self.nodes
-            .try_reserve(1)
-            .map_err(|_| VfsError::OutOfMemory)?;
-        self.nodes.push(Some(node));
-        Ok(self.nodes.len() as Ino)
     }
 
-    pub fn retain(&self, ino: Ino) {
-        if let Ok(node) = self.node(ino) {
+    /// Keeps a file until `release`. Returns false if it is gone already.
+    pub fn retain(&self, ino: Ino) -> bool {
+        let node = self.node(ino);
+        node.is_ok_and(|node| {
             node.opens.fetch_add(1, Ordering::Relaxed);
-        }
+            true
+        })
     }
 
     /// The same as `release`, unless that has to delete the file. Then this returns false.
@@ -218,8 +222,8 @@ impl MemFs {
             && node.links == 0
             && node.opens.load(Ordering::Relaxed) == 0
         {
-            self.pages_used -= node.content.pages();
-            self.nodes[ino as usize - 1] = None;
+            self.count(-(node.content.pages() as isize));
+            self.nodes.remove(&ino);
             self.deleted.push(ino);
         }
     }
@@ -338,7 +342,7 @@ impl MemFs {
             *size = (*size).max(offset + done as u64);
             node.touch();
         }
-        self.pages_used += free_before - free;
+        self.count((free_before - free) as isize);
         if done == 0 {
             Err(VfsError::NoSpace)
         } else {
@@ -372,7 +376,7 @@ impl MemFs {
         };
         *size = new_size;
         node.touch();
-        self.pages_used -= removed;
+        self.count(-(removed as isize));
         Ok(())
     }
 
@@ -410,7 +414,7 @@ impl MemFs {
             *size = (*size).max(stop);
         }
         node.touch();
-        self.pages_used += added;
+        self.count(added as isize);
         result
     }
 
@@ -453,7 +457,7 @@ impl MemFs {
         let mut kept = after.split_off(&last);
         pages.append(&mut kept);
         node.touch();
-        self.pages_used -= after.len();
+        self.count(-(after.len() as isize));
         Ok(end)
     }
 
@@ -473,7 +477,7 @@ impl MemFs {
             page.write(0, part);
             pages.insert(index as u64, page);
         }
-        self.pages_used += pages.len();
+        self.count(pages.len() as isize);
         self.node_mut(ino)?.content = Content::File {
             size: bytes.len() as u64,
             pages,
@@ -555,9 +559,9 @@ impl MemFs {
         let mut node = Node::new(metadata, content);
         let is_dir = node.is_dir();
         node.links += u32::from(is_dir);
-        let ino = self.add_node(node)?;
+        let ino = self.add_node(node);
         if let Err(err) = self.insert(directory, name, ino) {
-            self.nodes[ino as usize - 1] = None;
+            self.nodes.remove(&ino);
             return Err(err);
         }
         self.node_mut(directory)?.links += u32::from(is_dir);

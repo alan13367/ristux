@@ -1261,6 +1261,10 @@ pub const CALLS: &[Call] = &[
         "p",
         &[File, Pointer, Unsigned],
     ),
+    giving(
+        call(4111, NONE, "restore_point", "p", &[File, File, Hex]),
+        Gives::File,
+    ),
 ];
 
 /// The place in `CALLS` of a call with this number.

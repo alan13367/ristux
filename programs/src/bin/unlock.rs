@@ -1,9 +1,10 @@
-//! `unlock`: the first program of a computer whose disk is encrypted. It runs from the few files
-//! that the boot loader brings, asks for the passphrase, puts the system in their place, and
-//! becomes its first program. `docs/kernel.md` describes the start.
+//! `unlock`: the first program of a computer whose disk is encrypted or damaged. It runs from the
+//! few files that the boot loader brings, asks for the passphrase, repairs what is wrong, puts the
+//! system in their place, and becomes its first program. `docs/kernel.md` describes the start.
 //!
-//! The kernel gets `rdinit=/bin/unlock`, and as usual `root=` with the partition and `init=` with
-//! the program to go on with. `boot=` is the partition with the files of the boot loader.
+//! The kernel gets `root=` with the partition and `init=` with the program to go on with. If the
+//! disk is encrypted, it also gets `rdinit=/bin/unlock`, and `boot=` with the partition that has the
+//! files of the boot loader. Otherwise, it starts this only when it has found damage.
 
 use std::{
     ffi::CString,
@@ -19,7 +20,7 @@ use std::{
 };
 
 use ristux_luks::{self as luks, Error, Header, Volume, terminal};
-use ristux_programs::{describe, disks};
+use ristux_programs::{describe, disks, ext2};
 
 /// Disks at USB take some time until they are there.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -27,6 +28,7 @@ const PATIENCE: Duration = Duration::from_secs(30);
 const NAME: &str = "root";
 
 struct Options {
+    is_encrypted: bool,
     root: String,
     boot: Option<String>,
     init: String,
@@ -39,6 +41,7 @@ fn options() -> Result<Options, String> {
         words.find_map(|word| Some(word.strip_prefix(name)?.strip_prefix('=')?.to_owned()))
     };
     Ok(Options {
+        is_encrypted: value("rdinit").is_some(),
         root: value("root").ok_or("the boot loader has not said which disk to use")?,
         boot: value("boot"),
         init: value("init").unwrap_or_else(|| "/bin/init".to_owned()),
@@ -107,16 +110,17 @@ fn ask(console: &mut File, device: &File, header: &Header) -> Result<Volume, Str
     }
 }
 
-fn mount(device: &str, place: &str) -> io::Result<()> {
-    let (device, place) = (CString::new(device)?, CString::new(place)?);
-    // SAFETY: all texts end with a zero, and there are no options.
+fn mount(device: &str, place: &str, options: &str) -> io::Result<()> {
+    let [device, place, options] = [device, place, options].map(CString::new);
+    let (device, place, options) = (device?, place?, options?);
+    // SAFETY: all texts end with a zero.
     let result = unsafe {
         libc::mount(
             device.as_ptr(),
             place.as_ptr(),
             c"ext2".as_ptr(),
             0,
-            std::ptr::null(),
+            options.as_ptr().cast(),
         )
     };
     match result {
@@ -125,28 +129,71 @@ fn mount(device: &str, place: &str) -> io::Result<()> {
     }
 }
 
-/// Only returns if something goes wrong.
-fn unlock(console: &mut File) -> Result<(), String> {
-    let options = options()?;
-    let path = wait_for(&options.root)?;
-    let device = File::open(&path).map_err(|err| format!("{path}: {}", describe(&err)))?;
+/// Repairs the volume with the system. What was wrong is on the screen, and later in `dmesg`.
+fn repair(console: &mut File, path: &str) -> Result<(), String> {
+    let mut messages = File::options().write(true).open("/dev/kmsg").ok();
+    let mut tell = |line: &str| {
+        if let Some(messages) = &mut messages {
+            let _ = messages.write_all(format!("unlock: {line}\n").as_bytes());
+        }
+        say(console, &format!("{line}\n"));
+    };
+    tell("The disk is damaged. The repair can take some minutes.");
+    let device = File::options().read(true).write(true).open(path);
+    let device = device.map_err(|err| describe(&err))?;
+    let disk = ext2::Disk::new(device).map_err(|err| describe(&err))?;
+    let report = ext2::check::check(&disk, true).map_err(|err| err.to_string())?;
+    report.problems.iter().for_each(|line| tell(line));
+    tell(match report.left {
+        0 => "Everything is repaired. Files that had lost their names are in /lost+found.",
+        _ => "Some damage is left. Save your files, and install the system again.",
+    });
+    Ok(())
+}
+
+/// Puts the system in the place of the files that the boot loader has brought.
+fn mount_system(console: &mut File, path: &str) -> io::Result<()> {
+    match mount(path, "/", "") {
+        Err(err) if err.raw_os_error() == Some(libc::EUCLEAN) => {
+            if let Err(problem) = repair(console, path) {
+                say(console, &format!("The repair has failed: {problem}.\n"));
+            }
+            // With what is left of it, somebody can still save their files.
+            mount(path, "/", "errors=continue")
+        }
+        result => result,
+    }
+}
+
+/// Asks for the passphrase, and returns the path of the opened disk.
+fn open_encrypted(console: &mut File, path: &str) -> Result<String, String> {
+    let device = File::open(path).map_err(|err| format!("{path}: {}", describe(&err)))?;
     let header = Header::read(&device).map_err(|err| format!("{path}: {err}"))?;
     say(
         console,
         "\x1b[H\x1b[2J\x1b[1mRistux\x1b[0m\n\nThe disk of this computer is encrypted.\n\n",
     );
     let volume = ask(console, &device, &header)?;
-    let opened = luks::open(&device, &volume, NAME).map_err(|err| match err.raw_os_error() {
+    luks::open(&device, &volume, NAME).map_err(|err| match err.raw_os_error() {
         Some(libc::EOPNOTSUPP) => "this processor has no instructions for AES".to_owned(),
         _ => describe(&err),
-    })?;
-    drop((volume, device));
-    mount(&opened, "/").map_err(|err| format!("cannot use the system: {}", describe(&err)))?;
+    })
+}
+
+/// Only returns if something goes wrong.
+fn start(console: &mut File) -> Result<(), String> {
+    let options = options()?;
+    let mut path = wait_for(&options.root)?;
+    if options.is_encrypted {
+        path = open_encrypted(console, &path)?;
+    }
+    mount_system(console, &path)
+        .map_err(|err| format!("cannot use the system: {}", describe(&err)))?;
     std::env::set_current_dir("/").map_err(|err| describe(&err))?;
     // The system also works without it, but cannot get a new version then.
     if let Some(boot) = &options.boot {
         let mounted = wait_for(boot).and_then(|path| {
-            mount(&path, "/boot").map_err(|err| format!("{path}: {}", describe(&err)))
+            mount(&path, "/boot", "").map_err(|err| format!("{path}: {}", describe(&err)))
         });
         if let Err(problem) = mounted {
             say(console, &format!("unlock: /boot is missing: {problem}\n"));
@@ -171,7 +218,7 @@ fn main() {
         // SAFETY: these are the numbers of the standard files, which nothing here owns.
         unsafe { libc::dup2(console.as_raw_fd(), number) };
     }
-    let problem = unlock(&mut console).err().unwrap_or_default();
+    let problem = start(&mut console).err().unwrap_or_default();
     say(
         &mut console,
         &format!("\nRistux cannot start: {problem}.\nPress Enter to restart.\n"),

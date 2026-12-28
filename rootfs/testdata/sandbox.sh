@@ -125,6 +125,49 @@ wait; sandbox drop third
 is "no directory" "$(sandbox run -l new true 2>&1)" "sandbox: a new layer needs a directory, as in --write=."
 is "a file" "$(sandbox run -l new -w text true 2>&1)" "sandbox: text: a layer can only cover directories"
 is "a bad name" "$(sandbox run -l ../x -w . true 2>&1 | cut -c1-30)" "sandbox: '../x' is no name for"
+
+# Directories that move, and an interrupted 'apply'
+git init -q . 2>/dev/null; git config user.name x; git config user.email x@x
+mkdir -p lib/deep; echo 1 > lib/one; echo 2 > lib/deep/two; git add -A; git commit -qm first
+work='git mv lib crate && mv crate/deep . && echo 3 > crate/three && mkdir lib && echo x > lib/x &&
+git add -A && git commit -qm moved'
+sandbox run -l move -w . sh -c "$work"; is "git mv in a layer" $? 0
+is "moved" "$(sandbox changes move | grep -v '\.git/')" "R lib/ -> crate/
+A crate/three
+R lib/deep/ -> deep/
+A lib/
+A lib/x"
+is "as a difference" "$(sandbox changes --diff move | grep -v '\.git/' | grep -E '^(R |[+]{3} b/[cl]|[+].$)')" "R lib/ -> crate/
++++ b/crate/three
++3
+R lib/deep/ -> deep/
++++ b/lib/x
++x"
+between=.sandbox-move-0
+echo mine > $between; sandbox apply move 2>/dev/null; is "something is in the way" $? 1
+partly="sandbox: only a part of the layer was applied; apply it again to go on"
+is "no commands then" "$(sandbox run -l move true 2>&1)" "$partly"
+is "no list" "$(sandbox changes move 2>&1)" "$partly"
+is "not dropped" "$(sandbox drop move 2>&1)" "$partly"
+rm $between; mkdir -p deep/other; sandbox apply move 2>/dev/null; is "later, too" $? 1
+is "nothing is lost" "$(cat crate/one $between/*/two)" "1
+2"
+rm -r deep; sandbox apply move; is "go on" $? 0
+is "all is there" "$(ls -A; cat crate/one crate/three deep/two lib/x; git status --short)" ".git
+crate
+deep
+lib
+new
+src
+text
+1
+3
+2
+x"
+is "a whole repository" "$(git fsck 2>&1 | grep -v dangling; git log --format=%s -1)" moved
+rm -rf .git crate deep lib
+is "nothing is kept" "$(ls -A "$XDG_STATE_HOME/sandbox")" ""
+
 cd "$common" || exit 1
 sandbox run -l tmp -w . sh -c 'echo layer > shared; rm back; echo z > /tmp/z'
 is "a place in /tmp" "$(cat shared; sandbox changes tmp)" "shared
@@ -177,6 +220,9 @@ error connecting to /tmp/tmux-0/default (Permission denied)
 done
 1"
 sleep 2; is "they end with it" "$(pgrep -x -a sleep; ls -A ../.local/state/sandbox)" ".lock"
+cd "$place" && is "a share of the disk" "$(sandbox run --write . --disk 1% sh -c 'dd if=/dev/zero of=big bs=1M count=2000 2>&1 | grep -o "No space.*"; ls big'; rm big; sandbox run -d 0% true 2>&1)" "No space left on device
+big
+sandbox: not a size: '0%'"
 for i in 1 999999; do sandbox run --with $i true 2>/dev/null; is "nobody to belong to" $? 125; done
 
 cd / && rm -r "$place" "$common"

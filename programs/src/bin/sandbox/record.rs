@@ -8,9 +8,12 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use ristux_programs::sandbox::{Entry, Event, Sandbox};
+use ristux_programs::{
+    changes::Kind,
+    sandbox::{Entry, Event, Sandbox},
+};
 
-use super::layers::{Kind, Layer};
+use super::layers::Layer;
 
 /// Writes a record until all programs have ended.
 pub struct Recorder(JoinHandle<io::Result<BufWriter<File>>>);
@@ -33,11 +36,17 @@ impl Recorder {
                     Kind::Added => "added",
                     Kind::Modified => "modified",
                     Kind::Deleted => "deleted",
+                    Kind::Moved => "moved",
                 };
-                let path = text(&path_bytes(&part.real.join(&change.path)));
+                let place = |path: &Path| text(&path_bytes(&part.real.join(path)));
+                let path = place(&change.path);
+                let from = match change.kind {
+                    Kind::Moved => format!(r#","from":{}"#, place(&change.old)),
+                    _ => String::new(),
+                };
                 writeln!(
                     output,
-                    r#"{{"event":"change","kind":"{kind}","path":{path}}}"#
+                    r#"{{"event":"change","kind":"{kind}","path":{path}{from}}}"#
                 )
                 .map_err(failed)?;
             }

@@ -25,6 +25,8 @@ const KNOWN_COMPAT: u32 = 0x3f;
 /// The inode with the blocks that descriptors can grow into.
 const RESIZE: u32 = 7;
 const IS_CLEAN: u32 = 1;
+/// The system has found that something is wrong.
+const IS_DAMAGED: u32 = 2;
 /// The directory has an index, which is wrong after blocks were changed. It works without it.
 const FLAG_INDEX: u32 = 0x1000;
 /// Flags of inodes that ext2 and ext3 know.
@@ -203,6 +205,11 @@ pub fn check(disk: &Disk, repairs: bool) -> Result<Report> {
         repairs,
         &mut report,
     )?;
+    if get(&superblock, 58, 2) & IS_DAMAGED != 0 {
+        report
+            .problems
+            .push("the system has found damage before".to_owned());
+    }
     if get(&superblock, 58, 2) & IS_CLEAN == 0 {
         report
             .problems

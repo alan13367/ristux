@@ -544,6 +544,10 @@ impl AddressSpace {
         self.regions.partition_point(|region| region.end <= addr)
     }
 
+    pub fn is_mapped(&self, addr: usize) -> bool {
+        self.region_at(addr).is_some()
+    }
+
     fn region_at(&self, addr: usize) -> Option<&Region> {
         self.regions
             .get(self.first_after(addr))
@@ -1065,7 +1069,7 @@ impl AddressSpace {
     /// The entry of an existing page.
     fn entry(&self, page: usize) -> Option<&'static mut u64> {
         // SAFETY: the tables belong to this address space.
-        unsafe { paging::get_pte_mut(self.p4, page) }.filter(|entry| paging::is_present(**entry))
+        unsafe { paging::get_pte_mut(self.p4, page) }.filter(|entry| paging::is_page(**entry))
     }
 
     /// Whether each page of a range is in memory for this program, as numbers for `mincore`.

@@ -184,6 +184,8 @@ pub struct VolumeStats {
     pub block_size: u64,
     pub blocks: u64,
     pub blocks_free: u64,
+    /// Those of them that not only root may fill.
+    pub blocks_available: u64,
     pub files: u64,
     pub files_free: u64,
 }
@@ -196,6 +198,9 @@ pub enum VfsError {
     NotDirectory,
     IsDirectory,
     NotEmpty,
+    /// The file is gone since somebody has looked up its number. Whoever shares the lock of the file
+    /// system has to look again, because another file can have the name now.
+    Stale,
     BadFd,
     Utf8,
     Invalid,
@@ -250,6 +255,8 @@ pub enum VfsError {
     Background,
     /// The file is a program that runs, or somebody writes to it.
     TextBusy,
+    /// Something on the volume is wrong.
+    Damaged,
     Io,
     /// A timer was for a time of a clock that has been set.
     ClockSet,
@@ -258,7 +265,7 @@ pub enum VfsError {
 impl fmt::Display for VfsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::NotFound => "not found",
+            Self::NotFound | Self::Stale => "not found",
             Self::NotTerminal => "not a terminal",
             Self::Background => "in the background",
             Self::NotDirectory => "not a directory",
@@ -298,6 +305,7 @@ impl fmt::Display for VfsError {
             Self::Unsupported => "not supported",
             Self::NoDevice => "no such device",
             Self::TextBusy => "program is in use",
+            Self::Damaged => "damaged",
             Self::Io => "input/output error",
             Self::ClockSet => "the clock was set",
         })

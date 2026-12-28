@@ -270,6 +270,40 @@ fn check_mappings(checks: &mut Checks) {
     for index in 0..6 {
         put(area + index * PAGE, index as u8 + 1);
     }
+    // The kernel must not do for a program what that cannot do itself.
+    let mut ends = [0; 2];
+    let _ = sys::pipe(ends.as_mut_ptr());
+    let write = |addr: usize| {
+        // SAFETY: The kernel only looks at this memory.
+        sys::write(ends[1], unsafe {
+            core::slice::from_raw_parts(addr as *const u8, 1)
+        })
+    };
+    let read = |addr: usize| {
+        let _ = sys::write(ends[1], b"x");
+        // SAFETY: Nobody else uses this page.
+        let place = unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, 1) };
+        let result = sys::read(ends[0], place);
+        if result < 0 {
+            let _ = sys::read(ends[0], &mut [0]);
+        }
+        result
+    };
+    let _ = sys::mprotect(area, PAGE, 0);
+    checks.is("give away a page without rights", write(area), EFAULT);
+    checks.is("fill it", read(area), EFAULT);
+    checks.is("use it", use_address(area, false) as isize, SIGSEGV as isize);
+    let _ = sys::mprotect(area, PAGE, READ);
+    checks.is("it is as before", get(area) as isize, 1);
+    checks.is("fill one that is only for reading", read(area), EFAULT);
+    checks.is("give that away", write(area), 1);
+    let _ = sys::read(ends[0], &mut [0]);
+    let _ = sys::mprotect(area, PAGE, READ | WRITE);
+    let status = status_of(|| i32::from(read(area) != 1 || get(area) != b'x'));
+    checks.is("fill one that a child shares", status as isize, 0);
+    checks.is("only for the child", get(area) as isize, 1);
+    checks.is("outside of everything", write(1 << 46), EFAULT);
+    let _ = (sys::close(ends[0]), sys::close(ends[1]));
     // A hole in the middle, and other rights next to it
     checks.is("a hole", sys::munmap(area + 2 * PAGE, PAGE), 0);
     checks.is("again", sys::munmap(area + 2 * PAGE, PAGE), 0);

@@ -20,6 +20,8 @@ const INODES_PER_GROUP: u32 = 2048;
 const INODE_SIZE: usize = 256;
 const GROUP_COUNT: u32 = BLOCKS_COUNT / BLOCKS_PER_GROUP;
 const INODES_COUNT: u32 = GROUP_COUNT * INODES_PER_GROUP;
+/// Only root may fill these, so that the system goes on when a program has filled the rest.
+const RESERVED_BLOCKS: u32 = BLOCKS_COUNT / 20;
 const INODE_TABLE_BLOCKS: u32 = (INODES_PER_GROUP * INODE_SIZE as u32) / BLOCK_SIZE as u32;
 const ROOT_INODE: u32 = 2;
 const FIRST_NORMAL_INODE: u32 = 11;
@@ -500,7 +502,7 @@ impl Builder {
 
         put_u32(&mut sb, 0, INODES_COUNT);
         put_u32(&mut sb, 4, BLOCKS_COUNT);
-        put_u32(&mut sb, 8, 0);
+        put_u32(&mut sb, 8, RESERVED_BLOCKS);
         put_u32(&mut sb, 12, free_blocks);
         put_u32(&mut sb, 16, free_inodes);
         put_u32(&mut sb, 20, 0);
@@ -722,7 +724,9 @@ impl System {
     fn places(&self, path: &str) -> Vec<String> {
         match packages::place(path) {
             Some(place) => vec![format!("{}/{place}", self.dir)],
-            None if path.starts_with("/etc/") => vec![path.to_owned(), format!("{}{path}", self.dir)],
+            None if path.starts_with("/etc/") => {
+                vec![path.to_owned(), format!("{}{path}", self.dir)]
+            }
             None => vec![path.to_owned()],
         }
     }
@@ -742,9 +746,12 @@ impl System {
 
     /// Notes to which package a file belongs.
     fn name(&mut self, path: &str, package: &str, version: &str, needs: &[String]) {
-        let place = packages::place(path).unwrap_or_else(|| path.trim_start_matches('/').to_owned());
+        let place =
+            packages::place(path).unwrap_or_else(|| path.trim_start_matches('/').to_owned());
         assert!(
-            self.builder.entries.contains_key(&format!("{}/{place}", self.dir)),
+            self.builder
+                .entries
+                .contains_key(&format!("{}/{place}", self.dir)),
             "package {package} references missing {path}"
         );
         self.named.insert(place, package.to_owned());
@@ -752,7 +759,10 @@ impl System {
             version: version.to_owned(),
             needs: needs.to_vec(),
         };
-        let known = self.packages.entry(package.to_owned()).or_insert(new.clone());
+        let known = self
+            .packages
+            .entry(package.to_owned())
+            .or_insert(new.clone());
         assert!(
             known.version == new.version && known.needs == new.needs,
             "package {package} has two versions, or needs different ones"
@@ -785,7 +795,8 @@ impl System {
             fs::write(dir.join("packages.json"), &text).expect("write the list of packages");
         }
         let place = format!("{}/usr/share/pkg/packages.json", self.dir);
-        self.builder.add_file(&place, text.into_bytes(), 0o644, 0, 0);
+        self.builder
+            .add_file(&place, text.into_bytes(), 0o644, 0, 0);
     }
 }
 
@@ -868,7 +879,14 @@ fn main() {
             ["package", name, version, path, options @ ..] => {
                 system.name(path, name, version, &needs(options));
             }
-            ["package-archive", name, version, source, prefix, options @ ..] => {
+            [
+                "package-archive",
+                name,
+                version,
+                source,
+                prefix,
+                options @ ..,
+            ] => {
                 let source = manifest_dir.join(source);
                 for file in package_archive::extract_package_archive(&source, prefix) {
                     system.add_file(&file.path, file.data);
@@ -906,10 +924,12 @@ fn main() {
     let passwd = format!("{PASSWD}alice:x:1000:1000:Alice:/home/alice:/bin/bash\n");
     let group: String = GROUP
         .lines()
-        .map(|line| match GROUPS_OF_ALICE.contains(&line.split(':').next().unwrap_or("")) {
-            true => format!("{line}alice\n"),
-            false => format!("{line}\n"),
-        })
+        .map(
+            |line| match GROUPS_OF_ALICE.contains(&line.split(':').next().unwrap_or("")) {
+                true => format!("{line}alice\n"),
+                false => format!("{line}\n"),
+            },
+        )
         .collect();
     let shadow: String = passwd
         .lines()
@@ -952,7 +972,15 @@ fn main() {
 }
 
 fn manifest_file_mode(path: &str) -> u16 {
-    if ["/bin/su", "/bin/sudo", "/bin/passwd", "/bin/newgrp", "/bin/sg"].contains(&path) {
+    if [
+        "/bin/su",
+        "/bin/sudo",
+        "/bin/passwd",
+        "/bin/newgrp",
+        "/bin/sg",
+    ]
+    .contains(&path)
+    {
         0o4755
     } else if path.contains("/bin/")
         || path.contains("/sbin/")

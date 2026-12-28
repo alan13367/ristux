@@ -507,6 +507,33 @@ $ git config user.name Bob; git config user.name; git config --get nosuch; echo 
   core.filemode=true
   core.bare=false
   core.logallrefupdates=true
+$ git switch -qc crlf; echo '*.txt eol=crlf' > .gitattributes; git add .; git commit -qm crlf; rm *.txt; git checkout -q .; od -c note.txt; git switch -q main; rm note.txt; git reset -q --hard; od -c note.txt; git switch -q crlf; git status -s
+  0000000   n   o   t   e  \r  \n
+  0000006
+  0000000   n   o   t   e  \n
+  0000005
+$ git switch -qc crlf; echo '*.txt eol=crlf' > .gitattributes; echo more >> note.txt; printf 'b\r\n' > '#b.txt'; git add .; git commit -qm crlf; git show ':#b.txt' | od -c; git switch -q main; od -c note.txt; git switch -q crlf; od -c '#b.txt'; od -c note.txt; git status -s; git switch -q main; git merge -q crlf; od -c note.txt; git status -s
+  0000000   b  \n
+  0000002
+  0000000   n   o   t   e  \n
+  0000005
+  0000000   b  \r  \n
+  0000003
+  0000000   n   o   t   e  \r  \n   m   o   r   e  \r  \n
+  0000014
+  0000000   n   o   t   e  \r  \n   m   o   r   e  \r  \n
+  0000014
+$ git switch -qc deep; mkdir -p src/a; echo '*.txt eol=crlf' > src/.gitattributes; echo x > src/a/x.txt; echo y > src/y.txt; echo z > z.txt; git add .; git commit -qm deep; git switch -q main; git switch -q deep; od -c src/a/x.txt; od -c src/y.txt; od -c z.txt; git rm -q src/.gitattributes; git commit -qm plain; rm src/a/x.txt; git checkout -q src/a/x.txt; od -c src/a/x.txt; git worktree add -q ../w2 deep~1; od -c ../w2/src/y.txt
+  0000000   x  \r  \n
+  0000003
+  0000000   y  \r  \n
+  0000003
+  0000000   z  \n
+  0000002
+  0000000   x  \n
+  0000002
+  0000000   y  \r  \n
+  0000003
 
 # Merging
 $ git merge topic; git log --oneline --graph; git show --format='%s|%p' HEAD

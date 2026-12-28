@@ -1250,17 +1250,15 @@ fn known_tree(index: &Index) -> Files {
 
 /// Makes the files that differ between two lists as the second one has them.
 fn update_files(git: &Git, index: &mut Index, old: &Files, new: &Files) -> Result {
-    for path in old.keys().filter(|path| !new.contains_key(*path)) {
-        index.files.remove(path);
-        git.remove_file(path.as_bstr())?;
-    }
-    for (path, (mode, id)) in new {
-        if old.get(path) != Some(&(*mode, *id)) {
-            let entry = git.write_file(path.as_bstr(), *mode, *id)?;
-            index.set(path.as_bstr(), entry);
-        }
-    }
-    Ok(())
+    let gone = old.keys().filter(|path| !new.contains_key(*path));
+    let other = new
+        .iter()
+        .filter(|(path, side)| old.get(*path) != Some(side));
+    let steps: Vec<_> = gone
+        .map(|path| (path.clone(), None))
+        .chain(other.map(|(path, side)| (path.clone(), Some(*side))))
+        .collect();
+    git.take_steps(index, &steps)
 }
 
 /// Joins two trees with their common version. Files that both changed stay in the index in all

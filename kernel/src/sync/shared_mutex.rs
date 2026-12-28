@@ -38,8 +38,20 @@ impl<T> SharedMutex<T> {
         }
     }
 
+    /// No lock is necessary if there is only one reference.
+    pub fn get_mut(&mut self) -> &mut T {
+        self.value.get_mut()
+    }
+
     pub fn lock(&self) -> AloneGuard<'_, T> {
         self.note();
+        self.lock_next()
+    }
+
+    /// Takes one more of the same rank. Whoever has several of them takes them in the same order as
+    /// everybody else.
+    pub fn lock_next(&self) -> AloneGuard<'_, T> {
+        sched::assert_can_sleep();
         let take = || self.try_take();
         if !take() && !try_for_a_moment(take) {
             sleep_until(&self.waiting_alone, take);
@@ -211,7 +223,11 @@ pub fn self_test() -> bool {
     let wrong = WRONG.load(Ordering::SeqCst);
     let is_right = has_ended && wrong == 0 && *PAIR.share() == (both, both);
     if !is_right {
-        crate::println!("Shared mutex: ended {}, {} half changes seen.", has_ended, wrong);
+        crate::println!(
+            "Shared mutex: ended {}, {} half changes seen.",
+            has_ended,
+            wrong
+        );
     }
     is_right
 }

@@ -9,7 +9,7 @@ use std::{
     fs::{self, DirBuilder, File},
     io,
     os::{
-        fd::{AsFd, AsRawFd},
+        fd::AsFd,
         unix::{
             fs::DirBuilderExt,
             net::{UnixListener, UnixStream},
@@ -20,7 +20,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ristux_programs::{describe, link, processes::Process, sandbox::Sandbox};
+use ristux_programs::{
+    describe,
+    holder::{Owner, Side, be_alone, fork_twice},
+    link,
+    sandbox::Sandbox,
+};
 use serde_json::{Value, json};
 
 use crate::{
@@ -34,28 +39,6 @@ const PROBLEM: u8 = 2;
 const TIME_TO_ASK: Duration = Duration::from_secs(5);
 /// How often the holder looks whether the program is still there.
 const PAUSE: Duration = Duration::from_secs(1);
-
-/// A process, which stays the same one when the number is used again.
-struct Owner {
-    pid: String,
-    started: u64,
-}
-
-impl Owner {
-    fn find(pid: u32) -> Option<Self> {
-        let pid = pid.to_string();
-        let process = Process::read(&pid).filter(|process| process.state != 'Z')?;
-        Some(Self {
-            pid,
-            started: process.started,
-        })
-    }
-
-    fn is_there(&self) -> bool {
-        Process::read(&self.pid)
-            .is_some_and(|process| process.state != 'Z' && process.started == self.started)
-    }
-}
 
 type Rules = Vec<(PathBuf, usize)>;
 
@@ -158,41 +141,6 @@ fn ask(holder: &UnixStream, rules: &Rules) -> Result<(Sandbox, Replaced)> {
     Ok((Sandbox::from(file), Replaced(pairs.collect())))
 }
 
-enum Side {
-    Holder,
-    Command,
-}
-
-/// The holder must be no child of the command, which could wait for it.
-fn fork_twice() -> io::Result<Side> {
-    // SAFETY: This program has one thread, so its copies can go on like it.
-    unsafe {
-        match libc::fork() {
-            -1 => Err(io::Error::last_os_error()),
-            0 => {
-                libc::setsid();
-                match libc::fork() {
-                    0 => Ok(Side::Holder),
-                    result => libc::_exit(i32::from(result < 0)),
-                }
-            }
-            child => {
-                let mut status = 0;
-                while libc::waitpid(child, &raw mut status, 0) < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() != io::ErrorKind::Interrupted {
-                        return Err(err);
-                    }
-                }
-                match status {
-                    0 => Ok(Side::Command),
-                    _ => Err(io::Error::other("no process for the holder")),
-                }
-            }
-        }
-    }
-}
-
 struct Holder {
     sandbox: Sandbox,
     temporary: Temporary,
@@ -206,19 +154,7 @@ struct Holder {
 impl Holder {
     /// Gives the sandbox to commands, until the program that they belong to has ended.
     fn stay(mut self) {
-        // Whoever reads the output of the command waits until nobody has it any more.
-        if let Ok(null) = File::options().read(true).write(true).open("/dev/null") {
-            for number in 0..3 {
-                // SAFETY: These are plain system calls.
-                unsafe { libc::dup2(null.as_raw_fd(), number) };
-            }
-        }
-        // Signals for the program that starts commands are not for this one.
-        for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP, libc::SIGTERM] {
-            // SAFETY: As above.
-            unsafe { libc::signal(signal, libc::SIG_IGN) };
-        }
-        let _ = std::env::set_current_dir("/");
+        be_alone();
         while self.owner.is_there() {
             if !wait_until_readable(&self.listener, Some(Instant::now() + PAUSE)) {
                 continue;

@@ -5,19 +5,22 @@
 //! times as much, with other numbers.
 
 use std::{
-    cell::RefCell,
+    cell::Cell,
     collections::BTreeMap,
     fmt,
-    ops::DerefMut,
-    sync::{Arc, Mutex},
+    ops::{Deref, DerefMut},
+    sync::{
+        Arc, Mutex, MutexGuard, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-use ristux_ext2::{Content, Error, Host, Kind, Lock, New, PAGE, Page, Result, Volume};
 use super::{
     Disk,
     check::check,
     make::{Wanted, make},
 };
+use ristux_ext2::{Content, Error, Host, Kind, Lock, New, PAGE, Page, Purpose, Result, Volume};
 
 /// Counts up from a number in a way that looks random.
 #[derive(Clone)]
@@ -40,6 +43,12 @@ impl Random {
     }
 }
 
+thread_local! {
+    /// Whether this thread may use the whole volume, and how much of it the thread has filled.
+    static IS_OWNER: Cell<bool> = const { Cell::new(true) };
+    static SPACE: Cell<i64> = const { Cell::new(0) };
+}
+
 /// The tests here, as a system that uses volumes.
 struct Tests;
 
@@ -55,22 +64,80 @@ impl Host for Tests {
     fn say(_: fmt::Arguments) {}
 
     fn wake_saver() {}
+
+    fn thread() -> usize {
+        thread() as usize
+    }
+
+    fn note_dead() {}
+
+    fn may_use_reserve() -> bool {
+        IS_OWNER.get()
+    }
+
+    fn count_space(bytes: i64) {
+        SPACE.set(SPACE.get() + bytes);
+    }
 }
 
-struct Guard<T>(Mutex<T>);
+/// A mutex that notices when a thread takes it twice, which would stop the kernel for ever.
+struct Guard<T> {
+    mutex: Mutex<T>,
+    /// The number of the thread that has it.
+    owner: AtomicU64,
+}
+
+struct Held<'a, T>(MutexGuard<'a, T>, &'a AtomicU64);
+
+fn thread() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        static NUMBER: Cell<u64> = Cell::new(NEXT.fetch_add(1, Ordering::Relaxed));
+    }
+    NUMBER.get()
+}
 
 impl<T> Lock<T> for Guard<T> {
     fn new(value: T) -> Self {
-        Self(Mutex::new(value))
+        Self {
+            mutex: Mutex::new(value),
+            owner: AtomicU64::new(0),
+        }
     }
 
     fn lock(&self) -> impl DerefMut<Target = T> {
-        // Taking one twice would stop the kernel for ever.
-        self.0.try_lock().expect("the lock is free")
+        assert_ne!(
+            self.owner.load(Ordering::Relaxed),
+            thread(),
+            "a lock is taken twice"
+        );
+        let held = self.mutex.lock().expect("nobody has panicked");
+        self.owner.store(thread(), Ordering::Relaxed);
+        Held(held, &self.owner)
     }
 
     fn get_mut(&mut self) -> &mut T {
-        self.0.get_mut().unwrap()
+        self.mutex.get_mut().unwrap()
+    }
+}
+
+impl<T> Deref for Held<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for Held<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl<T> Drop for Held<'_, T> {
+    fn drop(&mut self) {
+        self.1.store(0, Ordering::Relaxed);
     }
 }
 
@@ -81,12 +148,12 @@ impl Page for Sheet {
         Some(Self(Box::new([0xa5; PAGE])))
     }
 
-    fn read(&self, start: usize, output: &mut [u8]) {
-        output.copy_from_slice(&self.0[start..start + output.len()]);
+    fn bytes(&self) -> &[u8; PAGE] {
+        &self.0
     }
 
-    fn write(&mut self, start: usize, input: &[u8]) {
-        self.0[start..start + input.len()].copy_from_slice(input);
+    fn bytes_mut(&mut self) -> &mut [u8; PAGE] {
+        &mut self.0
     }
 }
 
@@ -100,17 +167,21 @@ struct Bytes {
     wreck: Option<Vec<u8>>,
 }
 
-struct Memory(RefCell<Bytes>);
+struct Memory(Mutex<Bytes>);
 
 impl Memory {
     fn new(bytes: Vec<u8>) -> Arc<Self> {
-        Arc::new(Self(RefCell::new(Bytes {
+        Arc::new(Self(Mutex::new(Bytes {
             now: bytes.clone(),
             safe: bytes,
             writes: Vec::new(),
             cut_in: None,
             wreck: None,
         })))
+    }
+
+    fn bytes(&self) -> MutexGuard<'_, Bytes> {
+        self.0.lock().unwrap()
     }
 }
 
@@ -132,7 +203,7 @@ impl Bytes {
 impl ristux_ext2::Disk for Memory {
     fn read(&self, sector: u64, output: &mut [u8]) -> Result<()> {
         let start = sector as usize * 512;
-        let bytes = self.0.borrow();
+        let bytes = self.bytes();
         let there = bytes.now.get(start..start + output.len());
         output.copy_from_slice(there.ok_or(Error::Disk)?);
         Ok(())
@@ -141,7 +212,7 @@ impl ristux_ext2::Disk for Memory {
     fn write(&self, sector: u64, input: &[u8]) -> Result<()> {
         assert_eq!(input.len() % 512, 0);
         let start = sector as usize * 512;
-        let mut bytes = self.0.borrow_mut();
+        let mut bytes = self.bytes();
         let there = bytes.now.get_mut(start..start + input.len());
         there.ok_or(Error::Disk)?.copy_from_slice(input);
         bytes.writes.push((start, input.to_vec()));
@@ -154,7 +225,7 @@ impl ristux_ext2::Disk for Memory {
     }
 
     fn flush(&self) -> Result<()> {
-        let bytes = &mut *self.0.borrow_mut();
+        let bytes = &mut *self.bytes();
         for (place, input) in bytes.writes.drain(..) {
             bytes.safe[place..place + input.len()].copy_from_slice(&input);
         }
@@ -193,7 +264,8 @@ impl Model {
     fn clean(&mut self, open: &[(u64, usize)]) {
         let names = &self.names;
         self.files.retain(|id, _| {
-            names.values().any(|thing| *thing == Thing::File(*id)) || open.iter().any(|(_, other)| other == id)
+            names.values().any(|thing| *thing == Thing::File(*id))
+                || open.iter().any(|(_, other)| other == id)
         });
     }
 }
@@ -202,8 +274,9 @@ type Mounted = Volume<Tests>;
 
 fn mount(bytes: Vec<u8>) -> (Arc<Memory>, Mounted) {
     let disk = Memory::new(bytes);
-    let sectors = disk.0.borrow().now.len() as u64 / 512;
-    let volume = Volume::mount(disk.clone(), 0, sectors, false).expect("the volume opens");
+    let sectors = disk.bytes().now.len() as u64 / 512;
+    let volume =
+        Volume::mount(disk.clone(), 0, sectors, Purpose::default()).expect("the volume opens");
     (disk, volume)
 }
 
@@ -226,7 +299,11 @@ fn tempfile() -> std::io::Result<std::fs::File> {
     let number = NEXT.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("ristux-ext2-{}-{number}", std::process::id()));
     let mut options = std::fs::File::options();
-    let file = options.read(true).write(true).create_new(true).open(&path)?;
+    let file = options
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
     std::fs::remove_file(path)?;
     Ok(file)
 }
@@ -290,33 +367,54 @@ fn collect(volume: &Mounted) -> BTreeMap<String, (Kind, u64)> {
                 "" => entry.name.clone(),
                 _ => format!("{path}/{}", entry.name),
             };
-            assert_eq!(volume.lookup(directory, &entry.name).unwrap(), Some(entry.ino), "{path}");
+            assert_eq!(
+                volume.lookup(directory, &entry.name).unwrap(),
+                Some(entry.ino),
+                "{path}"
+            );
             assert_eq!(volume.info(entry.ino).unwrap().kind, entry.kind, "{path}");
             if entry.kind == Kind::Directory {
                 assert_eq!(volume.lookup(entry.ino, "..").unwrap(), Some(directory));
                 left.push((path.clone(), entry.ino));
             }
-            assert!(all.insert(path, (entry.kind, entry.ino)).is_none(), "a name twice");
+            assert!(
+                all.insert(path, (entry.kind, entry.ino)).is_none(),
+                "a name twice"
+            );
         }
     }
     all
 }
 
 /// Compares names and sizes, and the contents of files with `is_right`.
-fn compare(volume: &Mounted, model: &Model, is_right: impl Fn(usize, &[u8]) -> bool) -> std::result::Result<(), String> {
+fn compare(
+    volume: &Mounted,
+    model: &Model,
+    is_right: impl Fn(usize, &[u8]) -> bool,
+) -> std::result::Result<(), String> {
     let found = collect(volume);
     if !found.keys().eq(model.names.keys()) {
         let missing = model.names.keys().filter(|path| !found.contains_key(*path));
         let missing: Vec<_> = missing.take(5).collect();
-        return Err(format!("{} names instead of {}, without {missing:?}", found.len(), model.names.len()));
+        return Err(format!(
+            "{} names instead of {}, without {missing:?}",
+            found.len(),
+            model.names.len()
+        ));
     }
     let mut numbers = BTreeMap::new();
     for (path, (kind, ino)) in &found {
         let is_same = match (&model.names[path], kind) {
             (Thing::Directory, Kind::Directory) => true,
-            (Thing::Link(target), Kind::Symlink) => volume.read_link(*ino) == Ok(target.clone().into_bytes()),
+            (Thing::Link(target), Kind::Symlink) => {
+                volume.read_link(*ino) == Ok(target.clone().into_bytes())
+            }
             (Thing::File(id), Kind::File) => {
-                let links = model.names.values().filter(|thing| **thing == Thing::File(*id)).count();
+                let links = model
+                    .names
+                    .values()
+                    .filter(|thing| **thing == Thing::File(*id))
+                    .count();
                 let info = volume.info(*ino).unwrap();
                 let (wanted, found) = (&model.files[id], contents(volume, *ino));
                 let known = *numbers.entry(*id).or_insert(*ino);
@@ -354,16 +452,28 @@ fn assert_same(volume: &Mounted, model: &Model, when: &str) {
     assert_eq!(result, Ok(()), "{when}");
 }
 
+/// Frees the space of files that nobody can use any more, or only a part of it.
+fn bury(volume: &Mounted, steps: usize) {
+    for _ in 0..steps {
+        let Some(ino) = volume.next_dead() else {
+            return;
+        };
+        while !volume.bury(ino).unwrap() {
+            volume.prepare().unwrap();
+        }
+    }
+}
+
 /// Saves what has changed. `empties` also puts everything from the journal in its place.
 fn save(volume: &mut Mounted, empties: bool) {
     volume.prepare().unwrap();
     if let Some(work) = volume.begin_saving().unwrap() {
         let result = work.run();
-        volume.finish_saving(work, result);
+        drop(volume.finish_saving(work, result));
     }
     if empties && let Some(work) = volume.begin_emptying() {
         let result = work.run();
-        volume.finish_saving(work, result);
+        drop(volume.finish_saving(work, result));
     }
 }
 
@@ -389,7 +499,12 @@ struct Session {
 impl Session {
     fn new(volume: Mounted, model: Model) -> Self {
         let (open, versions) = (Vec::new(), Vec::new());
-        Self { volume, model, open, versions }
+        Self {
+            volume,
+            model,
+            open,
+            versions,
+        }
     }
 
     fn pick(&self, random: &mut Random, is_wanted: impl Fn(&Thing) -> bool) -> Option<String> {
@@ -403,7 +518,9 @@ impl Session {
             return "large".into();
         }
         let directory = self.pick(random, |thing| *thing == Thing::Directory);
-        directory.filter(|path| path.len() < 600).unwrap_or_default()
+        directory
+            .filter(|path| path.len() < 600)
+            .unwrap_or_default()
     }
 
     fn new_path(&self, random: &mut Random) -> String {
@@ -423,7 +540,12 @@ impl Session {
         };
         let (directory, name) = split(&path);
         let directory = find(&self.volume, directory);
-        let new = New { content, owner: 1000, group: 100, mode: 0o644 };
+        let new = New {
+            content,
+            owner: 1000,
+            group: 100,
+            mode: 0o644,
+        };
         let result = self.volume.create(directory, name, &new);
         if self.model.names.contains_key(&path) {
             assert_eq!(result, Err(Error::Exists));
@@ -440,12 +562,14 @@ impl Session {
 
     fn change_contents(&mut self, random: &mut Random) {
         let file = match self.open.is_empty() || random.one_in(2) {
-            true => self.pick(random, |thing| matches!(thing, Thing::File(_))).map(|path| {
-                let Thing::File(id) = self.model.names[&path] else {
-                    unreachable!()
-                };
-                (find(&self.volume, &path), id)
-            }),
+            true => self
+                .pick(random, |thing| matches!(thing, Thing::File(_)))
+                .map(|path| {
+                    let Thing::File(id) = self.model.names[&path] else {
+                        unreachable!()
+                    };
+                    (find(&self.volume, &path), id)
+                }),
             false => Some(self.open[random.below(self.open.len())]),
         };
         let Some((ino, id)) = file else {
@@ -492,7 +616,9 @@ impl Session {
                     _ => len,
                 };
                 let most = if random.one_in(20) { 400_000 } else { 6000 };
-                let input: Vec<u8> = (0..1 + random.below(most)).map(|_| random.next() as u8).collect();
+                let input: Vec<u8> = (0..1 + random.below(most))
+                    .map(|_| random.next() as u8)
+                    .collect();
                 match self.volume.write(ino, offset as u64, &input) {
                     Ok(count) => {
                         model.resize(len.max(offset + count), 0);
@@ -512,7 +638,10 @@ impl Session {
         let (directory, name) = split(&path);
         let directory = find(&self.volume, directory);
         if self.model.names[&path] != Thing::Directory {
-            assert_eq!(self.volume.remove_directory(directory, name), Err(Error::NotDirectory));
+            assert_eq!(
+                self.volume.remove_directory(directory, name),
+                Err(Error::NotDirectory)
+            );
             assert_eq!(self.volume.unlink(directory, name), Ok(()));
             self.model.names.remove(&path);
         } else {
@@ -526,7 +655,10 @@ impl Session {
                 }
             }
         }
-        assert_eq!(self.volume.lookup(directory, name).unwrap().is_some(), self.model.names.contains_key(&path));
+        assert_eq!(
+            self.volume.lookup(directory, name).unwrap().is_some(),
+            self.model.names.contains_key(&path)
+        );
     }
 
     fn link(&mut self, random: &mut Random) {
@@ -541,7 +673,9 @@ impl Session {
         if self.model.names.contains_key(&new) {
             assert_eq!(result, Err(Error::Exists));
         } else if result.is_ok() {
-            self.model.names.insert(new, self.model.names[&path].clone());
+            self.model
+                .names
+                .insert(new, self.model.names[&path].clone());
         } else {
             assert_eq!(result, Err(Error::NoSpace));
         }
@@ -556,10 +690,14 @@ impl Session {
             false => self.new_path(random),
         };
         // The layer above notices these.
-        if new == old || new.starts_with(&format!("{old}/")) || old.starts_with(&format!("{new}/")) {
+        if new == old || new.starts_with(&format!("{old}/")) || old.starts_with(&format!("{new}/"))
+        {
             return;
         }
-        let (moved, there) = (self.model.names[&old].clone(), self.model.names.get(&new).cloned());
+        let (moved, there) = (
+            self.model.names[&old].clone(),
+            self.model.names.get(&new).cloned(),
+        );
         let is_directory = moved == Thing::Directory;
         let ((from, old_name), (to, new_name)) = (split(&old), split(&new));
         let (from, to) = (find(&self.volume, from), find(&self.volume, to));
@@ -572,7 +710,9 @@ impl Session {
                     return;
                 }
             }
-            Some(Thing::Directory) if !is_directory => return assert_eq!(result, Err(Error::IsDirectory)),
+            Some(Thing::Directory) if !is_directory => {
+                return assert_eq!(result, Err(Error::IsDirectory));
+            }
             Some(there) if is_directory && *there != Thing::Directory => {
                 return assert_eq!(result, Err(Error::NotDirectory));
             }
@@ -586,10 +726,18 @@ impl Session {
         }
         assert_eq!(result, Ok(()), "{old} to {new}");
         let start = format!("{old}/");
-        let inside: Vec<String> = self.model.names.keys().filter(|path| path.starts_with(&start)).cloned().collect();
+        let inside: Vec<String> = self
+            .model
+            .names
+            .keys()
+            .filter(|path| path.starts_with(&start))
+            .cloned()
+            .collect();
         for path in inside {
             let thing = self.model.names.remove(&path).unwrap();
-            self.model.names.insert(format!("{new}/{}", &path[start.len()..]), thing);
+            self.model
+                .names
+                .insert(format!("{new}/{}", &path[start.len()..]), thing);
         }
         self.model.names.remove(&old);
         self.model.names.insert(new, moved);
@@ -599,13 +747,16 @@ impl Session {
     fn open_or_close(&mut self, random: &mut Random) {
         if self.open.len() > 5 || !self.open.is_empty() && random.one_in(2) {
             let (ino, id) = self.open.swap_remove(random.below(self.open.len()));
-            assert!(contents(&self.volume, ino) == self.model.files[&id], "an open file");
+            assert!(
+                contents(&self.volume, ino) == self.model.files[&id],
+                "an open file"
+            );
             self.volume.release(ino).unwrap();
         } else if let Some(path) = self.pick(random, |thing| matches!(thing, Thing::File(_)))
             && let Thing::File(id) = self.model.names[&path]
         {
             let ino = find(&self.volume, &path);
-            self.volume.retain(ino);
+            assert!(self.volume.retain(ino));
             self.open.push((ino, id));
         }
     }
@@ -621,19 +772,28 @@ impl Session {
             _ => self.open_or_close(random),
         }
         self.model.clean(&self.open);
-        self.volume.take_deleted();
+        // Changes can be saved, or the power can fail, before their space is free.
+        if !random.one_in(4) {
+            bury(&self.volume, 10);
+        }
     }
 
     fn close_all(&mut self) {
         for (ino, _) in std::mem::take(&mut self.open) {
             self.volume.release(ino).unwrap();
         }
+        bury(&self.volume, usize::MAX);
         self.model.clean(&[]);
     }
 
     fn add_large_directory(&mut self) {
         let root = self.volume.root();
-        let new = New { content: Content::Directory, owner: 0, group: 0, mode: 0o755 };
+        let new = New {
+            content: Content::Directory,
+            owner: 0,
+            group: 0,
+            mode: 0o755,
+        };
         self.volume.prepare().unwrap();
         self.volume.create(root, "large", &new).unwrap();
         self.model.names.insert("large".into(), Thing::Directory);
@@ -687,7 +847,7 @@ fn everything_stays() {
             session.volume.sync(true).unwrap();
             model = session.model;
             drop(session.volume);
-            bytes = std::mem::take(&mut disk.0.borrow_mut().now);
+            bytes = std::mem::take(&mut disk.bytes().now);
             assert_sound(&bytes, "after a round");
         }
     });
@@ -715,10 +875,10 @@ fn power_cuts() {
             session.versions.clear();
             (0..1 + random.below(200)).for_each(|_| session.step(random));
             let mut new = session.model.clone();
-            disk.0.borrow_mut().cut_in = Some((random.below(40), random.clone()));
+            disk.bytes().cut_in = Some((random.below(40), random.clone()));
             save(&mut session.volume, random.one_in(2));
             let wreck = {
-                let bytes = disk.0.borrow();
+                let bytes = disk.bytes();
                 bytes.wreck.clone().unwrap_or_else(|| bytes.cut(random))
             };
 
@@ -730,11 +890,18 @@ fn power_cuts() {
             // Contents go to their places before the names, so some of them can be newer.
             let is_old = compare(&volume, &old, |id, found| {
                 let versions = session.versions.iter().filter(|(other, _)| *other == id);
-                let versions: Vec<_> = versions.map(|(_, bytes)| bytes).chain([&old.files[&id]]).collect();
-                let is_known = |(at, byte)| versions.iter().any(|bytes| bytes.get(at) == Some(byte));
+                let versions: Vec<_> = versions
+                    .map(|(_, bytes)| bytes)
+                    .chain([&old.files[&id]])
+                    .collect();
+                let is_known =
+                    |(at, byte)| versions.iter().any(|bytes| bytes.get(at) == Some(byte));
                 found.iter().enumerate().all(is_known)
             });
-            assert!(is_new.is_ok() || is_old.is_ok(), "neither {is_new:?} nor {is_old:?}");
+            assert!(
+                is_new.is_ok() || is_old.is_ok(),
+                "neither {is_new:?} nor {is_old:?}"
+            );
             model = if is_new.is_ok() { new } else { old };
             // What is there now counts from here on.
             for (path, (kind, ino)) in collect(&volume) {
@@ -745,7 +912,7 @@ fn power_cuts() {
             volume.prepare().unwrap();
             volume.sync(true).unwrap();
             drop(volume);
-            bytes = std::mem::take(&mut disk.0.borrow_mut().now);
+            bytes = std::mem::take(&mut disk.bytes().now);
             assert_sound(&bytes, "after a power cut");
         }
     });
@@ -764,18 +931,23 @@ fn damaged_volumes() {
             session.close_all();
             session.volume.sync(true).unwrap();
             drop(session.volume);
-            bytes = std::mem::take(&mut disk.0.borrow_mut().now);
+            bytes = std::mem::take(&mut disk.bytes().now);
         }
         for _ in 0..12 {
             let mut bytes = bytes.clone();
             for _ in 0..1 + random.below(30) {
                 // Most of what matters is at the start.
-                let end = if random.one_in(3) { bytes.len() } else { 400 << 10 };
+                let end = if random.one_in(3) {
+                    bytes.len()
+                } else {
+                    400 << 10
+                };
                 let at = 1024 + random.below(end - 1024);
                 bytes[at] = [0, 1, 0x7f, 0xff, random.next() as u8][random.below(5)];
             }
             let sectors = bytes.len() as u64 / 512;
-            let Ok(mut volume) = Mounted::mount(Memory::new(bytes), 0, sectors, false) else {
+            let Ok(mut volume) = Mounted::mount(Memory::new(bytes), 0, sectors, Purpose::default())
+            else {
                 continue;
             };
             let mut left = vec![volume.root()];
@@ -798,15 +970,321 @@ fn damaged_volumes() {
                     }
                 }
                 for name in ["a", "b", "x1.tar.gz"] {
-                    let new = New { content: Content::File, owner: 0, group: 0, mode: 0o644 };
+                    let new = New {
+                        content: Content::File,
+                        owner: 0,
+                        group: 0,
+                        mode: 0o644,
+                    };
                     let _ = volume.prepare();
                     if let Ok(ino) = volume.create(directory, name, &new) {
                         let _ = volume.write(ino, 70_000, &[7; 9000]);
                     }
                     let _ = volume.unlink(directory, name);
+                    while let Some(ino) = volume.next_dead() {
+                        while volume.bury(ino) == Ok(false) {}
+                    }
                 }
             }
             let _ = volume.sync(true);
         }
     });
+}
+
+/// What a link leads to, which is too long for the inode.
+const TARGET: &str = "../0123456789/0123456789/0123456789/0123456789/0123456789/0123456789";
+
+/// Nobody has these open, so they can go at any time, but nothing else may show up in them.
+fn look_at_changing(volume: &Mounted, common: u64) {
+    for number in 0..4 {
+        if let Some(ino) = volume.lookup(common, &format!("link-{number}")).unwrap() {
+            let target = volume.read_link(ino);
+            let is_whole = |text: &Vec<u8>| *text == TARGET.as_bytes();
+            assert!(target == Err(Error::Stale) || target.as_ref().is_ok_and(is_whole));
+        }
+        if let Some(ino) = volume.lookup(common, &format!("dir-{number}")).unwrap() {
+            match volume.list(ino) {
+                Ok(entries) => assert!(entries.iter().all(|entry| entry.name == "file")),
+                Err(err) => assert_eq!(err, Error::Stale),
+            }
+        }
+    }
+}
+
+/// What one thread does in a directory of its own, and in one that all share.
+fn work(
+    volume: &RwLock<Mounted>,
+    shared: &Mutex<()>,
+    number: usize,
+    random: &mut Random,
+) -> BTreeMap<String, Vec<u8>> {
+    let new = |content| New {
+        content,
+        owner: 0,
+        group: 0,
+        mode: 0o755,
+    };
+    let (own, common) = {
+        let volume = volume.read().unwrap();
+        (
+            find(&volume, &format!("own{number}")),
+            find(&volume, "common"),
+        )
+    };
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for round in 0..700 {
+        // The kernel shares the volume in the same way, and also has a lock for each file.
+        let volume = volume.read().unwrap();
+        volume.prepare().unwrap();
+        let old = (!files.is_empty())
+            .then(|| files.keys().nth(random.below(files.len())).unwrap().clone());
+        look_at_changing(&volume, common);
+        match (random.below(11), old) {
+            // Others look at these while they go.
+            (10, _) => {
+                let _shared = shared.lock().unwrap();
+                let (dir, link) = (format!("dir-{number}"), format!("link-{number}"));
+                let inner = volume
+                    .create(common, &dir, &new(Content::Directory))
+                    .unwrap();
+                volume.create(inner, "file", &new(Content::File)).unwrap();
+                volume
+                    .create(common, &link, &new(Content::Symlink(TARGET)))
+                    .unwrap();
+                volume.unlink(inner, "file").unwrap();
+                volume.remove_directory(common, &dir).unwrap();
+                volume.unlink(common, &link).unwrap();
+            }
+            (0..3, _) | (_, None) => {
+                let name = format!("{number}-{round}");
+                let ino = volume.create(own, &name, &new(Content::File)).unwrap();
+                assert!(volume.retain(ino));
+                let bytes = vec![random.next() as u8; 1 + random.below(30_000)];
+                assert_eq!(volume.write(ino, 0, &bytes), Ok(bytes.len()));
+                volume.release(ino).unwrap();
+                files.insert(name, bytes);
+            }
+            (3..5, Some(name)) => {
+                let ino = find(&volume, &format!("own{number}/{name}"));
+                let bytes = files.get_mut(&name).unwrap();
+                let more = vec![random.next() as u8; 1 + random.below(300)];
+                assert_eq!(volume.write(ino, bytes.len() as u64, &more), Ok(more.len()));
+                bytes.extend(more);
+            }
+            (5, Some(name)) => {
+                let new = format!("{name}+");
+                volume.rename(own, &name, own, &new).unwrap();
+                files.insert(new, files[&name].clone());
+                files.remove(&name);
+            }
+            (6, Some(name)) => {
+                let ino = find(&volume, &format!("own{number}/{name}"));
+                volume.set_size(ino, 0).unwrap();
+                files.insert(name, Vec::new());
+            }
+            (7, Some(name)) => {
+                // What another thread sees in the common directory is always a whole file.
+                let _shared = shared.lock().unwrap();
+                let ino = find(&volume, &format!("own{number}/{name}"));
+                volume.link(common, &name, ino).unwrap();
+                for entry in volume.list(common).unwrap() {
+                    assert_eq!(volume.lookup(common, &entry.name), Ok(Some(entry.ino)));
+                    assert!(volume.info(entry.ino).unwrap().links > 1);
+                }
+                volume.unlink(common, &name).unwrap();
+            }
+            (_, Some(name)) => {
+                let ino = find(&volume, &format!("own{number}/{name}"));
+                assert!(contents(&volume, ino) == files[&name], "{name}");
+                volume.unlink(own, &name).unwrap();
+                assert_eq!(volume.lookup(own, &name), Ok(None));
+                files.remove(&name);
+            }
+        }
+        bury(&volume, 2);
+    }
+    // Each thread has to do this for what it has deleted itself.
+    bury(&volume.read().unwrap(), usize::MAX);
+    files
+}
+
+/// Several threads change a volume at the same time while another one saves it. At the end,
+/// everything is there, and also the counts of what is free are right. If the power fails at some
+/// moment, nothing is damaged.
+#[test]
+fn several_threads() {
+    with_numbers(4, |random| {
+        let block = [1024, 4096][random.below(2)];
+        let (disk, mut volume) = mount(new_volume(48 << 20, block, true));
+        volume.prepare().unwrap();
+        for name in ["common", "own0", "own1", "own2", "own3"] {
+            let new = New {
+                content: Content::Directory,
+                owner: 0,
+                group: 0,
+                mode: 0o755,
+            };
+            volume.create(volume.root(), name, &new).unwrap();
+        }
+        save(&mut volume, true);
+        disk.bytes().cut_in = Some((random.below(2000), random.clone()));
+        let volume = RwLock::new(volume);
+        let (shared, has_ended) = (Mutex::new(()), Mutex::new(false));
+        let mut randoms: Vec<_> = (0..4).map(|_| Random(random.next() | 1)).collect();
+        let files: Vec<_> = std::thread::scope(|scope| {
+            let threads = randoms.iter_mut().enumerate().map(|(number, random)| {
+                let (volume, shared) = (&volume, &shared);
+                scope.spawn(move || work(volume, shared, number, random))
+            });
+            let threads: Vec<_> = threads.collect();
+            let saver = scope.spawn(|| {
+                while !*has_ended.lock().unwrap() {
+                    let Some(work) = volume.write().unwrap().begin_saving().unwrap() else {
+                        std::thread::yield_now();
+                        continue;
+                    };
+                    let result = work.run();
+                    let unused = volume.write().unwrap().finish_saving(work, result);
+                    drop(unused);
+                }
+            });
+            let results: Vec<_> = threads.into_iter().map(|thread| thread.join()).collect();
+            // Also after a failure.
+            *has_ended.lock().unwrap() = true;
+            saver.join().unwrap();
+            results.into_iter().map(|result| result.unwrap()).collect()
+        });
+        let mut volume = volume.into_inner().unwrap();
+        assert!(!volume.is_damaged());
+        bury(&volume, usize::MAX);
+        volume.prepare().unwrap();
+        volume.sync(true).unwrap();
+        drop(volume);
+        let bytes = std::mem::take(&mut disk.bytes().now);
+        assert_sound(&bytes, "after several threads");
+        if let Some(wreck) = disk.bytes().wreck.take() {
+            let (disk, mut volume) = mount(wreck);
+            volume.sync(true).unwrap();
+            assert_sound(&disk.bytes().now, "after a power cut with several threads");
+        }
+        let (_, volume) = mount(bytes);
+        assert_eq!(volume.list(find(&volume, "common")).unwrap().len(), 0);
+        for (number, files) in files.iter().enumerate() {
+            let directory = find(&volume, &format!("own{number}"));
+            assert_eq!(volume.list(directory).unwrap().len(), files.len());
+            for (name, wanted) in files {
+                let ino = volume.lookup(directory, name).unwrap().expect("a file");
+                assert!(contents(&volume, ino) == *wanted, "{name}");
+            }
+        }
+    });
+}
+
+/// Only the owner of a volume can fill the last part, so that others cannot stop the system. All
+/// that a thread takes is counted, and comes back when its files are gone.
+#[test]
+fn reserved_space() {
+    IS_OWNER.set(false);
+    let mut bytes = new_volume(20 << 20, 4096, true);
+    bytes[1024 + 8..1024 + 12].copy_from_slice(&256_u32.to_le_bytes());
+    let (_, volume) = mount(bytes);
+    let fill = |name: &str| {
+        volume.prepare().unwrap();
+        let new = New {
+            content: Content::File,
+            owner: 1000,
+            group: 100,
+            mode: 0o644,
+        };
+        let ino = volume.create(volume.root(), name, &new).unwrap();
+        let mut at = 0;
+        loop {
+            match volume.write(ino, at, &[7; 65536]) {
+                Ok(count) => at += count as u64,
+                Err(err) => break assert_eq!(err, Error::NoSpace),
+            }
+        }
+    };
+    let before = volume.stats();
+    let reserved = before.blocks_free - before.blocks_available;
+    assert!(
+        reserved > 200 && reserved < before.blocks / 10,
+        "{before:?}"
+    );
+    fill("a");
+    let after = volume.stats();
+    assert_eq!(after.blocks_available, 0);
+    assert!(
+        after.blocks_free <= reserved && after.blocks_free + 20 > reserved,
+        "{after:?}"
+    );
+    IS_OWNER.set(true);
+    fill("b");
+    assert_eq!(volume.stats().blocks_free, 0);
+    assert_eq!(SPACE.get() as u64, before.blocks_free * 4096);
+    for name in ["a", "b"] {
+        volume.unlink(volume.root(), name).unwrap();
+        assert_eq!(volume.lookup(volume.root(), name), Ok(None));
+    }
+    // Others can only have it once the disk knows.
+    bury(&volume, 10);
+    assert_eq!(volume.stats().blocks_free, before.blocks_free);
+    assert!(volume.has_held_blocks());
+    assert_eq!(SPACE.get(), 0);
+}
+
+/// What is wrong is noticed, stays on the disk until a repair, and a system does not start from it.
+#[test]
+fn damage_is_remembered() {
+    for has_journal in [false, true] {
+        let (disk, volume) = mount(new_volume(20 << 20, 1024, has_journal));
+        let new = New {
+            content: Content::File,
+            owner: 0,
+            group: 0,
+            mode: 0o644,
+        };
+        for name in ["first", "needle", "last"] {
+            volume.create(volume.root(), name, &new).unwrap();
+        }
+        let mut volume = volume;
+        volume.sync(true).unwrap();
+        assert!(!volume.is_damaged());
+        drop(volume);
+
+        // The length of the entry before the name.
+        let mut bytes = std::mem::take(&mut disk.bytes().now);
+        let places = bytes.windows(6).enumerate();
+        let places = places.filter(|(_, part)| part == b"needle");
+        for place in places.map(|(place, _)| place).collect::<Vec<_>>() {
+            bytes[place - 4] = 3;
+        }
+        let (disk, mut volume) = mount(bytes);
+        assert!(!volume.is_damaged());
+        assert!(volume.lookup(volume.root(), "first").unwrap().is_some());
+        assert!(volume.is_damaged());
+        // With a journal, this is all that is left after a power cut.
+        volume.create(volume.root(), "more", &new).unwrap();
+        match has_journal {
+            true => save(&mut volume, true),
+            false => volume.sync(true).unwrap(),
+        }
+        drop(volume);
+
+        let bytes = std::mem::take(&mut disk.bytes().now);
+        let sectors = bytes.len() as u64 / 512;
+        let system = Purpose {
+            adds_journal: true,
+            refuses_damage: true,
+        };
+        let refused = Mounted::mount(Memory::new(bytes.clone()), 0, sectors, system);
+        assert!(matches!(refused, Err(Error::Damaged)));
+        assert!(mount(bytes.clone()).1.is_damaged());
+        let (bytes, report) = with_file(&bytes, |disk| check(disk, true));
+        let report = report.unwrap_or_else(|_| panic!("no volume"));
+        assert!(report.left == 0 && report.problems.len() > 1);
+        assert_sound(&bytes, "after the repair");
+        let volume = Mounted::mount(Memory::new(bytes), 0, sectors, system);
+        assert!(!volume.unwrap_or_else(|_| panic!("no volume")).is_damaged());
+    }
 }

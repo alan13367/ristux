@@ -29,7 +29,7 @@ PLACES = {
 FONTS = ROOT / "build/fonts/fonts"
 ENVIRONMENT = os.environ | ({"FONTS": str(FONTS)} if FONTS.is_dir() else {})
 # These use calls that only Linux and Ristux have, so other systems cannot compile them.
-ONLY_LINUX = {"bwrap", "desktop_check", "sh", "small", "ssh-agent", "sshd", "strace", "unlock"}
+ONLY_LINUX = {"bwrap", "crowd_check", "desktop_check", "sh", "small", "ssh-agent", "sshd", "strace", "unlock"}
 
 
 def build(name):

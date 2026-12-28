@@ -16,6 +16,7 @@ pub struct Git {
     pub prefix: BString,
     /// Which changes inside of modules the user does not want to see.
     pub ignores: std::cell::Cell<Option<crate::inside::Ignored>>,
+    pub attributes: crate::files::Attributes,
 }
 
 /// Where `HEAD` is.
@@ -74,6 +75,7 @@ impl Git {
             repo,
             prefix,
             ignores: Default::default(),
+            attributes: Default::default(),
         })
     }
 

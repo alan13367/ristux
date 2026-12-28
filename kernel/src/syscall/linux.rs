@@ -309,6 +309,7 @@ pub const NR_encrypted_open: u64 = 4107;
 pub const NR_encrypted_close: u64 = 4108;
 pub const NR_sandbox_signal: u64 = 4109;
 pub const NR_sandbox_members: u64 = 4110;
+pub const NR_restore_point: u64 = 4111;
 
 /// `siginfo_t`.
 const SIGINFO_SIZE: usize = 128;
@@ -351,6 +352,7 @@ const EFBIG: i64 = -27;
 const ESPIPE: i64 = -29;
 const EROFS: i64 = -30;
 const ENOTEMPTY: i64 = -39;
+const EUCLEAN: i64 = -117;
 const ELOOP: i64 = -40;
 const ESOCKTNOSUPPORT: i64 = -94;
 const ENOBUFS: i64 = -105;
@@ -650,6 +652,7 @@ fn run_call(frame: &mut TrapFrame) -> Option<signals::Restart> {
             files::encrypted_open(a0 as usize, [a1, a2, a3], a4 as usize, a5 as usize)
         }
         NR_encrypted_close => files::encrypted_close(a0 as usize),
+        NR_restore_point => files::restore_point(a0 as usize, a1 as usize, a2 as i32),
         NR_firewall => sockets::firewall(a0 as usize, a1 as usize),
         NR_sandbox_enter => sandboxes::enter(a0 as usize),
         NR_sandbox_end => sandboxes::end(a0 as usize),

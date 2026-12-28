@@ -10,6 +10,7 @@
 
 use alloc::{string::String, vec::Vec};
 
+use super::layers::Faces;
 use super::{
     At, Credentials, File, FsResult, NodeRef, Object, Place, Vfs, VfsError, must_be_directory,
     saving, with_vfs,
@@ -59,9 +60,46 @@ pub(super) struct Fence {
     rules: Vec<Rule>,
     /// The directories above all rules.
     ways: Vec<NodeRef>,
+    named: Named,
     swaps: Vec<Swap>,
     /// Files that must not go. Each has one `retain`.
     held: Vec<NodeRef>,
+}
+
+/// Which files the rules and ways of a fence name, so that nobody has to compare all of them with each
+/// file. It can also say yes for others.
+#[derive(Default)]
+struct Named([u64; 16]);
+
+impl Named {
+    fn place(node: NodeRef) -> (usize, u64) {
+        let hash = (node.ino ^ (node.mount as u64) << 48).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        ((hash >> 60) as usize, 1 << (hash >> 54 & 63))
+    }
+
+    fn add(&mut self, node: NodeRef) {
+        let (word, bit) = Self::place(node);
+        self.0[word] |= bit;
+    }
+
+    fn may_have(&self, faces: &Faces) -> bool {
+        faces.each().any(|node| {
+            let (word, bit) = Self::place(node);
+            self.0[word] & bit != 0
+        })
+    }
+}
+
+impl Rule {
+    fn is_for(&self, faces: &Faces) -> bool {
+        self.node.is_some_and(|node| faces.has(node))
+    }
+}
+
+impl Fence {
+    fn is_way(&self, faces: &Faces) -> bool {
+        self.named.may_have(faces) && self.ways.iter().any(|way| faces.has(*way))
+    }
 }
 
 /// The fences around a program, the outermost first. Empty without a sandbox.
@@ -124,8 +162,11 @@ impl<'a> Fences<'a> {
     fn step_in(&self, vfs: &Vfs, mut node: NodeRef) -> Child<'a> {
         let mut swaps = [None; DEEPEST];
         for (fence, swap) in self.each().zip(&mut swaps) {
-            let mut found = fence.swaps.iter();
-            *swap = found.find(|swap| vfs.is_same(swap.covered, node));
+            if fence.swaps.is_empty() {
+                continue;
+            }
+            let faces = vfs.faces(node);
+            *swap = fence.swaps.iter().find(|swap| faces.has(swap.covered));
             node = swap.map_or(node, |swap| swap.by);
         }
         Child { node, swaps }
@@ -154,6 +195,11 @@ impl<'a> Fences<'a> {
     fn layers<'b>(&self, vfs: &'b Vfs) -> impl Iterator<Item = &'a Swap> + use<'a, 'b> {
         let swaps = self.each().flat_map(|fence| &fence.swaps);
         swaps.filter(|swap| vfs.is_layer(swap.by))
+    }
+
+    /// Whether something is in a layer, and there is no other one for these programs.
+    pub(super) fn is_only_layer(&self, vfs: &Vfs, node: NodeRef) -> bool {
+        vfs.is_layer(node) && self.layers(vfs).all(|swap| swap.by.mount == node.mount)
     }
 
     /// The layer that covers exactly this directory.
@@ -203,27 +249,22 @@ impl Vfs {
         self.parent(fences.step_out(self, node))
     }
 
-    fn is_way(&self, fence: &Fence, node: NodeRef) -> bool {
-        fence.ways.iter().any(|way| self.is_same(*way, node))
-    }
-
-    fn is_for(&self, rule: &Rule, node: NodeRef) -> bool {
-        rule.node.is_some_and(|real| self.is_same(real, node))
-    }
-
     /// What the rules of a fence say about something with this name, if they say anything
     /// about exactly that.
     fn rule<'a>(
         &self,
         fence: &'a Fence,
-        dir: NodeRef,
+        dir: &Faces,
         name: &str,
-        node: Option<NodeRef>,
+        node: Option<&Faces>,
     ) -> Option<&'a Rule> {
+        let is_named = |faces| fence.named.may_have(faces);
+        if !is_named(dir) && !node.is_some_and(is_named) {
+            return None;
+        }
         // The newest counts.
         fence.rules.iter().rev().find(|rule| {
-            node.is_some_and(|node| self.is_for(rule, node))
-                || rule.name == name && self.is_same(rule.dir, dir)
+            node.is_some_and(|node| rule.is_for(node)) || rule.name == name && dir.has(rule.dir)
         })
     }
 
@@ -235,10 +276,14 @@ impl Vfs {
         dir: NodeRef,
         node: NodeRef,
     ) -> Option<&'a Rule> {
+        let (faces, dir_faces) = (self.faces(node), self.faces(dir));
+        if !fence.named.may_have(&faces) && !fence.named.may_have(&dir_faces) {
+            return None;
+        }
         fence.rules.iter().rev().find(|rule| {
-            self.is_for(rule, node)
+            rule.is_for(&faces)
                 || !rule.name.is_empty()
-                    && self.is_same(rule.dir, dir)
+                    && dir_faces.has(rule.dir)
                     && matches!(
                         self.child(fences, dir, &rule.name),
                         Ok(Some(child)) if child.node == node
@@ -253,7 +298,8 @@ impl Vfs {
             return Ok(ALL);
         };
         let fences = fences.up_to(level);
-        let pass = if self.is_way(fence, node) { PASS } else { 0 };
+        let is_way = fence.is_way(&self.faces(node));
+        let pass = if is_way { PASS } else { 0 };
         let mut here = node;
         loop {
             let above = self.parent_for(&fences, here)?;
@@ -285,23 +331,28 @@ impl Vfs {
         child: Option<Child>,
     ) -> FsResult<Reach> {
         let mut reach = above;
-        let node = child.map(|child| child.node);
+        if fences.is_empty() {
+            return Ok(reach);
+        }
+        let node = child.map(|child| self.faces(child.node));
+        let node = node.as_ref();
+        let faces = self.faces(dir);
         for (level, fence) in fences.each().enumerate() {
             let swaps = child.iter().flat_map(|child| &child.swaps[level + 1..]);
             // A fence further inside has put something here from another place.
             let (rule, inherited) = match swaps.flatten().last() {
                 Some(swap) => (
-                    self.rule(fence, swap.dir, &swap.name, node),
+                    self.rule(fence, &self.faces(swap.dir), &swap.name, node),
                     self.level_of(fences, level, swap.dir)?,
                 ),
-                None => (self.rule(fence, dir, name, node), above.levels[level]),
+                None => (self.rule(fence, &faces, name, node), above.levels[level]),
             };
             let rights = match rule {
                 Some(rule) if rule.rights != 0 => rule.rights | NAMED,
                 Some(_) => 0,
                 None => inherited & ALL,
             };
-            let is_way = node.is_some_and(|node| self.is_way(fence, node));
+            let is_way = node.is_some_and(|node| fence.is_way(node));
             reach.levels[level] = if is_way { rights | PASS } else { rights };
         }
         Ok(reach)
@@ -333,14 +384,12 @@ impl Vfs {
 
     /// Whether a rule would lose its place if this name changed.
     pub(super) fn is_fixed(&self, fences: &Fences, place: &Place) -> bool {
+        let faces = place.node.map(|node| self.faces(node));
+        let (faces, dir) = (faces.as_ref(), self.faces(place.dir));
         fences.each().any(|fence| {
-            let is_way = place.node.is_some_and(|node| {
-                self.is_way(fence, node) || fence.swaps.iter().any(|swap| swap.by == node)
-            });
-            is_way
-                || self
-                    .rule(fence, place.dir, &place.name, place.node)
-                    .is_some()
+            faces.is_some_and(|node| fence.is_way(node))
+                || (fence.swaps.iter()).any(|swap| Some(swap.by) == place.node)
+                || self.rule(fence, &dir, &place.name, faces).is_some()
         })
     }
 
@@ -363,6 +412,7 @@ impl Vfs {
             let fence = self.fences.get_mut(&id).ok_or(VfsError::NotFound)?;
             if !fence.ways.contains(&way) {
                 fence.ways.push(way);
+                fence.named.add(way);
                 self.hold(id, way)?;
             }
         }
@@ -409,6 +459,11 @@ impl Vfs {
             self.hold(id, node)?;
         }
         let fence = self.fences.get_mut(&id).ok_or(VfsError::NotFound)?;
+        fence.named.add(dir);
+        place
+            .node
+            .into_iter()
+            .for_each(|node| fence.named.add(node));
         fence.rules.push(Rule {
             dir,
             name,
@@ -544,19 +599,15 @@ impl Vfs {
         }
     }
 
-    /// How many bytes all volumes in memory and all others have in use.
-    pub(super) fn used(&self) -> (i64, i64) {
-        let (mut memory, mut disk) = (0, 0);
-        for mount in self.mounts.iter().flatten() {
+    /// How many bytes all volumes with FAT have in use. Others count what each program adds.
+    pub(super) fn used(&self) -> i64 {
+        let mounts = self.mounts.iter().flatten();
+        let volumes = mounts.filter(|mount| matches!(mount.volume, super::Volume::Fat(_)));
+        let used = volumes.map(|mount| {
             let stats = mount.volume.stats();
-            let used = stats.blocks.saturating_sub(stats.blocks_free) * stats.block_size;
-            match mount.volume {
-                super::Volume::Memory(_) => memory += used as i64,
-                super::Volume::Ext2(_) | super::Volume::Fat(_) => disk += used as i64,
-                _ => {}
-            }
-        }
-        (memory, disk)
+            stats.blocks.saturating_sub(stats.blocks_free) * stats.block_size
+        });
+        used.sum::<u64>() as i64
     }
 }
 
@@ -569,6 +620,7 @@ pub fn add_fence(id: SandboxId, outer: Option<SandboxId>) {
                 outer,
                 rules: Vec::new(),
                 ways: Vec::new(),
+                named: Named::default(),
                 swaps: Vec::new(),
                 held: Vec::new(),
             },
@@ -620,5 +672,5 @@ pub fn swap(id: SandboxId, at: At, by: At, user: Credentials) -> FsResult<()> {
 /// Shows the programs of a sandbox a directory as it is, but keeps what they change in another
 /// one, which belongs to the user. See `layers`.
 pub fn cover(id: SandboxId, at: At, changes: At, user: Credentials) -> FsResult<()> {
-    saving::change_names(|vfs| vfs.cover(id, at, changes, user))
+    saving::change_names(|_| None, |vfs| vfs.cover(id, at, changes, user))
 }

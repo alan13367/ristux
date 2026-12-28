@@ -216,6 +216,7 @@ impl Git {
             repo: gix::open(place)?,
             prefix: Default::default(),
             ignores: Default::default(),
+            attributes: Default::default(),
         })
     }
 }

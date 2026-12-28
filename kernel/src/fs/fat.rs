@@ -227,6 +227,7 @@ impl FatFs {
             block_size: stats.cluster_bytes,
             blocks: stats.clusters,
             blocks_free: stats.free,
+            blocks_available: stats.free,
             files: 0,
             files_free: 0,
         }

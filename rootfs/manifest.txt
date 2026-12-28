@@ -26,6 +26,7 @@ file /bin/tcp testdata/proc-macro-smoke.sh
 file /bin/tcg testdata/cargo-git-smoke.sh
 file /bin/tcgs testdata/cargo-ssh-git-smoke.sh
 file /bin/sandbox_command_check testdata/sandbox.sh
+file /bin/undo_command_check testdata/undo.sh
 file /bin/linux_check testdata/linux.sh
 file /bin/python_check testdata/python.py
 file /bin/cargo_tests testdata/cargo_tests.sh
@@ -386,6 +387,9 @@ file /bin/cryptsetup ../build/programs/out/cryptsetup
 file /bin/which ../build/programs/out/which
 file /bin/xxd ../build/programs/out/xxd
 file /bin/command_check ../build/programs/out/command_check
+file /bin/undo ../build/programs/out/undo
+file /bin/undo_check ../build/programs/out/undo_check
+file /bin/crowd_check ../build/programs/out/crowd_check
 
 # Programs of others, which `toolchain/ports/ports.txt` lists.
 file /bin/coreutils ../build/ports/out/coreutils

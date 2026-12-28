@@ -40,7 +40,7 @@ when it does not.
 | The computer | `lscpu`, `lspci`, `lsusb`, `dmesg`, `sysctl`, `hostnamectl`, `localectl`, `locale`, `chvt`, `efibootmgr`, `uuidgen`, `amixer`, `aplay`, `arecord`, `speaker-test` |
 | Disks | `lsblk`, `blkid`, `blockdev`, `parted`, `cryptsetup`, `findmnt`, `mountpoint`, `mount`, `umount`, `eject`, `udisksctl`, `fallocate`, and `mkfs` and `fsck` for FAT, exFAT, ext2, and ext3 |
 | Accounts | `useradd`, `usermod`, `userdel`, `adduser`, `deluser`, `groupadd`, `groupmod`, `groupdel`, `addgroup`, `delgroup`, `gpasswd`, `chpasswd`, `chage`, `chsh`, `nologin`, `runuser`, `getent`, `who`, `w`, `users` |
-| Agents and sandboxes | `sandbox`, `bwrap`, `request`, `models`, `screen`, `tmux` |
+| Agents and sandboxes | `sandbox`, `undo`, `bwrap`, `request`, `models`, `screen`, `tmux` |
 | Packages | `pkg`, and `linux` for programs for Linux |
 
 Many small ones are one program with a link for each name.

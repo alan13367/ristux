@@ -397,8 +397,11 @@ case "$SCENARIO" in
     )
     ;;
   files)
-    COMMANDS=("fs_check" "__expect fs_check: " "__prompt")
-    EXPECTS=("^fs_check: [0-9]* passed, 0 failed$")
+    COMMANDS=(
+      "fs_check" "__expect fs_check: " "__prompt"
+      "crowd_check" "__expect crowd_check: " "__prompt"
+    )
+    EXPECTS=("^fs_check: [0-9]* passed, 0 failed$" "^crowd_check: [0-9]* passed, 0 failed$")
     ;;
   processes)
     COMMANDS=("proc_check" "__expect proc_check: " "__prompt")
@@ -816,6 +819,32 @@ case "$SCENARIO" in
     EXPECTS=("^sandbox_check: [0-9]* passed, 0 failed$" "^filter_check: [0-9]* passed, 0 failed$"
       "^sandbox.sh: [0-9]* passed, 0 failed$" "^bwrap.sh: [0-9]* passed, 0 failed, [0-9]* s$"
       "^linux.sh: [0-9]* passed, 0 failed$")
+    ;;
+  undo)
+    COMMANDS=("undo_check" "__expect undo_check: " "__prompt"
+      "undo_command_check" "__expect undo.sh: " "__prompt")
+    EXPECTS=("^undo_check: [0-9]* passed, 0 failed$" "^undo.sh: [0-9]* passed, 0 failed$")
+    ;;
+  damage)
+    # The system finds its disk damaged, and repairs it before it starts.
+    BOOT_OPTIONS="${BOOT_OPTIONS:-} root=/dev/vda init=/bin/init"
+    COMMANDS=(
+      "stat -c 'links: %h' /; dmesg | grep -c 'unlock: Everything is repaired'"
+      "echo state: \$(od -An -tu2 -j1082 -N2 /dev/vda); fs_check" "__expect fs_check: " "__prompt"
+      "touch /root/still-here; sync; mount | grep ' / '" "__prompt"
+    )
+    EXPECTS=(
+      "Ext2: the volume is damaged, and needs a repair."
+      "/bin/unlock will repair /dev/vda first."
+      "init: spawning /bin/unlock"
+      "^the system has found damage before"
+      "^Everything is repaired."
+      "^links: [12][0-9]$"
+      "^1$"
+      "^state: 1$"
+      "^fs_check: [0-9]* passed, 0 failed$"
+      "^/dev/vda on / "
+    )
     ;;
   power-cuts)
     COMMANDS=("power_cut_work ${POWER_CUT_WORK:-1}" "__expect power_cut_work: done" "__prompt")
@@ -2417,6 +2446,14 @@ check_log() {
 
 if [[ "$REBUILD" != "0" || ! -f "$ISO_IMAGE" || ! -f "$DISK_IMAGE" ]]; then
   make iso KERNEL_PROFILE=checked ISO_IMAGE="$ISO_IMAGE" DISK_IMAGE="$DISK_IMAGE"
+fi
+
+if [[ "$SCENARIO" == damage ]]; then
+  SCRATCH="$(mktemp -d)"
+  trap 'rm -rf "$SCRATCH"' EXIT
+  cp -c "$DISK_IMAGE" "$SCRATCH/copy" 2>/dev/null || cp "$DISK_IMAGE" "$SCRATCH/copy"
+  DISK_IMAGE="$SCRATCH/copy"
+  scripts/damage_volume.py "$DISK_IMAGE"
 fi
 
 # Options for the kernel, for any scenario: a second ISO has them.

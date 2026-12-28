@@ -341,7 +341,7 @@ The current Linux-like syscall surface is:
 | 161 | `chroot` | Only root. As on Linux, it does not confine root: files that were open before still lead out. |
 | 162 | `sync` | `fsync` for all filesystems and disks. |
 | 164 | `settimeofday` | `clock_settime` with microseconds. A time zone says which time the clock of the hardware has. The first one without a time corrects the clock, which has begun with that. |
-| 165 | `mount` | Root only. `ext2` from a disk or partition, also with the journal of ext3, `vfat`, `exfat`, `tmpfs`, and `efivarfs` with the variables of UEFI, where only `BootOrder`, `BootNext`, and `Boot####` can change, each with one `write`. `MS_RDONLY`, `MS_NOSUID`, and `MS_NOEXEC` work, those about times and devices have no effect, and others give `EINVAL`. `vfat` and `exfat` know the options `uid`, `gid`, `umask`, `fmask`, `dmask`, and `time_offset`; other volumes have none. |
+| 165 | `mount` | Root only. `ext2` from a disk or partition, also with the journal of ext3, `vfat`, `exfat`, `tmpfs`, and `efivarfs` with the variables of UEFI, where only `BootOrder`, `BootNext`, and `Boot####` can change, each with one `write`. `MS_RDONLY`, `MS_NOSUID`, and `MS_NOEXEC` work, those about times and devices have no effect, and others give `EINVAL`. `vfat` and `exfat` know the options `uid`, `gid`, `umask`, `fmask`, `dmask`, and `time_offset`, and `ext2` only `errors=continue`: without it, a damaged volume cannot become `/` (`EUCLEAN`). Other volumes have none. |
 | 166 | `umount2` | Root only. `EBUSY` while a file on it is open or a program works in it. With `MNT_DETACH`, the path goes away at once, and the volume when nobody uses it any more. |
 | 169 | `reboot` | Restart, halt, and power off. Power-off uses ACPI and first empties the drive's cache. |
 | 170 | `sethostname` | Root-only host nodename update used by `uname` and `hostname`. |
@@ -467,6 +467,7 @@ The current Linux-like syscall surface is:
 | 4108 | `encrypted_close` | Takes the one with this name away, and forgets its key. `EBUSY` while it is mounted. |
 | 4109 | `sandbox_signal` | Gives a signal to all processes inside. |
 | 4110 | `sandbox_members` | Lists the processes inside. |
+| 4111 | `restore_point` | Keeps the old versions of what changes in a directory. See "Restore points". |
 
 Unlisted syscall numbers return `-ENOSYS`.
 
@@ -828,16 +829,26 @@ other, which does not count for sandboxes, so a service can use those as everybo
 ### Layers
 
 A layer has a real directory below, and never changes that. The kernel keeps the changes in
-three directories, which programs outside can read: `files` has everything that is new or
-different, `gone` has an empty file for each name below that was removed, both with the
-directories that lead there, and `new` has files while they are copied. A name that is in both
-was removed and then made again. The changes stay after the end, and another sandbox can go on
-with them. Several can use them at the same time, but only for the same directory (`EBUSY`).
+directories that programs outside can read:
+
+| Directory | Contents |
+| --- | --- |
+| `files` | everything that is new or different, with the directories that lead there |
+| `gone` | an empty file for each name below that was removed, with the directories that lead there. A name that is in both was removed and then made again. |
+| `moved` | a symbolic link for each directory from below that has another name now. Its name is the number of the directory in `files`, and it leads to the old path. |
+| `hidden` | for each of these numbers what `gone` is for others |
+| `new` | files while they are copied |
+
+The changes stay after the end, and another sandbox can go on with them. Several can use them at the same
+time, but only for the same directory (`EBUSY`). A link in `moved` that leads out of the directory gives
+`EINVAL`, and one to something that the user could not reach, or that has fewer rights than the directory,
+`EACCES`.
 
 - A file is copied when it is opened for writing, or gets another name, mode, owner, or time. A
   descriptor from before still has the old contents, and other hard links of the file keep
   them, too. Copies for a user who is not root have no setuid and setgid bits.
-- Moving a directory that exists below gives `EXDEV`, as between volumes. `mv` then copies it.
+- Moving a directory that exists below gives `EXDEV` in a layer inside of another one, and if the changes are
+  on a volume without symbolic links. `mv` then copies it.
 - `stat` gives directories another device than files. Volumes that are mounted below are not
   visible.
 - Rules for places in the directory also hold in the layer. A directory of somebody else
@@ -866,6 +877,32 @@ Not counted are page tables, the buffers of pipes and sockets, and what the kern
 writes to gaps in a file that is mapped and shared. There is no limit for the share of the
 processors, and no list of addresses for the network. Port numbers of UDP are shared with the
 programs outside.
+
+## Restore points
+
+`restore_point(directory, store, flags)` takes two open directories and returns a file. Until that is closed,
+the kernel keeps the old version of everything in the directory that changes, whoever changes it. The changes
+themselves happen where they always do. `flags` can have `O_CLOEXEC`. The store is empty at first, and gets:
+
+| Name | Contents |
+| --- | --- |
+| `files/N` | The old version of the file with the number N. It is the file itself when it was removed, replaced, or moved, and a copy when somebody has opened it for writing. |
+| `details/N` | An empty file with the owner, mode, and times that file N had |
+| `dirs/N` | What was in directory N: its mode in octal, its owner, its group, and its time in nanoseconds, with spaces between them, and then for each name the kind (`f`, `d`, `l`, `p`, or `s`), the number, and the name. Each of these ends with a zero byte. |
+| `gone/N` | The same for a directory that was removed |
+| `large/N` | An empty file: N was larger than 256 MiB when somebody opened it for writing, so its old contents are lost |
+| `new` | Files while they are copied |
+| `ended` | An empty file that is made at the end |
+
+Only what was there at the start is kept, and only before its first change. If there is no space for that, the
+change fails with `ENOSPC`. Directories cannot move into the directory or out of it (`EXDEV`), so `mv` copies
+them. Not kept are the stores of all restore points, the changes in layers, other volumes that are mounted
+there, and what a program writes to a file that it had opened before.
+
+Both directories have to belong to the user, and the store must be closed to all others (`EPERM`). They have to be
+on the same volume (`EXDEV`), which is one with a journal or in memory (`EOPNOTSUPP`), and the directory must not
+be in the store (`EINVAL`). Programs in sandboxes get `EPERM`, and there are at most 64 restore points at a time
+(`EMFILE`).
 
 ## Filters
 

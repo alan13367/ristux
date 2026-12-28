@@ -110,6 +110,7 @@ impl ForeignFs {
             block_size: stats.block_bytes,
             blocks: stats.blocks,
             blocks_free: stats.free,
+            blocks_available: stats.free,
             files: stats.files,
             files_free: stats.files_free,
         }
@@ -198,10 +199,6 @@ impl ForeignFs {
     }
 
     // The mount is read-only, so nobody gets here. If somebody does, nothing happens.
-
-    pub fn write(&mut self, _: Ino, _: u64, _: &[u8]) -> FsResult<usize> {
-        Err(VfsError::ReadOnly)
-    }
 
     pub fn set_size(&mut self, _: Ino, _: u64) -> FsResult<()> {
         Err(VfsError::ReadOnly)

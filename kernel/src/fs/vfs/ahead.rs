@@ -7,7 +7,9 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use super::{NodeKind, NodeRef, OpenFile, Vfs, contents::MAX_PAGES, look};
+use super::{
+    NodeKind, NodeRef, OpenFile, Vfs, Volume, changing, contents::MAX_PAGES, look_to_change,
+};
 use crate::{
     memory::{
         frame_allocator::FRAME_SIZE,
@@ -54,23 +56,22 @@ extern "C" fn serve(_: usize) {
     loop {
         let next = || WISHES.lock().iter_mut().find_map(Option::take);
         if let Ok(wish) = sched::wait_without_signals(&[Event::ReadAhead], None, next) {
-            look(|vfs| vfs.fulfil(wish));
+            look_to_change(|vfs| vfs.fulfil(wish));
         }
     }
 }
 
-/// If the thread reads this page now, waits until it is done. Returns whether that was so. The
-/// caller has the file system, so the thread has it already.
-pub(super) fn wait_for(key: FileKey, index: u64) -> bool {
+/// If the thread reads this page now, waits until it is done. The caller has the file system, so
+/// the thread has it already, but no lock of a file.
+pub(super) fn wait_for(key: FileKey, index: u64) {
     let is_reading = || {
         let current = CURRENT.lock();
         matches!(&*current, Some((other, pages)) if *other == key && pages.contains(&index))
     };
-    if !is_reading() {
-        return false;
+    if is_reading() {
+        let check = || (!is_reading()).then_some(());
+        let _ = sched::wait_without_signals(&[Event::HasReadAhead], None, check);
     }
-    let check = || (!is_reading()).then_some(());
-    sched::wait_without_signals(&[Event::HasReadAhead], None, check).is_ok()
 }
 
 impl Vfs {
@@ -117,10 +118,28 @@ impl Vfs {
         if !is_file || pages.is_empty() || page_cache::contains(key, first) {
             return;
         }
+        let _held = changing::hold(node);
+        // Somebody can have changed it meanwhile.
+        let Ok(info) = self.info(node) else {
+            return;
+        };
+        if pages.end > info.size.div_ceil(PAGE) {
+            return;
+        }
+        // Nothing may be added to the cache for a file that is gone.
+        let volume = self.volume(node);
+        if let Ok(Volume::Ext2(fs)) = volume
+            && !fs.retain(node.ino)
+        {
+            return;
+        }
         *CURRENT.lock() = Some((key, pages));
         // Whoever wants it will see the error.
         let _ = self.load_now(node, first, WINDOW as usize, info.size);
         *CURRENT.lock() = None;
+        if let Ok(Volume::Ext2(fs)) = volume {
+            let _ = fs.release(node.ino);
+        }
         sched::notify(Event::HasReadAhead);
     }
 }

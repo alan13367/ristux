@@ -90,7 +90,7 @@ unsafe fn fill(bottom: usize) {
 fn map(page: usize) -> bool {
     let root = paging::boot_root_table();
     // SAFETY: the table is valid, and only this function changes this region.
-    if unsafe { paging::get_pte_mut(root, page) }.is_some_and(|entry| paging::is_present(*entry)) {
+    if unsafe { paging::get_pte_mut(root, page) }.is_some_and(|entry| paging::is_page(*entry)) {
         return true;
     }
     let Some(frame) = frame_allocator::allocate_frame() else {

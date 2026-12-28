@@ -815,11 +815,10 @@ extern "C" fn page_fault_dispatch(frame: &mut TrapFrame) {
         frame.rip = firmware::after_fault();
         return;
     }
-    let is_present = frame.error_code & 1 != 0;
-    let code = match (signal, is_present) {
-        (Signal::Bus, _) => BUS_ADRERR,
-        (_, true) => SEGV_ACCERR,
-        (_, false) => SEGV_MAPERR,
+    let code = match signal {
+        Signal::Bus => BUS_ADRERR,
+        _ if frame.is_user() && crate::process::is_mapped(fault_addr as usize) => SEGV_ACCERR,
+        _ => SEGV_MAPERR,
     };
     raise_or_panic(frame, "page fault", signal, code, fault_addr);
 }

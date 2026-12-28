@@ -2,10 +2,11 @@
 # The shell for the commands of agents, in a sandbox. Yawl uses it because /etc/profile sets
 # YAWL_SHELL; 'unset YAWL_SHELL' turns that off.
 #
-# Commands can change the working directory, /tmp, and what Cargo keeps. They reach the network,
-# and can ask with 'request', or for the desktop with 'screen'. Keys and other files of the user do not exist for them, and their
-# home directory is another one. All commands of an agent are in the same sandbox, so what they
-# leave running, also in 'tmux', goes on until the agent ends.
+# Commands can change the working directory, /tmp, and what Cargo keeps, but cannot fill the disk.
+# They reach the network, and can ask with 'request', or for the desktop with 'screen'. Keys and
+# other files of the user do not exist for them, and their home directory is another one. All
+# commands of an agent are in the same sandbox, so what they leave running, also in 'tmux', goes on
+# until the agent ends.
 
 # Commands of commands are in it already.
 [ "$AGENT_SANDBOX" ] && exec sh "$@"
@@ -15,9 +16,13 @@ agent=$PPID
 # Outside of the sandbox, this tmux is 'tmux -S /tmp/agent-NUMBER/tmux-USER/default'.
 export TMUX_TMPDIR=/tmp/agent-$agent
 unset TMUX
-mkdir -m 700 "$TMUX_TMPDIR" 2>/dev/null
+# With the first command, 'undo' can take back what follows, unless the agent runs with 'undo run'.
+if mkdir -m 700 "$TMUX_TMPDIR" 2>/dev/null && [ -z "$RESTORE_POINT" ] && [ "$agent" -gt 1 ]; then
+    undo start --with "$agent" . >/dev/null 2>&1
+fi
 
 set -- -- sh "$@"
+[ -d .undo ] && set -- --hide .undo "$@"
 for path in .ssh .git-credentials .yawl/config.json .cargo/credentials.toml; do
     [ -e "$HOME/$path" ] && set -- --hide "$HOME/$path" "$@"
 done
@@ -29,4 +34,4 @@ done
 [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY-control" ] && set -- --screen "$@"
 # Whoever has started this can be gone already.
 [ "$agent" -gt 1 ] && set -- --with "$agent" "$@"
-exec sandbox run --write . --write /tmp --net all "$@"
+exec sandbox run --write . --write /tmp --net all --disk 75% "$@"

@@ -12,8 +12,16 @@ const INODE_SIZE: u16 = 256;
 const SUPERBLOCK: usize = 1024;
 /// Blocks copied at a time.
 const CHUNK: u32 = 256;
+/// How much only root may fill: this part, but no more than 4 GiB.
+const RESERVED_SHARE: u32 = 20;
+const MOST_RESERVED: u32 = 4 * ((1 << 30) / BLOCK as u32);
 /// A last group with less room for data than this is left out.
 const MIN_DATA_BLOCKS: u32 = 64;
+
+/// How many of so many blocks are only for root.
+fn reserved(blocks: u32) -> u32 {
+    (blocks / RESERVED_SHARE).min(MOST_RESERVED)
+}
 
 pub struct Image {
     superblock: [u8; SUPERBLOCK],
@@ -128,6 +136,7 @@ impl Image {
         let superblock = &mut self.superblock;
         put_u32(superblock, 0, self.groups * self.inodes_per_group);
         put_u32(superblock, 4, self.blocks);
+        put_u32(superblock, 8, reserved(self.blocks));
         put_u32(superblock, 12, free_blocks);
         put_u32(superblock, 16, free_inodes);
         superblock[104..120].copy_from_slice(&id);
@@ -268,4 +277,18 @@ fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
 
 fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_has_some_blocks_for_itself() {
+        let gib = |size: u32| size * ((1 << 30) / BLOCK as u32);
+        assert_eq!(reserved(gib(20)), gib(1));
+        assert_eq!(reserved(gib(80)), gib(4));
+        assert_eq!(reserved(gib(500)), gib(4));
+        assert_eq!(reserved(u32::MAX), gib(4));
+    }
 }

@@ -15,6 +15,9 @@ use core::{
 use super::address_space::{self, UserAccess};
 use crate::{arch::x86_64::speculation, process::Unusable, sched};
 
+/// The kernel itself cannot write to pages that are only for reading, so it notices when a program
+/// shares one with others until somebody writes to it.
+const CR0_WP: u64 = 1 << 16;
 const CR4_UMIP: u64 = 1 << 11;
 const CR4_SMEP: u64 = 1 << 20;
 const CR4_SMAP: u64 = 1 << 21;
@@ -88,6 +91,10 @@ pub fn init_cpu() {
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
         cr4 |= protection;
         asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
+        let mut cr0: u64;
+        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+        cr0 |= CR0_WP;
+        asm!("mov cr0, {}", in(reg) cr0, options(nostack, preserves_flags));
     }
 }
 
@@ -133,13 +140,21 @@ unsafe fn copy(target: *mut u8, source: *const u8, len: usize) -> UserResult<()>
     }
 }
 
+/// Whether the current thread has memory of a program, and this is an address for that.
+fn check_range(addr: usize, len: usize) -> UserResult<()> {
+    let has_memory = || sched::current().is_some_and(|thread| thread.has_memory());
+    if len == 0 || address_space::is_user_range(addr, len) && has_memory() {
+        Ok(())
+    } else {
+        Err(UserError::Fault)
+    }
+}
+
 fn check(addr: usize, len: usize, access: UserAccess) -> UserResult<()> {
     if len == 0 {
         return Ok(());
     }
-    if !address_space::is_user_range(addr, len) {
-        return Err(UserError::Fault);
-    }
+    check_range(addr, len)?;
     let memory = sched::current()
         .and_then(|thread| thread.memory())
         .ok_or(UserError::Fault)?;
@@ -165,9 +180,11 @@ pub fn check_execute(addr: usize) -> UserResult<()> {
 }
 
 pub fn read_bytes(addr: usize, output: &mut [u8]) -> UserResult<()> {
-    check_read(addr, output.len())?;
-    // SAFETY: `check_read` accepts only addresses of programs.
-    unsafe { copy(output.as_mut_ptr(), addr as *const u8, output.len()) }
+    check_range(addr, output.len())?;
+    // SAFETY: The address belongs to the part of programs.
+    let result = unsafe { copy(output.as_mut_ptr(), addr as *const u8, output.len()) };
+    // This knows whether there was no memory.
+    result.or_else(|_| check_read(addr, output.len()).and(Err(UserError::Fault)))
 }
 
 pub fn read_array<const N: usize>(addr: usize) -> UserResult<[u8; N]> {
@@ -184,9 +201,10 @@ pub fn read_vec(addr: usize, len: usize) -> UserResult<Vec<u8>> {
 }
 
 pub fn write_bytes(addr: usize, bytes: &[u8]) -> UserResult<()> {
-    check_write(addr, bytes.len())?;
-    // SAFETY: `check_write` accepts only addresses of programs.
-    unsafe { copy(addr as *mut u8, bytes.as_ptr(), bytes.len()) }
+    check_range(addr, bytes.len())?;
+    // SAFETY: The address belongs to the part of programs.
+    let result = unsafe { copy(addr as *mut u8, bytes.as_ptr(), bytes.len()) };
+    result.or_else(|_| check_write(addr, bytes.len()).and(Err(UserError::Fault)))
 }
 
 /// Memory of the kernel to collect data for a program.

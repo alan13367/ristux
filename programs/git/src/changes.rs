@@ -394,17 +394,18 @@ impl Git {
     pub fn file_to_git(&self, path: &BStr, content: Vec<u8>) -> Result<Vec<u8>> {
         use gix::filter::plumbing::pipeline::convert::ToGitOutcome;
         use std::io::Read;
-        let (mut pipeline, index) = self.repo.filter_pipeline(None)?;
         let name = gix::path::from_bstr(path)?.into_owned();
-        let changed = match pipeline.convert_to_git(&content[..], &name, &index)? {
-            ToGitOutcome::Unchanged(_) => None,
-            ToGitOutcome::Buffer(changed) => Some(changed.to_vec()),
-            ToGitOutcome::Process(mut output) => {
-                let mut changed = Vec::new();
-                output.read_to_end(&mut changed)?;
-                Some(changed)
-            }
-        };
+        let changed = self.with_filter(|pipeline, index| {
+            Ok(match pipeline.convert_to_git(&content[..], &name, index)? {
+                ToGitOutcome::Unchanged(_) => None,
+                ToGitOutcome::Buffer(changed) => Some(changed.to_vec()),
+                ToGitOutcome::Process(mut output) => {
+                    let mut changed = Vec::new();
+                    output.read_to_end(&mut changed)?;
+                    Some(changed)
+                }
+            })
+        })?;
         Ok(changed.unwrap_or(content))
     }
 

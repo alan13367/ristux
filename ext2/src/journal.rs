@@ -12,21 +12,20 @@
 //!
 //! Three sets of blocks are newer than the disk. Those of the running transaction change.
 //! Those that are being saved do not, so the disk needs no lock for that time. Those that are
-//! logged are safe in the journal, but not in their places.
+//! logged are safe in the journal, but not in their places. Copies of other blocks of the volume
+//! itself are kept as well, because most of them are soon needed again.
 
-use alloc::{
-    collections::{BTreeMap, btree_map::Entry},
-    sync::Arc,
-    vec::Vec,
-};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
     mem,
+    ops::Range,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use crate::{
-    Place,
+    Place, bits,
     host::{Disk, Error, Host, Page, Result, buffer},
+    recent::{Gone, Recent, Weight},
 };
 
 const MAGIC: u32 = 0xC03B_3998;
@@ -56,6 +55,9 @@ const RESERVE: usize = 64;
 /// Contents of files leave this many of them.
 const FOR_METADATA: usize = 32;
 
+/// How many blocks are kept that are the same on the disk.
+const MOST_KEPT: usize = 8 * 1024;
+
 /// How much is written to the disk at once.
 const MAX_WRITE: usize = 256 * 1024;
 
@@ -69,9 +71,9 @@ pub fn waiting_blocks() -> usize {
 }
 
 /// Blocks with their new contents.
-struct Blocks<P>(BTreeMap<u32, P>);
+struct Set<P>(BTreeMap<u32, P>);
 
-impl<P> Default for Blocks<P> {
+impl<P> Default for Set<P> {
     fn default() -> Self {
         Self(BTreeMap::new())
     }
@@ -79,8 +81,8 @@ impl<P> Default for Blocks<P> {
 
 struct Transaction<P> {
     /// What belongs to files.
-    contents: Blocks<P>,
-    metadata: Blocks<P>,
+    contents: Set<P>,
+    metadata: Set<P>,
     /// For each group a bitmap of the blocks that were freed. The disk still has files with
     /// them, so they cannot be used again yet.
     freed: BTreeMap<usize, Vec<u8>>,
@@ -89,8 +91,8 @@ struct Transaction<P> {
 impl<P> Default for Transaction<P> {
     fn default() -> Self {
         Self {
-            contents: Blocks::default(),
-            metadata: Blocks::default(),
+            contents: Set::default(),
+            metadata: Set::default(),
             freed: BTreeMap::new(),
         }
     }
@@ -148,8 +150,15 @@ pub struct Journal<H: Host> {
     running: Transaction<H::Page>,
     reserve: Vec<H::Page>,
     saving: Option<Arc<Transaction<H::Page>>>,
-    logged: Arc<Blocks<H::Page>>,
+    logged: Arc<Set<H::Page>>,
+    kept: Recent<H::Page>,
     progress: Arc<Progress>,
+}
+
+impl<P: Page> Weight for P {
+    fn weight(&self) -> usize {
+        1
+    }
 }
 
 impl<H: Host> Journal<H> {
@@ -192,6 +201,7 @@ impl<H: Host> Journal<H> {
             reserve: Vec::new(),
             saving: None,
             logged: Arc::default(),
+            kept: Recent::new(MOST_KEPT),
             progress: Arc::default(),
         };
         journal.replay()?;
@@ -320,110 +330,219 @@ impl<H: Host> Journal<H> {
         self.saving.is_some()
     }
 
-    /// Prepares a change of the volume, which must not begin if this gives an error.
-    pub fn prepare(&mut self) -> Result<()> {
-        while self.reserve.len() < RESERVE {
-            match H::Page::new() {
-                Some(page) => self.reserve.push(page),
-                None if self.reserve.len() >= FOR_METADATA => break,
-                None => return Err(Error::NoMemory),
-            }
-        }
-        Ok(())
+    /// Whether there are enough pages for a change of the volume.
+    pub fn is_prepared(&self) -> bool {
+        self.reserve.len() >= RESERVE
     }
 
-    /// Reads blocks that follow each other as they are now.
-    pub fn read(&self, first: u32, output: &mut [u8]) -> Result<()> {
-        let size = self.place.block_size;
-        let blocks = first..first + (output.len() / size) as u32;
-        // From the oldest to the newest.
-        let saving = self.saving.iter();
-        let sets = [&*self.logged].into_iter();
-        let sets = sets.chain(saving.flat_map(|saving| [&saving.contents, &saving.metadata]));
-        let sets = sets.chain([&self.running.contents, &self.running.metadata]);
-        if blocks.len() == 1 {
-            if let Some(page) = sets.rev().find_map(|set| set.0.get(&first)) {
-                page.read(0, output);
-                return Ok(());
-            }
-            return self.place.read(first, output);
-        }
-        self.place.read(first, output)?;
-        for (block, page) in sets.flat_map(|set| set.0.range(blocks.clone())) {
-            let start = (block - first) as usize * size;
-            page.read(0, &mut output[start..start + size]);
-        }
-        Ok(())
+    /// The same if there is no more memory.
+    pub fn is_almost_prepared(&self) -> bool {
+        self.reserve.len() >= FOR_METADATA
     }
 
-    /// Changes blocks that follow each other. Those of files are written before the
-    /// transaction, and the others belong to it.
+    pub fn add_page(&mut self, page: H::Page) {
+        self.reserve.push(page);
+    }
+
+    pub fn take_page(&mut self) -> Option<H::Page> {
+        self.reserve.pop()
+    }
+
+    pub fn is_broken(&self) -> bool {
+        self.progress.is_broken.load(Ordering::Relaxed)
+    }
+
+    /// A block as it is now, if it is in memory.
+    pub fn find(&mut self, block: u32) -> Option<&H::Page> {
+        let Self {
+            running,
+            saving,
+            logged,
+            kept,
+            ..
+        } = self;
+        // From the newest to the oldest.
+        let saving = saving
+            .iter()
+            .flat_map(|saving| [&saving.metadata, &saving.contents]);
+        let mut sets = [&running.metadata, &running.contents]
+            .into_iter()
+            .chain(saving)
+            .chain([&**logged]);
+        let changed = sets.find_map(|set| set.0.get(&block));
+        changed.or_else(|| kept.get(block).map(|page| &*page))
+    }
+
+    /// Keeps a copy of a block of the volume itself as it is on the disk, unless there is another one
+    /// by now. The caller drops the result without the lock.
+    pub fn keep(&mut self, block: u32, page: H::Page) -> (Option<H::Page>, Option<Gone<H::Page>>) {
+        match self.find(block) {
+            Some(_) => (Some(page), None),
+            None => (None, Some(self.kept.insert(block, page))),
+        }
+    }
+
+    /// The page of a block in the running transaction. If there is none yet, it gets what the
+    /// block has now, or `loaded`, which is what the disk has.
     ///
-    /// A block of a file that was cut off belongs to it as well, and stays there when more is written
-    /// to it. Otherwise the file would lose its end before the new size counts.
-    pub fn write(&mut self, first: u32, input: &[u8], is_metadata: bool) -> Result<()> {
-        if self.progress.is_broken.load(Ordering::Relaxed) {
+    /// Contents of files are written before the transaction, and all else belongs to it. A block of
+    /// a file that was cut off belongs to it as well, and stays there when more is written to it.
+    /// Otherwise the file would lose its end before the new size counts.
+    pub fn change(
+        &mut self,
+        block: u32,
+        is_metadata: bool,
+        loaded: &mut Option<H::Page>,
+    ) -> Result<Change<'_, H::Page>> {
+        if self.is_broken() {
             return Err(Error::Disk);
         }
-        let running = &mut self.running;
-        for (block, data) in (first..).zip(input.chunks(self.place.block_size)) {
-            let is_metadata = is_metadata || running.metadata.0.contains_key(&block);
-            let set = match is_metadata {
-                true => &mut running.metadata,
-                false => &mut running.contents,
-            };
-            match set.0.entry(block) {
-                Entry::Occupied(mut entry) => entry.get_mut().write(0, data),
-                Entry::Vacant(entry) => {
-                    let left = if is_metadata { 0 } else { FOR_METADATA };
-                    let mut page = match H::Page::new() {
-                        Some(page) => page,
-                        None if self.reserve.len() > left => {
-                            self.reserve.pop().ok_or(Error::NoMemory)?
-                        }
-                        None => return Err(Error::NoMemory),
+        let is_there = |set: &Set<H::Page>| set.0.contains_key(&block);
+        let in_metadata = is_there(&self.running.metadata);
+        if !in_metadata && !is_there(&self.running.contents) {
+            let page = match (self.find(block).is_some(), loaded.take()) {
+                (false, None) => return Ok(Change::NotLoaded),
+                (false, Some(page)) => page,
+                (true, page) => {
+                    let Some(mut page) = page.or_else(|| self.reserve.pop()) else {
+                        return Ok(Change::NoPage);
                     };
-                    page.write(0, data);
-                    entry.insert(page);
-                    WAITING.fetch_add(1, Ordering::Relaxed);
+                    let old = self.find(block).ok_or(Error::Disk)?;
+                    page.bytes_mut().copy_from_slice(old.bytes());
+                    page
                 }
-            }
-            if is_metadata && running.contents.0.remove(&block).is_some() {
-                WAITING.fetch_sub(1, Ordering::Relaxed);
-            }
+            };
+            // That one is not the same as on the disk any more.
+            self.reserve.extend(self.kept.remove(block));
+            self.put(block, page, is_metadata);
+        } else if is_metadata && !in_metadata {
+            let page = self.running.contents.0.remove(&block).ok_or(Error::Disk)?;
+            self.running.metadata.0.insert(block, page);
         }
         announce::<H>();
-        Ok(())
-    }
-
-    /// Notes that a block of a group belongs to nothing any more.
-    pub fn free(&mut self, block: u32, group: usize, bit: usize) -> Result<()> {
-        let bitmap = match self.running.freed.entry(group) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(buffer(self.place.block_size)?),
+        let set = match in_metadata || is_metadata {
+            true => &mut self.running.metadata,
+            false => &mut self.running.contents,
         };
-        super::set_bit(bitmap, bit, true);
-        // Nobody needs what is in it.
-        for set in [&mut self.running.contents, &mut self.running.metadata] {
-            if set.0.remove(&block).is_some() {
-                WAITING.fetch_sub(1, Ordering::Relaxed);
-            }
-        }
-        announce::<H>();
-        Ok(())
+        set.0.get_mut(&block).map(Change::Page).ok_or(Error::Disk)
     }
 
-    /// Marks blocks of a group as used that were freed, but not on the disk.
-    pub fn hold_freed(&self, group: usize, bitmap: &mut [u8]) {
-        let saving = self.saving.iter().map(|saving| &saving.freed);
-        for freed in saving.chain([&self.running.freed]) {
-            for (byte, freed) in bitmap
-                .iter_mut()
-                .zip(freed.get(&group).into_iter().flatten())
-            {
-                *byte |= freed;
+    /// The page of a block that is in the running transaction already, as what it has to be.
+    pub fn running(&mut self, block: u32, is_metadata: bool) -> Option<&mut H::Page> {
+        if self.is_broken() {
+            return None;
+        }
+        let Transaction {
+            contents, metadata, ..
+        } = &mut self.running;
+        metadata.0.get_mut(&block).or_else(|| match is_metadata {
+            true => None,
+            false => contents.0.get_mut(&block),
+        })
+    }
+
+    /// Gives a block other contents. Returns the page that it had until now in the running
+    /// transaction.
+    pub fn replace(
+        &mut self,
+        block: u32,
+        page: H::Page,
+        is_metadata: bool,
+    ) -> Result<Option<H::Page>> {
+        if self.is_broken() {
+            return Err(Error::Disk);
+        }
+        let is_metadata = is_metadata || self.running.metadata.0.contains_key(&block);
+        let other = match is_metadata {
+            true => &mut self.running.contents,
+            false => &mut self.running.metadata,
+        };
+        let other = other.0.remove(&block);
+        WAITING.fetch_sub(usize::from(other.is_some()), Ordering::Relaxed);
+        let old = self.put(block, page, is_metadata);
+        let kept = self.kept.remove(block);
+        announce::<H>();
+        Ok(old.or(other).or(kept))
+    }
+
+    fn put(&mut self, block: u32, page: H::Page, is_metadata: bool) -> Option<H::Page> {
+        let set = match is_metadata {
+            true => &mut self.running.metadata,
+            false => &mut self.running.contents,
+        };
+        let old = set.0.insert(block, page);
+        WAITING.fetch_add(usize::from(old.is_none()), Ordering::Relaxed);
+        old
+    }
+
+    /// Finds free blocks of a group that follow each other, and marks them as used. The bitmap has
+    /// to be in the running transaction already. Those that were freed, but not on the disk, are
+    /// not free yet.
+    pub fn take_free(
+        &mut self,
+        bitmap: u32,
+        group: usize,
+        bits: Range<usize>,
+        wanted: usize,
+    ) -> Result<Option<(usize, usize)>> {
+        let Self {
+            running, saving, ..
+        } = self;
+        let Transaction {
+            metadata, freed, ..
+        } = running;
+        let bitmap = metadata.0.get_mut(&bitmap).ok_or(Error::Disk)?.bytes_mut();
+        let old = saving.as_ref().and_then(|saving| saving.freed.get(&group));
+        let new = freed.get(&group);
+        let empty: &[u8] = &[];
+        let held = [old, new].map(|held| held.map_or(empty, |held| &held[..]));
+        let found = bits::clear_run([&*bitmap, held[0], held[1]], bits, wanted);
+        if let Some((first, count)) = found {
+            bits::set(bitmap, first, count, true);
+        }
+        Ok(found)
+    }
+
+    /// Notes that blocks of a group belong to nothing any more, and returns how many did until
+    /// now. The bitmap has to be in the running transaction already, and `empty` has as many zeros.
+    pub fn give_back(
+        &mut self,
+        bitmap: u32,
+        group: usize,
+        first: usize,
+        count: usize,
+        empty: &mut Vec<u8>,
+    ) -> Result<usize> {
+        let Transaction {
+            metadata, freed, ..
+        } = &mut self.running;
+        let bitmap = metadata.0.get_mut(&bitmap).ok_or(Error::Disk)?.bytes_mut();
+        let freed = freed.entry(group).or_insert_with(|| mem::take(empty));
+        let mut changed = 0;
+        for bit in first..first + count {
+            if bits::is_set(bitmap, bit) {
+                changed += 1;
+                bits::set(freed, bit, 1, true);
             }
         }
+        bits::set(bitmap, first, count, false);
+        Ok(changed)
+    }
+
+    /// Removes the page of the first block in a range that has one: nobody needs what is in blocks
+    /// that were freed. Returns also where to go on.
+    pub fn strip(&mut self, blocks: Range<u32>) -> Option<(u32, H::Page)> {
+        for set in [&mut self.running.contents, &mut self.running.metadata] {
+            let found = set.0.range(blocks.clone()).next().map(|(block, _)| *block);
+            if let Some(block) = found
+                && let Some(page) = set.0.remove(&block)
+            {
+                WAITING.fetch_sub(1, Ordering::Relaxed);
+                return Some((blocks.start, page));
+            }
+        }
+        let block = self.kept.next(blocks.start, blocks.end)?;
+        Some((blocks.start, self.kept.remove(block)?))
     }
 
     pub fn has_freed(&self) -> bool {
@@ -492,8 +611,9 @@ impl<H: Host> Journal<H> {
     }
 
     /// Takes note of the result of some work.
-    pub fn finish(&mut self, work: Work<H>, result: Result<()>) {
-        self.saving = None;
+    /// The caller drops what this returns when nobody waits for the volume.
+    pub fn finish(&mut self, work: Work<H>, result: Result<()>) -> Option<Unused<H>> {
+        let saving = self.saving.take();
         if let Err(err) = result {
             let reason = match err {
                 Error::ReadOnly => "read-only filesystem",
@@ -504,11 +624,10 @@ impl<H: Host> Journal<H> {
                 "Ext2: cannot save changes: {reason}. Nothing more is written."
             ));
             self.progress.is_broken.store(true, Ordering::Release);
-            return;
+            return None;
         }
-        if work.logged.is_some() {
-            self.logged = Arc::default();
-        }
+        drop(saving);
+        let old = work.logged.is_some().then(|| mem::take(&mut self.logged));
         let Work {
             transaction,
             blocks,
@@ -517,11 +636,25 @@ impl<H: Host> Journal<H> {
             ..
         } = work;
         drop(logged);
+        // What is in its place now is the same as on the disk, except for blocks that have got
+        // something else in the meantime.
+        let mut old = old.and_then(Arc::into_inner).unwrap_or_default();
+        let saved = transaction.as_deref().into_iter();
+        for newer in saved.chain([&self.running]) {
+            for block in newer.contents.0.keys().chain(newer.metadata.0.keys()) {
+                old.0.remove(block);
+            }
+        }
+        let forgotten = (!old.0.is_empty()).then(|| self.kept.adopt(old.0));
         if let Some(superblock) = superblock {
             self.superblock = superblock;
         }
+        let mut unused = Unused {
+            _kept: forgotten,
+            _contents: None,
+        };
         let Some(transaction) = transaction else {
-            return;
+            return Some(unused);
         };
         if !blocks.is_empty() {
             self.next = self.after(self.next, blocks.len());
@@ -534,11 +667,21 @@ impl<H: Host> Journal<H> {
                 .expect("somebody still saves this transaction");
             WAITING.fetch_sub(transaction.metadata.0.len(), Ordering::Relaxed);
             logged.0.append(&mut transaction.metadata.0);
+            unused._contents = Some(transaction);
         }
         self.progress
             .saved
             .store(self.number - 1, Ordering::Release);
+        Some(unused)
     }
+}
+
+pub enum Change<'a, P> {
+    Page(&'a mut P),
+    /// The block has to be read from the disk first.
+    NotLoaded,
+    /// There is no page for it.
+    NoPage,
 }
 
 /// Tells the thread for saving about the first change.
@@ -548,6 +691,12 @@ fn announce<H: Host>() {
     }
 }
 
+/// Memory that the volume does not need any more.
+pub struct Unused<H: Host> {
+    _kept: Option<Gone<H::Page>>,
+    _contents: Option<Transaction<H::Page>>,
+}
+
 /// What has to be written so that a transaction is safe.
 pub struct Work<H: Host> {
     place: Place<H>,
@@ -555,7 +704,7 @@ pub struct Work<H: Host> {
     superblock: Option<Vec<u8>>,
     sequence: u32,
     /// What has to leave the journal first.
-    logged: Option<Arc<Blocks<H::Page>>>,
+    logged: Option<Arc<Set<H::Page>>>,
     transaction: Option<Arc<Transaction<H::Page>>>,
     /// Where the transaction goes. Empty if it is larger than the journal.
     blocks: Vec<u32>,
@@ -604,7 +753,7 @@ impl<H: Host> Work<H> {
     }
 
     /// Writes blocks to the journal, and returns where the last block of all belongs.
-    fn log(&self, writer: &mut Writer<H>, metadata: &Blocks<H::Page>) -> Result<u32> {
+    fn log(&self, writer: &mut Writer<H>, metadata: &Set<H::Page>) -> Result<u32> {
         let size = self.place.block_size;
         let mut places = self.blocks.iter().copied();
         let mut next = || places.next().ok_or(Error::Disk);
@@ -634,7 +783,7 @@ impl<H: Host> Work<H> {
             writer.write(next()?, |output| output.copy_from_slice(&data))?;
             for (_, page) in entries.by_ref().take(count) {
                 writer.write(next()?, |output| {
-                    page.read(0, output);
+                    output.copy_from_slice(&page.bytes()[..size]);
                     if starts_with_magic(page) {
                         output[..4].fill(0);
                     }
@@ -681,9 +830,11 @@ impl<'a, H: Host> Writer<'a, H> {
         Ok(())
     }
 
-    fn write_all(&mut self, blocks: &Blocks<H::Page>) -> Result<()> {
+    fn write_all(&mut self, blocks: &Set<H::Page>) -> Result<()> {
         for (block, page) in &blocks.0 {
-            self.write(*block, |output| page.read(0, output))?;
+            self.write(*block, |output| {
+                output.copy_from_slice(&page.bytes()[..output.len()]);
+            })?;
         }
         self.finish()
     }
@@ -737,9 +888,7 @@ fn tags(data: &[u8]) -> impl Iterator<Item = (u32, u32)> {
 }
 
 fn starts_with_magic(page: &impl Page) -> bool {
-    let mut start = [0; 4];
-    page.read(0, &mut start);
-    start == MAGIC.to_be_bytes()
+    page.bytes()[..4] == MAGIC.to_be_bytes()
 }
 
 fn be_u32(bytes: &[u8], offset: usize) -> u32 {

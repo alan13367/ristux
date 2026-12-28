@@ -11,6 +11,8 @@ pub type Result<T> = core::result::Result<T, Error>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     NotFound,
+    /// The file is gone since its number was looked up.
+    Stale,
     NotDirectory,
     IsDirectory,
     NotEmpty,
@@ -21,7 +23,9 @@ pub enum Error {
     TooLarge,
     NoSpace,
     NoMemory,
-    /// The volume is damaged, or something makes no sense.
+    /// The volume is damaged.
+    Damaged,
+    /// Something makes no sense.
     Invalid,
     /// It has features that this does not know, such as those of ext4.
     Unsupported,
@@ -45,10 +49,24 @@ pub trait Host: Sized + 'static {
 
     /// Some volume has its first change since `HAS_CHANGED` was false.
     fn wake_saver();
+
+    /// The number of the current thread.
+    fn thread() -> usize;
+
+    /// `next_dead` has one more file for the current thread. Called with a lock.
+    fn note_dead();
+
+    /// Whether the current thread may also fill the space that is reserved for the owner of the
+    /// volume. Called without locks.
+    fn may_use_reserve() -> bool;
+
+    /// The current thread has given so many bytes of space to files, or taken them away. Called
+    /// without locks.
+    fn count_space(bytes: i64);
 }
 
 /// A disk with sectors of 512 bytes, which are counted from its start.
-pub trait Disk {
+pub trait Disk: Send + Sync {
     fn read(&self, sector: u64, output: &mut [u8]) -> Result<()>;
     fn write(&self, sector: u64, input: &[u8]) -> Result<()>;
     /// Returns when all that was written would survive a loss of power.
@@ -63,11 +81,11 @@ pub trait Disk {
 pub const PAGE: usize = 4096;
 
 /// Memory for `PAGE` bytes, which no block is larger than.
-pub trait Page: Sized {
-    /// Nothing if there is no memory.
+pub trait Page: Sized + Send + Sync {
+    /// Nothing if there is no memory. Anything can be in it.
     fn new() -> Option<Self>;
-    fn read(&self, start: usize, output: &mut [u8]);
-    fn write(&mut self, start: usize, input: &[u8]);
+    fn bytes(&self) -> &[u8; PAGE];
+    fn bytes_mut(&mut self) -> &mut [u8; PAGE];
 }
 
 /// A lock for short work, during which nobody sleeps.
@@ -142,6 +160,8 @@ pub struct Stats {
     pub block_size: u64,
     pub blocks: u64,
     pub blocks_free: u64,
+    /// Those of them that everybody may fill, and not only the owner of the volume.
+    pub blocks_available: u64,
     pub files: u64,
     pub files_free: u64,
 }
@@ -149,9 +169,7 @@ pub struct Stats {
 /// A zeroed buffer, or an error if there is no memory for it.
 pub fn buffer(len: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(len)
-        .map_err(|_| Error::NoMemory)?;
+    bytes.try_reserve_exact(len).map_err(|_| Error::NoMemory)?;
     bytes.resize(len, 0);
     Ok(bytes)
 }

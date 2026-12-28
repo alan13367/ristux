@@ -1,6 +1,8 @@
 # Ristux system profile
 export system_profile=profile-system
 export YAWL_SHELL=/bin/agent-sh
+# So that 'undo' can take back what it did.
+alias yawl='undo run --if-possible yawl'
 # What people install for themselves, such as with pip.
 [ "$HOME" = / ] || PATH="$HOME/.local/bin:$PATH"
 # What 'pkg' has found out, for people.

@@ -22,6 +22,12 @@ impl Page {
         Ok(Self(frame))
     }
 
+    /// A page that somebody else has used. All of it must be written before anybody can read it.
+    pub fn with_old_contents() -> Result<Self, PagingError> {
+        let frame = frame_allocator::allocate_frame().ok_or(PagingError::OutOfFrames)?;
+        Ok(Self(frame))
+    }
+
     /// Another page with the same contents.
     pub fn copy(&self) -> Result<Self, PagingError> {
         let frame = frame_allocator::allocate_frame().ok_or(PagingError::OutOfFrames)?;
