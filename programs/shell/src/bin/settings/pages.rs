@@ -1,27 +1,24 @@
 //! The pages about the whole computer, and the question before something changes there.
 
 use ristux_language::{Language, tr};
-use std::{
-    io::{Read, Write},
-    os::{
-        fd::{AsFd, BorrowedFd},
-        unix::net::UnixStream,
-    },
-    sync::mpsc::{Receiver, Sender, channel},
-    thread,
-};
+use std::os::fd::BorrowedFd;
 
-use ristux_shell::status;
+use ristux_shell::{
+    asking::{Answer, Asking, End},
+    errand::{Change, Step},
+    parts::{choices, group, setting},
+    status,
+};
 use ristux_toolkit::{
-    Align, Element, Length, button, column, field, icon, icon_button, main_button, row, space,
-    switch, text, theme::Paint, title,
+    Element, Length, button, column, field, icon, icon_button, main_button, row, space,
+    switch, text, theme::Paint,
+    window::Key,
 };
 
 use crate::{
-    Message, Page, choices, group,
+    Message, Page,
     keyboards::KEYBOARDS,
-    setting,
-    system::{self, Card, Change, Clock, Firewall, Fixed, Person},
+    system::{self, Card, Clock, Firewall, Fixed, Person},
 };
 
 /// More results of a search help nobody.
@@ -40,10 +37,9 @@ pub enum Entry {
     AgainPassword,
     Zone,
     Time,
-    Password,
 }
 
-const ENTRIES: usize = Entry::Password as usize + 1;
+const ENTRIES: usize = Entry::Time as usize + 1;
 
 #[derive(Clone, Debug)]
 pub enum Wish {
@@ -71,36 +67,8 @@ pub enum Wish {
     LookForUpdates,
     Update,
     GoBack,
-    /// The answers to the question.
-    Confirm,
-    Cancel,
-    /// The thread has said something.
-    News,
-}
-
-enum News {
-    Line(String),
-    /// Whether `sudo` wants a password.
-    Asks(bool),
-    End(Result<(), String>),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Stage {
-    /// It is not known yet whether there has to be a password.
-    Looking,
-    Asks {
-        needs_password: bool,
-    },
-    Works,
-}
-
-struct Question {
-    change: Change,
-    stage: Stage,
-    problem: Option<String>,
-    /// What the command has said last.
-    line: String,
+    /// The answers to the question before something changes.
+    Answer(Answer),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -127,20 +95,17 @@ pub struct Computer {
     pub console_layout: String,
     pub system_language: &'static Language,
     entries: [String; ENTRIES],
-    question: Option<Question>,
+    asking: Asking,
     /// What was wrong with what somebody typed, or what has worked.
     note: Option<(bool, String)>,
-    news: (Sender<News>, Receiver<News>),
-    /// Wakes the window when there are news.
-    bell: Option<(UnixStream, UnixStream)>,
 }
 
 fn wish(wish: Wish) -> Message {
     Message::Computer(wish)
 }
 
-fn dim(words: impl Into<String>) -> Element<Message> {
-    text(words).text_size(12.0).paint(Paint::Dim).wrapped()
+fn answer(answer: Answer) -> Message {
+    wish(Wish::Answer(answer))
 }
 
 /// Something in the middle of a group that takes all of its width.
@@ -171,8 +136,6 @@ fn names_in(text: &str) -> String {
 
 impl Computer {
     pub fn new() -> Self {
-        let bell = UnixStream::pair().ok();
-        let bell = bell.filter(|(end, _)| end.set_nonblocking(true).is_ok());
         Self {
             cards: Vec::new(),
             by_hand: None,
@@ -187,10 +150,8 @@ impl Computer {
             console_layout: String::from("us"),
             system_language: ristux_language::of_system(),
             entries: Default::default(),
-            question: None,
+            asking: Asking::default(),
             note: None,
-            news: channel(),
-            bell,
         }
     }
 
@@ -224,11 +185,20 @@ impl Computer {
     }
 
     pub fn file(&self) -> Option<BorrowedFd<'_>> {
-        self.bell.as_ref().map(|(end, _)| end.as_fd())
+        self.asking.file()
     }
 
     pub fn has_question(&self) -> bool {
-        self.question.is_some()
+        self.asking.is_open()
+    }
+
+    pub fn key(&self, key: &Key, is_typing: bool) -> Option<Message> {
+        self.asking.key(key, is_typing).map(answer)
+    }
+
+    /// Shows the question above everything else.
+    pub fn over(&self, all: Element<Message>) -> Element<Message> {
+        self.asking.over(all, answer)
     }
 
     fn entry(&self, entry: Entry) -> &str {
@@ -495,155 +465,25 @@ impl Computer {
         group(parts)
     }
 
-    /// Shown above everything else.
-    pub fn question(&self) -> Option<Element<Message>> {
-        let question = self.question.as_ref()?;
-        let mut parts = vec![title(&*question.change.title).wrapped()];
-        let commands = column([dim(question.change.commands())])
-            .wide()
-            .padding(8, 12)
-            .radius(8)
-            .fill(Paint::Field);
-        parts.push(commands);
-        if let Some(problem) = &question.problem {
-            parts.push(text(&**problem).paint(Paint::Danger).wrapped().wide());
-        }
-        let cancel = button(tr!("Cancel"), wish(Wish::Cancel));
-        match question.stage {
-            Stage::Looking => parts.push(row([space().wide(), cancel]).wide()),
-            Stage::Asks { needs_password } => {
-                if needs_password {
-                    parts.push(dim(tr!("Your own password, as for sudo")));
-                    let password = self.field(Entry::Password, tr!("Password")).secret();
-                    parts.push(password.submit(wish(Wish::Confirm)).focused());
-                }
-                let go = main_button(tr!("Continue"), wish(Wish::Confirm));
-                parts.push(row([space().wide(), cancel, go]).gap(8).wide());
-            }
-            Stage::Works => {
-                let line = match question.line.is_empty() {
-                    true => tr!("One moment..."),
-                    false => &*question.line,
-                };
-                parts.push(dim(line));
-            }
-        }
-        Some(
-            column(parts)
-                .gap(12)
-                .across(Align::Start)
-                .width(Length::Fixed(420))
-                .padding(18, 18)
-                .radius(12)
-                .fill(Paint::Raised)
-                .border(Paint::Border)
-                .shadow()
-                .quiet()
-                .name("question"),
-        )
-    }
-
     // What the pages do
 
     fn ask(&mut self, change: Result<Change, String>) {
         self.note = None;
-        let change = match change {
-            Ok(change) => change,
-            Err(problem) => {
-                self.note = Some((true, problem));
-                return;
-            }
-        };
-        let is_own = change.is_own;
-        self.entries[Entry::Password as usize].clear();
-        self.question = Some(Question {
-            change,
-            stage: Stage::Looking,
-            problem: None,
-            line: String::new(),
-        });
-        if is_own {
-            // The old password, which the page has asked for, is enough.
-            self.work();
-            return;
+        match change {
+            Ok(change) => self.asking.ask(change),
+            Err(problem) => self.note = Some((true, problem)),
         }
-        self.start(|tell| tell(News::Asks(system::needs_password())));
     }
 
-    /// Does something in a thread, because the window has to go on.
-    fn start(&mut self, work: impl FnOnce(&dyn Fn(News)) + Send + 'static) {
-        let bell = self.bell.as_ref().and_then(|(_, end)| end.try_clone().ok());
-        let news = self.news.0.clone();
-        thread::spawn(move || {
-            work(&|new| {
-                let _ = news.send(new);
-                if let Some(mut bell) = bell.as_ref() {
-                    let _ = bell.write_all(b".");
-                }
-            });
-        });
-    }
-
-    fn work(&mut self) {
-        let Some(question) = &mut self.question else {
-            return;
-        };
-        let needs_password = question.stage
-            == Stage::Asks {
-                needs_password: true,
-            };
-        let password = std::mem::take(&mut self.entries[Entry::Password as usize]);
-        let password = needs_password.then_some(password);
-        question.stage = Stage::Works;
-        question.problem = None;
-        let change = question.change.clone();
-        self.start(move |tell| {
-            let result = change.run(password.as_deref(), &mut |line| {
-                tell(News::Line(line.into()));
-            });
-            tell(News::End(result));
-        });
-    }
-
-    fn hear(&mut self, page: Page) {
-        if let Some((mut end, _)) = self.bell.as_ref().map(|(end, other)| (end, other)) {
-            let mut bytes = [0; 256];
-            while matches!(end.read(&mut bytes), Ok(1..)) {}
-        }
-        while let Ok(news) = self.news.1.try_recv() {
-            let Some(question) = &mut self.question else {
-                // The user did not wait for the answer.
-                continue;
-            };
-            match news {
-                News::Line(line) => question.line = line,
-                News::Asks(needs_password) => {
-                    if question.stage == Stage::Looking {
-                        question.stage = Stage::Asks { needs_password };
-                    }
-                }
-                News::End(Ok(())) => {
-                    let line = std::mem::take(&mut question.line);
-                    let done = match question.change.has_answer && !line.is_empty() {
-                        true => line,
-                        false => tr!("{}: done", question.change.title),
-                    };
-                    self.question = None;
-                    self.show(page);
-                    self.note = Some((false, done));
-                }
-                News::End(Err(problem)) if question.change.is_own => {
-                    self.question = None;
-                    self.note = Some((true, problem));
-                }
-                News::End(Err(problem)) => {
-                    question.problem = Some(problem);
-                    question.stage = Stage::Asks {
-                        needs_password: true,
-                    };
-                    self.read(page);
-                }
+    fn hear(&mut self, answer: Answer, page: Page) {
+        match self.asking.update(answer) {
+            Some(End::Done(done)) => {
+                self.show(page);
+                self.note = Some((false, done));
             }
+            Some(End::Refused(problem)) => self.note = Some((true, problem)),
+            Some(End::Failed) => self.read(page),
+            None => {}
         }
     }
 
@@ -687,7 +527,7 @@ impl Computer {
                         "disable",
                     ),
                 };
-                let step = system::Step::new(["ufw", "--force", word]);
+                let step = Step::new(["ufw", "--force", word]);
                 self.ask(Ok(Change::new(title, [step])));
             }
             Wish::Allow => self.ask(system::allow(self.entry(Entry::Port))),
@@ -733,23 +573,7 @@ impl Computer {
             Wish::LookForUpdates => self.ask(Ok(system::look_for_updates())),
             Wish::Update => self.ask(Ok(system::update())),
             Wish::GoBack => self.ask(Ok(system::go_back())),
-            Wish::Confirm => {
-                let stage = self.question.as_ref().map(|question| question.stage);
-                if matches!(stage, Some(Stage::Asks { .. })) {
-                    self.work();
-                }
-            }
-            Wish::Cancel => {
-                // A command that runs is not stopped in the middle.
-                if self
-                    .question
-                    .as_ref()
-                    .is_some_and(|it| it.stage != Stage::Works)
-                {
-                    self.question = None;
-                }
-            }
-            Wish::News => self.hear(page),
+            Wish::Answer(answer) => self.hear(answer, page),
         }
     }
 }
@@ -823,15 +647,10 @@ mod tests {
         let mut computer = computer();
         computer.update(Wish::RemovePerson("bob".into()), Page::Users);
         // It is not known yet whether there is a password.
-        computer.update(Wish::Confirm, Page::Users);
-        let question = computer.question.as_mut().unwrap();
-        assert_eq!(question.stage, Stage::Looking);
-        assert_eq!(question.change.commands(), "userdel bob");
-        question.stage = Stage::Asks {
-            needs_password: true,
-        };
-        assert!(computer.question().is_some());
-        computer.update(Wish::Cancel, Page::Users);
+        computer.update(Wish::Answer(Answer::Confirm), Page::Users);
+        assert!(!computer.asking.is_working());
+        assert_eq!(computer.asking.change().unwrap().commands(), "userdel bob");
+        computer.update(Wish::Answer(Answer::Cancel), Page::Users);
         assert!(!computer.has_question());
     }
 

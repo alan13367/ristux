@@ -3,12 +3,10 @@
 //! typed their password, so all of this can be done in a terminal as well.
 
 use ristux_language::tr;
+use ristux_shell::errand::{Change, Step, output};
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
     net::{IpAddr, Ipv4Addr},
-    process::{Command, Stdio},
-    thread,
 };
 
 /// Who may use `sudo`.
@@ -16,161 +14,6 @@ const ADMINISTRATORS: &str = "sudo";
 /// The numbers of people begin here, and end before that of `nobody`.
 const PEOPLE: std::ops::Range<u32> = 1000..60000;
 pub const INTERFACES: &str = "/etc/network/interfaces";
-
-/// A command, and what it reads.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Step {
-    pub words: Vec<String>,
-    /// Passwords go here and not into the words, which everybody can see.
-    pub input: String,
-}
-
-impl Step {
-    pub fn new<const N: usize>(words: [&str; N]) -> Self {
-        Self {
-            words: words.map(String::from).into(),
-            input: String::new(),
-        }
-    }
-
-    pub fn with(mut self, input: String) -> Self {
-        self.input = input;
-        self
-    }
-}
-
-/// Something to do, for which the user is asked first.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Change {
-    pub title: String,
-    pub steps: Vec<Step>,
-    /// The user may do this alone.
-    pub is_own: bool,
-    /// What the last command says at its end is worth reading.
-    pub has_answer: bool,
-}
-
-impl Change {
-    pub fn new(title: impl Into<String>, steps: impl Into<Vec<Step>>) -> Self {
-        Self {
-            title: title.into(),
-            steps: steps.into(),
-            is_own: false,
-            has_answer: false,
-        }
-    }
-
-    fn with_answer(mut self) -> Self {
-        self.has_answer = true;
-        self
-    }
-
-    /// The commands, as somebody would type them.
-    pub fn commands(&self) -> String {
-        let lines = self.steps.iter().map(|step| step.words.join(" "));
-        lines.collect::<Vec<_>>().join("\n")
-    }
-
-    /// Does everything until something goes wrong. Tells every line that a command says.
-    pub fn run(&self, password: Option<&str>, tell: &mut dyn FnMut(&str)) -> Result<(), String> {
-        let password = password.map(|password| format!("{password}\n"));
-        if let Some(password) = password.as_ref().filter(|_| !self.is_own) {
-            // Before a wrong one takes the input of a command for the next try.
-            let words = ["-S", "-p", "", "-v"].map(String::from);
-            run("/bin/sudo", &words, password, &mut |_| {}).map_err(|problem| {
-                match problem.contains("incorrect password") {
-                    true => String::from(tr!("This is not your password.")),
-                    false => problem,
-                }
-            })?;
-        }
-        for step in &self.steps {
-            if self.is_own {
-                run(&step.words[0], &step.words[1..], &step.input, tell)?;
-                continue;
-            }
-            let mut words: Vec<String> = match password {
-                Some(_) => ["-S", "-p", "", "--"].map(String::from).into(),
-                None => ["-n", "--"].map(String::from).into(),
-            };
-            words.extend(step.words.iter().cloned());
-            let input = format!("{}{}", password.as_deref().unwrap_or(""), step.input);
-            run("/bin/sudo", &words, &input, tell)?;
-        }
-        Ok(())
-    }
-}
-
-/// Whether `sudo` asks for a password. It does not ask root, or somebody who has none.
-pub fn needs_password() -> bool {
-    run(
-        "/bin/sudo",
-        &["-n", "true"].map(String::from),
-        "",
-        &mut |_| {},
-    )
-    .is_err()
-}
-
-fn run(
-    program: &str,
-    words: &[String],
-    input: &str,
-    tell: &mut dyn FnMut(&str),
-) -> Result<(), String> {
-    let failed = |error: std::io::Error| format!("{program}: {error}");
-    let mut child = Command::new(program)
-        .args(words)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(failed)?;
-    let mut errors = child.stderr.take().expect("it has a pipe");
-    let errors = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = errors.read_to_end(&mut bytes);
-        String::from_utf8_lossy(&bytes).into_owned()
-    });
-    if let Some(mut pipe) = child.stdin.take() {
-        // It is not a mistake of ours when a program ends before it has read everything.
-        let _ = pipe.write_all(input.as_bytes());
-    }
-    let mut said = String::new();
-    let output = BufReader::new(child.stdout.take().expect("it has a pipe"));
-    for line in output.split(b'\n').map_while(Result::ok) {
-        said = String::from_utf8_lossy(&line).trim().to_owned();
-        if !said.is_empty() {
-            tell(&said);
-        }
-    }
-    let status = child.wait().map_err(failed)?;
-    if status.success() {
-        return Ok(());
-    }
-    let errors = errors.join().unwrap_or_default();
-    let lines: Vec<&str> = errors
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    Err(match lines.is_empty() {
-        true if said.is_empty() => tr!("{} ended with {}", program, status),
-        true => said,
-        false => lines.join("\n"),
-    })
-}
-
-/// What a command that everybody may use says, or nothing if it fails.
-pub fn output(words: &[&str]) -> String {
-    let result = Command::new(words[0])
-        .args(&words[1..])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    let bytes = result.map(|output| output.stdout).unwrap_or_default();
-    String::from_utf8_lossy(&bytes).into_owned()
-}
 
 // The network
 

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Archives
+Name[es]=Archivos comprimidos
+Comment=Shows and unpacks archives
+Comment[es]=Muestra y extrae archivos comprimidos
+Exec=/bin/archives %f
+Icon=archive
+Keywords=zip;tar;unpack;compress;extraer;comprimir;
+MimeType=application/zip;application/gzip;application/x-xz;application/x-tar;application/zstd;application/x-bzip2;
+NoDisplay=true

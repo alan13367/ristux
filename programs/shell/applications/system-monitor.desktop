@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=System monitor
+Name[es]=Monitor del sistema
+Comment=Programs, services, and what they use
+Comment[es]=Programas, servicios y lo que gastan
+Exec=/bin/system-monitor
+Icon=activity
+Keywords=task;process;memory;cpu;kill;tareas;procesos;memoria;

@@ -24,14 +24,14 @@ desktop, the network, and the compiler. It was not installed there.
 
 | Area | State | Details |
 | --- | --- | --- |
-| Kernel | Users and permissions, processes and threads on up to 64 CPUs, a fair scheduler, virtual memory, files with a journal, IPv4 and IPv6 | [kernel.md](kernel.md) |
+| Kernel | Users and permissions, processes and threads on up to 64 CPUs, a fair scheduler, virtual memory, a heap that grows, files with a journal, IPv4 and IPv6 | [kernel.md](kernel.md) |
 | Interface for programs | About 240 system calls of Linux; programs compiled for Linux run unchanged | [abi.md](abi.md), [linux.md](linux.md) |
-| Devices | SATA, NVMe, SD, eMMC, and USB disks; wired network; USB and PS/2 input; sound | [drivers.md](drivers.md) |
+| Devices | SATA, NVMe, SD, eMMC, and USB disks; wired network, and Wi-Fi with one chip; USB and PS/2 input; sound | [drivers.md](drivers.md) |
 | Installer | Whole disks, or beside another system; detects the hardware; no command line | [installer.md](installer.md) |
 | Terminal | A shell that follows `bash`, and the usual commands of Linux, compared with those of Debian | [commands.md](commands.md) |
-| Desktop | Windows, panel, launcher, files, settings, terminal, and Firefox | [desktop.md](desktop.md) |
+| Desktop | Windows, panel, launcher, files, settings, terminal, disks, system monitor, calendar, clocks, notes, archives, software, and Firefox | [desktop.md](desktop.md) |
 | Coding | `rustc`, Cargo, Git, Python, and `tmux`; Node, `gcc`, and others through `linux` | [toolchain.md](toolchain.md) |
-| Agents | Yawl, sandboxes whose changes can be undone, a model service, and approval of what needs root | [agents.md](agents.md) |
+| Agents | Yawl, sandboxes whose changes can be undone, a model service, approval of what needs root, and models that use the desktop when the user allows it | [agents.md](agents.md) |
 | Services | `systemctl`, `journalctl`, and SSH in both directions | [services.md](services.md), [ssh.md](ssh.md) |
 
 ## What is missing for general use
@@ -45,8 +45,8 @@ matters to some.
 | Gap | Weight | What it takes |
 | --- | --- | --- |
 | Tried on one real computer only, and never installed on one | Blocks | Starts on others, and an installation with the permission of the owner. The first start showed two faults that QEMU had not: a kernel without caches, and a full kernel heap. |
-| Wi-Fi | Blocks | A driver, WPA, and settings. Its chips need firmware of their makers, as an optional package. |
-| Resolution, several monitors, brightness | Blocks on laptops, hurts elsewhere | Drivers for the display part of graphics chips, Intel first |
+| Wi-Fi with other chips than the one in the target, faster than 54 Mbit/s, and with WPA3 | Blocks where there is no cable | 802.11n and ac in the driver, the login of WPA3, and the firmware of other chips |
+| Resolution with most graphics chips, several monitors, brightness | Blocks on laptops, hurts elsewhere | The driver for Intel's N-series runs on the target. After it come DisplayPort, more monitors, and other chips. |
 | Suspend, battery, lid, touchpads on I2C | Nice to have; blocks on laptops | An interpreter for the bytecode in ACPI tables, and an I2C driver |
 | Acceleration for 3D and video | Hurts | A driver for the GPU in the kernel. The processor draws everything now, so video is slow. |
 | Other wired cards | Hurts | Realtek RTL8125, which many new boards have; the Intel I226 driver was never tried |
@@ -102,11 +102,12 @@ matters to some.
 
 | Gap | Weight | What it takes |
 | --- | --- | --- |
+| Programs for backups, for recording sound, and an own one for PDF files | Hurts | Windows for `rsync` and `arecord`. Firefox shows PDF files. |
 | Microphones for programs for Linux | Hurts | A question to the user, and a sandbox that can record then |
-| Customising like KDE | Later | Panels at the sides, and widgets of others; see [desktop.md](desktop.md#what-is-missing) |
+| Customising like KDE | Later | Panels at the sides, widgets of others, and effects; see [desktop.md](desktop.md#what-is-missing) |
 | Typing Chinese, Japanese, and Korean, and text from right to left | Blocks for some | Input methods, and the order of characters in a line |
 | More languages than English, German, Spanish, and French | Hurts for some | A file with the texts for each |
-| Accessibility | Blocks for some | A screen reader, with a voice |
+| Accessibility | Blocks for some | A screen reader, with a voice. Programs can say already what they show. |
 | Scaling, and programs that only know X11 | Later | The protocols of Wayland for it, and an X server for programs for Linux |
 
 ## The order
@@ -128,8 +129,8 @@ Each step ends with a check that can be run.
    processors, a firewall, and encrypted disks are done.
 5. **IPv6**, several addresses for each card, and routes are done.
 6. **The rest of the desktop**, from the table above, and languages.
-7. **Drivers that QEMU cannot test**: the display of Intel, Wi-Fi with its firmware as a package of its
-   own, and other wired cards. They are written from documents, and say that they are untried.
+7. **Drivers that QEMU cannot test**: the display of Intel and Wi-Fi run on the target. Other wired cards
+   are written from documents, and say that they are untried.
 8. **A real computer.** The USB image starts on the SOYO M4 Mini. Screen, keyboard, mouse, network, disk,
    restart, and turning it off from the desktop work. Still to do there: hear the sound, Gigabit, the
    second network card, a day under load, and an installation when the owner wants it.
@@ -140,13 +141,24 @@ Between these: anything that a check finds, and missing commands. Before Ristux 
 others, it also has to run for 24 hours under load on the target, with parallel builds and network
 transfers, without a panic, a leak, or an error in the file system.
 
-**Tests** run by hand on one computer. GitHub only starts them for pull requests, and changes go
+**Tests** run by hand on one computer, all of them with `scripts/check_all.sh`. GitHub only starts them for pull requests, and changes go
 directly to `main`, so nothing there has run since May 2026. That should change before others contribute.
 
 ### Where the work stands
 
-On 26 December 2026, steps 1 to 5 are done except for a public server for updates. The next pieces
-of work, none of which needs new hardware, besides what step 8 still lacks:
+On 28 December 2026, steps 1 to 5 are done except for a public server for updates. What comes next is in
+this order, because each part makes the next one easier to trust:
+
+1. **Reliability.** The kernel's heap grows now, and `scripts/quick_fixture.sh load` puts the system under load. On
+   28 December 2026 it ran on the target for 90 minutes without an error, with memory as before at the end, and
+   for 8 minutes next to a desktop. Missing are 24 hours of it there, and tests that run by themselves for each change.
+2. **Work with agents.** Models can use the desktop now. Yawl fixed a planted bug with a small local model.
+   Sandboxes can be limited to some of the processors, and `request undo` puts settings back.
+3. **Drivers.** The display of Intel and Wi-Fi ran on the target on 28 December 2026. Next is faster Wi-Fi,
+   and then sound over HDMI.
+4. **General work,** from the list below.
+
+General work, none of which needs new hardware:
 
 1. **Updates of microcode**, as a package with the files of Intel and AMD that the boot loader hands over.
 2. **Position-independent programs of our own,** and then a kernel that moves itself.
@@ -202,7 +214,8 @@ Read from Linux on the SOYO M4 Mini in December 2026:
 | USB | Intel xHCI `8086:54ed` and `8086:464e` | Two wireless receivers for keyboard and mouse, the sound chip, and the stick, which reads 87 MB/s |
 | Sound | The headphone jack is a USB audio chip of class 1. Intel HD Audio only leads to HDMI. | `sound_check` plays and records on it. Nobody has listened yet. |
 | Graphics | Intel, in the processor | The picture of the firmware, 1920x1080 on a TV |
-| Wi-Fi, Bluetooth | Intel `8086:54f0`, and `8087:0aaa` on USB | Not supported |
+| Wi-Fi | Intel `8086:54f0`, a Wireless-AC 9560 | Finds networks in 4.3 s, and joins one with WPA2 in less than 0.1 s after that. 2.3 MB/s from the internet, 1.5 to 5 ms to the router. |
+| Bluetooth | Intel `8087:0aaa` on USB | Not supported |
 | Timers | 806.4 MHz invariant TSC with deadline mode; Linux disables the HPET as unreliable | The kernel uses the TSC and the local APIC, not the HPET |
 | Processor | Four cores; SMEP, SMAP, UMIP, and AVX2. 3.6 GHz with one busy core, 2.9 with four | Used |
 

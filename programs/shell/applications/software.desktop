@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Software
+Name[es]=Software
+Comment=Finds, adds, and removes programs
+Comment[es]=Busca, añade y quita programas
+Exec=/bin/software
+Icon=package
+Keywords=install;package;app;store;linux;instalar;paquete;tienda;

@@ -86,7 +86,8 @@ is "no such mount" "$(findmnt /nothing; echo $?)" 1
 for file in /usr/share/ristux/tools/*.json; do
     command=$(jq -r .command "$file")
     is "$file" "$(jq -r '(.description | length > 0), ([.command | scan("[{][{](.*?)[}][}]")[0]] - (.params | keys) | length)' "$file" | tr '\n' ' ')" "true 0 "
-    case "$command" in *{{*) continue ;; esac
+    # `screen` needs a desktop, and does not speak JSON.
+    case "$command" in *{{* | screen*) continue ;; esac
     is "$command" "$(sh -c "$command" | jq -s 'length > 0'; echo "${PIPESTATUS[0]}")" "true
 0"
 done

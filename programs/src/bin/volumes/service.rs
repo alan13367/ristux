@@ -13,6 +13,7 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread,
     time::Duration,
@@ -181,9 +182,19 @@ fn make_place(user: &Account, title: &str) -> io::Result<PathBuf> {
         1 => name.clone(),
         _ => format!("{name} {number}"),
     });
+    let mounts = volumes::mounts().unwrap_or_default();
+    // Whoever unmounts something with a command leaves its directory there.
+    let is_left = |place: &Path| {
+        let is_used = mounts.iter().any(|mount| Path::new(&mount.target) == place);
+        !is_used && fs::read_dir(place).is_ok_and(|mut entries| entries.next().is_none())
+    };
     for name in names {
-        match fs::create_dir(above.join(&name)) {
-            Ok(()) => return Ok(above.join(name)),
+        let place = above.join(&name);
+        match fs::create_dir(&place) {
+            Ok(()) => return Ok(place),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && is_left(&place) => {
+                return Ok(place);
+            }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),
         }
@@ -287,19 +298,13 @@ fn close_lost(mounts: &[Mount]) {
     }
 }
 
-/// Only people at the computer may ask, not those who are connected from elsewhere.
-fn is_here(peer: &Peer) -> bool {
-    const CONSOLE: u64 = 4;
-    let stat = fs::read_to_string(format!("/proc/{}/stat", peer.process)).unwrap_or_default();
-    // The name before can have spaces.
-    let rest = stat.rsplit_once(')').map_or("", |(_, rest)| rest);
-    let terminal: u64 = rest
-        .split_whitespace()
-        .nth(4)
-        .and_then(|number| number.parse().ok())
-        .unwrap_or(0);
-    let has_desktop = Path::new(&format!("/run/user/{}", peer.user)).exists();
-    peer.user == 0 || has_desktop || terminal >> 8 & 0xfff == CONSOLE
+/// What `lsblk` finds, with a line for each disk and partition.
+fn describe_disks() -> Vec<u8> {
+    const COLUMNS: &str = "KNAME,PKNAME,PATH,TYPE,SIZE,PARTN,START,FSTYPE,FSVER,LABEL,UUID,\
+                           MOUNTPOINT,FSSIZE,FSUSED,PTTYPE,PARTTYPENAME,PARTLABEL,RO,MODEL,TRAN";
+    let mut command = Command::new("/bin/lsblk");
+    let output = command.args(["-P", "-b", "-o", COLUMNS]).stdin(Stdio::null()).output();
+    output.map(|output| output.stdout).unwrap_or_default()
 }
 
 impl Service {
@@ -478,12 +483,14 @@ impl Service {
         let mut line = String::new();
         BufReader::new(stream.try_clone()?.take(LONGEST)).read_line(&mut line)?;
         let (what, name) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
-        let is_here = is_here(&peer);
+        let is_here = peer.is_here();
         let result = match what {
             "list" => {
                 let text = Self::lines(&self.state());
                 return stream.write_all(text.as_bytes());
             }
+            // Everything about all disks, which only root can read.
+            "describe" if is_here => return stream.write_all(&describe_disks()),
             "watch" => {
                 if is_here {
                     self.state().watchers.push(peer.user);

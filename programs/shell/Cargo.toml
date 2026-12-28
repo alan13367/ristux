@@ -13,3 +13,4 @@ libc = "0.2"
 qrcodegen = "1.8"
 ristux-toolkit = { path = "../toolkit" }
 ristux-volumes = { path = "../volumes" }
+ristux-wifi = { path = "../wifi" }

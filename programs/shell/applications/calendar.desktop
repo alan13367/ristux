@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Calendar
+Name[es]=Calendario
+Comment=Months and events
+Comment[es]=Meses y eventos
+Exec=/bin/calendar
+Icon=calendar
+Keywords=date;event;appointment;fecha;evento;cita;

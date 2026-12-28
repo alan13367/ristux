@@ -1,10 +1,17 @@
 //! What the programs of the desktop share.
 
+pub mod agenda;
+pub mod alarms;
 pub mod applications;
+pub mod asking;
 pub mod calculation;
+pub mod choosing;
 pub mod code;
+pub mod errand;
 pub mod kinds;
 pub mod notices;
+pub mod parts;
+pub mod reminders;
 pub mod start;
 pub mod status;
 pub mod work;

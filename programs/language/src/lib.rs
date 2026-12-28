@@ -226,6 +226,10 @@ mod tests {
             let source = fs::read_to_string(&path).unwrap();
             for start in ["tr!(", "later!("] {
                 for (at, _) in source.match_indices(start) {
+                    // The end of another name, such as `include_str!(`.
+                    if source[..at].ends_with(|it: char| it.is_alphanumeric() || it == '_') {
+                        continue;
+                    }
                     let rest = source[at + start.len()..].trim_start();
                     let rest = rest.strip_prefix('"').expect("a text comes first");
                     found.insert(literal(rest));

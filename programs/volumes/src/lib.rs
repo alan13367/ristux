@@ -3,7 +3,8 @@
 //! A request is a line: `list`, `watch`, `mount NAME`, `unmount NAME`, or `eject NAME`, with the
 //! name of a partition or disk. `list` and `watch` give one line for each volume and an empty line
 //! after them, and `watch` does that again whenever something changes. The others give `ok` or
-//! `error`, and a text after a tab.
+//! `error`, and a text after a tab. `describe` gives what `lsblk -P` finds about all disks, for
+//! people at the computer.
 
 use std::{
     io::{self, BufRead, BufReader, ErrorKind, Read, Write},
@@ -94,6 +95,16 @@ pub fn list() -> io::Result<Vec<Volume>> {
     let mut text = String::new();
     stream.read_to_string(&mut text)?;
     Ok(text.lines().filter_map(Volume::from_line).collect())
+}
+
+/// What is known about all disks, also what only root can read: a line for each disk and
+/// partition, with pairs such as `KNAME="sda1"`. The sizes are in bytes.
+pub fn describe() -> io::Result<String> {
+    let mut stream = UnixStream::connect(SOCKET)?;
+    stream.write_all(b"describe\n")?;
+    let mut text = String::new();
+    stream.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 /// Hears of all changes. While somebody does, new volumes are opened by themselves for the user

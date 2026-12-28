@@ -132,5 +132,33 @@ mount: $at: WARNING: source write-protected, mounted read-only."
 1"
     is "umount $name" "$(status umount $at)" 0
 done
+
+# Partitions
+ask() { parted -s "$large" "$@" > /tmp/volumes.out 2>&1; echo $?; }
+is "a table" "$(ask mklabel gpt)" 0
+is "two partitions" "$(ask mkpart Data 1MiB 100MiB mkpart Rest 100MiB 100%)" 0
+is "both are there" "$(lsblk -rno TYPE $large | tr '\n' ' ')" "disk part part "
+is "a name" "$(ask name 2 'My rest'; lsblk -no PARTLABEL ${large}2)" "0
+My rest"
+is "one over another" "$(ask mkpart Bad 50MiB 120MiB)" 1
+is "it says so" "$(grep -c '^parted: Error' /tmp/volumes.out)" 1
+is "ext2 of somebody" "$(status mkfs.ext2 -q -L data -E root_owner=1000:1000 ${large}1)" 0
+is "e2fsck of it" "$(status e2fsck -fn ${large}1)" 0
+is "mount a partition" "$(status mount ${large}1 $at)" 0
+is "the owner" "$(stat -c %u:%g $at)" 1000:1000
+is "no deleting what is open" "$(ask rm 1)" 1
+is "no new table either" "$(ask mklabel msdos)" 1
+is "it is still there" "$(status umount $at; status e2fsck -fn ${large}1)" "0
+0"
+is "delete" "$(ask rm 2; lsblk -rno TYPE $large | tr '\n' ' ')" "0
+disk part "
+is "make larger" "$(ask resizepart 1 200MiB; blockdev --getsize64 ${large}1)" "0
+$((199 * 1048576))"
+is "the files stay" "$(status e2fsck -fn ${large}1)" 0
+is "a table of old PCs" "$(ask mklabel msdos mkpart primary 1MiB 50MiB; blkid -o value -s PTTYPE $large)" "0
+dos"
+is "a word that means nothing" "$(ask explode)" 1
+dd if=/dev/zero of=$large bs=1M count=1 conv=notrunc 2> /dev/null
+
 rmdir $at
 echo "volumes.sh: $passed passed, $failed failed"

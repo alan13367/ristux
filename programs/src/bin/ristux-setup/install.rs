@@ -438,6 +438,7 @@ fn separate_boot(settings: &Settings, device: &str, installed: &Installed) -> Re
         uuid,
         has_journal: false,
         reserved: 0,
+        owner: (0, 0),
     };
     ext2::make::make(&disk, &wanted).map_err(problem())?;
     drop(disk);

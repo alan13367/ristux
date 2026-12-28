@@ -15,6 +15,9 @@
 8080/tcp, or a service such as http
 8080/tcp, o un servicio como http
 
+A click copies a sign
+Un clic copia un signo
+
 A command, or a click below
 Una orden, o un clic abajo
 
@@ -23,6 +26,21 @@ Quedan unos segundos
 
 A key repeats after
 Una tecla se repite tras
+
+A passphrase needs at least 8 letters.
+Una frase de contraseña necesita al menos 8 letras.
+
+A program sees this screen. Super+Esc or a click here stops it
+Un programa ve esta pantalla. Super+Esc o un clic aquí lo detiene
+
+A program uses this computer. Super+Esc or a click here stops it
+Un programa usa este ordenador. Super+Esc o un clic aquí lo detiene
+
+A system for people and their agents
+Un sistema para las personas y sus agentes
+
+A system that runs from a stick or a disc changes no disks.
+Un sistema que funciona desde una memoria USB o un CD no modifica ningún disco.
 
 About a minute left
 Queda un minuto más o menos
@@ -42,8 +60,20 @@ Color de acento
 Add
 Añadir
 
+Add a calendar
+Añadir un calendario
+
+Add a file…
+Añadir un archivo…
+
 Add the user {}
 Añadir el usuario {}
+
+Add {}
+Añadir {}
+
+Added
+Añadido
 
 Address
 Dirección
@@ -60,8 +90,17 @@ Administrador, que puede cambiar el sistema
 After the / comes a number, such as 24.
 Tras la / va un número, como 24.
 
+Alarm
+Alarma
+
+Alarms
+Alarmas
+
 All
 Todo
+
+All day
+Todo el día
 
 All of {}
 Todo {}
@@ -84,14 +123,26 @@ Apariencia
 April
 abril
 
+Archive
+Archivo comprimido
+
+Archives
+Archivos comprimidos
+
 Arrange side by side
 Poner lado a lado
 
 Arrange windows side by side
 Poner las ventanas lado a lado
 
+Arrows
+Flechas
+
 Asks a few questions. Nothing is written before the last one.
 Hace unas preguntas. No se escribe nada antes de la última.
+
+At the weekend
+El fin de semana
 
 August
 agosto
@@ -105,17 +156,35 @@ Atrás
 Background
 Fondo
 
+Begins at {}
+Empieza a las {}
+
+Begins at {}, {}
+Empieza a las {}, {}
+
 Both are always there. Ctrl+Alt+F7 shows the desktop, and Ctrl+Alt+F1 the terminal.
 Los dos están siempre. Ctrl+Alt+F7 muestra el escritorio, y Ctrl+Alt+F1 el terminal.
 
 Bottom
 Abajo
 
+Boxes
+Marcos
+
+Buttons in the title
+Botones del título
+
 By hand
 A mano
 
 Calculator
 Calculadora
+
+Calendar
+Calendario
+
+Can you see this well?
+¿Lo ve bien?
 
 Cancel
 Cancelar
@@ -131,6 +200,18 @@ Cambiar la contraseña de {}
 
 Changed
 Modificado
+
+Changes pictures
+Edita imágenes
+
+Characters
+Caracteres
+
+Check
+Comprobar
+
+Check {}
+Comprobar {}
 
 Choose
 Elegir
@@ -156,8 +237,17 @@ Elige otra contraseña nueva.
 Choose the language of the system.
 Elige el idioma del sistema.
 
+Choose…
+Elegir…
+
+Click
+Clic
+
 Clock
 Reloj
+
+Clocks
+Relojes
 
 Close
 Cerrar
@@ -165,17 +255,32 @@ Cerrar
 Close the window
 Cerrar la ventana
 
+Close {}
+Cerrar {}
+
 Closes this window.
 Cierra esta ventana.
 
 Comes first
 Sale primero
 
+Command
+Orden
+
 Computer
 Ordenador
 
+Connect
+Conectar
+
+Connect to {}
+Conectar a {}
+
 Connected
 Conectada
+
+Connected to {}
+Conectado a {}
 
 Connected, without an address yet
 Conectada, aún sin dirección
@@ -183,14 +288,29 @@ Conectada, aún sin dirección
 Connected. This computer has the address {}.
 Hay conexión. Este ordenador tiene la dirección {}.
 
+Connecting to {}…
+Conectando a {}…
+
+Connecting…
+Conectando…
+
 Continue
 Continuar
 
 Continue without
 Seguir sin red
 
+Converts films and music
+Convierte películas y música
+
 Copied
 Copiado
+
+Copied: {} ({}, {})
+Copiado: {} ({}, {})
+
+Copies the whole disk into a file
+Copia todo el disco en un archivo
 
 Copy
 Copiar
@@ -204,8 +324,17 @@ Copiando
 Copying the system
 Copiando el sistema
 
+Count again
+Volver a contar
+
+Counting…
+Contando…
+
 Ctrl and + or - change it in one window
 Ctrl y + o - lo cambian en una ventana
+
+Ctrl+N starts one
+Ctrl+N empieza una
 
 Cut
 Cortar
@@ -213,8 +342,20 @@ Cortar
 Dark
 Oscuro
 
+Date
+Fecha
+
 Date and time
 Fecha y hora
+
+Day
+Día
+
+Day {}
+Día {}
+
+Days
+Días
 
 December
 diciembre
@@ -224,6 +365,9 @@ Borrar
 
 Delete `{}` for ever?
 ¿Borrar «{}» para siempre?
+
+Delete {}
+Eliminar {}
 
 Delete {} items for ever?
 ¿Borrar {} elementos para siempre?
@@ -237,8 +381,20 @@ Escritorio
 Device
 Dispositivo
 
+Disconnect
+Desconectar
+
 Disk
 Disco
+
+Disk usage
+Uso del disco
+
+Disks
+Discos
+
+Do not allow
+No permitir
 
 Do not disturb
 No molestar
@@ -246,14 +402,23 @@ No molestar
 Do not encrypt it
 No cifrarlo
 
+Do not start {} with the system
+No iniciar {} con el sistema
+
 Documents
 Documentos
+
+Does not run
+Parado
 
 Done
 Hecho
 
 Downloads
 Descargas
+
+Draws with shapes
+Dibuja con formas
 
 Each one has its own windows. The panel shows them if there are several.
 Cada uno tiene sus ventanas. El panel los muestra si hay varios.
@@ -264,8 +429,20 @@ Cada arranque pide la frase de paso. Si la olvidas, se pierde todo.
 Edit as text
 Editar como texto
 
+Editor in the terminal
+Editor en el terminal
+
+Eject
+Expulsar
+
 Empty
 Vacío
+
+Empty note
+Nota vacía
+
+Encrypt
+Cifrar
 
 Encrypt it
 Cifrarlo
@@ -273,11 +450,23 @@ Cifrarlo
 Encrypted
 Cifrado
 
+End
+Terminar
+
+End the session
+Terminar la sesión
+
+End {} ({})
+Terminar {} ({})
+
 Ends all programs and turns the computer off
 Cierra todos los programas y apaga el ordenador
 
 Ends all programs of the desktop
 Cierra todos los programas del escritorio
+
+Erase {}
+Borrar {}
 
 Erased
 Se borra
@@ -285,8 +474,26 @@ Se borra
 Erases everything. {}
 Borra todo. {}
 
+Erase…
+Borrar…
+
+Errors
+Errores
+
+Every
+Cada
+
+Every day
+Todos los días
+
+Every system can open it
+Cualquier sistema lo abre
+
 Everybody
 Todos
+
+Everything
+Todo
 
 Everything in this computer works.
 Todo funciona en este ordenador.
@@ -294,8 +501,14 @@ Todo funciona en este ordenador.
 Everything on {}
 Todo lo que hay en {}
 
+Everything on {} ({}) will be lost, and nothing can bring it back.
+Se perderá todo lo que hay en {} ({}) y no se podrá recuperar.
+
 February
 febrero
+
+File system
+Sistema de archivos
 
 Files
 Archivos
@@ -315,11 +528,38 @@ Primero
 Floating
 Flotante
 
+Follow
+Seguir
+
 Font
 Tipo de letra
 
+For Ristux and Linux. It survives power cuts.
+Para Ristux y Linux. Resiste los cortes de luz.
+
+For old devices. Files can have up to 4 GB.
+Para aparatos antiguos. Los archivos pueden ocupar hasta 4 GB.
+
+For sticks: other systems can read and write it, too
+Para memorias USB: otros sistemas también leen y escriben en él
+
 For when the new version does not do what it should. Your files stay as they are.
 Por si la versión nueva no hace lo que debe. Tus archivos se quedan como están.
+
+Forget
+Olvidar
+
+Forget {}
+Olvidar {}
+
+Format {}
+Formatear {}
+
+Format…
+Formatear…
+
+Free
+Libre
 
 Free space on {}
 Espacio libre en {}
@@ -327,8 +567,17 @@ Espacio libre en {}
 Friday
 viernes
 
+From
+Desde
+
 Full size, or forward
 Tamaño completo, o adelante
+
+Get Alpine Linux
+Obtener Alpine Linux
+
+Get new versions
+Obtener versiones nuevas
 
 Get the new version of the system
 Obtener la versión nueva del sistema
@@ -345,8 +594,14 @@ Volver a la versión anterior en el próximo arranque
 Go on in the calculator
 Seguir en la calculadora
 
+Greek
+Griego
+
 Has a file system ({})
 Tiene un sistema de archivos ({})
+
+Has failed
+Ha fallado
 
 Has one partition
 Tiene una partición
@@ -359,6 +614,9 @@ Tiene {}{}
 
 Height
 Altura
+
+Hidden network…
+Red oculta…
 
 Hides everything until you type your password
 Oculta todo hasta que escribas tu contraseña
@@ -387,8 +645,29 @@ Instalación
 Installing Ristux
 Instalando Ristux
 
+It belongs to the system or to somebody else.
+Es del sistema o de otra persona.
+
 It does not touch the edges of the screen
 No toca los bordes de la pantalla
+
+It does not work: {}
+No funciona: {}
+
+It is done
+Hecho
+
+It needs a name.
+Necesita un nombre.
+
+It sees all windows, and can click and type in them, like you. A frame around the screen shows it, and Super+Esc stops it.
+Ve todas las ventanas y puede hacer clic y escribir en ellas, como tú. Un marco alrededor de la pantalla lo indica, y Super+Esc lo detiene.
+
+It sees all windows, but cannot do anything with them. A frame around the screen shows it, and Super+Esc stops it.
+Ve todas las ventanas, pero no puede hacer nada con ellas. Un marco alrededor de la pantalla lo indica, y Super+Esc lo detiene.
+
+It uses the screen, if you allow it
+Usa la pantalla, si se lo permite
 
 January
 enero
@@ -399,17 +678,44 @@ julio
 June
 junio
 
+Keep it
+Conservar
+
 Keep mine
 Conservar la mía
+
+Keeps permissions and links
+Conserva permisos y enlaces
 
 Kept
 Se conserva
 
+Kernel
+Núcleo
+
 Keyboard
 Teclado
 
+Kill
+Matar
+
+Kind
+Tipo
+
+Known
+Conocida
+
 Language
 Idioma
+
+Lap
+Vuelta
+
+Lap {}
+Vuelta {}
+
+Large screens are easier to read with larger text, which is in “Appearance”.
+Las pantallas grandes se leen mejor con un texto más grande, que está en «Apariencia».
 
 Larger window
 Ventana más grande
@@ -417,11 +723,23 @@ Ventana más grande
 Launcher
 Lanzador
 
+Left
+Izquierda
+
 Left half, or forward
 Mitad izquierda, o adelante
 
+Left-handed
+Para zurdos
+
+Let a model do it
+Que lo haga un modelo
+
 Let others reach {}
 Dejar que otros lleguen a {}
+
+Letters
+Letras
 
 Light
 Claro
@@ -453,11 +771,17 @@ Cierra la sesión para volver aquí. Se pierden todos los cambios.
 Login and consoles
 Inicio de sesión y consolas
 
+Look and use
+Ver y usar
+
 Look for updates
 Buscar actualizaciones
 
 Look now
 Buscar ahora
+
+Looking for networks…
+Buscando redes…
 
 Magnify it less
 Ampliarla menos
@@ -465,17 +789,71 @@ Ampliarla menos
 Magnify the screen
 Ampliar la pantalla
 
+Mail and calendars
+Correo y calendarios
+
+Make a partition on {}
+Crear una partición en {}
+
+Make an archive…
+Comprimir…
+
+Make the archive
+Comprimir
+
+Make {}
+Crear {}
+
+Makes a stick from which computers start, from an .iso or .img file
+Crea una memoria USB de arranque con un archivo .iso o .img
+
 March
 marzo
+
+Mathematics
+Matemáticas
 
 May
 mayo
 
+May a program look at your screen?
+¿Puede un programa ver tu pantalla?
+
+May a program use this computer for you?
+¿Puede un programa usar este ordenador por ti?
+
 Memory
 Memoria
 
+Memory card
+Tarjeta de memoria
+
+Messages of the system
+Mensajes del sistema
+
+Messages of {}
+Mensajes de {}
+
+Mine
+Míos
+
+Minutes, or 1h 30m
+Minutos, o 1h 30m
+
 Monday
 lunes
+
+Monday to Friday
+De lunes a viernes
+
+Money and signs
+Dinero y símbolos
+
+Month
+Mes
+
+Month before
+Mes anterior
 
 Mouse
 Ratón
@@ -498,8 +876,14 @@ Nombre del ordenador
 Name of the file
 Nombre del archivo
 
+Name of the network
+Nombre de la red
+
 Name servers
 Servidores DNS
+
+Name, if it needs one
+Nombre, si hace falta
 
 Natural scrolling
 Desplazamiento natural
@@ -509,6 +893,18 @@ Red
 
 New directory
 Carpeta nueva
+
+New event
+Evento nuevo
+
+New note
+Nota nueva
+
+New partition
+Partición nueva
+
+New partition…
+Partición nueva…
 
 New password
 Contraseña nueva
@@ -525,11 +921,17 @@ Texto nuevo
 New windows share the screen. Super+T changes it for one workspace.
 Las ventanas nuevas comparten la pantalla. Super+T lo cambia en un espacio de trabajo.
 
+Next month
+Mes siguiente
+
 Next window
 Ventana siguiente
 
 Next workspace
 Espacio de trabajo siguiente
+
+No cities yet
+Aún no hay ciudades
 
 No disk is large enough.
 Ningún disco es lo bastante grande.
@@ -537,14 +939,38 @@ Ningún disco es lo bastante grande.
 No disk was found. Plug one in, or go back.
 No se encontró ningún disco. Conecta uno, o vuelve atrás.
 
+No disks
+No hay discos
+
+No messages
+No hay mensajes
+
 No network card
 Sin tarjeta de red
+
+No networks yet
+Aún no hay redes
+
+No notes yet
+Aún no hay notas
 
 No place has this name
 Ningún lugar se llama así
 
+No radio for Wi-Fi
+No hay radio para wifi
+
+No services
+No hay servicios
+
 No sound card
 Sin tarjeta de sonido
+
+Nobody can read it without the passphrase, also not you
+Nadie puede leerlo sin la frase de contraseña, tampoco usted
+
+Nobody has said anything that fits
+Nadie ha dicho nada que encaje
 
 Not connected
 Sin conexión
@@ -552,8 +978,23 @@ Sin conexión
 Not now
 Ahora no
 
+Not saved yet
+Aún sin guardar
+
+Not supported yet
+Aún no compatible
+
+Notes
+Notas
+
 Nothing
 Nada
+
+Nothing found
+No se ha encontrado nada
+
+Nothing here
+Aquí no hay nada
 
 Nothing is written before you confirm it on the last page.
 No se escribe nada antes de que lo confirmes en la última página.
@@ -561,11 +1002,20 @@ No se escribe nada antes de que lo confirmes en la última página.
 Nothing new is known
 No se conoce nada nuevo
 
+Nothing on this day
+Nada en este día
+
+Nothing was added yet
+Aún no se ha añadido nada
+
 November
 noviembre
 
 Now
 Ahora
+
+Number
+Número
 
 Number of the line
 Número de línea
@@ -576,8 +1026,17 @@ octubre
 Of text, and of everything around it
 Del texto y de todo lo que lo rodea
 
+Of the system
+Del sistema
+
 Of your desktop. Programs use it when they start again.
 De tu escritorio. Los programas lo usan cuando se abren de nuevo.
+
+Off
+Apagado
+
+Once
+Una vez
 
 One moment
 Un momento
@@ -587,6 +1046,15 @@ Un momento...
 
 Only important messages are shown
 Solo se muestran los mensajes importantes
+
+Only look
+Solo ver
+
+Only people at the computer can change this.
+Solo quien está ante el equipo puede cambiar esto.
+
+Only when somebody starts it
+Solo cuando alguien lo inicia
 
 Open
 Abrir
@@ -600,6 +1068,9 @@ Abrir un enlace
 Open a terminal
 Abrir un terminal
 
+Open at
+Abierto en
+
 Open files
 Abrir archivos
 
@@ -608,6 +1079,12 @@ Abrir en un terminal
 
 Open music from the files, or with `player FILE`.
 Abre música desde los archivos, o con `player ARCHIVO`.
+
+Open {}
+Abrir {}
+
+Open: others can read what is sent
+Abierta: otros pueden leer lo que se envía
 
 Opens a shell. Its command exit comes back here.
 Abre un shell. Su comando exit vuelve aquí.
@@ -620,6 +1097,9 @@ Otros solo llegan a lo que aparece aquí. Lo que pide este ordenador siempre fun
 
 Own size, minimize, or back
 Su tamaño, minimizar, o atrás
+
+Packages
+Paquetes
 
 Panel
 Panel
@@ -663,14 +1143,32 @@ Imágenes
 Player
 Música
 
+Plays films
+Reproduce películas
+
+Pointer
+Puntero
+
 Previous workspace
 Espacio de trabajo anterior
+
+Processes
+Procesos
 
 Processor
 Procesador
 
+Processor {}
+Procesador {}
+
+Processors
+Procesadores
+
 Programs
 Programas
+
+Programs for Linux run here, too
+Los programas para Linux también funcionan aquí
 
 Projects
 Proyectos
@@ -681,8 +1179,20 @@ Arrastra sobre una parte, o pulsa Intro para todo. Escape cancela.
 Read it again
 Leerlo de nuevo
 
+Reading…
+Leyendo…
+
 Ready to install
 Listo para instalar
+
+Received
+Recibido
+
+Records and cuts sound
+Graba y corta sonido
+
+Remove
+Quitar
 
 Remove a rule of the firewall
 Quitar una regla del cortafuegos
@@ -693,8 +1203,17 @@ Quita la memoria USB o el disco, y reinicia. Entra como {}.
 Remove the user {}, but not their files
 Quitar el usuario {}, pero no sus archivos
 
+Remove {}
+Quitar {}
+
 Rename
 Cambiar nombre
+
+Repair
+Reparar
+
+Repair {}
+Reparar {}
 
 Replace
 Reemplazar
@@ -705,11 +1224,23 @@ Reemplazar por
 Replaced {}
 {} reemplazados
 
+Reset
+Poner a cero
+
 Restart
 Reiniciar
 
+Restart {}
+Reiniciar {}
+
+Right
+Derecha
+
 Right half, or back
 Mitad derecha, o atrás
+
+Rings at {}
+Suena a las {}
 
 Ristux has no driver yet for what is marked below. The rest works.
 Ristux aún no tiene controlador para lo que está marcado abajo. El resto funciona.
@@ -726,6 +1257,12 @@ Ahora Ristux arranca primero. Para arrancar otro sistema, elígelo en el menú d
 Ristux {}
 Ristux {}
 
+Room
+Espacio
+
+Round corners
+Esquinas redondeadas
+
 Router
 Router
 
@@ -734,6 +1271,15 @@ Ejecutar `{}`
 
 Running for
 Encendido desde hace
+
+Runs
+En marcha
+
+Runs JavaScript
+Ejecuta JavaScript
+
+Runs Python
+Ejecuta Python
 
 Saturday
 sábado
@@ -744,8 +1290,23 @@ Guardar
 Save as
 Guardar como
 
+Save as an image
+Guardar como imagen
+
+Save as…
+Guardar como…
+
+Save the calendar
+Guardar el calendario
+
+Save {} as an image
+Guardar {} como imagen
+
 Saved
 Guardado
+
+Save…
+Guardar…
 
 Saving
 Guardando
@@ -759,11 +1320,23 @@ Pantalla
 Search
 Buscar
 
+Search again
+Buscar otra vez
+
 Search for a city
 Busca una ciudad
 
+Search for a program
+Buscar un programa
+
+Search for one above to see its time here
+Busque una arriba para ver aquí su hora
+
 Search programs, or type a command
 Busca programas, o escribe un comando
+
+Searching…
+Buscando…
 
 Second
 Segundo
@@ -771,8 +1344,14 @@ Segundo
 Seconds
 Segundos
 
+Sent
+Enviado
+
 September
 septiembre
+
+Services
+Servicios
 
 Set
 Poner
@@ -789,6 +1368,9 @@ Preparando tu cuenta
 Settings
 Ajustes
 
+Shadows
+Sombras
+
 Shift, Ctrl, and Alt wait for the next key. Pressed twice, they stay.
 Mayús, Ctrl y Alt esperan a la tecla siguiente. Pulsadas dos veces, se quedan.
 
@@ -801,20 +1383,41 @@ Should the disk be encrypted?
 Show a workspace
 Mostrar un espacio de trabajo
 
+Show files
+Mostrar archivos
+
 Shown
 Visible
+
+Shows PDF files
+Muestra archivos PDF
 
 Side of the screen
 Lado de la pantalla
 
+Signs from the logo
+Signos del logotipo
+
 Size
 Tamaño
+
+Size of the pointer
+Tamaño del puntero
 
 Size of the text
 Tamaño del texto
 
+Small and fast, for newer systems
+Pequeño y rápido, para sistemas recientes
+
 Smaller window
 Ventana más pequeña
+
+Soft lights
+Luces suaves
+
+Software
+Software
 
 Somebody else
 Otra persona
@@ -831,11 +1434,38 @@ Sonido
 Space between them
 Espacio entre ellas
 
+Speed of the pointer
+Velocidad del puntero
+
+Start
+Iniciar
+
+Start {}
+Iniciar {}
+
+Start {} with the system
+Iniciar {} con el sistema
+
+Started by: {}
+Iniciado por: {}
+
 Starts the computer again
 Vuelve a arrancar el ordenador
 
+Starts with the system
+Se inicia con el sistema
+
 Sticky keys
 Teclas especiales
+
+Stop
+Detener
+
+Stop {}
+Parar {}
+
+Stopwatch
+Cronómetro
 
 Storage
 Almacenamiento
@@ -843,14 +1473,23 @@ Almacenamiento
 Style
 Estilo
 
+Such as Photos
+Por ejemplo, Fotos
+
 Summary
 Resumen
 
 Sunday
 domingo
 
+Swap space
+Espacio de intercambio
+
 System
 Sistema
+
+System monitor
+Monitor del sistema
 
 Tab ↑ ↓ move   Enter goes on
 Tab ↑ ↓ mover   Intro sigue
@@ -873,6 +1512,9 @@ Terminal
 Text only, and a little faster.
 Solo texto, y un poco más rápido.
 
+Texts, tables, and slides
+Textos, tablas y presentaciones
+
 The address looks like 192.168.1.10/24.
 La dirección es como 192.168.1.10/24.
 
@@ -888,11 +1530,20 @@ El escritorio
 The disk has no system now.
 El disco se ha quedado sin sistema.
 
+The disk: {} of {} used
+El disco: {} de {} ocupados
+
 The file has changed, and was read again
 El archivo ha cambiado, y se ha leído de nuevo
 
 The file is no longer there
 El archivo ya no está
+
+The image is larger than the disk.
+La imagen es más grande que el disco.
+
+The image of a system
+La imagen de un sistema
 
 The installation did not work
 La instalación no ha funcionado
@@ -903,11 +1554,20 @@ La distribución cambia al momento. Una letra salta al siguiente nombre que empi
 The layout here is only for your desktop. The login and the consoles have one for everybody.
 Esta distribución es solo para tu escritorio. El inicio de sesión y las consolas tienen una para todos.
 
+The left and the right button change places
+El botón izquierdo y el derecho cambian de lugar
+
 The login, and users who have not chosen one
 El inicio de sesión y los usuarios que no han elegido uno
 
+The name can have letters, digits, and spaces.
+El nombre puede tener letras, cifras y espacios.
+
 The name has small letters and digits, and begins with a letter.
 El nombre lleva minúsculas y cifras, y empieza por una letra.
+
+The name is too long.
+El nombre es demasiado largo.
 
 The name of the computer needs letters, digits, or hyphens.
 El nombre del ordenador lleva letras, cifras o guiones.
@@ -915,17 +1575,35 @@ El nombre del ordenador lleva letras, cifras o guiones.
 The name or the password is wrong.
 El nombre o la contraseña no son correctos.
 
+The network does not let this computer in.
+La red no deja entrar a este equipo.
+
 The new passwords are not the same.
 Las contraseñas nuevas no son iguales.
+
+The old one comes back in {} s.
+La anterior vuelve en {} s.
+
+The passphrase again
+La frase de contraseña otra vez
 
 The passphrases are not the same.
 Las frases de paso no son iguales.
 
+The password has 8 to 63 letters without accents.
+La contraseña tiene de 8 a 63 caracteres sin acentos.
+
 The password is empty.
 La contraseña está vacía.
 
+The password is wrong.
+La contraseña es incorrecta.
+
 The passwords are not the same.
 Las contraseñas no son iguales.
+
+The radio does not work.
+La radio no funciona.
 
 The reason: {}.
 El motivo: {}.
@@ -936,8 +1614,17 @@ El router necesita una dirección como 192.168.1.1.
 The same again
 Lo mismo otra vez
 
+The service for this does not run.
+El servicio para esto no está en marcha.
+
+The system runs from here, so this cannot be changed now.
+El sistema funciona desde aquí, así que esto no se puede cambiar ahora.
+
 The terminal
 El terminal
+
+The two passphrases are not the same.
+Las dos frases de contraseña no son iguales.
 
 The two passwords are not the same.
 Las dos contraseñas no son iguales.
@@ -950,6 +1637,9 @@ La versión anterior
 
 There are changes that are not saved.
 Hay cambios sin guardar.
+
+There are no events in this file.
+No hay eventos en este archivo.
 
 There are updates
 Hay actualizaciones
@@ -978,6 +1668,15 @@ No hay ninguna, o tu cuenta no está en el grupo `audio`
 There is nothing here
 Aquí no hay nada
 
+They come with a small system of their own, in a directory. It changes nothing else.
+Vienen con un pequeño sistema propio, en un directorio. No cambia nada más.
+
+They get new versions together, with the updates of the system.
+Reciben versiones nuevas a la vez, con las actualizaciones del sistema.
+
+They ring while you are logged in, also when this window is closed.
+Suenan mientras la sesión está abierta, también con esta ventana cerrada.
+
 They will not be in the trash.
 No estarán en la papelera.
 
@@ -990,11 +1689,20 @@ Esta cuenta ha caducado.
 This computer
 Este ordenador
 
+This computer can only use the size with which it has started.
+Este ordenador solo puede usar el tamaño con el que ha arrancado.
+
+This computer has none that Ristux can use
+Este ordenador no tiene ninguno que Ristux pueda usar
+
 This computer has none, or there is no driver for it
 Este ordenador no tiene, o no hay controlador para ella
 
 This computer runs Ristux from memory now. Nothing has been changed on its disks.
 Este ordenador ejecuta ahora Ristux desde la memoria. No se ha cambiado nada en sus discos.
+
+This disk can only be read.
+Este disco solo se puede leer.
 
 This is not your password.
 Esta no es tu contraseña.
@@ -1005,6 +1713,18 @@ Esta es la última pregunta. Todavía no se ha escrito nada.
 This needs a port such as 8080/tcp, or a service such as http.
 Hace falta un puerto como 8080/tcp, o un servicio como http.
 
+This network is not protected as it should be. Somebody may have copied its name.
+Esta red no está protegida como debería. Puede que alguien haya copiado su nombre.
+
+This network is not there.
+Esta red no está disponible.
+
+This network wants a password.
+Esta red pide una contraseña.
+
+This network wants something that Ristux cannot do yet.
+Esta red pide algo que Ristux aún no sabe hacer.
+
 This password cannot be typed at the login.
 Esta contraseña no se puede escribir al iniciar sesión.
 
@@ -1013,6 +1733,9 @@ Esto protege tus archivos si alguien se lleva el ordenador o el disco. Varias pa
 
 This user can also change the system, with the command sudo.
 Este usuario también puede cambiar el sistema, con el comando sudo.
+
+This volume is damaged
+Este volumen está dañado
 
 Throw them away
 Descartarlos
@@ -1023,11 +1746,20 @@ jueves
 Time from the network
 Hora de la red
 
+Time is up
+Se acabó el tiempo
+
 Time zone
 Zona horaria
 
+Timer
+Temporizador
+
 Title of the window
 Título de la ventana
+
+Today
+Hoy
 
 Too small: Ristux needs {}
 Demasiado pequeño: Ristux necesita {}
@@ -1043,6 +1775,12 @@ Prueba con una ciudad más grande cercana.
 
 Try again
 Intentar de nuevo
+
+Try an English word
+Pruebe con una palabra en inglés
+
+Try an English word, or U+00E9
+Pruebe con una palabra en inglés, o U+00E9
 
 Try it here
 Pruébalo aquí
@@ -1071,6 +1809,12 @@ Escribe parte de un nombre para buscar. Allí son ahora las {}.
 Type a passphrase, or choose not to encrypt the disk.
 Escribe una frase de paso, o elige no cifrar el disco.
 
+Type a time such as 7:30
+Escriba una hora como 7:30
+
+Type minutes, or such as 1h 30m
+Escriba minutos, o algo como 1h 30m
+
 Type something
 Escribe algo
 
@@ -1086,17 +1830,53 @@ Escribe {} para seguir, o vuelve atrás.
 Type {} to install on this disk
 Escribe {} para instalar en este disco
 
+Type {} to show that you mean it
+Escriba {} para confirmarlo
+
+Typography
+Tipografía
+
 USB device {}
 Dispositivo USB {}
 
+Unknown
+Desconocido
+
 Unlock
 Desbloquear
+
+Unlock {}
+Desbloquear {}
+
+Unlock…
+Desbloquear…
+
+Unpack all
+Extraer todo
+
+Unpack the chosen…
+Extraer lo elegido…
+
+Unpack {}
+Extraer {}
+
+Until
+Hasta
+
+Up
+Subir
 
 Update
 Actualizar
 
 Updates
 Actualizaciones
+
+Updates…
+Actualizaciones…
+
+Usage
+Uso
 
 Use
 Usar
@@ -1140,20 +1920,50 @@ Usa {}, y conserva lo demás. {}
 Volume
 Volumen
 
+Warnings
+Avisos
+
+Web browser
+Navegador web
+
 Wednesday
 miércoles
+
+Week
+Semana
 
 Welcome to Ristux
 Te damos la bienvenida a Ristux
 
+What cannot be saved will be lost. A copy before is a good idea.
+Lo que no se pueda salvar se perderá. Conviene hacer antes una copia.
+
+What chooses a window
+Qué elige una ventana
+
 What is in the file will be gone.
 Lo que hay en el archivo se perderá.
+
+What is it?
+¿Qué es?
+
+What only it has needed goes, too. Your files stay.
+Lo que solo hacía falta para ello también se quita. Sus archivos se quedan.
 
 What should come first?
 ¿Qué debe salir primero?
 
+What takes the room
+Qué ocupa el espacio
+
 What was on the disk before is still there.
 Lo que había antes en el disco sigue ahí.
+
+What you add is here then
+Lo que añada aparecerá aquí
+
+When does it begin?
+¿Cuándo empieza?
 
 When nobody is there, after this time. 0 is for never.
 Si no hay nadie, tras este tiempo. 0 es para nunca.
@@ -1164,6 +1974,15 @@ Where are you?
 Where should Ristux go?
 ¿Dónde instalar Ristux?
 
+Where to?
+¿Dónde?
+
+Where?
+¿Dónde?
+
+Which directory?
+¿Qué directorio?
+
 Which keyboard do you have?
 ¿Qué teclado tienes?
 
@@ -1172,6 +1991,9 @@ Quien tenga el disco puede leer todos los archivos.
 
 Who will use this computer?
 ¿Quién va a usar este ordenador?
+
+Wi-Fi
+Wifi
 
 Windows
 Ventanas
@@ -1182,14 +2004,38 @@ Ventanas, un panel y un ratón.
 With files of their own
 Con sus propios archivos
 
+With the pointer, the window below it gets the keys without a click.
+Con el puntero, la ventana que está debajo recibe las teclas sin hacer clic.
+
+With windows
+Con ventanas
+
+Without a time, it is all of the day.
+Sin hora, dura todo el día.
+
+Workspace {}
+Espacio de trabajo {}
+
 Workspaces
 Espacios de trabajo
+
+World
+Mundo
+
+Write an image
+Escribir una imagen
+
+Write an image to {}
+Escribir una imagen en {}
 
 Write over `{}`?
 ¿Escribir encima de «{}»?
 
 Write over it
 Escribir encima
+
+Year
+Año
 
 Yes. Do not forget the passphrase.
 Sí. No olvides la frase de paso.
@@ -1265,6 +2111,9 @@ datos de Windows
 
 for example: @ # - _ / \ | ~ ñ
 por ejemplo: @ # - _ / \ | ~ ñ
+
+no partitions
+sin particiones
 
 no program opens files of the kind {}
 ningún programa abre archivos del tipo {}
@@ -1386,8 +2235,17 @@ no tienes papelera
 {} ended with {}
 {} terminó con {}
 
+{} events were added
+Se han añadido {} eventos
+
 {} files
 {} archivos
+
+{} files or directories
+{} archivos o directorios
+
+{} files, {}
+{} archivos, {}
 
 {} h {} min
 {} h {} min
@@ -1422,17 +2280,35 @@ no tienes papelera
 {} items
 {} elementos
 
+{} messages
+{} mensajes
+
+{} min
+{} min
+
+{} more
+{} más
+
 {} of {}
 {} de {}
 
 {} of {} GiB in use
 {} de {} GiB en uso
 
+{} of {} used
+{} de {} ocupados
+
 {} on {}
 {} en {}
 
+{} processes
+{} procesos
+
 {} that are free
 {} que están libres
+
+{} that nothing uses
+{} que nadie usa
 
 {} was pulled out
 {} se ha quitado
@@ -1454,6 +2330,9 @@ no tienes papelera
 
 {}: no driver yet
 {}: aún sin controlador
+
+{}: {}
+{}: {}
 
 {}{} is no number
 {}{} no es un número

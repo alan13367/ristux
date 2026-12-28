@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Messages
+Name[es]=Mensajes
+Comment=What services and the kernel have said
+Comment[es]=Lo que dicen los servicios y el núcleo
+Exec=/bin/logs
+Icon=file-text
+Keywords=log;journal;error;kernel;registro;núcleo;

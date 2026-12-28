@@ -38,8 +38,7 @@ Each line only knows the one below it. The kernel knows nothing about windows.
   - The memory of the card is never mapped into a program. So the kernel can take the screen away
     at any time without asking, and a desktop that hangs cannot keep anybody from a terminal.
   - Reading that memory is very slow. A program with a copy of its own does not have to.
-  - The driver for Intel gets the same calls, with more modes and real page flips. The compositor
-    does not change.
+  - A driver for a graphics chip adds more modes behind the same calls. Real page flips are missing.
   - Compositors in Rust from elsewhere use these calls, too.
   - `/dev/fb0` would be less work, but none of this is possible with it.
 - **Virtual consoles as on Linux.** `/dev/tty1` to `tty6` are terminals, and the desktop is on
@@ -121,7 +120,7 @@ Each line only knows the one below it. The kernel knows nothing about windows.
   message is not lost when several come at once. `notify-send` works as on other systems, where it
   uses D-Bus, which Ristux does not have. Programs in a terminal use the sequences `OSC 9` and
   `OSC 777`, which also work over SSH. They are shown when the window is not in front.
-- **No program can see the screen.** For a picture of it, the compositor draws everything once more
+- **No program can see the screen,** unless the user [allows it](#programs-that-use-the-desktop). For a picture of it, the compositor draws everything once more
   without the pointer, and gives that to `/bin/screenshot`, which it starts itself when the user
   presses the key. The picture is in memory that only this program gets. While the screen is locked,
   the key does nothing.
@@ -191,7 +190,23 @@ Each one works alone, has its tests, and leaves a system that can be used.
      with the browser, which is Firefox for Linux. Without one, the address appears with a QR code for
      the camera of a phone: in a window on the desktop, and as text in a terminal without one.
      This is how programs log in, such as `yawl`.
-   *Check:* `scripts/quick_fixture.sh shell`, `settings`, `writing`, `screenshots`, and `music`, and the panels in `desktop_check`.
+   - `disks`: partitions, formats, passphrases, checks, and images of disks. It asks `volumes` what is there and
+     lets `parted`, `mkfs`, `cryptsetup`, and `dd` do the work, as the settings do. Whoever erases a disk has to
+     type its name first. What the system runs from cannot be changed.
+   - `system-monitor`: processes, how busy the computer is, and the services of `systemctl`.
+   - `logs`: the messages of all services and of the kernel, with a search.
+   - `clocks`: alarms, timers, a stopwatch, and the time in other places.
+   - `calendar`: a month and its events, in a file with the format of all calendars (iCalendar). What Ristux does
+     not know in a file of others stays in it.
+   - `notes`: each one is a Markdown file in `~/Notes`, and saves itself.
+   - `archives`: looks into archives and unpacks them with `tar` and `unzip`, and makes new ones.
+   - `characters`: signs that no keyboard has.
+   - `disk-usage`: which directories take the room.
+   - `software`: finds, adds, and removes programs for Linux with `linux`, and lists the packages of the system.
+   - **The panel rings** and tells ten minutes before an event begins, so no other program has to run for it. It
+     looks at `alarms` and `calendar.ics` in `~/.local/share/ristux`. Nothing rings while nobody is logged in,
+     while the computer is off, or when all panels are hidden.
+   *Check:* `scripts/quick_fixture.sh shell`, `settings`, `apps`, `writing`, `screenshots`, and `music`, and the panels in `desktop_check`.
 6. **The way in.** Done: a login with windows, the desktop while trying the system from a stick, and
    the question of the installer what comes first.
    *Check:* `scripts/quick_fixture.sh window`, and `scripts/check_install.py uefi` and `cancel`.
@@ -225,6 +240,40 @@ Each one works alone, has its tests, and leaves a system that can be used.
   Super alone still opens the launcher.
   *Check:* `scripts/quick_fixture.sh spaces`.
 
+## The look
+
+- **Shadows and round corners** belong to the compositor, so all windows have them, also those for Linux
+  that let the desktop draw their frame. A shadow is one small picture whose middle row and column repeat.
+  So it costs only the pixels around the window, and nothing for its size.
+  The shadow of the active window is larger. A thin line at the edge separates dark windows on dark ones.
+- **Windows that touch the edges of the screen have neither,** and `shadows` and `rounding` in the settings turn them off.
+- **The background** has two soft lights over its colors, one of them in the accent color. They are
+  drawn once, and `lights = no` leaves the plain colors.
+- **More choices in the settings:** the side of the buttons in titles, whether a click or the pointer chooses a window,
+  the speed and size of the pointer, the mouse for left-handed people, and the date in the panel.
+
+## Programs that use the desktop
+
+`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY-control` is a socket with lines of text, for `screen` and what else
+wants to see or use the desktop for the user. `programs/desktop/src/control.rs` has the requests.
+[agents.md](agents.md#7-the-desktop-for-models) says what it is for and who may use it.
+
+- Programs describe themselves with a small protocol of our own (`programs/window/describer.xml`): the compositor
+  asks a window, and the program answers with one line for each thing. The toolkit does it for all of ours.
+  A button is `chosen` if it has the color for that or a check mark, and one that has only an icon gets
+  its name from `Element::label`. A screen reader could use the same.
+- `screen-asker` asks the user, and `assistant` shows the steps of a model. Only the desktop can start them,
+  because they are above all windows.
+  *Check:* `scripts/quick_fixture.sh screen-use`.
+
+## Wi-Fi
+
+- **The panel shows how strong the network is,** and a click opens the page in the settings.
+- **The page lists the networks,** joins them, forgets them, and turns the radio off. The service `wifi` does the
+  work and keeps the passwords. Everybody at the computer may ask it, so no password of the user is needed.
+  [drivers.md](drivers.md) has the chip and its limits.
+  *Check:* `scripts/quick_fixture.sh wifi`.
+
 ## Languages
 
 The desktop and the installer speak English, German, Spanish, and French.
@@ -240,19 +289,29 @@ The desktop and the installer speak English, German, Spanish, and French.
   sets it, and so does the installer. Logins in terminals and through SSH get it as `LANG`.
 - **Commands speak English,** because scripts and agents read what they say.
 
+## The size of the screen
+
+- **The settings offer what the screen can do,** which the desktop tells every program with `wl_output`.
+- **A new size is a trial at first,** because it can leave the user without a picture. The settings write it
+  as `try` and ask. Without an answer in 15 seconds they take it back, and if they cannot, the desktop
+  goes back after 20. A trial never counts at the start of a session.
+- **Each user has a size,** as `size` in `[screen]`. Without one, the screen stays as it is.
+- **Text does not grow with it.** On a large screen with many pixels, the size of the text in the settings
+  makes everything larger.
+
 ## What is missing
 
-- **Until there is a driver for the display:** one resolution, chosen by the firmware, one monitor, and
-  moving pictures can tear.
-- **Programs:** an own player for videos, and music in Opus. Firefox plays both.
+- **The screen:** one monitor, and moving pictures can tear. Its size can only be changed with the chips in
+  [drivers.md](drivers.md#sizes-of-the-screen).
+- **Programs:** an own player for videos, and music in Opus. Firefox plays both, and shows PDF files. There is no
+  program for backups or for recording sound; `rsync` and `arecord` do it in a terminal.
 - **For programs for Linux:** microphones, scaling, input methods, and
   windows of X11.
 - **Typing** Chinese, Japanese, and Korean takes input methods. Text from right to left is not laid
   out yet.
 - **Languages:** Firefox stays in English until one adds its language in its own settings.
-- **Accessibility:** a screen reader.
-- **Customising:** panels at the left and right side, parts of panels from others, and the look of the frames
-  of windows.
+- **Accessibility:** a screen reader. What windows show can be asked already.
+- **Customising:** panels at the left and right side, and parts of panels from others.
 - A picture of what is pulled.
 
 The CPU draws everything, because every PC, virtual machine, and rescue system can do that, because QEMU

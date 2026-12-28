@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Disk usage
+Name[es]=Uso del disco
+Comment=What takes the room
+Comment[es]=Qué ocupa el espacio
+Exec=/bin/disk-usage %f
+Icon=chart-pie
+Keywords=space;size;full;large;espacio;tamaño;lleno;

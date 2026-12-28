@@ -12,6 +12,7 @@ use ristux_shell::{
     applications::{self, Application},
     ask, complain,
     notices::Notice,
+    reminders::Reminders,
     start,
     status::{self, Load, Network, Time, Volume, day_name, month, month_name, short},
 };
@@ -57,9 +58,15 @@ enum Message {
     Level(f32),
     Louder(i32),
     Mute,
+    /// Opens the settings for it.
+    Network,
     Ask(Wish),
     /// Sticks came, went, or were opened.
     Sticks,
+    /// Somebody has changed alarms or events.
+    Reminders,
+    /// Opens the calendar for the day.
+    Agenda(i32),
 }
 
 struct Panel {
@@ -77,6 +84,7 @@ struct Panel {
     /// What the calendar shows.
     shown: (i32, i32),
     network: Network,
+    has_radio: bool,
     volume: Option<Volume>,
     /// When the message about updates that was shown last is from.
     reminded: Option<SystemTime>,
@@ -84,6 +92,7 @@ struct Panel {
     watch: Option<Watch>,
     /// Nothing until it has said something.
     sticks: Option<Vec<Stick>>,
+    reminders: Reminders,
 }
 
 fn panel_place(settings: &Desktop, number: usize, screen: (i32, i32), has_menu: bool) -> Place {
@@ -148,10 +157,12 @@ impl Panel {
             time,
             shown: (time.year, time.month),
             network: Network::read(),
+            has_radio: ristux_wifi::ask::is_there(),
             volume: Volume::read(),
             reminded: None,
             watch: None,
             sticks: None,
+            reminders: Reminders::new(),
         }
     }
 
@@ -189,6 +200,18 @@ impl Panel {
         };
         if let Err(error) = notice.send() {
             complain("panel", &error);
+        }
+    }
+
+    /// Rings, and tells what begins soon. The others do not do it again.
+    fn ring(&mut self) {
+        if !self.is_first() {
+            return;
+        }
+        for notice in self.reminders.look() {
+            if let Err(error) = notice.send() {
+                complain("panel", &error);
+            }
         }
     }
 
@@ -286,6 +309,7 @@ impl Panel {
             .padding(3, 3)
             .radius(9)
             .name(id)
+            .label(self.program(id).map_or(id, |app| &*app.name))
             .on_click(Message::Program(id.into()))
             .on_second_click({
                 let id = id.to_string();
@@ -311,6 +335,7 @@ impl Panel {
                 .size(22, 22)
                 .radius(6)
                 .name(&format!("workspace-{}", it.name))
+                .label(tr!("Workspace {}", it.name))
                 .on_click(Message::Workspace(index))
                 .on_wheel(Message::Along);
             match it.is_active {
@@ -341,6 +366,7 @@ impl Panel {
         let name = short(month_name(self.time.month));
         let date = format!("{day} {} {name}", self.time.day);
         let clock = match self.look().height {
+            _ if !settings.has_date => column([title(clock)]),
             40.. => column([
                 title(clock).text_size(13.0),
                 text(date).text_size(11.0).paint(Paint::Dim),
@@ -379,6 +405,7 @@ impl Panel {
                 .width(Length::Fixed(44))
                 .height(Length::Fill)
                 .radius(9)
+                .label(tr!("Programs"))
                 .on_click(Message::Launcher),
             Part::Programs => self.programs(),
             Part::Title => {
@@ -391,20 +418,19 @@ impl Panel {
             Part::Processor => share("cpu", self.load.share),
             Part::Memory => share("memory-stick", self.memory),
             Part::Network => {
-                let network = match self.network.is_online {
-                    true => "ethernet-port",
-                    false => "globe",
+                let network = match (self.network.is_online, self.network.is_wireless) {
+                    (true, true) => "wifi",
+                    (true, false) => "ethernet-port",
+                    (false, _) if self.has_radio => "wifi-off",
+                    (false, _) => "globe",
                 };
-                row([icon(network, 18)])
-                    .centered()
-                    .width(Length::Fixed(30))
-                    .height(Length::Fill)
-                    .off(!self.network.is_online)
+                small(network, Message::Network).label(tr!("Network"))
             }
             Part::Sound => small(self.volume?.icon(), Message::Toggle(Menu::Sound))
+                .label(tr!("Sound"))
                 .on_wheel(|by| Message::Louder(-by)),
             Part::Clock => self.clock(),
-            Part::Power => small("power", Message::Toggle(Menu::Power)),
+            Part::Power => small("power", Message::Toggle(Menu::Power)).label(tr!("End the session")),
         })
     }
 
@@ -447,6 +473,10 @@ impl Panel {
                     false => cell(label),
                 };
                 let cell = row([cell]).size(38, 32).radius(8);
+                let cell = match is_there {
+                    true => cell.on_click(Message::Agenda(day)),
+                    false => cell,
+                };
                 if is_today {
                     cell.fill(Paint::Accent)
                 } else {
@@ -593,11 +623,20 @@ impl Program for Panel {
                     self.memory = status::used_memory();
                 }
                 self.remind();
+                self.ring();
                 if self.watch.is_none() && self.is_first() {
                     self.watch = Watch::new().ok();
                 }
             }
             Message::Sticks => self.look_at_sticks(),
+            Message::Reminders => self.reminders.read(),
+            Message::Agenda(day) => {
+                self.set_menu(None, window);
+                let day = format!("{}-{}-{day}", self.shown.0, self.shown.1 + 1);
+                if let Err(error) = start::start(&["/bin/calendar".into(), day], None) {
+                    complain("panel", &error);
+                }
+            }
             Message::Toggle(menu) => {
                 let menu = Some(menu).filter(|menu| self.menu != Some(*menu));
                 self.set_menu(menu, window);
@@ -612,6 +651,12 @@ impl Program for Panel {
                 self.set_volume(|volume| volume.level += steps as f32 * 0.05);
             }
             Message::Mute => self.set_volume(|volume| volume.is_muted ^= true),
+            Message::Network => {
+                let page = if self.has_radio { "wifi" } else { "network" };
+                if let Err(error) = start::start(&["/bin/settings", page].map(String::from), None) {
+                    complain("panel", &error);
+                }
+            }
             Message::Ask(wish) => {
                 self.set_menu(None, window);
                 if let Err(error) = ask(wish) {
@@ -630,10 +675,9 @@ impl Program for Panel {
     }
 
     fn files(&self) -> Vec<(BorrowedFd<'_>, Message)> {
-        let watch = self.watch.iter();
-        watch
-            .map(|watch| (watch.as_fd(), Message::Sticks))
-            .collect()
+        let watch = self.watch.iter().map(|watch| (watch.as_fd(), Message::Sticks));
+        let changes = self.reminders.file().filter(|_| self.is_first());
+        watch.chain(changes.map(|file| (file, Message::Reminders))).collect()
     }
 
     fn timer(&self) -> Option<(Duration, Message)> {
@@ -643,6 +687,7 @@ impl Program for Panel {
             // The network is looked at more often than the clock changes.
             false => (60 - self.time.second.clamp(0, 59) as u64).min(10),
         };
+        let seconds = if self.is_first() { self.reminders.pause(seconds) } else { seconds };
         Some((Duration::from_secs(seconds), Message::Tick))
     }
 

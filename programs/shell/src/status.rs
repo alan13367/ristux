@@ -71,11 +71,24 @@ impl Time {
     /// The time some seconds after the start of 1970.
     pub fn at(time: i64) -> Self {
         // SAFETY: the call gets a place for what it writes, and zeros are a time.
-        let parts = unsafe {
+        Self::of(unsafe {
             let mut parts = std::mem::zeroed();
             libc::localtime_r(&time, &mut parts);
             parts
-        };
+        })
+    }
+
+    /// The same without the time zone of the user.
+    pub fn at_greenwich(time: i64) -> Self {
+        // SAFETY: as above.
+        Self::of(unsafe {
+            let mut parts = std::mem::zeroed();
+            libc::gmtime_r(&time, &mut parts);
+            parts
+        })
+    }
+
+    fn of(parts: libc::tm) -> Self {
         Self {
             year: parts.tm_year + 1900,
             month: parts.tm_mon,
@@ -176,6 +189,8 @@ pub struct Network {
     pub address: Option<(String, String)>,
     /// There is a way to other networks.
     pub is_online: bool,
+    /// That way has no cable.
+    pub is_wireless: bool,
 }
 
 impl Network {
@@ -197,7 +212,12 @@ impl Network {
                 let name = find("Interface").unwrap_or_default();
                 network.address = Some((name.into(), address.into()));
             }
-            network.is_online |= find("Default Gateway").is_some();
+            if find("Default Gateway").is_some() {
+                let is_wireless = find("Interface").is_some_and(|it| it.starts_with("wlan"));
+                // A cable is used first.
+                network.is_wireless = is_wireless && (network.is_wireless || !network.is_online);
+                network.is_online = true;
+            }
         }
         network
     }

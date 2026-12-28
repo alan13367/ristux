@@ -211,6 +211,10 @@ case "$SCENARIO" in
       "__expect ready 5" "__wait 2"
       "__sendkey ctrl-alt-f8" "__wait 2" "__text y"
       "guess1" "__wait 3" "guess2" "__wait 3" "guess3"
+      "__expect ready 6" "__wait 2"
+      "__sendkey ctrl-alt-f8" "__wait 2" "__text y" "secret"
+      "__expect ready 7" "__wait 2"
+      "__sendkey ctrl-alt-f8" "__wait 2" "__text  " "__wait 1" "__text  " "__wait 1" "__text y" "secret"
       "__expect requests.sh: " "__prompt"
     )
     EXPECTS=("requests.sh: [0-9]* passed, 0 failed$")
@@ -331,6 +335,8 @@ case "$SCENARIO" in
     ;;
   input)
     # The keyboard and the mouse of an old PC.
+    # The check waits eight seconds for keys, so four of them may not take longer.
+    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
     COMMANDS=(
       "input_check"
       "__expect input_check: "
@@ -358,6 +364,8 @@ case "$SCENARIO" in
     ;;
   usb)
     # A keyboard and a mouse behind a hub, and a tablet, which come and go.
+    # The check waits eight seconds for keys, so four of them may not take longer.
+    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
     COMMANDS=(
       "input_check"
       "__expect input_check: "
@@ -576,6 +584,17 @@ case "$SCENARIO" in
     # Encrypted disks, one of them made by Linux.
     COMMANDS=("encryption_check vdb vdc" "__expect encryption_check: " "__prompt")
     EXPECTS=("^encryption_check: [0-9]* passed, 0 failed$")
+    ;;
+  apps)
+    # The programs of the desktop that have no scenario of their own, and alarms that ring.
+    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.6}"
+    TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-240}"
+    COMMANDS=(
+      "touch /tmp/said; chmod 666 /tmp/said; tail -f /tmp/said &"
+      "seat -f alice" "__wait 4"
+      "__sendkey ctrl-alt-t" "__wait 2" "apps_check >> /tmp/said 2>&1" "__expect apps.sh: "
+    )
+    EXPECTS=("^apps.sh: [0-9]* passed, 0 failed$")
     ;;
   automount)
     # Sticks that open by themselves, are ejected, and are pulled out.
@@ -1012,6 +1031,8 @@ case "$SCENARIO" in
       "c=/home/alice/.config/ristux; mkdir -p \$c; cd \$c"
       "echo '[shortcuts]' > desktop.conf; echo 'super+e = run echo mine >> /tmp/said' >> desktop.conf"
       "echo 'super+q = none' >> desktop.conf; echo '[keyboard]' >> desktop.conf; echo 'sticky = yes' >> desktop.conf"
+      # Every date has another width, and moves what is beside it in the panel.
+      "echo '[clock]' >> desktop.conf; echo 'date = no' >> desktop.conf"
       "chown -R alice:alice /home/alice/.config; cd; seat -f alice" "__wait 4"
       "__sendkey ctrl-alt-t" "__wait 2" "/tmp/s alone" "__expect alone: 26 90"
       # The first window has the left side, and the others are on the right.
@@ -1027,7 +1048,7 @@ case "$SCENARIO" in
       "__sendkey ctrl-alt-right" "__wait 1" "/tmp/s nobody" "__sendkey meta_l-pgup" "__wait 1"
       "/tmp/s back" "__expect back: 9 54"
       # The panel shows them, too.
-      "__monitor mouse_move -640 -400" "__monitor mouse_move 530 389" "__monitor mouse_move 530 389"
+      "__monitor mouse_move -640 -400" "__monitor mouse_move 536 389" "__monitor mouse_move 537 389"
       "__click 1 1" "__wait 1" "/tmp/s nobody" "__sendkey ctrl-alt-left" "__wait 1"
       # Without sharing, all have the size back that they had.
       "__sendkey meta_l-t" "__wait 1" "/tmp/s own" "__expect own: 26 90"
@@ -1176,23 +1197,23 @@ case "$SCENARIO" in
       "echo first1 > /tmp/p; echo first1 >> /tmp/p; passwd alice < /tmp/p" "__expect password updated" "__prompt"
       # Users: one more, who is an administrator. A wrong password does nothing.
       "seat -f alice /bin/desktop /bin/settings users" "__wait 5"
-      "__monitor mouse_move 340 -127" "__wait 0.3" "__click 1 1" "__wait 1"
+      "__monitor mouse_move 360 -169" "__wait 0.3" "__click 1 1" "__wait 1"
       "__text bob" "__sendkey tab" "__text second2" "__sendkey tab" "__text second2"
       "__sendkey tab" "__sendkey spc" "__sendkey tab" "__sendkey ret" "__wait 2"
       "wrong" "__wait 4" "first1" "__wait 5" "__sendkey ctrl-alt-backspace" "__prompt"
       # The network: an address by hand.
       "seat -f alice /bin/desktop /bin/settings network" "__wait 5"
-      "__monitor mouse_move 325 -189" "__wait 0.3" "__click 1 1" "__wait 1"
+      "__monitor mouse_move 345 -231" "__wait 0.3" "__click 1 1" "__wait 1"
       "__sendkey ctrl-a" "__text 10.0.2.77" "__sendkey tab" "__sendkey tab" "__sendkey tab" "__sendkey ret"
       "__wait 2" "first1" "__wait 6" "__sendkey ctrl-alt-backspace" "__prompt"
       # A new shortcut.
       "seat -f alice /bin/desktop /bin/settings shortcuts" "__wait 5"
-      "__monitor mouse_move -84 -157" "__wait 0.3" "__click 1 1" "__wait 0.5"
+      "__monitor mouse_move -88 -199" "__wait 0.3" "__click 1 1" "__wait 0.5"
       "__text super+e" "__sendkey tab" "__text files" "__sendkey ret" "__wait 1"
       "__sendkey ctrl-alt-backspace" "__prompt"
       # The keyboard: another layout, which applies at once.
       "seat -f alice /bin/desktop /bin/settings keyboard" "__wait 5"
-      "__monitor mouse_move 60 249" "__wait 0.3" "__click 1 1" "__wait 1"
+      "__monitor mouse_move 60 207" "__wait 0.3" "__click 1 1" "__wait 1"
       "__sendkey ctrl-alt-backspace" "__prompt" "settings nowhere" "__expect usage: settings"
       'echo "groups: $(id -Gn bob)"; ls -ld /home/bob'
       "su bob -c 'echo I am \$(id -un)' < /dev/null"
@@ -1223,7 +1244,7 @@ case "$SCENARIO" in
       "seat -f alice" "__wait 4"
       # The launcher finds the settings, whose button makes everything light.
       "__sendkey meta_l" "__wait 1" "settings" "__wait 2"
-      "__monitor mouse_move 336 -212" "__click 1 1" "__wait 1" "__sendkey alt-f4" "__wait 0.5"
+      "__monitor mouse_move 356 -254" "__click 1 1" "__wait 1" "__sendkey alt-f4" "__wait 0.5"
       "__sendkey meta_l" "__wait 1" "terminal" "__wait 2"
       'echo "here is $(id -un)" >> /tmp/said' "__expect here is alice"
       "cat .config/ristux/desktop.conf >> /tmp/said" "__expect style = light"
@@ -1243,7 +1264,7 @@ case "$SCENARIO" in
       "locker() { pgrep -cf greeter.--lock; }; running() { echo \$1: \$(pgrep -cx notices) >> /tmp/said; }"
       "(sleep 2; pkill -9 greeter; sleep 2; echo locked: \$(locker) >> /tmp/said) &"
       "__sendkey meta_l-l" "__wait 1" "__sendkey ctrl-alt-backspace" "__sendkey ctrl-alt-t" "__sendkey meta_l"
-      "__expect locked: 1" "echo secret >> /tmp/said" "__wait 3" "first1" "__wait 2"
+      "__expect locked: 1" "echo secret >> /tmp/said" "__wait 5" "first1" "__wait 4"
       "echo open: \$(locker) \$(pgrep -cx terminal) >> /tmp/said" "__expect open: 0 1"
       # Messages have a program only while they can be seen, also after one that crashed.
       "running before" "__expect before: 0"

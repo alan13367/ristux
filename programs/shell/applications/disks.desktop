@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Disks
+Name[es]=Discos
+Comment=Partitions, formats, and images of disks
+Comment[es]=Particiones, formatos e imágenes de discos
+Exec=/bin/disks
+Icon=hard-drive
+Keywords=partition;format;usb;stick;erase;encrypt;mount;partición;formatear;borrar;cifrar;

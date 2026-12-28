@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Clocks
+Name[es]=Relojes
+Comment=Alarms, timer, stopwatch, and world time
+Comment[es]=Alarmas, temporizador, cronómetro y hora mundial
+Exec=/bin/clocks
+Icon=clock
+Keywords=alarm;timer;stopwatch;world;alarma;temporizador;cronómetro;

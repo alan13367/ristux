@@ -8,25 +8,41 @@
 mod keyboards;
 mod pages;
 mod shortcuts;
+mod sizes;
 mod system;
+mod wifi;
 
 use ristux_language::{LANGUAGES, later, tr, translate};
-use std::{os::fd::BorrowedFd, path::Path, time::Duration};
+use std::{
+    os::fd::BorrowedFd,
+    path::Path,
+    rc::Rc,
+    time::Duration,
+};
 
 use ristux_shell::{
-    complain, start,
+    asking::Answer,
+    choosing::{Chooser, What},
+    complain,
+    parts::{choices, entry, fact, group, problem, setting, split},
+    start,
     status::{self, Volume},
 };
 use ristux_toolkit::{
     Align, Element, Length, Program, button, column,
-    drawing::families::{self, Family},
-    field, icon, keys, layers, line, row, run, scroll,
+    drawing::{
+        families::{self, Family},
+        logo,
+        paint::Picture,
+    },
+    field, icon, picture, row, run, scroll,
     settings::{
         self, Background, Desktop, Settings, Side, color, color_name,
+        identity,
         panels::{self, Part, SECTIONS},
     },
     slider, space, switch, text,
-    theme::{Paint, brightness},
+    theme::{Paint, sign_on},
     title,
     window::{Key, Options, Window},
 };
@@ -37,6 +53,7 @@ use shortcuts::Edit;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Page {
     Look,
+    Screen,
     Panel,
     Windows,
     Shortcuts,
@@ -46,6 +63,7 @@ enum Page {
     Terminal,
     Sound,
     Network,
+    Wifi,
     Firewall,
     Users,
     Time,
@@ -53,8 +71,9 @@ enum Page {
     About,
 }
 
-const PAGES: [(Page, &str, &str); 15] = [
+const PAGES: [(Page, &str, &str); 17] = [
     (Page::Look, "palette", later!("Appearance")),
+    (Page::Screen, "monitor", later!("Screen")),
     (Page::Panel, "panel-bottom", later!("Panel and clock")),
     (Page::Windows, "app-window", later!("Windows")),
     (Page::Shortcuts, "command", later!("Shortcuts")),
@@ -64,6 +83,7 @@ const PAGES: [(Page, &str, &str); 15] = [
     (Page::Terminal, "square-terminal", later!("Terminal")),
     (Page::Sound, "volume-2", later!("Sound")),
     (Page::Network, "ethernet-port", later!("Network")),
+    (Page::Wifi, "wifi", later!("Wi-Fi")),
     (Page::Firewall, "shield", later!("Firewall")),
     (Page::Users, "users", later!("Users")),
     (Page::Time, "clock", later!("Date and time")),
@@ -72,8 +92,9 @@ const PAGES: [(Page, &str, &str); 15] = [
 ];
 
 /// For `settings PAGE`.
-const NAMES: [(&str, Page); 15] = [
+const NAMES: [(&str, Page); 17] = [
     ("appearance", Page::Look),
+    ("screen", Page::Screen),
     ("panel", Page::Panel),
     ("windows", Page::Windows),
     ("shortcuts", Page::Shortcuts),
@@ -83,6 +104,7 @@ const NAMES: [(&str, Page); 15] = [
     ("terminal", Page::Terminal),
     ("sound", Page::Sound),
     ("network", Page::Network),
+    ("wifi", Page::Wifi),
     ("firewall", Page::Firewall),
     ("users", Page::Users),
     ("time", Page::Time),
@@ -104,11 +126,20 @@ const PARTS: [(Part, &str); 10] = [
     (Part::Power, later!("Turn off")),
 ];
 
-const ACCENTS: [u32; 8] = [
-    0x4c_8d_ff, 0x8b_6c_ff, 0xe0_5c_a8, 0xe5_55_61, 0xf0_8a_3c, 0xd9_b0_2f, 0x3f_b9_6b, 0x2f_b5_b5,
+const ACCENTS: [u32; 9] = [
+    identity::EMBER,
+    identity::PATINA,
+    0x4c_8d_ff,
+    0x8b_6c_ff,
+    0xe0_5c_a8,
+    0xe5_55_61,
+    0xd9_b0_2f,
+    0x3f_b9_6b,
+    0x2f_b5_b5,
 ];
 
-const BACKGROUNDS: [(u32, u32); 8] = [
+const BACKGROUNDS: [(u32, u32); 9] = [
+    (identity::VERDIGRIS, identity::DEEP),
     (0x2b_3a_55, 0x15_1b_29),
     (0x1f_4e_5f, 0x0b_1d_26),
     (0x4a_2f_6b, 0x17_10_2a),
@@ -131,10 +162,15 @@ enum Message {
     Typed(String),
     Shortcut(shortcuts::Edit),
     UsePicture,
+    /// Opens the window with files, and takes what was chosen there.
+    ChoosePicture,
+    Chosen,
     Level(f32),
     Mute,
     Edit,
     Computer(Wish),
+    Wifi(wifi::Wish),
+    Size(sizes::Change),
     /// Some time has passed, and what is shown may be old.
     Later,
 }
@@ -148,65 +184,22 @@ struct Preferences {
     /// What the user types, which is only used when it makes sense.
     accent: String,
     picture: String,
+    /// While the user chooses a picture.
+    chooser: Option<Chooser>,
     /// What is typed to try the keyboard.
     typed: String,
     shortcuts: shortcuts::Shortcuts,
     volume: Option<Volume>,
     computer: Computer,
+    sizes: sizes::Sizes,
+    wifi: wifi::Wifi,
+    /// Of the system, for the page about the computer.
+    logo: Rc<Picture>,
     problem: Option<String>,
 }
 
 fn yes_or_no(is_on: bool) -> String {
     if is_on { "yes" } else { "no" }.into()
-}
-
-/// A line with a name on the left and something to change it on the right.
-fn setting(name: &str, comment: &str, control: Element<Message>) -> Element<Message> {
-    let mut names = vec![text(name)];
-    if !comment.is_empty() {
-        names.push(text(comment).text_size(12.0).paint(Paint::Dim).wrapped());
-    }
-    row([column(names).wide(), control])
-        .gap(20)
-        .wide()
-        .padding(12, 16)
-}
-
-fn group(settings: impl IntoIterator<Item = Element<Message>>) -> Element<Message> {
-    let mut parts = Vec::new();
-    for setting in settings {
-        if !parts.is_empty() {
-            parts.push(line());
-        }
-        parts.push(setting);
-    }
-    column(parts)
-        .wide()
-        .radius(10)
-        .fill(Paint::Raised)
-        .border(Paint::Border)
-}
-
-/// Some values of which one is used.
-fn choices<const N: usize>(all: [(&str, bool, Message); N]) -> Element<Message> {
-    let parts = all.map(|(name, is_chosen, message)| {
-        let part = row([text(name)])
-            .height(Length::Fixed(28))
-            .padding(0, 14)
-            .radius(6)
-            .on_click(message);
-        if is_chosen {
-            part.fill(Paint::Chosen)
-        } else {
-            part
-        }
-    });
-    row(parts)
-        .padding(3, 3)
-        .gap(2)
-        .radius(8)
-        .fill(Paint::Field)
-        .border(Paint::Border)
 }
 
 /// Whole numbers between two others.
@@ -258,6 +251,10 @@ impl Preferences {
     fn new(page: Page) -> Self {
         let mut computer = Computer::new();
         computer.show(page);
+        let mut wifi = wifi::Wifi::new();
+        if page == Page::Wifi {
+            wifi.show();
+        }
         let families = families::families(Path::new("/usr/share/fonts"));
         Self {
             page,
@@ -266,10 +263,14 @@ impl Preferences {
             desktop: Desktop::default(),
             accent: String::new(),
             picture: String::new(),
+            chooser: None,
             typed: String::new(),
             shortcuts: shortcuts::Shortcuts::default(),
             volume: Volume::read(),
             computer,
+            sizes: sizes::Sizes::default(),
+            wifi,
+            logo: Rc::new(logo::tile(72)),
             problem: None,
         }
     }
@@ -294,17 +295,13 @@ impl Preferences {
         ]);
         let accents = ACCENTS.map(|accent| {
             let is_chosen = accent == desktop.accent;
-            let sign = if brightness(accent) > 0.62 {
-                0xff10_1318
-            } else {
-                0xffff_ffff
-            };
-            let check = icon("check", 16).paint(Paint::Own(sign));
+            let check = icon("check", 16).paint(Paint::Own(sign_on(accent)));
             row(is_chosen.then_some(check))
                 .centered()
                 .size(28, 28)
                 .radius(14)
                 .fill(Paint::Own(0xff00_0000 | accent))
+                .label(color_name(accent))
                 .on_click(Message::Accent(color_name(accent)))
         });
         let own = field(&*self.accent, "#rrggbb", Message::Accent).width(Length::Fixed(100));
@@ -328,6 +325,7 @@ impl Preferences {
                 .padding(3, 3)
                 .radius(6)
                 .border(border)
+                .label(format!("{}, {}", color_name(top), color_name(bottom)))
                 .on_click(Message::Background(top, bottom))
         });
         let picture = row([
@@ -338,10 +336,27 @@ impl Preferences {
             )
             .submit(Message::UsePicture),
             button(tr!("Use"), Message::UsePicture),
+            button(tr!("Choose…"), Message::ChoosePicture).off(self.chooser.is_some()),
         ])
         .gap(8)
         .wide();
-        let background = column([text(tr!("Background")), row(backgrounds).gap(8), picture]);
+        let has_lights = desktop.has_lights;
+        let lights = Message::Set("background", "lights", yes_or_no(!has_lights));
+        let is_picture = matches!(desktop.background, Background::Picture(_));
+        let lights = row([
+            text(tr!("Soft lights")).wide().paint(Paint::Dim),
+            switch(has_lights, lights),
+        ]);
+        let has_signs = desktop.has_signs;
+        let signs = Message::Set("background", "signs", yes_or_no(!has_signs));
+        let signs = row([
+            text(tr!("Signs from the logo")).wide().paint(Paint::Dim),
+            switch(has_signs, signs),
+        ]);
+        let extras = [lights.wide(), signs.wide()];
+        let extras = extras.into_iter().filter(|_| !is_picture);
+        let parts = [text(tr!("Background")), row(backgrounds).gap(8)];
+        let background = column(parts.into_iter().chain(extras).chain([picture]));
         let minutes = number(desktop.lock_minutes as f32, (0.0, 60.0), "min", |minutes| {
             Message::Set("lock", "minutes", format!("{minutes}"))
         });
@@ -423,6 +438,7 @@ impl Preferences {
                     "",
                     toggle("clock", "24-hours", desktop.has_24_hours),
                 ),
+                setting(tr!("Date"), "", toggle("clock", "date", desktop.has_date)),
             ]),
             group([setting(
                 tr!("Do not disturb"),
@@ -442,8 +458,35 @@ impl Preferences {
         let count = number(desktop.workspaces as f32, (1.0, 9.0), "", |count| {
             Message::Set("windows", "workspaces", format!("{count}"))
         });
+        let toggle = |name, is_on: bool| {
+            switch(is_on, Message::Set("windows", name, yes_or_no(!is_on)))
+        };
+        let set = |name, value: &str| Message::Set("windows", name, value.into());
+        let rounding = number(desktop.rounding as f32, (0.0, 24.0), "px", |rounding| {
+            Message::Set("windows", "rounding", format!("{rounding}"))
+        });
+        let is_left = desktop.has_buttons_left;
+        let buttons = choices([
+            (tr!("Left"), is_left, set("buttons", "left")),
+            (tr!("Right"), !is_left, set("buttons", "right")),
+        ]);
+        let follows = desktop.focus_follows_pointer;
+        let focus = choices([
+            (tr!("Click"), !follows, set("focus", "click")),
+            (tr!("Pointer"), follows, set("focus", "pointer")),
+        ]);
         let help = tr!("New windows share the screen. Super+T changes it for one workspace.");
         column([
+            group([
+                setting(tr!("Shadows"), "", toggle("shadows", desktop.has_shadows)),
+                setting(tr!("Round corners"), "", rounding),
+                setting(tr!("Buttons in the title"), "", buttons),
+                setting(
+                    tr!("What chooses a window"),
+                    tr!("With the pointer, the window below it gets the keys without a click."),
+                    focus,
+                ),
+            ]),
             group([
                 setting(tr!("Arrange side by side"), help, switch(is_on, tiled)),
                 setting(tr!("Space between them"), "", gap),
@@ -459,11 +502,29 @@ impl Preferences {
     fn input(&self) -> Element<Message> {
         let is_on = self.desktop.has_natural_scrolling;
         let message = Message::Set("mouse", "natural-scrolling", yes_or_no(!is_on));
-        group([setting(
-            tr!("Natural scrolling"),
-            tr!("The content follows the wheel, as on a phone"),
-            switch(is_on, message),
-        )])
+        let desktop = &self.desktop;
+        let speed = number(desktop.pointer_speed as f32, (20.0, 300.0), "%", |speed| {
+            Message::Set("mouse", "speed", format!("{speed}"))
+        });
+        let size = number(desktop.pointer_size as f32, (100.0, 400.0), "%", |size| {
+            Message::Set("mouse", "pointer-size", format!("{size}"))
+        });
+        let is_left = desktop.is_left_handed;
+        let left_handed = Message::Set("mouse", "left-handed", yes_or_no(!is_left));
+        group([
+            setting(tr!("Speed of the pointer"), "", speed),
+            setting(tr!("Size of the pointer"), "", size),
+            setting(
+                tr!("Natural scrolling"),
+                tr!("The content follows the wheel, as on a phone"),
+                switch(is_on, message),
+            ),
+            setting(
+                tr!("Left-handed"),
+                tr!("The left and the right button change places"),
+                switch(is_left, left_handed),
+            ),
+        ])
     }
 
     fn keyboard(&self) -> Element<Message> {
@@ -576,13 +637,15 @@ impl Preferences {
     }
 
     fn about(&self) -> Element<Message> {
-        group(status::facts().into_iter().map(|(name, value)| {
-            let value = text(value).paint(Paint::Dim).wrapped().along(Align::End);
-            row([text(name).width(Length::Fixed(110)), value.wide()])
-                .gap(16)
-                .wide()
-                .padding(12, 16)
-        }))
+        let about = tr!("A system for people and their agents");
+        let name = column([
+            title("Ristux").text_size(26.0),
+            text(about).paint(Paint::Dim),
+        ]);
+        let head = row([picture(Rc::clone(&self.logo)), name.gap(4)]).gap(18);
+        let facts = status::facts().into_iter();
+        let facts = group(facts.map(|(name, value)| fact(name, value)));
+        column([head.padding(8, 8), facts]).gap(16).wide()
     }
 }
 
@@ -590,38 +653,18 @@ impl Program for Preferences {
     type Message = Message;
 
     fn view(&self, _: (i32, i32)) -> Element<Message> {
-        let pages = PAGES.map(|(page, picture, name)| {
-            let entry = row([icon(picture, 18), text(translate(name)).wide()])
-                .gap(12)
-                .wide()
-                .height(Length::Fixed(38))
-                .padding(0, 12)
-                .radius(8)
-                .on_click(Message::Show(page));
-            if page == self.page {
-                entry.fill(Paint::Chosen)
-            } else {
-                entry
-            }
+        let has_radio = ristux_wifi::ask::is_there();
+        // Most computers with a cable have no radio.
+        let is_there = |page| page != Page::Wifi || has_radio || self.page == page;
+        let pages = PAGES.into_iter().filter(|(page, ..)| is_there(*page));
+        let pages = pages.map(|(page, picture, name)| {
+            entry(picture, translate(name), page == self.page, Message::Show(page))
         });
-        let edit = row([icon("file-text", 18), text(tr!("Edit as text")).wide()])
-            .gap(12)
-            .wide()
-            .height(Length::Fixed(38))
-            .padding(0, 12)
-            .radius(8)
-            .on_click(Message::Edit);
-        let side = column(
-            pages
-                .into_iter()
-                .chain([space().height(Length::Fill), edit]),
-        )
-        .gap(2)
-        .width(Length::Fixed(210))
-        .height(Length::Fill)
-        .padding(12, 10);
+        let edit = entry("file-text", tr!("Edit as text"), false, Message::Edit);
+        let side = pages.chain([space().height(Length::Fill), edit]);
         let content = match self.page {
             Page::Look => self.look(),
+            Page::Screen => column(self.sizes.view()),
             Page::Panel => self.panel(),
             Page::Windows => self.windows(),
             Page::Shortcuts => self.shortcuts.view(&self.desktop),
@@ -631,6 +674,7 @@ impl Program for Preferences {
             Page::Terminal => self.terminal(),
             Page::Sound => self.sound(),
             Page::About => self.about(),
+            Page::Wifi => self.wifi.view(),
             page => self.computer.view(page),
         };
         let mut problems: Vec<String> = self.problem.iter().cloned().collect();
@@ -640,76 +684,50 @@ impl Program for Preferences {
                 .iter()
                 .map(|problem| tr!("Line {} of the settings: {}", problem.line, problem.text)),
         );
-        let problems = problems.into_iter().map(|problem| {
-            row([
-                icon("triangle-alert", 18).paint(Paint::Danger),
-                text(problem).wrapped().wide(),
-            ])
-            .gap(12)
-            .wide()
-            .padding(10, 14)
-            .radius(10)
-            .border(Paint::Danger)
-        });
+        let problems = problems.into_iter().map(problem);
         let name = PAGES.iter().find(|(page, ..)| *page == self.page);
         let name = title(name.map_or("", |(_, _, name)| translate(name))).text_size(20.0);
         let all = [name].into_iter().chain(problems).chain([content.gap(16)]);
         let content = column(all).gap(16).wide().padding(20, 24);
-        let all = row([
-            scroll(side).width(Length::Fixed(210)),
-            space()
-                .width(Length::Fixed(1))
-                .height(Length::Fill)
-                .fill(Paint::Border),
-            scroll(content),
-        ])
-        .fill_all();
-        let question = self.computer.question().map(|question| {
-            let shade = space().fill_all().fill(Paint::Own(0x6000_0000));
-            [
-                shade.quiet().on_press(|_, _| Message::Computer(Wish::News)),
-                question,
-            ]
-        });
-        layers([all].into_iter().chain(question.into_iter().flatten()))
-            .fill_all()
-            .along(Align::Middle)
-            .across(Align::Middle)
+        self.computer.over(split(side, scroll(content)))
     }
 
     fn key(&self, key: &Key, is_typing: bool) -> Option<Message> {
-        if !self.computer.has_question() {
-            return None;
-        }
-        match key.code {
-            keys::ESCAPE => Some(Message::Computer(Wish::Cancel)),
-            keys::ENTER | keys::KEYPAD_ENTER if !is_typing && !key.is_repeated => {
-                Some(Message::Computer(Wish::Confirm))
-            }
-            _ => None,
-        }
+        self.computer.key(key, is_typing)
     }
 
     fn files(&self) -> Vec<(BorrowedFd<'_>, Message)> {
-        let bell = self.computer.file();
-        bell.into_iter()
-            .map(|bell| (bell, Message::Computer(Wish::News)))
+        let bell = self.computer.file().into_iter();
+        let output = self.chooser.iter().filter_map(Chooser::file);
+        let wifi = self.wifi.files().into_iter();
+        bell.map(|bell| (bell, Message::Computer(Wish::Answer(Answer::News))))
+            .chain(output.map(|it| (it, Message::Chosen)))
+            .chain(wifi.map(|it| (it, Message::Wifi(wifi::Wish::News))))
             .collect()
     }
 
     fn timer(&self) -> Option<(Duration, Message)> {
+        // The time to answer goes on, also on another page.
+        if self.sizes.has_trial() || self.page == Page::Screen {
+            return Some((Duration::from_millis(500), Message::Later));
+        }
         // Cables are plugged in, and the time goes on.
-        matches!(self.page, Page::Network | Page::Time)
+        matches!(self.page, Page::Network | Page::Wifi | Page::Time)
             .then_some((Duration::from_secs(3), Message::Later))
     }
 
-    fn update(&mut self, message: Message, _: &mut Window) {
+    fn update(&mut self, message: Message, window: &mut Window) {
+        self.sizes.look(window);
         match message {
             Message::Show(page) => {
                 self.page = page;
                 self.volume = Volume::read();
                 self.computer.show(page);
+                if page == Page::Wifi {
+                    self.wifi.show();
+                }
             }
+            Message::Wifi(wish) => self.wifi.update(wish),
             Message::Set(section, name, value) => {
                 self.change(|file| file.set(section, name, &value));
             }
@@ -737,8 +755,18 @@ impl Program for Preferences {
             Message::Panel(number) => self.panel = number,
             Message::Typed(text) => self.typed = text,
             Message::Computer(wish) => self.computer.update(wish, self.page),
+            Message::Size(change) => {
+                let mut sizes = std::mem::take(&mut self.sizes);
+                self.change(|file| sizes.update(change, file));
+                self.sizes = sizes;
+            }
             Message::Later => {
-                if !self.computer.has_question() {
+                if self.sizes.is_late() {
+                    self.update(Message::Size(sizes::Change::Back), window);
+                }
+                if self.page == Page::Wifi {
+                    self.wifi.read();
+                } else if !self.computer.has_question() {
                     self.computer.read(self.page);
                 }
             }
@@ -749,6 +777,20 @@ impl Program for Preferences {
                     "" => file.remove("background", "picture"),
                     path => file.set("background", "picture", path),
                 });
+            }
+            Message::ChoosePicture => {
+                match Chooser::new(What::Open, tr!("Background"), None) {
+                    Ok(chooser) => self.chooser = Some(chooser),
+                    Err(error) => self.problem = Some(error.to_string()),
+                }
+            }
+            Message::Chosen => {
+                let chosen = self.chooser.take().map(Chooser::finish).unwrap_or_default();
+                if let Some(path) = chosen.first() {
+                    self.picture = path.to_string_lossy().into_owned();
+                    let path = self.picture.clone();
+                    self.change(|file| file.set("background", "picture", &path));
+                }
             }
             Message::Level(level) => self.set_volume(|volume| volume.level = level),
             Message::Mute => self.set_volume(|volume| volume.is_muted ^= true),
@@ -775,7 +817,8 @@ impl Program for Preferences {
         }
     }
 
-    fn settings(&mut self, desktop: &Desktop, _: &mut Window) {
+    fn settings(&mut self, desktop: &Desktop, window: &mut Window) {
+        self.sizes.look(window);
         self.desktop = desktop.clone();
         self.accent = color_name(desktop.accent);
         if let Background::Picture(path) = &desktop.background {
@@ -807,7 +850,7 @@ fn main() {
         Window::new(&Options {
             title: tr!("Settings"),
             name: "settings",
-            size: (px(820), px(600)),
+            size: (px(860), px(684)),
             smallest: (px(560), px(320)),
         })
     });

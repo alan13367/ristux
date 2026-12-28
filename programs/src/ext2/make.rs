@@ -24,10 +24,13 @@ pub struct Wanted {
     pub has_journal: bool,
     /// The part of the volume that only root may fill, in percent.
     pub reserved: u32,
+    /// The numbers of the user and the group that the first directory belongs to.
+    pub owner: (u32, u32),
 }
 
 struct Maker<'a> {
     disk: &'a Disk,
+    owner: (u32, u32),
     shape: Shape,
     /// A bit for each block from the first one.
     used: Vec<u8>,
@@ -103,6 +106,7 @@ pub fn make(disk: &Disk, wanted: &Wanted) -> io::Result<Shape> {
     let shape = shape(disk.len, wanted)?;
     let mut maker = Maker {
         disk,
+        owner: wanted.owner,
         shape,
         used: vec![0; (shape.blocks - shape.first).div_ceil(8) as usize],
         next: shape.first,
@@ -134,6 +138,7 @@ pub fn add_journal(
 ) -> io::Result<bool> {
     let mut maker = Maker {
         disk,
+        owner: (0, 0),
         shape,
         used: vec![0; (shape.blocks - shape.first).div_ceil(8) as usize],
         next: shape.first,
@@ -240,6 +245,12 @@ impl Maker<'_> {
             put(&mut inode, at, 4, now());
         }
         put(&mut inode, 26, 2, links);
+        if number == ROOT {
+            let (user, group) = self.owner;
+            for (at, half) in [(2, user), (24, group), (120, user >> 16), (122, group >> 16)] {
+                put(&mut inode, at, 2, half & 0xffff);
+            }
+        }
         put(&mut inode, 28, 4, taken * (size as u32 / 512));
         // The size of the fields that inodes with 128 bytes do not have.
         put(&mut inode, 128, 2, 32);

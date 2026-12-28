@@ -1,3 +1,5 @@
+<img src="docs/images/logo.svg" alt="" width="96">
+
 # ristux
 
 Ristux is a Unix-like operating system written in Rust, with its own kernel, commands, desktop, and
@@ -10,8 +12,8 @@ commands of Linux, Git, Python, SSH, and sandboxes for programs that nobody trus
 compiled for Linux run without changes.
 
 **It runs on a real computer,** a mini PC with an Intel N150, from a USB stick and with the desktop.
-Nobody has installed it on one yet, and other computers are untried. There is no Wi-Fi, no sound over
-HDMI, and no server for updates yet. [The roadmap](docs/roadmap.md) lists what
+Nobody has installed it on one yet, and other computers are untried. Wi-Fi works with the chip in this computer, but slowly.
+There is no sound over HDMI and no server for updates yet. [The roadmap](docs/roadmap.md) lists what
 works, everything that is missing for general use, and the order of work.
 
 | Document | Contents |

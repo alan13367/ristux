@@ -25,6 +25,8 @@ different. People can read it, too.
 - `cargo` and `rustc` compile Rust programs. This is the only compiler here.
 - `strace` shows the system calls of a program, `lsof` its open files, and `crashes` where the last
   one crashed. `objdump`, `readelf`, and `nm` look into compiled files.
+- `parted -s DISK print` shows partitions, and `lsblk -f` what is on them. Never change a disk that the user
+  has not named.
 - `edit FILE` is the editor. `yawl` is a harness for coding agents.
 
 - `python3` is Python 3.14 with `pip` and `venv`. Packages with compiled parts work if there is
@@ -39,7 +41,8 @@ different. People can read it, too.
 runs a program of one. It sees the working directory and a home directory of its own, but no
 commands or other files of Ristux. Go to the directory of the project first. An Alpine system with
 Firefox comes with Ristux. If a program is missing, only root can add it: `linux install nodejs
-npm`, or `linux add debian` for another system. Ask for that with `request`.
+npm`, or `linux add debian` for another system. Ask for that with `request`. `linux search WORD` finds
+packages without root, and `linux packages` lists what was added.
 
 Scripts that install a program for Linux (`curl … | bash`) usually bring one for glibc, which does not
 start with the Alpine system. Take the file for musl instead, and start it with `linux run`. For example,
@@ -61,6 +64,7 @@ milliseconds:
 
 ```sh
 sandbox run --write . -- cargo build          # no network, and nothing else of the home
+sandbox run --cpus 2 --memory 2G -w . -- make  # leave the rest of the computer to the user
 sandbox run --layer try --write . -- sh fix.sh # keep the changes apart
 sandbox changes --diff try                     # look at them
 sandbox apply try                              # or: sandbox drop try
@@ -80,7 +84,8 @@ looking for a way around it.
 `request -r 'why' COMMAND` asks the person at the computer whether a command may run as root, and
 waits for them. They see it on a console that programs cannot reach. Put a whole change into one
 command, and say what it is for. The status is 125 if they refused or did not answer: do not try
-again, but talk to them. In a sandbox, it only works with `sandbox run --requests`.
+again, but talk to them. In a sandbox, it only works with `sandbox run --requests`. If the command
+changed files in `/etc`, it says so with a number, and `request undo NUMBER` puts them back.
 
 Network settings: `ip` changes them until the next start, and `/etc/network/interfaces` with
 `ifup` for good. Without settings, a card uses DHCP, and IPv6 as routers announce it. The firewall only lets
@@ -101,6 +106,25 @@ tmux send-keys -t app 'Hello' Enter C-s    # keys by their names, and text
 tmux capture-pane -p -t app                # the screen as text
 tmux kill-session -t app
 ```
+
+## The desktop
+
+In a session of the desktop, `screen` sees and uses its windows, after the person at the computer has
+allowed it in a dialog:
+
+```sh
+screen show                # windows, buttons, fields, and texts, each with X Y WIDTH HEIGHT
+screen click 640 480       # the middle of something from this list
+screen type 'Hello\n'      # into the window that has the keyboard
+screen key ctrl+s          # super opens the launcher, which finds programs by name
+screen picture now.png     # for programs that cannot describe themselves, such as Firefox
+screen stop                # when you are done
+```
+
+Look again after each step, because places change. A frame around the screen shows people that a program
+uses it, and Super+Esc ends that. If they refuse or end it, do not ask again, but talk to them. In a sandbox, it only
+works with `sandbox run --screen`. For a program in a terminal, use `tmux`; and a command, when there is one,
+is better than any window. `screen do TASK` lets a model from `models` do a small task by itself.
 
 ## Services
 
@@ -124,6 +148,9 @@ use one, also without a network; `OPENAI_BASE_URL` and `OPENAI_API_KEY` are set 
 
 ## Good to know
 
+- `wifi` says which network without a cable is joined, `wifi list` shows those that are there, and
+  `wifi join NAME` asks for the password, or reads it from a pipe. It exists on every computer, but only
+  works with a chip that Ristux has a driver for.
 - `/tmp` is in memory and empty after a restart.
 - After an error of the kernel, the computer restarts, and `sudo dmesg` shows what it said before.
 - Changes reach the disk within five seconds, or at once with `sync`.

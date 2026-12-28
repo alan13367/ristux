@@ -2274,6 +2274,7 @@ dependencies = [
  "ristux-language",
  "ristux-toolkit",
  "ristux-volumes",
+ "ristux-wifi",
 ]
 
 [[package]]

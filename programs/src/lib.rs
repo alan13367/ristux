@@ -20,6 +20,7 @@ pub mod logins;
 pub mod markdown;
 pub mod models;
 pub mod pack;
+pub mod partitions;
 pub mod peer;
 pub mod people;
 pub mod processes;

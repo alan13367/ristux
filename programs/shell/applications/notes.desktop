@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Notes
+Name[es]=Notas
+Comment=Short texts that save themselves
+Comment[es]=Textos breves que se guardan solos
+Exec=/bin/notes
+Icon=sticky-note
+Keywords=note;memo;markdown;nota;apuntes;

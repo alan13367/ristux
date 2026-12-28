@@ -3,6 +3,7 @@
 mod attach;
 mod check;
 mod make;
+mod parted;
 mod service;
 mod sticks;
 
@@ -36,6 +37,7 @@ const COMMANDS: &[(&str, fn(&str) -> Outcome)] = &[
     ("mkfs.msdos", make::fat),
     ("mkfs.vfat", make::fat),
     ("mount", attach::mount),
+    ("parted", parted::parted),
     ("udisksctl", sticks::udisksctl),
     ("umount", attach::umount),
     // As a service, it opens sticks by itself.

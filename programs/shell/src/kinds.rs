@@ -5,7 +5,7 @@ use std::{fs::File, io::Read, path::Path};
 use crate::applications::Application;
 
 /// By the endings of names, in small letters.
-const KINDS: [(&str, &str); 34] = [
+const KINDS: [(&str, &str); 39] = [
     ("png", "image/png"),
     ("jpg", "image/jpeg"),
     ("jpeg", "image/jpeg"),
@@ -38,6 +38,11 @@ const KINDS: [(&str, &str); 34] = [
     ("gz", "application/gzip"),
     ("tgz", "application/gzip"),
     ("xz", "application/x-xz"),
+    ("txz", "application/x-xz"),
+    ("zst", "application/zstd"),
+    ("tzst", "application/zstd"),
+    ("bz2", "application/x-bzip2"),
+    ("tbz2", "application/x-bzip2"),
     ("tar", "application/x-tar"),
     ("pdf", "application/pdf"),
 ];

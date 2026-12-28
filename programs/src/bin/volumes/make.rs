@@ -259,6 +259,7 @@ Make an empty volume with ext2, or with ext3, which has a journal and survives p
 Everything on the target is lost.
 
  -b BYTES       the size of a block: 1024, 2048, or 4096
+ -E root_owner=USER:GROUP  the numbers of whom the volume belongs to
  -i BYTES       how many bytes there are for each file
  -j             with a journal
  -L LABEL       the label, with at most 16 bytes
@@ -289,7 +290,7 @@ pub fn ext2(name: &str) -> Outcome {
     if let Some((letter, _)) = found
         .options
         .iter()
-        .find(|(letter, _)| "IOETN".contains(*letter))
+        .find(|(letter, _)| "IOTN".contains(*letter))
     {
         return Err((1, format!("the option -{letter} is not possible here")));
     }
@@ -321,6 +322,16 @@ pub fn ext2(name: &str) -> Outcome {
         }
         Some(text) => uuid(text).ok_or_else(|| (1, format!("invalid UUID - {text}")))?,
     };
+    let owner = |text: &str| {
+        let (user, group) = text.strip_prefix("root_owner=")?.split_once(':')?;
+        Some((user.parse().ok()?, group.parse().ok()?))
+    };
+    let owner = match value('E') {
+        Some(text) => {
+            owner(&text).ok_or_else(|| (1, format!("the option -E {text} is not possible here")))?
+        }
+        None => (0, 0),
+    };
     let wanted = ext2::make::Wanted {
         block: parse('b', "block size")?.map(|size| size as usize),
         bytes_per_inode: parse('i', "inode ratio")?,
@@ -328,6 +339,7 @@ pub fn ext2(name: &str) -> Outcome {
         uuid,
         has_journal: found.has('j') || kind.as_deref() == Some("ext3") || name == "mkfs.ext3",
         reserved: parse('m', "reserved blocks percent")?.unwrap_or(5),
+        owner,
     };
     let file = open_unused(&target).map_err(|problem| (1, problem))?;
     let failed = |err: io::Error| (1, format!("{target}: {}", describe(&err)));

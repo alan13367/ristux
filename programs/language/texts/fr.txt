@@ -15,6 +15,9 @@
 8080/tcp, or a service such as http
 8080/tcp, ou un service comme http
 
+A click copies a sign
+Un clic copie un signe
+
 A command, or a click below
 Une commande, ou un clic ci-dessous
 
@@ -23,6 +26,21 @@ Encore quelques secondes
 
 A key repeats after
 Une touche se répète après
+
+A passphrase needs at least 8 letters.
+Une phrase secrète demande au moins 8 lettres.
+
+A program sees this screen. Super+Esc or a click here stops it
+Un programme voit cet écran. Super+Échap ou un clic ici l'arrête
+
+A program uses this computer. Super+Esc or a click here stops it
+Un programme utilise cet ordinateur. Super+Échap ou un clic ici l'arrête
+
+A system for people and their agents
+Un système pour les gens et leurs agents
+
+A system that runs from a stick or a disc changes no disks.
+Un système lancé depuis une clé ou un CD ne modifie aucun disque.
 
 About a minute left
 Encore une minute environ
@@ -42,8 +60,20 @@ Couleur d’accentuation
 Add
 Ajouter
 
+Add a calendar
+Ajouter un calendrier
+
+Add a file…
+Ajouter un fichier…
+
 Add the user {}
 Ajouter l’utilisateur {}
+
+Add {}
+Ajouter {}
+
+Added
+Ajoutés
 
 Address
 Adresse
@@ -60,8 +90,17 @@ Administrateur, qui peut modifier le système
 After the / comes a number, such as 24.
 Après le / vient un nombre, comme 24.
 
+Alarm
+Alarme
+
+Alarms
+Alarmes
+
 All
 Tout
+
+All day
+Toute la journée
 
 All of {}
 Tout {}
@@ -84,14 +123,26 @@ Apparence
 April
 avril
 
+Archive
+Archive
+
+Archives
+Archives
+
 Arrange side by side
 Disposer côte à côte
 
 Arrange windows side by side
 Disposer les fenêtres côte à côte
 
+Arrows
+Flèches
+
 Asks a few questions. Nothing is written before the last one.
 Pose quelques questions. Rien n’est écrit avant la dernière.
+
+At the weekend
+Le week-end
 
 August
 août
@@ -105,17 +156,35 @@ Retour
 Background
 Arrière-plan
 
+Begins at {}
+Commence à {}
+
+Begins at {}, {}
+Commence à {}, {}
+
 Both are always there. Ctrl+Alt+F7 shows the desktop, and Ctrl+Alt+F1 the terminal.
 Les deux sont toujours là. Ctrl+Alt+F7 montre le bureau, et Ctrl+Alt+F1 le terminal.
 
 Bottom
 En bas
 
+Boxes
+Cadres
+
+Buttons in the title
+Boutons du titre
+
 By hand
 À la main
 
 Calculator
 Calculatrice
+
+Calendar
+Calendrier
+
+Can you see this well?
+Voyez-vous bien ceci ?
 
 Cancel
 Annuler
@@ -131,6 +200,18 @@ Modifier le mot de passe de {}
 
 Changed
 Modifié
+
+Changes pictures
+Modifie des images
+
+Characters
+Caractères
+
+Check
+Vérifier
+
+Check {}
+Vérifier {}
 
 Choose
 Choisir
@@ -156,8 +237,17 @@ Choisissez un autre nouveau mot de passe.
 Choose the language of the system.
 Choisissez la langue du système.
 
+Choose…
+Choisir…
+
+Click
+Clic
+
 Clock
 Horloge
+
+Clocks
+Horloges
 
 Close
 Fermer
@@ -165,17 +255,32 @@ Fermer
 Close the window
 Fermer la fenêtre
 
+Close {}
+Fermer {}
+
 Closes this window.
 Ferme cette fenêtre.
 
 Comes first
 En premier
 
+Command
+Commande
+
 Computer
 Ordinateur
 
+Connect
+Se connecter
+
+Connect to {}
+Se connecter à {}
+
 Connected
 Connectée
+
+Connected to {}
+Connecté à {}
 
 Connected, without an address yet
 Connectée, encore sans adresse
@@ -183,14 +288,29 @@ Connectée, encore sans adresse
 Connected. This computer has the address {}.
 Connecté. Cet ordinateur a l’adresse {}.
 
+Connecting to {}…
+Connexion à {}…
+
+Connecting…
+Connexion…
+
 Continue
 Continuer
 
 Continue without
 Continuer sans
 
+Converts films and music
+Convertit des films et de la musique
+
 Copied
 Copié
+
+Copied: {} ({}, {})
+Copié : {} ({}, {})
+
+Copies the whole disk into a file
+Copie tout le disque dans un fichier
 
 Copy
 Copier
@@ -204,8 +324,17 @@ Copie
 Copying the system
 Copie du système
 
+Count again
+Recompter
+
+Counting…
+Calcul en cours…
+
 Ctrl and + or - change it in one window
 Ctrl et + ou - la changent dans une fenêtre
+
+Ctrl+N starts one
+Ctrl+N en commence une
 
 Cut
 Couper
@@ -213,8 +342,20 @@ Couper
 Dark
 Sombre
 
+Date
+Date
+
 Date and time
 Date et heure
+
+Day
+Jour
+
+Day {}
+Jour {}
+
+Days
+Jours
 
 December
 décembre
@@ -224,6 +365,9 @@ Supprimer
 
 Delete `{}` for ever?
 Supprimer « {} » définitivement ?
+
+Delete {}
+Supprimer {}
 
 Delete {} items for ever?
 Supprimer {} éléments définitivement ?
@@ -237,8 +381,20 @@ Bureau
 Device
 Appareil
 
+Disconnect
+Se déconnecter
+
 Disk
 Disque
+
+Disk usage
+Occupation du disque
+
+Disks
+Disques
+
+Do not allow
+Ne pas autoriser
 
 Do not disturb
 Ne pas déranger
@@ -246,14 +402,23 @@ Ne pas déranger
 Do not encrypt it
 Ne pas le chiffrer
 
+Do not start {} with the system
+Ne pas démarrer {} avec le système
+
 Documents
 Documents
+
+Does not run
+Arrêté
 
 Done
 Terminé
 
 Downloads
 Téléchargements
+
+Draws with shapes
+Dessine avec des formes
 
 Each one has its own windows. The panel shows them if there are several.
 Chacun a ses propres fenêtres. La barre les montre s’il y en a plusieurs.
@@ -264,8 +429,20 @@ Chaque démarrage demande la phrase secrète. Si vous l’oubliez, tout est perd
 Edit as text
 Modifier comme texte
 
+Editor in the terminal
+Éditeur dans le terminal
+
+Eject
+Éjecter
+
 Empty
 Vide
+
+Empty note
+Note vide
+
+Encrypt
+Chiffrer
 
 Encrypt it
 Le chiffrer
@@ -273,11 +450,23 @@ Le chiffrer
 Encrypted
 Chiffré
 
+End
+Terminer
+
+End the session
+Terminer la session
+
+End {} ({})
+Terminer {} ({})
+
 Ends all programs and turns the computer off
 Ferme tous les programmes et éteint l’ordinateur
 
 Ends all programs of the desktop
 Ferme tous les programmes du bureau
+
+Erase {}
+Effacer {}
 
 Erased
 Effacé
@@ -285,8 +474,26 @@ Effacé
 Erases everything. {}
 Efface tout. {}
 
+Erase…
+Effacer…
+
+Errors
+Erreurs
+
+Every
+Chaque
+
+Every day
+Tous les jours
+
+Every system can open it
+Tous les systèmes peuvent l’ouvrir
+
 Everybody
 Tout le monde
+
+Everything
+Tout
 
 Everything in this computer works.
 Tout fonctionne dans cet ordinateur.
@@ -294,8 +501,14 @@ Tout fonctionne dans cet ordinateur.
 Everything on {}
 Tout ce qui est sur {}
 
+Everything on {} ({}) will be lost, and nothing can bring it back.
+Tout ce qui est sur {} ({}) sera perdu, sans retour possible.
+
 February
 février
+
+File system
+Système de fichiers
 
 Files
 Fichiers
@@ -315,11 +528,38 @@ Première
 Floating
 Flottant
 
+Follow
+Suivre
+
 Font
 Police
 
+For Ristux and Linux. It survives power cuts.
+Pour Ristux et Linux. Il résiste aux coupures de courant.
+
+For old devices. Files can have up to 4 GB.
+Pour les vieux appareils. Un fichier peut avoir jusqu’à 4 Go.
+
+For sticks: other systems can read and write it, too
+Pour les clés : d’autres systèmes peuvent aussi le lire et y écrire
+
 For when the new version does not do what it should. Your files stay as they are.
 Si la nouvelle version ne fait pas ce qu’elle doit. Vos fichiers restent tels quels.
+
+Forget
+Oublier
+
+Forget {}
+Oublier {}
+
+Format {}
+Formater {}
+
+Format…
+Formater…
+
+Free
+Libre
 
 Free space on {}
 Espace libre sur {}
@@ -327,8 +567,17 @@ Espace libre sur {}
 Friday
 vendredi
 
+From
+De
+
 Full size, or forward
 Taille maximale, ou en avant
+
+Get Alpine Linux
+Obtenir Alpine Linux
+
+Get new versions
+Obtenir les nouvelles versions
 
 Get the new version of the system
 Obtenir la nouvelle version du système
@@ -345,8 +594,14 @@ Revenir à la version précédente au prochain démarrage
 Go on in the calculator
 Continuer dans la calculatrice
 
+Greek
+Grec
+
 Has a file system ({})
 A un système de fichiers ({})
+
+Has failed
+En échec
 
 Has one partition
 A une partition
@@ -359,6 +614,9 @@ A {}{}
 
 Height
 Hauteur
+
+Hidden network…
+Réseau masqué…
 
 Hides everything until you type your password
 Cache tout jusqu’à la saisie de votre mot de passe
@@ -387,8 +645,29 @@ Installation
 Installing Ristux
 Installation de Ristux
 
+It belongs to the system or to somebody else.
+Il appartient au système ou à quelqu’un d’autre.
+
 It does not touch the edges of the screen
 Il ne touche pas les bords de l’écran
+
+It does not work: {}
+Cela ne fonctionne pas : {}
+
+It is done
+C’est fait
+
+It needs a name.
+Il faut un nom.
+
+It sees all windows, and can click and type in them, like you. A frame around the screen shows it, and Super+Esc stops it.
+Il voit toutes les fenêtres et peut y cliquer et y écrire, comme vous. Un cadre autour de l'écran le montre, et Super+Échap l'arrête.
+
+It sees all windows, but cannot do anything with them. A frame around the screen shows it, and Super+Esc stops it.
+Il voit toutes les fenêtres, mais ne peut rien y faire. Un cadre autour de l'écran le montre, et Super+Échap l'arrête.
+
+It uses the screen, if you allow it
+Il utilise l’écran, si vous l’autorisez
 
 January
 janvier
@@ -399,17 +678,44 @@ juillet
 June
 juin
 
+Keep it
+Conserver
+
 Keep mine
 Garder la mienne
+
+Keeps permissions and links
+Garde les droits et les liens
 
 Kept
 Conservé
 
+Kernel
+Noyau
+
 Keyboard
 Clavier
 
+Kill
+Tuer
+
+Kind
+Type
+
+Known
+Connu
+
 Language
 Langue
+
+Lap
+Tour
+
+Lap {}
+Tour {}
+
+Large screens are easier to read with larger text, which is in “Appearance”.
+Les grands écrans se lisent mieux avec un texte plus grand, qui se règle dans « Apparence ».
 
 Larger window
 Agrandir la fenêtre
@@ -417,11 +723,23 @@ Agrandir la fenêtre
 Launcher
 Lanceur
 
+Left
+Gauche
+
 Left half, or forward
 Moitié gauche, ou en avant
 
+Left-handed
+Gaucher
+
+Let a model do it
+Laisser un modèle le faire
+
 Let others reach {}
 Laisser les autres atteindre {}
+
+Letters
+Lettres
 
 Light
 Clair
@@ -453,11 +771,17 @@ Déconnectez-vous pour revenir ici. Toutes les modifications sont perdues.
 Login and consoles
 Connexion et consoles
 
+Look and use
+Voir et utiliser
+
 Look for updates
 Chercher des mises à jour
 
 Look now
 Chercher
+
+Looking for networks…
+Recherche de réseaux…
 
 Magnify it less
 L’agrandir moins
@@ -465,17 +789,71 @@ L’agrandir moins
 Magnify the screen
 Agrandir l’écran
 
+Mail and calendars
+Courrier et calendriers
+
+Make a partition on {}
+Créer une partition sur {}
+
+Make an archive…
+Créer une archive…
+
+Make the archive
+Créer l’archive
+
+Make {}
+Créer {}
+
+Makes a stick from which computers start, from an .iso or .img file
+Crée une clé de démarrage à partir d’un fichier .iso ou .img
+
 March
 mars
+
+Mathematics
+Mathématiques
 
 May
 mai
 
+May a program look at your screen?
+Un programme peut-il voir votre écran ?
+
+May a program use this computer for you?
+Un programme peut-il utiliser cet ordinateur pour vous ?
+
 Memory
 Mémoire
 
+Memory card
+Carte mémoire
+
+Messages of the system
+Messages du système
+
+Messages of {}
+Messages de {}
+
+Mine
+Les miens
+
+Minutes, or 1h 30m
+Minutes, ou 1h 30m
+
 Monday
 lundi
+
+Monday to Friday
+Du lundi au vendredi
+
+Money and signs
+Argent et symboles
+
+Month
+Mois
+
+Month before
+Mois précédent
 
 Mouse
 Souris
@@ -498,8 +876,14 @@ Nom de l’ordinateur
 Name of the file
 Nom du fichier
 
+Name of the network
+Nom du réseau
+
 Name servers
 Serveurs DNS
+
+Name, if it needs one
+Nom, si besoin
 
 Natural scrolling
 Défilement naturel
@@ -509,6 +893,18 @@ Réseau
 
 New directory
 Nouveau dossier
+
+New event
+Nouvel événement
+
+New note
+Nouvelle note
+
+New partition
+Nouvelle partition
+
+New partition…
+Nouvelle partition…
 
 New password
 Nouveau mot de passe
@@ -525,11 +921,17 @@ Nouveau texte
 New windows share the screen. Super+T changes it for one workspace.
 Les nouvelles fenêtres partagent l’écran. Super+T le change pour un espace de travail.
 
+Next month
+Mois suivant
+
 Next window
 Fenêtre suivante
 
 Next workspace
 Espace de travail suivant
+
+No cities yet
+Pas encore de villes
 
 No disk is large enough.
 Aucun disque n’est assez grand.
@@ -537,14 +939,38 @@ Aucun disque n’est assez grand.
 No disk was found. Plug one in, or go back.
 Aucun disque trouvé. Branchez-en un, ou revenez en arrière.
 
+No disks
+Aucun disque
+
+No messages
+Aucun message
+
 No network card
 Pas de carte réseau
+
+No networks yet
+Aucun réseau pour l’instant
+
+No notes yet
+Pas encore de notes
 
 No place has this name
 Aucun lieu ne porte ce nom
 
+No radio for Wi-Fi
+Pas de radio pour le Wi-Fi
+
+No services
+Aucun service
+
 No sound card
 Pas de carte son
+
+Nobody can read it without the passphrase, also not you
+Personne ne peut le lire sans la phrase secrète, vous non plus
+
+Nobody has said anything that fits
+Rien de correspondant n’a été dit
 
 Not connected
 Non connectée
@@ -552,8 +978,23 @@ Non connectée
 Not now
 Pas maintenant
 
+Not saved yet
+Pas encore enregistré
+
+Not supported yet
+Pas encore pris en charge
+
+Notes
+Notes
+
 Nothing
 Rien
+
+Nothing found
+Rien trouvé
+
+Nothing here
+Rien ici
 
 Nothing is written before you confirm it on the last page.
 Rien n’est écrit avant votre confirmation sur la dernière page.
@@ -561,11 +1002,20 @@ Rien n’est écrit avant votre confirmation sur la dernière page.
 Nothing new is known
 Rien de nouveau
 
+Nothing on this day
+Rien ce jour-là
+
+Nothing was added yet
+Rien n’a encore été ajouté
+
 November
 novembre
 
 Now
 Maintenant
+
+Number
+Numéro
 
 Number of the line
 Numéro de la ligne
@@ -576,8 +1026,17 @@ octobre
 Of text, and of everything around it
 Du texte et de tout ce qui l’entoure
 
+Of the system
+Du système
+
 Of your desktop. Programs use it when they start again.
 De votre bureau. Les programmes l’utilisent à leur prochain lancement.
+
+Off
+Éteint
+
+Once
+Une fois
 
 One moment
 Un instant
@@ -587,6 +1046,15 @@ Un instant…
 
 Only important messages are shown
 Seuls les messages importants sont affichés
+
+Only look
+Voir seulement
+
+Only people at the computer can change this.
+Seules les personnes devant l’ordinateur peuvent changer cela.
+
+Only when somebody starts it
+Seulement quand quelqu’un le démarre
 
 Open
 Ouvrir
@@ -600,6 +1068,9 @@ Ouvrir un lien
 Open a terminal
 Ouvrir un terminal
 
+Open at
+Ouvert dans
+
 Open files
 Ouvrir des fichiers
 
@@ -608,6 +1079,12 @@ Ouvrir dans un terminal
 
 Open music from the files, or with `player FILE`.
 Ouvrez de la musique depuis les fichiers, ou avec `player FICHIER`.
+
+Open {}
+Ouvrir {}
+
+Open: others can read what is sent
+Ouvert : d’autres peuvent lire ce qui est envoyé
 
 Opens a shell. Its command exit comes back here.
 Ouvre un shell. Sa commande exit revient ici.
@@ -620,6 +1097,9 @@ Les autres n’atteignent que ce qui figure ici. Ce que cet ordinateur demande m
 
 Own size, minimize, or back
 Taille d’origine, réduire, ou en arrière
+
+Packages
+Paquets
 
 Panel
 Barre
@@ -663,14 +1143,32 @@ Images
 Player
 Musique
 
+Plays films
+Lit des films
+
+Pointer
+Pointeur
+
 Previous workspace
 Espace de travail précédent
+
+Processes
+Processus
 
 Processor
 Processeur
 
+Processor {}
+Processeur {}
+
+Processors
+Processeurs
+
 Programs
 Programmes
+
+Programs for Linux run here, too
+Les programmes pour Linux tournent ici aussi
 
 Projects
 Projets
@@ -681,8 +1179,20 @@ Tracez une zone, ou appuyez sur Entrée pour tout. Échap annule.
 Read it again
 Le relire
 
+Reading…
+Lecture…
+
 Ready to install
 Prêt à installer
+
+Received
+Reçu
+
+Records and cuts sound
+Enregistre et coupe du son
+
+Remove
+Retirer
 
 Remove a rule of the firewall
 Retirer une règle du pare-feu
@@ -693,8 +1203,17 @@ Retirez la clé ou le disque, puis redémarrez. Connectez-vous en tant que {}.
 Remove the user {}, but not their files
 Retirer l’utilisateur {}, mais pas ses fichiers
 
+Remove {}
+Retirer {}
+
 Rename
 Renommer
+
+Repair
+Réparer
+
+Repair {}
+Réparer {}
 
 Replace
 Remplacer
@@ -705,11 +1224,23 @@ Remplacer par
 Replaced {}
 {} remplacés
 
+Reset
+Remettre à zéro
+
 Restart
 Redémarrer
 
+Restart {}
+Redémarrer {}
+
+Right
+Droite
+
 Right half, or back
 Moitié droite, ou en arrière
+
+Rings at {}
+Sonne à {}
 
 Ristux has no driver yet for what is marked below. The rest works.
 Ristux n’a pas encore de pilote pour ce qui est marqué ci-dessous. Le reste fonctionne.
@@ -726,6 +1257,12 @@ Ristux démarre maintenant en premier. Pour démarrer un autre système, choisis
 Ristux {}
 Ristux {}
 
+Room
+Place
+
+Round corners
+Coins arrondis
+
 Router
 Routeur
 
@@ -734,6 +1271,15 @@ Exécuter `{}`
 
 Running for
 Allumé depuis
+
+Runs
+En marche
+
+Runs JavaScript
+Exécute du JavaScript
+
+Runs Python
+Exécute du Python
 
 Saturday
 samedi
@@ -744,8 +1290,23 @@ Enregistrer
 Save as
 Enregistrer sous
 
+Save as an image
+Enregistrer comme image
+
+Save as…
+Enregistrer sous…
+
+Save the calendar
+Enregistrer le calendrier
+
+Save {} as an image
+Enregistrer {} comme image
+
 Saved
 Enregistré
+
+Save…
+Enregistrer…
 
 Saving
 Enregistrement
@@ -759,11 +1320,23 @@ Screen
 Search
 Rechercher
 
+Search again
+Chercher à nouveau
+
 Search for a city
 Cherchez une ville
 
+Search for a program
+Chercher un programme
+
+Search for one above to see its time here
+Cherchez-en une ci-dessus pour voir son heure ici
+
 Search programs, or type a command
 Cherchez un programme, ou tapez une commande
+
+Searching…
+Recherche…
 
 Second
 Deuxième
@@ -771,8 +1344,14 @@ Deuxième
 Seconds
 Secondes
 
+Sent
+Envoyé
+
 September
 septembre
+
+Services
+Services
 
 Set
 Régler
@@ -789,6 +1368,9 @@ Préparation de votre compte
 Settings
 Paramètres
 
+Shadows
+Ombres
+
 Shift, Ctrl, and Alt wait for the next key. Pressed twice, they stay.
 Maj, Ctrl et Alt attendent la touche suivante. Pressées deux fois, elles restent.
 
@@ -801,20 +1383,41 @@ Faut-il chiffrer le disque ?
 Show a workspace
 Montrer un espace de travail
 
+Show files
+Montrer les fichiers
+
 Shown
 Visible
+
+Shows PDF files
+Montre des fichiers PDF
 
 Side of the screen
 Côté de l’écran
 
+Signs from the logo
+Signes du logo
+
 Size
 Taille
+
+Size of the pointer
+Taille du pointeur
 
 Size of the text
 Taille du texte
 
+Small and fast, for newer systems
+Petit et rapide, pour les systèmes récents
+
 Smaller window
 Rétrécir la fenêtre
+
+Soft lights
+Lumières douces
+
+Software
+Logiciels
 
 Somebody else
 Quelqu’un d’autre
@@ -831,11 +1434,38 @@ Son
 Space between them
 Espace entre elles
 
+Speed of the pointer
+Vitesse du pointeur
+
+Start
+Démarrer
+
+Start {}
+Démarrer {}
+
+Start {} with the system
+Démarrer {} avec le système
+
+Started by: {}
+Lancé par : {}
+
 Starts the computer again
 Redémarre l’ordinateur
 
+Starts with the system
+Démarre avec le système
+
 Sticky keys
 Touches rémanentes
+
+Stop
+Arrêter
+
+Stop {}
+Arrêter {}
+
+Stopwatch
+Chronomètre
 
 Storage
 Stockage
@@ -843,14 +1473,23 @@ Stockage
 Style
 Style
 
+Such as Photos
+Par exemple Photos
+
 Summary
 Résumé
 
 Sunday
 dimanche
 
+Swap space
+Espace d’échange
+
 System
 Système
+
+System monitor
+Moniteur système
 
 Tab ↑ ↓ move   Enter goes on
 Tab ↑ ↓ bouger   Entrée continue
@@ -873,6 +1512,9 @@ Terminal
 Text only, and a little faster.
 Texte seul, et un peu plus rapide.
 
+Texts, tables, and slides
+Textes, tableaux et présentations
+
 The address looks like 192.168.1.10/24.
 L’adresse ressemble à 192.168.1.10/24.
 
@@ -888,11 +1530,20 @@ Le bureau
 The disk has no system now.
 Le disque n’a maintenant plus de système.
 
+The disk: {} of {} used
+Le disque : {} sur {} occupés
+
 The file has changed, and was read again
 Le fichier a changé et a été relu
 
 The file is no longer there
 Le fichier n’est plus là
+
+The image is larger than the disk.
+L’image est plus grande que le disque.
+
+The image of a system
+L’image d’un système
 
 The installation did not work
 L’installation n’a pas fonctionné
@@ -903,11 +1554,20 @@ La disposition change aussitôt. Une lettre va au nom suivant qui commence par e
 The layout here is only for your desktop. The login and the consoles have one for everybody.
 Cette disposition n’est que pour votre bureau. La connexion et les consoles en ont une pour tous.
 
+The left and the right button change places
+Les boutons gauche et droit échangent leurs places
+
 The login, and users who have not chosen one
 La connexion, et les utilisateurs qui n’en ont pas choisi
 
+The name can have letters, digits, and spaces.
+Le nom peut avoir des lettres, des chiffres et des espaces.
+
 The name has small letters and digits, and begins with a letter.
 Le nom a des minuscules et des chiffres, et commence par une lettre.
+
+The name is too long.
+Le nom est trop long.
 
 The name of the computer needs letters, digits, or hyphens.
 Le nom de l’ordinateur a des lettres, des chiffres ou des tirets.
@@ -915,17 +1575,35 @@ Le nom de l’ordinateur a des lettres, des chiffres ou des tirets.
 The name or the password is wrong.
 Le nom ou le mot de passe est faux.
 
+The network does not let this computer in.
+Le réseau ne laisse pas entrer cet ordinateur.
+
 The new passwords are not the same.
 Les nouveaux mots de passe ne sont pas identiques.
+
+The old one comes back in {} s.
+L’ancienne revient dans {} s.
+
+The passphrase again
+La phrase secrète encore une fois
 
 The passphrases are not the same.
 Les phrases secrètes ne sont pas identiques.
 
+The password has 8 to 63 letters without accents.
+Le mot de passe a de 8 à 63 caractères sans accents.
+
 The password is empty.
 Le mot de passe est vide.
 
+The password is wrong.
+Le mot de passe est incorrect.
+
 The passwords are not the same.
 Les mots de passe ne sont pas identiques.
+
+The radio does not work.
+La radio ne fonctionne pas.
 
 The reason: {}.
 La raison : {}.
@@ -936,8 +1614,17 @@ Le routeur a besoin d’une adresse comme 192.168.1.1.
 The same again
 La même chose encore
 
+The service for this does not run.
+Le service nécessaire n’est pas lancé.
+
+The system runs from here, so this cannot be changed now.
+Le système tourne d’ici, on ne peut donc pas changer cela maintenant.
+
 The terminal
 Le terminal
+
+The two passphrases are not the same.
+Les deux phrases secrètes ne sont pas identiques.
 
 The two passwords are not the same.
 Les deux mots de passe ne sont pas identiques.
@@ -950,6 +1637,9 @@ La version précédente
 
 There are changes that are not saved.
 Des modifications ne sont pas enregistrées.
+
+There are no events in this file.
+Il n’y a pas d’événements dans ce fichier.
 
 There are updates
 Des mises à jour sont disponibles
@@ -978,6 +1668,15 @@ Il n’y en a pas, ou votre compte n’est pas dans le groupe `audio`
 There is nothing here
 Il n’y a rien ici
 
+They come with a small system of their own, in a directory. It changes nothing else.
+Ils viennent avec un petit système à eux, dans un répertoire. Il ne change rien d’autre.
+
+They get new versions together, with the updates of the system.
+Ils reçoivent leurs nouvelles versions ensemble, avec les mises à jour du système.
+
+They ring while you are logged in, also when this window is closed.
+Elles sonnent tant que votre session est ouverte, même si cette fenêtre est fermée.
+
 They will not be in the trash.
 Ils ne seront pas dans la corbeille.
 
@@ -990,11 +1689,20 @@ Ce compte a expiré.
 This computer
 Cet ordinateur
 
+This computer can only use the size with which it has started.
+Cet ordinateur ne peut utiliser que la taille avec laquelle il a démarré.
+
+This computer has none that Ristux can use
+Cet ordinateur n’en a aucun que Ristux puisse utiliser
+
 This computer has none, or there is no driver for it
 Cet ordinateur n’en a pas, ou il n’y a pas de pilote pour elle
 
 This computer runs Ristux from memory now. Nothing has been changed on its disks.
 Cet ordinateur exécute maintenant Ristux depuis la mémoire. Rien n’a été modifié sur ses disques.
+
+This disk can only be read.
+Ce disque ne peut qu’être lu.
 
 This is not your password.
 Ce n’est pas votre mot de passe.
@@ -1005,6 +1713,18 @@ C’est la dernière question. Rien n’a encore été écrit.
 This needs a port such as 8080/tcp, or a service such as http.
 Il faut un port comme 8080/tcp, ou un service comme http.
 
+This network is not protected as it should be. Somebody may have copied its name.
+Ce réseau n’est pas protégé comme il le devrait. Quelqu’un a peut-être copié son nom.
+
+This network is not there.
+Ce réseau est introuvable.
+
+This network wants a password.
+Ce réseau demande un mot de passe.
+
+This network wants something that Ristux cannot do yet.
+Ce réseau demande quelque chose que Ristux ne sait pas encore faire.
+
 This password cannot be typed at the login.
 Ce mot de passe ne peut pas être saisi à la connexion.
 
@@ -1013,6 +1733,9 @@ Cela protège vos fichiers si quelqu’un prend l’ordinateur ou le disque. Plu
 
 This user can also change the system, with the command sudo.
 Cet utilisateur peut aussi modifier le système, avec la commande sudo.
+
+This volume is damaged
+Ce volume est endommagé
 
 Throw them away
 Les abandonner
@@ -1023,11 +1746,20 @@ jeudi
 Time from the network
 Heure du réseau
 
+Time is up
+Le temps est écoulé
+
 Time zone
 Fuseau horaire
 
+Timer
+Minuteur
+
 Title of the window
 Titre de la fenêtre
+
+Today
+Aujourd’hui
 
 Too small: Ristux needs {}
 Trop petit : Ristux a besoin de {}
@@ -1043,6 +1775,12 @@ Essayez une plus grande ville proche.
 
 Try again
 Réessayer
+
+Try an English word
+Essayez un mot anglais
+
+Try an English word, or U+00E9
+Essayez un mot anglais, ou U+00E9
 
 Try it here
 Essayez ici
@@ -1071,6 +1809,12 @@ Tapez une partie d’un nom pour chercher. Il y est maintenant {}.
 Type a passphrase, or choose not to encrypt the disk.
 Tapez une phrase secrète, ou choisissez de ne pas chiffrer le disque.
 
+Type a time such as 7:30
+Tapez une heure comme 7:30
+
+Type minutes, or such as 1h 30m
+Tapez des minutes, ou par exemple 1h 30m
+
 Type something
 Écrivez quelque chose
 
@@ -1086,17 +1830,53 @@ Tapez {} pour continuer, ou revenez en arrière.
 Type {} to install on this disk
 Tapez {} pour installer sur ce disque
 
+Type {} to show that you mean it
+Tapez {} pour confirmer
+
+Typography
+Typographie
+
 USB device {}
 Appareil USB {}
 
+Unknown
+Inconnu
+
 Unlock
 Déverrouiller
+
+Unlock {}
+Déverrouiller {}
+
+Unlock…
+Déverrouiller…
+
+Unpack all
+Tout extraire
+
+Unpack the chosen…
+Extraire la sélection…
+
+Unpack {}
+Extraire {}
+
+Until
+À
+
+Up
+Remonter
 
 Update
 Mettre à jour
 
 Updates
 Mises à jour
+
+Updates…
+Mises à jour…
+
+Usage
+Utilisation
 
 Use
 Utiliser
@@ -1140,20 +1920,50 @@ Utilise {}, et garde tout le reste. {}
 Volume
 Volume
 
+Warnings
+Avertissements
+
+Web browser
+Navigateur web
+
 Wednesday
 mercredi
+
+Week
+Semaine
 
 Welcome to Ristux
 Bienvenue dans Ristux
 
+What cannot be saved will be lost. A copy before is a good idea.
+Ce qui ne peut être sauvé sera perdu. Mieux vaut faire une copie avant.
+
+What chooses a window
+Ce qui choisit une fenêtre
+
 What is in the file will be gone.
 Ce qu’il y a dans le fichier sera perdu.
+
+What is it?
+De quoi s’agit-il ?
+
+What only it has needed goes, too. Your files stay.
+Ce qui ne servait qu’à lui disparaît aussi. Vos fichiers restent.
 
 What should come first?
 Que faut-il montrer en premier ?
 
+What takes the room
+Ce qui prend la place
+
 What was on the disk before is still there.
 Ce qui était sur le disque avant y est toujours.
+
+What you add is here then
+Ce que vous ajoutez apparaîtra ici
+
+When does it begin?
+Quand cela commence-t-il ?
 
 When nobody is there, after this time. 0 is for never.
 Quand il n’y a personne, après ce délai. 0 pour jamais.
@@ -1164,6 +1974,15 @@ Où êtes-vous ?
 Where should Ristux go?
 Où installer Ristux ?
 
+Where to?
+Où ?
+
+Where?
+Où ?
+
+Which directory?
+Quel répertoire ?
+
 Which keyboard do you have?
 Quel clavier avez-vous ?
 
@@ -1172,6 +1991,9 @@ Qui a le disque peut lire tous les fichiers.
 
 Who will use this computer?
 Qui va utiliser cet ordinateur ?
+
+Wi-Fi
+Wi-Fi
 
 Windows
 Fenêtres
@@ -1182,14 +2004,38 @@ Des fenêtres, une barre et une souris.
 With files of their own
 Avec ses propres fichiers
 
+With the pointer, the window below it gets the keys without a click.
+Avec le pointeur, la fenêtre au-dessous reçoit les touches sans clic.
+
+With windows
+Avec des fenêtres
+
+Without a time, it is all of the day.
+Sans heure, c’est toute la journée.
+
+Workspace {}
+Espace de travail {}
+
 Workspaces
 Espaces de travail
+
+World
+Monde
+
+Write an image
+Écrire une image
+
+Write an image to {}
+Écrire une image sur {}
 
 Write over `{}`?
 Remplacer « {} » ?
 
 Write over it
 Remplacer
+
+Year
+Année
 
 Yes. Do not forget the passphrase.
 Oui. N’oubliez pas la phrase secrète.
@@ -1265,6 +2111,9 @@ des données de Windows
 
 for example: @ # - _ / \ | ~ ñ
 par exemple : @ # - _ / \ | ~ ç
+
+no partitions
+pas de partitions
 
 no program opens files of the kind {}
 aucun programme n’ouvre les fichiers du type {}
@@ -1386,8 +2235,17 @@ vous n’avez pas de corbeille
 {} ended with {}
 {} s’est terminé avec {}
 
+{} events were added
+{} événements ont été ajoutés
+
 {} files
 {} fichiers
+
+{} files or directories
+{} fichiers ou répertoires
+
+{} files, {}
+{} fichiers, {}
 
 {} h {} min
 {} h {} min
@@ -1422,17 +2280,35 @@ vous n’avez pas de corbeille
 {} items
 {} éléments
 
+{} messages
+{} messages
+
+{} min
+{} min
+
+{} more
+{} de plus
+
 {} of {}
 {} sur {}
 
 {} of {} GiB in use
 {} sur {} Gio utilisés
 
+{} of {} used
+{} sur {} occupés
+
 {} on {}
 {} sur {}
 
+{} processes
+{} processus
+
 {} that are free
 {} libres
+
+{} that nothing uses
+{} non utilisés
 
 {} was pulled out
 {} a été retiré
@@ -1454,6 +2330,9 @@ vous n’avez pas de corbeille
 
 {}: no driver yet
 {} : pas encore de pilote
+
+{}: {}
+{} : {}
 
 {}{} is no number
 {}{} n’est pas un nombre

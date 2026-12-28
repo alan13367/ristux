@@ -89,6 +89,10 @@ enum Message {
     MarkAll,
     Open,
     Terminal,
+    /// Makes an archive of what is marked.
+    Archive,
+    /// Shows what takes the room here.
+    Usage,
     Take(bool),
     Paste,
     CopyPath,
@@ -460,6 +464,12 @@ impl Files {
 
     fn path(&self, at: usize) -> Option<PathBuf> {
         Some(self.directory.join(&self.entries.get(at)?.name))
+    }
+
+    fn launch(&mut self, words: Vec<String>) {
+        if let Err(error) = start::start(&words, None) {
+            self.problem = Some(error.to_string());
+        }
     }
 
     fn marked_paths(&self) -> Vec<PathBuf> {
@@ -1137,6 +1147,7 @@ impl Files {
                     "",
                     Message::Terminal,
                 ),
+                entry("chart-pie", tr!("What takes the room"), "", Message::Usage),
                 entry("check", tr!("Choose all"), "Ctrl+A", Message::MarkAll),
             ],
             false => vec![
@@ -1146,6 +1157,7 @@ impl Files {
                 entry("scissors", tr!("Cut"), "Ctrl+X", Message::Take(true)),
                 paste,
                 entry("file-text", tr!("Copy the path"), "", Message::CopyPath),
+                entry("archive", tr!("Make an archive…"), "", Message::Archive),
                 line(),
                 entry("pencil", tr!("Rename"), "F2", Message::Rename).off(self.marked.len() > 1),
                 entry(
@@ -1390,10 +1402,17 @@ impl Program for Files {
             Message::Open => self.open(),
             Message::Terminal => {
                 let directory = self.directory.to_string_lossy().into_owned();
-                let words = ["/bin/terminal".into(), "-d".into(), directory];
-                if let Err(error) = start::start(&words, None) {
-                    self.problem = Some(error.to_string());
-                }
+                self.launch(vec!["/bin/terminal".into(), "-d".into(), directory]);
+            }
+            Message::Usage => {
+                let directory = self.directory.to_string_lossy().into_owned();
+                self.launch(vec!["/bin/disk-usage".into(), directory]);
+            }
+            Message::Archive => {
+                let mut words = vec!["/bin/archives".into(), "--create".into()];
+                let paths = self.marked_paths();
+                words.extend(paths.iter().map(|path| path.to_string_lossy().into_owned()));
+                self.launch(words);
             }
             Message::Take(is_cut) => {
                 let paths = self.marked_paths();

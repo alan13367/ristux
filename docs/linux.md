@@ -37,8 +37,13 @@ their package managers get from their servers:
 ## Programs with windows
 
 ```sh
+linux search terminal                 # '*' marks what is there already
 sudo linux install foot               # it is in the launcher then
+linux packages                        # what somebody has asked for
+sudo linux uninstall foot             # with what only it needed
 ```
+
+`software` does the same on the desktop.
 
 - **They are programs of the desktop like all others.** The launcher and the panel read the
   `.desktop` files of all systems, with icons from there (PNG, not SVG), and start the programs

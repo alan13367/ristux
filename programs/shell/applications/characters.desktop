@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Characters
+Name[es]=Caracteres
+Comment=Signs that no keyboard has
+Comment[es]=Signos que no están en el teclado
+Exec=/bin/characters
+Icon=case-sensitive
+Keywords=symbol;unicode;greek;arrow;símbolo;griego;flecha;

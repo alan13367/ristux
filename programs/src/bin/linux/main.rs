@@ -1,6 +1,7 @@
 //! Gets systems that were made for Linux, and runs their programs in a sandbox.
 //! `docs/linux.md` has the design.
 
+mod packages;
 mod source;
 mod windows;
 
@@ -38,7 +39,10 @@ const KNOWN: Known = Known {
 
 const HELP: &str = "\
 Usage: linux add [--from=ARCHIVE] NAME
+       linux search [-s NAME] WORD...
        linux install [-s NAME] PACKAGE...
+       linux uninstall [-s NAME] PACKAGE...
+       linux packages [-s NAME]
        linux upgrade [-s NAME]
        linux outdated [-s NAME]
        linux run [OPTION]... COMMAND [ARGUMENT]...
@@ -50,7 +54,10 @@ Run programs that were made for Linux. They come with a system of their own, whi
 a directory and changes nothing outside.
 
   add        get a system: 'alpine', which is small, or 'debian', for which there is more
+  search     find packages by their name and description. '*' marks those that are there
   install    add packages to it, such as python3 or nodejs
+  uninstall  remove packages, and what only they needed
+  packages   show the packages that somebody has asked for
   upgrade    get the newest version of its packages
   outdated   show the packages for which there is a newer version, in all systems
   run        run one of its programs
@@ -70,7 +77,7 @@ A program can use the working directory, unless that is the home directory itsel
 belongs to the system. It has another home directory, which stays, and nothing else of
 yours. 'sandbox run --root=/var/lib/linux/NAME' has more options.
 
-Only root can use add, install, upgrade, outdated, use, and remove.
+Only root can use add, install, uninstall, upgrade, outdated, use, and remove.
 ";
 
 const PLACE: &str = "/var/lib/linux";
@@ -108,7 +115,10 @@ fn main() -> ExitCode {
             Ok(())
         }
         (b"add", Some(wanted)) => add(&wanted),
+        (b"search", Some(wanted)) => packages::search(&wanted),
         (b"install", Some(wanted)) => install(&wanted),
+        (b"uninstall", Some(wanted)) => uninstall(&wanted),
+        (b"packages", Some(wanted)) => packages::list(&wanted),
         (b"upgrade", Some(wanted)) => upgrade(&wanted),
         (b"outdated", Some(wanted)) => outdated(&wanted),
         (b"run", Some(wanted)) => run(&wanted),
@@ -117,8 +127,8 @@ fn main() -> ExitCode {
         (b"use", Some(wanted)) => choose(&wanted),
         (b"remove", Some(wanted)) => remove(&wanted),
         _ => Err(
-            "this needs add, install, upgrade, outdated, run, shell, list, use, or remove. \
-                  Try 'linux --help'"
+            "this needs add, search, install, uninstall, packages, upgrade, outdated, run, \
+             shell, list, use, or remove. Try 'linux --help'"
                 .into(),
         ),
     });
@@ -355,20 +365,25 @@ fn add_people(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What fits to the manager of packages of a system.
+fn fitting<'a>(root: &Path, alpine: &'a str, debian: &'a str) -> Result<&'a str> {
+    if root.join("sbin/apk").exists() {
+        Ok(alpine)
+    } else if root.join("usr/bin/apt-get").exists() {
+        Ok(debian)
+    } else {
+        Err(format!(
+            "{} has neither apk nor apt. Use its own program in 'linux shell -w {}'",
+            title(root),
+            root.display()
+        ))
+    }
+}
+
 /// A command that runs one of the managers of packages, which may change the system.
 fn manager(root: &Path, words: &[OsString], alpine: &str, debian: &str) -> Result<Command> {
     add_people(root)?;
-    let script = if root.join("sbin/apk").exists() {
-        alpine
-    } else if root.join("usr/bin/apt-get").exists() {
-        debian
-    } else {
-        let name = title(root);
-        return Err(format!(
-            "{name} has neither apk nor apt. Use its own program in 'linux shell -w {}'",
-            root.display()
-        ));
-    };
+    let script = fitting(root, alpine, debian)?;
     let mut right = OsString::from("--write=");
     right.push(root);
     let mut command = sandbox(root, true);
@@ -384,19 +399,12 @@ fn manage(wanted: &Wanted, words: &[OsString], alpine: &str, debian: &str) -> Re
     let status = status.map_err(|err| format!("sandbox: {}", describe(&err)))?;
     match status.success() {
         true => Ok(()),
-        false => Err("the packages could not be installed".into()),
+        false => Err("the packages could not be changed".into()),
     }
 }
 
 fn install(wanted: &Wanted) -> Result<()> {
-    if wanted.words.is_empty() {
-        return Err("this needs the names of packages".into());
-    }
-    let words: Vec<_> = wanted
-        .words
-        .iter()
-        .map(|word| word.to_string_lossy())
-        .collect();
+    let words = packages::names(wanted)?;
     check_root(&format!("install {}", words.join(" ")))?;
     add_packages(wanted, &wanted.words)?;
     let missing = windows::missing(&system(wanted)?);
@@ -415,6 +423,23 @@ fn add_packages(wanted: &Wanted, names: &[OsString]) -> Result<()> {
         "exec apk add --update-cache \"$@\"",
         "export DEBIAN_FRONTEND=noninteractive; apt-get -q update &&
          exec apt-get -q -y --no-install-recommends install \"$@\"",
+    )
+}
+
+fn uninstall(wanted: &Wanted) -> Result<()> {
+    let words = packages::names(wanted)?;
+    check_root(&format!("uninstall {}", words.join(" ")))?;
+    let root = system(wanted)?;
+    // `apk` says nothing about names that it does not know.
+    let there = packages::installed(&root);
+    if let Some(name) = words.iter().find(|name| there.iter().all(|it| it.name != **name)) {
+        return Err(format!("{name} is not installed"));
+    }
+    manage(
+        wanted,
+        &wanted.words,
+        "exec apk del \"$@\"",
+        "export DEBIAN_FRONTEND=noninteractive; exec apt-get -q -y --autoremove remove \"$@\"",
     )
 }
 
@@ -542,7 +567,7 @@ fn old_packages(text: &str) -> Vec<&str> {
         match (first, second) {
             ("Inst", name) => Some(name),
             // The version and the number of the package follow the name.
-            (package, "<") => Some(package.rsplitn(3, '-').last().unwrap_or(package)),
+            (package, "<") => Some(packages::split(package).0),
             _ => None,
         }
     };
