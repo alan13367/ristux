@@ -25,7 +25,7 @@ use ristux_settings::{Desktop, Watcher};
 use ristux_shell::notices::Notice;
 use ristux_terminal::{Mouse, Terminal};
 use ristux_window::{
-    Event, Held, Key, LEFT_BUTTON, MIDDLE_BUTTON, Options, Pointer, Selection, Shape, Things,
+    Description, Event, Held, Key, LEFT_BUTTON, MIDDLE_BUTTON, Options, Pointer, Selection, Shape, Things,
     Window, Wish, files, watch,
 };
 
@@ -310,9 +310,38 @@ impl App {
                 let text = keys::pasted(text.as_bytes(), &self.terminal.modes);
                 self.shell.type_text(&text);
             }
+            Event::Asked(number) => self.window.describe(number, &self.describe())?,
             Event::Gone | Event::Others | Event::Replaced => {}
         }
         Ok(())
+    }
+
+    /// The rows that can be seen, for whoever does not look at the picture.
+    fn describe(&self) -> Description {
+        let mut all = Description::default();
+        let columns = self.terminal.columns;
+        let history = self.terminal.history();
+        let earlier = history.iter().skip(history.len() - self.back);
+        let rows = earlier.map(Vec::as_slice);
+        let rows = rows.chain(self.terminal.cells().chunks(columns));
+        let cursor = self.terminal.position().0 + self.back;
+        for (number, row) in rows.take(self.terminal.rows).enumerate() {
+            let text: String = row
+                .iter()
+                .filter(|cell| !cell.is_tail())
+                .map(|cell| match cell.has(ristux_terminal::HIDDEN) {
+                    true => ' ',
+                    false => cell.character,
+                })
+                .collect();
+            let is_here = number == cursor;
+            if is_here || !text.trim().is_empty() {
+                let (place, size) = self.view.row(number, columns);
+                let more = if is_here { "cursor" } else { "" };
+                all.add(place, size, "line", text.trim_end(), more);
+            }
+        }
+        all
     }
 
     fn resize(&mut self) -> Result<(), Box<dyn Error>> {

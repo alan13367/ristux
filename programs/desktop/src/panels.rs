@@ -76,6 +76,8 @@ pub struct Panel {
     /// The size that the program was told.
     told: Option<(i32, i32)>,
     pub is_shown: bool,
+    /// It shows what a model does on the screen, which tells the model nothing.
+    pub is_of_assistant: bool,
 }
 
 impl Wishes {
@@ -173,7 +175,7 @@ impl Desktop {
     }
 
     /// Gives all panels their places, and windows what is left.
-    fn arrange_panels(&mut self) {
+    pub fn arrange_panels(&mut self) {
         let screen = Rect::at(Point::default(), self.size);
         let mut keys: Vec<Key> = self.panels.keys().copied().collect();
         // Those that take room come first, and the first ones are at the edge.
@@ -296,7 +298,7 @@ impl Desktop {
     }
 
     /// Large windows follow when the room for them changes.
-    fn fit_large(&mut self) {
+    pub fn fit_large(&mut self) {
         for key in self.stack.clone() {
             self.place_again(key);
         }
@@ -331,7 +333,11 @@ impl Dispatch<ZwlrLayerShellV1, ()> for Desktop {
         data: &mut DataInit<Self>,
     ) {
         let zwlr_layer_shell_v1::Request::GetLayerSurface {
-            id, surface, layer, ..
+            id,
+            surface,
+            layer,
+            namespace,
+            ..
         } = request
         else {
             return;
@@ -357,6 +363,7 @@ impl Dispatch<ZwlrLayerShellV1, ()> for Desktop {
             next_area: Rect::default(),
             told: None,
             is_shown: false,
+            is_of_assistant: namespace == "assistant",
         };
         desktop.panels.insert(key, panel);
     }

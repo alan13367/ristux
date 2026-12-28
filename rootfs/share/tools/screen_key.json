@@ -1,0 +1,11 @@
+{
+  "description": "Press a key or several together, such as ctrl+s, alt+tab, super, or pagedown, and show the desktop afterwards. Super opens the launcher, which finds programs by their names.",
+  "params": {
+    "keys": {
+      "type": "string",
+      "description": "The names of the keys, with + between them"
+    }
+  },
+  "command": "screen key {{keys}} && sleep 0.3 && screen show",
+  "timeout_secs": 120
+}

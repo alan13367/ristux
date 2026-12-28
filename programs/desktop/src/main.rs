@@ -4,6 +4,8 @@
 //! `desktop [PROGRAM [ARGUMENT...]]` ends together with that program, with its status.
 
 mod clipboard;
+mod control;
+mod describers;
 mod desktop;
 mod devices;
 mod input;
@@ -16,6 +18,7 @@ mod pull;
 mod screen;
 mod session;
 mod shell;
+mod sizes;
 mod spaces;
 mod surfaces;
 mod system;
@@ -42,12 +45,14 @@ use ristux_drawing::{geometry, paint, text};
 use ristux_settings::Watcher;
 
 use crate::{
+    control::Control,
     desktop::{Desktop, Shot},
     devices::Device,
     geometry::Rect,
     paint::{Canvas, CpuPainter, Picture},
     screen::Screen,
     session::{Given, Session, Wish},
+    sizes::Sizes,
 };
 
 /// What opens with Ctrl+Alt+T.
@@ -121,8 +126,9 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
     }
     let mut screen = Screen::new(file)?;
     let mut display = Display::<Desktop>::new()?;
-    let size = (screen.width, screen.height);
+    let mut size = (screen.width, screen.height);
     let mut desktop = Desktop::new(&display.handle(), size, screen.rate);
+    desktop.screen_sizes.clone_from(&screen.sizes);
     let listener = ListeningSocket::bind_auto("wayland", 0..32)?;
     // SAFETY: no other thread is running yet.
     unsafe {
@@ -137,6 +143,7 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
     let is_login = env::var_os("RISTUX_LOGIN").is_some();
     let watcher = Watcher::new(&ristux_settings::path()).ok();
     desktop.apply_settings(ristux_settings::Desktop::read());
+    let mut sizes = Sizes::new(screen.size(), &desktop.settings);
     let mut handle = display.handle();
     let handle = &mut handle;
     let (mut session, program) = match command {
@@ -160,6 +167,13 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
             (None, Some(session::start(command, given)?))
         }
     };
+    // Without a session there is nobody who could be asked, and before the login nobody may ask.
+    let mut control = match (&session, listener.socket_name()) {
+        (Some(_), Some(name)) if !is_login => Control::open(name)
+            .inspect_err(|error| eprintln!("desktop: no program can use the screen: {error}"))
+            .ok(),
+        _ => None,
+    };
     let mut devices: Vec<Device> = Vec::new();
     let mut inputs = Vec::new();
     let mut painter = CpuPainter;
@@ -177,6 +191,16 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
             let words = ["/bin/sh", "-c", &command].map(OsString::from);
             if let Err(error) = session::start(&words, Given::default()) {
                 eprintln!("desktop: {command}: {error}");
+            }
+        }
+        if let Some(wanted) = sizes.next(&desktop.settings, Instant::now()) {
+            match screen.change(wanted) {
+                Ok(()) => {
+                    size = (screen.width, screen.height);
+                    whole = None;
+                    desktop.use_size(size, screen.rate);
+                }
+                Err(error) => eprintln!("desktop: the size {wanted}: {error}"),
             }
         }
         desktop.arrange_tiles();
@@ -209,6 +233,11 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
             // The time may only have come for this.
             let lock_at = lock_at.filter(|_| !desktop.is_locked);
             next = session.tend(handle).into_iter().chain(lock_at).min();
+        }
+        next = next.into_iter().chain(sizes.end()).min();
+        if let Some(control) = &mut control {
+            let own = control.tend(&mut desktop, &mut painter);
+            next = next.into_iter().chain(own).min();
         }
         if desktop.wants_frame && !screen.is_busy() {
             let damage = if desktop.zoom > 1 {
@@ -252,6 +281,7 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
             &mut files,
             session.iter().flat_map(|session| session.files()),
         );
+        let of_control = add(&mut files, control.iter().flat_map(Control::files));
         let of_devices = add(&mut files, devices.iter().map(|device| device.as_fd()));
         let timeout = next.map(|next| {
             let rest = next.saturating_duration_since(Instant::now());
@@ -266,7 +296,12 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
         let mut is_ready = ready[of_devices].iter();
         devices.retain_mut(|device| is_ready.next() != Some(&true) || device.read(&mut inputs));
         for (time, input) in inputs.drain(..) {
-            desktop.input(time, input);
+            let is_used = control
+                .as_mut()
+                .is_some_and(|control| control.is_stopped_by(&mut desktop, input));
+            if !is_used {
+                desktop.input(time, desktop.adjusted(input));
+            }
         }
         if ready[3] {
             match system::receive_file(&seat) {
@@ -298,6 +333,11 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
             for wish in session.look(of_session, handle) {
                 match wish {
                     Wish::Launcher => desktop.wants_launcher = true,
+                    Wish::Task(task) => {
+                        if let Err(error) = session.start_task(handle, task) {
+                            eprintln!("desktop: /bin/assistant: {error}");
+                        }
+                    }
                     Wish::Lock => desktop.wants_lock = true,
                     Wish::Unlocked => desktop.unlock(),
                     Wish::LogOut => desktop.is_over = true,
@@ -305,6 +345,10 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
                     Wish::Restart => system::send(&seat, b"restart")?,
                 }
             }
+        }
+        let of_control = &ready[of_control];
+        if let Some(control) = control.as_mut().filter(|_| of_control.contains(&true)) {
+            control.look(of_control, &mut desktop, handle);
         }
         if ready[of_program].contains(&true) {
             return Ok(program.map_or(1, |mut program| program.status()));

@@ -3,7 +3,7 @@
 # YAWL_SHELL; 'unset YAWL_SHELL' turns that off.
 #
 # Commands can change the working directory, /tmp, and what Cargo keeps. They reach the network,
-# and can ask with 'request'. Keys and other files of the user do not exist for them, and their
+# and can ask with 'request', or for the desktop with 'screen'. Keys and other files of the user do not exist for them, and their
 # home directory is another one. All commands of an agent are in the same sandbox, so what they
 # leave running, also in 'tmux', goes on until the agent ends.
 
@@ -26,6 +26,7 @@ for path in .gitconfig .config/git .yawl/tools .yawl/skills .yawl/artifacts; do
 done
 [ -d "$HOME/.cargo" ] && set -- --write "$HOME/.cargo" "$@"
 [ -S /run/requests.sock ] && set -- --requests "$@"
+[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY-control" ] && set -- --screen "$@"
 # Whoever has started this can be gone already.
 [ "$agent" -gt 1 ] && set -- --with "$agent" "$@"
 exec sandbox run --write . --write /tmp --net all "$@"

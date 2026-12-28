@@ -1,0 +1,6 @@
+{
+  "description": "Look at the desktop of the person at the computer: the windows, and the buttons, fields, and texts in them, each with its place as X Y WIDTH HEIGHT. The first use asks the person. Exit status 1 with 'the user has not allowed' means that they refused: ask in the chat then instead of trying again.",
+  "params": {},
+  "command": "screen show",
+  "timeout_secs": 120
+}

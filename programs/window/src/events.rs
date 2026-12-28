@@ -47,6 +47,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 use crate::{
     Event, Events, Held, Key, Pointer,
     clipboard::Clipboard,
+    describer::{RistuxDescriberV1, ristux_describer_v1},
     others::{Other, Workspace},
 };
 use wayland_protocols::ext::workspace::v1::client::ext_workspace_manager_v1::ExtWorkspaceManagerV1;
@@ -103,6 +104,7 @@ pub struct State {
     shape: Shape,
     entered: Option<u32>,
     pub shapes: Option<WpCursorShapeDeviceV1>,
+    pub describer: Option<RistuxDescriberV1>,
 
     place: (f64, f64),
     wheel_steps: i32,
@@ -114,6 +116,10 @@ pub struct State {
     pub workspace_manager: Option<ExtWorkspaceManagerV1>,
     /// The size of the screen in pixels.
     pub screen: (i32, i32),
+    /// All that it can have, with how many pictures in a second, and the one of now first.
+    pub screen_sizes: Vec<(i32, i32, i32)>,
+    /// Those that were told since the last end of a list.
+    next_sizes: Vec<(i32, i32, i32)>,
 }
 
 impl State {
@@ -140,6 +146,7 @@ impl State {
             shape: Shape::Default,
             entered: None,
             shapes: None,
+            describer: None,
             place: (0.0, 0.0),
             wheel_steps: 0,
             wheel_way: 0.0,
@@ -148,6 +155,8 @@ impl State {
             workspaces: Vec::new(),
             workspace_manager: None,
             screen: (0, 0),
+            screen_sizes: Vec::new(),
+            next_sizes: Vec::new(),
         }
     }
 
@@ -297,9 +306,30 @@ dispatch!(WlRegistry, wl_registry::Event, |state, _registry, event| {
 });
 
 dispatch!(WlOutput, wl_output::Event, |state, _output, event| {
-    if let wl_output::Event::Mode { width, height, .. } = event {
-        state.screen = (width, height);
+    match event {
+        wl_output::Event::Mode {
+            flags,
+            width,
+            height,
+            refresh,
+        } => {
+            let size = (width, height, refresh / 1000);
+            let is_now = flags.into_result().is_ok_and(|it| it.contains(wl_output::Mode::Current));
+            if is_now {
+                state.screen = (width, height);
+                state.next_sizes.insert(0, size);
+            } else {
+                state.next_sizes.push(size);
+            }
+        }
+        wl_output::Event::Done => state.screen_sizes = std::mem::take(&mut state.next_sizes),
+        _ => {}
     }
+});
+
+dispatch!(RistuxDescriberV1, ristux_describer_v1::Event, |state, _describer, event| {
+    let ristux_describer_v1::Event::Ask { serial, .. } = event;
+    state.events.push_back(Event::Asked(serial));
 });
 
 dispatch!(XdgWmBase, xdg_wm_base::Event, |_state, base, event| {

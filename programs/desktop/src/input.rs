@@ -29,10 +29,11 @@ use crate::{
     pull::Pulled,
     shell::Size,
     surfaces::{Key, Role, key_of},
-    theme::{self, BUTTONS, Button, Shape},
+    theme::{self, Button, Shape},
 };
 
-const LEFT: u16 = 0x110;
+pub const LEFT: u16 = 0x110;
+const RIGHT: u16 = 0x111;
 /// How far a large window has to be pulled before it comes off.
 const PULL: i32 = 8;
 /// How wide the invisible border is that changes the size of a window.
@@ -47,15 +48,15 @@ const BOTTOM: u32 = 2;
 const ON_LEFT: u32 = 4;
 const ON_RIGHT: u32 = 8;
 
-const KEY_ESCAPE: u16 = 1;
+pub const KEY_ESCAPE: u16 = 1;
 
 pub const SHIFT: u32 = 1;
 const CAPS: u32 = 2;
 pub const CTRL: u32 = 4;
-const ALT: u32 = 8;
+pub const ALT: u32 = 8;
 const NUM: u32 = 16;
-const SUPER: u32 = 64;
-const ALT_GR: u32 = 128;
+pub const SUPER: u32 = 64;
+pub const ALT_GR: u32 = 128;
 
 /// What is below the pointer.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -141,10 +142,14 @@ pub struct Keyboard {
 }
 
 impl Pointer {
+    /// On a smaller screen it could be outside.
+    pub fn keep_within(&mut self, size: (i32, i32)) {
+        self.x = self.x.clamp(0.0, f64::from(size.0 - 1));
+        self.y = self.y.clamp(0.0, f64::from(size.1 - 1));
+    }
+
     pub fn new(size: (i32, i32)) -> Self {
-        let shapes = Shape::ALL.map(theme::pointer);
-        let shapes = shapes.map(|(picture, (x, y))| (picture, Point::new(x, y)));
-        Self {
+        let mut pointer = Self {
             x: f64::from(size.0) / 2.0,
             y: f64::from(size.1) / 2.0,
             resources: Vec::new(),
@@ -157,8 +162,19 @@ impl Pointer {
             pressed: None,
             last_title_click: None,
             cursor: Cursor::Shape(Shape::Arrow),
-            shapes: shapes.into(),
-        }
+            shapes: Vec::new(),
+        };
+        pointer.draw_shapes(100);
+        pointer
+    }
+
+    /// Draws all shapes for a size in per cent.
+    pub fn draw_shapes(&mut self, size: i32) {
+        let shapes = Shape::ALL.iter().map(|shape| {
+            let (picture, (x, y)) = theme::pointer(*shape, size as f32 / 100.0);
+            (picture, Point::new(x, y))
+        });
+        self.shapes = shapes.collect();
     }
 
     pub fn place(&self) -> Point {
@@ -308,6 +324,23 @@ impl Desktop {
         self.focus_keyboard(None);
     }
 
+    /// What a mouse says, the way the user wants it.
+    pub fn adjusted(&self, input: Input) -> Input {
+        match input {
+            Input::Move(x, y) => {
+                let speed = f64::from(self.settings.pointer_speed) / 100.0;
+                Input::Move(x * speed, y * speed)
+            }
+            Input::Button(LEFT, is_pressed) if self.settings.is_left_handed => {
+                Input::Button(RIGHT, is_pressed)
+            }
+            Input::Button(RIGHT, is_pressed) if self.settings.is_left_handed => {
+                Input::Button(LEFT, is_pressed)
+            }
+            input => input,
+        }
+    }
+
     pub fn input(&mut self, time: u32, input: Input) {
         self.last_input = Instant::now();
         match input {
@@ -322,6 +355,13 @@ impl Desktop {
             Input::Wheel(x, y) => self.wheel(time, x, y),
             Input::Key(code, is_pressed) => self.key(time, code, is_pressed),
         }
+    }
+
+    /// A key that was pressed for the desktop itself, so programs hear nothing of it.
+    pub fn use_key(&mut self, code: u16) {
+        self.keyboard.alone = None;
+        self.keyboard.held.push(code);
+        self.keyboard.used.push(code);
     }
 
     // The mouse
@@ -415,9 +455,8 @@ impl Desktop {
                 if window.size == Size::Normal && at.y < whole.y + 3 {
                     return Target::Border(key, TOP);
                 }
-                let index = (area.right() - 1 - at.x) / self.sizes.button;
-                return match BUTTONS.get(index as usize) {
-                    Some(button) => Target::Button(key, *button),
+                return match self.sizes.button_at(at.x - area.x, area.width) {
+                    Some(button) => Target::Button(key, button),
                     None => Target::Title(key),
                 };
             }
@@ -470,7 +509,24 @@ impl Desktop {
             Target::Surface(key, origin) => Some((key, origin)),
             _ => None,
         };
+        let was_in = self.pointer.focus.map(|(key, _)| key);
         self.focus_pointer(focus);
+        let is_new = focus.map(|(key, _)| key) != was_in;
+        if is_new && self.settings.focus_follows_pointer {
+            self.focus_below_pointer();
+        }
+    }
+
+    /// Gives the keys to the window below the pointer, which stays where it is among the others.
+    fn focus_below_pointer(&mut self) {
+        let Some((key, _)) = self.pointer.focus.filter(|_| !self.is_locked) else {
+            return;
+        };
+        let window = self.shell_of(key).and_then(|key| self.window_of(key));
+        if window.is_some() && window != self.keyboard_window() && self.popups.is_empty() {
+            self.focus_keyboard(window);
+            self.wants_frame = true;
+        }
     }
 
     pub fn focus_pointer(&mut self, focus: Option<(Key, Point)>) {
@@ -609,7 +665,7 @@ impl Desktop {
     }
 
     /// The window or menu that a part belongs to.
-    fn shell_of(&self, key: Key) -> Option<Key> {
+    pub fn shell_of(&self, key: Key) -> Option<Key> {
         let mut key = key;
         while let Role::Part(parent) = self.surfaces.get(&key)?.role {
             key = parent;

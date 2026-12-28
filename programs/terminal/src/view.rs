@@ -10,17 +10,17 @@ use ristux_terminal::{CROSSED, Cell, ITALIC, Scheme, Shape, Terminal, UNDERLINED
 use crate::{boxes, marked::Marked};
 
 pub const SCHEME: Scheme = Scheme {
-    foreground: 0xd4_d8_e1,
+    foreground: 0xdd_db_d5,
     bright: 0xff_ff_ff,
-    background: 0x16_19_20,
+    background: 0x0f_15_17,
     palette: [
-        0x2b_30_3b, 0xe0_5a_62, 0x7f_b8_5c, 0xdc_a5_50, 0x5b_9b_e8, 0xb4_7a_d9, 0x4d_b3_bd,
-        0xc4_c9_d4, 0x6b_74_85, 0xf0_77_7e, 0x9b_d1_76, 0xf0_c0_6c, 0x7c_b3_f5, 0xcb_95_ec,
+        0x26_31_34, 0xe0_5a_62, 0x7f_b8_5c, 0xdc_a5_50, 0x5b_9b_e8, 0xb4_7a_d9, 0x4d_b3_bd,
+        0xcb_c9_c2, 0x6c_7a_7b, 0xf0_77_7e, 0x9b_d1_76, 0xf0_c0_6c, 0x7c_b3_f5, 0xcb_95_ec,
         0x6b_cd_d6, 0xff_ff_ff,
     ],
 };
-const MARKED: u32 = 0x36_4a_6e;
-const CURSOR: u32 = 0xe6_e9_ef;
+const MARKED: u32 = 0x5a_34_26;
+const CURSOR: u32 = 0xf2_6b_3a;
 /// Between the text and the edge of the window.
 const EDGE: i32 = 6;
 pub const SMALLEST_SIZE: f32 = 7.0;
@@ -113,6 +113,13 @@ impl View {
         let count = |size: i32, place: i32| ((size - 2 * EDGE) / place).max(1) as usize;
         let rows = count(height, self.place.1).min(1000);
         (rows, count(width, self.place.0).clamp(2, 2000))
+    }
+
+    /// Where a row is in the window, and its size.
+    pub fn row(&self, number: usize, columns: usize) -> ((i32, i32), (i32, i32)) {
+        let (width, height) = self.place;
+        let place = (EDGE, EDGE + number as i32 * height);
+        (place, (columns as i32 * width, height))
     }
 
     /// The column and the row at a place in the window. Also returns whether it is in the right

@@ -5,7 +5,11 @@
 
 use std::rc::Rc;
 
-use crate::geometry::{Point, Rect, Region};
+use crate::{
+    geometry::{Point, Rect, Region},
+    shapes::distance,
+    text::fade,
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct Picture {
@@ -36,25 +40,44 @@ pub enum Content {
     Color(u32),
     /// A part of a picture, from this pixel on, which has the size of the area.
     Picture(Rc<Picture>, Point),
+    /// A picture with a middle row and a middle column that repeat until it fills the area.
+    Stretched(Rc<Picture>),
 }
 
 pub struct Item {
     pub area: Rect,
     pub content: Content,
+    /// The window that this belongs to, whose two lower corners are round, and their radius.
+    pub rounded: Option<(Rect, i32)>,
 }
 
 impl Item {
-    pub fn picture(picture: &Rc<Picture>, place: Point) -> Self {
+    pub fn new(area: Rect, content: Content) -> Self {
         Self {
-            area: picture.area().moved(place),
-            content: Content::Picture(Rc::clone(picture), Point::default()),
+            area,
+            content,
+            rounded: None,
         }
+    }
+
+    pub fn picture(picture: &Rc<Picture>, place: Point) -> Self {
+        let content = Content::Picture(Rc::clone(picture), Point::default());
+        Self::new(picture.area().moved(place), content)
+    }
+
+    /// The squares with the round corners, or nothing.
+    fn corners(&self) -> [Rect; 2] {
+        self.rounded.map_or_else(Default::default, |(window, radius)| {
+            let y = window.bottom() - radius;
+            [window.x, window.right() - radius].map(|x| Rect::new(x, y, radius, radius))
+        })
     }
 
     fn is_opaque(&self) -> bool {
         match &self.content {
             Content::Color(color) => color >> 24 == 0xff,
             Content::Picture(picture, _) => picture.is_opaque,
+            Content::Stretched(_) => false,
         }
     }
 }
@@ -103,15 +126,62 @@ impl Painter for CpuPainter {
                 continue;
             }
             if item.is_opaque() {
-                damage.remove(item.area);
+                // What is below the corners can be seen.
+                let mut hidden = Region::default();
+                hidden.add(item.area);
+                item.corners().into_iter().for_each(|it| hidden.remove(it));
+                hidden.rects().iter().for_each(|it| damage.remove(*it));
             }
             visible.push((item, parts));
         }
         for (item, parts) in visible.iter().rev() {
+            let corners = item.corners();
             for part in parts.rects() {
-                draw(canvas, item, *part);
+                let mut rest = Region::default();
+                rest.add(*part);
+                for corner in corners {
+                    rest.remove(corner);
+                    if let Some(part) = corner.intersection(*part) {
+                        draw_corner(canvas, item, part);
+                    }
+                }
+                rest.rects().iter().for_each(|it| draw(canvas, item, *it));
             }
         }
+    }
+}
+
+/// Draws a part in which the edge of a window bends.
+fn draw_corner(canvas: &mut Canvas, item: &Item, part: Rect) {
+    let (Content::Picture(picture, from), Some((window, radius))) = (&item.content, item.rounded)
+    else {
+        return draw(canvas, item, part);
+    };
+    let from = *from - item.area.place();
+    for y in part.y..part.bottom() {
+        for x in part.x..part.right() {
+            let source = Point::new(x, y) + from;
+            if !picture.area().contains(source) {
+                continue;
+            }
+            let color = picture.pixels[(source.y * picture.width + source.x) as usize];
+            let covered = 0.5 - distance(window, radius as f32, x, y);
+            let covered = (covered.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let pixel = &mut canvas.part(y, Rect::new(x, 0, 1, 1))[0];
+            *pixel = over(fade(color, covered), *pixel);
+        }
+    }
+}
+
+/// Where a place in a stretched length comes from.
+fn stretched(place: i32, length: i32, original: i32) -> i32 {
+    let half = (original / 2).min(length / 2);
+    if place < half {
+        place
+    } else if place >= length - half {
+        original - (length - place)
+    } else {
+        original / 2
     }
 }
 
@@ -126,6 +196,29 @@ fn draw(canvas: &mut Canvas, item: &Item, part: Rect) {
                     .part(y, part)
                     .iter_mut()
                     .for_each(|pixel| *pixel = over(*color, *pixel));
+            }
+        }
+        Content::Stretched(picture) => {
+            // Between these, all pixels of a row are the same.
+            let half = (picture.width / 2).min(item.area.width / 2);
+            let left = (item.area.x + half).clamp(part.x, part.right());
+            let right = (item.area.right() - half).clamp(left, part.right());
+            for y in 0..part.height {
+                let row = stretched(part.y + y - item.area.y, item.area.height, picture.height);
+                let start = (row * picture.width) as usize;
+                let source = &picture.pixels[start..start + picture.width as usize];
+                let target = canvas.part(y, part);
+                let (from, to) = ((left - part.x) as usize, (right - part.x) as usize);
+                let color = source[picture.width as usize / 2];
+                if color != 0 {
+                    let middle = target[from..to].iter_mut();
+                    middle.for_each(|pixel| *pixel = over(color, *pixel));
+                }
+                for x in (0..from).chain(to..part.width as usize) {
+                    let place = part.x + x as i32 - item.area.x;
+                    let new = source[stretched(place, item.area.width, picture.width) as usize];
+                    target[x] = over(new, target[x]);
+                }
             }
         }
         Content::Picture(picture, from) => {
@@ -198,6 +291,62 @@ mod tests {
         assert_eq!(over(0x10ff_ffff, 0xffff_ffff), 0xffff_ffff);
     }
 
+    /// Draws all of 40 times 40 pixels, and then all of it again in small parts.
+    fn draw_twice(items: &[Item]) -> Vec<u32> {
+        let mut results = [1, 7].map(|parts| {
+            let mut pixels = vec![0xff00_0000; 1600];
+            let mut canvas = Canvas {
+                width: 40,
+                height: 40,
+                row: 40,
+                pixels: &mut pixels,
+            };
+            for part in 0..parts * parts {
+                let mut damage = Region::default();
+                let size = (40 + parts - 1) / parts;
+                damage.add(Rect::new(part % parts * size, part / parts * size, size, size));
+                CpuPainter.paint(&mut canvas, items, &damage);
+            }
+            pixels
+        });
+        assert_eq!(results[0], results[1]);
+        std::mem::take(&mut results[0])
+    }
+
+    #[test]
+    fn lower_corners_are_round_and_show_what_is_below() {
+        let window = Rect::new(4, 4, 30, 30);
+        let picture = Rc::new(Picture {
+            pixels: vec![0xff00_00ff; 900],
+            is_opaque: true,
+            ..Picture::new(30, 30)
+        });
+        let mut item = Item::picture(&picture, window.place());
+        item.rounded = Some((window, 10));
+        let below = Item::new(Rect::new(0, 0, 40, 40), Content::Color(0xffff_0000));
+        let pixels = draw_twice(&[below, item]);
+        let at = |x: usize, y: usize| pixels[y * 40 + x];
+        assert_eq!((at(4, 4), at(33, 4)), (0xff00_00ff, 0xff00_00ff));
+        assert_eq!((at(4, 33), at(33, 33)), (0xffff_0000, 0xffff_0000));
+        assert_eq!((at(18, 33), at(8, 29)), (0xff00_00ff, 0xff00_00ff));
+        assert!((4..14).any(|x| at(x, 33) & 0xff != 0 && at(x, 33) & 0xff != 0xff));
+    }
+
+    #[test]
+    fn stretched_pictures_keep_their_corners() {
+        let pixels = (1..=9).map(|it| 0xff00_0000 | it).collect();
+        let picture = Rc::new(Picture {
+            pixels,
+            ..Picture::new(3, 3)
+        });
+        let area = Rect::new(2, 3, 20, 10);
+        let pixels = draw_twice(&[Item::new(area, Content::Stretched(picture))]);
+        let at = |x: usize, y: usize| pixels[y * 40 + x] & 0xff;
+        assert_eq!([at(1, 3), at(2, 3), at(10, 3), at(21, 3)], [0, 1, 2, 3]);
+        assert_eq!([at(2, 8), at(10, 8), at(21, 8), at(22, 8)], [4, 5, 6, 0]);
+        assert_eq!([at(2, 12), at(20, 12), at(21, 12), at(2, 13)], [7, 8, 9, 0]);
+    }
+
     #[test]
     fn only_damage_is_drawn_and_the_top_wins() {
         let mut pixels = vec![7; 100];
@@ -213,10 +362,7 @@ mod tests {
             ..Picture::new(2, 2)
         });
         let items = [
-            Item {
-                area: Rect::new(0, 0, 10, 10),
-                content: Content::Color(0xff11_1111),
-            },
+            Item::new(Rect::new(0, 0, 10, 10), Content::Color(0xff11_1111)),
             Item::picture(&picture, Point::new(1, 1)),
             Item::picture(&picture, Point::new(9, 9)),
         ];

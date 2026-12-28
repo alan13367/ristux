@@ -35,6 +35,7 @@ file /bin/cargo_tests testdata/cargo_tests.sh
 file /bin/documentation_check testdata/documentation.sh
 file /bin/models_check testdata/models.sh
 file /bin/load_check testdata/load.sh
+file /bin/screen_check testdata/screen.sh
 file /bin/requests_check testdata/requests.sh
 file /bin/tmux_check testdata/tmux.sh
 file /bin/services_check testdata/services.sh
@@ -203,6 +204,9 @@ file /bin/player ../build/programs/out/player
 file /bin/portal ../build/programs/out/portal
 file /usr/share/sounds/tone.mp3 ../programs/player/testdata/tone.mp3
 file /bin/screenshot ../build/programs/out/screenshot
+file /bin/screen ../build/programs/out/screen
+file /bin/screen-asker ../build/programs/out/screen-asker
+file /bin/assistant ../build/programs/out/assistant
 file /bin/xdg-open ../build/programs/out/xdg-open
 link /bin/git-receive-pack git
 link /bin/git-upload-pack git
@@ -529,6 +533,10 @@ file /usr/share/doc/ristux/ssh.md ../docs/ssh.md
 file /usr/share/doc/ristux/toolchain.md ../docs/toolchain.md
 file /usr/share/doc/ristux/updates.md ../docs/updates.md
 file /usr/share/ristux/missing-commands share/missing-commands
+file /usr/share/ristux/tools/screen_show.json share/tools/screen_show.json
+file /usr/share/ristux/tools/screen_click.json share/tools/screen_click.json
+file /usr/share/ristux/tools/screen_type.json share/tools/screen_type.json
+file /usr/share/ristux/tools/screen_key.json share/tools/screen_key.json
 file /usr/share/ristux/tools/system_request.json share/tools/system_request.json
 file /usr/share/ristux/tools/system_network.json share/tools/system_network.json
 file /usr/share/ristux/tools/system_processes.json share/tools/system_processes.json

@@ -31,12 +31,14 @@ const MOST_FAILURES: u32 = 5;
 const NOTICES: &[&str] = &["/bin/notices"];
 const LOCKER: &[&str] = &["/bin/greeter", "--lock"];
 /// The longest line that a program may send.
-const MOST_BYTES: usize = 256;
+const MOST_BYTES: usize = 4096;
 
 /// What a program of the desktop asks for.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Wish {
     Launcher,
+    /// A model does something on the screen, and the user can follow it.
+    Task(String),
     Lock,
     /// The password was right. Only the program that asks for it can say so.
     Unlocked,
@@ -54,7 +56,7 @@ impl Wish {
             b"log-out" => Self::LogOut,
             b"power-off" => Self::PowerOff,
             b"restart" => Self::Restart,
-            _ => return None,
+            line => Self::Task(String::from_utf8(line.strip_prefix(b"task ")?.into()).ok()?),
         })
     }
 }
@@ -159,7 +161,7 @@ impl Running {
 
     /// Asks it to end. It may be about to do so already, but its number is still its own until
     /// `end` can be read.
-    fn stop(&self) {
+    pub fn stop(&self) {
         // SAFETY: this only sends a signal.
         unsafe { libc::kill(self.number as i32, libc::SIGTERM) };
     }
@@ -360,6 +362,15 @@ impl Session {
         }
     }
 
+    /// Starts what shows the steps of a model. It asks the user for the screen as any other program.
+    pub fn start_task(&self, display: &mut DisplayHandle, task: String) -> io::Result<()> {
+        let given = Given {
+            display: Some(display),
+            ..Given::default()
+        };
+        start(&["/bin/assistant".into(), task.into()], given).map(drop)
+    }
+
     /// Gives a picture of the screen to the program that saves it. No other program can see one.
     pub fn take_picture(
         &mut self,
@@ -479,6 +490,8 @@ mod tests {
         assert_eq!(running.wishes(), []);
         theirs.write_all(b"-out\n").unwrap();
         assert_eq!(running.wishes(), [Wish::LogOut]);
+        theirs.write_all(b"task do it\ntask \xff\n").unwrap();
+        assert_eq!(running.wishes(), [Wish::Task("do it".into())]);
         theirs.write_all(&[b'x'; 1000]).unwrap();
         (0..5).for_each(|_| assert_eq!(running.wishes(), []));
         assert!(running.bytes.len() < MOST_BYTES);

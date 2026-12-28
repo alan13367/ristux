@@ -26,3 +26,5 @@ wayland-protocols = { version = "0.32", features = ["client", "server", "staging
 wayland-protocols-wlr = { version = "0.3", features = ["client", "server"] }
 wayland-client = "0.31"
 wayland-server = "0.31"
+wayland-backend = "0.3"
+wayland-scanner = "0.31"

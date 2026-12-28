@@ -8,5 +8,4 @@ docker podman	Use 'sandbox run' to run a command that reaches only what you give
 vim nvim nano emacs	Use 'edit FILE' to edit a file.
 ltrace	Use 'strace' to see the calls that a program makes to the kernel.
 gdb lldb	Use 'strace -f PROGRAM' to see what a program does, 'crashes' for where one crashed, and 'RUST_BACKTRACE=1' for a panic.
-screen	Use 'tmux'.
 htop	Use 'top'.

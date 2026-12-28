@@ -157,6 +157,36 @@ impl Layout {
         key
     }
 
+    /// The keys that type a character, with the numbers of Linux: one, or an accent and then a letter.
+    /// Beside each is its place in the result of `key`: 1 needs Shift, 2 AltGr, and 3 both.
+    pub fn keys_for(self, character: char) -> Option<(Option<(u16, usize)>, (u16, usize))> {
+        const SPACE_KEY: (u16, usize) = (SPACE as u16, 0);
+        if character == ' ' {
+            return Some((None, SPACE_KEY));
+        }
+        let find = |wanted: char| {
+            (0..4).find_map(|level| {
+                let scancode = KEYS.iter().find(|key| self.key(**key)[level] == wanted)?;
+                let code = match *scancode == KEY_RO.1 {
+                    true => KEY_RO.0,
+                    false => u16::from(*scancode),
+                };
+                Some((code, level))
+            })
+        };
+        if let Some(key) = find(character) {
+            return Some((None, key));
+        }
+        ACCENTS.iter().find_map(|accent| {
+            let mark = find(accent.mark)?;
+            if accent.before_space == character {
+                return Some((Some(mark), SPACE_KEY));
+            }
+            let index = accent.results.chars().position(|it| it == character)?;
+            Some((Some(mark), find(accent.letters.chars().nth(index)?)?))
+        })
+    }
+
     /// On an Apple keyboard, the left Option key works like AltGr. Only the signs that are needed
     /// for programs come from there, because the left Alt key has other uses, too.
     fn has_on_left_alt(self, character: char) -> bool {
@@ -524,6 +554,28 @@ mod tests {
     #[test]
     fn it_works_as_in_the_kernel() {
         assert!(self_test());
+    }
+
+    #[test]
+    fn characters_have_keys() {
+        for table in &TABLES {
+            let layout = Layout::from_name(table.name).unwrap();
+            for character in (' '..='~').chain("éüñ".chars()) {
+                let Some((accent, key)) = layout.keys_for(character) else {
+                    continue;
+                };
+                let mut keyboard = Keyboard::new();
+                let mut typed = std::vec::Vec::new();
+                for (code, level) in accent.into_iter().chain([key]) {
+                    keyboard.set_modifiers([0, 1, 128, 129][level], 0);
+                    let new = keyboard.press(code, true, layout).unwrap_or_default();
+                    typed.extend_from_slice(new.as_bytes());
+                    keyboard.press(code, false, layout);
+                }
+                let wanted = std::string::String::from(character);
+                assert_eq!(typed, wanted.as_bytes(), "{} {character}", table.name);
+            }
+        }
     }
 
     #[test]

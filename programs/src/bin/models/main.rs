@@ -15,7 +15,7 @@ use config::Count;
 use ristux_programs::{
     args::{self, Known},
     describe, end_with_reader,
-    models::{DEFAULT, ask},
+    models::{DEFAULT, ask, chat},
     path,
     terminal::Keys,
 };
@@ -148,7 +148,7 @@ fn run(command: &str, args: Vec<Vec<u8>>) -> Result<()> {
                 return Err("only a model on this computer has a context to choose".into());
             }
             let address = &*file.unwrap_or_else(|| (*address).to_owned());
-            if key.is_some() && address.starts_with("http://") && !is_here(address) {
+            if key.as_ref().is_some_and(|key| !key.is_empty()) && address.starts_with("http://") && !is_here(address) {
                 eprintln!("models: the key goes over the network without encryption");
             }
             let answer = admin(json!({
@@ -294,35 +294,7 @@ fn answer(model: Option<&str>, words: &[&str]) -> Result<()> {
     if text.is_empty() {
         return Err("there is no question".into());
     }
-    let (list, _) = ask("GET", "/v1/models", &json!({}))?;
-    let name = model.unwrap_or(DEFAULT);
-    let is_it = |model: &&Value| match name {
-        DEFAULT => model["is_default"] == json!(true),
-        _ => model["id"] == json!(name),
-    };
-    let chosen = list["data"]
-        .as_array()
-        .and_then(|list| list.iter().find(is_it));
-    let messages = json!([{"role": "user", "content": text}]);
-    let answer = match chosen.and_then(|model| model["api"].as_str()) {
-        Some("anthropic") => {
-            /// This API wants to know it.
-            const LONGEST: u32 = 8192;
-            let body = json!({"model": name, "max_tokens": LONGEST, "messages": messages});
-            let (answer, _) = ask("POST", "/v1/messages", &body)?;
-            let parts = answer["content"].as_array().cloned().unwrap_or_default();
-            parts
-                .iter()
-                .filter_map(|part| part["text"].as_str())
-                .collect()
-        }
-        _ => {
-            let body = json!({"model": name, "messages": messages});
-            let (answer, _) = ask("POST", "/v1/chat/completions", &body)?;
-            let content = answer["choices"][0]["message"]["content"].as_str();
-            content.unwrap_or_default().to_owned()
-        }
-    };
+    let answer = chat(model, None, &text, None, true)?;
     println!("{}", answer.trim_end());
     Ok(())
 }

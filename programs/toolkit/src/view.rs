@@ -19,6 +19,7 @@ use ristux_drawing::{
 
 use ristux_highlight::Kind as Code;
 use ristux_settings::Desktop;
+use ristux_window::Description;
 
 use crate::{
     document::{Document, Place, width_from},
@@ -139,6 +140,8 @@ pub(crate) struct Doing {
     /// The user goes from one element to the next with the keyboard, and has to see which it is.
     pub is_marked: bool,
     pub cursor: Cursor,
+    /// It was at the end of the field, and stays there when the program writes something else.
+    pub is_at_end: bool,
     /// How far each has scrolled.
     pub offsets: HashMap<Id, i32>,
     /// The row of a list that was last shown because it is chosen.
@@ -241,6 +244,15 @@ impl Scaled {
     }
 }
 
+/// Something that an element says to those who do not see it.
+struct Said {
+    area: Rect,
+    clip: Rect,
+    kind: &'static str,
+    text: String,
+    more: String,
+}
+
 /// Draws a tree of elements, and remembers what it has drawn.
 pub(crate) struct Drawer {
     pub theme: Theme,
@@ -251,6 +263,8 @@ pub(crate) struct Drawer {
     items: Vec<Item>,
     /// The size of the last picture, and whether something was below all elements.
     last: Option<(i32, i32)>,
+    /// While somebody wants to know what the elements say.
+    said: Option<Vec<Said>>,
 }
 
 impl Drawer {
@@ -263,6 +277,7 @@ impl Drawer {
             texts: Texts::default(),
             items: Vec::new(),
             last: None,
+            said: None,
         }
     }
 
@@ -312,6 +327,26 @@ impl Drawer {
             .1
     }
 
+    /// Says in words what can be seen now.
+    pub fn describe<M: Clone>(
+        &mut self,
+        (width, height): (i32, i32),
+        root: &Element<M>,
+        doing: &mut Doing,
+    ) -> Description {
+        self.said = Some(Vec::new());
+        self.make(Rect::new(0, 0, width, height), root, doing, None);
+        let mut all = Description::default();
+        for said in self.said.take().unwrap_or_default() {
+            // What is scrolled away cannot be clicked, either.
+            if let Some(seen) = said.area.intersection(said.clip) {
+                let size = (seen.width, seen.height);
+                all.add((seen.x, seen.y), size, said.kind, &said.text, &said.more);
+            }
+        }
+        all
+    }
+
     fn make<M: Clone>(
         &mut self,
         whole: Rect,
@@ -325,6 +360,7 @@ impl Drawer {
             fonts: &mut self.fonts,
             scaled: &mut self.scaled,
             texts: &mut self.texts,
+            said: &mut self.said,
             doing,
             items: Vec::new(),
             zones: Vec::new(),
@@ -440,6 +476,7 @@ struct Layout<'a, M> {
     fonts: &'a mut Fonts,
     texts: &'a mut Texts,
     scaled: &'a mut Scaled,
+    said: &'a mut Option<Vec<Said>>,
     doing: &'a mut Doing,
     items: Vec<Item>,
     zones: Vec<Zone<M>>,
@@ -484,6 +521,60 @@ impl<M: Clone> Layout<'_, M> {
             area,
             shape,
         });
+    }
+
+    /// Notes what an element says, if somebody wants to know.
+    fn say(&mut self, area: Rect, kind: &'static str, text: &str, more: &str) {
+        let clip = self.clip;
+        if let Some(said) = self.said {
+            said.push(Said {
+                area,
+                clip,
+                kind,
+                text: text.into(),
+                more: more.into(),
+            });
+        }
+    }
+
+    /// A button says what is written on it, and only without that the name of its icon.
+    fn say_button(&mut self, area: Rect, first: usize, id: Id, (label, is_chosen): (Option<&str>, bool)) {
+        let has_focus = self.doing.is_marked && self.doing.focus == Some(id);
+        let clip = self.clip;
+        let Some(said) = self.said else {
+            return;
+        };
+        let (mut words, mut icons, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+        for said in said.drain(first..) {
+            match said.kind {
+                "text" => words.push(said.text),
+                "icon" => icons.push(said.text),
+                _ => rest.push(said),
+            }
+        }
+        // This is how all programs show which one of several is chosen.
+        let has_name = label.is_some() || !words.is_empty();
+        let is_chosen = is_chosen || has_name && icons.iter().any(|it| it == "check");
+        if let Some(label) = label {
+            words = vec![label.into()];
+        } else if words.is_empty() {
+            words = icons;
+        }
+        said.push(Said {
+            area,
+            clip,
+            kind: "button",
+            text: words.join(" "),
+            more: match (is_chosen, has_focus) {
+                (true, true) => "chosen focused",
+                (true, false) => "chosen",
+                (false, true) => "focused",
+                (false, false) => "",
+            }
+            .into(),
+        });
+        // Those inside of it are above it.
+        said.append(&mut rest);
     }
 
     fn text_size(&self, size: f32) -> f32 {
@@ -683,7 +774,13 @@ impl<M: Clone> Layout<'_, M> {
             (area.width - left - right).max(0),
             (area.height - top - bottom).max(0),
         );
+        let first = self.said.as_ref().map_or(0, Vec::len);
         self.place_content(element, area, inner, id);
+        let is_pressed = element.click.is_some() || element.press.is_some();
+        if is_button && is_pressed {
+            let is_chosen = element.fill == Some(Paint::Chosen);
+            self.say_button(area, first, id, (element.label.as_deref(), is_chosen));
+        }
         self.is_off = was_off;
     }
 
@@ -736,6 +833,10 @@ impl<M: Clone> Layout<'_, M> {
                 paint,
                 wraps,
             } => {
+                let more = if self.is_off { "off" } else { "" };
+                if !text.trim().is_empty() {
+                    self.say(inner, "text", text, more);
+                }
                 let font = (*style, self.text_size(*size));
                 let lines = self.texts.get(self.fonts, font, text, inner.width, *wraps);
                 let height = self.line_height(*size);
@@ -751,6 +852,7 @@ impl<M: Clone> Layout<'_, M> {
                 let x = inner.x + (inner.width - size) / 2;
                 let y = inner.y + (inner.height - size) / 2;
                 let area = Rect::new(x, y, size, size);
+                self.say(area, "icon", name, "");
                 self.add(area, |color| Shape::Icon(name, size, color), *paint);
             }
             Kind::Picture(picture, size) => {
@@ -783,6 +885,8 @@ impl<M: Clone> Layout<'_, M> {
                 self.add(done, round(thickness / 2), Paint::Accent);
                 self.add(knob, round(knob.width / 2), Paint::Accent);
                 if !self.is_off {
+                    let text = format!("{}%", (value * 100.0).round());
+                    self.say(area, "slider", &text, "");
                     self.zone(element, area, id, Act::Slider(*value, change));
                 }
             }
@@ -846,6 +950,10 @@ impl<M: Clone> Layout<'_, M> {
         *offset = (*offset).clamp(0, most);
         let offset = *offset;
         self.zone(element, area, id, Act::Scroll { most });
+        if most > 0 {
+            let more = format!("{offset} pixels above, {} below", most - offset);
+            self.say(area, "scroll", "", &more);
+        }
         offset
     }
 
@@ -1054,8 +1162,20 @@ impl<M: Clone> Layout<'_, M> {
                 self.add(area, |color| Shape::Fill(0, color), Paint::Accent);
             }
         }
+        let shown: Vec<&str> = rows
+            .iter()
+            .map(|row| &text.lines()[row.line][row.part.clone()])
+            .collect();
+        let shown = if self.said.is_some() { shown.join(" ⏎ ") } else { String::new() };
+        let more = format!(
+            "{}cursor in line {} of {}",
+            if has_focus { "focused, " } else { "" },
+            cursor.line + 1,
+            line_count
+        );
         drop(text);
         self.clip = outside;
+        self.say(area, "editor", &shown, &more);
         if !self.is_off {
             let act = Act::Editor {
                 document: Rc::clone(document),
@@ -1090,7 +1210,10 @@ impl<M: Clone> Layout<'_, M> {
         let y = inner.y + (inner.height - height) / 2;
         let mut start = inner.x;
         if has_focus {
-            self.doing.cursor = self.doing.cursor.within(value);
+            self.doing.cursor = match self.doing.is_at_end {
+                true => Cursor::end(value),
+                false => self.doing.cursor.within(value),
+            };
             let cursor = self.doing.cursor;
             let x = |at: usize| place_in(line, shown_place(value, at, *is_secret)).round() as i32;
             let at = x(cursor.at);
@@ -1121,6 +1244,16 @@ impl<M: Clone> Layout<'_, M> {
             self.text(line, font, area_of_text, Paint::Text);
         }
         self.clip = outside;
+        // Nobody else learns a password, not even how long it is.
+        let (kind, said) = match is_secret {
+            true => ("secret", ""),
+            false => ("field", &**value),
+        };
+        let mut more = String::from(if has_focus { "focused" } else { "" });
+        if value.is_empty() && !hint.is_empty() {
+            more.push_str(&format!(" empty (its hint: {})", hint.replace(['\n', '"'], " ")));
+        }
+        self.say(area, kind, said, more.trim());
         if !self.is_off {
             let act = Act::Field {
                 value: value.clone(),

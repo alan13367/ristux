@@ -15,13 +15,13 @@ pub struct Style {
 }
 
 /// The colors, from the outside to the inside.
-pub const GROUND: u32 = 0x10131a;
-pub const PANEL: u32 = 0x1a1f2a;
-pub const FIELD: u32 = 0x272e3d;
-pub const ACCENT: u32 = 0xff8a4c;
-pub const TEXT: u32 = 0xe6e9ef;
-pub const QUIET: u32 = 0x8b94a5;
-pub const GOOD: u32 = 0x5fd38d;
+pub const GROUND: u32 = 0x0f1517;
+pub const PANEL: u32 = 0x182022;
+pub const FIELD: u32 = 0x263134;
+pub const ACCENT: u32 = 0xf26b3a;
+pub const TEXT: u32 = 0xeceae4;
+pub const QUIET: u32 = 0x8d9a9a;
+pub const GOOD: u32 = 0x4cc3a9;
 pub const WARNING: u32 = 0xf2c14e;
 pub const BAD: u32 = 0xff6b6b;
 

@@ -354,6 +354,26 @@ impl Desktop {
         }
     }
 
+    /// Moves windows whose title could no longer be reached into the screen.
+    pub fn bring_back(&mut self) {
+        let work = self.work;
+        for shell in self.shells.values_mut() {
+            let Kind::Window(window) = &shell.kind else {
+                continue;
+            };
+            if window.size != Size::Normal {
+                continue;
+            }
+            let title = window.title_height();
+            let size = shell.geometry.map_or((0, 0), |it| (it.width, it.height));
+            let within = |place: i32, size: i32, first: i32, len: i32| {
+                place.min(first + len - size).max(first)
+            };
+            shell.place.x = within(shell.place.x, size.0, work.x, work.width);
+            shell.place.y = within(shell.place.y, size.1, work.y + title, work.height - title);
+        }
+    }
+
     /// Gives a large window all of its room again.
     pub fn place_again(&mut self, key: Key) {
         let room = self.room_of(key, self.window(key).map(|it| it.size));

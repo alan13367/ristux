@@ -98,6 +98,69 @@ pub fn ask(method: &str, path: &str, body: &Value) -> Result<(Value, UnixStream)
     Ok((answer, input.into_inner()))
 }
 
+/// Asks a model something, with a picture (PNG) if it can see, and returns the text of its answer.
+/// The API that its provider speaks makes no difference. Without `thinks`, models that think before
+/// they answer are asked not to, which is much faster.
+pub fn chat(
+    model: Option<&str>,
+    system: Option<&str>,
+    text: &str,
+    picture: Option<&[u8]>,
+    thinks: bool,
+) -> Result<String, String> {
+    let (list, _) = ask("GET", "/v1/models", &json!({}))?;
+    let name = model.unwrap_or(DEFAULT);
+    let is_it = |model: &&Value| match name {
+        DEFAULT => model["is_default"] == json!(true),
+        _ => model["id"] == json!(name),
+    };
+    let mut list = list["data"].as_array().into_iter().flatten();
+    let is_anthropic = list.find(is_it).is_some_and(|it| it["api"] == "anthropic");
+    let picture = picture.map(ristux_http::base64);
+    let content = match (&picture, is_anthropic) {
+        (None, _) => json!(text),
+        (Some(data), true) => json!([
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
+            {"type": "text", "text": text},
+        ]),
+        (Some(data), false) => json!([
+            {"type": "text", "text": text},
+            {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{data}")}},
+        ]),
+    };
+    let mut messages = vec![json!({"role": "user", "content": content})];
+    if is_anthropic {
+        /// This API wants to know it.
+        const LONGEST: u32 = 8192;
+        let mut body = json!({"model": name, "max_tokens": LONGEST, "messages": messages});
+        if let Some(system) = system {
+            body["system"] = json!(system);
+        }
+        let (answer, _) = ask("POST", "/v1/messages", &body)?;
+        let parts = answer["content"].as_array().into_iter().flatten();
+        return Ok(parts.filter_map(|part| part["text"].as_str()).collect());
+    }
+    if let Some(system) = system {
+        messages.insert(0, json!({"role": "system", "content": system}));
+    }
+    let body = json!({"model": name, "messages": messages});
+    let mut quick = body.clone();
+    if !thinks {
+        // The names of nibble, and of llama.cpp, vLLM, and others.
+        quick["enable_thinking"] = json!(false);
+        quick["chat_template_kwargs"] = json!({"enable_thinking": false});
+    }
+    let answer = ask("POST", "/v1/chat/completions", &quick);
+    // Some providers refuse what they do not know.
+    let is_refused = |error: &str| error.contains("thinking") || error.contains("chat_template");
+    let (answer, _) = match answer {
+        Err(error) if !thinks && is_refused(&error) => ask("POST", "/v1/chat/completions", &body)?,
+        answer => answer?,
+    };
+    let content = answer["choices"][0]["message"]["content"].as_str();
+    Ok(content.unwrap_or_default().to_owned())
+}
+
 /// Reads a body whose parts each say how long they are.
 pub fn read_chunks(input: &mut impl BufRead, output: &mut Vec<u8>, most: u64) -> io::Result<()> {
     let wrong = || io::Error::other("a wrong length in a message");

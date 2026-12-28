@@ -9,6 +9,7 @@ license = "MIT"
 [dependencies]
 memmap2 = "0.9"
 png = "0.18"
+ristux-settings = { path = "../settings" }
 swash = { version = "0.2", default-features = false, features = ["std", "scale", "render"] }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }

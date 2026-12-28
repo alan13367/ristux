@@ -1,0 +1,15 @@
+{
+  "description": "Click at a place on the desktop, such as the middle of a button from screen_show, and show the desktop afterwards",
+  "params": {
+    "x": {
+      "type": "integer",
+      "description": "Pixels from the left"
+    },
+    "y": {
+      "type": "integer",
+      "description": "Pixels from the top"
+    }
+  },
+  "command": "screen click {{x}} {{y}} && sleep 0.3 && screen show",
+  "timeout_secs": 120
+}

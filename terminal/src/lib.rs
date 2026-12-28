@@ -87,7 +87,7 @@ const BOLD: u8 = 1 << 0;
 const DIM: u8 = 1 << 1;
 pub const UNDERLINED: u8 = 1 << 2;
 const REVERSED: u8 = 1 << 3;
-const HIDDEN: u8 = 1 << 4;
+pub const HIDDEN: u8 = 1 << 4;
 pub const CROSSED: u8 = 1 << 5;
 pub const ITALIC: u8 = 1 << 6;
 /// In the last column: the text goes on in the next line, because there was no more room.

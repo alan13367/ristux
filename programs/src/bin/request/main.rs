@@ -4,6 +4,7 @@
 //! type there, so an agent can ask, but not answer. The same program is the service, as
 //! `request serve`, which `init` starts on that console.
 
+mod changes;
 mod screen;
 mod service;
 
@@ -41,6 +42,7 @@ const KNOWN: Known = Known {
 
 const HELP: &str = "\
 Usage: request [OPTION]... COMMAND [ARGUMENT]...
+  or:  request undo NUMBER
 Ask the person at this computer whether COMMAND may run as root, wait for the answer, and run
 it. They see the command on a console of its own, with Ctrl+Alt+F8, and type their password.
 
@@ -53,6 +55,10 @@ it. They see the command on a console of its own, with Ctrl+Alt+F8, and type the
 The command runs in this directory, outside of any sandbox, with a clean environment and
 without a terminal. Its output comes back here, and its status is that of 'request'. The status
 is 125 if it did not run, and 127 if there is no such command.
+
+If the command changed files in /etc, they are listed at the end with a number, and 'request
+undo NUMBER' puts them back, after the person has agreed. Nothing else can be undone this way.
+Programs that already use the new settings may have to be started again.
 
 Example: request -r 'a fixed address' ip address replace 192.168.1.10/24 dev eth0
 ";
@@ -94,12 +100,20 @@ fn run() -> Result<u8, String> {
         }
     }
     let command: Result<Vec<String>, _> = rest.into_iter().map(String::from_utf8).collect();
-    let command = command.map_err(|_| "the command is not text")?;
+    let mut command = command.map_err(|_| "the command is not text")?;
     if command.is_empty() {
         return Err("a command is needed; try --help".into());
     }
     if command == ["serve"] {
         return service::serve().map(|()| 0);
+    }
+    if command.first().is_some_and(|word| word == "undo") {
+        let number = undone(&command).ok_or("'undo' needs the number of a request")?;
+        // SAFETY: This takes no pointers.
+        if unsafe { libc::geteuid() } == 0 {
+            return changes::Changes::load(number)?.undo().map(|()| 0);
+        }
+        command.insert(0, "request".into());
     }
     let mut input = Vec::new();
     if has_input {
@@ -140,6 +154,14 @@ fn run() -> Result<u8, String> {
         };
         // The command goes on also if nobody wants to know what it says.
         let _ = written;
+    }
+}
+
+/// The number in the arguments `undo NUMBER`.
+fn undone(args: &[String]) -> Option<u32> {
+    match args {
+        [undo, number] if undo == "undo" => number.parse().ok(),
+        _ => None,
     }
 }
 

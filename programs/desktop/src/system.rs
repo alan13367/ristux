@@ -40,7 +40,7 @@ pub fn halves<T: ?Sized>(value: *const T) -> [u32; 2] {
     [address as u32, (address >> 32) as u32]
 }
 
-/// Memory that is shared with a device, until the program ends.
+/// Memory that is shared with a device, until `unmap` or the end of the program.
 pub fn map(file: &impl AsRawFd, offset: u64, len: usize) -> io::Result<&'static mut [u32]> {
     let protection = libc::PROT_READ | libc::PROT_WRITE;
     let fd = file.as_raw_fd();
@@ -61,6 +61,13 @@ pub fn map(file: &impl AsRawFd, offset: u64, len: usize) -> io::Result<&'static 
     }
 }
 
+/// Gives back what `map` has given.
+pub fn unmap(memory: &'static mut [u32]) {
+    let len = size_of_val(memory);
+    // SAFETY: it is a whole mapping of `map`, and the only reference to it ends here.
+    unsafe { libc::munmap(memory.as_mut_ptr().cast(), len) };
+}
+
 /// Everything that this program and those that it starts complain about goes into a file.
 pub fn redirect_output(file: &impl AsRawFd) -> io::Result<()> {
     let fd = file.as_raw_fd();
@@ -76,6 +83,39 @@ pub fn send(socket: &impl AsRawFd, message: &[u8]) -> io::Result<()> {
     let (fd, start, len) = (socket.as_raw_fd(), message.as_ptr().cast(), message.len());
     // SAFETY: the message is there until the call returns.
     checked(|| unsafe { libc::send(fd, start, len, libc::MSG_NOSIGNAL) }).map(|_| ())
+}
+
+/// Answers with a line, and an open file that the other one can keep.
+pub fn send_file(
+    socket: &impl AsRawFd,
+    text: &[u8],
+    file: Option<BorrowedFd>,
+) -> io::Result<usize> {
+    let mut control = [0u64; 4];
+    let mut part = libc::iovec {
+        iov_base: text.as_ptr().cast_mut().cast(),
+        iov_len: text.len(),
+    };
+    // SAFETY: the structure may consist of zeros, and all it points to lives longer than the call.
+    // The control data has room for more than the one number.
+    unsafe {
+        let mut message: libc::msghdr = mem::zeroed();
+        message.msg_iov = &raw mut part;
+        message.msg_iovlen = 1;
+        if let Some(file) = file {
+            message.msg_control = control.as_mut_ptr().cast();
+            message.msg_controllen = libc::CMSG_SPACE(4) as _;
+            let header = libc::CMSG_FIRSTHDR(&raw const message);
+            (*header).cmsg_level = libc::SOL_SOCKET;
+            (*header).cmsg_type = libc::SCM_RIGHTS;
+            (*header).cmsg_len = libc::CMSG_LEN(4) as _;
+            let place = libc::CMSG_DATA(header).cast::<libc::c_int>();
+            place.write_unaligned(file.as_raw_fd());
+        }
+        let fd = socket.as_raw_fd();
+        let flags = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
+        checked(|| libc::sendmsg(fd, &raw const message, flags))
+    }
 }
 
 /// Reads whole numbers, and returns how many there were.

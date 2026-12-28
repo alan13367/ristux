@@ -12,7 +12,7 @@ use crate::{
 };
 
 /// The distance from the edge of an area with round corners, which is negative inside.
-fn distance(area: Rect, radius: f32, x: i32, y: i32) -> f32 {
+pub(crate) fn distance(area: Rect, radius: f32, x: i32, y: i32) -> f32 {
     let half = (area.width as f32 / 2.0, area.height as f32 / 2.0);
     let center = (area.x as f32 + half.0, area.y as f32 + half.1);
     let across = (x as f32 + 0.5 - center.0).abs() - half.0 + radius;
@@ -124,8 +124,70 @@ pub fn shadow(picture: &mut Picture, clip: Rect, area: Rect, radius: f32, size: 
     }
 }
 
+/// The shadow that a window throws, to be stretched around it, and a thin line at its edge. It
+/// reaches `size` pixels further than the window on each side, and nothing of it is inside.
+pub fn window_shadow(radius: i32, size: i32, opacity: f32, line: u32) -> Picture {
+    let side = 2 * (radius + size) + 1;
+    let mut picture = Picture::new(side + 2 * size, side + 2 * size);
+    let window = Rect::new(size, size, side, side);
+    // The light comes from above.
+    let down = size / 5;
+    let thrown = Rect::new(size, size + down, side, side);
+    let width = picture.width;
+    for y in 0..picture.height {
+        for x in 0..width {
+            let outside = distance(window, radius as f32, x, y);
+            if outside <= -1.0 {
+                continue;
+            }
+            let reach = (size - down) as f32;
+            let far = (distance(thrown, radius as f32, x, y) / reach).clamp(0.0, 1.0);
+            let pixel = &mut picture.pixels[(y * width + x) as usize];
+            cover(pixel, 0xff00_0000, opacity * (1.0 - far).powi(2));
+            cover(pixel, line, 1.0 - (outside - 0.5).abs());
+        }
+    }
+    picture
+}
+
 /// Colors that go over into each other from the top to the bottom, as red, green, and blue.
 pub fn gradient(width: i32, height: i32, top: u32, bottom: u32) -> Picture {
+    blend(width, height, top, bottom, &[])
+}
+
+/// The same, with soft lights in two corners. One has the color of the top, and the other one has
+/// a color of its own.
+pub fn lit_gradient(width: i32, height: i32, top: u32, bottom: u32, light: u32) -> Picture {
+    let colors = |color: u32| [16, 8, 0].map(|shift| (color >> shift & 0xff) as f32);
+    // More of the same color, and not more white.
+    let brighter = colors(top).map(|part| (part * 1.5 + 12.0).min(255.0));
+    let lights = [
+        Light {
+            place: (0.16, 0.08),
+            size: 0.62,
+            strength: 0.75,
+            color: brighter,
+        },
+        Light {
+            place: (0.86, 1.0),
+            size: 0.6,
+            strength: 0.48,
+            color: colors(light),
+        },
+    ];
+    blend(width, height, top, bottom, &lights)
+}
+
+struct Light {
+    /// In parts of the width and of the height.
+    place: (f32, f32),
+    /// How far it reaches, in parts of the width.
+    size: f32,
+    strength: f32,
+    color: [f32; 3],
+}
+
+fn blend(width: i32, height: i32, top: u32, bottom: u32, lights: &[Light]) -> Picture {
     let mut picture = Picture::new(width, height);
     picture.is_opaque = true;
     let last = (height - 1).max(1) as f32;
@@ -138,19 +200,37 @@ pub fn gradient(width: i32, height: i32, top: u32, bottom: u32) -> Picture {
     ];
     for (y, row) in picture.pixels.chunks_mut(width.max(1) as usize).enumerate() {
         let part = y as f32 / last;
-        let color = |more: f32| {
-            let mix = |shift: u32| {
-                let value = |color: u32| (color >> shift & 0xff) as f32;
-                let value = value(top) + (value(bottom) - value(top)) * part;
-                ((value + more).min(255.0) as u32) << shift
-            };
-            0xff00_0000 | mix(16) | mix(8) | mix(0)
+        let base = [16, 8, 0].map(|shift| {
+            let value = |color: u32| (color >> shift & 0xff) as f32;
+            value(top) + (value(bottom) - value(top)) * part
+        });
+        let steps = PATTERN[y % 4].map(|step| (step + 0.5) / 16.0);
+        let pixel_of = |color: [f32; 3], step: f32| {
+            let [red, green, blue] = color.map(|part| (part + step).min(255.0) as u32);
+            0xff00_0000 | red << 16 | green << 8 | blue
         };
-        let colors = PATTERN[y % 4].map(|step| color((step + 0.5) / 16.0));
-        let colors = colors.iter().cycle();
-        row.iter_mut()
-            .zip(colors)
-            .for_each(|(pixel, color)| *pixel = *color);
+        if lights.is_empty() {
+            let colors = steps.map(|step| pixel_of(base, step));
+            let pixels = row.iter_mut().zip(colors.iter().cycle());
+            pixels.for_each(|(pixel, color)| *pixel = *color);
+            continue;
+        }
+        let (width, height) = (width.max(1) as f32, height as f32);
+        for (x, pixel) in row.iter_mut().enumerate() {
+            let mut color = base;
+            for light in lights {
+                let reach = light.size * width;
+                let across = (x as f32 - light.place.0 * width) / reach;
+                let along = (y as f32 - light.place.1 * height) / reach;
+                // Like a bell, but without anything that is slow.
+                let near = (1.0 - across * across - along * along).max(0.0);
+                let share = near * near * light.strength;
+                for (part, wanted) in color.iter_mut().zip(light.color) {
+                    *part += (wanted - *part) * share;
+                }
+            }
+            *pixel = pixel_of(color, steps[x % 4]);
+        }
     }
     picture
 }
@@ -160,7 +240,7 @@ pub fn gradient(width: i32, height: i32, top: u32, bottom: u32) -> Picture {
 pub struct Icons(HashMap<(&'static str, i32), Rc<Shape>>);
 
 /// The lines and curves of an icon, for the size of 24.
-fn path_of(commands: &str) -> Option<Path> {
+pub(crate) fn path_of(commands: &str) -> Option<Path> {
     let mut path = PathBuilder::new();
     let mut rest = commands;
     while let Some(kind) = rest.chars().next() {
@@ -282,6 +362,12 @@ mod tests {
 
     #[test]
     fn colors_go_over_into_each_other() {
+        let lit = lit_gradient(200, 100, 0x202020, 0x202020, 0x0000ff);
+        let at = |x: usize, y: usize| lit.pixels[y * 200 + x];
+        let blue = |x: usize, y: usize| at(x, y) & 0xff;
+        assert!(lit.pixels.iter().all(|it| it >> 24 == 0xff));
+        assert!(blue(32, 8) > blue(70, 99) && blue(184, 88) > blue(70, 99));
+        assert!(blue(184, 88) > at(184, 88) >> 16 & 0xff);
         let picture = gradient(4, 101, 0x000000, 0x640000);
         assert!(picture.pixels[..4].iter().all(|it| *it == 0xff00_0000));
         let middle = &picture.pixels[50 * 4..][..4];

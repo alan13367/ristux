@@ -11,6 +11,8 @@ pub struct Question<'a> {
     pub input: Option<&'a [u8]>,
     /// Files that others than root can change, with what is in them.
     pub files: Vec<(String, Option<Vec<u8>>)>,
+    /// If it undoes another one: what happens to each file, and the text that it gets back.
+    pub undone: Option<Vec<(String, Option<Vec<u8>>)>>,
 }
 
 /// Whether a character shows as what it is.
@@ -136,6 +138,13 @@ impl Question<'_> {
             add_text(input, width, &mut lines);
             lines.push(String::new());
         }
+        for (what, text) in self.undone.iter().flatten() {
+            wrap(" - ", "   ", &escaped(what), width, &mut lines);
+            if let Some(text) = text {
+                add_text(text, width, &mut lines);
+            }
+            lines.push(String::new());
+        }
         for (name, text) in &self.files {
             let name = escaped(name);
             wrap(
@@ -185,6 +194,7 @@ mod tests {
             command: &command,
             input: Some(b"one\n\x1b[8mtwo\n # ls"),
             files: vec![("/tmp/a.sh".into(), Some(vec![0xff; 3]))],
+            undone: Some(vec![("/etc/\u{1b}a has this again:".into(), Some(b"old".to_vec()))]),
         };
         let lines = question.lines(40);
         assert!(lines.iter().all(|line| width_of(line) <= 40), "{lines:#?}");
@@ -194,6 +204,7 @@ mod tests {
         assert!(text.contains("U+0435"));
         assert!(text.contains("  | \\u{1b}[8mtwo\n  |  # ls\n  (without an end"));
         assert!(text.contains("(3 bytes that are not text)"));
+        assert!(text.contains(" - /etc/\\u{1b}a has this again:\n  | old"));
         let shown = text.matches('x').count();
         assert!(shown >= 100);
     }

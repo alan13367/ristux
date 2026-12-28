@@ -96,6 +96,8 @@ pub struct Element<M> {
     pub(crate) files: Option<Change<(Vec<PathBuf>, bool), M>>,
     /// Something that stays the same when its place in a list changes.
     pub(crate) name: Option<String>,
+    /// What it is called for those who do not see it.
+    pub(crate) label: Option<String>,
     pub(crate) takes_focus: bool,
     pub(crate) is_off: bool,
     pub(crate) is_quiet: bool,
@@ -124,6 +126,7 @@ impl<M> Element<M> {
             pull: None,
             files: None,
             name: None,
+            label: None,
             takes_focus: false,
             is_off: false,
             is_quiet: false,
@@ -248,6 +251,13 @@ impl<M> Element<M> {
 
     pub fn name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
+        self
+    }
+
+    /// Says what it is to those who do not see it, such as a model. Buttons with only an icon need
+    /// this.
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
         self
     }
 
@@ -455,7 +465,7 @@ pub fn icon_button<M>(name: &str, message: M) -> Element<M> {
 pub fn switch<M>(is_on: bool, message: M) -> Element<M> {
     let (side, fill, knob) = match is_on {
         true => (Align::End, Paint::Accent, Paint::OnAccent),
-        false => (Align::Start, Paint::Border, Paint::Text),
+        false => (Align::Start, Paint::Border, Paint::Own(0xffff_ffff)),
     };
     row([space().size(16, 16).radius(8).fill(knob)])
         .along(side)
@@ -463,6 +473,7 @@ pub fn switch<M>(is_on: bool, message: M) -> Element<M> {
         .padding(0, 3)
         .radius(11)
         .fill(fill)
+        .label(if is_on { "switch that is on" } else { "switch that is off" })
         .on_click(message)
 }
 

@@ -5,6 +5,7 @@
 //! for files of its own, with `Window::wait`.
 
 mod clipboard;
+mod describer;
 mod events;
 pub mod files;
 mod others;
@@ -14,7 +15,7 @@ use std::{
     collections::VecDeque,
     error::Error,
     fs::File,
-    io,
+    io::{self, Write},
     os::{
         fd::{AsFd, BorrowedFd},
         unix::fs::FileExt,
@@ -64,6 +65,8 @@ use wayland_protocols_wlr::{
 };
 
 pub use clipboard::{Dropped, Selection, Things, Wish};
+pub use describer::Description;
+use describer::RistuxDescriberV1;
 use events::State;
 pub use others::{Action, Other, Workspace};
 pub use system::Watch;
@@ -129,6 +132,8 @@ pub enum Event {
     Others,
     /// Somebody has copied something else, so what `Window::copy_png` offered is not needed.
     Replaced,
+    /// Somebody wants to know in words what the window shows. `Window::describe` answers.
+    Asked(u32),
 }
 
 pub struct Options<'a> {
@@ -274,6 +279,7 @@ impl Window {
         globals.seat.get_keyboard(&handle, ());
         let pointer = globals.seat.get_pointer(&handle, ());
         let shapes = globals.shapes.as_ref();
+        state.describer = globals.describer.clone();
         state.shapes = shapes.map(|it| it.get_pointer(&pointer, &handle, ()));
         state.clipboard.connect(
             globals.clipboard.clone(),
@@ -330,6 +336,12 @@ impl Window {
     /// What the pointer looks like in this window.
     pub fn set_shape(&mut self, shape: Shape) {
         self.state.set_shape(shape);
+    }
+
+    /// All sizes that the screen can have, with how many pictures in a second. The one that it has
+    /// now is the first.
+    pub fn screen_sizes(&self) -> &[(i32, i32, i32)] {
+        &self.state.screen_sizes
     }
 
     pub fn is_fullscreen(&self) -> bool {
@@ -484,6 +496,17 @@ impl Window {
         self.state.clipboard.copy_png(png, serial, &handle);
     }
 
+    /// Answers `Event::Asked` with the same number.
+    pub fn describe(&mut self, number: u32, description: &Description) -> io::Result<()> {
+        let text = description.as_str().as_bytes();
+        let mut file = system::memory(0)?;
+        file.write_all(text)?;
+        if let Some(describer) = &self.state.describer {
+            describer.tell(number, file.as_fd(), text.len() as u32);
+        }
+        Ok(())
+    }
+
     /// Takes the window from the screen, for a program that only stays for others.
     pub fn hide(&mut self) {
         self.surface.attach(None, 0, 0);
@@ -580,6 +603,7 @@ struct Globals {
     frames: Option<ZxdgDecorationManagerV1>,
     panels: Option<ZwlrLayerShellV1>,
     shapes: Option<WpCursorShapeManagerV1>,
+    describer: Option<RistuxDescriberV1>,
 }
 
 impl Globals {
@@ -611,6 +635,7 @@ impl Globals {
             frames: bind!("zxdg_decoration_manager_v1", 1),
             panels: bind!("zwlr_layer_shell_v1", 4),
             shapes: bind!("wp_cursor_shape_manager_v1", 1),
+            describer: bind!("ristux_describer_v1", 1),
         })
     }
 }

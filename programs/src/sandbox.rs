@@ -22,6 +22,7 @@ const LAYER: usize = 4103;
 const RECORD: usize = 4104;
 const ROOT: usize = 4105;
 const CLOSE_RANGE: usize = 436;
+const GET_AFFINITY: usize = 204;
 
 pub const READ: usize = 1;
 pub const WRITE: usize = 2;
@@ -36,6 +37,8 @@ pub enum Limit {
     Threads = 3,
     /// 0 for none.
     Network = 4,
+    /// As bits. They count for programs that enter from then on.
+    Processors = 5,
 }
 
 /// How much the programs inside use, in bytes, threads, and nanoseconds.
@@ -208,6 +211,13 @@ impl Event {
             _ => return None,
         })
     }
+}
+
+/// The processors that this program may use, as bits.
+pub fn own_processors() -> io::Result<u64> {
+    let mut set = 0_u64;
+    call(GET_AFFINITY, [0, size_of_val(&set), &raw mut set as usize, 0, 0])?;
+    Ok(set)
 }
 
 /// Files with this number and higher ones are closed when another program starts. Needs no

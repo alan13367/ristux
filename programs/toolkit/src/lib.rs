@@ -109,6 +109,51 @@ pub trait Program {
     }
 }
 
+/// Whoever lends a program sees how it was in the end.
+impl<P: Program> Program for &mut P {
+    type Message = P::Message;
+
+    fn view(&self, size: (i32, i32)) -> Element<Self::Message> {
+        (**self).view(size)
+    }
+
+    fn update(&mut self, message: Self::Message, window: &mut Window) {
+        (**self).update(message, window);
+    }
+
+    fn key(&self, key: &Key, is_typing: bool) -> Option<Self::Message> {
+        (**self).key(key, is_typing)
+    }
+
+    fn close(&self) -> Option<Self::Message> {
+        (**self).close()
+    }
+
+    fn focus(&self, has_focus: bool) -> Option<Self::Message> {
+        (**self).focus(has_focus)
+    }
+
+    fn others(&self) -> Option<Self::Message> {
+        (**self).others()
+    }
+
+    fn files(&self) -> Vec<(BorrowedFd<'_>, Self::Message)> {
+        (**self).files()
+    }
+
+    fn timer(&self) -> Option<(Duration, Self::Message)> {
+        (**self).timer()
+    }
+
+    fn settings(&mut self, desktop: &Desktop, window: &mut Window) {
+        (**self).settings(desktop, window);
+    }
+
+    fn is_over(&self) -> bool {
+        (**self).is_over()
+    }
+}
+
 /// What the user does with elements.
 struct Ui<M> {
     drawer: Drawer,
@@ -167,9 +212,20 @@ impl<M: Clone> Ui<M> {
         root: &Element<M>,
         below: Option<Paint>,
     ) -> Vec<ristux_drawing::geometry::Rect> {
+        self.look_for_end();
         let (damage, zones) = self.drawer.draw(picture, root, &mut self.doing, below);
         self.zones = zones;
         damage
+    }
+
+    /// Notes whether the cursor is at the end, before the elements are made again. What the user
+    /// has typed since is in the old ones.
+    fn look_for_end(&mut self) {
+        let act = self.zone(self.doing.focus).map(|zone| &zone.act);
+        self.doing.is_at_end = match act {
+            Some(Act::Field { value, .. }) => self.doing.cursor == Cursor::end(value),
+            _ => false,
+        };
     }
 
     /// Finds out what is below the pointer, and says whether something looks different then.
@@ -749,6 +805,13 @@ fn run_on<P: Program>(
                 }
                 Event::Dropped(dropped) => ui.drop_files(dropped),
                 Event::Replaced => Outcome::default(),
+                Event::Asked(number) => {
+                    let root = program.view(ui.units(window.size()));
+                    let size = window.size();
+                    let description = ui.drawer.describe(size, &root, &mut ui.doing);
+                    window.describe(number, &description)?;
+                    continue;
+                }
                 Event::Others => Outcome {
                     messages: program.others().into_iter().collect(),
                     ..Outcome::default()
@@ -768,6 +831,7 @@ fn run_on<P: Program>(
             if is_new && !program.is_over() {
                 // Nothing is drawn yet, but the next event already finds the new elements.
                 let root = program.view(ui.units(window.size()));
+                ui.look_for_end();
                 ui.zones = ui.drawer.lay_out(window.size(), &root, &mut ui.doing);
             }
         }
@@ -796,7 +860,10 @@ fn run_on<P: Program>(
             due = None;
         }
         let timeout = timer.as_ref().map(|(after, _)| {
-            let due = *due.get_or_insert(now + *after);
+            // A program that wants it earlier than before gets it earlier.
+            let next = due.map_or(now + *after, |due| due.min(now + *after));
+            due = Some(next);
+            let due = next;
             due.saturating_duration_since(now)
         });
         let files = program.files();
@@ -1104,6 +1171,46 @@ mod tests {
         );
         let message = bench.type_key(keys::DELETE, false);
         assert_eq!(message, [Message::Text(String::new())]);
+        // A cursor at the end stays there when the program adds something, and another one does not.
+        bench.draw(&tree(""));
+        bench.draw(&tree("7 * "));
+        let message = bench.0.insert("6").messages;
+        assert_eq!(message, [Message::Text("7 * 6".into())]);
+        bench.draw(&tree("7 * 6"));
+        bench.type_key(keys::HOME, false);
+        bench.draw(&tree("7 * 6 + 1"));
+        let message = bench.0.insert("2").messages;
+        assert_eq!(message, [Message::Text("27 * 6 + 1".into())]);
+    }
+
+    #[test]
+    fn elements_say_what_they_are() {
+        let mut bench = Bench::new();
+        let click = || Message::Click(1);
+        let icons = row([icon("save", 10)]).on_click(click());
+        let chosen = row([text("Light")]).fill(Paint::Chosen).on_click(click());
+        let checked = row([text("Blue"), icon("check", 10)]).on_click(click());
+        let hidden = field("hunter2", "Password", Message::Text).secret();
+        let typed = field("a", "Name", Message::Text);
+        let named = row([icon("x", 10)]).label("Close it").on_click(click());
+        let root = column([icons, chosen, checked, named, hidden, typed, switch(true, click())]);
+        let words = bench.0.drawer.describe((200, 400), &root.fill_all(), &mut bench.0.doing);
+        let said: Vec<&str> = words
+            .as_str()
+            .lines()
+            .filter_map(|line| line.splitn(5, ' ').nth(4))
+            .collect();
+        let expected = [
+            "button \"save\"",
+            "button \"Light\" chosen",
+            "button \"Blue\" chosen",
+            "button \"Close it\"",
+            "secret \"\"",
+            "field \"a\"",
+            "button \"switch that is on\"",
+        ];
+        assert_eq!(said, expected);
+        assert!(!words.as_str().contains("hunter2"));
     }
 
     #[test]

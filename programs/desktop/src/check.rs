@@ -138,6 +138,7 @@ impl Dispatch<WlOutput, ()> for Heard {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        // The last one is the one of now.
         if let wl_output::Event::Mode { width, height, .. } = event {
             heard.screen = (width, height);
         }

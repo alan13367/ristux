@@ -2119,9 +2119,11 @@ dependencies = [
  "ristux-language",
  "ristux-settings",
  "tiny-skia",
+ "wayland-backend",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
+ "wayland-scanner",
  "wayland-server",
 ]
 
@@ -2131,6 +2133,7 @@ version = "0.1.0"
 dependencies = [
  "memmap2",
  "png",
+ "ristux-settings",
  "swash",
  "tiny-skia",
  "zune-jpeg",
@@ -2348,9 +2351,11 @@ dependencies = [
  "libc",
  "ristux-drawing",
  "ristux-keyboard",
+ "wayland-backend",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
+ "wayland-scanner",
 ]
 
 [[package]]

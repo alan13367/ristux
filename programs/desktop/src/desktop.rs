@@ -30,7 +30,7 @@ use wayland_server::{
     },
 };
 
-use ristux_settings::Desktop as Settings;
+use ristux_settings::{Desktop as Settings, ScreenSize};
 use wayland_protocols_wlr::{
     foreign_toplevel::v1::server::zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1,
     layer_shell::v1::server::zwlr_layer_shell_v1::ZwlrLayerShellV1,
@@ -39,6 +39,8 @@ use wayland_protocols_wlr::{
 use crate::{
     Program,
     clipboard::Clipboard,
+    control,
+    describers::{Describers, RistuxDescriberV1},
     geometry::{Point, Rect, Region},
     input::{Cursor, Keyboard, Pointer, Target},
     lists::Lists,
@@ -59,10 +61,16 @@ enum Identity {
     /// With the number of times that it has changed.
     Background(u32),
     Surface(Key),
+    /// That of a window, which is another one when the window is active.
+    Shadow(Key, bool),
     /// A title, and how often its look has changed.
     Title(Key, u32),
     /// Where a window goes.
     Goal,
+    /// A side of the frame around the screen, and what is written there, while it is used by a
+    /// program.
+    Frame(usize),
+    Sign,
     Pointer(Shape),
 }
 
@@ -80,6 +88,9 @@ pub struct Desktop {
     pub clipboard: Clipboard,
     pub size: (i32, i32),
     rate: i32,
+    /// All sizes that the screen can have.
+    pub screen_sizes: Vec<ScreenSize>,
+    outputs: Vec<WlOutput>,
     pub surfaces: Surfaces,
     pub shells: HashMap<Key, Shell>,
     /// The windows from the bottom to the top, also the minimized ones.
@@ -102,8 +113,14 @@ pub struct Desktop {
     pub settings: Settings,
     colors: Colors,
     pub sizes: Sizes,
+    /// For windows that are not active and the one that is, and how far they reach.
+    shadows: [(Rc<Picture>, i32); 2],
     /// It changes when its number does.
     background: (u32, Rc<Picture>),
+    /// Who can say in words what their windows show.
+    pub describers: Describers,
+    /// While a program sees or uses the screen: what tells the user, and where that is.
+    pub sign: Option<(Rc<Picture>, Rect)>,
     pub is_over: bool,
     /// The user wants a new terminal.
     pub wants_terminal: bool,
@@ -120,7 +137,7 @@ pub struct Desktop {
     /// When the user did something last.
     pub last_input: Instant,
     titles: HashMap<Key, (Title, u32, Rc<Picture>)>,
-    fonts: Fonts,
+    pub fonts: Fonts,
     /// What the screen shows.
     last: Vec<(Identity, Rect)>,
     /// Programs that wait until the picture is on the screen.
@@ -151,6 +168,7 @@ impl Desktop {
         display.create_global::<Self, ZwlrForeignToplevelManagerV1, ()>(3, ());
         display.create_global::<Self, ExtWorkspaceManagerV1, ()>(1, ());
         display.create_global::<Self, WlSeat, ()>(7, ());
+        display.create_global::<Self, RistuxDescriberV1, ()>(1, ());
         display.create_global::<Self, XdgWmBase, ()>(4, ());
         display.create_global::<Self, WpCursorShapeManagerV1, ()>(1, ());
         display.create_global::<Self, ZxdgDecorationManagerV1, ()>(1, ());
@@ -161,6 +179,8 @@ impl Desktop {
             clipboard: Clipboard::default(),
             size,
             rate,
+            screen_sizes: Vec::new(),
+            outputs: Vec::new(),
             surfaces: HashMap::new(),
             shells: HashMap::new(),
             stack: Vec::new(),
@@ -176,8 +196,14 @@ impl Desktop {
             wants_frame: true,
             settings: Settings::default(),
             colors: Colors::new(true),
-            sizes: Sizes::new(14.0),
+            sizes: Sizes::new(&Settings::default()),
+            shadows: {
+                let settings = Settings::default();
+                theme::shadows(&settings, Sizes::new(&settings), &Colors::new(true))
+            },
             background: (0, theme::background(&Settings::default(), size)),
+            describers: Describers::default(),
+            sign: None,
             is_over: false,
             wants_terminal: false,
             wants_commands: Vec::new(),
@@ -216,12 +242,17 @@ impl Desktop {
                 problem.line, problem.text
             );
         }
-        if settings.background != self.settings.background {
+        let of_background = |it: &Settings| (it.background.clone(), it.has_lights, it.has_signs, it.accent);
+        if of_background(&settings) != of_background(&self.settings) {
             let version = self.background.0.wrapping_add(1);
             self.background = (version, theme::background(&settings, self.size));
         }
         self.colors = Colors::new(settings.is_dark);
-        self.sizes = Sizes::new(settings.text_size);
+        self.sizes = Sizes::new(&settings);
+        self.shadows = theme::shadows(&settings, self.sizes, &self.colors);
+        if settings.pointer_size != self.settings.pointer_size {
+            self.pointer.draw_shapes(settings.pointer_size);
+        }
         let mono = settings.terminal_font.as_deref();
         self.fonts.choose(settings.font.as_deref(), mono);
         let was_tiled = self.settings.is_tiled;
@@ -239,7 +270,47 @@ impl Desktop {
         for (look, ..) in self.titles.values_mut() {
             look.width = 0;
         }
-        self.wants_frame = true;
+        self.draw_all();
+    }
+
+    /// Everything finds its place on a screen with another size.
+    pub fn use_size(&mut self, size: (i32, i32), rate: i32) {
+        (self.size, self.rate) = (size, rate);
+        self.close_popups(None);
+        self.zoom = 1;
+        let version = self.background.0.wrapping_add(1);
+        self.background = (version, theme::background(&self.settings, size));
+        self.pointer.keep_within(size);
+        self.outputs.retain(Resource::is_alive);
+        for output in &self.outputs {
+            self.describe(output);
+        }
+        self.arrange_panels();
+        // Also those that are as large as the screen, and not as what panels leave.
+        self.fit_large();
+        self.bring_back();
+        self.draw_all();
+    }
+
+    fn describe(&self, output: &WlOutput) {
+        let (width, height) = self.size;
+        let is_now = |it: &ScreenSize| {
+            (it.width, it.height, it.rate * 1000) == (width, height, self.rate)
+        };
+        // The one of now comes last, for programs that only look at that.
+        for it in self.screen_sizes.iter().filter(|it| !is_now(it)) {
+            output.mode(Mode::empty(), it.width, it.height, it.rate * 1000);
+        }
+        output.mode(Mode::Current | Mode::Preferred, width, height, self.rate);
+        if output.version() >= 2 {
+            output.scale(1);
+        }
+        if output.version() >= 4 {
+            output.name(String::from("screen-1"));
+        }
+        if output.version() >= 2 {
+            output.done();
+        }
     }
 
     /// All panels and windows that can be seen, from the bottom to the top.
@@ -342,6 +413,21 @@ impl Desktop {
         let mut scene = vec![(Identity::Background(*version), item)];
         for key in self.order() {
             let title_height = self.window(key).map_or(0, |window| window.title_height());
+            let first = scene.len();
+            let rounding = if self.is_round(key) { self.sizes.rounding } else { 0 };
+            if self.is_round(key) {
+                let area = self.area(key);
+                let is_active = self.keyboard_window() == Some(key);
+                let (picture, size) = &self.shadows[usize::from(is_active)];
+                let area = Rect::new(
+                    area.x - size,
+                    area.y - title_height - size,
+                    area.width + 2 * size,
+                    area.height + title_height + 2 * size,
+                );
+                let content = Content::Stretched(Rc::clone(picture));
+                scene.push((Identity::Shadow(key, is_active), Item::new(area, content)));
+            }
             if title_height > 0 {
                 let place = self.area(key).place() - Point::new(0, title_height);
                 let (version, picture) = self.title(key);
@@ -351,6 +437,11 @@ impl Desktop {
                 ));
             }
             self.add_tree(key, self.origin(key), &mut scene);
+            if rounding > 0 {
+                let of_window = scene[first..].iter_mut();
+                let of_window = of_window.filter(|it| matches!(it.0, Identity::Surface(_)));
+                of_window.for_each(|it| it.1.rounded = Some((self.area(key), rounding)));
+            }
             for popup in self.popups.iter().copied() {
                 if self.root_of(popup) == key {
                     self.add_tree(popup, self.origin(popup), &mut scene);
@@ -359,9 +450,24 @@ impl Desktop {
         }
         if let Some(area) = self.goal() {
             let content = Content::Color(theme::see_through(self.settings.accent));
-            scene.push((Identity::Goal, Item { area, content }));
+            scene.push((Identity::Goal, Item::new(area, content)));
         }
         let below = scene.len();
+        if let Some((picture, area)) = &self.sign {
+            const THICK: i32 = 3;
+            let (width, height) = self.size;
+            let sides = [
+                Rect::new(0, 0, width, THICK),
+                Rect::new(0, height - THICK, width, THICK),
+                Rect::new(0, THICK, THICK, height - 2 * THICK),
+                Rect::new(width - THICK, THICK, THICK, height - 2 * THICK),
+            ];
+            for (number, area) in sides.into_iter().enumerate() {
+                let content = Content::Color(control::COLOR);
+                scene.push((Identity::Frame(number), Item::new(area, content)));
+            }
+            scene.push((Identity::Sign, Item::picture(picture, area.place())));
+        }
         let place = self.pointer.place();
         if let Some(shape) = self.pointer.shape() {
             let (picture, point) = self.pointer.picture(shape);
@@ -372,6 +478,16 @@ impl Desktop {
         }
         self.above = scene.len() - below;
         scene
+    }
+
+    /// Whether a window has round corners and a shadow. Those that draw their frame themselves have
+    /// their own, and the others touch the edges of the screen.
+    fn is_round(&self, key: Key) -> bool {
+        let has_gap = self.settings.gap > 0;
+        self.window(key).is_some_and(|window| {
+            let is_free = window.size == Size::Normal || window.size == Size::Tiled && has_gap;
+            is_free && window.title_height() > 0
+        })
     }
 
     fn add_tree(&self, key: Key, place: Point, scene: &mut Vec<(Identity, Item)>) {
@@ -397,6 +513,7 @@ impl Desktop {
             is_maximized: self
                 .window(key)
                 .is_some_and(|it| it.size == Size::Maximized),
+            is_round: self.is_round(key),
             hovered,
         };
         let last = self.titles.get(&key);
@@ -480,7 +597,6 @@ impl GlobalDispatch<WlOutput, ()> for Desktop {
         data: &mut DataInit<Self>,
     ) {
         let output = data.init(resource, ());
-        let (width, height) = desktop.size;
         let (maker, model) = (String::from("unknown"), String::from("unknown"));
         output.geometry(
             0,
@@ -492,16 +608,8 @@ impl GlobalDispatch<WlOutput, ()> for Desktop {
             model,
             Transform::Normal,
         );
-        output.mode(Mode::Current | Mode::Preferred, width, height, desktop.rate);
-        if output.version() >= 2 {
-            output.scale(1);
-        }
-        if output.version() >= 4 {
-            output.name(String::from("screen-1"));
-        }
-        if output.version() >= 2 {
-            output.done();
-        }
+        desktop.describe(&output);
+        desktop.outputs.push(output);
     }
 }
 

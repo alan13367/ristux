@@ -3,6 +3,7 @@
 pub mod families;
 pub mod geometry;
 mod icons;
+pub mod logo;
 pub mod paint;
 pub mod pictures;
 pub mod shapes;

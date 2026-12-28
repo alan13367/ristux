@@ -6,8 +6,8 @@ use tiny_skia::{
     Color, FillRule, LineCap, Paint, Path, PathBuilder, Pixmap, Rect as Area, Stroke, Transform,
 };
 
-use ristux_drawing::{pictures, shapes};
-use ristux_settings::{Background, Desktop as Settings};
+use ristux_drawing::{logo, pictures, shapes};
+use ristux_settings::{Background, Desktop as Settings, identity};
 
 use crate::{
     paint::Picture,
@@ -19,7 +19,6 @@ const TITLE_HEIGHT: i32 = 34;
 const USUAL_TEXT: f32 = 14.0;
 /// Each of the three buttons of a window, from the right.
 const BUTTON_WIDTH: i32 = 40;
-const ROUNDING: f32 = 9.0;
 
 const TEXT_SIZE: f32 = 14.0;
 const CLOSING: u32 = 0xffd4_3d4c;
@@ -31,23 +30,37 @@ pub fn see_through(color: u32) -> u32 {
     OPACITY << 24 | part(16) | part(8) | part(0)
 }
 
+/// Where the shadow of a window ends. The active one is higher.
+const SHADOWS: [(i32, f32); 2] = [(18, 0.28), (34, 0.46)];
+
 /// The sizes of titles, which grow with the size of the text.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sizes {
     scale: f32,
     pub title: i32,
     pub button: i32,
+    /// The radius of the corners of windows.
+    pub rounding: i32,
+    pub has_buttons_left: bool,
 }
 
 impl Sizes {
-    pub fn new(text_size: f32) -> Self {
-        let scale = text_size / USUAL_TEXT;
+    pub fn new(settings: &Settings) -> Self {
+        let scale = settings.text_size / USUAL_TEXT;
         let pixels = |length: i32| (length as f32 * scale).round() as i32;
         Self {
             scale,
             title: pixels(TITLE_HEIGHT),
             button: pixels(BUTTON_WIDTH),
+            rounding: pixels(settings.rounding),
+            has_buttons_left: settings.has_buttons_left,
         }
+    }
+
+    /// The button at a place in a title of this width.
+    pub fn button_at(&self, x: i32, width: i32) -> Option<Button> {
+        let from_edge = if self.has_buttons_left { x } else { width - 1 - x };
+        BUTTONS.get(usize::try_from(from_edge / self.button).ok()?).copied()
     }
 }
 
@@ -59,27 +72,45 @@ pub struct Colors {
     sign: u32,
     inactive_text: u32,
     hovered: u32,
+    /// The thin line around windows, so that they end somewhere above others like them.
+    edge: u32,
 }
 
 impl Colors {
     pub fn new(is_dark: bool) -> Self {
         match is_dark {
             true => Self {
-                active: 0xff2d_333f,
-                inactive: 0xff23_2833,
-                sign: 0xffd5_dae3,
-                inactive_text: 0xff8b_93a3,
-                hovered: 0xff43_4b5b,
+                active: 0xff26_3134,
+                inactive: 0xff1c_2527,
+                sign: 0xffe4_e2dc,
+                inactive_text: 0xff8d_9a9a,
+                hovered: 0xff3b_494c,
+                edge: 0x2424_2424,
             },
             false => Self {
-                active: 0xffe1_e5ec,
-                inactive: 0xffee_f0f4,
-                sign: 0xff2a_303b,
-                inactive_text: 0xff7a_8291,
-                hovered: 0xffcb_d1dc,
+                active: 0xffe6_e1d8,
+                inactive: 0xfff2_efe9,
+                sign: 0xff24_2f31,
+                inactive_text: 0xff7b_8381,
+                hovered: 0xffd3_ccc0,
+                edge: 0x2800_0000,
             },
         }
     }
+}
+
+/// The shadows of windows, for those that are not active and the one that is. They reach this many
+/// pixels further than the window.
+pub fn shadows(settings: &Settings, sizes: Sizes, colors: &Colors) -> [(Rc<Picture>, i32); 2] {
+    SHADOWS.map(|(size, opacity)| {
+        // Without one, the line at the edge is still there.
+        let (size, opacity) = match settings.has_shadows {
+            true => (size, opacity),
+            false => (2, 0.0),
+        };
+        let shadow = shapes::window_shadow(sizes.rounding, size, opacity, colors.edge);
+        (Rc::new(shadow), size)
+    })
 }
 
 /// What is behind all windows.
@@ -96,11 +127,18 @@ pub fn background(settings: &Settings, (width, height): (i32, i32)) -> Rc<Pictur
             }
             Err(error) => {
                 eprintln!("desktop: {}: {error}", path.display());
-                (0x2b_3a_55, 0x15_1b_29)
+                (identity::VERDIGRIS, identity::DEEP)
             }
         },
     };
-    Rc::new(shapes::gradient(width, height, top, bottom))
+    let mut picture = match settings.has_lights {
+        true => shapes::lit_gradient(width, height, top, bottom, settings.accent),
+        false => shapes::gradient(width, height, top, bottom),
+    };
+    if settings.has_signs {
+        logo::background(&mut picture);
+    }
+    Rc::new(picture)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -110,8 +148,8 @@ pub enum Button {
     Minimize,
 }
 
-/// From the right.
-pub const BUTTONS: [Button; 3] = [Button::Close, Button::Maximize, Button::Minimize];
+/// From the edge of the window on.
+const BUTTONS: [Button; 3] = [Button::Close, Button::Maximize, Button::Minimize];
 
 /// All that changes how a title looks.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -120,6 +158,7 @@ pub struct Title {
     pub width: i32,
     pub is_active: bool,
     pub is_maximized: bool,
+    pub is_round: bool,
     pub hovered: Option<Button>,
 }
 
@@ -192,13 +231,14 @@ impl Shape {
 }
 
 /// The picture of a pointer, and its pixel that points.
-pub fn pointer(shape: Shape) -> (Rc<Picture>, (i32, i32)) {
+pub fn pointer(shape: Shape, scale: f32) -> (Rc<Picture>, (i32, i32)) {
     const SIZE: u32 = 23;
     const MIDDLE: f32 = SIZE as f32 / 2.0;
+    let large = |length: i32| (length as f32 * scale) as i32;
     let around: (&[&[(f32, f32)]], &[f32]) = match shape {
         // The point of the arrow is not quite in its corner.
-        Shape::Arrow => return (arrow(), (1, 1)),
-        Shape::Hand => return (hand(), (7, 1)),
+        Shape::Arrow => return (arrow(scale), (large(1), large(1))),
+        Shape::Hand => return (hand(scale), (large(7), large(1))),
         Shape::Text => (
             &[
                 &[(0.0, -8.0), (0.0, 8.0)],
@@ -215,7 +255,7 @@ pub fn pointer(shape: Shape) -> (Rc<Picture>, (i32, i32)) {
         Shape::Falling => (DOUBLE_ARROW, &[45.0]),
         Shape::Rising => (DOUBLE_ARROW, &[-45.0]),
     };
-    let Some(mut pixmap) = Pixmap::new(SIZE, SIZE) else {
+    let Some(mut pixmap) = new_pixmap(SIZE, SIZE, scale) else {
         return Default::default();
     };
     // A light edge, so that it can be seen on everything.
@@ -228,6 +268,7 @@ pub fn pointer(shape: Shape) -> (Rc<Picture>, (i32, i32)) {
         let (lines_of_shape, angles) = around;
         for angle in angles {
             let place = Transform::from_rotate(*angle).post_translate(MIDDLE, MIDDLE);
+            let place = place.post_scale(scale, scale);
             for path in lines_of_shape.iter().filter_map(|it| lines(it, false)) {
                 pixmap.stroke_path(&path, &paint(color), &pen, place, None);
             }
@@ -235,11 +276,17 @@ pub fn pointer(shape: Shape) -> (Rc<Picture>, (i32, i32)) {
         if shape == Shape::Not
             && let Some(circle) = PathBuilder::from_circle(MIDDLE, MIDDLE, 7.0)
         {
-            pixmap.stroke_path(&circle, &paint(color), &pen, Transform::identity(), None);
+            let same = Transform::from_scale(scale, scale);
+            pixmap.stroke_path(&circle, &paint(color), &pen, same, None);
         }
     }
-    let middle = SIZE as i32 / 2;
+    let middle = (MIDDLE * scale) as i32;
     (Rc::new(finish(&pixmap)), (middle, middle))
+}
+
+fn new_pixmap(width: u32, height: u32, scale: f32) -> Option<Pixmap> {
+    let large = |length: u32| (length as f32 * scale).ceil() as u32;
+    Pixmap::new(large(width), large(height))
 }
 
 const DOUBLE_ARROW: &[&[(f32, f32)]] = &[
@@ -249,8 +296,8 @@ const DOUBLE_ARROW: &[&[(f32, f32)]] = &[
 ];
 
 /// A hand with a finger that points up.
-fn hand() -> Rc<Picture> {
-    outlined(&[
+fn hand(scale: f32) -> Rc<Picture> {
+    let points = &[
         (6.0, 13.0),
         (6.0, 2.8),
         (7.5, 1.4),
@@ -267,12 +314,13 @@ fn hand() -> Rc<Picture> {
         (8.0, 20.4),
         (2.8, 14.2),
         (3.6, 12.6),
-    ])
+    ];
+    outlined(points, scale)
 }
 
 /// The arrow, whose point is the pixel in the upper left corner.
-fn arrow() -> Rc<Picture> {
-    outlined(&[
+fn arrow(scale: f32) -> Rc<Picture> {
+    let points = &[
         (1.0, 1.0),
         (1.0, 17.0),
         (5.0, 13.3),
@@ -280,19 +328,20 @@ fn arrow() -> Rc<Picture> {
         (10.6, 18.4),
         (7.9, 12.2),
         (13.0, 12.0),
-    ])
+    ];
+    outlined(points, scale)
 }
 
 /// A dark shape with a light edge.
-fn outlined(points: &[(f32, f32)]) -> Rc<Picture> {
-    let Some((mut pixmap, path)) = Pixmap::new(20, 22).zip(lines(points, true)) else {
+fn outlined(points: &[(f32, f32)], scale: f32) -> Rc<Picture> {
+    let Some((mut pixmap, path)) = new_pixmap(20, 22, scale).zip(lines(points, true)) else {
         return Rc::default();
     };
     let edge = Stroke {
         width: 1.6,
         ..Stroke::default()
     };
-    let same = Transform::identity();
+    let same = Transform::from_scale(scale, scale);
     pixmap.fill_path(&path, &paint(0xff11_1111), FillRule::Winding, same, None);
     pixmap.stroke_path(&path, &paint(0xffff_ffff), &edge, same, None);
     Rc::new(finish(&pixmap))
@@ -312,10 +361,9 @@ pub fn title(title: &Title, sizes: Sizes, colors: &Colors, fonts: &mut Fonts) ->
         colors.inactive
     };
     // The curve of a quarter of a circle.
-    let round = if title.is_maximized {
-        0.0
-    } else {
-        (ROUNDING * sizes.scale).min(width / 2.0)
+    let round = match title.is_round {
+        true => (sizes.rounding as f32).min(width / 2.0),
+        false => 0.0,
     };
     let bend = round * 0.4477;
     let mut path = PathBuilder::new();
@@ -335,8 +383,12 @@ pub fn title(title: &Title, sizes: Sizes, colors: &Colors, fonts: &mut Fonts) ->
         mask.fill_path(&shape, FillRule::Winding, true, same);
     }
     for (index, button) in BUTTONS.into_iter().enumerate() {
-        let left = width - (index as f32 + 1.0) * button_width;
-        if left < 0.0 {
+        let from_edge = index as f32 * button_width;
+        let left = match sizes.has_buttons_left {
+            true => from_edge,
+            false => width - from_edge - button_width,
+        };
+        if left < 0.0 || left + button_width > width {
             break;
         }
         if title.hovered == Some(button)
@@ -400,7 +452,11 @@ fn draw_text(
     };
     let line = fonts.fitting_line(style, text_size, &title.text, room);
     let middle = (title.width as f32 - line.width) / 2.0;
-    let left = middle.min(edge + room - line.width).max(edge);
+    let start = match sizes.has_buttons_left {
+        true => edge + buttons,
+        false => edge,
+    };
+    let left = middle.min(start + room - line.width).max(start);
     let metrics = fonts.metrics(style, text_size);
     let base = (sizes.title as f32 + metrics.above - metrics.below) / 2.0;
     let area = picture.area();
@@ -420,9 +476,12 @@ mod tests {
             width: 300,
             is_active: true,
             is_maximized: false,
+            is_round: true,
             hovered: None,
         };
-        let plain = title(&look, Sizes::new(14.0), &colors, &mut fonts);
+        let mut settings = Settings::default();
+        let sizes = Sizes::new(&settings);
+        let plain = title(&look, sizes, &colors, &mut fonts);
         let at = |picture: &Picture, x: usize, y: usize| picture.pixels[y * 300 + x];
         assert_eq!((at(&plain, 0, 0), at(&plain, 299, 0)), (0, 0));
         assert_eq!(
@@ -433,29 +492,37 @@ mod tests {
         assert_ne!(at(&plain, 300 - 100, 17), colors.active);
         look.hovered = Some(Button::Close);
         look.is_maximized = true;
-        let hovered = title(&look, Sizes::new(14.0), &colors, &mut fonts);
+        look.is_round = false;
+        let hovered = title(&look, sizes, &colors, &mut fonts);
         assert_eq!(
             (at(&hovered, 299, 0), at(&hovered, 0, 0)),
             (CLOSING, colors.active)
         );
+        assert_eq!(sizes.button_at(299, 300), Some(Button::Close));
+        assert_eq!(sizes.button_at(299 - 3 * 40, 300), None);
+        settings.has_buttons_left = true;
+        let sizes = Sizes::new(&settings);
+        assert_eq!(sizes.button_at(45, 300), Some(Button::Maximize));
+        let left = title(&look, sizes, &colors, &mut fonts);
+        assert_eq!((at(&left, 0, 0), at(&left, 299, 0)), (CLOSING, colors.active));
         look.width = 1;
-        assert_eq!(title(&look, Sizes::new(14.0), &colors, &mut fonts).width, 1);
+        assert_eq!(title(&look, sizes, &colors, &mut fonts).width, 1);
     }
 
     #[test]
     fn the_arrow_points_to_its_corner() {
-        let arrow = arrow();
+        let arrow = arrow(1.0);
         assert_eq!((arrow.width, arrow.height), (20, 22));
         assert!(arrow.pixels[21] >> 24 > 200 && arrow.pixels[19] == 0);
     }
 
     #[test]
     fn all_pointers_can_be_seen_where_they_point() {
-        for shape in Shape::ALL {
-            let (picture, (x, y)) = pointer(shape);
+        for (shape, scale) in Shape::ALL.into_iter().flat_map(|it| [(it, 1.0), (it, 2.5)]) {
+            let (picture, (x, y)) = pointer(shape, scale);
             let at = |x: i32, y: i32| picture.pixels[(y * picture.width + x) as usize] >> 24;
-            assert!(at(x, y) > 200, "{shape:?}");
-            assert_eq!(at(picture.width - 1, 0), 0, "{shape:?}");
+            assert!(at(x, y) > 200, "{shape:?} {scale}");
+            assert_eq!(at(picture.width - 1, 0), 0, "{shape:?} {scale}");
         }
     }
 }

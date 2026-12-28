@@ -3,6 +3,7 @@
 
 use ristux_language::tr;
 use ristux_shell::{
+    start_task,
     Wish,
     applications::{self, Application},
     ask,
@@ -36,6 +37,8 @@ enum Act {
     Run(String),
     /// Goes on in the calculator.
     Calculate(String),
+    /// A task for a model.
+    Let(String),
     Ask(Wish),
 }
 
@@ -142,6 +145,13 @@ fn find(programs: &[Application], wanted: &str) -> Vec<Choice> {
         tr!("In a terminal"),
         Act::Run(command.into()),
     ));
+    // A sentence, and not something to calculate.
+    let is_sentence = command.split_whitespace().count() > 2;
+    if is_sentence && command.starts_with(char::is_alphabetic) {
+        let name = tr!("Let a model do it");
+        let comment = tr!("It uses the screen, if you allow it");
+        choices.push(choice("sparkles", name, comment, Act::Let(command.into())));
+    }
     choices
 }
 
@@ -181,6 +191,7 @@ impl Launcher {
             Act::Calculate(typed) => {
                 start::start(&["/bin/calculator", "--", typed].map(String::from), None)
             }
+            Act::Let(task) => start_task(task),
             Act::Ask(wish) => ask(*wish),
         };
         if let Err(error) = result {
@@ -322,5 +333,7 @@ mod tests {
         assert_eq!(names("2 * 21"), ["= 42", "Run `2 * 21`"]);
         assert_eq!(names("2048"), ["Run `2048`"]);
         assert_eq!(names("7z x"), ["Run `7z x`"]);
+        let sentence = names("make the text larger");
+        assert_eq!(sentence, ["Run `make the text larger`", "Let a model do it"]);
     }
 }

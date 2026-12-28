@@ -30,7 +30,9 @@ use serde_json::{Value, json};
 
 use crate::{
     MOST_INPUT, NOT_RUN, SOCKET,
+    changes::{Changes, SETTINGS, State},
     screen::{Question, command_line},
+    undone,
 };
 
 /// Its console. The kernel has it as the last one.
@@ -92,8 +94,15 @@ enum Decision {
     /// Whoever asked has gone.
     Withdrawn,
     TooLate,
-    /// It was allowed before, and has ended with this status.
-    Ended(u8),
+    /// It was allowed before, and has ended.
+    Ended(End),
+}
+
+struct End {
+    status: u8,
+    /// The files in `/etc` that are different, and the number to undo that.
+    changes: Vec<String>,
+    number: Option<u32>,
 }
 
 #[derive(Default)]
@@ -283,7 +292,15 @@ impl Request {
             command: &self.command,
             input: self.input.as_deref(),
             files: files.collect(),
+            undone: self.undone().map(|changes| changes.explain()),
         }
+    }
+
+    /// What it would put back, if it is `request undo`.
+    fn undone(&self) -> Option<Changes> {
+        let is_own = self.program.file_name().is_some_and(|name| name == "request");
+        let number = undone(self.command.get(1..)?).filter(|_| is_own)?;
+        Changes::load(number).ok()
     }
 
     /// Whether the program still waits. It has nothing more to say, so any news is that it ended.
@@ -301,7 +318,7 @@ impl Request {
     }
 
     /// Runs the command, passes on what it says, and gives its status.
-    fn run(&self) -> Result<u8, String> {
+    fn run(&self) -> Result<End, String> {
         if let Some(stamp) = self
             .files
             .iter()
@@ -334,6 +351,7 @@ impl Request {
         });
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         without_terminal(&mut command);
+        let before = State::read(Path::new(SETTINGS));
         let mut child = command.spawn().map_err(|err| describe(&err))?;
         let output = Arc::new(Mutex::new(
             self.stream.try_clone().map_err(|err| describe(&err))?,
@@ -365,9 +383,26 @@ impl Request {
         let output = lock(&output);
         let code = status.code().or(status.signal().map(|signal| 128 + signal));
         let code = code.unwrap_or(1) as u8;
-        self.end(code, "");
+        let changes = before.changes(State::read(Path::new(SETTINGS)));
+        let mut end = End {
+            status: code,
+            changes: changes.paths().map(str::to_owned).collect(),
+            number: None,
+        };
+        let mut message = String::new();
+        if !changes.is_empty() {
+            let paths = end.changes.join(", ");
+            message = match changes.keep() {
+                Ok(number) => {
+                    end.number = Some(number);
+                    format!("changed {paths}; 'request undo {number}' would put this back")
+                }
+                Err(err) => format!("changed {paths}; this cannot be undone: {}", describe(&err)),
+            };
+        }
+        self.end(code, &message);
         drop(output);
-        Ok(code)
+        Ok(end)
     }
 }
 
@@ -382,8 +417,8 @@ impl Service {
             Decision::TooLate => ("too late", None),
             Decision::Ended(_) => ("ended", None),
         };
-        let status = match decision {
-            Decision::Ended(status) => Some(status),
+        let end = match decision {
+            Decision::Ended(end) => Some(end),
             _ => None,
         };
         let input = request.input.as_deref().map(String::from_utf8_lossy);
@@ -398,7 +433,9 @@ impl Service {
             "input": input,
             "decision": what,
             "by": by,
-            "status": status,
+            "status": end.map(|end| end.status),
+            "changes": end.map(|end| &end.changes),
+            "undo": end.and_then(|end| end.number),
         });
         let mut options = OpenOptions::new();
         let file = options.create(true).append(true).mode(0o600).open(LOG);
@@ -835,7 +872,7 @@ pub fn serve() -> Result<(), String> {
                 // The command could turn the computer off.
                 service.record(&request, &decision);
                 match request.run() {
-                    Ok(status) => service.record(&request, &Decision::Ended(status)),
+                    Ok(end) => service.record(&request, &Decision::Ended(end)),
                     Err(message) => request.end(NOT_RUN, &message),
                 }
             });

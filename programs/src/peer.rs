@@ -1,7 +1,9 @@
 //! Who is at the other end of a socket, as the kernel says.
 
 use std::{
+    fs,
     os::{fd::AsRawFd, unix::net::UnixStream},
+    path::Path,
     process::Command,
 };
 
@@ -29,6 +31,21 @@ impl Peer {
             user,
             group,
         })
+    }
+
+    /// Whether it is somebody at the computer, and not one who is connected from elsewhere.
+    pub fn is_here(&self) -> bool {
+        const CONSOLE: u64 = 4;
+        let stat = fs::read_to_string(format!("/proc/{}/stat", self.process)).unwrap_or_default();
+        // The name before can have spaces.
+        let rest = stat.rsplit_once(')').map_or("", |(_, rest)| rest);
+        let terminal: u64 = rest
+            .split_whitespace()
+            .nth(4)
+            .and_then(|number| number.parse().ok())
+            .unwrap_or(0);
+        let has_desktop = Path::new(&format!("/run/user/{}", self.user)).exists();
+        self.user == 0 || has_desktop || terminal >> 8 & 0xfff == CONSOLE
     }
 }
 

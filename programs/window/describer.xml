@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="ristux_describer_v1">
+  <interface name="ristux_describer_v1" version="1">
+    <description summary="says in words what a window shows">
+      The desktop asks when somebody whom the user allowed it wants to know what is on the screen
+      without looking at a picture: a model, or a program that reads the screen aloud.
+
+      The answer is text. Each line is something that can be seen: its place in the surface with x, y,
+      width, and height, what it is, and what it says, in quotes.
+    </description>
+
+    <request name="destroy" type="destructor"/>
+
+    <request name="tell">
+      <description summary="the answer to a question"/>
+      <arg name="serial" type="uint" summary="that of the question"/>
+      <arg name="text" type="fd" summary="a file with the text"/>
+      <arg name="len" type="uint" summary="in bytes"/>
+    </request>
+
+    <event name="ask">
+      <description summary="what does this surface show?"/>
+      <arg name="serial" type="uint"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </event>
+  </interface>
+</protocol>

@@ -46,12 +46,14 @@ const KNOWN: Known = Known {
         ("memory=", 'm'),
         ("disk=", 'd'),
         ("processes=", 'p'),
+        ("cpus=", 'C'),
         ("time=", 't'),
         ("env=", 'e'),
         ("record=", 'o'),
         ("model=", 'M'),
         ("requests", 'Q'),
         ("windows", 'D'),
+        ("screen", 'S'),
         ("portal=", 'P'),
         ("tokens=", 'T'),
         ("with=", 'W'),
@@ -90,6 +92,7 @@ with it, or at the latest with this program.
   -m, --memory=SIZE    most memory, as in 512M or 4G
   -d, --disk=SIZE      how much it may add to the disk
   -p, --processes=N    most processes and threads
+      --cpus=N         run on N of the processors only, so that others stay free
   -t, --time=TIME      end it after this time, as in 90, 10m, or 2h
   -e, --env=NAME       pass on a variable that looks like a secret
   -o, --record=FILE    write down there which programs it starts, how they end, and which
@@ -103,6 +106,8 @@ with it, or at the latest with this program.
                        computer decides, and what they allow runs outside of the sandbox.
       --windows        let it open windows on the desktop that this is started from, and
                        play sound, but not record it
+      --screen         let it ask to see and use the desktop with 'screen'. The person at the
+                       computer decides, and what it does there is outside of the sandbox.
       --portal=SOCKET  let the program that listens there give it more files later. 'linux'
                        uses this for files that somebody chooses in a window
       --with=PROCESS   put all commands that say this into the same sandbox. What they leave
@@ -203,6 +208,7 @@ struct Wanted {
     memory: Option<u64>,
     disk: Option<u64>,
     processes: Option<u64>,
+    cpus: Option<u32>,
     time: Option<Duration>,
     variables: Vec<OsString>,
     record: Option<PathBuf>,
@@ -213,6 +219,8 @@ struct Wanted {
     tokens: Option<u64>,
     has_requests: bool,
     windows: Option<Windows>,
+    /// The socket with which it can ask for the screen.
+    screen: Option<PathBuf>,
     portal: Option<PathBuf>,
     shows_usage: bool,
     command: Vec<OsString>,
@@ -306,11 +314,16 @@ fn parse(args: impl IntoIterator<Item = Vec<u8>>) -> Result<Option<Wanted>> {
                 let number = text.parse().ok().filter(|number| *number > 0);
                 wanted.processes = Some(number.ok_or_else(|| wrong("not a number"))?);
             }
+            'C' => {
+                let number = text.parse().ok().filter(|number| *number > 0);
+                wanted.cpus = Some(number.ok_or_else(|| wrong("not a number"))?);
+            }
             't' => wanted.time = Some(duration(&text).ok_or_else(|| wrong("not a time"))?),
             'e' => wanted.variables.push(path(&value).into_os_string()),
             'o' => wanted.record = Some(path(&value)),
             'Q' => wanted.has_requests = true,
             'D' => wanted.windows = Some(Windows::find()?),
+            'S' => wanted.screen = Some(screen_socket()?),
             'P' => wanted.portal = Some(path(&value)),
             'W' => wanted.with = Some(text.parse().map_err(|_| wrong("not a process"))?),
             'M' => wanted.model = Some(text.into_owned()),
@@ -608,6 +621,9 @@ fn prepare(wanted: &Wanted, replaced: &Replaced, layer: Option<&Layer>) -> Resul
         let place = Path::new("/run/requests.sock");
         allow(&sandbox, place, READ | WRITE).map_err(failed(place))?;
     }
+    if let Some(place) = &wanted.screen {
+        give(&sandbox, root, replaced, place, READ | WRITE)?;
+    }
     if let Some(windows) = &wanted.windows {
         if let Some(own) = replaced.inside(&windows.directory) {
             let mode = fs::Permissions::from_mode(0o700);
@@ -642,12 +658,27 @@ fn prepare(wanted: &Wanted, replaced: &Replaced, layer: Option<&Layer>) -> Resul
     if !wanted.has_network {
         limits.push((Limit::Network, Some(0)));
     }
+    if let Some(count) = wanted.cpus {
+        let all = sandbox::own_processors().map_err(|err| describe(&err))?;
+        let chosen = some_processors(all, count, std::process::id());
+        limits.push((Limit::Processors, Some(chosen)));
+    }
     for (what, value) in limits {
         if let Some(value) = value {
             sandbox.limit(what, value).map_err(|err| describe(&err))?;
         }
     }
     Ok(sandbox)
+}
+
+/// So many of these processors. All are bits. Where it starts depends on a number, so that several
+/// sandboxes do not all get the same.
+fn some_processors(all: u64, count: u32, number: u32) -> u64 {
+    let all: Vec<u32> = (0..u64::BITS).filter(|cpu| all & 1 << cpu != 0).collect();
+    let first = number as usize % all.len().max(1);
+    let chosen = all.iter().cycle().skip(first);
+    let chosen = chosen.take(all.len().min(count as usize));
+    chosen.fold(0, |bits, cpu| bits | 1 << cpu)
 }
 
 /// Shows the fonts of this system to the programs of another one, which has few. They look for some
@@ -857,6 +888,16 @@ impl Windows {
         };
         find().ok_or_else(|| "there is no desktop here that could show windows".into())
     }
+}
+
+fn screen_socket() -> Result<PathBuf> {
+    let find = || {
+        let directory = fs::canonicalize(env::var_os("XDG_RUNTIME_DIR")?).ok()?;
+        let mut name = env::var_os("WAYLAND_DISPLAY").filter(|name| !name.is_empty())?;
+        name.push("-control");
+        Some(directory.join(name)).filter(|socket| socket.exists())
+    };
+    find().ok_or_else(|| "there is no desktop here that it could use".into())
 }
 
 /// The directories that the command does not get, but others in the place of them.
@@ -1125,6 +1166,16 @@ mod tests {
         assert_eq!(duration("90"), Some(Duration::from_secs(90)));
         assert_eq!(duration("-1"), None);
         assert_eq!(duration("m"), None);
+    }
+
+    #[test]
+    fn processors_are_shared_out() {
+        assert_eq!(some_processors(0b1111, 2, 0), 0b0011);
+        assert_eq!(some_processors(0b1111, 2, 3), 0b1001);
+        assert_eq!(some_processors(0b1010, 1, 1), 0b1000);
+        assert_eq!(some_processors(0b1010, 9, 7), 0b1010);
+        assert_eq!(some_processors(1 << 63, 1, 5), 1 << 63);
+        assert_eq!(some_processors(0, 1, 5), 0);
     }
 
     #[test]

@@ -60,8 +60,29 @@ def reply(request):
     return (events + "data: [DONE]\n\n").encode()
 
 
+def next_step(text):
+    """What `screen do` gets, for the task to multiply with the calculator."""
+    def number(thing):
+        lines = [line.split() for line in text.split("The screen now")[1].splitlines() if thing in line]
+        return int(lines[0][0].strip("[]")) if lines else None
+    done = text.split("Steps so far:")[1].split("The screen now")[0]
+    if 'button "7"' not in text:
+        return {"why": "I need it", "do": "open", "name": "calculator"}
+    if '"42"' in text:
+        return {"why": "it is there", "do": "done", "text": "It is 42."}
+    if 'button \\"7' not in done:
+        return {"why": "the first number", "do": "click", "on": number('button "7"')}
+    if "no thing with the number" not in done:
+        return {"why": "a mistake", "do": "click", "on": 9999}
+    return {"why": "the rest", "do": "type", "text": "*6\n"}
+
+
 def describe(request, key):
     last = request["messages"][-1]["content"]
+    if last.startswith("Task: "):
+        content = "<think>Hm {</think>```json\n" + json.dumps(next_step(last)) + "\n```"
+        message = {"role": "assistant", "content": content}
+        return json.dumps({"choices": [{"index": 0, "message": message}]}).encode()
     usage = {"prompt_tokens": 100, "completion_tokens": 20}
     content = f"{request['model']} heard: {last} (with {'the' if key == KEY else 'no'} key)"
     message = {"role": "assistant", "content": content}

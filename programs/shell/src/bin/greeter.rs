@@ -10,6 +10,7 @@ use std::{
         unix::net::UnixStream,
     },
     process::ExitCode,
+    rc::Rc,
     time::Duration,
 };
 
@@ -18,8 +19,9 @@ use ristux_shell::{
     status::{Time, day_name, month_name},
 };
 use ristux_toolkit::{
-    Align, Element, Length, Program, column, field, icon, icon_button, keys, layers, main_button,
-    row, run_panel,
+    Align, Element, Length, Program, column,
+    drawing::{logo, paint::Picture},
+    field, icon, icon_button, keys, layers, main_button, picture, row, run_panel,
     settings::Desktop,
     space, text,
     theme::Paint,
@@ -124,6 +126,7 @@ struct Greeter {
     is_over: bool,
     /// The screen of the only user is locked.
     is_lock: bool,
+    logo: Rc<Picture>,
 }
 
 impl Greeter {
@@ -142,6 +145,7 @@ impl Greeter {
             has_24_hours: true,
             is_over: false,
             is_lock,
+            logo: Rc::new(logo::tile(64)),
         }
     }
 
@@ -329,7 +333,8 @@ impl Program for Greeter {
         .padding(4, 4)
         .radius(12)
         .fill(Paint::Raised);
-        let card = column([clock, self.card()]).gap(24).centered().fill_all();
+        let logo = picture(Rc::clone(&self.logo));
+        let card = column([logo, clock, self.card()]).gap(24).centered().fill_all();
         if self.is_lock {
             return card;
         }

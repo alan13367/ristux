@@ -68,9 +68,34 @@ has "a wrong password" "$(as alice 'request touch /tmp/requests/never; echo $?')
 125"
 is "still nothing was run" "$(ls /tmp/requests)" x.sh
 
+# A way back
+cp /etc/hosts /tmp/requests/hosts; mkdir /etc/undo; echo old > /etc/undo/gone; chmod 640 /etc/undo/gone
+echo "ready 6"
+text=$(as alice 'request sh -c "echo 10.9.9.9 new >> /etc/hosts; rm -r /etc/undo; echo x > /etc/undo-new"')
+has "what was changed" "$text" "changed /etc/hosts, /etc/undo, /etc/undo-new, /etc/undo/gone; 'request undo "
+number=${text##*request undo }; number=${number%%\'*}
+is "what was before is secret" "$(as alice "cat /var/lib/requests/$number.json" | grep -c 'Permission denied')" 1
+has "a wrong number" "$(request undo 999999 2>&1; echo $?)" "nothing is kept with the number 999999
+125"
+has "no number" "$(as alice 'request undo')" "needs the number"
+echo y > /etc/undo-new
+has "changed again" "$(request undo "$number" 2>&1)" "/etc/undo-new was changed again since then, so nothing was undone"
+is "nothing was undone" "$(grep -c 10.9.9.9 /etc/hosts)" 1
+echo x > /etc/undo-new
+echo "ready 7"
+has "undone" "$(as alice "request undo $number; echo \$?")" "would put this back
+0"
+is "a file is as before" "$(cmp /etc/hosts /tmp/requests/hosts && echo same)" same
+is "a new one is gone" "$(ls /etc/undo-new 2>/dev/null)" ""
+is "a removed one is back" "$(cat /etc/undo/gone; stat -c %a /etc/undo/gone)" "old
+640"
+request undo $((number + 1)); is "and forth again" "$(grep -c 10.9.9.9 /etc/hosts; ls -d /etc/undo 2>/dev/null)" 1
+cp /tmp/requests/hosts /etc/hosts; rm -f /etc/undo-new
+
 # The log
 log=$(as alice 'request --log')
-is "what was decided" "$(jq -r .decision <<< "$log" | uniq | tr '\n' ' ')" "too late withdrawn allowed ended refused allowed ended refused "
+is "what was decided" "$(jq -r .decision <<< "$log" | uniq | tr '\n' ' ')" "too late withdrawn allowed ended refused allowed ended refused allowed ended allowed ended "
+is "what can be undone" "$(jq -r "select(.undo) | .changes[0]" <<< "$log" | uniq)" /etc/hosts
 is "who, why, and the result" "$(jq -c 'select(.reason != "") | [.user, .by, .reason, .command[0], .status]' <<< "$log" | tr '\n' ' ')" '["alice","alice","a fixed address","ip",null] ["alice",null,"a fixed address","ip",0] '
 is "the log of somebody else" "$(as other 'request --log')" ""
 is "root sees all" "$(request --log)" "$log"

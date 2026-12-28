@@ -4,6 +4,7 @@
 //! no sense is as if it were not there, and `Desktop::problems` says so.
 
 mod file;
+pub mod identity;
 pub mod panels;
 pub mod shortcuts;
 mod watch;
@@ -23,13 +24,18 @@ pub const TEMPLATE: &str = "\
 
 [appearance]
 # style = dark            # or light
-# accent = \"#4c8dff\"
+# accent = \"#f26b3a\"
 # text-size = 14          # everything grows with it
 # font = Inter            # see the settings program for others
 
 [background]
-# colors = \"#2b3a55, #151b29\"
+# colors = \"#1c4643, #0b1416\"
+# lights = yes            # soft ones over these colors, one of them in the accent color
+# signs = yes             # large and faint ones, from the logo
 # picture = /home/me/picture.png
+
+[screen]
+# size = 1920x1080@60    # one that the settings program offers; without it, that of the start
 
 [panel]
 # side = bottom           # or top
@@ -45,9 +51,13 @@ pub const TEMPLATE: &str = "\
 [clock]
 # seconds = no
 # 24-hours = yes
+# date = yes
 
 [mouse]
 # natural-scrolling = no
+# speed = 100             # per cent
+# left-handed = no        # the left and the right button change places
+# pointer-size = 100      # per cent, up to 400
 
 [language]
 # name = es               # or de, en, fr; without it, that of the system
@@ -62,6 +72,10 @@ pub const TEMPLATE: &str = "\
 # tiled = no              # or yes: they share the screen, until Super+T
 # gap = 8                 # between those that share it
 # workspaces = 4          # up to 9
+# shadows = yes
+# rounding = 10           # of the corners, or 0
+# buttons = right         # or left: where those in the title are
+# focus = click           # or pointer: the window below it gets the keys
 
 [shortcuts]
 # super+e = \"run files\"  # or any other command
@@ -103,6 +117,33 @@ pub enum Background {
     Picture(PathBuf),
 }
 
+/// In pixels, and how many pictures in a second.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScreenSize {
+    pub width: i32,
+    pub height: i32,
+    pub rate: i32,
+}
+
+impl ScreenSize {
+    /// `1920x1080@60`, or without the rate, which is 60 then.
+    pub fn parse(text: &str) -> Option<Self> {
+        let (size, rate) = text.split_once('@').unwrap_or((text, "60"));
+        let (width, height) = size.split_once('x')?;
+        Some(Self {
+            width: between(width, 320, 16384)?,
+            height: between(height, 200, 16384)?,
+            rate: between(rate, 1, 1000)?,
+        })
+    }
+}
+
+impl std::fmt::Display for ScreenSize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}x{}@{}", self.width, self.height, self.rate)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Desktop {
     pub is_dark: bool,
@@ -113,8 +154,21 @@ pub struct Desktop {
     pub font: Option<String>,
     pub terminal_font: Option<String>,
     pub background: Background,
+    /// Without one, the screen has the size with which the computer has started.
+    pub screen: Option<ScreenSize>,
+    /// One that the user has not seen yet. The desktop goes back from it after some time.
+    pub screen_trial: Option<ScreenSize>,
+    /// Soft lights over the colors of the background.
+    pub has_lights: bool,
+    /// Large and faint signs from the logo over the colors of the background.
+    pub has_signs: bool,
     /// The middle button of the mouse and the wheel stay as they are, and content follows the wheel.
     pub has_natural_scrolling: bool,
+    /// How far the pointer goes, in per cent of how far the mouse says.
+    pub pointer_speed: i32,
+    pub is_left_handed: bool,
+    /// In per cent.
+    pub pointer_size: i32,
     /// Two letters. Without them, the desktop has the language of the system.
     pub language: Option<String>,
     /// A name for `loadkeys`. Without one, the desktop has the layout of the consoles.
@@ -129,10 +183,18 @@ pub struct Desktop {
     /// Between windows that arrange themselves.
     pub gap: i32,
     pub workspaces: usize,
+    pub has_shadows: bool,
+    /// The radius of the corners of windows.
+    pub rounding: i32,
+    /// Where the buttons in titles are.
+    pub has_buttons_left: bool,
+    /// The window below the pointer gets the keys, without a click.
+    pub focus_follows_pointer: bool,
     pub shortcuts: Shortcuts,
     pub panels: [Panel; SECTIONS.len()],
     pub has_seconds: bool,
     pub has_24_hours: bool,
+    pub has_date: bool,
     pub terminal_text_size: f32,
     /// Only important messages are shown.
     pub is_quiet: bool,
@@ -145,12 +207,19 @@ impl Default for Desktop {
     fn default() -> Self {
         Self {
             is_dark: true,
-            accent: 0x4c_8d_ff,
+            accent: identity::EMBER,
             text_size: 14.0,
             font: None,
             terminal_font: None,
-            background: Background::Colors(0x2b_3a_55, 0x15_1b_29),
+            background: Background::Colors(identity::VERDIGRIS, identity::DEEP),
+            screen: None,
+            screen_trial: None,
+            has_lights: true,
+            has_signs: true,
             has_natural_scrolling: false,
+            pointer_speed: 100,
+            is_left_handed: false,
+            pointer_size: 100,
             language: None,
             keyboard_layout: None,
             repeat_delay: 400,
@@ -159,10 +228,15 @@ impl Default for Desktop {
             is_tiled: false,
             gap: 8,
             workspaces: 4,
+            has_shadows: true,
+            rounding: 10,
+            has_buttons_left: false,
+            focus_follows_pointer: false,
             shortcuts: shortcuts::usual(),
             panels: std::array::from_fn(Panel::usual),
             has_seconds: false,
             has_24_hours: true,
+            has_date: true,
             terminal_text_size: 15.0,
             is_quiet: false,
             lock_minutes: 15,
@@ -206,6 +280,11 @@ fn is_on(text: &str) -> Option<bool> {
         "no" | "false" | "off" => Some(false),
         _ => None,
     }
+}
+
+/// Whether it is the second one.
+fn one_of(text: &str, first: &str, second: &str) -> Option<bool> {
+    (text == first || text == second).then(|| text == second)
 }
 
 fn between<T: std::str::FromStr + PartialOrd>(text: &str, first: T, last: T) -> Option<T> {
@@ -255,13 +334,22 @@ impl Desktop {
                     };
                     put(&mut self.background, colors)
                 }
+                ("background", "lights") => put(&mut self.has_lights, is_on(value)),
+                ("background", "signs") => put(&mut self.has_signs, is_on(value)),
                 ("background", "picture") => {
                     let picture = Background::Picture(value.into());
                     put(&mut self.background, (!value.is_empty()).then_some(picture))
                 }
+                ("screen", "size") => put(&mut self.screen, ScreenSize::parse(value).map(Some)),
+                ("screen", "try") => {
+                    put(&mut self.screen_trial, ScreenSize::parse(value).map(Some))
+                }
                 ("mouse", "natural-scrolling") => {
                     put(&mut self.has_natural_scrolling, is_on(value))
                 }
+                ("mouse", "speed") => put(&mut self.pointer_speed, between(value, 10, 500)),
+                ("mouse", "left-handed") => put(&mut self.is_left_handed, is_on(value)),
+                ("mouse", "pointer-size") => put(&mut self.pointer_size, between(value, 50, 400)),
                 ("language", "name") => {
                     let is_code =
                         value.len() == 2 && value.bytes().all(|it| it.is_ascii_lowercase());
@@ -288,6 +376,14 @@ impl Desktop {
                 ("windows", "gap") => put(&mut self.gap, between(value, 0, 64)),
                 ("windows", "workspaces") => {
                     put(&mut self.workspaces, between(value, 1, MOST_WORKSPACES))
+                }
+                ("windows", "shadows") => put(&mut self.has_shadows, is_on(value)),
+                ("windows", "rounding") => put(&mut self.rounding, between(value, 0, 24)),
+                ("windows", "buttons") => {
+                    put(&mut self.has_buttons_left, one_of(value, "right", "left"))
+                }
+                ("windows", "focus") => {
+                    put(&mut self.focus_follows_pointer, one_of(value, "click", "pointer"))
                 }
                 ("shortcuts", keys) => match Combination::parse(keys) {
                     Some(keys) => {
@@ -335,6 +431,7 @@ impl Desktop {
                 }
                 ("clock", "seconds") => put(&mut self.has_seconds, is_on(value)),
                 ("clock", "24-hours") => put(&mut self.has_24_hours, is_on(value)),
+                ("clock", "date") => put(&mut self.has_date, is_on(value)),
                 ("terminal", "text-size") => {
                     put(&mut self.terminal_text_size, between(value, 7.0, 48.0))
                 }
@@ -361,6 +458,16 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes_of_the_screen() {
+        let size = |text| ScreenSize::parse(text).map(|size| size.to_string());
+        assert_eq!(size("3840x2160@30").as_deref(), Some("3840x2160@30"));
+        assert_eq!(size("1920x1080").as_deref(), Some("1920x1080@60"));
+        for wrong in ["", "1920", "1920x", "1x1", "1920x1080@", "1920x1080@0", "-1920x1080"] {
+            assert_eq!(size(wrong), None, "{wrong}");
+        }
+    }
 
     #[test]
     fn values_get_a_meaning() {
@@ -403,12 +510,12 @@ mod tests {
             .filter(|line| line.starts_with('[') || line.contains(" = "));
         let mut lines: Vec<&str> = lines.collect();
         lines.retain(|line| {
-            !["picture", "layout", "name", "super", "font"]
+            !["size", "picture", "layout", "name", "super", "font"]
                 .iter()
                 .any(|it| line.starts_with(it))
         });
         let settings = Settings::parse(&lines.join("\n"));
-        assert_eq!(settings.values().count(), 23);
+        assert_eq!(settings.values().count(), 32);
         let mut desktop = Desktop::default();
         desktop.apply(&settings);
         assert_eq!(desktop, Desktop::default());

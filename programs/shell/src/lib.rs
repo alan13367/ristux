@@ -36,6 +36,18 @@ pub fn ask(wish: Wish) -> io::Result<()> {
         Wish::PowerOff => b"power-off\n",
         Wish::Restart => b"restart\n",
     };
+    send(line)
+}
+
+/// Lets a model do something on the screen.
+pub fn start_task(task: &str) -> io::Result<()> {
+    const MOST_LETTERS: usize = 1000;
+    let words: Vec<&str> = task.split_whitespace().collect();
+    let task: String = words.join(" ").chars().take(MOST_LETTERS).collect();
+    send(format!("task {task}\n").as_bytes())
+}
+
+fn send(line: &[u8]) -> io::Result<()> {
     let fd = io::stdin().as_raw_fd();
     // SAFETY: the bytes are there until the call returns.
     let sent = unsafe { libc::send(fd, line.as_ptr().cast(), line.len(), libc::MSG_NOSIGNAL) };

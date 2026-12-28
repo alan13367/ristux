@@ -487,6 +487,26 @@ case "$SCENARIO" in
     COMMANDS=("load_check $seconds" "__expect load.sh: " "__prompt")
     EXPECTS=("^load.sh: [0-9]* s, 0 failed$")
     ;;
+  screen-use)
+    # Programs that see and use the desktop, and a model that does. The keys here are the user.
+    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.4}"
+    TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-300}"
+    QEMU_NETWORK="user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:python3 -I scripts/stand_in_model.py"
+    COMMANDS=(
+      "touch /tmp/said; chmod 666 /tmp/said; tail -f /tmp/said &"
+      "models add --no-key free http://10.0.2.100/v1 test"
+      "seat -f alice" "__wait 4" "__sendkey ctrl-alt-t" "__wait 2" "screen_check"
+      "__expect user: refuse" "__wait 2" "__sendkey esc"
+      "__expect user: look" "__wait 2" "__sendkey tab" "__sendkey tab" "__sendkey ret"
+      "__expect user: refuse again" "__wait 2" "__sendkey esc"
+      "__expect user: use" "__wait 2" "__sendkey tab" "__sendkey tab" "__sendkey tab" "__sendkey ret"
+      "__expect user: refuse at last" "__wait 2" "__sendkey esc"
+      "__expect user: allow again" "__wait 2" "__sendkey tab" "__sendkey tab" "__sendkey tab" "__sendkey ret"
+      "__expect user: stop" "__sendkey meta_l-esc"
+      "__expect screen.sh: " "__sendkey ctrl-alt-backspace" "__prompt"
+    )
+    EXPECTS=("^screen.sh: [0-9]* passed, 0 failed$")
+    ;;
   music)
     # The player, first without a window, and then in one. check_tone.py listens to it.
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.6}"

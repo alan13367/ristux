@@ -1,6 +1,6 @@
 //! The colors of everything, by what they are for.
 
-use ristux_settings::Desktop;
+use ristux_settings::{Desktop, identity};
 
 /// What a color is for. The theme says which one that is.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -71,6 +71,12 @@ pub fn brightness(color: u32) -> f32 {
     0.299 * part(16) + 0.587 * part(8) + 0.114 * part(0)
 }
 
+/// The color of signs on another one, which has to be opaque.
+pub fn sign_on(color: u32) -> u32 {
+    let is_bright = brightness(color) > 0.54;
+    0xff00_0000 | if is_bright { identity::INK } else { 0xff_ffff }
+}
+
 impl Theme {
     pub fn new(desktop: &Desktop) -> Self {
         Self {
@@ -80,27 +86,32 @@ impl Theme {
         }
     }
 
+    /// The accent. On light ground, a bright one could not be read in signs and text.
+    fn accent(&self) -> u32 {
+        let is_faint = !self.is_dark && brightness(self.accent) > 0.5;
+        mix(self.accent, 0, if is_faint { 0.16 } else { 0.0 })
+    }
+
     /// The color, multiplied with its opacity.
     pub fn color(&self, paint: Paint) -> u32 {
         const OPAQUE: u32 = 0xff00_0000;
         let pick = |dark: u32, light: u32| if self.is_dark { dark } else { light };
         let color = match paint {
-            Paint::Text => pick(0xffe7_eaf0, 0xff1c_2027),
-            Paint::Dim => pick(0xff98_a1b1, 0xff62_6b7a),
-            Paint::Accent => OPAQUE | self.accent,
-            Paint::OnAccent if brightness(self.accent) > 0.62 => 0xff10_1318,
-            Paint::OnAccent => 0xffff_ffff,
-            Paint::Window => pick(0xff1b_1f27, 0xfff4_f5f8),
-            Paint::Raised => pick(0xff25_2a34, 0xffff_ffff),
-            Paint::Field => pick(0xff14_171d, 0xffff_ffff),
-            Paint::Border => pick(0xff39_4050, 0xffd3_d8e0),
+            Paint::Text => pick(0xffec_eae4, OPAQUE | identity::INK),
+            Paint::Dim => pick(0xff9c_a9a8, 0xff5e_6a69),
+            Paint::Accent => OPAQUE | self.accent(),
+            Paint::OnAccent => sign_on(self.accent()),
+            Paint::Window => pick(0xff16_1e20, OPAQUE | identity::PAPER),
+            Paint::Raised => pick(0xff20_2a2c, 0xffff_fefc),
+            Paint::Field => pick(0xff0f_1517, 0xffff_ffff),
+            Paint::Border => pick(0xff34_4245, 0xffd8_d2c7),
             Paint::Hovered => pick(0x14ff_ffff, 0x0f00_0000),
             Paint::Pressed => pick(0x26ff_ffff, 0x1f00_0000),
             Paint::Chosen => {
-                let below = pick(0x25_2a34, 0xff_ffff);
+                let below = pick(0x20_2a2c, 0xff_fefc);
                 OPAQUE | mix(below, self.accent, if self.is_dark { 0.34 } else { 0.2 })
             }
-            Paint::Panel => pick(0xeb18_1c24, 0xf0f7_f8fa),
+            Paint::Panel => pick(0xeb12_191b, 0xf0f8_f5f0),
             Paint::Danger => pick(0xffe5_5561, 0xffc9_2f3d),
             Paint::Keyword => pick(0xffc7_9bf2, 0xff83_35b0),
             Paint::Literal => pick(0xff95_cc87, 0xff2c_762f),
@@ -119,7 +130,7 @@ mod tests {
     #[test]
     fn text_can_be_read_on_all_colors() {
         for is_dark in [true, false] {
-            for accent in [0xff_ff_80, 0x4c_8d_ff, 0x10_10_40] {
+            for accent in [0xff_ff_80, 0x4c_8d_ff, 0x10_10_40, identity::EMBER, identity::PATINA] {
                 let theme = Theme {
                     is_dark,
                     accent,
