@@ -17,7 +17,11 @@ use alloc::{
     vec::Vec,
 };
 use core::ptr;
-use ristux_userland::{checks::memory_info, installer_support::{cstr, write_all}, sys};
+use ristux_userland::{
+    checks::memory_info,
+    installer_support::{cstr, write_all},
+    sys,
+};
 
 const EPERM: isize = -1;
 const ENOENT: isize = -2;
@@ -74,9 +78,36 @@ struct Checks {
     place: String,
     passed: usize,
     failed: usize,
+    /// How often the present group can still run again.
+    tries: usize,
+    /// Whether it has to.
+    is_disturbed: bool,
 }
 
 impl Checks {
+    /// Runs a group, and again if others have used the disk meanwhile.
+    fn run(&mut self, group: fn(&mut Checks)) {
+        for tries in (0..3).rev() {
+            self.tries = tries;
+            self.is_disturbed = false;
+            group(self);
+            if !self.is_disturbed {
+                break;
+            }
+        }
+    }
+
+    /// Whether as much is free as before. Services use the same disk, so a difference only counts when it comes
+    /// each time.
+    fn is_free(&mut self, name: &str, before: u64) {
+        let now = free_blocks(".");
+        if now != before && self.tries > 0 {
+            self.is_disturbed = true;
+        } else {
+            self.is(name, now as isize, before as isize);
+        }
+    }
+
     fn that(&mut self, name: &str, ok: bool) {
         if ok {
             self.passed += 1;
@@ -332,7 +363,7 @@ fn contents(checks: &mut Checks) {
         stat("big").size == 0 && stat("big").sectors == 0,
     );
     checks.is("delete", one(sys::unlink, "big"), 0);
-    checks.is("free space", free_blocks(".") as isize, free as isize);
+    checks.is_free("free space", free);
 
     // Holes take no space, and read as zeros.
     let fd = open("sparse", RDWR | CREATE);
@@ -359,7 +390,11 @@ fn contents(checks: &mut Checks) {
     checks.is("read from the position", seek(fd, 0, SET), 0);
     checks.is("the same with read", sys::read(fd, &mut large), 8);
     checks.that("the rest stays again", is_rest_same(&large));
-    checks.is("read at the end with much room", sys::read(fd, &mut large), 0);
+    checks.is(
+        "read at the end with much room",
+        sys::read(fd, &mut large),
+        0,
+    );
     checks.that("nothing comes", is_rest_same(&large));
     checks.is("a large hole", sys::ftruncate(fd, CHUNK as i64), 0);
     let count = sys::pread64(fd, &mut large, 0);
@@ -371,7 +406,7 @@ fn contents(checks: &mut Checks) {
     checks.is("seek from the end", seek(fd, -3, END), 5);
     let _ = sys::close(fd);
     let _ = one(sys::unlink, "sparse");
-    checks.is("free space again", free_blocks(".") as isize, free as isize);
+    checks.is_free("free space again", free);
 }
 
 fn descriptors(checks: &mut Checks) {
@@ -432,11 +467,7 @@ fn descriptors(checks: &mut Checks) {
     checks.that("the old one did not change", bytes == [7; 4]);
     let _ = sys::close(fd);
     let _ = one(sys::unlink, "gone");
-    checks.is(
-        "its space is free",
-        free_blocks(".") as isize,
-        free as isize,
-    );
+    checks.is_free("its space is free", free);
     let _ = one(sys::unlink, "log");
 }
 
@@ -462,7 +493,7 @@ fn directories(checks: &mut Checks) {
     checks.is("delete them", deleted.count() as isize, COUNT as isize);
     checks.is("two entries", list("many").len() as isize, 2);
     checks.is("rmdir", one(sys::rmdir, "many"), 0);
-    checks.is("free space", free_blocks(".") as isize, free as isize);
+    checks.is_free("free space", free);
 
     let before = stat(".").links;
     let _ = (mkdir("a"), mkdir("b"), mkdir("a/sub"), mkdir("b/full"));
@@ -537,7 +568,10 @@ fn large_directory(checks: &mut Checks) {
     let name = |index: usize| format!("large/{index}-{}", "x".repeat(index % 40));
     let make = |index: usize| try_open(&name(index), WRONLY | CREATE | EXCLUSIVE) == 0;
     let count = |found: &dyn Fn(usize) -> bool, step| {
-        (0..COUNT).step_by(step).filter(|index| found(*index)).count() as isize
+        (0..COUNT)
+            .step_by(step)
+            .filter(|index| found(*index))
+            .count() as isize
     };
     let all = COUNT as isize;
     checks.is("make names", count(&make, 1), all);
@@ -554,7 +588,11 @@ fn large_directory(checks: &mut Checks) {
     checks.is("only those are gone", count(&is_right, 1), all);
     let size = stat("large").size;
     checks.is("make them again", count(&make, 3), all / 3);
-    checks.is("in the same room", stat("large").size as isize, size as isize);
+    checks.is(
+        "in the same room",
+        stat("large").size as isize,
+        size as isize,
+    );
 
     let rename = |index: usize| two(sys::rename, &name(index), &format!("large/new-{index}")) == 0;
     checks.is("rename some", count(&rename, 5), all / 5);
@@ -566,7 +604,11 @@ fn large_directory(checks: &mut Checks) {
     checks.is("onto another", two(sys::rename, &name(1), &name(2)), 0);
     checks.is("the first is gone", try_open(&name(1), RDONLY), ENOENT);
     checks.is("the second is there", try_open(&name(2), RDONLY), 0);
-    checks.is("a name that never was", try_open("large/never", RDONLY), ENOENT);
+    checks.is(
+        "a name that never was",
+        try_open("large/never", RDONLY),
+        ENOENT,
+    );
 
     // The kernel tells most names apart by their first and last bytes.
     let alike = |index: usize| format!("large/the-same-{index}-the-same");
@@ -1017,13 +1059,13 @@ fn space(checks: &mut Checks) {
     let before = free_blocks(".");
     let result = sys::fallocate(fd, 0, 0, 1 << 36);
     checks.that("too much", matches!(result, ENOSPC | EFBIG));
-    checks.that("uses nothing", free_blocks(".") == before);
+    checks.is_free("uses nothing", before);
     let _ = sys::close(fd);
     let fd = open("space", RDONLY);
     checks.is("only reading", sys::fallocate(fd, 0, 0, 1), EBADF);
     let _ = sys::close(fd);
     let _ = one(sys::unlink, "space");
-    checks.that("everything is free again", free_blocks(".") == free);
+    checks.is_free("everything is free again", free);
 }
 
 fn sending(checks: &mut Checks) {
@@ -1310,11 +1352,211 @@ fn open_files(checks: &mut Checks) {
     checks.that("/dev/stdout", link("/dev/stdout") == "/proc/self/fd/1");
 }
 
+/// Removes everything below a directory.
+fn clear(path: &str) {
+    for (name, _) in list(path) {
+        if name != "." && name != ".." {
+            let inside = format!("{path}/{name}");
+            if one(sys::unlink, &inside) != 0 {
+                clear(&inside);
+                let _ = one(sys::rmdir, &inside);
+            }
+        }
+    }
+}
+
+/// The number of a file, or an error. The kernel remembers where a path with several names has led.
+fn find(path: &str) -> isize {
+    let fd = open(path, ONLY_PATH);
+    if fd < 0 {
+        return fd as isize;
+    }
+    let ino = fstat(fd).ino;
+    let _ = sys::close(fd);
+    ino as isize
+}
+
+/// The same with one name at a time, for which nothing is remembered.
+fn find_slowly(path: &str) -> isize {
+    let mut here = open(".", ONLY_PATH);
+    for name in path.split('/') {
+        let next = sys::openat(here, cstr(name.as_bytes()).as_ptr(), ONLY_PATH, 0);
+        let _ = sys::close(here);
+        if next < 0 {
+            return next;
+        }
+        here = next as i32;
+    }
+    let ino = fstat(here).ino;
+    let _ = sys::close(here);
+    ino as isize
+}
+
+/// Paths lead elsewhere when directories and links move, and nobody may notice that later than at once.
+fn ways(checks: &mut Checks) {
+    const ROUNDS: usize = 1000;
+    const USER: u32 = 1000;
+    checks.is("make a directory", mkdir("ways"), 0);
+    checks.is("enter it", one(sys::chdir, "ways"), 0);
+    let mut seed = 0x2545_f491_u32;
+    let mut random = |most: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as usize % most
+    };
+    let (mut found, mut changes) = (0, 0);
+    let mut mistakes = Vec::new();
+    for _ in 0..ROUNDS {
+        let mut path = |fewest: usize, names: &[&str]| {
+            let count = fewest + random(3);
+            let parts: Vec<&str> = (0..count).map(|_| names[random(names.len())]).collect();
+            parts.join("/")
+        };
+        let (one_path, other) = (path(1, &["a", "b", "c"]), path(1, &["a", "b", "c"]));
+        let paths = [(); 4].map(|()| path(2, &["a", "a", "b", "b", "c", "c", ".."]));
+        let name = cstr(one_path.as_bytes());
+        let is_done = match random(9) {
+            0 | 1 => mkdir(&one_path) == 0,
+            2 => one(sys::rmdir, &one_path) == 0,
+            3 | 4 => two(sys::rename, &one_path, &other) == 0,
+            5 => two(sys::symlink, ["a", "b", "c"][random(3)], &one_path) == 0,
+            6 => one(sys::unlink, &one_path) == 0,
+            7 => sys::chmod(name.as_ptr(), [0o755, 0o711, 0o700, 0o070, 0][random(5)]) == 0,
+            _ => sys::chown(name.as_ptr(), [0, USER][random(2)], [0, USER][random(2)]) == 0,
+        };
+        changes += usize::from(is_done);
+        for path in &paths {
+            for user in [0, USER] {
+                let _ = sys::setresuid(0, user, 0);
+                // The second one comes from memory.
+                let results = [find(path), find(path), find_slowly(path)];
+                let _ = sys::setresuid(0, 0, 0);
+                found += usize::from(results[0] > 0);
+                if results.iter().any(|result| *result != results[2]) && mistakes.len() < 5 {
+                    mistakes.push(format!("{path} for {user}: {results:?}"));
+                }
+            }
+        }
+    }
+    checks.that(
+        &format!("always the same {mistakes:?}"),
+        mistakes.is_empty(),
+    );
+    checks.that(
+        &format!("{changes} changes, {found} found"),
+        changes > ROUNDS / 5 && found > ROUNDS / 2,
+    );
+    clear(".");
+
+    // Others notice it, too, while somebody goes this way all the time.
+    for (directory, text) in [("one", b"1"), ("two", b"2")] {
+        let _ = mkdir(directory);
+        let _ = create(&format!("{directory}/file"), text);
+    }
+    let _ = two(sys::symlink, "one", "now");
+    let (mut asks, mut answers) = ([0; 2], [0; 2]);
+    let _ = (
+        sys::pipe(asks.as_mut_ptr()),
+        sys::pipe(answers.as_mut_ptr()),
+    );
+    let walker = sys::fork();
+    if walker == 0 {
+        let end = millis() + 30_000;
+        while matches!(&*read_all("now/file"), b"1" | b"2") {
+            if millis() > end {
+                sys::exit(1);
+            }
+        }
+        sys::exit(0);
+    }
+    let reader = sys::fork();
+    if reader == 0 {
+        let _ = sys::close(asks[1]);
+        while sys::read(asks[0], &mut [0]) == 1 {
+            let _ = sys::write(answers[1], &read_all("now/file"));
+        }
+        sys::exit(0);
+    }
+    let is_noticed = (0..500).all(|round| {
+        let (directory, text) = [("one", b"1"), ("two", b"2")][(round + 1) % 2];
+        let _ = two(sys::symlink, directory, "next");
+        let _ = two(sys::rename, "next", "now");
+        let _ = sys::write(asks[1], b"?");
+        let mut answer = [0];
+        sys::read(answers[0], &mut answer) == 1 && answer == *text && read_all("now/file") == text
+    });
+    checks.that("a link that changes", is_noticed);
+    let _ = one(sys::unlink, "now");
+    checks.is("until the end", wait(walker) as isize, 0);
+    for fd in asks.into_iter().chain(answers) {
+        let _ = sys::close(fd);
+    }
+    checks.is("and for the other", wait(reader) as isize, 0);
+
+    let _ = (mkdir("one/in"), create("one/in/file", b"old"));
+    checks.that("the old directory", read_all("one/in/file") == b"old");
+    let _ = (one(sys::unlink, "one/in/file"), one(sys::rmdir, "one/in"));
+    // This one gets the number of the old directory, if that is free again.
+    let _ = (mkdir("one/other"), mkdir("one/in"));
+    let _ = (one(sys::chdir, "one/in"), create("file", b"new"));
+    let _ = one(sys::chdir, "../..");
+    checks.that("a new one", read_all("one/in/file") == b"new");
+
+    let give = |user| sys::chown(cstr(b"one/in").as_ptr(), user, user);
+    let open_as_user = || {
+        let _ = sys::setresuid(0, USER, 0);
+        let result = try_open("one/in/file", RDONLY);
+        let _ = sys::setresuid(0, 0, 0);
+        result
+    };
+    let _ = sys::chmod(cstr(b"one/in").as_ptr(), 0o700);
+    checks.is("give it away", give(USER), 0);
+    checks.is("for its owner", open_as_user(), 0);
+    checks.is("take it back", give(0), 0);
+    checks.is("for somebody else", open_as_user(), EACCES);
+
+    checks.is("before a mount", try_open("one/file", RDONLY), 0);
+    let texts = [b"none".as_slice(), b"one", b"tmpfs"].map(cstr);
+    let mounted = sys::mount(texts[0].as_ptr(), texts[1].as_ptr(), texts[2].as_ptr());
+    checks.is("mount something there", mounted, 0);
+    checks.is("behind it", try_open("one/file", RDONLY), ENOENT);
+    checks.that("something new", create("one/file", b"new"));
+    checks.that("it is there", read_all("one/file") == b"new");
+    checks.is("unmount it", one(sys::umount, "one"), 0);
+    checks.that("the first one is back", read_all("one/file") == b"1");
+
+    const DETACH: usize = 2;
+    let mounted = sys::mount(texts[0].as_ptr(), texts[1].as_ptr(), texts[2].as_ptr());
+    checks.is("mount it again", mounted, 0);
+    checks.that("for a file", create("one/file", b"new"));
+    let used = open("one/file", RDONLY);
+    checks.that("that is used", used >= 0);
+    let detached = sys::umount_with(texts[1].as_ptr(), DETACH);
+    checks.is("unmount it all the same", detached, 0);
+    checks.that("nobody finds it", read_all("one/file") == b"1");
+    let _ = sys::close(used);
+
+    let _ = mkdir("two/one");
+    let status = in_child(|| {
+        let is_outside = try_open("one/file", RDONLY) == 0;
+        let is_inside = one(sys::chdir, "two") == 0 && try_open("one/file", RDONLY) == ENOENT;
+        let has_root = one(sys::chroot, "one") == 0 && try_open("/one/file", RDONLY) == ENOENT;
+        i32::from(!(is_outside && is_inside && has_root))
+    });
+    checks.is("the same path from elsewhere", status as isize, 0);
+    clear(".");
+    let _ = one(sys::chdir, "..");
+    checks.is("remove it", one(sys::rmdir, "ways"), 0);
+}
+
 fn run_all() -> i32 {
     let mut checks = Checks {
         place: String::new(),
         passed: 0,
         failed: 0,
+        tries: 0,
+        is_disturbed: false,
     };
     let disk = "/root/fs_check";
     for place in [disk, "/tmp/fs_check"] {
@@ -1327,6 +1569,7 @@ fn run_all() -> i32 {
             directories,
             large_directory,
             names,
+            ways,
             times,
             locks,
             mappings,
@@ -1335,7 +1578,7 @@ fn run_all() -> i32 {
             sending,
             kernel_memory,
         ] {
-            group(&mut checks);
+            checks.run(group);
         }
         checks.is("nothing is left", list(".").len() as isize, 2);
         let _ = one(sys::chdir, "/");
@@ -1473,6 +1716,8 @@ fn kept() -> i32 {
         place: String::from("kept"),
         passed: 0,
         failed: 0,
+        tries: 0,
+        is_disturbed: false,
     };
     let path = |name: &str| format!("{KEPT}/{name}");
     let file = stat(&path("file"));

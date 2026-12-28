@@ -80,12 +80,15 @@ build. `OPTIMIZE=full` or `OPTIMIZE=quick` chooses it for any of them.
 `toolchain/ports/ports.txt` names the versions with their checksums. Crates often ask for the name of the
 system and do not know Ristux, so they are compiled as if for Linux with musl, whose interface our C library
 in Rust has (`scripts/lib/ristux_rustc.sh`). A build that starts a C compiler fails. Patches next to that
-list change little:
+list change little. The list also names libraries that a port uses with a patch of their own, such as `uu_cp` for
+`cp` in coreutils:
 
 | Patch | Purpose |
 | --- | --- |
 | `ripgrep.patch` | Uses the allocator of `std` instead of jemalloc, which is C |
 | `coreutils.patch` | Uses the version of `blake3` without C and assembly, and ends quietly when nobody reads the output any more, as `find` and `xargs` do too |
+| `uu_cp.patch` | `cp` copies a new file with 7 calls instead of 27, as GNU does, and goes on with the others when one cannot be copied |
+| `uu_ls.patch` | `ls -l` asks each file only once for an access control list |
 | `findutils.patch` | Replaces the C library `onig` with our regular expressions, and makes messages, `-ls`, `-newerXY`, fractions of minutes, and `-regextype` like those of GNU |
 
 `make update-port NAME=yawl` takes the newest version of a program, or the one in

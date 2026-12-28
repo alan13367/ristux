@@ -1,0 +1,339 @@
+--- a/src/copydir.rs
++++ b/src/copydir.rs
+@@ -32,7 +32,7 @@
+ use crate::set_selinux_context;
+ use crate::{
+     CopyMode, CopyResult, CpError, Options, aligned_ancestors, copy_attributes, copy_file,
+-    create_parent_dirs, print_verbose_output, set_parent_dirs_attributes,
++    create_parent_dirs, print_verbose_output, set_parent_dirs_attributes, show_error_if_needed,
+ };
+ 
+ /// Represents a directory that needs permission fixup after copying its contents.
+@@ -252,6 +252,7 @@
+     entry: &Entry,
+     entry_is_symlink: bool,
+     entry_is_dir_no_follow: bool,
++    entry_is_file: bool,
+     options: &Options,
+     symlinked_files: &mut HashSet<FileInformation>,
+     preserve_hard_links: bool,
+@@ -276,14 +277,23 @@
+         // ("cannot overwrite non-directory ... with directory"), so treat a
+         // symlink at the destination as the non-directory it is.
+         let dest = &entry.local_to_target;
+-        if dest.is_symlink() || (dest.exists() && !dest.is_dir()) {
++        let there = dest.symlink_metadata().ok();
++        if there.as_ref().is_some_and(|metadata| !metadata.is_dir()) {
+             return Err(CpError::CannotOverwriteNonDirectory(
+                 dest.clone(),
+                 entry.source_relative.clone(),
+             ));
+         }
+-        if !dest.exists() {
+-            build_dir(dest, false, options, Some(&entry.source_absolute))?;
++        if there.is_none() {
++            build_dir(dest, false, options, Some(&entry.source_absolute)).map_err(
++                |err| match err {
++                    CpError::IoErr(err) => CpError::IoErrContext(
++                        err,
++                        format!("cannot create directory {}", dest.quote()),
++                    ),
++                    err => err,
++                },
++            )?;
+             if options.verbose {
+                 print_verbose_output(false, progress_bar, &entry.source_relative, dest)?;
+             }
+@@ -303,6 +313,7 @@
+             copied_files,
+             created_parent_dirs,
+             false,
++            entry_is_file,
+         )
+     {
+         // A file left alone by --no-clobber, --update=none or a declined prompt
+@@ -313,25 +324,14 @@
+             }
+             return Ok(false);
+         }
+-        if preserve_hard_links {
+-            if !source_is_symlink {
+-                return Err(err);
++        // GNU cp says what went wrong, and goes on with the next one.
++        match err {
++            CpError::IoErrContext(e, _) if e.kind() == io::ErrorKind::PermissionDenied => {
++                show!(CpError::CannotOpenForReading(entry.source_relative.clone()));
+             }
+-            // silent the error with a symlink
+-            // In case we do --archive, we might copy the symlink
+-            // before the file itself
+-        } else {
+-            // At this point, `path` is just a plain old file.
+-            // Terminate this function immediately if there is any
+-            // kind of error *except* a "permission denied" error.
+-            //
+-            // TODO What other kinds of errors, if any, should
+-            // cause us to continue walking the directory?
+-            match err {
+-                CpError::IoErrContext(e, _) if e.kind() == io::ErrorKind::PermissionDenied => {
+-                    show!(CpError::CannotOpenForReading(entry.source_relative.clone()));
+-                }
+-                e => return Err(e),
++            err => {
++                show_error_if_needed(&err);
++                set_exit_code(crate::EXIT_ERR);
+             }
+         }
+     }
+@@ -370,6 +370,7 @@
+             copied_files,
+             created_parent_dirs,
+             source_in_command_line,
++            false,
+         );
+     }
+ 
+@@ -468,14 +469,9 @@
+                 Ok(direntry) => {
+                     let direntry_type = direntry.file_type();
+                     let direntry_path = direntry.path();
+-                    let (entry_is_symlink, entry_is_dir_no_follow) =
+-                        match direntry_path.symlink_metadata() {
+-                            Ok(metadata) => {
+-                                let file_type = metadata.file_type();
+-                                (file_type.is_symlink(), file_type.is_dir())
+-                            }
+-                            Err(_) => (direntry_type.is_symlink(), direntry_type.is_dir()),
+-                        };
++                    // The directory has said it, unless the link was followed.
++                    let entry_is_symlink = direntry.path_is_symlink();
++                    let entry_is_dir_no_follow = !entry_is_symlink && direntry_type.is_dir();
+                     let entry = Entry::new(&context, direntry_path, options.no_target_dir)?;
+ 
+                     let created = match copy_direntry(
+@@ -483,6 +479,7 @@
+                         &entry,
+                         entry_is_symlink,
+                         entry_is_dir_no_follow,
++                        direntry_type.is_file(),
+                         options,
+                         symlinked_files,
+                         preserve_hard_links,
+@@ -493,12 +490,12 @@
+                         Ok(created) => created,
+                         // The subtree has nowhere to go: report it, leave what is
+                         // there alone, and go on with the next entry, as GNU does.
+-                        Err(err @ CpError::CannotOverwriteNonDirectory(..)) => {
+-                            show!(err);
++                        Err(err) => {
++                            show_error_if_needed(&err);
++                            set_exit_code(crate::EXIT_ERR);
+                             walker.skip_current_dir();
+                             continue;
+                         }
+-                        Err(err) => return Err(err),
+                     };
+ 
+                     // We omit certain permissions when creating directories
+--- a/src/cp.rs
++++ b/src/cp.rs
+@@ -54,6 +54,8 @@
+ use crate::copydir::copy_directory;
+ 
+ mod copydir;
++#[cfg(target_os = "linux")]
++mod new_file;
+ mod platform;
+ 
+ #[derive(Debug, thiserror::Error)]
+@@ -1656,6 +1658,8 @@
+                 copied_files,
+                 created_parent_dirs,
+                 true,
++                // A FIFO would wait for somebody when it is opened, so this has to be known first.
++                source_path.is_file(),
+             )
+         });
+         res.and(set_parent_dirs_attributes(&parent_dirs, options))
+@@ -2778,7 +2782,23 @@
+     copied_files: &mut HashMap<FileInformation, PathBuf>,
+     created_parent_dirs: &mut HashSet<PathBuf>,
+     source_in_command_line: bool,
++    source_is_file: bool,
+ ) -> CopyResult<()> {
++    #[cfg(target_os = "linux")]
++    if source_is_file
++        && let Some(result) =
++            new_file::copy(source, dest, options, source_in_command_line, copied_files)
++    {
++        let source_metadata = result?;
++        if options.verbose {
++            print_verbose_output(options.parents, progress_bar, source, dest)?;
++        }
++        if let Some(progress_bar) = progress_bar {
++            progress_bar.inc(source_metadata.len());
++        }
++        return Ok(());
++    }
++
+     // Must run before anything below can remove or back up `dest`.
+     verify_relative_symlink_in_cwd(source, dest, options)?;
+ 
+--- a/src/new_file.rs
++++ b/src/new_file.rs
+@@ -0,0 +1,155 @@
++//! The short way for what most copies are: a normal file with a new name.
++//!
++//! The way for all cases asks for the same facts by name again and again. Here both files are open before anything
++//! is decided, so each is asked once, as in GNU cp.
++
++use std::collections::HashMap;
++use std::fs::{File, Metadata};
++use std::io;
++use std::os::unix::fs::MetadataExt;
++use std::path::{Path, PathBuf};
++
++use filetime::FileTime;
++use rustix::fs::{Gid, Mode, OFlags, Timespec, Timestamps, Uid};
++use uucore::fs::FileInformation;
++use uucore::{buf_copy, safe_copy};
++
++use crate::{
++    Attributes, CopyMode, CopyResult, CpError, Options, Preserve, ReflinkMode, SparseMode,
++    context_for, copy_acls, copy_extended_attrs, handle_no_preserve_mode, handle_preserve,
++};
++
++/// More than any file has, so that one call copies as much as it can.
++const ALL: usize = 1 << 30;
++
++fn is_kept(preserve: Preserve) -> bool {
++    matches!(preserve, Preserve::Yes { .. })
++}
++
++/// Whether the options leave a new file as the short way makes it.
++fn fits(options: &Options) -> bool {
++    let is_usual = matches!(options.copy_mode, CopyMode::Copy | CopyMode::Update)
++        && options.reflink_mode == ReflinkMode::Auto
++        && options.sparse_mode == SparseMode::Auto;
++    let has_extras = options.attributes_only
++        || options.parents
++        || options.debug
++        || options.set_selinux_context
++        || options.context.is_some();
++    // The owner may only change while nobody else can open the file, and its rights have to follow.
++    let is_safe = is_kept(options.attributes.mode) || !is_kept(options.attributes.ownership);
++    is_usual && !has_extras && is_safe
++}
++
++/// Copies a file if it is a normal one, and nothing has the new name yet. `None` means that nothing has changed, and
++/// that the way for all cases has to look at it, also to find the words for an error.
++pub(crate) fn copy(
++    source: &Path,
++    dest: &Path,
++    options: &Options,
++    source_in_command_line: bool,
++    copied_files: &mut HashMap<FileInformation, PathBuf>,
++) -> Option<CopyResult<Metadata>> {
++    if !fits(options) {
++        return None;
++    }
++    let nofollow = !options.dereference(source_in_command_line);
++    let old = safe_copy::open_source(source, nofollow).ok()?;
++    let info = old.metadata().ok()?;
++    let has_holes = info.blocks() * 512 < info.len();
++    if !info.is_file() || has_holes {
++        return None;
++    }
++    // Only these can come again with another name.
++    let is_shared = options.preserve_hard_links() && (info.nlink() > 1 || !nofollow);
++    let id = match is_shared {
++        true => Some(FileInformation::from_file(&old).ok()?),
++        false => None,
++    };
++    if id.as_ref().is_some_and(|id| copied_files.contains_key(id)) {
++        return None;
++    }
++    let mode = match is_kept(options.attributes.mode) {
++        true => safe_copy::DEST_INITIAL_MODE,
++        // The kernel takes away what the umask has.
++        false => handle_no_preserve_mode(options, info.mode()) & 0o777,
++    };
++    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
++    let new = File::from(rustix::fs::open(dest, flags, Mode::from_raw_mode(mode as _)).ok()?);
++
++    let result = copy_contents(&old, &new, info.len())
++        .map_err(|err| CpError::IoErrContext(err, context_for(source, dest)))
++        .and_then(|()| copy_attributes(source, dest, &old, &new, &info, &options.attributes));
++    if result.is_ok()
++        && let Some(id) = id
++    {
++        copied_files.insert(id, dest.to_path_buf());
++    }
++    Some(result.map(|()| info))
++}
++
++fn copy_contents(mut old: &File, mut new: &File, len: u64) -> io::Result<()> {
++    let mut has_some = false;
++    // Files such as those in /proc do not say how long they are.
++    while len > 0 {
++        match rustix::fs::copy_file_range(old, None, new, None, ALL) {
++            Ok(0) if has_some => return Ok(()),
++            Ok(0) => break,
++            Ok(_) => has_some = true,
++            Err(rustix::io::Errno::INTR) => {}
++            Err(err) if has_some => return Err(err.into()),
++            Err(_) => break,
++        }
++    }
++    buf_copy::copy_fast(&mut old, &mut new)
++}
++
++/// Does what `copy_attributes` does for names.
++fn copy_attributes(
++    source: &Path,
++    dest: &Path,
++    old: &File,
++    new: &File,
++    info: &Metadata,
++    attributes: &Attributes,
++) -> CopyResult<()> {
++    let explain = |err: rustix::io::Errno| -> CpError {
++        CpError::IoErrContext(err.into(), context_for(source, dest))
++    };
++    let mut has_owner = true;
++    if is_kept(attributes.ownership) {
++        let group = Some(Gid::from_raw(info.gid()));
++        // Whoever may not give files away still tries to give them to the group.
++        has_owner = rustix::fs::fchown(new, Some(Uid::from_raw(info.uid())), group).is_ok();
++        if !has_owner {
++            let _ = rustix::fs::fchown(new, None, group);
++        }
++    }
++    let has_more = (is_kept(attributes.mode) || is_kept(attributes.xattr))
++        && !matches!(rustix::fs::flistxattr(old, &mut [0_u8; 0]), Ok(0));
++    handle_preserve(attributes.mode, || {
++        let mode = safe_copy::preserved_mode(info.mode(), has_owner);
++        rustix::fs::fchmod(new, Mode::from_raw_mode(mode as _)).map_err(explain)?;
++        if has_more {
++            copy_acls(source, dest);
++        }
++        Ok(())
++    })?;
++    handle_preserve(attributes.timestamps, || {
++        let time = |time: FileTime| Timespec {
++            tv_sec: time.unix_seconds() as _,
++            tv_nsec: time.nanoseconds() as _,
++        };
++        let times = Timestamps {
++            last_access: time(FileTime::from_last_access_time(info)),
++            last_modification: time(FileTime::from_last_modification_time(info)),
++        };
++        rustix::fs::futimens(new, &times).map_err(explain)
++    })?;
++    if has_more {
++        handle_preserve(attributes.xattr, || {
++            copy_extended_attrs(source, dest, false)
++        })?;
++    }
++    Ok(())
++}

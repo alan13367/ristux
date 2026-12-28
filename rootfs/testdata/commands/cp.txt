@@ -1,0 +1,107 @@
+# How files are copied: rights, times, links, what is there already, and what cannot be copied.
+$ mkdir -p t/d; printf one > t/a; echo '#!/bin/sh' > t/x; chmod 750 t/x; chmod 444 t/a; ln t/a t/d/same; ln -s a t/l; ln -s none t/n; : > t/e; (umask 027; cp -r t u); cd u; stat -c '%A %h %n' $(find . | sort); cat a d/same x; readlink l n
+  drwxr-x--- 3 .
+  -r--r----- 1 ./a
+  drwxr-x--- 2 ./d
+  -r--r----- 1 ./d/same
+  -rw-r----- 1 ./e
+  lrwxrwxrwx 1 ./l
+  lrwxrwxrwx 1 ./n
+  -rwxr-x--- 1 ./x
+  oneone#!/bin/sh
+  a
+  none
+$ mkdir -p t/d; printf one > t/a; echo two > t/x; chmod 750 t/x; chmod 444 t/a; ln t/a t/d/same; ln -s a t/l; touch -d '2024-05-06 07:08:09.123456789' t/a t/x; touch -d '2023-01-02 03:04:05' t/d t; cp -a t u; cd u; stat -c '%A %h %y %n' a d d/same x .; [ a -ef d/same ]; echo $?; cp -a ../t/. .; echo $?; stat -c '%A %h %y' a x
+  -r--r--r-- 2 2024-05-06 07:08:09.123456789 +0000 a
+  drwxr-xr-x 2 2023-01-02 03:04:05.000000000 +0000 d
+  -r--r--r-- 2 2024-05-06 07:08:09.123456789 +0000 d/same
+  -rwxr-x--- 1 2024-05-06 07:08:09.123456789 +0000 x
+  drwxr-xr-x 3 2023-01-02 03:04:05.000000000 +0000 .
+  0
+  0
+  -r--r--r-- 2 2024-05-06 07:08:09.123456789 +0000
+  -rwxr-x--- 1 2024-05-06 07:08:09.123456789 +0000
+$ echo x > a; chmod 6755 a; cp a b; cp -p a c; cp --no-preserve=mode a d; cp --preserve=timestamps a e; cp --preserve=mode a f; stat -c '%a %n' a b c d e f; [ a -nt e ] || [ a -ot e ] || echo same time
+  6755 a
+  755 b
+  6755 c
+  644 d
+  755 e
+  6755 f
+  same time
+$ ln -s nowhere l; cp fruits.txt l; echo $?; ls nowhere; ln -s numbers.txt k; cp fruits.txt k; cmp fruits.txt numbers.txt && echo through the link; cp --remove-destination old.txt k; test -L k; echo $?
+  1
+  through the link
+  1
+$ cp /proc/version v; cmp v /proc/version && echo same; mkfifo p; cp -r p q; test -p q; echo $?; mkdir s; cp fruits.txt s/new; cp fruits.txt none/new; echo $?; cp fruits.txt s/new/; echo $?; cp fruits.txt fruits.txt; echo $?
+  same
+  0
+  1
+  1
+  1
+$ mkdir t u; seq 1000 > t/big; echo a > t/a; ln -s t/a l; cp -rL t l u; cp -r --no-dereference l m; cp -rL l n; cp -r l o; ls -R u; for f in m n o; do test -L $f; echo $?; done; cmp t/big u/t/big && echo same
+  u:
+  l
+  t
+  
+  u/t:
+  a
+  big
+  0
+  1
+  0
+  same
+$ echo old > a; echo new > b; touch -d 2020-01-01 a; cp -u a b; cat b; cp -u b a; cat a; cp -u a c; cat c; cp --update=none b a; cp -n fruits.txt b; cat b; cp -n fruits.txt d; cmp d fruits.txt && echo copied; cp -v a e; cp -rv project z | sort
+  new
+  new
+  new
+  new
+  copied
+  'a' -> 'e'
+  'project' -> 'z'
+  'project/.git' -> 'z/.git'
+  'project/.git/HEAD' -> 'z/.git/HEAD'
+  'project/.gitignore' -> 'z/.gitignore'
+  'project/Cargo.toml' -> 'z/Cargo.toml'
+  'project/notes.tmp' -> 'z/notes.tmp'
+  'project/src' -> 'z/src'
+  'project/src/main.rs' -> 'z/src/main.rs'
+  'project/src/util' -> 'z/src/util'
+  'project/src/util/mod.rs' -> 'z/src/util/mod.rs'
+  'project/target' -> 'z/target'
+  'project/target/debug' -> 'z/target/debug'
+  'project/target/debug/demo.d' -> 'z/target/debug/demo.d'
+$ mkdir t r; echo 1 > t/1; echo 2 > t/2; echo 3 > r/2; chmod 000 t/1; mkdir r/1; cp -r t/. r; echo $?; ls r r/1; cat r/2
+  1
+  r:
+  1
+  2
+  
+  r/1:
+  2
+$ head -c 3000 /dev/zero > f; (trap '' XFSZ; ulimit -f 1; cp f g; echo $?; stat -c %s g)
+  1
+  1024
+$ mkdir -p t/b/c r/l r/a; echo 1 > t/a; ln -s a t/l; echo 2 > t/z; echo 3 > t/b/d; echo 4 > r/b; cp -a t/. r; echo $?; ls r r/a r/l; cat r/b r/z
+  1
+  r:
+  a
+  b
+  l
+  z
+  
+  r/a:
+  
+  r/l:
+  4
+  2
+$ mkdir -p t/b; echo 1 > t/b/c; echo 2 > t/z; ln -s none u; cp -r t u; echo $?; cp -r t none/deep; echo $?; cp -r none u; echo $?; cp fruits.txt none t; echo $?; ls t; cp t/z t/b/c old.txt; echo $?; cp -r t t/b; echo $?
+  1
+  1
+  1
+  1
+  b
+  fruits.txt
+  z
+  1
+  1

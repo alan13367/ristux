@@ -1,0 +1,13 @@
+--- a/src/display.rs
++++ b/src/display.rs
+@@ -967,7 +967,9 @@
+             target_os = "macos",
+             target_os = "netbsd"
+         ))]
+-        let is_acl_set = has_acl(item.path(), item.must_dereference);
++        // There is only room for it if one of them has some, and asking takes about as long as the rest.
++        let is_acl_set = padding.permissions > PERMISSIONS_WIDTH
++            && has_acl(item.path(), item.must_dereference);
+         state
+             .display_buf
+             .extend(display_permissions(md, true).as_bytes());

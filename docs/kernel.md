@@ -30,6 +30,9 @@ files can have holes, and directories grow and move. An open file is tied to its
   the right contents.
 - **Large directories.** The disk has the names in a list, as ext2 wants it. Once a directory is used, an index
   of it is kept in memory (`names.rs`), so finding a name takes as long among ten as among ten thousand.
+- **Ways to directories.** Each CPU remembers to which directories the last paths have led (`fs/vfs/ways.rs`), so
+  many files of one directory cost one lookup each, however long the path is. When any directory or link moves,
+  goes away, or gets other rights, all of that is forgotten. Programs in a sandbox do without it.
 - **One cache.** `read`, `write`, and mappings use the same pages; see [Memory](#memory).
 - **Reading ahead.** When a program reads a file from the start to the end, a thread already reads the
   next 256 KiB while the program works with the last ones (`fs/vfs/ahead.rs`).

@@ -222,7 +222,7 @@ unsafe fn copy(target: *mut u8, source: *const u8, len: usize) -> UserResult<()>
 }
 
 /// Whether the current thread has memory of a program, and this is an address for that.
-fn check_range(addr: usize, len: usize) -> UserResult<()> {
+pub fn check_range(addr: usize, len: usize) -> UserResult<()> {
     let has_memory = || sched::current().is_some_and(|thread| thread.has_memory());
     if len == 0 || address_space::is_user_range(addr, len) && has_memory() {
         Ok(())

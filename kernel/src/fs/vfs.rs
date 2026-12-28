@@ -29,6 +29,7 @@ mod points;
 pub mod saving;
 mod shared;
 mod streams;
+mod ways;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -78,6 +79,7 @@ use notices::{Name, Watcher};
 use open_files::{Facts, OpenCell, OpenFiles};
 pub use points::RestorePoint;
 use streams::{Numbered, Stream};
+use ways::{Change, Way};
 
 const MAX_SYMLINKS: usize = 40;
 const MOST_DIRECTORY_NAMES: usize = 256;
@@ -578,23 +580,50 @@ impl Volume {
         volume!(self, lock fs => fs.link(directory, name, ino), Err(VfsError::ReadOnly))
     }
 
+    /// Whether a path can go through this name, and lead elsewhere when that changes.
+    fn is_on_way(&self, directory: Ino, name: &str) -> bool {
+        let kind = |ino| self.rights(ino).map(|rights| rights.kind);
+        match self.lookup(directory, name).map(|ino| ino.map(kind)) {
+            Ok(Some(Ok(kind))) => matches!(kind, NodeKind::Directory | NodeKind::Symlink),
+            Ok(None) => false,
+            Ok(Some(Err(_))) | Err(_) => true,
+        }
+    }
+
+    /// The same for a change of rights.
+    fn is_directory(&self, ino: Ino) -> bool {
+        self.rights(ino)
+            .map_or(true, |rights| rights.kind == NodeKind::Directory)
+    }
+
+    /// Whether names only change through the methods here.
+    fn is_steady(&self) -> bool {
+        !matches!(self, Self::Proc)
+    }
+
     fn unlink(&self, directory: Ino, name: &str) -> FsResult<()> {
+        let _change = self.is_on_way(directory, name).then(Change::begin);
         volume!(self, lock fs => fs.unlink(directory, name), Err(VfsError::ReadOnly))
     }
 
     fn remove_directory(&self, directory: Ino, name: &str) -> FsResult<()> {
+        let _change = Change::begin();
         volume!(self, lock fs => fs.remove_directory(directory, name), Err(VfsError::ReadOnly))
     }
 
     fn rename(&self, from: (Ino, &str), to: (Ino, &str)) -> FsResult<()> {
+        let is_on_way = self.is_on_way(from.0, from.1) || self.is_on_way(to.0, to.1);
+        let _change = is_on_way.then(Change::begin);
         volume!(self, lock fs => fs.rename(from.0, from.1, to.0, to.1), Err(VfsError::ReadOnly))
     }
 
     fn set_mode(&self, ino: Ino, mode: u16) -> FsResult<()> {
+        let _change = self.is_directory(ino).then(Change::begin);
         volume!(self, lock fs => fs.set_mode(ino, mode), Err(VfsError::ReadOnly))
     }
 
     fn set_owner(&self, ino: Ino, owner: u32, group: u32) -> FsResult<()> {
+        let _change = self.is_directory(ino).then(Change::begin);
         volume!(self, lock fs => fs.set_owner(ino, owner, group), Err(VfsError::ReadOnly))
     }
 
@@ -715,6 +744,7 @@ impl Vfs {
     }
 
     fn add_mount(&mut self, mut mount: Mount) -> NodeRef {
+        let _change = Change::begin();
         mount.id = self.next_mount_id;
         self.next_mount_id += 1;
         let ino = mount.volume.root();
@@ -761,6 +791,7 @@ impl Vfs {
             if let Err(err) = covers {
                 crate::println!("VFS: cannot mount {} again: {}.", path, err);
             }
+            let _change = Change::begin();
             if let Some(mount) = self.mounts[index].as_mut() {
                 mount.covers = covers.ok();
             }
@@ -813,6 +844,7 @@ impl Vfs {
             return Err(VfsError::Busy);
         }
         if is_in_use && let Some(mount) = &mut self.mounts[node.mount] {
+            let _change = Change::begin();
             mount.covers = None;
             mount.is_detached = true;
             saving::note_detached();
@@ -850,6 +882,7 @@ impl Vfs {
     }
 
     fn remove_mount(&mut self, index: usize) {
+        let _change = Change::begin();
         if let Some(mount) = self.mounts[index].take() {
             page_cache::remove_volume(mount.id);
             self.end_watches_of_mount(index);
@@ -951,6 +984,19 @@ impl Vfs {
         let mut rest = Names::new(at.path);
         // What is known already about the directory.
         let mut here_rights = None;
+        // What somebody sees in a sandbox depends on more than the path.
+        let mut way = match fences.is_empty() {
+            true => Way::split(here, root, at.path),
+            false => None,
+        };
+        if let Some((known, name)) = &way
+            && let Some((end, rights)) = known.end(&user)
+        {
+            here = end;
+            here_rights = Some(rights);
+            rest = Names::new(name);
+            way = None;
+        }
         let mut wants_dir = must_be_directory(at.path);
         let mut links = 0;
         while let Some(name) = rest.next() {
@@ -964,6 +1010,10 @@ impl Vfs {
             if !rights.metadata.can_access(user, Access::Execute) {
                 return Err(VfsError::PermissionDenied);
             }
+            if let Some((way, _)) = &mut way {
+                let is_steady = self.volume(here).is_ok_and(Volume::is_steady);
+                way.pass(&user, &rights, is_steady);
+            }
             if name == ".." {
                 if here != root {
                     here = self.parent_for(&fences, here)?;
@@ -975,6 +1025,13 @@ impl Vfs {
                 return Err(VfsError::NameTooLong);
             }
             let is_last = rest.is_empty();
+            // The last name can also be that of the target of a link.
+            if is_last
+                && matches!(name, Cow::Borrowed(_))
+                && let Some((way, _)) = way.take()
+            {
+                way.keep(here, rights);
+            }
             let (node, found_reach) = if fences.is_empty() {
                 let found = self.lookup(here, &name)?;
                 (found.map(|node| self.mounted_on(node)), reach)

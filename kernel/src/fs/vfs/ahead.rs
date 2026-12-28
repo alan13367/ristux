@@ -91,10 +91,15 @@ impl Vfs {
             return;
         }
         ahead.store(first + WINDOW, Ordering::Relaxed);
-        if self
-            .key(node)
-            .is_ok_and(|key| page_cache::contains(key, first))
-        {
+        // Most files are so small that this is behind their end, and waking the thread takes longer than reading them.
+        let has_more = self
+            .info(node)
+            .is_ok_and(|info| first < info.size.div_ceil(PAGE));
+        let is_there = || {
+            let key = self.key(node);
+            key.is_ok_and(|key| page_cache::contains(key, first))
+        };
+        if !has_more || is_there() {
             return;
         }
         let mut wishes = WISHES.lock();

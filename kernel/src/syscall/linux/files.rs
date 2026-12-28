@@ -261,6 +261,12 @@ fn write_errno(err: VfsError) -> i64 {
 
 // Reading and writing
 
+/// Gives data to a program. Getting all of its pages first takes less time than a fault for each.
+fn fill(addr: usize, data: &[u8]) -> Result<(), i64> {
+    uaccess::check_write(addr, data.len())?;
+    Ok(uaccess::write_bytes(addr, data)?)
+}
+
 pub(super) fn read(fd: usize, buf: usize, len: usize) -> Result<u64, i64> {
     const WRITE_ONLY: u32 = 1;
     let file = file(fd)?;
@@ -271,7 +277,12 @@ pub(super) fn read(fd: usize, buf: usize, len: usize) -> Result<u64, i64> {
         };
     }
     let len = len.min(MAX_TRANSFER);
-    uaccess::check_write(buf, len)?;
+    // What has left a pipe is gone, so there has to be a place for it before. From a file it can be read again, and
+    // most have far less than there is room for.
+    match file.is_seekable() {
+        true => uaccess::check_range(buf, len)?,
+        false => uaccess::check_write(buf, len)?,
+    }
     if file.is_socket() {
         return sockets::read(&file, buf, len);
     }
@@ -289,7 +300,14 @@ pub(super) fn read(fd: usize, buf: usize, len: usize) -> Result<u64, i64> {
         }
         match result {
             Ok(count) => {
-                uaccess::write_bytes(buf + total, &buffer[..count])?;
+                if let Err(err) = fill(buf + total, &buffer[..count]) {
+                    let _ = file.seek(-(count as i64), 1);
+                    return if total > 0 {
+                        Ok(total as u64)
+                    } else {
+                        Err(err)
+                    };
+                }
                 total += count;
                 // Some files have less than was asked for. The next round does not wait for
                 // more.
@@ -361,14 +379,17 @@ pub(super) fn pread(fd: usize, buf: usize, len: usize, offset: i64) -> Result<u6
     let offset = u64::try_from(offset).map_err(|_| EINVAL)?;
     let file = file(fd)?;
     let len = len.min(MAX_TRANSFER);
-    uaccess::check_write(buf, len)?;
+    uaccess::check_range(buf, len)?;
     let mut buffer = Scratch::new(len.min(scratch::SIZE))?;
     let mut total = 0;
     loop {
         let wanted = (len - total).min(buffer.len());
         match file.read_at(offset + total as u64, &mut buffer[..wanted]) {
             Ok(count) => {
-                uaccess::write_bytes(buf + total, &buffer[..count])?;
+                match fill(buf + total, &buffer[..count]) {
+                    Err(_) if total > 0 => return Ok(total as u64),
+                    result => result?,
+                }
                 total += count;
                 if count < wanted || total == len {
                     return Ok(total as u64);
@@ -567,8 +588,13 @@ pub(super) fn copy_file_range(
             .read_at(from + copied as u64, &mut buffer[..wanted])
             .and_then(|count| output.write_at(to + copied as u64, &buffer[..count]));
         match result {
-            Ok(0) => break,
-            Ok(count) => copied += count,
+            Ok(count) => {
+                copied += count;
+                // This was the end of the file, or of the space.
+                if count < wanted {
+                    break;
+                }
+            }
             Err(_) if copied > 0 => break,
             Err(err) => return Err(errno(err)),
         }
@@ -1339,7 +1365,8 @@ pub(super) fn getdents(fd: usize, dirp: usize, count: usize, is_old: bool) -> Re
     let header = if is_old { 18 } else { 19 };
 
     let file = file(fd)?;
-    uaccess::check_write(dirp, count.min(MAX_TRANSFER))?;
+    uaccess::check_range(dirp, count.min(MAX_TRANSFER))?;
+    let start = file.seek(0, 1);
     let mut out = Scratch::new(count.min(scratch::SIZE))?;
     let mut written = 0;
     let mut is_too_small = false;
@@ -1364,7 +1391,10 @@ pub(super) fn getdents(fd: usize, dirp: usize, count: usize, is_old: bool) -> Re
     if is_too_small {
         return Err(EINVAL);
     }
-    uaccess::write_bytes(dirp, &out[..written])?;
+    if let Err(err) = fill(dirp, &out[..written]) {
+        let _ = start.and_then(|start| file.seek(start as i64, 0));
+        return Err(err);
+    }
     Ok(written as u64)
 }
 

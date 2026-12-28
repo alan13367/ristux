@@ -18,10 +18,10 @@ cache="${RISTUX_CRATE_CACHE:-$HOME/.cache/ristux/crates}"
 work="build/ports"
 mkdir -p "$output" "$cache" "$work/src" "$work/log"
 
-build() {
-  local name="$1" version="$2" sha256="$3" programs="$4"
-  shift 4
-  local archive="$cache/$name-$version.crate" source="$work/src/$name-$version"
+# Gets the source of a crate, checks it, and changes it.
+unpack() {
+  local name="$1" version="$2" sha256="$3" source="$4"
+  local archive="$cache/$name-$version.crate"
 
   if [[ ! -f "$archive" ]]; then
     curl --fail --silent --show-error --location --retry 3 --user-agent ristux-build \
@@ -34,10 +34,23 @@ build() {
   fi
 
   rm -rf "$source"
-  tar -xzf "$archive" -C "$work/src"
+  mkdir -p "$source"
+  tar -xzf "$archive" -C "$source" --strip-components 1
   if [[ -f "toolchain/ports/$name.patch" ]]; then
     patch --silent -p1 -d "$source" <"toolchain/ports/$name.patch"
   fi
+}
+
+build() {
+  local name="$1" version="$2" sha256="$3" programs="$4"
+  shift 4
+  local source="$work/src/$name-$version" library library_version library_sha256 owner
+  unpack "$name" "$version" "$sha256" "$source"
+  while read -r library library_version library_sha256 owner _; do
+    if [[ "$owner" == "+$name" ]]; then
+      unpack "$library" "$library_version" "$library_sha256" "$source/changed/$library"
+    fi
+  done <toolchain/ports/ports.txt
 
   # The names of all programs are known, so a package cannot add others unnoticed.
   local built="$work/bin/$name" arguments=() program
@@ -54,7 +67,7 @@ build() {
 
 names=() jobs=()
 while read -r name version sha256 programs arguments; do
-  [[ -z "$name" || "$name" == \#* ]] && continue
+  [[ -z "$name" || "$name" == \#* || "$programs" == +* ]] && continue
   if [[ $# -gt 0 && " $* " != *" $name "* ]]; then
     continue
   fi

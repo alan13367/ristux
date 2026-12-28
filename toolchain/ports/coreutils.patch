@@ -8,6 +8,24 @@
   "bytecount",
   "clap",
   "clap_complete",
+@@ -3109,8 +3110,6 @@
+ [[package]]
+ name = "uu_cp"
+ version = "0.13.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "0b5bb40f891520c77dceb1acc73865d959dd017c4cad524224873aa7fa17b5f0"
+ dependencies = [
+  "clap",
+  "filetime",
+@@ -3494,8 +3493,6 @@
+ [[package]]
+ name = "uu_ls"
+ version = "0.13.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "a9b575f96c61d07c470056bb8aa415b65a31edba8fa5ca51f325ea5fab090cec"
+ dependencies = [
+  "ansi-width",
+  "clap",
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -330,6 +330,10 @@
@@ -21,6 +39,14 @@
  [dependencies.arch]
  version = "0.13.0"
  optional = true
+@@ -1100,3 +1104,7 @@
+ opt-level = "z"
+ inherits = "release"
+ strip = true
++
++[patch.crates-io]
++uu_cp = { path = "changed/uu_cp" }
++uu_ls = { path = "changed/uu_ls" }
 --- a/src/bin/coreutils.rs
 +++ b/src/bin/coreutils.rs
 @@ -64,6 +64,9 @@

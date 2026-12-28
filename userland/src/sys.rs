@@ -28,6 +28,7 @@ pub const NR_WRITEV: usize = 20;
 pub const NR_ACCESS: usize = 21;
 pub const NR_PIPE: usize = 22;
 pub const NR_SCHED_YIELD: usize = 24;
+pub const NR_MINCORE: usize = 27;
 pub const NR_MADVISE: usize = 28;
 pub const NR_NANOSLEEP: usize = 35;
 pub const NR_DUP: usize = 32;
@@ -613,6 +614,12 @@ pub fn mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: usi
 #[inline]
 pub fn mprotect(addr: usize, len: usize, prot: i32) -> isize {
     unsafe { syscall3(NR_MPROTECT, addr, len, prot as usize) }
+}
+
+/// Writes a byte for each page: whether it is there.
+#[inline]
+pub fn mincore(addr: usize, len: usize, present: &mut [u8]) -> isize {
+    unsafe { syscall3(NR_MINCORE, addr, len, present.as_mut_ptr() as usize) }
 }
 
 #[inline]

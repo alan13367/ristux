@@ -329,6 +329,8 @@ struct Grep {
     has_failed: bool,
     /// Whether some lines were printed, so that the next group needs a separator.
     has_printed: bool,
+    /// What the last file was read into.
+    buffer: Vec<u8>,
 }
 
 /// A piece of a file that is being searched.
@@ -654,8 +656,28 @@ impl Grep {
     }
 
     fn search(&mut self, name: &[u8], input: &mut dyn Read, is_file: bool) -> io::Result<()> {
+        /// More than this is only needed for very long lines.
+        const MOST: usize = 1 << 22;
+        let mut buffer = std::mem::take(&mut self.buffer);
+        let result = self.search_with(&mut buffer, name, input, is_file);
+        if buffer.len() <= MOST {
+            self.buffer = buffer;
+        }
+        result
+    }
+
+    /// The buffer can have something of the last file in it, because clearing it would take longer than
+    /// searching a small one.
+    fn search_with(
+        &mut self,
+        buffer: &mut Vec<u8>,
+        name: &[u8],
+        input: &mut dyn Read,
+        is_file: bool,
+    ) -> io::Result<()> {
         const PIECE: usize = 1 << 18;
-        let mut buffer: Vec<u8> = Vec::new();
+        // How much of the buffer belongs to this file.
+        let mut filled = 0;
         // The lines before this place were searched, and are kept only for the context.
         let mut searched = 0;
         let mut offset = 0;
@@ -677,10 +699,13 @@ impl Grep {
             if !is_file {
                 self.output.flush()?;
             }
-            let before = buffer.len();
-            buffer.resize(before + PIECE.max(before), 0);
+            let before = filled;
+            let room = before + PIECE.max(before);
+            if buffer.len() < room {
+                buffer.resize(room, 0);
+            }
             let len = loop {
-                match input.read(&mut buffer[before..]) {
+                match input.read(&mut buffer[before..room]) {
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                     result => break result,
                 }
@@ -692,16 +717,16 @@ impl Grep {
                     break;
                 }
             };
-            buffer.truncate(before + len);
+            filled = before + len;
             if self.config.end == b'\n' && !progress.is_binary {
-                progress.is_binary = memchr(0, &buffer[before..]).is_some();
+                progress.is_binary = memchr(0, &buffer[before..filled]).is_some();
                 if progress.is_binary && self.config.binary == Binary::Skip {
                     return Ok(());
                 }
             }
             // Zero bytes end lines, too, where lines are not printed.
             if progress.is_binary && self.config.binary == Binary::Binary {
-                for byte in &mut buffer[before..] {
+                for byte in &mut buffer[before..filled] {
                     if *byte == 0 {
                         *byte = b'\n';
                     }
@@ -709,9 +734,9 @@ impl Grep {
             }
             let is_end = len == 0;
             let end = if is_end {
-                buffer.len()
+                filled
             } else {
-                match memrchr(self.config.end, &buffer[before..]) {
+                match memrchr(self.config.end, &buffer[before..filled]) {
                     Some(at) => before + at + 1,
                     None => continue,
                 }
@@ -745,7 +770,8 @@ impl Grep {
             } else {
                 keep
             });
-            buffer.drain(..gone);
+            buffer.copy_within(gone..filled, 0);
+            filled -= gone;
             offset += gone as u64;
             searched = end - gone;
             progress.counted = progress.counted.saturating_sub(gone);
@@ -753,7 +779,7 @@ impl Grep {
             progress.printed = progress.printed.saturating_sub(gone);
         }
         // Others may want to read what follows.
-        let unread = (offset + buffer.len() as u64).saturating_sub(progress.last_end);
+        let unread = (offset + filled as u64).saturating_sub(progress.last_end);
         if name == self.input_name() && progress.is_last && unread > 0 {
             // SAFETY: The call only moves the place where the input is read.
             unsafe { libc::lseek(0, -(unread as i64), libc::SEEK_CUR) };
@@ -840,21 +866,34 @@ impl Grep {
         self.search(&name, &mut io::stdin().lock(), false)
     }
 
-    fn search_path(&mut self, name: &[u8], is_given: bool) -> io::Result<()> {
+    /// `kind` is there if a directory has said it already.
+    fn search_path(
+        &mut self,
+        name: &[u8],
+        is_given: bool,
+        kind: Option<fs::FileType>,
+    ) -> io::Result<()> {
         let place = path(name);
-        let info = if is_given || self.config.follow {
-            fs::metadata(&place)
-        } else {
-            fs::symlink_metadata(&place)
-        };
-        let info = match info {
-            Ok(info) => info,
-            Err(err) => {
-                self.complain(name, &describe(&err));
-                return Ok(());
+        let mut info = None;
+        // To compare the file with the output, more is needed.
+        if kind.is_none() || self.config.output_file.is_some() {
+            let result = if is_given || self.config.follow {
+                fs::metadata(&place)
+            } else {
+                fs::symlink_metadata(&place)
+            };
+            match result {
+                Ok(found) => info = Some(found),
+                Err(err) => {
+                    self.complain(name, &describe(&err));
+                    return Ok(());
+                }
             }
+        }
+        let known = info.as_ref().map(fs::Metadata::file_type).or(kind);
+        let Some(kind) = known else {
+            return Ok(());
         };
-        let kind = info.file_type();
         if self.is_excluded(name, kind.is_dir()) {
             return Ok(());
         }
@@ -876,7 +915,7 @@ impl Grep {
         if kind.is_symlink() || is_device && self.config.skip_devices.unwrap_or(!is_given) {
             return Ok(());
         }
-        if self.is_output(name, &info) {
+        if info.is_some_and(|info| self.is_output(name, &info)) {
             return Ok(());
         }
         let mut file = match fs::File::open(&place) {
@@ -891,11 +930,11 @@ impl Grep {
 
     fn search_directory(&mut self, name: &[u8]) -> io::Result<()> {
         self.config.with_name = !self.config.never_name;
-        let mut open = vec![VecDeque::from([name.to_vec()])];
+        let mut open = vec![VecDeque::from([(name.to_vec(), None)])];
         // The directories above, to notice links that lead back.
         let mut above: Vec<(u64, u64)> = Vec::new();
         while let Some(names) = open.last_mut() {
-            let Some(name) = names.pop_front() else {
+            let Some((name, kind)) = names.pop_front() else {
                 open.pop();
                 above.pop();
                 continue;
@@ -903,10 +942,10 @@ impl Grep {
             let is_directory = match self.config.follow {
                 _ if open.len() == 1 => true,
                 true => fs::metadata(path(&name)).is_ok_and(|info| info.is_dir()),
-                false => fs::symlink_metadata(path(&name)).is_ok_and(|info| info.is_dir()),
+                false => kind.is_some_and(|kind: fs::FileType| kind.is_dir()),
             };
             if !is_directory {
-                self.search_path(&name, false)?;
+                self.search_path(&name, false, kind)?;
                 if self.config.show == Show::Nothing && self.has_selected {
                     return Ok(());
                 }
@@ -937,15 +976,20 @@ impl Grep {
             let mut names: Vec<_> = entries
                 .iter()
                 .map(|entry| {
+                    // A link has to be followed first.
+                    let kind = match self.config.follow {
+                        true => None,
+                        false => entry.file_type().ok(),
+                    };
                     let entry = entry.file_name();
                     if name.is_empty() {
-                        return entry.into_vec();
+                        return (entry.into_vec(), kind);
                     }
                     let separator: &[u8] = if name.ends_with(b"/") { b"" } else { b"/" };
-                    [&name, separator, entry.as_bytes()].concat()
+                    ([&name, separator, entry.as_bytes()].concat(), kind)
                 })
                 .collect();
-            names.sort();
+            names.sort_by(|one, other| one.0.cmp(&other.0));
             above.push(id);
             open.push(names.into());
         }
@@ -1200,6 +1244,7 @@ fn run() -> Result<ExitCode, String> {
         has_selected: false,
         has_failed: false,
         has_printed: false,
+        buffer: Vec::new(),
     };
     let result = if files.is_empty() && is_recursive {
         grep.search_directory(b"")
@@ -1212,7 +1257,7 @@ fn run() -> Result<ExitCode, String> {
             }
             match name.as_slice() {
                 b"-" => grep.search_input(),
-                _ => grep.search_path(name, true),
+                _ => grep.search_path(name, true, None),
             }
         })
     };

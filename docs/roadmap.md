@@ -165,20 +165,24 @@ The first program runs 1.0 s after the start of the kernel. `sys_check`, `proc_c
 
 ### Speed
 
-The same scripts on this computer, on Ristux and on Alpine Linux 3.25 with ext3, both as virtual machines with KVM,
-four CPUs, and a disk in memory. Ristux is faster at `git` (two to four times at `add`, `commit`, and `status`),
-`find`, `rg`, `rm -r`, `tar x`, and `fsync` of new, replaced, and growing files. It is slower at these, which are
-worth work:
+The same scripts on the target, on Ristux and on Alpine Linux 3.25 with ext3, both as virtual machines with KVM,
+four CPUs, and a disk in memory. Ristux is faster at starting programs, so that most commands in `bash` take a third
+to two thirds of the time, at `cp -r`, `find`, `rg`, `grep -r`, `rm -r`, `tar x`, at `git add` and `git commit`,
+and at `fsync` of new, replaced, and growing files. `python3` takes as long on both. Ristux is slower at these,
+which are worth work:
 
 | | Ristux | Linux |
 | --- | --- | --- |
-| `cp -r` of 3000 files; the `cp` of uutils makes 27 calls for each | 100 ms | 61 ms |
-| `tar c` of the same | 34 ms | 25 ms |
-| `stat` of `a/b/c/d/f` | 2.3 µs | 1.7 µs |
+| `git diff` among 3000 files, most of it in our `git` | 8 to 10 ms | 3 ms |
+| `git status` among them | 9.6 ms | 6.7 ms |
+| `tar c` of them | 29 ms | 22 ms |
+| `wc -l` of them | 33 ms | 25 ms |
+| `stat` of a file that is there, or not | 1.9 or 2.4 µs | 1.6 or 1.7 µs |
+| `access` | 1.1 µs | 0.5 µs |
 | Opening and closing a file | 2.2 µs | 1.6 µs |
+| Reading 3000 bytes with `pread` | 1.1 µs | 0.6 µs |
 | Four programs that open the same file 2000 times | 12.7 ms | 5.9 ms |
 | Four programs that append to files, each time 64 bytes | 0.85 million/s | 1.5 million/s |
-| Reading 16 MiB from a file in memory, which is copied twice | 3.0 ms | 1.5 ms |
 | Overwriting 4 KiB, with `fsync` or `fdatasync` | 155 µs | 74 or 62 µs |
 | A byte through a pipe and back | 15 µs | 11 µs |
 

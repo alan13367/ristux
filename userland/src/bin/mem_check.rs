@@ -292,7 +292,11 @@ fn check_mappings(checks: &mut Checks) {
     let _ = sys::mprotect(area, PAGE, 0);
     checks.is("give away a page without rights", write(area), EFAULT);
     checks.is("fill it", read(area), EFAULT);
-    checks.is("use it", use_address(area, false) as isize, SIGSEGV as isize);
+    checks.is(
+        "use it",
+        use_address(area, false) as isize,
+        SIGSEGV as isize,
+    );
     let _ = sys::mprotect(area, PAGE, READ);
     checks.is("it is as before", get(area) as isize, 1);
     checks.is("fill one that is only for reading", read(area), EFAULT);
@@ -588,6 +592,7 @@ fn check_files(checks: &mut Checks) {
         checks.place = place;
         let path = format!("{place}/mem_check.data");
         check_file(checks, &path);
+        check_room(checks, &path);
         check_random_changes(checks, &path);
         check_file_futex(checks, &path);
         let block = map(0, 2 * PAGE, READ | WRITE, PRIVATE) as usize;
@@ -704,6 +709,74 @@ fn check_file(checks: &mut Checks, path: &str) {
 }
 
 /// Changes a file in all ways at random, and compares it with a simple list of bytes.
+/// How many of these pages are there.
+fn count_present(addr: usize, pages: usize) -> usize {
+    let mut present = vec![0; pages];
+    let _ = sys::mincore(addr, pages * PAGE, &mut present);
+    present.iter().filter(|page| **page & 1 != 0).count()
+}
+
+/// Programs often have room for more than there is to read.
+fn check_room(checks: &mut Checks, path: &str) {
+    let fd = open(path, READ_WRITE | CREATE | TRUNCATE);
+    let data: Vec<u8> = (0..2 * PAGE + 100).map(file_byte).collect();
+    checks.that("write", write_at(fd, &data, 0));
+    let area = map_private(16 * PAGE);
+    // SAFETY: The kernel says so when a part of it cannot be used.
+    let room = |page: usize, len: usize| unsafe {
+        core::slice::from_raw_parts_mut((area + page * PAGE) as *mut u8, len)
+    };
+    let last = 2 * PAGE as i64;
+    checks.is("a little", sys::pread64(fd, room(0, 16 * PAGE), last), 100);
+    checks.is("needs one page", count_present(area, 16) as isize, 1);
+    checks.that("the right bytes", bytes(area, 100) == data[2 * PAGE..]);
+    let all = data.len() as isize;
+    checks.is("everything", sys::read(fd, room(4, 12 * PAGE)), all);
+    checks.is("needs three more", count_present(area, 16) as isize, 4);
+    checks.that("all bytes", bytes(area + 4 * PAGE, data.len()) == data);
+    let _ = sys::lseek(fd, 0, 0);
+    let is_own = || {
+        let count = sys::read(fd, room(4, 12 * PAGE));
+        let zeros = sys::pread64(fd, room(5, 12 * PAGE), last);
+        i32::from(count != all || zeros != 100 || get(area + 5 * PAGE) != data[2 * PAGE])
+    };
+    checks.is("a child gets its own", status_of(is_own) as isize, 0);
+    checks.that("not the parent", bytes(area + 4 * PAGE, data.len()) == data);
+
+    // What the program has no memory for is still there afterwards.
+    let _ = sys::munmap(area + 8 * PAGE, 8 * PAGE);
+    let _ = sys::lseek(fd, 0, 0);
+    checks.is("no memory", sys::read(fd, room(9, PAGE)), EFAULT);
+    checks.is("a lot of it", sys::read(fd, room(9, 6 * PAGE)), EFAULT);
+    checks.is("the place is kept", sys::lseek(fd, 0, 1), 0);
+    checks.is("at a place", sys::pread64(fd, room(9, 6 * PAGE), 5), EFAULT);
+    checks.is("enough for all", sys::read(fd, room(4, 6 * PAGE)), all);
+    let _ = sys::mprotect(area, PAGE, READ);
+    checks.is(
+        "only for reading",
+        sys::pread64(fd, room(0, 2 * PAGE), 0),
+        EFAULT,
+    );
+    let _ = sys::close(fd);
+
+    let directory = open("/", 0);
+    let list = |page: usize| sys::getdents64(directory, room(page, 6 * PAGE));
+    checks.is("a directory", list(9), EFAULT);
+    let whole = list(1);
+    checks.that("from its start", whole > 0);
+    let _ = sys::lseek(directory, 0, 0);
+    checks.is("the same again", list(1), whole);
+    let _ = sys::close(directory);
+
+    let mut ends = [0; 2];
+    let _ = sys::pipe(ends.as_mut_ptr());
+    let _ = sys::write(ends[1], b"kept");
+    checks.is("a pipe", sys::read(ends[0], room(9, 6 * PAGE)), EFAULT);
+    checks.is("it keeps it", sys::read(ends[0], room(1, 6 * PAGE)), 4);
+    let _ = (sys::close(ends[0]), sys::close(ends[1]));
+    let _ = sys::munmap(area, 8 * PAGE);
+}
+
 fn check_random_changes(checks: &mut Checks, path: &str) {
     const PAGES: usize = 40;
     const LIMIT: usize = PAGES * PAGE;

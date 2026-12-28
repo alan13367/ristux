@@ -173,6 +173,8 @@ the user asks for it. Run those of what you have changed:
 - Use the methods of `Vfs` (`lookup`, `make`, `remove_name`, `move_name`, `put_mode`, ...) instead of those of
   a volume, and call `own` before changing a file that was found by a path, and `keep_contents` or `keep_details`
   after it. Layers and restore points depend on these.
+- What makes a path lead elsewhere, or changes the rights of a directory, needs a `ways::Change`, or paths go on
+  leading where they did. `Volume` and the methods for mounts have it already.
 - Only `fs/vfs/contents.rs` calls `read`, `write`, and `set_size` of a volume.
 - `with_vfs` has the file system alone, and `look` shares it. What changes files with `look` first takes the locks
   of all of them at once with `changing::change`, and then checks again what it has found. Pipes, sockets, and

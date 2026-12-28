@@ -2,11 +2,16 @@
 #
 # name version sha256 programs [arguments for Cargo]
 #
+# `+NAME` instead of programs is a library of the port NAME that has a patch, too. The patch of the port has to
+# take it from `changed/`.
+#
 # `NAME.patch` in this directory changes the source before it is built. `docs/commands.md` says
 # why these were chosen, and what the patches are for.
 ripgrep 16.0.0 bc0622e53bb9c097500ebbd2db7f00e4ec332cd1a2432cad3f127ee21655f41b rg
 fd-find 10.5.2 f7e6acb754467c87dddb589ea068a0b07249da8b99231fec1c329419c9cfc72e fd --no-default-features
 coreutils 0.13.0 0c36f1cd46a6a46d40ccfa4fdcabd0beb3097c5abc1c4357d4bbb5a92bb6224e coreutils --no-default-features --features feat_os_unix_musl
+uu_cp 0.13.0 0b5bb40f891520c77dceb1acc73865d959dd017c4cad524224873aa7fa17b5f0 +coreutils
+uu_ls 0.13.0 a9b575f96c61d07c470056bb8aa415b65a31edba8fa5ca51f325ea5fab090cec +coreutils
 findutils 0.11.0 999509a3ca9a9cdc156820463ce2e10cf406dd8e9c39d4bd5c9ae420c8ad7699 find,xargs
 jaq 3.2.0 6524de4a0df440def57d2dc0719d36922b3852c5455b6040daa90e2b2e67189a jaq --no-default-features
 yawl 0.3.4 b7eb302561dde3d3d695b0487332b0bd768737d211e9076fdb9f3954dd1ace20 yawl --no-default-features --features graviola

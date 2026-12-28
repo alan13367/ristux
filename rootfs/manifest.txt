@@ -623,6 +623,7 @@ file /usr/share/testdata/yawl.json testdata/yawl.json
 file /usr/share/testdata/yawl-models.json testdata/yawl-models.json
 file /usr/share/testdata/commands/agents.txt testdata/commands/agents.txt
 file /usr/share/testdata/commands/archives.txt testdata/commands/archives.txt
+file /usr/share/testdata/commands/cp.txt testdata/commands/cp.txt
 file /usr/share/testdata/commands/details.txt testdata/commands/details.txt
 file /usr/share/testdata/commands/editing.txt testdata/commands/editing.txt
 file /usr/share/testdata/commands/files.txt testdata/commands/files.txt

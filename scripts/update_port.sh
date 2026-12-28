@@ -25,6 +25,10 @@ if [[ -z "$line" ]]; then
   exit 1
 fi
 read -r _ old_version old_sum programs _ <<<"$line"
+if [[ "$programs" == +* ]]; then
+  echo "$name is a library of ${programs#+}, and changes together with it, by hand" >&2
+  exit 1
+fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
