@@ -1,5 +1,5 @@
 [workspace]
-members = ["fat", "foreign", "kernel", "keyboard", "monitor", "terminal", "wireless"]
+members = ["ext2", "fat", "foreign", "kernel", "keyboard", "monitor", "net", "partitions", "terminal", "wireless"]
 exclude = ["userland", "programs", "toolchain", "build"]
 resolver = "2"
 
@@ -8,6 +8,12 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
+
+# The kernel for checks: what wraps around silently in a release stops it here.
+[profile.checked]
+inherits = "release"
+overflow-checks = true
+debug-assertions = true
 
 # The tests of volumes and of cryptography do much work. Checks for overflow stay.
 [profile.test]

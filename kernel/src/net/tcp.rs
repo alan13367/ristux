@@ -3,9 +3,6 @@
 //! A socket is a number here. It stays valid until `close`; what the connection still
 //! has to do after that, it does alone.
 
-mod connection;
-pub mod segment;
-
 use crate::security::sandbox::{self, SandboxId};
 use alloc::{
     boxed::Box,
@@ -13,8 +10,8 @@ use alloc::{
     vec::Vec,
 };
 
-use self::{
-    connection::Connection,
+use ristux_net::{
+    connection::{self, Connection},
     segment::{Segment, Seq},
 };
 use super::{

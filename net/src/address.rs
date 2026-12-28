@@ -524,105 +524,115 @@ impl fmt::Display for SocketAddress {
     }
 }
 
-/// Texts of addresses, there and back.
-pub fn self_test() -> bool {
-    let same = [
-        "::",
-        "::1",
-        "1::",
-        "fe80::5054:ff:fe12:3456",
-        "2001:db8::1:0:0:1",
-        "2001:db8:0:1:1:1:1:1",
-        "::ffff:10.0.2.15",
-        "10.0.2.15",
-    ];
-    let others = [
-        ("2001:DB8:0:0:0:0:0:1", "2001:db8::1"),
-        ("64:ff9b::1.2.3.4", "64:ff9b::102:304"),
-        ("1:2:3:4:5:6:7::", "1:2:3:4:5:6:7:0"),
-    ];
-    let wrong = [
-        "",
-        ":",
-        ":::",
-        "1::2::3",
-        "1:2:3",
-        "1:2:3:4:5:6:7:8:9",
-        "12345::",
-        "g::",
-        "1.2.3",
-        "1.2.3.4.5",
-        "256.1.1.1",
-        "+1.2.3.4",
-        "::1.2.3",
-        "1:2:3:4:5:6:7:1.2.3.4",
-        "::1%1",
-    ];
-    let shown = |text: &str| text.parse::<IpAddr>().map(|ip| alloc::format!("{ip}"));
-    let blocks = [
-        ("10.1.2.3/8", "10.0.0.0/8"),
-        ("10.1.2.3", "10.1.2.3/32"),
-        ("2001:db8:ffff::/33", "2001:db8:8000::/33"),
-        ("::1/0", "::/0"),
-    ];
-    let block = |text: &str| text.parse::<Block>();
-    same.into_iter()
-        .map(|text| (text, text))
-        .chain(others)
-        .all(|(text, expected)| shown(text).as_deref() == Ok(expected))
-        && wrong.into_iter().all(|text| shown(text).is_err())
-        && blocks.into_iter().all(|(text, expected)| {
-            block(text)
-                .map(|block| alloc::format!("{block}"))
-                .as_deref()
-                == Ok(expected)
-        })
-        && ["10.0.0.0/33", "::/129", "10.0.0.0/", "::/+1"]
-            .into_iter()
-            .all(|text| block(text).is_err())
-        && block("10.0.0.0/8").is_ok_and(|block| {
-            let has = |text: &str| text.parse().is_ok_and(|ip| block.has(ip));
-            has("10.255.0.1") && !has("11.0.0.1") && !has("::ffff:10.0.0.1")
-        })
-        && [0, 8, 24, 31, 32]
-            .into_iter()
-            .all(|bits| prefix_of(mask(bits)) == Some(bits))
-        && prefix_of(Ipv4Addr([255, 0, 255, 0])).is_none()
-        && cards_in_addresses()
-        && places()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn cards_in_addresses() -> bool {
-    let parse = |text: &str| text.parse().unwrap_or(Ipv6Addr::NONE);
-    let near = parse("fe80::5").on_card(3);
-    near.card() == 3
-        && near != parse("fe80::5")
-        && near.outside() == parse("fe80::5")
-        && alloc::format!("{near}") == "fe80::5"
-        && Ipv6Addr::ALL_NODES.on_card(2).card() == 2
-        && parse("fe80::5").lacks_card()
-        && parse("2001:db8::5").on_card(3) == parse("2001:db8::5")
-        && IpAddr::V6(parse("2001:db8::")).common_bits(IpAddr::V6(parse("2001:db8:8000::"))) == 32
-}
+    /// Texts of addresses, there and back.
+    fn self_test() -> bool {
+        let same = [
+            "::",
+            "::1",
+            "1::",
+            "fe80::5054:ff:fe12:3456",
+            "2001:db8::1:0:0:1",
+            "2001:db8:0:1:1:1:1:1",
+            "::ffff:10.0.2.15",
+            "10.0.2.15",
+        ];
+        let others = [
+            ("2001:DB8:0:0:0:0:0:1", "2001:db8::1"),
+            ("64:ff9b::1.2.3.4", "64:ff9b::102:304"),
+            ("1:2:3:4:5:6:7::", "1:2:3:4:5:6:7:0"),
+        ];
+        let wrong = [
+            "",
+            ":",
+            ":::",
+            "1::2::3",
+            "1:2:3",
+            "1:2:3:4:5:6:7:8:9",
+            "12345::",
+            "g::",
+            "1.2.3",
+            "1.2.3.4.5",
+            "256.1.1.1",
+            "+1.2.3.4",
+            "::1.2.3",
+            "1:2:3:4:5:6:7:1.2.3.4",
+            "::1%1",
+        ];
+        let shown = |text: &str| text.parse::<IpAddr>().map(|ip| alloc::format!("{ip}"));
+        let blocks = [
+            ("10.1.2.3/8", "10.0.0.0/8"),
+            ("10.1.2.3", "10.1.2.3/32"),
+            ("2001:db8:ffff::/33", "2001:db8:8000::/33"),
+            ("::1/0", "::/0"),
+        ];
+        let block = |text: &str| text.parse::<Block>();
+        same.into_iter()
+            .map(|text| (text, text))
+            .chain(others)
+            .all(|(text, expected)| shown(text).as_deref() == Ok(expected))
+            && wrong.into_iter().all(|text| shown(text).is_err())
+            && blocks.into_iter().all(|(text, expected)| {
+                block(text)
+                    .map(|block| alloc::format!("{block}"))
+                    .as_deref()
+                    == Ok(expected)
+            })
+            && ["10.0.0.0/33", "::/129", "10.0.0.0/", "::/+1"]
+                .into_iter()
+                .all(|text| block(text).is_err())
+            && block("10.0.0.0/8").is_ok_and(|block| {
+                let has = |text: &str| text.parse().is_ok_and(|ip| block.has(ip));
+                has("10.255.0.1") && !has("11.0.0.1") && !has("::ffff:10.0.0.1")
+            })
+            && [0, 8, 24, 31, 32]
+                .into_iter()
+                .all(|bits| prefix_of(mask(bits)) == Some(bits))
+            && prefix_of(Ipv4Addr([255, 0, 255, 0])).is_none()
+            && cards_in_addresses()
+            && places()
+    }
 
-fn places() -> bool {
-    let place = |text: &str, port, is_v6_only| Place {
-        address: SocketAddress::new(text.parse().unwrap_or(IpAddr::V4(Ipv4Addr::NONE)), port),
-        is_v6_only,
-    };
-    let all = place("::", 80, false);
-    let v6 = place("::", 80, true);
-    let v4 = place("0.0.0.0", 80, false);
-    let one = place("10.0.0.1", 80, false);
-    all.overlaps(v4)
-        && v4.overlaps(all)
-        && all.overlaps(v6)
-        && !v6.overlaps(v4)
-        && !v4.overlaps(v6)
-        && all.overlaps(one)
-        && one.overlaps(all)
-        && !one.overlaps(v6)
-        && v6.has(place("::1", 80, false).address)
-        && !v4.has(place("::1", 80, false).address)
-        && !all.has(place("::1", 81, false).address)
+    fn cards_in_addresses() -> bool {
+        let parse = |text: &str| text.parse().unwrap_or(Ipv6Addr::NONE);
+        let near = parse("fe80::5").on_card(3);
+        near.card() == 3
+            && near != parse("fe80::5")
+            && near.outside() == parse("fe80::5")
+            && alloc::format!("{near}") == "fe80::5"
+            && Ipv6Addr::ALL_NODES.on_card(2).card() == 2
+            && parse("fe80::5").lacks_card()
+            && parse("2001:db8::5").on_card(3) == parse("2001:db8::5")
+            && IpAddr::V6(parse("2001:db8::")).common_bits(IpAddr::V6(parse("2001:db8:8000::"))) == 32
+    }
+
+    fn places() -> bool {
+        let place = |text: &str, port, is_v6_only| Place {
+            address: SocketAddress::new(text.parse().unwrap_or(IpAddr::V4(Ipv4Addr::NONE)), port),
+            is_v6_only,
+        };
+        let all = place("::", 80, false);
+        let v6 = place("::", 80, true);
+        let v4 = place("0.0.0.0", 80, false);
+        let one = place("10.0.0.1", 80, false);
+        all.overlaps(v4)
+            && v4.overlaps(all)
+            && all.overlaps(v6)
+            && !v6.overlaps(v4)
+            && !v4.overlaps(v6)
+            && all.overlaps(one)
+            && one.overlaps(all)
+            && !one.overlaps(v6)
+            && v6.has(place("::1", 80, false).address)
+            && !v4.has(place("::1", 80, false).address)
+            && !all.has(place("::1", 81, false).address)
+    }
+
+    #[test]
+    fn all_is_right() {
+        assert!(self_test());
+    }
 }

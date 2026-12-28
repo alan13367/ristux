@@ -18,7 +18,9 @@ INSTALLED_DISK ?= build/installed/ristux.raw
 
 TARGET := x86_64-unknown-none
 KERNEL_NAME := ristux-kernel
-KERNEL_ELF := target/$(TARGET)/release/$(KERNEL_NAME)
+# `checked` for checks, with errors where numbers overflow. Images for people have `release`.
+KERNEL_PROFILE ?= release
+KERNEL_ELF := target/$(TARGET)/$(KERNEL_PROFILE)/$(KERNEL_NAME)
 ISO_DIR := iso
 ISO_KERNEL := $(ISO_DIR)/boot/ristux.elf
 ISO_INITRD := $(ISO_DIR)/boot/initrd.bin
@@ -122,7 +124,7 @@ PROGRAMS_OPTIMIZE := build/programs/optimize
 PROGRAMS_TARGET_full := build/programs/target
 PROGRAMS_TARGET_quick := build/programs/target-quick
 PROGRAMS_SETTINGS_quick := CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-PROGRAMS_INPUTS := userland/src/keyboards.rs $(call sources,programs fat foreign keyboard monitor terminal wireless userland/src/disk_install)
+PROGRAMS_INPUTS := userland/src/keyboards.rs $(call sources,programs fat foreign keyboard monitor partitions terminal wireless userland/src/disk_install)
 PORTS_STAMP := build/ports.stamp
 PORTS_INPUTS := $(call sources,toolchain/ports programs/regex)
 FOR_RISTUX_INPUTS := scripts/build_for_ristux.sh userland/src/bin/ristux_ld.rs scripts/drop_stale_rust_target.sh scripts/lib/ristux_rustc.sh scripts/lib/no_c.sh
@@ -156,7 +158,7 @@ check-rust-version:
 		echo "rust-toolchain.toml does not pin toolchain/rust-version ($(RUST_VERSION))" >&2; exit 1; }
 
 build: check-rust-version
-	$(CARGO) build --release
+	$(CARGO) build --profile $(KERNEL_PROFILE)
 
 # Cargo always looks for changes. Without any, the file stays as it is, and so do the images.
 $(ISO_KERNEL): build
@@ -275,7 +277,7 @@ $(EXT2_DISK_BUILDER): tools/build_ext2_disk.rs tools/packages.rs tools/package_a
 	mkdir -p build
 	$(RUSTC) $(HOST_TOOL_RUSTFLAGS) $< -o $@
 
-$(VM_DISK_BUILDER): tools/build_vm_disk.rs $(wildcard userland/src/disk_install/*.rs) Makefile
+$(VM_DISK_BUILDER): tools/build_vm_disk.rs partitions/src/table.rs $(wildcard userland/src/disk_install/*.rs) Makefile
 	mkdir -p build
 	$(RUSTC) $(HOST_TOOL_RUSTFLAGS) $< -o $@
 

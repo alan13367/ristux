@@ -1,6 +1,7 @@
 //! Shows and sets the time, the time zone, and where the time comes from, like the `timedatectl` of
 //! systemd. `docs/services.md` has the design.
 
+mod asker;
 mod kernel;
 mod service;
 mod sntp;
@@ -29,6 +30,7 @@ const KNOWN: Known = Known {
         ("no-ask-password", 'n'),
         ("adjust-system-clock", 'n'),
         ("service", 's'),
+        ("ask", 'q'),
         ("help", 'h'),
         ("version", 'V'),
     ],
@@ -69,7 +71,7 @@ type Result<T> = std::result::Result<T, String>;
 fn main() -> ExitCode {
     ristux_programs::end_with_reader();
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("{err}");
             ExitCode::FAILURE
@@ -77,9 +79,9 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<()> {
+fn run() -> Result<ExitCode> {
     let found = KNOWN.parse(args::all())?;
-    let (mut names, mut only_value) = (Vec::new(), false);
+    let (mut names, mut only_value, mut is_asker) = (Vec::new(), false, false);
     for (letter, value) in found.options {
         match letter {
             'p' | 'P' => {
@@ -89,14 +91,15 @@ fn run() -> Result<()> {
                 names.extend(value.split(',').map(str::to_owned));
             }
             'v' => only_value = true,
-            's' => service::run(),
+            's' => return Ok(service::run()),
+            'q' => is_asker = true,
             'h' => {
                 print!("{HELP}");
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
             'V' => {
                 println!("timedatectl (Ristux) {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
             _ => {}
         }
@@ -107,7 +110,10 @@ fn run() -> Result<()> {
         .map(|word| String::from_utf8_lossy(word))
         .collect();
     let words: Vec<&str> = words.iter().map(|word| &**word).collect();
-    match &words[..] {
+    if is_asker {
+        return Ok(asker::run(&words));
+    }
+    let done = match &words[..] {
         [] | ["status"] => status(),
         ["show"] => show(&names, only_value),
         ["set-time", time] => set_time(time),
@@ -121,7 +127,8 @@ fn run() -> Result<()> {
             ..,
         ] => Err(format!("Command verb '{}' needs one argument.", words[0])),
         [command, ..] => Err(format!("Unknown command verb '{command}'.")),
-    }
+    };
+    done.map(|()| ExitCode::SUCCESS)
 }
 
 fn truth(text: &str) -> Result<bool> {

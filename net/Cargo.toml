@@ -1,0 +1,10 @@
+[package]
+name = "ristux-net"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# The protocols of the internet: packets, connections of TCP, and the rules of the firewall. It knows
+# neither cards nor the clock, so tests on any computer can be both.
+
+[dependencies]

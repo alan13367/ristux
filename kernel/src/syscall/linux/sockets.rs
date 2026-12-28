@@ -869,7 +869,7 @@ impl Header {
     const FLAGS: usize = 48;
 
     fn read(ptr: usize) -> Result<Self, i64> {
-        let word = |offset: usize| files::read_word(ptr + offset).map(|word| word as usize);
+        let word = |offset: usize| files::read_word_at(ptr, offset).map(|word| word as usize);
         Ok(Self {
             name: word(0)?,
             name_len: read_length(ptr + Self::NAME_LEN)?,
@@ -1008,7 +1008,8 @@ fn read_control(ptr: usize, len: usize, is_internet: bool) -> Result<Sent, i64> 
     };
     let mut start = 0;
     while start + CONTROL_HEADER <= len {
-        let size = files::read_word(ptr + start)? as usize;
+        let size = bytes[start..].first_chunk::<8>().ok_or(EINVAL)?;
+        let size = usize::from_le_bytes(*size);
         if size < CONTROL_HEADER || size > len - start {
             return Err(EINVAL);
         }
@@ -1579,7 +1580,7 @@ fn read_timeout(ptr: usize, len: usize) -> Result<Option<u64>, i64> {
         return Err(EINVAL);
     }
     let seconds = u64::try_from(files::read_word(ptr)? as i64).map_err(|_| EINVAL)?;
-    let micros = files::read_word(ptr + 8)?;
+    let micros = files::read_word_at(ptr, 8)?;
     if micros >= 1_000_000 {
         return Err(EINVAL);
     }

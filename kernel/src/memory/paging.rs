@@ -160,6 +160,7 @@ pub fn init_physmap(limit: usize) {
     let end = align_up(limit.max(BOOT_IDENTITY_LIMIT), GIB);
     PHYSICAL_END.store(end, Ordering::Relaxed);
     let gigabyte_pages = cpu_supports_gigabyte_pages();
+    // SAFETY: only one CPU runs, and the tables are below what is mapped already.
     unsafe {
         let p4 = boot_root_table();
         let p3 = boot_table_frame();
@@ -350,6 +351,7 @@ pub fn is_protected() -> bool {
     }
     // SAFETY: as above.
     let entries = unsafe { &(&(*boot_root_table()).entries)[KERNEL_P4_START..] };
+    // SAFETY: as above.
     !nx_enabled() || entries.iter().all(|entry| unsafe { is_fine(*entry, 3) })
 }
 
@@ -398,6 +400,7 @@ unsafe fn boot_table_frame() -> *mut PageTable {
         "physical map table is above the boot identity map"
     );
     let table = frame.start as *mut PageTable;
+    // SAFETY: the frame is mapped, and belongs to nobody else.
     unsafe { ptr::write_bytes(table as *mut u8, 0, FRAME_SIZE) };
     table
 }
@@ -418,6 +421,7 @@ pub fn map_device(phys: usize, len: usize, kind: DeviceMemory) -> Result<usize, 
     };
     let flags = PageFlags(PRESENT | WRITABLE | cache | nx_bit(false));
     for page in (0..size).step_by(FRAME_SIZE) {
+        // SAFETY: nobody else has these addresses.
         unsafe { map_page(base + page, phys - offset + page, flags)? };
     }
     Ok(base + offset)
@@ -528,6 +532,7 @@ fn cpu_supports_nx() -> bool {
 pub fn read_msr(msr: u32) -> u64 {
     let low: u32;
     let high: u32;
+    // SAFETY: the callers know the register, and that the CPU has it.
     unsafe {
         core::arch::asm!(
             "rdmsr",
@@ -541,6 +546,7 @@ pub fn read_msr(msr: u32) -> u64 {
 }
 
 pub fn write_msr(msr: u32, value: u64) {
+    // SAFETY: as above, and what it does.
     unsafe {
         core::arch::asm!(
             "wrmsr",
@@ -583,6 +589,7 @@ pub const fn virt_to_phys(virt: usize) -> usize {
 }
 
 pub unsafe fn switch_cr3(p4_phys: usize) {
+    // SAFETY: the caller says that these tables have all that the kernel needs.
     unsafe {
         core::arch::asm!("mov cr3, {}", in(reg) p4_phys, options(nostack, preserves_flags));
     }
@@ -596,6 +603,7 @@ pub unsafe fn load_root(root: usize) -> (usize, usize) {
         root => root,
     };
     let current: usize;
+    // SAFETY: as above.
     unsafe {
         core::arch::asm!("mov {}, cr3", out(reg) current, options(nomem, nostack, preserves_flags));
         if current != root {
@@ -612,6 +620,7 @@ unsafe fn user_root(p4: *const PageTable) -> usize {
 }
 
 pub unsafe fn map_page(virt: usize, phys: usize, flags: PageFlags) -> Result<(), PagingError> {
+    // SAFETY: the tables of the kernel are valid, and the caller knows the address.
     unsafe { map_page_at(boot_root_table(), virt, phys, flags) }
 }
 
@@ -622,6 +631,7 @@ pub unsafe fn map_page_at(
     flags: PageFlags,
 ) -> Result<(), PagingError> {
     let is_user = p4_index(virt) < KERNEL_P4_START;
+    // SAFETY: the caller says that the tables are valid.
     let p3 = unsafe { next_table_or_create(p4, &mut (*p4).entries[p4_index(virt)], is_user)? };
     if is_user {
         // Both share all other tables.
@@ -634,14 +644,19 @@ pub unsafe fn map_page_at(
             }
         }
     }
+    // SAFETY: as above.
     let p2 = unsafe { next_table_or_create(p4, &mut (*p3).entries[p3_index(virt)], is_user)? };
+    // SAFETY: as above.
     let p2_entry = unsafe { &mut (*p2).entries[p2_index(virt)] };
     if *p2_entry & HUGE_PAGE != 0 {
+        // SAFETY: as above.
         unsafe {
             split_p2_huge_page(p2_entry, is_user)?;
         }
     }
+    // SAFETY: as above.
     let p1 = unsafe { next_table_or_create(p4, p2_entry, is_user)? };
+    // SAFETY: as above.
     let entry = unsafe { &mut (*p1).entries[p1_index(virt)] };
 
     if *entry & PRESENT != 0 {
@@ -659,13 +674,18 @@ pub unsafe fn map_page_at(
 }
 
 pub unsafe fn unmap_page(virt: usize) -> Result<usize, PagingError> {
+    // SAFETY: the tables of the kernel are valid.
     unsafe { unmap_page_at(boot_root_table(), virt) }
 }
 
 unsafe fn unmap_page_at(p4: *mut PageTable, virt: usize) -> Result<usize, PagingError> {
+    // SAFETY: the caller says that the tables are valid.
     let p3 = unsafe { next_table(p4, &mut (*p4).entries[p4_index(virt)])? };
+    // SAFETY: as above.
     let p2 = unsafe { next_table(p4, &mut (*p3).entries[p3_index(virt)])? };
+    // SAFETY: as above.
     let p1 = unsafe { next_table(p4, &mut (*p2).entries[p2_index(virt)])? };
+    // SAFETY: as above.
     let entry = unsafe { &mut (*p1).entries[p1_index(virt)] };
 
     if *entry & PRESENT == 0 {
@@ -683,6 +703,7 @@ unsafe fn unmap_page_at(p4: *mut PageTable, virt: usize) -> Result<usize, Paging
 }
 
 pub unsafe fn get_pte_mut(p4: *mut PageTable, virt: usize) -> Option<&'static mut u64> {
+    // SAFETY: the caller says that the tables are valid.
     unsafe {
         let p3_entry = &mut (*p4).entries[p4_index(virt)];
         if *p3_entry & PRESENT == 0 || *p3_entry & HUGE_PAGE != 0 {
@@ -709,6 +730,7 @@ pub unsafe fn get_pte_mut(p4: *mut PageTable, virt: usize) -> Option<&'static mu
 ///
 /// The physical map must be there.
 pub unsafe fn create_p4_table() -> Result<Frame, PagingError> {
+    // SAFETY: the physical map is there, and the new frame belongs to nobody else.
     unsafe {
         let p4_frame = frame_allocator::allocate_frame().ok_or(PagingError::OutOfFrames)?;
         let p4 = phys_to_virt(p4_frame.start) as *mut PageTable;
@@ -841,6 +863,7 @@ fn self_test() {
     let frame =
         frame_allocator::allocate_frame().expect("paging self-test frame allocation failed");
 
+    // SAFETY: nothing else is at this address.
     unsafe {
         map_page(TEST_VIRT, frame.start, PageFlags::WRITABLE)
             .unwrap_or_else(|err| panic!("paging map self-test failed: {}", err));
@@ -862,6 +885,7 @@ fn self_test() {
     frame_allocator::free_frame(frame);
     let user_frame =
         frame_allocator::allocate_frame().expect("user paging self-test frame allocation failed");
+    // SAFETY: as above.
     unsafe {
         map_page(
             0x4010_0000,
@@ -890,6 +914,7 @@ fn physmap_self_test() {
         panic!("physical map self-test found no free frame");
     };
     let low = frame_allocator::allocate_frame().expect("physical map self-test frame");
+    // SAFETY: both frames belong to nobody else.
     unsafe {
         let high_ptr = phys_to_virt(frame.start) as *mut u64;
         let low_ptr = phys_to_virt(low.start) as *mut u64;
@@ -931,6 +956,7 @@ unsafe fn split_p3_huge_page(entry: &mut u64) -> Result<(), PagingError> {
 }
 
 unsafe fn split_p2_huge_page(entry: &mut u64, is_user: bool) -> Result<(), PagingError> {
+    // SAFETY: the caller has the entry alone, and the new frame belongs to nobody else.
     unsafe {
         if *entry & HUGE_PAGE == 0 {
             return Ok(());
@@ -963,6 +989,7 @@ unsafe fn next_table_or_create(
 
     if *entry & PRESENT == 0 {
         let frame = frame_allocator::allocate_frame().ok_or(PagingError::OutOfFrames)?;
+        // SAFETY: the new frame belongs to nobody else.
         unsafe {
             ptr::write_bytes(phys_to_virt(frame.start) as *mut u8, 0, FRAME_SIZE);
         }

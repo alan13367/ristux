@@ -1,4 +1,4 @@
-use core::{marker::PhantomData, slice, str};
+use core::{slice, str};
 
 use crate::memory::paging::phys_to_virt;
 
@@ -22,11 +22,15 @@ pub struct BootInfo {
 }
 
 impl BootInfo {
+    /// # Safety
+    ///
+    /// The address has to be the one that the boot loader gave.
     pub unsafe fn load(addr: usize) -> Result<Self, &'static str> {
         if addr == 0 || addr & 0x7 != 0 {
             return Err("Multiboot2 info address is null or unaligned");
         }
 
+        // SAFETY: the caller says so.
         let total_size = unsafe { *(addr as *const u32) };
         if total_size < 16 {
             return Err("Multiboot2 info block is too small");
@@ -61,28 +65,17 @@ impl BootInfo {
     }
 
     pub fn memory_map(&self) -> Option<MemoryMapIter> {
-        let tag = self.find_tag(TAG_MMAP)?;
-        if tag.size < 16 {
-            return None;
-        }
-
-        let payload = tag.payload();
-        let entry_size = unsafe { *(payload as *const u32) } as usize;
-        let entries_start = payload + 8;
-        let entries_end = tag.addr + tag.size as usize;
-
-        Some(MemoryMapIter {
-            current: entries_start,
-            end: entries_end,
-            entry_size,
-        })
+        let bytes = self.find_tag(TAG_MMAP)?.bytes;
+        let size = u32_at(bytes, 0)? as usize;
+        // Without room for the fields, no entry counts.
+        let entries = bytes.get(8..).filter(|_| size >= SMALLEST_ENTRY).unwrap_or(&[]);
+        Some(MemoryMapIter(entries.chunks_exact(size.max(SMALLEST_ENTRY))))
     }
 
     /// The physical address of the table of a UEFI with 64 bits.
     pub fn efi_system_table(&self) -> Option<usize> {
         let tag = self.find_tag(TAG_EFI_SYSTEM_TABLE)?;
-        // SAFETY: the tag has this field.
-        (tag.size >= 16).then(|| unsafe { *(tag.payload() as *const u64) } as usize)
+        u64_at(tag.bytes, 0).map(|address| address as usize)
     }
 
     /// The memory as UEFI sees it.
@@ -90,20 +83,12 @@ impl BootInfo {
         const FIRST: usize = 8;
         const SMALLEST: usize = 40;
         const RUNTIME: u64 = 1 << 63;
-        let (entries, size, count) = match self.find_tag(TAG_EFI_MMAP) {
-            Some(tag) if tag.size as usize >= 8 + FIRST => {
-                // SAFETY: the tag begins with the size of its entries.
-                let size = unsafe { *(tag.payload() as *const u32) } as usize;
-                let bytes = tag.size as usize - 8 - FIRST;
-                let count = if size < SMALLEST { 0 } else { bytes / size };
-                (tag.payload() + FIRST, size, count)
-            }
-            _ => (0, 0, 0),
-        };
-        (0..count).map(move |index| {
-            let entry = entries + index * size;
-            // SAFETY: the entry is inside of the tag.
-            let read = |offset: usize| unsafe { *((entry + offset) as *const u64) };
+        let bytes = self.find_tag(TAG_EFI_MMAP).map_or(&[][..], |tag| tag.bytes);
+        // The tag begins with the size of its entries.
+        let size = u32_at(bytes, 0).map_or(0, |size| size as usize);
+        let entries = bytes.get(FIRST..).filter(|_| size >= SMALLEST).unwrap_or(&[]);
+        entries.chunks_exact(size.max(SMALLEST)).map(|entry| {
+            let read = |offset: usize| u64_at(entry, offset).unwrap_or(0);
             EfiRegion {
                 start: read(8),
                 bytes: read(24).saturating_mul(4096),
@@ -118,40 +103,33 @@ impl BootInfo {
     }
 
     pub fn framebuffer(&self) -> Option<FramebufferInfo> {
-        let tag = self.find_tag(TAG_FRAMEBUFFER)?;
-        if tag.size < 32 {
-            return None;
-        }
-
-        let payload = tag.payload();
+        let bytes = self.find_tag(TAG_FRAMEBUFFER)?.bytes;
+        // How colors are stored is not always there.
+        let number = |offset: usize| bytes.get(offset).copied().unwrap_or(0);
         Some(FramebufferInfo {
-            addr: unsafe { *(payload as *const u64) },
-            pitch: unsafe { *((payload + 8) as *const u32) },
-            width: unsafe { *((payload + 12) as *const u32) },
-            height: unsafe { *((payload + 16) as *const u32) },
-            bpp: unsafe { *((payload + 20) as *const u8) },
-            buffer_type: unsafe { *((payload + 21) as *const u8) },
-            red_field_position: read_optional_u8(tag, 24),
-            red_mask_size: read_optional_u8(tag, 25),
-            green_field_position: read_optional_u8(tag, 26),
-            green_mask_size: read_optional_u8(tag, 27),
-            blue_field_position: read_optional_u8(tag, 28),
-            blue_mask_size: read_optional_u8(tag, 29),
+            addr: u64_at(bytes, 0)?,
+            pitch: u32_at(bytes, 8)?,
+            width: u32_at(bytes, 12)?,
+            height: u32_at(bytes, 16)?,
+            bpp: *bytes.get(20)?,
+            buffer_type: *bytes.get(21)?,
+            red_field_position: number(24),
+            red_mask_size: number(25),
+            green_field_position: number(26),
+            green_mask_size: number(27),
+            blue_field_position: number(28),
+            blue_mask_size: number(29),
         })
     }
 
     pub fn acpi_rsdp(&self) -> Option<AcpiRsdp> {
         self.find_tag(TAG_ACPI_NEW)
             .or_else(|| self.find_tag(TAG_ACPI_OLD))
-            .and_then(|tag| {
-                if tag.size <= 8 {
-                    return None;
-                }
-                Some(AcpiRsdp {
-                    addr: tag.payload(),
-                    length: tag.size as usize - 8,
-                    revision: unsafe { *((tag.payload() + 15) as *const u8) },
-                })
+            .filter(|tag| !tag.bytes.is_empty())
+            .map(|tag| AcpiRsdp {
+                addr: tag.bytes.as_ptr() as usize,
+                length: tag.bytes.len(),
+                revision: tag.bytes.get(15).copied().unwrap_or(0),
             })
     }
 
@@ -228,100 +206,66 @@ impl BootInfo {
         }
     }
 
-    fn tags(&self) -> TagIter<'static> {
-        TagIter {
-            current: self.addr + 8,
-            end: self.addr + self.total_size as usize,
-            done: false,
-            _marker: PhantomData,
-        }
+    fn tags(&self) -> TagIter {
+        // SAFETY: the boot loader has put so many bytes there, and nobody changes them.
+        let bytes = unsafe { slice::from_raw_parts(self.addr as *const u8, self.total_size as usize) };
+        TagIter { bytes, at: 8 }
     }
 
-    fn find_tag(&self, typ: u32) -> Option<Tag<'static>> {
+    fn find_tag(&self, typ: u32) -> Option<Tag> {
         self.tags().find(|tag| tag.typ == typ)
     }
 
     fn find_string(&self, typ: u32) -> Option<&'static str> {
-        let tag = self.find_tag(typ)?;
-        read_c_string(tag.payload(), tag.size as usize - 8)
+        read_c_string(self.find_tag(typ)?.bytes)
     }
 }
 
 #[derive(Clone, Copy)]
-struct Tag<'a> {
+struct Tag {
     typ: u32,
-    size: u32,
-    addr: usize,
-    _marker: PhantomData<&'a ()>,
+    /// What comes after the type and the size.
+    bytes: &'static [u8],
 }
 
-impl Tag<'_> {
-    fn payload(&self) -> usize {
-        self.addr + 8
-    }
+struct TagIter {
+    /// Everything that the boot loader says.
+    bytes: &'static [u8],
+    at: usize,
 }
 
-struct TagIter<'a> {
-    current: usize,
-    end: usize,
-    done: bool,
-    _marker: PhantomData<&'a ()>,
-}
-
-impl<'a> Iterator for TagIter<'a> {
-    type Item = Tag<'a>;
+impl Iterator for TagIter {
+    type Item = Tag;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.done || self.current + 8 > self.end {
-            return None;
-        }
-
-        let addr = self.current;
-        let typ = unsafe { *(addr as *const u32) };
-        let size = unsafe { *((addr + 4) as *const u32) };
-
-        if typ == TAG_END {
-            self.done = true;
-            return None;
-        }
-
-        if size < 8 {
-            self.done = true;
-            return None;
-        }
-
-        self.current = align_up(addr + size as usize, 8);
-
-        Some(Tag {
-            typ,
-            size,
-            addr,
-            _marker: PhantomData,
-        })
+        let typ = u32_at(self.bytes, self.at)?;
+        let size = u32_at(self.bytes, self.at + 4)? as usize;
+        // One that is wrong ends the list, too, because nobody knows where the next one is.
+        let bytes = self.bytes.get(self.at + 8..self.at.checked_add(size)?);
+        let bytes = bytes.filter(|_| typ != TAG_END);
+        self.at = match bytes {
+            Some(_) => align_up(self.at + size, 8),
+            None => self.bytes.len(),
+        };
+        Some(Tag { typ, bytes: bytes? })
     }
 }
 
-pub struct MemoryMapIter {
-    current: usize,
-    end: usize,
-    entry_size: usize,
-}
+/// The fields of an entry take so much.
+const SMALLEST_ENTRY: usize = 24;
+
+pub struct MemoryMapIter(slice::ChunksExact<'static, u8>);
 
 impl Iterator for MemoryMapIter {
     type Item = MemoryMapEntry;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.entry_size < 24 || self.current + self.entry_size > self.end {
-            return None;
-        }
-
-        let entry = MemoryMapEntry {
-            base_addr: unsafe { *(self.current as *const u64) },
-            length: unsafe { *((self.current + 8) as *const u64) },
-            typ: unsafe { *((self.current + 16) as *const u32) },
-        };
-        self.current += self.entry_size;
-        Some(entry)
+        let entry = self.0.next()?;
+        Some(MemoryMapEntry {
+            base_addr: u64_at(entry, 0)?,
+            length: u64_at(entry, 8)?,
+            typ: u32_at(entry, 16)?,
+        })
     }
 }
 
@@ -367,6 +311,7 @@ impl Module {
     }
 
     pub fn bytes(&self) -> &'static [u8] {
+        // SAFETY: the boot loader has put the module there, and the memory stays reserved.
         unsafe {
             slice::from_raw_parts(phys_to_virt(self.start as usize) as *const u8, self.size())
         }
@@ -374,7 +319,7 @@ impl Module {
 }
 
 pub struct ModuleIter {
-    tags: TagIter<'static>,
+    tags: TagIter,
 }
 
 impl Iterator for ModuleIter {
@@ -382,15 +327,13 @@ impl Iterator for ModuleIter {
 
     fn next(&mut self) -> Option<Self::Item> {
         for tag in self.tags.by_ref() {
-            if tag.typ != TAG_MODULE || tag.size < 16 {
+            if tag.typ != TAG_MODULE {
                 continue;
             }
-
-            let payload = tag.payload();
-            let start = unsafe { *(payload as *const u32) };
-            let end = unsafe { *((payload + 4) as *const u32) };
-            let command_line = read_c_string(payload + 8, tag.size as usize - 16).unwrap_or("");
-
+            let (Some(start), Some(end)) = (u32_at(tag.bytes, 0), u32_at(tag.bytes, 4)) else {
+                continue;
+            };
+            let command_line = read_c_string(&tag.bytes[8..]).unwrap_or("");
             return Some(Module {
                 start,
                 end,
@@ -432,21 +375,21 @@ pub struct AcpiRsdp {
     pub revision: u8,
 }
 
-fn read_c_string(addr: usize, max_len: usize) -> Option<&'static str> {
-    let bytes = unsafe { slice::from_raw_parts(addr as *const u8, max_len) };
+fn read_c_string(bytes: &'static [u8]) -> Option<&'static str> {
     let len = bytes.iter().position(|byte| *byte == 0)?;
     str::from_utf8(&bytes[..len]).ok()
 }
 
-const fn align_up(value: usize, align: usize) -> usize {
-    (value + align - 1) & !(align - 1)
+fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
+    let bytes = bytes.get(offset..)?.first_chunk()?;
+    Some(u32::from_le_bytes(*bytes))
 }
 
-fn read_optional_u8(tag: Tag<'_>, payload_offset: usize) -> u8 {
-    let addr = tag.payload() + payload_offset;
-    if addr < tag.addr + tag.size as usize {
-        unsafe { *(addr as *const u8) }
-    } else {
-        0
-    }
+fn u64_at(bytes: &[u8], offset: usize) -> Option<u64> {
+    let bytes = bytes.get(offset..)?.first_chunk()?;
+    Some(u64::from_le_bytes(*bytes))
+}
+
+const fn align_up(value: usize, align: usize) -> usize {
+    (value + align - 1) & !(align - 1)
 }

@@ -510,12 +510,17 @@ pub(super) fn read_iovecs(iov_ptr: usize, count: usize) -> Result<Vec<(usize, us
 
 fn read_iovec(iov_ptr: usize, index: usize) -> Result<(usize, usize), i64> {
     let ptr = iov_ptr.checked_add(index * iovec_size()).ok_or(EFAULT)?;
-    Ok((read_word(ptr)? as usize, read_word(ptr + 8)? as usize))
+    Ok((read_word(ptr)? as usize, read_word_at(ptr, 8)? as usize))
 }
 
 pub(super) fn read_word(ptr: usize) -> Result<u64, i64> {
     let bytes = uaccess::read_array::<8>(ptr)?;
     Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| EFAULT)?))
+}
+
+/// The word so many bytes after an address, which can be any number.
+pub(super) fn read_word_at(ptr: usize, offset: usize) -> Result<u64, i64> {
+    read_word(ptr.checked_add(offset).ok_or(EFAULT)?)
 }
 
 pub(super) fn lseek(fd: usize, offset: i64, whence: u32) -> Result<u64, i64> {
@@ -1423,10 +1428,10 @@ pub(super) fn utime(path_ptr: usize, times_ptr: usize) -> Result<u64, i64> {
     let times = if times_ptr == 0 {
         SetTimes::Now
     } else {
-        let seconds = |ptr| nanoseconds(read_word(ptr)? as i64, 0);
+        let seconds = |offset| nanoseconds(read_word_at(times_ptr, offset)? as i64, 0);
         SetTimes::To(NewTimes {
-            atime: Some(seconds(times_ptr)?),
-            mtime: Some(seconds(times_ptr + 8)?),
+            atime: Some(seconds(0)?),
+            mtime: Some(seconds(8)?),
         })
     };
     let target = target(AT_FDCWD, path_ptr, 0)?;
@@ -1437,16 +1442,16 @@ pub(super) fn utimes(dirfd: i32, path_ptr: usize, times_ptr: usize) -> Result<u6
     let times = if times_ptr == 0 {
         SetTimes::Now
     } else {
-        let time = |ptr| {
-            let micros = read_word(ptr + 8)? as i64;
+        let time = |offset| {
+            let micros = read_word_at(times_ptr, offset + 8)? as i64;
             if !(0..1_000_000).contains(&micros) {
                 return Err(EINVAL);
             }
-            nanoseconds(read_word(ptr)? as i64, micros * 1000)
+            nanoseconds(read_word_at(times_ptr, offset)? as i64, micros * 1000)
         };
         SetTimes::To(NewTimes {
-            atime: Some(time(times_ptr)?),
-            mtime: Some(time(times_ptr + 16)?),
+            atime: Some(time(0)?),
+            mtime: Some(time(16)?),
         })
     };
     let target = target(dirfd, path_ptr, 0)?;
@@ -1473,10 +1478,11 @@ pub(super) fn utimensat(
     let times = if times_ptr == 0 {
         SetTimes::Now
     } else {
-        let read = |ptr| -> Result<(i64, i64), i64> {
-            Ok((read_word(ptr)? as i64, read_word(ptr + 8)? as i64))
+        let read = |offset| -> Result<(i64, i64), i64> {
+            let word = |offset| read_word_at(times_ptr, offset);
+            Ok((word(offset)? as i64, word(offset + 8)? as i64))
         };
-        match (read(times_ptr)?, read(times_ptr + 16)?) {
+        match (read(0)?, read(16)?) {
             ((_, UTIME_NOW), (_, UTIME_NOW)) => SetTimes::Now,
             ((_, UTIME_OMIT), (_, UTIME_OMIT)) => {
                 return fs::stat(target.at(), follow, user())

@@ -6,6 +6,8 @@ ConditionPathExists=/dev/wifi
 ExecStart=/bin/wifi serve
 Restart=always
 RestartSec=2
+# There is no user for it.
+RestartPreventExitStatus=78
 
 [Install]
 WantedBy=multi-user.target

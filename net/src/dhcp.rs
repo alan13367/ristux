@@ -386,78 +386,88 @@ fn parse(from: Ipv4Addr, bytes: &[u8], number: u32, mac: MacAddr) -> Option<(u8,
     ))
 }
 
-/// Plays a server with a clock of its own, through a whole life of an address.
-pub fn self_test() -> bool {
-    const MAC: MacAddr = MacAddr([2, 0, 0, 0, 0, 1]);
-    const SERVER: Ipv4Addr = Ipv4Addr([10, 0, 2, 2]);
-    const LEASE: u32 = 600;
-    let expected = Settings {
-        ip: Ipv4Addr([10, 0, 2, 15]),
-        mask: Ipv4Addr([255, 255, 255, 0]),
-        gateway: Some(SERVER),
-        names: [Some(Ipv4Addr([10, 0, 2, 3])), None, None],
-    };
-    let answer = |kind: u8| {
-        let mut message = Message::new(kind, 7, MAC);
-        message.bytes[0] = 2;
-        message.bytes[16..20].copy_from_slice(&expected.ip.0);
-        message.add(OPTION_MASK, &expected.mask.0);
-        message.add(OPTION_ROUTER, &SERVER.0);
-        message.add(OPTION_NAMES, &[10, 0, 2, 3]);
-        message.add(OPTION_LEASE, &LEASE.to_be_bytes());
-        message.add(OPTION_SERVER, &SERVER.0);
-        message.finish()
-    };
-    let end = u64::from(LEASE) * 1000;
-    let mut client = Client::new();
-    let step = |client: &mut Client, now, is_taken| client.step(now, true, MAC, || 7, || is_taken);
-    let sends =
-        |actions: &[Action], to| matches!(actions, [Action::Send(_, target, _)] if *target == to);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    // Without a cable nothing happens, and without a server it asks again and again.
-    let is_quiet = client.step(0, false, MAC, || 7, || false).is_empty();
-    let asks = [0, 1000, 3000].map(|now| sends(&step(&mut client, now, false), EVERYBODY));
-    let waits = step(&mut client, 3500, false).is_empty();
-    // Somebody else has the address the first time.
-    let mut now = 4000;
-    let mut results = Vec::from([is_quiet, asks == [true; 3], waits]);
-    for is_taken in [true, false] {
-        let request = client.receive(SERVER, &answer(OFFER), MAC, now);
-        let probe = client.receive(SERVER, &answer(ACCEPTED), MAC, now);
-        results.push(sends(&request, EVERYBODY) && probe == [Action::Probe(expected.ip)]);
-        now += PROBE_TIME;
-        let decision = step(&mut client, now, is_taken);
-        if is_taken {
-            results.push(sends(&decision, EVERYBODY));
-            client.number = 7;
-            now += DECLINE_PAUSE;
-            results.push(sends(&step(&mut client, now, false), EVERYBODY));
-        } else {
-            results.push(decision == [Action::Configure(Some(expected))]);
+    /// Plays a server with a clock of its own, through a whole life of an address.
+    fn self_test() -> bool {
+        const MAC: MacAddr = MacAddr([2, 0, 0, 0, 0, 1]);
+        const SERVER: Ipv4Addr = Ipv4Addr([10, 0, 2, 2]);
+        const LEASE: u32 = 600;
+        let expected = Settings {
+            ip: Ipv4Addr([10, 0, 2, 15]),
+            mask: Ipv4Addr([255, 255, 255, 0]),
+            gateway: Some(SERVER),
+            names: [Some(Ipv4Addr([10, 0, 2, 3])), None, None],
+        };
+        let answer = |kind: u8| {
+            let mut message = Message::new(kind, 7, MAC);
+            message.bytes[0] = 2;
+            message.bytes[16..20].copy_from_slice(&expected.ip.0);
+            message.add(OPTION_MASK, &expected.mask.0);
+            message.add(OPTION_ROUTER, &SERVER.0);
+            message.add(OPTION_NAMES, &[10, 0, 2, 3]);
+            message.add(OPTION_LEASE, &LEASE.to_be_bytes());
+            message.add(OPTION_SERVER, &SERVER.0);
+            message.finish()
+        };
+        let end = u64::from(LEASE) * 1000;
+        let mut client = Client::new();
+        let step = |client: &mut Client, now, is_taken| client.step(now, true, MAC, || 7, || is_taken);
+        let sends =
+            |actions: &[Action], to| matches!(actions, [Action::Send(_, target, _)] if *target == to);
+
+        // Without a cable nothing happens, and without a server it asks again and again.
+        let is_quiet = client.step(0, false, MAC, || 7, || false).is_empty();
+        let asks = [0, 1000, 3000].map(|now| sends(&step(&mut client, now, false), EVERYBODY));
+        let waits = step(&mut client, 3500, false).is_empty();
+        // Somebody else has the address the first time.
+        let mut now = 4000;
+        let mut results = Vec::from([is_quiet, asks == [true; 3], waits]);
+        for is_taken in [true, false] {
+            let request = client.receive(SERVER, &answer(OFFER), MAC, now);
+            let probe = client.receive(SERVER, &answer(ACCEPTED), MAC, now);
+            results.push(sends(&request, EVERYBODY) && probe == [Action::Probe(expected.ip)]);
+            now += PROBE_TIME;
+            let decision = step(&mut client, now, is_taken);
+            if is_taken {
+                results.push(sends(&decision, EVERYBODY));
+                client.number = 7;
+                now += DECLINE_PAUSE;
+                results.push(sends(&step(&mut client, now, false), EVERYBODY));
+            } else {
+                results.push(decision == [Action::Configure(Some(expected))]);
+            }
         }
+        // After half the time it asks its server, near the end everybody, and then it stops.
+        results.push(step(&mut client, now + end / 2 - 1, false).is_empty());
+        results.push(sends(&step(&mut client, now + end / 2, false), SERVER));
+        results.push(
+            client
+                .receive(SERVER, &answer(ACCEPTED), MAC, now + end / 2)
+                .is_empty(),
+        );
+        now += end / 2;
+        results.push(sends(
+            &step(&mut client, now + end / 8 * 7, false),
+            EVERYBODY,
+        ));
+        results.push(step(&mut client, now + end, false) == [Action::Configure(None)]);
+        // Messages that are cut off or for somebody else do nothing.
+        let whole = answer(OFFER);
+        results.push((0..whole.len() - 1).all(|len| {
+            let known = parse(SERVER, &whole[..len], 7, MAC);
+            known.is_none_or(|(kind, _)| kind == OFFER)
+        }));
+        results.push(parse(SERVER, &whole, 8, MAC).is_none());
+        results.into_iter().all(|is_right| is_right)
     }
-    // After half the time it asks its server, near the end everybody, and then it stops.
-    results.push(step(&mut client, now + end / 2 - 1, false).is_empty());
-    results.push(sends(&step(&mut client, now + end / 2, false), SERVER));
-    results.push(
-        client
-            .receive(SERVER, &answer(ACCEPTED), MAC, now + end / 2)
-            .is_empty(),
-    );
-    now += end / 2;
-    results.push(sends(
-        &step(&mut client, now + end / 8 * 7, false),
-        EVERYBODY,
-    ));
-    results.push(step(&mut client, now + end, false) == [Action::Configure(None)]);
-    // Messages that are cut off or for somebody else do nothing.
-    let whole = answer(OFFER);
-    results.push((0..whole.len() - 1).all(|len| {
-        let known = parse(SERVER, &whole[..len], 7, MAC);
-        known.is_none_or(|(kind, _)| kind == OFFER)
-    }));
-    results.push(parse(SERVER, &whole, 8, MAC).is_none());
-    results.into_iter().all(|is_right| is_right)
-}
 
-const EVERYBODY: Ipv4Addr = Ipv4Addr::BROADCAST;
+    const EVERYBODY: Ipv4Addr = Ipv4Addr::BROADCAST;
+
+    #[test]
+    fn all_is_right() {
+        assert!(self_test());
+    }
+}

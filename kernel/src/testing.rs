@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::{drivers, memory, net, process, smp, storage, time};
+use crate::{drivers, memory, net, process, smp, time};
 
 static FAILURES: AtomicUsize = AtomicUsize::new(0);
 
@@ -77,10 +77,6 @@ fn run() {
     ensure(smp::self_test(), "SMP self-test failed");
     let sched = crate::sched::stats();
     ensure(sched.cpus >= 1, "per-CPU scheduler did not initialize");
-    ensure(
-        storage::partitions::self_test(),
-        "partition table self-test failed",
-    );
     ensure(
         crate::drivers::sdhci::self_test(),
         "SD card self-test failed",

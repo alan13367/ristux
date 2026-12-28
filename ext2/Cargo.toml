@@ -1,0 +1,10 @@
+[package]
+name = "ristux-ext2"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Volumes with ext2, or ext3 with its journal, as the system itself is on. It knows nothing of the
+# kernel, so tests on any computer can do everything with a volume, and cut its power.
+
+[dependencies]

@@ -98,7 +98,7 @@ impl Event {
             Self::Memory(pid) => (12, pid as usize),
             Self::Ended(pid) => (3, pid as usize),
         };
-        let hash = (value * 16 + kind).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let hash = (value.wrapping_mul(16) + kind).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         hash >> (usize::BITS - BUCKETS.ilog2())
     }
 

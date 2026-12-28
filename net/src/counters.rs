@@ -116,8 +116,8 @@ fn delivered(kind: &Kind) -> u64 {
     kind.udp_received.get().saturating_sub(lost)
 }
 
-pub fn v4() -> String {
-    let established = super::NETWORK.lock().tcp.established();
+/// `established` is how many connections of TCP there are now.
+pub fn v4(established: usize) -> String {
     let ip = &V4;
     let received = ip.received.get().saturating_add(ip.broken.get());
     let mut text = String::new();

@@ -31,6 +31,7 @@ pub fn init() {
     instructions::disable_interrupts();
     // Move the PICs away from the CPU exception vectors even if they are not
     // used, because they can still raise spurious interrupts.
+    // SAFETY: nobody else uses the controllers, and interrupts are off.
     unsafe {
         remap_pic();
     }
@@ -43,6 +44,7 @@ pub fn init() {
         apic::route_isa_irq(4, SERIAL_VECTOR);
         crate::println!("Interrupts: APIC timer and keyboard enabled.");
     } else {
+        // SAFETY: as above.
         unsafe {
             init_pit(config::PIT_TARGET_HZ);
             unmask_irq(0);
@@ -227,6 +229,7 @@ pub fn device_interrupt(index: usize) {
 }
 
 unsafe fn remap_pic() {
+    // SAFETY: the caller has the controllers alone.
     unsafe {
         port::outb(PIC_1_COMMAND, 0x11);
         io_wait();
@@ -256,6 +259,7 @@ unsafe fn remap_pic() {
 
 unsafe fn init_pit(hz: u32) {
     let divisor = (PIT_BASE_FREQUENCY / hz) as u16;
+    // SAFETY: the caller has the timer alone.
     unsafe {
         port::outb(PIT_COMMAND, 0x36);
         port::outb(PIT_CHANNEL_0, divisor as u8);
@@ -266,7 +270,9 @@ unsafe fn init_pit(hz: u32) {
 unsafe fn unmask_irq(irq: u8) {
     let port_addr = if irq < 8 { PIC_1_DATA } else { PIC_2_DATA };
     let irq_line = if irq < 8 { irq } else { irq - 8 };
+    // SAFETY: the caller has the controllers alone.
     let mask = unsafe { port::inb(port_addr) } & !(1 << irq_line);
+    // SAFETY: as above.
     unsafe {
         port::outb(port_addr, mask);
     }
@@ -277,6 +283,7 @@ fn end_of_interrupt(irq: u8) {
         apic::end_of_interrupt();
         return;
     }
+    // SAFETY: only the handler of this interrupt says so.
     unsafe {
         if irq >= 8 {
             port::outb(PIC_2_COMMAND, PIC_EOI);
@@ -286,6 +293,7 @@ fn end_of_interrupt(irq: u8) {
 }
 
 unsafe fn io_wait() {
+    // SAFETY: nothing listens at this port.
     unsafe {
         port::outb(0x80, 0);
     }

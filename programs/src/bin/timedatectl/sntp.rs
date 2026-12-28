@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub const PORT: u16 = 123;
 const SIZE: usize = 48;
 const PATIENCE: Duration = Duration::from_secs(4);
 /// From 1900, where NTP begins, to 1970.

@@ -778,16 +778,15 @@ impl Manager {
         let Some(service) = self.services.get_mut(name) else {
             return;
         };
-        while let Some(reload) = &service.reload
+        if let Some(reload) = &service.reload
             && reload.error.is_none()
         {
             let (unit, at) = (Rc::clone(&reload.unit), reload.at);
-            let Some(line) = unit.reload.get(at) else {
-                break;
-            };
-            match self.start_program(name, &unit, line, false) {
-                Ok(()) => return,
-                Err(end) => return self.reload_ended(name, line.may_fail.then_some(()).ok_or(end)),
+            if let Some(line) = unit.reload.get(at) {
+                if let Err(end) = self.start_program(name, &unit, line, false) {
+                    self.reload_ended(name, line.may_fail.then_some(()).ok_or(end));
+                }
+                return;
             }
         }
         service.deadline = None;

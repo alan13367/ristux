@@ -303,16 +303,16 @@ impl Headers {
 
     /// The first address, and the one after the last.
     fn range(&self) -> Result<Range<usize>, ExecError> {
-        let mut range = usize::MAX..0;
+        let (mut start, mut end) = (usize::MAX, 0);
         for segment in self.header.segments(&self.table) {
             let segment = segment?;
-            range.start = range.start.min(segment.addr);
-            range.end = range.end.max(segment.addr + segment.mem_len);
+            start = start.min(segment.addr);
+            end = end.max(segment.addr + segment.mem_len);
         }
-        if range.is_empty() {
+        if start >= end {
             return Err(ExecError::InvalidImage);
         }
-        Ok(range)
+        Ok(start..end)
     }
 
     /// The program that has to load this one, if it uses libraries.

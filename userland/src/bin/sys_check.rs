@@ -50,8 +50,9 @@ const CREATE: i32 = 0o100;
 const TRUNCATE: i32 = 0o1000;
 
 #[unsafe(no_mangle)]
-pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
-    let args = ristux_userland::argv_slice(argc, argv);
+pub unsafe extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
+    // SAFETY: these come from the kernel.
+    let args = unsafe { ristux_userland::argv_slice(argc, argv) };
     let argument = |index| args.get(index).copied().map(String::from_utf8_lossy);
     let number = |index| argument(index).and_then(|text| text.parse::<u64>().ok());
     if argument(1).as_deref() == Some("stack") {

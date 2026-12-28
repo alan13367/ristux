@@ -178,11 +178,11 @@ impl Mouse {
 pub fn interrupt() {
     for _ in 0..MOST_BYTES {
         let mut controller = CONTROLLER.lock();
-        let status = unsafe { port::inb(STATUS) };
+        let status = status();
         if status & OUTPUT_FULL == 0 {
             return;
         }
-        let byte = unsafe { port::inb(DATA) };
+        let byte = data();
         if status & FROM_MOUSE != 0 {
             if let Some(mouse) = &mut controller.mouse {
                 mouse.byte(byte, crate::time::uptime_millis());
@@ -203,7 +203,7 @@ pub fn interrupt() {
 /// interrupts disabled.
 pub fn init() {
     // An absent controller reads as all ones.
-    if unsafe { port::inb(STATUS) } == 0xff {
+    if status() == 0xff {
         crate::println!("No PS/2 controller.");
         return;
     }
@@ -324,13 +324,25 @@ fn start_mouse(kind: u8) -> Option<()> {
     Some(())
 }
 
+fn status() -> u8 {
+    // SAFETY: reading it changes nothing.
+    unsafe { port::inb(STATUS) }
+}
+
+/// Takes the next byte.
+fn data() -> u8 {
+    // SAFETY: only this driver uses the controller.
+    unsafe { port::inb(DATA) }
+}
+
 fn wait_status(mask: u8, value: u8) -> bool {
-    (0..MAX_POLLS).any(|_| unsafe { port::inb(STATUS) } & mask == value)
+    (0..MAX_POLLS).any(|_| status() & mask == value)
 }
 
 fn command(value: u8) -> bool {
     let ready = wait_status(INPUT_FULL, 0);
     if ready {
+        // SAFETY: as above, and the controller is ready.
         unsafe { port::outb(COMMAND, value) };
     }
     ready
@@ -339,6 +351,7 @@ fn command(value: u8) -> bool {
 fn send_data(value: u8) -> bool {
     let ready = wait_status(INPUT_FULL, 0);
     if ready {
+        // SAFETY: as above, and the controller is ready.
         unsafe { port::outb(DATA, value) };
     }
     ready
@@ -349,15 +362,15 @@ fn tell_mouse(value: u8) -> bool {
 }
 
 fn read_data() -> Option<u8> {
-    wait_status(OUTPUT_FULL, OUTPUT_FULL).then(|| unsafe { port::inb(DATA) })
+    wait_status(OUTPUT_FULL, OUTPUT_FULL).then(data)
 }
 
 fn drain() {
     for _ in 0..MOST_BYTES {
-        if unsafe { port::inb(STATUS) } & OUTPUT_FULL == 0 {
+        if status() & OUTPUT_FULL == 0 {
             break;
         }
-        unsafe { port::inb(DATA) };
+        data();
     }
 }
 

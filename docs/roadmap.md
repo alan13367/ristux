@@ -37,7 +37,8 @@ matters to some.
 | Gap | Weight | What it takes |
 | --- | --- | --- |
 | ext4 and NTFS can only be read | Later | Writing to them is a risk for the data of others |
-| No swap, backups, or snapshots | Later | |
+| No snapshots | Hurts | An own place for old blocks, or a file system that has them |
+| No swap or backups | Later | |
 
 ### Keeping it running
 
@@ -69,7 +70,7 @@ matters to some.
 
 | Gap | Weight | What it takes |
 | --- | --- | --- |
-| A debugger, profilers | Later | Breakpoints and variables of our own programs; counters of the processor. `ptrace` is there; whether the `gdb` of Linux runs with it is untried. |
+| A debugger, profilers | Hurts | Breakpoints and variables of our own programs; counters of the processor. `ptrace` is there; whether the `gdb` of Linux runs with it is untried. |
 | Containers | Later | Name spaces, or an own `podman` on sandboxes |
 | Missing commands | Later | `gdb` and others; the shell says what to use instead |
 
@@ -90,22 +91,24 @@ matters to some.
 In this order, because each part makes the next one easier to trust:
 
 1. **Reliability.** 24 hours under load on the target, with parallel builds and network transfers, without a
-   panic, a leak, or an error in the file system. Nobody should get Ristux before that. Also checks that run by
-   themselves: `scripts/check_all.sh` runs by hand, and GitHub only checks pull requests, while changes go
-   directly to `main`.
+   panic, a leak, or an error in the file system. Nobody should get Ristux before that. Also scenarios that run
+   by themselves: GitHub runs the unit tests and Clippy for every change, but builds and starts the system only
+   for pull requests, because that takes long. `scripts/check_all.sh` runs by hand.
 2. **The rest of the target.** Hear the sound, use Gigabit and the second network card, and install Ristux when
    the owner wants it.
-3. **Drivers.** Faster Wi-Fi, and then sound over HDMI.
-4. **Position-independent programs of our own,** and then a kernel that moves itself.
-5. **The network.** Joining groups, then mDNS; HTTP/2 and proxies in `curl`; keep-alive and selective
+3. **Faster Wi-Fi.** 802.11n and ac: most people have no cable, and 54 Mbit/s is what they notice first.
+4. **A debugger.** Agents and people find mistakes with it that they otherwise guess at. `ptrace` is there.
+5. **Snapshots.** Going back to how files were an hour ago makes it safe to let an agent work.
+6. **Sound over HDMI.**
+7. **Position-independent programs of our own,** and then a kernel that moves itself.
+8. **The network.** Joining groups, then mDNS; HTTP/2 and proxies in `curl`; keep-alive and selective
    acknowledgments in TCP.
-6. **The desktop.** Microphones for programs for Linux, scaling, input methods, and text from right to left,
+9. **The desktop.** Microphones for programs for Linux, scaling, input methods, and text from right to left,
    with the protocols of Wayland that they need (`text-input`, fractional scale, `xdg-activation`,
    `xdg-foreign`).
-7. **A debugger.**
-8. **Updates of microcode,** as a package that the boot loader hands over. QEMU ignores them, so only the
-   target can show whether this works.
-9. **Laptops,** which are nice to have: ACPI bytecode, battery, lid, touchpads, and suspend.
+10. **Updates of microcode,** as a package that the boot loader hands over. QEMU ignores them, so only the
+    target can show whether this works.
+11. **Laptops,** which are nice to have: ACPI bytecode, battery, lid, touchpads, and suspend.
 
 What agents still need is in [agents.md](agents.md#what-is-missing).
 

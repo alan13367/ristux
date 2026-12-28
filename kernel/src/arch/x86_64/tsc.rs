@@ -20,6 +20,7 @@ static FACTOR: AtomicU64 = AtomicU64::new(0);
 pub const SHIFT: u32 = 60;
 
 pub fn read() -> u64 {
+    // SAFETY: every CPU with 64 bits has it.
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
@@ -108,6 +109,7 @@ fn measure_with_pm_timer() -> Option<u64> {
         return None;
     }
     // The counter has at least 24 bits.
+    // SAFETY: the firmware says that the timer is there, and reading changes nothing.
     let now = || u64::from(unsafe { port::inl(io_port) } & 0x00ff_ffff);
     let wanted = PM_TIMER_HZ * CALIBRATION_MS / 1000;
     let (first, start) = (now(), read());
@@ -122,6 +124,7 @@ fn measure_with_pm_timer() -> Option<u64> {
 
 fn measure_with_pit() -> Option<u64> {
     let count = PIT_HZ * CALIBRATION_MS / 1000;
+    // SAFETY: nobody else uses this channel of the timer.
     unsafe {
         // Channel 2, one shot, speaker off.
         port::outb(0x61, (port::inb(0x61) & !0x02) | 0x01);

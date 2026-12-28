@@ -26,6 +26,7 @@ pub fn init(rsdp: Option<AcpiRsdp>) {
 }
 
 fn find_root(rsdp: AcpiRsdp) -> Option<RootTable> {
+    // SAFETY: the boot loader has copied it there, and says how long it is.
     let bytes = unsafe { slice::from_raw_parts(rsdp.addr as *const u8, rsdp.length) };
     if bytes.len() < 20 || &bytes[..8] != b"RSD PTR " || !checksum_ok(&bytes[..20]) {
         return None;
@@ -87,6 +88,7 @@ fn load(address: usize, signature: &[u8; 4]) -> Option<&'static [u8]> {
         return None;
     }
     let start = phys_to_virt(address) as *const u8;
+    // SAFETY: this memory is mapped, and the kernel writes nothing to it.
     let header = unsafe { slice::from_raw_parts(start, HEADER_SIZE) };
     let length = read_u32(header, 4)? as usize;
     if &header[..4] != signature
@@ -95,6 +97,7 @@ fn load(address: usize, signature: &[u8; 4]) -> Option<&'static [u8]> {
     {
         return None;
     }
+    // SAFETY: as above.
     let table = unsafe { slice::from_raw_parts(start, length) };
     checksum_ok(table).then_some(table)
 }

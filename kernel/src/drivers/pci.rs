@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 
 use crate::{
-    arch::x86_64::{apic, interrupts},
+    arch::x86_64::{apic, interrupts, port},
     memory::paging::{self, DeviceMemory},
     sync::spinlock::SpinLock,
 };
@@ -271,31 +271,32 @@ fn read_config32(bus: u8, slot: u8, func: u8, offset: u8) -> u32 {
         | u32::from(read_config(bus, slot, func, offset + 2)) << 16
 }
 
-fn read_config(bus: u8, slot: u8, func: u8, offset: u8) -> u16 {
-    let address = 0x8000_0000u32
+/// The address of a register belongs to what is read or written after it, on all CPUs together.
+static PORTS: SpinLock<()> = SpinLock::new(());
+
+fn config_address(bus: u8, slot: u8, func: u8, offset: u8) -> u32 {
+    0x8000_0000
         | u32::from(bus) << 16
         | u32::from(slot) << 11
         | u32::from(func) << 8
-        | u32::from(offset & 0xfc);
+        | u32::from(offset & 0xfc)
+}
+
+fn read_config(bus: u8, slot: u8, func: u8, offset: u8) -> u16 {
+    let _ports = PORTS.lock();
+    // SAFETY: these ports are only for this, and nobody else uses them now.
     unsafe {
-        crate::arch::x86_64::port::outl(CONFIG_ADDRESS, address);
-        (crate::arch::x86_64::port::inl(CONFIG_DATA) >> ((offset & 2) * 8)) as u16
+        port::outl(CONFIG_ADDRESS, config_address(bus, slot, func, offset));
+        port::inw(CONFIG_DATA + u16::from(offset & 2))
     }
 }
 
+/// Leaves the other half of the register alone, where writing can clear something.
 fn write_config(bus: u8, slot: u8, func: u8, offset: u8, value: u16) {
-    let shift = (offset & 2) * 8;
-    let address = 0x8000_0000u32
-        | u32::from(bus) << 16
-        | u32::from(slot) << 11
-        | u32::from(func) << 8
-        | u32::from(offset & 0xfc);
+    let _ports = PORTS.lock();
+    // SAFETY: as above, and the callers know the register.
     unsafe {
-        crate::arch::x86_64::port::outl(CONFIG_ADDRESS, address);
-        let current = crate::arch::x86_64::port::inl(CONFIG_DATA);
-        let mask = !(0xffffu32 << shift);
-        let merged = (current & mask) | (u32::from(value) << shift);
-        crate::arch::x86_64::port::outl(CONFIG_ADDRESS, address);
-        crate::arch::x86_64::port::outl(CONFIG_DATA, merged);
+        port::outl(CONFIG_ADDRESS, config_address(bus, slot, func, offset));
+        port::outw(CONFIG_DATA + u16::from(offset & 2), value);
     }
 }

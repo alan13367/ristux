@@ -421,7 +421,10 @@ impl List {
                 (options.owner, &mut list.users),
                 (options.group, &mut list.groups),
             ] {
-                while is_on {
+                if !is_on {
+                    continue;
+                }
+                loop {
                     let id = input.number()?;
                     if id == 0 {
                         break;

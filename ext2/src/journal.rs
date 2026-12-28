@@ -24,11 +24,9 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
-use super::{Place, failed};
 use crate::{
-    fs::node::{FsResult, VfsError, buffer},
-    memory::page::Page,
-    sched::{self, Event},
+    Place,
+    host::{Disk, Error, Host, Page, Result, buffer},
 };
 
 const MAGIC: u32 = 0xC03B_3998;
@@ -71,20 +69,34 @@ pub fn waiting_blocks() -> usize {
 }
 
 /// Blocks with their new contents.
-#[derive(Default)]
-struct Blocks(BTreeMap<u32, Page>);
+struct Blocks<P>(BTreeMap<u32, P>);
 
-#[derive(Default)]
-struct Transaction {
+impl<P> Default for Blocks<P> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+struct Transaction<P> {
     /// What belongs to files.
-    contents: Blocks,
-    metadata: Blocks,
+    contents: Blocks<P>,
+    metadata: Blocks<P>,
     /// For each group a bitmap of the blocks that were freed. The disk still has files with
     /// them, so they cannot be used again yet.
     freed: BTreeMap<usize, Vec<u8>>,
 }
 
-impl Transaction {
+impl<P> Default for Transaction<P> {
+    fn default() -> Self {
+        Self {
+            contents: Blocks::default(),
+            metadata: Blocks::default(),
+            freed: BTreeMap::new(),
+        }
+    }
+}
+
+impl<P> Transaction<P> {
     fn is_empty(&self) -> bool {
         self.contents.0.is_empty() && self.metadata.0.is_empty() && self.freed.is_empty()
     }
@@ -94,7 +106,7 @@ impl Transaction {
     }
 }
 
-impl Drop for Transaction {
+impl<P> Drop for Transaction<P> {
     fn drop(&mut self) {
         WAITING.fetch_sub(self.len(), Ordering::Relaxed);
     }
@@ -110,17 +122,17 @@ pub struct Progress {
 
 impl Progress {
     /// Whether a transaction is safe, or an error if it never will be.
-    pub fn check(&self, transaction: u64) -> Option<FsResult<()>> {
+    pub fn check(&self, transaction: u64) -> Option<Result<()>> {
         if self.saved.load(Ordering::Acquire) >= transaction {
             return Some(Ok(()));
         }
         let is_broken = self.is_broken.load(Ordering::Acquire);
-        is_broken.then_some(Err(VfsError::Io))
+        is_broken.then_some(Err(Error::Disk))
     }
 }
 
-pub struct Journal {
-    place: Place,
+pub struct Journal<H: Host> {
+    place: Place<H>,
     superblock: Vec<u8>,
     /// Where the blocks of the journal are on the volume.
     blocks: Arc<[u32]>,
@@ -133,18 +145,18 @@ pub struct Journal {
     sequence: u32,
     /// The number of the running transaction since the volume was mounted.
     number: u64,
-    running: Transaction,
-    reserve: Vec<Page>,
-    saving: Option<Arc<Transaction>>,
-    logged: Arc<Blocks>,
+    running: Transaction<H::Page>,
+    reserve: Vec<H::Page>,
+    saving: Option<Arc<Transaction<H::Page>>>,
+    logged: Arc<Blocks<H::Page>>,
     progress: Arc<Progress>,
 }
 
-impl Journal {
+impl<H: Host> Journal<H> {
     /// Prepares the journal in some blocks. What is complete in it goes to its place.
-    pub fn open(place: &Place, blocks: Vec<u32>) -> FsResult<Self> {
+    pub fn open(place: &Place<H>, blocks: Vec<u32>) -> Result<Self> {
         let mut superblock = buffer(place.block_size)?;
-        let start = *blocks.first().ok_or(VfsError::Invalid)?;
+        let start = *blocks.first().ok_or(Error::Invalid)?;
         place.read(start, &mut superblock)?;
         let len = be_u32(&superblock, 16) as usize;
         let first = be_u32(&superblock, 20) as usize;
@@ -160,12 +172,12 @@ impl Journal {
             || first == 0
             || first + 8 > len
         {
-            crate::println!("Ext2: the journal is damaged.");
-            return Err(VfsError::Invalid);
+            H::say(format_args!("Ext2: the journal is damaged."));
+            return Err(Error::Invalid);
         }
         if features & !INCOMPAT_REVOKE != 0 {
-            crate::println!("Ext2: the journal has unknown features.");
-            return Err(VfsError::Invalid);
+            H::say(format_args!("Ext2: the journal has unknown features."));
+            return Err(Error::Invalid);
         }
         let mut journal = Self {
             place: place.clone(),
@@ -187,10 +199,10 @@ impl Journal {
     }
 
     /// Makes an empty journal in some blocks.
-    pub fn create(place: &Place, blocks: &[u32]) -> FsResult<()> {
+    pub fn create(place: &Place<H>, blocks: &[u32]) -> Result<()> {
         let mut superblock = buffer(place.block_size)?;
         // What is in the blocks must not look like a transaction of this journal.
-        let sequence = (super::now() as u32 >> 4).max(1);
+        let sequence = (H::now() as u32 >> 4).max(1);
         let fields = [
             (0, MAGIC),
             (4, SUPERBLOCK_2),
@@ -213,14 +225,14 @@ impl Journal {
     }
 
     /// Repeats all complete transactions.
-    fn replay(&mut self) -> FsResult<()> {
+    fn replay(&mut self) -> Result<()> {
         let start = be_u32(&self.superblock, JOURNAL_START) as usize;
         if start == 0 {
             return Ok(());
         }
         if !(self.first..self.blocks.len()).contains(&start) {
-            crate::println!("Ext2: the journal is damaged.");
-            return Err(VfsError::Invalid);
+            H::say(format_args!("Ext2: the journal is damaged."));
+            return Err(Error::Invalid);
         }
         let mut found = Vec::new();
         // A block that was freed later may have other contents now.
@@ -275,16 +287,16 @@ impl Journal {
             self.place.write(*block, &data)?;
         }
         self.place.flush()?;
-        crate::println!(
+        H::say(format_args!(
             "Ext2: not unmounted last time; repeated {} transactions from the journal.",
             sequence.wrapping_sub(self.sequence)
-        );
+        ));
         // A part of a transaction with this number may be there.
         self.sequence = sequence.wrapping_add(1);
         self.write_superblock(0)
     }
 
-    fn write_superblock(&mut self, start: usize) -> FsResult<()> {
+    fn write_superblock(&mut self, start: usize) -> Result<()> {
         put_be_u32(&mut self.superblock, JOURNAL_SEQUENCE, self.sequence);
         put_be_u32(&mut self.superblock, JOURNAL_START, start as u32);
         self.place.write(self.blocks[0], &self.superblock)?;
@@ -309,19 +321,19 @@ impl Journal {
     }
 
     /// Prepares a change of the volume, which must not begin if this gives an error.
-    pub fn prepare(&mut self) -> FsResult<()> {
+    pub fn prepare(&mut self) -> Result<()> {
         while self.reserve.len() < RESERVE {
-            match Page::new() {
-                Ok(page) => self.reserve.push(page),
-                Err(_) if self.reserve.len() >= FOR_METADATA => break,
-                Err(_) => return Err(VfsError::OutOfMemory),
+            match H::Page::new() {
+                Some(page) => self.reserve.push(page),
+                None if self.reserve.len() >= FOR_METADATA => break,
+                None => return Err(Error::NoMemory),
             }
         }
         Ok(())
     }
 
     /// Reads blocks that follow each other as they are now.
-    pub fn read(&self, first: u32, output: &mut [u8]) -> FsResult<()> {
+    pub fn read(&self, first: u32, output: &mut [u8]) -> Result<()> {
         let size = self.place.block_size;
         let blocks = first..first + (output.len() / size) as u32;
         // From the oldest to the newest.
@@ -346,42 +358,46 @@ impl Journal {
 
     /// Changes blocks that follow each other. Those of files are written before the
     /// transaction, and the others belong to it.
-    pub fn write(&mut self, first: u32, input: &[u8], is_metadata: bool) -> FsResult<()> {
+    ///
+    /// A block of a file that was cut off belongs to it as well, and stays there when more is written
+    /// to it. Otherwise the file would lose its end before the new size counts.
+    pub fn write(&mut self, first: u32, input: &[u8], is_metadata: bool) -> Result<()> {
         if self.progress.is_broken.load(Ordering::Relaxed) {
-            return Err(VfsError::Io);
+            return Err(Error::Disk);
         }
         let running = &mut self.running;
-        let (set, other) = match is_metadata {
-            true => (&mut running.metadata, &mut running.contents),
-            false => (&mut running.contents, &mut running.metadata),
-        };
         for (block, data) in (first..).zip(input.chunks(self.place.block_size)) {
+            let is_metadata = is_metadata || running.metadata.0.contains_key(&block);
+            let set = match is_metadata {
+                true => &mut running.metadata,
+                false => &mut running.contents,
+            };
             match set.0.entry(block) {
-                Entry::Occupied(entry) => entry.get().write(0, data),
+                Entry::Occupied(mut entry) => entry.get_mut().write(0, data),
                 Entry::Vacant(entry) => {
                     let left = if is_metadata { 0 } else { FOR_METADATA };
-                    let page = match Page::new() {
-                        Ok(page) => page,
-                        Err(_) if self.reserve.len() > left => {
-                            self.reserve.pop().ok_or(VfsError::OutOfMemory)?
+                    let mut page = match H::Page::new() {
+                        Some(page) => page,
+                        None if self.reserve.len() > left => {
+                            self.reserve.pop().ok_or(Error::NoMemory)?
                         }
-                        Err(_) => return Err(VfsError::OutOfMemory),
+                        None => return Err(Error::NoMemory),
                     };
                     page.write(0, data);
                     entry.insert(page);
                     WAITING.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            if other.0.remove(&block).is_some() {
+            if is_metadata && running.contents.0.remove(&block).is_some() {
                 WAITING.fetch_sub(1, Ordering::Relaxed);
             }
         }
-        announce();
+        announce::<H>();
         Ok(())
     }
 
     /// Notes that a block of a group belongs to nothing any more.
-    pub fn free(&mut self, block: u32, group: usize, bit: usize) -> FsResult<()> {
+    pub fn free(&mut self, block: u32, group: usize, bit: usize) -> Result<()> {
         let bitmap = match self.running.freed.entry(group) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(buffer(self.place.block_size)?),
@@ -393,7 +409,7 @@ impl Journal {
                 WAITING.fetch_sub(1, Ordering::Relaxed);
             }
         }
-        announce();
+        announce::<H>();
         Ok(())
     }
 
@@ -411,13 +427,13 @@ impl Journal {
     }
 
     pub fn has_freed(&self) -> bool {
-        let is_saving = |saving: &Arc<Transaction>| !saving.freed.is_empty();
+        let is_saving = |saving: &Arc<Transaction<H::Page>>| !saving.freed.is_empty();
         !self.running.freed.is_empty() || self.saving.as_ref().is_some_and(is_saving)
     }
 
     /// Ends the running transaction, and returns the work that makes it safe. There is only
     /// one at a time.
-    pub fn begin(&mut self) -> Option<Work> {
+    pub fn begin(&mut self) -> Option<Work<H>> {
         if self.is_saving() || self.running.is_empty() {
             return None;
         }
@@ -443,7 +459,7 @@ impl Journal {
     }
 
     /// Returns the work that puts everything from the journal in its place.
-    pub fn empty(&mut self) -> Option<Work> {
+    pub fn empty(&mut self) -> Option<Work<H>> {
         if self.is_saving() || self.logged.0.is_empty() {
             return None;
         }
@@ -455,10 +471,10 @@ impl Journal {
 
     fn work(
         &self,
-        transaction: Option<Arc<Transaction>>,
+        transaction: Option<Arc<Transaction<H::Page>>>,
         empties: bool,
         positions: Vec<usize>,
-    ) -> Work {
+    ) -> Work<H> {
         let mut superblock = self.superblock.clone();
         let start = positions.first().map_or(0, |first| *first as u32);
         put_be_u32(&mut superblock, JOURNAL_SEQUENCE, self.sequence);
@@ -476,13 +492,17 @@ impl Journal {
     }
 
     /// Takes note of the result of some work.
-    pub fn finish(&mut self, work: Work, result: FsResult<()>) {
+    pub fn finish(&mut self, work: Work<H>, result: Result<()>) {
         self.saving = None;
         if let Err(err) = result {
-            crate::println!(
-                "Ext2: cannot save changes: {}. Nothing more is written.",
-                err
-            );
+            let reason = match err {
+                Error::ReadOnly => "read-only filesystem",
+                Error::NoMemory => "out of memory",
+                _ => "input/output error",
+            };
+            H::say(format_args!(
+                "Ext2: cannot save changes: {reason}. Nothing more is written."
+            ));
             self.progress.is_broken.store(true, Ordering::Release);
             return;
         }
@@ -522,28 +542,28 @@ impl Journal {
 }
 
 /// Tells the thread for saving about the first change.
-fn announce() {
+fn announce<H: Host>() {
     if !HAS_CHANGED.swap(true, Ordering::Relaxed) {
-        sched::notify(Event::Saving);
+        H::wake_saver();
     }
 }
 
 /// What has to be written so that a transaction is safe.
-pub struct Work {
-    place: Place,
+pub struct Work<H: Host> {
+    place: Place<H>,
     superblock_place: u32,
     superblock: Option<Vec<u8>>,
     sequence: u32,
     /// What has to leave the journal first.
-    logged: Option<Arc<Blocks>>,
-    transaction: Option<Arc<Transaction>>,
+    logged: Option<Arc<Blocks<H::Page>>>,
+    transaction: Option<Arc<Transaction<H::Page>>>,
     /// Where the transaction goes. Empty if it is larger than the journal.
     blocks: Vec<u32>,
 }
 
-impl Work {
+impl<H: Host> Work<H> {
     /// Needs no lock, because nothing of this changes.
-    pub fn run(&self) -> FsResult<()> {
+    pub fn run(&self) -> Result<()> {
         let mut writer = Writer::new(&self.place)?;
         if let Some(logged) = &self.logged {
             writer.write_all(logged)?;
@@ -569,7 +589,7 @@ impl Work {
         self.place.flush()?;
         let mut data = buffer(self.place.block_size)?;
         self.put_header(&mut data, COMMIT);
-        let now = super::now();
+        let now = H::now();
         data[48..56].copy_from_slice(&(now / super::NANOS).to_be_bytes());
         put_be_u32(&mut data, 56, (now % super::NANOS) as u32);
         self.place.write(commit, &data)?;
@@ -584,10 +604,10 @@ impl Work {
     }
 
     /// Writes blocks to the journal, and returns where the last block of all belongs.
-    fn log(&self, writer: &mut Writer, metadata: &Blocks) -> FsResult<u32> {
+    fn log(&self, writer: &mut Writer<H>, metadata: &Blocks<H::Page>) -> Result<u32> {
         let size = self.place.block_size;
         let mut places = self.blocks.iter().copied();
-        let mut next = || places.next().ok_or(VfsError::Io);
+        let mut next = || places.next().ok_or(Error::Disk);
         let mut left = metadata.0.len();
         let mut entries = metadata.0.iter();
         let mut data = buffer(size)?;
@@ -627,17 +647,17 @@ impl Work {
 }
 
 /// Writes blocks that follow each other at once.
-struct Writer<'a> {
-    place: &'a Place,
+struct Writer<'a, H: Host> {
+    place: &'a Place<H>,
     data: Vec<u8>,
     first: u32,
 }
 
-impl<'a> Writer<'a> {
-    fn new(place: &'a Place) -> FsResult<Self> {
+impl<'a, H: Host> Writer<'a, H> {
+    fn new(place: &'a Place<H>) -> Result<Self> {
         let mut data = Vec::new();
         data.try_reserve_exact(MAX_WRITE)
-            .map_err(|_| VfsError::OutOfMemory)?;
+            .map_err(|_| Error::NoMemory)?;
         Ok(Self {
             place,
             data,
@@ -645,7 +665,7 @@ impl<'a> Writer<'a> {
         })
     }
 
-    fn write(&mut self, block: u32, fill: impl FnOnce(&mut [u8])) -> FsResult<()> {
+    fn write(&mut self, block: u32, fill: impl FnOnce(&mut [u8])) -> Result<()> {
         let size = self.place.block_size;
         if self.first as usize + self.data.len() / size != block as usize
             || self.data.len() + size > MAX_WRITE
@@ -661,14 +681,14 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn write_all(&mut self, blocks: &Blocks) -> FsResult<()> {
+    fn write_all(&mut self, blocks: &Blocks<H::Page>) -> Result<()> {
         for (block, page) in &blocks.0 {
             self.write(*block, |output| page.read(0, output))?;
         }
         self.finish()
     }
 
-    fn finish(&mut self) -> FsResult<()> {
+    fn finish(&mut self) -> Result<()> {
         if !self.data.is_empty() {
             self.place.write(self.first, &self.data)?;
             self.data.clear();
@@ -677,20 +697,18 @@ impl<'a> Writer<'a> {
     }
 }
 
-impl Place {
-    pub fn read(&self, first: u32, output: &mut [u8]) -> FsResult<()> {
-        let result = self.disk.read_sectors(self.sector(first), output);
-        result.map_err(|_| VfsError::Io)
+impl<H: Host> Place<H> {
+    pub fn read(&self, first: u32, output: &mut [u8]) -> Result<()> {
+        self.disk.read(self.sector(first), output)
     }
 
     /// `input` must be kernel memory: a disk controller reads it.
-    pub fn write(&self, first: u32, input: &[u8]) -> FsResult<()> {
-        let result = self.disk.write_sectors(self.sector(first), input);
-        result.map_err(failed)
+    pub fn write(&self, first: u32, input: &[u8]) -> Result<()> {
+        self.disk.write(self.sector(first), input)
     }
 
-    pub fn flush(&self) -> FsResult<()> {
-        self.disk.flush().map_err(|_| VfsError::Io)
+    pub fn flush(&self) -> Result<()> {
+        self.disk.flush()
     }
 
     fn sector(&self, block: u32) -> u64 {
@@ -718,7 +736,7 @@ fn tags(data: &[u8]) -> impl Iterator<Item = (u32, u32)> {
     })
 }
 
-fn starts_with_magic(page: &Page) -> bool {
+fn starts_with_magic(page: &impl Page) -> bool {
     let mut start = [0; 4];
     page.read(0, &mut start);
     start == MAGIC.to_be_bytes()

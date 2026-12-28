@@ -28,6 +28,8 @@ pub enum Rank {
     /// Making room when memory is short.
     Shortage,
     FileSystem,
+    /// A pipe or a pseudoterminal.
+    Stream,
     /// A volume that has to change something inside while programs only look at it.
     Volume,
     AddressSpace,

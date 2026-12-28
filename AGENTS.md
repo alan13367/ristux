@@ -62,7 +62,8 @@ before you change it:
 | Path | Contents |
 | --- | --- |
 | `kernel/` | The kernel, one crate; it starts in `kernel/boot/` and `kernel/src/main.rs` |
-| `terminal/`, `keyboard/`, `fat/`, `foreign/`, `monitor/`, `wireless/` | `no_std` crates that the kernel shares with programs |
+| `ext2/`, `net/` | The file system and the network protocols, as `no_std` crates that only the kernel uses, so that tests run on the host |
+| `terminal/`, `keyboard/`, `fat/`, `foreign/`, `monitor/`, `partitions/`, `wireless/` | `no_std` crates that the kernel shares with programs |
 | `programs/` | Shell, commands, services, desktop, installer |
 | `userland/` | `init`, system tools, the linker, and the `*_check` programs, for `x86_64-unknown-none` |
 | `toolchain/` | Changes to `std`, `libc`, and Cargo, and `ports/` |
@@ -79,18 +80,21 @@ scripts/unit_tests.py [NAME...]        # on this computer
 scripts/quick_fixture.sh NAME          # one scenario in QEMU; builds first
 scripts/check_all.sh [-j N] [NAME...]  # several at a time, or all
 scripts/smoke_test.sh                  # those for every change
+scripts/lint.sh                        # Clippy, for mistakes; its first lines say what it needs
 ```
 
 The kernel has no `cargo test`. The scenarios type into a virtual machine and look for lines in its serial log
-(`build/checks/` with `check_all.sh`). Run those of what you have changed:
+(`build/checks/` with `check_all.sh`). They use a stricter kernel (`KERNEL_PROFILE=checked`), which stops when a
+number wraps around. GitHub runs the unit tests and Clippy. Run those of what you have changed:
 
 | Changed | Scenarios and other tests |
 | --- | --- |
 | Processes, signals, scheduler | `processes`, `ipc`, `tracing` |
 | Memory of programs, or of the kernel | `memory`, `load` |
 | Files, paths, permissions | `files`, `permissions`, `sandboxes` |
-| `ext2`, the journal, a disk driver | `disks`, `sd-cards`, `scripts/power_cuts.py` (needs `e2fsprogs`) |
+| `ext2/`, a disk driver | `unit_tests.py programs`, `disks`, `sd-cards`, `scripts/power_cuts.py` (needs `e2fsprogs`) |
 | `fat/`, `foreign/`, `volumes` | `volumes`, `automount` |
+| `partitions/`, `disk_install` | `unit_tests.py partitions setup`, `volumes`, `install` |
 | Sandboxes, `seccomp`, `linux`, `bwrap` | `sandboxes`, `portal` |
 | Sockets, `epoll`, timers | `ipc`, `network` |
 | Network, firewall, network cards | `network`, `firewall`, `cards` |
@@ -102,7 +106,7 @@ The kernel has no `cargo test`. The scenarios type into a virtual machine and lo
 | Sound, urgent threads | `sound`, `music` |
 | Console, screen, power | `terminals`, `screen`, `display`, `sizes`, `poweroff-button` |
 | Encryption, `aes.rs`, `unlock`, `programs/luks` | `encryption`, `scripts/check_install.py uefi-encrypted` |
-| `init`, installer, `disk_install`, `firmware.rs` | `install` |
+| `init`, installer, `firmware.rs` | `install` |
 | `pkg`, `init`, `rootfs/grub.cfg`, where files are | `pkg`, `make check-updates` |
 | `systemctl`, `cron`, `timedatectl` | `services`, `cron`, `clock` |
 | `su`, `sudo`, `request` | `accounts`, `requests` |
@@ -148,7 +152,8 @@ The kernel has no `cargo test`. The scenarios type into a virtual machine and lo
 
 - Reach the memory of programs only through `memory::uaccess`, and never with a lock held.
 - Numbers of programs can be huge, and sums wrap around silently in the release build: use `checked_add` or
-  `saturating_add`. One that is used as an index needs `speculation::limit`.
+  `saturating_add`, or `wrapping_add` where that is right. One that is used as an index needs `speculation::limit`.
+- Each `unsafe` block says why it is right, in a comment with `SAFETY:` above it. `scripts/lint.sh` looks for them.
 - What can be large belongs in a `memory::page::Page`, not on the heap, which ends below 4 GiB.
 - After removing or restricting pages of a program, call `flush_others` before the memory is used again.
 - Never give a device the address of something on the stack.
@@ -162,7 +167,8 @@ The kernel has no `cargo test`. The scenarios type into a virtual machine and lo
 - Use the methods of `Vfs` (`lookup`, `make`, `remove_name`, `move_name`, `put_mode`, ...) instead of those of
   a volume, and call `own` before changing a file that was found by a path. Layers depend on both.
 - Only `fs/vfs/contents.rs` calls `read`, `write`, and `set_size` of a volume.
-- `with_vfs` has the file system alone, and `look` shares it, for what changes nothing. A new case in
+- `with_vfs` has the file system alone, and `look` shares it, for what changes nothing. Pipes, sockets, and
+  terminals need neither (`fs/vfs/streams.rs`). A new case in
   `fs/vfs/shared.rs` must do the same as the method for the whole lock.
 - What one call changes on a volume happens with the file system locked once, through `saving::with_space` or
   `change_names`. Contents go through `put_blocks` as such, and everything else as metadata.
@@ -179,6 +185,7 @@ The kernel has no `cargo test`. The scenarios type into a virtual machine and lo
   notifies or wakes. Old devices have no MSI, so everything has to work without interrupts, too.
 - The USB thread for events must never wait: what has to, belongs in `Attached::tend`. Expect `Error::Gone`
   everywhere.
+- Each part of the network has a lock of its own. `net/mod.rs` has their order.
 - Drivers only pass frames on, and never invent answers.
 - Everything has to work for IPv4 and IPv6. An address such as `fe80::1` carries the number of its card inside
   of the kernel: `on_card` when it comes in, `outside` when it leaves.
@@ -187,6 +194,7 @@ The kernel has no `cargo test`. The scenarios type into a virtual machine and lo
 
 - A new system call needs a line in the table of `docs/abi.md`, which `sys_check` compares with the kernel, and
   a name in `programs/src/bin/strace/calls.rs`.
+- What reads data of strangers gets a user without rights ([docs/services.md](docs/services.md#rights)).
 - A program that runs in the background gets a unit in `rootfs/share/systemd/`. `init` starts nothing else.
 - Programs must never write to `/bin`, `/lib`, or `/usr`, which are links into `/system/VERSION`, nor write down
   paths with the version. What changes goes to `/etc` or `/var`.

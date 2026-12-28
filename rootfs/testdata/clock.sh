@@ -68,6 +68,12 @@ wall = lambda: time.time() - time.clock_gettime(time.CLOCK_MONOTONIC) - float(op
 first = wall(); time.sleep(4); second = wall()
 print(first < 0.1, 0.001 < second - first < 0.004)')" "True True"
 
+# Only a process without rights talks to servers
+echo "0 silent" > ahead
+ask; until_has "who asks" "timesync" sh -c "ps -eo user,args | grep -e '--as[k]'"
+is "who sets the clock" "$(ps -eo user,args | grep -c -e '^root .*--servic[e]')" 1
+echo 0 > ahead
+
 # Answers that do not count
 date -s '2031-05-06 07:08:09' > /dev/null
 for way in forged busy silent; do

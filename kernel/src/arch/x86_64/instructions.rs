@@ -2,6 +2,7 @@ use core::arch::asm;
 
 #[inline(always)]
 pub fn halt() {
+    // SAFETY: it only waits.
     unsafe {
         asm!("hlt", options(nomem, nostack, preserves_flags));
     }
@@ -9,6 +10,7 @@ pub fn halt() {
 
 #[inline(always)]
 pub fn halt_until_interrupt() {
+    // SAFETY: the kernel is ready for interrupts wherever it waits.
     unsafe {
         asm!("sti; hlt; cli", options(nomem, nostack));
     }
@@ -16,6 +18,7 @@ pub fn halt_until_interrupt() {
 
 #[inline(always)]
 pub fn disable_interrupts() {
+    // SAFETY: interrupts only come later.
     unsafe {
         asm!("cli", options(nomem, nostack, preserves_flags));
     }
@@ -23,6 +26,7 @@ pub fn disable_interrupts() {
 
 #[inline(always)]
 pub fn enable_interrupts() {
+    // SAFETY: the callers are ready for them, and hold no spin lock.
     unsafe {
         asm!("sti", options(nomem, nostack, preserves_flags));
     }
@@ -31,6 +35,7 @@ pub fn enable_interrupts() {
 #[inline(always)]
 pub fn interrupts_enabled() -> bool {
     let flags: u64;
+    // SAFETY: it uses the stack only for a moment.
     unsafe {
         asm!("pushfq; pop {}", out(reg) flags, options(nomem, preserves_flags));
     }

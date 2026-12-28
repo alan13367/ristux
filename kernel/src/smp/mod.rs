@@ -200,6 +200,7 @@ fn install_ap_trampoline() -> bool {
         return false;
     }
 
+    // SAFETY: this page is reserved, and the program for other CPUs fits into it.
     unsafe {
         ptr::copy_nonoverlapping(start, AP_TRAMPOLINE_BASE as *mut u8, size);
         ptr::write_bytes((AP_TRAMPOLINE_BASE + size) as *mut u8, 0, FRAME_SIZE - size);
@@ -247,6 +248,7 @@ fn read_bytes<const N: usize>(addr: usize, len: usize) -> [u8; N] {
 }
 
 fn read_u8(addr: usize) -> u8 {
+    // SAFETY: the callers only look into tables of the firmware, which are mapped.
     unsafe { ptr::read_volatile(addr as *const u8) }
 }
 

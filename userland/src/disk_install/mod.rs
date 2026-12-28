@@ -18,6 +18,10 @@ use core::ops::Range;
 
 pub mod ext2;
 mod gpt;
+// Not the crate, because `build_vm_disk` is compiled without Cargo.
+#[path = "../../../partitions/src/table.rs"]
+#[allow(dead_code)]
+mod table;
 
 pub const SECTOR: u64 = 512;
 /// Partitions start at multiples of 1 MiB, which suits every kind of disk.
@@ -130,7 +134,9 @@ fn copy_root(
 pub const TABLE_BYTES: usize = (gpt::PRIMARY_SECTORS * SECTOR) as usize;
 
 fn id(random: &[u8; RANDOM_BYTES], index: usize) -> gpt::Guid {
-    gpt::random_guid(&random[index * 16..][..16])
+    let mut id = [0; 16];
+    id.copy_from_slice(&random[index * 16..][..16]);
+    gpt::random_guid(id)
 }
 
 fn partitions(
@@ -151,7 +157,7 @@ fn partitions(
     if is_encrypted {
         root_start += BOOT_BYTES / SECTOR;
         all.push(gpt::Partition {
-            kind: gpt::LINUX_DATA,
+            kind: gpt::LINUX,
             id: id(random, 5),
             first: boot_start,
             end: root_start,
@@ -160,8 +166,8 @@ fn partitions(
     }
     all.push(gpt::Partition {
         kind: match is_encrypted {
-            true => gpt::ENCRYPTED,
-            false => gpt::LINUX_DATA,
+            true => gpt::LINUX_ENCRYPTED,
+            false => gpt::LINUX,
         },
         id: id(random, 3),
         first: root_start,

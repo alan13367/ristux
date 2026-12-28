@@ -6,7 +6,9 @@ use core::cmp::Reverse;
 use super::{
     EthernetFrame, MacAddr,
     address::{Block, IpAddr, Ipv4Addr, Ipv6Addr, prefix_of},
-    counters, dhcp,
+    counters,
+    datagram::About,
+    dhcp,
     discovery::{self, Message, RouterMessage},
     interface::{Claim, FOREVER, Interface, Origin, Own},
     packet::{Content, MAX_PACKET, Packet, SMALLEST_MTU, header_len},
@@ -197,11 +199,23 @@ pub struct Way {
     pub source: Option<IpAddr>,
 }
 
+/// A packet that has arrived, and what the cards know about it.
+pub struct Arrival {
+    pub packet: Packet,
+    /// The number of the card, or nothing for a packet from this computer.
+    pub card: Option<u16>,
+    pub about: About,
+    /// Whether it is for this computer alone.
+    pub is_own: bool,
+}
+
 pub struct Links {
     list: Vec<Link>,
     pub routes: Routes,
     /// Packets from this computer to itself.
     looped: VecDeque<Packet>,
+    /// Whether somebody has taken one of these, and is not done with it.
+    is_looping: bool,
     /// Where packets could not be delivered to.
     unreachable: Vec<IpAddr>,
     /// Ways on which only smaller packets fit, and until when that counts.
@@ -218,6 +232,7 @@ impl Links {
             list: Vec::new(),
             routes: Routes::new(),
             looped: VecDeque::new(),
+            is_looping: false,
             unreachable: Vec::new(),
             narrow: Vec::new(),
             turn: 0,
@@ -482,9 +497,16 @@ impl Links {
         self.list.iter_mut()
     }
 
-    /// The card at a position, which `receive` has returned.
+    /// The card at a position.
     pub fn at(&mut self, index: usize) -> &mut Link {
         &mut self.list[index]
+    }
+
+    /// The name of the card with a number.
+    pub fn name_of(&self, number: u16) -> Option<String> {
+        let mut links = self.list.iter();
+        let link = links.find(|link| link.interface.number() == number)?;
+        Some(link.name())
     }
 
     pub fn len(&self) -> usize {
@@ -612,6 +634,16 @@ impl Links {
         !self.looped.is_empty()
     }
 
+    /// Whether such packets still have to get to their sockets, also if somebody is about to do it.
+    pub fn is_looping(&self) -> bool {
+        self.is_looping || self.has_looped()
+    }
+
+    /// Everything that `receive` has returned is where it belongs.
+    pub fn note_handled(&mut self) {
+        self.is_looping = false;
+    }
+
     /// Addresses that did not answer since the last call.
     pub fn take_unreachable(&mut self) -> Vec<IpAddr> {
         for link in &mut self.list {
@@ -649,10 +681,60 @@ impl Links {
         }
     }
 
-    /// The next packet for this computer, and the position of the card that it came from.
-    /// There is none for a packet from this computer.
-    pub fn receive(&mut self, now: u64) -> Option<(Option<usize>, Packet)> {
+    /// Whether `take_unreachable` has something.
+    pub fn has_unreachable(&self) -> bool {
+        let mut links = self.list.iter();
+        !self.unreachable.is_empty() || links.any(|link| link.interface.has_unreachable())
+    }
+
+    /// Sends what did not fit into the cards before.
+    pub fn flush(&mut self) {
+        for link in &mut self.list {
+            link.interface.flush();
+        }
+    }
+
+    /// The next packets for this computer, up to a number.
+    pub fn receive_some(&mut self, most: usize, now: u64) -> Vec<Arrival> {
+        core::iter::from_fn(|| self.receive(now)).take(most).collect()
+    }
+
+    fn receive(&mut self, now: u64) -> Option<Arrival> {
+        let (index, packet) = self.next_packet(now)?;
+        let card = index.map(|index| self.list[index].interface.number());
+        Some(Arrival {
+            about: self.about(card, &packet),
+            is_own: self.is_own(packet.to),
+            card,
+            packet,
+        })
+    }
+
+    /// What programs can ask about a message besides its data.
+    fn about(&self, card: Option<u16>, packet: &Packet) -> About {
+        /// How programs call this computer itself.
+        const HERE: u16 = 1;
+        let answers_from = match packet.to {
+            IpAddr::V4(to) if !self.is_own(packet.to) => match self.source_for(packet.from) {
+                Some(IpAddr::V4(own)) => own,
+                _ => to,
+            },
+            IpAddr::V4(to) => to,
+            IpAddr::V6(_) => Ipv4Addr::NONE,
+        };
+        About {
+            to: packet.to,
+            answers_from,
+            card: card.unwrap_or(HERE),
+            hops: packet.hops,
+            class: packet.class,
+        }
+    }
+
+    /// The position of the card is missing for a packet from this computer.
+    fn next_packet(&mut self, now: u64) -> Option<(Option<usize>, Packet)> {
         if let Some(packet) = self.looped.pop_front() {
+            self.is_looping = true;
             return Some((None, packet));
         }
         let (count, turn) = (self.list.len(), self.turn);
@@ -792,6 +874,71 @@ impl Links {
         }
     }
 
+    /// Does for the cards and DHCP what is due without a packet.
+    pub fn check_cards(&mut self, now: u64) {
+        for index in 0..self.list.len() {
+            let link = &mut self.list[index];
+            let interface = &mut link.interface;
+            interface.check_time(now);
+            let has_link = interface.check_link() && link.is_automatic;
+            let mac = interface.mac();
+            let is_taken = || interface.end_probe();
+            let random = super::random_u32;
+            let actions = link.dhcp.step(now, has_link, mac, random, is_taken);
+            self.act(index, actions, now);
+        }
+    }
+
+    /// Handles a message of DHCP that has come through a card.
+    pub fn receive_dhcp(&mut self, number: u16, from: Ipv4Addr, payload: &[u8], now: u64) {
+        let mut links = self.list.iter();
+        let Some(index) = links.position(|link| link.interface.number() == number) else {
+            return;
+        };
+        let link = &mut self.list[index];
+        let mac = link.interface.mac();
+        let actions = link.dhcp.receive(from, payload, mac, now);
+        self.act(index, actions, now);
+    }
+
+    /// Does what the search for an address needs, for the card at a position.
+    fn act(&mut self, index: usize, actions: Vec<dhcp::Action>, now: u64) {
+        for action in actions {
+            match action {
+                dhcp::Action::Send(from, to, payload) => {
+                    let content = Content::Udp {
+                        from: dhcp::CLIENT_PORT,
+                        to: dhcp::SERVER_PORT,
+                        payload,
+                    };
+                    let (from, to) = (IpAddr::V4(from), IpAddr::V4(to));
+                    // Its way is not in the table yet, or not any more.
+                    let hop = match self.way(Some(from), to) {
+                        Some(way) if way.index == index => way.hop,
+                        _ => to,
+                    };
+                    let packet = Packet::new(from, to, content);
+                    self.list[index].interface.send(packet, hop, None, now);
+                }
+                dhcp::Action::Probe(ip) => self.list[index].interface.start_probe(ip),
+                dhcp::Action::Configure(settings) => {
+                    self.configure(index, settings);
+                    let name = self.list[index].name();
+                    match settings {
+                        Some(settings) => crate::serial_println!(
+                            "Network: this computer is {} on {}.",
+                            settings.ip,
+                            name
+                        ),
+                        None => {
+                            crate::serial_println!("Network: the address of {} has expired.", name)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Does for IPv6 and the routes what is due without a packet.
     pub fn check_time(&mut self, now: u64) {
         self.routes.check_time(now);
@@ -830,13 +977,18 @@ impl Links {
         }
     }
 
-    /// When `check_time` has something to do.
-    pub fn deadline(&self) -> Option<u64> {
+    /// When `check_time` or `check_cards` has something to do.
+    pub fn deadline(&self, now: u64) -> Option<u64> {
+        let cards = self
+            .list
+            .iter()
+            .flat_map(|link| [link.interface.deadline(now), link.dhcp.deadline()]);
         let searches = self.list.iter().filter_map(|link| {
             let is_due = link.search.questions_left > 0 && link.interface.link_local().is_some();
             is_due.then_some(link.search.next_at)
         });
-        searches.chain(self.routes.deadline()).min()
+        let all = cards.flatten().chain(searches);
+        all.chain(self.routes.deadline()).min()
     }
 }
 

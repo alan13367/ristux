@@ -7,6 +7,14 @@
 
 extern crate alloc;
 
+/// Writes a line into the journal, at once. `eprintln!` writes each part on its own, and those of other
+/// connections would come between them.
+macro_rules! log {
+    ($($text:tt)*) => {
+        crate::log_line(format!($($text)*))
+    };
+}
+
 mod authorized;
 mod monitor;
 mod password;
@@ -17,7 +25,7 @@ use std::{
     collections::HashMap,
     env,
     fs::File,
-    io::{self, PipeReader, Read},
+    io::{self, PipeReader, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -28,6 +36,12 @@ use std::{
 
 use ristux_ssh::relay::{IN, Polls};
 use settings::Settings;
+
+fn log_line(mut line: String) {
+    line.push('\n');
+    // Without a journal, there is nobody to tell.
+    let _ = io::stderr().write_all(line.as_bytes());
+}
 
 /// Connections from one address of those who have not said who they are yet.
 const MOST_STARTS_FROM_ONE: usize = 20;
@@ -103,7 +117,7 @@ impl Server {
             .filter(|start| start.from == household(from.ip()))
             .count();
         if self.starts.len() >= self.settings.most_starts || same >= MOST_STARTS_FROM_ONE {
-            eprintln!("drop connection from {from}: too many are waiting");
+            log!("drop connection from {from}: too many are waiting");
             return Ok(());
         }
         let (notice, theirs) = io::pipe()?;
@@ -147,7 +161,7 @@ impl Server {
                 match listener.accept() {
                     Ok((connection, from)) => {
                         if let Err(err) = self.accept(connection, from) {
-                            eprintln!(
+                            log!(
                                 "error: cannot serve {from}: {}",
                                 ristux_programs::describe(&err)
                             );
@@ -155,7 +169,7 @@ impl Server {
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
                     Err(err) => {
-                        eprintln!("error: accept: {}", ristux_programs::describe(&err));
+                        log!("error: accept: {}", ristux_programs::describe(&err));
                         std::thread::sleep(std::time::Duration::from_millis(100));
                     }
                 }
@@ -243,12 +257,12 @@ fn listen(settings: &Settings) -> Result<Vec<TcpListener>, String> {
         });
         match listener {
             Ok(listener) => {
-                eprintln!("Server listening on {} port {}.", place.ip(), place.port());
+                log!("Server listening on {} port {}.", place.ip(), place.port());
                 listeners.push(listener);
             }
             Err(err) => {
                 let why = ristux_programs::describe(&err);
-                eprintln!(
+                log!(
                     "error: Bind to port {} on {} failed: {why}.",
                     place.port(),
                     place.ip()
@@ -278,7 +292,7 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     warnings
         .iter()
-        .for_each(|warning| eprintln!("warning: {warning}"));
+        .for_each(|warning| log!("warning: {warning}"));
     let keys = monitor::load_host_keys(&settings)?;
     if options.only_tests {
         return Ok(());
@@ -332,7 +346,7 @@ fn main() -> ExitCode {
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("sshd: {err}");
+            log!("sshd: {err}");
             ExitCode::from(if err.starts_with("Privilege separation") {
                 78
             } else {

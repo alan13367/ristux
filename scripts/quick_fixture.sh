@@ -165,7 +165,7 @@ case "$SCENARIO" in
       "AP 1 entering scheduler idle loop"
       "Linux syscall ABI ready"
       "Ext2 mounted from /dev/vda as / with devfs, procfs, and tmpfs overlays\\."
-      "Networking self-test passed: DHCP, ARP, IPv6, ICMP, UDP, TCP with losses\\."
+      "Networking self-test passed: ARP, IPv6, ICMP, UDP, TCP with losses\\."
       "Framebuffer console self-test passed\\|No linear framebuffer; the console uses VGA text mode"
       "Console self-test passed\\."
       "Kernel self-test harness passed"
@@ -1341,7 +1341,7 @@ case "$SCENARIO" in
       # The access point ends the connection, and the program joins again.
       "ping -c 1 -W 1 10.9.8.9; echo sent away" "__expect sent away" "__wait 4" "__prompt"
       "dmesg | grep -c 'wifi: '; wifi | sed s/^/three:/" "__prompt"
-      "wifi leave; wifi | sed s/^/four:/; ip addr show wlan0" "__expect does not exist" "__prompt"
+      "su alice -c 'wifi leave'; wifi | sed s/^/four:/; ip addr show wlan0" "__expect does not exist" "__prompt"
       "echo | wifi join Refuses; echo refused: \$?" "__expect refused: 1" "__prompt"
       "echo long-enough | wifi join Locked; echo locked: \$?" "__expect locked: 1" "__prompt"
       "wifi join Nowhere < /dev/null; echo nowhere: \$?" "__expect nowhere: 1" "__prompt"
@@ -1349,6 +1349,8 @@ case "$SCENARIO" in
       "wifi on; wifi join 'Ristux test'" "__expect Joined Ristux test" "__prompt"
       "wifi | sed s/^/six:/" "__prompt"
       "ls -l /dev/wifi /etc/wifi.conf | sed s/^/ls:/" "__prompt"
+      # What strangers send is read by a process without rights.
+      "ps -eo user,args | grep 'wif[i] ' | sed 's/^/ps:/; s/  */ /'" "__prompt"
       "systemctl stop wifi; wifi_check" "__expect wifi_check: " "__prompt"
       "systemctl start wifi; wifi join 'Ristux test'" "__expect Joined Ristux test" "__prompt"
     )
@@ -1364,6 +1366,8 @@ case "$SCENARIO" in
       "^six:Joined Ristux test"
       "^ls:crw------- .*/dev/wifi"
       "^ls:-rw------- .*/etc/wifi.conf"
+      "^ps:wifi .*wifi serve"
+      "^ps:root .*wifi keep"
       "^wifi_check: [0-9]* passed, 0 failed$"
     )
     ;;
@@ -2150,8 +2154,9 @@ follow_log() {
   perl -MTime::HiRes=time,sleep -e '
     my ($log, $expected_panic, $mark, $needs_line, $seconds, $kind, $wanted) = @ARGV;
     my ($start, $changed, $last_size) = (time, time, -1);
-    # Key releases, and news about devices, can be logged after the prompt.
-    my $noise = qr/(?:keyboard scancode|Network:|USB |Disk ).*\n/;
+    # Key releases, and news about devices, can be logged after the prompt. So can the last words of programs
+    # whose desktop has ended.
+    my $noise = qr/(?:keyboard scancode|Network:|USB |Disk |Io error: Broken pipe).*\n/;
     while (1) {
       my $waited = time - $start;
       my $size = -s $log // 0;
@@ -2411,7 +2416,7 @@ check_log() {
 }
 
 if [[ "$REBUILD" != "0" || ! -f "$ISO_IMAGE" || ! -f "$DISK_IMAGE" ]]; then
-  make iso ISO_IMAGE="$ISO_IMAGE" DISK_IMAGE="$DISK_IMAGE"
+  make iso KERNEL_PROFILE=checked ISO_IMAGE="$ISO_IMAGE" DISK_IMAGE="$DISK_IMAGE"
 fi
 
 # Options for the kernel, for any scenario: a second ISO has them.

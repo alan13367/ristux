@@ -515,6 +515,56 @@ fn directories(checks: &mut Checks) {
     checks.is("links as before", stat(".").links as isize, before as isize);
 }
 
+/// Names in a directory with many blocks, while others come and go.
+fn large_directory(checks: &mut Checks) {
+    const COUNT: usize = 3000;
+    checks.is("mkdir", mkdir("large"), 0);
+    let name = |index: usize| format!("large/{index}-{}", "x".repeat(index % 40));
+    let make = |index: usize| try_open(&name(index), WRONLY | CREATE | EXCLUSIVE) == 0;
+    let count = |found: &dyn Fn(usize) -> bool, step| {
+        (0..COUNT).step_by(step).filter(|index| found(*index)).count() as isize
+    };
+    let all = COUNT as isize;
+    checks.is("make names", count(&make, 1), all);
+    checks.is("none twice", count(&make, 7), 0);
+    let numbers: BTreeSet<u64> = (0..COUNT).map(|index| stat(&name(index)).ino).collect();
+    checks.is("each is another file", numbers.len() as isize, all);
+
+    let delete = |index: usize| one(sys::unlink, &name(index)) == 0;
+    checks.is("delete some", count(&delete, 3), all / 3);
+    let is_right = |index: usize| {
+        let found = try_open(&name(index), RDONLY);
+        found == if index % 3 == 0 { ENOENT } else { 0 }
+    };
+    checks.is("only those are gone", count(&is_right, 1), all);
+    let size = stat("large").size;
+    checks.is("make them again", count(&make, 3), all / 3);
+    checks.is("in the same room", stat("large").size as isize, size as isize);
+
+    let rename = |index: usize| two(sys::rename, &name(index), &format!("large/new-{index}")) == 0;
+    checks.is("rename some", count(&rename, 5), all / 5);
+    let is_moved = |index: usize| {
+        let new = try_open(&format!("large/new-{index}"), RDONLY);
+        new == 0 && try_open(&name(index), RDONLY) == ENOENT
+    };
+    checks.is("found under the new names", count(&is_moved, 5), all / 5);
+    checks.is("onto another", two(sys::rename, &name(1), &name(2)), 0);
+    checks.is("the first is gone", try_open(&name(1), RDONLY), ENOENT);
+    checks.is("the second is there", try_open(&name(2), RDONLY), 0);
+    checks.is("a name that never was", try_open("large/never", RDONLY), ENOENT);
+
+    let names = list("large");
+    checks.is("list", names.len() as isize, all + 1);
+    for (name, _) in &names {
+        one(sys::unlink, &format!("large/{name}"));
+    }
+    checks.is("rmdir", one(sys::rmdir, "large"), 0);
+    // The next directory can get the same number, and has nothing of this one.
+    checks.is("make it again", mkdir("large"), 0);
+    checks.is("without old names", try_open(&name(4), RDONLY), ENOENT);
+    checks.is("rmdir again", one(sys::rmdir, "large"), 0);
+}
+
 /// The flags of `open` that say what may be opened. `short` is a link to `file`.
 fn check_open_flags(checks: &mut Checks) {
     const EBADF: isize = -9;
@@ -1251,6 +1301,7 @@ fn run_all() -> i32 {
             contents,
             descriptors,
             directories,
+            large_directory,
             names,
             times,
             locks,
@@ -1330,7 +1381,8 @@ fn save() -> i32 {
     } else {
         "fs_check: FAILED: save\n"
     });
-    for round in 0.. {
+    let mut round = 0;
+    loop {
         for index in 0..20 {
             let name = format!("/root/fs_power/{index}");
             let _ = create(&name, &vec![round as u8; 5000 * index]);
@@ -1338,8 +1390,8 @@ fn save() -> i32 {
                 let _ = one(sys::unlink, &name);
             }
         }
+        round += 1;
     }
-    i32::from(!ok)
 }
 
 fn verify() -> i32 {

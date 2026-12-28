@@ -2,8 +2,8 @@
 
 use alloc::vec::Vec;
 
-use crate::net::{
-    address::{IpAddr, Ipv4Addr},
+use crate::{
+    address::IpAddr,
     packet::content_checksum,
 };
 
@@ -222,38 +222,49 @@ impl Segment {
     }
 }
 
-pub fn self_test() -> bool {
-    let [from, to] = [15, 2].map(|number| IpAddr::V4(Ipv4Addr([10, 0, 2, number])));
-    let segment = Segment {
-        ack: Some(Seq(7)),
-        is_syn: true,
-        window: 0x1234,
-        max_size: Some(1460),
-        scale: Some(3),
-        can_select: true,
-        payload: Vec::from(*b"odd"),
-        ..Segment::new(49152, 80, Seq(u32::MAX))
-    };
-    let mut bytes = segment.to_bytes(from, to);
-    let is_same = Segment::parse(from, to, &bytes).as_ref() == Some(&segment);
-    bytes[30] ^= 1;
-    let notices = Segment::parse(from, to, &bytes).is_none();
-    // Options that are cut off or have no length must not confuse it.
-    let survives = [[2, 0, 5, 180], [3, 9, 1, 1], [1, 1, 1, 2]]
-        .iter()
-        .all(|options| {
-            let mut segment = Segment::new(1, 2, Seq(0));
-            segment.read_options(options);
-            segment.max_size.is_none() && segment.scale.is_none()
-        });
-    let wraps = Seq(5).since(Seq(u32::MAX)) == 6
-        && Seq(u32::MAX).since(Seq(5)) == 0
-        && Seq(1).later(Seq(u32::MAX)) == Seq(1);
-    let mut answer = Segment::new(1, 2, Seq(0));
-    answer.selected = [(Seq(5), Seq(7)); MAX_SELECTED].to_vec();
-    let bytes = answer.to_bytes(from, to);
-    let tells = bytes.len() == HEADER + 4 + 8 * MAX_SELECTED
-        && bytes[HEADER..HEADER + 12] == [1, 1, 5, 34, 0, 0, 0, 5, 0, 0, 0, 7]
-        && Segment::parse(from, to, &bytes).is_some_and(|segment| segment.payload.is_empty());
-    is_same && notices && survives && wraps && tells
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::address::Ipv4Addr;
+
+    fn self_test() -> bool {
+        let [from, to] = [15, 2].map(|number| IpAddr::V4(Ipv4Addr([10, 0, 2, number])));
+        let segment = Segment {
+            ack: Some(Seq(7)),
+            is_syn: true,
+            window: 0x1234,
+            max_size: Some(1460),
+            scale: Some(3),
+            can_select: true,
+            payload: Vec::from(*b"odd"),
+            ..Segment::new(49152, 80, Seq(u32::MAX))
+        };
+        let mut bytes = segment.to_bytes(from, to);
+        let is_same = Segment::parse(from, to, &bytes).as_ref() == Some(&segment);
+        bytes[30] ^= 1;
+        let notices = Segment::parse(from, to, &bytes).is_none();
+        // Options that are cut off or have no length must not confuse it.
+        let survives = [[2, 0, 5, 180], [3, 9, 1, 1], [1, 1, 1, 2]]
+            .iter()
+            .all(|options| {
+                let mut segment = Segment::new(1, 2, Seq(0));
+                segment.read_options(options);
+                segment.max_size.is_none() && segment.scale.is_none()
+            });
+        let wraps = Seq(5).since(Seq(u32::MAX)) == 6
+            && Seq(u32::MAX).since(Seq(5)) == 0
+            && Seq(1).later(Seq(u32::MAX)) == Seq(1);
+        let mut answer = Segment::new(1, 2, Seq(0));
+        answer.selected = [(Seq(5), Seq(7)); MAX_SELECTED].to_vec();
+        let bytes = answer.to_bytes(from, to);
+        let tells = bytes.len() == HEADER + 4 + 8 * MAX_SELECTED
+            && bytes[HEADER..HEADER + 12] == [1, 1, 5, 34, 0, 0, 0, 5, 0, 0, 0, 7]
+            && Segment::parse(from, to, &bytes).is_some_and(|segment| segment.payload.is_empty());
+        is_same && notices && survives && wraps && tells
+    }
+
+    #[test]
+    fn all_is_right() {
+        assert!(self_test());
+    }
 }

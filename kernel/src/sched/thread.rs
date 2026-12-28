@@ -156,6 +156,7 @@ impl fmt::Display for Thread {
 
 // SAFETY: only `context` has no lock, and only one CPU at a time uses it.
 unsafe impl Send for Thread {}
+// SAFETY: as above.
 unsafe impl Sync for Thread {}
 
 impl Thread {

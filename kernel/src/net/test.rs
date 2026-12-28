@@ -8,11 +8,10 @@ use super::{
     Card, EthernetFrame, MacAddr, Network,
     address::{self, IpAddr, Ipv4Addr, SocketAddress},
     datagram, dhcp, discovery,
-    firewall::{self, Plan},
+    firewall::Plan,
     links::Change,
     packet::{self, Content, Packet},
     socket::SocketError,
-    tcp::segment,
 };
 use crate::sync::spinlock::SpinLock;
 
@@ -73,12 +72,12 @@ fn address(number: u8) -> IpAddr {
 /// Adds a card with an address to a network, and returns its other end.
 fn plug_in(network: &mut Network, number: u8, settings: dhcp::Settings) -> Arc<SpinLock<Cable>> {
     let cable = Arc::new(SpinLock::new(Cable::default()));
-    network.links.add(Box::new(TestCard {
+    network.links.lock().add(Box::new(TestCard {
         mac: MacAddr([2, 0, 0, 0, 0, number]),
         cable: cable.clone(),
     }));
-    let index = network.links.len() - 1;
-    network.links.configure(index, Some(settings));
+    let index = network.links.lock().len() - 1;
+    network.links.lock().configure(index, Some(settings));
     cable
 }
 
@@ -157,9 +156,9 @@ impl Wire {
             }
         }
         for end in &mut self.ends {
-            end.links.at(0).interface.check_time(self.now);
-            end.links.check_time(self.now);
-            end.tcp.check_time(self.now);
+            end.links.lock().at(0).interface.check_time(self.now);
+            end.links.lock().check_time(self.now);
+            end.tcp.lock().check_time(self.now);
             end.run(self.now);
         }
     }
@@ -178,22 +177,22 @@ impl Wire {
 
     /// Connects the first end to a port of the second. Returns the sockets of both.
     fn connect(&mut self, port: u16) -> Option<(usize, usize)> {
-        let listener = self.ends[1].tcp.open(false, None).ok()?;
+        let listener = self.ends[1].tcp.lock().open(false, None).ok()?;
         let everywhere = SocketAddress::new(Ipv4Addr::NONE, port);
-        self.ends[1].tcp.bind(listener, everywhere).ok()?;
-        self.ends[1].tcp.listen(listener, 1).ok()?;
-        let client = self.ends[0].tcp.open(false, None).ok()?;
+        self.ends[1].tcp.lock().bind(listener, everywhere).ok()?;
+        self.ends[1].tcp.lock().listen(listener, 1).ok()?;
+        let client = self.ends[0].tcp.lock().open(false, None).ok()?;
         let to = SocketAddress::new(address(2), port);
         self.ends[0]
-            .tcp
+            .tcp.lock()
             .connect(client, address(1), to, 1460)
             .ok()?;
         let mut server = None;
         self.wait(60, |wire| {
-            server = server.or(wire.ends[1].tcp.accept(listener).ok());
-            server.is_some() && wire.ends[0].tcp.connected(client).is_ok()
+            server = server.or(wire.ends[1].tcp.lock().accept(listener).ok());
+            server.is_some() && wire.ends[0].tcp.lock().connected(client).is_ok()
         });
-        self.ends[1].tcp.close(listener, self.now);
+        self.ends[1].tcp.lock().close(listener, self.now);
         Some((client, server?))
     }
 }
@@ -215,7 +214,7 @@ fn transfer(trouble: Trouble) -> bool {
     let mut is_right = true;
     let is_complete = wire.wait(1200, |wire| {
         for side in [0, 1] {
-            let tcp = &mut wire.ends[side].tcp;
+            let tcp = &mut wire.ends[side].tcp.lock();
             let id = ids[side];
             let len = (AMOUNT - written[side]).min(50_000);
             if len > 0 {
@@ -246,11 +245,11 @@ fn transfer(trouble: Trouble) -> bool {
         has_ended == [true; 2]
     });
     for side in [0, 1] {
-        wire.ends[side].tcp.close(ids[side], wire.now);
+        wire.ends[side].tcp.lock().close(ids[side], wire.now);
     }
     // After a while nothing is left of the connection.
     let is_forgotten = wire.wait(1200, |wire| {
-        wire.ends.iter().all(|end| end.tcp.count() == 0)
+        wire.ends.iter().all(|end| end.tcp.lock().count() == 0)
     });
     is_right && is_complete && read == [AMOUNT; 2] && is_forgotten
 }
@@ -259,14 +258,14 @@ fn transfer(trouble: Trouble) -> bool {
 fn refusals() -> bool {
     let mut wire = Wire::new(Trouble::default());
     let mut result = |to: SocketAddress| {
-        let id = wire.ends[0].tcp.open(false, None).ok()?;
-        wire.ends[0].tcp.connect(id, address(1), to, 1460).ok()?;
+        let id = wire.ends[0].tcp.lock().open(false, None).ok()?;
+        wire.ends[0].tcp.lock().connect(id, address(1), to, 1460).ok()?;
         let mut result = Err(SocketError::WouldBlock);
         wire.wait(200, |wire| {
-            result = wire.ends[0].tcp.connected(id);
+            result = wire.ends[0].tcp.lock().connected(id);
             result != Err(SocketError::WouldBlock)
         });
-        wire.ends[0].tcp.close(id, wire.now);
+        wire.ends[0].tcp.lock().close(id, wire.now);
         Some((result, wire.now))
     };
     let start = 1000;
@@ -283,15 +282,15 @@ fn protection() -> bool {
     let Some(plan) = Plan::parse("default deny\nallow tcp 80\nreject tcp 81") else {
         return false;
     };
-    wire.ends[1].firewall.change(plan);
+    wire.ends[1].firewall.lock().change(plan);
     let is_let_in = wire.connect(80).is_some();
     let mut result = |port| {
         let to = SocketAddress::new(address(2), port);
-        let id = wire.ends[0].tcp.open(false, None).ok()?;
-        wire.ends[0].tcp.connect(id, address(1), to, 1460).ok()?;
+        let id = wire.ends[0].tcp.lock().open(false, None).ok()?;
+        wire.ends[0].tcp.lock().connect(id, address(1), to, 1460).ok()?;
         let mut result = Err(SocketError::WouldBlock);
         wire.wait(10, |wire| {
-            result = wire.ends[0].tcp.connected(id);
+            result = wire.ends[0].tcp.lock().connected(id);
             result != Err(SocketError::WouldBlock)
         });
         Some(result)
@@ -301,13 +300,13 @@ fn protection() -> bool {
     // What it begins itself works.
     wire.ends.swap(0, 1);
     wire.cables.swap(0, 1);
-    let Ok(id) = wire.ends[0].tcp.open(false, None) else {
+    let Ok(id) = wire.ends[0].tcp.lock().open(false, None) else {
         return false;
     };
     let to = SocketAddress::new(address(1), 9);
-    let has_begun = wire.ends[0].tcp.connect(id, address(2), to, 1460).is_ok();
+    let has_begun = wire.ends[0].tcp.lock().connect(id, address(2), to, 1460).is_ok();
     let is_answered = wire.wait(10, |wire| {
-        wire.ends[0].tcp.connected(id) == Err(SocketError::Refused)
+        wire.ends[0].tcp.lock().connected(id) == Err(SocketError::Refused)
     });
     is_let_in && hears_no && hears_nothing && has_begun && is_answered
 }
@@ -319,10 +318,10 @@ fn silence() -> bool {
         return false;
     };
     wire.trouble.lost = 1;
-    let has_written = wire.ends[0].tcp.write(client, b"anybody there?") == Ok(14);
+    let has_written = wire.ends[0].tcp.lock().write(client, b"anybody there?") == Ok(14);
     let mut result = Ok(0);
     wire.wait(3600, |wire| {
-        result = wire.ends[0].tcp.read(client, &mut [0; 8], false);
+        result = wire.ends[0].tcp.lock().read(client, &mut [0; 8], false);
         result != Err(SocketError::WouldBlock)
     });
     has_written && result == Err(SocketError::TimedOut)
@@ -332,7 +331,7 @@ fn silence() -> bool {
 fn packets() -> bool {
     let mut wire = Wire::new(Trouble::default());
     let ends = &mut wire.ends;
-    let Ok(ping) = ends[0].datagrams.open(datagram::Kind::RawIcmp, false, None) else {
+    let Ok(ping) = ends[0].datagrams.lock().open(datagram::Kind::RawIcmp, false, None) else {
         return false;
     };
     let mut request = Vec::from([8, 0, 0, 0, 0, 7, 0, 1]);
@@ -346,27 +345,27 @@ fn packets() -> bool {
         content,
     };
     ends[0]
-        .links
+        .links.lock()
         .send(packet(address(1), Content::Icmp(request)), 1000);
     let has_answer = wire.wait(1, |wire| {
         let answer =
             |message: &datagram::Message| message.from.ip == address(2) && message.payload[20] == 0;
-        wire.ends[0].datagrams.read(ping, false, answer) == Ok(true)
+        wire.ends[0].datagrams.lock().read(ping, false, answer) == Ok(true)
     });
     // One knows the address from the answer, and the other one from the request.
     let have_learned = wire
         .ends
         .iter_mut()
-        .all(|end| end.links.at(0).interface.neighbor_count() == 1);
+        .all(|end| end.links.lock().at(0).interface.neighbor_count() == 1);
 
     let local = SocketAddress::new(Ipv4Addr::NONE, 53);
     let Ok(server) = wire.ends[1]
-        .datagrams
+        .datagrams.lock()
         .open(datagram::Kind::Udp, false, None)
     else {
         return false;
     };
-    let has_port = wire.ends[1].datagrams.bind(server, local).is_ok();
+    let has_port = wire.ends[1].datagrams.lock().bind(server, local).is_ok();
     // Nobody outside can pretend to be this computer itself.
     let mut arrives = |from| {
         let content = Content::Udp {
@@ -374,10 +373,10 @@ fn packets() -> bool {
             to: 53,
             payload: Vec::from(*b"name?"),
         };
-        wire.ends[0].links.send(packet(from, content), 1000);
+        wire.ends[0].links.lock().send(packet(from, content), 1000);
         wire.wait(1, |wire| {
             let text = wire.ends[1]
-                .datagrams
+                .datagrams.lock()
                 .read(server, false, |message| message.payload == b"name?");
             text == Ok(true)
         })
@@ -403,11 +402,11 @@ fn routes() -> bool {
         ..settings(3)
     };
     let third = plug_in(&mut network, 3, far);
-    let names: Vec<_> = network.links.iter().map(|link| link.name()).collect();
+    let names: Vec<_> = network.links.lock().iter().map(|link| link.name()).collect();
     let near = address(50);
     let away = IpAddr::V4(Ipv4Addr([8, 8, 8, 8]));
     let far_ip = IpAddr::V4(far.ip);
-    let source = |network: &Network, to| network.links.source_for(to);
+    let source = |network: &Network, to| network.links.lock().source_for(to);
     let is_right = names == ["eth0", "eth1", "eth2"]
         && source(&network, near) == Some(address(1))
         && source(&network, away) == Some(address(1))
@@ -415,10 +414,10 @@ fn routes() -> bool {
         && source(&network, far_ip) == Some(far_ip)
         && [address(1), address(2), far_ip]
             .iter()
-            .all(|ip| network.links.is_own(*ip));
+            .all(|ip| network.links.lock().is_own(*ip));
 
     // An answer leaves through the card that has its address.
-    let mut leaves_through = |from, to| {
+    let leaves_through = |from, to| {
         let content = Content::Icmp(Vec::from([0; 8]));
         let packet = Packet {
             from,
@@ -427,7 +426,7 @@ fn routes() -> bool {
             class: 0,
             content,
         };
-        network.links.send(packet, 1000);
+        network.links.lock().send(packet, 1000);
         [&first, &second, &third].map(|cable| {
             let sent = core::mem::take(&mut cable.lock().sent);
             !sent.is_empty()
@@ -441,11 +440,11 @@ fn routes() -> bool {
 
     // Without its cable, a card is not used.
     first.lock().is_broken = true;
-    network.links.at(0).interface.check_link();
+    network.links.lock().at(0).interface.check_link();
     let has_moved =
         source(&network, near) == Some(address(2)) && source(&network, away) == Some(address(2));
     second.lock().is_broken = true;
-    network.links.at(1).interface.check_link();
+    network.links.lock().at(1).interface.check_link();
     let is_last_choice = source(&network, away) == Some(address(1));
     is_right && is_direct && has_moved && is_last_choice
 }
@@ -459,7 +458,7 @@ fn v6(number: u16) -> IpAddr {
 
 /// Whether a card has an address that is ready.
 fn has(network: &mut Network, ip: IpAddr) -> bool {
-    network.links.at(0).interface.has(ip)
+    network.links.lock().at(0).interface.has(ip)
 }
 
 /// Two computers find each other, notice when they want the same address, and send more than fits
@@ -468,7 +467,7 @@ fn neighbors_v6() -> bool {
     let mut wire = Wire::new(Trouble::default());
     for (end, number) in wire.ends.iter_mut().zip([1, 2]) {
         if end
-            .links
+            .links.lock()
             .change("eth0", Change::Add(v6(number), 64))
             .is_err()
         {
@@ -481,18 +480,18 @@ fn neighbors_v6() -> bool {
         has(&mut wire.ends[0], v6(1)) && has(&mut wire.ends[1], v6(2))
     });
     let is_added = wire.ends[1]
-        .links
+        .links.lock()
         .change("eth0", Change::Add(v6(1), 64))
         .is_ok();
     wire.wait(10, |_| false);
-    let has_local = wire.ends[0].links.at(0).interface.link_local().is_some();
+    let has_local = wire.ends[0].links.lock().at(0).interface.link_local().is_some();
     let is_refused = !has(&mut wire.ends[1], v6(1)) && has(&mut wire.ends[0], v6(1));
 
-    let Ok(server) = wire.ends[1].datagrams.open(datagram::Kind::Udp, true, None) else {
+    let Ok(server) = wire.ends[1].datagrams.lock().open(datagram::Kind::Udp, true, None) else {
         return false;
     };
     let place = SocketAddress::new(address::Ipv6Addr::NONE, 53);
-    let has_port = wire.ends[1].datagrams.bind(server, place).is_ok();
+    let has_port = wire.ends[1].datagrams.lock().bind(server, place).is_ok();
     let mut arrives = |from: IpAddr, to: IpAddr, len: usize| {
         let payload: Vec<u8> = (0..len).map(pattern).collect();
         let content = Content::Udp {
@@ -501,11 +500,11 @@ fn neighbors_v6() -> bool {
             payload: payload.clone(),
         };
         let now = wire.now;
-        wire.ends[0].links.send(Packet::new(from, to, content), now);
+        wire.ends[0].links.lock().send(Packet::new(from, to, content), now);
         wire.wait(2, |wire| {
             let is_same =
                 |message: &datagram::Message| message.payload == payload && message.from.ip == from;
-            wire.ends[1].datagrams.read(server, false, is_same) == Ok(true)
+            wire.ends[1].datagrams.lock().read(server, false, is_same) == Ok(true)
         })
     };
     let is_whole = [1, 1452, 1453, 9000, 65_507]
@@ -523,7 +522,7 @@ fn streams_v6() -> bool {
     let mut wire = Wire::new(Trouble::default());
     for (end, number) in wire.ends.iter_mut().zip([1, 2]) {
         if end
-            .links
+            .links.lock()
             .change("eth0", Change::Add(v6(number), 64))
             .is_err()
         {
@@ -534,21 +533,23 @@ fn streams_v6() -> bool {
         has(&mut wire.ends[0], v6(1)) && has(&mut wire.ends[1], v6(2))
     });
     let connect = |wire: &mut Wire, from: IpAddr, to: IpAddr, port: u16| {
-        let tcp = &mut wire.ends[1].tcp;
+        let mut tcp = wire.ends[1].tcp.lock();
         let listener = tcp.open(true, None).ok()?;
         tcp.bind(listener, SocketAddress::new(address::Ipv6Addr::NONE, port))
             .ok()?;
         tcp.listen(listener, 1).ok()?;
-        let tcp = &mut wire.ends[0].tcp;
+        drop(tcp);
+        let mut tcp = wire.ends[0].tcp.lock();
         let client = tcp.open(true, None).ok()?;
         tcp.connect(client, from, SocketAddress::new(to, port), 1440)
             .ok()?;
+        drop(tcp);
         let mut server = None;
         wire.wait(5, |wire| {
-            server = server.or(wire.ends[1].tcp.accept(listener).ok());
-            server.is_some() && wire.ends[0].tcp.connected(client).is_ok()
+            server = server.or(wire.ends[1].tcp.lock().accept(listener).ok());
+            server.is_some() && wire.ends[0].tcp.lock().connected(client).is_ok()
         });
-        wire.ends[1].tcp.close(listener, wire.now);
+        wire.ends[1].tcp.lock().close(listener, wire.now);
         Some((client, server?))
     };
     let old_kind = connect(&mut wire, address(1), address(2), 80);
@@ -556,7 +557,7 @@ fn streams_v6() -> bool {
         return false;
     };
     let data: Vec<u8> = (0..20_000).map(pattern).collect();
-    let is_written = wire.ends[0].tcp.write(client, &data) == Ok(data.len());
+    let is_written = wire.ends[0].tcp.lock().write(client, &data) == Ok(data.len());
     let now = wire.now;
     wire.ends[0].run(now);
     // The first segments are under way, and this router has thrown them away.
@@ -583,7 +584,7 @@ fn streams_v6() -> bool {
             largest = largest.max(frame.payload.len());
         }
         let mut buffer = [0; 4096];
-        while let Ok(count) = wire.ends[1].tcp.read(server, &mut buffer, false)
+        while let Ok(count) = wire.ends[1].tcp.lock().read(server, &mut buffer, false)
             && count > 0
         {
             got.extend_from_slice(&buffer[..count]);
@@ -596,7 +597,7 @@ fn streams_v6() -> bool {
 /// A router says which network this is, and another time that it is over.
 fn automatic_v6() -> bool {
     let mut wire = Wire::new(Trouble::default());
-    wire.ends[0].links.set_secret([7; 32]);
+    wire.ends[0].links.lock().set_secret([7; 32]);
     let router = |lifetime: u16, valid: u32| {
         let mut message = Vec::from([134, 0, 0, 0, 64, 0]);
         message.extend(lifetime.to_be_bytes());
@@ -633,7 +634,7 @@ fn automatic_v6() -> bool {
             });
         }
         wire.wait(5, |_| false);
-        let links = &wire.ends[0].links;
+        let links = &wire.ends[0].links.lock();
         let away = address::Ipv6Addr([0x26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
         (links.source_for(away.into()), links.way(None, away.into()))
     };
@@ -647,8 +648,8 @@ fn automatic_v6() -> bool {
         }
         .has(ip)
     };
-    let names = wire.ends[0].links.at(0).names().iter();
-    let has_names = names.map(|name| name.ip).eq([v6(0x53)]);
+    let names = wire.ends[0].links.lock().at(0).names().to_vec();
+    let has_names = names.iter().map(|name| name.ip).eq([v6(0x53)]);
     let is_through = way.is_some_and(|way| way.hop.outside() == own.into());
     let (after, _) = hear(&mut wire, discovery::HOPS, router(0, 86_400));
     nothing.is_none()
@@ -656,7 +657,7 @@ fn automatic_v6() -> bool {
         && is_through
         && has_names
         && after.is_none()
-        && wire.ends[0].links.at(0).names().is_empty()
+        && wire.ends[0].links.lock().at(0).names().is_empty()
         && source.is_some_and(|ip| has(&mut wire.ends[0], ip))
 }
 
@@ -667,16 +668,10 @@ pub fn run() {
         repeated: 40,
         delayed: 10,
     };
-    let checks: [(&str, fn() -> bool); 14] = [
-        ("addresses", address::self_test),
-        ("contents of packets", packet::self_test),
-        ("messages between neighbors", discovery::self_test),
-        ("segments", segment::self_test),
-        ("DHCP", dhcp::self_test),
+    let checks: [(&str, fn() -> bool); 8] = [
         ("packets", packets),
         ("several cards", routes),
         ("refused connections", refusals),
-        ("rules of the firewall", firewall::self_test),
         ("a firewall", protection),
         ("a silent end", silence),
         ("neighbors with IPv6", neighbors_v6),
@@ -688,5 +683,5 @@ pub fn run() {
     assert!(failed.is_empty(), "network tests failed: {failed:?}");
     assert!(transfer(perfect), "network test failed: a transfer");
     assert!(transfer(bad), "network test failed: a transfer with losses");
-    crate::println!("Networking self-test passed: DHCP, ARP, IPv6, ICMP, UDP, TCP with losses.");
+    crate::println!("Networking self-test passed: ARP, IPv6, ICMP, UDP, TCP with losses.");
 }

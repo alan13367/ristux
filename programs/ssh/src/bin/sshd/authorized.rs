@@ -133,7 +133,7 @@ pub fn find(settings: &Settings, account: &Account, key: &PublicKey) -> Option<R
         if settings.is_strict
             && let Err(why) = is_safe(&path, account)
         {
-            eprintln!("Authentication refused: {why}");
+            log!("Authentication refused: {why}");
             continue;
         }
         let mut text = Vec::new();

@@ -132,6 +132,7 @@ pub fn init_cpu(is_first: bool) {
         has_xsave || !uses_xsave,
         "a CPU cannot do what the first one can"
     );
+    // SAFETY: this only turns on what the CPU has, and no program runs on it yet.
     unsafe {
         let mut cr0: u64;
         asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
@@ -164,6 +165,7 @@ pub fn init_cpu(is_first: bool) {
 }
 
 pub fn initial_state() -> FpuState {
+    // SAFETY: it is written only once, before other CPUs start.
     unsafe { ptr::read_volatile(ptr::addr_of!(INITIAL_STATE)) }
 }
 

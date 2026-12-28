@@ -2,11 +2,11 @@
 //! UDP, or ICMP, with a few settings that only matter here.
 
 use super::{
-    ICMP_ECHO_REQUEST, ICMP_V6_ECHO_REQUEST, Network,
+    ICMP_ECHO_REQUEST, ICMP_V6_ECHO_REQUEST, NETWORK, Network,
     address::{IpAddr, SocketAddress},
     datagram::{self, About, Manner},
     packet::{Content, MAX_PACKET, Packet, UDP_HEADER, USUAL_HOPS, header_len, set_icmp_checksum},
-    with_network,
+    settle, with_network,
 };
 use crate::security::sandbox::{self, SandboxId};
 use crate::{
@@ -24,35 +24,7 @@ pub enum SocketType {
     RawIcmp,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SocketError {
-    Invalid,
-    OutOfMemory,
-    WouldBlock,
-    AddressInUse,
-    /// The address does not belong to this computer.
-    NotOwnAddress,
-    AlreadyConnected,
-    InProgress,
-    ConnectionReset,
-    TimedOut,
-    /// Nobody listens there.
-    Refused,
-    /// The other computer does not answer.
-    Unreachable,
-    /// This computer has no way to the address.
-    NoNetwork,
-    NotConnected,
-    /// The other end does not read any more.
-    Broken,
-    NoDestination,
-    TooLong,
-    NotSupported,
-    /// The other socket is of another type.
-    WrongType,
-    NotPermitted,
-    TooManyReferences,
-}
+pub use ristux_net::SocketError;
 
 type Result<T> = core::result::Result<T, SocketError>;
 
@@ -131,16 +103,16 @@ impl Socket {
     pub fn new(kind: SocketType, is_v6: bool, sandbox: Option<SandboxId>) -> Result<Self> {
         let (id, event) = with_network(|network, _| {
             if kind == SocketType::Stream {
-                let id = network.tcp.open(is_v6, sandbox)?;
-                return Ok((id, network.tcp.event(id)?));
+                let id = network.tcp.lock().open(is_v6, sandbox)?;
+                return Ok((id, network.tcp.lock().event(id)?));
             }
             let kind = match kind {
                 SocketType::Ping => datagram::Kind::Ping,
                 SocketType::RawIcmp => datagram::Kind::RawIcmp,
                 _ => datagram::Kind::Udp,
             };
-            let id = network.datagrams.open(kind, is_v6, sandbox)?;
-            Ok((id, network.datagrams.event(id)?))
+            let id = network.datagrams.lock().open(kind, is_v6, sandbox)?;
+            Ok((id, network.datagrams.lock().event(id)?))
         })?;
         Ok(Self {
             kind,
@@ -168,16 +140,16 @@ impl Socket {
 
     /// Whether addresses of IPv4 are not among them.
     pub fn is_v6_only(&self) -> bool {
-        with_network(|network, _| match self.is_stream() {
-            true => network.tcp.is_v6_only(self.id),
-            false => network.datagrams.is_v6_only(self.id),
-        })
+        match self.is_stream() {
+            true => NETWORK.tcp.lock().is_v6_only(self.id),
+            false => NETWORK.datagrams.lock().is_v6_only(self.id),
+        }
     }
 
     pub fn set_v6_only(&self, is_v6_only: bool) -> Result<()> {
         with_network(|network, _| match self.is_stream() {
-            true => network.tcp.set_v6_only(self.id, is_v6_only),
-            false => network.datagrams.set_v6_only(self.id, is_v6_only),
+            true => network.tcp.lock().set_v6_only(self.id, is_v6_only),
+            false => network.datagrams.lock().set_v6_only(self.id, is_v6_only),
         })
     }
 
@@ -204,13 +176,13 @@ impl Socket {
         }
         with_network(|network, _| {
             let ip = address.ip;
-            if !ip.is_unspecified() && !ip.is_broadcast() && !network.links.is_own(ip) {
+            if !ip.is_unspecified() && !ip.is_broadcast() && !network.links.lock().is_own(ip) {
                 return Err(SocketError::NotOwnAddress);
             }
             if self.is_stream() {
-                network.tcp.bind(self.id, address)
+                network.tcp.lock().bind(self.id, address)
             } else {
-                network.datagrams.bind(self.id, address)
+                network.datagrams.lock().bind(self.id, address)
             }
         })
     }
@@ -219,7 +191,7 @@ impl Socket {
         if !self.is_stream() {
             return Err(SocketError::NotSupported);
         }
-        with_network(|network, _| network.tcp.listen(self.id, backlog))
+        with_network(|network, _| network.tcp.lock().listen(self.id, backlog))
     }
 
     /// Forgets whom messages go to if nobody is named.
@@ -227,7 +199,7 @@ impl Socket {
         if self.is_stream() {
             return Err(SocketError::NotSupported);
         }
-        with_network(|network, _| network.datagrams.disconnect(self.id))
+        with_network(|network, _| network.datagrams.lock().disconnect(self.id))
     }
 
     /// Starts a connection, or tells how it goes: `WouldBlock` for one that was just
@@ -240,20 +212,20 @@ impl Socket {
         let is_connecting = self.options.lock().is_connecting;
         let result = with_network(|network, now| {
             network.check_reach(self.sandbox, to.ip)?;
-            let source = network.links.source_for(to.ip);
+            let source = network.links.lock().source_for(to.ip);
             let source = source.ok_or(SocketError::NoNetwork)?;
             if !self.is_stream() {
-                return network.datagrams.connect(self.id, source, to);
+                return network.datagrams.lock().connect(self.id, source, to);
             }
             if to.port == 0 || to.ip.is_broadcast() || to.ip.is_group() {
                 return Err(SocketError::Refused);
             }
             if !is_connecting {
                 let size = network.largest_payload(to.ip);
-                network.tcp.connect(self.id, source, to, size)?;
+                network.tcp.lock().connect(self.id, source, to, size)?;
             }
             network.run(now);
-            match network.tcp.connected(self.id) {
+            match network.tcp.lock().connected(self.id) {
                 Err(SocketError::WouldBlock) if is_connecting => Err(SocketError::InProgress),
                 result => result,
             }
@@ -274,8 +246,9 @@ impl Socket {
         }
         let (id, event) = with_network(|network, now| {
             network.run(now);
-            let id = network.tcp.accept(self.id)?;
-            Ok((id, network.tcp.event(id)?))
+            let mut tcp = network.tcp.lock();
+            let id = tcp.accept(self.id)?;
+            Ok((id, tcp.event(id)?))
         })?;
         let options = *self.options.lock();
         Ok(Self {
@@ -302,7 +275,7 @@ impl Socket {
             return Err(SocketError::Broken);
         }
         let result = with_network(|network, now| match self.kind {
-            SocketType::Stream => network.tcp.write(self.id, data),
+            SocketType::Stream => network.tcp.lock().write(self.id, data),
             kind => {
                 let place = (self.id, self.sandbox);
                 network.send_datagram(place, kind, to, data, manner, now)
@@ -328,8 +301,9 @@ impl Socket {
         let result = with_network(|network, now| {
             network.run(now);
             if self.is_stream() {
-                let peer = network.tcp.remote(self.id)?;
-                let len = network.tcp.read(self.id, output, peeks)?;
+                let mut tcp = network.tcp.lock();
+                let peer = tcp.remote(self.id)?;
+                let len = tcp.read(self.id, output, peeks)?;
                 return Ok(SocketRecv {
                     len,
                     full_len: len,
@@ -337,7 +311,7 @@ impl Socket {
                     about: None,
                 });
             }
-            network.datagrams.read(self.id, peeks, |message| {
+            network.datagrams.lock().read(self.id, peeks, |message| {
                 let len = message.payload.len().min(output.len());
                 output[..len].copy_from_slice(&message.payload[..len]);
                 SocketRecv {
@@ -360,13 +334,10 @@ impl Socket {
     }
 
     pub fn local(&self) -> SocketAddress {
-        let local = with_network(|network, _| {
-            if self.is_stream() {
-                network.tcp.local(self.id)
-            } else {
-                network.datagrams.local(self.id)
-            }
-        });
+        let local = match self.is_stream() {
+            true => NETWORK.tcp.lock().local(self.id),
+            false => NETWORK.datagrams.lock().local(self.id),
+        };
         local.unwrap_or(match self.is_v6 {
             true => SocketAddress::NONE_V6,
             false => SocketAddress::NONE,
@@ -374,42 +345,33 @@ impl Socket {
     }
 
     pub fn peer(&self) -> Option<SocketAddress> {
-        let remote = with_network(|network, _| {
-            if self.is_stream() {
-                network.tcp.remote(self.id)
-            } else {
-                network.datagrams.remote(self.id)
-            }
-        });
+        let remote = match self.is_stream() {
+            true => NETWORK.tcp.lock().remote(self.id),
+            false => NETWORK.datagrams.lock().remote(self.id),
+        };
         remote.ok().flatten()
     }
 
     pub fn is_listening(&self) -> bool {
-        self.is_stream() && with_network(|network, _| network.tcp.is_listening(self.id))
+        self.is_stream() && NETWORK.tcp.lock().is_listening(self.id)
     }
 
     /// What the next message has, or for a stream all that is there. A listener has none.
     pub fn readable_bytes(&self) -> Option<usize> {
-        with_network(|network, now| {
-            network.run(now);
-            if self.is_stream() {
-                network.tcp.readable_bytes(self.id)
-            } else {
-                Some(network.datagrams.readable_bytes(self.id))
-            }
-        })
+        settle(crate::time::uptime_millis());
+        match self.is_stream() {
+            true => NETWORK.tcp.lock().readable_bytes(self.id),
+            false => Some(NETWORK.datagrams.lock().readable_bytes(self.id)),
+        }
     }
 
     pub fn poll(&self) -> PollReady {
         let options = *self.options.lock();
-        let mut ready = with_network(|network, now| {
-            network.run(now);
-            if self.is_stream() {
-                network.tcp.poll(self.id)
-            } else {
-                network.datagrams.poll(self.id)
-            }
-        });
+        settle(crate::time::uptime_millis());
+        let mut ready = match self.is_stream() {
+            true => NETWORK.tcp.lock().poll(self.id),
+            false => NETWORK.datagrams.lock().poll(self.id),
+        };
         ready.read |= options.is_input_shut;
         ready.hangup |= options.is_input_shut && options.is_output_shut;
         ready
@@ -420,7 +382,7 @@ impl Socket {
             return Err(SocketError::NotConnected);
         }
         if output && self.is_stream() {
-            with_network(|network, _| network.tcp.finish(self.id))?;
+            with_network(|network, _| network.tcp.lock().finish(self.id))?;
         }
         {
             let mut options = self.options.lock();
@@ -437,21 +399,18 @@ impl Socket {
     pub fn set_shared(&self, can_share: bool) -> Result<()> {
         with_network(|network, _| {
             if self.is_stream() {
-                network.tcp.set_shared(self.id, can_share)
+                network.tcp.lock().set_shared(self.id, can_share)
             } else {
-                network.datagrams.set_shared(self.id, can_share)
+                network.datagrams.lock().set_shared(self.id, can_share)
             }
         })
     }
 
     pub fn is_shared(&self) -> Result<bool> {
-        with_network(|network, _| {
-            if self.is_stream() {
-                network.tcp.is_shared(self.id)
-            } else {
-                network.datagrams.is_shared(self.id)
-            }
-        })
+        match self.is_stream() {
+            true => NETWORK.tcp.lock().is_shared(self.id),
+            false => NETWORK.datagrams.lock().is_shared(self.id),
+        }
     }
 
     pub fn options(&self) -> Options {
@@ -467,21 +426,18 @@ impl Socket {
     pub fn set_team(&self, owner: Option<u32>) -> Result<()> {
         with_network(|network, _| {
             if self.is_stream() {
-                network.tcp.set_team(self.id, owner)
+                network.tcp.lock().set_team(self.id, owner)
             } else {
-                network.datagrams.set_team(self.id, owner)
+                network.datagrams.lock().set_team(self.id, owner)
             }
         })
     }
 
     pub fn has_team(&self) -> Result<bool> {
-        with_network(|network, _| {
-            if self.is_stream() {
-                network.tcp.has_team(self.id)
-            } else {
-                network.datagrams.has_team(self.id)
-            }
-        })
+        match self.is_stream() {
+            true => NETWORK.tcp.lock().has_team(self.id),
+            false => NETWORK.datagrams.lock().has_team(self.id),
+        }
     }
 
     /// How its messages are sent. Those of streams always go the usual way.
@@ -489,7 +445,7 @@ impl Socket {
         if self.is_stream() {
             return Manner::default();
         }
-        let manner = with_network(|network, _| network.datagrams.manner(self.id));
+        let manner = NETWORK.datagrams.lock().manner(self.id);
         manner.unwrap_or_default()
     }
 
@@ -497,7 +453,7 @@ impl Socket {
         if self.is_stream() {
             return Err(SocketError::NotSupported);
         }
-        with_network(|network, _| network.datagrams.change_manner(self.id, change))
+        with_network(|network, _| network.datagrams.lock().change_manner(self.id, change))
     }
 
     /// Makes a stream send small pieces at once.
@@ -505,14 +461,14 @@ impl Socket {
         if !self.is_stream() {
             return Err(SocketError::NotSupported);
         }
-        with_network(|network, _| network.tcp.set_prompt(self.id, is_prompt))
+        with_network(|network, _| network.tcp.lock().set_prompt(self.id, is_prompt))
     }
 
     pub fn is_prompt(&self) -> Result<bool> {
         if !self.is_stream() {
             return Err(SocketError::NotSupported);
         }
-        with_network(|network, _| network.tcp.is_prompt(self.id))
+        NETWORK.tcp.lock().is_prompt(self.id)
     }
 
     /// Time limits for receiving and sending, in milliseconds.
@@ -533,9 +489,9 @@ impl Socket {
     /// An error that nobody has heard of yet.
     pub fn take_error(&self) -> Option<SocketError> {
         if !self.is_stream() {
-            return with_network(|network, _| network.datagrams.take_error(self.id));
+            return with_network(|network, _| network.datagrams.lock().take_error(self.id));
         }
-        let error = with_network(|network, _| network.tcp.take_error(self.id));
+        let error = with_network(|network, _| network.tcp.lock().take_error(self.id));
         if error.is_some() {
             self.options.lock().is_connecting = false;
         }
@@ -548,11 +504,11 @@ impl Drop for Socket {
         with_network(|network, now| {
             if self.is_stream() {
                 if self.options.lock().linger == Some(0) {
-                    network.tcp.reset(self.id);
+                    network.tcp.lock().reset(self.id);
                 }
-                network.tcp.close(self.id, now);
+                network.tcp.lock().close(self.id, now);
             } else {
-                network.datagrams.close(self.id);
+                network.datagrams.lock().close(self.id);
             }
         });
     }
@@ -562,7 +518,7 @@ impl Network {
     /// A sandbox without a network only has this computer. Which of its sockets can be
     /// reached is decided where the packet arrives.
     fn check_reach(&self, sandbox: Option<SandboxId>, to: IpAddr) -> Result<()> {
-        let is_here = to.is_loopback() || self.links.is_own(to);
+        let is_here = to.is_loopback() || self.links.lock().is_own(to);
         if is_here || !sandbox::is_offline(sandbox) {
             Ok(())
         } else {
@@ -571,7 +527,7 @@ impl Network {
     }
 
     fn send_datagram(
-        &mut self,
+        &self,
         (id, sandbox): (usize, Option<SandboxId>),
         kind: SocketType,
         to: Option<SocketAddress>,
@@ -579,41 +535,48 @@ impl Network {
         manner: Manner,
         now: u64,
     ) -> Result<usize> {
-        if let Some(error) = self.datagrams.take_error(id) {
-            return Err(error);
-        }
-        let to = match to {
-            Some(to) => Some(to),
-            None => self.datagrams.remote(id)?,
+        let (mut to, usual, local) = {
+            let mut datagrams = self.datagrams.lock();
+            if let Some(error) = datagrams.take_error(id) {
+                return Err(error);
+            }
+            let to = match to {
+                Some(to) => Some(to),
+                None => datagrams.remote(id)?,
+            };
+            let to = to.ok_or(SocketError::NoDestination)?;
+            let usual = datagrams.manner(id)?;
+            datagrams.ensure_port(id)?;
+            (to, usual, datagrams.local(id)?)
         };
-        let mut to = to.ok_or(SocketError::NoDestination)?;
         if to.ip.is_unspecified() {
             to.ip = to.ip.loopback();
         }
-        self.check_reach(sandbox, to.ip)?;
-        let usual = self.datagrams.manner(id)?;
-        self.datagrams.ensure_port(id)?;
-        let local = self.datagrams.local(id)?;
         let card = manner.card.or(usual.card).filter(|_| to.ip.is_group());
         if let Some(card) = card {
             to.ip = to.ip.on_card(card);
         }
         let chosen = manner.from.or(usual.from);
         let chosen = chosen.or((!local.ip.is_unspecified()).then_some(local.ip));
-        let from = match chosen {
-            Some(from) if from.is_v6() != to.ip.is_v6() => return Err(SocketError::Invalid),
-            Some(from) if manner.from == Some(from) && !self.links.is_own(from) => {
-                return Err(SocketError::NotOwnAddress);
+        let (from, is_here, largest) = {
+            let links = self.links.lock();
+            let is_here = links.is_own(to.ip);
+            if !is_here && !to.ip.is_loopback() && sandbox::is_offline(sandbox) {
+                return Err(SocketError::NoNetwork);
             }
-            Some(from) => from,
-            None => {
-                let source = self.links.source_for(to.ip);
-                source.ok_or(SocketError::NoNetwork)?
+            let from = match chosen {
+                Some(from) if from.is_v6() != to.ip.is_v6() => return Err(SocketError::Invalid),
+                Some(from) if manner.from == Some(from) && !links.is_own(from) => {
+                    return Err(SocketError::NotOwnAddress);
+                }
+                Some(from) => from,
+                None => links.source_for(to.ip).ok_or(SocketError::NoNetwork)?,
+            };
+            if !is_here && links.way(Some(from), to.ip).is_none() {
+                return Err(SocketError::NoNetwork);
             }
+            (from, is_here, links.largest_content(to.ip))
         };
-        if !self.links.is_own(to.ip) && self.links.way(Some(from), to.ip).is_none() {
-            return Err(SocketError::NoNetwork);
-        }
         let header = if kind == SocketType::Datagram {
             UDP_HEADER
         } else {
@@ -660,7 +623,7 @@ impl Network {
             true => usual.group_hops.unwrap_or(1),
             false => usual.hops.unwrap_or(USUAL_HOPS),
         };
-        if usual.is_whole && header + data.len() > self.links.largest_content(to.ip) {
+        if usual.is_whole && header + data.len() > largest {
             return Err(SocketError::TooLong);
         }
         let packet = Packet {
@@ -668,10 +631,10 @@ impl Network {
             class: manner.class.or(usual.class).unwrap_or(0),
             ..Packet::new(from, to.ip, content)
         };
-        if matches!(packet.content, Content::Udp { .. }) && !self.links.is_own(to.ip) {
-            self.firewall.note_question(local.port, to, now);
+        if matches!(packet.content, Content::Udp { .. }) && !is_here {
+            self.firewall.lock().note_question(local.port, to, now);
         }
-        self.links.send(packet, now);
+        self.links.lock().send(packet, now);
         Ok(data.len())
     }
 }

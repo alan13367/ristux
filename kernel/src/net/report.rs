@@ -60,8 +60,8 @@ impl Card {
 }
 
 pub fn cards() -> Vec<Card> {
-    let network = NETWORK.lock();
-    let cards = network.links.iter().map(|link| Card {
+    let links = NETWORK.links.lock();
+    let cards = links.iter().map(|link| Card {
         name: link.name(),
         index: link.interface.number(),
         mac: link.interface.mac(),
@@ -84,15 +84,15 @@ fn addresses(link: &Link) -> Vec<Own> {
 
 /// All ways to other computers: those in the table, and those that follow from the addresses.
 pub fn all_routes() -> Vec<Route> {
-    let network = NETWORK.lock();
+    let links = NETWORK.links.lock();
     let on = |number: u16| {
-        let mut links = network.links.iter();
-        links.any(|link| link.interface.number() == number && link.interface.is_on())
+        let mut all = links.iter();
+        all.any(|link| link.interface.number() == number && link.interface.is_on())
     };
     // Those of cards that are off come back with them.
-    let routes = network.links.routes.iter().copied();
+    let routes = links.routes.iter().copied();
     let mut all: Vec<Route> = routes.filter(|route| on(route.card)).collect();
-    for link in network.links.iter().filter(|link| link.interface.is_on()) {
+    for link in links.iter().filter(|link| link.interface.is_on()) {
         for own in link.interface.addresses().iter() {
             let Some(to) = own.block().filter(|_| own.has_neighbors && own.is_ready()) else {
                 continue;
@@ -118,8 +118,8 @@ pub fn all_routes() -> Vec<Route> {
 
 /// The hardware addresses that this computer knows, with the number of the card.
 pub fn known_neighbors() -> Vec<(u16, IpAddr, MacAddr)> {
-    let network = NETWORK.lock();
-    let all = network.links.iter().flat_map(|link| {
+    let links = NETWORK.links.lock();
+    let all = links.iter().flat_map(|link| {
         let known = link.interface.known_neighbors().into_iter();
         known.map(|(ip, mac)| (link.interface.number(), ip, mac))
     });
@@ -131,16 +131,16 @@ pub fn describe() -> String {
     fn shown<T: fmt::Display>(value: Option<T>) -> String {
         value.map_or_else(|| String::from("none"), |value| format!("{value}"))
     }
-    let network = NETWORK.lock();
-    if network.links.len() == 0 {
+    let links = NETWORK.links.lock();
+    if links.len() == 0 {
         return String::from("Interface: none\nDHCP Status: no_card\n");
     }
     let mut parts = Vec::new();
-    for link in network.links.iter() {
+    for link in links.iter() {
         let interface = &link.interface;
         let first = interface.first_v4();
         let gateway = |is_v6: bool| {
-            let mut routes = network.links.routes.iter();
+            let mut routes = links.routes.iter();
             let route = routes.find(|route| {
                 route.card == interface.number()
                     && route.to.prefix == 0
@@ -192,10 +192,10 @@ pub fn resolver() -> String {
     const MOST: usize = 3;
     let mut servers: Vec<String> = Vec::new();
     {
-        let network = NETWORK.lock();
-        let mut links: Vec<_> = network.links.iter().collect();
-        links.sort_by_key(|link| !link.interface.is_up());
-        for link in links.iter().filter(|link| link.interface.is_on()) {
+        let links = NETWORK.links.lock();
+        let mut sorted: Vec<_> = links.iter().collect();
+        sorted.sort_by_key(|link| !link.interface.is_up());
+        for link in sorted.iter().filter(|link| link.interface.is_on()) {
             let mut names = link.names().to_vec();
             if names.iter().any(|name| name.origin == Origin::Manual) {
                 // Somebody here has decided it.
@@ -224,7 +224,7 @@ pub fn resolver() -> String {
 
 /// Both ends and the state of every TCP socket, for people.
 pub fn sockets() -> String {
-    let sockets = NETWORK.lock().tcp.list();
+    let sockets = NETWORK.tcp.lock().list();
     let mut text = String::from("local remote state\n");
     for (_, route, state) in sockets {
         let _ = writeln!(text, "{} {} {state}", route.local, route.remote);
@@ -236,7 +236,7 @@ pub fn neighbors() -> String {
     let mut text = String::from(
         "IP address       HW type     Flags       HW address            Mask     Device\n",
     );
-    for link in NETWORK.lock().links.iter() {
+    for link in NETWORK.links.lock().iter() {
         let known = link.interface.known_neighbors().into_iter();
         for (ip, mac) in known.filter(|(ip, _)| !ip.is_v6()) {
             let (ip, mac) = (format!("{ip}"), format!("{mac}"));
@@ -265,7 +265,7 @@ pub fn interfaces() -> String {
         );
     };
     line("lo", super::Traffic::default(), super::Traffic::default());
-    for link in NETWORK.lock().links.iter() {
+    for link in NETWORK.links.lock().iter() {
         line(&link.name(), link.interface.received, link.interface.sent);
     }
     text
@@ -427,10 +427,10 @@ pub fn unix() -> String {
 /// The sockets of IPv4, or those of IPv6, which can also have addresses of IPv4.
 pub fn tcp(is_v6: bool) -> String {
     let sockets: Vec<_> = {
-        let network = NETWORK.lock();
-        let sockets = network.tcp.list().into_iter();
+        let tcp = NETWORK.tcp.lock();
+        let sockets = tcp.list().into_iter();
         sockets
-            .filter(|(id, ..)| network.tcp.is_v6(*id) == is_v6)
+            .filter(|(id, ..)| tcp.is_v6(*id) == is_v6)
             .collect()
     };
     let sockets = sockets.into_iter().filter_map(|(id, route, state)| {
@@ -455,17 +455,17 @@ pub fn tcp(is_v6: bool) -> String {
 
 pub fn firewall() -> String {
     let now = crate::time::uptime_millis();
-    NETWORK.lock().firewall.describe(now)
+    NETWORK.firewall.lock().describe(now)
 }
 
 pub fn udp(is_v6: bool) -> String {
     const UNCONNECTED: u8 = 7;
     const CONNECTED: u8 = 1;
     let sockets: Vec<_> = {
-        let network = NETWORK.lock();
-        let sockets = network.datagrams.list().into_iter();
+        let datagrams = NETWORK.datagrams.lock();
+        let sockets = datagrams.list().into_iter();
         sockets
-            .filter(|(id, ..)| network.datagrams.is_v6(*id) == is_v6)
+            .filter(|(id, ..)| datagrams.is_v6(*id) == is_v6)
             .collect()
     };
     let sockets = sockets.into_iter().map(|(id, local, remote)| match remote {

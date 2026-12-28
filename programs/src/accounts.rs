@@ -65,6 +65,21 @@ impl Account {
             });
         }
     }
+
+    /// Makes this process run with the rights of this user, and no others of its groups. There is no way
+    /// back.
+    pub fn become_it(&self) -> io::Result<()> {
+        // SAFETY: These calls take no pointers that are used. The order matters.
+        let is_done = unsafe {
+            libc::setgroups(0, std::ptr::null()) == 0
+                && libc::setgid(self.group) == 0
+                && libc::setuid(self.user) == 0
+        };
+        match is_done {
+            true => Ok(()),
+            false => Err(io::Error::last_os_error()),
+        }
+    }
 }
 
 fn groups_in(text: &str, name: &str, own: u32) -> Vec<u32> {

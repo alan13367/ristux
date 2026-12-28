@@ -217,6 +217,7 @@ fn rdrand64() -> Option<u64> {
     for _ in 0..8 {
         let value: u64;
         let ok: u8;
+        // SAFETY: the CPU has this instruction.
         unsafe {
             asm!(
                 "rdrand {value}",
@@ -236,6 +237,7 @@ fn rdrand64() -> Option<u64> {
 fn rdtsc() -> u64 {
     let low: u32;
     let high: u32;
+    // SAFETY: every CPU with 64 bits has it.
     unsafe {
         asm!(
             "rdtsc",

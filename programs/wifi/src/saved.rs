@@ -103,7 +103,7 @@ impl Saved {
     }
 
     /// Lines that make no sense are left out.
-    fn parse(text: &str) -> Self {
+    pub fn parse(text: &str) -> Self {
         let mut saved = Self::default();
         for line in text.lines() {
             if line.trim() == "[network]" {
@@ -138,7 +138,7 @@ impl Saved {
         saved
     }
 
-    fn to_text(&self) -> String {
+    pub fn to_text(&self) -> String {
         let answer = |is_so| if is_so { "yes" } else { "no" };
         let mut text = String::from("# The networks that `wifi` knows. Keep this file secret.\n");
         text.push_str(&format!("on={}\n", answer(self.is_on)));

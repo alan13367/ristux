@@ -1,7 +1,8 @@
 //! `wifi serve`: has the radio, and joins networks for the people at the computer.
 //!
-//! What strangers send through the air is read here, and not in the kernel. `ristux-wifi` has the
-//! logic, and `docs/drivers.md` the design.
+//! What strangers send through the air is read here, and not in the kernel. So the service opens the
+//! radio and its socket as root, and then becomes a user without rights. `ristux-wifi` has the logic,
+//! and `docs/drivers.md` the design.
 
 use std::{
     fs::{self, File, OpenOptions, Permissions},
@@ -14,10 +15,11 @@ use std::{
         },
     },
     path::Path,
+    process::ExitCode,
     time::{Duration, Instant},
 };
 
-use ristux_programs::{describe, peer::Peer};
+use ristux_programs::{accounts::Account, describe, peer::Peer};
 use ristux_wifi::{
     ask::{Access, Entry, Refusal, SOCKET, Stage, Status},
     saved::{self, Saved, unescaped},
@@ -28,7 +30,10 @@ use ristux_wireless::{
     control::{Event, LONGEST},
 };
 
+use crate::keeper::Keeper;
+
 const DEVICE: &str = "/dev/wifi";
+const USER: &str = "wifi";
 const MOST_CLIENTS: usize = 64;
 /// The longest request.
 const MOST_INPUT: usize = 1024;
@@ -55,13 +60,19 @@ struct Client {
 struct Service {
     device: File,
     station: Station,
+    keeper: Keeper,
     clients: Vec<Client>,
     begin: Instant,
     /// What the watching programs know already.
     told: String,
 }
 
-pub fn run() -> io::Result<()> {
+pub fn run() -> io::Result<ExitCode> {
+    let Some(account) = Account::by_name(USER) else {
+        eprintln!("wifi: there is no user '{USER}', so there is no service");
+        // The unit says that this is not to be tried again.
+        return Ok(ExitCode::from(78));
+    };
     let mut options = OpenOptions::new();
     options.read(true).write(true).custom_flags(libc::O_NONBLOCK);
     let device = options.open(DEVICE)?;
@@ -74,10 +85,13 @@ pub fn run() -> io::Result<()> {
     listener.set_nonblocking(true)?;
     // Everybody may ask what is there.
     fs::set_permissions(SOCKET, Permissions::from_mode(0o666))?;
+    let keeper = Keeper::start()?;
+    account.become_it()?;
 
     let mut service = Service {
         device,
         station: Station::new(saved, random),
+        keeper,
         clients: Vec::new(),
         begin: Instant::now(),
         told: String::new(),
@@ -276,8 +290,8 @@ impl Service {
         Ok(("ok\n".to_owned(), Wish::Nothing))
     }
 
-    fn save(&self) {
-        if let Err(err) = self.station.saved.write(Path::new(saved::FILE)) {
+    fn save(&mut self) {
+        if let Err(err) = self.keeper.save(&self.station.saved) {
             eprintln!("wifi: {}: {}", saved::FILE, describe(&err));
         }
     }

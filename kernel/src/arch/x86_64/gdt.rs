@@ -87,6 +87,7 @@ pub fn init_ap(cpu_id: usize) {
 }
 
 fn init_cpu(cpu_id: usize) {
+    // SAFETY: each CPU changes only its own tables, before it uses them.
     unsafe {
         let tss = ptr::addr_of_mut!(CPU_TSS[cpu_id]);
         for index in 0..OWN_STACKS {

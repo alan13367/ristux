@@ -9,7 +9,7 @@ use alloc::{collections::VecDeque, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::segment::{MAX_SELECTED, Segment, Seq};
-use crate::net::{counters::TCP, socket::SocketError};
+use crate::{SocketError, counters::TCP};
 
 /// Most bytes that wait to be sent or acknowledged, and most that wait to be read. No more than this
 /// can be under way, so connections that could be faster with more get it, see `Room`.
@@ -515,7 +515,7 @@ impl Connection {
         if let Some((_, time)) = self.timed.take()
             && self.attempts == 0
         {
-            self.measure(now - time);
+            self.measure(now.saturating_sub(time));
         }
         self.acknowledged = self.first.after(1);
         self.next = self.acknowledged;
@@ -634,7 +634,8 @@ impl Connection {
             if let Some((end, time)) = self.timed
                 && !end.is_after(ack)
             {
-                self.measure(now - time);
+                // Another CPU can have looked at the clock a little later.
+                self.measure(now.saturating_sub(time));
                 self.timed = None;
             }
             // The program writes more than fits, and all of it is under way.

@@ -4,6 +4,7 @@
 #
 # Usage: scripts/check_all.sh [-j COUNT] [SCENARIO...]
 #
+# The kernel is the one that stops when a number overflows (KERNEL_PROFILE=checked in the Makefile).
 # The logs are in build/checks/. RISTUX_CHECK_REBUILD=0 takes the images as they are, and ISO_IMAGE
 # and DISK_IMAGE name others than those in build/.
 set -euo pipefail
@@ -22,14 +23,14 @@ count=$(at_once 2)
 while getopts "j:" option; do
   case "$option" in
     j) count="$OPTARG" ;;
-    *) sed -n '2,9s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,10s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
   esac
 done
 shift $((OPTIND - 1))
 [[ $# -gt 0 ]] || set -- $ALL
 
 ISO_IMAGE="${ISO_IMAGE:-build/ristux.iso}" DISK_IMAGE="${DISK_IMAGE:-build/disk.img}"
-[[ "${RISTUX_CHECK_REBUILD:-1}" == 0 ]] || make iso ISO_IMAGE="$ISO_IMAGE" DISK_IMAGE="$DISK_IMAGE"
+[[ "${RISTUX_CHECK_REBUILD:-1}" == 0 ]] || make iso KERNEL_PROFILE=checked ISO_IMAGE="$ISO_IMAGE" DISK_IMAGE="$DISK_IMAGE"
 export CHECKS=build/checks
 mkdir -p "$CHECKS"
 

@@ -302,6 +302,7 @@ impl Disk {
         let mut disk = Self {
             port,
             index,
+            // SAFETY: all of it is numbers, which can be zero.
             memory: unsafe { Box::<PortMemory>::new_zeroed().assume_init() },
             device: *device,
             sectors: 0,
@@ -467,10 +468,12 @@ impl Disk {
 }
 
 fn read(address: usize) -> u32 {
+    // SAFETY: the callers have mapped the registers there.
     unsafe { ptr::read_volatile(address as *const u32) }
 }
 
 fn write(address: usize, value: u32) {
+    // SAFETY: as above.
     unsafe { ptr::write_volatile(address as *mut u32, value) };
 }
 

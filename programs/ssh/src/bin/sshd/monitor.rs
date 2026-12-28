@@ -93,7 +93,7 @@ pub fn load_host_keys(settings: &Settings) -> Result<Vec<PrivateKey>, String> {
         };
         match load() {
             Ok(key) => keys.push(key),
-            Err(why) => eprintln!("error: Unable to load host key \"{path}\": {why}"),
+            Err(why) => log!("error: Unable to load host key \"{path}\": {why}"),
         }
     }
     if keys.is_empty() {
@@ -384,7 +384,7 @@ impl Monitor {
         } else {
             ""
         };
-        eprintln!("Failed {way} for {invalid}{user} from {} ssh2", self.who());
+        log!("Failed {way} for {invalid}{user} from {} ssh2", self.who());
         if self.failures >= self.settings.most_tries {
             return Err("Too many authentication failures".into());
         }
@@ -392,7 +392,7 @@ impl Monitor {
     }
 
     fn enter(&mut self, account: Account, rights: Rights, way: &str) -> Outcome {
-        eprintln!("Accepted {way}");
+        log!("Accepted {way}");
         self.entered = Some(Entered { account, rights });
         // The one that listens counts those who are not in yet.
         let mut notice = io::stdout();
@@ -498,7 +498,7 @@ impl Monitor {
                     ("sftp", None | Some("internal-sftp")) => Some("/bin/sftp-server".to_owned()),
                     (_, Some(command)) => Some(command.to_owned()),
                     _ => {
-                        eprintln!("subsystem request for {name} failed, subsystem not found");
+                        log!("subsystem request for {name} failed, subsystem not found");
                         return no("there is no such subsystem");
                     }
                 }
@@ -540,7 +540,7 @@ impl Monitor {
                 Ok((true, Vec::new(), files))
             }
             Err(err) => {
-                eprintln!(
+                log!(
                     "error: cannot start a program for {}: {}",
                     account.name,
                     describe(&err)

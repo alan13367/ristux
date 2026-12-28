@@ -75,7 +75,9 @@ impl PublicKey {
     pub fn parse(blob: &[u8]) -> Result<Self> {
         let mut reader = Reader(blob);
         match reader.text()? {
-            ED25519 => drop(Ed25519VerifyingKey::from_bytes(reader.bytes()?).map_err(|_| BAD_KEY)?),
+            ED25519 => {
+                Ed25519VerifyingKey::from_bytes(reader.bytes()?).map_err(|_| BAD_KEY)?;
+            }
             P256_NAME => {
                 let is_right = reader.text()? == "nistp256";
                 let point = reader.bytes()?;

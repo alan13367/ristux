@@ -1439,10 +1439,12 @@ fn check_stubs(checks: &mut Checks) {
     }
 
     // SAFETY: the kernel puts functions of these types there.
-    let (syscall, thread_data): (
-        extern "C" fn(usize, usize, usize) -> isize,
-        extern "C" fn() -> usize,
-    ) = unsafe { (core::mem::transmute(stub(2)), core::mem::transmute(stub(7))) };
+    let (syscall, thread_data) = unsafe {
+        (
+            core::mem::transmute::<usize, extern "C" fn(usize, usize, usize) -> isize>(stub(2)),
+            core::mem::transmute::<usize, extern "C" fn() -> usize>(stub(7)),
+        )
+    };
     checks.is("no thread data at the start", thread_data() as isize, 0);
     let mut block = [0usize; 2];
     let address = block.as_mut_ptr() as usize;

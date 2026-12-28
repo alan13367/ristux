@@ -2,6 +2,8 @@
 
 use std::{fs, fs::File, io, ops::Range, os::unix::fs::FileExt};
 
+use ristux_partitions::guid_text;
+
 const SECTOR: u64 = 512;
 
 /// A disk or a partition, with what the kernel knows about it.
@@ -158,26 +160,8 @@ impl Bytes {
         String::from_utf8_lossy(bytes).trim_end().to_owned()
     }
 
-    fn wide_text(&self, at: usize, len: usize) -> String {
-        let units: Vec<u16> = (at..at + len)
-            .step_by(2)
-            .map(|at| self.little(at, 2) as u16)
-            .take_while(|unit| *unit != 0)
-            .collect();
-        String::from_utf16_lossy(&units)
-    }
-
     fn uuid(&self, at: usize) -> String {
         dashed(&self.0[at..at + 16])
-    }
-
-    /// The first three parts of these have the lowest byte first.
-    fn guid(&self, at: usize) -> String {
-        let mut bytes = self.0[at..at + 16].to_vec();
-        bytes[..4].reverse();
-        bytes[4..6].reverse();
-        bytes[6..8].reverse();
-        dashed(&bytes)
     }
 }
 
@@ -388,60 +372,40 @@ fn iso(file: &File) -> Option<Content> {
 
 /// Reads the partition table of a disk.
 pub fn table(file: &File) -> Option<Table> {
-    const PROTECTIVE: u8 = 0xee;
-    const MOST_ENTRIES: u64 = 1024;
-    let boot = Bytes::read(file, 0, 512)?;
     // A FAT volume without partitions ends with the same mark.
-    if !boot.has(510, &[0x55, 0xaa]) || fat(file).is_some() {
+    if fat(file).is_some() {
         return None;
     }
-    let old = (0..4).map(|index| 446 + index * 16);
-    if !old.clone().any(|at| boot.0[at + 4] == PROTECTIVE) {
-        let id = boot.little(440, 4);
-        let entries: Vec<Entry> = old
-            .zip(1..)
-            .filter(|(at, _)| boot.0[at + 4] != 0)
-            .map(|(at, number)| Entry {
-                number,
-                start: boot.little(at + 8, 4),
-                sectors: boot.little(at + 12, 4),
-                kind: format!("{:#x}", boot.0[at + 4]),
-                uuid: format!("{id:08x}-{number:02x}"),
-                label: String::new(),
-            })
-            .collect();
-        return (!entries.is_empty()).then(|| Table {
-            kind: "dos",
-            uuid: format!("{id:08x}"),
-            entries,
-        });
-    }
-    let header = Bytes::read(file, SECTOR, 512).filter(|header| header.has(0, b"EFI PART"))?;
-    let (count, size) = (header.little(80, 4), header.little(84, 4) as usize);
-    if count > MOST_ENTRIES || !(128..=4096).contains(&size) {
+    let table = ristux_partitions::read(None, |sector, buffer| {
+        let place = sector.checked_mul(SECTOR);
+        place.is_some_and(|place| file.read_exact_at(buffer, place).is_ok())
+    })?;
+    let is_gpt = table.kind == ristux_partitions::Kind::Gpt;
+    if !is_gpt && table.entries.is_empty() {
         return None;
     }
-    let start = header.little(72, 8).checked_mul(SECTOR)?;
-    let table = Bytes::read(file, start, count as usize * size)?;
-    let entries = (0..count as usize)
-        .map(|index| (index * size, index as u32 + 1))
-        .filter(|(at, _)| table.0[*at..at + 16] != [0; 16])
-        .map(|(at, number)| {
-            let (start, last) = (table.little(at + 32, 8), table.little(at + 40, 8));
-            Entry {
-                number,
-                start,
-                sectors: (last + 1).saturating_sub(start),
-                kind: table.guid(at),
-                uuid: table.guid(at + 16),
-                label: table.wide_text(at + 56, 72),
-            }
-        })
-        .collect();
+    let old_id = u32::from_le_bytes([table.id[0], table.id[1], table.id[2], table.id[3]]);
+    let entries = table.entries.iter().map(|entry| Entry {
+        number: entry.number,
+        start: entry.start,
+        sectors: entry.sectors,
+        kind: match is_gpt {
+            true => guid_text(&entry.kind),
+            false => format!("{:#x}", entry.old_kind),
+        },
+        uuid: match is_gpt {
+            true => guid_text(&entry.id),
+            false => format!("{old_id:08x}-{:02x}", entry.number),
+        },
+        label: entry.name(),
+    });
     Some(Table {
-        kind: "gpt",
-        uuid: header.guid(56),
-        entries,
+        kind: if is_gpt { "gpt" } else { "dos" },
+        uuid: match is_gpt {
+            true => guid_text(&table.id),
+            false => format!("{old_id:08x}"),
+        },
+        entries: entries.collect(),
     })
 }
 

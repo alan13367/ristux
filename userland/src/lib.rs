@@ -17,15 +17,24 @@ pub mod sys;
 ///
 /// `argv` is a pointer to an array of `*const u8` C-strings, terminated by a
 /// NULL pointer. `argc` is the count (excluding the trailing NULL).
-pub fn argv_slice(argc: usize, argv: *const *const u8) -> alloc::vec::Vec<&'static [u8]> {
-    let mut arguments = envp_slice(argv);
+///
+/// # Safety
+///
+/// These have to be the values that the program was started with.
+pub unsafe fn argv_slice(argc: usize, argv: *const *const u8) -> alloc::vec::Vec<&'static [u8]> {
+    // SAFETY: the caller says so.
+    let mut arguments = unsafe { envp_slice(argv) };
     arguments.truncate(argc);
     arguments
 }
 
 /// The strings of a list that ends with a null pointer, such as the environment
 /// that a program gets when it starts.
-pub fn envp_slice(list: *const *const u8) -> alloc::vec::Vec<&'static [u8]> {
+///
+/// # Safety
+///
+/// The list has to be from the kernel, or a null pointer.
+pub unsafe fn envp_slice(list: *const *const u8) -> alloc::vec::Vec<&'static [u8]> {
     let mut strings = alloc::vec::Vec::new();
     if list.is_null() {
         return strings;
@@ -55,7 +64,8 @@ pub unsafe fn keep_environment(argc: usize, argv: *const *const u8) {
 
 /// The environment of a program that was defined with `program_main`.
 pub fn environment() -> alloc::vec::Vec<&'static [u8]> {
-    envp_slice(START_STACK.load(Ordering::Relaxed))
+    // SAFETY: this comes from the start of the program, or is a null pointer.
+    unsafe { envp_slice(START_STACK.load(Ordering::Relaxed)) }
 }
 
 /// Defines `_start` for a binary, wiring it to a user-provided `main` returning
@@ -68,8 +78,10 @@ macro_rules! program_main {
         pub unsafe extern "C" fn _start(argc: i64, argv: *const *const u8) -> ! {
             let argc = if argc < 0 { 0 } else { argc as usize };
             // SAFETY: These come from the kernel.
-            unsafe { $crate::keep_environment(argc, argv) };
-            let args = $crate::argv_slice(argc, argv);
+            let args = unsafe {
+                $crate::keep_environment(argc, argv);
+                $crate::argv_slice(argc, argv)
+            };
             let arg_refs: alloc::vec::Vec<&[u8]> = args.iter().map(|s| *s).collect();
             let status = $main(&arg_refs);
             $crate::sys::exit(status);

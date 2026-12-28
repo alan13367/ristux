@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use super::{Mount, Vfs, Volume, with_vfs};
 use crate::{
     fs::{
-        ext2::journal::{self, HAS_CHANGED, waiting_blocks},
+        ext2::{self, HAS_CHANGED, waiting_blocks},
         fat,
         node::{FsResult, VfsError},
     },
@@ -70,19 +70,22 @@ static STICKS: Saver = Saver {
 static HAS_DETACHED: AtomicBool = AtomicBool::new(false);
 
 enum Work {
-    Journal(journal::Work),
+    Journal(ext2::Work),
     Fat(fat::Work),
 }
 
 enum Progress {
-    Journal(Arc<journal::Progress>, u64),
+    Journal(Arc<ext2::Progress>, u64),
     Fat(Arc<fat::Progress>, u64),
 }
 
 impl Progress {
     fn check(&self) -> Option<FsResult<()>> {
         match self {
-            Self::Journal(progress, transaction) => progress.check(*transaction),
+            Self::Journal(progress, transaction) => {
+                let result = progress.check(*transaction)?;
+                Some(result.map_err(VfsError::from))
+            }
             Self::Fat(progress, number) => {
                 let result = progress.check(*number)?;
                 Some(result.map_err(VfsError::from))
@@ -133,7 +136,9 @@ impl Volume {
 
     fn finish_saving(&mut self, work: Work, result: FsResult<()>) {
         match (self, work) {
-            (Self::Ext2(fs), Work::Journal(work)) => fs.finish_saving(work, result),
+            (Self::Ext2(fs), Work::Journal(work)) => {
+                fs.finish_saving(work, result.map_err(|_| ristux_ext2::Error::Disk));
+            }
             (Self::Fat(fs), Work::Fat(work)) => {
                 let mut fs = fs.lock();
                 fs.finish_saving(work, result.map_err(|_| ristux_fat::Error::Disk));
@@ -163,7 +168,7 @@ impl Volume {
 impl Work {
     fn run(&self) -> FsResult<()> {
         match self {
-            Self::Journal(work) => work.run(),
+            Self::Journal(work) => Ok(work.run()?),
             Self::Fat(work) => Ok(work.run()?),
         }
     }

@@ -66,6 +66,22 @@ A unit `NAME.timer` starts `NAME.service`, or what `Unit=` says. `systemctl enab
 
 `updates.timer` looks for updates once a day. `cron` stays for tables of users.
 
+## Rights
+
+Who reads what strangers send has no rights, so that a mistake there does not give them the computer:
+
+| Service | Who reads it | What stays with root |
+| --- | --- | --- |
+| `ssh` | `sshd --protocol`, as `sshd`, a process for each connection | Checking who somebody is ([ssh.md](ssh.md)) |
+| `timesync` | `timedatectl --ask`, as `timesync`, a process for each question | Setting the clock. It takes a few numbers from the other one, and checks them. |
+| `wifi` | `wifi serve`, as `wifi`. It opens the radio and its socket before. | `wifi keep`, which only writes `/etc/wifi.conf` |
+| `models` | `models serve`, as `models` | Nothing |
+
+`cron` and `volumes` are root, because they start programs for others and mount. So is `updates`, which checks
+the signature of what it gets. The users are in `tools/build_ext2_disk.rs`, and updates bring new ones. Without
+its user, a service ends with the status 78 and is not started again. `User=` in a unit works, too, for services
+that need nothing from root.
+
 ## The journal
 
 `/var/log/journal/journal.jsonl` has a line of JSON for each line that a service writes.
@@ -83,7 +99,7 @@ them.
 
 `wifi serve` (`programs/src/bin/wifi`) runs if the computer has a radio (`/dev/wifi`). It joins the best
 network that it knows, looks for another one when that is lost, and keeps what it knows in
-`/etc/wifi.conf`, which only root can read. That file has the key that comes from the password and the name of
+`/etc/wifi.conf`, which only root can read (see [Rights](#rights)). That file has the key that comes from the password and the name of
 the network, and not the password. `programs/wifi` has its parts, which know neither files nor time, so
 tests can play a whole evening in a moment.
 

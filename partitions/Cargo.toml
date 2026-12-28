@@ -1,0 +1,10 @@
+[package]
+name = "ristux-partitions"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Partition tables. The kernel finds partitions with it, and programs show and change them. The installer has
+# the same file, `src/table.rs`, because one of its builders is compiled without Cargo.
+
+[dependencies]

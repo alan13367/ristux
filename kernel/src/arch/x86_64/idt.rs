@@ -542,6 +542,7 @@ impl TrapFrame {
 static mut IDT: InterruptDescriptorTable = InterruptDescriptorTable::new();
 
 pub fn init() {
+    // SAFETY: only the first CPU runs, with interrupts off, and the table stays.
     unsafe {
         let idt = ptr::addr_of_mut!(IDT);
         (*idt).set_handler(0, divide_error_stub as *const () as u64);
@@ -621,6 +622,7 @@ pub fn init() {
 
 /// Prepares another CPU. The first one has filled the table.
 pub fn init_cpu() {
+    // SAFETY: the first CPU has filled the table.
     unsafe {
         load_idt();
     }
@@ -635,12 +637,14 @@ unsafe fn load_idt() {
         base: idt as u64,
     };
 
+    // SAFETY: the table is never freed, and the CPU copies the pointer to it.
     unsafe {
         asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
     }
 }
 
 pub fn trigger_breakpoint() {
+    // SAFETY: there is a handler, which goes on after it.
     unsafe {
         asm!("int3", options(nomem, nostack));
     }
@@ -789,6 +793,7 @@ extern "C" fn simd_error_dispatch(frame: &mut TrapFrame) {
 #[unsafe(no_mangle)]
 extern "C" fn page_fault_dispatch(frame: &mut TrapFrame) {
     let fault_addr: u64;
+    // SAFETY: this only reads a register.
     unsafe {
         asm!("mov {}, cr2", out(reg) fault_addr, options(nomem, nostack, preserves_flags));
     }
@@ -899,6 +904,7 @@ const IA32_LSTAR: u32 = 0xc000_0082;
 const IA32_FMASK: u32 = 0xc000_0084;
 
 pub fn install_linux_syscall() {
+    // SAFETY: these registers only say where calls of programs enter the kernel.
     unsafe {
         let entry = linux_syscall_entry as *const () as u64;
         // STAR low 32 bits hold sysret selectors; high 32 hold syscall kernel cs.
@@ -929,6 +935,7 @@ pub fn install_linux_syscall() {
 }
 
 fn write_msr(msr: u32, value: u64) {
+    // SAFETY: the callers know the register, and what it does.
     unsafe {
         asm!(
             "wrmsr",

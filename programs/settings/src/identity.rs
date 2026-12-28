@@ -10,4 +10,4 @@ pub const INK: u32 = 0x12_19_1b;
 pub const PAPER: u32 = 0xf5_f2_ec;
 /// The background of the desktop, from the top to the bottom.
 pub const VERDIGRIS: u32 = 0x1c_46_43;
-pub const DEEP: u32 = 0x0b_14_16;
+pub const DEEP: u32 = 0x0b1416;

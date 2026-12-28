@@ -1,5 +1,6 @@
 //! `wifi`: shows and joins networks without a cable.
 
+mod keeper;
 mod service;
 
 use std::{
@@ -46,7 +47,11 @@ fn main() -> ExitCode {
         ["forget", name] => name_of(name).and_then(|name| finish(ask::forget(&name))),
         ["on"] => finish(ask::turn(true)),
         ["off"] => finish(ask::turn(false)),
-        ["serve"] => service::run().map_err(|err| describe(&err)),
+        ["serve"] => match service::run() {
+            Ok(code) => return code,
+            Err(err) => Err(describe(&err)),
+        },
+        ["keep"] => keeper::run().map_err(|err| describe(&err)),
         ["-h" | "--help"] => {
             print!("{HELP}");
             Ok(())

@@ -5,6 +5,8 @@ Description=The right time, from a server
 ExecStart=/bin/timedatectl --service
 Restart=always
 RestartSec=30
+# There is no user for it.
+RestartPreventExitStatus=78
 
 [Install]
 WantedBy=multi-user.target

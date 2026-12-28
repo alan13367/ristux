@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "ristux-ext2"
+version = "0.1.0"
+
+[[package]]
 name = "ristux-fat"
 version = "0.1.0"
 
@@ -14,10 +18,13 @@ version = "0.1.0"
 name = "ristux-kernel"
 version = "0.1.0"
 dependencies = [
+ "ristux-ext2",
  "ristux-fat",
  "ristux-foreign",
  "ristux-keyboard",
  "ristux-monitor",
+ "ristux-net",
+ "ristux-partitions",
  "ristux-terminal",
  "ristux-wireless",
 ]
@@ -28,6 +35,14 @@ version = "0.1.0"
 
 [[package]]
 name = "ristux-monitor"
+version = "0.1.0"
+
+[[package]]
+name = "ristux-net"
+version = "0.1.0"
+
+[[package]]
+name = "ristux-partitions"
 version = "0.1.0"
 
 [[package]]

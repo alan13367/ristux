@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use super::{
     address::{IpAddr, Ipv4Addr, Ipv6Addr},
     discovery::GROUP_REPORT,
-    tcp::segment::Segment,
+    segment::Segment,
 };
 
 pub const ICMP: u8 = 1;
@@ -493,70 +493,80 @@ impl Quoted {
     }
 }
 
-/// Both kinds of packets, whole and split, there and back.
-pub fn self_test() -> bool {
-    let v4 = |number| IpAddr::V4(Ipv4Addr([10, 0, 2, number]));
-    let v6 = |number| {
-        let mut bytes = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        bytes[15] = number;
-        IpAddr::V6(Ipv6Addr(bytes))
-    };
-    let near = |number| {
-        let mut bytes = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        bytes[15] = number;
-        IpAddr::V6(Ipv6Addr(bytes).on_card(7))
-    };
-    let payload: Vec<u8> = (0..5000_u32).map(|number| (number * 7) as u8).collect();
-    let packets = [(v4(1), v4(2)), (v6(1), v6(2)), (near(1), near(2))].map(|(from, to)| Packet {
-        class: 0x2e << 2 | 1,
-        hops: 33,
-        ..Packet::new(
-            from,
-            to,
-            Content::Udp {
-                from: 1000,
-                to: 53,
-                payload: payload.clone(),
-            },
-        )
-    });
-    let is_same = packets.iter().all(|packet| {
-        let whole = packet.to_bytes(9, MAX_PACKET);
-        let parts = packet.to_bytes(9, SMALLEST_MTU);
-        let mut parcels = super::parcels::Parcels::new();
-        let mut found = None;
-        // They may come in any order, and twice.
-        for bytes in parts.iter().rev().chain(&parts[..2]) {
-            match Packet::parse(bytes, 7) {
-                Some(Parsed::Part(part)) => found = found.or(parcels.add(part, 5)),
-                _ => return false,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both kinds of packets, whole and split, there and back.
+    fn self_test() -> bool {
+        let v4 = |number| IpAddr::V4(Ipv4Addr([10, 0, 2, number]));
+        let v6 = |number| {
+            let mut bytes = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            bytes[15] = number;
+            IpAddr::V6(Ipv6Addr(bytes))
+        };
+        let near = |number| {
+            let mut bytes = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            bytes[15] = number;
+            IpAddr::V6(Ipv6Addr(bytes).on_card(7))
+        };
+        let payload: Vec<u8> = (0..5000_u32).map(|number| (number * 7) as u8).collect();
+        let packets = [(v4(1), v4(2)), (v6(1), v6(2)), (near(1), near(2))].map(|(from, to)| Packet {
+            class: 0x2e << 2 | 1,
+            hops: 33,
+            ..Packet::new(
+                from,
+                to,
+                Content::Udp {
+                    from: 1000,
+                    to: 53,
+                    payload: payload.clone(),
+                },
+            )
+        });
+        let is_same = packets.iter().all(|packet| {
+            let whole = packet.to_bytes(9, MAX_PACKET);
+            let parts = packet.to_bytes(9, SMALLEST_MTU);
+            let mut parcels = crate::parcels::Parcels::new();
+            let mut found = None;
+            // They may come in any order, and twice.
+            for bytes in parts.iter().rev().chain(&parts[..2]) {
+                match Packet::parse(bytes, 7) {
+                    Some(Parsed::Part(part)) => found = found.or(parcels.add(part, 5)),
+                    _ => return false,
+                }
             }
-        }
-        whole.len() == 1
-            && Packet::parse(&whole[0], 7) == Some(Parsed::Whole(packet.clone()))
-            && parts.len() == if packet.to.is_v6() { 5 } else { 4 }
-            && parts.iter().all(|part| part.len() <= SMALLEST_MTU)
-            && found.as_ref() == Some(packet)
-    });
-    let notices = packets.iter().all(|packet| {
-        let mut bytes = packet.to_bytes(9, MAX_PACKET).remove(0);
-        bytes[600] ^= 4;
-        Packet::parse(&bytes, 7).is_none()
-    });
-    // Options in front of the content, such as those in questions about groups.
-    let with_options = {
-        let mut bytes = packets[1].to_bytes(9, MAX_PACKET).remove(0);
-        let options = [UDP, 0, 5, 2, 0, 0, 1, 0];
-        bytes[6] = HOP_OPTIONS;
-        let len = u16::from_be_bytes([bytes[4], bytes[5]]) + 8;
-        bytes[4..6].copy_from_slice(&len.to_be_bytes());
-        bytes.splice(IPV6_HEADER..IPV6_HEADER, options);
-        let is_read = Packet::parse(&bytes, 7) == Some(Parsed::Whole(packets[1].clone()));
-        // One that has to be known, and one that is longer than its header.
-        bytes[IPV6_HEADER + 2] = 0xc9;
-        let is_refused = Packet::parse(&bytes, 7).is_none();
-        bytes[IPV6_HEADER + 2..IPV6_HEADER + 4].copy_from_slice(&[5, 200]);
-        is_read && is_refused && Packet::parse(&bytes, 7).is_none()
-    };
-    is_same && notices && with_options
+            whole.len() == 1
+                && Packet::parse(&whole[0], 7) == Some(Parsed::Whole(packet.clone()))
+                && parts.len() == if packet.to.is_v6() { 5 } else { 4 }
+                && parts.iter().all(|part| part.len() <= SMALLEST_MTU)
+                && found.as_ref() == Some(packet)
+        });
+        let notices = packets.iter().all(|packet| {
+            let mut bytes = packet.to_bytes(9, MAX_PACKET).remove(0);
+            bytes[600] ^= 4;
+            Packet::parse(&bytes, 7).is_none()
+        });
+        // Options in front of the content, such as those in questions about groups.
+        let with_options = {
+            let mut bytes = packets[1].to_bytes(9, MAX_PACKET).remove(0);
+            let options = [UDP, 0, 5, 2, 0, 0, 1, 0];
+            bytes[6] = HOP_OPTIONS;
+            let len = u16::from_be_bytes([bytes[4], bytes[5]]) + 8;
+            bytes[4..6].copy_from_slice(&len.to_be_bytes());
+            bytes.splice(IPV6_HEADER..IPV6_HEADER, options);
+            let is_read = Packet::parse(&bytes, 7) == Some(Parsed::Whole(packets[1].clone()));
+            // One that has to be known, and one that is longer than its header.
+            bytes[IPV6_HEADER + 2] = 0xc9;
+            let is_refused = Packet::parse(&bytes, 7).is_none();
+            bytes[IPV6_HEADER + 2..IPV6_HEADER + 4].copy_from_slice(&[5, 200]);
+            is_read && is_refused && Packet::parse(&bytes, 7).is_none()
+        };
+        is_same && notices && with_options
+    }
+
+    #[test]
+    fn all_is_right() {
+        assert!(self_test());
+    }
 }

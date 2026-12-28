@@ -1469,7 +1469,8 @@ fn linux_getgroups(size: usize, list_ptr: usize) -> Result<u64, i64> {
         return Err(EINVAL);
     }
     for (index, group) in groups[..group_count].iter().enumerate() {
-        write_user_u32(list_ptr + index * 4, *group)?;
+        let place = list_ptr.checked_add(index * 4).ok_or(EFAULT)?;
+        write_user_u32(place, *group)?;
     }
     Ok(group_count as u64)
 }

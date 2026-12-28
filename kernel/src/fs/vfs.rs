@@ -25,6 +25,7 @@ mod notices;
 mod open_files;
 pub mod saving;
 mod shared;
+mod streams;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -38,7 +39,6 @@ use super::{
         BlockDevice, DeviceKind, DirectoryEntry, FsResult, Ino, NAME_MAX, NewContent, NewNode,
         NewTimes, NodeInfo, NodeKind, SoundDevice, VfsError, VolumeStats, buffer,
     },
-    pipe::Pipe,
     procfs::{self, MountList},
     pty::Pty,
     records::{self, ByteRange, LockOwner, Record, Records},
@@ -72,6 +72,7 @@ pub use fences::{ALL, add_fence, allow, cover, may_connect, remove_fence, swap};
 pub use notices::Notices;
 use notices::{Name, Watcher};
 use open_files::{Facts, OpenCell, OpenFiles};
+use streams::{Numbered, Stream};
 
 const MAX_SYMLINKS: usize = 40;
 const PATH_MAX: usize = 4096;
@@ -252,6 +253,8 @@ struct OpenFile {
     /// if others are removed meanwhile.
     entries: Option<Vec<DirectoryEntry>>,
     fifo: Option<Fifo>,
+    /// The pipe or pseudoterminal. `OpenFiles::add` moves it to the facts.
+    stream: Option<Stream>,
     /// Where it was found, for those who watch its directory.
     name: Option<Name>,
     /// It is below a layer, so nobody may change it through this.
@@ -387,10 +390,9 @@ pub struct Vfs {
     mounts: Vec<Option<Mount>>,
     root: NodeRef,
     open: OpenFiles,
-    pipes: Vec<Option<Pipe>>,
     /// The pipes that have a name and are open.
-    fifos: Vec<(NodeRef, usize)>,
-    ptys: Vec<Option<Pty>>,
+    fifos: Vec<(NodeRef, Numbered)>,
+    ptys: Vec<Option<Arc<Mutex<Pty>>>>,
     records: Records<NodeRef>,
     /// The files that are mapped into the memory of programs.
     uses: BTreeMap<NodeRef, contents::Uses>,
@@ -559,7 +561,6 @@ impl Vfs {
             mounts: Vec::new(),
             root: NodeRef { mount: 0, ino: 0 },
             open: OpenFiles::new(),
-            pipes: Vec::new(),
             fifos: Vec::new(),
             records: Records::new(),
             uses: BTreeMap::new(),
@@ -1329,11 +1330,17 @@ impl Vfs {
         if info.kind == NodeKind::Fifo {
             return self.open_fifo(node, options);
         }
+        let mut stream = None;
         let object = match info.kind {
-            NodeKind::Device(DeviceKind::Ptmx) => Object::PtyMaster(self.add_pty(user)?),
+            NodeKind::Device(DeviceKind::Ptmx) => {
+                let index = self.add_pty(user)?;
+                stream = Some(Stream::Pty(Arc::clone(self.pty(index)?)));
+                Object::PtyMaster(index)
+            }
             NodeKind::Device(DeviceKind::PtySlave(pty)) => {
                 self.check_pty(pty, user)?;
-                self.open_pty_slave(pty)?
+                stream = Some(self.open_pty_slave(pty)?);
+                Object::PtySlave(pty)
             }
             NodeKind::Device(DeviceKind::Input(number)) => {
                 return Err(VfsError::IsInput(number));
@@ -1348,7 +1355,10 @@ impl Vfs {
                 Some(Terminal::Console(number)) => {
                     Object::Node(node, NodeKind::Device(DeviceKind::Virtual(number)))
                 }
-                Some(Terminal::Pty(pty)) => self.open_pty_slave(pty)?,
+                Some(Terminal::Pty(pty)) => {
+                    stream = Some(self.open_pty_slave(pty)?);
+                    Object::PtySlave(pty)
+                }
                 None => return Err(VfsError::NoDevice),
             },
             NodeKind::Device(DeviceKind::Front) => Object::Node(
@@ -1370,6 +1380,7 @@ impl Vfs {
             flags: options.flags,
             name,
             is_below,
+            stream,
             ..OpenFile::new(object, options.append)
         }))
     }
@@ -1416,18 +1427,18 @@ impl Vfs {
     fn open_fifo(&mut self, node: NodeRef, options: OpenOptions) -> FsResult<Arc<OpenCell>> {
         let OpenOptions { read, write, .. } = options;
         let known = self.fifos.iter().find(|(other, _)| *other == node);
-        let index = match known {
-            Some((_, index)) => *index,
+        let found = match known {
+            Some((_, found)) => found.clone(),
             // With nobody there, writing could only fail.
             None if options.is_nonblocking && !read => return Err(VfsError::NoDevice),
             None => {
                 self.retain(node)?;
-                let index = put(&mut self.pipes, Pipe::new());
-                self.fifos.push((node, index));
-                index
+                let new = Numbered::new();
+                self.fifos.push((node, new.clone()));
+                new
             }
         };
-        let pipe = self.pipe_mut(index)?;
+        let mut pipe = found.pipe.lock();
         if options.is_nonblocking && !read && pipe.readers == 0 {
             return Err(VfsError::NoDevice);
         }
@@ -1437,32 +1448,16 @@ impl Vfs {
             (false, true) => (pipe.readers == 0).then_some(pipe.reader_count),
             _ => None,
         };
-        sched::notify(Event::Pipe(index));
+        drop(pipe);
+        found.object().event().map(sched::notify);
         Ok(self.add_open(OpenFile {
             read,
             write,
             flags: options.flags,
             fifo: Some(Fifo { node, waits_since }),
-            ..OpenFile::new(Object::Pipe(index), false)
+            stream: Some(found.stream()),
+            ..OpenFile::new(found.object(), false)
         }))
-    }
-
-    /// Whether the other end of a named pipe is open, or was since this one is. True
-    /// for all other files.
-    fn has_peer(&self, file: &OpenFile) -> bool {
-        let (Object::Pipe(index), Some(since)) =
-            (file.object, file.fifo.and_then(|fifo| fifo.waits_since))
-        else {
-            return true;
-        };
-        self.pipes[index].as_ref().is_none_or(|pipe| {
-            let count = if file.read {
-                pipe.writer_count
-            } else {
-                pipe.reader_count
-            };
-            count != since
-        })
     }
 
     fn add_open(&self, file: OpenFile) -> Arc<OpenCell> {
@@ -1511,34 +1506,30 @@ impl Vfs {
                 }
                 return self.release(node);
             }
-            Object::Pipe(index) => {
-                let is_unused = self.pipes[index]
-                    .as_mut()
-                    .is_some_and(|pipe| pipe.close(read, write));
-                if is_unused {
-                    self.pipes[index] = None;
-                    if let Some(Fifo { node, .. }) = fifo {
-                        self.fifos.retain(|(other, _)| *other != node);
-                        self.release(node)?;
-                    }
+            Object::Pipe(_) => {
+                let is_unused = match cell.facts().stream() {
+                    Some(Stream::Pipe(pipe)) => pipe.lock().close(read, write),
+                    _ => false,
+                };
+                if is_unused && let Some(Fifo { node, .. }) = fifo {
+                    self.fifos.retain(|(other, _)| *other != node);
+                    self.release(node)?;
                 }
             }
             Object::PtyMaster(index) => {
-                if let Some(pty) = self.ptys[index].as_mut() {
-                    pty.masters -= 1;
-                    if pty.masters == 0
-                        && let Some(session) = pty.terminal.session
-                    {
-                        let foreground = pty.terminal.end_session();
-                        process::hang_up(session, foreground);
-                    }
+                let mut pty = self.pty(index)?.lock();
+                pty.masters -= 1;
+                if pty.masters == 0
+                    && let Some(session) = pty.terminal.session
+                {
+                    let foreground = pty.terminal.end_session();
+                    process::hang_up(session, foreground);
                 }
+                drop(pty);
                 self.remove_pty_if_unused(index)?;
             }
             Object::PtySlave(index) => {
-                if let Some(pty) = self.ptys[index].as_mut() {
-                    pty.slaves -= 1;
-                }
+                self.pty(index)?.lock().slaves -= 1;
                 self.remove_pty_if_unused(index)?;
             }
         }
@@ -1546,24 +1537,23 @@ impl Vfs {
         Ok(())
     }
 
-    fn create_pipe(&mut self, flags: u32) -> [Arc<OpenCell>; 2] {
-        let mut pipe = Pipe::new();
-        pipe.open(true, true);
-        let pipe = put(&mut self.pipes, pipe);
-        let ends = [true, false].map(|read| {
+    fn create_pipe(&self, flags: u32) -> [Arc<OpenCell>; 2] {
+        let new = Numbered::new();
+        new.pipe.lock().open(true, true);
+        [true, false].map(|read| {
             self.add_open(OpenFile {
                 read,
                 write: !read,
                 // The lowest bit is `O_WRONLY`.
                 flags: flags | u32::from(!read),
-                ..OpenFile::new(Object::Pipe(pipe), false)
+                stream: Some(new.stream()),
+                ..OpenFile::new(new.object(), false)
             })
-        });
-        ends
+        })
     }
 
     fn add_pty(&mut self, user: Credentials) -> FsResult<usize> {
-        let index = put(&mut self.ptys, Pty::new(user.sandbox));
+        let index = put(&mut self.ptys, streams::new_pty(Pty::new(user.sandbox)));
         let owner = FileMetadata::new(user.euid, user.egid, 0o620);
         let device = DeviceKind::PtySlave(index);
         let added = self
@@ -1578,7 +1568,7 @@ impl Vfs {
 
     /// Programs in a sandbox only get the terminals that were made inside it.
     fn check_pty(&self, index: usize, user: Credentials) -> FsResult<()> {
-        let maker = self.pty(index)?.sandbox;
+        let maker = self.pty(index)?.lock().sandbox;
         match user.sandbox {
             Some(own) if !maker.is_some_and(|maker| maker.is_within(own)) => {
                 Err(VfsError::PermissionDenied)
@@ -1587,27 +1577,22 @@ impl Vfs {
         }
     }
 
-    fn open_pty_slave(&mut self, index: usize) -> FsResult<Object> {
-        let pty = self.pty_mut(index)?;
-        if pty.masters == 0 {
-            return Err(VfsError::Io);
-        }
-        if pty.locked {
+    fn open_pty_slave(&self, index: usize) -> FsResult<Stream> {
+        let found = self.pty(index)?;
+        let mut pty = found.lock();
+        if pty.masters == 0 || pty.locked {
             return Err(VfsError::Io);
         }
         pty.add_slave();
-        Ok(Object::PtySlave(index))
+        Ok(Stream::Pty(Arc::clone(found)))
     }
 
+    /// Its number can be used again when all programs have closed it.
     fn remove_pty_if_unused(&mut self, index: usize) -> FsResult<()> {
-        let Some(pty) = &self.ptys[index] else {
-            return Ok(());
-        };
-        if pty.masters > 0 {
-            return Ok(());
-        }
-        // Its number can be used again when all programs have closed it.
-        if pty.slaves == 0 {
+        let pty = self.pty(index)?.lock();
+        let is_unused = pty.masters == 0 && pty.slaves == 0;
+        drop(pty);
+        if is_unused {
             self.ptys[index] = None;
             let (devices, dir) = self.devices("/dev/pts")?;
             devices.unlink(dir, &index.to_string())?;
@@ -1621,25 +1606,11 @@ impl Vfs {
         self.find(path.as_str().into(), true, Credentials::root())
     }
 
-    fn pty(&self, index: usize) -> FsResult<&Pty> {
+    fn pty(&self, index: usize) -> FsResult<&Arc<Mutex<Pty>>> {
         self.ptys
             .get(index)
             .and_then(Option::as_ref)
             .ok_or(VfsError::Io)
-    }
-
-    fn pty_mut(&mut self, index: usize) -> FsResult<&mut Pty> {
-        self.ptys
-            .get_mut(index)
-            .and_then(Option::as_mut)
-            .ok_or(VfsError::Io)
-    }
-
-    fn pipe_mut(&mut self, index: usize) -> FsResult<&mut Pipe> {
-        self.pipes
-            .get_mut(index)
-            .and_then(Option::as_mut)
-            .ok_or(VfsError::BadFd)
     }
 
     /// A directory in memory, such as `/dev`.
@@ -1659,25 +1630,17 @@ impl Vfs {
         if !file.read {
             return Err(VfsError::BadFd);
         }
-        let offset = at.unwrap_or(file.offset.load(Ordering::Relaxed));
-        let count = match file.object {
-            Object::Node(node, kind) => self.read_node(node, kind, offset, output)?,
-            _ if at.is_some() => return Err(VfsError::NotSeekable),
-            Object::Pipe(pipe) => self.pipe_mut(pipe)?.read(output)?,
-            Object::PtyMaster(pty) => self.pty_mut(pty)?.read_master(output)?,
-            // `read_terminal` is for these.
-            Object::PtySlave(_) => return Err(VfsError::Invalid),
+        let Object::Node(node, kind) = file.object else {
+            // `File::read_stream` is for these.
+            return Err(VfsError::Invalid);
         };
-        let file = self.file_mut(handle)?;
-        if matches!(file.object, Object::Node(..)) {
-            if at.is_none() {
-                *file.offset.get_mut() = offset + count as u64;
-            }
-            if count > 0 {
-                self.tell_open(handle, notices::ACCESS);
-            }
-        } else if count > 0 {
-            file.object.event().map(sched::notify);
+        let offset = at.unwrap_or(file.offset.load(Ordering::Relaxed));
+        let count = self.read_node(node, kind, offset, output)?;
+        if at.is_none() {
+            *self.file_mut(handle)?.offset.get_mut() = offset + count as u64;
+        }
+        if count > 0 {
+            self.tell_open(handle, notices::ACCESS);
         }
         Ok(count)
     }
@@ -1761,64 +1724,43 @@ impl Vfs {
         if !file.write {
             return Err(VfsError::BadFd);
         }
-        let object = file.object;
+        let Object::Node(node, kind) = file.object else {
+            // `File::write_stream` is for these.
+            return Err(VfsError::Invalid);
+        };
         if file.is_hung_up() {
             return Err(VfsError::Io);
         }
-        let output_foreground =
-            |terminal: &Discipline| terminal.stops_output().then_some(terminal.foreground);
-        let checked = match object {
-            Object::PtySlave(pty) => output_foreground(&self.pty(pty)?.terminal),
-            _ => match object.terminal() {
-                Some(Terminal::Console(number)) => {
-                    tty::with_console(number, |console| output_foreground(console))
-                }
-                _ => None,
-            },
-        };
-        if let (Some(terminal), Some(foreground)) = (object.terminal(), checked) {
-            process::check_foreground(terminal, foreground, TerminalUse::Change)?;
-        }
-        let is_held = match object {
-            Object::PtyMaster(_) => false,
-            _ => match object.terminal() {
-                Some(Terminal::Console(number)) => tty::with_console(number, |it| it.is_held()),
-                Some(Terminal::Pty(pty)) => self.pty(pty)?.is_held(),
-                None => false,
-            },
-        };
-        if is_held && !input.is_empty() {
-            return Err(VfsError::WouldBlock);
-        }
-        let offset = match (at, object) {
-            (Some(at), _) => at,
-            (None, Object::Node(node, NodeKind::File)) if file.append => self.info(node)?.size,
-            (None, _) => file.offset.load(Ordering::Relaxed),
-        };
-        let count = match object {
-            Object::Node(_, NodeKind::Device(device)) => {
-                self.write_device(device, offset, input)?
+        if let Some(Terminal::Console(number)) = file.object.terminal() {
+            let (stops, foreground, is_held) = tty::with_console(number, |console| {
+                (console.stops_output(), console.foreground, console.is_held())
+            });
+            if stops {
+                let terminal = Terminal::Console(number);
+                process::check_foreground(terminal, foreground, TerminalUse::Change)?;
             }
+            if is_held && !input.is_empty() {
+                return Err(VfsError::WouldBlock);
+            }
+        }
+        let offset = match at {
+            Some(at) => at,
+            None if kind == NodeKind::File && file.append => self.info(node)?.size,
+            None => file.offset.load(Ordering::Relaxed),
+        };
+        let count = match kind {
+            NodeKind::Device(device) => self.write_device(device, offset, input)?,
             // `File::write` goes on with these without the lock.
-            Object::Node(node, NodeKind::File) if matches!(self.volume(node)?, Volume::Proc) => {
+            NodeKind::File if matches!(self.volume(node)?, Volume::Proc) => {
                 return Err(VfsError::IsText(node.ino));
             }
-            Object::Node(node, _) => self.write_file(node, offset, input)?,
-            _ if at.is_some() => return Err(VfsError::NotSeekable),
-            Object::Pipe(pipe) => self.pipe_mut(pipe)?.write(input)?,
-            Object::PtyMaster(pty) => self.pty_mut(pty)?.write_master(input)?,
-            Object::PtySlave(pty) => self.pty_mut(pty)?.write_slave(input)?,
+            _ => self.write_file(node, offset, input)?,
         };
-        let file = self.file_mut(handle)?;
-        if matches!(file.object, Object::Node(..)) {
-            if at.is_none() {
-                *file.offset.get_mut() = offset + count as u64;
-            }
-            if count > 0 {
-                self.tell_open(handle, notices::MODIFY);
-            }
-        } else if count > 0 {
-            file.object.event().map(sched::notify);
+        if at.is_none() {
+            *self.file_mut(handle)?.offset.get_mut() = offset + count as u64;
+        }
+        if count > 0 {
+            self.tell_open(handle, notices::MODIFY);
         }
         Ok(count)
     }
@@ -2033,60 +1975,25 @@ impl Vfs {
 
     fn poll(&self, handle: &File) -> FsResult<PollReady> {
         let file = self.file(handle)?;
-        let ready = match file.object {
-            Object::Node(..) if file.is_hung_up() => PollReady {
-                read: true,
-                write: true,
+        if file.is_hung_up() {
+            return Ok(PollReady {
+                read: file.read,
+                write: file.write,
                 error: true,
                 hangup: true,
-            },
-            Object::Node(_, kind) => PollReady {
-                read: match kind {
-                    NodeKind::Device(DeviceKind::Keyboard) => false,
-                    _ => match file.object.terminal() {
-                        Some(Terminal::Console(number)) => {
-                            tty::with_console(number, |console| console.has_input())
-                        }
-                        _ => true,
-                    },
-                },
-                write: true,
-                ..PollReady::default()
-            },
-            Object::Pipe(index) => {
-                let pipe = self.pipes[index].as_ref().ok_or(VfsError::BadFd)?;
-                // Before the first writer of a named pipe, nothing has ended.
-                let has_ended = pipe.writers == 0 && self.has_peer(file);
-                PollReady {
-                    read: !pipe.is_empty() || has_ended,
-                    write: pipe.has_space() && pipe.readers > 0,
-                    error: file.write && pipe.readers == 0,
-                    hangup: file.read && has_ended,
-                }
+            });
+        }
+        let can_read = match (file.object, file.object.terminal()) {
+            (Object::Node(_, NodeKind::Device(DeviceKind::Keyboard)), _) => false,
+            (_, Some(Terminal::Console(number))) => {
+                tty::with_console(number, |console| console.has_input())
             }
-            Object::PtyMaster(index) => {
-                let pty = self.pty(index)?;
-                PollReady {
-                    read: pty.can_read_master(),
-                    write: pty.can_write_master(),
-                    error: pty.is_deserted(),
-                    hangup: pty.is_deserted() && !pty.has_output(),
-                }
-            }
-            Object::PtySlave(index) => {
-                let pty = self.pty(index)?;
-                PollReady {
-                    read: pty.can_read_slave(),
-                    write: pty.can_write_slave(),
-                    error: pty.masters == 0,
-                    hangup: pty.masters == 0,
-                }
-            }
+            _ => true,
         };
         Ok(PollReady {
-            read: ready.read && file.read,
-            write: ready.write && file.write,
-            ..ready
+            read: can_read && file.read,
+            write: file.write,
+            ..PollReady::default()
         })
     }
 
@@ -2256,6 +2163,7 @@ impl OpenFile {
             lock: None,
             entries: None,
             fifo: None,
+            stream: None,
             name: None,
             is_below: false,
             hangups: object.hangups(),
@@ -2991,7 +2899,7 @@ pub fn create_nameless(name: &str, mode: u16, seals: u32, user: Credentials) -> 
 
 /// Creates a pipe, and returns its ends for reading and writing.
 pub fn create_pipe(flags: u32) -> (File, File) {
-    let [output, input] = with_vfs(|vfs| vfs.create_pipe(flags));
+    let [output, input] = look(|vfs| vfs.create_pipe(flags));
     (File::new(output), File::new(input))
 }
 
@@ -3044,6 +2952,9 @@ impl File {
     pub fn read(&self, output: &mut [u8]) -> FsResult<usize> {
         if let Some(special) = self.special() {
             return special.read(output);
+        }
+        if let Some(result) = self.read_stream(output) {
+            return result;
         }
         let result = match look(|vfs| vfs.read_shared(self, None, output)) {
             Some(result) => result,
@@ -3116,6 +3027,9 @@ impl File {
 
     pub fn read_at(&self, offset: u64, output: &mut [u8]) -> FsResult<usize> {
         self.check_has_position()?;
+        if self.is_stream() {
+            return Err(self.why_not_at(self.rights().read));
+        }
         let result = match look(|vfs| vfs.read_shared(self, Some(offset), output)) {
             Some(result) => result,
             None => with_vfs(|vfs| vfs.read(self, Some(offset), output)),
@@ -3134,9 +3048,20 @@ impl File {
         }
     }
 
+    /// Why a stream cannot be used at a position.
+    fn why_not_at(&self, is_allowed: bool) -> VfsError {
+        match is_allowed {
+            true => VfsError::NotSeekable,
+            false => VfsError::BadFd,
+        }
+    }
+
     pub fn write(&self, input: &[u8]) -> FsResult<usize> {
         if let Some(special) = self.special() {
             return special.write(input);
+        }
+        if let Some(result) = self.write_stream(input) {
+            return result;
         }
         match self.write_to_volume(None, input) {
             Err(VfsError::IsText(ino)) => self.write_made(ino, None, input),
@@ -3146,6 +3071,9 @@ impl File {
 
     pub fn write_at(&self, offset: u64, input: &[u8]) -> FsResult<usize> {
         self.check_has_position()?;
+        if self.is_stream() {
+            return Err(self.why_not_at(self.rights().write));
+        }
         match self.write_to_volume(Some(offset), input) {
             Err(VfsError::IsText(ino)) => self.write_made(ino, Some(offset), input),
             result => result,
@@ -3160,7 +3088,7 @@ impl File {
         let (count, volume, is_sync) = self.without_gaps(|vfs| {
             let count = vfs.write(self, at, input)?;
             let file = vfs.file(self)?;
-            let is_sync = file.flags & O_DSYNC != 0;
+            let is_sync = self.status_flags() & O_DSYNC != 0;
             let volume = match file.object {
                 Object::Node(node, NodeKind::File) => {
                     if is_sync {
@@ -3302,7 +3230,7 @@ impl File {
         if let Handle::Special(_, status) = &*self.0 {
             return status.flags.load(Ordering::Relaxed);
         }
-        look(|vfs| vfs.file(self).map_or(0, |file| file.flags))
+        self.0.cell().map_or(0, |cell| cell.flags())
     }
 
     pub fn set_status_flags(&self, flags: u32, append: bool) {
@@ -3310,12 +3238,17 @@ impl File {
             status.flags.store(flags, Ordering::Relaxed);
             return;
         }
-        with_vfs(|vfs| {
-            if let Ok(file) = vfs.file_mut(self) {
-                file.flags = flags;
-                file.append = append;
-            }
-        });
+        if let Ok(cell) = self.0.cell() {
+            cell.set_flags(flags);
+        }
+        // Streams have no end where something could be added.
+        if !self.is_stream() {
+            with_vfs(|vfs| {
+                if let Ok(file) = vfs.file_mut(self) {
+                    file.append = append;
+                }
+            });
+        }
     }
 
     pub fn rights(&self) -> FdRights {
@@ -3329,15 +3262,12 @@ impl File {
             .map_or(FdRights::default(), |facts| facts.rights)
     }
 
-    /// Whether the other end of a named pipe has been opened. Always true for others.
-    pub fn has_peer(&self) -> bool {
-        self.facts().is_none_or(|facts| !facts.came_first)
-            || look(|vfs| vfs.file(self).map_or(true, |file| vfs.has_peer(file)))
-    }
-
     pub fn poll(&self) -> FsResult<PollReady> {
         if let Some(special) = self.special() {
             return Ok(special.poll());
+        }
+        if let Some(ready) = self.poll_stream() {
+            return Ok(ready);
         }
         look(|vfs| vfs.poll(self))
     }
@@ -3460,9 +3390,13 @@ impl File {
         if let Some(special) = self.special() {
             return special.readable_bytes();
         }
-        let waiting = with_vfs(|vfs| match vfs.file(self)?.object {
-            Object::PtyMaster(pty) => Ok(Some(vfs.pty(pty)?.output_len())),
-            Object::Pipe(pipe) => Ok(Some(vfs.pipe_mut(pipe)?.readable_bytes())),
+        if let Some(pipe) = self.pipe() {
+            return Ok(pipe.lock().readable_bytes());
+        }
+        if let Some(pty) = self.pty().filter(|_| self.is_pty_master()) {
+            return Ok(pty.lock().output_len());
+        }
+        let waiting = look(|vfs| match vfs.file(self)?.object {
             Object::Node(_, NodeKind::File) => {
                 let size = vfs.stat_open(self)?.info.size;
                 let rest = size.saturating_sub(vfs.file(self)?.offset.load(Ordering::Relaxed));
@@ -3471,27 +3405,6 @@ impl File {
             _ => Ok(None),
         })?;
         waiting.map_or_else(|| self.with_terminal(|terminal| terminal.available()), Ok)
-    }
-
-    /// Uses the pipe that this is an end of, and tells those who wait for it.
-    pub fn with_pipe<T>(&self, f: impl FnOnce(&mut Pipe) -> FsResult<T>) -> FsResult<T> {
-        if self.special().is_some() {
-            return Err(VfsError::BadFd);
-        }
-        let (event, result) = with_vfs(|vfs| {
-            let object = vfs.file(self)?.object;
-            let Object::Pipe(pipe) = object else {
-                return Err(VfsError::BadFd);
-            };
-            Ok((object.event(), f(vfs.pipe_mut(pipe)?)?))
-        })?;
-        event.map(sched::notify);
-        Ok(result)
-    }
-
-    pub fn is_pipe(&self) -> bool {
-        self.facts()
-            .is_some_and(|facts| matches!(facts.object(), Object::Pipe(_)))
     }
 
     /// Forgets the input of a terminal, its output that nobody has read yet, or both, as this
@@ -3505,46 +3418,27 @@ impl File {
         if from_keys {
             self.with_terminal(Discipline::flush)?;
         }
-        if to_screen {
-            with_vfs(|vfs| {
-                let object = vfs.file(self)?.object;
-                if let Some(Terminal::Pty(pty)) = object.terminal() {
-                    vfs.pty_mut(pty)?.forget_output();
-                    object.event().map(sched::notify);
-                }
-                Ok::<_, VfsError>(())
-            })?;
+        if to_screen && let Some(pty) = self.pty() {
+            pty.lock().forget_output();
+            self.tell_waiting();
         }
         Ok(())
     }
 
-    /// Lets nobody open the slave, or everyone who has the permission.
-    pub fn set_pty_lock(&self, is_locked: bool) -> FsResult<()> {
-        with_vfs(|vfs| match vfs.file(self)?.object {
-            Object::PtyMaster(pty) => {
-                vfs.pty_mut(pty)?.locked = is_locked;
-                Ok(())
-            }
-            _ => Err(VfsError::NotTerminal),
-        })
-    }
-
     /// Uses the settings of a terminal, from either end. `f` must be quick.
     pub fn with_terminal<T>(&self, f: impl FnOnce(&mut Discipline) -> T) -> FsResult<T> {
-        let (event, result) = with_vfs(|vfs| {
-            let file = vfs.file(self)?;
-            if file.is_hung_up() {
-                return Err(VfsError::Io);
+        let result = match (self.pty(), self.terminal()) {
+            (Some(pty), _) => f(&mut pty.lock().terminal),
+            (None, Some(Terminal::Console(number))) => {
+                if look(|vfs| vfs.file(self).map(OpenFile::is_hung_up))? {
+                    return Err(VfsError::Io);
+                }
+                tty::with_console(number, f)
             }
-            let event = file.object.event();
-            let result = match file.object.terminal().ok_or(VfsError::NotTerminal)? {
-                Terminal::Console(number) => tty::with_console(number, f),
-                Terminal::Pty(pty) => f(&mut vfs.pty_mut(pty)?.terminal),
-            };
-            Ok((event, result))
-        })?;
+            _ => return Err(VfsError::NotTerminal),
+        };
         // Other settings can make input available.
-        event.map(sched::notify);
+        self.tell_waiting();
         Ok(result)
     }
 
@@ -3562,41 +3456,42 @@ impl File {
         start: u64,
         is_nonblocking: bool,
     ) -> FsResult<ReadOutcome> {
-        with_vfs(|vfs| {
-            let file = vfs.file(self)?;
-            if !file.read {
-                return Err(VfsError::BadFd);
-            }
-            if file.is_hung_up() {
-                return Ok(ReadOutcome::Ready(Vec::new()));
-            }
-            let object = file.object;
-            let terminal = object.terminal().ok_or(VfsError::NotTerminal)?;
-            let read = |discipline: &mut Discipline| {
-                process::check_foreground(terminal, discipline.foreground, TerminalUse::Read)?;
-                let outcome = discipline.read(len, start, crate::time::uptime_millis());
-                if is_nonblocking && !matches!(outcome, ReadOutcome::Ready(_)) {
-                    let rest = discipline.read_now(len);
-                    if !rest.is_empty() {
-                        return Ok(ReadOutcome::Ready(rest));
-                    }
+        if self.special().is_none() && !self.rights().read {
+            return Err(VfsError::BadFd);
+        }
+        let terminal = self.terminal().ok_or(VfsError::NotTerminal)?;
+        let read = |discipline: &mut Discipline| {
+            process::check_foreground(terminal, discipline.foreground, TerminalUse::Read)?;
+            let outcome = discipline.read(len, start, crate::time::uptime_millis());
+            if is_nonblocking && !matches!(outcome, ReadOutcome::Ready(_)) {
+                let rest = discipline.read_now(len);
+                if !rest.is_empty() {
+                    return Ok(ReadOutcome::Ready(rest));
                 }
-                Ok(outcome)
-            };
-            let pty = match terminal {
-                Terminal::Pty(pty) => pty,
-                Terminal::Console(number) => return tty::with_console(number, read),
-            };
-            let pty = vfs.pty_mut(pty)?;
-            let outcome = read(&mut pty.terminal)?;
-            if matches!(outcome, ReadOutcome::Ready(_)) {
-                // There may be room for more now.
-                object.event().map(sched::notify);
-            } else if pty.masters == 0 {
-                return Ok(ReadOutcome::Ready(Vec::new()));
             }
             Ok(outcome)
-        })
+        };
+        let pty = match (self.pty(), terminal) {
+            (Some(pty), _) => pty,
+            (None, Terminal::Console(number)) => {
+                if look(|vfs| vfs.file(self).map(OpenFile::is_hung_up))? {
+                    return Ok(ReadOutcome::Ready(Vec::new()));
+                }
+                return tty::with_console(number, read);
+            }
+            (None, Terminal::Pty(_)) => return Err(VfsError::NotTerminal),
+        };
+        let mut pty = pty.lock();
+        let outcome = read(&mut pty.terminal)?;
+        let is_over = pty.masters == 0;
+        drop(pty);
+        if matches!(outcome, ReadOutcome::Ready(_)) {
+            // There may be room for more now.
+            self.tell_waiting();
+        } else if is_over {
+            return Ok(ReadOutcome::Ready(Vec::new()));
+        }
+        Ok(outcome)
     }
 }
 
@@ -3604,10 +3499,10 @@ impl File {
 pub fn disconnect_terminal(terminal: Terminal, session: Pid) -> Option<Pid> {
     match terminal {
         Terminal::Console(number) => tty::disconnect(number, session),
-        Terminal::Pty(pty) => with_vfs(|vfs| {
-            let discipline = &mut vfs.pty_mut(pty).ok()?.terminal;
+        Terminal::Pty(number) => streams::with_pty(number, |pty| {
+            let discipline = &mut pty.terminal;
             (discipline.session == Some(session)).then(|| discipline.end_session())?
-        }),
+        })?,
     }
 }
 
@@ -3925,8 +3820,5 @@ fn test() -> FsResult<()> {
 
 /// The group that a terminal has in the foreground.
 pub fn foreground_group(terminal: Terminal) -> Option<Pid> {
-    match terminal {
-        Terminal::Console(number) => tty::with_console(number, |console| console.foreground),
-        Terminal::Pty(number) => with_vfs(|vfs| vfs.pty_mut(number).ok()?.terminal.foreground),
-    }
+    terminal.foreground()
 }

@@ -384,6 +384,11 @@ impl Interface {
         self.send_to(mac_of_group(to.into()), &packet, None);
     }
 
+    /// Whether `take_unreachable` has something.
+    pub fn has_unreachable(&self) -> bool {
+        !self.unreachable.is_empty()
+    }
+
     /// Addresses that did not answer since the last call.
     pub fn take_unreachable(&mut self) -> Vec<IpAddr> {
         core::mem::take(&mut self.unreachable)

@@ -4,6 +4,8 @@
 pub mod check;
 mod journal;
 pub mod make;
+#[cfg(test)]
+mod model;
 
 use std::{fs::File, io, os::unix::fs::FileExt};
 

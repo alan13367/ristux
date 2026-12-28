@@ -7,7 +7,7 @@ use core::sync::atomic::Ordering;
 
 use super::{
     At, Credentials, DeviceKind, File, FsResult, NodeKind, NodeRef, Object, OpenCell, OpenFile,
-    OpenOptions, Vfs, VfsError, Volume, check_open_rights, notices::Name,
+    OpenOptions, Stream, Vfs, VfsError, Volume, check_open_rights, notices::Name, sched,
 };
 
 impl Vfs {
@@ -125,8 +125,16 @@ impl Vfs {
 
     pub(super) fn close_shared(&self, cell: &OpenCell) -> Option<FsResult<()>> {
         let file = cell.get(self);
-        let Object::Node(node, _) = file.object else {
-            return None;
+        let node = match (file.object, cell.facts().stream()) {
+            (Object::Node(node, _), _) => node,
+            // Nobody finds a pipe without a name, so it has no locks and nobody watches it.
+            (Object::Pipe(_), Some(Stream::Pipe(pipe))) if file.fifo.is_none() => {
+                pipe.lock().close(file.read, file.write);
+                self.open.remove(cell);
+                file.object.event().map(sched::notify);
+                return Some(Ok(()));
+            }
+            _ => return None,
         };
         let is_simple = !file.write && file.lock.is_none() && file.fifo.is_none();
         if !is_simple || !self.records.is_empty() || self.is_watched(node, file.name.as_ref()) {

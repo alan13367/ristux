@@ -2,8 +2,8 @@
 
 use std::{
     fs,
-    net::{SocketAddr, ToSocketAddrs},
     path::Path,
+    process::ExitCode,
     thread,
     time::{Duration, Instant, UNIX_EPOCH},
 };
@@ -11,8 +11,8 @@ use std::{
 use ristux_programs::dates;
 
 use super::{
+    asker::{self, Answer},
     kernel, local_minutes,
-    sntp::{self, Sample},
 };
 
 /// As those of systemd, with lines such as `NTP=192.168.0.1 time.example.org`.
@@ -50,37 +50,6 @@ fn servers() -> Vec<String> {
     servers
 }
 
-/// Asks one server after the other until one knows the time.
-fn ask(
-    servers: &[String],
-    last: Option<&(String, SocketAddr)>,
-) -> Result<(String, SocketAddr, Sample), String> {
-    if let Some((name, address)) = last
-        && servers.contains(name)
-        && let Ok(sample) = sntp::ask(*address)
-    {
-        return Ok((name.clone(), *address, sample));
-    }
-    let mut problem = "there is no server".to_owned();
-    for name in servers {
-        let found = (name.as_str(), 123).to_socket_addrs();
-        let found = match found {
-            Ok(found) => found,
-            Err(_) => {
-                problem = format!("{name} is not known");
-                continue;
-            }
-        };
-        for address in found.take(3) {
-            match sntp::ask(address) {
-                Ok(sample) => return Ok((name.clone(), address, sample)),
-                Err(err) => problem = format!("{name} ({}): {err}", address.ip()),
-            }
-        }
-    }
-    Err(problem)
-}
-
 /// Tells the kernel that the hardware has local time, if somebody has chosen that. The difference
 /// changes with summer and winter.
 fn tell_zone() {
@@ -101,7 +70,8 @@ fn begin_with_last() {
     }
 }
 
-fn save(name: &str, address: SocketAddr, sample: &Sample, interval: u64) {
+fn save(answer: &Answer, interval: u64) {
+    let Answer { name, address, sample } = answer;
     let text = format!(
         "server={name}\naddress={}\nstratum={}\noffset={}\ndelay={}\nerror={}\ntime={}\ninterval={interval}\n",
         address.ip(),
@@ -130,19 +100,25 @@ pub fn readable(nanos: i64) -> String {
     }
 }
 
-pub fn run() -> ! {
+pub fn run() -> ExitCode {
+    let Some(account) = asker::account() else {
+        eprintln!("There is no user for the questions to servers.");
+        // The unit says that this is not to be tried again.
+        return ExitCode::from(78);
+    };
     tell_zone();
     begin_with_last();
-    let mut last: Option<(String, SocketAddr)> = None;
+    let mut last: Option<Answer> = None;
     let mut answered = Instant::now();
     let (mut interval, mut failures) = (SHORTEST, 0u32);
     // The usual delay, to see when an answer was held up somewhere.
     let mut usual = i64::MAX / 8;
     loop {
         tell_zone();
-        let seconds = match ask(&servers(), last.as_ref()) {
-            Ok((name, address, sample)) => {
-                if last.as_ref().is_none_or(|(_, old)| *old != address) {
+        let seconds = match asker::ask(&account, &servers(), last.as_ref()) {
+            Ok(answer) => {
+                let Answer { name, address, sample } = &answer;
+                if last.as_ref().is_none_or(|last| last.address != *address) {
                     println!("The time comes from {name} ({}).", address.ip());
                     usual = i64::MAX / 8;
                 }
@@ -174,9 +150,9 @@ pub fn run() -> ! {
                         10_000_000..50_000_000 => interval,
                         _ => SHORTEST,
                     };
-                    save(&name, address, &sample, interval);
+                    save(&answer, interval);
                 }
-                last = Some((name, address));
+                last = Some(answer);
                 (answered, failures) = (Instant::now(), 0);
                 interval
             }

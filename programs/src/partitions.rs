@@ -1,4 +1,4 @@
-//! Changing the table of partitions of a disk. `disks::table` only reads it.
+//! Changing the table of partitions of a disk. `disks::table` only shows it.
 
 use std::{
     fs::File,
@@ -7,22 +7,15 @@ use std::{
     os::unix::fs::FileExt,
 };
 
+pub use ristux_partitions::Kind;
+use ristux_partitions::{
+    self as table, BACKUP_SECTORS, ENTRY_COUNT, Entry, Guid, OLD_COUNT, PRIMARY_SECTORS, Table, guid_text,
+    name_units, parse_guid, random_guid,
+};
+
 const SECTOR: u64 = 512;
-const SIGNATURE: &[u8; 8] = b"EFI PART";
-const HEADER_BYTES: usize = 92;
-const ENTRY_COUNT: usize = 128;
-const ENTRY_BYTES: usize = 128;
-const ENTRY_SECTORS: u64 = (ENTRY_COUNT * ENTRY_BYTES) as u64 / SECTOR;
 /// Where partitions begin and end, which suits all disks.
 pub const ALIGNMENT: u64 = 2048;
-/// The letters of a name in a GPT.
-const MOST_LETTERS: usize = 36;
-/// An old table has no room for more, and cannot count further.
-const OLD_COUNT: usize = 4;
-const PROTECTIVE: u8 = 0xee;
-const ACTIVE: u8 = 0x80;
-
-type Guid = [u8; 16];
 
 pub const EFI_SYSTEM: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
 pub const BIOS_BOOT: &str = "21686148-6449-6e6f-744e-656564454649";
@@ -30,13 +23,6 @@ pub const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
 pub const LINUX_SWAP: &str = "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f";
 pub const LINUX_LVM: &str = "e6d6d379-f507-44c2-a23c-238f2a3df928";
 pub const BASIC_DATA: &str = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Kind {
-    Gpt,
-    /// The table of old PCs, in the first sector.
-    Dos,
-}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Partition {
@@ -76,52 +62,6 @@ fn random<const N: usize>() -> io::Result<[u8; N]> {
     Ok(bytes)
 }
 
-fn random_guid() -> io::Result<Guid> {
-    let mut id = random::<16>()?;
-    // Version 4 (random), in the usual variant.
-    id[7] = id[7] & 0x0f | 0x40;
-    id[8] = id[8] & 0x3f | 0x80;
-    Ok(id)
-}
-
-/// The first three parts have the lowest byte first on the disk.
-fn swapped(mut id: Guid) -> Guid {
-    id[..4].reverse();
-    id[4..6].reverse();
-    id[6..8].reverse();
-    id
-}
-
-fn guid(text: &str) -> Option<Guid> {
-    let digits = text.replace('-', "");
-    let number = u128::from_str_radix(&digits, 16).ok()?;
-    (digits.len() == 32).then(|| swapped(number.to_be_bytes()))
-}
-
-fn guid_text(id: &Guid) -> String {
-    let digits = format!("{:032x}", u128::from_be_bytes(swapped(*id)));
-    let parts = [0..8, 8..12, 12..16, 16..20, 20..32];
-    parts.map(|part| digits[part].to_owned()).join("-")
-}
-
-fn crc32(bytes: &[u8]) -> u32 {
-    !bytes.iter().fold(u32::MAX, |crc, byte| {
-        (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
-            crc >> 1 ^ 0xedb8_8320 * (crc & 1)
-        })
-    })
-}
-
-fn number<const N: usize>(bytes: &[u8], at: usize) -> u64 {
-    let bytes = &bytes[at..at + N];
-    let next = |value, byte: &u8| value << 8 | u64::from(*byte);
-    bytes.iter().rev().fold(0, next)
-}
-
-fn put<const N: usize>(bytes: &mut [u8], at: usize, value: [u8; N]) {
-    bytes[at..at + N].copy_from_slice(&value);
-}
-
 fn mistake(text: impl Into<String>) -> io::Error {
     io::Error::other(text.into())
 }
@@ -130,7 +70,7 @@ impl Layout {
     /// An empty table. What the first sector has to start old computers stays.
     pub fn new(kind: Kind, sectors: u64, disk: &File) -> io::Result<Self> {
         let least = match kind {
-            Kind::Gpt => 2 * (ENTRY_SECTORS + 2) + ALIGNMENT,
+            Kind::Gpt => 2 * PRIMARY_SECTORS + ALIGNMENT,
             Kind::Dos => 2 * ALIGNMENT,
         };
         if sectors < least {
@@ -143,10 +83,10 @@ impl Layout {
             boot.fill(0);
         }
         let id = match kind {
-            Kind::Gpt => random_guid()?,
+            Kind::Gpt => random_guid(random()?),
             Kind::Dos => {
                 let mut id = [0; 16];
-                put(&mut id, 0, random::<4>()?);
+                id[..4].copy_from_slice(&random::<4>()?);
                 id
             }
         };
@@ -161,98 +101,50 @@ impl Layout {
 
     /// Reads a table, if there is one that this can change.
     pub fn read(disk: &File, sectors: u64) -> io::Result<Self> {
+        let read = |sector: u64, buffer: &mut [u8]| {
+            let place = sector.checked_mul(SECTOR);
+            place.is_some_and(|place| disk.read_exact_at(buffer, place).is_ok())
+        };
+        // Errors of the disk are something else than a disk without a table.
         let mut boot = [0; SECTOR as usize];
         disk.read_exact_at(&mut boot, 0)?;
-        if boot[510..] != [0x55, 0xaa] {
+        let has_gpt = boot[510..] == [0x55, 0xaa] && (0..4).any(|index| boot[450 + index * 16] == 0xee);
+        let table = table::read(Some(sectors), read).filter(|table| table.is_usual);
+        let table = table.ok_or_else(|| {
+            mistake(match has_gpt {
+                true => "the partition table is damaged or unusual",
+                false => "unrecognised disk label",
+            })
+        })?;
+        if table.kind == Kind::Dos && table.entries.is_empty() && table.id == [0; 16] {
             return Err(mistake("unrecognised disk label"));
         }
-        let old: Vec<&[u8]> = boot[446..510].chunks(16).collect();
-        if old.iter().any(|entry| entry[4] == PROTECTIVE) {
-            return Self::read_gpt(disk, sectors, boot);
-        }
-        let is_sane = |entry: &&[u8]| matches!(entry[0], 0 | ACTIVE);
-        let is_used = |entry: &&[u8]| entry[4] != 0;
-        // The first sector of a volume without partitions has the same mark, and other bytes here.
-        if !old.iter().all(is_sane) || !old.iter().any(is_used) && boot[440..444] == [0; 4] {
-            return Err(mistake("unrecognised disk label"));
-        }
-        let partitions = old.iter().zip(1..).filter(|(entry, _)| is_used(entry));
-        let partitions = partitions.map(|(entry, index)| Partition {
-            number: index,
-            start: number::<4>(entry, 8),
-            sectors: number::<4>(entry, 12),
-            kind: format!("{:#x}", entry[4]),
-            is_active: entry[0] == ACTIVE,
-            ..Partition::default()
-        });
-        let mut id = [0; 16];
-        id[..4].copy_from_slice(&boot[440..444]);
-        Ok(Self {
-            kind: Kind::Dos,
-            sectors,
-            partitions: partitions.collect(),
-            id,
-            boot,
-        })
-    }
-
-    fn read_gpt(disk: &File, sectors: u64, boot: [u8; SECTOR as usize]) -> io::Result<Self> {
-        let unusual = || mistake("the partition table is damaged or unusual");
-        // The other one is at the end, for when something has written over the start.
-        let places = [1, sectors.saturating_sub(1)];
-        let found = places.into_iter().find_map(|place| {
-            let mut header = [0; SECTOR as usize];
-            disk.read_exact_at(&mut header, place * SECTOR).ok()?;
-            let mut blank = header[..HEADER_BYTES].to_vec();
-            blank[16..20].fill(0);
-            let is_sane = header.starts_with(SIGNATURE)
-                && number::<4>(&header, 12) == HEADER_BYTES as u64
-                && number::<4>(&header, 16) == u64::from(crc32(&blank))
-                && number::<8>(&header, 24) == place
-                && number::<4>(&header, 80) == ENTRY_COUNT as u64
-                && number::<4>(&header, 84) == ENTRY_BYTES as u64;
-            let mut entries = vec![0; ENTRY_COUNT * ENTRY_BYTES];
-            let at = number::<8>(&header, 72).checked_mul(SECTOR);
-            disk.read_exact_at(&mut entries, at.filter(|_| is_sane)?).ok()?;
-            let is_whole = number::<4>(&header, 88) == u64::from(crc32(&entries));
-            is_whole.then_some((header, entries))
-        });
-        let (header, entries) = found.ok_or_else(unusual)?;
-        let sixteen = |bytes: &[u8], at: usize| {
-            let mut id = [0; 16];
-            id.copy_from_slice(&bytes[at..at + 16]);
-            id
-        };
-        let entries = entries.chunks(ENTRY_BYTES).zip(1..);
-        let partitions = entries.filter(|(entry, _)| entry[..16] != [0; 16]);
-        let partitions = partitions.map(|(entry, index)| {
-            let units = entry[56..].chunks(2).map(|it| u16::from_le_bytes([it[0], it[1]]));
-            let units: Vec<u16> = units.take_while(|unit| *unit != 0).collect();
-            let start = number::<8>(entry, 32);
-            Partition {
-                number: index,
-                start,
-                sectors: number::<8>(entry, 40).saturating_add(1).saturating_sub(start),
-                kind: guid_text(&sixteen(entry, 0)),
-                name: String::from_utf16_lossy(&units),
-                is_active: false,
-                uuid: sixteen(entry, 16),
-                attributes: number::<8>(entry, 48),
-            }
+        let partitions = table.entries.iter().map(|entry| Partition {
+            number: entry.number,
+            start: entry.start,
+            sectors: entry.sectors,
+            kind: match table.kind {
+                Kind::Gpt => guid_text(&entry.kind),
+                Kind::Dos => format!("{:#x}", entry.old_kind),
+            },
+            name: entry.name(),
+            is_active: entry.is_active,
+            uuid: entry.id,
+            attributes: entry.attributes,
         });
         Ok(Self {
-            kind: Kind::Gpt,
+            kind: table.kind,
             sectors,
             partitions: partitions.collect(),
-            id: sixteen(&header, 56),
-            boot,
+            id: table.id,
+            boot: table.boot,
         })
     }
 
     /// The sectors that partitions can have.
     pub fn usable(&self) -> Range<u64> {
         match self.kind {
-            Kind::Gpt => ENTRY_SECTORS + 2..self.sectors.saturating_sub(ENTRY_SECTORS + 1),
+            Kind::Gpt => table::usable(self.sectors),
             Kind::Dos => 1..self.sectors.min(u64::from(u32::MAX) + 1),
         }
     }
@@ -290,10 +182,10 @@ impl Layout {
     /// Adds a partition, and returns its number.
     pub fn add(&mut self, place: Range<u64>, kind: &str, name: &str) -> io::Result<u32> {
         let (most, is_kind) = match self.kind {
-            Kind::Gpt => (ENTRY_COUNT, guid(kind).is_some()),
+            Kind::Gpt => (ENTRY_COUNT, parse_guid(kind).is_some()),
             Kind::Dos => (OLD_COUNT, old_kind(kind).is_some()),
         };
-        if !is_kind || name.encode_utf16().count() > MOST_LETTERS {
+        if !is_kind || name_units(name).is_none() {
             return Err(mistake("this name or kind does not fit into the partition table"));
         }
         self.check_place(&place, None)?;
@@ -307,7 +199,7 @@ impl Layout {
             kind: kind.to_owned(),
             name: name.to_owned(),
             is_active: false,
-            uuid: random_guid()?,
+            uuid: random_guid(random()?),
             attributes: 0,
         });
         self.partitions.sort_by_key(|it| it.number);
@@ -337,90 +229,65 @@ impl Layout {
         if self.kind == Kind::Dos {
             return Err(mistake("msdos disk labels do not support partition names"));
         }
-        if name.encode_utf16().count() > MOST_LETTERS {
+        if name_units(name).is_none() {
             return Err(mistake("a name has at most 36 letters"));
         }
         self.get(number)?.name = name.to_owned();
         Ok(())
     }
 
+    fn table(&self) -> io::Result<Table> {
+        let entries = self.partitions.iter().map(|it| {
+            let kind = match self.kind {
+                Kind::Gpt => parse_guid(&it.kind),
+                Kind::Dos => Some([0; 16]),
+            };
+            Ok(Entry {
+                number: it.number,
+                start: it.start,
+                sectors: it.sectors,
+                kind: kind.ok_or_else(|| mistake("unknown kind of partition"))?,
+                old_kind: old_kind(&it.kind).unwrap_or(0x83),
+                id: it.uuid,
+                attributes: it.attributes,
+                name: name_units(&it.name).ok_or_else(|| mistake("a name has at most 36 letters"))?,
+                is_active: it.is_active,
+            })
+        });
+        Ok(Table {
+            kind: self.kind,
+            id: self.id,
+            boot: self.boot,
+            usable: self.usable(),
+            entries: entries.collect::<io::Result<_>>()?,
+            is_usual: true,
+            copy: None,
+        })
+    }
+
     /// Writes all of the table. With a GPT, one of the two is always whole.
     pub fn write(&self, disk: &File) -> io::Result<()> {
-        let mut boot = self.boot;
-        boot[446..510].fill(0);
-        put(&mut boot, 510, [0x55, 0xaa]);
+        let table = self.table()?;
         if self.kind == Kind::Dos {
-            boot[440..444].copy_from_slice(&self.id[..4]);
-            for it in &self.partitions {
-                let entry = &mut boot[446 + (it.number as usize - 1) * 16..][..16];
-                let short = |value: u64| {
-                    let value = u32::try_from(value).map_err(|_| mistake("the disk is too large"));
-                    value.map(u32::to_le_bytes)
-                };
-                entry[0] = if it.is_active { ACTIVE } else { 0 };
-                // Nobody uses these any more: they say that the sectors after them count.
-                put(entry, 1, [0xfe, 0xff, 0xff]);
-                entry[4] = old_kind(&it.kind).unwrap_or(0x83);
-                put(entry, 5, [0xfe, 0xff, 0xff]);
-                put(entry, 8, short(it.start)?);
-                put(entry, 12, short(it.sectors)?);
-            }
+            let boot = table.old_bytes().ok_or_else(|| mistake("the disk is too large"))?;
             // The parts of a GPT must not be found again.
             for place in [1, self.sectors - 1] {
                 let mut start = [0; 8];
                 disk.read_exact_at(&mut start, place * SECTOR)?;
-                if start == *SIGNATURE {
+                if &start == b"EFI PART" {
                     disk.write_all_at(&[0; SECTOR as usize], place * SECTOR)?;
                 }
             }
             disk.write_all_at(&boot, 0)?;
             return disk.sync_all();
         }
-
-        let mut entries = vec![0; ENTRY_COUNT * ENTRY_BYTES];
-        for it in &self.partitions {
-            let entry = &mut entries[(it.number as usize - 1) * ENTRY_BYTES..][..ENTRY_BYTES];
-            let kind = guid(&it.kind).ok_or_else(|| mistake("unknown kind of partition"))?;
-            put(entry, 0, kind);
-            put(entry, 16, it.uuid);
-            put(entry, 32, it.start.to_le_bytes());
-            put(entry, 40, (it.end() - 1).to_le_bytes());
-            put(entry, 48, it.attributes.to_le_bytes());
-            for (unit, letter) in entry[56..].chunks_mut(2).zip(it.name.encode_utf16()) {
-                unit.copy_from_slice(&letter.to_le_bytes());
-            }
-        }
-        let last = self.sectors - 1;
-        let header = |own: u64, other: u64, place: u64| {
-            let mut header = [0; SECTOR as usize];
-            put(&mut header, 0, *SIGNATURE);
-            put(&mut header, 8, 0x0001_0000u32.to_le_bytes());
-            put(&mut header, 12, (HEADER_BYTES as u32).to_le_bytes());
-            put(&mut header, 24, own.to_le_bytes());
-            put(&mut header, 32, other.to_le_bytes());
-            put(&mut header, 40, self.usable().start.to_le_bytes());
-            put(&mut header, 48, (self.usable().end - 1).to_le_bytes());
-            put(&mut header, 56, self.id);
-            put(&mut header, 72, place.to_le_bytes());
-            put(&mut header, 80, (ENTRY_COUNT as u32).to_le_bytes());
-            put(&mut header, 84, (ENTRY_BYTES as u32).to_le_bytes());
-            put(&mut header, 88, crc32(&entries).to_le_bytes());
-            let checksum = crc32(&header[..HEADER_BYTES]);
-            put(&mut header, 16, checksum.to_le_bytes());
-            header
-        };
-        // One entry that makes old programs see a full disk.
-        let covered = u32::try_from(last).unwrap_or(u32::MAX).to_le_bytes();
-        put(&mut boot, 446, [0, 0, 2, 0, PROTECTIVE, 0xff, 0xff, 0xff]);
-        put(&mut boot, 454, 1u32.to_le_bytes());
-        put(&mut boot, 458, covered);
-        let copy = last - ENTRY_SECTORS;
-        disk.write_all_at(&entries, copy * SECTOR)?;
-        disk.write_all_at(&header(last, 1, copy), last * SECTOR)?;
+        let tables = table.gpt_bytes(self.sectors);
+        disk.write_all_at(&tables.backup, (self.sectors - BACKUP_SECTORS) * SECTOR)?;
         disk.sync_all()?;
-        disk.write_all_at(&entries, 2 * SECTOR)?;
-        disk.write_all_at(&header(1, last, 2), SECTOR)?;
-        disk.write_all_at(&boot, 0)?;
+        // The first sector comes last, because it says that there is a GPT.
+        let (boot, rest) = tables.primary.split_at(SECTOR as usize);
+        disk.write_all_at(rest, SECTOR)?;
+        disk.write_all_at(boot, 0)?;
         disk.sync_all()
     }
 }

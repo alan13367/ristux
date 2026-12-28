@@ -8,10 +8,13 @@ name = "ristux-kernel"
 path = "src/main.rs"
 
 [dependencies]
+ristux-ext2 = { path = "../ext2" }
 ristux-fat = { path = "../fat" }
 ristux-foreign = { path = "../foreign" }
 ristux-keyboard = { path = "../keyboard" }
 ristux-monitor = { path = "../monitor" }
+ristux-net = { path = "../net" }
+ristux-partitions = { path = "../partitions" }
 ristux-terminal = { path = "../terminal" }
 ristux-wireless = { path = "../wireless" }
 

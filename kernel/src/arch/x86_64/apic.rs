@@ -46,6 +46,7 @@ static LOCAL: AtomicUsize = AtomicUsize::new(0);
 pub fn read(register: usize) -> u32 {
     match LOCAL.load(Ordering::Acquire) {
         0 => 0,
+        // SAFETY: the registers are mapped there.
         base => unsafe { ptr::read_volatile((base + register) as *const u32) },
     }
 }
@@ -53,6 +54,7 @@ pub fn read(register: usize) -> u32 {
 pub fn write(register: usize, value: u32) {
     let base = LOCAL.load(Ordering::Acquire);
     if base != 0 {
+        // SAFETY: the registers are mapped there.
         unsafe { ptr::write_volatile((base + register) as *mut u32, value) };
     }
 }
@@ -264,6 +266,7 @@ fn route(irq: u8, vector: u8, usual: u16) -> Option<Input> {
 }
 
 fn io_read(base: usize, register: u32) -> u32 {
+    // SAFETY: the callers have mapped the registers there.
     unsafe {
         ptr::write_volatile(base as *mut u32, register);
         ptr::read_volatile((base + 0x10) as *const u32)
@@ -271,6 +274,7 @@ fn io_read(base: usize, register: u32) -> u32 {
 }
 
 fn io_write(base: usize, register: u32, value: u32) {
+    // SAFETY: as above.
     unsafe {
         ptr::write_volatile(base as *mut u32, register);
         ptr::write_volatile((base + 0x10) as *mut u32, value);

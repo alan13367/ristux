@@ -20,6 +20,7 @@ use std::{
 };
 
 use ristux_programs::{
+    accounts::Account,
     dates, describe,
     http::{self, Body, Head, Times, Way, url::Url},
     models::{ADDRESS, DEFAULT, Lines, PASS_SOCKET, SOCKET, read_chunks},
@@ -118,37 +119,19 @@ fn become_user() -> Result<bool, String> {
     if unsafe { libc::geteuid() } != 0 {
         return Err("only root can start this".into());
     }
-    let users = fs::read_to_string("/etc/passwd").map_err(failed("/etc/passwd"))?;
-    let of_line = |line: &str| {
-        let mut parts = line.split(':');
-        let is_it = parts.next() == Some(USER);
-        let numbers = (
-            parts.nth(1)?.parse::<u32>().ok()?,
-            parts.next()?.parse::<u32>().ok()?,
-        );
-        is_it.then_some(numbers)
-    };
-    let Some((user, group)) = users.lines().find_map(of_line) else {
+    let Some(account) = Account::by_name(USER) else {
         return Ok(false);
     };
     for (place, mode) in [(PLACE, 0o700), ("/run/models", 0o755)] {
         fs::DirBuilder::new()
             .recursive(true)
             .create(place)
-            .and_then(|()| chown(place, Some(user), Some(group)))
+            .and_then(|()| chown(place, Some(account.user), Some(account.group)))
             .and_then(|()| fs::set_permissions(place, fs::Permissions::from_mode(mode)))
             .map_err(failed(place))?;
     }
-    // SAFETY: These calls take no pointers that are used. The order matters.
-    let is_done = unsafe {
-        libc::setgroups(0, std::ptr::null()) == 0
-            && libc::setgid(group) == 0
-            && libc::setuid(user) == 0
-    };
-    match is_done {
-        true => Ok(true),
-        false => Err(failed("becoming another user")(io::Error::last_os_error())),
-    }
+    account.become_it().map_err(failed("becoming another user"))?;
+    Ok(true)
 }
 
 /// Runs until the system stops.

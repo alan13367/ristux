@@ -76,6 +76,7 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     arch::x86_64::init();
     arch::x86_64::idt::trigger_breakpoint();
 
+    // SAFETY: the address comes from the boot loader.
     let boot_info = unsafe {
         multiboot::BootInfo::load(multiboot_info_addr as usize)
             .unwrap_or_else(|message| panic!("{}", message))

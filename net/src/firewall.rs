@@ -21,7 +21,7 @@ use alloc::{
 };
 use core::fmt::{self, Write};
 
-use super::address::{Block, IpAddr, Ipv4Addr, SocketAddress};
+use super::address::{Block, IpAddr, SocketAddress};
 
 /// Most rules, and longest text of all of them.
 const MOST_RULES: usize = 1024;
@@ -406,104 +406,115 @@ impl Firewall {
     }
 }
 
-/// Tests of the rules, which run at each start.
-pub fn self_test() -> bool {
-    let end = |address: [u8; 4], port| SocketAddress::new(Ipv4Addr(address), port);
-    let own = [192, 168, 0, 7];
-    let attempt = |protocol, from: [u8; 4], port| Attempt {
-        protocol,
-        from: end(from, 40_000),
-        to: end(own, port),
-        card: "eth0",
-    };
-    let (tcp, udp) = (Protocol::Tcp, Protocol::Udp);
-    let bad = [
-        "allow tcp 22",
-        "default limit",
-        "default deny\ndefault deny",
-        "default deny\nallow tcp 0",
-        "default deny\nallow tcp 9-5",
-        "default deny\nallow tcp 9,",
-        "default deny\nallow tcp 65536",
-        "default deny\nallow icmp",
-        "default deny\nallow tcp from 1.2.3",
-        "default deny\nallow tcp from 1.2.3.4/33",
-        "default deny\nallow tcp from 1.2.3.4 from 1.2.3.4",
-        "default deny\nallow tcp 22 from",
-        "default deny\npermit tcp 22",
-    ];
-    if bad.iter().any(|text| Plan::parse(text).is_some()) {
-        return false;
-    }
-    let text = "default deny # all others\n\n\
-                deny any from 10.0.0.9/32\n\
-                allow tcp 80\n\
-                allow udp 99,5000-5010 from 192.168.0.0/24 to 192.168.0.7/32 on eth0\n\
-                reject tcp 25\n\
-                limit tcp 22\n\
-                allow tcp 90 on eth1\n\
-                allow tcp 91 from 2001:db8::/32\n\
-                limit tcp 92\n";
-    let mut firewall = Firewall::new();
-    let before = firewall.decide(attempt(tcp, [10, 0, 0, 1], 1), 0);
-    let Some(plan) = Plan::parse(text) else {
-        return false;
-    };
-    firewall.change(plan);
-    let expected = [
-        (attempt(tcp, [10, 0, 0, 1], 80), Action::Allow),
-        (attempt(udp, [10, 0, 0, 1], 80), Action::Deny),
-        (attempt(tcp, [10, 0, 0, 9], 80), Action::Deny),
-        (attempt(udp, [192, 168, 0, 9], 99), Action::Allow),
-        (attempt(udp, [192, 168, 0, 9], 5000), Action::Allow),
-        (attempt(udp, [192, 168, 0, 9], 5010), Action::Allow),
-        (attempt(udp, [192, 168, 0, 9], 5011), Action::Deny),
-        (attempt(udp, [192, 168, 1, 9], 5000), Action::Deny),
-        (attempt(tcp, [1, 1, 1, 1], 25), Action::Reject),
-        (attempt(tcp, [1, 1, 1, 1], 90), Action::Deny),
-        (attempt(tcp, [1, 1, 1, 1], 443), Action::Deny),
-    ];
-    let decides = expected
-        .iter()
-        .all(|(attempt, action)| firewall.decide(*attempt, 0) == *action);
-    let mut limited =
-        |time| [(); 7].map(|()| firewall.decide(attempt(tcp, [1, 1, 1, 1], 22), time));
-    let (allow, reject) = (Action::Allow, Action::Reject);
-    let is_limited = limited(0) == [allow, allow, allow, allow, allow, reject, reject]
-        && limited(LIMIT_TIME)[0] == allow;
-    // Those with IPv6 are known by their network.
-    let v6 = |text: &str, port| Attempt {
-        from: SocketAddress::new(text.parse().unwrap_or(IpAddr::V4(Ipv4Addr::NONE)), 40_000),
-        ..attempt(tcp, [0; 4], port)
-    };
-    let knows_v6 = firewall.decide(v6("2001:db8:5::1", 91), 0) == allow
-        && firewall.decide(v6("2001:db9:5::1", 91), 0) == Action::Deny
-        && ["1::1", "1::2", "1::3", "1::4", "1::5"]
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::address::Ipv4Addr;
+
+    /// Tests of the rules, which run at each start.
+    fn self_test() -> bool {
+        let end = |address: [u8; 4], port| SocketAddress::new(Ipv4Addr(address), port);
+        let own = [192, 168, 0, 7];
+        let attempt = |protocol, from: [u8; 4], port| Attempt {
+            protocol,
+            from: end(from, 40_000),
+            to: end(own, port),
+            card: "eth0",
+        };
+        let (tcp, udp) = (Protocol::Tcp, Protocol::Udp);
+        let bad = [
+            "allow tcp 22",
+            "default limit",
+            "default deny\ndefault deny",
+            "default deny\nallow tcp 0",
+            "default deny\nallow tcp 9-5",
+            "default deny\nallow tcp 9,",
+            "default deny\nallow tcp 65536",
+            "default deny\nallow icmp",
+            "default deny\nallow tcp from 1.2.3",
+            "default deny\nallow tcp from 1.2.3.4/33",
+            "default deny\nallow tcp from 1.2.3.4 from 1.2.3.4",
+            "default deny\nallow tcp 22 from",
+            "default deny\npermit tcp 22",
+        ];
+        if bad.iter().any(|text| Plan::parse(text).is_some()) {
+            return false;
+        }
+        let text = "default deny # all others\n\n\
+                    deny any from 10.0.0.9/32\n\
+                    allow tcp 80\n\
+                    allow udp 99,5000-5010 from 192.168.0.0/24 to 192.168.0.7/32 on eth0\n\
+                    reject tcp 25\n\
+                    limit tcp 22\n\
+                    allow tcp 90 on eth1\n\
+                    allow tcp 91 from 2001:db8::/32\n\
+                    limit tcp 92\n";
+        let mut firewall = Firewall::new();
+        let before = firewall.decide(attempt(tcp, [10, 0, 0, 1], 1), 0);
+        let Some(plan) = Plan::parse(text) else {
+            return false;
+        };
+        firewall.change(plan);
+        let expected = [
+            (attempt(tcp, [10, 0, 0, 1], 80), Action::Allow),
+            (attempt(udp, [10, 0, 0, 1], 80), Action::Deny),
+            (attempt(tcp, [10, 0, 0, 9], 80), Action::Deny),
+            (attempt(udp, [192, 168, 0, 9], 99), Action::Allow),
+            (attempt(udp, [192, 168, 0, 9], 5000), Action::Allow),
+            (attempt(udp, [192, 168, 0, 9], 5010), Action::Allow),
+            (attempt(udp, [192, 168, 0, 9], 5011), Action::Deny),
+            (attempt(udp, [192, 168, 1, 9], 5000), Action::Deny),
+            (attempt(tcp, [1, 1, 1, 1], 25), Action::Reject),
+            (attempt(tcp, [1, 1, 1, 1], 90), Action::Deny),
+            (attempt(tcp, [1, 1, 1, 1], 443), Action::Deny),
+        ];
+        let decides = expected
             .iter()
-            .all(|from| firewall.decide(v6(from, 92), 0) == allow)
-        && firewall.decide(v6("1::6", 92), 0) == reject
-        && firewall.decide(v6("1:0:0:1::6", 92), 0) == allow;
-    let answer = attempt(udp, [8, 8, 8, 8], 1234);
-    let unasked = firewall.decide(answer, 0);
-    firewall.note_question(1234, answer.from, 0);
-    let answered = firewall.decide(answer, PATIENCE - 1);
-    let too_late = firewall.decide(answer, PATIENCE);
-    (0..2 * MOST_QUESTIONS as u32).for_each(|address| {
-        let to = SocketAddress::new(Ipv4Addr(address.to_be_bytes()), 1);
-        firewall.note_question(1, to, 0);
-    });
-    let is_bounded = firewall.questions.len() == MOST_QUESTIONS;
-    let shown = firewall.describe(PATIENCE);
-    let same = Plan::parse(&shown).is_some_and(|plan| plan.rules.len() == firewall.rules.len());
-    let tells = shown.contains("allow tcp 80 # 1\n");
-    before == Action::Allow
-        && decides
-        && is_limited
-        && knows_v6
-        && (unasked, answered, too_late) == (Action::Deny, Action::Allow, Action::Deny)
-        && is_bounded
-        && same
-        && tells
-        && shown
-            .contains("# refused tcp 1.1.1.1:40000 to 192.168.0.7:443 on eth0, 1 times, 180 s ago")
+            .all(|(attempt, action)| firewall.decide(*attempt, 0) == *action);
+        let mut limited =
+            |time| [(); 7].map(|()| firewall.decide(attempt(tcp, [1, 1, 1, 1], 22), time));
+        let (allow, reject) = (Action::Allow, Action::Reject);
+        let is_limited = limited(0) == [allow, allow, allow, allow, allow, reject, reject]
+            && limited(LIMIT_TIME)[0] == allow;
+        // Those with IPv6 are known by their network.
+        let v6 = |text: &str, port| Attempt {
+            from: SocketAddress::new(text.parse().unwrap_or(IpAddr::V4(Ipv4Addr::NONE)), 40_000),
+            ..attempt(tcp, [0; 4], port)
+        };
+        let knows_v6 = firewall.decide(v6("2001:db8:5::1", 91), 0) == allow
+            && firewall.decide(v6("2001:db9:5::1", 91), 0) == Action::Deny
+            && ["1::1", "1::2", "1::3", "1::4", "1::5"]
+                .iter()
+                .all(|from| firewall.decide(v6(from, 92), 0) == allow)
+            && firewall.decide(v6("1::6", 92), 0) == reject
+            && firewall.decide(v6("1:0:0:1::6", 92), 0) == allow;
+        let answer = attempt(udp, [8, 8, 8, 8], 1234);
+        let unasked = firewall.decide(answer, 0);
+        firewall.note_question(1234, answer.from, 0);
+        let answered = firewall.decide(answer, PATIENCE - 1);
+        let too_late = firewall.decide(answer, PATIENCE);
+        (0..2 * MOST_QUESTIONS as u32).for_each(|address| {
+            let to = SocketAddress::new(Ipv4Addr(address.to_be_bytes()), 1);
+            firewall.note_question(1, to, 0);
+        });
+        let is_bounded = firewall.questions.len() == MOST_QUESTIONS;
+        let shown = firewall.describe(PATIENCE);
+        let same = Plan::parse(&shown).is_some_and(|plan| plan.rules.len() == firewall.rules.len());
+        let tells = shown.contains("allow tcp 80 # 1\n");
+        before == Action::Allow
+            && decides
+            && is_limited
+            && knows_v6
+            && (unasked, answered, too_late) == (Action::Deny, Action::Allow, Action::Deny)
+            && is_bounded
+            && same
+            && tells
+            && shown
+                .contains("# refused tcp 1.1.1.1:40000 to 192.168.0.7:443 on eth0, 1 times, 180 s ago")
+    }
+
+    #[test]
+    fn all_is_right() {
+        assert!(self_test());
+    }
 }

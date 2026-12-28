@@ -237,54 +237,64 @@ pub fn group_report(groups: &[Ipv6Addr]) -> Vec<u8> {
 /// Where such reports go to: all routers that care about groups.
 pub const REPORT_GROUP: Ipv6Addr = Ipv6Addr([0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x16]);
 
-pub fn self_test() -> bool {
-    let target = Ipv6Addr([0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3]);
-    let mac = Some(MacAddr([2, 0, 0, 0, 0, 9]));
-    let messages = [
-        Message::Solicitation { target, mac },
-        Message::Solicitation { target, mac: None },
-        Message::Advertisement {
-            target,
-            mac,
-            is_router: false,
-            is_answer: true,
-            overrides: true,
-        },
-    ];
-    let is_same = messages
-        .iter()
-        .all(|message| Message::parse(&message.to_bytes()).as_ref() == Some(message));
-    // What a router at home says: a prefix, its own address, and who looks up names.
-    let mut bytes = Vec::from([134, 0, 0, 0, 64, 0, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0]);
-    bytes.extend_from_slice(&[1, 1, 2, 0, 0, 0, 0, 9, 5, 1, 0, 0, 0, 0, 5, 0xd4]);
-    bytes.extend_from_slice(&[3, 4, 64, 0xc0, 0, 0, 14, 16, 0, 0, 7, 8, 0, 0, 0, 0]);
-    bytes.extend_from_slice(&target.0);
-    bytes.extend_from_slice(&[25, 3, 0, 0, 0, 0, 0, 60]);
-    bytes.extend_from_slice(&target.0);
-    bytes.extend_from_slice(&[24, 2, 48, 0, 0, 0, 0, 30, 0xfd, 0, 0, 1, 0, 2, 0xff, 0xff]);
-    let is_read = matches!(
-        Message::parse(&bytes),
-        Some(Message::Router(message))
-            if message.mac == mac
-                && message.lifetime == 1800
-                && message.mtu == Some(1492)
-                && message.prefixes.len() == 1
-                && message.prefixes[0].is_near
-                && message.prefixes[0].is_free
-                && message.prefixes[0].valid == 3600
-                && message.prefixes[0].preferred == 1800
-                && message.prefixes[0].block.has(IpAddr::V6(target))
-                && message.names == [(target, 60)]
-                && "fd00:1:2::/48".parse() == Ok(message.routes[0].0)
-    );
-    // Options that are cut off, or have no length, must not confuse it.
-    let is_careful = (16..bytes.len()).all(|len| {
-        let mut broken = Vec::from(&bytes[..len]);
-        let has_all = Message::parse(&broken).is_some();
-        // The beginning of one that ends at once.
-        broken.extend_from_slice(&[3, 0]);
-        let is_refused = len % 8 != 0 || Message::parse(&broken).is_none();
-        is_refused && (!has_all || len % 8 == 0)
-    });
-    is_same && is_read && is_careful
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn self_test() -> bool {
+        let target = Ipv6Addr([0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3]);
+        let mac = Some(MacAddr([2, 0, 0, 0, 0, 9]));
+        let messages = [
+            Message::Solicitation { target, mac },
+            Message::Solicitation { target, mac: None },
+            Message::Advertisement {
+                target,
+                mac,
+                is_router: false,
+                is_answer: true,
+                overrides: true,
+            },
+        ];
+        let is_same = messages
+            .iter()
+            .all(|message| Message::parse(&message.to_bytes()).as_ref() == Some(message));
+        // What a router at home says: a prefix, its own address, and who looks up names.
+        let mut bytes = Vec::from([134, 0, 0, 0, 64, 0, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&[1, 1, 2, 0, 0, 0, 0, 9, 5, 1, 0, 0, 0, 0, 5, 0xd4]);
+        bytes.extend_from_slice(&[3, 4, 64, 0xc0, 0, 0, 14, 16, 0, 0, 7, 8, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&target.0);
+        bytes.extend_from_slice(&[25, 3, 0, 0, 0, 0, 0, 60]);
+        bytes.extend_from_slice(&target.0);
+        bytes.extend_from_slice(&[24, 2, 48, 0, 0, 0, 0, 30, 0xfd, 0, 0, 1, 0, 2, 0xff, 0xff]);
+        let is_read = matches!(
+            Message::parse(&bytes),
+            Some(Message::Router(message))
+                if message.mac == mac
+                    && message.lifetime == 1800
+                    && message.mtu == Some(1492)
+                    && message.prefixes.len() == 1
+                    && message.prefixes[0].is_near
+                    && message.prefixes[0].is_free
+                    && message.prefixes[0].valid == 3600
+                    && message.prefixes[0].preferred == 1800
+                    && message.prefixes[0].block.has(IpAddr::V6(target))
+                    && message.names == [(target, 60)]
+                    && "fd00:1:2::/48".parse() == Ok(message.routes[0].0)
+        );
+        // Options that are cut off, or have no length, must not confuse it.
+        let is_careful = (16..bytes.len()).all(|len| {
+            let mut broken = Vec::from(&bytes[..len]);
+            let has_all = Message::parse(&broken).is_some();
+            // The beginning of one that ends at once.
+            broken.extend_from_slice(&[3, 0]);
+            let is_refused = len % 8 != 0 || Message::parse(&broken).is_none();
+            is_refused && (!has_all || len % 8 == 0)
+        });
+        is_same && is_read && is_careful
+    }
+
+    #[test]
+    fn all_is_right() {
+        assert!(self_test());
+    }
 }

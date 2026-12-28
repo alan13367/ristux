@@ -19,8 +19,8 @@ What a program can reach can be limited further, by a sandbox and by filters for
 
 ## Files
 
-The file system is ext2 with the journal of ext3. Blocks are read and written in place, files can
-have holes, and directories grow and move. An open file is tied to its inode, not to its name.
+The file system is ext2 with the journal of ext3, in the crate `ext2/`. Blocks are read and written in place,
+files can have holes, and directories grow and move. An open file is tied to its inode, not to its name.
 
 - **The journal.** The volume with the system gets one at its first start. Changes wait up to five
   seconds in memory, and then become one transaction, so an operation is on the disk completely or
@@ -28,13 +28,16 @@ have holes, and directories grow and move. An open file is tied to its inode, no
 - **Power cuts.** `scripts/power_cuts.py` cuts the power at any time in work with files, and loses
   any of the writes that were not flushed. `e2fsck` then finds nothing wrong, and all files have
   the right contents.
+- **Large directories.** The disk has the names in a list, as ext2 wants it. Once a directory is used, an index
+  of it is kept in memory (`names.rs`), so finding a name takes as long among ten as among ten thousand.
 - **One cache.** `read`, `write`, and mappings use the same pages; see [Memory](#memory).
 - **Reading ahead.** When a program reads a file from the start to the end, a thread already reads the
   next 256 KiB while the program works with the last ones (`fs/vfs/ahead.rs`).
 - **Many at once.** What only looks at the file system shares its lock: finding, opening, reading, and
   closing files that exist (`fs/vfs/shared.rs`). Whoever changes something has the lock alone. If one of
   the simple ways finds a case that is not simple, such as a file that somebody watches, it does
-  nothing, and the way with the whole lock starts again.
+  nothing, and the way with the whole lock starts again. Reading and writing pipes, sockets, and terminals
+  needs only a lock of the open file (`fs/vfs/streams.rs`), so they never wait for work on a disk.
 - **Sticks and cards.** The crate `fat/` reads and writes FAT12, FAT16, FAT32, and exFAT, for the
   kernel and for programs such as `mkfs.fat` and `fsck.fat`. These volumes have no journal, so the
   order of writing protects them: a mark that the volume is in use, contents, the table of clusters,
@@ -70,9 +73,11 @@ have holes, and directories grow and move. An open file is tied to its inode, no
   reading is about a quarter slower than without. Encryption protects a disk that somebody takes
   away, but not from somebody who changes it and brings it back.
 
-`fs_check` tests files on the disk and in memory, and `fat_check` those on FAT and exFAT. The tests of
-`fat/` compare a volume with a model through many changes, cut the power at any time, and repair random
-damage. They run on the host with `scripts/unit_tests.py`, like those of `terminal/`. For `foreign/`, those
+`fs_check` tests files on the disk and in memory, and `fat_check` those on FAT and exFAT. The tests of `fat/`
+and `ext2/` compare a volume with a model through many changes, cut the power at any time, and read volumes
+with random damage. Those of `ext2/` are in `programs/src/ext2/model.rs`, because `fsck.ext2`, which has code
+of its own, judges the volumes. `ROUNDS=30` does more of it. They run on the host with
+`scripts/unit_tests.py`. For `foreign/`, those
 of `programs` compare images that Linux has made with what Linux finds there, and read them with random
 damage. `scripts/make_test_volumes.sh` makes the images.
 
@@ -200,21 +205,28 @@ program is found by its process, and whoever ends lets all of its threads go.
 ## Network
 
 TCP follows RFC 9293, 5681, 6298, and 6582: segments, reordering, windows, retransmission, and congestion
-control. 256 KiB can be under way in each direction, and up to 4 MiB on connections that could be faster
+control. The crate `net/` has the protocols, which know neither cards nor programs, and `kernel/src/net/` the
+sockets and the rest. 256 KiB can be under way in each direction, and up to 4 MiB on connections that could be faster
 with more. After a loss, the other end hears what has arrived behind the gap (RFC 2018), so it does not send
 that again. It frees closed connections and refuses those that nobody accepts. DHCP runs in the background,
 notices the cable, and renews the address. Drivers only pass frames on, and never invent answers. A thread
-of the kernel does the work when the card interrupts, or when something is due. `net/counters.rs` counts
+of the kernel does the work when the card interrupts, or when something is due. `counters.rs` counts
 packets, connections, and errors for `/proc/net/snmp`, which `netstat -s` shows.
 
-**IPv4 and IPv6** share everything but their headers. `IpAddr` (`net/address.rs`) is either of them,
-`net/packet.rs` reads and writes both, and `net/parcels.rs` puts split packets together again. A
+**Locks.** TCP, the other sockets, the firewall, and the cards have a spin lock each, so a program that sends
+a few bytes does not wait for a download of another one. Each packet takes several of them for that, so they
+are held together where that is possible. Only one CPU at a time takes packets from the cards, because their
+order matters. Whoever needs more than one lock takes them in this order: the receiver, then one of TCP, the
+other sockets, and the firewall, and then the cards.
+
+**IPv4 and IPv6** share everything but their headers. `IpAddr` (`address.rs`) is either of them,
+`packet.rs` reads and writes both, and `parcels.rs` puts split packets together again. A
 socket for `::` also gets what comes with IPv4, unless the program sets `IPV6_V6ONLY`. A card has
-any number of addresses (`net/interface.rs`), and `net/routes.rs` holds the table of routes: the
+any number of addresses (`kernel/src/net/interface.rs`), and `routes.rs` there holds the table of routes: the
 longest prefix decides, then the cost, and a card without its cable comes last.
 
 With IPv6, each card first gives itself an address for its own network (`fe80::`), and asks for
-routers. `net/discovery.rs` reads what they announce: networks, routes, the size of packets, and who
+routers. `discovery.rs` reads what they announce: networks, routes, the size of packets, and who
 looks up names. From each network the card makes one address, which stays the same there but tells
 nobody which computer it is in other networks: it is computed from the network and 32 secret bytes,
 which `init` keeps in `/var/lib/network/secret` (RFC 7217). Before an address is used, the card asks
@@ -222,7 +234,7 @@ whether somebody else has it. The address `fe80::1` can exist in the network of 
 the kernel the number of the card is part of such an address (`IpAddr::on_card`), and programs see it
 as `sin6_scope_id`. A way on which only smaller packets fit is remembered for ten minutes.
 
-**The firewall** decides who may begin to talk to this computer (`net/firewall.rs`). Answers to what
+**The firewall** decides who may begin to talk to this computer (`firewall.rs`). Answers to what
 programs here have asked always arrive, for UDP for three minutes, and so does everything within the
 computer. The first rule that fits decides. From the start, only SSH is allowed, which nobody serves
 until it is turned on. So a server that a program starts for itself is not open to everybody in a
@@ -231,8 +243,15 @@ café, and `sudo ufw allow 8080/tcp` opens it. `ufw` works like that of Ubuntu, 
 nobody gets in. `ufw status verbose` shows whom the firewall has refused. What programs may reach
 outside is a matter of sandboxes, and there are no rules for that.
 
-At every start the kernel tests this with two simulated computers and a bad wire between them.
-`net_check` tests what programs see.
+At every start the kernel tests this with two simulated computers and a bad wire between them. The tests of
+`net/` do more of it on the host: packets, messages, and rules of strangers, and connections over networks
+that lose, repeat, and mix packets. `net_check` tests what programs see.
+
+## Stricter checks
+
+The scenarios run a kernel that stops when a number wraps around or an assertion is wrong
+(`make iso KERNEL_PROFILE=checked`). In the usual one, numbers wrap around silently. Numbers for which that
+is right say so with `wrapping_add` and the like.
 
 ## Tests that can fail
 
@@ -250,7 +269,7 @@ first three.
 | Processors | At most 64. All devices interrupt the first one. |
 | Memory | At most 64 GiB. Files stay in memory as long as nobody else needs it. No swap, and no large pages for programs. |
 | Kernel heap | It starts with 16 MiB and grows in pieces of 2 MiB, as far as there is free memory below 4 GiB, and gives them back when they are empty. A sixteenth of the memory, from 32 to 512 MiB, is kept free for it: programs and files do not get that. The system stops when nothing is left. |
-| Locks | The process table and the file system have one lock each. Programs that only read files share that one, but whoever writes, creates, or deletes has it alone. |
+| Locks | The process table and the file system have one lock each. Programs that only read files share that one, but whoever writes, creates, or deletes has it alone. All connections of TCP share one, and one CPU at a time receives. |
 | Security | The kernel and our own programs are always at the same address; only what they use is at random ones. Threads on the same core can watch each other, and the microcode is the one that the firmware has loaded. |
 | Rights | A process is root or it is not: no capabilities, ACLs, extended attributes, or `/etc/gshadow`. |
 | Other volumes | Only the volume with the system gets a journal by itself. Others have one after `mkfs.ext3`. After a power cut, those without can have lost blocks, and need `fsck.ext2`. ext4 and NTFS can only be read. |

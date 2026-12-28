@@ -27,6 +27,7 @@ impl SerialPort {
     }
 
     pub fn init(&mut self) {
+        // SAFETY: these are the registers of the port, if there is one, and the caller has it alone.
         unsafe {
             port::outb(self.base + 1, 0x00);
             port::outb(self.base + 3, 0x80);
@@ -42,6 +43,7 @@ impl SerialPort {
     /// Most PCs have no serial port. Reads then return a fixed value, so check
     /// that bytes sent in loopback mode come back.
     fn loopback_works(&mut self) -> bool {
+        // SAFETY: as above.
         unsafe {
             port::outb(self.base + 4, 0x1e);
             let works = [0xae, 0x51].iter().all(|byte| {
@@ -55,6 +57,7 @@ impl SerialPort {
     }
 
     fn transmit_empty(&self) -> bool {
+        // SAFETY: reading this register changes nothing.
         unsafe { port::inb(self.base + 5) & 0x20 != 0 }
     }
 
@@ -67,6 +70,7 @@ impl SerialPort {
             self.present = false;
             return;
         }
+        // SAFETY: the port is there, and the caller has it alone.
         unsafe {
             port::outb(self.base, byte);
         }
@@ -94,6 +98,7 @@ pub fn start_terminal() {
     let mut port = SERIAL1.lock();
     port.is_terminal = !crate::tty::logs_input();
     if port.present {
+        // SAFETY: as above.
         unsafe {
             port::outb(port.base + 1, 0x01);
         }
