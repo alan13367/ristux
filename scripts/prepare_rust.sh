@@ -48,7 +48,8 @@ for crate in "$output"/library/vendor/libc-*; do
 done
 python3 scripts/lib/ristux_std_patch.py "$output" toolchain/rust-overlay
 
-rustc "+$version" --edition=2024 --cfg ristux_ld_host userland/src/bin/ristux_ld.rs -o "$output/ristux-ld"
+# It links about a hundred programs, so it is worth optimizing.
+rustc "+$version" -O --edition=2024 --cfg ristux_ld_host userland/src/bin/ristux_ld.rs -o "$output/ristux-ld"
 "$output/ristux-ld" --self-test >/dev/null
 "$output/ristux-ld" --self-test-archive >/dev/null
 echo "the source of the standard library and the linker are in $output"

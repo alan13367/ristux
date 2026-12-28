@@ -79,12 +79,14 @@ to Ristux. Paste text there: the window of QEMU cannot receive it.
 ## Test
 
 ```sh
-scripts/smoke_test.sh            # full boot test
+scripts/smoke_test.sh            # the checks for every change, several at a time
+scripts/check_all.sh             # all scenarios
 scripts/quick_fixture.sh <name>  # one scenario, for example commands
+scripts/unit_tests.py            # the tests that need no virtual machine
 scripts/debug_qemu.sh            # start paused, with GDB on port 1234
 ```
 
-The smoke test writes its serial log to `/tmp/ristux-smoke-serial.log`. The
+The first two write the serial logs to `build/checks/`. The
 kernel also tests itself at every boot and prints `Kernel self-test harness
 passed.`
 

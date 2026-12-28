@@ -547,7 +547,9 @@ impl Window {
         };
         let transfers = self.state.clipboard.files();
         let connection = self.connection.as_fd();
+        let mut is_quiet = true;
         system::wait(connection, files, &transfers, timeout)?.map_or(Ok(()), |is_ready| {
+            is_quiet = !is_ready.connection;
             if let Some(guard) = guard.filter(|_| is_ready.connection) {
                 match guard.read() {
                     Ok(_) => {}
@@ -559,8 +561,12 @@ impl Window {
             self.state.events.extend(events);
             Ok(())
         })?;
-        self.state.repeat(Instant::now());
-        self.dispatch()
+        self.dispatch()?;
+        // After a busy time, the end of a key may be among what has just come, or behind it.
+        if is_quiet {
+            self.state.repeat(Instant::now());
+        }
+        Ok(())
     }
 
     fn dispatch(&mut self) -> io::Result<()> {

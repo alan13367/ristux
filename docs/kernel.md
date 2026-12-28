@@ -76,8 +76,8 @@ have holes, and directories grow and move. An open file is tied to its inode, no
 
 `fs_check` tests files on the disk and in memory, and `fat_check` those on FAT and exFAT. The tests of
 `fat/` compare a volume with a model through many changes, cut the power at any time, and repair
-random damage. They run on the host with `cargo test`, like those of `terminal/`. For `foreign/`, `cargo test` in
-`programs` compares images that Linux has made with what Linux finds there, and reads them with
+random damage. They run on the host with `scripts/unit_tests.py`, like those of `terminal/`. For `foreign/`, those of
+`programs` compare images that Linux has made with what Linux finds there, and read them with
 random damage. `scripts/make_test_volumes.sh` makes the images.
 
 ## Memory

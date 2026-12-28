@@ -1,57 +1,44 @@
 #!/usr/bin/env bash
+# Builds the system and runs what should work after every change: a session of a user with a
+# restart, the compiler and Cargo, and the checks of the kernel and of the commands. Each has a
+# virtual machine of its own, and as many run at the same time as fit (scripts/check_all.sh).
+# `scripts/check_all.sh` without names has these and all others.
+#
+# Usage: scripts/smoke_test.sh [-j COUNT]
+#
+# The logs are in build/checks/. RISTUX_SMOKE_REBUILD=0 takes the images as they are, and ISO_IMAGE
+# and DISK_IMAGE name others. With RISTUX_SMOKE_TOOLCHAIN_ONLY=1, only the compiler and Cargo are
+# checked, by the program in RISTUX_SMOKE_TOOLCHAIN_COMMAND: tc, tcp, tcg, or tcgs. The last two
+# need the sshd of this computer.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-RUST_VERSION="${RISTUX_RUST_VERSION:-$(cat toolchain/rust-version)}"
-RUST_VERSION_RE="${RUST_VERSION//./\\.}"
-QEMU_BIN="${QEMU:-qemu-system-x86_64}"
-ISO_IMAGE="${ISO_IMAGE:-build/ristux.iso}"
-DISK_IMAGE="${DISK_IMAGE:-build/disk.img}"
-SERIAL_LOG="${RISTUX_SERIAL_LOG:-/tmp/ristux-smoke-serial.log}"
-REBOOT_SERIAL_LOG="${RISTUX_REBOOT_SERIAL_LOG:-/tmp/ristux-smoke-reboot-serial.log}"
-QEMU_FLAGS="${QEMU_FLAGS:-}"
-REBUILD="${RISTUX_SMOKE_REBUILD:-1}"
-TOOLCHAIN_ONLY="${RISTUX_SMOKE_TOOLCHAIN_ONLY:-0}"
-TOOLCHAIN_COMMAND="${RISTUX_SMOKE_TOOLCHAIN_COMMAND:-tcp}"
-SLEEP_SCALE="${RISTUX_SMOKE_SLEEP_SCALE:-1}"
-SSHD_PORT="${RISTUX_SMOKE_SSHD_PORT:-22422}"
-SSHD_PID=""
-if [[ -z "$QEMU_FLAGS" ]]; then
-  QEMU_FLAGS="-m 2048M -smp 4 -cpu max"
+export RISTUX_CHECK_REBUILD="${RISTUX_SMOKE_REBUILD:-1}"
+
+if [[ "${RISTUX_SMOKE_TOOLCHAIN_ONLY:-0}" != 1 ]]; then
+  exec scripts/check_all.sh "$@" session toolchain-smoke commands sandboxes network python processes memory \
+    terminals tracing input display system documentation rust-std files ipc permissions
 fi
 
-cleanup_smoke_sshd() {
-  if [[ -n "$SSHD_PID" ]]; then
-    kill "$SSHD_PID" 2>/dev/null || true
-    wait "$SSHD_PID" 2>/dev/null || true
-  fi
-  rm -f /tmp/ristux-smoke-sshd-host-key /tmp/ristux-smoke-sshd-host-key.pub \
-    /tmp/ristux-smoke-sshd.pid /tmp/ristux-ssh-repo
-}
-trap cleanup_smoke_sshd EXIT
-
-rm -f "$SERIAL_LOG" "$REBOOT_SERIAL_LOG"
-if [[ "$REBUILD" != "0" ]]; then
-  make iso
-fi
-
-if [[ "$TOOLCHAIN_ONLY" == "1" && "$TOOLCHAIN_COMMAND" =~ ^tcgs?$ ]]; then
+line="${RISTUX_SMOKE_TOOLCHAIN_COMMAND:-tcp}"
+if [[ "$line" =~ ^tcgs?$ ]]; then
   sshd_bin="${SSHD:-/usr/sbin/sshd}"
-  sshd_user="${RISTUX_SMOKE_SSHD_USER:-$(id -un)}"
-  [[ "$sshd_user" =~ ^[a-z0-9._-]+$ ]] || {
-    echo "smoke_test: SSH fixture username is not keyboard-injectable: $sshd_user" >&2
-    exit 1
-  }
+  sshd_port="${RISTUX_SMOKE_SSHD_PORT:-22422}"
   test -x "$sshd_bin"
-  cp rootfs/testdata/ssh-smoke-id_ed25519 /tmp/ristux-smoke-sshd-host-key
-  cp rootfs/testdata/ssh-smoke-id_ed25519.pub /tmp/ristux-smoke-sshd-host-key.pub
-  chmod 600 /tmp/ristux-smoke-sshd-host-key
-  ln -sfn "$PWD/build/testdata/cargo-git-dependency" /tmp/ristux-ssh-repo
+  # The programs in Ristux ask for this name.
+  repository=/tmp/ristux-ssh-repo
+  scratch="$(mktemp -d)"
+  sshd_pid=""
+  trap '[[ -z "$sshd_pid" ]] || kill "$sshd_pid" 2>/dev/null || true; rm -rf "$scratch"; rm -f "$repository"' EXIT
+  cp rootfs/testdata/ssh-smoke-id_ed25519 "$scratch/host-key"
+  cp rootfs/testdata/ssh-smoke-id_ed25519.pub "$scratch/host-key.pub"
+  chmod 600 "$scratch/host-key"
+  ln -sfn "$PWD/build/testdata/cargo-git-dependency" "$repository"
   # The key accepted here is public in this repository, so listen only on this
   # computer. QEMU's 10.0.2.2 reaches it.
   "$sshd_bin" -D -e -f /dev/null \
-    -h /tmp/ristux-smoke-sshd-host-key \
-    -p "$SSHD_PORT" \
+    -h "$scratch/host-key" \
+    -p "$sshd_port" \
     -o ListenAddress=127.0.0.1 \
     -o "AuthorizedKeysFile=$PWD/rootfs/testdata/ssh-smoke-id_ed25519.pub" \
     -o StrictModes=no \
@@ -59,402 +46,18 @@ if [[ "$TOOLCHAIN_ONLY" == "1" && "$TOOLCHAIN_COMMAND" =~ ^tcgs?$ ]]; then
     -o KbdInteractiveAuthentication=no \
     -o UsePAM=no \
     -o AcceptEnv=GIT_PROTOCOL \
-    -o PidFile=/tmp/ristux-smoke-sshd.pid \
+    -o "PidFile=$scratch/sshd.pid" \
     -o LogLevel=VERBOSE \
     >/tmp/ristux-smoke-sshd.log 2>&1 &
-  SSHD_PID=$!
+  sshd_pid=$!
   for _ in {1..50}; do
-    nc -z 127.0.0.1 "$SSHD_PORT" >/dev/null 2>&1 && break
-    command sleep 0.1
+    nc -z 127.0.0.1 "$sshd_port" >/dev/null 2>&1 && break
+    sleep 0.1
   done
-  nc -z 127.0.0.1 "$SSHD_PORT" >/dev/null 2>&1
-fi
-
-sleep() {
-  local duration="$1"
-  if [[ "$SLEEP_SCALE" != "1" ]]; then
-    duration="$(awk -v duration="$duration" -v scale="$SLEEP_SCALE" \
-      'BEGIN { value = duration * scale; if (value < 0.001) value = 0.001; printf "%.3f", value }')"
-  fi
-  command sleep "$duration"
-}
-
-QEMU_ARGS=(-cdrom "$ISO_IMAGE")
-QEMU_ARGS+=($QEMU_FLAGS)
-QEMU_ARGS+=(
-  -drive "file=$DISK_IMAGE,if=none,id=hd0,format=raw"
-  -device "virtio-blk-pci,drive=hd0"
-  # Port 7 sends everything back, and port 80 gives a fixed answer.
-  -netdev "user,id=net0,guestfwd=tcp:10.0.2.100:7-cmd:cat,guestfwd=tcp:10.0.2.100:80-cmd:cat rootfs/testdata/http-answer.txt"
-  -device "virtio-net-pci,netdev=net0"
-)
-
-CHECK_END='(_check[a-z ]*|(sandbox|linux|documentation)\.sh|python\.py): ([0-9]+ passed|left files)'
-
-wait_for_serial() {
-  local pattern="$1"
-  local timeout="$2"
-  local elapsed=0
-  while (( elapsed < timeout * 10 )); do
-    if [[ -f "$SERIAL_LOG" ]] && grep -Eq "$pattern" "$SERIAL_LOG"; then
-      return 0
-    fi
-    command sleep 0.1
-    ((elapsed += 1))
-  done
-  echo "smoke_test: timed out waiting for serial pattern: $pattern" >&2
-  return 1
-}
-
-# Waits until more check programs than this have ended.
-wait_for_check() {
-  local deadline=$((SECONDS + 180))
-  while (( SECONDS < deadline )); do
-    if (( $(grep -Ec "$CHECK_END" "$SERIAL_LOG") > $1 )); then
-      return 0
-    fi
-    command sleep 0.2
-  done
-  echo "smoke_test: a check program does not end" >&2
-  return 1
-}
-
-# Waits for the toolchain script, and stops early if it ended without finishing:
-# then the log ends with the shell prompt.
-wait_for_toolchain() {
-  local deadline=$((SECONDS + ${RISTUX_SMOKE_CARGO_WORKSPACE_WAIT:-3600}))
-  local at_prompt=0
-  while (( SECONDS < deadline )); do
-    grep -q 'toolchain-smoke: done' "$SERIAL_LOG" && return 0
-    if [[ "$(tail -c 2 "$SERIAL_LOG")" == [#$]' ' ]]; then
-      ((at_prompt += 1))
-    else
-      at_prompt=0
-    fi
-    if (( at_prompt >= 5 )); then
-      echo "smoke_test: the toolchain script failed in the guest; end of its output:" >&2
-      grep -av 'keyboard scancode' "$SERIAL_LOG" | tail -20 >&2
-      return 1
-    fi
-    command sleep 1
-  done
-  echo "smoke_test: timed out waiting for the toolchain script" >&2
-  return 1
-}
-
-send_text() {
-  local text="$1"
-  local delay="${2:-${RISTUX_SMOKE_KEY_DELAY:-0.12}}"
-  local i ch
-  for ((i = 0; i < ${#text}; i++)); do
-    ch="${text:i:1}"
-    case "$ch" in
-      [a-z0-9]) printf 'sendkey %s\n' "$ch" ;;
-      ' ') printf 'sendkey spc\n' ;;
-      '|') printf 'sendkey alt-1\n' ;;
-      '&') printf 'sendkey shift-6\n' ;;
-      '$') printf 'sendkey shift-4\n' ;;
-      '*') printf 'sendkey shift-bracket_right\n' ;;
-      '/') printf 'sendkey shift-7\n' ;;
-      ':') printf 'sendkey shift-dot\n' ;;
-      "'") printf 'sendkey minus\n' ;;
-      '"') printf 'sendkey shift-2\n' ;;
-      '.') printf 'sendkey dot\n' ;;
-      '-') printf 'sendkey slash\n' ;;
-      '_') printf 'sendkey shift-slash\n' ;;
-      '=') printf 'sendkey shift-0\n' ;;
-      '>') printf 'sendkey shift-less\n' ;;
-      '<') printf 'sendkey less\n' ;;
-      '~') printf 'sendkey alt-n\n' ;;
-      *) echo "smoke_test: unsupported key '$ch'" >&2; exit 1 ;;
-    esac
-    sleep "$delay"
-  done
-}
-
-# Types a line, and waits some seconds for what it does.
-enter() {
-  send_text "$1"
-  sleep 1
-  printf 'sendkey ret\n'
-  sleep "${2:-3}"
-}
-
-normalize_serial_noise() {
-  local log="$1"
-  # A progress bar goes back to the start of its line, where other text can follow.
-  local tmp="${log}.normalized"
-  perl -0pe 's/(keyboard scancode 0x[0-9a-fA-F]+|timer tick [0-9]+)\r?\n//g; s/\e\[[0-9;]*[mK]//g; s/\r(?!\r*\n)/\n/g' "$log" > "$tmp"
-  mv "$tmp" "$log"
-}
-
-set +e
-(
-  set -e
-  trap 'printf "quit\\n"' EXIT
-  wait_for_serial 'login: ' "${RISTUX_SMOKE_BOOT_WAIT:-180}"
-  sleep 2
-  enter "root"
-  if [[ "$TOOLCHAIN_ONLY" == "1" ]]; then
-    case "$TOOLCHAIN_COMMAND" in
-      tcp) toolchain_line="tcp" ;;
-      tcg|tcgs) toolchain_line="$TOOLCHAIN_COMMAND $sshd_user $SSHD_PORT" ;;
-      *) toolchain_line="$TOOLCHAIN_COMMAND" ;;
-    esac
-    send_text "$toolchain_line"
-    sleep 1
-    printf 'sendkey ret\n'
-    wait_for_toolchain
-    printf 'quit\n'
-    trap - EXIT
-    exit 0
-  fi
-  enter "stty -a"
-  enter 'echo $system_profile'
-  enter 'echo $user_profile'
-  enter "touch /tmp/glob_a" 2
-  enter "touch /tmp/glob_b" 2
-  enter "echo /tmp/glob_*"
-  enter "echo hello"
-  enter "export foo=bar"
-  enter 'echo "$foo baz"'
-  enter "echo 'two words'"
-  enter "vi /home/note"
-  enter "ihello from edit" 2
-  printf 'sendkey esc\n'
-  sleep 1
-  enter ":wq"
-  enter "cat /home/note"
-  enter "echo hello | cat" 5
-  enter "cat /etc/motd"
-  enter "pkg list"
-  enter "touch /home/marker" 2
-  enter "echo persisted > /home/marker"
-  enter "echo again >> /home/marker"
-  enter "cat /home/marker"
-  enter "exit" 4
-  enter "alice"
-  enter "id"
-  enter 'echo $user_profile'
-  enter "touch /etc/foo"
-  enter "touch ~/foo"
-  enter "su" 4
-  enter "id"
-  enter "sleep 60 &"
-  enter "jobs"
-  enter "fg" 2
-  printf 'sendkey ctrl-c\n'
-  sleep 4
-  enter "echo after ctrlc"
-  enter "sleep 60" 2
-  printf 'sendkey ctrl-z\n'
-  sleep 4
-  enter "jobs"
-  enter "bg"
-  enter "fg" 2
-  printf 'sendkey ctrl-c\n'
-  sleep 4
-  enter "echo after ctrlz"
-  enter "ping -c 1 10.0.2.2"
-  enter "ping -c 1 127.0.0.1"
-  enter "curl http://10.0.2.100/"
-  for check in "command_check /usr/share/testdata/commands/*.txt" fs_check perm_check tty_check input_check display_check mem_check sys_check trace_check net_check ipv6_check sandbox_check filter_check sandbox_command_check linux_check python_check documentation_check \
-    "net_check outside 10.0.2.100 7" proc_check ipc_check std_check "fs_check keep"; do
-    # The end of the last one, whose name can be the beginning of this one.
-    finished="$(grep -Ec "$CHECK_END" "$SERIAL_LOG" || true)"
-    send_text "$check"
-    sleep 1
-    printf 'sendkey ret\n'
-    wait_for_check "$finished"
-    sleep 1
-  done
-  send_text "tc"
-  sleep 1
-  printf 'sendkey ret\n'
-  wait_for_toolchain
-  printf 'quit\n'
-  trap - EXIT
-) | "$QEMU_BIN" "${QEMU_ARGS[@]}" -display none -no-reboot \
-  -serial "file:$SERIAL_LOG" -monitor stdio >/tmp/ristux-smoke-monitor.log
-qemu_status=$?
-set -e
-if [[ $qemu_status -ne 0 ]]; then
-  echo "smoke_test: first QEMU run exited with status $qemu_status; checking serial assertions" >&2
-fi
-
-if [[ "$TOOLCHAIN_ONLY" == "1" ]]; then
-  normalize_serial_noise "$SERIAL_LOG"
-  grep -q "TTY canonical line ready: $TOOLCHAIN_COMMAND" "$SERIAL_LOG"
-  grep -Eq "cargo $RUST_VERSION_RE \([0-9a-f]+ [0-9]{4}-[0-9]{2}-[0-9]{2}\)" "$SERIAL_LOG"
-  if [[ "$TOOLCHAIN_COMMAND" == "tcp" ]]; then
-    grep -q "ssh-client-ok" "$SERIAL_LOG"
-    grep -q "Compiling identity-macro v0.1.0" "$SERIAL_LOG"
-    grep -q "^proc-macro-ok$" "$SERIAL_LOG"
-  elif [[ "$TOOLCHAIN_COMMAND" =~ ^tcgs?$ ]]; then
-    if [[ "$TOOLCHAIN_COMMAND" == "tcg" ]]; then
-      grep -q "^cargo-local-git-ok$" "$SERIAL_LOG"
-    fi
-    grep -q "^cargo-ssh-git-ok$" "$SERIAL_LOG"
-  fi
-  grep -q "toolchain-smoke: done" "$SERIAL_LOG"
-  if grep -q "kernel panic" "$SERIAL_LOG"; then
-    echo "kernel panic found in $SERIAL_LOG" >&2
+  nc -z 127.0.0.1 "$sshd_port" >/dev/null 2>&1 || {
+    echo "smoke_test: $sshd_bin does not start; see /tmp/ristux-smoke-sshd.log" >&2
     exit 1
-  fi
-  echo "Ristux toolchain smoke test passed"
-  exit 0
+  }
+  line="$line ${RISTUX_SMOKE_SSHD_USER:-$(id -un)} $sshd_port"
 fi
-
-set +e
-(
-  set -e
-  # In this subshell, wait for output of the second boot.
-  SERIAL_LOG="$REBOOT_SERIAL_LOG"
-  trap 'printf "quit\\n"' EXIT
-  wait_for_serial 'login: ' "${RISTUX_SMOKE_BOOT_WAIT:-180}"
-  sleep 2
-  enter "root"
-  enter "cat /home/marker"
-  enter "fs_check kept"
-  enter "mount"
-  printf 'quit\n'
-  trap - EXIT
-) | "$QEMU_BIN" "${QEMU_ARGS[@]}" -display none -no-reboot \
-  -serial "file:$REBOOT_SERIAL_LOG" -monitor stdio >/tmp/ristux-smoke-reboot-monitor.log
-qemu_status=$?
-set -e
-if [[ $qemu_status -ne 0 ]]; then
-  echo "smoke_test: reboot QEMU run exited with status $qemu_status; checking serial assertions" >&2
-fi
-
-grep -q "keyboard scancode" "$SERIAL_LOG"
-normalize_serial_noise "$SERIAL_LOG"
-normalize_serial_noise "$REBOOT_SERIAL_LOG"
-
-grep -q "SMP self-test passed" "$SERIAL_LOG"
-grep -q "CPUs: 4 in use." "$SERIAL_LOG"
-grep -q "userspace CPU(s)" "$SERIAL_LOG"
-grep -q "AP 1 entering scheduler idle loop" "$SERIAL_LOG"
-grep -q "Linux syscall ABI ready" "$SERIAL_LOG"
-grep -Eq "Ext2 mounted (from [^[:space:]]+ )?as / with devfs, procfs, and tmpfs overlays\\." "$SERIAL_LOG"
-grep -q "Networking self-test passed: DHCP, ARP, IPv6, ICMP, UDP, TCP with losses." "$SERIAL_LOG"
-grep -Eq "Framebuffer console self-test passed|No linear framebuffer; the console uses VGA text mode" "$SERIAL_LOG"
-grep -q "Console self-test passed\\." "$SERIAL_LOG"
-grep -q "Kernel self-test harness passed" "$SERIAL_LOG"
-grep -q "init: spawning /bin/login" "$SERIAL_LOG"
-grep -q "login: " "$SERIAL_LOG"
-grep -q "[#$] " "$SERIAL_LOG"
-grep -q "TTY canonical line ready: root" "$SERIAL_LOG"
-grep -q "speed 38400 baud; rows 50; columns 160;" "$SERIAL_LOG"
-grep -q "isig icanon iexten echo" "$SERIAL_LOG"
-grep -q "profile-system" "$SERIAL_LOG"
-grep -q "profile-root" "$SERIAL_LOG"
-grep -q "/tmp/glob_a /tmp/glob_b" "$SERIAL_LOG"
-grep -q "bar baz" "$SERIAL_LOG"
-grep -q "two words" "$SERIAL_LOG"
-grep -q "hello from edit" "$SERIAL_LOG"
-grep -q "ristux package archive path online" "$SERIAL_LOG"
-grep -q "^base-files 0.1.0$" "$SERIAL_LOG"
-grep -q "rustc $RUST_VERSION" "$SERIAL_LOG"
-grep -q "^x86_64-unknown-ristux$" "$SERIAL_LOG"
-grep -Eq "cargo $RUST_VERSION_RE \([0-9a-f]+ [0-9]{4}-[0-9]{2}-[0-9]{2}\)" "$SERIAL_LOG"
-grep -Eq "rustdoc $RUST_VERSION_RE \([0-9a-f]+ [0-9]{4}-[0-9]{2}-[0-9]{2}\)" "$SERIAL_LOG"
-grep -q "ristux-ld: self-test linked static ELF64 ET_EXEC" "$SERIAL_LOG"
-grep -q "ristux-ld: self-test linked archive/rlib input" "$SERIAL_LOG"
-grep -q "ristux-ld: self-test linked relocatable ELF64 ET_DYN" "$SERIAL_LOG"
-if [[ "$(grep -Ec "^toolchain.sh: [0-9]+ passed, 0 failed" "$SERIAL_LOG")" != 2 ]]; then
-  echo "toolchain_check did not pass twice in $SERIAL_LOG" >&2
-  exit 1
-fi
-grep -Eq 'Creating binary .*`cargo-smoke` package' "$SERIAL_LOG"
-grep -q '^edition = "2024"$' "$SERIAL_LOG"
-grep -q "Compiling cargo-smoke v0.1.0" "$SERIAL_LOG"
-grep -q "Finished \`dev\` profile" "$SERIAL_LOG"
-grep -q 'Running `target/debug/cargo-smoke`' "$SERIAL_LOG"
-grep -q "^cargo-smoke-ok$" "$SERIAL_LOG"
-grep -q "^ssh-client-ok$" "$SERIAL_LOG"
-grep -q "Compiling workspace-app v0.1.0" "$SERIAL_LOG"
-grep -q "workspace-build-script: build-script-ok" "$SERIAL_LOG"
-grep -q "Compiling identity-macro v0.1.0" "$SERIAL_LOG"
-grep -q "^proc-macro-ok$" "$SERIAL_LOG"
-grep -q "name: rustc" "$SERIAL_LOG"
-grep -Eq "^needs: .*ristux-ld$" "$SERIAL_LOG"
-grep -q "name: cargo" "$SERIAL_LOG"
-grep -q "toolchain-smoke: done" "$SERIAL_LOG"
-grep -q "name: rust-std-libs" "$SERIAL_LOG"
-grep -q "/usr/lib/rustlib/x86_64-unknown-ristux/lib/libcore-.*\\.rlib" "$SERIAL_LOG"
-grep -q "/usr/lib/rustlib/x86_64-unknown-ristux/lib/liballoc-.*\\.rlib" "$SERIAL_LOG"
-grep -q "/usr/lib/rustlib/x86_64-unknown-ristux/lib/libcompiler_builtins-.*\\.rlib" "$SERIAL_LOG"
-if grep -Eq " (tcc|dropbear|dbclient|libc|libc-dev) " "$SERIAL_LOG"; then
-  echo "unexpected C toolchain package in $SERIAL_LOG" >&2
-  exit 1
-fi
-grep -q "persisted" "$SERIAL_LOG"
-grep -q "again" "$SERIAL_LOG"
-grep -q "TTY canonical line ready: alice" "$SERIAL_LOG"
-grep -q "uid=1000(alice) gid=1000(alice)" "$SERIAL_LOG"
-grep -q "profile-alice" "$SERIAL_LOG"
-grep -q "touch: cannot touch '/etc/foo': Permission denied" "$SERIAL_LOG"
-grep -q "uid=0(root) gid=0(root)" "$SERIAL_LOG"
-grep -Eq "\[1\]\+ +Running +sleep 60 &" "$SERIAL_LOG"
-grep -q "TTY delivered signal 2 to foreground pgrp" "$SERIAL_LOG"
-grep -q "after ctrlc" "$SERIAL_LOG"
-grep -q "TTY delivered signal 20 to foreground pgrp" "$SERIAL_LOG"
-grep -Eq "\[1\]\+ +Stopped +sleep 60" "$SERIAL_LOG"
-grep -Eq "\[1\]\+ sleep 60 &" "$SERIAL_LOG"
-grep -q "after ctrlz" "$SERIAL_LOG"
-grep -q "1 packets transmitted, 1 received" "$SERIAL_LOG"
-grep -q "64 bytes from 127.0.0.1" "$SERIAL_LOG"
-grep -q "ristux tcp ok" "$SERIAL_LOG"
-grep -Eq "^command_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
-grep -Eq "^fs_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
-grep -Eq "^perm_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
-grep -Eq "^proc_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
-grep -Eq "^ipc_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
-grep -Eq "^tty_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
-grep -Eq "^input_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
-grep -Eq "^display_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
-grep -Eq "^mem_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
-grep -Eq "^sys_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
-grep -Eq "^trace_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
-grep -Eq "^sandbox_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
-grep -Eq "^filter_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
-grep -Eq "^sandbox.sh: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
-grep -Eq "^documentation.sh: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
-grep -q "^fs_check: left files for the next start$" "$SERIAL_LOG"
-grep -Eq "^std_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
-grep -Eq "^net_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
-grep -Eq "^ipv6_check: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
-grep -Eq "^net_check outside: [0-9]+ passed, 0 failed" "$SERIAL_LOG"
-grep -q "Kernel self-test harness passed" "$REBOOT_SERIAL_LOG"
-grep -Eq "Ext2 mounted (from [^[:space:]]+ )?as / with devfs, procfs, and tmpfs overlays\\." "$REBOOT_SERIAL_LOG"
-grep -q "persisted" "$REBOOT_SERIAL_LOG"
-grep -Eq "^fs_check: [0-9]+ passed, 0 failed after a restart$" "$REBOOT_SERIAL_LOG"
-grep -q "on / type ext2" "$REBOOT_SERIAL_LOG"
-grep -q "tmpfs on /tmp" "$REBOOT_SERIAL_LOG"
-if [[ "$(grep -o "hello" "$SERIAL_LOG" | wc -l | tr -d ' ')" -lt 4 ]]; then
-  echo "expected echo and pipeline output in $SERIAL_LOG" >&2
-  exit 1
-fi
-if [[ "$(grep -o "[#$] " "$SERIAL_LOG" | wc -l | tr -d ' ')" -lt 3 ]]; then
-  echo "expected prompt to return after pipeline in $SERIAL_LOG" >&2
-  exit 1
-fi
-if grep -q "kernel panic" "$SERIAL_LOG"; then
-  echo "kernel panic found in $SERIAL_LOG" >&2
-  exit 1
-fi
-if grep -q "kernel panic" "$REBOOT_SERIAL_LOG"; then
-  echo "kernel panic found in $REBOOT_SERIAL_LOG" >&2
-  exit 1
-fi
-if grep -Eq "^[a-z0-9_. ]+: [0-9]+ passed, [1-9][0-9]* failed" "$SERIAL_LOG" "$REBOOT_SERIAL_LOG"; then
-  echo "failed checks found in $SERIAL_LOG or $REBOOT_SERIAL_LOG" >&2
-  exit 1
-fi
-if grep -Eq "User page fault|userland panic|: (fork|cannot make pipe): " "$SERIAL_LOG" "$REBOOT_SERIAL_LOG"; then
-  echo "userspace failure found in $SERIAL_LOG or $REBOOT_SERIAL_LOG" >&2
-  exit 1
-fi
-
-echo "ristux smoke test passed: $SERIAL_LOG and $REBOOT_SERIAL_LOG"
+RISTUX_QUICK_REBUILD="$RISTUX_CHECK_REBUILD" scripts/quick_fixture.sh toolchain-smoke "$line"

@@ -91,6 +91,6 @@ Shared connections (`ControlMaster`), forwarding of Unix sockets, X11, tunnels,
 compression.
 
 `scripts/quick_fixture.sh ssh` runs `/bin/ssh_check` with our programs at both ends.
-`cargo test -p ristux-ssh` on the development computer tests the protocol without a network.
+`scripts/unit_tests.py ssh/` on the development computer tests the protocol without a network.
 After changes to the protocol, also try the programs of OpenSSH in both directions:
 `make run-ssh` forwards port 10022 to the server.

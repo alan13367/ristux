@@ -14,10 +14,16 @@ DISK_IMAGE="${DISK_IMAGE:-build/disk.img}"
 SERIAL_LOG="${RISTUX_QUICK_SERIAL_LOG:-/tmp/ristux-quick-${SCENARIO}.log}"
 QEMU_FLAGS="${QEMU_FLAGS:-}"
 BOOT_TIMEOUT="${RISTUX_QUICK_BOOT_TIMEOUT:-300}"
-KEY_DELAY="${RISTUX_QUICK_KEY_DELAY:-0.01}"
+# How long a key is held, in milliseconds. The next one comes as long after it.
+KEY_HOLD="${RISTUX_QUICK_KEY_HOLD:-6}"
+# How long something that was typed may take when nothing says that it is done. A prompt ends
+# this early, and so does a step that waits for something itself.
 COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-4}"
 TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-120}"
-EXPECT_TIMEOUT="${RISTUX_QUICK_EXPECT_TIMEOUT:-900}"
+# Something that is missing should not hold up the others for long.
+EXPECT_TIMEOUT="${RISTUX_QUICK_EXPECT_TIMEOUT:-300}"
+# With keys in a program on the first console: they are done when nothing new came for so long.
+KEYS_QUIET=0
 REBUILD="${RISTUX_QUICK_REBUILD:-1}"
 
 # This one starts its own computers, from the media that people get.
@@ -26,11 +32,11 @@ if [[ "$SCENARIO" == install ]]; then
     make usb-image installer-iso
   fi
   status=0
-  # Three at a time, because each has four CPUs.
+  . scripts/lib/at_once.sh
   printf '%s\n' "uefi usb.img" "beside usb.img" "bios installer.iso" "cancel usb.img" \
     "bios-encrypted installer.iso" \
     "answers usb.img" "answers-beside usb.img" |
-    xargs -L 1 -P 3 sh -c 'python3 -I scripts/check_install.py "$0" "build/ristux-$1"' || status=1
+    xargs -L 1 -P "$(at_once 4)" sh -c 'python3 -I scripts/check_install.py "$0" "build/ristux-$1"' || status=1
   exit "$status"
 fi
 
@@ -42,6 +48,8 @@ COMMANDS=()
 EXPECTS=()
 # The only end of the system that is fine, if any.
 PANIC=""
+# What must not be in the log, if anything.
+NEVER=""
 case "$SCENARIO" in
   boot)
     COMMANDS=("true")
@@ -52,6 +60,7 @@ case "$SCENARIO" in
     )
     ;;
   autocomplete)
+    KEYS_QUIET=0.25
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
     COMMANDS=(
       "__text ec"
@@ -74,6 +83,7 @@ case "$SCENARIO" in
     )
     ;;
   line-edit)
+    KEYS_QUIET=0.25
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.5}"
     COMMANDS=(
       "__text echo ab"
@@ -99,6 +109,153 @@ case "$SCENARIO" in
       "^hello$"
       "^down-ok$"
     )
+    ;;
+  session)
+    # What somebody does who logs in: files, an editor, another user, jobs, and the network. The
+    # system starts twice, and the second time everything has to be there.
+    QEMU_NETWORK="user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat rootfs/testdata/http-answer.txt"
+    KEYS_QUIET=0.25
+    COMMANDS=(
+      "stty -a"
+      'echo $system_profile'
+      'echo $user_profile'
+      "touch /tmp/glob_a"
+      "touch /tmp/glob_b"
+      "echo /tmp/glob_*"
+      "echo hello"
+      "export foo=bar"
+      'echo "$foo baz"'
+      "echo 'two words'"
+      "vi /home/note" "__wait 1"
+      "__text ihello from edit" "__sendkey ret" "__sendkey esc" "__text :wq" "__sendkey ret" "__prompt"
+      "cat /home/note"
+      "echo piped | cat"
+      "cat /etc/motd"
+      "pkg list" "__prompt"
+      "touch /home/marker"
+      "echo persisted > /home/marker"
+      "echo again >> /home/marker"
+      "cat /home/marker"
+      "exit" "__wait 2"
+      "alice" "__prompt"
+      "id"
+      'echo $user_profile'
+      "touch /etc/foo"
+      "touch ~/foo; echo own file \$?"
+      "su" "__prompt"
+      "id"
+      "sleep 60 &"
+      "jobs"
+      "fg" "__wait 1" "__sendkey ctrl-c" "__prompt"
+      "echo after ctrlc"
+      "sleep 60" "__wait 1" "__sendkey ctrl-z" "__prompt"
+      "jobs"
+      "bg"
+      "fg" "__wait 1" "__sendkey ctrl-c" "__prompt"
+      "echo after ctrlz"
+      "ping -c 1 10.0.2.2" "__prompt"
+      "ping -c 1 127.0.0.1" "__prompt"
+      "curl http://10.0.2.100/" "__prompt"
+      "fs_check keep" "__expect fs_check: " "__prompt"
+    )
+    EXPECTS=(
+      "SMP self-test passed"
+      "CPUs: 4 in use\\."
+      "userspace CPU(s)"
+      "AP 1 entering scheduler idle loop"
+      "Linux syscall ABI ready"
+      "Ext2 mounted from /dev/vda as / with devfs, procfs, and tmpfs overlays\\."
+      "Networking self-test passed: DHCP, ARP, IPv6, ICMP, UDP, TCP with losses\\."
+      "Framebuffer console self-test passed\\|No linear framebuffer; the console uses VGA text mode"
+      "Console self-test passed\\."
+      "Kernel self-test harness passed"
+      "init: spawning /bin/login"
+      "TTY canonical line ready: root"
+      "speed 38400 baud; rows 50; columns 160;"
+      "isig icanon iexten echo"
+      "^profile-system$"
+      "^profile-root$"
+      "^/tmp/glob_a /tmp/glob_b$"
+      "^hello$"
+      "^bar baz$"
+      "^two words$"
+      "^hello from edit$"
+      "^piped$"
+      "ristux package archive path online"
+      "^base-files 0\\.1\\.0$"
+      "^persisted$"
+      "^again$"
+      "TTY canonical line ready: alice"
+      "uid=1000(alice) gid=1000(alice)"
+      "^profile-alice$"
+      "touch: cannot touch '/etc/foo': Permission denied"
+      "^own file 0$"
+      "uid=0(root) gid=0(root)"
+      "\\[1\\]+  Running  *sleep 60 &"
+      "TTY delivered signal 2 to foreground pgrp"
+      "^after ctrlc$"
+      "TTY delivered signal 20 to foreground pgrp"
+      "\\[1\\]+  Stopped  *sleep 60"
+      "\\[1\\]+ sleep 60 &"
+      "^after ctrlz$"
+      "1 packets transmitted, 1 received"
+      "64 bytes from 10\\.0\\.2\\.2"
+      "64 bytes from 127\\.0\\.0\\.1"
+      "ristux tcp ok"
+      "^fs_check: left files for the next start$"
+    )
+    # Nothing here is in C.
+    NEVER=" (tcc|dropbear|dbclient|libc|libc-dev) "
+    ;;
+  toolchain-smoke)
+    # The compiler and Cargo at work: "tc" with all, "tcp" with procedural macros, and "tcg" and
+    # "tcgs" with a server for Git, which scripts/smoke_test.sh starts.
+    line="${2:-tc}"
+    TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-3600}"
+    EXPECT_TIMEOUT="${RISTUX_QUICK_EXPECT_TIMEOUT:-3600}"
+    QEMU_NETWORK="user,id=net0"
+    # The script ends at the first error, and then there is a prompt, too.
+    COMMANDS=("$line" "__prompt")
+    EXPECTS=(
+      "^cargo $RUST_VERSION_RE ([0-9a-f]* [0-9-]*)"
+      "^toolchain-smoke: done$"
+    )
+    case "$line" in
+      tc)
+        EXPECTS+=(
+          "^rustc $RUST_VERSION_RE"
+          "^rustdoc $RUST_VERSION_RE ([0-9a-f]* [0-9-]*)"
+          "^x86_64-unknown-ristux$"
+          "ristux-ld: self-test linked static ELF64 ET_EXEC"
+          "ristux-ld: self-test linked archive/rlib input"
+          "ristux-ld: self-test linked relocatable ELF64 ET_DYN"
+          "^toolchain.sh: [0-9]* passed, 0 failed$"
+          'Creating binary .*`cargo-smoke` package'
+          '^edition = "2024"$'
+          "Compiling cargo-smoke v0\\.1\\.0"
+          'Finished `dev` profile'
+          'Running `target/debug/cargo-smoke`'
+          "^cargo-smoke-ok$"
+          "Compiling workspace-app v0\\.1\\.0"
+          "workspace-build-script: build-script-ok"
+          "^cargo-local-git-ok$"
+          "^name: rustc$"
+          "^name: cargo$"
+          "^name: rust-std-libs$"
+          "^needs: .*ristux-ld$"
+          "^/usr/lib/rustlib/x86_64-unknown-ristux/lib/libcore-.*\\.rlib"
+          "^/usr/lib/rustlib/x86_64-unknown-ristux/lib/liballoc-.*\\.rlib"
+          "^/usr/lib/rustlib/x86_64-unknown-ristux/lib/libcompiler_builtins-.*\\.rlib"
+        )
+        ;;
+      "tcg "*) EXPECTS+=("^cargo-local-git-ok$") ;;
+    esac
+    case "$line" in
+      tc | tcp)
+        EXPECTS+=("^ssh-client-ok$" "Compiling identity-macro v0\\.1\\.0" "^proc-macro-ok$")
+        ;;
+      tcg*) EXPECTS+=("^cargo-ssh-git-ok$") ;;
+    esac
     ;;
   ext2-reboot)
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-2}"
@@ -198,6 +355,7 @@ case "$SCENARIO" in
     ;;
   requests)
     # A program asks, and only the keyboard can answer, on a console of its own.
+    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
     COMMANDS=(
       "requests_check"
       "__expect ready 1" "__wait 2"
@@ -422,8 +580,8 @@ case "$SCENARIO" in
   adapter)
     # The only network is a USB adapter behind a hub, which comes and goes.
     COMMANDS=(
-      "__wait 3"
-      "ping -c 1 10.0.2.2"
+      "__expect this computer is 10.0.2.15"
+      "ping -c 1 10.0.2.2" "__prompt"
       "net_check outside 10.0.2.100 7"
       "__expect net_check outside: "
       "__prompt"
@@ -492,6 +650,7 @@ case "$SCENARIO" in
     # RISTUX_LOAD_SECONDS; an hour or more finds what grows slowly.
     seconds="${RISTUX_LOAD_SECONDS:-60}"
     TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-$((seconds + 300))}"
+    EXPECT_TIMEOUT="${RISTUX_QUICK_EXPECT_TIMEOUT:-$((seconds + 600))}"
     COMMANDS=("load_check $seconds" "__expect load.sh: " "__prompt")
     EXPECTS=("^load.sh: [0-9]* s, 0 failed$")
     ;;
@@ -743,7 +902,8 @@ case "$SCENARIO" in
     EXPECTS=("^mem_check: [0-9]* passed, 0 failed$")
     ;;
   system)
-    COMMANDS=("sys_check" "__expect  passed, " "__prompt")
+    # The service would set the clock while the check moves it, as soon as there is a network.
+    COMMANDS=("systemctl stop timesync" "__prompt" "sys_check" "__expect  passed, " "__prompt")
     EXPECTS=("^sys_check: [0-9]* passed, 0 failed$")
     ;;
   break-calls)
@@ -775,6 +935,7 @@ case "$SCENARIO" in
     )
     ;;
   editor)
+    KEYS_QUIET=0.25
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
     COMMANDS=(
       "rm -f /tmp/editcheck.txt"
@@ -834,6 +995,7 @@ case "$SCENARIO" in
     )
     ;;
   editor-arrows)
+    KEYS_QUIET=0.25
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
     COMMANDS=(
       "rm -f /tmp/edit-arrows.txt"
@@ -859,6 +1021,7 @@ case "$SCENARIO" in
     )
     ;;
   editor-c)
+    KEYS_QUIET=0.25
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-1}"
     COMMANDS=(
       "rm -f /tmp/hello.rs"
@@ -994,6 +1157,7 @@ case "$SCENARIO" in
   window)
     # The terminal of the desktop, which starts with it. What is typed there writes into a file,
     # and the shell behind the desktop shows it. A place for a character has 9x20 pixels.
+    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.6}"
     COMMANDS=(
       "touch /tmp/said; chmod 666 /tmp/said; tail -f /tmp/said &"
       "seat -f alice /bin/desktop" "__wait 4" "__sendkey ctrl-alt-t" "__wait 2"
@@ -1027,11 +1191,15 @@ case "$SCENARIO" in
       "__sendkey alt-f4" "__expect hung up"
       "__sendkey ctrl-alt-backspace" "__prompt"
       'echo "the desktop ended with $?"' "__prompt"
+      # This says when a program of somebody runs, because how long a login takes differs much.
+      "printf 'until ps aux | grep -q \"^\$1 .*[0-9] /bin/\$2\"; do sleep 0.3; done; echo \"\$3 \$2 of \$1\" >> /tmp/said\n' > /tmp/when"
+      "for i in greeter panel terminal; do u=root; [ \$i = greeter ] && u=greeter; sh /tmp/when \$u \$i first & done" "__prompt"
       # Its own console asks who is there.
       # Before somebody has logged in, no shortcut starts a program.
-      "__sendkey ctrl-alt-f7" "__wait 4" "__sendkey ctrl-alt-t" "__sendkey meta_l" "__wait 1"
-      "__sendkey down" "__wait 1" "root" "__wait 4"
-      "__sendkey ctrl-alt-t" "__wait 2"
+      "__sendkey ctrl-alt-f7" "__expect first greeter of greeter" "__wait 1.5"
+      "__sendkey ctrl-alt-t" "__sendkey meta_l" "__wait 1"
+      "__sendkey down" "__wait 1" "root" "__expect first panel of root" "__wait 1"
+      "__sendkey ctrl-alt-t" "__expect first terminal of root" "__wait 1"
       'echo "now $(id -un)" >> /tmp/said' "__expect now root"
       "__sendkey ctrl-alt-backspace" "__wait 1" "__sendkey ctrl-alt-f1" "__wait 1"
       "ps | grep -c [t]erminal" "__prompt"
@@ -1040,13 +1208,16 @@ case "$SCENARIO" in
       "ps aux | grep greeter | grep -oE '/bin/[a-z]+' | sort | uniq -c" "__prompt"
       # A password that is too old has to be replaced, and both new ones have to be the same.
       "echo first1 > /tmp/p; echo first1 >> /tmp/p; passwd alice < /tmp/p; passwd -e alice" "__prompt"
+      "for i in panel terminal; do sh /tmp/when alice \$i then & done" "__prompt"
       "__sendkey ctrl-alt-f7" "__wait 1" "first1" "__wait 2" "second2" "__wait 1" "__sendkey tab"
-      "second2" "__wait 4" "__sendkey ctrl-alt-t" "__wait 2"
+      "second2" "__expect then panel of alice" "__wait 1"
+      "__sendkey ctrl-alt-t" "__expect then terminal of alice" "__wait 1"
       'echo "then $(id -un)" >> /tmp/said' "__expect then alice"
       # Without the greeter, the terminal asks.
       "__sendkey ctrl-alt-f1" "__wait 1" "mv /bin/greeter /bin/away" "__prompt"
-      "__sendkey ctrl-alt-f7" "__sendkey ctrl-alt-backspace" "__wait 3" "root" "__wait 4"
-      "__sendkey ctrl-alt-t" "__wait 2" 'echo "last $(id -un)" >> /tmp/said' "__expect last root"
+      "for i in panel terminal; do sh /tmp/when root \$i last & done" "__prompt"
+      "__sendkey ctrl-alt-f7" "__sendkey ctrl-alt-backspace" "__wait 3" "root" "__expect last panel of root" "__wait 1"
+      "__sendkey ctrl-alt-t" "__expect last terminal of root" "__wait 1" 'echo "last $(id -un)" >> /tmp/said' "__expect last root"
       "__sendkey ctrl-alt-f1" "__wait 1" "mv /bin/away /bin/greeter" "__prompt"
     )
     EXPECTS=("^the desktop ended with 0$" "^0$" "^ *1 /bin/desktop$" "^ *[1-9] /bin/greeter$")
@@ -1332,7 +1503,7 @@ case "$SCENARIO" in
       "__monitor mouse_move 350 50" "__wait 0.5" "__monitor mouse_button 0" "__wait 0.5" "__click 1 1" "__wait 0.5"
       "__sendkey ctrl-a" "say dropped: " "__expect dropped: /home/alice/pull/two words"
       "say moved: \$(ls pull/box)" "__expect moved: one"
-      "__sendkey meta_l" "__wait 1" "log out" "__prompt"
+      "__sendkey meta_l" "__wait 1" "__text log out" "__sendkey ret" "__prompt"
       'echo "the desktop ended with $?"' "__prompt"
       "grep -c hidden /tmp/said; grep -cx secret /tmp/said; grep -c renamed /tmp/said" "__prompt"
       "ps | grep -cE '[p]anel|[l]auncher|[t]erminal'" "__prompt"
@@ -1384,7 +1555,8 @@ case "$SCENARIO" in
       "seat -f alice /bin/desktop /bin/portal_check" "__expect portal: click"
       "__monitor mouse_move 9 9" "__wait 0.5" "__monitor mouse_button 1" "__wait 0.3" "__monitor mouse_button 0"
       "__wait 3" "__sendkey end" "__wait 0.5" "__sendkey ret"
-      "__expect portal: got: " "__wait 1" "__sendkey ctrl-alt-backspace" "__prompt"
+      # The desktop ends with the program.
+      "__expect portal: got: " "__prompt"
     )
     EXPECTS=(
       "^portal: dark: (<uint32 1>,)$"
@@ -1403,7 +1575,7 @@ case "$SCENARIO" in
     COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.2}"
     TIMEOUT_SECONDS="${RISTUX_QUICK_TIMEOUT:-900}"
     COMMANDS=(
-      "linux add alpine" "__prompt"
+      "__expect this computer is 10.0.2.15" "linux add alpine" "__prompt"
       "linux install firefox-esr" "__prompt"
       "rm -f /var/lib/linux/alpine/var/cache/apk/*"
       "sed -i '/^alice:/d' /var/lib/linux/alpine/etc/passwd /var/lib/linux/alpine/etc/group"
@@ -1433,7 +1605,7 @@ case "$SCENARIO" in
     )
     ;;
   job-control)
-    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-2}"
+    COMMAND_WAIT="${RISTUX_QUICK_COMMAND_WAIT:-0.6}"
     COMMANDS=(
       "sleep 60 &"
       "jobs"
@@ -1879,51 +2051,87 @@ esac
 
 send_text() {
   local text="$1"
-  local i ch lower
+  local i ch lower keys
   for ((i = 0; i < ${#text}; i++)); do
     ch="${text:i:1}"
     case "$ch" in
-      [a-z0-9]) printf 'sendkey %s\n' "$ch" ;;
-      ' ') printf 'sendkey spc\n' ;;
-      '|') printf 'sendkey alt-1\n' ;;
-      '&') printf 'sendkey shift-6\n' ;;
-      '$') printf 'sendkey shift-4\n' ;;
-      '%') printf 'sendkey shift-5\n' ;;
-      '*') printf 'sendkey shift-bracket_right\n' ;;
-      '(') printf 'sendkey shift-8\n' ;;
-      ')') printf 'sendkey shift-9\n' ;;
-      '[') printf 'sendkey alt-8\n' ;;
-      ']') printf 'sendkey alt-9\n' ;;
-      '{') printf 'sendkey alt-7\n' ;;
-      '}') printf 'sendkey alt-0\n' ;;
-      '/') printf 'sendkey shift-7\n' ;;
-      \\) printf 'sendkey alt-shift-7\n' ;;
-      '?') printf 'sendkey shift-minus\n' ;;
-      ';') printf 'sendkey shift-comma\n' ;;
-      ':') printf 'sendkey shift-dot\n' ;;
-      "'") printf 'sendkey minus\n' ;;
-      '"') printf 'sendkey shift-2\n' ;;
-      '`') printf 'sendkey bracket_left\nsendkey spc\n' ;;
-      '^') printf 'sendkey shift-bracket_left\nsendkey spc\n' ;;
-      '#') printf 'sendkey alt-3\n' ;;
-      '!') printf 'sendkey shift-1\n' ;;
-      '.') printf 'sendkey dot\n' ;;
-      ',') printf 'sendkey comma\n' ;;
-      '-') printf 'sendkey slash\n' ;;
-      '_') printf 'sendkey shift-slash\n' ;;
-      '=') printf 'sendkey shift-0\n' ;;
-      '+') printf 'sendkey bracket_right\n' ;;
-      '@') printf 'sendkey alt-2\n' ;;
-      '>') printf 'sendkey shift-less\n' ;;
-      '<') printf 'sendkey less\n' ;;
-      '~') printf 'sendkey alt-n\n' ;;
+      [a-z0-9]) keys="$ch" ;;
+      ' ') keys='spc' ;;
+      '|') keys='alt-1' ;;
+      '&') keys='shift-6' ;;
+      '$') keys='shift-4' ;;
+      '%') keys='shift-5' ;;
+      '*') keys='shift-bracket_right' ;;
+      '(') keys='shift-8' ;;
+      ')') keys='shift-9' ;;
+      '[') keys='alt-8' ;;
+      ']') keys='alt-9' ;;
+      '{') keys='alt-7' ;;
+      '}') keys='alt-0' ;;
+      '/') keys='shift-7' ;;
+      \\) keys='alt-shift-7' ;;
+      '?') keys='shift-minus' ;;
+      ';') keys='shift-comma' ;;
+      ':') keys='shift-dot' ;;
+      "'") keys='minus' ;;
+      '"') keys='shift-2' ;;
+      '`') keys='bracket_left spc' ;;
+      '^') keys='shift-bracket_left spc' ;;
+      '#') keys='alt-3' ;;
+      '!') keys='shift-1' ;;
+      '.') keys='dot' ;;
+      ',') keys='comma' ;;
+      '-') keys='slash' ;;
+      '_') keys='shift-slash' ;;
+      '=') keys='shift-0' ;;
+      '+') keys='bracket_right' ;;
+      '@') keys='alt-2' ;;
+      '>') keys='shift-less' ;;
+      '<') keys='less' ;;
+      '~') keys='alt-n' ;;
       A|B|C|D|E|F|G|H|I|J|K|L|M|N|O|P|Q|R|S|T|U|V|W|X|Y|Z)
         lower="$(printf '%s' "$ch" | tr 'A-Z' 'a-z')"
-        printf 'sendkey shift-%s\n' "$lower"
+        keys="shift-$lower"
         ;;
       *) echo "quick_fixture: unsupported key '$ch'" >&2; return 1 ;;
     esac
-    sleep "$KEY_DELAY"
+    for keys in $keys; do
+      send_key "$keys"
+    done
+  done
+  finish_keys
+}
+
+# QEMU types by itself, one key after the other. Its keyboards keep 16 events until the system takes
+# them, and forget what is more. So this never sends more than that before the log has them all.
+# Only keys that were let go count there, because a desktop keeps the others for itself.
+KEYS_WAITING=0
+KEYS_LOGGED=0
+count_logged_keys() {
+  grep -acE "keyboard scancode 0x([89a-d]|e[2-9a-f]|f)" "$CURRENT_LOG" 2>/dev/null || true
+}
+send_key() {
+  # Each key that is held, and each that is let go.
+  local parts="${1//[^-]/}"
+  local events=$((2 * (${#parts} + 1)))
+  (( KEYS_WAITING + events <= 16 )) || finish_keys
+  (( KEYS_WAITING > 0 )) || KEYS_LOGGED="$(count_logged_keys)"
+  printf 'sendkey %s %s\n' "$1" "$KEY_HOLD"
+  KEYS_WAITING=$((KEYS_WAITING + events))
+}
+
+# Waits until the system has everything that was typed, or for a second when some of it is missing.
+finish_keys() {
+  local millis=$((KEYS_WAITING * KEY_HOLD)) wanted=$((KEYS_LOGGED + KEYS_WAITING / 2)) tries=50
+  (( KEYS_WAITING > 0 )) || return 0
+  KEYS_WAITING=0
+  sleep "$((millis / 1000)).$(printf '%03d' $((millis % 1000)))"
+  while (( $(count_logged_keys) < wanted )); do
+    if (( tries-- == 0 )); then
+      echo "quick_fixture: keys are missing in the log" >&2
+      return
+    fi
+    sleep 0.02
   done
 }
 
@@ -1932,73 +2140,120 @@ panicked_in() {
   grep "kernel panic" "$1" 2>/dev/null | grep -Eqv "${PANIC:-^$}"
 }
 
-# Whether nothing can come anymore.
-is_over() {
-  [[ -e "$CURRENT_LOG.late" ]] && return 0
-  if panicked_in "$CURRENT_LOG"; then
-    echo "quick_fixture: kernel panic in $CURRENT_LOG" >&2
-    return 0
-  fi
-  return 1
+# Follows the log for some seconds until there is a text, which is not a pattern, or a prompt of the
+# shell that came after MARK. Returns 1 when nothing can come anymore, and 2 when it took too long.
+follow_log() {
+  perl -MTime::HiRes=time,sleep -e '
+    my ($log, $expected_panic, $mark, $needs_line, $seconds, $kind, $wanted) = @ARGV;
+    my ($start, $changed, $last_size) = (time, time, -1);
+    # Key releases, and news about devices, can be logged after the prompt.
+    my $noise = qr/(?:keyboard scancode|Network:|USB |Disk ).*\n/;
+    while (1) {
+      my $waited = time - $start;
+      my $size = -s $log // 0;
+      # What was typed can be missing in the log. A prompt that stays is good then, too.
+      my $is_late = $kind eq "prompt" && $waited > 10;
+      if ($size != $last_size || $is_late) {
+        $changed = time if $size != $last_size;
+        $last_size = $size;
+        my $text = "";
+        if (open my $file, "<:raw", $log) { local $/; $text = <$file> // ""; }
+        if ($kind eq "text") {
+          (my $plain = $text) =~ s/\e\[[0-9;]*[mK]//g;
+          exit 0 if index($plain, $wanted) >= 0;
+        } else {
+          my $answer = $mark < length $text ? substr($text, $mark) : "";
+          $answer =~ s/$noise//g;
+          # A program in the background can end its line after the prompt.
+          exit 0 if $answer =~ /[\$#] \n*\z/ && (!$needs_line || $answer =~ /\n.*[\$#] \n*\z/);
+          if ($is_late) {
+            $answer = substr($text, -400);
+            $answer =~ s/$noise//g;
+            if ($answer =~ /[\$#] \n*\z/) {
+              print STDERR "quick_fixture: took an old prompt\n";
+              exit 0;
+            }
+          }
+        }
+        for my $line ($text =~ /^.*kernel panic.*$/mg) {
+          next if $expected_panic ne "" && $line =~ /$expected_panic/;
+          print STDERR "quick_fixture: kernel panic in $log\n";
+          exit 1;
+        }
+      }
+      exit 1 if -e "$log.late";
+      exit 0 if $kind eq "prompt" && $wanted && time - $changed > $wanted;
+      exit 2 if $waited >= $seconds;
+      sleep 0.02;
+    }
+  ' "$CURRENT_LOG" "$PANIC" "$MARK" "$NEEDS_LINE" "$1" "$2" "${3:-}"
 }
 
-# Whether a file contains a text, colors aside.
-has_text() {
-  perl -0777 -e '
-    my $text = shift;
-    local $_ = <>;
-    s/\e\[[0-9;]*[mK]//g;
-    exit(index($_, $text) < 0);
-  ' "$1" "$2"
+# Says what did not come, and keeps a picture of the screen.
+show_timeout() {
+  local picture="${CURRENT_LOG%.*}.png"
+  printf 'screendump %s -f png\n' "$picture"
+  sleep 1
+  echo "quick_fixture: timed out waiting for $1; see $picture" >&2
 }
 
 # Waits for a text, which is not a pattern.
 wait_for_serial() {
-  local pattern="$1"
-  local timeout="${2:-$EXPECT_TIMEOUT}"
-  local elapsed=0
-  while (( elapsed < timeout * 10 )); do
-    if [[ -f "$CURRENT_LOG" ]] && has_text "$pattern" "$CURRENT_LOG"; then
-      return 0
-    fi
-    is_over && return 1
-    sleep 0.1
-    ((elapsed += 1))
-  done
-  echo "quick_fixture: timed out waiting for serial text: $pattern" >&2
-  return 1
+  local status=0
+  follow_log "${2:-$EXPECT_TIMEOUT}" text "$1" || status=$?
+  (( status != 2 )) || show_timeout "serial text: $1"
+  return "$status"
 }
 
 # Waits for the shell to print a new prompt. Typing earlier loses keys: the guest
 # does not read the keyboard during long system calls, and its buffer is small.
 wait_for_prompt() {
-  local elapsed=0
-  while (( elapsed < EXPECT_TIMEOUT * 10 )); do
-    # Key releases, and news about devices, can be logged after the prompt.
-    if tail -c 400 "$CURRENT_LOG" 2>/dev/null |
-      perl -0ne 's/(keyboard scancode|Network:|USB |Disk ).*\n//g; exit !/[\$#] \z/'; then
-      return 0
-    fi
-    is_over && return 1
-    sleep 0.1
-    ((elapsed += 1))
-  done
-  echo "quick_fixture: timed out waiting for the shell prompt" >&2
-  return 1
+  local status=0
+  follow_log "$EXPECT_TIMEOUT" prompt || status=$?
+  (( status != 2 )) || show_timeout "the shell prompt"
+  return "$status"
 }
 
+# Only a prompt that comes from now on is an answer. The echo of what is typed can look like
+# one, too, so after a whole line there also has to be the end of that.
+MARK=0
+NEEDS_LINE=0
+set_mark() {
+  NEEDS_LINE="$1"
+  MARK=$(($(wc -c < "$CURRENT_LOG" 2>/dev/null || echo 0)))
+}
+
+# Gives what was typed the time that it needs, before the next step.
+settle() {
+  local next="$1" longest="$2" quiet="${3:-0}"
+  case "$next" in
+    "__prompt" | "__expect "*) return ;;
+    # This says how long it takes.
+    "__wait "*) longest="$(awk -v a="$longest" 'BEGIN { print (a < 0.2 ? a : 0.2) }')" ;;
+  esac
+  local status=0
+  follow_log "$longest" prompt "$quiet" || status=$?
+  (( status != 1 ))
+}
+
+# Does one step. The one after it says whether this one has to wait.
 send_command() {
-  local command="$1"
+  local command="$1" next="${2:-}" quiet=0
   case "$command" in
     "__prompt")
       wait_for_prompt
       return
       ;;
     "__text "*)
+      quiet="$KEYS_QUIET"
+      set_mark 0
       send_text "${command#__text }" || return 1
       ;;
     "__sendkey "*)
-      printf 'sendkey %s\n' "${command#__sendkey }"
+      quiet="$KEYS_QUIET"
+      set_mark 0
+      send_key "${command#__sendkey }"
+      finish_keys
       ;;
     "__wait "*)
       sleep "${command#__wait }"
@@ -2018,6 +2273,9 @@ send_command() {
       ;;
     "__monitor "*)
       printf '%s\n' "${command#__monitor }"
+      # It is done at once, but the system needs a moment to notice.
+      sleep "$(awk -v a="$COMMAND_WAIT" 'BEGIN { print (a < 0.3 ? a : 0.3) }')"
+      return
       ;;
     "__position "*)
       # The monitor can only move a pointer, and not put it somewhere.
@@ -2048,26 +2306,27 @@ EOF
       return
       ;;
     *)
+      set_mark 1
       send_text "$command" || return 1
-      sleep 0.5
-      printf 'sendkey ret\n'
+      send_key ret
+      finish_keys
       ;;
   esac
-  sleep "$COMMAND_WAIT"
+  settle "$next" "$COMMAND_WAIT" "$quiet"
 }
 
 log_in() {
   wait_for_serial "login: " "$BOOT_TIMEOUT" || return 1
-  send_text "root"
-  printf 'sendkey ret\n'
-  wait_for_prompt
+  send_command "root" "__prompt" && wait_for_prompt || return 1
+  # What needs a network needs an address first, which can come after the prompt.
+  [[ -z "${QEMU_NETWORK:-}" ]] || wait_for_serial "this computer is 10.0.2.15 on eth0" 60
 }
 
 send_commands() {
   log_in || return 1
-  local command
-  for command in "$@"; do
-    send_command "$command" || return 1
+  while (( $# > 0 )); do
+    send_command "$1" "${2:-}" || return 1
+    shift
   done
 }
 
@@ -2139,6 +2398,10 @@ check_log() {
   fi
   if grep -Eq "User page fault|userland panic|: (fork|cannot make pipe): " "$log"; then
     echo "quick_fixture: userspace failure found in $log" >&2
+    exit 1
+  fi
+  if [[ -n "$NEVER" ]] && grep -Eq "$NEVER" "$log"; then
+    echo "quick_fixture: $(grep -Em 1 "$NEVER" "$log") must not be in $log" >&2
     exit 1
   fi
 }
@@ -2385,9 +2648,10 @@ if [[ "$SCENARIO" == "display" ]]; then
   scripts/check_picture.py "$SCRATCH"/{before,picture,other,again,after}.ppm
 fi
 
-if [[ "$SCENARIO" == "ext2-reboot" ]]; then
-  REBOOT_SERIAL_LOG="${RISTUX_QUICK_REBOOT_SERIAL_LOG:-/tmp/ristux-quick-ext2-reboot-second.log}"
-  run_machine "$REBOOT_SERIAL_LOG" "fs_check kept" "__prompt" "mount" "__prompt"
+if [[ "$SCENARIO" == "ext2-reboot" || "$SCENARIO" == session ]]; then
+  REBOOT_SERIAL_LOG="${RISTUX_QUICK_REBOOT_SERIAL_LOG:-${SERIAL_LOG%.*}-second.log}"
+  run_machine "$REBOOT_SERIAL_LOG" "fs_check kept" "__prompt" "mount" "__prompt" "cat /home/marker" "__prompt"
+  [[ "$SCENARIO" != session ]] || check_log "$REBOOT_SERIAL_LOG" "^persisted$" "^again$"
   check_log "$REBOOT_SERIAL_LOG" \
     "Kernel self-test harness passed" \
     "Ext2 mounted from /dev/vda as / with devfs, procfs, and tmpfs overlays." \

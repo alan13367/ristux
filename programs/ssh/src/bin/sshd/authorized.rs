@@ -158,8 +158,8 @@ mod tests {
 
     #[test]
     fn lines_with_options() {
-        let key = PrivateKey::generate("").unwrap().public;
-        let other = PrivateKey::generate("").unwrap().public;
+        let key = PrivateKey::generate("").unwrap().public.clone();
+        let other = PrivateKey::generate("").unwrap().public.clone();
         let rights =
             |options: &str| Rights::of_line(&format!("{options}{} me@here", key.text()), &key);
         assert_eq!(rights(""), Some(Rights::default()));

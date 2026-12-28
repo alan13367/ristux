@@ -51,6 +51,9 @@ VM_DISK_SIZE ?= 4294967296
 VM_BLANK_IMAGE := build/ristux-blank.raw
 VM_IMAGE := build/ristux-vm.raw
 VM_QCOW2_IMAGE := build/ristux-vm.qcow2
+# The files below some directories, without what tests, editors, and Finder leave there: a rebuild of
+# Cargo or of all programs because of those would take minutes.
+sources = $(shell find $(1) -type f -not -path '*/target/*' -not -name .DS_Store $(2) 2>/dev/null)
 USERLAND_RS_TARGET := x86_64-unknown-none
 USERLAND_RS_OUT := userland/target/$(USERLAND_RS_TARGET)/release
 USERLAND_RS_SRC := \
@@ -71,14 +74,14 @@ ROOTFS_MANIFEST := rootfs/manifest.txt
 LIVE_ROOTFS_MANIFEST := rootfs/live-manifest.txt
 INSTALLED_BOOT_INITRD_MANIFEST := rootfs/installed-boot-manifest.txt
 ROOTFS_BASE_PACKAGE_DIR := rootfs/packages/base-files
-ROOTFS_BASE_PACKAGE_INPUTS := $(shell find $(ROOTFS_BASE_PACKAGE_DIR) -type f 2>/dev/null | sort)
+ROOTFS_BASE_PACKAGE_INPUTS := $(sort $(call sources,$(ROOTFS_BASE_PACKAGE_DIR)))
 ROOTFS_BASE_PACKAGE_TAR := build/packages/base-files.tar
 ROOTFS_BASE_PACKAGE_ARCHIVE := build/packages/base-files.tar.gz
 ROOTFS_GZIP_TESTDATA_SOURCE := rootfs/testdata/gzip-dynamic.txt
 ROOTFS_GZIP_TESTDATA_ARCHIVE := build/testdata/gzip-dynamic.txt.gz
 ROOTFS_SOURCEPKG_DIR := rootfs/testdata/sourcepkg
-ROOTFS_SOURCEPKG_INPUTS := $(shell find $(ROOTFS_SOURCEPKG_DIR) -type f 2>/dev/null | sort)
-ROOTFS_TESTDATA_INPUTS := $(shell find rootfs/testdata -type f 2>/dev/null | sort)
+ROOTFS_SOURCEPKG_INPUTS := $(sort $(call sources,$(ROOTFS_SOURCEPKG_DIR)))
+ROOTFS_TESTDATA_INPUTS := $(sort $(call sources,rootfs/testdata))
 ROOTFS_SOURCEPKG_TAR := build/testdata/ristuxpkg-0.1.tar
 ROOTFS_SOURCEPKG_ARCHIVE := build/testdata/ristuxpkg-0.1.tar.gz
 ROOTFS_CARGO_GIT_FIXTURE_DIR := build/testdata/cargo-git-dependency
@@ -96,8 +99,8 @@ RUST_OVERLAY_TREE := toolchain/rust-overlay
 RUST_MANIFEST_TEMPLATE := rootfs/usr/lib/rustlib/ristux-rust-manifest.toml.in
 RUST_MANIFEST := build/ristux-rust-manifest.toml
 # What std is built from. The probes are only built with it.
-RUST_OVERLAY_INPUTS := $(shell find $(RUST_OVERLAY_TREE) -type f -not -path '*/probe/*' -not -name '*.md' 2>/dev/null) scripts/lib/ristux_libc_patch.py scripts/lib/ristux_std_patch.py scripts/lib/ristux_vendor.py
-CARGO_INPUTS := scripts/build_cargo.sh scripts/lib/ristux_cargo_patch.py $(shell find toolchain/cargo programs/http -type f 2>/dev/null)
+RUST_OVERLAY_INPUTS := $(call sources,$(RUST_OVERLAY_TREE),-not -path '*/probe/*' -not -name '*.md') scripts/lib/ristux_libc_patch.py scripts/lib/ristux_std_patch.py scripts/lib/ristux_vendor.py
+CARGO_INPUTS := scripts/build_cargo.sh scripts/lib/ristux_cargo_patch.py $(call sources,toolchain/cargo programs/http,-not -path 'toolchain/cargo/*/Cargo.lock')
 # The standard library for the programs that come with the system.
 RISTUX_STD_DIR := build/ristux-std
 RISTUX_STD_STAMP := build/ristux-std.stamp
@@ -105,9 +108,23 @@ RISTUX_STD_STAMP := build/ristux-std.stamp
 RUST_SYSROOT_DIR := build/rust-sysroot
 RUST_SYSROOT_STAMP := build/rust-sysroot.stamp
 PROGRAMS_STAMP := build/programs.stamp
-PROGRAMS_INPUTS := userland/src/keyboards.rs $(shell find programs fat foreign keyboard monitor terminal wireless userland/src/disk_install -type f -not -path 'programs/target/*' 2>/dev/null)
+# How they are compiled. `full` looks at each program as a whole, which makes it smaller and takes
+# most of the time, above all for `git`. `quick` leaves that out. What people get is always `full`:
+# these goals choose it, and OPTIMIZE=full does it for others.
+GOALS_FOR_PEOPLE := usb-image installer-iso vm-image vm-qcow2 packages release check-updates \
+	$(VM_IMAGE) $(LIVE_IMAGE) $(PACKED_IMAGE) $(PACKAGES_LIST)
+OPTIMIZE ?= $(if $(filter $(GOALS_FOR_PEOPLE),$(MAKECMDGOALS)),full,quick)
+ifeq ($(filter quick full,$(OPTIMIZE)),)
+$(error OPTIMIZE is quick or full, and not $(OPTIMIZE))
+endif
+PROGRAMS_OPTIMIZE := build/programs/optimize
+# Each has a directory of its own, so that going back and forth compiles only what is new.
+PROGRAMS_TARGET_full := build/programs/target
+PROGRAMS_TARGET_quick := build/programs/target-quick
+PROGRAMS_SETTINGS_quick := CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+PROGRAMS_INPUTS := userland/src/keyboards.rs $(call sources,programs fat foreign keyboard monitor terminal wireless userland/src/disk_install)
 PORTS_STAMP := build/ports.stamp
-PORTS_INPUTS := $(shell find toolchain/ports programs/regex -type f 2>/dev/null)
+PORTS_INPUTS := $(call sources,toolchain/ports programs/regex)
 FOR_RISTUX_INPUTS := scripts/build_for_ristux.sh userland/src/bin/ristux_ld.rs scripts/drop_stale_rust_target.sh scripts/lib/ristux_rustc.sh scripts/lib/no_c.sh
 CA_CERTIFICATES := build/ca-certificates.crt
 TIME_ZONES := build/zoneinfo
@@ -129,7 +146,7 @@ ROOTFS_INPUTS := $(ROOTFS_MANIFEST) $(wildcard rootfs/etc/* rootfs/share/* rootf
 # What the image has besides Firefox.
 BASE_INPUTS = $(ISO_KERNEL) $(USERLAND_RS_STAMP) $(INSTALLED_BOOT_INITRD) $(EXT2_DISK_BUILDER) $(INSTALLED_GRUB_CFG) $(ROOTFS_MANIFEST) rootfs/release $(ROOTFS_INPUTS)
 
-.PHONY: all host-pkg packages release check-updates programs ports update-port update-firefox build check-rust-version rootfs disk check-multiboot iso run-iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-installed run-headless run-ssh smoke quick quick-% rustc cargo debug test clean
+.PHONY: all host-pkg packages release check-updates programs ports update-port update-firefox build FORCE check-rust-version rootfs disk check-multiboot iso run-iso installer-iso usb-image vm-blank vm-image vm-qcow2 run run-installed run-headless run-ssh smoke quick quick-% unit-tests rustc cargo debug test clean
 
 all: build
 
@@ -141,8 +158,9 @@ check-rust-version:
 build: check-rust-version
 	$(CARGO) build --release
 
+# Cargo always looks for changes. Without any, the file stays as it is, and so do the images.
 $(ISO_KERNEL): build
-	cp $(KERNEL_ELF) $(ISO_KERNEL)
+	@cmp -s $(KERNEL_ELF) $@ || { echo "cp $(KERNEL_ELF) $@"; cp $(KERNEL_ELF) $@; }
 
 $(USERLAND_RS_STAMP): $(USERLAND_RS_SRC) toolchain/rust-version
 	mkdir -p build/userland
@@ -186,8 +204,15 @@ rustc: $(RUSTC_PROGRAM)
 
 cargo: $(CARGO_PROGRAM)
 
-$(PROGRAMS_STAMP): $(PROGRAMS_INPUTS) $(FOR_RISTUX_INPUTS) $(RISTUX_STD_STAMP)
-	scripts/build_for_ristux.sh programs build/programs/target build/programs/out --workspace --bins
+# Says how the programs that are there were compiled, and is only written when that changes.
+$(PROGRAMS_OPTIMIZE): FORCE
+	@mkdir -p $(@D)
+	@echo $(OPTIMIZE) | cmp -s - $@ || echo $(OPTIMIZE) > $@
+
+FORCE:
+
+$(PROGRAMS_STAMP): $(PROGRAMS_INPUTS) $(PROGRAMS_OPTIMIZE) $(FOR_RISTUX_INPUTS) $(RISTUX_STD_STAMP)
+	$(PROGRAMS_SETTINGS_$(OPTIMIZE)) scripts/build_for_ristux.sh programs $(PROGRAMS_TARGET_$(OPTIMIZE)) build/programs/out --workspace --bins
 	touch $@
 
 programs: $(PROGRAMS_STAMP)
@@ -326,8 +351,7 @@ release: $(HOST_PKG) $(PACKAGES_LIST)
 	$(HOST_PKG) release --key="$(KEY)" --from=$(dir $(PACKAGES_LIST)) --output=build/release --date=$$(date +%Y-%m-%d)
 
 check-updates: $(HOST_PKG) $(PACKAGES_LIST) $(VM_IMAGE)
-	scripts/check_updates.py good $(VM_IMAGE) $(dir $(PACKAGES_LIST)) $(HOST_PKG)
-	scripts/check_updates.py bad $(VM_IMAGE) $(dir $(PACKAGES_LIST)) $(HOST_PKG)
+	printf '%s\n' good bad | xargs -P 2 -I{} scripts/check_updates.py {} $(VM_IMAGE) $(dir $(PACKAGES_LIST)) $(HOST_PKG)
 
 $(RUN_DISK_IMAGE): $(VM_DISK_BUILDER) $(DISK_IMAGE)
 	$(VM_DISK_BUILDER) --volume $@ $(RUN_DISK_SIZE) $(DISK_IMAGE)
@@ -384,9 +408,11 @@ $(INSTALLER_GRUB_CFG): Makefile
 check-multiboot: $(ISO_KERNEL)
 	$(GRUB_FILE) --is-x86-multiboot2 $(ISO_KERNEL)
 
-iso: check-multiboot $(ISO_INITRD) $(DISK_IMAGE)
-	mkdir -p build
-	$(GRUB_MKRESCUE) -o $(ISO_IMAGE) $(ISO_DIR)
+iso: check-multiboot $(ISO_IMAGE) $(DISK_IMAGE)
+
+$(ISO_IMAGE): $(ISO_KERNEL) $(ISO_INITRD) $(ISO_DIR)/boot/grub/grub.cfg
+	mkdir -p $(@D)
+	$(GRUB_MKRESCUE) -o $@ $(ISO_DIR)
 
 # The one above is for tests, and writes all keys to the serial port, with passwords. This one is
 # for people.
@@ -441,6 +467,10 @@ quick:
 
 quick-%:
 	scripts/quick_fixture.sh $*
+
+# The tests that run on this computer.
+unit-tests:
+	scripts/unit_tests.py
 
 debug: iso
 	scripts/debug_qemu.sh

@@ -4,31 +4,32 @@
 #
 # Usage: scripts/check_all.sh [-j COUNT] [SCENARIO...]
 #
-# The logs are in build/checks/. RISTUX_CHECK_REBUILD=0 takes the images as they are.
+# The logs are in build/checks/. RISTUX_CHECK_REBUILD=0 takes the images as they are, and ISO_IMAGE
+# and DISK_IMAGE name others than those in build/.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # Long ones first, so that none of them is alone at the end.
-ALL="shell window sandboxes commands toolchain cargo-tests load network files processes ipc memory
-system permissions terminals sessions services requests yawl models screen-use desktop spaces links
-settings sizes wifi writing screenshots portal music sound screen display input usb sticks adapter disks sd-cards
-volumes apps automount encryption accounts ssh rsync cron tracing clock firewall cards hardware cpus
-documentation python rust-std pkg editor editor-arrows editor-c ar line-edit autocomplete job-control shutdown-timer poweroff-delay
-poweroff poweroff-button boot"
+ALL="load shell window settings cards wifi requests session toolchain-smoke sandboxes commands toolchain
+cargo-tests network files processes ipc memory system permissions terminals sessions services yawl
+models screen-use desktop spaces links sizes writing screenshots portal music sound screen display
+input usb sticks adapter disks sd-cards volumes apps automount encryption accounts ssh rsync cron
+tracing clock firewall hardware cpus documentation python rust-std pkg editor editor-arrows editor-c
+ar line-edit autocomplete job-control shutdown-timer poweroff-delay poweroff poweroff-button boot"
 
-# Each has four CPUs, which QEMU emulates.
-cores=$(getconf _NPROCESSORS_ONLN)
-count=$((cores / 3 > 0 ? cores / 3 : 1))
+. scripts/lib/at_once.sh
+count=$(at_once 2)
 while getopts "j:" option; do
   case "$option" in
     j) count="$OPTARG" ;;
-    *) sed -n '2,8s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,9s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
   esac
 done
 shift $((OPTIND - 1))
 [[ $# -gt 0 ]] || set -- $ALL
 
-[[ "${RISTUX_CHECK_REBUILD:-1}" == 0 ]] || make iso
+ISO_IMAGE="${ISO_IMAGE:-build/ristux.iso}" DISK_IMAGE="${DISK_IMAGE:-build/disk.img}"
+[[ "${RISTUX_CHECK_REBUILD:-1}" == 0 ]] || make iso ISO_IMAGE="$ISO_IMAGE" DISK_IMAGE="$DISK_IMAGE"
 export CHECKS=build/checks
 mkdir -p "$CHECKS"
 
@@ -42,9 +43,8 @@ export IMAGES
 # Bash reads a file while it runs it, so a change of that would end up in the middle.
 cp scripts/quick_fixture.sh "$IMAGES/"
 trap 'rm -f "$IMAGES/ristux.iso" "$IMAGES/disk.img" "$IMAGES/quick_fixture.sh"; rmdir "$IMAGES"' EXIT
-for image in ristux.iso disk.img; do
-  copy "build/$image" "$IMAGES/$image"
-done
+copy "$ISO_IMAGE" "$IMAGES/ristux.iso"
+copy "$DISK_IMAGE" "$IMAGES/disk.img"
 
 check_one() {
   local name="$1" own start=$SECONDS

@@ -23,6 +23,7 @@ Ristux: correct it when a command, a limit, or a missing part that it names chan
 | Dev kernel ELF | `cargo build` |
 | Release kernel ELF (for ISO) | `make build` |
 | Build the commands in `programs/` | `make programs` |
+| The same, optimized like those that people get (images for them always are) | `make programs OPTIMIZE=full` |
 | Build the commands of others (`rg`, `fd`, coreutils, ...) | `make ports` |
 | Take a new version of one of those, and test it | `make update-port NAME=yawl` |
 | Full ISO (`build/ristux.iso`) | `make iso` |
@@ -38,7 +39,8 @@ Ristux: correct it when a command, a limit, or a missing part that it names chan
 | Run headless with serial log | `make run-headless` or `scripts/run_qemu.sh --headless` |
 | Run with a port that leads to the SSH server | `make run-ssh` |
 | All checks in QEMU, several at a time (or those that are named) | `scripts/check_all.sh [-j COUNT] [SCENARIO...]` |
-| Smoke test (QEMU + log assertions) | `scripts/smoke_test.sh` |
+| Smoke test: the checks for every change, several at a time | `scripts/smoke_test.sh` |
+| Unit tests that run on this computer, all or those that are named | `make unit-tests` / `scripts/unit_tests.py [NAME...]` |
 | QEMU with GDB stub (port 1234) | `scripts/debug_qemu.sh` |
 | Get the newest Firefox for the image | `make update-firefox` |
 | Clean everything | `make clean` |
@@ -49,7 +51,7 @@ Ristux: correct it when a command, a limit, or a missing part that it names chan
 
 - **Kernel:** single no-std crate in `kernel/`; entrypoint `kernel/src/main.rs`.
 - **Boot:** assembly in `kernel/boot/` (Multiboot2 header + early boot). Kernel linked with `kernel/linker.ld`.
-- **Shared with programs:** `terminal/` (what sequences do to a grid), `keyboard/` (what keys type), `fat/` (volumes with FAT and exFAT), `foreign/` (reads ext4 and NTFS), `monitor/` (sizes of screens), and `wireless/` (Wi-Fi) are `no_std` crates that the kernel and programs use. Test them with `cargo test` from a directory outside of the repository, whose settings are for the kernel.
+- **Shared with programs:** `terminal/` (what sequences do to a grid), `keyboard/` (what keys type), `fat/` (volumes with FAT and exFAT), `foreign/` (reads ext4 and NTFS), `monitor/` (sizes of screens), and `wireless/` (Wi-Fi) are `no_std` crates that the kernel and programs use. Test them with `scripts/unit_tests.py`, or with `cargo test` from a directory outside of the repository, whose settings are for the kernel.
 - **Core subsystems:** process/scheduler/signals, x86_64 paging and address spaces, VFS/ext2/initrd, TTY/PTY, IPC, security credentials, sockets/TCP/UDP, VirtIO block/net, PCI, framebuffer/VGA/serial/keyboard.
 - **Userspace ABI:** Linux-like x86_64 `syscall` ABI documented in `docs/abi.md`; statically linked ELF64 ET_EXEC is the supported baseline.
 - **Commands:** `programs/` holds those that use `std`, such as the shell (`bash`, also as `sh`), `grep`, `curl`, and `git` (`programs/git`). `toolchain/ports/ports.txt` names those of others: ripgrep, fd, coreutils, findutils, jaq, Yawl, and nibble. Both are compiled on the host with LLVM for `x86_64-unknown-ristux`. See `docs/commands.md`.
@@ -62,7 +64,8 @@ Ristux: correct it when a command, a limit, or a missing part that it names chan
 
 ## Testing & Verification
 
-- **Smoke test:** boots QEMU headless, injects keys, and asserts on serial log output. Serial log is written to `/tmp/ristux-smoke-serial.log`.
+- **Smoke test:** runs scenarios of `scripts/quick_fixture.sh` with `scripts/check_all.sh`, each on a copy of the images in a QEMU of its own: `session` (a login, an editor, jobs, and a restart), `toolchain-smoke`, and the `*_check` programs. They inject keys and assert on the serial logs, which are in `build/checks/`.
+- **Waiting in scenarios:** a step ends when the shell prints a new prompt, or when the text of the next `__expect` is there. `COMMAND_WAIT` is only the longest time for what shows neither. So write `__prompt` or `__expect` after a command instead of a long `__wait`. When a step takes too long, a picture of the screen is next to the log.
 - **Passing boot signs:** `Kernel self-test harness passed.`, Rust userland/probe output, keyboard scancodes, `TTY canonical line ready: ...`, ring-3 program exits, no `kernel panic`.
 - **CI:** runs only for pull requests, on `macos-latest`; installs `i686-elf-grub`, `xorriso`, `mtools`, `qemu` via Homebrew.
 

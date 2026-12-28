@@ -122,8 +122,8 @@ all files of the compiler are there, and compiles small programs with `direct`, 
 
 Inside the OS, `tc` runs the full toolchain test, `tcp` tests procedural
 macros, `tcg` tests Cargo with a local Git dependency and one over SSH, and
-`tcgs` tests only the SSH one. `scripts/smoke_test.sh` runs one of them when
-`RISTUX_SMOKE_TOOLCHAIN_ONLY=1` is set, chosen with
+`tcgs` tests only the SSH one. `scripts/smoke_test.sh` runs `tc` as the scenario
+`toolchain-smoke`, and only one of them when `RISTUX_SMOKE_TOOLCHAIN_ONLY=1` is set, chosen with
 `RISTUX_SMOKE_TOOLCHAIN_COMMAND`.
 
 ## Bumping Rust
@@ -141,7 +141,7 @@ assertions all derive from it.
    `rustc-<version>-src.tar.xz` into `~/.cache/ristux/rust-src`.
 4. `scripts/dry_run_rust_patches.sh` applies the changes for `std`, the compiler, and Cargo to
    copies, and says which of them do not fit. Each script stops at its first problem.
-5. `cargo test` in `toolchain/cargo/curl` shows whether the interface of curl is still the one
+5. `scripts/unit_tests.py curl/` shows whether the interface of curl is still the one
    that Cargo wants. The versions of the crates there must satisfy Cargo's requirements.
 6. `make rustc cargo`, then `make iso`, `scripts/quick_fixture.sh cargo-tests`,
    `scripts/smoke_test.sh`, and the toolchain smoke (`RISTUX_SMOKE_TOOLCHAIN_ONLY=1`).

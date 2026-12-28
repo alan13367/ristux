@@ -8,3 +8,7 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
+
+# The tests of volumes and of cryptography do much work. Checks for overflow stay.
+[profile.test]
+opt-level = 2

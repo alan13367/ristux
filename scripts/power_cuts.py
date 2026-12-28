@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -91,51 +92,63 @@ def check(image, work):
     return wrong, count
 
 
+def cut_power(kind, cuts, work):
+    """Lets the system do one kind of work, and returns how many cuts left something wrong."""
+    failed = 0
+    used, path = work / "used.img", work / "log"
+    copy(IMAGE, used)
+    environment = os.environ | {
+        "RISTUX_QUICK_REBUILD": "0",
+        "DISK_IMAGE": str(used),
+        "DISK_LOG": str(path),
+        "POWER_CUT_WORK": kind,
+        "RISTUX_QUICK_EXPECT_TIMEOUT": "300",
+        "RISTUX_QUICK_TIMEOUT": "360",
+        "RISTUX_QUICK_SERIAL_LOG": f"/tmp/ristux-quick-power-cuts-{kind}.log",
+    }
+    subprocess.run([ROOT / "scripts/quick_fixture.sh", "power-cuts"], env=environment, check=True)
+    writes = read_log(path)
+    # The journal is made with the first writes. Before that, a cut can lose free space.
+    first = next(i for i, write in enumerate(writes) if write[2] & FLUSH)
+    first = next(i for i, write in enumerate(writes) if i > first + 5 and write[2] & FLUSH)
+    before, image = work / "before.img", work / "cut.img"
+    copy(IMAGE, before)
+    done = files = 0
+    chance = random.Random(kind)
+    chosen = sorted(chance.sample(range(first, len(writes)), min(cuts, len(writes) - first)))
+    with open(path, "rb") as log, open(before, "r+b") as disk:
+        for cut in chosen:
+            last = max(i for i in range(cut) if writes[i][2] & FLUSH)
+            for write in writes[done:last]:
+                put(log, disk, write)
+            done = max(done, last)
+            disk.flush()
+            copy(before, image)
+            rest = [write for write in writes[last:cut] if chance.random() < 0.5]
+            chance.shuffle(rest)
+            with open(image, "r+b") as target:
+                for write in rest:
+                    put(log, target, write)
+            wrong, count = check(image, work)
+            files += count
+            if wrong:
+                failed += 1
+                print(f"power_cuts: after write {cut} of work {kind}:", *wrong[:5], sep="\n  ")
+    print(f"power_cuts: work {kind}: {len(chosen)} cuts in {len(writes)} writes, {files} files checked")
+    return failed
+
+
 def main():
     cuts = int(sys.argv[1]) if len(sys.argv) > 1 else 40
-    failed = 0
-    with tempfile.TemporaryDirectory(dir=ROOT / "build") as work:
-        work = Path(work)
+    # They are needed at the end, but somebody without them should hear of it now.
+    tool("e2fsck"), tool("debugfs")
+    with tempfile.TemporaryDirectory(dir=ROOT / "build") as work, ThreadPoolExecutor() as pool:
+        parts = []
         for kind in ("1", "2"):
-            used, path = work / "used.img", work / "log"
-            copy(IMAGE, used)
-            environment = os.environ | {
-                "RISTUX_QUICK_REBUILD": "0",
-                "DISK_IMAGE": str(used),
-                "DISK_LOG": str(path),
-                "POWER_CUT_WORK": kind,
-                "RISTUX_QUICK_EXPECT_TIMEOUT": "300",
-                "RISTUX_QUICK_TIMEOUT": "360",
-            }
-            subprocess.run([ROOT / "scripts/quick_fixture.sh", "power-cuts"], env=environment, check=True)
-            writes = read_log(path)
-            # The journal is made with the first writes. Before that, a cut can lose free space.
-            first = next(i for i, write in enumerate(writes) if write[2] & FLUSH)
-            first = next(i for i, write in enumerate(writes) if i > first + 5 and write[2] & FLUSH)
-            before, image = work / "before.img", work / "cut.img"
-            copy(IMAGE, before)
-            done = files = 0
-            random.seed(kind)
-            chosen = sorted(random.sample(range(first, len(writes)), min(cuts, len(writes) - first)))
-            with open(path, "rb") as log, open(before, "r+b") as disk:
-                for cut in chosen:
-                    last = max(i for i in range(cut) if writes[i][2] & FLUSH)
-                    for write in writes[done:last]:
-                        put(log, disk, write)
-                    done = max(done, last)
-                    disk.flush()
-                    copy(before, image)
-                    rest = [write for write in writes[last:cut] if random.random() < 0.5]
-                    random.shuffle(rest)
-                    with open(image, "r+b") as target:
-                        for write in rest:
-                            put(log, target, write)
-                    wrong, count = check(image, work)
-                    files += count
-                    if wrong:
-                        failed += 1
-                        print(f"power_cuts: after write {cut} of work {kind}:", *wrong[:5], sep="\n  ")
-            print(f"power_cuts: work {kind}: {len(chosen)} cuts in {len(writes)} writes, {files} files checked")
+            own = Path(work) / kind
+            own.mkdir()
+            parts.append(pool.submit(cut_power, kind, cuts, own))
+        failed = sum(part.result() for part in parts)
     print(f"power_cuts: {failed} failed")
     sys.exit(failed > 0)
 

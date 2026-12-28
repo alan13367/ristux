@@ -132,7 +132,7 @@ The sum of the contents is that of sorted lines, `f MODE SHA256 PATH` for a file
 and the way back works; wrong signatures and damaged packages change nothing. With UEFI, versions
 arrive whose kernel cannot be loaded, whose `init` ends, and where nobody can log in. With
 `RISTUX_ENCRYPTED=1`, `scripts/check_updates.py` does the same on an encrypted disk. The scenario
-`pkg` checks the commands, and `cargo test --bin pkg` how settings and accounts are merged.
+`pkg` checks the commands, and `scripts/unit_tests.py pkg` how settings and accounts are merged.
 
 ## Limits
 

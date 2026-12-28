@@ -57,6 +57,11 @@ Reasons for some choices:
 | `make programs` | Those in `programs/`, in `build/programs/out` |
 | `make ports` | Those of others, in `build/ports/out` |
 
+`make programs`, `make iso`, and the checks compile `programs/` quickly. Images and packages for
+people (`make usb-image`, `installer-iso`, `vm-image`, `vm-qcow2`, `packages`, and `release`) have
+programs that are optimized as a whole, which are a tenth smaller and take five times as long to
+build. `OPTIMIZE=full` or `OPTIMIZE=quick` chooses it for any of them.
+
 `toolchain/ports/ports.txt` names the versions with their checksums. Crates often ask for
 the name of the system and do not know Ristux, so they are compiled as if for Linux with
 musl, whose interface our C library in Rust has (`scripts/lib/ristux_rustc.sh`). A build that starts a C compiler
@@ -115,9 +120,8 @@ group `sudo` do everything after they typed their password. There is no `/etc/su
 asks each time. `-e`, `-A`, `-R`, `-T`, and those for SELinux are missing.
 
 The parts that need no Ristux also have unit tests. They run on the development
-computer, for example with
-`cargo test --lib --manifest-path programs/Cargo.toml --target aarch64-apple-darwin`.
-The shell itself only builds on Linux and Ristux.
+computer: `scripts/unit_tests.py` runs all of them, and `scripts/unit_tests.py diff` those of
+`diff`. The shell itself and some others only build on Linux and Ristux, and the script says which.
 
 ## Known differences
 
