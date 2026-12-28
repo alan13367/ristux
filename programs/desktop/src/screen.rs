@@ -1,7 +1,9 @@
 //! The screen, as `/dev/dri/card0`.
 //!
-//! There is one picture in memory. The kernel copies the parts that are new, and says when it is
-//! done, which is also the time to draw the next one. So nothing is drawn while it copies.
+//! If the screen can read the memory of a program, there are two pictures. One is seen while the
+//! next one is drawn, and they change places at the start of a new picture, so that nothing is seen
+//! in parts. The kernel says when that has happened, which is also the time to draw the next one.
+//! Otherwise there is one, and the kernel copies the parts that are new.
 
 use std::{
     io,
@@ -15,6 +17,7 @@ use crate::{
 };
 use ristux_settings::ScreenSize;
 
+const GET_CAPABILITY: u32 = 0xc010_640c;
 const GET_RESOURCES: u32 = 0xc040_64a0;
 const SET_CRTC: u32 = 0xc068_64a2;
 const GET_CONNECTOR: u32 = 0xc050_64a7;
@@ -34,7 +37,9 @@ pub struct Screen {
     file: OwnedFd,
     crtc: u32,
     connector: u32,
-    picture: Picture,
+    pictures: Vec<Picture>,
+    /// The one that is drawn next. With only one, it is also the one that is seen.
+    next: usize,
     pub width: i32,
     pub height: i32,
     /// In thousandths of a picture per second.
@@ -51,6 +56,10 @@ struct Picture {
     handle: u32,
     pixels: &'static mut [u32],
     row: usize,
+    /// Where the other one is newer.
+    old: Region,
+    /// Where something was drawn since it was seen last.
+    drawn: Region,
 }
 
 fn size_of(mode: &Mode) -> ScreenSize {
@@ -71,6 +80,29 @@ fn parts(file: &OwnedFd) -> io::Result<Option<(u32, u32)>> {
     words[9..12].fill(4);
     ask(file, GET_RESOURCES, &mut words)?;
     Ok((words[9] != 0 && words[10] != 0).then_some((crtcs[0], connectors[0])))
+}
+
+/// As many pictures as are of use. The kernel says whether it copies them.
+fn pictures(file: &OwnedFd, size: ScreenSize) -> io::Result<Vec<Picture>> {
+    const IS_COPIED: u32 = 4;
+    let mut words = [IS_COPIED, 0, 1, 0];
+    let is_copied = ask(file, GET_CAPABILITY, &mut words).is_err() || words[2] != 0;
+    let count = if is_copied { 1 } else { 2 };
+    let mut pictures = Vec::with_capacity(count);
+    for _ in 0..count {
+        match Picture::new(file, size) {
+            Ok(picture) => pictures.push(picture),
+            Err(error) => {
+                remove(pictures, file);
+                return Err(error);
+            }
+        }
+    }
+    Ok(pictures)
+}
+
+fn remove(pictures: Vec<Picture>, file: &OwnedFd) {
+    pictures.into_iter().for_each(|picture| picture.remove(file));
 }
 
 /// All sizes, with the one of now first.
@@ -104,7 +136,23 @@ impl Picture {
             handle,
             pixels,
             row: pitch as usize / 4,
+            old: Region::default(),
+            drawn: Region::default(),
         })
+    }
+
+    /// Copies what is newer in the last picture, besides what gets drawn anyway.
+    fn catch_up(&mut self, last: &Self, damage: &Region) {
+        let mut old = std::mem::take(&mut self.old);
+        damage.rects().iter().for_each(|part| old.remove(*part));
+        for part in old.rects() {
+            for y in part.y..part.bottom() {
+                let start = y as usize * self.row + part.x as usize;
+                let row = start..start + part.width as usize;
+                self.pixels[row.clone()].copy_from_slice(&last.pixels[row]);
+            }
+            self.drawn.add(*part);
+        }
     }
 
     fn remove(self, file: &OwnedFd) {
@@ -122,7 +170,8 @@ impl Screen {
         let mode = modes.first().ok_or_else(nothing)?;
         let size = size_of(mode);
         let screen = Self {
-            picture: Picture::new(&file, size)?,
+            pictures: pictures(&file, size)?,
+            next: 0,
             file,
             crtc,
             connector,
@@ -132,7 +181,7 @@ impl Screen {
             sizes: modes.iter().map(size_of).collect(),
             is_busy: false,
         };
-        screen.show_mode(mode, &screen.picture)?;
+        screen.show_mode(mode, &screen.pictures[0])?;
         Ok(screen)
     }
 
@@ -151,12 +200,13 @@ impl Screen {
         let modes = modes(&self.file, self.connector)?;
         let mode = modes.iter().find(|mode| size_of(mode) == size);
         let mode = mode.ok_or_else(|| io::Error::other("the screen does not have it"))?;
-        let picture = Picture::new(&self.file, size)?;
-        if let Err(error) = self.show_mode(mode, &picture) {
-            picture.remove(&self.file);
+        let pictures = pictures(&self.file, size)?;
+        if let Err(error) = self.show_mode(mode, &pictures[0]) {
+            remove(pictures, &self.file);
             return Err(error);
         }
-        std::mem::replace(&mut self.picture, picture).remove(&self.file);
+        remove(std::mem::replace(&mut self.pictures, pictures), &self.file);
+        self.next = 0;
         (self.width, self.height) = (size.width, size.height);
         self.rate = size.rate * 1000;
         Ok(())
@@ -174,34 +224,63 @@ impl Screen {
         self.is_busy
     }
 
-    pub fn canvas(&mut self) -> Canvas<'_> {
+    /// The next picture. It has everything that the last one has, besides what is in `damage`,
+    /// which has to be drawn now.
+    pub fn canvas(&mut self, damage: &Region) -> Canvas<'_> {
+        let last = self.last();
+        if let Ok([last, next]) = self.pictures.get_disjoint_mut([last, self.next]) {
+            next.catch_up(last, damage);
+        }
+        let next = &mut self.pictures[self.next];
+        damage.rects().iter().for_each(|part| next.drawn.add(*part));
         Canvas {
             width: self.width,
             height: self.height,
-            row: self.picture.row,
-            pixels: self.picture.pixels,
+            row: next.row,
+            pixels: next.pixels,
         }
+    }
+
+    /// The one that is seen, or will be next.
+    fn last(&self) -> usize {
+        (self.next + self.pictures.len() - 1) % self.pictures.len()
     }
 
     /// Shows what was drawn in these parts. `is_busy` until that has happened, also when there is
     /// nothing new, so that programs that only want to know the time of a picture get it.
     pub fn show(&mut self, damage: &Region) -> io::Result<()> {
-        let mut areas: Vec<[u16; 4]> = damage
+        if damage.is_empty() {
+            self.report(self.last(), &[[0, 0, 1, 1]])?;
+            return self.flip(self.last());
+        }
+        let next = self.next;
+        let drawn = std::mem::take(&mut self.pictures[next].drawn);
+        let areas: Vec<[u16; 4]> = drawn
             .rects()
             .iter()
             .map(|area| [area.x, area.y, area.right(), area.bottom()].map(|side| side as u16))
             .collect();
-        if areas.is_empty() {
-            areas.push([0, 0, 1, 1]);
+        self.report(next, &areas)?;
+        self.flip(next)?;
+        for (index, picture) in self.pictures.iter_mut().enumerate() {
+            if index != next {
+                damage.rects().iter().for_each(|part| picture.old.add(*part));
+            }
         }
+        self.next = (next + 1) % self.pictures.len();
+        Ok(())
+    }
+
+    fn report(&self, picture: usize, areas: &[[u16; 4]]) -> io::Result<()> {
         let [low, high] = halves(areas.as_ptr());
-        let mut report = [self.picture.framebuffer, 0, 0, areas.len() as u32, low, high];
-        ask(&self.file, REPORT, &mut report)?;
-        ask(
-            &self.file,
-            FLIP,
-            &mut [self.crtc, self.picture.framebuffer, 1, 0, 0, 0],
-        )?;
+        let framebuffer = self.pictures[picture].framebuffer;
+        let mut report = [framebuffer, 0, 0, areas.len() as u32, low, high];
+        ask(&self.file, REPORT, &mut report)
+    }
+
+    fn flip(&mut self, picture: usize) -> io::Result<()> {
+        let framebuffer = self.pictures[picture].framebuffer;
+        ask(&self.file, FLIP, &mut [self.crtc, framebuffer, 1, 0, 0, 0])?;
         self.is_busy = true;
         Ok(())
     }
@@ -218,5 +297,40 @@ impl Screen {
 impl AsFd for Screen {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.file.as_fd()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::Rect;
+
+    #[test]
+    fn pictures_that_take_turns_have_the_same() {
+        let picture = || Picture {
+            framebuffer: 0,
+            handle: 0,
+            pixels: vec![0; 20 * 10].leak(),
+            row: 20,
+            old: Region::default(),
+            drawn: Region::default(),
+        };
+        let mut pictures = [picture(), picture()];
+        let mut expected = vec![0; 20 * 10];
+        let areas = [(0, 0, 9, 3), (4, 1, 9, 5), (4, 1, 9, 5), (19, 9, 1, 1), (0, 0, 20, 10), (2, 2, 3, 3)];
+        for (round, (x, y, width, height)) in areas.into_iter().enumerate() {
+            let mut damage = Region::default();
+            damage.add(Rect::new(x, y, width, height));
+            let [last, next] = &mut pictures;
+            next.catch_up(last, &damage);
+            for (at, pixel) in expected.iter_mut().enumerate() {
+                if damage.contains(crate::geometry::Point::new(at as i32 % 20, at as i32 / 20)) {
+                    (*pixel, next.pixels[at]) = (round as u32 + 1, round as u32 + 1);
+                }
+            }
+            assert_eq!(next.pixels, expected, "round {round}");
+            damage.rects().iter().for_each(|part| last.old.add(*part));
+            pictures.swap(0, 1);
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! `/dev/dri/card0`: the screen that the firmware or the boot loader has set up, for programs.
 //!
-//! It has one mode, and no memory of its own that a program could use: programs draw into
-//! ordinary memory, and `console::picture` copies what is new.
+//! It has no memory of its own that a program could use: programs draw into ordinary memory, and
+//! `console::picture` shows it.
 
 use alloc::{
     collections::VecDeque,
@@ -14,6 +14,7 @@ use crate::{
     fs::{FsResult, PollReady, VfsError, special::new_id},
     memory::address_space::SharedMemory,
     sched::{self, Event},
+    security::sandbox::Place,
     sync::spinlock::SpinLock,
 };
 
@@ -52,6 +53,7 @@ struct State {
 struct Buffer {
     memory: Arc<SharedMemory>,
     size: usize,
+    sandbox: Place,
 }
 
 /// Opens the screen for a console. The first program there may change the picture.
@@ -78,7 +80,7 @@ pub fn open(console: usize) -> FsResult<Arc<Display>> {
 
 impl Display {
     /// Makes memory for a picture, and returns its name.
-    pub fn add_buffer(&self, size: usize) -> FsResult<u32> {
+    pub fn add_buffer(&self, size: usize, sandbox: Place) -> FsResult<u32> {
         let memory = SharedMemory::new(size).map_err(|_| VfsError::OutOfMemory)?;
         let mut state = self.state.lock();
         if state.buffers.len() >= MOST_BUFFERS {
@@ -86,7 +88,12 @@ impl Display {
         }
         let name = state.next_buffer;
         state.next_buffer += 1;
-        state.buffers.push((name, Buffer { memory, size }));
+        let buffer = Buffer {
+            memory,
+            size,
+            sandbox,
+        };
+        state.buffers.push((name, buffer));
         Ok(name)
     }
 
@@ -141,7 +148,11 @@ impl Display {
         {
             return Err(VfsError::Invalid);
         }
-        let Buffer { memory, size } = self.buffer(buffer).ok_or(VfsError::NotFound)?;
+        let Buffer {
+            memory,
+            size,
+            sandbox,
+        } = self.buffer(buffer).ok_or(VfsError::NotFound)?;
         if offset + pitch * (height - 1) + width * 4 > size {
             return Err(VfsError::Invalid);
         }
@@ -151,6 +162,8 @@ impl Display {
             pitch,
             width,
             height,
+            sandbox,
+            reported: SpinLock::new(None),
         });
         let mut state = self.state.lock();
         if state.framebuffers.len() >= MOST_BUFFERS {
@@ -214,19 +227,21 @@ impl Display {
         )
     }
 
-    /// The screen shows the framebuffer of the last `flip`.
-    pub fn finish_flip(&self, user_data: u64) {
+    /// The screen shows the framebuffer of the last `flip`, since a time and as a picture with a
+    /// number if the chip counts them.
+    pub fn finish_flip(&self, user_data: u64, shown_at: Option<(u64, u32)>) {
         const FLIP_COMPLETE: u32 = 2;
-        let micros = crate::time::uptime_nanos() / 1000;
         let mut state = self.state.lock();
         state.flips = state.flips.wrapping_add(1);
+        let (nanos, number) = shown_at.unwrap_or((crate::time::uptime_nanos(), state.flips));
+        let micros = nanos / 1000;
         let mut event = [0; EVENT_SIZE];
         event[..4].copy_from_slice(&FLIP_COMPLETE.to_le_bytes());
         event[4..8].copy_from_slice(&(EVENT_SIZE as u32).to_le_bytes());
         event[8..16].copy_from_slice(&user_data.to_le_bytes());
         event[16..20].copy_from_slice(&((micros / 1_000_000) as u32).to_le_bytes());
         event[20..24].copy_from_slice(&((micros % 1_000_000) as u32).to_le_bytes());
-        event[24..28].copy_from_slice(&state.flips.to_le_bytes());
+        event[24..28].copy_from_slice(&number.to_le_bytes());
         event[28..].copy_from_slice(&CRTC.to_le_bytes());
         state.events.push_back(event);
         drop(state);

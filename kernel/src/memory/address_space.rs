@@ -156,6 +156,17 @@ impl SharedMemory {
         self.pages.lock().len() * FRAME_SIZE
     }
 
+    /// Whether programs write around the caches.
+    pub fn is_uncached(&self) -> bool {
+        self.is_uncached
+    }
+
+    /// Makes the pages that nobody has used yet, for a device.
+    pub fn fill(&self, sandbox: Place) -> Result<(), PagingError> {
+        let count = self.pages.lock().len();
+        (0..count).try_for_each(|index| self.page(index, sandbox).map(drop))
+    }
+
     /// Memory of pages that others have, too.
     pub fn of(pages: Vec<Page>) -> Arc<Self> {
         Arc::new(Self {

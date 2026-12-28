@@ -32,11 +32,14 @@ Each line only knows the one below it. The kernel knows nothing about windows.
 
 - **The screen is a DRM device**, `/dev/dri/card0`, with the calls of Linux for modes and simple
   buffers, as its driver `simpledrm` has them for the screen that the firmware set up. Programs
-  draw into ordinary memory, and the kernel copies what they say has changed.
+  draw into ordinary memory. If there is a driver for the chip, it reads that memory itself, and otherwise
+  the kernel copies what they say has changed.
   - The memory of the card is never mapped into a program. So the kernel can take the screen away
     at any time without asking, and a desktop that hangs cannot keep anybody from a terminal.
   - Reading that memory is very slow. A program with a copy of its own does not have to.
-  - A driver for a graphics chip adds more modes behind the same calls. Real page flips are missing.
+  - A driver for a graphics chip adds more modes behind the same calls, and real page flips: the desktop has
+    two pictures, which change places when the monitor has got the last row, so nothing tears. In the one
+    that is drawn next, it first copies what was new in the other one and is not drawn again anyway.
 - **Virtual consoles as on Linux.** `/dev/tty1` to `tty6` are terminals, and the desktop is on `tty7`.
   `Ctrl+Alt+F1` to `F8` switch, and among terminals also `Alt+F1` to `F6`; so does `chvt 7`. On a Mac with
   QEMU, that is Fn+Control+Option+F7. The kernel handles these keys before any program sees them, also when
@@ -266,8 +269,8 @@ The desktop and the installer speak English, German, Spanish, and French.
 
 ## What is missing
 
-- **The screen:** one monitor, and moving pictures can tear. Its size can only be changed with the chips in
-  [drivers.md](drivers.md#sizes-of-the-screen).
+- **The screen:** one monitor. Its size can only be changed with the chips in
+  [drivers.md](drivers.md#sizes-of-the-screen), and with others than Intel's, moving pictures can tear.
 - **Programs:** an own player for videos, and music in Opus. Firefox plays both, and shows PDF files. There
   is no program for backups or for recording sound; `rsync` and `arecord` do it in a terminal.
 - **For programs for Linux:** microphones, scaling, input methods, and

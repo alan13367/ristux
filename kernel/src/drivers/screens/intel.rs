@@ -5,14 +5,19 @@
 //! Intel publishes manuals for this. The order of the steps, and the values without a name, are
 //! those of the driver of Linux, whose registers were read on the same computer.
 
+mod cold;
+pub mod flips;
+
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::{hint, ptr};
 
 use ristux_monitor::{Edid, Mode, about_picture, about_ultra_hd, intel};
 
 use super::Chip;
+use flips::Flip;
 use crate::{
     arch::x86_64::tsc,
+    console::picture::{Area, Framebuffer},
     drivers::{framebuffer::Surface, pci, pci::PciDevice},
     memory::{
         frame_allocator::{self, FRAME_SIZE},
@@ -33,6 +38,13 @@ const TABLE: usize = 0x80_0000;
 const PICTURE: usize = 256 << 20;
 /// Room for 4096 times 2304 pixels
 const PICTURE_SIZE: usize = 36 << 20;
+/// Where memory of programs is, and the end of that. The GPU has what is behind it.
+const DIRECT: usize = 320 << 20;
+const TABLE_END: usize = 512 << 20;
+/// The largest number for a place in memory in a register of the plane
+const CORNER: usize = 0x7ff;
+/// The bits of `PLANE` for the kind of its pixels
+const FORMATS: u32 = 0x1f << 23;
 /// The engine can read a bit more than the picture.
 const READ_AHEAD: usize = 256;
 
@@ -147,6 +159,8 @@ struct Intel {
     /// Our own memory for a picture, and how many bytes of it have pages.
     memory: usize,
     len: usize,
+    /// Memory of programs that it can read, sorted by address.
+    mapped: Vec<flips::Mapped>,
 }
 
 impl Registers {
@@ -178,13 +192,17 @@ impl Registers {
 
 pub fn start(device: &PciDevice) -> Result<String, &'static str> {
     const MEMORY_SIZE: usize = 256 << 20;
-    if !super::is_of(device, 2, MEMORY_SIZE) {
+    let is_cold = cold::is_wanted();
+    if !is_cold && !super::is_of(device, 2, MEMORY_SIZE) {
         return Err("the picture is not from it");
     }
     let base = device.memory_bar(0).ok_or("it has no registers")?;
     let map = |start, len| paging::map_device(start, len, DeviceMemory::Uncached);
     let registers = map(base, REGISTERS_SIZE).map_err(|_| "its registers cannot be mapped")?;
     let registers = Registers(registers);
+    if is_cold {
+        return start_cold(device, base, registers);
+    }
     let function = registers.read(FUNCTION);
     let port = (function >> 27 & 0xf) as usize;
     crate::println!(
@@ -214,9 +232,6 @@ pub fn start(device: &PciDevice) -> Result<String, &'static str> {
         return Err("the port has a clock that is not known");
     }
     let shown = shown(&registers, function).ok_or("the firmware's picture is not understood")?;
-    let table = map(base + TABLE, (PICTURE + PICTURE_SIZE) / FRAME_SIZE * 8 + READ_AHEAD * 8)
-        .map_err(|_| "its table cannot be mapped")?;
-    let memory = paging::reserve_picture(PICTURE_SIZE).map_err(|_| "there is no address left")?;
     let scaler = SCALERS[0];
     let scaler = [scaler, scaler - SCALER_PLACE, scaler - SCALER_SIZE];
     let scaler = scaler.map(|register| registers.read(register));
@@ -232,24 +247,36 @@ pub fn start(device: &PciDevice) -> Result<String, &'static str> {
         size.0,
         size.1
     );
-    let mut chip = Intel {
-        registers,
-        table,
-        port,
-        pll,
-        shown,
-        scaler,
-        asks_at: None,
-        count: (0, 0),
-        tells_at: None,
-        memory,
-        len: 0,
-    };
+    let mut chip = Intel::new(base, registers, port, pll, shown, scaler)?;
+    chip.remember();
     // The firmware has told it, unless it was off then.
     if chip.shown.mode.clock > intel::FAST {
         chip.tells_at = (!chip.knows_how()).then(later);
     }
     Ok(super::add(Box::new(chip), size))
+}
+
+/// For tests of the real chip in a virtual machine: shows 1920x1080 without any firmware.
+fn start_cold(
+    device: &PciDevice,
+    base: usize,
+    registers: Registers,
+) -> Result<String, &'static str> {
+    let mode = Mode::of_tv(16).ok_or("there is no usual size")?;
+    let picture = Picture {
+        width: mode.width(),
+        height: mode.height(),
+        row: mode.width() * 4,
+        address: PICTURE as u32,
+    };
+    pci::enable_bus_master(device);
+    let shown = Shown { mode, picture };
+    let mut chip = Intel::new(base, registers, cold::PORT, 0, shown, [0; 3])?;
+    cold::start(&chip, mode.clock)?;
+    let monitor = Edid::parse(&chip.monitor()).unwrap_or_default();
+    let surface = chip.show_as(&mode, &monitor, false)?;
+    crate::console::use_surface(surface);
+    Ok(super::add(Box::new(chip), (mode.width(), mode.height())))
 }
 
 /// The time in some seconds.
@@ -296,6 +323,43 @@ fn shown(registers: &Registers, function: u32) -> Option<Shown> {
 }
 
 impl Intel {
+    fn new(
+        base: usize,
+        registers: Registers,
+        port: usize,
+        pll: usize,
+        shown: Shown,
+        scaler: [u32; 3],
+    ) -> Result<Self, &'static str> {
+        const TABLE_SIZE: usize = TABLE_END / FRAME_SIZE * 8;
+        let table = paging::map_device(base + TABLE, TABLE_SIZE, DeviceMemory::Uncached);
+        let memory = paging::reserve_picture(PICTURE_SIZE);
+        flips::start(&registers);
+        Ok(Self {
+            registers,
+            table: table.map_err(|_| "its table cannot be mapped")?,
+            port,
+            pll,
+            shown,
+            scaler,
+            asks_at: None,
+            count: (0, 0),
+            tells_at: None,
+            memory: memory.map_err(|_| "there is no address left")?,
+            len: 0,
+            mapped: Vec::new(),
+        })
+    }
+
+    fn set_entry(&self, index: usize, frame: Option<usize>) {
+        const IS_THERE: u64 = 1;
+        assert!(index < TABLE_END / FRAME_SIZE);
+        let entry = (self.table + index * 8) as *mut u64;
+        let value = frame.map_or(0, |frame| frame as u64 | IS_THERE);
+        // SAFETY: `new` has mapped the table up to there.
+        unsafe { ptr::write_volatile(entry, value) };
+    }
+
     fn port_register(&self) -> usize {
         PORT + self.port * 0x100
     }
@@ -438,16 +502,9 @@ impl Intel {
 
     /// Makes sure that our own memory is large enough.
     fn make_room(&mut self, len: usize) -> Result<(), &'static str> {
-        const IS_THERE: u64 = 1;
         if len > PICTURE_SIZE {
             return Err("the picture is too large");
         }
-        let set = |index: usize, frame: usize| {
-            let entry = (self.table + (PICTURE / FRAME_SIZE + index) * 8) as *mut u64;
-            // SAFETY: `start` has mapped the table up to the end of the picture and what is read
-            // ahead.
-            unsafe { ptr::write_volatile(entry, frame as u64 | IS_THERE) };
-        };
         while self.len < len {
             let frame = frame_allocator::allocate_highest_frame().ok_or("there is no memory")?;
             // SAFETY: nobody else knows this frame, and the address is ours.
@@ -460,11 +517,13 @@ impl Intel {
                 return Err("there is no memory");
             }
             let index = self.len / FRAME_SIZE;
-            set(index, frame.start);
+            let first = PICTURE / FRAME_SIZE + index;
+            self.set_entry(first, Some(frame.start));
             self.len += FRAME_SIZE;
             // What is read behind the end is not shown, but must be there.
             if self.len >= len {
-                (1..=READ_AHEAD).for_each(|ahead| set(index + ahead, frame.start));
+                let ahead = first + 1..=first + READ_AHEAD;
+                ahead.for_each(|index| self.set_entry(index, Some(frame.start)));
             }
         }
         self.registers.write(TABLE_FLUSH, 1);
@@ -480,7 +539,8 @@ impl Intel {
         const PREPARE: u32 = 3;
         let registers = &self.registers;
         let ratio = registers.read(CORE_PLL) & 0xff;
-        // The clock is half of that of the PLL, divided once more by 1, 1.5, 2, or 4.
+        // The clock is half of that of the PLL, divided once more by 1, 1.5, 2, or 4. Without a
+        // ratio there is none.
         let divided = REFERENCE * ratio / 2;
         let now = match registers.read(CORE_CLOCK) >> 22 & 3 {
             0 => divided,
@@ -759,6 +819,38 @@ impl Intel {
         }
         self.show_plane(shown)
     }
+
+    fn show_as(
+        &mut self,
+        mode: &Mode,
+        monitor: &Edid,
+        has_times: bool,
+    ) -> Result<Surface, &'static str> {
+        let (width, height) = (mode.width(), mode.height());
+        let row = (width * 4).next_multiple_of(64);
+        self.make_room(row * height)?;
+        let new = Shown {
+            mode: *mode,
+            picture: Picture {
+                width,
+                height,
+                row,
+                address: PICTURE as u32,
+            },
+        };
+        if let Err(error) = self.set(&new, monitor, has_times) {
+            let old = self.shown.clone();
+            if let Err(error) = self.set(&old, monitor, false) {
+                crate::println!("intel-display: the old picture does not come back: {}.", error);
+            }
+            return Err(error);
+        }
+        self.shown = new;
+        self.remember();
+        self.start_watch();
+        // SAFETY: `make_room` has mapped all of it, and it stays.
+        Ok(unsafe { Surface::at(self.memory, row, width, height) })
+    }
 }
 
 fn wait_millis(millis: u64) {
@@ -800,31 +892,8 @@ impl Chip for Intel {
     }
 
     fn show(&mut self, mode: &Mode, monitor: &Edid) -> Result<Surface, &'static str> {
-        let (width, height) = (mode.width(), mode.height());
-        let row = (width * 4).next_multiple_of(64);
-        self.make_room(row * height)?;
-        let new = Shown {
-            mode: *mode,
-            picture: Picture {
-                width,
-                height,
-                row,
-                address: PICTURE as u32,
-            },
-        };
         // The same times need no pause.
-        let is_same = mode.has_times_of(&self.shown.mode);
-        if let Err(error) = self.set(&new, monitor, is_same) {
-            let old = self.shown.clone();
-            if let Err(error) = self.set(&old, monitor, false) {
-                crate::println!("intel-display: the old picture does not come back: {}.", error);
-            }
-            return Err(error);
-        }
-        self.shown = new;
-        self.start_watch();
-        // SAFETY: `make_room` has mapped all of it, and it stays.
-        Ok(unsafe { Surface::at(self.memory, row, width, height) })
+        self.show_as(mode, monitor, mode.has_times_of(&self.shown.mode))
     }
 
     fn renew(&mut self, monitor: &Edid) -> Result<(), &'static str> {
@@ -834,7 +903,16 @@ impl Chip for Intel {
         Ok(())
     }
 
+    fn flip(&mut self, framebuffer: &Framebuffer, areas: &[Area]) -> Option<Flip> {
+        self.flip_to(framebuffer, areas)
+    }
+
+    fn can_flip(&self) -> bool {
+        Self::can_flip(self)
+    }
+
     fn has_changed(&mut self) -> bool {
+        self.free_old();
         let now = crate::time::uptime_nanos();
         if self.asks_at.is_some_and(|at| at <= now) {
             self.asks_at = None;

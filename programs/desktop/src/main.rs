@@ -49,7 +49,7 @@ use crate::{
     desktop::{Desktop, Shot},
     devices::Device,
     geometry::Rect,
-    paint::{Canvas, CpuPainter, Picture},
+    paint::{Canvas, CpuPainter, Painter, Picture},
     screen::Screen,
     session::{Given, Session, Wish},
     sizes::Sizes,
@@ -239,8 +239,14 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
             let own = control.tend(&mut desktop, &mut painter);
             next = next.into_iter().chain(own).min();
         }
-        if desktop.wants_frame && !screen.is_busy() {
-            let damage = if desktop.zoom > 1 {
+        let area = Rect::new(0, 0, size.0, size.1);
+        if desktop.wants_frame
+            && !screen.is_busy()
+            && let Some((items, mut damage)) = desktop.next_picture(area)
+        {
+            if damage.is_empty() {
+                // Somebody only wants to know the time of the next picture.
+            } else if desktop.zoom > 1 {
                 let whole = whole.get_or_insert_with(|| Picture::new(size.0, size.1));
                 let mut canvas = Canvas {
                     width: whole.width,
@@ -248,21 +254,15 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
                     row: whole.width as usize,
                     pixels: &mut whole.pixels,
                 };
-                let mut damage = desktop.draw(&mut canvas, &mut painter);
-                if let Some(damage) = damage.as_mut().filter(|damage| !damage.is_empty()) {
-                    let mut canvas = screen.canvas();
-                    let place = desktop.pointer.place();
-                    magnifier::magnify(whole, &mut canvas, place, desktop.zoom);
-                    damage.add(canvas.area());
-                }
-                damage
+                painter.paint(&mut canvas, &items, &damage);
+                damage.add(area);
+                let place = desktop.pointer.place();
+                magnifier::magnify(whole, &mut screen.canvas(&damage), place, desktop.zoom);
             } else {
                 whole = None;
-                desktop.draw(&mut screen.canvas(), &mut painter)
-            };
-            if let Some(damage) = damage {
-                screen.show(&damage)?;
+                painter.paint(&mut screen.canvas(&damage), &items, &damage);
             }
+            screen.show(&damage)?;
         }
         desktop.tell_lists();
         desktop.tell_pagers();

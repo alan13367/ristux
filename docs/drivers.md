@@ -241,6 +241,12 @@ without asking: a headphone jack that is plugged in, then USB, then speakers.
   more. TVs forget how a fast picture is sent when they are off.
 - **It needs one monitor with HDMI or DVI** at the first or second port, and takes no size whose clock
   is above 594 MHz or between 500 and 533 MHz, which the chip cannot make.
+- **The Intel chip reads the pictures of programs itself** (`intel/flips.rs`), from the pages where they were
+  drawn. It does not look into the caches, so the kernel first writes back the lines of what is new. The
+  interrupt for the end of a picture comes with those of the GPU; without it, the kernel calculates when to
+  look. A picture that is not at the start of its memory is copied.
+- **`intel-display=cold`** starts the display of the target without firmware, for tests in a virtual machine
+  that has the real chip (`intel/cold.rs`).
 
 ## Screen and power
 
@@ -284,4 +290,5 @@ The scenarios for `scripts/quick_fixture.sh`:
 | `sticks`, `adapter` | Pulls disks out while they are written, and has no network but a USB adapter |
 | `wifi` | The chip that the kernel plays |
 | `sound` | Plays on three cards. `scripts/check_tone.py` finds gaps of a few samples in what QEMU has heard |
+| `display` | Shows pictures of programs. `display_check speed` measures how evenly they come |
 | `screen`, `sizes`, `poweroff-button` | Compares a picture of the screen with the font, changes its size, and presses the button |

@@ -503,6 +503,10 @@ Unlisted syscall numbers return `-ENOSYS`.
   Linux, a picture belongs to the console of its program: while another one is in front, a page flip gets
   its answer only when the picture is back, and the program does not have to do anything. When it ends, the
   text comes back.
+  - `DRM_CAP_DUMB_PREFER_SHADOW` is 0 if the chip reads the buffers itself. Then an answer to a flip has the
+    time and the number of the picture, and programs should use two buffers. Otherwise the kernel copies them.
+  - `DIRTYFB` names everything that a program has drawn in a buffer since it was shown last, also before a flip
+    to it. Without it, a flip takes the whole buffer as new.
 - `/dev/dri/renderD128` is the GPU, if there is a driver for it, with the requests of Linux's driver `xe`:
   questions about the device, buffers, spaces of addresses, queues, `EXEC`, and `WAIT_USER_FENCE`. Every user
   can open it.

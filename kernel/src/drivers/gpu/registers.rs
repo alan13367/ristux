@@ -329,9 +329,10 @@ impl Registers {
         self.write(MASTER_INTERRUPT, MASTER_ON);
     }
 
-    /// Takes the interrupts, and returns a bit for each engine that has one, and the register that
-    /// says who else has.
-    pub fn take_interrupts(&self) -> (u32, u32) {
+    /// Takes the interrupts, and returns a bit for each engine that has one, and whether the display
+    /// has one, too.
+    pub fn take_interrupts(&self) -> (u32, bool) {
+        const OF_DISPLAY: u32 = 1 << 16;
         self.write(MASTER_INTERRUPT, 0);
         let master = self.read(MASTER_INTERRUPT);
         let mut engines = 0;
@@ -360,7 +361,7 @@ impl Registers {
             }
             self.write(INTERRUPTS + bank * 4, waiting);
         }
-        (engines, master)
+        (engines, master & OF_DISPLAY != 0)
     }
 
     /// Allows the next ones after `take_interrupts`.

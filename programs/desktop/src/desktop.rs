@@ -527,9 +527,9 @@ impl Desktop {
         (version, picture)
     }
 
-    /// Draws what has changed, and returns which parts of the screen are new. Returns nothing if
-    /// there is nothing to show and nobody waits for it.
-    pub fn draw(&mut self, canvas: &mut Canvas, painter: &mut dyn Painter) -> Option<Region> {
+    /// What is on the screen now, from the bottom to the top, and which parts of it are new. Returns
+    /// nothing if there is nothing to show and nobody waits for it.
+    pub fn next_picture(&mut self, screen: Rect) -> Option<(Vec<Item>, Region)> {
         self.wants_frame = false;
         self.look_below_pointer();
         self.titles.retain(|key, _| self.shells.contains_key(key));
@@ -548,14 +548,13 @@ impl Desktop {
                 callbacks.append(&mut surface.callbacks);
             }
         }
-        damage.clip(canvas.area());
+        damage.clip(screen);
         if damage.is_empty() && callbacks.is_empty() {
             return None;
         }
         let items: Vec<Item> = scene.into_iter().map(|(_, item)| item).collect();
-        painter.paint(canvas, &items, &damage);
         self.waiting.append(&mut callbacks);
-        Some(damage)
+        Some((items, damage))
     }
 
     /// The last picture is on the screen, so programs may draw the next one.

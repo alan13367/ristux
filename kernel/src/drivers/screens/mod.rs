@@ -10,12 +10,17 @@ mod intel;
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use intel::flips::Flip;
+pub use intel::flips::{interrupt, show_own, wait as wait_for_flip};
 use ristux_monitor::Edid;
 pub use ristux_monitor::Mode;
 
 use super::{framebuffer::Surface, pci::PciDevice};
 use crate::{
-    console,
+    console::{
+        self,
+        picture::{Area, Framebuffer},
+    },
     sync::mutex::{Mutex, Rank},
 };
 
@@ -31,6 +36,14 @@ trait Chip: Send {
     fn show(&mut self, mode: &Mode, monitor: &Edid) -> Result<Surface, &'static str>;
     /// Sends the same picture again, to a monitor that may be another one.
     fn renew(&mut self, monitor: &Edid) -> Result<(), &'static str>;
+    /// Shows a picture of a program from the next one on, without copying it. The program has drawn
+    /// in these areas since the last time. Returns nothing if it has to be copied.
+    fn flip(&mut self, _: &Framebuffer, _: &[Area]) -> Option<Flip> {
+        None
+    }
+    fn can_flip(&self) -> bool {
+        false
+    }
     /// Whether a cable was plugged in, or a monitor turned on, since the last time.
     fn has_changed(&mut self) -> bool;
 }
@@ -147,6 +160,20 @@ impl Screen {
         crate::println!("Screen: {}x{} at {} Hz.", width, height, rate);
         Ok(())
     }
+}
+
+/// Shows a picture of a program directly, if the chip can. `wait_for_flip` waits until it is seen.
+pub fn flip(framebuffer: &Framebuffer, areas: &[Area]) -> Option<Flip> {
+    if !HAS_SCREEN.load(Ordering::Acquire) {
+        return None;
+    }
+    SCREEN.lock().as_mut()?.chip.flip(framebuffer, areas)
+}
+
+/// Whether programs should draw in several buffers that take turns, because they are not copied.
+pub fn can_flip() -> bool {
+    HAS_SCREEN.load(Ordering::Acquire)
+        && SCREEN.lock().as_ref().is_some_and(|screen| screen.chip.can_flip())
 }
 
 /// Looks now and then whether there is another monitor. The thread of the consoles calls this.

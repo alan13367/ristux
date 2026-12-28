@@ -24,6 +24,7 @@ use crate::{
 };
 use ristux_terminal::Terminal;
 pub use ristux_terminal::{PALETTE, similar};
+use picture::Way;
 use screen::Screen;
 
 /// The time between two pictures.
@@ -183,14 +184,19 @@ extern "C" fn serve(_: usize) {
             continue;
         }
         let start = crate::time::uptime_nanos();
-        let has_picture = surface().is_some_and(|surface| picture::draw(front(), &surface));
-        if has_picture {
-            // Pictures come evenly, however long it takes to copy one.
-            let passed = crate::time::uptime_nanos().saturating_sub(start);
-            sched::pause(PICTURE_NANOS.saturating_sub(passed));
-        } else {
-            draw();
-            sched::pause(FRAME_NANOS);
+        let surface = surface();
+        match surface.map_or(Way::Text, |surface| picture::draw(front(), &surface)) {
+            // It has already waited.
+            Way::Direct => {}
+            Way::Copied => {
+                // Pictures come evenly, however long it takes to copy one.
+                let passed = crate::time::uptime_nanos().saturating_sub(start);
+                sched::pause(PICTURE_NANOS.saturating_sub(passed));
+            }
+            Way::Text => {
+                draw();
+                sched::pause(FRAME_NANOS);
+            }
         }
     }
 }
@@ -278,6 +284,7 @@ fn draw() {
             screen.draw_row(row);
         }
     }
+    picture::show_text();
 }
 
 /// How many rows and columns there are, and the size of the screen in pixels.

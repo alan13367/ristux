@@ -458,6 +458,35 @@ pub fn flush_from_caches(frame: Frame) {
     unsafe { core::arch::x86_64::_mm_mfence() };
 }
 
+/// Writes lines that were changed in the caches to memory. They can stay in the caches. A fence has
+/// to follow.
+///
+/// # Safety
+/// The memory must be mapped.
+pub unsafe fn write_back(start: usize, len: usize) {
+    use core::{
+        arch::{asm, x86_64::__cpuid_count},
+        sync::atomic::{AtomicU8, Ordering},
+    };
+    /// 0 before anybody has asked, 1 if the CPU can only empty the line, and 2 if it can keep it.
+    static KIND: AtomicU8 = AtomicU8::new(0);
+    if KIND.load(Ordering::Relaxed) == 0 {
+        let has_it = __cpuid_count(7, 0).ebx & 1 << 24 != 0;
+        KIND.store(1 + u8::from(has_it), Ordering::Relaxed);
+    }
+    let keeps = KIND.load(Ordering::Relaxed) == 2;
+    for line in (start & !63..start + len).step_by(64) {
+        // SAFETY: the caller has mapped it, and the CPU has the instruction.
+        unsafe {
+            if keeps {
+                asm!("clwb [{}]", in(reg) line, options(nostack, preserves_flags));
+            } else {
+                core::arch::x86_64::_mm_clflush(line as *const u8);
+            }
+        }
+    }
+}
+
 /// Adds a page there that a graphics chip reads past the caches. It is not zeroed.
 ///
 /// # Safety

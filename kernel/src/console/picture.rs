@@ -1,21 +1,25 @@
 //! Pictures that programs show in place of the text of a console.
 //!
-//! The memory of the screen is never given to a program. The thread that draws the text also
-//! copies pictures, and only while their console is in front. So nobody can keep the screen, and
-//! no program has to do anything when another console comes to the front.
+//! The memory of the screen is never given to a program. The thread that draws the text also shows
+//! pictures, and only while their console is in front. So nobody can keep the screen, and no
+//! program has to do anything when another console comes to the front.
+//!
+//! If the chip can read the memory of a program, the thread lets it do that, and waits for the
+//! start of the next picture. Otherwise it copies what is new.
 
 use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::{COUNT, FIRST, HAS_CHANGED, front};
 use crate::{
-    drivers::{display::Display, framebuffer::Surface},
+    drivers::{display::Display, framebuffer::Surface, screens},
     fs::{FsResult, VfsError},
     memory::address_space::SharedMemory,
     sched::{self, Event},
+    security::sandbox::Place as Sandbox,
     sync::spinlock::SpinLock,
 };
 
@@ -33,6 +37,10 @@ pub struct Framebuffer {
     pub pitch: usize,
     pub width: usize,
     pub height: usize,
+    /// Whose memory it is
+    pub sandbox: Sandbox,
+    /// What the program has said to be new since the last flip to it, if it did.
+    pub reported: SpinLock<Option<Vec<Area>>>,
 }
 
 /// Pixels from the left and the top. The last ones are not part of it.
@@ -57,8 +65,6 @@ struct Picture {
     top: usize,
     /// What the screen does not show yet, in pixels of the framebuffer.
     damage: Vec<Area>,
-    /// Whether the program has said which parts are new since the last flip.
-    is_reported: bool,
     /// How many changes there were, and how many of them the screen shows.
     wanted: u64,
     shown: u64,
@@ -81,9 +87,21 @@ static PLACES: SpinLock<[Place; COUNT]> = SpinLock::new(
 );
 /// The console whose picture is on the screen, counted from 1, or 0 for text.
 static ON_SCREEN: AtomicUsize = AtomicUsize::new(0);
+/// Whether the chip reads the memory of a program.
+static IS_DIRECT: AtomicBool = AtomicBool::new(false);
+
+/// How the thread has shown a picture.
+#[derive(Eq, PartialEq)]
+pub(super) enum Way {
+    /// There is none.
+    Text,
+    Copied,
+    /// The chip reads it, and has begun with it now.
+    Direct,
+}
 
 impl Area {
-    fn clip(self, framebuffer: &Framebuffer) -> Option<Self> {
+    pub fn clip(self, framebuffer: &Framebuffer) -> Option<Self> {
         let clipped = Self {
             right: self.right.min(framebuffer.width),
             bottom: self.bottom.min(framebuffer.height),
@@ -113,17 +131,21 @@ impl Framebuffer {
     }
 }
 
+/// Adds areas to others, and does not let them become too many.
+fn add(damage: &mut Vec<Area>, areas: &[Area], framebuffer: &Framebuffer) {
+    for area in areas.iter().filter_map(|area| area.clip(framebuffer)) {
+        if damage.len() < MOST_AREAS {
+            damage.push(area);
+        } else {
+            let all = damage.drain(..).fold(area, Area::with);
+            damage.push(all);
+        }
+    }
+}
+
 impl Picture {
     fn add(&mut self, areas: &[Area]) {
-        let areas = areas.iter().filter_map(|area| area.clip(&self.framebuffer));
-        for area in areas {
-            if self.damage.len() < MOST_AREAS {
-                self.damage.push(area);
-            } else {
-                let all = self.damage.drain(..).fold(area, Area::with);
-                self.damage.push(all);
-            }
-        }
+        add(&mut self.damage, areas, &self.framebuffer);
         self.wanted += 1;
     }
 }
@@ -191,7 +213,6 @@ pub fn show(
                 left,
                 top,
                 damage: alloc::vec![whole],
-                is_reported: false,
                 wanted: wanted + 1,
                 shown,
                 flip: None,
@@ -202,7 +223,7 @@ pub fn show(
     };
     ask(number);
     // Its program still waits for the answer.
-    finish(flip);
+    finish(flip, None);
     Ok(wanted)
 }
 
@@ -213,7 +234,7 @@ pub fn current(number: usize, id: usize) -> Option<(Arc<Framebuffer>, usize, usi
     Some((picture.framebuffer.clone(), picture.left, picture.top))
 }
 
-/// Says which parts of a framebuffer are new. Nothing happens if it is not shown.
+/// Says which parts of a framebuffer are new. If it is not shown, the next flip to it needs them.
 pub fn update(
     number: usize,
     id: usize,
@@ -223,13 +244,15 @@ pub fn update(
     let wanted = {
         let mut places = PLACES.lock();
         let picture = places[number].picture_of(id)?;
+        let mut reported = framebuffer.reported.lock();
+        let reported = reported.get_or_insert_default();
         let Some(picture) =
             picture.filter(|picture| Arc::ptr_eq(&picture.framebuffer, framebuffer))
         else {
+            add(reported, areas, framebuffer);
             return Ok(0);
         };
         picture.add(areas);
-        picture.is_reported = true;
         picture.wanted
     };
     ask(number);
@@ -246,14 +269,15 @@ pub fn flip(
     display: Option<Weak<Display>>,
     user_data: u64,
 ) -> FsResult<()> {
+    let (width, height) = super::surface().map_or((0, 0), |it| (it.width, it.height));
     let _old = {
         let mut places = PLACES.lock();
         let picture = places[number].picture_of(id)?.ok_or(VfsError::Busy)?;
         if picture.flip.is_some() {
             return Err(VfsError::Busy);
         }
-        let fits = framebuffer.width >= picture.framebuffer.width
-            && framebuffer.height >= picture.framebuffer.height;
+        let fits = framebuffer.width >= picture.left + width
+            && framebuffer.height >= picture.top + height;
         if !fits {
             return Err(VfsError::NoSpace);
         }
@@ -262,16 +286,11 @@ pub fn flip(
             display: display.unwrap_or_default(),
             user_data,
         });
-        let is_reported = core::mem::take(&mut picture.is_reported);
-        let is_same = Arc::ptr_eq(&picture.framebuffer, &framebuffer);
-        let whole = framebuffer.whole();
+        // A program that draws into the same ones again knows best what is new.
+        let reported = framebuffer.reported.lock().take();
+        let reported = reported.unwrap_or_else(|| alloc::vec![framebuffer.whole()]);
         let old = core::mem::replace(&mut picture.framebuffer, framebuffer);
-        // A program that draws into the same one again knows best what is new.
-        picture.add(if is_same && is_reported {
-            &[]
-        } else {
-            core::slice::from_ref(&whole)
-        });
+        picture.add(&reported);
         old
     };
     ask(number);
@@ -299,14 +318,13 @@ fn ask(number: usize) {
     }
 }
 
-/// Copies what is new to the screen. Only the thread calls this. Returns whether the console has
-/// a picture.
-pub(super) fn draw(number: usize, surface: &Surface) -> bool {
-    let (framebuffer, left, top, areas, wanted, flip, id) = {
+/// Brings what is new to the screen. Only the thread calls this.
+pub(super) fn draw(number: usize, surface: &Surface) -> Way {
+    let (framebuffer, left, top, mut areas, wanted, flip, id) = {
         let mut places = PLACES.lock();
         let place = &mut places[number];
         let (Some(picture), Some(id)) = (&mut place.picture, place.master) else {
-            return false;
+            return Way::Text;
         };
         let mut areas = core::mem::take(&mut picture.damage);
         if ON_SCREEN.swap(number + 1, Ordering::Relaxed) != number + 1 {
@@ -323,9 +341,28 @@ pub(super) fn draw(number: usize, surface: &Surface) -> bool {
             id,
         )
     };
-    let is_complete = areas
-        .iter()
-        .all(|area| copy(&framebuffer, *area, (left, top), surface, number));
+    let direct = match (left, top) {
+        (0, 0) => screens::flip(&framebuffer, &areas),
+        _ => None,
+    };
+    let shown_at = direct.map(screens::wait_for_flip);
+    let was_direct = IS_DIRECT.swap(direct.is_some(), Ordering::Relaxed);
+    if was_direct && direct.is_none() {
+        // The picture of the kernel has nothing of this yet.
+        areas.clear();
+        areas.push(framebuffer.whole());
+    }
+    let is_complete = direct.is_some()
+        || areas
+            .iter()
+            .all(|area| copy(&framebuffer, *area, (left, top), surface, number));
+    if was_direct && direct.is_none() {
+        screens::show_own();
+    }
+    let way = match direct {
+        Some(_) => Way::Direct,
+        None => Way::Copied,
+    };
     {
         let mut places = PLACES.lock();
         // It can be another picture by now, and even that of another program.
@@ -339,20 +376,21 @@ pub(super) fn draw(number: usize, surface: &Surface) -> bool {
                 picture.damage.clear();
                 picture.damage.push(whole);
                 picture.flip = picture.flip.take().or(flip);
-                return true;
+                return way;
             }
         }
     }
-    finish(flip);
+    finish(flip, shown_at);
     sched::notify(Event::Special(id));
-    true
+    way
 }
 
-fn finish(flip: Option<Flip>) {
+/// Tells the program, with the time and the number of the picture if the chip knows them.
+fn finish(flip: Option<Flip>, shown_at: Option<(u64, u32)>) {
     if let Some(flip) = flip
         && let Some(display) = flip.display.upgrade()
     {
-        display.finish_flip(flip.user_data);
+        display.finish_flip(flip.user_data, shown_at);
     }
 }
 
@@ -388,6 +426,13 @@ pub(super) fn leave_screen() -> bool {
     ON_SCREEN.swap(0, Ordering::Relaxed) != 0
 }
 
+/// The text is drawn, so the chip can show it.
+pub(super) fn show_text() {
+    if IS_DIRECT.swap(false, Ordering::Relaxed) {
+        screens::show_own();
+    }
+}
+
 pub fn self_test() -> bool {
     let Ok(memory) = SharedMemory::new(8192) else {
         return false;
@@ -398,6 +443,8 @@ pub fn self_test() -> bool {
         pitch: 64,
         width: 16,
         height: 100,
+        sandbox: 0,
+        reported: SpinLock::new(None),
     };
     let area = |left, top, right, bottom| Area {
         left,
@@ -413,7 +460,6 @@ pub fn self_test() -> bool {
         left: 0,
         top: 0,
         damage: Vec::new(),
-        is_reported: false,
         wanted: 0,
         shown: 0,
         flip: None,

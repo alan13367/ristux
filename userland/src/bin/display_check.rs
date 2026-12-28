@@ -1,7 +1,8 @@
 //! Checks `/dev/dri/card0`: buffers, pictures on a console, and who may show them when.
 //!
-//! `display_check show [WIDTHxHEIGHT@RATE]` shows a picture until it is stopped, for a test that
-//! looks at the screen. `display_check sizes` names all sizes.
+//! `display_check show [WIDTHxHEIGHT@RATE [copied]]` shows a picture until it is stopped, for a test
+//! that looks at the screen. `copied` puts it where no chip can read it directly. `display_check sizes` names all sizes.
+//! `display_check speed [SIZE]` measures how long pictures take, and how evenly they come.
 //! `display_check seat` waits for a device that is plugged in during a session of the desktop.
 
 #![no_std]
@@ -14,7 +15,7 @@ use alloc::{format, vec::Vec};
 use core::{ffi::CStr, ptr, slice};
 
 use ristux_userland::{
-    checks::{Checks, millis, print, sleep, spawn, status_of, wait},
+    checks::{Checks, micros, millis, print, sleep, spawn, status_of, wait},
     installer_support::{cstr, read_file},
     sys,
 };
@@ -495,6 +496,7 @@ fn check_pictures(checks: &mut Checks, fd: i32) {
         (450..2000).contains(&passed),
     );
 
+    check_turns(checks, fd, [first, second], &mode);
     check_other_console(checks, fd, second);
     check_masters(checks, fd, first, &mode);
 
@@ -511,6 +513,34 @@ fn check_pictures(checks: &mut Checks, fd: i32) {
     );
     checks.is("turn it off", set_crtc(fd, 0, [0, 0], None), 0);
     checks.that("the text is back again", shown(fd).is_none());
+}
+
+/// Two buffers that take turns, with only a part of each reported. If the chip reads them itself,
+/// each is seen exactly one picture after the last one.
+fn check_turns(checks: &mut Checks, fd: i32, buffers: [u32; 2], mode: &Mode) {
+    const COUNT: usize = 20;
+    let mut words: Words<4> = [4, 0, 9, 9];
+    let is_known = ask(fd, GET_CAP, &mut words) == 0 && words[2] <= 1;
+    checks.that("whether pictures are copied", is_known);
+    checks.is("the first buffer", set_crtc(fd, buffers[0], [0, 0], Some(mode)), 0);
+    let mut times = Vec::new();
+    for index in 1..=COUNT {
+        let buffer = buffers[index % 2];
+        let is_asked = update(fd, buffer, &[[0, 0, 64, 64]]) == 0
+            && flip(fd, buffer, Some(index as u64)) == 0
+            && is_readable(fd, 1000);
+        if let Some((_, time)) = event(fd).filter(|(number, _)| is_asked && *number == index as u64) {
+            times.push(time);
+        }
+    }
+    checks.is("answers of buffers that take turns", times.len() as isize, COUNT as isize);
+    if words[2] == 0 {
+        let usual = 1_000_000 / u64::from(mode.0[6].max(1));
+        let is_even = |pair: &[u64]| (pair[1] - pair[0]).abs_diff(usual) < usual / 20;
+        let count = times.windows(2).filter(|pair| is_even(pair)).count();
+        // Another program can keep the processors busy for once.
+        checks.that(&format!("{count} of them come evenly"), count + 3 >= COUNT);
+    }
 }
 
 /// While another console is in front, a picture waits.
@@ -582,7 +612,7 @@ fn check_masters(checks: &mut Checks, fd: i32, framebuffer: u32, mode: &Mode) {
     checks.is("give up again", sys::ioctl(fd, DROP_MASTER, 0), 0);
     let child = spawn(|| {
         let _ = sys::close(fd);
-        i32::from(show(false, None).is_none())
+        i32::from(show(false, None, false).is_none())
     });
     sleep(300);
     checks.is(
@@ -824,16 +854,16 @@ fn check_sizes(checks: &mut Checks, fd: i32) {
 }
 
 /// `wanted` is a size such as `1920x1080@60`, and otherwise it stays as it is.
-fn show(is_verbose: bool, wanted: Option<&[u8]>) -> Option<()> {
+fn show(is_verbose: bool, wanted: Option<&[u8]>, is_copied: bool) -> Option<()> {
     let fd = open(O_RDWR);
     let (_, _, modes) = find_all(fd)?;
     let name = |mode: &Mode| format!("{}x{}@{}", mode.size().0, mode.size().1, mode.0[6]);
     let is_it = |mode: &&Mode| wanted.is_none_or(|wanted| name(mode).as_bytes() == wanted);
     let mode = *modes.iter().find(is_it)?;
     let (width, height) = mode.size();
-    let buffer = create(fd, width, height).ok()?;
-    let pixels = map(fd, &buffer)?;
+    let buffer = create(fd, width, height + u32::from(is_copied)).ok()?;
     let row = buffer.pitch as usize / 4;
+    let pixels = &mut map(fd, &buffer)?[if is_copied { row } else { 0 }..];
     let (width, height) = (width as usize, height as usize);
     for y in 0..height {
         for x in 0..width {
@@ -848,7 +878,8 @@ fn show(is_verbose: bool, wanted: Option<&[u8]>) -> Option<()> {
             };
         }
     }
-    let sizes = [mode.size().0, mode.size().1, buffer.pitch, 0];
+    let offset = if is_copied { buffer.pitch } else { 0 };
+    let sizes = [mode.size().0, mode.size().1, buffer.pitch, offset];
     let framebuffer = add_framebuffer(fd, buffer.handle, sizes);
     if framebuffer <= 0 || set_crtc(fd, framebuffer as u32, [0, 0], Some(&mode)) != 0 {
         return None;
@@ -861,10 +892,92 @@ fn show(is_verbose: bool, wanted: Option<&[u8]>) -> Option<()> {
     }
 }
 
+/// How long all processors have worked, and how long there was time, in hundredths of a second.
+fn work() -> Option<(u64, u64)> {
+    let text = read_file(b"/proc/stat")?;
+    let line = text.split(|byte| *byte == b'\n').next()?;
+    let numbers = str::from_utf8(line).ok()?.split_whitespace().skip(1);
+    let numbers: Vec<u64> = numbers.filter_map(|number| number.parse().ok()).collect();
+    let all = numbers.iter().take(8).sum::<u64>();
+    Some((all - numbers.get(3)?, all))
+}
+
+/// Shows many pictures, one after the other, as a desktop does: whole ones that are new each time,
+/// then a small part that moves, in one buffer, and in two that take turns.
+fn measure(wanted: Option<&[u8]>) -> Option<()> {
+    const COUNT: u64 = 180;
+    const SIDE: usize = 200;
+    let fd = open(O_RDWR);
+    let (_, _, modes) = find_all(fd)?;
+    let name = |mode: &Mode| format!("{}x{}@{}", mode.size().0, mode.size().1, mode.0[6]);
+    let is_it = |mode: &&Mode| wanted.is_none_or(|wanted| name(mode).as_bytes() == wanted);
+    let mode = *modes.iter().find(is_it)?;
+    let (width, height) = mode.size();
+    let mut buffers = Vec::new();
+    for _ in 0..2 {
+        let buffer = create(fd, width, height).ok()?;
+        let pixels = map(fd, &buffer)?;
+        pixels.fill(0x20_40_60);
+        let framebuffer = add_framebuffer(fd, buffer.handle, [width, height, buffer.pitch, 0]);
+        buffers.push((u32::try_from(framebuffer).ok()?, pixels, buffer.pitch as usize / 4));
+    }
+    if set_crtc(fd, buffers[0].0, [0, 0], Some(&mode)) != 0 {
+        return None;
+    }
+    let mut lines = alloc::vec![format!("display_check: {}\n", name(&mode))];
+    let cases = [("whole pictures", true, 2), ("a part, one buffer", false, 1), ("a part, two", false, 2)];
+    for (what, is_whole, turns) in cases {
+        let (mut drawing, mut waiting, mut longest) = (0, 0, 0);
+        let mut times = Vec::new();
+        let before = work()?;
+        for index in 0..COUNT {
+            let (framebuffer, pixels, row) = &mut buffers[index as usize % turns];
+            let start = micros();
+            let left = index as usize * 7 % (width as usize - SIDE);
+            if is_whole {
+                pixels.fill(index as u32 * 0x01_02_03);
+            } else {
+                for line in pixels.chunks_exact_mut(*row).take(SIDE) {
+                    line[left..left + SIDE].fill(index as u32 * 0x01_02_03);
+                }
+                let area = [left, 0, left + SIDE, SIDE].map(|side| side as u16);
+                update(fd, *framebuffer, &[area]);
+            }
+            let drawn = micros();
+            if flip(fd, *framebuffer, Some(index)) != 0 {
+                return None;
+            }
+            times.push(event(fd)?.1);
+            let passed = micros() - drawn;
+            drawing += drawn - start;
+            waiting += passed;
+            longest = longest.max(passed);
+        }
+        let after = work()?;
+        let gaps: Vec<u64> = times.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        let usual = 1_000_000 / u64::from(mode.0[6]);
+        lines.push(format!(
+            "  {what}: drawn in {} us, shown {} us later (at most {longest}), {} us from one to the \
+             next ({} to {}), {} late, {}% of the processors\n",
+            drawing / COUNT,
+            waiting / COUNT,
+            gaps.iter().sum::<u64>() / gaps.len() as u64,
+            gaps.iter().min()?,
+            gaps.iter().max()?,
+            gaps.iter().filter(|gap| **gap > usual * 3 / 2).count(),
+            (after.0 - before.0) * 100 / (after.1 - before.1).max(1),
+        ));
+    }
+    let _ = set_crtc(fd, 0, [0, 0], None);
+    lines.iter().for_each(|line| print(line));
+    Some(())
+}
+
 fn main(args: &[&[u8]]) -> i32 {
     match args.get(1).copied() {
         Some(b"show") => {
-            let _ = show(true, args.get(2).copied());
+            let is_copied = args.get(3).copied() == Some(b"copied".as_slice());
+            let _ = show(true, args.get(2).copied(), is_copied);
             print("display_check: cannot show a picture\n");
             return 1;
         }
@@ -876,12 +989,19 @@ fn main(args: &[&[u8]]) -> i32 {
             }
             return i32::from(modes.is_empty());
         }
+        Some(b"speed") => {
+            let is_done = measure(args.get(2).copied()).is_some();
+            if !is_done {
+                print("display_check: cannot show a picture\n");
+            }
+            return i32::from(!is_done);
+        }
         Some(b"inside") => return inside(),
         Some(b"plugging") => return plugging(),
         Some(b"seat") => return in_seat(c"plugging"),
         None | Some(b"verbose") => {}
         Some(_) => {
-            print("usage: display_check [verbose|show [SIZE]|sizes|seat]\n");
+            print("usage: display_check [verbose|show [SIZE]|sizes|speed [SIZE]|seat]\n");
             return 2;
         }
     }

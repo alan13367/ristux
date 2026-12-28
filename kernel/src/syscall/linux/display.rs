@@ -17,6 +17,7 @@ use crate::{
     },
     fs::{File, special::Special},
     memory::uaccess,
+    process,
     sched::{self, Event},
 };
 
@@ -239,7 +240,9 @@ fn capability(argp: usize) -> Result<u64, i64> {
         0x3 => 24,
         // The largest pointer that the hardware draws, which is none
         0x8 | 0x9 => 64,
-        0x2 | 0x4 | 0x5 | 0x7 | 0x10 | 0x11 | 0x13 | 0x14 | 0x15 => 0,
+        // Whether pictures are copied, so that a program should draw all in the same buffer
+        0x4 => u64::from(!screens::can_flip()),
+        0x2 | 0x5 | 0x7 | 0x10 | 0x11 | 0x13 | 0x14 | 0x15 => 0,
         _ => return Err(EINVAL),
     };
     request.set_long(8, value);
@@ -259,7 +262,8 @@ fn create_buffer(display: &Display, argp: usize) -> Result<u64, i64> {
     }
     let pitch = (width * bits / 8).next_multiple_of(64);
     let size = (pitch * height).next_multiple_of(4096);
-    let name = display.add_buffer(size).map_err(files::errno)?;
+    let sandbox = process::current_sandbox().map_or(0, |sandbox| sandbox.place());
+    let name = display.add_buffer(size, sandbox).map_err(files::errno)?;
     request.set(16, name);
     request.set(20, pitch as u32);
     request.set_long(24, size as u64);

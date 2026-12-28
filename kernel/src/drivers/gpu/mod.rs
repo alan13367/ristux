@@ -348,7 +348,10 @@ fn interrupt() {
     let Some(gpu) = (unsafe { GPU.load(Ordering::Acquire).as_ref() }) else {
         return;
     };
-    let (engines, _master) = gpu.registers.take_interrupts();
+    let (engines, is_of_display) = gpu.registers.take_interrupts();
+    if is_of_display {
+        super::screens::interrupt();
+    }
     for engine in (0..ENGINES.len()).filter(|engine| engines & 1 << engine != 0) {
         gpu.serve(engine);
     }

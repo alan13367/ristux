@@ -178,7 +178,7 @@ mix of `fork`, pipes, signals, and file work for an hour, on as many CPUs as the
   `panic=SECONDS`. The last one says how long after an error of the kernel the computer restarts. The end of
   `init` counts as one, too. Usually these are 30 seconds, but an error in the first minute stays on the
   screen, because it would come again and again. So does each with `panic=0`. For tests there are `pti=on`,
-  `wifi=test`, and `watchdog=off` or `watchdog=test`. A new version of the system starts with 10 seconds
+  `wifi=test`, `intel-display=cold`, `gpu=off`, and `watchdog=off` or `watchdog=test`. A new version of the system starts with 10 seconds
   once ([updates.md](updates.md)).
 - **After such an error,** the next start puts the last messages of the kernel and the addresses of
   the calls into its own messages, so `sudo dmesg` shows them (`last_words.rs`). They are kept in a reserved
