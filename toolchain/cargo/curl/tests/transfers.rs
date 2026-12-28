@@ -3,9 +3,12 @@
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use curl::{
@@ -254,14 +257,17 @@ fn wait_for_all(multi: &Multi, mut done: impl FnMut(usize, &Message)) {
 
 #[test]
 fn does_many_at_once() {
+    static NOW: AtomicUsize = AtomicUsize::new(0);
+    static MOST: AtomicUsize = AtomicUsize::new(0);
     let (address, asked) = server(|_, _, head| {
+        MOST.fetch_max(NOW.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
         thread::sleep(Duration::from_millis(20));
+        NOW.fetch_sub(1, Ordering::SeqCst);
         ok(head.split(' ').nth(1).unwrap())
     });
     let mut multi = Multi::new();
     multi.set_max_host_connections(2).unwrap();
     multi.pipelining(false, true).unwrap();
-    let begin = Instant::now();
     let mut handles: Vec<_> = (0..60)
         .map(|number| {
             let mut handle = multi.add2(easy(&format!("{address}/{number}"))).unwrap();
@@ -279,8 +285,9 @@ fn does_many_at_once() {
     });
     assert_eq!(count, 60);
     assert_eq!(asked.try_iter().count(), 60);
-    // One after another takes 1200 ms.
-    assert!(begin.elapsed() < Duration::from_millis(900), "{:?}", begin.elapsed());
+    // Instead of one connection with many requests at once.
+    let most = MOST.load(Ordering::SeqCst);
+    assert!((2..=6).contains(&most), "{most}");
 }
 
 #[test]

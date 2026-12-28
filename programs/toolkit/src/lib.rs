@@ -1185,6 +1185,9 @@ mod tests {
 
     #[test]
     fn elements_say_what_they_are() {
+        if env::var_os("FONTS").is_none() {
+            return;
+        }
         let mut bench = Bench::new();
         let click = || Message::Click(1);
         let icons = row([icon("save", 10)]).on_click(click());

@@ -99,7 +99,7 @@ def main():
     print(f"{total} tests of {len(programs)} programs passed; built in {built - start:.0f} s, ran in "
           f"{end - built:.0f} s, the longest {name} with {seconds:.1f} s")
     if "FONTS" not in ENVIRONMENT:
-        print("without fonts, which `make build/fonts.stamp` gets, some tests of the desktop do nothing or fail")
+        print("without fonts, which `make build/fonts.stamp` gets, some tests of the desktop do nothing")
     if skipped:
         print("not for this system:", *sorted(skipped))
     if failed:

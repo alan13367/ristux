@@ -34,6 +34,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install pinned Rust toolchain
         run: rustup toolchain install
+      - name: Fetch the fonts that tests of the desktop need
+        run: make build/fonts.stamp
       - name: Run unit tests
         run: scripts/unit_tests.py
 
