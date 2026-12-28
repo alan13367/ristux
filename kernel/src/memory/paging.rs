@@ -93,6 +93,14 @@ impl PageFlags {
         Self(PRESENT | WRITABLE | WRITE_THROUGH | CACHE_DISABLE)
     }
 
+    /// Writes are collected, and go to memory.
+    pub fn around_caches(self) -> Self {
+        match self.0 & PRESENT {
+            0 => self,
+            _ => Self(self.0 | WRITE_THROUGH),
+        }
+    }
+
     pub fn user_no_access() -> Self {
         Self(OUT_OF_REACH)
     }
@@ -439,12 +447,8 @@ pub fn reserve_picture(len: usize) -> Result<usize, PagingError> {
     Ok(base)
 }
 
-/// Adds a page there that a graphics chip reads past the caches. It is not zeroed.
-///
-/// # Safety
-/// The address must be from `reserve_picture`, and the frame must stay the picture's for ever.
-pub unsafe fn add_to_picture(virt: usize, frame: Frame) -> Result<(), PagingError> {
-    // What is in the caches would be written over the picture later.
+/// Writes a frame to memory, and removes it from the caches.
+pub fn flush_from_caches(frame: Frame) {
     let start = phys_to_virt(frame.start);
     for line in (start..start + FRAME_SIZE).step_by(64) {
         // SAFETY: the physical map has this frame, and every x86-64 CPU has the instruction.
@@ -452,6 +456,15 @@ pub unsafe fn add_to_picture(virt: usize, frame: Frame) -> Result<(), PagingErro
     }
     // SAFETY: every load and store before this is done, as the caches must be.
     unsafe { core::arch::x86_64::_mm_mfence() };
+}
+
+/// Adds a page there that a graphics chip reads past the caches. It is not zeroed.
+///
+/// # Safety
+/// The address must be from `reserve_picture`, and the frame must stay the picture's for ever.
+pub unsafe fn add_to_picture(virt: usize, frame: Frame) -> Result<(), PagingError> {
+    // What is in the caches would be written over the picture later.
+    flush_from_caches(frame);
     let flags = PageFlags(PRESENT | WRITABLE | WRITE_THROUGH | nx_bit(false));
     // SAFETY: nobody uses this address yet.
     unsafe { map_page(virt, frame.start, flags) }

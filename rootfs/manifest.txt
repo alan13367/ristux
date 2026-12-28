@@ -98,6 +98,7 @@ file /bin/trace_check ../build/userland/trace_check.elf
 file /bin/tty_check ../build/userland/tty_check.elf
 file /bin/input_check ../build/userland/input_check.elf
 file /bin/display_check ../build/userland/display_check.elf
+file /bin/gpu_check ../build/userland/gpu_check.elf
 file /bin/wifi_check ../build/userland/wifi_check.elf
 file /bin/sound_check ../build/userland/sound_check.elf
 file /bin/net_check ../build/userland/net_check.elf

@@ -35,6 +35,8 @@ pub enum Rank {
     /// A volume that has to change something inside while programs only look at it.
     Volume,
     AddressSpace,
+    /// Where the engines of the GPU find the memory of a program.
+    Graphics,
     /// A view of another disk.
     MappedDisk,
     DiskCache,

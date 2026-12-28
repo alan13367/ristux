@@ -22,6 +22,7 @@ use crate::{
         page::Page,
         page_cache::{self, FileKey},
         paging::PagingError,
+        uaccess,
     },
     sched::{self, Event},
     security::{
@@ -503,6 +504,24 @@ pub(super) fn current() -> Result<Arc<Memory>, MmapError> {
     sched::current()
         .and_then(|thread| thread.memory())
         .ok_or(MmapError::Invalid)
+}
+
+/// Pages of the current program that a device uses at the same time. They are the same pages until
+/// the program forks or removes them.
+pub fn share_pages(
+    range: Range<usize>,
+    is_writable: bool,
+) -> Result<Vec<Page>, uaccess::UserError> {
+    let access = match is_writable {
+        true => UserAccess::Write,
+        false => UserAccess::Read,
+    };
+    uaccess::check(range.start, range.len(), access)?;
+    let memory = current().map_err(|_| uaccess::UserError::Fault)?;
+    let space = memory.space.lock();
+    space
+        .share_pages(range)
+        .map_err(|_| uaccess::UserError::Fault)
 }
 
 /// Provides the page at which the current program, or the kernel for it, faulted.

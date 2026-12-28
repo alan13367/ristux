@@ -94,6 +94,7 @@ pub enum UserAccess {
 pub struct SharedMemory {
     /// `None` stands for a page that nobody has used yet.
     pages: SpinLock<Vec<Option<Page>>>,
+    is_uncached: bool,
 }
 
 impl SharedMemory {
@@ -106,7 +107,61 @@ impl SharedMemory {
         pages.resize_with(count, || None);
         Ok(Arc::new(Self {
             pages: SpinLock::new(pages),
+            is_uncached: false,
         }))
+    }
+
+    /// Memory for a device, which cannot wait for pages: all of them are there. If the device does
+    /// not look into the caches, programs write around them, too.
+    pub fn for_device(
+        len: usize,
+        is_uncached: bool,
+        sandbox: Place,
+    ) -> Result<Arc<Self>, PagingError> {
+        let count = len.div_ceil(FRAME_SIZE);
+        let mut pages = Vec::new();
+        pages
+            .try_reserve_exact(count)
+            .map_err(|_| PagingError::OutOfFrames)?;
+        for _ in 0..count {
+            let page = Page::new()?.assign(sandbox);
+            if is_uncached {
+                // The zeros are still in the caches.
+                paging::flush_from_caches(page.frame());
+            }
+            pages.push(Some(page));
+        }
+        Ok(Arc::new(Self {
+            pages: SpinLock::new(pages),
+            is_uncached,
+        }))
+    }
+
+    /// The addresses of pages for a device. They stay as long as this memory.
+    pub fn frames(&self, first: usize, count: usize) -> Result<Vec<usize>, PagingError> {
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(count)
+            .map_err(|_| PagingError::OutOfFrames)?;
+        let pages = self.pages.lock();
+        let end = first.checked_add(count).ok_or(PagingError::NotMapped)?;
+        for page in pages.get(first..end).ok_or(PagingError::NotMapped)? {
+            let page = page.as_ref().ok_or(PagingError::NotMapped)?;
+            frames.push(page.frame().start);
+        }
+        Ok(frames)
+    }
+
+    pub fn len(&self) -> usize {
+        self.pages.lock().len() * FRAME_SIZE
+    }
+
+    /// Memory of pages that others have, too.
+    pub fn of(pages: Vec<Page>) -> Arc<Self> {
+        Arc::new(Self {
+            pages: SpinLock::new(pages.into_iter().map(Some).collect()),
+            is_uncached: false,
+        })
     }
 
     /// Reads whole numbers from a position that can be divided by 4. Pages that nobody has used
@@ -1103,7 +1158,13 @@ impl AddressSpace {
         let page = match &region.backing {
             Backing::Private => Page::new()?.assign(self.sandbox),
             Backing::Shared(memory, offset) => {
-                memory.page((offset + distance) / FRAME_SIZE, self.sandbox)?
+                let page = memory.page((offset + distance) / FRAME_SIZE, self.sandbox)?;
+                let flags = match memory.is_uncached {
+                    true => flags.around_caches(),
+                    false => flags,
+                };
+                self.put(addr, page, flags)?;
+                return Ok(true);
             }
             Backing::File {
                 file,
@@ -1246,6 +1307,21 @@ impl AddressSpace {
             }
         }
         Ok(None)
+    }
+
+    /// The pages of a range, which has to be prepared, for somebody else who uses them, too.
+    pub fn share_pages(&self, range: Range<usize>) -> Result<Vec<Page>, PagingError> {
+        let mut pages = Vec::new();
+        for addr in range.step_by(FRAME_SIZE) {
+            let entry = self.entry(addr).ok_or(PagingError::NotMapped)?;
+            // SAFETY: the page table has a reference as long as it is not changed, which needs
+            // `self`. This one only leads to another.
+            let page = unsafe { Page::from_frame(paging::frame_of(*entry)) };
+            let shared = page.share();
+            page.into_frame();
+            pages.push(shared?);
+        }
+        Ok(pages)
     }
 
     /// Makes sure that this program faults when it next writes to these pages of a file,

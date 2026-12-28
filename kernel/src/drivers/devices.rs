@@ -197,10 +197,13 @@ pub fn list() -> String {
     let mut text = String::new();
     let reports = REPORTS.lock();
     for device in pci::scan_all() {
-        let found = reports.iter().find(|report| {
+        // The screen and the engines of a graphics chip have a driver each. One that works counts.
+        let mut found = reports.iter().filter(|report| {
             let other = &report.device;
             (other.bus, other.slot, other.func) == (device.bus, device.slot, device.func)
         });
+        let first = found.clone().next();
+        let found = found.find(|report| report.result.is_ok()).or(first);
         let (driver, state, detail) = match found {
             Some(report) => match &report.result {
                 Ok(names) => (report.driver, "ok", names.as_str()),

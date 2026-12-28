@@ -490,7 +490,7 @@ Unlisted syscall numbers return `-ENOSYS`.
 
 - There are `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/kmsg`, `/dev/random`,
   `/dev/urandom`, `/dev/tty`, `/dev/tty0` to `/dev/tty8`, `/dev/console`, `/dev/keyboard`, `/dev/ptmx`,
-  `/dev/pts/N`, `/dev/dri/card0`, `/dev/serial`, `/dev/fd`, `/dev/input/eventN`, `/dev/dsp`,
+  `/dev/pts/N`, `/dev/dri/card0`, `/dev/dri/renderD128`, `/dev/serial`, `/dev/fd`, `/dev/input/eventN`, `/dev/dsp`,
   `/dev/mixer`, and those of disks, such as `/dev/vda`. `/dev/random` and `/dev/urandom` have the same
   generator as `getrandom`.
 - `/dev/dri/card0` is the screen, with the `ioctl` requests of Linux for modes and simple buffers: the
@@ -503,6 +503,16 @@ Unlisted syscall numbers return `-ENOSYS`.
   Linux, a picture belongs to the console of its program: while another one is in front, a page flip gets
   its answer only when the picture is back, and the program does not have to do anything. When it ends, the
   text comes back.
+- `/dev/dri/renderD128` is the GPU, if there is a driver for it, with the requests of Linux's driver `xe`:
+  questions about the device, buffers, spaces of addresses, queues, `EXEC`, and `WAIT_USER_FENCE`. Every user
+  can open it.
+  - Objects to wait for (`SYNCOBJ_*`) have points, and go to others as files, as do buffers (`PRIME_*`). Files
+    of buffers have `DMA_BUF_IOCTL_SYNC`, `EXPORT_SYNC_FILE`, and `IMPORT_SYNC_FILE`; `mmap`, `poll`, and `lseek`
+    to the end work with them. `SYNCOBJ_EVENTFD` is missing.
+  - All pages of a buffer are there from the start, and count for its sandbox. Memory of a program
+    (`MAP_USERPTR`) stays what it was when it was bound, also after a `fork`.
+  - Missing: spaces with page faults, `MADVISE`, groups of queues, protected sessions, and `OBSERVATION`.
+  - `/sys/dev/char/226:128` and `/sys/class/drm` say which PCI device it is, as `libdrm` wants to know.
 - `/dev/input/eventN` is a keyboard, a mouse, or the like, with the events and `ioctl` requests of Linux.
   Only root can open it. A program on a console hears nothing while another one is in front, and that all
   keys are released when that happens. A program gets up to 1024 events that it has not read; then they are

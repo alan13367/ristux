@@ -2,6 +2,7 @@ pub mod ahci;
 pub mod devices;
 pub mod display;
 pub mod framebuffer;
+pub mod gpu;
 pub mod hda;
 pub mod input;
 pub mod intel_net;

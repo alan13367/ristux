@@ -66,7 +66,7 @@ USERLAND_RS_SRC := \
 	$(wildcard userland/src/*.rs) \
 	$(wildcard userland/src/bin/*.rs) \
 	targets/x86_64-unknown-ristux.json
-USERLAND_RS_BINS := init loadkeys login seat fdisk fs_check disk_check fat_check perm_check proc_check sandbox_check filter_check trace_check ipc_check tty_check input_check display_check wifi_check sound_check net_check ipv6_check mem_check sys_check break_check su sudo passwd newgrp pty_shell_check edit pkgconf ristux_ld
+USERLAND_RS_BINS := init loadkeys login seat fdisk fs_check disk_check fat_check perm_check proc_check sandbox_check filter_check trace_check ipc_check tty_check input_check display_check gpu_check wifi_check sound_check net_check ipv6_check mem_check sys_check break_check su sudo passwd newgrp pty_shell_check edit pkgconf ristux_ld
 USERLAND_RS_STAMP := build/userland/.rust-stamp
 ROOTFS_BUILDER := build/build_rootfs
 EXT2_DISK_BUILDER := build/build_ext2_disk

@@ -236,6 +236,7 @@ pub(super) fn errno(err: VfsError) -> i64 {
         | VfsError::IsSound(_)
         | VfsError::IsBelow
         | VfsError::IsDisplay
+        | VfsError::IsGraphics
         | VfsError::IsMessages
         | VfsError::IsWireless => EINVAL,
         VfsError::Gone => ENODEV,
@@ -553,7 +554,16 @@ pub(super) fn read_word_at(ptr: usize, offset: usize) -> Result<u64, i64> {
 }
 
 pub(super) fn lseek(fd: usize, offset: i64, whence: u32) -> Result<u64, i64> {
-    file(fd)?.seek(offset, whence).map_err(errno)
+    let file = file(fd)?;
+    if let Some(Special::Buffer(buffer)) = file.special() {
+        // Programs find out the size this way.
+        return match (offset, whence) {
+            (0, 0) => Ok(0),
+            (0, 2) => Ok(buffer.size as u64),
+            _ => Err(EINVAL),
+        };
+    }
+    file.seek(offset, whence).map_err(errno)
 }
 
 pub(super) fn copy_file_range(
@@ -1644,6 +1654,7 @@ fn device_number(kind: NodeKind) -> (u32, u32) {
         DeviceKind::Input(number) => (13, 64 + number as u32),
         DeviceKind::Sound(device) => device.number(),
         DeviceKind::Display => (226, 0),
+        DeviceKind::Graphics => (226, 128),
         // The number that Linux has for the switches of radios.
         DeviceKind::Wireless => (10, 242),
         DeviceKind::PtySlave(number) => (136, number as u32),

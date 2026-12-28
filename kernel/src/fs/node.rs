@@ -52,6 +52,8 @@ pub enum DeviceKind {
     PtySlave(usize),
     /// `/dev/dri/card0`, the screen.
     Display,
+    /// `/dev/dri/renderD128`, the engines of the GPU.
+    Graphics,
     /// `/dev/kmsg`, the messages of the kernel.
     Messages,
     /// `/dev/wifi`, the radio for networks.
@@ -258,6 +260,7 @@ pub enum VfsError {
     IsSound(SoundDevice),
     /// The file stands for the screen, which also makes something new for each `open`.
     IsDisplay,
+    IsGraphics,
     /// The messages of the kernel, which are opened without the lock.
     IsMessages,
     IsWireless,
@@ -314,6 +317,7 @@ impl fmt::Display for VfsError {
             Self::IsInput(_) => "is an input device",
             Self::IsSound(_) => "is a sound device",
             Self::IsDisplay => "is the screen",
+            Self::IsGraphics => "is the GPU",
             Self::IsMessages => "is the messages of the kernel",
             Self::IsWireless => "is the radio",
             Self::IsBelow => "is below a layer",

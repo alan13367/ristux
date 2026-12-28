@@ -231,7 +231,7 @@ pub fn check_range(addr: usize, len: usize) -> UserResult<()> {
     }
 }
 
-fn check(addr: usize, len: usize, access: UserAccess) -> UserResult<()> {
+pub fn check(addr: usize, len: usize, access: UserAccess) -> UserResult<()> {
     if len == 0 {
         return Ok(());
     }

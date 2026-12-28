@@ -9,7 +9,12 @@ use super::{
     counter::Counter, timer::Timer, watch::Watch,
 };
 use crate::{
-    drivers::{display::Display, input::Reader, wireless},
+    drivers::{
+        display::Display,
+        gpu::sharing::{Buffer, Client, Moment, SyncObject},
+        input::Reader,
+        wireless,
+    },
     messages,
     net::{questions::Questions, socket, unix},
     process::{Holder, ProcessHandle, Record, SignalFile},
@@ -30,6 +35,11 @@ pub enum Special {
     Input(Arc<Reader>),
     Sound(Arc<SoundFile>, SoundDevice),
     Display(Arc<Display>),
+    Graphics(Arc<Client>),
+    /// A buffer of the GPU, news about its work, and what programs wait for there
+    Buffer(Arc<Buffer>),
+    Moment(Arc<Moment>),
+    SyncObject(Arc<SyncObject>),
     Messages(Arc<messages::Reader>),
     Wireless(Arc<wireless::Control>),
     Sandbox(Arc<Holder>),
@@ -65,6 +75,10 @@ impl Special {
             | Self::Watch(_)
             | Self::Sandbox(_)
             | Self::Process(_)
+            | Self::Graphics(_)
+            | Self::Buffer(_)
+            | Self::Moment(_)
+            | Self::SyncObject(_)
             | Self::RestorePoint(_) => Err(VfsError::Invalid),
         }
     }
@@ -96,7 +110,9 @@ impl Special {
             Self::Sandbox(holder) => holder.poll(),
             Self::Record(record) => record.poll(),
             Self::Process(process) => process.poll(),
-            Self::RestorePoint(_) => PollReady::default(),
+            Self::Buffer(buffer) => buffer.poll(),
+            Self::Moment(moment) => moment.poll(),
+            Self::Graphics(_) | Self::SyncObject(_) | Self::RestorePoint(_) => PollReady::default(),
             Self::Watch(watch) => PollReady {
                 read: watch.has_ready(),
                 ..PollReady::default()
@@ -123,7 +139,9 @@ impl Special {
             Self::Sandbox(holder) => events.push(holder.event()),
             Self::Record(record) => events.push(record.event()),
             Self::Process(process) => events.push(process.event()),
-            Self::RestorePoint(_) => {}
+            Self::Buffer(buffer) => buffer.add_events(events),
+            Self::Moment(moment) => moment.add_events(events),
+            Self::Graphics(_) | Self::SyncObject(_) | Self::RestorePoint(_) => {}
         }
     }
 
@@ -147,6 +165,7 @@ impl Special {
             Self::Input(reader) => NodeKind::Device(DeviceKind::Input(reader.source.number)),
             Self::Sound(_, device) => NodeKind::Device(DeviceKind::Sound(*device)),
             Self::Display(_) => NodeKind::Device(DeviceKind::Display),
+            Self::Graphics(_) => NodeKind::Device(DeviceKind::Graphics),
             Self::Messages(_) => NodeKind::Device(DeviceKind::Messages),
             Self::Wireless(_) => NodeKind::Device(DeviceKind::Wireless),
             _ => NodeKind::Fifo,

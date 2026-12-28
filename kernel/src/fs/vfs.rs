@@ -22,6 +22,7 @@ pub mod ahead;
 mod changing;
 mod contents;
 mod fences;
+pub mod graphics;
 mod layers;
 mod notices;
 mod open_files;
@@ -1607,6 +1608,7 @@ impl Vfs {
                 return Err(VfsError::IsSound(device));
             }
             NodeKind::Device(DeviceKind::Display) => return Err(VfsError::IsDisplay),
+            NodeKind::Device(DeviceKind::Graphics) => return Err(VfsError::IsGraphics),
             NodeKind::Device(DeviceKind::Messages) => return Err(VfsError::IsMessages),
             NodeKind::Device(DeviceKind::Wireless) => return Err(VfsError::IsWireless),
             NodeKind::Device(DeviceKind::Tty) => match options.terminal {
@@ -1961,6 +1963,7 @@ impl Vfs {
             DeviceKind::Null
             | DeviceKind::Serial
             | DeviceKind::Display
+            | DeviceKind::Graphics
             | DeviceKind::Messages
             | DeviceKind::Wireless
             | DeviceKind::Ptmx
@@ -2067,6 +2070,7 @@ impl Vfs {
             | DeviceKind::Input(_)
             | DeviceKind::Sound(_)
             | DeviceKind::Display
+            | DeviceKind::Graphics
             | DeviceKind::Messages
             | DeviceKind::Wireless
             | DeviceKind::Ptmx
@@ -3152,6 +3156,10 @@ pub fn open(at: At, options: OpenOptions, user: Credentials) -> FsResult<File> {
             let display = drivers::display::open(current_console())?;
             Ok(File::from_special(Special::Display(display), options.flags))
         }
+        Err(VfsError::IsGraphics) => {
+            let client = drivers::gpu::sharing::open()?;
+            Ok(File::from_special(Special::Graphics(client), options.flags))
+        }
         Err(VfsError::IsMessages) => {
             let reader = crate::messages::open();
             Ok(File::from_special(Special::Messages(reader), options.flags))
@@ -4091,6 +4099,9 @@ fn describe(file: &File) -> FsResult<String> {
             return Ok(format!("/dev/input/event{number}"));
         }
         NodeKind::Device(DeviceKind::Display) => return Ok(String::from("/dev/dri/card0")),
+        NodeKind::Device(DeviceKind::Graphics) => {
+            return Ok(String::from("/dev/dri/renderD128"));
+        }
         NodeKind::Device(DeviceKind::Messages) => return Ok(String::from("/dev/kmsg")),
         NodeKind::Device(DeviceKind::Wireless) => return Ok(String::from("/dev/wifi")),
         NodeKind::Device(DeviceKind::Sound(device)) => {

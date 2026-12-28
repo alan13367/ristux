@@ -54,6 +54,7 @@ This document says which devices work and how the drivers fit together.
 | Screen | The framebuffer that the firmware sets up | yes | Works |
 | | Other sizes: the adapter of QEMU and Bochs | yes | Works |
 | | Other sizes: Intel N-series (Alder Lake-N), one monitor with HDMI at the first two ports | no | Written after the driver of Linux. It ran on the target, but nobody has looked at its TV yet. |
+| GPU | Intel N-series (`8086:46d4` and its relatives): 3D, copies, and both engines for video | no | Works; tried with KVM on the target, which gave its real GPU to Ristux |
 | Power | Power button, power-off, restart | yes | Works, unless only bytecode describes the button |
 
 What QEMU has is tested there. These have also run on a real computer, the
@@ -65,6 +66,25 @@ Missing: Bluetooth (firmware), Wi-Fi with other chips, sound over HDMI, several 
 other sizes with other graphics chips (all need more drivers for them), touchpads on I2C, battery, lid, and
 suspend (all need an interpreter for the programs in the ACPI tables), 3D, cameras, printers, gamepads, and
 disks with sectors of 4 KiB.
+
+### The GPU
+
+`kernel/src/drivers/gpu/` gives the engines to programs, without any firmware. It never decides whether
+Ristux starts: `gpu=off` turns it off, and `/dev/dri/renderD128` only exists once every engine has done a
+first job.
+
+- **Linux's interface `xe`**, and not the older `i915`: programs say themselves what is at which address, and
+  what waits for what, so the kernel need not look into their commands. Mesa has both for this chip.
+- **The kernel plans the work itself** (execution lists) instead of leaving that to the firmware GuC. The most
+  urgent queue comes first and interrupts others, and those that are as urgent take turns of 10 ms.
+- **Every program has addresses of its own**, with tables of 4 levels. Memory goes away only when no work is
+  left that could use it.
+- **A queue that gets nowhere for 5 seconds is given up**: its engine starts again, `BAN` tells the program,
+  and others go on. An engine that cannot leave a program within 0.7 seconds starts again, too.
+- The engines sleep after 60 ms without work, and run at full speed otherwise.
+
+`gpu_check` tries all of it, also errors and hangs, on a computer that has the GPU. `gpu_check speed` measures
+how long handing in work takes.
 
 ### The first target
 

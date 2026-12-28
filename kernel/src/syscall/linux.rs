@@ -10,6 +10,7 @@ mod clock;
 mod display;
 mod files;
 mod filters;
+mod gpu;
 mod input;
 mod interfaces;
 mod internet;
@@ -31,6 +32,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
     arch::x86_64::{idt::TrapFrame, speculation},
+    drivers,
     fs::{self, DeviceKind, File, NodeKind, VfsError},
     memory::{
         address_space::{Target, USER_END, UserProtection},
@@ -1671,6 +1673,21 @@ fn linux_mmap(
             return Err(EACCES);
         }
         match file.stat().map_err(files::errno)?.info.kind {
+            NodeKind::Device(DeviceKind::Graphics) if shared && !protection.allows_execute() => {
+                let Some(fs::special::Special::Graphics(client)) = file.special() else {
+                    return Err(ENODEV);
+                };
+                let (memory, offset) = client.mapping(offset, length).map_err(files::errno)?;
+                MapSource::Memory(memory, offset)
+            }
+            NodeKind::Fifo if shared && !protection.allows_execute() => {
+                let Some(fs::special::Special::Buffer(buffer)) = file.special() else {
+                    return Err(ENODEV);
+                };
+                let part = drivers::gpu::sharing::part_of(buffer, offset, length);
+                let (memory, offset) = part.map_err(files::errno)?;
+                MapSource::Memory(memory, offset)
+            }
             // This is the same as no file.
             NodeKind::Device(DeviceKind::Zero) => MapSource::Zeros,
             NodeKind::Device(DeviceKind::Display) if shared && !protection.allows_execute() => {
@@ -2005,6 +2022,9 @@ fn linux_ioctl(fd: usize, request: u64, argp: usize) -> Result<u64, i64> {
         return result;
     }
     if let Some(result) = display::ioctl(&file, request, argp) {
+        return result;
+    }
+    if let Some(result) = gpu::ioctl(&file, request, argp) {
         return result;
     }
     if let Some(result) = input::ioctl(&file, request, argp) {

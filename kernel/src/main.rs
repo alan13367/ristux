@@ -132,6 +132,7 @@ pub extern "C" fn kernel_main(multiboot_magic: u32, multiboot_info_addr: u32) ->
     drivers::usb::start();
     drivers::sdhci::watch();
     sound::start();
+    drivers::gpu::start();
     drivers::input::start();
     drivers::wireless::start();
     drivers::watchdog::start();

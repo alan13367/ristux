@@ -26,31 +26,40 @@ const MODE_SIZE: usize = 68;
 const FORMATS: [u32; 2] = [u32::from_le_bytes(*b"XR24"), u32::from_le_bytes(*b"AR24")];
 
 /// The structure of a request, which goes back to the program afterwards.
-struct Request<const N: usize> {
+pub(super) struct Request<const N: usize> {
     addr: usize,
+    /// What the program knows of it
+    size: usize,
     bytes: [u8; N],
 }
 
 impl<const N: usize> Request<N> {
-    fn read(addr: usize) -> Result<Self, i64> {
-        let bytes = uaccess::read_array(addr)?;
-        Ok(Self { addr, bytes })
+    pub(super) fn read(addr: usize) -> Result<Self, i64> {
+        Self::read_part(addr, N)
     }
 
-    fn get(&self, at: usize) -> u32 {
+    /// Programs can be older or newer, with less or more in the structure. What is missing is 0.
+    pub(super) fn read_part(addr: usize, size: usize) -> Result<Self, i64> {
+        let size = size.min(N);
+        let mut bytes = [0; N];
+        uaccess::read_bytes(addr, &mut bytes[..size])?;
+        Ok(Self { addr, size, bytes })
+    }
+
+    pub(super) fn get(&self, at: usize) -> u32 {
         let bytes = self.bytes[at..at + 4].try_into();
         u32::from_le_bytes(bytes.expect("four bytes"))
     }
 
-    fn get_long(&self, at: usize) -> u64 {
+    pub(super) fn get_long(&self, at: usize) -> u64 {
         u64::from(self.get(at)) | u64::from(self.get(at + 4)) << 32
     }
 
-    fn set(&mut self, at: usize, value: u32) {
+    pub(super) fn set(&mut self, at: usize, value: u32) {
         self.bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
 
-    fn set_long(&mut self, at: usize, value: u64) {
+    pub(super) fn set_long(&mut self, at: usize, value: u64) {
         self.bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
     }
 
@@ -66,7 +75,7 @@ impl<const N: usize> Request<N> {
     }
 
     /// Gives a text to the program as far as it has room, and says how long it is.
-    fn text(&mut self, len: usize, text: &str) -> Result<(), i64> {
+    pub(super) fn text(&mut self, len: usize, text: &str) -> Result<(), i64> {
         let room = usize::try_from(self.get_long(len)).unwrap_or(usize::MAX);
         let part = &text.as_bytes()[..room.min(text.len())];
         let pointer = self.get_long(len + 8) as usize;
@@ -77,8 +86,12 @@ impl<const N: usize> Request<N> {
         Ok(())
     }
 
-    fn write(self) -> Result<u64, i64> {
-        uaccess::write_bytes(self.addr, &self.bytes)?;
+    pub(super) fn bytes_mut(&mut self) -> &mut [u8; N] {
+        &mut self.bytes
+    }
+
+    pub(super) fn write(self) -> Result<u64, i64> {
+        uaccess::write_bytes(self.addr, &self.bytes[..self.size])?;
         Ok(0)
     }
 }
