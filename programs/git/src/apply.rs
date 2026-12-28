@@ -1413,7 +1413,7 @@ impl Applier<'_, '_> {
             return Ok(None);
         }
         let base = match patch.is_new() {
-            true => Some(git.write_raw(gix::objs::Kind::Blob, b"")?),
+            true => Some(git.keep(gix::objs::Kind::Blob, b"")?),
             false => git.find(&patch.old_id).filter(|id| git.is_blob(*id)),
         };
         let Some(base) = base else {
@@ -1464,7 +1464,7 @@ impl Applier<'_, '_> {
             }
             return Ok(Some(out));
         }
-        let write = |text: &[u8]| git.write_raw(gix::objs::Kind::Blob, text);
+        let write = |text: &[u8]| git.keep(gix::objs::Kind::Blob, text);
         let common = (!patch.is_new()).then_some(base);
         done.stages = Some([common, Some(write(&ours)?), Some(write(&theirs)?)]);
         if !self.way.is_quiet {
@@ -1513,9 +1513,10 @@ impl Applier<'_, '_> {
                     std::os::unix::fs::symlink(gix::path::from_bstr(content.as_bstr())?, &place)?;
                 }
                 (mode, Some(git)) if self.is_in_tree() => {
-                    let id = git.write_raw(gix::objs::Kind::Blob, &content)?;
+                    let id = git.keep(gix::objs::Kind::Blob, &content)?;
                     let content = git.git_to_file(name.as_bstr(), id)?;
-                    git.put(&place, &content, mode)?;
+                    git.forget_attributes(&place);
+                    crate::files::put(&place, &content, mode)?;
                 }
                 (mode, _) => write_plain(&place, &content, mode)?,
             }
@@ -1542,11 +1543,11 @@ impl Applier<'_, '_> {
                     };
                     Entry::new(MODULE, id)
                 }
-                (_, mode) => Entry::new(mode, git.write_raw(gix::objs::Kind::Blob, &content)?),
+                (_, mode) => Entry::new(mode, git.keep(gix::objs::Kind::Blob, &content)?),
             };
             index.set(name.as_bstr(), entry);
         } else if is_new && self.way.adds_later {
-            let empty = git.write_raw(gix::objs::Kind::Blob, b"")?;
+            let empty = git.keep(gix::objs::Kind::Blob, b"")?;
             let entry = Entry {
                 is_intent: true,
                 ..Entry::new(done.mode, empty)

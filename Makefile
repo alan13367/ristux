@@ -191,7 +191,7 @@ $(RUST_SYSROOT_STAMP): scripts/build_ristux_std.sh targets/x86_64-unknown-ristux
 $(RUST_STD_PROBE_ELF): $(RUST_OVERLAY_TREE)/probe/main.rs scripts/build_probe.sh $(RUST_SYSROOT_STAMP)
 	scripts/build_probe.sh $< $@
 
-$(RUST_STD_CHECK_ELF): $(RUST_OVERLAY_TREE)/probe/std_check.rs scripts/build_probe.sh $(RUST_SYSROOT_STAMP)
+$(RUST_STD_CHECK_ELF): $(RUST_OVERLAY_TREE)/probe/std_check.rs $(RUST_OVERLAY_TREE)/probe/bytes_check.rs scripts/build_probe.sh $(RUST_SYSROOT_STAMP)
 	scripts/build_probe.sh $< $@
 
 $(RUSTC_PROGRAM): scripts/build_rustc.sh scripts/lib/ristux_rustc_patch.py scripts/lib/ristux_vendor.py $(RUST_OVERLAY_INPUTS) $(FOR_RISTUX_INPUTS) $(RUST_SYSROOT_STAMP)

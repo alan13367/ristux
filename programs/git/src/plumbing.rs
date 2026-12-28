@@ -856,7 +856,7 @@ pub fn hash_object(words: &[String]) -> Result {
             return fatal("refusing to create malformed object");
         }
         let id = match (&kind, &git) {
-            (Ok(kind), Ok(git)) if words.has("w") => git.write_raw(*kind, &data)?,
+            (Ok(kind), Ok(git)) if words.has("w") => git.keep(*kind, &data)?,
             (_, Err(_)) if words.has("w") => return Git::open().map(|_| ()),
             _ => {
                 let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);

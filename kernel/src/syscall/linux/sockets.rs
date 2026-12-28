@@ -1105,7 +1105,7 @@ fn receive_part(file: &File, parts: &[Part], flags: i32) -> Result<Received, i64
     let is_impatient = is_nonblocking(file) || flags & MSG_DONTWAIT != 0;
     let timeout = timeouts(file)?.0;
     let peek = flags & MSG_PEEK != 0;
-    let mut output = uaccess::zeroed(len)?;
+    let mut output = Scratch::new(len)?;
     let mut total = Received {
         len: 0,
         full_len: 0,

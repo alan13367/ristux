@@ -25,8 +25,8 @@ use core::iter;
 
 use super::{
     At, Credentials, DirectoryEntry, File, FsResult, Ino, Name, NewContent, NewNode, NewTimes,
-    NodeInfo, NodeKind, NodeRef, Object, OpenCell, OpenFile, Vfs, VfsError, fences, notices,
-    points, put, saving, with_vfs,
+    NodeInfo, NodeKind, NodeRef, NodeRights, Object, OpenCell, OpenFile, Vfs, VfsError, fences,
+    notices, points, put, saving, with_vfs,
 };
 use crate::{
     security::{Access, UserId, sandbox::DEEPEST},
@@ -258,6 +258,14 @@ impl Vfs {
         }
         let ino = layer.dir(node.ino)?.parent;
         Ok(Some(Ok(NodeRef { ino, ..node })))
+    }
+
+    /// The part of `info` that is enough to go through a directory.
+    pub(super) fn rights(&self, node: NodeRef) -> FsResult<NodeRights> {
+        match self.layer(node) {
+            Some(_) => self.info(node).map(|info| info.rights()),
+            None => self.volume(node)?.rights(node.ino),
+        }
     }
 
     pub(super) fn info(&self, node: NodeRef) -> FsResult<NodeInfo> {

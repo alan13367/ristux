@@ -35,6 +35,7 @@ use crate::{
     memory::{
         address_space::{Target, USER_END, UserProtection},
         frame_allocator::FRAME_SIZE,
+        scratch::{self, Scratch},
         uaccess,
     },
     messages,
@@ -2125,27 +2126,24 @@ fn read_user_text(addr: usize, limit: usize) -> Result<alloc::string::String, Us
 
 /// The same without looking at what the bytes mean.
 fn read_user_bytes(addr: usize, limit: usize) -> Result<Vec<u8>, UserStringError> {
-    let mut chunk = [0; 256];
+    // Most paths fit.
+    let mut chunk = [0; 128];
     let mut buf: Vec<u8> = Vec::new();
-    while buf.len() < limit {
+    loop {
         let ptr = addr
             .checked_add(buf.len())
             .ok_or(UserStringError::BadAddress)?;
-        // The next page need not exist.
-        let page_end = FRAME_SIZE - ptr % FRAME_SIZE;
-        let len = page_end.min(limit - buf.len()).min(chunk.len());
-        let bytes = &mut chunk[..len];
-        uaccess::read_bytes(ptr, bytes).map_err(|_| UserStringError::BadAddress)?;
-        let end = bytes.iter().position(|byte| *byte == 0);
-        let part = &bytes[..end.unwrap_or(len)];
-        buf.try_reserve(part.len())
+        let len = uaccess::read_text(ptr, &mut chunk).map_err(|_| UserStringError::BadAddress)?;
+        if buf.len() + len >= limit {
+            return Err(UserStringError::TooLong);
+        }
+        buf.try_reserve(len)
             .map_err(|_| UserStringError::OutOfMemory)?;
-        buf.extend_from_slice(part);
-        if end.is_some() {
+        buf.extend_from_slice(&chunk[..len]);
+        if len < chunk.len() {
             return Ok(buf);
         }
     }
-    Err(UserStringError::TooLong)
 }
 
 fn map_mmap_error(err: process::MmapError) -> i64 {

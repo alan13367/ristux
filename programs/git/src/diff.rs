@@ -246,6 +246,8 @@ fn without_repository(words: &crate::words::Words, git: Option<Git>) -> Result {
                 prefix: Default::default(),
                 ignores: Default::default(),
                 attributes: Default::default(),
+                objects: Default::default(),
+                looks: Default::default(),
             }
         }
     };

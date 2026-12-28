@@ -190,7 +190,7 @@ pub fn file(words: &[String]) -> Result {
     );
     match (by_id, words.has("stdout"), &git) {
         (_, true, _) => std::io::stdout().write_all(&out)?,
-        (true, _, Some(git)) => println!("{}", git.write_raw(gix::objs::Kind::Blob, &out)?),
+        (true, _, Some(git)) => println!("{}", git.keep(gix::objs::Kind::Blob, &out)?),
         _ => std::fs::write(one, &out)?,
     }
     if is_clean {

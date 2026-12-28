@@ -122,6 +122,15 @@ pub struct Info {
     pub ctime: u64,
 }
 
+/// What a file is, and who may do what with it.
+#[derive(Clone, Copy, Debug)]
+pub struct Rights {
+    pub kind: Kind,
+    pub owner: u32,
+    pub group: u32,
+    pub mode: u16,
+}
+
 /// Something new in a directory.
 #[derive(Clone, Copy)]
 pub struct New<'a> {

@@ -124,6 +124,8 @@ damage. `scripts/make_test_volumes.sh` makes the images.
   run, also not through the map of all physical memory. The low addresses are gone once all CPUs
   have started, so a null pointer in the kernel is an error. A test at each start goes through all
   page tables, and also makes sure that the caches are used everywhere.
+- **System calls** end with `sysretq` when the registers allow it, as on Linux, and otherwise with the slower
+  `iretq`: an address that is not canonical would make `sysretq` fail inside of the kernel.
 - **Processors that guess wrong** leave traces of what they should not have read (Spectre, Meltdown,
   and others). `speculation.rs` asks the processor which flaws it has, and turns on what helps, so
   that new ones lose little time: programs run with page tables that have only the entry code of the

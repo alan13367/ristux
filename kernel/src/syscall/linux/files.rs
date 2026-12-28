@@ -18,7 +18,7 @@ const MAX_TRANSFER: usize = 0x7fff_f000;
 const CHUNK: usize = 256 * 1024;
 /// Largest amount that one call copies between files.
 const MAX_COPY: usize = 1024 * 1024;
-const COPY_BUFFER: usize = 64 * 1024;
+const COPY_BUFFER: usize = scratch::SIZE;
 const NANOS: i64 = 1_000_000_000;
 
 /// Creates a counter that wakes those who wait for it.
@@ -279,10 +279,10 @@ pub(super) fn read(fd: usize, buf: usize, len: usize) -> Result<u64, i64> {
     if file.is_terminal() {
         return waiting::read_terminal(&file, nonblocking, buf, len);
     }
-    let mut buffer = uaccess::zeroed(len.min(CHUNK))?;
+    let mut buffer = Scratch::new(len.min(scratch::SIZE))?;
     let mut total = 0;
     loop {
-        let wanted = (len - total).min(CHUNK);
+        let wanted = (len - total).min(buffer.len());
         let mut result = file.read(&mut buffer[..wanted]);
         if matches!(result, Err(VfsError::WouldBlock)) && total == 0 && !nonblocking {
             result = waiting::wait_for_file(&file, || file.read(&mut buffer[..wanted]))?;
@@ -362,10 +362,10 @@ pub(super) fn pread(fd: usize, buf: usize, len: usize, offset: i64) -> Result<u6
     let file = file(fd)?;
     let len = len.min(MAX_TRANSFER);
     uaccess::check_write(buf, len)?;
-    let mut buffer = uaccess::zeroed(len.min(CHUNK))?;
+    let mut buffer = Scratch::new(len.min(scratch::SIZE))?;
     let mut total = 0;
     loop {
-        let wanted = (len - total).min(CHUNK);
+        let wanted = (len - total).min(buffer.len());
         match file.read_at(offset + total as u64, &mut buffer[..wanted]) {
             Ok(count) => {
                 uaccess::write_bytes(buf + total, &buffer[..count])?;
@@ -559,7 +559,7 @@ pub(super) fn copy_file_range(
         return Err(EINVAL);
     }
 
-    let mut buffer = fs::node::buffer(len.min(COPY_BUFFER)).map_err(errno)?;
+    let mut buffer = Scratch::new(len.min(COPY_BUFFER))?;
     let mut copied = 0;
     while copied < len {
         let wanted = (len - copied).min(buffer.len());
@@ -607,7 +607,7 @@ pub(super) fn sendfile(
     }
     let from = position(&input, offset_ptr)?;
     let len = len.min(MAX_TRANSFER);
-    let mut buffer = fs::node::buffer(len.min(COPY_BUFFER)).map_err(errno)?;
+    let mut buffer = Scratch::new(len.min(COPY_BUFFER))?;
     let mut sent = 0;
     while sent < len {
         let wanted = (len - sent).min(buffer.len());
@@ -698,11 +698,7 @@ pub(super) fn splice(
     let len = len.min(COPY_BUFFER);
     if to_pipe {
         let room = wait_for_room(&output, is_impatient(&output))?;
-        let mut buffer = fs::node::buffer(len.min(room)).map_err(errno)?;
-        if from_pipe {
-            let count = use_pipe(&input, is_impatient(&input), |pipe| pipe.read(&mut buffer))?;
-            return write_bytes(&output, &buffer[..count]).map(|count| count as u64);
-        }
+        let mut buffer = Scratch::new(len.min(room))?;
         if input.is_seekable() {
             let from = position(&input, offset_in)?;
             let count = input.read_at(from, &mut buffer).map_err(errno)?;
@@ -712,6 +708,10 @@ pub(super) fn splice(
         }
         if offset_in != 0 {
             return Err(ESPIPE);
+        }
+        if from_pipe {
+            let count = use_pipe(&input, is_impatient(&input), |pipe| pipe.read(&mut buffer))?;
+            return write_bytes(&output, &buffer[..count]).map(|count| count as u64);
         }
         let count = match input.is_socket() {
             true => sockets::read_bytes(&input, &mut buffer)?,
@@ -736,7 +736,7 @@ pub(super) fn splice(
         _ if !output.is_seekable() => return Err(ESPIPE),
         offset => Some(position(&output, offset)?),
     };
-    let mut buffer = fs::node::buffer(len).map_err(errno)?;
+    let mut buffer = Scratch::new(len)?;
     let count = use_pipe(&input, is_impatient(&input), |pipe| pipe.read(&mut buffer))?;
     let data = &buffer[..count];
     let written = match to {
@@ -772,7 +772,7 @@ pub(super) fn tee(fd_in: usize, fd_out: usize, len: usize, flags: u32) -> Result
     }
     let is_impatient = flags & SPLICE_NONBLOCK != 0;
     let room = wait_for_room(&output, is_impatient)?;
-    let mut buffer = fs::node::buffer(len.min(room).min(COPY_BUFFER)).map_err(errno)?;
+    let mut buffer = Scratch::new(len.min(room).min(COPY_BUFFER))?;
     let count = use_pipe(&input, is_impatient, |pipe| pipe.peek(&mut buffer))?;
     write_bytes(&output, &buffer[..count]).map(|count| count as u64)
 }
@@ -1340,7 +1340,7 @@ pub(super) fn getdents(fd: usize, dirp: usize, count: usize, is_old: bool) -> Re
 
     let file = file(fd)?;
     uaccess::check_write(dirp, count.min(MAX_TRANSFER))?;
-    let mut out = uaccess::zeroed(count.min(CHUNK))?;
+    let mut out = Scratch::new(count.min(scratch::SIZE))?;
     let mut written = 0;
     let mut is_too_small = false;
     file.read_directory(|entry, next| {

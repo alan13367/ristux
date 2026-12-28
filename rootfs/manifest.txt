@@ -27,6 +27,7 @@ file /bin/tcg testdata/cargo-git-smoke.sh
 file /bin/tcgs testdata/cargo-ssh-git-smoke.sh
 file /bin/sandbox_command_check testdata/sandbox.sh
 file /bin/undo_command_check testdata/undo.sh
+file /bin/git_check testdata/git.sh
 file /bin/linux_check testdata/linux.sh
 file /bin/python_check testdata/python.py
 file /bin/cargo_tests testdata/cargo_tests.sh
@@ -611,6 +612,7 @@ file /usr/share/testdata/cargo-tests/app/tests/outside.rs testdata/cargo-tests/a
 file /usr/share/testdata/cargo-tests/macros/Cargo.toml testdata/cargo-tests/macros/Cargo.toml
 file /usr/share/testdata/cargo-tests/macros/src/lib.rs testdata/cargo-tests/macros/src/lib.rs
 file /usr/share/testdata/std_check.rs ../toolchain/rust-overlay/probe/std_check.rs
+file /usr/share/testdata/bytes_check.rs ../toolchain/rust-overlay/probe/bytes_check.rs
 file /usr/share/testdata/unwind_check.rs ../toolchain/rust-overlay/probe/unwind_check.rs
 file /usr/share/testdata/asm_check.rs ../toolchain/rust-overlay/probe/asm_check.rs
 file /usr/share/testdata/asm_check.s ../toolchain/rust-overlay/probe/asm_check.s

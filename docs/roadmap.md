@@ -165,19 +165,24 @@ The first program runs 1.0 s after the start of the kernel. `sys_check`, `proc_c
 
 ### Speed
 
-The same program, linked statically for Linux, on Ristux with all measures against Spectre, and on Ubuntu
-24.04 with its usual services, on this computer. Ristux is as fast or faster at calculating, new memory,
-threads, starting programs, writing files, and the network. It is slower at these, which are worth work:
+The same scripts on this computer, on Ristux and on Alpine Linux 3.25 with ext3, both as virtual machines with KVM,
+four CPUs, and a disk in memory. Ristux is faster at `git` (two to four times at `add`, `commit`, and `status`),
+`find`, `rg`, `rm -r`, `tar x`, and `fsync` of new, replaced, and growing files. It is slower at these, which are
+worth work:
 
-| | Ristux | Ubuntu |
+| | Ristux | Linux |
 | --- | --- | --- |
-| System call `getppid` | 0.24 µs | 0.17 µs |
-| Reading the clock | 0.026 µs | 0.021 µs |
-| A byte through a pipe and back | 7.4 µs | 5.6 to 5.8 µs |
-| Reading 16 MiB from a file in memory | 3.4 ms | 2.5 to 2.9 ms |
-| Opening and closing a file | 3.3 to 3.6 µs | 1.3 to 1.6 µs |
-| Four threads that open the same file 2000 times | 14 ms | 5 to 11 ms |
-| Reading the SATA disk itself | 440 MB/s | 525 MB/s |
+| `cp -r` of 3000 files; the `cp` of uutils makes 27 calls for each | 100 ms | 61 ms |
+| `tar c` of the same | 34 ms | 25 ms |
+| `stat` of `a/b/c/d/f` | 2.3 µs | 1.7 µs |
+| Opening and closing a file | 2.2 µs | 1.6 µs |
+| Four programs that open the same file 2000 times | 12.7 ms | 5.9 ms |
+| Four programs that append to files, each time 64 bytes | 0.85 million/s | 1.5 million/s |
+| Reading 16 MiB from a file in memory, which is copied twice | 3.0 ms | 1.5 ms |
+| Overwriting 4 KiB, with `fsync` or `fdatasync` | 155 µs | 74 or 62 µs |
+| A byte through a pipe and back | 15 µs | 11 µs |
+
+Without a virtual machine, reading the SATA disk itself reaches 440 MB/s, and Ubuntu 525 MB/s.
 
 ## How to test hardware work
 

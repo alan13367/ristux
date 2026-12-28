@@ -179,6 +179,100 @@ extern "C" fn spoil_fpu_state(_signal: i32, _info: usize, context: usize) {
     }
 }
 
+/// Where registers are in the third argument of a handler.
+const CONTEXT_R11: usize = 40 + 3 * 8;
+const CONTEXT_RCX: usize = 40 + 14 * 8;
+const CONTEXT_RIP: usize = 40 + 16 * 8;
+
+/// Changes the two registers that every call changes, so they can only come from here.
+extern "C" fn set_registers_of_calls(_signal: i32, _info: usize, context: usize) {
+    // SAFETY: the kernel has put them there, and only this handler uses them.
+    unsafe {
+        ((context + CONTEXT_R11) as *mut u64).write(77);
+        ((context + CONTEXT_RCX) as *mut u64).write(78);
+    }
+}
+
+/// The first address that is none, in both places where the kernel could take it from.
+extern "C" fn return_to_nowhere(_signal: i32, _info: usize, context: usize) {
+    // SAFETY: as above.
+    unsafe {
+        ((context + CONTEXT_RCX) as *mut u64).write(1 << 47);
+        ((context + CONTEXT_RIP) as *mut u64).write(1 << 47);
+    }
+}
+
+/// What both registers contain after a signal to the own process.
+fn registers_after_signal() -> (u64, u64) {
+    let (rcx, r11);
+    // SAFETY: this only sends a signal.
+    unsafe {
+        asm!(
+            "syscall",
+            inout("rax") 62 => _,
+            in("rdi") sys::getpid(),
+            in("rsi") u64::from(SIGUSR1),
+            out("rcx") rcx,
+            out("r11") r11,
+        );
+    }
+    (rcx, r11)
+}
+
+/// Whether a call keeps all registers but three, and tells those two what the processor does.
+fn registers_survive_calls() -> bool {
+    let (sum, place, flags): (u64, u64, u64);
+    // SAFETY: asks for the number of the process, and puts back what it changes.
+    unsafe {
+        asm!(
+            "push rbx",
+            "push rbp",
+            "mov ebx, 1",
+            "mov ebp, 2",
+            "mov edi, 4",
+            "mov esi, 8",
+            "mov edx, 16",
+            "mov r8d, 32",
+            "mov r9d, 64",
+            "mov r10d, 128",
+            "mov r12d, 256",
+            "mov r13d, 512",
+            "mov r14d, 1024",
+            "mov r15d, 2048",
+            "mov eax, 39",
+            "stc",
+            "syscall",
+            "2:",
+            // Moving does not change the flags, of which one was set.
+            "mov eax, 0",
+            "adc rax, 0",
+            "shl eax, 12",
+            "add rax, rbx",
+            "add rax, rbp",
+            "add rax, rdi",
+            "add rax, rsi",
+            "add rax, rdx",
+            "add rax, r8",
+            "add rax, r9",
+            "add rax, r10",
+            "add rax, r12",
+            "add rax, r13",
+            "add rax, r14",
+            "add rax, r15",
+            "lea rdx, [rip + 2b]",
+            "sub rcx, rdx",
+            "pop rbp",
+            "pop rbx",
+            out("rax") sum,
+            out("rcx") place,
+            out("r11") flags,
+            out("rdx") _, out("rdi") _, out("rsi") _, out("r8") _, out("r9") _, out("r10") _,
+            out("r12") _, out("r13") _, out("r14") _, out("r15") _,
+        );
+    }
+    sum == 0x1fff && place == 0 && flags & 1 == 1
+}
+
 fn check_processes(checks: &mut Checks) {
     checks.is("exit status", status_of(|| 7) as isize, exited(7) as isize);
     checks.is(
@@ -327,6 +421,23 @@ fn check_signals(checks: &mut Checks) {
     checks.that(
         "nonsense in the FPU state of a handler",
         handled() == 1 && kept,
+    );
+    checks.that("a call keeps the registers", registers_survive_calls());
+    let change = set_registers_of_calls as *const () as usize;
+    let _ = set_action(SIGUSR1, change, 0, false);
+    checks.that(
+        "a handler can change all registers",
+        registers_after_signal() == (78, 77),
+    );
+    let status = status_of(|| {
+        let _ = set_action(SIGUSR1, return_to_nowhere as *const () as usize, 0, false);
+        let _ = registers_after_signal();
+        0
+    });
+    checks.is(
+        "going on where no address is",
+        status as isize,
+        SIGSEGV.into(),
     );
     let _ = set_action(SIGUSR1, handler(count_signal), 0, false);
     checks.that(

@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use gix::{
     ObjectId,
     bstr::{BString, ByteSlice},
-    objs::{Kind, Write as _},
+    objs::Kind,
 };
 
 use crate::{
@@ -85,13 +85,6 @@ pub fn tidy(text: &str, cleanup: Cleanup) -> String {
 }
 
 impl Git {
-    pub fn write_raw(&self, kind: Kind, data: &[u8]) -> Result<ObjectId> {
-        match self.repo.objects.write_buf(kind, data) {
-            Ok(id) => Ok(id),
-            Err(err) => fatal(format!("unable to write object: {err}")),
-        }
-    }
-
     /// Makes a commit, which nothing leads to yet.
     pub fn make_commit(
         &self,
@@ -131,7 +124,7 @@ impl Git {
         }
         data.push(b'\n');
         data.extend_from_slice(message);
-        self.write_raw(Kind::Commit, &data)
+        self.keep(Kind::Commit, &data)
     }
 
     /// Says what a new commit is, as in `[main 1234567] Title`.
@@ -215,9 +208,19 @@ impl Git {
         index: &mut Index,
         patterns: &[BString],
     ) -> Result<Vec<(BString, bool)>> {
+        let changed = self.refresh(index)?;
+        self.keep_many(|| self.add_changed(index, patterns, changed))
+    }
+
+    fn add_changed(
+        &self,
+        index: &mut Index,
+        patterns: &[BString],
+        changed: Vec<(BString, char)>,
+    ) -> Result<Vec<(BString, bool)>> {
         let mut filter = Filter::new(self, patterns)?;
         let mut done = Vec::new();
-        for (path, letter) in self.refresh(index)? {
+        for (path, letter) in changed {
             if !filter.includes(path.as_bstr()) {
                 continue;
             }

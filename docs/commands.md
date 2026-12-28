@@ -193,6 +193,9 @@ computer: `scripts/unit_tests.py` runs all of them, and `scripts/unit_tests.py d
     `archive --remote`, `diff --dirstat`, and merging of notes by hand;
   - warnings about changed line ends when a file is added.
 
+  `add` and whatever writes many files use all CPUs. Times of files count
+  with their nanoseconds, so that files that are as old as the index are not read again.
+
   `blame` ignores `-M` and `-C`, renamed directories are not recognized in merges, and
   output never goes to a pager by itself. `apply -N` keeps the other entries of the index,
   and `apply -R` restores the mode of a deleted program, which Git does not.

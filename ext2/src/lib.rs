@@ -46,7 +46,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use blocks::Blocks;
 use host::buffer;
 pub use host::{
-    Content, Disk, Entry, Error, Host, Info, Ino, Kind, Lock, New, PAGE, Page, Result, Stats, Times,
+    Content, Disk, Entry, Error, Host, Info, Ino, Kind, Lock, New, PAGE, Page, Result, Rights,
+    Stats, Times,
 };
 use inodes::{Inode, Inodes, POINTERS};
 use journal::Journal;
@@ -804,19 +805,32 @@ impl<H: Host> Volume<H> {
     }
 
     pub fn info(&self, ino: Ino) -> Result<Info> {
-        let inode = self.read_inode(ino as u32)?;
-        Ok(Info {
-            ino,
-            kind: inode.kind()?,
-            owner: inode.uid,
-            group: inode.gid,
-            mode: inode.mode & 0o7777,
-            size: inode.size,
-            links: u32::from(inode.links),
-            sectors: u64::from(inode.sectors),
-            atime: inode.atime,
-            mtime: inode.mtime,
-            ctime: inode.ctime,
+        self.with_inode(ino as u32, |inode| {
+            Ok(Info {
+                ino,
+                kind: inode.kind()?,
+                owner: inode.uid,
+                group: inode.gid,
+                mode: inode.mode & 0o7777,
+                size: inode.size,
+                links: u32::from(inode.links),
+                sectors: u64::from(inode.sectors),
+                atime: inode.atime,
+                mtime: inode.mtime,
+                ctime: inode.ctime,
+            })
+        })
+    }
+
+    /// The part of `info` that decides who may go on from here.
+    pub fn rights(&self, ino: Ino) -> Result<Rights> {
+        self.with_inode(ino as u32, |inode| {
+            Ok(Rights {
+                kind: inode.kind()?,
+                owner: inode.uid,
+                group: inode.gid,
+                mode: inode.mode & 0o7777,
+            })
         })
     }
 
@@ -1971,9 +1985,17 @@ impl<H: Host> Volume<H> {
         ))
     }
 
+    /// The same as `read_inode` for one look, without a copy in most cases.
+    fn with_inode<T>(&self, ino: u32, look: impl Fn(&Inode) -> Result<T>) -> Result<T> {
+        if let Some(inode) = self.inodes.lock().get(ino) {
+            return look(inode);
+        }
+        look(&self.read_inode(ino)?)
+    }
+
     fn read_inode(&self, ino: u32) -> Result<Inode> {
         if let Some(inode) = self.inodes.lock().get(ino) {
-            return Ok(inode);
+            return Ok(inode.clone());
         }
         let (block, offset) = self.inode_place(ino)?;
         self.look(block, |data| {

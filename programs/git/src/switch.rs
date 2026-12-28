@@ -1409,7 +1409,7 @@ pub fn tag(words: &[String]) -> Result {
             who.time,
             who.zone
         );
-        new = git.write_raw(Kind::Tag, data.as_bytes())?;
+        new = git.keep(Kind::Tag, data.as_bytes())?;
     }
     git.move_to(&full, new, "")?;
     if let Some(old) = old.filter(|old| *old != new) {

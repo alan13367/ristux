@@ -1450,7 +1450,7 @@ pub fn make_tree(words: &[String]) -> Result {
             write!(data, "{mode:o} {name}\0")?;
             data.extend_from_slice(id.as_bytes());
         }
-        println!("{}", git.write_raw(gix::objs::Kind::Tree, &data)?);
+        println!("{}", git.keep(gix::objs::Kind::Tree, &data)?);
         Ok(())
     };
     let mut lines = input.split(|byte| *byte == end).peekable();

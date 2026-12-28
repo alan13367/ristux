@@ -185,7 +185,24 @@ return_from_interrupt:
     pop_registers
     iretq
 
-// The only way back to a program, also for new threads. rsp: a `TrapFrame`.
+// Afterwards, only what the program knows may be touched. Leaves the part of a `TrapFrame` on the
+// stack that `iretq` takes.
+.macro restore_registers
+    test byte ptr [rip + distrusts_each_time], 1
+    jz 8f
+    mov ecx, 0x48
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+8:
+    pop_registers
+    test byte ptr [rip + clears_buffers], 1
+    jz 8f
+    verw word ptr [rip + buffer_selector]
+8:
+.endm
+
+// The way back to a program, also for new threads. rsp: a `TrapFrame`.
 .global return_to_user
 return_to_user:
     cli
@@ -193,19 +210,8 @@ return_to_user:
     sub rsp, 8
     call before_return_to_user
     add rsp, 8
-    test byte ptr [rip + distrusts_each_time], 1
-    jz 1f
-    mov ecx, 0x48
-    xor eax, eax
-    xor edx, edx
-    wrmsr
-1:
-    pop_registers
-    // What follows only touches what the program knows.
-    test byte ptr [rip + clears_buffers], 1
-    jz 2f
-    verw word ptr [rip + buffer_selector]
-2:
+return_with_iretq:
+    restore_registers
     cmp qword ptr gs:[32], 0
     jne 3f
     swapgs
@@ -251,8 +257,39 @@ linux_syscall_entry:
     mov rdi, rsp
     sub rsp, 8
     call linux_syscall_dispatch_frame
+    cli
+    lea rdi, [rsp + 8]
+    call before_return_to_user
     add rsp, 8
-    jmp return_to_user
+    // `sysretq` is the faster way back, but it takes the place from rcx and the flags from r11. A
+    // signal, a debugger, or `execve` can want others. Some processors fault in the kernel when
+    // the place is no address of a program.
+    mov rcx, [rsp + 128]             // rip
+    mov r11, [rsp + 144]             // rflags
+    cmp rcx, [rsp + 16]
+    jne return_with_iretq
+    cmp r11, [rsp + 80]
+    jne return_with_iretq
+    shr rcx, 47
+    jnz return_with_iretq
+    test r11d, 0x10100               // one step at a time
+    jnz return_with_iretq
+    cmp dword ptr [rsp + 136], 0x33  // cs
+    jne return_with_iretq
+    restore_registers
+    cmp qword ptr gs:[32], 0
+    jne 3f
+    mov rsp, [rsp + 24]
+    swapgs
+    sysretq
+3:
+    mov gs:[40], rax
+    mov rax, gs:[32]
+    mov rsp, [rsp + 24]
+    mov cr3, rax
+    mov rax, gs:[40]
+    swapgs
+    sysretq
 
 /* A spurious interrupt must not be acknowledged. */
 .global spurious_interrupt_stub
@@ -906,13 +943,10 @@ pub fn install_linux_syscall() {
     // SAFETY: these registers only say where calls of programs enter the kernel.
     unsafe {
         let entry = linux_syscall_entry as *const () as u64;
-        // STAR low 32 bits hold sysret selectors; high 32 hold syscall kernel cs.
-        // We don't use sysret anymore (return via iretq), but the CPU still
-        // requires STAR be initialized.
-        write_msr(
-            IA32_STAR,
-            ((gdt::kernel_code_selector() as u64) << 32) | 0x0013_0008,
-        );
+        // `syscall` takes the first selector, and `sysretq` finds those of programs behind the second.
+        let selectors = [gdt::kernel_code_selector(), gdt::user_data_selector() - 8];
+        let [enter, leave] = selectors.map(u64::from);
+        write_msr(IA32_STAR, leave << 48 | enter << 32);
         write_msr(IA32_LSTAR, entry);
         // Interrupts and all flags that change how the kernel would run.
         write_msr(IA32_FMASK, SYSCALL_CLEARED_FLAGS);

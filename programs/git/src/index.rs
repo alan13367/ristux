@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use gix::{
     ObjectId,
     bstr::{BStr, BString, ByteSlice},
-    index::entry::{Flags, Mode, Stat},
+    index::entry::{Flags, Mode, Stat, stat::Time},
 };
 
 use crate::{
@@ -24,6 +24,8 @@ pub struct Entry {
     pub stat: Stat,
     /// 0, or for files with conflicts 1 for the common version, 2 for ours, and 3 for theirs.
     pub stage: u8,
+    /// This command has read the file.
+    pub is_new: bool,
     /// Only the name is there yet, after `git add -N`.
     pub is_intent: bool,
     /// Changes of the file do not count, after `git update-index --assume-unchanged`.
@@ -38,6 +40,7 @@ impl Entry {
             id,
             stat: Stat::default(),
             stage: 0,
+            is_new: false,
             is_intent: false,
             is_assumed: false,
             is_skipped: false,
@@ -47,14 +50,23 @@ impl Entry {
     pub fn at(self, stage: u8) -> Self {
         Self { stage, ..self }
     }
+
+    /// With the state of a file that this command has written or read.
+    pub fn with(self, stat: Stat) -> Self {
+        Self {
+            stat,
+            is_new: true,
+            ..self
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct Index {
     pub files: BTreeMap<BString, Vec<Entry>>,
     path: std::path::PathBuf,
-    /// When it was written, in seconds. Files that are as new may have changed since.
-    pub time: u32,
+    /// When it was written. Files that are as new may have changed since.
+    pub time: Time,
 }
 
 impl Index {
@@ -63,7 +75,7 @@ impl Index {
         let mut index = Self {
             files: BTreeMap::new(),
             path,
-            time: 0,
+            time: Time::default(),
         };
         if !index.path.exists() {
             return Ok(index);
@@ -75,6 +87,7 @@ impl Index {
                 id: entry.id,
                 stat: entry.stat,
                 stage: entry.stage_raw() as u8,
+                is_new: false,
                 is_intent: entry.flags.contains(Flags::INTENT_TO_ADD),
                 is_assumed: entry.flags.contains(Flags::ASSUME_VALID),
                 is_skipped: entry.flags.contains(Flags::SKIP_WORKTREE),
@@ -84,7 +97,10 @@ impl Index {
         }
         let time = std::fs::metadata(&index.path)?.modified()?;
         let since = time.duration_since(std::time::UNIX_EPOCH);
-        index.time = since.map_or(0, |since| since.as_secs() as u32);
+        index.time = since.map_or(Time::default(), |since| Time {
+            secs: since.as_secs() as u32,
+            nsecs: since.subsec_nanos(),
+        });
         Ok(index)
     }
 
@@ -99,7 +115,7 @@ impl Index {
         let mut index = Self {
             files: BTreeMap::new(),
             path: git.repo.index_path(),
-            time: 0,
+            time: Time::default(),
         };
         for (path, (mode, id)) in git.files_of(tree)? {
             index.files.insert(path, vec![Entry::new(mode, id)]);
@@ -166,8 +182,10 @@ impl Index {
                 let mode = Mode::from_bits_retain(entry.mode);
                 let mut stat = entry.stat;
                 // A file that was changed right after it was added could look unchanged later.
-                if stat.mtime.secs >= self.time
-                    && self.time > 0
+                // Nobody can do that to one that was added just now, if times are exact.
+                if !git.is_old(entry, self)
+                    && self.time != Time::default()
+                    && !(entry.is_new && git.looks.use_nsec)
                     && entry.stage == 0
                     && git.looks_same(path.as_bstr(), entry)
                     && git.id_of_file(path.as_bstr(), entry.mode)? != Some(entry.id)
@@ -220,7 +238,10 @@ pub fn directories(path: &BStr) -> impl Iterator<Item = &BStr> {
 
 /// Writes a directory whose name takes the first `skip` bytes of all paths.
 fn write_level(git: &Git, files: &[(BString, u32, ObjectId)], skip: usize) -> Result<ObjectId> {
-    use gix::objs::tree::{Entry, EntryKind, EntryMode};
+    use gix::objs::{
+        WriteTo,
+        tree::{Entry, EntryKind, EntryMode},
+    };
     let mut entries: Vec<Entry> = Vec::new();
     let mut at = 0;
     while at < files.len() {
@@ -251,5 +272,7 @@ fn write_level(git: &Git, files: &[(BString, u32, ObjectId)], skip: usize) -> Re
         });
     }
     entries.sort();
-    Ok(git.repo.write_object(gix::objs::Tree { entries })?.detach())
+    let mut data = Vec::new();
+    gix::objs::Tree { entries }.write_to(&mut data)?;
+    git.keep(gix::objs::Kind::Tree, &data)
 }

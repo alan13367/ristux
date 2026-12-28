@@ -3,7 +3,7 @@
 //! There are two generations. What is used moves to the new one. When that is full, it becomes the
 //! old one, and the old one goes. So nothing has to be sorted, and all calls are short.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, btree_map::Entry};
 
 pub(crate) struct Recent<T> {
     new: BTreeMap<u32, T>,
@@ -30,12 +30,14 @@ impl<T: Weight> Recent<T> {
 
     pub fn get(&mut self, key: u32) -> Option<&mut T> {
         // Nothing is in both.
-        if !self.new.contains_key(&key) {
-            let value = self.old.remove(&key)?;
-            self.weight += value.weight();
-            self.new.insert(key, value);
+        match self.new.entry(key) {
+            Entry::Occupied(found) => Some(found.into_mut()),
+            Entry::Vacant(place) => {
+                let value = self.old.remove(&key)?;
+                self.weight += value.weight();
+                Some(place.insert(value))
+            }
         }
-        self.new.get_mut(&key)
     }
 
     /// Returns what has to go. If there is a lock around this, the caller drops it without that.

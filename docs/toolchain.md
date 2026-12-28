@@ -17,6 +17,10 @@ The sysroot is in `/usr/lib/rustlib/x86_64-unknown-ristux`, and the Ristux
 changes to `std` and `libc` are installed as source in
 `/usr/lib/rustlib/src/ristux-overlays`.
 
+`toolchain/rust-overlay/libc/src/unix/ristux/bytes.rs` has `memcpy`, `memmove`, `memset`, and `memcmp` in
+assembly, for programs and for the kernel. Those that come with Rust are for processors where `rep movsb`
+starts quickly, and take several times as long for a few bytes. `probe/bytes_check.rs` checks them.
+
 The kernel and `userland/` do not use this target. The host builds
 them for the built-in `x86_64-unknown-none` target with the same stable
 release.

@@ -188,10 +188,10 @@ impl Inodes {
         (ino / GROUP % GROUPS, ino % GROUP)
     }
 
-    pub fn get(&self, ino: u32) -> Option<Inode> {
+    pub fn get(&self, ino: u32) -> Option<&Inode> {
         let (group, slot) = Self::place(ino);
         match &self.0.get(group)?.as_ref()?[slot] {
-            Some((number, inode)) if *number == ino => Some(inode.clone()),
+            Some((number, inode)) if *number == ino => Some(inode),
             _ => None,
         }
     }

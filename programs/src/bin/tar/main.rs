@@ -5,6 +5,7 @@ mod extract;
 mod header;
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
     fs::File,
     io::{self, IsTerminal, Read, Write},
@@ -390,6 +391,8 @@ pub struct Program {
     pub shows_on_error: bool,
     users: HashMap<u32, Vec<u8>>,
     groups: HashMap<u32, Vec<u8>>,
+    user_ids: RefCell<extract::Ids>,
+    group_ids: RefCell<extract::Ids>,
 }
 
 pub type Result<T = (), E = String> = std::result::Result<T, E>;
@@ -776,6 +779,8 @@ fn run(found: Vec<(char, Option<Vec<u8>>)>) -> Result<bool> {
         width: 19,
         users: HashMap::new(),
         groups: HashMap::new(),
+        user_ids: RefCell::default(),
+        group_ids: RefCell::default(),
     };
     let cannot = |err: io::Error| fatal(format!("{name}: Cannot open: {}", describe(&err)));
     match action {

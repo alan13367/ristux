@@ -144,7 +144,25 @@ impl NodeInfo {
     pub fn is_dir(&self) -> bool {
         self.kind == NodeKind::Directory
     }
+
+    pub fn rights(&self) -> NodeRights {
+        NodeRights {
+            kind: self.kind,
+            metadata: self.metadata,
+        }
+    }
 }
+
+/// What a path needs to know about the directories on its way.
+#[derive(Clone, Copy, Debug)]
+pub struct NodeRights {
+    pub kind: NodeKind,
+    pub metadata: FileMetadata,
+}
+
+// The compiler copies what is larger with `rep movsq`, because the kernel has no vector registers. That takes about
+// as long as the rest of a step along a path.
+const _: () = assert!(size_of::<FsResult<NodeRights>>() <= 64);
 
 /// Something new in a directory. The caller has already decided who owns it.
 #[derive(Clone, Copy)]

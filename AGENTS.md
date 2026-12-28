@@ -112,6 +112,7 @@ the user asks for it. Run those of what you have changed:
 | `systemctl`, `cron`, `timedatectl` | `services`, `cron`, `clock` |
 | `su`, `sudo`, `request` | `accounts`, `requests` |
 | Shell and commands | `commands`, `documentation` |
+| `programs/git` | `unit_tests.py git`, `git`, `commands` |
 | `tmux`, `ssh`, `rsync`, `models` | `sessions`, `ssh`, `rsync`, `models` |
 | `desktop`, `drawing`, `window`, `toolkit`, `seat` | `desktop`, `window`, `spaces`, `shell`, `links`, `writing`, `screenshots` |
 | A program in `programs/shell`, `settings` | `apps`, `shell`, `settings`, `writing` |
@@ -155,6 +156,10 @@ the user asks for it. Run those of what you have changed:
 - Numbers of programs can be huge, and sums wrap around silently in the release build: use `checked_add` or
   `saturating_add`, or `wrapping_add` where that is right. One that is used as an index needs `speculation::limit`.
 - Each `unsafe` block says why it is right, in a comment with `SAFETY:` above it. `scripts/lint.sh` looks for them.
+- Data on its way between programs and files goes through a `memory::scratch::Scratch`, which still has what others
+  left in it: count only what was written. Clearing memory for each call takes longer than most calls.
+- The compiler copies structs of 65 to 128 bytes with `rep movsq`, which is slow. Keep what is passed on for each part
+  of a path smaller, or behind a reference.
 - What can be large belongs in a `memory::page::Page`, not on the heap, which ends below 4 GiB.
 - After removing or restricting pages of a program, call `flush_others` before the memory is used again.
 - Never give a device the address of something on the stack.

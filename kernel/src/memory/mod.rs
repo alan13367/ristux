@@ -1,11 +1,18 @@
 pub mod address_space;
 pub mod block;
+/// What the compiler calls for copying and comparing. Programs have the same.
+#[path = "../../../toolchain/rust-overlay/libc/src/unix/ristux/bytes.rs"]
+mod bytes;
+#[cfg(debug_assertions)]
+#[path = "../../../toolchain/rust-overlay/probe/bytes_check.rs"]
+mod bytes_check;
 pub mod frame_allocator;
 pub mod heap;
 pub mod page;
 pub mod page_cache;
 pub mod paging;
 pub mod refcount;
+pub mod scratch;
 pub mod uaccess;
 
 use crate::multiboot::BootInfo;
@@ -26,6 +33,11 @@ pub fn init(boot_info: &BootInfo) {
     refcount::init();
     refcount::self_test();
     heap::self_test();
+    #[cfg(debug_assertions)]
+    {
+        let [mut area, mut source, mut expected] = [(); 3].map(|()| alloc::vec![0; bytes_check::ROOM]);
+        bytes_check::check(&mut area, &mut source, &mut expected).expect("the functions for memory");
+    }
     crate::sync::spinlock::self_test();
     page_cache::self_test();
     address_space::self_test();

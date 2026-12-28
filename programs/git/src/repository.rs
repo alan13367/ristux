@@ -17,6 +17,9 @@ pub struct Git {
     /// Which changes inside of modules the user does not want to see.
     pub ignores: std::cell::Cell<Option<crate::inside::Ignored>>,
     pub attributes: crate::files::Attributes,
+    pub objects: crate::objects::Objects,
+    /// What of a file has to be the same as before, so that nobody has to read it.
+    pub looks: gix::index::entry::stat::Options,
 }
 
 /// Where `HEAD` is.
@@ -54,6 +57,22 @@ fn not_found<T>() -> Result<T> {
     }
 }
 
+/// Compares times of files with their nanoseconds. Otherwise, all files that were written in the same second as
+/// the index would have to be read again by each command. If the index is on another volume, that one
+/// could have a more exact clock than the files.
+pub fn compare_exactly(repo: &mut Repository) -> gix::index::entry::stat::Options {
+    use std::os::unix::fs::MetadataExt;
+    let device = |path: &std::path::Path| path.metadata().map(|facts| facts.dev()).ok();
+    if let Some(top) = repo.workdir()
+        && device(top) == device(repo.git_dir())
+    {
+        let name = &gix::config::tree::gitoxide::Core::USE_NSEC;
+        // The repository gets it once this is dropped.
+        let _ = repo.config_snapshot_mut().set_value(name, "true");
+    }
+    repo.stat_options().unwrap_or_default()
+}
+
 impl Git {
     /// Finds the repository of the current directory.
     pub fn open() -> Result<Self> {
@@ -61,7 +80,7 @@ impl Git {
         let whole = || gix::discover(std::env::current_dir().ok()?).ok();
         let found = gix::discover_with_environment_overrides(".").ok();
         let is_given = std::env::var_os("GIT_DIR").is_some();
-        let Some(repo) = found.or_else(|| if is_given { None } else { whole() }) else {
+        let Some(mut repo) = found.or_else(|| if is_given { None } else { whole() }) else {
             return not_found();
         };
         let mut prefix = BString::default();
@@ -71,11 +90,14 @@ impl Git {
             prefix = gix::path::into_bstr(path)?.into_owned();
             prefix.push(b'/');
         }
+        let looks = compare_exactly(&mut repo);
         Ok(Self {
             repo,
+            looks,
             prefix,
             ignores: Default::default(),
             attributes: Default::default(),
+            objects: Default::default(),
         })
     }
 

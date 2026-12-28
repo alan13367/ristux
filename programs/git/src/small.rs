@@ -107,7 +107,7 @@ pub fn replace(words: &[String]) -> Result {
         }
         text.push(b'\n');
         text.extend_from_slice(message);
-        let new = git.write_raw(Kind::Commit, &text)?;
+        let new = git.keep(Kind::Commit, &text)?;
         if new == old {
             return refuse(format!("new commit is the same as the old one: '{old}'"));
         }
@@ -569,6 +569,6 @@ pub fn make_tag(words: &[String]) -> Result {
             "object '{id}' tagged as '{kind}', but is a '{found}' type"
         ));
     }
-    println!("{}", git.write_raw(Kind::Tag, &text)?);
+    println!("{}", git.keep(Kind::Tag, &text)?);
     Ok(())
 }

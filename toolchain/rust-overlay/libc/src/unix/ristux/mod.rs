@@ -44,6 +44,7 @@ macro_rules! calls {
 
 mod alloc;
 mod attributes;
+mod bytes;
 mod calls;
 mod clock;
 mod dates;

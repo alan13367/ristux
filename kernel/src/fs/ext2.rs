@@ -12,8 +12,8 @@ use ristux_ext2::{self as ext2, Content, Error, Host, Kind, New, Times};
 pub use ristux_ext2::{HAS_CHANGED, Progress, Purpose, waiting_blocks};
 
 use super::node::{
-    DirectoryEntry, FsResult, Ino, NewContent, NewNode, NewTimes, NodeInfo, NodeKind, VfsError,
-    VolumeStats,
+    DirectoryEntry, FsResult, Ino, NewContent, NewNode, NewTimes, NodeInfo, NodeKind, NodeRights,
+    VfsError, VolumeStats,
 };
 use crate::{
     memory::{
@@ -295,6 +295,18 @@ impl Ext2Fs {
             atime: info.atime,
             mtime: info.mtime,
             ctime: info.ctime,
+        })
+    }
+
+    pub fn rights(&self, ino: Ino) -> FsResult<NodeRights> {
+        let rights = self.0.rights(ino)?;
+        Ok(NodeRights {
+            kind: rights.kind.into(),
+            metadata: FileMetadata {
+                owner: rights.owner,
+                group: rights.group,
+                mode: FileMode::new(rights.mode),
+            },
         })
     }
 

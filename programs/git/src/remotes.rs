@@ -212,11 +212,15 @@ impl Git {
 
     /// The repository in a directory.
     pub fn at(place: &std::path::Path) -> Result<Self> {
+        let mut repo = gix::open(place)?;
+        let looks = crate::repository::compare_exactly(&mut repo);
         Ok(Self {
-            repo: gix::open(place)?,
+            repo,
+            looks,
             prefix: Default::default(),
             ignores: Default::default(),
             attributes: Default::default(),
+            objects: Default::default(),
         })
     }
 }

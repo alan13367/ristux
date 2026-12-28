@@ -1,6 +1,8 @@
 //! Shows what is in an archive, and takes files out.
 
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     ffi::CString,
     fs::{self, File, Permissions},
     io::{self, Read, Write},
@@ -24,6 +26,9 @@ use crate::{
     fatal,
     header::{Entry, Error, Kind, Reader},
 };
+
+/// The numbers of users or groups, so that nobody reads the list of them for each file.
+pub type Ids = HashMap<Vec<u8>, Option<u32>>;
 
 /// A name that was asked for.
 struct Wanted {
@@ -257,7 +262,15 @@ impl Program {
         later: &mut Later,
     ) -> std::result::Result<(), Failure> {
         let fail = |what: &'static str| move |err: io::Error| Failure::File(what.into(), err);
-        let old = fs::symlink_metadata(place).ok();
+        // Mostly there is a directory, and nothing with this name in it.
+        let new = match entry.kind {
+            Kind::File => File::create_new(place).ok(),
+            _ => None,
+        };
+        let old = match &new {
+            Some(_) => None,
+            None => fs::symlink_metadata(place).ok(),
+        };
         if entry.kind == Kind::Directory {
             // A link to a directory may stay, if it does not come from this archive.
             let is_there = fs::metadata(place).is_ok_and(|meta| meta.is_dir());
@@ -290,19 +303,18 @@ impl Program {
                 fs::remove_file(place)
             };
             result.map_err(fail("Cannot open"))?;
-        } else if let Some(parent) = place
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
+        } else if new.is_none()
+            && let Some(parent) = place.parent()
+            && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent).map_err(fail("Cannot open"))?;
         }
         match entry.kind {
             Kind::File => {
-                let mut file = File::options()
-                    .write(true)
-                    .create_new(true)
-                    .open(place)
-                    .map_err(fail("Cannot open"))?;
+                let mut file = match new {
+                    Some(file) => file,
+                    None => File::create_new(place).map_err(fail("Cannot open"))?,
+                };
                 data.write(&mut file, "Cannot write")?;
                 if !self.options.touches {
                     file.set_modified(time_of(entry.time))
@@ -383,15 +395,20 @@ impl Program {
             return Ok(());
         }
         // Names count more than numbers, which can mean somebody else here.
-        let find =
-            |name: &[u8], id: u32, find: fn(&[u8]) -> Option<u32>| match self.options.is_numeric
-                || name.is_empty()
-            {
-                true => id,
-                false => find(name).unwrap_or(id),
-            };
-        let user = find(&entry.user, entry.uid, user_id);
-        let group = find(&entry.group, entry.gid, group_id);
+        let find = |known: &RefCell<Ids>, name: &[u8], id: u32, find: fn(&[u8]) -> Option<u32>| {
+            if self.options.is_numeric || name.is_empty() {
+                return id;
+            }
+            let mut known = known.borrow_mut();
+            if let Some(found) = known.get(name) {
+                return found.unwrap_or(id);
+            }
+            let found = find(name);
+            known.insert(name.to_vec(), found);
+            found.unwrap_or(id)
+        };
+        let user = find(&self.user_ids, &entry.user, entry.uid, user_id);
+        let group = find(&self.group_ids, &entry.group, entry.gid, group_id);
         std::os::unix::fs::lchown(place, Some(user), Some(group))
     }
 

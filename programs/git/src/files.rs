@@ -3,20 +3,22 @@
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
-    fs, io,
-    os::unix::fs::{PermissionsExt, symlink},
+    fs,
+    io::{self, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
 
 use gix::{
     ObjectId,
     bstr::{BStr, BString, ByteSlice},
-    index::entry::{Stat, stat::Options as StatOptions},
+    index::entry::Stat,
     worktree::IndexPersistedOrInMemory,
 };
 
 use crate::{
     changes::{Filter, LINK, MODULE, Side, Source},
+    crowd::{ALONE, Crowd, MOST_BYTES, Pieces},
     index::{Entry, Index, directories},
     repository::Git,
     stop::{About, Result, Stop, fatal},
@@ -47,12 +49,22 @@ impl Git {
     }
 
     fn stat_of(&self, path: &BStr) -> Option<fs::Metadata> {
+        self.stat_behind(path, &mut BString::default())
+    }
+
+    /// The same for many files one after the other. `known` is the directory of the last one, so that nobody
+    /// asks for each of its files whether it is one.
+    pub fn stat_behind(&self, path: &BStr, known: &mut BString) -> Option<fs::Metadata> {
         let top = self.repo.workdir()?;
         for above in directories(path) {
+            if is_part(above, known.as_bstr()) {
+                continue;
+            }
             let place = top.join(gix::path::from_bstr(above).ok()?);
             if !fs::symlink_metadata(place).ok()?.is_dir() {
                 return None;
             }
+            *known = above.to_owned();
         }
         fs::symlink_metadata(top.join(gix::path::from_bstr(path).ok()?)).ok()
     }
@@ -65,7 +77,15 @@ impl Git {
         let Ok(found) = gix::index::fs::Metadata::from_path_no_follow(&found) else {
             return false;
         };
-        Stat::from_fs(&found).is_ok_and(|stat| entry.stat.matches(&stat, StatOptions::default()))
+        Stat::from_fs(&found).is_ok_and(|stat| entry.stat.matches(&stat, self.looks))
+    }
+
+    /// Whether a file would look different now if it had changed after it was added.
+    pub fn is_old(&self, entry: &Entry, index: &Index) -> bool {
+        match self.looks.use_nsec {
+            true => entry.stat.mtime < index.time,
+            false => entry.stat.mtime.secs < index.time.secs,
+        }
     }
 
     /// The identifier that the content of a file has, if it is there.
@@ -98,7 +118,7 @@ impl Git {
             let id = self.id_of_file(path, MODULE)?;
             return Ok(mode != MODULE || id.is_some_and(|id| id != entry.id));
         }
-        let is_old = entry.stat.mtime.secs < index.time;
+        let is_old = self.is_old(entry, index);
         let has_mode = mode == entry.mode || !self.flag("core.fileMode", true) && mode != LINK;
         if has_mode && is_old && self.looks_same(path, entry) {
             return Ok(false);
@@ -108,9 +128,16 @@ impl Git {
 
     /// An entry for a file as it is now, whose content is kept.
     pub fn add_file(&self, path: &BStr, known: Option<&Entry>) -> Result<Entry> {
-        let mut mode = match self.mode_of_file(path) {
-            Some(mode) => mode,
-            None => return fatal(format!("pathspec '{path}' did not match any files")),
+        let place = self.path_of(path)?;
+        // The state is taken first, so that a change while reading is noticed later.
+        let Ok(found) = gix::index::fs::Metadata::from_path_no_follow(&place) else {
+            return fatal(format!("pathspec '{path}' did not match any files"));
+        };
+        let mut mode = match () {
+            () if found.is_symlink() => LINK,
+            () if found.is_dir() => MODULE,
+            () if found.is_executable() => 0o100755,
+            () => 0o100644,
         };
         if mode == MODULE {
             let Ok(inner) = gix::open(self.path_of(path)?) else {
@@ -125,9 +152,6 @@ impl Git {
         if !self.flag("core.fileMode", true) && mode != LINK {
             mode = known.map_or(0o100644, |entry| entry.mode);
         }
-        let place = self.path_of(path)?;
-        // The state is taken first, so that a change while reading is noticed later.
-        let found = gix::index::fs::Metadata::from_path_no_follow(&place)?;
         let side = Side {
             path: path.to_owned(),
             mode,
@@ -136,9 +160,10 @@ impl Git {
         let content = self
             .content(&side)
             .map_err(|_| Stop::Fatal(format!("unable to index file '{path}'")))?;
-        let id = self.repo.write_blob(content)?.detach();
+        let id = self.keep_file(content)?;
         Ok(Entry {
             stat: Stat::from_fs(&found).unwrap_or_default(),
+            is_new: true,
             ..Entry::new(mode, id)
         })
     }
@@ -175,7 +200,7 @@ impl Git {
     }
 
     /// Has to be called when a file changes.
-    fn forget_attributes(&self, place: &Path) {
+    pub fn forget_attributes(&self, place: &Path) {
         if place.ends_with(NAME) && !self.attributes.is_target.get() {
             self.attributes.last.take();
         }
@@ -183,35 +208,47 @@ impl Git {
 
     /// Writes a file of a commit into the working tree.
     pub fn write_file(&self, path: &BStr, mode: u32, id: ObjectId) -> Result<Entry> {
+        let place = self.make_place(path, &mut BString::default())?;
+        self.write_at(path, &place, mode, id)
+    }
+
+    fn write_at(&self, path: &BStr, place: &Path, mode: u32, id: ObjectId) -> Result<Entry> {
         let mut entry = Entry::new(mode, id);
-        let place = self.make_place(path)?;
         match mode {
             MODULE => {
-                fs::create_dir_all(&place).about(path)?;
+                fs::create_dir_all(place).about(path)?;
                 return Ok(entry);
             }
             LINK => {
                 let target = self.repo.find_object(id)?.detach().data;
-                remove(&place)?;
-                symlink(gix::path::from_bstr(target.as_bstr())?, &place)
+                remove(place)?;
+                symlink(gix::path::from_bstr(target.as_bstr())?, place)
                     .about(format!("unable to create symlink {path}"))?;
             }
             _ => {
                 let content = self.git_to_file(path, id)?;
-                self.put(&place, &content, mode)?;
+                self.forget_attributes(place);
+                entry.stat = put(place, &content, mode)?;
+                entry.is_new = true;
+                return Ok(entry);
             }
         }
-        let found = gix::index::fs::Metadata::from_path_no_follow(&place)?;
+        let found = gix::index::fs::Metadata::from_path_no_follow(place)?;
         entry.stat = Stat::from_fs(&found).unwrap_or_default();
         Ok(entry)
     }
 
     /// Makes the directories for a file. Whatever else has their names goes.
-    pub fn make_place(&self, path: &BStr) -> Result<PathBuf> {
+    /// `known` is as for `stat_behind`.
+    pub fn make_place(&self, path: &BStr, known: &mut BString) -> Result<PathBuf> {
         check_name(path)?;
         let place = self.path_of(path)?;
         self.forget_attributes(&place);
         for above in directories(path) {
+            if is_part(above, known.as_bstr()) {
+                continue;
+            }
+            *known = above.to_owned();
             let place = self.path_of(above)?;
             match fs::symlink_metadata(&place) {
                 Ok(found) if found.is_dir() => {}
@@ -224,19 +261,6 @@ impl Git {
             }
         }
         Ok(place)
-    }
-
-    pub fn put(&self, place: &Path, content: &[u8], mode: u32) -> Result {
-        use std::{io::Write, os::unix::fs::OpenOptionsExt};
-        // A new file, so that others with the same content through a link stay as they are.
-        remove(place)?;
-        self.forget_attributes(place);
-        let mode = if mode == 0o100755 { 0o777 } else { 0o666 };
-        let mut options = fs::OpenOptions::new();
-        let options = options.write(true).create_new(true).mode(mode);
-        let what = || format!("unable to create file {}", place.display());
-        let mut file = options.open(place).about(what())?;
-        file.write_all(content).about(what())
     }
 
     /// Removes a file, and the directories that are empty then.
@@ -276,6 +300,51 @@ impl Git {
         }
         Ok(found)
     }
+}
+
+type Piece = (BString, PathBuf, Vec<u8>, Entry);
+
+fn write_pieces(pieces: Pieces<Piece>) -> Vec<(BString, Result<Entry>)> {
+    let pieces = pieces.flatten();
+    pieces
+        .map(|(path, place, content, entry)| {
+            let stat = put(&place, &content, entry.mode);
+            (path, stat.map(|stat| entry.with(stat)))
+        })
+        .collect()
+}
+
+/// Whether a directory is the same as another one, or above it.
+fn is_part(above: &BStr, whole: &BStr) -> bool {
+    let rest = whole.strip_prefix(above.as_bytes());
+    rest.is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+}
+
+/// Writes a file in place of what has its name, and says what it looks like then.
+pub fn put(place: &Path, content: &[u8], mode: u32) -> Result<Stat> {
+    // A new file, so that others with the same content through a link stay as they are.
+    let result = match create(place, content, mode) {
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            remove(place)?;
+            create(place, content, mode)
+        }
+        result => result,
+    };
+    result.about(format!("unable to create file {}", place.display()))
+}
+
+fn create(place: &Path, content: &[u8], mode: u32) -> io::Result<Stat> {
+    let mode = if mode == 0o100755 { 0o777 } else { 0o666 };
+    let mut options = fs::OpenOptions::new();
+    let mut file = options
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(place)?;
+    file.write_all(content)?;
+    // Asked before anybody else can have changed it without giving it another time.
+    let found = gix::index::fs::Metadata::from_file(&file)?;
+    Ok(Stat::from_fs(&found).unwrap_or_default())
 }
 
 fn remove(place: &Path) -> Result {
@@ -464,15 +533,45 @@ impl Git {
             }
         }
         self.use_attributes_after(index, steps)?;
-        let result = steps.iter().try_for_each(|(path, side)| {
-            if let Some((mode, id)) = side {
-                let entry = self.write_file(path.as_bstr(), *mode, *id)?;
-                index.set(path.as_bstr(), entry);
-            }
-            Ok(())
-        });
+        let result = self.write_files(index, steps);
         self.attributes.is_target.set(false);
         self.attributes.last.take();
+        result
+    }
+
+    /// Reads the contents, while other threads write what they have got.
+    fn write_files(&self, index: &mut Index, steps: &[Step]) -> Result {
+        let mut known = BString::default();
+        let mut crowd = None;
+        let new = steps
+            .iter()
+            .filter_map(|(path, side)| Some((path, (*side)?)));
+        let result = new.enumerate().try_for_each(|(count, (path, (mode, id)))| {
+            let place = self.make_place(path.as_bstr(), &mut known)?;
+            if count < ALONE || mode == LINK || mode == MODULE {
+                let entry = self.write_at(path.as_bstr(), &place, mode, id)?;
+                index.set(path.as_bstr(), entry);
+                return Ok(());
+            }
+            let content = self.git_to_file(path.as_bstr(), id)?;
+            let entry = Entry::new(mode, id);
+            if content.len() > MOST_BYTES {
+                let stat = put(&place, &content, mode)?;
+                index.set(path.as_bstr(), entry.with(stat));
+                return Ok(());
+            }
+            let crowd = match &mut crowd {
+                Some(crowd) => crowd,
+                none => none.insert(Crowd::new(|| write_pieces)?),
+            };
+            let len = content.len();
+            crowd.add((path.clone(), place, content, entry), len);
+            Ok(())
+        });
+        let written = crowd.map(Crowd::finish).unwrap_or_default();
+        for (path, entry) in written.into_iter().flatten() {
+            index.set(path.as_bstr(), entry?);
+        }
         result
     }
 
@@ -556,20 +655,23 @@ impl Git {
                 changed.push((path, 'A'));
                 continue;
             }
-            if entry.stat.mtime.secs < index.time && self.looks_same(path.as_bstr(), entry) {
+            if self.is_old(entry, index) && self.looks_same(path.as_bstr(), entry) {
                 continue;
             }
+            // The state is taken first, as in `add_file`.
+            let place = self.path_of(path.as_bstr())?;
+            let found = gix::index::fs::Metadata::from_path_no_follow(&place);
             if self.is_changed(path.as_bstr(), entry, index)? {
                 let is_there = self.is_there(path.as_bstr());
                 changed.push((path, if is_there { 'M' } else { 'D' }));
                 continue;
             }
-            let place = self.path_of(path.as_bstr())?;
             if entry.mode != MODULE
-                && let Ok(found) = gix::index::fs::Metadata::from_path_no_follow(&place)
+                && let Ok(found) = found
                 && let Some(entry) = index.files.get_mut(&path).and_then(|all| all.first_mut())
             {
                 entry.stat = Stat::from_fs(&found).unwrap_or_default();
+                entry.is_new = true;
             }
         }
         Ok(changed)

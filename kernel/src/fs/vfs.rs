@@ -40,7 +40,7 @@ use super::{
     memfs::MemFs,
     node::{
         BlockDevice, DeviceKind, DirectoryEntry, FsResult, Ino, NAME_MAX, NewContent, NewNode,
-        NewTimes, NodeInfo, NodeKind, SoundDevice, VfsError, VolumeStats, buffer,
+        NewTimes, NodeInfo, NodeKind, NodeRights, SoundDevice, VfsError, VolumeStats, buffer,
     },
     procfs::{self, MountList},
     pty::Pty,
@@ -497,6 +497,13 @@ impl Volume {
         volume!(self, share fs => fs.info(ino), procfs::info(ino))
     }
 
+    fn rights(&self, ino: Ino) -> FsResult<NodeRights> {
+        match self {
+            Self::Ext2(fs) => fs.rights(ino),
+            _ => self.info(ino).map(|info| info.rights()),
+        }
+    }
+
     fn lookup(&self, directory: Ino, name: &str) -> FsResult<Option<Ino>> {
         volume!(self, share fs => fs.lookup(directory, name), procfs::lookup(directory, name))
     }
@@ -943,18 +950,18 @@ impl Vfs {
         let mut reach = self.reach(&fences, here)?;
         let mut rest = Names::new(at.path);
         // What is known already about the directory.
-        let mut here_info = None;
+        let mut here_rights = None;
         let mut wants_dir = must_be_directory(at.path);
         let mut links = 0;
         while let Some(name) = rest.next() {
             if !reach.is_visible() {
                 return Err(VfsError::NotFound);
             }
-            let info = here_info.take().map_or_else(|| self.info(here), Ok)?;
-            if !info.is_dir() {
+            let rights = here_rights.take().map_or_else(|| self.rights(here), Ok)?;
+            if rights.kind != NodeKind::Directory {
                 return Err(VfsError::NotDirectory);
             }
-            if !info.metadata.can_access(user, Access::Execute) {
+            if !rights.metadata.can_access(user, Access::Execute) {
                 return Err(VfsError::PermissionDenied);
             }
             if name == ".." {
@@ -968,19 +975,27 @@ impl Vfs {
                 return Err(VfsError::NameTooLong);
             }
             let is_last = rest.is_empty();
-            let child = self.child(&fences, here, &name)?;
-            let found_reach = self.reach_in(&fences, (here, reach), &name, child)?;
-            let node = child.map(|child| child.node);
+            let (node, found_reach) = if fences.is_empty() {
+                let found = self.lookup(here, &name)?;
+                (found.map(|node| self.mounted_on(node)), reach)
+            } else {
+                let child = self.child(&fences, here, &name)?;
+                let reach = self.reach_in(&fences, (here, reach), &name, child)?;
+                (child.map(|child| child.node), reach)
+            };
             if !found_reach.is_visible() {
                 return Err(VfsError::NotFound);
             }
-            let info = match node {
-                Some(node) => Some(self.info(node)?),
+            // The rest only matters at the end.
+            let mut info = None;
+            let rights = match node {
+                Some(node) if is_last => Some(info.insert(self.info(node)?).rights()),
+                Some(node) => Some(self.rights(node)?),
                 None if is_last => None,
                 None => return Err(VfsError::NotFound),
             };
-            if let (Some(node), Some(info)) = (node, info)
-                && info.kind == NodeKind::Symlink
+            if let (Some(node), Some(rights)) = (node, rights)
+                && rights.kind == NodeKind::Symlink
                 && (!is_last || follow_last)
             {
                 links += 1;
@@ -1025,7 +1040,7 @@ impl Vfs {
                 });
             }
             here = node.ok_or(VfsError::NotFound)?;
-            here_info = info;
+            here_rights = rights;
             reach = found_reach;
         }
         if !reach.is_visible() {

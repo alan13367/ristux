@@ -148,53 +148,60 @@ pub fn add(words: &[String]) -> Result {
         words.has("dry-run") || words.has("verbose"),
     );
     let mut is_wrong = !ignored.is_empty();
-    for path in paths {
-        let path: BString = path.trim_end_with(|end| end == '/').into();
-        if !git.is_there(path.as_bstr()) {
-            if words.state("all") == Some(false) || words.has("ignore-removal") {
+    let mut known_directory = BString::default();
+    git.keep_many(|| {
+        for path in paths {
+            let path: BString = path.trim_end_with(|end| end == '/').into();
+            if git
+                .stat_behind(path.as_bstr(), &mut known_directory)
+                .is_none()
+            {
+                if words.state("all") == Some(false) || words.has("ignore-removal") {
+                    continue;
+                }
+                if says {
+                    println!("remove '{path}'");
+                }
+                index.files.remove(&path);
                 continue;
             }
+            if words.has("intent-to-add") {
+                if !index.has(path.as_bstr()) {
+                    let mode = git.mode_of_file(path.as_bstr()).unwrap_or(0o100644);
+                    let id = ObjectId::empty_blob(git.repo.object_hash());
+                    let entry = Entry {
+                        is_intent: true,
+                        ..Entry::new(mode, id)
+                    };
+                    index.set(path.as_bstr(), entry);
+                }
+                continue;
+            }
+            if is_dry {
+                println!("add '{path}'");
+                continue;
+            }
+            let known = index.files.get(&path).and_then(|all| all.first()).cloned();
+            let entry = match git.add_file(path.as_bstr(), known.as_ref()) {
+                Ok(entry) => entry,
+                Err(why) if words.has("ignore-errors") => {
+                    why.report();
+                    is_wrong = true;
+                    continue;
+                }
+                Err(why) => return Err(why),
+            };
+            if entry.mode == MODULE && known.is_none() {
+                eprintln!("warning: adding embedded git repository: {path}");
+                git.hint("addEmbeddedRepo", &embedded(path.as_bstr()));
+            }
+            index.set(path.as_bstr(), entry);
             if says {
-                println!("remove '{path}'");
+                println!("add '{path}'");
             }
-            index.files.remove(&path);
-            continue;
         }
-        if words.has("intent-to-add") {
-            if !index.has(path.as_bstr()) {
-                let mode = git.mode_of_file(path.as_bstr()).unwrap_or(0o100644);
-                let id = ObjectId::empty_blob(git.repo.object_hash());
-                let entry = Entry {
-                    is_intent: true,
-                    ..Entry::new(mode, id)
-                };
-                index.set(path.as_bstr(), entry);
-            }
-            continue;
-        }
-        if is_dry {
-            println!("add '{path}'");
-            continue;
-        }
-        let known = index.files.get(&path).and_then(|all| all.first()).cloned();
-        let entry = match git.add_file(path.as_bstr(), known.as_ref()) {
-            Ok(entry) => entry,
-            Err(why) if words.has("ignore-errors") => {
-                why.report();
-                is_wrong = true;
-                continue;
-            }
-            Err(why) => return Err(why),
-        };
-        if entry.mode == MODULE && known.is_none() {
-            eprintln!("warning: adding embedded git repository: {path}");
-            git.hint("addEmbeddedRepo", &embedded(path.as_bstr()));
-        }
-        index.set(path.as_bstr(), entry);
-        if says {
-            println!("add '{path}'");
-        }
-    }
+        Ok(())
+    })?;
     if let Some(mode) = mode
         && !is_dry
     {

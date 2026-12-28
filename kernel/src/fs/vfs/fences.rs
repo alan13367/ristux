@@ -147,7 +147,7 @@ impl<'a> Fences<'a> {
         self.list.into_iter().flatten()
     }
 
-    fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.list[0].is_none()
     }
 

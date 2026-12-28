@@ -351,6 +351,21 @@ fn contents(checks: &mut Checks) {
     checks.is("read after growing", sys::pread64(fd, &mut bytes, 0), 8);
     checks.that("the new part is zero", &bytes == b"0123\0\0\0\0");
     checks.is("read at the end", sys::pread64(fd, &mut bytes, 8), 0);
+    // The kernel does not clear what it reads into, so nothing of that may come out.
+    let mut large = vec![b'x'; CHUNK];
+    let is_rest_same = |large: &[u8]| large[8..].iter().all(|byte| *byte == b'x');
+    checks.is("read with much room", sys::pread64(fd, &mut large, 0), 8);
+    checks.that("the rest stays", is_rest_same(&large));
+    checks.is("read from the position", seek(fd, 0, SET), 0);
+    checks.is("the same with read", sys::read(fd, &mut large), 8);
+    checks.that("the rest stays again", is_rest_same(&large));
+    checks.is("read at the end with much room", sys::read(fd, &mut large), 0);
+    checks.that("nothing comes", is_rest_same(&large));
+    checks.is("a large hole", sys::ftruncate(fd, CHUNK as i64), 0);
+    let count = sys::pread64(fd, &mut large, 0);
+    checks.is("read it", count, CHUNK as isize);
+    checks.that("it is zero", large[8..].iter().all(|byte| *byte == 0));
+    checks.is("shrink again", sys::ftruncate(fd, 8), 0);
     checks.is("negative size", sys::ftruncate(fd, -1), EINVAL);
     checks.is("negative position", seek(fd, -1, SET), EINVAL);
     checks.is("seek from the end", seek(fd, -3, END), 5);
@@ -553,8 +568,17 @@ fn large_directory(checks: &mut Checks) {
     checks.is("the second is there", try_open(&name(2), RDONLY), 0);
     checks.is("a name that never was", try_open("large/never", RDONLY), ENOENT);
 
+    // The kernel tells most names apart by their first and last bytes.
+    let alike = |index: usize| format!("large/the-same-{index}-the-same");
+    let make = |index: usize| create(&alike(index), index.to_string().as_bytes());
+    let has_own = |index: usize| read_all(&alike(index)) == index.to_string().as_bytes();
+    checks.is("make names with the same ends", count(&make, 20), 150);
+    checks.is("each is its own", count(&has_own, 20), 150);
+    checks.is("one goes", one(sys::unlink, &alike(40)), 0);
+    checks.is("only that one", count(&has_own, 20), 149);
+
     let names = list("large");
-    checks.is("list", names.len() as isize, all + 1);
+    checks.is("list", names.len() as isize, all + 1 + 149);
     for (name, _) in &names {
         one(sys::unlink, &format!("large/{name}"));
     }

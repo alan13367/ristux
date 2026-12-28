@@ -564,8 +564,8 @@ pub fn restore_conflict(git: &Git, index: &mut Index, path: &BStr) -> Result {
         7,
         &mut out,
     );
-    let place = git.make_place(path)?;
-    git.put(&place, &out, ours.mode)
+    let place = git.make_place(path, &mut BString::default())?;
+    crate::files::put(&place, &out, ours.mode).map(drop)
 }
 
 pub const KNOWN: Known = Known {

@@ -267,6 +267,11 @@ case "$SCENARIO" in
     COMMANDS=("command_check /usr/share/testdata/commands/*.txt" "__expect  passed, " "__prompt")
     EXPECTS=("^command_check: [0-9]* passed, 0 failed$")
     ;;
+  git)
+    # Many files at once, and files that change right after `git` has read them.
+    COMMANDS=("git_check" "__expect git.sh: " "__prompt")
+    EXPECTS=("^git.sh: [0-9]* passed, 0 failed$")
+    ;;
   python)
     # Python, which is the only program of the image that was made for Linux.
     COMMANDS=("python_check" "__expect python.py: " "__prompt")

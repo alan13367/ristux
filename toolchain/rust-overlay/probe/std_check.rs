@@ -29,6 +29,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+mod bytes_check;
+
 /// The part of the C library that `std` does not use.
 mod c {
     use super::*;
@@ -327,6 +329,10 @@ fn free_memory() -> u64 {
 }
 
 fn check_memory(checks: &mut Checks) {
+    let [mut area, mut source, mut expected] = [(); 3].map(|()| vec![0; bytes_check::ROOM]);
+    let result = bytes_check::check(&mut area, &mut source, &mut expected);
+    checks.that("copying, filling, and comparing memory", result == Ok(()));
+
     // Blocks of all sizes keep what is in them, and do not overlap.
     let mut blocks = Vec::new();
     let mut seed = 1u32;
