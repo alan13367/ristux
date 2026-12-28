@@ -94,9 +94,7 @@ matters to some.
 In this order, because each part makes the next one easier to trust:
 
 1. **Reliability.** 24 hours under load on the target, with parallel builds and network transfers, without a
-   panic, a leak, or an error in the file system. Nobody should get Ristux before that. Also scenarios that run
-   by themselves: GitHub runs the unit tests and Clippy for every change, but builds and starts the system only
-   for pull requests, because that takes long. `scripts/check_all.sh` runs by hand.
+   panic, a leak, or an error in the file system. Nobody should get Ristux before that.
 2. **The rest of the target.** Hear the sound, use Gigabit and the second network card, and install Ristux when
    the owner wants it.
 3. **Faster Wi-Fi.** 802.11n and ac: most people have no cable, and 54 Mbit/s is what they notice first.

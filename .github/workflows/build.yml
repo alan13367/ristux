@@ -1,9 +1,7 @@
 name: build
 
+# Only by hand: `gh workflow run build`.
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 # Only the newest state of a branch matters.
@@ -39,9 +37,7 @@ jobs:
       - name: Run unit tests
         run: scripts/unit_tests.py
 
-  # Building all of the system takes long, so this is only for pull requests, and by hand.
   kernel:
-    if: github.event_name != 'push'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

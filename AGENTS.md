@@ -85,7 +85,8 @@ scripts/lint.sh                        # Clippy, for mistakes; its first lines s
 
 The kernel has no `cargo test`. The scenarios type into a virtual machine and look for lines in its serial log
 (`build/checks/` with `check_all.sh`). They use a stricter kernel (`KERNEL_PROFILE=checked`), which stops when a
-number wraps around. GitHub runs the unit tests and Clippy. Run those of what you have changed:
+number wraps around. Nothing runs by itself: the workflow on GitHub starts only by hand, and only when
+the user asks for it. Run those of what you have changed:
 
 | Changed | Scenarios and other tests |
 | --- | --- |
