@@ -26,7 +26,7 @@ use ristux_shell::{
     complain,
     parts::{choices, entry, fact, group, problem, setting, split},
     start,
-    status::{self, Volume},
+    status::{self, Output, Volume},
 };
 use ristux_toolkit::{
     Align, Element, Length, Program, button, column,
@@ -190,6 +190,7 @@ struct Preferences {
     typed: String,
     shortcuts: shortcuts::Shortcuts,
     volume: Option<Volume>,
+    outputs: Vec<Output>,
     computer: Computer,
     sizes: sizes::Sizes,
     wifi: wifi::Wifi,
@@ -267,6 +268,7 @@ impl Preferences {
             typed: String::new(),
             shortcuts: shortcuts::Shortcuts::default(),
             volume: Volume::read(),
+            outputs: Output::all(),
             computer,
             sizes: sizes::Sizes::default(),
             wifi,
@@ -630,10 +632,26 @@ impl Preferences {
                 .width(Length::Fixed(48))
                 .along(Align::End),
         ]);
-        group([
+        let volume = group([
             setting(tr!("Sound"), "", switch(!volume.is_muted, Message::Mute)),
             setting(tr!("Volume"), "", level.gap(8)),
-        ])
+        ]);
+        if self.outputs.len() < 2 {
+            return volume;
+        }
+        let chosen = self.desktop.sound_output.as_deref();
+        let entry = |name: &str, value: &str, is_chosen: bool| {
+            let sign = is_chosen.then(|| icon("check", 18).paint(Paint::Accent));
+            row([text(name).wide()].into_iter().chain(sign))
+                .wide()
+                .padding(10, 16)
+                .on_click(Message::Set("sound", "output", value.into()))
+        };
+        let automatic = entry(tr!("Automatic"), "", chosen.is_none());
+        let outputs = self.outputs.iter();
+        let outputs = outputs.map(|it| entry(&it.name, &it.name, chosen == Some(&*it.name)));
+        let outputs = group([automatic].into_iter().chain(outputs));
+        column([volume, title(tr!("Played by")), outputs]).gap(16)
     }
 
     fn about(&self) -> Element<Message> {
@@ -722,6 +740,7 @@ impl Program for Preferences {
             Message::Show(page) => {
                 self.page = page;
                 self.volume = Volume::read();
+                self.outputs = Output::all();
                 self.computer.show(page);
                 if page == Page::Wifi {
                     self.wifi.show();

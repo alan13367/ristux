@@ -543,6 +543,8 @@ Unlisted syscall numbers return `-ENOSYS`.
   - The mixer has `SOUND_MIXER_VOLUME`, which is also `PCM`, and `RECLEV` with 0 to 100 for the left
     side and for the right side in the second byte, `DEVMASK` and its relatives, and
     `SOUND_MIXER_INFO`. `SOUND_MIXER_MUTE` has a bit for playing and one for recording.
+  - `SOUND_MIXER_PRIVATE1` is our own: writing 1 makes the card the usual one for playing, and 0 lets the kernel
+    choose again. What plays without a chosen card goes on there.
 
 ## `/proc`
 

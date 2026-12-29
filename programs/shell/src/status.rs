@@ -145,9 +145,15 @@ const READ: u32 = 0x8004_4d00;
 const WRITE: u32 = 0xc004_4d00;
 const LEVEL: u32 = 0;
 const MUTE: u32 = 28;
+/// Whether this card is the usual one, whatever the kernel finds best
+const CHOSEN: u32 = 111;
 
 fn ask(request: u32, value: u32) -> Option<u32> {
-    let mixer = File::open("/dev/mixer").ok()?;
+    ask_of("/dev/mixer", request, value)
+}
+
+fn ask_of(mixer: &str, request: u32, value: u32) -> Option<u32> {
+    let mixer = File::open(mixer).ok()?;
     let mut value = value;
     // SAFETY: these requests read and write one number.
     let result = unsafe { libc::ioctl(mixer.as_raw_fd(), request as _, &raw mut value) };
@@ -179,6 +185,48 @@ impl Volume {
             ..0.01 => "volume",
             ..0.5 => "volume-1",
             _ => "volume-2",
+        }
+    }
+}
+
+/// Something that plays sound.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Output {
+    number: usize,
+    pub name: String,
+    /// What does not choose a card is heard here.
+    pub is_usual: bool,
+}
+
+impl Output {
+    pub fn all() -> Vec<Self> {
+        Self::parse(&fs::read_to_string("/proc/devices.txt").unwrap_or_default())
+    }
+
+    fn parse(text: &str) -> Vec<Self> {
+        let parse = |line: &str| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let ["sound", number, _, playing, _, state, name] = fields[..] else {
+                return None;
+            };
+            let output = Self {
+                number: number.parse().ok()?,
+                name: name.into(),
+                is_usual: state == "usual",
+            };
+            (playing != "0").then_some(output)
+        };
+        text.lines().filter_map(parse).collect()
+    }
+
+    /// Leads all sound to the one with this name, or lets the kernel choose. Does nothing while it is not there.
+    pub fn choose(name: Option<&str>) {
+        for output in Self::all() {
+            let wanted = u32::from(name == Some(&*output.name));
+            let mixer = format!("/dev/mixer{}", output.number);
+            if ask_of(&mixer, READ | CHOSEN, 0).is_some_and(|now| now != wanted) {
+                ask_of(&mixer, WRITE | CHOSEN, wanted);
+            }
         }
     }
 }
@@ -337,6 +385,15 @@ pub fn facts() -> Vec<(&'static str, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outputs() {
+        let text = "sound\t0\tusb-audio\t48000\t48000\t\tHeadset\npci\t1\n\
+                    sound\t1\thda\t48000\t0\tusual\tHDMI\nsound\t2\thda\t0\t48000\t\tMicrophone\n";
+        let all = Output::parse(text);
+        let all: Vec<_> = all.iter().map(|it| (it.number, &*it.name, it.is_usual)).collect();
+        assert_eq!(all, [(0, "Headset", false), (1, "HDMI", true)]);
+    }
 
     #[test]
     fn months_start_on_the_right_day() {

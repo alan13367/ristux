@@ -66,7 +66,7 @@ before you change it:
 | `terminal/`, `keyboard/`, `fat/`, `foreign/`, `monitor/`, `partitions/`, `wireless/` | `no_std` crates that the kernel shares with programs |
 | `programs/` | Shell, commands, services, desktop, installer |
 | `userland/` | `init`, system tools, the linker, and the `*_check` programs, for `x86_64-unknown-none` |
-| `toolchain/` | Changes to `std`, `libc`, and Cargo, and `ports/` |
+| `toolchain/` | Changes to `std`, `libc`, Cargo, and a crate for Matroska files, and `ports/` |
 | `rootfs/` | Files of the image; `manifest.txt` lists them, and `testdata/` has scripts for checks |
 | `tools/` | Builders of images, which run on the host |
 
@@ -104,7 +104,7 @@ the user asks for it. Run those of what you have changed:
 | How programs start, or talk to terminals | `system`, `yawl`, `python`, `sandboxes` |
 | Interrupts, `hardware_errors.rs`, entry code | `hardware`, and `processes` with `BOOT_OPTIONS=pti=on` |
 | USB, input | `usb`, `input`, `sticks`, `adapter` |
-| Sound, urgent threads | `sound`, `music` |
+| Sound, urgent threads | `sound`, `hdmi`, `music` |
 | `drivers/gpu/`, `syscall/linux/gpu.rs`, `programs/gpu`, `programs/video` | `unit_tests.py gpu video`, `gpu_check`, `paint_check`, `video_check`, and `graphics_check USER` on a computer with an Intel N-series processor; QEMU has no such GPU |
 | Console, screen, power | `terminals`, `screen`, `display`, `sizes`, `poweroff-button` |
 | Encryption, `aes.rs`, `unlock`, `programs/luks` | `encryption`, `damage`, `scripts/check_install.py uefi-encrypted` |

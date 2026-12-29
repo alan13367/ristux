@@ -93,6 +93,9 @@ pub const TEMPLATE: &str = "\
 
 [lock]
 # minutes = 15            # without anybody there, or 0 for never
+
+[sound]
+# output = \"HDMI\"         # the card for everything, as in `aplay -l`, instead of the best
 ";
 
 /// For all users, below what each of them wants.
@@ -200,6 +203,8 @@ pub struct Desktop {
     pub is_quiet: bool,
     /// How long nobody does anything before the screen locks, or 0.
     pub lock_minutes: u32,
+    /// The name of the sound card for everything, or none for the best.
+    pub sound_output: Option<String>,
     pub problems: Vec<Problem>,
 }
 
@@ -240,6 +245,7 @@ impl Default for Desktop {
             terminal_text_size: 15.0,
             is_quiet: false,
             lock_minutes: 15,
+            sound_output: None,
             problems: Vec::new(),
         }
     }
@@ -437,6 +443,10 @@ impl Desktop {
                 }
                 ("messages", "quiet") => put(&mut self.is_quiet, is_on(value)),
                 ("lock", "minutes") => put(&mut self.lock_minutes, between(value, 0, 1440)),
+                ("sound", "output") => {
+                    self.sound_output = (!value.is_empty()).then(|| value.into());
+                    true
+                }
                 _ => {
                     self.problems.push(Problem {
                         line,
@@ -510,7 +520,7 @@ mod tests {
             .filter(|line| line.starts_with('[') || line.contains(" = "));
         let mut lines: Vec<&str> = lines.collect();
         lines.retain(|line| {
-            !["size", "picture", "layout", "name", "super", "font"]
+            !["size", "picture", "layout", "name", "super", "font", "output"]
                 .iter()
                 .any(|it| line.starts_with(it))
         });

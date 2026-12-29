@@ -62,7 +62,7 @@ What QEMU has is tested there. These have also run on a real computer, the
 cards, Wi-Fi, USB keyboards and mice with wireless receivers, USB audio, the framebuffer, other sizes of
 the screen, restart, and the variables of UEFI.
 
-Missing: Bluetooth (firmware), Wi-Fi with other chips, sound over HDMI, several monitors, DisplayPort, and
+Missing: Bluetooth (firmware), Wi-Fi with other chips, sound over DisplayPort, several monitors, DisplayPort, and
 other sizes with other graphics chips (all need more drivers for them), touchpads on I2C, battery, lid, and
 suspend (all need an interpreter for the programs in the ACPI tables), cameras, printers, gamepads, and
 disks with sectors of 4 KiB.
@@ -218,11 +218,20 @@ and one that was unplugged `ENODEV`, unless they did not choose a card: then the
 another one. The members of the group `audio` can play and record.
 
 HD Audio chips describe themselves as a graph of converters, mixers, and jacks. The driver finds
-the ways through it, so it has no list of products either. Not done: digital outputs, more than
+the ways through it, so it has no list of products either. Not done: S/PDIF, more than
 two channels, and chips that need secret settings of the maker of the computer.
 
+**Sound over HDMI** needs two drivers. The codec is a part of the graphics chip and only answers when
+`screens/intel/sound.rs` has given it power and a clock. The same file opens the way into the picture and says
+which port has a monitor with sound, and `hda/monitor.rs` leads the stream there and describes it to the monitor.
+The codec goes on with silence between two sounds, because TVs need a moment for each start. With
+`hdmi=stand-in`, a codec made of software takes the place of the real one: it lets sound through only when it
+was told everything. It is for tests, and works with every controller for HD Audio.
+
 The commands are those of Linux: `aplay`, `arecord`, `amixer`, and `speaker-test`. The output is chosen
-without asking: a headphone jack that is plugged in, then USB, then speakers.
+without asking: a headphone jack that is plugged in, then a TV, then USB, then speakers, then a smaller monitor
+with sound. The settings of the desktop can choose another one (`[sound]` in `desktop.conf`), which the panel
+tells the kernel. What plays moves along.
 
 ## Sizes of the screen
 
@@ -291,6 +300,7 @@ The scenarios for `scripts/quick_fixture.sh`:
 | `usb`, `input` | Keyboards and mice behind hubs, and the devices of old PCs |
 | `sticks`, `adapter` | Pulls disks out while they are written, and has no network but a USB adapter |
 | `wifi` | The chip that the kernel plays |
+| `hdmi` | Plays through a stand-in for the codec of a graphics chip, which is silent after any mistake |
 | `sound` | Plays on three cards. `scripts/check_tone.py` finds gaps of a few samples in what QEMU has heard |
 | `display` | Shows pictures of programs. `display_check speed` measures how evenly they come |
 | `screen`, `sizes`, `poweroff-button` | Compares a picture of the screen with the font, changes its size, and presses the button |

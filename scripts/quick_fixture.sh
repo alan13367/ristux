@@ -657,6 +657,28 @@ case "$SCENARIO" in
       "^176444$"
     )
     ;;
+  hdmi)
+    # Sound for a TV. The stand-in for the codec of a graphics chip lets it through only when it was told all
+    # that a TV has to know, and then check_tone.py hears it. The rest needs the target.
+    BOOT_OPTIONS="hdmi=stand-in ${BOOT_OPTIONS:-}"
+    COMMANDS=(
+      "aplay -l"
+      "for card in 0 1; do amixer -q -c \$card sset Master 100%; done"
+      "grep '^sound' /proc/devices.txt | cut -f 2,6,7 | tr '[:cntrl:]' ' '; echo"
+      "speaker-test -t sine -f 1000 -l 1 > /tmp/a; echo first ended"
+      "__expect first ended"
+      "__prompt"
+      "speaker-test -D hw:1 -t sine -f 1000 -l 1 > /tmp/a; echo second ended"
+      "__expect second ended"
+      "__prompt"
+    )
+    EXPECTS=(
+      "Sound for \"stand-in\" at port 2"
+      "Sound card 0: QEMU 0012, plays 48000 Hz, records nothing"
+      "Sound card 1: HDMI, plays 48000 Hz, records nothing"
+      "0  QEMU 0012 1 usual HDMI"
+    )
+    ;;
   load)
     # Many programs at once that use the processor, files, memory, and the network. Set the seconds with
     # RISTUX_LOAD_SECONDS; an hour or more finds what grows slowly.
@@ -2536,7 +2558,7 @@ if [[ "$SCENARIO" == adapter ]]; then
   )
 fi
 
-if [[ "$SCENARIO" == music ]]; then
+if [[ "$SCENARIO" == music || "$SCENARIO" == hdmi ]]; then
   SCRATCH="$(mktemp -d)"
   trap 'rm -rf "$SCRATCH"' EXIT
   QEMU_ARGS+=(
@@ -2677,6 +2699,10 @@ fi
 
 run_machine "$SERIAL_LOG" "${COMMANDS[@]}"
 check_log "$SERIAL_LOG" "${EXPECTS[@]}"
+
+if [[ "$SCENARIO" == hdmi ]]; then
+  scripts/check_tone.py "$SCRATCH/music.wav" 1000 6 --runs
+fi
 
 if [[ "$SCENARIO" == music ]]; then
   # The file once, and then two in the window, with a break in between.

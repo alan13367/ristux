@@ -7,13 +7,14 @@
 
 mod cold;
 pub mod flips;
+mod sound;
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::{hint, ptr};
 
 use ristux_monitor::{Edid, Mode, about_picture, about_ultra_hd, intel};
 
-use super::Chip;
+use super::{Chip, Sink};
 use flips::Flip;
 use crate::{
     arch::x86_64::tsc,
@@ -32,6 +33,8 @@ pub const VENDOR: u16 = 0x8086;
 pub const DEVICES: &[u16] = &[0x46d0, 0x46d1, 0x46d2, 0x46d3, 0x46d4];
 
 const REGISTERS_SIZE: usize = 0x20_0000;
+/// The clock that everything in the engine is made of, in kHz.
+const REFERENCE: u32 = 38_400;
 /// Where the table is that tells the engine which frames its addresses mean.
 const TABLE: usize = 0x80_0000;
 /// The firmware has its picture at the start, so this is far behind it.
@@ -161,6 +164,8 @@ struct Intel {
     len: usize,
     /// Memory of programs that it can read, sorted by address.
     mapped: Vec<flips::Mapped>,
+    /// Somebody wants to play sound on the monitor.
+    has_sound: bool,
 }
 
 impl Registers {
@@ -348,6 +353,7 @@ impl Intel {
             memory: memory.map_err(|_| "there is no address left")?,
             len: 0,
             mapped: Vec::new(),
+            has_sound: false,
         })
     }
 
@@ -532,29 +538,33 @@ impl Intel {
     }
 
     /// Makes the engine itself fast enough. It takes two pixels at a time. Nothing may be shown.
-    fn speed_up(&self, pixels: u32) -> Result<(), &'static str> {
-        const REFERENCE: u32 = 38_400;
-        const NO_PIPE: u32 = 7 << 19;
-        const CLOCK: u32 = 7;
-        const PREPARE: u32 = 3;
+    fn core_clock(&self) -> u32 {
         let registers = &self.registers;
         let ratio = registers.read(CORE_PLL) & 0xff;
         // The clock is half of that of the PLL, divided once more by 1, 1.5, 2, or 4. Without a
         // ratio there is none.
         let divided = REFERENCE * ratio / 2;
-        let now = match registers.read(CORE_CLOCK) >> 22 & 3 {
+        match registers.read(CORE_CLOCK) >> 22 & 3 {
             0 => divided,
             1 => divided * 2 / 3,
             2 => divided / 2,
             _ => divided / 4,
-        };
-        if now >= pixels.div_ceil(2) {
+        }
+    }
+
+    fn speed_up(&self, pixels: u32) -> Result<(), &'static str> {
+        const NO_PIPE: u32 = 7 << 19;
+        const CLOCK: u32 = 7;
+        const PREPARE: u32 = 3;
+        let registers = &self.registers;
+        let wanted = pixels.div_ceil(2).max(sound::SLOWEST_CORE);
+        if self.core_clock() >= wanted {
             return Ok(());
         }
         // With the voltage that each needs
         let (ratio, voltage) = [(16, 0), (29, 2), (34, 3)]
             .into_iter()
-            .find(|(ratio, _)| REFERENCE * ratio / 2 >= pixels.div_ceil(2))
+            .find(|(ratio, _)| REFERENCE * ratio / 2 >= wanted)
             .ok_or("the engine is too slow for it")?;
         let is_ready = sched::poll_until(3, || {
             self.ask_power(CLOCK, PREPARE)
@@ -572,6 +582,9 @@ impl Intel {
         // The time of a microsecond, in halves of a megahertz
         registers.write(CORE_CLOCK, NO_PIPE | (clock - 1000 + 250) / 500);
         self.ask_power(CLOCK, voltage)?;
+        if self.has_sound {
+            self.tell_time();
+        }
         if is_off && is_on {
             Ok(())
         } else {
@@ -812,12 +825,19 @@ impl Intel {
     fn set(&mut self, shown: &Shown, monitor: &Edid, has_times: bool) -> Result<(), &'static str> {
         self.hide();
         if !has_times {
+            self.stop_sound();
             self.stop();
             // Monitors want a moment without a signal.
             wait_millis(50);
-            self.send_times(&shown.mode, monitor)?;
+            self.send_times(&shown.mode, monitor)
+                .inspect_err(|_| super::tell_sound(None))?;
         }
-        self.show_plane(shown)
+        self.show_plane(shown)?;
+        if !has_times && self.has_sound {
+            // Only now, so that what plays does not go to other speakers for this moment.
+            super::tell_sound(self.start_sound(&shown.mode, monitor));
+        }
+        Ok(())
     }
 
     fn show_as(
@@ -901,6 +921,16 @@ impl Chip for Intel {
         self.set(&shown, monitor, false)?;
         self.start_watch();
         Ok(())
+    }
+
+    fn wake_codec(&mut self) -> Result<(), &'static str> {
+        Self::wake_codec(self)
+    }
+
+    fn open_sound(&mut self, monitor: &Edid) -> Option<Sink> {
+        self.codec_is_found();
+        self.has_sound = true;
+        self.start_sound(&self.shown.mode, monitor)
     }
 
     fn flip(&mut self, framebuffer: &Framebuffer, areas: &[Area]) -> Option<Flip> {

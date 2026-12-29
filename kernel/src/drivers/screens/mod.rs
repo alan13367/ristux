@@ -21,7 +21,10 @@ use crate::{
         self,
         picture::{Area, Framebuffer},
     },
-    sync::mutex::{Mutex, Rank},
+    sync::{
+        mutex::{Mutex, Rank},
+        spinlock::SpinLock,
+    },
 };
 
 pub use bochs::{DEVICE as BOCHS_DEVICE, VENDOR as BOCHS_VENDOR, start as start_bochs};
@@ -44,6 +47,14 @@ trait Chip: Send {
     fn can_flip(&self) -> bool {
         false
     }
+    /// Wakes the codec in the chip, so that the controller for sound finds it.
+    fn wake_codec(&mut self) -> Result<(), &'static str> {
+        Err("this chip has no sound")
+    }
+    /// From now on, the monitor gets sound with each picture, if it can play it.
+    fn open_sound(&mut self, _: &Edid) -> Option<Sink> {
+        None
+    }
     /// Whether a cable was plugged in, or a monitor turned on, since the last time.
     fn has_changed(&mut self) -> bool;
 }
@@ -55,6 +66,20 @@ struct Screen {
     modes: Vec<Mode>,
     now: Mode,
 }
+
+/// A monitor that plays sound.
+#[derive(Clone)]
+pub struct Sink {
+    /// The port that it is at, counted from 0
+    pub port: usize,
+    pub name: String,
+    /// More likely a TV, which has speakers, than a monitor
+    pub is_large: bool,
+}
+
+/// The monitor that plays sound now, and how often that has changed. The driver for sound reads it, which
+/// may not wait for the screen.
+static SINK: SpinLock<(u32, Option<Sink>)> = SpinLock::new((0, None));
 
 static SCREEN: Mutex<Option<Screen>> = Mutex::new(Rank::Screen, None);
 static HAS_SCREEN: AtomicBool = AtomicBool::new(false);
@@ -159,6 +184,49 @@ impl Screen {
         crate::tty::resize();
         crate::println!("Screen: {}x{} at {} Hz.", width, height, rate);
         Ok(())
+    }
+}
+
+fn tell_sound(sink: Option<Sink>) {
+    {
+        let mut now = SINK.lock();
+        *now = (now.0.wrapping_add(1), sink);
+    }
+    crate::sound::wake();
+}
+
+/// The monitor that plays sound, and a number that is another one after each change.
+pub fn sink() -> (u32, Option<Sink>) {
+    SINK.lock().clone()
+}
+
+/// Wakes the codec of the graphics chip, before the controller for sound looks for codecs. Returns whether
+/// there is one.
+pub fn wake_codec() -> bool {
+    if !HAS_SCREEN.load(Ordering::Acquire) {
+        return false;
+    }
+    let mut screen = SCREEN.lock();
+    let result = screen.as_mut().map(|screen| screen.chip.wake_codec());
+    result.is_some_and(|result| {
+        result.inspect_err(|error| crate::println!("Screen: no sound: {}.", error)).is_ok()
+    })
+}
+
+/// For tests: as if there was a TV with sound.
+pub fn pretend_sound(port: usize) {
+    tell_sound(Some(Sink {
+        port,
+        name: String::from("stand-in"),
+        is_large: true,
+    }));
+}
+
+/// The controller has found the codec, so the monitor gets sound from now on.
+pub fn open_sound() {
+    let mut screen = SCREEN.lock();
+    if let Some(Screen { chip, monitor, .. }) = screen.as_mut() {
+        tell_sound(chip.open_sound(monitor));
     }
 }
 

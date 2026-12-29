@@ -87,7 +87,7 @@ impl PciDevice {
         write_config(self.bus, self.slot, self.func, offset, value);
     }
 
-    fn write32(&self, offset: u8, value: u32) {
+    pub fn write32(&self, offset: u8, value: u32) {
         self.write(offset, value as u16);
         self.write(offset + 2, (value >> 16) as u16);
     }

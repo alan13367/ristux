@@ -8,7 +8,8 @@ use crate::{
     memory::uaccess,
     sched,
     sound::{
-        Card, Direction, Encoding, Format, HIGHEST_RATE, LOUDEST, LOWEST_RATE, SoundFile, Stream,
+        self, Card, Direction, Encoding, Format, HIGHEST_RATE, LOUDEST, LOWEST_RATE, SoundFile,
+        Stream,
     },
     time::uptime_nanos,
 };
@@ -24,6 +25,8 @@ const PCM: u64 = 4;
 const RECORDING: u64 = 11;
 /// Bits for playing and recording, which are on if there is no sound.
 const MUTE: u64 = 28;
+/// `SOUND_MIXER_PRIVATE1`, which is free for each system: whether this card is the usual one by choice
+const CHOSEN: u64 = 111;
 
 /// How long the last sound may take in addition to its length, if a card does not go on.
 const PATIENCE_NS: u64 = 3_000_000_000;
@@ -228,6 +231,15 @@ fn mixer(sound: &Arc<SoundFile>, request: u64, argp: usize) -> Result<u64, i64> 
             }
             let bit = |direction| u32::from(card.volume(direction).1);
             bit(Direction::Playing) | bit(Direction::Recording) << 1
+        }
+        CHOSEN if has(Direction::Playing) => {
+            if is_change {
+                let is_wanted = read_number(argp)? != 0;
+                if is_wanted || card.is_chosen() {
+                    sound::choose(is_wanted.then_some(card.number));
+                }
+            }
+            card.is_chosen().into()
         }
         VOLUME | PCM | RECORDING if volumes >> what & 1 != 0 => {
             let direction = match what {

@@ -4,6 +4,9 @@
 //! describes itself as a graph of widgets: converters, mixers, selectors, and pins, which are
 //! jacks or speakers. This finds the ways through it, so no list of products is needed.
 
+mod monitor;
+mod stand_in;
+
 use alloc::{
     alloc::{alloc_zeroed, dealloc},
     boxed::Box,
@@ -20,7 +23,9 @@ use core::{
     sync::atomic::{Ordering, fence},
 };
 
-use super::{devices, pci};
+use super::{devices, pci, screens};
+use monitor::Monitor;
+use stand_in::StandIn;
 use crate::{
     arch::x86_64::tsc,
     memory::paging::{self, DeviceMemory, virt_to_phys},
@@ -48,6 +53,20 @@ const STREAM_SIZE: usize = 0x20;
 
 const OUT_OF_RESET: u32 = 1 << 0;
 const ACCEPTS_NEWS: u32 = 1 << 8;
+/// Intel's controllers have a list of further registers, and one of them is for the speed of links.
+const MORE: usize = 0x14;
+const MORE_LINKS: u32 = 2;
+const LINK_SPEEDS: usize = 0x40;
+const LINK_CONTROL: usize = 0x44;
+const LINK_SPEED: u32 = 0xf;
+const LINK_WANTED: u32 = 1 << 16;
+const LINK_IS_ON: u32 = 1 << 23;
+/// In the PCI registers of the same
+const CLOCKS: u8 = 0x48;
+const CLOCK_CAN_STOP: u32 = 1 << 6;
+/// Where the codec of Intel's graphics chips always is
+const SCREEN_ADDRESS: u32 = 2;
+
 const RESET_POSITION: u16 = 1 << 15;
 const QUEUE_RUNS: u8 = 1 << 1;
 const QUEUE_INTERRUPTS: u8 = 1 << 0;
@@ -74,6 +93,7 @@ const SET_PIN: u32 = 0x707;
 const SET_NEWS: u32 = 0x708;
 const MEASURE_PIN: u32 = 0x709;
 const GET_PIN: u32 = 0xf09;
+const GET_PIN_CONTROL: u32 = 0xf07;
 const SET_POWER_AMPLIFIER: u32 = 0x70c;
 const GET_PIN_CONFIG: u32 = 0xf1c;
 
@@ -88,6 +108,8 @@ const SOURCE_COUNT: u32 = 0x0e;
 const OUTPUT_AMPLIFIER: u32 = 0x12;
 
 const GROUP_AUDIO: u32 = 1;
+/// How the numbers of the codecs in Intel's graphics chips begin
+const INTEL_SCREENS: u32 = 0x80_8628;
 
 /// 48 kHz, 16 bits, and two channels, which every codec has (3.7.1).
 const FORMAT: u32 = 0x0011;
@@ -100,6 +122,7 @@ const RING: usize = PERIOD * PERIODS;
 
 const PLAYING_TAG: u32 = 1;
 const RECORDING_TAG: u32 = 2;
+const MONITOR_TAG: u32 = 3;
 
 /// Zeroed memory that the controller uses.
 struct Dma {
@@ -178,6 +201,39 @@ impl Registers {
     }
 }
 
+impl Registers {
+    /// Codecs on the first link begin with 6 MHz, which Linux finds too slow.
+    fn speed_up_link(self) {
+        let is_place = |at: &usize| *at != 0 && at + LINK_CONTROL + 4 <= REGISTERS_SIZE;
+        let first = Some(usize::from(self.read16(MORE))).filter(is_place);
+        let next = |at: &usize| Some(self.read32(*at) as usize & 0xffff).filter(is_place);
+        let mut all = core::iter::successors(first, next).take(16);
+        let Some(at) = all.find(|at| self.read32(*at) >> 16 & 0xfff == MORE_LINKS) else {
+            return;
+        };
+        let control = at + LINK_CONTROL;
+        let now = self.read32(control);
+        let is_settled = (now & LINK_WANTED != 0) == (now & LINK_IS_ON != 0);
+        if now & LINK_SPEED != 0 || !is_settled {
+            return;
+        }
+        let set_power = |is_on: bool| {
+            let wanted = if is_on { LINK_WANTED } else { 0 };
+            self.write32(control, self.read32(control) & !LINK_WANTED | wanted);
+            self.wait(|it| (it.read32(control) & LINK_IS_ON != 0) == is_on)
+        };
+        if set_power(false) {
+            tsc::delay_us(100);
+            let speeds = self.read32(at + LINK_SPEEDS);
+            // 24, 48, 12, 96, and 192 MHz, in this order
+            let best = [2, 3, 1, 4, 5].into_iter().find(|bit| speeds & 1 << bit != 0);
+            self.write32(control, now & !(LINK_SPEED | LINK_WANTED) | best.unwrap_or(0));
+        }
+        set_power(true);
+        tsc::delay_us(100);
+    }
+}
+
 /// The queues for commands and answers (4.4).
 struct Link {
     registers: Registers,
@@ -189,6 +245,7 @@ struct Link {
     is_dead: bool,
     /// Whether something was plugged in or out.
     has_news: bool,
+    stand_in: Option<StandIn>,
 }
 
 impl Link {
@@ -201,6 +258,7 @@ impl Link {
             next: 0,
             is_dead: false,
             has_news: false,
+            stand_in: StandIn::wanted(),
         };
         for (index, queue) in [COMMANDS, ANSWERS].into_iter().enumerate() {
             registers.write8(queue + QUEUE_CONTROL, 0);
@@ -253,6 +311,16 @@ impl Link {
     }
 
     fn ask(&mut self, codec: u32, node: u8, verb: u32, value: u32) -> u32 {
+        if codec == SCREEN_ADDRESS
+            && let Some(stand_in) = &mut self.stand_in
+        {
+            let (answer, stream) = stand_in.ask(node, verb, value);
+            if let Some(stream) = stream {
+                // The converter of a codec of QEMU
+                self.ask(0, 2, SET_STREAM, stream << 4);
+            }
+            return answer;
+        }
         if self.is_dead {
             return 0;
         }
@@ -355,6 +423,10 @@ impl Codec {
             address,
             widgets: Vec::new(),
         };
+        let vendor = codec.get(0, VENDOR);
+        if vendor >> 8 == INTEL_SCREENS {
+            monitor::show_everything(&codec);
+        }
         let (first, count) = codec.children(0);
         let is_audio = |group: &u8| codec.get(*group, GROUP_KIND) & 0xff == GROUP_AUDIO;
         let group = (first..first.saturating_add(count)).find(is_audio)?;
@@ -367,6 +439,11 @@ impl Codec {
             codec.widgets.push(widget);
         }
         Some(codec)
+    }
+
+    fn name(&self) -> String {
+        let vendor = self.get(0, VENDOR);
+        format!("{} {:04x}", maker(vendor >> 16), vendor & 0xffff)
     }
 
     fn ask(&self, node: u8, verb: u32, value: u32) -> u32 {
@@ -632,13 +709,62 @@ impl Drop for Stream {
     }
 }
 
-struct Speaker {
-    codec: Arc<Codec>,
+/// A stream that plays.
+struct Output {
     stream: Stream,
-    outputs: Vec<u8>,
     /// Frames since the start of the stream.
     written: u64,
     cleared: u64,
+}
+
+impl Output {
+    fn new(stream: Stream) -> Self {
+        Self {
+            stream,
+            written: 0,
+            cleared: 0,
+        }
+    }
+
+    fn queued(&mut self) -> usize {
+        let played = self.stream.frames();
+        // What was played must not be heard again if nothing comes after it.
+        let start = self.cleared.max(played.saturating_sub(RING as u64));
+        for frame in start..played {
+            self.stream.ring.write(frame as usize % RING, 0);
+        }
+        self.cleared = played;
+        if self.written < played {
+            // It was too late. Go on a little ahead of the controller.
+            self.written = (played / PERIOD as u64 + 2) * PERIOD as u64;
+            return 0;
+        }
+        (self.written - played) as usize
+    }
+
+    fn play(&mut self, frames: &[Frame]) {
+        for [left, right] in frames {
+            let value = u32::from(*left as u16) | u32::from(*right as u16) << 16;
+            self.stream.ring.write(self.written as usize % RING, value);
+            self.written += 1;
+        }
+        if !self.stream.is_running {
+            self.stream.start();
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stream.stop();
+        self.stream.done = 0;
+        (self.written, self.cleared) = (0, 0);
+        (0..RING).for_each(|frame| self.stream.ring.write(frame, 0));
+    }
+}
+
+struct Speaker {
+    codec: Arc<Codec>,
+    output: Output,
+    outputs: Vec<u8>,
     has_headphones: bool,
 }
 
@@ -662,10 +788,8 @@ impl Speaker {
         }
         let mut speaker = Self {
             codec: codec.clone(),
-            stream,
+            output: Output::new(stream),
             outputs: ways.iter().map(|way| way[0]).collect(),
-            written: 0,
-            cleared: 0,
             has_headphones: false,
         };
         for pin in speaker.pins() {
@@ -719,37 +843,15 @@ impl Player for Speaker {
     }
 
     fn queued(&mut self) -> usize {
-        let played = self.stream.frames();
-        // What was played must not be heard again if nothing comes after it.
-        let start = self.cleared.max(played.saturating_sub(RING as u64));
-        for frame in start..played {
-            self.stream.ring.write(frame as usize % RING, 0);
-        }
-        self.cleared = played;
-        if self.written < played {
-            // It was too late. Go on a little ahead of the controller.
-            self.written = (played / PERIOD as u64 + 2) * PERIOD as u64;
-            return 0;
-        }
-        (self.written - played) as usize
+        self.output.queued()
     }
 
     fn play(&mut self, frames: &[Frame]) {
-        for [left, right] in frames {
-            let value = u32::from(*left as u16) | u32::from(*right as u16) << 16;
-            self.stream.ring.write(self.written as usize % RING, value);
-            self.written += 1;
-        }
-        if !self.stream.is_running {
-            self.stream.start();
-        }
+        self.output.play(frames);
     }
 
     fn stop(&mut self) {
-        self.stream.stop();
-        self.stream.done = 0;
-        (self.written, self.cleared) = (0, 0);
-        (0..RING).for_each(|frame| self.stream.ring.write(frame, 0));
+        self.output.stop();
     }
 
     fn preference(&self) -> u8 {
@@ -878,6 +980,18 @@ fn start(device: &pci::PciDevice) -> Result<String, &'static str> {
     // Reset (4.3)
     registers.write32(CONTROL, 0);
     registers.wait(|it| it.read32(CONTROL) & OUT_OF_RESET == 0);
+
+    // The codec in a graphics chip only answers when that has woken it. The link is quiet meanwhile: on
+    // the target, the codec has hung for good after it had got its power while the link was running.
+    let stands_in = StandIn::wanted().is_some();
+    let has_screen = device.vendor_id == screens::INTEL_VENDOR && screens::wake_codec();
+    let clocks = has_screen.then(|| {
+        // Linux keeps this clock on during a reset.
+        let clocks = device.read32(CLOCKS);
+        device.write32(CLOCKS, clocks & !CLOCK_CAN_STOP);
+        clocks
+    });
+
     tsc::delay_us(200);
     registers.write32(CONTROL, OUT_OF_RESET);
     if !registers.wait(|it| it.read32(CONTROL) & OUT_OF_RESET != 0) {
@@ -885,8 +999,21 @@ fn start(device: &pci::PciDevice) -> Result<String, &'static str> {
     }
     // Codecs have this long to say that they are there.
     tsc::delay_us(1000);
-    let found = registers.read16(CODECS);
+    let is_awake = |it: Registers| it.read16(CODECS) & 1 << SCREEN_ADDRESS != 0;
+    if has_screen && !registers.wait(is_awake) {
+        // Linux wakes it during the reset, and Intel's manual says to do it afterwards.
+        screens::wake_codec();
+        if !registers.wait(is_awake) {
+            crate::println!("hda: the sound chip for monitors does not answer.");
+        }
+    }
+    if let Some(clocks) = clocks {
+        device.write32(CLOCKS, clocks | CLOCK_CAN_STOP);
+        registers.speed_up_link();
+    }
+    let mut found = registers.read16(CODECS);
     registers.write16(CODECS, found);
+    found |= u16::from(stands_in) << SCREEN_ADDRESS;
     registers.write32(CONTROL, OUT_OF_RESET | ACCEPTS_NEWS);
 
     let link = Link::new(registers).ok_or("there is no memory")?;
@@ -897,38 +1024,60 @@ fn start(device: &pci::PciDevice) -> Result<String, &'static str> {
         return Err("it cannot play");
     }
     let codecs = (0..15).filter(|address| found & 1 << address != 0);
-    let mut has_codec = false;
-    for codec in codecs.filter_map(|address| Codec::new(&link, address)) {
-        has_codec = true;
-        let codec = Arc::new(codec);
-        // Those for playing come after those for recording.
+    let codecs = codecs.filter_map(|address| Codec::new(&link, address));
+    let codecs: Vec<_> = codecs.map(Arc::new).collect();
+
+    let mut cards = Vec::new();
+    let mut used = 0;
+    // Those for playing come after those for recording.
+    for codec in &codecs {
         let stream = Stream::new(registers, inputs, PLAYING_TAG);
-        let player = stream.and_then(|stream| Speaker::new(&codec, stream));
+        let player = stream.and_then(|stream| Speaker::new(codec, stream));
         let recorder = (inputs > 0)
             .then(|| Stream::new(registers, 0, RECORDING_TAG))
             .flatten()
-            .and_then(|stream| Microphone::new(&codec, stream));
+            .and_then(|stream| Microphone::new(codec, stream));
         if player.is_none() && recorder.is_none() {
             continue;
         }
-        device.enable_messages(sound::wake);
-        let streams = 1 << inputs | u32::from(inputs > 0);
-        registers.write32(INTERRUPTS, 1 << 31 | 1 << 30 | streams);
-        let vendor = codec.get(0, VENDOR);
-        let number = sound::add(Found {
-            name: format!("{} {:04x}", maker(vendor >> 16), vendor & 0xffff),
+        used |= 1 << inputs | u32::from(inputs > 0);
+        cards.push(Found {
+            name: codec.name(),
             driver: "hda",
             player: player.map(|it| Box::new(it) as Box<dyn Player>),
             recorder: recorder.map(|it| Box::new(it) as Box<dyn Recorder>),
         });
-        // Others are for telephones and screens.
-        return Ok(format!("card{number}"));
+        // Others are for telephones.
+        break;
     }
-    registers.write32(CONTROL, 0);
-    Err(match has_codec {
-        true => "it only leads to screens",
-        false => "it has no sound chip",
-    })
+    let monitor = codecs.iter().filter(|_| (has_screen || stands_in) && outputs > 1).find_map(|codec| {
+        let stream = Stream::new(registers, inputs + 1, MONITOR_TAG)?;
+        Monitor::new(codec, stream)
+    });
+    if let Some(monitor) = monitor {
+        used |= 1 << (inputs + 1);
+        cards.push(Found {
+            name: String::from("HDMI"),
+            driver: "hda",
+            player: Some(Box::new(monitor)),
+            recorder: None,
+        });
+        match has_screen {
+            true => screens::open_sound(),
+            false => screens::pretend_sound(stand_in::PORT),
+        }
+    }
+    if cards.is_empty() {
+        registers.write32(CONTROL, 0);
+        return Err(match codecs.is_empty() {
+            true => "it has no sound chip",
+            false => "it only leads to screens",
+        });
+    }
+    device.enable_messages(sound::wake);
+    registers.write32(INTERRUPTS, 1 << 31 | 1 << 30 | used);
+    let names: Vec<_> = cards.into_iter().map(|card| format!("card{}", sound::add(card))).collect();
+    Ok(names.join(", "))
 }
 
 fn maker(vendor: u32) -> &'static str {
@@ -956,4 +1105,5 @@ pub fn self_test() -> bool {
         && expand(&[0x84, 0x82], 0x80) == [4, 2]
         && natural_gain(0x8003_1f17) == 0x17
         && natural_gain(0x8003_0a17) == 0x0a
+        && monitor::self_test()
 }

@@ -13,7 +13,7 @@ cd "$(dirname "$0")/.."
 # Long ones first, so that none of them is alone at the end.
 ALL="load shell window settings cards wifi requests session toolchain-smoke sandboxes undo git damage commands toolchain
 cargo-tests network files processes ipc memory system permissions terminals sessions services yawl
-models screen-use desktop spaces links sizes writing screenshots portal music sound screen display
+models screen-use desktop spaces links sizes writing screenshots portal music sound hdmi screen display
 input usb sticks adapter disks sd-cards volumes apps automount encryption accounts ssh rsync cron
 tracing clock firewall hardware cpus documentation python rust-std pkg editor editor-arrows editor-c
 ar line-edit autocomplete job-control shutdown-timer poweroff-delay poweroff poweroff-button boot"

@@ -14,9 +14,9 @@ pub const PORT: usize = 1;
 const SLEEP: usize = 0x45504;
 const RESET: usize = 0x46408;
 const POWER_RULES: usize = 0x46430;
-const FUSES: usize = 0x42000;
+pub const FUSES: usize = 0x42000;
 /// Two bits for each part: whether it is wanted, and whether it is there.
-const POWER: usize = 0x45404;
+pub const POWER: usize = 0x45404;
 const PORT_POWER: usize = 0x45454;
 const PART_1: u32 = 0;
 const PART_A: u32 = 5;
@@ -80,7 +80,7 @@ pub fn start(chip: &Intel, pixels: u32) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn turn_on(registers: &Registers, register: usize, part: u32) -> Result<(), &'static str> {
+pub fn turn_on(registers: &Registers, register: usize, part: u32) -> Result<(), &'static str> {
     let is_there = 1 << (part * 2);
     registers.change(register, 0, is_there << 1);
     match registers.wait(register, is_there, is_there, 1) {

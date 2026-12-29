@@ -46,6 +46,25 @@ pub fn clock(pixels: u32) -> Option<[u32; 2]> {
     ])
 }
 
+/// How the monitor gets the clock of sound with 48 kHz back from that of the picture: a number for the clock,
+/// and the "N" of HDMI if the chip should not choose it.
+pub fn sound(pixels: u32) -> (u32, Option<u32>) {
+    const KNOWN: [u32; 14] = [
+        25_175, 25_200, 27_000, 27_027, 54_000, 54_054, 74_176, 74_250, 148_352, 148_500, 296_703, 297_000, 593_407,
+        594_000,
+    ];
+    // What is read from the chip is not exact.
+    let is_it = |clock: &u32| clock.abs_diff(pixels) <= 3;
+    let index = KNOWN.iter().position(is_it).unwrap_or(1);
+    let number = match index {
+        10 | 12 => Some(5824),
+        11 => Some(5120),
+        13 => Some(6144),
+        _ => None,
+    };
+    (index as u32, number)
+}
+
 /// The thousands of pixels per second that two such numbers mean.
 pub fn pixels([first, second]: [u32; 2]) -> Option<u32> {
     let p = match second >> 2 & 0xf {
@@ -139,6 +158,15 @@ mod tests {
         assert_eq!(line_time(&mode), 0x3c);
         assert_eq!(reserve(&mode, 3840 * 4, 3), [1, 0x1f]);
         assert_eq!(reserve(&mode, 3840 * 4, 40), [6, 0xbb]);
+    }
+
+    #[test]
+    fn sound_of_a_monitor() {
+        // Linux had set 0x101d8000 for the first one.
+        assert_eq!(sound(594_000), (0xd, Some(0x1800)));
+        assert_eq!(sound(296_999), (0xb, Some(5120)));
+        assert_eq!(sound(148_500), (9, None));
+        assert_eq!(sound(241_500), (1, None));
     }
 
     #[test]

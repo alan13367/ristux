@@ -7,7 +7,7 @@
 extern crate alloc;
 extern crate ristux_userland;
 
-use alloc::{format, string::String, vec};
+use alloc::{format, string::String, vec, vec::Vec};
 use ristux_userland::{
     checks::{Checks, millis, print, sleep, status_of},
     installer_support::cstr,
@@ -48,6 +48,7 @@ const MIXER_INFO: usize = 0x805c_4d65;
 const VOLUME: usize = 0;
 const RECORDING: usize = 11;
 const MUTE: usize = 28;
+const CHOSEN: usize = 111;
 const DEVICES: usize = 0xfe;
 
 const S16: u32 = 0x10;
@@ -305,6 +306,54 @@ fn check_mixer(checks: &mut Checks, mixer: &str) {
     checks.that("the name", result == 0 && info[0] != 0 && info[16] != 0);
 }
 
+/// Somebody chooses the card for all programs, also while one plays.
+fn check_choice(checks: &mut Checks) {
+    let name = |path: &str| {
+        let mut info = [0u8; 0x5c];
+        let sound = Sound::open(path, O_RDONLY).ok()?;
+        let result = sys::ioctl(sound.0, MIXER_INFO, info.as_mut_ptr() as usize);
+        (result == 0).then_some(info)
+    };
+    let cards = (0..4).map(|number| format!("/dev/mixer{number}"));
+    let cards: Vec<_> = cards
+        .filter_map(|path| Some((Sound::open(&path, O_RDONLY).ok()?, name(&path)?)))
+        .collect();
+    let best = name("/dev/mixer");
+    let Some((other, its_name)) = cards.iter().find(|card| Some(card.1) != best) else {
+        return;
+    };
+    let is_chosen = |sound: &Sound| sound.set(MIXER_READ | CHOSEN, 0);
+    let choose = |sound: &Sound, value: u32| sound.set(MIXER_WRITE | CHOSEN, value);
+    checks.that("nobody has chosen", cards.iter().all(|card| is_chosen(&card.0) == 0));
+
+    let playing = Sound::open("/dev/dsp", O_WRONLY);
+    let Ok(playing) = playing.inspect(|it| _ = it.set_format(S16, 2, 48_000)) else {
+        checks.that("play somewhere", false);
+        return;
+    };
+    let start = millis();
+    let data = vec![0; 48_000 * 4 / 5];
+    checks.is("play", playing.write(&data), data.len() as isize);
+    let _ = playing.call(POST);
+    sleep(60);
+    checks.is("choose another card", choose(other, 1), 1);
+    checks.that("it is the usual one", name("/dev/mixer").as_ref() == Some(its_name));
+    sleep(60);
+    let is_other = |card: &&(Sound, [u8; 0x5c])| card.1 != *its_name;
+    for (sound, _) in cards.iter().filter(is_other) {
+        checks.is("only one is chosen", is_chosen(sound), 0);
+        checks.is("not to choose one", choose(sound, 0), 0);
+    }
+    checks.is("changes no other", is_chosen(other), 1);
+    checks.is("what plays goes on there", playing.call(SYNC), 0);
+    let took = millis() - start;
+    checks.that(&format!("until its end, in {took} ms"), (150..500).contains(&took));
+    checks.is("forget it", choose(other, 0), 0);
+    checks.that("the best is used again", name("/dev/mixer") == best);
+    let request = MIXER_WRITE | CHOSEN;
+    checks.is("a bad address", sys::ioctl(other.0, request, 8), EFAULT);
+}
+
 fn check_owners(checks: &mut Checks, dsp: &str) {
     let open_as = |groups: &[u32]| {
         status_of(|| {
@@ -339,6 +388,7 @@ fn main(args: &[&[u8]]) -> i32 {
     check_time(checks, &dsp);
     check_recording(checks, &dsp);
     check_mixer(checks, &mixer);
+    check_choice(checks);
     check_owners(checks, &dsp);
     checks.finish()
 }

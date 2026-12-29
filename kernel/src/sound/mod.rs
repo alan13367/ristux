@@ -13,7 +13,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use self::resample::Resampler;
 pub use self::{
@@ -93,6 +93,8 @@ pub struct Card {
     pub rates: [Option<u32>; 2],
     /// For playing and recording: left, right, and whether it is off.
     volumes: [AtomicU32; 2],
+    /// Somebody wants to hear everything here, whatever the driver finds best.
+    is_chosen: AtomicBool,
     work: Mutex<Work>,
 }
 
@@ -152,7 +154,8 @@ pub fn usual(direction: Direction) -> Option<Arc<Card>> {
         card.rates[direction as usize]?;
         let work = card.work.lock();
         let preference = work.player.as_ref().map_or(0, |player| player.preference());
-        Some((preference, core::cmp::Reverse(card.number)))
+        let is_chosen = card.is_chosen() && direction == Direction::Playing;
+        Some((is_chosen, preference, core::cmp::Reverse(card.number)))
     };
     let cards = all().into_iter();
     let (_, best) = cards
@@ -180,6 +183,7 @@ pub fn add(found: Found) -> usize {
         driver: found.driver,
         rates,
         volumes: [volume(USUAL), volume(LOUDEST.into())],
+        is_chosen: AtomicBool::new(false),
         work: Mutex::new(
             Rank::Sound,
             Work {
@@ -248,6 +252,37 @@ pub fn remove(number: usize) {
     crate::println!("Sound card {} removed.", number);
     crate::fs::refresh_sound_devices();
     wake();
+}
+
+/// Makes one card the usual one, or none, so that the best is used again.
+pub fn choose(number: Option<usize>) {
+    for card in all() {
+        let is_chosen = number == Some(card.number);
+        card.is_chosen.store(is_chosen, Ordering::Relaxed);
+    }
+    wake();
+}
+
+/// What did not ask for a card follows the usual one, which can change while it plays.
+fn follow_the_usual() {
+    let cards = all();
+    if cards.len() < 2 {
+        return;
+    }
+    let Some(best) = usual(Direction::Playing) else {
+        return;
+    };
+    for card in cards.iter().filter(|card| card.number != best.number) {
+        let is_leaving = |voice: &mut Voice| voice.is_flexible;
+        let voices: Vec<_> = {
+            let mut work = card.work.lock();
+            work.playing.extract_if(.., is_leaving).collect()
+        };
+        for mut voice in voices {
+            voice.resampler = None;
+            best.work.lock().add(Direction::Playing, voice);
+        }
+    }
 }
 
 impl Work {
@@ -372,6 +407,10 @@ impl Drop for SoundFile {
 }
 
 impl Card {
+    pub fn is_chosen(&self) -> bool {
+        self.is_chosen.load(Ordering::Relaxed)
+    }
+
     /// Left and right from 0 to `LOUDEST`, and whether the sound is off.
     pub fn volume(&self, direction: Direction) -> ([u8; 2], bool) {
         let value = self.volumes[direction as usize].load(Ordering::Relaxed);
@@ -540,6 +579,7 @@ extern "C" fn serve(_: usize) {
     loop {
         let changes = sched::changes(Event::Sound);
         let mut is_busy = false;
+        follow_the_usual();
         for card in all() {
             is_busy |= card.run();
         }

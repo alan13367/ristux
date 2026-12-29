@@ -17,6 +17,8 @@ pub struct Edid {
     pub modes: Vec<Mode>,
     /// It understands messages, and not only a picture as with DVI.
     pub is_hdmi: bool,
+    /// It plays at least two channels with 48 kHz.
+    pub has_sound: bool,
     /// Whether it can be told that a picture has all colors from 0 to 255. Without that, TVs take
     /// 16 for black.
     pub has_range: bool,
@@ -63,6 +65,11 @@ fn detailed(bytes: &[u8]) -> Option<Mode> {
 }
 
 impl Edid {
+    /// Whether it is rather a TV than a monitor on a desk: wider than 70 cm.
+    pub fn is_large(&self) -> bool {
+        self.size[0] >= 700
+    }
+
     /// How many blocks there are after the first one.
     pub fn more(first: &[u8]) -> usize {
         first.get(126).copied().unwrap_or(0).into()
@@ -136,6 +143,8 @@ impl Edid {
 
     /// The block that TVs and all others with HDMI have (CTA-861).
     fn read_tv(&mut self, block: &[u8]) {
+        const BASIC_SOUND: u8 = 1 << 6;
+        self.has_sound |= block[1] >= 2 && block[3] & BASIC_SOUND != 0;
         let end = usize::from(block[2]).min(BLOCK - 1);
         let mut rest = block.get(4..end).unwrap_or_default();
         while let [head, tail @ ..] = rest {
@@ -186,7 +195,7 @@ mod tests {
         let tv = Edid::parse(REAL).unwrap();
         assert_eq!(tv.name, "LG TV SSCR2");
         assert_eq!(tv.size, [1600, 900]);
-        assert!(tv.is_hdmi && tv.has_registers);
+        assert!(tv.is_hdmi && tv.has_registers && tv.has_sound && tv.is_large());
         assert_eq!(tv.most, 600_000);
         let first = tv.modes[0];
         assert_eq!((first.width(), first.height(), first.rate()), (3840, 2160, 60));
@@ -206,7 +215,7 @@ mod tests {
         assert!(Edid::parse(&[]).is_none());
         assert!(Edid::parse(&REAL[..127]).is_none());
         let only_first = Edid::parse(&REAL[..200]).unwrap();
-        assert!(!only_first.is_hdmi);
+        assert!(!only_first.is_hdmi && !only_first.has_sound);
         assert!(only_first.modes.iter().all(|mode| mode.clock <= HDMI_CLOCK));
         // Whatever is in there, it neither stops nor gives sizes that a chip cannot send.
         let mut seed = 1_u32;

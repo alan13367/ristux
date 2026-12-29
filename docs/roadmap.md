@@ -25,7 +25,7 @@ matters to some.
 | Suspend, battery, lid, touchpads on I2C | Nice to have; blocks on laptops | An interpreter for the bytecode in ACPI tables, and an I2C driver |
 | Other films in our own player | Nice to have | HEVC, VP9, and AV1 on the GPU, as Firefox has them, and subtitles. Until then, they open in Firefox. |
 | Other wired cards | Hurts | Realtek RTL8125, which many new boards have; the Intel I226 driver was never tried |
-| Sound over HDMI | Hurts | The part of a driver for Intel graphics that turns sound on for the monitor or TV. Many mini PCs are used with a TV. |
+| Sound over HDMI | Hurts | Somebody has to listen on the target. DisplayPort, more than two channels, and other chips than Intel's N-series are missing. |
 | Pictures on a TV that cuts off the edges | Later | A margin in the settings, for TVs that cannot turn it off |
 | Bluetooth, cameras, printers, gamepads | Hurts | A driver or a service for each |
 | Processors without AVX2, such as Pentium and Celeron up to about 2020 | Later | `curl` with HTTPS, SSH, and Yawl need it for their cryptography |
@@ -99,16 +99,15 @@ In this order, because each part makes the next one easier to trust:
    the owner wants it.
 3. **Faster Wi-Fi.** 802.11n and ac: most people have no cable, and 54 Mbit/s is what they notice first.
 4. **A debugger.** Agents and people find mistakes with it that they otherwise guess at. `ptrace` is there.
-5. **Sound over HDMI.**
-6. **Position-independent programs of our own,** and then a kernel that moves itself.
-7. **The network.** Joining groups, then mDNS; HTTP/2 and proxies in `curl`; keep-alive and selective
+5. **Position-independent programs of our own,** and then a kernel that moves itself.
+6. **The network.** Joining groups, then mDNS; HTTP/2 and proxies in `curl`; keep-alive and selective
    acknowledgments in TCP.
-8. **The desktop.** Microphones for programs for Linux, scaling, input methods, and text from right to left,
+7. **The desktop.** Microphones for programs for Linux, scaling, input methods, and text from right to left,
    with the protocols of Wayland that they need (`text-input`, fractional scale, `xdg-activation`,
    `xdg-foreign`).
-9. **Updates of microcode,** as a package that the boot loader hands over. QEMU ignores them, so only the
+8. **Updates of microcode,** as a package that the boot loader hands over. QEMU ignores them, so only the
    target can show whether this works.
-10. **Laptops,** which are nice to have: ACPI bytecode, battery, lid, touchpads, and suspend.
+9. **Laptops,** which are nice to have: ACPI bytecode, battery, lid, touchpads, and suspend.
 
 What agents still need is in [agents.md](agents.md#what-is-missing).
 
@@ -152,7 +151,7 @@ The SOYO M4 Mini, and what Ristux does with it from a stick:
 | Disk | 512 GB SATA SSD on Intel AHCI `8086:54d3` | Reads 440 MB/s, or files of Linux with 390 to 540 MB/s. Never written to, because a system from a stick does not. |
 | Network | Two Realtek RTL8111/8168 `10ec:8168` rev 15, on PCI buses 1 and 2 | Both are found, with interrupts. One was used, with DHCP, IPv6, HTTPS, and SSH, at 40 to 47 MB/s from a computer on Wi-Fi. The other had no cable. |
 | USB | Intel xHCI `8086:54ed` and `8086:464e` | Two wireless receivers for keyboard and mouse, the sound chip, and the stick, which reads 87 MB/s |
-| Sound | The headphone jack is a USB audio chip of class 1. Intel HD Audio only leads to HDMI. | `sound_check` plays and records on it. Nobody has listened yet. |
+| Sound | The headphone jack is a USB audio chip of class 1. Intel HD Audio only leads to HDMI. | `sound_check` plays and records on the jack. HDMI has the registers that Linux sets, and its codec answers. Nobody has listened to either yet. |
 | Graphics | Intel, in the processor | 1920x1080 on a TV as the firmware sets it up. Our driver changes the size, but nobody has looked at its picture yet. |
 | Wi-Fi | Intel `8086:54f0`, a Wireless-AC 9560 | Finds networks in 4.3 s, and joins one with WPA2 in less than 0.1 s after that. 2.3 MB/s from the internet, 1.5 to 5 ms to the router. |
 | Bluetooth | Intel `8087:0aaa` on USB | Not supported |

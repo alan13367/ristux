@@ -14,7 +14,7 @@ use ristux_shell::{
     notices::Notice,
     reminders::Reminders,
     start,
-    status::{self, Load, Network, Time, Volume, day_name, month, month_name, short},
+    status::{self, Load, Network, Output, Time, Volume, day_name, month, month_name, short},
 };
 use ristux_toolkit::{
     Align, Element, Length, Program, column, icon, icon_button, keys, layers, line, row, run_panel,
@@ -615,6 +615,8 @@ impl Program for Panel {
             Message::Tick => {
                 self.time = Time::now();
                 self.network = Network::read();
+                // A card may have come that somebody has chosen before.
+                self.lead_sound();
                 self.volume = Volume::read();
                 if self.shows(Part::Processor) {
                     self.load.read();
@@ -698,12 +700,19 @@ impl Program for Panel {
         } else if self.watch.is_none() {
             self.watch = Watch::new().ok();
         }
+        self.lead_sound();
         self.memory = status::used_memory();
         self.set_menu(None, window);
     }
 }
 
 impl Panel {
+    fn lead_sound(&self) {
+        if self.is_first() {
+            Output::choose(self.settings.sound_output.as_deref());
+        }
+    }
+
     fn set_volume(&mut self, change: impl Fn(&mut Volume)) {
         if let Some(volume) = &mut self.volume {
             change(volume);
