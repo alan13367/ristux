@@ -23,7 +23,7 @@ matters to some.
 | Wi-Fi with other chips than the one in the target, faster than 54 Mbit/s, and with WPA3 | Blocks where there is no cable | 802.11n and ac in the driver, the login of WPA3, and the firmware of other chips |
 | Resolution with most graphics chips, several monitors, brightness | Blocks on laptops, hurts elsewhere | DisplayPort, more monitors, and other chips than Intel's N-series |
 | Suspend, battery, lid, touchpads on I2C | Nice to have; blocks on laptops | An interpreter for the bytecode in ACPI tables, and an I2C driver |
-| Acceleration for 3D and video | Hurts | WebGL in Firefox, and video, which the processor decodes. |
+| Acceleration for video | Hurts | The processor decodes it, so it is slow. |
 | Other wired cards | Hurts | Realtek RTL8125, which many new boards have; the Intel I226 driver was never tried |
 | Sound over HDMI | Hurts | The part of a driver for Intel graphics that turns sound on for the monitor or TV. Many mini PCs are used with a TV. |
 | Pictures on a TV that cuts off the edges | Later | A margin in the settings, for TVs that cannot turn it off |

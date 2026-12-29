@@ -503,6 +503,16 @@ pub const MEMFD: Names = &[
     (8, "MFD_NOEXEC_SEAL"),
     (16, "MFD_EXEC"),
 ];
+pub const COMPARED: Names = &[
+    (0, "KCMP_FILE"),
+    (1, "KCMP_VM"),
+    (2, "KCMP_FILES"),
+    (3, "KCMP_FS"),
+    (4, "KCMP_SIGHAND"),
+    (5, "KCMP_IO"),
+    (6, "KCMP_SYSVSEM"),
+    (7, "KCMP_EPOLL_TFD"),
+];
 pub const RENAME: Names = &[
     (1, "RENAME_NOREPLACE"),
     (2, "RENAME_EXCHANGE"),

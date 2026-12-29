@@ -11,6 +11,7 @@ use std::{
     io,
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -56,6 +57,8 @@ pub struct Screen {
     pub sizes: Vec<ScreenSize>,
     /// The kernel did not finish the last picture yet.
     is_busy: bool,
+    /// When the last picture came onto the screen
+    shown: Instant,
 }
 
 /// Memory for a picture.
@@ -140,7 +143,9 @@ fn pictures(
 }
 
 fn remove(pictures: Vec<Picture>, file: &OwnedFd) {
-    pictures.into_iter().for_each(|picture| picture.remove(file));
+    pictures
+        .into_iter()
+        .for_each(|picture| picture.remove(file));
 }
 
 /// All sizes, with the one of now first.
@@ -278,6 +283,7 @@ impl Screen {
             rate: size.rate * 1000,
             sizes: modes.iter().map(size_of).collect(),
             is_busy: false,
+            shown: Instant::now(),
         };
         screen.show_mode(mode, &screen.pictures[0])?;
         Ok(screen)
@@ -332,6 +338,16 @@ impl Screen {
         self.is_busy
     }
 
+    /// When to give up waiting for something new, if a program only wants to know the time of the next
+    /// picture. Many ask for that right before they send one. If the screen were busy with nothing new
+    /// then, theirs would come one picture too late.
+    pub fn last_moment(&self) -> Instant {
+        /// What it takes to show the same picture once more, and some rest
+        const NEEDED: Duration = Duration::from_millis(3);
+        let period = Duration::from_secs(1000) / self.rate.max(1000).unsigned_abs();
+        self.shown + period.saturating_sub(NEEDED)
+    }
+
     /// The next picture, and what has to be drawn in it now: `damage`, and with the GPU also what
     /// is only in the last picture. The processor copies that instead.
     pub fn canvas(&mut self, damage: &Region) -> (Canvas<'_>, Region) {
@@ -378,7 +394,10 @@ impl Screen {
         self.flip(next)?;
         for (index, picture) in self.pictures.iter_mut().enumerate() {
             if index != next {
-                damage.rects().iter().for_each(|part| picture.old.add(*part));
+                damage
+                    .rects()
+                    .iter()
+                    .for_each(|part| picture.old.add(*part));
             }
         }
         self.next = (next + 1) % self.pictures.len();
@@ -404,6 +423,9 @@ impl Screen {
         let mut words = [0; 16];
         let has_answer = matches!(read_words(&self.file, &mut words), Ok(4..));
         self.is_busy &= !has_answer;
+        if has_answer {
+            self.shown = Instant::now();
+        }
         has_answer
     }
 }
@@ -431,7 +453,14 @@ mod tests {
         };
         let mut pictures = [picture(), picture()];
         let mut expected = vec![0; 20 * 10];
-        let areas = [(0, 0, 9, 3), (4, 1, 9, 5), (4, 1, 9, 5), (19, 9, 1, 1), (0, 0, 20, 10), (2, 2, 3, 3)];
+        let areas = [
+            (0, 0, 9, 3),
+            (4, 1, 9, 5),
+            (4, 1, 9, 5),
+            (19, 9, 1, 1),
+            (0, 0, 20, 10),
+            (2, 2, 3, 3),
+        ];
         for (round, (x, y, width, height)) in areas.into_iter().enumerate() {
             let mut damage = Region::default();
             damage.add(Rect::new(x, y, width, height));

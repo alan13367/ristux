@@ -506,6 +506,11 @@ fn personalize(settings: &Settings, root: &Path) -> Result {
         fs::write(root.join(path), text).map_err(failed(tr!("cannot save the settings")))
     };
     write("etc/hostname", format!("{}\n", settings.host))?;
+    let hosts = fs::read_to_string(root.join("etc/hosts")).unwrap_or_default();
+    write(
+        "etc/hosts",
+        ristux_programs::hosts_with_own_name(&hosts, &settings.host),
+    )?;
     if let Some(language) = ristux_language::find(&settings.language) {
         write("etc/locale.conf", format!("LANG={}\n", language.locale))?;
     }

@@ -434,6 +434,7 @@ The current Linux-like syscall surface is:
 | 309 | `getcpu` | The CPU that runs the caller. The node is always 0. |
 | 310 | `process_vm_readv` | Copies from the memory of another process, up to the first page that is missing. Same rights as `ptrace`. |
 | 311 | `process_vm_writev` | Copies there, where that program itself may write. |
+| 312 | `kcmp` | Only `KCMP_FILE`. Files that are not the same have no order, so the result is 0 or 3. |
 | 314 | `sched_setattr` | Policy, nice value, priority, and for ordinary threads the time that they want at once, from 0.1 to 100 ms. No `SCHED_DEADLINE` and no limits for the use. |
 | 315 | `sched_getattr` | The same values. |
 | 316 | `renameat2` | Supports no flags or `RENAME_NOREPLACE`. |

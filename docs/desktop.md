@@ -90,6 +90,8 @@ Each line only knows the one below it. The kernel knows nothing about windows.
 - **The memory of programs is read, never mapped.** A program can cut off a file at any time, and
   whoever has it mapped then dies. So `pread` copies the parts that are new, and the program gets
   its buffer back at once. A graphics card needs such a copy, too.
+- **Who only asks for the time of the next picture** gets it at the last moment, because most programs send
+  a picture right afterwards, which would otherwise come one too late.
 - **A list of what is on the screen** is made for each picture and compared with the last one. Only
   what differs is drawn, and nothing at all while nothing changes.
 - **Panel, launcher, and notifications are ordinary programs** that the compositor starts, and

@@ -222,6 +222,7 @@ pub const NR_sethostname: u64 = 170;
 pub const NR_gettid: u64 = 186;
 pub const NR_time: u64 = 201;
 pub const NR_futex: u64 = 202;
+pub const NR_kcmp: u64 = 312;
 pub const NR_sched_setattr: u64 = 314;
 pub const NR_sched_getattr: u64 = 315;
 pub const NR_ioprio_set: u64 = 251;
@@ -572,6 +573,11 @@ fn run_call(frame: &mut TrapFrame) -> Option<signals::Restart> {
         NR_madvise => linux_madvise(a0 as usize, a1 as usize, a2 as i32),
         NR_dup => files::dup(a0 as usize),
         NR_dup2 => files::dup2(a0 as usize, a1 as usize),
+        NR_kcmp => files::kcmp(
+            [a0 as i32, a1 as i32],
+            a2 as i32,
+            [a3 as usize, a4 as usize],
+        ),
         NR_dup3 => files::dup3(a0 as usize, a1 as usize, a2 as u32),
         NR_nanosleep => waiting::nanosleep(a0 as usize, a1 as usize),
         NR_getpid => Ok(process::current_pid().unwrap_or(0)),

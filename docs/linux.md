@@ -81,7 +81,9 @@ sudo linux uninstall foot             # with what only it needed
   `~/.local/share/linux/NAME`.
 - **Programs get the GPU** (`sandbox --gpu`), if there is one, and use it with Mesa from the other system:
   `linux install mesa-dri-gallium mesa-egl mesa-gles` for OpenGL, and `mesa-vulkan-intel vulkan-loader` for
-  Vulkan. The desktop draws their windows from the same memory, without copying it.
+  Vulkan. The desktop draws their windows from the same memory, without copying it. Firefox is in the same
+  system, so it uses Mesa from its next start on, for its pages and for WebGL. The image has no Mesa.
+  `graphics_check USER` tries all of that.
 
 ## Firefox
 

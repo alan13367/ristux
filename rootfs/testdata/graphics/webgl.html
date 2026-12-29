@@ -1,0 +1,31 @@
+<!doctype html><title>WebGL</title><body style="margin:0"><canvas id=c width=1280 height=720></canvas><script>
+// Draws with WebGL, and tells the server of `graphics.sh` what came of it.
+const say = text => fetch('/say?' + encodeURIComponent(text));
+const gl = c.getContext('webgl2', {preserveDrawingBuffer: true});
+if (!gl) say('WebGL: none'); else {
+  say('WebGL: ' + gl.getParameter(gl.RENDERER));
+  const program = gl.createProgram();
+  for (const [kind, text] of [[gl.VERTEX_SHADER, `#version 300 es
+    void main() { gl_Position = vec4(vec2(gl_VertexID % 2, gl_VertexID / 2) * 4. - 1., 0, 1); }`],
+    [gl.FRAGMENT_SHADER, `#version 300 es
+    precision highp float; out vec4 color;
+    void main() { vec2 at = floor(gl_FragCoord.xy); color = vec4(mod(at, 256.) / 255., .2, 1); }`]]) {
+    const shader = gl.createShader(kind);
+    gl.shaderSource(shader, text); gl.compileShader(shader); gl.attachShader(program, shader);
+  }
+  gl.linkProgram(program); gl.useProgram(program); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const pixels = new Uint8Array(1280 * 720 * 4);
+  gl.readPixels(0, 0, 1280, 720, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+  let wrong = 0;
+  for (let i = 0; i < 1280 * 720; i++)
+    wrong += pixels[i * 4] != i % 1280 % 256 || pixels[i * 4 + 1] != (i / 1280 | 0) % 256 || pixels[i * 4 + 2] != 51;
+  say('WebGL: ' + wrong + ' wrong pixels');
+  let count = 0, start;
+  const next = now => {
+    start ??= now; gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (++count == 180) say('WebGL: ' + Math.round(179000 / (now - start)) + ' pictures a second');
+    requestAnimationFrame(next);
+  };
+  setTimeout(() => requestAnimationFrame(next), 3000);
+}
+</script>

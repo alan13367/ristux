@@ -5,7 +5,7 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::{
     Gpu,
@@ -24,8 +24,8 @@ use crate::{
 pub struct Vm {
     root: u64,
     space: Mutex<Space>,
-    /// Whether the engines may remember something else than what the tables say.
-    has_changed: AtomicBool,
+    /// The engines that may remember something else than what the tables say, with a bit for each
+    changed: AtomicU32,
     /// Work that is not done yet
     work: SpinLock<Vec<Arc<Fence>>>,
 }
@@ -47,6 +47,9 @@ struct Binding {
 struct Waiting {
     changes: Vec<Change>,
     waits: Vec<Arc<Fence>>,
+    /// The work of the program from before, which has to be done before something is taken away.
+    /// What it hands in later may wait for this change, so this must not wait for that.
+    before: Vec<Arc<Fence>>,
     done: Arc<Fence>,
 }
 
@@ -94,7 +97,7 @@ impl Vm {
                     waiting: VecDeque::new(),
                 },
             ),
-            has_changed: AtomicBool::new(true),
+            changed: AtomicU32::new(!0),
             work: SpinLock::new(Vec::new()),
         }))
     }
@@ -103,9 +106,15 @@ impl Vm {
         self.root
     }
 
-    /// Whether something has changed since the last call.
-    pub fn takes_changes(&self) -> bool {
-        self.has_changed.swap(false, Ordering::AcqRel)
+    /// Whether something has changed since the last call for this engine.
+    pub fn takes_changes(&self, engine: usize) -> bool {
+        let bit = 1 << engine;
+        self.changed.fetch_and(!bit, Ordering::AcqRel) & bit != 0
+    }
+
+    /// Says that the engine has not forgotten anything after `takes_changes`.
+    pub fn keep_changes(&self, engine: usize) {
+        self.changed.fetch_or(1 << engine, Ordering::AcqRel);
     }
 
     pub fn add_work(&self, fence: &Arc<Fence>) {
@@ -123,8 +132,8 @@ impl Vm {
             .collect()
     }
 
-    /// Makes changes after something else is done. Memory only goes away when no work is left that
-    /// could use it. `done` is finished afterwards.
+    /// Makes changes after something else is done, and after the work so far if they take something
+    /// away. Memory is only free when no work is left at all. `done` is finished afterwards.
     pub fn change(
         self: &Arc<Self>,
         gpu: &'static Gpu,
@@ -136,6 +145,7 @@ impl Vm {
         space.waiting.push_back(Waiting {
             changes,
             waits,
+            before: self.work(),
             done,
         });
         let is_first = space.waiting.len() == 1;
@@ -167,8 +177,8 @@ impl Vm {
             let bindings = &space.bindings;
             let takes_away = |change: &Change| has_any(bindings, change.start, change.end);
             if next.changes.iter().any(takes_away) {
-                next.waits = self.work();
-                if !next.waits.is_empty() {
+                next.before.retain(|fence| !fence.is_done());
+                if !next.before.is_empty() {
                     break;
                 }
             }
@@ -180,7 +190,7 @@ impl Vm {
                 .changes
                 .into_iter()
                 .try_for_each(|change| space.apply(change, &mut old));
-            self.has_changed.store(true, Ordering::Release);
+            self.changed.store(!0, Ordering::Release);
             if !old.is_empty() {
                 gpu.add_old(Old {
                     work: self.work(),
@@ -191,6 +201,15 @@ impl Vm {
             result = result.and(made);
         }
         result
+    }
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        // Others can still wait for changes that nobody makes any more.
+        for waiting in self.space.get_mut().waiting.drain(..) {
+            waiting.done.finish(false);
+        }
     }
 }
 

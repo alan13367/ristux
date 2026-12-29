@@ -14,6 +14,11 @@ work=$(mktemp -d); cd "$work" || exit 1
 is "an address as a name" "$(getent ahosts ::1 | awk '{print $1}' | sort -u)" ::1
 is "localhost" "$(getent ahosts localhost | head -n 1 | awk '{print $1}')" ::1
 is "in the list" "$(getent hosts ip6-localhost | awk '{print $1}')" ::1
+is "this computer" "$(getent hosts "$(hostname)" | awk '{print $1}')" 127.0.1.1
+old=$(hostname)
+hostnamectl set-hostname other
+is "after its name has changed" "$(getent hosts other | awk '{print $1}'; getent hosts "$old")" 127.0.1.1
+hostnamectl set-hostname "$old"
 cp /etc/hosts hosts.old
 echo "2001:db8::77 far.test
 127.0.0.1 far.test" >> /etc/hosts

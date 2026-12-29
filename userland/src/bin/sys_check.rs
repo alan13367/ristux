@@ -37,6 +37,7 @@ const ENOSPC: isize = -28;
 const EAGAIN: isize = -11;
 const ENOSYS: isize = -38;
 const ENOTSOCK: isize = -88;
+const EOPNOTSUPP: isize = -95;
 
 const PAGE: usize = 4096;
 const PLACE: &str = "/tmp/sys_check";
@@ -1589,7 +1590,6 @@ fn move_slowly(checks: &mut Checks) {
 
 /// Files have no extended attributes, and data moves only through programs.
 fn no_attributes(checks: &mut Checks, file: &[u8], link: &[u8]) {
-    const EOPNOTSUPP: isize = -95;
     let address = |text: &[u8]| text.as_ptr() as usize;
     let name = address(b"user.name\0");
     let nothing = address(b"/tmp/sys_check/nothing\0");
@@ -1995,6 +1995,17 @@ fn other_calls(checks: &mut Checks) {
     checks.is("dup3", copy, 60);
     checks.is("closed for new programs", sys::fcntl(60, 1, 0), 1);
     checks.is("the same number", call_with(292, &[60, 60, 0]), EINVAL);
+    let own = sys::getpid() as usize;
+    let compare = |pid: usize, kind: usize, first: usize, second: usize| {
+        call_with(312, &[pid, own, kind, first, second])
+    };
+    let counter_number = counter as usize;
+    checks.is("the same open file", compare(own, 0, counter_number, 60), 0);
+    checks.is("another one", compare(own, 0, counter_number, 0), 3);
+    checks.is("nothing open", compare(own, 0, counter_number, 500), EBADF);
+    checks.is("nobody", compare(999_999, 0, 0, 0), ESRCH);
+    checks.is("other things", compare(own, 1, 0, 0), EOPNOTSUPP);
+    checks.is("unknown things", compare(own, 8, 0, 0), EINVAL);
     let _ = sys::read(60, &mut value);
     checks.is("the same counter", u64::from_le_bytes(value) as isize, 7);
 

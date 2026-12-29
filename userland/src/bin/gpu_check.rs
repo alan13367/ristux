@@ -657,6 +657,90 @@ fn check_memory(checks: &mut Checks, it: &Setting) {
     });
 }
 
+/// Changes of addresses that have to wait until engines do not need the old ones any more.
+fn check_changes(checks: &mut Checks) {
+    const PLACE: u64 = 0x50_0000;
+    let Some(it) = Setting::new() else {
+        checks.that("there is another program", false);
+        return;
+    };
+    let fd = it.fd;
+    // The first or the second part of the same buffer
+    let change = |part: u64| Change {
+        buffer: it.data.name,
+        offset: part * PAGE as u64,
+        len: PAGE as u64,
+        start: PLACE,
+        ..Change::default()
+    };
+    let queues: Vec<u32> = (0..4)
+        .filter_map(|class| create_queue(fd, it.vm, class, 1).ok())
+        .collect();
+    let [render, ..] = queues[..] else {
+        checks.that("there are queues", false);
+        return;
+    };
+    let sync = |object, tells| Sync {
+        object,
+        point: 0,
+        tells,
+    };
+    let write_all = |first: u32, waits: &[Sync]| -> Vec<u32> {
+        let run = |(class, queue): (usize, &u32)| {
+            let commands = store(PLACE + 64 * class as u64, first + class as u32);
+            it.code.put(16 * (class + 1), &commands);
+            let end = create_object(fd);
+            let mut syncs = waits.to_vec();
+            syncs.push(sync(end, true));
+            run(fd, *queue, CODE + 64 * (class as u64 + 1), &syncs);
+            end
+        };
+        queues.iter().enumerate().map(run).collect()
+    };
+    let are_there = |part: usize, first: u32| {
+        (0..4).all(|class| it.data.get(part * PAGE / 4 + 16 * class) == first + class as u32)
+    };
+    let is_bound = bind(fd, it.vm, change(0), &[]) == 0;
+    let ends = write_all(50, &[]);
+    checks.that("all engines find an address", {
+        is_bound && ends.iter().all(|end| wait_for(fd, *end, 0, 2000) == 0) && are_there(0, 50)
+    });
+
+    let changed = create_object(fd);
+    it.data.put(200, &[0]);
+    it.code.put(0, &hold(DATA + 800, 1));
+    let held = run(fd, render, CODE, &[]);
+    let result = bind(fd, it.vm, change(1), &[sync(changed, true)]);
+    // This work waits for the change, which must not wait for this work.
+    let ends = write_all(60, &[sync(changed, false)]);
+    checks.that("addresses stay while they are needed", {
+        held == 0 && result == 0 && wait_for(fd, changed, 0, 30) == ETIME
+    });
+    it.data.put(200, &[1]);
+    checks.that("they change afterwards", wait_for(fd, changed, 0, 2000) == 0);
+    checks.that("and work that has waited for that goes on", {
+        ends.iter().all(|end| wait_for(fd, *end, 0, 2000) == 0)
+    });
+    checks.that("all engines have forgotten the old memory", {
+        are_there(1, 60) && are_there(0, 50)
+    });
+
+    // The addresses of a program can go away before a change of them.
+    let [holds, never] = [create_object(fd), create_object(fd)];
+    it.data.put(200, &[0]);
+    run(fd, render, CODE, &[sync(holds, true)]);
+    let vm = create_vm(fd, 0).unwrap_or(0);
+    let result = bind(fd, vm, change(0), &[sync(holds, false), sync(never, true)]);
+    let is_early = wait_for(fd, never, 0, 0) == ETIME;
+    let mut words: Words<6> = [0; 6];
+    words[0] = vm;
+    let is_gone = ask(fd, DESTROY_VM, &mut words) == 0;
+    checks.that("nobody waits for ever for a change that does not come", {
+        result == 0 && is_early && is_gone && wait_for(fd, never, 0, 1000) == 0
+    });
+    it.data.put(200, &[1]);
+}
+
 fn check_sharing(checks: &mut Checks, it: &Setting) {
     let mut words: Words<3> = [it.data.name, O_CLOEXEC | O_RDWR as u32, 0];
     let given = ask(it.fd, GIVE_BUFFER, &mut words);
@@ -1083,6 +1167,7 @@ fn main(args: &[&[u8]]) -> i32 {
     check_urgent(&mut checks, &it);
     check_values(&mut checks, &it);
     check_memory(&mut checks, &it);
+    check_changes(&mut checks);
     check_sharing(&mut checks, &it);
     check_errors(&mut checks, &it);
     check_ends(&mut checks);

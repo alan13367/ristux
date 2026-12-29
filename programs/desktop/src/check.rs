@@ -914,6 +914,47 @@ fn check_clipboard(checks: &mut Checks) {
 
 /// What a program does wrong is only bad for itself.
 /// Pictures in the memory of the GPU. Without one, the desktop must not offer that.
+/// Many programs ask for the time of the next picture right before they send one. That must not cost
+/// them a picture.
+fn check_rhythm(checks: &mut Checks) {
+    const ROUNDS: u32 = 30;
+    let Some(mut program) = Program::new() else {
+        checks.that("another connection", false);
+        return;
+    };
+    let window = program.window(0, "Rhythm");
+    program.sync();
+    let handle = program.queue.handle();
+    let buffers =
+        [0x20_40_60, 0x60_40_20].map(|color| program.buffer((64, 64), PLAIN, |_, _| color));
+    let mut time = |asks_first: bool| {
+        let start = Instant::now();
+        for round in 0..ROUNDS {
+            let before = program.heard.frames;
+            window.surface.frame(&handle, ());
+            if asks_first {
+                window.surface.commit();
+                program.sync();
+                std::thread::sleep(Duration::from_micros(500));
+            }
+            program.show(&window.surface, &buffers[round as usize % 2]);
+            while program.heard.frames == before {
+                if program.queue.blocking_dispatch(&mut program.heard).is_err() {
+                    return None;
+                }
+            }
+        }
+        Some(start.elapsed())
+    };
+    let (usual, asked) = (time(false), time(true));
+    checks.that(
+        &format!("the time of a picture is no picture of its own ({usual:?}, {asked:?})"),
+        usual
+            .zip(asked)
+            .is_some_and(|(usual, asked)| asked < usual * 3 / 2),
+    );
+}
+
 fn check_graphics(checks: &mut Checks) {
     const NAME: &str = "zwp_linux_dmabuf_v1";
     const XRGB: u32 = u32::from_le_bytes(*b"XR24");
@@ -1400,6 +1441,7 @@ fn main() -> ExitCode {
     check_panels(&mut checks, &mut program);
     check_clipboard(&mut checks);
     check_errors(&mut checks);
+    check_rhythm(&mut checks);
     check_graphics(&mut checks);
     checks.that("the desktop is still there", program.sync());
     let before = time_of_desktop();

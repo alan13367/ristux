@@ -1061,6 +1061,19 @@ pub const CALLS: &[Call] = &[
         "",
         &[Int, Buffers, Unsigned, Pointer, Unsigned, Unsigned],
     ),
+    call(
+        312,
+        272,
+        "kcmp",
+        "d",
+        &[
+            Int,
+            Int,
+            One(names::COMPARED, "KCMP_???"),
+            Unsigned,
+            Unsigned,
+        ],
+    ),
     call(314, 274, "sched_setattr", "", &[Int, Pointer, Unsigned]),
     call(
         315,

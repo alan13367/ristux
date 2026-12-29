@@ -227,17 +227,23 @@ impl Queue {
 
 impl Line {
     /// Puts into the ring what need not wait any more.
-    fn fill(&mut self, vm: &Vm) -> bool {
+    fn fill(&mut self, vm: &Vm, engine: usize) -> bool {
         let mut has_new = false;
         while let Some(job) = self.waiting.front_mut() {
             job.waits.retain(|fence| !fence.is_done());
+            if !job.waits.is_empty() {
+                break;
+            }
             let work = Work {
                 number: self.next,
                 batches: &job.batches,
                 writes: &job.writes,
-                forget_pages: vm.takes_changes(),
+                forget_pages: vm.takes_changes(engine),
             };
-            if !job.waits.is_empty() || !self.context.has_room(&work) {
+            if !self.context.has_room(&work) {
+                if work.forget_pages {
+                    vm.keep_changes(engine);
+                }
                 break;
             }
             let end = self.context.add(&work);
@@ -297,7 +303,7 @@ impl Gpu {
     fn fill(&self, schedule: &mut Schedule, queue: &Arc<Queue>) {
         let (is_new, still_waits) = {
             let mut line = queue.line.lock();
-            (line.fill(&queue.vm), !line.waiting.is_empty())
+            (line.fill(&queue.vm, queue.engine), !line.waiting.is_empty())
         };
         let is_same = |other: &Arc<Queue>| Arc::ptr_eq(other, queue);
         if is_new {

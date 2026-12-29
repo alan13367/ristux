@@ -44,6 +44,20 @@ pub fn end_with_reader() {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
 }
 
+/// `/etc/hosts` with a new name for this computer. Many programs look it up, and without this line,
+/// some wait for seconds until no server knows it.
+pub fn hosts_with_own_name(hosts: &str, name: &str) -> String {
+    const OWN: &str = "127.0.1.1";
+    let is_other = |line: &&str| line.split_whitespace().next() != Some(OWN);
+    let mut text: String = hosts
+        .lines()
+        .filter(is_other)
+        .flat_map(|line| [line, "\n"])
+        .collect();
+    text.push_str(&format!("{OWN} {name}\n"));
+    text
+}
+
 /// The port of a service such as `ssh`, for `tcp` or `udp`, or of a number.
 pub fn port_of(service: &str, kind: &str) -> Option<u16> {
     if let Ok(port) = service.parse() {
@@ -62,4 +76,18 @@ pub fn port_of(service: &str, kind: &str) -> Option<u16> {
 pub fn path(bytes: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
     PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hosts_with_own_name;
+
+    #[test]
+    fn own_name() {
+        let first = hosts_with_own_name("# names\n127.0.0.1 localhost\n", "one");
+        assert_eq!(first, "# names\n127.0.0.1 localhost\n127.0.1.1 one\n");
+        let second = hosts_with_own_name(&first, "two");
+        assert_eq!(second, "# names\n127.0.0.1 localhost\n127.0.1.1 two\n");
+        assert_eq!(hosts_with_own_name("", "one"), "127.0.1.1 one\n");
+    }
 }

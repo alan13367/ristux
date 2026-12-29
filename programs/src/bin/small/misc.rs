@@ -451,6 +451,10 @@ pub fn hostnamectl() -> Outcome {
             write("/etc/hostname", format!("{name}\n"))?;
         }
         if is_every || found.has('t') {
+            let hosts = fs::read_to_string("/etc/hosts").unwrap_or_default();
+            write("/etc/hosts", ristux_programs::hosts_with_own_name(&hosts, name))?;
+        }
+        if is_every || found.has('t') {
             write(now, name.into())?;
         }
         return Ok(0);

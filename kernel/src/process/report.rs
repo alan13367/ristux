@@ -163,6 +163,17 @@ pub fn may_examine(pid: Pid) -> bool {
         })
 }
 
+/// What a process has open under a number, or nothing if there is no such process for the current one.
+pub fn opened(pid: Pid, number: usize) -> Option<FsResult<File>> {
+    with_table(|table| table.get_visible(pid).is_some()).then(|| {
+        match OpenPlace::Descriptor(pid, number).file() {
+            Ok(Some(file)) => Ok(file),
+            Err(VfsError::PermissionDenied) => Err(VfsError::PermissionDenied),
+            _ => Err(VfsError::BadFd),
+        }
+    })
+}
+
 impl OpenPlace {
     /// Calls `f` with the file, or with nothing for the root of the system. This takes the
     /// lock of the process table, so `f` must not drop files.

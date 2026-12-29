@@ -42,6 +42,9 @@ file /bin/services_check testdata/services.sh
 file /bin/clock_check testdata/clock.sh
 file /bin/ip_check testdata/ip.sh
 file /bin/ipv6_programs_check testdata/ipv6.sh
+file /bin/graphics_check testdata/graphics/check.sh
+file /usr/share/testdata/graphics/server.py testdata/graphics/server.py
+file /usr/share/testdata/graphics/webgl.html testdata/graphics/webgl.html
 file /bin/network_tools_check testdata/network-tools.sh
 file /bin/accounts_check testdata/accounts.sh
 file /bin/cron_check testdata/cron.sh

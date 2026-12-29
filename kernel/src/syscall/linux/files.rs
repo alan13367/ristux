@@ -1042,6 +1042,33 @@ pub(super) fn dup2(old: usize, new: usize) -> Result<u64, i64> {
     Ok(new as u64)
 }
 
+/// Whether numbers of two processes lead to the same open file. Which one comes first in an order is
+/// not told, because that would say something about addresses in the kernel.
+pub(super) fn kcmp(
+    pids: [i32; 2],
+    kind: i32,
+    [first, second]: [usize; 2],
+) -> Result<u64, i64> {
+    const FILE: i32 = 0;
+    const LAST: i32 = 7;
+    const NOT_THE_SAME: u64 = 3;
+    match kind {
+        FILE => {}
+        1..=LAST => return Err(EOPNOTSUPP),
+        _ => return Err(EINVAL),
+    }
+    let open = |pid: i32, number| {
+        let pid = u64::try_from(pid).map_err(|_| ESRCH)?;
+        let file = process::opened(pid, number).ok_or(ESRCH)?;
+        file.map_err(|err| match err {
+            VfsError::PermissionDenied => EPERM,
+            _ => EBADF,
+        })
+    };
+    let (first, second) = (open(pids[0], first)?, open(pids[1], second)?);
+    Ok(if first.is_same(&second) { 0 } else { NOT_THE_SAME })
+}
+
 pub(super) fn dup3(old: usize, new: usize, flags: u32) -> Result<u64, i64> {
     if flags & !O_CLOEXEC != 0 || old == new {
         return Err(EINVAL);

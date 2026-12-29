@@ -216,6 +216,8 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
     let mut whole: Option<Picture> = None;
     // That part, if the processor cannot write to the screen.
     let mut enlarged: Option<Rc<Picture>> = None;
+    // Somebody waits for the time of the next picture, and there is nothing new for it yet.
+    let mut wants_time = false;
 
     while !desktop.is_over {
         if std::mem::take(&mut desktop.wants_terminal)
@@ -281,7 +283,8 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
             && !screen.is_busy()
             && let Some((items, mut damage)) = desktop.next_picture(area)
         {
-            if damage.is_empty() {
+            wants_time = damage.is_empty();
+            if wants_time {
                 // Somebody only wants to know the time of the next picture.
             } else if desktop.zoom > 1 {
                 let whole = whole.get_or_insert_with(|| Picture::new(size.0, size.1));
@@ -317,7 +320,18 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
                 painter.paint(&mut canvas, &items, &parts);
                 desktop.draw_all();
             }
-            screen.show(&damage)?;
+            if !wants_time {
+                screen.show(&damage)?;
+            }
+        }
+        if wants_time && !screen.is_busy() {
+            let last = screen.last_moment();
+            if Instant::now() < last {
+                next = next.into_iter().chain([last]).min();
+            } else {
+                screen.show(&geometry::Region::default())?;
+                wants_time = false;
+            }
         }
         desktop.tell_lists();
         desktop.tell_pagers();
