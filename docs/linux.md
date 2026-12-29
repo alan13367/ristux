@@ -82,7 +82,8 @@ sudo linux uninstall foot             # with what only it needed
 - **Programs get the GPU** (`sandbox --gpu`), if there is one, and use it with Mesa from the other system:
   `linux install mesa-dri-gallium mesa-egl mesa-gles` for OpenGL, and `mesa-vulkan-intel vulkan-loader` for
   Vulkan. The desktop draws their windows from the same memory, without copying it. Firefox is in the same
-  system, so it uses Mesa from its next start on, for its pages and for WebGL. The image has no Mesa.
+  system, so it uses Mesa from its next start on, for its pages and for WebGL. With `intel-media-driver`, it
+  also decodes videos with the GPU: H.264, HEVC, VP9, and AV1. The image has neither.
   `graphics_check USER` tries all of that.
 
 ## Firefox
@@ -177,8 +178,9 @@ linux shell
 
 ## What is different from Linux
 
-- `futex` has no operations with priorities and no `FUTEX_WAKE_OP`. Moving threads from one
-  futex to another wakes them instead. Programs have to expect that.
+- `futex` has no `FUTEX_WAKE_OP`. Locks with an owner (`FUTEX_LOCK_PI`) do not make the owner more
+  urgent, and stay locked when it ends. Moving threads from one futex to another wakes them instead.
+  Programs have to expect that.
 - `clone3`, `rseq`, `io_uring`, and System V IPC are missing. The C libraries, Node, and
   Firefox do without them. Name spaces are refused with `EPERM`, as Linux does where they are
   turned off, so GTK reads its icons without a sandbox of its own inside of ours.

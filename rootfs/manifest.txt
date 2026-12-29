@@ -45,6 +45,8 @@ file /bin/ipv6_programs_check testdata/ipv6.sh
 file /bin/graphics_check testdata/graphics/check.sh
 file /usr/share/testdata/graphics/server.py testdata/graphics/server.py
 file /usr/share/testdata/graphics/webgl.html testdata/graphics/webgl.html
+file /usr/share/testdata/graphics/video.html testdata/graphics/video.html
+file /usr/share/testdata/graphics/decode.sh testdata/graphics/decode.sh
 file /bin/network_tools_check testdata/network-tools.sh
 file /bin/accounts_check testdata/accounts.sh
 file /bin/cron_check testdata/cron.sh

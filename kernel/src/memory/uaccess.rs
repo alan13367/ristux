@@ -30,6 +30,7 @@ global_asm!(
 .text
 .global uaccess_copy
 .global uaccess_copy_text
+.global uaccess_exchange
 .global uaccess_fault
 .balign 32
 # (target, source, length) -> 0
@@ -112,6 +113,14 @@ uaccess_copy_text:
     shr ecx, 3
     add rax, rcx
 51: ret
+
+# (address, old, new) -> what was there. The new number is only written if that was the old one.
+.balign 32
+uaccess_exchange:
+    mov eax, esi
+    lock cmpxchg [rdi], edx
+    mov eax, eax
+    ret
 uaccess_fault:
     mov rax, -1
     ret
@@ -121,6 +130,7 @@ uaccess_fault:
 unsafe extern "C" {
     fn uaccess_copy(target: *mut u8, source: *const u8, len: usize) -> usize;
     fn uaccess_copy_text(target: *mut u8, source: *const u8, len: usize) -> usize;
+    fn uaccess_exchange(place: *mut u32, old: u32, new: u32) -> usize;
     fn uaccess_fault();
 }
 
@@ -282,6 +292,19 @@ pub fn read_array<const N: usize>(addr: usize) -> UserResult<[u8; N]> {
     let mut bytes = [0; N];
     read_bytes(addr, &mut bytes)?;
     Ok(bytes)
+}
+
+/// Writes a number if another one is still there, at once for all other threads, and returns what was
+/// there.
+pub fn exchange(addr: usize, old: u32, new: u32) -> UserResult<u32> {
+    check_range(addr, 4)?;
+    // SAFETY: The address belongs to the part of programs. A fault ends the function.
+    let result = with_permission(|| unsafe { uaccess_exchange(addr as *mut u32, old, new) });
+    match result {
+        Ok(found) => Ok(found as u32),
+        // This knows whether there was no memory.
+        Err(err) => check_write(addr, 4).and(Err(err)),
+    }
 }
 
 pub fn read_vec(addr: usize, len: usize) -> UserResult<Vec<u8>> {

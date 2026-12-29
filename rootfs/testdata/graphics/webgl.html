@@ -1,5 +1,5 @@
 <!doctype html><title>WebGL</title><body style="margin:0"><canvas id=c width=1280 height=720></canvas><script>
-// Draws with WebGL, and tells the server of `graphics.sh` what came of it.
+// Draws with WebGL, and tells the server of `graphics_check` what came of it.
 const say = text => fetch('/say?' + encodeURIComponent(text));
 const gl = c.getContext('webgl2', {preserveDrawingBuffer: true});
 if (!gl) say('WebGL: none'); else {

@@ -361,7 +361,7 @@ The current Linux-like syscall surface is:
 | 199 | `fremovexattr` | Files have no extended attributes: `EOPNOTSUPP`. |
 | 200 | `tkill` | Signal for one thread. |
 | 201 | `time` | Seconds since Unix epoch. |
-| 202 | `futex` | `FUTEX_WAIT`, `FUTEX_WAKE`, both with `_BITSET`, `FUTEX_REQUEUE`, and `FUTEX_CMP_REQUEUE`. Works between processes that share the memory. Bits only choose between waking as many as asked for and waking all, and threads that should move to another futex wake up instead. |
+| 202 | `futex` | `FUTEX_WAIT`, `FUTEX_WAKE`, both with `_BITSET`, `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE`, and `FUTEX_LOCK_PI`, `_LOCK_PI2`, `_TRYLOCK_PI`, and `_UNLOCK_PI`, which know who has the lock, but do not make that thread more urgent. Works between processes that share the memory. Bits only choose between waking as many as asked for and waking all, and threads that should move to another futex wake up instead. |
 | 203 | `sched_setaffinity` | CPUs that a thread may use. At least one must exist. |
 | 204 | `sched_getaffinity` | CPUs that a thread may use and that exist. |
 | 213 | `epoll_create` | See `epoll_create1`. The size must be positive, and has no effect. |

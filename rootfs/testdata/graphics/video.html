@@ -1,0 +1,19 @@
+<!doctype html><title>Video</title><body style="margin:0;background:#000"><video id=v width=1920 height=1080 muted></video><script>
+// Plays a film, and tells the server of `graphics_check` how smooth it was.
+const say = text => fetch('/say?' + encodeURIComponent(text));
+const name = location.search.slice(1);
+let first, last, facts0, facts1;
+const next = (now, facts) => {
+  if (!v.paused) { first ??= now; facts0 ??= facts; last = now; facts1 = facts; }
+  v.requestVideoFrameCallback(next);
+};
+v.requestVideoFrameCallback(next);
+v.onerror = () => say(name + ': error ' + v.error.message);
+v.onended = () => {
+  const shown = facts1.presentedFrames - facts0.presentedFrames;
+  say(name + ': ' + Math.round(shown * 1000 / (last - first)) + ' pictures a second, ' +
+    v.getVideoPlaybackQuality().droppedVideoFrames + ' dropped');
+};
+v.src = name;
+setTimeout(() => v.play().catch(error => say(name + ': ' + error)), 2500);
+</script>

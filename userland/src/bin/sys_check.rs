@@ -96,6 +96,7 @@ pub unsafe extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
         clones(&mut checks);
         threads_of_clone(&mut checks);
         futexes(&mut checks);
+        owned_locks(&mut checks);
         many_messages(&mut checks);
         socket_options(&mut checks);
         small_numbers(&mut checks);
@@ -2809,6 +2810,95 @@ fn futexes(checks: &mut Checks) {
             number == 0 || wait_while(end, number)
         });
         checks.that("they go on", have_ended);
+    }
+}
+
+/// Futexes that say who has the lock, which PulseAudio and `pthread_mutexattr_setprotocol` need
+fn owned_locks(checks: &mut Checks) {
+    const EAGAIN: isize = -11;
+    const EDEADLK: isize = -35;
+    const ETIMEDOUT: isize = -110;
+    const WAITERS: u32 = 1 << 31;
+    let own = call_with(186, &[]) as u32;
+    // The lock, whether somebody is inside, how often it was taken, and how often by two at once
+    let words = [const { AtomicU32::new(0) }; 4];
+    let place = words[0].as_ptr() as usize;
+    let past = [1i64, 0];
+    let past = past.as_ptr() as usize;
+    for (name, before, op, time, expected, after) in [
+        ("a free lock", 0, LOCK, 0, 0, own),
+        ("a lock that one has", own, LOCK, 0, EDEADLK, own),
+        ("trying that", own, 0x88, 0, EDEADLK, own),
+        ("giving it back", own, UNLOCK, 0, 0, 0),
+        ("giving it to who waits", own | WAITERS, UNLOCK, 0, 0, 0),
+        ("giving back what is free", 0, UNLOCK, 0, EPERM, 0),
+        ("giving back that of another", 1, UNLOCK, 0, EPERM, 1),
+        ("trying a free lock", 0, 0x88, 0, 0, own),
+        ("trying that of another", 1, 0x88, 0, EAGAIN, 1 | WAITERS),
+        ("a limit that is over", 1, LOCK, past, ETIMEDOUT, 1 | WAITERS),
+        ("the same for the other clock", 1, 0x8d, past, ETIMEDOUT, 1 | WAITERS),
+        ("a lock of nobody", 0x3fff_fff0, LOCK, 0, ESRCH, 0x3fff_fff0),
+        ("a clock for the first kind", 0, LOCK | 0x100, 0, ENOSYS, 0),
+    ] {
+        words[0].store(before, Ordering::SeqCst);
+        checks.is(name, call_with(FUTEX, &[place, op, 0, time]), expected);
+        checks.is("  the lock", words[0].load(Ordering::SeqCst) as isize, after as isize);
+    }
+    checks.is("a lock in the kernel", call_with(FUTEX, &[KERNEL, LOCK, 0, 0]), EFAULT);
+    // Private memory without a name, only for reading
+    let fixed = call_with(9, &[0, 4096, 1, 0x22, usize::MAX, 0]);
+    checks.that("memory only for reading", fixed > 0);
+    let result = call_with(FUTEX, &[fixed as usize, LOCK, 0, 0]);
+    checks.is("cannot have a lock", result, EFAULT);
+    let _ = call_with(11, &[fixed as usize, 4096]);
+
+    words[0].store(own, Ordering::SeqCst);
+    let ends = [const { AtomicU32::new(1) }; 4];
+    let mut stacks = vec![vec![0usize; 2048]; ends.len()];
+    for (stack, end) in stacks.iter_mut().zip(&ends) {
+        let flags = LINUX_THREAD | 0x100_0000 | CLEAR_NUMBER;
+        let _ = clone_thread(flags, stack, [end, end], take_often, &words[0]);
+    }
+    let _ = checks::sleep(20);
+    let waits = words[0].load(Ordering::SeqCst) == own | WAITERS;
+    let is_untouched = words[2].load(Ordering::SeqCst) == 0;
+    checks.that("others wait for the lock", waits && is_untouched);
+    checks.is("they get it", call_with(FUTEX, &[place, UNLOCK]), 0);
+    let have_ended = ends.iter().all(|end| {
+        let number = end.load(Ordering::SeqCst);
+        number == 0 || wait_while(end, number)
+    });
+    checks.that("nobody is forgotten", have_ended);
+    let [count, both] = [&words[2], &words[3]].map(|word| word.load(Ordering::SeqCst));
+    checks.is("everybody had it", count as isize, 4 * ROUNDS as isize);
+    checks.is("nobody had it together with others", both as isize, 0);
+    checks.is("it is free", (words[0].load(Ordering::SeqCst) & !WAITERS) as isize, 0);
+}
+
+const LOCK: usize = 0x86;
+const UNLOCK: usize = 0x87;
+const ROUNDS: u32 = 500;
+
+/// Takes the lock of `owned_locks` as C libraries do, with the kernel only if somebody else has it.
+extern "C" fn take_often(words: *const AtomicU32) {
+    // SAFETY: there are four words, until the thread has ended.
+    let words = unsafe { core::slice::from_raw_parts(words, 4) };
+    let place = words[0].as_ptr() as usize;
+    let own = call_with(186, &[]) as u32;
+    let change = |old, new| {
+        let result = words[0].compare_exchange(old, new, Ordering::SeqCst, Ordering::SeqCst);
+        result.is_ok()
+    };
+    for _ in 0..ROUNDS {
+        if !change(0, own) && call_with(FUTEX, &[place, LOCK, 0, 0]) != 0 {
+            return;
+        }
+        words[3].fetch_add(words[1].swap(1, Ordering::SeqCst), Ordering::SeqCst);
+        words[2].fetch_add(1, Ordering::SeqCst);
+        words[1].store(0, Ordering::SeqCst);
+        if !change(own, 0) {
+            let _ = call_with(FUTEX, &[place, UNLOCK]);
+        }
     }
 }
 

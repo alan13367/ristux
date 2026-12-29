@@ -468,6 +468,42 @@ fn sleep(deadline: u64, remaining: usize) -> Result<u64, i64> {
         .map_err(|err| wait_errno(err, Some(deadline), EAGAIN))
 }
 
+/// The number of the thread that has a lock, in the futex of a lock that knows its owner
+const FUTEX_OWNER: u32 = 0x3fff_ffff;
+/// Somebody waits for the lock, so its owner has to tell the kernel when it is free.
+const FUTEX_WAITERS: u32 = 1 << 31;
+
+/// Takes a lock that knows its owner, or says in it that somebody waits, and returns nothing then.
+/// Whoever has waited cannot know whether others still do, and says so.
+fn take_owned(addr: usize, has_waited: bool) -> Result<Option<()>, i64> {
+    let own = process::current_tid().ok_or(ESRCH)? as u32;
+    let mut word = u32::from_le_bytes(uaccess::read_array(addr)?);
+    loop {
+        let owner = word & FUTEX_OWNER;
+        if owner == own {
+            return Err(EDEADLK);
+        }
+        let is_free = owner == 0;
+        if !is_free && process::process_of_thread(owner.into()).is_none() {
+            // It can have given the lock back meanwhile, and ended afterwards.
+            match u32::from_le_bytes(uaccess::read_array(addr)?) {
+                found if found == word => return Err(ESRCH),
+                found => word = found,
+            }
+            continue;
+        }
+        let new = match (is_free, has_waited) {
+            (true, false) => word & !FUTEX_OWNER | own,
+            (true, true) => word & !FUTEX_OWNER | own | FUTEX_WAITERS,
+            (false, _) => word | FUTEX_WAITERS,
+        };
+        match uaccess::exchange(addr, word, new)? {
+            found if found == word => return Ok(is_free.then_some(())),
+            found => word = found,
+        }
+    }
+}
+
 /// `timeout` is a number for the calls that wake threads, and `other` and `extra` are only for some.
 pub(super) fn futex(
     addr: usize,
@@ -481,8 +517,12 @@ pub(super) fn futex(
     const FUTEX_WAKE: i32 = 1;
     const FUTEX_REQUEUE: i32 = 3;
     const FUTEX_CMP_REQUEUE: i32 = 4;
+    const FUTEX_LOCK_PI: i32 = 6;
+    const FUTEX_UNLOCK_PI: i32 = 7;
+    const FUTEX_TRYLOCK_PI: i32 = 8;
     const FUTEX_WAIT_BITSET: i32 = 9;
     const FUTEX_WAKE_BITSET: i32 = 10;
+    const FUTEX_LOCK_PI2: i32 = 13;
     /// The kernel finds out itself whether other programs have the same memory.
     const FUTEX_PRIVATE_FLAG: i32 = 0x80;
     const FUTEX_CLOCK_REALTIME: i32 = 0x100;
@@ -499,7 +539,7 @@ pub(super) fn futex(
     let event = memory.futex(addr);
     let command = op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
     let is_realtime = op & FUTEX_CLOCK_REALTIME != 0;
-    if is_realtime && !matches!(command, FUTEX_WAIT | FUTEX_WAIT_BITSET) {
+    if is_realtime && !matches!(command, FUTEX_WAIT | FUTEX_WAIT_BITSET | FUTEX_LOCK_PI2) {
         return Err(ENOSYS);
     }
     let has_bits = matches!(command, FUTEX_WAIT_BITSET | FUTEX_WAKE_BITSET);
@@ -507,7 +547,49 @@ pub(super) fn futex(
         return Err(EINVAL);
     }
     let count = |number: i32| usize::try_from(number).map_err(|_| EINVAL);
+    // The time when it ends, and not how long it takes.
+    let read_end = |is_realtime: bool| -> Result<Option<u64>, i64> {
+        if timeout == 0 {
+            return Ok(None);
+        }
+        let end = read_duration(timeout, NANOS)?;
+        Ok(Some(if is_realtime {
+            deadline_after(end.saturating_sub(crate::time::now_nanos()))
+        } else {
+            end
+        }))
+    };
     match command {
+        FUTEX_LOCK_PI | FUTEX_LOCK_PI2 => {
+            let deadline = read_end(is_realtime || command == FUTEX_LOCK_PI)?;
+            let mut has_waited = false;
+            let take = || {
+                let result = take_owned(addr, has_waited).transpose();
+                has_waited = true;
+                result
+            };
+            sched::wait_for(&[event], deadline, take)
+                .map_err(|err| wait_errno(err, deadline, ETIMEDOUT))?
+                .map(|()| 0)
+        }
+        FUTEX_TRYLOCK_PI => take_owned(addr, false)?.map(|()| 0).ok_or(EAGAIN),
+        FUTEX_UNLOCK_PI => {
+            let own = process::current_tid().ok_or(ESRCH)? as u32;
+            let mut word = read()? as u32;
+            loop {
+                if word & FUTEX_OWNER != own {
+                    return Err(EPERM);
+                }
+                match uaccess::exchange(addr, word, 0)? {
+                    found if found == word => break,
+                    found => word = found,
+                }
+            }
+            // Only one of them gets it, but the others have to say again that they wait. `notify_some`
+            // would pass over those that it has woken before.
+            sched::notify(event);
+            Ok(0)
+        }
         FUTEX_WAKE => Ok(sched::notify_some(event, count(value)?) as u64),
         // Nobody keeps the bits of those who wait. Waking one too many is always allowed, because
         // everybody has to look at the value again, but one too few is not.
@@ -534,16 +616,7 @@ pub(super) fn futex(
         FUTEX_WAIT | FUTEX_WAIT_BITSET => {
             let deadline = match command {
                 FUTEX_WAIT => read_deadline(timeout, NANOS)?,
-                _ if timeout == 0 => None,
-                // The time when it ends, and not how long it takes.
-                _ => {
-                    let end = read_duration(timeout, NANOS)?;
-                    Some(if is_realtime {
-                        deadline_after(end.saturating_sub(crate::time::now_nanos()))
-                    } else {
-                        end
-                    })
-                }
+                _ => read_end(is_realtime)?,
             };
             let result = sched::wait_to_be_chosen(event, deadline, || match read() {
                 Ok(current) if current == value => None,

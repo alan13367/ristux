@@ -1032,6 +1032,13 @@ fn check_facts(checks: &mut Checks, fd: i32) {
         "programs find the driver of Linux",
         ask(fd, VERSION, &mut words) == 0 && name.starts_with(b"xe\0"),
     );
+    let mut link = [0u8; 64];
+    let path = c"/sys/dev/char/226:128/device/driver";
+    let len = sys::readlink(path.as_ptr().cast(), &mut link);
+    checks.that("and the link to it", {
+        let link = link.get(..usize::try_from(len).unwrap_or(0));
+        link.is_some_and(|link| link.ends_with(b"/drivers/xe"))
+    });
     let mut buffer = [0u32; 64];
     let mut size_of = |kind: u32| {
         let mut words: Words<10> = [0; 10];

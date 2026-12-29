@@ -1,6 +1,7 @@
 #!/bin/bash
-# Checks programs that draw with the GPU: Vulkan and OpenGL in windows, and WebGL in Firefox. It needs
-# a computer with such a GPU, the network, Firefox, and a user, and installs Mesa.
+# Checks programs that use the GPU: Vulkan and OpenGL in windows, videos, and Firefox with WebGL and
+# videos. It needs a computer with such a GPU, the network, Firefox, and a user, and installs Mesa,
+# Intel's driver for videos, and FFmpeg.
 #
 # Usage: sudo graphics_check USER
 passed=0 failed=0
@@ -12,6 +13,7 @@ right() { # NAME COMMAND...
 user=${1:?usage: graphics_check USER}
 here=/usr/share/testdata/graphics
 work=$(mktemp -d); chmod 777 "$work"
+films=$(mktemp -d -p ~)
 
 # Lets something run in a desktop of its own, for as many seconds at most.
 show() { # SECONDS COMMAND...
@@ -20,8 +22,8 @@ show() { # SECONDS COMMAND...
 
 linux search mesa-egl > /dev/null
 linux install mesa-dri-gallium mesa-egl mesa-gles mesa-gbm mesa-vulkan-intel vulkan-loader \
-    mesa-demos vkmark > "$work/install" 2>&1
-right "Mesa is there" [ $? = 0 ]
+    mesa-demos vkmark intel-media-driver ffmpeg > "$work/install" 2>&1
+right "Mesa and the driver for videos are there" [ $? = 0 ]
 
 # With and without vertical blank. A picture that is forgotten ends in a program that never does.
 for way in fifo mailbox; do
@@ -36,16 +38,28 @@ done
 show 20 eglinfo -B
 right "OpenGL uses the GPU" grep -q "OpenGL.*renderer.*Intel" "$work/out"
 
-python3 "$here/server.py" "$work/said" &
+cp "$here/decode.sh" "$films"
+(cd "$films" && linux run sh decode.sh "$films") > "$work/films" 2>&1
+for film in h264.mp4 hevc.mp4 vp9.webm av1.mp4; do
+    right "the GPU decodes $film as the CPU does" grep -q "$film: the same" "$work/films"
+done
+
+python3 "$here/server.py" "$work/said" "$films" &
 server=$!
 said() { grep -q "$1" "$work/said"; }
 show 25 timeout 20 firefox-esr --kiosk http://127.0.0.1:8799/webgl.html
+for film in h264.mp4 vp9.webm av1.mp4; do
+    show 20 timeout 13 env MOZ_LOG=Dmabuf:4 firefox-esr --kiosk "http://127.0.0.1:8799/video.html?$film"
+    right "Firefox plays $film: $(grep "$film" "$work/said")" \
+        said "$film: \(5[89]\|6[01]\) pictures a second, 1\?[0-9] dropped"
+    right "with the GPU" [ "$(grep -c "Got VA-API DMABufSurface" "$work/out")" -ge 200 ]
+done
 kill $server
 right "WebGL uses the GPU" said "WebGL: .*Intel"
 right "WebGL draws the right pixels" said "WebGL: 0 wrong pixels"
 right "WebGL is smooth: $(grep second "$work/said")" said "WebGL: \(5[5-9]\|6[01]\) pictures"
 
-[ $failed = 0 ] || cat "$work/said"
-rm -r "$work"
+[ $failed = 0 ] || cat "$work/films" "$work/said"
+rm -r "$work" "$films"
 echo "graphics: $passed passed, $failed failed"
 [ $failed = 0 ]

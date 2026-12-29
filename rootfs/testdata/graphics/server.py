@@ -1,4 +1,6 @@
-"""Gives a browser the pages of `graphics.sh`, and writes down what they say."""
+"""Gives a browser the pages of `graphics_check` and its films, and writes down what they say.
+
+Usage: server.py NOTES FILMS"""
 import http.server
 import os
 import sys
@@ -14,6 +16,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.end_headers()
         else:
             super().do_GET()
+
+    def translate_path(self, path):
+        film = os.path.join(sys.argv[2], os.path.basename(path.split("?")[0]))
+        return film if os.path.isfile(film) else super().translate_path(path)
 
     def log_message(self, *_):
         pass

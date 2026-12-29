@@ -53,6 +53,9 @@ impl Vfs {
         self.ensure_directory("/sys/dev/char")?;
         self.ensure_directory("/sys/class/drm")?;
         self.add_link(&format!("{place}/subsystem"), "../../../bus/pci")?;
+        // Intel's driver for video reads this, and breaks in the sandbox of Firefox without it.
+        self.ensure_directory("/sys/bus/pci/drivers/xe")?;
+        self.add_link(&format!("{place}/driver"), "../../../bus/pci/drivers/xe")?;
         for (name, minor) in [("card0", 0), ("renderD128", 128)] {
             let node = format!("{place}/drm/{name}");
             self.add_text(&format!("{node}/dev"), format!("226:{minor}\n"))?;
