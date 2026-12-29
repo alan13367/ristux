@@ -1,6 +1,6 @@
 #!/bin/bash
-# Checks programs that use the GPU: Vulkan and OpenGL in windows, videos, and Firefox with WebGL and
-# videos. It needs a computer with such a GPU, the network, Firefox, and a user, and installs Mesa,
+# Checks programs that use the GPU: Vulkan and OpenGL in windows, videos, `player`, and Firefox with
+# WebGL and videos. It needs a computer with such a GPU, the network, Firefox, and a user, and installs Mesa,
 # Intel's driver for videos, and FFmpeg.
 #
 # Usage: sudo graphics_check USER
@@ -43,6 +43,18 @@ cp "$here/decode.sh" "$films"
 for film in h264.mp4 hevc.mp4 vp9.webm av1.mp4; do
     right "the GPU decodes $film as the CPU does" grep -q "$film: the same" "$work/films"
 done
+
+for film in "$films"/own-*.m??; do
+    right "Ristux decodes ${film##*/} as FFmpeg does" \
+        [ "$(video_check --raw "$film" | md5sum)" = "$(cat "$film.sum")" ]
+done
+right "films can be damaged, and go on from anywhere" \
+    video_check "$here/film.mp4" "$films/h264.mp4" "$films/own-open.mkv"
+
+cp "$films/h264.mp4" "$work"; chmod a+r "$work/h264.mp4"
+timeout 20 seat -f "$user" /bin/desktop /bin/player --report "$work/h264.mp4" > "$work/player" 2>&1
+right "the player shows all pictures in time: $(grep shown "$work/player")" \
+    grep -q "^\(29[7-9]\|300\) pictures shown, [0-3] left out; [0-4]\.. ms" "$work/player"
 
 python3 "$here/server.py" "$work/said" "$films" &
 server=$!

@@ -35,7 +35,7 @@ use std::{
     process::ExitCode,
     rc::Rc,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use wayland_server::{
@@ -218,6 +218,8 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
     let mut enlarged: Option<Rc<Picture>> = None;
     // Somebody waits for the time of the next picture, and there is nothing new for it yet.
     let mut wants_time = false;
+    // How long the last pictures took to draw, more or less.
+    let mut effort = Duration::ZERO;
 
     while !desktop.is_over {
         if std::mem::take(&mut desktop.wants_terminal)
@@ -279,10 +281,17 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
             next = next.into_iter().chain(own).min();
         }
         let area = Rect::new(0, 0, size.0, size.1);
-        if desktop.wants_frame
+        // What other programs send until then is in the same picture. The processor may take longer than
+        // there is time, so it always starts at once.
+        let start = screen.last_moment() - effort;
+        let can_wait = screen.is_on_gpu() && Instant::now() < start;
+        if desktop.wants_frame && !screen.is_busy() && can_wait {
+            next = next.into_iter().chain([start]).min();
+        } else if desktop.wants_frame
             && !screen.is_busy()
             && let Some((items, mut damage)) = desktop.next_picture(area)
         {
+            let start = Instant::now();
             wants_time = damage.is_empty();
             if wants_time {
                 // Somebody only wants to know the time of the next picture.
@@ -321,6 +330,7 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
                 desktop.draw_all();
             }
             if !wants_time {
+                effort = start.elapsed().max(effort * 7 / 8);
                 screen.show(&damage)?;
             }
         }

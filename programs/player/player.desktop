@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
-Name=Music
-Name[es]=Música
-Comment=Plays music
-Comment[es]=Reproduce música
+Name=Player
+Name[es]=Reproductor
+Comment=Plays music and films
+Comment[es]=Reproduce música y películas
 Exec=/bin/player %f
 Icon=music
-MimeType=audio/mpeg;audio/flac;audio/ogg;audio/mp4;audio/aac;audio/aiff;audio/wav;audio/x-matroska;
-Keywords=player;audio;song;mp3;reproductor;canciones;
+MimeType=audio/mpeg;audio/flac;audio/ogg;audio/mp4;audio/aac;audio/aiff;audio/wav;audio/x-matroska;video/mp4;video/x-matroska;
+Keywords=player;audio;song;music;mp3;video;film;movie;reproductor;canciones;música;películas;

@@ -18,7 +18,7 @@ use ristux_drawing::{
     paint::{Canvas, Content, CpuPainter, Item, Painter, Picture},
     pixels::{Foreign, Pixels, Place, Tiles},
 };
-use ristux_gpu::{Buffer, Device, GpuPainter};
+use ristux_gpu::{Buffer, Colors, Device, Film, FilmPainter, GpuPainter};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -347,6 +347,106 @@ fn check_others(checks: &mut Checks, painter: &mut GpuPainter, device: &Arc<Devi
 }
 
 /// The processor goes on when the GPU cannot.
+/// Draws parts of films in other sizes, and compares them with what the processor calculates.
+fn check_films(checks: &mut Checks, device: &Arc<Device>) -> Result<()> {
+    const ROW: u32 = 128;
+    const ROWS: u32 = 64;
+    let mut dice = Dice(0x51f1_5e5d);
+    let mut memory = device.buffer((ROW * (ROWS + ROWS / 2)) as usize)?;
+    memory.words_mut().iter_mut().for_each(|word| {
+        // Neighbors are not too different, as in films, or a little step makes a large difference.
+        let base = dice.next() & 0x3f3f_3f3f;
+        *word = base + 0x5050_5050;
+    });
+    let bytes: Vec<u8> = memory
+        .words()
+        .iter()
+        .flat_map(|it| it.to_le_bytes())
+        .collect();
+    let byte = |x: i32, y: i32| f32::from(bytes[tiled(Tiles::Y, ROW as usize, x as usize, y as usize)]);
+    let mut painter = FilmPainter::new(device)?;
+    let size = (100, 90);
+    let row = 448;
+    let areas = [
+        Rect::new(3, 5, 70, 50),
+        Rect::new(0, 0, 100, 90),
+        Rect::new(10, 60, 40, 30),
+        Rect::new(99, 1, 1, 80),
+    ];
+    for (index, area) in areas.into_iter().enumerate() {
+        for (matrix, is_full_range) in [(1, false), (6, true), (9, false)] {
+            let film = Film {
+                address: memory.address,
+                row: ROW,
+                rows: ROWS,
+                start: (0, 0),
+                size: (70, 50),
+                colors: Colors {
+                    matrix,
+                    is_full_range,
+                },
+            };
+            let mut target = device.buffer_for_screen(row * size.1 as usize)?;
+            target.words_mut().fill(0x1234_5678);
+            let place = Place {
+                address: target.address,
+                row: row as u32,
+                tiles: Tiles::None,
+                is_shared: true,
+            };
+            painter.draw(&film, place, size, area)?;
+            // Between four pixels, of which none is beyond the edges
+            let read = |x: f32, y: f32, limit: (i32, i32), at: &dyn Fn(i32, i32) -> f32| {
+                let (x, y) = (x - 0.5, y - 0.5);
+                let part = |value: f32, right: f32| [1.0 - (value - right), value - right];
+                let (across, down) = (part(x, x.floor()), part(y, y.floor()));
+                let mut sum = 0.0;
+                for (dy, down) in down.into_iter().enumerate() {
+                    for (dx, across) in across.into_iter().enumerate() {
+                        let x = (x.floor() as i32 + dx as i32).clamp(0, limit.0 - 1);
+                        let y = (y.floor() as i32 + dy as i32).clamp(0, limit.1 - 1);
+                        sum += at(x, y) * across * down;
+                    }
+                }
+                sum / 255.0
+            };
+            let factors = film.colors.factors();
+            let mut most = 0;
+            let mut is_kept = true;
+            for (at, pixel) in target.words().iter().enumerate() {
+                let (x, y) = ((at % (row / 4)) as i32, (at / (row / 4)) as i32);
+                if y >= size.1 || x >= size.0 {
+                    continue;
+                }
+                if !area.contains(Point::new(x, y)) {
+                    is_kept &= *pixel == 0x1234_5678;
+                    continue;
+                }
+                let place = |at: i32, start: i32, len: i32, whole: i32| {
+                    ((at - start) as f32 + 0.5) * whole as f32 / len as f32
+                };
+                let x = place(x, area.x, area.width, 70);
+                let y = place(y, area.y, area.height, 50);
+                let bright = read(x, y, (70, 50), &byte);
+                let color = |number: i32| {
+                    let at = |x: i32, y: i32| byte(x * 2 + number, ROWS as i32 + y);
+                    read(x / 2.0 + 0.25, y / 2.0, (35, 25), &at)
+                };
+                let film = [bright, color(0), color(1)];
+                let rgb = factors.map(|[a, b, c, more]| {
+                    let sum = a * film[0] + b * film[1] + c * film[2] + more;
+                    (sum.clamp(0.0, 1.0) * 255.0).round() as u32
+                });
+                let right = rgb[0] << 16 | rgb[1] << 8 | rgb[2];
+                most = most.max(distance(*pixel & 0xff_ffff, right));
+            }
+            checks.that(&format!("film {index} {matrix}: {most} away"), most <= 2);
+            checks.that(&format!("around film {index} {matrix}"), is_kept);
+        }
+    }
+    Ok(())
+}
+
 fn check_end(checks: &mut Checks, painter: &mut GpuPainter, device: &Device) {
     let nowhere = 0x1000;
     let result = device.run(nowhere, Duration::from_secs(10));
@@ -495,6 +595,7 @@ fn run() -> Result<bool> {
     check_each(&mut checks, &mut painter);
     check_scenes(&mut checks, &mut painter);
     check_others(&mut checks, &mut painter, &device)?;
+    check_films(&mut checks, &device)?;
     check_end(&mut checks, &mut painter, &device);
     println!(
         "paint_check: {} passed, {} failed",

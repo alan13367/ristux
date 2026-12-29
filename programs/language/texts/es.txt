@@ -1077,8 +1077,8 @@ Abrir archivos
 Open in a terminal
 Abrir en un terminal
 
-Open music from the files, or with `player FILE`.
-Abre música desde los archivos, o con `player ARCHIVO`.
+Open music or a film from the files, or with `player FILE`.
+Abre música o una película desde los archivos, o con `player ARCHIVO`.
 
 Open {}
 Abrir {}
@@ -2180,6 +2180,12 @@ no hay escritorio para mostrar {}
 
 there is no home directory
 no hay carpeta personal
+
+There is only sound, because there is no decoder for this film.
+Solo hay sonido, porque no hay ningún decodificador para esta película.
+
+there is no decoder for this film
+no hay ningún decodificador para esta película
 
 there is no sound in this file
 no hay sonido en este archivo

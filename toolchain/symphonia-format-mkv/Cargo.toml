@@ -1,0 +1,17 @@
+[package]
+name = "symphonia-format-mkv"
+version = "0.6.1"
+edition = "2024"
+license = "MPL-2.0"
+repository = "https://github.com/pdeljanov/Symphonia"
+description = "Pure Rust MKV/WebM demuxer (a part of project Symphonia)."
+
+# The crate of Symphonia with one change, in `seek_track_by_ts`: after a jump, the time of the cluster was
+# wrong for all but the first, so everything until the next one was skipped. This can go when a release of
+# Symphonia has it.
+
+[dependencies]
+lazy_static = "1"
+log = "0.4"
+symphonia-common = "0.6.1"
+symphonia-core = "0.6.1"

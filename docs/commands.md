@@ -23,7 +23,7 @@ when it does not.
 | `programs/` in this repository, with `std` | All others of a usual system; see [below](#our-own) |
 | `programs/desktop` and `programs/terminal` | `desktop` and `terminal`; see [desktop.md](desktop.md) |
 | `programs/shell` | `panel`, `launcher`, `settings`, `files`, `editor`, `calculator`, `pictures`, `assistant`, `screenshot`, `notify-send`, `xdg-open`, and others, the programs of the desktop |
-| `programs/player` | `player`, which plays music, also in a terminal with `--no-window`. Its decoders are Symphonia, which is under the MPL-2.0; the source is at `https://github.com/pdeljanov/Symphonia` |
+| `programs/player` | `player`, which plays music, also in a terminal with `--no-window`, and films with the GPU. Its decoders are Symphonia, which is under the MPL-2.0; the source is at `https://github.com/pdeljanov/Symphonia` |
 | `userland/` in this repository, without it | What belongs to this system, such as `init`, `login`, `su`, `sudo`, `passwd`, and `edit` |
 
 ### Our own

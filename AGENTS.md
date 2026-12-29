@@ -105,7 +105,7 @@ the user asks for it. Run those of what you have changed:
 | Interrupts, `hardware_errors.rs`, entry code | `hardware`, and `processes` with `BOOT_OPTIONS=pti=on` |
 | USB, input | `usb`, `input`, `sticks`, `adapter` |
 | Sound, urgent threads | `sound`, `music` |
-| `drivers/gpu/`, `syscall/linux/gpu.rs`, `programs/gpu` | `gpu_check`, `paint_check`, and `graphics_check USER` on a computer with an Intel N-series processor; QEMU has no such GPU |
+| `drivers/gpu/`, `syscall/linux/gpu.rs`, `programs/gpu`, `programs/video` | `unit_tests.py gpu video`, `gpu_check`, `paint_check`, `video_check`, and `graphics_check USER` on a computer with an Intel N-series processor; QEMU has no such GPU |
 | Console, screen, power | `terminals`, `screen`, `display`, `sizes`, `poweroff-button` |
 | Encryption, `aes.rs`, `unlock`, `programs/luks` | `encryption`, `damage`, `scripts/check_install.py uefi-encrypted` |
 | `init`, installer, `firmware.rs` | `install` |
@@ -116,6 +116,7 @@ the user asks for it. Run those of what you have changed:
 | `programs/git` | `unit_tests.py git`, `git`, `commands` |
 | `tmux`, `ssh`, `rsync`, `models` | `sessions`, `ssh`, `rsync`, `models` |
 | `desktop`, `drawing`, `window`, `toolkit`, `seat` | `desktop`, `window`, `spaces`, `shell`, `links`, `writing`, `screenshots` |
+| `programs/player`, `programs/video` | `unit_tests.py player video`, `music`, `apps`; films need the GPU of the target |
 | A program in `programs/shell`, `settings` | `apps`, `shell`, `settings`, `writing` |
 | `screen`, `assistant`, how elements describe themselves | `screen-use` |
 | `toolchain/`, the linker, the assembler | `rust-std`, `cargo-tests`, `toolchain` |

@@ -8,8 +8,10 @@
 
 pub mod commands;
 pub mod device;
+pub mod film;
 pub mod painter;
 pub mod shaders;
 
 pub use device::{Buffer, Device};
+pub use film::{Colors, Film, FilmPainter};
 pub use painter::GpuPainter;

@@ -8,6 +8,7 @@ mod clipboard;
 mod describer;
 mod events;
 pub mod files;
+mod inlay;
 mod others;
 mod system;
 
@@ -31,7 +32,7 @@ use ristux_drawing::{
 pub use ristux_keyboard::Typed;
 use wayland_client::{
     Connection, DispatchError, EventQueue, QueueHandle,
-    backend::WaylandError,
+    backend::{ReadEventsGuard, WaylandError},
     protocol::{
         wl_buffer::WlBuffer,
         wl_compositor::WlCompositor,
@@ -47,6 +48,10 @@ use wayland_protocols::ext::workspace::v1::client::ext_workspace_manager_v1::Ext
 use wayland_protocols::{
     wp::{
         cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+        idle_inhibit::zv1::client::{
+            zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1,
+            zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
+        },
         primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
     },
     xdg::{
@@ -68,6 +73,7 @@ pub use clipboard::{Dropped, Selection, Things, Wish};
 pub use describer::Description;
 use describer::RistuxDescriberV1;
 use events::State;
+pub use inlay::{Inlay, Shown};
 pub use others::{Action, Other, Workspace};
 pub use system::Watch;
 pub use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
@@ -217,6 +223,9 @@ pub struct Window {
     picture: Picture,
     buffers: Vec<Buffer>,
     title: String,
+    /// What lets the screen stay on
+    awake: Option<ZwpIdleInhibitManagerV1>,
+    stays_awake: Option<ZwpIdleInhibitorV1>,
 }
 
 /// As many as one that is shown, one that waits, and one to draw into.
@@ -281,6 +290,7 @@ impl Window {
         let shapes = globals.shapes.as_ref();
         state.describer = globals.describer.clone();
         state.shapes = shapes.map(|it| it.get_pointer(&pointer, &handle, ()));
+        state.pointer = Some(pointer);
         state.clipboard.connect(
             globals.clipboard.clone(),
             globals.primary.clone(),
@@ -302,6 +312,8 @@ impl Window {
             picture: Picture::default(),
             buffers: Vec::new(),
             title: title.into(),
+            awake: globals.awake,
+            stays_awake: None,
         };
         // The desktop answers with a size, or leaves it to the program.
         while window.state.configured.is_none() {
@@ -336,6 +348,24 @@ impl Window {
     /// What the pointer looks like in this window.
     pub fn set_shape(&mut self, shape: Shape) {
         self.state.set_shape(shape);
+    }
+
+    /// While the user only watches, the pointer is in the way.
+    pub fn hide_pointer(&mut self, is_hidden: bool) {
+        self.state.hide_pointer(is_hidden);
+    }
+
+    /// Lets the screen stay as it is, also when nobody touches anything for a long time.
+    pub fn stay_awake(&mut self, is_wanted: bool) {
+        if is_wanted == self.stays_awake.is_some() {
+            return;
+        }
+        if let Some(old) = self.stays_awake.take() {
+            old.destroy();
+        } else if let Some(awake) = &self.awake {
+            let handle = self.queue.handle();
+            self.stays_awake = Some(awake.create_inhibitor(&self.surface, &handle, ()));
+        }
     }
 
     /// All sizes that the screen can have, with how many pictures in a second. The one that it has
@@ -548,19 +578,14 @@ impl Window {
         let transfers = self.state.clipboard.files();
         let connection = self.connection.as_fd();
         let mut is_quiet = true;
-        system::wait(connection, files, &transfers, timeout)?.map_or(Ok(()), |is_ready| {
+        if let Some(is_ready) = system::wait(connection, files, &transfers, timeout)? {
             is_quiet = !is_ready.connection;
             if let Some(guard) = guard.filter(|_| is_ready.connection) {
-                match guard.read() {
-                    Ok(_) => {}
-                    Err(WaylandError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(error) => return Err(plain(error)),
-                }
+                read(guard)?;
             }
             let events = self.state.clipboard.transfer(&is_ready.transfers);
             self.state.events.extend(events);
-            Ok(())
-        })?;
+        }
         self.dispatch()?;
         // After a busy time, the end of a key may be among what has just come, or behind it.
         if is_quiet {
@@ -570,17 +595,33 @@ impl Window {
     }
 
     fn dispatch(&mut self) -> io::Result<()> {
-        self.queue
-            .dispatch_pending(&mut self.state)
-            .map_err(|error| match error {
-                DispatchError::Backend(error) => plain(error),
-                error => io::Error::other(error),
-            })?;
+        dispatch(&mut self.queue, &mut self.state)?;
         self.apply_size();
-        match self.connection.flush() {
-            Err(WaylandError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
-            result => result.map_err(plain),
-        }
+        flush(&self.connection)
+    }
+}
+
+fn dispatch<T>(queue: &mut EventQueue<T>, state: &mut T) -> io::Result<()> {
+    let result = queue.dispatch_pending(state);
+    result.map(drop).map_err(|error| match error {
+        DispatchError::Backend(error) => plain(error),
+        error => io::Error::other(error),
+    })
+}
+
+fn flush(connection: &Connection) -> io::Result<()> {
+    unless_busy(connection.flush())
+}
+
+/// Takes what the desktop has sent, for the queues of all threads.
+fn read(guard: ReadEventsGuard) -> io::Result<()> {
+    unless_busy(guard.read().map(drop))
+}
+
+fn unless_busy(result: Result<(), WaylandError>) -> io::Result<()> {
+    match result {
+        Err(WaylandError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        result => result.map_err(plain),
     }
 }
 
@@ -610,6 +651,7 @@ struct Globals {
     panels: Option<ZwlrLayerShellV1>,
     shapes: Option<WpCursorShapeManagerV1>,
     describer: Option<RistuxDescriberV1>,
+    awake: Option<ZwpIdleInhibitManagerV1>,
 }
 
 impl Globals {
@@ -642,6 +684,7 @@ impl Globals {
             panels: bind!("zwlr_layer_shell_v1", 4),
             shapes: bind!("wp_cursor_shape_manager_v1", 1),
             describer: bind!("ristux_describer_v1", 1),
+            awake: bind!("zwp_idle_inhibit_manager_v1", 1),
         })
     }
 }

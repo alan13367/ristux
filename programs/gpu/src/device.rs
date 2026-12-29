@@ -34,8 +34,9 @@ const FINISHES_WITH: u32 = 0x4008_6203;
 
 /// The GPU of the N150, and its sisters with the same parts.
 const KNOWN: [u32; 5] = [0x46d0, 0x46d1, 0x46d2, 0x46d3, 0x46d4];
-/// The engine for 3D
+/// The engines for 3D, and for decoding videos
 const RENDER: u32 = 0;
+const VIDEO: u32 = 2;
 /// Buffers get addresses from here on. The lowest ones stay free, so that a mistake is noticed.
 const FIRST: u64 = 1 << 32;
 const LAST: u64 = 1 << 46;
@@ -82,6 +83,8 @@ struct Addresses {
 pub struct Device {
     file: File,
     vm: u32,
+    /// The engine that does its work
+    engine: u32,
     queue: AtomicU32,
     /// Tells about the end of the last work.
     end: u32,
@@ -91,6 +94,15 @@ pub struct Device {
 impl Device {
     /// Fails if there is no GPU, or none that is known here.
     pub fn open() -> Result<Arc<Self>> {
+        Self::open_engine(RENDER)
+    }
+
+    /// The same for decoding videos instead of drawing
+    pub fn open_for_videos() -> Result<Arc<Self>> {
+        Self::open_engine(VIDEO)
+    }
+
+    fn open_engine(engine: u32) -> Result<Arc<Self>> {
         let file = File::options().read(true).write(true).open(PLACE)?;
         let unknown = || io::Error::from(io::ErrorKind::Unsupported);
         let mut name = [0u8; 8];
@@ -104,12 +116,13 @@ impl Device {
         let mut words = [0; 8];
         ask(&file, CREATE_VM, &mut words)?;
         let vm = words[3];
-        let queue = AtomicU32::new(new_queue(&file, vm)?);
+        let queue = AtomicU32::new(new_queue(&file, vm, engine)?);
         let mut words = [0; 2];
         ask(&file, CREATE_OBJECT, &mut words)?;
         Ok(Arc::new(Self {
             file,
             vm,
+            engine,
             queue,
             end: words[0],
             addresses: Mutex::new(Addresses {
@@ -283,7 +296,7 @@ impl Device {
 
     /// Starts again with a new queue after an error. The buffers stay.
     pub fn renew(&self) -> Result<()> {
-        let new = new_queue(&self.file, self.vm)?;
+        let new = new_queue(&self.file, self.vm, self.engine)?;
         let old = self.queue.swap(new, Ordering::Relaxed);
         ask(&self.file, END_QUEUE, &mut [old, 0, 0, 0, 0, 0])
     }
@@ -301,8 +314,8 @@ impl Device {
     }
 }
 
-fn new_queue(file: &File, vm: u32) -> Result<u32> {
-    let place = [RENDER, 0u32];
+fn new_queue(file: &File, vm: u32, engine: u32) -> Result<u32> {
+    let place = [engine, 0u32];
     let mut words = [0; 12];
     (words[2], words[3]) = (1 | 1 << 16, vm);
     [words[6], words[7]] = address(&place);

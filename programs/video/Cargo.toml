@@ -1,0 +1,11 @@
+[package]
+name = "ristux-video"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Decodes videos with the GPU. See `docs/desktop.md`.
+
+[dependencies]
+ristux-gpu = { path = "../gpu" }
+symphonia = { version = "0.6.1", default-features = false, features = ["isomp4", "mkv"] }

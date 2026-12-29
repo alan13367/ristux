@@ -12,6 +12,10 @@ use wayland_protocols::{
     ext::workspace::v1::server::ext_workspace_manager_v1::ExtWorkspaceManagerV1,
     wp::{
         cursor_shape::v1::server::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+        idle_inhibit::zv1::server::{
+            zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1,
+            zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
+        },
         linux_dmabuf::zv1::server::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
         primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
     },
@@ -144,6 +148,8 @@ pub struct Desktop {
     pub is_locked: bool,
     /// When the user did something last.
     pub last_input: Instant,
+    /// While one of these surfaces is seen, the screen does not lock by itself: films play there.
+    pub awake: Vec<(ZwpIdleInhibitorV1, Key)>,
     titles: HashMap<Key, (Title, u32, Rc<Picture>)>,
     pub fonts: Fonts,
     /// What the screen shows.
@@ -200,6 +206,7 @@ impl Desktop {
         display.create_global::<Self, XdgWmBase, ()>(4, ());
         display.create_global::<Self, WpCursorShapeManagerV1, ()>(1, ());
         display.create_global::<Self, ZxdgDecorationManagerV1, ()>(1, ());
+        display.create_global::<Self, ZwpIdleInhibitManagerV1, ()>(1, ());
         display.create_global::<Self, WlDataDeviceManager, ()>(3, ());
         display.create_global::<Self, ZwpPrimarySelectionDeviceManagerV1, ()>(1, ());
         Self {
@@ -243,6 +250,7 @@ impl Desktop {
             wants_lock: false,
             is_locked: false,
             last_input: Instant::now(),
+            awake: Vec::new(),
             titles: HashMap::new(),
             fonts: load_fonts(),
             last: Vec::new(),
@@ -394,7 +402,10 @@ impl Desktop {
     }
 
     /// When the screen locks by itself, if nobody does anything until then.
-    pub fn lock_at(&self) -> Option<Instant> {
+    pub fn lock_at(&mut self) -> Option<Instant> {
+        if self.awake.iter().any(|(_, key)| self.is_seen(*key)) {
+            self.last_input = Instant::now();
+        }
         let minutes = self.settings.lock_minutes;
         let time = Duration::from_secs(u64::from(minutes) * 60);
         let is_wanted = minutes > 0 && !self.is_locked;

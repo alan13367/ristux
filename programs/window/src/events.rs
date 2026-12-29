@@ -23,9 +23,15 @@ use wayland_client::{
         wl_surface::WlSurface,
     },
 };
-use wayland_protocols::wp::cursor_shape::v1::client::{
-    wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1},
-    wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+use wayland_protocols::wp::{
+    cursor_shape::v1::client::{
+        wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1},
+        wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+    },
+    idle_inhibit::zv1::client::{
+        zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1,
+        zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
+    },
 };
 use wayland_protocols::xdg::{
     decoration::zv1::client::{
@@ -102,6 +108,8 @@ pub struct State {
 
     /// What the pointer should look like, and the number of its arrival.
     shape: Shape,
+    hides_pointer: bool,
+    pub pointer: Option<WlPointer>,
     entered: Option<u32>,
     pub shapes: Option<WpCursorShapeDeviceV1>,
     pub describer: Option<RistuxDescriberV1>,
@@ -144,6 +152,8 @@ impl State {
             delay: Duration::from_millis(400),
             period: None,
             shape: Shape::Default,
+            hides_pointer: false,
+            pointer: None,
             entered: None,
             shapes: None,
             describer: None,
@@ -167,9 +177,21 @@ impl State {
         }
     }
 
+    pub fn hide_pointer(&mut self, is_hidden: bool) {
+        if self.hides_pointer != is_hidden {
+            self.hides_pointer = is_hidden;
+            self.tell_shape();
+        }
+    }
+
     fn tell_shape(&self) {
-        if let Some((device, serial)) = self.shapes.as_ref().zip(self.entered) {
-            device.set_shape(serial, self.shape);
+        let Some(serial) = self.entered else {
+            return;
+        };
+        match (&self.pointer, &self.shapes) {
+            (Some(pointer), _) if self.hides_pointer => pointer.set_cursor(serial, None, 0, 0),
+            (_, Some(device)) => device.set_shape(serial, self.shape),
+            _ => {}
         }
     }
 
@@ -518,6 +540,8 @@ delegate_noop!(State: WpCursorShapeDeviceV1);
 delegate_noop!(State: ZwlrLayerShellV1);
 delegate_noop!(State: WlShmPool);
 delegate_noop!(State: ZxdgDecorationManagerV1);
+delegate_noop!(State: ZwpIdleInhibitManagerV1);
+delegate_noop!(State: ZwpIdleInhibitorV1);
 delegate_noop!(State: ignore WlShm);
 delegate_noop!(State: ignore WlSurface);
 delegate_noop!(State: ignore WlSeat);

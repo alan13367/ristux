@@ -83,7 +83,8 @@ Each line only knows the one below it. The kernel knows nothing about windows.
   shows the console of the desktop then, if there is a screen for it. The first terminal always
   has its login, so a desktop that is broken keeps nobody out.
 - **A compositor of our own** in Rust, without C, like the rest of the system. It speaks Wayland
-  with the stable protocols `xdg-shell`, `layer-shell` for panels, and `wl_shm` for pictures.
+  with the stable protocols `xdg-shell`, `layer-shell` for panels, and `wl_shm` for pictures. A program that
+  shows a film keeps the screen from being locked (`idle-inhibit`), but only while its window can be seen.
 - **Programs that draw with the GPU** hand over its memory (`linux-dmabuf`, version 4), which the desktop draws
   without copying it. It is offered only while the GPU draws the desktop. A picture that is not finished yet
   waits, with what the program has sent after it, and the older one stays until then.
@@ -91,7 +92,9 @@ Each line only knows the one below it. The kernel knows nothing about windows.
   whoever has it mapped then dies. So `pread` copies the parts that are new, and the program gets
   its buffer back at once. A graphics card needs such a copy, too.
 - **Who only asks for the time of the next picture** gets it at the last moment, because most programs send
-  a picture right afterwards, which would otherwise come one too late.
+  a picture right afterwards, which would otherwise come one too late. With the GPU, the desktop also draws at
+  the last moment, about 2 ms before the screen needs the picture. So a film and the bar above it, which come
+  from two threads, are in the same one.
 - **A list of what is on the screen** is made for each picture and compared with the last one. Only
   what differs is drawn, and nothing at all while nothing changes.
 - **Panel, launcher, and notifications are ordinary programs** that the compositor starts, and
@@ -177,9 +180,15 @@ Each line only knows the one below it. The kernel knows nothing about windows.
 - `editor`: text and code with colors, a search, and undoing. When another program has changed the file, it
   reads it again, or asks if the user has changed it, too: agents and people often work on the same file.
 - `pictures`: PNG and JPEG files, and the arrow keys for those beside it.
-- `player`, in `programs/player`: MP3, AAC, ALAC, FLAC, Vorbis, and WAV, with the decoders of Symphonia.
-  `player --no-window FILE` plays in a terminal. Videos open in Firefox, because there are no decoders in Rust
-  for what most of them use.
+- `player`, in `programs/player`: MP3, AAC, ALAC, FLAC, Vorbis, and WAV, with the decoders of Symphonia, and
+  films. `player --no-window FILE` plays only the sound, in a terminal.
+  - *Films* are MP4 or Matroska files with H.264, 8 bits, and whole pictures, up to 4096 pixels wide. The crate
+    `programs/video` reads them and has the GPU decode them. All others, and all films without a GPU, open in
+    another program that says it can show them, such as Firefox. Without one, only the sound plays.
+  - *The sound is the clock.* A picture is shown when the sound in the speakers has come to it, and left out if
+    it is too late. Without a sound card, the clock of the computer takes its place.
+  - *The film has a surface and a thread of its own,* so the bar and the menus never hold it up.
+  - `player --report FILE` plays once, and says how many pictures were shown and how far they were from the sound.
 - `screenshot`: Print for a part or all of the screen, Shift+Print for all of it, and Alt+Print for the window
   in front. The picture goes into `~/Pictures` and to the clipboard.
 - `xdg-open`: opens a file with the program for its kind, and an address with the browser. Without one, it shows
@@ -286,8 +295,9 @@ The desktop and the installer speak English, German, Spanish, and French.
 
 - **The screen:** one monitor. Its size can only be changed with the chips in
   [drivers.md](drivers.md#sizes-of-the-screen), and with others than Intel's, moving pictures can tear.
-- **Programs:** an own player for videos, and music in Opus. Firefox plays both, and shows PDF files. There
-  is no program for backups or for recording sound; `rsync` and `arecord` do it in a terminal.
+- **Programs:** films in our own player with anything but H.264, and music in Opus. Firefox plays both, and
+  shows PDF files. There is no program for backups or for recording sound; `rsync` and `arecord` do it in a
+  terminal.
 - **For programs for Linux:** microphones, scaling, input methods, and
   windows of X11.
 - **Typing** Chinese, Japanese, and Korean takes input methods. Text from right to left is not laid

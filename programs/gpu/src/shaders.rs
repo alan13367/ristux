@@ -155,6 +155,22 @@ fn load(message: u8, picture: u8, to: u8, x: u8, y: u8) -> Code {
     ]
 }
 
+/// Reads a picture between its pixels, at a place in pixels. The answer has one value or two.
+fn read(message: u8, picture: u8, (to, values): (u8, u8), x: u8, y: u8) -> Code {
+    let mut code = load(message, picture, to, x, y);
+    (code[6], code[14]) = (values << 4 | 4, 0);
+    code
+}
+
+/// The same number for all pixels
+fn number(to: u8, value: f32) -> Code {
+    let mut code = [0; 16];
+    (code[0], code[1], code[2]) = (MOVE, Wait::Last.byte(), SIXTEEN);
+    (code[4], code[5], code[6], code[7]) = (0x20, 0x42, 5, to);
+    code[12..].copy_from_slice(&value.to_le_bytes());
+    code
+}
+
 fn wait_for_answer(message: u8) -> Code {
     let mut code = [0; 16];
     (code[0], code[1], code[3], code[6]) = (0x01, 0x20 | message, 0x80, 1);
@@ -181,19 +197,19 @@ fn input(index: u8) -> Operand {
     one(INPUTS + index / 2, 3 + 4 * (index % 2), Kind::Int)
 }
 
+/// Puts the place on the screen into registers 0 and 1.
+fn find_place(codes: &mut Vec<Code>) {
+    codes.push(PLACES);
+    for (to, from) in [(0, 0), (1, 4)] {
+        let (to, from) = (all(to, Kind::Short), half(2, from));
+        codes.push(calculate(MOVE, Wait::Last, to, from, None));
+    }
+}
+
 /// The place in the source: that on the screen, moved, and kept between two limits.
 fn find_source(codes: &mut Vec<Code>) -> (u8, u8) {
     use Kind::{Int, Short};
-    codes.push(PLACES);
-    for (to, from) in [(0, 0), (1, 4)] {
-        codes.push(calculate(
-            MOVE,
-            Wait::Last,
-            all(to, Short),
-            half(2, from),
-            None,
-        ));
-    }
+    find_place(codes);
     for (index, result) in [(0, 10), (1, 12)] {
         let place = all(PLACE + index * 2, Int);
         let result = all(result, Int);
@@ -256,6 +272,58 @@ pub fn copy_with_mask() -> Vec<Code> {
     codes
 }
 
+/// Reads a film, whose brightness is in one picture and whose colors are in another with half of the
+/// width and height. The factors are those of `film::Colors`. The first two numbers of a rectangle
+/// are how far the pixels are from each other in the film, and the next two where the first one is.
+pub fn film(factors: [[f32; 4]; 3]) -> Vec<Code> {
+    use Kind::{Float, Short};
+    let of_rectangle = |index| Operand {
+        kind: Float,
+        ..input(index)
+    };
+    let float = |register| all(register, Float);
+    let last = |operation, to, a, b| calculate(operation, Wait::Last, float(to), a, Some(b));
+    // The places in both pictures, what was read there, and room for calculating
+    const BRIGHT: [u8; 2] = [14, 16];
+    const COLORS: [u8; 2] = [18, 20];
+    const FILM: [u8; 3] = [22, 24, 26];
+    const REST: u8 = 28;
+    const FACTOR: u8 = 30;
+    let mut codes = Vec::new();
+    find_place(&mut codes);
+    for index in 0..2 {
+        let (bright, color) = (BRIGHT[index], COLORS[index]);
+        let place = all(index as u8, Short);
+        codes.push(calculate(MOVE, Wait::Last, float(bright), place, None));
+        for (operation, number) in [(MULTIPLY, index), (ADD, 2 + index)] {
+            let number = of_rectangle(number as u8);
+            codes.push(last(operation, bright, float(bright), number));
+        }
+        codes.push(number(FACTOR, 0.5));
+        codes.push(last(MULTIPLY, color, float(bright), float(FACTOR)));
+    }
+    // Colors belong to the left one of two pixels, not to the middle between them.
+    codes.push(number(FACTOR, 0.25));
+    codes.push(last(ADD, COLORS[0], float(COLORS[0]), float(FACTOR)));
+    codes.extend([
+        read(0, 1, (FILM[0], 1), BRIGHT[0], BRIGHT[1]),
+        read(1, 2, (FILM[1], 2), COLORS[0], COLORS[1]),
+        wait_for_answer(0),
+        wait_for_answer(1),
+    ]);
+    for (index, [bright, blue, red, more]) in factors.into_iter().enumerate() {
+        let to = COLOR + index as u8 * 2;
+        codes.push(number(to, more));
+        for (from, factor) in FILM.into_iter().zip([bright, blue, red]) {
+            codes.push(number(FACTOR, factor));
+            codes.push(last(MULTIPLY, REST, float(from), float(FACTOR)));
+            codes.push(last(ADD, to, float(to), float(REST)));
+        }
+    }
+    codes.extend([number(COLOR + 6, 1.0), TIDY, FINISH]);
+    codes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,6 +378,20 @@ mod tests {
         assert_eq!(
             load(0, 1, 120, 17, 19),
             code("31 90 04 00 00 00 44 78 14 11 02 20 14 13 68 01")
+        );
+        let mut ones = number(126, 1.0);
+        ones[1] = Wait::Nothing.byte();
+        assert_eq!(
+            ones,
+            code("61 00 04 00 20 42 05 7e 00 00 00 00 00 00 80 3f")
+        );
+        assert_eq!(
+            read(0, 1, (122, 1), 13, 19),
+            code("31 90 04 00 00 00 14 7a 14 0d 02 20 14 13 00 01")
+        );
+        assert_eq!(
+            read(1, 2, (15, 2), 13, 19)[4..11],
+            code("31 41 04 00 00 00 24 0f 14 0d 04 22 14 13 00 01")[4..11]
         );
         assert_eq!(
             wait_for_answer(0),

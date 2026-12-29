@@ -15,6 +15,10 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
+use wayland_protocols::wp::idle_inhibit::zv1::server::{
+    zwp_idle_inhibit_manager_v1::{self, ZwpIdleInhibitManagerV1},
+    zwp_idle_inhibitor_v1::{self, ZwpIdleInhibitorV1},
+};
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
     backend::ClientId,
@@ -377,6 +381,17 @@ impl Desktop {
             .find(|(key, place)| self.surfaces[key].takes(at - *place))
     }
 
+    /// Whether the window that a surface belongs to can be seen.
+    pub fn is_seen(&self, mut key: Key) -> bool {
+        for _ in 0..=DEEPEST {
+            match self.surfaces.get(&key).map(|it| &it.role) {
+                Some(Role::Part(parent)) => key = *parent,
+                _ => return self.is_visible(key),
+            }
+        }
+        false
+    }
+
     fn waits_for_parent(&self, key: Key) -> bool {
         let mut key = key;
         for _ in 0..=DEEPEST {
@@ -523,6 +538,53 @@ impl Dispatch<WlCompositor, ()> for Desktop {
             }
             _ => {}
         }
+    }
+}
+
+impl GlobalDispatch<ZwpIdleInhibitManagerV1, ()> for Desktop {
+    fn bind(
+        _: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: New<ZwpIdleInhibitManagerV1>,
+        (): &(),
+        data: &mut DataInit<Self>,
+    ) {
+        data.init(resource, ());
+    }
+}
+
+impl Dispatch<ZwpIdleInhibitManagerV1, ()> for Desktop {
+    fn request(
+        desktop: &mut Self,
+        _: &Client,
+        _: &ZwpIdleInhibitManagerV1,
+        request: zwp_idle_inhibit_manager_v1::Request,
+        (): &(),
+        _: &DisplayHandle,
+        data: &mut DataInit<Self>,
+    ) {
+        if let zwp_idle_inhibit_manager_v1::Request::CreateInhibitor { id, surface } = request {
+            let inhibitor = data.init(id, ());
+            desktop.awake.push((inhibitor, key_of(&surface)));
+        }
+    }
+}
+
+impl Dispatch<ZwpIdleInhibitorV1, ()> for Desktop {
+    fn request(
+        _: &mut Self,
+        _: &Client,
+        _: &ZwpIdleInhibitorV1,
+        _: zwp_idle_inhibitor_v1::Request,
+        (): &(),
+        _: &DisplayHandle,
+        _: &mut DataInit<Self>,
+    ) {
+    }
+
+    fn destroyed(desktop: &mut Self, _: ClientId, inhibitor: &ZwpIdleInhibitorV1, (): &()) {
+        desktop.awake.retain(|(it, _)| it != inhibitor);
     }
 }
 

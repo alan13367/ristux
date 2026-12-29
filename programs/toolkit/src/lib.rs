@@ -39,6 +39,8 @@ use view::{Act, Doing, Drawer, Id, Zone};
 /// The numbers of keys that mean something here.
 pub mod keys {
     pub const ESCAPE: u16 = 1;
+    pub const F: u16 = 33;
+    pub const F11: u16 = 87;
     pub const BACKSPACE: u16 = 14;
     pub const TAB: u16 = 15;
     pub const ENTER: u16 = 28;
@@ -91,6 +93,19 @@ pub trait Program {
         None
     }
 
+    /// The pointer has moved in the window.
+    fn moved(&self) -> Option<Self::Message> {
+        None
+    }
+
+    /// Whether the pointer would only be in the way.
+    fn hides_pointer(&self) -> bool {
+        false
+    }
+
+    /// The window has another size.
+    fn resized(&mut self, _window: &mut Window) {}
+
     /// Files to wait for, and what to do when one can be read.
     fn files(&self) -> Vec<(BorrowedFd<'_>, Self::Message)> {
         Vec::new()
@@ -135,6 +150,18 @@ impl<P: Program> Program for &mut P {
 
     fn others(&self) -> Option<Self::Message> {
         (**self).others()
+    }
+
+    fn moved(&self) -> Option<Self::Message> {
+        (**self).moved()
+    }
+
+    fn hides_pointer(&self) -> bool {
+        (**self).hides_pointer()
+    }
+
+    fn resized(&mut self, window: &mut Window) {
+        (**self).resized(window);
     }
 
     fn files(&self) -> Vec<(BorrowedFd<'_>, Self::Message)> {
@@ -748,7 +775,10 @@ fn run_on<P: Program>(
             // The elements have to be where they are when something happens with them.
             let has_new_place = matches!(event, Event::Resized);
             let outcome = match event {
-                Event::Resized => Outcome::default(),
+                Event::Resized => {
+                    program.resized(&mut window);
+                    Outcome::default()
+                }
                 Event::Close => match program.close() {
                     Some(message) => Outcome {
                         messages: vec![message],
@@ -777,7 +807,10 @@ fn run_on<P: Program>(
                         pointer => pointer,
                     };
                     let hovered = ui.doing.hovered;
-                    let outcome = ui.pointer(pointer, place, held);
+                    let mut outcome = ui.pointer(pointer, place, held);
+                    if pointer == Pointer::Move {
+                        outcome.messages.extend(program.moved());
+                    }
                     let is_quiet = matches!(pointer, Pointer::Move | Pointer::Leave)
                         && ui.doing.hovered == hovered
                         && ui.doing.pressed.is_none()
@@ -851,6 +884,7 @@ fn run_on<P: Program>(
             }
             window.show(&changes)?;
             window.set_shape(ui.shape());
+            window.hide_pointer(program.hides_pointer());
             is_dirty = false;
         }
 

@@ -47,6 +47,7 @@ file /usr/share/testdata/graphics/server.py testdata/graphics/server.py
 file /usr/share/testdata/graphics/webgl.html testdata/graphics/webgl.html
 file /usr/share/testdata/graphics/video.html testdata/graphics/video.html
 file /usr/share/testdata/graphics/decode.sh testdata/graphics/decode.sh
+file /usr/share/testdata/graphics/film.mp4 ../programs/video/testdata/film.mp4
 file /bin/network_tools_check testdata/network-tools.sh
 file /bin/accounts_check testdata/accounts.sh
 file /bin/cron_check testdata/cron.sh
@@ -193,6 +194,7 @@ link /etc/systemd/system/multi-user.target.wants/models.service /usr/lib/systemd
 file /bin/desktop ../build/programs/out/desktop
 file /bin/desktop_check ../build/programs/out/desktop_check
 file /bin/paint_check ../build/programs/out/paint_check
+file /bin/video_check ../build/programs/out/video_check
 file /bin/terminal ../build/programs/out/terminal
 file /bin/panel ../build/programs/out/panel
 file /bin/launcher ../build/programs/out/launcher

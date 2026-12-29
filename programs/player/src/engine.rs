@@ -14,9 +14,13 @@ use std::{
         mpsc::{Receiver, Sender, TryRecvError, channel},
     },
     thread,
+    time::{Duration, Instant},
 };
 
-use crate::track::{About, Track};
+use crate::{
+    clock::Clock,
+    track::{About, Pictures, Track},
+};
 
 const RESET: u32 = 0x5000;
 const SYNC: u32 = 0x5001;
@@ -29,11 +33,20 @@ const S32: i32 = 0x1000;
 /// Of a frame with two channels.
 const FRAME: usize = 8;
 
+/// So many seconds are ahead of what is heard, if there are no speakers.
+const AHEAD: f64 = 0.1;
+
 /// The speakers, with the rate of one file.
 pub struct Output {
-    file: File,
+    speakers: Speakers,
     rate: u32,
     bytes: Vec<u8>,
+}
+
+enum Speakers {
+    Real(File),
+    /// Films go on without any. This is when everything so far would have been heard.
+    Missing(Instant),
 }
 
 fn ask<T>(file: &File, request: u32, value: &mut T) -> io::Result<()> {
@@ -61,27 +74,52 @@ impl Output {
             }
         }
         Ok(Self {
-            file,
+            speakers: Speakers::Real(file),
             rate,
             bytes: Vec::new(),
         })
     }
 
+    /// Takes as long as speakers, but nothing is heard.
+    fn silent(rate: u32) -> Self {
+        Self {
+            speakers: Speakers::Missing(Instant::now()),
+            rate,
+            bytes: Vec::new(),
+        }
+    }
+
     /// Waits until there is room for everything.
     pub fn play(&mut self, pairs: &[[f32; 2]]) -> io::Result<()> {
+        let file = match &mut self.speakers {
+            Speakers::Real(file) => file,
+            Speakers::Missing(end) => {
+                let length = pairs.len() as f64 / f64::from(self.rate);
+                *end = (*end).max(Instant::now()) + Duration::from_secs_f64(length);
+                let ahead = end.saturating_duration_since(Instant::now());
+                thread::sleep(ahead.saturating_sub(Duration::from_secs_f64(AHEAD)));
+                return Ok(());
+            }
+        };
         self.bytes.clear();
         let values = pairs.iter().flatten();
         // Too loud values stay at the highest one.
         let values = values.map(|value| (f64::from(*value) * 2_147_483_647.0) as i32);
         self.bytes.extend(values.flat_map(i32::to_le_bytes));
-        self.file.write_all(&self.bytes)
+        file.write_all(&self.bytes)
     }
 
     /// How many seconds were written, but not heard yet.
     fn waiting(&self) -> f64 {
+        let file = match &self.speakers {
+            Speakers::Real(file) => file,
+            Speakers::Missing(end) => {
+                return end.saturating_duration_since(Instant::now()).as_secs_f64();
+            }
+        };
         // How many parts are free, how many there are, their size, and the free bytes.
         let mut room = [0_i32; 4];
-        if ask(&self.file, OUTPUT_ROOM, &mut room).is_err() {
+        if ask(file, OUTPUT_ROOM, &mut room).is_err() {
             return 0.0;
         }
         let all = i64::from(room[1]) * i64::from(room[2]);
@@ -90,13 +128,22 @@ impl Output {
     }
 
     /// Everything that was not heard yet is forgotten.
-    fn stop(&self) {
-        let _ = ask(&self.file, RESET, &mut 0_i32);
+    fn stop(&mut self) {
+        match &mut self.speakers {
+            Speakers::Real(file) => drop(ask(file, RESET, &mut 0_i32)),
+            Speakers::Missing(end) => *end = Instant::now(),
+        }
     }
 
     /// Waits until everything was heard.
     pub fn finish(&self) -> io::Result<()> {
-        ask(&self.file, SYNC, &mut 0_i32)
+        match &self.speakers {
+            Speakers::Real(file) => ask(file, SYNC, &mut 0_i32),
+            Speakers::Missing(end) => {
+                thread::sleep(end.saturating_duration_since(Instant::now()));
+                Ok(())
+            }
+        }
     }
 }
 
@@ -121,6 +168,9 @@ pub struct Engine {
     commands: Sender<Command>,
     state: Arc<Mutex<State>>,
     bell: UnixStream,
+    ring: UnixStream,
+    /// What the pictures of a film follow
+    pub clock: Arc<Clock>,
 }
 
 impl Engine {
@@ -130,7 +180,10 @@ impl Engine {
         ring.set_nonblocking(true)?;
         let (commands, orders) = channel();
         let state = Arc::new(Mutex::new(State::default()));
+        let clock = Arc::new(Clock::default());
+        let other = ring.try_clone()?;
         let mut worker = Worker {
+            clock: Arc::clone(&clock),
             orders,
             state: Arc::clone(&state),
             bell: ring,
@@ -143,6 +196,19 @@ impl Engine {
             commands,
             state,
             bell,
+            ring: other,
+            clock,
+        })
+    }
+
+    /// Lets another thread say what is wrong.
+    pub fn complainer(&self) -> io::Result<impl Fn(String) + Send + 'static> {
+        let state = Arc::clone(&self.state);
+        let bell = self.ring.try_clone()?;
+        Ok(move |problem| {
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.problem = Some(problem);
+            let _ = (&bell).write(&[1]);
         })
     }
 
@@ -174,6 +240,7 @@ impl Engine {
 }
 
 struct Worker {
+    clock: Arc<Clock>,
     orders: Receiver<Command>,
     state: Arc<Mutex<State>>,
     bell: UnixStream,
@@ -220,6 +287,7 @@ impl Worker {
     fn fail(&mut self, problem: String) {
         self.is_playing = false;
         self.output = None;
+        self.clock.stop(self.clock.now().position);
         self.change(|state| {
             state.is_playing = false;
             state.problem = Some(problem);
@@ -229,15 +297,17 @@ impl Worker {
     fn obey(&mut self, order: Command) -> Result<(), Box<dyn std::error::Error>> {
         match order {
             Command::Open(path) => {
-                if let Some(output) = &self.output {
+                if let Some(output) = &mut self.output {
                     output.stop();
                 }
                 self.track = None;
+                self.clock.begin();
                 self.change(|state| *state = State::default());
                 let mut track = Track::open(&path)?;
                 let about = Arc::new(std::mem::take(&mut track.about));
                 // The track needs to know its end.
                 track.about.length = about.length;
+                track.about.film = about.film;
                 self.track = Some(track);
                 self.is_playing = true;
                 self.change(|state| {
@@ -250,13 +320,14 @@ impl Worker {
                 self.is_playing = plays;
                 if !plays {
                     // What was not heard yet comes again later.
-                    let output = self.output.take();
+                    let mut output = self.output.take();
                     let waiting = output.as_ref().map_or(0.0, Output::waiting);
-                    if let Some(output) = &output {
+                    if let Some(output) = &mut output {
                         output.stop();
                     }
                     if let Some(track) = &mut self.track {
                         let position = (track.position - waiting).max(0.0);
+                        self.clock.stop(position);
                         track.seek(position)?;
                     }
                 }
@@ -268,12 +339,13 @@ impl Worker {
             }
             Command::Play(_) => {}
             Command::Seek(seconds) => {
-                if let Some(output) = &self.output {
+                if let Some(output) = &mut self.output {
                     output.stop();
                 }
                 if let Some(track) = &mut self.track {
                     track.seek(seconds)?;
                     let position = track.position;
+                    self.clock.jump(position);
                     self.change(|state| {
                         state.position = position;
                         state.has_ended = false;
@@ -290,12 +362,21 @@ impl Worker {
             return Ok(());
         };
         if self.output.as_ref().is_none_or(|it| it.rate != track.rate) {
-            self.output = Some(Output::new(track.rate)?);
+            let is_film = matches!(track.about.film, Pictures::Known(..));
+            self.output = Some(match Output::new(track.rate) {
+                // There may be no sound card at all.
+                Err(_) if is_film => Output::silent(track.rate),
+                output => output?,
+            });
         }
         if let Some(output) = &mut self.output {
+            if matches!(track.about.film, Pictures::Known(..)) {
+                self.clock.wait();
+            }
             output.play(track.pairs())?;
             track.position += track.pairs().len() as f64 / f64::from(track.rate);
             let position = (track.position - output.waiting()).max(0.0);
+            self.clock.hear(position);
             self.change(|state| state.position = position);
         }
         Ok(())
@@ -315,6 +396,7 @@ impl Worker {
         // It can be played again from its start.
         track.seek(0.0)?;
         self.is_playing = false;
+        self.clock.stop(self.clock.now().position);
         self.change(|state| {
             state.is_playing = false;
             state.has_ended = true;

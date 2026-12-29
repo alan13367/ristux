@@ -181,6 +181,11 @@ impl Commands {
         ]);
     }
 
+    /// Lets programs read pictures between their pixels.
+    pub fn smooth(&mut self) {
+        self.add(&[0x782f_0000, (STATES + SMOOTH) as u32]);
+    }
+
     /// Whether the next rectangles cover what is below them, or mix with it.
     pub fn mix(&mut self, mixes: bool) {
         let state = STATES + if mixes { MIXED } else { REPLACED };
@@ -224,27 +229,54 @@ const REPLACED: usize = 0;
 const MIXED: usize = 0x40;
 const DEPTHS: usize = 0x80;
 const ZEROS: usize = 0xc0;
+const SMOOTH: usize = 0x100;
 
 /// Factors for mixing colors: all of the new one, and what it leaves of the old one
 const ONE: u32 = 1;
 const REST: u32 = 0x13;
 
 /// What the commands refer to and never changes, as numbers from `STATES` on.
-pub fn states() -> [u32; 64] {
+pub fn states() -> [u32; 68] {
     // Results are kept between 0 and 1.
     const LIMITS: u32 = 2 << 2 | 1 << 1 | 1;
-    let mut states = [0; 64];
+    // Between four pixels, by places in pixels, and never beyond the edges
+    const FOUR: u32 = 1 << 17 | 1 << 14;
+    const KEPT_INSIDE: u32 = 0x3f << 13 | 1 << 10 | 2 << 6 | 2 << 3 | 2;
+    let mut states = [0; 68];
     states[REPLACED / 4 + 2] = LIMITS;
     states[MIXED / 4 + 1] = 1 << 31 | ONE << 26 | REST << 21 | ONE << 13 | REST << 8;
     states[MIXED / 4 + 2] = LIMITS;
     states[DEPTHS / 4 + 1] = 1f32.to_bits();
+    states[SMOOTH / 4] = FOUR;
+    states[SMOOTH / 4 + 3] = KEPT_INSIDE;
     states
 }
 
+/// What a pixel consists of
+#[derive(Clone, Copy)]
+pub enum Format {
+    /// Blue, green, red, and opacity
+    Clear = 0xc0,
+    /// The same, but the opacity can be anything.
+    Opaque = 0xc0 | 1 << 9,
+    /// One byte, for the brightness in films
+    Bright = 0x140,
+    /// Two bytes, for the colors in films
+    Colors = 0x106,
+}
+
 /// Describes a picture with 4 bytes for each pixel.
-pub fn describe(place: Place, (width, height): (i32, i32), is_opaque: bool) -> [u32; 16] {
+pub fn describe(place: Place, size: (i32, i32), is_opaque: bool) -> [u32; 16] {
+    let format = if is_opaque {
+        Format::Opaque
+    } else {
+        Format::Clear
+    };
+    describe_as(place, size, format)
+}
+
+pub fn describe_as(place: Place, (width, height): (i32, i32), format: Format) -> [u32; 16] {
     const FLAT: u32 = 1 << 29;
-    const BGRA: u32 = 0xc0 << 18;
     const ALIGNED: u32 = 1 << 16 | 1 << 14;
     const EXACT: u32 = 1 << 31;
     let tiles = match place.tiles {
@@ -253,9 +285,10 @@ pub fn describe(place: Place, (width, height): (i32, i32), is_opaque: bool) -> [
         Tiles::Y => 3 << 12,
     };
     let caches = if place.is_shared { SHARED } else { CACHED };
-    let opacity = if is_opaque { 1 } else { 7 };
+    let opacity = if matches!(format, Format::Opaque) { 1 } else { 7 };
+    let format = (format as u32 & 0x1ff) << 18;
     let mut words = [0; 16];
-    words[0] = FLAT | BGRA | ALIGNED | tiles;
+    words[0] = FLAT | format | ALIGNED | tiles;
     words[1] = EXACT | caches << 24;
     words[2] = (height as u32 - 1) << 16 | (width as u32 - 1);
     words[3] = place.row - 1;

@@ -44,6 +44,9 @@ ristux-ext2 = { path = "../ext2" }
 sha2 = "0.11"
 webpki-root-certs = "1"
 
+[patch.crates-io]
+symphonia-format-mkv = { path = "../toolchain/symphonia-format-mkv" }
+
 [profile.release]
 panic = "abort"
 opt-level = 3
@@ -60,4 +63,4 @@ ristux-programs = { opt-level = 1 }
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("ristux"))'] }
 
 [workspace]
-members = ["assembler", "desktop", "drawing", "git", "gpu", "highlight", "http", "language", "luks", "player", "pty", "regex", "settings", "shell", "ssh", "terminal", "tmux", "toolkit", "volumes", "wifi", "window"]
+members = ["assembler", "desktop", "drawing", "git", "gpu", "highlight", "http", "language", "luks", "player", "pty", "regex", "settings", "shell", "ssh", "terminal", "tmux", "toolkit", "video", "volumes", "wifi", "window"]

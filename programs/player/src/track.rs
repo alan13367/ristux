@@ -1,9 +1,8 @@
-//! Reads music from a file.
+//! Reads the sound of a file.
 
 use ristux_language::tr;
 use std::{
     error::Error,
-    fs::File,
     path::{Path, PathBuf},
 };
 
@@ -11,14 +10,18 @@ use ristux_toolkit::drawing::{paint::Picture, pictures};
 use symphonia::core::{
     codecs::audio::{AudioDecoder, AudioDecoderOptions},
     errors::Error as Problem,
-    formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType, probe::Hint},
-    io::MediaSourceStream,
-    meta::{MetadataOptions, MetadataRevision, StandardTag, StandardVisualKey},
+    formats::{FormatReader, SeekMode, SeekTo, TrackType},
+    meta::{MetadataRevision, StandardTag, StandardVisualKey},
     units::{Time, TimeBase},
 };
 
+use ristux_video as film;
+
 /// How many damaged packets may follow each other.
 const MOST_DAMAGED: u32 = 200;
+/// Where there is no sound, this many samples with zeros come at once.
+const SILENCE: usize = 1024;
+const SILENT_RATE: u32 = 48_000;
 
 /// What the file says about itself.
 #[derive(Default)]
@@ -29,12 +32,26 @@ pub struct About {
     pub cover: Option<Picture>,
     /// In seconds, if it is known.
     pub length: Option<f64>,
+    pub film: Pictures,
+}
+
+/// Whether the file has a film, too
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Pictures {
+    #[default]
+    None,
+    /// There is no decoder for it.
+    Unknown,
+    /// With its width and height
+    Known(u32, u32),
 }
 
 pub struct Track {
     path: PathBuf,
     format: Box<dyn FormatReader>,
-    decoder: Box<dyn AudioDecoder>,
+    /// Films can be silent.
+    decoder: Option<Box<dyn AudioDecoder>>,
+    /// Of the sound, or of the film without any
     number: u32,
     base: Option<TimeBase>,
     pub about: About,
@@ -46,6 +63,8 @@ pub struct Track {
     has_ended: bool,
     /// Where the next samples are, in seconds.
     pub position: f64,
+    /// The last picture of a film without sound that was found
+    silent_until: f64,
 }
 
 impl About {
@@ -81,26 +100,13 @@ impl About {
 
 impl Track {
     pub fn open(path: &Path) -> Result<Self, Box<dyn Error>> {
-        let file = File::open(path)?;
-        if !file.metadata()?.is_file() {
+        if !path.metadata()?.is_file() {
             return Err(tr!("this is no file").into());
         }
-        let stream = MediaSourceStream::new(Box::new(file), Default::default());
-        let mut hint = Hint::new();
-        if let Some(ending) = path.extension().and_then(|it| it.to_str()) {
-            hint.with_extension(ending);
-        }
-        let mut format = symphonia::default::get_probe()
-            .probe(
-                &hint,
-                stream,
-                FormatOptions::default(),
-                MetadataOptions::default(),
-            )
-            .map_err(|error| match error {
-                Problem::Unsupported(_) => tr!("this format is not known").into(),
-                error => Box::<dyn Error>::from(error),
-            })?;
+        let mut format = film::open(path).map_err(|error| match error {
+            Problem::Unsupported(_) => tr!("this format is not known").into(),
+            error => Box::<dyn Error>::from(error),
+        })?;
         let mut about = About::default();
         let mut metadata = format.metadata();
         // The last one is the newest.
@@ -110,14 +116,40 @@ impl Track {
         if let Some(revision) = metadata.current() {
             about.add(revision);
         }
-        let track = format.default_track(TrackType::Audio);
-        let track = track.ok_or(tr!("there is no sound in this file"))?;
-        let parameters = track.codec_params.as_ref().and_then(|it| it.audio());
-        let parameters = parameters.ok_or(tr!("there is no sound in this file"))?;
-        let decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(parameters, &AudioDecoderOptions::default())
-            .map_err(|_| tr!("there is no decoder for the sound in this file"))?;
-        let rate = parameters.sample_rate;
+        let pictures = format.default_track(TrackType::Video);
+        about.film = match pictures.map(film::size) {
+            None => Pictures::None,
+            Some(None) => Pictures::Unknown,
+            Some(Some((width, height))) => Pictures::Known(width, height),
+        };
+        let is_film = matches!(about.film, Pictures::Known(..));
+        let sound = format.default_track(TrackType::Audio);
+        let parameters = |track: &symphonia::core::formats::Track| {
+            let parameters = track.codec_params.as_ref()?.audio()?;
+            Some(parameters.clone())
+        };
+        let (track, parameters) = match sound.and_then(|it| Some((it, parameters(it)?))) {
+            Some((track, parameters)) => (track, Some(parameters)),
+            None => {
+                let track = pictures.filter(|_| is_film);
+                let problem = match about.film {
+                    Pictures::Unknown => tr!("there is no decoder for this film"),
+                    _ => tr!("there is no sound in this file"),
+                };
+                (track.ok_or(problem)?, None)
+            }
+        };
+        let decoder = parameters.as_ref().map(|parameters| {
+            symphonia::default::get_codecs()
+                .make_audio_decoder(parameters, &AudioDecoderOptions::default())
+                .map_err(|_| tr!("there is no decoder for the sound in this file"))
+        });
+        // A film without its sound is better than none.
+        let decoder = match decoder.transpose() {
+            Err(_) if is_film => None,
+            result => result?,
+        };
+        let rate = parameters.and_then(|it| it.sample_rate);
         let length = match (track.time_base, track.duration, track.num_frames, rate) {
             (Some(base), Some(duration), ..) => base.calc_duration(duration),
             (_, _, Some(frames), Some(rate)) if rate > 0 => {
@@ -137,6 +169,7 @@ impl Track {
             samples: Vec::new(),
             pairs: Vec::new(),
             position: 0.0,
+            silent_until: 0.0,
             format,
         };
         // Only the first samples say how many of them a second has.
@@ -154,6 +187,10 @@ impl Track {
     /// Reads the next samples. Without any, this was the end.
     pub fn read(&mut self) -> Result<&[[f32; 2]], Box<dyn Error>> {
         self.pairs.clear();
+        // A film without sound goes on for as long as it has pictures.
+        if self.decoder.is_none() && self.position < self.silent_until {
+            self.be_silent();
+        }
         let mut damaged = 0;
         while self.pairs.is_empty() {
             let packet = match self.format.next_packet() {
@@ -173,7 +210,16 @@ impl Track {
                 continue;
             }
             let start = self.base.and_then(|base| base.calc_time(packet.pts));
-            match self.decoder.decode(&packet) {
+            let Some(decoder) = &mut self.decoder else {
+                let start = start.map_or(0.0, |it| it.as_secs_f64());
+                self.silent_until = self.silent_until.max(start);
+                if self.position < self.silent_until {
+                    self.be_silent();
+                    break;
+                }
+                continue;
+            };
+            match decoder.decode(&packet) {
                 Ok(sound) => {
                     let spec = sound.spec();
                     let (rate, channels) = (spec.rate(), spec.channels().count());
@@ -202,6 +248,11 @@ impl Track {
         Ok(&self.pairs)
     }
 
+    fn be_silent(&mut self) {
+        self.rate = SILENT_RATE;
+        self.pairs.resize(SILENCE, [0.0; 2]);
+    }
+
     /// Goes on somewhere else.
     pub fn seek(&mut self, seconds: f64) -> Result<(), Box<dyn Error>> {
         if self.has_ended {
@@ -216,9 +267,12 @@ impl Track {
             track_id: Some(self.number),
         };
         self.format.seek(SeekMode::Accurate, to)?;
-        self.decoder.reset();
+        if let Some(decoder) = &mut self.decoder {
+            decoder.reset();
+        }
         self.pairs.clear();
         self.position = seconds.max(0.0);
+        self.silent_until = 0.0;
         Ok(())
     }
 }
