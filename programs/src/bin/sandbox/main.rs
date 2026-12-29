@@ -53,6 +53,7 @@ const KNOWN: Known = Known {
         ("model=", 'M'),
         ("requests", 'Q'),
         ("windows", 'D'),
+        ("gpu", 'G'),
         ("screen", 'S'),
         ("portal=", 'P'),
         ("tokens=", 'T'),
@@ -107,6 +108,7 @@ with it, or at the latest with this program.
                        computer decides, and what they allow runs outside of the sandbox.
       --windows        let it open windows on the desktop that this is started from, and
                        play sound, but not record it
+      --gpu            let it use the GPU, if there is one that Ristux knows
       --screen         let it ask to see and use the desktop with 'screen'. The person at the
                        computer decides, and what it does there is outside of the sandbox.
       --portal=SOCKET  let the program that listens there give it more files later. 'linux'
@@ -167,6 +169,13 @@ const PLACES: [&str; 5] = ["/home", "/root", "/srv", "/mnt", "/media"];
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// Plays sound, and records it for those who may read it.
 const PLAYER: &str = "/dev/dsp";
+/// The GPU, what programs look for beside it, and what describes it. Nobody gets the screen.
+const GPU: [(&str, usize); 4] = [
+    ("/dev/dri", READ),
+    ("/dev/dri/card0", 0),
+    ("/dev/dri/renderD128", READ | WRITE),
+    ("/sys", READ),
+];
 const DEVICES: [&str; 8] = [
     "/dev/null",
     "/dev/zero",
@@ -220,6 +229,7 @@ struct Wanted {
     tokens: Option<u64>,
     has_requests: bool,
     windows: Option<Windows>,
+    has_gpu: bool,
     /// The socket with which it can ask for the screen.
     screen: Option<PathBuf>,
     portal: Option<PathBuf>,
@@ -324,6 +334,7 @@ fn parse(args: impl IntoIterator<Item = Vec<u8>>) -> Result<Option<Wanted>> {
             'o' => wanted.record = Some(path(&value)),
             'Q' => wanted.has_requests = true,
             'D' => wanted.windows = Some(Windows::find()?),
+            'G' => wanted.has_gpu = true,
             'S' => wanted.screen = Some(screen_socket()?),
             'P' => wanted.portal = Some(path(&value)),
             'W' => wanted.with = Some(text.parse().map_err(|_| wrong("not a process"))?),
@@ -610,6 +621,25 @@ fn furnish(sandbox: &Sandbox, root: &Path) -> Result<()> {
     sandbox.set_root(root).map_err(failed(root))
 }
 
+/// Without a GPU, nothing of it is there.
+fn show_gpu(sandbox: &Sandbox, root: Option<&Path>) -> Result<()> {
+    if !Path::new("/dev/dri/renderD128").exists() {
+        return Ok(());
+    }
+    for (place, rights) in GPU {
+        match allow(sandbox, Path::new(place), rights) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                return Err(failed(Path::new(place))(err));
+            }
+            _ => {}
+        }
+    }
+    // The devices are those of this system already.
+    let place = Path::new("/sys");
+    let cover = root.map(|root| within(root, place)).filter(|cover| cover.is_dir());
+    cover.map_or(Ok(()), |cover| sandbox.replace(&cover, place).map_err(failed(place)))
+}
+
 fn prepare(wanted: &Wanted, replaced: &Replaced, layer: Option<&Layer>) -> Result<Sandbox> {
     let sandbox = Sandbox::new().map_err(|err| describe(&err))?;
     let root = wanted.root.as_deref();
@@ -631,6 +661,9 @@ fn prepare(wanted: &Wanted, replaced: &Replaced, layer: Option<&Layer>) -> Resul
     let all = READ | WRITE | RUN;
     if let Some(root) = root {
         furnish(&sandbox, root)?;
+    }
+    if wanted.has_gpu {
+        show_gpu(&sandbox, root)?;
     }
     for (index, (place, own)) in replaced.0.iter().enumerate() {
         // It can be in one of the others, and otherwise it is where the system has it.

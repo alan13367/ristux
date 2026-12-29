@@ -27,6 +27,9 @@ use crate::{
 const MOST_AREAS: usize = 16;
 /// How many pixels go to the screen at once.
 const CHUNK: usize = 256;
+/// The bytes in a row of a tile, and its rows.
+pub const TILE_ROW: usize = 512;
+pub const TILE_ROWS: usize = 8;
 
 /// Four bytes for each pixel: blue, green, red, and one that means nothing.
 pub struct Framebuffer {
@@ -35,6 +38,9 @@ pub struct Framebuffer {
     /// divided by 4.
     pub offset: usize,
     pub pitch: usize,
+    /// Whether the pixels are in tiles of 4 KiB with 8 rows of 512 bytes each, which the GPU
+    /// draws much faster. The start and the distance of the rows fit to that.
+    pub is_tiled: bool,
     pub width: usize,
     pub height: usize,
     /// Whose memory it is
@@ -128,6 +134,17 @@ impl Framebuffer {
             right: self.width,
             bottom: self.height,
         }
+    }
+
+    /// Where a pixel is in the memory, and how many follow it there in the same row.
+    fn place(&self, x: usize, y: usize) -> (usize, usize) {
+        let x = x * 4;
+        if !self.is_tiled {
+            return (self.offset + y * self.pitch + x, self.pitch / 4);
+        }
+        let tile = y / TILE_ROWS * TILE_ROWS * self.pitch + x / TILE_ROW * TILE_ROW * TILE_ROWS;
+        let at = tile + y % TILE_ROWS * TILE_ROW + x % TILE_ROW;
+        (self.offset + at, (TILE_ROW - x % TILE_ROW) / 4)
     }
 }
 
@@ -411,8 +428,8 @@ fn copy(
         }
         let mut x = first;
         while x < last {
-            let pixels = &mut pixels[..CHUNK.min(last - x)];
-            let at = framebuffer.offset + y * framebuffer.pitch + x * 4;
+            let (at, len) = framebuffer.place(x, y);
+            let pixels = &mut pixels[..CHUNK.min(last - x).min(len)];
             framebuffer.memory.read(at, pixels);
             surface.show_pixels(x - left, y - top, pixels);
             x += pixels.len();
@@ -437,10 +454,11 @@ pub fn self_test() -> bool {
     let Ok(memory) = SharedMemory::new(8192) else {
         return false;
     };
-    let framebuffer = Framebuffer {
+    let mut framebuffer = Framebuffer {
         memory,
         offset: 0,
         pitch: 64,
+        is_tiled: false,
         width: 16,
         height: 100,
         sandbox: 0,
@@ -455,6 +473,10 @@ pub fn self_test() -> bool {
     let clips = area(4, 5, 99, 999).clip(&framebuffer) == Some(area(4, 5, 16, 100))
         && area(16, 0, 20, 4).clip(&framebuffer).is_none()
         && area(3, 4, 3, 9).clip(&framebuffer).is_none();
+    let is_in_row = framebuffer.place(3, 2) == (140, 16);
+    (framebuffer.pitch, framebuffer.is_tiled) = (1024, true);
+    // The second tile of the second row of tiles, and there the third row
+    let is_in_tile = framebuffer.place(130, 10) == (3 * 4096 + 2 * 512 + 8, 126);
     let mut picture = Picture {
         framebuffer: Arc::new(framebuffer),
         left: 0,
@@ -470,6 +492,8 @@ pub fn self_test() -> bool {
     let mut pixels = [1; 3];
     picture.framebuffer.memory.read(0, &mut pixels);
     clips
+        && is_in_row
+        && is_in_tile
         && picture.damage == [area(1, 0, 2, MOST_AREAS + 1)]
         && pixels == [0; 3]
         && PLACES.lock()[FIRST].master.is_none()

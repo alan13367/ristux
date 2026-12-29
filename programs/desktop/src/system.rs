@@ -1,6 +1,7 @@
 //! The few calls of the system that `std` does not have.
 
 use std::{
+    ffi::CStr,
     io, mem,
     os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     ptr, slice,
@@ -180,6 +181,25 @@ pub fn receive_file(socket: &impl AsRawFd) -> io::Result<Option<(String, OwnedFd
             String::from_utf8_lossy(&text[..len]).into_owned(),
             file,
         )))
+    }
+}
+
+/// Only the tests run elsewhere.
+#[cfg(not(target_os = "linux"))]
+pub fn memory(_: &CStr) -> io::Result<OwnedFd> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// A new file that is only in memory.
+#[cfg(target_os = "linux")]
+pub fn memory(name: &CStr) -> io::Result<OwnedFd> {
+    // SAFETY: the name ends with a zero, and the number is that of a new file.
+    unsafe {
+        let file = libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC);
+        if file < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedFd::from_raw_fd(file))
     }
 }
 

@@ -83,6 +83,11 @@ is "network" "$(sandbox run sh -c 'nc -v 10.0.2.2 80 < /dev/null 2>&1 | grep -c 
 is "sandbox in a sandbox" "$(sandbox run -w . sandbox run -r . cat shared)" shared
 is "no more than outside" "$(sandbox run -r . sandbox run -w . sh -c 'echo x 2>/dev/null > shared || echo no')" no
 is "usage" "$(sandbox run -u true 2>&1 | grep -c '^time .* memory .* processes 1$')" 1
+# Nobody gets the screen with it, and without a GPU nothing at all.
+gpu=/dev/dri/renderD128
+is "no GPU" "$(sandbox run sh -c "head -c 0 $gpu 2>/dev/null || echo no")" no
+is "the GPU" "$(sandbox run --gpu sh -c "head -c 0 $gpu 2>/dev/null && echo yes")" "$(test -e $gpu && echo yes)"
+is "but no screen" "$(sandbox run --gpu sh -c 'head -c 0 /dev/dri/card0 2>/dev/null || echo no')" no
 is "terminal" "$(sandbox run sh -c 'tty; test -t 2 && echo yes' 2>/dev/tty | tail -1)" yes
 # Layers
 export XDG_STATE_HOME=$place/state

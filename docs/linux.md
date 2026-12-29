@@ -79,7 +79,9 @@ sudo linux uninstall foot             # with what only it needed
 - **`~/Downloads` is the one of the user.** It is the only directory of the home directory that they
   share, and is created when it is missing. Everything else that they save stays in
   `~/.local/share/linux/NAME`.
-- **Everything is drawn by the CPU,** also inside the programs, because there is no 3D yet.
+- **Programs get the GPU** (`sandbox --gpu`), if there is one, and use it with Mesa from the other system:
+  `linux install mesa-dri-gallium mesa-egl mesa-gles` for OpenGL, and `mesa-vulkan-intel vulkan-loader` for
+  Vulkan. The desktop draws their windows from the same memory, without copying it.
 
 ## Firefox
 

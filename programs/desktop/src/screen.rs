@@ -4,17 +4,22 @@
 //! next one is drawn, and they change places at the start of a new picture, so that nothing is seen
 //! in parts. The kernel says when that has happened, which is also the time to draw the next one.
 //! Otherwise there is one, and the kernel copies the parts that are new.
+//!
+//! If the GPU draws, the pictures are in its memory.
 
 use std::{
     io,
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
+    sync::Arc,
 };
 
 use crate::{
     geometry::Region,
     paint::Canvas,
+    pixels::{Place, Tiles},
     system::{ask, halves, map, read_words, unmap},
 };
+use ristux_gpu::{Buffer, Device};
 use ristux_settings::ScreenSize;
 
 const GET_CAPABILITY: u32 = 0xc010_640c;
@@ -27,6 +32,7 @@ const REPORT: u32 = 0xc018_64b1;
 const CREATE_BUFFER: u32 = 0xc020_64b2;
 const MAP_BUFFER: u32 = 0xc010_64b3;
 
+const TAKE_BUFFER: u32 = 0xc00c_642e;
 const REMOVE_FRAMEBUFFER: u32 = 0xc004_64af;
 const REMOVE_BUFFER: u32 = 0xc004_64b4;
 
@@ -35,6 +41,8 @@ type Mode = [u32; 17];
 
 pub struct Screen {
     file: OwnedFd,
+    /// Where the pictures are, if the GPU draws them
+    device: Option<Arc<Device>>,
     crtc: u32,
     connector: u32,
     pictures: Vec<Picture>,
@@ -54,12 +62,33 @@ pub struct Screen {
 struct Picture {
     framebuffer: u32,
     handle: u32,
-    pixels: &'static mut [u32],
+    memory: Memory,
     row: usize,
     /// Where the other one is newer.
     old: Region,
     /// Where something was drawn since it was seen last.
     drawn: Region,
+}
+
+enum Memory {
+    Screen(&'static mut [u32]),
+    Gpu(Buffer, Tiles),
+}
+
+impl Memory {
+    fn pixels(&self) -> &[u32] {
+        match self {
+            Self::Screen(pixels) => pixels,
+            Self::Gpu(buffer, _) => buffer.words(),
+        }
+    }
+
+    fn pixels_mut(&mut self) -> &mut [u32] {
+        match self {
+            Self::Screen(pixels) => pixels,
+            Self::Gpu(buffer, _) => buffer.words_mut(),
+        }
+    }
 }
 
 fn size_of(mode: &Mode) -> ScreenSize {
@@ -83,14 +112,23 @@ fn parts(file: &OwnedFd) -> io::Result<Option<(u32, u32)>> {
 }
 
 /// As many pictures as are of use. The kernel says whether it copies them.
-fn pictures(file: &OwnedFd, size: ScreenSize) -> io::Result<Vec<Picture>> {
+fn pictures(
+    file: &OwnedFd,
+    device: Option<&Arc<Device>>,
+    size: ScreenSize,
+) -> io::Result<Vec<Picture>> {
     const IS_COPIED: u32 = 4;
     let mut words = [IS_COPIED, 0, 1, 0];
     let is_copied = ask(file, GET_CAPABILITY, &mut words).is_err() || words[2] != 0;
     let count = if is_copied { 1 } else { 2 };
     let mut pictures = Vec::with_capacity(count);
     for _ in 0..count {
-        match Picture::new(file, size) {
+        let picture = match device {
+            // The kernel reads what it copies through the caches, and the screen does not.
+            Some(device) => Picture::on_gpu(file, device, size, !is_copied),
+            None => Picture::new(file, size),
+        };
+        match picture {
             Ok(picture) => pictures.push(picture),
             Err(error) => {
                 remove(pictures, file);
@@ -125,20 +163,71 @@ impl Picture {
         let mut place = [handle, 0, 0, 0];
         ask(file, MAP_BUFFER, &mut place)?;
         let offset = u64::from(place[2]) | u64::from(place[3]) << 32;
-        let pixels = map(file, offset, size as usize)?;
+        let memory = Memory::Screen(map(file, offset, size as usize)?);
+        Self::with(file, memory, handle, [width, height, pitch])
+    }
 
+    fn on_gpu(
+        file: &OwnedFd,
+        device: &Arc<Device>,
+        size: ScreenSize,
+        is_for_screen: bool,
+    ) -> io::Result<Self> {
+        let (width, height) = (size.width as u32, size.height as u32);
+        // The GPU draws several times as fast into tiles, whose rows have 512 bytes. A picture that
+        // is only copied has rows as usual, for the kernel and for the processor.
+        let (tiles, unit, rows) = match is_for_screen {
+            true => (Tiles::X, 512, 8),
+            false => (Tiles::None, 64, 1),
+        };
+        let pitch = (width * 4).next_multiple_of(unit);
+        let len = pitch as usize * height.next_multiple_of(rows) as usize;
+        let buffer = if is_for_screen {
+            device.buffer_for_screen(len)?
+        } else {
+            device.buffer(len)?
+        };
+        let given = buffer.file()?;
+        let mut words = [0, 0, given.as_raw_fd() as u32];
+        ask(file, TAKE_BUFFER, &mut words)?;
+        let memory = Memory::Gpu(buffer, tiles);
+        Self::with(file, memory, words[0], [width, height, pitch])
+    }
+
+    fn with(
+        file: &OwnedFd,
+        memory: Memory,
+        handle: u32,
+        [width, height, pitch]: [u32; 3],
+    ) -> io::Result<Self> {
         let mut words = [0; 26];
         words[1..4].copy_from_slice(&[width, height, u32::from_le_bytes(*b"XR24")]);
         (words[5], words[9]) = (handle, pitch);
+        if let Memory::Gpu(_, Tiles::X) = memory {
+            const HAS_ORDER: u32 = 2;
+            (words[4], words[18], words[19]) = (HAS_ORDER, 1, 1 << 24);
+        }
         ask(file, ADD_FRAMEBUFFER, &mut words)?;
         Ok(Self {
             framebuffer: words[0],
             handle,
-            pixels,
+            memory,
             row: pitch as usize / 4,
             old: Region::default(),
             drawn: Region::default(),
         })
+    }
+
+    fn place(&self) -> Option<Place> {
+        match &self.memory {
+            Memory::Screen(_) => None,
+            Memory::Gpu(buffer, tiles) => Some(Place {
+                address: buffer.address,
+                row: self.row as u32 * 4,
+                tiles: *tiles,
+                is_shared: true,
+            }),
+        }
     }
 
     /// Copies what is newer in the last picture, besides what gets drawn anyway.
@@ -149,7 +238,8 @@ impl Picture {
             for y in part.y..part.bottom() {
                 let start = y as usize * self.row + part.x as usize;
                 let row = start..start + part.width as usize;
-                self.pixels[row.clone()].copy_from_slice(&last.pixels[row]);
+                let from = &last.memory.pixels()[row.clone()];
+                self.memory.pixels_mut()[row].copy_from_slice(from);
             }
             self.drawn.add(*part);
         }
@@ -158,21 +248,29 @@ impl Picture {
     fn remove(self, file: &OwnedFd) {
         let _ = ask(file, REMOVE_FRAMEBUFFER, &mut [self.framebuffer]);
         let _ = ask(file, REMOVE_BUFFER, &mut [self.handle]);
-        unmap(self.pixels);
+        if let Memory::Screen(pixels) = self.memory {
+            unmap(pixels);
+        }
     }
 }
 
 impl Screen {
-    pub fn new(file: OwnedFd) -> io::Result<Self> {
+    pub fn new(file: OwnedFd, mut device: Option<Arc<Device>>) -> io::Result<Self> {
         let nothing = || io::Error::other("the screen has no mode");
         let (crtc, connector) = parts(&file)?.ok_or_else(nothing)?;
         let modes = modes(&file, connector)?;
         let mode = modes.first().ok_or_else(nothing)?;
         let size = size_of(mode);
+        let pictures = pictures(&file, device.as_ref(), size).or_else(|error| {
+            // Whatever is wrong with the GPU, there is a screen.
+            device.take().ok_or(error)?;
+            pictures(&file, None, size)
+        })?;
         let screen = Self {
-            pictures: pictures(&file, size)?,
+            pictures,
             next: 0,
             file,
+            device,
             crtc,
             connector,
             width: size.width,
@@ -200,7 +298,7 @@ impl Screen {
         let modes = modes(&self.file, self.connector)?;
         let mode = modes.iter().find(|mode| size_of(mode) == size);
         let mode = mode.ok_or_else(|| io::Error::other("the screen does not have it"))?;
-        let pictures = pictures(&self.file, size)?;
+        let pictures = pictures(&self.file, self.device.as_ref(), size)?;
         if let Err(error) = self.show_mode(mode, &pictures[0]) {
             remove(pictures, &self.file);
             return Err(error);
@@ -210,6 +308,16 @@ impl Screen {
         (self.width, self.height) = (size.width, size.height);
         self.rate = size.rate * 1000;
         Ok(())
+    }
+
+    pub fn is_on_gpu(&self) -> bool {
+        self.device.is_some()
+    }
+
+    /// Takes the pictures out of the memory of the GPU, because it does not draw any more.
+    pub fn leave_gpu(&mut self) -> io::Result<()> {
+        self.device = None;
+        self.change(self.size())
     }
 
     pub fn size(&self) -> ScreenSize {
@@ -224,21 +332,27 @@ impl Screen {
         self.is_busy
     }
 
-    /// The next picture. It has everything that the last one has, besides what is in `damage`,
-    /// which has to be drawn now.
-    pub fn canvas(&mut self, damage: &Region) -> Canvas<'_> {
+    /// The next picture, and what has to be drawn in it now: `damage`, and with the GPU also what
+    /// is only in the last picture. The processor copies that instead.
+    pub fn canvas(&mut self, damage: &Region) -> (Canvas<'_>, Region) {
         let last = self.last();
-        if let Ok([last, next]) = self.pictures.get_disjoint_mut([last, self.next]) {
-            next.catch_up(last, damage);
+        let mut damage = damage.clone();
+        if self.device.is_some() {
+            let old = std::mem::take(&mut self.pictures[self.next].old);
+            old.rects().iter().for_each(|part| damage.add(*part));
+        } else if let Ok([last, next]) = self.pictures.get_disjoint_mut([last, self.next]) {
+            next.catch_up(last, &damage);
         }
         let next = &mut self.pictures[self.next];
         damage.rects().iter().for_each(|part| next.drawn.add(*part));
-        Canvas {
+        let canvas = Canvas {
             width: self.width,
             height: self.height,
             row: next.row,
-            pixels: next.pixels,
-        }
+            place: next.place(),
+            pixels: next.memory.pixels_mut(),
+        };
+        (canvas, damage)
     }
 
     /// The one that is seen, or will be next.
@@ -310,7 +424,7 @@ mod tests {
         let picture = || Picture {
             framebuffer: 0,
             handle: 0,
-            pixels: vec![0; 20 * 10].leak(),
+            memory: Memory::Screen(vec![0; 20 * 10].leak()),
             row: 20,
             old: Region::default(),
             drawn: Region::default(),
@@ -325,10 +439,10 @@ mod tests {
             next.catch_up(last, &damage);
             for (at, pixel) in expected.iter_mut().enumerate() {
                 if damage.contains(crate::geometry::Point::new(at as i32 % 20, at as i32 / 20)) {
-                    (*pixel, next.pixels[at]) = (round as u32 + 1, round as u32 + 1);
+                    (*pixel, next.memory.pixels_mut()[at]) = (round as u32 + 1, round as u32 + 1);
                 }
             }
-            assert_eq!(next.pixels, expected, "round {round}");
+            assert_eq!(next.memory.pixels(), expected, "round {round}");
             damage.rects().iter().for_each(|part| last.old.add(*part));
             pictures.swap(0, 1);
         }

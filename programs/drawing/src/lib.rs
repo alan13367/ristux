@@ -5,6 +5,7 @@ pub mod geometry;
 mod icons;
 pub mod logo;
 pub mod paint;
+pub mod pixels;
 pub mod pictures;
 pub mod shapes;
 pub mod text;

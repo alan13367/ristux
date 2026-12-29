@@ -187,6 +187,7 @@ file /usr/lib/systemd/system/models.service share/systemd/models.service
 link /etc/systemd/system/multi-user.target.wants/models.service /usr/lib/systemd/system/models.service
 file /bin/desktop ../build/programs/out/desktop
 file /bin/desktop_check ../build/programs/out/desktop_check
+file /bin/paint_check ../build/programs/out/paint_check
 file /bin/terminal ../build/programs/out/terminal
 file /bin/panel ../build/programs/out/panel
 file /bin/launcher ../build/programs/out/launcher

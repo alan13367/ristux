@@ -3,11 +3,14 @@
 //! The memory of a program is never mapped here, because the program can cut it off at any time,
 //! and the desktop would end with it. Its pixels are read like a file, once, when it says that
 //! they are ready. After that the program can have its buffer back at once.
+//!
+//! What a program has drawn with the GPU is not read at all ([`crate::graphics`]). It gets such a buffer
+//! back when it shows another one.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::File,
-    os::fd::{AsFd, OwnedFd},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     rc::Rc,
     sync::{Arc, Mutex, PoisonError},
 };
@@ -31,7 +34,9 @@ use wayland_server::{
 use crate::{
     desktop::Desktop,
     geometry::{Point, Rect, Region},
+    graphics::Drawn,
     paint::Picture,
+    pixels::Pixels,
     system,
 };
 
@@ -39,7 +44,7 @@ use crate::{
 pub type Key = u32;
 
 /// More than any screen has, and little enough that sizes fit into 32 bits.
-const LONGEST: i32 = 8192;
+pub const LONGEST: i32 = 8192;
 /// How deep surfaces can be in each other. Programs use two or three levels.
 const DEEPEST: usize = 16;
 
@@ -49,14 +54,26 @@ pub struct Pool {
 }
 
 /// A picture in the memory of a program.
+#[derive(Default)]
 pub struct Buffer {
-    pool: Arc<Pool>,
-    offset: i32,
+    contents: Contents,
     width: i32,
     height: i32,
-    /// Bytes from one row to the next.
-    row: i32,
     has_opacity: bool,
+}
+
+#[derive(Default)]
+enum Contents {
+    /// The program has made a mistake, and is stopped.
+    #[default]
+    None,
+    Shared {
+        pool: Arc<Pool>,
+        offset: i32,
+        /// Bytes from one row to the next.
+        row: i32,
+    },
+    Gpu(Arc<Drawn>),
 }
 
 /// What a program has asked for, and what happens all at once with `commit`.
@@ -98,6 +115,10 @@ pub struct Surface {
     /// The program wants to know when it was drawn.
     pub callbacks: Vec<WlCallback>,
     pending: Changes,
+    /// What waits until the GPU has finished the picture, the oldest first.
+    unfinished: VecDeque<Changes>,
+    /// The buffer that is shown, if it is on the GPU.
+    shown: Option<WlBuffer>,
     /// What waits for the surface around this one.
     cached: Option<Changes>,
     waits_for_parent: bool,
@@ -110,6 +131,19 @@ pub struct Surface {
 }
 
 impl Changes {
+    /// The picture on the GPU, if there is one.
+    fn drawn(&self) -> Option<&Drawn> {
+        let (_, buffer) = self.buffer.as_ref()?.as_ref()?;
+        match &buffer.contents {
+            Contents::Gpu(drawn) => Some(drawn),
+            _ => None,
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.drawn().is_none_or(Drawn::is_finished)
+    }
+
     /// Adds changes that came later.
     fn add(&mut self, later: Self) {
         self.buffer = later.buffer.or(self.buffer.take());
@@ -123,17 +157,29 @@ impl Changes {
 }
 
 impl Buffer {
+    pub fn on_gpu(drawn: Arc<Drawn>, (width, height): (i32, i32), has_opacity: bool) -> Self {
+        Self {
+            contents: Contents::Gpu(drawn),
+            width,
+            height,
+            has_opacity,
+        }
+    }
+
     /// Reads some rows of the picture.
     fn read(&self, picture: &mut Picture, rows: Rect) -> std::io::Result<()> {
+        let Contents::Shared { pool, offset, row } = &self.contents else {
+            return Ok(());
+        };
         let width = self.width as usize;
-        let start = |y: i32| self.offset as u64 + y as u64 * self.row as u64;
+        let start = |y: i32| *offset as u64 + y as u64 * *row as u64;
         let (first, last) = (rows.y as usize, rows.bottom() as usize);
         let pixels = &mut picture.pixels[first * width..last * width];
-        if self.row == self.width * 4 {
-            return system::read_pixels(self.pool.file.as_fd(), start(rows.y), pixels);
+        if *row == self.width * 4 {
+            return system::read_pixels(pool.file.as_fd(), start(rows.y), pixels);
         }
         for (y, row) in (rows.y..).zip(pixels.chunks_mut(width)) {
-            system::read_pixels(self.pool.file.as_fd(), start(y), row)?;
+            system::read_pixels(pool.file.as_fd(), start(y), row)?;
         }
         Ok(())
     }
@@ -172,6 +218,8 @@ impl Surface {
             damage: Vec::new(),
             callbacks: Vec::new(),
             pending: Changes::default(),
+            unfinished: VecDeque::new(),
+            shown: None,
             cached: None,
             waits_for_parent: true,
             place: Point::default(),
@@ -208,9 +256,17 @@ impl Surface {
         match changes.buffer {
             Some(Some((resource, buffer))) => {
                 self.show(&buffer, damage);
-                resource.release();
+                if let Contents::Gpu(_) = buffer.contents {
+                    self.keep(Some(resource));
+                } else {
+                    self.keep(None);
+                    resource.release();
+                }
             }
-            Some(None) => self.picture = None,
+            Some(None) => {
+                self.picture = None;
+                self.keep(None);
+            }
             None => {}
         }
         if let Some(opaque) = changes.opaque {
@@ -225,12 +281,43 @@ impl Surface {
         }
     }
 
+    /// Remembers which buffer is shown, and gives the last one back if it is another. The GPU does
+    /// not read that any more, because the desktop always waits for it.
+    fn keep(&mut self, buffer: Option<WlBuffer>) {
+        if self.shown != buffer
+            && let Some(old) = std::mem::replace(&mut self.shown, buffer)
+        {
+            old.release();
+        }
+    }
+
     fn show(&mut self, buffer: &Buffer, damage: Vec<Rect>) {
+        if let Contents::Gpu(drawn) = &buffer.contents {
+            // Programs learn that this screen needs no larger pictures.
+            let picture = Picture {
+                width: buffer.width,
+                height: buffer.height,
+                pixels: Pixels::foreign(Arc::clone(drawn) as _),
+                is_opaque: !buffer.has_opacity,
+            };
+            let whole = picture.area();
+            let mut new = Region::default();
+            if self.area() == whole {
+                damage.into_iter().for_each(|area| new.add(area));
+                new.clip(whole);
+            } else {
+                new.add(whole);
+            }
+            self.damage.extend_from_slice(new.rects());
+            self.picture = Some(Rc::new(picture));
+            return;
+        }
         let size = (buffer.width / self.scale, buffer.height / self.scale);
         let whole = Rect::at(Point::default(), size);
-        let is_new = self.area() != whole;
+        let was_on_gpu = |picture: &Rc<Picture>| picture.pixels.is_foreign();
+        let is_new = self.area() != whole || self.picture.as_ref().is_some_and(was_on_gpu);
         let mut picture = match self.picture.take() {
-            Some(picture) if !is_new => picture,
+            Some(picture) if !is_new && !picture.pixels.is_foreign() => picture,
             _ => Rc::new(Picture::new(size.0, size.1)),
         };
         let mut new = Region::default();
@@ -311,10 +398,37 @@ impl Desktop {
             return;
         };
         let changes = std::mem::take(&mut surface.pending);
-        if waits {
+        if !surface.unfinished.is_empty() || !changes.is_finished() {
+            surface.unfinished.push_back(changes);
+        } else if waits {
             surface.cached.get_or_insert_default().add(changes);
         } else {
             self.apply(key, changes, 0);
+        }
+    }
+
+    /// What becomes readable when the GPU has finished pictures. Those that it has finished since they
+    /// came are among them, or nobody would notice.
+    pub fn unfinished(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
+        let first = self
+            .surfaces
+            .values()
+            .filter_map(|it| it.unfinished.front());
+        first.filter_map(Changes::drawn).map(Drawn::file)
+    }
+
+    /// Shows everything that is finished now.
+    pub fn go_on(&mut self) {
+        let waits = |surface: &&Surface| !surface.unfinished.is_empty();
+        let all = self.surfaces.iter().filter(|(_, surface)| waits(surface));
+        let keys: Vec<Key> = all.map(|(key, _)| *key).collect();
+        for key in keys {
+            while let Some(surface) = self.surfaces.get_mut(&key)
+                && let Some(changes) = surface.unfinished.pop_front_if(|it| it.is_finished())
+            {
+                // The surface around it may have gone on already, so this does not wait for that.
+                self.apply(key, changes, 0);
+            }
         }
     }
 
@@ -726,11 +840,13 @@ impl Dispatch<WlShmPool, Arc<Pool>> for Desktop {
             } => {
                 let has_opacity = format == WEnum::Value(Format::Argb8888);
                 let buffer = Buffer {
-                    pool: Arc::clone(pool),
-                    offset,
+                    contents: Contents::Shared {
+                        pool: Arc::clone(pool),
+                        offset,
+                        row: stride,
+                    },
                     width,
                     height,
-                    row: stride,
                     has_opacity,
                 };
                 data.init(id, Arc::new(buffer));
@@ -775,7 +891,7 @@ mod tests {
     #[test]
     fn pictures_for_sharper_screens_shrink() {
         let large = Picture {
-            pixels: vec![
+            pixels: [
                 0xff00_0000,
                 0xff00_0004,
                 9,
@@ -784,7 +900,9 @@ mod tests {
                 0xff00_000c,
                 9,
                 9,
-            ],
+            ]
+            .into_iter()
+            .collect(),
             ..Picture::new(4, 2)
         };
         let small = shrink(&large, 2);

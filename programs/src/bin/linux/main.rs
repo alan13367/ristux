@@ -485,7 +485,7 @@ fn run(wanted: &Wanted) -> Result<()> {
     let mut command = sandbox(&root, wanted.has_network.unwrap_or(true));
     let mut home = OsString::from("--home=");
     home.push(own_home(&root)?);
-    command.arg(home);
+    command.arg(home).arg("--gpu");
     if windows::desktop().is_some() {
         command.arg("--windows");
         if let Err(err) = windows::add_bus(&root, &mut command) {

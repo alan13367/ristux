@@ -270,7 +270,8 @@ fn draw() {
             screen::show_early(WRITER.lock().early.text());
             return;
         };
-        HAS_CHANGED.store(false, Ordering::Release);
+        // `HAS_CHANGED` stays as it is: since the thread has looked at it, somebody may have asked
+        // for a picture.
         let mut writer = WRITER.lock();
         let Some(terminal) = writer.terminal(front()) else {
             return;

@@ -69,6 +69,10 @@ impl Rect {
         self.y.saturating_add(self.height)
     }
 
+    pub fn size(self) -> (i32, i32) {
+        (self.width, self.height)
+    }
+
     pub fn is_empty(self) -> bool {
         self.width <= 0 || self.height <= 0
     }

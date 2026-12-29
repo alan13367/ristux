@@ -8,6 +8,7 @@ mod control;
 mod describers;
 mod desktop;
 mod devices;
+mod graphics;
 mod input;
 mod keymap;
 mod lists;
@@ -32,6 +33,7 @@ use std::{
     ops::Range,
     os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd},
     process::ExitCode,
+    rc::Rc,
     sync::Arc,
     time::Instant,
 };
@@ -41,15 +43,16 @@ use wayland_server::{
     backend::{ClientData, ClientId, DisconnectReason},
 };
 
-use ristux_drawing::{geometry, paint, text};
+use ristux_drawing::{geometry, paint, pixels, text};
+use ristux_gpu::{Device as Gpu, GpuPainter};
 use ristux_settings::Watcher;
 
 use crate::{
     control::Control,
     desktop::{Desktop, Shot},
     devices::Device,
-    geometry::Rect,
-    paint::{Canvas, CpuPainter, Painter, Picture},
+    geometry::{Point, Rect},
+    paint::{CpuPainter, Item, Painter, Picture},
     screen::Screen,
     session::{Given, Session, Wish},
     sizes::Sizes,
@@ -115,6 +118,35 @@ fn add<'a>(
     first..files.len()
 }
 
+/// The GPU draws if there is one. The desktop looks the same without it.
+fn painter() -> (Box<dyn Painter>, Option<Arc<Gpu>>) {
+    // To compare both, or if the GPU makes mistakes
+    let wanted = env::var("RISTUX_PAINTER").ok();
+    let on_gpu = || {
+        let device = Gpu::open()?;
+        let mut painter = GpuPainter::new(&device)?;
+        if wanted.as_deref() == Some("hangs") {
+            painter.hang_after(50, 2);
+        }
+        io::Result::Ok((device, painter))
+    };
+    if wanted.as_deref() == Some("cpu") {
+        return (Box::new(CpuPainter), None);
+    }
+    match on_gpu() {
+        Ok((device, painter)) => {
+            painter.share_pictures();
+            (Box::new(painter), Some(device))
+        }
+        Err(error) => {
+            if error.kind() != io::ErrorKind::NotFound {
+                eprintln!("desktop: the processor draws, without the GPU: {error}");
+            }
+            (Box::new(CpuPainter), None)
+        }
+    }
+}
+
 fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
     let seat = socket("RISTUX_SEAT")?;
     let unlock = socket("RISTUX_UNLOCK").ok();
@@ -124,11 +156,15 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
     if name != "screen" {
         return Err("`seat` has not sent the screen".into());
     }
-    let mut screen = Screen::new(file)?;
+    let (mut painter, device) = painter();
+    let mut screen = Screen::new(file, device.clone())?;
     let mut display = Display::<Desktop>::new()?;
     let mut size = (screen.width, screen.height);
     let mut desktop = Desktop::new(&display.handle(), size, screen.rate);
     desktop.screen_sizes.clone_from(&screen.sizes);
+    if let Some(device) = device.filter(|_| screen.is_on_gpu()) {
+        desktop.offer_graphics(&device);
+    }
     let listener = ListeningSocket::bind_auto("wayland", 0..32)?;
     // SAFETY: no other thread is running yet.
     unsafe {
@@ -176,9 +212,10 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
     };
     let mut devices: Vec<Device> = Vec::new();
     let mut inputs = Vec::new();
-    let mut painter = CpuPainter;
     // The screen in its real size, while a part of it is shown larger.
     let mut whole: Option<Picture> = None;
+    // That part, if the processor cannot write to the screen.
+    let mut enlarged: Option<Rc<Picture>> = None;
 
     while !desktop.is_over {
         if std::mem::take(&mut desktop.wants_terminal)
@@ -217,7 +254,7 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
                     Shot::Window => desktop.active_area(),
                 };
                 let is_wanted = part.is_some() || shot == Shot::Part;
-                let picture = is_wanted.then(|| desktop.picture(&mut painter));
+                let picture = is_wanted.then(|| desktop.picture(&mut *painter));
                 if let Some(picture) = picture
                     && let Err(error) = session.take_picture(handle, &picture, part)
                 {
@@ -236,7 +273,7 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
         }
         next = next.into_iter().chain(sizes.end()).min();
         if let Some(control) = &mut control {
-            let own = control.tend(&mut desktop, &mut painter);
+            let own = control.tend(&mut desktop, &mut *painter);
             next = next.into_iter().chain(own).min();
         }
         let area = Rect::new(0, 0, size.0, size.1);
@@ -248,19 +285,37 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
                 // Somebody only wants to know the time of the next picture.
             } else if desktop.zoom > 1 {
                 let whole = whole.get_or_insert_with(|| Picture::new(size.0, size.1));
-                let mut canvas = Canvas {
-                    width: whole.width,
-                    height: whole.height,
-                    row: whole.width as usize,
-                    pixels: &mut whole.pixels,
-                };
-                painter.paint(&mut canvas, &items, &damage);
+                painter.paint(&mut whole.canvas(), &items, &damage);
                 damage.add(area);
                 let place = desktop.pointer.place();
-                magnifier::magnify(whole, &mut screen.canvas(&damage), place, desktop.zoom);
+                let (mut canvas, parts) = screen.canvas(&damage);
+                if canvas.place.is_some() {
+                    let enlarged = enlarged.get_or_insert_with(|| {
+                        let mut picture = Picture::new(size.0, size.1);
+                        picture.is_opaque = true;
+                        Rc::new(picture)
+                    });
+                    if let Some(picture) = Rc::get_mut(enlarged) {
+                        magnifier::magnify(whole, &mut picture.canvas(), place, desktop.zoom);
+                    }
+                    let item = Item::picture(enlarged, Point::default());
+                    painter.paint(&mut canvas, &[item], &parts);
+                } else {
+                    magnifier::magnify(whole, &mut canvas, place, desktop.zoom);
+                }
             } else {
-                whole = None;
-                painter.paint(&mut screen.canvas(&damage), &items, &damage);
+                (whole, enlarged) = (None, None);
+                let (mut canvas, parts) = screen.canvas(&damage);
+                painter.paint(&mut canvas, &items, &parts);
+            }
+            if painter.is_broken() && screen.is_on_gpu() {
+                // The processor draws from now on, and all of it again.
+                screen.leave_gpu()?;
+                desktop.end_graphics();
+                damage.add(area);
+                let (mut canvas, parts) = screen.canvas(&damage);
+                painter.paint(&mut canvas, &items, &parts);
+                desktop.draw_all();
             }
             screen.show(&damage)?;
         }
@@ -283,6 +338,7 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
         );
         let of_control = add(&mut files, control.iter().flat_map(Control::files));
         let of_devices = add(&mut files, devices.iter().map(|device| device.as_fd()));
+        let of_pictures = add(&mut files, desktop.unfinished());
         let timeout = next.map(|next| {
             let rest = next.saturating_duration_since(Instant::now());
             // Rounded up, so that it is not asked for again and again at the end.
@@ -320,6 +376,9 @@ fn run(command: &[OsString]) -> Result<u8, Box<dyn Error>> {
                 });
                 let _ = display.handle().insert_client(stream, program);
             }
+        }
+        if ready[of_pictures].contains(&true) {
+            desktop.go_on();
         }
         if ready[0] {
             display.dispatch_clients(&mut desktop)?;

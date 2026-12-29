@@ -64,7 +64,7 @@ the screen, restart, and the variables of UEFI.
 
 Missing: Bluetooth (firmware), Wi-Fi with other chips, sound over HDMI, several monitors, DisplayPort, and
 other sizes with other graphics chips (all need more drivers for them), touchpads on I2C, battery, lid, and
-suspend (all need an interpreter for the programs in the ACPI tables), 3D, cameras, printers, gamepads, and
+suspend (all need an interpreter for the programs in the ACPI tables), cameras, printers, gamepads, and
 disks with sectors of 4 KiB.
 
 ### The GPU
@@ -82,6 +82,8 @@ first job.
 - **A queue that gets nowhere for 5 seconds is given up**: its engine starts again, `BAN` tells the program,
   and others go on. An engine that cannot leave a program within 0.7 seconds starts again, too.
 - The engines sleep after 60 ms without work, and run at full speed otherwise.
+- **The display does not look into caches.** Memory for the screen is not cached (`WC`), or the kernel writes it
+  back. Pictures in tiles stay black unless `0x42084` says that they have no page table of their own.
 
 `gpu_check` tries all of it, also errors and hangs, on a computer that has the GPU. `gpu_check speed` measures
 how long handing in work takes.

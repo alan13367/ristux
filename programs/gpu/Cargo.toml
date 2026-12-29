@@ -1,0 +1,11 @@
+[package]
+name = "ristux-gpu"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Drawing with the GPU, without Mesa. See `docs/desktop.md`.
+
+[dependencies]
+libc = "0.2"
+ristux-drawing = { path = "../drawing" }

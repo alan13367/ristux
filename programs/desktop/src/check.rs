@@ -8,7 +8,7 @@ use std::{
     io::{self, Read, Write},
     os::{
         fd::{AsFd, FromRawFd},
-        unix::fs::FileExt,
+        unix::fs::{FileExt, MetadataExt},
     },
     process::ExitCode,
     time::{Duration, Instant},
@@ -36,6 +36,11 @@ use wayland_client::{
         wl_subsurface::WlSubsurface,
         wl_surface::WlSurface,
     },
+};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_buffer_params_v1::{self, Flags, ZwpLinuxBufferParamsV1},
+    zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1},
+    zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
 };
 use wayland_protocols::xdg::{
     decoration::zv1::client::{
@@ -76,6 +81,10 @@ struct Heard {
     configured: usize,
     released: usize,
     frames: usize,
+    /// The GPU that the desktop has, how many formats there are, and what became of buffers there.
+    device: Vec<u8>,
+    formats: usize,
+    made: Vec<Option<WlBuffer>>,
     text: Vec<String>,
     keymap: Option<Vec<u8>>,
     /// What another program has copied, and its kinds.
@@ -242,6 +251,46 @@ impl Dispatch<WlBuffer, ()> for Heard {
             heard.released += 1;
         }
     }
+}
+
+impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for Heard {
+    fn event(
+        heard: &mut Self,
+        _: &ZwpLinuxDmabufFeedbackV1,
+        event: zwp_linux_dmabuf_feedback_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use zwp_linux_dmabuf_feedback_v1::Event;
+        match event {
+            Event::MainDevice { device } => heard.device = device,
+            Event::TrancheFormats { indices } => heard.formats += indices.len() / 2,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpLinuxBufferParamsV1, ()> for Heard {
+    fn event(
+        heard: &mut Self,
+        _: &ZwpLinuxBufferParamsV1,
+        event: zwp_linux_buffer_params_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use zwp_linux_buffer_params_v1::Event;
+        match event {
+            Event::Created { buffer } => heard.made.push(Some(buffer)),
+            Event::Failed => heard.made.push(None),
+            _ => {}
+        }
+    }
+
+    event_created_child!(Self, ZwpLinuxBufferParamsV1, [
+        zwp_linux_buffer_params_v1::EVT_CREATED_OPCODE => (WlBuffer, ()),
+    ]);
 }
 
 impl Dispatch<WlCallback, ()> for Heard {
@@ -461,6 +510,7 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for Heard {
     }
 }
 
+delegate_noop!(Heard: ignore ZwpLinuxDmabufV1);
 delegate_noop!(Heard: ZwlrLayerShellV1);
 delegate_noop!(Heard: WlDataDeviceManager);
 delegate_noop!(Heard: WlCompositor);
@@ -863,6 +913,167 @@ fn check_clipboard(checks: &mut Checks) {
 }
 
 /// What a program does wrong is only bad for itself.
+/// Pictures in the memory of the GPU. Without one, the desktop must not offer that.
+fn check_graphics(checks: &mut Checks) {
+    const NAME: &str = "zwp_linux_dmabuf_v1";
+    const XRGB: u32 = u32::from_le_bytes(*b"XR24");
+    const SIZE: i32 = 256;
+    let connect = || {
+        let program = Program::new()?;
+        let mut globals = program.heard.globals.iter();
+        let (name, _, version) = globals.find(|(_, name, _)| name == NAME)?;
+        let handle = program.queue.handle();
+        let registry = program.connection.display().get_registry(&handle, ());
+        let offer: ZwpLinuxDmabufV1 = registry.bind(*name, *version, &handle, ());
+        Some((program, offer))
+    };
+    let device = ristux_gpu::Device::open().ok();
+    let connected = connect();
+    let is_off = std::env::var("RISTUX_PAINTER").is_ok_and(|name| name == "cpu");
+    checks.that(
+        "pictures on the GPU are possible if there is one",
+        connected.is_some() == (device.is_some() && !is_off),
+    );
+    let (Some(device), Some((mut program, offer))) = (device, connected) else {
+        return;
+    };
+    let handle = program.queue.handle();
+    offer.get_default_feedback(&handle, ());
+    program.sync();
+    let number = std::fs::metadata("/dev/dri/renderD128").map_or(0, |it| it.rdev());
+    checks.that(
+        "which GPU it is",
+        program.heard.device == number.to_ne_bytes(),
+    );
+    checks.that("formats", program.heard.formats == 6);
+
+    let len = (SIZE * SIZE * 4) as usize;
+    let mut memory = device.buffer(len).expect("no memory on the GPU");
+    memory.words_mut().fill(0xff_80_20);
+    let file = memory.file().expect("no file of a buffer");
+    let row = SIZE as u32 * 4;
+    let describe =
+        |program: &Program, offer: &ZwpLinuxDmabufV1, [plane, start, row]: [u32; 3], order: u64| {
+            let params = offer.create_params(&program.queue.handle(), ());
+            let (high, low) = ((order >> 32) as u32, order as u32);
+            params.add(file.as_fd(), plane, start, row, high, low);
+            params
+        };
+    let good = [0, 0, row];
+    let none = Flags::empty();
+    let window = program.window(0, "Graphics");
+    program.sync();
+    let buffers = [0, 1].map(|_| {
+        let params = describe(&program, &offer, good, 0);
+        params.create_immed(SIZE, SIZE, XRGB, none, &handle, ())
+    });
+    let released = program.heard.released;
+    program.show(&window.surface, &buffers[0]);
+    window.surface.frame(&handle, ());
+    window.surface.commit();
+    let frames = program.heard.frames;
+    checks.that("it is shown", program.until(|heard| heard.frames > frames));
+    checks.that("and kept", program.heard.released == released);
+    program.show(&window.surface, &buffers[0]);
+    program.sync();
+    checks.that(
+        "also when it comes again",
+        program.heard.released == released,
+    );
+    program.show(&window.surface, &buffers[1]);
+    checks.that(
+        "the next one sets it free",
+        program.until(|heard| heard.released == released + 1),
+    );
+    let usual = program.buffer((SIZE, SIZE), PLAIN, |_, _| 0x20_80_ff);
+    program.show(&window.surface, &usual);
+    checks.that(
+        "a usual one, too",
+        program.until(|heard| heard.released == released + 3),
+    );
+    program.show(&window.surface, &buffers[0]);
+    window.surface.attach(None, 0, 0);
+    window.surface.commit();
+    checks.that(
+        "and nothing",
+        program.until(|heard| heard.released == released + 4),
+    );
+
+    // The GPU changes the picture until a number is there, so it is finished when this program wants.
+    let mut work = device.buffer(1 << 16).expect("no memory on the GPU");
+    let mut number = device.buffer(4096).expect("no memory on the GPU");
+    let place = [number.address as u32, (number.address >> 32) as u32];
+    let first = work.address;
+    let mut start = |program: &mut Program, round: u32| {
+        const WAIT_FOR_NUMBER: u32 = 0x1c << 23 | 1 << 15 | 4 << 12 | 3;
+        const END: u32 = 0x0500_0000;
+        let at = 16 * round as usize;
+        let commands = [WAIT_FOR_NUMBER, round, place[0], place[1], 0, END];
+        work.words_mut()[at..][..commands.len()].copy_from_slice(&commands);
+        let is_started = device.change(&file, first + at as u64 * 4).is_ok();
+        program.show(&window.surface, &buffers[round as usize % 2]);
+        is_started
+    };
+    let mut end = |round: u32| number.words_mut()[0] = round;
+    program.show(&window.surface, &buffers[0]);
+    program.sync();
+    let released = program.heard.released;
+    let is_started = start(&mut program, 1);
+    std::thread::sleep(Duration::from_millis(50));
+    program.sync();
+    let is_kept = program.heard.released == released;
+    checks.that("an unfinished picture waits", is_started && is_kept);
+    end(1);
+    checks.that(
+        "until the GPU has finished it",
+        program.until(|heard| heard.released == released + 1),
+    );
+    // It can also be finished just before the desktop starts to wait for it.
+    let is_never_forgotten = (2..300).all(|round| {
+        let is_started = start(&mut program, round);
+        let _ = program.connection.flush();
+        let moment = Instant::now() + Duration::from_micros(u64::from(round % 100) * 3);
+        while Instant::now() < moment {
+            std::hint::spin_loop();
+        }
+        end(round);
+        is_started && program.until(|heard| heard.released == released + round as usize)
+    });
+    checks.that("whenever that is", is_never_forgotten);
+
+    describe(&program, &offer, good, 0).create(SIZE, SIZE, XRGB, none);
+    describe(&program, &offer, good, 0).create(SIZE, SIZE, XRGB, Flags::YInvert);
+    let params = offer.create_params(&handle, ());
+    let null = File::open("/dev/null").expect("no /dev/null");
+    params.add(null.as_fd(), 0, 0, row, 0, 0);
+    params.create(SIZE, SIZE, XRGB, none);
+    program.until(|heard| heard.made.len() == 3);
+    let made: Vec<bool> = program.heard.made.iter().map(Option::is_some).collect();
+    checks.that("a buffer can be asked for", made == [true, false, false]);
+
+    for (name, plane, order, format, height) in [
+        ("rows that are too short", [0, 0, row - 4], 0, XRGB, SIZE),
+        ("a picture that is too high", good, 0, XRGB, SIZE + 1),
+        ("one without a height", good, 0, XRGB, 0),
+        ("a start behind the end", [0, 1 << 30, row], 0, XRGB, SIZE),
+        ("an unknown format", good, 0, 7, SIZE),
+        ("an unknown order", good, 7, XRGB, SIZE),
+        ("a fifth plane", [4, 0, row], 0, XRGB, SIZE),
+        ("only the second plane", [1, 0, row], 0, XRGB, SIZE),
+    ] {
+        let Some((mut program, offer)) = connect() else {
+            checks.that("another connection", false);
+            return;
+        };
+        let params = describe(&program, &offer, plane, order);
+        params.create_immed(SIZE, height, format, none, &program.queue.handle(), ());
+        checks.that(name, !(program.sync() && program.sync()));
+        let has_reason = program.connection.protocol_error().is_some();
+        checks.that(&format!("{name}: the reason"), has_reason);
+    }
+    checks.that("others go on", program.sync());
+}
+
 fn check_errors(checks: &mut Checks) {
     let mut wrong = |name: &str, is_error: bool, act: &dyn Fn(&mut Program)| {
         let Some(mut program) = Program::new() else {
@@ -1027,6 +1238,53 @@ fn show(program: &mut Program) {
     }
 }
 
+/// How many pictures a second a program can show, and what each costs the desktop.
+fn measure(program: &mut Program) {
+    const TIME: Duration = Duration::from_millis(2500);
+    let handle = program.queue.handle();
+    let (width, height) = program.heard.screen;
+    let window = program.window(0, "Speed");
+    program.sync();
+    let pictures = |program: &Program, format, colors: [u32; 2]| {
+        colors.map(|color| {
+            program.buffer((width, height), format, |x, y| {
+                color ^ u32::from((x / 40 + y / 40) % 2 == 0) * 0x10_10_10
+            })
+        })
+    };
+    let opaque = pictures(program, PLAIN, [0x20_40_60, 0x60_40_20]);
+    let clear = pictures(program, Format::Argb8888, [0x80_20_30_10, 0x80_10_30_20]);
+    println!(
+        "desktop_check: {width}x{height}: pictures in a second, and ms of the desktop for each"
+    );
+    for (name, buffers, part) in [
+        ("a picture that changes", &opaque, (width, height)),
+        ("one that is clear", &clear, (width, height)),
+        ("a line of it", &opaque, (900, 30)),
+    ] {
+        program.show(&window.surface, &buffers[0]);
+        program.sync();
+        std::thread::sleep(Duration::from_millis(300));
+        let (first, before, start) = (program.heard.frames, time_of_desktop(), Instant::now());
+        let mut count = 0;
+        while start.elapsed() < TIME {
+            window.surface.frame(&handle, ());
+            window.surface.attach(Some(&buffers[count % 2]), 0, 0);
+            window.surface.damage(0, 0, part.0, part.1);
+            window.surface.commit();
+            count += 1;
+            while program.heard.frames < first + count {
+                if program.queue.blocking_dispatch(&mut program.heard).is_err() {
+                    return;
+                }
+            }
+        }
+        let rate = count as f64 / start.elapsed().as_secs_f64();
+        let used = (time_of_desktop() - before) as f64 * 10.0 / count as f64;
+        println!("desktop_check: {name:24} {rate:6.1} {used:6.2}");
+    }
+}
+
 /// Panels, and what they know of windows. Only this program may have them, because the desktop has
 /// started it.
 fn check_panels(checks: &mut Checks, program: &mut Program) {
@@ -1130,6 +1388,10 @@ fn main() -> ExitCode {
         show(&mut program);
         return ExitCode::SUCCESS;
     }
+    if std::env::args().nth(1).as_deref() == Some("speed") {
+        measure(&mut program);
+        return ExitCode::SUCCESS;
+    }
     let mut checks = Checks {
         passed: 0,
         failed: 0,
@@ -1138,6 +1400,7 @@ fn main() -> ExitCode {
     check_panels(&mut checks, &mut program);
     check_clipboard(&mut checks);
     check_errors(&mut checks);
+    check_graphics(&mut checks);
     checks.that("the desktop is still there", program.sync());
     let before = time_of_desktop();
     std::thread::sleep(Duration::from_secs(1));

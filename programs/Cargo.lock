@@ -2115,6 +2115,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "ristux-drawing",
+ "ristux-gpu",
  "ristux-keyboard",
  "ristux-language",
  "ristux-settings",
@@ -2160,6 +2161,14 @@ dependencies = [
  "gix-pack",
  "libc",
  "ristux-programs",
+]
+
+[[package]]
+name = "ristux-gpu"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "ristux-drawing",
 ]
 
 [[package]]

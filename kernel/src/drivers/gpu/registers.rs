@@ -63,6 +63,10 @@ const ENGINE_INTERRUPTS: u32 = 1 << 0 | 1 << 3 | 1 << 8;
 
 const FREQUENCY_WISH: usize = 0xa008;
 const FREQUENCIES: usize = 0x14_5998;
+/// Whether wishes for a speed count, and how the hardware finds out how busy it is
+const SPEED_CONTROL: usize = 0xa024;
+const FOLLOWS_WISHES: u32 = 2 << 9 | 1 << 8 | 1 << 7 | 2 << 3 | 2;
+const SPEED_PATIENCE: usize = 0xa070;
 
 pub struct Registers(usize);
 
@@ -186,6 +190,9 @@ impl Registers {
 
     /// Asks for a speed, in thirds of 50 MHz.
     pub fn set_speed(&self, speed: u32) {
+        self.write(SPEED_PATIENCE, 10);
+        // Without this, it stays as slow as the firmware has left it.
+        self.write(SPEED_CONTROL, FOLLOWS_WISHES);
         self.write(FREQUENCY_WISH, speed << 23);
     }
 

@@ -37,6 +37,7 @@ const VERSION: usize = 0xc040_6400;
 const CLOSE: usize = 0x4008_6409;
 const GIVE_BUFFER: usize = 0xc00c_642d;
 const TAKE_BUFFER: usize = 0xc00c_642e;
+const ADD_FRAMEBUFFER: usize = 0xc068_64b8;
 const QUERY: usize = 0xc028_6440;
 const CREATE_BUFFER: usize = 0xc038_6441;
 const MAP_OFFSET: usize = 0xc028_6442;
@@ -317,6 +318,7 @@ fn turn_for_ever(start: u64) -> [u32; 4] {
 
 const CODE: u64 = 0x10_0000;
 const DATA: u64 = 0x7f_0000_0000;
+const HIGH: u64 = 0xffff_0000_0000;
 
 /// Everything that is needed to run something.
 struct Setting {
@@ -384,6 +386,17 @@ fn check_work(checks: &mut Checks, it: &Setting) {
             result == 0 && it.data.get(16 * class) == value,
         );
     }
+    // Mesa writes such addresses with the highest bit in all above it.
+    let high = Memory::new(it.fd, it.vm, PAGE, HIGH);
+    checks.that(
+        "commands can be in the upper half",
+        high.is_some_and(|high| {
+            high.put(0, &store(DATA + 8, 78));
+            it.begin(0, HIGH | 0xffff << 48)
+                .is_ok_and(|(_, object)| wait_for(it.fd, object, 0, 2000) == 0)
+                && it.data.get(2) == 78
+        }),
+    );
     // The memory of others is somewhere else, also at the same address.
     let other = Setting::new();
     checks.that(
@@ -676,6 +689,36 @@ fn check_sharing(checks: &mut Checks, it: &Setting) {
             && other.try_out(0, &store(0x20_0100, 31), 2000).0 == 0
             && it.data.get(64) == 31
     });
+    let screen = sys::open(c"/dev/dri/card0".as_ptr().cast(), O_RDWR, 0) as i32;
+    let mut words: Words<3> = [0, 0, file as u32];
+    let taken = ask(screen, TAKE_BUFFER, &mut words);
+    let name = words[0];
+    let again = ask(screen, TAKE_BUFFER, &mut words);
+    checks.that(
+        "the screen takes it, and it keeps its name",
+        taken == 0 && again == 0 && name != 0 && words[0] == name,
+    );
+    let mut picture: Words<26> = [0; 26];
+    picture[1..4].copy_from_slice(&[64, 64, u32::from_le_bytes(*b"XR24")]);
+    (picture[5], picture[9]) = (name, 256);
+    checks.is(
+        "it can be a picture",
+        ask(screen, ADD_FRAMEBUFFER, &mut picture),
+        0,
+    );
+    picture[2] = 65;
+    checks.is(
+        "but not a larger one",
+        ask(screen, ADD_FRAMEBUFFER, &mut picture),
+        EINVAL,
+    );
+    let mut words: Words<3> = [0, 0, screen as u32];
+    checks.is(
+        "the screen takes nothing else",
+        ask(screen, TAKE_BUFFER, &mut words),
+        EINVAL,
+    );
+    let _ = sys::close(screen);
     let place = sys::mmap(0, PAGE, PROT_READ, MAP_SHARED, file, 0);
     checks.that("a program can look into the file", {
         // SAFETY: the page is there if there was no error.
@@ -867,7 +910,9 @@ fn check_errors(checks: &mut Checks, it: &Setting) {
         run(fd, queue, CODE + 2, &[]),
         EINVAL,
     );
-    checks.is("commands too high", run(fd, queue, 1 << 48, &[]), EINVAL);
+    for start in [1 << 48, HIGH | 0x7fff << 48] {
+        checks.is("commands too high", run(fd, queue, start, &[]), EINVAL);
+    }
     checks.is("a bad address", sys::ioctl(fd, RUN, 16), EFAULT);
     checks.is(
         "an unknown request",

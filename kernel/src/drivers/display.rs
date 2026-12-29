@@ -10,9 +10,9 @@ use alloc::{
 };
 
 use crate::{
-    console::picture::{self, Framebuffer},
+    console::picture::{self, Framebuffer, TILE_ROW, TILE_ROWS},
     fs::{FsResult, PollReady, VfsError, special::new_id},
-    memory::address_space::SharedMemory,
+    memory::{address_space::SharedMemory, frame_allocator::FRAME_SIZE},
     sched::{self, Event},
     security::sandbox::Place,
     sync::spinlock::SpinLock,
@@ -82,7 +82,22 @@ impl Display {
     /// Makes memory for a picture, and returns its name.
     pub fn add_buffer(&self, size: usize, sandbox: Place) -> FsResult<u32> {
         let memory = SharedMemory::new(size).map_err(|_| VfsError::OutOfMemory)?;
+        self.add_memory(memory, size, sandbox)
+    }
+
+    /// Takes memory that somebody else has made, such as a program for the GPU. The same memory
+    /// always has the same name.
+    pub fn add_memory(
+        &self,
+        memory: Arc<SharedMemory>,
+        size: usize,
+        sandbox: Place,
+    ) -> FsResult<u32> {
         let mut state = self.state.lock();
+        let mut known = state.buffers.iter();
+        if let Some((name, _)) = known.find(|(_, it)| Arc::ptr_eq(&it.memory, &memory)) {
+            return Ok(*name);
+        }
         if state.buffers.len() >= MOST_BUFFERS {
             return Err(VfsError::OutOfMemory);
         }
@@ -131,11 +146,12 @@ impl Display {
         Ok((buffer.memory, start))
     }
 
-    /// Makes a framebuffer of a part of a buffer.
+    /// Makes a framebuffer of a part of a buffer, whose pixels can be in tiles.
     pub fn add_framebuffer(
         &self,
         buffer: u32,
         [width, height, pitch, offset]: [u32; 4],
+        is_tiled: bool,
     ) -> FsResult<u32> {
         let [width, height, pitch, offset] =
             [width, height, pitch, offset].map(|number| number as usize);
@@ -145,6 +161,7 @@ impl Display {
             || !pitch.is_multiple_of(4)
             || !offset.is_multiple_of(4)
             || pitch < width * 4
+            || is_tiled && !(pitch.is_multiple_of(TILE_ROW) && offset.is_multiple_of(FRAME_SIZE))
         {
             return Err(VfsError::Invalid);
         }
@@ -153,13 +170,18 @@ impl Display {
             size,
             sandbox,
         } = self.buffer(buffer).ok_or(VfsError::NotFound)?;
-        if offset + pitch * (height - 1) + width * 4 > size {
+        let len = match is_tiled {
+            true => pitch * height.next_multiple_of(TILE_ROWS),
+            false => pitch * (height - 1) + width * 4,
+        };
+        if offset + len > size {
             return Err(VfsError::Invalid);
         }
         let framebuffer = Arc::new(Framebuffer {
             memory,
             offset,
             pitch,
+            is_tiled,
             width,
             height,
             sandbox,

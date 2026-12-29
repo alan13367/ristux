@@ -3,9 +3,9 @@
 //! Lists work in two steps there: a program first asks for the counts, and then again with
 //! memory for so many entries.
 
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 
-use super::{EACCES, EBUSY, EINTR, EINVAL, EIO, ENOENT, EOPNOTSUPP, files};
+use super::{EACCES, EBUSY, EINTR, EINVAL, EIO, ENOENT, EOPNOTSUPP, files, gpu};
 use crate::{
     console::{
         self,
@@ -19,12 +19,16 @@ use crate::{
     memory::uaccess,
     process,
     sched::{self, Event},
+    security::sandbox::Place,
 };
 
 const KIND: u64 = b'd' as u64;
 const MODE_SIZE: usize = 68;
 /// Formats with blue, green, red, and a byte that is ignored, also if it is for transparency.
 const FORMATS: [u32; 2] = [u32::from_le_bytes(*b"XR24"), u32::from_le_bytes(*b"AR24")];
+/// A framebuffer says how its pixels are ordered, and that they are in the tiles X of Intel.
+const HAS_ORDER: u32 = 2;
+const TILES: u64 = 1 << 56 | 1;
 
 /// The structure of a request, which goes back to the program afterwards.
 pub(super) struct Request<const N: usize> {
@@ -128,6 +132,15 @@ fn answer(display: &Display, waits: bool, request: u64, argp: usize) -> Result<u
             display.remove_buffer(name).then_some(0).ok_or(EINVAL)
         }
         0xc020_64b2 => create_buffer(display, argp),
+        // A buffer of the GPU, which is an open file
+        0xc00c_642e => {
+            let mut request = Request::<12>::read(argp)?;
+            let buffer = gpu::buffer_of(request.get(8))?;
+            let memory = Arc::clone(&buffer.memory);
+            let name = display.add_memory(memory, buffer.size, own_place());
+            request.set(0, name.map_err(files::errno)?);
+            request.write()
+        }
         0xc010_64b3 => {
             let mut request = Request::<16>::read(argp)?;
             let name = request.get(0);
@@ -173,21 +186,25 @@ fn answer(display: &Display, waits: bool, request: u64, argp: usize) -> Result<u
                 return Err(EINVAL);
             }
             let sizes = [request.get(4), request.get(8), request.get(12), 0];
-            let name = display.add_framebuffer(request.get(24), sizes);
+            let name = display.add_framebuffer(request.get(24), sizes, false);
             request.set(0, name.map_err(files::errno)?);
             request.write()
         }
         0xc068_64b8 => {
             let mut request = Request::<104>::read(argp)?;
-            // Neither flags nor more than one buffer
+            // Only the flag that the order of the pixels is there, and no more than one buffer
+            let is_tiled = match (request.get(16), request.get_long(72)) {
+                (0, _) | (HAS_ORDER, 0) => false,
+                (HAS_ORDER, TILES) => true,
+                _ => return Err(EINVAL),
+            };
             if !FORMATS.contains(&request.get(12))
-                || request.get(16) != 0
                 || [24, 28, 32].iter().any(|at| request.get(*at) != 0)
             {
                 return Err(EINVAL);
             }
             let sizes = [4, 8, 36, 52].map(|at| request.get(at));
-            let name = display.add_framebuffer(request.get(20), sizes);
+            let name = display.add_framebuffer(request.get(20), sizes, is_tiled);
             request.set(0, name.map_err(files::errno)?);
             request.write()
         }
@@ -238,15 +255,23 @@ fn capability(argp: usize) -> Result<u64, i64> {
         0x1 | 0x6 | 0x12 => 1,
         // The bits of the best format
         0x3 => 24,
+        // Buffers of others can come in, but none go out
+        0x5 => 1,
         // The largest pointer that the hardware draws, which is none
         0x8 | 0x9 => 64,
         // Whether pictures are copied, so that a program should draw all in the same buffer
         0x4 => u64::from(!screens::can_flip()),
-        0x2 | 0x5 | 0x7 | 0x10 | 0x11 | 0x13 | 0x14 | 0x15 => 0,
+        // Framebuffers can say how their pixels are ordered.
+        0x10 => 1,
+        0x2 | 0x7 | 0x11 | 0x13 | 0x14 | 0x15 => 0,
         _ => return Err(EINVAL),
     };
     request.set_long(8, value);
     request.write()
+}
+
+fn own_place() -> Place {
+    process::current_sandbox().map_or(0, |sandbox| sandbox.place())
 }
 
 fn create_buffer(display: &Display, argp: usize) -> Result<u64, i64> {
@@ -262,8 +287,7 @@ fn create_buffer(display: &Display, argp: usize) -> Result<u64, i64> {
     }
     let pitch = (width * bits / 8).next_multiple_of(64);
     let size = (pitch * height).next_multiple_of(4096);
-    let sandbox = process::current_sandbox().map_or(0, |sandbox| sandbox.place());
-    let name = display.add_buffer(size, sandbox).map_err(files::errno)?;
+    let name = display.add_buffer(size, own_place()).map_err(files::errno)?;
     request.set(16, name);
     request.set(20, pitch as u32);
     request.set_long(24, size as u64);

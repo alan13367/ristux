@@ -136,7 +136,7 @@ fn finish(width: u32, height: u32, pixels: Vec<u32>) -> Result<Picture, Error> {
         width: width as i32,
         height: height as i32,
         is_opaque: pixels.iter().all(|pixel| pixel >> 24 == 0xff),
-        pixels,
+        pixels: pixels.into(),
     })
 }
 
@@ -273,7 +273,7 @@ mod tests {
             assert!((pixel & 0xff).abs_diff(127) < 6, "{pixel:x}");
         }
         let one = Picture {
-            pixels: vec![0xff12_3456],
+            pixels: vec![0xff12_3456].into(),
             ..Picture::new(1, 1)
         };
         assert!(

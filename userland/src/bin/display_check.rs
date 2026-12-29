@@ -249,7 +249,7 @@ fn check_parts(checks: &mut Checks, fd: i32) {
     (words[4], [words[6], words[7]]) = (16, address(&mut name));
     checks.is("the version", ask(fd, VERSION, &mut words), 0);
     checks.that("the name", words[4] == 6 && name.starts_with(b"ristux\0"));
-    for (capability, value) in [(1, 1), (3, 24), (6, 1), (0x12, 1), (5, 0)] {
+    for (capability, value) in [(1, 1), (3, 24), (6, 1), (0x12, 1), (5, 1), (0x10, 1)] {
         let mut words: Words<4> = [capability, 0, 9, 9];
         let result = ask(fd, GET_CAP, &mut words);
         checks.that(
@@ -377,6 +377,25 @@ fn check_buffers(checks: &mut Checks, fd: i32) {
         ),
     ] {
         checks.is(name, add_framebuffer(fd, handle, sizes), expected);
+    }
+    let tiled = |sizes: [u32; 4], flags: u32, order: [u32; 2]| {
+        let mut words: Words<26> = [0; 26];
+        words[1..5].copy_from_slice(&[sizes[0], sizes[1], XRGB, flags]);
+        (words[5], words[9], words[13]) = (handle, sizes[2], sizes[3]);
+        words[18..20].copy_from_slice(&order);
+        ask(fd, ADD_FRAMEBUFFER_2, &mut words)
+    };
+    let tiles = [1, 1 << 24];
+    for (name, sizes, flags, order, expected) in [
+        ("a framebuffer in tiles", [100, 32, 512, 0], 2, tiles, 0),
+        ("one that says it is in rows", [100, 30, pitch, 0], 2, [0, 0], 0),
+        ("rows that end in a tile", [100, 16, pitch, 0], 2, tiles, EINVAL),
+        ("tiles that are not all there", [100, 33, 512, 0], 2, tiles, EINVAL),
+        ("a start in a tile", [100, 8, 512, 512], 2, tiles, EINVAL),
+        ("tiles that nobody knows", [100, 16, 512, 0], 2, [9, 1 << 24], EINVAL),
+        ("other flags", [100, 16, 512, 0], 1, tiles, EINVAL),
+    ] {
+        checks.is(name, tiled(sizes, flags, order), expected);
     }
     let mut words: Words<7> = [0, 100, 30, pitch, 32, 24, handle];
     checks.is("the old way", ask(fd, ADD_FRAMEBUFFER, &mut words), 0);

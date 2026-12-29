@@ -498,8 +498,8 @@ Unlisted syscall numbers return `-ENOSYS`.
   `SETCRTC`, `ADDFB`, `ADDFB2`, `RMFB`, `PAGE_FLIP`, `DIRTYFB`, and `CREATE_DUMB`, `MAP_DUMB`, and
   `DESTROY_DUMB`. The first mode is the one of now, and `SETCRTC` can change to another one from the console
   in front (`EBUSY` otherwise). Without a driver for the graphics chip there is only one. The formats are
-  `XR24` and `AR24`, whose transparency is ignored. Planes, atomic changes, pointers, properties, and
-  sharing of buffers are missing. Only root can open it, and use `SET_MASTER` and `DROP_MASTER`. Unlike on
+  `XR24` and `AR24`, whose transparency is ignored, in rows or in Intel's tiles X. `PRIME_FD_TO_HANDLE` takes
+  buffers of the GPU. Planes, atomic changes, pointers, and properties are missing. Only root can open it, and use `SET_MASTER` and `DROP_MASTER`. Unlike on
   Linux, a picture belongs to the console of its program: while another one is in front, a page flip gets
   its answer only when the picture is back, and the program does not have to do anything. When it ends, the
   text comes back.

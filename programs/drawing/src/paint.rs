@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use crate::{
     geometry::{Point, Rect, Region},
+    pixels::{Pixels, Place},
     shapes::distance,
     text::fade,
 };
@@ -15,7 +16,7 @@ use crate::{
 pub struct Picture {
     pub width: i32,
     pub height: i32,
-    pub pixels: Vec<u32>,
+    pub pixels: Pixels,
     /// Nothing below it can be seen.
     pub is_opaque: bool,
 }
@@ -26,13 +27,24 @@ impl Picture {
         Self {
             width,
             height,
-            pixels: vec![0; width as usize * height as usize],
+            pixels: Pixels::new(width as usize * height as usize),
             is_opaque: false,
         }
     }
 
     pub fn area(&self) -> Rect {
         Rect::new(0, 0, self.width, self.height)
+    }
+
+    /// To draw into it.
+    pub fn canvas(&mut self) -> Canvas<'_> {
+        Canvas {
+            width: self.width,
+            height: self.height,
+            row: self.width as usize,
+            place: self.pixels.place(self.width),
+            pixels: &mut self.pixels,
+        }
     }
 }
 
@@ -66,14 +78,14 @@ impl Item {
     }
 
     /// The squares with the round corners, or nothing.
-    fn corners(&self) -> [Rect; 2] {
+    pub fn corners(&self) -> [Rect; 2] {
         self.rounded.map_or_else(Default::default, |(window, radius)| {
             let y = window.bottom() - radius;
             [window.x, window.right() - radius].map(|x| Rect::new(x, y, radius, radius))
         })
     }
 
-    fn is_opaque(&self) -> bool {
+    pub fn is_opaque(&self) -> bool {
         match &self.content {
             Content::Color(color) => color >> 24 == 0xff,
             Content::Picture(picture, _) => picture.is_opaque,
@@ -88,6 +100,8 @@ pub struct Canvas<'a> {
     pub height: i32,
     /// How many pixels are from one row to the next.
     pub row: usize,
+    /// Where a graphics card finds the pixels, if it can.
+    pub place: Option<Place>,
     pub pixels: &'a mut [u32],
 }
 
@@ -105,36 +119,52 @@ impl Canvas<'_> {
 pub trait Painter {
     /// Draws the parts of the items that are in `damage`.
     fn paint(&mut self, canvas: &mut Canvas, items: &[Item], damage: &Region);
+
+    /// Whether the graphics card failed, so that the processor does all the work now.
+    fn is_broken(&self) -> bool {
+        false
+    }
+}
+
+/// What can be seen of each item, from the bottom to the top. Nothing is drawn below something
+/// opaque.
+pub fn visible<'a>(items: &'a [Item], damage: &Region, area: Rect) -> Vec<(&'a Item, Region)> {
+    let mut damage = damage.clone();
+    damage.clip(area);
+    let mut visible = Vec::new();
+    for item in items.iter().rev() {
+        if damage.is_empty() {
+            break;
+        }
+        let mut parts = damage.clone();
+        parts.clip(item.area);
+        if parts.is_empty() {
+            continue;
+        }
+        if item.is_opaque() {
+            // What is below the corners can be seen.
+            let mut hidden = Region::default();
+            hidden.add(item.area);
+            item.corners().into_iter().for_each(|it| hidden.remove(it));
+            hidden.rects().iter().for_each(|it| damage.remove(*it));
+        }
+        visible.push((item, parts));
+    }
+    visible.reverse();
+    visible
+}
+
+/// How much a pixel in a round corner of a window covers, up to 255.
+pub fn covered(window: Rect, radius: i32, x: i32, y: i32) -> u8 {
+    let covered = 0.5 - distance(window, radius as f32, x, y);
+    (covered.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 pub struct CpuPainter;
 
 impl Painter for CpuPainter {
     fn paint(&mut self, canvas: &mut Canvas, items: &[Item], damage: &Region) {
-        let mut damage = damage.clone();
-        damage.clip(canvas.area());
-        // From the top, to find out what can be seen of each. Nothing is drawn below something
-        // opaque.
-        let mut visible = Vec::new();
-        for item in items.iter().rev() {
-            if damage.is_empty() {
-                break;
-            }
-            let mut parts = damage.clone();
-            parts.clip(item.area);
-            if parts.is_empty() {
-                continue;
-            }
-            if item.is_opaque() {
-                // What is below the corners can be seen.
-                let mut hidden = Region::default();
-                hidden.add(item.area);
-                item.corners().into_iter().for_each(|it| hidden.remove(it));
-                hidden.rects().iter().for_each(|it| damage.remove(*it));
-            }
-            visible.push((item, parts));
-        }
-        for (item, parts) in visible.iter().rev() {
+        for (item, parts) in &visible(items, damage, canvas.area()) {
             let corners = item.corners();
             for part in parts.rects() {
                 let mut rest = Region::default();
@@ -157,6 +187,9 @@ fn draw_corner(canvas: &mut Canvas, item: &Item, part: Rect) {
     else {
         return draw(canvas, item, part);
     };
+    if picture.pixels.is_foreign() {
+        return;
+    }
     let from = *from - item.area.place();
     for y in part.y..part.bottom() {
         for x in part.x..part.right() {
@@ -164,9 +197,12 @@ fn draw_corner(canvas: &mut Canvas, item: &Item, part: Rect) {
             if !picture.area().contains(source) {
                 continue;
             }
-            let color = picture.pixels[(source.y * picture.width + source.x) as usize];
-            let covered = 0.5 - distance(window, radius as f32, x, y);
-            let covered = (covered.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let mut color = picture.pixels[(source.y * picture.width + source.x) as usize];
+            if picture.is_opaque {
+                // Programs can leave anything there.
+                color |= 0xff00_0000;
+            }
+            let covered = covered(window, radius, x, y);
             let pixel = &mut canvas.part(y, Rect::new(x, 0, 1, 1))[0];
             *pixel = over(fade(color, covered), *pixel);
         }
@@ -187,6 +223,8 @@ fn stretched(place: i32, length: i32, original: i32) -> i32 {
 
 fn draw(canvas: &mut Canvas, item: &Item, part: Rect) {
     match &item.content {
+        // Only a graphics card can read it, and there is one as long as there are such pictures.
+        Content::Picture(picture, _) if picture.pixels.is_foreign() => {}
         Content::Color(color) if item.is_opaque() => {
             (0..part.height).for_each(|y| canvas.part(y, part).fill(*color));
         }
@@ -299,6 +337,7 @@ mod tests {
                 width: 40,
                 height: 40,
                 row: 40,
+                place: None,
                 pixels: &mut pixels,
             };
             for part in 0..parts * parts {
@@ -317,7 +356,7 @@ mod tests {
     fn lower_corners_are_round_and_show_what_is_below() {
         let window = Rect::new(4, 4, 30, 30);
         let picture = Rc::new(Picture {
-            pixels: vec![0xff00_00ff; 900],
+            pixels: vec![0x0000_00ff; 900].into(),
             is_opaque: true,
             ..Picture::new(30, 30)
         });
@@ -326,9 +365,10 @@ mod tests {
         let below = Item::new(Rect::new(0, 0, 40, 40), Content::Color(0xffff_0000));
         let pixels = draw_twice(&[below, item]);
         let at = |x: usize, y: usize| pixels[y * 40 + x];
-        assert_eq!((at(4, 4), at(33, 4)), (0xff00_00ff, 0xff00_00ff));
+        assert_eq!((at(4, 4), at(33, 4)), (0x0000_00ff, 0x0000_00ff));
         assert_eq!((at(4, 33), at(33, 33)), (0xffff_0000, 0xffff_0000));
-        assert_eq!((at(18, 33), at(8, 29)), (0xff00_00ff, 0xff00_00ff));
+        // Between the corners it is copied, and in them mixed.
+        assert_eq!((at(18, 33), at(8, 29)), (0x0000_00ff, 0xff00_00ff));
         assert!((4..14).any(|x| at(x, 33) & 0xff != 0 && at(x, 33) & 0xff != 0xff));
     }
 
@@ -354,10 +394,11 @@ mod tests {
             width: 10,
             height: 10,
             row: 10,
+            place: None,
             pixels: &mut pixels,
         };
         let picture = Rc::new(Picture {
-            pixels: vec![0xff00_00ff; 4],
+            pixels: vec![0xff00_00ff; 4].into(),
             is_opaque: true,
             ..Picture::new(2, 2)
         });

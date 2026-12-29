@@ -3,13 +3,16 @@
 use std::{
     collections::HashMap,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
+use ristux_gpu::Device;
 use wayland_protocols::{
     ext::workspace::v1::server::ext_workspace_manager_v1::ExtWorkspaceManagerV1,
     wp::{
         cursor_shape::v1::server::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+        linux_dmabuf::zv1::server::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
         primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
     },
     xdg::{
@@ -19,6 +22,7 @@ use wayland_protocols::{
 };
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+    backend::GlobalId,
     protocol::{
         wl_callback::WlCallback,
         wl_compositor::WlCompositor,
@@ -42,10 +46,11 @@ use crate::{
     control,
     describers::{Describers, RistuxDescriberV1},
     geometry::{Point, Rect, Region},
+    graphics::Graphics,
     input::{Cursor, Keyboard, Pointer, Target},
     lists::Lists,
     pager::Pagers,
-    paint::{Canvas, Content, Item, Painter, Picture},
+    paint::{Content, Item, Painter, Picture},
     panels::{Layer, Panel},
     shell::{Shell, Size},
     spaces::Spaces,
@@ -92,6 +97,9 @@ pub struct Desktop {
     pub screen_sizes: Vec<ScreenSize>,
     outputs: Vec<WlOutput>,
     pub surfaces: Surfaces,
+    /// For programs that draw with the GPU, and the name of the offer
+    pub graphics: Option<Graphics>,
+    graphics_offer: Option<GlobalId>,
     pub shells: HashMap<Key, Shell>,
     /// The windows from the bottom to the top, also the minimized ones.
     pub stack: Vec<Key>,
@@ -147,6 +155,26 @@ pub struct Desktop {
     last_serial: u32,
 }
 
+impl Desktop {
+    /// Lets programs draw with the GPU for the desktop, which has to draw with it, too.
+    pub fn offer_graphics(&mut self, device: &Arc<Device>) {
+        match Graphics::new(device) {
+            Ok(graphics) => {
+                let offer = self.display.create_global::<Self, ZwpLinuxDmabufV1, ()>(4, ());
+                (self.graphics, self.graphics_offer) = (Some(graphics), Some(offer));
+            }
+            Err(error) => eprintln!("desktop: programs cannot use the GPU: {error}"),
+        }
+    }
+
+    pub fn end_graphics(&mut self) {
+        self.graphics = None;
+        if let Some(offer) = self.graphics_offer.take() {
+            self.display.disable_global::<Self>(offer);
+        }
+    }
+}
+
 /// Without its fonts, the desktop still works.
 fn load_fonts() -> Fonts {
     let mut fonts = Fonts::default();
@@ -182,6 +210,8 @@ impl Desktop {
             screen_sizes: Vec::new(),
             outputs: Vec::new(),
             surfaces: HashMap::new(),
+            graphics: None,
+            graphics_offer: None,
             shells: HashMap::new(),
             stack: Vec::new(),
             panels: HashMap::new(),
@@ -381,13 +411,7 @@ impl Desktop {
         let mut picture = Picture::new(self.size.0, self.size.1);
         let mut all = Region::default();
         all.add(picture.area());
-        let mut canvas = Canvas {
-            width: picture.width,
-            height: picture.height,
-            row: picture.width as usize,
-            pixels: &mut picture.pixels,
-        };
-        painter.paint(&mut canvas, &items, &all);
+        painter.paint(&mut picture.canvas(), &items, &all);
         picture
     }
 

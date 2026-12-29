@@ -53,6 +53,7 @@ mod tests {
             for zoom in [2, 3, 5] {
                 let mut pixels = vec![99; 8 * 5];
                 let mut canvas = Canvas {
+                    place: None,
                     width: 7,
                     height: 5,
                     row: 8,

@@ -820,6 +820,14 @@ impl Syncs {
     }
 }
 
+/// Mesa names commands as the processor would: with the highest bit of the address in all above it.
+fn short(address: u64) -> Option<u64> {
+    let above = 64 - ADDRESS_BITS;
+    let short = address << above >> above;
+    let long = ((address << above) as i64 >> above) as u64;
+    (address == short || address == long).then_some(short)
+}
+
 /// `struct drm_xe_exec`. Without any commands, it is news about what the queue does before.
 fn run(client: &Client, size: usize, argp: usize) -> Result<u64, i64> {
     let request = Request::<56>::read_part(argp, size)?;
@@ -844,8 +852,7 @@ fn run(client: &Client, size: usize, argp: usize) -> Result<u64, i64> {
     };
     let batches = match count {
         0 => Vec::new(),
-        _ if address >> ADDRESS_BITS != 0 => return Err(EINVAL),
-        _ => alloc::vec![address],
+        _ => alloc::vec![short(address).ok_or(EINVAL)?],
     };
     let writes = syncs.writes.clone();
     let fence = queue

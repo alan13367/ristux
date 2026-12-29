@@ -105,7 +105,7 @@ the user asks for it. Run those of what you have changed:
 | Interrupts, `hardware_errors.rs`, entry code | `hardware`, and `processes` with `BOOT_OPTIONS=pti=on` |
 | USB, input | `usb`, `input`, `sticks`, `adapter` |
 | Sound, urgent threads | `sound`, `music` |
-| `drivers/gpu/`, `syscall/linux/gpu.rs` | `gpu_check` on a computer with an Intel N-series processor; QEMU has no such GPU |
+| `drivers/gpu/`, `syscall/linux/gpu.rs`, `programs/gpu` | `gpu_check` and `paint_check` on a computer with an Intel N-series processor; QEMU has no such GPU |
 | Console, screen, power | `terminals`, `screen`, `display`, `sizes`, `poweroff-button` |
 | Encryption, `aes.rs`, `unlock`, `programs/luks` | `encryption`, `damage`, `scripts/check_install.py uefi-encrypted` |
 | `init`, installer, `firmware.rs` | `install` |

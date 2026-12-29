@@ -187,7 +187,7 @@ impl Desk {
         Ok(Picture {
             width,
             height,
-            pixels,
+            pixels: pixels.into(),
             is_opaque: true,
         })
     }

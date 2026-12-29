@@ -19,11 +19,11 @@ press `Ctrl+Alt+F7`, and log in. It should be:
                   Wayland, over a socket in $XDG_RUNTIME_DIR
                                    |
  compositor: windows, input, what goes where          (one for each session)
-             a list of shapes and pictures  ->  renderer: CPU now, GPU later
+             a list of shapes and pictures  ->  renderer: the GPU, or the CPU without one
                                    |
  seat:       starts the compositor as the user, and gives it the screen, keyboard, and mouse
                                    |
- kernel:     /dev/dri/card0     /dev/input/event*     /dev/tty1 ... tty8
+ kernel:     /dev/dri/card0, renderD128     /dev/input/event*     /dev/tty1 ... tty8
 ```
 
 Each line only knows the one below it. The kernel knows nothing about windows.
@@ -39,7 +39,17 @@ Each line only knows the one below it. The kernel knows nothing about windows.
   - Reading that memory is very slow. A program with a copy of its own does not have to.
   - A driver for a graphics chip adds more modes behind the same calls, and real page flips: the desktop has
     two pictures, which change places when the monitor has got the last row, so nothing tears. In the one
-    that is drawn next, it first copies what was new in the other one and is not drawn again anyway.
+    that is drawn next, it first copies what was new in the other one and is not drawn again anyway. The GPU
+    draws those parts again instead.
+- **The GPU draws the desktop** where there is a driver for it (`programs/gpu`), with commands and two small
+  shaders of our own, without Mesa. Large pictures are in memory that both processors use, so nothing is
+  copied for it, and the pictures for the screen are in tiles, into which it draws several times as fast.
+  - The CPU draws the same without a GPU. If the GPU fails or needs more than 2 seconds, it starts again once,
+    and the CPU draws from then on if that happens twice in a minute. `RISTUX_PAINTER=cpu` in the environment
+    of `desktop` chooses the CPU, and `hangs` lets the GPU hang after a while, for checks.
+  - The GPU reads four rows at once of pictures without tiles, so `programs/gpu` lets them start where these
+    match the rows of the screen. Otherwise a window takes twice as long at most heights.
+  - The desktop waits until the GPU is done, because a picture takes less time than one on the screen.
 - **Virtual consoles as on Linux.** `/dev/tty1` to `tty6` are terminals, and the desktop is on `tty7`.
   `Ctrl+Alt+F1` to `F8` switch, and among terminals also `Alt+F1` to `F6`; so does `chvt 7`. On a Mac with
   QEMU, that is Fn+Control+Option+F7. The kernel handles these keys before any program sees them, also when
@@ -74,6 +84,9 @@ Each line only knows the one below it. The kernel knows nothing about windows.
   has its login, so a desktop that is broken keeps nobody out.
 - **A compositor of our own** in Rust, without C, like the rest of the system. It speaks Wayland
   with the stable protocols `xdg-shell`, `layer-shell` for panels, and `wl_shm` for pictures.
+- **Programs that draw with the GPU** hand over its memory (`linux-dmabuf`, version 4), which the desktop draws
+  without copying it. It is offered only while the GPU draws the desktop. A picture that is not finished yet
+  waits, with what the program has sent after it, and the older one stays until then.
 - **The memory of programs is read, never mapped.** A program can cut off a file at any time, and
   whoever has it mapped then dies. So `pread` copies the parts that are new, and the program gets
   its buffer back at once. A graphics card needs such a copy, too.
@@ -282,13 +295,12 @@ The desktop and the installer speak English, German, Spanish, and French.
 - **Customising:** panels at the left and right side, and parts of panels from others.
 - **Pulling things:** a picture of what is pulled.
 
-The CPU draws everything, because every PC, virtual machine, and rescue system can do that, because QEMU
-has no Intel GPU to test with, and because 3D is more work than all the rest together.
-
 ## Tests
 
 `desktop_check` holds the desktop to limits for memory, start, and the time from a key to the screen, and
-makes sure that nothing is drawn while nothing changes. The scenarios for `scripts/quick_fixture.sh` are
+makes sure that nothing is drawn while nothing changes. `desktop_check speed` says how many pictures a program
+can show, and what they cost. `paint_check` compares what the GPU draws with what the CPU draws, also after
+errors, and `paint_check speed` measures both. The scenarios for `scripts/quick_fixture.sh` are
 `desktop`, `window` with the login, `spaces` for tiles and workspaces, `shell`, `settings`, `apps`,
 `writing`, `links`, `screenshots`, `music`, `screen-use`, `sizes`, and `wifi`. `scripts/check_keymaps.py`
 compares the description of the keys with `libxkbcommon`.

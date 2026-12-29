@@ -229,7 +229,7 @@ mod tests {
         let mut picture = Picture::new(9, 20);
         let area = picture.area();
         let is_drawn = draw(&mut picture, area, area, character, WHITE);
-        (is_drawn, picture.pixels)
+        (is_drawn, picture.pixels.to_vec())
     }
 
     #[test]

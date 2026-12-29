@@ -12,7 +12,7 @@ use super::{
     READ_AHEAD, Registers, TABLE_END, TABLE_FLUSH,
 };
 use crate::{
-    console::picture::{Area, Framebuffer},
+    console::picture::{Area, Framebuffer, TILE_ROW, TILE_ROWS},
     fs::special::new_id,
     memory::{address_space::SharedMemory, frame_allocator::FRAME_SIZE, paging},
     sched::{self, Event},
@@ -38,6 +38,13 @@ const NEXT_PICTURE: u32 = 1;
 
 /// Addresses must be a multiple of this.
 const ALIGN: usize = 256 << 10;
+/// How the plane finds the pixels: row by row, or in tiles X
+const TILES: u32 = 7 << 10;
+const IN_TILES: u32 = 1 << 10;
+/// The plane would look for tiles through a page table of their own, and show black without one.
+/// With this it reads them as it reads rows.
+const WAYS: usize = 0x42084;
+const NO_TABLE_FOR_TILES: u32 = 1 << 30;
 /// The longest time between two pictures
 const PATIENCE: u64 = 100_000_000;
 
@@ -81,6 +88,7 @@ fn registers() -> Option<Registers> {
 
 /// Allows the interrupt for the next picture, and no other of the display.
 pub(super) fn start(registers: &Registers) {
+    registers.write(WAYS, registers.read(WAYS) | NO_TABLE_FOR_TILES);
     registers.write(INTERRUPTS, 0);
     for register in WANTED_BY_OTHERS {
         registers.write(register, 0);
@@ -114,6 +122,7 @@ pub fn interrupt() {
 /// kernel also does this when it stops.
 pub fn show_own() {
     if let Some(registers) = registers() {
+        registers.write(PLANE, registers.read(PLANE) & !TILES);
         registers.write(PLANE_ROW, OWN_ROW.load(Ordering::Relaxed));
         registers.write(PLANE_OFFSET, 0);
         registers.write(PLANE_ADDRESS, OWN_ADDRESS.load(Ordering::Relaxed));
@@ -173,10 +182,9 @@ impl Intel {
 
     /// Whether the plane is set up as `show_plane` does it, also by the firmware.
     pub fn can_flip(&self) -> bool {
-        const TILES: u32 = 7 << 10;
         const RED_FIRST: u32 = 1 << 20;
         let plane = self.registers.read(PLANE);
-        plane & (ON | FORMATS | TILES | RED_FIRST) == ON | 4 << 24
+        plane & (ON | FORMATS | TILES & !IN_TILES | RED_FIRST) == ON | 4 << 24
     }
 
     pub fn flip_to(&mut self, framebuffer: &Framebuffer, areas: &[Area]) -> Option<Flip> {
@@ -194,14 +202,19 @@ impl Intel {
         let mapped = &self.mapped[index];
         if !mapped.memory.is_uncached() {
             let areas = areas.iter().filter_map(|area| area.clip(framebuffer));
-            areas.for_each(|area| write_back(&mapped.frames, framebuffer.pitch, area));
+            areas.for_each(|area| write_back(&mapped.frames, framebuffer, area));
         }
         // SAFETY: it only waits until everything above is in memory.
         unsafe { core::arch::x86_64::_mm_sfence() };
         let address = mapped.start as u32;
         let registers = &self.registers;
         let is_same = registers.read(PLANE_ADDRESS) & !0xfff == address;
-        registers.write(PLANE_ROW, (framebuffer.pitch / 64) as u32);
+        let (tiles, unit) = match framebuffer.is_tiled {
+            true => (IN_TILES, TILE_ROW),
+            false => (0, 64),
+        };
+        registers.write(PLANE, registers.read(PLANE) & !TILES | tiles);
+        registers.write(PLANE_ROW, (framebuffer.pitch / unit) as u32);
         registers.write(PLANE_OFFSET, 0);
         registers.write(PLANE_ADDRESS, address);
         Some(Flip {
@@ -275,10 +288,16 @@ impl Intel {
 
 /// Writes what the caches have of an area to memory, where it stays in the caches, too, because
 /// the program goes on drawing there.
-fn write_back(frames: &[usize], pitch: usize, area: Area) {
-    for y in area.top..area.bottom {
-        let mut at = (y * pitch + area.left * 4) & !63;
-        let end = y * pitch + area.right * 4;
+fn write_back(frames: &[usize], framebuffer: &Framebuffer, area: Area) {
+    let pitch = framebuffer.pitch;
+    let (rows, start, len) = match framebuffer.is_tiled {
+        // All tiles next to each other
+        true => (TILE_ROWS, 0, pitch * TILE_ROWS),
+        false => (1, area.left * 4, (area.right - area.left) * 4),
+    };
+    for y in (area.top / rows * rows..area.bottom).step_by(rows) {
+        let mut at = (y * pitch + start) & !63;
+        let end = y * pitch + start + len;
         while at < end {
             let Some(frame) = frames.get(at / FRAME_SIZE) else {
                 return;
