@@ -151,7 +151,7 @@ The SOYO M4 Mini, and what Ristux does with it from a stick:
 | Disk | 512 GB SATA SSD on Intel AHCI `8086:54d3` | Reads 440 MB/s, or files of Linux with 390 to 540 MB/s. Never written to, because a system from a stick does not. |
 | Network | Two Realtek RTL8111/8168 `10ec:8168` rev 15, on PCI buses 1 and 2 | Both are found, with interrupts. One was used, with DHCP, IPv6, HTTPS, and SSH, at 40 to 47 MB/s from a computer on Wi-Fi. The other had no cable. |
 | USB | Intel xHCI `8086:54ed` and `8086:464e` | Two wireless receivers for keyboard and mouse, the sound chip, and the stick, which reads 87 MB/s |
-| Sound | The headphone jack is a USB audio chip of class 1. Intel HD Audio only leads to HDMI. | `sound_check` plays and records on the jack. HDMI has the registers that Linux sets, and its codec answers. Nobody has listened to either yet. |
+| Sound | The headphone jack is a USB audio chip of class 1. Intel HD Audio only leads to HDMI. | `sound_check` plays and records on the jack. For HDMI, the registers of the display have the values of Linux, and the codec has answered. Nobody has listened to either yet. |
 | Graphics | Intel, in the processor | 1920x1080 on a TV as the firmware sets it up. Our driver changes the size, but nobody has looked at its picture yet. |
 | Wi-Fi | Intel `8086:54f0`, a Wireless-AC 9560 | Finds networks in 4.3 s, and joins one with WPA2 in less than 0.1 s after that. 2.3 MB/s from the internet, 1.5 to 5 ms to the router. |
 | Bluetooth | Intel `8087:0aaa` on USB | Not supported |
