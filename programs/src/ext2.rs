@@ -28,13 +28,18 @@ pub const INCOMPAT_RECOVER: u32 = 0x4;
 pub const RO_COMPAT_SPARSE: u32 = 0x1;
 pub const RO_COMPAT_LARGE: u32 = 0x2;
 
+/// The little-endian number of up to `len` bytes at `at`. What is past the end of `bytes` reads as 0.
 pub fn get(bytes: &[u8], at: usize, len: usize) -> u32 {
-    let bytes = bytes[at..at + len].iter().rev();
-    bytes.fold(0, |value, byte| value << 8 | u32::from(*byte))
+    let all = bytes.get(at..).unwrap_or_default();
+    let found = &all[..len.min(all.len())];
+    found.iter().rev().fold(0, |value, byte| value << 8 | u32::from(*byte))
 }
 
+/// Puts the little-endian number of up to `len` bytes at `at`. What is past the end of `bytes` stays.
 pub fn put(bytes: &mut [u8], at: usize, len: usize, value: u32) {
-    bytes[at..at + len].copy_from_slice(&value.to_le_bytes()[..len]);
+    let all = bytes.get_mut(at..).unwrap_or_default();
+    let count = len.min(all.len());
+    all[..count].copy_from_slice(&value.to_le_bytes()[..count]);
 }
 
 /// The numbers in a superblock that say where everything is.
@@ -191,6 +196,20 @@ mod tests {
         };
         make::make(&disk, &wanted).unwrap();
         disk
+    }
+
+    #[test]
+    fn numbers_work_past_the_end() {
+        let bytes = [0x01, 0x02, 0x03];
+        assert_eq!(get(&bytes, 0, 4), 0x030201);
+        assert_eq!(get(&bytes, 1, 2), 0x0302);
+        assert_eq!(get(&bytes, 2, 4), 0x03);
+        assert_eq!(get(&bytes, 5, 2), 0);
+        let mut out = [0xff; 4];
+        put(&mut out, 1, 4, 0x1234_5678);
+        assert_eq!(out, [0xff, 0x78, 0x56, 0x34]);
+        put(&mut out, 6, 2, 1);
+        assert_eq!(out[3], 0x34);
     }
 
     #[test]

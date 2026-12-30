@@ -446,6 +446,21 @@ mod tests {
     }
 
     #[test]
+    fn a_long_walk_stops_and_says_so() {
+        // `((a+)+)\1$` tries every way of cutting the text, which costs more than the step limit.
+        let regex = Regex::new(b"((a+)+)\\1$", options(Syntax::Extended)).expect("a valid pattern");
+        assert!(regex.is_slow());
+        // The `b` at the end keeps the pattern from matching, so all ways get tried.
+        let mut text = vec![b'a'; 30];
+        text.push(b'b');
+        let started = std::time::Instant::now();
+        regex.find_at(&text, 0);
+        assert!(gave_up(), "the search stopped by its own limit");
+        assert!(started.elapsed().as_secs() < 30);
+        assert!(!gave_up(), "the flag is cleared after being read");
+    }
+
+    #[test]
     fn repeated_matches() {
         let regex = Regex::new(b"a*", options(Syntax::Extended));
         let regex = regex.expect("a valid pattern");
